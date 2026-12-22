@@ -1,4 +1,4 @@
-//! The typed tree: the SVG-namespace elements of an XML document that the
+//! The typed tree: the SVG-namespace elements of a document that the
 //! renderer draws or references, each with its attributes' values
 //! ([`Kind`]), the properties it declares, and what it references.
 //!
@@ -24,11 +24,13 @@ use super::style::{self, Declarations, Property};
 use super::{Error, MAX_COMPILED, units};
 use crate::outline::Command;
 use crate::paint::{Affine, IDENTITY};
-use crate::xml;
+use crate::xml::{self, Attribute, attribute};
 
-pub(super) const SVG: &str = "http://www.w3.org/2000/svg";
+const SVG: &str = "http://www.w3.org/2000/svg";
 const XLINK: &str = "http://www.w3.org/1999/xlink";
-const XML: &str = "http://www.w3.org/XML/1998/namespace";
+
+/// [`SVG`] or [`XLINK`], `None` for any other namespace and for none.
+type Namespace = Option<&'static str>;
 
 /// An element's id or a filter result's name, equal for equal names of a
 /// document.
@@ -79,24 +81,30 @@ pub(super) struct Tree {
 }
 
 impl Tree {
-    /// The tree of the document whose root element is `root`. O(n + l)
-    /// expected for n elements and l bytes of names and attributes.
-    pub fn build(root: &xml::Element, opentype: bool) -> Result<Tree, Error> {
+    /// The tree of the document `text` of at most `elements` elements.
+    /// O(l + b log a) expected for l bytes and those its entities expand to,
+    /// b of them attribute names, of at most a attributes an element.
+    pub fn read(text: &str, elements: usize, opentype: bool) -> Result<Tree, Error> {
+        let mut xml = xml::Reader::new(text, elements).map_err(Error::Xml)?;
         let mut builder = Builder {
             nodes: Vec::new(),
             reader: Reader::new(opentype),
             scope: Scope::default(),
+            open: Vec::new(),
         };
-        builder.scope.uris("xml").push(XML);
-        builder.scope.enter(root);
-        if builder.scope.resolve(&root.name) != (Some(SVG), "svg") {
-            return Err(Error::NotSvg);
+        loop {
+            match xml.event().map_err(Error::Xml)? {
+                xml::Event::Start(name, attributes) => builder.start(name, attributes)?,
+                xml::Event::End => builder.end(),
+                xml::Event::Text(_) => continue,
+            }
+            if builder.open.is_empty() {
+                return Ok(Tree {
+                    nodes: builder.nodes.into(),
+                    ids: builder.reader.ids,
+                });
+            }
         }
-        builder.element(root, "svg", None)?;
-        Ok(Tree {
-            nodes: builder.nodes.into(),
-            ids: builder.reader.ids,
-        })
     }
 
     /// The bytes it keeps, at most. O(n) for its n elements, properties, and
@@ -181,31 +189,65 @@ struct Builder<'a> {
     nodes: Vec<Node>,
     reader: Reader,
     scope: Scope<'a>,
+    /// The open elements, innermost last: each with the declarations in scope
+    /// outside it, or `None` for one that is skipped or inside such a one.
+    open: Vec<Option<(usize, usize)>>,
 }
 
 impl<'a> Builder<'a> {
-    /// Adds the SVG element `element`, of local name `name`, under `parent`,
-    /// then its children, unless it is one the renderer skips. O(n + l)
-    /// expected for the n elements and l attribute bytes of its subtree.
-    fn element(
-        &mut self,
-        element: &'a xml::Element,
-        name: &str,
-        parent: Option<usize>,
-    ) -> Result<(), Error> {
-        let href = self.href(element);
-        let Some(kind) = Kind::read(name, element, href, &mut self.reader)? else {
+    /// Starts the element `name`, adding it unless it is outside the SVG
+    /// namespace, one the renderer skips, or inside such a one. O(l) expected
+    /// for the l bytes of its name and attributes.
+    fn start(&mut self, name: &'a str, attributes: &[Attribute<'a>]) -> Result<(), Error> {
+        if let Some(None) = self.open.last() {
+            self.open.push(None);
             return Ok(());
+        }
+        let outside = self.scope.declared.len();
+        self.scope.enter(attributes);
+        let (namespace, name) = self.scope.resolve(name);
+        if self.nodes.is_empty() && (namespace, name) != (Some(SVG), "svg") {
+            return Err(Error::NotSvg);
+        }
+        let node = match namespace {
+            Some(SVG) => self.element(name, attributes)?,
+            _ => None,
+        };
+        if node.is_none() {
+            self.scope.leave(outside);
+        }
+        self.open.push(node.map(|node| (node, outside)));
+        Ok(())
+    }
+
+    /// Ends the innermost open element. O(d) for its d declarations.
+    fn end(&mut self) {
+        if let Some(Some((node, outside))) = self.open.pop() {
+            self.nodes[node].end = self.nodes.len();
+            self.scope.leave(outside);
+        }
+    }
+
+    /// Adds the SVG element of local name `name` and gives its node, `None`
+    /// for one the renderer skips. O(l) expected for l attribute bytes.
+    fn element(&mut self, name: &str, attributes: &[Attribute]) -> Result<Option<usize>, Error> {
+        let href = self.href(attributes);
+        let Some(kind) = Kind::read(name, attributes, href, &mut self.reader)? else {
+            return Ok(None);
         };
         let index = self.nodes.len();
-        if let Some(id) = element.attribute("id") {
+        if let Some(id) = attribute(attributes, "id") {
             let id = self.reader.ids.id(id);
             self.reader.ids.elements[id.0].get_or_insert(index);
         }
+        let parent = self
+            .open
+            .last()
+            .and_then(|open| open.map(|(parent, _)| parent));
         if let Some(parent) = parent {
             match (&mut self.nodes[parent].kind, &kind) {
                 (Kind::Switch(child @ None), kind)
-                    if kind.draws(false) && !conditional(element) =>
+                    if kind.draws(false) && !conditional(attributes) =>
                 {
                     *child = Some(index);
                 }
@@ -217,36 +259,28 @@ impl<'a> Builder<'a> {
                 _ => {}
             }
         }
-        let node = node(element, kind, parent, href, &mut self.reader);
+        let node = node(attributes, kind, parent, href, &mut self.reader);
         self.nodes.push(node);
-        for child in element.elements() {
-            self.scope.enter(child);
-            if let (Some(SVG), name) = self.scope.resolve(&child.name) {
-                self.element(child, name, Some(index))?;
-            }
-            self.scope.leave(child);
-        }
-        self.nodes[index].end = self.nodes.len();
-        Ok(())
+        Ok(Some(index))
     }
 
-    /// The value of the `href` of `element`, else of its last `xlink:href`.
-    /// O(l) expected for l bytes of names.
-    fn href(&self, element: &'a xml::Element) -> Option<&'a str> {
-        element.attribute("href").or_else(|| {
-            let mut links = element.attributes.iter().rev();
+    /// The value of the `href` of `attributes`, else of their last
+    /// `xlink:href`. O(l) expected for l bytes of names.
+    fn href<'r>(&self, attributes: &'r [Attribute]) -> Option<&'r str> {
+        attribute(attributes, "href").or_else(|| {
+            let mut links = attributes.iter().rev();
             let link = |name: &str| {
-                name.contains(':') && self.scope.resolve(name) == (Some(XLINK), "href")
+                name.ends_with(":href") && self.scope.resolve(name) == (Some(XLINK), "href")
             };
-            links.find(|a| link(&a.name)).map(|a| a.value.as_str())
+            links.find(|a| link(a.name)).map(|a| &*a.value)
         })
     }
 }
 
-/// The node of `element`, of kind `kind`, under `parent`, without children.
-/// O(l) expected for l attribute bytes.
+/// The node of an element of `attributes` and kind `kind`, under `parent`,
+/// without children. O(l) expected for l attribute bytes.
 fn node(
-    element: &xml::Element,
+    attributes: &[Attribute],
     kind: Kind,
     parent: Option<usize>,
     href: Option<&str>,
@@ -260,19 +294,19 @@ fn node(
     {
         declared.set(Property::overflow_visible(Some(false)));
     }
-    for attribute in &element.attributes {
+    for attribute in attributes {
         // Two properties have no presentation attributes (SVG 2,
         // "Presentation attributes").
-        if !matches!(&*attribute.name, "mix-blend-mode" | "isolation") {
-            declared.declare(&attribute.name, &attribute.value, reader);
+        if !matches!(attribute.name, "mix-blend-mode" | "isolation") {
+            declared.declare(attribute.name, &attribute.value, reader);
         }
     }
-    if let Some(style) = element.attribute("style") {
+    if let Some(style) = attribute(attributes, "style") {
         declared.declare_style(style, reader);
     }
     let transform = match kind {
         Kind::Symbol(_) => None,
-        _ => element.attribute("transform").and_then(units::transform),
+        _ => attribute(attributes, "transform").and_then(units::transform),
     };
     Node {
         kind,
@@ -284,68 +318,68 @@ fn node(
     }
 }
 
-/// Whether `element` has an attribute that makes a `switch` test it, all of
-/// which fail here. O(a) for its a attributes.
-fn conditional(element: &xml::Element) -> bool {
+/// Whether `attributes` hold one that makes a `switch` test its child, all
+/// of which fail here. O(a) for a of them.
+fn conditional(attributes: &[Attribute]) -> bool {
     ["requiredFeatures", "requiredExtensions", "systemLanguage"]
         .iter()
-        .any(|name| element.attribute(name).is_some())
+        .any(|name| attribute(attributes, name).is_some())
 }
 
-/// The namespace URIs in scope, the innermost of each prefix last.
+/// The namespaces in scope, the innermost of each prefix last.
 #[derive(Default)]
 struct Scope<'a> {
     /// Those of names without a prefix, apart from the others so that most
     /// names need no look-up.
-    default: Vec<&'a str>,
-    prefixes: HashMap<&'a str, Vec<&'a str>>,
+    default: Vec<Namespace>,
+    prefixes: HashMap<&'a str, Vec<Namespace>>,
+    /// The prefixes declared, `""` for the default namespace, in order.
+    declared: Vec<&'a str>,
 }
 
 impl<'a> Scope<'a> {
-    /// The URIs of `prefix`, `""` for the default namespace. O(l) expected
-    /// for its l bytes.
-    fn uris(&mut self, prefix: &'a str) -> &mut Vec<&'a str> {
+    /// The namespaces of `prefix`. O(l) expected for its l bytes.
+    fn of(&mut self, prefix: &'a str) -> &mut Vec<Namespace> {
         match prefix {
             "" => &mut self.default,
             _ => self.prefixes.entry(prefix).or_default(),
         }
     }
 
-    /// Enters `element`, bringing its declarations into scope. O(a + l)
-    /// expected for a attributes and l bytes of prefixes.
-    fn enter(&mut self, element: &'a xml::Element) {
-        for (prefix, uri) in declarations(element) {
-            self.uris(prefix).push(uri);
+    /// Brings the declarations of `attributes` into scope. O(a + l) expected
+    /// for a attributes and l bytes of prefixes.
+    fn enter(&mut self, attributes: &[Attribute<'a>]) {
+        for attribute in attributes {
+            let Some(name) = attribute.name.strip_prefix("xmlns") else {
+                continue;
+            };
+            if let Some(prefix) = name.strip_prefix(':').or(name.is_empty().then_some("")) {
+                let known = [SVG, XLINK].into_iter().find(|uri| *uri == attribute.value);
+                self.of(prefix).push(known);
+                self.declared.push(prefix);
+            }
         }
     }
 
-    /// Leaves `element`, the last one entered. O(as for [`Scope::enter`]).
-    fn leave(&mut self, element: &'a xml::Element) {
-        for (prefix, _) in declarations(element) {
-            self.uris(prefix).pop();
+    /// Takes all but the first `outside` declarations out of scope. O(d + l)
+    /// expected for d of them and l bytes of prefixes.
+    fn leave(&mut self, outside: usize) {
+        while self.declared.len() > outside
+            && let Some(prefix) = self.declared.pop()
+        {
+            self.of(prefix).pop();
         }
     }
 
     /// The namespace and local part of `name`, that of one without a prefix
     /// the default namespace. O(l) expected for l bytes.
-    fn resolve<'b>(&self, name: &'b str) -> (Option<&'a str>, &'b str) {
+    fn resolve<'b>(&self, name: &'b str) -> (Namespace, &'b str) {
         let (prefix, local) = name.split_once(':').unwrap_or(("", name));
-        let uri = match prefix {
-            "" => self.default.last(),
-            _ => self.prefixes.get(prefix).and_then(|uris| uris.last()),
+        let namespaces = match prefix {
+            "" => Some(&self.default),
+            _ => self.prefixes.get(prefix),
         };
-        (uri.copied().filter(|uri| !uri.is_empty()), local)
+        let namespace = namespaces.and_then(|n| n.last()).copied();
+        (namespace.flatten(), local)
     }
-}
-
-/// The namespace declarations of `element`: each prefix, `""` for the
-/// default, and its URI. O(a) for a attributes.
-fn declarations(element: &xml::Element) -> impl Iterator<Item = (&str, &str)> {
-    element.attributes.iter().filter_map(|attribute| {
-        let prefix = match attribute.name.strip_prefix("xmlns")? {
-            "" => "",
-            prefix => prefix.strip_prefix(':')?,
-        };
-        Some((prefix, attribute.value.as_str()))
-    })
 }

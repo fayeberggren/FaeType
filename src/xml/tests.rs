@@ -1,21 +1,27 @@
-use super::{Attribute, Element, Error, MAX_DEPTH, Node, parse};
+use std::borrow::Cow;
 
-fn element(name: &str, attributes: &[(&str, &str)], children: Vec<Node>) -> Element {
+use super::{Attribute, Element, Error, Event, MAX_DEPTH, Node, Reader, parse};
+
+fn element<'a>(
+    name: &'a str,
+    attributes: &[(&'a str, &'a str)],
+    children: Vec<Node<'a>>,
+) -> Element<'a> {
     Element {
-        name: name.to_owned(),
+        name,
         attributes: attributes
             .iter()
             .map(|&(name, value)| Attribute {
-                name: name.to_owned(),
-                value: value.to_owned(),
+                name,
+                value: value.into(),
             })
             .collect(),
         children,
     }
 }
 
-fn text(text: &str) -> Node {
-    Node::Text(text.to_owned())
+fn text(text: &str) -> Node<'_> {
+    Node::Text(text.into())
 }
 
 fn reason(input: &str) -> &'static str {
@@ -73,7 +79,7 @@ fn finds_attributes_and_child_elements() {
     let root = parse(r#"<a x="1" y="2">t<b/>u<c/></a>"#).unwrap();
     assert_eq!(root.attribute("y"), Some("2"));
     assert_eq!(root.attribute("z"), None);
-    let names: Vec<&str> = root.elements().map(|e| e.name.as_str()).collect();
+    let names: Vec<&str> = root.elements().map(|e| e.name).collect();
     assert_eq!(names, ["b", "c"]);
 }
 
@@ -90,6 +96,23 @@ fn normalizes_line_ends_and_attribute_whitespace() {
     let root = parse("<a v=\"1\t2\r\n3&#9;4\">x\r\ny\rz</a>").unwrap();
     assert_eq!(root.attribute("v"), Some("1 2 3\t4"));
     assert_eq!(root.children, [text("x\ny\nz")]);
+    let input = "<!DOCTYPE a [<!ENTITY e \"1\r\n2\r&#13;\n\">]><a>&e;<![CDATA[\r\n\r]]></a>";
+    assert_eq!(parse(input).unwrap().children, [text("1\n2\n\r\n\n\n")]);
+}
+
+#[test]
+fn reads_names_and_unchanged_values_as_slices() {
+    let input = "<a·é b=\"c d\" e='&amp;'>f</a·é>";
+    let mut reader = Reader::new(input, 1).unwrap();
+    let Ok(Event::Start(name, [b, e])) = reader.event() else {
+        panic!("an element of two attributes");
+    };
+    assert_eq!((name, b.name, e.name), ("a·é", "b", "e"));
+    assert!(matches!(&b.value, Cow::Borrowed("c d")));
+    assert!(matches!(&e.value, Cow::Owned(value) if value == "&"));
+    let content = reader.event();
+    assert!(matches!(content, Ok(Event::Text(Cow::Borrowed("f")))));
+    assert!(matches!(reader.event(), Ok(Event::End)));
 }
 
 #[test]
@@ -190,11 +213,16 @@ fn rejects_markup_in_entity_replacement_text() {
 fn rejects_malformed_documents() {
     assert_eq!(reason(""), "expected the root element");
     assert_eq!(reason("text"), "expected the root element");
+    assert_eq!(reason("</>"), "expected the root element");
+    assert_eq!(reason("<![CDATA[]]><a/>"), "expected the root element");
+    assert_eq!(reason("<·/>"), "expected a name");
     assert_eq!(reason("<a>"), "unterminated element");
     assert_eq!(reason("<a></b>"), "mismatched end tag");
     assert_eq!(reason("<a/><b/>"), "content after the root element");
     assert_eq!(reason("<a/>text"), "content after the root element");
     assert_eq!(reason(r#"<a x="1" x="2"/>"#), "duplicate attribute");
+    let many: String = (0..20).map(|i| format!("a{i}='' ")).collect();
+    assert_eq!(reason(&format!("<a {many}a7=''/>")), "duplicate attribute");
     assert_eq!(
         reason(r#"<a x="1"y="2"/>"#),
         "expected whitespace before an attribute"
@@ -240,7 +268,8 @@ fn reports_the_offset_of_an_error() {
 #[test]
 fn limits_element_nesting() {
     let nested = |depth: usize| format!("{}{}", "<a>".repeat(depth), "</a>".repeat(depth));
-    let mut element = &parse(&nested(MAX_DEPTH)).unwrap();
+    let input = nested(MAX_DEPTH);
+    let mut element = &parse(&input).unwrap();
     let mut levels = 1;
     while let Some(child) = element.elements().next() {
         element = child;
@@ -260,8 +289,12 @@ fn limits_element_nesting() {
 
 #[test]
 fn counts_elements_against_a_limit() {
-    let input = "<a><b/><c><d/></c></a>";
-    assert!(super::parse_within(input, 4).is_ok());
-    let error = super::parse_within(input, 3).expect_err("four elements");
+    let read = |limit: usize| {
+        let mut reader = Reader::new("<a><b/><c><d/></c></a>", limit).unwrap();
+        // Four elements start and end.
+        (0..8).try_for_each(|_| reader.event().map(drop))
+    };
+    assert_eq!(read(4), Ok(()));
+    let error = read(3).expect_err("four elements");
     assert_eq!(error.reason, "too many elements");
 }

@@ -168,9 +168,7 @@ impl SvgDocument {
             return Err(Error::InputSize);
         }
         let text = std::str::from_utf8(bytes).map_err(|_| Error::Encoding)?;
-        let root = crate::xml::parse_within(text, limits.elements).map_err(Error::Xml)?;
-        let tree = Tree::build(&root, opentype)?;
-        drop(root);
+        let tree = Tree::read(text, limits.elements, opentype)?;
         if !opentype {
             render::check_instances(&tree, limits)?;
         }

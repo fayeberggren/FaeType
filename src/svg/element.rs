@@ -10,7 +10,7 @@ use super::tree::{Id, Reader};
 use super::units::{self, AspectRatio, Length};
 use crate::paint::filter::Operator;
 use crate::paint::{Affine, Extend, Mode};
-use crate::xml;
+use crate::xml::{Attribute, attribute};
 
 /// `x`, `y`, `width`, and `height`.
 pub(super) type Sides = [Option<Length>; 4];
@@ -155,16 +155,16 @@ pub(super) enum In {
 }
 
 impl Kind {
-    /// What the SVG element `element` of local name `name` and `href` `href`
-    /// is, `None` for one that is skipped. O(l) for l bytes of its
+    /// What the SVG element of local name `name`, `attributes`, and `href`
+    /// `href` is, `None` for one that is skipped. O(l) for l bytes of its
     /// attributes.
     pub fn read(
         name: &str,
-        element: &xml::Element,
+        attributes: &[Attribute],
         href: Option<&str>,
         reader: &mut Reader,
     ) -> Result<Option<Kind>, Error> {
-        let text = |name: &str| element.attribute(name);
+        let text = |name: &str| attribute(attributes, name);
         let length = |name: &str| text(name).and_then(units::length);
         let at = |name: &str| length(name).unwrap_or(Length::ZERO);
         let transform = |name: &str| text(name).and_then(units::transform);
@@ -262,7 +262,7 @@ impl Kind {
             "mask" => Kind::Mask(region("maskUnits", "maskContentUnits")),
             "filter" => Kind::Filter(region("filterUnits", "primitiveUnits")),
             "feMergeNode" => Kind::MergeNode(In::read(text("in"), reader)),
-            _ => match Effect::read(name, element, reader) {
+            _ => match Effect::read(name, attributes, reader) {
                 Some(effect) => Kind::Primitive(Box::new(Primitive {
                     effect,
                     sides: sides(),
@@ -319,10 +319,10 @@ impl Kind {
 }
 
 impl Effect {
-    /// What the filter primitive `element` of local name `name` does, `None`
-    /// for a name that is none's. O(l) for l bytes of its attributes.
-    fn read(name: &str, element: &xml::Element, reader: &mut Reader) -> Option<Effect> {
-        let text = |name: &str| element.attribute(name);
+    /// What the filter primitive of local name `name` and `attributes` does,
+    /// `None` for a name that is none's. O(l) for l bytes of its attributes.
+    fn read(name: &str, attributes: &[Attribute], reader: &mut Reader) -> Option<Effect> {
+        let text = |name: &str| attribute(attributes, name);
         let number = |name: &str| text(name).and_then(units::number);
         let mut input = |name: &str| In::read(text(name), reader);
         // A negative deviation disables the blur, as one of 0 does.

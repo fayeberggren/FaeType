@@ -166,7 +166,7 @@ fn text(element: &Element) -> String {
         .children
         .iter()
         .filter_map(|node| match node {
-            Node::Text(text) => Some(text.as_str()),
+            Node::Text(text) => Some(&**text),
             Node::Element(_) => None,
         })
         .collect()
@@ -228,7 +228,7 @@ fn constant(name: &str) -> Option<f64> {
 /// A value element, `None` for another expression. O(length).
 fn value(element: &Element) -> Option<Value> {
     let content = text(element);
-    match element.name.as_str() {
+    match element.name {
         "string" => Some(Value::String(Name::new(&content))),
         "int" | "double" => content.trim().parse().ok().map(Value::Number),
         "bool" => boolean(&content).map(Value::Bool),
@@ -333,7 +333,7 @@ impl Loader<'_> {
         };
         self.config.diagnostics.files += 1;
         for element in root.elements() {
-            match element.name.as_str() {
+            match element.name {
                 "dir" => self.dir(element, path),
                 "include" => self.include(element, depth),
                 "alias" => self.alias(element),
@@ -435,7 +435,7 @@ impl Loader<'_> {
         // The `<prefer>`, `<accept>`, and `<default>` edits.
         let mut kinds: [Option<Step>; 3] = [None, None, None];
         for child in element.elements() {
-            let (mode, kind) = match child.name.as_str() {
+            let (mode, kind) = match child.name {
                 "family" => {
                     families.push(Value::String(Name::new(&text(child))));
                     continue;
@@ -505,7 +505,7 @@ impl Loader<'_> {
         };
         let mut steps = Vec::new();
         for child in element.elements() {
-            match child.name.as_str() {
+            match child.name {
                 "test" => match self.test(child, target) {
                     Parsed::Kept(test) => steps.push(Step::Test(test)),
                     Parsed::Dropped => {}
@@ -650,7 +650,7 @@ impl Loader<'_> {
     /// patterns. O(its elements' bytes).
     fn selectfont(&mut self, element: &Element) {
         for list in element.elements() {
-            let accept = match list.name.as_str() {
+            let accept = match list.name {
                 "acceptfont" => true,
                 "rejectfont" => false,
                 _ => {
@@ -659,7 +659,7 @@ impl Loader<'_> {
                 }
             };
             for selector in list.elements() {
-                match selector.name.as_str() {
+                match selector.name {
                     "glob" => {
                         // As Fontconfig takes it: `~` expanded, then
                         // cleaned. A path matches a glob whole, so
@@ -717,7 +717,7 @@ impl Loader<'_> {
             // value add none, and an element without values takes every face.
             let values: Vec<Value> = (patelt.elements())
                 .filter_map(|element| {
-                    let read = match element.name.as_str() {
+                    let read = match element.name {
                         "const" => return value(element),
                         "range" => range(element),
                         "string" | "int" | "double" | "bool" | "charset" | "langset" => {
