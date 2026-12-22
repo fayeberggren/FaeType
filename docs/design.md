@@ -1223,10 +1223,12 @@ elements take effect:
 - A `<match>` with any other test is skipped whole and counted. Any other
   element is counted in a diagnostic.
 - For a property with a single value, the first value after all edits applies.
+- An `<alias>` that names several families, or a `<test>` with several values,
+  applies where any of them is there, but under `qual="all"` only the last
+  counts. Fontconfig, whose manual gives one, always goes by the last.
 - Includes nest at most 16 levels. A deeper `<include>` is skipped and counted
   in the diagnostic, and so is one of a file or directory already read
-  anywhere in the tree, as Fontconfig's `_FcConfigParse` skips every file it
-  has loaded.
+  anywhere in the tree, as Fontconfig skips every file it has loaded.
 
 ### Face record
 
@@ -1285,6 +1287,11 @@ files).
 
 A family name goes through the alias list first. Within the family, weight,
 width, and slope are matched as CSS matches them. O(faces in family).
+
+The aliases and matches of the configuration are rules, applied in document
+order. Most start with a test that some family is there, and do nothing
+without it, so discovery finds them by that family's name. A query then costs
+what the rules of the names it holds do, however many rules there are.
 
 ### Fallback
 

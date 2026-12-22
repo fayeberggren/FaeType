@@ -30,6 +30,9 @@
 //! forms.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use super::record::{Axes, FaceRecord, Interval};
 use super::rules::{self, Pattern};
@@ -81,6 +84,11 @@ impl Query {
             families: vec![family.to_owned()],
             ..Query::default()
         }
+    }
+
+    /// The families as rules read them. O(their bytes).
+    fn names(&self) -> Vec<Name> {
+        self.families.iter().map(|name| Name::new(name)).collect()
     }
 }
 
@@ -311,7 +319,7 @@ fn style_search(faces: &[(FaceId, &FaceRecord)], slope: Slope) -> Option<Chosen>
 
 /// A face style matching selected, with the weight, width, and slope it
 /// chose.
-type Selected = (FaceId, f32, f32, Chosen);
+pub(super) type Selected = (FaceId, f32, f32, Chosen);
 
 /// The face CSS style matching selects among `faces`, given in collection
 /// order, and the values chosen. O(f) for f faces.
@@ -337,7 +345,12 @@ pub(crate) fn select<'a>(
 }
 
 /// The axis values that set `face` to the chosen style. O(1).
-fn variations(face: &FaceRecord, weight: f32, width: f32, slope: Chosen) -> Vec<Setting> {
+pub(super) fn variations(
+    face: &FaceRecord,
+    weight: f32,
+    width: f32,
+    slope: Chosen,
+) -> Vec<Setting> {
     let mut out = Vec::new();
     if face.axes.has(Axes::WGHT) {
         out.push((Tag::new(b"wght"), weight));
@@ -409,6 +422,42 @@ fn key_hash(source: &[u8]) -> u64 {
         }
     }
     hash
+}
+
+/// A family name as rules and queries name one: names are equal when their
+/// keys are, as Fontconfig compares family names.
+#[derive(Clone, Debug)]
+pub(crate) struct Name {
+    pub text: Arc<str>,
+    /// The [`key_hash`] of its key.
+    hash: u64,
+}
+
+impl Name {
+    /// O(length).
+    pub fn new(text: &str) -> Name {
+        Name {
+            text: text.into(),
+            hash: key_hash(&key_source(text)),
+        }
+    }
+}
+
+impl PartialEq for Name {
+    /// O(1) for names whose keys' hashes differ, else O(length).
+    fn eq(&self, other: &Name) -> bool {
+        self.hash == other.hash
+            && (self.text == other.text
+                || key_bytes(&key_source(&self.text)).eq(key_bytes(&key_source(&other.text))))
+    }
+}
+
+impl Eq for Name {}
+
+impl Hash for Name {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
 }
 
 /// The family index: every family name of every face, by its
@@ -513,21 +562,21 @@ impl Families {
 
     /// The faces filed under `name`'s key, in collection order, of the
     /// index built from `records`. O(l + log n + l log k) for n names
-    /// filed, k of them sharing `name`'s key hash, and names of l bytes,
-    /// as only names of equal hashes compare their keys.
-    pub fn get(&self, records: &[FaceRecord], name: &str) -> &[FaceId] {
-        let query = key_source(name);
-        let query_hash = key_hash(&query);
-        let order = |&(hash, face, number): &(u64, u32, u32)| {
-            hash.cmp(&query_hash).then_with(|| {
-                let mut names = records[face as usize].family_names();
-                let source = key_source(names.nth(number as usize).unwrap_or_default());
-                key_bytes(&source).cmp(key_bytes(&query))
-            })
+    /// filed, k of them sharing the key's hash, and names of l bytes, as
+    /// only those compare their keys.
+    pub fn get(&self, records: &[FaceRecord], name: &Name) -> &[FaceId] {
+        let source = key_source(&name.text);
+        let start = self.names.partition_point(|&(filed, ..)| filed < name.hash);
+        let sharing = self.names[start..].partition_point(|&(filed, ..)| filed == name.hash);
+        let sharing = &self.names[start..start + sharing];
+        let order = |&(_, face, number): &(u64, u32, u32)| {
+            let mut names = records[face as usize].family_names();
+            let filed = key_source(names.nth(number as usize).unwrap_or_default());
+            key_bytes(&filed).cmp(key_bytes(&source))
         };
-        let start = self.names.partition_point(|name| order(name).is_lt());
-        let length = self.names[start..].partition_point(|name| order(name).is_eq());
-        &self.faces[start..start + length]
+        let before = sharing.partition_point(|name| order(name).is_lt());
+        let length = sharing[before..].partition_point(|name| order(name).is_eq());
+        &self.faces[start + before..start + before + length]
     }
 }
 
@@ -577,12 +626,34 @@ fn rank(face: &FaceRecord, tags: Option<&[Tag]>) -> u8 {
     }
 }
 
+/// What of a run decides the faces fallback tries for it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct RunKind {
+    /// The script tags its faces rank by ([`ranking_tags`]).
+    tags: Option<Vec<Tag>>,
+    /// A CJK run's row, `None` when shown as emoji.
+    row: Option<Row>,
+    /// Whether it is shown with emoji presentation.
+    emoji: bool,
+}
+
+impl RunKind {
+    /// What decides the last step's face for a run of `script`. O(1).
+    pub fn ranked(script: Script) -> RunKind {
+        RunKind {
+            tags: ranking_tags(script),
+            row: None,
+            emoji: false,
+        }
+    }
+}
+
 /// The Noto CJK regions, as their family names end.
 const REGIONS: [&str; 5] = ["SC", "TC", "HK", "JP", "KR"];
 
 /// The row of a CJK run in the Linux defaults table (`docs/design.md`,
 /// Discovery).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Row {
     region: &'static str,
     /// The run's script or a language chose the row, rather than the
@@ -716,10 +787,10 @@ fn noto_cjk(family: &str) -> Option<(&'static str, &'static str, &'static str)> 
 /// forms. Families before them, such as a Latin face for the run's
 /// digits or a CJK face the user prefers, keep their place. O(a × l) for
 /// a families of l bytes.
-fn lead_with_region(added: Vec<String>, region: &str) -> Vec<String> {
+fn lead_with_region(added: Vec<Name>, region: &str) -> Vec<Name> {
     // The name forms of each style the aliases name, in their order.
     let mut styles: Vec<(&str, Vec<&str>)> = Vec::with_capacity(3);
-    for (form, style, _) in added.iter().filter_map(|family| noto_cjk(family)) {
+    for (form, style, _) in added.iter().filter_map(|family| noto_cjk(&family.text)) {
         match styles.iter_mut().find(|(named, _)| *named == style) {
             Some((_, forms)) if !forms.contains(&form) => forms.push(form),
             Some(_) => {}
@@ -729,7 +800,7 @@ fn lead_with_region(added: Vec<String>, region: &str) -> Vec<String> {
     let mut done: Vec<&str> = Vec::with_capacity(styles.len());
     let mut out = Vec::with_capacity(added.len() + NOTO_CJK.len());
     for family in added {
-        let first = noto_cjk(&family).filter(|(_, style, _)| !done.contains(style));
+        let first = noto_cjk(&family.text).filter(|(_, style, _)| !done.contains(style));
         let Some((form, style, other)) = first else {
             out.push(family);
             continue;
@@ -742,7 +813,7 @@ fn lead_with_region(added: Vec<String>, region: &str) -> Vec<String> {
         let ours = forms
             .iter()
             .filter(|&&named| other != region || named != form)
-            .map(|named| format!("{named} {region}"));
+            .map(|named| Name::new(&format!("{named} {region}")));
         if other == region {
             out.push(family);
             out.extend(ours);
@@ -755,16 +826,16 @@ fn lead_with_region(added: Vec<String>, region: &str) -> Vec<String> {
 }
 
 impl FontCollection {
-    /// `query`'s pattern after the configuration's pattern rules. O(as
-    /// for [`rules::substitute`]).
-    fn edited(&self, families: &[String], query: &Query) -> Pattern {
+    /// The pattern of `families` with `query`'s weight and size after the
+    /// configuration's pattern rules. O(as for [`rules::Rules::apply`]).
+    fn edited(&self, families: Vec<Name>, query: &Query) -> Pattern {
         let mut pattern = Pattern {
-            family: families.to_vec(),
+            family: families,
             weight: Some(rules::fontconfig_weight(query.weight)),
             size: query.size.map(f64::from),
             ..Pattern::default()
         };
-        rules::substitute(&self.config.pattern_rules, &mut pattern, None);
+        self.config.pattern_rules.apply(&mut pattern, None);
         pattern
     }
 
@@ -772,7 +843,7 @@ impl FontCollection {
     /// l log k) for the family index's n names, k of them sharing
     /// `family`'s key hash, and names of l bytes.
     pub fn family(&self, family: &str) -> &[FaceId] {
-        self.families.get(self.records(), family)
+        self.families.get(self.records(), &Name::new(family))
     }
 
     /// Whether face `id` has not failed to load; CSS treats a face whose
@@ -782,9 +853,10 @@ impl FontCollection {
     }
 
     /// The face of `family` that `query`'s style selects among those that
-    /// have not failed to load. O(f) for the family's f faces.
-    fn select_in(&self, family: &str, query: &Query) -> Option<Selected> {
-        let faces = self.family(family);
+    /// have not failed to load. O(f) for the family's f faces, and as for
+    /// [`Families::get`].
+    pub(super) fn select_in(&self, family: &Name, query: &Query) -> Option<Selected> {
+        let faces = self.families.get(self.records(), family);
         select(
             faces
                 .iter()
@@ -795,18 +867,18 @@ impl FontCollection {
     }
 
     /// The match of a selection, with the font rules applied for its
-    /// rendering. O(as for [`rules::substitute`]).
+    /// rendering. O(as for [`rules::Rules::apply`]).
     fn finish(&self, pattern: &Pattern, selected: Selected) -> Match {
         let (face, weight, width, slope) = selected;
         let record = &self.records()[face.0 as usize];
         let mut font = Pattern {
-            family: record.family_names().map(str::to_owned).collect(),
+            family: record.family_names().map(Name::new).collect(),
             weight: Some(rules::fontconfig_weight(weight)),
             size: pattern.size,
             hint_style: pattern.hint_style.clone(),
             embedded_bitmap: pattern.embedded_bitmap.clone(),
         };
-        rules::substitute(&self.config.font_rules, &mut font, Some(pattern));
+        self.config.font_rules.apply(&mut font, Some(pattern));
         let hint_style = font.hint_style.first().and_then(|&style| match style {
             0.0 => Some(HintStyle::None),
             1.0 => Some(HintStyle::Slight),
@@ -830,18 +902,18 @@ impl FontCollection {
     /// The face for `query`: its families after the pattern rules, the
     /// first with faces narrowed by style; `None` when no family has
     /// faces. The face is loaded, and one that fails to load is passed
-    /// over. O(r + f) for the rules' cost r and the family's f faces, and
-    /// a face load, again for each face that fails.
+    /// over. O(r + f × (l + log F) + g) expected for the rules' cost r, f
+    /// families of l bytes looked up among the F faces' names, and the first
+    /// one's g faces, and a face load, again for each face that fails.
     pub fn match_face(&self, query: &Query) -> Option<Match> {
-        let pattern = self.edited(&query.families, query);
+        let pattern = self.edited(query.names(), query);
         loop {
-            let found = pattern
+            let selected = pattern
                 .family
                 .iter()
-                .find_map(|family| self.select_in(family, query))
-                .map(|selected| self.finish(&pattern, selected))?;
-            if self.face(found.face).is_some() {
-                return Some(found);
+                .find_map(|family| self.select_in(family, query))?;
+            if self.face(selected.0).is_some() {
+                return Some(self.finish(&pattern, selected));
             }
         }
     }
@@ -863,10 +935,11 @@ impl FontCollection {
     /// covering face's family narrowed by style among its covering faces.
     /// Within each step the faces rank as the module describes. `None` when
     /// no face covers it. The face is loaded, and one that fails to load
-    /// is passed over. O(r + f × n) for the rules' cost
-    /// r, f faces in the families tried, and n characters, and O(F × n)
-    /// over all F faces when the last step runs, again for each face that
-    /// fails to load.
+    /// is passed over. O(r + f × (l + log F + g + log f + n))
+    /// expected for the rules' cost r, f families of l bytes and at most g
+    /// faces, looked up among the F faces' names, and n characters; and
+    /// when the last step runs, O(F × n); again for each face that fails to
+    /// load.
     pub fn fallback(
         &self,
         query: &Query,
@@ -875,10 +948,16 @@ impl FontCollection {
         language: &str,
         emoji: bool,
     ) -> Option<Match> {
+        let kind = self.run_kind(script, language, emoji);
         loop {
-            let found = self.fallback_once(query, cluster, script, language, emoji)?;
-            if self.face(found.face).is_some() {
-                return Some(found);
+            let (pattern, steps) = self.fallback_steps(query, &kind);
+            let covering = steps
+                .into_iter()
+                .flatten()
+                .find(|(face, ..)| covers(&self.records()[face.0 as usize], cluster));
+            let selected = covering.or_else(|| self.covering(query, cluster, &kind))?;
+            if self.face(selected.0).is_some() {
+                return Some(self.finish(&pattern, selected));
             }
         }
     }
@@ -892,10 +971,11 @@ impl FontCollection {
     /// each step ranked as the module describes. A face of an earlier step
     /// is left out of later ones. The faces are loaded, and one that fails
     /// to load is passed over. Paragraph layout orders a style's faces by
-    /// presentation from these. O(r + f × (log f + r')) for the pattern
-    /// rules' cost r, f faces in the families, and the font rules' cost r'
-    /// per face, plus a face load for each, again for each face that fails
-    /// to load.
+    /// presentation from these. O(r + f × (l + log F + g + log f)) expected
+    /// for the pattern rules' cost r, and f families of l bytes and at most
+    /// g faces, looked up among the F faces' names, plus the font rules'
+    /// cost and a face load for each face, again for each that fails to
+    /// load.
     pub fn fallback_chain(
         &self,
         query: &Query,
@@ -903,67 +983,67 @@ impl FontCollection {
         language: &str,
         emoji: bool,
     ) -> [Vec<Match>; 3] {
-        'retry: loop {
-            let (pattern, steps) = self.fallback_steps(query, script, language, emoji);
-            let mut seen = std::collections::HashSet::new();
-            let mut chain: [Vec<Match>; 3] = Default::default();
-            for (step, out) in steps.into_iter().zip(&mut chain) {
-                for selected in step {
-                    if !seen.insert(selected.0) {
-                        continue;
-                    }
-                    if self.face(selected.0).is_none() {
-                        continue 'retry;
-                    }
-                    out.push(self.finish(&pattern, selected));
-                }
+        let (pattern, steps) = self.loaded_steps(query, &self.run_kind(script, language, emoji));
+        steps.map(|step| {
+            let step = step.into_iter();
+            step.map(|selected| self.finish(&pattern, selected))
+                .collect()
+        })
+    }
+
+    /// What of a run of `script` in `language`, shown as emoji when
+    /// `emoji`, decides the faces fallback tries. O(tag lengths) for a Han
+    /// run's `language` and the caller's, else O(1).
+    pub(super) fn run_kind(&self, script: Script, language: &str, emoji: bool) -> RunKind {
+        let options = &self.options;
+        let languages = [language, &options.language, &options.environment.locale];
+        RunKind {
+            row: cjk_row(script, languages).filter(|_| !emoji),
+            emoji,
+            ..RunKind::ranked(script)
+        }
+    }
+
+    /// [`FontCollection::fallback_steps`] with each face in the first of
+    /// the steps that has it, and loaded. O(as for
+    /// [`FontCollection::fallback_steps`]), plus a face load for each, again
+    /// for each face that fails to load.
+    pub(super) fn loaded_steps(
+        &self,
+        query: &Query,
+        kind: &RunKind,
+    ) -> (Pattern, [Vec<Selected>; 3]) {
+        loop {
+            let (pattern, mut steps) = self.fallback_steps(query, kind);
+            let mut seen = HashSet::new();
+            for step in &mut steps {
+                step.retain(|&(face, ..)| seen.insert(face));
             }
-            return chain;
+            let mut faces = steps.iter().flatten();
+            if faces.all(|&(face, ..)| self.face(face).is_some()) {
+                return (pattern, steps);
+            }
         }
     }
 
     /// The edited pattern of `query` and the faces of fallback's first
-    /// three steps for a run of `script` in `language`, emoji when
-    /// `emoji`, each step's faces in its rank order: among the faces that
-    /// have not failed to load, the face each family's style selects,
-    /// ranked by layout tables, then family order. O(r + f × (g + log
-    /// f)) for the pattern rules' cost r and f families of at most g
-    /// faces.
-    fn fallback_steps(
-        &self,
-        query: &Query,
-        script: Script,
-        language: &str,
-        emoji: bool,
-    ) -> (Pattern, [Vec<Selected>; 3]) {
-        let languages = [
-            language,
-            self.options.language.as_str(),
-            self.options.environment.locale.as_str(),
-        ];
-        let tags = ranking_tags(script);
-        let tags = tags.as_deref();
-        let pattern = self.edited(&query.families, query);
-        let given: Vec<String> = query.families.iter().map(|f| family_key(f)).collect();
-        let added: Vec<String> = pattern
-            .family
-            .iter()
-            .filter(|family| !given.contains(&family_key(family)))
-            .cloned()
-            .collect();
-        let row = if emoji {
-            None
-        } else {
-            cjk_row(script, languages)
-        };
-        let defaults = if emoji {
-            let mut families = self.edited(&["emoji".to_owned()], query).family;
-            families.push("Noto Color Emoji".to_owned());
-            families
-        } else if let Some(row) = row {
-            vec![format!("Noto Sans CJK {}", row.region)]
-        } else {
-            self.edited(&["sans-serif".to_owned()], query).family
+    /// three steps for a run of `kind`, each step's faces in its rank order:
+    /// among the faces that have not failed to load, the face each family's
+    /// style selects, ranked by layout tables, then family order. O(r + f ×
+    /// (l + log n + g + log f)) expected for the pattern rules' cost r
+    /// ([`rules::Rules::apply`]) and f families of l bytes and at most g
+    /// faces, looked up among n names.
+    fn fallback_steps(&self, query: &Query, kind: &RunKind) -> (Pattern, [Vec<Selected>; 3]) {
+        let RunKind { tags, row, emoji } = kind;
+        let given = query.names();
+        let pattern = self.edited(given.clone(), query);
+        let added: Vec<Name> = {
+            let given: HashSet<&Name> = given.iter().collect();
+            let added = pattern.family.iter();
+            added
+                .filter(|name| !given.contains(name))
+                .cloned()
+                .collect()
         };
         // Only a row the script or a language chose reorders the aliases;
         // Simplified Chinese for an untagged Han run waits for the
@@ -973,65 +1053,65 @@ impl FontCollection {
             Some(row) if row.chosen => lead_with_region(added, row.region),
             _ => added,
         };
-        let step = |families: &[String]| -> Vec<Selected> {
-            let mut faces: Vec<(usize, Selected)> = families
-                .iter()
-                .filter_map(|family| self.select_in(family, query))
-                .enumerate()
-                .collect();
-            faces.sort_by_key(|&(order, (face, ..))| {
-                (rank(&self.records()[face.0 as usize], tags), order)
-            });
-            faces.into_iter().map(|(_, selected)| selected).collect()
+        let defaults = if *emoji {
+            let mut families = self.edited(vec![Name::new("emoji")], query).family;
+            families.push(Name::new("Noto Color Emoji"));
+            families
+        } else if let Some(row) = row {
+            vec![Name::new(&format!("Noto Sans CJK {}", row.region))]
+        } else if query.families == ["sans-serif"] {
+            // The steps before try the alias's families.
+            Vec::new()
+        } else {
+            self.edited(vec![Name::new("sans-serif")], query).family
         };
-        let steps = [step(&query.families), step(&added), step(&defaults)];
+        // A family tried before gives the face it gave then.
+        let mut tried = HashSet::new();
+        let steps = [&given, &added, &defaults].map(|families| {
+            let mut faces: Vec<(u8, Selected)> = families
+                .iter()
+                .filter(|&family| tried.insert(family))
+                .filter_map(|family| self.select_in(family, query))
+                .map(|selected| {
+                    let face = &self.records()[selected.0.0 as usize];
+                    (rank(face, tags.as_deref()), selected)
+                })
+                .collect();
+            faces.sort_by_key(|&(rank, _)| rank);
+            faces.into_iter().map(|(_, selected)| selected).collect()
+        });
         (pattern, steps)
     }
 
-    /// [`FontCollection::fallback`] among the faces that have not failed
-    /// to load. O(as for it, once).
-    fn fallback_once(
+    /// The face of fallback's last step for `cluster` of a run of `kind`:
+    /// among the faces that have not failed to load, the best ranked first
+    /// face that covers it, its family narrowed by `query`'s style among its
+    /// covering faces; `None` when no face covers it. The face is loaded,
+    /// and one that fails to load is passed over. O(F × n) for the
+    /// collection's F faces and the cluster's n characters, again for each
+    /// face that fails to load.
+    pub(super) fn covering(
         &self,
         query: &Query,
         cluster: &str,
-        script: Script,
-        language: &str,
-        emoji: bool,
-    ) -> Option<Match> {
-        let (pattern, steps) = self.fallback_steps(query, script, language, emoji);
-        let tags = ranking_tags(script);
-        let tags = tags.as_deref();
-        let first = steps
-            .into_iter()
-            .flatten()
-            .find(|(face, ..)| covers(&self.records()[face.0 as usize], cluster));
-        if let Some(selected) = first {
-            return Some(self.finish(&pattern, selected));
+        kind: &RunKind,
+    ) -> Option<Selected> {
+        let record = |id: FaceId| &self.records()[id.0 as usize];
+        let fits = |id: &FaceId| self.usable(*id) && covers(record(*id), cluster);
+        let faces = (0..self.records().len() as u32).map(FaceId);
+        loop {
+            let first = (faces.clone().filter(fits))
+                .min_by_key(|&id| rank(record(id), kind.tags.as_deref()))?;
+            let family = match record(first).family_names().next() {
+                Some(name) => self.family(name),
+                None => &[first],
+            };
+            let faces = family.iter().copied().filter(fits);
+            let selected = select(faces.map(|id| (id, record(id))), query)?;
+            if self.face(selected.0).is_some() {
+                return Some(selected);
+            }
         }
-        // Any face: the best ranked first covering face's family, narrowed
-        // by style among its covering faces.
-        let (first, _) = self
-            .records()
-            .iter()
-            .enumerate()
-            .filter(|&(id, face)| self.usable(FaceId(id as u32)) && covers(face, cluster))
-            .min_by_key(|&(id, face)| (rank(face, tags), id))?;
-        let record = &self.records()[first];
-        let name = record.family_names().next();
-        let ids = name
-            .map(|name| self.families.get(self.records(), name))
-            .filter(|ids| !ids.is_empty());
-        let family: Vec<(FaceId, &FaceRecord)> = match ids {
-            Some(ids) => ids
-                .iter()
-                .filter(|&&id| self.usable(id))
-                .map(|&id| (id, &self.records()[id.0 as usize]))
-                .filter(|(_, face)| covers(face, cluster))
-                .collect(),
-            None => vec![(FaceId(first as u32), record)],
-        };
-        let selected = select(family.into_iter(), query)?;
-        Some(self.finish(&pattern, selected))
     }
 
     /// Every face record the collection holds, in collection order, which
@@ -1190,8 +1270,9 @@ mod tests {
     #[test]
     fn puts_the_run_s_region_first_in_each_style() {
         let lead = |families: &[&str], region| {
-            let families = families.iter().map(|f| f.to_string()).collect();
-            lead_with_region(families, region)
+            let families = families.iter().map(|name| Name::new(name)).collect();
+            let led = lead_with_region(families, region).into_iter();
+            led.map(|name| name.text.to_string()).collect::<Vec<_>>()
         };
         // Before each style's first Noto CJK family, when another region's.
         assert_eq!(

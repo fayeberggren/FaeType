@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
-use super::rules::{self, Pattern};
+use super::matching::Name;
+use super::rules::{self, Pattern, Rules};
 use super::*;
 use crate::outline::Setting;
 use crate::tables::Tag;
@@ -335,6 +336,21 @@ fn collection(fonts: &[Vec<u8>]) -> Vec<u8> {
     out.0
 }
 
+/// `families` after `rules`, at regular weight.
+fn applied(rules: &Rules, families: &[&str]) -> Vec<String> {
+    let mut pattern = Pattern {
+        family: families.iter().map(|name| Name::new(name)).collect(),
+        weight: Some(80.0),
+        ..Pattern::default()
+    };
+    rules.apply(&mut pattern, None);
+    pattern
+        .family
+        .iter()
+        .map(|name| name.text.to_string())
+        .collect()
+}
+
 /// The pattern rules of `body` applied to `families`.
 fn substituted(body: &str, families: &[&str]) -> Vec<String> {
     let root = TempDir::new("rules");
@@ -343,13 +359,7 @@ fn substituted(body: &str, families: &[&str]) -> Vec<String> {
         &root.path().join("x.conf"),
         &environment(root.path()),
     );
-    let mut pattern = Pattern {
-        family: families.iter().map(|f| f.to_string()).collect(),
-        weight: Some(80.0),
-        ..Pattern::default()
-    };
-    rules::substitute(&config.pattern_rules, &mut pattern, None);
-    pattern.family
+    applied(&config.pattern_rules, families)
 }
 
 #[test]
@@ -412,12 +422,10 @@ fn reads_includes_in_order_and_resolves_their_paths() {
         ]
     );
     // Each prepend lands just before the matched family, in rule order.
-    let mut pattern = Pattern {
-        family: vec!["A".into()],
-        ..Pattern::default()
-    };
-    rules::substitute(&config.pattern_rules, &mut pattern, None);
-    assert_eq!(pattern.family, ["root", "a10", "b20", "user", "tilde", "A"]);
+    assert_eq!(
+        applied(&config.pattern_rules, &["A"]),
+        ["root", "a10", "b20", "user", "tilde", "A"]
+    );
 }
 
 #[test]
@@ -568,13 +576,106 @@ fn counts_what_it_skips() {
     assert_eq!(d.other.get("reset-dirs"), Some(&1));
     assert_eq!(d.other.get("description"), Some(&1));
     assert_eq!(config.pattern_rules.len(), 1);
-    assert!(config.font_rules.is_empty());
-    let mut pattern = Pattern {
-        family: vec!["Y".into()],
-        ..Pattern::default()
-    };
-    rules::substitute(&config.pattern_rules, &mut pattern, None);
-    assert_eq!(pattern.family, ["Y", "kept"]);
+    assert_eq!(config.font_rules.len(), 0);
+    assert_eq!(applied(&config.pattern_rules, &["Y"]), ["Y", "kept"]);
+}
+
+/// The rules a pattern's names call for, in turn, have the effect of
+/// every rule tried in document order, for random rules over few names.
+#[test]
+fn rules_found_by_name_act_as_every_rule_tried_in_order() {
+    const NAMES: [&str; 8] = ["A", "a", "B", "A A", "é", "É", "Straße", "STRASSE"];
+    let environment = environment(Path::new("/"));
+    let mut random = Random(0x2545_f491_4f6c_dd1d);
+    let mut changed = 0;
+    for _ in 0..500 {
+        let pick = |random: &mut Random, from: &[&'static str]| from[random.below(from.len())];
+        let names = |random: &mut Random, element: &str, least: usize| -> String {
+            (0..least + random.below(3))
+                .map(|_| format!("<{element}>{}</{element}>", pick(random, &NAMES)))
+                .collect()
+        };
+        let mut body = String::new();
+        for _ in 0..1 + random.below(12) {
+            if random.below(2) == 0 {
+                let family = names(&mut random, "family", 1);
+                let [prefer, accept, default] = [(); 3].map(|()| names(&mut random, "family", 0));
+                body += &format!(
+                    "<alias>{family}<prefer>{prefer}</prefer><accept>{accept}</accept>
+                     <default>{default}</default></alias>"
+                );
+                continue;
+            }
+            body += "<match>";
+            for _ in 0..1 + random.below(3) {
+                let qual = pick(&mut random, &["any", "any", "all", "first", "not_first"]);
+                let compare = pick(&mut random, &["eq", "eq", "eq", "not_eq", "contains"]);
+                let blanks = pick(&mut random, &["true", "false"]);
+                let test = names(&mut random, "string", 1);
+                body += &format!(
+                    "<test name=\"family\" qual=\"{qual}\" compare=\"{compare}\"
+                      ignore-blanks=\"{blanks}\">{test}</test>"
+                );
+                if random.below(2) == 0 {
+                    let modes = [
+                        ["assign", "assign_replace", "prepend", "prepend_first"],
+                        ["append", "append_last", "delete", "delete_all"],
+                    ];
+                    let mode = pick(&mut random, modes.as_flattened());
+                    let edit = names(&mut random, "string", 0);
+                    body += &format!("<edit name=\"family\" mode=\"{mode}\">{edit}</edit>");
+                }
+            }
+            body += "</match>";
+        }
+        let config = Config::parse(&conf(&body), Path::new("/x.conf"), &environment);
+        for _ in 0..4 {
+            let families = (0..random.below(4)).map(|_| Name::new(pick(&mut random, &NAMES)));
+            let mut pattern = Pattern {
+                family: families.collect(),
+                ..Pattern::default()
+            };
+            let (given, mut every) = (pattern.clone(), pattern.clone());
+            config.pattern_rules.apply(&mut pattern, None);
+            config.pattern_rules.try_every(&mut every, None);
+            let texts = |pattern: &Pattern| -> Vec<Arc<str>> {
+                pattern
+                    .family
+                    .iter()
+                    .map(|name| name.text.clone())
+                    .collect()
+            };
+            assert_eq!(texts(&pattern), texts(&every), "{body}");
+            changed += usize::from(texts(&pattern) != texts(&given));
+        }
+    }
+    assert!(changed > 500, "{changed}");
+}
+
+/// What Fontconfig 2.18.4's `FcWeightFromOpenTypeDouble` gives.
+#[test]
+fn converts_weights_like_fontconfig() {
+    for (css, weight) in [
+        (0.0, 0.0),
+        (100.0, 0.0),
+        (125.0, 10.0),
+        (200.0, 40.0),
+        (300.0, 50.0),
+        (350.0, 55.0),
+        (380.0, 75.0),
+        (400.0, 80.0),
+        (450.0, 90.0),
+        (500.0, 100.0),
+        (600.0, 180.0),
+        (700.0, 200.0),
+        (800.0, 205.0),
+        (900.0, 210.0),
+        (1000.0, 215.0),
+        (1100.0, 215.0),
+        (f32::NAN, 215.0),
+    ] {
+        assert_eq!(rules::fontconfig_weight(css), weight, "{css}");
+    }
 }
 
 #[test]
@@ -1623,7 +1724,7 @@ fn selectfont_filters_paths_and_faces() {
     // ugly/drop.ttf, uglier/, and face.otf by glob; three faces by pattern.
     assert_eq!((report.walk.rejected, report.rejected_faces), (3, 3));
     // A relative glob is anchored at the current directory, as
-    // Fontconfig's `FcStrCopyFilename` makes it.
+    // Fontconfig does it.
     let config = Config::parse(
         &conf("<selectfont><rejectfont><glob>*.pcf</glob></rejectfont></selectfont>"),
         &root.path().join("x.conf"),
@@ -2735,12 +2836,13 @@ fn mutated_fonts_and_configurations_never_panic() {
         let text = String::from_utf8(bytes).unwrap();
         let config = Config::parse(&text, &file, &environment);
         let mut pattern = Pattern {
-            family: vec!["A".into(), "B".into()],
+            family: vec![Name::new("A"), Name::new("B")],
             weight: Some(200.0),
             ..Pattern::default()
         };
-        rules::substitute(&config.pattern_rules, &mut pattern, None);
-        rules::substitute(&config.font_rules, &mut pattern.clone(), Some(&pattern));
+        config.pattern_rules.apply(&mut pattern, None);
+        let font_rules = &config.font_rules;
+        font_rules.apply(&mut pattern.clone(), Some(&pattern));
     }
 }
 
@@ -2982,7 +3084,7 @@ fn marks_again_and_keeps_the_first_alias_list_of_each_kind() {
                   <test name=\"family\"><string>C</string></test>
                   <edit name=\"family\" mode=\"prepend\"><string>P</string></edit></match>";
     assert_eq!(substituted(body, &["A"]), ["B", "P", "C"]);
-    // `FcParseAlias` keeps the first `<prefer>` and applies `prefer`,
+    // Fontconfig keeps the first `<prefer>` and applies `prefer`,
     // `accept`, and `default` in that order whatever the document's.
     let alias = "<alias><family>F</family>
                    <default><family>D</family></default>

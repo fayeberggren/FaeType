@@ -1,22 +1,33 @@
-//! The Fontconfig rules discovery applies: `<match>` and `<alias>` edits of
-//! a pattern or a matched font, and `<selectfont>`'s font filters, with
-//! the semantics of Fontconfig's `FcConfigSubstituteWithPat`,
-//! `FcConfigCompareValue`, `FcConfigAcceptFilename`, and
-//! `FcConfigAcceptFont` (Fontconfig 2.15).
+//! The Fontconfig rules discovery applies (`fonts-conf(5)`): `<match>` and
+//! `<alias>` edits of a pattern or a matched font, and `<selectfont>`'s font
+//! filters.
 //!
 //! A rule is a list of tests and edits in document order, applied until a
-//! test fails. A test compares the property's values with its own under
-//! its qualifier (`any`, `all`, `first`, `not_first`); a property the
-//! pattern lacks passes an `all` test and fails the others. The first test
-//! of a property marks the value it matched, and that property's edits
-//! insert, replace, or delete there; without a mark they act at the ends of
-//! the list. Strings compare with Unicode case folding, `ignore-blanks`
-//! also skipping spaces; numbers compare as numbers; a string against a
-//! number is unequal and nothing else.
+//! test fails. With `all`, a test passes when every value of the property
+//! compares with its own value, so also on a property the pattern lacks.
+//! Otherwise a test takes the first of its values that a value of the
+//! property compares with, and the first of the property's that does; with
+//! `first` that must be the property's first value, and with `not_first`
+//! another. The manual gives a test one value; of several, `all` takes the
+//! last, as Fontconfig does, and the others any, where Fontconfig 2.18.4
+//! passes the test only if the last compares. The first test of the family marks the family it took, the
+//! first one under `all`, and the edits insert, replace, or delete there;
+//! without a mark they act at the ends of the list, as they do once the
+//! mark is deleted or the whole list replaced. Strings compare with Unicode
+//! case folding, `ignore-blanks` also skipping spaces; numbers compare as
+//! numbers; a string against a number is unequal and nothing else.
+//!
+//! Most rules start with a test that one family is there, and do nothing to
+//! a pattern without it. [`Rules`] finds those by the family's name, so a
+//! pattern costs what the rules of the names it holds do, not a test of
+//! every rule.
 
+use std::collections::HashMap;
 use std::path::Path;
 
+use super::matching::Name;
 use super::record::FaceRecord;
+use crate::lookup::Seed;
 use crate::unicode::case;
 
 /// A property a test reads.
@@ -29,17 +40,9 @@ pub(crate) enum TestProperty {
     Size,
 }
 
-/// A property an edit writes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EditProperty {
-    Family,
-    HintStyle,
-    EmbeddedBitmap,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Value {
-    String(String),
+    String(Name),
     Number(f64),
     Bool(bool),
 }
@@ -85,15 +88,15 @@ pub(crate) struct Test {
     pub property: TestProperty,
     pub compare: Compare,
     pub ignore_blanks: bool,
-    /// Its values; any of them may match.
     pub values: Vec<Value>,
 }
 
+/// An edit of the property it names, with its values.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Edit {
-    pub property: EditProperty,
-    pub mode: Mode,
-    pub values: Vec<Value>,
+pub(crate) enum Edit {
+    Family(Mode, Vec<Name>),
+    HintStyle(Mode, Vec<f64>),
+    EmbeddedBitmap(Mode, Vec<bool>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -102,7 +105,7 @@ pub(crate) enum Step {
     Edit(Edit),
 }
 
-/// A `<match>`, or an `<alias>` as Fontconfig turns it into one: a family
+/// A `<match>`, or an `<alias>` as `fonts-conf(5)` describes it: a family
 /// test, then `prepend`, `append`, and `append_last` edits.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Rule {
@@ -110,214 +113,262 @@ pub(crate) struct Rule {
 }
 
 /// A pattern's properties that rules read and write.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Pattern {
-    pub family: Vec<String>,
+    pub family: Vec<Name>,
     pub weight: Option<f64>,
     pub size: Option<f64>,
     pub hint_style: Vec<f64>,
     pub embedded_bitmap: Vec<bool>,
 }
 
-impl Pattern {
-    /// The values of `property` as test operands. O(v) for v values.
-    fn values(&self, property: TestProperty) -> Vec<Value> {
-        match property {
-            TestProperty::Family => self.family.iter().cloned().map(Value::String).collect(),
-            TestProperty::Weight => self.weight.map(Value::Number).into_iter().collect(),
-            TestProperty::Size => self.size.map(Value::Number).into_iter().collect(),
+impl Test {
+    /// Whether the test passes on `pattern`, and which of the property's
+    /// values it takes, which under `all` may not be there.
+    /// O(t × v) for t test values and v of the property, plus O(l) for each
+    /// family of l bytes whose key is the test's, or, for `contains`, for
+    /// each.
+    fn passes(&self, pattern: &Pattern) -> Option<usize> {
+        let number = |&left: &f64, right: &Value| self.compares_number(left, right);
+        match self.property {
+            TestProperty::Family => self.takes(&pattern.family, |left, right| {
+                self.compares_name(left, right)
+            }),
+            TestProperty::Weight => self.takes(pattern.weight.as_slice(), number),
+            TestProperty::Size => self.takes(pattern.size.as_slice(), number),
         }
+    }
+
+    /// Which of `lefts` the test takes: under `all` the first, if all
+    /// compare with the last of the test's values; else the first that
+    /// compares with the first value any does, if the qualifier allows its
+    /// place. O(t × v) calls of `compares`.
+    fn takes<T>(&self, lefts: &[T], compares: impl Fn(&T, &Value) -> bool) -> Option<usize> {
+        let mut values = self.values.iter();
+        if self.qual == Qual::All {
+            let last = values.next_back()?;
+            return (lefts.iter().all(|left| compares(left, last))).then_some(0);
+        }
+        let first = values.find_map(|right| lefts.iter().position(|left| compares(left, right)))?;
+        let allowed = match self.qual {
+            Qual::First => first == 0,
+            Qual::NotFirst => first > 0,
+            Qual::Any | Qual::All => true,
+        };
+        allowed.then_some(first)
+    }
+
+    /// Whether the family `left` compares with the test's `right`. O(1),
+    /// or O(l) for names of l bytes with one key or for `contains`.
+    fn compares_name(&self, left: &Name, right: &Value) -> bool {
+        let Value::String(right) = right else {
+            return self.negative();
+        };
+        // `ignore-blanks` applies to `eq` and `not_eq` only.
+        let equal = || left == right && (self.ignore_blanks || folded(left, right, str::eq));
+        let contains = || folded(left, right, |left, right| left.contains(right));
+        match self.compare {
+            Compare::Eq => equal(),
+            Compare::NotEq => !equal(),
+            Compare::Contains => contains(),
+            Compare::NotContains => !contains(),
+            _ => false,
+        }
+    }
+
+    /// Whether the number `left` compares with the test's `right`. O(1).
+    fn compares_number(&self, left: f64, right: &Value) -> bool {
+        let &Value::Number(right) = right else {
+            return self.negative();
+        };
+        match self.compare {
+            Compare::Eq | Compare::Contains => left == right,
+            Compare::NotEq | Compare::NotContains => left != right,
+            Compare::Less => left < right,
+            Compare::LessEq => left <= right,
+            Compare::More => left > right,
+            Compare::MoreEq => left >= right,
+        }
+    }
+
+    /// Whether the comparison holds between values of two types. O(1).
+    fn negative(&self) -> bool {
+        matches!(self.compare, Compare::NotEq | Compare::NotContains)
+    }
+
+    /// Whether the test fails on every pattern without a family of its
+    /// values. O(1).
+    fn needs_family(&self) -> bool {
+        self.property == TestProperty::Family
+            && !self.request
+            && self.compare == Compare::Eq
+            && self.qual != Qual::All
     }
 }
 
-/// Unicode case folding, without spaces when `ignore_blanks`. O(n).
-fn fold(text: &str, ignore_blanks: bool) -> String {
-    let folded = case::fold(text, "");
-    if ignore_blanks {
-        folded.chars().filter(|&c| c != ' ').collect()
+/// Whether `left` and `right` are one text or `compares` holds of their case
+/// foldings, blanks kept. O(length), and as for `compares`. Kept out of line,
+/// as the caller tells most names apart by their hashes.
+#[inline(never)]
+fn folded(left: &Name, right: &Name, compares: fn(&str, &str) -> bool) -> bool {
+    left.text == right.text || compares(&case::fold(&left.text, ""), &case::fold(&right.text, ""))
+}
+
+/// Edits `list` as `fonts-conf(5)`'s table of modes states: at `mark`, or at
+/// its ends without one; and where the mark's value lies after it, the first
+/// of the values that `assign` puts in its place, `None` once it is gone.
+/// O(v) for the list's v values, before and after.
+fn splice<T>(
+    list: &mut Vec<T>,
+    mark: Option<usize>,
+    mode: Mode,
+    values: impl Iterator<Item = T>,
+) -> Option<usize> {
+    let all = 0..list.len();
+    let end = all.end..all.end;
+    let place = match (mode, mark) {
+        (Mode::Assign | Mode::Delete, Some(at)) => at..at + 1,
+        (Mode::Prepend, Some(at)) => at..at,
+        (Mode::Append, Some(at)) => at + 1..at + 1,
+        (Mode::Prepend | Mode::PrependFirst, _) => 0..0,
+        (Mode::Append | Mode::AppendLast, _) => end,
+        (Mode::Assign | Mode::AssignReplace | Mode::Delete | Mode::DeleteAll, _) => all.clone(),
+    };
+    let kept = list.len() - place.len();
+    list.splice(place.clone(), values);
+    let added = list.len() - kept;
+    let at = mark?;
+    if place.contains(&at) {
+        (mode == Mode::Assign && added > 0).then_some(at)
+    } else if place.start <= at {
+        Some(at + added)
     } else {
-        folded
+        Some(at)
     }
 }
 
-/// `left` (the pattern's) compared with `right` (the test's). O(n) for
-/// strings of n bytes, O(n × m) for `contains`.
-fn compare(left: &Value, compare: Compare, right: &Value, ignore_blanks: bool) -> bool {
-    match (left, right) {
-        (Value::String(l), Value::String(r)) => {
-            // `ignore-blanks` applies to `eq` and `not_eq` only.
-            let blanks = ignore_blanks && matches!(compare, Compare::Eq | Compare::NotEq);
-            let (l, r) = (fold(l, blanks), fold(r, blanks));
-            match compare {
-                Compare::Eq => l == r,
-                Compare::NotEq => l != r,
-                Compare::Contains => l.contains(&r),
-                Compare::NotContains => !l.contains(&r),
-                _ => false,
-            }
-        }
-        (Value::Number(l), Value::Number(r)) => match compare {
-            Compare::Eq | Compare::Contains => l == r,
-            Compare::NotEq | Compare::NotContains => l != r,
-            Compare::Less => l < r,
-            Compare::LessEq => l <= r,
-            Compare::More => l > r,
-            Compare::MoreEq => l >= r,
-        },
-        // Without Fontconfig's "don't care" value, `less` and `more` never
-        // hold between booleans.
-        (Value::Bool(l), Value::Bool(r)) => match compare {
-            Compare::Eq | Compare::Contains | Compare::LessEq | Compare::MoreEq => l == r,
-            Compare::NotEq | Compare::NotContains => l != r,
-            Compare::Less | Compare::More => false,
-        },
-        _ => matches!(compare, Compare::NotEq | Compare::NotContains),
-    }
-}
-
-/// The index of the value of `values` that `test` marks, `None` when the
-/// test fails: the first matching value, or for `all` the first value when
-/// all match. O(v × t) comparisons for v values and t test values.
-fn matched(test: &Test, values: &[Value]) -> Option<usize> {
-    let mut found = None;
-    for expected in &test.values {
-        for (index, value) in values.iter().enumerate() {
-            if compare(value, test.compare, expected, test.ignore_blanks) {
-                found.get_or_insert(index);
-                if test.qual != Qual::All {
-                    break;
-                }
-            } else if test.qual == Qual::All {
-                found = None;
-                break;
-            }
-        }
-    }
-    match test.qual {
-        Qual::First if found != Some(0) => None,
-        Qual::NotFirst if found == Some(0) => None,
-        _ => found,
-    }
-}
-
-/// Applies `rules` to `pattern` in order; `request` is the edited request
-/// pattern for font rules, whose tests may read it. O(r × (v × t + e))
-/// for r rules, v values, t test values, and e edited values.
-pub(crate) fn substitute(rules: &[Rule], pattern: &mut Pattern, request: Option<&Pattern>) {
-    for rule in rules {
-        // The marked family value.
-        let mut mark: Option<usize> = None;
-        for step in &rule.steps {
+impl Rule {
+    /// Applies the steps to `pattern` until a test fails; `request` as for
+    /// [`Rules::apply`]. Whether an edit was applied. O(as for
+    /// [`Test::passes`]) for each test, and O(v) for each edit of a list of
+    /// v values.
+    fn run(&self, pattern: &mut Pattern, request: Option<&Pattern>) -> bool {
+        let (mut mark, mut edited) = (None, false);
+        for step in &self.steps {
             match step {
                 Step::Test(test) => {
-                    let source = match request {
-                        Some(request) if test.request => request,
-                        _ => &*pattern,
+                    let read = request.filter(|_| test.request).unwrap_or(pattern);
+                    let Some(at) = test.passes(read) else {
+                        return edited;
                     };
-                    let values = source.values(test.property);
-                    let result = if values.is_empty() {
-                        (test.qual == Qual::All).then_some(None)
-                    } else {
-                        matched(test, &values).map(Some)
-                    };
-                    let Some(at) = result else {
-                        break;
-                    };
-                    // A test of the target itself marks the value it
-                    // matched while none is marked, and an `all` test of a
-                    // missing family clears the mark, as in Fontconfig.
-                    let own = request.is_none() || !test.request;
-                    if test.property == TestProperty::Family {
-                        match at {
-                            None => mark = None,
-                            Some(at) if own && mark.is_none() => mark = Some(at),
-                            Some(_) => {}
-                        }
+                    let marks = test.property == TestProperty::Family && !test.request;
+                    if marks && at < pattern.family.len() {
+                        mark = mark.or(Some(at));
                     }
+                    continue;
                 }
-                Step::Edit(edit) => match edit.property {
-                    EditProperty::Family => {
-                        let values = strings(&edit.values);
-                        mark = apply(&mut pattern.family, mark, edit.mode, values);
-                    }
-                    EditProperty::HintStyle => {
-                        let values = edit
-                            .values
-                            .iter()
-                            .filter_map(|v| match v {
-                                Value::Number(n) => Some(*n),
-                                _ => None,
-                            })
-                            .collect();
-                        apply(&mut pattern.hint_style, None, edit.mode, values);
-                    }
-                    EditProperty::EmbeddedBitmap => {
-                        let values = edit
-                            .values
-                            .iter()
-                            .filter_map(|v| match v {
-                                Value::Bool(b) => Some(*b),
-                                _ => None,
-                            })
-                            .collect();
-                        apply(&mut pattern.embedded_bitmap, None, edit.mode, values);
-                    }
-                },
+                Step::Edit(Edit::Family(mode, names)) => {
+                    mark = splice(&mut pattern.family, mark, *mode, names.iter().cloned());
+                }
+                Step::Edit(Edit::HintStyle(mode, styles)) => {
+                    let styles = styles.iter().copied();
+                    splice(&mut pattern.hint_style, None, *mode, styles);
+                }
+                Step::Edit(Edit::EmbeddedBitmap(mode, values)) => {
+                    let values = values.iter().copied();
+                    splice(&mut pattern.embedded_bitmap, None, *mode, values);
+                }
             }
+            edited = true;
         }
+        edited
+    }
+
+    /// The names the rule's edits add. O(names).
+    fn added(&self) -> impl Iterator<Item = &Name> {
+        let names = self.steps.iter().map(|step| match step {
+            Step::Edit(Edit::Family(_, names)) => names.as_slice(),
+            _ => &[],
+        });
+        names.flatten()
     }
 }
 
-/// The strings of `values`. O(v) for v values.
-fn strings(values: &[Value]) -> Vec<String> {
-    values
-        .iter()
-        .filter_map(|v| match v {
-            Value::String(s) => Some(s.clone()),
-            _ => None,
-        })
-        .collect()
+/// Rules in document order, and which of them a family name calls for.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Rules {
+    rules: Vec<Rule>,
+    /// By a name, the rules that do nothing to a pattern without it, or
+    /// without one of several such names, by number.
+    by_family: HashMap<Name, Vec<usize>, Seed>,
+    /// The other rules.
+    always: Vec<usize>,
 }
 
-/// Edits `list` at the marked value `mark` or at its ends, as Fontconfig's
-/// modes do, and returns where later edits of the rule act: after
-/// `assign`, the first value it inserted; after `assign_replace`,
-/// `delete`, or `delete_all`, no value. O(n + v) for n values in the list
-/// and v inserted.
-fn apply<T>(list: &mut Vec<T>, mark: Option<usize>, mode: Mode, values: Vec<T>) -> Option<usize> {
-    let count = values.len();
-    match (mode, mark) {
-        (Mode::Assign, Some(at)) => {
-            list.splice(at..=at, values);
-            (count > 0).then_some(at)
+impl Rules {
+    /// Adds `rule` after the others. O(its steps and values) expected.
+    pub fn push(&mut self, rule: Rule) {
+        let number = self.rules.len();
+        let mut tests = rule.steps.iter().map_while(|step| match step {
+            Step::Test(test) => Some(test),
+            Step::Edit(_) => None,
+        });
+        match tests.find(|test| test.needs_family()) {
+            Some(test) => {
+                for value in &test.values {
+                    if let Value::String(name) = value {
+                        let rules = self.by_family.entry(name.clone()).or_default();
+                        rules.push(number);
+                    }
+                }
+            }
+            None => self.always.push(number),
         }
-        (Mode::Assign | Mode::AssignReplace, _) => {
-            *list = values;
-            None
+        self.rules.push(rule);
+    }
+
+    /// The number of rules.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    /// Tries every rule on `pattern` in order. O(r × t) for r rules of cost
+    /// t.
+    #[cfg(test)]
+    pub fn try_every(&self, pattern: &mut Pattern, request: Option<&Pattern>) {
+        for rule in &self.rules {
+            rule.run(pattern, request);
         }
-        (Mode::Prepend, Some(at)) => {
-            list.splice(at..at, values);
-            Some(at + count)
+    }
+
+    /// Applies the rules to `pattern` in order; `request` is the edited
+    /// request pattern for font rules, whose tests may read it. A rule that
+    /// needs a family is due from when the pattern first holds it, and is
+    /// passed over if its turn comes before, when its test would fail; so
+    /// the edits are those of trying every rule. O(r / 64 + v + c × t)
+    /// expected for r rules, v families the pattern ever holds, and c rules
+    /// that are due, each with tests and edits of cost t ([`Rule::run`]).
+    pub fn apply(&self, pattern: &mut Pattern, request: Option<&Pattern>) {
+        let needing = |name: &Name| self.by_family.get(name).into_iter().flatten();
+        // A bit for each rule that is due.
+        let mut due = vec![0u64; self.rules.len().div_ceil(64)];
+        let present = pattern.family.iter().flat_map(needing);
+        for &rule in self.always.iter().chain(present) {
+            due[rule / 64] |= 1 << (rule % 64);
         }
-        (Mode::Prepend | Mode::PrependFirst, _) => {
-            list.splice(0..0, values);
-            mark.map(|at| at + count)
-        }
-        (Mode::Append, Some(at)) => {
-            list.splice(at + 1..at + 1, values);
-            Some(at)
-        }
-        (Mode::Append | Mode::AppendLast, _) => {
-            list.extend(values);
-            mark
-        }
-        (Mode::Delete, Some(at)) => {
-            list.remove(at);
-            None
-        }
-        (Mode::Delete | Mode::DeleteAll, _) => {
-            list.clear();
-            None
+        for word in 0..due.len() {
+            while due[word] != 0 {
+                let number = 64 * word + due[word].trailing_zeros() as usize;
+                due[word] &= due[word] - 1;
+                let rule = &self.rules[number];
+                if rule.run(pattern, request) {
+                    let added = rule.added().flat_map(needing);
+                    for &later in added.filter(|&&later| later > number) {
+                        due[later / 64] |= 1 << (later % 64);
+                    }
+                }
+            }
         }
     }
 }
@@ -384,35 +435,31 @@ impl Select {
     }
 }
 
-/// Fontconfig's weight of CSS weight `weight`: linear between the weights
-/// of Fontconfig's named constants (thin 0 at 100, extralight 40 at 200,
-/// light 50 at 300, demilight 55 at 350, book 75 at 380, regular 80 at
-/// 400, medium 100 at 500, demibold 180 at 600, bold 200 at 700, extrabold
-/// 205 at 800, black 210 at 900, extrablack 215 at 1.000). O(1).
+/// Fontconfig's weight of CSS weight `weight`: that of `thin` up to 100, of
+/// `extrablack` from 1.000, and between them straight from each bend below
+/// to the next, which gives what Fontconfig 2.18.4 converts every eighth of
+/// a weight from 0 to 1.100 to. O(1).
 pub(crate) fn fontconfig_weight(weight: f32) -> f64 {
-    const POINTS: [(f64, f64); 13] = [
-        (0.0, 0.0),
+    const BENDS: [(f64, f64); 9] = [
         (100.0, 0.0),
         (200.0, 40.0),
-        (300.0, 50.0),
         (350.0, 55.0),
         (380.0, 75.0),
         (400.0, 80.0),
         (500.0, 100.0),
         (600.0, 180.0),
         (700.0, 200.0),
-        (800.0, 205.0),
-        (900.0, 210.0),
         (1000.0, 215.0),
     ];
-    let weight = f64::from(weight).clamp(0.0, 1000.0);
-    for pair in POINTS.windows(2) {
-        let ((x0, y0), (x1, y1)) = (pair[0], pair[1]);
-        if weight <= x1 {
-            return y0 + (weight - x0) * (y1 - y0) / (x1 - x0);
+    let weight = f64::from(weight);
+    match BENDS.iter().position(|&(css, _)| weight < css) {
+        Some(0) => 0.0,
+        Some(next) => {
+            let ((from, low), (to, high)) = (BENDS[next - 1], BENDS[next]);
+            low + (weight - from) * (high - low) / (to - from)
         }
+        None => 215.0,
     }
-    215.0
 }
 
 /// Fontconfig's width range of a face: a `wdth` axis's range as it is,
@@ -454,24 +501,18 @@ fn fontconfig_slant(face: &FaceRecord) -> Vec<f64> {
 /// O(p × v).
 fn pattern_matches(pattern: &FontPattern, face: &FaceRecord) -> bool {
     pattern.elements.iter().all(|(property, values)| {
-        let names = |names: Vec<&str>| -> Vec<String> {
-            names.into_iter().map(|name| fold(name, true)).collect()
-        };
         values.iter().all(|value| match (property, value) {
             (FontProperty::Family, Value::String(s)) => {
-                names(face.family_names().collect()).contains(&fold(s, true))
+                face.family_names().any(|name| Name::new(name) == *s)
             }
-            (FontProperty::Style, Value::String(s)) => names(
-                [
-                    face.typographic_subfamily(),
-                    face.subfamily(),
-                    face.wws_subfamily(),
-                ]
-                .into_iter()
-                .flatten()
-                .collect(),
-            )
-            .contains(&fold(s, true)),
+            (FontProperty::Style, Value::String(s)) => [
+                face.typographic_subfamily(),
+                face.subfamily(),
+                face.wws_subfamily(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|name| Name::new(name) == *s),
             (FontProperty::Weight, Value::Number(n)) => {
                 let (low, high) = (
                     fontconfig_weight(face.weight.min),
@@ -487,7 +528,7 @@ fn pattern_matches(pattern: &FontPattern, face: &FaceRecord) -> bool {
             (FontProperty::Color, Value::Bool(b)) => face.color.any() == *b,
             (FontProperty::Variable, Value::Bool(b)) => (face.axes.0 != 0) == *b,
             // Fontconfig's `outline` is a scalable outline face; its
-            // `scalable` also takes colour faces (`fcfreetype.c`).
+            // `scalable` also takes colour faces.
             (FontProperty::Outline, Value::Bool(b)) => face.outlines == *b,
             (FontProperty::Scalable, Value::Bool(b)) => (face.outlines || face.color.any()) == *b,
             _ => false,

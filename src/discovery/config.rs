@@ -1,5 +1,5 @@
 //! The Fontconfig configuration subset (`docs/design.md`, Discovery,
-//! Configuration), read as Fontconfig 2.15 reads it (`fonts-conf(5)`, `fcxml.c`).
+//! Configuration), read as Fontconfig reads it (`fonts-conf(5)`).
 //!
 //! [`Config::load`] reads a root file, `/etc/fonts/fonts.conf` by default,
 //! and its `<include>` tree. An include names a file or a directory, whose
@@ -30,8 +30,9 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use super::Environment;
+use super::matching::Name;
 use super::rules::{
-    Compare, Edit, EditProperty, FontPattern, FontProperty, Mode, Qual, Rule, Select, Step, Test,
+    Compare, Edit, FontPattern, FontProperty, Mode, Qual, Rule, Rules, Select, Step, Test,
     TestProperty, Value,
 };
 use crate::xml::{self, Element, Node};
@@ -78,8 +79,8 @@ pub struct Diagnostics {
 pub struct Config {
     /// The `<dir>` directories, absolute, in document order.
     pub directories: Vec<PathBuf>,
-    pub(crate) pattern_rules: Vec<Rule>,
-    pub(crate) font_rules: Vec<Rule>,
+    pub(crate) pattern_rules: Rules,
+    pub(crate) font_rules: Rules,
     pub(crate) select: Select,
     pub diagnostics: Diagnostics,
 }
@@ -120,8 +121,7 @@ impl Config {
 }
 
 /// `path` made absolute against the current directory and cleaned of `.`
-/// and `..` components lexically, as Fontconfig's `FcStrCanonFilename`.
-/// O(length).
+/// and `..` components lexically, as Fontconfig cleans one. O(length).
 pub(crate) fn absolute(path: &Path) -> PathBuf {
     let cwd = || std::env::current_dir().ok();
     let joined = match path.is_relative().then(cwd).flatten() {
@@ -141,9 +141,8 @@ pub(crate) fn absolute(path: &Path) -> PathBuf {
     out
 }
 
-/// `text` with a leading `~` replaced by the home directory, as
-/// Fontconfig's `FcStrCopyFilename`; `None` when it uses a home there is
-/// not. O(length).
+/// `text` with a leading `~` replaced by the home directory; `None` when it
+/// uses a home there is not. O(length).
 fn expand_home(text: &str, home: Option<&Path>) -> Option<PathBuf> {
     match text.strip_prefix('~') {
         Some(rest) => {
@@ -167,15 +166,17 @@ fn text(element: &Element) -> String {
         .collect()
 }
 
-/// Fontconfig's boolean words (`FcNameBool`): `t`, `y`, `1`, `on` and `f`,
-/// `n`, `0`, `off`, by their first letters.
+/// The boolean that `text` writes, `true` or `false` in `fonts-conf(5)`, by
+/// its first letter in any case, as Fontconfig reads one: `t`, `y`, or `1`,
+/// or `on`, and `f`, `n`, or `0`, or `of`; `None` for another. Blanks before
+/// it are skipped, where Fontconfig 2.18.4 warns and reads `false`. O(b)
+/// for b blanks.
 fn boolean(text: &str) -> Option<bool> {
-    let text = text.trim().to_ascii_lowercase();
-    match text.as_bytes() {
-        [b't' | b'y' | b'1', ..] => Some(true),
-        [b'f' | b'n' | b'0', ..] => Some(false),
-        [b'o', b'n', ..] => Some(true),
-        [b'o', b'f', b'f', ..] => Some(false),
+    let word = text.trim_ascii_start().as_bytes();
+    let letter = |at: usize| word.get(at).map(u8::to_ascii_lowercase);
+    match (letter(0)?, letter(1)) {
+        (b't' | b'y' | b'1', _) | (b'o', Some(b'n')) => Some(true),
+        (b'f' | b'n' | b'0', _) | (b'o', Some(b'f')) => Some(false),
         _ => None,
     }
 }
@@ -222,12 +223,21 @@ fn constant(name: &str) -> Option<f64> {
 fn value(element: &Element) -> Option<Value> {
     let content = text(element);
     match element.name.as_str() {
-        "string" => Some(Value::String(content)),
+        "string" => Some(Value::String(Name::new(&content))),
         "int" | "double" => content.trim().parse().ok().map(Value::Number),
         "bool" => boolean(&content).map(Value::Bool),
         "const" => constant(content.trim()).map(Value::Number),
         _ => None,
     }
+}
+
+/// What `read` finds in each of `values`, `None` when one is no value or
+/// not of its type. O(values).
+fn typed<T>(
+    values: impl Iterator<Item = Option<Value>>,
+    read: impl Fn(Value) -> Option<T>,
+) -> Option<Vec<T>> {
+    values.map(|value| value.and_then(&read)).collect()
 }
 
 /// Which rules a `<match>` joins.
@@ -250,7 +260,8 @@ struct Loader<'a> {
 
 impl Loader<'_> {
     /// Reads the file or directory at `path`, `depth` includes below the
-    /// root. O(its bytes and those of its includes).
+    /// root. O(its bytes and those of its includes), and O(e log e) for a
+    /// directory of e entries.
     fn file(&mut self, path: &Path, depth: usize) {
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
         if !self.read.insert(canonical) {
@@ -266,9 +277,8 @@ impl Loader<'_> {
                 .filter_map(|entry| {
                     let name = entry.ok()?.file_name();
                     let bytes = name.as_encoded_bytes();
-                    let wanted = bytes.first().is_some_and(u8::is_ascii_digit)
-                        && bytes.len() > 5
-                        && bytes.ends_with(b".conf");
+                    let wanted =
+                        bytes.first().is_some_and(u8::is_ascii_digit) && bytes.ends_with(b".conf");
                     wanted.then(|| path.join(name))
                 })
                 .collect();
@@ -399,8 +409,8 @@ impl Loader<'_> {
 
     /// `<alias>`: a test of its families, then `prepend` of `<prefer>`,
     /// `append` of `<accept>`, and `append_last` of `<default>`, in that
-    /// order and the first non-empty one of each kind, as Fontconfig's
-    /// `FcParseAlias` builds them. O(children).
+    /// order and the first non-empty one of each kind, as Fontconfig takes
+    /// them. O(children).
     fn alias(&mut self, element: &Element) {
         let mut tests = Vec::new();
         let mut families = Vec::new();
@@ -409,7 +419,7 @@ impl Loader<'_> {
         for child in element.elements() {
             let (mode, kind) = match child.name.as_str() {
                 "family" => {
-                    families.push(Value::String(text(child)));
+                    families.push(Value::String(Name::new(&text(child))));
                     continue;
                 }
                 "test" => {
@@ -431,17 +441,13 @@ impl Loader<'_> {
                     continue;
                 }
             };
-            let values: Vec<Value> = child
+            let names: Vec<Name> = child
                 .elements()
                 .filter(|family| family.name == "family")
-                .map(|family| Value::String(text(family)))
+                .map(|family| Name::new(&text(family)))
                 .collect();
-            if !values.is_empty() && kinds[kind].is_none() {
-                kinds[kind] = Some(Step::Edit(Edit {
-                    property: EditProperty::Family,
-                    mode,
-                    values,
-                }));
+            if !names.is_empty() && kinds[kind].is_none() {
+                kinds[kind] = Some(Step::Edit(Edit::Family(mode, names)));
             }
         }
         let edits: Vec<Step> = kinds.into_iter().flatten().collect();
@@ -573,19 +579,18 @@ impl Loader<'_> {
     /// An `<edit>`, `None` when dropped. O(its values' bytes).
     fn edit(&mut self, element: &Element, target: Target) -> Option<Edit> {
         let diagnostics = &mut self.config.diagnostics;
-        let property = match (element.attribute("name"), target) {
-            (Some("family"), Target::Pattern) => EditProperty::Family,
-            (Some("hintstyle"), _) => EditProperty::HintStyle,
-            (Some("embeddedbitmap"), _) => EditProperty::EmbeddedBitmap,
-            (Some(_), _) => {
-                diagnostics.skipped_edits += 1;
-                return None;
-            }
-            (None, _) => {
-                diagnostics.invalid += 1;
-                return None;
-            }
+        let Some(property) = element.attribute("name") else {
+            diagnostics.invalid += 1;
+            return None;
         };
+        let written = matches!(
+            (property, target),
+            ("family", Target::Pattern) | ("hintstyle" | "embeddedbitmap", _)
+        );
+        if !written {
+            diagnostics.skipped_edits += 1;
+            return None;
+        }
         let mode = match element.attribute("mode") {
             None | Some("assign") => Mode::Assign,
             Some("assign_replace") => Mode::AssignReplace,
@@ -600,34 +605,27 @@ impl Loader<'_> {
                 return None;
             }
         };
-        if matches!(mode, Mode::Delete | Mode::DeleteAll) {
-            return Some(Edit {
-                property,
-                mode,
-                values: Vec::new(),
-            });
-        }
-        let mut values = Vec::new();
-        for child in element.elements() {
-            let fits = match (value(child), property) {
-                (Some(Value::String(s)), EditProperty::Family) => Some(Value::String(s)),
-                (Some(Value::Number(n)), EditProperty::HintStyle) => Some(Value::Number(n)),
-                (Some(Value::Bool(b)), EditProperty::EmbeddedBitmap) => Some(Value::Bool(b)),
+        let deletes = matches!(mode, Mode::Delete | Mode::DeleteAll);
+        let values = element.elements().filter(|_| !deletes).map(value);
+        let edit = match property {
+            "family" => typed(values, |value| match value {
+                Value::String(name) => Some(name),
                 _ => None,
-            };
-            match fits {
-                Some(value) => values.push(value),
-                None => {
-                    diagnostics.skipped_edits += 1;
-                    return None;
-                }
-            }
-        }
-        Some(Edit {
-            property,
-            mode,
-            values,
-        })
+            })
+            .map(|names| Edit::Family(mode, names)),
+            "hintstyle" => typed(values, |value| match value {
+                Value::Number(style) => Some(style),
+                _ => None,
+            })
+            .map(|styles| Edit::HintStyle(mode, styles)),
+            _ => typed(values, |value| match value {
+                Value::Bool(value) => Some(value),
+                _ => None,
+            })
+            .map(|values| Edit::EmbeddedBitmap(mode, values)),
+        };
+        diagnostics.skipped_edits += usize::from(edit.is_none());
+        edit
     }
 
     /// `<selectfont>`: its `<acceptfont>` and `<rejectfont>` globs and
@@ -645,8 +643,7 @@ impl Loader<'_> {
             for selector in list.elements() {
                 match selector.name.as_str() {
                     "glob" => {
-                        // As Fontconfig's `FcConfigGlobAdd` takes it
-                        // (`FcStrCopyFilename`): `~` expanded, then made
+                        // As Fontconfig takes it: `~` expanded, then made
                         // absolute against the current directory and
                         // cleaned, so a relative glob such as `*.pcf.gz`
                         // matches only below that directory.
