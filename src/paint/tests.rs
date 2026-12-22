@@ -66,6 +66,19 @@ fn run(ops: &[Op], width: u32, height: u32, space: Space) -> Picture {
     execute(ops, area(width, height), space, SIZE).expect("the picture renders")
 }
 
+/// The plan of drawing `ops` over all of `area`.
+fn plan(ops: &[Op], area: Raster, space: Space) -> Plan<'_> {
+    let surface = Surface::new(ops, area, space, SIZE).unwrap();
+    Plan::new(ops, &surface, surface.area, &mut unlimited()).unwrap()
+}
+
+fn unlimited() -> Canvas {
+    Canvas {
+        limit: u64::MAX,
+        ..Canvas::default()
+    }
+}
+
 /// Asserts each pixel of `picture` lies within `tolerance` of one of the
 /// references `expected` gives for it, sampled at its centre and nudged
 /// 1/64 px each way, so a pixel on a gradient's discontinuity may take
@@ -88,6 +101,11 @@ fn check(picture: &Picture, tolerance: f64, expected: impl Fn(f64, f64) -> [f64;
             );
         }
     }
+}
+
+/// Source `s` composited onto backdrop `d` under `mode`, both premultiplied.
+fn composite(mode: Mode, s: Pixel, d: Pixel) -> Pixel {
+    Block::splat(s).onto(&Block::splat(d), mode).get(5)
 }
 
 fn fill(paint: Paint) -> Op {
@@ -284,8 +302,7 @@ fn every_mode_matches_its_formula() {
                         let premultiplied = |c: [f64; 3], a: f64| {
                             [c[0] * a, c[1] * a, c[2] * a, a].map(|v| v as f32)
                         };
-                        let got =
-                            blend::composite(mode, premultiplied(cs, sa), premultiplied(cb, da));
+                        let got = composite(mode, premultiplied(cs, sa), premultiplied(cb, da));
                         let want = reference(mode, cs, sa, cb, da);
                         for k in 0..4 {
                             assert!(
@@ -309,7 +326,7 @@ fn non_separable_modes_stay_finite_on_greys() {
     for mode in [Mode::Hue, Mode::Saturation, Mode::Color, Mode::Luminosity] {
         for &s in &greys {
             for &b in &greys {
-                let got = blend::composite(
+                let got = composite(
                     mode,
                     [s as f32, s as f32, s as f32, 1.0],
                     [b as f32, b as f32, b as f32, 1.0],
@@ -508,6 +525,24 @@ fn a_picture_offset_from_the_origin_covers_its_own_pixels() {
     };
     let picture = execute(&ops, area, Space::Linear, SIZE).unwrap();
     assert_eq!(picture.pixels, [0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0]);
+}
+
+#[test]
+fn a_picture_at_the_end_of_the_device_pixels_draws_those_there_are() {
+    for x in (0..20).map(|k| i32::MAX - k) {
+        let area = Raster {
+            x,
+            y: 0,
+            width: 20,
+            height: 2,
+        };
+        let picture = execute(&[fill(Paint::Solid([1.0; 4]))], area, Space::Linear, SIZE).unwrap();
+        for row in picture.pixels.chunks(4 * 20) {
+            let there = 4 * (i32::MAX - x) as usize;
+            assert!(row[..there].iter().all(|&v| v == 255), "{x}: {row:?}");
+            assert!(row[there..].iter().all(|&v| v == 0), "{x}: {row:?}");
+        }
+    }
 }
 
 // Colour lines.
@@ -977,20 +1012,32 @@ fn limits_abandon_the_picture() {
         execute(&ops, area(1, 1), Space::Linear, SIZE),
         Err(Error::Depth)
     );
-    assert_eq!(
-        execute(&[], area(4097, 1), Space::Linear, SIZE),
-        Err(Error::Size)
-    );
-    // Layers of 4.096² take 4 MiB each in a part of 64 rows, the least:
-    // sixteen fit the 64 MiB.
+    for (width, height) in [(4097, 1), (u32::MAX, u32::MAX)] {
+        assert_eq!(
+            execute(&[], area(width, height), Space::Linear, SIZE),
+            Err(Error::Size)
+        );
+    }
+    // Ten layers of a band's 4.096 × 32 pixels, which the least part of 64
+    // rows still draws, take 20 MiB, or half where their content paints half
+    // the width, over a picture with something in it.
     let whole = || fill(Paint::Solid([1.0; 4]));
-    let nested = |n: usize| {
-        let mut ops: Vec<Op> = (0..n).flat_map(|_| [push(), whole()]).collect();
-        ops.extend((0..n).map(|_| Op::Pop));
-        work(&ops, area(4096, 4096), Space::Linear, SIZE, 0).map(|_| ())
+    let nested = |content: Op, left: u64| {
+        let mut ops = vec![whole()];
+        ops.extend((0..10).flat_map(|_| [push(), content.clone()]));
+        ops.extend((0..10).map(|_| Op::Pop));
+        let mut surface = Surface::new(&ops, area(4096, 4096), Space::Linear, SIZE)?;
+        surface.images = MEMORY - left;
+        surface.run(&ops, &mut 0, None)
     };
-    assert_eq!(nested(16), Ok(()));
-    assert_eq!(nested(17), Err(Error::Memory));
+    assert_eq!(nested(whole(), 20 << 20), Ok(()));
+    assert_eq!(nested(whole(), (20 << 20) - 1), Err(Error::Memory));
+    let half = || Op::Fill {
+        shape: Some(rectangle(1024.0, 0.0, 3072.0, 4096.0)),
+        paint: Paint::Solid([1.0; 4]),
+    };
+    assert_eq!(nested(half(), 10 << 20), Ok(()));
+    assert_eq!(nested(half(), (10 << 20) - 1), Err(Error::Memory));
     // Groups closed in turn free their layers.
     let mut ops = Vec::new();
     for _ in 0..8 {
@@ -1013,11 +1060,11 @@ fn limits_abandon_the_picture() {
         execute(&ops, area(1, 1), Space::Linear, SIZE),
         Err(Error::Memory)
     );
-    // 2³⁰ pixel operations: a 1.024² picture's own surface and 1.023
-    // whole fills of it.
-    let ops: Vec<Op> = (0..1023).map(|_| whole()).collect();
+    // 2³⁰ pixel operations: a 1.024² picture's own surface and 1.022
+    // whole fills of it, which count more to read.
+    let ops: Vec<Op> = (0..1022).map(|_| whole()).collect();
     assert!(execute(&ops, area(1024, 1024), Space::Linear, SIZE).is_ok());
-    let ops: Vec<Op> = (0..1024).map(|_| whole()).collect();
+    let ops: Vec<Op> = (0..1023).map(|_| whole()).collect();
     assert_eq!(
         execute(&ops, area(1024, 1024), Space::Linear, SIZE),
         Err(Error::Work)
@@ -1074,6 +1121,16 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
     assert!(walked(400) < max_fill_work(1024.0) && walked(400) > max_fill_work(16.0));
     assert_eq!(draw(zigzag(400), 1024.0), Ok(()));
     assert_eq!(draw(zigzag(400), 16.0), Err(Error::Fill));
+    // It takes what the picture took before it, and the lines made of it.
+    let op = Op::Fill {
+        shape: Some(zigzag(400)),
+        paint: Paint::Solid([1.0; 4]),
+    };
+    let before = plan::reading(std::slice::from_ref(&op)) + 1024 * 1024;
+    let mut spent = 0;
+    let drawn = execute_spent(&[op], area(1024, 1024), Space::Linear, 16.0, &mut spent);
+    assert_eq!(drawn, Err(Error::Fill));
+    assert!((before..before + 1600).contains(&spent), "{spent}");
     // 40.000 lines, 1,3 × 10⁹, pass the limit up to 3.196 px, as a clip
     // too, and from there the picture's budget, the smaller, at any size.
     assert!(walked(40_000) > max_fill_work(3196.0) && walked(40_000) > MAX_WORK);
@@ -1089,225 +1146,58 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
         execute(&ops, area(1024, 1024), Space::Linear, 2048.0),
         Err(Error::Fill)
     );
-    // The charge comes before the coverage: the rasterizer stops making
-    // lines once they pass the fill's limit, and resolves no band; past
-    // what is left of the picture's budget instead, the picture's limit.
-    let extent = Bounds {
-        x0: 0,
-        y0: 0,
-        x1: 1024,
-        y1: 1024,
-    };
-    let mut rasterizer = Rasterizer::default();
+    // Planning stops making lines once they pass the fill's limit.
     let shape = zigzag(40_000);
-    let bounds = shape.pixels().intersect(&extent);
-    assert_eq!(
-        rasterizer.rasterize(&shape, bounds, bounds, MAX_WORK, max_fill_work(16.0), true),
-        Err(Error::Fill)
-    );
-    assert!(rasterizer.lines.len() < 1000, "{}", rasterizer.lines.len());
-    assert!(rasterizer.cover.values().is_empty());
-    assert_eq!(
-        rasterizer.rasterize(&shape, bounds, bounds, 1 << 24, max_fill_work(4096.0), true),
-        Err(Error::Work)
-    );
-    // Counted alone, within the picture, it takes what walking it takes
-    // and the cells of its 10 × 1.024 px bounds, one band of rows, less
-    // than its strips, whose tiles cover 16 px a row and whose lines each
-    // cross all 64 tile rows, and 8 for each of those 64 hits a line that
-    // tiling them gathered.
+    let mut out = Vec::new();
+    let most = max_fill_work(16.0);
+    assert_eq!(plan::lines(&shape, shape.pixels(), most, &mut out), None);
+    assert!(out.len() < 1000, "{}", out.len());
+    // Counted alone, within the picture, it takes what walking it takes and
+    // the pixels of its 10 × 1.024 px bounds.
     let op = Op::Fill {
         shape: Some(zigzag(400)),
         paint: Paint::Solid([1.0; 4]),
     };
-    let banded = walked(400) + 10 * 1024 * 16;
-    assert_eq!(
-        fill_work(&[op], area(1024, 1024)),
-        banded + CROSSING * 400 * 64
-    );
-    // Within a limit its bands fit but tiling them could pass, it does not
-    // tile them, and counts its bands alone.
-    let mut rasterizer = Rasterizer::default();
-    let shape = zigzag(400);
-    let bounds = shape.pixels().intersect(&extent);
-    assert!(matches!(
-        rasterizer.count(&shape, bounds, &(0..1024), banded),
-        Ok((work, Fill::Bands(_))) if work == banded
-    ));
-    // A picture-wide square, supersampled, fills as strips: the walks of
-    // its two sides, each 4.096 raster rows in four pieces, and of its top
-    // edge, in four pieces too, which strips take though it covers
-    // nothing; 8 for each of their hits on the 64 tile rows, 16 for each
-    // side's piece and one for each of the top's; and the cells of the
-    // strips' tiles, the top row's 64 and the sides' 63 more each. In
-    // bands, of five of up to 252 rows, it would take its sides' walks, 8
-    // for each piece each band after the first sets up again, and every
-    // cell.
-    let wide = Shape {
-        supersample: true,
-        ..rectangle(0.0, 0.0, 1024.0, 1024.0)
-    };
-    let op = Op::Fill {
-        shape: Some(wide),
-        paint: Paint::Solid([1.0; 4]),
-    };
-    let pieces = 2 * 4;
-    let banded = pieces * CROSSING * (1 + 1024) + CROSSING * pieces * (5 - 1) + 1024 * 1024 * 16;
-    let tiles = 64 + 2 * 63;
-    let expected =
-        (pieces + 4) * CROSSING * (1 + 1024) + CROSSING * (pieces * 16 + 4) + tiles * 16 * 16 * 16;
-    assert_eq!(fill_work(&[op], area(1024, 1024)), expected);
-    assert!(expected < banded / 19);
-}
-
-/// The coverage of `shape`, supersampled, within `extent` as bands of up
-/// to `band` rows fill it, one job each: its lines within its bounds, as
-/// the rasterizer makes them for bands. O(p + l × b + c + r) for p points,
-/// l lines, b bands, c cells crossed, and r raster pixels.
-fn banded(shape: &Shape, extent: Bounds, band: usize) -> Vec<u8> {
-    let bounds = shape.pixels().intersect(&extent);
-    let (width, height) = (bounds.width(), bounds.height());
-    let unit = f64::from(UNIT * 4);
-    let at = |[x, y]: [i32; 2]| {
-        [
-            f64::from((x - bounds.x0 * UNIT) * 4),
-            f64::from((y - bounds.y0 * UNIT) * 4),
-        ]
-    };
-    let mut lines = Vec::new();
-    for contour in shape.polygons.contours() {
-        for (index, &point) in contour.iter().enumerate() {
-            let next = contour[(index + 1) % contour.len()];
-            let (right, bottom) = (width as f64 * unit, height as f64 * unit);
-            clip_edge(
-                at(point),
-                at(next),
-                right,
-                [0.0, bottom],
-                |from, to, past| {
-                    if !past {
-                        crate::raster::push_line(&mut lines, from, to);
-                    }
-                },
-            );
-        }
-    }
-    let (mut batch, mut executor) = (RasterBatch::default(), CpuRasterizer::default());
-    let mut cover = vec![0; width * height];
-    for top in (0..height).step_by(band) {
-        let rows = band.min(height - top) as u32;
-        batch.clear();
-        let offset = [0, top as i32 * UNIT * 4];
-        batch.push(width as u32, rows, shape.rule, true, 0, &lines, offset);
-        executor.job(&batch, 0, &mut cover[top * width..], width);
-    }
-    cover
+    assert_eq!(fill_work(&[op], area(1024, 1024)), walked(400) + 10 * 1024);
 }
 
 #[test]
-fn strips_cover_a_supersampled_fill_as_its_bands_do() {
-    let unit = |v: f64| (v * 256.0).round() as i32;
-    let shape = |contours: &[Vec<[f64; 2]>], rule| {
-        let mut polygons = Polygons::default();
-        for contour in contours {
-            polygons
-                .points
-                .extend(contour.iter().map(|&[x, y]| [unit(x), unit(y)]));
-            polygons.ends.push(polygons.points.len());
-        }
-        Shape {
-            polygons,
-            rule,
-            supersample: true,
+fn long_thin_shapes_stay_far_within_the_picture_limit() {
+    // A line 2 px high through `points`, supersampled.
+    let thin = |points: Vec<[f64; 2]>| {
+        let edge = |down: f64| points.iter().map(move |&[x, y]| [x, y + down]);
+        let around = edge(0.0).chain(edge(2.0).rev());
+        let points: Vec<_> = around
+            .map(|p| p.map(|v| (v * 256.0).round() as i32))
+            .collect();
+        Op::Fill {
+            shape: Some(Shape {
+                polygons: Polygons {
+                    ends: vec![points.len()],
+                    points,
+                },
+                rule: FillRule::NonZero,
+                supersample: true,
+            }),
+            paint: Paint::Solid([0.0, 0.0, 0.0, 1.0]),
         }
     };
-    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-    // A frame, its inner edges reversed, whose horizontal edges part the
-    // windings of tile rows 1 and 62 at 20,5 and 979,5 px; a polygon past
-    // every side of the picture; and stars of random points around it.
-    let mut inner = rect(20.5, 20.5, 1003.5, 979.5);
-    inner.reverse();
-    let mut shapes = vec![
-        shape(&[rect(0.5, 0.5, 1023.5, 999.5), inner], FillRule::NonZero),
-        shape(
-            &[vec![
-                [-300.0, -200.0],
-                [1500.0, 90.3],
-                [1300.0, 1300.0],
-                [-80.0, 700.0],
-            ]],
-            FillRule::NonZero,
-        ),
-    ];
-    let mut seed = 0x2545_f491_u32;
-    let mut random = |range: f64| {
-        seed ^= seed << 13;
-        seed ^= seed >> 17;
-        seed ^= seed << 5;
-        f64::from(seed % 1_000_000) / 1e6 * range - 200.0
+    let diagonals = |count: u32, side: f64| -> Vec<Op> {
+        let line = |i: u32| thin(vec![[0.0, 3.0 * f64::from(i)], [side, side]]);
+        (0..count).map(line).collect()
     };
-    for rule in [FillRule::NonZero, FillRule::EvenOdd, FillRule::EvenOdd] {
-        let star: Vec<[f64; 2]> = (0..31).map(|_| [random(1500.0), random(1400.0)]).collect();
-        shapes.push(shape(&[star], rule));
-    }
-    let extents = [
-        Bounds {
-            x0: 0,
-            y0: 0,
-            x1: 1024,
-            y1: 1000,
-        },
-        Bounds {
-            x0: 3,
-            y0: 5,
-            x1: 1021,
-            y1: 997,
-        },
-        Bounds {
-            x0: -40,
-            y0: 100,
-            x1: 660,
-            y1: 617,
-        },
-        Bounds {
-            x0: 0,
-            y0: 0,
-            x1: 300,
-            y1: 1500,
-        },
-    ];
-    let mut rasterizer = Rasterizer::default();
-    for shape in &shapes {
-        for extent in extents {
-            let bounds = shape.pixels().intersect(&extent);
-            assert!(!bounds.is_empty(), "{extent:?} covers part of {shape:?}");
-            let rows = 0..bounds.height();
-            let (_, fill) = rasterizer.count(shape, bounds, &rows, u64::MAX).unwrap();
-            assert_eq!(fill, Fill::Strips, "{extent:?}");
-            let whole = banded(shape, extent, 252);
-            assert!(whole == banded(shape, extent, 13), "{extent:?}");
-            // All its rows, and some, as strips and, of a few, as bands.
-            for (from, to) in [(0, 0), (0, 200), (7, 133), (130, 5), (90, 91)] {
-                let drawn = Bounds {
-                    y0: bounds.y0 + from,
-                    y1: bounds.y1 - to,
-                    ..bounds
-                };
-                if drawn.is_empty() {
-                    continue;
-                }
-                rasterizer
-                    .rasterize(shape, bounds, drawn, u64::MAX, u64::MAX, true)
-                    .unwrap();
-                for y in drawn.y0..drawn.y1 {
-                    let row = &whole[(y - bounds.y0) as usize * bounds.width()..];
-                    assert!(
-                        rasterizer.cover.span(y, bounds.x0, bounds.x1) == &row[..bounds.width()],
-                        "{extent:?}, row {y} of {drawn:?}"
-                    );
-                }
-            }
-        }
+    let graph = |of: usize| {
+        let at = |i: usize| [i * 64, (i * 37 + of * 11) % 64 * 64].map(|v| v as f64);
+        thin((0..=64).map(at).collect())
+    };
+    for (ops, side) in [
+        (diagonals(6, 4096.0), 4096),
+        ((0..8).map(graph).collect(), 4096),
+        (diagonals(70, 512.0), 512),
+    ] {
+        let size = side as f32;
+        let taken = work(&ops, area(side, side), Space::Linear, size, 0).unwrap();
+        assert!(taken < max_work(size) / 4, "{side}: {taken}");
     }
 }
 
@@ -1329,96 +1219,309 @@ fn a_shape_resolves_only_the_rows_its_layer_holds() {
         solid(&mask),
         Op::Pop,
     ];
-    let mut rasterizer = Rasterizer::default();
-    let mut cover = |shape: &Shape, rows| {
-        let count = rasterizer.count(shape, shape.pixels(), &rows, u64::MAX);
-        count.unwrap().0
-    };
-    // The surface, both coverages, and the 2 rows of both layers cleared
-    // and filled, then composited.
-    let shapes = cover(&tall, 10..12) + cover(&mask, 0..2);
+    let walk = |shape| plan::lines(shape, shape.pixels(), u64::MAX, &mut Vec::new()).unwrap();
+    // Reading the operations, the surface, both shapes' lines, and the 2
+    // rows of both layers cleared and covered, then composited.
+    let read = plan::reading(&ops);
     assert_eq!(
         work(&ops, area(64, 64), Space::Linear, SIZE, 0),
-        Ok(64 * 64 + shapes + 5 * 2 * 64)
+        Ok(read + 64 * 64 + walk(&tall) + walk(&mask) + 5 * 2 * 64)
     );
-    // Bands resolve those rows alone.
-    let (bounds, limit) = (tall.pixels(), u64::MAX);
-    let drawn = Bounds {
-        y0: 10,
-        y1: 12,
-        ..bounds
-    };
-    let work = rasterizer.rasterize(&tall, bounds, drawn, limit, limit, true);
-    assert!(matches!(
-        rasterizer.count(&tall, bounds, &(10..12), limit),
-        Ok((counted, Fill::Bands(_))) if work == Ok(counted)
-    ));
-    assert_eq!(rasterizer.cover.window(), drawn);
 }
 
 #[test]
-fn strips_take_no_more_memory_than_a_band_s_scratch() {
-    // A block whose top edge saws up and down in n short lines, each a hit
-    // on one tile row: its strips, the top and bottom rows' 64 tiles and
-    // the sides', count far less than its bands' every cell, but at 2 hits
-    // a line, besides one for each 64 rows its walks count, at 280 bytes
-    // each, its tiling could pass the 16 MiB scratch from about 29.200
-    // lines, so it then keeps bands.
-    let saw = |n: i32| {
-        let mut points: Vec<[i32; 2]> = (0..=n)
-            .map(|i| {
-                let x = i64::from(i) * 1024 * 256 / i64::from(n);
-                [x as i32, 10 * 256 + i % 2 * 64]
+fn a_picture_of_several_bands_makes_the_lines_of_a_shape_once() {
+    let bar = |x1| Op::Fill {
+        shape: Some(rectangle(-4.5, -9.0, x1, 200.0)),
+        paint: Paint::Solid([1.0; 4]),
+    };
+    let ops = [bar(3.5), bar(5.5)];
+    let kept = |height| {
+        let plan = plan(&ops, area(8, height), Space::Linear);
+        let lines = |step: &plan::Step| match step {
+            plan::Step::Fill { coverage, .. } => coverage.as_ref().unwrap().lines.clone(),
+            step => panic!("{step:?}"),
+        };
+        plan.steps.iter().map(lines).collect::<Vec<_>>()
+    };
+    assert_eq!(kept(BAND as u32), [None, None]);
+    assert_eq!(kept(BAND as u32 + 1), [Some(0..2), Some(2..4)]);
+}
+
+#[test]
+fn each_paint_and_mode_counts_what_it_costs() {
+    let solid = Paint::Solid([1.0; 4]);
+    let image = Paint::Image(ImagePaint {
+        image: Arc::new(Image::new(1, 1, vec![255; 4]).unwrap()),
+        transform: IDENTITY,
+        extend: Extend::Pad,
+    });
+    let line = |stops: usize, extend| ColorLine {
+        stops: (0..stops)
+            .map(|i| Stop {
+                offset: i as f32,
+                color: [1.0; 4],
             })
+            .collect(),
+        extend,
+        interpolation: Interpolation::SrgbStraight,
+    };
+    let linear = |stops, extend| {
+        Paint::Linear(Linear::two_point(
+            [0.0; 2],
+            [8.0, 0.0],
+            line(stops, extend),
+            IDENTITY,
+        ))
+    };
+    let sweep = Paint::Sweep(Sweep {
+        center: [4.0, 2.0],
+        start: 0.0,
+        end: 360.0,
+        line: line(2, Extend::Pad),
+        transform: IDENTITY,
+    });
+    // Of 8 × 4 pixels, without reading them and the picture's own.
+    let of = |ops: &[Op]| {
+        work(ops, area(8, 4), Space::Linear, SIZE, 0).unwrap() - 32 - plan::reading(ops)
+    };
+    for (paint, each) in [
+        (solid.clone(), 1),
+        (linear(13, Extend::Pad), 1),
+        (linear(14, Extend::Pad), 2),
+        (linear(254, Extend::Pad), 3),
+        (linear(2, Extend::Repeat), 2),
+        (sweep, 3),
+        (image.clone(), 8),
+    ] {
+        assert_eq!(of(&[fill(paint.clone())]), each * 32, "{paint:?}");
+    }
+    // A shape's coverage counts the pixels of its bounds, and its paint all
+    // eight of each block, once less.
+    let shaped = |paint| Op::Fill {
+        shape: Some(rectangle(0.0, 0.0, 4.0, 4.0)),
+        paint,
+    };
+    assert_eq!(of(&[shaped(image)]), of(&[shaped(solid.clone())]) + 7 * 32);
+    // A layer and its fill, and its composite.
+    for (mode, each) in [(Mode::Xor, 3), (Mode::Multiply, 4), (Mode::Saturation, 4)] {
+        let ops = [Op::Push(Group::new(mode)), fill(solid.clone()), Op::Pop];
+        assert_eq!(of(&ops), each * 32, "{mode:?}");
+    }
+}
+
+#[test]
+fn a_picture_without_pixels_is_empty() {
+    let ops = [fill(Paint::Solid([1.0; 4]))];
+    for (width, height) in [(0, 0), (0, 3), (3, 0)] {
+        let size = area(width, height);
+        let picture = execute(&ops, size, Space::Linear, SIZE).unwrap();
+        assert_eq!((picture.width, picture.height), (width, height));
+        assert!(picture.pixels.is_empty());
+        assert_eq!(image(&ops, size, SIZE, 0, &mut 0), Ok(Vec::new()));
+    }
+}
+
+#[test]
+fn a_picture_drawn_in_bands_is_the_one_drawn_whole() {
+    let mut seed = 0x2545_f491_u32;
+    let mut random = |range: f64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        f64::from(seed % 1_000_000) / 1e6 * range - 20.0
+    };
+    let mut star = |rule, supersample| {
+        let points: Vec<[i32; 2]> = (0..31)
+            .map(|_| [random(150.0), random(140.0)].map(|v| (v * 256.0).round() as i32))
             .collect();
-        points.extend([[1024 * 256, 1000 * 256], [0, 1000 * 256]]);
-        Shape {
+        Some(Shape {
             polygons: Polygons {
                 ends: vec![points.len()],
                 points,
             },
-            rule: FillRule::NonZero,
-            supersample: true,
+            rule,
+            supersample,
+        })
+    };
+    let paint = |color| Paint::Solid(color);
+    let mut ops = vec![
+        Op::Fill {
+            shape: star(FillRule::NonZero, false),
+            paint: paint([0.9, 0.3, 0.1, 0.8]),
+        },
+        Op::Push(Group {
+            opacity: 0.6,
+            mode: Mode::Multiply,
+            clip: star(FillRule::EvenOdd, true),
+            filter: None,
+        }),
+        Op::Fill {
+            shape: star(FillRule::EvenOdd, true),
+            paint: paint([0.2, 0.7, 0.5, 0.9]),
+        },
+        Op::Mask(MaskKind::Luminance),
+        Op::Fill {
+            shape: star(FillRule::NonZero, false),
+            paint: paint([1.0, 1.0, 1.0, 0.7]),
+        },
+        Op::Pop,
+    ];
+    // Groups that start and end in any band, one in another.
+    for k in 0..12 {
+        let (x, y) = (random(90.0), random(110.0));
+        let shape = |inset| Some(rectangle(x + inset, y, x + 30.0, y + 9.0 * f64::from(k)));
+        let group = |opacity, mode| {
+            Op::Push(Group {
+                opacity,
+                ..Group::new(mode)
+            })
+        };
+        let solid = |inset, color| Op::Fill {
+            shape: shape(inset),
+            paint: paint(color),
+        };
+        ops.extend([
+            group(0.9, Mode::Difference),
+            solid(0.5, [0.8, 0.2, f32::from(k as u8) / 12.0, 0.6]),
+            group(0.7, Mode::SourceAtop),
+            solid(5.0, [0.1, 0.9, 0.4, 1.0]),
+            Op::Pop,
+            Op::Pop,
+        ]);
+    }
+    // A filter makes the picture draw whole, here one that paints nothing
+    // an eight-bit value shows.
+    let faint = filter::Kind::Flood {
+        color: [0.0, 0.0, 0.0, 1e-7],
+    };
+    let mut filtered = Group::new(Mode::SourceOver);
+    filtered.filter = Some(Arc::new(square_filter(4, vec![faint])));
+    let whole: Vec<Op> = ops
+        .iter()
+        .cloned()
+        .chain([Op::Push(filtered), Op::Pop])
+        .collect();
+    for (x, y, width, height) in [(0, 0, 100, 97), (3, -5, 90, 64), (-9, 30, 40, 33)] {
+        let area = Raster {
+            x,
+            y,
+            width,
+            height,
+        };
+        for space in [Space::Linear, Space::Srgb] {
+            let draw = |ops| execute(ops, area, space, SIZE).unwrap();
+            assert!(draw(&ops) == draw(&whole), "{area:?}, {space:?}");
         }
+    }
+}
+
+#[test]
+fn a_layer_that_changes_nothing_draws_as_one_that_is_held() {
+    // Content over pixels nothing has painted, under a clip that covers
+    // it whole, draws into the layer below; under a mask of 1 it keeps its
+    // own.
+    let solid = |x0, color| Op::Fill {
+        shape: Some(rectangle(x0, 1.25, x0 + 6.5, 9.5)),
+        paint: Paint::Solid(color),
     };
-    let extent = Bounds {
-        x0: 0,
-        y0: 0,
-        x1: 1024,
-        y1: 1024,
+    let group = |clip| {
+        Op::Push(Group {
+            opacity: 1.0,
+            mode: Mode::SourceOver,
+            clip,
+            filter: None,
+        })
     };
-    let mut rasterizer = Rasterizer::default();
-    let mut fill = |n| {
-        let shape = saw(n);
-        let bounds = shape.pixels().intersect(&extent);
-        rasterizer
-            .count(&shape, bounds, &(0..bounds.height()), u64::MAX)
-            .unwrap()
-            .1
+    let ops = |mask: bool| {
+        let mut ops = vec![
+            solid(1.5, [0.9, 0.3, 0.1, 0.8]),
+            group(Some(rectangle(10.0, 0.0, 24.0, 12.0))),
+            solid(11.5, [0.2, 0.7, 0.5, 0.9]),
+            solid(14.25, [0.6, 0.1, 0.4, 0.5]),
+        ];
+        if mask {
+            ops.extend([Op::Mask(MaskKind::Alpha), fill(Paint::Solid([1.0; 4]))]);
+        }
+        ops.push(Op::Pop);
+        ops
     };
-    assert_eq!(fill(25_000), Fill::Strips);
-    assert!(matches!(fill(35_000), Fill::Bands(_)));
-    // The lines its strips need beyond its bounds count toward that as
-    // they are made: past the extent's right side, a saw of 200.000 short
-    // edges would each make one there, but it stops making them once its
-    // tiling could pass the scratch.
-    let mut shape = Shape {
-        supersample: true,
-        ..rectangle(0.0, 0.0, 1024.0, 1024.0)
+    for space in [Space::Linear, Space::Srgb] {
+        let layers = |ops: &[Op]| {
+            let layer = |step: &&plan::Step| matches!(step, plan::Step::Layer { .. });
+            let plan = plan(ops, area(24, 12), space);
+            plan.steps.iter().filter(layer).count()
+        };
+        assert_eq!((layers(&ops(false)), layers(&ops(true))), (0, 2));
+        assert_eq!(
+            run(&ops(false), 24, 12, space),
+            run(&ops(true), 24, 12, space)
+        );
+    }
+}
+
+#[test]
+fn rows_encode_as_each_pixel_alone_does() {
+    // Every byte's edges, in light and in values, and the floats beside
+    // them, under several alphas; values no picture holds; and random ones.
+    let mut pixels: Vec<Pixel> = Vec::new();
+    for byte in 0..=255 {
+        let edge = (f64::from(byte) + 0.5) / 255.0;
+        for value in [edge, crate::image::color::srgb_decode(edge)] {
+            for alpha in [1.0, 0.75, 0.2, 0.013] {
+                let near = |ulps: i32| {
+                    let v = value as f32 * alpha;
+                    f32::from_bits((v.to_bits() as i32 + ulps) as u32)
+                };
+                pixels.extend((-3..4).map(|k| [near(k), near(-k), near(4 * k), alpha]));
+                pixels.push([0.5 * alpha, 0.0, alpha, value as f32]);
+            }
+        }
+    }
+    let odd = [f32::NAN, f32::INFINITY, -1.0, -0.0, 0.0, 1e-40, 0.3, 2.0];
+    for i in 0..odd.len().pow(2) {
+        let (c, a) = (odd[i / odd.len()], odd[i % odd.len()]);
+        pixels.push([c, 0.2, odd[(i * 3) % odd.len()], a]);
+    }
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut random = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 40) as f32 / (1 << 24) as f32
     };
-    let points = &mut shape.polygons.points;
-    points.extend((0..200_000).map(|i| [1100 * 256 + i % 2 * 2560, i]));
-    shape.polygons.ends.push(points.len());
-    let bounds = shape.pixels().intersect(&extent);
-    assert!(matches!(
-        rasterizer.count(&shape, bounds, &(0..bounds.height()), u64::MAX),
-        Ok((_, Fill::Bands(_)))
-    ));
-    assert!(
-        rasterizer.beyond.capacity() < 100_000,
-        "{}",
-        rasterizer.beyond.capacity()
-    );
+    pixels.extend((0..100_000).map(|_| {
+        let a = random();
+        [random() * a, random() * random() * a, random(), a]
+    }));
+    pixels.resize(pixels.len().next_multiple_of(LANES), [0.0; 4]);
+    let row: Vec<pixels::Block> = pixels
+        .chunks_exact(LANES)
+        .map(|pixels| {
+            let mut block = pixels::Block::default();
+            (0..LANES).for_each(|i| block.set(i, pixels[i]));
+            block
+        })
+        .collect();
+    for form in [Form::Linear, Form::Srgb, Form::Straight] {
+        let alone: Vec<[u8; 4]> = pixels
+            .iter()
+            .map(|&pixel| pixels::encoded(pixel, form))
+            .collect();
+        for kernel in Kernel::supported() {
+            let mut out = vec![0; pixels.len() * 4];
+            kernel.run(pixels::Encode {
+                row: &row,
+                skip: 0,
+                form,
+                out: &mut out,
+            });
+            for (i, (out, alone)) in out.chunks_exact(4).zip(&alone).enumerate() {
+                let (level, pixel) = (kernel.name(), pixels[i]);
+                assert_eq!(out, alone, "{level}, {form:?}: {pixel:?}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -1452,19 +1555,17 @@ fn the_picture_limit_scales_with_its_size() {
     assert!(max_work(1021.0) < MAX_WORK);
     assert_eq!(max_work(1022.0), MAX_WORK);
     assert_eq!(max_work(1e9), MAX_WORK);
-    // At 16 px a 64² picture takes its own surface and 1.087 whole fills
-    // of it, 4.456.448 pixel operations, and not 1.088; at 1.024 px all.
+    // At 16 px a 64² picture takes its own surface and 1.078 whole fills
+    // of it, within 4.456.448 pixel operations, and not 1.079; at 1.024 px
+    // all.
     let whole = || fill(Paint::Solid([1.0; 4]));
     let fills = |n| (0..n).map(|_| whole()).collect::<Vec<Op>>();
-    assert_eq!(1088 * 64 * 64, max_work(16.0));
     let drawn = |n, size| execute(&fills(n), area(64, 64), Space::Linear, size).map(|_| ());
-    assert_eq!(drawn(1087, 16.0), Ok(()));
-    assert_eq!(drawn(1088, 16.0), Err(Error::Work));
-    assert_eq!(drawn(1088, 1024.0), Ok(()));
-    assert_eq!(
-        work(&fills(1087), area(64, 64), Space::Srgb, 16.0, 0),
-        Ok(max_work(16.0))
-    );
+    assert_eq!(drawn(1078, 16.0), Ok(()));
+    assert_eq!(drawn(1079, 16.0), Err(Error::Work));
+    assert_eq!(drawn(1079, 1024.0), Ok(()));
+    let taken = |n| work(&fills(n), area(64, 64), Space::Srgb, 1024.0, 0).unwrap();
+    assert!(taken(1078) <= max_work(16.0) && taken(1079) > max_work(16.0));
     // A picture whose own surface passes it draws nothing.
     assert_eq!(
         execute(&[], area(4096, 4096), Space::Linear, 16.0).map(|_| ()),
@@ -1492,10 +1593,13 @@ fn pictures_draw_into_straight_images_within_a_shared_budget() {
     let mut work = 10;
     let pixels = image(&ops, area(2, 1), SIZE, 8, &mut work).unwrap();
     assert_eq!(pixels, [255, 128, 0, 128, 255, 128, 0, 128]);
-    // The 10 spent, the image's own 2 pixels, and the fill's 2.
-    assert_eq!(work, 14);
-    // Its surface counts against the memory past the picture's own, of 100
-    // pixels for one 10 px large, beside the images alive.
+    // The 10 spent, reading the fill, the 8 pixels of the block that holds
+    // the image's own 2, and those of the fill's.
+    let read = plan::reading(&ops);
+    assert_eq!(work, 10 + read + 2 * 8);
+    // The rows of its surface alive count against the memory past the
+    // picture's own, of 100 pixels for one 10 px large, beside the images
+    // alive.
     let drawn = |width, images| image(&ops, area(width, 1), 10.0, images, &mut 0).map(|_| ());
     assert_eq!(drawn(100, MEMORY), Ok(()));
     assert_eq!(drawn(101, MEMORY - 16), Ok(()));
@@ -1505,13 +1609,13 @@ fn pictures_draw_into_straight_images_within_a_shared_budget() {
     let mut spent = MAX_WORK - 1;
     let drawn = execute_spent(&ops, area(2, 1), Space::Srgb, SIZE, &mut spent);
     assert_eq!(drawn.map(|_| ()), Err(Error::Work));
-    // A refused picture still adds what it took: its own 2 pixels and the
-    // fill's 2 before an unbalanced pop.
+    // A refused picture still adds what it took: reading it, its own block,
+    // and the fill's before an unbalanced pop.
     let mut spent = 0;
     let unbalanced = [ops[0].clone(), Op::Pop];
     let drawn = execute_spent(&unbalanced, area(2, 1), Space::Srgb, SIZE, &mut spent);
     assert_eq!(drawn.map(|_| ()), Err(Error::Unbalanced));
-    assert_eq!(spent, 4);
+    assert_eq!(spent, plan::reading(&unbalanced) + 2 * 8);
 }
 
 #[test]
@@ -1620,10 +1724,6 @@ fn counting_takes_the_work_drawing_takes() {
             assert!(execute_spent(&ops, area(48, 40), space, 32.0, &mut drawn).is_ok());
             assert_eq!(work(&ops, area(48, 40), space, 32.0, spent), Ok(drawn));
         }
-        // It holds no pixels, however many the picture has.
-        let mut executor = Executor::new(&ops, area(48, 40), space, 32.0).unwrap();
-        let counted = executor.run(Pass::Count, &mut 0, |part| assert!(part.is_empty()));
-        assert_eq!(counted, Ok(()));
     }
     // Counting stops at the limits drawing stops at.
     let spent = max_work(32.0) - 2000;
@@ -1663,11 +1763,12 @@ fn filter_ops(side: u32, kinds: Vec<filter::Kind>) -> [Op; 3] {
     [Op::Push(group), fill(Paint::Solid([1.0; 4])), Op::Pop]
 }
 
-/// How many parts a picture of `ops` over `area` draws in.
+/// How many parts a picture of `ops`, which have a filter, over `area` draws
+/// in.
 fn parts(ops: &[Op], area: Raster) -> Result<usize, Error> {
     let mut count = 0;
-    let mut executor = Executor::new(ops, area, Space::Linear, SIZE)?;
-    executor.run(Pass::Count, &mut 0, |_| count += 1)?;
+    let surface = Surface::new(ops, area, Space::Linear, SIZE)?;
+    surface.run(ops, &mut 0, Some(&mut |_| count += 1))?;
     Ok(count)
 }
 
@@ -1688,8 +1789,9 @@ fn filters_charge_the_work_and_the_memory_they_take() {
     let two = |second| vec![flood.clone(), second];
     // For each pixel: the picture's and the group's composite; the layer's
     // and its fill's where the filter reads it; for each primitive its
-    // result's, one more an input, and a blur's passes; and 4 for each time
-    // it turns the flood, in sRGB-encoded values, into linear light.
+    // result's, 2 where it blends, one more an input, and a blur's passes;
+    // and 4 for each time it turns the flood, in sRGB-encoded values, into
+    // linear light.
     let cases = [
         (vec![flood.clone()], 2 + 1 + 4),
         (vec![blur([0.0; 2])], 4 + 2),
@@ -1707,6 +1809,14 @@ fn filters_charge_the_work_and_the_memory_they_take() {
             4 + 1 + 3 + 4,
         ),
         (
+            two(Kind::Blend {
+                input,
+                input2: last,
+                mode: Mode::Multiply,
+            }),
+            4 + 1 + 4 + 4,
+        ),
+        (
             two(Kind::Merge {
                 inputs: vec![last, input, last],
             }),
@@ -1716,13 +1826,27 @@ fn filters_charge_the_work_and_the_memory_they_take() {
     for (kinds, each) in cases {
         let ops = filter_ops(32, kinds.clone());
         let work = work(&ops, area(32, 32), Space::Linear, SIZE, 0);
-        assert_eq!(work, Ok(each * 32 * 32), "{kinds:?}");
+        let read = plan::reading(&ops);
+        assert_eq!(work, Ok(read + each * 32 * 32), "{kinds:?}");
     }
     // Recursive passes hold their input and result, 16 bytes a pixel each,
-    // and their own 8: 64 MiB for 1.677.721 pixels.
+    // and their own 8: 64 MiB for 1.677.721 pixels, in blocks of 8.
     let count = |side, kinds| parts(&filter_ops(side, kinds), area(side, side));
-    assert_eq!(count(1295, vec![blur([1.5, 0.8])]), Ok(1));
+    assert_eq!(count(1288, vec![blur([1.5, 0.8])]), Ok(1));
     assert_eq!(count(1296, vec![blur([1.5, 0.8])]), Ok(2));
+    // Box passes hold their image, 8 pixels wide here, and eight columns of
+    // pixels and sums, 384 bytes for each of its 4.096 rows, and a sum more.
+    let mut tall = square_filter(8, vec![blur([3.0; 2])]);
+    tall.region[3] = 4096;
+    tall.primitives[0].subregion[3] = 4096;
+    let mut group = Group::new(Mode::SourceOver);
+    group.filter = Some(Arc::new(tall));
+    let ops = [Op::Push(group), fill(Paint::Solid([1.0; 4])), Op::Pop];
+    let mut surface = Surface::new(&ops, area(8, 4096), Space::Linear, SIZE).unwrap();
+    surface.images = MEMORY - 4096 * (8 * 16 + 384) - 256;
+    assert_eq!(surface.run(&ops, &mut 0, None), Ok(()));
+    surface.images += 1;
+    assert_eq!(surface.run(&ops, &mut 0, None), Err(Error::Memory));
     // A drop shadow frees its shadow: 1.024² images take 16 MiB each, and
     // each primitive of a chain holds three of them.
     let mut chain = vec![shadow(input, [0.0; 2])];
@@ -1798,6 +1922,99 @@ fn a_layer_cut_to_what_it_paints_and_shows_draws_as_a_whole_one() {
                 "{ops:?}"
             );
         }
+    }
+}
+
+/// Random groups of random modes, clips, and masks, around random shapes,
+/// each from its own `seed`.
+fn random_ops(seed: u32) -> Vec<Op> {
+    let mut state = seed.wrapping_mul(0x9e37_79b9) | 1;
+    let mut random = move |below: u32| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        (state >> 8) % below
+    };
+    let mut ops = Vec::new();
+    // For each open group, whether it draws its mask.
+    let mut open: Vec<bool> = Vec::new();
+    for _ in 0..12 {
+        let mut shape = || {
+            let mut at = || [random(26 * 256), random(20 * 256)].map(|v| v as i32 - 512);
+            let points: Vec<[i32; 2]> = (0..3).map(|_| at()).collect();
+            let [[x0, y0], [x1, y1]] = [at(), at()].map(|p| p.map(|v| f64::from(v) / 256.0));
+            match random(3) {
+                0 => Shape {
+                    polygons: Polygons {
+                        ends: vec![points.len()],
+                        points,
+                    },
+                    rule: FillRule::NonZero,
+                    supersample: random(2) == 0,
+                },
+                1 => rectangle(x0, y0, x1, y1),
+                _ => rectangle(x0.round(), y0.round(), x1.round(), y1.round()),
+            }
+        };
+        let (shape, clip) = (shape(), shape());
+        let mut byte = || [0, 130, 201, 255, 255, 255][random(6) as usize] as f32 / 255.0;
+        let (color, opacity) = ([byte(), byte(), byte(), byte()], byte());
+        match random(8) {
+            0..3 => ops.push(Op::Fill {
+                shape: (random(4) > 0).then_some(shape),
+                paint: Paint::Solid(color),
+            }),
+            3..6 => {
+                open.push(false);
+                ops.push(Op::Push(Group {
+                    opacity,
+                    // Often the mode that joins a group to the layer below,
+                    // or one that clears past its source.
+                    mode: match random(3) {
+                        0 => Mode::SourceOver,
+                        1 => Mode::SourceIn,
+                        _ => Mode::ALL[random(Mode::ALL.len() as u32) as usize],
+                    },
+                    clip: (random(2) == 0).then_some(clip),
+                    filter: None,
+                }));
+            }
+            6 if open.last() == Some(&false) => {
+                *open.last_mut().unwrap() = true;
+                let kinds = [MaskKind::Alpha, MaskKind::Luminance];
+                ops.push(Op::Mask(kinds[random(2) as usize]));
+            }
+            _ => ops.extend(open.pop().map(|_| Op::Pop)),
+        }
+    }
+    ops.extend(open.iter().map(|_| Op::Pop));
+    ops
+}
+
+#[test]
+fn a_mode_that_clears_past_its_source_leaves_nothing_beside_a_layer() {
+    let bar = |x1, color| Op::Fill {
+        shape: Some(rectangle(0.0, 0.0, x1, 1.0)),
+        paint: Paint::Solid(color),
+    };
+    let ops = [
+        Op::Push(Group::new(Mode::SourceOver)),
+        bar(8.0, [1.0, 0.0, 0.0, 1.0]),
+        Op::Push(Group::new(Mode::SourceIn)),
+        bar(4.0, [0.0, 1.0, 0.0, 1.0]),
+        Op::Pop,
+        Op::Pop,
+    ];
+    let expected = [[0, 255, 0, 255]; 4].into_iter().chain([[0; 4]; 4]);
+    let picture = run(&ops, 8, 1, Space::Linear);
+    assert_eq!(picture.pixels, expected.flatten().collect::<Vec<u8>>());
+    for seed in 0..1_000 {
+        let ops = random_ops(seed);
+        let space = [Space::Linear, Space::Srgb][seed as usize % 2];
+        assert!(
+            run(&ops, 21, 17, space) == run(&held_whole(&ops), 21, 17, space),
+            "seed {seed}: {ops:?}"
+        );
     }
 }
 
@@ -1937,90 +2154,66 @@ fn a_filter_whose_images_are_cut_to_what_is_read_draws_as_a_whole_one() {
 
 /// The bits of the colour of `ops` over `area`, drawn in parts of `rows`
 /// rows.
-fn drawn_in(rows: usize, ops: &[Op], area: Raster, space: Space) -> Vec<[u32; 4]> {
-    let mut executor = Executor::new(ops, area, space, SIZE).unwrap();
-    let area = Bounds::of(area);
-    let mut colors = Vec::new();
-    for y0 in (area.y0..area.y1).step_by(rows) {
-        let part = Bounds {
-            y0,
-            y1: area.y1.min(y0 + rows as i32),
-            ..area
+fn drawn_in(rows: usize, ops: &[Op], area: Raster, space: Space) -> Vec<u32> {
+    let surface = Surface::new(ops, area, space, SIZE).unwrap();
+    let mut bits = Vec::new();
+    for part in surface.area.bands(rows) {
+        let mut plan = Plan::new(ops, &surface, part, &mut unlimited()).unwrap();
+        let mut emit = |band: &Plane<Block>| {
+            for y in band.window().y0..band.window().y1 {
+                let row = band.row(y);
+                bits.extend((part.x0..part.x1).flat_map(|x| row.at(x).map(f32::to_bits)));
+            }
         };
-        executor.windows = window::windows(&executor.extents, area, part, SIZE);
-        let root = executor.part(part, Pass::Draw).unwrap();
-        colors.extend(root.values().iter().map(|color| color.map(f32::to_bits)));
+        draw(&mut plan, space, &mut emit).unwrap();
     }
-    colors
+    bits
 }
 
 #[test]
 fn a_picture_draws_in_parts_as_it_does_whole() {
-    let check = |ops: &[Op], area: Raster, rows: &[usize]| {
-        for space in [Space::Linear, Space::Srgb] {
-            let whole = drawn_in(area.height as usize, ops, area, space);
-            for &rows in rows {
-                assert!(
-                    drawn_in(rows, ops, area, space) == whole,
-                    "{space:?}, {rows} rows a part: {ops:?}"
-                );
-            }
-        }
-    };
-    for ops in groups() {
-        check(&ops, area(14, 12), &[6, 1]);
-    }
     for filter in filters([-12, -10, 40, 36]) {
         for (x, y) in [(8.0, 9.0), (-7.5, 3.0), (19.25, 21.0)] {
-            check(&filtered(filter.clone(), x, y), area(24, 24), &[12, 5]);
+            let ops = filtered(filter.clone(), x, y);
+            for space in [Space::Linear, Space::Srgb] {
+                let whole = drawn_in(24, &ops, area(24, 24), space);
+                for rows in [12, 5] {
+                    assert!(
+                        drawn_in(rows, &ops, area(24, 24), space) == whole,
+                        "{:?} at {x}, {y}, {rows} rows a part",
+                        filter.primitives
+                    );
+                }
+            }
         }
-    }
-    // Slanted edges, past the picture's sides too, filled as bands and,
-    // supersampled past an atlas entry, as strips.
-    let star = |supersample| {
-        let point = |k: i32| {
-            let angle = f64::from(k) * 0.8 * std::f64::consts::PI + 0.3;
-            [330.0 + 345.0 * angle.cos(), 300.0 + 345.0 * angle.sin()]
-        };
-        Shape {
-            supersample,
-            ..polygon(&std::array::from_fn::<_, 5, _>(|k| point(k as i32)))
-        }
-    };
-    for supersample in [false, true] {
-        let mut group = Group::new(Mode::Multiply);
-        group.clip = Some(star(supersample));
-        let ops = [
-            fill(Paint::Solid([0.9, 0.7, 0.2, 0.8])),
-            Op::Push(group),
-            Op::Fill {
-                shape: Some(star(supersample)),
-                paint: Paint::Solid([0.3, 0.8, 0.6, 0.7]),
-            },
-            Op::Pop,
-        ];
-        check(&ops, area(640, 620), &[310, 77]);
     }
 }
 
 #[test]
-fn a_picture_whose_layers_pass_the_memory_draws_in_parts() {
-    // Five layers of 1.024² pixels take 16 MiB each: whole, one too many
-    // for the 64 MiB. Opaque, they show their shape as it is.
-    let triangle = Op::Fill {
-        shape: Some(polygon(&[[-100.0, 40.0], [1100.0, 0.0], [500.0, 1024.0]])),
+fn a_picture_whose_filters_pass_the_memory_draws_in_parts() {
+    // Whole, layers of 1.024² pixels take 16 MiB each, of which four fit
+    // the 64 MiB: those of three groups whose filters pass their content on,
+    // and the result of one. Opaque, they show their shape as it is.
+    let alone = [Op::Fill {
+        shape: Some(rectangle(10.3, 5.6, 1000.2, 1010.7)),
         paint: Paint::Solid([0.2, 0.5, 0.8, 1.0]),
+    }];
+    let filtered = |filter| {
+        let mut group = Group::new(Mode::SourceOver);
+        group.filter = Some(Arc::new(filter));
+        Op::Push(group)
     };
-    let alone = [triangle];
+    let input = filter::Input::Source;
     let nested = |n| {
-        let mut ops = vec![Op::Push(Group::new(Mode::SourceOver)); n];
+        let pass = vec![filter::Kind::Pass { input }];
+        let mut ops = vec![filtered(square_filter(1024, pass)); n];
         ops.extend(alone.clone());
         ops.extend(vec![Op::Pop; n]);
         held_whole(&ops)
     };
     let square = area(1024, 1024);
-    assert_eq!(parts(&nested(4), square), Ok(1));
-    let nested = nested(5);
+    assert_eq!(parts(&nested(3), square), Ok(1));
+    let nested = nested(4);
     assert_eq!(parts(&nested, square), Ok(2));
     let mut spent = 0;
     let picture = execute_spent(&nested, square, Space::Srgb, SIZE, &mut spent).unwrap();
@@ -2028,49 +2221,35 @@ fn a_picture_whose_layers_pass_the_memory_draws_in_parts() {
     assert_eq!(work(&nested, square, Space::Srgb, SIZE, 0), Ok(spent));
     let image = |ops, area, size| image(ops, area, size, 0, &mut 0).unwrap();
     assert!(image(&nested, square, SIZE) == image(&alone, square, SIZE));
-    // So does an image whose surface alone passes it, 16 bytes for each
-    // pixel past a picture's own 64², as a pattern's skewed tile's may.
-    let tile = area(2048, 2100);
-    assert!(image(&alone, tile, 64.0) == image(&alone, tile, SIZE));
-    // And so does one with a filter that reads more rows than a side has.
-    let blur = filter::Kind::Blur {
-        input: filter::Input::Source,
-        sigma: [12.0; 2],
-    };
-    let mut tall = square_filter(8, vec![blur]);
+    // So does one with a filter that reads more rows than a side has.
+    let mut tall = square_filter(
+        8,
+        vec![filter::Kind::Blur {
+            input,
+            sigma: [12.0; 2],
+        }],
+    );
     let region = [0, -99, 8, 4195];
     (tall.region, tall.primitives[0].subregion) = (region, region);
-    let mut group = Group::new(Mode::SourceOver);
-    group.filter = Some(Arc::new(tall));
-    let ops = [Op::Push(group), alone[0].clone(), Op::Pop];
+    let ops = [filtered(tall), alone[0].clone(), Op::Pop];
     assert_eq!(parts(&ops, area(8, 4096)), Ok(2));
-    // Halving counts what each half reads again, here for 17 ops with 3
-    // points.
-    let mut executor = Executor::new(&nested, square, Space::Srgb, SIZE).unwrap();
-    assert_eq!(executor.part_work(), 17 * PLAN_WORK + 3);
-    for part in executor.area.halves() {
-        executor.windows = window::windows(&executor.extents, executor.area, part, SIZE);
-        executor.part(part, Pass::Count).unwrap();
+    // The whole counts what it read, and each half too.
+    let mut surface = Surface::new(&nested, square, Space::Srgb, SIZE).unwrap();
+    let mut halved = unlimited();
+    halved.spent = 3 * plan::reading(&nested);
+    for part in surface.area.halves() {
+        Plan::new(&nested, &surface, part, &mut halved).unwrap();
     }
-    assert_eq!(
-        spent,
-        1024 * 1024 + executor.work + 2 * (17 * PLAN_WORK + 3)
-    );
-    // A picture that halving cannot make fit ends within its limit.
-    executor.images = MEMORY + 1;
-    executor.limit = 1024 * 1024 + 2 * executor.part_work() - 1;
-    let halved = executor.run(Pass::Draw, &mut 0, |_| {});
-    assert_eq!(halved, Err(Error::Work));
+    assert_eq!(spent, halved.spent);
+    // Images too large in any part stop it.
+    surface.images = MEMORY + 1;
+    assert_eq!(surface.run(&nested, &mut 0, None), Err(Error::Memory));
 }
 
 #[test]
-fn a_part_counts_all_that_it_reads_again() {
-    // An op, a primitive, a point, a gradient stop, and a primitive's input
-    // each.
-    let work = |ops: &[Op]| {
-        let executor = Executor::new(ops, area(8, 8), Space::Linear, SIZE).unwrap();
-        executor.part_work()
-    };
+fn a_part_counts_all_that_it_reads() {
+    // 32 for an op and a primitive, and one for a point, a gradient stop,
+    // and a primitive's input.
     let gradient = |count: usize| {
         let mut line = color_line(Extend::Pad);
         line.stops.truncate(count);
@@ -2081,13 +2260,18 @@ fn a_part_counts_all_that_it_reads_again() {
             IDENTITY,
         )))
     };
-    let filtered = |kinds| work(&filter_ops(8, kinds));
+    let filtered = |kinds| plan::reading(&filter_ops(8, kinds));
     let merge = |inputs| filter::Kind::Merge { inputs };
     let source = filter::Input::Source;
-    assert_eq!(work(&[gradient(3)]), PLAN_WORK + 3);
-    assert_eq!(filtered(vec![merge(vec![])]), 4 * PLAN_WORK);
-    assert_eq!(filtered(vec![merge(vec![]); 2]), 5 * PLAN_WORK);
-    assert_eq!(filtered(vec![merge(vec![source; 3])]), 4 * PLAN_WORK + 3);
+    assert_eq!(plan::reading(&[gradient(3)]), 32 + 3);
+    assert_eq!(filtered(vec![merge(vec![])]), 4 * 32);
+    assert_eq!(filtered(vec![merge(vec![]); 2]), 5 * 32);
+    assert_eq!(filtered(vec![merge(vec![source; 3])]), 4 * 32 + 3);
+    let square = Op::Fill {
+        shape: Some(rectangle(0.0, 0.0, 4.0, 4.0)),
+        paint: Paint::Solid([1.0; 4]),
+    };
+    assert_eq!(plan::reading(&[square]), 32 + 4);
 }
 
 #[test]
@@ -2192,7 +2376,7 @@ fn a_cut_recursive_blur_keeps_every_alpha_a_later_primitive_can_show() {
 #[test]
 fn a_filter_runs_whole_only_where_its_images_fit_the_memory() {
     let square = |side| filter::runs_whole([0, 0, side, side], SIZE);
-    assert!(square(915) && !square(916));
+    assert!(square(904) && !square(905));
     // Whole, the 2.040² pixels around a page of 1.700 would take 20 times
     // 16 MiB; one of its quarters draws.
     let mut filter = square_filter(

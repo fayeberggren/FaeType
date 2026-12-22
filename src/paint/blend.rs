@@ -81,58 +81,73 @@ impl Mode {
     /// clear, copy, source-in, destination-in, source-out, and
     /// destination-atop, which clear the backdrop there.
     pub fn keeps_backdrop(self) -> bool {
-        !matches!(
-            self,
-            Mode::Clear
-                | Mode::Source
-                | Mode::SourceIn
-                | Mode::DestinationIn
-                | Mode::SourceOut
-                | Mode::DestinationAtop
-        )
+        self.fractions()
+            .is_none_or(|fractions| fractions.b[0] == 1.0)
     }
 
-    /// Whether a transparent source leaves every backdrop exactly as it
-    /// is: [`Self::keeps_backdrop`], but for plus, which clamps one that
-    /// rounding took past 1.
-    pub(super) fn passes_backdrop(self) -> bool {
-        self.keeps_backdrop() && self != Mode::Plus
+    /// The pixel operations a pixel it composites counts: 1 of an operator,
+    /// 25 instructions, and 2 of a blend mode, 145 to 240. O(1).
+    pub(super) fn work(self) -> u64 {
+        if self.fractions().is_some() { 1 } else { 2 }
     }
 
-    /// The Porter–Duff fractions Fa and Fb of an operator for source and
-    /// backdrop alphas, `None` for a blend mode. O(1).
-    fn fractions(self, sa: f32, da: f32) -> Option<(f32, f32)> {
-        Some(match self {
-            Mode::Clear => (0.0, 0.0),
-            Mode::Source => (1.0, 0.0),
-            Mode::Destination => (0.0, 1.0),
-            Mode::SourceOver => (1.0, 1.0 - sa),
-            Mode::DestinationOver => (1.0 - da, 1.0),
-            Mode::SourceIn => (da, 0.0),
-            Mode::DestinationIn => (0.0, sa),
-            Mode::SourceOut => (1.0 - da, 0.0),
-            Mode::DestinationOut => (0.0, 1.0 - sa),
-            Mode::SourceAtop => (da, 1.0 - sa),
-            Mode::DestinationAtop => (1.0 - da, sa),
-            Mode::Xor => (1.0 - da, 1.0 - sa),
-            Mode::Plus => (1.0, 1.0),
+    /// The Porter–Duff fractions of an operator, `None` for a blend mode.
+    /// O(1).
+    pub(super) fn fractions(self) -> Option<Fractions> {
+        let (a, b) = match self {
+            Mode::Clear => ([0.0, 0.0], [0.0, 0.0]),
+            Mode::Source => ([1.0, 0.0], [0.0, 0.0]),
+            Mode::Destination => ([0.0, 0.0], [1.0, 0.0]),
+            Mode::SourceOver => ([1.0, 0.0], [1.0, -1.0]),
+            Mode::DestinationOver => ([1.0, -1.0], [1.0, 0.0]),
+            Mode::SourceIn => ([0.0, 1.0], [0.0, 0.0]),
+            Mode::DestinationIn => ([0.0, 0.0], [0.0, 1.0]),
+            Mode::SourceOut => ([1.0, -1.0], [0.0, 0.0]),
+            Mode::DestinationOut => ([0.0, 0.0], [1.0, -1.0]),
+            Mode::SourceAtop => ([0.0, 1.0], [1.0, -1.0]),
+            Mode::DestinationAtop => ([1.0, -1.0], [0.0, 1.0]),
+            Mode::Xor => ([1.0, -1.0], [1.0, -1.0]),
+            Mode::Plus => ([1.0, 0.0], [1.0, 0.0]),
             _ => return None,
-        })
+        };
+        let most = if self == Mode::Plus {
+            1.0
+        } else {
+            f32::INFINITY
+        };
+        Some(Fractions { a, b, most })
     }
 }
 
-/// Source `s` composited onto backdrop `d` under `mode`, both
-/// premultiplied. O(1).
-pub fn composite(mode: Mode, s: [f32; 4], d: [f32; 4]) -> [f32; 4] {
-    let (sa, da) = (s[3], d[3]);
-    if let Some((fa, fb)) = mode.fractions(sa, da) {
-        // co = αs × Fa × Cs + αb × Fb × Cb, with premultiplied cs and cb.
-        let mut out = std::array::from_fn(|i| s[i] * fa + d[i] * fb);
-        if mode == Mode::Plus {
-            out = out.map(|value: f32| value.min(1.0));
-        }
-        return out;
+/// What a Porter–Duff operator takes of its source, Fa = `a[0]` + `a[1]`
+/// αb, and of its backdrop, Fb = `b[0]` + `b[1]` αs, and the most a
+/// component of its result is.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Fractions {
+    a: [f32; 2],
+    b: [f32; 2],
+    most: f32,
+}
+
+impl Fractions {
+    /// Source `s` composited onto backdrop `d`: co = αs × Fa × Cs + αb × Fb
+    /// × Cb, with premultiplied cs and cb. O(1).
+    #[inline(always)]
+    pub fn composite(&self, s: [f32; 4], d: [f32; 4]) -> [f32; 4] {
+        let fa = self.a[0] + self.a[1] * d[3];
+        let fb = self.b[0] + self.b[1] * s[3];
+        let c = |k: usize| {
+            let c = s[k] * fa + d[k] * fb;
+            if c < self.most { c } else { self.most }
+        };
+        [c(0), c(1), c(2), c(3)]
     }
+}
+
+/// Source `s` composited onto backdrop `d` under a blend `mode`, both
+/// premultiplied. O(1).
+pub(super) fn composite(mode: Mode, s: [f32; 4], d: [f32; 4]) -> [f32; 4] {
+    let (sa, da) = (s[3], d[3]);
     let unpremultiply = |c: [f32; 4]| -> [f32; 3] {
         if c[3] > 0.0 {
             [c[0] / c[3], c[1] / c[3], c[2] / c[3]].map(|v| v.clamp(0.0, 1.0))

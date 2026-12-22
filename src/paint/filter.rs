@@ -40,18 +40,19 @@
 //! a box blur leaves all but transparent, where its sums over other pixels
 //! round to another alpha, or to none.
 //!
-//! Each primitive charges its result's pixels once for the result and once
-//! for each input, a blur those its passes run over 10 times for boxes and
-//! 16 times for recursive passes, and each pixel converted into another
-//! space counts 4 times, against the picture's work limit; and each image
-//! it holds its bytes against the memory limit, until its last reader has
-//! run.
+//! Against the picture's work limit, in whole blocks of eight pixels, each
+//! primitive charges its result's pixels once for the result and once for each
+//! input, mixing two under a blend mode counting as a group's composite does; a
+//! blur those its passes run over, 10 times for boxes and 16 times for
+//! recursive passes; and an image converted into another space 4 times. Each
+//! image held charges its bytes against the memory limit until its last reader
+//! has run, and a box blur its sums and rows while it runs.
 
-use super::blend::{self, Mode};
-use super::plane::Plane;
-use super::{
-    Bounds, Color, Error, Executor, MAX_SIDE, MEMORY, Pixel, Space, fraction, premultiply, window,
-};
+use super::blend::Mode;
+use super::canvas::Canvas;
+use super::pixels::{Block, LANES, Plane, blocks, worked};
+use super::plan::painted;
+use super::{Bounds, Color, Error, MAX_SIDE, MEMORY, Pixel, Space, fraction, premultiply};
 use crate::image::color::{srgb_decode, srgb_encode};
 
 /// A filter in device pixels.
@@ -136,14 +137,15 @@ pub enum Kind {
     Transparent,
 }
 
-/// The most pixels a region that runs whole has: 838.860, of which five
-/// images fit [`MEMORY`], as a primitive of two inputs takes beside the
-/// source and a result kept for later.
-const WHOLE: u64 = MEMORY / (5 * size_of::<Pixel>() as u64);
+/// The most bytes an image takes over a region that runs whole: those of
+/// 819.196 pixels, so five fit [`MEMORY`], as a primitive of two inputs takes
+/// beside the source and a result kept for later, and a box blur's scratch
+/// too.
+const WHOLE: u64 = (MEMORY - Lines::size(MAX_SIDE as usize)) / 5;
 
 /// The pixel operations of converting a pixel between linear light and
-/// sRGB-encoded values, whose three powers take 380 instructions: with 4, a
-/// pixel operation of a primitive takes 37 to 94, whatever it converts.
+/// sRGB-encoded values, whose three powers take 380 instructions: with 4,
+/// each takes about what the heaviest of a primitive do.
 const CONVERSION: u64 = 4;
 
 /// The pixels from `x0` to `x1` and `y0` to `y1`. O(1).
@@ -248,21 +250,15 @@ pub(super) struct Spans {
     results: Vec<Bounds>,
 }
 
-impl Spans {
-    /// The filter's own result's.
-    pub fn result(&self) -> Bounds {
-        self.results.last().copied().unwrap_or_default()
-    }
-}
-
 /// Whether a filter over `region`, of a picture drawn at `size`, runs over
 /// all of it: at most [`MAX_SIDE`] a side, 4 s² pixels, for s the size's
-/// [`work_size`](crate::raster::work_size), and [`WHOLE`]. O(1).
+/// [`work_size`](crate::raster::work_size), and [`WHOLE`] an image. O(1).
 pub(crate) fn runs_whole(region: [i32; 4], size: f32) -> bool {
     let region = Bounds::new(region);
     let s = crate::raster::work_size(size);
     region.width().max(region.height()) <= MAX_SIDE as usize
-        && region.area() <= WHOLE.min(4 * s * s)
+        && region.area() <= 4 * s * s
+        && Plane::<Block>::size(&region) <= WHOLE
 }
 
 impl Filter {
@@ -377,7 +373,7 @@ impl Filter {
                     input2,
                     operator,
                 } => match operator {
-                    Operator::Mode(mode) => window::painted(*mode, of(input), of(input2)),
+                    Operator::Mode(mode) => painted(*mode, of(input), of(input2)),
                     Operator::Arithmetic(k) if arithmetic(*k, clear, clear) == clear => {
                         of(input).union(&of(input2))
                     }
@@ -394,7 +390,7 @@ impl Filter {
                     input,
                     input2,
                     mode,
-                } => window::painted(*mode, of(input), of(input2)),
+                } => painted(*mode, of(input), of(input2)),
                 Kind::Pass { input } => of(input),
                 Kind::Transparent => Bounds::EMPTY,
             };
@@ -463,7 +459,7 @@ impl Filter {
 /// Premultiplied colour, and the space it is in.
 #[derive(Clone, Debug)]
 struct Image {
-    plane: Plane<Pixel>,
+    plane: Plane<Block>,
     space: Space,
 }
 
@@ -499,25 +495,21 @@ impl Reader<'_> {
     fn conversion(&self, window: Bounds) -> u64 {
         match self.image {
             Some(image) if !self.alpha && image.space != self.space => {
-                CONVERSION * window.intersect(&image.plane.window()).area()
+                CONVERSION * worked(&window.intersect(&image.plane.window()))
             }
             _ => 0,
         }
     }
 
-    /// Its row at `y`, as a colour at each `x`. O(1), and for each colour.
-    fn row(&self, y: i32) -> impl Fn(i32) -> Pixel + '_ {
+    /// Its row at `y`, as the eight colours from each `x` on. O(1), and for
+    /// each eight.
+    fn row(&self, y: i32) -> impl Fn(i32) -> Block + '_ {
         let row = self.image.map(|image| (image.plane.row(y), image.space));
-        move |x| {
-            let Some((row, space)) = &row else {
-                return [0.0; 4];
-            };
-            let p = row.at(x);
-            if self.alpha {
-                [0.0, 0.0, 0.0, p[3]]
-            } else {
-                convert(p, *space, self.space)
-            }
+        move |x| match &row {
+            Some((row, _)) if self.alpha => row.from(x).map(|[.., a]| [0.0, 0.0, 0.0, a]),
+            Some((row, space)) if *space == self.space => row.from(x),
+            Some((row, space)) => row.from(x).map(|p| convert(p, *space, self.space)),
+            None => Block::default(),
         }
     }
 }
@@ -570,24 +562,25 @@ impl Images {
     }
 }
 
-impl Executor<'_> {
+impl Canvas {
     /// Runs `filter` over `frame` on `source`, the group's content in the
-    /// picture's space, whose bytes are charged, and returns the filtered
+    /// picture's `space`, whose bytes are charged, and returns the filtered
     /// content, its bytes charged instead, each image over its pixels of
-    /// `spans`; unless the part draws, only charging what it takes. O(Σ
-    /// primitives' pixel operations), each O(p) for the p pixels it gives,
-    /// a blur O(p) per pass for those it runs over; O(n + i) for n
-    /// primitives of i inputs unless it draws.
+    /// `spans`; unless it draws, only charging what they take, and the pixel
+    /// operations. O(Σ primitives' pixel operations), each O(p) for the p
+    /// pixels it gives, a blur O(p) per pass for those it runs over, or O(n +
+    /// i) for its n primitives and their i inputs not to draw.
     pub(super) fn run_filter(
         &mut self,
         filter: &Filter,
         spans: &Spans,
-        source: Plane<Pixel>,
+        source: Plane<Block>,
         frame: Bounds,
-    ) -> Result<Plane<Pixel>, Error> {
+        space: Space,
+    ) -> Result<Plane<Block>, Error> {
         let source = Image {
             plane: source,
-            space: self.space,
+            space,
         };
         if filter.primitives.is_empty() {
             self.release(source.plane.bytes());
@@ -602,33 +595,36 @@ impl Executor<'_> {
                     space: primitive.space,
                 }
             } else {
-                // The result, and each input it reads.
-                let count = 1 + inputs(&primitive.kind).len() as u64;
-                self.spend(count * target.area())?;
+                // Mixing its inputs into its result, and reading each.
+                let mix = match primitive.kind {
+                    Kind::Blend { mode, .. } => mode.work(),
+                    _ => 1,
+                };
+                let count = mix + inputs(&primitive.kind).len() as u64;
+                self.spend(count * worked(&target))?;
                 self.primitive(primitive, index, target, &mut images)?
             };
-            for p in image.plane.values_mut() {
-                let a = fraction(p[3]);
-                *p = [
-                    fraction(p[0]).min(a),
-                    fraction(p[1]).min(a),
-                    fraction(p[2]).min(a),
+            let clamped = |[r, g, b, a]: Pixel| {
+                let a = fraction(a);
+                [
+                    fraction(r).min(a),
+                    fraction(g).min(a),
+                    fraction(b).min(a),
                     a,
-                ];
-            }
+                ]
+            };
+            image.plane.map(|_| |_, block| block.map(clamped));
             images.held.push(Some(image));
             self.free(&mut images, index);
         }
         let last = images.held.pop().flatten();
         let mut image = last.expect("the last result, which no primitive frees");
-        let result = Reader {
-            image: Some(&image),
-            alpha: false,
-            space: self.space,
-        };
-        self.spend(result.conversion(result.window()))?;
-        for p in image.plane.values_mut() {
-            *p = convert(*p, image.space, self.space);
+        if image.space != space {
+            self.spend(CONVERSION * worked(&image.plane.window()))?;
+            let from = image.space;
+            image
+                .plane
+                .map(|_| move |_, block| block.map(|p| convert(p, from, space)));
         }
         Ok(image.plane)
     }
@@ -643,40 +639,28 @@ impl Executor<'_> {
         }
     }
 
-    /// Sets each colour of `plane` to `mix` of it and of `reader`'s colour
-    /// there. O(p) for its p pixels.
+    /// Sets each block of `plane` to `mix` of it and of `reader`'s there. O(p)
+    /// for its p pixels.
     fn combine(
         &mut self,
-        plane: &mut Plane<Pixel>,
+        plane: &mut Plane<Block>,
         reader: Reader,
-        mix: impl Fn(Pixel, Pixel) -> Pixel,
+        mix: impl Fn(Block, Block) -> Block,
     ) -> Result<(), Error> {
-        let window = plane.window();
-        self.spend(reader.conversion(window))?;
-        for (y, pixels) in plane.rows_mut() {
+        self.spend(reader.conversion(plane.window()))?;
+        let mix = &mix;
+        plane.map(|y| {
             let row = reader.row(y);
-            for (x, p) in (window.x0..).zip(pixels) {
-                *p = mix(*p, row(x));
-            }
-        }
+            move |x, block| mix(block, row(x))
+        });
         Ok(())
     }
 
     /// The colours of `reader` over `window`, their bytes charged. O(p)
     /// for its p pixels.
-    fn read(&mut self, reader: Reader, window: Bounds) -> Result<Plane<Pixel>, Error> {
-        self.spend(reader.conversion(window))?;
+    fn read(&mut self, reader: Reader, window: Bounds) -> Result<Plane<Block>, Error> {
         let mut plane = self.plane(window)?;
-        if !self.draws() {
-            return Ok(plane);
-        }
-        let held = window.intersect(&reader.window());
-        for y in held.y0..held.y1 {
-            let row = reader.row(y);
-            for (x, p) in (held.x0..).zip(plane.span_mut(y, held.x0, held.x1)) {
-                *p = row(x);
-            }
-        }
+        self.combine(&mut plane, reader, |_, p| p)?;
         Ok(plane)
     }
 
@@ -702,12 +686,10 @@ impl Executor<'_> {
                 let [dx, dy] = *offset;
                 let reader = images.reader(*input, space);
                 let mut plane = self.plane(target)?;
-                for (y, pixels) in plane.rows_mut() {
+                plane.map(|y| {
                     let row = reader.row(y.saturating_sub(dy));
-                    for (x, p) in (target.x0..).zip(pixels) {
-                        *p = row(x.saturating_sub(dx));
-                    }
-                }
+                    move |x, _| row(x.saturating_sub(dx))
+                });
                 Image { plane, space }
             }
             Kind::DropShadow {
@@ -725,19 +707,21 @@ impl Executor<'_> {
                     .intersect(&images.frame);
                 let shadow = self.blur(images, index, *input, space, *sigma, shadowed)?;
                 let flood = convert(premultiply(*color, Space::Srgb), Space::Srgb, space);
-                for (y, pixels) in plane.rows_mut() {
+                plane.map(|y| {
                     let row = shadow.row(y.saturating_sub(dy));
-                    for (x, p) in (target.x0..).zip(pixels) {
-                        let a = fraction(row.at(x.saturating_sub(dx))[3]);
-                        *p = blend::composite(Mode::SourceOver, *p, flood.map(|v| v * a));
+                    move |x, block| {
+                        let shadow = row.from(x.saturating_sub(dx));
+                        let shadow = shadow.map(|[.., a]| flood.map(|v| v * fraction(a)));
+                        block.onto(&shadow, Mode::SourceOver)
                     }
-                }
+                });
                 self.release(shadow.bytes());
                 Image { plane, space }
             }
             Kind::Flood { color } => {
                 let mut plane = self.plane(target)?;
-                plane.values_mut().fill(premultiply(*color, Space::Srgb));
+                let color = Block::splat(premultiply(*color, Space::Srgb));
+                plane.map(|_| move |_, _| color);
                 Image {
                     plane,
                     space: Space::Srgb,
@@ -751,8 +735,8 @@ impl Executor<'_> {
                 let mut plane = self.read(images.reader(*input, space), target)?;
                 let reader = images.reader(*input2, space);
                 self.combine(&mut plane, reader, |s, d| match operator {
-                    Operator::Mode(mode) => blend::composite(*mode, s, d),
-                    Operator::Arithmetic(k) => arithmetic(*k, s, d),
+                    Operator::Mode(mode) => s.onto(&d, *mode),
+                    Operator::Arithmetic(k) => s.zip(&d, |s, d| arithmetic(*k, s, d)),
                 })?;
                 Image { plane, space }
             }
@@ -760,16 +744,14 @@ impl Executor<'_> {
                 let mut plane = self.plane(target)?;
                 for input in inputs {
                     self.combine(&mut plane, images.reader(*input, space), |d, s| {
-                        blend::composite(Mode::SourceOver, s, d)
+                        s.onto(&d, Mode::SourceOver)
                     })?;
                 }
                 Image { plane, space }
             }
             Kind::ColorMatrix { input, matrix } => {
                 let mut plane = self.read(images.reader(*input, space), target)?;
-                for p in plane.values_mut() {
-                    *p = color_matrix(matrix, *p);
-                }
+                plane.map(|_| |_, block| block.map(|p| color_matrix(matrix, p)));
                 Image { plane, space }
             }
             Kind::Blend {
@@ -779,7 +761,7 @@ impl Executor<'_> {
             } => {
                 let mut plane = self.read(images.reader(*input, space), target)?;
                 self.combine(&mut plane, images.reader(*input2, space), |s, d| {
-                    blend::composite(*mode, s, d)
+                    s.onto(&d, *mode)
                 })?;
                 Image { plane, space }
             }
@@ -810,7 +792,7 @@ impl Executor<'_> {
         space: Space,
         sigma: [f64; 2],
         target: Bounds,
-    ) -> Result<Plane<Pixel>, Error> {
+    ) -> Result<Plane<Block>, Error> {
         let reader = images.reader(input, space);
         let window = reader.window();
         let blur = Blur::new(sigma);
@@ -824,28 +806,30 @@ impl Executor<'_> {
             Blur::Boxes([rx, ry]) => {
                 let mut plane = self.read(reader, runs)?;
                 self.free(images, index);
-                self.spend(10 * runs.area())?;
-                if self.draws() {
-                    let (width, height) = (runs.width(), runs.height());
-                    let (pixels, mut line) = (plane.values_mut(), Vec::new());
+                self.spend(10 * worked(&runs))?;
+                let places = runs.height().max(blocks(&runs).len() * LANES);
+                let scratch = Lines::size(places);
+                self.charge(scratch)?;
+                if self.draws {
+                    let mut lines = Lines::new(places);
                     for step in 0..5 {
-                        box_pass(pixels, width, height, ry[step], false, &mut line);
-                        box_pass(pixels, width, height, rx[step], true, &mut line);
+                        box_pass(&mut plane, ry[step], false, &mut lines);
+                        box_pass(&mut plane, rx[step], true, &mut lines);
                     }
                 }
                 let bytes = plane.bytes();
                 plane.crop(target);
-                self.release(bytes - plane.bytes());
+                self.release(bytes - plane.bytes() + scratch);
                 Ok(plane)
             }
             Blur::Recursive(sigma) => {
                 let input = self.read(reader, window.intersect(&runs))?;
                 self.free(images, index);
-                self.spend(16 * runs.area())?;
+                self.spend(16 * worked(&runs))?;
                 let passes = runs.area() * size_of::<f64>() as u64;
                 self.charge(passes)?;
                 let mut plane = self.plane(target)?;
-                if self.draws() {
+                if self.draws {
                     iir_blur(&input, runs, sigma, &mut plane);
                 }
                 self.release(passes + input.bytes());
@@ -942,44 +926,96 @@ pub fn box_radii(sigma: f32) -> [usize; 5] {
     })
 }
 
-/// One box blur of `radius` along rows (`horizontal`) or columns of the
-/// `width` × `height` pixels, zeros outside, each output the mean of the
+/// Eight lines of a plane, side by side: a block of their pixels at each
+/// place along them, and the sums of those up to each.
+struct Lines {
+    pixels: Vec<Block>,
+    sums: Vec<Sums>,
+}
+
+type Sums = [[f64; LANES]; 4];
+
+/// One box blur of `radius` along rows (`horizontal`) or columns of
+/// `plane`, zeros outside, each output the mean of the
 /// 2 × radius + 1 pixels centred on it. O(p) for p pixels.
-fn box_pass(
-    pixels: &mut [[f32; 4]],
-    width: usize,
-    height: usize,
-    radius: usize,
-    horizontal: bool,
-    sums: &mut Vec<[f64; 4]>,
-) {
-    if radius == 0 || width == 0 || height == 0 {
+fn box_pass(plane: &mut Plane<Block>, radius: usize, horizontal: bool, lines: &mut Lines) {
+    let window = plane.window();
+    if radius == 0 || window.is_empty() {
         return;
     }
-    let (lines, length, step, stride) = if horizontal {
-        (height, width, 1, width)
-    } else {
-        (width, height, width, 1)
-    };
-    let scale = 1.0 / (2 * radius + 1) as f64;
-    for line in 0..lines {
-        let start = line * stride;
-        // Prefix sums of the line.
-        sums.clear();
-        sums.push([0.0; 4]);
-        let mut total = [0.0f64; 4];
-        for i in 0..length {
-            let p = pixels[start + i * step];
-            for c in 0..4 {
-                total[c] += f64::from(p[c]);
-            }
-            sums.push(total);
+    let skip = window.x0.rem_euclid(LANES as i32) as usize;
+    let values = plane.values_mut();
+    let blocks = values.len() / window.height();
+    if !horizontal {
+        for column in 0..blocks {
+            lines.pixels.clear();
+            let pixels = values[column..].iter().step_by(blocks);
+            lines.pixels.extend(pixels);
+            lines.blur(radius);
+            let pixels = values[column..].iter_mut().step_by(blocks);
+            pixels.zip(&lines.pixels).for_each(|(to, from)| *to = *from);
         }
-        for i in 0..length {
-            let low = i.saturating_sub(radius);
-            let high = (i + radius + 1).min(length);
-            let (a, b) = (sums[low], sums[high]);
-            pixels[start + i * step] = std::array::from_fn(|c| ((b[c] - a[c]) * scale) as f32);
+        return;
+    }
+    for rows in values.chunks_mut(LANES * blocks) {
+        lines.pixels.clear();
+        for at in 0..blocks {
+            let row = |lane| rows.get(lane * blocks + at).copied().unwrap_or_default();
+            let places = turned(&std::array::from_fn(row));
+            lines.pixels.extend_from_slice(&places);
+        }
+        lines.blur(radius);
+        // Past the window it stays transparent.
+        lines.pixels[..skip].fill(Block::default());
+        lines.pixels[skip + window.width()..].fill(Block::default());
+        for (at, places) in lines.pixels.as_chunks().0.iter().enumerate() {
+            for (row, block) in rows.chunks_mut(blocks).zip(&turned(places)) {
+                row[at] = *block;
+            }
+        }
+    }
+}
+
+/// The blocks whose pixel `i` is that of the `i`th of `blocks`: rows as
+/// columns, and back. O(1).
+fn turned(blocks: &[Block; LANES]) -> [Block; LANES] {
+    use std::array::from_fn;
+    from_fn(|i| Block(from_fn(|c| from_fn(|lane| blocks[lane].0[c][i]))))
+}
+
+impl Lines {
+    /// Room for lines of `places` blocks. O(1).
+    fn new(places: usize) -> Lines {
+        Lines {
+            pixels: Vec::with_capacity(places),
+            sums: Vec::with_capacity(places + 1),
+        }
+    }
+
+    /// The bytes that room takes. O(1).
+    const fn size(places: usize) -> u64 {
+        (places * size_of::<Block>() + (places + 1) * size_of::<Sums>()) as u64
+    }
+
+    /// [`box_pass`] along these lines. O(n) for their n pixels.
+    fn blur(&mut self, radius: usize) {
+        let mut total: Sums = [[0.0; LANES]; 4];
+        self.sums.clear();
+        self.sums.push(total);
+        for block in &self.pixels {
+            let values = block.0.as_flattened().iter();
+            for (total, value) in total.as_flattened_mut().iter_mut().zip(values) {
+                *total += f64::from(*value);
+            }
+            self.sums.push(total);
+        }
+        let scale = 1.0 / (2 * radius + 1) as f64;
+        let length = self.pixels.len();
+        for (i, block) in self.pixels.iter_mut().enumerate() {
+            let low = &self.sums[i.saturating_sub(radius)];
+            let high = &self.sums[(i + radius + 1).min(length)];
+            let mean = |c: usize, lane: usize| ((high[c][lane] - low[c][lane]) * scale) as f32;
+            block.0 = std::array::from_fn(|c| std::array::from_fn(|lane| mean(c, lane)));
         }
     }
 }
@@ -1020,7 +1056,7 @@ fn tail(sigma: f64) -> i32 {
 /// line ([`recursion`]), each starting from the line's end sample unscaled,
 /// so zeros lie past the edges, then every value scaled by (ν / λ)⁴ per
 /// blurred axis, in `f64`. O(p) per pass for p pixels of `runs`.
-fn iir_blur(input: &Plane<Pixel>, runs: Bounds, [sx, sy]: [f64; 2], output: &mut Plane<Pixel>) {
+fn iir_blur(input: &Plane<Block>, runs: Bounds, [sx, sy]: [f64; 2], output: &mut Plane<Block>) {
     let (width, height) = (runs.width(), runs.height());
     if width == 0 || height == 0 {
         return;
@@ -1050,24 +1086,31 @@ fn iir_blur(input: &Plane<Pixel>, runs: Bounds, [sx, sy]: [f64; 2], output: &mut
         }
         if sy > 0.0 {
             let (lambda, nu) = recursion(sy);
-            for x in 0..width {
-                for _ in 0..STEPS {
-                    for y in 1..height {
-                        buffer[y * width + x] += nu * buffer[(y - 1) * width + x];
-                    }
-                    for y in (1..height).rev() {
-                        buffer[(y - 1) * width + x] += nu * buffer[y * width + x];
-                    }
+            let carry = |from: &[f64], to: &mut [f64]| {
+                for (to, from) in to.iter_mut().zip(from) {
+                    *to += nu * from;
+                }
+            };
+            for _ in 0..STEPS {
+                for y in 1..height {
+                    let (above, row) = buffer[(y - 1) * width..].split_at_mut(width);
+                    carry(above, row);
+                }
+                for y in (1..height).rev() {
+                    let (above, row) = buffer[(y - 1) * width..].split_at_mut(width);
+                    carry(&row[..width], above);
                 }
             }
             scale *= (nu / lambda).powi(STEPS as i32);
         }
         let window = output.window();
+        let skip = window.x0.rem_euclid(LANES as i32) as usize;
         for y in window.y0..window.y1 {
             let start = (y - runs.y0) as usize * width + (window.x0 - runs.x0) as usize;
-            let span = output.span_mut(y, window.x0, window.x1);
-            for (b, p) in buffer[start..].iter().zip(span) {
-                p[channel] = (b * scale) as f32;
+            let row = output.span_mut(y, &window).iter_mut();
+            let values = row.flat_map(|block| &mut block.0[channel]).skip(skip);
+            for (value, b) in values.zip(&buffer[start..][..window.width()]) {
+                *value = (b * scale) as f32;
             }
         }
     }

@@ -38,6 +38,15 @@ use crate::raster::{self, Job, Line};
 /// its first use, unless [`Kernel::choose`] set another first.
 static CHOSEN: OnceLock<Kernel> = OnceLock::new();
 
+/// A loop [`Kernel::run`] compiles for each kernel's instructions.
+pub(crate) trait Task {
+    /// Runs the loop. A kernel's instructions reach only what is inlined
+    /// here, so each implementation, and each function that does the loop's
+    /// work, is `#[inline(always)]`; `tests/dispatch.rs` counts whether
+    /// they do.
+    fn run(self);
+}
+
 /// A level of kernels the CPU runs, its resolve and its lines. Only
 /// [`Kernel::supported`] and [`Kernel::chosen`] make one, after detecting
 /// its instructions, so holding one proves they are present.
@@ -115,6 +124,23 @@ impl Kernel {
             Level::Avx2 => "avx2",
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
             Level::Neon => "neon",
+        }
+    }
+
+    /// Runs `task` compiled for this kernel's instructions, which changes
+    /// no result: each operation stays the one it states. O(1) besides
+    /// `task`.
+    pub(crate) fn run(self, task: impl Task) {
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2")]
+        fn avx2(task: impl Task) {
+            task.run();
+        }
+        match self.0 {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: as in `Kernel::resolve`.
+            Level::Avx2 => unsafe { avx2(task) },
+            _ => task.run(),
         }
     }
 

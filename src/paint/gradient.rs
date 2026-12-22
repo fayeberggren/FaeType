@@ -1,5 +1,6 @@
 //! Paints prepared for one fill: each maps a device pixel's centre to a
-//! premultiplied colour in the picture's space.
+//! premultiplied colour in the picture's space, eight pixels at a time
+//! where one piece of a colour line, between two stops, holds them all.
 //!
 //! A colour line follows the OpenType COLR chapter's "Color lines": its
 //! stops are taken in offset order, a stable sort keeping the order given
@@ -31,7 +32,8 @@
 
 use std::sync::{Arc, OnceLock};
 
-use super::{Affine, Color, Image, Paint, Space, fraction, invert};
+use super::pixels::{Block, Cover, LANES};
+use super::{Affine, Color, Image, Paint, Pixel, Space, fraction, invert};
 use crate::image::color::{srgb_decode, srgb_encode};
 
 /// How a colour line extends past its stops.
@@ -133,13 +135,14 @@ pub struct ImagePaint {
 }
 
 /// The decoding of every sRGB-encoded byte to linear light. O(256) once.
-pub(super) fn decode_table() -> &'static [f32; 256] {
+pub(crate) fn decode_table() -> &'static [f32; 256] {
     static TABLE: OnceLock<[f32; 256]> = OnceLock::new();
     TABLE.get_or_init(|| std::array::from_fn(|i| srgb_decode(i as f64 / 255.0) as f32))
 }
 
 /// A straight sRGB-encoded colour as premultiplied in `space`, NaN
 /// components as 0. O(1).
+#[inline(always)]
 pub fn premultiply(color: Color, space: Space) -> [f32; 4] {
     let a = fraction(color[3]);
     let c = |v: f32| {
@@ -153,7 +156,8 @@ pub fn premultiply(color: Color, space: Space) -> [f32; 4] {
 }
 
 /// A colour line prepared for lookups: stops sorted, colours in the
-/// interpolation's form.
+/// interpolation's form, and the first and last again at the least and the
+/// greatest offset, so every offset lies between two stops.
 #[derive(Clone, Debug)]
 pub(super) struct Ramp {
     offsets: Vec<f64>,
@@ -178,83 +182,109 @@ impl Ramp {
         if stops.len() > 1 && first.offset == last.offset && line.extend != Extend::Pad {
             return None;
         }
-        let colors = stops
-            .iter()
-            .map(|stop| {
-                let c = stop.color.map(fraction);
-                match line.interpolation {
-                    Interpolation::LinearPremultiplied => premultiply(c, Space::Linear),
-                    Interpolation::SrgbPremultiplied => premultiply(c, Space::Srgb),
-                    Interpolation::SrgbStraight => c,
-                }
-            })
-            .collect();
+        let extend = if first.offset == last.offset {
+            Extend::Pad
+        } else {
+            line.extend
+        };
+        let mut colors = Vec::with_capacity(stops.len() + 2);
+        colors.extend(stops.iter().map(|stop| match line.interpolation {
+            Interpolation::LinearPremultiplied => premultiply(stop.color, Space::Linear),
+            Interpolation::SrgbPremultiplied => premultiply(stop.color, Space::Srgb),
+            Interpolation::SrgbStraight => stop.color.map(fraction),
+        }));
+        colors.insert(0, colors[0]);
+        colors.push(colors[stops.len()]);
+        let offsets = stops.iter().map(|stop| f64::from(stop.offset));
         Some(Ramp {
-            offsets: stops.iter().map(|stop| f64::from(stop.offset)).collect(),
+            offsets: [f64::MIN]
+                .into_iter()
+                .chain(offsets)
+                .chain([f64::MAX])
+                .collect(),
             colors,
-            extend: line.extend,
+            extend,
             interpolation: line.interpolation,
             space,
         })
     }
 
-    /// The premultiplied colour in the picture's space at `t`, NaN
-    /// counting as below the line. O(log s).
-    fn at(&self, t: f64) -> [f32; 4] {
-        let n = self.offsets.len();
-        let (min, max) = (self.offsets[0], self.offsets[n - 1]);
-        let t = if n == 1 || (min <= t && t <= max) {
-            t
-        } else {
-            match self.extend {
-                Extend::Pad => {
-                    let index = if t > max { n - 1 } else { 0 };
-                    return self.convert(self.colors[index]);
-                }
-                // Above the interval each repetition takes (min, max], below
-                // it [min, max).
-                Extend::Repeat => {
-                    let f = (t - min) / (max - min);
-                    let r = if t > max {
-                        f - f.ceil() + 1.0
-                    } else {
-                        f - f.floor()
-                    };
-                    min + r * (max - min)
-                }
-                Extend::Reflect => {
-                    let f = ((t - min) / (max - min)).rem_euclid(2.0);
-                    min + if f <= 1.0 { f } else { 2.0 - f } * (max - min)
-                }
-            }
-        };
-        // The last stop at or below t, and the next.
-        let i = self.offsets.partition_point(|&offset| offset <= t);
-        let color = if i == 0 {
-            self.colors[0]
-        } else if i == n {
-            self.colors[n - 1]
-        } else {
-            let (a, b) = (self.offsets[i - 1], self.offsets[i]);
-            let f = ((t - a) / (b - a)) as f32;
-            let (ca, cb) = (self.colors[i - 1], self.colors[i]);
-            std::array::from_fn(|k| ca[k] + (cb[k] - ca[k]) * f)
-        };
-        self.convert(color)
+    /// The pixel operations that finding a pixel's stops counts: 1 of a line
+    /// that repeats or reflects its s stops, and ⌊log₂ (s + 2) / 4⌋, so none
+    /// of up to 13. O(1).
+    fn work(&self) -> u64 {
+        u64::from(self.extend != Extend::Pad) + u64::from(self.offsets.len().ilog2() / 4)
     }
 
-    /// A colour in the interpolation's form as premultiplied in the
-    /// picture's space. O(1).
-    fn convert(&self, c: [f32; 4]) -> [f32; 4] {
+    /// The offset `t` moved into the stops' interval, as a line that repeats
+    /// or reflects them has it. O(1).
+    fn within(&self, t: f64) -> f64 {
+        let (min, max) = (self.offsets[1], self.offsets[self.offsets.len() - 2]);
+        if min <= t && t <= max {
+            return t;
+        }
+        let f = (t - min) / (max - min);
+        match self.extend {
+            Extend::Reflect => {
+                let f = f.rem_euclid(2.0);
+                min + if f <= 1.0 { f } else { 2.0 - f } * (max - min)
+            }
+            // Above the interval each repetition takes (min, max], below it
+            // [min, max).
+            _ if t > max => min + (f - f.ceil() + 1.0) * (max - min),
+            _ => min + (f - f.floor()) * (max - min),
+        }
+    }
+
+    /// The premultiplied colours in the picture's space at the offsets `t`,
+    /// transparent at a NaN. O(log s) for s stops, or O(log s) for each
+    /// where they lie between different ones.
+    #[inline(always)]
+    fn block(&self, t: [f64; LANES]) -> Block {
+        let t = if self.extend == Extend::Pad {
+            t.map(|t| t.clamp(f64::MIN, f64::MAX))
+        } else {
+            t.map(|t| self.within(t))
+        };
+        // The last stop at or below an offset, but for the greatest.
+        let stop = |t: f64| {
+            let after = self.offsets.partition_point(|&offset| offset <= t);
+            after.clamp(1, self.offsets.len() - 1) - 1
+        };
+        let color = |i: usize, t: f64| {
+            let (from, to) = (self.offsets[i], self.offsets[i + 1]);
+            let (a, b) = (self.colors[i], self.colors[i + 1]);
+            let f = ((t - from) / (to - from)) as f32;
+            let c = |k: usize| a[k] + (b[k] - a[k]) * f;
+            [c(0), c(1), c(2), c(3)]
+        };
+        let mut block = Block::default();
+        let first = stop(t[0]);
+        let (from, to) = (self.offsets[first], self.offsets[first + 1]);
+        if t.iter().fold(true, |all, &t| all & (from <= t) & (t < to)) {
+            for (i, &t) in t.iter().enumerate() {
+                block.set(i, color(first, t));
+            }
+        } else {
+            for (i, &t) in t.iter().enumerate().filter(|(_, t)| !t.is_nan()) {
+                block.set(i, color(stop(t), t));
+            }
+        }
+        // From the interpolation's form.
         match (self.interpolation, self.space) {
             (Interpolation::LinearPremultiplied, Space::Linear)
-            | (Interpolation::SrgbPremultiplied, Space::Srgb) => c,
-            (Interpolation::SrgbStraight, space) => premultiply(c, space),
+            | (Interpolation::SrgbPremultiplied, Space::Srgb) => block,
+            (Interpolation::SrgbStraight, Space::Srgb) => {
+                block.map(|c| premultiply(c, Space::Srgb))
+            }
+            (Interpolation::SrgbStraight, Space::Linear) => {
+                block.map(|c| premultiply(c, Space::Linear))
+            }
             (Interpolation::LinearPremultiplied, Space::Srgb) => {
-                premultiply(unpremultiply(c, srgb_encode), Space::Srgb)
+                block.map(|c| premultiply(unpremultiply(c, srgb_encode), Space::Srgb))
             }
             (Interpolation::SrgbPremultiplied, Space::Linear) => {
-                premultiply(unpremultiply(c, |v| v), Space::Linear)
+                block.map(|c| premultiply(unpremultiply(c, |v| v), Space::Linear))
             }
         }
     }
@@ -273,33 +303,31 @@ fn unpremultiply(c: [f32; 4], f: fn(f64) -> f64) -> Color {
 /// A paint prepared for one fill.
 #[derive(Clone, Debug)]
 pub(super) enum Shader {
-    Solid([f32; 4]),
-    /// t = a x + b y + c in device pixels.
-    Linear {
-        t: [f64; 3],
-        ramp: Ramp,
-    },
-    Radial {
-        inverse: Affine,
-        c0: [f64; 2],
-        r0: f64,
-        cd: [f64; 2],
-        dr: f64,
-        a: f64,
-        ramp: Ramp,
-    },
+    Solid(Pixel),
+    Gradient(Box<(Offset, Ramp)>),
+    Image(Box<Texture>),
+}
+
+/// An image paint prepared for one fill.
+#[derive(Clone, Debug)]
+pub(super) struct Texture {
+    inverse: Affine,
+    image: Arc<Image>,
+    space: Space,
+    extend: Extend,
+}
+
+/// Where on its colour line a gradient has the colour of a device point.
+#[derive(Clone, Debug)]
+pub(super) enum Offset {
+    /// a x + b y + c.
+    Linear([f64; 3]),
+    Radial(Circles),
     Sweep {
         inverse: Affine,
         center: [f64; 2],
         start: f64,
         end: f64,
-        ramp: Ramp,
-    },
-    Image {
-        inverse: Affine,
-        image: Arc<Image>,
-        space: Space,
-        extend: Extend,
     },
 }
 
@@ -328,14 +356,12 @@ impl Shader {
                 let (u0, u1) = (d[0] / dd, d[1] / dd);
                 // p = inverse × (x, y): t is affine in x and y.
                 let [ia, ib, ic, id, ie, if_] = inverse;
-                Shader::Linear {
-                    t: [
-                        ia * u0 + ib * u1,
-                        ic * u0 + id * u1,
-                        (ie - g.p0[0]) * u0 + (if_ - g.p0[1]) * u1,
-                    ],
-                    ramp,
-                }
+                let offset = Offset::Linear([
+                    ia * u0 + ib * u1,
+                    ic * u0 + id * u1,
+                    (ie - g.p0[0]) * u0 + (if_ - g.p0[1]) * u1,
+                ]);
+                Shader::Gradient(Box::new((offset, ramp)))
             }
             Paint::Radial(g) => {
                 // r(ω) is then never positive, or both circles are one.
@@ -349,88 +375,108 @@ impl Shader {
                 // One circle touching the other from inside: the equation
                 // is linear.
                 let scale = cd[0] * cd[0] + cd[1] * cd[1] + dr * dr;
-                Shader::Radial {
+                let offset = Offset::Radial(Circles {
                     inverse: invert(&g.transform)?,
                     c0: g.c0,
                     r0: g.r0,
                     cd,
                     dr,
                     a: if a.abs() <= 1e-12 * scale { 0.0 } else { a },
-                    ramp,
-                }
+                });
+                Shader::Gradient(Box::new((offset, ramp)))
             }
             Paint::Sweep(g) => {
                 let ramp = Ramp::new(&g.line, space)?;
-                if g.start == g.end && ramp.extend != Extend::Pad {
+                if g.start == g.end && g.line.extend != Extend::Pad {
                     return None;
                 }
-                Shader::Sweep {
+                let offset = Offset::Sweep {
                     inverse: invert(&g.transform)?,
                     center: g.center,
                     start: g.start,
                     end: g.end,
-                    ramp,
-                }
+                };
+                Shader::Gradient(Box::new((offset, ramp)))
             }
-            Paint::Image(p) => Shader::Image {
+            Paint::Image(p) => Shader::Image(Box::new(Texture {
                 inverse: invert(&p.transform)?,
                 image: p.image.clone(),
                 space,
                 extend: p.extend,
-            },
+            })),
         })
     }
 
-    /// The premultiplied colour at device point (`x`, `y`). O(log s) for
-    /// s stops.
-    pub(super) fn at(&self, x: f64, y: f64) -> [f32; 4] {
+    /// The pixel operations a pixel it shades counts: 1 of a solid colour, 7
+    /// instructions; 1 of a linear or radial gradient, 33 to 84, or 3 of a
+    /// sweep, about 220, and what finding its stops counts
+    /// ([`Ramp::work`]); and 8 of an image, 400 to 650. O(1).
+    pub(super) fn work(&self) -> u64 {
         match self {
-            Shader::Solid(c) => *c,
-            Shader::Linear { t, ramp } => ramp.at(t[0] * x + t[1] * y + t[2]),
-            Shader::Radial {
-                inverse,
-                c0,
-                r0,
-                cd,
-                dr,
-                a,
-                ramp,
-            } => {
-                let p = super::apply(inverse, [x, y]);
-                let pd = [p[0] - c0[0], p[1] - c0[1]];
-                // |pd − ω cd| = r₀ + ω dr: a ω² − 2 b ω + c = 0.
-                let b = pd[0] * cd[0] + pd[1] * cd[1] + r0 * dr;
-                let c = pd[0] * pd[0] + pd[1] * pd[1] - r0 * r0;
-                let radius = |w: f64| r0 + w * dr;
-                let omega = if *a == 0.0 {
-                    if b == 0.0 {
-                        None
-                    } else {
-                        Some(c / (2.0 * b)).filter(|&w| radius(w) >= 0.0)
+            Shader::Solid(_) => 1,
+            Shader::Gradient(gradient) => {
+                let (offset, ramp) = &**gradient;
+                let sweeps = matches!(offset, Offset::Sweep { .. });
+                ramp.work() + if sweeps { 3 } else { 1 }
+            }
+            Shader::Image(_) => 8,
+        }
+    }
+
+    /// Composites the paint source-over onto `row`, whose blocks start with
+    /// block `first` of the device row `y`, weighted by `cover`. O(w log s)
+    /// for the row's w pixels and s stops.
+    #[inline(always)]
+    pub(super) fn fill(&self, row: &mut [Block], cover: &[Cover], first: i32, y: i32) {
+        const NONE: Cover = [0; LANES];
+        let covered = |(_, (_, cover)): &(usize, (&mut Block, &Cover))| **cover != NONE;
+        let y = f64::from(y) + 0.5;
+        let left = |i: usize| f64::from(first + i as i32) * LANES as f64 + 0.5;
+        let blocks = row.iter_mut().zip(cover);
+        match self {
+            Shader::Solid(color) => {
+                let source = Block::splat(*color);
+                for (block, cover) in blocks {
+                    if color[3] == 1.0 && *cover == [255; LANES] {
+                        *block = source;
+                    } else if *cover != NONE {
+                        block.over(&source, cover);
                     }
-                } else {
-                    let discriminant = b * b - a * c;
-                    if discriminant < 0.0 {
-                        None
-                    } else {
-                        let root = discriminant.sqrt();
-                        let (w1, w2) = ((b + root) / a, (b - root) / a);
-                        let (high, low) = if w1 >= w2 { (w1, w2) } else { (w2, w1) };
-                        [high, low].into_iter().find(|&w| radius(w) >= 0.0)
-                    }
-                };
-                match omega {
-                    Some(w) => ramp.at(w),
-                    None => [0.0; 4],
                 }
             }
-            Shader::Sweep {
+            Shader::Gradient(gradient) => {
+                let (offset, ramp) = &**gradient;
+                for (i, (block, cover)) in blocks.enumerate().filter(covered) {
+                    block.over(&ramp.block(offset.block(left(i), y)), cover);
+                }
+            }
+            Shader::Image(texture) => {
+                for (i, (block, cover)) in blocks.enumerate().filter(covered) {
+                    block.over(&texture.block(left(i), y), cover);
+                }
+            }
+        }
+    }
+}
+
+impl Offset {
+    /// The offsets of the eight points from (`left`, `y`) on, a pixel apart,
+    /// NaN where the gradient has no colour. O(1).
+    #[inline(always)]
+    fn block(&self, left: f64, y: f64) -> [f64; LANES] {
+        #[inline(always)]
+        fn each(left: f64, at: impl Fn(f64) -> f64) -> [f64; LANES] {
+            std::array::from_fn(|i| at(left + i as f64))
+        }
+        match self {
+            Offset::Linear([a, b, c]) => each(left, |x| a * x + b * y + c),
+            Offset::Radial(circles) => each(left, |x| circles.at(x, y)),
+            Offset::Sweep {
                 inverse,
                 center,
                 start,
                 end,
-                ramp,
-            } => {
+            } => each(left, |x| {
                 let p = super::apply(inverse, [x, y]);
                 let mut angle = (p[1] - center[1]).atan2(p[0] - center[0]).to_degrees();
                 if angle < 0.0 {
@@ -439,28 +485,61 @@ impl Shader {
                 if angle >= 360.0 {
                     angle -= 360.0;
                 }
-                let t = if start == end {
-                    // Coincident angles pad: the first colour before them,
-                    // the last from them on.
-                    if angle < *start {
-                        f64::NEG_INFINITY
-                    } else {
-                        f64::INFINITY
-                    }
-                } else {
+                // Coincident angles pad: the first colour before them, the
+                // last from them on.
+                if start != end {
                     (angle - start) / (end - start)
-                };
-                ramp.at(t)
-            }
-            Shader::Image {
-                inverse,
-                image,
-                space,
-                extend,
-            } => {
-                let p = super::apply(inverse, [x, y]);
-                sample(image, p[0] - 0.5, p[1] - 0.5, *space, *extend)
-            }
+                } else if angle < *start {
+                    f64::MIN
+                } else {
+                    f64::MAX
+                }
+            }),
+        }
+    }
+}
+
+/// A radial gradient's two circles: r(ω) = r₀ + ω dr around c₀ + ω cd.
+#[derive(Clone, Debug)]
+pub(super) struct Circles {
+    inverse: Affine,
+    c0: [f64; 2],
+    r0: f64,
+    cd: [f64; 2],
+    dr: f64,
+    a: f64,
+}
+
+impl Circles {
+    /// The largest ω with r(ω) at least 0 whose circle passes through the
+    /// device point (`x`, `y`), NaN without one. O(1).
+    #[inline(always)]
+    fn at(&self, x: f64, y: f64) -> f64 {
+        let p = super::apply(&self.inverse, [x, y]);
+        let pd = [p[0] - self.c0[0], p[1] - self.c0[1]];
+        // |pd − ω cd| = r₀ + ω dr: a ω² − 2 b ω + c = 0.
+        let b = pd[0] * self.cd[0] + pd[1] * self.cd[1] + self.r0 * self.dr;
+        let c = pd[0] * pd[0] + pd[1] * pd[1] - self.r0 * self.r0;
+        let radius = |w: f64| self.r0 + w * self.dr;
+        if self.a == 0.0 {
+            // Infinite or NaN where b is 0, as no circle passes there.
+            let w = c / (2.0 * b);
+            return if radius(w) >= 0.0 && b != 0.0 {
+                w
+            } else {
+                f64::NAN
+            };
+        }
+        // NaN, as both its solutions are, where none is real.
+        let root = (b * b - self.a * c).sqrt();
+        let (w1, w2) = ((b + root) / self.a, (b - root) / self.a);
+        let (high, low) = if w1 >= w2 { (w1, w2) } else { (w2, w1) };
+        if radius(high) >= 0.0 {
+            high
+        } else if radius(low) >= 0.0 {
+            low
+        } else {
+            f64::NAN
         }
     }
 }
@@ -477,47 +556,66 @@ fn wrap(i: i64, n: i64, extend: Extend) -> usize {
     }) as usize
 }
 
-/// The bilinear sample of `image` at texel coordinates (`u`, `v`), texel
-/// centres on whole numbers, extended past its edges by `extend`, each
-/// texel premultiplied in `space` before filtering. O(1).
-fn sample(image: &Image, u: f64, v: f64, space: Space, extend: Extend) -> [f32; 4] {
-    let (width, height) = (image.width as i64, image.height as i64);
-    if width == 0 || height == 0 || !u.is_finite() || !v.is_finite() {
-        return [0.0; 4];
-    }
-    let (u, v) = match extend {
-        Extend::Pad => (u.clamp(-1.0, width as f64), v.clamp(-1.0, height as f64)),
-        // Whole periods moved, so the texel indices stay small.
-        Extend::Repeat | Extend::Reflect => {
-            let (pw, ph) = (2.0 * width as f64, 2.0 * height as f64);
-            (u.rem_euclid(pw), v.rem_euclid(ph))
+impl Texture {
+    /// The image at the eight device points from (`left`, `y`) on, a pixel
+    /// apart. O(1).
+    fn block(&self, left: f64, y: f64) -> Block {
+        let mut block = Block::default();
+        for i in 0..LANES {
+            let [u, v] = super::apply(&self.inverse, [left + i as f64, y]);
+            block.set(i, self.sample(u - 0.5, v - 0.5));
         }
-    };
-    let (x0, y0) = (u.floor(), v.floor());
-    let (fx, fy) = ((u - x0) as f32, (v - y0) as f32);
-    let decode = decode_table();
-    let texel = |x: i64, y: i64| -> [f32; 4] {
-        let x = wrap(x, width, extend);
-        let y = wrap(y, height, extend);
-        let at = 4 * (y * image.width as usize + x);
-        let p = &image.pixels[at..at + 4];
-        let a = f32::from(p[3]) / 255.0;
-        let c = |byte: u8| match space {
-            Space::Linear => decode[usize::from(byte)] * a,
-            Space::Srgb => f32::from(byte) / 255.0 * a,
+        block
+    }
+
+    /// The image's bilinear sample at texel coordinates (`u`, `v`), texel
+    /// centres on whole numbers, extended past its edges, each texel
+    /// premultiplied before filtering. O(1).
+    fn sample(&self, u: f64, v: f64) -> Pixel {
+        let Texture {
+            image,
+            space,
+            extend,
+            ..
+        } = self;
+        let (width, height) = (image.width as i64, image.height as i64);
+        if width == 0 || height == 0 || !u.is_finite() || !v.is_finite() {
+            return [0.0; 4];
+        }
+        let (u, v) = match extend {
+            Extend::Pad => (u.clamp(-1.0, width as f64), v.clamp(-1.0, height as f64)),
+            // Whole periods moved, so the texel indices stay small.
+            Extend::Repeat | Extend::Reflect => {
+                let (pw, ph) = (2.0 * width as f64, 2.0 * height as f64);
+                (u.rem_euclid(pw), v.rem_euclid(ph))
+            }
         };
-        [c(p[0]), c(p[1]), c(p[2]), a]
-    };
-    let (x0, y0) = (x0 as i64, y0 as i64);
-    let (t00, t10, t01, t11) = (
-        texel(x0, y0),
-        texel(x0 + 1, y0),
-        texel(x0, y0 + 1),
-        texel(x0 + 1, y0 + 1),
-    );
-    std::array::from_fn(|k| {
-        let top = t00[k] + (t10[k] - t00[k]) * fx;
-        let bottom = t01[k] + (t11[k] - t01[k]) * fx;
-        top + (bottom - top) * fy
-    })
+        let (x0, y0) = (u.floor(), v.floor());
+        let (fx, fy) = ((u - x0) as f32, (v - y0) as f32);
+        let decode = decode_table();
+        let texel = |x: i64, y: i64| -> [f32; 4] {
+            let x = wrap(x, width, *extend);
+            let y = wrap(y, height, *extend);
+            let at = 4 * (y * image.width as usize + x);
+            let p = &image.pixels[at..at + 4];
+            let a = f32::from(p[3]) / 255.0;
+            let c = |byte: u8| match space {
+                Space::Linear => decode[usize::from(byte)] * a,
+                Space::Srgb => f32::from(byte) / 255.0 * a,
+            };
+            [c(p[0]), c(p[1]), c(p[2]), a]
+        };
+        let (x0, y0) = (x0 as i64, y0 as i64);
+        let (t00, t10, t01, t11) = (
+            texel(x0, y0),
+            texel(x0 + 1, y0),
+            texel(x0, y0 + 1),
+            texel(x0 + 1, y0 + 1),
+        );
+        std::array::from_fn(|k| {
+            let top = t00[k] + (t10[k] - t00[k]) * fx;
+            let bottom = t01[k] + (t11[k] - t01[k]) * fx;
+            top + (bottom - top) * fy
+        })
+    }
 }

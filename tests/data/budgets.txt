@@ -43,7 +43,7 @@ overlap-test x86-64-v3 30248
 stroke-icon x86-64-v3 89761
 strips x86-64-v3 395693
 gpu-cpu-side x86-64-v3 2942
-paint-emoji x86-64-v3 4927969
+paint-emoji x86-64-v3 4075098
 math-lookup x86-64-v3 186
 math-stretch x86-64-v3 1255
 discovery-cold x86-64-v3 108126
@@ -67,7 +67,7 @@ overlap-test x86-64-v2 30391
 stroke-icon x86-64-v2 98161
 strips x86-64-v2 429922
 gpu-cpu-side x86-64-v2 3267
-paint-emoji x86-64-v2 5254619
+paint-emoji x86-64-v2 4304105
 math-lookup x86-64-v2 196
 math-stretch x86-64-v2 1393
 discovery-cold x86-64-v2 110435

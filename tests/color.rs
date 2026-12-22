@@ -1219,7 +1219,7 @@ const CAP_MARGIN: u64 = 4;
 /// The sizes the fill check draws at, in pixels per em, 2.048 to 3.584
 /// among them as a fill's work grows with the size until its picture
 /// passes 4.096 px a side, and the margin every real fill keeps under
-/// [`paint::max_fill_work`], 14,9 at least now.
+/// [`paint::max_fill_work`].
 const FILL_SIZES: [f32; 10] = [
     8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 2048.0, 3072.0, 3584.0, 4096.0,
 ];

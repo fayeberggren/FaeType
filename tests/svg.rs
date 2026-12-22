@@ -704,7 +704,7 @@ fn check(svg: &Path, png: &Path, diffs: Option<&Path>, name: &str) -> Outcome {
 const MARGIN_SIZES: [f32; 7] = [8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 4096.0];
 
 /// The margin every stroke's fill work keeps under its limit: the least
-/// is 35,9, at 256 px.
+/// is 94,1, at 4.096 px.
 const STROKE_MARGIN: u64 = 4;
 
 /// The margin every picture keeps under [`paint::max_work`] of its size

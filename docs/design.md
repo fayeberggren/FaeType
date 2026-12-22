@@ -1811,7 +1811,7 @@ most 4.096:
 |---|---|---|
 | Glyph (`raster::max_work`) | 2²⁰ + 2¹⁷ s + 16 s² | The walks and strips along an outline grow with its length, s times its em's. The cells of a raster as large as its em grow with s², supersampled 16 s². The floor covers a detailed glyph's many lines at small sizes |
 | Path (`raster::PATH_WORK`) | 4 times the glyph's | A stroke's outline has several times the lines of the path it strokes |
-| Paint fill or clip (`paint::max_fill_work`) | 2²⁰ + 2¹⁷ s + 64 s² | It may resolve every cell of its bands, and a picture may span 2 em a side. From 32 to 105 px and from 3.197 px its picture's own limit is the smaller |
+| Paint fill or clip (`paint::max_fill_work`) | 2²⁰ + 2¹⁷ s + 64 s² | A picture may span 2 em a side, so four times a glyph's cells. From 32 to 105 px and from 3.197 px its picture's own limit is the smaller |
 | Picture (`paint::max_work`) | 2²² + 2¹⁰ s², and at most 2³⁰, which it reaches from 1.022 px | The floor covers a detailed picture's many line walks at small sizes. 2¹⁰ s² is 256 operations a pixel of a picture 2 em a side |
 
 A picture's limit counts its compilation's work, its own surface's pixels, and
@@ -1821,7 +1821,7 @@ The others count:
 | Counts | For each |
 |---|---|
 | 8 units (`raster::CROSSING`) | Cell that a line's walk may cross, by its extents: ⌈\|dy\|⌉ + 1 rows and ⌈\|dx\|⌉ column boundaries at most. Walking a cell retires about 60 to 80 instructions |
-| 1 unit | Cell that its jobs clear and resolve, 16 a pixel when supersampled. Resolving a cell retires 14 to 46 instructions in the scalar reference and 1 to 10 through the [SIMD kernels](#simd-kernels) |
+| 1 unit | Cell that its jobs clear and resolve, 16 a pixel when supersampled, but a paint fill's pixel counts once. Resolving a cell retires 14 to 46 instructions in the scalar reference and 1 to 10 through the [SIMD kernels](#simd-kernels) |
 
 Which cells its jobs resolve depends on what draws it:
 
@@ -1829,19 +1829,7 @@ Which cells its jobs resolve depends on what draws it:
 |---|---|
 | A raster with both sides within an atlas entry | The raster's own cells, even where it draws as strips |
 | A larger raster | The cells of its strips' tiles, with 8 units for each line that a strip walks. The producer leaves these strips for the strip path to draw |
-| A paint fill in bands, jobs of as many rows as fit the scratch | Its bands' cells, with 8 units for each line that each band after the first sets up |
-| A paint fill in strips | As a larger raster's strips, with the walks of the lines they need beyond the fill's bounds: those below it down to its last tile row's bottom, those right of it moved onto its right side, and its horizontal edges |
-
-A paint fill draws in strips when it is supersampled, passes an atlas entry a
-side, and counts less so. It is cut into tiles to find out only when:
-
-- the walks of all its lines, those beyond its bounds included, fit its limit;
-- the tiling fits a band's 16 MiB scratch. A *hit* is a run of tiles that one
-  line touches in one tile row. The tiling takes at most 280 bytes a hit, for
-  2 hits a line and one for each tile row that a walk crosses;
-- those walks, and 8 units for a hit a line, count less than its bands;
-- bands that fit its limit still fit it with 8 units for each hit it could
-  make. Once the fill is tiled, its bands count 8 units more for each hit made.
+| A paint fill, in jobs of at most 32 rows | The pixels across its bounds, in the rows its layer holds, and the walk of each line but horizontal ones once. Its picture also counts each line once for every job after the first |
 
 Lines are counted as they are made, so the count of a refused raster stops at
 the line that passes the limit, before any job runs. At 16 px per em a raster
@@ -1945,7 +1933,7 @@ below was drawn three times at each of 8, 16, 32, 64, and 256 px, and at
 | Heaviest | Under what it lets out |
 |---|---|
 | Raster: glyph 1563 of Handjet at 4.096 px, at `wght` 900, `ELGR` 1,34, and `ELSH` 13 | 1,57 times, and 1,9 or more at each smaller size of the table below |
-| Colour picture: glyph 254 of color-fonts' noto_flags CFF2 build at 8 px | 1,22 times or more |
+| Colour picture: glyph 3960 of Noto Color Emoji at 8 px | 1,24 times or more |
 | Read of phantom points: glyph 380 of Geist Pixel, had it no `HVAR`, 8.281 units | 3,96 times |
 | Image of a real colour bitmap font: an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, 54.202 bytes | 3 times |
 
@@ -1987,11 +1975,11 @@ work fits it:
 | Raster drain, what a raster lets out | 101.187.840 | 101.450.752 | 101.978.112 | 103.038.976 | 109.576.192 | 138.674.176 | 302.252.032 |
 | Raster | 18,0 | 18,0 | 18,1 | 18,2 | 17,3 | 7,4 | 3,9 |
 | Paint fill limit | 2.101.248 | 3.162.112 | 5.308.416 | 9.699.328 | 38.797.312 | 202.375.168 | 1.611.661.312 |
-| COLR fill | 14,9 | 20,2 | 25,0 | 28,6 | 34,5 | 23,5 | 96,4 |
-| SVG stroke | 595,8 | 404,2 | 242,4 | 131,6 | 35,9 | 107,5 | 172,6 |
+| COLR fill | 14,9 | 20,4 | 25,8 | 30,7 | 50,3 | 62,4 | 96,6 |
+| SVG stroke | 802,3 | 710,9 | 571,7 | 512,0 | 346,6 | 172,9 | 94,1 |
 | Picture limit | 4.259.840 | 4.456.448 | 5.242.880 | 8.388.608 | 71.303.168 | 1.073.741.824 | 1.073.741.824 |
-| Colour picture | 5,9 | 6,0 | 6,7 | 7,7 | 7,9 | 8,6 | 3,0 |
-| SVG picture | 90,5 | 52,3 | 27,3 | 16,0 | 13,6 | 20,5 | 1,2 |
+| Colour picture | 5,0 | 5,2 | 5,9 | 8,2 | 13,1 | 16,3 | 5,8 |
+| SVG picture | 86,4 | 47,7 | 26,9 | 18,2 | 15,9 | 20,1 | Past it |
 
 | Row | What was drawn |
 |---|---|
@@ -2002,21 +1990,20 @@ work fits it:
 | SVG stroke, SVG picture | resvg's test documents, each drawn with its longer side at the size |
 
 - **COLR fills** grow with the size until their picture passes 4.096 px a side,
-  so 2.048, 3.072, and 3.584 px are measured too, with margins of 17,9; 15,3;
-  and 76,2. Against the picture's limit, 2³⁰ there and the smaller, the heaviest
-  has 63,3 at 3.584 px and 64,2 at 4.096.
-- **SVG strokes** always supersample, so past 256 px a side they fill as sparse
-  strips where these count less. The frame that most of resvg's documents
-  stroke around the whole picture counts the cells of the tiles its sides
-  cross, 9.338.784 at 4.096 px. Its bands would resolve every cell of its
-  bounds, 266.379.648. Against the picture's 2³⁰ there, its margin is 115,0.
-- **Pictures** past 1.022 px share the limit of 2³⁰, which the heaviest come
-  near. Glyphs 2636 of Noto Color Emoji and 2461 of color-fonts' noto CFF build
-  take 787 million at 2.560 px, and pass it at 3.072 and 3.584. One of resvg's
-  documents passes it at 3.072 px, and another at 4.096.
-- **Pictures not measured** are past 4.096 px a side, or do not fit the
-  [layer memory](#limits-of-a-picture) in 64 parts: no glyph's, and, of 1.776
-  documents, one at 2.048 px and 34 at 4.096, 32 of them with wide blurs.
+  so 2.048, 3.072, and 3.584 px are measured too, with margins of 41,7; 72,2;
+  and 75,4. Against the picture's limit, 2³⁰ there and the smaller, the heaviest
+  has 62,6 at 3.584 px and 64,3 at 4.096.
+- **SVG strokes** around a whole picture, as most of resvg's documents have for
+  a frame, count each of its pixels: at 4.096 px the heaviest takes 17.133.456.
+  Against the picture's 2³⁰ there, its margin is 62,7.
+- **Pictures** past 1.022 px share the limit of 2³⁰. The heaviest glyphs, 2636 of
+  Noto Color Emoji and 2461 of color-fonts' noto builds, take 760 million at
+  3.584 px, and pass 4.096 px a side at 4.096. One of resvg's documents passes
+  the limit at 4.096 px.
+- **Pictures not measured** are past 4.096 px a side, as a filter's region may be
+  alone, or do not fit the [layer memory](#limits-of-a-picture) in 64 parts: no
+  glyph's, and, of 1.776 documents, one at 2.048 px, 9 at 3.072, and 37 at 4.096,
+  32 of these with wide blurs.
 
 ### GPU executor
 
@@ -2119,8 +2106,7 @@ row stride:
 - It fills each strip as one job of the CPU executor from its gap's winding,
   clipped to the raster, without the GPU scratch's limit. It writes each span at
   full coverage.
-- So a caller without a GPU draws a large glyph or path with it, and the
-  [paint pipeline](#paint-pipeline) a large supersampled fill or clip.
+- So a caller without a GPU draws a large glyph or path with it.
 - Where a strip or span lies, the buffer takes the coverage of filling the
   whole raster as one job, bit for bit. The path leaves the pixels between
   them uncovered, and they keep what the buffer held.
@@ -2212,6 +2198,7 @@ bit, and the resolve and lines kernels compute in integers throughout.
 |---|---|---|
 | The CPU executor's resolve, row sums and conversion to coverage, with packing into the page format | AVX2, SSE4.2, NEON, scalar | Once per process, from the CPU's features |
 | Making a glyph's lines from its flattened points (`Polygons::lines_within`) | AVX2, SSE4.2, NEON, scalar | With the resolve |
+| The [paint pipeline](#paint-pipeline)'s loops over pixels (`Kernel::run`) | The same Rust, compiled for AVX2 and for the build's target features | With the resolve |
 | Flattening's coordinate rounding (`round_pack_f64x2`), decoding CFF and CFF2 one-byte operands (`cff_decode_1b_8`), and the points of simple `glyf` glyphs (`glyf_points`) | Small inline helpers, by the build's target features | At compile time |
 
 Accumulation writes to scattered cells and stays scalar. The spans of sparse
@@ -2550,14 +2537,19 @@ name those of W3C Compositing and Blending Level 1: the Porter–Duff operators
 (clear, source, destination, the four pairs `over`, `in`, `out`, and `atop`,
 xor, and plus) and the separable and non-separable blend modes.
 
-**Executor.** The scalar CPU executor writes the finished picture as RGBA8
-pixels for an atlas slot, or above 256 px for an image of its drawn size. The
-caller uploads it. The GPU kernels draw coverage only.
+**Executor.** The CPU executor writes the finished picture as RGBA8 pixels for
+an atlas slot, or above 256 px for an image of its drawn size. The caller
+uploads it. The GPU kernels draw coverage only.
 
+- It first plans the picture from the operations: the pixels that each step
+  works on, and what it takes ([Limits of a picture](#limits-of-a-picture)). It
+  then runs the steps over bands of 32 rows, or, where a filter reads other
+  rows, over all of them at once.
 - Each fill's or clip's coverage is rasterised by the path renderer's CPU
-  executor in bands of rows that fit its scratch. A supersampled one past 256 px
-  a side draws as [sparse strips](#sparse-strips) where they count less
-  ([Fill work](#fill-work)), with the same coverage bit for bit.
+  executor, at most 32 rows at a time.
+- A layer holds its pixels in blocks of eight neighbours, each component's eight
+  values together, and a shape's coverage in the same eights. So the loops skip
+  or work on eight pixels at once ([SIMD kernels](#simd-kernels)).
 - A picture rasterises once per key while it is kept: in an atlas entry, or
   past an entry's size as an image within the [atlas](#atlas)'s 64 MiB image
   budget. `GlyphCache::glyph` keeps those of glyphs. A caller keeps its own,
@@ -2585,7 +2577,7 @@ light does. sRGB-encoded values are those that image files and screens hold. A
 |---|---|
 | Group depth | 64 |
 | One group layer | The 4.096 × 4.096 pixels of [Codecs](codecs.md) |
-| Memory of the layers and images alive at once | 64 MiB, past which the picture draws in parts, at most 64. It counts the group layers, at 16 bytes a pixel of premultiplied `f32` colour, so 2²² layer pixels; their clips' coverage at a byte a pixel; and the picture's images, each as its header declares it before it decodes, whether it decodes or not. It does not count the picture's own working surface, up to 256 MiB at 4.096 × 4.096. A pattern's tile or a filtered image, drawn before the picture, counts its layers beside the picture's images so far, its own among them, and of the surface it draws on what passes the s² pixels that the picture's own may take: only one exists at a time |
+| Memory of the layers and images alive at once | 64 MiB, past which the picture draws in parts, at most 64. It counts the group layers and a filter's images, at 16 bytes a pixel of premultiplied `f32` colour, so 2²² layer pixels, what blurs work in, and the picture's images, each as its header declares it before it decodes, whether it decodes or not. It does not count the picture's own working surface, up to 256 MiB at 4.096 × 4.096 where a filter needs all of its rows; nor a shape's coverage, a byte for each pixel of the rows drawn at once; nor the shapes' lines. A pattern's tile or a filtered image, drawn before the picture, counts its layers beside the picture's images so far, its own among them, and of the surface it draws on what passes the s² pixels that the picture's own may take: only one exists at a time |
 | Pixel operations | 2²² + 2¹⁰ s², and at most 2³⁰, which it reaches from 1.022 px (`paint::max_work`). s is a COLR or SVG glyph's pixels per em, or the longer side of an SVG document's area, in whole pixels rounded up |
 | Each fill's or clip's coverage | The paint [fill-work limit](#fill-work) of the size it draws at, 2²⁰ + 2¹⁷ s + 64 s² units |
 | Compiled COLR glyph | 16 MiB of ops, outline commands, flattened points, and colour stops |
@@ -2597,11 +2589,11 @@ below 1.022 px fills its face's picture meter ([Face strain](#face-strain)).
 [Margins of real fonts](#margins-of-real-fonts) gives how far real pictures
 stay under these limits.
 
-**Layers.** A layer, a clip's coverage, and each image inside a filter hold only
-the pixels that they paint and that the layers below use. They read as
-transparent past them, so the picture is the one that layers over all of it
-would give. A layer takes its memory with the first operation that draws into it
-and frees it with its composite.
+**Layers.** A layer, and each image inside a filter, holds only the pixels that
+it paints and that the layers below use, and in a picture without filters only
+those of one band. It reads as transparent past them, so the picture is the one
+that layers over all of it would give. A layer takes its memory with the first
+operation that draws into it and frees it with its composite.
 
 **Parts.** A picture whose layers would pass the memory draws in parts, one after
 another: its upper and lower half, each halved again while it does not fit, or
@@ -2610,24 +2602,26 @@ will hold tell what a part takes, so one that does not fit is halved before it
 draws. The parts give the picture that drawing it whole would, bit for bit, but
 where a filter region is cut (below), whose cut follows the part.
 
-- Each part reads all the operations and walks every line again. It resolves,
+- Each part reads all the operations and makes every line again. It resolves,
   shades, and composites only its own rows, and the rows that a blur reads
   around them.
-- Each halving counts, for both halves, 64 pixel operations for each operation
-  and filter primitive, and one for each point, gradient stop, and filter input.
+- Each part counts reading the operations, and so does each that is halved.
 - A picture that does not fit in 64 parts is abandoned, such as one whose images
   take 64 MiB by themselves, or whose blur is so wide that the rows around a
   part take them.
 
-| Real pictures past the memory | Most parts | Work, against drawing whole |
-|---|---|---|
-| COLR glyphs up to 1.600 px | 2 | 1,01 times on average, 1,06 at most |
-| COLR glyphs up to 4.096 px | 16 | 1,01 times on average, 1,10 at most |
-| resvg's documents up to 2.048 px | 14 | 1,05 times on average, 1,93 at most |
-| resvg's documents up to 4.096 px | 24 | 1,10 times on average, 3,52 at most |
+No COLR glyph's picture passes the memory, up to 4.096 px a side. Of resvg's
+1.776 documents these do, all with filters:
+
+| Size | Documents in parts | Most parts | Work, against drawing whole |
+|---|---|---|---|
+| 1.024 px | 1 | 2 | 1,06 times |
+| 2.048 px | 228 | 14 | 1,05 times on average, 2,05 at most |
+| 3.072 px | 287 | 30 | 1,20 times on average, 3,90 at most |
+| 4.096 px | 274 | 24 | 1,10 times on average, 3,42 at most |
 
 **Filter regions** may have any size. A filter runs over its whole region up to
-4 s² pixels, 838.860 pixels, and 4.096 px a side. A larger region is cut to the
+4 s² pixels, 819.196 pixels, and 4.096 px a side. A larger region is cut to the
 part that the picture's pixels come from: those pixels, moved by the filter's
 offsets and widened by the reach of its blurs. Where that is higher than
 4.096 px the picture draws in parts, and where it is wider it is abandoned. A
@@ -2646,20 +2640,28 @@ limit where the whole picture draws. With blurs of σ 31, 61, and 92 px merged i
 a picture of 1.024 px, 52 of its 256 tiles of 64 px do, and none of its tiles of
 128 px.
 
-**Pixel operations** count the parts below, a fill's coverage before it
-rasterises:
+**Pixel operations** count the parts below, all before anything is drawn:
 
-- each pixel of the picture's own surface, charged first;
-- pixels filled, and layers cleared or composited;
-- the pixels of a filter primitive's result, once and once more for each input;
-  those that a blur's passes run over, 10 times for boxes and 16 for recursive
-  passes; and those converted between linear light and sRGB-encoded values, as an
-  input or as the filter's result, 4 times;
-- raster cells resolved, of the rows of a shape that its layer holds;
-- 8 for each cell that a coverage line's walk crosses;
-- 8 for each line that each band of coverage rows after the first sets up, or,
-  where the coverage fills as sparse strips, for each tile row that a line
-  crosses.
+- reading the operations: 32 for each operation and filter primitive, and one
+  for each point, gradient stop, and filter input;
+- each pixel of the picture's own surface;
+- each pixel that a layer clears or composites, or that a fill without a shape
+  covers, twice for a composite under a blend mode;
+- each pixel across a fill's or clip's bounds, in the rows its layer holds, once
+  for both its coverage and its colour;
+- 2 more for each pixel that a sweep gradient colours, and 7 more for an image's;
+- 1 more for each pixel of a gradient that repeats or reflects, and
+  ⌊log₂ (n + 2) / 4⌋ more for its n stops, none for up to 13;
+- the pixels of a filter primitive's result, once and once more for each input,
+  or twice more for two mixed under a blend mode; those that a blur's passes run
+  over, 10 times for boxes and 16 for recursive passes; and those converted
+  between linear light and sRGB-encoded values, as an input or as the filter's
+  result, 4 times;
+- 8 for each cell that the walk of a coverage line crosses, but for horizontal
+  lines, and 1 for each line in each band of 32 rows after the first.
+
+Each region counts whole blocks of eight pixels along its rows, as they are
+drawn.
 
 **Compiling an SVG picture** charges the same limit beforehand, and the picture
 draws its pattern tiles and filtered images within it. Where parts of up to four
@@ -2667,16 +2669,19 @@ of a pattern's tiles show, each draws alone. Their content compiles once, or,
 where the tile has over four times the parts' pixels, for each part whose images
 hold only what it shows. Compiling
 counts the points that flattening samples, its overlap tests' work, each dash
-length resolved, and 16 pixel operations for each unit of its strokes' work.
-That covers each measured unit of a stroke 1,5 to 40 times:
+length resolved, and 16 pixel operations for each unit of its strokes' work,
+which makes each of these cost what others do. On a CPU with AVX2:
 
-| Unit | Retired instructions |
+| Pixel operation | Retired instructions |
 |---|---|
-| A stroke's unit, with its outline written as polygons | 18 to 448. The heaviest strokes are of curves much tighter than the pen, up to the limit of vertices |
-| A pixel operation of a solid fill or a group's composite | 44 to 55 |
-| A pixel operation of a gradient | Up to 229 |
-| A pixel operation of a filter | 37 to 94 |
-| A pixel of the picture's own | 177 |
+| A 16th of a stroke's unit, with its outline written as polygons | 1 to 28. The heaviest strokes are of curves much tighter than the pen, up to the limit of vertices |
+| Of a solid fill | 5 to 38, the most where it is one pixel wide |
+| Of a gradient | 27 to 84, or up to 170 where up to 13 stops lie within a few pixels, and up to 417 where its colours interpolate in another space than the picture's |
+| Of an image | 50 to 82 |
+| Of a group | 15 to 38, or up to 103 under a blend mode, hue the heaviest |
+| Of a filter | 16 to 100 |
+| Of the picture's own | 8 to 26 |
+| Of reading the operations | 5 to 33 |
 
 **A COLR glyph's decoding work** counts:
 

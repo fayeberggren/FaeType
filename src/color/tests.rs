@@ -901,7 +901,7 @@ fn variation_deltas_count_as_decoding_work() {
     let visits = MAX_DECODE_WORK / u64::from(regions) - 4;
     assert!((255..510).contains(&visits));
     let layers = [
-        (P::Glyph(1, Box::new(P::VarSolid(0, 0x4000))), 255),
+        (P::Glyph(2, Box::new(P::VarSolid(0, 0x4000))), 255),
         (P::Layers(0, 255), 2),
     ];
     let bases = [(1, P::Layers(0, 255)), (2, P::Layers(255, 2))];
@@ -1269,9 +1269,9 @@ fn svg_glyphs_over_a_limit_are_abandoned() {
 /// glyphs draw as `.notdef`.
 #[test]
 fn heavy_pictures_strain_their_face() {
-    // At 10 px per em each rect, 409 em wide, covers 4.090 × 10 px, which
-    // its fill shades and resolves: glyph 1's 60 pass the picture's limit
-    // there, glyph 2's 45 a quarter of it, and glyph 3 is an em square.
+    // At 10 px per em each rect, 409 em wide, covers 4.090 × 10 px: glyph
+    // 1's 110 pass the picture's limit there, glyph 2's 45 a quarter of it,
+    // and glyph 3 is an em square.
     // Glyph 4 draws glyph 2's rects, then groups nested one deeper than
     // the paint pipeline allows.
     let rects = |n: usize| r#"<rect x="0" y="-1000" width="409000" height="1000"/>"#.repeat(n);
@@ -1281,7 +1281,7 @@ fn heavy_pictures_strain_their_face() {
         <g id="glyph2">{}</g><rect id="glyph3" x="0" y="-1000" width="1000"
         height="1000"/><g id="glyph4">{}{deep}<rect x="0" y="-1000"
         width="1000" height="1000"/>{}</g></svg>"#,
-        rects(60),
+        rects(110),
         rects(45),
         rects(45),
         "</g>".repeat(crate::paint::MAX_DEPTH + 1)
@@ -1300,18 +1300,20 @@ fn heavy_pictures_strain_their_face() {
     let work = svg::picture_work(&instance, 2, &STYLE).unwrap().unwrap();
     assert_eq!(heavy, 32 * work - drain);
     assert!(heavy < refused, "{heavy}");
-    // One its work abandons, by its limit.
+    // One its work abandons, by what it took up to the fill that passes its
+    // limit.
     assert_eq!(
         draw(&instance, 1),
         Err(Error::Paint(crate::paint::Error::Work))
     );
-    assert_eq!(strain(), heavy + refused);
+    let abandoned = strain();
+    assert!((refused - heavy / 8..=refused).contains(&(abandoned - heavy)));
     // One refused for another reason, by the work it took until then.
     assert_eq!(
         draw(&instance, 4),
         Err(Error::Paint(crate::paint::Error::Depth))
     );
-    assert!(strain() - (heavy + refused) >= heavy);
+    assert!(strain() - abandoned >= heavy);
     instance
         .face()
         .strain_by(Meter::Picture, crate::face::MAX_STRAIN, 0);

@@ -52,16 +52,12 @@ use crate::paint::{
 use crate::raster::{FillRule, Raster, UNIT};
 use crate::stroke::{StrokeStyle, Strokes};
 
-/// What a unit of a stroke's work ([`Strokes::polygons`]) counts against
-/// the picture's [`paint::max_work`], measured in retired instructions. A
-/// pixel operation retires 44 to 55 (a solid fill, a group's composite)
-/// and up to 229 (a gradient's fill) beyond the picture's own 177 a pixel,
-/// which its surface's one operation a pixel counts. A unit of a stroke,
-/// its outline's points written as polygons here, retires 18 (a line of
-/// many dash lengths) to 448 (curves much tighter than the pen, up to the
-/// limit of vertices, the heaviest over lines, curves, dashes, joins, caps,
-/// folds, and strokes past a limit), so the charge of 16 × 44 covers each
-/// measured unit 1,5 to 40 times.
+/// What a unit of a stroke's work ([`Strokes::polygons`]) counts against the
+/// picture's [`paint::max_work`]. A unit, its outline's points written as
+/// polygons here, retires 18 instructions (a line of many dash lengths) to 448
+/// (curves much tighter than the pen, up to the limit of vertices, the heaviest
+/// over lines, curves, dashes, joins, caps, folds, and strokes past a limit),
+/// so 1 to 28 a pixel operation, no more than others take.
 const STROKE_UNIT: u64 = 16;
 
 /// What a compilation starts from.

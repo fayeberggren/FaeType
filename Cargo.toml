@@ -80,6 +80,10 @@ name = "simd"
 harness = false
 
 [[test]]
+name = "dispatch"
+harness = false
+
+[[test]]
 name = "budgets"
 harness = false
 

@@ -1801,7 +1801,7 @@ fn decodes_images_larger_than_the_picture_within_its_memory() {
         );
     }
     // And the layers a tile draws in: images that leave 1.024 bytes leave
-    // 624 beside its own 10 × 10 pixels, of which a layer takes 160 a row.
+    // 624 beside its own 10 × 10 pixels, of which a layer takes 256 a row.
     let images = empty(4096, 4095) + &empty(64, 60);
     let tile = |layers: usize| {
         let layer = r#"<g opacity=".9"><rect width="10" height="10"/>"#.repeat(layers);
@@ -1812,9 +1812,9 @@ fn decodes_images_larger_than_the_picture_within_its_memory() {
         )
     };
     let beside = |layers| try_draw(&doc(&format!("{images}{}", tile(layers))), 20, 20);
-    assert_eq!(beside(3), try_draw(&doc(&tile(3)), 20, 20));
-    assert!(try_draw(&doc(&tile(4)), 20, 20).is_ok());
-    assert_eq!(beside(4), Err(Error::Paint(crate::paint::Error::Memory)));
+    assert_eq!(beside(2), try_draw(&doc(&tile(2)), 20, 20));
+    assert!(try_draw(&doc(&tile(3)), 20, 20).is_ok());
+    assert_eq!(beside(3), Err(Error::Paint(crate::paint::Error::Memory)));
     // The parts of a larger tile draw straight into its image: 14 × 14
     // pixels leave 240 of the 1.024 bytes, fewer than either part takes.
     let tile = r##"<pattern id="p" x="9" width="100" height="100" patternUnits="userSpaceOnUse">
@@ -1824,9 +1824,10 @@ fn decodes_images_larger_than_the_picture_within_its_memory() {
     assert!(alone.is_ok());
     assert_eq!(try_draw(&doc(&format!("{images}{tile}")), 10, 10), alone);
     // The images that a tile or a filtered image draws, here of 8 × 8 pixels,
-    // 256 bytes, are gone once it is drawn: two tiles of 256 bytes with two
-    // such each take 1.024 at most, and so do two of 320 with one each beside
-    // a filter's 128 for a row.
+    // 256 bytes, are gone once it is drawn: beside images that leave 1.152,
+    // two tiles of 256 bytes with two such each take 1.024 at most, and two
+    // of 320 with one each beside a filter's 256 for a row take them all.
+    let images = empty(4096, 4095) + &empty(56, 68);
     let inner = r##"<pattern id="q" width="8" height="8" patternUnits="userSpaceOnUse">
         <rect width="4" height="8"/></pattern>"##;
     let tiles = r##"<pattern id="p" width="8" height="8" patternUnits="userSpaceOnUse">
@@ -2452,11 +2453,11 @@ fn measures_the_fill_work_of_strokes_alone() {
             .unwrap()
     };
     assert_eq!(work(r#"<rect width="16" height="16"/>"#), 0);
-    // A stroked frame supersamples and resolves every cell of its bounds,
-    // 16 units for each of its 16 × 16 pixels, besides its lines' walks;
-    // the fill under it is not counted.
+    // A stroked frame counts each of the 16 × 16 pixels of its bounds once,
+    // though it supersamples, besides its lines' walks; the fill under it is
+    // not counted.
     let frame = work(r#"<rect x="1" y="1" width="14" height="14" fill="none" stroke="black"/>"#);
-    assert!(frame > 16 * 16 * 16, "{frame}");
+    assert!((16 * 16..16 * 16 * 16).contains(&frame), "{frame}");
     assert_eq!(
         work(r#"<rect x="1" y="1" width="14" height="14" stroke="black"/>"#),
         frame
