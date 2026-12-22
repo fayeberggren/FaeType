@@ -82,12 +82,18 @@ impl Table {
     /// Decodes a symbol. O(1), or O(16) for codes over 9 bits.
     #[inline]
     pub(super) fn decode(&self, reader: &mut BitReader) -> Result<u8, Error> {
-        reader.fill();
+        reader.fill(16);
         let (symbol, length) = self.lookup[reader.peek(LOOKAHEAD) as usize];
         if length > 0 {
             reader.consume(u32::from(length));
             return Ok(symbol);
         }
+        self.decode_long(reader)
+    }
+
+    /// Decodes a symbol whose code is longer than the lookup's bits. O(16).
+    #[inline(never)]
+    fn decode_long(&self, reader: &mut BitReader) -> Result<u8, Error> {
         let mut code = reader.peek(LOOKAHEAD) as i32;
         let mut length = LOOKAHEAD as usize;
         loop {
@@ -180,9 +186,17 @@ impl<'a> BitReader<'a> {
         self.pos
     }
 
-    /// Fills the buffer to at least 57 bits. O(1).
+    /// Makes at least `n` ≤ 16 bits available. O(1).
     #[inline]
-    fn fill(&mut self) {
+    fn fill(&mut self, n: u32) {
+        if self.count < n {
+            self.refill();
+        }
+    }
+
+    /// Fills the buffer to at least 57 bits. O(1).
+    #[inline(never)]
+    fn refill(&mut self) {
         while self.count <= 56 {
             let mut byte = 0;
             if !self.at_marker {
@@ -206,8 +220,7 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    /// The next `n` ≤ 16 bits, without consuming them; the reader is
-    /// filled.
+    /// The next `n` ≤ 16 bits, which are available, without consuming them.
     #[inline]
     fn peek(&self, n: u32) -> u32 {
         (self.buffer >> (64 - n)) as u32
@@ -225,7 +238,7 @@ impl<'a> BitReader<'a> {
         if n == 0 {
             return 0;
         }
-        self.fill();
+        self.fill(n);
         let value = self.peek(n);
         self.consume(n);
         value
