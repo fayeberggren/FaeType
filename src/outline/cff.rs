@@ -813,16 +813,21 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
 
     /// Loads the region scalars of the item variation data `vsindex`
     /// selects into `self.blend_scalars` and compacts non-zero regions into
-    /// `self.blend_active`, returning its total region count. O(k) for its k
+    /// `self.blend_active`, returning its total region count. A blend of
+    /// `n` = 0 values reads no scalar: it only checks the data, and the
+    /// scalars stay unloaded. O(1) for n = 0, otherwise O(k) for its k
     /// regions.
     #[cold]
     #[inline(never)]
-    fn load_blend_scalars(&mut self) -> Result<usize> {
+    fn load_blend_scalars(&mut self, n: usize) -> Result<usize> {
         let store = self
             .source
             .store
             .ok_or(Error::Malformed("blend without a store"))?;
         let regions = store.data_regions(self.vsindex)?;
+        if n == 0 {
+            return Ok(0);
+        }
         let count = regions.len() / 2;
         let mut active = 0usize;
         if count <= MAX_BLEND_REGIONS {
@@ -887,7 +892,8 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
     }
 
     /// Executes a `blend` operator of `n` values on `values[..stack_len]`,
-    /// returning the updated `(stack_len, rem)`. O(n × k) for k regions.
+    /// returning the updated `(stack_len, rem)`. O(1 + n × k) for k regions,
+    /// each of the n × k deltas counted.
     #[inline(never)]
     fn do_blend(
         &mut self,
@@ -899,7 +905,7 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
         let k = if self.blend_k != usize::MAX {
             self.blend_k
         } else {
-            self.load_blend_scalars()?
+            self.load_blend_scalars(n)?
         };
         if n > stack_len {
             return Err(Error::Malformed("blend operands"));
@@ -2380,6 +2386,49 @@ pub mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn reads_region_scalars_only_for_a_blend_that_counts_as_many() {
+        // `0 vsindex`, then a blend of no values or of one, over the most
+        // regions the stack holds deltas for beside the value and the
+        // count; and a blend of no values past the item variation data.
+        let variation = store(1, &vec![vec![(0, 16384, 16384)]; 511], &[], false);
+        let none = code(&[n(0), vec![15], n(0), vec![16]]);
+        let one = code(&[n(0), vec![15], vec![139; 512], n(1), vec![16]]);
+        let past = code(&[n(1), vec![15], n(0), vec![16]]);
+        let table = cff2_store(&[none, one, past], &variation);
+        let cff = Cff::parse(&table, true).unwrap();
+        let source = Source {
+            data: &table,
+            cff: &cff,
+            store: Some(Store::new(cff.variation_store(&table).unwrap()).unwrap()),
+            scalars: &[1.0; 511],
+        };
+        // How a load ends, its work, and the scalars it read.
+        let load = |glyph| {
+            let mut scratch = Scratch::default();
+            scratch.blend_scalars.fill(f32::NAN);
+            let (mut out, mut hints) = (Vec::new(), Hints::default());
+            let mut pen = Pen::new(&mut out, IDENTITY, 1000);
+            let mut work = Work::new(MAX_WORK);
+            let loaded = outline_into(
+                &source,
+                glyph,
+                &mut hints,
+                &mut scratch,
+                &mut pen,
+                &mut work,
+            );
+            let read = scratch.blend_scalars.iter().filter(|s| !s.is_nan());
+            (loaded.map(|_| ()), work.spent, read.count())
+        };
+        assert_eq!(load(0), (Ok(()), 4, 0));
+        assert_eq!(load(1), (Ok(()), 2 + 512 + 2 + 512, 511));
+        assert_eq!(
+            load(2),
+            (Err(Error::Malformed("vsindex past the store")), 4, 0)
+        );
     }
 
     #[test]
