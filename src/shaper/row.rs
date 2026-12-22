@@ -8,7 +8,7 @@
 use std::ops::{Index, Range};
 
 use super::work::Work;
-use super::{Home, Place, Record, Seen, UNKNOWN, View, history};
+use super::{Home, Place, Record, Seen, UNKNOWN, View, hidden, history};
 use crate::tables::layout::{Gdef, glyph_class};
 
 /// A run's glyphs in the order of the lookups.
@@ -338,6 +338,13 @@ impl<'a> Row<'a> {
         self.write(place, glyph, self[place].class);
     }
 
+    /// Marks `places` for leaving once `morx` is done (D3). O(places).
+    pub fn mark_deleted(&mut self, places: Range<Place>) {
+        for place in places {
+            self.record(place).hidden |= hidden::DELETED;
+        }
+    }
+
     /// Puts `glyphs` in the place of the one at `place`: none deletes it, one is
     /// as [`Row::change`], and several are its pieces (R4, A3, L10). False if
     /// the run may not grow so far, and then nothing has changed.
@@ -604,7 +611,6 @@ impl Index<Place> for Row<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shaper::hidden;
     use crate::tables::layout::flag;
     use crate::tables::layout::tests::classes2;
     use crate::tables::tests::Bytes;

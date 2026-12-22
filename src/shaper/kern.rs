@@ -1,7 +1,7 @@
 //! Kerning by the table `kern`, for a run that `GPOS` doesn't kern
 //! (`engine.md`, section 11).
 
-use super::{Checked, Direction, Job, Place, Record};
+use super::{Checked, Direction, Job, Place, Record, hidden};
 use crate::tables::kern::{Kern, Subtable};
 use crate::tables::{Font, Tag};
 
@@ -51,8 +51,10 @@ struct Line {
     switches: u32,
 }
 
+/// A glyph that `morx` deleted still stands here, as what its character was
+/// (D2 of `apple.md`).
 fn is_stepped_over(record: &Record) -> bool {
-    record.is_mark() || record.hidden != 0
+    record.is_mark() || record.hidden & !hidden::DELETED != 0
 }
 
 impl Line {
@@ -204,8 +206,8 @@ mod tests {
     use std::iter::from_fn;
 
     use super::*;
+    use crate::shaper::Work;
     use crate::shaper::stage::{Stage, glyph};
-    use crate::shaper::{Work, hidden};
     use crate::tables::kern::tests::{classes, pairs, table};
     use crate::tables::layout::glyph_class;
 
@@ -272,6 +274,20 @@ mod tests {
             ("amb", "011", "a=0+510|m=1@-650,0+0|b=2@20,0+540#1"),
         ];
         check(&stage, &cases);
+    }
+
+    #[test]
+    fn a_deleted_glyph_stands_between_its_neighbours() {
+        let mut stage = font(&[(HORIZONTAL, plain())]);
+        stage.gpos = true;
+        let cases = [
+            ("acb", "a=0+510|space=1+0|b=2+520"),
+            ("a\u{200D}b", "a=0+560|space=0+0|b=2@50,0+570#1"),
+        ];
+        for (text, glyphs) in cases {
+            let shaped = stage.shape_with(text, "", |row| row.mark_deleted(1..2));
+            assert_eq!(shaped, glyphs);
+        }
     }
 
     /// The steps of the pairs in all rows of five glyphs, drawn, marks or

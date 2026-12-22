@@ -4,6 +4,7 @@
 // Nothing outside this folder calls it yet.
 #![allow(dead_code)]
 
+mod apple;
 mod beside;
 mod check;
 mod compare;
@@ -183,6 +184,9 @@ mod hidden {
     /// blocks a reordering.
     pub const FIXED: u8 = 1 << 2;
     pub const OTHER: u8 = 1 << 3;
+    /// `morx` deleted it: it leaves the row when all of `morx` has run, whatever
+    /// stands there by then (D3). Beside that it is what its other bits say.
+    pub const DELETED: u8 = 1 << 4;
 }
 
 /// What became of a glyph, a bit each.
@@ -324,6 +328,8 @@ struct Checked {
     /// `None` for a table that is missing or doesn't count (T1).
     gsub: Option<Lookups>,
     gpos: Option<Lookups>,
+    /// `morx`, which serves the face only where `gsub` is `None` (T2).
+    morx: Option<apple::Morx>,
     /// Whether `GDEF` counts (T4).
     gdef: bool,
     /// What [`Checked::kern`] found, once a run has asked it.

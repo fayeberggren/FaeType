@@ -12,6 +12,7 @@ use std::num::NonZeroU32;
 use std::ops::Range;
 use std::sync::OnceLock;
 
+use super::apple::Morx;
 use super::work::Work;
 use super::{Checked, Lookup, Lookups, Subtable};
 use crate::tables::layout::{device_size, flag};
@@ -20,8 +21,11 @@ use crate::tables::{Font, Tag};
 /// Checks the tables of `font`. O(lookups + bytes).
 pub(super) fn check(font: &Font) -> Checked {
     let table = |tag| font.table(Tag::new(tag));
+    let gsub = table(b"GSUB").and_then(|data| Check::new(data).layout(data, false));
     Checked {
-        gsub: table(b"GSUB").and_then(|data| Check::new(data).layout(data, false)),
+        // `GSUB` goes before it (T2).
+        morx: gsub.is_none().then(|| Morx::check(font)).flatten(),
+        gsub,
         gpos: table(b"GPOS").and_then(|data| Check::new(data).layout(data, true)),
         gdef: table(b"GDEF").is_some_and(|data| Check::new(data).definitions(data).is_some()),
         kern: OnceLock::new(),
