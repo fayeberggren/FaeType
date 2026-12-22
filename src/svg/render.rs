@@ -42,6 +42,7 @@ use super::tree::{Id, Tree};
 use super::units::{self, Axis, Length};
 use super::{Error, Limits, MAX_COMPILED, MAX_NESTING, MAX_REFERENCES, SvgDocument};
 use crate::flatten::{self, Polygons};
+use crate::lookup::Seed;
 use crate::outline::Command;
 use crate::overlap::Sweep;
 use crate::paint::filter::runs_whole;
@@ -174,7 +175,7 @@ pub(super) struct Compiler<'a> {
     pub refs: Vec<usize>,
     depth: usize,
     /// The images tried so far, by element.
-    pub images: HashMap<usize, Result<Option<Arc<Image>>, Error>>,
+    pub images: HashMap<usize, Result<Option<Arc<Image>>, Error>, Seed>,
     /// The RGBA8 bytes of the images tried so far, as their headers declare
     /// them, and of the filtered regions and pattern tiles drawn into images
     /// of their own, but those only ops already drawn and gone held: both
@@ -201,9 +202,9 @@ pub(super) struct Compiler<'a> {
     /// ([`paint::max_fill_work`], [`paint::max_work`]).
     pub size: f32,
     /// The computed styles found so far ([`Self::tree_style`]).
-    styles: HashMap<usize, Rc<Style>>,
+    styles: HashMap<usize, Rc<Style>, Seed>,
     /// Object bounding boxes found so far.
-    bboxes: HashMap<BoxKey, Option<[f64; 4]>>,
+    bboxes: HashMap<BoxKey, Option<[f64; 4]>, Seed>,
     /// The fills of the strokes compiled so far, when kept.
     strokes: Option<Vec<Op>>,
     /// The fills' overlap test.
@@ -244,6 +245,7 @@ pub(super) fn compile(
         }
         Root::Element(..) => None,
     };
+    let seed = Seed::new();
     let mut compiler = Compiler {
         tree,
         context,
@@ -253,7 +255,7 @@ pub(super) fn compile(
         measured: Room::new(&document.limits),
         refs: Vec::new(),
         depth: 0,
-        images: HashMap::new(),
+        images: HashMap::with_hasher(seed),
         decoded_bytes: 0,
         drawn_bytes: 0,
         work: 0,
@@ -261,8 +263,8 @@ pub(super) fn compile(
         area,
         cut: false,
         size,
-        styles: HashMap::new(),
-        bboxes: HashMap::new(),
+        styles: HashMap::with_hasher(seed),
+        bboxes: HashMap::with_hasher(seed),
         strokes: strokes.then(Vec::new),
         sweep: Sweep::default(),
         stroker: Strokes::default(),

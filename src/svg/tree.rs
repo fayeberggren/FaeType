@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use super::element::{Effect, Kind};
 use super::style::{self, Declarations, Property};
 use super::{Error, MAX_COMPILED, units};
+use crate::lookup::Seed;
 use crate::outline::Command;
 use crate::paint::{Affine, IDENTITY};
 use crate::xml::{self, Attribute, attribute};
@@ -40,7 +41,7 @@ pub(super) struct Id(usize);
 /// The names of a document, numbered as they first appear.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Ids {
-    names: HashMap<String, Id>,
+    names: HashMap<String, Id, Seed>,
     /// The first element with each id in document order, `None` for a name
     /// that is no element's id.
     elements: Vec<Option<usize>>,
