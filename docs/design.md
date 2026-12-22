@@ -433,7 +433,7 @@ or the limit a caller gives `FaceInstance::outline_within`.
 |---|---|
 | `glyf` | glyph visited; 6 units for each component record read; contour end and point read; point that a component's placement moves, twice when point-matched |
 | `glyf` with `gvar`, on every visit | shared point number; axis of every tuple header; point of each applied tuple, over which IUP infers; delta listed; run of its deltas, charged once they are read |
-| Phantom points alone | glyph read on the way to them; 6 units for each component record there; shared point number; axis of every tuple header; point number of an applied tuple's own; run of its deltas, charged once they are read |
+| Phantom points alone | glyph read on the way to them; 6 units for each component record there; shared point number; axis of every tuple header; point number of an applied tuple's own; run of its deltas, charged once they are read, also when they are cut short |
 | CFF and CFF2 | operator and operand; operand that `blend` reads |
 
 A `blend` without regions reads its operands and leaves them, so only this

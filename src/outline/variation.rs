@@ -64,12 +64,10 @@ struct Listed {
 /// ascending exclusive indices `ends`, charging `work` as it goes: the
 /// shared point numbers and the axes of every tuple header, then the
 /// points, which IUP may infer, and the listed deltas and their runs of
-/// every tuple applied. It charges each part before it is done but two: the
-/// packed point numbers, at most 32.767 of them, which it reads with the
-/// headers when shared and with their tuple when private, and the runs,
-/// which it counts as it unpacks a tuple's deltas. It fails once the count
-/// passes `work`'s limit. O(min(m + t × (a + n + l), limit) + m + l) for m
-/// shared point numbers, t tuples, a axes, n points, and l listed deltas
+/// every tuple applied. It charges each part before it is done but the
+/// runs, which it counts as it unpacks a tuple's deltas. It fails once the
+/// count passes `work`'s limit. O(min(m + t × (a + n + l), limit) + l) for
+/// m shared point numbers, t tuples, a axes, n points, and l listed deltas
 /// per tuple.
 pub fn gvar(
     gvar: &Gvar,
@@ -89,15 +87,17 @@ pub fn gvar(
     } = deltas;
     total.clear();
     total.resize(count, [0.0, 0.0]);
-    let Some(mut tuples) = gvar.glyph(glyph)? else {
+    let Some(mut tuples) = gvar.glyph(glyph, work)? else {
         return Ok(());
     };
-    work.charge(tuples.shared.count as u64 + tuples.len() as u64 * coords.len().max(1) as u64)?;
-    while let Some(tuple) = tuples.next(coords)? {
+    work.charge(tuples.len() as u64 * coords.len().max(1) as u64)?;
+    while let Some(tuple) = tuples.next(coords, work)? {
         let packed = tuple.points.listed(count);
-        work.charge((count + packed) as u64)?;
-        let runs = tuple.deltas(packed, x, y)?;
-        work.charge(runs as u64)?;
+        // The unit charged for each point number of its own stands for
+        // its delta too.
+        let own = if tuple.private { tuple.points.count } else { 0 };
+        work.charge((count + packed - own) as u64)?;
+        tuple.deltas(packed, x, y, work)?;
         let scalar = tuple.scalar;
         let mut tuple_deltas = x.iter().zip(&*y).map(|(x, y)| [x * scalar, y * scalar]);
         if tuple.points.all() {
@@ -136,11 +136,11 @@ pub fn gvar(
 /// [`gvar`] moves them, but without the other points' deltas or IUP. It
 /// charges `work` for the shared point numbers and the axes of every tuple
 /// header, then for the point numbers of its own and the runs of deltas,
-/// once read, of every tuple applied. It fails once that passes `work`'s
-/// limit or where a tuple is malformed; variations whose header or shared
-/// point numbers are malformed move nothing. O(m + t × a + l + r), stopped
-/// at the limit, for m shared point numbers, t tuples of a axes, the l
-/// point numbers of the tuples' own, and r runs of deltas.
+/// once read, of every tuple applied, also of one that proves malformed. It
+/// fails there, or once the count passes `work`'s limit; variations whose
+/// header or shared point numbers are malformed move nothing. O(m + t × a +
+/// l + r), stopped at the limit, for m shared point numbers, t tuples of a
+/// axes, the l point numbers of the tuples' own, and r runs of deltas.
 pub fn move_phantoms(
     gvar: &Gvar,
     glyph: u16,
@@ -149,21 +149,20 @@ pub fn move_phantoms(
     phantoms: &mut [Point; 4],
     work: &mut Work,
 ) -> Result<()> {
-    let Ok(Some(mut tuples)) = gvar.glyph(glyph) else {
-        return Ok(());
+    let Ok(Some(mut tuples)) = gvar.glyph(glyph, work) else {
+        // Malformed variations fail the read only at the limit.
+        return work.charge(0);
     };
-    work.charge(tuples.shared.count as u64 + tuples.len() as u64 * coords.len().max(1) as u64)?;
+    work.charge(tuples.len() as u64 * coords.len().max(1) as u64)?;
     let shared = tuples.shared.phantoms(count)?;
     let mut total = [[0.0; 2]; 4];
-    while let Some(tuple) = tuples.next(coords)? {
+    while let Some(tuple) = tuples.next(coords, work)? {
         let places = if tuple.private {
-            work.charge(tuple.points.count as u64)?;
             tuple.points.phantoms(count)?
         } else {
             shared
         };
-        let (deltas, runs) = tuple.phantoms(tuple.points.listed(count), places)?;
-        work.charge(runs as u64)?;
+        let deltas = tuple.phantoms(tuple.points.listed(count), places, work)?;
         for (total, delta) in total.iter_mut().zip(deltas) {
             add(total, delta);
         }
@@ -435,6 +434,38 @@ mod tests {
         let mut whole = Work::new(u64::MAX);
         super::gvar(&gvar, 0, &[16384], &original, &[3], &mut deltas, &mut whole).unwrap();
         assert_eq!(deltas.total[3..], phantoms);
+    }
+
+    #[test]
+    fn charges_a_failed_read_of_phantom_points_for_what_it_read() {
+        // The data of tuples of 7 points, `sizes` bytes each.
+        let read = |flags: u16, sizes: &[u16], tuple_flags: u16, serialized: &[u8]| {
+            let mut data = Bytes::default();
+            data.u16(flags | sizes.len() as u16);
+            data.u16(4 + 6 * sizes.len() as u16);
+            for &size in sizes {
+                data.u16(size).u16(0x8000 | tuple_flags).i16(16384);
+            }
+            data.bytes(serialized);
+            let table = table_of(&data.0);
+            let gvar = Gvar::new(&table, 1).unwrap();
+            let mut work = Work::new(u64::MAX);
+            let mut phantoms = [[0.0; 2]; 4];
+            let moved = move_phantoms(&gvar, 0, &[16384], 7, &mut phantoms, &mut work);
+            assert_eq!(phantoms, [[0.0; 2]; 4]);
+            (moved, work.spent)
+        };
+        // 100 point numbers in 7 bytes, a unit a byte: shared, then a
+        // tuple's own, after a unit for its header.
+        let numbers = [100, 0, 1, 0, 1, 0, 1, 0];
+        assert_eq!(read(0x8000, &[0], 0, &numbers), (Ok(()), 7));
+        assert_eq!(read(0, &[8], 0x2000, &numbers), (Err(TRUNCATED), 1 + 7));
+        // Seven zeros for x, and two of the seven deltas for y.
+        let cut = [0x86, 0x01, 1, 2];
+        assert_eq!(read(0, &[4], 0, &cut), (Err(TRUNCATED), 1 + 2));
+        // The same whose y deltas go on in the next tuple's data.
+        let on = [0x86, 0x01, 1, 0x86, 0x86, 0x86];
+        assert_eq!(read(0, &[3, 3], 0, &on), (Err(TRUNCATED), 2 + 3));
     }
 
     #[test]
