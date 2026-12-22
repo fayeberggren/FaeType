@@ -44,6 +44,19 @@ pub fn chain_flags(morx: &Morx, ltag: Option<&[u8]>, language: &str) -> Vec<u32>
         .collect()
 }
 
+/// The most subtables of a table that applies, as in HarfBuzz
+/// (`HB_AAT_MAX_SUBTABLES`).
+const MAX_SUBTABLES: u64 = 1024;
+
+/// Whether `morx` applies: its chains claim no more than `MAX_SUBTABLES`
+/// subtables together. O(chains).
+pub fn within_limits(morx: &Morx) -> bool {
+    let subtables: u64 = (morx.chains())
+        .map(|chain| u64::from(chain.subtable_count))
+        .sum();
+    subtables <= MAX_SUBTABLES
+}
+
 /// What subtables read.
 struct Context<'a, 'b> {
     buffer: &'b mut Buffer,

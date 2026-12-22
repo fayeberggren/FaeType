@@ -797,6 +797,7 @@ full here too:
 | Nested contextual lookups | 64 levels |
 | Input sequences and ligature components | Longer than 64 glyphs do not match |
 | Syllables | Longer than 64 glyphs are cut into pieces of 64, and their glyphs merge into one cluster (`HB_MAX_SYLLABLE_LENGTH`) |
+| Subtables of `morx` | 1.024 over all its chains. A table that claims more is ignored |
 | Glyph buffer | 512 × the run's input length, and never less than 65.536 glyphs |
 | Operations | 65.536 × the run's input length, never less than 524.288 nor more than 1.073.741.823 |
 

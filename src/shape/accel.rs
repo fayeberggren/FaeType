@@ -383,9 +383,12 @@ impl Layout {
         // `morx` shapes a face without `GSUB` alone.
         let morx = (font.table(Tag::new(b"morx")))
             .filter(|_| tables[GSUB].is_none())
-            .map(|t| MorxTable {
-                range: range_of(font, t),
-                completers: Morx::parse(t).map_or(Vec::new(), |morx| aat::completers(&morx)),
+            .and_then(|t| {
+                let morx = Morx::parse(t).ok().filter(aat::within_limits)?;
+                Some(MorxTable {
+                    range: range_of(font, t),
+                    completers: aat::completers(&morx),
+                })
             });
         Layout {
             gdef: gdef_bytes.map(|t| range_of(font, t)),

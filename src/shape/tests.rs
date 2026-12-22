@@ -1253,6 +1253,26 @@ fn morx(
 }
 
 #[test]
+fn a_morx_table_of_more_than_1024_subtables_is_ignored() {
+    // One subtable makes 'a' 50, after `count` − 1 that do nothing.
+    let shaped = |count: u32| {
+        let mut table = Bytes::default();
+        let one = [0, 8, 0, 1, 0, 1, 0, 50];
+        let length = 12 * count + one.len() as u32;
+        table.u16(2).u16(0).u32(1);
+        table.u32(1).u32(16 + length).u32(0).u32(count);
+        for _ in 1..count {
+            table.u32(12).u32(3).u32(0);
+        }
+        table.u32(12 + one.len() as u32).u32(0x2000_0004).u32(1);
+        table.bytes(&one);
+        glyphs(&run(&face(&[(b"morx", table.0)]), "ab", &[]))
+    };
+    assert_eq!(shaped(1024), [50, 2]);
+    assert_eq!(shaped(1025), [1, 2]);
+}
+
+#[test]
 fn a_ligature_action_that_reads_past_a_table_ends_alone() {
     const PUSH: u16 = 0x8000;
     const ACT: u16 = 0x2000;

@@ -98,7 +98,8 @@ pub struct Chain<'a> {
     pub default_flags: u32,
     features: &'a [u8],
     subtables: &'a [u8],
-    subtable_count: u32,
+    /// The subtables it claims to hold.
+    pub subtable_count: u32,
 }
 
 /// A feature record of a chain.
