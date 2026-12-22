@@ -534,7 +534,9 @@ impl Context<'_, '_> {
     }
 
     /// Applies nested lookup `index` at `idx`, as context lookups do,
-    /// under its own flags. O(the lookup's work).
+    /// under its own flags. It is charged an operation, and one more for
+    /// each of its subtables when it may have the glyph, which HarfBuzz does
+    /// not charge. O(the lookup's work).
     pub fn recurse(&mut self, index: u16) -> bool {
         if self.s.nesting_left == 0 {
             self.buffer.successful = false;
@@ -548,6 +550,10 @@ impl Context<'_, '_> {
             return false;
         };
         if !lookup.may_have(self.buffer.cur().glyph) {
+            return false;
+        }
+        self.buffer.charge(lookup.subtables.len());
+        if !self.buffer.successful {
             return false;
         }
         let saved_props = self.s.lookup_props;

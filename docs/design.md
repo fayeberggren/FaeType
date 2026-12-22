@@ -850,13 +850,17 @@ would shape on:
 | The rules or ligatures of a set that a context or ligature lookup reads | 1 operation each, before they are read, and 1 for each value of one whose first value matches |
 | A chained rule alone in its subtable | 1 operation for each of its values, where it has more than 16 |
 | The cursive chain read for how far a mark's base lies off the line | 1 operation a glyph, and none for one read before, until an attachment or a value changes the chain |
+| A nested lookup's subtables | 1 operation each, before any is tried |
 | The delta sets that the device tables of a position's values and anchors name | 1 operation for each region |
 | The regions of a variation's delta set | 1.024. A larger set adds nothing, neither to an advance nor through a device table of a lookup, a caret, `MATH`, or `BASE` |
 
 No real font comes near. In 1.758 font files the longest rule has 15 values,
-and the largest delta set 84 regions. Over 69.700 random texts in them, the
-charges above came to at most 6.132 operations a character (Noto Sans
-Grantha), of the 65.536 a run gets for each.
+and the largest delta set 84 regions. With HarfBuzz's own charges, words of
+Noto Sans Duployan take the most operations, up to 13.100 of the 65.536 that a
+run gets for each character, and Noto Sans Grantha follows with 6.502. One
+Duployan letter written over and over takes more the longer it goes on, from
+33.000, and is cut off after about 3.500, where HarfBuzz cuts it off after
+about 5.000.
 
 ### Shaping cache
 
