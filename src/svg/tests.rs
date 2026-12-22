@@ -1469,6 +1469,48 @@ const SUBSET: &[(&str, &str)] = &[
 ];
 
 #[test]
+fn resolves_names_by_the_declarations_in_scope() {
+    let rect = |prefix: &str| format!(r##"<{prefix}rect width="20" height="20" fill="#0f0"/>"##);
+    let (svg, plain, prefixed) = ("http://www.w3.org/2000/svg", rect(""), rect("p:"));
+    for (body, drawn) in [
+        // Neither prefix nor default namespace outlives its element, and an
+        // inner declaration hides an outer one until it ends.
+        (format!(r#"<g xmlns:p="{svg}">{prefixed}</g>"#), true),
+        (format!(r#"<g xmlns:p="{svg}"/>{prefixed}"#), false),
+        (
+            format!(r#"<g xmlns:p="{svg}"><g xmlns:p="urn:x">{prefixed}</g></g>"#),
+            false,
+        ),
+        (
+            format!(r#"<g xmlns:p="{svg}"><g xmlns:p="urn:x"/>{prefixed}</g>"#),
+            true,
+        ),
+        (format!(r#"<x xmlns="urn:x"/>{plain}"#), true),
+        (
+            format!(r#"<p:g xmlns:p="{svg}" xmlns="">{plain}</p:g>"#),
+            false,
+        ),
+    ] {
+        let expected = if drawn { [0, 255, 0, 255] } else { [0; 4] };
+        assert_eq!(at(&draw(&doc(&body), 20, 20), 5, 5), expected, "{body}");
+    }
+    // Of the `href`s of two prefixes of XLink the last counts, and one
+    // without a prefix before any.
+    let xlink = r##"xmlns:l="http://www.w3.org/1999/xlink""##;
+    for (links, drawn) in [
+        (r##"l:href="#none" xlink:href="#r""##, true),
+        (r##"xlink:href="#r" l:href="#none""##, false),
+        (r##"href="#r" l:href="#none""##, true),
+        (r##"href="#none" l:href="#r""##, false),
+    ] {
+        let expected = if drawn { [0, 255, 0, 255] } else { [0; 4] };
+        let target = plain.replace("<rect", r#"<rect id="r""#);
+        let body = format!("<defs>{target}</defs><use {xlink} {links}/>");
+        assert_eq!(at(&draw(&doc(&body), 20, 20), 5, 5), expected, "{body}");
+    }
+}
+
+#[test]
 fn draws_documents_without_the_parts_left_out() {
     for (with, without) in SUBSET {
         let (a, b) = (draw(&doc(with), 20, 20), draw(&doc(without), 20, 20));

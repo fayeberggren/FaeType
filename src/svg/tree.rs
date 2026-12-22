@@ -22,6 +22,7 @@ use crate::xml;
 
 pub(super) const SVG: &str = "http://www.w3.org/2000/svg";
 const XLINK: &str = "http://www.w3.org/1999/xlink";
+const XML: &str = "http://www.w3.org/XML/1998/namespace";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Kind {
@@ -311,17 +312,62 @@ pub(super) enum Rejected {
     NotSvg,
 }
 
-/// The namespace declarations in scope: prefix and URI, innermost last.
-type Scope<'a> = Vec<(&'a str, &'a str)>;
+/// The namespace URIs in scope, the innermost of each prefix last.
+#[derive(Default)]
+struct Scope<'a> {
+    /// Those of names without a prefix, apart from the others so that most
+    /// names need no look-up.
+    default: Vec<&'a str>,
+    prefixes: HashMap<&'a str, Vec<&'a str>>,
+}
 
-/// The namespace URI `prefix` names in `scope`, `""` the default. O(s).
-fn lookup<'a>(scope: &Scope<'a>, prefix: &str) -> Option<&'a str> {
-    scope
-        .iter()
-        .rev()
-        .find(|(p, _)| *p == prefix)
-        .map(|(_, uri)| *uri)
-        .filter(|uri| !uri.is_empty())
+impl<'a> Scope<'a> {
+    /// The URIs of `prefix`, `""` for the default namespace. O(l) expected
+    /// for its l bytes.
+    fn uris(&mut self, prefix: &'a str) -> &mut Vec<&'a str> {
+        match prefix {
+            "" => &mut self.default,
+            _ => self.prefixes.entry(prefix).or_default(),
+        }
+    }
+
+    /// Enters `element`, bringing its declarations into scope. O(a + l)
+    /// expected for a attributes and l bytes of prefixes.
+    fn enter(&mut self, element: &'a xml::Element) {
+        for (prefix, uri) in declarations(element) {
+            self.uris(prefix).push(uri);
+        }
+    }
+
+    /// Leaves `element`, the last one entered. O(as for [`Scope::enter`]).
+    fn leave(&mut self, element: &'a xml::Element) {
+        for (prefix, _) in declarations(element) {
+            self.uris(prefix).pop();
+        }
+    }
+
+    /// The namespace and local part of `name`, that of one without a prefix
+    /// the default namespace. O(l) expected for l bytes.
+    fn resolve<'b>(&self, name: &'b str) -> (Option<&'a str>, &'b str) {
+        let (prefix, local) = name.split_once(':').unwrap_or(("", name));
+        let uri = match prefix {
+            "" => self.default.last(),
+            _ => self.prefixes.get(prefix).and_then(|uris| uris.last()),
+        };
+        (uri.copied().filter(|uri| !uri.is_empty()), local)
+    }
+}
+
+/// The namespace declarations of `element`: each prefix, `""` for the
+/// default, and its URI. O(a) for a attributes.
+fn declarations(element: &xml::Element) -> impl Iterator<Item = (&str, &str)> {
+    element.attributes.iter().filter_map(|attribute| {
+        let prefix = match attribute.name.strip_prefix("xmlns")? {
+            "" => "",
+            prefix => prefix.strip_prefix(':')?,
+        };
+        Some((prefix, attribute.value.as_str()))
+    })
 }
 
 impl Tree {
@@ -338,14 +384,13 @@ impl Tree {
             nodes: Vec::new(),
             ids: HashMap::new(),
         };
-        let mut scope: Scope = vec![("xml", "http://www.w3.org/XML/1998/namespace")];
-        let declared = declare(root, &mut scope);
-        let (namespace, local) = name(&scope, &root.name);
-        if namespace != Some(SVG) || local != "svg" {
+        let mut scope = Scope::default();
+        scope.uris("xml").push(XML);
+        scope.enter(root);
+        if scope.resolve(&root.name) != (Some(SVG), "svg") {
             return Err(Rejected::NotSvg);
         }
         tree.element(root, Kind::Svg, None, &mut scope, opentype);
-        scope.truncate(scope.len() - declared);
         Ok(tree)
     }
 
@@ -372,29 +417,21 @@ impl Tree {
         let mut style = None;
         let mut xlink_href = None;
         for attribute in &element.attributes {
-            let (prefix, local) = match attribute.name.split_once(':') {
-                Some((prefix, local)) => (Some(prefix), local),
-                None => (None, attribute.name.as_str()),
-            };
-            match prefix {
-                None => {
-                    if local == "style" {
-                        style = Some(attribute.value.as_str());
-                    } else if local.starts_with("on") || local == "xmlns" {
-                        // Event attributes are never run.
-                    } else if let Some(attr) = Attr::of(local) {
-                        node.attributes.push((attr, attribute.value.clone()));
-                    } else if !matches!(local, "mix-blend-mode" | "isolation") {
-                        // Those two properties have no presentation
-                        // attributes (SVG 2, "Presentation attributes").
-                        node.style.declare(local, &attribute.value, opentype);
-                    }
+            let name = attribute.name.as_str();
+            if name.contains(':') {
+                if scope.resolve(name) == (Some(XLINK), "href") {
+                    xlink_href = Some(attribute.value.clone());
                 }
-                Some(prefix) => {
-                    if local == "href" && lookup(scope, prefix) == Some(XLINK) {
-                        xlink_href = Some(attribute.value.clone());
-                    }
-                }
+            } else if name == "style" {
+                style = Some(attribute.value.as_str());
+            } else if name.starts_with("on") || name == "xmlns" {
+                // Event attributes are never run.
+            } else if let Some(attr) = Attr::of(name) {
+                node.attributes.push((attr, attribute.value.clone()));
+            } else if !matches!(name, "mix-blend-mode" | "isolation") {
+                // Those two properties have no presentation attributes
+                // (SVG 2, "Presentation attributes").
+                node.style.declare(name, &attribute.value, opentype);
             }
         }
         if let Some(href) = xlink_href
@@ -445,38 +482,14 @@ impl Tree {
             self.nodes[parent].children.push(index);
         }
         for child in element.elements() {
-            let declared = declare(child, scope);
-            let (namespace, local) = name(scope, &child.name);
+            scope.enter(child);
+            let (namespace, local) = scope.resolve(&child.name);
             if namespace == Some(SVG)
                 && let Some(kind) = Kind::of(local, opentype)
             {
                 self.element(child, kind, Some(index), scope, opentype);
             }
-            scope.truncate(scope.len() - declared);
+            scope.leave(child);
         }
-    }
-}
-
-/// Pushes the namespace declarations of `element` onto `scope`,
-/// returning how many. O(a).
-fn declare<'a>(element: &'a xml::Element, scope: &mut Scope<'a>) -> usize {
-    let mut count = 0;
-    for attribute in &element.attributes {
-        if attribute.name == "xmlns" {
-            scope.push(("", attribute.value.as_str()));
-            count += 1;
-        } else if let Some(prefix) = attribute.name.strip_prefix("xmlns:") {
-            scope.push((prefix, attribute.value.as_str()));
-            count += 1;
-        }
-    }
-    count
-}
-
-/// An element name's namespace and local name. O(s).
-fn name<'a, 'b>(scope: &Scope<'a>, name: &'b str) -> (Option<&'a str>, &'b str) {
-    match name.split_once(':') {
-        Some((prefix, local)) => (lookup(scope, prefix), local),
-        None => (lookup(scope, ""), name),
     }
 }
