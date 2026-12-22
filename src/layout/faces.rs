@@ -24,6 +24,7 @@ use crate::color;
 #[cfg(target_os = "linux")]
 use crate::discovery::{FontCollection, Query};
 use crate::face::FaceInstance;
+use crate::lookup::Seed;
 #[cfg(target_os = "linux")]
 use crate::outline::Setting;
 use crate::unicode::props::Script;
@@ -132,14 +133,15 @@ pub(super) struct Span {
     pub styled: Arc<Styled>,
 }
 
+/// A style's address, which it keeps while the resolver lives, and what of its
+/// text a chain is for.
+type Key = (*const Style, Script, Presentation);
+
 /// The chains of a layout's styles, with their colour tests, resolved as
 /// clusters ask for them; a family list's come from its collection, which
-/// keeps them. By the style's address, which it keeps while the resolver
-/// lives, script, and presentation; a chain style's under its address alone.
+/// keeps them. A chain style's is under its address alone.
 #[derive(Default)]
-pub(super) struct Resolver(
-    HashMap<(*const Style, Script, Presentation), (Arc<Chain>, ColourGlyphs)>,
-);
+pub(super) struct Resolver(HashMap<Key, (Arc<Chain>, ColourGlyphs), Seed>);
 
 impl Resolver {
     /// The chain `style` gives a cluster of `script` in `presentation`, and
