@@ -622,7 +622,9 @@ fn parts(
     }
     let ppem = pixels(&source.spans[item.span].style).round() as u16;
     let own = &glyphs[cluster.glyphs.clone()];
-    let carets = ligature_carets(item, own, ppem, scale, cluster.advance);
+    // More carets than there are places between the characters fit no parts.
+    let most = source.text[start..end].chars().count() - 1;
+    let carets = ligature_carets(item, own, most, ppem, scale, cluster.advance);
     let ends = carets
         .and_then(|carets| by_carets(&texts, &carets, cluster.advance))
         .unwrap_or_else(|| equally(&texts, cluster.advance));
@@ -688,15 +690,16 @@ fn equally(texts: &[&str], advance: f32) -> Vec<f32> {
     texts[..texts.len() - 1].iter().map(end).collect()
 }
 
-/// The carets that `GDEF` gives the first ligature among `glyphs`, one
-/// cluster's of `item` with an advance of `advance` pixels at `scale` and
-/// `ppem`, in pixels from the cluster's leading side, in the font's order
-/// from there. O(g × log l + c × r) for g glyphs, l ligatures with carets, c
-/// carets, and r regions of a caret's variation delta set, as
-/// [`Gdef::lig_carets`].
+/// The carets that `GDEF` gives the first ligature with up to `most` of them
+/// among `glyphs`, one cluster's of `item` with an advance of `advance`
+/// pixels at `scale` and `ppem`, in pixels from the cluster's leading side,
+/// in the font's order from there. O(g × log l + c × r) for g glyphs, l
+/// ligatures with carets, c carets, up to `most`, and r regions of a caret's
+/// variation delta set, as [`Gdef::lig_carets`].
 fn ligature_carets(
     item: &Item,
     glyphs: &[ShapedGlyph],
+    most: usize,
     ppem: u16,
     scale: f32,
     advance: f32,
@@ -710,7 +713,7 @@ fn ligature_carets(
         let origin = pen + glyph.x_offset as f32 * scale;
         pen += glyph.x_advance as f32 * scale;
         let (id, upem) = (glyph.glyph, face.units_per_em());
-        let Some(carets) = gdef.lig_carets(id, ppem, upem, instance.layout_scalars()) else {
+        let Some(carets) = gdef.lig_carets(id, most, ppem, upem, instance.layout_scalars()) else {
             continue;
         };
         let x = carets.iter().map(|caret| origin + caret * scale);
