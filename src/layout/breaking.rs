@@ -6,12 +6,13 @@
 //! ends cut an item where the shaping marked a break unsafe, or inside a
 //! cluster, takes those pieces reshaped, and when the reshaped content
 //! does not fit, the line takes the opportunity before. A line with no
-//! opportunity that fits breaks at the last grapheme boundary that does,
-//! as CSS `overflow-wrap: anywhere`, after at least one grapheme cluster,
-//! taking the white space that hangs after it. Opportunities inside a
-//! cluster are not taken: a cluster's glyphs stay on one line. The last
-//! line a line limit keeps shows the grapheme clusters from its start
-//! that fit beside the ellipsis.
+//! opportunity that fits breaks after the last cluster that does, as CSS
+//! `overflow-wrap: anywhere`, after at least one, taking the white space
+//! that hangs after it. Opportunities inside a cluster are not taken: a
+//! cluster's glyphs stay on one line, and a cluster holds whole grapheme
+//! clusters, inside which CSS allows no break (CSS Text 3, 5.5). The last
+//! line a line limit keeps shows the clusters from its start that fit
+//! beside the ellipsis.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -19,8 +20,7 @@ use std::sync::Arc;
 use crate::unicode::complex;
 use crate::unicode::segment::{graphemes, line_breaks};
 
-use super::StyleSpan;
-use super::shaped::{Cluster, Item, Kind, Shaped, is_space, shape_range};
+use super::shaped::{Cluster, Item, Kind, Shaped, Source, is_space, shape_range};
 
 /// A grapheme cluster boundary.
 pub(super) const GRAPHEME: u8 = 1;
@@ -180,10 +180,7 @@ impl Piece {
 
 /// What breaking one paragraph reads.
 pub(super) struct Breaker<'a> {
-    pub text: &'a str,
-    /// The paragraph's range in the text, and its embedding level.
-    pub paragraph: Range<usize>,
-    pub level: u8,
+    pub source: Source<'a>,
     /// The layout's items and their shaping.
     pub items: &'a [Item],
     pub shaped: &'a [Arc<Shaped>],
@@ -191,9 +188,6 @@ pub(super) struct Breaker<'a> {
     /// and their [`Reach`].
     pub order: &'a [(usize, usize)],
     pub reach: &'a Reach,
-    pub spans: &'a [StyleSpan],
-    /// [`flags`] of the paragraph.
-    pub flags: &'a [u8],
     pub max_width: f32,
 }
 
@@ -212,11 +206,6 @@ pub(super) fn content_width(pieces: &[Piece]) -> f32 {
 }
 
 impl<'a> Breaker<'a> {
-    /// The flags at byte offset `at` of the text.
-    fn flag(&self, at: usize) -> u8 {
-        self.flags[at - self.paragraph.start]
-    }
-
     fn cluster(&self, (item, index): (usize, usize)) -> &Cluster {
         &self.shaped[item].clusters[index]
     }
@@ -261,7 +250,7 @@ impl<'a> Breaker<'a> {
             lines.push(Broken {
                 range: start..end,
                 pieces,
-                hard: self.flag(end) & MANDATORY != 0,
+                hard: self.source.flag(end) & MANDATORY != 0,
             });
             first = next;
         }
@@ -290,11 +279,10 @@ impl<'a> Breaker<'a> {
     }
 
     /// The end of a line from cluster `first` that no opportunity ends:
-    /// after the last grapheme boundary whose content fits, or else after
-    /// the first, with the white space that hangs and a separator after
-    /// it, its pieces pushed to `out`. O(k × e) for the k clusters it walks
-    /// and the e grapheme boundaries it tries, plus the reshaping of
-    /// [`Breaker::fit`].
+    /// after the last cluster whose content fits, or else after the first,
+    /// with the white space that hangs and a separator after it, its pieces
+    /// pushed to `out`. O(k × e) for the k clusters it walks and the e ends
+    /// it tries, plus the reshaping of [`Breaker::fit`].
     fn emergency(
         &self,
         order: &[(usize, usize)],
@@ -303,32 +291,23 @@ impl<'a> Breaker<'a> {
     ) -> (usize, Range<usize>) {
         let mut width = 0.0;
         let mut content = 0.0;
-        let mut ends = Vec::new();
+        let mut last = first + 1;
         for (k, &at) in order.iter().enumerate().skip(first) {
             let cluster = self.cluster(at);
             width += cluster.advance;
             if cluster.kind == Kind::Content {
                 content = width;
             }
-            if content > self.max_width && !ends.is_empty() {
+            if content > self.max_width {
                 break;
             }
-            if self.flag(cluster.range.end) & GRAPHEME != 0 {
-                ends.push(k + 1);
-                if content > self.max_width {
-                    break;
-                }
-            }
+            last = k + 1;
         }
-        let fitting = ends
-            .iter()
+        let fitting = (first + 1..=last)
             .rev()
-            .find_map(|&next| Some((next, self.fit(first, next, self.max_width, out)?)));
-        let (mut next, pieces) = fitting.unwrap_or_else(|| {
-            // A paragraph's last cluster ends at a grapheme boundary.
-            let next = ends.first().copied().unwrap_or(order.len());
-            (next, self.pieces(first, next, out))
-        });
+            .find_map(|next| Some((next, self.fit(first, next, self.max_width, out)?)));
+        let (mut next, pieces) =
+            fitting.unwrap_or_else(|| (first + 1, self.pieces(first, first + 1, out)));
         let chosen = next;
         while next < order.len() && self.cluster(order[next]).kind == Kind::Space {
             next += 1;
@@ -367,16 +346,15 @@ impl<'a> Breaker<'a> {
     }
 
     /// The visible part of the last line of a layout its line limit cuts,
-    /// which starts at byte offset `start`, a cluster boundary: the
-    /// grapheme clusters from there whose advance fits `width`, up to the
-    /// paragraph's first separator, without the white space they end with;
-    /// none when even the first does not fit; the white space is that of
+    /// which starts at byte offset `start`, a cluster boundary: the clusters
+    /// from there whose advance fits `width`, up to the paragraph's first
+    /// separator, without the white space they end with; none when even the
+    /// first does not fit; the white space is that of
     /// its characters ([`is_space`]), hanging or not. Returns where the
     /// hidden text starts and the visible pieces, pushed to `out`.
     /// O(log c + k × t) for the paragraph's c clusters, the k clusters
     /// from `start` to the first that does not fit or separates, and the
-    /// t grapheme boundaries tried, plus [`Breaker::fit`]'s reshaping for
-    /// each.
+    /// t ends tried, plus [`Breaker::fit`]'s reshaping for each.
     pub fn truncate(
         &self,
         start: usize,
@@ -386,18 +364,16 @@ impl<'a> Breaker<'a> {
         let order = self.order;
         let first = order.partition_point(|&at| self.cluster(at).range.start < start);
         let mut advance = 0.0;
-        let mut ends = Vec::new();
+        let mut last = first;
         for (k, &at) in order.iter().enumerate().skip(first) {
             let cluster = self.cluster(at);
             advance += cluster.advance;
             if cluster.kind == Kind::Break || advance > width {
                 break;
             }
-            if self.flag(cluster.range.end) & GRAPHEME != 0 {
-                ends.push(k + 1);
-            }
+            last = k + 1;
         }
-        for mut next in ends.into_iter().rev() {
+        for mut next in (first + 1..=last).rev() {
             while next > first && self.white_space(order[next - 1]) {
                 next -= 1;
             }
@@ -416,7 +392,8 @@ impl<'a> Breaker<'a> {
     /// O(cluster).
     fn white_space(&self, at: (usize, usize)) -> bool {
         let cluster = self.cluster(at);
-        self.text[cluster.range.clone()].chars().all(is_space)
+        let text = &self.source.text[cluster.range.clone()];
+        text.chars().all(is_space)
     }
 
     /// Whether a line break before cluster `k` of the order cuts an item
@@ -450,18 +427,8 @@ impl<'a> Breaker<'a> {
             let cut = (from > 0 && clusters[from].unsafe_before)
                 || (to < clusters.len() && clusters[to].unsafe_before);
             pieces.push(if cut {
-                let item = &self.items[index];
-                let style = &self.spans[item.span].style;
                 let range = clusters[from].range.start..clusters[to - 1].range.end;
-                Piece::whole(shape_range(
-                    self.text,
-                    &self.paragraph,
-                    self.level,
-                    index,
-                    item,
-                    style,
-                    range,
-                ))
+                Piece::whole(shape_range(&self.source, index, &self.items[index], range))
             } else {
                 Piece {
                     shaped: whole.clone(),

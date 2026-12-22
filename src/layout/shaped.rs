@@ -2,8 +2,8 @@
 //! step 2): an item, or the piece of one that a line break cuts, shaped
 //! with up to [`CONTEXT`](crate::shape::CONTEXT) characters of its
 //! paragraph on each side, and its glyphs grouped into clusters in
-//! logical order, with their advances in pixels and whether a break
-//! before them is safe.
+//! logical order, each of whole grapheme clusters, with their advances in
+//! pixels and whether a break before them is safe.
 
 use std::ops::Range;
 
@@ -12,10 +12,32 @@ use crate::shape::{self, Direction, Feature, Run, ShapedGlyph};
 use crate::unicode::bidi;
 use crate::unicode::props::{self, BidiClass, EastAsianWidth, GeneralCategory, LineBreak, Script};
 
+use super::breaking::GRAPHEME;
 use super::itemize::Presentation;
 use super::{Style, StyleSpan};
 use crate::tables::base::Baselines;
-use crate::unicode::segment::graphemes;
+
+/// A bidi paragraph of a layout, as shaping and breaking its items read
+/// it.
+#[derive(Clone, Debug)]
+pub(super) struct Source<'a> {
+    /// The layout's text and style spans.
+    pub text: &'a str,
+    pub spans: &'a [StyleSpan],
+    /// The paragraph's range in the text, and its embedding level.
+    pub paragraph: Range<usize>,
+    pub level: u8,
+    /// [`flags`](super::breaking::flags) of the paragraph.
+    pub flags: &'a [u8],
+}
+
+impl Source<'_> {
+    /// The break flags at byte offset `at` of the text, in the paragraph
+    /// or at its end. O(1).
+    pub fn flag(&self, at: usize) -> u8 {
+        self.flags[at - self.paragraph.start]
+    }
+}
 
 /// An item: a range of one face, script, presentation, style span, and
 /// bidi level; of no face when its span's style resolves to none, so it
@@ -228,30 +250,29 @@ pub(super) fn pixels(style: &Style) -> f32 {
     }
 }
 
-/// `text[range]`, which lies in `item` of the paragraph
-/// `text[paragraph]` of embedding level `paragraph_level`, shaped in the
-/// item's face, script, and direction with `style`'s size, language, and
-/// features, which apply to the whole range; without a face, a cluster
-/// per grapheme without glyphs or advance. O(range × applied lookups), as
-/// [`shape::shape`].
+/// The text of `range`, which starts and ends at grapheme boundaries in
+/// `item`, number `index` of the layout's, of the paragraph `source`,
+/// shaped in the item's face, script, and direction with its style's size,
+/// language, and features, which apply to the whole range; without a face,
+/// a cluster per grapheme without glyphs or advance. O(range × applied
+/// lookups), as [`shape::shape`].
 pub(super) fn shape_range(
-    text: &str,
-    paragraph: &Range<usize>,
-    paragraph_level: u8,
+    source: &Source,
     index: usize,
     item: &Item,
-    style: &Style,
     range: Range<usize>,
 ) -> Shaped {
+    let style = &source.spans[item.span].style;
     let size = pixels(style);
-    let at_level = item.level == paragraph_level;
+    let at_level = item.level == source.level;
     let Some(face) = &item.face else {
-        let clusters = faceless(text, &range, at_level);
+        let clusters = faceless(source, &range, at_level);
         return Shaped::new(index, item, Vec::new(), clusters, 0.0);
     };
+    let start = source.paragraph.start;
     let run = Run {
-        text: &text[paragraph.clone()],
-        range: range.start - paragraph.start..range.end - paragraph.start,
+        text: &source.text[source.paragraph.clone()],
+        range: range.start - start..range.end - start,
         script: item.script,
         language: &style.language,
         direction: if item.rtl() {
@@ -272,7 +293,7 @@ pub(super) fn shape_range(
         .collect();
     let shaped = shape::shape(face, &run, &features);
     let scale = size / f32::from(shaped.units_per_em.max(1));
-    let clusters = clusters(text, &range, &shaped.glyphs, item.rtl(), scale, at_level);
+    let clusters = clusters(source, &range, &shaped.glyphs, item.rtl(), scale, at_level);
     Shaped::new(index, item, shaped.glyphs, clusters, scale)
 }
 
@@ -319,13 +340,11 @@ pub(super) fn shape_ellipsis(index: usize, item: &Item, style: &Style) -> Shaped
     ellipsis(shaped.glyphs, advance, scale)
 }
 
-/// The clusters of `text[range]` drawn by no face: one per grapheme
+/// The clusters of `range` of `source` drawn by no face: one per grapheme
 /// cluster, without glyphs or advance, of the kind its characters make in
 /// an item `at_level` or not ([`classify`]). O(range).
-fn faceless(text: &str, range: &Range<usize>, at_level: bool) -> Vec<Cluster> {
-    let starts = graphemes(&text[range.clone()])
-        .map(|at| range.start + at)
-        .filter(|&at| at < range.end);
+fn faceless(source: &Source, range: &Range<usize>, at_level: bool) -> Vec<Cluster> {
+    let starts = range.clone().filter(|&at| source.flag(at) & GRAPHEME != 0);
     let mut out: Vec<Cluster> = starts
         .map(|start| Cluster {
             range: start..start,
@@ -340,7 +359,7 @@ fn faceless(text: &str, range: &Range<usize>, at_level: bool) -> Vec<Cluster> {
     for i in 0..out.len() {
         let end = out.get(i + 1).map_or(range.end, |next| next.range.start);
         out[i].range.end = end;
-        classify(text, &mut out[i], at_level);
+        classify(source.text, &mut out[i], at_level);
     }
     out
 }
@@ -419,16 +438,18 @@ fn is_block(c: char) -> bool {
     )
 }
 
-/// The clusters of `glyphs`, shaped from `text[range]` in visual order
-/// (reversed when `rtl`) with cluster values that are byte offsets from
-/// `range.start`: each run of glyphs with one value, in logical order,
+/// The clusters of `glyphs`, shaped from `range` of `source` in visual
+/// order (reversed when `rtl`) with cluster values that are byte offsets
+/// from `range.start`: each run of glyphs with one value, in logical order,
 /// takes the characters up to the next, the first from the range's
-/// start. A value out of logical order joins the cluster before it, and a
-/// range without glyphs is one cluster without glyphs. Each cluster's
-/// kind and justification classes come from its characters, in an item
-/// `at_level` or not ([`classify`]). O(glyphs + range).
+/// start. A value out of logical order joins the cluster before it, as does
+/// one inside a grapheme cluster (UAX #29), which shaping may part, such as
+/// a conjunct its face does not form; and a range without glyphs is one
+/// cluster without glyphs. Each cluster's kind and justification classes
+/// come from its characters, in an item `at_level` or not ([`classify`]).
+/// O(glyphs + range).
 fn clusters(
-    text: &str,
+    source: &Source,
     range: &Range<usize>,
     glyphs: &[ShapedGlyph],
     rtl: bool,
@@ -443,10 +464,10 @@ fn clusters(
         let start = range.start + (glyph.cluster as usize).min(range.len());
         let advance = glyph.x_advance as f32 * scale;
         match out.last_mut() {
-            Some(last) if start <= last.range.start => {
+            Some(last) if start <= last.range.start || source.flag(start) & GRAPHEME == 0 => {
                 last.glyphs = last.glyphs.start.min(g)..last.glyphs.end.max(g + 1);
                 last.advance += advance;
-                last.unsafe_before |= glyph.unsafe_to_break;
+                last.unsafe_before |= glyph.unsafe_to_break && start <= last.range.start;
             }
             _ => out.push(Cluster {
                 range: start..start,
@@ -477,7 +498,7 @@ fn clusters(
         let end = out.get(i + 1).map_or(range.end, |next| next.range.start);
         let cluster = &mut out[i];
         cluster.range.end = end;
-        classify(text, cluster, at_level);
+        classify(source.text, cluster, at_level);
     }
     out
 }
@@ -485,6 +506,7 @@ fn clusters(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::breaking::flags;
     use crate::layout::{Decoration, Faces};
     use crate::test_fonts;
 
@@ -513,9 +535,19 @@ mod tests {
             level,
             shift: 0.0,
         };
-        let paragraph = 0..text.len();
+        let spans = [StyleSpan {
+            range: 0..text.len(),
+            style: style(&face),
+        }];
+        let source = Source {
+            text,
+            spans: &spans,
+            paragraph: 0..text.len(),
+            level: 0,
+            flags: &flags(text, false),
+        };
         for level in [0, 1] {
-            let shaped = shape_range(text, &paragraph, 0, 0, &item(level), &style(&face), 2..7);
+            let shaped = shape_range(&source, 0, &item(level), 2..7);
             let ranges: Vec<Range<usize>> =
                 shaped.clusters.iter().map(|c| c.range.clone()).collect();
             assert_eq!(ranges, [2..3, 3..4, 4..5, 5..6, 6..7]);
@@ -528,7 +560,7 @@ mod tests {
             let first = shaped.clusters[0].glyphs.clone();
             assert_eq!(first, if level == 0 { 0..1 } else { 4..5 });
         }
-        let spaces: Vec<Kind> = shape_range(text, &paragraph, 0, 0, &item(0), &style(&face), 0..2)
+        let spaces: Vec<Kind> = shape_range(&source, 0, &item(0), 0..2)
             .clusters
             .iter()
             .map(|c| c.kind)

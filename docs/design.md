@@ -1029,6 +1029,11 @@ Arabic joining, and whether a leading mark gets a dotted circle across an item
 boundary. Lookups see only the item's own glyphs. That suffices, because
 changes of colour and decoration do not split items.
 
+A grapheme cluster takes its first character's level and style. The glyphs that
+shaping parts it into, such as those of a conjunct that its face does not form,
+stay one cluster. So every line end, caret, hit, justification opportunity, and
+ellipsis falls on a grapheme boundary.
+
 ### Step 3: break lines
 
 Lines break greedily at the opportunities of UAX #14, the places where a line

@@ -34,7 +34,8 @@ pub use hit::{Affinity, Caret, CaretRect, Cursor};
 pub use itemize::Presentation;
 pub use line::{Glyph, GlyphRun, Line};
 use shaped::{
-    Item, Shaped, baseline_shift, baseline_table, is_break, pixels, shape_ellipsis, shape_range,
+    Item, Shaped, Source, baseline_shift, baseline_table, is_break, pixels, shape_ellipsis,
+    shape_range,
 };
 
 use crate::tables::base::Baselines;
@@ -222,12 +223,16 @@ impl ParagraphLayout {
                 let own = item.baselines(&spans[item.span].style);
                 item.shift = baseline_shift(&baselines, &own);
             }
+            let source = Source {
+                text,
+                spans,
+                paragraph: range.clone(),
+                level: bidi.level,
+                flags: &flags,
+            };
             for (index, item) in items.iter().enumerate().skip(first) {
-                let style = &spans[item.span].style;
                 let piece = item.range.clone();
-                shaped.push(Arc::new(shape_range(
-                    text, &range, bidi.level, index, item, style, piece,
-                )));
+                shaped.push(Arc::new(shape_range(&source, index, item, piece)));
             }
             let uniform = bidi.levels.iter().all(|&level| level == bidi.level);
             let order = breaking::order(&shaped[first..], first);
@@ -271,30 +276,28 @@ impl ParagraphLayout {
     }
 
     /// Breaks the layout's shaped items again, into lines at most
-    /// `max_width` pixels wide, except where one grapheme cluster is
-    /// wider; a negative width counts as 0, and a width of +∞ or NaN
-    /// breaks only at mandatory breaks. Each bidi paragraph starts a line.
-    /// A text that is empty or ends in a separator ends with an empty
-    /// line, at the level of the paragraph before it, or the direction's.
-    /// With `max_lines`, text past that many lines is hidden: the last
-    /// line keeps the grapheme clusters from its start that fit with an
-    /// ellipsis, U+2026 in the first face of its first span's chain that
-    /// has it, up to its paragraph's end and without the white space they
-    /// end with, and the ellipsis follows them at the paragraph's level,
-    /// so at the end of the paragraph's own direction; that line's range
-    /// runs to the text's end, the ellipsis standing for what it hides.
-    /// Lines align by `align` in `max_width`, or in the widest line's
-    /// content when that is infinite. Only the pieces a line cuts where
-    /// the shaping marked a break unsafe, and the ellipsis, are shaped
-    /// again, so the lines equal a new layout's. O(l × log c + p + h + s
-    /// × levels + r × (log spans + log c)) for l lines, c clusters of a
+    /// `max_width` pixels wide, except where one cluster is wider; a
+    /// negative width counts as 0, and a width of +∞ or NaN breaks only at
+    /// mandatory breaks. Each bidi paragraph starts a line. A text that is
+    /// empty or ends in a separator ends with an empty line, at the level of
+    /// the paragraph before it, or the direction's. With `max_lines`, text
+    /// past that many lines is hidden: the last line keeps the clusters from
+    /// its start that fit with an ellipsis, U+2026 in the first face of its
+    /// first span's chain that has it, up to its paragraph's end and without
+    /// the white space they end with, and the ellipsis follows them at the
+    /// paragraph's level, so at the end of the paragraph's own direction;
+    /// that line's range runs to the text's end, the ellipsis standing for
+    /// what it hides. Lines align by `align` in `max_width`, or in the
+    /// widest line's content when that is infinite. Only the pieces a line
+    /// cuts where the shaping marked a break unsafe, and the ellipsis, are
+    /// shaped again, so the lines equal a new layout's. O(l × log c + p +
+    /// h + s × levels + r × (log spans + log c)) for l lines, c clusters of a
     /// paragraph, p pieces, h clusters hanging at the lines' ends, s
-    /// segments, and r runs, as `line::place` places each line; plus
-    /// O(log spans) per paragraph for its empty lines' metrics; in
-    /// paragraphs that are not uniform, the lines' clusters and the bytes
-    /// of the clusters that end them; `Breaker::truncate` and the
-    /// ellipsis's shaping on the line a line limit cuts; and
-    /// `Breaker::lines`' reshaping and walks.
+    /// segments, and r runs, as `line::place` places each line; plus O(log
+    /// spans) per paragraph for its empty lines' metrics; in paragraphs that
+    /// are not uniform, the lines' clusters and the bytes of the clusters
+    /// that end them; `Breaker::truncate` and the ellipsis's shaping on the
+    /// line a line limit cuts; and `Breaker::lines`' reshaping and walks.
     pub fn rebreak(&mut self, max_width: f32, max_lines: Option<NonZeroUsize>, align: Align) {
         let max_width = if max_width.is_nan() {
             f32::INFINITY
@@ -316,16 +319,19 @@ impl ParagraphLayout {
         let mut truncated = false;
         for (index, prepared) in self.paragraphs.iter().enumerate() {
             let (range, paragraph, flags) = (&prepared.range, &prepared.bidi, &prepared.flags);
-            let breaker = Breaker {
+            let source = Source {
                 text,
+                spans,
                 paragraph: range.clone(),
                 level: paragraph.level,
+                flags,
+            };
+            let breaker = Breaker {
+                source,
                 items: &self.items,
                 shaped: &self.shaped,
                 order: &prepared.order,
                 reach: &prepared.reach,
-                spans,
-                flags,
                 max_width,
             };
             let mut context = line::Context {
@@ -481,7 +487,8 @@ fn byte_levels(text: &str, bidi: &Paragraph) -> Vec<u8> {
 /// The items of the bidi paragraph `text[paragraph]`, whose characters
 /// have `levels` and which has the break `flags`: its runs of one level
 /// and of style spans that shape alike, between mandatory breaks, so no
-/// cluster holds one, itemised by script, presentation, and face, each
+/// cluster holds one, each grapheme cluster whole at its first character's
+/// level and in its span, itemised by script, presentation, and face, each
 /// item taking the first span of its run, its faces from `resolver`.
 /// O(n × faces + s × (faces + features)) for s spans, the second from
 /// comparing styles at each span change, plus the resolver's work.
@@ -499,6 +506,13 @@ fn paragraph_items(
     // Whether the current span shapes like the last run's first span.
     let (mut previous, mut alike) = (usize::MAX, false);
     for ((offset, c), &level) in local.char_indices().zip(levels) {
+        let end = offset + c.len_utf8();
+        if flags[offset] & breaking::GRAPHEME == 0 {
+            if let Some((range, ..)) = runs.last_mut() {
+                range.end = end;
+            }
+            continue;
+        }
         while spans[span].range.end <= paragraph.start + offset {
             span += 1;
         }
@@ -508,7 +522,6 @@ fn paragraph_items(
                 .last()
                 .is_some_and(|&(_, first, _)| spans[first].style.shapes_like(&spans[span].style));
         }
-        let end = offset + c.len_utf8();
         let mandatory = flags[offset] & breaking::MANDATORY != 0;
         match runs.last_mut() {
             Some((range, _, l)) if alike && *l == level && !mandatory => range.end = end,

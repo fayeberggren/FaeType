@@ -457,15 +457,17 @@ fn a_negative_advance_leaves_later_lines_their_own_width() {
     let flags = breaking::flags(text, false);
     let reach = breaking::Reach::new(&shaped, &order, &flags, 0);
     let breaker = Breaker {
-        text,
-        paragraph: 0..text.len(),
-        level: 0,
+        source: Source {
+            text,
+            spans: &[],
+            paragraph: 0..text.len(),
+            level: 0,
+            flags: &flags,
+        },
         items: &[],
         shaped: &shaped,
         order: &order,
         reach: &reach,
-        spans: &[],
-        flags: &flags,
         max_width: 4.0,
     };
     let lines = breaker.lines(usize::MAX, &mut Vec::new());
@@ -1199,4 +1201,69 @@ fn a_line_limit_ends_the_last_line_with_an_ellipsis() {
         last.glyphs().next().unwrap().id,
         neue.glyph('\u{2026}').unwrap()
     );
+}
+
+/// The grapheme boundaries of `text` (UAX #29), its end among them. O(n)
+/// for its n bytes.
+fn boundaries(text: &str) -> Vec<usize> {
+    let ends = crate::unicode::segment::graphemes(text);
+    ends.chain([text.len()]).collect()
+}
+
+#[test]
+fn grapheme_clusters_stay_whole() {
+    // Comic Mono draws a glyph per character, and the shaper parts the
+    // conjunct of "ते" from its "स्"; Thai followed by a skin tone, which
+    // UAX #14 allows a line to end between; a number sign that prepends to
+    // the Latin letter after it, of another bidi level; and a mark whose
+    // span is larger than its base's.
+    let texts = [
+        "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947} \u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}",
+        "\u{e01}\u{1f3fb}\u{e01}\u{1f3fb}",
+        "\u{5d0}\u{600}a\u{5d1} \u{600}b",
+        "ae\u{301}\u{302}e\u{301}",
+    ];
+    let [mono, _, neue, _] = faces();
+    let mut checked = 0;
+    for text in texts {
+        let bounds = boundaries(text);
+        // Odd spans take another size, so a span ends after each character.
+        let spans: Vec<StyleSpan> = (text.char_indices().enumerate())
+            .map(|(index, (at, c))| StyleSpan {
+                range: at..at + c.len_utf8(),
+                style: style(&[&mono, &neue], if index % 2 == 0 { 16.0 } else { 24.0 }),
+            })
+            .collect();
+        let whole = StyleSpan {
+            range: 0..text.len(),
+            style: style(&[&mono, &neue], 16.0),
+        };
+        for spans in [&spans[..], std::slice::from_ref(&whole)] {
+            for step in 0..60 {
+                let width = step as f32 * 2.5;
+                for max_lines in [None, NonZeroUsize::new(1), NonZeroUsize::new(2)] {
+                    let layout =
+                        ParagraphLayout::new(text, spans, width, None, max_lines, Align::Start);
+                    for line in layout.lines() {
+                        assert!(
+                            bounds.contains(&line.range.end),
+                            "{text:?} {:?}",
+                            line.range
+                        );
+                        for cluster in layout.clusters(line) {
+                            let range = cluster.range();
+                            assert!(bounds.contains(&range.start), "{text:?} {range:?}");
+                            assert!(bounds.contains(&range.end), "{text:?} {range:?}");
+                        }
+                        for step in 0..=80 {
+                            let hit = layout.hit_test(step as f32 * 2.0, line.baseline);
+                            assert!(bounds.contains(&hit.offset), "{text:?} {hit:?}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked > 10_000, "{checked}");
 }
