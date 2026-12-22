@@ -83,9 +83,10 @@ const NONE: u32 = 0;
 const LEFT: usize = 0;
 const RIGHT: usize = 1;
 
-/// The most points of an outline whose buffers stay with a [`Sweep`],
-/// about 2 MB. A hostile glyph may flatten into 2²¹.
-const KEPT: usize = 1 << 14;
+/// The most points of an outline whose buffers stay with a [`Sweep`], about
+/// 140 kB: at 64 px, 3 glyphs in 10.000 have more, and a hostile one may
+/// have 2²¹.
+const KEPT: usize = 1 << 10;
 
 /// The point `[x, y]` as one number, which grows with y, then with x. O(1).
 #[inline(always)]

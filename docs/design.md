@@ -2066,7 +2066,7 @@ it retires 33 instructions a point for a circle, 220 for a page of letters, and
 790 for a comb, whose points are nearly all extrema. Its buffers, of up to 136
 bytes a point, stay with the caller's `Scratch` from glyph to glyph, and with an
 SVG picture's compiler from fill to fill, but for those of an outline of more
-than 16.384 points, which it frees.
+than 1.024 points, which it frees.
 
 It counts its work: a unit for each point and contour, 4 for each extremum, and
 one for each opener that a search compares and each step that balances the tree.
