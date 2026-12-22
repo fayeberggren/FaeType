@@ -5,6 +5,10 @@
 
 use super::{Error, Result, i16_at, u16_at, u32_at};
 
+/// The most subtables of a table that is read (`HB_AAT_MAX_SUBTABLES`),
+/// each of which passes over the whole run.
+const MAX_SUBTABLES: u32 = 1024;
+
 /// A `kern` table.
 #[derive(Clone, Copy, Debug)]
 pub struct Kern<'a> {
@@ -27,21 +31,17 @@ pub struct Subtable<'a> {
 
 impl<'a> Kern<'a> {
     /// The table in `data`: version 0 with a 16-bit count, or Apple's
-    /// version 1.0 with a 32-bit one. O(1).
+    /// version 1.0 with a 32-bit one, of at most `MAX_SUBTABLES`. O(1).
     pub fn parse(data: &'a [u8]) -> Result<Kern<'a>> {
-        match u16_at(data, 0)? {
-            0 => Ok(Kern {
-                data,
-                apple: false,
-                count: u32::from(u16_at(data, 2)?),
-            }),
-            1 if u16_at(data, 2)? == 0 => Ok(Kern {
-                data,
-                apple: true,
-                count: u32_at(data, 4)?,
-            }),
-            _ => Err(Error::Unsupported("kern version")),
+        let (apple, count) = match u16_at(data, 0)? {
+            0 => (false, u32::from(u16_at(data, 2)?)),
+            1 if u16_at(data, 2)? == 0 => (true, u32_at(data, 4)?),
+            _ => return Err(Error::Unsupported("kern version")),
+        };
+        if count > MAX_SUBTABLES {
+            return Err(Error::Limit("kern subtables"));
         }
+        Ok(Kern { data, apple, count })
     }
 
     /// The subtables in order, ending at the first that does not fit; the
@@ -202,5 +202,22 @@ mod tests {
         assert_eq!(subtables[1].kerning(11, 20), -9);
         assert_eq!(subtables[1].kerning(12, 20), 0);
         assert!(!kern.has_cross_stream());
+    }
+
+    #[test]
+    fn a_table_of_more_subtables_than_harfbuzz_reads_is_refused() {
+        let microsoft = |count: u16| {
+            let mut table = Bytes::default();
+            table.u16(0).u16(count);
+            Kern::parse(&table.0).err()
+        };
+        let apple = |count: u32| {
+            let mut table = Bytes::default();
+            table.u32(0x0001_0000).u32(count);
+            Kern::parse(&table.0).err()
+        };
+        let limit = Some(Error::Limit("kern subtables"));
+        assert_eq!((microsoft(1024), apple(1024)), (None, None));
+        assert_eq!((microsoft(1025), apple(1025)), (limit, limit));
     }
 }

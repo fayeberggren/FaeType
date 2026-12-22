@@ -809,6 +809,7 @@ full here too:
 | Syllables | Longer than 64 glyphs are cut into pieces of 64, and their glyphs merge into one cluster (`HB_MAX_SYLLABLE_LENGTH`) |
 | Subtables of `morx` | 1.024 over all its chains. A table that claims more is ignored |
 | Bytes of `morx` | Fewer than 64 per byte of the table, as for `GSUB`, both of its chains' feature records and of the state machines searched for the classes that complete an action. A table with more records is ignored. A subtable past the search's limit runs whenever a glyph sets it off |
+| Subtables of `kern` | A table of more than 1.024 is ignored (`HB_AAT_MAX_SUBTABLES`) |
 | Glyph buffer | 512 × the run's input length, and never less than 65.536 glyphs |
 | Operations | 65.536 × the run's input length, never less than 524.288 nor more than 1.073.741.823 |
 
