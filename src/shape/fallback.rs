@@ -9,6 +9,7 @@ use crate::tables::kern::Kern;
 use crate::tables::layout::flag;
 use crate::unicode::props::GeneralCategory;
 
+use super::accel::APPLE;
 use super::apply::{self, Matcher, State, Tables};
 use super::buffer::{ATTACH_CURSIVE, Buffer, Direction, GlyphInfo, scratch};
 use super::normalize::nominal;
@@ -347,7 +348,8 @@ const CROSS_STREAM_RESET: i32 = -0x8000;
 /// with `mask`, half of each pair's kerning on each side; cross-stream
 /// subtables, left out for a run `GPOS` positions too, offset the second
 /// glyph and those after it across the line, up to one the table resets.
-/// O(subtables × n × log pairs).
+/// O(subtables × (n + pairs of glyphs the face's cache does not hold × log
+/// pairs)), for at most 1.024 subtables ([`Kern::parse`]).
 pub fn kern(t: &Tables, kern: &Kern, buffer: &mut Buffer, mask: u32, beside_gpos: bool) {
     if mask == 0 {
         return;
@@ -355,7 +357,21 @@ pub fn kern(t: &Tables, kern: &Kern, buffer: &mut Buffer, mask: u32, beside_gpos
     let reverse = buffer.direction.is_backward();
     let mut seen_cross_stream = false;
     let mut reversed = false;
-    for subtable in kern.subtables() {
+    // Nothing of the matcher changes from one glyph or subtable to the next.
+    let matcher = {
+        let state = State {
+            lookup_mask: mask,
+            lookup_props: u32::from(flag::IGNORE_MARKS),
+            ..State::default()
+        };
+        let context = apply::Context {
+            t: Tables { ..*t },
+            s: state,
+            buffer,
+        };
+        Matcher::new(&context, false)
+    };
+    for (index, subtable) in (0..).zip(kern.subtables()) {
         if subtable.variation || !subtable.horizontal || !matches!(subtable.format, 0 | 2) {
             continue;
         }
@@ -375,33 +391,24 @@ pub fn kern(t: &Tables, kern: &Kern, buffer: &mut Buffer, mask: u32, beside_gpos
             buffer.reverse();
             reversed = reverse;
         }
-        let state = State {
-            lookup_mask: mask,
-            lookup_props: u32::from(flag::IGNORE_MARKS),
-            ..State::default()
-        };
         let mut idx = 0;
         while idx < buffer.len() {
             if buffer.info[idx].mask & mask == 0 {
                 idx += 1;
                 continue;
             }
-            let context = apply::Context {
-                t: Tables { ..*t },
-                s: state.clone(),
-                buffer,
-            };
-            let matcher = Matcher::new(&context, false);
-            let end = context.buffer.len();
-            let next = apply::next(&context.t, context.buffer, &matcher, idx, end, None);
-            let j = match next {
+            let end = buffer.len();
+            let j = match apply::next(t, buffer, &matcher, idx, end, None) {
                 Ok(j) => j,
                 Err(unsafe_to) => {
                     idx = unsafe_to;
                     continue;
                 }
             };
-            let value = subtable.kerning(buffer.info[idx].glyph, buffer.info[j].glyph);
+            let (left, right) = (buffer.info[idx].glyph, buffer.info[j].glyph);
+            let kerning = || u32::from(subtable.kerning(left, right) as u16);
+            let value = t.found.pair(APPLE, index, left, right, kerning);
+            let value = i32::from(value as u16 as i16);
             if value != 0 {
                 if subtable.cross_stream && value == CROSS_STREAM_RESET {
                     let pos = &mut buffer.pos[j];

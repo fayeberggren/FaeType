@@ -221,6 +221,8 @@ pub const GPOS: usize = 1;
 /// The table [`Found`] keys `GDEF`'s searches by, after `GSUB` and
 /// `GPOS`.
 pub const GDEF: usize = 2;
+/// The table [`Found`] keys the pairs of `kern` by.
+pub const APPLE: usize = 3;
 
 /// What a search in a table finds for a glyph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,7 +234,8 @@ pub enum Search {
     /// The glyph's `GDEF` properties, keyed at offset 0.
     Props,
     /// Which subtable of a pair adjustment lookup applies to a pair of
-    /// glyphs, keyed by the lookup and both glyphs ([`Found::pair`]).
+    /// glyphs, or the kerning a `kern` subtable gives it, keyed by the
+    /// lookup or subtable and both glyphs ([`Found::pair`]).
     Pair,
 }
 
@@ -325,15 +328,22 @@ impl Found {
     }
 
     /// The 17 bits of what applying pair adjustment lookup `lookup` of
-    /// `GPOS` to `first` followed by `second` found, from the cache or
-    /// else from `find`, which it keeps; `find`'s alone for a lookup past
-    /// 1023. O(1) besides `find`.
-    pub fn pair(&self, lookup: u16, first: u16, second: u16, find: impl FnOnce() -> u32) -> u32 {
+    /// `GPOS`, or `kern` subtable `lookup`, to `first` followed by `second`
+    /// found, from the cache or else from `find`, which it keeps; `find`'s
+    /// alone for a lookup past 1023. O(1) besides `find`.
+    pub fn pair(
+        &self,
+        table: usize,
+        lookup: u16,
+        first: u16,
+        second: u16,
+        find: impl FnOnce() -> u32,
+    ) -> u32 {
         if lookup >> 10 != 0 {
             return find();
         }
         let key = FULL
-            | (GPOS as u64) << 61
+            | (table as u64) << 61
             | (Search::Pair as u64) << 59
             | u64::from(lookup) << 49
             | u64::from(first) << 33
@@ -682,7 +692,7 @@ mod tests {
         // lookup past 1023.
         let pairs = std::cell::Cell::new(0);
         let pair = |lookup, first, second, value| {
-            found.pair(lookup, first, second, || {
+            found.pair(GPOS, lookup, first, second, || {
                 pairs.set(pairs.get() + 1);
                 value
             })

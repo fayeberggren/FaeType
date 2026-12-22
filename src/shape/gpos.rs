@@ -10,7 +10,7 @@
 use crate::tables::layout::{device_size, flag, offset16};
 use crate::tables::{Result, from, i16_at, round, slice, u16_at};
 
-use super::accel::LookupInfo;
+use super::accel::{GPOS, LookupInfo};
 use super::apply::{self, Context, Matcher, Step, Tables};
 use super::buffer::{
     ATTACH_CURSIVE, ATTACH_MARK, Buffer, Direction, GlyphInfo, Position, SKIPPED_PER_OPERATION,
@@ -305,9 +305,9 @@ pub fn pair_lookup(context: &mut Context, index: u16, lookup: &LookupInfo) -> bo
     let (found, covering) = match second {
         Ok(at) if lookup.subtables.len() < 256 => {
             let second = context.buffer.info[at].glyph;
-            let kept = t
-                .found
-                .pair(index, first, second, || outcome(Some(second)).0.encode());
+            let kept = t.found.pair(GPOS, index, first, second, || {
+                outcome(Some(second)).0.encode()
+            });
             match PairOutcome::decode(kept) {
                 PairOutcome::Subtable { applied, covering } => {
                     (PairOutcome::Subtable { applied, covering }, covering)
