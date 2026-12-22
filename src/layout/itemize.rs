@@ -17,7 +17,7 @@
 //! takes text presentation in chain order. A cluster of characters that
 //! shaping hides, such as a soft hyphen or a bidi mark, stays in the item
 //! of the cluster before it, or of the one after it at a run's start, so it
-//! parts no word. Default-ignorables, tabs, and the separators that end
+//! parts no word. What shaping hides, tabs, and the separators that end
 //! lines, which draw nothing, count as covered by every face, and spaces by
 //! every face with U+0020, except U+1680 OGHAM SPACE MARK; a cluster no
 //! face covers takes the first face in its order that covers its base, else
@@ -81,15 +81,14 @@ pub(super) struct Item {
     pub face: Option<FaceInstance>,
 }
 
-/// Whether `face` draws `c`: maps it, or `c` draws nothing (a
-/// default-ignorable, a tab, or a separator) or is a space the face's
-/// U+0020 draws. O(log s).
+/// Whether `face` draws `c`: maps it, or `c` draws nothing (what shaping
+/// hides, a tab, or a separator) or is a space the face's U+0020 draws.
+/// O(log s).
 fn covers(face: &FaceInstance, c: char) -> bool {
-    let properties = props::get(c);
-    if properties.default_ignorable || c == '\t' || is_break(c) {
+    if is_default_ignorable(u32::from(c)) || c == '\t' || is_break(c) {
         return true;
     }
-    if properties.general_category == GeneralCategory::Zs && c != '\u{1680}' {
+    if props::get(c).general_category == GeneralCategory::Zs && c != '\u{1680}' {
         return face.glyph(' ').is_some();
     }
     face.glyph(c).is_some()
@@ -463,6 +462,16 @@ mod tests {
             assert_eq!(found(&mixed), [(0..split, 0), (split..end, 1)]);
             assert_eq!(found(&hidden.to_string()), [(0..own, 0)]);
         }
+    }
+
+    #[test]
+    fn a_hangul_filler_takes_a_face_that_maps_it() {
+        let filler = mapping(&[('\u{3164}', '\u{3164}', 1)]);
+        let [mono, ..] = text::bundled();
+        let mono = FaceInstance::new(mono, &[]);
+        let items = itemize("a\u{3164}", &[&mono, &filler]);
+        let faces: Vec<usize> = items.iter().map(|&(_, face)| face).collect();
+        assert_eq!(faces, [0, 1]);
     }
 
     #[test]

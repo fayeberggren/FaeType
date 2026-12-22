@@ -37,6 +37,7 @@ use super::{FaceId, FontCollection};
 use crate::outline::Setting;
 use crate::shape::plan::complex_shaper;
 use crate::shape::tag::script_tags;
+use crate::shape::unicode::is_default_ignorable;
 use crate::tables::Tag;
 use crate::unicode::case;
 use crate::unicode::props::{self, GeneralCategory, Script};
@@ -530,16 +531,15 @@ impl Families {
     }
 }
 
-/// Whether `face` covers every character of `cluster`: default-ignorables
-/// count as covered and spaces as covered by U+0020, as itemization counts
-/// them. O(n) for n characters.
+/// Whether `face` covers every character of `cluster`: those that shaping
+/// hides count as covered and spaces as covered by U+0020, as itemization
+/// counts them. O(n) for n characters.
 pub(crate) fn covers(face: &FaceRecord, cluster: &str) -> bool {
     cluster.chars().all(|c| {
-        let properties = props::get(c);
-        if properties.default_ignorable {
+        if is_default_ignorable(u32::from(c)) {
             return true;
         }
-        if properties.general_category == GeneralCategory::Zs && c != '\u{1680}' {
+        if props::get(c).general_category == GeneralCategory::Zs && c != '\u{1680}' {
             return face.coverage().contains(' ');
         }
         face.coverage().contains(c)

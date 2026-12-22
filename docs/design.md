@@ -1010,7 +1010,7 @@ Some characters count as covered without a glyph of their own:
 
 | Characters | Counted as covered by |
 |---|---|
-| Every `Default_Ignorable_Code_Point`: ZWJ, ZWNJ, variation selectors, bidi marks and isolates, the soft hyphen, the word joiner, CGJ, and tag characters | Every face |
+| What shaping hides, every `Default_Ignorable_Code_Point` but the Hangul fillers and the shorthand format controls: ZWJ, ZWNJ, variation selectors, bidi marks and isolates, the soft hyphen, the word joiner, CGJ, and tag characters | Every face |
 | The tab, and the separators that end lines, which draw nothing | Every face |
 | Unicode spaces (`Zs`), except U+1680 OGHAM SPACE MARK, which has a visible glyph | Every face with U+0020, which draws them, as in HarfBuzz's space fallback |
 
