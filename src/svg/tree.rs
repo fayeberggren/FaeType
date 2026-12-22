@@ -38,8 +38,8 @@ type Namespace = Option<&'static str>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Id(usize);
 
-/// The names of a document, numbered as they first appear.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// The names of a document being read, numbered as they first appear.
+#[derive(Default)]
 pub(super) struct Ids {
     names: HashMap<String, Id, Seed>,
     /// The first element with each id in document order, `None` for a name
@@ -57,6 +57,21 @@ impl Ids {
         self.names.insert(name.to_owned(), id);
         self.elements.push(None);
         id
+    }
+
+    /// The glyphs whose ids, `glyph<N>`, elements have, in order, each with
+    /// its element. O(l + g log g) for l bytes of names and g glyphs.
+    fn glyphs(&self) -> Box<[(u16, usize)]> {
+        let glyph = |(name, id): (&String, &Id)| {
+            let number = name.strip_prefix("glyph")?;
+            let glyph: u16 = number.parse().ok()?;
+            // A sign or a leading zero makes another id.
+            let element = self.elements[id.0].filter(|_| glyph.to_string() == number);
+            Some((glyph, element?))
+        };
+        let mut glyphs: Vec<_> = self.names.iter().filter_map(glyph).collect();
+        glyphs.sort_unstable();
+        glyphs.into()
     }
 }
 
@@ -78,13 +93,18 @@ pub(super) struct Node {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Tree {
     pub nodes: Box<[Node]>,
-    ids: Ids,
+    /// The element each [`Id`] names, if any.
+    elements: Box<[Option<usize>]>,
+    /// The elements that draw an SVG-in-OpenType document's glyphs, by glyph
+    /// in order.
+    glyphs: Box<[(u16, usize)]>,
 }
 
 impl Tree {
     /// The tree of the document `text` of at most `elements` elements.
-    /// O(l + b log a) expected for l bytes and those its entities expand to,
-    /// b of them attribute names, of at most a attributes an element.
+    /// O(l + b log a + g log g) expected for l bytes and those its entities
+    /// expand to, b of them attribute names, of at most a attributes an
+    /// element, and the g glyphs of an SVG-in-OpenType document.
     pub fn read(text: &str, elements: usize, opentype: bool) -> Result<Tree, Error> {
         let mut xml = xml::Reader::new(text, elements).map_err(Error::Xml)?;
         let mut builder = Builder {
@@ -101,37 +121,42 @@ impl Tree {
                 xml::Event::Text(_) => continue,
             }
             if builder.open.is_empty() {
+                let ids = builder.reader.ids;
                 return Ok(Tree {
                     nodes: builder.nodes.into(),
-                    ids: builder.reader.ids,
+                    glyphs: if opentype {
+                        ids.glyphs()
+                    } else {
+                        Box::default()
+                    },
+                    elements: ids.elements.into(),
                 });
             }
         }
     }
 
-    /// The bytes it keeps, at most. O(n) for its n elements, properties, and
-    /// names.
+    /// The bytes it keeps, at most. O(n) for its n elements and properties.
     pub fn bytes(&self) -> usize {
         let node = |node: &Node| {
             let lists: usize = node.style.iter().map(Property::list_bytes).sum();
             size_of::<Node>() + node.kind.bytes() + size_of_val(&*node.style) + lists
         };
-        // The table of a map takes less than twice what its entries do.
-        let Ids { names, elements } = &self.ids;
-        let texts: usize = names.keys().map(String::capacity).sum();
-        let names = 2 * names.capacity() * size_of::<(String, Id)>() + texts;
-        let elements = elements.capacity() * size_of::<Option<usize>>();
-        self.nodes.iter().map(node).sum::<usize>() + names + elements
+        let ids = size_of_val(&*self.elements) + size_of_val(&*self.glyphs);
+        self.nodes.iter().map(node).sum::<usize>() + ids
     }
 
     /// The element `id` names. O(1).
     pub fn target(&self, id: Id) -> Option<usize> {
-        self.ids.elements[id.0]
+        self.elements[id.0]
     }
 
-    /// The element whose id is `name`. O(l) expected for its l bytes.
-    pub fn by_id(&self, name: &str) -> Option<usize> {
-        self.target(*self.ids.names.get(name)?)
+    /// The element that draws `glyph` in an SVG-in-OpenType document, the
+    /// first with the id `glyph<N>`. O(log g) for g glyphs.
+    pub fn glyph(&self, glyph: u16) -> Option<usize> {
+        let found = self
+            .glyphs
+            .binary_search_by_key(&glyph, |&(glyph, _)| glyph);
+        Some(self.glyphs[found.ok()?].1)
     }
 
     /// The element the `href` of `node` names. O(1).

@@ -156,7 +156,7 @@ pub fn render(instance: &FaceInstance, glyph: u16, style: &Style) -> Result<Rend
     let drawn = element
         .document
         .render_element(
-            &element.id,
+            glyph,
             element.em,
             element.palette,
             style.foreground,
@@ -195,7 +195,7 @@ pub fn picture_work(
     let work = element
         .document
         .element_work(
-            &element.id,
+            glyph,
             element.em,
             element.palette,
             style.foreground,
@@ -208,8 +208,6 @@ pub fn picture_work(
 /// A glyph's element in its parsed document, as [`render`] draws it.
 struct Element {
     document: Arc<SvgDocument>,
-    /// Its id, `glyph<N>`.
-    id: String,
     /// The face's units per em.
     em: f64,
     palette: Vec<Option<Color>>,
@@ -226,15 +224,13 @@ fn element(instance: &FaceInstance, glyph: u16, style: &Style) -> Option<Element
     let font = face.font();
     let document = Svg::new(font.table(SVG)?).ok()?.document(glyph)?;
     let document = face.svg_documents().get(document)?;
-    let id = format!("glyph{glyph}");
-    if !document.has_element(&id) {
+    if !document.has_element(glyph) {
         return None;
     }
     let em = f64::from(face.units_per_em());
     let scale = f64::from(style.size) / em;
     Some(Element {
         document,
-        id,
         em,
         palette: palette(font.table(CPAL), style.palette),
         transform: [

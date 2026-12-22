@@ -180,7 +180,7 @@ impl SvgDocument {
     }
 
     /// The bytes the parsed document keeps, at most. O(n) for its n
-    /// elements, properties, and names.
+    /// elements and properties.
     pub(crate) fn bytes(&self) -> usize {
         self.tree.bytes()
     }
@@ -280,15 +280,15 @@ impl SvgDocument {
         Ok((compiled?, size))
     }
 
-    /// Whether the document has a drawable element with id `id`. O(l)
-    /// expected for its l bytes.
-    pub(crate) fn has_element(&self, id: &str) -> bool {
+    /// Whether the document has a drawable element for `glyph`, the one with
+    /// the id `glyph<N>`. O(log g) for the document's g glyphs.
+    pub(crate) fn has_element(&self, glyph: u16) -> bool {
         self.tree
-            .by_id(id)
+            .glyph(glyph)
             .is_some_and(|node| self.tree.nodes[node].kind.draws(true))
     }
 
-    /// Draws the element with id `id` as SVG-in-OpenType draws a glyph:
+    /// Draws the element for `glyph` as SVG-in-OpenType draws a glyph:
     /// as a `use` of it in the root's coordinate system, whose viewport is
     /// `em` units square, with CPAL `palette` and the text's `foreground`
     /// colour, its units mapped to device pixels by `transform`, each fill
@@ -303,7 +303,7 @@ impl SvgDocument {
     /// O(as for `render`).
     pub(crate) fn render_element(
         &self,
-        id: &str,
+        glyph: u16,
         em: f64,
         palette: Vec<Option<paint::Color>>,
         foreground: paint::Color,
@@ -311,7 +311,7 @@ impl SvgDocument {
         spent: &mut Spent,
     ) -> Result<Option<(Picture, i32, i32, bool)>, Error> {
         let Some((compiled, area, size, reads_foreground)) =
-            self.compile_element(id, em, palette, foreground, transform, spent)?
+            self.compile_element(glyph, em, palette, foreground, transform, spent)?
         else {
             return Ok(None);
         };
@@ -329,7 +329,7 @@ impl SvgDocument {
     /// `render`'s compilation and for [`paint::work`]).
     pub(crate) fn element_work(
         &self,
-        id: &str,
+        glyph: u16,
         em: f64,
         palette: Vec<Option<paint::Color>>,
         foreground: paint::Color,
@@ -337,7 +337,7 @@ impl SvgDocument {
     ) -> Result<Option<u64>, Error> {
         let mut spent = Spent::default();
         let Some((compiled, area, size, _)) =
-            self.compile_element(id, em, palette, foreground, transform, &mut spent)?
+            self.compile_element(glyph, em, palette, foreground, transform, &mut spent)?
         else {
             return Ok(None);
         };
@@ -357,14 +357,14 @@ impl SvgDocument {
     /// when it fails. O(as for `render`'s compilation).
     fn compile_element(
         &self,
-        id: &str,
+        glyph: u16,
         em: f64,
         palette: Vec<Option<paint::Color>>,
         foreground: paint::Color,
         transform: &Affine,
         spent: &mut Spent,
     ) -> Result<Option<(render::Compiled, Raster, f32, bool)>, Error> {
-        let Some(node) = self.tree.by_id(id) else {
+        let Some(node) = self.tree.glyph(glyph) else {
             return Ok(None);
         };
         if !self.tree.nodes[node].kind.draws(true) {

@@ -1464,7 +1464,7 @@ fn a_glyph_s_picture_holds_the_pixels_a_filter_paints() {
         );
         let document = SvgDocument::parse_as(svg.as_bytes(), &Limits::DEFAULT, true).unwrap();
         let (identity, spent) = (crate::paint::IDENTITY, &mut Spent::default());
-        let glyph = document.render_element("glyph1", 64.0, Vec::new(), [0.0; 4], &identity, spent);
+        let glyph = document.render_element(1, 64.0, Vec::new(), [0.0; 4], &identity, spent);
         glyph.unwrap().map(|(picture, x, y, _)| (picture, x, y))
     };
     let square = r##"<rect x="20" y="18" width="24" height="24" fill="#08f" filter="url(#f)"/>"##;
@@ -1905,15 +1905,15 @@ fn rejects_documents_over_the_limits() {
         Err(Error::Xml(_))
     ));
     // use fans out: three levels of ten uses of a rect draw a thousand.
-    let mut body = String::from(r#"<defs><rect id="r0" width="1" height="1"/>"#);
+    let mut body = String::from(r#"<defs><rect id="glyph0" width="1" height="1"/>"#);
     for level in 1..=3 {
-        body.push_str(&format!(r#"<g id="r{level}">"#));
+        body.push_str(&format!(r#"<g id="glyph{level}">"#));
         for _ in 0..10 {
-            body.push_str(&format!(r##"<use href="#r{}"/>"##, level - 1));
+            body.push_str(&format!(r##"<use href="#glyph{}"/>"##, level - 1));
         }
         body.push_str("</g>");
     }
-    body.push_str(r##"</defs><use href="#r3"/>"##);
+    body.push_str(r##"</defs><use href="#glyph3"/>"##);
     let limits = Limits {
         instances: 1000,
         ..Limits::DEFAULT
@@ -1931,20 +1931,20 @@ fn rejects_documents_over_the_limits() {
         Err(Error::Limit("path segments drawn"))
     );
     assert!(SvgDocument::parse(doc(&body).as_bytes(), &Limits::DEFAULT).is_ok());
-    // An SVG-in-OpenType document's glyphs count as they draw: `r2` draws 100
-    // rects, each in a use, and `r3` ten times that.
+    // An SVG-in-OpenType document's glyphs count as they draw: 2 draws 100
+    // rects, each in a use, and 3 ten times that.
     let limits = Limits {
         instances: 1000,
         ..Limits::DEFAULT
     };
     let document = SvgDocument::parse_as(doc(&body).as_bytes(), &limits, true).unwrap();
-    let glyph = |id: &str| {
+    let glyph = |glyph: u16| {
         let black = [0.0, 0.0, 0.0, 1.0];
-        let work = document.element_work(id, 20.0, Vec::new(), black, &crate::paint::IDENTITY);
+        let work = document.element_work(glyph, 20.0, Vec::new(), black, &crate::paint::IDENTITY);
         work.map(|_| ())
     };
-    assert_eq!(glyph("r2"), Ok(()));
-    assert_eq!(glyph("r3"), Err(Error::Limit("elements drawn")));
+    assert_eq!(glyph(2), Ok(()));
+    assert_eq!(glyph(3), Err(Error::Limit("elements drawn")));
     // Path data is kept as outline commands, at most 64 MiB of them, whether
     // it draws or not: 100.000 arcs of 24 cubics come to 64,1 MiB from 1,5 MB.
     let arcs = |n: usize| {
@@ -2099,9 +2099,11 @@ fn counts_at_least_the_bytes_a_document_keeps() {
     // Shared lists count whole: 1.000 lengths, and 1.000 ids.
     assert!(documents[12].bytes() >= 1000 * size_of::<units::Length>());
     assert!(documents[13].bytes() >= 1000 * size_of::<tree::Id>());
-    // Names of their own, 5.000 just past a map's growth.
-    let names: String = (0..5000).map(|i| format!(r#"<g id="{i}"/>"#)).collect();
-    let document = SvgDocument::parse(doc(&names).as_bytes(), &Limits::DEFAULT).unwrap();
+    // Ids of their own, each a glyph's.
+    let ids: String = (0..5000)
+        .map(|i| format!(r#"<g id="glyph{i}"/>"#))
+        .collect();
+    let document = SvgDocument::parse_as(doc(&ids).as_bytes(), &Limits::DEFAULT, true).unwrap();
     let (_copy, held) = crate::test_memory::peak_while(|| document.clone());
     assert!(held <= document.bytes(), "{held} of {}", document.bytes());
 }
@@ -2334,14 +2336,29 @@ fn opentype_documents_ignore_switch_and_links_and_read_palettes() {
     let identity = crate::paint::IDENTITY;
     let mut spent = Spent::default();
     let (p, x, y, _) = document
-        .render_element("glyph1", 20.0, palette, [0.0; 4], &identity, &mut spent)
+        .render_element(1, 20.0, palette, [0.0; 4], &identity, &mut spent)
         .unwrap()
         .unwrap();
     assert_eq!((x, y, p.width, p.height), (10, 0, 5, 5));
     assert_eq!(at(&p, 2, 2), [0, 255, 0, 255]);
-    let other =
-        document.render_element("glyph2", 20.0, Vec::new(), [0.0; 4], &identity, &mut spent);
+    let other = document.render_element(2, 20.0, Vec::new(), [0.0; 4], &identity, &mut spent);
     assert_eq!(other, Ok(None));
+}
+
+#[test]
+fn finds_a_glyph_by_its_exact_id() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg"><g id="glyph07"/><g id="glyph+7"/>
+        <use href="#glyph8"/><g id="glyph65536"/><g id="glyph"/><g id="glyph0"/>
+        <rect id="glyph7" width="5" height="5"/><g id="glyph7"/></svg>"##;
+    let document = SvgDocument::parse_as(svg.as_bytes(), &Limits::DEFAULT, true).unwrap();
+    let found: Vec<u16> = (0..=u16::MAX)
+        .filter(|&g| document.has_element(g))
+        .collect();
+    assert_eq!(found, [0, 7]);
+    // Of two with one id, the first.
+    let (identity, spent) = (crate::paint::IDENTITY, &mut Spent::default());
+    let glyph = document.render_element(7, 20.0, Vec::new(), [0.0; 4], &identity, spent);
+    assert!(glyph.unwrap().is_some());
 }
 
 #[test]
@@ -2404,7 +2421,7 @@ fn unresolved_palette_variables_without_fallbacks_are_unset() {
     let identity = crate::paint::IDENTITY;
     let (p, ..) = document
         .render_element(
-            "glyph1",
+            1,
             20.0,
             vec![None],
             [0.0; 4],
