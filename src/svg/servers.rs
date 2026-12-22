@@ -17,7 +17,11 @@
 //!
 //! A pattern's tile renders once per fill into an image at the device
 //! resolution of its transform's scale, at most 4.096 pixels a side, its
-//! content's coordinate system's origin at the tile's corner, and repeats.
+//! content's coordinate system's origin at the tile's corner, and repeats;
+//! along an axis on which the part of its tiles the picture shows takes
+//! fewer pixels, the image holds that part. The parts of several tiles it
+//! may hold draw one by one, from the first one's compiled content unless
+//! that draws an image cut to what the first shows.
 //! Standalone SVG gradients interpolate unpremultiplied in sRGB-encoded
 //! values; SVG-in-OpenType ones premultiplied, in the space their
 //! `color-interpolation` selects.
@@ -426,10 +430,7 @@ impl Compiler<'_> {
         let image = self.tiles(children_of, opacity, &tile_state, [&columns, &rows]);
         self.leave();
         let image = image?;
-        self.image_bytes += (image.width() as u64) * (image.height() as u64) * 4;
-        if self.image_bytes > paint::MEMORY {
-            return Err(Error::Paint(paint::Error::Memory));
-        }
+        self.cut |= columns.pixels < columns.tile || rows.pixels < rows.tile;
         let (sx, sy) = (tw / columns.tile, th / rows.tile);
         let x = tx + columns.before * tw + columns.start * sx;
         let y = ty + rows.before * th + rows.start * sy;
@@ -442,8 +443,13 @@ impl Compiler<'_> {
 
     /// The image of a pattern's tiles within the windows `columns` and
     /// `rows`, each the children of `node` drawn at `opacity` under
-    /// `state` from its corner. O(the children's compilation and drawing
-    /// for each tile, and the image's pixels).
+    /// `state` from its corner. It counts against the picture's memory
+    /// before any of them draws. The first part's ops, from the tile's
+    /// corner, draw all parts, unless they draw no other pixels
+    /// ([`Compiler::cut`]) or the tile is so large that polygons, which
+    /// reach 2²² pixels, may not reach every part from its corner: then each
+    /// part has its own. O(the children's compilation, and drawing for each
+    /// part, at most four, or both for each, and the image's pixels).
     fn tiles(
         &mut self,
         node: usize,
@@ -451,62 +457,76 @@ impl Compiler<'_> {
         state: &State,
         [columns, rows]: [&Window; 2],
     ) -> Result<Image, Error> {
-        let style = self.tree_style(node);
+        let near = columns.tile.max(rows.tile) <= f64::from(1 << 21);
         let (width, height) = (columns.pixels as u32, rows.pixels as u32);
-        let mut parts = Vec::new();
-        let outer = self.area;
+        let mut image = self.blank(width, height)?;
+        // The ops that draw every part, once compiled.
+        let mut shared = None;
         for (y, [top, bottom]) in rows.tiles() {
             for (x, [left, right]) in columns.tiles() {
-                let state = State {
-                    transform: multiply(&[1.0, 0.0, 0.0, 1.0, x, y], &state.transform),
-                    viewport: state.viewport,
+                // Where the tile's corner lies as it draws, and the part.
+                let [cx, cy] = if near { [0.0; 2] } else { [x, y] };
+                let [x0, y0] = [left - x + cx, top - y + cy];
+                let (width, height) = (right - left, bottom - top);
+                let (ops, cut) = match shared.take() {
+                    Some(ops) => (ops, false),
+                    None => {
+                        let at = State {
+                            transform: multiply(&[1.0, 0.0, 0.0, 1.0, cx, cy], &state.transform),
+                            viewport: state.viewport,
+                        };
+                        self.tile(node, opacity, &at, [x0, y0, x0 + width, y0 + height])?
+                    }
                 };
-                self.area = Some([left, top, right, bottom]);
-                let (ops, ()) = self.separately(|c| {
-                    if opacity < 1.0 {
-                        c.emit(Op::Push(Group {
-                            opacity,
-                            mode: Mode::SourceOver,
-                            clip: None,
-                            filter: None,
-                        }))?;
-                    }
-                    c.children(node, &style, &state)?;
-                    if opacity < 1.0 {
-                        c.emit(Op::Pop)?;
-                    }
-                    Ok(())
-                })?;
                 let area = Raster {
-                    x: left as i32,
-                    y: top as i32,
-                    width: (right - left) as u32,
-                    height: (bottom - top) as u32,
+                    x: x0 as i32,
+                    y: y0 as i32,
+                    width: width as u32,
+                    height: height as u32,
                 };
-                let part =
-                    paint::execute_image(&ops, area, Space::Srgb, self.size, &mut self.work)?;
-                parts.push((area, part));
+                self.draw_ahead(&ops, area, image.rows_mut([left as usize, top as usize]))?;
+                shared = (near && !cut).then_some(ops);
             }
         }
-        self.area = outer;
-        if parts.len() == 1 {
-            return Ok(parts.remove(0).1);
-        }
-        let mut pixels = vec![0; 4 * width as usize * height as usize];
-        for (area, part) in parts {
-            let rows = part.pixels().chunks_exact(4 * area.width as usize);
-            for (y, row) in (area.y as usize..).zip(rows) {
-                let at = 4 * (y * width as usize + area.x as usize);
-                pixels[at..at + row.len()].copy_from_slice(row);
+        Ok(image)
+    }
+
+    /// The ops of the children of `node`, drawn at `opacity` under `state`
+    /// over the pixels `area`, and whether they draw no others
+    /// ([`Compiler::cut`]). O(the children's compilation).
+    fn tile(
+        &mut self,
+        node: usize,
+        opacity: f32,
+        state: &State,
+        area: [f64; 4],
+    ) -> Result<(Vec<Op>, bool), Error> {
+        let style = self.tree_style(node);
+        let outer = (self.area.replace(area), std::mem::take(&mut self.cut));
+        let (ops, ()) = self.separately(|c| {
+            if opacity < 1.0 {
+                c.emit(Op::Push(Group {
+                    opacity,
+                    mode: Mode::SourceOver,
+                    clip: None,
+                    filter: None,
+                }))?;
             }
-        }
-        Image::new(width, height, pixels).ok_or(Error::Paint(paint::Error::Size))
+            c.children(node, &style, state)?;
+            if opacity < 1.0 {
+                c.emit(Op::Pop)?;
+            }
+            Ok(())
+        })?;
+        let cut = self.cut;
+        (self.area, self.cut) = outer;
+        Ok((ops, cut))
     }
 }
 
 /// The pixels a pattern's image holds along one axis of the plane its
-/// tiles fill: a whole tile, which repeats, or of a tile past [`MAX_SIDE`]
-/// the part of the plane that shows.
+/// tiles fill: a whole tile, which repeats, or the part of the plane that
+/// shows, where that takes fewer.
 struct Window {
     /// The pixels a tile takes, whole, so that tiles meet between pixels.
     tile: f64,
@@ -527,26 +547,31 @@ impl Window {
         // Whole pixels that hold the tile but for less than a 256th of one,
         // to which polygons round: a size past a whole number by the
         // rounding of its arithmetic takes that number.
-        let tile = (size - 1.0 / 256.0).ceil().max(1.0);
-        if tile > side
-            && tile <= (1u64 << 40) as f64
+        let whole = (size - 1.0 / 256.0).ceil().max(1.0);
+        if whole <= (1u64 << 40) as f64
             && let Some([from, to]) = shown
             && (0.0..1.0).contains(&(to - from))
         {
             // A pixel more on either side, which interpolation reads, and
             // the two its ends round to.
-            let tile = tile.min(((side - 4.0) / (to - from)).floor());
+            let tile = if whole > side {
+                whole.min(((side - 4.0) / (to - from)).floor())
+            } else {
+                whole
+            };
             let before = from.floor();
             let start = ((from - before) * tile).floor() - 1.0;
             let pixels = ((to - before) * tile).ceil() + 1.0 - start;
-            return Window {
-                tile,
-                before,
-                start,
-                pixels,
-            };
+            if pixels < tile {
+                return Window {
+                    tile,
+                    before,
+                    start,
+                    pixels,
+                };
+            }
         }
-        let tile = tile.min(side);
+        let tile = whole.min(side);
         Window {
             tile,
             before: 0.0,
@@ -556,8 +581,8 @@ impl Window {
     }
 
     /// The pixel each tile in the window starts at, which may lie before
-    /// the window, and the pixels of the window it takes. O(t) for t
-    /// tiles, at most three.
+    /// the window, and the pixels of the window it takes. O(1), for at most
+    /// two tiles.
     fn tiles(&self) -> impl Iterator<Item = (f64, [f64; 2])> {
         let first = (self.start / self.tile).floor() * self.tile - self.start;
         std::iter::successors(Some(first), |at| Some(at + self.tile))

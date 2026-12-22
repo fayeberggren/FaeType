@@ -692,40 +692,69 @@ fn pattern_tiles_meet_without_seams_between_pixels() {
 }
 
 #[test]
-fn pattern_tiles_past_the_image_limit_draw_at_their_scale() {
-    // Tiles 1.000 units square at 100 pixels a unit, whose corners meet at
+fn pattern_tiles_larger_than_the_picture_draw_at_their_scale() {
+    // Tiles of a side in units at 100 pixels a unit, whose corners meet at
     // the picture's centre: a square at each tile's first corner, and one
-    // at its last corner that lies half a unit past it.
-    let pattern = |transform: &str, opacity: f32| {
-        draw(
-            &doc(&format!(
-                r##"<g transform="translate(10 10) {transform} scale(100)">
-                      <pattern id="p" patternUnits="userSpaceOnUse" width="1000" height="1000">
-                        <rect width=".05" height=".05" fill="#ff0000"/>
-                        <rect x="999.95" y="999.95" width=".5" height=".5" fill="#0000ff"/>
-                      </pattern>
-                      <rect x="-1" y="-1" width="2" height="2" fill="url(#p)"
-                        fill-opacity="{opacity}"/></g>"##
-            )),
-            20,
-            20,
-        )
+    // at its last corner that lies half a unit past it. The document may
+    // draw as many path segments as its two rects, of 22 each, and a tile
+    // for each, of 8, hold.
+    let limits = Limits {
+        segments: 2 * (22 + 8),
+        ..Limits::DEFAULT
+    };
+    let area = Raster {
+        x: 0,
+        y: 0,
+        width: 20,
+        height: 20,
+    };
+    let pattern = |side: f64, transform: &str, opacity: f32| {
+        let last = side - 0.05;
+        let svg = doc(&format!(
+            r##"<g transform="translate(10 10) {transform} scale(100)">
+                  <pattern id="p" patternUnits="userSpaceOnUse" width="{side}" height="{side}">
+                    <path d="M0 0H.05V.05H0" fill="#ff0000"/>
+                    <path d="M{last} {last}h.5v.5h-.5" fill="#0000ff"/>
+                  </pattern>
+                  <rect x="-1" y="-1" width="1" height="2" fill="url(#p)" fill-opacity="{opacity}"/>
+                  <rect y="-1" width="1" height="2" fill="url(#p)" fill-opacity="{opacity}"/></g>"##
+        ));
+        let document = SvgDocument::parse(svg.as_bytes(), &limits).unwrap();
+        document
+            .render(&crate::paint::IDENTITY, area)
+            .unwrap_or_else(|e| panic!("a tile of {side} units: {e:?}"))
     };
     let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
-    let p = pattern("", 1.0);
-    for y in 0..20 {
-        for x in 0..20 {
-            let expected = match (x, y) {
-                (5..10, 5..10) => blue,
-                (10..15, 10..15) => red,
-                _ => [0; 4],
-            };
-            assert_eq!(at(&p, x, y), expected, "({x}, {y})");
+    // 30, 3.000, 4.097, and 100.000 pixels.
+    for side in [0.3, 30.0, 40.97, 1000.0] {
+        let p = pattern(side, "", 1.0);
+        for y in 0..20 {
+            for x in 0..20 {
+                let expected = match (x, y) {
+                    (5..10, 5..10) => blue,
+                    (10..15, 10..15) => red,
+                    _ => [0; 4],
+                };
+                assert_eq!(at(&p, x, y), expected, "({x}, {y}), {side} units");
+            }
         }
+        let p = pattern(side, "rotate(90)", 0.5);
+        let alpha = [(7, 7), (12, 7), (7, 12), (12, 12)].map(|(x, y)| at(&p, x, y)[3]);
+        assert_eq!(alpha, [0, 128, 128, 0], "{side} units");
     }
-    let p = pattern("rotate(90)", 0.5);
-    let alpha = [(7, 7), (12, 7), (7, 12), (12, 12)].map(|(x, y)| at(&p, x, y)[3]);
-    assert_eq!(alpha, [0, 128, 128, 0]);
+    // Tiles past an image's side whose corners meet in a tile likewise.
+    let p = draw(
+        &doc(
+            r##"<pattern id="p" patternUnits="userSpaceOnUse" x="10" y="10" width="5000"
+                  height="5000"><path d="M0 0H5000V5000H0" fill="url(#q)"/></pattern>
+                <pattern id="q" patternUnits="userSpaceOnUse" x="5" y="5" width="5000"
+                  height="5000"><path d="M0 0H5000V5000H0" fill="#0000ff"/></pattern>
+                <rect width="20" height="20" fill="url(#p)"/>"##,
+        ),
+        20,
+        20,
+    );
+    assert!((0..20).all(|i| at(&p, i, i) == blue));
     // So do tiles far along the plane, farther than a double places.
     for (x, scale) in [("-1e12", 100.0), ("1e19", 100.0), ("1e300", 1.0)] {
         let p = draw(
@@ -756,6 +785,114 @@ fn pattern_tiles_past_the_image_limit_draw_at_their_scale() {
         [9, 10, 14, 15].map(|x| at(&p, x, 2)),
         [[0; 4], red, red, [0; 4]]
     );
+}
+
+#[test]
+fn parts_of_pattern_tiles_take_the_work_of_what_they_show() {
+    // 12 discs with a shadow each, whose filters' regions take 6,1 million
+    // pixel operations, near half of the 14,4 million a 100 pixel picture
+    // may: run whole for each of four parts, they would pass it.
+    let shadows: String = (0..12)
+        .map(|i| {
+            format!(
+                r##"<circle cx="{}" cy="80" r="70" filter="url(#f)"/>"##,
+                80 + 2 * i
+            )
+        })
+        .collect();
+    let picture = |tiles: &str| {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+                  <filter id="f"><feDropShadow stdDeviation="4" dx="2" dy="2"/></filter>{tiles}
+                  <rect width="100" height="100" fill="url(#p)"/></svg>"##
+        );
+        let document = SvgDocument::parse(svg.as_bytes(), &Limits::DEFAULT).unwrap();
+        let area = Raster {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        };
+        let work = document.picture_work(&crate::paint::IDENTITY, area);
+        (work, document.render(&crate::paint::IDENTITY, area))
+    };
+    // A tile with a corner at the pixel (`at`, `at`).
+    let tile = |id: &str, at: u32, side: u32, body: &str| {
+        format!(
+            r##"<pattern id="{id}" patternUnits="userSpaceOnUse" x="{at}" y="{at}"
+                  width="{side}" height="{side}">{body}</pattern>"##
+        )
+    };
+    let full = |id: &str| format!(r##"<path d="M0 0H9999V9999H0" fill="url(#{id})"/>"##);
+    let blue = r##"<path d="M0 0H9999V9999H0" fill="#0000ff"/>"##;
+    // Two halves, red from 100 on.
+    let halves = format!(r##"{blue}<path d="M100 0H9999V9999H100" fill="#ff0000"/>"##);
+    let clipped = format!(
+        r##"<clipPath id="c"><path d="M0 0H9999V9999H0"/></clipPath>
+            <g clip-path="url(#c)">{}</g>"##,
+        full("q")
+    );
+    // Parts of four tiles, the discs in the tile, in a tile inside it,
+    // beside one of which each part shows its own pixels, in a group or not,
+    // and beside one in a tile inside it.
+    let alone = tile("p", 50, 180, &shadows);
+    let inside = tile("p", 50, 400, &full("q")) + &tile("q", 0, 180, &shadows);
+    let beside = tile("p", 50, 180, &(full("q") + &shadows)) + &tile("q", 10, 1000, &halves);
+    let grouped = tile("p", 50, 180, &(clipped + &shadows)) + &tile("q", 10, 1000, &halves);
+    let within = tile("p", 50, 180, &full("q"))
+        + &tile("q", 5, 500, &(full("r") + &shadows))
+        + &tile("r", 930, 1000, &halves);
+    let (clear, black) = ([0; 4], [0, 0, 0, 255]);
+    let (sea, red) = ([0, 0, 255, 255], [255, 0, 0, 255]);
+    for (tiles, corners) in [
+        (alone, [clear, clear]),
+        (inside, [black, clear]),
+        (beside, [red, sea]),
+        (grouped, [red, sea]),
+        (within, [red, sea]),
+    ] {
+        let (work, drawn) = picture(&tiles);
+        assert!(work.unwrap() < 9_300_000, "{tiles}");
+        let drawn = drawn.unwrap();
+        // The first tile's last pixel, one near the last tile's first, and
+        // one on its discs.
+        let [last, first] = corners;
+        assert_eq!(
+            [49, 62, 99].map(|i| at(&drawn, i, i)),
+            [last, first, black],
+            "{tiles}"
+        );
+    }
+    // Tiles inside a tile's parts draw for the parts alone, not for the
+    // 3.000 pixels between them.
+    let deep = tile("p", 10, 3000, &full("q")) + &tile("q", 10, 3000, blue);
+    let (work, drawn) = picture(&deep);
+    assert!(work.unwrap() < 300_000);
+    let drawn = drawn.unwrap();
+    assert!((0..100).all(|i| at(&drawn, i, i) == sea));
+}
+
+#[test]
+fn strokes_in_pattern_tiles_count_among_the_strokes() {
+    let line = r##"<path d="M0 20H180" stroke="#000000" stroke-width="8"/>"##;
+    let area = Raster {
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 100,
+    };
+    let work = |body: &str| {
+        let document = SvgDocument::parse(doc(body).as_bytes(), &Limits::DEFAULT).unwrap();
+        document.stroke_work(&crate::paint::IDENTITY, area).unwrap()
+    };
+    // The picture shows a part of one tile, and parts of four.
+    for at in [0, 50] {
+        let tiled = work(&format!(
+            r##"<pattern id="p" patternUnits="userSpaceOnUse" x="{at}" y="{at}" width="180"
+                  height="180">{line}</pattern><rect width="100" height="100" fill="url(#p)"/>"##
+        ));
+        assert_eq!(tiled, work(line), "a tile at {at}");
+    }
 }
 
 #[test]

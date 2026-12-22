@@ -200,12 +200,14 @@ impl Image {
         self.height
     }
 
-    pub(crate) fn pixels(&self) -> &[u8] {
-        &self.pixels
-    }
-
     fn bytes(&self) -> u64 {
         self.pixels.len() as u64
+    }
+
+    /// The bytes of each row from `top` down, from the pixel `left` on.
+    pub(crate) fn rows_mut(&mut self, [left, top]: [usize; 2]) -> impl Iterator<Item = &mut [u8]> {
+        let rows = self.pixels.chunks_exact_mut(4 * self.width.max(1) as usize);
+        rows.skip(top).map(move |row| &mut row[4 * left..])
     }
 }
 
@@ -891,35 +893,34 @@ pub fn execute_spent(
     })
 }
 
-/// [`execute_spent`] into an [`Image`], straight sRGB-encoded RGBA8, for
-/// drawing again as a paint, as an SVG pattern's tile is. O(ops × covered
-/// pixels).
-pub fn execute_image(
+/// [`execute_spent`] in [`Space::Srgb`] into `rows`, each the bytes of one
+/// of the area's rows, top to bottom, in an [`Image`] that draws again as a
+/// paint, as an SVG pattern's tile does. O(ops × covered pixels).
+pub fn execute_image<'a>(
     ops: &[Op],
     area: Raster,
-    space: Space,
     size: f32,
     spent: &mut u64,
-) -> Result<Image, Error> {
-    let root = run(ops, area, space, size, spent, true)?;
-    let mut pixels = Vec::with_capacity(root.values().len() * 4);
-    for &[r, g, b, a] in root.values() {
-        let a = fraction(a);
-        let color = [r, g, b].map(|c| {
-            if a <= 0.0 {
-                return 0;
-            }
-            let c = f64::from(fraction(c / a));
-            let c = match space {
-                Space::Linear => crate::image::color::srgb_encode(c),
-                Space::Srgb => c,
-            };
-            (c * 255.0).round() as u8
-        });
-        pixels.extend(color);
-        pixels.push((a * 255.0).round() as u8);
+    rows: impl Iterator<Item = &'a mut [u8]>,
+) -> Result<(), Error> {
+    let root = run(ops, area, Space::Srgb, size, spent, true)?;
+    for (line, row) in root.values().chunks(area.width as usize).zip(rows) {
+        for (&pixel, out) in line.iter().zip(row.chunks_exact_mut(4)) {
+            out.copy_from_slice(&straight(pixel));
+        }
     }
-    Image::new(area.width, area.height, pixels).ok_or(Error::Size)
+    Ok(())
+}
+
+/// Premultiplied `[r, g, b, a]` as straight bytes in its own space, NaN as
+/// 0. O(1).
+fn straight([r, g, b, a]: Pixel) -> [u8; 4] {
+    let a = fraction(a);
+    let [r, g, b] = [r, g, b].map(|c| match a > 0.0 {
+        true => (f64::from(fraction(c / a)) * 255.0).round() as u8,
+        false => 0,
+    });
+    [r, g, b, (a * 255.0).round() as u8]
 }
 
 /// The pixel operations [`execute_spent`] takes over `ops`, counted as it

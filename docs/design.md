@@ -2491,10 +2491,12 @@ rasterises:
   crosses.
 
 **Compiling an SVG picture** charges the same limit beforehand, and the picture
-draws its pattern tiles and filtered images within it. Compiling counts the
-points that flattening samples, its overlap tests' work, each dash length
-resolved, and 16 pixel operations for each unit of its strokes' work. That
-covers each measured unit of a stroke 1,1 to 8 times:
+draws its pattern tiles and filtered images within it. Where parts of up to four
+of a pattern's tiles show, each draws alone. Their content compiles once, or for
+each part where it draws an image that holds only what one part shows. Compiling
+counts the points that flattening samples, its overlap tests' work, each dash
+length resolved, and 16 pixel operations for each unit of its strokes' work.
+That covers each measured unit of a stroke 1,1 to 8 times:
 
 | Unit | Retired instructions |
 |---|---|
@@ -2644,7 +2646,7 @@ nothing in them and fetches nothing outside them.
 | Style | Gives each element its properties (below) |
 | Resolve | Units, viewports, references, transforms, and path data (below) |
 | Geometry | Turns basic shapes into paths, and strokes into outlines through the [stroker](#stroker) |
-| Paint | Solid colours; linear and radial gradients (spread modes, `gradientTransform`, `href` inheritance); patterns, rendered to an image of their tile, or, along an axis on which the tile takes more than 4.096 pixels, of the part of it that the picture shows; and `image` elements whose `href` is a `data:image/png;base64,` or `data:image/jpeg;base64,` URI, drawn into their box with `preserveAspectRatio` |
+| Paint | Solid colours; linear and radial gradients (spread modes, `gradientTransform`, `href` inheritance); patterns, rendered to an image of their tile, or, along an axis on which that takes fewer pixels, of the part of the tiles that the picture shows; and `image` elements whose `href` is a `data:image/png;base64,` or `data:image/jpeg;base64,` URI, drawn into their box with `preserveAspectRatio` |
 | Composite | Group opacity, `mix-blend-mode`, nested clip paths, and luminance and alpha masks, as offscreen layers |
 | Filter | Applies filter primitives (below) |
 

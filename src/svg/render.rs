@@ -151,6 +151,9 @@ pub(super) struct Compiler<'a> {
     /// region's of the filter around it, or its pattern image's; `None`
     /// for a glyph's picture, whose pixels its content decides.
     pub area: Option<[f64; 4]>,
+    /// Whether an image the ops compiled now draw holds only what `area`
+    /// shows of it, so that they draw no other pixels.
+    pub cut: bool,
     /// The size the picture draws at, whose fill-work and picture limits
     /// its pattern tiles and filtered images take too
     /// ([`paint::max_fill_work`], [`paint::max_work`]).
@@ -204,6 +207,7 @@ pub(super) fn compile(
         decoding: 0,
         viewport_area,
         area: None,
+        cut: false,
         size,
         bboxes: HashMap::new(),
         measuring: Vec::new(),
@@ -486,6 +490,38 @@ impl<'a> Compiler<'a> {
         } else {
             Ok(())
         }
+    }
+
+    /// Counts `bytes` more of images that the picture holds from now on
+    /// against [`paint::MEMORY`]. O(1).
+    pub fn hold(&mut self, bytes: u64) -> Result<(), Error> {
+        self.image_bytes = self.image_bytes.saturating_add(bytes);
+        if self.image_bytes > paint::MEMORY {
+            Err(Error::Paint(paint::Error::Memory))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// A clear image to draw into, held from now on. O(1) for its zeroed
+    /// memory.
+    pub fn blank(&mut self, width: u32, height: u32) -> Result<Image, Error> {
+        let bytes = (u64::from(width) * u64::from(height)).saturating_mul(4);
+        self.hold(bytes)?;
+        let image = Image::new(width, height, vec![0; bytes as usize]);
+        image.ok_or(Error::Paint(paint::Error::Size))
+    }
+
+    /// Draws `ops` over `area` into `rows`, the bytes of its rows in an image
+    /// held. O(ops × covered pixels).
+    pub fn draw_ahead<'p>(
+        &mut self,
+        ops: &[Op],
+        area: Raster,
+        rows: impl Iterator<Item = &'p mut [u8]>,
+    ) -> Result<(), Error> {
+        let (size, work) = (self.size, &mut self.work);
+        Ok(paint::execute_image(ops, area, size, work, rows)?)
     }
 
     pub fn emit(&mut self, op: Op) -> Result<(), Error> {
@@ -1237,9 +1273,9 @@ impl<'a> Compiler<'a> {
                 self.filtered_image(&effects.filters, scaled, *scale, m, content)?
             }
             None => {
-                let area = self.open_filters(&effects.filters)?;
+                let outer = self.open_filters(&effects.filters)?;
                 let extent = content(self, state)?;
-                self.close_filters(&effects.filters, area, extent)?
+                self.close_filters(&effects.filters, outer, extent)?
             }
         };
         self.apply_effects(*effects, extent)
@@ -1343,9 +1379,14 @@ impl<'a> Compiler<'a> {
         })))
     }
 
-    /// Opens a group for each of `filters`, the last outermost, and gives
-    /// the pixels the content around them draws into. O(f) for f filters.
-    fn open_filters(&mut self, filters: &[Arc<paint::Filter>]) -> Result<Option<[f64; 4]>, Error> {
+    /// Opens a group for each of `filters`, the last outermost, whose
+    /// content draws the first one's region whatever [`Self::area`] is, and
+    /// gives the area around them and whether it cut the ops so far. O(f)
+    /// for f filters.
+    fn open_filters(
+        &mut self,
+        filters: &[Arc<paint::Filter>],
+    ) -> Result<(Option<[f64; 4]>, bool), Error> {
         for filter in filters.iter().rev() {
             self.emit(Op::Push(Group {
                 opacity: 1.0,
@@ -1354,23 +1395,25 @@ impl<'a> Compiler<'a> {
                 filter: Some(filter.clone()),
             }))?;
         }
-        let area = self.area;
+        let outer = (self.area, self.cut);
         if let Some(filter) = filters.first() {
             self.area = Some(filter.region.map(f64::from));
         }
-        Ok(area)
+        Ok(outer)
     }
 
-    /// Closes the groups [`Self::open_filters`] opened, giving `area`,
+    /// Closes the groups [`Self::open_filters`] opened, giving `outer`,
     /// around content painting `extent`, which then paints the last
     /// filter's region. O(f) for f filters.
     fn close_filters(
         &mut self,
         filters: &[Arc<paint::Filter>],
-        area: Option<[f64; 4]>,
+        outer: (Option<[f64; 4]>, bool),
         mut extent: Extent,
     ) -> Result<Extent, Error> {
-        self.area = area;
+        if !filters.is_empty() {
+            (self.area, self.cut) = outer;
+        }
         for filter in filters {
             self.emit(Op::Pop)?;
             let [x0, y0, x1, y1] = filter.region;
@@ -1466,9 +1509,9 @@ impl<'a> Compiler<'a> {
             return Ok(None);
         }
         let (ops, _) = self.separately(|c| {
-            let area = c.open_filters(filters)?;
+            let outer = c.open_filters(filters)?;
             let extent = content(c, filter_state)?;
-            c.close_filters(filters, area, extent)
+            c.close_filters(filters, outer, extent)
         })?;
         self.draw_filtered(&ops, [x0, y0, x1, y1], scale, m)
     }
@@ -1490,11 +1533,8 @@ impl<'a> Compiler<'a> {
             width: (i64::from(x1) - i64::from(x0)) as u32,
             height: (i64::from(y1) - i64::from(y0)) as u32,
         };
-        let image = paint::execute_image(ops, area, paint::Space::Srgb, self.size, &mut self.work)?;
-        self.image_bytes += u64::from(image.width()) * u64::from(image.height()) * 4;
-        if self.image_bytes > paint::MEMORY {
-            return Err(Error::Paint(paint::Error::Memory));
-        }
+        let mut image = self.blank(area.width, area.height)?;
+        self.draw_ahead(ops, area, image.rows_mut([0, 0]))?;
         // The rest of the transform: the device transform with its
         // columns' lengths divided out.
         let rest = [m[0] / sx, m[1] / sx, m[2] / sy, m[3] / sy, m[4], m[5]];

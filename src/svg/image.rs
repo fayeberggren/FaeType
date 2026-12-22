@@ -140,10 +140,7 @@ impl Compiler<'_> {
         let image = match href.and_then(data_uri) {
             Some((jpeg, data)) => match header(jpeg, &data) {
                 Some(size) => {
-                    self.image_bytes += size.bytes() as u64;
-                    if self.image_bytes > paint::MEMORY {
-                        return Err(Error::Paint(paint::Error::Memory));
-                    }
+                    self.hold(size.bytes() as u64)?;
                     let work = image::decode_work(&data, jpeg, size);
                     self.decoding = self.decoding.saturating_add(work);
                     decode(jpeg, &data, size).map(Arc::new)

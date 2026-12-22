@@ -1415,13 +1415,20 @@ fn the_picture_limit_scales_with_its_size() {
     );
 }
 
+/// The pixels that [`execute_image`] draws.
+fn image(ops: &[Op], area: Raster, size: f32, spent: &mut u64) -> Result<Vec<u8>, Error> {
+    let pixels = vec![0; (area.width * area.height * 4) as usize];
+    let mut image = Image::new(area.width, area.height, pixels).unwrap();
+    let rows = image.rows_mut([0, 0]);
+    execute_image(ops, area, size, spent, rows).map(|()| image.pixels)
+}
+
 #[test]
 fn pictures_draw_into_straight_images_within_a_shared_budget() {
     let ops = [fill(Paint::Solid([1.0, 0.5, 0.0, 0.5]))];
     let mut work = 10;
-    let image = execute_image(&ops, area(2, 1), Space::Srgb, SIZE, &mut work).unwrap();
-    assert_eq!((image.width(), image.height()), (2, 1));
-    assert_eq!(image.pixels, [255, 128, 0, 128, 255, 128, 0, 128]);
+    let pixels = image(&ops, area(2, 1), SIZE, &mut work).unwrap();
+    assert_eq!(pixels, [255, 128, 0, 128, 255, 128, 0, 128]);
     // The 10 spent, the image's own 2 pixels, and the fill's 2.
     assert_eq!(work, 14);
     // Work already spent counts against the picture's limit.
