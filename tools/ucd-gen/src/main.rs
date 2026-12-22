@@ -1,12 +1,13 @@
 //! Regenerates the committed Unicode tables in `src/unicode/tables/` from
 //! the Unicode Character Database and ICU's dictionary sources, the
 //! shaper's syllables in `src/shaper/tables/` from the same database and
-//! Microsoft's font-tools, the language tag table in `src/shape/tables/`
-//! from HarfBuzz's `hb-ot-tag-table.hh`, and the Universal Shaping Engine's
-//! category overrides there from Microsoft's font-tools; the UCD, ICU's
-//! sources, HarfBuzz's, and Microsoft's `tools/fetch-data.sh ucd icu
-//! harfbuzz ms-font-tools` fetches into `target/data/` (`docs/testing.md`,
-//! Test data).
+//! Microsoft's font-tools, its language tags there from the registries of
+//! OpenType and IANA and from CLDR, the language tag table in
+//! `src/shape/tables/` from HarfBuzz's `hb-ot-tag-table.hh`, and the Universal
+//! Shaping Engine's category overrides there from Microsoft's font-tools; the
+//! UCD, ICU's sources, HarfBuzz's, Microsoft's, and the registries
+//! `tools/fetch-data.sh ucd icu harfbuzz ms-font-tools languages` fetches into
+//! `target/data/` (`docs/testing.md`, Test data).
 //!
 //! Usage: `cargo run -p ucd-gen [--check]`. With `--check` it writes
 //! nothing and fails when a committed table differs from what the data
@@ -15,6 +16,7 @@
 mod automaton;
 mod case;
 mod dictionary;
+mod languages;
 mod normalize;
 mod props;
 mod segment;
@@ -79,6 +81,10 @@ fn generate(root: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
         root.join("src/shape/tables/universal.rs"),
         universal::generate(&ucd, &additional)?.into_bytes(),
     ));
+    files.push((
+        root.join("src/shaper/tables/languages.rs"),
+        languages::generate(&root.join("target/data/languages"))?.into_bytes(),
+    ));
     // ICU's dictionary sources, by the script whose runs they break.
     let sources = root.join("target/data/icu/icu4c/source/data/brkitr/dictionaries");
     for (source, script) in [
@@ -115,7 +121,7 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("ucd-gen: {error}");
             eprintln!(
-                "ucd-gen: tools/fetch-data.sh ucd icu harfbuzz ms-font-tools fetches the pinned data"
+                "ucd-gen: tools/fetch-data.sh ucd icu harfbuzz ms-font-tools languages fetches the pinned data"
             );
             return ExitCode::FAILURE;
         }

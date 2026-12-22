@@ -56,6 +56,14 @@ ms-font-tools    file  ae9af46acaa14c0f6e991ab063cdf9501e09c04161b1e3857941de32a
 ms-font-tools    file  1f1d8748ebdf3e348bf7893ea0d5f3ac2544c6448a81457063c744e6faf431fa  https://raw.githubusercontent.com/microsoft/font-tools/9dcd14bcc9d9bb634b813fe06e1aaa2bc0209a7d/USE/IndicSyllabicCategory-Additional.txt
 ms-font-tools    file  58153c312c6a14851101d109ce5978c4aa81d09ac8ad97842ab10bb5b899747d  https://raw.githubusercontent.com/microsoft/font-tools/9dcd14bcc9d9bb634b813fe06e1aaa2bc0209a7d/USE/IndicPositionalCategory-Additional.txt
 
+# What gives a BCP 47 tag its OpenType language system tags, for tools/ucd-gen/:
+# CLDR 49's aliases of languages, IANA's language subtag registry of 30/11/2026,
+# and the tags of OpenType 1.9.1 of 05/12/2024. IANA and Microsoft serve the
+# present edition only, so theirs are copies of the Internet Archive.
+languages        file  b06614fc2c9aab3b9a9f7e8bf9328f4f7a95d89b2d2dbb300d0caff0f885c164  https://raw.githubusercontent.com/unicode-org/cldr/96e54b273d2da4ec6fbad350ba19ff23fa24a588/common/supplemental/supplementalMetadata.xml
+languages        file  8e63b8727190f7cf5749eab38213958292d08d81da84efadf252ad2186aad113  https://web.archive.org/web/20261218085546id_/https://www.iana.org/assignments/language-subtag-registry/language-subtag-registry
+languages        file  9e583287b2e690a9fbb6c82d432f3a699eb32e4bfdaae4a3a832d1fa9c6ad1ff  https://web.archive.org/web/20261203064108id_/https://learn.microsoft.com/en-us/typography/opentype/spec/languagetags?accept=text/markdown  languagetags.md
+
 # HarfBuzz at the commit docs/design.md's limits cite: its API test fonts, small
 # TrueType, CFF, CFF2, and variable faces for tests/outlines.rs and
 # tests/font_fuzz.rs; its shaping test data for tests/shaping.rs, with the

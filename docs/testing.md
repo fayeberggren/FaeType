@@ -146,7 +146,7 @@ full reset leaves freed video memory uncleared until a reboot.
 | `tests/simd.rs` | Every SIMD kernel that the CPU runs against the scalar reference ([below](#simd-kernels)) | `harfbuzz`, `katex`, `color-fonts`, `noto-emoji`, `tests/fonts/` |
 | `tests/dispatch.rs` | That the paint pipeline's loops over pixels run AVX2 where the CPU has it, in release builds for a lower CPU level, by the instructions they retire | None |
 | `tests/budgets/` | Each row of design.md's [Budgets](design.md#budgets): its P99 of retired user-space instructions against its ceiling and its measured value in `tests/data/budgets.txt`, in release builds | `harfbuzz`, `katex`, `stix-two`, `lm-math`, `noto-emoji`, `color-fonts` |
-| `tools/ucd-gen/tests/regenerate.rs` | Regenerating the tables gives the committed files byte for byte | `ucd`, `icu`, `harfbuzz`, `ms-font-tools` |
+| `tools/ucd-gen/tests/regenerate.rs` | Regenerating the tables gives the committed files byte for byte | `ucd`, `icu`, `harfbuzz`, `ms-font-tools`, `languages` |
 | `ucd-gen` unit tests | The generator's parsers, trie, boundary rules, and syllables | None |
 
 ### Unit tests
@@ -322,8 +322,9 @@ Doc tests are not built this way.
 ## Test data
 
 The repository commits the test fonts, the reference pixels of
-`tests/data/pngsuite-rgba.gz`, the tables generated from fetched data, and
-the measured budgets of `tests/data/budgets.txt`, never a fetched corpus.
+`tests/data/pngsuite-rgba.gz`, the tables generated from fetched data, the
+expected language tags of `tests/data/languages.txt`, and the measured budgets
+of `tests/data/budgets.txt`, never a fetched corpus.
 Third-party material that FæType contains is listed with its licence in
 `THIRD-PARTY.txt`.
 
@@ -332,6 +333,7 @@ Third-party material that FæType contains is listed with its licence in
 | `tests/fonts/ComicMono.ttf`, `ComicMono-Bold.ttf` | Comic Mono, opened by unit tests and seeding font fuzzing | MIT (`tests/fonts/ComicMono-LICENSE.txt`) |
 | `tests/fonts/ComicNeue-Regular.ttf`, `ComicNeue-Bold.ttf` | Comic Neue, the same | OFL 1.1 (`tests/fonts/ComicNeue-OFL.txt`) |
 | `tests/data/pngsuite-rgba.gz` | libpng 1.6.59's decoding of every PngSuite image it accepts, the PNG references of `tests/images.rs` | PngSuite's free-use notice |
+| `tests/data/languages.txt` | The OpenType language system tags of each language code, worked out from the sources of `languages` apart from `tools/ucd-gen/`, for `src/shaper/tags.rs`'s unit test | As those sources (`THIRD-PARTY.txt`) |
 
 ### Fetched inputs
 
@@ -359,6 +361,7 @@ To add test data, add a pinned line to `tools/fetch-data.lock` and rerun
 | `resvg` | linebender/resvg 0.50.0: `crates/resvg/tests/tests/`, `resources/` | MIT or Apache-2.0 | `tests/svg.rs`, `tests/svg_fuzz.rs` |
 | `lucide` | lucide-icons/lucide 1.94.0: `icons/*.svg` | ISC, and MIT for the parts from Feather (`LICENSE`) | `tests/svg.rs` |
 | `ms-font-tools` | microsoft/font-tools at `27a31fa6e5ba`: `USE/IndicShapingInvalidCluster.txt`; at `9dcd14bcc9d9`: `USE/IndicSyllabicCategory-Additional.txt`, `USE/IndicPositionalCategory-Additional.txt` | MIT | `src/shape/vowel.rs`'s unit test; `tools/ucd-gen/` |
+| `languages` | What the language tags come from: CLDR 49, unicode-org/cldr at `96e54b273d2d`: `common/supplemental/supplementalMetadata.xml`; IANA's language subtag registry of 30/11/2026 and OpenType 1.9.1's language system tags of 05/12/2024, both as the Internet Archive keeps them | Unicode License v3; CC0 1.0; Microsoft Learn's terms of use | `tools/ucd-gen/` |
 | `fonttools` | fontTools 4.68.0, fonttools/fonttools `Lib/` | MIT | `tools/bitmap-reference.py`, `tools/math-reference.py` |
 | `stix-two` | STIX Two Math 2.13 b171, stipub/stixfonts at `744a22a4dd62`: `fonts/static_otf/STIXTwoMath-Regular.otf`, `OFL.txt` | OFL 1.1 | `tests/math.rs`, `tests/budgets/` |
 | `lm-math` | Latin Modern Math 1.959, GUST's `latinmodern-math-1959.zip`, unpacked | GUST Font License, an instance of LPPL 1.3c (`doc/GUST-FONT-LICENSE.txt`) | `tests/math.rs`, `tests/budgets/` |

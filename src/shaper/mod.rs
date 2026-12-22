@@ -7,9 +7,12 @@
 mod ledger;
 mod row;
 mod syllable;
+mod tags;
 mod work;
 
 use std::ops::Range;
+
+pub use self::tags::{native_direction, own_shaper, script_tags};
 
 use self::row::Row;
 use self::work::Work;
