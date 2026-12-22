@@ -372,11 +372,12 @@ enum Phase {
 
 /// Reorders the syllable `start..end`, as Microsoft's specification and
 /// HarfBuzz do: a kinzi goes after the base, the first consonant after
-/// it, or the glyph after it when there is none; the medial RA before
-/// the base; the pre-base vowels, each with its variation selectors, to
-/// the start, the last typed first, as HarfBuzz orders them; an anusvara
-/// after below-base vowels before them; and everything after those
-/// after the rest. A variation selector stays with the glyph before it.
+/// it that is no ligature, or the glyph after it when there is none; the
+/// medial RA before the base; the pre-base vowels, each with its
+/// variation selectors, to the start, the last typed first, as HarfBuzz
+/// orders them; an anusvara after below-base vowels before them; and
+/// everything after those after the rest. A variation selector stays with
+/// the glyph before it.
 /// The moves are a stable sort by these positions that merges the
 /// clusters each move crosses. O(syllable²).
 fn reorder_syllable(buffer: &mut Buffer, start: usize, end: usize) {
@@ -389,7 +390,7 @@ fn reorder_syllable(buffer: &mut Buffer, start: usize, end: usize) {
     .kinzi();
     let limit = if kinzi { start + 3 } else { start };
     let base = (limit..end)
-        .find(|&i| is_consonant(info[i].shaper))
+        .find(|&i| !info[i].ligated() && is_consonant(info[i].shaper))
         .unwrap_or(limit);
     let mut phase = Phase::Main;
     for i in start..end {
@@ -447,7 +448,7 @@ fn reorder_syllable(buffer: &mut Buffer, start: usize, end: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shape::buffer::Direction;
+    use crate::shape::buffer::{Direction, gprops};
 
     fn buffer(codepoints: &[u32]) -> Buffer {
         let mut buffer = Buffer::new(codepoints.len(), Direction::LeftToRight);
@@ -533,6 +534,18 @@ mod tests {
         let clusters: Vec<u32> = b.info.iter().map(|i| i.cluster).collect();
         assert_eq!(clusters[..11], [0; 11]);
         assert_eq!(clusters[11..], [11, 12, 12, 14, 15]);
+    }
+
+    #[test]
+    fn a_ligature_is_no_base() {
+        // U+1000 and a variation selector as one glyph, then U+1039,
+        // U+1075, and the medial RA: U+1075 is the base.
+        let input = [0x1000, 0x1039, 0x1075, 0x103C];
+        let mut b = buffer(&input);
+        b.info[0].glyph_props |= gprops::LIGATED;
+        reorder_syllable(&mut b, 0, input.len());
+        let order: Vec<u32> = b.info.iter().map(|i| i.codepoint).collect();
+        assert_eq!(order, [0x1000, 0x1039, 0x103C, 0x1075]);
     }
 
     #[test]
