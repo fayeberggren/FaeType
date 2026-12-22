@@ -2960,14 +2960,16 @@ work is done, whether the image then decodes or not:
 | Once its header passes, each pixel, a JPEG's padded pixels | 2 |
 | Each byte of a PNG's filtered rows, the pixels as PNG prepares them for compression | 2 |
 | Each deflate block of a PNG with Huffman codes, whose tables take up to 45.000 instructions to build however little it holds | 1.024 |
+| Setting up a PNG's conversion by `gAMA` or `cHRM`, whose tables take 68.000 instructions, and 25.000 more for a palette | 1.024 |
 | Each block that each of a JPEG's scans codes, counted from its markers | 24 |
 
 A unit retires at most about 72 instructions in the inputs measured:
 
 | Input measured | Instructions a unit |
 |---|---|
-| A PNG of one-bit literals whose `cHRM` primaries convert through a matrix | 76 |
-| A sequential JPEG of 4 components, each coded 12 times | 47 to 60 |
+| A PNG of one-bit literals whose `cHRM` primaries convert through a matrix | 72 |
+| A PNG of one pixel whose palette a `cHRM` matrix converts | 67 |
+| A sequential JPEG of 4 components, each coded 12 times | 37 to 60 |
 | PNG deflate blocks that hold only their tables | 41 |
 
 The units of an SVG glyph's or colour bitmap's images fill its face's decode

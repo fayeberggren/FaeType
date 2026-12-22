@@ -103,7 +103,7 @@ fn empty_blocks(blocks: usize) -> Vec<u8> {
 }
 
 #[test]
-fn charges_rows_pixels_and_huffman_coded_blocks() {
+fn charges_rows_pixels_huffman_coded_blocks_and_conversions() {
     let spent = |file: &[u8], limit| {
         let mut work = Work::new(limit);
         let result = decode(file, Form::Straight, &mut work, &mut [0; 256]);
@@ -130,6 +130,15 @@ fn charges_rows_pixels_and_huffman_coded_blocks() {
         spent(&empty, own + 200 * DEFLATE_BLOCK_WORK - 1),
         (Err(Error::LimitExceeded), own + 199 * DEFLATE_BLOCK_WORK)
     );
+    // A colour conversion's tables count, and an sRGB image has none.
+    let gamma: (&[u8; 4], &[u8]) = (b"gAMA", &[0, 0, 0, 1]);
+    let own = 2 * 2 + 2;
+    let linear = png(1, 1, 8, 0, 0, &[gamma], &rows[..2]);
+    assert_eq!(spent(&linear, MAX_WORK), (Ok(()), own + CONVERSION_WORK));
+    let refused = (Err(Error::LimitExceeded), own);
+    assert_eq!(spent(&linear, own + CONVERSION_WORK - 1), refused);
+    let srgb = png(1, 1, 8, 0, 0, &[gamma, (b"sRGB", &[0])], &rows[..2]);
+    assert_eq!(spent(&srgb, MAX_WORK), (Ok(()), own));
 }
 
 #[test]

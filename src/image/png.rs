@@ -191,15 +191,18 @@ struct Metadata<'a> {
     cicp_srgb: bool,
 }
 
-/// The [`Work`] of each filtered byte and of each pixel.
+/// The [`Work`] of each filtered byte, of each pixel, and of setting up
+/// the conversion the color chunks ask for.
 const FILTERED_WORK: u64 = 2;
 const PIXEL_WORK: u64 = 2;
+const CONVERSION_WORK: u64 = 1 << 10;
 
 /// Decodes the image into `output`, at least [`Size::bytes`] long, as
 /// `form` says, and returns its size, charging `work` for what it takes
 /// beyond [`read_work`](super::read_work): its filtered bytes and pixels
-/// before it inflates them, and the deflate blocks it then reads, no more
-/// than `work` has left for. O(compressed bytes + pixels).
+/// before it inflates them, the deflate blocks it then reads, no more
+/// than `work` has left for, and its color conversion's tables. O(compressed
+/// bytes + pixels).
 pub fn decode(data: &[u8], form: Form, work: &mut Work, output: &mut [u8]) -> Result<Size, Error> {
     let header = header(data)?;
     let size = Size {
@@ -291,7 +294,7 @@ pub fn decode(data: &[u8], form: Form, work: &mut Work, output: &mut [u8]) -> Re
     work.charge(FILTERED_WORK * header.filtered_bytes() as u64 + PIXEL_WORK * pixels)?;
     let mut filtered = vec![0; header.filtered_bytes()];
     inflate(&image_data, work, &mut filtered)?;
-    let conversion = color_conversion(&metadata);
+    let conversion = color_conversion(&metadata, work)?;
     let palette = palette(&header, &metadata, conversion.as_ref());
     let transparency = transparency(&header, &metadata);
     let mut row = vec![0; header.width * 4];
@@ -367,18 +370,20 @@ fn inflate(chunks: &[&[u8]], work: &mut Work, filtered: &mut [u8]) -> Result<(),
     }
 }
 
-/// The conversion to sRGB the color chunks ask for, `None` for sRGB.
-fn color_conversion(metadata: &Metadata) -> Option<Conversion> {
+/// The conversion to sRGB the color chunks ask for, charging `work` for
+/// its tables, or `None` for sRGB. O(1).
+fn color_conversion(metadata: &Metadata, work: &mut Work) -> Result<Option<Conversion>, Error> {
     if metadata.cicp_srgb || metadata.srgb {
-        return None;
+        return Ok(None);
     }
     let matrix = metadata.chromaticities.and_then(|c| {
         chromaticity_matrix((c[0], c[1]), [(c[2], c[3]), (c[4], c[5]), (c[6], c[7])])
     });
     if metadata.gamma.is_none() && matrix.is_none() {
-        return None;
+        return Ok(None);
     }
-    Some(Conversion::new(metadata.gamma, matrix))
+    work.charge(CONVERSION_WORK)?;
+    Ok(Some(Conversion::new(metadata.gamma, matrix)))
 }
 
 /// The palette as converted RGBA8, its alpha from `tRNS`, for palette
