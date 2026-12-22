@@ -458,12 +458,13 @@ fn codes_in(
         }
         12 | 13 => {
             let groups = u32_at(data, offset + 12)? as usize;
+            let groups = slice(data, offset + 16, 12 * groups)?;
             let mut next = 0u64;
-            for index in 0..groups {
-                let at = offset + 16 + 12 * index;
-                let start = u64::from(u32_at(data, at)?);
-                let end = u64::from(u32_at(data, at + 4)?).min(0x10_ffff);
-                let first = u64::from(u32_at(data, at + 8)?);
+            for group in groups.as_chunks::<12>().0 {
+                let words = group.as_chunks::<4>().0;
+                let [start, end, first] =
+                    [0, 1, 2].map(|at| u64::from(u32::from_be_bytes(words[at])));
+                let end = end.min(0x10_ffff);
                 let low = start.max(next);
                 next = next.max(end + 1);
                 let count = u64::from(glyph_count);
