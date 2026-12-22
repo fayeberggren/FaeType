@@ -48,7 +48,7 @@ math-lookup x86-64-v3 186
 math-stretch x86-64-v3 1255
 discovery-cold x86-64-v3 108126
 discovery-warm x86-64-v3 1852659
-label-generic x86-64-v3 49834
+label-generic x86-64-v3 39460
 
 shape-latin x86-64-v2 1226
 shape-devanagari x86-64-v2 5224
@@ -72,7 +72,7 @@ math-lookup x86-64-v2 196
 math-stretch x86-64-v2 1393
 discovery-cold x86-64-v2 110435
 discovery-warm x86-64-v2 1942933
-label-generic x86-64-v2 50160
+label-generic x86-64-v2 39774
 
 shape-latin armv8.2-a 1135
 shape-devanagari armv8.2-a 4911
