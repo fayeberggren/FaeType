@@ -388,7 +388,9 @@ Region scalars, the share of each delta that applies at the coordinates, are
 computed once per instance and cached. `gvar` deltas move points in O(points ×
 tuples), a tuple being one region's set of deltas. Points that a tuple does
 not list are moved by IUP (interpolation of untouched points): each takes its
-movement from its nearest listed neighbours along the contour.
+movement from its nearest listed neighbours along the contour. A tuple whose
+header runs past the glyph's data ends the glyph's tuples, and one that names a
+shared region that is not there moves nothing, as in HarfBuzz.
 
 **Glyph metrics.** These come from the tables at the instance, rounded to whole
 units:
@@ -415,7 +417,6 @@ cut short, but others in these malformed glyphs:
 
 | Malformed | FæType | HarfBuzz |
 |---|---|---|
-| More tuples claimed than the variations hold | Refuses the read | Takes those that are there |
 | `loca` ends the glyph before its start | Takes it as empty: `hmtx`'s advance, and the origin from `vmtx` | Gives 0 for both |
 | A run of point numbers that passes their count | Takes those within the count | Refuses the read for a tuple's own numbers, and ignores the glyph's variations for the shared ones |
 | Deltas that run past the glyph's points | Takes those within them | Refuses the read |

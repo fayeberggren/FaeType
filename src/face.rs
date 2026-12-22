@@ -2375,6 +2375,48 @@ mod tests {
         assert_eq!(advances(&default), [600.0; 10]);
     }
 
+    /// The advance at 900 of glyph 1, a square of 600 units whose data in
+    /// `gvar` is `deltas`, and whether it has extents.
+    fn advances_and_draws(deltas: Vec<u8>) -> (f32, bool) {
+        let mut hmtx = Bytes::default();
+        hmtx.u16(600).i16(0).u16(600).i16(0);
+        let tables = vec![
+            (b"fvar", wght_fvar()),
+            (b"gvar", gvar(&[vec![], deltas])),
+            (b"hmtx", hmtx.0),
+        ];
+        let face = Face::parse(Cow::Owned(font_with(&[vec![], square()], tables)), 0).unwrap();
+        let instance = FaceInstance::new(Arc::new(face), &[(Tag::new(b"wght"), 900.0)]);
+        let mut scratch = Scratch::default();
+        let extents = instance.extents(1, &mut scratch).is_some();
+        (instance.advance(1, &mut scratch), extents)
+    }
+
+    #[test]
+    fn variations_keep_the_tuples_before_one_that_is_not_there() {
+        // The first tuple moves the right phantom point by 40.
+        let first = moving([0, 0, 0, 0, 0, 40, 0, 0], false);
+        let claiming = |count: u16| [&count.to_be_bytes(), &first[2..]].concat();
+        // A second header, its data `size` bytes past the first's, of
+        // which there are none, its peak at `peak` on the axis or the
+        // shared tuple 5 of none.
+        let with = |size: u16, flags: u16, peak: i16| {
+            let mut data = Bytes::default();
+            data.u16(2).u16(16).bytes(&first[4..10]);
+            data.u16(size).u16(flags).i16(peak).bytes(&first[10..]);
+            data.0
+        };
+        // As HarfBuzz 15.2.0 gives them. Past the first header lie its
+        // deltas, which name a shared tuple where there is none, and then
+        // nothing.
+        assert_eq!(advances_and_draws(claiming(2)), (640.0, true));
+        assert_eq!(advances_and_draws(claiming(4095)), (640.0, true));
+        assert_eq!(advances_and_draws(with(18, 5, 0)), (640.0, true));
+        // A tuple that does not apply is not read, and one that does fails.
+        assert_eq!(advances_and_draws(with(18, 0x8000, -0x4000)), (640.0, true));
+        assert_eq!(advances_and_draws(with(18, 0x8000, 0x4000)), (500.0, false));
+    }
+
     #[test]
     fn metrics_composites_need_their_own_variations() {
         // Glyphs 2 to 4 take glyph 1's metrics, 40 units wider at 900.

@@ -309,46 +309,22 @@ impl<'a> Tuples<'a> {
     }
 
     /// The next tuple and its scalar at normalized `coords`, passing over
-    /// tuples whose scalar is 0; `None` after the last. O(a) for a axes per
+    /// tuples whose scalar is 0; `None` after the last, or, as in HarfBuzz,
+    /// where the headers run past the glyph's data. O(a) for a axes per
     /// tuple header read, and O(r) for the r point runs of the tuple
     /// returned.
     pub fn next(&mut self, coords: &[i32]) -> Result<Option<Tuple<'a>>> {
         while self.remaining > 0 {
             self.remaining -= 1;
-            let size = usize::from(self.headers.u16()?);
-            let index = self.headers.u16()?;
-            let peak = if index & EMBEDDED_PEAK_TUPLE != 0 {
-                self.headers.bytes(2 * self.axes)?
-            } else {
-                let shared = usize::from(index & TUPLE_INDEX_MASK);
-                slice(self.peaks, 2 * self.axes * shared, 2 * self.axes)?
-            };
-            let intermediate = if index & INTERMEDIATE_REGION != 0 {
-                Some((
-                    self.headers.bytes(2 * self.axes)?,
-                    self.headers.bytes(2 * self.axes)?,
-                ))
-            } else {
-                None
+            let Ok((size, index, scalar)) = self.header(coords) else {
+                break;
             };
             let at = self.next;
-            let tuple = slice(self.data, at, size)?;
             self.next = at + size;
-            let mut scalar = 1.0;
-            for axis in 0..self.axes {
-                let peak = coordinate(peak, axis);
-                let (start, end) = match intermediate {
-                    Some((start, end)) => (coordinate(start, axis), coordinate(end, axis)),
-                    None => (peak.min(0), peak.max(0)),
-                };
-                scalar *= axis_scalar(start, peak, end, coords.get(axis).copied().unwrap_or(0));
-                if scalar == 0.0 {
-                    break;
-                }
-            }
             if scalar == 0.0 {
                 continue;
             }
+            let tuple = slice(self.data, at, size)?;
             let private = index & PRIVATE_POINT_NUMBERS != 0;
             let (points, deltas_at) = if private {
                 Points::read(tuple, 0)?
@@ -363,6 +339,42 @@ impl<'a> Tuples<'a> {
             }));
         }
         Ok(None)
+    }
+
+    /// Reads the next tuple's header: its data's size, its index with its
+    /// flags, and its scalar at `coords`, 0 where the index names a shared
+    /// tuple that is not there. O(a) for a axes.
+    fn header(&mut self, coords: &[i32]) -> Result<(usize, u16, f32)> {
+        let width = 2 * self.axes;
+        let size = usize::from(self.headers.u16()?);
+        let index = self.headers.u16()?;
+        let peak = if index & EMBEDDED_PEAK_TUPLE != 0 {
+            Some(self.headers.bytes(width)?)
+        } else {
+            let shared = usize::from(index & TUPLE_INDEX_MASK);
+            slice(self.peaks, width * shared, width).ok()
+        };
+        let intermediate = if index & INTERMEDIATE_REGION != 0 {
+            Some((self.headers.bytes(width)?, self.headers.bytes(width)?))
+        } else {
+            None
+        };
+        let Some(peak) = peak else {
+            return Ok((size, index, 0.0));
+        };
+        let mut scalar = 1.0;
+        for axis in 0..self.axes {
+            let peak = coordinate(peak, axis);
+            let (start, end) = match intermediate {
+                Some((start, end)) => (coordinate(start, axis), coordinate(end, axis)),
+                None => (peak.min(0), peak.max(0)),
+            };
+            scalar *= axis_scalar(start, peak, end, coords.get(axis).copied().unwrap_or(0));
+            if scalar == 0.0 {
+                break;
+            }
+        }
+        Ok((size, index, scalar))
     }
 }
 
