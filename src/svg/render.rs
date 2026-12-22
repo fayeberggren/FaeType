@@ -32,6 +32,7 @@
 
 use std::collections::HashMap;
 use std::mem::size_of;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use super::element::{Kind, Region, Sides, Viewport};
@@ -199,6 +200,8 @@ pub(super) struct Compiler<'a> {
     /// its pattern tiles and filtered images take too
     /// ([`paint::max_fill_work`], [`paint::max_work`]).
     pub size: f32,
+    /// The computed styles found so far ([`Self::tree_style`]).
+    styles: HashMap<usize, Rc<Style>>,
     /// Object bounding boxes found so far.
     bboxes: HashMap<BoxKey, Option<[f64; 4]>>,
     /// The fills of the strokes compiled so far, when kept.
@@ -256,13 +259,11 @@ pub(super) fn compile(
         area,
         cut: false,
         size,
+        styles: HashMap::new(),
         bboxes: HashMap::new(),
         strokes: strokes.then(Vec::new),
         sweep: Sweep::default(),
     };
-    let initial = Style::initial(context);
-    let node = &tree.nodes[0];
-    let style = initial.child(&node.style, context);
     if !transform.iter().all(|v| v.is_finite()) {
         let empty = Compiled {
             ops: Vec::new(),
@@ -271,30 +272,11 @@ pub(super) fn compile(
         };
         return (Ok(empty), Spent::default());
     }
-    let extent = match root {
-        Root::Document(_) => {
-            let size = document.size();
-            compiler.root(&style, transform, size, |c, style, state| {
-                c.composite(0, style, state, None, |c, state| {
-                    c.children(0, style, state)
-                })
-            })
-        }
-        // The root as the glyph's element draws as itself, unclipped.
-        Root::Element(0, em) => compiler.root(&style, transform, [em, em], |c, style, state| {
-            c.composite(0, style, state, None, |c, state| {
-                c.children(0, style, state)
-            })
-        }),
-        // Any other draws as a `use` of it would: an `svg` or `symbol` as a
-        // viewport of its own size. No `use` draws it, so it enters no
-        // reference, and a `use` that is the element enters itself.
-        Root::Element(target, em) => {
-            compiler.root(&style, transform, [em, em], |c, style, state| {
-                c.element(target, style, state, Some([None, None]))
-            })
-        }
+    let (target, size) = match root {
+        Root::Document(_) => (0, document.size()),
+        Root::Element(target, em) => (target, [em, em]),
     };
+    let extent = compiler.root(target, transform, size);
     let compiled = extent.map(|extent| Compiled {
         ops: compiler.ops,
         extent,
@@ -646,31 +628,36 @@ impl<'a> Compiler<'a> {
     }
 
     /// The computed style of `node` from its document ancestors, as
-    /// referenced resources take it. O(d × p) for d ancestors and p
-    /// properties.
-    pub fn tree_style(&self, node: usize) -> Style {
-        let mut chain = vec![node];
-        let mut at = node;
-        while let Some(parent) = self.tree.nodes[at].parent {
-            chain.push(parent);
-            at = parent;
+    /// referenced resources take it. O(1) expected once found, and O(p) for
+    /// the p properties of `node` and of each ancestor whose own is not.
+    pub fn tree_style(&mut self, node: usize) -> Rc<Style> {
+        let mut unknown = Vec::new();
+        let mut next = Some(node);
+        let mut known = None;
+        while let Some(node) = next {
+            known = self.styles.get(&node).cloned();
+            if known.is_some() {
+                break;
+            }
+            unknown.push(node);
+            next = self.tree.nodes[node].parent;
         }
-        let mut style = Style::initial(self.context);
-        for &n in chain.iter().rev() {
-            style = style.child(&self.tree.nodes[n].style, self.context);
+        let mut style = known.unwrap_or_else(|| Rc::new(Style::initial(self.context)));
+        while let Some(node) = unknown.pop() {
+            style = Rc::new(style.child(&self.tree.nodes[node].style, self.context));
+            self.styles.insert(node, Rc::clone(&style));
         }
         style
     }
 
-    /// Draws the root `svg`: its viewport `size`, its `viewBox`, and its
-    /// `transform`, then `body` in it. O(as for `body`).
-    fn root(
-        &mut self,
-        style: &Style,
-        transform: &Affine,
-        size: [f64; 2],
-        body: impl FnOnce(&mut Self, &Style, &State) -> Result<Extent, Error>,
-    ) -> Result<Extent, Error> {
+    /// Draws `target` in the space of the root `svg`: its viewport `size`,
+    /// its `viewBox`, and its `transform`. The root draws as itself,
+    /// unclipped, and any other element as a `use` of it would, an `svg` or
+    /// `symbol` as a viewport of its own size. No `use` draws it, so it
+    /// enters no reference, and a `use` that is the element enters itself.
+    /// O(as for [`Self::element`]).
+    fn root(&mut self, target: usize, transform: &Affine, size: [f64; 2]) -> Result<Extent, Error> {
+        let style = self.tree_style(0);
         let node = &self.tree.nodes[0];
         let Kind::Svg(root) = &node.kind else {
             return Ok(None);
@@ -689,15 +676,19 @@ impl<'a> Compiler<'a> {
             &multiply(&[1.0, 0.0, 0.0, 1.0, cx, cy], &node.transform),
             &[1.0, 0.0, 0.0, 1.0, -cx, -cy],
         );
-        let m = multiply(&multiply(transform, &own), &fit);
         if !style.display {
             return Ok(None);
         }
         let state = State {
-            transform: m,
+            transform: multiply(&multiply(transform, &own), &fit),
             viewport: inner,
         };
-        body(self, style, &state)
+        match target {
+            0 => self.composite(0, &style, &state, None, |c, state| {
+                c.children(0, &style, state)
+            }),
+            _ => self.element(target, &style, &state, Some([None, None])),
+        }
     }
 
     /// Draws the children of `node` in order. O(as for each child).
