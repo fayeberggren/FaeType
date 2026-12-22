@@ -806,8 +806,12 @@ pub fn build(
         };
         builder.add_tag(feature.tag, flags, feature.value);
     }
-    if shaper == Shaper::Hangul {
-        builder.add(b"calt", 0, 1);
+    match shaper {
+        Shaper::Hangul => builder.add(b"calt", 0, 1),
+        // Microsoft's Khmer specification joins vowels to subscripts by
+        // `clig`, so it applies whatever the caller asks.
+        Shaper::Khmer => builder.enable(b"clig", 0, 1),
+        _ => {}
     }
 
     // Sort by tag and merge duplicates.

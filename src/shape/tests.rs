@@ -2089,6 +2089,35 @@ fn khmer_syllables_bound_their_own_features() {
 }
 
 #[test]
+fn khmer_takes_clig_whatever_a_caller_asks() {
+    // KA KA ligates in `clig`, which Khmer spelling needs, or in `liga`,
+    // which is the caller's to choose.
+    let face = |tag: &[u8; 4]| {
+        let ligature = lookup(4, vec![ligatures(59, &[(64, &[59])])]);
+        let gsub = layout_table_for(b"khmr", &[(tag, &[0])], &[], &[ligature]);
+        face(&[(b"GSUB", gsub)])
+    };
+    let khmer = |face: &FaceInstance, feature: Feature| {
+        glyphs(&run_in(
+            face,
+            "\u{1780}\u{1780}",
+            Script::Khmer,
+            "",
+            &[feature],
+        ))
+    };
+    let (clig, liga) = (face(b"clig"), face(b"liga"));
+    assert_eq!(khmer(&clig, Feature::new(b"clig", 0)), [64]);
+    let range = Feature {
+        end: 3,
+        ..Feature::new(b"clig", 0)
+    };
+    assert_eq!(khmer(&clig, range), [64]);
+    assert_eq!(khmer(&liga, Feature::new(b"clig", 0)), [59, 59]);
+    assert_eq!(khmer(&liga, Feature::new(b"liga", 1)), [64]);
+}
+
+#[test]
 fn myanmar_moves_vowel_e_before_its_consonant() {
     let shaped = run_in(&face(&[]), "\u{1000}\u{1031}", Script::Myanmar, "", &[]);
     assert_eq!(glyphs(&shaped), [66, 65]);

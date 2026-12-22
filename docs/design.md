@@ -637,7 +637,8 @@ script falls back to:
 - `pref`, `blwf`, `abvf`, `pstf`, and `cfar` apply to the glyphs that the
   reordering gives them, in one stage with `locl` and `ccmp`, within
   syllables. `pres`, `abvs`, `blws`, and `psts` follow.
-- `liga` applies only when asked for. Marks keep their advances.
+- `liga` applies only when asked for, and `clig`, which spelling needs, even
+  when turned off. Marks keep their advances.
 
 **Myanmar.**
 
