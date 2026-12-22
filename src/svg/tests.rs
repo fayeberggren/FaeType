@@ -547,6 +547,33 @@ fn boxes_what_a_use_draws_at_the_size_the_use_gives_it() {
 }
 
 #[test]
+fn boxes_a_switch_as_the_child_it_draws() {
+    // The first child draws, 10 units wide; the box of both is 20.
+    let defs = r##"<clipPath id="c" clipPathUnits="objectBoundingBox">
+             <rect width=".5" height="1"/></clipPath>
+           <mask id="m" width=".5" height="1" x="0" y="0">
+             <rect width="20" height="20" fill="#fff"/></mask>
+           <filter id="f" width=".5" height="1" x="0" y="0"><feOffset/></filter>"##;
+    let children = r##"<rect systemLanguage="x" y="10" width="20" height="10"/>
+           <g transform="translate(2)"><rect width="10" height="5"/></g>
+           <rect x="15" width="5" height="20"/>"##;
+    for effect in ["clip-path", "mask", "filter"] {
+        let id = &effect[..1];
+        for body in [
+            format!(r##"<switch {effect}="url(#{id})">{children}</switch>"##),
+            format!(r##"<g {effect}="url(#{id})"><switch>{children}</switch></g>"##),
+        ] {
+            let p = draw(&doc(&format!("{defs}{body}")), 20, 20);
+            assert_eq!(
+                [1, 2, 6, 7].map(|x| at(&p, x, 2)[3]),
+                [0, 255, 255, 0],
+                "{body}"
+            );
+        }
+    }
+}
+
+#[test]
 fn paints_gradients_and_patterns() {
     let svg = doc(
         r##"<linearGradient id="g" gradientUnits="userSpaceOnUse" x1="0" x2="20">

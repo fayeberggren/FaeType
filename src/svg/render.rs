@@ -683,21 +683,10 @@ impl<'a> Compiler<'a> {
         let n = &self.tree.nodes[node];
         match n.kind {
             Kind::G | Kind::A => self.children(node, style, state),
-            Kind::Switch => {
-                let tree = self.tree;
-                let chosen = tree.nodes[node].children.iter().copied().find(|&child| {
-                    let c = &tree.nodes[child];
-                    super::is_drawable(c.kind)
-                        && c.kind != Kind::Symbol
-                        && !c.has(Attr::RequiredFeatures)
-                        && !c.has(Attr::RequiredExtensions)
-                        && !c.has(Attr::SystemLanguage)
-                });
-                match chosen {
-                    Some(child) => self.element(child, style, state, None),
-                    None => Ok(None),
-                }
-            }
+            Kind::Switch => match self.chosen(node) {
+                Some(child) => self.element(child, style, state, None),
+                None => Ok(None),
+            },
             Kind::Svg | Kind::Symbol => self.viewport(node, style, state, via_use),
             Kind::Use => {
                 let Some(target) = n
@@ -712,6 +701,20 @@ impl<'a> Compiler<'a> {
             Kind::Image => self.image(node, style, state),
             _ => self.shape(node, style, state),
         }
+    }
+
+    /// The child `switch` `node` draws: its first that draws at all and has
+    /// no conditional attribute. O(c × a) for c children of a attributes.
+    fn chosen(&self, node: usize) -> Option<usize> {
+        let nodes = &self.tree.nodes;
+        nodes[node].children.iter().copied().find(|&child| {
+            let c = &nodes[child];
+            super::is_drawable(c.kind)
+                && c.kind != Kind::Symbol
+                && !c.has(Attr::RequiredFeatures)
+                && !c.has(Attr::RequiredExtensions)
+                && !c.has(Attr::SystemLanguage)
+        })
     }
 
     /// Draws `target` as the content of `use` element `user`, of computed
@@ -1085,7 +1088,8 @@ impl<'a> Compiler<'a> {
     /// The object bounding box of `node` of computed style `style` in its
     /// user space, drawn by a `use` giving it the size `via_use` when that
     /// is set: its geometry's, or for a container the union of its
-    /// children's mapped by their transforms; `None` when it has none.
+    /// children's mapped by their transforms, a `switch`'s only that of the
+    /// one it draws; `None` when it has none.
     /// Each element's box is found once per viewport and size. The
     /// recursion through containers runs through small frames, each kind's
     /// own work in calls of their own. O(n × d) for the n elements below
@@ -1133,8 +1137,11 @@ impl<'a> Compiler<'a> {
             Kind::Image => self
                 .image_rect(node, viewport)
                 .map(|r| [r[0], r[1], r[0] + r[2], r[1] + r[3]]),
-            Kind::G | Kind::A | Kind::Switch => {
-                self.children_bbox(node, style, viewport, &IDENTITY)
+            Kind::G | Kind::A => self.children_bbox(node, style, viewport, &IDENTITY),
+            Kind::Switch => {
+                let child = self.chosen(node)?;
+                let (b, local) = self.child_bbox(child, style, viewport)?;
+                Some(map_rect(b, &local))
             }
             Kind::Svg | Kind::Symbol => {
                 let user = State {
