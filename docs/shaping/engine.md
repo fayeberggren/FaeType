@@ -559,8 +559,9 @@ Everything here is `F`. A run counts its
 - **W2** Each single change of the run is made whole or not at all. What a rule
   had changed when the budget ended stays.
 - **W3** Then no other lookup of either table runs, nested ones included. The
-  same comes of the glyph limit. The steps behind the lookups still run: marks
-  lose advances, hidden characters vanish, and the run comes out.
+  same comes of the glyph limit. No other syllable is arranged. The steps behind
+  the lookups still run: marks lose advances, hidden characters vanish, and the
+  run comes out.
 - **W4** All glyphs stay as the lookups left them, and marks are still placed on
   their seats (P8). HarfBuzz can lose or repeat glyphs there.
 - **W5** What a face keeps from earlier runs may save a run work. So a run that

@@ -3,7 +3,8 @@
 //! a record; what others may write has a function here.
 //!
 //! Clusters rise along the row, or fall where the run is shaped against its
-//! script. Every function but [`Row::arrange`] keeps that order.
+//! script. Every function but [`Row::arrange`] and [`Row::reverse`] keeps that
+//! order.
 
 use std::ops::{Index, Range};
 
@@ -206,6 +207,11 @@ impl<'a> Row<'a> {
     pub fn set_kind(&mut self, place: Place, kind: u8, rank: u8) {
         let record = self.record(place);
         (record.kind, record.rank) = (kind, rank);
+    }
+
+    /// Gives the glyph at `place` its rank in a script's order.
+    pub fn set_rank(&mut self, place: Place, rank: u8) {
+        self.record(place).rank = rank;
     }
 
     /// Makes `places` a syllable of a number and a type, for the cut.
@@ -476,10 +482,16 @@ impl<'a> Row<'a> {
         }
     }
 
+    /// Turns `places` round. The clusters go along, as in [`Row::arrange`].
+    /// O(places).
+    pub fn reverse(&mut self, places: Range<Place>) {
+        self.edit(places.len());
+        self.slice(places).reverse();
+    }
+
     /// Turns the row round, for the order of the page. O(glyphs).
     pub fn turn(&mut self) {
-        self.edit(self.len());
-        self.slice(0..self.len()).reverse();
+        self.reverse(0..self.len());
     }
 
     /// Charges an edit of `records` and forgets what one can change.

@@ -16,7 +16,7 @@ use crate::unicode::normalize::{Form, normalize};
 use crate::unicode::props::Script;
 
 /// Characters of single code points and of rows `XXXX..YYYY`.
-pub(super) fn text(codes: &str) -> String {
+pub fn text(codes: &str) -> String {
     let code = |code: &str| u32::from_str_radix(code, 16).expect("a hexadecimal number");
     let row = |codes: &str| match codes.split_once("..") {
         Some((first, last)) => code(first)..=code(last),
@@ -27,7 +27,7 @@ pub(super) fn text(codes: &str) -> String {
 }
 
 /// A font and what a run asks of it.
-pub(super) struct Reading {
+pub struct Reading {
     face: FaceInstance,
     /// The character of each glyph from 1 on. Its advance is ten times its
     /// number.
@@ -207,6 +207,13 @@ impl Reading {
 
     /// The row of a text.
     pub fn row(&self, text: &str) -> Vec<Record> {
+        let mut row = Vec::new();
+        self.job(text, |job| row.extend_from_slice(job.row.all()));
+        row
+    }
+
+    /// Calls `then` with a job that has read a text.
+    pub fn job(&self, text: &str, then: impl FnOnce(&mut Job)) {
         let [before, behind] = self.around;
         let run = Run {
             text: &[before, text, behind].concat(),
@@ -232,7 +239,7 @@ impl Reading {
             &mut scratch,
         );
         read(&mut job);
-        (0..job.row.len()).map(|place| job.row[place]).collect()
+        then(&mut job);
     }
 
     /// The row of a text of code points, as the module says.

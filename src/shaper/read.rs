@@ -248,4 +248,4 @@ pub(super) fn behind<'a>(run: &Run<'a>) -> impl Iterator<Item = char> + use<'a> 
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

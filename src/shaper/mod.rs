@@ -17,6 +17,7 @@ mod recipe;
 mod row;
 mod rules;
 mod run;
+mod script;
 mod substitute;
 mod syllable;
 mod tags;

@@ -43,7 +43,8 @@ static EVERY_RUN: Ask = ask(&[
     b"rclt", b"rlig",
 ], Reach::Whole, Joiners::SteppedOver);
 
-const fn ask(tags: Names, reach: Reach, joiners: Joiners) -> Ask {
+/// Matches of these features go across syllables.
+pub(super) const fn ask(tags: Names, reach: Reach, joiners: Joiners) -> Ask {
     Ask {
         tags,
         inside: false,

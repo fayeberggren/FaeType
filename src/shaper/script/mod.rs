@@ -1,0 +1,3 @@
+//! The parts of the scripts that shape in a way of their own.
+
+mod common;
