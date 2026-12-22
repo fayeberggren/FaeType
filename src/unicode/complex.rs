@@ -6,8 +6,8 @@
 //! further word follows, trying at most the 3 longest candidates, and text
 //! no word starts passes one grapheme cluster at a time until one does.
 
-use super::props::{self, GeneralCategory, LineBreak, Script};
-use super::segment;
+use super::props::{self, LineBreak, Script};
+use super::segment::{BREAK, GRAPHEME, MARK};
 
 /// The most candidates tried at one position.
 const CANDIDATES: usize = 3;
@@ -95,41 +95,30 @@ impl Dictionary {
     }
 }
 
-/// Whether a character belongs to a dictionary run of `script`: one of its
-/// SA characters, or a mark or joiner, which line breaking attaches to the
-/// character before. O(1).
-fn in_run(c: char, script: Script) -> bool {
-    let properties = props::get(c);
-    match properties.line_break {
-        LineBreak::SA => properties.script == script,
-        LineBreak::CM | LineBreak::ZWJ => true,
-        _ => false,
-    }
-}
-
-/// Adds to `flags`, the [`segment::flags`] of `text`, a line break opportunity
-/// at every dictionary word boundary inside each run of Thai, Lao, Khmer, or
-/// Myanmar text, never at a run's ends, which UAX #14 decides, and never
-/// before a combining mark. O(n × 3) dictionary walks, each O(w × a) for
-/// words of at most w characters over an alphabet of a.
+/// Adds to the [`flags`](super::segment::flags) of `text` a line break
+/// opportunity at every dictionary word boundary inside each run of Thai, Lao,
+/// Khmer, or Myanmar text with the marks on it, never at a run's ends, which
+/// UAX #14 decides, and never before a mark. O(n × 3) dictionary walks, each
+/// O(w × a) for words of at most w characters over an alphabet of a.
 pub fn breaks(text: &str, flags: &mut [u8]) {
     let mut chars = text.char_indices().peekable();
     while let Some((start, c)) = chars.next() {
         let properties = props::get(c);
         let dictionary = match properties.line_break {
-            LineBreak::SA => Dictionary::of(properties.script),
+            LineBreak::SA if flags[start] & MARK == 0 => Dictionary::of(properties.script),
             _ => None,
         };
         let Some(dictionary) = dictionary else {
             continue;
         };
         let mut end = start + c.len_utf8();
-        while let Some(&(at, next)) = chars.peek() {
-            if !in_run(next, properties.script) {
-                break;
-            }
+        let in_run = |&(at, next): &(usize, char)| {
+            let next = props::get(next);
+            flags[at] & MARK != 0
+                || next.line_break == LineBreak::SA && next.script == properties.script
+        };
+        while let Some((at, next)) = chars.next_if(in_run) {
             end = at + next.len_utf8();
-            chars.next();
         }
         break_run(dictionary, text, start..end, flags);
     }
@@ -138,20 +127,12 @@ pub fn breaks(text: &str, flags: &mut [u8]) {
 /// Breaks one run. O(r × 3 × w × a) for r bytes, words of at most w
 /// characters, and an alphabet of a.
 fn break_run(dictionary: Dictionary, text: &str, run: std::ops::Range<usize>, flags: &mut [u8]) {
-    let mark = |offset: usize| {
-        text[offset..].chars().next().is_some_and(|c| {
-            matches!(
-                props::get(c).general_category,
-                GeneralCategory::Mn | GeneralCategory::Mc | GeneralCategory::Me
-            )
-        })
-    };
     let mut position = run.start;
     while position < run.end {
         // The first cluster boundary at or after `offset` that is before no
-        // combining mark, or the run's end.
+        // mark, or the run's end.
         let settle = |mut offset: usize| {
-            while offset < run.end && (flags[offset] & segment::GRAPHEME == 0 || mark(offset)) {
+            while offset < run.end && flags[offset] & (GRAPHEME | MARK) != GRAPHEME {
                 offset += 1;
             }
             offset
@@ -183,7 +164,7 @@ fn break_run(dictionary: Dictionary, text: &str, run: std::ops::Range<usize>, fl
             followed.unwrap_or_else(|| settle(longest[CANDIDATES - 1]))
         };
         if next < run.end {
-            flags[next] |= segment::BREAK;
+            flags[next] |= BREAK;
         }
         position = next;
     }
@@ -194,12 +175,12 @@ mod tests {
     use super::*;
 
     fn split(text: &str) -> Vec<&str> {
-        let mut flags = segment::flags(text, false);
-        flags.iter_mut().for_each(|flag| *flag &= !segment::BREAK);
+        let mut flags = crate::unicode::segment::flags(text, false);
+        flags.iter_mut().for_each(|flag| *flag &= !BREAK);
         breaks(text, &mut flags);
         let mut pieces = Vec::new();
         let mut start = 0;
-        for offset in (0..text.len()).filter(|&at| flags[at] & segment::BREAK != 0) {
+        for offset in (0..text.len()).filter(|&at| flags[at] & BREAK != 0) {
             pieces.push(&text[start..offset]);
             start = offset;
         }
@@ -258,5 +239,7 @@ mod tests {
         assert_eq!(split(text), vec!["ฟฟฟ", "ภาษา"]);
         let marked = "ภาษา\u{E48}\u{E48}ไทย";
         assert_eq!(split(marked), vec!["ภาษา\u{E48}\u{E48}", "ไทย"]);
+        // A mark on a Latin letter is no part of the run after it.
+        assert_eq!(split("ab\u{E31}ไทย"), vec!["ab\u{E31}ไทย"]);
     }
 }
