@@ -3998,6 +3998,36 @@ fn watcher_reports_a_change_read_before_its_directory_counted() {
     assert_eq!(collection.family("Beta").len(), 1);
 }
 
+/// A directory is made in a font directory, and then it, or the one it is in,
+/// is replaced by a link before the watcher reads of it: what lies behind the
+/// link is not watched, which could be a whole system's directories.
+#[test]
+fn watcher_follows_no_link_to_a_new_directory() {
+    for made in ["new", "sub/new"] {
+        let root = TempDir::new("replaced");
+        fs::create_dir_all(root.path().join("out/new/deep/deeper")).unwrap();
+        let fonts = root.path().join("share/fonts");
+        root.write("share/fonts/sub/a.ttf", font(&spec("Alpha", "a")));
+        let collection = FontCollection::scan(options_of(root.path().join("share")));
+        let mut watcher = Watcher::new(&collection).unwrap();
+        let collection = settled(collection, &mut watcher);
+        let watches = watch::tests::held(&watcher);
+        fs::create_dir(fonts.join(made)).unwrap();
+        let replaced = made.split('/').next().unwrap();
+        fs::rename(fonts.join(replaced), root.path().join("away")).unwrap();
+        switch(&fonts.join(replaced), "../../out");
+        assert!(reported(&mut watcher), "{made}");
+        assert_eq!(watch::tests::held(&watcher), watches, "{made}");
+        // The rescan does follow it.
+        let collection = collection.rescan();
+        watcher.update(&collection);
+        let collection = settled(collection, &mut watcher);
+        root.write("out/new/deep/b.ttf", font(&spec("Beta", "b")));
+        let collection = settled(collection, &mut watcher);
+        assert_eq!(collection.family("Beta").len(), 1, "{made}");
+    }
+}
+
 /// Links whose texts go to and fro between two directories, each in its own
 /// way: the watcher looks at each directory on them once, and at the end of
 /// each.

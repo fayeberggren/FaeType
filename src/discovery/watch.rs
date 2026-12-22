@@ -96,14 +96,15 @@ const IN_MOVE_SELF: u32 = 0x800;
 const IN_Q_OVERFLOW: u32 = 0x4000;
 const IN_IGNORED: u32 = 0x8000;
 const IN_ONLYDIR: u32 = 0x0100_0000;
+const IN_DONT_FOLLOW: u32 = 0x0200_0000;
 const IN_ISDIR: u32 = 0x4000_0000;
 
 /// What a watch reports: entries added, removed, renamed, or rewritten,
 /// permissions changed, which can make a font readable or no longer so, and
 /// the directory itself removed or renamed, which its own directory reports
 /// too, unless this process may enter that one but not list it, and so not
-/// watch it. One mask for every role, since the kernel keeps one mask per
-/// directory.
+/// watch it. A link that took a directory's place is not followed. One mask
+/// for every role, since the kernel keeps one mask per directory.
 const MASK: u32 = IN_ATTRIB
     | IN_CLOSE_WRITE
     | IN_MOVED_FROM
@@ -112,7 +113,8 @@ const MASK: u32 = IN_ATTRIB
     | IN_DELETE
     | IN_DELETE_SELF
     | IN_MOVE_SELF
-    | IN_ONLYDIR;
+    | IN_ONLYDIR
+    | IN_DONT_FOLLOW;
 
 /// The most links the kernel follows on the way to one path (`MAXSYMLINKS`).
 const MAX_LINKS: usize = 40;
@@ -571,9 +573,13 @@ impl Watcher {
 
     /// Watches `dir` and the real directories below it, not following
     /// links, which the next update follows as the walk does, and not
-    /// descending into a font directory already watched. O(directories
-    /// below).
+    /// descending into a font directory already watched. O(path length +
+    /// directories below).
     fn watch_tree(&mut self, dir: PathBuf) {
+        // Since its event, a link may have taken the place of one above it.
+        if !fs::canonicalize(&dir).is_ok_and(|real| real == dir) {
+            return;
+        }
         let mut stack = vec![dir];
         while let Some(dir) = stack.pop() {
             // One already watched as a font directory has its tree watched.
