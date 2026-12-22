@@ -1047,8 +1047,15 @@ changes of colour and decoration do not split items.
 
 A grapheme cluster takes its first character's level and style. The glyphs that
 shaping parts it into, such as those of a conjunct that its face does not form,
-stay one cluster. So every line end, caret, hit, justification opportunity, and
-ellipsis falls on a grapheme boundary.
+stay one cluster. A ligature over several grapheme clusters is parted into
+theirs. So every line end, caret, hit, justification opportunity, and ellipsis
+falls on a grapheme boundary, and on any of them.
+
+A ligature's parts divide its advance at the carets that the `LigCaretList` of
+`GDEF` gives it. Without one they are equal, apart from characters that shaping
+hides, which take nothing. The carets of format 2 count as absent, since they
+are given as an outline point. The glyphs belong to the first part, no
+justification goes between the parts, and a break between them is unsafe.
 
 ### Step 3: break lines
 
@@ -1178,15 +1185,8 @@ byte of the clusters that end the line.
 | A point | A cursor, a place in the text | A binary search over the lines, then a walk over the line's clusters |
 | A cursor | A caret, the rectangle that shows it | One rectangle, or two (split carets) at a boundary between directions |
 
-Inside a ligature that spans several graphemes, the carets come from the
-`LigCaretList` of `GDEF`. Without one, they divide the ligature's advance
-equally, as they do for carets of format 2, which are given as an outline
-point.
-
-The cost is O(log lines + clusters in the line), plus O(b × s + g × (log l +
-c × r)) for the stops inside the cluster found. The cluster has b bytes, s
-stops, and g glyphs. The font gives l ligatures with carets, a ligature c
-carets, and a caret's variation delta set r regions.
+A caret inside a ligature stands between its parts ([step 2](#step-2-shape)).
+The cost is O(log lines + clusters in the line).
 
 ## Discovery
 

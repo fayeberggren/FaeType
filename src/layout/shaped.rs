@@ -2,15 +2,19 @@
 //! 2): an item, or the piece of one that a line break cuts, shaped through
 //! the caller's cache with up to [`CONTEXT`](crate::shape::CONTEXT)
 //! characters of its paragraph on each side, and its glyphs grouped into
-//! clusters in logical order, each of whole grapheme clusters, with their
-//! advances in pixels and whether a break before them is safe.
+//! clusters in logical order, one for each grapheme cluster, with their
+//! advances in pixels and whether a break before them is safe. A ligature
+//! over several grapheme clusters is parted into theirs at the carets that
+//! `GDEF` gives it, else equally.
 
 use std::ops::Range;
 use std::sync::Arc;
 
 use crate::face::FaceInstance;
 use crate::shape::cache::ShapeCache;
+use crate::shape::unicode::is_default_ignorable;
 use crate::shape::{Direction, Feature, Run, ShapedGlyph, ShapedRun};
+use crate::tables::layout::Gdef;
 use crate::unicode::bidi;
 use crate::unicode::props::{self, BidiClass, EastAsianWidth, GeneralCategory, LineBreak, Script};
 
@@ -139,12 +143,13 @@ impl Kind {
     }
 }
 
-/// The glyphs of one cluster.
+/// One grapheme cluster and its glyphs, or its part of a ligature.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Cluster {
     /// Its characters, as byte offsets in the layout's text.
     pub range: Range<usize>,
-    /// Its glyphs in its run's glyphs, which are in visual order.
+    /// Its glyphs in its run's glyphs, which are in visual order; a
+    /// ligature's first part has them all.
     pub glyphs: Range<usize>,
     /// Its advance in pixels, on the grid ([`on_grid`]).
     pub advance: f32,
@@ -158,6 +163,10 @@ pub(super) struct Cluster {
     /// It holds a block-script character, which inter-character
     /// justification spaces on either side.
     pub block: bool,
+    /// It is a part of a ligature after the first. The parts have the kind
+    /// and the justification classes of the whole, and no space goes between
+    /// them.
+    pub inner: bool,
 }
 
 /// A shaped item, or a piece of one, with the sums that place any run of
@@ -262,9 +271,10 @@ impl Shaped {
 
 /// Whether justification may widen the boundary between `cluster` and
 /// `next`, the cluster after it on its line: after a word separator, and
-/// on either side of a block-script character (CSS Text 3). O(1).
+/// on either side of a block-script character (CSS Text 3), but not inside
+/// a ligature. O(1).
 pub(super) fn opens(cluster: &Cluster, next: &Cluster) -> bool {
-    cluster.separator || cluster.block || next.block
+    !next.inner && (cluster.separator || cluster.block || next.block)
 }
 
 /// The parts of a pixel cluster advances are multiples of.
@@ -317,6 +327,7 @@ pub(super) fn shape_range(
             kind: Kind::Tab,
             separator: false,
             block: false,
+            inner: false,
         };
         return Shaped::new(item, None, vec![tab], scale);
     }
@@ -340,7 +351,7 @@ pub(super) fn shape_range(
         .collect();
     let shaped = cache.shape(face, &run, &features);
     let scale = size / f32::from(shaped.units_per_em.max(1));
-    let clusters = clusters(source, &range, &shaped.glyphs, item.rtl(), scale, at_level);
+    let clusters = clusters(source, &range, &shaped.glyphs, item, scale, at_level);
     Shaped::new(item, Some(shaped), clusters, scale)
 }
 
@@ -399,6 +410,7 @@ pub(super) fn shape_ellipsis(cache: &mut ShapeCache, item: &Arc<Item>, style: &S
         kind: Kind::Ellipsis,
         separator: false,
         block: false,
+        inner: false,
     };
     let scale = alone.as_ref().map_or(0.0, |alone| alone.scale);
     Shaped::new(item, alone.map(|alone| alone.run), vec![cluster], scale)
@@ -418,6 +430,7 @@ fn faceless(source: &Source, range: &Range<usize>, at_level: bool) -> Vec<Cluste
             kind: Kind::Content,
             separator: false,
             block: false,
+            inner: false,
         })
         .collect();
     for i in 0..out.len() {
@@ -510,17 +523,18 @@ fn is_block(c: char) -> bool {
 /// one inside a grapheme cluster (UAX #29), which shaping may part, such as
 /// a conjunct its face does not form; and a range without glyphs is one
 /// cluster without glyphs. Each cluster's kind and justification classes
-/// come from its characters, in an item `at_level` or not ([`classify`]).
-/// O(glyphs + range).
+/// come from its characters, in `item`, `at_level` or not ([`classify`]);
+/// then one that spans several grapheme clusters is parted into them
+/// ([`parts`]). O(glyphs + range), plus the ligatures' carets.
 fn clusters(
     source: &Source,
     range: &Range<usize>,
     glyphs: &[ShapedGlyph],
-    rtl: bool,
+    item: &Item,
     scale: f32,
     at_level: bool,
 ) -> Vec<Cluster> {
-    let count = glyphs.len();
+    let (count, rtl) = (glyphs.len(), item.rtl());
     let mut out: Vec<Cluster> = Vec::new();
     for i in 0..count {
         let g = if rtl { count - 1 - i } else { i };
@@ -541,6 +555,7 @@ fn clusters(
                 kind: Kind::Content,
                 separator: false,
                 block: false,
+                inner: false,
             }),
         }
     }
@@ -553,6 +568,7 @@ fn clusters(
             kind: Kind::Content,
             separator: false,
             block: false,
+            inner: false,
         });
     }
     if let Some(first) = out.first_mut() {
@@ -565,7 +581,146 @@ fn clusters(
         cluster.advance = on_grid(cluster.advance);
         classify(source.text, cluster, at_level);
     }
-    out
+    if out
+        .iter()
+        .all(|cluster| inside(source, cluster).next().is_none())
+    {
+        return out;
+    }
+    let part = |cluster| parts(source, item, glyphs, scale, cluster);
+    out.into_iter().flat_map(part).collect()
+}
+
+/// The grapheme cluster boundaries inside `cluster` of `source`. O(cluster).
+fn inside<'a>(source: &'a Source, cluster: &Cluster) -> impl Iterator<Item = usize> + 'a {
+    (cluster.range.start + 1..cluster.range.end).filter(|&at| source.flag(at) & GRAPHEME != 0)
+}
+
+/// `cluster`, of `glyphs` in `item` at `scale`, parted into the grapheme
+/// clusters of `source` that it spans, if more than one: the first has the
+/// glyphs, and each its part of the advance, from the leading side, by the
+/// carets of a ligature among them ([`by_carets`]), else [`equally`]. A
+/// break before any part but the first is unsafe, as it draws the
+/// characters as themselves. O(cluster) plus [`ligature_carets`].
+fn parts(
+    source: &Source,
+    item: &Item,
+    glyphs: &[ShapedGlyph],
+    scale: f32,
+    cluster: Cluster,
+) -> Vec<Cluster> {
+    let Range { start, end } = cluster.range;
+    let mut bounds = vec![start];
+    bounds.extend(inside(source, &cluster));
+    bounds.push(end);
+    let texts: Vec<&str> = bounds
+        .windows(2)
+        .map(|b| &source.text[b[0]..b[1]])
+        .collect();
+    if texts.len() == 1 {
+        return vec![cluster];
+    }
+    let ppem = pixels(&source.spans[item.span].style).round() as u16;
+    let own = &glyphs[cluster.glyphs.clone()];
+    let carets = ligature_carets(item, own, ppem, scale, cluster.advance);
+    let ends = carets
+        .and_then(|carets| by_carets(&texts, &carets, cluster.advance))
+        .unwrap_or_else(|| equally(&texts, cluster.advance));
+    let none = cluster.glyphs.end..cluster.glyphs.end;
+    let mut before = 0.0;
+    let part = |(k, bound): (usize, &[usize])| {
+        let after = ends.get(k).map_or(cluster.advance, |&end| on_grid(end));
+        let advance = after - before;
+        before = after;
+        Cluster {
+            range: bound[0]..bound[1],
+            glyphs: if k == 0 {
+                cluster.glyphs.clone()
+            } else {
+                none.clone()
+            },
+            advance,
+            unsafe_before: k > 0 || cluster.unsafe_before,
+            inner: k > 0,
+            ..cluster
+        }
+    };
+    bounds.windows(2).enumerate().map(part).collect()
+}
+
+/// How far from the leading side of a ligature that advances `advance`
+/// pixels its parts of `texts` end, but the last: at its `carets`, when
+/// there is one between each two parts or each two characters, kept in
+/// order and within the advance. O(texts).
+fn by_carets(texts: &[&str], carets: &[f32], advance: f32) -> Option<Vec<f32>> {
+    let characters = |text: &&str| text.chars().count();
+    let each_character = carets.len() + 1 == texts.iter().map(characters).sum();
+    if !(advance > 0.0 && (each_character || carets.len() + 1 == texts.len())) {
+        return None;
+    }
+    let (mut count, mut least) = (0, 0.0);
+    let end = |text: &&str| {
+        count += if carets.len() + 1 == texts.len() {
+            1
+        } else {
+            characters(text)
+        };
+        least = carets[count - 1].clamp(least, advance);
+        least
+    };
+    Some(texts[..texts.len() - 1].iter().map(end).collect())
+}
+
+/// How far from the leading side of a ligature that advances `advance`
+/// pixels its parts of `texts` end, but the last, when they are equal,
+/// except that one whose characters shaping hides takes nothing, unless all
+/// are. O(texts).
+fn equally(texts: &[&str], advance: f32) -> Vec<f32> {
+    let hidden = |text: &&str| text.chars().all(|c| is_default_ignorable(u32::from(c)));
+    let all = texts.iter().all(hidden);
+    let shown = |text: &&str| all || !hidden(text);
+    let total = texts.iter().filter(|text| shown(text)).count() as f32;
+    let mut count = 0;
+    let end = |text: &&str| {
+        count += usize::from(shown(text));
+        advance * count as f32 / total
+    };
+    texts[..texts.len() - 1].iter().map(end).collect()
+}
+
+/// The carets that `GDEF` gives the first ligature among `glyphs`, one
+/// cluster's of `item` with an advance of `advance` pixels at `scale` and
+/// `ppem`, in pixels from the cluster's leading side, in the font's order
+/// from there. O(g × log l + c × r) for g glyphs, l ligatures with carets, c
+/// carets, and r regions of a caret's variation delta set, as
+/// [`Gdef::lig_carets`].
+fn ligature_carets(
+    item: &Item,
+    glyphs: &[ShapedGlyph],
+    ppem: u16,
+    scale: f32,
+    advance: f32,
+) -> Option<Vec<f32>> {
+    let instance = item.face.as_ref()?;
+    let face = instance.face();
+    let range = face.layout().gdef.clone()?;
+    let gdef = Gdef::parse(face.font().data().get(range)?).ok()?;
+    let mut pen = 0.0;
+    for glyph in glyphs {
+        let origin = pen + glyph.x_offset as f32 * scale;
+        pen += glyph.x_advance as f32 * scale;
+        let (id, upem) = (glyph.glyph, face.units_per_em());
+        let Some(carets) = gdef.lig_carets(id, ppem, upem, instance.layout_scalars()) else {
+            continue;
+        };
+        let x = carets.iter().map(|caret| origin + caret * scale);
+        return Some(if item.rtl() {
+            x.rev().map(|x| advance - x).collect()
+        } else {
+            x.collect()
+        });
+    }
+    None
 }
 
 #[cfg(test)]

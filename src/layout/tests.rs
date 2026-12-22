@@ -484,6 +484,148 @@ fn unsafe_breaks_reshape_both_pieces() {
     assert_eq!(advances(&layout), [vec![522.0], vec![529.0]]);
 }
 
+/// A face whose glyphs, from `.notdef` on, are those of `characters` in
+/// order and a ligature of the glyphs `whole`, each advancing half an em;
+/// with `caret` font units from the left as the ligature's caret in `GDEF`.
+fn ligature_face(characters: &[char], whole: &[u16], caret: Option<u16>) -> FaceInstance {
+    let count = characters.len() as u16;
+    let mut groups: Vec<(char, char, u32)> =
+        (1..).zip(characters).map(|(g, &c)| (c, c, g)).collect();
+    groups.sort();
+    let bytes = |fields: &[u16]| {
+        fields
+            .iter()
+            .flat_map(|field| field.to_be_bytes())
+            .collect()
+    };
+    let tag = |tag: &[u8; 4]| [[tag[0], tag[1]], [tag[2], tag[3]]].map(u16::from_be_bytes);
+    let ([d, f], [l, i]) = (tag(b"DFLT"), tag(b"liga"));
+    let length = whole.len() as u16;
+    let mut gsub = vec![1, 0, 10, 30, 44];
+    // The script list: one script, whose default language has feature 0.
+    gsub.extend([1, d, f, 8, 4, 0, 0, 0xffff, 1, 0]);
+    // The feature list: `liga` of lookup 0.
+    gsub.extend([1, l, i, 8, 0, 1, 0]);
+    // The lookup list: a ligature lookup of one subtable, its coverage of
+    // the first glyph after its one ligature set of one ligature.
+    gsub.extend([1, 4, 4, 0, 1, 8]);
+    gsub.extend([1, 14 + 2 * length, 1, 8, 1, 4, count + 1, length]);
+    gsub.extend(&whole[1..]);
+    gsub.extend([1, 1, whole[0]]);
+    let mut tables = vec![(b"cmap", cmap(&groups)), (b"GSUB", bytes(&gsub))];
+    if let Some(caret) = caret {
+        // The header, the ligature caret list with one ligature of one
+        // caret, and the coverage.
+        let gdef = [
+            &[1, 0, 0, 0, 12, 0][..],
+            &[14, 1, 6, 1, 4, 1, caret],
+            &[1, 1, count + 1],
+        ];
+        tables.push((b"GDEF", bytes(&gdef.concat())));
+    }
+    crate::color::tests::face_of(&vec![Vec::new(); usize::from(count) + 2], &tables)
+}
+
+/// `text` in `face` at 10 px, where [`ligature_face`]'s glyphs advance 5.
+fn small(text: &str, face: &FaceInstance, width: f32, max_lines: Option<usize>) -> ParagraphLayout {
+    let spans = [StyleSpan {
+        range: 0..text.len(),
+        style: style(&[face], 10.0),
+    }];
+    let (cache, max_lines) = (
+        &mut ShapeCache::new(),
+        max_lines.and_then(NonZeroUsize::new),
+    );
+    ParagraphLayout::new(cache, text, &spans, width, None, max_lines, Align::Start)
+}
+
+/// Each line's glyphs, with their left edges. O(glyphs).
+fn placed(layout: &ParagraphLayout) -> Vec<Vec<(u16, f32)>> {
+    let line = |line: &Line| {
+        let glyphs = layout.runs(line).iter().flat_map(|run| run.glyphs());
+        glyphs.map(|glyph| (glyph.id, glyph.x)).collect()
+    };
+    layout.lines().iter().map(line).collect()
+}
+
+#[test]
+fn a_break_inside_a_ligature_draws_its_characters() {
+    // "-->" is one glyph, 4, as wide as each of its characters.
+    let face = ligature_face(&['a', '-', '>'], &[2, 2, 3], None);
+    let glyphs = |text: &str, width: f32, max_lines| -> Vec<Vec<u16>> {
+        let lines = placed(&small(text, &face, width, max_lines)).into_iter();
+        lines
+            .map(|line| line.into_iter().map(|(id, _)| id).collect())
+            .collect()
+    };
+    let text = "a-->aaa";
+    assert_eq!(glyphs(text, 25.0, None), [[1, 4, 1, 1, 1]]);
+    // UAX #14 breaks after the hyphens: there, or where that does not fit
+    // as it is drawn, after the ligature.
+    assert_eq!(glyphs(text, 24.0, None), [vec![1, 2, 2], vec![3, 1, 1, 1]]);
+    assert_eq!(glyphs(text, 14.0, None), [vec![1, 4], vec![1, 1], vec![1]]);
+    // A line narrower than the ligature's characters takes some of them.
+    assert_eq!(glyphs("-->", 5.0, None), [[4]]);
+    assert_eq!(glyphs("-->", 4.0, None), [[2], [2], [3]]);
+    // The last line of a line limit measures them as it draws them too,
+    // beside the ellipsis, here `.notdef`.
+    assert_eq!(glyphs(text, 15.0, Some(1)), [[1, 4, 0]]);
+    assert_eq!(glyphs(text, 14.9, Some(1)), [[1, 0]]);
+}
+
+#[test]
+fn a_ligature_right_to_left_stands_over_its_parts() {
+    let text = "\u{5d0}\u{5dc}\u{5d1}";
+    let letters = ['\u{5d0}', '\u{5dc}', '\u{5d1}'];
+    for (caret, inside) in [(None, 7.5), (Some(100), 6.0)] {
+        let face = ligature_face(&letters, &[1, 2], caret);
+        let layout = small(text, &face, f32::INFINITY, None);
+        assert_eq!(placed(&layout), [[(3, 0.0), (4, 5.0)]]);
+        let carets = [0, 2, 4, 6].map(|offset| {
+            let affinity = Affinity::Downstream;
+            layout.caret(Cursor { offset, affinity }).primary.x
+        });
+        assert_eq!(carets, [10.0, inside, 5.0, 0.0]);
+        assert_eq!(layout.hit_test(inside + 0.4, 0.0).offset, 2);
+        // In two spans, its first character's draws it.
+        let mut spans = [0..2, 2..6].map(|range| StyleSpan {
+            range,
+            style: style(&[&face], 10.0),
+        });
+        spans[1].style.color = [1.0; 4];
+        let cache = &mut ShapeCache::new();
+        let parted = ParagraphLayout::new(cache, text, &spans, 99.0, None, None, Align::Left);
+        assert_eq!(placed(&parted), placed(&layout));
+        let runs = parted.runs(&parted.lines()[0]).iter();
+        let runs: Vec<(usize, f32, f32)> = runs.map(|r| (r.span, r.x(), r.width())).collect();
+        assert_eq!(runs, [(1, 0.0, 5.0), (0, 5.0, 5.0)]);
+    }
+}
+
+#[test]
+fn hidden_characters_take_no_part_of_a_ligature() {
+    // Comic Neue's `frac` draws "1/2" as one glyph, over a soft hyphen too.
+    let [_, _, neue, _] = faces();
+    let lay = |text: &str| {
+        let mut style = style(&[&neue], 100.0);
+        style.features = vec![Feature::new(b"frac", 1)];
+        let spans = [StyleSpan {
+            range: 0..text.len(),
+            style,
+        }];
+        let cache = &mut ShapeCache::new();
+        ParagraphLayout::new(cache, text, &spans, f32::INFINITY, None, None, Align::Start)
+    };
+    let whole = lay("1/\u{ad}2");
+    let caret = |offset| {
+        let affinity = Affinity::Downstream;
+        whole.caret(Cursor { offset, affinity }).primary.x
+    };
+    let thirds = [0, 1, 2, 4, 5].map(|at| (caret(at) / caret(5) * 3e3).round() / 1e3);
+    assert_eq!(thirds, [0.0, 1.0, 2.0, 2.0, 3.0]);
+    assert_eq!(whole.width(), lay("1/2").width());
+}
+
 /// An item over `range` at `level` without a face.
 fn faceless_item(range: Range<usize>, level: u8) -> Arc<Item> {
     Arc::new(Item {
@@ -521,6 +663,7 @@ fn a_negative_advance_leaves_later_lines_their_own_width() {
         },
         separator: c == ' ',
         block: false,
+        inner: false,
     };
     let clusters = text.char_indices().map(cluster).collect();
     let item = faceless_item(0..text.len(), 0);
@@ -732,6 +875,7 @@ fn a_reshaped_piece_keeps_the_levels_after_it() {
                 },
                 separator: false,
                 block: false,
+                inner: false,
             })
             .collect();
         Piece::whole(Shaped::new(&item, None, clusters, 0.0))
@@ -749,7 +893,6 @@ fn a_reshaped_piece_keeps_the_levels_after_it() {
         levels: &levels,
         start: 0,
         spans: &spans,
-        paragraph: 0,
         level: 0,
         uniform: false,
         empty: [0.0; 3],

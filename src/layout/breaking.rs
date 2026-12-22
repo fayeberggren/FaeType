@@ -3,18 +3,17 @@
 //! and Myanmar, measuring the advances of shaped clusters. A line takes
 //! the last opportunity whose content, without the white space that hangs
 //! at its end, fits the width; a mandatory break ends it. A line whose
-//! ends cut an item where the shaping marked a break unsafe takes those
-//! pieces reshaped, and their content, narrower or wider than the items'
-//! own, decides ([`Breaker::last_fitting`]). Whatever measures a line, its
-//! paragraph's sums or its pieces, gives the same content, as cluster
-//! advances lie on a grid whose sums in `f64` are exact. A line with no
-//! opportunity that fits breaks after the last cluster that does, as CSS
-//! `overflow-wrap: anywhere`, after at least one, taking the white space
-//! that hangs after it. Opportunities inside a cluster are not taken: a
-//! cluster's glyphs stay on one line, and a cluster holds whole grapheme
-//! clusters, inside which CSS allows no break (CSS Text 3, 5.5). The last
-//! line a line limit keeps shows the clusters from its start that fit
-//! beside the ellipsis.
+//! ends cut an item where the shaping marked a break unsafe, or inside a
+//! ligature, takes those pieces reshaped, and their content, narrower or
+//! wider than the items' own, decides ([`Breaker::last_fitting`]). Whatever
+//! measures a line, its paragraph's sums or its pieces, gives the same
+//! content, as cluster advances lie on a grid whose sums in `f64` are exact.
+//! A line with no opportunity that fits breaks after the last cluster that
+//! does, as CSS `overflow-wrap: anywhere`, after at least one, taking the
+//! white space that hangs after it. No line ends inside a cluster, a grapheme
+//! cluster, as CSS allows no break there (CSS Text 3, 5.5). The last line a
+//! line limit keeps shows the clusters from its start that fit beside the
+//! ellipsis.
 
 use std::borrow::Cow;
 use std::ops::Range;

@@ -346,7 +346,7 @@ impl ParagraphLayout {
         let mut pieces = Vec::new();
         let mut top = 0.0;
         let mut truncated = false;
-        for (index, prepared) in self.paragraphs.iter().enumerate() {
+        for prepared in &self.paragraphs {
             let (range, paragraph, flags) = (&prepared.range, &prepared.bidi, &prepared.flags);
             let source = Source {
                 text,
@@ -363,7 +363,6 @@ impl ParagraphLayout {
                 levels: &prepared.levels,
                 start: range.start,
                 spans,
-                paragraph: index,
                 level: paragraph.level,
                 uniform: prepared.uniform,
                 empty: empty_metrics(spans, &self.span_faces, range.start),
@@ -421,7 +420,6 @@ impl ParagraphLayout {
                 levels: &[],
                 start: text.len(),
                 spans,
-                paragraph: self.paragraphs.len().saturating_sub(1),
                 level: self.end_level,
                 uniform: true,
                 empty: empty_metrics(spans, &self.span_faces, text.len()),

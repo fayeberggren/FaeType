@@ -31,17 +31,17 @@ pub struct Glyph {
     pub y: f32,
     /// Its advance in pixels.
     pub advance: f32,
-    /// The byte offset in the text of its cluster's first character.
+    /// The byte offset in the text of the first character it draws.
     pub cluster: usize,
 }
 
 /// Glyphs of one face, size, presentation, style span, and bidi level, in
 /// visual order from left to right: a shaped item's glyphs cut where the
-/// span changes, so each run paints in its span's colour and decoration; or
-/// a tab, without glyphs, over whose width its span's decoration runs. It
-/// holds the shaping it draws from and its place, and gives its glyphs when
-/// read; two runs are equal when they draw the same glyphs alike, over the
-/// same width.
+/// span changes, so each run paints in its span's colour and decoration, but
+/// not inside a ligature, which takes its first character's; or a tab,
+/// without glyphs, over whose width its span's decoration runs. It holds the
+/// shaping it draws from and its place, and gives its glyphs when read; two
+/// runs are equal when they draw the same glyphs alike, over the same width.
 #[derive(Clone, Debug)]
 pub struct GlyphRun {
     pub face: FaceInstance,
@@ -84,18 +84,26 @@ impl GlyphRun {
         let shaped = &*self.segment.shaped;
         let glyphs = shaped.glyphs();
         let baseline = self.baseline - shaped.item.shift;
+        let rtl = self.segment.rtl();
+        // Where a ligature starts whose parts, right to left, come before
+        // the first, which has its glyphs.
+        let mut ligature = None;
         self.segment
             .placed(self.clusters.clone())
             .filter(|placed| placed.cluster.kind != Kind::Break)
             .flat_map(move |placed| {
                 let cluster = placed.cluster;
                 let first = cluster.glyphs.start;
+                let left = match cluster.inner {
+                    true if rtl => *ligature.get_or_insert(placed.glyphs_left),
+                    _ => ligature.take().unwrap_or(placed.glyphs_left),
+                };
                 cluster.glyphs.clone().map(move |g| {
                     let glyph = &glyphs[g];
                     let scale = shaped.scale;
                     Glyph {
                         id: glyph.glyph,
-                        x: placed.glyphs_left
+                        x: left
                             + (shaped.glyph_x[g] - shaped.glyph_x[first]) as f32
                             + glyph.x_offset as f32 * scale,
                         y: baseline - glyph.y_offset as f32 * scale,
@@ -302,16 +310,11 @@ pub struct Line {
     pub(super) content_end: usize,
     /// Its segments in the layout's, from left to right.
     pub(super) segments: Range<usize>,
-    /// The index of its bidi paragraph in the layout's, whose grapheme
-    /// boundaries give the cursor stops inside its clusters.
-    pub(super) paragraph: usize,
 }
 
-/// A cluster of a line, placed, with the shaping it lies in and its bidi
-/// level after L1.
+/// A cluster of a line, placed, with its bidi level after L1.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct VisualCluster<'a> {
-    pub shaped: &'a Shaped,
     pub placed: Placed<'a>,
     pub level: u8,
 }
@@ -352,7 +355,6 @@ impl Line {
             segment
                 .placed(segment.clusters.clone())
                 .map(move |placed| VisualCluster {
-                    shaped: &segment.shaped,
                     placed,
                     level: segment.level,
                 })
@@ -443,8 +445,7 @@ pub(super) struct Context<'a> {
     pub levels: &'a [u8],
     pub start: usize,
     pub spans: &'a [StyleSpan],
-    /// The index of the bidi paragraph, and its embedding level.
-    pub paragraph: usize,
+    /// The embedding level of the bidi paragraph.
     pub level: u8,
     /// Whether all the paragraph's characters sit at its level, so L1 and
     /// L2 leave every line's levels at it.
@@ -586,10 +587,11 @@ pub(super) fn place(
                 };
                 index += 1;
                 match segments[first_segment..].last_mut() {
+                    // A ligature stays at its first character's level.
                     Some(segment)
                         if Arc::ptr_eq(&segment.shaped, &piece.shaped)
                             && segment.clusters.end == k
-                            && segment.level == level =>
+                            && (segment.level == level || piece.shaped.clusters[k].inner) =>
                     {
                         segment.clusters.end = k + 1;
                     }
@@ -651,7 +653,6 @@ pub(super) fn place(
         hang: hang as f32,
         content_end,
         segments: first_segment..segments.len(),
-        paragraph: context.paragraph,
     }
 }
 
@@ -698,10 +699,13 @@ fn runs_of(context: &Context, segment: &Segment, baseline: f32, runs: &mut Vec<G
             let span = spans.partition_point(|span| span.range.end <= start);
             let until = spans[span].range.end;
             let rest = &clusters[at..segment.clusters.end];
-            let end = match rest.last() {
+            let mut end = match rest.last() {
                 Some(last) if last.range.start < until => segment.clusters.end,
                 _ => at + rest.partition_point(|c| c.range.start < until).max(1),
             };
+            while end < segment.clusters.end && clusters[end].inner {
+                end += 1;
+            }
             push(at..end, span);
             at = end;
         }
