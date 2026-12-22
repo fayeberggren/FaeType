@@ -908,7 +908,7 @@ fn a_script_puts_other_characters_in_the_place_of_a_letters() {
         Reading::new(Shaper::Thai, "61 62 63 E1 301 200D").part(|part| {
             part.goes_on = |character| character == 'c';
             part.rewrite = Some(Rewrite {
-                alone: |_| true,
+                takes: |_| true,
                 letter: rewrite,
             });
         })
@@ -1018,8 +1018,10 @@ fn any_text_gives_a_sound_row() {
             Reading::new(shaper, ""),
         ];
         for reading in &mut readings {
-            if shaper == Shaper::Hangul {
-                reading.recipe.part = &script::hangul::HANGUL;
+            match shaper {
+                Shaper::Hangul => reading.recipe.part = &script::hangul::HANGUL,
+                Shaper::Thai => reading.recipe.part = &script::thai::THAI,
+                _ => (),
             }
         }
         for turned in [false, true] {

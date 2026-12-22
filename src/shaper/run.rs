@@ -12,6 +12,7 @@ use super::position::{place, settle};
 use super::read::read;
 use super::recipe::{DEFAULT, HEBREW, Question, records, shaped};
 use super::script::hangul::HANGUL;
+use super::script::thai::THAI;
 use super::walk::{substitutions, walk};
 use super::work::Work;
 use super::{Checked, Direction, Feature, Job, Part, Recipe, Run, ShapedGlyph, Shaper, history};
@@ -125,7 +126,7 @@ fn part_of(shaper: Shaper) -> &'static Part {
         Shaper::Indic => &DEFAULT,
         Shaper::Khmer => &DEFAULT,
         Shaper::Myanmar => &DEFAULT,
-        Shaper::Thai => &DEFAULT,
+        Shaper::Thai => &THAI,
         Shaper::Universal => &DEFAULT,
     }
 }

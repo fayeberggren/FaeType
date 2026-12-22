@@ -186,7 +186,7 @@ fn letters(job: &mut Job, characters: &mut [Record]) {
         // they are.
         if let [only] = letter
             && only.cluster != fell.0
-            && !rewrite.is_some_and(|rewrite| (rewrite.alone)(only.character))
+            && !rewrite.is_some_and(|rewrite| (rewrite.takes)(only.character))
             && maker.alone(only, job.scratch)
         {
             job.row.push(*only);

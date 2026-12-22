@@ -18,7 +18,7 @@ pub(in crate::shaper) static HANGUL: Part = Part {
     }],
     goes_on: |character| matches!(role(character), Some(VOWEL | TRAILING)),
     rewrite: Some(Rewrite {
-        alone: |character| role(character).is_some() || is_tone(character),
+        takes: |character| role(character).is_some() || is_tone(character),
         letter: rewrite,
     }),
     ..plain(Shaper::Hangul)

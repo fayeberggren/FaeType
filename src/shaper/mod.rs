@@ -460,9 +460,9 @@ struct Part {
 
 /// Puts other characters in the place of a letter's, before the general rules.
 struct Rewrite {
-    /// Whether a character that the font has, and that is a letter by itself,
-    /// may still not stay as it is.
-    alone: fn(char) -> bool,
+    /// Whether it may change a character that is a letter by itself, though the
+    /// font has it.
+    takes: fn(char) -> bool,
     /// Rewrites a letter: records without a glyph.
     letter: fn(&mut Job, &mut Vec<Record>),
 }

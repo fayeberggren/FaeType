@@ -2,3 +2,4 @@
 
 mod common;
 pub(super) mod hangul;
+pub(super) mod thai;
