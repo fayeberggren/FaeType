@@ -433,7 +433,7 @@ or the limit a caller gives `FaceInstance::outline_within`.
 |---|---|
 | `glyf` | glyph visited; 6 units for each component record read; contour end and point read; point that a component's placement moves, twice when point-matched |
 | `glyf` with `gvar`, on every visit | shared point number; axis of every tuple header; point of each applied tuple, over which IUP infers; delta listed; run of its deltas, charged once they are read |
-| Phantom points alone | glyph read on the way to them; 6 units for each component record there; shared point number; axis of every tuple header; point number of an applied tuple's own; run of its deltas, charged once they are read, also when they are cut short |
+| Phantom points alone | glyph read on the way to them; 6 units for each component record there; shared point number; axis of every tuple header; 8 units for each applied tuple; point number of its own; phantom point it lists; run of its deltas, charged once they are read, also when they are cut short |
 | CFF and CFF2 | operator and operand; operand that `blend` reads |
 
 A `blend` without regions reads its operands and leaves them, so only this
@@ -1898,12 +1898,13 @@ each thread drawing. Its SVG glyphs and colour bitmaps read and decode at most
 
 | Outline glyphs | Instructions | The face turns hostile |
 |---|---|---|
-| Loading in just under 3 × 2²¹ units, for extents or a raster at 16 px, most in the headers of `gvar` tuples with an intermediate region on the one axis | 7,4 × 10⁸ a load | Never |
+| Loading in just under 3 × 2²¹ units, for extents or a raster at 16 px, most in the headers of `gvar` tuples with an intermediate region on the one axis | 7,7 × 10⁸ a load | Never |
 | Six combs apart, together 190.812 of the 200.000 points a glyph may have, nearly all of them extrema to the [overlap test](#overlapping-contours), at 16 px | 2,0 × 10⁸ a raster | Never |
 | Of 3.300 random curves at 4.096 px, weighing just under what a raster lets out there, coverage on the CPU included | 2,4 × 10⁹ a raster | Never |
 | Of 9.700 such curves, close to the glyph limit | 6,7 × 10⁹ a raster | At its third draw |
-| Phantom points read in just under 2¹⁵ units, for a varied advance: 4.095 tuples that each list three points | 4,3 × 10⁶ a read | Never |
-| Phantom points read in 793.000 units, for a varied advance: 60 tuples that list one phantom point 6.553 times, each point number and delta packed as a run of its own | 8,0 × 10⁹ in all | After 89 reads |
+| Phantom points read in just under 2¹⁵ units, for a varied advance, through 8 glyphs that each take the next one's metrics, most in such headers | 4,0 × 10⁶ a read | Never |
+| The same through 16 glyphs, the most there may be, of 4.095 headers each | 1,7 × 10¹⁰ in all | After 2.043 reads |
+| Phantom points read in 1.187.000 units, for a varied advance: 60 tuples that list one phantom point 6.553 times, each point number and delta packed as a run of its own | 5,3 × 10⁹ in all | After 59 reads |
 
 At 16 px a raster's own limits hold it close to what it lets out, but for its
 overlap test, which has none. One at every limit adds 5.512.192 units more
@@ -1944,7 +1945,7 @@ below was drawn three times at each of 8, 16, 32, 64, and 256 px, and at
 |---|---|
 | Raster: glyph 1563 of Handjet at 4.096 px, at `wght` 900, `ELGR` 1,34, and `ELSH` 13 | 1,57 times, and 1,9 or more at each smaller size of the table below |
 | Colour picture: glyph 254 of color-fonts' noto_flags CFF2 build at 8 px | 1,22 times or more |
-| Read of phantom points: glyph 380 of Geist Pixel, had it no `HVAR`, 8.237 units | 3,98 times |
+| Read of phantom points: glyph 380 of Geist Pixel, had it no `HVAR`, 8.281 units | 3,96 times |
 | Image of a real colour bitmap font: an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, 54.202 bytes | 3 times |
 
 The pictures are those of the test data, of 12 variable and colour families

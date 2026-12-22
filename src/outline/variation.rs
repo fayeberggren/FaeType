@@ -59,6 +59,11 @@ struct Listed {
     delta: Point,
 }
 
+/// The [`Work`] of applying a tuple to phantom points alone, beside the
+/// numbers, runs, and deltas it reads: about 400 instructions, where a unit
+/// stands for 56.
+const APPLIED: u64 = 8;
+
 /// Sums into `deltas.total` the `gvar` deltas of `glyph` at `coords` for
 /// its points `original`, phantom points last, whose contours end at the
 /// ascending exclusive indices `ends`, charging `work` as it goes: the
@@ -135,12 +140,14 @@ pub fn gvar(
 /// `coords`, where they are the last four of its `count` points, as
 /// [`gvar`] moves them, but without the other points' deltas or IUP. It
 /// charges `work` for the shared point numbers and the axes of every tuple
-/// header, then for the point numbers of its own and the runs of deltas,
-/// once read, of every tuple applied, also of one that proves malformed. It
-/// fails there, or once the count passes `work`'s limit; variations whose
-/// header or shared point numbers are malformed move nothing. O(m + t × a +
-/// l + r), stopped at the limit, for m shared point numbers, t tuples of a
-/// axes, the l point numbers of the tuples' own, and r runs of deltas.
+/// header, then for every tuple applied `APPLIED` units, the point numbers of
+/// its own, the phantom points it lists, and its runs of deltas, once read,
+/// also where it proves malformed. It fails there, or once the count passes
+/// `work`'s limit; variations whose header or shared point numbers are
+/// malformed move nothing. O(m + t × a + l + k + r), stopped at the limit,
+/// for m shared point numbers, t tuples of a axes, the l point numbers of
+/// the tuples' own, the k times they list a phantom point, and r runs of
+/// deltas.
 pub fn move_phantoms(
     gvar: &Gvar,
     glyph: u16,
@@ -162,6 +169,7 @@ pub fn move_phantoms(
         } else {
             shared
         };
+        work.charge(APPLIED + (places[4] - places[0]) as u64)?;
         let deltas = tuple.phantoms(tuple.points.listed(count), places, work)?;
         for (total, delta) in total.iter_mut().zip(deltas) {
             add(total, delta);
@@ -400,8 +408,9 @@ mod tests {
             [[4.0, 7.0], [75.0, -64.0], [6.0, 5.0], [57.0, -46.0]]
         );
         // Four headers of one axis, and of the three tuples applied, the 6
-        // and 2 point numbers and a run of deltas on each axis.
-        assert_eq!(work.spent, 4 + 6 + 2 + 3 * 2);
+        // and 2 point numbers, the 4 and 3 phantom points listed, and a run
+        // of deltas on each axis.
+        assert_eq!(work.spent, 4 + 6 + 2 + 4 + 3 + 3 * (APPLIED + 2));
         let mut work = Work::new(work.spent - 1);
         assert!(move_phantoms(&gvar, 0, &[one.into()], 7, &mut phantoms, &mut work).is_err());
     }
@@ -427,8 +436,9 @@ mod tests {
         move_phantoms(&gvar, 0, &[16384], 7, &mut phantoms, &mut work).unwrap();
         assert_eq!(phantoms, [[5.0, 6.0], [40.0, 4.0], [0.0, 0.0], [60.0, 6.0]]);
         // The shared point numbers once, three headers of one axis, the own
-        // point number, and a run of deltas on each axis of each tuple.
-        assert_eq!(work.spent, 3 + 3 + 1 + 3 * 2);
+        // point number, the phantom points listed, and a run of deltas on
+        // each axis of each tuple.
+        assert_eq!(work.spent, 3 + 3 + 1 + (2 + 1 + 2) + 3 * (APPLIED + 2));
         let mut deltas = Deltas::default();
         let original = [[0.0; 2]; 7];
         let mut whole = Work::new(u64::MAX);
@@ -462,10 +472,16 @@ mod tests {
         assert_eq!(read(0, &[8], 0x2000, &numbers), (Err(TRUNCATED), 1 + 7));
         // Seven zeros for x, and two of the seven deltas for y.
         let cut = [0x86, 0x01, 1, 2];
-        assert_eq!(read(0, &[4], 0, &cut), (Err(TRUNCATED), 1 + 2));
+        assert_eq!(
+            read(0, &[4], 0, &cut),
+            (Err(TRUNCATED), 1 + APPLIED + 4 + 2)
+        );
         // The same whose y deltas go on in the next tuple's data.
         let on = [0x86, 0x01, 1, 0x86, 0x86, 0x86];
-        assert_eq!(read(0, &[3, 3], 0, &on), (Err(TRUNCATED), 2 + 3));
+        assert_eq!(
+            read(0, &[3, 3], 0, &on),
+            (Err(TRUNCATED), 2 + APPLIED + 4 + 3)
+        );
     }
 
     #[test]

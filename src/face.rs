@@ -744,7 +744,7 @@ const MAX_RASTER: i32 = raster::MAX_RASTER as i32;
 /// a vertical origin without `VORG`, lets out of its face's
 /// [`Meter::Raster`] strain, at most what it adds: 2¹⁹ units, 2¹⁵ of
 /// decoder work. The heaviest read of the real fonts measured, of glyph 380
-/// of Geist Pixel, had it no `HVAR`, takes 8.237.
+/// of Geist Pixel, had it no `HVAR`, takes 8.281.
 const PHANTOM_DRAIN: u64 = 1 << 19;
 
 /// The most points one glyph's flattening may sample, kept or dropped:
@@ -2596,10 +2596,11 @@ mod tests {
         // lets out all it adds.
         assert_eq!(instance.advance(16, &mut scratch), advance);
         assert_eq!(level(), 0);
-        // Glyph 17's pass over the deltas of its other points: a visit, 28
-        // axes, and the runs of 28 tuples.
+        // Glyph 17's pass over the deltas of its other points: a visit, and
+        // of 28 tuples an axis, the 8 units of applying one, its 4 phantom
+        // points, and the runs.
         assert_eq!(instance.advance(17, &mut scratch), advance);
-        let read = 16 * (1 + 28 + 28 * 2 * zeros.len() as u64);
+        let read = 16 * (1 + 28 * (1 + 8 + 4 + 2 * zeros.len() as u64));
         assert!(read > PHANTOM_DRAIN);
         assert_eq!(level(), read - PHANTOM_DRAIN);
         // Such reads turn the face hostile, which then loads neither: no
