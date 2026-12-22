@@ -5,12 +5,17 @@
 #![allow(dead_code)]
 
 mod check;
+mod compare;
 mod ledger;
 mod recipe;
 mod row;
+mod substitute;
 mod syllable;
 mod tags;
 mod work;
+
+#[cfg(test)]
+mod cases;
 
 use std::ops::Range;
 
@@ -558,6 +563,8 @@ struct Job<'a> {
     entry: u16,
     /// The number drawn last (`run.md`, Random alternates).
     drawn: u32,
+    /// The input of the rule at work, behind that of the rules that called it.
+    taken: Vec<Place>,
     /// The result: from the start of placing on, a glyph for each record, in
     /// the same order.
     placed: Vec<ShapedGlyph>,
@@ -598,6 +605,7 @@ impl<'a> Job<'a> {
             row: Row::new(gdef, work),
             entry: 0,
             drawn: 1,
+            taken: Vec::new(),
             placed: Vec::new(),
             scratch,
         }
@@ -742,7 +750,7 @@ mod tests {
     }
 
     /// A recipe of two entries for lookup 0, one of each table.
-    fn recipe() -> Recipe {
+    pub(super) fn recipe() -> Recipe {
         let entry = |inside, switches| Entry {
             lookup: 0,
             switches,

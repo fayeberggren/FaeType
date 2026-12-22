@@ -1,0 +1,62 @@
+# [L1] a ligature has the features and the flag of its first glyph; pieces have those of theirs
+../fonts/ligature-keeps.ttf;--show-flags;U+007A,U+0061,U+0062;[z=0+760|x0=1+770#1]
+../fonts/ligature-keeps.ttf;--show-flags;U+0063,U+0064,U+0065;[x0=0+770|x1=2+780#1|x2=2+790#1]
+../fonts/ligature-keeps.ttf;--show-flags --features=ss01[0:1];U+0061,U+0062,U+0065;[x3=0+800|x1=2+780|x2=2+790]
+../fonts/ligature-keeps.ttf;--show-flags --features=ss01[1:2];U+0061,U+0062,U+0065;[x0=0+770|x1=2+780|x2=2+790]
+../fonts/ligature-keeps.ttf;--show-flags --features=ss01[2:3];U+0061,U+0062,U+0065;[x0=0+770|x4=2+810|x5=2+820]
+# [L3] after `a b` made one glyph over marks: marks of one letter match together, of two not
+../fonts/member-both.ttf;--show-flags;U+0061,U+006D,U+0062,U+006E;[x0=0+770|m=0@-630,0+0|n=3@-640,0+0]
+../fonts/member-both.ttf;--show-flags;U+0061,U+006D,U+006E,U+0062;[x0=0+770|x1=0+780]
+../fonts/member-both.ttf;--show-flags;U+0061,U+0062,U+006D,U+006E;[x0=0+770|x1=2+780]
+# [L3] ... unless the lookup skips the ligature itself
+../fonts/member-ligature-skipped.ttf;--show-flags;U+0061,U+006D,U+0062,U+006E;[x0=0+770|x1=0+780]
+# [L3] ... which holds in GSUB only
+../fonts/member-context-skipped.ttf;--show-flags --features=ss01;U+0061,U+006D,U+0062,U+006E;[x0=0+770|x1=0+780|n=3+0#1]
+../fonts/member-context-skipped.ttf;--show-flags --features=ss02;U+0061,U+006D,U+0062,U+006E;[x0=0+770|m=0+0|n=3+0]
+../fonts/member-context-skipped.ttf;--show-flags --features=ss02;U+0061,U+006D,U+006E,U+0062;[x0=0+770|m=0@0,100+0|n=0+0]
+# [L4] a free first glyph takes no mark of another ligature, even when the ligature is skipped
+../fonts/member-free-first.ttf;--show-flags;U+0063,U+0061,U+006D,U+0062;[c=0+530|x0=1+770|m=1@-630,0+0]
+../fonts/member-free-first.ttf;--show-flags;U+0063,U+0061,U+0062,U+006D;[x1=0+780|x0=0+770]
+# [L4] the ligature itself takes its own marks
+../fonts/member-own.ttf;--show-flags;U+0061,U+006D,U+0062;[x1=0+780]
+# [L4] a context's input obeys both too, its lookahead does not
+../fonts/member-context.ttf;--show-flags --features=ss01;U+0061,U+006D,U+0062,U+006E;[x0=0+770|m=0@-630,0+0|n=3@-640,0+0]
+../fonts/member-context.ttf;--show-flags --features=ss02;U+0061,U+006D,U+0062,U+006E;[x0=0+770|x2=0+790|n=3@-640,0+0#1]
+# [L5] a base with marks makes no ligature that marks belong to
+../fonts/ligature-base-mark.ttf;--show-flags;U+0061,U+006E,U+006D,U+0070;[x1=0+780|x2=0+790]
+../fonts/ligature-base-mark.ttf;--show-flags;U+0061,U+006E,U+0062,U+0070;[x0=0+770|n=0@-640,0+0|p=3@-660,0+0]
+# [L2] a base with marks, here a ligature that GDEF calls a base: later marks of the row lose their letter, one stepped over keeps it
+../fonts/ligature-called-base.ttf;--show-flags;U+0061,U+006D,U+006E,U+0062;[x0=0+770|m=0@-670,700+0|n=0@-670,700+0]
+../fonts/ligature-called-base.ttf;--show-flags --features=ss01;U+0061,U+006D,U+006E,U+0062;[x5=0+820|n=0@-420,700+0]
+../fonts/ligature-called-base.ttf;--show-flags --features=ss02;U+0061,U+006D,U+006E,U+0062;[x5=0+820|m=0@-720,700+0]
+# [L6] letters of a ligature of ligatures: the marks attach by the new count
+../fonts/ligature-count.ttf;--show-flags;U+0061,U+0062,U+006D,U+0063,U+006F;[x2=0+790|m=0@-590,700+0|o=4@-490,700+0#1]
+../fonts/ligature-count.ttf;--show-flags;U+0061,U+006D,U+0062,U+006D,U+0063,U+006D,U+006F;[x2=0+790|m=0@-690,700+0|m=0@-590,700+0|m=5@-490,700+0#1|o=6@-490,700+0#1]
+../fonts/ligature-count.ttf;--show-flags;U+0062,U+006D,U+0063,U+006F,U+0061,U+006D;[x3=0+800|m=0@-700,700+0|o=0@-600,700+0|m=5@-500,700+0#1]
+# [L6] a ligature that GDEF does not call one brings one letter
+../fonts/ligature-counted-1.ttf;--show-flags;U+0061,U+006D,U+0062,U+006E,U+0063,U+006F;[x2=0+790|m=0@-690,700+0|n=0@-690,700+0|o=5@-490,700+0#1]
+../fonts/ligature-counted-2.ttf;--show-flags;U+0061,U+006D,U+0062,U+006E,U+0063,U+006F;[x2=0+790|m=0@-690,700+0|n=0@-590,700+0|o=5@-490,700+0#1]
+# [L6] a mark in several pieces, behind a glyph of two letters: the number of a later piece counts as its old letter
+../fonts/ligature-over-pieces.ttf;--show-flags;U+0061,U+0062,U+006D,U+0063;[x2=0+790|n=0@-590,700+0|o=0@-690,700+0|p=0@-590,700+0]
+# [L7] a replacement one to one, and by a ligature of one part, keeps the letter
+../fonts/ligature-over-pieces.ttf;--show-flags;U+0062,U+006E,U+0063,U+006F;[b=0+520|n=1+0|c=2+530|o=3+0]
+# [L7] a ligature of one part keeps the width of a replaced space, one of two parts does not
+../fonts/ligature-space.ttf;--show-flags;U+2003,U+0061;[x1=0+1000|a=1+510]
+../fonts/ligature-space.ttf;--show-flags;U+2003,U+2003,U+0061;[x2=0+790|a=2+510]
+# [L8] each letter of a ligature of 18 takes the mark behind it
+../fonts/ligature-many.ttf;--show-flags;U+0061,U+006D,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061;[x0=0+770|m=0@-760,700+0]
+../fonts/ligature-many.ttf;--show-flags;U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+006D,U+0061,U+0061,U+0061;[x0=0+770|m=0@-620,700+0]
+# FæType's own: each letter has a number of its own (L8)
+../fonts/ligature-many.ttf;--show-flags;U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+006D,U+0061,U+0061;[x0=0+770|m=0@-610,700+0]
+# FæType's own: each letter has a number of its own (L8)
+../fonts/ligature-many.ttf;--show-flags;U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+006D,U+0061;[x0=0+770|m=0@-600,700+0]
+../fonts/ligature-many.ttf;--show-flags;U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+006D;[x0=0+770|m=18@-590,700+0#1]
+# [L8] marks of the same letter of two ligatures are not one letter's, however many ligatures lie between
+../fonts/ligature-eighth.ttf;--show-flags;U+0061,U+006D,U+0062,U+0061,U+0062,U+0061,U+0062,U+0061,U+0062,U+0061,U+0062,U+0061,U+0062,U+0061,U+006D,U+0062;[x0=0+770|m=0+0|x0=3+770|x0=5+770|x0=7+770|x0=9+770|x0=11+770|x0=13+770|m=13+0]
+# FæType's own: the first ligature and the last are two (L8, L3)
+../fonts/ligature-eighth.ttf;--show-flags;U+0061,U+006D,U+0062,U+0061,U+0062,U+0061,U+0062,U+0061,U+0062,U+0061,U+0062,U+0061,U+0062,U+0061,U+0062,U+0061,U+006D,U+0062;[x0=0+770|m=0+0|x0=3+770|x0=5+770|x0=7+770|x0=9+770|x0=11+770|x0=13+770|x0=15+770|m=15+0]
+# [L9] a ligature that begins with a character of category Mn is a letter to later marks
+../fonts/ligature-mn-first.ttf;--show-flags;U+007A,U+0301,U+0061,U+0323;[z=0+760|x1=0+780|below=0@-640,-562+0]
+../fonts/ligature-mn-first.ttf;--show-flags;U+007A,U+0301,U+0323;[z=0+760|below=0@-825,-562+0|acute=0@-815,562+0]
+# [L10] pieces of a letter's mark stay with the letter
+../fonts/pieces-member.ttf;--show-flags;U+0061,U+006D,U+0062;[x0=0+770|n=0@-670,700+0|o=0@-670,700+0]

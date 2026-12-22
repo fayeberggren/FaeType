@@ -1,0 +1,26 @@
+# [L2] a base with a mark that is a ligature itself: the unbroken row behind that is at home in this mark loses its letter
+../fonts/letters-of-mark.ttf;--show-flags;U+0063,U+0061,U+006D,U+0062,U+006E;[x9=0+860|x8=0@-850,0+0]
+../fonts/letters-of-mark.ttf;--show-flags;U+0063,U+0061,U+006D,U+006F,U+0062,U+006E;[x9=0+860|m=0@-630,0+0|x8=0@-850,0+0]
+../fonts/letters-of-mark.ttf;--show-flags;U+0061,U+006D,U+0062,U+006E;[x7=0@-840,0+0|m=0@-630,0+0|n=3@-640,0+0]
+# [L6] a ligature takes a mark of its own: those behind that are at home in the same ligature move to the new one
+../fonts/letters-behind-mark.ttf;--show-flags;U+0061,U+006D,U+006E,U+0062;[x6=0+830]
+../fonts/letters-behind-mark.ttf;--show-flags;U+0061,U+0062,U+006D,U+006E;[x6=0+830]
+# [L6] a glyph stepped over has the number of its letter, whichever ligature gave it
+../fonts/letters-of-another.ttf;--show-flags;U+0065,U+006F,U+0066,U+0067,U+0063,U+0063,U+006D,U+0064,U+0062;[x6=0+830|o=0+0|x0=0+770|m=0+0]
+../fonts/letters-of-another.ttf;--show-flags;U+0065,U+0066,U+006F,U+0067,U+0063,U+0063,U+006D,U+0064,U+0062;[x6=0+830|o=0@0,100+0|x0=0+770|m=0+0]
+../fonts/letters-of-another.ttf;--show-flags;U+0065,U+006F,U+0066,U+0067,U+0063,U+006D,U+0063,U+0064,U+0062;[x6=0+830|o=0@0,100+0|x0=0+770|m=0+0]
+../fonts/letters-of-another.ttf;--show-flags;U+0065,U+0066,U+006F,U+0067,U+0063,U+006D,U+0063,U+0064,U+0062;[x6=0+830|o=0+0|x0=0+770|m=0+0]
+../fonts/letters-of-another.ttf;--show-flags;U+0065,U+0066,U+006F,U+0067,U+006D,U+0062;[x6=0+830|o=0+0|m=0+0]
+../fonts/letters-of-another.ttf;--show-flags;U+0065,U+0066,U+0067,U+006F,U+006D,U+0062;[x6=0+830|o=0@0,100+0|m=0+0]
+# [L3] a hidden glyph that the rule asks for, but of another letter, is not stepped over: it ends the match
+../fonts/letters-hidden-asked.ttf;--show-flags;U+0061,U+0062,U+006D,U+200D,U+006D,U+0063;[x2=0+790|n=0@-640,0+0|o=0@-650,0+0|space=0+0|n=0@-640,0+0|o=0@-650,0+0]
+../fonts/letters-hidden-asked.ttf;--show-flags;U+0061,U+0062,U+006D,U+006D,U+0063;[x2=0+790|n=0@-640,0+0|x9=0+860|n=0@-640,0+0|o=0@-650,0+0]
+../fonts/letters-hidden.ttf;--show-flags;U+0061,U+0062,U+006D,U+200D,U+006D,U+0063;[x2=0+790|n=0@-640,0+0|x9=0+860|space=0+0|n=0@-640,0+0|o=0@-650,0+0]
+# [R4] a null offset is a sequence of nothing: it deletes
+../fonts/null-sequence.ttf;--show-flags;U+0062,U+0061,U+0063;[x9=0+860|c=2+530]
+# [R3] null alternates, a null set of ligatures and a null ligature: the next one is tried
+../fonts/null-alternates.ttf;--show-flags;U+0062,U+0061,U+0063;[x9=0+860|x1=1+780|c=2+530]
+../fonts/null-ligatures.ttf;--show-flags;U+0062,U+0061,U+0063;[x9=0+860|x1=1+780|c=2+530]
+../fonts/null-ligature.ttf;--show-flags;U+0062,U+0061,U+0063;[x9=0+860|x1=1+780|c=2+530]
+# [R6] a null coverage covers nothing
+../fonts/null-coverage.ttf;--show-flags;U+0062,U+0061,U+0063;[x9=0+860|x2=1+790|c=2+530#1]

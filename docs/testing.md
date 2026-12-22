@@ -334,6 +334,7 @@ Third-party material that FæType contains is listed with its licence in
 | `tests/fonts/ComicNeue-Regular.ttf`, `ComicNeue-Bold.ttf` | Comic Neue, the same | OFL 1.1 (`tests/fonts/ComicNeue-OFL.txt`) |
 | `tests/data/pngsuite-rgba.gz` | libpng 1.6.59's decoding of every PngSuite image it accepts, the PNG references of `tests/images.rs` | PngSuite's free-use notice |
 | `tests/data/languages.txt` | The OpenType language system tags of each language code, worked out from the sources of `languages` apart from `tools/ucd-gen/`, for `src/shaper/tags.rs`'s unit test | As those sources (`THIRD-PARTY.txt`) |
+| `tests/data/shaping/` | Fonts of a few glyphs made to show single rules of shaping, and `.tests` files that give a font, options, a text and the glyphs expected, read by `src/shaper/cases.rs` | FæType's own |
 
 ### Fetched inputs
 

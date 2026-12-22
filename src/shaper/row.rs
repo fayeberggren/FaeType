@@ -233,9 +233,14 @@ impl<'a> Row<'a> {
     }
 
     /// Says that a break within `places` is unsafe: on each glyph whose cluster
-    /// isn't the lowest there. O(places), but if they begin where the last ones
-    /// did, O(those not yet seen, and those of a cluster that was the lowest).
+    /// isn't the lowest there. O(places), but O(1) if they lie within the last
+    /// ones, and if they begin where those did, O(those not yet seen, and those
+    /// of a cluster that was the lowest).
     pub fn flag(&mut self, places: Range<Place>) {
+        let last = &self.flagged.places;
+        if last.start <= places.start && places.end <= last.end {
+            return;
+        }
         if places.start != self.flagged.places.start {
             self.flagged = Flagged {
                 places: places.start..places.start,
@@ -316,7 +321,9 @@ impl<'a> Row<'a> {
     /// Puts `glyph` at `place`, as a lookup of `GSUB` that replaces one glyph by
     /// one.
     pub fn change(&mut self, place: Place, glyph: u16) {
-        self.edit(1);
+        // The clusters stay, and so does what was flagged last.
+        self.work.charge(1);
+        self.stepped = 0..0;
         self.replace(place, glyph, self[place].class);
     }
 

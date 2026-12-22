@@ -1,0 +1,53 @@
+# [N1] the first rule that matches ends the search, with or without lookups
+../fonts/rule-first.ttf;--show-flags;U+0061,U+0062,U+0061,U+0063;[a=0+510|b=1+520#1|x1=2+780|c=3+530]
+# [N2] a rule that counts 0 input glyphs, and a null rule, match the glyph and do nothing
+../fonts/rule-first.ttf;--show-flags --features=-calt,ss01;U+0061,U+0062;[a=0+510|b=1+520]
+../fonts/rule-first.ttf;--show-flags --features=-calt,ss02;U+0061,U+0062;[a=0+510|b=1+520]
+../fonts/rule-first.ttf;--show-flags --features=-calt,ss03;U+0061,U+0062;[x1=0+780|b=1+520]
+# [N1] ... and the glyphs that such a rule took begin no other
+../fonts/rule-taken.ttf;--show-flags;U+0062,U+0063;[x1=0+780|c=1+530#1]
+../fonts/rule-taken.ttf;--show-flags;U+0061,U+0062,U+0063;[a=0+510|b=1+520#1|c=2+530]
+# [N3] after a match the search goes on behind the last input glyph
+../fonts/rule-resume.ttf;--show-flags;U+0061,U+0061,U+0061;[x1=0+780|a=1+510#1|a=2+510]
+../fonts/rule-resume.ttf;--show-flags;U+0061,U+006D,U+0061,U+0061,U+0061;[x1=0+780|m=1@-630,0+0#1|a=2+510#1|x1=3+780|a=4+510#1]
+# [N3] ... in GPOS too: the second glyph of `a b` does not begin `b c`
+../fonts/rule-resume-positions.ttf;--show-flags --features=ss01;U+0062,U+0063;[b=0+620|c=1+530#1]
+../fonts/rule-resume-positions.ttf;--show-flags --features=ss01;U+0061,U+0062,U+0063;[a=0+610|b=1+520#1|c=2+530]
+# [N4] a longer result: the new glyphs take the positions behind the record's own
+../fonts/grow-first.ttf;--show-flags;U+0061,U+0062,U+0063;[x0=0+770|x4=0+810|x5=1+820#1|x6=2+830#1]
+../fonts/grow-middle.ttf;--show-flags;U+0061,U+0062,U+0063;[x4=0+810|x0=1+770#1|x1=1+780#1|x5=1+820#1|x6=2+830#1]
+# [N4] glyphs that the context stepped over have no position
+../fonts/grow-marks.ttf;--show-flags;U+0061,U+006D,U+0062,U+006D,U+0063;[x0=0+770|x4=0+810|m=1@-630,0+0#1|x5=2+820#1|m=3@-630,0+0#1|x6=4+830#1]
+# [N5] a shorter result takes the positions behind the record's own, whichever glyph went
+../fonts/shrink-ligature.ttf;--show-flags;U+0061,U+0062,U+0063,U+0063;[x0=0+770|x4=2+810#1|c=3+530]
+../fonts/shrink-delete.ttf;--show-flags;U+0061,U+0062,U+0063;[x4=0+810|x5=2+820#1]
+../fonts/shrink-unmatched.ttf;--show-flags;U+0061,U+006D,U+0062,U+0063;[x6=0+830|b=2+520#1|x4=3+810#1]
+../fonts/shrink-unmatched.ttf;--show-flags;U+0061,U+0062,U+0063;[x6=0+830|x4=1+810#1|x5=2+820#1]
+../fonts/shrink-last.ttf;--show-flags;U+0061,U+0062,U+0063;[a=0+510|x5=1+820#1]
+../fonts/shrink-last.ttf;--show-flags;U+0061,U+0062,U+0063,U+0062;[a=0+510|x5=1+820#1|x4=3+810]
+# [N6] a nested ligature that reaches past the input: the search goes on at the ligature itself
+../fonts/nested-beyond.ttf;--show-flags --features=ss01;U+0061,U+0062,U+0063,U+0064;[a=0+510|x1=1+780#1|d=3+540#1]
+../fonts/nested-beyond.ttf;--show-flags --features=ss01;U+0061,U+0062,U+0063;[a=0+510|x1=1+780#1]
+../fonts/nested-beyond.ttf;--show-flags --features=ss02;U+0061,U+0062;[x2=0+790]
+# [N7] records out of order run in the order listed; one past the input is passed over
+../fonts/records.ttf;--show-flags;U+0061,U+0062,U+0063;[x1=0+780|x4=1+810#1|c=2+530]
+# [N8] a nested reverse chaining lookup does nothing
+../fonts/nested-reverse.ttf;--show-flags --features=ss01;U+0061;[a=0+510]
+../fonts/nested-reverse.ttf;--show-flags --features=ss02;U+0061;[x1=0+780]
+# [N9] eight levels of nesting
+../fonts/nested-8.ttf;--show-flags;U+0061,U+0062;[x1=0+780|x2=1+790]
+# [N9] a lookup that calls itself without end: the last level goes on with its next record, and later lookups run
+# FæType's own: the call past the last level does nothing, and the run goes on (N9)
+../fonts/nested-endless.ttf;--show-flags;U+0061,U+0062;[x1=0+780|x2=1+790]
+# [N9] ... whether or not the run holds the glyph that it begins at
+../fonts/nested-endless-alone.ttf;--show-flags;U+0062,U+0062;[x1=0+780|x1=1+780]
+# FæType's own: the call past the last level does nothing, and the run goes on (N9)
+../fonts/nested-endless-alone.ttf;--show-flags;U+0061,U+0062;[a=0+510|x1=1+780]
+# [N10] rules of 60 and of 100 input glyphs
+../fonts/input-long.ttf;--show-flags --features=ss01;U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061;[x1=0+780]
+# FæType's own: an input of any length matches (N10)
+../fonts/input-long.ttf;--show-flags --features=ss02;U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061;[x1=0+780]
+# [N10] growth to 60 positions and to 100: the records behind it name the first and the last
+../fonts/grow-long.ttf;--show-flags --features=ss01;U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0062;[x4=0+810|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|a=1+510#1|a=2+510#1|a=3+510#1|a=4+510#1|a=5+510#1|a=6+510#1|a=7+510#1|a=8+510#1|a=9+510#1|a=10+510#1|a=11+510#1|a=12+510#1|a=13+510#1|a=14+510#1|a=15+510#1|a=16+510#1|a=17+510#1|a=18+510#1|x5=19+820#1]
+# FæType's own: the positions have no limit (N10)
+../fonts/grow-long.ttf;--show-flags --features=ss02;U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0062;[x4=0+810|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|x3=0+800|a=1+510#1|a=2+510#1|a=3+510#1|a=4+510#1|a=5+510#1|a=6+510#1|a=7+510#1|a=8+510#1|a=9+510#1|a=10+510#1|a=11+510#1|a=12+510#1|a=13+510#1|a=14+510#1|a=15+510#1|a=16+510#1|a=17+510#1|a=18+510#1|x5=19+820#1]

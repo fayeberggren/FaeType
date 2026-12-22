@@ -1,0 +1,61 @@
+# [S2] a set decides alone; the attachment class beside it counts for nothing
+../fonts/flags.ttf;--show-flags --features=ss01;U+007A,U+006E,U+007A;[x1=0+780|n=0@-640,0+0]
+../fonts/flags.ttf;--show-flags --features=ss01;U+007A,U+006D,U+007A;[z=0+760|m=1@-630,0+0|z=2+760]
+# [S2] a set that GDEF does not have counts as no set: the attachment class decides
+../fonts/flags.ttf;--show-flags --features=ss02;U+007A,U+006D,U+007A;[x1=0+780|m=0@-630,0+0]
+../fonts/flags.ttf;--show-flags --features=ss02;U+007A,U+006E,U+007A;[z=0+760|n=1@-640,0+0|z=2+760]
+../fonts/flags.ttf;--show-flags --features=ss05;U+007A,U+006D,U+007A;[z=0+760|m=1@-630,0+0|z=2+760]
+# [S2] ignoring marks skips the marks of the set too
+../fonts/flags.ttf;--show-flags --features=ss03;U+007A,U+006D,U+007A;[x1=0+780|m=0@-630,0+0]
+# [S2] an attachment class alone
+../fonts/flags.ttf;--show-flags --features=ss04;U+007A,U+006D,U+007A;[x1=0+780|m=0@-630,0+0]
+../fonts/flags.ttf;--show-flags --features=ss04;U+007A,U+006E,U+007A;[z=0+760|n=1@-640,0+0|z=2+760]
+# [S3] a nested lookup's flags do not keep it from its own glyph, only from later ones
+../fonts/nested-flags.ttf;--show-flags --features=ss01;U+0061,U+0062,U+0063,U+006D;[a=0+510|x1=1+780#1|c=1+530#1]
+../fonts/nested-flags.ttf;--show-flags --features=ss02;U+0061,U+0062;[a=0+510|x2=1+790#1]
+# [S4] every input glyph needs the feature, backtrack and lookahead do not
+../fonts/ranges.ttf;--show-flags --features=ss01[0:1];U+0061,U+0062;[a=0+510|b=1+520]
+../fonts/ranges.ttf;--show-flags --features=ss01[0:2];U+0061,U+0062;[x1=0+780]
+../fonts/ranges.ttf;--show-flags --features=ss02[0:1];U+0061,U+0062;[x2=0+790|b=1+520#1]
+# [S4] a skippable hidden character without the feature is stepped over
+../fonts/ranges.ttf;--show-flags --features=ss01[0:1],ss01[2:3];U+0061,U+2060,U+0062;[x1=0+780|space=0+0]
+# [S5] ZWNJ, ZWJ, word joiner, tag character: a ligature's input
+../fonts/hidden.ttf;--show-flags;U+0061,U+200C,U+0062;[a=0+510|space=1+0|b=2+520]
+../fonts/hidden.ttf;--show-flags;U+0061,U+200D,U+0062;[x1=0+780|space=0+0]
+../fonts/hidden.ttf;--show-flags;U+0061,U+2060,U+0062;[x1=0+780|space=0+0]
+../fonts/hidden.ttf;--show-flags;U+0061,U+E0061,U+0062;[a=0+510|space=0+0|b=2+520]
+# [S5] a context's input
+../fonts/hidden.ttf;--show-flags;U+0063,U+200C,U+0064;[c=0+530|space=1+0|d=2+540]
+../fonts/hidden.ttf;--show-flags;U+0063,U+200D,U+0064;[c=0+530|space=0+0|x2=2+790#1]
+../fonts/hidden.ttf;--show-flags;U+0063,U+2060,U+0064;[c=0+530|space=1+0#1|x2=2+790#1]
+../fonts/hidden.ttf;--show-flags;U+0063,U+E0061,U+0064;[c=0+530|space=0+0|d=2+540]
+# [S5] backtrack and lookahead
+../fonts/hidden.ttf;--show-flags;U+0065,U+200C,U+0066,U+200C,U+0067;[e=0+550|space=1+0#1|x3=2+800#1|space=3+0#1|g=4+570#1]
+../fonts/hidden.ttf;--show-flags;U+0065,U+200D,U+0066,U+200D,U+0067;[e=0+550|space=0+0|x3=2+800#1|space=2+0#1|g=4+570#1]
+../fonts/hidden.ttf;--show-flags;U+0065,U+2060,U+0066,U+2060,U+0067;[e=0+550|space=1+0#1|x3=2+800#1|space=3+0#1|g=4+570#1]
+../fonts/hidden.ttf;--show-flags;U+0065,U+E0061,U+0066,U+E0061,U+0067;[e=0+550|space=0+0|f=2+560|space=2+0|g=4+570]
+# [S5] a hidden character that the rule asks for is matched, not stepped over
+../fonts/hidden.ttf;--show-flags --features=ss01;U+0068,U+200C,U+0069;[h=0+580|space=1+0#1|x4=2+810#1]
+../fonts/hidden.ttf;--show-flags --features=ss01;U+0068,U+200D,U+0069;[h=0+580|space=0+0|x4=2+810#1]
+# [S5] a CGJ between letters is stepped over
+../fonts/hidden.ttf;--show-flags;U+0061,U+034F,U+0062;[x1=0+780|space=0+0]
+# [S5] positions: all are skippable, but ZWJ not under mark
+../fonts/hidden.ttf;--show-flags;U+0071,U+200C,U+0072;[q=0+770|space=1+0#1|r=2+680#1]
+../fonts/hidden.ttf;--show-flags;U+0071,U+200D,U+0072;[q=0+770|space=0+0|r=2+680#1]
+../fonts/hidden.ttf;--show-flags;U+0071,U+2060,U+0072;[q=0+770|space=1+0#1|r=2+680#1]
+../fonts/hidden.ttf;--show-flags;U+0071,U+E0061,U+0072;[q=0+770|space=0+0|r=2+680#1]
+../fonts/hidden.ttf;--show-flags;U+0073,U+200C,U+0074;[s=0+790|space=1+0#1|t=2+700#1]
+../fonts/hidden.ttf;--show-flags;U+0073,U+200D,U+0074;[s=0+690|space=0+0|t=2+700]
+# [S5] a CGJ between marks: stepped over only when it does not hold them in their order
+../fonts/hidden-cgj.ttf;--show-flags;U+0061,U+0301,U+034F,U+0323;[a=0+510|acute=0@-690,562+0|space=0+0|below=0@-700,-562+0]
+../fonts/hidden-cgj.ttf;--show-flags;U+0061,U+0323,U+034F,U+0301;[a=0+510|x2=0@-650,-562+0|space=0+0]
+../fonts/hidden-cgj.ttf;--show-flags;U+0061,U+0301,U+034F,U+0300;[a=0+510|x3=0@-655,562+0|space=0+0]
+# [S5] a rule by classes that asks for class 0 takes a hidden character that no class lists
+../fonts/hidden-class.ttf;--show-flags;U+0061,U+0062;[a=0+510|b=1+520]
+../fonts/hidden-class.ttf;--show-flags;U+0061,U+0063;[a=0+510|x2=1+790#1]
+../fonts/hidden-class.ttf;--show-flags;U+0061,U+200D,U+0062;[a=0+510|x3=0+800|b=2+520]
+../fonts/hidden-class.ttf;--show-flags;U+0061,U+200D,U+0063;[a=0+510|x3=0+800|c=2+530]
+# [S6] a hidden character that a lookup replaced is an ordinary glyph
+../fonts/hidden-replaced.ttf;--show-flags;U+0061,U+200D,U+0062;[a=0+510|zwj=0+930|b=2+520]
+../fonts/hidden-replaced.ttf;--show-flags;U+0061,U+034F,U+0062;[a=0+510|x3=0+800|b=2+520]
+../fonts/hidden-replaced.ttf;--show-flags;U+0061,U+200C,U+0062;[a=0+510|zwnj=1+940|b=2+520]
