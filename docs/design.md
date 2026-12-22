@@ -3174,7 +3174,8 @@ with its reason.
 | Files that the suites' own `DISABLED` lists name | All but `CMAP-3.tests`, whose Mac OS Turkish `cmap` FæType maps |
 | Lines for other backends, for fonts that FæType rejects, and for features of `morx` faces | — |
 | `FeatureVariations` 1.1's lookup variations | OpenType 1.9 does not define them |
-| Lines that remove default-ignorables present in their input, and the extents of colour glyphs | — |
+| Lines that remove default-ignorables present in their input | — |
+| The extents, not the glyphs and positions, of lines on a colour face | HarfBuzz gives the bounds of a glyph's bitmap or picture, and FæType its outline's |
 | Eight lines with a `--font-size` | One with a size per axis. Two of a varied face, whose `GPOS` deltas HarfBuzz rounds at the scaled size. Five of a stretched mark, whose copies' overlap it rounds there or, at a negative size, turns into a gap |
 
 FæType shapes in font units. Other lines at a `--font-size` take HarfBuzz's

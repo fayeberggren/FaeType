@@ -573,8 +573,8 @@ pub struct FaceMetrics {
     pub cap_height: Option<f32>,
 }
 
-/// A glyph's extents in font units: its left side and top from the pen,
-/// its width, and its height, negative downward.
+/// The extents of a glyph's outline in font units: its left side and top
+/// from the pen, its width, and its height, negative downward.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Extents {
     pub x_bearing: i32,
@@ -1587,17 +1587,19 @@ impl FaceInstance {
         Ok(info)
     }
 
-    /// The extents of `glyph` in font units, as HarfBuzz gives them: for a
-    /// `glyf` glyph at the default location, its header's bounds with
-    /// `hmtx`'s left side bearing; otherwise the bounds of its outline's
-    /// points but the start of a contour that draws nothing, rounded
-    /// outward, the load going into the face's [`Meter::Raster`] strain. A
-    /// glyph flat in one axis, as a line is, has a bearing and size of zero
-    /// there, and a varied `glyf` glyph then in the other too; an empty
-    /// glyph has zero in both. A flat part of an accented CFF glyph counts,
-    /// where HarfBuzz leaves it out. `None` when the face has no outlines,
-    /// the outline fails, or a hostile face would load it. O(the outline's
-    /// points).
+    /// The extents of the outline of `glyph` in font units, as HarfBuzz
+    /// gives them for a glyph it draws from its outline: for a `glyf` glyph
+    /// at the default location, its header's bounds with `hmtx`'s left side
+    /// bearing; otherwise the bounds of its outline's points but the start
+    /// of a contour that draws nothing, rounded outward, the load going
+    /// into the face's [`Meter::Raster`] strain. A glyph flat in one axis,
+    /// as a line is, has a bearing and size of zero there, and a varied
+    /// `glyf` glyph then in the other too; an empty glyph has zero in both.
+    /// A flat part of an accented CFF glyph counts, where HarfBuzz leaves
+    /// it out. A bitmap or colour picture that the glyph draws as does not
+    /// count, where HarfBuzz gives its bounds. `None` when the face has no
+    /// outlines, the outline fails, or a hostile face would load it. O(the
+    /// outline's points).
     pub fn extents(&self, glyph: u16, scratch: &mut Scratch) -> Option<Extents> {
         let face = &self.0.face;
         if glyph >= face.glyph_count || matches!(face.outlines, Outlines::None) {

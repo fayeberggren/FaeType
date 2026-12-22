@@ -15,8 +15,10 @@
 //! FæType shapes in font units; at `--font-size`, the
 //! suite scales the result by HarfBuzz's fixed-point rule, rounding a
 //! left-to-right mark's offset before its base's advance is taken off it
-//! as HarfBuzz does, which matches HarfBuzz but for `EXCLUDED_LINES`.
-//! Without the data the suite prints "not run".
+//! as HarfBuzz does, which matches HarfBuzz but for `EXCLUDED_LINES`. The
+//! extents a line expects of a colour face's glyphs, those of the bitmaps
+//! and pictures they draw, are left out of the comparison: FæType gives
+//! extents of outlines. Without the data the suite prints "not run".
 
 mod common;
 
@@ -566,6 +568,15 @@ fn serialize(
     out
 }
 
+/// `glyphs`, in `hb-shape`'s text format, without the extents that
+/// `--show-extents` adds to each glyph. O(bytes).
+fn without_extents(glyphs: &str) -> String {
+    glyphs
+        .split('<')
+        .map(|part| part.split_once('>').map_or(part, |(_, rest)| rest))
+        .collect()
+}
+
 /// Runs one test line. O(the line's shaping).
 fn run_line(fonts: &mut Fonts, dir: &Path, line: &str) -> Outcome {
     let fields: Vec<&str> = line.splitn(4, ';').collect();
@@ -651,14 +662,14 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str) -> Outcome {
         return Outcome::Fail(format!("{font} does not open"));
     };
     let color = [b"COLR", b"CBDT", b"sbix", b"SVG "];
+    let mut expected = only_unsafe_to_break(expected.trim());
     if options.show_extents
         && color
             .iter()
             .any(|t| face.font().table(Tag::new(t)).is_some())
     {
-        return Outcome::Skip(
-            "the extents of color glyphs, here those of their outlines (design.md, Tests)".into(),
-        );
+        options.show_extents = false;
+        expected = without_extents(&expected);
     }
     // `--font-size` scales positions by HarfBuzz's fixed-point rule,
     // applied here to glyph's font units; a size per axis is not emulated.
@@ -772,7 +783,7 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str) -> Outcome {
     let scale = scale.unwrap_or(65_536);
     let actual = serialize(&shaped, &names, &options, &cluster_of, &instance, scale);
     // `*` expects any output: the line checks that shaping ends.
-    if actual == only_unsafe_to_break(expected.trim()) || expected.trim() == "*" {
+    if actual == expected || expected == "*" {
         Outcome::Pass
     } else {
         Outcome::Fail(format!(
@@ -782,7 +793,7 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str) -> Outcome {
                 .map(|u| format!("U+{u:04X}"))
                 .collect::<Vec<_>>()
                 .join(","),
-            expected.trim()
+            expected
         ))
     }
 }
