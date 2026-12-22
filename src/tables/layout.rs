@@ -658,21 +658,21 @@ impl<'a> Gdef<'a> {
             .unwrap_or(0)
     }
 
+    /// The coverage table of mark glyph set `set`, an empty one for an offset
+    /// that is null or past the table; `None` past the last set. O(1).
+    pub fn mark_set(&self, set: u16) -> Option<&'a [u8]> {
+        let data = self.mark_sets.filter(|_| set < self.mark_set_count())?;
+        let table = match u32_at(data, 4 + 4 * usize::from(set)) {
+            Ok(0) | Err(_) => None,
+            Ok(offset) => from(data, offset as usize).ok(),
+        };
+        Some(table.unwrap_or(&[]))
+    }
+
     /// Whether mark glyph set `set` covers `glyph`. O(log n).
     pub fn mark_set_covers(&self, set: u16, glyph: u16) -> bool {
-        let Some(data) = self.mark_sets else {
-            return false;
-        };
-        if set >= self.mark_set_count() {
-            return false;
-        }
-        let Ok(offset) = u32_at(data, 4 + 4 * usize::from(set)) else {
-            return false;
-        };
-        from(data, offset as usize)
-            .ok()
-            .and_then(|coverage_table| coverage(coverage_table, glyph))
-            .is_some()
+        self.mark_set(set)
+            .is_some_and(|table| coverage(table, glyph).is_some())
     }
 }
 

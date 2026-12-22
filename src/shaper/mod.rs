@@ -1,0 +1,845 @@
+//! The shaper: turns a run of text into placed glyphs, for every script. Here
+//! stand the types that more than one of its parts names.
+
+// Nothing outside this folder calls it yet.
+#![allow(dead_code)]
+
+mod ledger;
+mod row;
+mod work;
+
+use std::ops::Range;
+
+use self::row::Row;
+use self::work::Work;
+use crate::face::{FaceInstance, Scratch};
+use crate::tables::Tag;
+use crate::tables::layout::{Gdef, coverage, flag, glyph_class};
+use crate::unicode::props::Script;
+
+/// The characters on each side of a run that its glyphs can depend on.
+pub const CONTEXT: usize = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Direction {
+    LeftToRight,
+    RightToLeft,
+}
+
+/// A feature set to `value`: 0 is off, and any other is on or picks an
+/// alternate.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Feature {
+    pub tag: Tag,
+    pub value: u32,
+    /// Bytes from the run's start, or `None` for the whole run.
+    pub range: Option<Range<u32>>,
+}
+
+impl Feature {
+    /// `tag` set to `value` for the whole run.
+    pub fn new(tag: &[u8; 4], value: u32) -> Feature {
+        Feature {
+            tag: Tag::new(tag),
+            value,
+            range: None,
+        }
+    }
+}
+
+/// A run of text in one script, language and direction.
+#[derive(Clone, Debug)]
+pub struct Run<'a> {
+    /// The run with the text around it.
+    pub text: &'a str,
+    /// The run's bytes in `text`, on character boundaries.
+    pub range: Range<usize>,
+    pub script: Script,
+    /// A BCP 47 tag, or nothing.
+    pub language: &'a str,
+    /// The direction that the text is read in.
+    pub direction: Direction,
+    /// Pixels per em for device tables, 0 for none.
+    pub size: u16,
+}
+
+/// A glyph of the result, in font units, y upwards.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShapedGlyph {
+    pub glyph: u16,
+    /// Bytes from the run's start to the first character of its cluster.
+    pub cluster: u32,
+    pub x_advance: i32,
+    pub y_advance: i32,
+    pub x_offset: i32,
+    pub y_offset: i32,
+    /// Whether the text can't be cut before its cluster and its halves shaped
+    /// alone.
+    pub unsafe_to_break: bool,
+}
+
+/// A glyph's place in the row, from 0. An edit moves the places behind it, so
+/// hold one of those as its distance from the row's end.
+type Place = usize;
+
+/// A glyph of the row, and all that its shaping remembers of it. Only
+/// `row.rs` writes one that stands in the row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Record {
+    /// What it was read from. A ligature keeps its first one.
+    character: char,
+    /// The cluster, as a byte offset in the run.
+    cluster: u32,
+    /// Bit by bit the [`Setting`]s that are on here.
+    switches: u32,
+    /// In font units, or [`UNKNOWN`] once the glyph has changed.
+    advance: i32,
+    glyph: u16,
+    home: Home,
+    /// What its pair with the next glyph adds to its advance.
+    sum: i16,
+    /// Of [`glyph_class`], or 0. An inserted circle has none.
+    class: u8,
+    /// The mark attachment class, 0 past 255 as no flag names those.
+    attachment: u8,
+    /// What it is hidden as, a bit of [`hidden`], or 0 if it is drawn.
+    hidden: u8,
+    /// What the script takes the character for.
+    kind: u8,
+    /// Its place in the script's order of a syllable.
+    rank: u8,
+    /// The number of its syllable, counted on through the run from 0 again
+    /// after 255: compare neighbours only.
+    syllable: u8,
+    syllable_type: u8,
+    /// Bits of [`history`].
+    history: u8,
+}
+
+const _: () = assert!(size_of::<Record>() == 32);
+
+/// The advance that a glyph has to be asked for.
+const UNKNOWN: i32 = i32::MIN;
+
+impl Record {
+    /// Whether all of `bits` of [`history`] hold.
+    fn is(&self, bits: u8) -> bool {
+        self.history & bits == bits
+    }
+
+    fn is_mark(&self) -> bool {
+        u16::from(self.class) == glyph_class::MARK
+    }
+}
+
+/// Which ligature a glyph is or belongs to, or which piece it is (L2 to L10,
+/// A3). Two glyphs at home have the same home if these are equal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Home {
+    /// A number for each ligature of the run from 1, or 0 for none.
+    ligature: u16,
+    /// At home in a ligature, the letter it belongs to, from 1. Else its
+    /// number as a piece, 0 for the first and for what is no piece.
+    letter: u8,
+    /// How many letters it has if it is the ligature itself, else 0.
+    letters: u8,
+}
+
+impl Home {
+    fn is_ligature(self) -> bool {
+        self.letters != 0
+    }
+
+    /// Whether it belongs to a letter of a ligature.
+    fn is_home(self) -> bool {
+        self.ligature != 0 && self.letters == 0
+    }
+}
+
+/// What a glyph that isn't drawn is hidden as, a bit each. A lookup of `GSUB`
+/// that replaces the glyph clears them (S6), `morx` doesn't (D4).
+mod hidden {
+    pub const ZWJ: u8 = 1;
+    pub const ZWNJ: u8 = 1 << 1;
+    /// What `GSUB` never steps over: Mongolian selectors, tags, and a CGJ that
+    /// blocks a reordering.
+    pub const FIXED: u8 = 1 << 2;
+    pub const OTHER: u8 = 1 << 3;
+}
+
+/// What became of a glyph, a bit each.
+mod history {
+    /// Glyph, class and advance are those of its character.
+    pub const AS_READ: u8 = 1;
+    /// A lookup of `GSUB` replaced it, since a script last cleared this.
+    pub const REPLACED: u8 = 1 << 1;
+    /// It came from a ligature of two or more parts (G5).
+    pub const LIGATED: u8 = 1 << 2;
+    /// It came from one glyph that became several (G5).
+    pub const PIECE: u8 = 1 << 3;
+    /// A break before it is unsafe.
+    pub const UNSAFE: u8 = 1 << 4;
+    /// The rule for missing spaces gave its advance.
+    pub const SPACE: u8 = 1 << 5;
+    /// It is the dotted circle of a broken syllable, and no lookup has
+    /// replaced it.
+    pub const CIRCLE: u8 = 1 << 6;
+    /// No entry of the recipe begins at it.
+    pub const INERT: u8 = 1 << 7;
+}
+
+/// A syllable as it was cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Syllable {
+    start: Place,
+    end: Place,
+    syllable_type: u8,
+}
+
+/// The automaton of a script's syllables, a constant that `ucd-gen` makes.
+struct Automaton {
+    /// How many kinds it tells apart.
+    kinds: usize,
+    /// The state behind each state and kind, `kinds` of them for a state.
+    /// State 0 is the first one. Nothing leads back to it, so as a value it
+    /// ends the match.
+    next: &'static [u8],
+    /// The type of a syllable that ends in each state, from 1, or 0.
+    ends: &'static [u8],
+}
+
+/// What a lookup sees of the row (S1 to S7).
+#[derive(Clone, Copy, Debug)]
+struct View<'a> {
+    /// The lookup's flags.
+    flags: u16,
+    /// The coverage of the mark filtering set that they name, if `GDEF` has it.
+    marks: Option<&'a [u8]>,
+    /// The bits of [`hidden`] that may be stepped over.
+    pass: u8,
+    /// Whether it ends with the syllable.
+    inside: bool,
+    /// The switches asked for, of which one has to be on, or 0 for none.
+    switches: u32,
+}
+
+impl View<'_> {
+    /// Whether the flags pass over the glyph (G1, S2). O(log marks).
+    fn passes(&self, record: &Record) -> bool {
+        match u16::from(record.class) {
+            glyph_class::BASE => self.flags & flag::IGNORE_BASE_GLYPHS != 0,
+            glyph_class::LIGATURE => self.flags & flag::IGNORE_LIGATURES != 0,
+            glyph_class::MARK if self.flags & flag::IGNORE_MARKS != 0 => true,
+            glyph_class::MARK => match (self.marks, self.flags >> 8) {
+                (Some(marks), _) => coverage(marks, record.glyph).is_none(),
+                (None, 0) => false,
+                (None, class) => u16::from(record.attachment) != class,
+            },
+            _ => false,
+        }
+    }
+
+    /// Whether it may be stepped over where the rule asks for another (S5).
+    fn may_pass(&self, record: &Record) -> bool {
+        self.pass & record.hidden != 0
+    }
+
+    /// Whether a switch asked for is on (S4).
+    fn is_on(&self, record: &Record) -> bool {
+        self.switches == 0 || self.switches & record.switches != 0
+    }
+}
+
+/// The next glyph that the flags don't pass over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seen {
+    /// The row or the syllable ends first.
+    End,
+    /// `may_pass` and `on` are what the view's [`View::may_pass`] and
+    /// [`View::is_on`] say of it.
+    At {
+        place: Place,
+        may_pass: bool,
+        on: bool,
+    },
+}
+
+/// What a try of a lookup at a glyph did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Tried {
+    /// Whether a subtable applied, whatever it changed.
+    matched: bool,
+    saw: Saw,
+    /// Where the pass goes on if it matched (N6).
+    on: Place,
+    /// What it added to the glyph's advance, if that is all it did.
+    sum: i16,
+}
+
+/// The farthest thing that a try asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Saw {
+    /// The glyph itself.
+    First,
+    /// The record directly behind it, or that there is none.
+    Next,
+    /// Anything else.
+    More,
+}
+
+/// Whether a font has a form for a row of glyphs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Form {
+    None,
+    /// Only by rules that ask for neighbours too.
+    Among,
+    /// Wherever the glyphs stand.
+    Alone,
+}
+
+/// What the check of a face's tables found. It stays with the face.
+#[derive(Debug, Default)]
+struct Checked {
+    /// `None` for a table that is missing or doesn't count (T1).
+    gsub: Option<Lookups>,
+    gpos: Option<Lookups>,
+    /// Whether `GDEF` counts (T4).
+    gdef: bool,
+}
+
+/// The lookups of a table that counts. Offsets are from the table's start.
+#[derive(Debug, Default)]
+struct Lookups {
+    list: Vec<Lookup>,
+    /// Those of one lookup side by side, in order.
+    subtables: Vec<Subtable>,
+    /// Whether a lookup is of type 3.
+    has_type_3: bool,
+    /// Whether a device table asks for a size.
+    sized: bool,
+}
+
+impl Lookups {
+    fn subtables_of(&self, lookup: &Lookup) -> &[Subtable] {
+        let first = lookup.first as usize;
+        &self.subtables[first..first + usize::from(lookup.count)]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Lookup {
+    /// The type, for an extension the one that it leads to.
+    kind: u8,
+    flags: u16,
+    mark_set: u16,
+    /// Its first subtable in [`Lookups::subtables`], and their number.
+    first: u32,
+    count: u16,
+    /// Whether it is of type 2 and no subtable has a second value format.
+    plain: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Subtable {
+    /// Where it stands, for an extension the one that it leads to.
+    at: u32,
+    /// Where the coverage of the glyphs that it begins at stands, or `None`
+    /// if it begins at no glyph (T3).
+    coverage: Option<std::num::NonZeroU32>,
+}
+
+/// A table that counts, with its bytes.
+#[derive(Clone, Copy)]
+struct Layout<'a> {
+    data: &'a [u8],
+    lookups: &'a Lookups,
+}
+
+/// The shapers of `shaping.md`, step 3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Shaper {
+    Default,
+    /// Arabic and Syriac.
+    Arabic,
+    Hangul,
+    Hebrew,
+    Indic,
+    Khmer,
+    Myanmar,
+    Thai,
+    Universal,
+}
+
+/// A script's part in shaping, a constant.
+struct Part {
+    shaper: Shaper,
+    /// What it asks of `GSUB` behind the features that come first for every
+    /// run. The features of `run.md` that it doesn't name join its last stage.
+    stages: &'static [Stage],
+    /// Features that are always on or never, whatever the caller sets.
+    fixed: &'static [(&'static [u8; 4], bool)],
+    /// The kind and the rank that a character is read with.
+    kind: fn(char) -> [u8; 2],
+    /// Whether a character goes on from the letter before it, beside those that
+    /// do in every script.
+    goes_on: fn(char) -> bool,
+    /// Puts other characters in the place of a letter's, before the general
+    /// rules: records without a glyph.
+    rewrite: Option<fn(&mut Job, &mut Vec<Record>)>,
+    /// How its syllables are cut, if it has any.
+    automaton: Option<&'static Automaton>,
+    /// What it does to the whole row behind the cut, before every lookup.
+    first: &'static [Step],
+    /// What it does to the placed glyphs, before clusters share their flag.
+    last: Option<Step>,
+}
+
+/// Features whose lookups run together, and what the script does then.
+struct Stage {
+    asks: &'static [Ask],
+    then: Option<Step>,
+}
+
+/// Features that a stage asks for in one way.
+struct Ask {
+    tags: &'static [&'static [u8; 4]],
+    /// Whether a match stays inside a syllable.
+    inside: bool,
+    joiners: Joiners,
+    /// Whether they are on for the whole run, and not by switches that the
+    /// script sets.
+    whole: bool,
+}
+
+/// How `GSUB` takes joiners under a feature (`clusters-of-letters.md`, Stages).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Joiners {
+    SteppedOver,
+    ZwjSeen,
+    Seen,
+}
+
+/// Something that a script does to the job's row between two stages.
+type Step = fn(&mut Job);
+
+/// What a run asks of its font, worked out for all runs that ask the same.
+struct Recipe {
+    /// The Default one where `morx` serves the run.
+    part: &'static Part,
+    /// The script's own shaper, also where `morx` serves the run (T7).
+    shaper: Shaper,
+    script: Script,
+    /// The script tag that `GSUB` chose.
+    tag: Option<Tag>,
+    /// The direction that the lookups run in.
+    shaped: Direction,
+    /// In the order they run, 65.535 at most.
+    entries: Vec<Entry>,
+    /// The number of `GPOS`'s first entry, behind all of `GSUB`'s.
+    placing: u16,
+    /// The entries that stay inside a syllable, from the first one up to the
+    /// next that doesn't.
+    units: Range<u16>,
+    /// Each step behind the first ones, before the entry of its number.
+    steps: Vec<(u16, Step)>,
+    choices: Vec<Choice>,
+    /// The features that are on in the run, for each value. A script's or the
+    /// general one comes before a caller's of the same tag.
+    settings: Vec<Setting>,
+    /// The switches that each glyph is read with.
+    start: u32,
+    /// Whether `morx` takes the place of `GSUB`.
+    morx: bool,
+    /// Whether `GPOS` positions the run.
+    gpos: bool,
+    /// Whether `GPOS` applies `mark`. Else Hebrew points compose.
+    mark: bool,
+    /// Whether the table `kern` applies (Q1).
+    kern: bool,
+    /// Whether marks are placed by their outlines.
+    beside: bool,
+}
+
+impl Recipe {
+    /// The first setting of `tag`, or `None` if the font lacks the feature or
+    /// it is off for the whole run. O(settings).
+    fn setting(&self, tag: &[u8; 4]) -> Option<&Setting> {
+        self.settings.iter().find(|setting| setting.tag.0 == *tag)
+    }
+}
+
+/// A feature that is on with one value, for all of the run or a part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Setting {
+    tag: Tag,
+    value: u32,
+    /// Its bit of [`Record::switches`], or 0 if it is on at every glyph.
+    switch: u32,
+    /// The entries of `GSUB` from its first to its last, for [`Form`].
+    entries: Range<u16>,
+}
+
+/// A lookup in a stage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Entry {
+    lookup: u16,
+    /// It is on where one of these is, or everywhere if this is 0.
+    switches: u32,
+    /// The bits of [`hidden`] that it steps over in its input.
+    input: u8,
+    /// Those that it steps over in what stands before and after.
+    around: u8,
+    /// Whether a match stays inside a syllable.
+    inside: bool,
+    /// Its part of [`Recipe::choices`], if `GSUB` has a lookup of type 3: its
+    /// rules may call one.
+    choices: Range<u16>,
+}
+
+/// Which alternate a lookup of type 3 picks (R3). Of an entry's choices the
+/// first that is on at the glyph counts, and the last one always is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Choice {
+    /// As [`Setting::switch`].
+    switch: u32,
+    /// The alternate's number from 1, or `None` to draw one.
+    alternate: Option<u32>,
+}
+
+/// A run at work.
+struct Job<'a> {
+    instance: &'a FaceInstance,
+    run: &'a Run<'a>,
+    /// What the caller sets, in order.
+    features: &'a [Feature],
+    gsub: Option<Layout<'a>>,
+    gpos: Option<Layout<'a>>,
+    /// Without any part if it doesn't count.
+    gdef: Gdef<'a>,
+    recipe: &'a Recipe,
+    work: &'a Work,
+    row: Row<'a>,
+    /// The number of the entry at work, whose table, switches, joiners and
+    /// syllables also bind the lookups that it calls.
+    entry: u16,
+    /// The number drawn last (`run.md`, Random alternates).
+    drawn: u32,
+    /// The result: from the start of placing on, a glyph for each record, in
+    /// the same order.
+    placed: Vec<ShapedGlyph>,
+    /// For advances and outlines.
+    scratch: &'a mut Scratch,
+}
+
+impl<'a> Job<'a> {
+    /// A job with an empty row.
+    fn new(
+        instance: &'a FaceInstance,
+        run: &'a Run<'a>,
+        features: &'a [Feature],
+        checked: &'a Checked,
+        recipe: &'a Recipe,
+        work: &'a Work,
+        scratch: &'a mut Scratch,
+    ) -> Job<'a> {
+        let font = instance.face().font();
+        let table = |tag| font.table(Tag::new(tag));
+        let layout = |tag, lookups: &'a Option<Lookups>| {
+            let (data, lookups) = (table(tag)?, lookups.as_ref()?);
+            Some(Layout { data, lookups })
+        };
+        let gdef = table(b"GDEF")
+            .filter(|_| checked.gdef)
+            .and_then(|data| Gdef::parse(data).ok())
+            .unwrap_or_default();
+        Job {
+            instance,
+            run,
+            features,
+            gsub: layout(b"GSUB", &checked.gsub),
+            gpos: layout(b"GPOS", &checked.gpos),
+            gdef,
+            recipe,
+            work,
+            row: Row::new(gdef, work),
+            entry: 0,
+            drawn: 1,
+            placed: Vec::new(),
+            scratch,
+        }
+    }
+
+    /// The table of the entry at work.
+    fn layout(&self) -> Option<Layout<'a>> {
+        if self.entry < self.recipe.placing {
+            self.gsub
+        } else {
+            self.gpos
+        }
+    }
+
+    /// What `lookup` sees as its input under the entry at work.
+    fn input(&self, lookup: &Lookup) -> View<'a> {
+        let entry = &self.recipe.entries[usize::from(self.entry)];
+        let filtered = lookup.flags & flag::USE_MARK_FILTERING_SET != 0;
+        View {
+            flags: lookup.flags,
+            marks: self.gdef.mark_set(lookup.mark_set).filter(|_| filtered),
+            pass: entry.input,
+            inside: entry.inside,
+            switches: entry.switches,
+        }
+    }
+
+    /// What it sees before and after its input.
+    fn around(&self, lookup: &Lookup) -> View<'a> {
+        View {
+            pass: self.recipe.entries[usize::from(self.entry)].around,
+            switches: 0,
+            ..self.input(lookup)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tables::layout::tests::coverage1;
+    use crate::tables::tests::Bytes;
+    use crate::test_fonts::bundled;
+
+    fn view(flags: u16, marks: Option<&[u8]>) -> View<'_> {
+        View {
+            flags,
+            marks,
+            pass: hidden::ZWJ | hidden::OTHER,
+            inside: false,
+            switches: 0b110,
+        }
+    }
+
+    #[test]
+    fn flags_pass_over_the_classes_that_they_name() {
+        let marks = coverage1(&[7]);
+        let of = |class: u16, attachment: u8, glyph: u16| Record {
+            class: class as u8,
+            attachment,
+            glyph,
+            ..Record::default()
+        };
+        let base = of(glyph_class::BASE, 0, 1);
+        let ligature = of(glyph_class::LIGATURE, 0, 2);
+        let mark = of(glyph_class::MARK, 2, 7);
+        let other = of(glyph_class::MARK, 0, 8);
+        // Classes 0 and 4 are none of the three (G1).
+        let (none, component) = (of(0, 0, 3), of(4, 0, 4));
+        let all = [base, ligature, mark, other, none, component];
+        // S2: ignoring marks wins, then the set, then the attachment class.
+        let (set, class) = (flag::USE_MARK_FILTERING_SET, 0x0200);
+        for (flags, marks, passed) in [
+            (0, None, ""),
+            (flag::RIGHT_TO_LEFT, None, ""),
+            (flag::IGNORE_BASE_GLYPHS, None, "b"),
+            (flag::IGNORE_LIGATURES, None, "l"),
+            (flag::IGNORE_MARKS, None, "mo"),
+            (flag::IGNORE_FLAGS, None, "blmo"),
+            (class, None, "o"),
+            (0x0300, None, "mo"),
+            (set, Some(&marks[..]), "o"),
+            (set | class | 0x0100, Some(&marks), "o"),
+            (set | flag::IGNORE_MARKS, Some(&marks), "mo"),
+            // A set that `GDEF` lacks is no set, and an empty one has no mark.
+            (set | class, None, "o"),
+            (set, Some(&[]), "mo"),
+        ] {
+            let view = view(flags, marks);
+            let names = all.iter().zip("blmonc".chars());
+            let found: String = names
+                .filter(|(record, _)| view.passes(record))
+                .map(|(_, name)| name)
+                .collect();
+            assert_eq!(found, passed, "flags {flags:#x}");
+        }
+    }
+
+    #[test]
+    fn a_view_tests_hidden_characters_and_switches_by_their_bits() {
+        let view = view(0, None);
+        let mut record = Record::default();
+        assert!(!view.may_pass(&record) && !view.is_on(&record));
+        for (as_what, passed) in [
+            (hidden::ZWJ, true),
+            (hidden::ZWNJ, false),
+            (hidden::FIXED, false),
+            (hidden::OTHER, true),
+        ] {
+            record.hidden = as_what;
+            assert_eq!(view.may_pass(&record), passed);
+        }
+        for (switches, on) in [(0b001, false), (0b010, true), (0b101, true)] {
+            record.switches = switches;
+            assert_eq!(view.is_on(&record), on);
+            assert!(
+                View {
+                    switches: 0,
+                    ..view
+                }
+                .is_on(&record)
+            );
+        }
+    }
+
+    #[test]
+    fn a_home_tells_a_ligature_from_what_belongs_to_it() {
+        let home = |ligature, letter, letters| Home {
+            ligature,
+            letter,
+            letters,
+        };
+        // None, a third piece, a ligature of two letters, its second letter's.
+        for (home, ligature, at_home) in [
+            (home(0, 0, 0), false, false),
+            (home(0, 2, 0), false, false),
+            (home(1, 0, 2), true, false),
+            (home(1, 2, 0), false, true),
+        ] {
+            assert_eq!((home.is_ligature(), home.is_home()), (ligature, at_home));
+        }
+    }
+
+    /// The Default part.
+    static PART: Part = Part {
+        shaper: Shaper::Default,
+        stages: &[],
+        fixed: &[],
+        kind: |_| [0; 2],
+        goes_on: |_| false,
+        rewrite: None,
+        automaton: None,
+        first: &[],
+        last: None,
+    };
+
+    /// A recipe of two entries for lookup 0, one of each table.
+    fn recipe() -> Recipe {
+        let entry = |inside, switches| Entry {
+            lookup: 0,
+            switches,
+            input: hidden::OTHER,
+            around: hidden::OTHER | hidden::ZWJ,
+            inside,
+            choices: 0..0,
+        };
+        let setting = |tag, value, switch| Setting {
+            tag: Tag::new(tag),
+            value,
+            switch,
+            entries: 0..1,
+        };
+        Recipe {
+            part: &PART,
+            shaper: Shaper::Default,
+            script: Script::Latin,
+            tag: None,
+            shaped: Direction::LeftToRight,
+            entries: vec![entry(true, 0b10), entry(false, 0)],
+            placing: 1,
+            units: 0..1,
+            steps: vec![],
+            choices: vec![],
+            settings: vec![setting(b"half", 1, 1), setting(b"half", 2, 2)],
+            start: 0,
+            morx: false,
+            gpos: true,
+            mark: false,
+            kern: false,
+            beside: false,
+        }
+    }
+
+    #[test]
+    fn a_job_reads_by_the_entry_at_work() {
+        let instance = FaceInstance::new(bundled()[2].clone(), &[]);
+        let font = instance.face().font();
+        let run = Run {
+            text: "a",
+            range: 0..1,
+            script: Script::Latin,
+            language: "",
+            direction: Direction::LeftToRight,
+            size: 0,
+        };
+        // `GSUB` counts, and `GPOS` was refused.
+        let checked = Checked {
+            gsub: Some(Lookups::default()),
+            ..Checked::default()
+        };
+        let (recipe, work) = (recipe(), Work::of_run(1));
+        let mut scratch = Scratch::default();
+        let mut job = Job::new(&instance, &run, &[], &checked, &recipe, &work, &mut scratch);
+        assert_eq!((job.row.len(), job.drawn), (0, 1));
+        assert!(!job.gdef.has_glyph_classes());
+        let data = job.layout().map(|layout| layout.data);
+        assert_eq!(data, font.table(Tag::new(b"GSUB")));
+        assert!(data.is_some());
+
+        // A `GDEF` of version 1.2 whose only mark glyph set covers glyph 9.
+        let mut gdef = Bytes::default();
+        gdef.u16(1).u16(2).u32(0).u32(0).u16(14);
+        gdef.u16(1).u16(1).u32(8).bytes(&coverage1(&[9]));
+        job.gdef = Gdef::parse(&gdef.0).expect("a sound table");
+        let mut lookup = Lookup {
+            kind: 4,
+            flags: flag::USE_MARK_FILTERING_SET,
+            mark_set: 0,
+            first: 0,
+            count: 0,
+            plain: false,
+        };
+        let (input, around) = (job.input(&lookup), job.around(&lookup));
+        assert_eq!((input.pass, around.pass), (hidden::OTHER, 9));
+        assert_eq!((input.switches, around.switches), (0b10, 0));
+        assert!(input.inside && around.inside);
+        assert_eq!(
+            (input.marks, around.marks),
+            (Some(&gdef.0[22..]), input.marks)
+        );
+        lookup.mark_set = 1;
+        assert_eq!(job.input(&lookup).marks, None);
+        (lookup.mark_set, lookup.flags) = (0, 0);
+        assert_eq!(job.input(&lookup).marks, None);
+
+        job.entry = 1;
+        assert!(job.layout().is_none());
+        assert!(!job.input(&lookup).inside);
+    }
+
+    #[test]
+    fn a_setting_is_found_by_its_tag() {
+        let recipe = recipe();
+        assert_eq!(
+            recipe.setting(b"half").map(|setting| setting.value),
+            Some(1)
+        );
+        assert_eq!(recipe.setting(b"pref"), None);
+    }
+
+    #[test]
+    fn a_lookup_has_its_own_subtables() {
+        let subtables: Vec<Subtable> = (1..=5).map(|at| Subtable { at, coverage: None }).collect();
+        let lookup = |first, count| Lookup {
+            kind: 1,
+            flags: 0,
+            mark_set: 0,
+            first,
+            count,
+            plain: false,
+        };
+        let lookups = Lookups {
+            subtables: subtables.clone(),
+            ..Lookups::default()
+        };
+        assert_eq!(lookups.subtables_of(&lookup(1, 3)), &subtables[1..4]);
+        assert_eq!(lookups.subtables_of(&lookup(5, 0)), []);
+    }
+}

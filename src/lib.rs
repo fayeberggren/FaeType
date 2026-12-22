@@ -26,6 +26,8 @@ pub mod paint;
 pub mod raster;
 mod shader;
 pub mod shape;
+#[doc(hidden)]
+pub mod shaper;
 #[cfg(target_os = "linux")]
 pub mod shared;
 pub mod simd;
