@@ -1273,11 +1273,11 @@ pub(super) fn round_pack_f64x2_sse2(p: [f64; 2]) -> u64 {
 /// `-107..=107`) from `src` into `dst` in one AVX2 vector step, returning
 /// the count (`0..=8`) before the first non-1-byte byte. Writes all 8 lanes
 /// of `dst`. O(1).
-#[cfg(target_feature = "avx2")]
-#[inline(always)]
+#[cfg(any(test, target_feature = "avx2"))]
+#[inline]
+#[target_feature(enable = "avx2")]
 pub(super) fn cff_decode_1b_8_avx2(src: &[u8; 8], dst: &mut [f32; 8]) -> usize {
-    // SAFETY: AVX2 is statically enabled by `cfg(target_feature = "avx2")`;
-    // `src` holds 8 readable bytes and `dst` holds 8 writable `f32`s.
+    // SAFETY: `src` holds 8 readable bytes and `dst` 8 writable `f32`s.
     unsafe {
         let bytes = _mm_loadl_epi64(src.as_ptr().cast());
         let ints = _mm256_add_epi32(_mm256_cvtepu8_epi32(bytes), _mm256_set1_epi32(-139));
@@ -1292,11 +1292,11 @@ pub(super) fn cff_decode_1b_8_avx2(src: &[u8; 8], dst: &mut [f32; 8]) -> usize {
 /// `-107..=107`) from `src` into `dst` using 4-wide SSE4.2 steps, returning
 /// the count (`0..=8`) before the first non-1-byte byte. May write past the
 /// returned count within `dst`. O(1).
-#[cfg(all(target_feature = "sse4.2", not(target_feature = "avx2")))]
-#[inline(always)]
+#[cfg(any(test, target_feature = "sse4.2"))]
+#[inline]
+#[target_feature(enable = "sse4.2")]
 pub(super) fn cff_decode_1b_8_sse42(src: &[u8; 8], dst: &mut [f32; 8]) -> usize {
-    // SAFETY: SSE4.2 is statically enabled by `cfg(target_feature = "sse4.2")`;
-    // `src` holds 8 readable bytes and `dst` holds 8 writable `f32`s.
+    // SAFETY: `src` holds 8 readable bytes and `dst` 8 writable `f32`s.
     unsafe {
         let neg139 = _mm_set1_epi32(-139);
         let lim107 = _mm_set1_epi32(107);

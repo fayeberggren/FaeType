@@ -461,22 +461,42 @@ fn round_pack_f64x2_matches_scalar_reference() {
     }
 }
 
-/// Compile-time [`cff_decode_1b_8`] matches its scalar reference on every
-/// byte value `0..=255` in every lane `0..8`, on full 8-byte runs, and on
-/// fuzzed 8-byte sequences.
+/// The build's form of [`cff_decode_1b_8`], and on x86-64 each the CPU
+/// runs, match the scalar reference on every byte value `0..=255` in every
+/// lane `0..8`, on full 8-byte runs, and on fuzzed 8-byte sequences.
 #[test]
 fn cff_decode_1b_8_matches_scalar_reference() {
+    type Form = fn(&[u8; 8], &mut [f32; 8]) -> usize;
+    #[allow(unused_mut)]
+    let mut forms: Vec<(&str, Form)> = vec![("the build's", cff_decode_1b_8)];
+    #[cfg(target_arch = "x86_64")]
+    for kernel in Kernel::supported() {
+        match kernel.0 {
+            // SAFETY: the CPU runs the kernels it supports.
+            Level::Sse42 => forms.push(("sse4.2", |src, dst| unsafe {
+                x86::cff_decode_1b_8_sse42(src, dst)
+            })),
+            // SAFETY: as above.
+            Level::Avx2 => forms.push(("avx2", |src, dst| unsafe {
+                x86::cff_decode_1b_8_avx2(src, dst)
+            })),
+            Level::Scalar => {}
+        }
+    }
     let check_one = |src: &[u8; 8]| {
-        let (mut got, mut expected) = ([f32::NAN; 8], [f32::NAN; 8]);
-        let n_got = cff_decode_1b_8(src, &mut got);
+        let mut expected = [f32::NAN; 8];
         let n_exp = cff_decode_1b_8_scalar(src, &mut expected);
-        assert_eq!(n_got, n_exp, "count mismatch on {src:?}");
-        for i in 0..n_exp {
-            assert_eq!(
-                got[i].to_bits(),
-                expected[i].to_bits(),
-                "lane {i} mismatch on {src:?}"
-            );
+        for (name, form) in &forms {
+            let mut got = [f32::NAN; 8];
+            let n_got = form(src, &mut got);
+            assert_eq!(n_got, n_exp, "{name}: count mismatch on {src:?}");
+            for i in 0..n_exp {
+                assert_eq!(
+                    got[i].to_bits(),
+                    expected[i].to_bits(),
+                    "{name}: lane {i} mismatch on {src:?}"
+                );
+            }
         }
     };
     for lane in 0..8 {

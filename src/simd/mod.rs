@@ -606,7 +606,8 @@ fn cff_decode_1b_8_scalar(src: &[u8; 8], dst: &mut [f32; 8]) -> usize {
 pub(crate) fn cff_decode_1b_8(src: &[u8; 8], dst: &mut [f32; 8]) -> usize {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     {
-        x86::cff_decode_1b_8_avx2(src, dst)
+        // SAFETY: the build enables AVX2.
+        unsafe { x86::cff_decode_1b_8_avx2(src, dst) }
     }
     #[cfg(all(
         target_arch = "x86_64",
@@ -614,7 +615,8 @@ pub(crate) fn cff_decode_1b_8(src: &[u8; 8], dst: &mut [f32; 8]) -> usize {
         not(target_feature = "avx2")
     ))]
     {
-        x86::cff_decode_1b_8_sse42(src, dst)
+        // SAFETY: the build enables SSE4.2.
+        unsafe { x86::cff_decode_1b_8_sse42(src, dst) }
     }
     #[cfg(all(
         target_arch = "aarch64",
