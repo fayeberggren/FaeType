@@ -175,8 +175,8 @@ fn decodes_a_sequential_block() {
 }
 
 #[test]
-fn converts_color_as_libjpeg_turbo() {
-    // jdcolor.c's integer conversion: gray stays gray, full red.
+fn converts_color_as_djpeg() {
+    // Gray stays gray, then full red.
     assert_eq!(ycc_to_rgb(128, 128, 128), [128, 128, 128]);
     assert_eq!(ycc_to_rgb(76, 85, 255), [254, 0, 0]);
     assert_eq!(ycc_to_rgb(0, 0, 0), [0, 135, 0]);
@@ -189,7 +189,7 @@ fn converts_color_as_libjpeg_turbo() {
 }
 
 #[test]
-fn chooses_the_color_space_as_libjpeg_turbo() {
+fn chooses_the_color_space_by_the_markers_and_ids() {
     let frame = |ids: &[u8]| {
         let components: Vec<(u8, u8)> = ids.iter().map(|&id| (id, 0x11)).collect();
         parse_frame(0xc0, &frame_body(8, 8, &components)).unwrap()

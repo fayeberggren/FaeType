@@ -7,11 +7,11 @@
 //! largest must be whole, as in libjpeg-turbo; `upsample` brings them to
 //! full resolution. Three components are YCbCr with a JFIF marker, else as
 //! an Adobe marker's transform says, else RGB when the component IDs are
-//! `R`, `G`, `B`, else YCbCr, as `jdapimin.c` decides; four are CMYK, or
-//! YCCK by an Adobe marker's transform 2, with stored CMYK inverted under
-//! an Adobe marker, so R = C·K / 255, and not otherwise, where djpeg
-//! inverts every CMYK image. A progressive image whose scans leave
-//! coefficients unrefined decodes without libjpeg-turbo's block smoothing.
+//! `R`, `G`, `B`, else YCbCr; four are CMYK, or YCCK by an Adobe marker's
+//! transform 2, with stored CMYK inverted under an Adobe marker, so
+//! R = C·K / 255, and not otherwise, where djpeg inverts every CMYK image.
+//! A progressive image whose scans leave coefficients unrefined decodes
+//! without libjpeg-turbo's block smoothing.
 //! Arithmetic coding, lossless and hierarchical processes, and 12-bit
 //! precision are unsupported. A progressive image's coefficients may take
 //! at most 64 MiB, and an image at most 500 scans, the limit of
@@ -704,50 +704,49 @@ fn transform_blocks(component: &mut Component) {
     }
 }
 
-/// The components' color, as libjpeg-turbo's `default_decompress_parms`
-/// guesses it.
+/// The components' color (`docs/codecs.md`): JFIF's YCbCr, else what the
+/// Adobe marker's transform (ITU-T T.872, 6.5.3) says, 0 for none. O(1).
 fn color_space(frame: &Frame, tables: &Tables) -> ColorSpace {
-    let ids: Vec<u8> = frame
-        .components
-        .iter()
-        .map(|component| component.id)
-        .collect();
-    match (ids.len(), tables.adobe_transform) {
+    let ids = frame.components.iter().map(|component| component.id);
+    match (frame.components.len(), tables.adobe_transform) {
         (1, _) => ColorSpace::Gray,
         (3, _) if tables.jfif => ColorSpace::YCbCr,
         (3, Some(0)) => ColorSpace::Rgb,
-        (3, Some(_)) => ColorSpace::YCbCr,
-        (3, None) if ids == b"RGB" => ColorSpace::Rgb,
-        (3, None) => ColorSpace::YCbCr,
+        (3, None) if ids.eq(*b"RGB") => ColorSpace::Rgb,
+        (3, _) => ColorSpace::YCbCr,
+        (_, None) => ColorSpace::Cmyk { inverted: false },
         (_, Some(0)) => ColorSpace::Cmyk { inverted: true },
         (_, Some(_)) => ColorSpace::Ycck,
-        (_, None) => ColorSpace::Cmyk { inverted: false },
     }
 }
 
-/// libjpeg's `FIX(x)` at its 16 fraction bits: 1,40200; 1,77200; 0,71414;
-/// and 0,34414; and one half.
-const FIX_1_40200: i64 = 91881;
-const FIX_1_77200: i64 = 116130;
-const FIX_0_71414: i64 = 46802;
-const FIX_0_34414: i64 = 22554;
-const ONE_HALF: i64 = 1 << 15;
-
-/// YCbCr to RGB as `jdcolor.c`'s `ycc_rgb_convert`, with its rounding.
+/// YCbCr to RGB (JFIF 1.02), its factors rounded to 16 fractional bits,
+/// each sum rounding halves up.
 #[inline]
 fn ycc_to_rgb(y: u8, cb: u8, cr: u8) -> [u8; 3] {
-    let (y, cb, cr) = (i64::from(y), i64::from(cb) - 128, i64::from(cr) - 128);
-    let red = y + ((FIX_1_40200 * cr + ONE_HALF) >> 16);
-    let green = y + ((-FIX_0_34414 * cb + ONE_HALF - FIX_0_71414 * cr) >> 16);
-    let blue = y + ((FIX_1_77200 * cb + ONE_HALF) >> 16);
-    [red, green, blue].map(|value| value.clamp(0, 255) as u8)
+    let (cb, cr) = (i32::from(cb) - 128, i32::from(cr) - 128);
+    [91_881 * cr, -22_554 * cb - 46_802 * cr, 116_130 * cb]
+        .map(|offset| (i32::from(y) + ((offset + (1 << 15)) >> 16)).clamp(0, 255) as u8)
 }
 
-/// A product of two samples over 255, rounded, as libjpeg-turbo's
-/// `cmyk_to_rgb` rounds it.
+/// A product of two samples over 255, rounded.
 #[inline]
 fn scaled(a: u8, b: u8) -> u8 {
     ((u32::from(a) * u32::from(b) + 127) / 255) as u8
+}
+
+/// Writes a row of opaque pixels, each what `rgb` makes of its samples in
+/// the `N` rows of `samples`. O(pixels × N).
+fn write_row<const N: usize>(
+    samples: &[Vec<u8>],
+    pixels: &mut [u8],
+    rgb: impl Fn([u8; N]) -> [u8; 3],
+) {
+    let samples: [&[u8]; N] = std::array::from_fn(|c| &samples[c][..pixels.len() / 4]);
+    for (x, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+        let [r, g, b] = rgb(samples.map(|row| row[x]));
+        pixel.copy_from_slice(&[r, g, b, 255]);
+    }
 }
 
 /// Upsamples the components and converts their color into RGBA8 rows.
@@ -773,25 +772,26 @@ fn write_pixels(frame: &Frame, color: ColorSpace, output: &mut [u8]) {
             );
             upsample_row(plane, horizontal, vertical, y, row);
         }
-        for (x, pixel) in pixels.chunks_exact_mut(4).enumerate() {
-            let sample = |c: usize| rows[c][x];
-            let rgb = match color {
-                ColorSpace::Gray => [sample(0); 3],
-                ColorSpace::Rgb => [sample(0), sample(1), sample(2)],
-                ColorSpace::YCbCr => ycc_to_rgb(sample(0), sample(1), sample(2)),
-                ColorSpace::Cmyk { inverted: true } => {
-                    [0, 1, 2].map(|c| scaled(sample(c), sample(3)))
-                }
-                ColorSpace::Cmyk { inverted: false } => {
-                    [0, 1, 2].map(|c| scaled(255 - sample(c), 255 - sample(3)))
-                }
-                ColorSpace::Ycck => {
-                    // jdcolor.c's ycck_cmyk_convert: inverted CMY from YCC.
-                    let cmy = ycc_to_rgb(sample(0), sample(1), sample(2));
-                    cmy.map(|value| scaled(255 - value, sample(3)))
-                }
-            };
-            pixel.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        match color {
+            ColorSpace::Gray => write_row(&rows, pixels, |[y]| [y; 3]),
+            ColorSpace::Rgb => write_row(&rows, pixels, |rgb| rgb),
+            ColorSpace::YCbCr => {
+                write_row(&rows, pixels, |[y, cb, cr]| ycc_to_rgb(y, cb, cr));
+            }
+            ColorSpace::Cmyk { inverted: true } => {
+                write_row(&rows, pixels, |[c, m, y, k]| {
+                    [c, m, y].map(|ink| scaled(ink, k))
+                });
+            }
+            ColorSpace::Cmyk { inverted: false } => {
+                write_row(&rows, pixels, |[c, m, y, k]| {
+                    [c, m, y].map(|ink| scaled(255 - ink, 255 - k))
+                });
+            }
+            // YCC holds the inks inverted, and K is stored so.
+            ColorSpace::Ycck => write_row(&rows, pixels, |[y, cb, cr, k]| {
+                ycc_to_rgb(y, cb, cr).map(|light| scaled(255 - light, k))
+            }),
         }
     }
 }

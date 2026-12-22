@@ -87,7 +87,7 @@ precision fail the image, which then draws nothing. A progressive image whose
 scans leave coefficients unrefined decodes without libjpeg-turbo's block
 smoothing, which estimates them from neighbouring blocks.
 
-What the components mean follows libjpeg-turbo's `jdapimin.c`:
+What the components mean:
 
 | Image | Colour |
 |---|---|
