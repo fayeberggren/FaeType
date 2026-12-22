@@ -203,6 +203,44 @@ fn reads_lengths_transforms_and_view_boxes() {
     }
 }
 
+#[test]
+fn reads_numbers_as_the_nearest_double() {
+    let check = |text: &str| {
+        let parsed: f64 = text.parse().unwrap();
+        let read = units::number(text).map(f64::to_bits);
+        assert_eq!(read, Some(parsed.to_bits()), "{text}");
+    };
+    for text in [
+        "-0",
+        "+.5",
+        "7.",
+        "0.1",
+        "-.3e1",
+        "2E-3",
+        "000000000000000001.5",
+        // The most digits that fit a double, one more, and an exact tie.
+        "999999999999999",
+        "99999999.9999999",
+        "9007199254740993",
+        "1234567890.123456789",
+        "0.000000000000001",
+        "184467440737095516160",
+        "1e-400",
+        "1.7976931348623157e308",
+    ] {
+        check(text);
+    }
+    for whole in [0_u64, 7, 63, 1_234, 99_999, 87_654_321] {
+        for fraction in (0..10_000_000).step_by(9_973) {
+            check(&format!("{whole}.{fraction}"));
+            check(&format!("-{whole}.{fraction:07}"));
+        }
+    }
+    for text in ["", "-", ".", "+.", "e5", "1e400", "1e+", "1 2"] {
+        assert_eq!(units::number(text), None, "{text}");
+    }
+}
+
 /// The commands of path data `d`.
 fn outline(d: &str) -> Vec<Command> {
     path::parse(d, usize::MAX)

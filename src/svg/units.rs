@@ -50,75 +50,79 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    /// Reads digits onto the end of the whole number `value`, which wraps,
+    /// and gives how many. O(d) for d digits.
+    fn digits(&mut self, value: &mut i64) -> usize {
+        let start = self.pos;
+        while let Some(digit @ 0..=9) = self.peek().map(|b| b.wrapping_sub(b'0')) {
+            *value = value.wrapping_mul(10).wrapping_add(digit.into());
+            self.pos += 1;
+        }
+        self.pos - start
+    }
+
     /// Reads a number, `None` leaving the position when there is none.
     /// O(l) for l bytes.
     pub fn number(&mut self) -> Option<f64> {
         let start = self.pos;
-        let mut at = self.pos;
-        let digit = |at: usize| self.bytes.get(at).is_some_and(u8::is_ascii_digit);
-        if matches!(self.bytes.get(at), Some(b'+' | b'-')) {
-            at += 1;
+        let negative = self.peek() == Some(b'-');
+        self.pos += usize::from(negative || self.peek() == Some(b'+'));
+        let mut value = 0;
+        let mut digits = self.digits(&mut value);
+        let mut fraction = 0;
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            fraction = self.digits(&mut value);
+            digits += fraction;
         }
-        let mut digits = false;
-        while digit(at) {
-            at += 1;
-            digits = true;
-        }
-        if self.bytes.get(at) == Some(&b'.') && (digits || digit(at + 1)) {
-            at += 1;
-            while digit(at) {
-                at += 1;
-                digits = true;
-            }
-        }
-        if !digits {
+        if digits == 0 {
+            self.pos = start;
             return None;
         }
-        if matches!(self.bytes.get(at), Some(b'e' | b'E')) {
-            let mut exponent = at + 1;
-            if matches!(self.bytes.get(exponent), Some(b'+' | b'-')) {
-                exponent += 1;
-            }
-            if digit(exponent) {
-                while digit(exponent) {
-                    exponent += 1;
-                }
-                at = exponent;
+        let end = self.pos;
+        if let Some(b'e' | b'E') = self.peek() {
+            self.pos += 1;
+            self.pos += usize::from(matches!(self.peek(), Some(b'+' | b'-')));
+            if self.digits(&mut value) == 0 {
+                self.pos = end;
             }
         }
-        let text = std::str::from_utf8(&self.bytes[start..at]).ok()?;
-        let value: f64 = text.parse().ok()?;
-        self.pos = at;
-        value.is_finite().then_some(value)
+        if digits < POWERS.len() && self.pos == end {
+            // The quotient of two whole numbers below 2⁵³ rounds once.
+            let value = value as f64 / POWERS[fraction];
+            return Some(if negative { -value } else { value });
+        }
+        let text = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        text.parse().ok().filter(|value: &f64| value.is_finite())
     }
 
     /// Reads a length: a number and its unit. O(l).
     pub fn length(&mut self) -> Option<Length> {
         let value = self.number()?;
-        let rest = &self.bytes[self.pos..];
-        let units: [(&[u8], Unit); 9] = [
-            (b"px", Unit::Px),
-            (b"pt", Unit::Pt),
-            (b"pc", Unit::Pc),
-            (b"mm", Unit::Mm),
-            (b"cm", Unit::Cm),
-            (b"in", Unit::In),
-            (b"em", Unit::Em),
-            (b"ex", Unit::Ex),
-            (b"%", Unit::Percent),
-        ];
-        for (name, unit) in units {
-            if rest.len() >= name.len() && rest[..name.len()].eq_ignore_ascii_case(name) {
-                self.pos += name.len();
-                return Some(Length { value, unit });
-            }
-        }
-        Some(Length {
-            value,
-            unit: Unit::None,
-        })
+        let (unit, bytes) = match self.bytes[self.pos..] {
+            [b'%', ..] => (Unit::Percent, 1),
+            [a, b, ..] => match &[a, b].map(|b| b.to_ascii_lowercase()) {
+                b"px" => (Unit::Px, 2),
+                b"pt" => (Unit::Pt, 2),
+                b"pc" => (Unit::Pc, 2),
+                b"mm" => (Unit::Mm, 2),
+                b"cm" => (Unit::Cm, 2),
+                b"in" => (Unit::In, 2),
+                b"em" => (Unit::Em, 2),
+                b"ex" => (Unit::Ex, 2),
+                _ => (Unit::None, 0),
+            },
+            _ => (Unit::None, 0),
+        };
+        self.pos += bytes;
+        Some(Length { value, unit })
     }
 }
+
+/// The powers of ten from 0 to 15.
+const POWERS: [f64; 16] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+];
 
 /// A whole value that is one number, surrounded by whitespace at most.
 /// O(l).
@@ -274,7 +278,7 @@ pub(super) fn transform(text: &str) -> Option<Affine> {
         while cursor.peek().is_some_and(|b| b.is_ascii_alphabetic()) {
             cursor.pos += 1;
         }
-        let name = std::str::from_utf8(&cursor.bytes[start..cursor.pos]).ok()?;
+        let name = &cursor.bytes[start..cursor.pos];
         cursor.skip_space();
         if cursor.peek() != Some(b'(') {
             return None;
@@ -294,12 +298,12 @@ pub(super) fn transform(text: &str) -> Option<Affine> {
         cursor.pos += 1;
         let a = &args[..count];
         let m = match (name, count) {
-            ("matrix", 6) => [a[0], a[1], a[2], a[3], a[4], a[5]],
-            ("translate", 1) => [1.0, 0.0, 0.0, 1.0, a[0], 0.0],
-            ("translate", 2) => [1.0, 0.0, 0.0, 1.0, a[0], a[1]],
-            ("scale", 1) => [a[0], 0.0, 0.0, a[0], 0.0, 0.0],
-            ("scale", 2) => [a[0], 0.0, 0.0, a[1], 0.0, 0.0],
-            ("rotate", 1 | 3) => {
+            (b"matrix", 6) => [a[0], a[1], a[2], a[3], a[4], a[5]],
+            (b"translate", 1) => [1.0, 0.0, 0.0, 1.0, a[0], 0.0],
+            (b"translate", 2) => [1.0, 0.0, 0.0, 1.0, a[0], a[1]],
+            (b"scale", 1) => [a[0], 0.0, 0.0, a[0], 0.0, 0.0],
+            (b"scale", 2) => [a[0], 0.0, 0.0, a[1], 0.0, 0.0],
+            (b"rotate", 1 | 3) => {
                 let (s, c) = a[0].to_radians().sin_cos();
                 let rotation = [c, s, -s, c, 0.0, 0.0];
                 if count == 3 {
@@ -311,8 +315,8 @@ pub(super) fn transform(text: &str) -> Option<Affine> {
                     rotation
                 }
             }
-            ("skewX", 1) => [1.0, 0.0, a[0].to_radians().tan(), 1.0, 0.0, 0.0],
-            ("skewY", 1) => [1.0, a[0].to_radians().tan(), 0.0, 1.0, 0.0, 0.0],
+            (b"skewX", 1) => [1.0, 0.0, a[0].to_radians().tan(), 1.0, 0.0, 0.0],
+            (b"skewY", 1) => [1.0, a[0].to_radians().tan(), 0.0, 1.0, 0.0, 0.0],
             _ => return None,
         };
         out = multiply(&out, &m);
@@ -324,11 +328,14 @@ pub(super) fn transform(text: &str) -> Option<Affine> {
 /// A `viewBox`: x, y, width, and height, `None` when malformed or when
 /// the width or height is negative. O(l).
 pub(super) fn view_box(text: &str) -> Option<[f64; 4]> {
-    let values = numbers(text)?;
-    match values[..] {
-        [x, y, w, h] if w >= 0.0 && h >= 0.0 => Some([x, y, w, h]),
-        _ => None,
+    let mut cursor = Cursor::new(text);
+    cursor.skip_space();
+    let mut sides = [0.0; 4];
+    for side in &mut sides {
+        *side = cursor.number()?;
+        cursor.skip_comma();
     }
+    (cursor.at_end() && sides[2] >= 0.0 && sides[3] >= 0.0).then_some(sides)
 }
 
 /// Where a `viewBox` aligns along one axis.
