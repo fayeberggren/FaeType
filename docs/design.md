@@ -1257,7 +1257,8 @@ descriptor:
   whether it changed since is reported as a change too.
 - A rescan still finds what inotify does not tell of: a change in a directory
   whose watch could not be added, on another machine of a network file system,
-  or through a hard link elsewhere, and a file system mounted over a directory.
+  or through a hard link elsewhere, a file system mounted over a directory, and
+  one unmounted there but still mounted elsewhere, as a bind mount is.
 
 ### Reading font files
 

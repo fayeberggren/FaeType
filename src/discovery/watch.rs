@@ -29,7 +29,8 @@
 //! only reading or listing could tell to be as it was counts as changed.
 //!
 //! Only a rescan finds what inotify does not tell of: a file system mounted
-//! over a directory, a change that another machine makes in a network file
+//! over a directory, one unmounted there but still mounted elsewhere, as a
+//! bind mount is, a change that another machine makes in a network file
 //! system, and a write to a font through a hard link elsewhere. The same
 //! goes for a directory whose watch could not be added, past the user's
 //! watch limit or for want of permission, which [`Watcher::unwatched`]
