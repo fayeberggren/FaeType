@@ -2631,7 +2631,7 @@ light does. sRGB-encoded values are those that image files and screens hold. A
 | Memory of the layers and images alive at once | 64 MiB, past which the picture draws in parts, at most 64. It counts the group layers and a filter's images, at 16 bytes a pixel of premultiplied `f32` colour, so 2²² layer pixels, what blurs work in, and the picture's images, each as its header declares it before it decodes, whether it decodes or not. It does not count the picture's own working surface, up to 256 MiB at 4.096 × 4.096 where a filter needs all of its rows; nor a shape's coverage, a byte for each pixel of the rows drawn at once; nor the shapes' lines. A pattern's tile or a filtered image, drawn before the picture, counts its layers beside the picture's images so far, its own among them, and of the surface it draws on what passes the s² pixels that the picture's own may take: only one exists at a time |
 | Pixel operations | 2²² + 3 × 2¹⁰ s², and at most 2³⁰, which it reaches from 591 px (`paint::max_work`). s is a COLR or SVG glyph's pixels per em, or the longer side of an SVG document's area, in whole pixels rounded up |
 | Each fill's or clip's coverage | The paint [fill-work limit](#fill-work) of the size it draws at, 2²⁰ + 2¹⁷ s + 64 s² units |
-| Compiled COLR glyph | 16 MiB of ops, outline commands, flattened points, and colour stops |
+| Compiled COLR glyph | 64 MiB of ops, outline commands, flattened points, and colour stops |
 | Decoding work of a COLR glyph | 2²⁴ units, and no more than its picture's limit, which its drawing then shares |
 
 A picture that would pass a limit is abandoned: a glyph draws its monochrome

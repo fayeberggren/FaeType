@@ -68,8 +68,10 @@ pub const MAX_DEPTH: usize = 64;
 pub const MAX_NODES: u32 = 65_536;
 
 /// The most bytes of ops, outline commands, flattened points, and colour
-/// stops one glyph compiles to: 16 MiB, a template choice.
-pub const MAX_COMPILED: usize = 16 << 20;
+/// stops one glyph compiles to: 64 MiB, as for an SVG document's picture.
+/// The heaviest real one found, glyph 402 of Bitcount Grid Double Ink with
+/// every axis at its maximum, takes 16 MiB at 900 px and 32 at 4.096.
+pub const MAX_COMPILED: usize = 64 << 20;
 
 /// The most decoding work one glyph may spend: each distinct glyph's
 /// outline load, by its decoder work ([`Scratch::work`]) whether it

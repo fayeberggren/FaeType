@@ -573,20 +573,22 @@ fn deep_or_wide_graphs_abandon_the_glyph() {
         draw(&wide(255), 1),
         Err(Error::Graph("paint tables per glyph"))
     );
-    // Curves scaled 32.767 times at 100 px per em flatten into far more
-    // points than the compiled size allows, and stop there.
-    let huge = 32767 << 16;
-    let scaled = P::Transform([huge, 0, 0, huge, 0, 0], Box::new(glyph_fill(3, 0)));
-    let table = colr(&[(1, scaled)], &[], &[], &[], &[]);
-    let instance = face(&[(b"COLR", table), (b"CPAL", cpal())]);
-    let style = Style {
-        size: 100.0,
-        ..STYLE
+    // At 100 px per em 9 layers of 12.000 curves each compile to 24 MiB, as
+    // the heaviest real glyph does at 2.200, and 25 to 66, past the limit.
+    // The clip box, left of them, shows none.
+    let curves = |n: u8| {
+        let clip = [(1, 1, [-200, 0, -100, 100])];
+        let layers = [(glyph_fill(3, 0), usize::from(n))];
+        let table = colr(&[(1, P::Layers(0, n))], &layers, &clip, &[], &[]);
+        let style = Style {
+            size: 100.0,
+            ..STYLE
+        };
+        let instance = face(&[(b"COLR", table), (b"CPAL", cpal())]);
+        render(&instance, 1, &style, &mut Scratch::default())
     };
-    assert_eq!(
-        render(&instance, 1, &style, &mut Scratch::default()),
-        Err(Error::Graph("compiled size"))
-    );
+    assert_eq!(curves(9), Ok(Rendered::Nothing));
+    assert_eq!(curves(25), Err(Error::Graph("compiled size")));
 }
 
 #[test]
