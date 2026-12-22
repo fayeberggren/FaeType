@@ -70,10 +70,11 @@ const APPLIED: u64 = 8;
 /// shared point numbers and the axes of every tuple header, then the
 /// points, which IUP may infer, and the listed deltas and their runs of
 /// every tuple applied. It charges each part before it is done but the
-/// runs, which it counts as it unpacks a tuple's deltas. It fails once the
-/// count passes `work`'s limit. O(min(m + t × (a + n + l), limit) + l) for
-/// m shared point numbers, t tuples, a axes, n points, and l listed deltas
-/// per tuple.
+/// runs, which it counts as it unpacks a tuple's deltas. It fails where a
+/// tuple applied is malformed, or once the count passes `work`'s limit;
+/// variations cut short before their tuples move nothing. O(min(m + t ×
+/// (a + n + l), limit) + l) for m shared point numbers, t tuples, a axes,
+/// n points, and l listed deltas per tuple.
 pub fn gvar(
     gvar: &Gvar,
     glyph: u16,
@@ -143,10 +144,9 @@ pub fn gvar(
 /// header, then for every tuple applied `APPLIED` units, the point numbers of
 /// its own, the phantom points it lists, and its runs of deltas, once read,
 /// also where it proves malformed. It fails there, or once the count passes
-/// `work`'s limit; variations whose header or shared point numbers are
-/// malformed move nothing. O(m + t × a + l + k + r), stopped at the limit,
-/// for m shared point numbers, t tuples of a axes, the l point numbers of
-/// the tuples' own, the k times they list a phantom point, and r runs of
+/// `work`'s limit. O(m + t × a + l + k + r), stopped at the limit, for m
+/// shared point numbers, t tuples of a axes, the l point numbers of the
+/// tuples' own, the k times they list a phantom point, and r runs of
 /// deltas.
 pub fn move_phantoms(
     gvar: &Gvar,
@@ -156,9 +156,8 @@ pub fn move_phantoms(
     phantoms: &mut [Point; 4],
     work: &mut Work,
 ) -> Result<()> {
-    let Ok(Some(mut tuples)) = gvar.glyph(glyph, work) else {
-        // Malformed variations fail the read only at the limit.
-        return work.charge(0);
+    let Some(mut tuples) = gvar.glyph(glyph, work)? else {
+        return Ok(());
     };
     work.charge(tuples.len() as u64 * coords.len().max(1) as u64)?;
     let shared = tuples.shared.phantoms(count)?;
@@ -233,7 +232,7 @@ fn fill(original: &[Point], total: &mut [Point], prev: &Listed, next: &Listed, g
 #[cfg(test)]
 mod tests {
     use super::super::super::tables::tests::Bytes;
-    use super::super::super::tables::{TRUNCATED, Tag};
+    use super::super::super::tables::{Error, TRUNCATED, Tag};
     use super::*;
 
     /// A tuple of a test table: its peak, its packed points or `None` for
@@ -444,6 +443,42 @@ mod tests {
         let mut whole = Work::new(u64::MAX);
         super::gvar(&gvar, 0, &[16384], &original, &[3], &mut deltas, &mut whole).unwrap();
         assert_eq!(deltas.total[3..], phantoms);
+    }
+
+    #[test]
+    fn variations_cut_before_their_tuples_move_nothing() {
+        // A tuple count alone; data that starts past its end; and 100
+        // shared point numbers in 7 bytes, each byte a unit of work.
+        let cut: [(&[u8], u64); 3] = [
+            (&[0, 1], 0),
+            (&[0, 1, 0, 12, 0, 0, 0x80, 0, 0x40, 0], 0),
+            (
+                &[
+                    0x80, 1, 0, 10, 0, 0, 0x80, 0, 0x40, 0, 100, 0, 1, 0, 1, 0, 1, 0,
+                ],
+                7,
+            ),
+        ];
+        let original = [[0.0; 2]; 7];
+        for (glyph, units) in cut {
+            let table = table_of(glyph);
+            let gvar = Gvar::new(&table, 1).unwrap();
+            let read = |limit| {
+                let (mut deltas, mut work) = (Deltas::default(), Work::new(limit));
+                let coords = [16384];
+                super::gvar(&gvar, 0, &coords, &original, &[3], &mut deltas, &mut work)?;
+                let whole = (deltas.total, work.spent);
+                let (mut phantoms, mut work) = ([[0.0; 2]; 4], Work::new(limit));
+                move_phantoms(&gvar, 0, &coords, 7, &mut phantoms, &mut work)?;
+                Ok((whole, (phantoms, work.spent)))
+            };
+            let still = ((original.to_vec(), units), ([[0.0; 2]; 4], units));
+            assert_eq!(read(units), Ok(still));
+            // Below its work a read fails all the same.
+            if let Some(limit) = units.checked_sub(1) {
+                assert_eq!(read(limit), Err(Error::Limit("outline work")));
+            }
+        }
     }
 
     #[test]

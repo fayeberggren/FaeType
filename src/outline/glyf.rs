@@ -321,8 +321,8 @@ fn load_complex(
 /// outline: those of the glyph that its last `USE_MY_METRICS` component
 /// leads to, component by component, moved by that glyph's deltas for them
 /// alone. They are the outline's own, and as in HarfBuzz a glyph whose
-/// outline is malformed elsewhere has them too, but not one with malformed
-/// variations on the way. One outside `glyf` has them at 0, one too short
+/// outline is malformed elsewhere has them too, but not one with a
+/// malformed tuple on the way. One outside `glyf` has them at 0, one too short
 /// for its header counts as empty, and a component record cut short ends
 /// its list. The work joins `work`'s, and the read fails once that passes
 /// its limit. O(min(c + g, limit)) for the c component records and glyphs

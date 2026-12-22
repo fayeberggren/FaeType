@@ -2341,7 +2341,10 @@ mod tests {
         let face = Arc::new(Face::parse(Cow::Owned(data), 0).unwrap());
         let mut scratch = Scratch::default();
         let varied = FaceInstance::new(face.clone(), &[(Tag::new(b"wght"), 900.0)]);
-        for glyph in 1..glyphs.len() as u16 {
+        // Only the glyph without its shared point numbers draws, unmoved.
+        let still = varied.extents(8, &mut scratch).unwrap();
+        assert_eq!((still.x_bearing, still.width), (0, 1000));
+        for glyph in (1..glyphs.len() as u16).filter(|&glyph| glyph != 8) {
             assert_eq!(varied.extents(glyph, &mut scratch), None, "glyph {glyph}");
         }
         // As HarfBuzz 15.2.0 gives them.

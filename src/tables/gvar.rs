@@ -53,10 +53,19 @@ impl<'a> Gvar<'a> {
         })
     }
 
-    /// The tuple variations of `glyph`, `None` when it has none, charging
-    /// `work` for its shared point numbers. O(1), and O(n) for its n shared
-    /// point numbers.
+    /// The tuple variations of `glyph`, charging `work` for its shared
+    /// point numbers. `None` when it has none, or when they are cut short
+    /// before their tuples, so that it fails only past `work`'s limit.
+    /// O(1), and O(n) for its n shared point numbers.
     pub fn glyph(&self, glyph: u16, work: &mut Work) -> Result<Option<Tuples<'a>>> {
+        let tuples = self.read(glyph, work);
+        work.charge(0)?;
+        Ok(tuples.unwrap_or(None))
+    }
+
+    /// [`Gvar::glyph`], which fails where the variations are cut short too.
+    /// O(as for it).
+    fn read(&self, glyph: u16, work: &mut Work) -> Result<Option<Tuples<'a>>> {
         if glyph >= self.glyphs {
             return Ok(None);
         }
