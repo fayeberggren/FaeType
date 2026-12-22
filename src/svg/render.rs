@@ -1097,14 +1097,13 @@ impl<'a> Compiler<'a> {
         viewport: [f64; 2],
     ) -> Option<[f64; 4]> {
         let target = self.tree.referenced(node)?;
-        let t = &self.tree.nodes[target];
-        let target_style = style.child(&t.style, self.context);
+        let target_style = style.child(&self.tree.nodes[target].style, self.context);
         if !target_style.display {
             return None;
         }
         let [.., width, height] = user_sides(sides, viewport);
         self.bbox(target, &target_style, viewport, Some([width, height]))
-            .map(|b| map_rect(b, &t.transform))
+            .map(|b| map_rect(b, &self.local(target, viewport)))
     }
 
     /// The union of the boxes of the children of `node`, each under its

@@ -564,6 +564,19 @@ fn boxes_what_a_use_draws_at_the_size_the_use_gives_it() {
 }
 
 #[test]
+fn boxes_a_use_that_another_use_draws_where_it_translates_it() {
+    let p = draw(
+        &doc(r##"<clipPath id="c" clipPathUnits="objectBoundingBox">
+                   <rect width=".5" height="1"/></clipPath>
+                 <defs><rect id="r" width="8" height="8"/><use id="u" href="#r" x="10"/></defs>
+                 <use href="#u" clip-path="url(#c)"/>"##),
+        20,
+        20,
+    );
+    assert_eq!([9, 10, 13, 14].map(|x| at(&p, x, 2)[3]), [0, 255, 255, 0]);
+}
+
+#[test]
 fn boxes_a_switch_as_the_child_it_draws() {
     // The first child draws, 10 units wide; the box of both is 20.
     let defs = r##"<clipPath id="c" clipPathUnits="objectBoundingBox">
