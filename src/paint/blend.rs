@@ -92,6 +92,13 @@ impl Mode {
         )
     }
 
+    /// Whether a transparent source leaves every backdrop exactly as it
+    /// is: [`Self::keeps_backdrop`], but for plus, which clamps one that
+    /// rounding took past 1.
+    pub(super) fn passes_backdrop(self) -> bool {
+        self.keeps_backdrop() && self != Mode::Plus
+    }
+
     /// The Porter–Duff fractions Fa and Fb of an operator for source and
     /// backdrop alphas, `None` for a blend mode. O(1).
     fn fractions(self, sa: f32, da: f32) -> Option<(f32, f32)> {

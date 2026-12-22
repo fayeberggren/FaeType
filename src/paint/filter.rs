@@ -23,12 +23,22 @@
 //! past the region's edges, in `f64`. Every pass treats pixels outside
 //! the region as transparent. Offsets are whole device pixels.
 //!
-//! Each primitive charges its pixel operations, and each buffer it keeps
-//! its bytes, against the picture's limits; a result is freed after its
-//! last use.
+//! Each image holds only the pixels where it may be other than transparent
+//! and what reads it uses it, and reads as transparent past them. A box
+//! blur's running sums round by what they passed, so its passes run from
+//! where the blurred input starts, which gives what passes over the whole
+//! region would, and a recursive blur's run over the whole region along
+//! each axis they blur.
+//!
+//! Each primitive charges its result's pixels once for the result and once
+//! for each input, and a blur those its passes run over 10 times for boxes
+//! and 16 times for recursive passes, against the picture's work limit; and
+//! each image it holds its bytes against the memory limit, until its last
+//! reader has run.
 
 use super::blend::{self, Mode};
-use super::{Bounds, Color, Error, Executor, Space, fraction, premultiply};
+use super::plane::Plane;
+use super::{Bounds, Color, Error, Executor, Pixel, Space, fraction, premultiply, window};
 use crate::image::color::{srgb_decode, srgb_encode};
 
 /// A filter in device pixels.
@@ -113,28 +123,612 @@ pub enum Kind {
     Transparent,
 }
 
-/// A buffer of premultiplied colour over the region, and its space.
+/// The pixels from `x0` to `x1` and `y0` to `y1`. O(1).
+fn spanning([x0, x1]: [i32; 2], [y0, y1]: [i32; 2]) -> Bounds {
+    Bounds::new([x0, y0, x1, y1])
+}
+
+/// How a blur runs.
+#[derive(Clone, Copy, Debug)]
+enum Blur {
+    /// Its input unchanged.
+    None,
+    /// Five boxes of these radii per axis.
+    Boxes([[usize; 5]; 2]),
+    /// Recursive passes of these σ per axis, 0 for none.
+    Recursive([f64; 2]),
+}
+
+impl Blur {
+    /// The blur of `sigma` per axis, as resvg picks it. O(1).
+    fn new(sigma: [f64; 2]) -> Blur {
+        let [sx, sy] = sigma.map(|s| if s.is_nan() || s < 0.05 { 0.0 } else { s });
+        if sx == 0.0 && sy == 0.0 {
+            Blur::None
+        } else if sx >= 2.0 || sy >= 2.0 {
+            Blur::Boxes([box_radii(sx as f32), box_radii(sy as f32)])
+        } else {
+            Blur::Recursive([sx, sy])
+        }
+    }
+
+    /// How far along each axis it carries a value, `None` across the whole
+    /// frame. O(1).
+    fn spread(&self) -> [Option<i32>; 2] {
+        match self {
+            Blur::None => [Some(0); 2],
+            Blur::Boxes(radii) => radii.map(|radii| {
+                let sum: usize = radii.iter().sum();
+                Some(i32::try_from(sum).unwrap_or(i32::MAX))
+            }),
+            Blur::Recursive(sigma) => sigma.map(|s| (s == 0.0).then_some(0)),
+        }
+    }
+
+    /// The pixels it may paint of an input that paints `ink`. O(1).
+    fn ink(&self, ink: Bounds, frame: Bounds) -> Bounds {
+        let [x, y] = self.spread();
+        let axis = |spread: Option<i32>, [from, to]: [i32; 2], whole: [i32; 2]| match spread {
+            Some(r) => [from.saturating_sub(r), to.saturating_add(r)],
+            None => whole,
+        };
+        if ink.is_empty() {
+            return Bounds::EMPTY;
+        }
+        spanning(
+            axis(x, [ink.x0, ink.x1], [frame.x0, frame.x1]),
+            axis(y, [ink.y0, ink.y1], [frame.y0, frame.y1]),
+        )
+    }
+
+    /// The pixels of its input that `target`'s come from: along an axis it
+    /// blurs, every one before them too, as its running sums start with the
+    /// line and round by what they passed. O(1).
+    fn reads(&self, target: Bounds) -> Bounds {
+        let [x, y] = self.spread();
+        let axis = |spread: Option<i32>, [from, to]: [i32; 2]| match spread {
+            Some(0) => [from, to],
+            Some(r) => [i32::MIN, to.saturating_add(r)],
+            None => [i32::MIN, i32::MAX],
+        };
+        if target.is_empty() {
+            return Bounds::EMPTY;
+        }
+        spanning(
+            axis(x, [target.x0, target.x1]),
+            axis(y, [target.y0, target.y1]),
+        )
+    }
+
+    /// The pixels its passes run over to give those of `target`, which it
+    /// may paint, of an input held over `input`: along an axis it blurs,
+    /// from where the blurred input starts to where `target` stops reading.
+    /// O(1).
+    fn runs(&self, input: Bounds, target: Bounds, frame: Bounds) -> Bounds {
+        if input.is_empty() {
+            return target;
+        }
+        let around = self.ink(input, frame);
+        let reads = self.reads(target);
+        let axis = |spread: Option<i32>, own: [i32; 2], around: [i32; 2], end: i32| match spread {
+            Some(0) => own,
+            _ => [around[0].min(own[0]), around[1].min(end).max(own[1])],
+        };
+        let [x, y] = self.spread();
+        spanning(
+            axis(x, [target.x0, target.x1], [around.x0, around.x1], reads.x1),
+            axis(y, [target.y0, target.y1], [around.y0, around.y1], reads.y1),
+        )
+        .intersect(&frame)
+    }
+}
+
+/// The pixels a filter's images hold, each those where it may be other
+/// than transparent and what reads it uses it.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Spans {
+    /// The source's.
+    pub source: Bounds,
+    /// Each primitive's result's.
+    results: Vec<Bounds>,
+}
+
+impl Spans {
+    /// The filter's own result's.
+    pub fn result(&self) -> Bounds {
+        self.results.last().copied().unwrap_or_default()
+    }
+}
+
+impl Filter {
+    /// The pixels its images hold for the pixels `used` of its result, run
+    /// over `frame`, of a source that paints `ink`. O(p + i) for p
+    /// primitives and their i inputs.
+    pub(super) fn spans(&self, ink: Bounds, used: Bounds, frame: Bounds) -> Spans {
+        let inks = self.inks(ink, frame);
+        let mut spans = self.backward(used, &inks);
+        spans.source = spans.source.intersect(&ink);
+        spans
+    }
+
+    /// The pixels its result may paint, run over `frame`, of a source that
+    /// paints `ink`. O(p + i) for p primitives and their i inputs.
+    pub(super) fn ink(&self, ink: Bounds, frame: Bounds) -> Bounds {
+        self.inks(ink, frame).pop().unwrap_or_default()
+    }
+
+    /// The pixels each primitive's result may paint, run over `frame`, of
+    /// a source that paints `ink`. O(p + i) for p primitives and their i
+    /// inputs.
+    fn inks(&self, ink: Bounds, frame: Bounds) -> Vec<Bounds> {
+        let mut inks: Vec<Bounds> = Vec::with_capacity(self.primitives.len());
+        for primitive in &self.primitives {
+            let of = |input: &Input| match input {
+                Input::Source | Input::SourceAlpha => ink,
+                Input::Result(i) => inks.get(*i).copied().unwrap_or_default(),
+            };
+            let clear = [0.0; 4];
+            let painted = match &primitive.kind {
+                Kind::Blur { input, sigma } => Blur::new(*sigma).ink(of(input), frame),
+                Kind::Offset { input, offset } => of(input).moved(*offset),
+                Kind::DropShadow {
+                    input,
+                    sigma,
+                    offset,
+                    ..
+                } => {
+                    let shadow = Blur::new(*sigma).ink(of(input), frame);
+                    of(input).union(&shadow.intersect(&frame).moved(*offset))
+                }
+                Kind::Flood { color } if premultiply(*color, Space::Srgb) == clear => Bounds::EMPTY,
+                Kind::Flood { .. } => frame,
+                Kind::Composite {
+                    input,
+                    input2,
+                    operator,
+                } => match operator {
+                    Operator::Mode(mode) => window::painted(*mode, of(input), of(input2)),
+                    Operator::Arithmetic(k) if arithmetic(*k, clear, clear) == clear => {
+                        of(input).union(&of(input2))
+                    }
+                    Operator::Arithmetic(_) => frame,
+                },
+                Kind::Merge { inputs } => inputs
+                    .iter()
+                    .fold(Bounds::EMPTY, |all, input| all.union(&of(input))),
+                Kind::ColorMatrix { input, matrix } if color_matrix(matrix, clear) == clear => {
+                    of(input)
+                }
+                Kind::ColorMatrix { .. } => frame,
+                Kind::Blend {
+                    input,
+                    input2,
+                    mode,
+                } => window::painted(*mode, of(input), of(input2)),
+                Kind::Pass { input } => of(input),
+                Kind::Transparent => Bounds::EMPTY,
+            };
+            inks.push(
+                painted
+                    .intersect(&Bounds::new(primitive.subregion))
+                    .intersect(&frame),
+            );
+        }
+        inks
+    }
+
+    /// The pixels of each image that `used` of the filter's result comes
+    /// from, each primitive's among those of `within`. O(p + i) for p
+    /// primitives and their i inputs.
+    fn backward(&self, used: Bounds, within: &[Bounds]) -> Spans {
+        let mut spans = Spans {
+            source: Bounds::EMPTY,
+            results: vec![Bounds::EMPTY; self.primitives.len()],
+        };
+        if let Some(last) = spans.results.last_mut() {
+            *last = used;
+        }
+        for (index, primitive) in self.primitives.iter().enumerate().rev() {
+            let target = spans.results[index].intersect(&within[index]);
+            spans.results[index] = target;
+            if target.is_empty() {
+                continue;
+            }
+            let mut read = |input: &Input, bounds: Bounds| {
+                let image = match input {
+                    Input::Source | Input::SourceAlpha => &mut spans.source,
+                    Input::Result(i) if *i < index => &mut spans.results[*i],
+                    Input::Result(_) => return,
+                };
+                *image = image.union(&bounds);
+            };
+            match &primitive.kind {
+                Kind::Blur { input, sigma } => read(input, Blur::new(*sigma).reads(target)),
+                Kind::Offset { input, offset } => {
+                    read(input, target.moved(offset.map(i32::saturating_neg)));
+                }
+                Kind::DropShadow {
+                    input,
+                    sigma,
+                    offset,
+                    ..
+                } => {
+                    let shadow = target.moved(offset.map(i32::saturating_neg));
+                    read(input, target);
+                    read(input, Blur::new(*sigma).reads(shadow));
+                }
+                kind => inputs(kind).iter().for_each(|input| read(input, target)),
+            }
+        }
+        spans
+    }
+}
+
+/// Premultiplied colour, and the space it is in.
 #[derive(Clone, Debug)]
 struct Image {
-    pixels: Vec<[f32; 4]>,
+    plane: Plane<Pixel>,
     space: Space,
 }
 
-/// The pixels of `extent` and the buffer of one image over it.
-#[derive(Clone, Copy, Debug)]
-struct Frame {
-    extent: Bounds,
-    width: usize,
-    height: usize,
+/// The images alive while a filter runs: the source, then each primitive's
+/// result, `None` once its last reader has run.
+struct Images {
+    held: Vec<Option<Image>>,
+    /// The images each primitive is the last to read.
+    frees: Vec<Vec<usize>>,
+    /// The pixels the filter runs over, transparent past them.
+    frame: Bounds,
 }
 
-impl Frame {
-    fn area(&self) -> usize {
-        self.width * self.height
+/// An image as a primitive reads it: as it is, or its alpha with black
+/// colour, converted to `space`.
+#[derive(Clone, Copy, Debug)]
+struct Reader<'a> {
+    image: Option<&'a Image>,
+    alpha: bool,
+    space: Space,
+}
+
+impl Reader<'_> {
+    /// The pixels it may be other than transparent in.
+    fn window(&self) -> Bounds {
+        self.image
+            .map_or(Bounds::EMPTY, |image| image.plane.window())
     }
 
-    fn bytes(&self) -> u64 {
-        self.area() as u64 * 16
+    /// Its row at `y`, as a colour at each `x`. O(1), and for each colour.
+    fn row(&self, y: i32) -> impl Fn(i32) -> Pixel + '_ {
+        let row = self.image.map(|image| (image.plane.row(y), image.space));
+        move |x| {
+            let Some((row, space)) = &row else {
+                return [0.0; 4];
+            };
+            let p = row.at(x);
+            if self.alpha {
+                [0.0, 0.0, 0.0, p[3]]
+            } else {
+                convert(p, *space, self.space)
+            }
+        }
+    }
+}
+
+impl Images {
+    /// The images a filter of `primitives` starts from. O(p + i) for p
+    /// primitives and their i inputs.
+    fn new(source: Image, primitives: &[Primitive], frame: Bounds) -> Images {
+        // Each image's last reader, a result's its own primitive when none
+        // reads it; the last result is kept.
+        let count = primitives.len();
+        let mut last: Vec<usize> = (0..=count).map(|image| image.saturating_sub(1)).collect();
+        for (index, primitive) in primitives.iter().enumerate() {
+            for input in inputs(&primitive.kind) {
+                match input {
+                    Input::Source | Input::SourceAlpha => last[0] = index,
+                    Input::Result(i) if i < index => last[i + 1] = index,
+                    Input::Result(_) => {}
+                }
+            }
+        }
+        let mut frees = vec![Vec::new(); count];
+        for (image, &reader) in last[..count].iter().enumerate() {
+            frees[reader].push(image);
+        }
+        Images {
+            held: vec![Some(source)],
+            frees,
+            frame,
+        }
+    }
+
+    /// The image `input` names, `None` for one that reads as transparent.
+    fn get(&self, input: Input) -> Option<&Image> {
+        let index = match input {
+            Input::Source | Input::SourceAlpha => 0,
+            Input::Result(i) => i.checked_add(1)?,
+        };
+        self.held.get(index)?.as_ref()
+    }
+
+    fn reader(&self, input: Input, space: Space) -> Reader<'_> {
+        Reader {
+            image: self.get(input),
+            alpha: input == Input::SourceAlpha,
+            space,
+        }
+    }
+}
+
+/// Sets each colour of `plane` to `mix` of it and of `reader`'s colour
+/// there. O(p) for its p pixels.
+fn combine(plane: &mut Plane<Pixel>, reader: Reader, mix: impl Fn(Pixel, Pixel) -> Pixel) {
+    let x0 = plane.window().x0;
+    for (y, pixels) in plane.rows_mut() {
+        let row = reader.row(y);
+        for (x, p) in (x0..).zip(pixels) {
+            *p = mix(*p, row(x));
+        }
+    }
+}
+
+impl Executor<'_> {
+    /// Runs `filter` over `frame` on `source`, the group's content in the
+    /// picture's space, whose bytes are charged, and returns the filtered
+    /// content, its bytes charged instead, each image over its pixels of
+    /// `spans`; unless the part draws, only charging what it takes. O(Σ
+    /// primitives' pixel operations), each O(p) for the p pixels it gives,
+    /// a blur O(p) per pass for those it runs over; O(n + i) for n
+    /// primitives of i inputs unless it draws.
+    pub(super) fn run_filter(
+        &mut self,
+        filter: &Filter,
+        spans: &Spans,
+        source: Plane<Pixel>,
+        frame: Bounds,
+    ) -> Result<Plane<Pixel>, Error> {
+        let source = Image {
+            plane: source,
+            space: self.space,
+        };
+        if filter.primitives.is_empty() {
+            self.release(source.plane.bytes());
+            return Ok(Plane::empty());
+        }
+        let mut images = Images::new(source, &filter.primitives, frame);
+        for (index, primitive) in filter.primitives.iter().enumerate() {
+            let target = spans.results[index];
+            let mut image = if target.is_empty() {
+                Image {
+                    plane: Plane::empty(),
+                    space: primitive.space,
+                }
+            } else {
+                // The result, and each input it reads.
+                let count = 1 + inputs(&primitive.kind).len() as u64;
+                self.spend(count * target.area())?;
+                self.primitive(primitive, index, target, &mut images)?
+            };
+            for p in image.plane.values_mut() {
+                let a = fraction(p[3]);
+                *p = [
+                    fraction(p[0]).min(a),
+                    fraction(p[1]).min(a),
+                    fraction(p[2]).min(a),
+                    a,
+                ];
+            }
+            images.held.push(Some(image));
+            self.free(&mut images, index);
+        }
+        let last = images.held.pop().flatten();
+        let mut image = last.expect("the last result, which no primitive frees");
+        for p in image.plane.values_mut() {
+            *p = convert(*p, image.space, self.space);
+        }
+        Ok(image.plane)
+    }
+
+    /// Frees the images primitive `index` is the last to read. O(i) for i
+    /// images.
+    fn free(&mut self, images: &mut Images, index: usize) {
+        for &image in &images.frees[index] {
+            if let Some(image) = images.held.get_mut(image).and_then(Option::take) {
+                self.release(image.plane.bytes());
+            }
+        }
+    }
+
+    /// The colours of `reader` over `window`, their bytes charged. O(p)
+    /// for its p pixels.
+    fn read(&mut self, reader: Reader, window: Bounds) -> Result<Plane<Pixel>, Error> {
+        let mut plane = self.plane(window)?;
+        if !self.draws() {
+            return Ok(plane);
+        }
+        let held = window.intersect(&reader.window());
+        for y in held.y0..held.y1 {
+            let row = reader.row(y);
+            for (x, p) in (held.x0..).zip(plane.span_mut(y, held.x0, held.x1)) {
+                *p = row(x);
+            }
+        }
+        Ok(plane)
+    }
+
+    /// The result of `primitive`, the `index`th, over `target`, before it
+    /// is clamped. O(p) per input and pass over the p pixels.
+    fn primitive(
+        &mut self,
+        primitive: &Primitive,
+        index: usize,
+        target: Bounds,
+        images: &mut Images,
+    ) -> Result<Image, Error> {
+        let space = primitive.space;
+        // An offset's or a pass's result stays in its input's space.
+        let own = |images: &Images, input: Input| images.get(input).map_or(space, |i| i.space);
+        Ok(match &primitive.kind {
+            Kind::Blur { input, sigma } => {
+                let plane = self.blur(images, index, *input, space, *sigma, target)?;
+                Image { plane, space }
+            }
+            Kind::Offset { input, offset } => {
+                let space = own(images, *input);
+                let [dx, dy] = *offset;
+                let reader = images.reader(*input, space);
+                let mut plane = self.plane(target)?;
+                for (y, pixels) in plane.rows_mut() {
+                    let row = reader.row(y.saturating_sub(dy));
+                    for (x, p) in (target.x0..).zip(pixels) {
+                        *p = row(x.saturating_sub(dx));
+                    }
+                }
+                Image { plane, space }
+            }
+            Kind::DropShadow {
+                input,
+                sigma,
+                offset,
+                color,
+            } => {
+                let [dx, dy] = *offset;
+                let mut plane = self.read(images.reader(*input, space), target)?;
+                let ink =
+                    Blur::new(*sigma).ink(images.reader(*input, space).window(), images.frame);
+                let shadowed = target
+                    .moved([dx, dy].map(i32::saturating_neg))
+                    .intersect(&ink)
+                    .intersect(&images.frame);
+                let shadow = self.blur(images, index, *input, space, *sigma, shadowed)?;
+                let flood = convert(premultiply(*color, Space::Srgb), Space::Srgb, space);
+                for (y, pixels) in plane.rows_mut() {
+                    let row = shadow.row(y.saturating_sub(dy));
+                    for (x, p) in (target.x0..).zip(pixels) {
+                        let a = fraction(row.at(x.saturating_sub(dx))[3]);
+                        *p = blend::composite(Mode::SourceOver, *p, flood.map(|v| v * a));
+                    }
+                }
+                self.release(shadow.bytes());
+                Image { plane, space }
+            }
+            Kind::Flood { color } => {
+                let mut plane = self.plane(target)?;
+                plane.values_mut().fill(premultiply(*color, Space::Srgb));
+                Image {
+                    plane,
+                    space: Space::Srgb,
+                }
+            }
+            Kind::Composite {
+                input,
+                input2,
+                operator,
+            } => {
+                let mut plane = self.read(images.reader(*input, space), target)?;
+                let reader = images.reader(*input2, space);
+                combine(&mut plane, reader, |s, d| match operator {
+                    Operator::Mode(mode) => blend::composite(*mode, s, d),
+                    Operator::Arithmetic(k) => arithmetic(*k, s, d),
+                });
+                Image { plane, space }
+            }
+            Kind::Merge { inputs } => {
+                let mut plane = self.plane(target)?;
+                for input in inputs {
+                    combine(&mut plane, images.reader(*input, space), |d, s| {
+                        blend::composite(Mode::SourceOver, s, d)
+                    });
+                }
+                Image { plane, space }
+            }
+            Kind::ColorMatrix { input, matrix } => {
+                let mut plane = self.read(images.reader(*input, space), target)?;
+                for p in plane.values_mut() {
+                    *p = color_matrix(matrix, *p);
+                }
+                Image { plane, space }
+            }
+            Kind::Blend {
+                input,
+                input2,
+                mode,
+            } => {
+                let mut plane = self.read(images.reader(*input, space), target)?;
+                combine(&mut plane, images.reader(*input2, space), |s, d| {
+                    blend::composite(*mode, s, d)
+                });
+                Image { plane, space }
+            }
+            Kind::Pass { input } => {
+                let space = own(images, *input);
+                Image {
+                    plane: self.read(images.reader(*input, space), target)?,
+                    space,
+                }
+            }
+            Kind::Transparent => Image {
+                plane: Plane::empty(),
+                space,
+            },
+        })
+    }
+
+    /// The colours of `input`, in `space`, blurred by `sigma` per axis as
+    /// resvg does, over `target`, once the images primitive `index` is the
+    /// last to read are freed, so it reads `input` last. O(p) per pass for
+    /// the p pixels the passes run over: 5 box passes per axis, or 8
+    /// recursive passes per axis.
+    fn blur(
+        &mut self,
+        images: &mut Images,
+        index: usize,
+        input: Input,
+        space: Space,
+        sigma: [f64; 2],
+        target: Bounds,
+    ) -> Result<Plane<Pixel>, Error> {
+        let reader = images.reader(input, space);
+        let window = reader.window();
+        let blur = Blur::new(sigma);
+        let runs = blur.runs(window, target, images.frame);
+        match blur {
+            Blur::None => {
+                let plane = self.read(reader, target)?;
+                self.free(images, index);
+                Ok(plane)
+            }
+            Blur::Boxes([rx, ry]) => {
+                let mut plane = self.read(reader, runs)?;
+                self.free(images, index);
+                self.spend(10 * runs.area())?;
+                if self.draws() {
+                    let (width, height) = (runs.width(), runs.height());
+                    let (pixels, mut line) = (plane.values_mut(), Vec::new());
+                    for step in 0..5 {
+                        box_pass(pixels, width, height, ry[step], false, &mut line);
+                        box_pass(pixels, width, height, rx[step], true, &mut line);
+                    }
+                }
+                let bytes = plane.bytes();
+                plane.crop(target);
+                self.release(bytes - plane.bytes());
+                Ok(plane)
+            }
+            Blur::Recursive(sigma) => {
+                let input = self.read(reader, window.intersect(&runs))?;
+                self.free(images, index);
+                self.spend(16 * runs.area())?;
+                let passes = runs.area() * size_of::<f64>() as u64;
+                self.charge(passes)?;
+                let mut plane = self.plane(target)?;
+                if self.draws() {
+                    iir_blur(&input, runs, sigma, &mut plane);
+                }
+                self.release(passes + input.bytes());
+                Ok(plane)
+            }
+        }
     }
 }
 
@@ -155,334 +749,6 @@ fn convert(c: [f32; 4], from: Space, to: Space) -> [f32; 4] {
     [map(c[0]), map(c[1]), map(c[2]), a]
 }
 
-impl Executor {
-    /// Runs `filter` on `source`, the group's content over `extent` in the
-    /// picture's space, returning the filtered content over `extent`, or
-    /// no pixels where the executor only counts. O(Σ primitives' pixel
-    /// operations), each O(p) for the p pixels of the extent, a blur O(p)
-    /// per pass; O(n + i) for n primitives of i inputs where it counts.
-    pub(super) fn run_filter(
-        &mut self,
-        filter: &Filter,
-        source: &[[f32; 4]],
-        extent: Bounds,
-    ) -> Result<Vec<[f32; 4]>, Error> {
-        let frame = Frame {
-            extent,
-            width: extent.width(),
-            height: extent.height(),
-        };
-        let count = filter.primitives.len();
-        if count == 0 {
-            return Ok(vec![[0.0; 4]; if self.draw { frame.area() } else { 0 }]);
-        }
-        // Each result's last reader, itself when none reads it; the last
-        // primitive's is kept.
-        let mut last: Vec<usize> = (0..count).collect();
-        for (index, primitive) in filter.primitives.iter().enumerate() {
-            for input in inputs(&primitive.kind) {
-                if let Input::Result(i) = input
-                    && i < index
-                {
-                    last[i] = index;
-                }
-            }
-        }
-        last[count - 1] = count;
-        // The results each primitive reads for the last time.
-        let mut frees = vec![Vec::new(); count];
-        for (i, &reader) in last.iter().enumerate() {
-            if reader < count {
-                frees[reader].push(i);
-            }
-        }
-        let mut results: Vec<Option<Image>> = vec![None; count];
-        let mut held = 0;
-        let outcome = (|| {
-            for (index, primitive) in filter.primitives.iter().enumerate() {
-                self.spend(frame.area() as u64)?;
-                self.charge(frame.bytes())?;
-                held += frame.bytes();
-                results[index] = Some(if self.draw {
-                    let mut image = self.primitive(primitive, index, &results, source, frame)?;
-                    clip_to(&mut image, primitive.subregion, frame);
-                    image
-                } else {
-                    self.count(primitive, frame)?
-                });
-                for &i in &frees[index] {
-                    if results[i].take().is_some() {
-                        self.live -= frame.bytes();
-                        held -= frame.bytes();
-                    }
-                }
-            }
-            Ok(())
-        })();
-        self.live -= held;
-        outcome?;
-        let image = results[count - 1].take().expect("the last result");
-        // The converted copy, while the result is alive.
-        self.charge(frame.bytes())?;
-        self.live -= frame.bytes();
-        let space = self.space;
-        Ok(image
-            .pixels
-            .into_iter()
-            .map(|p| convert(p, image.space, space))
-            .collect())
-    }
-
-    /// Charges what [`Self::primitive`] does for `primitive`, giving an
-    /// image without pixels. O(i) for its i inputs.
-    fn count(&mut self, primitive: &Primitive, frame: Frame) -> Result<Image, Error> {
-        self.charge(3 * frame.bytes())?;
-        for _ in inputs(&primitive.kind) {
-            self.spend(frame.area() as u64)?;
-        }
-        if let Kind::Blur { sigma, .. } | Kind::DropShadow { sigma, .. } = primitive.kind {
-            self.blur(&mut [], sigma, frame)?;
-        }
-        self.live -= 3 * frame.bytes();
-        Ok(Image {
-            pixels: Vec::new(),
-            space: primitive.space,
-        })
-    }
-
-    /// The input `input` of primitive `index` in `space`. O(p).
-    fn input(
-        &mut self,
-        input: Input,
-        index: usize,
-        results: &[Option<Image>],
-        source: &[[f32; 4]],
-        space: Space,
-        frame: Frame,
-    ) -> Result<Image, Error> {
-        self.spend(frame.area() as u64)?;
-        let picture = self.space;
-        Ok(match input {
-            Input::Source => Image {
-                pixels: source.iter().map(|&p| convert(p, picture, space)).collect(),
-                space,
-            },
-            Input::SourceAlpha => Image {
-                pixels: source.iter().map(|p| [0.0, 0.0, 0.0, p[3]]).collect(),
-                space,
-            },
-            Input::Result(i) => match results.get(i).and_then(Option::as_ref) {
-                Some(image) if i < index => Image {
-                    pixels: image
-                        .pixels
-                        .iter()
-                        .map(|&p| convert(p, image.space, space))
-                        .collect(),
-                    space,
-                },
-                _ => Image {
-                    pixels: vec![[0.0; 4]; frame.area()],
-                    space,
-                },
-            },
-        })
-    }
-
-    /// The result of `primitive`, the `index`th, before its subregion
-    /// clips it. O(p) per pass over the p pixels.
-    fn primitive(
-        &mut self,
-        primitive: &Primitive,
-        index: usize,
-        results: &[Option<Image>],
-        source: &[[f32; 4]],
-        frame: Frame,
-    ) -> Result<Image, Error> {
-        let space = primitive.space;
-        // Inputs, their conversions, and a drop shadow's shadow are
-        // charged while they are alive.
-        self.charge(3 * frame.bytes())?;
-        let result = (|| {
-            Ok(match &primitive.kind {
-                Kind::Blur { input, sigma } => {
-                    let mut image = self.input(*input, index, results, source, space, frame)?;
-                    self.blur(&mut image.pixels, *sigma, frame)?;
-                    image
-                }
-                Kind::Offset { input, offset } => {
-                    let own = match input {
-                        Input::Result(i) => results
-                            .get(*i)
-                            .and_then(Option::as_ref)
-                            .map_or(space, |image| image.space),
-                        _ => self.space,
-                    };
-                    let image = self.input(*input, index, results, source, own, frame)?;
-                    Image {
-                        pixels: shift(&image.pixels, *offset, frame),
-                        space: own,
-                    }
-                }
-                Kind::DropShadow {
-                    input,
-                    sigma,
-                    offset,
-                    color,
-                } => {
-                    let image = self.input(*input, index, results, source, space, frame)?;
-                    let mut shadow = image.pixels.clone();
-                    self.blur(&mut shadow, *sigma, frame)?;
-                    let flood = convert(premultiply(*color, Space::Srgb), Space::Srgb, space);
-                    for p in &mut shadow {
-                        let a = fraction(p[3]);
-                        *p = flood.map(|v| v * a);
-                    }
-                    let shadow = shift(&shadow, *offset, frame);
-                    Image {
-                        pixels: image
-                            .pixels
-                            .iter()
-                            .zip(&shadow)
-                            .map(|(&s, &d)| blend::composite(Mode::SourceOver, s, d))
-                            .collect(),
-                        space,
-                    }
-                }
-                Kind::Flood { color } => {
-                    let c = premultiply(*color, Space::Srgb);
-                    Image {
-                        pixels: vec![c; frame.area()],
-                        space: Space::Srgb,
-                    }
-                }
-                Kind::Composite {
-                    input,
-                    input2,
-                    operator,
-                } => {
-                    let a = self.input(*input, index, results, source, space, frame)?;
-                    let b = self.input(*input2, index, results, source, space, frame)?;
-                    let pixels = a
-                        .pixels
-                        .iter()
-                        .zip(&b.pixels)
-                        .map(|(&s, &d)| match operator {
-                            Operator::Mode(mode) => blend::composite(*mode, s, d),
-                            Operator::Arithmetic(k) => arithmetic(*k, s, d),
-                        })
-                        .collect();
-                    Image { pixels, space }
-                }
-                Kind::Merge { inputs } => {
-                    let mut pixels = vec![[0.0; 4]; frame.area()];
-                    for input in inputs {
-                        let layer = self.input(*input, index, results, source, space, frame)?;
-                        for (d, &s) in pixels.iter_mut().zip(&layer.pixels) {
-                            *d = blend::composite(Mode::SourceOver, s, *d);
-                        }
-                    }
-                    Image { pixels, space }
-                }
-                Kind::ColorMatrix { input, matrix } => {
-                    let mut image = self.input(*input, index, results, source, space, frame)?;
-                    for p in &mut image.pixels {
-                        *p = color_matrix(matrix, *p);
-                    }
-                    image
-                }
-                Kind::Blend {
-                    input,
-                    input2,
-                    mode,
-                } => {
-                    let a = self.input(*input, index, results, source, space, frame)?;
-                    let b = self.input(*input2, index, results, source, space, frame)?;
-                    let pixels = a
-                        .pixels
-                        .iter()
-                        .zip(&b.pixels)
-                        .map(|(&s, &d)| blend::composite(*mode, s, d))
-                        .collect();
-                    Image { pixels, space }
-                }
-                Kind::Pass { input } => {
-                    let own = match input {
-                        Input::Result(i) => results
-                            .get(*i)
-                            .and_then(Option::as_ref)
-                            .map_or(space, |image| image.space),
-                        _ => self.space,
-                    };
-                    self.input(*input, index, results, source, own, frame)?
-                }
-                Kind::Transparent => Image {
-                    pixels: vec![[0.0; 4]; frame.area()],
-                    space,
-                },
-            })
-        })();
-        self.live -= 3 * frame.bytes();
-        let mut image = result?;
-        for p in &mut image.pixels {
-            let a = fraction(p[3]);
-            *p = [
-                fraction(p[0]).min(a),
-                fraction(p[1]).min(a),
-                fraction(p[2]).min(a),
-                a,
-            ];
-        }
-        Ok(image)
-    }
-
-    /// Blurs `pixels` over `frame` by σ per axis, as resvg does, or only
-    /// charges it where the executor counts. O(p) per pass: 5 box passes
-    /// per axis, or 8 recursive passes per axis.
-    fn blur(
-        &mut self,
-        pixels: &mut [[f32; 4]],
-        sigma: [f64; 2],
-        frame: Frame,
-    ) -> Result<(), Error> {
-        let [mut sx, mut sy] = sigma;
-        if sx.abs() <= f64::EPSILON * 4.0 && sy.abs() <= f64::EPSILON * 4.0 {
-            return Ok(());
-        }
-        if sx.is_nan() || sx < 0.05 {
-            sx = 0.0;
-        }
-        if sy.is_nan() || sy < 0.05 {
-            sy = 0.0;
-        }
-        let area = frame.area() as u64;
-        if sx >= 2.0 || sy >= 2.0 {
-            self.spend(10 * area)?;
-            if !self.draw {
-                return Ok(());
-            }
-            let (rx, ry) = (box_radii(sx as f32), box_radii(sy as f32));
-            let mut line = Vec::new();
-            for step in 0..5 {
-                box_pass(
-                    pixels,
-                    frame.width,
-                    frame.height,
-                    ry[step],
-                    false,
-                    &mut line,
-                );
-                box_pass(pixels, frame.width, frame.height, rx[step], true, &mut line);
-            }
-        } else {
-            self.spend(16 * area)?;
-            if self.draw {
-                iir_blur(pixels, frame.width, frame.height, sx, sy);
-            }
-        }
-        Ok(())
-    }
-}
-
 /// The inputs `kind` reads. O(inputs).
 fn inputs(kind: &Kind) -> Vec<Input> {
     match kind {
@@ -497,43 +763,6 @@ fn inputs(kind: &Kind) -> Vec<Input> {
         Kind::Merge { inputs } => inputs.clone(),
         Kind::Flood { .. } | Kind::Transparent => Vec::new(),
     }
-}
-
-/// Clears the pixels of `image` outside `subregion`. O(p).
-fn clip_to(image: &mut Image, subregion: [i32; 4], frame: Frame) {
-    let [x0, y0, x1, y1] = subregion;
-    let e = frame.extent;
-    for y in 0..frame.height {
-        let py = e.y0 + y as i32;
-        let inside_row = py >= y0 && py < y1;
-        for x in 0..frame.width {
-            let px = e.x0 + x as i32;
-            if !(inside_row && px >= x0 && px < x1) {
-                image.pixels[y * frame.width + x] = [0.0; 4];
-            }
-        }
-    }
-}
-
-/// `pixels` moved by `offset` whole pixels, transparent where nothing
-/// moves in. O(p).
-fn shift(pixels: &[[f32; 4]], offset: [i32; 2], frame: Frame) -> Vec<[f32; 4]> {
-    let (w, h) = (frame.width as i64, frame.height as i64);
-    let (dx, dy) = (i64::from(offset[0]), i64::from(offset[1]));
-    let mut out = vec![[0.0; 4]; pixels.len()];
-    for y in 0..h {
-        let from_y = y - dy;
-        if from_y < 0 || from_y >= h {
-            continue;
-        }
-        for x in 0..w {
-            let from_x = x - dx;
-            if from_x >= 0 && from_x < w {
-                out[(y * w + x) as usize] = pixels[(from_y * w + from_x) as usize];
-            }
-        }
-    }
-    out
 }
 
 /// feComposite's arithmetic operator on premultiplied colours, each
@@ -633,13 +862,15 @@ fn box_pass(
 }
 
 /// Alvarez and Mazorra's recursive Gaussian of σ per axis, as resvg 0.50
-/// runs it: per axis with σ above 0, λ = σ² / 8 and ν = (1 + 2λ −
+/// runs it, of `input` over the pixels `runs`, which hold `output`'s, into
+/// `output`: per axis with σ above 0, λ = σ² / 8 and ν = (1 + 2λ −
 /// √(1 + 4λ)) / (2λ), four passes each way along each line, each starting
 /// from the line's end sample unscaled, so zeros lie past the edges, then
 /// every value scaled by (ν / λ)⁴ per blurred axis, in `f64`. O(p) per
-/// pass.
-fn iir_blur(pixels: &mut [[f32; 4]], width: usize, height: usize, sx: f64, sy: f64) {
+/// pass for p pixels of `runs`.
+fn iir_blur(input: &Plane<Pixel>, runs: Bounds, [sx, sy]: [f64; 2], output: &mut Plane<Pixel>) {
     const STEPS: usize = 4;
+    let (width, height) = (runs.width(), runs.height());
     if width == 0 || height == 0 {
         return;
     }
@@ -650,8 +881,11 @@ fn iir_blur(pixels: &mut [[f32; 4]], width: usize, height: usize, sx: f64, sy: f
     };
     let mut buffer = vec![0.0f64; width * height];
     for channel in 0..4 {
-        for (b, p) in buffer.iter_mut().zip(pixels.iter()) {
-            *b = f64::from(p[channel]);
+        for (y, line) in (runs.y0..).zip(buffer.chunks_mut(width)) {
+            let row = input.row(y);
+            for (x, b) in (runs.x0..).zip(line) {
+                *b = f64::from(row.at(x)[channel]);
+            }
         }
         let mut scale = 1.0;
         if sx > 0.0 {
@@ -682,8 +916,13 @@ fn iir_blur(pixels: &mut [[f32; 4]], width: usize, height: usize, sx: f64, sy: f
             }
             scale *= (nu / lambda).powi(STEPS as i32);
         }
-        for (b, p) in buffer.iter().zip(pixels.iter_mut()) {
-            p[channel] = (b * scale) as f32;
+        let window = output.window();
+        for y in window.y0..window.y1 {
+            let start = (y - runs.y0) as usize * width + (window.x0 - runs.x0) as usize;
+            let span = output.span_mut(y, window.x0, window.x1);
+            for (b, p) in buffer[start..].iter().zip(span) {
+                p[channel] = (b * scale) as f32;
+            }
         }
     }
 }

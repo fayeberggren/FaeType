@@ -982,17 +982,25 @@ fn limits_abandon_the_picture() {
         Err(Error::Size)
     );
     // 1.024² layers take 16 MiB each: four fit the 64 MiB.
-    let nested = |n: usize| {
-        let mut ops: Vec<Op> = (0..n).map(|_| push()).collect();
+    let whole = || fill(Paint::Solid([1.0; 4]));
+    let nested = |n: usize, content: Op| {
+        let mut ops: Vec<Op> = (0..n).flat_map(|_| [push(), content.clone()]).collect();
         ops.extend((0..n).map(|_| Op::Pop));
         execute(&ops, area(1024, 1024), Space::Linear, SIZE).map(|_| ())
     };
-    assert_eq!(nested(4), Ok(()));
-    assert_eq!(nested(5), Err(Error::Memory));
+    assert_eq!(nested(4, whole()), Ok(()));
+    assert_eq!(nested(5, whole()), Err(Error::Memory));
+    // One holds only the pixels its content paints: of 512², sixteen fit.
+    let quarter = Op::Fill {
+        shape: Some(rectangle(256.0, 256.0, 768.0, 768.0)),
+        paint: Paint::Solid([1.0; 4]),
+    };
+    assert_eq!(nested(16, quarter.clone()), Ok(()));
+    assert_eq!(nested(17, quarter), Err(Error::Memory));
     // Groups closed in turn free their layers.
     let mut ops = Vec::new();
     for _ in 0..8 {
-        ops.extend([push(), Op::Pop]);
+        ops.extend([push(), whole(), Op::Pop]);
     }
     assert!(execute(&ops, area(1024, 1024), Space::Linear, SIZE).is_ok());
     // Images count too, each once.
@@ -1006,14 +1014,13 @@ fn limits_abandon_the_picture() {
         }),
     };
     assert!(execute(&[draw(), draw()], area(1, 1), Space::Linear, SIZE).is_ok());
-    let ops = [draw(), push(), Op::Pop];
+    let ops = [draw(), push(), whole(), Op::Pop];
     assert_eq!(
         execute(&ops, area(1, 1), Space::Linear, SIZE),
         Err(Error::Memory)
     );
     // 2³⁰ pixel operations: a 1.024² picture's own surface and 1.023
     // whole fills of it.
-    let whole = || fill(Paint::Solid([1.0; 4]));
     let ops: Vec<Op> = (0..1023).map(|_| whole()).collect();
     assert!(execute(&ops, area(1024, 1024), Space::Linear, SIZE).is_ok());
     let ops: Vec<Op> = (0..1024).map(|_| whole()).collect();
@@ -1082,7 +1089,8 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
     }
     let mut clipped = Group::new(Mode::SourceOver);
     clipped.clip = Some(zigzag(40_000));
-    let ops = [Op::Push(clipped), Op::Pop];
+    let whole = fill(Paint::Solid([1.0; 4]));
+    let ops = [Op::Push(clipped), whole, Op::Pop];
     assert_eq!(
         execute(&ops, area(1024, 1024), Space::Linear, 2048.0),
         Err(Error::Fill)
@@ -1098,14 +1106,15 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
     };
     let mut rasterizer = Rasterizer::default();
     let shape = zigzag(40_000);
+    let bounds = shape.pixels().intersect(&extent);
     assert_eq!(
-        rasterizer.rasterize(&shape, extent, MAX_WORK, max_fill_work(16.0), true),
+        rasterizer.rasterize(&shape, bounds, MAX_WORK, max_fill_work(16.0), true),
         Err(Error::Fill)
     );
     assert!(rasterizer.lines.len() < 1000, "{}", rasterizer.lines.len());
     assert!(rasterizer.cover.is_empty());
     assert_eq!(
-        rasterizer.rasterize(&shape, extent, 1 << 24, max_fill_work(4096.0), true),
+        rasterizer.rasterize(&shape, bounds, 1 << 24, max_fill_work(4096.0), true),
         Err(Error::Work)
     );
     // Counted alone, within the picture, it takes what walking it takes
@@ -1125,9 +1134,11 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
     // Within a limit its bands fit but tiling them could pass, it does not
     // tile them, and counts its bands alone.
     let mut rasterizer = Rasterizer::default();
+    let shape = zigzag(400);
+    let bounds = shape.pixels().intersect(&extent);
     assert!(matches!(
-        rasterizer.count(&zigzag(400), extent, banded),
-        Ok(Some((_, work, Fill::Bands(_)))) if work == banded
+        rasterizer.count(&shape, bounds, banded),
+        Ok((work, Fill::Bands(_))) if work == banded
     ));
     // A picture-wide square, supersampled, fills as strips: the walks of
     // its two sides, each 4.096 raster rows in four pieces, and of its top
@@ -1160,14 +1171,7 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
 /// the rasterizer makes them for bands. O(p + l × b + c + r) for p points,
 /// l lines, b bands, c cells crossed, and r raster pixels.
 fn banded(shape: &Shape, extent: Bounds, band: usize) -> Vec<u8> {
-    let [x0, y0, x1, y1] = shape.polygons.bounds().unwrap();
-    let bounds = Bounds {
-        x0: x0.div_euclid(UNIT),
-        y0: y0.div_euclid(UNIT),
-        x1: -(-x1).div_euclid(UNIT),
-        y1: -(-y1).div_euclid(UNIT),
-    }
-    .intersect(&extent);
+    let bounds = shape.pixels().intersect(&extent);
     let (width, height) = (bounds.width(), bounds.height());
     let unit = f64::from(UNIT * 4);
     let at = |[x, y]: [i32; 2]| {
@@ -1281,12 +1285,12 @@ fn strips_cover_a_supersampled_fill_as_its_bands_do() {
     let mut rasterizer = Rasterizer::default();
     for shape in &shapes {
         for extent in extents {
-            let Ok(Some((_, _, fill))) = rasterizer.count(shape, extent, u64::MAX) else {
-                panic!("{extent:?} covers part of {shape:?}");
-            };
+            let bounds = shape.pixels().intersect(&extent);
+            assert!(!bounds.is_empty(), "{extent:?} covers part of {shape:?}");
+            let (_, fill) = rasterizer.count(shape, bounds, u64::MAX).unwrap();
             assert_eq!(fill, Fill::Strips, "{extent:?}");
             rasterizer
-                .rasterize(shape, extent, u64::MAX, u64::MAX, true)
+                .rasterize(shape, bounds, u64::MAX, u64::MAX, true)
                 .unwrap();
             for band in [252, 13] {
                 assert!(
@@ -1330,9 +1334,10 @@ fn strips_take_no_more_memory_than_a_band_s_scratch() {
         y1: 1024,
     };
     let mut rasterizer = Rasterizer::default();
-    let mut fill = |n| match rasterizer.count(&saw(n), extent, u64::MAX) {
-        Ok(Some((_, _, fill))) => fill,
-        _ => panic!("the saw of {n} covers the extent"),
+    let mut fill = |n| {
+        let shape = saw(n);
+        let bounds = shape.pixels().intersect(&extent);
+        rasterizer.count(&shape, bounds, u64::MAX).unwrap().1
     };
     assert_eq!(fill(25_000), Fill::Strips);
     assert!(matches!(fill(35_000), Fill::Bands(_)));
@@ -1347,9 +1352,10 @@ fn strips_take_no_more_memory_than_a_band_s_scratch() {
     let points = &mut shape.polygons.points;
     points.extend((0..200_000).map(|i| [1100 * 256 + i % 2 * 2560, i]));
     shape.polygons.ends.push(points.len());
+    let bounds = shape.pixels().intersect(&extent);
     assert!(matches!(
-        rasterizer.count(&shape, extent, u64::MAX),
-        Ok(Some((_, _, Fill::Bands(_))))
+        rasterizer.count(&shape, bounds, u64::MAX),
+        Ok((_, Fill::Bands(_)))
     ));
     assert!(
         rasterizer.beyond.capacity() < 100_000,
@@ -1539,7 +1545,7 @@ fn counting_takes_the_work_drawing_takes() {
         }
         // It holds no pixels, however many the picture has.
         let root = super::run(&ops, area(48, 40), space, 32.0, &mut 0, false).unwrap();
-        assert_eq!(root.pixels.capacity(), 0);
+        assert_eq!(root.values().len(), 0);
     }
     // Counting stops at the limits drawing stops at.
     let spent = max_work(32.0) - 2000;
@@ -1552,4 +1558,314 @@ fn counting_takes_the_work_drawing_takes() {
         execute_spent(&ops, area(48, 40), Space::Linear, 32.0, &mut drawn).map(|_| ()),
         Err(Error::Work)
     );
+}
+
+/// A filter of `kinds` over the first `side` × `side` pixels, in linear
+/// light.
+fn square_filter(side: i32, kinds: Vec<filter::Kind>) -> Filter {
+    let region = [0, 0, side, side];
+    Filter {
+        region,
+        primitives: kinds
+            .into_iter()
+            .map(|kind| filter::Primitive {
+                kind,
+                subregion: region,
+                space: Space::Linear,
+            })
+            .collect(),
+    }
+}
+
+/// The work of a picture of `side` × `side` pixels whose whole fill the
+/// filter of `kinds` draws.
+fn filter_work(side: u32, kinds: Vec<filter::Kind>) -> Result<u64, Error> {
+    let mut group = Group::new(Mode::SourceOver);
+    group.filter = Some(Arc::new(square_filter(side as i32, kinds)));
+    let ops = [Op::Push(group), fill(Paint::Solid([1.0; 4])), Op::Pop];
+    work(&ops, area(side, side), Space::Linear, SIZE, 0)
+}
+
+#[test]
+fn filters_charge_the_work_and_the_memory_they_take() {
+    use filter::{Input, Kind, Operator};
+    let (input, last) = (Input::Source, Input::Result(0));
+    let blur = |sigma| Kind::Blur { input, sigma };
+    let shadow = |input, sigma| Kind::DropShadow {
+        input,
+        sigma,
+        offset: [0; 2],
+        color: [0.1, 0.2, 0.3, 0.8],
+    };
+    let flood = Kind::Flood {
+        color: [0.9, 0.6, 0.2, 0.5],
+    };
+    let two = |second| vec![flood.clone(), second];
+    // For each pixel: the picture's and the group's composite; the layer's
+    // and its fill's where the filter reads it; and for each primitive its
+    // result's, one more an input, and a blur's passes.
+    let cases = [
+        (vec![flood.clone()], 2 + 1),
+        (vec![blur([0.0; 2])], 4 + 2),
+        (vec![blur([3.0, 2.0])], 4 + 2 + 10),
+        (vec![blur([1.5, 0.8])], 4 + 2 + 16),
+        (vec![shadow(input, [3.0, 2.0])], 4 + 2 + 10),
+        (vec![shadow(input, [1.5, 0.8])], 4 + 2 + 16),
+        (two(Kind::Pass { input: last }), 2 + 1 + 2),
+        (
+            two(Kind::Composite {
+                input,
+                input2: last,
+                operator: Operator::Mode(Mode::SourceOver),
+            }),
+            4 + 1 + 3,
+        ),
+        (
+            two(Kind::Merge {
+                inputs: vec![last, input, last],
+            }),
+            4 + 1 + 4,
+        ),
+    ];
+    for (kinds, each) in cases {
+        let work = filter_work(32, kinds.clone());
+        assert_eq!(work, Ok(each * 32 * 32), "{kinds:?}");
+    }
+    // Recursive passes hold their input and result, 16 bytes a pixel each,
+    // and their own 8: 64 MiB for 1.677.721 pixels.
+    assert!(filter_work(1295, vec![blur([1.5, 0.8])]).is_ok());
+    assert_eq!(
+        filter_work(1296, vec![blur([1.5, 0.8])]),
+        Err(Error::Memory)
+    );
+    // A drop shadow frees its shadow: 1.024² images take 16 MiB each, and
+    // each primitive of a chain holds three of them.
+    let mut chain = vec![shadow(input, [0.0; 2])];
+    chain.extend((0..4).map(|i| shadow(Input::Result(i), [0.0; 2])));
+    assert!(filter_work(1024, chain).is_ok());
+}
+
+/// `ops` with a transparent fill of the whole layer at the start of each
+/// layer, the picture's too, which paints nothing and makes each layer hold
+/// all the pixels the layers below use.
+fn held_whole(ops: &[Op]) -> Vec<Op> {
+    let clear = || fill(Paint::Solid([0.0; 4]));
+    let mut out = vec![clear()];
+    for op in ops {
+        out.push(op.clone());
+        if matches!(op, Op::Push(_) | Op::Mask(_)) {
+            out.push(clear());
+        }
+    }
+    out
+}
+
+#[test]
+fn a_layer_cut_to_what_it_paints_and_shows_draws_as_a_whole_one() {
+    let solid = |shape: Shape, color: Color| Op::Fill {
+        shape: Some(shape),
+        paint: Paint::Solid(color),
+    };
+    let clip = || rectangle(2.5, 1.0, 10.0, 9.25);
+    for mode in Mode::ALL {
+        for (clipped, masked, nested) in (0..8).map(|k| (k & 1 != 0, k & 2 != 0, k & 4 != 0)) {
+            let mut ops = Vec::new();
+            if nested {
+                ops.push(Op::Push(Group {
+                    opacity: 0.75,
+                    mode: Mode::SourceOver,
+                    clip: Some(rectangle(0.0, 2.5, 11.0, 12.0)),
+                    filter: None,
+                }));
+            }
+            ops.push(solid(rectangle(4.5, 3.0, 13.0, 8.5), [0.9, 0.3, 0.1, 0.8]));
+            ops.push(Op::Push(Group {
+                opacity: 0.6,
+                mode,
+                clip: clipped.then(clip),
+                filter: None,
+            }));
+            ops.push(solid(rectangle(1.0, 0.5, 7.0, 6.0), [0.2, 0.7, 0.5, 0.9]));
+            if masked {
+                ops.push(Op::Mask(MaskKind::Alpha));
+                ops.push(Op::Push(Group::new(Mode::SourceOver)));
+                ops.push(solid(rectangle(3.0, 2.0, 8.0, 11.0), [1.0, 1.0, 1.0, 0.7]));
+                ops.push(Op::Pop);
+            }
+            ops.push(Op::Pop);
+            ops.extend(nested.then_some(Op::Pop));
+            for space in [Space::Linear, Space::Srgb] {
+                assert_eq!(
+                    run(&ops, 14, 12, space),
+                    run(&held_whole(&ops), 14, 12, space),
+                    "{mode:?}, clip {clipped}, mask {masked}, nested {nested}"
+                );
+            }
+        }
+    }
+}
+
+/// Filters of each primitive over `region`, among them blurs of both kinds
+/// and results read from beyond the pixels they show.
+fn filters(region: [i32; 4]) -> Vec<Filter> {
+    use filter::{Input, Kind, Operator};
+    let (source, last) = (Input::Source, Input::Result(0));
+    let blur = |input, sigma| Kind::Blur { input, sigma };
+    let shadow = |sigma| Kind::DropShadow {
+        input: source,
+        sigma,
+        offset: [6, -5],
+        color: [0.1, 0.2, 0.3, 0.8],
+    };
+    let flood = Kind::Flood {
+        color: [0.9, 0.6, 0.2, 0.5],
+    };
+    let mut matrix = [0.0; 20];
+    (matrix[1], matrix[5], matrix[12], matrix[18]) = (1.0, 0.5, 1.0, 0.9);
+    let mut lifted = matrix;
+    lifted[19] = 0.25;
+    let two = |second| vec![blur(source, [2.5, 1.5]), second];
+    let mut filters: Vec<Filter> = [
+        vec![blur(source, [3.0, 2.0])],
+        vec![blur(source, [3.0, 0.0])],
+        vec![blur(source, [1.5, 0.8])],
+        vec![blur(source, [0.0, 1.0])],
+        vec![shadow([2.0, 4.0])],
+        vec![shadow([0.7, 1.2])],
+        two(Kind::Offset {
+            input: last,
+            offset: [-9, 7],
+        }),
+        two(Kind::Composite {
+            input: source,
+            input2: last,
+            operator: Operator::Mode(Mode::SourceOut),
+        }),
+        two(Kind::Composite {
+            input: last,
+            input2: Input::SourceAlpha,
+            operator: Operator::Arithmetic([0.5, 0.25, -0.5, 0.125]),
+        }),
+        two(Kind::Merge {
+            inputs: vec![last, source],
+        }),
+        two(Kind::Blend {
+            input: source,
+            input2: last,
+            mode: Mode::Multiply,
+        }),
+        two(blur(last, [1.0, 1.0])),
+        vec![Kind::ColorMatrix {
+            input: source,
+            matrix,
+        }],
+        vec![
+            Kind::ColorMatrix {
+                input: source,
+                matrix: lifted,
+            },
+            blur(last, [2.0, 2.0]),
+        ],
+        vec![
+            flood,
+            Kind::Composite {
+                input: last,
+                input2: source,
+                operator: Operator::Mode(Mode::SourceIn),
+            },
+        ],
+        two(Kind::Pass { input: last }),
+        two(Kind::Transparent),
+    ]
+    .into_iter()
+    .map(|kinds| Filter {
+        region,
+        primitives: kinds
+            .into_iter()
+            .enumerate()
+            .map(|(k, kind)| filter::Primitive {
+                kind,
+                subregion: region,
+                space: [Space::Linear, Space::Srgb][k % 2],
+            })
+            .collect(),
+    })
+    .collect();
+    // A narrow input at the picture's edge, whose blur runs past both.
+    filters.push(filters[14].clone());
+    let primitives = &mut filters.last_mut().expect("the filter").primitives;
+    primitives[0].subregion = [3, 2, 8, 4];
+    primitives[1].kind = blur(last, [9.0, 6.0]);
+    filters
+}
+
+/// A small shape at (`x`, `y`) filtered by `filter`, over a backdrop.
+fn filtered(filter: Filter, x: f64, y: f64) -> Vec<Op> {
+    let solid = |shape: Shape, color: Color| Op::Fill {
+        shape: Some(shape),
+        paint: Paint::Solid(color),
+    };
+    vec![
+        solid(rectangle(0.0, 0.0, 9.0, 24.0), [0.3, 0.9, 0.4, 0.6]),
+        Op::Push(Group {
+            opacity: 0.9,
+            mode: Mode::SourceOver,
+            clip: Some(rectangle(3.0, 2.0, 22.0, 20.5)),
+            filter: Some(Arc::new(filter)),
+        }),
+        solid(rectangle(x, y, x + 6.0, y + 4.5), [0.8, 0.2, 0.6, 0.9]),
+        solid(
+            rectangle(x + 2.0, y + 3.25, x + 9.0, y + 5.0),
+            [0.1, 0.4, 0.9, 1.0],
+        ),
+        Op::Pop,
+    ]
+}
+
+#[test]
+fn a_filter_whose_images_are_cut_to_what_is_read_draws_as_a_whole_one() {
+    for filter in filters([-12, -10, 40, 36]) {
+        for (x, y) in [(8.0, 9.0), (-7.5, 3.0), (19.25, 21.0)] {
+            let ops = filtered(filter.clone(), x, y);
+            for space in [Space::Linear, Space::Srgb] {
+                assert_eq!(
+                    run(&ops, 24, 24, space),
+                    run(&held_whole(&ops), 24, 24, space),
+                    "{:?} at {x}, {y}",
+                    filter.primitives
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_filtered_group_leaves_what_lies_past_its_region() {
+    let backdrop = Op::Fill {
+        shape: Some(rectangle(2.0, 2.0, 18.0, 18.0)),
+        paint: Paint::Solid([0.9, 0.3, 0.1, 0.8]),
+    };
+    let alone = run(std::slice::from_ref(&backdrop), 20, 20, Space::Linear);
+    let pass = filter::Kind::Pass {
+        input: filter::Input::Source,
+    };
+    // Whichever pixels of a layer the mode clears, a region of 8² holds.
+    for mode in Mode::ALL {
+        let mut group = Group::new(mode);
+        group.filter = Some(Arc::new(square_filter(8, vec![pass.clone()])));
+        let ops = [
+            Op::Push(Group::new(Mode::SourceOver)),
+            backdrop.clone(),
+            Op::Push(group),
+            fill(Paint::Solid([0.2, 0.7, 0.5, 0.9])),
+            Op::Pop,
+            Op::Pop,
+        ];
+        let drawn = run(&ops, 20, 20, Space::Linear);
+        let pixels = drawn.pixels.chunks(4).zip(alone.pixels.chunks(4));
+        for (at, (drawn, alone)) in pixels.enumerate() {
+            let (x, y) = (at % 20, at / 20);
+            assert!(x < 8 && y < 8 || drawn == alone, "{mode:?} at {x}, {y}");
+        }
+    }
 }

@@ -1865,8 +1865,8 @@ work fits it:
 | COLR fill | 14,9 | 20,2 | 25,0 | 28,6 | 34,5 | 23,5 | 96,4 |
 | SVG stroke | 518,1 | 366,4 | 239,8 | 131,4 | 35,9 | 95,3 | 172,5 |
 | Picture limit | 4.259.840 | 4.456.448 | 5.242.880 | 8.388.608 | 71.303.168 | 1.073.741.824 | 1.073.741.824 |
-| Colour picture | 4,9 | 5,1 | 5,5 | 6,5 | 7,4 | 8,3 | 10,0 |
-| SVG picture | 274,9 | 153,1 | 50,1 | 21,0 | 14,7 | 60,0 | 9,9 |
+| Colour picture | 4,9 | 5,1 | 5,5 | 6,5 | 7,6 | 8,5 | 10,2 |
+| SVG picture | 274,9 | 158,7 | 53,7 | 22,6 | 15,2 | 28,9 | 9,9 |
 
 | Row | What was drawn |
 |---|---|
@@ -1885,7 +1885,7 @@ work fits it:
   stroke around the whole picture counts the cells of the tiles its sides
   cross, 9.344.352 at 4.096 px. Its bands would resolve every cell of its
   bounds, 266.379.648. Against the picture's 2³⁰ there, its margin is 114,9.
-- **Pictures** that the 64 MiB layer memory abandons, most of them from
+- **Pictures** that the 64 MiB layer memory abandons, all but one of them past
   1.024 px, are not measured.
 
 ### GPU executor
@@ -2472,6 +2472,12 @@ outline, an SVG draws nothing, and one log line names it. A glyph's picture
 below 1.022 px fills its face's picture meter ([Face strain](#face-strain)).
 [Margins of real fonts](#margins-of-real-fonts) gives how far real pictures
 stay under these limits.
+
+**Layers.** A layer, a clip's coverage, and each image inside a filter hold only
+the pixels that they paint and that the layers below use. They read as
+transparent past them, so the picture is the one that layers over all of it
+would give. A layer takes its memory with the first operation that draws into it
+and frees it with its composite.
 
 **Pixel operations** count the parts below, a fill's coverage before it
 rasterises:

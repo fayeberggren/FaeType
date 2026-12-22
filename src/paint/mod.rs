@@ -8,8 +8,8 @@
 //! transparent layer until the matching pop composites it onto the layer
 //! below with its opacity, its [`Mode`], its clip, and an optional mask,
 //! whose content an [`Op::Mask`] starts. A group with a [`Filter`] draws
-//! into a layer over the filter's region, whatever its parent's extent,
-//! and its content is replaced by the filter's result first. Opacity
+//! within the filter's region, whatever its parent's extent, and its
+//! content is replaced by the filter's result first. Opacity
 //! multiplies the group's content; the clip's coverage and the mask's
 //! values limit where the composite takes effect, blending the backdrop
 //! toward the composited result, so outside the clip even a clearing mode
@@ -18,8 +18,11 @@
 //! Layers hold premultiplied `f32` colour in the picture's [`Space`]:
 //! linear light for COLR, whose composites and blends compute in linear
 //! light, or sRGB-encoded values for SVG, whose groups composite in them.
-//! Paints are sampled at pixel centres. The finished picture is written in
-//! the atlas encoding ([`Picture`]).
+//! A layer holds only the pixels its content may paint and the layers
+//! below use, from the first op that draws into it until its composite,
+//! and reads as transparent past them; the picture is the one layers over
+//! all of it would give. Paints are sampled at pixel centres. The finished
+//! picture is written in the atlas encoding ([`Picture`]).
 //!
 //! Limits: groups nest at most [`MAX_DEPTH`] deep; a picture is at most
 //! [`MAX_SIDE`] pixels a side, so every layer is too; and the layers alive
@@ -34,8 +37,10 @@
 pub mod blend;
 pub mod filter;
 pub mod gradient;
+mod plane;
 #[cfg(test)]
 mod tests;
+mod window;
 
 use std::fmt;
 use std::sync::{Arc, OnceLock};
@@ -55,6 +60,8 @@ use crate::raster::{
 };
 use crate::strips::{self, TILE, Tiling};
 use gradient::Shader;
+use plane::Plane;
+use window::Window;
 
 /// The deepest groups nest.
 pub const MAX_DEPTH: usize = 64;
@@ -234,6 +241,21 @@ pub struct Group {
     pub filter: Option<Arc<Filter>>,
 }
 
+impl Shape {
+    /// The device pixels it may cover. O(p) for p points.
+    fn pixels(&self) -> Bounds {
+        let Some([x0, y0, x1, y1]) = self.polygons.bounds() else {
+            return Bounds::EMPTY;
+        };
+        Bounds::new([
+            x0.div_euclid(UNIT),
+            y0.div_euclid(UNIT),
+            -(-x1).div_euclid(UNIT),
+            -(-y1).div_euclid(UNIT),
+        ])
+    }
+}
+
 impl Group {
     /// A group of full opacity, no clip, and no filter.
     pub fn new(mode: Mode) -> Group {
@@ -314,9 +336,12 @@ pub struct Picture {
     pub pixels: Vec<u8>,
 }
 
+/// Premultiplied colour in the picture's space.
+type Pixel = [f32; 4];
+
 /// Device pixels from (`x0`, `y0`) to (`x1`, `y1`), half-open; empty when
 /// either side is not positive.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Bounds {
     x0: i32,
     y0: i32,
@@ -325,6 +350,16 @@ struct Bounds {
 }
 
 impl Bounds {
+    /// `[x0, y0, x1, y1]`, [`Bounds::EMPTY`] when it holds no pixel. O(1).
+    fn new([x0, y0, x1, y1]: [i32; 4]) -> Bounds {
+        let bounds = Bounds { x0, y0, x1, y1 };
+        if bounds.is_empty() {
+            Bounds::EMPTY
+        } else {
+            bounds
+        }
+    }
+
     /// The device pixels of `area`. O(1).
     fn of(area: Raster) -> Bounds {
         Bounds {
@@ -347,11 +382,11 @@ impl Bounds {
     }
 
     fn width(&self) -> usize {
-        (self.x1 - self.x0).max(0) as usize
+        (i64::from(self.x1) - i64::from(self.x0)).max(0) as usize
     }
 
     fn height(&self) -> usize {
-        (self.y1 - self.y0).max(0) as usize
+        (i64::from(self.y1) - i64::from(self.y0)).max(0) as usize
     }
 
     fn area(&self) -> u64 {
@@ -359,13 +394,22 @@ impl Bounds {
     }
 
     fn intersect(&self, other: &Bounds) -> Bounds {
-        let b = Bounds {
-            x0: self.x0.max(other.x0),
-            y0: self.y0.max(other.y0),
-            x1: self.x1.min(other.x1),
-            y1: self.y1.min(other.y1),
-        };
-        if b.is_empty() { Bounds::EMPTY } else { b }
+        Bounds::new([
+            self.x0.max(other.x0),
+            self.y0.max(other.y0),
+            self.x1.min(other.x1),
+            self.y1.min(other.y1),
+        ])
+    }
+
+    /// Its pixels moved by `x` and `y`. O(1).
+    fn moved(&self, [x, y]: [i32; 2]) -> Bounds {
+        Bounds::new([
+            self.x0.saturating_add(x),
+            self.y0.saturating_add(y),
+            self.x1.saturating_add(x),
+            self.y1.saturating_add(y),
+        ])
     }
 
     fn union(&self, other: &Bounds) -> Bounds {
@@ -386,50 +430,38 @@ impl Bounds {
 
 /// What a layer is.
 #[derive(Debug)]
-enum Role {
+enum Role<'a> {
     /// The picture's surface.
     Root,
-    /// A group's content, with its clip's coverage over the layer, empty
-    /// where the executor only counts.
-    Group(Group, Option<Vec<u8>>),
+    /// A group's content, with its clip's coverage, zero outside the clip.
+    Group(&'a Group, Window, Option<Plane<u8>>),
     /// The mask of the group below it.
     Mask(MaskKind),
 }
 
 #[derive(Debug)]
-struct Layer {
-    /// The pixels it holds.
-    extent: Bounds,
-    /// Premultiplied colour, `extent`'s rows top to bottom, or none where
-    /// the executor only counts.
-    pixels: Vec<[f32; 4]>,
-    /// The pixels drawn so far, within `extent`.
+struct Layer<'a> {
+    /// Where its shapes rasterise.
+    frame: Bounds,
+    /// The pixels it holds once something draws into it ([`Window`]).
+    window: Bounds,
+    /// Their colour, without a pixel until then.
+    plane: Plane<Pixel>,
+    /// The pixels drawn so far, within `frame`.
     dirty: Bounds,
-    role: Role,
+    role: Role<'a>,
 }
 
-impl Layer {
-    /// A transparent layer over `extent`, holding its pixels where `draw`
-    /// is set. O(p) for those p pixels.
-    fn new(extent: Bounds, role: Role, draw: bool) -> Layer {
+impl<'a> Layer<'a> {
+    /// A layer nothing has drawn into. O(1).
+    fn new(frame: Bounds, window: Bounds, role: Role<'a>) -> Layer<'a> {
         Layer {
-            extent,
-            pixels: vec![[0.0; 4]; if draw { extent.area() as usize } else { 0 }],
+            frame,
+            window,
+            plane: Plane::empty(),
             dirty: Bounds::EMPTY,
             role,
         }
-    }
-
-    /// The bytes it takes to draw, its clip's coverage included. O(1).
-    fn bytes(&self) -> u64 {
-        let clip = u64::from(matches!(self.role, Role::Group(_, Some(_))));
-        self.extent.area() * (16 + clip)
-    }
-
-    /// The index of device pixel (`x`, `y`) in its pixels, which must lie
-    /// within the extent.
-    fn index(&self, x: i32, y: i32) -> usize {
-        (y - self.extent.y0) as usize * self.extent.width() + (x - self.extent.x0) as usize
     }
 }
 
@@ -465,36 +497,18 @@ struct Rasterizer {
 }
 
 impl Rasterizer {
-    /// Makes the lines of `shape` within `extent` into `lines` and counts
-    /// the work rasterizing them takes, stopping once that passes `limit`,
-    /// with `Err` and the lines so far: [`line_work`] for its lines, and
-    /// in bands of rows that fit the path renderer's scratch, the cells
-    /// resolved and [`CROSSING`] for each line each band after the first
-    /// sets up; or, for a supersampled shape past an atlas entry
-    /// ([`MAX_ENTRY`]) a side, whichever counts less of that and its
-    /// sparse strips ([`Self::count_strips`]). Its pixels within `extent`,
-    /// the work, and how it fills, `None` when it covers none there. O(p +
+    /// Makes the lines of `shape` within `bounds`, which are its pixels
+    /// ([`Shape::pixels`]) in an extent, at least one, into `lines` and
+    /// counts the work rasterizing them takes, stopping once that passes
+    /// `limit`, with `Err` and the lines so far: [`line_work`] for its
+    /// lines, and in bands of rows that fit the path renderer's scratch,
+    /// the cells resolved and [`CROSSING`] for each line each band after
+    /// the first sets up; or, for a supersampled shape past an atlas entry
+    /// ([`MAX_ENTRY`]) a side, whichever counts less of that and its sparse
+    /// strips ([`Self::count_strips`]). The work, and how it fills. O(p +
     /// min(l, limit)) for p points and l lines, and O(h + s) more for
     /// strips, for h tile rows their lines cross and s strips and spans.
-    fn count(
-        &mut self,
-        shape: &Shape,
-        extent: Bounds,
-        limit: u64,
-    ) -> Result<Option<(Bounds, u64, Fill)>, ()> {
-        let Some([x0, y0, x1, y1]) = shape.polygons.bounds() else {
-            return Ok(None);
-        };
-        let bounds = Bounds {
-            x0: x0.div_euclid(UNIT),
-            y0: y0.div_euclid(UNIT),
-            x1: -(-x1).div_euclid(UNIT),
-            y1: -(-y1).div_euclid(UNIT),
-        }
-        .intersect(&extent);
-        if bounds.is_empty() {
-            return Ok(None);
-        }
+    fn count(&mut self, shape: &Shape, bounds: Bounds, limit: u64) -> Result<(u64, Fill), ()> {
         let factor = if shape.supersample {
             crate::raster::SUPERSAMPLE as i32
         } else {
@@ -521,9 +535,9 @@ impl Rasterizer {
         let band = ((SCRATCH as usize / 4) / words_per_row).clamp(1, height);
         if shape.supersample
             && width.max(height) > MAX_ENTRY as usize
-            && let Some((work, fill)) = self.count_strips(shape, at, width, height, band, limit)?
+            && let Some(strips) = self.count_strips(shape, at, width, height, band, limit)?
         {
-            return Ok(Some((bounds, work, fill)));
+            return Ok(strips);
         }
         let mut work = resolve_work(width as u32, height as u32, shape.supersample);
         self.lines.clear();
@@ -558,7 +572,7 @@ impl Rasterizer {
         if work > limit {
             return Err(());
         }
-        Ok(Some((bounds, work, Fill::Bands(band))))
+        Ok((work, Fill::Bands(band)))
     }
 
     /// [`Self::count`] of a supersampled shape, `at` placing its points in
@@ -667,9 +681,9 @@ impl Rasterizer {
         Ok(Some((banded, Fill::Bands(band))))
     }
 
-    /// Rasterizes `shape` within `extent` into `cover`, returning the
-    /// pixels it may cover there and the work it took ([`Self::count`]),
-    /// `None` when none, the work counted before any band runs:
+    /// Rasterizes `shape` within `bounds`, its pixels in an extent, at
+    /// least one, into `cover`, returning the work it took
+    /// ([`Self::count`]), the work counted before any band runs:
     /// [`Error::Fill`] past `fill_limit`, else [`Error::Work`] past `left`,
     /// `cover` then unchanged, as it also is unless `draw` is set. In bands,
     /// O(p + min(l × b + c + r, limit)) for p points, l lines, b bands of
@@ -682,24 +696,21 @@ impl Rasterizer {
     fn rasterize(
         &mut self,
         shape: &Shape,
-        extent: Bounds,
+        bounds: Bounds,
         left: u64,
         fill_limit: u64,
         draw: bool,
-    ) -> Result<Option<(Bounds, u64)>, Error> {
+    ) -> Result<u64, Error> {
         let over = if fill_limit < left {
             Error::Fill
         } else {
             Error::Work
         };
-        let Some((bounds, work, fill)) = self
-            .count(shape, extent, left.min(fill_limit))
-            .map_err(|()| over)?
-        else {
-            return Ok(None);
-        };
+        let (work, fill) = self
+            .count(shape, bounds, left.min(fill_limit))
+            .map_err(|()| over)?;
         if !draw {
-            return Ok(Some((bounds, work)));
+            return Ok(work);
         }
         let factor = if shape.supersample {
             crate::raster::SUPERSAMPLE as i32
@@ -731,7 +742,7 @@ impl Rasterizer {
                 }
             }
         }
-        Ok(Some((bounds, work)))
+        Ok(work)
     }
 }
 
@@ -757,7 +768,10 @@ pub fn fill_work(ops: &[Op], area: Raster) -> u64 {
             }) => shape,
             _ => continue,
         };
-        if let Ok(Some((_, work, _))) = rasterizer.count(shape, extent, u64::MAX) {
+        let bounds = shape.pixels().intersect(&extent);
+        if !bounds.is_empty()
+            && let Ok((work, _)) = rasterizer.count(shape, bounds, u64::MAX)
+        {
             most = most.max(work);
         }
     }
@@ -830,9 +844,11 @@ fn clip_edge(
 }
 
 /// The executor's state: the layer stack and the memory it takes.
-struct Executor {
+struct Executor<'a> {
     space: Space,
-    layers: Vec<Layer>,
+    layers: Vec<Layer<'a>>,
+    /// The windows of the groups still to open, in the order they do.
+    windows: std::vec::IntoIter<Window>,
     /// The bytes of the live layers but the root, and of the images.
     live: u64,
     /// The pixel operations taken so far.
@@ -871,7 +887,7 @@ pub fn execute_spent(
     Ok(Picture {
         width: area.width,
         height: area.height,
-        pixels: encode(&root.pixels, space),
+        pixels: encode(root.values(), space),
     })
 }
 
@@ -886,8 +902,8 @@ pub fn execute_image(
     spent: &mut u64,
 ) -> Result<Image, Error> {
     let root = run(ops, area, space, size, spent, true)?;
-    let mut pixels = Vec::with_capacity(root.pixels.len() * 4);
-    for &[r, g, b, a] in &root.pixels {
+    let mut pixels = Vec::with_capacity(root.values().len() * 4);
+    for &[r, g, b, a] in root.values() {
         let a = fraction(a);
         let color = [r, g, b].map(|c| {
             if a <= 0.0 {
@@ -911,7 +927,7 @@ pub fn execute_image(
 /// is rasterised, no layer's pixels held, and no filter run. O(Σ (p + l +
 /// h + s)) for each fill's and clip's p points and l lines, and the h tile
 /// rows its lines cross and s strips and spans where it may fill as
-/// strips, plus the primitives and inputs of each filter.
+/// strips, plus O(n + f) for n ops and their filters' f primitives' inputs.
 pub fn work(ops: &[Op], area: Raster, space: Space, size: f32, spent: u64) -> Result<u64, Error> {
     let mut work = spent;
     run(ops, area, space, size, &mut work, false).map(|_| work)
@@ -919,7 +935,7 @@ pub fn work(ops: &[Op], area: Raster, space: Space, size: f32, spent: u64) -> Re
 
 /// Runs `ops` into the root layer over `area`, drawn at `size` as for
 /// [`execute`], adding the pixel operations it takes to `spent`, also
-/// when it fails, and returns the layer; unless `draw` is set, only
+/// when it fails, and returns its colour; unless `draw` is set, only
 /// counting them ([`work`]). O(ops × covered pixels).
 fn run(
     ops: &[Op],
@@ -928,7 +944,7 @@ fn run(
     size: f32,
     spent: &mut u64,
     draw: bool,
-) -> Result<Layer, Error> {
+) -> Result<Plane<Pixel>, Error> {
     if area.width > MAX_SIDE || area.height > MAX_SIDE {
         return Err(Error::Size);
     }
@@ -938,9 +954,11 @@ fn run(
         return Err(Error::Work);
     }
     let extent = Bounds::of(area);
+    let shapes = window::shapes(ops);
     let mut executor = Executor {
         space,
-        layers: vec![Layer::new(extent, Role::Root, draw)],
+        layers: Vec::new(),
+        windows: window::windows(ops, &shapes, extent).into_iter(),
         live: image_bytes(ops),
         work: *spent,
         limit,
@@ -948,7 +966,10 @@ fn run(
         raster: Rasterizer::default(),
         draw,
     };
-    let root = executor.run(ops);
+    let mut root = Layer::new(extent, extent, Role::Root);
+    root.plane = executor.blank(extent);
+    executor.layers.push(root);
+    let root = executor.run(ops, &shapes);
     *spent = executor.work;
     root
 }
@@ -971,23 +992,24 @@ fn image_bytes(ops: &[Op]) -> u64 {
     images.iter().map(|image| image.bytes()).sum()
 }
 
-impl Executor {
-    /// Runs `ops` over the root layer and returns it. O(ops × covered
-    /// pixels).
-    fn run(&mut self, ops: &[Op]) -> Result<Layer, Error> {
+impl<'a> Executor<'a> {
+    /// Runs `ops`, whose shapes may cover the pixels `shapes`
+    /// ([`window::shapes`]), over the root layer and returns its colour.
+    /// O(ops × covered pixels).
+    fn run(&mut self, ops: &'a [Op], shapes: &[Bounds]) -> Result<Plane<Pixel>, Error> {
         if self.live > MEMORY {
             return Err(Error::Memory);
         }
         let mut depth = 0;
-        for op in ops {
+        for (op, &pixels) in ops.iter().zip(shapes) {
             match op {
-                Op::Fill { shape, paint } => self.fill(shape.as_ref(), paint)?,
+                Op::Fill { shape, paint } => self.fill(shape.as_ref(), pixels, paint)?,
                 Op::Push(group) => {
                     depth += 1;
                     if depth > MAX_DEPTH {
                         return Err(Error::Depth);
                     }
-                    self.push(group)?;
+                    self.push(group, pixels)?;
                 }
                 Op::Mask(kind) => self.mask(*kind)?,
                 Op::Pop => {
@@ -1002,72 +1024,74 @@ impl Executor {
         if self.layers.len() != 1 {
             return Err(Error::Unbalanced);
         }
-        Ok(self.layers.pop().expect("the root layer"))
+        Ok(self.layers.pop().expect("the root layer").plane)
     }
 
-    fn top(&mut self) -> &mut Layer {
+    fn draws(&self) -> bool {
+        self.draw
+    }
+
+    fn top(&mut self) -> &mut Layer<'a> {
         self.layers.last_mut().expect("the root layer")
     }
 
-    /// Fills `shape`, or the whole top layer, with `paint`. O(p log s)
-    /// for p pixels covered and s gradient stops, plus the rasterization.
-    fn fill(&mut self, shape: Option<&Shape>, paint: &Paint) -> Result<(), Error> {
+    /// Makes the top layer hold its window's pixels, when it does not yet.
+    /// O(p) for its p pixels.
+    fn hold(&mut self) -> Result<(), Error> {
+        let top = self.top();
+        let window = top.window;
+        if top.plane.window() != window {
+            self.spend(window.area())?;
+            self.top().plane = self.plane(window)?;
+        }
+        Ok(())
+    }
+
+    /// Fills `shape`, which may cover `pixels`, or the whole top layer, with
+    /// `paint`. O(p log s) for p pixels covered and s gradient stops, plus
+    /// the rasterization.
+    fn fill(&mut self, shape: Option<&Shape>, pixels: Bounds, paint: &Paint) -> Result<(), Error> {
         let Some(shader) = Shader::new(paint, self.space) else {
             return Ok(());
         };
-        let extent = self.top().extent;
-        let bounds = match shape {
-            None => extent,
-            Some(shape) => {
-                match self.raster.rasterize(
-                    shape,
-                    extent,
-                    self.left(),
-                    self.fill_limit,
-                    self.draw,
-                )? {
-                    Some((bounds, work)) => {
-                        self.spend(work)?;
-                        bounds
-                    }
-                    None => return Ok(()),
-                }
-            }
-        };
-        if bounds.is_empty() {
+        let layer = self.top();
+        let bounds = pixels.intersect(&layer.frame);
+        layer.dirty = layer.dirty.union(&bounds);
+        let drawn = bounds.intersect(&layer.window);
+        if drawn.is_empty() {
             return Ok(());
         }
-        self.spend(bounds.area())?;
-        if !self.draw {
-            let layer = self.top();
-            layer.dirty = layer.dirty.union(&bounds);
+        if let Some(shape) = shape {
+            let (left, limit) = (self.left(), self.fill_limit);
+            let work = self
+                .raster
+                .rasterize(shape, bounds, left, limit, self.draws())?;
+            self.spend(work)?;
+        }
+        self.spend(drawn.area())?;
+        self.hold()?;
+        if !self.draws() {
             return Ok(());
         }
-        let cover = shape.map(|_| self.raster.cover.as_slice());
         let layer = self.layers.last_mut().expect("the root layer");
-        let width = bounds.width();
-        for y in bounds.y0..bounds.y1 {
-            let row = (y - bounds.y0) as usize * width;
-            for x in bounds.x0..bounds.x1 {
+        for y in drawn.y0..drawn.y1 {
+            let cover = shape.map(|_| {
+                let row = (y - bounds.y0) as usize * bounds.width();
+                &self.raster.cover[row + (drawn.x0 - bounds.x0) as usize..]
+            });
+            let span = layer.plane.span_mut(y, drawn.x0, drawn.x1);
+            for (i, (x, d)) in (drawn.x0..).zip(span).enumerate() {
                 let coverage = match cover {
-                    Some(cover) => {
-                        let c = cover[row + (x - bounds.x0) as usize];
-                        if c == 0 {
-                            continue;
-                        }
-                        f32::from(c) / 255.0
-                    }
+                    Some(cover) if cover[i] == 0 => continue,
+                    Some(cover) => f32::from(cover[i]) / 255.0,
                     None => 1.0,
                 };
                 let color = shader.at(f64::from(x) + 0.5, f64::from(y) + 0.5);
                 let s = color.map(|v| v * coverage);
-                let index = layer.index(x, y);
-                let d = &mut layer.pixels[index];
                 let keep = 1.0 - s[3];
                 *d = std::array::from_fn(|k| s[k] + d[k] * keep);
             }
         }
-        layer.dirty = layer.dirty.union(&bounds);
         Ok(())
     }
 
@@ -1096,129 +1120,146 @@ impl Executor {
         }
     }
 
-    /// Opens `group`: a layer over the top layer's extent within its
-    /// clip's pixels, or over its filter's region, and its clip's coverage
-    /// there. O(p) for the layer's p pixels, plus the clip's
+    /// Takes `bytes`, freed, off the memory limit's charge.
+    fn release(&mut self, bytes: u64) {
+        self.live -= bytes;
+    }
+
+    /// Zeros over `window`, their bytes charged, which hold no value unless
+    /// it draws. O(p) for its p pixels to draw, else O(1).
+    fn plane<T: Copy + Default>(&mut self, window: Bounds) -> Result<Plane<T>, Error> {
+        self.charge(window.area() * size_of::<T>() as u64)?;
+        Ok(self.blank(window))
+    }
+
+    /// [`Self::plane`], uncharged. O(p) for its p pixels to draw, else O(1).
+    fn blank<T: Copy + Default>(&self, window: Bounds) -> Plane<T> {
+        if self.draws() {
+            Plane::new(window)
+        } else {
+            Plane::counted(window)
+        }
+    }
+
+    /// Opens `group`, whose clip may cover `pixels`: a layer within the top
+    /// layer's frame and the clip, or over its filter's, and the clip's
+    /// coverage. O(p) for the coverage's p pixels, plus the clip's
     /// rasterization.
-    fn push(&mut self, group: &Group) -> Result<(), Error> {
-        let parent = match &group.filter {
-            Some(filter) => {
-                let [x0, y0, x1, y1] = filter.region;
-                let region = Bounds { x0, y0, x1, y1 };
-                let region = if region.is_empty() {
-                    Bounds::EMPTY
-                } else {
-                    region
-                };
-                if region.width() > MAX_SIDE as usize || region.height() > MAX_SIDE as usize {
-                    return Err(Error::Size);
-                }
-                region
-            }
-            None => self.top().extent,
-        };
-        let (extent, clip) = match &group.clip {
-            None => (parent, None),
+    fn push(&mut self, group: &'a Group, pixels: Bounds) -> Result<(), Error> {
+        let window = self.windows.next().ok_or(Error::Unbalanced)?;
+        let filtered = group.filter.is_some();
+        if filtered && window.frame.width().max(window.frame.height()) > MAX_SIDE as usize {
+            return Err(Error::Size);
+        }
+        let clip = match &group.clip {
+            None => None,
+            Some(_) if window.effect.is_empty() => Some(Plane::empty()),
             Some(shape) => {
-                // Coverage within the parent's extent, at most MAX_SIDE²
-                // bytes, charged with the layer below.
-                match self.raster.rasterize(
-                    shape,
-                    parent,
-                    self.left(),
-                    self.fill_limit,
-                    self.draw,
-                )? {
-                    Some((bounds, work)) if group.filter.is_some() => {
-                        // A filter reads its whole region: the coverage
-                        // spread over it.
-                        self.spend(work + parent.area())?;
-                        let mut cover = Vec::new();
-                        if self.draw {
-                            cover.resize(parent.area() as usize, 0);
-                            let left = (bounds.x0 - parent.x0) as usize;
-                            let rows = cover.chunks_exact_mut(parent.width());
-                            let own = self.raster.cover.chunks_exact(bounds.width());
-                            let top = (bounds.y0 - parent.y0) as usize;
-                            for (row, own) in rows.skip(top).zip(own) {
-                                row[left..left + own.len()].copy_from_slice(own);
-                            }
-                        }
-                        (parent, Some(cover))
-                    }
-                    Some((bounds, work)) => {
-                        self.spend(work)?;
-                        (bounds, Some(self.raster.cover.clone()))
-                    }
-                    None => (Bounds::EMPTY, Some(Vec::new())),
+                // Coverage of at most MAX_SIDE² bytes, charged where it is
+                // kept.
+                let around = if filtered {
+                    window.frame
+                } else {
+                    self.top().frame
+                };
+                // They hold the effect's, so at least one.
+                let bounds = pixels.intersect(&around);
+                let (left, limit) = (self.left(), self.fill_limit);
+                let work = self
+                    .raster
+                    .rasterize(shape, bounds, left, limit, self.draws())?;
+                self.spend(work)?;
+                let effect = window.effect;
+                let mut cover = self.plane(effect)?;
+                for (y, row) in cover.rows_mut() {
+                    let from = (y - bounds.y0) as usize * bounds.width()
+                        + (effect.x0 - bounds.x0) as usize;
+                    row.copy_from_slice(&self.raster.cover[from..from + effect.width()]);
                 }
+                Some(cover)
             }
         };
-        self.spend(extent.area())?;
-        self.charge(extent.area() * (16 + u64::from(clip.is_some())))?;
-        let mut group = group.clone();
-        group.clip = None;
-        self.layers
-            .push(Layer::new(extent, Role::Group(group, clip), self.draw));
+        self.layers.push(Layer::new(
+            window.frame,
+            window.content,
+            Role::Group(group, window, clip),
+        ));
         Ok(())
     }
 
-    /// Starts the mask of the top group. O(p) for its p pixels.
+    /// Starts the mask of the top group. O(1).
     fn mask(&mut self, kind: MaskKind) -> Result<(), Error> {
-        let top = self.top();
-        if !matches!(top.role, Role::Group(..)) {
+        let Role::Group(_, window, _) = &self.top().role else {
             return Err(Error::Unbalanced);
-        }
-        let extent = top.extent;
-        self.spend(extent.area())?;
-        self.charge(extent.area() * 16)?;
-        self.layers
-            .push(Layer::new(extent, Role::Mask(kind), self.draw));
+        };
+        let layer = Layer::new(window.frame, window.effect, Role::Mask(kind));
+        self.layers.push(layer);
         Ok(())
     }
 
     /// Closes the top group, with its mask if it has one, compositing it
-    /// onto the layer below. O(p) for the p pixels it composites.
+    /// onto the layer below. O(p) for the p pixels it composites, plus its
+    /// filter's cost.
     fn pop(&mut self) -> Result<(), Error> {
         let mut layer = self.layers.pop().expect("the root layer");
         let mut mask = None;
         if let Role::Mask(kind) = layer.role {
-            self.live -= layer.bytes();
-            mask = Some((kind, layer));
+            mask = Some((kind, layer.plane));
             layer = self.layers.pop().expect("a mask's group");
         }
-        if let Role::Group(group, _) = &layer.role
-            && let Some(filter) = group.filter.clone()
-        {
-            layer.pixels = self.run_filter(&filter, &layer.pixels, layer.extent)?;
-            layer.dirty = layer.extent;
-        }
-        self.live -= layer.bytes();
-        let Role::Group(group, clip) = &layer.role else {
+        let Role::Group(group, window, clip) = layer.role else {
             return Err(Error::Unbalanced);
         };
-        let parent = self.layers.last_mut().ok_or(Error::Unbalanced)?;
-        let region = if group.mode.keeps_backdrop() {
+        let mut content = layer.plane;
+        if let Some(filter) = &group.filter {
+            content = self.run_filter(filter, &window.spans, content, layer.frame)?;
+            layer.dirty = layer.frame;
+        }
+        let parent = self.top();
+        let reached = if group.mode.keeps_backdrop() {
             layer.dirty
         } else {
-            parent.dirty.union(&layer.dirty).intersect(&layer.extent)
+            parent.dirty.union(&layer.dirty).intersect(&layer.frame)
         }
-        .intersect(&parent.extent);
-        self.work += region.area();
-        if self.work > self.limit {
-            return Err(Error::Work);
+        .intersect(&parent.frame);
+        parent.dirty = parent.dirty.union(&reached);
+        let region = reached.intersect(&window.effect);
+        if !region.is_empty() {
+            self.spend(region.area())?;
+            self.hold()?;
+            if self.draws() {
+                let mask = mask.as_ref();
+                self.composite(group, region, &content, clip.as_ref(), mask);
+            }
         }
-        if !self.draw {
-            parent.dirty = parent.dirty.union(&region);
-            return Ok(());
-        }
+        self.release(content.bytes() + clip.map_or(0, |clip| clip.bytes()));
+        self.release(mask.map_or(0, |(_, mask)| mask.bytes()));
+        Ok(())
+    }
+
+    /// Composites `content` onto the top layer's pixels in `region` with
+    /// the opacity and mode of `group`, limited by its clip's coverage,
+    /// which is kept over all of `region`, and its mask. O(p) for the p
+    /// pixels of `region`.
+    fn composite(
+        &mut self,
+        group: &Group,
+        region: Bounds,
+        content: &Plane<Pixel>,
+        clip: Option<&Plane<u8>>,
+        mask: Option<&(MaskKind, Plane<Pixel>)>,
+    ) {
         let opacity = fraction(group.opacity);
+        let plane = &mut self.top().plane;
         for y in region.y0..region.y1 {
-            for x in region.x0..region.x1 {
-                let own = layer.index(x, y);
-                let mut effect = clip.as_ref().map_or(1.0, |c| f32::from(c[own]) / 255.0);
+            let content = content.row(y);
+            let clip = clip.map(|clip| clip.span(y, region.x0, region.x1));
+            let mask = mask.map(|(kind, mask)| (kind, mask.row(y)));
+            let span = plane.span_mut(y, region.x0, region.x1);
+            for (i, (x, d)) in (region.x0..).zip(span).enumerate() {
+                let mut effect = clip.map_or(1.0, |clip| f32::from(clip[i]) / 255.0);
                 if let Some((kind, mask)) = &mask {
-                    let m = mask.pixels[own];
+                    let m = mask.at(x);
                     effect *= fraction(match kind {
                         MaskKind::Alpha => m[3],
                         MaskKind::Luminance => 0.2125 * m[0] + 0.7154 * m[1] + 0.0721 * m[2],
@@ -1227,15 +1268,11 @@ impl Executor {
                 if effect == 0.0 {
                     continue;
                 }
-                let s = layer.pixels[own].map(|v| v * opacity);
-                let index = parent.index(x, y);
-                let d = parent.pixels[index];
-                let r = blend::composite(group.mode, s, d);
-                parent.pixels[index] = std::array::from_fn(|k| d[k] + (r[k] - d[k]) * effect);
+                let s = content.at(x).map(|v| v * opacity);
+                let r = blend::composite(group.mode, s, *d);
+                *d = std::array::from_fn(|k| d[k] + (r[k] - d[k]) * effect);
             }
         }
-        parent.dirty = parent.dirty.union(&region);
-        Ok(())
     }
 }
 
