@@ -163,9 +163,8 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// `x` rounded to the nearest whole number, halves upward, as HarfBuzz's
-/// `roundf` (`floor(x + 0.5)`) and fontTools' `otRound` round font
-/// values: −4,5 rounds to −4.
+/// `x` rounded to the nearest whole number, halves upward, as HarfBuzz and
+/// fontTools round font values: −4,5 rounds to −4.
 pub fn round(x: f32) -> f32 {
     (f64::from(x) + 0.5).floor() as f32
 }

@@ -127,7 +127,7 @@ impl<'a> Table<'a> {
 }
 
 /// The index of the record of `tag` in a tag-and-offset record list, by
-/// binary search as HarfBuzz's `bfind`. O(log n).
+/// binary search, as HarfBuzz does. O(log n).
 fn find_record(list: &[u8], tag: Tag) -> Option<u16> {
     let count = u16_at(list, 0).ok()?;
     let (mut low, mut high) = (0u16, count);

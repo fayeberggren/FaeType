@@ -69,8 +69,7 @@ fn subtable(base: &[u8], at: usize) -> Option<&[u8]> {
 
 /// The index of `tag` among the first `count` records of `size` bytes
 /// from `at` of `data`, each starting with its tag, by binary search, as
-/// HarfBuzz's `bfind` finds a record in a list sorted by tag. O(log n)
-/// for n records.
+/// HarfBuzz does. O(log n) for n records.
 fn find(data: &[u8], at: usize, count: u16, size: usize, tag: Tag) -> Option<usize> {
     let (mut low, mut high) = (0, usize::from(count));
     while low < high {
