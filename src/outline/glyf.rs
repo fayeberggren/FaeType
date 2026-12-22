@@ -45,8 +45,6 @@ use super::{Command, FlattenMap, FlattenPen, Info, Kind, Mapping, Pen, Point, Si
 
 /// The deepest composite nesting.
 pub const MAX_DEPTH: u32 = 16;
-/// The most components of one composite.
-pub const MAX_COMPONENTS: usize = 256;
 /// The most glyphs one top-level glyph may visit
 /// (`HB_MAX_GRAPH_EDGE_COUNT`).
 pub const MAX_VISITS: u32 = 16_384;
@@ -500,9 +498,6 @@ fn load_glyph(
     loop {
         budget.work.charge(RECORD)?;
         let component = Component::read(&mut reader)?;
-        if components.len() == MAX_COMPONENTS {
-            return Err(Error::Limit("components of a composite"));
-        }
         components.push(component);
         if component.flags & MORE_COMPONENTS == 0 {
             break;
@@ -1243,11 +1238,10 @@ pub mod tests {
 
     #[test]
     fn charges_records_of_skipped_components_as_any_others() {
-        // The most records a composite may have, each of the composite
-        // itself, which its path skips.
+        // Each record names the composite itself, which its path skips.
         let own = (0, ARGS_ARE_XY_VALUES | USE_MY_METRICS, [0, 0], vec![]);
-        let glyphs = [composite(&vec![own; MAX_COMPONENTS])];
-        let whole = 1 + RECORD * MAX_COMPONENTS as u64;
+        let glyphs = [composite(&vec![own; 256])];
+        let whole = 1 + RECORD * 256;
         let (loaded, work) = decode_work(&glyphs, 0);
         assert!(loaded.is_ok());
         assert_eq!(work, whole);
@@ -1440,13 +1434,10 @@ pub mod tests {
             decode(&chain, 17).map(|_| ()),
             Err(Error::Limit("composite depth"))
         );
-        // 257 components pass the component limit.
-        let many: Vec<_> = (0..257).map(|_| (0u16, xy, [0i16, 0], vec![])).collect();
-        let glyphs = [square.clone(), composite(&many)];
-        assert_eq!(
-            decode(&glyphs, 1).map(|_| ()),
-            Err(Error::Limit("components of a composite"))
-        );
+        // 654 components, as a glyph of Jersey 25 Charted has, all draw.
+        let parts = vec![(0, xy, [0, 0], vec![]); 654];
+        let (commands, _) = decode(&[square.clone(), composite(&parts)], 1).unwrap();
+        assert_eq!(commands.len(), 5 * 654);
         // A tree of 16 levels of 2 components visits 2¹⁶ glyphs.
         let mut tree = vec![square];
         for index in 0..16u16 {

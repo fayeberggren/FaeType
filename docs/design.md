@@ -326,10 +326,9 @@ into a buffer the caller provides, in font units or under a 2 × 3 transform.
 **`glyf`.** A simple glyph decodes from its streams of flags, x coordinates,
 and y coordinates. A composite glyph places other glyphs, its components:
 
-- Composites resolve recursively, at most 16 deep and at most 256 components
-  each. A top-level glyph visits at most 16.384 glyphs and holds at most
-  200.000 points, HarfBuzz's caps (`HB_MAX_GRAPH_EDGE_COUNT`,
-  `HB_GLYF_MAX_POINTS`).
+- Composites resolve recursively, at most 16 deep. A top-level glyph visits at
+  most 16.384 glyphs and holds at most 200.000 points, HarfBuzz's caps
+  (`HB_MAX_GRAPH_EDGE_COUNT`, `HB_GLYF_MAX_POINTS`).
 - A component that names a glyph already on its path, a cycle, is skipped, as
   in HarfBuzz.
 - Offsets and 2 × 2 transforms apply. Offsets are scaled only under
@@ -2032,6 +2031,12 @@ work fits it:
 | COLR fill | The fills and clips of the test data's COLR fonts, the variable ones at each axis's extremes and 16 places inside each design space |
 | Colour picture | The pictures of those COLR fonts and of HarfBuzz's SVG-in-OpenType test fonts, counted in all |
 | SVG stroke, SVG picture | resvg's test documents, each drawn with its longer side at the size |
+
+Outside the test data two composites of many components come closer than its
+glyphs do. Glyph 308 of Rubik Pixels, of 298 components, fits the glyph limit
+5,0 times, the flattening cap 4,0, and the raster drain 6,7 at 8 px, each more
+often at larger sizes. Glyph 303 of Jersey 25 Charted, of 654, fits the glyph
+limit 5,1 times and the raster drain 3,2 at 4.096 px.
 
 - **COLR fills** grow with the size until their picture passes 4.096 px a side,
   so 2.048, 3.072, and 3.584 px are measured too, with margins of 41,7; 60,2;
