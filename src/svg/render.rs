@@ -999,11 +999,14 @@ impl<'a> Compiler<'a> {
         if commands.is_empty() {
             return Ok(None);
         }
-        let bbox = path::bounds(&commands, |p| p);
         let mut extent = None;
-        if let Some(paint) =
-            self.paint(&style.fill, style.fill_opacity, style.color, bbox, state)?
-        {
+        if let Some(paint) = self.paint(
+            &style.fill,
+            style.fill_opacity,
+            style.color,
+            &commands,
+            state,
+        )? {
             let m = state.transform;
             if let Some((shape, bounds)) = self.fill_shape(&commands, &m, style.fill_rule)? {
                 self.emit(Op::Fill {
@@ -1020,7 +1023,7 @@ impl<'a> Compiler<'a> {
                 &style.stroke,
                 style.stroke_opacity,
                 style.color,
-                bbox,
+                &commands,
                 state,
             )?
             && let Some((shape, bounds)) =

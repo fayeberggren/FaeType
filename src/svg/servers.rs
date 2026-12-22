@@ -28,11 +28,13 @@
 use std::sync::Arc;
 
 use super::element::{Kind, Pattern};
+use super::path;
 use super::render::{Compiler, State, bbox_units, map_rect, region};
 use super::style::Paint;
 use super::tree::Tree;
 use super::units::{self, Axis, Length};
 use super::{Error, MAX_REFERENCES};
+use crate::outline::Command;
 use crate::paint::{
     self, Color, ColorLine, Extend, Group, IDENTITY, Image, ImagePaint, Interpolation, Linear,
     MAX_SIDE, Mode, Op, Radial, Space, Stop, multiply,
@@ -77,15 +79,15 @@ fn first<T, V>(chain: &[(usize, &T)], read: impl Fn(&T) -> Option<V>) -> Option<
 
 impl Compiler<'_> {
     /// The paint `paint` resolves to, its alpha multiplied by `opacity`,
-    /// for an element whose `color` is `current` and whose object
-    /// bounding box is `bbox`; `None` for no paint. O(as for the gradient
-    /// or the pattern).
+    /// for a shape of outline `commands` whose `color` is `current`; `None`
+    /// for no paint. O(1) for a colour, and O(c) for the c commands' bounding
+    /// box and as for the gradient or the pattern for a server.
     pub fn paint(
         &mut self,
         paint: &Paint,
         opacity: f32,
         current: Color,
-        bbox: Option<[f64; 4]>,
+        commands: &[Command],
         state: &State,
     ) -> Result<Option<paint::Paint>, Error> {
         let solid = |c: Color| {
@@ -98,6 +100,7 @@ impl Compiler<'_> {
             Paint::Color(value) => Ok(Some(solid(value.resolve(current, self.context)))),
             Paint::Server(id, fallback) => {
                 let target = self.tree.target(*id);
+                let bbox = path::bounds(commands, |p| p);
                 let server = match target.map(|t| (t, &self.tree.nodes[t].kind)) {
                     Some((node, Kind::Pattern(_))) => self.pattern(node, opacity, bbox, state)?,
                     Some((node, Kind::Gradient(_))) => self.gradient(node, opacity, bbox, state)?,
