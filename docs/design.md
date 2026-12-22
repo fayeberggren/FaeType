@@ -433,7 +433,7 @@ the limit a caller gives `FaceInstance::outline_within`.
 |---|---|
 | `glyf` | glyph visited; component record, contour end, and point read; point that a component's placement moves, twice when point-matched |
 | `glyf` with `gvar`, on every visit | shared point number; axis of every tuple header; point of each applied tuple, over which IUP infers; delta listed |
-| Phantom points alone | glyph and component record read on the way to them; shared point number; axis of every tuple header; delta listed |
+| Phantom points alone | glyph and component record read on the way to them; shared point number; axis of every tuple header; point number of an applied tuple's own; run of its deltas, charged once they are read |
 | CFF and CFF2 | operator and operand; operand that `blend` reads; charset entry that `seac`'s two lookups may search |
 
 A `blend` without regions reads its operands and leaves them, so only this
@@ -1862,7 +1862,8 @@ instances share, and none falls below 0.
 | Meter | Filled by | Adds | Lets out |
 |---|---|---|---|
 | Raster | Each raster up to 4.096 px, a glyph's and any `.notdef` drawn in its place together | Its weighted work (below) | 2²³ plus a quarter of the glyph limit (`RasterWork::drain`). A raster that draws nothing lets out no more than it adds, so empty glyphs, drawn anew each time, cannot make room for heavy ones |
-| Raster | Each outline load of `FaceInstance::extents`, and each read of phantom points, for a variable advance without `HVAR` or a vertical origin without `VORG` | Its decoder work, 16 a unit | No more than it adds, and at most 2²³ |
+| Raster | Each outline load of `FaceInstance::extents` | Its decoder work, 16 a unit | No more than it adds, and at most 2²³ |
+| Raster | Each read of phantom points, for a variable advance without `HVAR` or a vertical origin without `VORG` | Its decoder work, 16 a unit | No more than it adds, and at most 2¹⁹, the weight of 2¹⁵ units |
 | Picture | A COLR or SVG glyph's picture below 1.022 px, where its limit still grows | 32 for each pixel operation it took, its compilation's among them, up to its limit | 32 for each of a quarter of the limit. A picture that draws nothing lets out no more than it adds |
 | Decode | An SVG glyph or colour bitmap, at every size | 64 for each unit of its images' reading and decoding work ([Embedded images](#embedded-images)) | No more than it adds, and at most 64 × 2²¹ (`face::MAX_DECODED`) |
 
@@ -1896,7 +1897,8 @@ each thread drawing. Its SVG glyphs and colour bitmaps read and decode at most
 | Six combs apart, together 190.812 of the 200.000 points a glyph may have, nearly all of them extrema to the [overlap test](#overlapping-contours), at 16 px | 2,8 × 10⁹ in all | After 14 rasters |
 | The same at 64 px | 2,6 × 10⁹ in all | After 13 rasters |
 | An outline load of 2¹⁹ units, for extents | About 1,1 × 10⁷ a load | Never |
-| Phantom points read in 2¹⁹ units, for a varied advance, each point number and delta packed as a run of its own | 6,7 × 10⁷ a read | Never |
+| Phantom points read in just under 2¹⁵ units, for a varied advance: 4.095 tuples that each list three points | 3,9 × 10⁶ a read | Never |
+| Phantom points read in 793.000 units, for a varied advance: 60 tuples for the same 6.553 points, each point number and delta packed as a run of its own | 6,1 × 10⁹ in all | After 89 reads |
 | A chain of composites, 131.000 points loading 1.047.456 units, for extents | 2,9 × 10⁹ in all | After 129 extents |
 
 | Image glyphs | As a bitmap | In an SVG glyph | The face turns hostile |
@@ -1934,6 +1936,7 @@ below was drawn three times at each of 8, 16, 32, 64, and 256 px, and at
 | Raster: glyphs 1554 and 1562 of Handjet, with every axis at an extreme | 1,5 times or more, at every size of the table below |
 | Colour picture: glyph 254 of color-fonts' noto_flags CFF2 build at 8 px | 1,22 times or more |
 | Outline load: 283.321 units | 1,85 times, of an extents' load |
+| Read of phantom points: glyph 380 of Geist Pixel, had it no `HVAR`, 8.237 units | 3,98 times |
 | Image of a real colour bitmap font: an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, 54.202 bytes | 3 times |
 
 The rasters and pictures are those of the test data, of 12 variable and colour

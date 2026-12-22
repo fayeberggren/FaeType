@@ -120,12 +120,13 @@ pub fn gvar(
 /// Moves `phantoms`, the phantom points of `glyph`, by its `gvar` deltas at
 /// `coords`, where they are the last four of its `count` points, as
 /// [`gvar`] moves them, but without the other points' deltas or IUP. It
-/// charges `work` as [`gvar`] does, a tuple applied by the points it lists,
-/// and fails once that passes `work`'s limit or where a tuple is malformed;
-/// variations whose header or shared point numbers are malformed move
-/// nothing. O(m + t × a + l + r), stopped at the limit, for m shared point
-/// numbers, t tuples of a axes, the l point numbers of the tuples' own, and
-/// r runs of deltas.
+/// charges `work` for the shared point numbers and the axes of every tuple
+/// header, then for the point numbers of its own and the runs of deltas,
+/// once read, of every tuple applied. It fails once that passes `work`'s
+/// limit or where a tuple is malformed; variations whose header or shared
+/// point numbers are malformed move nothing. O(m + t × a + l + r), stopped
+/// at the limit, for m shared point numbers, t tuples of a axes, the l
+/// point numbers of the tuples' own, and r runs of deltas.
 pub fn move_phantoms(
     gvar: &Gvar,
     glyph: u16,
@@ -141,14 +142,15 @@ pub fn move_phantoms(
     let shared = tuples.shared.phantoms(count)?;
     let mut total = [[0.0; 2]; 4];
     while let Some(tuple) = tuples.next(coords)? {
-        let listed = tuple.points.listed(count);
-        work.charge(listed as u64)?;
         let places = if tuple.private {
+            work.charge(tuple.points.count as u64)?;
             tuple.points.phantoms(count)?
         } else {
             shared
         };
-        for (total, delta) in total.iter_mut().zip(tuple.phantoms(listed, places)?) {
+        let (deltas, runs) = tuple.phantoms(tuple.points.listed(count), places)?;
+        work.charge(runs as u64)?;
+        for (total, delta) in total.iter_mut().zip(deltas) {
             total[0] += delta[0];
             total[1] += delta[1];
         }
@@ -365,12 +367,11 @@ mod tests {
         let mut deltas = Deltas::default();
         for coord in [one, 12_000, half, 1, 0, -one] {
             let coords = [i32::from(coord)];
-            let (mut whole, mut alone) = (Work::new(u64::MAX), Work::new(u64::MAX));
-            super::gvar(&gvar, 0, &coords, &original, &[3], &mut deltas, &mut whole).unwrap();
+            let mut work = Work::new(u64::MAX);
+            super::gvar(&gvar, 0, &coords, &original, &[3], &mut deltas, &mut work).unwrap();
             let mut phantoms = [[0.0; 2]; 4];
-            move_phantoms(&gvar, 0, &coords, 7, &mut phantoms, &mut alone).unwrap();
+            move_phantoms(&gvar, 0, &coords, 7, &mut phantoms, &mut work).unwrap();
             assert_eq!(phantoms, deltas.total[3..], "at {coord}");
-            assert!(alone.spent <= whole.spent);
         }
         let mut phantoms = [[0.0; 2]; 4];
         let mut work = Work::new(u64::MAX);
@@ -379,8 +380,9 @@ mod tests {
             phantoms,
             [[4.0, 7.0], [75.0, -64.0], [6.0, 5.0], [57.0, -46.0]]
         );
-        // Four headers of one axis, and the 7, 6, and 2 points listed.
-        assert_eq!(work.spent, 4 + 7 + 6 + 2);
+        // Four headers of one axis, and of the three tuples applied, the 6
+        // and 2 point numbers and a run of deltas on each axis.
+        assert_eq!(work.spent, 4 + 6 + 2 + 3 * 2);
         let mut work = Work::new(work.spent - 1);
         assert!(move_phantoms(&gvar, 0, &[one.into()], 7, &mut phantoms, &mut work).is_err());
     }
@@ -405,6 +407,9 @@ mod tests {
         let mut work = Work::new(u64::MAX);
         move_phantoms(&gvar, 0, &[16384], 7, &mut phantoms, &mut work).unwrap();
         assert_eq!(phantoms, [[5.0, 6.0], [40.0, 4.0], [0.0, 0.0], [60.0, 6.0]]);
+        // The shared point numbers once, three headers of one axis, the own
+        // point number, and a run of deltas on each axis of each tuple.
+        assert_eq!(work.spent, 3 + 3 + 1 + 3 * 2);
         let mut deltas = Deltas::default();
         let original = [[0.0; 2]; 7];
         let mut whole = Work::new(u64::MAX);

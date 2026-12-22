@@ -238,14 +238,16 @@ impl Tuple<'_> {
     }
 
     /// The scaled deltas of the phantom points at `places` among `listed`
-    /// points, the others' passed over run by run; 0 for a point the tuple
-    /// leaves out. O(r + k) for r runs of deltas and k deltas at `places`.
-    pub fn phantoms(&self, listed: usize, places: Places) -> Result<[[f32; 2]; 4]> {
+    /// points, the others' passed over run by run, and the number of runs;
+    /// 0 for a point the tuple leaves out. O(r + k) for r runs of deltas and
+    /// k deltas at `places`.
+    pub fn phantoms(&self, listed: usize, places: Places) -> Result<([[f32; 2]; 4], usize)> {
         let mut deltas = [[0.0; 4]; 2];
+        let mut runs = 0;
         let mut reader = Reader::new(self.deltas);
         for axis in &mut deltas {
             let mut point = 0;
-            unpack(&mut reader, listed, places[0]..places[4], |place, delta| {
+            runs += unpack(&mut reader, listed, places[0]..places[4], |place, delta| {
                 while place >= places[point + 1] {
                     point += 1;
                 }
@@ -253,21 +255,21 @@ impl Tuple<'_> {
             })?;
         }
         let [x, y] = deltas;
-        Ok(std::array::from_fn(|point| [x[point], y[point]]))
+        Ok((std::array::from_fn(|point| [x[point], y[point]]), runs))
     }
 }
 
 /// Reads `count` packed deltas from `reader`, in runs of zeros, bytes,
 /// words, or longs, and calls `each` with the place and value of those at
-/// places `kept`, passing over the rest of each run at once. O(r + k) for r
-/// runs and k deltas kept.
+/// places `kept`, passing over the rest of each run at once; returns the
+/// number of runs. O(r + k) for r runs and k deltas kept.
 fn unpack(
     reader: &mut Reader,
     count: usize,
     kept: Range<usize>,
     mut each: impl FnMut(usize, i32),
-) -> Result<()> {
-    let mut at = 0;
+) -> Result<usize> {
+    let (mut at, mut runs) = (0, 0);
     while at < count {
         let control = reader.u8()?;
         let end = (at + usize::from(control & 0x3f) + 1).min(count);
@@ -289,8 +291,9 @@ fn unpack(
                 .for_each(|(place, &long)| each(place, i32::from_be_bytes(long))),
         }
         at = end;
+        runs += 1;
     }
-    Ok(())
+    Ok(runs)
 }
 
 /// The 2.14 value of axis `axis` in a tuple record's bytes.
@@ -393,7 +396,7 @@ mod tests {
         let unpacked = |bytes, kept| {
             let mut out = Vec::new();
             let each = |place, delta| out.push((place, delta));
-            unpack(&mut Reader::new(bytes), 7, kept, each).map(|()| out)
+            unpack(&mut Reader::new(bytes), 7, kept, each).map(|runs| (runs, out))
         };
         let deltas = [
             (0, 5),
@@ -406,7 +409,8 @@ mod tests {
         ];
         for from in 0..=7 {
             for to in from..=7 {
-                assert_eq!(unpacked(&packed, from..to).unwrap(), deltas[from..to]);
+                let expected = (4, deltas[from..to].to_vec());
+                assert_eq!(unpacked(&packed, from..to).unwrap(), expected);
             }
         }
         assert!(unpacked(&packed[..4], 0..7).is_err());

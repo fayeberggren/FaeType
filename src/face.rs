@@ -741,12 +741,17 @@ impl Scratch {
 const MAX_RASTER: i32 = raster::MAX_RASTER as i32;
 
 /// What each outline load outside a raster, of [`FaceInstance::extents`],
-/// and each read of phantom points, for a varied advance without `HVAR` or
-/// a vertical origin without `VORG`, lets out of its face's
-/// [`Meter::Raster`] strain, at most what it adds: 2²³ units, a quarter of
-/// [`MAX_WORK`] weighted as a raster weighs its load, which the heaviest
-/// load measured, 283.321 units, keeps 1,85 times under.
+/// lets out of its face's [`Meter::Raster`] strain, at most what it adds:
+/// 2²³ units, a quarter of [`MAX_WORK`] weighted as a raster weighs its
+/// load, which the heaviest load measured, 283.321 units, keeps 1,85 times
+/// under.
 const LOAD_DRAIN: u64 = 1 << 23;
+
+/// [`LOAD_DRAIN`] for each read of phantom points, for a varied advance
+/// without `HVAR` or a vertical origin without `VORG`: 2¹⁹ units, 2¹⁵ of
+/// decoder work. The heaviest read of the real fonts measured, of glyph 380
+/// of Geist Pixel, had it no `HVAR`, takes 8.237.
+const PHANTOM_DRAIN: u64 = 1 << 19;
 
 /// The most points one glyph's flattening may sample, kept or dropped:
 /// 2²¹, 16 MiB of 24.8 points, sized from the raster limit. A curve's
@@ -780,7 +785,7 @@ pub enum Meter {
     /// of [`FaceInstance::extents`] and read of phantom points, for a
     /// varied advance without `HVAR` or a vertical origin without `VORG`,
     /// weighed as a raster's load, letting out no more than it adds and at
-    /// most 2²³.
+    /// most 2²³, or 2¹⁹ for phantom points.
     Raster,
     /// Each colour picture below 1.022 px per em, where its limit
     /// ([`crate::paint::max_work`]) grows with the size: 32 for each pixel
@@ -1251,7 +1256,7 @@ impl FaceInstance {
         let mut work = Work::new(MAX_WORK);
         let coords = &self.0.coords;
         let phantoms = glyf::phantoms(&source, glyph, coords, &mut scratch.glyf, &mut work);
-        self.strain_load(work.spent);
+        self.strain_load(work.spent, PHANTOM_DRAIN);
         Some(phantoms)
     }
 
@@ -1259,8 +1264,8 @@ impl FaceInstance {
     /// [`FaceInstance::extents`], or of a read of phantom points into the
     /// face's [`Meter::Raster`] strain as a raster weighs its load
     /// ([`RasterWork::weighted`]), letting out at most what it adds and at
-    /// most [`LOAD_DRAIN`]. O(1).
-    fn strain_load(&self, work: u64) {
+    /// most `drain`. O(1).
+    fn strain_load(&self, work: u64, drain: u64) {
         let weighted = RasterWork {
             decode: work.min(MAX_WORK),
             ..RasterWork::default()
@@ -1268,7 +1273,7 @@ impl FaceInstance {
         .weighted();
         self.0
             .face
-            .strain_by(Meter::Raster, weighted, weighted.min(LOAD_DRAIN));
+            .strain_by(Meter::Raster, weighted, weighted.min(drain));
     }
 
     /// The largest metric magnitude after variations.
@@ -1635,7 +1640,7 @@ impl FaceInstance {
         let loaded = self
             .outline(glyph, IDENTITY, scratch, &mut commands)
             .is_ok();
-        self.strain_load(scratch.work);
+        self.strain_load(scratch.work, LOAD_DRAIN);
         let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
         // The start of a contour nothing is drawn from yet.
         let mut start = None;
@@ -2570,10 +2575,10 @@ mod tests {
     }
 
     #[test]
-    fn varied_extents_and_advances_strain_their_face_as_outline_loads() {
+    fn heavy_varied_extents_and_advances_strain_their_face() {
         // Glyph 1 a contour of 40.000 points, and glyphs 2 to 16 each the
         // glyph before as a component, so loading glyph 16 moves each
-        // point 15 times. Glyph 17 claims as many points, and 14 tuples
+        // point 15 times. Glyph 17 claims as many points, and 28 tuples
         // list them all, unmoved.
         let points: Vec<(i16, i16, bool)> = (0..40_000)
             .map(|i| ((i % 1000) as i16, (i / 1000) as i16, true))
@@ -2589,11 +2594,11 @@ mod tests {
         let mut zeros = vec![0xbf; runs];
         zeros.push(0x80 | (last - 1) as u8);
         let mut tuples = Bytes::default();
-        tuples.u16(14).u16(4 + 14 * 6);
-        for _ in 0..14 {
+        tuples.u16(28).u16(4 + 28 * 6);
+        for _ in 0..28 {
             tuples.u16(2 * zeros.len() as u16).u16(0x8000).i16(0x4000);
         }
-        for _ in 0..2 * 14 {
+        for _ in 0..2 * 28 {
             tuples.bytes(&zeros);
         }
         let mut deltas = vec![vec![]; 17];
@@ -2616,13 +2621,19 @@ mod tests {
         // Its advance reads its phantom points alone, which is light.
         assert_eq!(instance.advance(16, &mut scratch), advance);
         assert_eq!(level(), weighted - LOAD_DRAIN);
-        // Glyph 17's pass over the deltas of its other points: a visit, 14
-        // axes, and the points of 14 tuples.
+        // Glyph 17's pass over the deltas of its other points: a visit, 28
+        // axes, and the runs of 28 tuples.
         assert_eq!(instance.advance(17, &mut scratch), advance);
-        let read = 16 * (1 + 14 + 14 * 40_004);
-        assert_eq!(level(), weighted + read - 2 * LOAD_DRAIN);
-        // A hostile face reads neither: no extents, and hmtx's advance.
-        face.strain_by(Meter::Raster, MAX_STRAIN, 0);
+        let read = 16 * (1 + 28 + 28 * 2 * zeros.len() as u64);
+        assert!(read > PHANTOM_DRAIN);
+        let after = weighted - LOAD_DRAIN + read - PHANTOM_DRAIN;
+        assert_eq!(level(), after);
+        // Such reads turn the face hostile, which then reads neither: no
+        // extents, and hmtx's advance.
+        face.strain_by(Meter::Raster, MAX_STRAIN - after, 0);
+        assert!(!face.hostile());
+        assert_eq!(instance.advance(17, &mut scratch), advance);
+        assert!(face.hostile());
         let hostile = level();
         assert_eq!(instance.extents(16, &mut scratch), None);
         assert_eq!(instance.advance(16, &mut scratch), advance);
