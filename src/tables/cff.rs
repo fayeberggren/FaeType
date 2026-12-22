@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::sync::OnceLock;
 
 use super::var::Store;
 use super::{Error, Reader, Result, TRUNCATED, from, slice, u16_at, u32_at};
@@ -321,6 +322,19 @@ pub struct Cff {
     pub cid: bool,
     /// CFF2's item variation store, at its offset in the table.
     pub store: Option<u32>,
+    standard: StandardGlyphs,
+}
+
+/// The glyph of each SID that Standard Encoding uses, 1 to 149, and 0 for
+/// one no glyph has: [`Cff::standard_glyphs`], kept from the first `seac`
+/// on. Any two are equal, as the table decides what they hold.
+#[derive(Clone, Debug, Default)]
+struct StandardGlyphs(OnceLock<Box<[u16; 150]>>);
+
+impl PartialEq for StandardGlyphs {
+    fn eq(&self, _: &StandardGlyphs) -> bool {
+        true
+    }
 }
 
 /// The most Private DICTs a font may have, which FDSelect's byte indices
@@ -511,48 +525,61 @@ impl Cff {
         Ok(font as usize)
     }
 
-    /// The glyph whose charset SID is `sid`, `None` when none has it.
-    /// O(g) for g glyphs.
-    pub fn glyph_of_sid(&self, data: &[u8], sid: u16) -> Option<u16> {
-        let glyphs = self.charstrings.count;
-        if sid == 0 {
-            return Some(0);
-        }
+    /// The glyph of Standard Encoding's code `code`, `None` when no glyph
+    /// has it. O(g) for g glyphs the first time, O(1) from then on.
+    pub fn standard_glyph(&self, data: &[u8], code: u8) -> Option<u16> {
+        let glyphs = self.standard.0.get_or_init(|| self.standard_glyphs(data));
+        let glyph = glyphs[usize::from(standard_sid(code))];
+        (glyph != 0).then_some(glyph)
+    }
+
+    /// The first glyph of each of Standard Encoding's SIDs in the charset,
+    /// whose glyphs count up to its end where it is truncated. O(g) for g
+    /// glyphs.
+    fn standard_glyphs(&self, data: &[u8]) -> Box<[u16; 150]> {
+        let mut glyphs = Box::new([0; 150]);
+        // `count` glyphs from `glyph` on have the SIDs from `first` on.
+        let mut run = |first: u16, glyph: u32, count: u32| {
+            for (sid, glyph) in (usize::from(first)..150).zip(glyph..glyph + count) {
+                if sid != 0 && glyphs[sid] == 0 && glyph < self.charstrings.count {
+                    glyphs[sid] = glyph as u16;
+                }
+            }
+        };
         match self.charset {
             // ISOAdobe: glyph i has SID i.
-            0 => (u32::from(sid) < glyphs && sid <= 228).then_some(sid),
-            1 | 2 => None,
+            0 => run(1, 1, 149),
+            1 | 2 => {}
             at => {
-                let at = at as usize;
-                let format = *data.get(at)?;
-                let mut reader = Reader::at(data, at + 1).ok()?;
-                let mut glyph = 1u32;
-                while glyph < glyphs {
-                    match format {
-                        0 => {
-                            if reader.u16().ok()? == sid {
-                                return Some(glyph as u16);
-                            }
-                            glyph += 1;
-                        }
-                        1 | 2 => {
-                            let first = reader.u16().ok()?;
-                            let left = if format == 1 {
-                                u16::from(reader.u8().ok()?)
-                            } else {
-                                reader.u16().ok()?
-                            };
-                            if (first..=first.saturating_add(left)).contains(&sid) {
-                                return Some((glyph + u32::from(sid - first)) as u16);
-                            }
-                            glyph += u32::from(left) + 1;
-                        }
-                        _ => return None,
-                    }
-                }
-                None
+                let _ = self.charset_runs(data, at as usize, run);
             }
         }
+        glyphs
+    }
+
+    /// Calls `run` with each run of the charset at `at`: its first SID, its
+    /// first glyph, and its length. O(g) for g glyphs, without `run`'s cost.
+    fn charset_runs(
+        &self,
+        data: &[u8],
+        at: usize,
+        mut run: impl FnMut(u16, u32, u32),
+    ) -> Result<()> {
+        let mut reader = Reader::at(data, at)?;
+        let format = reader.u8()?;
+        let mut glyph = 1;
+        while glyph < self.charstrings.count {
+            let first = reader.u16()?;
+            let count = match format {
+                0 => 1,
+                1 => u32::from(reader.u8()?) + 1,
+                2 => u32::from(reader.u16()?) + 1,
+                _ => return Err(Error::Malformed("charset format")),
+            };
+            run(first, glyph, count);
+            glyph += count;
+        }
+        Ok(())
     }
 
     /// The alignment-zone fields of font `font`'s Private DICT, with CFF2's
@@ -879,7 +906,7 @@ pub mod tests {
     }
 
     #[test]
-    fn finds_glyphs_by_sid_through_charsets() {
+    fn finds_standard_encodings_glyphs_through_charsets() {
         let cff = |charset| Cff {
             charstrings: Index {
                 count: 10,
@@ -890,16 +917,36 @@ pub mod tests {
             charset,
             ..Cff::default()
         };
-        assert_eq!(cff(0).glyph_of_sid(&[], 5), Some(5));
-        assert_eq!(cff(0).glyph_of_sid(&[], 10), None);
-        // Format 1 at offset 3: SIDs 100–102 for glyphs 1–3, then 200–205.
-        let data = [0, 0, 0, 1, 0, 100, 2, 0, 200, 5];
-        assert_eq!(cff(3).glyph_of_sid(&data, 102), Some(3));
-        assert_eq!(cff(3).glyph_of_sid(&data, 201), Some(5));
-        assert_eq!(cff(3).glyph_of_sid(&data, 103), None);
-        // Format 0 at offset 3: SIDs 7 and 9 for glyphs 1 and 2.
-        let data = [0, 0, 0, 0, 0, 7, 0, 9];
-        assert_eq!(cff(3).glyph_of_sid(&data, 9), Some(2));
-        assert_eq!(cff(3).glyph_of_sid(&data, 8), None);
+        let glyphs = |charset: u32, data: &[u8], codes: &[u8]| -> Vec<Option<u16>> {
+            let cff = cff(charset);
+            codes.iter().map(|&c| cff.standard_glyph(data, c)).collect()
+        };
+        // Codes 32 to 126 have SIDs 1 to 95, and 176 none. ISOAdobe has
+        // glyph i of SID i, of 10 glyphs, and the Expert charsets none.
+        assert_eq!(
+            glyphs(0, &[], &[32, 40, 41, 176]),
+            [Some(1), Some(9), None, None]
+        );
+        assert_eq!(glyphs(1, &[], &[32]), [None]);
+        // Format 1 at offset 3: SIDs 40–42 for glyphs 1–3, then 41–46 for
+        // glyphs 4–9; the first glyph of a SID counts.
+        let data = [0, 0, 0, 1, 0, 40, 2, 0, 41, 5];
+        assert_eq!(
+            glyphs(3, &data, &[70, 71, 73, 74, 77, 78]),
+            [None, Some(1), Some(3), Some(6), Some(9), None]
+        );
+        // Format 2: a run past the last glyph.
+        let data = [0, 0, 0, 2, 0, 40, 1, 0];
+        assert_eq!(glyphs(3, &data, &[71, 79, 80]), [Some(1), Some(9), None]);
+        // Format 0, truncated: SIDs 0, 7, and 9 for glyphs 1 to 3.
+        let data = [0, 0, 0, 0, 0, 0, 0, 7, 0, 9];
+        assert_eq!(
+            glyphs(3, &data, &[31, 38, 39, 40]),
+            [None, Some(2), None, Some(3)]
+        );
+        // What a lookup keeps makes no table differ from itself.
+        let looked_up = cff(0);
+        looked_up.standard_glyph(&[], 32);
+        assert_eq!(looked_up, cff(0));
     }
 }

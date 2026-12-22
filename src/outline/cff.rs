@@ -21,14 +21,13 @@
 //!
 //! A load counts its work as it goes ([`Work`]) and fails once that passes
 //! the caller's limit, before the work it would do: each operator and
-//! operand, each operand a `blend` reads, which costs that much even
-//! without regions, where it leaves the stack as it was, and the charset
-//! entries `seac`'s two glyph lookups may search.
+//! operand, and each operand a `blend` reads, which costs that much even
+//! without regions, where it leaves the stack as it was.
 
 use std::fmt;
 
 use super::super::flatten::{Flattener, Polygons};
-use super::super::tables::cff::{Cff, Index, standard_sid};
+use super::super::tables::cff::{Cff, Index};
 use super::super::tables::var::Store;
 use super::super::tables::{Error, Result, TRUNCATED};
 use super::{
@@ -94,8 +93,8 @@ pub struct Source<'a> {
 /// Draws `glyph` into `pen`, its stem hints into `hints`, counting its
 /// work into `work` whether it succeeds or fails, and failing once that
 /// passes `work`'s limit. O(min(o + w, limit)) for the o operators and
-/// operands it executes and the w operands `blend` reads and charset
-/// entries `seac` may search.
+/// operands it executes and the w operands `blend` reads, beside the
+/// charset's glyphs at the font's first `seac`.
 pub fn outline(
     source: &Source,
     glyph: u16,
@@ -462,8 +461,8 @@ struct Machine<'s, 'p, 'h, 'b, S: CffSink> {
     width_done: bool,
     /// The operators and operands counted.
     ops: u32,
-    /// The work charged besides them: the work's at the start, the
-    /// operands `blend` reads, and the charset entries `seac` may search.
+    /// The work charged besides them: the work's at the start, and the
+    /// operands `blend` reads.
     charged: u64,
     work_limit: u64,
     /// The most operators and operands that may be counted: [`MAX_OPS`],
@@ -560,17 +559,6 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
             return Error::Limit("outline work");
         }
         Error::Limit("charstring operations")
-    }
-
-    /// Charges `units` of work besides operators and operands, failing
-    /// when that passes the limit. O(1).
-    fn charge(&mut self, units: u64) -> Result<()> {
-        self.charged = self.charged.saturating_add(units);
-        self.cap = self.cap();
-        if self.charged.saturating_add(u64::from(self.ops)) > self.work_limit {
-            return Err(Error::Limit("outline work"));
-        }
-        Ok(())
     }
 
     /// Drops the width before the first stack-clearing operator of a CFF
@@ -1439,9 +1427,9 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
 
     /// `seac`: the base glyph of Standard Encoding code `bchar`, then the
     /// accent of `achar` moved by (adx, ady), from the operands adx, ady,
-    /// bchar, achar; a seac inside a seac fails, as in HarfBuzz. O(g + o)
-    /// for the charset's g glyphs, which its two lookups may search, and
-    /// the o operations of the two components.
+    /// bchar, achar; a seac inside a seac fails, as in HarfBuzz. O(o) for
+    /// the o operations of the two components, beside the charset's glyphs
+    /// at the font's first `seac`.
     #[cold]
     #[inline(never)]
     fn seac(
@@ -1452,17 +1440,12 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
         if self.in_seac {
             return Err(Error::Malformed("seac within seac"));
         }
-        // Each glyph lookup may scan the whole charset.
-        self.charge(2 * u64::from(self.source.cff.charstrings.count))?;
-        let code = |value: f32| -> Result<u16> {
-            let sid = standard_sid(value.clamp(0.0, 255.0) as u8);
-            let glyph = self.source.cff.glyph_of_sid(self.source.data, sid);
-            match glyph {
-                Some(glyph) if glyph != 0 => Ok(glyph),
-                _ => Err(Error::Malformed("seac glyph")),
-            }
+        let glyph = |code: f32| {
+            let code = code.clamp(0.0, 255.0) as u8;
+            let glyph = self.source.cff.standard_glyph(self.source.data, code);
+            glyph.ok_or(Error::Malformed("seac glyph"))
         };
-        let (base, accent) = (code(bchar)?, code(achar)?);
+        let (base, accent) = (glyph(bchar)?, glyph(achar)?);
         self.close();
         let saved = (
             self.local,
@@ -1905,8 +1888,8 @@ pub mod tests {
                 Command::Close,
             ]
         );
-        // 6 items, 7 in each component, and two searches of 40 entries.
-        assert_eq!(work(&table, false, 1), 6 + 2 * 7 + 2 * 40);
+        // 6 items, and 7 in each component.
+        assert_eq!(work(&table, false, 1), 6 + 2 * 7);
         // dotsection keeps the operands for endchar, as in HarfBuzz; in
         // CFF2 it clears them, so a line after it takes only the operands
         // that follow.
@@ -1931,7 +1914,7 @@ pub mod tests {
         charstrings[1] = code(&[n(100), n(200), n(65), n(193), vec![14]]);
         let table = cff1(&charstrings, &[], &[]);
         assert!(run(&table, false, 1, &[]).is_err());
-        assert_eq!(work(&table, false, 1), 4 + 1 + 2 * 40);
+        assert_eq!(work(&table, false, 1), 4 + 1);
     }
 
     #[test]
