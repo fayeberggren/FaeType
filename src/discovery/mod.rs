@@ -37,8 +37,8 @@ use std::time::Instant;
 
 pub use cache::Corrupt;
 pub use config::{Config, Diagnostics, MAX_DEPTH};
-use matching::Families;
 pub use matching::{Chosen, HintStyle, Match, Query, Rendering, Slope};
+use matching::{Families, Pages};
 pub use record::{
     Axes, ColorFormats, Coverage, FaceRecord, Interval, MAX_FACES, MAX_FILE, NamedStyle,
 };
@@ -205,6 +205,9 @@ pub struct FontCollection {
     /// the index's faces are the collection's.
     selected: Option<Vec<FaceRecord>>,
     families: Families,
+    /// The faces that cover each page of code points, once fallback's last
+    /// step has run.
+    pages: OnceLock<Pages>,
     loaded: Vec<OnceLock<Option<Arc<Face>>>>,
     /// The bytes of the files whose faces are loaded, by path.
     files: Mutex<HashMap<PathBuf, Weak<FileBytes>>>,
@@ -349,6 +352,7 @@ impl FontCollection {
             index,
             selected,
             families,
+            pages: OnceLock::new(),
             loaded,
             files: Mutex::new(HashMap::new()),
             report,

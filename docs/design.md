@@ -1302,7 +1302,9 @@ A run's faces are tried in four steps, per script and language:
 3. The Linux default of the table below.
 4. Any face that covers the cluster.
 
-Testing coverage takes O(1) per code point.
+Testing coverage takes O(1) per code point. The last step tests only the faces
+that cover something in the same page of 256 code points, which an index made
+on first use lists.
 
 **Order within a step.** It depends on whether the run's script needs a
 complex shaper (Arabic and Syriac, Hebrew, the Indic scripts, Khmer, Myanmar,

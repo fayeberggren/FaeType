@@ -580,19 +580,67 @@ impl Families {
     }
 }
 
-/// Whether `face` covers every character of `cluster`: those that shaping
-/// hides count as covered and spaces as covered by U+0020, as itemization
-/// counts them. O(n) for n characters.
+/// The character whose glyph a face needs to draw `c`, as itemization counts
+/// them: U+0020 for a space, and none for one that shaping hides. O(1).
+fn needed(c: char) -> Option<char> {
+    if is_default_ignorable(u32::from(c)) {
+        return None;
+    }
+    let space = props::get(c).general_category == GeneralCategory::Zs && c != '\u{1680}';
+    Some(if space { ' ' } else { c })
+}
+
+/// Whether `face` covers every character of `cluster` ([`needed`]). O(n)
+/// for n characters.
 pub(crate) fn covers(face: &FaceRecord, cluster: &str) -> bool {
-    cluster.chars().all(|c| {
-        if is_default_ignorable(u32::from(c)) {
-            return true;
+    let mut needed = cluster.chars().filter_map(needed);
+    needed.all(|c| face.coverage().contains(c))
+}
+
+/// The faces that cover a code point of each page of 256, and every face,
+/// in collection order: 4 bytes for each page of Unicode, face, and page
+/// that a face covers.
+pub(crate) struct Pages {
+    /// Where each page's faces start, then every face, then the end.
+    starts: Vec<u32>,
+    faces: Vec<FaceId>,
+}
+
+impl Pages {
+    /// The pages of Unicode's code points, and the number that stands for
+    /// every face.
+    const ALL: usize = 0x11_0000 >> 8;
+
+    /// The index of `records`. O(P + n) for the P pages of Unicode and the
+    /// n that the faces cover.
+    pub fn new(records: &[FaceRecord]) -> Pages {
+        fn pages(face: &FaceRecord) -> impl Iterator<Item = usize> {
+            face.coverage().pages().chain([Pages::ALL])
         }
-        if props::get(c).general_category == GeneralCategory::Zs && c != '\u{1680}' {
-            return face.coverage().contains(' ');
+        let mut starts = vec![0; Pages::ALL + 2];
+        for page in records.iter().flat_map(pages) {
+            starts[page + 1] += 1;
         }
-        face.coverage().contains(c)
-    })
+        for page in 0..=Pages::ALL {
+            starts[page + 1] += starts[page];
+        }
+        let mut next = starts.clone();
+        let mut faces = vec![FaceId(0); starts[Pages::ALL + 1] as usize];
+        for (id, face) in records.iter().enumerate() {
+            for page in pages(face) {
+                faces[next[page] as usize] = FaceId(id as u32);
+                next[page] += 1;
+            }
+        }
+        Pages { starts, faces }
+    }
+
+    /// The faces that cover a code point of the page of `c`, or every face
+    /// without one. O(1).
+    pub fn get(&self, c: Option<char>) -> &[FaceId] {
+        let page = c.map_or(Pages::ALL, |c| c as usize >> 8);
+        &self.faces[self.starts[page] as usize..self.starts[page + 1] as usize]
+    }
 }
 
 /// The script tags fallback ranks faces by for a run of `script`: for a
@@ -938,8 +986,9 @@ impl FontCollection {
     /// is passed over. O(r + f × (l + log F + g + log f + n))
     /// expected for the rules' cost r, f families of l bytes and at most g
     /// faces, looked up among the F faces' names, and n characters; and
-    /// when the last step runs, O(F × n); again for each face that fails to
-    /// load.
+    /// when the last step runs, O(p × n) for the p faces that cover
+    /// something in the page of one of the characters; again for each face
+    /// that fails to load.
     pub fn fallback(
         &self,
         query: &Query,
@@ -1087,9 +1136,11 @@ impl FontCollection {
     /// among the faces that have not failed to load, the best ranked first
     /// face that covers it, its family narrowed by `query`'s style among its
     /// covering faces; `None` when no face covers it. The face is loaded,
-    /// and one that fails to load is passed over. O(F × n) for the
-    /// collection's F faces and the cluster's n characters, again for each
-    /// face that fails to load.
+    /// and one that fails to load is passed over. O(p × n + g) for the p
+    /// faces that cover a code point of the page of the cluster's first
+    /// character that needs a glyph, its n characters, and the family's g
+    /// faces, again for each face that fails to load, plus [`Pages::new`]
+    /// the first time.
     pub(super) fn covering(
         &self,
         query: &Query,
@@ -1098,9 +1149,10 @@ impl FontCollection {
     ) -> Option<Selected> {
         let record = |id: FaceId| &self.records()[id.0 as usize];
         let fits = |id: &FaceId| self.usable(*id) && covers(record(*id), cluster);
-        let faces = (0..self.records().len() as u32).map(FaceId);
+        let pages = self.pages.get_or_init(|| Pages::new(self.records()));
+        let faces = pages.get(cluster.chars().find_map(needed));
         loop {
-            let first = (faces.clone().filter(fits))
+            let first = (faces.iter().copied().filter(fits))
                 .min_by_key(|&id| rank(record(id), kind.tags.as_deref()))?;
             let family = match record(first).family_names().next() {
                 Some(name) => self.family(name),

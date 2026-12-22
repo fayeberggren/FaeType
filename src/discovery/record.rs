@@ -549,6 +549,20 @@ impl<'a> Coverage<'a> {
         usize::from(self.u16(1))
     }
 
+    /// The pages with a covered code point, in ascending order. O(w + p)
+    /// for w presence words and p pages.
+    pub(crate) fn pages(&self) -> impl Iterator<Item = usize> + use<'a> {
+        let coverage = *self;
+        (0..self.words()).flat_map(move |word| {
+            let mut present = coverage.u64(3 + 8 * word);
+            std::iter::from_fn(move || {
+                let bit = present.trailing_zeros() as usize;
+                present &= present.checked_sub(1)?;
+                Some(64 * word + bit)
+            })
+        })
+    }
+
     /// The block's bytes.
     pub(crate) fn block(&self) -> &'a [u8] {
         self.block

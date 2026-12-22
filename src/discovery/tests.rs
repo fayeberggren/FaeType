@@ -2761,6 +2761,37 @@ fn scans_the_system_fonts() {
     );
 }
 
+/// The page index lists a face under exactly the pages it covers a code
+/// point of, and every face for a cluster that needs none.
+#[test]
+fn lists_faces_by_coverage_page() {
+    let root = TempDir::new("pages");
+    let fonts = ["abα", "é", "", "α\u{10fffd}", "\u{ffff}\u{10000}"];
+    let fonts: Vec<(String, Vec<u8>)> = (fonts.iter().enumerate())
+        .map(|(i, chars)| (format!("{i}.ttf"), font(&spec("Face", chars))))
+        .collect();
+    let fonts: Vec<(&str, Vec<u8>)> = (fonts.iter())
+        .map(|(name, font)| (name.as_str(), font.clone()))
+        .collect();
+    let collection = collection_of(&root, "", &fonts);
+    let records = collection.records();
+    assert_eq!(records.len(), fonts.len());
+    let pages = matching::Pages::new(records);
+    let every: Vec<FaceId> = (0..records.len() as u32).map(FaceId).collect();
+    assert_eq!(pages.get(None), every);
+    for page in 0..0x1100u32 {
+        let chars = || (page << 8..(page + 1) << 8).filter_map(char::from_u32);
+        let covers = |id: &&FaceId| {
+            let coverage = records[id.0 as usize].coverage();
+            chars().any(|c| coverage.contains(c))
+        };
+        let expected: Vec<FaceId> = every.iter().filter(covers).copied().collect();
+        if let Some(c) = chars().next() {
+            assert_eq!(pages.get(Some(c)), expected, "{page:x}");
+        }
+    }
+}
+
 /// A xorshift generator for the fuzz tests.
 struct Random(u64);
 
