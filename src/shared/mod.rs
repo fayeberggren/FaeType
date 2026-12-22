@@ -35,7 +35,9 @@ mod strike;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, Metadata};
 use std::io::{self, Write};
@@ -389,14 +391,13 @@ impl Strike {
     }
 
     /// Refreshes the modification time of the strike's file ([`touch`]),
-    /// when the process maps one and has not refreshed or published it
-    /// for [`INTERVAL`], so the directory limit, which deletes the oldest
-    /// first, keeps the strikes in use. A failed refresh waits as long.
+    /// when the process maps one, used it within [`INTERVAL`], and has not
+    /// refreshed or published it for as long, so the directory limit, which
+    /// deletes the oldest first, keeps the strikes in use. A failed refresh
+    /// waits as long.
     fn touch(&mut self, now: Duration) {
-        let due = self
-            .touched
-            .is_none_or(|at| now.saturating_sub(at) >= INTERVAL);
-        if self.mapped.is_some() && due {
+        let within = |at: Duration| now.saturating_sub(at) < INTERVAL;
+        if self.mapped.is_some() && within(self.used) && !self.touched.is_some_and(within) {
             self.touched = Some(now);
             let _ = touch(&self.path);
         }
@@ -411,20 +412,18 @@ impl Strike {
         self.inserted_bytes = 0;
     }
 
-    /// Writes the union of the strike's freshest file and its inserted
-    /// glyphs, those that fit [`MAX_STRIKE`] in order, as a new file in
-    /// `dir` renamed over the old, when at least [`PUBLISH_GLYPHS`] are
-    /// missing from that file; whether it wrote. O(g + i log(g + i) + c +
-    /// e + f log f) for g entries, i inserted glyphs, c coverage bytes, e
-    /// directory entries, and f of them the cache's files.
-    fn publish(&mut self, dir: &Path, key: &StrikeKey) -> bool {
+    /// What to publish of the strike when at least [`PUBLISH_GLYPHS`] of
+    /// its inserted glyphs are missing from its freshest file: those that
+    /// fit [`MAX_STRIKE`] beside the file's entries, in order, by
+    /// [`Entry::order`], and the bytes of the file of both. O(i), plus
+    /// O(g + i log g) when a file is mapped, for g entries and i inserted
+    /// glyphs.
+    fn choose(&mut self, key: &StrikeKey) -> Option<(Vec<u32>, usize)> {
         self.refresh(key);
         if self.inserted.len() < PUBLISH_GLYPHS {
-            return false;
+            return None;
         }
-        let mapped = self.mapped.clone();
-        let entries = mapped.as_ref().map_or(&[][..], |m| &m.table.entries[..]);
-        let mut size = HEADER + entries.iter().map(|e| ENTRY + e.len()).sum::<usize>();
+        let mut size = self.mapped.as_ref().map_or(HEADER, |m| m.table.compact);
         let mut chosen = Vec::new();
         for (&order, glyph) in &self.inserted {
             if size + glyph.cost() <= MAX_STRIKE {
@@ -432,9 +431,16 @@ impl Strike {
                 chosen.push(order);
             }
         }
-        if chosen.is_empty() {
-            return false;
-        }
+        (!chosen.is_empty()).then_some((chosen, size))
+    }
+
+    /// Writes the entries of the strike's mapping and its inserted glyphs
+    /// `chosen` ([`Strike::choose`]) as a new file in `dir` renamed over the
+    /// old, and maps it; whether it did. O(g + i log i + c) for g entries, i
+    /// inserted glyphs, and c coverage bytes.
+    fn publish(&mut self, dir: &Path, key: &StrikeKey, chosen: Vec<u32>) -> bool {
+        let mapped = self.mapped.clone();
+        let entries = mapped.as_ref().map_or(&[][..], |m| &m.table.entries[..]);
         let bytes = mapped.as_ref().map_or(&[][..], |mapped| mapped.bytes());
         let mut glyphs = Vec::with_capacity(entries.len() + chosen.len());
         let (mut old, mut new) = (entries.iter().peekable(), chosen.iter().peekable());
@@ -495,11 +501,9 @@ impl Strike {
 }
 
 /// Writes `data` to a new file in `dir`, unique to the process and the
-/// write, maps it, and renames it over `path`, after making room for it
-/// ([`make_room`]); the mapping and the file's stamp. O(n + e + f log f)
-/// for n bytes, e directory entries, and f of them the cache's files.
+/// write, maps it, and renames it over `path`; the mapping and the file's
+/// stamp. O(n) for n bytes, plus the kernel's work.
 fn write(dir: &Path, path: &Path, name: &str, data: &[u8]) -> io::Result<(Mapping, Stamp)> {
-    make_room(dir, name, data.len() as u64)?;
     static WRITES: AtomicU64 = AtomicU64::new(0);
     let mut opened = None;
     // A name another process took, such as one of the same number in
@@ -598,53 +602,46 @@ fn ours(name: &[u8]) -> bool {
     )
 }
 
-/// The cache's regular file `entry`, other than the strike `replacing`:
-/// its modification time, path, and length. O(name length) plus the
+/// The cache's regular file `entry`, other than the strikes `replacing`:
+/// its modification time, name, and length. O(name length) plus the
 /// kernel's work.
-fn cache_file(entry: &fs::DirEntry, replacing: &str) -> Option<(i64, PathBuf, u64)> {
+fn cache_file(entry: &fs::DirEntry, replacing: &HashSet<OsString>) -> Option<(i64, OsString, u64)> {
     let name = entry.file_name();
-    if !ours(name.as_bytes()) || name == replacing {
+    if !ours(name.as_bytes()) || replacing.contains(&name) {
         return None;
     }
     // A file deleted since the listing is passed over.
     let meta = entry.metadata().ok()?;
     meta.is_file()
-        .then(|| (Stamp::of(&meta).mtime, entry.path(), meta.len()))
+        .then(|| (Stamp::of(&meta).mtime, name, meta.len()))
 }
 
-/// Deletes the cache's files in `dir` other than the strike `replacing`,
+/// Deletes the cache's files in `dir` other than the strikes `replacing`,
 /// oldest modification time first, which a strike's use refreshes
 /// ([`touch`]), until they and `adding` more bytes take at most
 /// [`MAX_DIRECTORY`]; files of other names are neither counted nor
-/// deleted, and the cache's are listed only when they pass the limit. O(e + f log f) for e directory entries
-/// and f of them the cache's files.
-fn make_room(dir: &Path, replacing: &str, adding: u64) -> io::Result<()> {
-    let limit = u128::from(MAX_DIRECTORY);
+/// deleted. O(e + k log f) for e directory entries, listed once, f of
+/// them the cache's files, and the k oldest of those, tried in turn.
+fn make_room(dir: &Path, replacing: &HashSet<OsString>, adding: u64) -> io::Result<()> {
+    #[cfg(test)]
+    tests::LISTINGS.with(|listings| listings.set(listings.get() + 1));
     // Exact sums: a sparse file may claim nearly 2⁶³ bytes.
     let mut total = u128::from(adding);
-    for entry in fs::read_dir(dir)? {
-        if let Some((_, _, length)) = cache_file(&entry?, replacing) {
-            total += u128::from(length);
-        }
-    }
-    if total <= limit {
-        return Ok(());
-    }
     let mut files = Vec::new();
-    let mut total = u128::from(adding);
     for entry in fs::read_dir(dir)? {
         if let Some(file) = cache_file(&entry?, replacing) {
             total += u128::from(file.2);
-            files.push(file);
+            files.push(Reverse(file));
         }
     }
-    files.sort_unstable();
-    for (_, path, length) in files {
-        if total <= limit {
+    let mut files = BinaryHeap::from(files);
+    while total > u128::from(MAX_DIRECTORY) {
+        let Some(Reverse((_, name, length))) = files.pop() else {
             break;
-        }
-        match fs::remove_file(&path) {
+        };
+        match fs::remove_file(dir.join(name)) {
             Ok(()) => total -= u128::from(length),
+            // Another process deleted it first.
             Err(error) if error.kind() == io::ErrorKind::NotFound => total -= u128::from(length),
             Err(_) => {}
         }
@@ -853,51 +850,68 @@ impl SharedCache {
     /// cannot publish or refresh sooner; the strikes written. A publisher
     /// that would pass [`MAX_DIRECTORY`] first deletes the directory's
     /// strikes of the oldest modification time, those least recently
-    /// used. A failed write leaves the glyphs for the next try, unless the
-    /// strike is closed first. O(s + i) for s strikes and i glyphs
-    /// dropped, plus the kernel's work per refresh, plus, per strike due,
-    /// O(g + i log(g + i) + c + e + f log f) for its g entries, i inserted
-    /// glyphs, and c coverage bytes, and the directory's e entries, f of
-    /// them the cache's files.
+    /// used, in one listing for all strikes due. A failed write leaves the
+    /// glyphs for the next try, unless the strike is closed first. A strike
+    /// whose file would pass the limit together with the others written is
+    /// due again the next frame.
+    /// O(s + i) for s strikes and i glyphs dropped, plus the kernel's work
+    /// per refresh, plus, when a strike is due, O(e + k log f) for the
+    /// directory's e entries, f of them the cache's files, and k of those
+    /// deleted, and, per strike due, O(g + i log(g + i) + c) for its g
+    /// entries, i inserted glyphs, and c coverage bytes.
     pub fn publish(&mut self) -> usize {
-        let (dir, now) = (&self.dir, self.now);
-        let mut written = 0;
-        self.strikes.retain(|key, strike| {
-            let due = strike.inserted.len() >= PUBLISH_GLYPHS
-                && strike
-                    .attempted
-                    .is_none_or(|at| now.saturating_sub(at) >= INTERVAL);
-            if due {
+        let now = self.now;
+        let within = |at: Duration| now.saturating_sub(at) < INTERVAL;
+        let (mut writes, mut replacing, mut adding) = (Vec::new(), HashSet::new(), 0);
+        for (key, strike) in &mut self.strikes {
+            if strike.inserted.len() >= PUBLISH_GLYPHS && !strike.attempted.is_some_and(within) {
                 strike.attempted = Some(now);
-                if strike.publish(dir, key) {
-                    // The new file's modification time is now.
-                    strike.touched = Some(now);
-                    written += 1;
+                match strike.choose(key) {
+                    Some((chosen, size)) if adding + size as u64 <= MAX_DIRECTORY => {
+                        adding += size as u64;
+                        replacing.insert(OsString::from(key.name()));
+                        writes.push((key, strike, chosen));
+                        continue;
+                    }
+                    // Due again the next frame.
+                    Some(_) => strike.attempted = None,
+                    None => {}
                 }
             }
-            if now.saturating_sub(strike.used) < INTERVAL {
+            // Before room is made, which would take its file for an old one.
+            strike.touch(now);
+        }
+        let room = !writes.is_empty() && make_room(&self.dir, &replacing, adding).is_ok();
+        let mut written = 0;
+        for (key, strike, chosen) in writes {
+            if room && strike.publish(&self.dir, key, chosen) {
+                // The new file's modification time is now.
+                strike.touched = Some(now);
+                written += 1;
+            } else {
                 strike.touch(now);
+            }
+        }
+        self.strikes.retain(|_, strike| {
+            if within(strike.used) {
                 return true;
             }
             strike.release();
             [strike.attempted, strike.touched]
                 .into_iter()
                 .flatten()
-                .any(|at| now.saturating_sub(at) < INTERVAL)
+                .any(within)
         });
         written
     }
 
-    /// Publishes, at exit, each strike that holds at least
-    /// [`PUBLISH_GLYPHS`] inserted glyphs its freshest file lacks, however
-    /// recently it was published; the strikes written. O(as for
-    /// [`SharedCache::publish`]).
+    /// Publishes at exit as [`SharedCache::publish`] does, however recently
+    /// a strike was published; the strikes written. One that would be due
+    /// again the next frame is lost. O(as for it).
     pub fn close(mut self) -> usize {
-        let dir = &self.dir;
-        self.strikes
-            .iter_mut()
-            .filter(|(_, strike)| strike.inserted.len() >= PUBLISH_GLYPHS)
-            .map(|(key, strike)| usize::from(strike.publish(dir, key)))
-            .sum()
+        for strike in self.strikes.values_mut() {
+            strike.attempted = None;
+        }
+        self.publish()
     }
 }

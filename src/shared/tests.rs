@@ -28,6 +28,11 @@ const FONT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fonts/ComicMono.t
 /// 16 px per em, in quarter pixels.
 const SIZE: u32 = 64;
 
+thread_local! {
+    /// The times [`make_room`] has listed a directory on this thread.
+    pub(super) static LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A directory under the system's temporary directory, mode 0700,
 /// removed on drop.
 struct TempDir(PathBuf);
@@ -1059,7 +1064,7 @@ fn eviction_sums_huge_sparse_files_exactly() {
         file.set_modified(start + Duration::from_secs(i as u64))
             .unwrap();
     }
-    make_room(dir.path(), "ffffffffffffffff", 4096).unwrap();
+    make_room(dir.path(), &HashSet::new(), 4096).unwrap();
     let names: Vec<String> = fs::read_dir(dir.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -1087,12 +1092,13 @@ fn the_directory_limit_keeps_a_used_strike_over_an_unused_one_written_after_it()
     let start = SystemTime::now() - Duration::from_secs(3600);
     fs::File::open(&used).unwrap().set_modified(start).unwrap();
     let unused = |i: u64| dir.path().join(format!("{i:016x}"));
-    for i in 0..32 {
+    let write_unused = |i: u64| {
         let file = fs::File::create(unused(i)).unwrap();
         file.set_len(MAX_STRIKE as u64).unwrap();
         file.set_modified(start + Duration::from_secs(i + 1))
             .unwrap();
-    }
+    };
+    (0..32).for_each(write_unused);
     // A process finds a glyph in the old strike, and its frame's publish
     // refreshes the file's modification time.
     let mut reader = SharedCache::open(dir.path()).unwrap();
@@ -1116,6 +1122,105 @@ fn the_directory_limit_keeps_a_used_strike_over_an_unused_one_written_after_it()
     assert!(used.exists());
     assert!(!unused(0).exists());
     assert!((1..32).all(|i| unused(i).exists()));
+    // So does a process's that finds a glyph in the old strike, inserts
+    // others, and exits before its frame's publish.
+    write_unused(0);
+    fs::File::open(&used).unwrap().set_modified(start).unwrap();
+    let mut last = SharedCache::open(dir.path()).unwrap();
+    last.begin_frame(Duration::ZERO);
+    assert!(last.find(&file, &keys[0]).unwrap().mapped());
+    fill(&mut last, &instance, &file, 100, 8);
+    assert_eq!(last.close(), 1);
+    assert!(used.exists());
+    assert!(!unused(0).exists());
+}
+
+/// Inserts [`PUBLISH_GLYPHS`] glyphs of `side` × `side` pixels into the
+/// strike of `size` quarter pixels per em.
+fn fill(cache: &mut SharedCache, instance: &FaceInstance, file: &FaceFile, size: u32, side: u32) {
+    let coverage = vec![size as u8; (side * side) as usize];
+    for glyph in 0..PUBLISH_GLYPHS as u16 {
+        let key = Key::Glyph {
+            instance: instance.clone(),
+            glyph,
+            size,
+            phase: 0,
+            fit: Mode::None,
+            embedded: false,
+        };
+        let hit = cache.insert(file, &key, side, side, [0, 0], &coverage);
+        assert!(hit.is_some());
+    }
+}
+
+/// Three strikes due at once make room in one listing, for their files
+/// together, and the strike the process found a glyph in for the first
+/// time that frame, the oldest of the directory till then, stays.
+#[test]
+fn makes_room_once_for_all_strikes_due() {
+    let dir = TempDir::new("once");
+    let (instance, file) = face();
+    let mut writer = SharedCache::open(dir.path()).unwrap();
+    writer.begin_frame(Duration::ZERO);
+    fill(&mut writer, &instance, &file, SIZE, 8);
+    assert_eq!(writer.close(), 1);
+    let used = strike_path(dir.path(), &strike_key(&instance, &file, Mode::None));
+    let start = SystemTime::now() - Duration::from_secs(3600);
+    fs::File::open(&used).unwrap().set_modified(start).unwrap();
+    // 62 MiB of unused strikes, sparse, a second apart after it.
+    let unused = |i: u64| dir.path().join(format!("{i:016x}"));
+    for i in 0..31 {
+        let file = fs::File::create(unused(i)).unwrap();
+        file.set_len(MAX_STRIKE as u64).unwrap();
+        file.set_modified(start + Duration::from_secs(i + 1))
+            .unwrap();
+    }
+    let mut publisher = SharedCache::open(dir.path()).unwrap();
+    publisher.begin_frame(Duration::ZERO);
+    let glyph = key(&instance, 0, 0, Mode::None);
+    assert!(publisher.find(&file, &glyph).unwrap().mapped());
+    // Three strikes of 1,5 MiB: two of the unused must go for them.
+    for size in 100..103 {
+        fill(&mut publisher, &instance, &file, size, 220);
+    }
+    let before = LISTINGS.get();
+    assert_eq!(publisher.publish(), 3);
+    assert_eq!(LISTINGS.get(), before + 1);
+    assert!(used.exists());
+    let kept: Vec<bool> = (0..31).map(|i| unused(i).exists()).collect();
+    assert_eq!(kept, [&[false; 2][..], &[true; 29]].concat());
+    let files = fs::read_dir(dir.path()).unwrap();
+    let total: u64 = files.map(|f| f.unwrap().metadata().unwrap().len()).sum();
+    assert!(total <= MAX_DIRECTORY, "{total} bytes");
+    // A frame without a strike due lists nothing.
+    publisher.begin_frame(Duration::from_millis(16));
+    assert_eq!(publisher.publish(), 0);
+    assert_eq!(LISTINGS.get(), before + 1);
+}
+
+/// Strikes due at once that together pass the directory's limit: those
+/// that fit are written, and the one that does not is the next frame, for
+/// which the oldest of the others goes.
+#[test]
+fn a_strike_past_the_limit_with_the_others_due_is_written_the_next_frame() {
+    let dir = TempDir::new("together");
+    let (instance, file) = face();
+    let mut cache = SharedCache::open(dir.path()).unwrap();
+    cache.begin_frame(Duration::ZERO);
+    // 33 strikes of 2.081.504 bytes, of which 32 fit 64 MiB.
+    for size in 100..133 {
+        fill(&mut cache, &instance, &file, size, 255);
+    }
+    let files = || fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!((cache.publish(), files()), (32, 32));
+    let waiting = |cache: &SharedCache| {
+        let strikes = cache.strikes.values();
+        strikes.filter(|strike| !strike.inserted.is_empty()).count()
+    };
+    assert_eq!(waiting(&cache), 1);
+    cache.begin_frame(Duration::from_millis(16));
+    assert_eq!((cache.publish(), files()), (1, 32));
+    assert_eq!(waiting(&cache), 0);
 }
 
 #[test]

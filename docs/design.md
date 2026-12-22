@@ -1377,23 +1377,28 @@ the strike's file lacks. It does so at most once per 10 s per strike, and at
 exit however recent the last time was:
 
 1. It checks the file with `stat` and maps a replaced one.
-2. It writes a new file under a temporary name in the directory: the union of
+2. It makes room in the directory ([below](#limits)), once for all the strikes
+   that it publishes then.
+3. It writes a new file under a temporary name in the directory: the union of
    the file's entries and its own, those that fit 2 MiB in key order.
-3. It maps the new file and renames it over the strike.
-4. It drops the glyphs written.
+4. It maps the new file and renames it over the strike.
+5. It drops the glyphs written.
 
 - Readers keep the old inode until they map the new file. A file is never
   modified or truncated in place.
 - An entry lost to a process that publishes at the same time costs one
   rasterisation.
 - A failed write leaves the glyphs for the next try, 10 s later.
+- A strike that would take the files published at once past the directory's
+  limit is published the next frame.
 - A strike not used for 10 s is closed, and its mapping and unpublished glyphs
   dropped. It is forgotten once 10 s have passed since its last publish and
   its last refresh (below).
 
-A publish takes O(g + i log(g + i) + c + e + f log f) for g entries, i
-inserted glyphs, c arena bytes, and e directory entries, f of them the cache's
-files.
+Publishing takes O(g + i log(g + i) + c) per strike for its g entries, i
+inserted glyphs, and c arena bytes. Making room takes O(e + k log f) once
+for all of them, for e directory entries, f of them the cache's files, and k of
+those deleted.
 
 ### Limits
 
@@ -1406,12 +1411,14 @@ A publisher that would pass the directory's limit first deletes the cache's
 files with the oldest modification time, temporaries that a crashed publisher
 left among them. It leaves files of other names alone. Readers keep a deleted
 strike mapped, so the limit bounds the directory, not the memory of strikes
-still mapped.
+still mapped. Publishers do not wait for one another. Several that make room at
+the same time may together pass the limit by what they add, until the next
+publisher makes room.
 
 **Refreshing.** So that the oldest modification time marks the least recently
-used strike, to within about 10 s, each frame's `SharedCache::publish`
-refreshes the modification time of each strike file that the process maps and
-used within 10 s:
+used strike, to within about 10 s, each frame's `SharedCache::publish`, and
+`SharedCache::close` at exit, refreshes the modification time of each strike
+file that the process maps and used within 10 s:
 
 - It does so at most once per 10 s per strike, and a publish counts as one.
   That is at most five system calls (`lstat`, `open`, `fstat`, `futimens`,
@@ -3083,6 +3090,8 @@ FæType shapes in font units. Other lines at a `--font-size` take HarfBuzz's
   - truncated, oversized, wrong-key, and fuzzed strike files are ignored;
   - the directory limit evicts oldest first, and keeps a strike in use, its
     file refreshed at most once per 10 s, over an unused one written after it;
+  - strikes due at once make room in one listing of the directory, and one that
+    would pass the limit with them is written the next frame;
   - a process that does not open the cache opens no file under its directory.
 
 ### Fuzzing
