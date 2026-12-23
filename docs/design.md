@@ -82,7 +82,7 @@ Each part is built, in the module named here.
 
 | Part | Module | Built |
 |---|---|---|
-| Containers | `container` | Reading sfnt, TTC/OTC, WOFF, WOFF2, and a bare `CFF ` table; writing sfnt and TTC/OTC |
+| Containers | `container` | Reading sfnt, TTC/OTC, WOFF, WOFF2, and a bare `CFF ` table; writing sfnt, TTC/OTC, and WOFF |
 | Tables | `tables` | The tables that [Tables](#tables) lists |
 | Faces | `face` | `Face` and `FaceInstance`: metrics, coverage, outlines, `BASE` and baselines, and glyph rasters with the overlap decision and grid fitting |
 | Outlines | `outline` | `glyf` with composites, CFF, CFF2, variation instances, stem-hint collection |
@@ -379,6 +379,14 @@ their checksums in the directory and the whole file's in `head`, as OpenType
 1.9 asks. It makes no file past the limit of a decoded font.
 `container::unpack` makes one of a WOFF or WOFF2 file, a collection where that
 holds several faces, and of a bare `CFF ` table an sfnt that holds it alone.
+
+`container::to_woff` compresses one face, of a file of any format, to WOFF, which
+holds no more. Each table is a zlib stream, or as it is where that is no longer.
+A well-formed font comes back from it bit for bit, as W3C WOFF, section 5,
+requires, since it keeps the order in which the tables lie. A font with wrong
+checksums, or with gaps or other bytes between its tables, comes back
+well-formed. The metadata and private data that a WOFF or WOFF2 file may hold
+beside the font are neither written nor kept.
 
 ## Outlines and variations
 

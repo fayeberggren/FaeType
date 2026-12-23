@@ -24,7 +24,7 @@
 //!
 //! [`write()`] makes a font file of the tables of one or several faces, with
 //! the checksums other programs ask for, and [`unpack`] one of a WOFF or WOFF2
-//! file.
+//! file. [`to_woff`] compresses a face.
 //!
 //! A WOFF2 `head` beside a transformed `glyf` always gives the offset size
 //! of the `loca` listed with it: the rebuilt one's, whose offsets take four
@@ -42,6 +42,7 @@ use std::borrow::Cow;
 use super::tables::{Error, Reader, Result, Tag, slice};
 use crate::compress::{self, Inflate, Limits};
 
+pub use woff::to_woff;
 pub use write::{Face, checksum, write};
 
 /// What a font file is.
