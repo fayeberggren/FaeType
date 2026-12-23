@@ -1340,7 +1340,7 @@ The standard library has no memory mapping or inotify. So discovery and the
   slice and its `Send` and `Sync`;
 - the [SIMD kernels](#simd-kernels)' and helpers' loads, stores, and calls;
 - the lookup hash's call to the SSE4.2 CRC32 instruction, and on AArch64 its
-  NEON polynomial and the NEON comparison of a cached key's bytes.
+  NEON hash and the NEON comparison of a cached key's bytes.
 
 Each block has its safety comment. Parsing stays safe.
 
