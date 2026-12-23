@@ -221,8 +221,11 @@ impl Compiler<'_> {
         }
         let [x0, y0, x1, y1] = rect;
         let outline = path::polyline([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], true);
-        let Some((mut shape, bounds)) =
-            self.fill_shape(&outline, &state.transform, crate::raster::FillRule::NonZero)?
+        let Some((mut shape, bounds)) = self.fill_shape(
+            &outline.commands,
+            &state.transform,
+            crate::raster::FillRule::NonZero,
+        )?
         else {
             return Ok(None);
         };

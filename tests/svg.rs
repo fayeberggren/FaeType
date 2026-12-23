@@ -349,8 +349,8 @@ const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
     (
         "resvg measures dashes along curves flattened to half a pixel: its dash ends drift \
          up to 0,27 user units around a circle (even-count's ends located on both pictures); \
-         the stroker's lie at the length of the 16 cubics that draw the circle, which run \
-         2,1 × 10⁻⁷ of its radius longer than it, within 2 × 10⁻⁵ of the circle's own",
+         the stroker's lie at the length of the 8 cubics that draw the circle, which run \
+         1,4 × 10⁻⁵ of its radius longer than it, within 10⁻³ of the circle's own",
         Some(145),
         &[
             "painting/stroke-dasharray/comma-ws-separator",
@@ -370,9 +370,9 @@ const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
     (
         "resvg's strokes of curves stray up to 0,45 of a pixel's coverage from the exact \
          stroke, the stroker's up to 0,07 (coverage error against an exact supersampled \
-         stroke, summed over the ten worst pixels: M-A 2,73 in resvg, 0,35 here; M-C 4,18 in \
+         stroke, summed over the ten worst pixels: M-A 2,73 in resvg, 0,37 here; M-C 4,18 in \
          resvg, 0,25 here; M-Q 2,46 in resvg, 0,37 here; M-T-T-rel 2,38 in resvg, 0,23 here)",
-        Some(157),
+        Some(158),
         &[
             "painting/stroke-linejoin/arcs",
             "painting/stroke-linejoin/bevel",

@@ -3,12 +3,12 @@
 //!
 //! [`parse`] reads every path command, relative and absolute, implicit
 //! repetitions included; smooth curves reflect the previous segment's last
-//! control point; arcs become cubics, at most a thirty-second of a turn
-//! each ([`ARC_STEP`]), after the implementation notes' corrections: an
-//! arc to its own start is dropped, one with a zero radius is a line,
-//! radii are made positive and scaled up uniformly until the ellipse
-//! reaches. Basic shapes' ellipses and rounded corners become cubics of
-//! at most a sixteenth of a turn ([`SHAPE_STEP`]). On an error the path
+//! control point; arcs become cubics of at most a quarter of a turn each,
+//! after the implementation notes' corrections: an arc to its own start is
+//! dropped, one with a zero radius is a line, radii are made positive and
+//! scaled up uniformly until the ellipse reaches. The ellipses and rounded
+//! corners of basic shapes become such cubics too, and [`Shape::geometry`]
+//! halves them where the scale needs it ([`Outline`]). On an error the path
 //! keeps the segments before the command that holds it, and a command's
 //! parameter sets before an incomplete one, as SVG 2's error handling
 //! requires; path data that does not start with a move is empty. A
@@ -16,16 +16,22 @@
 //! start, written as an explicit move.
 
 use std::borrow::Cow;
+use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
+use super::Error;
 use super::element::Sides;
+use super::render::Room;
 use super::units::{Axis, Cursor, Length};
+use crate::flatten;
 use crate::outline::Command;
+use crate::paint::Affine;
+use crate::stroke::largest_stretch;
 
 /// A shape's geometry as its attributes give it.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Shape {
     /// A `path`, `polyline`, or `polygon`.
-    Path(Box<[Command]>),
+    Path(Box<Outline>),
     /// A `rect`: its sides, and `rx` and `ry`.
     Rect(Box<(Sides, [Option<Length>; 2])>),
     /// A `circle`: `cx`, `cy`, and `r`.
@@ -37,14 +43,15 @@ pub(super) enum Shape {
 }
 
 impl Shape {
-    /// The path segments its outline makes, at most for a basic shape. O(1).
+    /// The path segments its outline has with its arcs in the fewest cubics,
+    /// at most for a basic shape. O(1).
     pub fn segments(&self) -> u64 {
         match self {
-            Shape::Path(commands) => commands.len() as u64,
-            // A move, four lines, four corners of four cubics, a close.
-            Shape::Rect(_) => 22,
-            // A move, four quarters of four cubics, a close.
-            Shape::Circle(_) | Shape::Ellipse(_) => 18,
+            Shape::Path(outline) => outline.segments(0),
+            // A move, four lines, four corners, a close.
+            Shape::Rect(_) => 10,
+            // A move, four quarters, a close.
+            Shape::Circle(_) | Shape::Ellipse(_) => 6,
             Shape::Line(_) => 2,
         }
     }
@@ -52,7 +59,7 @@ impl Shape {
     /// The bytes it keeps outside itself. O(1).
     pub fn bytes(&self) -> usize {
         match self {
-            Shape::Path(commands) => size_of_val(&**commands),
+            Shape::Path(outline) => size_of_val(&**outline) + outline.bytes(),
             Shape::Rect(values) => size_of_val(&**values),
             Shape::Circle(values) => size_of_val(&**values),
             Shape::Ellipse(values) => size_of_val(&**values),
@@ -61,8 +68,16 @@ impl Shape {
     }
 
     /// Its outline in user space under a viewport of size `viewport`, empty
-    /// when it draws nothing. O(1).
-    pub fn geometry(&self, viewport: [f64; 2]) -> Cow<'_, [Command]> {
+    /// when it draws nothing, its arcs' cubics as close to them as
+    /// [`ARC_TOLERANCE`] asks under `transform`, or as they come without one.
+    /// `room` counts its segments first. O(s) for s segments when it halves
+    /// such cubics, else O(1).
+    pub fn geometry(
+        &self,
+        viewport: [f64; 2],
+        transform: Option<&Affine>,
+        room: &mut Room,
+    ) -> Result<Cow<'_, [Command]>, Error> {
         let point =
             |[x, y]: [Length; 2]| [x.resolve(Axis::X, viewport), y.resolve(Axis::Y, viewport)];
         // A radius that is absent or negative is `auto`, the other one's.
@@ -75,67 +90,149 @@ impl Shape {
                 .filter(|&r| r >= 0.0);
             [rx.or(ry).unwrap_or(0.0), ry.or(rx).unwrap_or(0.0)]
         };
-        let commands = match self {
-            Shape::Path(commands) => return Cow::Borrowed(commands),
+        let outline = match self {
+            Shape::Path(outline) => Cow::Borrowed(&**outline),
             Shape::Rect(rect) => {
                 let (sides, corner) = &**rect;
                 let [x, y, width, height] = sides.map(|side| side.unwrap_or(Length::ZERO));
                 let ([x, y], [w, h]) = (point([x, y]), point([width, height]));
                 if !(w > 0.0 && h > 0.0) {
-                    return Cow::default();
+                    return Ok(Cow::default());
                 }
                 let [rx, ry] = radii(*corner);
-                self::rect(x, y, w, h, rx.min(w / 2.0), ry.min(h / 2.0))
+                Cow::Owned(self::rect(x, y, w, h, rx.min(w / 2.0), ry.min(h / 2.0)))
             }
             Shape::Circle(circle) => {
                 let [cx, cy, r] = **circle;
                 let ([cx, cy], r) = (point([cx, cy]), r.resolve(Axis::Other, viewport));
-                ellipse(cx, cy, r, r)
+                Cow::Owned(ellipse(cx, cy, r, r))
             }
             Shape::Ellipse(shape) => {
                 let ([cx, cy], [rx, ry]) = (point(shape.0), radii(shape.1));
-                ellipse(cx, cy, rx, ry)
+                Cow::Owned(ellipse(cx, cy, rx, ry))
             }
             Shape::Line(line) => {
                 let [x1, y1, x2, y2] = **line;
-                polyline([point([x1, y1]), point([x2, y2])], false)
+                Cow::Owned(polyline([point([x1, y1]), point([x2, y2])], false))
             }
         };
-        Cow::Owned(commands)
+        let halvings = outline.halvings(transform);
+        room.segments(outline.segments(halvings))?;
+        Ok(match outline {
+            _ if halvings > 0 => Cow::Owned(outline.cut(halvings)),
+            Cow::Borrowed(outline) => Cow::Borrowed(&outline.commands),
+            Cow::Owned(outline) => Cow::Owned(outline.commands),
+        })
     }
 }
 
-/// The most of a turn one cubic of a path's arc spans: a thirty-second.
-/// A cubic of an arc has its control points 4/3 × tan(θ/4) of the radius
-/// along the arc's directions at its ends, for θ the angle it spans, and
-/// lies outside the ellipse; both its distance from it and how much
-/// longer it runs fall with θ⁶. At a thirty-second each lies within
-/// 1,1 × 10⁻⁹ of the ellipse's larger radius, and the cubics run at most
-/// 4,2 × 10⁻⁹ of it longer a turn (a circle's 5,3 × 10⁻¹⁰ of its length),
-/// before their points round to f32. So the cubics, and a dash end along
-/// an arc placed by their length, stay within the stroker's least
-/// tolerance, 2⁻²² of the path's extent, of SVG 2's at every scale:
-/// within 0,91 of it for one short arc about the tip of the thinnest
-/// ellipse, the worst case, and less for any other; and within 1/16 px
-/// for radii up to 1,4 × 10⁷ px, past the 10⁶ px from the origin where f32
-/// points round by more than that themselves. The excess lengths add up
-/// along a path that winds round many times.
-const ARC_STEP: f64 = std::f64::consts::PI / 16.0;
+/// How much longer than a shape's arcs their cubics may run in all, in
+/// pixels, which moves a dash along them. None then lies farther than half of
+/// that from its arc.
+const ARC_TOLERANCE: f64 = flatten::TOLERANCE / 2.0;
 
-/// The most of a turn one cubic of a basic shape's ellipse or rounded
-/// corner spans: a sixteenth. Built as for [`ARC_STEP`], each cubic lies
-/// within 6,7 × 10⁻⁸ of the larger radius, and they run at most
-/// 2,7 × 10⁻⁷ of it longer a turn, in any space a transform maps them to.
-/// A shape spans its ellipse's axes, so its extent there is at least √2
-/// times the larger radius: a dash end on it lies within 0,85 of the
-/// stroker's least tolerance of SVG 2's at every scale, and within 1/16 px
-/// for radii up to 2,2 × 10⁵ px.
-const SHAPE_STEP: f64 = std::f64::consts::PI / 8.0;
+/// An outline whose elliptical arcs are cubics of at most a quarter of a turn
+/// each, which halve where a scale needs them closer to the arcs.
+///
+/// A cubic of an arc that spans the angle θ has its control points
+/// 4/3 × tan(θ/4) of the radius along the arc's directions at its ends. With
+/// t = tan²(θ/4) it lies within 2/27 × t³ / (1 + t)² of the ellipse's larger
+/// radius of the arc, 2,7 × 10⁻⁴ for a quarter of a turn, outside it. It runs
+/// longer by at most twice that, reached about the tip of the thinnest
+/// ellipse. Halves of it lie closer, and run longer together, by a 64th.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Outline {
+    pub commands: Vec<Command>,
+    /// The cubics of arcs: the index of each, and its t.
+    arcs: Vec<(u32, f32)>,
+    /// How much longer than the arcs they run in all, at most.
+    excess: f64,
+}
 
-/// Commands in `f64` before they are written as `f32`.
+impl Outline {
+    /// The bytes it keeps outside itself. O(1).
+    pub fn bytes(&self) -> usize {
+        size_of_val(&*self.commands) + size_of_val(&*self.arcs)
+    }
+
+    /// Gives back the room it does not use. O(c) for its c commands.
+    pub fn shrink(&mut self) {
+        self.commands.shrink_to_fit();
+        self.arcs.shrink_to_fit();
+    }
+
+    /// The segments it has with each cubic of an arc halved `halvings` times.
+    /// O(1).
+    fn segments(&self, halvings: u32) -> u64 {
+        (self.commands.len() + self.arcs.len() * ((1 << halvings) - 1)) as u64
+    }
+
+    /// How often the cubics of its arcs halve to run at most
+    /// [`ARC_TOLERANCE`] longer under `transform`, or the most they do
+    /// without one: three times, to a thirty-second of a turn each, where
+    /// they are as close as `f32` points come. O(1).
+    fn halvings(&self, transform: Option<&Affine>) -> u32 {
+        if self.arcs.is_empty() {
+            return 0;
+        }
+        let mut excess = self.excess * transform.map_or(f64::INFINITY, largest_stretch);
+        let mut halvings = 0;
+        while excess > ARC_TOLERANCE && halvings < 3 {
+            excess /= 64.0;
+            halvings += 1;
+        }
+        halvings
+    }
+
+    /// Its commands, each cubic of an arc halved `halvings` times. O(s) for
+    /// the s segments that makes.
+    fn cut(&self, halvings: u32) -> Vec<Command> {
+        let mut out = Vec::with_capacity(self.segments(halvings) as usize);
+        let mut rest = 0;
+        for &(at, t) in &self.arcs {
+            let at = at as usize;
+            out.extend_from_slice(&self.commands[rest..at]);
+            rest = at + 1;
+            if let Some(
+                Command::Move(p) | Command::Line(p) | Command::Quad(_, p) | Command::Cubic(_, _, p),
+            ) = out.last().copied()
+                && let Command::Cubic(c0, c1, q) = self.commands[at]
+            {
+                let cubic = [p, c0, c1, q].map(|p| p.map(f64::from));
+                halve(&mut out, cubic, t.into(), halvings);
+            }
+        }
+        out.extend_from_slice(&self.commands[rest..]);
+        out
+    }
+}
+
+/// Appends the cubic of an arc of t = tan²(θ/4), for the angle θ it spans,
+/// halved `halvings` times: the cubic's middle lies on the arc, whose
+/// direction there is the chord's. O(2ʰ) for h halvings.
+fn halve(out: &mut Vec<Command>, [p, c0, c1, q]: [[f64; 2]; 4], t: f64, halvings: u32) {
+    if halvings == 0 {
+        out.push(Command::Cubic(point(c0), point(c1), point(q)));
+        return;
+    }
+    // tan(θ/8) / tan(θ/4), which the controls at the ends shorten by, and
+    // the length of those at the middle in chords.
+    let near = 1.0 / (1.0 + (1.0 + t).sqrt());
+    let along = near * (1.0 + t) / 3.0;
+    let middle = [0, 1].map(|i| (p[i] + 3.0 * (c0[i] + c1[i]) + q[i]) / 8.0);
+    let first = [0, 1].map(|i| p[i] + near * (c0[i] - p[i]));
+    let before = [0, 1].map(|i| middle[i] - along * (q[i] - p[i]));
+    let after = [0, 1].map(|i| middle[i] + along * (q[i] - p[i]));
+    let last = [0, 1].map(|i| q[i] + near * (c1[i] - q[i]));
+    let t = t * near * near;
+    halve(out, [p, first, before, middle], t, halvings - 1);
+    halve(out, [middle, after, last, q], t, halvings - 1);
+}
+
+/// An outline as it is written, from points in `f64`.
 #[derive(Default)]
 struct Writer {
-    out: Vec<Command>,
+    out: Outline,
     /// Whether the last command closed a subpath.
     closed: bool,
 }
@@ -152,7 +249,7 @@ fn point(p: [f64; 2]) -> [f32; 2] {
 
 impl Writer {
     fn move_to(&mut self, p: [f64; 2]) {
-        self.out.push(Command::Move(point(p)));
+        self.out.commands.push(Command::Move(point(p)));
         self.closed = false;
     }
 
@@ -164,26 +261,27 @@ impl Writer {
     }
 
     fn line(&mut self, p: [f64; 2]) {
-        self.out.push(Command::Line(point(p)));
+        self.out.commands.push(Command::Line(point(p)));
     }
 
     fn quad(&mut self, c: [f64; 2], p: [f64; 2]) {
-        self.out.push(Command::Quad(point(c), point(p)));
+        self.out.commands.push(Command::Quad(point(c), point(p)));
     }
 
     fn cubic(&mut self, c0: [f64; 2], c1: [f64; 2], p: [f64; 2]) {
         self.out
+            .commands
             .push(Command::Cubic(point(c0), point(c1), point(p)));
     }
 
     fn close(&mut self) {
-        self.out.push(Command::Close);
+        self.out.commands.push(Command::Close);
         self.closed = true;
     }
 
     /// The elliptical arc from `from` to `to`, as cubics, after SVG 2's
     /// out-of-range corrections and the endpoint-to-centre conversion of
-    /// its implementation notes. O(1): at most 32 cubics.
+    /// its implementation notes. O(1): at most four cubics.
     #[allow(clippy::too_many_arguments)]
     fn arc(
         &mut self,
@@ -233,9 +331,9 @@ impl Writer {
         let start = [ux, uy].map(|u| u / ux.hypot(uy));
         let mut delta = (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
         if !sweep && delta > 0.0 {
-            delta -= 2.0 * std::f64::consts::PI;
+            delta -= 2.0 * PI;
         } else if sweep && delta < 0.0 {
-            delta += 2.0 * std::f64::consts::PI;
+            delta += 2.0 * PI;
         }
         if ![start[0], start[1], delta, cx, cy]
             .iter()
@@ -244,54 +342,47 @@ impl Writer {
             self.line(to);
             return;
         }
-        self.turn([cx, cy], [rx, ry], (sin, cos), start, delta, ARC_STEP, to);
-    }
-
-    /// The arc of the ellipse about `centre` of radii `radii`, its x axis
-    /// turned by the angle of sine and cosine `rotation`, from the parameter
-    /// of cosine and sine `start` through `delta` radians, at most a turn, to
-    /// `to`, as equal cubics of at most `most` radians each. O(1): at most a
-    /// turn over `most` cubics.
-    #[allow(clippy::too_many_arguments)]
-    fn turn(
-        &mut self,
-        centre: [f64; 2],
-        [rx, ry]: [f64; 2],
-        (sin, cos): (f64, f64),
-        start: [f64; 2],
-        delta: f64,
-        most: f64,
-        to: [f64; 2],
-    ) {
-        let turn = std::f64::consts::TAU / most;
-        let pieces = (delta.abs() / most - 1e-9).ceil().clamp(1.0, turn) as usize;
+        // A quarter of a turn a cubic, past which rounding may take it.
+        let pieces = (delta.abs() / FRAC_PI_2 - 1e-9).ceil().max(1.0);
         let map = |x: f64, y: f64| {
             [
-                centre[0] + rx * cos * x - ry * sin * y,
-                centre[1] + rx * sin * x + ry * cos * y,
+                cx + rx * cos * x - ry * sin * y,
+                cy + rx * sin * x + ry * cos * y,
             ]
         };
         // The tangent of a quarter of a piece's angle, and the angle itself,
         // from its half.
-        let (s, c) = (delta / pieces as f64 / 2.0).sin_cos();
-        let k = 4.0 / 3.0 * s / (1.0 + c);
+        let (s, c) = (delta / pieces / 2.0).sin_cos();
+        let tan = s / (1.0 + c);
+        let k = 4.0 / 3.0 * tan;
         let (s, c) = (2.0 * s * c, 1.0 - 2.0 * s * s);
         let [mut x, mut y] = start;
-        for index in 0..pieces {
+        for left in (0..pieces as u32).rev() {
             let control0 = map(x - k * y, y + k * x);
             (x, y) = (c * x - s * y, c * y + s * x);
             let control1 = map(x + k * y, y - k * x);
-            let end = if index + 1 == pieces { to } else { map(x, y) };
-            self.cubic(control0, control1, end);
+            let end = if left == 0 { to } else { map(x, y) };
+            self.arc_cubic([control0, control1, end], tan * tan, rx.max(ry));
         }
     }
 
-    /// The quarter of the axis-aligned ellipse about `centre` of radii
-    /// `radii` from the parameter of cosine and sine `start` on, ending at
-    /// `to`. O(1).
-    fn quarter(&mut self, centre: [f64; 2], radii: [f64; 2], start: [f64; 2], to: [f64; 2]) {
-        let quarter = std::f64::consts::FRAC_PI_2;
-        self.turn(centre, radii, (0.0, 1.0), start, quarter, SHAPE_STEP, to);
+    /// The cubic of an arc of an ellipse of larger radius `radius` through
+    /// `points`, with t = tan²(θ/4) for the angle θ it spans. O(1).
+    fn arc_cubic(&mut self, [c0, c1, p]: [[f64; 2]; 3], t: f64, radius: f64) {
+        self.out
+            .arcs
+            .push((self.out.commands.len() as u32, t as f32));
+        self.out.excess += 4.0 / 27.0 * t.powi(3) / (1.0 + t).powi(2) * radius;
+        self.cubic(c0, c1, p);
+    }
+
+    /// The quarter of an axis-aligned ellipse from `from` to `to`, whose
+    /// tangents there meet at `corner`. O(1).
+    fn quarter(&mut self, from: [f64; 2], corner: [f64; 2], to: [f64; 2]) {
+        let tan = SQRT_2 - 1.0;
+        let control = |p: [f64; 2]| [0, 1].map(|i| p[i] + 4.0 / 3.0 * tan * (corner[i] - p[i]));
+        let radius = (to[0] - from[0]).abs().max((to[1] - from[1]).abs());
+        self.arc_cubic([control(from), control(to), to], tan * tan, radius);
     }
 }
 
@@ -319,7 +410,7 @@ fn pair(cursor: &mut Cursor) -> Option<[f64; 2]> {
 
 /// The commands of path data `d`, up to its first error or until they are
 /// more than `most`. O(l) for l bytes read.
-pub(super) fn parse(d: &str, most: usize) -> Vec<Command> {
+pub(super) fn parse(d: &str, most: usize) -> Outline {
     let mut cursor = Cursor::new(d);
     let mut writer = Writer::default();
     let mut current = [0.0, 0.0];
@@ -329,7 +420,7 @@ pub(super) fn parse(d: &str, most: usize) -> Vec<Command> {
     let mut last_cubic: Option<[f64; 2]> = None;
     let mut last_quad: Option<[f64; 2]> = None;
     let mut command: Option<u8> = None;
-    while writer.out.len() <= most {
+    while writer.out.commands.len() <= most {
         cursor.skip_space();
         let Some(byte) = cursor.peek() else {
             break;
@@ -344,7 +435,7 @@ pub(super) fn parse(d: &str, most: usize) -> Vec<Command> {
         let Some(c) = command else {
             break;
         };
-        if writer.out.is_empty() && !matches!(c, b'M' | b'm') {
+        if writer.out.commands.is_empty() && !matches!(c, b'M' | b'm') {
             break;
         }
         let relative = c.is_ascii_lowercase();
@@ -502,74 +593,69 @@ pub(super) fn parse(d: &str, most: usize) -> Vec<Command> {
 /// A rectangle with corner radii `rx` and `ry`, already clamped to half
 /// its sides, as SVG 2's equivalent path: clockwise from (x + rx, y).
 /// O(1).
-pub(super) fn rect(x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64) -> Vec<Command> {
+pub(super) fn rect(x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64) -> Outline {
     let mut writer = Writer::default();
+    let (right, bottom) = (x + w, y + h);
     if rx <= 0.0 || ry <= 0.0 {
         writer.move_to([x, y]);
-        writer.line([x + w, y]);
-        writer.line([x + w, y + h]);
-        writer.line([x, y + h]);
+        writer.line([right, y]);
+        writer.line([right, bottom]);
+        writer.line([x, bottom]);
         writer.close();
         return writer.out;
     }
-    let (right, bottom) = (x + w, y + h);
-    let radii = [rx, ry];
-    writer.move_to([x + rx, y]);
-    if right - rx > x + rx {
-        writer.line([right - rx, y]);
+    let (x0, x1, y0, y1) = (x + rx, right - rx, y + ry, bottom - ry);
+    writer.move_to([x0, y]);
+    if x1 > x0 {
+        writer.line([x1, y]);
     }
-    writer.quarter([right - rx, y + ry], radii, [0.0, -1.0], [right, y + ry]);
-    if bottom - ry > y + ry {
-        writer.line([right, bottom - ry]);
+    writer.quarter([x1, y], [right, y], [right, y0]);
+    if y1 > y0 {
+        writer.line([right, y1]);
     }
-    writer.quarter(
-        [right - rx, bottom - ry],
-        radii,
-        [1.0, 0.0],
-        [right - rx, bottom],
-    );
-    if right - rx > x + rx {
-        writer.line([x + rx, bottom]);
+    writer.quarter([right, y1], [right, bottom], [x1, bottom]);
+    if x1 > x0 {
+        writer.line([x0, bottom]);
     }
-    writer.quarter([x + rx, bottom - ry], radii, [0.0, 1.0], [x, bottom - ry]);
-    if bottom - ry > y + ry {
-        writer.line([x, y + ry]);
+    writer.quarter([x0, bottom], [x, bottom], [x, y1]);
+    if y1 > y0 {
+        writer.line([x, y0]);
     }
-    writer.quarter([x + rx, y + ry], radii, [-1.0, 0.0], [x + rx, y]);
+    writer.quarter([x, y0], [x, y], [x0, y]);
     writer.close();
     writer.out
 }
 
 /// An ellipse as SVG 2's equivalent path: from (cx + rx, cy) through
 /// (cx, cy + ry), four quarter arcs; nothing without both radii. O(1).
-pub(super) fn ellipse(cx: f64, cy: f64, rx: f64, ry: f64) -> Vec<Command> {
-    if !(rx > 0.0 && ry > 0.0) {
-        return Vec::new();
-    }
+pub(super) fn ellipse(cx: f64, cy: f64, rx: f64, ry: f64) -> Outline {
     let mut writer = Writer::default();
-    let (centre, radii) = ([cx, cy], [rx, ry]);
-    writer.move_to([cx + rx, cy]);
-    writer.quarter(centre, radii, [1.0, 0.0], [cx, cy + ry]);
-    writer.quarter(centre, radii, [0.0, 1.0], [cx - rx, cy]);
-    writer.quarter(centre, radii, [-1.0, 0.0], [cx, cy - ry]);
-    writer.quarter(centre, radii, [0.0, -1.0], [cx + rx, cy]);
+    if !(rx > 0.0 && ry > 0.0) {
+        return writer.out;
+    }
+    let (left, right, top, bottom) = (cx - rx, cx + rx, cy - ry, cy + ry);
+    writer.move_to([right, cy]);
+    writer.quarter([right, cy], [right, bottom], [cx, bottom]);
+    writer.quarter([cx, bottom], [left, bottom], [left, cy]);
+    writer.quarter([left, cy], [left, top], [cx, top]);
+    writer.quarter([cx, top], [right, top], [right, cy]);
     writer.close();
     writer.out
 }
 
 /// Lines through `points`, closed for a polygon; fewer than two points draw
 /// nothing. O(n) for n points.
-pub(super) fn polyline(points: impl IntoIterator<Item = [f64; 2]>, closed: bool) -> Vec<Command> {
+pub(super) fn polyline(points: impl IntoIterator<Item = [f64; 2]>, closed: bool) -> Outline {
     let mut writer = Writer::default();
     for p in points {
-        if writer.out.is_empty() {
+        if writer.out.commands.is_empty() {
             writer.move_to(p);
         } else {
             writer.line(p);
         }
     }
-    if writer.out.len() < 2 {
-        return Vec::new();
+    if writer.out.commands.len() < 2 {
+        return Outline::default();
     }
     if closed {
         writer.close();

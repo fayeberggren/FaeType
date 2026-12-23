@@ -385,7 +385,7 @@ impl Strokes {
 
 /// The transform's largest singular value: how far it stretches a unit
 /// vector at most. O(1).
-fn largest_stretch(t: &Map) -> f64 {
+pub(crate) fn largest_stretch(t: &Map) -> f64 {
     let [a, b, c, d, _, _] = *t;
     let sum = a * a + b * b + c * c + d * d;
     let det = a * d - b * c;

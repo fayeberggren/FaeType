@@ -27,12 +27,14 @@
 //! bounding boxes, each once for a viewport; references nested at most 32
 //! deep, a reference closing a cycle drawing nothing; and at most 64 MiB of
 //! compiled ops, outlines, gradient stops, and filter primitives with their
-//! inputs, and as many of outline commands in the document's path data and
-//! points, drawn or not. A document over a limit at parse is rejected, and a
+//! inputs, and as many of outlines in the document's path data and points,
+//! drawn or not. A document over a limit at parse is rejected, and a
 //! picture over one at render is abandoned with an [`Error`], drawing
 //! nothing, as are the paint pipeline's own limits. Parsing counts the
-//! elements and segments that the root draws; an SVG-in-OpenType document's
-//! is not drawn, so its glyphs' count only as they draw.
+//! elements and segments that the root draws, an arc's cubics as those of a
+//! quarter of a turn each, which a scale may cut finer (`path`); an
+//! SVG-in-OpenType document's root is not drawn, so its glyphs' count only as
+//! they draw.
 
 mod element;
 mod filter;
@@ -100,8 +102,8 @@ pub const MAX_NESTING: usize = crate::xml::MAX_DEPTH;
 
 /// The bytes of ops, outlines, gradient stops, and filter primitives with
 /// their inputs one picture may compile to, those one list of shapes may
-/// hold, and those of the outline commands one document's path data and
-/// points may come to: 64 MiB, a template choice.
+/// hold, and those of the outlines one document's path data and points may
+/// come to: 64 MiB, a template choice.
 pub const MAX_COMPILED: usize = 64 << 20;
 
 /// Why a document was rejected or a picture abandoned.

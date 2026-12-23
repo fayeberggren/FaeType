@@ -244,7 +244,7 @@ fn reads_numbers_as_the_nearest_double() {
 
 /// The commands of path data `d`.
 fn outline(d: &str) -> Vec<Command> {
-    path::parse(d, usize::MAX)
+    path::parse(d, usize::MAX).commands
 }
 
 #[test]
@@ -305,8 +305,16 @@ fn boxes_reach_the_extremes_of_curves() {
     }
 }
 
+/// The outline of `shape` under `transform`, or as close to its arcs as it
+/// comes without one.
+fn geometry(shape: &path::Shape, transform: Option<&crate::paint::Affine>) -> Vec<Command> {
+    let mut room = render::Room::new(&Limits::DEFAULT);
+    let commands = shape.geometry([0.0; 2], transform, &mut room).unwrap();
+    commands.into_owned()
+}
+
 #[test]
-fn draws_arcs_and_round_shapes_as_cubics_within_the_rounding_of_their_points() {
+fn cuts_arcs_into_as_few_cubics_as_keep_the_curve_and_its_length_at_a_scale() {
     // The cubics of `commands`, each from the point before it, in f64.
     let cubics = |commands: &[Command]| {
         let f = |p: [f32; 2]| [f64::from(p[0]), f64::from(p[1])];
@@ -329,73 +337,102 @@ fn draws_arcs_and_round_shapes_as_cubics_within_the_rounding_of_their_points() {
         let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
         [0, 1].map(|i| (0..4).map(|j| w[j] * c[j][i]).sum::<f64>())
     };
-    // A cubic's length by Simpson's rule on its speed over 256 steps.
-    let length = |c: &[[f64; 2]; 4]| {
-        let speed = |t: f64| {
-            let u = 1.0 - t;
-            let w = [
-                -3.0 * u * u,
-                3.0 * u * (u - 2.0 * t),
-                3.0 * t * (2.0 * u - t),
-                3.0 * t * t,
-            ];
-            let d = [0, 1].map(|i| (0..4).map(|j| w[j] * c[j][i]).sum::<f64>());
-            d[0].hypot(d[1])
+    // The length of `curve` over 0 to 1: that of its chords over equal steps
+    // falls short with the square of the step.
+    let length = |curve: &dyn Fn(f64) -> [f64; 2]| {
+        let chords = |n: u32| {
+            let points: Vec<_> = (0..=n)
+                .map(|i| curve(f64::from(i) / f64::from(n)))
+                .collect();
+            let chord = |w: &[[f64; 2]]| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+            points.windows(2).map(chord).sum::<f64>()
         };
-        let n = 256;
-        let h = 1.0 / f64::from(n);
-        (0..n)
-            .map(|i| {
-                let t = f64::from(i) * h;
-                h / 6.0 * (speed(t) + 4.0 * speed(t + h / 2.0) + speed(t + h))
-            })
-            .sum::<f64>()
+        (4.0 * chords(256) - chords(128)) / 3.0
     };
-    // The points of a circle of radius 1.000 round to f32 within 3,1 ×
-    // 10⁻⁵ of it, 3,1 × 10⁻⁸ of the radius: the cubics lie within
-    // 2 × 10⁻⁷ of the radius of the circle, and their lengths add up to
-    // its own within 10⁻⁶ of the radius.
-    let r = 1000.0;
-    let check = |commands: &[Command], pieces: usize| {
-        let cubics = cubics(commands);
-        assert_eq!(cubics.len(), pieces);
-        for c in &cubics {
-            for i in 0..=64 {
-                let [x, y] = at(c, f64::from(i) / 64.0);
-                assert!((x.hypot(y) - r).abs() < 2e-7 * r, "{c:?}");
+    let parse = |d: &str| path::Shape::Path(Box::new(path::parse(d, usize::MAX)));
+    let circle = path::Shape::Circle(Box::new([0.0, 0.0, 1000.0].map(units::Length::user)));
+    let turn = " A 1000 1000 0 0 1 -1000 0 A 1000 1000 0 0 1 1000 0";
+    // Three quarters of an ellipse turned by 30°, and a quarter about the tip
+    // of a thin one.
+    let turned = "M 866.0254037844386 500 A 1000 300 30 1 1 150 -259.8076211353316";
+    let tip = "M 707.1067811865476 -70.71067811865476 A 1000 100 0 0 1                707.1067811865476 70.71067811865476";
+    // Each with its smaller radius beside 1.000, its angle, the first
+    // parameter in turns, and the quarters of a turn it runs.
+    for (shape, ry, angle, start, quarters) in [
+        (circle, 1000.0, 0f64, 0.0, 4),
+        (parse(&format!("M 1000 0{turn}")), 1000.0, 0.0, 0.0, 4),
+        (
+            parse(&format!("M 1000 0{}", turn.repeat(10))),
+            1000.0,
+            0.0,
+            0.0,
+            40,
+        ),
+        (parse(turned), 300.0, 30.0, 0.0, 3),
+        (parse(tip), 100.0, 0.0, -0.125, 1),
+    ] {
+        let arc = |turns: f64| {
+            let (y, x) = (std::f64::consts::TAU * turns).sin_cos();
+            [1000.0 * x, ry * y]
+        };
+        let true_length: f64 = (0..quarters)
+            .map(|q| length(&|t| arc(start + 0.25 * (f64::from(q) + t))))
+            .sum();
+        let (sin, cos) = angle.to_radians().sin_cos();
+        // Cubics of a quarter of a turn serve radii that add up to 57,3 px,
+        // one for each, and halves of a cubic 64 times those that it does.
+        for (radii, pieces) in [
+            (57.0, 1),
+            (58.0, 2),
+            (57.0 * 64.0, 2),
+            (58.0 * 64.0, 4),
+            (57.0 * 4096.0, 4),
+            (58.0 * 4096.0, 8),
+        ] {
+            let scale = radii / f64::from(quarters) / 1000.0;
+            let commands = geometry(&shape, Some(&[0.0, scale, -scale, 0.0, 9.0, 9.0]));
+            let cubics = cubics(&commands);
+            assert_eq!(cubics.len(), pieces * quarters as usize, "{radii} px");
+            // Beside the rounding of points of up to 1.000 to f32.
+            for c in &cubics {
+                for i in 0..=64 {
+                    let [x, y] = at(c, f64::from(i) / 64.0);
+                    let (x, y) = (cos * x + sin * y, cos * y - sin * x);
+                    // How far along the ray from the centre the ellipse lies.
+                    let off = x.hypot(y) * (1.0 - 1.0 / (x / 1000.0).hypot(y / ry)).abs();
+                    assert!(
+                        off * scale <= 1.0 / 64.0 + 2e-4 * scale,
+                        "{off} at {radii} px"
+                    );
+                }
             }
-        }
-        let total: f64 = cubics.iter().map(length).sum();
-        assert!(
-            (total - std::f64::consts::TAU * r).abs() < 1e-6 * r,
-            "{total}"
-        );
-    };
-    // A circle element: 16 cubics.
-    let circle = path::ellipse(0.0, 0.0, r, r);
-    assert_eq!(circle.len(), 18);
-    check(&circle, 16);
-    // A path's circle of two half arcs: 32.
-    check(
-        &outline("M 1000 0 A 1000 1000 0 0 1 -1000 0 A 1000 1000 0 0 1 1000 0"),
-        32,
-    );
-    // Three quarters of an ellipse turned 30° about the origin, from its
-    // parameter 0 to 3π/2: 24 cubics, on it within the points' rounding.
-    let arc = outline("M 866.0254037844386 500 A 1000 300 30 1 1 150 -259.8076211353316");
-    let cubics = cubics(&arc);
-    assert_eq!(cubics.len(), 24);
-    let (sin, cos) = 30f64.to_radians().sin_cos();
-    for c in &cubics {
-        for i in 0..=64 {
-            let [x, y] = at(c, f64::from(i) / 64.0);
-            let (u, v) = (cos * x + sin * y, -sin * x + cos * y);
-            assert!(((u / 1000.0).hypot(v / 300.0) - 1.0).abs() < 3e-7, "{c:?}");
+            let excess = cubics.iter().map(|c| length(&|t| at(c, t))).sum::<f64>() - true_length;
+            assert!(
+                excess * scale <= 1.0 / 32.0 + 1e-6 * true_length * scale,
+                "{excess} at {radii} px"
+            );
+            // Without a scale they are as close as they come.
+            assert!(pieces < 8 || geometry(&shape, None) == commands);
         }
     }
-    // A rounded rect: a move, four sides, four corners of four cubics,
-    // and a close, as the tree counts it.
-    assert_eq!(path::rect(0.0, 0.0, 100.0, 50.0, 10.0, 5.0).len(), 22);
+    // A rounded rect has a move, four sides, four corners, and a close, as
+    // the tree counts it.
+    assert_eq!(
+        path::rect(0.0, 0.0, 100.0, 50.0, 10.0, 5.0).commands.len(),
+        10
+    );
+    // Commands about an arc stay as they are.
+    let commands = geometry(
+        &parse("M9 9H8 A1 1 0 0 1 9 9 Q1 2 3 4 A1 1 0 0 1 4 5 Z"),
+        None,
+    );
+    assert_eq!(commands.len(), 1 + 1 + 8 + 1 + 8 + 1);
+    assert_eq!(
+        commands[..2],
+        [Command::Move([9.0; 2]), Command::Line([8.0, 9.0])]
+    );
+    assert_eq!(commands[10], Command::Quad([1.0, 2.0], [3.0, 4.0]));
+    assert_eq!(commands[19], Command::Close);
 }
 
 #[test]
@@ -794,10 +831,10 @@ fn pattern_tiles_larger_than_the_picture_draw_at_their_scale() {
     // Tiles of a side in units at 100 pixels a unit, whose corners meet at
     // the picture's centre: a square at each tile's first corner, and one
     // at its last corner that lies half a unit past it. The document may
-    // draw as many path segments as its two rects, of 22 each, and a tile
+    // draw as many path segments as its two rects, of 5 each, and a tile
     // for each, of 8, hold.
     let limits = Limits {
-        segments: 2 * (22 + 8),
+        segments: 2 * (5 + 8),
         ..Limits::DEFAULT
     };
     let area = Raster {
@@ -2054,17 +2091,18 @@ fn rejects_documents_over_the_limits() {
     assert_eq!(glyph(2), Ok(()));
     assert_eq!(glyph(3), Err(Error::Limit("elements drawn")));
     // Path data is kept as outline commands, at most 64 MiB of them, whether
-    // it draws or not: 100.000 arcs of 24 cubics come to 64,1 MiB from 1,5 MB.
+    // it draws or not: 622.000 arcs of 3 cubics, each of 28 bytes and 8 that
+    // mark it an arc's, come to 64,1 MiB from 7,5 MB.
     let arcs = |n: usize| {
-        let arc = "a1 1 0 1 0 1 1 ".repeat(n);
+        let arc = "a1 1 0 101 1".repeat(n);
         SvgDocument::parse(
             doc(&format!(r#"<defs><path d="M0 0{arc}"/></defs>"#)).as_bytes(),
             &Limits::DEFAULT,
         )
         .map(|_| ())
     };
-    assert_eq!(arcs(99_000), Ok(()));
-    assert_eq!(arcs(100_000), Err(Error::Limit("path data")));
+    assert_eq!(arcs(621_000), Ok(()));
+    assert_eq!(arcs(622_000), Err(Error::Limit("path data")));
     // Not an SVG root, or not UTF-8.
     assert_eq!(
         SvgDocument::parse(b"<svg/>", &Limits::DEFAULT),
@@ -2134,7 +2172,7 @@ fn counts_what_it_measures_for_bounding_boxes() {
             .collect();
         let svg = doc(&format!(
             r##"<clipPath id="c"/>
-                <defs>{symbols}<symbol id="s{levels}"><rect width="5"/></symbol></defs>
+                <defs>{symbols}<symbol id="s{levels}"><rect width="5" height="5"/></symbol></defs>
                 <mask id="m"><g clip-path="url(#c)"><use href="#s0"/></g></mask>
                 <rect width="20" height="20" mask="url(#m)"/>"##
         ));
@@ -2156,7 +2194,7 @@ fn counts_what_it_measures_for_bounding_boxes() {
     assert_eq!(measured(7, elements), Err(Error::Limit("elements drawn")));
     // Those of the last's rects, and of the masked one.
     let segments = Limits {
-        segments: 22 * 64 + 22,
+        segments: 5 * 64 + 5,
         ..Limits::DEFAULT
     };
     assert_eq!(measured(6, segments), Ok(()));

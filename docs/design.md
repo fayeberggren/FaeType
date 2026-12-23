@@ -2747,13 +2747,25 @@ properties are read:
   clips, masks, and filters, at most 32 deep. Cycles are rejected.
 - **Path data:** all commands. An arc becomes cubics (below).
 
-**Curves for arcs.** Each approximation stays within the stroker's least
-tolerance, 2⁻²² of the path's extent, at every scale:
+**Curves for arcs.** An arc in path data, a circle, an ellipse, and a rounded
+corner are drawn as cubics. A document keeps them as cubics of at most a quarter
+of a turn each. When a shape is drawn or listed its transform is known, and the
+cubics of all its arcs are halved, none to three times, until they keep two
+bounds in pixels:
 
-| Shape | Cubics of at most | Distance from the true curve | Excess length a turn |
+- none lies farther than 1/64 px from its arc;
+- they run at most 1/32 px longer than the arcs, added up over the whole path,
+  however often it winds round. A dash along them moves by at most that.
+
+| Cubics of at most | Distance from the arc, at most | Excess length a turn, at most | Serves circles of a radius up to |
 |---|---|---|---|
-| An arc in path data | 1/32 turn | 1,1 × 10⁻⁹ of its ellipse's larger radius | 4,2 × 10⁻⁹ of it. It adds up along a path that winds round many times |
-| An ellipse's quarter, or a rounded rect's corner | 1/16 turn | 6,7 × 10⁻⁸ of the larger radius | 2,7 × 10⁻⁷ of it. The shape spans its axes, so this too stays within the tolerance |
+| 1/4 turn | 2,7 × 10⁻⁴ of the ellipse's larger radius | 2,2 × 10⁻³ of it | 14 px |
+| 1/8 turn | 4,3 × 10⁻⁶ | 3,4 × 10⁻⁵ | 917 px |
+| 1/16 turn | 6,7 × 10⁻⁸ | 5,3 × 10⁻⁷ | 58.700 px |
+| 1/32 turn | 1,1 × 10⁻⁹ | 8,4 × 10⁻⁹ | 3,7 × 10⁶ px. Past that the points, 32-bit floats, round by more |
+
+A bounding box is measured in user space, without a transform, from the
+shortest cubics.
 
 **Filters.** `feGaussianBlur`, `feOffset`, `feFlood`, `feComposite`, `feMerge`,
 `feColorMatrix`, `feBlend`, and `feDropShadow` apply. Any other primitive passes
@@ -2803,10 +2815,10 @@ whole pixels over the sum of these values (`paint::blur`):
 |---|---|
 | Input | 16 MiB, after gunzipping an SVG-in-OpenType document |
 | Elements | 100.000 in the document. Also 100.000 drawn after references expand: each element counts each time it is drawn or read for one that is, as gradient stops and filter primitives are, whether it draws anything or not. Bounding boxes measure at most as many again, each element once for a viewport |
-| Path data | 64 MiB of outline commands, 28 bytes each, for all the path data and points in the document, drawn or not |
+| Path data | 64 MiB of outline commands, 28 bytes each and 8 more for an arc's cubic, for all the path data and points in the document, drawn or not |
 | Compiled picture | 64 MiB of ops, outlines, stops, and filter primitives with their inputs |
 | Nesting | 256, drawn within a 2 MiB thread's stack even unoptimised |
-| Path segments | 262.144 after `use` references expand, since nested `use` can multiply segments without bound under the element count, and as many measured for bounding boxes. Each command that a shape draws counts: a path's own, each arc's cubics among them, 18 for a circle or ellipse, and 22 for a rect |
+| Path segments | 262.144 after `use` references expand, since nested `use` can multiply segments without bound under the element count, and as many measured for bounding boxes. Each command that a shape draws counts, its arcs' cubics as its transform cuts them. Parsing, which knows no transform, counts them at a quarter of a turn each, so 6 commands for a circle or ellipse, and 10 for any rect |
 | Entities | Nested at most 8 deep, their expanded text at most the input size. The five predefined entities, character references, and the general entities that a document defines itself apply. Illustrator writes the last for its namespaces. External entities are never fetched |
 
 **Shapes.** `SvgDocument::shapes` gives the shapes that a document draws,
@@ -2816,7 +2828,10 @@ the order in which they draw. Each has:
 
 - its path of lines and quadratic and cubic curves in its user space, and the
   transform from there to pixels. A stroke under a skew or an uneven scale is
-  not the stroke of a transformed path, so the two stay apart;
+  not the stroke of a transformed path, so the two stay apart. The path has as
+  few curves for its arcs as keep the bounds above under that transform. To draw
+  the shapes larger later, list them under the larger transform, or accept
+  bounds that grow with the scale;
 - its fill, as a paint and a fill rule, and its stroke, as a paint and the
   [stroker](#stroker)'s style, whichever it has. A paint is a solid colour or a
   gradient;

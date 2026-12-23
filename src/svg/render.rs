@@ -125,13 +125,13 @@ type BoxKey = (usize, [u64; 2], [Option<u64>; 2]);
 
 /// The elements and path segments a picture may still take, of
 /// [`Limits::instances`] and [`Limits::segments`].
-struct Room {
+pub(super) struct Room {
     elements: u64,
     segments: u64,
 }
 
 impl Room {
-    fn new(limits: &Limits) -> Room {
+    pub fn new(limits: &Limits) -> Room {
         Room {
             elements: limits.instances,
             segments: limits.segments,
@@ -146,7 +146,7 @@ impl Room {
     }
 
     /// Counts `n` path segments. O(1).
-    fn segments(&mut self, n: u64) -> Result<(), Error> {
+    pub fn segments(&mut self, n: u64) -> Result<(), Error> {
         let left = self.segments.checked_sub(n);
         self.segments = left.ok_or(Error::Limit("path segments drawn"))?;
         Ok(())
@@ -1015,8 +1015,7 @@ impl<'a> Compiler<'a> {
         if !style.visible {
             return Ok(None);
         }
-        self.drawn.segments(shape.segments())?;
-        let commands = shape.geometry(state.viewport);
+        let commands = shape.geometry(state.viewport, Some(&state.transform), &mut self.drawn)?;
         if commands.is_empty() {
             return Ok(None);
         }
@@ -1109,8 +1108,8 @@ impl<'a> Compiler<'a> {
     ) -> Result<Extent, Error> {
         match &self.tree.nodes[node].kind {
             Kind::Shape(shape) => {
-                self.measured.segments(shape.segments())?;
-                Ok(path::bounds(&shape.geometry(viewport), |p| p))
+                let commands = shape.geometry(viewport, None, &mut self.measured)?;
+                Ok(path::bounds(&commands, |p| p))
             }
             Kind::Image(image) => {
                 let rect = self.image_rect(node, image, viewport);
@@ -1638,13 +1637,12 @@ impl<'a> Compiler<'a> {
             let Kind::Shape(shape) = &shape_node.kind else {
                 continue;
             };
-            self.drawn.segments(shape.segments())?;
-            let commands = shape.geometry(state.viewport);
+            let own = shape_node.transform;
+            let shape_m = multiply(&space, &own);
+            let commands = shape.geometry(state.viewport, Some(&shape_m), &mut self.drawn)?;
             if commands.is_empty() {
                 continue;
             }
-            let own = shape_node.transform;
-            let shape_m = multiply(&space, &own);
             let Some((shape, bounds)) =
                 self.fill_shape(&commands, &shape_m, shape_style.clip_rule)?
             else {

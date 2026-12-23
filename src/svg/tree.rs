@@ -15,11 +15,12 @@
 //! Every attribute is read here, once: the renderer reads values, however
 //! often a reference draws an element. Only an `image`'s `href` stays text.
 //! A document's path data and points come to at most [`MAX_COMPILED`] bytes
-//! of outline commands; one with more is rejected.
+//! of outlines; one with more is rejected.
 
 use std::collections::HashMap;
 
 use super::element::{Effect, Kind};
+use super::path::Outline;
 use super::style::{self, Declarations, Property};
 use super::{Error, MAX_COMPILED, units};
 use crate::lookup::Seed;
@@ -185,7 +186,7 @@ pub(super) struct Reader {
     /// variables and forbids `switch` and `a`.
     pub opentype: bool,
     pub ids: Ids,
-    /// The outline commands its path data may still come to.
+    /// The bytes that the outlines of its path data may still come to.
     room: usize,
 }
 
@@ -194,20 +195,18 @@ impl Reader {
         Reader {
             opentype,
             ids: Ids::default(),
-            room: MAX_COMPILED / size_of::<Command>(),
+            room: MAX_COMPILED,
         }
     }
 
     /// The outline `read` makes, which may stop once it has more commands
     /// than the most it is given. O(as for `read`).
-    pub fn outline(
-        &mut self,
-        read: impl FnOnce(usize) -> Vec<Command>,
-    ) -> Result<Box<[Command]>, Error> {
-        let commands = read(self.room);
-        let room = self.room.checked_sub(commands.len());
+    pub fn outline(&mut self, read: impl FnOnce(usize) -> Outline) -> Result<Box<Outline>, Error> {
+        let mut outline = read(self.room / size_of::<Command>());
+        let room = self.room.checked_sub(outline.bytes());
         self.room = room.ok_or(Error::Limit("path data"))?;
-        Ok(commands.into())
+        outline.shrink();
+        Ok(Box::new(outline))
     }
 }
 

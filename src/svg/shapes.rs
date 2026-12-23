@@ -32,7 +32,10 @@ pub struct Shapes {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shape {
     /// Its outline, or centre line, in its user space: that of a `path`, or
-    /// of a basic shape, with arcs as cubic curves.
+    /// of a basic shape. Its arcs are cubic curves, as few as lie within
+    /// 1/64 px of them, and run at most 1/32 px longer in all, once
+    /// `transform` maps them. Drawn larger they stray by as much more, so
+    /// list the shapes under the largest transform that they draw under.
     pub path: Vec<Command>,
     /// From its user space to pixels. Its numbers are not finite where the
     /// document's transforms multiply past `f64`.
