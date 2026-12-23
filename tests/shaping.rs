@@ -30,5 +30,6 @@ fn main() -> std::process::ExitCode {
         excluded: &[],
         waits: |_, _| None,
         check: |_, _, _, _, _| None,
+        again: false,
     })
 }

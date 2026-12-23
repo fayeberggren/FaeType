@@ -169,5 +169,6 @@ fn main() -> std::process::ExitCode {
         excluded: EXCLUDED_LINES,
         waits,
         check,
+        again: true,
     })
 }

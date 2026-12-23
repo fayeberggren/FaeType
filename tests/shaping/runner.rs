@@ -574,6 +574,9 @@ pub struct Choice {
     pub waits: fn(&Face, Script) -> Option<&'static str>,
     /// Says what else is wrong with the result of the run of a line.
     pub check: fn(&str, &FaceInstance, &Run, &[Feature], &ShapedRun) -> Option<String>,
+    /// Whether to run each line again with a new face, and all of them in the
+    /// opposite order: what a face keeps from run to run must not show.
+    pub again: bool,
 }
 
 /// `glyphs`, in `hb-shape`'s text format, without the extents that
@@ -831,7 +834,8 @@ pub fn run(choice: &Choice) -> ExitCode {
         mac: hb_strings(&mac),
         standard: hb_strings(&standard),
     };
-    let (mut passed, mut failed, mut skipped) = (0, Vec::new(), HashMap::<String, usize>::new());
+    let (mut passed, mut failed, mut skipped) =
+        (Vec::new(), Vec::new(), HashMap::<String, usize>::new());
     let own = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/shaping");
     let theirs = ["in-house", "aots", "text-rendering-tests"].map(|suite| (&data, suite));
     let suites = choice.folders.iter().map(|&suite| (&own, suite));
@@ -892,11 +896,29 @@ pub fn run(choice: &Choice) -> ExitCode {
                     continue;
                 }
                 match run_line(&mut fonts, &tests, line, choice) {
-                    Outcome::Pass => passed += 1,
+                    Outcome::Pass => passed.push((tests.clone(), line.to_string())),
                     Outcome::Fail(message) => failed.push(format!("{suite}/{name}: {message}")),
                     Outcome::Skip(reason) => *skipped.entry(reason).or_default() += 1,
                 }
             }
+        }
+    }
+    if choice.again {
+        let choice = Choice {
+            check: |_, _, _, _, _| None,
+            ..*choice
+        };
+        let mut run_again = |fonts: &mut Fonts, (tests, line): &(PathBuf, String), how| {
+            if let Outcome::Fail(message) = run_line(fonts, tests, line, &choice) {
+                failed.push(format!("{how}: {message}"));
+            }
+        };
+        for line in &passed {
+            fonts.faces.clear();
+            run_again(&mut fonts, line, "with a new face");
+        }
+        for line in passed.iter().rev() {
+            run_again(&mut fonts, line, "backwards");
         }
     }
     let mut reasons: Vec<_> = skipped.into_iter().collect();
@@ -909,7 +931,7 @@ pub fn run(choice: &Choice) -> ExitCode {
     }
     println!(
         "shaping: {} passed, {} failed, {} not run",
-        number(passed),
+        number(passed.len()),
         number(failed.len()),
         number(reasons.iter().map(|(_, count)| count).sum::<usize>())
     );

@@ -140,7 +140,7 @@ full reset leaves freed video memory uncleared until a reboot.
 | `tests/svg.rs` | resvg's test documents against its reference images, within the tolerances of design.md's [Tests](design.md#tests), and against the limits ([below](#real-fonts-against-the-limits)). HarfBuzz's SVG-in-OpenType fonts. Pictures drawn from a document's list of shapes | `resvg`, `harfbuzz`, `lucide` |
 | `tests/svg_fuzz.rs` | SVG parsing, drawing, and lists of shapes on mutated documents from fixed seeds | `resvg` |
 | `tests/bitmaps.rs` | CBDT and sbix strike records against fontTools, and strike choice, pixels, and placement | `harfbuzz`, the derived `bitmaps` |
-| `tests/shaping.rs`, `tests/shaper.rs` | Shaping against the output that the cases expect ([below](#the-shapers-cases)), and in `tests/shaper.rs` that a run cut before any cluster without `unsafe_to_break` gives the same glyphs | `harfbuzz`, `tests/data/shaping/` |
+| `tests/shaping.rs`, `tests/shaper.rs` | Shaping against the output that the cases expect ([below](#the-shapers-cases)), and in `tests/shaper.rs` that a run cut before any cluster without `unsafe_to_break` gives the same glyphs, and that each case comes out the same with a new face and behind any other of its font | `harfbuzz`, `tests/data/shaping/` |
 | `tests/documents.rs` | That the sections and rules which the shaper's code and cases cite, and the links in `docs/`, are there | None |
 | `tests/hostile/` | Shaping with fonts built in code to make it slow: the glyphs and, where the instruction counter opens, that a character retires no more instructions as the text grows or the font asks for more | None |
 | `tests/layout.rs` | Paragraph layout ([below](#layout)) | `ucd`, `emoji`, `noto-emoji`, `harfbuzz`, `tests/fonts/` |
