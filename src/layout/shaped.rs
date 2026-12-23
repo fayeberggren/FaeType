@@ -579,7 +579,7 @@ impl Shapes {
         let first = self.count();
         if let Some(InlineBox { width, .. }) = source.inline_box(&item) {
             let alone = Group {
-                advance: width,
+                advance: f64::from(width),
                 ..Group::blank(item.range.clone())
             };
             self.group(source, &item, &[], alone);
@@ -717,7 +717,7 @@ impl Shapes {
             let g = if rtl { count - 1 - i } else { i };
             let glyph = &glyphs[g];
             let at = start + (glyph.cluster as usize).min(end - start - 1);
-            let advance = glyph.x_advance as f32 * scale;
+            let advance = f64::from(glyph.x_advance as f32 * scale);
             if i > 0 && (at <= value || source.flags[at] & GRAPHEME == 0) {
                 group.glyphs = group.glyphs.start.min(g)..group.glyphs.end.max(g + 1);
                 group.advance += advance;
@@ -759,7 +759,7 @@ impl Shapes {
         };
         let advance = match kind {
             Kind::Break => 0.0,
-            _ => on_grid(group.advance),
+            _ => on_grid(group.advance as f32),
         };
         let mut inside = source.flags[start + 1..end].iter();
         if inside.all(|&flag| flag & GRAPHEME == 0) {
@@ -830,7 +830,7 @@ struct Group {
     range: Range<usize>,
     glyphs: Range<usize>,
     /// Their advance in pixels.
-    advance: f32,
+    advance: f64,
     unsafe_before: bool,
 }
 

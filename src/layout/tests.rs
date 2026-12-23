@@ -335,6 +335,23 @@ fn spans_of_two_sizes_share_a_line_and_baseline() {
     assert!(glyphs.all(|g| g.y == first.baseline));
 }
 
+#[test]
+fn a_cluster_of_thousands_of_glyphs_is_as_wide_as_they_are() {
+    // Leading Hangul consonants are one grapheme cluster, however many.
+    let text = "\u{1100}".repeat(10_000);
+    let span = StyleSpan {
+        range: 0..text.len(),
+        style: style(&[&faces()[0]], 9.7),
+    };
+    let cache = &mut ShapeCache::new();
+    let layout = ParagraphLayout::new(cache, &text, &[span], &ParagraphStyle::default());
+    let line = first(&layout);
+    let glyphs: Vec<Glyph> = line.runs().flat_map(|run| run.glyphs()).collect();
+    assert_eq!(glyphs.len(), 10_000);
+    let sum: f64 = glyphs.iter().map(|glyph| f64::from(glyph.advance)).sum();
+    assert!((f64::from(line.width) - sum).abs() < 0.01, "{sum}");
+}
+
 /// A face of 1.000 units per em, 800 above the baseline and 200 below,
 /// whose `BASE` gives script `script` a hanging baseline at `hang` units,
 /// its dominant one when `dominant`, and the alphabetic baseline at 0;
