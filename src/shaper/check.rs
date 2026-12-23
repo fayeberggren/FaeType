@@ -22,14 +22,22 @@ use crate::tables::{Font, Tag};
 
 /// Checks the tables of `font`. O(lookups + bytes).
 pub(super) fn check(font: &Font) -> Checked {
-    let table = |tag| font.table(Tag::new(tag));
-    let gsub = table(b"GSUB").and_then(|data| Check::new(data).layout(data, false));
+    let table = |tag| Some((font.place(Tag::new(tag))?, font.table(Tag::new(tag))?));
+    let layout = |tag, positions| {
+        let (place, data) = table(tag)?;
+        let lookups = Check::new(data).layout(data, positions)?;
+        Some(Lookups { place, ..lookups })
+    };
+    let gsub = layout(b"GSUB", false);
     Checked {
         // `GSUB` goes before it (T2).
         morx: gsub.is_none().then(|| Morx::check(font)).flatten(),
         gsub,
-        gpos: table(b"GPOS").and_then(|data| Check::new(data).layout(data, true)),
-        gdef: table(b"GDEF").is_some_and(|data| Check::new(data).definitions(data).is_some()),
+        gpos: layout(b"GPOS", true),
+        gdef: table(b"GDEF").and_then(|(place, data)| {
+            let sound = Check::new(data).definitions(data);
+            sound.map(|_| place)
+        }),
         kern: OnceLock::new(),
     }
 }
@@ -327,6 +335,7 @@ impl Check<'_> {
             has_type_3: list.iter().any(|lookup| lookup.kind == 3),
             list,
             subtables,
+            ..Lookups::default()
         })
     }
 
@@ -939,9 +948,9 @@ pub(super) mod tests {
             (b"GSUB", table(1)),
         ]);
         assert!(good.gsub.is_some_and(|gsub| gsub.list.is_empty()));
-        assert!(good.gpos.is_some() && good.gdef);
+        assert!(good.gpos.is_some() && good.gdef.is_some());
         let bad = checked(&[(b"GDEF", vec![0; 12]), (b"GPOS", table(2))]);
-        assert!(bad.gsub.is_none() && bad.gpos.is_none() && !bad.gdef);
+        assert!(bad.gsub.is_none() && bad.gpos.is_none() && bad.gdef.is_none());
     }
 
     #[test]

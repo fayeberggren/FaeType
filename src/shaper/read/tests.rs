@@ -228,7 +228,10 @@ impl Reading {
             size: 0,
         };
         let checked = Checked {
-            gdef: self.gdef,
+            gdef: match self.gdef {
+                true => self.face.face().font().place(Tag::new(b"GDEF")),
+                false => None,
+            },
             ..Checked::default()
         };
         let work = Work::of_run(text.chars().count());

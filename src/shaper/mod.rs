@@ -432,8 +432,8 @@ struct Checked {
     gpos: Option<Lookups>,
     /// `morx`, which serves the face only where `gsub` is `None` (T2).
     morx: Option<apple::Morx>,
-    /// Whether `GDEF` counts (T4).
-    gdef: bool,
+    /// Where `GDEF` lies in the font, if it counts (T4).
+    gdef: Option<Range<usize>>,
     /// What [`Checked::kern`] found, once a run has asked it.
     kern: OnceLock<Option<Kerning>>,
 }
@@ -441,6 +441,8 @@ struct Checked {
 /// The lookups of a table that counts. Offsets are from the table's start.
 #[derive(Debug, Default)]
 struct Lookups {
+    /// Where the table lies in the font.
+    place: Range<usize>,
     list: Vec<Lookup>,
     /// Those of one lookup side by side, in order.
     subtables: Vec<Subtable>,
@@ -745,21 +747,21 @@ impl<'a> Job<'a> {
         work: &'a Work,
         scratch: &'a mut Scratch,
     ) -> Job<'a> {
-        let font = instance.face().font();
-        let table = |tag| font.table(Tag::new(tag));
-        let layout = |tag, lookups: &'a Option<Lookups>| {
-            let (lookups, data) = (lookups.as_ref()?, table(tag)?);
+        let font = instance.face().font().data();
+        let layout = |lookups: &'a Option<Lookups>| {
+            let lookups = lookups.as_ref()?;
+            let data = font.get(lookups.place.clone())?;
             Some(Layout { data, lookups })
         };
-        let gdef = checked.gdef.then(|| table(b"GDEF")).flatten();
+        let gdef = checked.gdef.clone().and_then(|place| font.get(place));
         let gdef = gdef.and_then(|data| Gdef::parse(data).ok());
         let gdef = gdef.unwrap_or_default();
         Job {
             instance,
             run,
             features,
-            gsub: layout(b"GSUB", &checked.gsub),
-            gpos: layout(b"GPOS", &checked.gpos),
+            gsub: layout(&checked.gsub),
+            gpos: layout(&checked.gpos),
             checked,
             gdef,
             recipe,
@@ -979,7 +981,10 @@ mod tests {
         };
         // `GSUB` counts, and `GPOS` was refused.
         let checked = Checked {
-            gsub: Some(Lookups::default()),
+            gsub: Some(Lookups {
+                place: font.place(Tag::new(b"GSUB")).expect("a table"),
+                ..Lookups::default()
+            }),
             ..Checked::default()
         };
         let (recipe, work) = (recipe(), Work::of_run(1));

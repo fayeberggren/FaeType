@@ -30,6 +30,7 @@ pub mod svg;
 pub mod var;
 
 use std::fmt;
+use std::ops::Range;
 
 /// The strikes of a bitmap table that are read, its first 1.024, since a
 /// glyph that no strike draws looks for itself in every one: `EBLC` and
@@ -328,9 +329,14 @@ impl<'a> Font<'a> {
     /// The bytes of table `tag`, `None` when the face has none. O(log n)
     /// for n tables.
     pub fn table(&self, tag: Tag) -> Option<&'a [u8]> {
+        self.data.get(self.place(tag)?)
+    }
+
+    /// Where those bytes lie in the font's. O(log n) for n tables.
+    pub fn place(&self, tag: Tag) -> Option<Range<usize>> {
         let record = self.directory.find(tag)?;
         let start = record.offset as usize;
-        self.data.get(start..start + record.length as usize)
+        Some(start..start + record.length as usize)
     }
 }
 
