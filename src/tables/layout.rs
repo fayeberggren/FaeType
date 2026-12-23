@@ -1,23 +1,21 @@
 //! The OpenType Layout common tables (`docs/design.md`, Tables): the
-//! `GSUB` and `GPOS` header with its script, feature, and lookup lists and
+//! `GSUB` and `GPOS` header with its script and feature lists and
 //! `FeatureVariations`, coverage tables, class definitions, device and
-//! variation index tables, and `GDEF` with its ligature caret list.
+//! variation index tables, and `GDEF` with its ligature caret list. The
+//! shaper reads the lookups.
 //!
 //! Each reader checks its offsets against its table's length. Lists and
 //! records are found the way HarfBuzz finds them: scripts and language
-//! systems by binary search on their tags, a feature anywhere in the list
-//! by linear search, coverage and class ranges by binary search.
+//! systems, coverage and class ranges by binary search.
 
 use super::var::Store;
 use super::{Error, Reader, Result, TRUNCATED, Tag, from, i16_at, u16_at, u32_at, word};
 
-/// A `GSUB` or `GPOS` table: its lists, found once.
+/// A `GSUB` or `GPOS` table: its lists of scripts and features, found once.
 #[derive(Clone, Copy, Debug)]
 pub struct Table<'a> {
-    pub data: &'a [u8],
     scripts: &'a [u8],
     features: &'a [u8],
-    lookups: &'a [u8],
     variations: Option<&'a [u8]>,
 }
 
@@ -50,7 +48,6 @@ impl<'a> Table<'a> {
         }
         let scripts = list_at(data, 4)?;
         let features = list_at(data, 6)?;
-        let lookups = list_at(data, 8)?;
         let variations = match minor {
             0 => None,
             _ => match u32_at(data, 10)? {
@@ -59,17 +56,15 @@ impl<'a> Table<'a> {
             },
         };
         // The counts must fit their lists.
-        for (list, record) in [(scripts, 6), (features, 6), (lookups, 2)] {
+        for list in [scripts, features] {
             let count = usize::from(u16_at(list, 0)?);
-            if list.len() < 2 + record * count {
+            if list.len() < 2 + 6 * count {
                 return Err(TRUNCATED);
             }
         }
         Ok(Table {
-            data,
             scripts,
             features,
-            lookups,
             variations,
         })
     }
@@ -96,28 +91,6 @@ impl<'a> Table<'a> {
     /// Feature `index`'s table. O(1).
     pub fn feature(&self, index: u16) -> Result<Feature<'a>> {
         record_data(self.features, index).and_then(Feature::new)
-    }
-
-    /// The first feature of the whole list with `tag`, as HarfBuzz's
-    /// global feature search finds it. O(f).
-    pub fn find_feature(&self, tag: Tag) -> Option<u16> {
-        (0..self.feature_count()).find(|&i| self.feature_tag(i) == Ok(tag))
-    }
-
-    pub fn lookup_count(&self) -> u16 {
-        u16_at(self.lookups, 0).unwrap_or(0)
-    }
-
-    /// Lookup `index`; a null offset is a lookup without subtables, as
-    /// HarfBuzz reads it. O(1).
-    pub fn lookup(&self, index: u16) -> Result<Lookup<'a>> {
-        if index >= self.lookup_count() {
-            return Err(Error::Malformed("lookup index past the list"));
-        }
-        match offset16(self.lookups, 2 + 2 * usize::from(index))? {
-            Some(data) => Lookup::parse(data),
-            None => Ok(Lookup::EMPTY),
-        }
     }
 
     /// The `FeatureVariations` table, if any.
@@ -236,17 +209,6 @@ impl<'a> Feature<'a> {
     }
 }
 
-/// A lookup table's header.
-#[derive(Clone, Copy, Debug)]
-pub struct Lookup<'a> {
-    data: &'a [u8],
-    pub kind: u16,
-    pub flag: u16,
-    /// The mark filtering set, under `USE_MARK_FILTERING_SET`.
-    pub mark_set: u16,
-    count: u16,
-}
-
 /// Lookup flags.
 pub mod flag {
     pub const RIGHT_TO_LEFT: u16 = 0x0001;
@@ -255,61 +217,7 @@ pub mod flag {
     pub const IGNORE_MARKS: u16 = 0x0008;
     /// The three before: bases, ligatures and marks, whichever they are.
     pub const WHOLE_CLASSES: u16 = 0x000E;
-    /// Its name in `src/shape`, with which it goes.
-    pub const IGNORE_FLAGS: u16 = WHOLE_CLASSES;
     pub const USE_MARK_FILTERING_SET: u16 = 0x0010;
-    pub const MARK_ATTACHMENT_TYPE: u16 = 0xFF00;
-}
-
-impl<'a> Lookup<'a> {
-    /// A lookup without subtables.
-    pub const EMPTY: Lookup<'static> = Lookup {
-        data: &[],
-        kind: 0,
-        flag: 0,
-        mark_set: 0,
-        count: 0,
-    };
-
-    fn parse(data: &'a [u8]) -> Result<Lookup<'a>> {
-        let kind = u16_at(data, 0)?;
-        let flag = u16_at(data, 2)?;
-        let count = u16_at(data, 4)?;
-        let mark_set = if flag & flag::USE_MARK_FILTERING_SET != 0 {
-            u16_at(data, 6 + 2 * usize::from(count))?
-        } else {
-            0
-        };
-        super::slice(data, 6, 2 * usize::from(count))?;
-        Ok(Lookup {
-            data,
-            kind,
-            flag,
-            mark_set,
-            count,
-        })
-    }
-
-    pub fn subtable_count(&self) -> u16 {
-        self.count
-    }
-
-    /// Subtable `index`, `None` for a null offset, which applies nothing.
-    /// O(1).
-    pub fn subtable(&self, index: u16) -> Result<Option<&'a [u8]>> {
-        offset16(self.data, 6 + 2 * usize::from(index))
-    }
-}
-
-/// The subtable an extension subtable (`GSUB` type 7, `GPOS` type 9)
-/// points to, and its type. O(1).
-pub fn extension(data: &[u8]) -> Result<(u16, &[u8])> {
-    if u16_at(data, 0)? != 1 {
-        return Err(Error::Malformed("extension format"));
-    }
-    let kind = u16_at(data, 2)?;
-    let offset = u32_at(data, 4)? as usize;
-    Ok((kind, from(data, offset)?))
 }
 
 /// The format of a coverage or class table, its next number, and what
@@ -507,15 +415,6 @@ impl<'a> FeatureVariations<'a> {
         Ok(true)
     }
 
-    /// The alternate table of feature `feature` under record `record`, the
-    /// first the record lists for it, in whatever order. O(s) for s
-    /// substitutions.
-    pub fn substitute(&self, record: u32, feature: u16) -> Option<Feature<'a>> {
-        self.substitutions(record)
-            .find(|&(index, _)| index == feature)?
-            .1
-    }
-
     /// The features that record `record` replaces, in its order, each with
     /// its alternate table; `None` for one that doesn't fit. A null offset
     /// stands for a feature without lookups. O(1) per substitution.
@@ -669,12 +568,6 @@ impl<'a> Gdef<'a> {
         };
         Some(table.unwrap_or(&[]))
     }
-
-    /// Whether mark glyph set `set` covers `glyph`. O(log n).
-    pub fn mark_set_covers(&self, set: u16, glyph: u16) -> bool {
-        self.mark_set(set)
-            .is_some_and(|table| coverage(table, glyph).is_some())
-    }
 }
 
 #[cfg(test)]
@@ -715,19 +608,15 @@ pub mod tests {
     fn null_offsets_read_as_empty_records() {
         // A GSUB 1.1 whose every record list has a null offset.
         let mut gsub = Bytes::default();
-        gsub.u16(1).u16(1).u16(14).u16(38).u16(46).u32(60);
+        gsub.u16(1).u16(1).u16(14).u16(38).u16(0).u32(46);
         // Scripts at 14: DFLT null, latn at 28, whose one language system
         // is null.
         gsub.u16(2).tag(b"DFLT").u16(0).tag(b"latn").u16(14);
         gsub.u16(0).u16(1).tag(b"ENG ").u16(0);
         // Features at 38: liga null.
         gsub.u16(1).tag(b"liga").u16(0);
-        // Lookups at 46: the first null, the second at 52 with a null
-        // subtable.
-        gsub.u16(2).u16(0).u16(6);
-        gsub.u16(1).u16(0).u16(1).u16(0);
-        // FeatureVariations at 60: one record, its condition set at 76
-        // holding a null condition, its substitutions at 82 replacing
+        // FeatureVariations at 46: one record, its condition set at 62
+        // holding a null condition, its substitutions at 68 replacing
         // feature 0 by a null feature.
         gsub.u16(1).u16(0).u32(1).u32(16).u32(22);
         gsub.u16(1).u32(0);
@@ -740,17 +629,14 @@ pub mod tests {
         let english = latin.unwrap().language(Some(0)).unwrap();
         assert_eq!((english.required, english.features().count()), (0xFFFF, 0));
         assert_eq!(table.feature(0).unwrap().lookups().count(), 0);
-        let empty = table.lookup(0).unwrap();
-        assert_eq!((empty.kind, empty.subtable_count()), (0, 0));
-        assert_eq!(table.lookup(1).unwrap().subtable(0), Ok(None));
         let variations = table.feature_variations().unwrap();
         assert_eq!(variations.find(&[]), Some(0));
-        let substitute = variations.substitute(0, 0).unwrap();
-        assert_eq!(substitute.lookups().count(), 0);
+        let (feature, substitute) = variations.substitutions(0).next().unwrap();
+        assert_eq!((feature, substitute.unwrap().lookups().count()), (0, 0));
     }
 
     #[test]
-    fn substitutions_are_found_in_any_order() {
+    fn a_record_gives_its_substitutions_in_its_order() {
         // One record without conditions, its substitutions at 16 replacing
         // features 3, 1, and 4 by the ones at 40, 46, and 52.
         let mut data = Bytes::default();
@@ -761,14 +647,11 @@ pub mod tests {
             data.u16(0).u16(1).u16(lookup);
         }
         let variations = FeatureVariations { data: &data.0 };
-        let lookups = |feature| {
-            let substitute = variations.substitute(0, feature)?;
-            Some(substitute.lookups().collect::<Vec<u16>>())
-        };
-        assert_eq!(lookups(3), Some(vec![7]));
-        assert_eq!(lookups(1), Some(vec![8]));
-        assert_eq!(lookups(4), Some(vec![9]));
-        assert_eq!(lookups(2), None);
+        let found: Vec<(u16, Vec<u16>)> = variations
+            .substitutions(0)
+            .map(|(feature, substitute)| (feature, substitute.unwrap().lookups().collect()))
+            .collect();
+        assert_eq!(found, [(3, vec![7]), (1, vec![8]), (4, vec![9])]);
     }
 
     #[test]

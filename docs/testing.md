@@ -56,8 +56,8 @@ own program (`harness = false`):
 - When its data is absent, it prints `<suite>: not run: …`, naming the missing
   input, and exits with status 0. So a passing run without data shows "not run"
   rather than a pass count.
-- `tests/shaping.rs` and `tests/shaper.rs` also print one `not run` line per
-  exclusion reason, with its count.
+- `tests/shaper.rs` also prints one `not run` line per exclusion reason, with its
+  count.
 - `tests/font_fuzz.rs` always runs its seeds from `tests/fonts/`.
 
 ## Run the GPU kernels on a device
@@ -126,7 +126,7 @@ full reset leaves freed video memory uncleared until a reboot.
 
 | Suite | Checks | Data |
 |---|---|---|
-| Unit tests (`src/`) | Each module's behaviour ([below](#unit-tests)) | `tests/fonts/`, and `harfbuzz`, `katex`, `ucd`, and `ms-font-tools` where the [Test data](#test-data) table names a unit test |
+| Unit tests (`src/`) | Each module's behaviour ([below](#unit-tests)) | `tests/fonts/`, and `harfbuzz`, `katex`, and `ucd` where the [Test data](#test-data) table names a unit test |
 | `tests/unicode.rs` | `src/unicode/` against the conformance files of the Unicode Character Database (UCD) | `ucd` |
 | `tests/compression.rs` | DEFLATE, zlib, gzip, and Brotli streams, whole and in pieces | `pngsuite`, `brotli`, the derived `gzip` streams |
 | `tests/images.rs` | PNG and JPEG decoding against reference pixels | `pngsuite` with `tests/data/pngsuite-rgba.gz`, `libjpeg-turbo`, `jpeg-decoder`, the derived `djpeg` references |
@@ -140,14 +140,14 @@ full reset leaves freed video memory uncleared until a reboot.
 | `tests/svg.rs` | resvg's test documents against its reference images, within the tolerances of design.md's [Tests](design.md#tests), and against the limits ([below](#real-fonts-against-the-limits)). HarfBuzz's SVG-in-OpenType fonts. Pictures drawn from a document's list of shapes | `resvg`, `harfbuzz`, `lucide` |
 | `tests/svg_fuzz.rs` | SVG parsing, drawing, and lists of shapes on mutated documents from fixed seeds | `resvg` |
 | `tests/bitmaps.rs` | CBDT and sbix strike records against fontTools, and strike choice, pixels, and placement | `harfbuzz`, the derived `bitmaps` |
-| `tests/shaping.rs`, `tests/shaper.rs` | Shaping against the output that the cases expect ([below](#the-shapers-cases)), and in `tests/shaper.rs` that a run cut before any cluster without `unsafe_to_break` gives the same glyphs, and that each case comes out the same with a new face and behind any other of its font | `harfbuzz`, `tests/data/shaping/` |
+| `tests/shaper.rs` | Shaping against the output that the cases expect ([below](#the-shapers-cases)), that a run cut before any cluster without `unsafe_to_break` gives the same glyphs, and that each case comes out the same with a new face and behind any other of its font | `harfbuzz`, `tests/data/shaping/` |
 | `tests/documents.rs` | That the sections and rules which the shaper's code and cases cite, and the links in `docs/`, are there | None |
 | `tests/hostile/` | Shaping with fonts built in code, and texts chosen, to make it slow: the glyphs and, where the instruction counter opens, that a character retires no more instructions as the text grows or the font asks for more | None |
 | `tests/layout.rs` | Paragraph layout ([below](#layout)) | `ucd`, `emoji`, `noto-emoji`, `harfbuzz`, `tests/fonts/` |
 | `tests/simd.rs` | Every SIMD kernel that the CPU runs against the scalar reference ([below](#simd-kernels)) | `harfbuzz`, `katex`, `color-fonts`, `noto-emoji`, `tests/fonts/` |
 | `tests/dispatch.rs` | That the paint pipeline's loops over pixels run AVX2 where the CPU has it, in release builds for a lower CPU level, by the instructions they retire | None |
 | `tests/budgets/` | Each row of design.md's [Budgets](design.md#budgets): its P99 of retired user-space instructions against its ceiling and its measured value in `tests/data/budgets.txt`, in release builds | `harfbuzz`, `katex`, `stix-two`, `lm-math`, `noto-emoji`, `color-fonts` |
-| `tools/ucd-gen/tests/regenerate.rs` | Regenerating the tables gives the committed files byte for byte | `ucd`, `icu`, `harfbuzz`, `ms-font-tools`, `languages` |
+| `tools/ucd-gen/tests/regenerate.rs` | Regenerating the tables gives the committed files byte for byte | `ucd`, `icu`, `ms-font-tools`, `languages` |
 | `ucd-gen` unit tests | The generator's parsers, trie, boundary rules, and syllables | None |
 
 ### Unit tests
@@ -371,10 +371,11 @@ Doc tests are not built this way.
 
 The repository commits the test fonts, the reference pixels of
 `tests/data/pngsuite-rgba.gz`, the tables generated from fetched data, the
-expected language tags of `tests/data/languages.txt`, and the measured budgets
-of `tests/data/budgets.txt`, never a fetched corpus.
-Third-party material that FæType contains is listed with its licence in
-`THIRD-PARTY.txt`.
+expected language tags of `tests/data/languages.txt`, the shaping cases of
+`tests/data/shaping/`, and the measured budgets of `tests/data/budgets.txt`,
+never a fetched corpus. Third-party material that FæType contains is listed with
+its licence in `THIRD-PARTY.txt`. HarfBuzz isn't, as it is a reference for the
+tests alone: its test fonts and their expected output are fetched.
 
 | Committed | Content | Licence |
 |---|---|---|
@@ -400,16 +401,16 @@ To add test data, add a pinned line to `tools/fetch-data.lock` and rerun
 
 | Input | Source | Licence | Used by |
 |---|---|---|---|
-| `ucd` | The Unicode Character Database 18.0.0 and its conformance files, `unicode.org/Public/18.0.0/ucd/` | Unicode License v3 | `tools/ucd-gen/`, `tests/unicode.rs`, `tests/layout.rs`, the unit tests of `src/shape/arabic.rs`, `src/shaper/read.rs`, and `src/shaper/letter.rs` |
+| `ucd` | The Unicode Character Database 18.0.0 and its conformance files, `unicode.org/Public/18.0.0/ucd/` | Unicode License v3 | `tools/ucd-gen/`, `tests/unicode.rs`, `tests/layout.rs`, the unit tests of `src/shaper/read.rs` and `src/shaper/letter.rs` |
 | `emoji` | UTS #51 18.0's `emoji-test.txt`, `unicode.org/Public/18.0.0/emoji/` | Unicode License v3 | `tests/layout.rs` |
 | `icu` | ICU 79.1's dictionary sources for Thai, Lao, Khmer, and Burmese, unicode-org/icu `icu4c/source/data/brkitr/dictionaries/` | ICU's `LICENSE` | `tools/ucd-gen/` |
-| `harfbuzz` | harfbuzz/harfbuzz at `ed51d202cfd0`: `test/api/fonts/`, `test/shape/data/`, `src/hb-ot-tag-table.hh`, and the glyph-name tables `src/hb-ot-post-macroman.hh` and `src/hb-ot-cff1-std-str.hh` | MIT (`COPYING`); each font under its own licence | `tests/outlines.rs`, `tests/baselines.rs`, `tests/color.rs`, `tests/font_fuzz.rs`, `tests/bitmaps.rs`, `tests/shaping.rs`, `tests/shaper.rs`, `tests/layout.rs`, `tests/fitting.rs`, `tools/ucd-gen/`, `tests/math.rs`, `tests/svg.rs`, `src/raster/gpu/tests.rs`, `src/face.rs`'s unit tests, `src/discovery/tests.rs`, `tests/simd.rs`, `tests/budgets/` |
+| `harfbuzz` | harfbuzz/harfbuzz at `ed51d202cfd0`: `test/api/fonts/`, `test/shape/data/`, and the glyph-name tables `src/hb-ot-post-macroman.hh` and `src/hb-ot-cff1-std-str.hh` | MIT (`COPYING`); each font under its own licence | `tests/outlines.rs`, `tests/baselines.rs`, `tests/color.rs`, `tests/font_fuzz.rs`, `tests/bitmaps.rs`, `tests/shaper.rs`, `tests/layout.rs`, `tests/fitting.rs`, `tests/math.rs`, `tests/svg.rs`, `src/raster/gpu/tests.rs`, `src/face.rs`'s unit tests, `src/discovery/tests.rs`, `tests/simd.rs`, `tests/budgets/` |
 | `katex` | KaTeX 0.16.22's fonts, each in TTF, WOFF, and WOFF2, KaTeX/KaTeX `fonts/` | OFL 1.1 | `tests/outlines.rs`, `tests/font_fuzz.rs`, `tests/fitting.rs`, `src/raster/gpu/tests.rs`, `tests/simd.rs`, `tests/budgets/`, `src/discovery/tests.rs` |
 | `color-fonts` | googlefonts/color-fonts at `e830e042b0e9`: `fonts/test_glyphs-glyf_colr_1*.ttf`, the noto, noto_flags, and twemoji COLRv1 builds in glyf, CFF, and CFF2, `glyph_descriptions.md`, `config/test_glyphs-glyf_colr_1.py` | Apache 2.0 (`LICENSE`) | `tests/color.rs`, `tests/font_fuzz.rs`, `tests/outlines.rs`, `tests/simd.rs`, `tests/budgets/` |
 | `noto-emoji` | googlefonts/noto-emoji at v2.051 (`8998f5dd6834`): `fonts/Noto-COLRv1.ttf`, `fonts/NotoColorEmoji.ttf`, `fonts/LICENSE` | OFL 1.1 | `tests/color.rs`, `tests/outlines.rs`, `tests/layout.rs`, `tests/simd.rs`, `tests/budgets/` |
 | `resvg` | linebender/resvg 0.50.0: `crates/resvg/tests/tests/`, `resources/` | MIT or Apache-2.0 | `tests/svg.rs`, `tests/svg_fuzz.rs` |
 | `lucide` | lucide-icons/lucide 1.94.0: `icons/*.svg` | ISC, and MIT for the parts from Feather (`LICENSE`) | `tests/svg.rs` |
-| `ms-font-tools` | microsoft/font-tools at `27a31fa6e5ba`: `USE/IndicShapingInvalidCluster.txt`; at `9dcd14bcc9d9`: `USE/IndicSyllabicCategory-Additional.txt`, `USE/IndicPositionalCategory-Additional.txt` | MIT | `src/shape/vowel.rs`'s unit test; `tools/ucd-gen/` |
+| `ms-font-tools` | microsoft/font-tools at `27a31fa6e5ba`: `USE/IndicShapingInvalidCluster.txt`; at `9dcd14bcc9d9`: `USE/IndicSyllabicCategory-Additional.txt`, `USE/IndicPositionalCategory-Additional.txt` | MIT | `tools/ucd-gen/` |
 | `languages` | What the language tags come from: CLDR 49, unicode-org/cldr at `96e54b273d2d`: `common/supplemental/supplementalMetadata.xml`; IANA's language subtag registry of 30/11/2026 and OpenType 1.9.1's language system tags of 05/12/2024, both as the Internet Archive keeps them | Unicode License v3; CC0 1.0; Microsoft Learn's terms of use | `tools/ucd-gen/` |
 | `fonttools` | fontTools 4.68.0, fonttools/fonttools `Lib/` | MIT | `tools/bitmap-reference.py`, `tools/math-reference.py` |
 | `stix-two` | STIX Two Math 2.13 b171, stipub/stixfonts at `744a22a4dd62`: `fonts/static_otf/STIXTwoMath-Regular.otf`, `OFL.txt` | OFL 1.1 | `tests/math.rs`, `tests/budgets/` |

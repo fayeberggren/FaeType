@@ -40,10 +40,6 @@ name = "font_fuzz"
 harness = false
 
 [[test]]
-name = "shaping"
-harness = false
-
-[[test]]
 name = "shaper"
 harness = false
 

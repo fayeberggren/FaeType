@@ -32,7 +32,6 @@ use super::outline::{
 };
 use super::overlap::Sweep;
 use super::raster::{self, FillRule, Line, Raster, SUPERSAMPLE, UNIT};
-use super::shape::accel::Layout;
 use super::shaper::{Kept, script_tags};
 use super::strips::{self, Tiling};
 use super::tables::base::{self, BaseTable, Baseline, Baselines};
@@ -105,8 +104,6 @@ pub struct Face {
     strain: [AtomicU64; 3],
     /// [`OK`], [`HOSTILE`], or [`DEAD`], only ever moving forward.
     state: AtomicU8,
-    /// What shaping prepares for the face, on its first run.
-    layout: OnceLock<Layout>,
     /// What the shaper keeps for the face, from its first run on.
     shaping: OnceLock<Kept>,
     /// Where a valid `MATH` table lies, found on the first math read.
@@ -315,7 +312,6 @@ impl Face {
             logged: AtomicBool::new(false),
             strain: Default::default(),
             state: AtomicU8::new(OK),
-            layout: OnceLock::new(),
             shaping: OnceLock::new(),
             math: OnceLock::new(),
             base: OnceLock::new(),
@@ -333,13 +329,6 @@ impl Face {
 
     pub fn units_per_em(&self) -> u16 {
         self.head.units_per_em
-    }
-
-    /// What shaping keeps for the face: its layout tables' lookups and
-    /// plans, prepared on the first call. O(lookups + coverage entries)
-    /// once.
-    pub fn layout(&self) -> &Layout {
-        self.layout.get_or_init(|| Layout::new(&self.font()))
     }
 
     /// What the shaper keeps for the face, with its tables checked on the first

@@ -142,7 +142,7 @@ pub(super) fn kern(job: &mut Job) {
 fn kern_along(job: &mut Job, line: &Line, subtable: &Subtable, firsts: &[u16]) {
     let begins = |glyph| subtable.begins(firsts, glyph);
     let find = |[left, right]: [u16; 2]| {
-        let value = subtable.kerning_by(firsts, left, right);
+        let value = subtable.kerning(firsts, left, right);
         (value != 0).then_some(value)
     };
     let mut from = 0;
@@ -181,7 +181,7 @@ fn kern_across(job: &mut Job, line: &Line, subtables: &[(Subtable, &Vec<u16>)]) 
         (from, still) = (steps[0] + 1, until);
         let (mut up, mut kerned) = (0, false);
         for (subtable, firsts) in subtables {
-            match subtable.kerning_by(firsts, left, right) {
+            match subtable.kerning(firsts, left, right) {
                 0 => continue,
                 TO_BASELINE => (height, up) = (0, 0),
                 value => (up, raised) = (value, true),

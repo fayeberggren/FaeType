@@ -23,7 +23,6 @@ pub mod kern;
 pub mod layout;
 pub mod math;
 pub mod metrics;
-pub mod morx;
 pub mod name;
 pub mod sbix;
 pub mod svg;

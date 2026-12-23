@@ -5,9 +5,6 @@
 
 use super::{Error, Result, i16_at, slice, u16_at, u32_at};
 
-/// The most subtables of a table that [`Kern::parse`] takes.
-const MAX_SUBTABLES: u32 = 1024;
-
 /// A `kern` table.
 #[derive(Clone, Copy, Debug)]
 pub struct Kern<'a> {
@@ -57,15 +54,6 @@ impl<'a> Kern<'a> {
             _ => return Err(Error::Unsupported("kern version")),
         };
         Ok(Kern { data, apple, count })
-    }
-
-    /// [`Kern::open`] for a table of at most `MAX_SUBTABLES`. O(1).
-    pub fn parse(data: &'a [u8]) -> Result<Kern<'a>> {
-        let table = Kern::open(data)?;
-        if table.count > MAX_SUBTABLES {
-            return Err(Error::Limit("kern subtables"));
-        }
-        Ok(table)
     }
 
     /// Whether each subtable's length holds its header and ends in the table,
@@ -128,12 +116,6 @@ impl<'a> Kern<'a> {
 }
 
 impl<'a> Subtable<'a> {
-    /// The kerning of the pair `left`, `right` in font units, 0 for none
-    /// or an unread format. O(log pairs).
-    pub fn kerning(&self, left: u16, right: u16) -> i32 {
-        self.kerning_by(&[], left, right)
-    }
-
     /// Whether a pair can begin with `left` by the subtable's
     /// [`Subtable::firsts`]. O(1).
     pub fn begins(&self, firsts: &[u16], left: u16) -> bool {
@@ -141,9 +123,10 @@ impl<'a> Subtable<'a> {
         firsts.is_empty() || left + 1 < firsts.len() && firsts[left] != firsts[left + 1]
     }
 
-    /// [`Subtable::kerning`] with the subtable's [`Subtable::firsts`].
-    /// O(log pairs of `left`).
-    pub fn kerning_by(&self, firsts: &[u16], left: u16, right: u16) -> i32 {
+    /// The kerning of the pair `left`, `right` in font units, 0 for none or an
+    /// unread format. `firsts` are the subtable's [`Subtable::firsts`], or empty.
+    /// O(log pairs of `left`), without `firsts` O(log pairs).
+    pub fn kerning(&self, firsts: &[u16], left: u16, right: u16) -> i32 {
         let value = match self.format {
             0 => self.by_pairs(firsts, left, right),
             2 => self.by_classes(left, right),
@@ -292,9 +275,9 @@ pub(crate) mod tests {
             assert!(subtable.is_sound());
             // A glyph that its class table doesn't list has no value.
             for (left, right) in [(0, 2), (1, 1), (1, 3), (2, 2)] {
-                assert_eq!(subtable.kerning(left, right), 0);
+                assert_eq!(subtable.kerning(&[], left, right), 0);
             }
-            subtable.kerning(1, 2)
+            subtable.kerning(&[], 1, 2)
         };
         assert_eq!([value(26, 0), value(26, 2), value(20, 8)], [50, 60, 60]);
         assert_eq!([value(27, 0), value(26, 1), value(28, 1)], [50, 50, 60]);
@@ -376,8 +359,8 @@ pub(crate) mod tests {
             }
             for left in 0..64 {
                 for right in 0..64 {
-                    let value = subtable.kerning(left, right);
-                    assert_eq!(subtable.kerning_by(&firsts, left, right), value);
+                    let value = subtable.kerning(&[], left, right);
+                    assert_eq!(subtable.kerning(&firsts, left, right), value);
                     if sorted {
                         let pair = list.iter().find(|pair| (pair.0, pair.1) == (left, right));
                         assert_eq!(value, pair.map_or(0, |pair| i32::from(pair.2)));
@@ -404,7 +387,7 @@ pub(crate) mod tests {
                         for subtable in kern.subtables().take(9) {
                             let firsts = subtable.firsts();
                             for (left, right) in [(0, 0), (1, 2), (4, 0), (0xffff, 0xffff)] {
-                                subtable.kerning_by(&firsts, left, right);
+                                subtable.kerning(&firsts, left, right);
                             }
                         }
                     }
@@ -436,33 +419,16 @@ pub(crate) mod tests {
         // The array at 28: rows [0, 7] and [0, -9].
         classes.i16(0).i16(7).i16(0).i16(-9);
         table.bytes(&classes.0);
-        let kern = Kern::parse(&table.0).unwrap();
+        let kern = Kern::open(&table.0).unwrap();
         let subtables: Vec<Subtable> = kern.subtables().collect();
         assert_eq!(subtables.len(), 2);
         assert!(subtables[0].horizontal && !subtables[0].cross_stream);
-        assert_eq!(subtables[0].kerning(3, 5), -40);
-        assert_eq!(subtables[0].kerning(3, 7), 25);
-        assert_eq!(subtables[0].kerning(3, 6), 0);
-        assert_eq!(subtables[1].kerning(10, 20), 7);
-        assert_eq!(subtables[1].kerning(11, 20), -9);
-        assert_eq!(subtables[1].kerning(12, 20), 0);
+        assert_eq!(subtables[0].kerning(&[], 3, 5), -40);
+        assert_eq!(subtables[0].kerning(&[], 3, 7), 25);
+        assert_eq!(subtables[0].kerning(&[], 3, 6), 0);
+        assert_eq!(subtables[1].kerning(&[], 10, 20), 7);
+        assert_eq!(subtables[1].kerning(&[], 11, 20), -9);
+        assert_eq!(subtables[1].kerning(&[], 12, 20), 0);
         assert!(!kern.has_cross_stream());
-    }
-
-    #[test]
-    fn a_table_of_more_subtables_than_harfbuzz_reads_is_refused() {
-        let microsoft = |count: u16| {
-            let mut table = Bytes::default();
-            table.u16(0).u16(count);
-            Kern::parse(&table.0).err()
-        };
-        let apple = |count: u32| {
-            let mut table = Bytes::default();
-            table.u32(0x0001_0000).u32(count);
-            Kern::parse(&table.0).err()
-        };
-        let limit = Some(Error::Limit("kern subtables"));
-        assert_eq!((microsoft(1024), apple(1024)), (None, None));
-        assert_eq!((microsoft(1025), apple(1025)), (limit, limit));
     }
 }

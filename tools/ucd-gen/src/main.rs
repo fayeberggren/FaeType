@@ -2,11 +2,8 @@
 //! the Unicode Character Database and ICU's dictionary sources, the
 //! shaper's syllables and vowel signs in `src/shaper/tables/` from the same
 //! database and Microsoft's font-tools, its language tags there from the
-//! registries of OpenType and IANA and from CLDR, the language tag table in
-//! `src/shape/tables/` from HarfBuzz's `hb-ot-tag-table.hh`, and the Universal
-//! Shaping Engine's category overrides there from Microsoft's font-tools; the
-//! UCD, ICU's sources, HarfBuzz's, Microsoft's, and the registries
-//! `tools/fetch-data.sh ucd icu harfbuzz ms-font-tools languages` fetches into
+//! registries of OpenType and IANA and from CLDR;
+//! `tools/fetch-data.sh ucd icu ms-font-tools languages` fetches them into
 //! `target/data/` (`docs/testing.md`, Test data).
 //!
 //! Usage: `cargo run -p ucd-gen [--check]`. With `--check` it writes
@@ -21,10 +18,8 @@ mod normalize;
 mod props;
 mod segment;
 mod syllables;
-mod tags;
 mod trie;
 mod ucd;
-mod universal;
 mod vowel_signs;
 
 use std::fs;
@@ -78,15 +73,6 @@ fn generate(root: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
         root.join("src/shaper/tables/vowel_signs.rs"),
         vowel_signs::generate(&vowel_signs)?.into_bytes(),
     ));
-    let harfbuzz = |name: &str| read(root.join("target/data/harfbuzz/src").join(name));
-    files.push((
-        root.join("src/shape/tables/language.rs"),
-        tags::generate(&harfbuzz("hb-ot-tag-table.hh")?)?.into_bytes(),
-    ));
-    files.push((
-        root.join("src/shape/tables/universal.rs"),
-        universal::generate(&ucd, &additional)?.into_bytes(),
-    ));
     files.push((
         root.join("src/shaper/tables/languages.rs"),
         languages::generate(&root.join("target/data/languages"))?.into_bytes(),
@@ -124,7 +110,7 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("ucd-gen: {error}");
             eprintln!(
-                "ucd-gen: tools/fetch-data.sh ucd icu harfbuzz ms-font-tools languages fetches the pinned data"
+                "ucd-gen: tools/fetch-data.sh ucd icu ms-font-tools languages fetches the pinned data"
             );
             return ExitCode::FAILURE;
         }
