@@ -20,6 +20,7 @@
 //! ([`crate::face::Meter::Decode`]), which is no part of the picture's pixel
 //! operations.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use super::element;
@@ -70,7 +71,10 @@ pub(super) fn base64(text: &[u8]) -> Option<Vec<u8>> {
 /// The bytes of URI `text` with its percent-encoded octets decoded
 /// (RFC 3986, 2.1); a `%` two hexadecimal digits do not follow stands for
 /// itself. O(n).
-fn percent_decoded(text: &str) -> Vec<u8> {
+fn percent_decoded(text: &str) -> Cow<'_, [u8]> {
+    if !text.contains('%') {
+        return Cow::Borrowed(text.as_bytes());
+    }
     let digit = |b: &u8| char::from(*b).to_digit(16).map(|d| d as u8);
     let mut out = Vec::with_capacity(text.len());
     let mut rest = text.as_bytes();
@@ -88,7 +92,7 @@ fn percent_decoded(text: &str) -> Vec<u8> {
             None => out.push(*byte),
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// The format and data of a supported `data:` URI, whose data is
