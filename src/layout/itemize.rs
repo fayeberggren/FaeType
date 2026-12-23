@@ -273,7 +273,7 @@ impl<'a> Itemizer<'a> {
     /// the first item of its style, script, and face, which costs
     /// [`ScriptMetrics::new`].
     pub fn metrics(&mut self, item: &Item, styled: &Styled) -> ScriptMetrics {
-        let new = || ScriptMetrics::new(item.face.as_ref(), item.script, &styled.style);
+        let new = || ScriptMetrics::new(item.face.as_ref(), item.script, styled);
         let key = (std::ptr::from_ref(styled), item.script, item.face.clone());
         *self.metrics.entry(key).or_insert_with(new)
     }

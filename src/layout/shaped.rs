@@ -86,8 +86,8 @@ pub(super) struct Setting {
     pub shift: f32,
     /// The ascent, descent, and line gap of its face in pixels, the ascent
     /// and descent moved by the shift, none of them negative; or those that a
-    /// set line height gives ([`Frame::strut`]). Its lines take the largest of
-    /// their items'.
+    /// set line height gives ([`Frame::strut`]), for a fallback face raised to
+    /// hold it ([`raised`]). Its lines take the largest of their items'.
     pub metrics: [f32; 3],
     /// Half its style's letter spacing in pixels ([`spacing::half`]).
     pub spacing: f32,
@@ -104,6 +104,8 @@ pub(super) struct ScriptMetrics {
     pub baselines: Baselines,
     /// Half its style's letter spacing in pixels ([`spacing::half`]).
     pub spacing: f32,
+    /// Whether the face is another than its style's first.
+    pub fallback: bool,
 }
 
 /// What the dominant run of a paragraph ([`dominant`]) gives its lines.
@@ -111,23 +113,35 @@ pub(super) struct ScriptMetrics {
 pub(super) struct Frame {
     /// The paragraph's baseline table.
     pub baselines: Baselines,
-    /// The ascent, descent, and line gap that all its text has where the
-    /// height of its lines is set.
+    /// The ascent, descent, and line gap that text in the first faces of its
+    /// styles has where the height of its lines is set.
     pub strut: Option<[f32; 3]>,
+}
+
+/// The ascent, descent, and line gap `strut` with room for a face of the ascent
+/// and descent `own`, so that lines of that face alone do not overlap: higher by
+/// what `own` exceeds it in sum, on the side or sides where `own` reaches past
+/// it. O(1).
+fn raised(strut: [f32; 3], own: [f32; 2]) -> [f32; 3] {
+    let [above, below, line_gap] = strut;
+    let (up, down) = (own[0] - above, own[1] - below);
+    let excess = (up + down).max(0.0);
+    let (up, down) = (up.clamp(0.0, excess), down.clamp(0.0, excess));
+    [above + up, below + down, line_gap]
 }
 
 impl ScriptMetrics {
     /// What the first face of `styled` gives text of it in Common script.
     /// O(as for [`ScriptMetrics::new`]).
     pub fn first(styled: &Styled) -> ScriptMetrics {
-        ScriptMetrics::new(styled.faces.first.as_ref(), Script::Common, &styled.style)
+        ScriptMetrics::new(styled.faces.first.as_ref(), Script::Common, styled)
     }
 
-    /// What `face` gives text of `script` in `style`. O(as for
+    /// What `face` gives text of `script` in the style `styled`. O(as for
     /// [`FaceInstance::baselines`]).
-    pub fn new(face: Option<&FaceInstance>, script: Script, style: &Style) -> ScriptMetrics {
+    pub fn new(face: Option<&FaceInstance>, script: Script, styled: &Styled) -> ScriptMetrics {
         face.map_or_else(ScriptMetrics::default, |face| {
-            let size = pixels(style);
+            let size = pixels(&styled.style);
             let scale = size / f32::from(face.face().units_per_em().max(1));
             let m = face.metrics();
             // CSS Inline 3 (3.2.2) floors it at zero.
@@ -136,7 +150,8 @@ impl ScriptMetrics {
                 scale,
                 metrics: [m.ascender * scale, -m.descender * scale, line_gap * scale],
                 baselines: face.baselines(script, size),
-                spacing: spacing::half(style),
+                spacing: spacing::half(&styled.style),
+                fallback: styled.faces.first.as_ref() != Some(face),
             }
         })
     }
@@ -156,7 +171,11 @@ impl ScriptMetrics {
         Setting {
             scale: self.scale,
             shift,
-            metrics: frame.strut.unwrap_or([ascent, descent, line_gap]),
+            metrics: match frame.strut {
+                None => [ascent, descent, line_gap],
+                Some(strut) if self.fallback => raised(strut, [ascent, descent]),
+                Some(strut) => strut,
+            },
             spacing: self.spacing,
         }
     }
@@ -982,7 +1001,8 @@ mod tests {
         let face = FaceInstance::new(mono, &[]);
         let text = "x ab\ncd";
         let style = Style::new(Faces::Chain(vec![face.clone()]), 20.0);
-        let metrics = ScriptMetrics::new(Some(&face), Script::Latin, &style);
+        let styled = Styled::new(&style, None);
+        let metrics = ScriptMetrics::new(Some(&face), Script::Latin, &styled);
         let item = |range, level| Item {
             range,
             face: Some(face.clone()),
@@ -1000,7 +1020,7 @@ mod tests {
             text: text.into(),
             spans: vec![Span {
                 end: text.len(),
-                styled: Styled::new(&style, None),
+                styled,
             }],
             level: 0,
             flags: flags(text, false),

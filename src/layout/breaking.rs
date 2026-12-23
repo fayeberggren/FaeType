@@ -541,7 +541,7 @@ impl<'a> Breaker<'a> {
             presentation: Presentation::Text,
             span,
             level: self.source.level,
-            setting: ScriptMetrics::new(ellipsis, Script::Common, &styled.style).on(frame),
+            setting: ScriptMetrics::new(ellipsis, Script::Common, styled).on(frame),
             shaped: Shaped::default(),
         };
         let direction = item.direction();

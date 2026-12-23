@@ -1234,9 +1234,15 @@ tests and edits go by.
 
 - The text is that of one style, the dominant run's, in the style's first face.
   Every line of a paragraph is then as high as is set, and its baseline as far
-  below its top, whichever sizes, scripts, and fallback faces it mixes. So a
-  label needs no more than its size and its line height, and a paragraph with
-  code or a formula in it keeps its rhythm.
+  below its top, whichever sizes and first faces it mixes. So a label needs no
+  more than its size and its line height, and a paragraph with code or a formula
+  in it keeps its rhythm.
+- A fallback face, one that is not its style's first, raises its line by as much
+  as its ascent and descent together exceed the set height, on the side or sides
+  where they reach past the line. CSS lets such lines overlap, but whoever set
+  the height chose it for the first face and may not know which others the text
+  needs: so lines of Myanmar or Tibetan stay apart. Together within the height,
+  they raise nothing, so a tall accent may stand a little above its line.
 - In CSS a span inherits the block's height and lays it about its own text, so a
   span of another size or face makes its line higher than the set height. A
   `line-height` of 0 on the spans gives the lines here, but for a span whose
@@ -3617,7 +3623,8 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   - boxes between letters: their breaks, order, places, and the height of their
     lines;
   - indents of random texts, which must lie as they do after a box of that width;
-  - line heights, larger and smaller than the text, over mixed sizes and faces;
+  - line heights, larger and smaller than the text, over mixed sizes and faces,
+    and with fallback faces that fit them and that do not;
   - fallback across mixed scripts;
   - Latin, Han, and Devanagari runs that share a line by their baselines, in
     fonts with and without `BASE`, at one size and two;

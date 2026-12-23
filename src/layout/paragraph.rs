@@ -159,7 +159,7 @@ impl Paragraph {
             strut: None,
         };
         // Of the style alone, not of the face that a fallback chose, so that
-        // paragraphs of one style have their lines alike in every script.
+        // paragraphs of one style have one strut in every script.
         frame.strut = line_height.map(|height| {
             let text = dominant.map_or_else(ScriptMetrics::default, |item| {
                 ScriptMetrics::first(&source.spans[item.span].styled)

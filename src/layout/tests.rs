@@ -3014,15 +3014,19 @@ fn every_box_and_indent_give_finite_positions() {
     }
 }
 
+/// An `OS/2` table whose own `ascender`, `descender`, and `line_gap` count.
+fn os2(ascender: i16, descender: i16, line_gap: i16) -> Vec<u8> {
+    let mut table = vec![0; 96];
+    (table[1], table[63]) = (4, 0x80);
+    for (at, value) in [(68, ascender), (70, descender), (72, line_gap)] {
+        table[at..at + 2].copy_from_slice(&value.to_be_bytes());
+    }
+    table
+}
+
 #[test]
 fn a_negative_line_gap_counts_as_none() {
-    // An `OS/2` table whose own ascender, descender, and line gap count.
-    let mut os2 = [0; 96];
-    (os2[1], os2[63]) = (4, 0x80);
-    for (at, value) in [(68, 800i16), (70, -200), (72, -90)] {
-        os2[at..at + 2].copy_from_slice(&value.to_be_bytes());
-    }
-    let face = crate::color::tests::face_of(&[Vec::new()], &[(b"OS/2", os2.to_vec())]);
+    let face = crate::color::tests::face_of(&[Vec::new()], &[(b"OS/2", os2(800, -200, -90))]);
     assert_eq!(face.metrics().line_gap, -90.0);
     // A line of text, one with a box that fits it, and the empty last one.
     let mut held = style(&[&face], 100.0);
@@ -3131,6 +3135,84 @@ fn lines_of_a_set_height_lie_alike_whatever_they_mix() {
             assert!(line.clusters().eq(own.clusters()));
         }
         assert_eq!(set.line_count(), own.line_count());
+    }
+}
+
+/// A face that has only `chars`, ascending, and reaches `ascent` up and
+/// `descent` down at 1.000 px.
+fn reaching(chars: &str, ascent: i16, descent: i16) -> FaceInstance {
+    let groups: Vec<_> = chars.chars().map(|c| (c, c, 1)).collect();
+    let cmap = cmap(&groups);
+    crate::color::tests::face(&[(b"cmap", cmap), (b"OS/2", os2(ascent, -descent, 0))])
+}
+
+#[test]
+fn a_fallback_face_raises_its_line_by_what_the_height_lacks() {
+    // At 100 px the first face reaches 80 px up and 20 down, so lines 120 px
+    // high reach 90 up and 30 down.
+    let first_face = reaching(" a", 800, 200);
+    let line = |text: &str, faces: &[&FaceInstance]| {
+        let layout = leaded(text, faces, &[(text.len(), 100.0)], Some(120.0), 1e4);
+        let line = first(&layout);
+        assert_eq!((line.line_gap, layout.height()), (0.0, line.height()));
+        [line.ascent, line.descent]
+    };
+    for (ascent, descent, raised) in [
+        // It fits: in the line, in sum alone, and exactly.
+        (850, 250, [90.0, 30.0]),
+        (1000, 150, [90.0, 30.0]),
+        (600, 600, [90.0, 30.0]),
+        // It lacks 5 px above, 10 px below, and 10 and 20 px on both sides.
+        (1000, 250, [95.0, 30.0]),
+        (800, 500, [90.0, 40.0]),
+        (1000, 500, [100.0, 50.0]),
+    ] {
+        let face = reaching("b", ascent, descent);
+        for text in ["ab a", "ba"] {
+            assert_eq!(
+                line(text, &[&first_face, &face]),
+                raised,
+                "{ascent} {descent}"
+            );
+        }
+        // Not where it draws nothing, nor as the first face.
+        assert_eq!(line("a", &[&first_face, &face]), [90.0, 30.0]);
+        let [above, below] = line("b", &[&face]);
+        assert_eq!(above + below, 120.0);
+    }
+}
+
+#[test]
+fn edits_and_breaks_move_a_fallback_face_between_lines() {
+    let first_face = reaching(" a", 800, 200);
+    let tall = reaching("b", 1000, 500);
+    let ellipsis = reaching("\u{2026}", 800, 500);
+    let faces = [&first_face, &tall, &ellipsis];
+    let laid = |text: &str, width| leaded(text, &faces, &[(text.len(), 100.0)], Some(120.0), width);
+    let heights = |layout: &ParagraphLayout| -> Vec<f32> {
+        layout.lines().map(|line| line.height()).collect()
+    };
+    let cache = &mut ShapeCache::new();
+    // A letter is 50 px wide.
+    let mut layout = laid("a b a", 60.0);
+    assert_eq!(heights(&layout), [120.0, 150.0, 120.0]);
+    layout.rebreak(cache, 160.0, None, Align::Start);
+    assert_eq!(heights(&layout), [150.0, 120.0]);
+    // The ellipsis hides the tall face, and lacks 10 px in its own.
+    layout.rebreak(cache, 110.0, NonZeroUsize::new(1), Align::Start);
+    assert!(layout.truncated());
+    assert_eq!(heights(&layout), [130.0]);
+    layout.rebreak(cache, 60.0, None, Align::Start);
+    assert_eq!(heights(&layout), [120.0, 150.0, 120.0]);
+    let span = StyleSpan {
+        range: 0..1,
+        style: style(&faces, 100.0),
+    };
+    for (new, text, height) in [("a", "a a a", 120.0), ("b", "a b a", 150.0)] {
+        layout.edit(cache, 2..3, new, std::slice::from_ref(&span));
+        assert_eq!(heights(&layout), [120.0, height, 120.0]);
+        assert_eq!(heights(&layout), heights(&laid(text, 60.0)));
+        assert_eq!(layout.height(), 240.0 + height);
     }
 }
 

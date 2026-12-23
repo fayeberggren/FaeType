@@ -175,9 +175,11 @@ pub struct ParagraphStyle {
     /// what its text needs. What it leaves beside the ascent and descent of the
     /// text goes half above and half below. The text is the first of its
     /// paragraph, in the first face of its style, so the baselines stay equally
-    /// far apart whichever sizes and faces the lines mix. Only a box
-    /// ([`InlineBox`]) that does not fit raises its line. Carets are as high as
-    /// their lines.
+    /// far apart whichever sizes the lines mix. Only a box ([`InlineBox`]) that
+    /// does not fit raises its line, and a fallback face whose ascent and descent
+    /// together exceed the height, so that its lines do not overlap. Where they
+    /// do not, a tall accent may stand a little above its line. Carets are as
+    /// high as their lines.
     ///
     /// Under a height smaller than the text, lines overlap, and the text reaches
     /// past the heights that [`ParagraphLayout::edit`] and
