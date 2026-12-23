@@ -192,10 +192,10 @@ fn base_glyph(face: &FaceInstance, base: char, selector: Option<char>) -> Option
 /// resolver gives, that covers it whole in either form; else, for a
 /// family list, the face discovery's last fallback step gives it; else
 /// the first in that order that covers its base; else the style's first
-/// face, if it has one. O(faces × (cluster + log faces)), plus
-/// [`crate::color::has_color_glyph`] once per chain for each face with colour
-/// glyphs and each base glyph of an emoji character in text presentation, and
-/// the resolver's work.
+/// face, if it has one. O(cluster) calls of [`covers`] for each face tried,
+/// plus [`crate::color::has_color_glyph`] once per chain for each face with
+/// colour glyphs and each base glyph of an emoji character in text
+/// presentation, and the resolver's work.
 fn face_of(
     cluster: &str,
     resolver: &mut Resolver,
@@ -209,55 +209,33 @@ fn face_of(
     let selector = chars
         .next()
         .filter(|&c| matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'));
-    // The style's first face keeps its glyphs in the text order.
     let (style, first) = (&styled.style, styled.faces.first.as_ref());
     let (chain, colour_glyphs) = resolver.chain(style, script, presentation);
-    let faces = &chain.faces;
-    // Both orders keep chain order within each group.
-    let ranked: Vec<&FaceInstance> = match order {
-        Order::Emoji => {
-            let coloured = |want: bool| {
-                faces
-                    .iter()
-                    .zip(&chain.colour)
-                    .filter(move |&(_, &colour)| colour == want)
-                    .map(|(face, _)| face)
-            };
-            coloured(true)
-                .chain(&chain.emoji)
-                .chain(coloured(false))
-                .collect()
-        }
-        Order::Text => {
-            let mut ranked: Vec<(bool, &FaceInstance)> = faces
-                .iter()
-                .enumerate()
-                .map(|(index, face)| {
-                    let glyph = base_glyph(face, base, selector);
-                    let drawn = chain.colour[index]
-                        && Some(face) != first
-                        && glyph.is_some_and(|glyph| colour_glyphs.has(index, face, glyph));
-                    (drawn, face)
-                })
-                .collect();
-            ranked.sort_by_key(|&(drawn, _)| drawn);
-            ranked.into_iter().map(|(_, face)| face).collect()
-        }
-        Order::Chain => faces.iter().collect(),
+    // Whether the cluster tries a face of the chain before the others.
+    let early = |index: usize, face: &FaceInstance| match order {
+        Order::Chain => true,
+        Order::Emoji => chain.colour[index],
+        // The style's first face keeps its glyphs.
+        Order::Text if !chain.colour[index] || Some(face) == first => true,
+        Order::Text => base_glyph(face, base, selector)
+            .is_none_or(|glyph| !colour_glyphs.has(index, face, glyph)),
     };
+    let of_chain = |wanted: bool| {
+        let faces = chain.faces.iter().enumerate();
+        let group = faces.filter(move |&(index, face)| early(index, face) == wanted);
+        group.map(|(_, face)| face)
+    };
+    let ranked = || of_chain(true).chain(&chain.emoji).chain(of_chain(false));
     let composed = normalize::normalize(cluster, Form::Nfc);
     let decomposed = LazyCell::new(|| normalize::normalize(cluster, Form::Nfd));
-    let whole = ranked.iter().find(|face| {
+    let whole = ranked().find(|face| {
         let covered = |text: &str| text.chars().all(|c| covers(face, c));
         covered(&composed) || covered(&decomposed)
     });
-    if let Some(&face) = whole {
+    if let Some(face) = whole {
         return (Some(face.clone()), presentation);
     }
-    let covering_base = ranked
-        .iter()
-        .find(|face| covers(face, base))
-        .map(|&face| face.clone());
+    let covering_base = ranked().find(|face| covers(face, base)).cloned();
     let face = resolver
         .beyond(style, cluster, script)
         .or(covering_base)
