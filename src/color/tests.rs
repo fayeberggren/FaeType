@@ -1213,6 +1213,23 @@ fn a_faces_svg_documents_keep_at_most_128_mib() {
     assert!(matches!(draw(&other, 9), Ok(Rendered::Picture(_))));
 }
 
+/// A font's document may be as long as a gzip-compressed one inflates to,
+/// though a document of its own may be longer.
+#[test]
+fn an_svg_glyphs_document_has_its_own_input_limit() {
+    let most = crate::compress::Limits::SVG.output as usize;
+    assert!(most < crate::svg::Limits::DEFAULT.input);
+    let mut document = br#"<svg xmlns="http://www.w3.org/2000/svg">
+        <rect id="glyph1" x="0" y="-1000" width="1000" height="1000"/></svg>"#
+        .to_vec();
+    for (length, draws) in [(most, true), (most + 1, false)] {
+        document.resize(length, b' ');
+        let instance = face(&[(b"SVG ", svg_table(&[(1, 1, &document)]))]);
+        let drawn = matches!(draw(&instance, 1), Ok(Rendered::Picture(_)));
+        assert_eq!(drawn, draws, "{length}");
+    }
+}
+
 #[test]
 fn a_face_reads_at_most_128_mib_of_svg_documents() {
     // Nine documents of 15 MiB of blanks each, of which only the last ends
