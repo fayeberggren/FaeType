@@ -1235,9 +1235,15 @@ fn justification_passes_over_hidden_characters() {
     let han = "\u{4e00}\u{4e8c}\u{4e09}\u{56db}\u{4e94}\u{516d}\u{4e03}\u{516b}\u{4e5d}";
     let spaced = "\u{4e00}\u{4e8c}\u{4e09}\u{56db} \u{4e94}\u{516d}\u{4e03}\u{516b}\u{4e5d}";
     let hidden = ["\u{200e}", "\u{200b}", "\u{2067}", "\u{200e}\u{200b}"];
-    // Beside Latin letters and spaces, all but the first move the breaks.
-    let mark = &hidden[..1];
-    for (text, hidden) in [(han, &hidden[..]), (spaced, mark), ("a b c d e f", mark)] {
+    // The isolate turns a space around, and beside Latin letters U+200B gives
+    // breaks of its own.
+    let (mark, unturned) = (&hidden[..1], [hidden[0], hidden[1], hidden[3]]);
+    for (text, hidden) in [
+        (han, &hidden[..]),
+        (spaced, &unturned),
+        ("a b c d e f", mark),
+        ("a b  c d  e f", mark),
+    ] {
         let plain = places(text, 0);
         assert!(plain[2].0 > 2.1 * ADVANCE, "{plain:?}");
         let check = |at: usize, hidden: &str| {
@@ -1253,6 +1259,52 @@ fn justification_passes_over_hidden_characters() {
             check(text.len(), hidden);
         }
     }
+}
+
+#[test]
+fn white_space_hangs_before_hidden_characters() {
+    let ltr = Some(Direction::LeftToRight);
+    let end = |text: &str, chars| {
+        let layout = aligned(text, chars, ltr, Align::End);
+        let line = first(&layout);
+        let content = line.content_width() / ADVANCE;
+        (line.range.end, content, lefts(&layout).remove(0))
+    };
+    // U+200B stays with the space before it (UAX #14, LB7).
+    let line = vec![0.5, 1.5, 2.5, 3.5, 4.5, 4.5 + 1.0];
+    for hidden in ["\u{200b}", "\u{200b}\u{200b}"] {
+        let text = ["a bb ", hidden, "cc"].concat();
+        let (range, content, mut found) = end(&text, 4.5);
+        found.dedup();
+        assert_eq!((range, content), (text.len() - 2, 4.0), "{text:?}");
+        assert_eq!(found, line, "{text:?}");
+    }
+    // At the text's end none starts a line of its own, and among white space
+    // none starts one with the rest of it.
+    for mark in ["\u{200e}", "\u{200f}", "\u{200b}", "\u{2060}"] {
+        for (text, rest) in [("a bb ", ""), ("a bb ", " "), ("a bb ", "  cc")] {
+            let text = [text, mark, rest].concat();
+            let (range, content, _) = end(&text, 4.5);
+            let shown = text.trim_end_matches('c').len();
+            assert_eq!((range, content), (shown, 4.0), "{text:?}");
+        }
+    }
+    // The space between a Hebrew word and its mark hangs at the line's end.
+    let text = "ab \u{5d0}\u{5d1} \u{200f}";
+    let layout = aligned(text, 5.5, ltr, Align::End);
+    let clusters = first(&layout).clusters();
+    let places: Vec<(usize, f32)> = clusters
+        .map(|cluster| (cluster.range.start, cluster.left / ADVANCE))
+        .collect();
+    let shown = [(0, 0.5), (1, 1.5), (2, 2.5), (5, 3.5), (3, 4.5), (7, 5.5)];
+    assert_eq!(places, [&shown[..], &[(8, 6.5)]].concat());
+    // An ellipsis follows the letters.
+    let layout = limited("a bb \u{200b}cc", 5.5, ltr, Align::Start, Some(1));
+    assert!(layout.truncated());
+    assert_eq!(lefts(&layout), [[0.0, 1.0, 2.0, 3.0, 4.0]]);
+    // A justified line fills its width with letters.
+    let layout = aligned("a b c \u{200b}dd", 6.0, ltr, Align::Justify);
+    assert_eq!(lefts(&layout)[0][..6], [0.0, 1.0, 2.5, 3.5, 5.0, 6.0]);
 }
 
 /// A text laid out in Comic Mono: its width in advances, base direction,

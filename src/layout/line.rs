@@ -631,7 +631,9 @@ impl<'a> Context<'a> {
     /// Where the clusters start that take the paragraph's level in a line of
     /// `pieces` that ends at byte offset `end`: all of them where it has no
     /// other, else those that end the line and hold only characters L1 resets
-    /// there, or are an ellipsis. O(1), or their bytes where it has others.
+    /// there, or are an ellipsis. It passes over what else hangs among them, as
+    /// a direction mark, so all white space that hangs lies at the line's end.
+    /// O(1), or their bytes where it has others.
     fn reset(&self, pieces: &[Piece], end: usize) -> usize {
         let Paragraph { source, levels, .. } = self.paragraph;
         if *levels == [(source.text.len(), source.level)] {
@@ -643,7 +645,8 @@ impl<'a> Context<'a> {
             let resets = |c| bidi::resets_at_line_end(props::get(c).bidi_class);
             cluster.kind == Kind::Ellipsis || source.text[cluster.range()].chars().all(resets)
         };
-        let first = from_end.take_while(resets).last();
+        let ending = from_end.take_while(|cluster| cluster.kind.hangs() || resets(cluster));
+        let first = ending.filter(resets).last();
         first.map_or(end, |cluster| cluster.range().start)
     }
 

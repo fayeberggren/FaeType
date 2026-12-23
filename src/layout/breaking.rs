@@ -158,8 +158,8 @@ enum At {
     Opportunity,
     /// After any cluster.
     Anywhere,
-    /// After any cluster but white space and separators, for an ellipsis of
-    /// the given advance to follow it.
+    /// After any cluster but white space, separators, and hidden ones, for an
+    /// ellipsis of the given advance to follow it.
     Ellipsis(f64),
 }
 
@@ -315,15 +315,14 @@ impl<'a> Breaker<'a> {
 
     /// The line from cluster `first`, one of the paragraph's c, with its
     /// pieces, in logical order, put in `out`, whatever it held; and the
-    /// cluster that starts the next line. It ends at the last opportunity
-    /// that fits, else after the last cluster that does, else after the
-    /// first with what does not show and then hangs after it. O(log c + p) for
-    /// its p pieces, plus O(e) for the e ends [`Breaker::ends`] sums where the
-    /// line holds a tab or starts after a negative advance, and
-    /// [`Breaker::fit`]'s shaping and measuring of each end tried that cuts
-    /// an item unsafely, or whose line's start does. Over a paragraph's
-    /// lines that is O(c) clusters measured, and their characters shaped,
-    /// for any text and font.
+    /// cluster that starts the next line. It ends at the last opportunity that
+    /// fits, else after the last cluster that does, else after the first with
+    /// what hangs after it. O(log c + p) for its p pieces, plus O(e) for the e
+    /// ends [`Breaker::ends`] sums where the line holds a tab or starts after a
+    /// negative advance, and [`Breaker::fit`]'s shaping and measuring of each
+    /// end tried that cuts an item unsafely, or whose line's start does. Over a
+    /// paragraph's lines that is O(c) clusters measured, and their characters
+    /// shaped, for any text and font.
     pub fn line(&mut self, first: usize, out: &mut Vec<Piece>) -> (usize, Broken) {
         self.kept = (self.cut.items.len(), self.cut.count());
         self.start = if first == 0 { self.indent } else { 0.0 };
@@ -334,10 +333,7 @@ impl<'a> Breaker<'a> {
             .or_else(|| self.last_fitting(&ends, At::Anywhere, out))
             .unwrap_or_else(|| {
                 let rest = self.own.clusters[first + 1..self.reach.stop(first)].iter();
-                let hidden = rest.clone().take_while(|c| c.kind == Kind::Hidden);
-                let hidden = hidden.count();
-                let hanging = rest.skip(hidden).take_while(|c| c.kind.hangs());
-                let next = first + 1 + hidden + hanging.count();
+                let next = first + 1 + rest.take_while(|c| c.kind.hangs()).count();
                 self.pieces(first, next, out);
                 (next, self.measure(out).max(self.room))
             });
@@ -515,8 +511,8 @@ impl<'a> Breaker<'a> {
     /// `first`, in place of the one [`Breaker::line`] gave: the clusters from
     /// there that fit the width with an ellipsis after them, U+2026 in the
     /// face the style of the first has for it, up to the paragraph's first
-    /// separator, without the white space they end with, that of its
-    /// characters ([`is_space`]), hanging or not; none when even the first
+    /// separator, without the white space ([`is_space`]) they end with, hanging
+    /// or not, and what is hidden there; none when even the first
     /// does not fit. Then the ellipsis, at the paragraph's level and in its
     /// `frame`, which stands for the text after them, so the
     /// line runs to the text's end, byte offset `end`. Its pieces are put in
@@ -571,12 +567,12 @@ impl<'a> Breaker<'a> {
         }
     }
 
-    /// Whether cluster `k` is a separator or holds only white space
+    /// Whether cluster `k` is a separator, is hidden, or holds only white space
     /// ([`is_space`]). O(cluster).
     fn white_space(&self, k: usize) -> bool {
         let cluster = self.cluster(k);
         let mut chars = self.source.text[cluster.range()].chars();
-        cluster.kind == Kind::Break || chars.all(|c| is_space(c, props::get(c)))
+        cluster.kind.hangs() || chars.all(|c| is_space(c, props::get(c)))
     }
 
     /// Puts in `out`, whatever it held, the pieces of the items over

@@ -1171,7 +1171,9 @@ segment's clusters are reversed when its level is odd.
 A cluster takes its first character's level after L1, which the paragraph
 computes once. At a line's end, L1 gives the paragraph's level only to the
 clusters that end the line and whose characters it resets all: white space,
-isolate formatters, the characters that X9 removes, and separators.
+isolate formatters, the characters that X9 removes, and separators. FæType
+departs from L1 in one respect: it looks past what else hangs there, such as a
+direction mark, so that the white space before that ends the line too.
 
 **Letter spacing** is dropped before the first cluster and after the last of a
 line's content, as the line shows them after reordering. Breaking drops it at
@@ -1194,6 +1196,11 @@ sure to end the line after reordering too:
 - U+202F, the narrow no-break space, of bidi class CS (common separator), in an
   item at the paragraph's level. Above that level it stays content, even where
   L2 leaves it at the line's end.
+
+Characters that shaping hides, such as U+200B and direction marks, count as absent
+here too, as CSS Text 3 (4.1.1) processes white space as if marks were not there.
+So white space before them hangs with them, a mark at a text's end starts no line
+of its own, and an ellipsis replaces them with the white space.
 
 **Baselines.** Runs of different scripts, faces, and sizes share a line by
 their baselines, in OpenType `BASE`'s model: one run of one script at one size
@@ -3623,6 +3630,8 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   - boxes between letters: their breaks, order, places, and the height of their
     lines;
   - indents of random texts, which must lie as they do after a box of that width;
+  - white space before hidden characters at line ends, which hangs as without
+    them;
   - line heights, larger and smaller than the text, over mixed sizes and faces,
     and with fallback faces that fit them and that do not;
   - fallback across mixed scripts;

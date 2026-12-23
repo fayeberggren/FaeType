@@ -236,7 +236,8 @@ pub(super) enum Kind {
     /// Anything drawn.
     Content,
     /// Only characters that shaping hides, which draw nothing. Letter spacing
-    /// and justification pass over them.
+    /// and justification pass over them, and white space before them hangs as
+    /// though they were not there.
     Hidden,
     /// White space that hangs at the end of a line ([`hanging_space`]).
     Space,
@@ -252,9 +253,10 @@ pub(super) enum Kind {
 }
 
 impl Kind {
-    /// Whether a cluster of this kind hangs at the end of a line.
+    /// Whether a cluster of this kind is no content at the end of a line: it
+    /// hangs there, or is hidden.
     pub fn hangs(self) -> bool {
-        matches!(self, Kind::Space | Kind::Tab | Kind::Break)
+        matches!(self, Kind::Hidden | Kind::Space | Kind::Tab | Kind::Break)
     }
 }
 
