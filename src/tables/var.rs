@@ -387,10 +387,41 @@ impl<'a> Store<'a> {
     /// [`Store::delta`] and the regions summed for it, an error where the
     /// delta set does not fit or has more than `most` regions. O(r) for its
     /// r regions.
+    #[inline(always)]
     fn delta_set(&self, index: u32, scalars: &[f32], most: usize) -> Result<(f32, usize)> {
+        let mut sum = 0.0;
+        let regions = self.each_delta(index, most, |region, delta| {
+            sum += delta * scalars.get(region).copied().unwrap_or(0.0);
+        })?;
+        Ok((sum, regions))
+    }
+
+    /// The parts of [`Store::bounded_delta`]: each region of the delta set,
+    /// by its number, with its delta. O(r) for its r regions.
+    fn deltas(&self, index: u32) -> Vec<(usize, f32)> {
+        let mut deltas = Vec::new();
+        let read = self.each_delta(index, MAX_REGIONS, |region, delta| {
+            deltas.push((region, delta))
+        });
+        if read.is_err() {
+            deltas.clear();
+        }
+        deltas
+    }
+
+    /// Calls `each` with every region of the delta set `index` and its delta,
+    /// and returns how many there are, or an error where the set does not fit
+    /// or has more than `most`. O(r) for its r regions.
+    #[inline(always)]
+    fn each_delta(
+        &self,
+        index: u32,
+        most: usize,
+        mut each: impl FnMut(usize, f32),
+    ) -> Result<usize> {
         let outer = (index >> 16) as usize;
         if index == u32::MAX || outer >= self.datas {
-            return Ok((0.0, 0));
+            return Ok(0);
         }
         let data_at = u32_at(self.data, 8 + 4 * outer)? as usize;
         let mut reader = Reader::at(self.data, data_at)?;
@@ -403,24 +434,22 @@ impl<'a> Store<'a> {
         let region_indices = reader.bytes(2 * region_count)?;
         let inner = index & 0xffff;
         if inner >= items {
-            return Ok((0.0, 0));
+            return Ok(0);
         }
         let long = word_delta_count & 0x8000 != 0;
         let words = usize::from(word_delta_count & 0x7fff).min(region_count);
         let (big, small) = if long { (4, 2) } else { (2, 1) };
         let row = words * big + (region_count - words) * small;
         let mut deltas = Reader::at(self.data, reader.offset() + row * inner as usize)?;
-        let mut sum = 0.0;
         for region in 0..region_count {
             let delta = match (region < words, long) {
                 (true, true) => deltas.i32()? as f32,
                 (true, false) | (false, true) => f32::from(deltas.i16()?),
                 (false, false) => f32::from(deltas.i8()?),
             };
-            let which = usize::from(u16_at(region_indices, 2 * region)?);
-            sum += delta * scalars.get(which).copied().unwrap_or(0.0);
+            each(usize::from(u16_at(region_indices, 2 * region)?), delta);
         }
-        Ok((sum, region_count))
+        Ok(region_count)
     }
 
     /// The most regions any of its delta sets sums, the cost of one
@@ -537,11 +566,21 @@ impl<'a> Metrics<'a> {
     /// The advance delta of `glyph` under the store's region `scalars`
     /// ([`Store::bounded_delta`]). O(r) for r regions.
     pub fn advance(&self, glyph: u16, scalars: &[f32]) -> f32 {
-        let index = match &self.advance_map {
+        self.store.bounded_delta(self.index(glyph), scalars).0
+    }
+
+    /// The parts of [`Metrics::advance`]: each region, by its number in the
+    /// store, and how far it moves the advance. O(r) for r regions.
+    pub(crate) fn deltas(&self, glyph: u16) -> Vec<(usize, f32)> {
+        self.store.deltas(self.index(glyph))
+    }
+
+    /// The delta set of `glyph`'s advance. O(1).
+    fn index(&self, glyph: u16) -> u32 {
+        match &self.advance_map {
             Some(map) => map.get(u32::from(glyph)),
             None => u32::from(glyph),
-        };
-        self.store.bounded_delta(index, scalars).0
+        }
     }
 }
 

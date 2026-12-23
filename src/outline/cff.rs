@@ -114,10 +114,22 @@ pub(crate) fn outline_into(
     pen: &mut Pen,
     work: &mut Work,
 ) -> Result<()> {
+    outline_with(source, glyph, hints, scratch, pen, work)
+}
+
+/// [`outline_into`] for any sink. O(as for it, beside what the sink takes).
+pub(crate) fn outline_with<S: CffSink>(
+    source: &Source,
+    glyph: u16,
+    hints: &mut Hints,
+    scratch: &mut Scratch,
+    pen: &mut S,
+    work: &mut Work,
+) -> Result<()> {
     if source.cff.cff2 {
-        outline_with::<true, _>(source, glyph, hints, scratch, pen, work)
+        interpret_into::<true, _>(source, glyph, hints, scratch, pen, work)
     } else {
-        outline_with::<false, _>(source, glyph, hints, scratch, pen, work)
+        interpret_into::<false, _>(source, glyph, hints, scratch, pen, work)
     }
 }
 
@@ -140,15 +152,15 @@ pub(crate) fn outline_flatten(
     let flattener = Flattener::new(polygons, flatten_limit);
     if source.cff.cff2 {
         let mut pen = FlattenPen::<false, true>::new(flattener, map);
-        let res = outline_with::<true, _>(source, glyph, hints, scratch, &mut pen, work);
+        let res = interpret_into::<true, _>(source, glyph, hints, scratch, &mut pen, work);
         (res, pen.finish())
     } else if map.premult_units.is_some() {
         let mut pen = FlattenPen::<true, true>::new(flattener, map);
-        let res = outline_with::<false, _>(source, glyph, hints, scratch, &mut pen, work);
+        let res = interpret_into::<false, _>(source, glyph, hints, scratch, &mut pen, work);
         (res, pen.finish())
     } else {
         let mut pen = FlattenPen::<false, true>::new(flattener, map);
-        let res = outline_with::<false, _>(source, glyph, hints, scratch, &mut pen, work);
+        let res = interpret_into::<false, _>(source, glyph, hints, scratch, &mut pen, work);
         (res, pen.finish())
     }
 }
@@ -215,7 +227,7 @@ pub(crate) fn width(source: &Source, glyph: u16, scratch: &mut Scratch, work: &m
     };
     let private = &source.cff.fonts[font];
     let mut width = Width(None);
-    let _ = outline_with::<false, _>(
+    let _ = interpret_into::<false, _>(
         source,
         glyph,
         &mut Hints::default(),
@@ -233,7 +245,7 @@ pub(crate) fn width(source: &Source, glyph: u16, scratch: &mut Scratch, work: &m
 /// collecting stem hints into `hints`. O(min(o + w, limit)) for [`Pen`],
 /// O(min(o + w, limit) + min(s, flatten_limit)) for [`FlattenPen`] sampling
 /// s points.
-fn outline_with<const CFF2: bool, S: CffSink>(
+fn interpret_into<const CFF2: bool, S: CffSink>(
     source: &Source,
     glyph: u16,
     hints: &mut Hints,
@@ -495,17 +507,65 @@ fn flex(op: u8, args: &[f32], default: &[f32]) -> Result<[[f32; 6]; 2]> {
         // flex1, which ends at the start's y or x, as it went farther along
         // the other.
         (37, &[a, b, c, d, e, f, g, h, i, j, last]) => {
-            let (dx, dy) = (a + c + e + g + i, b + d + f + h + j);
-            let [x, y] = [0, 1].map(|axis| {
-                let steps = default[..10].iter().skip(axis).step_by(2);
-                steps.sum::<f32>().abs()
-            });
+            let ([dx, dy], [x, y]) = (flex1_reach(args), flex1_reach(default).map(f32::abs));
             let (k, l) = if x > y { (last, -dy) } else { (-dx, last) };
             [[a, b, c, d, e, f], [g, h, i, j, k, l]]
         }
         (34..=37, _) => return Err(Error::Malformed("flex operands")),
         _ => return Err(Error::Unsupported("charstring operator")),
     })
+}
+
+/// How far a `flex1` over the operands `args`, eleven, goes along x and y before
+/// its last point. O(1).
+pub(crate) fn flex1_reach(args: &[f32]) -> Point {
+    [0, 1].map(|axis| args[..10].iter().skip(axis).step_by(2).sum())
+}
+
+/// The points an outline draws.
+struct Points<'a>(&'a mut Vec<Point>);
+
+impl Sink for Points<'_> {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.push([x, y]);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.push([x, y]);
+    }
+    fn quad_to(&mut self, cx: f32, cy: f32, px: f32, py: f32) {
+        self.0.extend([[cx, cy], [px, py]]);
+    }
+    fn cubic_to(&mut self, c0x: f32, c0y: f32, c1x: f32, c1y: f32, px: f32, py: f32) {
+        self.0.extend([[c0x, c0y], [c1x, c1y], [px, py]]);
+    }
+    fn close(&mut self) {}
+}
+
+/// Appends to `points`, which hold what one region adds to the points that a
+/// CFF2 charstring drew so far, what it adds to those that the operator `op`
+/// draws ([`CffSink::operator`]) over the operands `default`, `args` being
+/// what it adds to these: all that is drawn is a sum of operands. O(a) for a
+/// operands.
+pub(crate) fn draw_layer(op: [u8; 2], default: &[f32], args: &[f32], points: &mut Vec<Point>) {
+    let mut path = Path {
+        point: points.last().copied().unwrap_or_default(),
+        bounds: Bounds::EMPTY,
+        open: !points.is_empty(),
+        pen: &mut Points(points),
+    };
+    match op {
+        [4 | 21 | 22, _] => {
+            let [dx, dy] = moved(op[0], args).unwrap_or_default();
+            path.pen.move_to(path.point[0] + dx, path.point[1] + dy);
+        }
+        [5..=8 | 24..=27 | 30 | 31, _] => path.operator(op[0], args),
+        [12, op] => {
+            if let Ok(curves) = flex(op, args, default) {
+                path.curves(curves.as_flattened());
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The subroutines of an INDEX, which calls name by numbers its count
@@ -843,6 +903,9 @@ impl<'a, S: CffSink> Machine<'a, S> {
         self.left = left.ok_or(Error::Limit("outline work"))?;
         self.cap = cap;
         let (values, deltas) = values[base..len].split_at_mut(n);
+        if S::LAYERS {
+            self.pen.blend(base, n, deltas, self.vsindex);
+        }
         if n > 0 {
             blend(values, deltas, k, self.active);
         }
@@ -1087,6 +1150,10 @@ impl<'a, S: CffSink> Machine<'a, S> {
                 }
                 *left -= 1;
                 code.at += 1;
+            }
+            if S::LAYERS && !matches!(op, 16 | 28 | 32..) {
+                let second = data.get(code.at as usize).copied().unwrap_or_default();
+                self.pen.operator([op, second], &values[..len]);
             }
             // Each operand and operator leaves so many operands.
             len = match op {

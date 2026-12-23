@@ -1,8 +1,8 @@
 //! Converting fonts between their two kinds of outlines: TrueType's
 //! quadratic ones in `glyf`, and the cubic ones of CFF.
 //!
-//! [`convert`] draws every glyph with FæType's own decoders, at the default
-//! location and in each region of its variations, and writes the outlines
+//! [`convert`] draws every glyph with FæType's own decoders, once for the
+//! default location and all regions of its variations, and writes the outlines
 //! anew with the tables that belong to them. Glyphs keep their numbers, so
 //! that every other table is carried over as it is. What the other kind of
 //! font cannot hold is left out, and [`Converted::losses`] says so.
@@ -20,6 +20,7 @@
 
 mod cff;
 mod charstrings;
+mod layers;
 mod named_points;
 mod quadratics;
 mod shape;
@@ -469,8 +470,11 @@ fn to_cff(face: &Sfnt, work: &mut u64, losses: &mut Vec<Loss>) -> Result<Outline
     let mut origins = Vec::new();
     let (mut blank, mut overlaps, mut still) = (0, 0, 0);
     for glyph in 0..count {
-        let shape = glyphs.shape(glyph)?;
-        let drawing = shape.as_ref().and_then(|shape| Drawing::new(shape, grid));
+        let placement = glyphs.read(glyph)?;
+        let mut spent = 0;
+        let drawing =
+            (glyphs.shape.as_ref()).and_then(|shape| Drawing::new(shape, grid, &mut spent));
+        glyphs.charge(spent)?;
         blank += usize::from(drawing.is_none());
         let vsindex = match &drawing {
             Some(drawing) if !drawing.regions.is_empty() => store.data(&drawing.regions)?,
@@ -479,9 +483,7 @@ fn to_cff(face: &Sfnt, work: &mut u64, losses: &mut Vec<Loss>) -> Result<Outline
         let width = if variable {
             None
         } else {
-            if let Some(shape) = shape {
-                overlaps += usize::from(glyphs.overlaps(&shape)?);
-            }
+            overlaps += usize::from(glyphs.overlaps()?);
             let [default, nominal] = widths;
             let advance = hmtx.advance(glyph);
             let more = i32::from(advance) - i32::from(nominal);
@@ -490,7 +492,6 @@ fn to_cff(face: &Sfnt, work: &mut u64, losses: &mut Vec<Loss>) -> Result<Outline
         still += usize::from(charstrings.push(drawing.as_ref(), width, vsindex));
         within(charstrings.bytes())?;
         if variable || vertical {
-            let placement = glyphs.placement(glyph)?;
             origins.push(placement.origin.map_or(0, |y| round(y) as i16));
             for (place, rows) in rows.iter_mut().enumerate() {
                 let deltas: Vec<(u16, i32)> = (placement.moves.iter())
@@ -623,14 +624,11 @@ fn to_truetype(face: &Sfnt, work: &mut u64, losses: &mut Vec<Loss>) -> Result<Ou
     let (mut blank, mut redrawn) = (0, false);
     let mut packed = Packed::default();
     for glyph in 0..count {
-        let shape = glyphs.shape(glyph)?;
-        let overlap = match &shape {
-            Some(shape) => glyphs.overlaps(shape)?,
-            None => false,
-        };
+        let placement = glyphs.read(glyph)?;
+        let overlap = glyphs.overlaps()?;
         let mut spent = 0;
-        let contours = shape.and_then(|shape| {
-            let (contours, anew) = Contours::new(&shape, tolerance, &mut spent)?;
+        let contours = glyphs.shape.as_ref().and_then(|shape| {
+            let (contours, anew) = Contours::new(shape, tolerance, &mut spent)?;
             contours.write(&mut glyf, overlap, &mut packed).ok()?;
             redrawn |= anew;
             Some(contours)
@@ -647,7 +645,6 @@ fn to_truetype(face: &Sfnt, work: &mut u64, losses: &mut Vec<Loss>) -> Result<Ou
             (bounds, own) => bounds.or(own),
         };
         most = [0, 1].map(|of| most[of].max(contours.counts()[of]));
-        let placement = glyphs.placement(glyph)?;
         let [x0, y0, x1, y1] = own.unwrap_or_default().map(i32::from);
         let length = |from, to| own.map(|_| to - from);
         horizontal.push((placement.advance, x0 as i16, length(x0, x1)));

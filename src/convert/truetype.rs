@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use super::quadratics::fit;
-use super::shape::{Shape, Verb};
+use super::shape::{Grid, Shape, Verb};
 use super::variations::{Region, Regions};
 use crate::outline::Point;
 use crate::tables::Result;
@@ -45,10 +45,14 @@ impl Contours {
     /// The contours of `shape`, in the direction `glyf` fills, its cubic
     /// curves as quadratic ones within `tolerance`, at the default location
     /// and where any one region applies whole; and whether any had to be made
-    /// anew. `None` where they do not fit `glyf`. The fits' [`WORK`] goes to
-    /// `work`. O(as for [`fit`] of each curve and [`Shape::on_grid`]).
+    /// anew. `None` where they do not fit `glyf`. The fits' [`WORK`] and that of
+    /// the layers join `work`. O(as for [`fit`] of each curve and
+    /// [`Grid::next`] of each layer).
     pub fn new(shape: &Shape, tolerance: f64, work: &mut u64) -> Option<(Contours, bool)> {
         let count = shape.layers.len();
+        let points: Vec<_> = (0..count)
+            .map(|layer| shape.points(layer, shape.count()))
+            .collect();
         let mut layers: Vec<Vec<[f64; 2]>> = vec![Vec::new(); count];
         let (mut on, mut ends) = (Vec::new(), Vec::new());
         let mut redrawn = false;
@@ -59,7 +63,7 @@ impl Contours {
                 let range = at..at + verb.points();
                 at = range.end;
                 if *verb == Verb::Cubic {
-                    for (curve, points) in curves.iter_mut().zip(&shape.layers) {
+                    for (curve, points) in curves.iter_mut().zip(&points) {
                         for (to, point) in curve[1..].iter_mut().zip(&points[range.clone()]) {
                             *to = point.map(f64::from);
                         }
@@ -90,7 +94,7 @@ impl Contours {
                 }
                 // Its control point of a quadratic one, and its last point.
                 let kept = if *verb == Verb::Quad { 2 } else { 1 };
-                for (layer, points) in layers.iter_mut().zip(&shape.layers) {
+                for (layer, points) in layers.iter_mut().zip(&points) {
                     layer.extend(points[range.end - kept..range.end].iter().map(double));
                 }
                 on.extend((1..kept).map(|_| false).chain([true]));
@@ -104,7 +108,15 @@ impl Contours {
                 return None;
             }
         }
-        let (layers, regions) = shape.on_grid(layers, 1.0);
+        let mut on_grid = Grid::new(shape);
+        let (mut whole_layers, mut regions) = (Vec::new(), Vec::new());
+        for (layer, points) in layers.into_iter().enumerate() {
+            if let Some(whole) = on_grid.next(points, work) {
+                whole_layers.push(whole);
+                regions.extend(layer.checked_sub(1).map(|at| shape.regions[at]));
+            }
+        }
+        let layers = whole_layers;
         let mut contours = Contours {
             layers: vec![Vec::new(); layers.len()],
             regions,
@@ -388,6 +400,7 @@ mod tests {
             regions: (0..layers.len() as u16 - 1).collect(),
             shares: vec![Vec::new(); layers.len() - 1],
             layers,
+            ..Shape::default()
         };
         Contours::new(&shape, 0.5, &mut 0).unwrap().0
     }

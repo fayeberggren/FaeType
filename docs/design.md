@@ -591,11 +591,12 @@ one that FæType draws counts, `glyf`. The result lists its `Loss`es, each of
 which has a sentence for a user to read, such as `the digital signature is left
 out`.
 
-It draws each glyph with FæType's own decoders: at the default location, and once
-for each region of its variations with that region applied whole and no other. An
-outline is linear in how far its regions apply, so these drawings hold its whole
-variation. Glyphs keep their numbers, and every table that says nothing about
-outlines is copied byte for byte.
+It reads each glyph with FæType's own decoders, into its outline at the default
+location and what each region of its variations adds to that. All that places a
+point only adds to it or scales it, so one pass over the glyph gives both, in
+which each tuple and each `blend` is read once. A component that a glyph has
+several times is read once as well. Glyphs keep their numbers, and every table
+that says nothing about outlines is copied byte for byte.
 
 | Subject | To CFF | To TrueType |
 |---|---|---|
@@ -628,13 +629,16 @@ of them.
 and browsers ignore it in a font with CFF ones. It stays, for the programs that
 read it there, and the losses name it if `GPOS` has no kerning.
 
-**What a variable font cannot keep.** A glyph whose `blend` operands are results
-of other blends is not linear in its regions, one of more than 464 regions passes
-the operands that `CFF2` can blend, and one with many points and regions can pass
-the 65.535 bytes that a contour or a region's deltas may have, or 196.605 for all
-contours, near the most that HarfBuzz draws of a CFF glyph. Each
-keeps its default outline alone, and the losses count it. A font whose regions
-pass the 65.535 bytes that `CFF2` has for them is refused.
+**What a variable font cannot keep.** A glyph is not linear in its regions where
+a `blend` takes the results of others, or where its variations choose a
+subroutine or may turn a `flex1` from one axis to the other. One of more than 464
+regions passes the operands that `CFF2` can blend, and one with many points and
+regions can pass the 65.535 bytes that a contour or a region's deltas may have,
+or 196.605 for all contours, near the most that HarfBuzz draws of a CFF glyph.
+Each keeps its default outline alone, and the losses count it. The fonts this meets
+draw a letter with many copies of one component, as TrueType stores those once:
+952 of Bitcount's 1.044 glyphs and 1.575 of Handjet's 1.605 no longer vary. A font
+whose regions pass the 65.535 bytes that `CFF2` has for them is refused.
 
 **Hostile fonts.** Reading, the overlap test, and fitting curves take from one
 budget for the whole file: 2²⁸ units of decoder work and 2⁸ for each of its

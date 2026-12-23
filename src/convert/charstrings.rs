@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use super::shape::{Shape, Verb};
+use super::shape::{Grid, Shape, Verb};
 use crate::outline::Point;
 use crate::outline::cff::{CFF_STACK, CFF2_STACK};
 
@@ -22,15 +22,31 @@ pub struct Drawing {
     /// adds.
     steps: Vec<Vec<i32>>,
     pub regions: Vec<u16>,
+    /// Whether it came without its variations, which pass [`MAX_DRAWN`].
+    still: bool,
     /// The bits of a step below the font unit.
     grid: u32,
 }
 
-/// The points of a layer with curves of the third degree alone, each contour
-/// closed by a line and turned round. O(p) for p points.
-fn raised(verbs: &[Verb], points: &[Point]) -> Vec<[f64; 2]> {
-    let mut out: Vec<[f64; 2]> = Vec::with_capacity(2 * points.len() + 4);
-    let mut points = points.iter().map(|point| point.map(f64::from));
+/// The verbs of [`raised`] points.
+fn turned(verbs: &[Verb]) -> Vec<Verb> {
+    let mut out = Vec::with_capacity(verbs.len() + 1);
+    for contour in verbs.chunk_by(|_, next| *next != Verb::Move) {
+        out.extend([Verb::Move, Verb::Line]);
+        out.extend(contour[1..].iter().rev().map(|verb| match verb {
+            Verb::Quad => Verb::Cubic,
+            verb => *verb,
+        }));
+    }
+    out
+}
+
+/// The `points` of `verbs` in a layer, `scale` times as large, with curves of
+/// the third degree alone, each contour closed by a line and turned round.
+/// O(p) for p points.
+fn raised(verbs: &[Verb], points: &[Point], scale: f64) -> Vec<[f64; 2]> {
+    let mut out: Vec<[f64; 2]> = Vec::with_capacity(3 * points.len());
+    let mut points = (points.iter()).map(|point| point.map(|value| f64::from(value) * scale));
     let mut next = || points.next().expect("a point for each verb");
     let mut contour = 0;
     let mut close = |out: &mut Vec<[f64; 2]>| {
@@ -65,74 +81,124 @@ fn raised(verbs: &[Verb], points: &[Point]) -> Vec<[f64; 2]> {
 impl Drawing {
     /// The drawing of `shape` on a grid of 2^`grid` points to the font unit,
     /// `None` where a step passes the 16 bits a charstring's number has
-    /// before its fraction. O(as for [`Shape::on_grid`]).
-    pub fn new(shape: &Shape, grid: u32) -> Option<Drawing> {
-        let layers = (shape.layers.iter()).map(|points| raised(&shape.verbs, points));
-        let (points, regions) = shape.on_grid(layers.collect(), f64::from(1u32 << grid));
-        let mut drawing = Drawing {
-            verbs: Vec::new(),
-            steps: vec![Vec::new(); points.len()],
-            regions,
-            grid,
+    /// before its fraction. The work on its layers joins `work`. O(p × (l + s))
+    /// for p points in the l layers that [`MAX_DRAWN`] has room for, and their s
+    /// shares.
+    pub fn new(shape: &Shape, grid: u32, work: &mut u64) -> Option<Drawing> {
+        let scale = f64::from(1u32 << grid);
+        let verbs = turned(&shape.verbs);
+        // Whether the step to a point is sure to be drawn where it varies: not
+        // one to a contour's start, or that a line may close it by.
+        let drawn: Vec<bool> = (verbs.iter().zip(verbs.iter().skip(1).chain([&Verb::Move])))
+            .flat_map(|(verb, next)| {
+                let ends = *verb == Verb::Line && *next == Verb::Move;
+                std::iter::repeat_n(*verb != Verb::Move && !ends, verb.points())
+            })
+            .collect();
+        let mut varied = vec![[false; 2]; drawn.len()];
+        // How many layers move the first point alone, and so take part.
+        let mut on_grid = Grid::new(shape);
+        let first = |layer: &usize| {
+            let point = shape.points(*layer, shape.count().min(1));
+            let place = point
+                .iter()
+                .map(|point| point.map(|value| f64::from(value) * scale));
+            on_grid.next(place.collect(), work).is_some()
         };
-        // The verbs turned round with their contours' points.
-        let (mut last, mut at) = (vec![[0, 0]; points.len()], 0);
-        for contour in shape.verbs.chunk_by(|_, next| *next != Verb::Move) {
-            let segments = contour[1..].iter().rev();
-            // What closes the contour in `raised`, turned round, comes first.
-            let segments = [Verb::Line].iter().chain(segments).enumerate();
-            let count = contour.len();
-            let start = drawing.verbs.len();
-            let before = last.clone();
-            drawing.push(Verb::Move, at..at + 1, &points, &mut last);
-            at += 1;
-            for (place, &verb) in segments {
-                let verb = if verb == Verb::Quad {
-                    Verb::Cubic
-                } else {
-                    verb
-                };
-                let range = at..at + verb.points();
-                at = range.end;
-                // A line that ends the contour ends it where it starts.
-                let closes = place + 1 == count && verb == Verb::Line;
-                let still = |(points, last): (&Vec<[i32; 2]>, &[i32; 2])| {
-                    points[range.clone()].iter().all(|point| point == last)
-                };
-                if !closes && !points.iter().zip(&last).all(still) {
-                    drawing.push(verb, range, &points, &mut last);
+        let least = (0..shape.layers.len()).filter(first).count();
+        let mut on_grid = Grid::new(shape);
+        let mut layers: Vec<Vec<[i32; 2]>> = Vec::new();
+        let (mut regions, mut still) = (Vec::new(), false);
+        for layer in 0..shape.layers.len() {
+            let points = raised(&shape.verbs, &shape.points(layer, shape.count()), scale);
+            let Some(mut steps) = on_grid.next(points, work) else {
+                continue;
+            };
+            let mut last = [0; 2];
+            for step in &mut steps {
+                let point = *step;
+                *step = [point[0] - last[0], point[1] - last[1]];
+                last = point;
+            }
+            layers.push(steps);
+            if layer == 0 {
+                continue;
+            }
+            regions.push(shape.regions[layer - 1]);
+            let mut count = 0;
+            let steps = layers[layers.len() - 1].iter();
+            for ((varied, drawn), step) in varied.iter_mut().zip(&drawn).zip(steps) {
+                for axis in 0..2 {
+                    varied[axis] |= *drawn && step[axis] != 0;
+                    count += usize::from(varied[axis]);
                 }
             }
-            if drawing.verbs.len() == start + 1 {
-                drawing.verbs.pop();
-                for steps in &mut drawing.steps {
-                    steps.truncate(steps.len() - 2);
-                }
-                last = before;
+            // Each of these takes a byte or more in every layer.
+            if count * layers.len().max(least) > MAX_DRAWN {
+                still = true;
+                layers.truncate(1);
+                regions.clear();
+                break;
             }
         }
+        let mut drawing = Drawing {
+            verbs: Vec::new(),
+            steps: vec![Vec::new(); layers.len()],
+            regions,
+            still,
+            grid,
+        };
+        drawing.keep(&verbs, &layers);
         let limit = 1i64 << (15 + grid);
         let fits = |&step: &i32| (-limit..limit).contains(&step.into());
         (drawing.steps.iter().flatten().all(fits)).then_some(drawing)
     }
 
-    /// Appends a verb whose points are `points`' at `range`, `last` being the
-    /// last point of each layer. O(l) for l layers.
-    fn push(
-        &mut self,
-        verb: Verb,
-        range: Range<usize>,
-        points: &[Vec<[i32; 2]>],
-        last: &mut [[i32; 2]],
-    ) {
-        self.verbs.push(verb);
-        for ((steps, points), last) in self.steps.iter_mut().zip(points).zip(last) {
-            for &point in &points[range.clone()] {
-                steps.extend([point[0] - last[0], point[1] - last[1]]);
-                *last = point;
+    /// Appends the segments of `verbs`, whose steps in each layer `layers` has,
+    /// without those that change nothing: one of no length, a line that ends
+    /// its contour, as the contour ends where it starts, and a contour that has
+    /// no other. The next contour starts from the last point kept. O(p × l) for p
+    /// points in l layers.
+    fn keep(&mut self, verbs: &[Verb], layers: &[Vec<[i32; 2]>]) {
+        let mut skipped = vec![[0; 2]; layers.len()];
+        let mut at = 0;
+        for contour in verbs.chunk_by(|_, next| *next != Verb::Move) {
+            let start = self.verbs.len();
+            for (place, &verb) in contour.iter().enumerate() {
+                let range = at..at + verb.points();
+                at = range.end;
+                let ends = place + 1 == contour.len() && verb == Verb::Line;
+                let moves =
+                    |layer: &Vec<[i32; 2]>| layer[range.clone()] != [[0; 2]; 3][..range.len()];
+                let kept = verb == Verb::Move || !ends && layers.iter().any(moves);
+                if kept {
+                    self.verbs.push(verb);
+                }
+                for ((steps, layer), skipped) in self.steps.iter_mut().zip(layers).zip(&mut skipped)
+                {
+                    if !kept {
+                        *skipped = add(*skipped, layer[at - 1]);
+                    } else if verb == Verb::Move {
+                        steps.extend(add(std::mem::take(skipped), layer[at - 1]));
+                    } else {
+                        steps.extend(layer[range.clone()].as_flattened());
+                    }
+                }
+            }
+            if self.verbs.len() == start + 1 {
+                self.verbs.pop();
+                for (steps, skipped) in self.steps.iter_mut().zip(&mut skipped) {
+                    let from = steps.len() - 2;
+                    *skipped = add(*skipped, [steps[from], steps[from + 1]]);
+                    steps.truncate(from);
+                }
             }
         }
     }
+}
+
+fn add(a: [i32; 2], b: [i32; 2]) -> [i32; 2] {
+    [a[0] + b[0], a[1] + b[1]]
 }
 
 /// The bytes of a charstring's number `value`, in units of 2^−`grid`. O(1).
@@ -319,8 +385,9 @@ impl Charstrings {
             let fits = drawn <= MAX_DRAWN
                 && drawn - called.sum::<usize>() <= MAX_BYTES
                 && own.iter().all(|own| own.len() < MAX_BYTES);
-            still = drawing.steps.len() > 1 && !fits;
-            if still {
+            let varies = drawing.steps.len() > 1;
+            still = drawing.still || varies && !fits;
+            if varies && !fits {
                 self.code.truncate(start);
                 self.contours.truncate(contours);
                 self.draw(drawing, &drawing.steps[..1]);
@@ -568,9 +635,13 @@ mod tests {
     /// The charstring of `shape` alone.
     fn alone(shape: &Shape) -> Vec<u8> {
         let mut charstrings = Charstrings::default();
-        let drawing = Drawing::new(shape, 0).unwrap();
+        let drawing = on_grid(shape, 0).unwrap();
         charstrings.push(Some(&drawing), None, 0);
         charstrings.code
+    }
+
+    fn on_grid(shape: &Shape, grid: u32) -> Option<Drawing> {
+        Drawing::new(shape, grid, &mut 0)
     }
 
     /// A shape of one contour through `points`, by lines.
@@ -672,14 +743,14 @@ mod tests {
     fn a_layer_that_rounds_to_nothing_goes() {
         let shape = lines(&[[0.0, 0.0], [0.0, 50.0], [100.0, 50.0]]);
         let shape = varied(shape, vec![[0.3, 0.0]; 3], 3);
-        assert_eq!(Drawing::new(&shape, 0).unwrap().regions, []);
-        assert_eq!(Drawing::new(&shape, 1).unwrap().regions, [3]);
+        assert_eq!(on_grid(&shape, 0).unwrap().regions, []);
+        assert_eq!(on_grid(&shape, 1).unwrap().regions, [3]);
     }
 
     #[test]
     fn what_does_not_fit_is_refused() {
         let far = lines(&[[-20_000.0, 0.0], [0.0, 9.0], [20_000.0, 0.0]]);
-        assert_eq!(Drawing::new(&far, 0), None);
+        assert_eq!(on_grid(&far, 0), None);
     }
 
     #[test]
@@ -691,13 +762,35 @@ mod tests {
             .iter()
             .map(|&[x, y]| [x * 200.0 + y, x * 200.0])
             .collect();
-        let still = Drawing::new(&lines(&points), 0).unwrap();
-        let varied = Drawing::new(&varied(lines(&points), by, 0), 0).unwrap();
+        let still = on_grid(&lines(&points), 0).unwrap();
+        let varied = on_grid(&varied(lines(&points), by, 0), 0).unwrap();
         let [mut one, mut other] = [Charstrings::default(), Charstrings::default()];
         assert!(!one.push(Some(&still), None, 0));
         assert!(other.push(Some(&varied), None, 0));
         assert_eq!(one.code, other.code);
         assert!(one.bytes() <= MAX_BYTES);
+    }
+
+    #[test]
+    fn variations_past_what_is_drawn_stop_the_drawing() {
+        // 1.000 points of which each varies on both axes with each of 100
+        // regions.
+        let points: Vec<Point> = (1..=1000).map(|at| [at as f32, (at % 7) as f32]).collect();
+        let mut shape = lines(&points);
+        for region in 0..100 {
+            let by = points.iter().map(|&[x, y]| [x * 9.0, y * 9.0]);
+            shape = varied(shape, by.collect(), region);
+        }
+        let still = on_grid(&lines(&points), 0).unwrap();
+        let mut work = 0;
+        let drawing = Drawing::new(&shape, 0, &mut work).unwrap();
+        assert!(drawing.still);
+        assert_eq!(
+            (drawing.steps, drawing.regions),
+            (still.steps, still.regions)
+        );
+        // Two layers, of which the second passes the limit.
+        assert!(work < 3 * 1000 * 5, "{work}");
     }
 
     #[test]
@@ -716,7 +809,7 @@ mod tests {
         let by = (shape.layers[0].iter())
             .map(|&[x, y]| [x * 90.0 + y, x])
             .collect();
-        let drawing = Drawing::new(&varied(shape, by, 0), 0).unwrap();
+        let drawing = on_grid(&varied(shape, by, 0), 0).unwrap();
         let mut charstrings = Charstrings::default();
         assert!(!charstrings.push(Some(&drawing), None, 0));
         let bytes = charstrings.bytes();
@@ -766,7 +859,7 @@ mod tests {
                     ]
                 })
                 .collect();
-            Drawing::new(&lines(&points), 0).unwrap()
+            on_grid(&lines(&points), 0).unwrap()
         };
         let mut charstrings = Charstrings::default();
         for place in [0.0, 5.0, 200.0] {

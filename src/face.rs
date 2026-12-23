@@ -1201,7 +1201,7 @@ impl FaceInstance {
         let source = self.glyf_source()?;
         let mut work = Work::new(MAX_PHANTOM_WORK);
         let coords = &self.0.coords;
-        let phantoms = glyf::phantoms(&source, glyph, &coords[..], &mut scratch.glyf, &mut work);
+        let phantoms = glyf::phantoms(&source, glyph, coords, &mut scratch.glyf, &mut work);
         scratch.work = work.spent;
         Some(phantoms)
     }
@@ -1355,7 +1355,7 @@ impl FaceInstance {
                 glyf::outline(
                     &source,
                     glyph,
-                    &self.0.coords[..],
+                    &self.0.coords,
                     &mut scratch.glyf,
                     &mut pen,
                     &mut work,

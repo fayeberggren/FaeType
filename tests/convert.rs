@@ -271,7 +271,8 @@ fn compare(
     let step = away.div_ceil(COMPARED).max(1);
     // Without anchors a mark is placed by the bounds of the outlines, which
     // move with their points, as is one that the font has no glyph for. Marks
-    // in a stack each add their part.
+    // in a stack each add their part. The bounds of a glyph that no longer
+    // varies say nothing.
     let table = |tag| from.font().table(Tag::new(tag));
     let gpos = table(b"GPOS").unwrap_or_default();
     let placed = gpos.windows(4).any(|tag| tag == b"mark");
@@ -356,7 +357,8 @@ fn compare(
             report.texts += 1;
             for (a, b) in a.glyphs.iter_mut().zip(&mut b.glyphs) {
                 let [x, y] = [a.x_offset - b.x_offset, a.y_offset - b.y_offset];
-                if (!placed || a.glyph == 0) && x.abs() <= by_bounds && y.abs() <= by_bounds {
+                let near = still > 0 || x.abs() <= by_bounds && y.abs() <= by_bounds;
+                if (!placed || a.glyph == 0) && near {
                     (a.x_offset, a.y_offset) = (b.x_offset, b.y_offset);
                 }
             }

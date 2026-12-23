@@ -14,7 +14,7 @@
 use std::ops::Range;
 
 use super::super::tables::Result;
-use super::super::tables::gvar::{Gvar, Location, Tuple};
+use super::super::tables::gvar::{Gvar, Tuple};
 use super::super::tables::var::{Avar, Axis, to_2_14};
 use super::{Point, Setting, Work};
 
@@ -70,7 +70,7 @@ struct Listed {
 /// stands for 56.
 const APPLIED: u64 = 8;
 
-/// Sums into `deltas.total` the `gvar` deltas of `glyph` at `location` for
+/// Sums into `deltas.total` the `gvar` deltas of `glyph` at `coords` for
 /// its points `original`, phantom points last, whose contours end at the
 /// ascending exclusive indices `ends`, charging `work` as it goes: the
 /// shared point numbers and the axes of every tuple header, then for every
@@ -79,10 +79,10 @@ const APPLIED: u64 = 8;
 /// cut short before their tuples move nothing. O(min(m + t × (a + n + l),
 /// limit) + l) for m shared point numbers, t tuples, a axes, n points, and l
 /// listed deltas per tuple.
-pub fn gvar<L: Location + ?Sized>(
+pub fn gvar(
     gvar: &Gvar,
     glyph: u16,
-    location: &L,
+    coords: &[i32],
     original: &[Point],
     ends: &[usize],
     deltas: &mut Deltas,
@@ -94,8 +94,8 @@ pub fn gvar<L: Location + ?Sized>(
     let Some(mut tuples) = gvar.glyph(glyph, work)? else {
         return Ok(());
     };
-    work.charge(tuples.len() as u64 * location.axes().max(1) as u64)?;
-    while let Some(next) = tuples.next(location, work)? {
+    work.charge(tuples.len() as u64 * coords.len().max(1) as u64)?;
+    while let Some(next) = tuples.next(|region| region.scalar(coords), work)? {
         tuple.apply(&next, original, ends, total, work)?;
     }
     Ok(())
@@ -159,7 +159,7 @@ impl TupleDeltas {
 }
 
 /// Moves `phantoms`, the phantom points of `glyph`, by its `gvar` deltas at
-/// `location`, where they are the last four of its `count` points, as
+/// `coords`, where they are the last four of its `count` points, as
 /// [`gvar`] moves them, but without the other points' deltas or IUP. It
 /// charges `work` for the shared point numbers and the axes of every tuple
 /// header, then for every tuple applied `APPLIED` units, the point numbers of
@@ -169,10 +169,10 @@ impl TupleDeltas {
 /// shared point numbers, t tuples of a axes, the l point numbers of the
 /// tuples' own, the k times they list a phantom point, and r runs of
 /// deltas.
-pub fn move_phantoms<L: Location + ?Sized>(
+pub fn move_phantoms(
     gvar: &Gvar,
     glyph: u16,
-    location: &L,
+    coords: &[i32],
     count: usize,
     phantoms: &mut [Point; 4],
     work: &mut Work,
@@ -180,10 +180,10 @@ pub fn move_phantoms<L: Location + ?Sized>(
     let Some(mut tuples) = gvar.glyph(glyph, work)? else {
         return Ok(());
     };
-    work.charge(tuples.len() as u64 * location.axes().max(1) as u64)?;
+    work.charge(tuples.len() as u64 * coords.len().max(1) as u64)?;
     let shared = tuples.shared.phantoms(count)?;
     let mut total = [[0.0; 2]; 4];
-    while let Some(tuple) = tuples.next(location, work)? {
+    while let Some(tuple) = tuples.next(|region| region.scalar(coords), work)? {
         let places = if tuple.private {
             tuple.points.phantoms(count)?
         } else {

@@ -11,6 +11,16 @@ use crate::tables::{Error, Result};
 /// 2.14, all 0 for an axis that restricts nothing.
 pub type Region = Box<[[i16; 3]]>;
 
+/// An axis of a region, 0 whole where its peak is, as it then restricts
+/// nothing. O(1).
+pub fn axis([start, peak, end]: [i16; 3]) -> [i16; 3] {
+    if peak == 0 {
+        [0; 3]
+    } else {
+        [start, peak, end]
+    }
+}
+
 /// The regions a font's variations use, each once.
 #[derive(Debug, Default)]
 pub struct Regions {

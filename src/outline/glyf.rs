@@ -39,7 +39,7 @@ use super::super::simd;
 use super::super::tables::glyf::{
     self, Loca, ON_CURVE, REPEAT, X_SAME_OR_POSITIVE, Y_SAME_OR_POSITIVE,
 };
-use super::super::tables::gvar::{Gvar, Location};
+use super::super::tables::gvar::Gvar;
 use super::super::tables::metrics::Metrics;
 use super::super::tables::{Error, Reader, Result, TRUNCATED, padded, u16_at};
 use super::variation::{self, Deltas};
@@ -113,16 +113,69 @@ pub struct Scratch {
     /// The exclusive contour ends of the glyph being varied, counted from
     /// its first point.
     own_ends: Vec<usize>,
-    deltas: Deltas,
+    pub(crate) deltas: Deltas,
     /// The glyphs on the path to the one being loaded.
-    path: Vec<u16>,
+    pub(crate) path: Vec<u16>,
+}
+
+impl Scratch {
+    /// Forgets the glyphs read, for [`Scratch::read`]. O(1).
+    pub(crate) fn clear(&mut self) {
+        self.ends.clear();
+        self.path.clear();
+    }
+
+    /// Reads the simple glyph `data` after the `base` points of those read
+    /// since [`Scratch::clear`], and returns its points and where each of its
+    /// contours ends, counted from the first point of all. O(c + p) for c
+    /// contours and p points.
+    pub(crate) fn read(
+        &mut self,
+        data: &glyf::Glyph,
+        base: usize,
+        budget: &mut Budget,
+    ) -> Result<(&[Point], &[usize])> {
+        let first = self.ends.len();
+        read_simple(data, base, 0, self, budget)?;
+        let ends = &self.ends[first..];
+        let end = ends.last().copied().unwrap_or(base);
+        Ok((&self.points[base..end], ends))
+    }
+
+    /// Whether each of the `count` points from `base` on lies on the curve,
+    /// and what else its flag says, for [`Scratch::again`]. O(1).
+    pub(crate) fn flags(&self, base: usize, count: usize) -> &[u8] {
+        &self.flags[base..base + count]
+    }
+
+    /// Takes a glyph read before after the `base` points of the others, by its
+    /// `flags`, and where its contours end, counted from its own first point.
+    /// O(c + p) for c contours and p points.
+    pub(crate) fn again(&mut self, base: usize, flags: &[u8], ends: &[usize]) {
+        self.ends.extend(ends.iter().map(|end| base + end));
+        let end = base + flags.len();
+        if self.flags.len() < end + simd::GLYF_FLAGS {
+            self.flags.resize(end + simd::GLYF_FLAGS, SAME);
+        }
+        self.flags[base..end].copy_from_slice(flags);
+    }
+
+    /// Draws the contours of the glyphs read into `sink`, each point at its
+    /// number on both axes. O(p) for p points.
+    pub(crate) fn draw_numbers(&mut self, sink: &mut impl Sink) {
+        let count = self.ends.last().copied().unwrap_or(0);
+        self.points.clear();
+        self.points
+            .extend((0..count).map(|number| [number as f32; 2]));
+        draw_contours(self, sink);
+    }
 }
 
 /// A component record.
 #[derive(Clone, Copy, Debug)]
-struct Component {
+pub(crate) struct Component {
     flags: u16,
-    glyph: u16,
+    pub glyph: u16,
     /// The offset, or the two point numbers of a point-matched component.
     args: [i32; 2],
     matrix: [f32; 4],
@@ -256,18 +309,18 @@ impl Component {
 }
 
 /// What a load counts against the limits.
-struct Budget {
+pub(crate) struct Budget {
     visits: u32,
-    work: Work,
+    pub work: Work,
 }
 
 impl Budget {
-    fn new(work: Work) -> Budget {
+    pub fn new(work: Work) -> Budget {
         Budget { visits: 0, work }
     }
 
     /// Counts a visit to a glyph. O(1).
-    fn visit(&mut self) -> Result<()> {
+    pub fn visit(&mut self) -> Result<()> {
         self.visits += 1;
         self.work.charge(1)?;
         if self.visits > MAX_VISITS {
@@ -277,20 +330,20 @@ impl Budget {
     }
 }
 
-/// Draws `glyph` at `location` into `pen`, its left phantom
+/// Draws `glyph` at `coords` into `pen`, its left phantom
 /// point at x = 0, counting its work into `work` whether it succeeds or
 /// fails, and failing once that passes `work`'s limit. O(min(w, limit))
 /// for the w work units it would spend.
-pub fn outline<L: Location + ?Sized>(
+pub fn outline(
     source: &Source,
     glyph: u16,
-    location: &L,
+    coords: &[i32],
     scratch: &mut Scratch,
     pen: &mut Pen,
     work: &mut Work,
 ) -> Result<()> {
     let mut budget = Budget::new(*work);
-    let loaded = load(source, glyph, location, scratch, &mut budget);
+    let loaded = load(source, glyph, coords, scratch, &mut budget);
     *work = budget.work;
     let kept = match loaded? {
         Some(largest) => pen
@@ -338,16 +391,16 @@ pub(crate) fn outline_flatten(
     (loaded.map(|_| ()), finished)
 }
 
-/// Loads `glyph` at `location` into `scratch`'s points, flags, and
+/// Loads `glyph` at `coords` into `scratch`'s points, flags, and
 /// contour ends, moved so that its left phantom point lies at x = 0. For a
 /// simple glyph without variations and of at most [`MAX_SHIFTED`] bytes,
 /// whose coordinates are whole font units, returns the largest magnitude
 /// among them. O(min(w, limit)) for w work units.
 #[inline(always)]
-fn load<L: Location + ?Sized>(
+fn load(
     source: &Source,
     glyph: u16,
-    location: &L,
+    coords: &[i32],
     scratch: &mut Scratch,
     budget: &mut Budget,
 ) -> Result<Option<u32>> {
@@ -363,22 +416,22 @@ fn load<L: Location + ?Sized>(
         let left = i32::from(data.bounds[0]) - i32::from(source.hmtx.bearing(glyph));
         return read_simple(&data, 0, -left, scratch, budget).map(Some);
     }
-    load_complex(source, glyph, location, scratch, budget)?;
+    load_complex(source, glyph, coords, scratch, budget)?;
     Ok(None)
 }
 
 /// [`load`] for any other glyph. O(min(w, limit)) for w outline work units.
 #[inline(never)]
-fn load_complex<L: Location + ?Sized>(
+fn load_complex(
     source: &Source,
     glyph: u16,
-    location: &L,
+    coords: &[i32],
     scratch: &mut Scratch,
     budget: &mut Budget,
 ) -> Result<()> {
     scratch.points.clear();
     scratch.path.clear();
-    let phantoms = load_glyph(source, glyph, location, 0, scratch, budget)?;
+    let phantoms = load_glyph(source, glyph, coords, 0, scratch, budget)?;
     let shift = -phantoms[0][0];
     if shift != 0.0 {
         for point in &mut scratch.points {
@@ -388,7 +441,7 @@ fn load_complex<L: Location + ?Sized>(
     Ok(())
 }
 
-/// The phantom points of `glyph` at `location`, whose first two give its
+/// The phantom points of `glyph` at `coords`, whose first two give its
 /// horizontal advance and the last two its vertical one, read without its
 /// outline: those of the glyph that its last `USE_MY_METRICS` component
 /// leads to, component by component, moved by that glyph's deltas for them
@@ -399,10 +452,10 @@ fn load_complex<L: Location + ?Sized>(
 /// its list. The work joins `work`'s, and the read fails once that passes
 /// its limit. O(min(c + g, limit)) for the c component records and glyphs
 /// on the way and g units of their `gvar` work.
-pub fn phantoms<L: Location + ?Sized>(
+pub fn phantoms(
     source: &Source,
     mut glyph: u16,
-    location: &L,
+    coords: &[i32],
     scratch: &mut Scratch,
     work: &mut Work,
 ) -> Result<[Point; 4]> {
@@ -429,7 +482,7 @@ pub fn phantoms<L: Location + ?Sized>(
         let [x_min, _, _, y_max] = data.map_or([0; 4], |data| data.bounds).map(f32::from);
         let mut phantoms = default_phantoms(source, glyph, x_min, y_max);
         if let Some(gvar) = &source.gvar {
-            variation::move_phantoms(gvar, glyph, location, count + 4, &mut phantoms, work)?;
+            variation::move_phantoms(gvar, glyph, coords, count + 4, &mut phantoms, work)?;
         }
         let Some(component) = metrics else {
             return Ok(phantoms);
@@ -552,7 +605,7 @@ fn header(reader: &mut Reader) -> Result<(i16, [i32; 4])> {
 
 /// The default phantom points of `glyph`, whose x min is `x_min` and y max
 /// `y_max`. O(1).
-fn default_phantoms(source: &Source, glyph: u16, x_min: f32, y_max: f32) -> [Point; 4] {
+pub(crate) fn default_phantoms(source: &Source, glyph: u16, x_min: f32, y_max: f32) -> [Point; 4] {
     let advance = f32::from(source.hmtx.advance(glyph));
     let left = x_min - f32::from(source.hmtx.bearing(glyph));
     let (top, height) = match source.vmtx {
@@ -579,10 +632,10 @@ fn default_phantoms(source: &Source, glyph: u16, x_min: f32, y_max: f32) -> [Poi
 /// Adds `glyph`'s `gvar` deltas to `points`, its own points with its
 /// phantom points, whose contours end at `ends`, counting their work into
 /// `budget`. O(as for [`variation::gvar`]) within the limit.
-fn vary<L: Location + ?Sized>(
+fn vary(
     source: &Source,
     glyph: u16,
-    location: &L,
+    coords: &[i32],
     points: &mut [Point],
     ends: &[usize],
     deltas: &mut Deltas,
@@ -591,15 +644,7 @@ fn vary<L: Location + ?Sized>(
     let Some(gvar) = &source.gvar else {
         return Ok(());
     };
-    variation::gvar(
-        gvar,
-        glyph,
-        location,
-        points,
-        ends,
-        deltas,
-        &mut budget.work,
-    )?;
+    variation::gvar(gvar, glyph, coords, points, ends, deltas, &mut budget.work)?;
     for (point, delta) in points.iter_mut().zip(&deltas.total) {
         point[0] += delta[0];
         point[1] += delta[1];
@@ -611,10 +656,10 @@ fn vary<L: Location + ?Sized>(
 /// returns its phantom points. O(min(w, limit)) for the w work units of
 /// its tree: its visits, records, and points read, the d × p points moved
 /// for p points and d levels at most, and its `gvar` work.
-fn load_glyph<L: Location + ?Sized>(
+fn load_glyph(
     source: &Source,
     glyph: u16,
-    location: &L,
+    coords: &[i32],
     depth: u32,
     scratch: &mut Scratch,
     budget: &mut Budget,
@@ -629,7 +674,7 @@ fn load_glyph<L: Location + ?Sized>(
         vary(
             source,
             glyph,
-            location,
+            coords,
             &mut scratch.own,
             &[],
             &mut scratch.deltas,
@@ -639,7 +684,7 @@ fn load_glyph<L: Location + ?Sized>(
     };
     let [x_min, _, _, y_max] = data.bounds.map(f32::from);
     if data.contours >= 0 {
-        return simple(source, glyph, location, &data, scratch, budget);
+        return simple(source, glyph, coords, &data, scratch, budget);
     }
     if depth >= MAX_DEPTH {
         return Err(Error::Limit("composite depth"));
@@ -655,7 +700,7 @@ fn load_glyph<L: Location + ?Sized>(
     vary(
         source,
         glyph,
-        location,
+        coords,
         &mut scratch.own,
         &[],
         &mut scratch.deltas,
@@ -670,14 +715,7 @@ fn load_glyph<L: Location + ?Sized>(
             continue;
         }
         let start = scratch.points.len();
-        let own_phantoms = load_glyph(
-            source,
-            component.glyph,
-            location,
-            depth + 1,
-            scratch,
-            budget,
-        )?;
+        let own_phantoms = load_glyph(source, component.glyph, coords, depth + 1, scratch, budget)?;
         if component.gives_metrics() {
             phantoms = own_phantoms;
         }
@@ -707,10 +745,10 @@ fn phantom_points(own: &[Point]) -> [Point; 4] {
 /// points and contour ends to `scratch`, its flags at its points'
 /// indices, and returns its phantom points. O(c + p + g) for c contours,
 /// p points, and g units of `gvar` work, within the limit.
-fn simple<L: Location + ?Sized>(
+fn simple(
     source: &Source,
     glyph: u16,
-    location: &L,
+    coords: &[i32],
     data: &glyf::Glyph,
     scratch: &mut Scratch,
     budget: &mut Budget,
@@ -730,7 +768,7 @@ fn simple<L: Location + ?Sized>(
         vary(
             source,
             glyph,
-            location,
+            coords,
             &mut points[base..],
             &scratch.own_ends,
             &mut scratch.deltas,

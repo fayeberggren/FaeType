@@ -1,22 +1,19 @@
-//! A face's glyphs as a conversion reads them: each outline at the default
-//! location, and what every region of its variations adds to it.
-//!
-//! An outline is linear in the scalars of its regions, so FæType's own
-//! decoders give a region's part: the outline drawn with that region's
-//! scalar 1 and the others 0, less the default one.
+//! A face's glyphs as a conversion takes them: each outline at the default
+//! location with what every region of its variations adds to it, and its
+//! metrics.
 
-use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
-use super::variations::{Region, Regions};
+use super::layers::{self, Contours, Layers, POINTS};
+use super::variations::{Regions, axis};
 use crate::container::Sfnt;
 use crate::flatten::{Polygons, flatten_within};
 use crate::outline::cff::{CFF_STACK, CFF2_STACK};
-use crate::outline::{Command, Hints, IDENTITY, MAX_WORK, Pen, Point, Work, cff, glyf};
+use crate::outline::{Command, Point, Work, cff, glyf, limit};
 use crate::overlap::Sweep;
 use crate::tables::cff::Cff;
 use crate::tables::glyf::Loca;
-use crate::tables::gvar::{Gvar, Location};
+use crate::tables::gvar::Gvar;
 use crate::tables::metrics::{Head, Header, Metrics, Vorg, glyph_count};
 use crate::tables::var::{self, Fvar, Store};
 use crate::tables::{Error, Result, Tag};
@@ -25,8 +22,8 @@ use crate::tables::{Error, Result, Tag};
 /// operands of its operator.
 const MAX_REGIONS: usize = CFF2_STACK - 1 - CFF_STACK;
 
-/// The most points of a glyph over all its layers.
-const MAX_LAYERED: usize = 1 << 23;
+/// The most units per em a font may have.
+const MAX_UNITS: u16 = 1 << 14;
 
 /// The most points an outline is flattened to for the overlap test.
 const MAX_FLAT: usize = 1 << 20;
@@ -59,6 +56,10 @@ pub struct Shape {
     /// The points at the default location, then for each of `regions` how
     /// far it moves each of them.
     pub layers: Vec<Vec<Point>>,
+    /// The two points of a layer, which may be one, halfway between which
+    /// each point of the verbs lies; none where the layers have the verbs'
+    /// own.
+    pub halves: Vec<[u32; 2]>,
     pub regions: Vec<u16>,
     /// For each of `regions`, those before it that apply at its peak, by their
     /// place, and how far.
@@ -66,60 +67,36 @@ pub struct Shape {
 }
 
 impl Shape {
-    /// `layers`, which are the shape's own with other points, `scale` times
-    /// as large and on whole numbers; and their regions, without those that
-    /// move nothing. The default outline is on the nearest, and each region's
-    /// part takes the outline at the region's peak, where those before it
-    /// apply as far as they do, to the nearest as well. So a point is off by
-    /// half a unit at each peak, however many regions have a part there, and
-    /// by no more between two. O(p × r²) for p points and r regions.
-    pub fn on_grid(
-        &self,
-        layers: Vec<Vec<[f64; 2]>>,
-        scale: f64,
-    ) -> (Vec<Vec<[i32; 2]>>, Vec<u16>) {
-        let mut regions = Vec::new();
-        let mut whole_layers = Vec::with_capacity(layers.len());
-        // How far each layer so far is from its places.
-        let mut left: Vec<Vec<[f64; 2]>> = Vec::with_capacity(layers.len());
-        for (at, mut layer) in layers.into_iter().enumerate() {
-            for value in layer.as_flattened_mut() {
-                *value *= scale;
-            }
-            let mut due = layer.clone();
-            if at > 0 {
-                let before = self.shares[at - 1].iter();
-                let before = before.map(|&(place, share)| (place + 1, share));
-                for (place, share) in before.chain([(0, 1.0)]) {
-                    let due = due.as_flattened_mut().iter_mut();
-                    for (due, left) in due.zip(left[place].as_flattened()) {
-                        *due += left * f64::from(share);
-                    }
-                }
-            }
-            let mut whole_layer = vec![[0; 2]; layer.len()];
-            let wholes = whole_layer.as_flattened_mut().iter_mut();
-            let values = wholes.zip(due.as_flattened());
-            for ((whole, due), left) in values.zip(layer.as_flattened_mut()) {
-                // Halves upward, as `tables::round` has them.
-                *whole = (due + 0.5).floor() as i32;
-                *left -= f64::from(*whole);
-            }
-            left.push(layer);
-            if at == 0 {
-                whole_layers.push(whole_layer);
-            } else if whole_layer.iter().any(|by| *by != [0; 2]) {
-                whole_layers.push(whole_layer);
-                regions.push(self.regions[at - 1]);
-            }
+    /// The first `count` points of the verbs in `layer`, none farther from the
+    /// origin than a face's may lie. O(count).
+    pub fn points(&self, layer: usize, count: usize) -> Vec<Point> {
+        let points = &self.layers[layer];
+        let limit = limit(MAX_UNITS);
+        let near = |point: Point| point.map(|value| value.clamp(-limit, limit));
+        if self.halves.is_empty() {
+            return points[..count].iter().copied().map(near).collect();
         }
-        (whole_layers, regions)
+        let halves = self.halves[..count].iter().map(|&[a, b]| {
+            let [a, b] = [a, b].map(|number| points[number as usize]);
+            near([(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5])
+        });
+        halves.collect()
+    }
+
+    /// The points of its verbs. O(1).
+    pub fn count(&self) -> usize {
+        if self.halves.is_empty() {
+            self.layers[0].len()
+        } else {
+            self.halves.len()
+        }
     }
 
     /// Its outline at the default location, or, for a `layer` after that,
     /// where the layer's region alone applies, whole. O(p) for p points.
     fn commands(&self, layer: usize) -> Vec<Command> {
-        let mut points = self.layers[0].iter().zip(&self.layers[layer]);
+        let [default, moved] = [0, layer].map(|layer| self.points(layer, self.count()));
+        let mut points = default.iter().zip(&moved);
         let mut next = || {
             let (from, by) = points.next().expect("a point for each verb");
             if layer == 0 {
@@ -139,6 +116,68 @@ impl Shape {
     }
 }
 
+/// A shape's layers on whole numbers, one after another. The default outline
+/// is on the nearest, and each region's part takes the outline at the region's
+/// peak, where those before it apply as far as they do, to the nearest as
+/// well. So a point is off by half a unit at each peak, however many regions
+/// have a part there, and by no more between two.
+#[derive(Debug)]
+pub struct Grid<'a> {
+    shares: &'a [Vec<(usize, f32)>],
+    /// How far each layer so far is from its places, nothing for one that
+    /// lies on them.
+    left: Vec<Vec<Point>>,
+}
+
+impl<'a> Grid<'a> {
+    pub fn new(shape: &'a Shape) -> Grid<'a> {
+        Grid {
+            shares: &shape.shares,
+            left: Vec::with_capacity(shape.layers.len()),
+        }
+    }
+
+    /// The next layer, its points at `places`, on whole numbers; `None` for a
+    /// region's that moves nothing. The work joins `work`. O(p × (s + 1)) for p
+    /// points and the s regions before it that apply at its peak.
+    pub fn next(&mut self, places: Vec<[f64; 2]>, work: &mut u64) -> Option<Vec<[i32; 2]>> {
+        let at = self.left.len();
+        let before = if at > 0 {
+            &self.shares[at - 1][..]
+        } else {
+            &[]
+        };
+        let before = before.iter().map(|&(place, share)| (place + 1, share));
+        let default = (at > 0).then_some((0, 1.0));
+        // What those before leave at this one's peak.
+        let mut due: Vec<Point> = vec![[0.0; 2]; places.len()];
+        let mut parts = 4;
+        for (place, share) in before.chain(default) {
+            parts += usize::from(!self.left[place].is_empty());
+            let due = due.as_flattened_mut().iter_mut();
+            for (due, left) in due.zip(self.left[place].as_flattened()) {
+                *due += left * share;
+            }
+        }
+        *work += (parts * places.len()) as u64 / POINTS;
+        // Halves upward, as `tables::round` has them.
+        let whole = |(place, due): (&[f64; 2], &Point)| {
+            [0, 1].map(|axis| (place[axis] + f64::from(due[axis]) + 0.5).floor() as i32)
+        };
+        let wholes: Vec<[i32; 2]> = places.iter().zip(&due).map(whole).collect();
+        let left = places
+            .iter()
+            .zip(&wholes)
+            .map(|(place, whole)| [0, 1].map(|axis| (place[axis] - f64::from(whole[axis])) as f32));
+        let mut left: Vec<Point> = left.collect();
+        if left.iter().all(|left| *left == [0.0; 2]) {
+            left.clear();
+        }
+        self.left.push(left);
+        (at == 0 || wholes.iter().any(|by| *by != [0; 2])).then_some(wholes)
+    }
+}
+
 /// Where a glyph is placed, and how that varies.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Placement {
@@ -147,7 +186,58 @@ pub struct Placement {
     pub origin: Option<f32>,
     /// How far each region moves the horizontal advance, the vertical
     /// origin, and the vertical advance.
-    pub moves: Vec<(u16, [f32; 3])>,
+    pub moves: BTreeMap<u16, [f32; 3]>,
+}
+
+impl Placement {
+    /// Adds the `deltas` that a table's regions, which have the numbers
+    /// `regions`, give the metric at `place`. O(d × log d) for d deltas.
+    fn vary(&mut self, place: usize, deltas: Vec<(usize, f32)>, regions: &[Option<u16>]) {
+        for (region, delta) in deltas {
+            if let Some(Some(region)) = regions.get(region) {
+                self.moves.entry(*region).or_default()[place] += delta;
+            }
+        }
+    }
+}
+
+/// The order of an outline's regions: those that restrict fewer axes first, and
+/// of these the wider.
+#[derive(Debug, Default)]
+struct Order {
+    /// The regions as the outline had them.
+    regions: Vec<u16>,
+    /// Their places there, in order, and the [`Shape::shares`] of each.
+    places: Vec<usize>,
+    shares: Vec<Vec<(usize, f32)>>,
+}
+
+impl Order {
+    /// That of `regions`, by their numbers in `all`. O(r² × a) for r regions of
+    /// a axes.
+    fn new(all: &Regions, regions: &[u16]) -> Order {
+        let mut places: Vec<usize> = (0..regions.len()).collect();
+        places.sort_by_cached_key(|&at| {
+            let region = all.get(regions[at]);
+            let restricted = region.iter().filter(|axis| axis[1] != 0).count();
+            let sum = |of: fn(&[i16; 3]) -> i32| -region.iter().map(of).sum::<i32>();
+            let wide = sum(|&[start, _, end]| i32::from(end) - i32::from(start));
+            let far = sum(|axis| i32::from(axis[1]).abs());
+            (restricted, wide, far, regions[at])
+        });
+        let shares = places.iter().enumerate().map(|(place, &at)| {
+            let before = places[..place].iter().enumerate();
+            before
+                .map(|(place, &other)| (place, all.share(regions[other], regions[at])))
+                .filter(|(_, share)| *share != 0.0)
+                .collect()
+        });
+        Order {
+            regions: regions.to_vec(),
+            shares: shares.collect(),
+            places,
+        }
+    }
 }
 
 /// A face's outlines and metrics.
@@ -164,15 +254,24 @@ pub struct Glyphs<'a> {
     pub still: usize,
     /// The bounds of the font's glyphs, as `head` gives them.
     pub bounds: [i16; 4],
+    /// The outline of the last glyph read, `None` where it has none that can be
+    /// read.
+    pub shape: Option<Shape>,
     source: Source<'a>,
     /// `VVAR` read as `HVAR` is, for its advances.
-    vvar: Option<var::Metrics<'a>>,
+    vvar: Option<Numbered<var::Metrics<'a>>>,
     /// The work that may still be spent.
     work: &'a mut u64,
-    commands: Vec<Command>,
+    layers: Layers,
+    /// The order of the last outline's regions.
+    order: Order,
     polygons: Polygons,
     sweep: Sweep,
 }
+
+/// A table with deltas by region, and the font's number for each region of its
+/// store, `None` for one that applies nowhere.
+type Numbered<T> = (T, Vec<Option<u16>>);
 
 enum Source<'a> {
     Glyf {
@@ -182,75 +281,41 @@ enum Source<'a> {
     Cff {
         data: &'a [u8],
         cff: Cff,
-        store: Option<Store<'a>>,
+        store: Option<Numbered<Store<'a>>>,
         vorg: Option<Vorg<'a>>,
-        hvar: Option<var::Metrics<'a>>,
+        hvar: Option<Numbered<var::Metrics<'a>>>,
         /// `VVAR`'s vertical origins.
-        origins: Option<var::Metrics<'a>>,
+        origins: Option<Numbered<var::Metrics<'a>>>,
         scratch: Box<cff::Scratch>,
     },
 }
 
-/// A location where one region alone applies, whole.
-struct Only<'a>(&'a Region);
-
-/// The default location, which notes every region asked for.
-struct Noting<'a> {
+/// `table` with the numbers in `regions` of those of its `store`, where one
+/// that restricts an axis past the font's `axes` applies nowhere. O(r × a) for r
+/// regions of a axes.
+fn numbered<T>(
+    table: Option<T>,
+    store: impl Fn(&T) -> &Store,
     axes: usize,
-    found: &'a RefCell<BTreeSet<Region>>,
-}
-
-/// An axis of a region, 0 whole where its peak is, as it then restricts
-/// nothing. O(1).
-fn axis([start, peak, end]: [i16; 3]) -> [i16; 3] {
-    if peak == 0 {
-        [0; 3]
-    } else {
-        [start, peak, end]
-    }
-}
-
-/// An axis of a region that `gvar` gives, whose values are 16-bit ones.
-fn tuple_axis(values: [i32; 3]) -> [i16; 3] {
-    axis(values.map(|value| value as i16))
-}
-
-impl Location for Only<'_> {
-    fn axes(&self) -> usize {
-        self.0.len()
-    }
-
-    fn scalar(&self, region: impl Iterator<Item = [i32; 3]>) -> f32 {
-        let same = region.map(tuple_axis).eq(self.0.iter().copied());
-        f32::from(u8::from(same))
-    }
-}
-
-impl Location for Noting<'_> {
-    fn axes(&self) -> usize {
-        self.axes
-    }
-
-    fn scalar(&self, region: impl Iterator<Item = [i32; 3]>) -> f32 {
-        self.found
-            .borrow_mut()
-            .insert(region.map(tuple_axis).collect());
-        0.0
-    }
-}
-
-/// The region with number `index` of `store` over `axes` axes, `None` for
-/// one that applies nowhere, which restricts an axis the font has not.
-fn store_region(store: &Store, index: usize, axes: usize) -> Option<Region> {
-    let bytes = store.region(index)?.as_chunks::<6>().0;
-    let mut region: Vec<[i16; 3]> = (bytes.iter())
-        .map(|&[a, b, c, d, e, f]| axis([[a, b], [c, d], [e, f]].map(i16::from_be_bytes)))
-        .collect();
-    if region.iter().skip(axes).any(|axis| axis[1] != 0) {
-        return None;
-    }
-    region.resize(axes, [0; 3]);
-    Some(region.into())
+    regions: &mut Regions,
+) -> Result<Option<Numbered<T>>> {
+    let Some(table) = table else {
+        return Ok(None);
+    };
+    let store = store(&table);
+    let number = |index| {
+        let bytes = store.region(index).unwrap_or_default().as_chunks::<6>().0;
+        let mut region: Vec<[i16; 3]> = (bytes.iter())
+            .map(|&[a, b, c, d, e, f]| axis([[a, b], [c, d], [e, f]].map(i16::from_be_bytes)))
+            .collect();
+        if region.iter().skip(axes).any(|axis| axis[1] != 0) {
+            return Ok(None);
+        }
+        region.resize(axes, [0; 3]);
+        regions.id(region.into()).map(Some)
+    };
+    let numbers: Result<Vec<Option<u16>>> = (0..store.region_count()).map(number).collect();
+    Ok(Some((table, numbers?)))
 }
 
 impl<'a> Glyphs<'a> {
@@ -274,6 +339,7 @@ impl<'a> Glyphs<'a> {
         let axes = fvar.map_or(0, |fvar| fvar.axes.len());
         let varied = |tag| table(tag).filter(|_| axes > 0);
         let vvar = varied(b"VVAR").filter(|vvar| vmtx.is_some() && var::Metrics::new(vvar).is_ok());
+        let mut regions = Regions::default();
         let source = if cff {
             let (data, cff2) = match table(b"CFF2") {
                 Some(data) => (data, true),
@@ -281,13 +347,16 @@ impl<'a> Glyphs<'a> {
             };
             let cff = Cff::parse(data, cff2)?;
             let store = cff.variation_store(data).filter(|_| axes > 0);
+            let store = store.and_then(|store| Store::new(store).ok());
+            let hvar = varied(b"HVAR").and_then(|hvar| var::Metrics::new(hvar).ok());
+            let origins = vvar.and_then(var::Metrics::origins);
             Source::Cff {
                 data,
                 cff,
-                store: store.and_then(|store| Store::new(store).ok()),
+                store: numbered(store, |store| store, axes, &mut regions)?,
                 vorg: table(b"VORG").and_then(|vorg| Vorg::new(vorg).ok()),
-                hvar: varied(b"HVAR").and_then(|hvar| var::Metrics::new(hvar).ok()),
-                origins: vvar.and_then(var::Metrics::origins),
+                hvar: numbered(hvar, |hvar| &hvar.store, axes, &mut regions)?,
+                origins: numbered(origins, |origins| &origins.store, axes, &mut regions)?,
                 scratch: Box::default(),
             }
         } else {
@@ -316,20 +385,23 @@ impl<'a> Glyphs<'a> {
         if count == 0 {
             return Err(Error::Malformed("no glyphs"));
         }
+        let vvar = vvar.and_then(|vvar| var::Metrics::new(vvar).ok());
         Ok(Glyphs {
             count,
             units_per_em: head.units_per_em,
             axes,
-            regions: Regions::default(),
+            vvar: numbered(vvar, |vvar| &vvar.store, axes, &mut regions)?,
+            regions,
             hmtx,
             vmtx,
             hinted: false,
             still: 0,
             bounds: head.bounds,
+            shape: None,
             source,
-            vvar: vvar.and_then(|vvar| var::Metrics::new(vvar).ok()),
             work,
-            commands: Vec::new(),
+            layers: Layers::default(),
+            order: Order::default(),
             polygons: Polygons::default(),
             sweep: Sweep::default(),
         })
@@ -343,325 +415,166 @@ impl<'a> Glyphs<'a> {
         Ok(())
     }
 
-    /// Draws `glyph` of a `glyf` face at `location`, and says whether it
-    /// could. O(w) for w units of [`Work`].
-    fn draw_glyf(&mut self, glyph: u16, location: &impl Location) -> Result<bool> {
-        let Source::Glyf { source, scratch } = &mut self.source else {
-            unreachable!("glyf outlines");
-        };
-        self.commands.clear();
-        let mut pen = Pen::new(&mut self.commands, IDENTITY, self.units_per_em);
-        let mut work = Work::new(MAX_WORK);
-        let drawn = glyf::outline(source, glyph, location, scratch, &mut pen, &mut work);
-        self.charge(work.spent)?;
-        Ok(drawn.is_ok())
-    }
-
-    /// Draws `glyph` of a CFF face with its CFF2 store's regions at
-    /// `scalars`, and says whether it could. O(w) for w units of [`Work`].
-    fn draw_cff(&mut self, glyph: u16, scalars: &[f32]) -> Result<bool> {
-        let Source::Cff {
-            data,
-            cff,
-            store,
-            scratch,
-            ..
-        } = &mut self.source
-        else {
-            unreachable!("CFF outlines");
-        };
-        let source = cff::Source {
-            data,
-            cff,
-            store: *store,
-            scalars,
-        };
-        self.commands.clear();
-        let mut pen = Pen::new(&mut self.commands, IDENTITY, self.units_per_em);
-        let (mut hints, mut work) = (Hints::default(), Work::new(MAX_WORK));
-        let drawn = cff::outline_into(&source, glyph, &mut hints, scratch, &mut pen, &mut work);
-        self.hinted |= !hints.stems.is_empty();
-        self.charge(work.spent)?;
-        Ok(drawn.is_ok())
-    }
-
-    /// The points of the commands drawn. O(c) for c commands.
-    fn points(&self) -> Vec<Point> {
-        let mut points = Vec::with_capacity(self.commands.len());
-        for command in &self.commands {
-            match *command {
-                Command::Close => {}
-                Command::Move(p) | Command::Line(p) => points.push(p),
-                Command::Quad(c, p) => points.extend([c, p]),
-                Command::Cubic(c, d, p) => points.extend([c, d, p]),
-            }
-        }
-        points
-    }
-
-    /// Adds what the commands drawn move of `shape` to its layer of
-    /// `region`, and says whether they have its points and it has room for
-    /// them. O(p + r) for p points and r regions.
-    fn layer(&mut self, shape: &mut Shape, region: Region) -> Result<bool> {
-        let mut points = self.points();
-        let default = &shape.layers[0];
-        if points.len() != default.len() {
-            return Ok(false);
-        }
-        for (point, default) in points.iter_mut().zip(default) {
-            *point = [point[0] - default[0], point[1] - default[1]];
-        }
-        if points.iter().all(|point| *point == [0.0; 2]) {
-            return Ok(true);
-        }
-        let id = self.regions.id(region)?;
-        if let Some(at) = shape.regions.iter().position(|&other| other == id) {
-            let layer = shape.layers[at + 1].iter_mut().flatten();
-            for (sum, delta) in layer.zip(points.iter().flatten()) {
-                *sum += delta;
-            }
-            return Ok(true);
-        }
-        if shape.regions.len() == MAX_REGIONS
-            || points.len() * (shape.layers.len() + 1) > MAX_LAYERED
-        {
-            return Ok(false);
-        }
-        shape.layers.push(points);
-        shape.regions.push(id);
-        Ok(true)
-    }
-
-    /// The outline of `glyph`, `None` where it has none that can be read.
-    /// An outline with more regions than there is room for, or that is no sum
-    /// of its regions' parts, as one with a blend of blends is not, comes
-    /// without them, and [`Glyphs::still`] counts it.
-    /// O(r × (w + r × a)) for its r regions of a axes and w units of [`Work`].
-    pub fn shape(&mut self, glyph: u16) -> Result<Option<Shape>> {
-        let found = RefCell::default();
-        let axes = self.axes;
-        let noting = Noting {
-            axes,
-            found: &found,
-        };
-        let store = match self.source {
-            Source::Glyf { .. } => None,
-            Source::Cff { store, .. } => Some(store),
-        };
-        let drawn = match store {
-            None => self.draw_glyf(glyph, &noting)?,
-            Some(_) => self.draw_cff(glyph, &[])?,
-        };
-        if !drawn {
-            return Ok(None);
-        }
-        let verbs = self.commands.iter().filter_map(|command| {
-            Some(match command {
-                Command::Close => return None,
-                Command::Move(_) => Verb::Move,
-                Command::Line(_) => Verb::Line,
-                Command::Quad(..) => Verb::Quad,
-                Command::Cubic(..) => Verb::Cubic,
-            })
-        });
-        let mut shape = Shape {
-            verbs: verbs.collect(),
-            layers: vec![self.points()],
-            ..Shape::default()
-        };
-        let mut whole = true;
-        for region in found.into_inner() {
-            whole = self.draw_glyf(glyph, &Only(&region))? && self.layer(&mut shape, region)?;
-            if !whole {
-                break;
-            }
-        }
-        if let Some(Some(store)) = store {
-            let mut scalars = vec![0.0; store.region_count()];
-            let mut halves = scalars.clone();
-            for index in 0..scalars.len() {
-                let Some(region) = store_region(&store, index, axes) else {
-                    continue;
-                };
-                scalars[index] = 1.0;
-                let drawn = self.draw_cff(glyph, &scalars)?;
-                scalars[index] = 0.0;
-                halves[index] = 0.5;
-                whole = drawn && self.layer(&mut shape, region)?;
-                if !whole {
-                    break;
-                }
-            }
-            if whole && !shape.regions.is_empty() {
-                whole = self.draw_cff(glyph, &halves)? && self.halfway(&shape);
-            }
-        }
-        if !whole {
-            shape.layers.truncate(1);
-            shape.regions.clear();
-            self.still += 1;
-        }
-        self.order(&mut shape)?;
-        Ok(Some(shape))
-    }
-
-    /// Whether the points of the commands drawn are those of `shape` where
-    /// every region applies by half. O(p × r) for p points and r regions.
-    fn halfway(&self, shape: &Shape) -> bool {
-        let points = self.points();
-        points.len() == shape.layers[0].len()
-            && points.iter().enumerate().all(|(at, point)| {
-                [0, 1].iter().all(|&axis| {
-                    let parts = shape.layers[1..].iter().map(|layer| layer[at][axis] / 2.0);
-                    let sum = shape.layers[0][at][axis] + parts.sum::<f32>();
-                    (sum - point[axis]).abs() < 0.25
-                })
-            })
-    }
-
-    /// Orders the regions of `shape`, those that restrict fewer axes first and
-    /// of these the wider, and finds their shares. O(r² × a) for r regions of a
+    /// Reads `glyph` into [`Glyphs::shape`], and returns where it is placed. An
+    /// outline with more regions than there is room for, or whose variations
+    /// [`Layers::still`] leaves out, comes at the default location alone, and
+    /// [`Glyphs::still`] counts it. O(w + p × l + r × (r × a + log r)) for w
+    /// units of the decoder's work, p points in l layers, and r regions of a
     /// axes.
-    fn order(&mut self, shape: &mut Shape) -> Result<()> {
-        let mut order: Vec<usize> = (0..shape.regions.len()).collect();
-        order.sort_by_cached_key(|&at| {
-            let id = shape.regions[at];
-            let region = self.regions.get(id);
-            let restricted = region.iter().filter(|axis| axis[1] != 0).count();
-            let sum = |of: fn(&[i16; 3]) -> i32| -region.iter().map(of).sum::<i32>();
-            let wide = sum(|&[start, _, end]| i32::from(end) - i32::from(start));
-            (restricted, wide, sum(|axis| i32::from(axis[1]).abs()), id)
-        });
-        let take = |at: &usize| std::mem::take(&mut shape.layers[at + 1]);
-        let layers: Vec<Vec<Point>> = order.iter().map(take).collect();
-        shape.layers.truncate(1);
-        shape.layers.extend(layers);
-        shape.regions = order.iter().map(|&at| shape.regions[at]).collect();
-        self.charge((order.len() * order.len() * self.axes) as u64)?;
-        let shares = shape.regions.iter().enumerate().map(|(at, &region)| {
-            let before = shape.regions[..at].iter().enumerate();
-            before
-                .map(|(place, &other)| (place, self.regions.share(other, region)))
-                .filter(|(_, share)| *share != 0.0)
-                .collect()
-        });
-        shape.shares = shares.collect();
-        let shares: usize = shape.shares.iter().map(Vec::len).sum();
-        self.charge((shares * shape.layers[0].len()) as u64)
-    }
-
-    /// Whether contours of `shape` overlap, at the default location or where
-    /// any one region applies whole, by FæType's own test on it at a font
-    /// unit a pixel, for which one of more than [`MAX_FLAT`] points does.
-    /// O(as for [`Sweep::overlaps`]) for each layer.
-    pub fn overlaps(&mut self, shape: &Shape) -> Result<bool> {
-        for layer in 0..shape.layers.len() {
-            self.polygons.clear();
-            let flat = flatten_within(&shape.commands(layer), &mut self.polygons, MAX_FLAT);
-            let (overlap, work) = match flat {
-                Some(_) => self.sweep.overlaps(&self.polygons, u64::MAX),
-                None => (true, 0),
-            };
-            self.charge(work + flat.unwrap_or(MAX_FLAT) as u64)?;
-            if overlap {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// The horizontal advance, vertical origin, and vertical advance that
-    /// the phantom points of `glyph` give at `location`, 0 where they cannot
-    /// be read. O(w) for w units of [`Work`].
-    fn phantoms(&mut self, glyph: u16, location: &impl Location) -> Result<[f32; 3]> {
-        let Source::Glyf { source, scratch } = &mut self.source else {
-            unreachable!("glyf outlines");
-        };
-        let mut work = Work::new(MAX_WORK);
-        let phantoms = glyf::phantoms(source, glyph, location, scratch, &mut work);
-        self.charge(work.spent)?;
-        let [left, right, top, bottom] = phantoms.unwrap_or_default();
-        Ok([right[0] - left[0], top[1], top[1] - bottom[1]])
-    }
-
-    /// Where `glyph` is placed. O(r × w) for its r regions and w units of
-    /// [`Work`], or for r regions of a table of metrics and the w ≤ r it sums
-    /// for a glyph.
-    pub fn placement(&mut self, glyph: u16) -> Result<Placement> {
+    pub fn read(&mut self, glyph: u16) -> Result<Placement> {
+        self.shape = None;
         let mut placement = Placement {
             advance: self.hmtx.advance(glyph),
             ..Placement::default()
         };
-        let (axes, vvar) = (self.axes, self.vvar);
-        let (hvar, origins) = match &self.source {
+        let mut work = Work::new(*self.work);
+        let layers = &mut self.layers;
+        let drawn = match &mut self.source {
+            Source::Glyf { source, scratch } => {
+                let mut reader = layers::Glyf {
+                    source,
+                    scratch,
+                    regions: &mut self.regions,
+                    layers,
+                    budget: glyf::Budget::new(work),
+                };
+                let read = reader.read(glyph);
+                work = reader.budget.work;
+                let (contours, phantoms) = match read {
+                    Ok((contours, phantoms)) => (Some(contours), phantoms),
+                    Err(_) => {
+                        let still = glyf::Source {
+                            gvar: None,
+                            ..*source
+                        };
+                        let own = glyf::phantoms(&still, glyph, &[], scratch, &mut work);
+                        (None, vec![own.unwrap_or_default()])
+                    }
+                };
+                placement.origin = self.vmtx.map(|_| phantoms[0][2][1]);
+                for (&region, own) in layers.regions.iter().zip(&phantoms[1..]) {
+                    let [left, right, top, bottom] = own;
+                    // The vertical advances of a VVAR are the ones that count.
+                    let height = match self.vvar {
+                        Some(_) => 0.0,
+                        None => top[1] - bottom[1],
+                    };
+                    (placement.moves).insert(region, [right[0] - left[0], top[1], height]);
+                }
+                contours
+            }
             Source::Cff {
+                data,
+                cff,
+                store,
                 vorg,
                 hvar,
                 origins,
-                ..
+                scratch,
             } => {
                 let vorg = vorg.filter(|_| self.vmtx.is_some());
                 placement.origin = vorg.map(|vorg| vorg.origin(glyph).into());
-                (*hvar, *origins)
-            }
-            Source::Glyf { .. } => {
-                let found = RefCell::default();
-                let noting = Noting {
-                    axes,
-                    found: &found,
+                if let Some((hvar, regions)) = hvar {
+                    placement.vary(0, hvar.deltas(glyph), regions);
+                }
+                if let Some((origins, regions)) = origins {
+                    placement.vary(1, origins.deltas(glyph), regions);
+                }
+                let (store, regions) = match store {
+                    Some((store, regions)) => (Some(*store), &regions[..]),
+                    None => (None, &[][..]),
                 };
-                let base = self.phantoms(glyph, &noting)?;
-                placement.origin = self.vmtx.map(|_| base[1]);
-                for region in found.into_inner() {
-                    let there = self.phantoms(glyph, &Only(&region))?;
-                    let mut moves = [0, 1, 2].map(|i| there[i] - base[i]);
-                    if vvar.is_some() {
-                        // Its vertical advances are the ones that count.
-                        moves[2] = 0.0;
+                let source = cff::Source {
+                    data,
+                    cff,
+                    store,
+                    scalars: &[],
+                };
+                let read = layers::Cff::read(&source, glyph, regions, layers, scratch, &mut work);
+                read.ok().map(|(verbs, hinted)| {
+                    self.hinted |= hinted;
+                    Contours {
+                        verbs,
+                        points: Vec::new(),
                     }
-                    if moves != [0.0; 3] {
-                        placement.moves.push((self.regions.id(region)?, moves));
-                    }
-                }
-                (None, None)
+                })
             }
         };
-        let moved = |place: usize, scalars: &[f32]| match place {
-            0 => hvar.map_or(0.0, |hvar| hvar.advance(glyph, scalars)),
-            1 => origins.map_or(0.0, |origins| origins.advance(glyph, scalars)),
-            _ => vvar.map_or(0.0, |vvar| vvar.advance(glyph, scalars)),
+        if let Some((vvar, regions)) = &self.vvar {
+            placement.vary(2, vvar.deltas(glyph), regions);
+        }
+        placement.moves.retain(|_, by| *by != [0.0; 3]);
+        self.charge(work.spent)?;
+        let Some(contours) = drawn else {
+            return Ok(placement);
         };
-        let stores = [
-            hvar.map(|hvar| hvar.store),
-            origins.map(|origins| origins.store),
-            vvar.map(|vvar| vvar.store),
-        ];
-        for (place, store) in stores.into_iter().enumerate() {
-            let Some(store) = store else {
-                continue;
-            };
-            let count = store.region_count();
-            self.charge((count * store.max_regions()) as u64)?;
-            let mut scalars = vec![0.0; count];
-            for index in 0..count {
-                scalars[index] = 1.0;
-                let delta = moved(place, &scalars);
-                scalars[index] = 0.0;
-                if delta == 0.0 {
-                    continue;
-                }
-                if let Some(region) = store_region(&store, index, axes) {
-                    let id = self.regions.id(region)?;
-                    let found = placement.moves.iter().position(|&(other, _)| other == id);
-                    let at = found.unwrap_or(placement.moves.len());
-                    if found.is_none() {
-                        placement.moves.push((id, [0.0; 3]));
-                    }
-                    placement.moves[at].1[place] += delta;
-                }
+        let mut shape = Shape {
+            verbs: contours.verbs,
+            halves: contours.points,
+            layers: vec![std::mem::take(&mut self.layers.points[0])],
+            ..Shape::default()
+        };
+        let others = self.layers.points.drain(1..).zip(&self.layers.regions);
+        for (points, &region) in others {
+            if points.iter().any(|by| *by != [0.0; 2]) {
+                shape.layers.push(points);
+                shape.regions.push(region);
             }
         }
+        if shape.regions.len() > MAX_REGIONS {
+            self.layers.still = true;
+            shape.layers.truncate(1);
+            shape.regions.clear();
+        }
+        self.still += usize::from(self.layers.still);
+        self.order(&mut shape)?;
+        self.shape = Some(shape);
         Ok(placement)
+    }
+
+    /// Puts the regions of `shape` in their [`Order`], that of the last outline
+    /// where it had the same, as most of a font's do. O(r + s) for r regions with
+    /// s shares, beside a new order.
+    fn order(&mut self, shape: &mut Shape) -> Result<()> {
+        if self.order.regions != shape.regions {
+            self.order = Order::new(&self.regions, &shape.regions);
+            let count = shape.regions.len();
+            self.charge((count * count * self.axes) as u64 / POINTS)?;
+        }
+        let Order { places, shares, .. } = &self.order;
+        let take = |&at: &usize| std::mem::take(&mut shape.layers[at + 1]);
+        let layers: Vec<Vec<Point>> = places.iter().map(take).collect();
+        shape.layers.truncate(1);
+        shape.layers.extend(layers);
+        shape.regions = places.iter().map(|&at| shape.regions[at]).collect();
+        shape.shares.clone_from(shares);
+        Ok(())
+    }
+
+    /// Whether contours of the glyph read last overlap, at the default location
+    /// or where any one region applies whole, by FæType's own test on it at a
+    /// font unit a pixel, for which one of more than [`MAX_FLAT`] points does.
+    /// O(as for [`Sweep::overlaps`]) for each layer.
+    pub fn overlaps(&mut self) -> Result<bool> {
+        let Some(shape) = self.shape.take() else {
+            return Ok(false);
+        };
+        let mut overlap = false;
+        for layer in 0..shape.layers.len() {
+            self.polygons.clear();
+            let flat = flatten_within(&shape.commands(layer), &mut self.polygons, MAX_FLAT);
+            let (found, work) = match flat {
+                Some(_) => self.sweep.overlaps(&self.polygons, u64::MAX),
+                None => (true, 0),
+            };
+            self.charge(work + flat.unwrap_or(MAX_FLAT) as u64)?;
+            if found {
+                overlap = true;
+                break;
+            }
+        }
+        self.shape = Some(shape);
+        Ok(overlap)
     }
 }
 
@@ -678,7 +591,7 @@ mod tests {
         // of the last, all three before it apply.
         let shape = Shape {
             regions: vec![7, 8, 9],
-            shares: vec![vec![], vec![], vec![(0, 1.0), (1, 0.5)]],
+            shares: vec![vec![], vec![], vec![(0, 1.0), (1, 0.5)], vec![]],
             ..Shape::default()
         };
         let layers = vec![
@@ -687,11 +600,17 @@ mod tests {
             vec![[0.4, -0.4]],
             vec![[0.4; 2]],
         ];
-        let (layers, regions) = shape.on_grid(layers, 1.0);
+        let mut grid = Grid::new(&shape);
+        let wholes = layers.into_iter().map(|layer| grid.next(layer, &mut 0));
+        let wholes: Vec<_> = wholes.map(Option::unwrap).collect();
         // At the peaks the point is at (10,8; −10), (10,8; −10,8), and
         // (11,4; −9,8).
-        assert_eq!(layers, [[[10, -10]], [[1, 0]], [[1, -1]], [[0, 1]]]);
-        assert_eq!(regions, [7, 8, 9]);
+        assert_eq!(wholes, [[[10, -10]], [[1, 0]], [[1, -1]], [[0, 1]]]);
+        assert_eq!(
+            grid.next(vec![[0.0, 0.0]], &mut 0),
+            None,
+            "it moves nothing"
+        );
     }
 
     #[test]
@@ -728,8 +647,9 @@ mod tests {
         );
     }
 
-    /// A font of one glyph, which `regions` regions move, on one axis.
-    fn moved(regions: u16) -> Sfnt<'static> {
+    /// A font of one glyph, which `regions` regions move, on one axis, and of
+    /// the glyph `other`.
+    fn moved(regions: u16, other: &[u8]) -> Sfnt<'static> {
         let data = include_bytes!("../../tests/fonts/ComicMono.ttf");
         let mut face = Sfnt::read(data, 0).unwrap();
         let mut list = Regions::default();
@@ -741,6 +661,7 @@ mod tests {
             layers: vec![vec![[1.0, 0.0]; 3]; ids.len() + 1],
             shares: vec![vec![]; ids.len()],
             regions: ids,
+            ..Shape::default()
         };
         shape.layers[0] = points;
         let (contours, _) = Contours::new(&shape, 0.5, &mut 0).unwrap();
@@ -749,14 +670,18 @@ mod tests {
             .write(&mut glyf, false, &mut Packed::default())
             .unwrap();
         variations.push(&contours, &[]);
+        variations.push(&Contours::none(), &[]);
         let axis = [
             &b"\0\x01\0\0\0\x10\0\x02\0\x01\0\x14\0\0\0\x08"[..],
             b"wght\0\0\0\0\0\0\0\0\0\x01\0\0\0\0\x01\0",
         ];
-        let offsets = [0, glyf.len() as u32];
+        let mut offsets = vec![0, glyf.len() as u32];
+        glyf.extend(other);
+        offsets.push(glyf.len() as u32);
         let mut maxp = face.tables[&Tag::new(b"maxp")].to_vec();
-        maxp[4..6].copy_from_slice(&[0, 1]);
+        maxp[4..6].copy_from_slice(&[0, 2]);
         for (tag, table) in [
+            (b"hmtx", vec![0; face.tables[&Tag::new(b"hmtx")].len()]),
             (b"loca", crate::tables::glyf::loca(&offsets, false).0),
             (b"glyf", glyf),
             (b"gvar", variations.write(&list, 1).0),
@@ -769,18 +694,47 @@ mod tests {
     }
 
     #[test]
+    fn a_composites_parts_vary_with_the_glyph_they_repeat() {
+        // Bounds of 0, then glyph 0 at (10, 20), and again at half its size:
+        // flags 2 for an offset, 0x20 for another part, and 8 for a scale.
+        let header = [&[0xff; 2][..], &[0; 8]].concat();
+        let whole = [0, 0x22, 0, 0, 10, 20];
+        let half = [0, 0x0a, 0, 0, 0, 0, 0x20, 0];
+        let face = moved(2, &[&header[..], &whole, &half].concat());
+        let mut work = u64::MAX;
+        let mut glyphs = Glyphs::new(&face, false, &mut work).unwrap();
+        let [one, two] = [0, 1].map(|glyph| {
+            glyphs.read(glyph).unwrap();
+            glyphs.shape.take().unwrap()
+        });
+        let count = one.count();
+        assert_eq!((two.count(), two.regions.len()), (2 * count, 2));
+        for layer in 0..3 {
+            let points = one.points(layer, count);
+            let [x, y] = if layer == 0 { [10.0, 20.0] } else { [0.0; 2] };
+            let mut parts: Vec<Point> = points.iter().map(|at| [at[0] + x, at[1] + y]).collect();
+            parts.extend(points.iter().map(|at| at.map(|value| value / 2.0)));
+            assert_eq!(two.points(layer, 2 * count), parts);
+        }
+    }
+
+    #[test]
     fn a_glyph_of_more_regions_than_a_blend_takes_stays_still() {
         for (regions, layers, still) in [(464, 465, 0), (465, 1, 1)] {
-            let (face, mut work) = (moved(regions), u64::MAX);
+            let (face, mut work) = (moved(regions, &[]), u64::MAX);
             let mut glyphs = Glyphs::new(&face, false, &mut work).unwrap();
-            let shape = glyphs.shape(0).unwrap().unwrap();
+            let shape = glyphs
+                .read(0)
+                .map(|_| glyphs.shape.take())
+                .unwrap()
+                .unwrap();
             assert_eq!((shape.layers.len(), glyphs.still), (layers, still));
         }
     }
 
     #[test]
     fn vertical_advances_vary_as_vvar_has_them() {
-        let mut face = moved(1);
+        let mut face = moved(1, &[]);
         let (mut store, mut list) = (variations::Store::default(), Regions::default());
         let region = list.id([[0, 1, 0x4000]].into()).unwrap();
         let row = store.row(&[(region, 30)]).unwrap();
@@ -792,7 +746,7 @@ mod tests {
         }
         let mut work = u64::MAX;
         let mut glyphs = Glyphs::new(&face, false, &mut work).unwrap();
-        let moves = glyphs.placement(0).unwrap().moves;
-        assert_eq!(moves, [(0, [0.0, 0.0, 30.0])]);
+        let moves = glyphs.read(0).unwrap().moves;
+        assert_eq!(moves, [(0, [0.0, 0.0, 30.0])].into());
     }
 }

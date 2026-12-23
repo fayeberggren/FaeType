@@ -292,6 +292,18 @@ pub(crate) trait CffSink: Sink {
     /// one. O(1).
     #[inline(always)]
     fn width(&mut self, _operand: f32) {}
+    /// Whether the sink takes the deltas of every `blend` and the operands of
+    /// every operator that clears the stack.
+    const LAYERS: bool = false;
+    /// Takes `deltas` before `blend` adds them to `count` operands, the first
+    /// at `place` on the stack: together for each of these, one for each region
+    /// of the item variation data `vsindex`. O(d) for d deltas.
+    #[inline(always)]
+    fn blend(&mut self, _place: usize, _count: usize, _deltas: &[f32], _vsindex: u16) {}
+    /// Takes an operator, its second byte after 12, and all operands on the
+    /// stack, before it runs: any but `blend`. O(as for the sink).
+    #[inline(always)]
+    fn operator(&mut self, _op: [u8; 2], _operands: &[f32]) {}
     /// Sets the font-unit offset applied to subsequent points. O(1).
     fn set_offset(&mut self, offset: Point);
     /// Number of commands emitted so far, matching [`Pen::len`] so `hintmask`
