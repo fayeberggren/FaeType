@@ -21,7 +21,7 @@ use std::convert::Infallible;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use super::container::{self, Format};
@@ -101,10 +101,6 @@ pub struct Face {
     tables: Ranges,
     /// Whether an outline failure has been logged.
     logged: AtomicBool,
-    /// Its strains, by [`Meter`] ([`Face::strain`]).
-    strain: [AtomicU64; 3],
-    /// [`OK`], [`HOSTILE`], or [`DEAD`], only ever moving forward.
-    state: AtomicU8,
     /// What the shaper keeps for the face, from its first run on.
     shaping: OnceLock<Kept>,
     /// Where a valid `MATH` table lies, found on the first math read.
@@ -112,7 +108,7 @@ pub struct Face {
     /// Where a valid `BASE` table lies, found on its first read.
     base: OnceLock<Option<Range<usize>>>,
     /// The `SVG ` table's documents, each parsed on first use.
-    svg: OnceLock<crate::color::svg::Documents>,
+    svg: crate::color::svg::Documents,
     /// The forms its glyphs take besides outlines, found on the first
     /// glyph drawn through the atlas.
     formats: OnceLock<crate::atlas::Formats>,
@@ -311,12 +307,10 @@ impl Face {
             outlines,
             tables,
             logged: AtomicBool::new(false),
-            strain: Default::default(),
-            state: AtomicU8::new(OK),
             shaping: OnceLock::new(),
             math: OnceLock::new(),
             base: OnceLock::new(),
-            svg: OnceLock::new(),
+            svg: Default::default(),
             formats: OnceLock::new(),
             strikes: OnceLock::new(),
         })
@@ -339,10 +333,9 @@ impl Face {
     }
 
     /// The face's SVG-in-OpenType documents, each parsed on the first
-    /// glyph that needs it. O(r log r) once for r document records.
+    /// glyph that needs it. O(1).
     pub(crate) fn svg_documents(&self) -> &crate::color::svg::Documents {
-        self.svg
-            .get_or_init(|| crate::color::svg::Documents::new(self.font().table(Tag::new(b"SVG "))))
+        &self.svg
     }
 
     /// The forms the face's glyphs take besides their outlines, found on
@@ -362,77 +355,6 @@ impl Face {
     /// name. O(1).
     pub(crate) fn id(&self) -> u64 {
         self.id
-    }
-
-    /// The face's strain, how full its bucket for `meter` is: each event it
-    /// meters adds its work and lets out its drain, the strain never
-    /// falling below 0 ([`Meter`]). Every real font
-    /// measured leaves each at 0. Once one passes [`MAX_STRAIN`] the face is
-    /// hostile for good and draws `.notdef` in place of every glyph, and
-    /// once one passes twice that it rasterises nothing for good
-    /// ([`FaceInstance::raster`]). O(1).
-    pub fn strain(&self, meter: Meter) -> u64 {
-        self.strain[meter as usize].load(Ordering::Relaxed)
-    }
-
-    /// Whether one of the face's strains has ever passed [`MAX_STRAIN`].
-    /// O(1).
-    pub(crate) fn hostile(&self) -> bool {
-        self.state.load(Ordering::Relaxed) >= HOSTILE
-    }
-
-    /// Adds one draw's `work` to the face's strain for `meter` and lets out
-    /// `drain`, never below 0, or, unless it has `drawn` something, no more
-    /// than it adds, so a glyph that draws nothing, asked for anew each
-    /// time, cannot make room for heavy ones; both in the work's own units,
-    /// which it weighs ([`Meter`]). Past [`MAX_STRAIN`] the face turns
-    /// hostile, the first call to take it there logging one line, and past
-    /// twice that dead. O(1), retried while other threads change the strain
-    /// at once.
-    pub(crate) fn strain_by(&self, meter: Meter, work: u64, drain: u64, drawn: bool) {
-        let strain = &self.strain[meter as usize];
-        let drain = if drawn { drain } else { drain.min(work) };
-        let weight = match meter {
-            Meter::Raster => 1,
-            Meter::Picture => 32,
-            Meter::Decode => 16,
-        };
-        let (work, drain) = (work.saturating_mul(weight), drain.saturating_mul(weight));
-        let mut level = strain.load(Ordering::Relaxed);
-        let next = loop {
-            let next = level.saturating_add(work).saturating_sub(drain);
-            if next == level {
-                break next;
-            }
-            match strain.compare_exchange_weak(level, next, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => break next,
-                Err(now) => level = now,
-            }
-        };
-        let state = match next {
-            _ if next > 2 * MAX_STRAIN => DEAD,
-            _ if next > MAX_STRAIN => HOSTILE,
-            _ => return,
-        };
-        if self.state.load(Ordering::Relaxed) < state
-            && self.state.fetch_max(state, Ordering::Relaxed) == OK
-        {
-            let what = match meter {
-                Meter::Raster => "outline rasters",
-                Meter::Picture => "colour pictures",
-                Meter::Decode => "colour glyphs' images",
-            };
-            let (verdict, draws) = if state == DEAD {
-                ("dead", "nothing")
-            } else {
-                ("hostile", ".notdef")
-            };
-            crate::log::line(format_args!(
-                "face {} is {verdict}: its {what} filled their bucket to {next} \
-                 units, so it draws {draws} from now on",
-                self.id
-            ));
-        }
     }
 
     pub fn axes(&self) -> &[Axis] {
@@ -739,8 +661,6 @@ pub struct Scratch {
     /// The last outline load's decoder work.
     work: u64,
     sweep: Sweep,
-    /// The last fitted load's fitting work.
-    fitted: u64,
     /// The strips of the last raster larger than an atlas entry.
     tiling: Tiling,
 }
@@ -755,13 +675,6 @@ impl Scratch {
     /// for what is given without the glyph's outline.
     pub fn work(&self) -> u64 {
         self.work
-    }
-
-    /// The work grid fitting took in the last
-    /// [`FaceInstance::fitted_outline`] with it, as [`fit::fit`] counts it;
-    /// 0 for an unfitted or a failed load.
-    pub fn fitted(&self) -> u64 {
-        self.fitted
     }
 
     /// The stem hints of the last CFF outline loaded with it, at their
@@ -794,13 +707,6 @@ impl Scratch {
 /// The largest side of a glyph's raster, as an `i32`.
 const MAX_RASTER: i32 = raster::MAX_RASTER as i32;
 
-/// What each read of phantom points, for a varied advance without `HVAR` or
-/// a vertical origin without `VORG`, lets out of its face's
-/// [`Meter::Raster`] strain, at most what it adds: 2¹⁹ units, 2¹⁵ of
-/// decoder work. The heaviest read of the real fonts measured, of glyph 380
-/// of Geist Pixel, had it no `HVAR`, takes 8.281.
-const PHANTOM_DRAIN: u64 = 1 << 19;
-
 /// The most decoder work ([`Scratch::work`]) the reference characters of
 /// all of a face's scripts may take at an instance: 2²⁸ units, shared out
 /// evenly ([`FaceInstance::reference_limit`]).
@@ -815,129 +721,30 @@ const MAX_REFERENCE_WORK: u64 = 1 << 28;
 /// `MAX_RASTER`, beyond which a glyph draws nothing anyway.
 pub const MAX_FLATTENED: usize = 1 << 21;
 
-/// The strain past which a face is hostile ([`Face::strain`]): 2³⁰ units
-/// of about 4 instructions beyond what the drains let out. The face draws
-/// `.notdef` in place of every glyph from then on, and rasterises nothing
-/// once a strain passes twice that, which only a `.notdef` heavier than its
-/// drain, or work already under way, can then add.
-pub const MAX_STRAIN: u64 = 1 << 30;
-
-/// The fill work that a refused fill counts for each of its lines in each
-/// row of tiles ([`Tiling::hits`]), which counting it takes at most 206
-/// instructions for.
-const COUNTED: u64 = 64;
-
-/// What a face's strains meter ([`Face::strain`]), each in units of about 4
-/// instructions: a raster's of about 3,5, a picture's of 2,6, and an
-/// image's of at most 5.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Meter {
-    /// Each outline raster, glyph and `.notdef` fallback together, at every
-    /// size: its weighted work ([`RasterWork::weighted`]), letting out
-    /// [`RasterWork::drain`]; and each read of phantom points, for a varied
-    /// advance without `HVAR` or a vertical origin without `VORG`, weighed
-    /// as a raster's load, letting out no more than it adds and at most 2¹⁹.
-    Raster,
-    /// Each colour picture, at every size: 32 for each pixel operation it
-    /// took, at most its limit ([`crate::paint::max_work`]), letting out 32
-    /// for each that [`crate::color::drain`] gives
-    /// ([`crate::color::render`]).
-    Picture,
-    /// Each SVG glyph or colour bitmap drawn, at every size: 16 for each
-    /// unit of its images' reading, decoding, and scaling work
-    /// ([`crate::image::Work`]), letting out 16 × [`MAX_DECODED`].
-    Decode,
+/// The fill work an outline raster at `size` px per em may take
+/// ([`FaceInstance::raster`]): [`raster::max_work`], and past
+/// [`crate::paint::MAX_SIDE`] px per em, where that stops growing, as
+/// many times it as the size is, since an outline's strips grow with
+/// its length. Its walks alone may take [`raster::max_work`] at any
+/// size, which bounds the memory of its tiling. O(1).
+pub fn max_fill(size: f32) -> u64 {
+    let past = f64::from(size.abs()) / f64::from(crate::paint::MAX_SIDE);
+    (raster::max_work(size) as f64 * past.max(1.0)) as u64
 }
 
-impl Meter {
-    pub const ALL: [Meter; 3] = [Meter::Raster, Meter::Picture, Meter::Decode];
-}
-
-/// The work of its images that each SVG glyph or colour bitmap drawn lets
-/// out of its face's [`Meter::Decode`] strain: 2²⁶ units, so a face's
-/// images take at most about 4,8 × 10⁹ instructions a glyph without
-/// filling it ([`crate::image::Work`]). Every PNG of 1.000 × 1.000 pixels,
-/// the largest Fontself asks of a bitmap SVG font's glyphs, keeps 2,1
-/// times or more under it, 16-bit noise with alpha among them, and an
-/// 8-bit photograph with alpha of 1.500 × 1.500 pixels 2,5 times.
-pub const MAX_DECODED: u64 = 1 << 26;
-
-/// A face's states ([`Face::hostile`]): every glyph drawn; `.notdef` in
-/// place of every other glyph, once a strain passes [`MAX_STRAIN`]; and no
-/// raster at all, once one passes twice that.
-const OK: u8 = 0;
-const HOSTILE: u8 = 1;
-const DEAD: u8 = 2;
-
-/// The work one outline raster spent, which a face's strain weighs
-/// ([`Face::strain`]): each part as its own limit counts it and at most
-/// that limit, but for the overlap test, which has none: the points
-/// flattened bound it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RasterWork {
-    /// The outline load's decoder work ([`Scratch::work`]).
-    pub decode: u64,
-    /// The points its flattening sampled, kept or dropped.
-    pub points: u64,
-    /// Its overlap test's work ([`Sweep::overlaps`]).
-    pub overlap: u64,
-    /// Its grid fitting's work under [`Mode::Light`] ([`fit::fit`]).
-    pub fitted: u64,
-    /// Its fill work ([`RasterWork::max_fill`]), or for a fill past its
-    /// limit, which is not made, what counting it took.
-    pub fill: u64,
-}
-
-impl RasterWork {
-    /// Its parts in units of fill work, each weighted by what a unit of it
-    /// retires against one of fill work, about 3,5 instructions: fill +
-    /// 32 × overlap + 16 × (points + decode) + 64 × fitted. O(1).
-    pub fn weighted(&self) -> u64 {
-        let other = self.points.saturating_add(self.decode).saturating_mul(16);
-        self.fill
-            .saturating_add(self.overlap.saturating_mul(32))
-            .saturating_add(other)
-            .saturating_add(self.fitted.saturating_mul(64))
-    }
-
-    /// What each outline raster at `size` px per em lets out of its face's
-    /// [`Meter::Raster`] strain: the weight of an outline load at its limit,
-    /// 16 × [`MAX_WORK`], + half of [`RasterWork::max_fill`]. The heaviest
-    /// raster found in searching variable fonts' design spaces keeps 1,6
-    /// times or more under it up to 16.384 px, so a face's rasters cost at
-    /// most this much each without filling it. O(1).
-    pub fn drain(size: f32) -> u64 {
-        16 * MAX_WORK + RasterWork::max_fill(size) / 2
-    }
-
-    /// The fill work an outline raster at `size` px per em may take
-    /// ([`FaceInstance::raster`]): [`raster::max_work`], and past
-    /// [`crate::paint::MAX_SIDE`] px per em, where that stops growing, as
-    /// many times it as the size is, since an outline's strips grow with
-    /// its length. Its walks alone may take [`raster::max_work`] at any
-    /// size, which bounds the memory of its tiling. O(1).
-    pub fn max_fill(size: f32) -> u64 {
-        let past = f64::from(size.abs()) / f64::from(crate::paint::MAX_SIDE);
-        (raster::max_work(size) as f64 * past.max(1.0)) as u64
-    }
-
-    /// The most points an outline raster's flattening at `size` px per em
-    /// may sample ([`FaceInstance::raster`]): a 16th of
-    /// [`raster::max_work`], and at most [`MAX_FLATTENED`]. O(1).
-    pub fn max_flattened(size: f32) -> usize {
-        MAX_FLATTENED.min((raster::max_work(size) / 16) as usize)
-    }
+/// The most points an outline raster's flattening at `size` px per em
+/// may sample ([`FaceInstance::raster`]): a 16th of
+/// [`raster::max_work`], and at most [`MAX_FLATTENED`]. O(1).
+pub fn max_flattened(size: f32) -> usize {
+    MAX_FLATTENED.min((raster::max_work(size) / 16) as usize)
 }
 
 /// A glyph's coverage raster at a size and phase: the whole pixels it
-/// takes from the pen's whole pixel, whether its entry supersamples, and
-/// whether it is `.notdef`'s, drawn in place of another glyph because the
-/// face is hostile ([`Face::strain`]).
+/// takes from the pen's whole pixel, and whether its entry supersamples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GlyphRaster {
     pub raster: Raster,
     pub overlap: bool,
-    pub hostile: bool,
 }
 
 /// The baseline `script`'s glyphs align by where `BASE` names none, as
@@ -1194,11 +1001,9 @@ impl FaceInstance {
     /// at the instance, rounded halves up, and clamped to 0, as HarfBuzz
     /// rounds and clamps it, and to 65.535 units, or 16 em where that is
     /// more; 0 for a glyph past `maxp`'s count. Phantom points that cannot be
-    /// read give half an em, as in HarfBuzz. Their read goes into the face's
-    /// [`Meter::Raster`] strain, and a hostile face, which reads none, gives
-    /// `hmtx`'s advance. O(1) at the default location, else O(r) with `HVAR`
-    /// for a delta set's r regions, O(1) for a glyph whose delta is kept,
-    /// else O(as for [`glyf::phantoms`]).
+    /// read give half an em, as in HarfBuzz. O(1) at the default location,
+    /// else O(r) with `HVAR` for a delta set's r regions, O(1) for a glyph
+    /// whose delta is kept, else O(as for [`glyf::phantoms`]).
     pub fn advance(&self, glyph: u16, scratch: &mut Scratch) -> f32 {
         // As [`Advances::get`] reads it, without building the reader whole
         // for one glyph.
@@ -1217,10 +1022,9 @@ impl FaceInstance {
     /// takes it from: its height over the horizontal baseline, as HarfBuzz
     /// reads it, clamped as [`FaceInstance::metrics`] are. It is `VORG`'s,
     /// plus `VVAR`'s delta for it; or else, in a `glyf` face with `vmtx`,
-    /// the glyph's top phantom point at the instance, whose read goes into
-    /// the face's [`Meter::Raster`] strain, 1 em where it cannot be read or a
-    /// hostile face reads none, and 0 for a glyph past `maxp`'s count. Each is
-    /// rounded halves up. `None` for any other face, whose glyphs HarfBuzz
+    /// the glyph's top phantom point at the instance, 1 em where it cannot be
+    /// read, and 0 for a glyph past `maxp`'s count. Each is rounded halves
+    /// up. `None` for any other face, whose glyphs HarfBuzz
     /// centres on its line by their extents. O(log g + r) with `VORG` for
     /// its g records and a delta set's r regions, plus O(r × a) on the
     /// instance's first call for a axes; else O(as for
@@ -1304,25 +1108,14 @@ impl FaceInstance {
     }
 
     /// The phantom points of `glyph` at the instance: its left, right,
-    /// top, and bottom. Their read goes into the face's [`Meter::Raster`]
-    /// strain. `None` for a hostile face, which reads none, and one
-    /// without `glyf`. O(as for [`glyf::phantoms`]).
+    /// top, and bottom; `None` for a face without `glyf`. O(as for
+    /// [`glyf::phantoms`]).
     fn phantoms(&self, glyph: u16, scratch: &mut Scratch) -> Option<Result<[Point; 4]>> {
-        if self.0.face.hostile() {
-            return None;
-        }
         let source = self.glyf_source()?;
         let mut work = Work::new(MAX_WORK);
         let coords = &self.0.coords;
         let phantoms = glyf::phantoms(&source, glyph, coords, &mut scratch.glyf, &mut work);
         scratch.work = work.spent;
-        let read = RasterWork {
-            decode: work.spent.min(MAX_WORK),
-            ..RasterWork::default()
-        }
-        .weighted();
-        let face = &self.0.face;
-        face.strain_by(Meter::Raster, read, PHANTOM_DRAIN, false);
         Some(phantoms)
     }
 
@@ -1594,7 +1387,6 @@ impl FaceInstance {
         out: &mut Vec<Command>,
     ) -> Result<Info> {
         let start = out.len();
-        scratch.fitted = 0;
         let info = self.outline(glyph, IDENTITY, scratch, out)?;
         if mode == Mode::None {
             return Ok(info);
@@ -1622,7 +1414,7 @@ impl FaceInstance {
         if font.is_some() {
             shift(&mut scratch.hints, -(start as isize));
         }
-        scratch.fitted = fit::fit(
+        fit::fit(
             &mut out[start..],
             fit::Glyph {
                 kind: info.kind,
@@ -1690,8 +1482,7 @@ impl FaceInstance {
     /// A flat part of an accented CFF glyph counts, where HarfBuzz leaves
     /// it out. A bitmap or colour picture that the glyph draws as does not
     /// count, where HarfBuzz gives its bounds. `None` when the face has no
-    /// outlines, the outline fails, or a hostile face would load it. O(the
-    /// outline's points).
+    /// outlines or the outline fails. O(the outline's points).
     pub fn extents(&self, glyph: u16, scratch: &mut Scratch) -> Option<Extents> {
         scratch.work = 0;
         let face = &self.0.face;
@@ -1713,9 +1504,6 @@ impl FaceInstance {
                     })
                 }
             };
-        }
-        if face.hostile() {
-            return None;
         }
         let mut commands = std::mem::take(&mut scratch.commands);
         commands.clear();
@@ -1788,15 +1576,12 @@ impl FaceInstance {
             scratch,
             polygons,
         )
-        .0
     }
 
     /// [`FaceInstance::polygons`] grid-fitted under `mode` at `size` device
     /// pixels per em before `transform`, which is then that size's, failing
-    /// past `limit` points instead, and the points the flattening sampled,
-    /// kept or dropped: 0 when the outline fails, and `limit` when the
-    /// flattening does. O(p + min(s, `limit`)), plus the fitting's O(p log
-    /// p) under [`Mode::Light`].
+    /// past `limit` points instead. O(p + min(s, `limit`)), plus the
+    /// fitting's O(p log p) under [`Mode::Light`].
     #[allow(clippy::too_many_arguments)]
     fn fitted_polygons(
         &self,
@@ -1807,7 +1592,7 @@ impl FaceInstance {
         limit: usize,
         scratch: &mut Scratch,
         polygons: &mut Polygons,
-    ) -> (Result<Info>, u64) {
+    ) -> Result<Info> {
         // An outline past the flattener's coordinate limit is cut from its
         // commands.
         if mode == Mode::None
@@ -1819,28 +1604,19 @@ impl FaceInstance {
         commands.clear();
         let mut info = self.draw(glyph, size, mode, transform, scratch, &mut commands);
         let (points, ends) = (polygons.points.len(), polygons.ends.len());
-        let mut sampled = 0;
-        if info.is_ok() {
-            match flatten::flatten_within(&commands, polygons, limit) {
-                Some(count) => sampled = count as u64,
-                None => {
-                    sampled = limit as u64;
-                    polygons.points.truncate(points);
-                    polygons.ends.truncate(ends);
-                    info = Err(Error::Limit("flattened points"));
-                }
-            }
+        if info.is_ok() && flatten::flatten_within(&commands, polygons, limit).is_none() {
+            polygons.points.truncate(points);
+            polygons.ends.truncate(ends);
+            info = Err(Error::Limit("flattened points"));
         }
         scratch.commands = commands;
-        (info, sampled)
+        info
     }
 
     /// Streams `glyph`'s unfitted outline under `map` directly into
     /// `polygons` within [`MAX_WORK`] and `limit` flattened points, skipping
-    /// the intermediate [`Command`] buffer, and returns the points sampled,
-    /// kept or dropped: 0 when the outline fails, and `limit` when the
-    /// flattening does. O(p + min(s, `limit`)) for p outline points and s
-    /// points sampled.
+    /// the intermediate [`Command`] buffer. O(p + min(s, `limit`)) for p
+    /// outline points and s points sampled.
     fn outline_flatten(
         &self,
         glyph: u16,
@@ -1848,11 +1624,11 @@ impl FaceInstance {
         limit: usize,
         scratch: &mut Scratch,
         polygons: &mut Polygons,
-    ) -> (Result<Info>, u64) {
+    ) -> Result<Info> {
         let face = &self.0.face;
         scratch.work = 0;
         if glyph >= face.glyph_count {
-            return (Err(Error::Malformed("glyph past maxp's count")), 0);
+            return Err(Error::Malformed("glyph past maxp's count"));
         }
         let (points, ends) = (polygons.points.len(), polygons.ends.len());
         let mut work = Work::new(MAX_WORK);
@@ -1903,19 +1679,15 @@ impl FaceInstance {
             ),
         };
         scratch.work = work.spent;
-        match (drawn, finished) {
-            (Ok(info), Some(count)) => (Ok(info), count as u64),
-            (Ok(_), None) => {
-                polygons.points.truncate(points);
-                polygons.ends.truncate(ends);
-                (Err(Error::Limit("flattened points")), limit as u64)
-            }
-            (Err(error), _) => {
-                polygons.points.truncate(points);
-                polygons.ends.truncate(ends);
-                (Err(error), 0)
-            }
+        let drawn = drawn.and_then(|info| {
+            let within = finished.ok_or(Error::Limit("flattened points"));
+            within.map(|_| info)
+        });
+        if drawn.is_err() {
+            polygons.points.truncate(points);
+            polygons.ends.truncate(ends);
         }
+        drawn
     }
 
     /// Whether the path renderer supersamples `polygons`, the flattening
@@ -1956,17 +1728,13 @@ impl FaceInstance {
     /// at a fractional vertical position takes, moves the fitted edges off
     /// the grid by it; `None` when it covers no pixel or its raster passes
     /// 2²⁰ px a side. A glyph whose outline fails, whose flattening passes
-    /// [`RasterWork::max_flattened`] points at `size`, or whose fill would
-    /// pass [`RasterWork::max_fill`] at `size` ([`strips::fill_work`],
-    /// counted before any of its jobs runs) draws the face's `.notdef`, the
-    /// failure logged once per face, and nothing when `.notdef` fails too.
-    /// Each call, unless its face is dead, goes into the face's
-    /// [`Meter::Raster`] strain; a hostile face draws `.notdef` without
-    /// trying the glyph, flagged [`GlyphRaster::hostile`], and a dead one
-    /// nothing ([`Face::strain`]).
-    /// O(p log p + s + k log k + min(f, l)) for p outline points,
-    /// s ≤ [`RasterWork::max_flattened`] points sampled, k of them extrema
-    /// of their contours, the fill's f units of work, and its limit l.
+    /// [`max_flattened`] points at `size`, or whose fill would pass
+    /// [`max_fill`] at `size` ([`strips::fill_work`], counted before any of
+    /// its jobs runs) draws the face's `.notdef`, the failure logged once
+    /// per face, and nothing when `.notdef` fails too. O(p log p + s + k log
+    /// k + min(f, l)) for p outline points, s ≤ [`max_flattened`] points
+    /// sampled, k of them extrema of their contours, the fill's f units of
+    /// work, and its limit l.
     pub fn raster(
         &self,
         glyph: u16,
@@ -1976,45 +1744,18 @@ impl FaceInstance {
         scratch: &mut Scratch,
         lines: &mut Vec<Line>,
     ) -> Option<GlyphRaster> {
-        let face = &self.0.face;
-        let start = lines.len();
-        scratch.tiling.clear();
-        if face.state.load(Ordering::Relaxed) == DEAD {
-            return None;
+        match self.raster_lines(glyph, size, phase, mode, scratch, lines) {
+            Err(_) if glyph != 0 => self
+                .raster_lines(0, size, phase, mode, scratch, lines)
+                .unwrap_or(None),
+            drawn => drawn.unwrap_or(None),
         }
-        let hostile = face.hostile() && glyph != 0;
-        let mut spent = 0;
-        let mut drawn = None;
-        if !hostile {
-            let (raster, work) = self.raster_lines(glyph, size, phase, mode, scratch, lines);
-            spent = work.weighted();
-            match raster {
-                Ok(raster) => drawn = Some(raster),
-                Err(error) => {
-                    face.log_once(glyph, error);
-                    lines.truncate(start);
-                }
-            }
-        }
-        let drawn = drawn.unwrap_or_else(|| {
-            let (raster, work) = self.raster_lines(0, size, phase, mode, scratch, lines);
-            spent = spent.saturating_add(work.weighted());
-            let notdef = raster.unwrap_or_else(|_| {
-                lines.truncate(start);
-                None
-            });
-            notdef.map(|raster| GlyphRaster { hostile, ..raster })
-        });
-        let drain = RasterWork::drain(size);
-        face.strain_by(Meter::Raster, spent, drain, drawn.is_some());
-        drawn
     }
 
-    /// [`FaceInstance::raster`] of `glyph` alone: its outline's, its
-    /// flattening's, or its fill's limit as an error, `lines` then holding
-    /// what was appended so far; and the work it spent. O(as for
-    /// [`FaceInstance::raster`]).
-    fn raster_lines(
+    /// [`FaceInstance::raster`] of `glyph` alone: an error, logged once per
+    /// face, with `lines` as it was, where that draws `.notdef` in its
+    /// place. O(as for [`FaceInstance::raster`]).
+    pub(crate) fn raster_lines(
         &self,
         glyph: u16,
         size: f32,
@@ -2022,14 +1763,16 @@ impl FaceInstance {
         mode: Mode,
         scratch: &mut Scratch,
         lines: &mut Vec<Line>,
-    ) -> (Result<Option<GlyphRaster>>, RasterWork) {
+    ) -> Result<Option<GlyphRaster>> {
+        let start = lines.len();
+        scratch.tiling.clear();
         let face = &self.0.face;
         let scale = size / f32::from(face.head.units_per_em);
         let transform = [scale, 0.0, 0.0, -scale, phase[0], phase[1]];
         let mut polygons = std::mem::take(&mut scratch.polygons);
         polygons.clear();
-        let flattened = RasterWork::max_flattened(size);
-        let (info, points) = self.fitted_polygons(
+        let flattened = max_flattened(size);
+        let info = self.fitted_polygons(
             glyph,
             size,
             mode,
@@ -2038,30 +1781,21 @@ impl FaceInstance {
             scratch,
             &mut polygons,
         );
-        let mut work = RasterWork {
-            decode: scratch.work.min(MAX_WORK),
-            points,
-            fitted: match mode {
-                Mode::None => 0,
-                Mode::Light => scratch.fitted,
-            },
-            ..RasterWork::default()
-        };
-        let drawn =
-            info.and_then(|info| self.fill(info, &polygons, size, scratch, lines, &mut work));
+        let drawn = info.and_then(|info| self.fill(info, &polygons, size, scratch, lines));
         scratch.polygons = polygons;
-        (drawn, work)
+        drawn.inspect_err(|&error| {
+            lines.truncate(start);
+            face.log_once(glyph, error);
+        })
     }
 
     /// The coverage lines and raster of `polygons`, the flattening of an
     /// outline `info` describes, at `size` px per em, appended to `lines`;
-    /// an error when filling them would pass [`RasterWork::max_fill`], or
-    /// walking them [`raster::max_work`], which `scratch` counts for a
-    /// raster larger than an atlas entry; the overlap test's and the fill's
-    /// work into `work`, for a refused fill only what counting it took, none
-    /// beside its points' where walking alone passes the limit. O(s + k log
-    /// k + min(f, l)) for s points, k of them extrema of their contours, the
-    /// fill's f units of work, and the limit l.
+    /// an error when filling them would pass [`max_fill`], or walking them
+    /// [`raster::max_work`], which `scratch` counts for a raster larger than
+    /// an atlas entry. O(s + k log k + min(f, l)) for s points, k of them
+    /// extrema of their contours, the fill's f units of work, and the limit
+    /// l.
     fn fill(
         &self,
         info: Info,
@@ -2069,9 +1803,7 @@ impl FaceInstance {
         size: f32,
         scratch: &mut Scratch,
         lines: &mut Vec<Line>,
-        work: &mut RasterWork,
     ) -> Result<Option<GlyphRaster>> {
-        scratch.tiling.clear();
         let Some([x0, y0, x1, y1]) = polygons.bounds() else {
             return Ok(None);
         };
@@ -2089,9 +1821,7 @@ impl FaceInstance {
             width: (right - left) as u32,
             height: (bottom - top) as u32,
         };
-        let limit = RasterWork::max_fill(size);
-        let (overlap, tested) = self.overlap_within(info, polygons, u64::MAX, scratch);
-        work.overlap = tested;
+        let (overlap, _) = self.overlap_within(info, polygons, u64::MAX, scratch);
         let factor = if overlap { SUPERSAMPLE as i32 } else { 1 };
         let start = lines.len();
         let over = Error::Limit("fill work");
@@ -2107,17 +1837,11 @@ impl FaceInstance {
             FillRule::NonZero,
             &mut scratch.tiling,
         );
-        if walked + filled > limit {
-            work.fill = COUNTED * scratch.tiling.hits() as u64;
+        if walked + filled > max_fill(size) {
             scratch.tiling = Tiling::default();
             return Err(over);
         }
-        work.fill = walked + filled;
-        Ok(Some(GlyphRaster {
-            raster,
-            overlap,
-            hostile: false,
-        }))
+        Ok(Some(GlyphRaster { raster, overlap }))
     }
 }
 
@@ -2657,10 +2381,6 @@ pub mod tests {
         assert_eq!(origins(&face, 400.0), of(1120.0));
         assert_eq!(origins(&face, 650.0), of(1141.0));
         assert_eq!(origins(&face, 900.0), of(1161.0));
-        // A hostile face reads none: 1 em, as HarfBuzz gives a glyph whose
-        // phantom points it cannot read.
-        face.strain_by(Meter::Raster, MAX_STRAIN + 1, 0, true);
-        assert_eq!(origins(&face, 900.0)[..2], [Some(1000.0); 2]);
         // Without `vmtx` the face has none.
         tables.pop();
         let data = font_with(&glyphs, tables);
@@ -2697,68 +2417,7 @@ pub mod tests {
     }
 
     #[test]
-    fn heavy_varied_advances_strain_their_face_and_extents_do_not() {
-        // Glyph 1 a contour of 40.000 points, and glyphs 2 to 16 each the
-        // glyph before as a component, so loading glyph 16 moves each
-        // point 15 times. Glyph 17 claims as many points, and 28 tuples
-        // list them all, unmoved.
-        let points: Vec<(i16, i16, bool)> = (0..40_000)
-            .map(|i| ((i % 1000) as i16, (i / 1000) as i16, true))
-            .collect();
-        let mut glyphs = vec![vec![], simple_glyph(&[points], false)];
-        for glyph in 1..16 {
-            glyphs.push(composite(&[(glyph, 0x0002, [0, 0], vec![])]));
-        }
-        let mut claims = Bytes::default();
-        claims.i16(1).bytes(&[0; 8]).u16(39_999).u16(0);
-        glyphs.push(claims.0);
-        let (runs, last) = (40_004 / 64, 40_004 % 64);
-        let mut zeros = vec![0xbf; runs];
-        zeros.push(0x80 | (last - 1) as u8);
-        let mut tuples = Bytes::default();
-        tuples.u16(28).u16(4 + 28 * 6);
-        for _ in 0..28 {
-            tuples.u16(2 * zeros.len() as u16).u16(0x8000).i16(0x4000);
-        }
-        for _ in 0..2 * 28 {
-            tuples.bytes(&zeros);
-        }
-        let mut deltas = vec![vec![]; 17];
-        deltas.push(tuples.0);
-        let tables = vec![(b"fvar", wght_fvar()), (b"gvar", gvar(&deltas))];
-        let data = font_with(&glyphs, tables);
-        let face = Arc::new(Face::parse(Cow::Owned(data), 0).unwrap());
-        let instance = FaceInstance::new(face.clone(), &[(Tag::new(b"wght"), 900.0)]);
-        let mut scratch = Scratch::default();
-        let level = || face.strain(Meter::Raster);
-        let advance = f32::from(face.hmtx().advance(16));
-        assert!(instance.extents(16, &mut scratch).is_some());
-        assert!(16 * scratch.work() > PHANTOM_DRAIN);
-        // Its advance reads its phantom points alone, which is light and
-        // lets out all it adds.
-        assert_eq!(instance.advance(16, &mut scratch), advance);
-        assert_eq!(level(), 0);
-        // Glyph 17's pass over the deltas of its other points: a visit, and
-        // of 28 tuples an axis, the 8 units of applying one, its 4 phantom
-        // points, and the runs.
-        assert_eq!(instance.advance(17, &mut scratch), advance);
-        let read = 16 * (1 + 28 * (1 + 8 + 4 + 2 * zeros.len() as u64));
-        assert!(read > PHANTOM_DRAIN);
-        assert_eq!(level(), read - PHANTOM_DRAIN);
-        // Such reads turn the face hostile, which then loads neither: no
-        // extents, and hmtx's advance.
-        face.strain_by(Meter::Raster, MAX_STRAIN - level(), 0, true);
-        assert!(!face.hostile());
-        assert_eq!(instance.advance(17, &mut scratch), advance);
-        assert!(face.hostile());
-        let hostile = level();
-        assert_eq!(instance.extents(16, &mut scratch), None);
-        assert_eq!(instance.advance(16, &mut scratch), advance);
-        assert_eq!(level(), hostile);
-    }
-
-    #[test]
-    fn a_load_as_heavy_as_a_real_one_draws_and_strains_nothing() {
+    fn a_load_as_heavy_as_a_real_one_draws() {
         // Glyph 1 a contour of 65.000 points, glyphs 2 to 15 each the glyph
         // before as a component, and glyph 16 three of the last, so loading
         // it moves each of its 195.000 points 15 times.
@@ -2771,22 +2430,14 @@ pub mod tests {
             glyphs.push(composite(&[part(glyph, 0)]));
         }
         glyphs.push(composite(&[part(15, 0), part(15, 100), part(15, 200)]));
-        let data = font_with(&glyphs, vec![(b"fvar", wght_fvar())]);
-        let face = Arc::new(Face::parse(Cow::Owned(data), 0).unwrap());
-        let instance = FaceInstance::new(face.clone(), &[(Tag::new(b"wght"), 900.0)]);
+        let instance = instance(font_of(&glyphs));
         let (mut scratch, mut lines) = (Scratch::default(), Vec::new());
-        let at = [0.0, 0.0];
-        for _ in 0..3 {
-            lines.clear();
-            let drawn = instance.raster(16, 64.0, at, Mode::None, &mut scratch, &mut lines);
-            // Not .notdef, which is empty.
-            assert!(drawn.is_some());
-            // More than Handjet's glyph 1554 takes at `wght` 100, `ELGR`
-            // 1,35, and `ELSH` 15,5.
-            assert!(scratch.work() > 3_083_041);
-            assert_eq!(face.strain(Meter::Raster), 0);
-        }
-        assert!(instance.extents(16, &mut scratch).is_some());
+        let drawn = instance.raster(16, 64.0, [0.0; 2], Mode::None, &mut scratch, &mut lines);
+        // Not .notdef, which is empty.
+        assert!(drawn.is_some());
+        // More than Handjet's glyph 1554 takes at `wght` 100, `ELGR` 1,35,
+        // and `ELSH` 15,5.
+        assert!(scratch.work() > 3_083_041);
     }
 
     fn instance(data: Vec<u8>) -> FaceInstance {
@@ -2876,7 +2527,6 @@ pub mod tests {
                     height: 10
                 },
                 overlap: false,
-                hostile: false,
             }
         );
         assert_eq!(lines.len(), 4);
@@ -3032,12 +2682,11 @@ pub mod tests {
         let mut polygons = Polygons::default();
         assert!(face.polygons(2, at, &mut scratch, &mut polygons).is_ok());
         let mut lines = Vec::new();
-        let (drawn, work) =
-            face.raster_lines(2, 16.0, [0.0, 0.0], Mode::None, &mut scratch, &mut lines);
-        assert!(matches!(drawn, Err(Error::Limit("flattened points"))));
-        assert_eq!(work.points, RasterWork::max_flattened(16.0) as u64);
+        assert_eq!(
+            face.raster_lines(2, 16.0, [0.0, 0.0], Mode::None, &mut scratch, &mut lines),
+            Err(Error::Limit("flattened points"))
+        );
         // The raster draws .notdef's square in its place.
-        lines.clear();
         let drawn = face
             .raster(2, 16.0, [0.0, 0.0], Mode::None, &mut scratch, &mut lines)
             .unwrap();
@@ -3179,232 +2828,36 @@ pub mod tests {
     }
 
     #[test]
-    fn a_heavy_overlap_test_decides_exactly_and_counts_in_the_strain() {
-        // Glyph 1: 5.600 squares of 20 units, 40 apart, 80 a row; glyph 2 a
-        // composite of three of them apart, so it takes the overlap test.
-        let squares: Vec<Vec<(i16, i16, bool)>> = (0..5600i16)
-            .map(|k| {
-                let (x, y) = (40 * (k % 80), 40 * (k / 80));
-                vec![
-                    (x, y, true),
-                    (x, y + 20, true),
-                    (x + 20, y + 20, true),
-                    (x + 20, y, true),
-                ]
-            })
-            .collect();
-        let xy = 0x0002;
-        let three = [0, 2900, 5800].map(|y| (1, xy, [0, y], vec![]));
-        let glyphs = [square(), simple_glyph(&squares, false), composite(&three)];
-        let face = instance(font_of(&glyphs));
-        let mut scratch = Scratch::default();
-        let mut polygons = Polygons::default();
-        let at = [0.016, 0.0, 0.0, -0.016, 0.0, 0.0];
-        let info = face.polygons(2, at, &mut scratch, &mut polygons).unwrap();
-        let (overlaps, tested) = face.overlap_within(info, &polygons, u64::MAX, &mut scratch);
-        assert!(!overlaps && polygons.points.len() == 67_200);
-        let (at, mut lines) = ([0.0, 0.0], Vec::new());
-        let (_, work) = face.raster_lines(2, 16.0, at, Mode::None, &mut scratch, &mut lines);
-        assert_eq!(work.overlap, tested);
-        // The test is most of the raster's weight, by which each draw, less
-        // the drain, moves the strain.
-        assert!(2 * 32 * tested > work.weighted(), "{tested}");
-        let level =
-            |draws: u64| (1 << 29) + draws * work.weighted() - draws * RasterWork::drain(16.0);
-        face.face().strain_by(Meter::Raster, 1 << 29, 0, true);
-        for draws in 1..=2 {
-            lines.clear();
-            let drawn = face
-                .raster(2, 16.0, at, Mode::None, &mut scratch, &mut lines)
-                .unwrap();
-            assert!(!drawn.overlap && !drawn.hostile);
-            assert_eq!(face.face().strain(Meter::Raster), level(draws));
-        }
-    }
-
-    #[test]
-    fn a_raster_goes_into_its_faces_strain_with_its_fitting() {
-        let face = instance(font());
-        let mut scratch = Scratch::default();
-        for mode in [Mode::None, Mode::Light] {
-            let (at, mut lines) = ([0.0, 0.0], Vec::new());
-            let (raster, work) = face.raster_lines(1, 16.0, at, mode, &mut scratch, &mut lines);
-            assert!(raster.unwrap().is_some());
-            assert_eq!(work.fitted > 0, mode == Mode::Light);
-            // At a strain its drain does not empty.
-            let level = || face.face().strain(Meter::Raster);
-            face.face()
-                .strain_by(Meter::Raster, MAX_STRAIN / 2, 0, true);
-            let before = level();
-            let drawn = face.raster(1, 16.0, at, mode, &mut scratch, &mut lines);
-            assert!(drawn.is_some());
-            let drained = RasterWork::drain(16.0) - work.weighted();
-            assert_eq!(level(), before - drained);
-        }
-    }
-
-    #[test]
-    fn an_outline_s_fill_limit_and_drain_grow_with_it_past_4_096_px() {
+    fn an_outline_s_fill_limit_grows_with_it_past_4_096_px() {
         // Lines across an em that share no tile, supersampled.
         let comb = |n: i16| {
             let points = (0..n).map(|k| ([0, 1000][k as usize % 2], 16 * k, true));
             simple_glyph(&[points.collect()], true)
         };
         let instance = instance(font_of(&[square(), comb(60), comb(800), comb(400)]));
-        let face = instance.face();
-        let draw = |glyph, size| {
+        let draws = |glyph, size| {
             let (mut scratch, mut lines) = (Scratch::default(), Vec::new());
-            let (at, mode) = ([0.0, 0.0], Mode::None);
-            let (_, work) = instance.raster_lines(glyph, size, at, mode, &mut scratch, &mut lines);
-            lines.clear();
-            let drawn = instance.raster(glyph, size, at, mode, &mut scratch, &mut lines);
-            (work.fill, drawn.unwrap().raster.width)
-        };
-        // At 65.536 px 60 take more than the limit at 4.096 px, and draw.
-        let (fill, width) = draw(1, 65536.0);
-        assert!(fill > raster::max_work(4096.0) && width > 60_000);
-        // Walking 400 there passes the walks' limit, a 16th of the fill's, so
-        // .notdef draws, and no fill is counted.
-        assert_eq!(draw(3, 65536.0).0, 0);
-        assert_eq!(face.strain(Meter::Raster), 0);
-        // At 6.000 px 800 pass the limit there, so .notdef draws each time,
-        // and only counting them goes into the strain, which a raster lets
-        // out.
-        for _ in 0..3 {
-            let (counted, width) = draw(2, 6000.0);
-            assert!(counted > 800 * COUNTED && counted < RasterWork::drain(6000.0) / 100);
-            assert_eq!((width, face.strain(Meter::Raster)), (6000, 0));
-        }
-    }
-
-    #[test]
-    fn a_hostile_face_draws_notdef_and_past_twice_its_limit_nothing() {
-        // .notdef a square half an em wide, glyph 1 one an em wide.
-        let half = vec![
-            (0, 0, true),
-            (0, 500, true),
-            (500, 500, true),
-            (500, 0, true),
-        ];
-        let face = instance(font_of(&[simple_glyph(&[half], false), square()]));
-        let mut scratch = Scratch::default();
-        let mut lines = Vec::new();
-        let mut draw = |glyph| {
-            lines.clear();
-            face.raster(
-                glyph,
-                10.0,
-                [0.0, 0.0],
-                Mode::None,
-                &mut scratch,
-                &mut lines,
-            )
-        };
-        let side = |drawn: Option<GlyphRaster>| drawn.map(|d| (d.raster.width, d.hostile));
-        let strain = |meter, work, drain| face.face().strain_by(meter, work, drain, true);
-        let level = |meter| face.face().strain(meter);
-        // A real glyph's raster strains nothing.
-        assert_eq!(side(draw(1)), Some((10, false)));
-        assert_eq!(Meter::ALL.map(level), [0; 3]);
-        // At the limit the face still draws its glyphs, each raster letting
-        // out its drain.
-        strain(Meter::Raster, MAX_STRAIN, 0);
-        assert_eq!(side(draw(1)), Some((10, false)));
-        assert!(level(Meter::Raster) < MAX_STRAIN);
-        // Past it on any meter, .notdef in their place, flagged, and
-        // .notdef itself as ever.
-        strain(Meter::Picture, MAX_STRAIN / 32 + 1, 0);
-        assert!(face.face().hostile());
-        assert_eq!(side(draw(1)), Some((5, true)));
-        assert_eq!(side(draw(0)), Some((5, false)));
-        // Draining below the limit leaves it hostile.
-        strain(Meter::Picture, 0, MAX_STRAIN / 32 + 1);
-        assert_eq!(level(Meter::Picture), 0);
-        assert_eq!(side(draw(1)), Some((5, true)));
-        // Past twice the limit it draws nothing, for good.
-        strain(Meter::Raster, 2 * MAX_STRAIN + 1, 0);
-        assert_eq!(side(draw(1)), None);
-        strain(Meter::Raster, 0, u64::MAX);
-        assert_eq!(side(draw(0)), None);
-    }
-
-    #[test]
-    fn a_raster_fills_its_faces_strain_by_its_weighted_work_less_its_drain() {
-        let work = RasterWork {
-            decode: 1,
-            points: 2,
-            overlap: 3,
-            fitted: 5,
-            fill: 4,
-        };
-        assert_eq!(work.weighted(), 4 + 32 * 3 + 16 * (2 + 1) + 64 * 5);
-        // An outline load at its limit, + half of the fill's.
-        let (drain, max_fill) = (RasterWork::drain, RasterWork::max_fill);
-        let load = RasterWork {
-            decode: MAX_WORK,
-            ..RasterWork::default()
-        };
-        for size in [16.0, 4096.0, f32::NAN, f32::INFINITY] {
-            assert_eq!(drain(size), load.weighted() + max_fill(size) / 2);
-        }
-        // Past 4.096 px the fill's limit grows with the size.
-        assert_eq!(max_fill(4096.0), raster::max_work(4096.0));
-        assert_eq!(max_fill(-8192.0), 2 * raster::max_work(4096.0));
-        assert_eq!(max_fill(f32::INFINITY), u64::MAX);
-        assert_eq!(
-            RasterWork::max_flattened(16.0),
-            raster::max_work(16.0) as usize / 16
-        );
-        assert_eq!(RasterWork::max_flattened(4096.0), MAX_FLATTENED);
-        // The strain never falls below 0.
-        let instance = instance(font_of(&[square(), Vec::new()]));
-        let face = instance.face();
-        let level = || face.strain(Meter::Raster);
-        face.strain_by(Meter::Raster, 10, 4, true);
-        assert_eq!(level(), 6);
-        // What draws nothing lets out no more than it adds.
-        face.strain_by(Meter::Raster, 1, 4, false);
-        assert_eq!(level(), 6);
-        face.strain_by(Meter::Raster, 1, 4, true);
-        assert_eq!(level(), 3);
-        face.strain_by(Meter::Raster, 0, 4, true);
-        assert_eq!(level(), 0);
-        // A raster at every one of its limits at 16 px passes the drain
-        // there by 4,7 million units without an overlap test, and 228 such
-        // rasters turn a face hostile; at 4.096 px it stays within it.
-        let heavy = RasterWork {
-            decode: MAX_WORK,
-            points: RasterWork::max_flattened(16.0) as u64,
-            overlap: 0,
-            fitted: 0,
-            fill: raster::max_work(16.0),
-        };
-        let excess = heavy.weighted() - drain(16.0);
-        assert_eq!(excess, 4_724_736);
-        assert_eq!(MAX_STRAIN.div_ceil(excess), 228);
-        assert!(heavy.weighted() < drain(4096.0));
-        // A raster drains its face at any size, one that draws nothing by no
-        // more than it adds.
-        face.strain_by(Meter::Raster, 100, 0, true);
-        let mut lines = Vec::new();
-        let mut draw = |glyph, size| {
-            instance.raster(
+            let drawn = instance.raster_lines(
                 glyph,
                 size,
                 [0.0, 0.0],
                 Mode::None,
-                &mut Scratch::default(),
+                &mut scratch,
                 &mut lines,
-            )
+            );
+            drawn.map(|drawn| drawn.is_some())
         };
-        assert!(draw(0, f32::NAN).is_none());
-        assert_eq!(level(), 100);
-        assert!(draw(0, 5000.0).is_some());
-        assert_eq!(level(), 0);
-        // An empty glyph, glyph 1, lets out no more than it adds.
-        face.strain_by(Meter::Raster, 100, 0, true);
-        assert!(draw(1, 16.0).is_none());
-        assert_eq!(level(), 100);
+        // At 65.536 px 60 take more than the limit at 4.096 px, and draw.
+        assert_eq!(draws(1, 65536.0), Ok(true));
+        // Walking 400 there passes the walks' limit, a 16th of the fill's,
+        // and at 6.000 px 800 pass the fill's.
+        let refused = Err(Error::Limit("fill work"));
+        assert_eq!([draws(3, 65536.0), draws(2, 6000.0)], [refused; 2]);
+        assert_eq!(max_fill(4096.0), raster::max_work(4096.0));
+        assert_eq!(max_fill(-8192.0), 2 * raster::max_work(4096.0));
+        assert_eq!(max_fill(f32::INFINITY), u64::MAX);
+        assert_eq!(max_flattened(16.0), raster::max_work(16.0) as usize / 16);
+        assert_eq!(max_flattened(4096.0), MAX_FLATTENED);
     }
 
     #[test]
@@ -3469,7 +2922,7 @@ pub mod tests {
                     direct.clear();
                     buffered.clear();
                     commands.clear();
-                    let (res_direct, sampled_direct) = inst.fitted_polygons(
+                    let res_direct = inst.fitted_polygons(
                         glyph,
                         0.0,
                         Mode::None,
@@ -3481,20 +2934,16 @@ pub mod tests {
                     let work_direct = scratch_a.work();
                     let res_buf = inst.outline(glyph, t, &mut scratch_b, &mut commands);
                     let work_buf = scratch_b.work();
-                    let (res_buf, sampled_buf) = match res_buf {
-                        Ok(info) => {
-                            match flatten::flatten_within(&commands, &mut buffered, MAX_FLATTENED) {
-                                Some(count) => (Ok(info), count as u64),
-                                None => {
-                                    buffered.clear();
-                                    (Err(Error::Limit("flattened points")), MAX_FLATTENED as u64)
-                                }
+                    let res_buf = res_buf.and_then(|info| {
+                        match flatten::flatten_within(&commands, &mut buffered, MAX_FLATTENED) {
+                            Some(_) => Ok(info),
+                            None => {
+                                buffered.clear();
+                                Err(Error::Limit("flattened points"))
                             }
                         }
-                        Err(e) => (Err(e), 0),
-                    };
+                    });
                     assert_eq!(res_direct, res_buf, "glyph {glyph} transform {t:?}");
-                    assert_eq!(sampled_direct, sampled_buf, "glyph {glyph} transform {t:?}");
                     assert_eq!(work_direct, work_buf, "glyph {glyph} transform {t:?}");
                     assert_eq!(
                         scratch_a.hints(),

@@ -396,11 +396,6 @@ impl Tiling {
         (self.width, self.height) = (0, 0);
     }
 
-    /// The hits it binned, horizontal lines' included. O(1).
-    pub fn hits(&self) -> usize {
-        self.count
-    }
-
     /// Tiles `lines`, in raster units relative to the corner of a `width`
     /// × `height` pixel raster, four times as large when `supersample`,
     /// into strips and the spans `rule` fills. Each line lies within

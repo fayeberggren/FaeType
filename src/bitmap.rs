@@ -13,10 +13,9 @@
 //! most [`image::MAX_WORK`] reading and decoding work together
 //! ([`image::Work`]), so strikes sharing one record cannot multiply it; an
 //! image that fails, passes a limit, or would scale past 4.096 pixels a
-//! side is skipped while the other strikes are still tried. That work, and
-//! scaling's, goes into the glyph's face's decode strain
-//! ([`crate::face::Meter::Decode`]). A glyph with records of which none
-//! decodes draws its outline, or when it has none, `.notdef` ([`Color`]).
+//! side is skipped while the other strikes are still tried. A glyph with
+//! records of which none decodes draws its outline, or when it has none,
+//! `.notdef` ([`Color`]).
 //! Only a table's first [`MAX_STRIKES`](crate::tables::MAX_STRIKES)
 //! strikes are read, so a draw looks for a glyph that none holds, or that
 //! fails in each, in no more.
@@ -29,7 +28,7 @@ mod scale;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use crate::face::{Face, MAX_DECODED, Meter};
+use crate::face::Face;
 use crate::image::part::Part;
 use crate::image::{self, Form, Work, jpeg, png};
 use crate::tables::ebdt::{self, Ebdt, Image};
@@ -139,18 +138,10 @@ enum Found {
 /// scans code, together within [`image::MAX_WORK`], and the pixels
 /// written, plus O(s log s) once a face to order its strikes by size.
 pub fn color_glyph(face: &Face, glyph: u16, ppem: f32) -> Color {
-    let mut work = Work::new(image::MAX_WORK);
-    let color = color_glyph_within(face, glyph, ppem, &mut work);
-    let drawn = matches!(color, Color::Bitmap(_));
-    face.strain_by(Meter::Decode, work.spent(), MAX_DECODED, drawn);
-    color
-}
-
-/// [`color_glyph`] with its images within `work`. O(as for it).
-fn color_glyph_within(face: &Face, glyph: u16, ppem: f32, work: &mut Work) -> Color {
     if !(ppem.is_finite() && ppem > 0.0) || glyph >= face.glyph_count {
         return Color::Outline;
     }
+    let work = &mut Work::new(image::MAX_WORK);
     let mut failed = false;
     for table in [cbdt_glyph, sbix_glyph] {
         match table(face, glyph, ppem, work) {
@@ -372,10 +363,9 @@ fn decode(data: &[u8], jpeg: bool, expected: Option<(u8, u8)>, work: &mut Work) 
 }
 
 /// `decoded` scaled by `scale` on each axis, its placement left to the
-/// caller. `None` when the result would pass the 4.096 × 4.096 image limit,
-/// which bounds scaling, so `work` only counts it. O(source pixels + target
-/// pixels).
-fn scaled(decoded: &Decoded, scale: [f32; 2], work: &mut Work) -> Option<(u32, u32, Vec<u8>)> {
+/// caller. `None` when the result would pass the 4.096 × 4.096 image limit.
+/// O(source pixels + target pixels).
+fn scaled(decoded: &Decoded, scale: [f32; 2]) -> Option<(u32, u32, Vec<u8>)> {
     let target = |size: usize, scale: f32| ((size as f32 * scale).round() as usize).max(1);
     let (width, height) = (
         target(decoded.width, scale[0]),
@@ -384,9 +374,6 @@ fn scaled(decoded: &Decoded, scale: [f32; 2], work: &mut Work) -> Option<(u32, u
     let limit = image::MAX_DIMENSION as usize;
     if width > limit || height > limit {
         return None;
-    }
-    if (width, height) != (decoded.width, decoded.height) {
-        work.count((decoded.width * decoded.height + 2 * width * height) as u64);
     }
     let pixels = scale::resize(
         &decoded.pixels,
@@ -452,7 +439,7 @@ fn cbdt_record(
         ppem / f32::from(strike.ppem_x),
         ppem / f32::from(strike.ppem_y),
     ];
-    let (width, height, pixels) = scaled(&decoded, scale, work)?;
+    let (width, height, pixels) = scaled(&decoded, scale)?;
     Some(ColorGlyph {
         width,
         height,
@@ -495,7 +482,7 @@ fn sbix_glyph(face: &Face, glyph: u16, ppem: f32, work: &mut Work) -> Found {
             continue;
         };
         let scale = ppem / f32::from(strike_ppem);
-        let Some((width, height, pixels)) = scaled(&decoded, [scale; 2], work) else {
+        let Some((width, height, pixels)) = scaled(&decoded, [scale; 2]) else {
             continue;
         };
         // The graphic's lower-left corner sits at its origin offsets, in

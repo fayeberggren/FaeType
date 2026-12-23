@@ -429,7 +429,7 @@ tuples apply, and not at the axes' ends:
 | Heaviest load | Units | The limit is |
 |---|---|---|
 | Of the HarfBuzz, KaTeX, color-fonts, and Noto Color Emoji fonts in `target/data/` and of `tests/fonts/`, at each axis extreme, named instance, and 16 places inside each design space: glyph 1 of HarfBuzz's `BitcountInk.H.ttf` | 342.484 | 18 times that |
-| Found in [searching](#face-strain) variable fonts' design spaces: glyph 1554 of Handjet, at `wght` 100, `ELGR` 1,35, and `ELSH` 15,5 | 3.247.831 | 1,94 times that |
+| Found in [searching](#margins-of-real-fonts) variable fonts' design spaces: glyph 1554 of Handjet, at `wght` 100, `ELGR` 1,35, and `ELSH` 15,5 | 3.247.831 | 1,94 times that |
 
 ### Fonts that need their bytecode
 
@@ -521,9 +521,10 @@ scaled for the instance, size, and script it last fitted.
 The reference characters load within 2²⁸ units of
 [decoder work](#outlines-and-variations) an instance (`MAX_REFERENCE_WORK`),
 shared evenly among the scripts that the face covers, a quarter each at most. A
-character past its script's share counts as one that the face lacks. The heaviest
-found in [searching](#face-strain) are those of Handjet's Armenian. They take
-31.143.119 units, 1,4 times less than the share of Handjet's six scripts.
+character past its script's share counts as one that the face lacks. The
+heaviest found in [searching](#margins-of-real-fonts) are those of Handjet's
+Armenian. They take 31.143.119 units, 1,4 times less than the share of Handjet's
+six scripts.
 
 ## Shaping
 
@@ -1746,7 +1747,7 @@ most 4.096:
 
 | Limit | Units | Why |
 |---|---|---|
-| Glyph (`raster::max_work`) | 2²⁰ + 2¹⁷ s + 16 s². Past 4.096 px, as many times that as its size is of 4.096 px (`RasterWork::max_fill`) | The walks and strips along an outline grow with its length, s times its em's. The cells of a raster as large as its em grow with s², supersampled 16 s². The floor covers a detailed glyph's many lines at small sizes. Past 4.096 px its strips grow on with its outline. Its lines' walks alone keep the 806.354.944 units there, as a tiling takes memory for each tile row that a line crosses |
+| Glyph (`raster::max_work`) | 2²⁰ + 2¹⁷ s + 16 s². Past 4.096 px, as many times that as its size is of 4.096 px (`face::max_fill`) | The walks and strips along an outline grow with its length, s times its em's. The cells of a raster as large as its em grow with s², supersampled 16 s². The floor covers a detailed glyph's many lines at small sizes. Past 4.096 px its strips grow on with its outline. Its lines' walks alone keep the 806.354.944 units there, as a tiling takes memory for each tile row that a line crosses |
 | Path (`raster::PATH_WORK`) | 4 times the glyph's | A stroke's outline has several times the lines of the path it strokes |
 | Paint fill or clip (`paint::max_fill_work`) | 2²⁰ + 2¹⁷ s + 64 s² | A picture may span 2 em a side, so four times a glyph's cells |
 | Picture (`paint::max_work`) | 2²² + 2¹⁷ s + 2⁸ s², and at most 2³¹, which it reaches from 2.649 px | The floor covers a detailed picture's many lines at small sizes, 2¹⁷ s the walks along them, and 2⁸ s² the pixels of dozens of overlapping gradients |
@@ -1780,53 +1781,34 @@ just within the limit takes about 9,5 × 10⁶ instructions to draw.
 
 A glyph and a path also draw nothing past 2²⁰ px a side.
 
-### Face strain
+### What one draw costs
 
-The limits above bound each raster and picture, not all that a face draws. So
-each face also meters its work in three leaky buckets: work fills a bucket, and
-each draw lets some out. A bucket's level is the face's *strain*
-(`Face::strain`, `face::Meter`), in units of about 4 instructions. The strains
-are atomic counts that the face's instances share, and none falls below 0. A
-draw that draws nothing lets out no more than it adds, so empty glyphs, drawn
-anew each time, cannot make room for heavy ones.
+Each part of a draw has a limit of its own, and one that would pass it is
+refused by itself. Nothing adds up over a font: no count carries from one draw
+to the next. So a font of heavy glyphs stays slow for as long as it is used, and
+never loses a glyph for what it drew before.
 
-| Meter | Filled by | Adds | Lets out |
+| Part of a draw | Limit | Past it |
+|---|---|---|
+| Loading an outline | 3 × 2²¹ units of [decoder work](#outlines-and-variations) | `.notdef` draws |
+| Flattening an outline for its raster | A 16th of the glyph's fill limit, and at most 2²¹ points (`face::max_flattened`) | `.notdef` draws |
+| Filling an outline | The [glyph's fill limit](#fill-work) | `.notdef` draws |
+| Its overlap test and grid fitting | None of their own, since the points and hint masks that a load may give bound both | — |
+| Reading an SVG glyph's document | The [limits of a document](#svg), and 128 MiB [once parsed](#colour-glyphs) | The next format draws |
+| A COLR or SVG glyph's picture | The [picture's limit](#limits-of-a-picture) | The glyph's coverage draws |
+| The images that one glyph's draw tries | 3 × 2²⁵ units of [reading and decoding](#embedded-images) | The image is skipped |
+
+These are the dearest draws measured, in instructions, with the coverage
+computed on the CPU:
+
+| Draw | 16 px | 64 px | 256 px |
 |---|---|---|---|
-| Raster | Each raster, a glyph's and any `.notdef` drawn in its place together | Its weighted work (below) | 3 × 2²⁵, the weight of an outline load at its limit, plus half of the glyph limit (`RasterWork::drain`) |
-| Raster | Each read of phantom points, for a variable advance without `HVAR` or a vertical origin without `VORG` | Its decoder work, 16 a unit | No more than it adds, and at most 2¹⁹, the weight of 2¹⁵ units |
-| Picture | A COLR or SVG glyph's picture, at every size | 32 for each pixel operation it took, its compilation's among them, up to its limit | 32 for each of three quarters of 2²² + 2¹⁷ s + 2⁸ s², which is all of the limit from 3.096 px (`color::drain`) |
-| Decode | An SVG glyph or colour bitmap, at every size | 16 for each unit of its images' reading, decoding, and scaling work ([Embedded images](#embedded-images)) | 16 for each of 2²⁶ units (`face::MAX_DECODED`) |
-
-An outline load of `FaceInstance::extents` fills no bucket, as it weighs no
-more than any raster lets out.
-
-An outline raster weighs each part of its work (`face::RasterWork`), about by
-what a unit of the part retires against a unit of fill work, 3,5 instructions:
-
-| Part | Weight | Stops at | Then |
-|---|---|---|---|
-| Fill work | 1 | The glyph limit | The glyph draws `.notdef` |
-| Overlap test | 32 | No limit of its own, since the points that flattening samples bound it | — |
-| Points that flattening samples | 16 | A 16th of the glyph limit, and at most 2²¹ (`RasterWork::max_flattened`) | The glyph draws `.notdef` |
-| Decoder work | 16 | The [decoder's limit](#outlines-and-variations) | The glyph draws `.notdef` |
-| Grid fitting under `Mode::Light`: 1 for each point and 8 for each segment of an analysed outline, or 3 for each point and 5 for each 32 stem edges or fewer that a CFF hint mask chooses among | 64 | No limit of its own, since the decoder's bounds the points and hint masks | — |
-
-A refused fill is never made, so it weighs only what counting it took: 64 for
-each line in each row of tiles.
-
-| Once a strain passes | The face |
-|---|---|
-| 2³⁰ (`face::MAX_STRAIN`) | Is hostile for good, and logs one line. Each glyph but `.notdef`, a colour glyph included, then draws `.notdef`'s raster without its own outline being tried (`GlyphRaster::hostile`). `FaceInstance::extents`, varied advances, and vertical origins load nothing |
-| 2³¹ | Rasterises nothing for good, `.notdef` included. One picture near its limit can add that much at once. In a face that is hostile already, only a `.notdef` heavier than what it lets out, or work already under way, can |
-
-The atlas and the shared cache never hold the `.notdef` that a hostile face
-draws under another glyph's key ([Atlas](#atlas)). Entries drawn before the
-face turned hostile stay.
-
-**What a hostile font can cost.** A face's rasters cost at most what each lets
-out, however many it draws, beyond 2³⁰ units and one raster at its limits for
-each thread drawing. Its SVG glyphs and colour bitmaps read, decode, and scale at
-most 2²⁶ units each without raising the decode strain.
+| An outline that draws | 8,0 × 10⁸ | 8,8 × 10⁸ | 1,1 × 10⁹ |
+| An outline that is refused, and the `.notdef` that draws instead | 1,6 × 10⁹ | 1,7 × 10⁹ | 1,9 × 10⁹ |
+| A COLR or SVG glyph's picture, without images | Under 6,8 × 10⁸ | 1,3 × 10⁹ | 5,4 × 10⁹ |
+| An SVG glyph's images, besides its picture | 7,8 × 10⁹ | 7,8 × 10⁹ | 7,8 × 10⁹ |
+| A colour bitmap | 7,0 × 10⁹ | 7,0 × 10⁹ | 7,0 × 10⁹ |
+| An EBDT composite of 256 components | 7,3 × 10⁸ | 7,3 × 10⁸ | 7,3 × 10⁸ |
 
 **From about 2.650 px a hostile picture holds its caller for up to 24 seconds.**
 It may take 2³¹ pixel operations there, and the dearest measured, of a radial
@@ -1844,108 +1826,47 @@ in 2,6 s.
 | 2.649 and more | 24 s | 2,1 × 10¹¹ |
 
 Filters over a pixel or a few retire up to 1,7 times as many instructions, in
-less time. A picture at its limit turns its face hostile at once from 502 to
-3.069 px. One within what it lets out never does.
+less time. A picture that is refused costs what it took up to its limit, and
+then what the glyph's coverage takes.
 
-An outline glyph within what a raster lets out never turns its face hostile.
-This is what the dearest measured costs at each draw, with its coverage computed
-on the CPU, against the heaviest real one. Up to 256 px it is a load at its
-limit, and past that dense curves, whose cost grows no faster than the size:
+Up to 256 px the dearest outline nears the limits of its load and its fill at
+once, and most of its cost is the load. Past that it is of dense curves:
 
-| Size, px | The dearest glyph | The heaviest real glyph |
+| Size, px | The dearest outline | The heaviest real glyph |
 |---|---|---|
-| 16 | 7,7 × 10⁸ | 8,8 × 10⁷ |
-| 64 | 7,7 × 10⁸ | 9,1 × 10⁷ |
-| 256 | 7,7 × 10⁸ | 1,0 × 10⁸ |
+| 16 | 8,0 × 10⁸ | 8,8 × 10⁷ |
+| 64 | 8,8 × 10⁸ | 9,1 × 10⁷ |
+| 256 | 1,1 × 10⁹ | 1,0 × 10⁸ |
 | 1.024 | 1,6 × 10⁹ | 1,5 × 10⁸ |
-| 4.096 | 4,3 × 10⁹ | 5,2 × 10⁸ |
-| 16.384 | 8,9 × 10⁹ | 2,1 × 10⁹ |
+| 4.096 | 7,6 × 10⁹ | 5,2 × 10⁸ |
+| 16.384 | 9,8 × 10⁹ | 2,1 × 10⁹ |
 | 32.768 | 1,4 × 10¹⁰ | 4,5 × 10⁹ |
 
-The dearest past what a raster lets out, 6,7 × 10⁹ at 4.096 px, turns its face
-hostile at the fifth draw. The most that a tighter meter could save lies between
-the two columns, since it sees a raster's work and not its intent: an outline
-drawn uncached at every frame is the same load whether an animation or an attack
-repeats it. The [atlas](#atlas) rasterises a glyph up to 256 px once for as long
-as its entry lives.
+| Outlines measured | Instructions |
+|---|---|
+| Loading in just under 3 × 2²¹ units, most of them for the headers of `gvar` tuples with an intermediate region on the one axis | 7,7 × 10⁸ a load |
+| Six combs apart, together 190.812 of the 200.000 points a glyph may have, nearly all of them extrema to the [overlap test](#overlapping-contours), at 16 px | 2,0 × 10⁸ a raster |
 
-| Outline glyphs | Instructions | The face turns hostile |
-|---|---|---|
-| Loading in just under 3 × 2²¹ units, for extents or a raster at 16 px, most in the headers of `gvar` tuples with an intermediate region on the one axis | 7,7 × 10⁸ a load | Never |
-| Six combs apart, together 190.812 of the 200.000 points a glyph may have, nearly all of them extrema to the [overlap test](#overlapping-contours), at 16 px | 2,0 × 10⁸ a raster | Never |
-| Phantom points read in just under 2¹⁵ units, for a varied advance, through 8 glyphs that each take the next one's metrics, most in such headers | 4,0 × 10⁶ a read | Never |
-| The same through 16 glyphs, the most there may be, of 4.095 headers each | 1,7 × 10¹⁰ in all | After 2.043 reads |
-| Phantom points read in 1.187.000 units, for a varied advance: 60 tuples that list one phantom point 6.553 times, each point number and delta packed as a run of its own | 5,3 × 10⁹ in all | After 59 reads |
-
-At 16 px a raster's own limits hold it close to what it lets out, but for its
-overlap test and grid fitting, which have none. One at every limit adds
-4.724.736 units more without those two, and its face turns hostile after 228.
-With the combs' test, of 2.477.304 units, it adds 83.998.464 more, and its face
-turns hostile after 13.
-
-| Image glyphs | As a bitmap | In an SVG glyph | The face turns hostile |
-|---|---|---|---|
-| The dearest measured within what a draw lets out | 4,4 × 10⁹ each | 5,2 × 10⁹ each | Never |
-
-One draw still takes what its images' limit of 3 × 2²⁵ units allows before the
-strain can act, however many images it tries, and scales one bitmap besides.
-The second or third such draw turns the face hostile:
-
-| The dearest draws measured | Instructions |
+| Images measured | Instructions |
 |---|---|
 | An SVG glyph of 18 16-bit 512 × 512 PNGs of one-bit literals, converted through a `cHRM` matrix | 7,8 × 10⁹ |
 | 9 strikes of 1.000 × 1.000 PNGs, each failing at its last row | 6,7 × 10⁹, and 7,0 × 10⁹ with a tenth of 256 × 256 pixels, scaled to 4.096 × 4.096 |
 | A bitmap of a 1.216 × 1.216 JPEG of 4 components, each coded 12 times with every coefficient | 5,3 × 10⁹ |
 | A PNG of 8,25 MB of deflate blocks that hold only their tables | 4,1 × 10⁹ in a bitmap and 4,6 × 10⁹ in an SVG glyph, where the limit stops them |
 
-**What is not metered.**
+**What is paid once.** The [atlas](#atlas) keeps what it draws of up to 256 px a
+side for as long as its entry lives, and larger pictures and bitmaps within its
+image budget. It remembers a refused picture as well, so that is not tried again
+at each frame. Larger outlines, and images past the budget, draw anew each
+frame. `FaceInstance::raster` keeps nothing between calls.
 
-- The loads of a script's reference characters ([Grid fitting](#grid-fitting)),
-  when an instance first analyses an outline of the script. They cost up to
-  7,9 × 10⁹ instructions a script and 4 times that an instance, and 7,6 × 10⁸
-  for the heaviest real script, Handjet's Armenian. Each setting of a variable
-  face's axes is an instance of its own and pays them again, so a hostile face
-  costs that much for each new setting it draws at.
+**What shaping and measuring cost.** This work comes before a draw:
 
-**What real fonts do.** No real font measured moves a strain from 0, whatever
-it draws and however long. Every glyph of the 17 colour bitmap and 7 SVG faces
-of the test data, a desktop's system fonts, and the 12 Google Fonts families
-below was drawn three times at each of 8, 16, 32, 64, and 256 px, and at
-1.024 px too in faces of up to 500 glyphs. That left every strain at 0.
-
-| Heaviest | Under what it lets out |
-|---|---|
-| Raster: glyphs 1554, 1555, 1562, and 1563 of Handjet | 1,8 times or more at the sizes of the table below, 1,6 at 16.384 px, and 1,2 at 65.536 px. From 78.700 px their walks pass their limit, and `.notdef` draws |
-| Colour picture: glyph 408 of Bitcount Ink, 44 overlapping layers of gradients, at the settings that make it heaviest | 1,5 times or more from 8 to 512 px, 1,4 at 1.024 px, and 1,2 at 2.048 and 2.900 px |
-| Read of phantom points: glyph 380 of Geist Pixel, had it no `HVAR`, 8.281 units | 3,96 times |
-| Image of a real colour bitmap font: an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, 54.202 bytes | 9,9 times, and 1,6 scaled to 4.096 × 4.096 pixels |
-
-The pictures are those of the test data, of 12 variable and colour families
-from Google Fonts, of Noto Sans CJK SC's variable build, and of a desktop's
-system fonts. Each was measured at the default location, at each axis's
-extremes, at every corner of the design space (1.024 sampled ones past 10
-axes), and at each named instance.
-
-The heaviest outline loads, reads, and rasters lie inside design spaces, so
-those of 174 variable fonts were searched: the test data's, a desktop's, and
-Google Fonts families with unusual axes. Every glyph was weighed at the places
-above and at random ones. The settings of the heaviest were then moved axis by
-axis for as long as that made them heavier. The pictures of 21 colour fonts of
-Google Fonts were searched likewise.
-
-No real font's SVG glyph measured embeds an image. Fontself, a tool that makes
-bitmap SVG fonts, could not be measured, as no font of its was available. It
-asks for glyph images of at most 1.000 × 1.000 pixels:
-
-| PNG in an SVG glyph, its base64 text included | Under what the decode meter lets out |
-|---|---|
-| 1.000 × 1.000, of 16-bit noise with alpha, which no compression shrinks | 2,1 times |
-| 1.500 × 1.500, an 8-bit photograph with alpha | 2,5 times |
-
-A larger strike can fill the meter: an 8-bit PNG with alpha of 2.590 × 2.590
-pixels, stored without compression, turns its face hostile at its third
-uncached draw. No real strike found is larger than 820 × 820, but `sbix` allows
-them.
+| Work | When | Instructions at most |
+|---|---|---|
+| Loading a script's reference characters ([Grid fitting](#grid-fitting)) | Once for each script at an instance, when it first analyses an outline of the script. Each setting of a variable face's axes is an instance of its own | 7,9 × 10⁹ a script, and 4 times that an instance. 7,6 × 10⁸ for the heaviest real script, Handjet's Armenian |
+| Reading a glyph's phantom points, for a varied advance without `HVAR` or a vertical origin without `VORG` | At each call | 7,7 × 10⁸ a glyph, and for a run's advances towards its [work](#work-and-its-limits) |
+| Loading an outline for its extents, which place marks in a font without anchors for them | Once for each mark and each base of a run, which the shaping cache then keeps | 7,7 × 10⁸ a glyph, and towards the [work of the run](#work-and-its-limits) |
 
 ### Margins of real fonts
 
@@ -1959,8 +1880,6 @@ work fits it:
 | Stroke, against 4 × the glyph limit | 7,3 | 8,1 | 8,8 | 9,8 | 11,9 | 12,5 | 13,7 |
 | Flattening cap | 131.136 | 196.864 | 328.704 | 593.920 | 2.097.152 | 2.097.152 | 2.097.152 |
 | Raster's flattening | 14,6 | 21,7 | 34,1 | 46,9 | 104,6 | 59,2 | 32,2 |
-| Raster drain, what a raster lets out | 101.712.384 | 102.238.208 | 103.292.928 | 105.414.656 | 118.489.088 | 176.685.056 | 503.840.768 |
-| Raster | 17,2 | 17,2 | 17,4 | 17,6 | 18,0 | 9,4 | 6,5 |
 | Paint fill limit | 2.101.248 | 3.162.112 | 5.308.416 | 9.699.328 | 38.797.312 | 202.375.168 | 1.611.661.312 |
 | COLR fill | 14,9 | 20,4 | 25,8 | 30,6 | 27,6 | 27,0 | 96,3 |
 | SVG stroke | 798,6 | 708,5 | 566,2 | 502,7 | 344,6 | 172,3 | 94,0 |
@@ -1970,17 +1889,28 @@ work fits it:
 
 | Row | What was drawn |
 |---|---|
-| Glyph, and a raster's flattening and weighted work | The glyphs of the test data's real fonts, at the default location and 16 places inside each design space |
+| Glyph, and a raster's flattening | The glyphs of the test data's real fonts, at the default location and 16 places inside each design space |
 | Stroke | Every such glyph's outline, 1/25 em wide with round joins, at the glyph's size |
 | COLR fill | The fills and clips of the test data's COLR fonts, the variable ones at each axis's extremes and 16 places inside each design space |
 | Colour picture | The pictures of those COLR fonts and of HarfBuzz's SVG-in-OpenType test fonts, counted in all |
 | SVG stroke, SVG picture | resvg's test documents, each drawn with its longer side at the size |
 
-Outside the test data two composites of many components come closer than its
-glyphs do. Glyph 308 of Rubik Pixels, of 298 components, fits the glyph limit
-5,0 times, the flattening cap 4,0, and the raster drain 6,7 at 8 px, each more
-often at larger sizes. Glyph 303 of Jersey 25 Charted, of 654, fits the glyph
-limit 5,1 times and the raster drain 3,2 at 4.096 px.
+Fonts outside the test data were searched for heavier glyphs: 174 variable fonts
+for their outlines, and 21 colour fonts of Google Fonts for their pictures. They
+were a desktop's, Noto Sans CJK SC's variable build, and Google Fonts families
+with unusual axes. Every glyph was weighed at the default location, each axis's
+extremes, each corner of the design space (1.024 sampled ones past 10 axes),
+each named instance, and at random places. The settings of the heaviest were
+then moved axis by axis for as long as that made them heavier. These come closer
+to a limit than the test data's:
+
+| Glyph | Times it fits its limit |
+|---|---|
+| 1554 of Handjet, in loading | 1,94 ([Outlines and variations](#outlines-and-variations)) |
+| 1554, 1555, 1562, and 1563 of Handjet, in filling | They pass it from 78.700 px, where `.notdef` draws |
+| 308 of Rubik Pixels, of 298 components | 5,0 the glyph limit and 4,0 the flattening cap at 8 px, and more at larger sizes |
+| 303 of Jersey 25 Charted, of 654 components | 5,1 the glyph limit at 4.096 px |
+| 408 of Bitcount Ink, 44 overlapping layers of gradients, with its like in five sister fonts | 2,1 or more the picture limit from 8 to 512 px, 1,8 at 1.024, 1,6 at 2.048, and 1,3 at 2.900. It passes 4.096 px a side from 2.914 px |
 
 - **COLR fills** grow with the size until their picture passes 4.096 px a side,
   so 2.048, 3.072, and 3.584 px are measured too, with margins of 41,6; 60,1;
@@ -1992,15 +1922,17 @@ limit 5,1 times and the raster drain 3,2 at 4.096 px.
   3.584 px, 2,8 times under the limit, and pass 4.096 px a side at 4.096. Of the
   2.118 SVG files of a desktop none measured passes the limit up to 4.096 px,
   where the heaviest keeps 1,2.
-- **The heaviest picture found** is glyph 408 of Bitcount Ink, 44 overlapping
-  layers of gradients, with its like in five sister fonts. Its settings were
-  searched from the default place, from random ones, and from the heaviest of
-  other sizes. It keeps 2,1 or more from 8 to 512 px, 1,8 at 1.024, 1,6 at 2.048,
-  and 1,3 at 2.900, and passes 4.096 px a side from 2.914.
 - **Pictures not measured** do not fit the [layer memory](#limits-of-a-picture) in
   64 parts: no glyph's; of resvg's 1.779 documents none at 2.048 px, 7 at 3.072,
   and 20 at 4.096; and of the desktop's 2.118 none, 7, and 13. All but 3 of those
   33 have wide blurs, and the 3 patterns whose tile fills the picture.
+- **Images.** The largest found in a colour bitmap font, an 820 × 820 PNG of
+  HarfBuzz's `sbix.ttf`, fits the limit of a draw's images 14 times. No real
+  font's SVG glyph measured embeds an image. Fontself, a tool that makes bitmap
+  SVG fonts, could not be measured, as no font of its was available. It asks for
+  glyph images of at most 1.000 × 1.000 pixels. Such a PNG of 16-bit noise with
+  alpha, which no compression shrinks, fits an SVG glyph's limit 3,2 times, its
+  base64 text included.
 
 ### GPU executor
 
@@ -2180,8 +2112,8 @@ than 1.024 points, which it frees.
 
 It counts its work: a unit for each point and contour, 4 for each extremum, and
 one for each opener that a search compares and each step that balances the tree.
-A glyph's raster weighs that work in its [face's strain](#face-strain). A
-picture counts it against its own limit, and stops the sweep past what is left.
+A picture counts that work against its own limit, and stops the sweep past what
+is left. A glyph's raster has only the glyph's points to bound it.
 
 ### SIMD kernels
 
@@ -2375,7 +2307,6 @@ On a miss it draws the first of these that the glyph has:
 
 | Glyph | What is drawn |
 |---|---|
-| Of a hostile face ([Face strain](#face-strain)), on a miss | `.notdef`'s coverage, under `.notdef`'s key. An outline reported before the face turned hostile, which then draws `.notdef` in its place, is given as strips and takes no entry under its own key |
 | Colour, over a limit | Its coverage, the EBDT bitmap or the outline as above, under its own coverage key. One line is logged |
 | Colour, whose bitmaps all fail, without an outline | `.notdef`'s colour bitmap under the glyph's own colour key, else `.notdef`'s coverage under `.notdef`'s key |
 | That paints nothing | Nothing |
@@ -2482,12 +2413,13 @@ every COLRv1 mode; and variable paints.
 
 **SVG-in-OpenType.**
 
-- Each document is parsed once per font, after decompression when it is
-  gzip-compressed. A face reads at most 128 MiB of documents in all, each as it
-  is stored and as it decompresses, with 1 KiB more for each deflate block of
-  Huffman codes, whose tables take up to 45.000 instructions to build however
-  little it holds. It keeps at most 128 MiB of parsed ones, counted as their
-  elements, properties, outline commands, and ids.
+- Each document is parsed on the first glyph that needs it, after decompression
+  when it is gzip-compressed, and kept with the face. A face keeps at most 128
+  MiB of parsed ones, counted as their elements, properties, outline commands,
+  and ids, and forgets them all when the next would pass that. A document that
+  takes more by itself is ignored, as one that fails to parse is.
+- A compressed document may take 16.384 deflate blocks of Huffman codes, whose
+  tables take up to 45.000 instructions to build however little a block holds.
 - The glyph's element draws as a `use` in the root's coordinate system, with an
   unclipped viewport of one em square.
 - `var(--colorN)` takes the entries of `CPAL`, the font's palettes, and
@@ -2597,10 +2529,10 @@ light does. sRGB-encoded values are those that image files and screens hold. A
 | Decoding work of a COLR glyph | 2²⁴ units, and no more than its picture's limit, which its drawing then shares |
 
 A picture that would pass a limit is abandoned: a glyph draws its monochrome
-outline, an SVG draws nothing, and one log line names it. A glyph's picture fills
-its face's picture meter ([Face strain](#face-strain)).
+outline, an SVG draws nothing, and one log line names it.
 [Margins of real fonts](#margins-of-real-fonts) gives how far real pictures
-stay under these limits.
+stay under these limits, and [What one draw costs](#what-one-draw-costs) what a
+picture at its limit takes.
 
 **Layers.** A layer, and each image inside a filter, holds only the pixels that
 it paints and that the layers below use, and in a picture without filters only
@@ -3078,11 +3010,9 @@ work is done, whether the image then decodes or not:
 | Each deflate block of a PNG with Huffman codes, whose tables take up to 45.000 instructions to build however little it holds | 1.024 |
 | Setting up a PNG's conversion by `gAMA` or `cHRM`, whose tables take 68.000 instructions, and 25.000 more for a palette | 1.024 |
 | Each block that each of a JPEG's scans codes, counted from its markers | 24 |
-| Each pixel of a colour bitmap that is scaled | 1 |
-| Each pixel that it is scaled to | 2 |
 
-The limit does not refuse scaling, which 4.096 pixels a side bound, and which
-one bitmap a draw takes at most.
+Scaling a colour bitmap counts nothing. Its 4.096 pixels a side bound it, before
+and after, and a draw scales one at most.
 
 A unit retires at most about 72 instructions in the inputs measured, but in PNGs
 of a few pixels across:
@@ -3092,13 +3022,10 @@ of a few pixels across:
 | A PNG of one-bit literals whose `cHRM` primaries convert through a matrix | 72 |
 | A PNG of one pixel whose palette a `cHRM` matrix converts | 67 |
 | A sequential JPEG of 4 components, each coded 12 times | 12 to 53 |
-| Scaling a bitmap by the same factor on both axes | 7 to 72 |
 | PNG deflate blocks that hold only their tables | 41 |
 | An 8-bit RGB PNG one pixel wide, whose rows each cost more than their pixel | 107 |
 
-The units of an SVG glyph's or colour bitmap's images fill its face's decode
-meter ([Face strain](#face-strain)), and none count as a picture's pixel
-operations.
+None of these units count as a picture's pixel operations.
 
 **What fits.** In a glyph an 8-bit PNG with alpha of 3.840 × 2.160 pixels fits
 up to about 1,9 bytes a pixel, which a photograph may pass, and none of
@@ -3180,7 +3107,7 @@ dictionaries.
 | Type | Role |
 |---|---|
 | `FontCollection` | Discovery's results and the loaded faces. `match_face`, `fallback`, and `fallback_chain`, the faces that fallback tries in order. `Send + Sync`, so a caller's thread can build it |
-| `Face` | A parsed face, its [strain](#face-strain), and whether it [needs its bytecode](#fonts-that-need-their-bytecode) |
+| `Face` | A parsed face, and whether it [needs its bytecode](#fonts-that-need-their-bytecode) |
 | `FaceInstance` | A face at variation coordinates: metrics, coverage, outlines, rasters, and the grid-fitting analysis |
 | `FaceInstance::math(size)` | The [`MATH`](#math-table) view, with `stretch` |
 | `FaceInstance::base(size)`, `baselines(script, size)` | The [`BASE`](#base-baselines) view. A script's baselines for horizontal text, and the one it aligns by |
@@ -3239,7 +3166,6 @@ What FæType does when it cannot draw something as asked:
 | An outline, its flattening, or its fill over a limit (below) | `.notdef` of its face, logged once per face, or nothing when `.notdef` is itself over a limit. `FaceInstance::polygons` returns the error and leaves its polygons as they were |
 | A glyph whose raster passes 2²⁰ px a side | Nothing |
 | COLR or SVG over limits | Monochrome coverage: the outline, or the EBDT bitmap that replaces it at a strike's size. One log line names the glyph each time its picture is abandoned, which the [atlas](#atlas) then remembers |
-| A [face strain](#face-strain) past 2³⁰ units | The face is hostile for good, logged once. Every glyph but `.notdef`, colour glyphs included, draws `.notdef`'s coverage under `.notdef`'s atlas key. Past 2³¹ the face rasterises nothing, `.notdef` included |
 | Stroke past its limits (2¹⁹ vertices, 2²¹ points, 2²¹ steps along its dashes), or a stroke's or path's fill past 4 times the [fill-work limit](#fill-work) of the size it draws at | An empty outline |
 | Atlas full of glyphs used this frame | The remaining coverage glyphs draw through sparse strips each frame. The remaining colour glyphs and EBDT bitmaps draw as images kept beside the pages within their budget, and anew each frame only where the budget has no room for them |
 | Corrupt index cache | Discarded and rebuilt |
@@ -3251,7 +3177,7 @@ The limits on an outline glyph are:
 - composite depth, visits, points, decoder work, and charstring operations
   ([Outlines and variations](#outlines-and-variations));
 - a flattening of 2²¹ points (`MAX_FLATTENED`), and in a raster a 16th of its
-  size's glyph limit (`RasterWork::max_flattened`). The heaviest glyph of the
+  size's glyph limit (`face::max_flattened`). The heaviest glyph of the
   test data's real fonts samples 65.101 points at 4.096 px per em, and 970.705
   at 2²⁰ px, where its raster spans 648.561 px;
 - its size's [fill-work limit](#fill-work).

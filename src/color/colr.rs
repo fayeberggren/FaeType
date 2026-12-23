@@ -193,34 +193,21 @@ impl Extent {
 /// n points sampled, o ops, and p pixels each covers, plus each distinct
 /// glyph's outline load and overlap test; the loads, the overlap tests,
 /// the deltas, c, and n stay within [`MAX_DECODE_WORK`] and the picture's
-/// limit ([`paint::max_work`]), which the drawing shares. The work it
-/// took, also when refused, strains the face ([`Face::strain`]).
+/// limit ([`paint::max_work`]), which the drawing shares.
 pub fn render(
     instance: &FaceInstance,
     glyph: u16,
     style: &Style,
     scratch: &mut Scratch,
 ) -> Result<Rendered, Error> {
-    let (compiled, mut work) = compile(instance, glyph, style, scratch);
-    let strain = |work, drawn| super::strain(instance.face(), style.size, work, drawn);
-    let Some(compiled) = compiled.inspect_err(|_| strain(work, false))? else {
-        // Version 0 layers past the table's records draw nothing, after
-        // whatever work came before them.
-        strain(work, false);
+    let Some(mut compiled) = compile(instance, glyph, style, scratch)? else {
         return Ok(Rendered::Absent);
     };
-    let drawn = picture_area(compiled.extent).and_then(|area| match area {
-        Some(area) => {
-            paint::execute_spent(&compiled.ops, area, Space::Linear, style.size, &mut work)
-                .map(|picture| Some((area, picture)))
-                .map_err(Error::Paint)
-        }
-        None => Ok(None),
-    });
-    strain(work, matches!(drawn, Ok(Some(_))));
-    let Some((area, picture)) = drawn? else {
+    let Some(area) = picture_area(compiled.extent)? else {
         return Ok(Rendered::Nothing);
     };
+    let work = &mut compiled.work;
+    let picture = paint::execute_spent(&compiled.ops, area, Space::Linear, style.size, work)?;
     Ok(Rendered::Picture(ColorPicture {
         picture,
         x: area.x,
@@ -262,7 +249,7 @@ pub fn fill_work(
     style: &Style,
     scratch: &mut Scratch,
 ) -> Result<Option<u64>, Error> {
-    let Some(compiled) = compile(instance, glyph, style, scratch).0? else {
+    let Some(compiled) = compile(instance, glyph, style, scratch)? else {
         return Ok(None);
     };
     Ok(Some(match picture_area(compiled.extent)? {
@@ -283,12 +270,17 @@ pub fn picture_work(
     style: &Style,
     scratch: &mut Scratch,
 ) -> Result<Option<u64>, Error> {
-    let (compiled, work) = compile(instance, glyph, style, scratch);
-    let Some(compiled) = compiled? else {
+    let Some(compiled) = compile(instance, glyph, style, scratch)? else {
         return Ok(None);
     };
     Ok(Some(match picture_area(compiled.extent)? {
-        Some(area) => paint::work(&compiled.ops, area, Space::Linear, style.size, work)?,
+        Some(area) => paint::work(
+            &compiled.ops,
+            area,
+            Space::Linear,
+            style.size,
+            compiled.work,
+        )?,
         None => 0,
     }))
 }
@@ -326,34 +318,35 @@ pub fn decode_work(
     style: &Style,
     scratch: &mut Scratch,
 ) -> Result<Option<u64>, Error> {
-    let (compiled, work) = compile(instance, glyph, style, scratch);
-    Ok(compiled?.map(|_| work))
+    let compiled = compile(instance, glyph, style, scratch)?;
+    Ok(compiled.map(|compiled| compiled.work))
 }
 
-/// A glyph's compiled paint graph: its ops, what they may paint, and
-/// whether a colour reference took the text colour.
+/// A glyph's compiled paint graph: its ops, what they may paint, whether a
+/// colour reference took the text colour, and the decoding work it spent.
 struct Compiled {
     ops: Vec<Op>,
     extent: Extent,
     reads_foreground: bool,
+    work: u64,
 }
 
 /// The paint graph of `glyph` compiled in `style`, `None` when the face
-/// has no `COLR` presentation of it; and the decoding work it spent, also
-/// when it fails. O(as for [`render`], without the o × p of drawing).
+/// has no `COLR` presentation of it. O(as for [`render`], without the o × p
+/// of drawing).
 fn compile(
     instance: &FaceInstance,
     glyph: u16,
     style: &Style,
     scratch: &mut Scratch,
-) -> (Result<Option<Compiled>, Error>, u64) {
+) -> Result<Option<Compiled>, Error> {
     let face = instance.face();
     let font = face.font();
     let (Some(colr), Some(cpal)) = (font.table(COLR), font.table(CPAL)) else {
-        return (Ok(None), 0);
+        return Ok(None);
     };
     let (Ok(colr), Ok(cpal)) = (Colr::new(colr), Cpal::new(cpal)) else {
-        return (Ok(None), 0);
+        return Ok(None);
     };
     let scalars = match colr.store() {
         Some(store) if instance.coords().iter().any(|&c| c != 0) => {
@@ -399,20 +392,18 @@ fn compile(
         },
     };
     let extent = if let Some(root) = colr.base_paint(glyph) {
-        compiler.colr_glyph(glyph, root, transform, 1).map(Some)
+        Some(compiler.colr_glyph(glyph, root, transform, 1)?)
     } else if let Some((first, count)) = colr.layers(glyph) {
-        compiler.layers_v0(first, count, transform)
+        compiler.layers_v0(first, count, transform)?
     } else {
-        Ok(None)
+        None
     };
-    let compiled = extent.map(|extent| {
-        extent.map(|extent| Compiled {
-            ops: compiler.ops,
-            extent,
-            reads_foreground: compiler.reads_foreground,
-        })
-    });
-    (compiled, compiler.work)
+    Ok(extent.map(|extent| Compiled {
+        ops: compiler.ops,
+        extent,
+        reads_foreground: compiler.reads_foreground,
+        work: compiler.work,
+    }))
 }
 
 /// A glyph's compilation in progress.

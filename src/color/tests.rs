@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use super::*;
-use crate::face::{Face, FaceInstance, Meter, Scratch};
+use crate::face::{Face, FaceInstance, Scratch};
 use crate::outline::Command;
 use crate::outline::glyf::tests::{composite, simple_glyph, tables};
 use crate::tables::sbix::tests::sbix;
@@ -737,10 +737,6 @@ fn outline_work_past_its_limit_abandons_the_glyph() {
             "glyph {glyph}"
         );
     }
-    // Decoding work within its limit, or a unit past it, stays under what a
-    // picture lets out at 256 px, and leaves the strain at 0.
-    assert!(MAX_DECODE_WORK < super::drain(CAPPED.size));
-    assert_eq!(instance.face().strain(Meter::Picture), 0);
     // The load past the cap stops within a record past what the glyph had
     // left, not at the end of its 2¹⁴ visits.
     let mut scratch = Scratch::default();
@@ -750,49 +746,6 @@ fn outline_work_past_its_limit_abandons_the_glyph() {
     );
     let left = MAX_DECODE_WORK - roots as u64 * root;
     assert!((left + 1..=left + 6).contains(&scratch.work()));
-}
-
-#[test]
-fn layers_past_the_table_strain_their_face_by_the_work_before_them() {
-    // Glyph 1's version 0 layers load 40 heavy roots; glyph 2's load the
-    // same roots, then run past the table's records.
-    let count = 40;
-    let records: Vec<(u16, u16)> = (0..count).map(|i| (ROOTS + i, 0)).collect();
-    let table = colr(&[], &[], &[], &[(1, 0, count), (2, 0, count + 1)], &records);
-    let instance = face_of(&heavy_glyphs(), &[(b"COLR", table), (b"CPAL", cpal())]);
-    let work = colr::decode_work(&instance, 1, &STYLE, &mut Scratch::default());
-    let work = work.unwrap().unwrap();
-    let (limit, drain) = (crate::paint::max_work(STYLE.size), super::drain(STYLE.size));
-    assert!(work > drain && work < limit, "{work}");
-    assert_eq!(instance.face().strain(Meter::Picture), 0);
-    assert_eq!(draw(&instance, 2), Ok(Rendered::Absent));
-    let level = instance.face().strain(Meter::Picture);
-    assert_eq!(level, 32 * (work - drain));
-}
-
-#[test]
-fn pictures_that_draw_nothing_let_out_no_more_than_they_add() {
-    // Glyph 1's version 0 layers load 40 heavy roots, which draw
-    // nothing; glyph 2's load the empty glyph 1, then run past the
-    // table's records, which no atlas remembers.
-    let count = 40;
-    let mut records: Vec<(u16, u16)> = (0..count).map(|i| (ROOTS + i, 0)).collect();
-    records.push((1, 0));
-    let table = colr(&[], &[], &[], &[(1, 0, count), (2, count, 2)], &records);
-    let instance = face_of(&heavy_glyphs(), &[(b"COLR", table), (b"CPAL", cpal())]);
-    let level = || instance.face().strain(Meter::Picture);
-    assert_eq!(draw(&instance, 1), Ok(Rendered::Nothing));
-    let heavy = level();
-    assert!(heavy > 0);
-    let mut scratch = Scratch::default();
-    for _ in 0..3 {
-        assert_eq!(
-            render(&instance, 2, &STYLE, &mut scratch),
-            Ok(Rendered::Absent)
-        );
-        assert!(scratch.work() > 0);
-        assert_eq!(level(), heavy);
-    }
 }
 
 /// Glyph `comb`, a sawtooth of 390 teeth 3.000 units high, each 20 wide,
@@ -1177,11 +1130,10 @@ fn svg_documents_are_gunzipped_and_parsed_once_per_face() {
     assert_eq!(draw(&instance, 1), Ok(Rendered::Absent));
 }
 
+/// Nine documents of 15 MiB of outline commands each, of which a face keeps
+/// at most eight: every glyph draws, also one whose document was forgotten.
 #[test]
-fn a_faces_svg_documents_keep_at_most_128_mib() {
-    // Nine documents of 15 MiB of outline commands each, 28 bytes a command,
-    // for glyphs 1 to 9, and a small one for glyph 10: eight fit within the
-    // 128 MiB a face keeps.
+fn svg_glyphs_draw_whatever_their_face_drew_before() {
     const COMMANDS: usize = (15 << 20) / 28;
     let document = |glyph: u16| {
         let prefix = format!(
@@ -1191,26 +1143,22 @@ fn a_faces_svg_documents_keep_at_most_128_mib() {
         gzip_run(prefix.as_bytes(), *b"h1", COMMANDS, br#""/></defs></svg>"#)
     };
     let documents: Vec<Vec<u8>> = (1..=9).map(document).collect();
-    let small = br#"<svg xmlns="http://www.w3.org/2000/svg">
-        <rect id="glyph10" x="0" y="-1000" width="1000" height="1000"/></svg>"#;
-    let mut records: Vec<(u16, u16, &[u8])> = (1..=9)
-        .map(|glyph| (glyph, glyph, documents[glyph as usize - 1].as_slice()))
+    let records: Vec<(u16, u16, &[u8])> = (1..)
+        .zip(&documents)
+        .map(|(glyph, document)| (glyph, glyph, document.as_slice()))
         .collect();
-    records.push((10, 10, small));
     let table = svg_table(&records);
-    assert!(table.len() < 4 << 20, "{}", table.len());
-    let glyphs = vec![vec![]; 11];
-    let instance = face_of(&glyphs, &[(b"SVG ", table.clone())]);
-    for glyph in 1..=8 {
-        assert!(matches!(draw(&instance, glyph), Ok(Rendered::Picture(_))));
-    }
-    // The ninth would pass the cap: it is dropped, and the glyph falls to
-    // the next format, here none; the small one still fits.
-    assert_eq!(draw(&instance, 9), Ok(Rendered::Absent));
-    assert!(matches!(draw(&instance, 10), Ok(Rendered::Picture(_))));
-    // The cap is the face's: another face of the same table draws it.
-    let other = face_of(&glyphs, &[(b"SVG ", table)]);
-    assert!(matches!(draw(&other, 9), Ok(Rendered::Picture(_))));
+    let instance = face_of(&vec![vec![]; 10], &[(b"SVG ", table.clone())]);
+    let draws = |glyph| assert!(matches!(draw(&instance, glyph), Ok(Rendered::Picture(_))));
+    draws(1);
+    let svg = crate::tables::svg::Svg::new(&table).unwrap();
+    let first = svg.document(1).unwrap();
+    let first = instance.face().svg_documents().get(first).unwrap();
+    (2..=8).for_each(draws);
+    assert_eq!(Arc::strong_count(&first), 2);
+    draws(9);
+    assert_eq!(Arc::strong_count(&first), 1);
+    draws(1);
 }
 
 /// A font's document may be as long as a gzip-compressed one inflates to,
@@ -1230,49 +1178,27 @@ fn an_svg_glyphs_document_has_its_own_input_limit() {
     }
 }
 
+/// Four deflate blocks that hold nothing, each its 3-bit header and the
+/// fixed code's 7-bit end of the block, take 5 bytes.
 #[test]
-fn a_face_reads_at_most_128_mib_of_svg_documents() {
-    // Nine documents of 15 MiB of blanks each, of which only the last ends
-    // its root element.
-    let document = |glyph: u16| {
-        let prefix = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg"><rect id="glyph{glyph}" x="0" y="-1000"
-                 width="1000" height="1000"/><!--"#
+fn an_svg_document_of_too_many_deflate_blocks_fails_alone() {
+    let document = |blocks: usize| {
+        let mut document = gzip_run(
+            br##"<svg xmlns="http://www.w3.org/2000/svg"><rect id="glyph1" x="0" y="-1000"
+                 width="1000" height="1000"/><use id="glyph2" href="#glyph1"/></svg>"##,
+            *b"  ",
+            0,
+            b"",
         );
-        let end: &[u8] = if glyph == 9 { b"--></svg>" } else { b"-->" };
-        gzip_run(prefix.as_bytes(), *b"  ", (15 << 20) / 2, end)
+        document.splice(10..10, [0x02, 0x08, 0x20, 0x80, 0].repeat(blocks / 4));
+        document
     };
-    let documents: Vec<Vec<u8>> = (1..=9).map(document).collect();
-    // Glyphs 10 and 11 share a document of 4.000 blocks that hold nothing,
-    // each its 3-bit header and the fixed code's 7-bit end of the block, four
-    // in 5 bytes; 10's lacks its last byte.
-    let mut blocks = gzip_run(
-        br#"<svg xmlns="http://www.w3.org/2000/svg"><rect id="glyph11" x="0" y="-1000"
-             width="1000" height="1000"/></svg>"#,
-        *b"  ",
-        0,
-        b"",
-    );
-    blocks.splice(10..10, [0x02, 0x08, 0x20, 0x80, 0].repeat(1000));
-    let cut = blocks[..blocks.len() - 1].to_vec();
-    let mut records: Vec<(u16, u16, &[u8])> = (1..=9)
-        .map(|glyph| (glyph, glyph, documents[glyph as usize - 1].as_slice()))
-        .collect();
-    records.extend([(10, 10, cut.as_slice()), (11, 11, blocks.as_slice())]);
-    let table = svg_table(&records);
-    let glyphs = vec![vec![]; 12];
-    // Those that do not parse, and so keep nothing, count as those that do.
-    // The first eight leave room for one of the last two, whose blocks count
-    // 1 KiB each, and not for both.
-    let instance = face_of(&glyphs, &[(b"SVG ", table.clone())]);
-    for glyph in [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 9] {
-        assert_eq!(draw(&instance, glyph), Ok(Rendered::Absent));
-    }
-    let other = face_of(&glyphs, &[(b"SVG ", table)]);
-    for glyph in [9, 10, 11] {
-        let absent = draw(&other, glyph) == Ok(Rendered::Absent);
-        assert_eq!(absent, glyph == 10);
-    }
+    // The block that holds the document counts too.
+    let most = (crate::compress::Limits::SVG.work / crate::compress::BLOCK_WORK) as usize;
+    let (over, within) = (document(most), document(most - 4));
+    let instance = face(&[(b"SVG ", svg_table(&[(1, 1, &over), (2, 2, &within)]))]);
+    assert_eq!(draw(&instance, 1), Ok(Rendered::Absent));
+    assert!(matches!(draw(&instance, 2), Ok(Rendered::Picture(_))));
 }
 
 #[test]
@@ -1303,149 +1229,36 @@ fn svg_glyphs_over_a_limit_are_abandoned() {
     assert!(matches!(draw(&instance, 1), Err(Error::Paint(_))));
 }
 
-/// A picture lets out three quarters of its limit, and past the size the
-/// limit stops growing at more, until it is all of it; one past that strains
-/// its face.
+/// A glyph whose picture passes its limit is refused alone, however often:
+/// its face's others draw.
 #[test]
-fn a_picture_s_drain_grows_until_it_is_its_limit() {
-    let limit = crate::paint::max_work;
-    for size in [0.0, 16.0, 2648.0] {
-        assert_eq!(super::drain(size), limit(size) / 4 * 3, "{size}");
-    }
-    assert!(super::drain(3095.0) < limit(3095.0));
-    for size in [3096.0, 4096.0, 1e9] {
-        assert_eq!(super::drain(size), limit(size), "{size}");
-    }
-    let instance = face(&[]);
-    let level = || instance.face().strain(Meter::Picture);
-    for (n, size) in [(1, 512.0), (2, 3000.0)] {
-        super::strain(instance.face(), size, super::drain(size) + 1, true);
-        assert_eq!(level(), n * 32);
-    }
-    super::strain(instance.face(), 4096.0, u64::MAX, true);
-    assert_eq!(level(), 2 * 32);
-    super::strain(instance.face(), 512.0, 1, true);
-    assert_eq!(level(), 0);
-    super::strain(instance.face(), 512.0, limit(512.0), true);
-    assert_eq!(level(), 32 * (limit(512.0) - super::drain(512.0)));
-    assert!(instance.face().hostile());
-}
-
-/// A picture fills its face's strain by 32 for each pixel operation, at
-/// most its limit, and lets out 32 for each of its drain, one refused for
-/// another reason by the work it took, and a hostile face's glyphs draw as
-/// `.notdef`.
-#[test]
-fn heavy_pictures_strain_their_face() {
+fn a_picture_past_its_limit_fails_alone() {
     // At 10 px per em each rect, 409 em wide, covers 4.090 × 10 px: glyph
-    // 1's 140 pass the picture's limit there, glyph 2's 112 its drain, and
-    // glyph 3 is an em square.
-    // Glyph 4 draws glyph 2's rects, then groups nested one deeper than
-    // the paint pipeline allows.
+    // 1's 140 pass the picture's limit there, and glyph 2's 112 do not.
     let rects = |n: usize| r#"<rect x="0" y="-1000" width="409000" height="1000"/>"#.repeat(n);
-    let deep = r#"<g opacity="0.5">"#.repeat(crate::paint::MAX_DEPTH + 1);
     let document = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg"><g id="glyph1">{}</g>
-        <g id="glyph2">{}</g><rect id="glyph3" x="0" y="-1000" width="1000"
-        height="1000"/><g id="glyph4">{}{deep}<rect x="0" y="-1000"
-        width="1000" height="1000"/>{}</g></svg>"#,
+        <g id="glyph2">{}</g></svg>"#,
         rects(140),
-        rects(112),
-        rects(112),
-        "</g>".repeat(crate::paint::MAX_DEPTH + 1)
-    );
-    let instance = face(&[(b"SVG ", svg_table(&[(1, 4, document.as_bytes())]))]);
-    let strain = || instance.face().strain(Meter::Picture);
-    let drain = 32 * super::drain(STYLE.size);
-    let refused = 32 * crate::paint::max_work(STYLE.size) - drain;
-    picture(draw(&instance, 3).unwrap());
-    assert_eq!(strain(), 0);
-    // A picture past its drain fills its face's strain by 32 a pixel
-    // operation past it, as counting without drawing counts.
-    picture(draw(&instance, 2).unwrap());
-    let heavy = strain();
-    let work = svg::picture_work(&instance, 2, &STYLE).unwrap().unwrap();
-    assert_eq!(heavy, 32 * work - drain);
-    assert!(heavy < refused, "{heavy}");
-    // One its work abandons, by what it took up to the fill that passes its
-    // limit.
-    assert_eq!(
-        draw(&instance, 1),
-        Err(Error::Paint(crate::paint::Error::Work))
-    );
-    let abandoned = strain();
-    assert!((refused - heavy / 8..=refused).contains(&(abandoned - heavy)));
-    // One refused for another reason, by the work it took until then.
-    assert_eq!(
-        draw(&instance, 4),
-        Err(Error::Paint(crate::paint::Error::Depth))
-    );
-    assert!(strain() - abandoned >= heavy);
-    instance
-        .face()
-        .strain_by(Meter::Picture, crate::face::MAX_STRAIN / 32, 0, true);
-    assert_eq!(draw(&instance, 3), Ok(Rendered::Notdef));
-    // A refusal for its size, before any work, strains nothing.
-    let wide = br#"<svg xmlns="http://www.w3.org/2000/svg">
-        <rect id="glyph1" x="0" y="-1000" width="1000000" height="1000"/></svg>"#;
-    let instance = face(&[(b"SVG ", svg_table(&[(1, 1, wide)]))]);
-    assert!(draw(&instance, 1).is_err());
-    assert_eq!(instance.face().strain(Meter::Picture), 0);
-}
-
-#[test]
-fn svg_glyphs_images_draw_at_any_size_and_strain_their_face_past_max_decoded() {
-    use crate::bitmap::tests::{broken_png, jpeg_gray_of};
-    use crate::face::MAX_DECODED;
-    use crate::image::read_work;
-    use crate::svg::tests::data_uri;
-    // Glyph 1 embeds a 2.304 × 2.048 photo, more pixels than a picture at
-    // 16 px may take pixel operations; glyph 2 a broken PNG of
-    // 3.000 × 3.000.
-    let image = |id: u16, uri: &str| {
-        format!(r#"<image id="glyph{id}" y="-1000" width="1000" height="1000" href="{uri}"/>"#)
-    };
-    let broken = broken_png(3000, 3000);
-    let uri = data_uri("png", &broken);
-    let document = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg">{}{}</svg>"#,
-        image(1, &data_uri("jpeg", &jpeg_gray_of(2304, 2048))),
-        image(2, &uri)
+        rects(112)
     );
     let instance = face(&[(b"SVG ", svg_table(&[(1, 2, document.as_bytes())]))]);
-    let style = Style {
-        size: 16.0,
-        ..STYLE
-    };
-    let draw = |glyph| render(&instance, glyph, &style, &mut Scratch::default()).unwrap();
-    let level = || instance.face().strain(Meter::Decode);
-    // An image within MAX_DECODED units leaves its face's strain at 0.
-    let p = picture(draw(1));
-    assert!(
-        pixel(&p, 8, -8)
-            .iter()
-            .zip([128, 128, 128, 255])
-            .all(|(a, e)| a.abs_diff(e) <= 1)
-    );
-    assert_eq!(level(), 0);
-    // One past it fills the strain by 16 a unit beyond, also when it fails:
-    // its reading, and two for each of its filtered bytes and pixels.
-    assert_eq!(draw(2), Rendered::Nothing);
-    let units = read_work(broken.len(), false) + 2 * 3000 * (1 + 4 * 3000) + 2 * 3000 * 3000;
-    assert_eq!(level(), 16 * (units - MAX_DECODED));
+    let refused = Err(Error::Paint(crate::paint::Error::Work));
+    for _ in 0..20 {
+        assert_eq!(draw(&instance, 1), refused);
+    }
+    picture(draw(&instance, 2).unwrap());
 }
 
-/// An SVG glyph of a photograph of 1.500 × 1.500 pixels, more than twice
-/// the 1.000 × 1.000 Fontself asks for at most in making bitmap SVG fonts,
-/// draws without moving its face's strain as an 8-bit PNG with alpha, even
-/// stored uncompressed, as noise deflates to.
 #[test]
-fn a_photograph_of_1_500_px_a_side_never_strains_its_face() {
-    use crate::bitmap::tests::solid;
+fn svg_glyphs_images_draw_at_any_size() {
+    use crate::bitmap::tests::jpeg_gray_of;
     use crate::svg::tests::data_uri;
+    // A 2.560 × 2.560 photo, more pixels than a picture at 16 px may take
+    // pixel operations.
     let document = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg"><image id="glyph1" y="-1000" width="1000" height="1000" href="{}"/></svg>"#,
-        data_uri("png", &solid(1500, 1500, [200, 40, 90]))
+        data_uri("jpeg", &jpeg_gray_of(2560, 2560))
     );
     let instance = face(&[(b"SVG ", svg_table(&[(1, 1, document.as_bytes())]))]);
     let style = Style {
@@ -1456,10 +1269,9 @@ fn a_photograph_of_1_500_px_a_side_never_strains_its_face() {
     assert!(
         pixel(&p, 8, -8)
             .iter()
-            .zip([200, 40, 90, 255])
+            .zip([128, 128, 128, 255])
             .all(|(a, e)| a.abs_diff(e) <= 1)
     );
-    assert_eq!(instance.face().strain(Meter::Decode), 0);
 }
 
 #[test]

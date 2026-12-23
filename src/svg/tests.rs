@@ -1619,8 +1619,8 @@ fn a_flood_paints_nothing_only_where_the_document_itself_leaves_it_clear() {
         );
         let document = SvgDocument::parse_as(svg.as_bytes(), &Limits::DEFAULT, true).unwrap();
         let (clear, identity) = ([0.0; 4], crate::paint::IDENTITY);
-        let (palette, spent) = (vec![Some(clear)], &mut Spent::default());
-        let glyph = document.render_element(1, 9.0, palette, clear, &identity, spent);
+        let palette = vec![Some(clear)];
+        let glyph = document.render_element(1, 9.0, palette, clear, &identity);
         glyph.unwrap().is_some()
     };
     assert!(!paints(r#"flood-opacity="0""#));
@@ -1743,8 +1743,8 @@ fn a_glyph_s_picture_holds_the_pixels_a_filter_paints() {
                  <feGaussianBlur stdDeviation="{sigma}"/></filter><g id="glyph1">{body}</g></svg>"##
         );
         let document = SvgDocument::parse_as(svg.as_bytes(), &Limits::DEFAULT, true).unwrap();
-        let (identity, spent) = (crate::paint::IDENTITY, &mut Spent::default());
-        let glyph = document.render_element(1, 64.0, Vec::new(), [0.0; 4], &identity, spent);
+        let identity = crate::paint::IDENTITY;
+        let glyph = document.render_element(1, 64.0, Vec::new(), [0.0; 4], &identity);
         glyph.unwrap().map(|(picture, x, y, _)| (picture, x, y))
     };
     let square = r##"<rect x="20" y="18" width="24" height="24" fill="#08f" filter="url(#f)"/>"##;
@@ -2304,10 +2304,10 @@ fn caps_the_decoding_work_of_a_glyph_s_images_below_a_document_s() {
     let drawn = |images: &str, opentype: bool| {
         let svg = doc(&format!(r#"<g id="glyph1">{images}{red}{rect}</g>"#));
         let document = SvgDocument::parse_as(svg.as_bytes(), &Limits::DEFAULT, true).unwrap();
-        let (identity, mut spent) = (crate::paint::IDENTITY, Spent::default());
+        let identity = crate::paint::IDENTITY;
         let p = match opentype {
             true => document
-                .render_element(1, 8.0, Vec::new(), [0.0; 4], &identity, &mut spent)
+                .render_element(1, 8.0, Vec::new(), [0.0; 4], &identity)
                 .unwrap()
                 .map(|(p, ..)| p)
                 .unwrap(),
@@ -2592,7 +2592,7 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
             width: 20,
             height: 20,
         });
-        let (compiled, spent) = render::compile(
+        let compiled = render::compile(
             &document,
             &context,
             root,
@@ -2600,7 +2600,7 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
             size,
             false,
         );
-        compiled.map(|_| spent.work)
+        compiled.map(|compiled| compiled.work)
     };
     // At 1.024 px the picture may take 406.847.488.
     let work = |body: &str| compile(body, 1024.0).unwrap();
@@ -2802,14 +2802,13 @@ fn opentype_documents_ignore_switch_and_links_and_read_palettes() {
     let document = SvgDocument::parse_as(svg.as_bytes(), &Limits::DEFAULT, true).unwrap();
     let palette = vec![Some([0.0, 0.0, 1.0, 1.0]), Some([0.0, 1.0, 0.0, 1.0])];
     let identity = crate::paint::IDENTITY;
-    let mut spent = Spent::default();
     let (p, x, y, _) = document
-        .render_element(1, 20.0, palette, [0.0; 4], &identity, &mut spent)
+        .render_element(1, 20.0, palette, [0.0; 4], &identity)
         .unwrap()
         .unwrap();
     assert_eq!((x, y, p.width, p.height), (10, 0, 5, 5));
     assert_eq!(at(&p, 2, 2), [0, 255, 0, 255]);
-    let other = document.render_element(2, 20.0, Vec::new(), [0.0; 4], &identity, &mut spent);
+    let other = document.render_element(2, 20.0, Vec::new(), [0.0; 4], &identity);
     assert_eq!(other, Ok(None));
 }
 
@@ -2824,8 +2823,8 @@ fn finds_a_glyph_by_its_exact_id() {
         .collect();
     assert_eq!(found, [0, 7]);
     // Of two with one id, the first.
-    let (identity, spent) = (crate::paint::IDENTITY, &mut Spent::default());
-    let glyph = document.render_element(7, 20.0, Vec::new(), [0.0; 4], &identity, spent);
+    let identity = crate::paint::IDENTITY;
+    let glyph = document.render_element(7, 20.0, Vec::new(), [0.0; 4], &identity);
     assert!(glyph.unwrap().is_some());
 }
 
@@ -2888,14 +2887,7 @@ fn unresolved_palette_variables_without_fallbacks_are_unset() {
     let document = SvgDocument::parse_as(svg.as_bytes(), &Limits::DEFAULT, true).unwrap();
     let identity = crate::paint::IDENTITY;
     let (p, ..) = document
-        .render_element(
-            1,
-            20.0,
-            vec![None],
-            [0.0; 4],
-            &identity,
-            &mut Spent::default(),
-        )
+        .render_element(1, 20.0, vec![None], [0.0; 4], &identity)
         .unwrap()
         .unwrap();
     assert_eq!(at(&p, 2, 2), [0, 255, 0, 255]);

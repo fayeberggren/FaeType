@@ -47,11 +47,10 @@
 //! [`PICTURE_SIZES`] px per em, must take at most [`paint::max_work`] of
 //! the size / [`PICTURE_MARGIN`] in all, compilation, surface, and
 //! drawing counted as drawing counts them ([`paint::work`]), up to
-//! 1.024 px, and at most [`color::drain`], what each picture lets out of
-//! its face's strain, at 2.048 px; at 4.096 px, where the heaviest may pass
-//! the limit, they are printed only. A picture abandoned for its memory or
-//! size is counted apart, as unmeasured. It prints its own count and the
-//! least margin at each size.
+//! 1.024 px, and at most that limit at 2.048 px; at 4.096 px, where the
+//! heaviest may pass it, they are printed only. A picture abandoned for its
+//! memory or size is counted apart, as unmeasured. It prints its own count
+//! and the least margin at each size.
 //!
 //! **Fill work.** Every fill and clip of the same glyphs, at each of
 //! [`FILL_SIZES`] px per em, counted within its picture, must take at
@@ -1257,9 +1256,9 @@ struct Pictures {
 
 /// Every picture of [`colour_instances`] and of [`SVG_FONTS`]' glyphs at
 /// each of [`PICTURE_SIZES`] within [`paint::max_work`] /
-/// [`PICTURE_MARGIN`] up to 1.024 px and within [`color::drain`] at
-/// 2.048 px, counted without drawing, the fonts shared among the CPUs; and
-/// the fonts that are missing. O(f × l × g × s × c) for f fonts, l
+/// [`PICTURE_MARGIN`] up to 1.024 px and within the whole limit at 2.048 px,
+/// counted without drawing, the fonts shared among the CPUs; and the fonts
+/// that are missing. O(f × l × g × s × c) for f fonts, l
 /// locations, g glyphs, s sizes, and c, a compilation's and its count's
 /// cost.
 fn pictures(data: &Path) -> (Vec<String>, Pictures) {
@@ -1301,7 +1300,7 @@ fn pictures(data: &Path) -> (Vec<String>, Pictures) {
                             let allowed = if size <= 1024.0 {
                                 limit / PICTURE_MARGIN
                             } else {
-                                color::drain(size)
+                                limit
                             };
                             match work {
                                 Ok(None) => {}

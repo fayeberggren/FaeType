@@ -52,7 +52,6 @@ mod units;
 
 use std::fmt;
 
-pub(crate) use render::Spent;
 pub use shapes::{Shape, Shapes};
 
 use crate::atlas::{self, Image};
@@ -237,14 +236,14 @@ impl SvgDocument {
     /// O(e + s + o × p + d) for e elements and s path segments drawn, o ops
     /// each covering p pixels, and the images' decoding work d.
     pub fn render(&self, transform: &Affine, area: Raster) -> Result<Picture, Error> {
-        let mut work = 0;
-        let (compiled, size) = self.compile_document(transform, area, false, &mut work)?;
+        let (mut compiled, size) = self.compile_document(transform, area, false)?;
+        let work = &mut compiled.work;
         Ok(paint::execute_spent(
             &compiled.ops,
             area,
             Space::Srgb,
             size,
-            &mut work,
+            work,
         )?)
     }
 
@@ -262,9 +261,9 @@ impl SvgDocument {
         transform: &Affine,
         area: Raster,
     ) -> Result<(Image, Option<paint::Color>), Error> {
-        let mut work = 0;
-        let (compiled, size) = self.compile_document(transform, area, false, &mut work)?;
-        let (pixels, color) = paint::execute_compact(&compiled.ops, area, size, &mut work)?;
+        let (mut compiled, size) = self.compile_document(transform, area, false)?;
+        let work = &mut compiled.work;
+        let (pixels, color) = paint::execute_compact(&compiled.ops, area, size, work)?;
         let image = Image {
             kind: match color {
                 Some(_) => atlas::Kind::Coverage,
@@ -285,7 +284,7 @@ impl SvgDocument {
     /// limit's [`Error`] when the compilation passes one. O(as for
     /// `render`'s compilation, and each stroke's points and lines).
     pub fn stroke_work(&self, transform: &Affine, area: Raster) -> Result<u64, Error> {
-        let (compiled, _) = self.compile_document(transform, area, true, &mut 0)?;
+        let (compiled, _) = self.compile_document(transform, area, true)?;
         Ok(paint::fill_work(&compiled.strokes, area))
     }
 
@@ -295,21 +294,24 @@ impl SvgDocument {
     /// limit's [`Error`] when the compilation or the picture passes one.
     /// O(as for `render`'s compilation and for [`paint::work`]).
     pub fn picture_work(&self, transform: &Affine, area: Raster) -> Result<u64, Error> {
-        let mut work = 0;
-        let (compiled, size) = self.compile_document(transform, area, false, &mut work)?;
-        Ok(paint::work(&compiled.ops, area, Space::Srgb, size, work)?)
+        let (compiled, size) = self.compile_document(transform, area, false)?;
+        Ok(paint::work(
+            &compiled.ops,
+            area,
+            Space::Srgb,
+            size,
+            compiled.work,
+        )?)
     }
 
     /// The document compiled as [`SvgDocument::render`] draws it into
     /// `area`, with its strokes' fills kept when `strokes` is set, and
-    /// the size it draws at; the compilation's work into `work`, also when
-    /// it fails. O(as for `render`'s compilation).
+    /// the size it draws at. O(as for `render`'s compilation).
     fn compile_document(
         &self,
         transform: &Affine,
         area: Raster,
         strokes: bool,
-        work: &mut u64,
     ) -> Result<(render::Compiled, f32), Error> {
         let context = Context::document();
         let [width, height] = self.size();
@@ -317,9 +319,8 @@ impl SvgDocument {
         let whole = (x1 - x0).max(y1 - y0);
         let size = whole.max(f64::from(area.width.max(area.height))) as f32;
         let root = render::Root::Document(area);
-        let (compiled, spent) = render::compile(self, &context, root, transform, size, strokes);
-        *work = spent.work;
-        Ok((compiled?, size))
+        let compiled = render::compile(self, &context, root, transform, size, strokes)?;
+        Ok((compiled, size))
     }
 
     /// Whether the document has a drawable element for `glyph`, the one with
@@ -340,9 +341,7 @@ impl SvgDocument {
     /// within the pixels it paints, the device pixel of its top-left
     /// corner, and whether a `currentColor` resolved to the text colour, or
     /// `None` when there is no such element or it draws nothing whatever its
-    /// colours are; the pixel operations it took, its compilation's among
-    /// them, and its images' decoding go into `spent`, also when it fails.
-    /// O(as for `render`).
+    /// colours are. O(as for `render`).
     pub(crate) fn render_element(
         &self,
         glyph: u16,
@@ -350,14 +349,13 @@ impl SvgDocument {
         palette: Vec<Option<paint::Color>>,
         foreground: paint::Color,
         transform: &Affine,
-        spent: &mut Spent,
     ) -> Result<Option<(Picture, i32, i32, bool)>, Error> {
-        let Some((compiled, area, size, reads_foreground)) =
-            self.compile_element(glyph, em, palette, foreground, transform, spent)?
+        let Some((mut compiled, area, size, reads_foreground)) =
+            self.compile_element(glyph, em, palette, foreground, transform)?
         else {
             return Ok(None);
         };
-        let work = &mut spent.work;
+        let work = &mut compiled.work;
         let picture = paint::execute_spent(&compiled.ops, area, Space::Srgb, size, work)?;
         let (picture, [left, top]) = trimmed(&picture);
         let (x, y) = (area.x + left as i32, area.y + top as i32);
@@ -377,9 +375,8 @@ impl SvgDocument {
         foreground: paint::Color,
         transform: &Affine,
     ) -> Result<Option<u64>, Error> {
-        let mut spent = Spent::default();
         let Some((compiled, area, size, _)) =
-            self.compile_element(glyph, em, palette, foreground, transform, &mut spent)?
+            self.compile_element(glyph, em, palette, foreground, transform)?
         else {
             return Ok(None);
         };
@@ -388,15 +385,14 @@ impl SvgDocument {
             area,
             Space::Srgb,
             size,
-            spent.work,
+            compiled.work,
         )?))
     }
 
     /// The element compiled as [`SvgDocument::render_element`] draws it,
     /// the device pixels it paints, the size it draws at, and whether a
     /// `currentColor` resolved to the text colour; `None` when there is no
-    /// such element or it paints no pixel; what it spent into `spent`, also
-    /// when it fails. O(as for `render`'s compilation).
+    /// such element or it paints no pixel. O(as for `render`'s compilation).
     fn compile_element(
         &self,
         glyph: u16,
@@ -404,7 +400,6 @@ impl SvgDocument {
         palette: Vec<Option<paint::Color>>,
         foreground: paint::Color,
         transform: &Affine,
-        spent: &mut Spent,
     ) -> Result<Option<(render::Compiled, Raster, f32, bool)>, Error> {
         let Some(node) = self.tree.glyph(glyph) else {
             return Ok(None);
@@ -421,16 +416,8 @@ impl SvgDocument {
         let s = (transform[0] * transform[0] + transform[1] * transform[1]).sqrt()
             * (transform[2] * transform[2] + transform[3] * transform[3]).sqrt();
         let size = (em * em * s).sqrt() as f32;
-        let (compiled, compiled_spent) = render::compile(
-            self,
-            &context,
-            render::Root::Element(node, em),
-            transform,
-            size,
-            false,
-        );
-        *spent = compiled_spent;
-        let compiled = compiled?;
+        let root = render::Root::Element(node, em);
+        let compiled = render::compile(self, &context, root, transform, size, false)?;
         let Some([x0, y0, x1, y1]) = compiled.extent else {
             return Ok(None);
         };

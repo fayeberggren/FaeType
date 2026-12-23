@@ -7,9 +7,7 @@
 //! RGBA picture placed by its bearings; then the colour bitmap strikes,
 //! `CBDT` before `sbix` ([`crate::bitmap`]). A `COLR` table without a
 //! `CPAL` table is ignored, as the COLR chapter requires, and so is a
-//! malformed one. Each glyph's picture goes into its face's
-//! [`Meter::Picture`] strain ([`Face::strain`]), and a hostile face's
-//! glyphs draw as `.notdef`.
+//! malformed one.
 //!
 //! [`has_color`] and [`has_color_glyph`] tell whether a face, or one of
 //! its glyphs, has a colour presentation in any of those formats, for
@@ -23,7 +21,7 @@ pub(crate) mod tests;
 use std::fmt;
 
 use crate::bitmap::{self, ColorGlyph};
-use crate::face::{Face, FaceInstance, Meter, Scratch};
+use crate::face::{Face, FaceInstance, Scratch};
 use crate::paint::{self, Color, Picture};
 use crate::tables::Tag;
 use crate::tables::svg::Svg;
@@ -66,28 +64,22 @@ pub enum Rendered {
     Picture(ColorPicture),
     /// A colour bitmap strike's image, at the requested size.
     Bitmap(ColorGlyph),
-    /// None of the glyph's bitmap records decodes and it has no outline,
-    /// or the face is hostile ([`Face::strain`]): it draws as the face's
-    /// `.notdef`.
+    /// None of the glyph's bitmap records decodes and it has no outline: it
+    /// draws as the face's `.notdef`.
     Notdef,
 }
 
 /// Draws the colour presentation of `glyph` of `instance` in `style` from
 /// the first of the face's formats, in order of preference, that holds
 /// one: `COLR` version 1, version 0, `SVG `, then the colour bitmap
-/// strikes at `style.size` pixels per em; [`Rendered::Notdef`] for a
-/// hostile face's ([`Face::strain`]). A picture's work strains its face
-/// as `strain` counts it. O(as for [`colr::render`], then for
-/// [`svg::render`], then for [`bitmap::color_glyph`]).
+/// strikes at `style.size` pixels per em. O(as for [`colr::render`], then
+/// for [`svg::render`], then for [`bitmap::color_glyph`]).
 pub fn render(
     instance: &FaceInstance,
     glyph: u16,
     style: &Style,
     scratch: &mut Scratch,
 ) -> Result<Rendered, Error> {
-    if instance.face().hostile() {
-        return Ok(Rendered::Notdef);
-    }
     let rendered = colr::render(instance, glyph, style, scratch)?;
     if rendered != Rendered::Absent {
         return Ok(rendered);
@@ -123,25 +115,6 @@ pub fn has_color_glyph(face: &Face, glyph: u16) -> bool {
     colr::has_glyph(face, glyph)
         || svg_table(face).is_some_and(|svg| svg.document(glyph).is_some())
         || bitmap::has_color_record(face, glyph)
-}
-
-/// The pixel operations a colour picture drawn at `size` lets out of its
-/// face's [`Meter::Picture`] strain: three quarters of 2²² + 2¹⁷ s + 2⁸ s²
-/// for s its [`work_size`](crate::raster::work_size), so of its limit
-/// ([`paint::max_work`]) until that stops growing, and all of it from
-/// 3.096 px per em. O(1).
-pub fn drain(size: f32) -> u64 {
-    let s = crate::raster::work_size(size);
-    paint::MAX_WORK.min(3 * ((1 << 20) + (1 << 15) * s + (1 << 6) * s * s))
-}
-
-/// Strains `face` by a colour picture of `size`: by the pixel operations of
-/// its `work`, its compilation's among them, as far as it got, and at most
-/// its limit ([`paint::max_work`]), letting out what [`drain`] gives
-/// ([`Face::strain_by`]). O(1).
-fn strain(face: &Face, size: f32, work: u64, drawn: bool) {
-    let work = work.min(paint::max_work(size));
-    face.strain_by(Meter::Picture, work, drain(size), drawn);
 }
 
 /// The face's `SVG ` table, when it parses. O(log t + r) for r records.

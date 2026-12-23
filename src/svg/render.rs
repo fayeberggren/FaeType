@@ -78,6 +78,9 @@ pub(super) struct Compiled {
     /// The fills of its strokes, wherever they draw, when [`compile`]
     /// keeps them; else empty.
     pub strokes: Vec<Op>,
+    /// The work compiling it took of [`paint::max_work`]
+    /// ([`Compiler::work`]).
+    pub work: u64,
 }
 
 /// Device pixels painted, `[x0, y0, x1, y1]`, `None` for none.
@@ -214,22 +217,11 @@ pub(super) struct Compiler<'a> {
     stroker: Strokes,
 }
 
-/// What a compilation spent, also when it failed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Spent {
-    /// Its work against [`paint::max_work`] of its size
-    /// ([`Compiler::work`]).
-    pub work: u64,
-    /// Its images' reading and decoding work ([`Compiler::decoding`]).
-    pub decoding: u64,
-}
-
 /// Compiles `document` from `root` under `transform`, for a picture drawn
 /// at `size` ([`paint::execute`]), keeping a copy of its strokes' fills
-/// when `strokes` is set; and what it spent, also when it fails.
-/// O(e + s + w) expected for the e elements and s path segments it draws or
-/// measures, and the bytes and work w it charges ([`Compiler::charge`],
-/// [`Compiler::spend`]).
+/// when `strokes` is set. O(e + s + w) expected for the e elements and s
+/// path segments it draws or measures, and the bytes and work w it charges
+/// ([`Compiler::charge`], [`Compiler::spend`]).
 pub(super) fn compile(
     document: &SvgDocument,
     context: &Context,
@@ -237,7 +229,7 @@ pub(super) fn compile(
     transform: &Affine,
     size: f32,
     strokes: bool,
-) -> (Result<Compiled, Error>, Spent) {
+) -> Result<Compiled, Error> {
     let area = match root {
         Root::Document(area) => {
             let (x, y) = (f64::from(area.x), f64::from(area.y));
@@ -252,17 +244,13 @@ pub(super) fn compile(
         Root::Document(_) => (0, document.size()),
         Root::Element(target, em) => (target, [em, em]),
     };
-    let extent = compiler.root(target, transform, size);
-    let compiled = extent.map(|extent| Compiled {
+    let extent = compiler.root(target, transform, size)?;
+    Ok(Compiled {
         ops: compiler.ops,
         extent,
         strokes: compiler.strokes.unwrap_or_default(),
-    });
-    let spent = Spent {
         work: compiler.work,
-        decoding: compiler.decoding.spent(),
-    };
-    (compiled, spent)
+    })
 }
 
 /// Checks the elements and path segments drawing `tree` takes once `use`

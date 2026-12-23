@@ -57,10 +57,10 @@ pub fn document_work(bytes: usize) -> u64 {
     (1 << 29) + 64 * bytes as u64
 }
 
-/// The work of reading, decoding, and scaling images, counted before it is
-/// done, and kept within a limit but for scaling's. Of every image measured
-/// a unit retires at most about 72 instructions, whatever the image's
-/// format, content, and size, but up to 107 of a PNG one pixel wide:
+/// The work of reading and decoding images, counted before it is done, and
+/// kept within a limit. Of every image measured a unit retires at most
+/// about 72 instructions, whatever the image's format, content, and size,
+/// but up to 107 of a PNG one pixel wide:
 ///
 /// | Part | Units | Instructions |
 /// |---|---|---|
@@ -73,8 +73,6 @@ pub fn document_work(bytes: usize) -> u64 {
 /// | A PNG's conversion by `gAMA` or `cHRM` | 1.024 | 68.000 for its tables, and 25.000 more for a palette |
 /// | A pixel of a JPEG, padded to whole MCUs | 2 | 3 to 25 |
 /// | A block a JPEG's scans code | 24 | 170 to 280, and its bits |
-/// | A pixel of a bitmap glyph's image that is scaled | 1 | 45 to 80, and up to 160 where one axis alone halves |
-/// | A pixel it is scaled to | 2 | 14 to 200 |
 #[derive(Clone, Copy, Debug)]
 pub struct Work {
     spent: u64,
@@ -104,12 +102,6 @@ impl Work {
         }
         self.spent += units;
         Ok(())
-    }
-
-    /// Spends `units` beyond the limit, for work bounded without it. O(1).
-    pub fn count(&mut self, units: u64) {
-        self.spent += units;
-        self.limit += units;
     }
 }
 

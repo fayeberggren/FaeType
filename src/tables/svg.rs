@@ -82,16 +82,6 @@ impl<'a> Svg<'a> {
         }
         None
     }
-
-    /// The distinct document offsets of the records, sorted. O(r log r).
-    pub fn documents(&self) -> Vec<u32> {
-        let mut offsets: Vec<u32> = (0..self.count)
-            .filter_map(|index| self.record(index).ok().map(|(_, _, offset, _)| offset))
-            .collect();
-        offsets.sort_unstable();
-        offsets.dedup();
-        offsets
-    }
 }
 
 #[cfg(test)]
@@ -128,7 +118,6 @@ mod tests {
         for glyph in [0, 1, 4, 6, 10, u16::MAX] {
             assert_eq!(svg.document(glyph), None);
         }
-        assert_eq!(svg.documents().len(), 2);
     }
 
     #[test]

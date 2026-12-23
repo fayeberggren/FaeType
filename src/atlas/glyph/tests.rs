@@ -10,8 +10,7 @@ use std::sync::Arc;
 use super::*;
 use crate::atlas::{PAGE, Slot};
 use crate::bitmap::tests::{cbdt_face, format17, sbix_face, small, solid, strikes, variable};
-use crate::color::tests::{P, colr, cpal, face as color_face, face_of, svg_table};
-use crate::outline::glyf::tests::simple_glyph;
+use crate::color::tests::{P, colr, cpal, face as color_face, svg_table};
 use crate::raster::{CpuRasterizer, rasterize};
 use crate::tables::tests::Bytes;
 
@@ -891,64 +890,4 @@ fn an_image_past_the_budget_draws_without_being_kept() {
         assert_eq!(shown.pixels, direct_color(&face, 1, &large).unwrap().texels);
     }
     assert_eq!(atlas.images.len(), 0);
-}
-
-/// A hostile face's glyphs that the cache does not hold draw `.notdef`
-/// under its key, colour glyphs without trying their pictures; an outline
-/// reported before the face turned, whose raster comes back as
-/// `.notdef`'s, draws as strips, taking no entry under the glyph's key.
-#[test]
-fn a_hostile_faces_glyphs_draw_notdef_under_its_key() {
-    let square = |a: i16, b: i16| {
-        simple_glyph(
-            &[vec![(a, a, true), (a, b, true), (b, b, true), (b, a, true)]],
-            false,
-        )
-    };
-    let table = colr(
-        &[(1, P::Glyph(1, Box::new(P::Solid(2, 0x4000))))],
-        &[],
-        &[],
-        &[],
-        &[],
-    );
-    let glyphs = [square(0, 300), square(0, 1000), square(250, 750)];
-    let face = face_of(&glyphs, &[(b"COLR", table), (b"CPAL", cpal())]);
-    let mut pages = Pages::new([8, 4]);
-    pages.begin_frame();
-    let held = pages.draw(&face, 2, &style(40, 0)).unwrap();
-    let mut scratch = Scratch::default();
-    let drawn = pages
-        .atlas
-        .glyph(&face, 2, &style(80, 0), &mut scratch, &mut |_, _| true);
-    let Drawn::Outline(reported) = drawn else {
-        panic!("{drawn:?}");
-    };
-    let (meter, past) = (crate::face::Meter::Raster, crate::face::MAX_STRAIN + 1);
-    face.face().strain_by(meter, past, 0, true);
-    pages.lines.clear();
-    let drawn = pages.atlas.outline(
-        &reported,
-        &mut pages.scratch,
-        &mut pages.lines,
-        &mut |_, _| true,
-    );
-    // .notdef, 0,3 em at 20 px.
-    assert!(matches!(drawn, Drawn::Strips(raster) if raster.width == 6));
-    assert!(pages.atlas.find(reported.key()).is_none());
-    // The glyph held before still draws.
-    pages.begin_frame();
-    assert_eq!(pages.draw(&face, 2, &style(40, 0)), Some(held));
-    // Others draw .notdef's coverage under its key, the colour glyph too.
-    let drawn = pages
-        .atlas
-        .glyph(&face, 2, &style(80, 0), &mut scratch, &mut |_, _| true);
-    assert!(matches!(&drawn, Drawn::Outline(o) if matches!(o.key(), Key::Glyph { glyph: 0, .. })));
-    let before = renders();
-    let notdef = direct_outline(&face, 0, &style(40, 0));
-    assert_eq!(
-        pages.draw(&face, 1, &style(40, 0)).map(Shown::pixels),
-        notdef
-    );
-    assert_eq!(renders(), before);
 }

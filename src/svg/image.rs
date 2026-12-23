@@ -16,9 +16,7 @@
 //! image's data ([`image::Work`]), each time it decodes, goes into
 //! [`Compiler::decoding`], within [`image::MAX_WORK`] a glyph's picture and
 //! [`image::document_work`] a document's, an image that would pass it being
-//! skipped too. An SVG glyph's face meters that work
-//! ([`crate::face::Meter::Decode`]), which is no part of the picture's pixel
-//! operations.
+//! skipped too. That work is no part of the picture's pixel operations.
 
 use std::borrow::Cow;
 use std::sync::Arc;

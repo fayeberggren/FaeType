@@ -2,12 +2,11 @@
 //! glyphs): a glyph's element `glyph<N>` of the document its record
 //! names, drawn by the [SVG renderer](crate::svg).
 //!
-//! Each document of a face is decoded once, on the first glyph that needs
-//! it, and kept with the face: gunzipped when it starts with gzip's magic
-//! bytes, within the SVG input limit, and parsed as an SVG-in-OpenType
-//! document, which reads `var(--colorN)` as CPAL entry N and ignores
-//! `switch` and `a`. A document that fails to decode or parse, or would
-//! take the face's documents past [`MAX_READ`] bytes read or [`MAX_KEPT`]
+//! Each document of a face is decoded on the first glyph that needs it, and
+//! kept with the face: gunzipped when it starts with gzip's magic bytes,
+//! within [`Inflation::SVG`], and parsed as an SVG-in-OpenType document,
+//! which reads `var(--colorN)` as CPAL entry N and ignores `switch` and `a`.
+//! A document that fails to decode or parse, or takes more than [`MAX_KEPT`]
 //! bytes once parsed, is ignored, and its glyphs fall to the next format.
 //!
 //! The glyph draws as a `use` of its element in the root's coordinate
@@ -18,14 +17,14 @@
 //! starts as the text's colour, and the palette is the style's CPAL
 //! palette, palette 0 for one past the face's palettes.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::{ColorPicture, Error, Rendered, Style};
 use crate::compress::{Inflate, Limits as Inflation};
-use crate::face::{FaceInstance, MAX_DECODED, Meter};
+use crate::face::FaceInstance;
 use crate::paint::Color;
-use crate::svg::{Limits, Spent, SvgDocument};
+use crate::svg::{Limits, SvgDocument};
 use crate::tables::Tag;
 use crate::tables::cpal::Cpal;
 use crate::tables::svg::{Document, Svg};
@@ -33,121 +32,79 @@ use crate::tables::svg::{Document, Svg};
 const SVG: Tag = Tag::new(b"SVG ");
 const CPAL: Tag = Tag::new(b"CPAL");
 
-/// The bytes one face reads of its documents, each as it is stored and as
-/// it gunzips, whether it then parses or not: 128 MiB, a template choice.
-/// Records may name the same bytes many times over. Each deflate block of
-/// Huffman codes counts [`BLOCK_WORK`](crate::compress::BLOCK_WORK) more,
-/// since one that holds nothing takes up to 45.000 instructions.
-pub const MAX_READ: u64 = 128 << 20;
+/// The bytes one parsed document may take, and those one face keeps of them:
+/// 128 MiB, a template choice.
+pub const MAX_KEPT: usize = 128 << 20;
 
-/// The bytes one face keeps of its parsed documents: 128 MiB, a template
-/// choice; a document past it is dropped, and its glyphs fall to the next
-/// format.
-pub const MAX_KEPT: u64 = 128 << 20;
-
-/// A face's SVG documents, each parsed on first use.
+/// A face's parsed SVG documents. It forgets them all when the next would
+/// take them past [`MAX_KEPT`], so which glyphs draw does not depend on what
+/// drew before.
 #[derive(Debug, Default)]
-pub struct Documents {
-    /// Each distinct document's offset in the document list, sorted, and
-    /// its parse.
-    slots: Vec<(u32, OnceLock<Option<Arc<SvgDocument>>>)>,
-    /// The bytes read so far.
-    read: AtomicU64,
-    /// The bytes of the documents kept so far.
-    kept: AtomicU64,
+pub struct Documents(Mutex<Kept>);
+
+#[derive(Debug, Default)]
+struct Kept {
+    /// Each document by its offset in the document list, `None` for one that
+    /// is ignored.
+    parsed: BTreeMap<u32, Option<Arc<SvgDocument>>>,
+    /// The bytes they take.
+    bytes: usize,
 }
 
 impl Documents {
-    /// The slots of the face's `SVG ` table, none without a valid one.
-    /// O(r log r) for r records.
-    pub fn new(table: Option<&[u8]>) -> Documents {
-        let slots = table
-            .and_then(|data| Svg::new(data).ok())
-            .map(|svg| {
-                svg.documents()
-                    .into_iter()
-                    .map(|offset| (offset, OnceLock::new()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Documents {
-            slots,
-            ..Documents::default()
-        }
-    }
-
-    /// The parse of `document`, made on the first call. O(log d) after
-    /// the first, which costs the document's decoding and parse.
+    /// The parse of `document`, `None` when it is ignored. O(log d) for d
+    /// documents kept, plus [`parse`] when it is not among them.
     pub(crate) fn get(&self, document: Document) -> Option<Arc<SvgDocument>> {
-        let index = self
-            .slots
-            .binary_search_by_key(&document.offset, |(offset, _)| *offset)
-            .ok()?;
-        self.slots[index]
-            .1
-            .get_or_init(|| self.parse(document.data).map(Arc::new))
-            .clone()
-    }
-
-    /// Counts `bytes` more read, `None` past [`MAX_READ`]. O(1).
-    fn read(&self, bytes: u64) -> Option<()> {
-        let before = self.read.fetch_add(bytes, Ordering::Relaxed);
-        (before + bytes <= MAX_READ).then_some(())
-    }
-
-    /// The document `data` holds, gunzipped when gzip-compressed, then
-    /// parsed; `None` when either fails or passes a limit, [`MAX_READ`] and
-    /// [`MAX_KEPT`] among them. O(n) for n decoded bytes, plus the parse.
-    fn parse(&self, data: &[u8]) -> Option<SvgDocument> {
-        let limits = Limits {
-            input: Inflation::SVG.output as usize,
-            ..Limits::DEFAULT
-        };
-        self.read(data.len() as u64)?;
-        let decoded;
-        let bytes = if data.starts_with(&[0x1f, 0x8b, 0x08]) {
-            decoded = self.gunzip(data, limits.input)?;
-            decoded.as_slice()
-        } else {
-            data
-        };
-        let document = SvgDocument::parse_as(bytes, &limits, true).ok()?;
-        let size = document.bytes() as u64;
-        let before = self.kept.fetch_add(size, Ordering::Relaxed);
-        if before + size > MAX_KEPT {
-            self.kept.fetch_sub(size, Ordering::Relaxed);
-            return None;
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(parsed) = kept.parsed.get(&document.offset) {
+            return parsed.clone();
         }
-        Some(document)
+        let parsed = parse(document.data).map(Arc::new);
+        let bytes = parsed.as_ref().map_or(0, |document| document.bytes());
+        if kept.bytes + bytes > MAX_KEPT {
+            *kept = Kept::default();
+        }
+        kept.bytes += bytes;
+        kept.parsed.insert(document.offset, parsed.clone());
+        parsed
     }
+}
 
-    /// One gzip member, at most `limit` bytes of output, each counted as
-    /// read, and its Huffman-coded blocks as [`MAX_READ`] says, also when it
-    /// fails. O(n + m) for n bytes of input and m of output.
-    fn gunzip(&self, data: &[u8], limit: usize) -> Option<Vec<u8>> {
-        let left = MAX_READ.saturating_sub(self.read.load(Ordering::Relaxed));
-        let mut inflate = Inflate::gzip(Inflation {
-            output: limit as u64,
-            work: left,
-            ..Inflation::SVG
-        });
-        let mut out = Vec::new();
-        let mut buffer = vec![0; 64 << 10];
-        let mut at = 0;
-        loop {
-            let before = inflate.work_left();
-            let progress = inflate.decompress(&data[at..], &mut buffer);
-            self.read(before - inflate.work_left())?;
-            let progress = progress.ok()?;
-            self.read(progress.produced as u64)?;
-            out.extend_from_slice(&buffer[..progress.produced]);
-            at += progress.consumed;
-            if progress.done {
-                return Some(out);
-            }
-            if progress.consumed == 0 && progress.produced == 0 {
-                return None;
-            }
+/// The document `data` holds, gunzipped when gzip-compressed, then parsed;
+/// `None` when either fails or passes a limit. O(n) for n decoded bytes, plus
+/// the parse.
+fn parse(data: &[u8]) -> Option<SvgDocument> {
+    let decoded;
+    let bytes = if data.starts_with(&[0x1f, 0x8b, 0x08]) {
+        decoded = gunzip(data)?;
+        decoded.as_slice()
+    } else {
+        data
+    };
+    let limits = Limits {
+        input: Inflation::SVG.output as usize,
+        ..Limits::DEFAULT
+    };
+    let document = SvgDocument::parse_as(bytes, &limits, true).ok()?;
+    (document.bytes() <= MAX_KEPT).then_some(document)
+}
+
+/// One gzip member within [`Inflation::SVG`]. O(n + m) for n bytes of input
+/// and m of output.
+fn gunzip(data: &[u8]) -> Option<Vec<u8>> {
+    let mut inflate = Inflate::gzip(Inflation::SVG);
+    let mut out = Vec::new();
+    let mut buffer = vec![0; 64 << 10];
+    let mut at = 0;
+    loop {
+        let progress = inflate.decompress(&data[at..], &mut buffer).ok()?;
+        out.extend_from_slice(&buffer[..progress.produced]);
+        at += progress.consumed;
+        if progress.done {
+            return Some(out);
+        }
+        if progress.consumed == 0 && progress.produced == 0 {
+            return None;
         }
     }
 }
@@ -155,30 +112,20 @@ impl Documents {
 /// Draws the SVG presentation of `glyph` of `instance` in `style`:
 /// [`Rendered::Absent`] when the face has no `SVG ` table, no record holds
 /// the glyph, its document does not parse, or it has no element
-/// `glyph<N>`. The work it took, also when refused, and its images'
-/// decoding strain the face ([`crate::face::Face::strain`]). O(r + as for
-/// [`SvgDocument::render`]) for the table's r records, which it checks
-/// again, after the document's first parse.
+/// `glyph<N>`. O(r + as for [`SvgDocument::render`]) for the table's r
+/// records, which it checks again, after the document's first parse.
 pub fn render(instance: &FaceInstance, glyph: u16, style: &Style) -> Result<Rendered, Error> {
     let Some(element) = element(instance, glyph, style) else {
         return Ok(Rendered::Absent);
     };
-    let mut spent = Spent::default();
-    let drawn = element
-        .document
-        .render_element(
-            glyph,
-            element.em,
-            element.palette,
-            style.foreground,
-            &element.transform,
-            &mut spent,
-        )
-        .map_err(error);
-    let (face, pictured) = (instance.face(), matches!(drawn, Ok(Some(_))));
-    super::strain(face, style.size, spent.work, pictured);
-    face.strain_by(Meter::Decode, spent.decoding, MAX_DECODED, pictured);
-    Ok(match drawn? {
+    let drawn = element.document.render_element(
+        glyph,
+        element.em,
+        element.palette,
+        style.foreground,
+        &element.transform,
+    );
+    Ok(match drawn.map_err(error)? {
         Some((picture, x, y, reads_foreground)) => Rendered::Picture(ColorPicture {
             picture,
             x,

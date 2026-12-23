@@ -546,56 +546,26 @@ fn caps_the_work_of_the_images_a_glyph_tries() {
     assert_eq!(work.spent(), failed);
     assert!(decode(&data, false, Some((2, 3)), &mut work).is_none());
     assert_eq!(work.spent(), failed + read);
-    // Across strikes: a broken 4 × 4 image leaves too little for the 2 × 2
-    // one of the next strike.
-    let large = broken_png(4, 4);
-    let face = cbdt_face(vec![
-        (
-            20,
-            32,
-            vec![variable(1, 17, vec![(1, format17(2, 2, 0, 2, 2, &data))])],
-        ),
-        (
-            40,
-            32,
-            vec![variable(1, 17, vec![(1, format17(4, 4, 0, 4, 4, &large))])],
-        ),
-    ]);
-    let both = read_work(large.len(), false) + 2 * 68 + 2 * 16 + read + decoding;
-    let mut work = Work::new(both - 1);
-    let color = color_glyph_within(&face, 1, 40.0, &mut work);
-    assert_eq!(color, Color::Notdef);
-    // Scaling it to 4 × 4 adds a unit for each of its pixels and two for
-    // each it becomes, and no limit refuses that.
-    let mut work = Work::new(both);
-    let color = color_glyph_within(&face, 1, 40.0, &mut work);
-    assert!(matches!(color, Color::Bitmap(_)));
-    assert_eq!((work.spent(), work.left()), (both + 4 + 2 * 16, 0));
 }
 
-/// Strikes of images that each fail after most of their work share one
-/// draw's limit, which refuses the third of 2.048 × 2.048 pixels before it
-/// decodes, while a later strike's image that fits still draws.
+/// Strikes of images that fail after most of their work share one draw's
+/// limit: after one of 2.048 × 2.048 pixels a whole image of 1.900 × 1.900
+/// draws, after two it is refused, and a smaller strike's image that fits
+/// draws in its place.
 #[test]
 fn a_draw_s_failing_strikes_share_its_decoding_work() {
-    let broken = broken_png(2048, 2048);
-    let small = solid(2, 2, RED);
-    let mut strikes: Vec<_> = (0..8)
-        .map(|_| (40, [None, record([0, 0], b"png ", broken.clone())].to_vec()))
-        .collect();
-    strikes.push((20, [None, record([0, 0], b"png ", small.clone())].to_vec()));
-    for (_, records) in &mut strikes {
-        records.resize(8, None);
+    let strike = |ppem: u16, image: Vec<u8>| {
+        let mut records = vec![None; 8];
+        records[1] = record([0, 0], b"png ", image);
+        (ppem, records)
+    };
+    for (failing, width) in [(1, 1900), (2, 4)] {
+        let mut strikes = vec![strike(40, broken_png(2048, 2048)); failing];
+        strikes.push(strike(40, solid(1900, 1900, RED)));
+        strikes.push(strike(20, solid(2, 2, RED)));
+        let face = sbix_face(1, &strikes);
+        assert_eq!(drawn(&face, 1, 40.0).unwrap().width, width);
     }
-    let face = sbix_face(1, &strikes);
-    let mut work = Work::new(MAX_WORK);
-    let color = color_glyph_within(&face, 1, 40.0, &mut work);
-    assert!(matches!(color, Color::Bitmap(_)));
-    let decoding = 2 * 2048 * (1 + 4 * 2048) + 2 * 2048 * 2048;
-    assert_eq!(MAX_WORK / decoding, 2);
-    let read = 8 * read_work(broken.len(), false) + read_work(small.len(), false);
-    let scaling = 4 + 2 * 16;
-    assert_eq!(work.spent(), read + 2 * decoding + 2 * 18 + 2 * 4 + scaling);
 }
 
 /// A face of 8 glyphs with outlines and an `sbix` table of `flags` with
@@ -711,24 +681,6 @@ fn looks_for_a_glyph_in_a_table_s_first_1_024_strikes() {
         assert!(!has_color_record(&face, 1));
         assert_eq!(color_glyph(&face, 1, 20.0), Color::Outline);
     }
-}
-
-#[test]
-fn strains_the_face_by_the_decoding_past_max_decoded() {
-    use crate::face::{MAX_DECODED, Meter};
-    // Glyph 1 is an 8-bit PNG with alpha of 1.500 × 1.500 pixels, stored
-    // uncompressed, glyph 2 a broken one of 3.000 × 3.000.
-    let mut records = vec![None; 8];
-    records[1] = record([0, 0], b"png ", solid(1500, 1500, RED));
-    let broken = broken_png(3000, 3000);
-    records[2] = record([0, 0], b"png ", broken.clone());
-    let face = sbix_face(1, &[(1000, records)]);
-    let level = || face.strain(Meter::Decode);
-    assert!(drawn(&face, 1, 20.0).is_some());
-    assert_eq!(level(), 0);
-    assert!(drawn(&face, 2, 20.0).is_none());
-    let units = read_work(broken.len(), false) + 2 * 3000 * (1 + 4 * 3000) + 2 * 3000 * 3000;
-    assert_eq!(level(), 16 * (units - MAX_DECODED));
 }
 
 #[test]

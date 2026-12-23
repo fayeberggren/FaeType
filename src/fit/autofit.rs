@@ -849,8 +849,7 @@ fn blue(edge: &Edge, style: &ScaledStyle, reach: f32) -> Option<f32> {
 
 /// Fits `points`, a glyph in font units of a face of `units_per_em`, at
 /// `scale` pixels per font unit against `style`'s zones and standard stem
-/// height, pushing the stems it places onto `stems`, and returns how many
-/// segments the outline has. O(p log p).
+/// height, pushing the stems it places onto `stems`. O(p log p).
 pub fn fit(
     points: &mut Points,
     units_per_em: f32,
@@ -858,7 +857,7 @@ pub fn fit(
     scale: f32,
     scratch: &mut Scratch,
     stems: &mut Vec<[f32; 2]>,
-) -> u64 {
+) {
     let reach = units_per_em / 40.0;
     let zoned = |y: f32| {
         style.zones.iter().any(|zone| {
@@ -878,7 +877,6 @@ pub fn fit(
     }
     fit_edges(scratch, standard, scale, stems);
     align(points, scratch, scale);
-    scratch.segments.len() as u64
 }
 
 /// Places every edge in pixels, in the order of the module's step 5.
