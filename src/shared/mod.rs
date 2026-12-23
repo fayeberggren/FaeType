@@ -473,38 +473,37 @@ impl Strike {
     }
 }
 
-/// Writes `data` to a new file in `dir`, unique to the process and the
-/// write, maps it, and renames it over `path`; the mapping and the file's
-/// stamp. O(n) for n bytes, plus the kernel's work.
-fn write(dir: &Path, path: &Path, name: &str, data: &[u8]) -> io::Result<(Mapping, Stamp)> {
+/// A new file in `dir` for the strike `name`, unique to the process and the
+/// write, and its path. O(1) plus the kernel's work.
+fn temporary(dir: &Path, name: &str) -> io::Result<(File, PathBuf)> {
     static WRITES: AtomicU64 = AtomicU64::new(0);
-    let mut opened = None;
     // A name another process took, such as one of the same number in
     // another PID namespace, is passed over for the next.
     for _ in 0..16 {
-        let temporary = dir.join(format!(
+        let path = dir.join(format!(
             ".{name}.{}.{}.tmp",
             std::process::id(),
             WRITES.fetch_add(1, Ordering::Relaxed)
         ));
-        match fs::OpenOptions::new()
+        let opened = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&temporary)
-        {
-            Ok(file) => {
-                opened = Some((file, temporary));
-                break;
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
+            .open(&path);
+        match opened {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            opened => return Ok((opened?, path)),
         }
     }
-    let Some((mut file, temporary)) = opened else {
-        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
-    };
+    Err(io::ErrorKind::AlreadyExists.into())
+}
+
+/// Writes `data` to a new file in `dir`, maps it, and renames it over
+/// `path`; the mapping and the file's stamp. O(n) for n bytes, plus the
+/// kernel's work.
+fn write(dir: &Path, path: &Path, name: &str, data: &[u8]) -> io::Result<(Mapping, Stamp)> {
+    let (mut file, temporary) = temporary(dir, name)?;
     let written = (|| {
         file.write_all(data)?;
         let stamp = Stamp::of(&file.metadata()?);
