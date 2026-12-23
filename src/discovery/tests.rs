@@ -14,6 +14,7 @@ use super::*;
 use crate::chain::Chain;
 use crate::face::{FaceInstance, Scratch};
 use crate::outline::Setting;
+use crate::outline::glyf::tests as glyf;
 use crate::tables::Tag;
 use crate::tables::tests::{Bytes, sfnt};
 use crate::test_common::number;
@@ -135,6 +136,9 @@ struct Spec {
     names: Vec<(u16, String)>,
     /// A `CFF ` table that does not parse, so the face fails to load.
     broken: bool,
+    /// `glyf`'s glyphs, `.notdef` first, one more than the characters, which
+    /// bring an `fpgm`.
+    glyphs: Vec<Vec<u8>>,
 }
 
 impl Default for Spec {
@@ -155,6 +159,7 @@ impl Default for Spec {
             instances: Vec::new(),
             names: Vec::new(),
             broken: false,
+            glyphs: Vec::new(),
         }
     }
 }
@@ -289,6 +294,10 @@ fn font(spec: &Spec) -> Vec<u8> {
     }
     if spec.broken {
         tables.push((b"CFF ", vec![1, 0, 4, 4]));
+    }
+    if !spec.glyphs.is_empty() {
+        let (glyf, loca, _) = glyf::tables(&spec.glyphs);
+        tables.extend([(b"fpgm", vec![0x2d]), (b"glyf", glyf), (b"loca", loca)]);
     }
     if spec.colr {
         tables.push((b"COLR", vec![0; 14]));
@@ -964,6 +973,37 @@ fn walks_against_a_previous_index_as_from_nothing() {
     assert_eq!(stored.unwrap().mtime, scan::UNVERIFIED);
     let file = index.files.iter().find(|f| f.path() == path).unwrap();
     assert_eq!(file.mtime, scan::UNVERIFIED);
+}
+
+/// A Chinese font whose bytecode alone puts its strokes in place, which its
+/// glyphs' boxes tell, is left out, so that another font draws the text; one
+/// whose strokes lie in place stays. A caller who opens either is told.
+#[test]
+fn leaves_out_a_face_that_needs_its_bytecode() {
+    let root = TempDir::new("bytecode");
+    let square = [(0, 0), (0, 100), (100, 100), (100, 0)].map(|(x, y)| (x, y, true));
+    // A stroke, and characters that each place it `off` their box from 0 to
+    // 100, with a program (0x0100).
+    let font = |family, off: i16| {
+        let stroke = glyf::simple_glyph(&[square.to_vec()], false);
+        let character = glyf::composite(&[(0, 0x0102, [0, -off], vec![])]);
+        font(&Spec {
+            glyphs: vec![stroke, character.clone(), character],
+            ..spec(family, "一丁")
+        })
+    };
+    let (strewn, placed) = (font("Strewn", 500), font("Placed", 20));
+    root.write("fonts/a.ttf", &strewn);
+    root.write("fonts/b.ttf", &placed);
+    let (index, stats) = indexed(&[root.path().join("fonts")], &scan::Index::default(), None);
+    let families: Vec<_> = index.faces.iter().map(|face| face.family()).collect();
+    assert_eq!(families, [Some("Placed")]);
+    assert_eq!((index.files.len(), stats.failed_faces), (2, 1));
+    let needs = |data| Face::parse(data, 0).unwrap().needs_bytecode();
+    assert_eq!(
+        [strewn, placed].map(|data| needs(data.into())),
+        [true, false]
+    );
 }
 
 /// Entries a walk leaves out of its index (a rejected file, a link whose

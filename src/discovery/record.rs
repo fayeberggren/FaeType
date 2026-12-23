@@ -13,7 +13,10 @@
 //! as [`Face::parse`](crate::face::Face::parse) could not be given it
 //! whole. A face without `head`, `hhea`, `hmtx`, or `maxp`, or whose `head`,
 //! `hhea`, `maxp`, long `hmtx` metrics, or `loca` length are malformed, is
-//! not recorded, as `Face::parse` would reject it.
+//! not recorded, as `Face::parse` would reject it. Neither is a Chinese face
+//! whose glyphs make sense only once their bytecode has run
+//! ([`Face::needs_bytecode`](crate::face::Face::needs_bytecode)), which a few
+//! of its glyphs tell, read in place: another font draws its text better.
 //!
 //! A record's size is bounded whatever the font says: at most
 //! [`MAX_NAMES`] family names and [`MAX_INSTANCES`] named instances, names
@@ -37,6 +40,8 @@ use std::sync::Arc;
 
 use crate::compress::Limits;
 use crate::container::{self, Format};
+use crate::outline::glyf;
+use crate::tables::glyf::Loca;
 use crate::tables::metrics::{self, Head, Header, Os2, Post};
 use crate::tables::name::{self, Names};
 use crate::tables::var::Fvar;
@@ -962,7 +967,6 @@ impl Tables<'_> {
         start: u64,
         length: usize,
     ) -> io::Result<Option<Vec<u8>>> {
-        debug_assert!(READ.contains(&Tag::new(tag)), "a table records read");
         match self {
             Tables::File { source, records } => {
                 let (_, offset, table) = records[at];
@@ -972,6 +976,7 @@ impl Tables<'_> {
                 source.read(offset + start, length)
             }
             Tables::Decoded(tables) => {
+                debug_assert!(READ.contains(&Tag::new(tag)), "a table decoded");
                 let data = tables[at].data.as_deref().unwrap_or_default();
                 let part = usize::try_from(start)
                     .ok()
@@ -1016,7 +1021,7 @@ fn directory(source: &mut Source, offset: u64) -> Result<Option<Tables<'_>>, Fil
 /// The record of the face of `tables`, of a `file` (its path's place in
 /// `records`, size, and time), its parts written to `records`; `None`
 /// when it lacks a required table, when its `head`, `hhea`, `hmtx`,
-/// `maxp`, or `loca` is malformed, or when the source's budget runs out.
+/// `maxp`, or `loca` is malformed, or when it needs its bytecode.
 /// O(log t + r log r + b + s + n).
 fn face(
     tables: &mut Tables,
@@ -1093,6 +1098,13 @@ fn face(
         Some(table) => {
             let font_page = os2.map_or(0, |os2| os2.font_page);
             let choice = cmap::choose(&table, font_page).unwrap_or_default();
+            // Only Chinese faces are known to need their bytecode.
+            if tables.has(b"fpgm")
+                && cmap::glyph(&table, &choice, '一'.into()).is_some()
+                && needs_bytecode(tables, &head, glyph_count)?
+            {
+                return Ok(None);
+            }
             cmap::coverage(&table, &choice, glyph_count, |first, last| {
                 builder.add(first, last)
             });
@@ -1199,6 +1211,33 @@ fn face(
             coverage,
         },
     }))
+}
+
+/// The most glyphs of a face that [`needs_bytecode`] asks.
+const ASKED: u16 = 64;
+
+/// Whether the glyphs of the face make sense only once their bytecode has run
+/// ([`glyf::needs_bytecode`]), told by [`ASKED`] glyphs spread evenly over it,
+/// as most in such a face are composites. `false` for a WOFF or WOFF2 file,
+/// whose glyphs are not decoded. O(log t + g) for t tables and g glyphs.
+fn needs_bytecode(tables: &mut Tables, head: &Head, glyph_count: u16) -> io::Result<bool> {
+    if matches!(tables, Tables::Decoded(_)) {
+        return Ok(false);
+    }
+    let entry = if head.long_loca { 4 } else { 2 };
+    let length = entry * (usize::from(glyph_count) + 1);
+    let Some(loca) = tables.part(b"loca", 0, length)? else {
+        return Ok(false);
+    };
+    let loca = Loca::checked(&loca, head.long_loca, glyph_count);
+    let glyphs = (0..glyph_count).step_by(usize::from(glyph_count / ASKED) + 1);
+    glyf::needs_bytecode(head.units_per_em, glyphs, |glyph| {
+        let Ok(range) = loca.range(glyph) else {
+            return Ok(None);
+        };
+        let length = range.len().min(glyf::ASKED_BYTES);
+        tables.part(b"glyf", range.start as u64, length)
+    })
 }
 
 /// Adds the script tags of layout table `tag`'s script list to `out`; a

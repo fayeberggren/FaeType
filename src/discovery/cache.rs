@@ -53,7 +53,7 @@ const MAX_NAME: usize = 255;
 
 /// The cache format, in the file name and the header; a change to what
 /// the file holds increments it.
-pub const FORMAT: u32 = 10;
+pub const FORMAT: u32 = 11;
 
 const MAGIC: &[u8; 4] = b"FTfi";
 

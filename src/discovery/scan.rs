@@ -245,8 +245,9 @@ pub struct WalkStats {
     /// Files read that are not fonts, and files past
     /// [`MAX_FILE`](super::MAX_FILE), which are not read.
     pub not_fonts: usize,
-    /// Faces of font files that could not be recorded, past a file's
-    /// limits, or past `MAX_INDEX_FACES` or `MAX_INDEX_PAGES`.
+    /// Faces of font files that could not be recorded, that need their
+    /// bytecode, or past a file's limits, `MAX_INDEX_FACES`, or
+    /// `MAX_INDEX_PAGES`.
     pub failed_faces: usize,
     /// Files or directories that could not be read: a file whose read was
     /// refused is tried again once its size or status-change time changes,

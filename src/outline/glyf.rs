@@ -70,6 +70,7 @@ const WE_HAVE_A_SCALE: u16 = 0x0008;
 const MORE_COMPONENTS: u16 = 0x0020;
 const WE_HAVE_AN_X_AND_Y_SCALE: u16 = 0x0040;
 const WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080;
+const WE_HAVE_INSTRUCTIONS: u16 = 0x0100;
 const USE_MY_METRICS: u16 = 0x0200;
 const OVERLAP_COMPOUND: u16 = 0x0400;
 const SCALED_COMPONENT_OFFSET: u16 = 0x0800;
@@ -403,6 +404,65 @@ fn metrics_component(
             return Ok((count, metrics));
         }
     }
+}
+
+/// The most bytes of a glyph that [`needs_bytecode`] is given: over a hundred
+/// component records, so that no font makes it slow.
+pub(crate) const ASKED_BYTES: usize = 1024;
+
+/// Whether only their bytecode puts the components of a face's composites in
+/// place, as in some Chinese fonts of the 1990s, whose glyphs are strokes
+/// shared among thousands of characters. The font itself tells: a glyph's box
+/// holds what its bytecode makes of it, and a component lies outside it, by
+/// over a 16th of the em, where its record has it. Most of the composites with
+/// bytecode among `glyphs` decide, so that no single faulty glyph does. `data`
+/// gives a glyph's data, at most its first [`ASKED_BYTES`]. O(g + c) for g
+/// glyphs of c component records.
+pub(crate) fn needs_bytecode<D: AsRef<[u8]>, E>(
+    units_per_em: u16,
+    glyphs: impl Iterator<Item = u16>,
+    mut data: impl FnMut(u16) -> std::result::Result<Option<D>, E>,
+) -> std::result::Result<bool, E> {
+    let far = i32::from(units_per_em) / 16;
+    let mut votes = 0;
+    for glyph in glyphs {
+        let Some(record) = data(glyph)? else {
+            continue;
+        };
+        let mut reader = Reader::new(record.as_ref());
+        let Ok((..0, [x_min, y_min, x_max, y_max])) = header(&mut reader) else {
+            continue;
+        };
+        let mut outside = false;
+        while let Ok(component) = Component::read(&mut reader) {
+            if component.flags & ARGS_ARE_XY_VALUES != 0
+                && component.matrix == [1.0, 0.0, 0.0, 1.0]
+                && let Some(part) = data(component.glyph)?
+                && let Ok((_, part)) = header(&mut Reader::new(part.as_ref()))
+            {
+                let [x, y] = component.args;
+                outside |= part[0] + x < x_min - far
+                    || part[1] + y < y_min - far
+                    || part[2] + x > x_max + far
+                    || part[3] + y > y_max + far;
+            }
+            if component.flags & MORE_COMPONENTS == 0 {
+                if component.flags & WE_HAVE_INSTRUCTIONS != 0 {
+                    votes += if outside { 1 } else { -1 };
+                }
+                break;
+            }
+        }
+    }
+    Ok(votes > 0)
+}
+
+/// The contours in a glyph's header, negative for a composite, and its box:
+/// x min, y min, x max, y max. O(1).
+fn header(reader: &mut Reader) -> Result<(i16, [i32; 4])> {
+    let contours = reader.i16()?;
+    let mut side = || reader.i16().map(i32::from);
+    Ok((contours, [side()?, side()?, side()?, side()?]))
 }
 
 /// The default phantom points of `glyph`, whose x min is `x_min` and y max
@@ -975,6 +1035,7 @@ pub mod tests {
     use super::super::super::tables::tests::Bytes;
     use super::super::{IDENTITY, MAX_WORK};
     use super::*;
+    use std::convert::Infallible;
 
     /// A simple glyph of `contours`, each points (x, y, on), with its
     /// first flag carrying `overlap`. Deltas are stored as words or bytes
@@ -1145,6 +1206,34 @@ pub mod tests {
         }
         table.bytes(&data.0);
         table.0
+    }
+
+    /// Most of the composites with bytecode decide whether a face needs it, a
+    /// component outside its composite's box by over a 16th of the em being
+    /// one that its bytecode moves.
+    #[test]
+    fn needs_bytecode_where_most_composites_lie_outside_their_boxes() {
+        let square = [(0, 0), (0, 100), (100, 100), (100, 0)].map(|(x, y)| (x, y, true));
+        let square = simple_glyph(&[square.to_vec()], false);
+        let program = ARGS_ARE_XY_VALUES | WE_HAVE_INSTRUCTIONS;
+        let [near, below, right] =
+            [[62, -62], [0, -63], [63, 0]].map(|at| composite(&[(0, program, at, vec![])]));
+        let bare = composite(&[(0, ARGS_ARE_XY_VALUES, [500, 0], vec![])]);
+        let cut = right[..14].to_vec();
+        for (glyphs, needs) in [
+            (vec![&near], false),
+            (vec![&below], true),
+            (vec![&right, &below, &near], true),
+            (vec![&right, &near], false),
+            (vec![&bare, &cut], false),
+            (vec![&bare, &cut, &right], true),
+        ] {
+            let glyphs = [vec![&square], glyphs].concat();
+            let told = needs_bytecode(1000, 0..glyphs.len() as u16, |glyph| {
+                Ok::<_, Infallible>(glyphs.get(usize::from(glyph)))
+            });
+            assert_eq!(told, Ok(needs), "{glyphs:?}");
+        }
     }
 
     /// Packed point numbers listing point 0, and the packed x and y

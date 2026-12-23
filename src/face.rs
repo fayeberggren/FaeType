@@ -17,6 +17,7 @@
 //! supersampled ([overlap test](super::overlap)).
 
 use std::borrow::Cow;
+use std::convert::Infallible;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -480,6 +481,30 @@ impl Face {
     /// `STAT`, when the face has a valid one. O(a + v).
     pub fn stat(&self) -> Option<Stat> {
         Stat::parse(self.bytes(&self.tables.stat)?).ok()
+    }
+
+    /// Whether the face's glyphs make sense only once their bytecode has run,
+    /// which FæType never does: it draws them with their strokes strewn about.
+    /// Some Chinese fonts of the 1990s are such. Discovery leaves one out
+    /// where it finds it, so that another font draws the text. O(g + c) for g
+    /// glyphs of c component records.
+    pub fn needs_bytecode(&self) -> bool {
+        let Outlines::Glyf {
+            glyf,
+            loca,
+            long_loca,
+        } = &self.outlines
+        else {
+            return false;
+        };
+        let loca = Loca::checked(&self.data[loca.clone()], *long_loca, self.glyph_count);
+        let glyf = &self.data[glyf.clone()];
+        let data = |glyph| {
+            let data = loca.range(glyph).ok().and_then(|range| glyf.get(range));
+            Ok::<_, Infallible>(data.map(|data| &data[..data.len().min(glyf::ASKED_BYTES)]))
+        };
+        let Ok(needs) = glyf::needs_bytecode(self.head.units_per_em, 0..self.glyph_count, data);
+        needs
     }
 
     /// `gasp`'s behavior at `ppem` pixels per em, 0 without the table.

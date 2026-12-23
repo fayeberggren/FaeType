@@ -143,7 +143,8 @@ first bad read, never undefined behaviour. Parsing contains no `unsafe`.
 | Colour and bitmaps | `COLR` versions 0 and 1 (paint graph, clip boxes, variable paints), `CPAL`, `SVG `, `CBDT`/`CBLC`, `sbix`, `EBDT`/`EBLC` |
 
 TrueType's instruction tables (`fpgm`, `prep`, `cvt `, `cvar`) and glyph
-instructions are never read or run.
+instructions are never run. FæType looks only whether a font has them, to tell
+the [fonts that need them](#fonts-that-need-their-bytecode).
 
 | Value | Validation |
 |---|---|
@@ -414,6 +415,20 @@ tuples apply, and not at the axes' ends:
 |---|---|---|
 | Of the HarfBuzz, KaTeX, color-fonts, and Noto Color Emoji fonts in `target/data/` and of `tests/fonts/`, at each axis extreme, named instance, and 16 places inside each design space: glyph 1 of HarfBuzz's `BitcountInk.H.ttf` | 342.484 | 18 times that |
 | Found in [searching](#face-strain) variable fonts' design spaces: glyph 1554 of Handjet, at `wght` 100, `ELGR` 1,35, and `ELSH` 15,5 | 3.247.831 | 1,94 times that |
+
+### Fonts that need their bytecode
+
+In some Chinese fonts of the 1990s, such as versions of PMingLiU and DFKai-SB,
+each character is a composite of strokes that thousands of characters share, and
+only its bytecode moves them into place. Without it the strokes lie strewn
+about. Discovery leaves such a font out, so that another font draws the text. A
+caller who opens one by its path gets it, and can ask `Face::needs_bytecode`.
+
+The font itself shows it, since a glyph's box holds what its bytecode makes of
+it. A font needs its bytecode when, of its composites that carry some, most place
+a component over a 16th of the em outside their own box. All 152 do in the two
+such fonts measured, subsets of PMingLiU and DFKai-SB from one foundry. None of
+the 96.989 in 489 other fonts does.
 
 ## Grid fitting
 
@@ -1126,6 +1141,11 @@ faces without opening them:
 - the OpenType script tags that its `GSUB` and `GPOS` list, and whether it has
   only Apple's `morx`;
 - the code points it covers, as bitsets of 256 each.
+
+A face that [needs its bytecode](#fonts-that-need-their-bytecode) gets no record.
+Only one with an `fpgm` that covers 一, as Chinese fonts do, is asked, by at most
+64 glyphs spread evenly over it. One in a WOFF or WOFF2 file is not asked, as
+its glyphs would have to be decoded.
 
 ### Index cache
 
@@ -2940,7 +2960,7 @@ dictionaries.
 | Type | Role |
 |---|---|
 | `FontCollection` | Discovery's results and the loaded faces. `match_face`, `fallback`, and `fallback_chain`, the faces that fallback tries in order. `Send + Sync`, so a caller's thread can build it |
-| `Face` | A parsed face, and its [strain](#face-strain) |
+| `Face` | A parsed face, its [strain](#face-strain), and whether it [needs its bytecode](#fonts-that-need-their-bytecode) |
 | `FaceInstance` | A face at variation coordinates: metrics, coverage, outlines, rasters, and the grid-fitting analysis |
 | `FaceInstance::math(size)` | The [`MATH`](#math-table) view, with `stretch` |
 | `FaceInstance::base(size)`, `baselines(script, size)` | The [`BASE`](#base-baselines) view. A script's baselines for horizontal text, and the one it aligns by |
@@ -2989,6 +3009,7 @@ What FæType does when it cannot draw something as asked:
 | Failure | Behaviour |
 |---|---|
 | Malformed font or required table | The face is rejected, and logged once per file |
+| A font that [needs its bytecode](#fonts-that-need-their-bytecode) | Discovery leaves it out. Opened by its path, it draws its strokes where its records place them |
 | Malformed optional table (layout, colour, `MATH`, `BASE`), or a `GSUB` or `GPOS` that fails its [checks](shaping/shaping.md#checks-on-gsub-and-gpos) | The table is ignored for the face, a `GSUB` or `GPOS` whole. Of these, some device tables and anchors that lie outside only count as empty (T2 of [`engine.md`](shaping/engine.md#2-which-tables-count)) |
 | Stem hints dropped by validation | The glyph is fitted by outline analysis, or not fitted |
 | A run's [limit](shaping/shaping.md#limits) of glyphs or work reached | No further lookup applies, and each glyph stays as the lookups so far left it |
