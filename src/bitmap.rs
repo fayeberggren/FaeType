@@ -132,7 +132,7 @@ enum Found {
 }
 
 /// What `glyph` draws as from the face's colour strikes at `ppem` pixels
-/// per em. O(s × (log r + n) + b + p + k) for s strikes, r index records
+/// per em. O(s × (log r + log n) + b + p + k) for s strikes, r index records
 /// per `CBLC` strike, n glyphs of the largest index subtable searched, the
 /// b bytes and p pixels of the images tried and the k blocks their JPEG
 /// scans code, together within [`image::MAX_WORK`], and the pixels
@@ -393,7 +393,7 @@ fn scaled(decoded: &Decoded, scale: [f32; 2], work: &mut Work) -> Option<(u32, u
     Some((width as u32, height as u32, pixels))
 }
 
-/// `glyph` from `CBDT`. O(s × (log r + n) + b + p) for s strikes, r index
+/// `glyph` from `CBDT`. O(s × (log r + log n) + b + p) for s strikes, r index
 /// records per strike, n glyphs of the largest index subtable searched,
 /// and b bytes and p pixels decoded.
 fn cbdt_glyph(face: &Face, glyph: u16, ppem: f32, work: &mut Work) -> Found {
