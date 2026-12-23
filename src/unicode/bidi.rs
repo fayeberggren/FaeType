@@ -586,86 +586,66 @@ fn pair_brackets(
     level: u8,
     sos: BidiClass,
 ) {
-    use BidiClass::*;
-    let count = types.len();
-    let mut stack: Vec<(char, usize)> = Vec::with_capacity(BRACKET_STACK);
-    // The closing bracket paired with each opening one, by position.
-    let mut close_of: Vec<Option<usize>> = vec![None; count];
-    let mut any = false;
+    let embedding = direction(level);
+    // Each opening bracket's position, in order, and once it is paired around
+    // a strong type, its closing one's and whether one inside is of the
+    // embedding direction. Pairs nest, and N0 rewrites only a pair's brackets
+    // and the marks after them, so the inside of a pair is as W7 left it when
+    // the pair resolves.
+    let mut pairs: Vec<(usize, Option<(usize, bool)>)> = Vec::new();
+    // The brackets still open, each with its place in `pairs`.
+    let mut stack: Vec<(char, usize)> = Vec::new();
+    // The last position of a strong type, and of one of the embedding
+    // direction.
+    let (mut last_strong, mut last_embedding) = (0, 0);
     for (position, &index) in sequence.iter().enumerate() {
-        if types[position] != ON {
+        match strong(types[position]) {
+            Some(class) if class == embedding => {
+                (last_strong, last_embedding) = (position, position)
+            }
+            Some(_) => last_strong = position,
+            None => {}
+        }
+        if types[position] != BidiClass::ON {
             continue;
         }
         match brackets[index] {
+            Bracket::Open(_) if stack.len() == BRACKET_STACK => break,
             Bracket::Open(key) => {
-                if stack.len() == BRACKET_STACK {
-                    break;
-                }
-                stack.push((key, position));
+                stack.push((key, pairs.len()));
+                pairs.push((position, None));
             }
             Bracket::Close(key) => {
                 if let Some(depth) = stack.iter().rposition(|&(open, _)| open == key) {
-                    close_of[stack[depth].1] = Some(position);
+                    let (open, closed) = &mut pairs[stack[depth].1];
+                    if last_strong > *open {
+                        *closed = Some((position, last_embedding > *open));
+                    }
                     stack.truncate(depth);
-                    any = true;
                 }
             }
             Bracket::None => {}
         }
     }
-    if !any {
-        return;
-    }
 
-    let embedding = direction(level);
-    let opposite = if embedding == L { R } else { L };
-    // Strong types of each direction before each position. Pairs nest, and
-    // N0 rewrites only a pair's brackets and the marks after them, so the
-    // inside of a pair is as W7 left it when the pair resolves.
-    let mut matching_before = vec![0usize; count + 1];
-    let mut opposite_before = vec![0usize; count + 1];
-    for (position, &class) in types.iter().enumerate() {
-        let strong = strong(class);
-        matching_before[position + 1] =
-            matching_before[position] + usize::from(strong == Some(embedding));
-        opposite_before[position + 1] =
-            opposite_before[position] + usize::from(strong == Some(opposite));
-    }
     // The strong type before each opening bracket, found by one cursor:
     // N0 rewrites only positions at or after the latest opening bracket.
-    let mut cursor = 0;
-    let mut context = sos;
-    for open in 0..count {
-        let Some(close) = close_of[open] else {
+    let (mut before, mut cursor) = (sos, 0);
+    for (open, closed) in pairs {
+        let Some((close, embeds)) = closed else {
             continue;
         };
-        while cursor < open {
-            if let Some(class) = strong(types[cursor]) {
-                context = class;
-            }
-            cursor += 1;
+        for &class in &types[cursor..open] {
+            before = strong(class).unwrap_or(before);
         }
-        let inside = |before: &[usize]| before[close] - before[open + 1] > 0;
-        let class = if inside(&matching_before) {
-            embedding
-        } else if inside(&opposite_before) {
-            if context == opposite {
-                opposite
-            } else {
-                embedding
-            }
-        } else {
-            continue;
-        };
+        cursor = open;
+        let class = if embeds { embedding } else { before };
         for bracket in [open, close] {
-            types[bracket] = class;
             // Marks that followed the bracket before W1 follow its type.
-            for position in bracket + 1..count {
-                if original[sequence[position]] != NSM {
-                    break;
-                }
-                types[position] = class;
-            }
+            let after = sequence[bracket + 1..].iter();
+            let marks = after.take_while(|&&index| original[index] == BidiClass::NSM);
+            let end = bracket + 1 + marks.count();
+            types[bracket..end].fill(class);
         }
     }
 }
