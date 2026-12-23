@@ -42,6 +42,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -233,12 +234,24 @@ pub struct WalkStats {
     /// Faces of font files that could not be recorded, past a file's
     /// limits, or past `MAX_INDEX_FACES` or `MAX_INDEX_PAGES`.
     pub failed_faces: usize,
-    /// Files or directories that could not be read, and links to nothing: a
-    /// file whose read was refused is tried again once its size or
-    /// status-change time changes, any other by the next walk.
+    /// Files or directories that could not be read: a file whose read was
+    /// refused is tried again once its size or status-change time changes,
+    /// any other by the next walk.
     pub unreadable: usize,
+    /// Links to nothing.
+    pub dangling: usize,
     /// Files and directories a `<selectfont>` glob rejects.
     pub rejected: usize,
+}
+
+impl WalkStats {
+    /// Counts an entry whose stat gives `error`.
+    fn count(&mut self, error: &io::Error) {
+        match error.kind() {
+            io::ErrorKind::NotFound => self.dangling += 1,
+            _ => self.unreadable += 1,
+        }
+    }
 }
 
 /// How close to the walk a modification time must be, or how far after
@@ -720,8 +733,8 @@ fn look_at(path: &Path, accept: impl Fn(&Path) -> bool, stats: &mut WalkStats) -
         Ok(meta) if meta.is_dir() => Some(Kind::Directory),
         Ok(meta) if meta.is_file() => Some(Kind::File),
         Ok(_) => Some(Kind::Other),
-        Err(_) => {
-            stats.unreadable += 1;
+        Err(error) => {
+            stats.count(&error);
             None
         }
     }
@@ -740,9 +753,12 @@ fn visit_file(
     builder: &mut Builder,
     stats: &mut WalkStats,
 ) -> Option<(FileEntry, Option<Vec<FaceRecord>>)> {
-    let Ok(meta) = fs::metadata(visit.path()) else {
-        stats.unreadable += 1;
-        return None;
+    let meta = match fs::metadata(visit.path()) {
+        Ok(meta) => meta,
+        Err(error) => {
+            stats.count(&error);
+            return None;
+        }
     };
     if !meta.is_file() {
         return None;

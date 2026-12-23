@@ -1009,14 +1009,15 @@ fn walks_past_entries_it_could_not_index() {
         // a, d, g, and e, then f's file when it can be read; c's target is
         // gone, and f fails when it cannot.
         let expected = match locked {
-            true => (4, 0, 0, 1, 2),
-            false => (5, 0, 0, 1, 1),
+            true => (4, 0, 0, 1, 1, 1),
+            false => (5, 0, 0, 1, 1, 0),
         };
         let counts = (
             stats.reused,
             stats.read,
             stats.listed,
             stats.rejected,
+            stats.dangling,
             stats.unreadable,
         );
         assert_eq!(counts, expected);
@@ -3635,7 +3636,7 @@ fn walks_links_to_what_they_point_to_now() {
     walked(&["B", "D"]);
     // Nothing is listed or read again while the links dangle.
     let stats = walked(&["B", "D"]);
-    assert_eq!((stats.listed, stats.read, stats.unreadable), (0, 0, 3));
+    assert_eq!((stats.listed, stats.read, stats.dangling), (0, 0, 3));
     for name in ["a", "c", "sub/e"] {
         let family: &'static str = match name {
             "a" => "A",
@@ -3646,7 +3647,7 @@ fn walks_links_to_what_they_point_to_now() {
         age(&path);
     }
     let stats = walked(&["A", "B", "C", "D", "E"]);
-    assert_eq!((stats.listed, stats.read, stats.unreadable), (0, 3, 0));
+    assert_eq!((stats.listed, stats.read, stats.dangling), (0, 3, 0));
     let stats = walked(&["A", "B", "C", "D", "E"]);
     assert_eq!((stats.listed, stats.read, stats.reused), (0, 0, 5));
     for (name, family) in [("a", "Dir A"), ("c", "Dir C")] {
