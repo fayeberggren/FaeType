@@ -494,6 +494,7 @@ fn advances_vary_glyph_by_glyph() {
 
 /// Each glyph on the way to the one whose metrics a composite takes asks
 /// whether the instance varies, at a cost that does not grow with its axes.
+/// The composites differ, as an instance keeps the advance of each.
 #[test]
 fn nested_metrics_vary_whatever_the_axes() {
     let glyphs = steady([16, 16_000], |axes| {
@@ -505,7 +506,7 @@ fn nested_metrics_vary_whatever_the_axes() {
             (b"glyf", glyf),
             (b"loca", loca),
         ];
-        Case::new(font(&tables), "a".repeat(8))
+        Case::new(font(&tables), "abcdefgh")
     });
     assert_eq!(glyphs.len(), 8);
     assert!(glyphs.iter().all(|glyph| glyph.x_advance == ADVANCE));

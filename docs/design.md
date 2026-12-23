@@ -393,11 +393,16 @@ them, and the packed deltas of the other points are skipped a run at a time. A
 glyph costs O(point numbers + tuples × axes + runs of deltas), as the point
 numbers that its tuples share are read once.
 
+A read may take 2¹⁶ units of the decoder work below (`MAX_PHANTOM_WORK`). The
+heaviest real one measured, of glyph 380 of Geist Pixel, had it no `HVAR`, takes
+8.281. An instance keeps the advances that it reads this way, and those of
+`HVAR`, in 512 entries by glyph ID.
+
 A glyph whose outline is malformed can therefore still have its phantom points.
-Where they cannot be read, a glyph advances half an em, and its vertical origin
-is 1 em. Both are 0 for a glyph that lies outside `glyf`. HarfBuzz gives the
-same metrics where contours, points, component records or a tuple's data are
-cut short, but others in these malformed glyphs:
+Where they cannot be read, or not within that limit, a glyph advances half an
+em, and its vertical origin is 1 em. Both are 0 for a glyph that lies outside
+`glyf`. HarfBuzz gives the same metrics where contours, points, component
+records or a tuple's data are cut short, but others in these malformed glyphs:
 
 | Malformed | FæType | HarfBuzz |
 |---|---|---|
@@ -1865,7 +1870,7 @@ frame. `FaceInstance::raster` keeps nothing between calls.
 | Work | When | Instructions at most |
 |---|---|---|
 | Loading a script's reference characters ([Grid fitting](#grid-fitting)) | Once for each script at an instance, when it first analyses an outline of the script. Each setting of a variable face's axes is an instance of its own | 7,9 × 10⁹ a script, and 4 times that an instance. 7,6 × 10⁸ for the heaviest real script, Handjet's Armenian |
-| Reading a glyph's phantom points, for a varied advance without `HVAR` or a vertical origin without `VORG` | At each call | 7,7 × 10⁸ a glyph, and for a run's advances towards its [work](#work-and-its-limits) |
+| Reading a glyph's phantom points, for a varied advance without `HVAR` or a vertical origin without `VORG` | For an advance, once while the instance keeps it. For an origin, at each call | 7,7 × 10⁶ a glyph, and for a run's advances towards its [work](#work-and-its-limits) |
 | Loading an outline for its extents, which place marks in a font without anchors for them | Once for each mark and each base of a run, which the shaping cache then keeps | 7,7 × 10⁸ a glyph, and towards the [work of the run](#work-and-its-limits) |
 
 ### Margins of real fonts

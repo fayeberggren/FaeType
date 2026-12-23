@@ -560,7 +560,7 @@ struct Instance {
     /// The records of `GSUB`'s and `GPOS`'s feature variations that hold
     /// at the instance, on the first shaping call.
     variations: OnceLock<[Option<u32>; 2]>,
-    /// The `HVAR` deltas of the glyphs read, on the first one.
+    /// The deltas of the advances read, on the first one.
     deltas: OnceLock<Deltas>,
     /// Region scalars of `BASE`'s own store, on first use.
     base: OnceLock<Vec<f32>>,
@@ -573,11 +573,11 @@ struct Instance {
 /// The entries of [`Deltas`].
 const DELTAS: usize = 512;
 
-/// The rounded `HVAR` deltas of glyphs at an instance, kept between calls,
-/// each in the entry its glyph ID gives, in place of the one before it. An
-/// entry is one atomic word, so threads share them without locks: the
-/// entry's mark of being filled in bit 48, the glyph in bits 32 to 47, and
-/// the delta's bits.
+/// The rounded deltas of glyphs' advances at an instance, `HVAR`'s or those
+/// the phantom points give, kept between calls, each in the entry its glyph
+/// ID gives, in place of the one before it. An entry is one atomic word, so
+/// threads share them without locks: the entry's mark of being filled in
+/// bit 48, the glyph in bits 32 to 47, and the delta's bits.
 #[derive(Debug)]
 struct Deltas(Box<[AtomicU64]>);
 
@@ -706,6 +706,12 @@ impl Scratch {
 
 /// The largest side of a glyph's raster, as an `i32`.
 const MAX_RASTER: i32 = raster::MAX_RASTER as i32;
+
+/// The most decoder work one read of phantom points may take, for a varied
+/// advance without `HVAR` or a vertical origin without `VORG`: 2¹⁶ units.
+/// The heaviest read of the real fonts measured, of glyph 380 of Geist
+/// Pixel, had it no `HVAR`, takes 8.281.
+const MAX_PHANTOM_WORK: u64 = 1 << 16;
 
 /// The most decoder work ([`Scratch::work`]) the reference characters of
 /// all of a face's scripts may take at an instance: 2²⁸ units, shared out
@@ -1001,9 +1007,10 @@ impl FaceInstance {
     /// at the instance, rounded halves up, and clamped to 0, as HarfBuzz
     /// rounds and clamps it, and to 65.535 units, or 16 em where that is
     /// more; 0 for a glyph past `maxp`'s count. Phantom points that cannot be
-    /// read give half an em, as in HarfBuzz. O(1) at the default location,
-    /// else O(r) with `HVAR` for a delta set's r regions, O(1) for a glyph
-    /// whose delta is kept, else O(as for [`glyf::phantoms`]).
+    /// read, or not within 2¹⁶ units of decoder work, give half an em, as
+    /// malformed ones do in HarfBuzz. O(1) at the default location and for a
+    /// glyph whose delta is kept, else O(r) with `HVAR` for a delta set's r
+    /// regions, and O(as for [`glyf::phantoms`]) without it.
     pub fn advance(&self, glyph: u16, scratch: &mut Scratch) -> f32 {
         // As [`Advances::get`] reads it, without building the reader whole
         // for one glyph.
@@ -1023,12 +1030,12 @@ impl FaceInstance {
     /// reads it, clamped as [`FaceInstance::metrics`] are. It is `VORG`'s,
     /// plus `VVAR`'s delta for it; or else, in a `glyf` face with `vmtx`,
     /// the glyph's top phantom point at the instance, 1 em where it cannot be
-    /// read, and 0 for a glyph past `maxp`'s count. Each is rounded halves
-    /// up. `None` for any other face, whose glyphs HarfBuzz
-    /// centres on its line by their extents. O(log g + r) with `VORG` for
-    /// its g records and a delta set's r regions, plus O(r × a) on the
-    /// instance's first call for a axes; else O(as for
-    /// [`glyf::phantoms`]).
+    /// read, or not within 2¹⁶ units of decoder work, and 0 for a glyph past
+    /// `maxp`'s count. Each is rounded halves up. `None` for any other face,
+    /// whose glyphs HarfBuzz centres on its line by their extents.
+    /// O(log g + r) with `VORG` for its g records and a delta set's r
+    /// regions, plus O(r × a) on the instance's first call for a axes; else
+    /// O(as for [`glyf::phantoms`]).
     pub fn vertical_origin(&self, glyph: u16, scratch: &mut Scratch) -> Option<f32> {
         let face = &self.0.face;
         let origin = if let Some(vorg) = face.bytes(&face.tables.vorg) {
@@ -1090,29 +1097,29 @@ impl FaceInstance {
         scratch: &mut Scratch,
     ) -> f32 {
         scratch.work = 0;
-        let limit = self.limit();
-        if let Some(hvar) = hvar {
-            let deltas = self.0.deltas.get_or_init(Deltas::default);
-            let delta = deltas.get(glyph, || round(hvar.advance(glyph, &self.0.hvar)));
-            return (base + delta).clamp(0.0, limit);
-        }
-        if self.0.face.tables.gvar.is_none() {
+        let face = &self.0.face;
+        if hvar.is_none() && face.tables.gvar.is_none() {
             return base;
         }
-        match self.phantoms(glyph, scratch) {
-            Some(Ok([left, right, ..])) => round(right[0] - left[0]).clamp(0.0, limit),
-            // Half an em, as in HarfBuzz.
-            Some(Err(_)) => f32::from(self.0.face.head.units_per_em / 2),
-            None => base,
-        }
+        let deltas = self.0.deltas.get_or_init(Deltas::default);
+        let delta = deltas.get(glyph, || match hvar {
+            Some(hvar) => round(hvar.advance(glyph, &self.0.hvar)),
+            None => match self.phantoms(glyph, scratch) {
+                Some(Ok([left, right, ..])) => round(right[0] - left[0]) - base,
+                // Half an em, as in HarfBuzz.
+                Some(Err(_)) => f32::from(face.head.units_per_em / 2) - base,
+                None => 0.0,
+            },
+        });
+        (base + delta).clamp(0.0, self.limit())
     }
 
     /// The phantom points of `glyph` at the instance: its left, right,
-    /// top, and bottom; `None` for a face without `glyf`. O(as for
-    /// [`glyf::phantoms`]).
+    /// top, and bottom, read within [`MAX_PHANTOM_WORK`]; `None` for a face
+    /// without `glyf`. O(as for [`glyf::phantoms`]).
     fn phantoms(&self, glyph: u16, scratch: &mut Scratch) -> Option<Result<[Point; 4]>> {
         let source = self.glyf_source()?;
-        let mut work = Work::new(MAX_WORK);
+        let mut work = Work::new(MAX_PHANTOM_WORK);
         let coords = &self.0.coords;
         let phantoms = glyf::phantoms(&source, glyph, coords, &mut scratch.glyf, &mut work);
         scratch.work = work.spent;
@@ -2413,6 +2420,60 @@ pub mod tests {
             let face = FaceInstance::new(face.face().clone(), &[]);
             let style = face.fit_style_within(1, loads * load);
             assert_eq!(style.zones.len(), zones, "{loads} loads");
+        }
+    }
+
+    #[test]
+    fn phantom_points_past_their_limit_give_half_an_em_read_once() {
+        // Glyph 1 a contour of 40.000 points, and glyphs 2 to 16 each the
+        // glyph before as a component, so loading glyph 16 moves each
+        // point 15 times. Glyphs 17 and 18 claim as many points, and 50 and
+        // 56 tuples list them all, unmoved.
+        let points: Vec<(i16, i16, bool)> = (0..40_000)
+            .map(|i| ((i % 1000) as i16, (i / 1000) as i16, true))
+            .collect();
+        let mut glyphs = vec![vec![], simple_glyph(&[points], false)];
+        for glyph in 1..16 {
+            glyphs.push(composite(&[(glyph, 0x0002, [0, 0], vec![])]));
+        }
+        let mut claims = Bytes::default();
+        claims.i16(1).bytes(&[0; 8]).u16(39_999).u16(0);
+        glyphs.extend([claims.0.clone(), claims.0]);
+        let (runs, last) = (40_004 / 64, 40_004 % 64);
+        let mut zeros = vec![0xbf; runs];
+        zeros.push(0x80 | (last - 1) as u8);
+        let listing = |count: u16| {
+            let mut tuples = Bytes::default();
+            tuples.u16(count).u16(4 + count * 6);
+            for _ in 0..count {
+                tuples.u16(2 * zeros.len() as u16).u16(0x8000).i16(0x4000);
+            }
+            for _ in 0..2 * count {
+                tuples.bytes(&zeros);
+            }
+            tuples.0
+        };
+        let mut deltas = vec![vec![]; 17];
+        deltas.extend([listing(50), listing(56)]);
+        // Reading them takes a visit, and of each tuple an axis, the 8 units
+        // of applying one, its 4 phantom points, and the runs.
+        let read = |count: u64| 1 + count * (1 + 8 + 4 + 2 * zeros.len() as u64);
+        assert!(read(50) <= MAX_PHANTOM_WORK && read(56) > MAX_PHANTOM_WORK);
+        let tables = vec![(b"fvar", wght_fvar()), (b"gvar", gvar(&deltas))];
+        let face = Arc::new(Face::parse(Cow::Owned(font_with(&glyphs, tables)), 0).unwrap());
+        let instance = FaceInstance::new(face.clone(), &[(Tag::new(b"wght"), 900.0)]);
+        let mut scratch = Scratch::default();
+        // An outline load past that limit does not keep a glyph from its
+        // advance, which reads its phantom points alone.
+        assert!(instance.extents(16, &mut scratch).is_some());
+        assert!(scratch.work() > MAX_PHANTOM_WORK);
+        let advance = f32::from(face.hmtx().advance(16));
+        let advances = [16, 17, 18].map(|glyph| instance.advance(glyph, &mut scratch));
+        assert_eq!(advances, [advance, advance, 500.0]);
+        // Each is kept, so that the next call reads nothing.
+        let kept = instance.0.deltas.get().unwrap();
+        for (glyph, given) in [16, 17, 18].into_iter().zip(advances) {
+            assert_eq!(advance + kept.get(glyph, || unreachable!()), given);
         }
     }
 
