@@ -3260,6 +3260,7 @@ What FæType does when it cannot draw something as asked:
 | Failure | Behaviour |
 |---|---|
 | Malformed font or required table | The face is rejected, and logged once per file |
+| A required table that a broken subset still leaves readable | It is read as follows. An FDSelect that names a font past FDArray: the last. A glyph outside FDSelect's ranges: the nearest range's font. A byte that CFF reserves in a DICT: skipped |
 | A font that [needs its bytecode](#fonts-that-need-their-bytecode) | Discovery leaves it out. Opened by its path, it draws its strokes where its records place them |
 | Malformed optional table (layout, colour, `MATH`, `BASE`), or a `GSUB` or `GPOS` that fails its [checks](shaping/shaping.md#checks-on-gsub-and-gpos) | The table is ignored for the face, a `GSUB` or `GPOS` whole. Of these, some device tables and anchors that lie outside only count as empty (T2 of [`engine.md`](shaping/engine.md#2-which-tables-count)) |
 | Stem hints dropped by validation | The glyph is fitted by outline analysis, or not fitted |

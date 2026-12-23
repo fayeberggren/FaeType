@@ -153,8 +153,9 @@ fn real(reader: &mut Reader) -> Result<f64> {
 /// CFF2's `blend` in a Private DICT adds to each blended value its deltas,
 /// each times its region's scalar; `blend` gives the item variation store
 /// and its region scalars at the instance, by region, one past their end
-/// being 0, and `None` where `blend` may not appear. O(d) for d bytes: a
-/// blend reads its regions only beside a delta each.
+/// being 0, and `None` where `blend` may not appear. The bytes TN 5176
+/// reserves are passed over. O(d) for d bytes: a blend reads its regions only
+/// beside a delta each.
 pub fn dict(
     data: &[u8],
     blend: Option<(Store, &[f32])>,
@@ -213,7 +214,7 @@ pub fn dict(
                 operands.clear();
                 continue;
             }
-            _ => return Err(Error::Malformed("DICT byte")),
+            31 | 255 => continue,
         };
         if operands.len() == DICT_STACK {
             return Err(Error::Limit("DICT operands"));
@@ -423,8 +424,9 @@ impl Cff {
         Ok(cff)
     }
 
-    /// The font of `glyph`: FDSelect's choice, or the only one. O(log r)
-    /// for r ranges.
+    /// The font of `glyph`: FDSelect's choice, the last font where that is
+    /// past it, or the only one. A glyph outside FDSelect's ranges is in the
+    /// nearest. O(log r) for r ranges.
     pub fn font(&self, data: &[u8], glyph: u16) -> Result<usize> {
         let Some((at, format)) = self.fd_select else {
             return Ok(0);
@@ -447,8 +449,8 @@ impl Cff {
                         u16_at(data, ranges + size * index).map(u32::from)
                     }
                 };
-                if count == 0 || glyph < first_at(0)? || glyph >= first_at(count)? {
-                    return Err(Error::Malformed("FDSelect does not cover the glyph"));
+                if count == 0 {
+                    return Err(Error::Malformed("FDSelect without ranges"));
                 }
                 // The last range starting at or before the glyph.
                 let (mut low, mut high) = (0, count);
@@ -469,10 +471,7 @@ impl Cff {
             }
             _ => return Err(Error::Malformed("FDSelect format")),
         };
-        if font as usize >= self.fonts.len() {
-            return Err(Error::Malformed("FDSelect font past FDArray"));
-        }
-        Ok(font as usize)
+        Ok((font as usize).min(self.fonts.len() - 1))
     }
 
     /// The alignment-zone fields of font `font`'s Private DICT, with CFF2's
@@ -694,10 +693,10 @@ pub mod tests {
 
     #[test]
     fn decodes_dict_operands() {
-        // 100 (one byte); 1.000 (two); −1.000; 0x12345 (five);
-        // −2,25 (real); then operator 12 7.
+        // 100 (one byte), between reserved bytes; 1.000 (two); −1.000;
+        // 0x12345 (five); −2,25 (real); then operator 12 7.
         let data = [
-            239, 250, 124, 254, 124, 29, 0, 1, 0x23, 0x45, 30, 0xe2, 0xa2, 0x5f, 12, 7,
+            31, 239, 255, 250, 124, 254, 124, 29, 0, 1, 0x23, 0x45, 30, 0xe2, 0xa2, 0x5f, 12, 7,
         ];
         let mut seen = Vec::new();
         dict(&data, None, |op, operands| {
@@ -834,9 +833,9 @@ pub mod tests {
 
     #[test]
     fn selects_fonts_through_fd_select_ranges() {
-        // Format 3: glyphs 0–4 in font 1, 5–9 in font 0, sentinel 10.
+        // Format 3: glyphs 1–4 in font 1, 5–9 in font 0, sentinel 10.
         let mut data = Bytes::default();
-        data.u8(3).u16(2).u16(0).u8(1).u16(5).u8(0).u16(10);
+        data.u8(3).u16(2).u16(1).u8(1).u16(5).u8(0).u16(10);
         let cff = Cff {
             fonts: vec![Private::default(); 2],
             fd_select: Some((0, 3)),
@@ -845,7 +844,7 @@ pub mod tests {
         assert_eq!(cff.font(&data.0, 0), Ok(1));
         assert_eq!(cff.font(&data.0, 4), Ok(1));
         assert_eq!(cff.font(&data.0, 9), Ok(0));
-        assert!(cff.font(&data.0, 10).is_err());
+        assert_eq!(cff.font(&data.0, 10), Ok(0));
         // Format 0: a font per glyph.
         let cff = Cff {
             fonts: vec![Private::default(); 2],
@@ -854,6 +853,6 @@ pub mod tests {
         };
         assert_eq!(cff.font(&[0, 1, 0, 3], 0), Ok(1));
         assert_eq!(cff.font(&[0, 1, 0, 3], 1), Ok(0));
-        assert!(cff.font(&[0, 1, 0, 3], 2).is_err());
+        assert_eq!(cff.font(&[0, 1, 0, 3], 2), Ok(1));
     }
 }
