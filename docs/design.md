@@ -3033,9 +3033,10 @@ in every script.
 | `armv8-a` | The plain AArch64 build | NEON |
 | `armv8.2-a` | `RUSTFLAGS="-C target-feature=+dotprod,+fp16"` | NEON |
 
-**Ceilings.** The Ceiling column binds `x86-64-v3` and `armv8.2-a`, and the next
-column `x86-64-v2` and `armv8-a`. A row without a value there has its Ceiling at
-every CPU level.
+**Ceilings.** The table sets the ceilings, and `tests/budgets/main.rs` repeats
+them to check each run. The Ceiling column binds `x86-64-v3` and `armv8.2-a`, and
+the next column `x86-64-v2` and `armv8-a`. A row without a value there has its
+Ceiling at every CPU level.
 
 - Where FreeType, HarfBuzz, or cairo does the same work, the ceiling is what the
   best one measured spends on the same glyphs at the same P99, rounded up.
@@ -3405,5 +3406,4 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
 | Curve flattening | Wang's formula |
 | Sparse strips | Vello |
 | Outline-analysis grid fitting | The papers on FreeType's autohinter |
-| FæType's own design | The glyph and Unicode specifications of the Fæheimr project (its `docs/plan/crates/glyph.md` and `unicode.md`) |
 
