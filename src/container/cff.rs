@@ -31,33 +31,71 @@ pub(crate) struct Completed {
     pub matrices: Vec<Affine>,
 }
 
-/// The font whose tables `directory` lists in `data`, given those of `head`,
-/// `hhea`, `hmtx`, and `maxp` that it lacks beside its `CFF `; `None` when it
-/// lacks none, or has no `CFF `.
+/// The font whose tables `directory` lists in `data`, given those that it
+/// [lacks](lacking), `None` when it lacks none. O(t + d) for t tables and the d
+/// bytes of `data`, beside what [`lacking`] takes with [`MAX_WORK`].
+pub(crate) fn complete(data: &[u8], directory: &Directory) -> Result<Option<Completed>> {
+    let font = Font::new(data, directory);
+    let lacks = lacking(|tag| font.table(tag), &mut Work::new(MAX_WORK))?;
+    let Some(Lacking { tables, matrices }) = lacks else {
+        return Ok(None);
+    };
+    if data.len() as u64 > Limits::MAX_FONT {
+        return Err(Error::Limit("completed font size"));
+    }
+    let (mut data, mut directory) = (data.to_vec(), directory.clone());
+    for (tag, table) in tables {
+        directory.set(Record {
+            tag,
+            offset: data.len() as u32,
+            length: table.len() as u32,
+        });
+        data.extend(table);
+    }
+    data.shrink_to_fit();
+    Ok(Some(Completed {
+        data,
+        directory,
+        matrices,
+    }))
+}
+
+/// What a CFF font lacks.
+pub(crate) struct Lacking {
+    pub tables: Vec<(Tag, Vec<u8>)>,
+    /// As [`Completed::matrices`].
+    pub matrices: Vec<Affine>,
+}
+
+/// Those of `head`, `hhea`, `hmtx`, and `maxp` that the font whose tables
+/// `table` gives lacks beside its `CFF `; `None` when it lacks none, or has no
+/// `CFF `.
 ///
 /// - `head`: the units per em of FontMatrix ([`font_units`]) and the bounds of
 ///   FontBBox. A font with a `head` is in its units, whatever FontMatrix says.
 /// - `hhea`, with `hmtx`: an ascender and a descender as far as FontBBox
 ///   goes, or 0,8 and 0,2 em where that is not given or empty.
-/// - `hmtx`, with `hhea`: the charstrings' widths. Those past [`MAX_WORK`]
-///   operators and operands together have the default one.
+/// - `hmtx`, with `hhea`: the charstrings' widths. Once their operators and
+///   operands pass `work`'s limit the rest have the default one.
 /// - `maxp`: the count of the charstrings.
 ///
-/// O(t + d + min(o, [`MAX_WORK`])) for t tables, the d bytes of `data`, and
-/// the o operators and operands up to where the charstrings give their widths.
-pub(crate) fn complete(data: &[u8], directory: &Directory) -> Result<Option<Completed>> {
-    let font = Font::new(data, directory);
-    let Some(table) = font.table(CFF) else {
+/// O(g + min(o, limit)) for g glyphs and the o operators and operands up to
+/// where the charstrings give their widths.
+pub(crate) fn lacking<'a>(
+    table: impl Fn(Tag) -> Option<&'a [u8]>,
+    work: &mut Work,
+) -> Result<Option<Lacking>> {
+    let Some(data) = table(CFF) else {
         return Ok(None);
     };
-    let has = |tag| font.table(tag).is_some();
+    let has = |tag| table(tag).is_some();
     let (measured, counted) = (has(HHEA) && has(HMTX), has(MAXP));
-    let head = font.table(HEAD).map(Head::parse).transpose()?;
+    let head = table(HEAD).map(Head::parse).transpose()?;
     if head.is_some() && measured && counted {
         return Ok(None);
     }
-    let cff = Cff::parse(table, false)?;
-    let top = Top::read(table)?;
+    let cff = Cff::parse(data, false)?;
+    let top = Top::read(data)?;
     let bounds = top
         .bounds
         .filter(|[_, low, _, high]| low < high)
@@ -65,20 +103,9 @@ pub(crate) fn complete(data: &[u8], directory: &Directory) -> Result<Option<Comp
     let count = (cff.charstrings.count as u16).to_be_bytes();
     let (units, matrices) = match head {
         Some(head) => (head.units_per_em, Vec::new()),
-        None => font_units(top.matrices(table)),
+        None => font_units(top.matrices(data)),
     };
-    if data.len() as u64 > Limits::MAX_FONT {
-        return Err(Error::Limit("completed font size"));
-    }
-    let (mut data, mut directory) = (data.to_vec(), directory.clone());
-    let mut add = |tag: Tag, table: &[u8]| {
-        directory.set(Record {
-            tag,
-            offset: data.len() as u32,
-            length: table.len() as u32,
-        });
-        data.extend(table);
-    };
+    let mut tables = Vec::new();
     if head.is_none() {
         let mut head = vec![0; 54];
         head[..4].copy_from_slice(&[0, 1, 0, 0]);
@@ -86,7 +113,7 @@ pub(crate) fn complete(data: &[u8], directory: &Directory) -> Result<Option<Comp
         head[18..20].copy_from_slice(&units.to_be_bytes());
         let bounds = bounds.unwrap_or_default().map(|v| (v as i16).to_be_bytes());
         head[36..44].copy_from_slice(bounds.as_flattened());
-        add(HEAD, &head);
+        tables.push((HEAD, head));
     }
     if !measured {
         let em = f64::from(units);
@@ -98,19 +125,14 @@ pub(crate) fn complete(data: &[u8], directory: &Directory) -> Result<Option<Comp
         // An upright caret.
         hhea[19] = 1;
         hhea[34..].copy_from_slice(&count);
-        add(HHEA, &hhea);
-        add(HMTX, &advances(table, &cff, &matrices));
+        tables.push((HHEA, hhea));
+        tables.push((HMTX, advances(data, &cff, &matrices, work)));
     }
     if !counted {
         // Version 0.5, which a CFF font has.
-        add(MAXP, &[[0, 0, 0x50, 0].as_slice(), &count].concat());
+        tables.push((MAXP, [[0, 0, 0x50, 0].as_slice(), &count].concat()));
     }
-    data.shrink_to_fit();
-    Ok(Some(Completed {
-        data,
-        directory,
-        matrices,
-    }))
+    Ok(Some(Lacking { tables, matrices }))
 }
 
 /// The units per em of a font whose FontMatrices are `matrices`, one per
@@ -143,19 +165,19 @@ fn font_units(mut matrices: Vec<Affine>) -> (u16, Vec<Affine>) {
 
 /// An `hmtx` of a long metric per charstring of the CFF table `data`: its
 /// width under its font's matrix of `matrices`, rounded, and a side bearing
-/// of 0, which nothing reads beside CFF outlines. O(g + min(o, [`MAX_WORK`]))
-/// for g glyphs and the o operators and operands up to their widths.
-fn advances(data: &[u8], cff: &Cff, matrices: &[Affine]) -> Vec<u8> {
+/// of 0, which nothing reads beside CFF outlines. O(g + min(o, limit)) for g
+/// glyphs, the o operators and operands up to their widths, and `work`'s limit.
+fn advances(data: &[u8], cff: &Cff, matrices: &[Affine], work: &mut Work) -> Vec<u8> {
     let source = Source {
         data,
         cff,
         store: None,
         scalars: &[],
     };
-    let (mut scratch, mut work) = (Scratch::default(), Work::new(MAX_WORK));
+    let mut scratch = Scratch::default();
     let mut out = Vec::with_capacity(4 * cff.charstrings.count as usize);
     for glyph in 0..cff.charstrings.count as u16 {
-        let width = f64::from(width(&source, glyph, &mut scratch, &mut work));
+        let width = f64::from(width(&source, glyph, &mut scratch, work));
         let matrix = matrices.get(cff.font(data, glyph).unwrap_or(0));
         let advance = width * matrix.map_or(1.0, |matrix| matrix[0]);
         out.extend((advance.round() as u16).to_be_bytes());
