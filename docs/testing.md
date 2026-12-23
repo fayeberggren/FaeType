@@ -230,7 +230,9 @@ A case is a line `font;options;text;expected`: a font's path, options of
 HarfBuzz's program `hb-shape`, code points, and what that program prints. It
 passes when FæType's result, printed in the same way, is the same text. In place
 of the output, `[]` stands for a run without glyphs, and `*` asks only that
-shaping ends.
+shaping ends. A case that names no script has that of its first character whose
+script is not Common, Inherited, or Unknown, and one that names no direction the
+script's own, else left to right.
 
 The cases are HarfBuzz's own test data and those of `tests/data/shaping/`, whose
 fonts have a few glyphs each:

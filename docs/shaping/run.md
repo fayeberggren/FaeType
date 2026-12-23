@@ -26,7 +26,6 @@ units per em, and all lengths are integers in font units.
   that of a right-to-left one, never both.
 - **Flags.** After everything else, all adjacent glyphs of one cluster take the
   flag that any one of them has. `H`
-- A missing `hmtx` gives every glyph the advance em / 2. `H`
 - **Empty.** An empty run, and a run whose every glyph is removed, give no
   glyphs.
 
@@ -67,10 +66,6 @@ they are shaped as asked (`H`). Every other script is left to right.
 | Requested | Shaped |
 |---|---|
 | Mirroring, `ltra` `ltrm` `rtla` `rtlm`, the slices of a [ligature](#ligatures) | Lookups, which digits of a [fraction](#fractions) are the numerator, the shift of [marks](#who-positions-and-the-advances-of-marks), kerning |
-
-**Unset values.** A caller that names no script gets that of the first character
-whose script is not Common, Inherited or Unknown, and one that names no
-direction gets the script's native one, else left to right. `H`
 
 ## The start of the text
 
