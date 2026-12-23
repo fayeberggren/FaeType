@@ -38,11 +38,11 @@ impl Maker {
         };
         make.joins = make.one_in(3);
         make.hidden = make.one_of(&[2, 4, 8]);
-        // With many, the entries take more than one word.
-        make.lookups = if make.one_in(8) {
-            40
-        } else {
-            3 + make.below(6)
+        // With many, the entries take more than one word, or more than two.
+        make.lookups = match make.below(24) {
+            0 => 100,
+            1..4 => 40,
+            _ => 3 + make.below(6),
         };
         make
     }
@@ -236,13 +236,17 @@ impl Maker {
         join(parts)
     }
 
-    /// A value with these fields. A device table asks for a size.
+    /// A value with these fields. A device table asks for a size, and a variation
+    /// index for one of the four deltas of [`Maker::definitions`].
     fn value(&mut self, fields: u16) -> Vec<Part> {
         let field = |bit: u16| match fields >> bit & 1 {
             0 => None,
-            _ if bit == 6 && self.one_in(2) => Some(Part::from(table![9, 12, 1, 0x5555])),
+            _ if bit == 6 && self.one_in(3) => Some(Part::from(table![9, 12, 1, 0x5555])),
+            _ if bit == 6 && self.one_in(2) => {
+                Some(Part::from(table![0, self.below(4) as u16, 0x8000]))
+            }
             _ if bit == 6 => Some(Part::from(0)),
-            _ => Some(Part::from(self.one_of(&[0, 0, 10, 65_526, 300, 32_000]))),
+            _ => Some(Part::from(self.one_of(&[0, 0, 10, 65_526, 300, 32_600]))),
         };
         (0..8).filter_map(field).collect()
     }
@@ -410,14 +414,19 @@ impl Maker {
         };
         let sets = [self.any_coverage(), self.any_coverage()].map(Part::Far);
         let [first, second] = sets;
+        // At the end of the axis they add 10, 0, -10 and 300.
+        let regions = table![1, 1, 0, 0x4000, 0x4000];
+        let deltas = table![4, 1, 1, 0, 10, 0, 65_526, 300];
+        let store = table![1, Part::Far(regions), 1, Part::Far(deltas)];
         table![
             1,
-            2,
+            3,
             classes,
             0,
             0,
             self.classes(),
-            table![1, 2, first, second]
+            table![1, 2, first, second],
+            Part::Far(store)
         ]
     }
 
@@ -431,7 +440,12 @@ impl Maker {
         if !self.one_in(4) {
             all.push((b"GDEF", self.definitions()));
         }
-        font(all)
+        // An axis from 100 over 400 to 900.
+        let axis = table![b"wght", 100, 0, 400, 0, 900, 0, 0, 256];
+        let head = table![1, 0, 16, 2, 1, 20, 0, 8];
+        all.push((b"fvar", [head, axis].concat()));
+        let weight = self.one_of(&[400.0, 400.0, 650.0, 900.0]);
+        FaceInstance::new(font(all).face().clone(), &[(Tag::new(b"wght"), weight)])
     }
 
     fn text(&mut self) -> String {
@@ -494,6 +508,21 @@ fn with_syllables(make: &mut Maker, recipe: &mut Recipe) {
     }
 }
 
+/// Has some entries of `GSUB` see joiners, or draw an alternate.
+fn with_joiners(make: &mut Maker, recipe: &mut Recipe) {
+    for entry in &mut recipe.entries[..usize::from(recipe.placing)] {
+        if make.one_in(2) {
+            entry.input = make.one_of(&[0, hidden::ZWJ, hidden::ZWNJ]);
+            entry.around = entry.input | make.one_of(&[0, hidden::ZWJ, u8::MAX]);
+        }
+    }
+    for choice in &mut recipe.choices {
+        if make.one_in(16) {
+            choice.alternate = None;
+        }
+    }
+}
+
 /// What most runs of these texts don't come near.
 const ENOUGH: usize = 30_000;
 
@@ -544,6 +573,30 @@ fn run(text: &str, size: u16, direction: Direction) -> Run<'_> {
     }
 }
 
+/// In one of so many fonts a box has nearly all the numbers for sets that there
+/// are.
+const NUMBERED: usize = 100;
+
+/// An empty box for `recipe` whose hashes `seed` decides.
+fn with_seed(recipe: &Recipe, seed: Seed) -> Box<Held> {
+    let mut held = Held::new(recipe, usize::MAX);
+    let words = 2 * held.turns.len();
+    (held.pairs, held.sets) = (Ledger::new(seed), Sets::new(seed, words));
+    held.number(&vec![0; words]);
+    held.into()
+}
+
+/// A box with a few numbers left for sets, or none.
+fn nearly_numbered(make: &mut Maker, recipe: &Recipe) -> Box<Held> {
+    let mut held = with_seed(recipe, Seed::new());
+    let mut set = vec![0; 2 * held.turns.len()];
+    for number in 1..65_536 - make.below(12) as u32 {
+        (set[0], set[1]) = (number, u32::MAX);
+        held.number(&set);
+    }
+    held
+}
+
 /// Shapes texts in font `number` with a box in each state that one can be in,
 /// and compares with what comes out without any, and with what that spends. How
 /// many came out.
@@ -574,6 +627,9 @@ fn compare(number: u64) -> usize {
     if make.one_in(2) {
         with_syllables(&mut make, &mut recipe);
     }
+    if make.one_in(2) {
+        with_joiners(&mut make, &mut recipe);
+    }
     // A job borrows its recipe for longer than a test can.
     let recipe: &'static Recipe = Box::leak(Box::new(recipe));
     let texts: Vec<_> = (0..TEXTS)
@@ -587,6 +643,10 @@ fn compare(number: u64) -> usize {
     let mut used = fresh(usize::MAX);
     let mut forgetful = fresh(usize::MAX);
     let mut crowded = fresh(make.below(3000));
+    let mut numbered = make
+        .one_in(NUMBERED)
+        .then(|| nearly_numbered(&mut make, recipe));
+    let mut colliding = Some(with_seed(recipe, Seed::fixed([1, 0])));
     let forward = 0..texts.len();
     for (round, at) in forward.clone().chain(forward.rev()).enumerate() {
         for (state, held) in [
@@ -595,7 +655,12 @@ fn compare(number: u64) -> usize {
             ("used", &mut used),
             ("crowded", &mut crowded),
             ("forgetful", &mut forgetful),
+            ("colliding", &mut colliding),
+            ("numbered", &mut numbered),
         ] {
+            if held.is_none() {
+                continue;
+            }
             let found = shaped(&font, recipe, &texts[at], &features, held, ENOUGH);
             if let Some((glyphs, left)) = &expected[at] {
                 let case = format!(
@@ -632,7 +697,9 @@ const TEXTS: usize = 8;
 fn what_a_box_holds_changes_nothing() {
     let fonts =
         std::env::var("FAETYPE_TEST_FONTS").map_or(100, |fonts| fonts.parse().expect("a number"));
-    let came_out: usize = (0..fonts).map(compare).sum();
+    let first =
+        std::env::var("FAETYPE_TEST_FIRST").map_or(0, |first| first.parse().expect("a number"));
+    let came_out: usize = (first..first + fonts).map(compare).sum();
     assert!(
         came_out > fonts as usize * TEXTS * 9 / 10,
         "too many runs spend their work: {came_out}"
