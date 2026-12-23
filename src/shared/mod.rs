@@ -39,7 +39,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, Metadata};
+use std::fs::{self, File, Metadata};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -151,6 +151,24 @@ const OPEN_FLAGS: Option<i32> = Some(0o4000 | 0o100_000);
 )))]
 const OPEN_FLAGS: Option<i32> = None;
 
+/// Whether `meta` is of a file a reader maps: a regular one of [`HEADER`]
+/// to [`MAX_STRIKE`] bytes.
+fn mappable(meta: &Metadata) -> bool {
+    meta.is_file() && (HEADER as u64..=MAX_STRIKE as u64).contains(&meta.len())
+}
+
+/// Opens the file at `path` read-only, without following a link or waiting
+/// on a FIFO, with what it is. O(1) plus the kernel's work.
+fn open(path: &Path) -> io::Result<(File, Metadata)> {
+    let flags = OPEN_FLAGS.ok_or(io::ErrorKind::Unsupported)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)?;
+    let meta = file.metadata()?;
+    Ok((file, meta))
+}
+
 /// A strike file mapped, and its entry table, read once into this
 /// process's memory.
 struct Mapped {
@@ -161,24 +179,17 @@ struct Mapped {
 }
 
 impl Mapped {
-    /// The strike file of `key` at `path`, opened without following a link
-    /// or waiting on a FIFO, with the stamp of what was opened: `None` with
-    /// it when that is not a regular file of [`HEADER`] to [`MAX_STRIKE`]
-    /// bytes that [`strike::validate`] accepts, and an error when it could
-    /// not be opened or mapped. O(g) for g entries, plus the kernel's work.
+    /// The strike file of `key` at `path`, with the stamp of what was
+    /// opened: `None` with it when that is not a [`mappable`] file that
+    /// [`strike::validate`] accepts, and an error when it could not be
+    /// opened or mapped. O(g) for g entries, plus the kernel's work.
     fn open(path: &Path, key: &StrikeKey) -> io::Result<(Option<Mapped>, Stamp)> {
-        let flags = OPEN_FLAGS.ok_or(io::ErrorKind::Unsupported)?;
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(flags)
-            .open(path)?;
-        let meta = file.metadata()?;
+        let (file, meta) = open(path)?;
         let stamp = Stamp::of(&meta);
-        let length = meta.len() as usize;
-        if !meta.is_file() || !(HEADER..=MAX_STRIKE).contains(&length) {
+        if !mappable(&meta) {
             return Ok((None, stamp));
         }
-        let mapping = Mapping::shared(&file, length)?;
+        let mapping = Mapping::shared(&file, meta.len() as usize)?;
         let mapped = strike::validate(mapping.as_ref(), key).map(|table| Mapped {
             mapping,
             table,
@@ -348,19 +359,8 @@ impl Strike {
             return;
         };
         let stamp = Stamp::of(&meta);
-        if self.seen == Some(stamp) {
-            return;
-        }
-        if self
-            .mapped
-            .as_ref()
-            .is_some_and(|mapped| mapped.stamp.same_file(&stamp))
-        {
-            self.seen = Some(stamp);
-            return;
-        }
-        let length = meta.len() as usize;
-        if !meta.is_file() || !(HEADER..=MAX_STRIKE).contains(&length) {
+        let same = |mapped: &Arc<Mapped>| mapped.stamp.same_file(&stamp);
+        if self.seen == Some(stamp) || self.mapped.as_ref().is_some_and(same) || !mappable(&meta) {
             self.seen = Some(stamp);
             return;
         }
@@ -546,29 +546,20 @@ fn write(dir: &Path, path: &Path, name: &str, data: &[u8]) -> io::Result<(Mappin
 }
 
 /// Sets the modification time of the file at `path` to now, from the
-/// system's clock, when it is a regular file of [`HEADER`] to
-/// [`MAX_STRIKE`] bytes, as a reader maps: `lstat`ed, then opened
-/// read-only, without following a link or waiting on a FIFO, as a strike
-/// is for mapping, checked again through its descriptor, and changed
-/// through it (`futimens`), which the file's owner may do whatever the
-/// descriptor's access mode; its contents are left alone. Whichever such
-/// file lies at `path` is refreshed: the one a reader maps, or one a
+/// system's clock, when it is [`mappable`]: `lstat`ed, then opened as a
+/// strike is for mapping, checked again through its descriptor, and
+/// changed through it (`futimens`), which the file's owner may do whatever
+/// the descriptor's access mode; its contents are left alone. Whichever
+/// such file lies at `path` is refreshed: the one a reader maps, or one a
 /// publisher renamed over it since, which holds the strike's entries too;
 /// a malformed one, which no publisher writes, is refreshed as well and
 /// stays until a publisher replaces it. O(1) plus the kernel's work.
 fn touch(path: &Path) -> io::Result<()> {
-    let flags = OPEN_FLAGS.ok_or(io::ErrorKind::Unsupported)?;
-    let mappable = |meta: &Metadata| {
-        meta.is_file() && (HEADER as u64..=MAX_STRIKE as u64).contains(&meta.len())
-    };
     if !mappable(&fs::symlink_metadata(path)?) {
         return Ok(());
     }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(path)?;
-    if !mappable(&file.metadata()?) {
+    let (file, meta) = open(path)?;
+    if !mappable(&meta) {
         return Ok(());
     }
     file.set_modified(SystemTime::now())
