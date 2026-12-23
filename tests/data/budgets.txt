@@ -46,7 +46,7 @@ gpu-cpu-side x86-64-v3 2942
 paint-emoji x86-64-v3 4026713
 math-lookup x86-64-v3 186
 math-stretch x86-64-v3 1255
-discovery-cold x86-64-v3 108126
+discovery-cold x86-64-v3 91732
 discovery-warm x86-64-v3 1852659
 label-generic x86-64-v3 39460
 
@@ -70,7 +70,7 @@ gpu-cpu-side x86-64-v2 3267
 paint-emoji x86-64-v2 4264173
 math-lookup x86-64-v2 196
 math-stretch x86-64-v2 1393
-discovery-cold x86-64-v2 110435
+discovery-cold x86-64-v2 93929
 discovery-warm x86-64-v2 1942933
 label-generic x86-64-v2 39774
 
