@@ -29,7 +29,8 @@ pub use inflate::Inflate;
 pub struct Progress {
     /// Input bytes used; the caller passes the rest again.
     pub consumed: usize,
-    /// Output bytes written, from the start of the output given.
+    /// Output bytes produced, from the start of the output given; up to 14
+    /// after them may be written too.
     pub produced: usize,
     /// The stream ended; later calls produce nothing.
     pub done: bool,

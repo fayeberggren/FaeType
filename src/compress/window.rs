@@ -76,6 +76,12 @@ pub(super) fn copy_match(
     distance: usize,
     length: usize,
 ) -> usize {
+    // Most matches are short: copying a fixed 16 bytes takes no call, and
+    // the output that follows overwrites those past the match.
+    if length <= 16 && (16..=at).contains(&distance) && out.len() - at >= 16 {
+        out.copy_within(at - distance..at - distance + 16, at);
+        return length;
+    }
     let length = length.min(out.len() - at);
     let mut done = 0;
     if distance > at {
