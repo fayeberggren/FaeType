@@ -3,21 +3,21 @@
 //!
 //! The file is little-endian: the magic `FTfi`, the format, the payload's
 //! length and [`checksum`], then the payload: the walked directories with
-//! their entries' names in one run of bytes; the face records'
-//! [`Records`], their strings in one run of text and, in one run of data,
-//! the files' paths and then each face's lists and coverage in turn; the
-//! walked files, each with its path's length, its size, its times, its
-//! face count, and whether its read was refused; and each file's face
-//! records in turn, a fixed number of bytes each ([`FACE`]). The data's
-//! parts are told by their lengths alone, so that no two faces can share
-//! one. Any process of the user can write it, so it is untrusted input:
-//! every count is checked against the bytes left and against the limit the
-//! scan keeps to (faces per file, names, instances, scripts, pages, and
-//! the index's totals) before anything is allocated, every place in the
-//! records is checked to lie within them, every value is validated as the
-//! scan that wrote it would have made it, and a file that fails any check
-//! is discarded and the index rebuilt. So the decoded index takes memory
-//! linear in the file's size.
+//! how many files each has and their entries' names in one run of bytes;
+//! the face records' [`Records`], their strings in one run of text and, in
+//! one run of data, the files' paths and then each face's lists and
+//! coverage in turn; the walked files, each with its path's length, its
+//! size, its times, its face count, and whether its read was refused; and
+//! each file's face records in turn, a fixed number of bytes each
+//! ([`FACE`]). The data's parts are told by their lengths alone, so that no
+//! two faces can share one. Any process of the user can write it, so it is
+//! untrusted input: every count is checked against the bytes left and
+//! against the limit the scan keeps to (faces per file, names, instances,
+//! scripts, pages, and the index's totals) before anything is allocated,
+//! every place in the records is checked to lie within them, every value is
+//! validated as the scan that wrote it would have made it, and a file that
+//! fails any check is discarded and the index rebuilt. So the decoded index
+//! takes memory linear in the file's size.
 //!
 //! The file is read whole into memory, not mapped: the records read their
 //! parts from its text and data in place, and a mapping of a file other
@@ -53,7 +53,7 @@ const MAX_NAME: usize = 255;
 
 /// The cache format, in the file name and the header; a change to what
 /// the file holds increments it.
-pub const FORMAT: u32 = 9;
+pub const FORMAT: u32 = 10;
 
 const MAGIC: &[u8; 4] = b"FTfi";
 
@@ -235,6 +235,7 @@ pub(crate) fn encode(index: &Index) -> Vec<u8> {
         payload.bytes(dir.path.as_os_str().as_bytes());
         payload.i64(dir.mtime);
         payload.i64(dir.ctime);
+        payload.u32(dir.files);
         payload.u32(dir.entries.ends.len() as u32);
         payload.bytes(&dir.entries.names);
         for (name, kind) in dir.entries.iter() {
@@ -413,15 +414,17 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
         at: 0,
     };
     let mut index = Index::default();
-    // A directory takes at least its path's length, two times, a count, and
+    // A directory takes at least its path's length, two times, two counts, and
     // its names' length.
-    let count = reader.count(4 + 8 + 8 + 4 + 4, usize::MAX)?;
+    let count = reader.count(4 + 8 + 8 + 4 + 4 + 4, usize::MAX)?;
     index.directories.reserve(count.min(RESERVE));
     let mut entries_left = MAX_ENTRIES;
+    let mut first_file = 0_u32;
     for _ in 0..count {
         let path = reader.path()?;
         let mtime = reader.i64()?;
         let ctime = reader.i64()?;
+        let files = reader.u32()?;
         // An entry takes at least a name byte, its kind, and its length.
         let entries = reader.count(1 + 1 + 2, entries_left)?;
         entries_left -= entries;
@@ -461,7 +464,10 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
             mtime,
             ctime,
             entries: Entries { names, ends },
+            first_file,
+            files,
         });
+        first_file = first_file.checked_add(files).ok_or(Corrupt("count"))?;
     }
     let text = String::from_utf8(reader.bytes()?.to_vec()).map_err(|_| Corrupt("text"))?;
     let data = reader.bytes()?.to_vec();
@@ -470,6 +476,9 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
     // its read was refused; the paths lie one after another from the start
     // of the data.
     let count = reader.count(FILE, usize::MAX)?;
+    if count != first_file as usize {
+        return Err(Corrupt("count"));
+    }
     index.files.reserve(count.min(RESERVE));
     let mut faces = 0;
     let mut paths_end = 0;

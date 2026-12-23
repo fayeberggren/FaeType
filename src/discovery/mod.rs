@@ -7,11 +7,11 @@
 //! only new or changed files, writes the cache when the index changed, and
 //! files the faces `<selectfont>` keeps by family. It blocks: the caller
 //! runs it on the thread it chooses, and [`FontCollection::rescan`] repeats
-//! it against the collection's index, as a font directory change calls
-//! for, which a [`Watcher`] reports. Faces load on first use: those in
-//! the font directories under `/usr/share` mapped read-only (`map`),
-//! every other one read whole into memory, so a file truncated in place
-//! cannot fault the process.
+//! it against the collection's index. A [`Watcher`] reports when a font
+//! directory or the configuration changes, and rescans only where it did.
+//! Faces load on first use: those in the font directories under `/usr/share`
+//! mapped read-only (`map`), every other one read whole into memory, so a
+//! file truncated in place cannot fault the process.
 //!
 //! The directories, in order: `$XDG_DATA_HOME/fonts`, `~/.fonts`, each
 //! `$XDG_DATA_DIRS` entry's `fonts`, then every Fontconfig `<dir>`; a
@@ -29,12 +29,12 @@ mod scan;
 mod tests;
 pub(crate) mod watch;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
-use std::time::Instant;
 
 pub use cache::Corrupt;
 use chains::Kept;
@@ -49,6 +49,7 @@ pub use watch::Watcher;
 
 use crate::face::Face;
 use scan::Index;
+use watch::Watches;
 
 /// A face of a [`FontCollection`]: an index into [`FontCollection::faces`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -197,10 +198,8 @@ pub struct ScanReport {
 /// The faces discovery found, their family index, and the faces loaded so
 /// far; `Send + Sync`, so a scan on any thread can hand it to others.
 pub struct FontCollection {
-    /// When its scan began.
-    began: Instant,
     options: Options,
-    config: Config,
+    config: Arc<Config>,
     roots: Vec<PathBuf>,
     index: Index,
     /// The index's faces `<selectfont>` keeps, when it rejects any; else
@@ -216,6 +215,67 @@ pub struct FontCollection {
     /// The bytes of the files whose faces are loaded, by path.
     files: Mutex<HashMap<PathBuf, Weak<FileBytes>>>,
     report: ScanReport,
+}
+
+/// What a look at the configuration and the font directories finds.
+struct Found {
+    config: Arc<Config>,
+    roots: Vec<PathBuf>,
+    /// `None` where the previous index stands.
+    index: Option<Index>,
+    walk: WalkStats,
+}
+
+impl Found {
+    /// Looks against the previous index `old`; at the configuration too, unless
+    /// `watches` tell that it is still `config`. O(as for [`scan::walk`]), plus
+    /// O(as for [`Config::load`]).
+    fn look(
+        options: &Options,
+        old: &Index,
+        config: Option<&Arc<Config>>,
+        mut watches: Option<&mut Watches>,
+    ) -> Found {
+        if let Some(watches) = &mut watches {
+            watches.begin();
+        }
+        let told = watches.as_ref().is_some_and(|watches| !watches.everything);
+        let environment = &options.environment;
+        let config = match (config.filter(|_| told), &options.config) {
+            (Some(config), _) => Arc::clone(config),
+            (None, Some(root)) => Arc::new(Config::load_with(root, environment, &mut |path| {
+                if let Some(watches) = &mut watches {
+                    watches.configuration(path);
+                }
+            })),
+            (None, None) => Arc::default(),
+        };
+        let mut roots: Vec<PathBuf> = environment
+            .font_directories()
+            .iter()
+            .chain(&config.directories)
+            .map(|dir| config::absolute(dir))
+            .collect();
+        // `absolute` gives a path one form, so equal paths' bytes are
+        // equal, which hash faster than components.
+        let mut seen = std::collections::HashSet::with_capacity(roots.len());
+        roots.retain(|root| seen.insert(root.as_os_str().to_owned()));
+        let accept = |path: &Path| config.select.accepts_path(path);
+        let accept = config
+            .select
+            .filters_paths()
+            .then_some(&accept as &dyn Fn(&Path) -> bool);
+        let (index, walk) = scan::walk(&roots, old, accept, watches.as_deref_mut());
+        if let Some(watches) = watches {
+            watches.end(walk.unreadable == 0 && config.diagnostics.unreadable == 0);
+        }
+        Found {
+            config,
+            roots,
+            index,
+            walk,
+        }
+    }
 }
 
 /// A file's bytes, shared by the faces loaded from it.
@@ -237,6 +297,11 @@ impl FontCollection {
     /// directories and f files, plus reading new or changed files and the
     /// cache.
     pub fn scan(options: Options) -> FontCollection {
+        FontCollection::scan_with(options, None)
+    }
+
+    /// [`FontCollection::scan`], watching what it finds with `watches`.
+    fn scan_with(options: Options, watches: Option<&mut Watches>) -> FontCollection {
         let (old, state) = match &options.cache {
             None => (Index::default(), CacheState::Disabled),
             Some(dir) => match cache::load(dir) {
@@ -245,54 +310,57 @@ impl FontCollection {
                 Err(corrupt) => (Index::default(), CacheState::Discarded(corrupt)),
             },
         };
-        FontCollection::build(options, old, state, None)
+        let found = Found::look(&options, &old, None, watches);
+        FontCollection::build(options, found, Cow::Owned(old), state, None)
     }
 
     /// Scans again against this collection's index, reading only files
     /// added or changed since and keeping the faces already loaded from
-    /// unchanged files. O(as for [`FontCollection::scan`]).
-    pub fn rescan(&self) -> FontCollection {
-        FontCollection::build(
-            self.options.clone(),
-            self.index.clone(),
-            CacheState::Previous,
-            Some(self),
-        )
+    /// unchanged files; `None` when nothing changed. O(as for
+    /// [`FontCollection::scan`]). A [`Watcher`] looks only where something
+    /// changed.
+    pub fn rescan(&self) -> Option<FontCollection> {
+        self.rescan_with(None)
     }
 
-    /// The collection of a walk against `old`, reusing the faces
-    /// `previous` loaded from unchanged files. O(d + f) stats, plus the
-    /// configuration, the reads, the cache file, and the family index,
-    /// O(n log n + l) for n family names of l bytes.
+    /// [`FontCollection::rescan`] with `watches`, which saw this collection
+    /// scanned.
+    fn rescan_with(&self, watches: Option<&mut Watches>) -> Option<FontCollection> {
+        let found = Found::look(&self.options, &self.index, Some(&self.config), watches);
+        let same = Arc::ptr_eq(&found.config, &self.config) || found.config == self.config;
+        if same && found.index.is_none() {
+            return None;
+        }
+        let (options, old) = (self.options.clone(), Cow::Borrowed(&self.index));
+        let state = CacheState::Previous;
+        Some(FontCollection::build(
+            options,
+            found,
+            old,
+            state,
+            Some(self),
+        ))
+    }
+
+    /// The collection of what a look against `old` found, reusing the faces
+    /// `previous` loaded from unchanged files. O(n log n + l) for n files,
+    /// faces, and family names of l bytes, plus writing the cache file.
     fn build(
         options: Options,
-        old: Index,
+        found: Found,
+        old: Cow<Index>,
         state: CacheState,
         previous: Option<&FontCollection>,
     ) -> FontCollection {
-        let began = Instant::now();
-        let environment = &options.environment;
-        let config = match &options.config {
-            Some(root) => Config::load(root, environment),
-            None => Config::default(),
-        };
-        let mut roots: Vec<PathBuf> = environment
-            .font_directories()
-            .iter()
-            .chain(&config.directories)
-            .map(|dir| config::absolute(dir))
-            .collect();
-        // `absolute` gives a path one form, so equal paths' bytes are
-        // equal, which hash faster than components.
-        let mut seen = std::collections::HashSet::with_capacity(roots.len());
-        roots.retain(|root| seen.insert(root.as_os_str().to_owned()));
-        let accept = |path: &Path| config.select.accepts_path(path);
-        let accept = config
-            .select
-            .filters_paths()
-            .then_some(&accept as &dyn Fn(&Path) -> bool);
-        let (old_files, old_directories) = (old.files.len(), old.directories.len());
-        let (index, walk) = scan::walk(&roots, old, accept);
+        let Found {
+            config,
+            roots,
+            index,
+            walk,
+        } = found;
+        let changed =
+            index.is_some() || !matches!(state, CacheState::Loaded | CacheState::Previous);
+        let index = index.unwrap_or_else(|| old.into_owned());
         let mut report = ScanReport {
             walk,
             cache: state,
@@ -300,13 +368,6 @@ impl FontCollection {
             cache_error: None,
             rejected_faces: 0,
         };
-        // A changed file is read, and a directory with an entry added,
-        // removed, or renamed is listed.
-        let changed = walk.read > 0
-            || walk.listed > 0
-            || index.files.len() != old_files
-            || index.directories.len() != old_directories
-            || !matches!(state, CacheState::Loaded | CacheState::Previous);
         if let (Some(dir), true) = (&options.cache, changed) {
             match cache::store(dir, &index) {
                 Ok(()) => report.cache_written = true,
@@ -349,7 +410,6 @@ impl FontCollection {
             })
             .collect();
         FontCollection {
-            began,
             options,
             config,
             roots,
@@ -362,15 +422,6 @@ impl FontCollection {
             files: Mutex::new(HashMap::new()),
             report,
         }
-    }
-
-    /// Whether the font directories are as the collection's scan left them,
-    /// as far as a walk that reads no file can tell: one modified within
-    /// [`scan::RACY`] of the scan may have changed since. O(as for
-    /// [`scan::is_current`]).
-    fn is_current(&self) -> bool {
-        let accept = |path: &Path| self.config.select.accepts_path(path);
-        scan::is_current(&self.roots, &self.index, Some(&accept))
     }
 
     /// The face `id`, parsed on first use from its file's bytes, which the

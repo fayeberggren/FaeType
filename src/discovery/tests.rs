@@ -68,6 +68,17 @@ fn age(path: &Path) {
     fs::File::open(path).unwrap().set_modified(past).unwrap();
 }
 
+/// The index a walk of `roots` that looks at everything makes, `old` where
+/// nothing changed, and what the walk did.
+fn indexed(
+    roots: &[PathBuf],
+    old: &scan::Index,
+    accept: Option<&dyn Fn(&Path) -> bool>,
+) -> (scan::Index, WalkStats) {
+    let (index, stats) = scan::walk(roots, old, accept, None);
+    (index.unwrap_or_else(|| old.clone()), stats)
+}
+
 /// An environment inside `root`: home `root/home`, no data directories
 /// but `root/share`, and no locale.
 fn environment(root: &Path) -> Environment {
@@ -876,8 +887,8 @@ fn walks_against_a_previous_index_as_from_nothing() {
     let roots = [root.path().join("one"), root.path().join("two")];
     let accept = |_: &Path| true;
     let walked = |old: scan::Index| {
-        let (index, stats) = scan::walk(&roots, old, Some(&accept));
-        let (fresh, _) = scan::walk(&roots, scan::Index::default(), Some(&accept));
+        let (index, stats) = indexed(&roots, &old, Some(&accept));
+        let (fresh, _) = indexed(&roots, &scan::Index::default(), Some(&accept));
         assert_eq!(index, fresh);
         // Every walk's index passes the cache decoder's checks.
         assert!(cache::decode(&cache::encode(&index)).is_ok());
@@ -970,7 +981,8 @@ fn walks_past_entries_it_could_not_index() {
     let fonts = root.path().join("fonts");
     let roots = [fonts.clone()];
     let accept = |path: &Path| !path.ends_with("b.ttf");
-    let walk = |old| scan::walk(&roots, old, Some(&accept));
+    let walk = |old: &scan::Index| indexed(&roots, old, Some(&accept));
+    let nothing = scan::Index::default();
     root.write("fonts/a.ttf", font(&spec("A", "a")));
     root.write("fonts/b.ttf", font(&spec("B", "b")));
     let target = root.write("target.ttf", font(&spec("C", "c")));
@@ -988,18 +1000,18 @@ fn walks_past_entries_it_could_not_index() {
     // Past the racy window of the file's status-change time, which no call
     // sets back, so that a walk trusts it.
     std::thread::sleep(Duration::from_nanos(scan::RACY as u64 + 100_000_000));
-    let (index, _) = walk(scan::Index::default());
+    let (index, _) = walk(&nothing);
     fs::remove_file(&target).unwrap();
-    let (index, _) = walk(index);
-    let walks: Vec<_> = (0..2).map(|_| walk(index.clone())).collect();
-    let (fresh, _) = walk(scan::Index::default());
+    let (index, _) = walk(&index);
+    let walks: Vec<_> = (0..2).map(|_| walk(&index)).collect();
+    let (fresh, _) = walk(&nothing);
     fs::write(&target, font(&spec("C", "c"))).unwrap();
     age(&target);
-    let (back, back_stats) = walk(index.clone());
+    let (back, back_stats) = walk(&index);
     fs::set_permissions(&file, mode(0o644)).unwrap();
     fs::set_permissions(&dir, mode(0o755)).unwrap();
-    let (opened, opened_stats) = walk(back.clone());
-    let (fresh_opened, _) = walk(scan::Index::default());
+    let (opened, opened_stats) = walk(&back);
+    let (fresh_opened, _) = walk(&nothing);
     for (again, stats) in &walks {
         assert_eq!(*again, index);
         assert_eq!(
@@ -1046,10 +1058,11 @@ fn walks_reordered_roots_from_their_stored_entries() {
     root.write("one/sub/b.ttf", font(&spec("B", "b")));
     root.write("two/c.ttf", font(&spec("C", "c")));
     age(root.path());
-    let (index, _) = scan::walk(&[one.clone(), two.clone()], scan::Index::default(), None);
+    let nothing = scan::Index::default();
+    let (index, _) = indexed(&[one.clone(), two.clone()], &nothing, None);
     let roots = [two, one];
-    let (again, stats) = scan::walk(&roots, index, None);
-    let (fresh, _) = scan::walk(&roots, scan::Index::default(), None);
+    let (again, stats) = indexed(&roots, &index, None);
+    let (fresh, _) = indexed(&roots, &nothing, None);
     assert_eq!(again, fresh);
     assert_eq!((stats.reused, stats.read, stats.listed), (3, 0, 0));
 }
@@ -1102,7 +1115,7 @@ fn passes_over_an_unreadable_file_until_it_changes() {
     }
     // Within the racy window of its status-change time, it is stored as
     // unverified, for the next walk to read again.
-    let (racy, _) = scan::walk(std::slice::from_ref(&dir), scan::Index::default(), None);
+    let (racy, _) = indexed(std::slice::from_ref(&dir), &scan::Index::default(), None);
     let locked = racy.files.iter().find(|entry| entry.path() == file);
     assert!(locked.is_some_and(|entry| entry.unreadable && entry.mtime == scan::UNVERIFIED));
     // Past the window, which no call sets back, a walk trusts the time.
@@ -1149,17 +1162,13 @@ fn rescans_read_only_added_and_changed_files() {
     assert_eq!(first.report().cache, CacheState::Missing);
     assert!(first.report().cache_written);
     let alpha = first.face(first.family("Alpha")[0]).unwrap();
-    let settled = first.rescan();
-    assert_eq!(settled.report().cache, CacheState::Previous);
-    assert_eq!(settled.report().walk.read, 0);
-    assert_eq!(settled.report().walk.listed, 0);
-    assert_eq!(settled.report().walk.reused, 2);
-    assert!(!settled.report().cache_written);
+    assert!(first.rescan().is_none());
     // Added, changed in place, and removed files.
     root.write("fonts/sub/c.ttf", font(&spec("Gamma", "xyz")));
     root.write("fonts/a.ttf", font(&spec("Alpha", "abcdef")));
     fs::remove_file(root.path().join("fonts/sub/b.ttf")).unwrap();
-    let after = settled.rescan();
+    let after = first.rescan().unwrap();
+    assert_eq!(after.report().cache, CacheState::Previous);
     let walk = after.report().walk;
     assert_eq!(
         (walk.read, walk.reused, walk.files, walk.listed),
@@ -1176,14 +1185,15 @@ fn rescans_read_only_added_and_changed_files() {
     assert!(!Arc::ptr_eq(&alpha, &reloaded));
     assert_eq!(reloaded.glyph('f'), Some(6));
     // Files written within the racy window are checked again.
-    let racy = after.rescan();
+    let racy = after.rescan().unwrap();
     assert_eq!((racy.report().walk.read, racy.report().walk.listed), (2, 1));
     // A loaded face of an unchanged file carries over.
     age(&root.path().join("fonts"));
-    let aged = racy.rescan();
+    let aged = racy.rescan().unwrap();
     let gamma_face = aged.face(aged.family("Gamma")[0]).unwrap();
-    let again = aged.rescan();
-    assert_eq!(again.report().walk.read, 0);
+    root.write("fonts/a.ttf", font(&spec("Alpha", "a")));
+    let again = aged.rescan().unwrap();
+    assert_eq!(again.report().walk.read, 1);
     assert!(Arc::ptr_eq(
         &gamma_face,
         &again.face(again.family("Gamma")[0]).unwrap()
@@ -1194,11 +1204,11 @@ fn rescans_read_only_added_and_changed_files() {
     let dir = root.path().join("fonts/new");
     fs::create_dir(&dir).unwrap();
     let tick = fs::metadata(&dir).unwrap().modified().unwrap();
-    let listed = again.rescan();
+    let listed = again.rescan().unwrap();
     root.write("fonts/new/d.ttf", font(&spec("Delta", "d")));
     fs::File::open(&dir).unwrap().set_modified(tick).unwrap();
     assert_eq!(fs::metadata(&dir).unwrap().modified().unwrap(), tick);
-    let found = listed.rescan();
+    let found = listed.rescan().unwrap();
     assert_eq!(found.family("Delta").len(), 1);
 }
 
@@ -1544,6 +1554,10 @@ fn rejects_cache_files_holding_what_a_scan_never_writes() {
     let long = "x".repeat(200);
     assert!(!rejected(&|i| path(i, &format!("/{long}.ttf"))));
     assert!(rejected(&|i| path(i, &format!("/{long}\0.ttf"))));
+    // Directories with more files than there are, or fewer.
+    assert!(rejected(&|i| i.directories[1].files += 1));
+    assert!(rejected(&|i| i.directories[1].files -= 1));
+    assert!(rejected(&|i| i.directories[1].files = u32::MAX));
     // Intervals outside their values' ranges, a range without its axis, and
     // a face with neither an italic nor an oblique interval.
     let point = record::Interval::point;
@@ -2691,39 +2705,49 @@ fn cjk_runs_take_their_own_region_first_in_each_alias_style() {
     );
 }
 
+/// A watcher of the `fonts` in `root`, which it writes, and of the
+/// configuration that names them, with `body`.
+fn watcher_of(root: &TempDir, body: &str, fonts: &[(&str, Vec<u8>)]) -> Watcher {
+    collection_of(root, body, fonts);
+    Watcher::new(options(root.path())).unwrap()
+}
+
 #[test]
 fn watcher_reports_changes_and_watches_new_directories() {
     let root = TempDir::new("watch");
-    let collection = collection_of(&root, "", &[("sub/a.ttf", font(&spec("Alpha", "a")))]);
-    let mut watcher = Watcher::new(&collection).unwrap();
-    assert_eq!(watcher.unwatched, 0);
+    let mut watcher = watcher_of(&root, "", &[("sub/a.ttf", font(&spec("Alpha", "a")))]);
+    assert_eq!(watcher.unwatched(), 0);
     assert!(!watcher.read().unwrap());
     // Editor-style dot files are not changes.
     root.write("fonts/.a.ttf.swp", "x");
     assert!(!watcher.read().unwrap());
     root.write("fonts/sub/b.ttf", font(&spec("Beta", "b")));
     assert!(watcher.read().unwrap());
-    assert!(!watcher.read().unwrap());
-    // A new directory, and one moved in with a subdirectory, are watched
-    // at once.
+    // The change stands until a rescan.
+    assert!(watcher.read().unwrap());
+    // A new directory, and one moved in with a subdirectory, are watched.
     fs::create_dir(root.path().join("fonts/new")).unwrap();
-    assert!(watcher.read().unwrap());
-    root.write("fonts/new/c.ttf", font(&spec("Gamma", "c")));
-    assert!(watcher.read().unwrap());
     root.write("outside/deep/d.ttf", font(&spec("Delta", "d")));
     fs::rename(root.path().join("outside"), root.path().join("fonts/moved")).unwrap();
     assert!(watcher.read().unwrap());
-    root.write("fonts/moved/deep/e.ttf", font(&spec("Epsilon", "e")));
-    assert!(watcher.read().unwrap());
+    assert!(watcher.rescan().is_some());
+    for (path, family) in [
+        ("fonts/new/c.ttf", "Gamma"),
+        ("fonts/moved/deep/e.ttf", "Epsilon"),
+    ] {
+        assert!(!watcher.read().unwrap());
+        root.write(path, font(&spec(family, "c")));
+        assert!(watcher.read().unwrap());
+        assert_eq!(watcher.rescan().unwrap().family(family).len(), 1);
+    }
     fs::remove_file(root.path().join("fonts/sub/a.ttf")).unwrap();
     assert!(watcher.read().unwrap());
-    let rescanned = collection.rescan();
+    let rescanned = watcher.rescan().unwrap();
     assert!(rescanned.family("Alpha").is_empty());
     for family in ["Beta", "Gamma", "Delta", "Epsilon"] {
         assert_eq!(rescanned.family(family).len(), 1, "{family}");
     }
-    watcher.update(&rescanned);
-    assert_eq!(watcher.unwatched, 0);
+    assert_eq!(watcher.unwatched(), 0);
 }
 
 #[test]
@@ -3210,7 +3234,7 @@ fn walks_through_links_once_and_ends_on_cycles() {
     let fonts = root.path().join("fonts");
     std::os::unix::fs::symlink(".", fonts.join("loop")).unwrap();
     std::os::unix::fs::symlink("..", fonts.join("sub/up")).unwrap();
-    let rescanned = collection.rescan();
+    let rescanned = collection.rescan().unwrap();
     assert_eq!(rescanned.faces().len(), 2);
     assert_eq!(rescanned.report().walk.directories, 2);
 }
@@ -3478,8 +3502,7 @@ fn reads_only_regular_configuration_files() {
 #[test]
 fn watcher_finds_missing_roots_renamed_directories_and_link_cycles() {
     let root = TempDir::new("watch-roots");
-    let collection = collection_of(&root, "", &[("a.ttf", font(&spec("Alpha", "a")))]);
-    let mut watcher = Watcher::new(&collection).unwrap();
+    let mut watcher = watcher_of(&root, "", &[("a.ttf", font(&spec("Alpha", "a")))]);
     assert!(!watcher.read().unwrap());
     // Activity in an ancestor of a missing root that leads nowhere near
     // it is not a change.
@@ -3487,39 +3510,30 @@ fn watcher_finds_missing_roots_renamed_directories_and_link_cycles() {
     assert!(!watcher.read().unwrap());
     // `$XDG_DATA_HOME/fonts` appears, as a font installer creates it.
     root.write("home/.local/share/fonts/b.ttf", font(&spec("Beta", "b")));
-    assert!(watcher.read().unwrap());
-    let rescanned = collection.rescan();
-    assert_eq!(rescanned.family("Beta").len(), 1);
-    watcher.update(&rescanned);
+    assert_eq!(settled(&mut watcher).family("Beta").len(), 1);
     root.write("home/.local/share/fonts/c.ttf", font(&spec("Gamma", "c")));
-    assert!(watcher.read().unwrap());
+    assert_eq!(settled(&mut watcher).family("Gamma").len(), 1);
     // A directory renamed away and made again is watched anew.
-    fs::create_dir(root.path().join("fonts/sub")).unwrap();
-    assert!(watcher.read().unwrap());
-    fs::rename(
-        root.path().join("fonts/sub"),
-        root.path().join("fonts/sub.old"),
-    )
-    .unwrap();
-    fs::create_dir(root.path().join("fonts/sub")).unwrap();
-    assert!(watcher.read().unwrap());
+    let sub = root.path().join("fonts/sub");
+    fs::create_dir(&sub).unwrap();
+    settled(&mut watcher);
+    fs::rename(&sub, root.path().join("fonts/sub.old")).unwrap();
+    fs::create_dir(&sub).unwrap();
+    settled(&mut watcher);
     root.write("fonts/sub/d.ttf", font(&spec("Delta", "d")));
-    assert!(watcher.read().unwrap());
-    // A tree with a link cycle moved in is watched without following it.
+    assert_eq!(settled(&mut watcher).family("Delta").len(), 1);
+    // A tree with a link cycle moved in is walked once.
     root.write("outside/cycle/e.ttf", font(&spec("Epsilon", "e")));
     std::os::unix::fs::symlink(".", root.path().join("outside/cycle/self")).unwrap();
     std::os::unix::fs::symlink("..", root.path().join("outside/cycle/up")).unwrap();
     fs::rename(root.path().join("outside"), root.path().join("fonts/moved")).unwrap();
-    assert!(watcher.read().unwrap());
+    settled(&mut watcher);
     root.write("fonts/moved/cycle/f.ttf", font(&spec("Zeta", "f")));
-    assert!(watcher.read().unwrap());
-    let rescanned = rescanned.rescan();
+    let collection = settled(&mut watcher);
     for family in ["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta"] {
-        assert_eq!(rescanned.family(family).len(), 1, "{family}");
+        assert_eq!(collection.family(family).len(), 1, "{family}");
     }
-    watcher.update(&rescanned);
-    assert_eq!(watcher.unwatched, 0);
-    assert!(!watcher.read().unwrap());
+    assert_eq!(watcher.unwatched(), 0);
 }
 
 /// `~/.fonts` and `~/.local/share/fonts` appear behind steps whose names
@@ -3529,15 +3543,13 @@ fn watcher_finds_missing_roots_behind_hidden_names() {
     for created in ["home/.fonts/b.ttf", "home/.local/share/fonts/b.ttf"] {
         let root = TempDir::new("watch-hidden");
         fs::create_dir(root.path().join("home")).unwrap();
-        let collection = collection_of(&root, "", &[("a.ttf", font(&spec("Alpha", "a")))]);
-        let mut watcher = Watcher::new(&collection).unwrap();
+        let mut watcher = watcher_of(&root, "", &[("a.ttf", font(&spec("Alpha", "a")))]);
         // Other hidden entries beside them lead to no font directory.
         root.write("home/.profile", "x");
         root.write("home/.config/x", "x");
         assert!(!watcher.read().unwrap());
         root.write(created, font(&spec("Beta", "b")));
-        assert!(watcher.read().unwrap(), "{created}");
-        assert_eq!(collection.rescan().family("Beta").len(), 1);
+        assert_eq!(settled(&mut watcher).family("Beta").len(), 1, "{created}");
     }
 }
 
@@ -3549,54 +3561,47 @@ fn watcher_reports_a_missing_root_s_ancestor_replaced() {
         let root = TempDir::new("watch-ancestor");
         let share = root.path().join("home/.local/share");
         fs::create_dir_all(&share).unwrap();
-        let collection = collection_of(&root, "", &[("a.ttf", font(&spec("Alpha", "a")))]);
-        let mut watcher = Watcher::new(&collection).unwrap();
+        let mut watcher = watcher_of(&root, "", &[("a.ttf", font(&spec("Alpha", "a")))]);
         match renamed {
             true => fs::rename(&share, root.path().join("home/.local/old")).unwrap(),
             false => fs::remove_dir(&share).unwrap(),
         }
         assert!(watcher.read().unwrap());
-        let collection = collection.rescan();
-        watcher.update(&collection);
+        // Which changes nothing by itself.
+        assert!(watcher.rescan().is_none());
         root.write("home/.local/share/fonts/b.ttf", font(&spec("Beta", "b")));
-        assert!(watcher.read().unwrap());
-        assert_eq!(collection.rescan().family("Beta").len(), 1);
+        assert_eq!(settled(&mut watcher).family("Beta").len(), 1);
     }
 }
 
-/// A font file and a directory of fonts, neither of which the scan may
-/// read, become readable.
+/// A font file and a directory of fonts, neither of which the scan may read,
+/// become readable. The directory it may not watch either; the reports end
+/// all the same, and a font beside it is found.
 #[test]
 fn watcher_reports_a_change_of_permissions() {
     use std::os::unix::fs::PermissionsExt;
     let root = TempDir::new("watch-permissions");
     let file = root.write("fonts/b.ttf", font(&spec("Beta", "b")));
-    root.write("fonts/sub/c.ttf", font(&spec("Gamma", "c")));
     let dir = root.path().join("fonts/sub");
-    root.write(
-        "etc/fonts.conf",
-        conf(&format!(
-            "<dir>{}</dir>",
-            root.path().join("fonts").display()
-        )),
-    );
-    age(&root.path().join("fonts"));
+    root.write("fonts/sub/c.ttf", font(&spec("Gamma", "c")));
     let mode = |path: &Path, mode| {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     };
+    collection_of(&root, "", &[]);
     mode(&file, 0);
     mode(&dir, 0);
-    let mut collection = FontCollection::scan(options(root.path()));
-    let mut watcher = Watcher::new(&collection).unwrap();
+    // Root reads them all the same.
+    let locked = fs::read_dir(&dir).is_err();
+    let mut watcher = Watcher::new(options(root.path())).unwrap();
+    assert_eq!(watcher.unwatched(), usize::from(locked));
+    root.write("fonts/a.ttf", font(&spec("Alpha", "a")));
+    assert_eq!(settled(&mut watcher).family("Alpha").len(), 1);
     for (path, open, family) in [(&file, 0o644, "Beta"), (&dir, 0o755, "Gamma")] {
         mode(path, open);
         assert!(watcher.read().unwrap(), "{family}");
-        collection = collection.rescan();
-        assert_eq!(collection.family(family).len(), 1);
-        watcher.update(&collection);
-        // Root reads them all the same.
-        watcher.read().unwrap();
+        assert_eq!(settled(&mut watcher).family(family).len(), 1);
     }
+    assert_eq!(watcher.unwatched(), 0);
 }
 
 /// Links whose targets appear, turn from a file to a directory and back, or
@@ -3620,8 +3625,8 @@ fn walks_links_to_what_they_point_to_now() {
     let roots = [fonts.clone()];
     let mut index = scan::Index::default();
     let mut walked = |families: &[&str]| {
-        let (again, stats) = scan::walk(&roots, std::mem::take(&mut index), None);
-        let (fresh, _) = scan::walk(&roots, scan::Index::default(), None);
+        let (again, stats) = indexed(&roots, &index, None);
+        let (fresh, _) = indexed(&roots, &scan::Index::default(), None);
         assert_eq!(again, fresh);
         assert!(cache::decode(&cache::encode(&again)).is_ok());
         let found: Vec<_> = again
@@ -3688,7 +3693,7 @@ fn finds_the_font_of_a_link_that_pointed_to_nothing() {
     assert_eq!(collection.faces().len(), 1);
     root.write("store/b.ttf", font(&spec("Beta", "b")));
     for found in [
-        collection.rescan(),
+        collection.rescan().unwrap(),
         FontCollection::scan(options(root.path())),
     ] {
         assert_eq!(found.family("Beta").len(), 1);
@@ -3736,9 +3741,13 @@ fn finds_updates_in_stores_with_constant_times() {
     };
     // What a rescan and a start from the cache find, which reads what
     // changed and then nothing.
-    let found = |collection: &FontCollection, families: &[&str], read: usize| {
+    let found = |collection: FontCollection, families: &[&str], read: usize| {
         let rescanned = collection.rescan();
-        assert_eq!(rescanned.report().walk.read, read);
+        let files_read = rescanned
+            .as_ref()
+            .map_or(0, |found| found.report().walk.read);
+        assert_eq!(files_read, read);
+        let rescanned = rescanned.unwrap_or(collection);
         let warm = FontCollection::scan(options(root.path()));
         assert_eq!(warm.report().cache, CacheState::Loaded);
         assert_eq!((warm.report().walk.read, warm.report().walk.listed), (0, 0));
@@ -3751,16 +3760,16 @@ fn finds_updates_in_stores_with_constant_times() {
     };
     link("1");
     let collection = FontCollection::scan(options(root.path()));
-    let collection = found(&collection, &["Alpha 1"], 0);
+    let collection = found(collection, &["Alpha 1"], 0);
     link("2");
-    let collection = found(&collection, &["Alpha 2", "Beta"], 2);
+    let collection = found(collection, &["Alpha 2", "Beta"], 2);
     // In place, the directory's entries staying as they were.
     tree(&[("new/a.ttf", "Gamma 3")]);
     let directory = root.path().join("2/fonts");
     fs::rename(root.path().join("new/a.ttf"), directory.join("a.ttf")).unwrap();
     stamp(directory);
     assert_eq!(size("1/fonts/a.ttf"), size("2/fonts/a.ttf"));
-    found(&collection, &["Gamma 3", "Beta"], 1);
+    found(collection, &["Gamma 3", "Beta"], 1);
 }
 
 /// In an image of a package store, as composefs mounts for OSTree, no time
@@ -3846,6 +3855,11 @@ fn retries_a_font_whose_read_fails_without_writing_the_cache() {
         assert_eq!((walk.read, walk.reused, walk.unreadable), (0, 2, 1));
         assert!(!warm.report().cache_written);
     }
+    // A watcher looks at it again with any change elsewhere.
+    let mut watcher = Watcher::new(options(root.path())).unwrap();
+    root.write("fonts/sub/d.ttf", font(&spec("Delta", "d")));
+    assert!(looks(|| settled(&mut watcher)).1.contains(&link));
+    fs::remove_dir_all(root.path().join("fonts/sub")).unwrap();
     // Once its file can be read, the font is there.
     let target = root.write("target.ttf", font(&spec("Beta", "b")));
     fs::remove_file(&link).unwrap();
@@ -3894,35 +3908,14 @@ fn writing_the_cache_removes_abandoned_temporaries() {
     assert_eq!(left, expected);
 }
 
-/// Whether an event loop finds the inotify descriptor of `inotify` readable.
-/// A read with room for less than an event takes none: it fails with
-/// `EINVAL` where one is queued, and with `EAGAIN` where none is.
-fn readable(inotify: &impl std::os::fd::AsFd) -> bool {
-    use std::io::{self, Read};
-    let descriptor = inotify.as_fd().try_clone_to_owned().unwrap();
-    let error = fs::File::from(descriptor).read(&mut [0]).unwrap_err();
-    match error.kind() {
-        io::ErrorKind::InvalidInput => true,
-        io::ErrorKind::WouldBlock => false,
-        _ => panic!("{error}"),
-    }
-}
-
-/// Whether `watcher` reports a change, as an event loop asks it: read only
-/// when its descriptor is readable.
-fn reported(watcher: &mut Watcher) -> bool {
-    readable(watcher) && watcher.read().unwrap()
-}
-
-/// `collection` once every report of `watcher` is answered with a rescan,
-/// which must be so within five.
-fn settled(mut collection: FontCollection, watcher: &mut Watcher) -> FontCollection {
+/// The collection of `watcher` once each of its reports is answered with a
+/// rescan, which must be so within five.
+fn settled(watcher: &mut Watcher) -> Arc<FontCollection> {
     for _ in 0..5 {
-        if !reported(watcher) {
-            return collection;
+        if !watcher.read().unwrap() {
+            return Arc::clone(watcher.collection());
         }
-        collection = collection.rescan();
-        watcher.update(&collection);
+        watcher.rescan();
     }
     panic!("the watcher reports without end");
 }
@@ -3935,51 +3928,167 @@ fn scanned_anew(root: &TempDir) -> FontCollection {
     })
 }
 
-/// `collection` with the index of a walk against `old` during which `change`
-/// is made: as the walk comes to `fonts/z/z.ttf`, with all else in `fonts`
-/// behind it.
-fn scanned_during(
-    collection: FontCollection,
-    old: scan::Index,
-    change: &dyn Fn(),
-) -> FontCollection {
-    let changed = std::cell::Cell::new(false);
-    let accept = |path: &Path| {
-        if path.ends_with("fonts/z/z.ttf") && !changed.replace(true) {
-            change();
-        }
-        true
-    };
-    let (index, _) = scan::walk(collection.roots(), old, Some(&accept));
-    assert!(changed.get());
-    FontCollection {
-        index,
-        ..collection
-    }
+/// What `run` gives, `looked` called after each look its scans take at a
+/// path.
+fn looking<T>(looked: impl FnMut(&Path) + 'static, run: impl FnOnce() -> T) -> T {
+    watch::tests::LOOKED.set(Some(Box::new(looked)));
+    let result = run();
+    watch::tests::LOOKED.set(None);
+    result
 }
 
-/// Every kind of change, made in every gap between a scan and the watches of
-/// its directories, is reported, or seen by the scan: the collection the
-/// reports lead to is what a scan from nothing finds.
+/// What `run` gives, with the paths its scans look at, in order.
+fn looks<T>(run: impl FnOnce() -> T) -> (T, Vec<PathBuf>) {
+    let (sender, looks) = std::sync::mpsc::channel();
+    let looked = move |path: &Path| sender.send(path.to_owned()).unwrap();
+    (looking(looked, run), looks.into_iter().collect())
+}
+
+/// A rescan looks at the entries that events named, at what is new below
+/// them, and at their directories, and at nothing else.
+#[test]
+fn watcher_looks_only_at_what_changed() {
+    let root = TempDir::new("narrow");
+    let names = ["a.ttf", "b.ttf", "one/c.ttf", "two/d.ttf", "two/e.ttf"];
+    let fonts = names.map(|name| (name, font(&spec("Alpha", "a"))));
+    let mut watcher = watcher_of(&root, "", &fonts);
+    let at = |path: &str| root.path().join("fonts").join(path);
+    let mut looked = |change: &dyn Fn()| {
+        change();
+        assert!(watcher.read().unwrap());
+        let (_, looks) = looks(|| watcher.rescan());
+        assert_eq!(watcher.collection().faces(), scanned_anew(&root).faces());
+        looks
+    };
+    assert_eq!(
+        looked(&|| fs::write(at("two/d.ttf"), font(&spec("Beta", "b"))).unwrap()),
+        [at("two"), at("two/d.ttf")]
+    );
+    // The first look at a directory tells that it changed, the second lists it.
+    assert_eq!(
+        looked(&|| fs::write(at("one/f.ttf"), font(&spec("Gamma", "c"))).unwrap()),
+        [at("one"), at("one"), at("one/f.ttf")]
+    );
+    assert_eq!(
+        looked(&|| fs::remove_file(at("b.ttf")).unwrap()),
+        [at(""), at("")]
+    );
+    assert_eq!(
+        looked(&|| {
+            root.write("fonts/new/deep/g.ttf", font(&spec("Delta", "d")));
+        }),
+        [
+            "",
+            "",
+            "new",
+            "new",
+            "new/deep",
+            "new/deep",
+            "new/deep/g.ttf"
+        ]
+        .map(at)
+    );
+    // Nothing changed, nothing to look at.
+    let (rescanned, looks) = looks(|| watcher.rescan());
+    assert!(rescanned.is_none() && looks.is_empty());
+}
+
+/// Files of the configuration are written, made, and removed, one of them
+/// behind a link: font directories come and go with them.
+#[test]
+fn watcher_follows_the_configuration() {
+    let root = TempDir::new("watch-configuration");
+    let body = "<include ignore_missing=\"yes\">conf.d</include>\
+                <include ignore_missing=\"yes\">../elsewhere/more.conf</include>";
+    root.write("out/b.ttf", font(&spec("Beta", "b")));
+    fs::create_dir_all(root.path().join("etc/conf.d")).unwrap();
+    let link = root.path().join("etc/conf.d/60-linked.conf");
+    std::os::unix::fs::symlink("../../store/linked.conf", link).unwrap();
+    let mut watcher = watcher_of(&root, body, &[("a.ttf", font(&spec("Alpha", "a")))]);
+    let dir = conf(&format!("<dir>{}</dir>", root.path().join("out").display()));
+    for path in [
+        "etc/conf.d/50-out.conf",
+        "elsewhere/more.conf",
+        "store/linked.conf",
+    ] {
+        for (written, faces) in [(true, 2), (false, 1)] {
+            match written {
+                true => drop(root.write(path, &dir)),
+                false => fs::remove_file(root.path().join(path)).unwrap(),
+            }
+            assert!(watcher.read().unwrap(), "{path}");
+            assert_eq!(settled(&mut watcher).faces().len(), faces, "{path}");
+        }
+    }
+    root.write("etc/fonts.conf", &dir);
+    let collection = settled(&mut watcher);
+    let families: Vec<_> = collection.faces().iter().map(FaceRecord::family).collect();
+    assert_eq!(families, [Some("Beta")]);
+}
+
+/// More events than the kernel queues, the one of a font added among those
+/// it drops.
+#[test]
+fn watcher_looks_at_everything_after_events_were_lost() {
+    let root = TempDir::new("overflow");
+    let mut watcher = watcher_of(&root, "", &[("a.ttf", font(&spec("Alpha", "a")))]);
+    let limit = fs::read_to_string("/proc/sys/fs/inotify/max_queued_events").unwrap();
+    // The kernel joins equal events that follow each other.
+    let hidden = ["one", "two"].map(|name| root.write(&format!("fonts/.{name}"), "x"));
+    for event in 0..limit.trim().parse().unwrap() {
+        let mode = fs::metadata(&hidden[0]).unwrap().permissions();
+        fs::set_permissions(&hidden[event % 2], mode).unwrap();
+    }
+    root.write("fonts/sub/b.ttf", font(&spec("Beta", "b")));
+    assert_eq!(settled(&mut watcher).family("Beta").len(), 1);
+    root.write("fonts/sub/c.ttf", font(&spec("Gamma", "c")));
+    assert_eq!(settled(&mut watcher).family("Gamma").len(), 1);
+}
+
+/// A font written through a hard link elsewhere, of which its directory's
+/// watch does not tell, is found where the caller asks for a look at
+/// everything.
+#[test]
+fn watcher_finds_what_no_event_told_when_distrusted() {
+    let root = TempDir::new("distrust");
+    let mut watcher = watcher_of(&root, "", &[("a.ttf", font(&spec("Alpha", "a")))]);
+    let elsewhere = root.path().join("a.ttf");
+    fs::hard_link(root.path().join("fonts/a.ttf"), &elsewhere).unwrap();
+    settled(&mut watcher);
+    fs::write(&elsewhere, font(&spec("Beta", "b"))).unwrap();
+    assert!(!watcher.read().unwrap());
+    watcher.distrust();
+    assert_eq!(settled(&mut watcher).family("Beta").len(), 1);
+}
+
+/// Every kind of change, made after any look of a scan or a rescan, is seen
+/// by it or reported: the collection the reports lead to is what a scan from
+/// nothing finds.
 #[test]
 fn watcher_reports_what_changed_since_the_scan_began() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     type Change = fn(&TempDir);
-    let past = |path: &Path| {
-        let time = SystemTime::now() - Duration::from_secs(60);
-        fs::File::open(path).unwrap().set_modified(time).unwrap();
-    };
-    let changes: [(&str, Change); 11] = [
-        ("a font added", |root| {
-            root.write("fonts/new.ttf", font(&spec("New", "n")));
-        }),
-        ("a font added below", |root| {
-            root.write("fonts/sub/new.ttf", font(&spec("New", "n")));
-        }),
+    fn new(root: &TempDir, path: &str) {
+        root.write(path, font(&spec("New", "n")));
+    }
+    /// Makes `out` a font directory by the configuration file at `path`.
+    fn configure(root: &TempDir, path: &str) {
+        new(root, "out/new.ttf");
+        let out = root.path().join("out");
+        root.write(path, conf(&format!("<dir>{}</dir>", out.display())));
+    }
+    fn mode(root: &TempDir, path: &str, mode: u32) {
+        let _ = fs::set_permissions(root.path().join(path), fs::Permissions::from_mode(mode));
+    }
+    let changes: [(&str, Change); 15] = [
+        ("a font added", |root| new(root, "fonts/new.ttf")),
+        ("a font added below", |root| new(root, "fonts/sub/new.ttf")),
         ("a font removed", |root| {
             fs::remove_file(root.path().join("fonts/a.ttf")).unwrap();
         }),
         ("a font overwritten, its size and time kept", |root| {
+            // A change comes a clock tick after what it changes.
+            std::thread::sleep(Duration::from_millis(5));
             let path = root.path().join("fonts/sub/b.ttf");
             let before = fs::metadata(&path).unwrap();
             fs::write(&path, font(&spec("Atad", "b"))).unwrap();
@@ -3988,129 +4097,122 @@ fn watcher_reports_what_changed_since_the_scan_began() {
             assert_eq!(file.metadata().unwrap().len(), before.len());
         }),
         ("a font made readable", |root| {
-            let path = root.path().join("fonts/locked.ttf");
-            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+            mode(root, "fonts/locked.ttf", 0o644);
         }),
         ("a directory made readable", |root| {
-            let path = root.path().join("fonts/locked");
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            mode(root, "fonts/locked", 0o755);
         }),
         ("a directory added", |root| {
-            root.write("fonts/new/deep/n.ttf", font(&spec("New", "n")));
+            new(root, "fonts/new/deep/n.ttf")
         }),
         ("a directory renamed", |root| {
             let fonts = root.path().join("fonts");
             fs::rename(fonts.join("sub"), fonts.join("moved")).unwrap();
         }),
+        ("a directory replaced by a link", |root| {
+            let sub = root.path().join("fonts/sub");
+            new(root, "out/new.ttf");
+            fs::rename(&sub, root.path().join("away")).unwrap();
+            symlink("../out", sub).unwrap();
+        }),
         ("a font directory replaced", |root| {
             let fonts = root.path().join("fonts");
             fs::rename(&fonts, root.path().join("away")).unwrap();
-            root.write("fonts/new.ttf", font(&spec("New", "n")));
+            new(root, "fonts/new.ttf");
         }),
         ("a missing font directory made", |root| {
-            root.write("home/.fonts/deep/n.ttf", font(&spec("New", "n")));
+            new(root, "home/.fonts/deep/n.ttf");
         }),
-        ("a font added to another font directory", |root| {
-            root.write("home/.local/share/fonts/n.ttf", font(&spec("New", "n")));
+        ("what a link points to made", |root| {
+            new(root, "store/link/n.ttf");
+        }),
+        ("a configuration file added", |root| {
+            configure(root, "etc/conf.d/50-out.conf");
+        }),
+        ("a configuration file added elsewhere", |root| {
+            configure(root, "elsewhere/more.conf");
+        }),
+        ("the configuration written again", |root| {
+            root.write("etc/fonts.conf", conf(""));
         }),
     ];
-    for (what, change) in changes {
-        for gap in 0..5 {
-            let root = TempDir::new("gap");
-            fs::create_dir(root.path().join("home")).unwrap();
-            for (path, family) in [
-                ("a.ttf", "Alpha"),
-                ("sub/b.ttf", "Beta"),
-                ("locked.ttf", "Gamma"),
-                ("locked/d.ttf", "Delta"),
-                ("z/z.ttf", "Zeta"),
-            ] {
-                root.write(&format!("fonts/{path}"), font(&spec(family, "a")));
-            }
-            let lock = |path: &str| {
-                let path = root.path().join(path);
-                past(&path);
-                fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
-            };
-            lock("fonts/locked.ttf");
-            lock("fonts/locked");
-            for path in ["a.ttf", "sub/b.ttf", "sub", "z/z.ttf", "z", ""] {
-                past(&root.path().join("fonts").join(path));
-            }
-            let dir = root.path().join("fonts");
-            root.write(
-                "etc/fonts.conf",
-                conf(&format!("<dir>{}</dir>", dir.display())),
-            );
-            // A change comes a clock tick after what it changes.
-            std::thread::sleep(Duration::from_millis(20));
-            let change = || change(&root);
-            let scan = || FontCollection::scan(options(root.path()));
-            let rescanned = |watcher: &mut Watcher, collection: &FontCollection| {
-                // A font directory the rescan walks and the watcher has not
-                // watched yet.
-                root.write("home/.local/share/fonts/m.ttf", font(&spec("Mu", "m")));
-                assert!(reported(watcher));
-                collection.rescan()
-            };
-            let (collection, mut watcher) = match gap {
-                // Between a scan and a new watcher.
-                0 => {
-                    let collection = scan();
-                    change();
-                    let watcher = Watcher::new(&collection).unwrap();
-                    (collection, watcher)
+    let make = |what: &str, change: Change| {
+        // The first scan, and then rescans that look at everything and only
+        // where something changed.
+        for before in [
+            None,
+            Some("home/.local/share/fonts/m.ttf"),
+            Some("fonts/m.ttf"),
+        ] {
+            for look in 0_usize.. {
+                let root = TempDir::new("gap");
+                for dir in ["home", "elsewhere"] {
+                    fs::create_dir(root.path().join(dir)).unwrap();
                 }
-                // During that scan.
-                1 => {
-                    let collection = scanned_during(scan(), scan::Index::default(), &change);
-                    let watcher = Watcher::new(&collection).unwrap();
-                    (collection, watcher)
+                for path in ["b.ttf", "d.ttf"] {
+                    root.write(&format!("fonts/locked/{path}"), font(&spec("Locked", "a")));
                 }
-                // Between a rescan and the update of the watcher.
-                2 => {
-                    let collection = scan();
-                    let mut watcher = Watcher::new(&collection).unwrap();
-                    let collection = rescanned(&mut watcher, &collection);
-                    change();
-                    watcher.update(&collection);
-                    (collection, watcher)
+                let fonts = ["a.ttf", "locked.ttf", "sub/b.ttf", "z/z.ttf"];
+                let fonts = fonts.map(|path| (path, font(&spec("Data", "b"))));
+                let includes = "<include>conf.d</include><include>../elsewhere/more.conf</include>";
+                collection_of(&root, includes, &fonts);
+                symlink("../store/link", root.path().join("fonts/link")).unwrap();
+                let past = SystemTime::now() - Duration::from_secs(60);
+                let dir = fs::File::open(root.path().join("fonts")).unwrap();
+                dir.set_modified(past).unwrap();
+                // While something is unreadable, every rescan looks at everything.
+                if what.ends_with("made readable") {
+                    mode(&root, "fonts/locked.ttf", 0);
+                    mode(&root, "fonts/locked", 0);
                 }
-                // During that rescan.
-                3 => {
-                    let collection = scan();
-                    let mut watcher = Watcher::new(&collection).unwrap();
-                    let old = collection.index.clone();
-                    let collection = rescanned(&mut watcher, &collection);
-                    let collection = scanned_during(collection, old, &change);
-                    watcher.update(&collection);
-                    (collection, watcher)
+                let root = std::rc::Rc::new(root);
+                let left = std::rc::Rc::new(std::cell::Cell::new(look));
+                let looked = {
+                    let (root, left) = (root.clone(), left.clone());
+                    move |_: &Path| {
+                        if left.replace(left.get().wrapping_sub(1)) == 0 {
+                            change(&root);
+                        }
+                    }
+                };
+                let scan = || Watcher::new(options(root.path())).unwrap();
+                let mut watcher = match before {
+                    None => looking(looked, scan),
+                    Some(path) => {
+                        let mut watcher = scan();
+                        root.write(path, font(&spec("Mu", "m")));
+                        assert!(watcher.read().unwrap());
+                        looking(looked, || watcher.rescan());
+                        watcher
+                    }
+                };
+                let collection = settled(&mut watcher);
+                let anew = scanned_anew(&root);
+                assert_eq!(
+                    collection.faces(),
+                    anew.faces(),
+                    "{what}, look {look}, {before:?}"
+                );
+                // So that the test's directory can be removed.
+                for locked in ["fonts/locked", "away/locked"] {
+                    mode(&root, locked, 0o755);
                 }
-                // After the update, the ordinary case.
-                _ => {
-                    let collection = scan();
-                    let mut watcher = Watcher::new(&collection).unwrap();
-                    let collection = rescanned(&mut watcher, &collection);
-                    watcher.update(&collection);
-                    change();
-                    (collection, watcher)
+                // Whenever the change, the watcher is left watching.
+                root.write("home/.fonts/last.ttf", font(&spec("Last", "l")));
+                let last = settled(&mut watcher).family("Last").len();
+                assert_eq!(last, 1, "{what}, look {look}, {before:?}");
+                // The scan ended before that look.
+                if left.get() < usize::MAX / 2 {
+                    break;
                 }
-            };
-            let collection = settled(collection, &mut watcher);
-            let anew = scanned_anew(&root);
-            assert_eq!(collection.faces(), anew.faces(), "{what}, gap {gap}");
-            assert_eq!(watcher.unwatched, 0, "{what}, gap {gap}");
-            // Whatever the gap, the watcher is left watching.
-            root.write("fonts/last.ttf", font(&spec("Last", "l")));
-            let collection = settled(collection, &mut watcher);
-            assert_eq!(collection.family("Last").len(), 1, "{what}, gap {gap}");
-            // So that the test's directory can be removed.
-            for locked in ["fonts/locked", "away/locked"] {
-                let path = root.path().join(locked);
-                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
             }
         }
-    }
+    };
+    std::thread::scope(|scope| {
+        for (what, change) in changes {
+            scope.spawn(move || make(what, change));
+        }
+    });
 }
 
 /// Options whose only font directory is `fonts` in `share`, without a cache.
@@ -4124,88 +4226,6 @@ fn options_of(share: PathBuf) -> Options {
         cache: None,
         language: String::new(),
     }
-}
-
-/// The only font directory goes between the scan and the watches, so that
-/// the watcher has none but its ancestor's.
-#[test]
-fn watcher_reports_a_font_directory_gone_before_it_is_watched() {
-    let root = TempDir::new("gone");
-    root.write("share/fonts/a.ttf", font(&spec("Alpha", "a")));
-    let collection = FontCollection::scan(options_of(root.path().join("share")));
-    assert_eq!(collection.faces().len(), 1);
-    fs::remove_dir_all(root.path().join("share")).unwrap();
-    let mut watcher = Watcher::new(&collection).unwrap();
-    let collection = settled(collection, &mut watcher);
-    assert!(collection.faces().is_empty());
-    root.write("share/fonts/b.ttf", font(&spec("Beta", "b")));
-    let collection = settled(collection, &mut watcher);
-    assert_eq!(collection.family("Beta").len(), 1);
-}
-
-/// An index can hold a directory this process may neither list nor watch,
-/// read from a cache that a process with other rights wrote: it is counted
-/// as unwatched, and is no change.
-#[test]
-fn watcher_settles_beside_a_directory_it_may_not_list() {
-    use std::os::unix::fs::PermissionsExt;
-    let root = TempDir::new("rights");
-    root.write("share/fonts/sub/a.ttf", font(&spec("Alpha", "a")));
-    age(root.path());
-    let mut collection = FontCollection::scan(options_of(root.path().join("share")));
-    let sub = root.path().join("share/fonts/sub");
-    let mode = |mode| fs::set_permissions(&sub, fs::Permissions::from_mode(mode)).unwrap();
-    mode(0o311);
-    let directories = &mut collection.index.directories;
-    let held = directories.iter_mut().find(|dir| dir.path == sub).unwrap();
-    held.ctime = scan::ctime(&fs::metadata(&sub).unwrap());
-    let mut watcher = Watcher::new(&collection).unwrap();
-    let collection = settled(collection, &mut watcher);
-    // Root may do either.
-    let listable = fs::read_dir(&sub).is_ok();
-    assert_eq!(watcher.unwatched, usize::from(!listable));
-    assert_eq!(collection.faces().len(), 1);
-    // The directories beside it are watched all the same.
-    root.write("share/fonts/b.ttf", font(&spec("Beta", "b")));
-    let collection = settled(collection, &mut watcher);
-    mode(0o755);
-    assert_eq!(collection.family("Beta").len(), 1);
-}
-
-/// Fonts so new that only reading them could tell whether they changed since
-/// the scan: the watcher, which updates on the caller's own thread, leaves
-/// that to a rescan.
-#[test]
-fn watcher_never_reads_a_font() {
-    use std::os::fd::{FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
-    let Some(flags) = watch::FLAGS else {
-        return;
-    };
-    let root = TempDir::new("unread");
-    let path = root.write("share/fonts/a.ttf", font(&spec("Alpha", "a")));
-    let collection = FontCollection::scan(options_of(root.path().join("share")));
-    // SAFETY: `inotify_init1` takes flags only and returns a new
-    // descriptor or −1, which is checked.
-    let opened = unsafe {
-        let fd = watch::inotify_init1(flags);
-        assert!(fd >= 0);
-        OwnedFd::from_raw_fd(fd)
-    };
-    const IN_OPEN: u32 = 0x20;
-    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-    let fd = std::os::fd::AsRawFd::as_raw_fd(&opened);
-    // SAFETY: the descriptor is open, and `name` is a NUL-terminated path
-    // that outlives the call.
-    assert!(unsafe { watch::inotify_add_watch(fd, name.as_ptr(), IN_OPEN) } >= 0);
-    let mut watcher = Watcher::new(&collection).unwrap();
-    assert!(!readable(&opened));
-    assert!(reported(&mut watcher));
-    let collection = collection.rescan();
-    assert!(readable(&opened));
-    watcher.update(&collection);
-    let collection = settled(collection, &mut watcher);
-    assert_eq!(collection.family("Alpha").len(), 1);
 }
 
 /// Makes `link`, or switches it, to point to `target`, as Nix and others
@@ -4360,19 +4380,18 @@ fn watcher_reports_changes_on_the_way_to_fonts() {
         let root = TempDir::new("way");
         make(&root);
         let options = options_of(root.path().join("up/share"));
-        let collection = FontCollection::scan(options.clone());
-        let mut watcher = Watcher::new(&collection).unwrap();
-        let collection = settled(collection, &mut watcher);
-        assert_eq!(watcher.unwatched, 0, "{what}");
+        let mut watcher = Watcher::new(options.clone()).unwrap();
+        let collection = settled(&mut watcher);
+        assert_eq!(watcher.unwatched(), 0, "{what}");
         assert!(collection.family("New").is_empty(), "{what}");
         // Entries on no way to a font, beside those that are.
         for beside in ["other", "up/other", "up/other.d/fonts"] {
             root.write(beside, "x");
             fs::remove_file(root.path().join(beside)).unwrap();
         }
-        assert!(!reported(&mut watcher), "{what}");
+        assert!(!watcher.read().unwrap(), "{what}");
         let held = change(&root);
-        let collection = settled(collection, &mut watcher);
+        let collection = settled(&mut watcher);
         drop(held);
         assert_eq!(collection.family("New").len(), 1, "{what}");
         assert!(collection.family("Old").is_empty(), "{what}");
@@ -4396,14 +4415,12 @@ fn watcher_reports_a_font_directory_gone_from_one_it_may_not_list() {
         fs::create_dir_all(&fonts).unwrap();
         let mode = |mode| fs::set_permissions(&share, fs::Permissions::from_mode(mode)).unwrap();
         mode(0o311);
-        let collection = FontCollection::scan(options_of(share.clone()));
-        let mut watcher = Watcher::new(&collection).unwrap();
-        settled(collection, &mut watcher);
+        let mut watcher = Watcher::new(options_of(share.clone())).unwrap();
         match renamed {
             true => fs::rename(&fonts, root.path().join("away")).unwrap(),
             false => fs::remove_dir(&fonts).unwrap(),
         }
-        assert!(reported(&mut watcher), "renamed {renamed}");
+        assert!(watcher.read().unwrap(), "renamed {renamed}");
         mode(0o755);
     }
 }
@@ -4417,74 +4434,24 @@ fn watcher_drops_old_watches_for_new_ones_at_the_limit() {
         root.write(&format!("{path}/a.ttf"), font(&spec("Alpha", "a")));
     }
     switch(&root.path().join("share"), "1");
-    let collection = FontCollection::scan(options_of(root.path().join("share")));
-    let mut watcher = Watcher::new(&collection).unwrap();
-    let collection = settled(collection, &mut watcher);
+    let mut watcher = Watcher::new(options_of(root.path().join("share"))).unwrap();
     watch::tests::LIMIT.set(watch::tests::held(&watcher));
     switch(&root.path().join("share"), "2");
-    assert!(reported(&mut watcher));
-    let collection = collection.rescan();
-    watcher.update(&collection);
-    assert_eq!(watcher.unwatched, 0);
-    let collection = settled(collection, &mut watcher);
-    watch::tests::LIMIT.set(usize::MAX);
-    for dir in ["2/fonts/c", "2/fonts/d"] {
+    settled(&mut watcher);
+    assert_eq!(watcher.unwatched(), 0);
+    for (written, dir) in ["2/fonts/c", "2/fonts/d"].iter().enumerate() {
         root.write(&format!("{dir}/b.ttf"), font(&spec("Beta", "b")));
-        assert!(reported(&mut watcher), "{dir}");
+        let found = settled(&mut watcher).family("Beta").len();
+        assert_eq!(found, written + 1, "{dir}");
     }
-    assert_eq!(collection.rescan().family("Beta").len(), 2);
-}
-
-/// A directory that a link points into becomes a font directory by another
-/// link, and a font added there after the scan is read as an event before the
-/// update makes the directory's events count.
-#[test]
-fn watcher_reports_a_change_read_before_its_directory_counted() {
-    let root = TempDir::new("before");
-    root.write("out/a.ttf", font(&spec("Alpha", "a")));
-    let fonts = root.path().join("share/fonts");
-    switch(&fonts.join("a.ttf"), "../../out/a.ttf");
-    let collection = FontCollection::scan(options_of(root.path().join("share")));
-    let mut watcher = Watcher::new(&collection).unwrap();
-    let collection = settled(collection, &mut watcher);
-    switch(&fonts.join("out"), "../../out");
-    assert!(reported(&mut watcher));
-    let collection = collection.rescan();
-    root.write("out/b.ttf", font(&spec("Beta", "b")));
-    assert!(!reported(&mut watcher));
-    watcher.update(&collection);
-    let collection = settled(collection, &mut watcher);
-    assert_eq!(collection.family("Beta").len(), 1);
-}
-
-/// A directory is made in a font directory, and then it, or the one it is in,
-/// is replaced by a link before the watcher reads of it: what lies behind the
-/// link is not watched, which could be a whole system's directories.
-#[test]
-fn watcher_follows_no_link_to_a_new_directory() {
-    for made in ["new", "sub/new"] {
-        let root = TempDir::new("replaced");
-        fs::create_dir_all(root.path().join("out/new/deep/deeper")).unwrap();
-        let fonts = root.path().join("share/fonts");
-        root.write("share/fonts/sub/a.ttf", font(&spec("Alpha", "a")));
-        let collection = FontCollection::scan(options_of(root.path().join("share")));
-        let mut watcher = Watcher::new(&collection).unwrap();
-        let collection = settled(collection, &mut watcher);
-        let watches = watch::tests::held(&watcher);
-        fs::create_dir(fonts.join(made)).unwrap();
-        let replaced = made.split('/').next().unwrap();
-        fs::rename(fonts.join(replaced), root.path().join("away")).unwrap();
-        switch(&fonts.join(replaced), "../../out");
-        assert!(reported(&mut watcher), "{made}");
-        assert_eq!(watch::tests::held(&watcher), watches, "{made}");
-        // The rescan does follow it.
-        let collection = collection.rescan();
-        watcher.update(&collection);
-        let collection = settled(collection, &mut watcher);
-        root.write("out/new/deep/b.ttf", font(&spec("Beta", "b")));
-        let collection = settled(collection, &mut watcher);
-        assert_eq!(collection.family("Beta").len(), 1, "{made}");
-    }
+    // Past the limit, what no watch tells of is found with the next report.
+    root.write("2/fonts/e/a.ttf", font(&spec("Gamma", "c")));
+    settled(&mut watcher);
+    assert_eq!(watcher.unwatched(), 1);
+    root.write("2/fonts/e/b.ttf", font(&spec("Gamma", "c")));
+    root.write("2/fonts/c/b.ttf", font(&spec("Gamma", "c")));
+    assert_eq!(settled(&mut watcher).family("Gamma").len(), 3);
+    watch::tests::LIMIT.set(usize::MAX);
 }
 
 /// A link in a font directory is switched from a directory to one file in it
@@ -4498,31 +4465,27 @@ fn watcher_forgets_where_ways_led_before() {
     ["a", "b", "c"].into_iter().for_each(write);
     let link = root.path().join("share/fonts/link");
     switch(&link, "../../out");
-    let mut collection = FontCollection::scan(options_of(root.path().join("share")));
-    let mut watcher = Watcher::new(&collection).unwrap();
+    let mut watcher = Watcher::new(options_of(root.path().join("share"))).unwrap();
     for (target, reports) in [
         ("../../out", ["a", "b", "c"].as_slice()),
         ("../../out/a.ttf", &["a"]),
         ("../../out/b.ttf", &["b"]),
     ] {
         switch(&link, target);
-        collection = settled(collection, &mut watcher);
+        settled(&mut watcher);
         for name in ["a", "b", "c"] {
             write(name);
-            let expected = reports.contains(&name);
-            assert_eq!(reported(&mut watcher), expected, "{target}: {name}");
+            let reported = watcher.read().unwrap();
+            assert_eq!(reported, reports.contains(&name), "{target}: {name}");
+            settled(&mut watcher);
         }
     }
 }
 
 /// Links whose texts go to and fro between two directories, each in its own
-/// way: the watcher looks at each directory on them once, and at the end of
-/// each.
+/// way: a scan goes once from any directory on them to the next.
 #[test]
 fn watcher_looks_at_each_directory_of_the_ways_once() {
-    thread_local! {
-        static LOOKS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
     let root = TempDir::new("to-and-fro");
     let outs = ["one", "two"].map(|dir| root.path().join(dir));
     for out in &outs {
@@ -4539,63 +4502,30 @@ fn watcher_looks_at_each_directory_of_the_ways_once() {
         let target = steps.collect::<String>() + out;
         std::os::unix::fs::symlink(target, fonts.join(format!("{link}.ttf"))).unwrap();
     }
-    let collection = FontCollection::scan(options_of(root.path().join("share")));
-    assert_eq!(collection.faces().len(), 64);
-    watch::tests::LOOKED.set(Some(|path| {
-        LOOKS.with_borrow_mut(|looks| looks.push(path.to_owned()));
-    }));
-    let mut watcher = Watcher::new(&collection).unwrap();
-    watch::tests::LOOKED.set(None);
-    let mut looks = LOOKS.take();
-    looks.retain(|path| !path.ends_with("a.ttf"));
-    looks.sort();
-    // Those on the way to the font directory, its two, and the files'.
-    let mut directories: Vec<_> = fonts.ancestors().map(Path::to_owned).collect();
-    directories.retain(|path| path != Path::new("/"));
-    directories.extend([fonts.join("a"), fonts.join("b")]);
-    directories.extend(outs.clone());
-    directories.sort();
-    assert_eq!(looks, directories);
-    let mut collection = settled(collection, &mut watcher);
+    let scan = || Watcher::new(options_of(root.path().join("share")));
+    let (watcher, looks) = looks(scan);
+    let mut watcher = watcher.unwrap();
+    assert_eq!(watcher.collection().faces().len(), 64);
+    // Two of the walk, of which one lists, and one of the ways.
+    for path in &looks {
+        let times = looks.iter().filter(|look| *look == path).count();
+        assert!(times <= 3, "{} {times}", path.display());
+    }
     for (written, out) in outs.iter().enumerate() {
         fs::write(out.join("a.ttf"), font(&spec("Beta", "b"))).unwrap();
-        collection = settled(collection, &mut watcher);
-        assert_eq!(collection.family("Beta").len(), 32 * (written + 1));
+        let found = settled(&mut watcher).family("Beta").len();
+        assert_eq!(found, 32 * (written + 1));
     }
 }
 
-/// The path to a missing font directory is made just after the watcher found
-/// it absent, going there.
-#[test]
-fn watcher_finds_a_missing_font_directory_made_while_it_looks() {
-    let root = TempDir::new("steps");
-    let share = root.path().join("up/share");
-    let collection = FontCollection::scan(options_of(share.clone()));
-    watch::tests::LOOKED.set(Some(|path| {
-        if path.ends_with("up") && !path.exists() {
-            fs::create_dir_all(path.join("share")).unwrap();
-        }
-    }));
-    let mut watcher = Watcher::new(&collection).unwrap();
-    watch::tests::LOOKED.set(None);
-    assert!(share.exists());
-    let collection = settled(collection, &mut watcher);
-    assert!(collection.faces().is_empty());
-    fs::create_dir(share.join("fonts")).unwrap();
-    fs::write(share.join("fonts/a.ttf"), font(&spec("Alpha", "a"))).unwrap();
-    let collection = settled(collection, &mut watcher);
-    assert_eq!(collection.faces().len(), 1);
-}
-
 /// While another thread changes font directories at random, a caller that
-/// answers every report with a rescan begun after it, reading events before,
-/// during, and after rescans, ends with what a scan from nothing finds.
+/// answers every report with a rescan, soon or later, ends with what a scan
+/// from nothing finds.
 #[test]
 fn watcher_misses_nothing_whatever_the_order_of_events() {
     for seed in 1..=8 {
         let root = TempDir::new("order");
-        fs::create_dir(root.path().join("home")).unwrap();
-        let collection = collection_of(&root, "", &[("a.ttf", font(&spec("Alpha", "a")))]);
+        let mut watcher = changing(&root);
         let last = std::thread::scope(|scope| {
             let changes = scope.spawn(|| {
                 let mut random = Random(seed);
@@ -4607,21 +4537,17 @@ fn watcher_misses_nothing_whatever_the_order_of_events() {
                 }
             });
             let mut random = Random(seed << 32 | 1);
-            let mut watcher = Watcher::new(&collection).unwrap();
-            let mut collection = collection.rescan();
-            watcher.update(&collection);
             loop {
                 let ended = changes.is_finished();
-                let mut changed = reported(&mut watcher);
-                if !changed && ended {
-                    break collection;
-                }
-                while std::mem::take(&mut changed) {
-                    collection = collection.rescan();
+                if watcher.read().unwrap() {
+                    // More may come before it, and be read or not.
+                    std::thread::sleep(Duration::from_micros(random.next() % 500));
                     if random.below(2) == 0 {
-                        changed = reported(&mut watcher);
+                        watcher.read().unwrap();
                     }
-                    watcher.update(&collection);
+                    watcher.rescan();
+                } else if ended {
+                    break watcher.collection();
                 }
             }
         });
@@ -4635,24 +4561,31 @@ fn watcher_misses_nothing_whatever_the_order_of_events() {
 fn watcher_reports_each_change_by_itself() {
     for seed in 1..=8 {
         let root = TempDir::new("each");
-        fs::create_dir(root.path().join("home")).unwrap();
-        let mut collection = collection_of(&root, "", &[("a.ttf", font(&spec("Alpha", "a")))]);
-        let mut watcher = Watcher::new(&collection).unwrap();
+        let mut watcher = changing(&root);
         let mut random = Random(seed);
         for step in 0..150 {
             change_at_random(&root, &mut random);
-            collection = settled(collection, &mut watcher);
+            let collection = settled(&mut watcher);
             let anew = scanned_anew(&root);
             assert_eq!(collection.faces(), anew.faces(), "seed {seed}, step {step}");
         }
     }
 }
 
+/// A watcher of a font directory in `root` and of a configuration that
+/// [`change_at_random`] adds to.
+fn changing(root: &TempDir) -> Watcher {
+    fs::create_dir(root.path().join("home")).unwrap();
+    let body = "<include ignore_missing=\"yes\">conf.d</include>";
+    watcher_of(root, body, &[("a.ttf", font(&spec("Alpha", "a")))])
+}
+
 /// Makes one of the changes a watcher reports under `root`: a font added,
 /// overwritten, moved in, or made unreadable or readable, a link to a file
 /// or a directory made or switched, or a file, a link, or a whole directory
 /// removed or renamed, in or among three font directories, and two others
-/// that links in those point to.
+/// that links in those point to, or a configuration file written or removed
+/// that makes one of these a font directory too.
 fn change_at_random(root: &TempDir, random: &mut Random) {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let roots = [
@@ -4671,7 +4604,7 @@ fn change_at_random(root: &TempDir, random: &mut Random) {
     let (dir, other) = (root.path().join(dir), root.path().join(other));
     let target = ["out/a", "out/b", "out/a/one", "out/a/a.ttf", "out/b/b.ttf"][random.below(5)];
     // Each fails where what it needs is absent, as is its business.
-    let _ = match random.below(11) {
+    let _ = match random.below(12) {
         0..3 => fs::create_dir_all(&dir).and_then(|()| fs::write(dir.join(name), data)),
         3 => fs::remove_file(dir.join(name)),
         4 => fs::rename(dir.join(name), other.join("moved.ttf")),
@@ -4686,6 +4619,18 @@ fn change_at_random(root: &TempDir, random: &mut Random) {
             symlink(root.path().join(target), dir.join("link"))
         }
         9 => fs::remove_file(dir.join("link")),
+        10 => {
+            let (path, written) = (root.path().join("etc/conf.d"), random.below(3) > 0);
+            let file = path.join(["1.conf", "2.conf"][random.below(2)]);
+            let body = conf(&format!(
+                "<dir>{}</dir>",
+                root.path().join(target).display()
+            ));
+            match written {
+                true => fs::create_dir_all(path).and_then(|()| fs::write(file, body)),
+                false => fs::remove_file(file),
+            }
+        }
         _ => {
             let mode = fs::Permissions::from_mode([0o000, 0o644][random.below(2)]);
             fs::set_permissions(dir.join(name), mode)

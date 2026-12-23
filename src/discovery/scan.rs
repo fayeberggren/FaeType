@@ -4,17 +4,23 @@
 //! The walk descends each root recursively, as Fontconfig scans a `<dir>`:
 //! entries whose names start with `.` are skipped, symbolic links are
 //! followed, and a directory reached twice, through a link or as a second
-//! root inside a first, is walked once. A directory whose modification
-//! time matches the previous [`Index`] keeps its listed entries, since
-//! adding, removing, or renaming an entry changes it, but every link among
-//! them is followed again, since what it points to can appear, go, or turn
-//! from a file into a directory without a change of the link's directory;
-//! every file is checked by size and modification time, since a file
-//! overwritten in place leaves its directory's time alone, and only new or
-//! changed files are read. Directories and files are told apart by their
-//! status-change times too, which the kernel moves with every change and no
-//! call sets, since a package store gives every one the same modification
-//! time.
+//! root inside a first, is walked once.
+//!
+//! It checks what it looks at against the previous [`Index`]. A directory
+//! whose modification time matches keeps its listed entries, since adding,
+//! removing, or renaming an entry changes it, but every link among them is
+//! followed again, since what it points to can appear, go, or turn from a
+//! file into a directory without a change of the link's directory; every file
+//! is checked by size and modification time, since a file overwritten in
+//! place leaves its directory's time alone, and only new or changed files
+//! are read. Directories and files are told apart by their status-change
+//! times too, which the kernel moves with every change and no call sets,
+//! since a package store gives every one the same modification time.
+//!
+//! Where a [`Watcher`](super::Watcher)'s watches tell what changed since the
+//! previous index was made, the walk looks only there: at the entries they
+//! name, what is new below these, and the directories they are in. The rest
+//! of the index stands.
 //!
 //! A file system image of such a store, such as the erofs image a composefs
 //! OSTree deployment mounts, gives that constant for the status-change time
@@ -42,14 +48,17 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::io;
+use std::io::{self, ErrorKind};
+use std::mem;
+use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::record::{self, Builder, FaceRecord, FileError, Records, Span};
+use super::watch::Watches;
 
 /// The most faces an index holds, and the most coverage pages of all its
 /// faces together: far above any system's fonts, they bound the memory a
@@ -109,27 +118,29 @@ impl Entries {
     pub fn iter(&self) -> impl Iterator<Item = (&OsStr, Kind)> {
         let mut start = 0;
         self.ends.iter().map(move |&(end, kind)| {
-            let name = &self.names[std::mem::replace(&mut start, end as usize)..end as usize];
+            let name = &self.names[mem::replace(&mut start, end as usize)..end as usize];
             (OsStr::from_bytes(name), kind)
         })
     }
 }
 
-/// A walked directory: its modification and status-change times, and its
-/// entries, sorted by name.
+/// A walked directory: its modification and status-change times, its entries,
+/// sorted by name, and where its own files start in its index's files and how
+/// many it has, which come in name order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Directory {
     pub path: PathBuf,
     pub mtime: i64,
     pub ctime: i64,
     pub entries: Entries,
+    pub first_file: u32,
+    pub files: u32,
 }
 
 impl Directory {
-    /// Whether `meta`, of the directory at its path, is of the directory it
-    /// indexes, its entries as they were. O(1).
-    pub fn matches(&self, meta: &fs::Metadata) -> bool {
-        mtime(meta) == self.mtime && ctime(meta) == self.ctime
+    /// Where its own files lie in its index's files.
+    fn file_range(&self) -> Range<usize> {
+        self.first_file as usize..(self.first_file + self.files) as usize
     }
 }
 
@@ -164,7 +175,7 @@ impl FileEntry {
     }
 
     /// Where its faces lie in its index's faces.
-    pub fn face_range(&self) -> std::ops::Range<usize> {
+    pub fn face_range(&self) -> Range<usize> {
         self.first_face as usize..(self.first_face + self.faces) as usize
     }
 }
@@ -189,6 +200,33 @@ pub(crate) struct Index {
     pub directories: Vec<Directory>,
     pub files: Vec<FileEntry>,
     pub faces: Vec<FaceRecord>,
+}
+
+impl Index {
+    /// The place and path of the file `name` of the directory `dir`, which ends
+    /// in `/`. Those of the directory's files from there on are at `rest`,
+    /// which it and those before it leave. O(length of the paths it passes
+    /// over).
+    fn take_file(
+        &self,
+        rest: &mut Range<usize>,
+        dir: &OsStr,
+        name: &OsStr,
+    ) -> Option<(usize, &Path)> {
+        while rest.start < rest.end {
+            let path = self.files[rest.start].path();
+            let next = path.as_os_str().as_bytes().strip_prefix(dir.as_bytes());
+            if next == Some(name.as_bytes()) {
+                rest.start += 1;
+                return Some((rest.start - 1, path));
+            }
+            if next > Some(name.as_bytes()) {
+                return None;
+            }
+            rest.start += 1;
+        }
+        None
+    }
 }
 
 /// What a walk did.
@@ -221,6 +259,11 @@ pub struct WalkStats {
 }
 
 impl WalkStats {
+    /// How many files the walk has put in its index.
+    fn indexed(&self) -> usize {
+        self.reused + self.read
+    }
+
     /// Counts an entry whose stat gives `error`.
     fn count(&mut self, error: &io::Error) {
         match error.kind() {
@@ -293,6 +336,8 @@ fn list(dir: &Path) -> Option<Entries> {
         };
         entries.push((name, kind));
     }
+    #[cfg(test)]
+    super::watch::tests::looked(dir);
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut out = Entries::default();
     for (name, kind) in &entries {
@@ -301,538 +346,392 @@ fn list(dir: &Path) -> Option<Entries> {
     Some(out)
 }
 
-/// The previous index's directories or files, each taken at most once: in
-/// walk order while the walk meets them in that order, as it does when
-/// nothing changed, and by path from the first one it does not.
-struct Previous<T> {
-    ordered: std::iter::Peekable<std::vec::IntoIter<T>>,
-    by_path: Option<HashMap<PathBuf, T>>,
-    path_of: fn(&T) -> &Path,
-}
-
-impl<T> Previous<T> {
-    fn new(items: Vec<T>, path_of: fn(&T) -> &Path) -> Previous<T> {
-        Previous {
-            ordered: items.into_iter().peekable(),
-            by_path: None,
-            path_of,
-        }
-    }
-
-    /// The next item in walk order, when the walk still meets them in
-    /// order and `is_next` holds for its path. O(1) plus `is_next`.
-    fn next_if(&mut self, is_next: impl FnOnce(&Path) -> bool) -> Option<T> {
-        if self.by_path.is_some() {
-            return None;
-        }
-        let path_of = self.path_of;
-        self.ordered.next_if(|item| is_next(path_of(item)))
-    }
-
-    /// The item at `path`, which paths equal component by component
-    /// match: the next in walk order when its path has the same bytes,
-    /// else found by path, the first miss filing the n items left by path
-    /// in O(n × l) for paths of l bytes. O(l) expected.
-    fn take(&mut self, path: &Path) -> Option<T> {
-        if self.by_path.is_none() {
-            if let Some(item) = self.next_if(|at| at.as_os_str() == path.as_os_str()) {
-                return Some(item);
-            }
-            let path_of = self.path_of;
-            let rest = self
-                .ordered
-                .by_ref()
-                .map(|item| (path_of(&item).to_owned(), item));
-            self.by_path = Some(rest.collect());
-        }
-        // An empty map hashes the path all the same.
-        let by_path = self.by_path.as_mut().filter(|map| !map.is_empty())?;
-        by_path.remove(path)
-    }
-}
-
-/// Whether `path` is what `dir.join(name)` makes of a directory entry's
-/// `name`, without building it. O(path length).
-fn is_child(path: &Path, dir: &Path, name: &OsStr) -> bool {
-    let (path, dir, name) = (
-        path.as_os_str().as_encoded_bytes(),
-        dir.as_os_str().as_encoded_bytes(),
-        name.as_encoded_bytes(),
-    );
-    let separator = usize::from(dir.last().is_some_and(|&last| last != b'/'));
-    path.len() == dir.len() + separator + name.len()
-        && path.starts_with(dir)
-        && path.ends_with(name)
-        && (separator == 0 || path[dir.len()] == b'/')
-}
-
-/// A file the walk visits: the previous index's entry of it, which was
-/// next in walk order and has its path, or its path and the previous
-/// entry found by it.
-enum Visit {
-    Next(FileEntry),
-    Path(PathBuf, Option<FileEntry>),
-}
-
-impl Visit {
-    fn path(&self) -> &Path {
-        match self {
-            Visit::Next(file) => file.path(),
-            Visit::Path(path, _) => path,
-        }
-    }
-
-    fn old(&self) -> Option<&FileEntry> {
-        match self {
-            Visit::Next(file) => Some(file),
-            Visit::Path(_, old) => old.as_ref(),
-        }
-    }
-}
-
-/// How much of the previous index a walk keeps unchanged: its first
-/// directories, files, and faces.
-#[derive(Clone, Copy, Debug, Default)]
-struct Prefix {
-    directories: usize,
-    files: usize,
-    faces: usize,
-}
-
-/// Walks `roots` against the previous index `old`, reading only new or
-/// changed files; `accept`, when given, filters every file and directory
-/// below a root. While each directory and file the walk meets is the next
-/// of `old`, unchanged and with a time a walk from nothing would keep, it
-/// only counts them, and passes over one that `old` left out and the walk
-/// still leaves out: a directory it cannot list, or a file or link it
-/// rejects, cannot stat, or finds to be neither file nor directory; from
-/// the first that is neither, it keeps that prefix of `old` and builds the
-/// rest after it, moving the entries of unchanged ones in. O(d + f)
-/// directory and file stats for d directories and f files, and as many for
-/// the links among them, plus O(e log e) per listed directory of e entries,
-/// one whose times are an image's constant at every walk, and the reads of
-/// new or changed files; the previous index's entries are found in O(path
-/// length) each, as [`Previous`] finds them, and a directory not next of it
-/// in O(d × path length) while the walk meets it in order.
+/// Walks `roots` against the previous index `old`; `accept`, when given,
+/// filters every file and directory below a root. Gives the new index, or
+/// `None` where it would be `old` again.
+///
+/// It looks at everything without `watches`, or where these cannot tell what
+/// changed since the walk that gave `old`: it lists the directories and reads
+/// the files that are new or changed. Else it looks only at the entries that
+/// events named, and at what is new below them, and keeps the rest of `old`.
+/// Each look comes after the watch that reports a later change of what it
+/// finds.
+///
+/// O(l) expected for the l bytes of the paths and names in `old` and in the
+/// new index, plus a few system calls for each directory, file, and link
+/// looked at, O(e log e) for each directory of e entries listed, and O(as for
+/// [`record::read_file`]) for each file read.
 pub(crate) fn walk(
     roots: &[PathBuf],
-    old: Index,
+    old: &Index,
     accept: Option<&dyn Fn(&Path) -> bool>,
-) -> (Index, WalkStats) {
-    let (index, stats, _) = walk_until(roots, old, accept, false);
-    (index, stats)
-}
-
-/// Whether a [`walk`] would keep the whole of `index`, which it goes along
-/// up to the first directory or file it would list anew or read: a new, a
-/// changed, or a missing one, or one with the time [`UNVERIFIED`]. Reads no
-/// file. O(as for [`walk`]) without reads.
-pub(crate) fn is_current(
-    roots: &[PathBuf],
-    index: &Index,
-    accept: Option<&dyn Fn(&Path) -> bool>,
-) -> bool {
-    // Only what a walk builds takes faces from it.
-    let index = Index {
-        directories: index.directories.clone(),
-        files: index.files.clone(),
-        faces: Vec::new(),
-    };
-    walk_until(roots, index, accept, true).2
-}
-
-/// The [`walk`], and whether it kept the whole of `old`; one that is to
-/// `stop` ends where it does not, with neither index nor stats. O(as for
-/// [`walk`]).
-fn walk_until(
-    roots: &[PathBuf],
-    mut old: Index,
-    accept: Option<&dyn Fn(&Path) -> bool>,
-    stop: bool,
-) -> (Index, WalkStats, bool) {
-    let accept = |path: &Path| accept.is_none_or(|accept| accept(path));
-    // `Some` while the walk has met only `old`'s next entries unchanged;
-    // then the prefix kept, `old`'s rest, and what follows the prefix.
-    let mut same = Some(Prefix::default());
-    let mut kept = Prefix::default();
-    let mut old_directories = Previous::new(Vec::new(), |dir: &Directory| &dir.path);
-    let mut old_files = Previous::new(Vec::new(), FileEntry::path);
-    let mut index = Index::default();
-    let mut stats = WalkStats::default();
-    let mut visited = HashSet::new();
-    let mut builder = Builder::default();
-    let mut totals = Totals::default();
-    let now = std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| {
-            i64::try_from(since.as_nanos()).unwrap_or(i64::MAX)
-        });
-    let settled = |mtime: i64| {
-        if mtime > now.saturating_sub(RACY) {
-            UNVERIFIED
-        } else {
-            mtime
-        }
+    mut watches: Option<&mut Watches>,
+) -> (Option<Index>, WalkStats) {
+    let look = watches.as_ref().is_none_or(|watches| watches.everything);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.map_or(0, |now| i64::try_from(now.as_nanos()).unwrap_or(i64::MAX));
+    let places = old.directories.iter().enumerate();
+    let mut walk = Walk {
+        old,
+        new: Index::default(),
+        places: places.map(|(at, dir)| (dir.path.as_os_str(), at)).collect(),
+        accept,
+        trusted: now - RACY,
+        visited: HashSet::new(),
+        directories: Vec::new(),
+        files: Vec::new(),
+        counts: Vec::new(),
+        builder: None,
+        stats: WalkStats::default(),
     };
     for root in roots {
-        let mut stack = vec![root.clone()];
-        while let Some(dir) = stack.pop() {
-            let Ok(meta) = fs::metadata(&dir) else {
-                continue;
-            };
-            if !meta.is_dir() {
-                continue;
-            }
-            // The device and inode name the directory however it is
-            // reached, through links and bind mounts alike.
-            if !visited.insert((meta.dev(), meta.ino())) {
-                continue;
-            }
-            let mtime = mtime(&meta);
-            let next = same.and_then(|prefix| old.directories.get(prefix.directories));
-            // A directory `old` does not hold went unindexed, as one that
-            // cannot be listed does: while it still cannot, the walk keeps
-            // the prefix. One it holds later is found by its path.
-            let unindexed = same.is_some_and(|prefix| {
-                next.is_none_or(|next| next.path.as_os_str() != dir.as_os_str())
-                    && !old.directories[prefix.directories..]
-                        .iter()
-                        .any(|old| old.path == dir)
-            });
-            let mut listed = None;
-            if unindexed || is_constant(ctime(&meta)) {
-                listed = list(&dir);
-                if listed.is_none() {
-                    stats.unreadable += 1;
-                    continue;
-                }
-            }
-            let in_prefix = next.is_some_and(|next| {
-                next.path.as_os_str() == dir.as_os_str()
-                    && next.matches(&meta)
-                    && settled(mtime) == mtime
-                    && listed
-                        .as_ref()
-                        .is_none_or(|entries| *entries == next.entries)
-            });
-            // A directory of the prefix lends its entries to the walk, which
-            // gives them back after: a split keeps the prefix in `old`.
-            let lent = same.filter(|_| in_prefix).map(|prefix| prefix.directories);
-            let entries = match same.as_mut() {
-                Some(prefix) if in_prefix => {
-                    prefix.directories += 1;
-                    std::mem::take(&mut old.directories[prefix.directories - 1].entries)
-                }
-                _ => {
-                    if let Some(prefix) = same.take() {
-                        if stop {
-                            return Default::default();
-                        }
-                        kept = prefix;
-                        (old_directories, old_files) = split(&mut old, prefix, &mut totals);
-                    }
-                    let previous = match listed {
-                        Some(_) => None,
-                        None => old_directories.take(&dir),
-                    };
-                    match previous {
-                        Some(old) if old.matches(&meta) && settled(mtime) == mtime => old.entries,
-                        _ => match listed.or_else(|| list(&dir)) {
-                            Some(entries) => {
-                                stats.listed += 1;
-                                entries
-                            }
-                            None => {
-                                stats.unreadable += 1;
-                                continue;
-                            }
-                        },
-                    }
-                }
-            };
-            stats.directories += 1;
-            let mut subdirectories = Vec::new();
-            for (name, kind) in entries.iter() {
-                let visit = match kind {
-                    Kind::Other => continue,
-                    Kind::Directory => {
-                        let path = dir.join(name);
-                        if accept(&path) {
-                            subdirectories.push(path);
-                        } else {
-                            stats.rejected += 1;
-                        }
-                        continue;
-                    }
-                    Kind::File | Kind::Link => {
-                        // A link can point to anything by now.
-                        let mut look = kind == Kind::Link;
-                        if let Some(prefix) = same.as_mut() {
-                            let next = old.files.get(prefix.files);
-                            let unchanged = |file: &FileEntry| {
-                                settled(file.mtime) == file.mtime
-                                    && unchanged(file, &dir, name, accept)
-                            };
-                            if next.is_some_and(unchanged) {
-                                stats.files += 1;
-                                stats.reused += 1;
-                                prefix.files += 1;
-                                prefix.faces += old.files[prefix.files - 1].faces as usize;
-                                continue;
-                            }
-                            // A file `old` does not hold next went unindexed,
-                            // as one rejected or whose stat failed does:
-                            // while it still is, the walk keeps the prefix.
-                            look |= !next.is_some_and(|file| is_child(file.path(), &dir, name));
-                        }
-                        if look {
-                            let path = dir.join(name);
-                            match look_at(&path, accept, &mut stats) {
-                                Some(Kind::File) => {}
-                                Some(Kind::Directory) => {
-                                    subdirectories.push(path);
-                                    continue;
-                                }
-                                _ => continue,
-                            }
-                        }
-                        if let Some(prefix) = same.take() {
-                            if stop {
-                                return Default::default();
-                            }
-                            kept = prefix;
-                            (old_directories, old_files) = split(&mut old, kept, &mut totals);
-                        }
-                        match old_files.next_if(|path| is_child(path, &dir, name)) {
-                            Some(old) => Visit::Next(old),
-                            None => {
-                                let path = dir.join(name);
-                                let old = old_files.take(&path);
-                                Visit::Path(path, old)
-                            }
-                        }
-                    }
-                };
-                if !accept(visit.path()) {
-                    stats.rejected += 1;
-                    continue;
-                }
-                let visited = visit_file(visit, &settled, &mut builder, &mut stats);
-                let Some((mut file, read)) = visited else {
-                    continue;
-                };
-                let faces = match &read {
-                    Some(faces) => faces.as_slice(),
-                    None => old.faces.get(file.face_range()).unwrap_or_default(),
-                };
-                file.first_face = (kept.faces + index.faces.len()) as u32;
-                for face in faces {
-                    if totals.fits(face) {
-                        index.faces.push(face.clone());
-                    } else {
-                        stats.failed_faces += 1;
-                    }
-                }
-                file.faces = (kept.faces + index.faces.len()) as u32 - file.first_face;
-                index.files.push(file);
-            }
+        let place = watches.as_mut().and_then(|watches| watches.go(root));
+        let path = root.clone();
+        let mut stack = vec![Visit { path, look, place }];
+        while let Some(visit) = stack.pop() {
+            let below = walk.directory(visit, watches.as_deref_mut());
             // Popped in name order, each subtree before the next.
-            stack.extend(subdirectories.into_iter().rev());
-            if let Some(at) = lent {
-                old.directories[at].entries = entries;
+            stack.extend(below.into_iter().flatten().rev());
+        }
+    }
+    walk.finish()
+}
+
+/// A directory a walk goes on to.
+struct Visit {
+    path: PathBuf,
+    /// Whether to look at it and all below it, or only at what events named.
+    look: bool,
+    /// Its place among the watches, for one to look at.
+    place: Option<usize>,
+}
+
+/// Adds the place `at` to `runs` of places. O(1) amortised.
+fn add(runs: &mut Vec<Range<usize>>, at: usize) {
+    match runs.last_mut() {
+        Some(run) if run.end == at => run.end += 1,
+        _ => runs.push(at..at + 1),
+    }
+}
+
+/// Whether `runs` are the first `count` places in order. O(1).
+fn are_first(runs: &[Range<usize>], count: usize) -> bool {
+    match runs {
+        [] => count == 0,
+        [run] => *run == (0..count),
+        _ => false,
+    }
+}
+
+/// A walk under way.
+struct Walk<'a> {
+    old: &'a Index,
+    /// The directories and files that are new or have changed, with the files'
+    /// faces.
+    new: Index,
+    /// Where `old` has the directory of each path.
+    places: HashMap<&'a OsStr, usize>,
+    accept: Option<&'a dyn Fn(&Path) -> bool>,
+    /// The latest modification time that tells of every change.
+    trusted: i64,
+    /// The device and inode of each directory walked, which name it however
+    /// it is reached, through links and bind mounts alike.
+    visited: HashSet<(u64, u64)>,
+    /// The directories and files walked, as runs of places: `old`'s, and after
+    /// the last of these `new`'s.
+    directories: Vec<Range<usize>>,
+    files: Vec<Range<usize>>,
+    /// How many files each of the directories has.
+    counts: Vec<u32>,
+    /// Made for the first file read.
+    builder: Option<Builder>,
+    stats: WalkStats,
+}
+
+impl Walk<'_> {
+    /// Walks the directory of `visit`, and gives those below it to go on to,
+    /// in name order; `None` for one that is not there or was walked before.
+    fn directory(&mut self, visit: Visit, mut watches: Option<&mut Watches>) -> Option<Vec<Visit>> {
+        let (path, look, mut place) = (visit.path, visit.look, visit.place);
+        let at = self.places.get(path.as_os_str()).copied();
+        let mut old_files = at.map_or(0..0, |at| self.old.directories[at].file_range());
+        // The entries to look at, of a directory not looked at as a whole.
+        let mut named = HashSet::new();
+        let (id, new) = if look {
+            self.look_at(&path, at)?
+        } else {
+            // One that the last walk did not come to stays out of the index.
+            let known = watches.as_mut()?.known(&path)?;
+            named = mem::take(&mut known.named);
+            if named.is_empty() {
+                if !self.visited.insert(known.id) {
+                    return None;
+                }
+                (known.id, None)
             } else {
-                index.directories.push(Directory {
-                    path: dir,
-                    mtime: settled(mtime),
-                    ctime: ctime(&meta),
-                    entries,
+                place = Some(known.place);
+                self.look_at(&path, at)?
+            }
+        };
+        if let (Some(watches), Some(place)) = (&mut watches, place) {
+            watches.walked(place, &path, id);
+        }
+        self.stats.directories += 1;
+        let entries = match &new {
+            Some(new) => &new.entries,
+            None => &self.old.directories[at?].entries,
+        };
+        let (mut below, files) = (Vec::new(), self.stats.indexed());
+        // Joined with nothing, it ends in `/`.
+        let dir = path.join("");
+        for (name, kind) in entries.iter() {
+            let old = (self.old).take_file(&mut old_files, dir.as_os_str(), name);
+            if look || named.contains(name) {
+                let place = watches.as_deref_mut().zip(place);
+                if let Some(visit) = self.entry(&dir, name, kind, old, place) {
+                    below.push(visit);
+                }
+            } else if kind == Kind::Directory || kind == Kind::Link && old.is_none() {
+                // A link that is no file may lead to a directory.
+                below.push(Visit {
+                    path: dir.join(name),
+                    look,
+                    place: None,
                 });
+            } else if let Some((at, _)) = old {
+                self.keep(at);
             }
         }
-    }
-    let whole = same.is_some_and(|prefix| {
-        prefix.directories == old.directories.len() && prefix.files == old.files.len()
-    });
-    // The prefix kept, then what was built after it.
-    let prefix = same.unwrap_or(kept);
-    old.directories.truncate(prefix.directories);
-    old.files.truncate(prefix.files);
-    old.faces.truncate(prefix.faces);
-    old.directories.append(&mut index.directories);
-    old.files.append(&mut index.files);
-    old.faces.append(&mut index.faces);
-    (old, stats, whole)
-}
-
-/// The rest of `old` after `prefix`, to find its directories and files in
-/// as the walk meets them, `old` keeping the prefix, whose faces count
-/// against the index's limits in `totals`. O(p + r) for the prefix's p
-/// faces and the r entries after it.
-fn split(
-    old: &mut Index,
-    prefix: Prefix,
-    totals: &mut Totals,
-) -> (Previous<Directory>, Previous<FileEntry>) {
-    for face in old.faces.get(..prefix.faces).unwrap_or_default() {
-        totals.fits(face);
-    }
-    let directories = old.directories.split_off(prefix.directories);
-    let files = old.files.split_off(prefix.files);
-    (
-        Previous::new(directories, |dir| &dir.path),
-        Previous::new(files, FileEntry::path),
-    )
-}
-
-/// Whether `file`, the previous index's next file, is the unchanged file
-/// of entry `name` of `dir`, which `accept` keeps: its path's bytes are
-/// what the walk makes of the entry, and it is the file indexed
-/// ([`FileEntry::matches`]). O(path length) and a stat.
-fn unchanged(file: &FileEntry, dir: &Path, name: &OsStr, accept: impl Fn(&Path) -> bool) -> bool {
-    let path = file.path();
-    is_child(path, dir, name)
-        && accept(path)
-        && fs::metadata(path).is_ok_and(|meta| file.matches(&meta))
-}
-
-/// What lies at `path` now, following a link: a directory, a file, or
-/// neither; `None` when a walk leaves it out, since `accept` rejects it or
-/// its stat fails, as [`visit_file`] counts them. O(path length) and a
-/// stat.
-#[cold]
-fn look_at(path: &Path, accept: impl Fn(&Path) -> bool, stats: &mut WalkStats) -> Option<Kind> {
-    if !accept(path) {
-        stats.rejected += 1;
-        return None;
-    }
-    match fs::metadata(path) {
-        Ok(meta) if meta.is_dir() => Some(Kind::Directory),
-        Ok(meta) if meta.is_file() => Some(Kind::File),
-        Ok(_) => Some(Kind::Other),
-        Err(error) => {
-            stats.count(&error);
-            None
-        }
-    }
-}
-
-/// The entry of the file `visit` names, with its faces when read: its
-/// previous entry, moved, without, when it is unchanged
-/// ([`FileEntry::matches`]) and its time is one `settled` keeps, so that
-/// its faces are the previous index's; else its faces read anew, none when
-/// its read is refused, which marks it unreadable. `None` when its stat
-/// fails, it is no file, or its read fails otherwise. O(as for
-/// [`record::read_file`]) when read.
-fn visit_file(
-    visit: Visit,
-    settled: &dyn Fn(i64) -> i64,
-    builder: &mut Builder,
-    stats: &mut WalkStats,
-) -> Option<(FileEntry, Option<Vec<FaceRecord>>)> {
-    let meta = match fs::metadata(visit.path()) {
-        Ok(meta) => meta,
-        Err(error) => {
-            stats.count(&error);
-            return None;
-        }
-    };
-    if !meta.is_file() {
-        return None;
-    }
-    stats.files += 1;
-    let (size, mtime) = (meta.len(), mtime(&meta));
-    if visit
-        .old()
-        .is_some_and(|file| file.matches(&meta) && settled(file.mtime) == file.mtime)
-    {
-        stats.reused += 1;
-        let old = match visit {
-            Visit::Next(file) => Some(file),
-            Visit::Path(_, old) => old,
+        let at = match new {
+            Some(new) => {
+                self.new.directories.push(new);
+                self.old.directories.len() + self.new.directories.len() - 1
+            }
+            None => at?,
         };
-        return old.map(|file| (file, None));
+        add(&mut self.directories, at);
+        self.counts.push((self.stats.indexed() - files) as u32);
+        Some(below)
     }
-    let path = match &visit {
-        Visit::Next(file) => file.path(),
-        Visit::Path(path, _) => path,
-    };
-    let mut records = Records::default();
-    let path_at = records.push_bytes(path.as_os_str().as_bytes());
-    let read = record::read_file(path, size, mtime, &mut records, path_at, builder);
-    let records = Arc::new(records);
-    let (faces, unreadable) = match read {
-        Ok(read) => {
-            stats.failed_faces += read.failed;
-            (read.share(Arc::clone(&records)).faces, false)
-        }
-        Err(FileError::NotFont | FileError::TooLarge) => {
-            stats.not_fonts += 1;
-            (Vec::new(), false)
-        }
-        Err(FileError::Denied) => {
-            stats.unreadable += 1;
-            (Vec::new(), true)
-        }
-        Err(FileError::Io) => {
-            stats.unreadable += 1;
+
+    /// Looks at the directory at `path`, `old`'s at `at` if it has it: its
+    /// device and inode, and it anew where it changed. `None` where there is
+    /// none, it was walked before, or it cannot be read.
+    fn look_at(
+        &mut self,
+        path: &Path,
+        at: Option<usize>,
+    ) -> Option<((u64, u64), Option<Directory>)> {
+        let meta = match metadata(path) {
+            Ok(meta) if meta.is_dir() => meta,
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                self.stats.unreadable += 1;
+                return None;
+            }
+            _ => return None,
+        };
+        let id = (meta.dev(), meta.ino());
+        if !self.visited.insert(id) {
             return None;
         }
-    };
-    stats.read += 1;
-    // A change of permissions moves the status-change time alone.
-    let latest = match unreadable {
-        true => mtime.max(ctime(&meta)),
-        false => mtime,
-    };
-    let file = FileEntry {
-        records,
-        path_at,
-        size,
-        mtime: match settled(latest) {
-            UNVERIFIED => UNVERIFIED,
-            _ => mtime,
-        },
-        ctime: ctime(&meta),
-        first_face: 0,
-        faces: 0,
-        unreadable,
-    };
-    Some((file, Some(faces)))
+        let (mtime, ctime) = (mtime(&meta), ctime(&meta));
+        let old = at.map(|at| &self.old.directories[at]);
+        let same =
+            old.filter(|old| (mtime, ctime) == (old.mtime, old.ctime) && mtime <= self.trusted);
+        if same.is_some() && !is_constant(ctime) {
+            return Some((id, None));
+        }
+        let Some(entries) = list(path) else {
+            self.stats.unreadable += 1;
+            return None;
+        };
+        if same.is_some_and(|same| same.entries == entries) {
+            return Some((id, None));
+        }
+        self.stats.listed += 1;
+        let new = Directory {
+            path: path.to_owned(),
+            mtime: if mtime <= self.trusted {
+                mtime
+            } else {
+                UNVERIFIED
+            },
+            ctime,
+            entries,
+            first_file: 0,
+            files: 0,
+        };
+        Some((id, Some(new)))
+    }
+
+    /// Looks at the entry `name` of `dir`, which was of `kind` when listed, is
+    /// the previous index's file `old` if any, and whose way starts at the
+    /// place `watched` among the watches; the directory it is or leads to, to
+    /// go on to.
+    fn entry(
+        &mut self,
+        dir: &Path,
+        name: &OsStr,
+        kind: Kind,
+        old: Option<(usize, &Path)>,
+        watched: Option<(&mut Watches, usize)>,
+    ) -> Option<Visit> {
+        let joined;
+        let path = match old {
+            Some((_, path)) => path,
+            None => {
+                joined = dir.join(name);
+                &joined
+            }
+        };
+        if self.accept.is_some_and(|accept| !accept(path)) {
+            self.stats.rejected += 1;
+            return None;
+        }
+        let place = watched.and_then(|(watches, place)| watches.enter(place, name, kind));
+        if kind != Kind::Directory {
+            let found = metadata(path);
+            let meta = match &found {
+                Ok(meta) => meta,
+                Err(error) => {
+                    self.stats.count(error);
+                    return None;
+                }
+            };
+            if let Some((at, _)) = old
+                && self.old.files[at].matches(meta)
+                && self.old.files[at].mtime <= self.trusted
+            {
+                self.keep(at);
+                return None;
+            }
+            if meta.is_file() {
+                self.read(path, meta);
+            }
+            if !meta.is_dir() || kind != Kind::Link {
+                return None;
+            }
+        }
+        Some(Visit {
+            path: path.to_owned(),
+            look: true,
+            place,
+        })
+    }
+
+    /// Adds the file at `path`, of which `meta` tells, with its faces read, none
+    /// when its read is refused, which marks it unreadable. One whose read
+    /// fails otherwise is left out.
+    fn read(&mut self, path: &Path, meta: &fs::Metadata) {
+        self.stats.files += 1;
+        let (size, mtime, ctime) = (meta.len(), mtime(meta), ctime(meta));
+        let mut records = Records::default();
+        let path_at = records.push_bytes(path.as_os_str().as_bytes());
+        let builder = self.builder.get_or_insert_default();
+        let read = record::read_file(path, size, mtime, &mut records, path_at, builder);
+        let records = Arc::new(records);
+        let (faces, unreadable) = match read {
+            Ok(read) => {
+                self.stats.failed_faces += read.failed;
+                (read.share(Arc::clone(&records)).faces, false)
+            }
+            Err(FileError::NotFont | FileError::TooLarge) => {
+                self.stats.not_fonts += 1;
+                (Vec::new(), false)
+            }
+            Err(FileError::Denied) => {
+                self.stats.unreadable += 1;
+                (Vec::new(), true)
+            }
+            Err(FileError::Io) => {
+                self.stats.unreadable += 1;
+                return;
+            }
+        };
+        self.stats.read += 1;
+        add(&mut self.files, self.old.files.len() + self.new.files.len());
+        // A change of permissions moves the status-change time alone.
+        let settled = mtime <= self.trusted && !(unreadable && ctime > self.trusted);
+        self.new.files.push(FileEntry {
+            records,
+            path_at,
+            size,
+            mtime: if settled { mtime } else { UNVERIFIED },
+            ctime,
+            first_face: self.new.faces.len() as u32,
+            faces: faces.len() as u32,
+            unreadable,
+        });
+        self.new.faces.extend(faces);
+    }
+
+    /// Adds `old`'s file at `at`, unchanged.
+    fn keep(&mut self, at: usize) {
+        self.stats.files += 1;
+        self.stats.reused += 1;
+        add(&mut self.files, at);
+    }
+
+    /// The index, `None` where it is `old`, and what the walk did. O(n) for n
+    /// directories, files, and faces.
+    fn finish(self) -> (Option<Index>, WalkStats) {
+        let (old, new, mut stats) = (self.old, self.new, self.stats);
+        if are_first(&self.directories, old.directories.len())
+            && are_first(&self.files, old.files.len())
+        {
+            return (None, stats);
+        }
+        // Which index has what is at the place `at`, where `old` has `count`.
+        let find = |at: usize, count| match at.checked_sub(count) {
+            Some(at) => (&new, at),
+            None => (old, at),
+        };
+        let mut index = Index::default();
+        let mut first_file = 0;
+        for (at, files) in self.directories.into_iter().flatten().zip(self.counts) {
+            let (from, at) = find(at, old.directories.len());
+            index.directories.push(Directory {
+                first_file,
+                files,
+                ..from.directories[at].clone()
+            });
+            first_file += files;
+        }
+        let mut totals = Totals::default();
+        for at in self.files.into_iter().flatten() {
+            let (from, at) = find(at, old.files.len());
+            let file = &from.files[at];
+            let first_face = index.faces.len() as u32;
+            for face in from.faces.get(file.face_range()).unwrap_or_default() {
+                if totals.fits(face) {
+                    index.faces.push(face.clone());
+                } else {
+                    stats.failed_faces += 1;
+                }
+            }
+            index.files.push(FileEntry {
+                first_face,
+                faces: index.faces.len() as u32 - first_face,
+                ..file.clone()
+            });
+        }
+        (Some(index), stats)
+    }
+}
+
+/// What a stat of `path` tells, a link followed.
+fn metadata(path: &Path) -> io::Result<fs::Metadata> {
+    let found = fs::metadata(path);
+    #[cfg(test)]
+    super::watch::tests::looked(path);
+    found
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::*;
-
     thread_local! {
         /// Whether this thread's walks see the status-change times of a
         /// package store's image, which only root can mount.
         pub(crate) static IN_IMAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-
-    /// The bytes `join` makes, not paths equal component by component,
-    /// which the walk finds by path instead.
-    #[test]
-    fn finds_a_child_path_as_join_makes_it() {
-        for dir in ["/fonts", "/fonts/", "/", "fonts", ""] {
-            let dir = Path::new(dir);
-            let name = OsStr::new("a.ttf");
-            assert!(is_child(&dir.join(name), dir, name), "{dir:?}");
-            for other in [
-                "/fonts/b.ttf",
-                "/fontsa.ttf",
-                "/fonts//a.ttf",
-                "/font/a.ttf",
-                "a.ttf/",
-            ] {
-                let joined = dir.join(name);
-                let same = other.as_bytes() == joined.as_os_str().as_encoded_bytes();
-                assert_eq!(
-                    is_child(Path::new(other), dir, name),
-                    same,
-                    "{dir:?} {other:?}"
-                );
-            }
-        }
     }
 }

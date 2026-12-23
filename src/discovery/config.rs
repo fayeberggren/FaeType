@@ -92,15 +92,26 @@ impl Config {
     /// The configuration of the root file `root` and its include tree.
     /// O(b) for the b bytes of the files read.
     pub fn load(root: &Path, environment: &Environment) -> Config {
+        Config::load_with(root, environment, &mut |_| {})
+    }
+
+    /// [`Config::load`], calling `watch` with the path of each file and
+    /// directory before it looks there, whether there is one or not.
+    pub(crate) fn load_with(
+        root: &Path,
+        environment: &Environment,
+        watch: &mut dyn FnMut(&Path),
+    ) -> Config {
         let root = absolute(root);
         let mut loader = Loader {
             environment,
+            watch,
             config_dir: root.parent().map(Path::to_owned).unwrap_or_default(),
             read: HashSet::new(),
             directories: HashSet::new(),
             config: Config::default(),
         };
-        if fs::metadata(&root).is_ok() {
+        if loader.exists(&root) {
             loader.file(&root, 0);
         } else {
             loader.config.diagnostics.missing += 1;
@@ -113,6 +124,7 @@ impl Config {
     pub fn parse(text: &str, file: &Path, environment: &Environment) -> Config {
         let mut loader = Loader {
             environment,
+            watch: &mut |_| {},
             config_dir: file.parent().map(Path::to_owned).unwrap_or_default(),
             read: HashSet::new(),
             directories: HashSet::new(),
@@ -269,6 +281,8 @@ enum Target {
 
 struct Loader<'a> {
     environment: &'a Environment,
+    /// Called with each path before the look there.
+    watch: &'a mut dyn FnMut(&Path),
     /// Where relative includes are found.
     config_dir: PathBuf,
     /// The canonical paths of the files and directories read.
@@ -279,6 +293,12 @@ struct Loader<'a> {
 }
 
 impl Loader<'_> {
+    /// Whether there is a file or directory at `path`, from now on watched.
+    fn exists(&mut self, path: &Path) -> bool {
+        (self.watch)(path);
+        fs::metadata(path).is_ok()
+    }
+
     /// Reads the file or directory at `path`, `depth` includes below the
     /// root. O(its bytes and those of its includes), and O(e log e) for a
     /// directory of e entries.
@@ -304,6 +324,7 @@ impl Loader<'_> {
                 .collect();
             files.sort();
             for file in files {
+                (self.watch)(&file);
                 self.file(&file, depth);
             }
             return;
@@ -316,6 +337,8 @@ impl Loader<'_> {
             let file = fs::File::open(path)?;
             file.take(MAX_FILE + 1).read_to_end(&mut bytes)
         });
+        #[cfg(test)]
+        super::watch::tests::looked(path);
         if let Some(Err(_)) = read {
             self.config.diagnostics.unreadable += 1;
             return;
@@ -412,9 +435,9 @@ impl Loader<'_> {
         } else {
             Some(self.config_dir.join(content))
         };
+        let named = named.filter(|path| !content.is_empty() && self.exists(path));
         let diagnostics = &mut self.config.diagnostics;
-        let Some(path) = named.filter(|path| !content.is_empty() && fs::metadata(path).is_ok())
-        else {
+        let Some(path) = named else {
             if ignore_missing {
                 diagnostics.missing_ignored += 1;
             } else {

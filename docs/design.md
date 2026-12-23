@@ -1349,16 +1349,16 @@ The face records are kept in a file between runs:
 ### Rescan
 
 A rescan walks the font directories recursively, as Fontconfig scans each
-`<dir>`, and parses only new and changed files. It takes O(directories +
-files).
+`<dir>`, and parses only new and changed files. It looks at every directory and
+file, in O(directories + files), unless a [watch](#starting-and-watching) tells
+it where something changed.
 
 - **Added and removed entries** show in a directory's mtime and status-change
   time.
-- **Links** are followed again at every walk, since what a link points to can
-  change without its directory.
-- **Changed files** show in their own size, mtime, and status-change time, which
-  are compared for every indexed file. A file overwritten in place leaves its
-  directory's times alone.
+- **Links** are followed again, since what a link points to can change without
+  its directory.
+- **Changed files** show in their own size, mtime, and status-change time. A
+  file overwritten in place leaves its directory's times alone.
 - **Package stores** give everything in them one mtime, Nix one second after the
   epoch and OSTree the epoch. There only the status-change time tells of an
   update.
@@ -1369,9 +1369,9 @@ files).
 | Case | What the rescan does |
 |---|---|
 | A file may not be read for want of permission, though its `stat` succeeds | It is indexed as unreadable, and read again once its size or one of its times changes, as its status-change time does with its permissions |
-| The status-change times are the store's constant too, as in the file system image that composefs mounts for OSTree | Every walk lists such a directory and compares its entries. A file that another of its name and size replaces there goes unseen |
+| The status-change times are the store's constant too, as in the file system image that composefs mounts for OSTree | Every look at such a directory lists it and compares its entries. A file that another of its name and size replaces there goes unseen |
 | Reading a file fails otherwise | The next walk reads it again, and the cache is written for it only once that succeeds |
-| A file or directory was modified within 2 s before a walk, or after it | The next walk checks it again, since coarse timestamps can hide a change |
+| A file or directory was modified within 2 s before a walk, or after it | The next look checks it again, since coarse timestamps can hide a change |
 | The clock has not yet passed a stored time by 2 s, as after it was set back | The current walk lists the directory or reads the file again |
 
 ### Matching
@@ -1481,27 +1481,34 @@ comes first, as in Fontconfig.
 |---|---|---|
 | Warm start | A `FontCollection` loads from a valid index cache within the warm-start budget | Opens the faces it embeds with `Face::bundled` |
 | Scan | Without a valid index, a scan builds a new `FontCollection`. It blocks until done | Runs the scan on its own thread. Until it ends, runs that need a system face draw `.notdef`. Then the caller swaps in the new collection, and reshapes and repaints the affected paragraphs |
-| Rescan | Watches the font directories (below). A rescan parses only changed files | Polls the watch's file descriptor in its event loop. When the watch reports a change, runs a rescan on its own thread and gives the watch the new collection |
+| Rescan | A `Watcher` scans, and watches what it finds (below). Its rescan looks only where something changed, and gives a new collection if anything did | Polls the watcher's file descriptor in its event loop. When the watcher reports a change, runs its rescan on its own thread, with the descriptor out of the loop meanwhile |
 
-The watch uses inotify, the kernel's file-change notices, behind one file
-descriptor:
+The watcher uses inotify, the kernel's file-change notices, behind one file
+descriptor. A scan or rescan looks at nothing before a watch reports each later
+change of what it finds. So nothing that changes after it began is lost, and
+what it found holds until an event says otherwise:
 
-- It covers every font directory and subdirectory, and adds a new directory
-  when `IN_CREATE` or `IN_MOVED_TO` reports it.
-- It covers the way to each of them, and to what a link in one points to: every
-  directory passed from `/`, links followed, is watched for the entry that the
-  way takes. So a switched link, a renamed parent directory, and a font
-  directory that does not exist yet are seen. Events of other entries there, as
-  in a home directory, cause no rescan.
-- Nothing that changes after a scan began is lost. Once the directories of the
-  scan are watched, they are walked again if any was not watched since before
-  it, and a difference is reported as a change. That walk is on the caller's
-  thread, so it reads no font: one modified too shortly before the scan to tell
-  whether it changed since is reported as a change too.
-- A rescan still finds what inotify does not tell of: a change in a directory
-  whose watch could not be added, on another machine of a network file system,
-  or through a hard link elsewhere, a file system mounted over a directory, and
-  one unmounted there but still mounted elsewhere, as a bind mount is.
+- **Font directories** are watched for their entries. An event names the one that
+  was added, removed, or changed. The next rescan looks at that entry, at all
+  that is new below it, and at its directory, and lets the rest of the index
+  stand.
+- **The way** to each font directory, to what a link in one points to, and to
+  each configuration file is watched too: every directory passed from `/`, links
+  followed, for the entry that the way takes. So a switched link, a renamed
+  parent directory, and a font directory that does not exist yet are seen. An
+  event there can change what lies elsewhere, so the next rescan looks at
+  everything. Events of other entries there, as in a home directory, cause no
+  rescan.
+- **Without a full report** a rescan looks at everything as well: after more
+  events than the kernel queues, and while a watch could not be added or
+  something could not be read.
+- **inotify does not tell** of a change on another machine of a network file
+  system or through a hard link elsewhere, of a file system mounted over a
+  directory, and of one unmounted there but still mounted elsewhere, as a bind
+  mount is. The watcher does not ask for the event of a file truncated, or given
+  another mtime alone, without being opened for writing, since every write gives
+  it too. A rescan that looks at everything finds these, which a caller that
+  knows of one can ask for (`Watcher::distrust`), and so does the next start.
 
 ### Reading font files
 
@@ -3506,9 +3513,9 @@ compared.
 
 - **Discovery:** synthetic Fontconfig trees (includes, aliases, `selectfont`,
   and `match` edits for patterns and fonts), rescans after added, changed, and
-  removed files, changes in every gap between a scan and its watches and on the
-  way to every font, and two processes that write the index cache at once, which
-  the rename keeps whole.
+  removed files, changes after every look of a scan and of a rescan, on the way
+  to every font, and past the kernel's queue of events, and two processes that
+  write the index cache at once, which the rename keeps whole.
 - **Shared cache:**
   - eight processes that publish the same strike at once leave a valid file,
     whose entries match private rasterisation bit for bit;
