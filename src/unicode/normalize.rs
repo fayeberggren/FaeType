@@ -227,57 +227,32 @@ pub fn normalize(text: &str, form: Form) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Puts each run of combining marks in canonical order, stably by
+/// The most marks [`reorder`] sorts by comparing their classes; more are
+/// counted into them.
+const COMPARED: usize = 32;
+
+/// Puts the combining marks between starters in canonical order, stably by
 /// combining class. O(n).
 fn reorder(chars: &mut [char]) {
-    let class = |c: char| props::get(c).canonical_combining_class;
-    let mut start = 0;
-    while start < chars.len() {
-        if class(chars[start]) == 0 {
-            start += 1;
+    let class = |&c: &char| usize::from(props::get(c).canonical_combining_class);
+    for run in chars.split_mut(|c| class(c) == 0) {
+        if run.len() <= COMPARED {
+            run.sort_by_key(class);
             continue;
         }
-        let end = start
-            + chars[start..]
-                .iter()
-                .take_while(|&&c| class(c) != 0)
-                .count();
-        order_run(&mut chars[start..end]);
-        start = end;
-    }
-}
-
-/// The longest run of marks insertion sort orders; longer ones are counted
-/// into their classes.
-const INSERTION_RUN: usize = 32;
-
-/// Orders one run of k marks stably by combining class: by insertion up to
-/// `INSERTION_RUN` marks, at most 32k steps, and by counting sort over the
-/// 256 classes beyond. O(k).
-fn order_run(run: &mut [char]) {
-    let class = |c: char| props::get(c).canonical_combining_class as usize;
-    if run.len() <= INSERTION_RUN {
-        for unsorted in 1..run.len() {
-            let mut at = unsorted;
-            while at > 0 && class(run[at - 1]) > class(run[at]) {
-                run.swap(at - 1, at);
-                at -= 1;
-            }
+        let mut starts = [0; 257];
+        for c in &*run {
+            starts[class(c) + 1] += 1;
         }
-        return;
-    }
-    let mut starts = [0usize; 257];
-    for &c in run.iter() {
-        starts[class(c) + 1] += 1;
-    }
-    for index in 1..starts.len() {
-        starts[index] += starts[index - 1];
-    }
-    let marks = run.to_vec();
-    for &c in &marks {
-        let slot = &mut starts[class(c)];
-        run[*slot] = c;
-        *slot += 1;
+        for index in 1..starts.len() {
+            starts[index] += starts[index - 1];
+        }
+        let marks = run.to_vec();
+        for c in &marks {
+            let slot = &mut starts[class(c)];
+            run[*slot] = *c;
+            *slot += 1;
+        }
     }
 }
 
