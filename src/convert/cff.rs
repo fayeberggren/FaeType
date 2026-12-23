@@ -145,28 +145,13 @@ pub fn charset_names<'a>(names: &[&'a [u8]], count: u16) -> Vec<Cow<'a, [u8]>> {
     out
 }
 
-/// The charset of glyphs whose SIDs or CIDs from glyph 1 on are `ids`, in the
-/// shortest of its formats. O(g) for g glyphs.
+/// The charset of glyphs whose SIDs or CIDs from glyph 1 on are `ids`, as runs
+/// that count up, in the format whose runs have any length. O(g) for g glyphs.
 fn charset(ids: &[u16]) -> Vec<u8> {
-    // Runs of IDs that count up.
-    let runs: Vec<&[u16]> = (ids.chunk_by(|&a, &b| b == a.wrapping_add(1))).collect();
-    let short: usize = runs.iter().map(|run| run.len().div_ceil(256)).sum();
-    let mut out = Vec::new();
-    if ids.len() * 2 <= (3 * short).min(4 * runs.len()) {
-        out.push(0);
-        out.extend(ids.iter().flat_map(|id| id.to_be_bytes()));
-    } else if 3 * short <= 4 * runs.len() {
-        out.push(1);
-        for run in runs.iter().flat_map(|run| run.chunks(256)) {
-            out.extend(run[0].to_be_bytes());
-            out.push((run.len() - 1) as u8);
-        }
-    } else {
-        out.push(2);
-        for run in runs {
-            out.extend(run[0].to_be_bytes());
-            out.extend((run.len() as u16 - 1).to_be_bytes());
-        }
+    let mut out = vec![2];
+    for run in ids.chunk_by(|&a, &b| b == a.wrapping_add(1)) {
+        out.extend(run[0].to_be_bytes());
+        out.extend((run.len() as u16 - 1).to_be_bytes());
     }
     out
 }
@@ -398,16 +383,9 @@ mod tests {
     }
 
     #[test]
-    fn a_charset_takes_its_shortest_format() {
-        let formats = |ids: &[u16]| {
-            let charset = charset(ids);
-            (charset[0], charset.len())
-        };
-        assert_eq!(formats(&[]), (0, 1));
-        assert_eq!(formats(&[1, 7, 3]), (0, 7));
-        assert_eq!(formats(&[4, 5, 6]), (1, 4));
-        assert_eq!(formats(&(1..=600).collect::<Vec<u16>>()), (2, 5));
-        assert_eq!(charset(&[4, 5, 6, 9, 10, 11]), [1, 0, 4, 2, 0, 9, 2]);
+    fn a_charset_has_a_run_for_ids_that_count_up() {
+        assert_eq!(charset(&[]), [2]);
+        assert_eq!(charset(&[4, 5, 6, 9]), [2, 0, 4, 0, 2, 0, 9, 0, 0]);
     }
 
     #[test]
