@@ -570,8 +570,6 @@ pub struct Choice {
     pub folders: &'static [&'static str],
     /// Lines not run, as [`EXCLUDED_LINES`].
     pub excluded: &'static [(&'static str, &'static str)],
-    /// Why runs of the script aren't run in the face.
-    pub waits: fn(&Face, Script) -> Option<&'static str>,
     /// Says what else is wrong with the result of the run of a line.
     pub check: fn(&str, &FaceInstance, &Run, &[Feature], &ShapedRun) -> Option<String>,
     /// Whether to run each line again with a new face, and all of them in the
@@ -750,9 +748,6 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str, choice: &Choice) -> Outco
         return Outcome::Skip("--remove-default-ignorables, a HarfBuzz output option".into());
     }
 
-    if let Some(reason) = (choice.waits)(&face, script) {
-        return Outcome::Skip(reason.into());
-    }
     let instance = FaceInstance::new(face.clone(), &options.variations);
     let run = Run {
         text: &text,

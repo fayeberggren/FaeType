@@ -111,6 +111,8 @@ case("u0915 u094D", SHORT .. "--features=half")
 case("u0915 u094D u0915 u094D", SHORT .. "--features=half[0:1]")
 case("u0915 u094D u0915", SHORT .. "--features=half=0")
 case("u0915 u094D u0915", SHORT .. "--features=half[0:9]=0")
+note "A ZWNJ takes half back to the nearest letter, and no farther"
+case("u0915 u094D u0915 zwnj u094D", SHORT)
 face("half-split", deva({ { "half", 0 }, { "cjct", 1 } }, { { half }, { F.multiple { x1 = "u0915 u094D" } } }))
 case("u0915 u094D u0915 u093F", SHORT)
 face("half-split-other", deva({ { "half", 0 }, { "cjct", 1 } }, { { half }, { F.multiple { x1 = "u0915 x2" } } }))
@@ -156,6 +158,22 @@ face("pref-ligature", { GSUB = as("mlm2", F.layout({ { "pref", 0 } }, { { F.liga
 case("u0D15 u0D4D u0D30 u0D46", SHORT)
 face("pref-context", { GSUB = as("mlm2", F.layout({ { "pref", 0 } }, { { F.context(5, { { "u0D4D u0D30", {} } }) } })) })
 case("u0D15 u0D4D u0D30 u0D46", SHORT)
+note "Malayalam's pref ligature goes directly before the base, not before the half form"
+face("pref-half", { GSUB = as("mlm2", F.layout({ { "pref", 0 }, { "half", 1 } },
+  { { F.ligature { { "u0D4D u0D30", "x1" } } }, { F.ligature { { "u0D15 u0D4D", "x2" } } } })) })
+case("u0D15 u0D4D u0D15 u0D4D u0D30", SHORT)
+note "The base: with pref on for the whole run a glyph behind it holds it, and the reph's ligature is none of pref's"
+face("pref-given", deva({ { "rphf", 0 }, { "pref" } }, { { F.ligature { { "u0930 u094D", "x1" } } } }))
+case("u0930 u094D u0915 zwj", SHORT .. "--features=pref")
+note "The base: a halant left behind a ligature is none, so the matra goes before the ligature"
+face("base-taken", { GSUB = as("mlm2", F.layout({ { "akhn", 0 } }, { { F.ligature { { "u0D15 u0D4D u0D15", "x1" } } } })) })
+case("u0D15 u0D4D u0D15 u0D46 u0D4D", SHORT)
+note "Reph: with no base behind it, its Ra is the base, and the letters take the places of their forms"
+face("reph-alone", { GSUB = as("bng2", F.layout({ { "rphf", 0 }, { "blwf", 1 } },
+  { { F.ligature { { "u09B0 u09CD", "x1" } } }, { F.ligature { { "u09CD u0995", "x2" } } } })) })
+case("u09B0 u09CD u0995 u09CD u09B0 u09CD zwj", SHORT)
+note "Reph: it goes behind the first halant and a ZWJ after that"
+case("u09B0 u09CD u0995 u09CD zwj u0995", SHORT)
 note "Reph: Telugu's needs a ZWJ; rphf may take two glyphs or all three"
 face("reph-telugu-three", { GSUB = as("tel2", F.layout({ { "rphf", 0 } }, { { F.ligature { { "u0C30 u0C4D zwj", "x1" } } } })) })
 case("u0C30 u0C4D zwj u0C15", SHORT)
@@ -253,11 +271,40 @@ case("u0905 u093E", SHORT .. "--script=deva")
 case("u0905 u093E", SHORT .. "--script=beng", "[u0905=0|dotted=0|u093E=0]", "every sequence of the file counts in a run of any of these scripts")
 case("u0985 u09BE", SHORT .. "--script=beng")
 case("u0985 u09BE", SHORT .. "--script=deva", "[u0985=0|dotted=0|u09BE=0]", "every sequence of the file counts in a run of any of these scripts")
+note "Without a base matras keep their order; a halant before a ZWJ holds no left matra, even where that ZWJ is the base"
+case("u0915 u093F u094D zwj u093E", SHORT .. "--script=deva")
+case("u0930 u094D zwj u093F", SHORT .. "--script=deva")
+case("u0915 u093F zwnj u093F zwj", SHORT .. "--script=deva --show-flags", "[u093F=0|u093F=0|space=0|u0915=0|space=2#1]",
+  "a break inside a cluster that the sort has torn is unsafe")
+note "A halant behind a left matra goes before it, unless nothing else is there"
+F.without = "dotted"
+face("no-dotted", {})
+F.without = nil
+for _, t in ipairs { "u093F u094D", "zwnj u093F u094D", "u0915 u093F u094D" } do case(t, SHORT .. "--script=deva") end
+case("zwnj u093F zwnj u093F u094D", SHORT .. "--script=deva")
+note "Reph: where rphf takes a halant first, what that becomes stays in front"
+F.without = "dotted"
+face("reph-halant", deva({ { "rphf", 0 }, { "vatu", 1 } }, { { F.ligature { { "u094D u0930", "x1" } } }, { F.ligature { { "u094D u0930", "x2" } } } }))
+F.without = nil
+case("u094D u0930 u094D u0915", SHORT)
+note "The base: a ZWJ behind a halant ends the search, also when it begins a ligature"
+face("base-zwj", deva({ { "ccmp", 0 }, { "half", 1 } }, { { F.ligature { { "zwj u0915", "x1" } } }, { F.ligature { { "u0915 u094D", "x2" } } } }))
+case("u0915 u094D zwj u0915", SHORT)
+note "Old Devanagari: blwf is on at Ra and halant before the base, also where they begin a ligature"
+F.without = "dotted"
+face("ra-halant", { GSUB = as("deva", F.layout({ { "ccmp", 0 }, { "blwf", 1 } }, { { F.ligature { { "u0930 u094D", "x1" } } }, { F.single { u094D = "x2" } } })) })
+F.without = nil
+case("u0930 u094D u094D u0915", SHORT)
+note "The old model: the halant's move joins nothing behind the last letter"
+face("halant-old", { GSUB = as("deva", F.layout({ { "blwf", 0 } }, { { F.ligature { { "u0930 u094D", "x1" } } } })) })
+case("u0915 u094D u0930 uFE00", SHORT)
 note "init: where a word goes on it is off, and the boundary is flagged, unless the word goes on from the context"
 face("init-bengali", { GSUB = as("bng2", F.layout({ { "init", 0 } }, { { F.single { u09BF = "x1" } } })) })
 case("u0995 u09BF", SHORT .. "--show-flags")
 case("u0995 u0995 u09BF", SHORT .. "--show-flags")
 case("space u0995 u09BF", SHORT .. "--show-flags")
+case("dotted u09BF u0995 u09BF", SHORT .. "--show-flags", "[x1=0|dotted=0|x1=2#1|u0995=2#1]",
+  "a break is unsafe where a word goes on from the character before, though its glyph stands elsewhere")
 case("u0995 u09BF", SHORT .. "--show-flags --unicodes-before=0995")
 case("u0995 u09BF", SHORT .. "--show-flags --unicodes-before=0020")
 note "Stages: rclt counts where the language system lists it: without lookups, with feature variations that take them away, and off"

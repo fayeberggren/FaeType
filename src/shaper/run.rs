@@ -12,6 +12,7 @@ use super::position::{place, settle};
 use super::read::read;
 use super::recipe::{DEFAULT, HEBREW, Question, records, shaped};
 use super::script::hangul::HANGUL;
+use super::script::indic::INDIC;
 use super::script::joining::{ARABIC, SYRIAC};
 use super::script::khmer::KHMER;
 use super::script::myanmar::MYANMAR;
@@ -120,8 +121,7 @@ pub(super) fn close(job: &mut Job) -> Vec<ShapedGlyph> {
     glyphs
 }
 
-/// The part of `shaper` for `script`, or the default one where the script has
-/// none yet.
+/// The part of `shaper` for `script`.
 fn part_of(shaper: Shaper, script: Script) -> &'static Part {
     match shaper {
         Shaper::Default => &DEFAULT,
@@ -129,7 +129,7 @@ fn part_of(shaper: Shaper, script: Script) -> &'static Part {
         Shaper::Arabic => &ARABIC,
         Shaper::Hangul => &HANGUL,
         Shaper::Hebrew => &HEBREW,
-        Shaper::Indic => &DEFAULT,
+        Shaper::Indic => &INDIC,
         Shaper::Khmer => &KHMER,
         Shaper::Myanmar => &MYANMAR,
         Shaper::Thai => &THAI,

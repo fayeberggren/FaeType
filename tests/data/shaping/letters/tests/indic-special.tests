@@ -157,3 +157,6 @@
 ../fonts/init.ttf;--no-positions --show-flags --script=deva --unicodes-before=U+E000;U+0915,U+093F;[left.init=0|ka=0]
 ../fonts/init.ttf;--no-positions --show-flags --script=deva --unicodes-before=U+0020,U+0941;U+0915,U+093F;[left=0|ka=0]
 ../fonts/init.ttf;--no-positions --show-flags --script=deva --unicodes-before=U+0915,U+0020;U+0915,U+093F;[left.init=0|ka=0]
+# Old Kannada: the first halant goes behind the last letter, unless another one stands anywhere after that
+../fonts/indic-knda-old.ttf;--no-positions --show-flags;U+0C95,U+0CCD,U+0CAC;[ka=0|ba.blwf=0]
+../fonts/indic-knda-old.ttf;--no-positions --show-flags;U+0C95,U+0CCD,U+0CAC,U+200D,U+0CCD;[ka=0|virama=0|ba=0|space=0|virama=0]

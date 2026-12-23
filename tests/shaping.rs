@@ -28,7 +28,6 @@ fn main() -> std::process::ExitCode {
     runner::run(&runner::Choice {
         folders: &[],
         excluded: &[],
-        waits: |_, _| None,
         check: |_, _, _, _, _| None,
         again: false,
     })

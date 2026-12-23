@@ -325,9 +325,10 @@ have a below-base or post-base form, post-base ones only after below-base ones
 at the first full letter. If there is none, the letter passed last is the base.
 In addition (`H`):
 
-- The search ends at a ZWJ that directly follows a halant. The letter passed
-  last is the base. If none was passed, the syllable has no base, and everything
-  in it counts as before the base.
+- The search ends at a ZWJ that directly follows a halant, also where either
+  begins a ligature. The letter passed last is the base. If none was passed, the
+  syllable has no base, and everything in it counts as before the base: matras
+  and signs too stay in their order.
 - The [reph](#reph) and the joiners after it are not searched.
 - 0A75, the medial, ends the search as a full letter but takes the
   [place](#order-inside-the-syllable) of what stands before it. So such a
@@ -340,7 +341,6 @@ the base:
 
 | Case | Base |
 |---|---|
-| There is no *f*, and the syllable ends in a plain ZWJ | That ZWJ |
 | There is no *f* | None: the base is *lost* |
 | `pref` was given to a glyph after *f*, and the first such glyph is no ligature, or one that was split again | That glyph, or the first after it that is no plain halant. *Lost* if there is none |
 | *f* has the place *base*, or is the syllable's first glyph | *f* |
@@ -350,6 +350,7 @@ the base:
   plain halant, with joiners around it, and one glyph, as they follow *f* (or
   the base of the `pref` row) without a gap. The last of these glyphs that is a
   letter with the place *below* is the base.
+- `pref` counts as given also where the caller has it on for the whole run.
 - A nukta or a plain halant is never the base while a glyph stands before it:
   the base goes back to the first glyph before it that is neither, or to the
   syllable's first.
@@ -403,16 +404,18 @@ place of their own:
 
 - Each takes the place of the nearest glyph before it that is no sign, or
   *start* if there is none. A halant that would get *left* takes instead the
-  place of the nearest glyph before it that is not *left*.
+  place of the nearest glyph before it that is not *left*, if there is one. What
+  is attached behind that halant still gets *left*.
 - Then each letter after the base gives its place to all that stands between it
-  and the previous letter or matra after the base, or else the base, signs
-  excepted. So a halant goes with the letter that follows it.
+  and the previous letter or matra after the base, or else the base. So a halant
+  goes with the letter that follows it.
 - A sign directly before a late matra goes with the matra.
 
-**Old model.** Before the sort, the first halant after the base moves to just
-after the last letter of the syllable: Ka, halant, Da becomes Ka, Da, halant, as
-the old features expect consonant + halant (the page). In Kannada it stays when
-another halant follows that last letter (`H`).
+**Old model.** Before the sort, the first halant after the base, also one that
+begins a ligature, moves to just after the last letter of the syllable: Ka,
+halant, Da becomes Ka, Da, halant, as the old features expect consonant + halant
+(the page). In Kannada it stays when another halant stands anywhere behind that
+last letter (`H`).
 
 **Kannada.** Where a syllable begins with Ra, halant, ZWJ, the halant and the
 ZWJ change places first and join clusters, so the Ra makes no reph in a usual
@@ -430,11 +433,13 @@ only when the font has `rphf`:
 | The seven others | The first two glyphs | No joiner follows, and `rphf` takes the two |
 
 - In a usual font the two are Ra and halant. Nothing else asks for that: where
-  `rphf` also takes Ka and halant, these become a reph as well. `H`
+  `rphf` also takes Ka and halant, these become a reph as well. Where it takes a
+  halant first, that keeps the place *start* and does not move. `H`
 - Joiners that follow belong to the reph too.
-- If the rest of the syllable gives no base, and the reph with its joiners is
-  one or two glyphs, it is no reph, and its first glyph is the base. So the Ra
-  of Ra, halant, Ka, halant, ZWJ is a full one.
+- If the rest of the syllable gives no base, the first glyph of the reph is the
+  base, and letters after it take the places of their forms. A reph that is one
+  or two glyphs with its joiners is then none: the Ra of Ra, halant, Ka, halant,
+  ZWJ is a full one. A longer one, as in Telugu, keeps the place *reph*.
 - The page has Ra + halant alone. The rest is `H`, and Telugu's ZWJ is from the
   Unicode core specification.
 
@@ -472,10 +477,9 @@ the base is not its first one:
 
 - In Malayalam and Tamil they go directly before the base. `H`
 - Elsewhere they go after the last plain halant before the base (the page). A
-  halant that a ZWJ follows does not count, and the search goes on before it.
-  (`H`: the page puts the matra after such a ZWJ.)
-- If a matra is met before a halant is, or nothing is, they stay in front. So
-  they do when the halant found is attached to a left matra.
+  halant that a ZWJ follows does not count, even if that ZWJ is the base, and the
+  search goes on before it. (`H`: the page puts the matra after such a ZWJ.)
+- If a matra is met before a halant is, or nothing is, they stay in front.
 - When the base is lost, the last glyph stands for it here. `H`
 
 ### Forms of Ra that go before the base
@@ -498,7 +502,7 @@ Otherwise they stay, and hold the [base](#the-base).
 | `nukt` `akhn` `rkrf` `vatu` `cjct` `pres` `abvs` `blws` `psts` `haln` | All glyphs |
 | `rphf` | The reph |
 | `half` | All before the base, the reph included |
-| `blwf` | All after the base. In the new model also all before it, Telugu and Kannada excepted. In old Devanagari also each Ra + halant before the base that no ZWJ follows |
+| `blwf` | All after the base. In the new model also all before it, Telugu and Kannada excepted. In old Devanagari also each Ra + halant before the base that no ZWJ follows, where a ligature counts as its first letter (`H`) |
 | `abvf` `pstf` | All after the base |
 | `pref` | The pair [above](#forms-of-ra-that-go-before-the-base) |
 | `init` | [Below](#init) |
@@ -514,14 +518,15 @@ Otherwise they stay, and hold the [base](#the-base).
 
 `init` is on at a syllable's first glyph when that has the place *left* after
 the second arrangement, and no word goes on before it. A word goes on when the
-glyph before, or for the run's first glyph the character that the caller gives
-as the nearest context, is a letter, a mark or a format character (general
-categories L, M and Cf).
+glyph before, as its own syllable's features leave it (`F`), is a letter, a mark
+or a format character (general categories L, M and Cf). For the run's first glyph
+the character before its cluster in the text counts, which from left to right is
+the nearest context.
 
 | Before the syllable | `init` | Flag |
 |---|---|---|
 | A glyph with which a word goes on | Off | The two glyphs around the boundary |
-| Another glyph | On | None |
+| Another glyph | On | The two glyphs, if a word goes on from the character before the syllable in the text (`F`) |
 | The context, whatever it is | By the rule | None |
 
 The page for Bengali has "at the beginning of a word". What a word is, is `H`,
@@ -532,11 +537,16 @@ and so are the flags, and `init` in the other eight scripts.
 (`H`)
 
 - The first arrangement in the old model joins everything from the base to the
-  end.
+  end. The halant that moves joins what it crosses first, and then ends that
+  range, so what only shares a cluster with the last letter stays apart.
 - In the new model, look at the glyphs from the base on. Where the same glyphs
   stand before a boundary as did before the sort, the boundary stays, and the
   glyphs between two such boundaries join. The base begins a new range.
-- Neither joins anything before the base, or in a syllable without one.
+- Neither joins anything before the base, or in a syllable without one, but for
+  what the halant crosses (`F`).
+- The next syllable can begin inside the cluster of this one's last glyph. If the
+  first arrangement takes that glyph into a lower cluster, the two glyphs around
+  the boundary are flagged. `F`
 - In the second arrangement each move joins the range it crosses: from the
   leftmost left matra's final place through the base, also when the matras stay
   in front, from the syllable's start through the reph's final place, and from

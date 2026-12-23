@@ -2,6 +2,7 @@
 
 mod common;
 pub(super) mod hangul;
+pub(super) mod indic;
 pub(super) mod joining;
 pub(super) mod khmer;
 pub(super) mod myanmar;

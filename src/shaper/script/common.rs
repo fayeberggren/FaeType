@@ -46,13 +46,12 @@ pub fn syllables(job: &mut Job, types: &[u8], mut act: impl FnMut(&mut Job, Rang
 /// type `broken`, if the font has one: before the first glyph, or behind it if
 /// that is of the kind `repha`. O(glyphs).
 pub fn circles(job: &mut Job, broken: u8, circle: u8, repha: Option<u8>) {
-    let Some(glyph) = job.instance.face().cmap_glyph('\u{25CC}') else {
-        return;
-    };
     syllables(job, &[broken], |job, places| {
         let first = places.start;
         let place = first + usize::from(Some(job.row[first].kind) == repha);
-        if job.row.insert_circle(place, first, glyph) {
+        if let Some(glyph) = job.instance.face().cmap_glyph('\u{25CC}')
+            && job.row.insert_circle(place, first, glyph)
+        {
             job.row.set_kind(place, circle, 0);
         }
     });
@@ -85,7 +84,8 @@ pub fn shift(row: &mut Row, places: Range<Place>, to: Place) {
 
 /// Sorts `places` by rank, equal ones as they stand, and joins what this moves
 /// with all that it crosses. Then those of the rank [`FRONT`] go by
-/// [`last_first`]. O(p log p) for p places, and O(p) if they are sorted.
+/// [`last_first`], and join if several lead. O(p log p) for p places, and O(p) if
+/// they are sorted.
 pub fn order(row: &mut Row, places: Range<Place>, leads: impl Fn(&Record) -> bool) {
     if !places.clone().is_sorted_by_key(|place| row[place].rank) {
         for crossed in crossed(row, places.clone()) {
@@ -94,8 +94,11 @@ pub fn order(row: &mut Row, places: Range<Place>, leads: impl Fn(&Record) -> boo
         row.arrange(places.clone());
     }
     let front = |place: &Place| row[*place].rank == FRONT;
-    let end = places.start + places.clone().take_while(front).count();
-    last_first(row, places.start..end, leads);
+    let front = places.start..places.start + places.take_while(front).count();
+    if front.clone().filter(|&place| leads(&row[place])).count() > 1 {
+        row.one_cluster(front.clone());
+        last_first(row, front, leads);
+    }
 }
 
 /// The stretches of `places` within which a sort by rank moves glyphs: none
@@ -116,13 +119,9 @@ pub fn crossed(row: &Row, places: Range<Place>) -> Vec<Range<Place>> {
 }
 
 /// Turns the order of the glyphs in `places` that lead round, each with those
-/// behind it that don't. The first glyph has to lead. If several do, all join.
+/// behind it that don't. The first glyph has to lead. The clusters go along.
 /// O(places).
 pub fn last_first(row: &mut Row, places: Range<Place>, leads: impl Fn(&Record) -> bool) {
-    if places.clone().filter(|&place| leads(&row[place])).count() < 2 {
-        return;
-    }
-    row.one_cluster(places.clone());
     row.reverse(places.clone());
     let mut start = places.start;
     for place in places {

@@ -205,6 +205,7 @@ Here HarfBuzz's output is not the reference. A comment that begins with
 | Letters of another script in an Indic, Khmer or Myanmar run | They have no [kind](clusters-of-letters.md#kinds-of-indic-characters) | The pages of Microsoft describe one script each |
 | The [reph](clusters-of-letters.md#reph) before a last halant | It goes directly before the halant after any number of matras | One rule for one matra and for more |
 | 0E3B and 0EC7, which are unassigned, before [SARA AM](run.md#thai-and-lao) | They are no marks above, so NIKHAHIT doesn't go before them | Nobody knows what they are |
+| Boundaries of Indic syllables inside a [cluster](clusters-of-letters.md#clusters-of-indic-syllables), or where the glyph and the character before a syllable disagree on [`init`](clusters-of-letters.md#init) | They are flagged | The break is unsafe |
 | `init` and `stch` | Unassigned and private-use characters neither continue a word nor stand under a stretched mark | Nobody knows what they are |
 | [Stretching](clusters-of-letters.md#stretching) | Copies are bounded by the glyph limit alone, pieces without width are drawn once, and left to right is the mirror image of right to left | A mark covers its text whatever the length, on either side alike |
 | Context rules of format 3 when a letter's form is tested | The first glyph is tested [exactly](clusters-of-letters.md#forms-that-the-font-gives-a-letter) | The rule names its glyphs |

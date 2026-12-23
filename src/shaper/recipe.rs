@@ -5,6 +5,7 @@
 use std::cmp::Reverse;
 use std::iter::once;
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use super::tags::{self, digits_without_letters, language_tags, tags_of};
 use super::{
@@ -531,6 +532,7 @@ impl Recipe {
             mark: on(b"mark").is_some_and(|want| want.features[1].is_some()),
             kern: is_on && kern.is_some(),
             beside: falls_back && !gpos && kern.is_none_or(|kern| !kern.across),
+            indic: OnceLock::new(),
         };
         wants.retain_mut(|want| {
             want.settings = recipe.places_of(want.tag);

@@ -73,6 +73,7 @@ pub use self::tags::{native_direction, own_shaper, script_tags};
 use self::kern::Kerning;
 use self::position::Links;
 use self::row::Row;
+use self::script::indic;
 use self::sieve::Sieve;
 use self::work::Work;
 use crate::face::{FaceInstance, Scratch};
@@ -625,6 +626,8 @@ struct Recipe {
     kern: bool,
     /// Whether marks are placed by their outlines.
     beside: bool,
+    /// What the Indic shaper goes by, once a syllable has asked.
+    indic: OnceLock<indic::Model>,
 }
 
 impl Recipe {
@@ -943,6 +946,7 @@ mod tests {
             mark: false,
             kern: false,
             beside: false,
+            indic: OnceLock::new(),
         }
     }
 

@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::*;
 use crate::face::{Face, FaceInstance, Scratch};
@@ -170,6 +170,7 @@ impl Reading {
                 mark: true,
                 kern: false,
                 beside: false,
+                indic: OnceLock::new(),
             },
             gdef: true,
             direction,

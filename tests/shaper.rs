@@ -20,10 +20,8 @@ mod shaper {
 use std::ops::Range;
 use std::sync::Arc;
 
-use faetype::face::{Face, FaceInstance};
-use faetype::shaper::{ShapeCache, own_shaper};
-use faetype::tables::Tag;
-use faetype::unicode::props::Script;
+use faetype::face::FaceInstance;
+use faetype::shaper::ShapeCache;
 
 use shaper::{Direction, Feature, Run, ShapedRun, native_direction, shape};
 
@@ -76,35 +74,6 @@ const UNCUT: &[&str] = &[
     // The table `kern` takes a mark as the first of a pair where a run begins.
     "../fonts/kern-plain.ttf;--show-flags;U+006D,U+007A,U+006D,U+0062;",
 ];
-
-/// The scripts with a part of their own that the shaper has.
-#[rustfmt::skip]
-const PARTS: &[Script] = {
-    use Script::*;
-    &[
-        Arabic, Hangul, Hebrew, Khmer, Lao, Myanmar, Syriac, Thai,
-        // The Universal Shaping Engine's.
-        Adlam, Ahom, Balinese, Batak, BeriaErfe, Bhaiksuki, Brahmi, Buginese, Buhid, Chakma, Cham,
-        Chorasmian, CyproMinoan, DivesAkuru, Dogra, Duployan, EgyptianHieroglyphs, Elymaic, Garay,
-        Grantha, GunjalaGondi, GurungKhema, HanifiRohingya, Hanunoo, Javanese, Jurchen, Kaithi,
-        Kawi, KayahLi, Kharoshthi, KhitanSmallScript, Khojki, Khudawadi, KiratRai, Lepcha, Limbu,
-        Mahajani, Makasar, Mandaic, Manichaean, Marchen, MasaramGondi, Medefaidrin, MeeteiMayek,
-        Miao, Modi, Mongolian, Multani, NagMundari, Nandinagari, Newa, Nko, NyiakengPuachueHmong,
-        OlOnal, OldSogdian, OldUyghur, PahawhHmong, PhagsPa, ProtoCuneiform, PsalterPahlavi, Rejang,
-        Saurashtra, Seal, Sharada, Siddham, Sidetic, Sinhala, Sogdian, Soyombo, Sundanese, Sunuwar,
-        SylotiNagri, Tagalog, Tagbanwa, TaiLe, TaiTham, TaiViet, TaiYo, Takri, Tangsa, Tibetan,
-        Tifinagh, Tirhuta, Todhri, TolongSiki, Toto, TuluTigalari, Vithkuqi, Wancho, Yezidi,
-        ZanabazarSquare,
-    ]
-};
-
-/// Runs whose script asks for a part that the shaper doesn't have yet.
-fn waits(face: &Face, script: Script) -> Option<&'static str> {
-    let has = |tag| face.font().table(Tag::new(tag)).is_some();
-    let morx = has(b"morx") && !has(b"GSUB");
-    let own = script == Script::Hangul || own_shaper(script, None);
-    (own && !morx && !PARTS.contains(&script)).then_some("the script has no part of its own yet")
-}
 
 /// Cuts the run before each cluster without the flag and shapes both pieces
 /// (`Breaking lines`), and asks a cache for it twice. O(clusters × shaping).
@@ -167,7 +136,6 @@ fn main() -> std::process::ExitCode {
     runner::run(&runner::Choice {
         folders: &["engine", "rules", "run", "letters", "more", "apple"],
         excluded: EXCLUDED_LINES,
-        waits,
         check,
         again: true,
     })

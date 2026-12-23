@@ -515,8 +515,15 @@ impl<'a> Row<'a> {
     pub fn rotate(&mut self, places: Range<Place>, count: usize) {
         if count > 0 && count < places.len() {
             self.one_cluster(places.clone());
-            self.slice(places).rotate_left(count);
+            self.slide(places, count);
         }
+    }
+
+    /// Moves the first `count` of `places` behind the others. The clusters go
+    /// along, as in [`Row::arrange`]. O(places).
+    pub fn slide(&mut self, places: Range<Place>, count: usize) {
+        self.edit(places.len());
+        self.slice(places).rotate_left(count);
     }
 
     /// Turns `places` round. The clusters go along, as in [`Row::arrange`].
@@ -1263,6 +1270,8 @@ mod tests {
         let mut row = self::row("abcdef", &work);
         row.rotate(1..5, 3);
         assert_eq!(shown(&row), "a0 e1 b1 c1 d1 f5");
+        row.slide(3..6, 1);
+        assert_eq!(shown(&row), "a0 e1 b1 d1 f5 c1");
     }
 
     #[test]

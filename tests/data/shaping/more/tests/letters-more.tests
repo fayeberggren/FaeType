@@ -7,6 +7,8 @@
 ../fonts/half-ligature.ttf;--no-positions --features=half[0:1];U+0915,U+094D,U+0915,U+094D;[x1=0|u0915=2|u094D=2]
 ../fonts/half-ligature.ttf;--no-positions --features=half=0;U+0915,U+094D,U+0915;[u0915=0|u094D=0|u0915=2]
 ../fonts/half-ligature.ttf;--no-positions --features=half[0:9]=0;U+0915,U+094D,U+0915;[x1=0|u0915=2]
+# A ZWNJ takes half back to the nearest letter, and no farther
+../fonts/half-ligature.ttf;--no-positions;U+0915,U+094D,U+0915,U+200C,U+094D;[x1=0|u0915=2|space=3|u094D=3]
 ../fonts/half-split.ttf;--no-positions;U+0915,U+094D,U+0915,U+093F;[u0915=0|u094D=0|u093F=2|u0915=2]
 ../fonts/half-split-other.ttf;--no-positions;U+0915,U+094D,U+0915,U+093F;[u093F=0|u0915=0|x2=0|u0915=0]
 # The caller's half for the whole run: a ZWNJ takes it from the letter before it, and nothing else
@@ -33,6 +35,16 @@
 # The base: a pref pair that became a ligature goes before it; one that did not holds it
 ../fonts/pref-ligature.ttf;--no-positions;U+0D15,U+0D4D,U+0D30,U+0D46;[u0D46=0|x1=0|u0D15=0]
 ../fonts/pref-context.ttf;--no-positions;U+0D15,U+0D4D,U+0D30,U+0D46;[u0D15=0|u0D4D=0|u0D46=0|u0D30=0]
+# Malayalam's pref ligature goes directly before the base, not before the half form
+../fonts/pref-half.ttf;--no-positions;U+0D15,U+0D4D,U+0D15,U+0D4D,U+0D30;[x2=0|x1=2|u0D15=2]
+# The base: with pref on for the whole run a glyph behind it holds it, and the reph's ligature is none of pref's
+../fonts/pref-given.ttf;--no-positions --features=pref;U+0930,U+094D,U+0915,U+200D;[u0915=0|space=0|x1=0]
+# The base: a halant left behind a ligature is none, so the matra goes before the ligature
+../fonts/base-taken.ttf;--no-positions;U+0D15,U+0D4D,U+0D15,U+0D46,U+0D4D;[u0D46=0|x1=0|u0D4D=0]
+# Reph: with no base behind it, its Ra is the base, and the letters take the places of their forms
+../fonts/reph-alone.ttf;--no-positions;U+09B0,U+09CD,U+0995,U+09CD,U+09B0,U+09CD,U+200D;[u09B0=0|u09CD=0|u09B0=0|u09CD=0|space=0|x2=0]
+# Reph: it goes behind the first halant and a ZWJ after that
+../fonts/reph-alone.ttf;--no-positions;U+09B0,U+09CD,U+0995,U+09CD,U+200D,U+0995;[u0995=0|u09CD=0|space=0|x1=0|u0995=5]
 # Reph: Telugu's needs a ZWJ; rphf may take two glyphs or all three
 ../fonts/reph-telugu-three.ttf;--no-positions;U+0C30,U+0C4D,U+200D,U+0C15;[u0C15=0|x1=0]
 ../fonts/reph-telugu-three.ttf;--no-positions;U+0C30,U+0C4D,U+0C15;[u0C30=0|u0C4D=0|u0C15=2]
@@ -126,10 +138,30 @@
 ../fonts/letters.ttf;--no-positions --script=beng;U+0985,U+09BE;[u0985=0|dotted=0|u09BE=0]
 # FæType's own: every sequence of the file counts in a run of any of these scripts
 ../fonts/letters.ttf;--no-positions --script=deva;U+0985,U+09BE;[u0985=0|dotted=0|u09BE=0]
+# Without a base matras keep their order; a halant before a ZWJ holds no left matra, even where that ZWJ is the base
+../fonts/letters.ttf;--no-positions --script=deva;U+0915,U+093F,U+094D,U+200D,U+093E;[u0915=0|u094D=0|u093F=0|space=0|u093E=0]
+../fonts/letters.ttf;--no-positions --script=deva;U+0930,U+094D,U+200D,U+093F;[u093F=0|dotted=0|u0930=0|u094D=0|space=0]
+# FæType's own: a break inside a cluster that the sort has torn is unsafe
+../fonts/letters.ttf;--no-positions --script=deva --show-flags;U+0915,U+093F,U+200C,U+093F,U+200D;[u093F=0|u093F=0|space=0|u0915=0|space=2#1]
+# A halant behind a left matra goes before it, unless nothing else is there
+../fonts/no-dotted.ttf;--no-positions --script=deva;U+093F,U+094D;[u093F=0|u094D=0]
+../fonts/no-dotted.ttf;--no-positions --script=deva;U+200C,U+093F,U+094D;[space=0|u094D=0|u093F=0]
+../fonts/no-dotted.ttf;--no-positions --script=deva;U+0915,U+093F,U+094D;[u093F=0|u0915=0|u094D=0]
+../fonts/no-dotted.ttf;--no-positions --script=deva;U+200C,U+093F,U+200C,U+093F,U+094D;[space=0|u094D=0|u093F=0|u093F=0|space=0]
+# Reph: where rphf takes a halant first, what that becomes stays in front
+../fonts/reph-halant.ttf;--no-positions;U+094D,U+0930,U+094D,U+0915;[x2=0|u094D=0|u0915=3]
+# The base: a ZWJ behind a halant ends the search, also when it begins a ligature
+../fonts/base-zwj.ttf;--no-positions;U+0915,U+094D,U+200D,U+0915;[x2=0|x1=0]
+# Old Devanagari: blwf is on at Ra and halant before the base, also where they begin a ligature
+../fonts/ra-halant.ttf;--no-positions;U+0930,U+094D,U+094D,U+0915;[x1=0|x2=0|u0915=3]
+# The old model: the halant's move joins nothing behind the last letter
+../fonts/halant-old.ttf;--no-positions;U+0915,U+094D,U+0930,U+FE00;[u0915=0|x1=0|space=2]
 # init: where a word goes on it is off, and the boundary is flagged, unless the word goes on from the context
 ../fonts/init-bengali.ttf;--no-positions --show-flags;U+0995,U+09BF;[x1=0|u0995=0]
 ../fonts/init-bengali.ttf;--no-positions --show-flags;U+0995,U+0995,U+09BF;[u0995=0|u09BF=1#1|u0995=1#1]
 ../fonts/init-bengali.ttf;--no-positions --show-flags;U+0020,U+0995,U+09BF;[space=0|x1=1|u0995=1]
+# FæType's own: a break is unsafe where a word goes on from the character before, though its glyph stands elsewhere
+../fonts/init-bengali.ttf;--no-positions --show-flags;U+25CC,U+09BF,U+0995,U+09BF;[x1=0|dotted=0|x1=2#1|u0995=2#1]
 ../fonts/init-bengali.ttf;--no-positions --show-flags --unicodes-before=0995;U+0995,U+09BF;[u09BF=0|u0995=0]
 ../fonts/init-bengali.ttf;--no-positions --show-flags --unicodes-before=0020;U+0995,U+09BF;[x1=0|u0995=0]
 # Stages: rclt counts where the language system lists it: without lookups, with feature variations that take them away, and off
