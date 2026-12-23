@@ -668,23 +668,42 @@ machine.
   each goes through the row a fixed number of times, but arrange no other
   syllable.
 
-The limit is at least twice what a real font needs. Noto Sans Duployan needs by
-far the most, as a letter can become 290 glyphs there. The most units for each
-character that a search among 807 fonts of all scripts has found:
+A real font loses nothing to the limit. Noto Sans Duployan needs by far the most,
+as a letter can become 290 glyphs there. The most units for each character that
+searches among 807 fonts of all scripts have found, with letters chosen for what
+they cost:
 
-| Characters | 1 | 3 | 7 | 100 |
-|---|---|---|---|---|
-| Noto Sans Duployan | 34.438 | 32.939 | 32.691 | 31.606 |
-| Noto Sans Grantha | 1.125 | 1.457 | 1.407 | 651 |
-| Noto Nastaliq Urdu | 636 | 583 | 551 | 563 |
-| All others | 482 | 368 | 346 | 168 |
-| The limit | 75.000 | 68.333 | 66.429 | 65.100 |
+| Characters | 1 | 3 | 7 | 100 | 10.000 |
+|---|---|---|---|---|---|
+| Noto Sans Duployan | 34.438 | 32.939 | 32.691 | 31.606 | 31.485 |
+| Noto Sans Grantha | 1.156 | 1.457 | 1.407 | 2.154 | 2.183 |
+| Noto Nastaliq Urdu | 636 | 760 | 906 | 1.000 | 1.006 |
+| All others | 482 | 489 | 491 | 493 | 493 |
+| The limit | 75.000 | 68.333 | 66.429 | 65.100 | 33.601 |
+
+And with running text, the most of any piece of that length. The texts are the
+Universal Declaration of Human Rights, samples and the translations of desktop
+programs, in more than 140 scripts, each repeated where it is too short. For
+Duployan they are French, English and Chinook Jargon put into its letters:
+
+| Characters | 100 | 1.000 | 10.000 |
+|---|---|---|---|
+| Noto Sans Duployan | 10.905 | 10.162 | 10.107 |
+| Noto Sans Grantha | 605 | 531 | 520 |
+| Noto Nastaliq Urdu | 251 | 235 | 236 |
+| All others | 228 | 202 | 199 |
+
+So the first 5.000 characters of a run have twice what the dearest letters need,
+and the rest have what any font but Duployan's needs. In that one a run comes out
+whole up to 11.000 of the dearest letter, or 39.000 characters of running text.
 
 A hostile font can use all of it, at up to about 800 instructions a unit. The
-dearest one known, whose rules each look for another glyph past a thousand
-joiners, takes 52 × 10⁹ instructions for a line of 1.000 characters, for which
-HarfBuzz 15.2.0 takes 154 × 10⁹. With four rules of 900 glyphs that fail at the
-last one it is 31 × 10⁹, and 69 × 10⁹ in HarfBuzz.
+dearest one known, whose rules each look for another glyph past all the joiners,
+takes 52 × 10⁹ instructions for a line of 1.000 characters, for which HarfBuzz
+15.2.0 takes 154 × 10⁹. With four rules of 900 glyphs that fail at the last one it
+is 31 × 10⁹, and 69 × 10⁹ in HarfBuzz. A longer run takes 262 × 10⁹ in the dearest
+font for its first 5.000 characters and 1,8 × 10⁶ for each further one: 344 × 10⁹
+for 51.200. With 32 subtables of 32.000 rules that fail, those take 92 × 10⁹.
 
 Outlines that shaping loads, for marks placed without `GPOS` and for the
 advances of a variable face without `HVAR`, count towards the

@@ -23,19 +23,26 @@ pub(super) struct Work {
 }
 
 impl Work {
-    /// For a run of `characters`, the context not counted.
+    /// For a run of `characters`, the context not counted: 65.000 for each of the
+    /// first 5.000, which may all be the dearest letters of a font, and 2.200 for
+    /// each of the rest. No letters are known to need more in any font but those
+    /// for Duployan (`docs/design.md`, Work and its limits).
     pub fn of_run(characters: usize) -> Work {
-        Work::new(characters, 65_000, 10_000)
+        let first = characters.min(5_000) as u64;
+        let rest = characters as u64 - first;
+        let rest = rest.saturating_mul(2_200);
+        Work::new(characters, rest.saturating_add(65_000 * first))
     }
 
     /// For the check of a table of `bytes`, each structure and array charged
     /// its bytes whenever the check reaches it.
     pub fn of_check(bytes: usize) -> Work {
-        Work::new(bytes, 44, 10_000)
+        Work::new(bytes, (bytes as u64).saturating_mul(44))
     }
 
-    fn new(size: usize, each: u64, more: u64) -> Work {
-        let amount = (size as u64).saturating_mul(each).saturating_add(more);
+    /// With `amount` to do, and 10.000 more.
+    fn new(size: usize, amount: u64) -> Work {
+        let amount = amount.saturating_add(10_000);
         Work {
             left: Cell::new(amount.saturating_mul(16).saturating_add(1)),
             glyphs: size.saturating_mul(400).saturating_add(10_000),
@@ -108,6 +115,14 @@ mod tests {
         assert!(!work.allows(1));
         assert!(!Work::of_run(2).charge(usize::MAX));
         assert!(Work::of_run(usize::MAX).charge(1 << 40));
+    }
+
+    #[test]
+    fn a_long_run_may_do_less_for_each_further_character() {
+        let units = |characters| Work::of_run(characters).left() / 16;
+        assert_eq!(units(4_999), 324_945_000);
+        assert_eq!(units(5_000), 325_010_000);
+        assert_eq!(units(5_001), 325_012_200);
     }
 
     #[test]
