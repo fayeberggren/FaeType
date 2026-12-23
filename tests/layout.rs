@@ -28,7 +28,7 @@ use faetype::face::{Face, FaceInstance};
 use faetype::layout::Families;
 use faetype::layout::{
     Affinity, Align, Cursor, Decoration, Faces, Glyph, GlyphRun, Line, ParagraphLayout,
-    Presentation, Style, StyleSpan,
+    ParagraphStyle, Presentation, Style, StyleSpan,
 };
 use faetype::shape::{Direction, ShapeCache};
 use faetype::tables::base::Baseline;
@@ -263,10 +263,12 @@ fn rebreaks(
             &mut ShapeCache::new(),
             text,
             spans,
-            width,
-            direction,
-            max_lines,
-            align,
+            &ParagraphStyle {
+                direction,
+                max_width: width,
+                max_lines,
+                align,
+            },
         );
         if *layout != fresh {
             return Err(format!(
@@ -305,15 +307,7 @@ fn line_break_case(
         .chain(bidi::paragraphs(input).map(|range| range.end))
         .filter(|&at| at < len)
         .collect();
-    let mut free = ParagraphLayout::new(
-        cache,
-        input,
-        &spans,
-        f32::INFINITY,
-        None,
-        None,
-        Align::Start,
-    );
+    let mut free = ParagraphLayout::new(cache, input, &spans, &ParagraphStyle::default());
     let ends: BTreeSet<usize> = free
         .lines()
         .map(|line| line.range.end)
@@ -380,7 +374,15 @@ fn line_break_case(
         previous = at;
     }
     let width = 1.5 * widest + 1.0;
-    let wrapped = ParagraphLayout::new(cache, input, &spans, width, None, None, Align::Start);
+    let wrapped = ParagraphLayout::new(
+        cache,
+        input,
+        &spans,
+        &ParagraphStyle {
+            max_width: width,
+            ..ParagraphStyle::default()
+        },
+    );
     for line in wrapped.lines() {
         let end = line.range.end;
         if end < len && !usable.contains(&end) {
@@ -457,10 +459,10 @@ fn bidi_case(
         cache,
         input,
         &spans,
-        f32::INFINITY,
-        direction,
-        None,
-        Align::Start,
+        &ParagraphStyle {
+            direction,
+            ..ParagraphStyle::default()
+        },
     );
     let line = first(&layout);
     if layout.line_count() != 1 {
@@ -557,10 +559,7 @@ fn fallback(fonts: &Path) -> Option<Result<String, String>> {
         &mut ShapeCache::new(),
         text,
         &spans(text, &chain, 20.0),
-        f32::INFINITY,
-        None,
-        None,
-        Align::Start,
+        &ParagraphStyle::default(),
     );
     if layout.line_count() != 1 {
         return Some(Err("more than one line".into()));
@@ -630,10 +629,7 @@ fn ligature_carets(fonts: &Path) -> Option<Result<String, String>> {
             &mut ShapeCache::new(),
             text,
             &spans(text, &[face], size),
-            f32::INFINITY,
-            None,
-            None,
-            Align::Start,
+            &ParagraphStyle::default(),
         );
         let mut glyphs = first(&layout).runs().flat_map(|run| run.glyphs());
         let Some(glyph) = glyphs.find(|g| g.cluster == start) else {
@@ -666,10 +662,7 @@ fn ligature_carets(fonts: &Path) -> Option<Result<String, String>> {
         &mut ShapeCache::new(),
         "fi",
         &spans("fi", &[&roboto], 1000.0),
-        f32::INFINITY,
-        None,
-        None,
-        Align::Start,
+        &ParagraphStyle::default(),
     );
     let glyphs: Vec<Glyph> = first(&fi).runs().flat_map(|run| run.glyphs()).collect();
     if glyphs.len() != 1 {
@@ -746,10 +739,7 @@ fn colour_spans(fonts: &Path) -> Option<Result<String, String>> {
             &mut ShapeCache::new(),
             text,
             &spans,
-            f32::INFINITY,
-            None,
-            None,
-            Align::Start,
+            &ParagraphStyle::default(),
         );
         let glyphs = |layout: &ParagraphLayout| -> Vec<(u16, u32, usize)> {
             let glyphs = first(layout).runs().flat_map(|run| run.glyphs());
@@ -819,10 +809,7 @@ fn baselines(fonts: &Path) -> Option<Result<String, String>> {
         &mut ShapeCache::new(),
         text,
         &spans(text, &[&sans, &han], 100.0),
-        f32::INFINITY,
-        None,
-        None,
-        Align::Start,
+        &ParagraphStyle::default(),
     );
     let line = first(&layout);
     let table = line.baselines;
@@ -860,10 +847,7 @@ fn baselines(fonts: &Path) -> Option<Result<String, String>> {
         &mut ShapeCache::new(),
         text,
         &two,
-        f32::INFINITY,
-        None,
-        None,
-        Align::Start,
+        &ParagraphStyle::default(),
     );
     let line = first(&layout);
     for (c, y) in glyph_ys(&layout, text) {
@@ -885,10 +869,7 @@ fn baselines(fonts: &Path) -> Option<Result<String, String>> {
         &mut ShapeCache::new(),
         text,
         &spans(text, &[&sans, &han], 100.0),
-        f32::INFINITY,
-        None,
-        None,
-        Align::Start,
+        &ParagraphStyle::default(),
     );
     let line = first(&layout);
     if line.baselines.dominant != Baseline::IdeographicUnder {
@@ -920,10 +901,7 @@ fn baselines(fonts: &Path) -> Option<Result<String, String>> {
             &mut ShapeCache::new(),
             text,
             &spans(text, &chain, 100.0),
-            f32::INFINITY,
-            None,
-            None,
-            Align::Start,
+            &ParagraphStyle::default(),
         );
         let line = first(&layout);
         if line.baselines.dominant != dominant || line.baselines.get(Baseline::Hanging).is_some() {
@@ -967,10 +945,7 @@ fn one_line(text: &str, chain: &[&FaceInstance]) -> ParagraphLayout {
         &mut ShapeCache::new(),
         text,
         &spans,
-        f32::INFINITY,
-        None,
-        None,
-        Align::Start,
+        &ParagraphStyle::default(),
     )
 }
 
@@ -1239,10 +1214,7 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
             &mut ShapeCache::new(),
             text,
             &spans,
-            f32::INFINITY,
-            None,
-            None,
-            Align::Start,
+            &ParagraphStyle::default(),
         )
     };
     let instance = |found: &Match, extra: &[(Tag, f32)]| {
@@ -1361,10 +1333,12 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
         &mut ShapeCache::new(),
         text,
         &spans,
-        0.0,
-        None,
-        one,
-        Align::Justify,
+        &ParagraphStyle {
+            max_width: 0.0,
+            max_lines: one,
+            align: Align::Justify,
+            ..ParagraphStyle::default()
+        },
     );
     count += 1;
     let lines = layout.line_count();
@@ -1405,10 +1379,7 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
         &mut ShapeCache::new(),
         mixed,
         &spans,
-        f32::INFINITY,
-        None,
-        None,
-        Align::Start,
+        &ParagraphStyle::default(),
     );
     count += 1;
     let xs: Vec<f32> = (0..=mixed.len())

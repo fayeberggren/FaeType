@@ -18,7 +18,9 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use faetype::discovery::{CacheState, Environment, FontCollection, Options, Query};
-use faetype::layout::{Align, Decoration, Faces, Families, ParagraphLayout, Style, StyleSpan};
+use faetype::layout::{
+    Decoration, Faces, Families, ParagraphLayout, ParagraphStyle, Style, StyleSpan,
+};
 use faetype::shape::ShapeCache;
 use faetype::unicode::props::Script;
 
@@ -206,17 +208,7 @@ pub fn label(data: &Path, counter: &Counter) -> Result<Measured, String> {
         },
     }];
     let mut cache = ShapeCache::new();
-    let mut lay = || {
-        ParagraphLayout::new(
-            &mut cache,
-            LABEL,
-            &spans,
-            f32::INFINITY,
-            None,
-            None,
-            Align::Start,
-        )
-    };
+    let mut lay = || ParagraphLayout::new(&mut cache, LABEL, &spans, &ParagraphStyle::default());
     let first = lay();
     if first.lines().all(|line| line.runs().next().is_none()) {
         return Err("the label drew nothing".to_owned());

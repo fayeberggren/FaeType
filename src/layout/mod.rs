@@ -120,6 +120,32 @@ pub enum Align {
     Justify,
 }
 
+/// How a layout's text flows into lines, as the properties of a CSS block do:
+/// by default in each paragraph's own direction, unwrapped, aligned to the
+/// start.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParagraphStyle {
+    /// The direction of every bidi paragraph (UAX #9, P1), or for `None`
+    /// that of its own first strong character (P2, P3).
+    pub direction: Option<Direction>,
+    /// How wide lines may be, how many there may be, and how they align
+    /// ([`ParagraphLayout::rebreak`]).
+    pub max_width: f32,
+    pub max_lines: Option<NonZeroUsize>,
+    pub align: Align,
+}
+
+impl Default for ParagraphStyle {
+    fn default() -> ParagraphStyle {
+        ParagraphStyle {
+            direction: None,
+            max_width: f32::INFINITY,
+            max_lines: None,
+            align: Align::Start,
+        }
+    }
+}
+
 /// A laid out text of one or more paragraphs: its lines from the top, in
 /// pixels from its top left, y downward. [`ParagraphLayout::edit`] changes
 /// its text, and [`ParagraphLayout::rebreak`] its lines. Two layouts are
@@ -239,11 +265,10 @@ impl Draft {
 }
 
 impl ParagraphLayout {
-    /// Lays out `text` in `spans`, which partition it in order: each bidi
-    /// paragraph (UAX #9, P1) takes `direction`, or the direction of its
-    /// first strong character (P2, P3) when `None`, and is itemised and
-    /// shaped, then broken into lines as [`ParagraphLayout::rebreak`]
-    /// breaks them. The layout keeps copies of `text` and `spans`.
+    /// Lays out `text` in `spans`, which partition it in order, by `style`:
+    /// each bidi paragraph is itemised and shaped, then broken into lines as
+    /// [`ParagraphLayout::rebreak`] breaks them. The layout keeps copies of
+    /// `text` and `spans`.
     ///
     /// Every run the layout shapes goes through `cache`, which you own:
     /// keep one for all the layouts of a thread, and a text laid out again
@@ -263,17 +288,15 @@ impl ParagraphLayout {
         cache: &mut ShapeCache,
         text: &str,
         spans: &[StyleSpan],
-        max_width: f32,
-        direction: Option<Direction>,
-        max_lines: Option<NonZeroUsize>,
-        align: Align,
+        style: &ParagraphStyle,
     ) -> ParagraphLayout {
+        let base = |direction| u8::from(direction == Direction::RightToLeft);
         let mut layout = ParagraphLayout {
             paragraphs: Tree::default(),
-            base: direction.map(|d| u8::from(d == Direction::RightToLeft)),
-            measure: Measure::new(max_width, align, TabStops::default()),
-            max_lines,
-            align,
+            base: style.direction.map(base),
+            measure: Measure::new(style.max_width, style.align, TabStops::default()),
+            max_lines: style.max_lines,
+            align: style.align,
             truncated: false,
         };
         layout.edit(cache, 0..0, text, spans);

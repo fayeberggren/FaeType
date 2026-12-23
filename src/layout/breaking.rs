@@ -613,7 +613,7 @@ mod tests {
 
     use super::*;
     use crate::face::{Face, FaceInstance};
-    use crate::layout::{Align, Decoration, Faces, ParagraphLayout, Style, StyleSpan};
+    use crate::layout::{Decoration, Faces, ParagraphLayout, ParagraphStyle, Style, StyleSpan};
     use crate::test_data::not_run;
     use crate::test_fonts;
 
@@ -631,7 +631,7 @@ mod tests {
                 decoration: Decoration::default(),
             },
         }];
-        ParagraphLayout::new(cache, text, &spans, f32::INFINITY, None, None, Align::Start)
+        ParagraphLayout::new(cache, text, &spans, &ParagraphStyle::default())
     }
 
     /// Breaks the first paragraph of `layout` into lines `max_width` wide,

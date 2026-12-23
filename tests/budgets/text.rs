@@ -6,7 +6,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use faetype::face::{Face, FaceInstance};
-use faetype::layout::{Align, Decoration, Faces, ParagraphLayout, Style, StyleSpan};
+use faetype::layout::{
+    Align, Decoration, Faces, ParagraphLayout, ParagraphStyle, Style, StyleSpan,
+};
 use faetype::shape::{self, CONTEXT, Direction, Run, ShapeCache};
 use faetype::tables::Tag;
 use faetype::tables::math::{Axis, Constant, Corner, Stretched};
@@ -312,10 +314,10 @@ pub fn rebreak(data: &Path, counter: &Counter) -> Result<Measured, String> {
             &mut cache,
             &paragraph,
             &spans,
-            WIDTHS[0],
-            None,
-            None,
-            Align::Start,
+            &ParagraphStyle {
+                max_width: WIDTHS[0],
+                ..ParagraphStyle::default()
+            },
         );
         let count = graphemes(&paragraph).count() - 1;
         for width in WIDTHS {
@@ -362,10 +364,10 @@ pub fn keystroke(data: &Path, counter: &Counter) -> Result<Measured, String> {
             &mut cache,
             &text,
             &whole,
-            WIDTHS[1],
-            None,
-            None,
-            Align::Start,
+            &ParagraphStyle {
+                max_width: WIDTHS[1],
+                ..ParagraphStyle::default()
+            },
         );
         for at in start + 1..start + paragraph.len() {
             recorder.part("edit", || layout.edit(&mut cache, at..at, "e", &letter));
