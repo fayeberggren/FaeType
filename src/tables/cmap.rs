@@ -85,22 +85,21 @@ fn rank(platform: u16, encoding: u16, font_page: u16) -> Option<(u8, Encoding)> 
     })
 }
 
-/// Checks that the subtable at `offset` is of a format glyph maps through
+/// Checks that the subtable at `offset` is of a format this module reads
 /// and that its counts fit the table; returns its format. O(1).
 fn check(data: &[u8], offset: usize) -> Result<u16> {
     let format = u16_at(data, offset)?;
-    let length = match format {
-        0 => 6 + 256,
-        4 => {
-            let segments = usize::from(u16_at(data, offset + 6)? / 2);
-            16 + 8 * segments
-        }
-        6 => 10 + 2 * usize::from(u16_at(data, offset + 8)?),
-        10 => 20 + 2 * u32_at(data, offset + 16)? as usize,
-        12 | 13 => 16 + 12 * u32_at(data, offset + 12)? as usize,
+    let (header, record, count) = match format {
+        0 => (6, 1, 256),
+        4 => (16, 8, u32::from(u16_at(data, offset + 6)? / 2)),
+        6 => (10, 2, u16_at(data, offset + 8)?.into()),
+        10 => (20, 2, u32_at(data, offset + 16)?),
+        12 | 13 => (16, 12, u32_at(data, offset + 12)?),
+        14 => (10, 11, u32_at(data, offset + 6)?),
         _ => return Err(Error::Unsupported("cmap format")),
     };
-    slice(data, offset, length)?;
+    let records = (count as usize).saturating_mul(record);
+    slice(data, offset, records.saturating_add(header))?;
     Ok(format)
 }
 
@@ -127,32 +126,24 @@ pub fn choose(data: &[u8], font_page: u16) -> Result<Choice> {
         let encoding = reader.u16()?;
         let offset = reader.u32()?;
         if (platform, encoding) == (0, 5) {
-            if u16_at(data, offset as usize) == Ok(14) && choice.variations.is_none() {
-                let records = u32_at(data, offset as usize + 6).map_or(usize::MAX, |n| n as usize);
-                if slice(
-                    data,
-                    offset as usize,
-                    10usize.saturating_add(11usize.saturating_mul(records)),
-                )
-                .is_ok()
-                {
-                    choice.variations = Some(offset);
-                }
+            if choice.variations.is_none() && check(data, offset as usize) == Ok(14) {
+                choice.variations = Some(offset);
             }
             continue;
         }
         let Some((rank, how)) = rank(platform, encoding, font_page) else {
             continue;
         };
-        if rank < best {
-            if let Ok(format) = check(data, offset as usize) {
-                // The language field is the Macintosh language ID plus one.
-                let turkish = how == Encoding::MacRoman
-                    && language(data, offset as usize, format) == Ok(u32::from(TURKISH) + 1);
-                let how = if turkish { Encoding::MacTurkish } else { how };
-                best = rank;
-                choice.subtable = Some((offset, format, how));
-            }
+        if rank < best
+            && let Ok(format) = check(data, offset as usize)
+            && format != 14
+        {
+            // The language field is the Macintosh language ID plus one.
+            let turkish = how == Encoding::MacRoman
+                && language(data, offset as usize, format) == Ok(u32::from(TURKISH) + 1);
+            let how = if turkish { Encoding::MacTurkish } else { how };
+            best = rank;
+            choice.subtable = Some((offset, format, how));
         }
     }
     Ok(choice)
