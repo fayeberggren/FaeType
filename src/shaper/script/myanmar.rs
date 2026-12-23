@@ -7,8 +7,7 @@ use crate::shaper::recipe::{ask, plain};
 use crate::shaper::row::Row;
 use crate::shaper::syllable::kinds;
 use crate::shaper::syllable::tables::myanmar::kind::{
-    ANUSVARA, ASAT, BELOW, CIRCLE, CONSONANT, HALANT, LEFT, MEDIAL_RA, PLACEHOLDER, RA, SELECTOR,
-    VOWEL,
+    ANUSVARA, ASAT, BELOW, CONSONANT, HALANT, LEFT, MEDIAL_RA, PLACEHOLDER, RA, SELECTOR,
 };
 use crate::shaper::syllable::tables::myanmar::{AUTOMATON, syllable};
 use crate::shaper::{Ask, Job, Joiners, Part, Place, Reach, Shaper, Stage};
@@ -42,7 +41,7 @@ const fn form(tag: &'static [&'static [u8; 4]]) -> Ask {
 }
 
 /// What can be the base.
-const LETTERS: &[u8] = &[CONSONANT, RA, VOWEL, PLACEHOLDER, CIRCLE];
+const LETTERS: &[u8] = &[CONSONANT, RA, PLACEHOLDER];
 
 /// The ranks behind [`FRONT`], where the left matras go.
 mod rank {
@@ -59,7 +58,7 @@ mod rank {
 /// Puts circles into the broken syllables and sorts each syllable.
 /// O(glyphs × log glyphs of a syllable).
 fn arrange(job: &mut Job) {
-    circles(job, syllable::BROKEN, CIRCLE, None);
+    circles(job, syllable::BROKEN, PLACEHOLDER, None);
     syllables(job, &[syllable::LETTER, syllable::BROKEN], |job, places| {
         set_ranks(&mut job.row, places.clone());
         order(&mut job.row, places, |record| record.kind == LEFT);

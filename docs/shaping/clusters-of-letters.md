@@ -563,19 +563,18 @@ numbers) and 17DD (a sign above).
 
 | Kind | Characters |
 |---|---|
-| consonant | 1780–1799 179B–17A2 |
+| consonant, also an independent vowel | 1780–1799 179B–17B3 |
 | ra | 179A |
-| vowel | 17A3–17B3 |
 | halant | 17D2, the COENG |
 | shifter | 17C9 17CA 17CC |
 | over | 17C6 17CB 17CD–17D1 |
 | end | 17C7 17C8 17D3 17DD |
 | left, above, below, right | 17C1–17C3; 17B7–17BA 17BE; 17BB–17BD; 17B6 17BF 17C0 17C4 17C5 |
-| placeholder | 17D9 17E0–17E9 |
+| placeholder | 17D9 17E0–17E9, and the circle 25CC |
 | none | Every other |
 
-**Syllables.** A *base* below is a consonant, a ra or a vowel. A *full letter*
-is a base and at most one shifter, which may have one joiner before it.
+**Syllables.** A *base* below is a consonant or a ra. A *full letter* is a base
+and at most one shifter, which may have one joiner before it.
 
 | Slot | Holds |
 |---|---|
@@ -594,7 +593,7 @@ place, and each with any number of joiners before it.
 
 | Type | Head | Slots |
 |---|---|---|
-| letter | A full letter, a placeholder or a circle | 1 to 9 |
+| letter | A full letter or a placeholder | 1 to 9 |
 | broken | None | 1 to 9 |
 | foreign | Any single character | None |
 
@@ -625,9 +624,8 @@ names are in parentheses.
 
 | Kind | Characters |
 |---|---|
-| consonant | 1000–1003 1005–101A 101C–1020 103F 104E 1050 1051 105B–105D 1061 1065 1066 106E–1070 1075–1081 108E A9E0–A9E4 A9E7–A9EF A9FA–A9FE AA60–AA6F AA71–AA73 AA7A AA7E AA7F |
+| consonant, also an independent vowel | 1000–1003 1005–101A 101C–102A 103F 104E 1050–1055 105B–105D 1061 1065 1066 106E–1070 1075–1081 108E A9E0–A9E4 A9E7–A9EF A9FA–A9FE AA60–AA6F AA71–AA73 AA7A AA7E AA7F |
 | ra | 1004 101B 105A |
-| vowel | 1021–102A 1052–1055 |
 | halant | 1039 |
 | asat (As) | 103A |
 | dot (DB) | 1037 AA7C AA7D |
@@ -637,14 +635,14 @@ names are in parentheses.
 | sign (V) | 1038 1087–108D 108F 109A–109C |
 | selector (VS) | FE00–FE0F |
 | left, above, below, right (VPre…) | 1031 1084; 102D 102E 1033–1035 1071–1074 1085 1086 109D A9E5; 102F 1030 1058 1059; 102B 102C 1056 1057 1062 1067 1068 1083 |
-| placeholder (GB) | 1040–104B 1090–1099 A9F0–A9F9 AA74–AA76 116D0–116E3 |
+| placeholder (GB) | 1040–104B 1090–1099 A9F0–A9F9 AA74–AA76 116D0–116E3, and the circle 25CC |
 | none | Every other |
 
 `F` The slots have no place for a nukta, a tone or a stacker of the Indic table,
 so each is a syllable of the type *foreign*.
 
-**Syllables.** A *kinzi* is a ra, an asat and a halant. A *base* is a consonant,
-a ra or a vowel. A *dot group* is a dot and at most one asat.
+**Syllables.** A *kinzi* is a ra, an asat and a halant. A *base* is a consonant
+or a ra. A *dot group* is a dot and at most one asat.
 
 | Slot | Holds |
 |---|---|
@@ -660,7 +658,7 @@ a ra or a vowel. A *dot group* is a dot and at most one asat.
 
 | Type | Head | Slots |
 |---|---|---|
-| letter | A base, a placeholder or a circle, and at most one selector. A kinzi may stand before it | 1 to 9 |
+| letter | A base or a placeholder, and at most one selector. A kinzi may stand before it | 1 to 9 |
 | foreign | A single joiner or loose sign | None |
 | broken | At most one kinzi and at most one selector | 1 to 9 |
 | foreign | Any single character | None |

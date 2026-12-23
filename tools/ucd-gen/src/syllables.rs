@@ -77,9 +77,8 @@ const INDIC: &str = "
 
 /// Before those of `INDIC_KINDS`, for the characters of no script.
 const KHMER_KINDS: &str = "
-    consonant    1780..1799 179B..17A2
+    consonant    1780..1799 179B..17B3
     ra           179A
-    vowel        17A3..17B3
     halant       17D2
     shifter      17C9 17CA 17CC
     over         17C6 17CB 17CD..17D1
@@ -88,29 +87,28 @@ const KHMER_KINDS: &str = "
     above        17B7..17BA 17BE
     below        17BB..17BD
     right        17B6 17BF 17C0 17C4 17C5
-    placeholder  17D9 17E0..17E9
+    placeholder  17D9 17E0..17E9 25CC
     none         !sc=Zyyy&!sc=Zinh
 ";
 
 const KHMER: &str = "
     joiner      = zwj | zwnj
-    base        = consonant | ra | vowel
+    base        = consonant | ra
     full        = base (joiner? shifter)?
     overs       = (joiner* over)*
     matras      = overs left? overs below? overs (joiner? above)? overs right? overs
     slots       = shifter? (halant full)* (halant | matras (halant base)? end*)
-    letter      : (full | placeholder | circle) slots
+    letter      : (full | placeholder) slots
     broken      : slots
     foreign     : Any
 ";
 
 /// As `KHMER_KINDS`.
 const MYANMAR_KINDS: &str = "
-    consonant    1000..1003 1005..101A 101C..1020 103F 104E 1050 1051 105B..105D 1061 1065 1066
+    consonant    1000..1003 1005..101A 101C..102A 103F 104E 1050..1055 105B..105D 1061 1065 1066
     consonant    106E..1070 1075..1081 108E A9E0..A9E4 A9E7..A9EF A9FA..A9FE AA60..AA6F AA71..AA73
     consonant    AA7A AA7E AA7F
     ra           1004 101B 105A
-    vowel        1021..102A 1052..1055
     halant       1039
     asat         103A
     dot          1037 AA7C AA7D
@@ -127,14 +125,14 @@ const MYANMAR_KINDS: &str = "
     above        102D 102E 1033..1035 1071..1074 1085 1086 109D A9E5
     below        102F 1030 1058 1059
     right        102B 102C 1056 1057 1062 1067 1068 1083
-    placeholder  1040..104B 1090..1099 A9F0..A9F9 AA74..AA76 116D0..116E3
+    placeholder  1040..104B 1090..1099 25CC A9F0..A9F9 AA74..AA76 116D0..116E3
     none         !sc=Zyyy&!sc=Zinh
 ";
 
 const MYANMAR: &str = "
     joiner      = zwj | zwnj
     kinzi       = ra asat halant
-    base        = consonant | ra | vowel
+    base        = consonant | ra
     dots        = dot asat?
     medials     = medial_ya? asat? medial_ra? ((medial_wa medial_ha? medial_la? | medial_ha medial_la? | medial_la) asat?)?
     lefts       = (left selector?)*
@@ -142,7 +140,7 @@ const MYANMAR: &str = "
     rights      = (right medial_ha? medial_la? asat* above* anusvara* dots?)*
     signs       = (sign | loose_sign | pwo anusvara* dot? asat?)*
     slots       = (halant base selector?)* (halant | asat* medials lefts others rights signs joiner?)
-    letter      : kinzi? (base | placeholder | circle) selector? slots
+    letter      : kinzi? (base | placeholder) selector? slots
     foreign     : joiner | loose_sign
     broken      : kinzi? selector? slots
     foreign     : Any

@@ -6,7 +6,7 @@ use super::common::{FRONT, circles, inside, order, stage, switches, syllables};
 use crate::shaper::recipe::{ask, plain};
 use crate::shaper::row::Row;
 use crate::shaper::syllable::kinds;
-use crate::shaper::syllable::tables::khmer::kind::{CIRCLE, HALANT, LEFT, RA};
+use crate::shaper::syllable::tables::khmer::kind::{HALANT, LEFT, PLACEHOLDER, RA};
 use crate::shaper::syllable::tables::khmer::{AUTOMATON, syllable};
 use crate::shaper::{Job, Joiners, Part, Place, Reach, Shaper, Stage};
 
@@ -35,7 +35,7 @@ const LAST: &[&[u8; 4]] = &[b"pres", b"abvs", b"blws", b"psts"];
 /// belong, and brings a subscript ra and the left matras to the front of each
 /// syllable. O(glyphs × log glyphs of a syllable).
 fn arrange(job: &mut Job) {
-    circles(job, syllable::BROKEN, CIRCLE, None);
+    circles(job, syllable::BROKEN, PLACEHOLDER, None);
     let pref = switches(job, &[b"pref"]);
     let cfar = switches(job, &[b"cfar"]);
     let others = switches(job, &[b"blwf", b"abvf", b"pstf"]);

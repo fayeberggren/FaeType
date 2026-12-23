@@ -227,7 +227,7 @@ mod tests {
     fn khmer_types(t: &Table) -> Vec<(u8, Nodes)> {
         use khmer::kind::*;
         use khmer::syllable;
-        let (joiner, base) = (&[ZWJ, ZWNJ], &[CONSONANT, RA, VOWEL]);
+        let (joiner, base) = (&[ZWJ, ZWNJ], &[CONSONANT, RA]);
         let full = |at| {
             let base = t.one(at, base);
             base | t.one(t.maybe(base, joiner), &[SHIFTER])
@@ -242,7 +242,7 @@ mod tests {
             let last = right | t.one(t.one(right, &[HALANT]), base);
             t.one(at, &[HALANT]) | t.many(last, &[END])
         };
-        let head = full(START) | t.one(START, &[PLACEHOLDER, CIRCLE]);
+        let head = full(START) | t.one(START, &[PLACEHOLDER]);
         vec![
             (syllable::LETTER, slots(head)),
             (syllable::BROKEN, slots(START)),
@@ -253,7 +253,7 @@ mod tests {
     fn myanmar_types(t: &Table) -> Vec<(u8, Nodes)> {
         use myanmar::kind::*;
         use myanmar::syllable;
-        let base = &[CONSONANT, RA, VOWEL];
+        let base = &[CONSONANT, RA];
         let dots = |at| at | t.maybe(t.one(at, &[DOT]), &[ASAT]);
         let medials = |at| {
             let at = t.each(at, &[MEDIAL_YA, ASAT, MEDIAL_RA]);
@@ -281,7 +281,7 @@ mod tests {
         };
         let kinzi = t.one(t.one(t.one(START, &[RA]), &[ASAT]), &[HALANT]);
         let before = START | kinzi;
-        let head = t.one(before, base) | t.one(before, &[PLACEHOLDER, CIRCLE]);
+        let head = t.one(before, base) | t.one(before, &[PLACEHOLDER]);
         vec![
             (syllable::LETTER, slots(t.maybe(head, &[SELECTOR]))),
             (syllable::FOREIGN, t.one(START, &[ZWJ, ZWNJ, LOOSE_SIGN])),
@@ -592,7 +592,10 @@ mod tests {
             ('\u{200C}', [i::ZWNJ, k::ZWNJ, m::ZWNJ, u::ZWNJ]),
             ('\u{200D}', [i::ZWJ, k::ZWJ, m::ZWJ, u::CGJ]),
             ('\u{FE00}', [0, 0, m::SELECTOR, u::CGJ]),
-            ('\u{25CC}', [i::CIRCLE, k::CIRCLE, m::CIRCLE, u::B]),
+            (
+                '\u{25CC}',
+                [i::CIRCLE, k::PLACEHOLDER, m::PLACEHOLDER, u::B],
+            ),
             (
                 '\u{00A0}',
                 [i::PLACEHOLDER, k::PLACEHOLDER, m::PLACEHOLDER, u::GB],
