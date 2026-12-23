@@ -23,7 +23,8 @@ pub struct Shapes {
     /// a nested viewport, which clips to it. The shapes under such a property
     /// are listed as if it were not there, and one a pattern paints without
     /// that paint. When this is empty, the list is all that
-    /// [`SvgDocument::render`] draws.
+    /// [`SvgDocument::render`] draws; what that skips too, such as `text`, is
+    /// not named.
     pub left_out: Vec<&'static str>,
 }
 
@@ -33,7 +34,8 @@ pub struct Shape {
     /// Its outline, or centre line, in its user space: that of a `path`, or
     /// of a basic shape, with arcs as cubic curves.
     pub path: Vec<Command>,
-    /// From its user space to pixels.
+    /// From its user space to pixels. Its numbers are not finite where the
+    /// document's transforms multiply past `f64`.
     pub transform: Affine,
     /// The paint it fills with, a solid colour or a gradient placed in pixels,
     /// `fill-opacity` in its alpha.
@@ -49,12 +51,13 @@ pub struct Shape {
 impl SvgDocument {
     /// The shapes [`SvgDocument::render`] draws under `transform`, wherever
     /// they lie, and what else it draws. `currentColor` is black where the
-    /// document gives no `color`. Within the document's [`Limits`](super::Limits)
-    /// and [`MAX_COMPILED`](super::MAX_COMPILED) bytes. O(e + s + d) expected
-    /// for e elements, gradient stops among them, s path segments, and d
-    /// dash lengths, each time a reference draws them.
+    /// document gives no `color`. Within the document's [`Limits`](super::Limits),
+    /// [`MAX_COMPILED`](super::MAX_COMPILED) bytes, and 2²² dash lengths.
+    /// O(e + s + d) expected for e elements, gradient stops among them, s path
+    /// segments, and d dash lengths, each time a reference draws them.
     pub fn shapes(&self, transform: &Affine) -> Result<Shapes, Error> {
         let context = Context::document();
+        // A picture of size 0 has 2²² units of work, one for each dash length.
         let mut compiler = Compiler::new(self, &context, None, 0.0);
         compiler.shapes = Some(Shapes::default());
         compiler.root(0, transform, self.size())?;
