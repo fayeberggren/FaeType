@@ -11,6 +11,7 @@ use crate::flatten::{Polygons, flatten_within};
 use crate::outline::cff::{CFF_STACK, CFF2_STACK};
 use crate::outline::{Command, Point, Work, cff, glyf, limit};
 use crate::overlap::Sweep;
+use crate::paint::{Affine, apply};
 use crate::tables::cff::Cff;
 use crate::tables::glyf::Loca;
 use crate::tables::gvar::Gvar;
@@ -244,6 +245,13 @@ impl Order {
     }
 }
 
+/// Takes the `spent` units from `work`, or fails where that has fewer. O(1).
+pub fn charge(work: &mut u64, spent: u64) -> Result<()> {
+    let left = work.checked_sub(spent);
+    *work = left.ok_or(Error::Limit("work of a conversion"))?;
+    Ok(())
+}
+
 /// A face's outlines and metrics.
 pub struct Glyphs<'a> {
     pub count: u16,
@@ -262,6 +270,9 @@ pub struct Glyphs<'a> {
     /// read.
     pub shape: Option<Shape>,
     source: Source<'a>,
+    /// What takes the charstrings of each font of a CFF table to font units,
+    /// none where all are in them.
+    pub matrices: &'a [Affine],
     /// `VVAR` read as `HVAR` is, for its advances.
     vvar: Option<Numbered<var::Metrics<'a>>>,
     /// The work that may still be spent.
@@ -403,6 +414,7 @@ impl<'a> Glyphs<'a> {
             bounds: head.bounds,
             shape: None,
             source,
+            matrices: &[],
             work,
             layers: Layers::default(),
             order: Order::default(),
@@ -411,12 +423,10 @@ impl<'a> Glyphs<'a> {
         })
     }
 
-    /// Takes the `spent` work, and one unit for the step that took it, from
-    /// what may still be spent, or fails where that is less. O(1).
+    /// [Takes](charge) the `spent` work, and one unit for the step that took
+    /// it, from what may still be spent. O(1).
     pub fn charge(&mut self, spent: u64) -> Result<()> {
-        let left = self.work.checked_sub(spent + 1);
-        *self.work = left.ok_or(Error::Limit("outline work of a conversion"))?;
-        Ok(())
+        charge(self.work, spent + 1)
     }
 
     /// Reads `glyph` into [`Glyphs::shape`], and returns where it is placed. An
@@ -495,6 +505,12 @@ impl<'a> Glyphs<'a> {
                     scalars: &[],
                 };
                 let read = layers::Cff::read(&source, glyph, regions, layers, scratch, &mut work);
+                if let Some(matrix) = self.matrices.get(cff.font(data, glyph).unwrap_or(0)) {
+                    // `CFF ` has no variations.
+                    for point in &mut layers.points[0] {
+                        *point = apply(matrix, point.map(f64::from)).map(|value| value as f32);
+                    }
+                }
                 read.ok().map(|(verbs, hinted)| {
                     self.hinted |= hinted;
                     Contours {

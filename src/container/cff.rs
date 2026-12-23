@@ -187,7 +187,7 @@ fn advances(data: &[u8], cff: &Cff, matrices: &[Affine], work: &mut Work) -> Vec
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::face::{Face, FaceInstance, Scratch};
     use crate::fit::Mode;
@@ -199,7 +199,7 @@ mod tests {
     use std::sync::Arc;
 
     /// A DICT entry of real `operands` and the operator `op`.
-    fn entry(operands: &[f64], op: &[u8]) -> Vec<u8> {
+    pub fn entry(operands: &[f64], op: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         for operand in operands {
             let mut nibbles: Vec<u8> = operand
@@ -221,7 +221,7 @@ mod tests {
         [&out, op].concat()
     }
 
-    const MATRIX: &[u8] = &[12, 7];
+    pub const MATRIX: &[u8] = &[12, 7];
     const BOUNDS: &[u8] = &[5];
 
     /// The charstring of a box from (100, 0) to (300, 700), with the width
@@ -235,7 +235,7 @@ mod tests {
 
     /// A font of a `.notdef` and two boxes, of 600 (the default) and of 450
     /// units (500 nominal, less 50), with the Top DICT entries `top`.
-    fn boxes(top: Vec<u8>) -> Parts {
+    pub fn boxes(top: Vec<u8>) -> Parts {
         let private = [int(600), vec![20], int(500), vec![21]].concat();
         Parts {
             charstrings: vec![vec![14], rectangle(None), rectangle(Some(-50))],
@@ -452,13 +452,13 @@ mod tests {
 
     /// A CID-keyed font of a box per Font DICT, each with the FontMatrix of
     /// `matrices` and the width 600, beside the Top DICT's `top`.
-    fn cid_keyed(top: &[f64], matrices: &[&[f64]]) -> FaceInstance {
+    pub fn cid_keyed(top: &[f64], matrices: &[&[f64]]) -> Vec<u8> {
         let matrix = |values: &[f64]| match values {
             [] => vec![],
             values => entry(values, MATRIX),
         };
         let private = [int(600), vec![20]].concat();
-        let table = Parts {
+        Parts {
             charstrings: vec![rectangle(None); matrices.len()],
             top: [int(391), int(391), int(0), vec![12, 30], matrix(top)].concat(),
             strings: vec![b"Adobe".to_vec()],
@@ -469,8 +469,8 @@ mod tests {
                 .collect(),
             cid: true,
             ..Parts::default()
-        };
-        open(table.write())
+        }
+        .write()
     }
 
     #[test]
@@ -483,18 +483,18 @@ mod tests {
             (&[], &UPRIGHT),
             (&[], &[]),
         ] {
-            let face = cid_keyed(top, &[own; 2]);
+            let face = open(cid_keyed(top, &[own; 2]));
             assert_eq!(face.metrics().units_per_em, 1000);
             assert_eq!(advances_of(&face), [600.0; 2]);
             assert_eq!(outline(&face, 1), whole);
         }
         // Both scale: 2.000 units.
-        let face = cid_keyed(&UPRIGHT, &[&[0.5, 0.0, 0.0, 0.5, 0.0, 0.0]]);
+        let face = open(cid_keyed(&UPRIGHT, &[&[0.5, 0.0, 0.0, 0.5, 0.0, 0.0]]));
         assert_eq!(face.metrics().units_per_em, 2000);
         assert_eq!(outline(&face, 0), whole);
         // Fonts of 1.000 and 2.000 units, in those of the first.
         let half = [0.0005, 0.0, 0.0, 0.0005, 0.0, 0.0];
-        let face = cid_keyed(&[], &[&UPRIGHT, &half]);
+        let face = open(cid_keyed(&[], &[&UPRIGHT, &half]));
         assert_eq!(face.metrics().units_per_em, 1000);
         assert_eq!(advances_of(&face), [600.0, 300.0]);
         assert_eq!(outline(&face, 0), whole);

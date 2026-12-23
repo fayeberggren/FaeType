@@ -583,13 +583,18 @@ would be taken for one that needs it. None of those 489 is.
 `convert(data, to)` makes a font file whose outlines are of the kind you ask
 for: TrueType's, quadratic curves in `glyf`, or cubic ones in `CFF ` or, for a
 variable font, `CFF2`. It takes any font file of [Containers](#containers) and
-gives an sfnt, or a collection for one. A `CFF ` table alone, or a font that
-lacks `head`, `hhea`, `hmtx`, or `maxp`, is refused, and so is making CFF outlines
-of a font that [needs its bytecode](#fonts-that-need-their-bytecode). A face that
-has the kind already keeps its outlines, and of a face with both kinds only the
-one that FæType draws counts, `glyf`. The result lists its `Loss`es, each of
-which has a sentence for a user to read, such as `the digital signature is left
-out`.
+gives an sfnt, or a collection for one. Making CFF outlines of a font that [needs
+its bytecode](#fonts-that-need-their-bytecode) is refused. A face that has the
+kind already keeps its outlines, and of a face with both kinds only the one that
+FæType draws counts, `glyf`. The result lists its `Loss`es, each of which has a
+sentence for a user to read, such as `the digital signature is left out`.
+
+A `CFF ` table alone, or in a font without `head`, `hhea`, `hmtx`, or `maxp`,
+comes out with the ones that it [lacks](#cff-fonts-that-lack-tables), as an
+OpenType font too. Where its matrices do more than scale, which `head` has no
+place for, its outlines are drawn anew in font units. No other table is made: a
+font without a `cmap` still maps no character, and programs that install fonts
+may ask for that, `name`, `OS/2`, and `post`.
 
 It reads each glyph with FæType's own decoders, into its outline at the default
 location and what each region of its variations adds to that. All that places a

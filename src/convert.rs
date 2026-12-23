@@ -32,13 +32,16 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::compress::Limits;
+use crate::container::cff::{Lacking, lacking};
 use crate::container::{self, Sfnt};
+use crate::outline::{MAX_WORK, Work};
+use crate::paint::Affine;
 use crate::tables::cff::Cff;
 use crate::tables::glyf::{self, Packed};
 use crate::tables::glyph_names::{self, MACINTOSH};
 use crate::tables::{Error, Result, Tag, layout, name, round, u16_at, u32_at, var};
 use charstrings::{Charstrings, Drawing};
-use shape::Glyphs;
+use shape::{Glyphs, charge};
 use truetype::{Contours, Variations};
 use variations::Store;
 
@@ -102,7 +105,7 @@ impl fmt::Display for Loss {
         match self {
             Loss::Hints => write!(
                 f,
-                "hinting is left out: it only fits the other kind of outlines"
+                "hinting is left out: it only fits the outlines as they were"
             ),
             Loss::Curves => write!(
                 f,
@@ -211,7 +214,8 @@ struct Outlined {
 /// The font file `data`, of any [format](container::Format), with outlines of
 /// the kind `to`, uncompressed. A face that has them already is as it was, and
 /// one without any is an error, as is a file that cannot be read, or that
-/// passes the limits of a decoded font or of the work of reading one. Of a face
+/// passes the limits of a decoded font or of the work of reading one. A CFF
+/// font gets the tables it lacks, as [`crate::face::Face`] has them. Of a face
 /// with both kinds, the one that FæType draws is what counts. Faces of
 /// a collection that share their outlines share them again, but those of a
 /// WOFF2 collection, which are read one by one. O(n + w) for the n bytes of
@@ -231,6 +235,9 @@ pub fn convert(data: &[u8], to: Outlines) -> Result<Converted> {
         }
         opened.push(face);
     }
+    let [base, each, most] = WORK;
+    let mut work = most.min(base + each * (data.len() as u64 + decoded));
+    let mut made = 0;
     let mut faces = Vec::with_capacity(opened.len());
     let mut losses = Vec::new();
     if signed(data, opened.len()) {
@@ -241,23 +248,21 @@ pub fn convert(data: &[u8], to: Outlines) -> Result<Converted> {
     }
     for face in &opened {
         let mut face = Sfnt::read(&face.data, face.offset)?;
+        let matrices = complete(&mut face, &mut made, &mut work)?;
         keep_drawn(&mut face);
         if let Some(signature) = face.tables.remove(&DSIG)
             && u16_at(&signature, 4).is_ok_and(|count| count > 0)
         {
             lose(&mut losses, Loss::Signature);
         }
-        faces.push(face);
+        faces.push((face, matrices));
     }
-    let [base, each, most] = WORK;
-    let mut work = most.min(base + each * (data.len() as u64 + decoded));
-    let mut made = 0;
     // The faces' outlines, by the places of the tables they are read from, and
     // by the units per em, the bounds, and the format of `loca` from `head`.
     let mut outlined = Vec::new();
     let mut places = HashMap::new();
     let mut which = Vec::with_capacity(faces.len());
-    for face in &faces {
+    for (face, matrices) in &faces {
         let table = |tag: Tag| face.tables.get(&tag).map(|table| &raw const **table);
         let head = face.tables.get(&HEAD);
         let fields = [18..20, 36..44, 50..52].map(|field| head.and_then(|head| head.get(field)));
@@ -265,7 +270,7 @@ pub fn convert(data: &[u8], to: Outlines) -> Result<Converted> {
         let at = match places.get(&key) {
             Some(&at) => at,
             None => {
-                let new = outlines(face, to, &mut work, &mut losses)?;
+                let new = outlines(face, matrices, to, &mut work, &mut losses)?;
                 let tables = new.iter().flat_map(|new| &new.tables);
                 let sizes = tables.map(|(_, table)| table.as_ref().map_or(0, Vec::len));
                 made += sizes.sum::<usize>();
@@ -278,7 +283,7 @@ pub fn convert(data: &[u8], to: Outlines) -> Result<Converted> {
         which.push(at);
     }
     let mut converted = Vec::with_capacity(faces.len());
-    for (mut face, at) in faces.into_iter().zip(which) {
+    for ((mut face, _), at) in faces.into_iter().zip(which) {
         if let Some(outlined) = &outlined[at] {
             replace(&mut face, outlined, &mut losses)?;
         }
@@ -306,6 +311,25 @@ fn annotated(data: &[u8]) -> bool {
         _ => return false,
     };
     (lengths.iter()).any(|&at| u32_at(data, at).is_ok_and(|length| length > 0))
+}
+
+/// Adds to `face` what a CFF font [lacks](lacking), its bytes to those `made`
+/// so far, and returns what takes its charstrings to font units, nothing where
+/// they are in them. It takes from `work` what the charstrings took, and a unit
+/// for each byte, four for a glyph. O(as for [`lacking`]).
+fn complete(face: &mut Sfnt, made: &mut usize, work: &mut u64) -> Result<Vec<Affine>> {
+    let mut own = Work::new(MAX_WORK.min(*work));
+    let table = |tag| face.tables.get(&tag).map(|table| &**table);
+    let Some(Lacking { tables, matrices }) = lacking(table, &mut own)? else {
+        return Ok(Vec::new());
+    };
+    let bytes = tables.iter().map(|(_, table)| table.len()).sum::<usize>();
+    charge(work, own.spent + bytes as u64)?;
+    *made += bytes;
+    within(*made)?;
+    let tables = tables.into_iter();
+    (face.tables).extend(tables.map(|(tag, table)| (tag, Cow::Owned(table))));
+    Ok(matrices)
 }
 
 /// Takes out of `face` the outlines that are not drawn, where it has both
@@ -402,11 +426,13 @@ fn lose(losses: &mut Vec<Loss>, loss: Loss) {
     losses.push(loss);
 }
 
-/// The outlines of `face` in the kind `to`, `None` where it has them, for
-/// which it takes from `work`, and what that loses in `losses`. O(as for
+/// The outlines of `face` in the kind `to`, for which it takes from `work`, and
+/// what that loses in `losses`; `None` where it has them, with none of the
+/// `matrices` that a CFF font with a `head` cannot have. O(as for
 /// [`convert`]).
 fn outlines(
     face: &Sfnt,
+    matrices: &[Affine],
     to: Outlines,
     work: &mut u64,
     losses: &mut Vec<Loss>,
@@ -414,10 +440,10 @@ fn outlines(
     let has = |tag| face.tables.contains_key(&tag);
     let [glyf, cff] = [has(GLYF), has(CFF) || has(CFF2)];
     Ok(Some(match to {
-        Outlines::Cff if cff => return Ok(None),
+        Outlines::Cff if cff && matrices.is_empty() => return Ok(None),
         Outlines::TrueType if glyf => return Ok(None),
-        Outlines::Cff if glyf => to_cff(face, work, losses)?,
-        Outlines::TrueType if cff => to_truetype(face, work, losses)?,
+        Outlines::Cff if glyf || cff => to_cff(face, matrices, work, losses)?,
+        Outlines::TrueType if cff => to_truetype(face, matrices, work, losses)?,
         _ => return Err(Error::Unsupported("a font without outlines")),
     }))
 }
@@ -454,6 +480,16 @@ fn post_header(face: &Sfnt, version: u32) -> Vec<u8> {
     post
 }
 
+/// The names of the `count` glyphs of `face`, those of its `CFF ` table or else
+/// of its `post`, `None` where that has none. O(b) for names of b bytes.
+fn names<'a>(face: &'a Sfnt, count: u16) -> Result<Option<Vec<&'a [u8]>>> {
+    if let Some(cff) = face.tables.get(&CFF) {
+        return Ok(Cff::parse(cff, false)?.glyph_names(cff));
+    }
+    let post = face.tables.get(&POST);
+    Ok(post.and_then(|post| glyph_names::post(post, count)))
+}
+
 /// The PostScript name of `face`, of the characters and the length that a
 /// `CFF ` may have. O(n) for `name`'s n bytes.
 fn postscript_name(face: &Sfnt) -> Vec<u8> {
@@ -468,9 +504,17 @@ fn postscript_name(face: &Sfnt) -> Vec<u8> {
     name
 }
 
-/// The outlines of `face`, which has `glyf`, as CFF. O(as for [`convert`]).
-fn to_cff(face: &Sfnt, work: &mut u64, losses: &mut Vec<Loss>) -> Result<Outlined> {
-    let mut glyphs = Glyphs::new(face, false, work)?;
+/// The outlines of `face`, which has `glyf`, or `CFF ` under `matrices`, as CFF
+/// in font units. O(as for [`convert`]).
+fn to_cff(
+    face: &Sfnt,
+    matrices: &[Affine],
+    work: &mut u64,
+    losses: &mut Vec<Loss>,
+) -> Result<Outlined> {
+    let cff = face.tables.contains_key(&CFF);
+    let mut glyphs = Glyphs::new(face, cff, work)?;
+    glyphs.matrices = matrices;
     let (count, units) = (glyphs.count, glyphs.units_per_em);
     let variable = glyphs.axes > 0;
     let vertical = glyphs.vmtx.is_some();
@@ -517,6 +561,9 @@ fn to_cff(face: &Sfnt, work: &mut u64, losses: &mut Vec<Loss>) -> Result<Outline
         }
     }
     lose(losses, Loss::Blank(blank));
+    if glyphs.hinted {
+        lose(losses, Loss::Hints);
+    }
     lose(losses, Loss::Overlaps(overlaps));
     still += glyphs.still;
     lose(losses, Loss::Still(still));
@@ -534,8 +581,10 @@ fn to_cff(face: &Sfnt, work: &mut u64, losses: &mut Vec<Loss>) -> Result<Outline
             add(VVAR, metrics[1].metrics([heights, origins], regions, axes));
         }
     } else {
-        let post = face.tables.get(&POST);
-        let names = post.and_then(|post| glyph_names::post(post, count));
+        let names = names(face, count)?;
+        if cff && names.is_none() {
+            lose(losses, Loss::Cids);
+        }
         let fields = cff::Fields {
             units_per_em: units,
             bounds: glyphs.bounds,
@@ -629,8 +678,14 @@ fn metrics_tables(header: &[u8], metrics: &[Metric]) -> [Vec<u8>; 2] {
 
 /// The outlines of `face`, which has `CFF ` or `CFF2`, as TrueType's. O(as
 /// for [`convert`]).
-fn to_truetype(face: &Sfnt, work: &mut u64, losses: &mut Vec<Loss>) -> Result<Outlined> {
+fn to_truetype(
+    face: &Sfnt,
+    matrices: &[Affine],
+    work: &mut u64,
+    losses: &mut Vec<Loss>,
+) -> Result<Outlined> {
     let mut glyphs = Glyphs::new(face, true, work)?;
+    glyphs.matrices = matrices;
     let (count, axes) = (glyphs.count, glyphs.axes);
     // Half a unit where that is more, as rounding moves a point by as much.
     let tolerance = (quadratics::TOLERANCE * f64::from(glyphs.units_per_em)).max(0.5);
@@ -716,9 +771,8 @@ fn to_truetype(face: &Sfnt, work: &mut u64, losses: &mut Vec<Loss>) -> Result<Ou
     add(MAXP, maxp);
     // One range of every size: smoothing, in y as well, and no grid fitting.
     add(GASP, vec![0, 1, 0, 1, 0xff, 0xff, 0, 0x0a]);
-    if let Some(cff) = face.tables.get(&CFF) {
-        let font = Cff::parse(cff, false)?;
-        match font.glyph_names(cff) {
+    if face.tables.contains_key(&CFF) {
+        match names(face, count)? {
             Some(names) => {
                 let post = post(face, &names);
                 if post.is_none() {
@@ -767,7 +821,12 @@ fn post(face: &Sfnt, names: &[&[u8]]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::container::cff::tests::{MATRIX, boxes, cid_keyed, entry};
+    use crate::face::{Face, FaceInstance, Scratch};
     use crate::outline::glyf::tests::{composite, simple_glyph};
+    use crate::outline::{Command, IDENTITY};
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
 
     const REGULAR: &[u8] = include_bytes!("../tests/fonts/ComicNeue-Regular.ttf");
     const BOLD: &[u8] = include_bytes!("../tests/fonts/ComicNeue-Bold.ttf");
@@ -798,6 +857,46 @@ mod tests {
             assert_eq!(face.tables[&tag], before.tables[&tag]);
         }
         assert_eq!(face.tables[&HMTX].len(), before.tables[&HMTX].len());
+    }
+
+    /// Of each glyph of the font file `data`, without curves: the units per em,
+    /// the advance, and the corners.
+    fn boxes_of(data: &[u8]) -> Vec<(u16, f32, BTreeSet<[i32; 2]>)> {
+        let face = Arc::new(Face::parse(data.to_vec().into(), 0).unwrap());
+        let (instance, mut scratch) = (FaceInstance::new(face.clone(), &[]), Scratch::default());
+        (0..face.glyph_count)
+            .map(|glyph| {
+                let mut out = Vec::new();
+                (instance.outline(glyph, IDENTITY, &mut scratch, &mut out)).unwrap();
+                let corners = out.iter().filter_map(|command| match command {
+                    Command::Move(p) | Command::Line(p) => Some(p.map(|v| v.round() as i32)),
+                    _ => None,
+                });
+                let advance = instance.advance(glyph, &mut scratch);
+                (face.head.units_per_em, advance, corners.collect())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_cff_table_alone_becomes_a_font_of_either_kind() {
+        let matrix = |[a, c]: [f64; 2]| [a, 0.0, c, a, 0.0, 0.0];
+        let [upright, half, slanted] = [[0.001, 0.0], [0.0005, 0.0], [0.001, 0.0002]].map(matrix);
+        for (table, losses) in [
+            (boxes(vec![]).write(), &[][..]),
+            (boxes(entry(&half, MATRIX)).write(), &[]),
+            // These two are drawn anew for either kind.
+            (boxes(entry(&slanted, MATRIX)).write(), &[]),
+            (cid_keyed(&[], &[&upright, &half]), &[Loss::Cids]),
+        ] {
+            for to in [Outlines::TrueType, Outlines::Cff] {
+                let made = convert(&table, to).unwrap();
+                assert_eq!(made.losses, losses);
+                assert_eq!(boxes_of(&made.data), boxes_of(&table));
+                let face = &read(&made.data)[0];
+                assert_eq!(face.tables.contains_key(&GLYF), to == Outlines::TrueType);
+            }
+        }
     }
 
     #[test]

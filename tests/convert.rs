@@ -2,7 +2,7 @@
 //! ([`faetype::convert`]): every face of the font files that
 //! `tools/fetch-data.sh` writes into `target/data/` and of `tests/fonts/`, or
 //! of the files and directories that you name as arguments, goes to the other
-//! kind of outlines and back.
+//! kind of outlines and back, and so does the `CFF ` table of each alone.
 //!
 //! The converted file must hold outlines of the kind asked for, and none of
 //! the other; every table that says nothing about outlines, byte for byte;
@@ -11,8 +11,8 @@
 //! went there and back with the same: each at the default location, and at
 //! [`places::INSIDE`] places inside the design space, at each axis's
 //! extremes, and at each named instance as many as [`COMPARED`] allows,
-//! spread over them. A glyph must keep its advance and its vertical origin,
-//! and its coverage, drawn at each of [`SIZES`] px per em, may change at no
+//! spread over them. A glyph must keep its advance and a vertical origin that a
+//! table states, and its coverage, drawn at each of [`SIZES`] px per em, may change at no
 //! pixel by more than the distance its curves may move does, as [`allowed`]
 //! says. Lines of text in several scripts must shape alike, but for marks that
 //! a font without anchors has placed by the bounds of its outlines.
@@ -445,37 +445,39 @@ fn renamed(from: &Face, to: &Face) -> Option<u16> {
 }
 
 /// The kind of outlines of `data`'s first face, `None` when it has none, or
-/// lacks a table that a font file with outlines needs. O(n) for n bytes.
+/// lacks a table that its kind needs. O(n) for n bytes.
 fn kind(data: &[u8]) -> Option<Outlines> {
     let tables = tables(data, 0).ok()?;
     let has = |tag| tables.contains_key(&Tag::new(tag));
-    if ![b"head", b"hhea", b"hmtx", b"maxp"].into_iter().all(has) {
-        None
-    } else if has(b"glyf") {
-        Some(Outlines::TrueType)
-    } else if has(b"CFF ") || has(b"CFF2") {
-        Some(Outlines::Cff)
+    let whole = [b"head", b"hhea", b"hmtx", b"maxp"].into_iter().all(has);
+    if has(b"glyf") {
+        whole.then_some(Outlines::TrueType)
     } else {
-        None
+        (has(b"CFF ") || whole && has(b"CFF2")).then_some(Outlines::Cff)
     }
 }
 
-/// Takes the font file at `path` to the other kind of outlines and back.
-/// O(its conversions' and comparisons' cost).
-fn check(path: &Path, report: &mut Report) {
-    let name = path.display().to_string();
-    let data = fs::read(path).unwrap();
-    let Some(from) = kind(&data) else {
+/// The `CFF ` table that the first face of `data` draws from, `None` where it
+/// has none. O(n) for n bytes.
+fn cff_table(data: &[u8]) -> Option<Vec<u8>> {
+    kind(data).filter(|kind| *kind == Outlines::Cff)?;
+    tables(data, 0).ok()?.remove(&Tag::new(b"CFF "))
+}
+
+/// Takes the font file `data`, called `name`, to the other kind of outlines and
+/// back. O(its conversions' and comparisons' cost).
+fn check(name: &str, data: &[u8], report: &mut Report) {
+    let Some(from) = kind(data) else {
         report.without += 1;
         return;
     };
-    let faces = container::faces(&data).unwrap();
+    let faces = container::faces(data).unwrap();
     let open = |data: &[u8]| -> Result<Vec<Arc<Face>>, Error> {
         (0..faces)
             .map(|index| Face::parse(Cow::Owned(data.to_vec()), index).map(Arc::new))
             .collect()
     };
-    let Ok(before) = open(&data) else {
+    let Ok(before) = open(data) else {
         report.without += 1;
         return;
     };
@@ -484,7 +486,7 @@ fn check(path: &Path, report: &mut Report) {
         Outlines::Cff => (Outlines::TrueType, "TrueType"),
     };
     report.fonts += 1;
-    let mut last = data.clone();
+    let mut last = data.to_vec();
     let mut lost = Vec::new();
     let [mut blank, mut still] = [0; 2];
     for (ways, kind) in [(1, to), (2, from)] {
@@ -520,7 +522,7 @@ fn check(path: &Path, report: &mut Report) {
                 1 => format!("{name} ({ways})"),
                 _ => format!("{name}, face {index} ({ways})"),
             };
-            if let Err(failure) = check_tables([&data, &made], index as u32, kind, &lost) {
+            if let Err(failure) = check_tables([data, &made], index as u32, kind, &lost) {
                 report.failed.push(format!("{name}: {failure}"));
             }
             if let Some(glyph) = renamed(before, after).filter(|_| !lost.contains(&Loss::Names)) {
@@ -566,9 +568,14 @@ fn main() -> ExitCode {
             scope.spawn(|| {
                 let mut own = Report::default();
                 while let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let run = AssertUnwindSafe(|| check(path, &mut own));
-                    if catch_unwind(run).is_err() {
-                        own.failed.push(format!("{}: panicked", path.display()));
+                    let (name, data) = (path.display().to_string(), fs::read(path).unwrap());
+                    let bare = cff_table(&data).filter(|table| *table != data);
+                    let bare = bare.map(|table| (format!("{name}, its CFF table alone"), table));
+                    for (name, data) in [(name, data)].into_iter().chain(bare) {
+                        let run = AssertUnwindSafe(|| check(&name, &data, &mut own));
+                        if catch_unwind(run).is_err() {
+                            own.failed.push(format!("{name}: panicked"));
+                        }
                     }
                 }
                 merged.lock().unwrap().merge(own);
