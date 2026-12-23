@@ -1257,30 +1257,30 @@ fn soft_broken_lines_justify() {
     assert_eq!(lefts(&layout)[0], [-1.0, 0.0, 1.0, 2.5, 3.5, 4.5]);
 }
 
-#[test]
-fn justification_passes_over_hidden_characters() {
+/// The places from left to right of the letters and spaces of `text`, justified
+/// in lines 4,5 advances wide, in two colours that meet at `cut`.
+fn justified_places(text: &str, cut: usize, direction: Direction) -> Vec<(f32, f32)> {
     let is_hidden = |c: char| is_default_ignorable(u32::from(c));
     let [mono, ..] = faces();
     let flow = ParagraphStyle {
-        direction: Some(Direction::LeftToRight),
+        direction: Some(direction),
         align: Align::Justify,
         ..wide(4.5 * ADVANCE)
     };
-    // The places of the letters and spaces in styles that meet at `cut`.
-    let places = |text: &str, cut: usize| {
-        let mut other = style(&[&mono], MONO);
-        other.color = [1.0; 4];
-        let styles = [(0..cut, style(&[&mono], MONO)), (cut..text.len(), other)];
-        let spans = styles.map(|(range, style)| StyleSpan { range, style });
-        let layout = ParagraphLayout::new(&mut ShapeCache::new(), text, &spans, &flow);
-        let shows = |glyph: &Glyph| !text[glyph.cluster..].starts_with(is_hidden);
-        let mut found = Vec::new();
-        for line in layout.lines() {
-            let glyphs = line.runs().flat_map(|run| run.glyphs()).filter(shows);
-            found.extend(glyphs.map(|glyph| (glyph.x, glyph.y)));
-        }
-        found
-    };
+    let mut other = style(&[&mono], MONO);
+    other.color = [1.0; 4];
+    let styles = [(0..cut, style(&[&mono], MONO)), (cut..text.len(), other)];
+    let spans = styles.map(|(range, style)| StyleSpan { range, style });
+    let layout = ParagraphLayout::new(&mut ShapeCache::new(), text, &spans, &flow);
+    let shows = |glyph: &Glyph| !text[glyph.cluster..].starts_with(is_hidden);
+    let glyphs = layout.lines().flat_map(|line| line.runs());
+    let shown = glyphs.flat_map(|run| run.glyphs()).filter(shows);
+    shown.map(|glyph| (glyph.x, glyph.y)).collect()
+}
+
+#[test]
+fn justification_passes_over_hidden_characters() {
+    let places = |text: &str, cut| justified_places(text, cut, Direction::LeftToRight);
     let near = |(a, b): (&(f32, f32), &(f32, f32))| (a.0 - b.0).abs() < 1e-3 && a.1 == b.1;
     let han = "\u{4e00}\u{4e8c}\u{4e09}\u{56db}\u{4e94}\u{516d}\u{4e03}\u{516b}\u{4e5d}";
     let spaced = "\u{4e00}\u{4e8c}\u{4e09}\u{56db} \u{4e94}\u{516d}\u{4e03}\u{516b}\u{4e5d}";
@@ -1307,6 +1307,35 @@ fn justification_passes_over_hidden_characters() {
         for hidden in hidden {
             text.char_indices().for_each(|(at, _)| check(at, hidden));
             check(text.len(), hidden);
+        }
+    }
+}
+
+#[test]
+fn justification_passes_over_hidden_characters_where_the_direction_changes() {
+    let (ltr, rtl) = (Direction::LeftToRight, Direction::RightToLeft);
+    // The mark has the direction of what follows it.
+    for (direction, before, mark, after) in [
+        (
+            rtl,
+            "\u{5d0}\u{4e00}\u{4e8c}",
+            "\u{200f}",
+            "\u{5d1}\u{4e09}",
+        ),
+        (
+            ltr,
+            "\u{4e00}\u{5d0}\u{5d1}",
+            "\u{200e}",
+            "\u{4e8c}\u{4e09}",
+        ),
+    ] {
+        let plain = justified_places(&[before, after].concat(), 0, direction);
+        for mark in [mark.to_owned(), mark.repeat(2)] {
+            let text = [before, &mark, after].concat();
+            for (cut, _) in text.char_indices() {
+                let found = justified_places(&text, cut, direction);
+                assert_eq!(found, plain, "{text:?} cut at {cut}");
+            }
         }
     }
 }

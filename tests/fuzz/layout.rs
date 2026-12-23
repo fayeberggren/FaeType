@@ -178,17 +178,14 @@ pub fn check(fonts: &Fonts, random: &mut Random) {
             .and_then(|()| boxes(&layout, &text, &spans))
             .unwrap_or_else(|why| panic!("{why}: {}", what()));
         points(random, &layout, &fresh, &text).unwrap_or_else(|why| panic!("{why}: {}", what()));
-        // Every style by the one that it repaints. Where one begins at a hidden
-        // character, justification puts its space on the other side of that.
+        // Every style by the one that it repaints.
         let mut plain = styled.clone();
         plain
             .characters
             .iter_mut()
             .for_each(|(_, style)| *style &= !1);
         let plain = lay_out(&flow, &text, &plain.spans(&styles));
-        let hides = text.chars().any(|c| is_default_ignorable(c.into()));
-        let excused = hides && flow.align == Align::Justify;
-        let still = excused || alike(&plain, &layout, &text);
+        let still = alike(&plain, &layout, &text);
         assert!(still, "moved by its paint: {}", what());
     }
 }

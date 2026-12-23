@@ -773,16 +773,18 @@ impl<'a> Context<'a> {
     /// `segments`, in logical order, up to its last content cluster, cluster
     /// `end` of the last segment, and past the last tab before that, so that
     /// what follows the tab stays at its stop (CSS Text 3, 6.1). Hidden
-    /// clusters count as absent: a segment's opportunity onto the next that
-    /// shows is after its last cluster. Whether there is an opportunity and
-    /// any room. O(s + h) for s segments and h hidden clusters that start one.
+    /// clusters count as absent: the opportunity between two segments that
+    /// show others is after the last cluster of the first, whatever segments of
+    /// hidden ones lie between them. Whether there is an opportunity and any
+    /// room. O(s + h) for s segments and h hidden clusters that start one.
     fn fill(&self, segments: &mut [Segment], end: usize, room: f64) -> bool {
         let first = |piece: &Piece| &self.shapes(piece).clusters[piece.clusters.start];
         let is_tab = |segment: &Segment| first(&segment.piece).kind == Kind::Tab;
         let tab = segments.iter().rposition(is_tab);
         let segments = &mut segments[tab.map_or(0, |tab| tab + 1)..];
-        // The last cluster of the last segment so far that shows any.
-        let (count, mut before) = (segments.len(), None);
+        let count = segments.len();
+        // The last segment so far that shows any cluster, and its last one.
+        let mut before: Option<(usize, &Cluster)> = None;
         for s in 0..count {
             let piece = &segments[s].piece;
             let clusters = &self.shapes(piece).clusters;
@@ -791,10 +793,12 @@ impl<'a> Context<'a> {
             let shown = (start..=last).find(|&k| clusters[k].kind != Kind::Hidden);
             segments[s].justify.clusters = shown.unwrap_or(start)..last;
             if let Some(shown) = shown {
-                if before.is_some_and(|before| opens(before, &clusters[shown])) {
-                    segments[s - 1].justify.clusters.end += 1;
+                if let Some((before, cluster)) = before
+                    && opens(cluster, &clusters[shown])
+                {
+                    segments[before].justify.clusters.end += 1;
                 }
-                before = Some(&clusters[last]);
+                before = Some((s, &clusters[last]));
             }
         }
         let opportunities = |segment: &Segment| {
