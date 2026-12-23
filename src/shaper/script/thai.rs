@@ -61,6 +61,7 @@ fn part_sara_am(_: &mut Job, letter: &mut Vec<Record>) {
 mod tests {
     use super::*;
     use crate::shaper::read::tests::Reading;
+    use crate::shaper::work::Work;
 
     const GLYPHS: &str = "E01 E32 E33 E38 E48 E4D E81 EB2 EB3 EC8 ECD 61 200D";
 
@@ -95,5 +96,20 @@ mod tests {
             "E01 E33: E4D=1 E32=1 E01=0
              E33 E01: E01=0 E4D=0 E32=0",
         );
+    }
+
+    #[test]
+    fn a_run_of_letters_that_all_become_one_cluster_is_read_in_steady_work() {
+        let font = font(GLYPHS).turned();
+        let spent = |letters: usize| {
+            let mut left = 0;
+            let text = "\u{E33}\u{200D}".repeat(letters);
+            font.job(&text, |job| {
+                assert!(job.row.all().iter().all(|record| record.cluster == 0));
+                left = job.work.left();
+            });
+            Work::of_run(2 * letters).left() - left
+        };
+        assert!(spent(800) < 9 * spent(100));
     }
 }

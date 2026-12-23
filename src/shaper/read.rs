@@ -181,6 +181,7 @@ fn letters(job: &mut Job, characters: &mut [Record]) {
     let maker = Maker::new(job);
     let rewrite = job.recipe.part.rewrite.as_ref();
     let (mut fell, mut buffers) = ((u32::MAX, 0), Default::default());
+    let mut shared = Vec::new();
     for letter in characters.chunk_by_mut(|_, next| next.rank != 0) {
         // Most characters are a letter and a cluster by themselves, and stay as
         // they are.
@@ -191,15 +192,21 @@ fn letters(job: &mut Job, characters: &mut [Record]) {
         {
             job.row.push(*only);
         } else {
-            fell = put(job, &maker, letter, fell, &mut buffers);
+            fell = put(job, &maker, letter, fell, &mut buffers, &mut shared);
         }
+    }
+    // What shares the cluster of a letter's end falls with it (C1). The last
+    // first, as a fall can go on from letter to letter.
+    for place in shared.into_iter().rev() {
+        job.row.one_cluster(place - 1..place + 1);
     }
 }
 
 /// Puts the letter of `characters` into the row. `fell` is the cluster that the
 /// end of the one before had, and the one that it has: gives the same for this
-/// one. O(characters + marks × log of the longest row of them), times the log
-/// of the font's ranges, and O(glyphs before it whose cluster falls), charged.
+/// one, and its place to `shared` if it has a lower cluster than its beginning
+/// had before, which the end of the one before still has. O(characters + marks ×
+/// log of the longest row of them), times the log of the font's ranges.
 #[inline(never)]
 fn put(
     job: &mut Job,
@@ -207,6 +214,7 @@ fn put(
     characters: &[Record],
     fell: (u32, u32),
     [letter, made]: &mut [Vec<Record>; 2],
+    shared: &mut Vec<usize>,
 ) -> (u32, u32) {
     letter.clear();
     letter.extend_from_slice(characters);
@@ -228,11 +236,8 @@ fn put(
     let Some(first) = made.first() else {
         return fell;
     };
-    // What shares the cluster of an end falls with it (C1). In a turned run that
-    // can go on from letter to letter, until the work is spent.
-    let shares = place > 0 && job.row[place - 1].cluster == before;
-    if first.cluster < before && shares && !job.work.spent() {
-        job.row.one_cluster(place - 1..place + 1);
+    if first.cluster < before && place > 0 && job.row[place - 1].cluster == before {
+        shared.push(place);
     }
     // A tone mark that has gone before its syllable sorts with the marks there.
     let (rank_of_first, row) = (rank(first.character), &mut job.row);
