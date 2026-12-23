@@ -285,6 +285,25 @@ case(TEXT, "--script=syrc")
 note "Stretching: a piece is as wide as its glyph is in the font, and keeps its shift across the line"
 face("stretch-moved", { GSUB = syrc({ { "stch", 0 } }, { SPLIT }), GPOS = syrc({ { "kern", 0 } }, { { F.adjust("x1 x2 x3", { x = 11, y = 22, w = 1000 }) } }) })
 case(TEXT, "--script=syrc")
+note "One syllable over and over in one font: alone, behind others, changed by rvrn, behind an a that looks like its halant, with U+034F, and with a feature off in a part"
+do
+  local SYLLABLE = "u1B13 u1B44 u1B13 u1B3E"
+  local function bali(options, ...) case(table.concat({ ... }, " "), "--show-flags --script=bali" .. options) end
+  face("syllable-again", { GSUB = as("bali", F.layout({ { "blwf", 0 }, { "calt", 1 }, { "rvrn", 2, 5 } }, {
+    { F.ligature { { "u1B44 u1B13", "x0" } } },
+    { F.chain(6, {}, { "x0" }, { "u1B3E" }, { { 0, 4 } }) }, -- before another syllable
+    { F.chain(6, { "space" }, { "u1B13" }, {}, { { 0, 3 } }) },
+    { F.single { u1B13 = "x9" } }, { F.single { x0 = "x2" } }, { F.single { a = "u1B44" } },
+  })) })
+  bali("", SYLLABLE)
+  bali("", SYLLABLE, SYLLABLE, SYLLABLE)
+  bali("", SYLLABLE, "space", SYLLABLE, "a", SYLLABLE, SYLLABLE)
+  bali("", "space", SYLLABLE, SYLLABLE)
+  bali("", SYLLABLE, "u1B13 cgj u1B44 u1B13 u1B3E", SYLLABLE)
+  bali(" --features=blwf[4:8]=0", SYLLABLE, SYLLABLE, SYLLABLE)
+  bali(" --features=blwf[2:6]=0", SYLLABLE, SYLLABLE, SYLLABLE)
+  bali(" --unicodes-before=0020", SYLLABLE, SYLLABLE)
+end
 
 group "engine-more"
 ------------------------------------------------------------------------
