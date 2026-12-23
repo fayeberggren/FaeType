@@ -195,22 +195,20 @@ pub fn normalize(text: &str, form: Form) -> Cow<'_, str> {
     // The text up to the last starter whose quick check is Yes before the
     // first character that is not Yes or is out of order stays as it is:
     // no later character can reorder or compose across that starter.
-    let mut stable = 0;
-    let mut last_class = 0;
-    let mut unchanged = true;
-    for (at, c) in text.char_indices() {
+    let (mut stable, mut last_class) = (0, 0);
+    let normalized = text.char_indices().all(|(at, c)| {
         let class = props::get(c).canonical_combining_class;
-        let check = form.quick_check(c);
-        if check != QuickCheck::Yes || (class != 0 && last_class > class) {
-            unchanged = false;
-            break;
+        let ordered = class == 0 || last_class <= class;
+        if !ordered || form.quick_check(c) != QuickCheck::Yes {
+            return false;
         }
         if class == 0 {
             stable = at;
         }
         last_class = class;
-    }
-    if unchanged {
+        true
+    });
+    if normalized {
         return Cow::Borrowed(text);
     }
     let mut chars: Vec<char> = Vec::with_capacity(text.len() - stable);
