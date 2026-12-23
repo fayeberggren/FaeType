@@ -16,6 +16,10 @@ use crate::compress::{Limits, to_brotli};
 
 const DSIG: Tag = Tag::new(b"DSIG");
 
+/// The flag of a simple glyph's points that OpenType 1.9 reserves, which some
+/// programs take for cubic curves.
+const RESERVED: u8 = 0x80;
+
 /// A table of the file.
 struct Table<'a> {
     tag: Tag,
@@ -349,6 +353,10 @@ fn transform_simple(
     let mut flags = Vec::with_capacity(total);
     while flags.len() < total {
         let flag = reader.u8()?;
+        if flag & RESERVED != 0 {
+            // The transform has no place for it.
+            return Err(Error::Malformed("reserved point flag"));
+        }
         let repeats = if flag & REPEAT != 0 { reader.u8()? } else { 0 };
         flags.extend(std::iter::repeat_n(flag, 1 + usize::from(repeats)));
     }
@@ -639,8 +647,16 @@ mod tests {
     #[test]
     fn keeps_a_glyf_that_a_transform_would_change() {
         let triangle = simple_glyph(&[vec![(0, 0, true), (3, 0, true), (0, 3, true)]], false);
-        // A box around no contours, and a glyph that ends early.
-        for glyph in [vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 0], triangle[..18].to_vec()] {
+        // The flag of the first point follows 10 bytes of header, 2 for the
+        // contour's end, and 4 of instructions.
+        let mut reserved = triangle.clone();
+        reserved[16] |= RESERVED;
+        // A box around no contours, a glyph that ends early, and that flag.
+        for glyph in [
+            vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+            triangle[..18].to_vec(),
+            reserved,
+        ] {
             let face = face(&[triangle.clone(), glyph]);
             let file = to_woff2(&write(std::slice::from_ref(&face)).unwrap()).unwrap();
             let (tables, transformed) = unpacked(&file, 0);

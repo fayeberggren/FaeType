@@ -396,11 +396,11 @@ Three functions convert whole font files. Each takes any of the formats:
 - **Transforms** apply only where they lose nothing. A `glyf` stays as it is
   when `loca` leads back or past the table, or when one of its glyphs ends
   early, has a box without contours, or has contours or flags that do not fit
-  its points. It also does when its points would take more bytes than the whole
-  table, as thousands on one spot can. `hmtx` leaves out side bearings that all
-  equal the glyphs' x minima. In a file of several faces it stays as it is,
-  because `woff2_decompress` 1.0.3 fails on such a transform beside a `glyf`
-  that an earlier face lists.
+  its points, or a reserved flag. It also does when its points would take more
+  bytes than the whole table, as thousands on one spot can. `hmtx` leaves out
+  side bearings that all equal the glyphs' x minima. In a file of several faces
+  it stays as it is, because `woff2_decompress` 1.0.3 fails on such a transform
+  beside a `glyf` that an earlier face lists.
 - **Offsets.** `woff2_decompress` and browsers lay each rebuilt glyph on four
   bytes, and cut off two-byte offsets that then do not reach the last one. For
   such a font the file states four-byte offsets, in `head` too. In a file of
