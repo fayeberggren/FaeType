@@ -92,16 +92,22 @@ impl Header {
     }
 }
 
-/// A chunk: its type and data, whether its CRC matches, and where the
-/// next chunk starts.
+/// A chunk: its type, data, and CRC, and where the next chunk starts.
 struct Chunk<'a> {
     kind: [u8; 4],
     body: &'a [u8],
-    valid: bool,
+    crc: u32,
     next: usize,
 }
 
-/// The chunk at `at`, `None` at the end of `data`. O(length).
+impl Chunk<'_> {
+    /// Whether its CRC matches. O(b) for its b bytes.
+    fn valid(&self) -> bool {
+        crc32(crc32(0, &self.kind), self.body) == self.crc
+    }
+}
+
+/// The chunk at `at`, `None` at the end of `data`. O(1).
 fn chunk(data: &[u8], at: usize) -> Result<Option<Chunk<'_>>, Error> {
     if at == data.len() {
         return Ok(None);
@@ -119,12 +125,10 @@ fn chunk(data: &[u8], at: usize) -> Result<Option<Chunk<'_>>, Error> {
     let body = data
         .get(at + 8..end)
         .ok_or(Error::Corrupt("truncated chunk"))?;
-    let stored = u32::from_be_bytes(field(end)?.try_into().unwrap());
-    let valid = crc32(crc32(0, &kind), body) == stored;
     Ok(Some(Chunk {
         kind,
         body,
-        valid,
+        crc: u32::from_be_bytes(field(end)?.try_into().unwrap()),
         next: end + 4,
     }))
 }
@@ -134,16 +138,12 @@ fn header(data: &[u8]) -> Result<Header, Error> {
     if !data.starts_with(&SIGNATURE) {
         return Err(Error::Corrupt("not a PNG file"));
     }
-    let Some(Chunk {
-        kind, body, valid, ..
-    }) = chunk(data, 8)?
-    else {
-        return Err(Error::Corrupt("no IHDR"));
-    };
-    if &kind != b"IHDR" || body.len() != 13 {
+    let chunk = chunk(data, 8)?.ok_or(Error::Corrupt("no IHDR"))?;
+    let body = chunk.body;
+    if &chunk.kind != b"IHDR" || body.len() != 13 {
         return Err(Error::Corrupt("no IHDR"));
     }
-    if !valid {
+    if !chunk.valid() {
         return Err(Error::Corrupt("IHDR CRC mismatch"));
     }
     let width = u32::from_be_bytes(body[0..4].try_into().unwrap());
@@ -217,21 +217,17 @@ pub fn decode(data: &[u8], form: Form, work: &mut Work, output: &mut [u8]) -> Re
     // Past the signature and IHDR.
     let mut at = 8 + 12 + 13;
     loop {
-        let Chunk {
-            kind,
-            body,
-            valid,
-            next,
-        } = match chunk(data, at) {
+        let chunk = match chunk(data, at) {
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
             // A chunk cut off after the image data cannot change it.
             Err(_) if !image_data.is_empty() => break,
             Err(error) => return Err(error),
         };
-        at = next;
+        let Chunk { kind, body, .. } = chunk;
+        at = chunk.next;
         let critical = kind[0].is_ascii_uppercase();
-        if !valid {
+        if !chunk.valid() {
             if critical {
                 return Err(Error::Corrupt("chunk CRC mismatch"));
             }
