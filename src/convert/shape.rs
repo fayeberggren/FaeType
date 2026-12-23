@@ -30,7 +30,7 @@ const MAX_FLAT: usize = 1 << 20;
 
 /// What a contour is made of: the point it starts at, then its lines and
 /// curves, each from the last point. It closes with a line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Verb {
     Move,
     Line,

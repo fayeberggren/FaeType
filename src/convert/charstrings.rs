@@ -3,7 +3,8 @@
 //! and as subroutines those whose bytes repeat, or that make a charstring
 //! longer than it may be.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::collections::hash_map::{Entry, HashMap};
 use std::ops::Range;
 
 use super::shape::{Grid, Shape, Verb};
@@ -431,6 +432,8 @@ impl Charstrings {
         let operands = |out: &mut Vec<u8>, operands: &[usize]| {
             blend(out, operands, steps, *grid, &varied);
         };
+        // The contours drawn, by their segments' verbs and steps.
+        let mut drawn = HashMap::<_, Range<usize>>::new();
         let mut at = 0;
         for contour in verbs.chunk_by(|_, next| *next != Verb::Move) {
             let start = match (still[at], still[at + 1]) {
@@ -443,6 +446,7 @@ impl Charstrings {
             at += 2;
             let first = out.len();
             // The steps of each segment.
+            let from = at;
             let segments: Vec<Range<usize>> = (contour[1..].iter())
                 .map(|verb| {
                     let steps = at..at + 2 * verb.points();
@@ -450,6 +454,15 @@ impl Charstrings {
                     steps
                 })
                 .collect();
+            let own: Vec<&[i32]> = steps.iter().map(|steps| &steps[from..at]).collect();
+            let known = match drawn.entry((&contour[1..], own)) {
+                Entry::Occupied(known) => {
+                    out.extend_from_within(known.get().clone());
+                    self.contours.push(first..out.len());
+                    continue;
+                }
+                Entry::Vacant(new) => new,
+            };
             for (draw, run) in plan(&segments, &still, &varied, &costs) {
                 let (draw, code) = DRAWS[draw];
                 let mut list = Vec::with_capacity(CFF_STACK);
@@ -461,6 +474,7 @@ impl Charstrings {
                 operands(out, &list);
                 out.push(code);
             }
+            known.insert(first..out.len());
             self.contours.push(first..out.len());
         }
     }
@@ -791,6 +805,34 @@ mod tests {
         );
         // Two layers, of which the second passes the limit.
         assert!(work < 3 * 1000 * 5, "{work}");
+    }
+
+    #[test]
+    fn a_contour_that_repeats_takes_the_same_bytes() {
+        let square = [[0.0, 0.0], [0.0, 50.0], [50.0, 50.0], [50.0, 0.0]];
+        let mut shape = lines(&square);
+        for _ in 1..5 {
+            shape.verbs.extend_from_within(..4);
+            let next = shape.layers[0].len() - 4;
+            let next: Vec<Point> = (shape.layers[0][next..].iter())
+                .map(|at| at.map(|value| value + 60.0))
+                .collect();
+            shape.layers[0].extend(next);
+        }
+        let [one, five] = [lines(&square), shape].map(|shape| {
+            let mut charstrings = Charstrings::default();
+            let drawing = on_grid(&shape, 0).unwrap();
+            charstrings.push(Some(&drawing), None, 0);
+            charstrings
+        });
+        let contours = &five.contours;
+        assert_eq!(contours.len(), 5);
+        for contour in contours {
+            assert_eq!(
+                five.code[contour.clone()],
+                one.code[one.contours[0].clone()]
+            );
+        }
     }
 
     #[test]
