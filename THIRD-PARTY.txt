@@ -335,6 +335,9 @@ CC0 1.0 (https://creativecommons.org/publicdomain/zero/1.0/legalcode).
 OpenType's registry of language system tags
 (https://learn.microsoft.com/en-us/typography/opentype/spec/languagetags)
 
+Only facts are taken from this page: which tag stands for which language
+code. Its text and its names of languages are not.
+
 ================================================================================
 PngSuite, by Willem van Schaik
 Used for: the reference pixels in tests/data/pngsuite-rgba.gz, decoded from
