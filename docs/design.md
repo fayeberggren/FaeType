@@ -1808,7 +1808,7 @@ computed on the CPU:
 |---|---|---|---|
 | An outline that draws | 8,5 × 10⁸ | 9,4 × 10⁸ | 1,1 × 10⁹ |
 | An outline that is refused, and its `.notdef`, which is refused too | 2,1 × 10⁹ | 2,1 × 10⁹ | 2,1 × 10⁹ |
-| The first glyph of an SVG document, whose reading it takes besides its picture | 5,7 × 10⁹ | 5,7 × 10⁹ | 5,7 × 10⁹ |
+| The first glyph of an SVG document, whose reading it takes besides its picture | 1,2 × 10¹⁰ | 1,2 × 10¹⁰ | 1,2 × 10¹⁰ |
 | A COLR or SVG glyph's picture, without images | Under 6,8 × 10⁸ | 1,3 × 10⁹ | 5,4 × 10⁹ |
 | An SVG glyph's images, besides its picture | 7,8 × 10⁹ | 7,8 × 10⁹ | 7,8 × 10⁹ |
 | A colour bitmap | 7,0 × 10⁹ | 7,0 × 10⁹ | 7,0 × 10⁹ |
@@ -1852,7 +1852,7 @@ once, and most of its cost is the load. Past that it is of dense curves:
 | Six combs apart, together 190.812 of the 200.000 points a glyph may have, nearly all of them extrema to the [overlap test](#overlapping-contours), at 16 px | 2,0 × 10⁸ a raster |
 
 The dearest refusal is of six such combs whose crossings pass the fill limit
-once they are loaded, grid-fitted, and tested. The dearest SVG document is 16 MiB
+once they are loaded, grid-fitted, and tested. The dearest SVG document is 32 MiB
 of `fill:hsl(1 1 1);` in one `style`, entities adding as much again.
 
 | Images measured | Instructions |
@@ -2897,7 +2897,7 @@ whole pixels over the sum of these values (`paint::blur`):
 
 | Limit | Value |
 |---|---|
-| Input | 256 MiB, or 16 MiB of an SVG-in-OpenType document, after gunzipping it |
+| Input | 256 MiB, or 32 MiB of an SVG-in-OpenType document, after gunzipping it. The largest found in a real font, Noto Color Emoji, takes 14,1 MB |
 | Elements | 400.000 in the document. The most found in a real one, the largest of Noto Color Emoji's `SVG ` table, are 105.581. Also 100.000 drawn after references expand: each element counts each time it is drawn or read for one that is, as gradient stops and filter primitives are, whether it draws anything or not. Bounding boxes measure at most as many again, each element once for a viewport |
 | Path data | 64 MiB of outline commands, 28 bytes each and 8 more for an arc's cubic, for all the path data and points in the document, drawn or not |
 | Compiled picture | 64 MiB of ops, outlines, stops, and filter primitives with their inputs |

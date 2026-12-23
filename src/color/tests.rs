@@ -1221,16 +1221,17 @@ fn colr_is_preferred_to_svg_and_svg_to_colour_bitmaps() {
     assert_eq!(pixel(&p, 2, -5), [255, 255, 255, 255]);
 }
 
-/// A document may hold a whole emoji font's elements, most of them other
-/// glyphs'.
+/// A document may hold a whole emoji font, most of it other glyphs': here
+/// 200.000 elements and 17 MB.
 #[test]
 fn an_svg_glyph_draws_from_a_document_of_200_000_elements() {
     let document = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg">{}<rect id="glyph1" x="0" y="-1000"
             width="1000" height="1000"/></svg>"#,
-        "<g/>".repeat(200_000)
+        format!("<g{:81}/>", "").repeat(200_000)
     );
-    let instance = face(&[(b"SVG ", svg_table(&[(1, 1, document.as_bytes())]))]);
+    let compressed = gzip(document.as_bytes());
+    let instance = face(&[(b"SVG ", svg_table(&[(1, 1, &compressed)]))]);
     assert!(matches!(draw(&instance, 1), Ok(Rendered::Picture(_))));
 }
 

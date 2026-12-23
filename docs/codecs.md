@@ -36,7 +36,7 @@ the stream is complete. It takes O(input + output).
 | WOFF and WOFF2 output (`Limits::font`) | 16 MiB and 64 bytes for each of the file's, all tables together, up to 256 MiB, above the largest system fonts' uncompressed size |
 | WOFF and WOFF2 work (`Limits::font`) | 2¹⁹ units and 4 for each of the file's bytes, all tables together |
 | Brotli window (`Limits::font`) | 16 MiB, RFC 7932's largest |
-| gzip output of an SVG-in-OpenType document (`Limits::SVG`) | 16 MiB, the [SVG](design.md#svg) input limit of such a document |
+| gzip output of an SVG-in-OpenType document (`Limits::SVG`) | 32 MiB, the [SVG](design.md#svg) input limit of such a document |
 | gzip work of such a document | 2²⁴ units, 16.384 blocks of Huffman codes ([Colour glyphs](design.md#colour-glyphs)) |
 | PNG inflate output | Exactly the filtered rows that the `IHDR` header implies. Each row is one filter byte and ⌈width × bits per pixel ÷ 8⌉ bytes, summed over Adam7's seven passes when interlaced, all but the last of which inflate twice. Image data past them is not inflated |
 | PNG inflate work | What is left of the work of the image's draw ([Embedded images](design.md#embedded-images)) |

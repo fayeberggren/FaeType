@@ -97,11 +97,11 @@ impl Limits {
         }
     }
 
-    /// A gzip-compressed SVG-in-OpenType document: 16 MiB, the most of one
-    /// that is not compressed too, and a block for each KiB of it. zlib's
+    /// A gzip-compressed SVG-in-OpenType document: 32 MiB, the most of one
+    /// that is not compressed too, and a block for each 2 KiB of it. zlib's
     /// default is one for each 16.383 literals and matches.
     pub const SVG: Limits = Limits {
-        output: 16 << 20,
+        output: 32 << 20,
         window: 32 << 10,
         work: (16 << 10) * BLOCK_WORK,
     };
