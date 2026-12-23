@@ -481,7 +481,7 @@ mod tests {
     use super::super::super::super::outline::glyf::tests::simple_glyph;
     use super::super::super::super::tables::tests::Bytes;
     use super::super::super::super::tables::u32_at;
-    use super::super::super::{Face, faces, write};
+    use super::super::super::{Sfnt, faces, write};
     use super::super::{base128, header, reconstruct_hmtx, triplet, u255};
     use super::*;
 
@@ -557,7 +557,7 @@ mod tests {
 
     /// A face of `glyphs`, and a `loca` and an `hmtx` for them, whose
     /// bearings are the glyphs' x minima.
-    fn face(glyphs: &[Vec<u8>]) -> Face<'static> {
+    fn face(glyphs: &[Vec<u8>]) -> Sfnt<'static> {
         let [mut glyf, mut loca, mut hmtx] = [(); 3].map(|()| Bytes::default());
         for glyph in glyphs {
             loca.u16((glyf.len() / 2) as u16);
@@ -579,7 +579,7 @@ mod tests {
             (b"maxp", vec![0, 0, 0x50, 0, 0, count]),
         ];
         let tables = tables.map(|(tag, table)| (Tag::new(tag), Cow::Owned(table)));
-        Face {
+        Sfnt {
             version: 0x0001_0000,
             tables: tables.into(),
         }
@@ -589,7 +589,7 @@ mod tests {
     /// it holds transformed.
     fn unpacked(file: &[u8], index: u32) -> (Vec<(Tag, Vec<u8>)>, Vec<Tag>) {
         let font = unpack(file).unwrap();
-        let face = Face::read(&font, open(&font, index).unwrap().offset).unwrap();
+        let face = Sfnt::read(&font, open(&font, index).unwrap().offset).unwrap();
         let tables = face.tables.into_iter();
         let entries = header(file).unwrap().entries;
         let transformed = entries.iter().filter(|entry| entry.transformed);
@@ -603,7 +603,7 @@ mod tests {
 
     /// The tables of `face` as a WOFF2 gives them back that keeps the bytes
     /// of all: without `DSIG`, and with bit 11 of `head`'s `flags`.
-    fn kept(face: &Face) -> Vec<(Tag, Vec<u8>)> {
+    fn kept(face: &Sfnt) -> Vec<(Tag, Vec<u8>)> {
         let tables = face.tables.iter().filter(|(tag, _)| **tag != DSIG);
         let tables = tables.map(|(&tag, table)| {
             let mut table = table.to_vec();

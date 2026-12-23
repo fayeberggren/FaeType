@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use faetype::container::{self, Face, Format};
+use faetype::container::{self, Format, Sfnt};
 use faetype::outline::IDENTITY;
 use faetype::tables::glyf::{self, Loca};
 use faetype::tables::{Directory, Tag, u16_at};
@@ -61,7 +61,7 @@ fn read(data: &[u8]) -> Result<Vec<(u32, Tables)>, String> {
     let fail = |error: faetype::tables::Error| error.to_string();
     let faces = (0..container::faces(data).map_err(fail)?).map(|index| {
         let opened = container::open(data, index).map_err(fail)?;
-        let face = Face::read(&opened.data, opened.offset).map_err(fail)?;
+        let face = Sfnt::read(&opened.data, opened.offset).map_err(fail)?;
         let tables = face.tables.into_iter();
         let tables = tables.map(|(tag, table)| (tag, table.into_owned()));
         Ok((face.version, tables.collect()))

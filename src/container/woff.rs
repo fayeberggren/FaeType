@@ -2,7 +2,7 @@
 
 use super::super::tables::{Directory, Reader, Record, Result, Tag, slice, u16_at, u32_at};
 use super::write::write_in_order;
-use super::{Face, open, woff};
+use super::{Sfnt, open, woff};
 use crate::compress::to_zlib;
 
 /// The lengths of a WOFF file's header and of a record of its directory.
@@ -17,7 +17,7 @@ const RECORD: usize = 20;
 pub fn to_woff(data: &[u8], index: u32) -> Result<Vec<u8>> {
     let opened = open(data, index)?;
     let directory = Directory::parse(&opened.data, opened.offset)?;
-    let face = Face::read(&opened.data, opened.offset)?;
+    let face = Sfnt::read(&opened.data, opened.offset)?;
     let order = by_offset(&directory);
     let tables = order
         .iter()
@@ -74,7 +74,7 @@ fn by_offset(directory: &Directory) -> Vec<(usize, Record)> {
 pub fn unpack(data: &[u8]) -> Result<Vec<u8>> {
     let decoded = woff(data, &|_| true)?;
     let tables = decoded.tables.into_iter();
-    let face = Face {
+    let face = Sfnt {
         version: decoded.flavor,
         tables: tables
             .map(|table| (table.tag, table.data.expect("every table decoded")))
@@ -112,7 +112,7 @@ mod tests {
             (b"post", vec![1, 2, 3]),
         ];
         let tables = tables.map(|(tag, table)| (Tag::new(tag), table.into()));
-        let face = Face {
+        let face = Sfnt {
             version: 0x0001_0000,
             tables: tables.into(),
         };

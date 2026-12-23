@@ -55,7 +55,7 @@ use crate::compress::{self, Inflate, Limits};
 
 pub use woff::to_woff;
 pub use woff2::to_woff2;
-pub use write::{Face, checksum, write};
+pub use write::{Sfnt, checksum, write};
 
 /// What a font file is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,7 +160,7 @@ pub fn unpack(data: &[u8]) -> Result<Cow<'_, [u8]>> {
         Format::Cff => {
             let tables = [(cff::CFF, Cow::Borrowed(data))].into();
             let version = cff::OTTO;
-            Cow::Owned(write(&[Face { version, tables }])?)
+            Cow::Owned(write(&[Sfnt { version, tables }])?)
         }
     })
 }
@@ -321,7 +321,7 @@ pub mod tests {
     fn unpacks_a_bare_cff_into_an_sfnt() {
         let cff = [1, 0, 4, 1, 0];
         let font = unpack(&cff).unwrap();
-        let face = Face::read(&font, 0).unwrap();
+        let face = Sfnt::read(&font, 0).unwrap();
         assert_eq!(face.version, cff::OTTO);
         assert_eq!(face.tables, [(cff::CFF, Cow::Borrowed(&cff[..]))].into());
         for file in [to_woff(&cff, 0), to_woff2(&cff)] {

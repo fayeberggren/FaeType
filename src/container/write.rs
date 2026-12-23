@@ -13,24 +13,24 @@ const HEAD: Tag = Tag::new(b"head");
 /// Where `checkSumAdjustment` lies in `head`.
 const ADJUSTMENT: usize = 8;
 
-/// A face to write: its sfnt version and its tables.
+/// A face of a font file, taken apart: its sfnt version and its tables.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Face<'a> {
+pub struct Sfnt<'a> {
     pub version: u32,
     pub tables: BTreeMap<Tag, Cow<'a, [u8]>>,
 }
 
-impl<'a> Face<'a> {
+impl<'a> Sfnt<'a> {
     /// The face of `data` whose table directory starts at `offset`, as
     /// [`open`](super::open) gives it, its tables borrowed. O(t log t) for
     /// t tables.
-    pub fn read(data: &'a [u8], offset: usize) -> Result<Face<'a>> {
+    pub fn read(data: &'a [u8], offset: usize) -> Result<Sfnt<'a>> {
         let directory = Directory::parse(data, offset)?;
         let tables = directory.records().iter().map(|record| {
             let table = slice(data, record.offset as usize, record.length as usize)?;
             Ok((record.tag, Cow::Borrowed(table)))
         });
-        Ok(Face {
+        Ok(Sfnt {
             version: directory.version,
             tables: tables.collect::<Result<_>>()?,
         })
@@ -77,14 +77,14 @@ pub(super) fn directory(
 /// tables from different places before they prove equal: tables that
 /// overlap in the file they were read from can ask for any size. O(t + n)
 /// for t tables and the n bytes they lie in, those in one place once.
-pub fn write(faces: &[Face]) -> Result<Vec<u8>> {
+pub fn write(faces: &[Sfnt]) -> Result<Vec<u8>> {
     let tables = faces.iter().flat_map(|face| &face.tables);
     write_in_order(faces, tables.map(|(&tag, table)| (tag, &**table)))
 }
 
 /// [`write()`] with the tables of `faces` stored as `tables` lists them all.
 pub(super) fn write_in_order<'a>(
-    faces: &[Face],
+    faces: &[Sfnt],
     tables: impl Iterator<Item = (Tag, &'a [u8])>,
 ) -> Result<Vec<u8>> {
     let header = if faces.len() == 1 {
@@ -161,9 +161,9 @@ mod tests {
 
     const TRUETYPE: u32 = 0x0001_0000;
 
-    fn face<'a>(tables: &[(&[u8; 4], &'a [u8])]) -> Face<'a> {
+    fn face<'a>(tables: &[(&[u8; 4], &'a [u8])]) -> Sfnt<'a> {
         let tables = tables.iter();
-        Face {
+        Sfnt {
             version: TRUETYPE,
             tables: tables
                 .map(|&(tag, table)| (Tag::new(tag), Cow::Borrowed(table)))
@@ -197,7 +197,7 @@ mod tests {
         // The whole file, `checkSumAdjustment` in it, sums to the constant
         // of the `head` chapter.
         assert_eq!(checksum(&file), 0xb1b0_afba);
-        let read = Face::read(&file, 0).unwrap();
+        let read = Sfnt::read(&file, 0).unwrap();
         assert_eq!(write(&[read]).unwrap(), file);
         // A `head` too short for the field, and a face of no tables.
         assert_eq!(
@@ -222,7 +222,7 @@ mod tests {
         assert_eq!(file.len(), 12 + 3 * 4 + 3 * 12 + 6 * 16 + 3 * 8 + 12);
         let read = |index| {
             let opened = open(&file, index).unwrap();
-            Face::read(&file, opened.offset).unwrap()
+            Sfnt::read(&file, opened.offset).unwrap()
         };
         assert_eq!([read(1), read(2)], faces_of[1..]);
         assert_eq!(
@@ -243,7 +243,7 @@ mod tests {
         let mib = vec![0; 1 << 20];
         let tables = (0..257u32).map(|i| (Tag(i.to_be_bytes()), Cow::Borrowed(&mib[..])));
         let tables = tables.collect();
-        let large = Face {
+        let large = Sfnt {
             version: TRUETYPE,
             tables,
         };

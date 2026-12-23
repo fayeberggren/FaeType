@@ -16,7 +16,7 @@ use super::super::tables::glyf::{
     ON_CURVE, OVERLAP_SIMPLE, REPEAT, X_SAME_OR_POSITIVE, X_SHORT, Y_SAME_OR_POSITIVE, Y_SHORT,
 };
 use super::super::tables::{Error, Reader, Result, Tag, slice, u16_at};
-use super::{Decoded, Face, Table, failed, write};
+use super::{Decoded, Sfnt, Table, failed, write};
 use crate::compress::{Brotli, Limits};
 
 pub use encode::to_woff2;
@@ -409,12 +409,12 @@ pub fn unpack(data: &[u8]) -> Result<Vec<u8>> {
             let table = &*tables[usize::from(entry.index)];
             (entry.tag, Cow::Borrowed(table))
         });
-        Face {
+        Sfnt {
             version: face.flavor,
             tables: tables.collect(),
         }
     });
-    write(&faces.collect::<Vec<Face>>())
+    write(&faces.collect::<Vec<Sfnt>>())
 }
 
 /// Sets the `indexToLocFormat` of `head` to that of a `loca` whose offsets
