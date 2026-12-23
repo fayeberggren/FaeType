@@ -3456,14 +3456,21 @@ fn reads_only_regular_configuration_files() {
         eprintln!("not run: no mkfifo");
         return;
     }
-    root.write("etc/fonts.conf", conf("<include>fifo.conf</include>"));
+    let locked = root.write("etc/locked.conf", conf(""));
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o000);
+    fs::set_permissions(&locked, mode).unwrap();
+    // Root reads it all the same.
+    let unreadable = usize::from(fs::File::open(&locked).is_err());
+    let includes = "<include>fifo.conf</include><include>locked.conf</include>";
+    root.write("etc/fonts.conf", conf(includes));
     let config = Config::load(
         &root.path().join("etc/fonts.conf"),
         &environment(root.path()),
     );
+    let d = &config.diagnostics;
     assert_eq!(
-        (config.diagnostics.files, config.diagnostics.malformed),
-        (1, 1)
+        (d.files, d.malformed, d.unreadable),
+        (2 - unreadable, 1, unreadable)
     );
 }
 

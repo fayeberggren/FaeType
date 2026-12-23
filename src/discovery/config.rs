@@ -51,8 +51,10 @@ pub struct Diagnostics {
     /// Includes naming nothing, without and with `ignore_missing`.
     pub missing: usize,
     pub missing_ignored: usize,
-    /// Files that could not be read, are past 4 MiB, are not well-formed
-    /// XML, or whose root is not `<fontconfig>`.
+    /// Files and directories that could not be read.
+    pub unreadable: usize,
+    /// Links to nothing, and what is no regular file, is past 4 MiB, is not
+    /// well-formed XML, or whose root is not `<fontconfig>`.
     pub malformed: usize,
     /// Includes deeper than [`MAX_DEPTH`].
     pub too_deep: usize,
@@ -288,7 +290,7 @@ impl Loader<'_> {
         }
         if path.is_dir() {
             let Ok(entries) = fs::read_dir(path) else {
-                self.config.diagnostics.malformed += 1;
+                self.config.diagnostics.unreadable += 1;
                 return;
             };
             let mut files: Vec<PathBuf> = entries
@@ -308,17 +310,19 @@ impl Loader<'_> {
         }
         // Only a regular file, so a FIFO or device cannot block or feed
         // the read without end, and never past the limit.
+        let file = fs::metadata(path).is_ok_and(|meta| meta.is_file());
         let mut bytes = Vec::new();
-        let text = fs::metadata(path)
-            .ok()
-            .filter(|meta| meta.is_file())
-            .and_then(|_| fs::File::open(path).ok())
-            .and_then(|file| file.take(MAX_FILE + 1).read_to_end(&mut bytes).ok())
-            .filter(|&length| length as u64 <= MAX_FILE)
-            .and_then(|_| String::from_utf8(bytes).ok());
-        match text {
-            Some(text) => self.document(&text, path, depth),
-            None => self.config.diagnostics.malformed += 1,
+        let read = file.then(|| {
+            let file = fs::File::open(path)?;
+            file.take(MAX_FILE + 1).read_to_end(&mut bytes)
+        });
+        if let Some(Err(_)) = read {
+            self.config.diagnostics.unreadable += 1;
+            return;
+        }
+        match String::from_utf8(bytes) {
+            Ok(text) if file && text.len() as u64 <= MAX_FILE => self.document(&text, path, depth),
+            _ => self.config.diagnostics.malformed += 1,
         }
     }
 
