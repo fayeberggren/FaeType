@@ -675,6 +675,9 @@ struct Instance {
     base: OnceLock<Vec<f32>>,
     /// Region scalars of `VVAR`'s store, on first use.
     vvar: OnceLock<Vec<f32>>,
+    /// The height of a vertical line without `vmtx` and its ascender, on first
+    /// use.
+    line: OnceLock<[f32; 2]>,
     /// Grid fitting's per-face metrics, on the first fitted glyph.
     fit: OnceLock<Globals>,
 }
@@ -950,6 +953,7 @@ impl FaceInstance {
             deltas: OnceLock::new(),
             base: OnceLock::new(),
             vvar: OnceLock::new(),
+            line: OnceLock::new(),
             fit: OnceLock::new(),
         }))
     }

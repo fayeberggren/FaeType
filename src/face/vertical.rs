@@ -10,14 +10,14 @@ impl FaceInstance {
     /// and clamped as [`FaceInstance::advance`]; without `vmtx` the height from
     /// the descender to the ascender of [`FaceInstance::metrics`]; 0 for a glyph
     /// past `maxp`'s count. O(1) at the default location, else O(r) for the r
-    /// regions of `VVAR` or `MVAR`, else as [`FaceInstance::advance`].
+    /// regions of `VVAR`, else as [`FaceInstance::advance`].
     pub fn vertical_advance(&self, glyph: u16, scratch: &mut Scratch) -> f32 {
         let face = &self.0.face;
         if glyph >= face.glyph_count {
             return 0.0;
         }
         let Some(vmtx) = face.vmtx() else {
-            return self.line_height();
+            return self.line()[0];
         };
         let base = f32::from(vmtx.advance(glyph));
         if !self.varied() {
@@ -69,19 +69,23 @@ impl FaceInstance {
             };
         }
         let Some(ink) = self.extents(glyph, scratch) else {
-            return self.metrics().ascender;
+            return self.line()[1];
         };
         let above = match vmtx {
             Some(vmtx) => f32::from(vmtx.bearing(glyph)),
-            None => ((self.line_height() + ink.height as f32) / 2.0).floor(),
+            None => ((self.line()[0] + ink.height as f32) / 2.0).floor(),
         };
         ink.y_bearing as f32 + above
     }
 
-    /// From the descender to the ascender.
-    fn line_height(&self) -> f32 {
-        let metrics = self.metrics();
-        (metrics.ascender - metrics.descender).clamp(0.0, self.limit())
+    /// The height from the descender to the ascender, and the ascender. O(r) once
+    /// for the r regions of `MVAR`.
+    fn line(&self) -> [f32; 2] {
+        *self.0.line.get_or_init(|| {
+            let metrics = self.metrics();
+            let height = metrics.ascender - metrics.descender;
+            [height.clamp(0.0, self.limit()), metrics.ascender]
+        })
     }
 
     /// The region scalars of `VVAR`'s store at the instance, none without one.
