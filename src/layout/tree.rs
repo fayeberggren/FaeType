@@ -203,7 +203,7 @@ mod tests {
     /// The paragraph `text`, without a style.
     fn paragraph(text: &str) -> Paragraph {
         let (cache, itemizer) = (&mut ShapeCache::new(), &mut Itemizer::default());
-        Paragraph::new(cache, text, Vec::new(), None, itemizer)
+        Paragraph::new(cache, text, Vec::new(), None, None, itemizer)
     }
 
     #[test]

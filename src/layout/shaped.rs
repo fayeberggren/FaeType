@@ -20,7 +20,7 @@ use crate::unicode::props::{
 };
 
 use super::breaking::GRAPHEME;
-use super::faces::Span;
+use super::faces::{Span, Styled};
 use super::itemize::{Presentation, is_own};
 use super::spacing::{self, Space, is_cursive};
 use super::{InlineBox, Style};
@@ -85,7 +85,9 @@ pub(super) struct Setting {
     /// How far in pixels its glyphs' origin sits above its line's baseline.
     pub shift: f32,
     /// The ascent, descent, and line gap of its face in pixels, the ascent
-    /// and descent moved by the shift, which its lines take the largest of.
+    /// and descent moved by the shift, none of them negative; or those that a
+    /// set line height gives ([`Frame::strut`]). Its lines take the largest of
+    /// their items'.
     pub metrics: [f32; 3],
     /// Half its style's letter spacing in pixels ([`spacing::half`]).
     pub spacing: f32,
@@ -104,7 +106,23 @@ pub(super) struct ScriptMetrics {
     pub spacing: f32,
 }
 
+/// What the dominant run of a paragraph ([`dominant`]) gives its lines.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Frame {
+    /// The paragraph's baseline table.
+    pub baselines: Baselines,
+    /// The ascent, descent, and line gap that all its text has where the
+    /// height of its lines is set.
+    pub strut: Option<[f32; 3]>,
+}
+
 impl ScriptMetrics {
+    /// What the first face of `styled` gives text of it in Common script.
+    /// O(as for [`ScriptMetrics::new`]).
+    pub fn first(styled: &Styled) -> ScriptMetrics {
+        ScriptMetrics::new(styled.faces.first.as_ref(), Script::Common, &styled.style)
+    }
+
     /// What `face` gives text of `script` in `style`. O(as for
     /// [`FaceInstance::baselines`]).
     pub fn new(face: Option<&FaceInstance>, script: Script, style: &Style) -> ScriptMetrics {
@@ -121,21 +139,22 @@ impl ScriptMetrics {
         })
     }
 
-    /// Text of it on a line where `table`, its paragraph's baseline table,
-    /// puts its baselines: so that its dominant baseline lies on the table's
-    /// same baseline when both give it, else its alphabetic baseline on the
+    /// Text of it on a line where `frame`, its paragraph's, puts its
+    /// baselines: so that its dominant baseline lies on the table's same
+    /// baseline when both give it, else its alphabetic baseline on the
     /// table's. O(1).
-    pub fn on(&self, table: &Baselines) -> Setting {
-        let own = &self.baselines;
+    pub fn on(&self, frame: &Frame) -> Setting {
+        let (own, table) = (&self.baselines, &frame.baselines);
         let shift = match (table.get(own.dominant), own.get(own.dominant)) {
             (Some(line), Some(run)) => line - run,
             _ => table.alphabetic() - own.alphabetic(),
         };
         let [ascent, descent, line_gap] = self.metrics;
+        let metrics = [ascent + shift, descent - shift, line_gap].map(|metric| metric.max(0.0));
         Setting {
             scale: self.scale,
             shift,
-            metrics: [ascent + shift, descent - shift, line_gap],
+            metrics: frame.strut.unwrap_or(metrics),
             spacing: self.spacing,
         }
     }
@@ -966,7 +985,10 @@ mod tests {
             presentation: Presentation::Text,
             span: 0,
             level,
-            setting: metrics.on(&metrics.baselines),
+            setting: metrics.on(&Frame {
+                baselines: metrics.baselines,
+                strut: None,
+            }),
             shaped: Shaped::default(),
         };
         let source = Source {

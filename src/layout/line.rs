@@ -401,7 +401,10 @@ pub struct Line<'a> {
     /// The largest ascent, descent, and line gap of its faces, in pixels,
     /// each ascent and descent from `baseline`, moved by its item's
     /// baseline shift. A box that reaches past them and half the line gap
-    /// adds the rest to them.
+    /// adds the rest to them. A set [`ParagraphStyle::line_height`] is
+    /// shared out between the ascent and the descent instead, with no gap.
+    ///
+    /// [`ParagraphStyle::line_height`]: super::ParagraphStyle::line_height
     pub ascent: f32,
     pub descent: f32,
     pub line_gap: f32,
@@ -446,7 +449,7 @@ impl<'a> Line<'a> {
             baselines: if row.range.is_empty() {
                 paragraph.after().baselines
             } else {
-                paragraph.baselines
+                paragraph.frame.baselines
             },
             x: row.align(layout.align, layout.width(), paragraph.source.level),
             width: row.width,
@@ -805,10 +808,9 @@ pub(super) fn place(
     top: f64,
     segments: &mut Vec<Segment>,
 ) -> Row {
-    let metrics = pieces.iter().fold([0.0f32; 3], |max, piece| {
-        let m = context.shapes(piece).items[piece.item].setting.metrics;
-        [max[0].max(m[0]), max[1].max(m[1]), max[2].max(m[2])]
-    });
+    let metrics = |piece: &Piece| context.shapes(piece).items[piece.item].setting.metrics;
+    let largest = |a: [f32; 3], b: [f32; 3]| [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])];
+    let metrics = pieces.iter().map(metrics).reduce(largest);
     // The segments in logical order, pushed after the lines' before.
     let first_segment = segments.len();
     let reset = context.reset(pieces, broken.range.end);
@@ -845,7 +847,7 @@ pub(super) fn place(
     Row {
         range: broken.range,
         top,
-        metrics,
+        metrics: metrics.unwrap_or_default(),
         width: x as f32,
         indent: broken.indent,
         // Its ends as reordered may drop less than those of its text.

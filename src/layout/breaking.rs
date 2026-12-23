@@ -19,7 +19,6 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::shape::{ShapeCache, is_default_ignorable};
-use crate::tables::base::Baselines;
 use crate::unicode::complex;
 use crate::unicode::props::{self, Script};
 use crate::unicode::segment::{self, MARK};
@@ -28,7 +27,7 @@ pub(super) use crate::unicode::segment::{BREAK, GRAPHEME, MANDATORY};
 use super::itemize::Presentation;
 use super::paragraph::{Measure, Paragraph};
 use super::shaped::{
-    Alone, Cluster, Item, Kind, ScriptMetrics, Shaped, Shapes, Source, is_space, shape_alone,
+    Alone, Cluster, Frame, Item, Kind, ScriptMetrics, Shaped, Shapes, Source, is_space, shape_alone,
 };
 use super::tabs::TabStops;
 
@@ -525,15 +524,15 @@ impl<'a> Breaker<'a> {
     /// face the style of the first has for it, up to the paragraph's first
     /// separator, without the white space they end with, that of its
     /// characters ([`is_space`]), hanging or not; none when even the first
-    /// does not fit. Then the ellipsis, at the paragraph's level, moved to
-    /// its baselines `table`, which stands for the text after them, so the
+    /// does not fit. Then the ellipsis, at the paragraph's level and in its
+    /// `frame`, which stands for the text after them, so the
     /// line runs to the text's end, byte offset `end`. Its pieces are put in
     /// `out`. O(log c) for the paragraph's c clusters, plus
     /// [`Breaker::last_fitting`] and the ellipsis's shaping.
     pub fn truncate(
         &mut self,
         first: usize,
-        table: &Baselines,
+        frame: &Frame,
         end: usize,
         out: &mut Vec<Piece>,
     ) -> Broken {
@@ -549,7 +548,7 @@ impl<'a> Breaker<'a> {
             presentation: Presentation::Text,
             span,
             level: self.source.level,
-            setting: ScriptMetrics::new(ellipsis, Script::Common, &styled.style).on(table),
+            setting: ScriptMetrics::new(ellipsis, Script::Common, &styled.style).on(frame),
             shaped: Shaped::default(),
         };
         let direction = item.direction();

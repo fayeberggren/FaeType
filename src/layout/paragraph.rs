@@ -6,17 +6,19 @@
 
 use crate::shape::ShapeCache;
 use crate::tables::base::Baselines;
-use crate::unicode::props::{self, BidiClass, Script};
+use crate::unicode::props::{self, BidiClass};
 use crate::unicode::{bidi, has_language};
 
-use super::Align;
 use super::breaking::{self, Breaker, GRAPHEME, Reach};
 use super::faces::Span;
 use super::itemize::Itemizer;
 use super::line::{self, Row, Segment};
-use super::shaped::{Item, ScriptMetrics, Shapes, Source, dominant, is_break};
+use super::shaped::{
+    Frame, Item, ScriptMetrics, Shapes, Source, dominant, is_break, length, on_grid,
+};
 use super::tabs::TabStops;
 use super::tree::Extent;
+use super::{Align, ParagraphStyle};
 
 #[derive(Clone, Debug)]
 pub(super) struct Paragraph {
@@ -28,8 +30,8 @@ pub(super) struct Paragraph {
     /// Its items and their clusters, and what breaking reads of them.
     pub shapes: Shapes,
     pub reach: Reach,
-    /// Its baseline table, the baselines of its [`dominant`] run.
-    pub baselines: Baselines,
+    /// What its [`dominant`] run gives its lines.
+    pub frame: Frame,
     /// The pieces its lines shape again, their tabs, and an ellipsis.
     pub cut: Shapes,
     /// Its lines, and their segments, each line's a range of them.
@@ -48,13 +50,27 @@ pub(super) struct Measure {
     /// How far in pixels a paragraph's first line starts from the start edge,
     /// on the grid ([`super::shaped::length`]).
     pub indent: f32,
+    /// The height that is set for the lines, if any, not negative and on the
+    /// grid.
+    pub line_height: Option<f32>,
 }
 
 impl Measure {
-    /// Lines at most `max_width` pixels wide, a negative width counting as 0
-    /// and NaN as infinite, aligned by `align`, with `tabs`, the first of a
-    /// paragraph `indent` pixels in.
-    pub fn new(max_width: f32, align: Align, tabs: TabStops, indent: f32) -> Measure {
+    /// Lines as `style` has them, with the default tab stops.
+    pub fn new(style: &ParagraphStyle) -> Measure {
+        Measure {
+            width: 0.0,
+            justify: false,
+            tabs: TabStops::default(),
+            indent: length(style.indent),
+            line_height: style.line_height.map(|height| length(height).max(0.0)),
+        }
+        .within(style.max_width, style.align)
+    }
+
+    /// The same for lines at most `max_width` pixels wide, a negative width
+    /// counting as 0 and NaN as infinite, aligned by `align`.
+    pub fn within(self, max_width: f32, align: Align) -> Measure {
         let width = if max_width.is_nan() {
             f32::INFINITY
         } else {
@@ -63,8 +79,7 @@ impl Measure {
         Measure {
             width,
             justify: align == Align::Justify && width.is_finite(),
-            tabs,
-            indent,
+            ..self
         }
     }
 }
@@ -89,18 +104,29 @@ fn level_runs(text: &str, bidi: &bidi::Paragraph, flags: &[u8]) -> Vec<(usize, u
     runs
 }
 
+/// The ascent, descent, and line gap of a line of `height` pixels, on the grid
+/// ([`on_grid`]), about text of `metrics`: what it leaves beside their ascent and
+/// descent, or lacks, goes half above and half below, as the half-leading of CSS
+/// Inline 3 (5.3), and nothing into the gap. O(1).
+fn about([ascent, descent, _]: [f32; 3], height: f32) -> [f32; 3] {
+    let above = on_grid(ascent + (height - ascent - descent) / 2.0);
+    [above, height - above, 0.0]
+}
+
 impl Paragraph {
     /// The paragraph `text` in `spans`, which partition it, at embedding
     /// level `base`, or the level of its first strong character (P2, P3)
-    /// when `None`: itemised by `itemizer` and shaped through `cache`, not
-    /// broken yet. O(n + s) for n characters and s spans, plus
-    /// [`breaking::flags`], [`Itemizer::items`], and the shaping of the
-    /// items ([`ShapeCache::shape`]).
+    /// when `None`, whose lines are `line_height` pixels high where that is
+    /// set: itemised by `itemizer` and shaped through `cache`, not broken yet.
+    /// O(n + s) for n characters and s spans, plus [`breaking::flags`],
+    /// [`Itemizer::items`], and the shaping of the items
+    /// ([`ShapeCache::shape`]).
     pub fn new<'a>(
         cache: &mut ShapeCache,
         text: &'a str,
         spans: Vec<Span>,
         base: Option<u8>,
+        line_height: Option<f32>,
         itemizer: &mut Itemizer<'a>,
     ) -> Paragraph {
         let bidi = bidi::Paragraph::new(text, base);
@@ -119,18 +145,29 @@ impl Paragraph {
             spaced,
         };
         let mut metrics = |item: &Item| itemizer.metrics(item, &source.spans[item.span].styled);
-        let baselines =
-            dominant(&items).map_or_else(Baselines::default, |item| metrics(item).baselines);
+        let dominant = dominant(&items);
+        let mut frame = Frame {
+            baselines: dominant.map_or_else(Baselines::default, |item| metrics(item).baselines),
+            strut: None,
+        };
+        // Of the style alone, not of the face that a fallback chose, so that
+        // paragraphs of one style have their lines alike in every script.
+        frame.strut = line_height.map(|height| {
+            let text = dominant.map_or_else(ScriptMetrics::default, |item| {
+                ScriptMetrics::first(&source.spans[item.span].styled)
+            });
+            about(text.on(&frame).metrics, height)
+        });
         let flags = source.flags.iter();
         let graphemes = flags.filter(|&&flag| flag & GRAPHEME != 0).count();
         let mut shapes = Shapes::with_capacity(graphemes - 1);
         for mut item in items {
-            item.setting = metrics(&item).on(&baselines);
+            item.setting = metrics(&item).on(&frame);
             if let Some(held) = source.inline_box(&item) {
                 // The line gap, half above the line's ascent and half below its
                 // descent, belongs to the text: a box reaches into it.
                 let [ascent, descent, line_gap] = &mut item.setting.metrics;
-                let (raise, half) = (baselines.alphabetic(), *line_gap / 2.0);
+                let (raise, half) = (frame.baselines.alphabetic(), *line_gap / 2.0);
                 *ascent = ascent.max(held.ascent + raise - half);
                 *descent = descent.max(held.descent - raise - half);
             }
@@ -141,7 +178,7 @@ impl Paragraph {
             reach: Reach::new(&shapes, &source.flags),
             source,
             shapes,
-            baselines,
+            frame,
             cut: Shapes::with_capacity(0),
             rows: Vec::new(),
             segments: Vec::new(),
@@ -181,7 +218,7 @@ impl Paragraph {
             let (next, mut broken) = breaker.line(first, &mut pieces);
             truncated = rows.len() + 1 == limit && broken.range.end < len + after;
             if truncated {
-                broken = breaker.truncate(first, &self.baselines, len + after, &mut pieces);
+                broken = breaker.truncate(first, &self.frame, len + after, &mut pieces);
             }
             let context = line::Context {
                 paragraph: self,
@@ -200,6 +237,8 @@ impl Paragraph {
             let starts = last.is_none_or(|c| props::get(c).bidi_class == BidiClass::B);
             let indent = if starts { measure.indent } else { 0.0 };
             let metrics = self.after().metrics;
+            let height = measure.line_height;
+            let metrics = height.map_or(metrics, |height| about(metrics, height));
             rows.push(Row::empty((len, segments.len()), metrics, top, indent));
         }
         (self.cut, self.segments, self.rows) = (cut, segments, rows);
@@ -210,8 +249,8 @@ impl Paragraph {
     /// which has no items, in Common script. O(as for [`ScriptMetrics::new`]).
     pub fn after(&self) -> ScriptMetrics {
         let last = self.source.spans.last();
-        last.map_or_else(ScriptMetrics::default, |Span { styled, .. }| {
-            ScriptMetrics::new(styled.faces.first.as_ref(), Script::Common, &styled.style)
+        last.map_or_else(ScriptMetrics::default, |last| {
+            ScriptMetrics::first(&last.styled)
         })
     }
 

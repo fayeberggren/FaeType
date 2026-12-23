@@ -113,6 +113,7 @@ fn limited(
             max_width: chars * ADVANCE,
             max_lines,
             align,
+            line_height: None,
             indent: 0.0,
         },
     )
@@ -667,7 +668,7 @@ fn faceless(text: &str) -> Paragraph {
         styled: Styled::new(&style(&[], MONO), None),
     }];
     let (cache, itemizer) = (&mut ShapeCache::new(), &mut Itemizer::default());
-    Paragraph::new(cache, text, spans, Some(0), itemizer)
+    Paragraph::new(cache, text, spans, Some(0), None, itemizer)
 }
 
 /// Pushes to `shapes` an item of `text` at `level` without a face, of the
@@ -713,7 +714,7 @@ fn broken_by(text: &str, width: f32, advance: impl Fn(&str) -> f32) -> (Vec<&str
     push_faceless(&mut paragraph.shapes, (text, 0), &ranges, advance);
     paragraph.reach = Reach::new(&paragraph.shapes, &breaking::flags(text, false));
     let (cache, cut) = (&mut ShapeCache::new(), &mut Shapes::with_capacity(0));
-    let measure = Measure::new(width, Align::Start, TabStops::default(), 0.0);
+    let measure = Measure::new(&wide(width));
     let mut breaker = Breaker::new(cache, &paragraph, cut, &measure);
     let work = breaker.work;
     let (mut lines, mut first) = (Vec::new(), 0);
@@ -1795,6 +1796,7 @@ fn tabs_advance_to_the_next_stop() {
                 max_width: width,
                 max_lines,
                 align,
+                line_height: None,
                 indent: 0.0,
             },
         )
@@ -2047,6 +2049,7 @@ fn edits_give_the_layout_of_the_text_they_leave() {
     for _ in 0..60 {
         let direction = random.of(&directions);
         let indent = random.of(&[0.0, 0.0, 33.3, -20.0]);
+        let line_height = random.of(&[None, None, Some(50.5)]);
         let (mut width, mut limit, mut align) = (random.of(&widths), None, Align::Start);
         // Characters of every style, or of the Japanese one alone.
         let written = random.of(&[&[0, 1, 2, 3, 4][..], &[0, 1, 5, 6, 7, 8], &[3]]);
@@ -2061,6 +2064,7 @@ fn edits_give_the_layout_of_the_text_they_leave() {
                 max_width: width,
                 max_lines: limit,
                 align,
+                line_height,
                 indent,
             },
         );
@@ -2140,6 +2144,7 @@ fn edits_give_the_layout_of_the_text_they_leave() {
                     max_width: width,
                     max_lines: limit,
                     align,
+                    line_height,
                     indent,
                 },
             );
@@ -2337,7 +2342,8 @@ fn hits_and_carets_are_those_a_walk_over_the_line_finds() {
             styled: styled.clone(),
         }];
         let cache = &mut ShapeCache::new();
-        let mut paragraph = Paragraph::new(cache, text, spans, None, &mut Itemizer::default());
+        let mut paragraph =
+            Paragraph::new(cache, text, spans, None, None, &mut Itemizer::default());
         let mut shapes = Shapes::with_capacity(0);
         for item in &paragraph.shapes.items {
             let (first, mut spaces) = (shapes.count(), Vec::new());
@@ -2542,6 +2548,7 @@ fn spaced_letters_lie_like_wider_ones() {
                 max_width: width,
                 max_lines: limit,
                 align,
+                line_height: None,
                 indent: 0.0,
             };
             ParagraphLayout::new(cache, &text, &spans, &flow)
@@ -2850,7 +2857,7 @@ fn a_box_needs_no_face_and_no_shaping() {
     };
     let spans = vec![span(2, &styles[0]), span(5, &styles[1])];
     let (cache, itemizer) = (&mut ShapeCache::new(), &mut Itemizer::default());
-    let paragraph = Paragraph::new(cache, text, spans, None, itemizer);
+    let paragraph = Paragraph::new(cache, text, spans, None, None, itemizer);
     assert_eq!(paragraph.shapes.advance(0..3), f64::from(2.0 * ADVANCE));
     // A box before a text in its own style decides no baselines.
     let [mono, _, neue, _] = faces();
@@ -2858,7 +2865,7 @@ fn a_box_needs_no_face_and_no_shaping() {
     before.inline_box = Some(low(2.0));
     let spans = vec![span(3, &before), span(4, &style(&[&mono], MONO))];
     let itemizer = &mut Itemizer::default();
-    let paragraph = Paragraph::new(cache, "\u{fffc}x", spans, None, itemizer);
+    let paragraph = Paragraph::new(cache, "\u{fffc}x", spans, None, None, itemizer);
     let dominant = super::shaped::dominant(&paragraph.shapes.items);
     assert_eq!(dominant.expect("an item").face.as_ref(), Some(&mono));
 }
@@ -2901,6 +2908,160 @@ fn every_box_and_indent_give_finite_positions() {
             }
         }
     }
+}
+
+/// `text` in `faces` over spans of the lengths and sizes that `parts` gives, in
+/// lines `line_height` high.
+fn leaded(
+    text: &str,
+    faces: &[&FaceInstance],
+    parts: &[(usize, f32)],
+    line_height: Option<f32>,
+    max_width: f32,
+) -> ParagraphLayout {
+    let mut at = 0;
+    let spans: Vec<StyleSpan> = parts
+        .iter()
+        .map(|&(len, size)| {
+            let range = at..at + len;
+            at = range.end;
+            let style = style(faces, size);
+            StyleSpan { range, style }
+        })
+        .collect();
+    let flow = ParagraphStyle {
+        line_height,
+        ..wide(max_width)
+    };
+    ParagraphLayout::new(&mut ShapeCache::new(), text, &spans, &flow)
+}
+
+/// The ascent and descent of Comic Mono at 1 px.
+const ASCENT: f32 = 1630.0 / 2048.0;
+const DESCENT: f32 = 650.0 / 2048.0;
+
+#[test]
+fn a_line_height_lies_about_the_text() {
+    let [mono, ..] = faces();
+    // Comic Mono at 64 px reaches 50,9375 px up and 20,3125 px down, 71,25 px.
+    let ascent = 64.0 * ASCENT;
+    let text = "ab cd\n";
+    for (height, above) in [
+        (80.0, ascent + 4.375),
+        (71.25, ascent),
+        (64.0, ascent - 3.625),
+        (0.0, ascent - 35.625),
+    ] {
+        let layout = leaded(text, &[&mono], &[(6, 64.0)], Some(height), 100.0);
+        // Two lines, and the empty one after them.
+        assert_eq!(texts(&layout, text), ["ab ", "cd\n", ""]);
+        for (n, line) in layout.lines().enumerate() {
+            assert_eq!((line.top, line.height()), (n as f32 * height, height));
+            assert_eq!(line.baseline, line.top + above);
+            assert_eq!((line.ascent, line.descent), (above, height - above));
+            assert_eq!(line.line_gap, 0.0);
+        }
+        assert_eq!(layout.height(), 3.0 * height);
+        // A caret is as high as its line.
+        let affinity = Affinity::Downstream;
+        let caret = layout.caret(Cursor {
+            offset: 1,
+            affinity,
+        });
+        assert_eq!((caret.primary.top, caret.primary.height), (0.0, height));
+        // Breaking it again keeps the height.
+        let mut again = layout.clone();
+        again.rebreak(&mut ShapeCache::new(), 1e4, None, Align::Start);
+        assert_eq!(again.height(), 2.0 * height);
+    }
+}
+
+#[test]
+fn lines_of_a_set_height_lie_alike_whatever_they_mix() {
+    let [mono, _, neue, _] = faces();
+    // The first text is 20 px high. Comic Neue draws the "é".
+    let text = "ab 1. caf\u{e9} de fg hi jk";
+    let parts = [(3, 20.0), (9, 9.0), (3, 48.0), (3, 12.0), (5, 20.0)];
+    let faces = [&mono, &neue];
+    let above = 20.0 * ASCENT + (30.0 - 20.0 * (ASCENT + DESCENT)) / 2.0;
+    for width in [30.0, 60.0, 90.0, 1e4] {
+        let own = leaded(text, &faces, &parts, None, width);
+        let set = leaded(text, &faces, &parts, Some(30.0), width);
+        assert_eq!(set.height(), 30.0 * set.line_count() as f32);
+        for (line, own) in set.lines().zip(own.lines()) {
+            assert_eq!(line.height(), 30.0);
+            assert!((line.baseline - line.top - above).abs() < 1e-3);
+            // Only heights differ.
+            assert_eq!(line.range, own.range);
+            assert!(line.clusters().eq(own.clusters()));
+        }
+        assert_eq!(set.line_count(), own.line_count());
+    }
+}
+
+#[test]
+fn a_box_raises_its_line_above_a_set_height() {
+    let flow = ParagraphStyle {
+        line_height: Some(150.0),
+        ..ParagraphStyle::default()
+    };
+    let line = |size: InlineBox| {
+        let layout = boxed("a\u{fffc}", size, &flow);
+        let line = first(&layout);
+        (line.baseline, line.height())
+    };
+    let (above, height) = line(low(1.0));
+    assert_eq!(height, 150.0);
+    let high = |ascent, descent| InlineBox {
+        width: ADVANCE,
+        ascent,
+        descent,
+    };
+    // It fits in the room that the height leaves above and below the text.
+    assert_eq!(line(high(above, 150.0 - above)), (above, 150.0));
+    assert_eq!(line(high(300.0, 0.0)), (300.0, 450.0 - above));
+    assert_eq!(line(high(0.0, 300.0)), (above, above + 300.0));
+    // The height lies about the first text, not about a box before it.
+    let [mono, ..] = faces();
+    let mut small = style(&[&mono], 5.0);
+    small.inline_box = Some(low(1.0));
+    let spans = [(0..3, small), (3..4, style(&[&mono], MONO))];
+    let spans = spans.map(|(range, style)| StyleSpan { range, style });
+    let layout = ParagraphLayout::new(&mut ShapeCache::new(), "\u{fffc}a", &spans, &flow);
+    assert_eq!(first(&layout).baseline, above);
+    // An ellipsis that hides a box leaves the line as high as is set.
+    let flow = ParagraphStyle {
+        max_lines: NonZeroUsize::new(1),
+        max_width: 2.5 * ADVANCE,
+        ..flow
+    };
+    let layout = boxed("a\u{fffc} bcd", high(300.0, 0.0), &flow);
+    assert!(layout.truncated());
+    assert_eq!((boxes(&layout), layout.height()), (vec![vec![]], 150.0));
+}
+
+#[test]
+fn every_line_height_gives_finite_positions() {
+    let [mono, ..] = faces();
+    let height = |set: f32, size: f32| {
+        let layout = leaded("ab\ncd", &[&mono], &[(5, size)], Some(set), f32::INFINITY);
+        let line = layout.lines().last().expect("a line");
+        assert!(line.baseline.is_finite() && line.line_gap.is_finite());
+        // The last line is found below them all.
+        assert!(layout.hit_test(0.0, f32::MAX).offset >= 3);
+        layout.height()
+    };
+    for size in [0.0, 16.0, 1e9] {
+        for set in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -5.0, 0.0] {
+            assert_eq!(height(set, size), 0.0);
+        }
+        assert_eq!(height(1e30, size), 2.0 * 65_535.0);
+        assert_eq!(height(f32::MIN_POSITIVE, size), 0.0);
+        assert_eq!(height(20.5, size), 41.0);
+    }
+    // The line of an empty text without a style is as high as is set.
+    let layout = leaded("", &[&mono], &[], Some(20.0), 1e4);
+    assert_eq!((layout.height(), first(&layout).baseline), (20.0, 10.0));
 }
 
 /// [`mono`] by `flow`, its first lines `indent` advances in.

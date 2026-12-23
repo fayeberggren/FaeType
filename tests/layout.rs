@@ -269,6 +269,7 @@ fn rebreaks(
                 max_width: width,
                 max_lines,
                 align,
+                line_height: None,
                 indent: 0.0,
             },
         );

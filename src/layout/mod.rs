@@ -39,7 +39,7 @@ pub use itemize::Presentation;
 use line::Row;
 pub use line::{Glyph, GlyphRun, Line, PlacedBox};
 use paragraph::{Measure, Paragraph};
-use shaped::{length, pixels};
+use shaped::pixels;
 use tabs::TabStops;
 use tree::{Extent, Tree};
 
@@ -156,6 +156,19 @@ pub struct ParagraphStyle {
     pub max_width: f32,
     pub max_lines: Option<NonZeroUsize>,
     pub align: Align,
+    /// The height of every line in pixels, as CSS `line-height`, or by `None`
+    /// what its text needs. What it leaves beside the ascent and descent of the
+    /// text goes half above and half below. The text is the first of its
+    /// paragraph, in the first face of its style, so the baselines stay equally
+    /// far apart whichever sizes and faces the lines mix. Only a box
+    /// ([`InlineBox`]) that does not fit raises its line. Carets are as high as
+    /// their lines.
+    ///
+    /// Under a height smaller than the text, lines overlap, and the text reaches
+    /// past the heights that [`ParagraphLayout::edit`] and
+    /// [`ParagraphLayout::lines_from`] go by. A height over 65.535 lays out as
+    /// 65.535, and a negative or non-finite one as 0.
+    pub line_height: Option<f32>,
     /// How far in pixels the first line of each bidi paragraph starts from the
     /// start edge, as CSS `text-indent`: from the left, or the right in a
     /// paragraph that runs right to left. A negative one starts it outside the
@@ -178,6 +191,7 @@ impl Default for ParagraphStyle {
             max_width: f32::INFINITY,
             max_lines: None,
             align: Align::Start,
+            line_height: None,
             indent: 0.0,
         }
     }
@@ -269,10 +283,16 @@ impl Draft {
         }
     }
 
-    /// Its paragraphs at level `base`, or each at its own, shaped through
-    /// `cache`, not broken: one that is empty where the text is. O(n + s) for
-    /// n characters and s spans, plus [`Paragraph::new`] for each.
-    fn paragraphs(&self, cache: &mut ShapeCache, base: Option<u8>) -> Vec<Paragraph> {
+    /// Its paragraphs at level `base`, or each at its own, with lines
+    /// `line_height` high where that is set, shaped through `cache`, not
+    /// broken: one that is empty where the text is. O(n + s) for n characters
+    /// and s spans, plus [`Paragraph::new`] for each.
+    fn paragraphs(
+        &self,
+        cache: &mut ShapeCache,
+        base: Option<u8>,
+        line_height: Option<f32>,
+    ) -> Vec<Paragraph> {
         let mut itemizer = Itemizer::default();
         let mut spans = self.spans.iter().peekable();
         let empty = self.text.is_empty().then_some(0..0);
@@ -295,7 +315,14 @@ impl Draft {
                         break;
                     }
                 }
-                Paragraph::new(cache, &self.text[range], own, base, &mut itemizer)
+                Paragraph::new(
+                    cache,
+                    &self.text[range],
+                    own,
+                    base,
+                    line_height,
+                    &mut itemizer,
+                )
             })
             .collect()
     }
@@ -331,12 +358,7 @@ impl ParagraphLayout {
         let mut layout = ParagraphLayout {
             paragraphs: Tree::default(),
             base: style.direction.map(base),
-            measure: Measure::new(
-                style.max_width,
-                style.align,
-                TabStops::default(),
-                length(style.indent),
-            ),
+            measure: Measure::new(style),
             max_lines: style.max_lines,
             align: style.align,
             truncated: false,
@@ -421,7 +443,7 @@ impl ParagraphLayout {
             _ if end == bytes => Tree::default(),
             _ => rest.split(end - start).1,
         };
-        let mut paragraphs = draft.paragraphs(cache, self.base);
+        let mut paragraphs = draft.paragraphs(cache, self.base, self.measure.line_height);
         // The first character's style stands for the text's.
         let mut tabs = TabStops::default();
         let holds_tab = |paragraph: &Paragraph| paragraph.reach.has_tabs();
@@ -478,8 +500,7 @@ impl ParagraphLayout {
         max_lines: Option<NonZeroUsize>,
         align: Align,
     ) {
-        let Measure { tabs, indent, .. } = self.measure;
-        self.measure = Measure::new(max_width, align, tabs, indent);
+        self.measure = self.measure.within(max_width, align);
         (self.max_lines, self.align) = (max_lines, align);
         self.break_all(cache);
     }

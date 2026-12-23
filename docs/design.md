@@ -1144,6 +1144,28 @@ line records the table (`Line::baselines`). This takes O(items) per paragraph,
 plus one `FaceInstance::baselines` for each style, script, and face that an edit
 lays out.
 
+**Line height.** A line is as high as its ascent, descent, and line gap, with half
+the gap above and half below. `ParagraphStyle::line_height` sets another height, in
+pixels, by the half-leading of CSS Inline 3 (5.3): what the height leaves beside
+the ascent and descent of the text goes half above and half below. A height
+smaller than the text leaves less than nothing, so lines overlap, and the text
+reaches past the heights that hit tests and edits go by.
+
+- The text is that of one style, the dominant run's, in the style's first face.
+  Every line of a paragraph is then as high as is set, and its baseline as far
+  below its top, whichever sizes, scripts, and fallback faces it mixes. So a
+  label needs no more than its size and its line height, and a paragraph with
+  code or a formula in it keeps its rhythm.
+- This is CSS with the height on the block and a `line-height` of 0 on the spans
+  in it. In CSS a span inherits the block's height and lays it about its own
+  text, so a span of another size or face makes its line higher than the set
+  height.
+- A box that reaches farther above or below the baseline than the line raises it
+  on that side alone. One that the ellipsis hides does not.
+- An empty last line lies about the text of its own style.
+- `Line::ascent` and `descent` are then how far the line reaches above and below
+  its baseline, and its line gap is 0. So a caret is as high as its line.
+
 **Cost.** A line holds a range of its paragraph's segments, each a range of a
 shaping placed by its left edge. The position of a cluster or glyph is worked
 out when read, from the shaping's sums of advances and the opportunities before
@@ -3165,7 +3187,7 @@ dictionaries.
 | `FaceInstance::base(size)`, `baselines(script, size)` | The [`BASE`](#base-baselines) view. A script's baselines for horizontal text, and the one it aligns by |
 | `Style`, `StyleSpan` | A span's faces, size, features, [letter spacing](#step-2-shape), language, colour, decoration (underline, overline, line-through), and the [inline box](#step-2-shape) that U+FFFC stands for in it. The faces are `Faces::Chain`, a fallback chain of face instances, or `Faces::Families`, a collection's family list with a weight, width, slope, and variations |
 | `shape(instance, run, features) -> ShapedRun` | [Shaping](#shaping) a run: glyph IDs, advances and offsets in font units, clusters as byte offsets from the run's start, and where a line can break. `ShapeCache::shape` is the cached form |
-| `ParagraphLayout::new(cache, text, spans, style)` | A text of one or more paragraphs laid out through your `ShapeCache` (below), by a `ParagraphStyle`: its direction, the width and number of its lines, their alignment, and the [indent](#step-3-break-lines) of the first |
+| `ParagraphLayout::new(cache, text, spans, style)` | A text of one or more paragraphs laid out through your `ShapeCache` (below), by a `ParagraphStyle`: its direction, the width and number of its lines, their alignment and [height](#step-4-reorder-and-align), and the [indent](#step-3-break-lines) of the first |
 | `GlyphCache` | The [atlas](#atlas) (below) |
 | `RasterBatch`, `CpuRasterizer` | The segments and jobs for the GPU executor. The CPU executor, which draws a batch's job (`job`) or straight from lines (`fill`) |
 | `strips::Tiling` | A path's [sparse strips](#sparse-strips) and spans (`build`), and `draw`, which draws them into a caller's R8 buffer on the CPU |
@@ -3511,6 +3533,7 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   - boxes between letters: their breaks, order, places, and the height of their
     lines;
   - indents of random texts, which must lie as they do after a box of that width;
+  - line heights, larger and smaller than the text, over mixed sizes and faces;
   - fallback across mixed scripts;
   - Latin, Han, and Devanagari runs that share a line by their baselines, in
     fonts with and without `BASE`, at one size and two;
