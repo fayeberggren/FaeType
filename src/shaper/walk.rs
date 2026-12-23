@@ -127,6 +127,7 @@ fn pass(job: &mut Job, number: u16) {
             place = go_on(job, &open, place, false);
         }
     }
+    job.row.forget_passed();
 }
 
 /// Tries the entry at work, which has the lookup `open`, at `place` if it may

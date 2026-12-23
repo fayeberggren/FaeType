@@ -4,9 +4,10 @@
 use std::ops::RangeInclusive;
 
 use super::around::{Around, Met, Name};
+use super::passed::Sought;
 use super::row::Row;
 use super::work::Work;
-use super::{Form, Job, Place, Saw, Seen, View};
+use super::{Form, Job, Place, Saw, View};
 use crate::tables::layout::class;
 use crate::tables::{from, slice, word};
 
@@ -36,6 +37,15 @@ impl<'a> By<'a> {
             By::Glyph => &[],
             By::Class(classes) => classes,
             By::Coverage(subtable) => table(subtable, number),
+        }
+    }
+
+    /// What a search for `number` looks for.
+    fn sought(self, number: u16) -> Sought {
+        match self {
+            By::Glyph => Sought::Glyph(number),
+            By::Class(classes) => Sought::Class(classes.as_ptr().addr(), number),
+            By::Coverage(_) => Sought::Covered(self.table(number).as_ptr().addr()),
         }
     }
 }
@@ -371,6 +381,7 @@ impl<'a> Rules<'a> {
     ) -> Option<Place> {
         let by = self.by[side as usize];
         let (row, work, view) = (around.row, around.work, around.views[side as usize]);
+        let behind = side != Side::Backtrack;
         let mut place = from;
         // Whether a number has passed over a glyph that others take, so that all
         // behind it search.
@@ -392,27 +403,8 @@ impl<'a> Rules<'a> {
             if !strays {
                 return None;
             }
-            let found = loop {
-                let seen = match side {
-                    Side::Backtrack => row.before(place, view),
-                    _ => row.next(place, view),
-                };
-                let Seen::At {
-                    place: at,
-                    may_pass,
-                    on,
-                } = seen
-                else {
-                    break None;
-                };
-                place = at;
-                if on && Name::new(row[at].glyph).fits(by, number, work) {
-                    break Some(at);
-                }
-                if !may_pass {
-                    break None;
-                }
-            };
+            let fits = |glyph| Name::new(glyph).fits(by, number, work);
+            let found = row.asked_for(place, view, behind, by.sought(number), fits);
             place = found.filter(|&place| take(place))?;
         }
         Some(place)

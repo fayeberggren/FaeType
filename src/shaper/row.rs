@@ -6,12 +6,14 @@
 //! script. Every function but [`Row::arrange`] and [`Row::reverse`] keeps that
 //! order. A record doesn't always know its cluster: ask [`Row::cluster`].
 
+use std::cell::RefCell;
 use std::mem::take;
 use std::ops::{Index, Range};
 
+use super::passed::{Kind, Passed, SHORT, Slot, Sought};
 use super::work::Work;
 use super::{Home, Place, Record, Saw, Seen, UNKNOWN, View, hidden, history};
-use crate::tables::layout::{Gdef, glyph_class};
+use crate::tables::layout::{Gdef, coverage, flag, glyph_class};
 
 /// The mark of a glyph that has to be asked for. Until then every entry may act
 /// on it.
@@ -35,16 +37,22 @@ pub(super) struct Row<'a> {
     stretch: Range<Place>,
     /// How many ligatures have a number.
     ligatures: u16,
-    /// Marks and hidden characters that a mark last stepped over on the way to
-    /// its seat, under a view with this `pass`.
-    stepped: Range<Place>,
-    pass: u8,
+    /// An edit cuts out what it touches ([`Row::touch`]).
+    passed: RefCell<Passed>,
     flagged: Flagged,
     sunk: Sunk,
     /// Gives a replaced glyph its classes (G4).
     gdef: Gdef<'a>,
     /// Each edit is charged.
     work: &'a Work,
+}
+
+/// Whether a search under `view` passes over the glyph, or steps over it as one
+/// of the bits `skipped`.
+#[inline(always)]
+fn is_passed(record: &Record, view: &View, skipped: u8) -> bool {
+    // Most lookups have no flags, and then nothing is passed over.
+    view.flags != 0 && view.passes(record) || skipped & record.hidden != 0
 }
 
 /// The range flagged last.
@@ -84,8 +92,7 @@ impl<'a> Row<'a> {
             room: 0,
             stretch: 0..0,
             ligatures: 0,
-            stepped: 0..0,
-            pass: 0,
+            passed: RefCell::default(),
             flagged: Flagged::NONE,
             sunk: Sunk::default(),
             gdef,
@@ -136,7 +143,7 @@ impl<'a> Row<'a> {
     /// all glyphs of the stretch are to be asked. O(1), or O(glyphs) then.
     pub fn stand_for(&mut self, word: usize) {
         if self.word != Some(word) {
-            self.ask_again(self.stretch());
+            self.touch(self.stretch());
             self.word = Some(word);
         }
         self.changed = false;
@@ -159,69 +166,195 @@ impl<'a> Row<'a> {
         self.marks[self.at(place)]
     }
 
-    /// Has the glyphs of `places` and the one before them asked again: what may
-    /// act on a glyph depends on the next one too. O(places).
-    fn ask_again(&mut self, places: Range<Place>) {
-        for place in places.start.saturating_sub(1)..places.end {
-            let at = self.at(place);
-            self.marks[at] = ASK;
-        }
-        self.changed = true;
-    }
-
     /// The first glyph behind `from` that the flags don't pass over, if it lies
-    /// in the same syllable where the view asks for that (S7). O(passed over), as
-    /// all of these, and charged.
-    #[inline]
+    /// in the same syllable where the view asks for that (S7). As all of these it
+    /// costs what [`Row::first_but`] does.
+    #[inline(always)]
     pub fn next(&self, from: Place, view: &View) -> Seen {
-        self.first_seen(from, view, from + 1..self.stretch.end, false)
+        self.first_seen(from, view, true, Sought::Any)
     }
 
     /// The first one before `from`, as [`Row::next`].
-    #[inline]
+    #[inline(always)]
     pub fn before(&self, from: Place, view: &View) -> Seen {
-        self.first_seen(from, view, (self.stretch.start..from).rev(), false)
+        self.first_seen(from, view, false, Sought::Any)
     }
 
     /// As [`Row::next`], but also past those that may be stepped over, as nothing
     /// particular is asked for (S5).
+    #[inline(always)]
     pub fn nearest_behind(&self, from: Place, view: &View) -> Seen {
-        self.first_seen(from, view, from + 1..self.stretch.end, true)
+        self.first_seen(from, view, true, Sought::Shown)
     }
 
     /// The nearest one before `from`, as [`Row::nearest_behind`].
+    #[inline(always)]
     pub fn nearest_before(&self, from: Place, view: &View) -> Seen {
-        self.first_seen(from, view, (self.stretch.start..from).rev(), true)
+        self.first_seen(from, view, false, Sought::Shown)
     }
 
-    /// The first of `places`, those on one side of `from`, that isn't passed
-    /// over, nor `skipped` as one that may be stepped over.
     #[inline(always)]
-    fn first_seen(
+    fn first_seen(&self, from: Place, view: &View, behind: bool, sought: Sought) -> Seen {
+        let skipped = match sought {
+            Sought::Any => 0,
+            _ => view.pass,
+        };
+        let inside = self.inside(from, view);
+        self.work.pass(1);
+        let mut first = self.beside(from, behind);
+        // Mostly it's the first one.
+        if let Some(last) = first.filter(|&place| is_passed(&self[place], view, skipped))
+            && inside(last)
+        {
+            first = self.first_behind(from, last, view, behind, sought, skipped);
+        }
+        first
+            .filter(|&place| inside(place))
+            .map_or(Seen::End, |place| Seen::At {
+                place,
+                may_pass: view.may_pass(&self[place]),
+                on: view.is_on(&self[place]),
+            })
+    }
+
+    /// Goes on with [`Row::first_seen`], which has passed over all as far as `last`.
+    #[inline(never)]
+    fn first_behind(
+        &self,
+        from: Place,
+        last: Place,
+        view: &View,
+        behind: bool,
+        sought: Sought,
+        skipped: u8,
+    ) -> Option<Place> {
+        let inside = self.inside(from, view);
+        self.first_but(from, last, behind, view, sought, |place| {
+            inside(place) && is_passed(&self[place], view, skipped)
+        })
+    }
+
+    /// The next glyph `behind` `from`, or else before it, that the flags don't
+    /// pass over, if it `fits` what a rule asks for, or else the first that does
+    /// behind such as may be stepped over (S4, S5).
+    #[inline(always)]
+    pub fn asked_for(
         &self,
         from: Place,
         view: &View,
-        places: impl Iterator<Item = Place>,
-        skipped: bool,
-    ) -> Seen {
-        for place in places {
+        behind: bool,
+        sought: Sought,
+        fits: impl Fn(u16) -> bool,
+    ) -> Option<Place> {
+        let inside = self.inside(from, view);
+        let mut found = false;
+        let first = self.first_but(from, from, behind, view, sought, |place| {
             let record = &self[place];
-            if view.inside && record.syllable != self[from].syllable {
-                break;
-            }
+            inside(place)
+                && (is_passed(record, view, 0) || {
+                    found = view.is_on(record) && fits(record.glyph);
+                    !found && view.may_pass(record)
+                })
+        });
+        first.filter(|_| found)
+    }
+
+    /// Whether a place is in the syllable of `from`, if the view asks for that.
+    #[inline(always)]
+    fn inside(&self, from: Place, view: &View) -> impl Fn(Place) -> bool {
+        let syllable = view.inside.then(|| self[from].syllable);
+        move |place| syllable.is_none_or(|syllable| self[place].syllable == syllable)
+    }
+
+    /// The first glyph `behind` `from`, or else before it, that doesn't `pass`,
+    /// if the stretch has one. The search has passed over all as far as `last`.
+    /// What passes has to follow from the glyph, the one before it, `view` and
+    /// `sought`. Each look is charged. Searches of one kind look at each glyph
+    /// once until an edit touches it, but for [`SHORT`] ones each:
+    /// O(SHORT + log rows) then.
+    #[inline(always)]
+    fn first_but(
+        &self,
+        from: Place,
+        mut last: Place,
+        behind: bool,
+        view: &View,
+        sought: Sought,
+        mut passes: impl FnMut(Place) -> bool,
+    ) -> Option<Place> {
+        for _ in 0..SHORT {
+            let place = self.beside(last, behind)?;
             self.work.pass(1);
-            // Most lookups have no flags, and then nothing is passed over.
-            let passed = view.flags != 0 && view.passes(record);
-            let may_pass = view.may_pass(record);
-            if !passed && !(skipped && may_pass) {
-                return Seen::At {
-                    place,
-                    may_pass,
-                    on: view.is_on(record),
-                };
+            if !passes(place) {
+                return Some(place);
             }
+            last = place;
         }
-        Seen::End
+        self.first_far(from, last, behind, Kind::of(view, sought), &mut passes)
+    }
+
+    /// Goes on with a search from `from` that has passed over all as far as
+    /// `last`, as [`Row::first_but`].
+    #[inline(never)]
+    fn first_far(
+        &self,
+        from: Place,
+        mut last: Place,
+        behind: bool,
+        kind: Kind,
+        passes: &mut dyn FnMut(Place) -> bool,
+    ) -> Option<Place> {
+        self.work.charge(1);
+        let mut passed = self.passed.borrow_mut();
+        let rows = passed.rows(kind);
+        let nearest = |slot| rows.and_then(|rows| rows.nearest(slot, behind));
+        // The row that holds `last`, or the nearest ahead.
+        let mut known = nearest(self.at(last));
+        let end = loop {
+            while let Some(row) = &known {
+                let slot = self.at(last);
+                let ahead = match behind {
+                    true if row.contains(&slot) => {
+                        last = self.glyphs_before(row.end).min(self.stretch.end) - 1;
+                        Some(row.end)
+                    }
+                    false if row.contains(&slot) => {
+                        last = self.glyphs_before(row.start).max(self.stretch.start);
+                        row.start.checked_sub(1)
+                    }
+                    // It had only free slots left.
+                    true if row.end <= slot => Some(slot),
+                    false if slot < row.start => Some(slot),
+                    _ => break,
+                };
+                known = ahead.and_then(nearest);
+            }
+            let Some(next) = self.beside(last, behind) else {
+                break None;
+            };
+            self.work.pass(1);
+            if !passes(next) {
+                break Some(next);
+            }
+            last = next;
+        };
+        let (first, last) = match behind {
+            true => (from + 1, last),
+            false => (last, from - 1),
+        };
+        passed.keep(kind, self.at(first)..self.at(last) + 1, self.len());
+        end
+    }
+
+    /// The place `behind` `place`, or else before it, if the stretch has it.
+    #[inline(always)]
+    fn beside(&self, place: Place, behind: bool) -> Option<Place> {
+        match behind {
+            true => Some(place + 1).filter(|&next| next < self.stretch.end),
+            false => place
+                .checked_sub(1)
+                .filter(|&next| next >= self.stretch.start),
+        }
     }
 
     /// How far a search behind `from` looked that found `seen`.
@@ -238,72 +371,52 @@ impl<'a> Row<'a> {
     }
 
     /// The glyph that a mark is put on by a subtable of type 5, if
-    /// `to_ligature`, or of type 4 (A3 to A5). `covers` tells which bases or
-    /// ligatures the subtable has. A pass costs O(marks and hidden characters),
-    /// and for each mark the later pieces that it goes past.
+    /// `to_ligature`, or of type 4 (A3 to A5). `covered` is the coverage of the
+    /// subtable's bases or ligatures. O(log glyphs covered) for each later piece
+    /// that a search looks at ([`Row::first_but`]).
     pub fn seat(
-        &mut self,
+        &self,
         mark: Place,
         view: &View,
         to_ligature: bool,
-        covers: impl Fn(u16) -> bool,
+        covered: &[u8],
     ) -> Option<Place> {
-        if self.pass != view.pass {
-            (self.pass, self.stepped) = (view.pass, 0..0);
-        }
-        let mut place = self.step_over(mark, view);
-        self.stepped = place..mark;
-        while place > self.stretch.start {
-            place -= 1;
-            self.work.pass(1);
+        let view = View {
+            flags: flag::IGNORE_MARKS,
+            inside: false,
+            ..*view
+        };
+        let sought = Sought::Seat(covered.as_ptr().addr(), to_ligature);
+        let seat = self.first_but(mark, mark, false, &view, sought, |place| {
             let record = &self[place];
-            if !view.is_on(record) {
-                return None;
-            }
-            let later = record.is(history::PIECE) && record.home.letter > 0;
-            let passed = later && (to_ligature || self.follows_its_piece(place));
-            if !passed || covers(record.glyph) {
-                return Some(place);
-            }
-            place = self.step_over(place, view);
-        }
-        None
+            is_passed(record, &view, view.pass)
+                || view.is_on(record) && self.goes_past(place, to_ligature, covered)
+        });
+        seat.filter(|&seat| view.is_on(&self[seat]))
     }
 
-    /// Where the unbroken row of marks and hidden characters before `place`
-    /// begins. O(that row, less what is known).
-    fn step_over(&self, mut place: Place, view: &View) -> Place {
-        loop {
-            if place == self.stepped.end {
-                place = self.stepped.start;
-            }
-            if place <= self.stretch.start {
-                return place;
-            }
-            let record = &self[place - 1];
-            if !record.is_mark() && !view.may_pass(record) {
-                return place;
-            }
-            place -= 1;
-            self.work.pass(1);
-        }
-    }
-
-    /// Whether the later piece at `place` stands directly behind the piece with
-    /// the number before its own, and this one is no mark.
-    fn follows_its_piece(&self, place: Place) -> bool {
-        place > 0 && {
-            let before = &self[place - 1];
-            let number = before.is(history::PIECE).then_some(before.home.letter);
-            !before.is_mark() && number == Some(self[place].home.letter - 1)
-        }
+    /// Whether a mark goes past the glyph at `place`: a later piece that isn't
+    /// `covered` and, unless it goes `to_ligature`, that stands directly behind
+    /// the piece with the number before its own, which is no mark (A3).
+    /// O(log glyphs covered).
+    fn goes_past(&self, place: Place, to_ligature: bool, covered: &[u8]) -> bool {
+        let number = |record: &Record| record.is(history::PIECE).then_some(record.home.letter);
+        let record = &self[place];
+        let Some(before) = number(record).and_then(|number| number.checked_sub(1)) else {
+            return false;
+        };
+        let follows = || {
+            let previous = place.checked_sub(1).map(|place| &self[place]);
+            previous.is_some_and(|record| !record.is_mark() && number(record) == Some(before))
+        };
+        (to_ligature || follows()) && coverage(covered, record.glyph).is_none()
     }
 
     /// Turns the switches `off` off at `place`, and then `on` on.
     pub fn switch(&mut self, place: Place, off: u32, on: u32) {
+        self.touch(place..place + 1);
         let switches = &mut self.record(place).switches;
         *switches = *switches & !off | on;
-        self.ask_again(place..place + 1);
     }
 
     /// Gives the glyph at `place` another kind and rank, for a script.
@@ -320,7 +433,7 @@ impl<'a> Row<'a> {
     /// Makes `places` a syllable of a number and a type, for the cut.
     /// O(places).
     pub fn set_syllable(&mut self, places: Range<Place>, number: u8, syllable_type: u8) {
-        self.ask_again(places.clone());
+        self.touch(places.clone());
         for place in places {
             let record = self.record(place);
             (record.syllable, record.syllable_type) = (number, syllable_type);
@@ -328,6 +441,7 @@ impl<'a> Row<'a> {
     }
 
     pub fn set_home(&mut self, place: Place, home: Home) {
+        self.touch(place..place + 1);
         self.record(place).home = home;
     }
 
@@ -490,7 +604,6 @@ impl<'a> Row<'a> {
     pub fn change(&mut self, place: Place, glyph: u16) {
         // The clusters stay, and so does what was flagged last.
         self.work.charge(1);
-        self.stepped = 0..0;
         self.replace(place, glyph, self[place].class);
     }
 
@@ -504,7 +617,7 @@ impl<'a> Row<'a> {
     /// Marks `places` for leaving once `morx` is done (D3 of `apple.md`).
     /// O(places).
     pub fn mark_deleted(&mut self, places: Range<Place>) {
-        self.ask_again(places.clone());
+        self.touch(places.clone());
         for place in places {
             self.record(place).hidden |= hidden::DELETED;
         }
@@ -632,7 +745,7 @@ impl<'a> Row<'a> {
     /// join what this mixes. O(p log p) for p places.
     pub fn arrange(&mut self, places: Range<Place>) {
         self.edit(places.len());
-        self.ask_again(places.clone());
+        self.touch(places.clone());
         self.slice(places).sort_by_key(|record| record.rank);
     }
 
@@ -649,7 +762,7 @@ impl<'a> Row<'a> {
     /// along, as in [`Row::arrange`]. O(places).
     pub fn slide(&mut self, places: Range<Place>, count: usize) {
         self.edit(places.len());
-        self.ask_again(places.clone());
+        self.touch(places.clone());
         self.slice(places).rotate_left(count);
     }
 
@@ -657,7 +770,7 @@ impl<'a> Row<'a> {
     /// O(places).
     pub fn reverse(&mut self, places: Range<Place>) {
         self.edit(places.len());
-        self.ask_again(places.clone());
+        self.touch(places.clone());
         self.slice(places).reverse();
     }
 
@@ -666,10 +779,39 @@ impl<'a> Row<'a> {
         self.reverse(0..self.len());
     }
 
+    /// Forgets what searches have passed over, once a lookup is done: those of the
+    /// next mostly look for something else, and an edit has to go through all their
+    /// kinds.
+    pub fn forget_passed(&mut self) {
+        let passed = self.passed.get_mut();
+        if !passed.is_empty() {
+            passed.clear();
+        }
+    }
+
+    /// Has the glyphs of `places` asked again: by the marks with the one before
+    /// them, as what may act on a glyph depends on the next one too, and by searches
+    /// with the one behind them, whose neighbour is another now. O(places), and
+    /// O(kinds of search × log rows), charged.
+    fn touch(&mut self, places: Range<Place>) {
+        if !self.passed.get_mut().is_empty() {
+            self.cut(self.at(places.start)..self.at(places.end) + 1);
+        }
+        for place in places.start.saturating_sub(1)..places.end {
+            let at = self.at(place);
+            self.marks[at] = ASK;
+        }
+        self.changed = true;
+    }
+
+    /// Cuts `slots` out of the rows that searches have passed over.
+    fn cut(&mut self, slots: Range<Slot>) {
+        self.work.charge(self.passed.get_mut().cut(slots));
+    }
+
     /// Charges an edit of `records` and forgets what one can change.
     fn edit(&mut self, records: usize) {
         self.work.charge(records);
-        self.stepped = 0..0;
         self.flagged = Flagged::NONE;
     }
 
@@ -684,7 +826,7 @@ impl<'a> Row<'a> {
 
     /// Writes `glyph` at `place`, and all that goes with it. O(log classes).
     fn write(&mut self, place: Place, glyph: u16, class: u8) -> &mut Record {
-        self.ask_again(place..place + 1);
+        self.touch(place..place + 1);
         let at = self.at(place);
         let (gdef, record) = (&self.gdef, &mut self.records[at]);
         record.glyph = glyph;
@@ -715,12 +857,13 @@ impl<'a> Row<'a> {
             self.marks.resize(rest.end + more, ASK);
             self.marks.copy_within(rest.clone(), rest.start + more);
             self.work.charge(rest.len());
+            self.passed.get_mut().clear();
             self.room += more;
         }
         self.gap += count;
         self.room -= count;
         self.stretch.end += count;
-        self.ask_again(place..place + count);
+        self.touch(place..place + count);
         true
     }
 
@@ -729,7 +872,7 @@ impl<'a> Row<'a> {
         self.shift(places.start);
         self.room += places.len();
         self.stretch.end -= places.len();
-        self.ask_again(places.start..places.start);
+        self.touch(places.start..places.start);
     }
 
     /// Moves the gap before the glyph at `place`. O(records between).
@@ -740,6 +883,7 @@ impl<'a> Row<'a> {
                 false => (self.gap + self.room..place + self.room, self.gap),
             };
             self.work.charge(from.len());
+            self.cut(to..to + from.len());
             self.records.copy_within(from.clone(), to);
             self.marks.copy_within(from, to);
         }
@@ -763,8 +907,13 @@ impl<'a> Row<'a> {
         &mut self.records[at]
     }
 
+    /// How many glyphs stand before `slot`.
+    fn glyphs_before(&self, slot: Slot) -> usize {
+        slot.min(self.gap).max(slot.saturating_sub(self.room))
+    }
+
     /// Where in `records` the glyph at `place` stands.
-    fn at(&self, place: Place) -> usize {
+    fn at(&self, place: Place) -> Slot {
         if place < self.gap {
             place
         } else {
@@ -785,7 +934,7 @@ impl Index<Place> for Row<'_> {
 mod tests {
     use super::*;
     use crate::tables::layout::flag;
-    use crate::tables::layout::tests::classes2;
+    use crate::tables::layout::tests::{classes2, coverage1};
     use crate::tables::tests::Bytes;
 
     const BASE: u8 = glyph_class::BASE as u8;
@@ -1010,28 +1159,84 @@ mod tests {
     }
 
     #[test]
-    fn a_search_is_charged_for_each_glyph_that_it_looks_at() {
-        let work = Work::of_run(9);
-        let cost = |search: &mut dyn FnMut()| {
+    fn a_search_looks_once_at_the_glyphs_of_a_long_row() {
+        let work = Work::of_run(99);
+        let looks = |search: &mut dyn FnMut() -> Seen, found: Place| {
             let before = work.left();
-            search();
+            assert_eq!(search(), at(found));
             before - work.left()
         };
-        let some = row("a++mb", &work);
-        let (all, marks) = (view(0, hidden::ZWJ), view(flag::IGNORE_MARKS, hidden::ZWJ));
-        assert_eq!(cost(&mut || _ = some.next(0, &all)), 1);
-        assert_eq!(cost(&mut || _ = some.next(2, &marks)), 2);
-        assert_eq!(cost(&mut || _ = some.nearest_behind(0, &marks)), 4);
-        assert_eq!(cost(&mut || _ = some.nearest_before(4, &marks)), 4);
-        assert_eq!(cost(&mut || _ = some.nearest_behind(4, &marks)), 0);
-        // The mark and the joiner, which the next mark then knows, and all four
-        // pieces.
-        let mut pieces = row("wxyz+mm", &work);
-        number_pieces(&mut pieces, "0123...");
-        for (mark, looks) in [(5, 5), (6, 5)] {
-            let mut seat = || assert_eq!(pieces.seat(mark, &all, true, |_| false), Some(0));
-            assert_eq!(cost(&mut seat), looks, "{mark}");
+        let mut row = row(&format!("a{}bc", "+".repeat(60)), &work);
+        let all = view(0, hidden::ZWJ);
+        // A unit for the rows known, and a look at each glyph and the one found.
+        assert_eq!(looks(&mut || row.nearest_behind(0, &all), 61), 16 + 61);
+        let short = 16 + SHORT as u64 + 2;
+        for from in [0, 1, 40] {
+            assert_eq!(looks(&mut || row.nearest_behind(from, &all), 61), short);
         }
+        assert_eq!(looks(&mut || row.nearest_before(61, &all), 0), short);
+        // Another view passes over other glyphs, and the two may take turns.
+        let marks = view(flag::IGNORE_MARKS, hidden::ZWJ);
+        assert_eq!(looks(&mut || row.nearest_before(61, &marks), 0), 16 + 61);
+        assert_eq!(looks(&mut || row.nearest_behind(0, &all), 61), short);
+        assert_eq!(looks(&mut || row.nearest_behind(0, &marks), 61), short);
+        // An edit leaves the glyphs behind it as they are known, wherever they
+        // move.
+        row.delete(20..21);
+        assert_eq!(looks(&mut || row.nearest_behind(20, &all), 60), short);
+        assert!(row.split(20, [1, 2].into_iter()));
+        assert_eq!(looks(&mut || row.nearest_behind(21, &all), 61), short);
+        // They are glyphs of their own now, and nothing passes over those.
+        assert_eq!(looks(&mut || row.nearest_before(61, &all), 21), short);
+        assert_eq!(looks(&mut || row.nearest_behind(0, &all), 20), short);
+        row.forget_passed();
+        assert_eq!(looks(&mut || row.nearest_behind(21, &all), 61), 16 + 40);
+    }
+
+    #[test]
+    fn a_search_sees_what_an_edit_moves_or_makes_a_seat() {
+        let work = Work::of_run(99);
+        let all = view(0, hidden::ZWJ);
+        // More glyphs than there is room for move all those behind them.
+        let joiners = |count| "+".repeat(count);
+        let mut long = row(&format!("a{}b{}c", joiners(20), joiners(30)), &work);
+        assert_eq!(long.nearest_behind(0, &all), at(21));
+        assert_eq!(long.nearest_behind(21, &all), at(52));
+        assert!(long.split(0, [1; 9].into_iter()));
+        for from in 8..60 {
+            let next = if from < 29 { 29 } else { 60 };
+            assert_eq!(long.nearest_behind(from, &all), at(next), "{from}");
+        }
+        // A mark goes past the second piece of a letter, but not past the first.
+        let mut pieces = row(&format!("wx{}m", joiners(20)), &work);
+        number_pieces(&mut pieces, &format!("01{}", ".".repeat(21)));
+        assert_eq!(pieces.seat(22, &all, false, &[]), Some(0));
+        pieces.set_home(1, Home::default());
+        assert_eq!(pieces.seat(22, &all, false, &[]), Some(1));
+    }
+
+    #[test]
+    fn what_searches_know_is_true_in_every_stretch_and_syllable() {
+        let work = Work::of_run(99);
+        let mut row = row(&format!("a{}b", "+".repeat(40)), &work);
+        let mut all = view(0, hidden::ZWJ);
+        assert_eq!(row.nearest_behind(0, &all), at(41));
+        row.narrow(5..30);
+        assert_eq!(row.nearest_behind(6, &all), Seen::End);
+        assert_eq!(row.nearest_before(29, &all), Seen::End);
+        row.widen();
+        row.set_syllable(0..20, 1, 0);
+        row.set_syllable(20..42, 2, 0);
+        all.inside = true;
+        for _ in 0..2 {
+            assert_eq!(row.nearest_behind(0, &all), Seen::End);
+            assert_eq!(row.nearest_behind(20, &all), at(41));
+            assert_eq!(row.nearest_before(41, &all), Seen::End);
+            assert_eq!(row.nearest_before(19, &all), at(0));
+        }
+        // Not where the syllables are others.
+        row.set_syllable(0..42, 1, 0);
+        assert_eq!(row.nearest_behind(0, &all), at(41));
     }
 
     #[test]
@@ -1112,13 +1317,13 @@ mod tests {
             let work = Work::of_run(9);
             let mut row = row(text, &work);
             number_pieces(&mut row, pieces);
-            let covers = |glyph: u16| covered.bytes().any(|byte| u16::from(byte) == glyph);
+            let covered = coverage1(&covered.bytes().map(u16::from).collect::<Vec<_>>());
             let mark = row.len() - 1;
             // The flags count for nothing (A5).
             for flags in [0, flag::WHOLE_CLASSES] {
                 let view = view(flags, hidden::ZWJ);
-                let seats = [false, true].map(|kind| row.seat(mark, &view, kind, covers));
-                assert_eq!(seats, [base, ligature], "{text} {pieces} {covered}");
+                let seats = [false, true].map(|kind| row.seat(mark, &view, kind, &covered));
+                assert_eq!(seats, [base, ligature], "{text} {pieces} {covered:?}");
             }
         }
     }
@@ -1128,21 +1333,12 @@ mod tests {
         let work = Work::of_run(9);
         let mut row = row("a+nm", &work);
         // S5: under `mark` a ZWJ, but not one that `GDEF` calls a mark.
-        assert_eq!(
-            row.seat(3, &view(0, hidden::OTHER), false, |_| true),
-            Some(1)
-        );
-        assert_eq!(row.seat(3, &view(0, hidden::ZWJ), false, |_| true), Some(0));
-        assert_eq!(
-            row.seat(3, &view(0, hidden::OTHER), false, |_| true),
-            Some(1)
-        );
+        assert_eq!(row.seat(3, &view(0, hidden::OTHER), false, &[]), Some(1));
+        assert_eq!(row.seat(3, &view(0, hidden::ZWJ), false, &[]), Some(0));
+        assert_eq!(row.seat(3, &view(0, hidden::OTHER), false, &[]), Some(1));
         row.edit(0);
         row.record(1).class = MARK;
-        assert_eq!(
-            row.seat(3, &view(0, hidden::OTHER), false, |_| true),
-            Some(0)
-        );
+        assert_eq!(row.seat(3, &view(0, hidden::OTHER), false, &[]), Some(0));
     }
 
     #[test]
@@ -1154,11 +1350,11 @@ mod tests {
         view.switches = 1;
         row.switch(0, 0, 1);
         // A5: the later piece ends it, the hidden glyph and the mark don't.
-        assert_eq!(row.seat(4, &view, true, |_| false), None);
+        assert_eq!(row.seat(4, &view, true, &[]), None);
         row.switch(1, 0, 1);
-        assert_eq!(row.seat(4, &view, true, |_| false), Some(0));
+        assert_eq!(row.seat(4, &view, true, &[]), Some(0));
         row.switch(0, 1, 0);
-        assert_eq!(row.seat(4, &view, true, |_| false), None);
+        assert_eq!(row.seat(4, &view, true, &[]), None);
     }
 
     #[test]
@@ -1643,14 +1839,20 @@ mod tests {
             }
         }
 
-        /// The first glyph of `places` that isn't passed over.
-        fn seen(&self, from: Place, view: &View, places: impl Iterator<Item = Place>) -> Seen {
+        /// The first glyph of `places` that isn't passed over, nor `skipped`.
+        fn seen(
+            &self,
+            from: Place,
+            view: &View,
+            places: impl Iterator<Item = Place>,
+            skipped: bool,
+        ) -> Seen {
             for place in places {
                 let record = &self.0[place];
                 if view.inside && record.syllable != self.0[from].syllable {
                     return Seen::End;
                 }
-                if !view.passes(record) {
+                if !view.passes(record) && !(skipped && view.may_pass(record)) {
                     let (may_pass, on) = (view.may_pass(record), view.is_on(record));
                     return Seen::At {
                         place,
@@ -1660,6 +1862,31 @@ mod tests {
                 }
             }
             Seen::End
+        }
+
+        /// Glyph 3, as [`Row::asked_for`].
+        fn asked_for(
+            &self,
+            from: Place,
+            view: &View,
+            places: impl Iterator<Item = Place>,
+        ) -> Option<Place> {
+            for place in places {
+                let record = &self.0[place];
+                if view.inside && record.syllable != self.0[from].syllable {
+                    return None;
+                }
+                if view.passes(record) {
+                    continue;
+                }
+                if record.glyph == 3 && view.is_on(record) {
+                    return Some(place);
+                }
+                if !view.may_pass(record) {
+                    return None;
+                }
+            }
+            None
         }
 
         fn seat(
@@ -1807,6 +2034,7 @@ mod tests {
 
     #[test]
     fn random_edits_of_long_rows_equal_those_of_a_plain_vector() {
+        let covered = [coverage1(&[3]), coverage1(&[4, 5])];
         for seed in 1..=40 {
             let mut random = Random(0x9E37_79B9_7F4A_7C15 ^ seed);
             let work = Work::of_run(10_000);
@@ -1815,13 +2043,18 @@ mod tests {
             for place in 0..200 {
                 cluster += random.below(3) / 2;
                 let falls = seed % 2 == 0;
-                row.push(random.record(if falls { 200 - cluster } else { cluster }));
+                let mut record = random.record(if falls { 200 - cluster } else { cluster });
+                // Long rows for searches to pass over.
+                if seed % 4 > 0 && random.below(48) > 0 {
+                    record.class = MARK;
+                }
+                row.push(record);
                 assert_eq!(row.len(), place + 1);
             }
             let mut slow = Slow(all(&row));
             // Where each round's edits and marks are, so that they go through
             // the row as a pass does.
-            let mut place = 0;
+            let (mut place, mut views) = (0, [view(0, 0); 3]);
             for _ in 0..600 {
                 place = if place + 1 < row.len() {
                     place + random.below(4)
@@ -1831,7 +2064,7 @@ mod tests {
                 place = place.min(row.len() - 1);
                 let near = place..row.len().min(place + 1 + random.below(6));
                 let glyphs: Vec<u16> = (0..random.below(4) as u16).collect();
-                match random.below(14) {
+                match random.below(20) {
                     0 => {
                         row.one_cluster(near.clone());
                         slow.one_cluster(near);
@@ -1886,24 +2119,88 @@ mod tests {
                         }
                         slow.0[near].rotate_left(count);
                     }
+                    10 => {
+                        row.one_cluster(near.clone());
+                        slow.one_cluster(near.clone());
+                        row.reverse(near.clone());
+                        slow.0[near].reverse();
+                    }
+                    11 => {
+                        let (off, on) = (random.below(4) as u32, random.below(4) as u32);
+                        row.switch(place, off, on);
+                        slow.0[place].switches = slow.0[place].switches & !off | on;
+                    }
+                    12 => {
+                        row.set_syllable(near.clone(), 200, 0);
+                        slow.0[near]
+                            .iter_mut()
+                            .for_each(|record| record.syllable = 200);
+                    }
+                    13 => {
+                        let letter = random.below(3) as u8;
+                        let home = Home {
+                            letter,
+                            ..Home::default()
+                        };
+                        row.set_home(place, home);
+                        slow.0[place].home = home;
+                    }
                     _ => {
-                        let mut view = view(random.below(16) as u16, random.below(16) as u8);
-                        view.inside = random.below(2) == 0;
-                        view.switches = random.below(4) as u32;
-                        let stretch = place - random.below(place + 1)..near.end;
-                        row.narrow(stretch.clone());
-                        let before = slow.seen(place, &view, (stretch.start..place).rev());
-                        assert_eq!(row.before(place, &view), before);
-                        let next = slow.seen(place, &view, place + 1..stretch.end);
-                        assert_eq!(row.next(place, &view), next);
-                        for mark in near {
-                            for kind in [false, true] {
-                                let covers = |glyph| glyph == 3;
-                                let seat = slow.seat(stretch.start..mark, &view, kind, covers);
-                                assert_eq!(row.seat(mark, &view, kind, covers), seat);
+                        // Around the edits, or where they are long passed.
+                        let start = [place, random.below(row.len())][random.below(2)];
+                        let near = start..row.len().min(start + 1 + random.below(6));
+                        // Views that take turns, and one that is new at times.
+                        let view = &mut views[random.below(3)];
+                        match random.below(16) {
+                            0 => view.flags = random.below(16) as u16,
+                            1 => view.pass = random.below(16) as u8,
+                            2 => view.inside = !view.inside,
+                            3 => view.switches = random.below(4) as u32,
+                            _ => {}
+                        }
+                        let view = *view;
+                        let mut stretch = 0..row.len();
+                        let narrow = random.below(2) == 0;
+                        if narrow {
+                            stretch = start - random.below(start + 1)..near.end;
+                            row.narrow(stretch.clone());
+                        }
+                        for from in near.clone() {
+                            let before = |skipped| {
+                                slow.seen(from, &view, (stretch.start..from).rev(), skipped)
+                            };
+                            let next =
+                                |skipped| slow.seen(from, &view, from + 1..stretch.end, skipped);
+                            assert_eq!(row.before(from, &view), before(false));
+                            assert_eq!(row.nearest_before(from, &view), before(true));
+                            assert_eq!(row.next(from, &view), next(false));
+                            assert_eq!(row.nearest_behind(from, &view), next(true));
+                            for behind in [false, true] {
+                                let sought = Sought::Glyph(3);
+                                let found =
+                                    row.asked_for(from, &view, behind, sought, |glyph| glyph == 3);
+                                let slow = match behind {
+                                    true => slow.asked_for(from, &view, from + 1..stretch.end),
+                                    false => {
+                                        slow.asked_for(from, &view, (stretch.start..from).rev())
+                                    }
+                                };
+                                assert_eq!(found, slow);
                             }
                         }
-                        row.widen();
+                        for mark in near {
+                            for (kind, covered) in [false, true]
+                                .into_iter()
+                                .flat_map(|kind| covered.iter().map(move |covered| (kind, covered)))
+                            {
+                                let covers = |glyph| coverage(covered, glyph).is_some();
+                                let seat = slow.seat(stretch.start..mark, &view, kind, covers);
+                                assert_eq!(row.seat(mark, &view, kind, covered), seat);
+                            }
+                        }
+                        if narrow {
+                            row.widen();
+                        }
                     }
                 }
                 assert_eq!(all(&row), slow.0);
@@ -2030,7 +2327,7 @@ mod tests {
             let cost = cost(&records, &|row, place| {
                 if place > 1 {
                     // Two subtables, of which the second has the letter.
-                    let seats = [false, true].map(|kind| row.seat(place, &view, kind, |_| false));
+                    let seats = [false, true].map(|kind| row.seat(place, &view, kind, &[]));
                     assert_eq!(seats, [Some(0); 2]);
                     row.took(0, place);
                 }
@@ -2040,7 +2337,7 @@ mod tests {
                 }
                 place + 1
             });
-            assert!(cost < 3.0, "{cost}");
+            assert!(cost < 4.0, "{cost}");
         }
     }
 }

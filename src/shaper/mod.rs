@@ -46,6 +46,7 @@ mod held;
 mod kern;
 mod ledger;
 mod letter;
+mod passed;
 mod position;
 mod read;
 mod recipe;

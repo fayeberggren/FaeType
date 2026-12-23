@@ -259,15 +259,13 @@ fn mark(
         return Err(Saw::First);
     }
 
-    let covers = |glyph| coverage(linked(table, 4), glyph);
+    let covered = linked(table, 4);
     let seat = match kind {
         6 => mark_before(&job.row, view, place),
-        _ => job
-            .row
-            .seat(place, view, kind == 5, |glyph| covers(glyph).is_some()),
+        _ => job.row.seat(place, view, kind == 5, covered),
     };
     let to = seat.and_then(|seat| {
-        let index = covers(job.row[seat].glyph)?;
+        let index = coverage(covered, job.row[seat].glyph)?;
         let seats = linked(table, 10);
         let (rows, row) = match kind {
             5 => {

@@ -545,6 +545,12 @@ that passes over a glyph reads that record and at most a mark filtering set.
   the edits, so a pass with any number of them moves each record once.
 - **An edit is made whole or not at all.** It is charged to the run's
   [work](#work-and-its-limits) before it begins.
+- **A search passes over a glyph once.** While a lookup is at work, the row knows
+  the stretches that its searches have gone past, for each thing that one can look
+  for under each view, and the next search of that kind gets past them in one
+  step. An edit cuts out of them what it touches and leaves the rest. At most one
+  stretch for each glyph is kept, or 16.384 in a shorter run, and each has cost
+  the run at least sixteen looks.
 
 ### The recipe
 

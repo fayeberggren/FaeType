@@ -58,3 +58,48 @@ fn glyphs_met_for_the_first_time() {
     let glyphs = even_text(&font, [2_000, 8_000], |count| ('!'..).take(count).collect());
     assert!(glyphs.len() > 7_900);
 }
+
+/// Letters that each split into a dot and a base, as those of Noto Nastaliq
+/// Urdu do, with a lookup that puts marks on either of two ligatures.
+#[test]
+fn letters_of_a_dot_and_a_base() {
+    let split = subtable(A, A, [Is(1), At(vec![2, MARK, B])]);
+    // For type 5 in place of a base's anchor the anchors of a ligature's parts.
+    let ligature = |glyph| attach(glyph, table([Is(1), At(anchor(0, 0))]));
+    let font = font(&[
+        (b"GDEF", gdef(None)),
+        gsub(1, vec![lookup(2, 0, vec![split])]),
+        gpos(1, vec![lookup(5, 0, vec![ligature(C), ligature(C + 1)])]),
+    ]);
+    let glyphs = even_text(&font, [500, 2_000], |letters| "a".repeat(letters));
+    assert_eq!(glyphs.len(), 4_000);
+}
+
+/// Hidden characters, at each of which a rule looks for the letter behind them
+/// all and calls a lookup that looks for one before them all. As the font has
+/// no space to show in their place, they leave at the end.
+#[test]
+fn hidden_characters_seen_in_two_ways() {
+    const JOINER: u16 = 0x2060;
+    let one = |glyph| At(coverage(glyph, glyph));
+    let rule = [
+        Is(3),
+        Is(0),
+        Is(1),
+        one(JOINER),
+        Is(1),
+        one(B),
+        Is(1),
+        Is(0),
+        Is(1),
+    ];
+    let marks = At(table([Is(1), Is(0), At(anchor(0, 0))]));
+    let bases = At(table([Is(1), At(anchor(0, 0))]));
+    let seat = subtable(JOINER, JOINER, [one(C), Is(1), marks, bases]);
+    let lookups = vec![lookup(8, 0, vec![table(rule)]), lookup(4, 0, vec![seat])];
+    let font = font(&[(b"GDEF", gdef(None)), gpos(1, lookups)]);
+    let glyphs = even_text(&font, [500, 2_000], |count| {
+        format!("a{}b", "\u{2060}".repeat(count))
+    });
+    assert_eq!(glyphs.len(), 2);
+}
