@@ -1249,7 +1249,9 @@ tests and edits go by.
   where they reach past the line. CSS lets such lines overlap, but whoever set
   the height chose it for the first face and may not know which others the text
   needs: so lines of Myanmar or Tibetan stay apart. Together within the height,
-  they raise nothing, so a tall accent may stand a little above its line.
+  they raise nothing, so a tall accent may stand a little above its line. At
+  14 px in lines of 20, Noto's sans-serif Devanagari raises nothing, its Han
+  0,3 px, its Thai 1,2 px, and its Arabic 9,6 px.
 - In CSS a span inherits the block's height and lays it about its own text, so a
   span of another size or face makes its line higher than the set height. A
   `line-height` of 0 on the spans gives the lines here, but for a span whose
