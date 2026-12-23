@@ -607,6 +607,31 @@ pub(crate) fn round_pack_f64x2(p: [f64; 2]) -> u64 {
     }
 }
 
+// The build target's forms of the decoders below.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+use aarch64::{cff_decode_1b_8_neon as decode_numbers, glyf_points_neon as decode_points};
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+use x86::{cff_decode_1b_8_avx2 as decode_numbers, glyf_points_avx2 as decode_points};
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "sse4.2",
+    not(target_feature = "avx2")
+))]
+use x86::{cff_decode_1b_8_sse42 as decode_numbers, glyf_points_sse42 as decode_points};
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "sse4.2"),
+    all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    )
+)))]
+use {cff_decode_1b_8_scalar as decode_numbers, glyf_points_scalar as decode_points};
+
 /// Scalar reference for [`cff_decode_1b_8`]. O(1).
 #[cfg(any(
     test,
@@ -639,38 +664,10 @@ fn cff_decode_1b_8_scalar(src: &[u8; 8], dst: &mut [f32; 8]) -> usize {
 /// non-1-byte byte. May write into `dst` past the returned count. O(1).
 #[inline(always)]
 pub(crate) fn cff_decode_1b_8(src: &[u8; 8], dst: &mut [f32; 8]) -> usize {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    {
-        // SAFETY: the build enables AVX2.
-        unsafe { x86::cff_decode_1b_8_avx2(src, dst) }
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "sse4.2",
-        not(target_feature = "avx2")
-    ))]
-    {
-        // SAFETY: the build enables SSE4.2.
-        unsafe { x86::cff_decode_1b_8_sse42(src, dst) }
-    }
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_feature = "neon",
-        target_endian = "little"
-    ))]
-    {
-        aarch64::cff_decode_1b_8_neon(src, dst)
-    }
-    #[cfg(not(any(
-        all(target_arch = "x86_64", target_feature = "sse4.2"),
-        all(
-            target_arch = "aarch64",
-            target_feature = "neon",
-            target_endian = "little"
-        )
-    )))]
-    {
-        cff_decode_1b_8_scalar(src, dst)
+    // SAFETY: the build enables the instructions of the form it chose.
+    #[allow(unused_unsafe)]
+    unsafe {
+        decode_numbers(src, dst)
     }
 }
 
@@ -743,39 +740,10 @@ pub(crate) fn glyf_points(
     start: i32,
     points: &mut [[f32; 2]],
 ) -> (u32, u32) {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    {
-        // SAFETY: the build enables AVX2.
-        unsafe { x86::glyf_points_avx2(flags, bytes, at, start, points) }
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "sse4.2",
-        not(target_feature = "avx2")
-    ))]
-    {
-        // SAFETY: the build enables SSE4.2.
-        unsafe { x86::glyf_points_sse42(flags, bytes, at, start, points) }
-    }
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_feature = "neon",
-        target_endian = "little"
-    ))]
-    {
-        // SAFETY: the build enables NEON.
-        unsafe { aarch64::glyf_points_neon(flags, bytes, at, start, points) }
-    }
-    #[cfg(not(any(
-        all(target_arch = "x86_64", target_feature = "sse4.2"),
-        all(
-            target_arch = "aarch64",
-            target_feature = "neon",
-            target_endian = "little"
-        )
-    )))]
-    {
-        glyf_points_scalar(flags, bytes, at, start, points)
+    // SAFETY: the build enables the instructions of the form it chose.
+    #[allow(unused_unsafe)]
+    unsafe {
+        decode_points(flags, bytes, at, start, points)
     }
 }
 
