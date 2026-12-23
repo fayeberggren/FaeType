@@ -242,6 +242,11 @@ impl Hit {
     pub fn mapped(&self) -> bool {
         matches!(self.source, Source::Mapped(..))
     }
+
+    /// The bytes the glyph takes in a strike file.
+    fn cost(&self) -> usize {
+        ENTRY + self.width as usize * self.height as usize
+    }
 }
 
 impl fmt::Debug for Hit {
@@ -255,30 +260,6 @@ impl fmt::Debug for Hit {
     }
 }
 
-/// A glyph the process inserted that its strike's file lacks.
-struct Inserted {
-    width: u32,
-    height: u32,
-    origin: [i32; 2],
-    coverage: Arc<[u8]>,
-}
-
-impl Inserted {
-    fn hit(&self) -> Hit {
-        Hit {
-            width: self.width,
-            height: self.height,
-            origin: self.origin,
-            source: Source::Inserted(self.coverage.clone()),
-        }
-    }
-
-    /// The bytes it takes in a strike file.
-    fn cost(&self) -> usize {
-        ENTRY + self.coverage.len()
-    }
-}
-
 /// A strike in use: its file's mapping and the glyphs inserted since.
 struct Strike {
     path: PathBuf,
@@ -288,7 +269,7 @@ struct Strike {
     /// The frame of the last `stat` after a miss.
     checked: u64,
     /// The inserted glyphs the mapping lacks, by [`Entry::order`].
-    inserted: BTreeMap<u32, Inserted>,
+    inserted: BTreeMap<u32, Hit>,
     /// Their cost in a strike file.
     inserted_bytes: usize,
     /// When the process last tried to publish the strike.
@@ -332,9 +313,7 @@ impl Strike {
                 });
             }
         }
-        self.inserted
-            .get(&Entry::order(glyph, phase))
-            .map(Inserted::hit)
+        self.inserted.get(&Entry::order(glyph, phase)).cloned()
     }
 
     /// The bytes a file of the mapping's entries and the inserted glyphs
@@ -470,7 +449,7 @@ impl Strike {
                         origin: glyph.origin,
                         start: 0,
                     },
-                    coverage: &glyph.coverage,
+                    coverage: glyph.coverage(),
                 });
             }
         }
@@ -818,15 +797,15 @@ impl SharedCache {
         if strike.size() + ENTRY + coverage.len() > MAX_STRIKE {
             return None;
         }
-        let inserted = Inserted {
+        let hit = Hit {
             width,
             height,
             origin,
-            coverage: coverage.into(),
+            source: Source::Inserted(coverage.into()),
         };
-        let hit = inserted.hit();
-        strike.inserted_bytes += inserted.cost();
-        strike.inserted.insert(Entry::order(glyph, phase), inserted);
+        strike.inserted_bytes += hit.cost();
+        let order = Entry::order(glyph, phase);
+        strike.inserted.insert(order, hit.clone());
         Some(hit)
     }
 
