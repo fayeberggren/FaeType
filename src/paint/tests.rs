@@ -1203,12 +1203,12 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
     assert_eq!(plan::lines(&shape, shape.pixels(), most, &mut out), None);
     assert!(out.len() < 1000, "{}", out.len());
     // Counted alone, within the picture, it takes what walking it takes and
-    // the pixels of its 10 × 1.024 px bounds.
+    // the pixels of the blocks that hold its 10 × 1.024 px bounds.
     let op = Op::Fill {
         shape: Some(zigzag(400)),
         paint: Paint::Solid([1.0; 4]),
     };
-    assert_eq!(fill_work(&[op], area(1024, 1024)), walked(400) + 10 * 1024);
+    assert_eq!(fill_work(&[op], area(1024, 1024)), walked(400) + 16 * 1024);
 }
 
 #[test]
@@ -1346,13 +1346,17 @@ fn each_paint_and_mode_counts_what_it_costs() {
     ] {
         assert_eq!(of(&[fill(paint.clone())]), each * 32, "{paint:?}");
     }
-    // A shape's coverage counts the pixels of its bounds, and its paint all
-    // eight of each block, once less.
-    let shaped = |paint| Op::Fill {
-        shape: Some(rectangle(0.0, 0.0, 4.0, 4.0)),
-        paint,
-    };
-    assert_eq!(of(&[shaped(image)]), of(&[shaped(solid.clone())]) + 7 * 32);
+    // A shape counts its lines and, once for its coverage and its colour, all
+    // eight pixels of each block that holds some of it.
+    let bar = rectangle(0.0, 0.0, 1.0, 4.0);
+    let walk = plan::lines(&bar, bar.pixels(), u64::MAX, &mut Vec::new()).unwrap();
+    for (paint, each) in [(solid.clone(), 1), (linear(2, Extend::Pad), 1), (image, 8)] {
+        let shaped = Op::Fill {
+            shape: Some(bar.clone()),
+            paint,
+        };
+        assert_eq!(of(&[shaped]), walk + each * 32);
+    }
     // A layer and its fill, and its composite.
     for (mode, each) in [(Mode::Xor, 3), (Mode::Multiply, 4), (Mode::Saturation, 4)] {
         let ops = [Op::Push(Group::new(mode)), fill(solid.clone()), Op::Pop];

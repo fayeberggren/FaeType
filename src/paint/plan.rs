@@ -395,8 +395,8 @@ pub(super) fn fill_work(ops: &[Op], area: Bounds) -> u64 {
 }
 
 /// Appends the [`lines`] of `shape` to `out` and counts the work its
-/// coverage of the pixels `rows` takes: theirs, and one for each pixel;
-/// `None` once that passes `limit`. O(as for [`lines`]).
+/// coverage of the pixels `rows` takes: theirs, and one for each pixel of
+/// whole blocks; `None` once that passes `limit`. O(as for [`lines`]).
 fn coverage_work(
     shape: &Shape,
     bounds: Bounds,
@@ -404,8 +404,9 @@ fn coverage_work(
     limit: u64,
     out: &mut Vec<Line>,
 ) -> Option<u64> {
-    let left = limit.checked_sub(rows.area())?;
-    Some(rows.area() + lines(shape, bounds, left, out)?)
+    let pixels = worked(&rows);
+    let left = limit.checked_sub(pixels)?;
+    Some(pixels + lines(shape, bounds, left, out)?)
 }
 
 /// Appends the lines of `shape` within `bounds`, its pixels in an extent,
