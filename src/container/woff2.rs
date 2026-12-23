@@ -525,129 +525,135 @@ fn rebuild_glyph(
 ) -> Result<i16> {
     let contours = streams.contours.i16()?;
     let explicit = bit(streams.box_bitmap, glyph);
-    let explicit_box = |streams: &mut Streams| -> Result<[i16; 4]> {
-        Ok([
-            streams.boxes.i16()?,
-            streams.boxes.i16()?,
-            streams.boxes.i16()?,
-            streams.boxes.i16()?,
-        ])
-    };
-    let push16 = |glyf: &mut Vec<u8>, value: i16| glyf.extend(value.to_be_bytes());
     match contours {
-        0 => {
-            if explicit {
-                return Err(Error::Malformed("WOFF2 empty glyph with a box"));
-            }
-            Ok(0)
-        }
-        -1 => {
-            if !explicit {
-                return Err(Error::Malformed("WOFF2 composite without a box"));
-            }
-            let bounds = explicit_box(streams)?;
-            // Walk the component records to find their length.
-            let start = streams.composites.offset();
-            let mut probe = streams.composites;
-            let mut instructions = false;
-            loop {
-                let flags = probe.u16()?;
-                probe.skip(2)?;
-                probe.skip(if flags & 0x0001 != 0 { 4 } else { 2 })?;
-                probe.skip(if flags & 0x0008 != 0 {
-                    2
-                } else if flags & 0x0040 != 0 {
-                    4
-                } else if flags & 0x0080 != 0 {
-                    8
-                } else {
-                    0
-                })?;
-                instructions |= flags & 0x0100 != 0;
-                if flags & 0x0020 == 0 {
-                    break;
-                }
-            }
-            let records = streams.composites.bytes(probe.offset() - start)?;
-            push16(glyf, -1);
-            for value in bounds {
-                push16(glyf, value);
-            }
-            glyf.extend(records);
-            if instructions {
-                let length = u255(&mut streams.glyphs)?;
-                glyf.extend(length.to_be_bytes());
-                glyf.extend(streams.instructions.bytes(usize::from(length))?);
-            }
-            Ok(bounds[0])
-        }
-        count if count > 0 => {
-            let mut ends = Vec::with_capacity(count as usize);
-            let mut total = 0usize;
-            for _ in 0..count {
-                total += usize::from(u255(&mut streams.points)?);
-                if total > 0xffff {
-                    return Err(Error::Malformed("WOFF2 glyph points"));
-                }
-                ends.push(total);
-            }
-            points.flags.clear();
-            points.x.clear();
-            points.y.clear();
-            let (mut x, mut y) = (0i32, 0i32);
-            let mut computed = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
-            for _ in 0..total {
-                let flag = streams.flags.u8()?;
-                let (dx, dy) = triplet(flag, &mut streams.glyphs)?;
-                let x_bits = push_delta(&mut points.x, dx, X_SHORT, X_SAME_OR_POSITIVE)?;
-                let y_bits = push_delta(&mut points.y, dy, Y_SHORT, Y_SAME_OR_POSITIVE)?;
-                // 65.535 deltas of 16 bits sum within 32.
-                (x, y) = (x + dx, y + dy);
-                let [x_min, y_min, x_max, y_max] = computed;
-                computed = [x_min.min(x), y_min.min(y), x_max.max(x), y_max.max(y)];
-                let on = if flag & 0x80 == 0 { ON_CURVE } else { 0 };
-                points.flags.push(on | x_bits | y_bits);
-            }
+        0 if explicit => Err(Error::Malformed("WOFF2 empty glyph with a box")),
+        0 => Ok(0),
+        -1 if explicit => rebuild_composite(streams, glyf),
+        -1 => Err(Error::Malformed("WOFF2 composite without a box")),
+        1.. => {
             let overlap = streams.overlap.is_some_and(|bitmap| bit(bitmap, glyph));
-            if let (true, Some(first)) = (overlap, points.flags.first_mut()) {
-                *first |= OVERLAP_SIMPLE;
-            }
-            let length = u255(&mut streams.glyphs)?;
-            let instructions = streams.instructions.bytes(usize::from(length))?;
-            let bounds = if explicit {
-                explicit_box(streams)?
-            } else if total == 0 {
-                [0; 4]
-            } else {
-                // The low 16 bits of each, as `woff2_decompress` stores them:
-                // the x minimum places the outline at its side bearing.
-                computed.map(|value| value as i16)
-            };
-            push16(glyf, count);
-            for value in bounds {
-                push16(glyf, value);
-            }
-            for &end in &ends {
-                glyf.extend(((end as u16).wrapping_sub(1)).to_be_bytes());
-            }
-            glyf.extend(length.to_be_bytes());
-            glyf.extend(instructions);
-            // A flag and the count of its repeats, up to 255, take two bytes.
-            // Two equal flags stay apart: as long, and read in fewer steps.
-            let runs = points.flags.chunk_by(|a, b| a == b);
-            for run in runs.flat_map(|run| run.chunks(256)) {
-                if run.len() > 2 {
-                    glyf.extend([run[0] | REPEAT, (run.len() - 1) as u8]);
-                } else {
-                    glyf.extend(run);
-                }
-            }
-            glyf.extend(&points.x);
-            glyf.extend(&points.y);
-            Ok(bounds[0])
+            rebuild_simple(streams, contours, explicit, overlap, glyf, points)
         }
         _ => Err(Error::Malformed("WOFF2 contour count")),
     }
+}
+
+/// Writes a glyph's header. O(1).
+fn push_header(glyf: &mut Vec<u8>, contours: i16, bounds: [i16; 4]) {
+    for value in [contours].iter().chain(&bounds) {
+        glyf.extend(value.to_be_bytes());
+    }
+}
+
+/// The next explicit bounding box. O(1).
+fn explicit_box(boxes: &mut Reader) -> Result<[i16; 4]> {
+    Ok([boxes.i16()?, boxes.i16()?, boxes.i16()?, boxes.i16()?])
+}
+
+/// [`rebuild_glyph`] for a composite. O(b) for its b bytes.
+fn rebuild_composite(streams: &mut Streams, glyf: &mut Vec<u8>) -> Result<i16> {
+    let bounds = explicit_box(&mut streams.boxes)?;
+    push_header(glyf, -1, bounds);
+    // Walk the component records to find their length.
+    let mut end = streams.composites;
+    let mut instructions = false;
+    loop {
+        let flags = end.u16()?;
+        end.skip(2)?;
+        end.skip(if flags & 0x0001 != 0 { 4 } else { 2 })?;
+        end.skip(if flags & 0x0008 != 0 {
+            2
+        } else if flags & 0x0040 != 0 {
+            4
+        } else if flags & 0x0080 != 0 {
+            8
+        } else {
+            0
+        })?;
+        instructions |= flags & 0x0100 != 0;
+        if flags & 0x0020 == 0 {
+            break;
+        }
+    }
+    let length = end.offset() - streams.composites.offset();
+    glyf.extend(streams.composites.bytes(length)?);
+    if instructions {
+        let length = u255(&mut streams.glyphs)?;
+        glyf.extend(length.to_be_bytes());
+        glyf.extend(streams.instructions.bytes(usize::from(length))?);
+    }
+    Ok(bounds[0])
+}
+
+/// [`rebuild_glyph`] for a simple glyph of `contours` contours, whose
+/// bounding box is `explicit` or its points' own. O(p) for its p points.
+fn rebuild_simple(
+    streams: &mut Streams,
+    contours: i16,
+    explicit: bool,
+    overlap: bool,
+    glyf: &mut Vec<u8>,
+    points: &mut Points,
+) -> Result<i16> {
+    let mut ends = Vec::with_capacity(contours as usize);
+    let mut total = 0usize;
+    for _ in 0..contours {
+        total += usize::from(u255(&mut streams.points)?);
+        if total > 0xffff {
+            return Err(Error::Malformed("WOFF2 glyph points"));
+        }
+        ends.push(total);
+    }
+    points.flags.clear();
+    points.x.clear();
+    points.y.clear();
+    let (mut x, mut y) = (0i32, 0i32);
+    let mut computed = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+    for _ in 0..total {
+        let flag = streams.flags.u8()?;
+        let (dx, dy) = triplet(flag, &mut streams.glyphs)?;
+        let x_bits = push_delta(&mut points.x, dx, X_SHORT, X_SAME_OR_POSITIVE)?;
+        let y_bits = push_delta(&mut points.y, dy, Y_SHORT, Y_SAME_OR_POSITIVE)?;
+        // 65.535 deltas of 16 bits sum within 32.
+        (x, y) = (x + dx, y + dy);
+        let [x_min, y_min, x_max, y_max] = computed;
+        computed = [x_min.min(x), y_min.min(y), x_max.max(x), y_max.max(y)];
+        let on = if flag & 0x80 == 0 { ON_CURVE } else { 0 };
+        points.flags.push(on | x_bits | y_bits);
+    }
+    if let (true, Some(first)) = (overlap, points.flags.first_mut()) {
+        *first |= OVERLAP_SIMPLE;
+    }
+    let length = u255(&mut streams.glyphs)?;
+    let instructions = streams.instructions.bytes(usize::from(length))?;
+    let bounds = if explicit {
+        explicit_box(&mut streams.boxes)?
+    } else if total == 0 {
+        [0; 4]
+    } else {
+        // The low 16 bits of each, as `woff2_decompress` stores them:
+        // the x minimum places the outline at its side bearing.
+        computed.map(|value| value as i16)
+    };
+    push_header(glyf, contours, bounds);
+    for &end in &ends {
+        glyf.extend(((end as u16).wrapping_sub(1)).to_be_bytes());
+    }
+    glyf.extend(length.to_be_bytes());
+    glyf.extend(instructions);
+    // A flag and the count of its repeats, up to 255, take two bytes.
+    // Two equal flags stay apart: as long, and read in fewer steps.
+    let runs = points.flags.chunk_by(|a, b| a == b);
+    for run in runs.flat_map(|run| run.chunks(256)) {
+        if run.len() > 2 {
+            glyf.extend([run[0] | REPEAT, (run.len() - 1) as u8]);
+        } else {
+            glyf.extend(run);
+        }
+    }
+    glyf.extend(&points.x);
+    glyf.extend(&points.y);
+    Ok(bounds[0])
 }
 
 /// Rebuilds `hmtx`, `length` bytes long, from its transform: the
