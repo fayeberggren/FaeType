@@ -397,6 +397,53 @@ fn every_mode_composites_a_group_in_linear_light() {
 }
 
 #[test]
+fn every_mode_composites_black_and_white_paints_exactly() {
+    // Colour burn and dodge jump at a white or a black backdrop, which has
+    // to be white or black still in the space the picture composites in.
+    for (mode, space) in Mode::ALL
+        .into_iter()
+        .flat_map(|mode| [(mode, Space::Linear), (mode, Space::Srgb)])
+    {
+        for (cs, cb) in COLORS.iter().flat_map(|cs| COLORS.map(|cb| (*cs, cb))) {
+            for (sa, da) in [(1.0, 1.0), (0.3, 1.0), (1.0, 0.75), (0.3, 0.75)] {
+                let paint = |[r, g, b]: [f64; 3], a: f64| {
+                    fill(Paint::Solid([r, g, b, a].map(|v| v as f32)))
+                };
+                let ops = [
+                    paint(cb, da),
+                    Op::Push(Group::new(mode)),
+                    paint(cs, sa),
+                    Op::Pop,
+                ];
+                let picture = run(&ops, 1, 1, space);
+                let (cs, cb, form): (_, _, fn(_) -> _) = match space {
+                    Space::Linear => (cs.map(decode), cb.map(decode), atlas),
+                    Space::Srgb => (cs, cb, atlas_srgb),
+                };
+                check(&picture, 0.75, |_, _| form(reference(mode, cs, sa, cb, da)));
+            }
+        }
+    }
+}
+
+#[test]
+fn burn_and_dodge_take_what_rounding_leaves_of_white_and_black_for_them() {
+    let opaque = |v: f32| [v, v, v, 1.0];
+    assert_eq!(
+        composite(Mode::ColorDodge, opaque(1.0), opaque(1e-6)),
+        opaque(0.0)
+    );
+    // White onto white is white under a blend mode, but for the last bits
+    // of its colour or its alpha.
+    for alphas in 0..=u16::MAX {
+        let [sa, da] = alphas.to_le_bytes().map(|a| f32::from(a) / 255.0);
+        let white = composite(Mode::Multiply, [sa; 4], [da; 4]);
+        let burned = composite(Mode::ColorBurn, opaque(0.0), white);
+        assert!((burned[0] - white[3]).abs() < 1e-6, "{sa} {da}: {burned:?}");
+    }
+}
+
+#[test]
 fn a_clip_limits_where_a_clearing_mode_takes_effect() {
     let ops = [
         fill(Paint::Solid([1.0, 0.0, 0.0, 1.0])),

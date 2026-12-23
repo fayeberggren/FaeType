@@ -207,22 +207,26 @@ fn hard_light(b: f32, s: f32) -> f32 {
     }
 }
 
+/// How far from black and white rounding may leave a backdrop that is: more
+/// than the curves, a few composites, and unpremultiplying err, and under a
+/// tenth of the least that an 8-bit colour does. [`color_dodge`] jumps at the
+/// one and [`color_burn`] at the other.
+const ROUNDED: f32 = 1.0 / 65_536.0;
+
 fn color_dodge(b: f32, s: f32) -> f32 {
-    if b == 0.0 {
+    if b <= ROUNDED {
         0.0
-    } else if s >= 1.0 {
-        1.0
     } else {
+        // A white source divides by 0, which gives infinity, so 1.
         (b / (1.0 - s)).min(1.0)
     }
 }
 
 fn color_burn(b: f32, s: f32) -> f32 {
-    if b >= 1.0 {
+    if b >= 1.0 - ROUNDED {
         1.0
-    } else if s == 0.0 {
-        0.0
     } else {
+        // A black source divides by 0, which gives infinity, so 0.
         1.0 - ((1.0 - b) / s).min(1.0)
     }
 }

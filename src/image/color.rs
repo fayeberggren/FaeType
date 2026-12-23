@@ -24,39 +24,53 @@ pub fn srgb_encode(value: f64) -> f64 {
     }
 }
 
-/// [`srgb_decode`], to within 7 × 10⁻⁷ of its value, by [`power`]. O(1).
+/// [`srgb_decode`], to within 6,2 × 10⁻⁷ of its value, and 1 at 1. O(1).
 #[inline(always)]
 pub(crate) fn decode(value: f32) -> f32 {
-    let (line, curve) = (
-        value * (1.0 / 12.92),
-        power((value + 0.055) * (1.0 / 1.055)),
-    );
-    if value <= 0.04045 { line } else { curve }
+    // y^2,4 ÷ 1,055^2,4 is y² times a polynomial in y^¼.
+    let y = value + 0.055;
+    let curve = [
+        -0.012_617_52,
+        0.225_641_35,
+        0.899_496_26,
+        -0.338_327_77,
+        0.128_706_59,
+        -0.023_483_18,
+    ];
+    let curve = y * y * polynomial(y.sqrt().sqrt(), curve);
+    if value <= 0.04045 {
+        value * (1.0 / 12.92)
+    } else {
+        curve
+    }
 }
 
-/// [`srgb_encode`], to within 6 × 10⁻⁷, by [`root`]. O(1).
+/// [`srgb_encode`], to within 4,8 × 10⁻⁷, and 1 at 1. O(1).
 #[inline(always)]
 pub(crate) fn encode(value: f32) -> f32 {
-    let (line, curve) = (value * 12.92, root(value) * 1.055 - 0.055);
-    if value <= 0.003_130_8 { line } else { curve }
+    // A polynomial in the value's ⅛ power.
+    let curve = [
+        -0.058_269_132,
+        0.033_302_05,
+        -0.163_995_64,
+        0.910_733_64,
+        0.312_001_53,
+        -0.033_772_53,
+    ];
+    let curve = polynomial(value.sqrt().sqrt().sqrt(), curve);
+    if value <= 0.003_130_8 {
+        value * 12.92
+    } else {
+        curve
+    }
 }
 
-/// x^2,4 for x from 0,09 to 1: x² times a polynomial in x^¼, fitted to
-/// x^0,4 for the least greatest error. O(1).
+/// The polynomial of `c`'s coefficients, from the constant up, at `t`. Those
+/// of the curves are fitted for the least greatest error of all that give 1
+/// where the curve does, in `f32`. O(1).
 #[inline(always)]
-fn power(x: f32) -> f32 {
-    let t = x.sqrt().sqrt();
-    let high = ((-0.028_459_048 * t + 0.153_032_63) * t - 0.394_785_6) * t;
-    x * x * ((((high + 1.030_351_6) * t + 0.253_800_12) * t) - 0.013_939_854)
-}
-
-/// x^(1/2,4) for x from 0,003 to 1, to within 5,4 × 10⁻⁷: a polynomial in x^⅛
-/// through its values at the Chebyshev nodes of that range. O(1).
-#[inline(always)]
-fn root(x: f32) -> f32 {
-    let t = x.sqrt().sqrt().sqrt();
-    let high = ((-0.032_131_246 * t + 0.296_141_4) * t + 0.862_714_05) * t;
-    (((high - 0.155_091_8) * t + 0.031_451_847) * t) - 0.003_084_345
+fn polynomial(t: f32, c: [f32; 6]) -> f32 {
+    ((((c[5] * t + c[4]) * t + c[3]) * t + c[2]) * t + c[1]) * t + c[0]
 }
 
 /// The decoding of every sRGB-encoded byte to linear light. O(256) once.
@@ -282,11 +296,12 @@ mod tests {
             let value = f32::from_bits(bits);
             let (light, step) = (srgb_decode(value.into()), srgb_encode(value.into()));
             assert!(
-                (f64::from(decode(value)) - light).abs() <= 7e-7 * light + 1e-40,
+                (f64::from(decode(value)) - light).abs() <= 6.2e-7 * light + 1e-40,
                 "{value}"
             );
-            assert!((f64::from(encode(value)) - step).abs() <= 6e-7, "{value}");
+            assert!((f64::from(encode(value)) - step).abs() <= 4.8e-7, "{value}");
         }
+        assert_eq!((decode(1.0), encode(1.0)), (1.0, 1.0));
     }
 
     #[test]
