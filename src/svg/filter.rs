@@ -26,7 +26,7 @@ use super::element::{Effect, In, Kind, Region};
 use super::render::{Compiler, Filters, State, bbox_units, map_rect, region};
 use super::tree::Id;
 use super::units::Length;
-use crate::paint::filter::{Filter, Input, Kind as Primitive, Primitive as Step};
+use crate::paint::filter::{Filter, Input, Kind as Primitive, Primitive as Step, inputs};
 use crate::paint::{Affine, apply};
 
 /// The device pixels that the user-space rectangle `[x, y, w, h]` covers in
@@ -200,7 +200,7 @@ impl Compiler<'_> {
             // The default subregion, `[x, y, w, h]` in user space: the
             // union of the inputs' subregions, or the region for a
             // standard input or none.
-            let inputs = primitive_inputs(&kind);
+            let inputs = inputs(&kind);
             let mut default: Option<[f64; 4]> = None;
             let mut standard = inputs.is_empty();
             for input in &inputs {
@@ -259,21 +259,5 @@ impl Compiler<'_> {
             region: device,
             primitives: steps,
         }))
-    }
-}
-
-/// The inputs a primitive reads. O(i).
-fn primitive_inputs(kind: &Primitive) -> Vec<Input> {
-    match kind {
-        Primitive::Blur { input, .. }
-        | Primitive::Offset { input, .. }
-        | Primitive::DropShadow { input, .. }
-        | Primitive::ColorMatrix { input, .. }
-        | Primitive::Pass { input } => vec![*input],
-        Primitive::Composite { input, input2, .. } | Primitive::Blend { input, input2, .. } => {
-            vec![*input, *input2]
-        }
-        Primitive::Merge { inputs } => inputs.clone(),
-        Primitive::Flood { .. } | Primitive::Transparent => Vec::new(),
     }
 }

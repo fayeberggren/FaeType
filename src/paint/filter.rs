@@ -659,7 +659,7 @@ fn under(bounds: Bounds, offset: [f64; 2]) -> Bounds {
 }
 
 /// The inputs `kind` reads. O(inputs).
-fn inputs(kind: &Kind) -> Vec<Input> {
+pub(crate) fn inputs(kind: &Kind) -> Vec<Input> {
     match kind {
         Kind::Blur { input, .. }
         | Kind::Offset { input, .. }
