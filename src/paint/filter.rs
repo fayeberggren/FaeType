@@ -129,7 +129,7 @@ pub enum Kind {
     },
     /// Its input unchanged.
     Pass { input: Input },
-    /// Transparent black: a disabled primitive.
+    /// Transparent black, which holds no pixels.
     Transparent,
 }
 

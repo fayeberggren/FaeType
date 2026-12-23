@@ -1583,6 +1583,53 @@ fn draws_what_shows_of_a_filter_region_of_any_size() {
     assert!(drawn.pixels.iter().any(|&v| v != 0));
 }
 
+/// What the whole of `svg` takes to draw with its longer side `size` pixels.
+fn work_at(svg: &str, size: u32) -> Result<u64, Error> {
+    let document = SvgDocument::parse(svg.as_bytes(), &Limits::DEFAULT).unwrap();
+    let [width, height] = document.size();
+    let scale = f64::from(size) / width.max(height);
+    let area = Raster {
+        x: 0,
+        y: 0,
+        width: (width * scale) as u32,
+        height: (height * scale) as u32,
+    };
+    document.picture_work(&[scale, 0.0, 0.0, scale, 0.0, 0.0], area)
+}
+
+#[test]
+fn a_blur_over_a_clear_flood_draws_large() {
+    // As Figma writes a blur: over a flood that paints nothing. Held, that
+    // would take 36 MiB here of the layers' 64, and the blend as much.
+    let icon = doc(
+        r##"<filter id="f" filterUnits="userSpaceOnUse" x="1" y="4" width="15" height="15">
+             <feFlood flood-opacity="0" result="none"/><feBlend in="SourceGraphic" in2="none"/>
+             <feGaussianBlur stdDeviation="1.25"/></filter>
+           <ellipse cx="8.5" cy="12" rx="5" ry="4.5" filter="url(#f)"/>"##,
+    );
+    assert!(work_at(&icon, 2048).is_ok());
+}
+
+#[test]
+fn a_flood_paints_nothing_only_where_the_document_itself_leaves_it_clear() {
+    let paints = |flood: &str| {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg"><filter id="f"><feFlood {flood}/></filter>
+                <rect id="glyph1" width="9" height="9" filter="url(#f)"/></svg>"##
+        );
+        let document = SvgDocument::parse_as(svg.as_bytes(), &Limits::DEFAULT, true).unwrap();
+        let (clear, identity) = ([0.0; 4], crate::paint::IDENTITY);
+        let (palette, spent) = (vec![Some(clear)], &mut Spent::default());
+        let glyph = document.render_element(1, 9.0, palette, clear, &identity, spent);
+        glyph.unwrap().is_some()
+    };
+    assert!(!paints(r#"flood-opacity="0""#));
+    assert!(!paints(r#"flood-color="currentColor" flood-opacity="0""#));
+    // Another text colour or palette may show these.
+    assert!(paints(r#"flood-color="currentColor""#));
+    assert!(paints(r#"flood-color="var(--color0)""#));
+}
+
 /// The pixels of `part` in `whole`, a picture from the origin.
 fn cut_out(whole: &Picture, part: Raster) -> Picture {
     let (x, y) = (part.x as usize, part.y as usize);

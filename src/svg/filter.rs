@@ -163,6 +163,10 @@ impl Compiler<'_> {
                     offset: offset(*by),
                     color: flood(),
                 },
+                // By the document's own opacity alone. Where a glyph may paint
+                // must not depend on the text's colour or a palette's, as the
+                // atlas remembers one that paints nowhere for all of them.
+                Effect::Flood if style.flood_opacity <= 0.0 => Primitive::Transparent,
                 Effect::Flood => Primitive::Flood { color: flood() },
                 Effect::Composite {
                     input,
