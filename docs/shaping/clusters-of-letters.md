@@ -280,17 +280,17 @@ What the slots hold:
 | Type | Head | Slots |
 |---|---|---|
 | letter | A full letter. A repha or a stacker may stand before it | 1 to 5 |
-| vowel | A vowel and nuktas. A reph may stand before them | 1 to 5, or a single ZWJ in their place |
-| standalone | A placeholder and nuktas, with a repha or a stacker before them or not; or a circle and nuktas, with a reph before them or not | 1 to 5 |
-| symbol | A symbol and at most one nukta | 4 and 5 |
+| letter | A vowel and nuktas. A reph may stand before them | 1 to 5, or a single ZWJ in their place |
+| letter | A placeholder and nuktas, with a repha or a stacker before them or not; or a circle and nuktas, with a reph before them or not | 1 to 5 |
+| foreign | A symbol and at most one nukta | 4 and 5 |
 | foreign | A single loose sign | None |
 | broken | Nuktas, with a reph before them or not | 1 to 5 |
 | foreign | Any single character | None |
 
-The page has looser rules for the first three types, with one matra of each side
-and no limit on what repeats. What differs is `H`. Above all, a ZWNJ after a
-halant ends the syllable, where the page goes on. The arrangements touch only
-syllables of the types letter, vowel, standalone and broken.
+The page has looser rules for the three heads of the type *letter*, with one
+matra of each side and no limit on what repeats. What differs is `H`. Above all,
+a ZWNJ after a halant ends the syllable, where the page goes on. The arrangements
+touch only the types *letter* and *broken*.
 
 ### Forms that the font gives a letter
 
@@ -772,12 +772,12 @@ The other things that can follow a head:
 | letter | A B or a GB. An R or a CS may stand before it | The slots |
 | number | An N | Digits |
 | symbol | An O, a GB or an SB | The slots or symbol signs |
-| hieroglyph | Any number of SB, and a quadrat | Any number of these: a J, any number of SB, and at most one quadrat |
+| foreign | Any number of SB, and a quadrat | Any number of these: a J, any number of SB, and at most one quadrat |
 | foreign | A single FXPst | Nothing |
 | broken | At most one R | The slots, symbol signs or digits |
 | foreign | Any single character | Nothing |
 
-Every type but *foreign* can end in one ZWNJ.
+Every syllable of the table but the single characters can end in one ZWNJ.
 
 Differences from the page: any O can carry the signs of a letter, a halant can
 follow a medial, Tai Tham's TT and Sinhala's AL have uses of their own, and

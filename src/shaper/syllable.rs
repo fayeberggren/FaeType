@@ -212,10 +212,10 @@ mod tests {
         let standalone = t.one(behind_repha, &[PLACEHOLDER]) | t.one(behind_reph, &[CIRCLE]);
         vec![
             (syllable::LETTER, slots(full(behind_repha))),
-            (syllable::VOWEL, slots(vowel) | t.one(vowel, &[ZWJ])),
-            (syllable::STANDALONE, slots(nuktas(standalone))),
+            (syllable::LETTER, slots(vowel) | t.one(vowel, &[ZWJ])),
+            (syllable::LETTER, slots(nuktas(standalone))),
             (
-                syllable::SYMBOL,
+                syllable::FOREIGN,
                 signs(t.maybe(t.one(START, &[SYMBOL]), &[NUKTA])),
             ),
             (syllable::FOREIGN, t.one(START, &[LOOSE_SIGN])),
@@ -326,7 +326,7 @@ mod tests {
             (syllable::LETTER, zwnj(slots(letter))),
             (syllable::NUMBER, zwnj(digits(t.one(START, &[N])))),
             (syllable::SYMBOL, zwnj(slots(symbol) | symbols(symbol))),
-            (syllable::HIEROGLYPH, zwnj(hieroglyph)),
+            (syllable::FOREIGN, zwnj(hieroglyph)),
             (syllable::FOREIGN, t.one(START, &[FXPST])),
             (
                 syllable::BROKEN,

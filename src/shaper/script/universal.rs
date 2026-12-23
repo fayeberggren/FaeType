@@ -60,11 +60,10 @@ pub(in crate::shaper) static UNIVERSAL: Part = Part {
 
 const FORMS: [&[u8; 4]; 4] = [b"isol", b"init", b"medi", b"fina"];
 
-const ALL: [u8; 6] = [
+const ALL: [u8; 5] = [
     syllable::LETTER,
     syllable::NUMBER,
     syllable::SYMBOL,
-    syllable::HIEROGLYPH,
     syllable::FOREIGN,
     syllable::BROKEN,
 ];

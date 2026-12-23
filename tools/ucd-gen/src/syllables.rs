@@ -67,9 +67,9 @@ const INDIC: &str = "
     signs       = (joiner? any_sign any_sign? zwnj?)? tone*
     slots       = (link full)* medial? (link | halant zwnj | vowel_sign*) signs
     letter      : (repha | stacker)? full slots
-    vowel       : reph? vowel nuktas (slots | zwj)
-    standalone  : ((repha | stacker)? placeholder | reph? circle) nuktas slots
-    symbol      : symbol nukta? signs
+    letter      : reph? vowel nuktas (slots | zwj)
+    letter      : ((repha | stacker)? placeholder | reph? circle) nuktas slots
+    foreign     : symbol nukta? signs
     foreign     : loose_sign
     broken      : reph? nuktas slots
     foreign     : Any
@@ -213,7 +213,7 @@ const UNIVERSAL: &str = "
     letter      : (R | CS)? (B | GB) slots ZWNJ?
     number      : N digits ZWNJ?
     symbol      : (O | GB | SB) (slots | symbols) ZWNJ?
-    hieroglyph  : SB* quadrat (J SB* quadrat?)* ZWNJ?
+    foreign     : SB* quadrat (J SB* quadrat?)* ZWNJ?
     foreign     : FXPst
     broken      : R? (slots | symbols | digits) ZWNJ?
     foreign     : Any

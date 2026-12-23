@@ -56,12 +56,7 @@ const MATRAS: [u8; 2] = [MATRA, LATE_MATRA];
 const JOINERS: [u8; 2] = [ZWJ, ZWNJ];
 
 /// The types of syllable that are arranged.
-const ARRANGED: [u8; 4] = [
-    syllable::LETTER,
-    syllable::VOWEL,
-    syllable::STANDALONE,
-    syllable::BROKEN,
-];
+const ARRANGED: [u8; 2] = [syllable::LETTER, syllable::BROKEN];
 
 pub(in crate::shaper) static INDIC: Part = Part {
     shaper: Shaper::Indic,
