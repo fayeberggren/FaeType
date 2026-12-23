@@ -135,7 +135,8 @@ pub enum Key {
     /// origin, its CSS pixels scaled by `scale`, the bits of the `f32`
     /// device pixels per CSS pixel: [`SvgDocument::image`] of that uniform
     /// scale into the area from (0, 0) of that size, coverage in a page of
-    /// that kind where it comes to one colour, which its caller keeps.
+    /// that kind where it comes to one colour, which its caller keeps beside
+    /// the key.
     Svg {
         document: Document,
         size: [u32; 2],

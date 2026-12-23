@@ -2266,8 +2266,10 @@ its text. So a hash collision is a miss.
 **SVG pictures.** The caller draws one with `SvgDocument::image` and inserts what
 that gives. A picture [of one colour](#svg) goes into an R8 page, as a letter
 does, and takes a quarter of the bytes: 576 at 24 × 24 px instead of 2.304. The
-caller keeps its colour beside the document and draws the entry in that, or in
-any other, which needs neither a new drawing nor a second entry.
+caller keeps its colour beside the key and draws the entry in that, or in any
+other, which needs neither a new drawing nor a second entry. The colour belongs
+to the key, not to the document: a shape too small to draw at one size may add a
+second colour at another.
 
 **Finding a glyph.** `GlyphCache::glyph` draws a glyph in its face's order of
 preference ([Colour glyphs](#colour-glyphs)), from the forms that the face has,

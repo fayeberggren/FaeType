@@ -253,7 +253,8 @@ impl SvgDocument {
     /// the coverage drawn in it, as a letter is in the text's, gives the
     /// picture, and drawn in another colour the picture in that. Otherwise it
     /// is the picture, and no colour. What draws outside `area` counts too,
-    /// and `currentColor` is black where the document gives no `color`.
+    /// but not what is too small to draw, so another size may give another
+    /// answer. `currentColor` is black where the document gives no `color`.
     /// O(as for `render`).
     pub fn image(
         &self,
