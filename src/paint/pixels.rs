@@ -375,28 +375,25 @@ impl Encode<'_> {
     /// The loop, compiled for each form alone. O(w) for the row's w pixels.
     #[inline(always)]
     fn row(self, form: Form) {
-        let mut last = (Block::default(), [0; LANES]);
-        let mut at = 0;
-        for (index, block) in self.row.iter().enumerate() {
+        let mut last = (Block::default(), [0; 4 * LANES]);
+        let (mut out, mut skip) = (self.out, 4 * self.skip);
+        for block in self.row {
             if !block.same(&last.0) {
                 last = (*block, encode_block(block, form));
             }
-            let skip = if index == 0 { self.skip } else { 0 };
-            let end = self.out.len().min(at + 4 * (LANES - skip));
-            let pixels = self.out[at..end].chunks_exact_mut(4).zip(&last.1[skip..]);
-            for (out, pixel) in pixels {
-                out.copy_from_slice(&pixel.to_le_bytes());
-            }
-            at = end;
+            let pixels = &last.1[skip..];
+            let (here, rest) = out.split_at_mut(pixels.len().min(out.len()));
+            here.copy_from_slice(&pixels[..here.len()]);
+            (out, skip) = (rest, 0);
         }
     }
 }
 
-/// A block's pixels in `form`, each a little-endian RGBA8: its [`steps`]
-/// rounded and its [`alpha_step`], and [`encoded`] of a pixel with a colour
-/// component too near the middle between two bytes for that. O(1).
+/// The bytes of a block's pixels in `form`: their [`steps`] rounded and their
+/// [`alpha_step`]s, and [`encoded`] of a pixel with a colour component too
+/// near the middle between two bytes for that. O(1).
 #[inline(always)]
-fn encode_block(block: &Block, form: Form) -> [u32; LANES] {
+fn encode_block(block: &Block, form: Form) -> [u8; 4 * LANES] {
     // Adding 2²³ rounds to a whole number, which the low bits then hold.
     const WHOLE: f32 = (1 << 23) as f32;
     let mut out = [0; LANES];
@@ -417,5 +414,9 @@ fn encode_block(block: &Block, form: Form) -> [u32; LANES] {
             }
         }
     }
-    out
+    let mut bytes = [0; 4 * LANES];
+    for (bytes, pixel) in bytes.chunks_exact_mut(4).zip(out) {
+        bytes.copy_from_slice(&pixel.to_le_bytes());
+    }
+    bytes
 }
