@@ -200,7 +200,8 @@ decoder work at the axes' extremes and named instances as well:
 
 `tests/font_fuzz.rs` runs these on mutated fonts:
 
-- face opening, metrics, names, and character mapping;
+- face opening, metrics, names, character mapping, and whether a face needs its
+  bytecode;
 - outlines, rasters, and grid fitting, which must not move a point
   horizontally, nor more than 1 px vertically;
 - colour glyphs (COLR pictures and colour bitmaps), whether a face has colour,

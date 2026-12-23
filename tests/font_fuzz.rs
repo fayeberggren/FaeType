@@ -428,6 +428,7 @@ fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
         let _ = face.name(1);
         let _ = face.stat();
         let _ = face.gasp(12);
+        let _ = face.needs_bytecode();
     }
     Ok(())
 }

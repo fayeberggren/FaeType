@@ -975,24 +975,25 @@ fn walks_against_a_previous_index_as_from_nothing() {
     assert_eq!(file.mtime, scan::UNVERIFIED);
 }
 
+/// A Chinese font of a stroke and two characters, which each place it `off`
+/// their box from 0 to 100, with a program (0x0100).
+fn strokes(family: &'static str, off: i16) -> Vec<u8> {
+    let square = [(0, 0), (0, 100), (100, 100), (100, 0)].map(|(x, y)| (x, y, true));
+    let stroke = glyf::simple_glyph(&[square.to_vec()], false);
+    let character = glyf::composite(&[(0, 0x0102, [0, -off], vec![])]);
+    font(&Spec {
+        glyphs: vec![stroke, character.clone(), character],
+        ..spec(family, "一丁")
+    })
+}
+
 /// A Chinese font whose bytecode alone puts its strokes in place, which its
 /// glyphs' boxes tell, is left out, so that another font draws the text; one
 /// whose strokes lie in place stays. A caller who opens either is told.
 #[test]
 fn leaves_out_a_face_that_needs_its_bytecode() {
     let root = TempDir::new("bytecode");
-    let square = [(0, 0), (0, 100), (100, 100), (100, 0)].map(|(x, y)| (x, y, true));
-    // A stroke, and characters that each place it `off` their box from 0 to
-    // 100, with a program (0x0100).
-    let font = |family, off: i16| {
-        let stroke = glyf::simple_glyph(&[square.to_vec()], false);
-        let character = glyf::composite(&[(0, 0x0102, [0, -off], vec![])]);
-        font(&Spec {
-            glyphs: vec![stroke, character.clone(), character],
-            ..spec(family, "一丁")
-        })
-    };
-    let (strewn, placed) = (font("Strewn", 500), font("Placed", 20));
+    let (strewn, placed) = (strokes("Strewn", 500), strokes("Placed", 20));
     root.write("fonts/a.ttf", &strewn);
     root.write("fonts/b.ttf", &placed);
     let (index, stats) = indexed(&[root.path().join("fonts")], &scan::Index::default(), None);
@@ -3228,6 +3229,7 @@ fn mutated_fonts_and_configurations_never_panic() {
     let seeds = [
         font(&variable),
         collection(&[font(&Spec::default()), font(&variable)]),
+        strokes("Strewn", 500),
     ];
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
     let mut builder = record::Builder::default();
