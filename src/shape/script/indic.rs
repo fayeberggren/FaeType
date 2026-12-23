@@ -333,8 +333,6 @@ impl Model {
     /// O(p log p) for p places, and O(p) times [`Model::form`].
     fn arrange(&self, job: &mut Job, places: Range<Place>) {
         let (start, end) = (places.start, places.end);
-        // The next syllable can go on with the cluster of the last glyph.
-        let shared = end < job.row.len() && job.row.cluster(end - 1) == job.row.cluster(end);
         let has = |at: usize, kind| is_plain(&job.row[start + at], &[kind]);
         if self.script == Script::Kannada
             && places.len() > 2
@@ -378,9 +376,6 @@ impl Model {
             }
         } else {
             job.row.one_cluster(base..end);
-        }
-        if shared {
-            job.row.flag(end - 1..end + 1);
         }
         self.switch(job, places, base);
     }

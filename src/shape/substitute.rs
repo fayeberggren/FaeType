@@ -457,10 +457,10 @@ pub(super) mod tests {
                 let tried = tried(job, 3, 0, &set, place);
                 assert!(tried.matched && tried.saw == Saw::More);
                 // Each draw flags the whole run.
-                assert!(job.row[9_999].is(history::UNSAFE));
             }
             assert!((before - work.left()) / 16 < 30_000);
             assert!(glyphs(job).starts_with("211111331"));
+            assert!(job.row.flags()[1..].iter().all(|&flag| flag));
         });
     }
 }

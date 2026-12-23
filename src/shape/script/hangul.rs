@@ -4,7 +4,7 @@
 
 use crate::shape::letter::{is_mark, is_selector};
 use crate::shape::position::advance;
-use crate::shape::read::{CIRCLE, circle, flag};
+use crate::shape::read::{CIRCLE, circle};
 use crate::shape::recipe::{ask, plain};
 use crate::shape::{Job, Joiners, Part, Reach, Recipe, Record, Rewrite, Shaper, Stage};
 use crate::unicode::normalize::{compose, decompose_once};
@@ -126,7 +126,7 @@ fn rewrite(job: &mut Job, letter: &mut Vec<Record>) {
     let is_open = compose(first, '\u{11A8}').is_some();
     let outside = read == 1 && is_open && role(next) == Some(TRAILING);
     if outside && !(spelled && compose(first, next).is_none()) {
-        flag(&mut letter[..2]);
+        job.row.forbid(letter[0].cluster, letter[1].cluster);
     }
 
     let whole = |one| is_syllable(one) && has(one);
@@ -140,7 +140,7 @@ fn rewrite(job: &mut Job, letter: &mut Vec<Record>) {
     let last = letter[read.max(1) - 1].cluster;
     for (at, record) in letter.iter_mut().enumerate() {
         if at < read || record.cluster == last {
-            record.fall(lowest, 0);
+            record.cluster = record.cluster.min(lowest);
         }
     }
 
@@ -182,8 +182,8 @@ fn switched(recipe: &Recipe, mut record: Record, within: bool) -> Record {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shape::Setting;
     use crate::shape::read::tests::{Reading, text};
-    use crate::shape::{Setting, history};
     use crate::tables::Tag;
 
     const CALT: u32 = 1;
@@ -217,16 +217,22 @@ mod tests {
         for line in lines.lines().filter(|line| !line.trim().is_empty()) {
             let (codes, row) = line.split_once(':').expect("a text and a row");
             let text = text(codes);
-            let shown = reading.row(&text).into_iter().map(|record| {
-                let is_letter = role(record.character).is_some();
-                assert_eq!(record.switches & CALT == 0, is_letter, "of {codes}");
-                let on = |shown: &&(u32, &str)| record.switches & shown.0 != 0;
-                let feature: String = SHOWN.iter().filter(on).map(|shown| shown.1).collect();
-                let code = [u32::from(record.character), 0][usize::from(record.glyph == 0)];
-                let flag = ["", "!"][usize::from(record.is(history::UNSAFE))];
-                let cluster = text[..record.cluster as usize].chars().count();
-                format!("{code:X}{feature}{flag}={cluster}")
-            });
+            let mut flags = Vec::new();
+            reading.job(&text, |job| flags = job.row.flags());
+            let shown = reading
+                .row(&text)
+                .into_iter()
+                .zip(flags)
+                .map(|(record, flag)| {
+                    let is_letter = role(record.character).is_some();
+                    assert_eq!(record.switches & CALT == 0, is_letter, "of {codes}");
+                    let on = |shown: &&(u32, &str)| record.switches & shown.0 != 0;
+                    let feature: String = SHOWN.iter().filter(on).map(|shown| shown.1).collect();
+                    let code = [u32::from(record.character), 0][usize::from(record.glyph == 0)];
+                    let flag = ["", "!"][usize::from(flag)];
+                    let cluster = text[..record.cluster as usize].chars().count();
+                    format!("{code:X}{feature}{flag}={cluster}")
+                });
             let shown: Vec<String> = shown.collect();
             assert_eq!(shown.join(" "), row.trim(), "of {}", codes.trim());
         }

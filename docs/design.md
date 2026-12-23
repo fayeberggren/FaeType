@@ -613,7 +613,7 @@ stands in the [module's documentation](../src/shape/mod.rs).
 | `check.rs` | The [checks](shaping/shaping.md#checks-on-gsub-and-gpos) of a face's tables, on which all later reading relies |
 | `tags.rs`, `recipe.rs` | Which lookups and steps a request comes to |
 | `read.rs`, `letter.rs` | The way from characters to the first glyphs |
-| `row.rs` | The run's glyphs, and every change to them |
+| `row.rs`, `breaks.rs` | The run's glyphs, and every change to them; where the text can't be cut |
 | `syllable.rs`, `script/` | What single scripts do |
 | `walk.rs` | Where each lookup is tried, and in what order |
 | `held.rs`, `ledger.rs` | What runs [learn](#what-a-face-keeps) of the font for the next ones |
@@ -661,6 +661,10 @@ that passes over a glyph reads that record and at most a mark filtering set.
   step. An edit cuts out of them what it touches and leaves the rest. At most one
   stretch for each glyph is kept, or 16.384 in a shorter run, and each has cost
   the run at least sixteen looks.
+- **A flag costs the same for any range.** What a rule takes in is kept as its
+  lowest and its highest cluster, apart from the glyphs, which may change, move
+  and leave. The last stage goes through the clusters once and finds which lie
+  inside such a range.
 
 ### The recipe
 
@@ -744,12 +748,12 @@ counts its work and stops at a [limit](shaping/shaping.md#limits). The count is
 a number of things done, never a time, so a run ends at the same place on every
 machine.
 
-- The units weigh alike, so that a font gets as far with one kind of work as with
-  another. One is about 400 instructions: what a subtable does at a glyph where
-  it begins. A question costs a quarter: whether a subtable begins at a glyph,
-  whether a rule or a glyph fits, what `GDEF` says of a new glyph, which lookup a
-  rule names. A single step costs a sixteenth: a value compared, a link followed,
-  a glyph that the walk goes by, a search looks at, or an edit flags or moves.
+- The units weigh alike, so that a font gets as far with one kind of work as
+  with another. One is about 400 instructions: what a subtable does at a glyph
+  where it begins. A question costs a quarter: whether a subtable begins at a
+  glyph, whether a rule or a glyph fits, what `GDEF` says of a new glyph, which
+  lookup a rule names. A single step costs a sixteenth: a value compared, a link
+  followed, a glyph that the walk goes by, a search looks at, or an edit moves.
 - Whatever a font or a text can make repeat is charged. An uncharged loop is a
   fault, and `tests/hostile/` looks for them with fonts built for it.
 - The check of a table counts the bytes that it reads, however often it comes to

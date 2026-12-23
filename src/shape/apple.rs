@@ -969,7 +969,7 @@ const VERBS: [&str; 16] = [
 mod tests {
     use super::action::{LAST, STORE};
     use super::*;
-    use crate::shape::{Record, history};
+    use crate::shape::Record;
     use crate::tables::Directory;
     use crate::tables::layout::Gdef;
     use crate::tables::tests::{Bytes, sfnt};
@@ -1161,9 +1161,10 @@ mod tests {
 
     /// Letters with their clusters, and `!` where a break is unsafe.
     fn shown(row: &Row) -> String {
+        let flags = row.flags();
         let one = |place: Place| {
             let record = row[place];
-            let flag = if record.is(history::UNSAFE) { "!" } else { "" };
+            let flag = if flags[place] { "!" } else { "" };
             format!("{}{}{flag}", name(record.glyph), record.cluster)
         };
         (0..row.len()).map(one).collect::<Vec<_>>().join(" ")

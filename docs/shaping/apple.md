@@ -157,10 +157,10 @@ and 4 is passed over.
 
 Common to all five:
 
-- **C1** `H` A glyph substituted in place keeps its cluster, its flags and
-  everything derived from its character: the general category, and whether it is
-  a default ignorable. Its `GDEF` class is read anew when the font has glyph
-  classes, and otherwise stays as it was.
+- **C1** `H` A glyph substituted in place keeps its cluster and everything
+  derived from its character: the general category, and whether it is a default
+  ignorable. Its `GDEF` class is read anew when the font has glyph classes, and
+  otherwise stays as it was.
 - **C2** `H` The marks, the pushes and the state last until the subtable ends.
   They do not pass to the next subtable.
 
@@ -241,10 +241,10 @@ latest back.
 See `morx`, "Glyph Insertion Subtable". The flags for "kashida-like" and
 "split-vowel-like" lists have no effect.
 
-- **MI1** `H` A new glyph takes the cluster, the flags and the character's
-  properties of the glyph beside which it is inserted: the marked one for the
-  marked list, the current one for the current list. Its glyph class is its own
-  (as for a substituted glyph).
+- **MI1** `H` A new glyph takes the cluster and the character's properties of
+  the glyph beside which it is inserted: the marked one for the marked list, the
+  current one for the current list. Its glyph class is its own (as for a
+  substituted glyph).
 - **MI2** `spec` Each list goes before or after its glyph by the entry's flags,
   in the list's order. "Left" and "right" on the page mean earlier and later in
   processing order.
@@ -340,10 +340,8 @@ See `morx`, "Glyph Insertion Subtable". The flags for "kashida-like" and
   some ranges behind glyphs that the subtable inserted.
 - **U3** `H` Other rules flag more ranges: MC7, and each marked insertion, from
   the marked glyph to the current one with the new glyphs between (MI4).
-- **U4** `H` U1 flags before the step does its work. So a glyph that the step
-  replaces keeps the flag, and a new glyph copies it. A glyph whose cluster
-  number then changes in a merge loses it: after a rearrangement or a ligature,
-  only glyphs outside the merged range are still flagged.
+- **U4** `H` U1 and U3 flag by the clusters that the range has before the step
+  does its work.
 
 ## 9. Malformed tables
 

@@ -42,7 +42,7 @@ fn part_sara_am(_: &mut Job, letter: &mut Vec<Record>) {
     let (count, mut above) = (letter.len(), 0);
     for at in 0..count {
         let mut record = letter[at];
-        record.fall(lowest, 0);
+        record.cluster = record.cluster.min(lowest);
         if let Some([nikhahit, sara_aa]) = parts(record.character) {
             record.character = nikhahit;
             letter.insert(letter.len() - above, record);

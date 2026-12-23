@@ -21,7 +21,7 @@ use super::script::thai::THAI;
 use super::script::universal::UNIVERSAL;
 use super::walk::{substitutions, walk};
 use super::work::Work;
-use super::{Checked, Direction, Feature, Job, Part, Recipe, Run, ShapedGlyph, Shaper, history};
+use super::{Checked, Direction, Feature, Job, Part, Recipe, Run, ShapedGlyph, Shaper};
 use crate::face::{FaceInstance, Scratch};
 use crate::tables::Font;
 use crate::unicode::props::Script;
@@ -134,16 +134,14 @@ pub(super) fn close(job: &mut Job) -> Vec<ShapedGlyph> {
     }
     for (glyph, record) in job.placed.iter_mut().zip(job.row.all()) {
         glyph.cluster = record.cluster;
-        glyph.unsafe_to_break = record.is(history::UNSAFE);
     }
     if let Some(last) = job.recipe.part.last {
         last(job);
     }
     let mut glyphs = take(&mut job.placed);
-    for cluster in glyphs.chunk_by_mut(|one, next| one.cluster == next.cluster) {
-        if cluster.iter().any(|glyph| glyph.unsafe_to_break) {
-            (cluster.iter_mut()).for_each(|glyph| glyph.unsafe_to_break = true);
-        }
+    let breaks = job.row.unsafe_breaks();
+    for glyph in &mut glyphs {
+        glyph.unsafe_to_break = breaks.before(glyph.cluster);
     }
     glyphs
 }

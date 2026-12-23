@@ -24,8 +24,8 @@ units per em, and all lengths are integers in font units.
   stands before its base in the output. `H`
 - **Clusters.** They rise in the output of a left-to-right or top-to-bottom
   request and fall in that of any other, never both.
-- **Flags.** After everything else, all adjacent glyphs of one cluster take the
-  flag that any one of them has. `H`
+- **Flags.** After everything else, each glyph takes the flag of its cluster.
+  `H`
 - **Empty.** An empty run, and a run whose every glyph is removed, give no
   glyphs.
 

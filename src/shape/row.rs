@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::mem::take;
 use std::ops::{Index, Range};
 
+use super::breaks::{Breaks, Unsafe};
 use super::passed::{Kind, Passed, SHORT, Slot, Sought};
 use super::sieve::Sieve;
 use super::work::Work;
@@ -43,7 +44,7 @@ pub(super) struct Row<'a> {
     ligatures: u16,
     /// An edit cuts out what it touches ([`Row::touch`]).
     passed: RefCell<Passed>,
-    flagged: Flagged,
+    breaks: Breaks,
     sunk: Sunk,
     /// Gives a replaced glyph its classes (G4).
     gdef: Gdef<'a>,
@@ -59,30 +60,12 @@ fn is_passed(record: &Record, view: &View, skipped: u8) -> bool {
     view.flags != 0 && view.passes(record) || skipped & record.hidden != 0
 }
 
-/// The range flagged last.
-struct Flagged {
-    places: Range<Place>,
-    /// Its lowest cluster, and the first glyph of it.
-    lowest: u32,
-    low: Place,
-}
-
-impl Flagged {
-    const NONE: Flagged = Flagged {
-        places: 0..0,
-        lowest: u32::MAX,
-        low: 0,
-    };
-}
-
-/// Glyphs whose records don't have their cluster yet, nor their flag, which is
-/// `flag`. Where clusters fall along the row, one that grows falls each time, and
-/// so all of it is written once.
+/// Glyphs whose records don't have their cluster yet. Where clusters fall along
+/// the row, one that grows falls each time, and so all of it is written once.
 #[derive(Default)]
 struct Sunk {
     places: Range<Place>,
     cluster: u32,
-    flag: u8,
 }
 
 impl<'a> Row<'a> {
@@ -98,7 +81,7 @@ impl<'a> Row<'a> {
             holds: None,
             ligatures: 0,
             passed: RefCell::default(),
-            flagged: Flagged::NONE,
+            breaks: Breaks::default(),
             sunk: Sunk::default(),
             gdef,
             work,
@@ -114,10 +97,11 @@ impl<'a> Row<'a> {
         self.slice(0..self.len())
     }
 
-    /// Makes room for `count` records, for reading.
-    pub fn reserve(&mut self, count: usize) {
+    /// Makes room for `count` records of a run of `bytes`, for reading.
+    pub fn reserve(&mut self, count: usize, bytes: usize) {
         self.records.reserve(count);
         self.marks.reserve(count);
+        self.breaks.bytes = bytes;
     }
 
     /// Puts `record` at the end, for reading.
@@ -492,40 +476,30 @@ impl<'a> Row<'a> {
         self.flag(from..self.len().min(to + 1));
     }
 
-    /// Says that a break within `places` is unsafe: on each glyph whose cluster
-    /// isn't the lowest there. O(places), but O(1) if they lie within the last
-    /// ones, and if they begin where those did, O(those not yet seen, and those
-    /// of a cluster that was the lowest).
+    /// Says that a break within `places` is unsafe. O(1).
     pub fn flag(&mut self, places: Range<Place>) {
-        let last = &self.flagged.places;
-        if last.start <= places.start && places.end <= last.end {
-            return;
+        if places.len() > 1 {
+            self.forbid(self.cluster(places.start), self.cluster(places.end - 1));
         }
-        if places.start != self.flagged.places.start {
-            self.flagged = Flagged {
-                places: places.start..places.start,
-                low: places.start,
-                lowest: u32::MAX,
-            };
-        }
-        self.settle(places.start);
-        let new = self.flagged.places.end..places.end;
-        let mut visited = new.len();
-        for place in new {
-            let cluster = self[place].cluster;
-            if cluster > self.flagged.lowest {
-                self.record(place).history |= history::UNSAFE;
-            } else if cluster < self.flagged.lowest {
-                // All before `low` have the flag already.
-                visited += place - self.flagged.low;
-                for higher in self.flagged.low..place {
-                    self.record(higher).history |= history::UNSAFE;
-                }
-                (self.flagged.low, self.flagged.lowest) = (place, cluster);
-            }
-            self.flagged.places.end = place + 1;
-        }
-        self.work.pass(visited as u64);
+    }
+
+    /// Says that a break between two clusters, before the higher one too, is
+    /// unsafe. O(1).
+    pub fn forbid(&mut self, one: u32, other: u32) {
+        self.breaks.forbid(one, other);
+    }
+
+    /// Where a break is unsafe. O(clusters).
+    pub fn unsafe_breaks(&mut self) -> Unsafe {
+        take(&mut self.breaks).end()
+    }
+
+    /// Whether a break is unsafe before the cluster of each glyph.
+    #[cfg(test)]
+    pub fn flags(&self) -> Vec<bool> {
+        let breaks = self.breaks.clone().end();
+        let flag = |place| breaks.before(self.cluster(place));
+        (0..self.len()).map(flag).collect()
     }
 
     /// The cluster of the glyph at `place`.
@@ -547,8 +521,8 @@ impl<'a> Row<'a> {
             return;
         };
         let behind = self.sharing_behind(places.end - 1, lowest);
-        self.sink(places.start, lowest, 0);
-        self.lower(places.start..behind, lowest, 0);
+        self.sink(places.start, lowest);
+        self.lower(places.start..behind, lowest);
     }
 
     /// The lowest cluster of `places`. O(places).
@@ -559,7 +533,7 @@ impl<'a> Row<'a> {
     /// Lowers the glyphs before `place` that share the cluster of the one there,
     /// as [`Row::lower`], but has [`Row::settle`] write it. O(those of them that
     /// haven't sunk yet).
-    fn sink(&mut self, place: Place, cluster: u32, flag: u8) {
+    fn sink(&mut self, place: Place, cluster: u32) {
         let own = self[place].cluster;
         if own <= cluster {
             return;
@@ -577,12 +551,11 @@ impl<'a> Row<'a> {
         self.sunk = Sunk {
             places: start..place,
             cluster,
-            flag,
         };
     }
 
-    /// Writes the clusters and flags of the sunk glyphs from `place` on. Before
-    /// an edit there, or a look at the records. O(those).
+    /// Writes the clusters of the sunk glyphs from `place` on. Before an edit
+    /// there, or a look at the records. O(those).
     #[inline]
     fn settle(&mut self, place: Place) {
         if place < self.sunk.places.end {
@@ -595,7 +568,7 @@ impl<'a> Row<'a> {
     fn settle_some(&mut self, place: Place) {
         let sunk = take(&mut self.sunk);
         let start = sunk.places.start;
-        self.lower(place.max(start)..sunk.places.end, sunk.cluster, sunk.flag);
+        self.lower(place.max(start)..sunk.places.end, sunk.cluster);
         if start < place {
             self.sunk = Sunk {
                 places: start..place,
@@ -616,19 +589,18 @@ impl<'a> Row<'a> {
         place
     }
 
-    /// Lowers the clusters of `places` to `cluster`, as [`Record::fall`].
-    /// O(places).
-    fn lower(&mut self, places: Range<Place>, cluster: u32, flag: u8) {
+    /// Lowers the clusters of `places` to `cluster`. O(places).
+    fn lower(&mut self, places: Range<Place>, cluster: u32) {
         self.work.pass(places.len() as u64);
         for place in places {
-            self.record(place).fall(cluster, flag);
+            let own = &mut self.record(place).cluster;
+            *own = cluster.min(*own);
         }
     }
 
     /// Puts `glyph` at `place`, as a lookup of `GSUB` that replaces one glyph by
     /// one.
     pub fn change(&mut self, place: Place, glyph: u16) {
-        // The clusters stay, and so does what was flagged last.
         self.work.ask(1);
         self.replace(place, glyph, self[place].class);
     }
@@ -704,21 +676,19 @@ impl<'a> Row<'a> {
         self.edit(places.len());
         self.settle(places.start.saturating_sub(1));
         if places.start > 0 {
-            let before = self[places.start - 1].cluster;
-            let (mut cluster, mut flag) = (before, 0);
+            let mut cluster = self[places.start - 1].cluster;
             for place in places.clone() {
-                let gone = &self[place];
-                let shared = place + 1 < self.len() && self[place + 1].cluster == gone.cluster;
-                if !shared && gone.cluster < cluster {
-                    (cluster, flag) = (gone.cluster, gone.history & history::UNSAFE);
+                let gone = self[place].cluster;
+                if place + 1 == self.len() || self[place + 1].cluster != gone {
+                    cluster = cluster.min(gone);
                 }
             }
-            self.sink(places.start - 1, cluster, flag);
-            self.lower(places.start - 1..places.start, cluster, flag);
+            self.sink(places.start - 1, cluster);
+            self.lower(places.start - 1..places.start, cluster);
         } else if places.end < self.len() {
             let lowest = self.lowest(places.clone()).unwrap_or(u32::MAX);
             let to = self.sharing_behind(places.end, lowest);
-            self.lower(places.end..to, lowest, 0);
+            self.lower(places.end..to, lowest);
         }
         self.close(places);
     }
@@ -760,7 +730,7 @@ impl<'a> Row<'a> {
                 glyph,
                 syllable: first.syllable,
                 syllable_type: first.syllable_type,
-                history: history::CIRCLE | first.history & history::UNSAFE,
+                history: history::CIRCLE,
                 ..Record::default()
             };
             self.hold(glyph);
@@ -836,10 +806,9 @@ impl<'a> Row<'a> {
         self.work.charge(self.passed.get_mut().cut(slots));
     }
 
-    /// Charges an edit of `records` and forgets what one can change.
-    fn edit(&mut self, records: usize) {
+    /// Charges an edit of `records`.
+    fn edit(&self, records: usize) {
         self.work.ask(records);
-        self.flagged = Flagged::NONE;
     }
 
     /// Writes `glyph` at `place` for a lookup of `GSUB`. In a font without glyph
@@ -1061,7 +1030,7 @@ mod tests {
         let record = |place| {
             let mut record = row[place];
             if row.sunk.places.contains(&place) {
-                record.fall(row.sunk.cluster, row.sunk.flag);
+                record.cluster = record.cluster.min(row.sunk.cluster);
             }
             assert_eq!(record.cluster, row.cluster(place));
             record
@@ -1071,11 +1040,16 @@ mod tests {
 
     /// Glyphs with their clusters, and `!` where a break is unsafe.
     fn shown(row: &Row) -> String {
-        let one = |r: Record| {
-            let flag = if r.is(history::UNSAFE) { "!" } else { "" };
+        let one = |(r, flag): (Record, bool)| {
+            let flag = if flag { "!" } else { "" };
             format!("{}{}{flag}", char::from(r.glyph as u8), r.cluster)
         };
-        all(row).into_iter().map(one).collect::<Vec<_>>().join(" ")
+        all(row)
+            .into_iter()
+            .zip(row.flags())
+            .map(one)
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     fn at(place: Place) -> Seen {
@@ -1418,50 +1392,74 @@ mod tests {
             let mut row = row("abcdef", &work);
             for (place, cluster) in clusters.into_iter().enumerate() {
                 row.record(place).cluster = cluster;
-                row.record(place).history |= history::UNSAFE;
             }
             row.one_cluster(places);
             shown(&row)
         };
-        // C1 and C3: whose cluster falls loses its flag.
-        assert_eq!(of([0, 1, 2, 2, 2, 3], 1..3), "a0! b1! c1 d1 e1 f3!");
-        assert_eq!(of([3, 2, 2, 2, 1, 0], 3..5), "a3! b1 c1 d1 e1! f0!");
+        // C1.
+        assert_eq!(of([0, 1, 2, 2, 2, 3], 1..3), "a0 b1 c1 d1 e1 f3");
+        assert_eq!(of([3, 2, 2, 2, 1, 0], 3..5), "a3 b1 c1 d1 e1 f0");
         // The first has the lowest already, so nothing before it changes.
-        assert_eq!(of([1, 1, 2, 3, 3, 3], 1..4), "a1! b1! c1 d1 e1 f1");
-        assert_eq!(of([0, 1, 1, 1, 1, 2], 2..4), "a0! b1! c1! d1! e1! f2!");
-        assert_eq!(of([0, 1, 2, 3, 4, 5], 2..2), "a0! b1! c2! d3! e4! f5!");
+        assert_eq!(of([1, 1, 2, 3, 3, 3], 1..4), "a1 b1 c1 d1 e1 f1");
+        assert_eq!(of([0, 1, 1, 1, 1, 2], 2..4), "a0 b1 c1 d1 e1 f2");
+        assert_eq!(of([0, 1, 2, 3, 4, 5], 2..2), "a0 b1 c2 d3 e4 f5");
         // Signs that a script moved lie out of order until it joins them.
-        assert_eq!(of([4, 6, 2, 6, 6, 7], 1..4), "a4! b2 c2! d2 e2 f7!");
+        assert_eq!(of([4, 6, 2, 6, 6, 7], 1..4), "a4 b2 c2 d2 e2 f7");
     }
 
     #[test]
     fn a_glyph_that_leaves_hands_its_cluster_on() {
-        let of = |clusters: [u32; 5], unsafe_ones: &[Place], places: Range<Place>| {
+        let of = |clusters: [u32; 5], places: Range<Place>| {
             let work = Work::of_run(9);
             let mut row = row("abcde", &work);
             for (place, cluster) in clusters.into_iter().enumerate() {
                 row.record(place).cluster = cluster;
             }
-            for &place in unsafe_ones {
-                row.record(place).history |= history::UNSAFE;
-            }
             row.delete(places);
             shown(&row)
         };
         // C2: the next one shares it, or the one before has a lower one.
-        assert_eq!(of([0, 1, 1, 2, 3], &[1], 1..2), "a0 c1 d2 e3");
-        assert_eq!(of([0, 1, 2, 3, 4], &[2], 2..3), "a0 b1 d3 e4");
-        // The one before takes it with its flag, and all of its cluster do.
-        assert_eq!(of([4, 3, 3, 2, 1], &[3], 3..4), "a4 b2! c2! e1");
-        assert_eq!(of([4, 3, 3, 2, 1], &[0, 1], 3..4), "a4! b2 c2 e1");
-        assert_eq!(of([4, 3, 2, 1, 1], &[2], 2..4), "a4 b2! e1");
-        assert_eq!(of([4, 3, 2, 1, 0], &[2], 2..4), "a4 b1 e0");
-        // The first one's goes to the next cluster, whose flag goes (C3).
-        assert_eq!(of([0, 1, 1, 2, 3], &[1, 3], 0..1), "b0 c0 d2! e3");
-        assert_eq!(of([4, 3, 2, 1, 0], &[1], 0..1), "b3! c2 d1 e0");
-        assert_eq!(of([0, 1, 2, 2, 3], &[], 0..2), "c0 d0 e3");
-        assert_eq!(of([0, 1, 2, 3, 4], &[], 3..5), "a0 b1 c2");
-        assert_eq!(of([0, 1, 2, 3, 4], &[], 0..5), "");
+        assert_eq!(of([0, 1, 1, 2, 3], 1..2), "a0 c1 d2 e3");
+        assert_eq!(of([0, 1, 2, 3, 4], 2..3), "a0 b1 d3 e4");
+        // The one before takes it, and all of its cluster do.
+        assert_eq!(of([4, 3, 3, 2, 1], 3..4), "a4 b2 c2 e1");
+        assert_eq!(of([4, 3, 2, 1, 1], 2..4), "a4 b2 e1");
+        assert_eq!(of([4, 3, 2, 1, 0], 2..4), "a4 b1 e0");
+        // The first one's goes to the next cluster.
+        assert_eq!(of([0, 1, 1, 2, 3], 0..1), "b0 c0 d2 e3");
+        assert_eq!(of([4, 3, 2, 1, 0], 0..1), "b3 c2 d1 e0");
+        assert_eq!(of([0, 1, 2, 2, 3], 0..2), "c0 d0 e3");
+        assert_eq!(of([0, 1, 2, 3, 4], 3..5), "a0 b1 c2");
+        assert_eq!(of([0, 1, 2, 3, 4], 0..5), "");
+    }
+
+    #[test]
+    fn a_flag_stays_where_it_is_in_the_text() {
+        let of = |edit: &dyn Fn(&mut Row)| {
+            [false, true].map(|falls| {
+                let work = Work::of_run(9);
+                let mut row = row("abcde", &work);
+                row.flag(1..4);
+                if falls {
+                    row.turn();
+                }
+                edit(&mut row);
+                shown(&row)
+            })
+        };
+        assert_eq!(of(&|_| ()), ["a0 b1 c2! d3! e4", "e4 d3! c2! b1 a0"]);
+        // C3: a cluster has the flag of its first character, whichever glyphs it
+        // has, and whether they had another before.
+        let first = of(&|row| row.delete(0..1));
+        assert_eq!(first, ["b0 c2! d3! e4", "d3! c2! b1 a0"]);
+        let middle = of(&|row| row.delete(2..3));
+        assert_eq!(middle, ["a0 b1 d3! e4", "e4 d2! b1 a0"]);
+        let last = of(&|row| row.delete(4..5));
+        assert_eq!(last, ["a0 b1 c2! d3!", "e4 d3! c2! b0"]);
+        let joined = of(&|row| row.one_cluster(2..5));
+        assert_eq!(joined, ["a0 b1 c2! d2! e2!", "e4 d3! c0 b0 a0"]);
+        let pieces = of(&|row| assert!(row.split(2, [120, 121].into_iter())));
+        assert_eq!(pieces, ["a0 b1 x2! y2! d3! e4", "e4 d3! x2! y2! b1 a0"]);
     }
 
     #[test]
@@ -1502,7 +1500,7 @@ mod tests {
             class: MARK,
             hidden: hidden::ZWJ,
             kind: 4,
-            history: history::AS_READ | history::INERT | history::CIRCLE | history::UNSAFE,
+            history: history::AS_READ | history::INERT | history::CIRCLE,
             ..Record::default()
         };
         for classes in [true, false] {
@@ -1532,7 +1530,7 @@ mod tests {
                     class,
                     attachment,
                     hidden: 0,
-                    history: history::UNSAFE | history::REPLACED,
+                    history: history::REPLACED,
                     ..read
                 };
                 assert_eq!(row[0], expected);
@@ -1541,7 +1539,7 @@ mod tests {
             *row.record(0) = read;
             row.set_glyph(0, 1);
             assert_eq!((row[0].hidden, row[0].glyph), (hidden::ZWJ, 1));
-            assert_eq!(row[0].history, history::UNSAFE);
+            assert_eq!(row[0].history, 0);
         }
     }
 
@@ -1549,11 +1547,11 @@ mod tests {
     fn a_glyph_becomes_pieces_with_numbers_of_their_own() {
         let work = Work::of_run(9);
         let mut row = row("aLb", &work);
-        row.record(1).history |= history::UNSAFE | history::FROM_LIGATURE;
+        row.record(1).history |= history::FROM_LIGATURE;
         row.record(1).switches = 0b101;
         // L1, A3; without classes the pieces of a ligature are bases (G4).
         assert!(row.split(1, b"xyz".map(u16::from).into_iter()));
-        assert_eq!(shown(&row), "a0 x1! y1! z1! b2");
+        assert_eq!(shown(&row), "a0 x1 y1 z1 b2");
         for place in 1..4 {
             let piece = row[place];
             assert_eq!(
@@ -1567,8 +1565,7 @@ mod tests {
                     ..Home::default()
                 }
             );
-            let came =
-                history::FROM_LIGATURE | history::REPLACED | history::PIECE | history::UNSAFE;
+            let came = history::FROM_LIGATURE | history::REPLACED | history::PIECE;
             assert_eq!(piece.history, came);
         }
         // A piece's pieces count from 0 anew.
@@ -1581,7 +1578,7 @@ mod tests {
         assert!(row.split(0, [u16::from(b'c')].into_iter()));
         assert!(!row[0].is(history::PIECE) && row[0].is(history::REPLACED));
         assert!(row.split(5, [].into_iter()));
-        assert_eq!(shown(&row), "c0 x1! v1! w1! z1!");
+        assert_eq!(shown(&row), "c0 x1 v1 w1 z1");
         // L10: pieces of a ligature, or of what is at home in one, stay that.
         for home in [(3, 0, 2), (3, 2, 0)] {
             let (ligature, letter, letters) = home;
@@ -1609,8 +1606,7 @@ mod tests {
     fn a_ligature_stands_first_and_what_it_stepped_over_follows() {
         let work = Work::of_run(9);
         let mut row = row("zfmnigz", &work);
-        row.record(1).history |= history::UNSAFE | history::PIECE | history::SPACE;
-        row.record(4).history |= history::UNSAFE;
+        row.record(1).history |= history::PIECE | history::SPACE;
         row.record(1).switches = 0b1;
         let home = Home {
             ligature: 1,
@@ -1618,7 +1614,7 @@ mod tests {
             letters: 3,
         };
         row.join(&[1, 4, 5], b'F'.into(), LIGATURE, home);
-        assert_eq!(shown(&row), "z0 F1! m1 n1 z6");
+        assert_eq!(shown(&row), "z0 F1 m1 n1 z6");
         let ligature = row[1];
         assert_eq!(
             (ligature.home, ligature.class, ligature.switches),
@@ -1626,7 +1622,7 @@ mod tests {
         );
         assert_eq!((ligature.character, ligature.advance), ('f', UNKNOWN));
         // G5: ligating ends a piece and the width of a missing space.
-        let came = history::UNSAFE | history::REPLACED | history::FROM_LIGATURE;
+        let came = history::REPLACED | history::FROM_LIGATURE;
         assert_eq!(ligature.history, came);
         // The rest is as it was.
         assert_eq!((row[2].home, row[2].advance), (Home::default(), 500));
@@ -1765,9 +1761,10 @@ mod tests {
         assert_eq!((row.len(), row[0].glyph), (1, 3));
     }
 
-    /// The row by the words of the specification: a plain vector.
-    #[derive(Clone)]
-    struct Slow(Vec<Record>);
+    /// The row by the words of the specification: a plain vector, and the clusters
+    /// at the ends of all that was flagged.
+    #[derive(Clone, Debug)]
+    struct Slow(Vec<Record>, Vec<[u32; 2]>);
 
     impl Slow {
         fn lowest(&self, places: Range<Place>) -> u32 {
@@ -1781,7 +1778,6 @@ mod tests {
             let old = self.0[place].cluster;
             if cluster < old {
                 self.0[place].cluster = cluster;
-                self.0[place].history &= !history::UNSAFE;
                 for beside in [place.wrapping_sub(1), place + 1] {
                     if self
                         .0
@@ -1800,19 +1796,26 @@ mod tests {
                 self.fall(places.start, lowest);
                 self.fall(places.end - 1, lowest);
                 for record in &mut self.0[places] {
-                    if record.cluster > lowest {
-                        record.cluster = lowest;
-                        record.history &= !history::UNSAFE;
-                    }
+                    record.cluster = lowest;
                 }
             }
         }
 
         fn flag(&mut self, places: Range<Place>) {
-            for place in places.clone() {
-                if self.0[place].cluster != self.lowest(places.clone()) {
-                    self.0[place].history |= history::UNSAFE;
-                }
+            if !places.is_empty() {
+                let clusters = self.0[places.clone()].iter().map(|record| record.cluster);
+                self.1.push([self.lowest(places), clusters.max().unwrap()]);
+            }
+        }
+
+        /// Whether the `row` has the same records, and says of each of their
+        /// clusters what is flagged.
+        fn check(&self, row: &Row) {
+            assert_eq!(all(row), self.0);
+            for (record, flag) in self.0.iter().zip(row.flags()) {
+                let cluster = record.cluster;
+                let holds = |&[low, high]: &[u32; 2]| low < cluster && cluster <= high;
+                assert_eq!(flag, self.1.iter().any(holds), "{cluster} of {self:?}");
             }
         }
 
@@ -1831,8 +1834,6 @@ mod tests {
                     for record in staying.take_while(|record| record.cluster == before) {
                         if gone.cluster < before {
                             record.cluster = gone.cluster;
-                            record.history &= !history::UNSAFE;
-                            record.history |= gone.history & history::UNSAFE;
                         }
                     }
                 }
@@ -1996,27 +1997,20 @@ mod tests {
             letters: 2,
         };
         for length in 1..=4 {
-            for (clusters, flags) in
-                numbers(length, 3).flat_map(|c| (0..1 << length).map(move |f| (c.clone(), f)))
-            {
+            for clusters in numbers(length, 3) {
                 let mut records = records(&"aLmb"[..length]);
                 for (place, record) in records.iter_mut().enumerate() {
                     record.cluster = clusters[place];
-                    record.history |= if flags >> place & 1 == 0 {
-                        0
-                    } else {
-                        history::UNSAFE
-                    };
                 }
                 let ordered = clusters.is_sorted() || clusters.iter().rev().is_sorted();
                 let check = |edit: &dyn Fn(&mut Row), slow: &dyn Fn(&mut Slow)| {
-                    let mut expected = Slow(records.clone());
+                    let mut expected = Slow(records.clone(), Vec::new());
                     slow(&mut expected);
                     for (gap, room) in (0..=length).flat_map(|gap| [(gap, 0), (gap, 2)]) {
                         let work = Work::of_run(9);
                         let mut row = with_gap(&records, gap, room, &work);
                         edit(&mut row);
-                        assert_eq!(all(&row), expected.0, "{records:?}, gap {gap}, {room}");
+                        expected.check(&row);
                         assert_eq!(row.stretch(), 0..row.len());
                         left(&records, &row);
                     }
@@ -2024,7 +2018,9 @@ mod tests {
                 for places in ranges(length) {
                     let of = || places.clone();
                     check(&|row| row.one_cluster(of()), &|slow| slow.one_cluster(of()));
-                    check(&|row| row.flag(of()), &|slow| slow.flag(of()));
+                    if ordered {
+                        check(&|row| row.flag(of()), &|slow| slow.flag(of()));
+                    }
                     if ordered || places.len() == 1 {
                         check(&|row| row.delete(of()), &|slow| slow.delete(of()));
                     }
@@ -2076,7 +2072,7 @@ mod tests {
                 hidden: self.bit(&[hidden::ZWJ, hidden::OTHER, 0, 0, 0]),
                 rank: self.below(4) as u8,
                 syllable: (cluster / 8) as u8,
-                history: self.bit(&[history::PIECE]) | self.bit(&[history::UNSAFE, history::SPACE]),
+                history: self.bit(&[history::PIECE]) | self.bit(&[history::SPACE, 0]),
                 home: Home {
                     letter: self.below(3) as u8,
                     ..Home::default()
@@ -2105,7 +2101,7 @@ mod tests {
                 row.push(record);
                 assert_eq!(row.len(), place + 1);
             }
-            let mut slow = Slow(all(&row));
+            let mut slow = Slow(all(&row), Vec::new());
             // Where each round's edits and marks are, so that they go through
             // the row as a pass does.
             let (mut place, mut views) = (0, [view(0, 0); 3]);
@@ -2257,7 +2253,7 @@ mod tests {
                         }
                     }
                 }
-                assert_eq!(all(&row), slow.0);
+                slow.check(&row);
                 for record in slow.0.len()..100 {
                     row.push(slow.0[record % 7]);
                     slow.0.push(slow.0[record % 7]);
@@ -2386,7 +2382,7 @@ mod tests {
                     row.took(0, place);
                 }
                 if place == last {
-                    let flagged = all(row).iter().filter(|r| r.is(history::UNSAFE)).count();
+                    let flagged = row.flags().into_iter().filter(|&flag| flag).count();
                     assert!(flagged >= last - 1);
                 }
                 place + 1

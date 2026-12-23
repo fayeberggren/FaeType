@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use super::*;
 use crate::face::{Face, FaceInstance, Scratch};
 use crate::shape::work::Work;
-use crate::shape::{Checked, Part, Recipe, Rewrite, Setting, hidden, script};
+use crate::shape::{Checked, Part, Recipe, Rewrite, Setting, hidden, history, script};
 use crate::tables::Tag;
 use crate::tables::tests::{Bytes, sfnt};
 use crate::unicode::normalize::{Form, normalize};
@@ -848,9 +848,9 @@ fn a_vowel_sign_that_imitates_a_letter_gets_a_dotted_circle() {
     Reading::new(Shaper::Universal, "905 946").check("905 946: 905=0 0=0 946=0");
     Reading::new(Shaper::Default, glyphs).check("905 946: 905=0 946=0");
     let flags = |reading: &Reading, codes: &str| -> String {
-        let row = reading.row(&text(codes)).into_iter();
-        row.map(|record| if record.is(history::UNSAFE) { '!' } else { '.' })
-            .collect()
+        let mut flags = Vec::new();
+        reading.job(&text(codes), |job| flags = job.row.flags());
+        (flags.into_iter().map(|flag| if flag { '!' } else { '.' })).collect()
     };
     // From its first character through what is hidden behind the last.
     assert_eq!(flags(&reading, "61 930 94D 907 200B 200B 61"), "...!!!!.");
@@ -1077,11 +1077,9 @@ fn any_text_gives_a_sound_row() {
                         .find(|alone| alone.character == record.character);
                     let Some(alone) = alone else { continue };
                     let (cluster, switches) = (record.cluster, record.switches);
-                    let history = record.history & history::UNSAFE | alone.history;
                     let alone = Record {
                         cluster,
                         switches,
-                        history,
                         ..*alone
                     };
                     assert_eq!(*record, alone, "of {text:?} by {shaper:?}");

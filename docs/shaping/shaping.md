@@ -62,12 +62,12 @@ first character that it came from. Glyphs of one cluster belong together.
 **Joining a range** gives every glyph in it the lowest cluster of the range. A
 neighbour outside the range takes it too, when it shared the cluster of the
 range's first glyph or its last, and so do the glyphs beside that neighbour that
-shared it. A glyph whose cluster falls loses its flag (C3 of `engine.md`).
+shared it.
 
 **The flag** *unsafe to break* on a glyph says that the text cannot be cut
 before the glyph's cluster and its halves shaped alone without a change.
-**Flagging a range** sets it on each glyph of the range whose cluster is not the
-lowest of the range.
+**Flagging a range** sets it on every cluster of the range but the lowest, and
+there it stays whatever then becomes of the glyphs (C3 of `engine.md`).
 
 ## The steps
 
@@ -95,7 +95,7 @@ The order matters, as each row works on what the rows above it left:
 | 6 | A run shaped right to left is turned into the order of the page | |
 | 7 | Hidden glyphs take the glyph of the space, or leave | [`run.md`](run.md#default-ignorables) |
 | 8 | A stretched mark is repeated | [`clusters-of-letters.md`](clusters-of-letters.md#stretching) |
-| 9 | Adjacent glyphs of one cluster share the flag | [`run.md`](run.md#the-result) |
+| 9 | Each glyph takes the flag of its cluster | [`run.md`](run.md#the-result) |
 
 ## Checks on `GSUB` and `GPOS`
 
@@ -186,6 +186,7 @@ Here HarfBuzz's output is not the reference. A comment that begins with
 | Long rules and many positions (N10) | They work at any length | The run bounds them |
 | Marks in a row ([Order of marks](run.md#order-of-marks)) | They are sorted, however many | UAX #15 has no limit |
 | Long ranges (C4) | They are flagged like short ones | The break is as unsafe |
+| A deleted glyph that is flagged, beside another one of its cluster (C3) | The cluster keeps the flag | The break is as unsafe |
 | Ranges behind an insertion in the same lookup (C6, and U2 of `apple.md`) | They are flagged | It is the safer flag |
 | A rule that keeps to a syllable, and has lost its last glyph (N5) | Its records find no glyph of the next syllable | The feature works one syllable at a time |
 | The amounts of the [limits](#limits), and what counts as work | FæType's own | They follow from what this shaper costs |

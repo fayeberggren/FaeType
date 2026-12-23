@@ -3,8 +3,9 @@
 //! letters, in the order that it is shaped in; `letter.rs` makes each one.
 
 use super::letter::{Maker, is_mark};
+use super::row::Row;
 use super::vertical::stand;
-use super::{CONTEXT, Direction, Job, Recipe, Record, Run, Shaper, hidden, history};
+use super::{CONTEXT, Direction, Job, Recipe, Record, Run, Shaper, hidden};
 use crate::unicode::props::{self, GeneralCategory, GraphemeBreak};
 use crate::unicode::segment::graphemes;
 use vowel_signs::SEQUENCES;
@@ -35,7 +36,7 @@ pub(super) fn read(job: &mut Job) {
         characters = turn(text, characters);
     }
     if matches!(recipe.part.shaper, Shaper::Indic | Shaper::Universal) {
-        characters = part_vowel_signs(&characters);
+        characters = part_vowel_signs(&characters, &mut job.row);
     }
     if matches!(
         run.direction,
@@ -150,7 +151,10 @@ pub(super) fn circle(record: Record) -> Record {
 /// of what it follows (`clusters-of-letters.md`, Vowel signs that imitate
 /// another letter), and flags what the rule takes in. None goes past a cluster
 /// in a run that is turned round. O(characters).
-fn part_vowel_signs(characters: &[Record]) -> Vec<Record> {
+fn part_vowel_signs(characters: &[Record], row: &mut Row) -> Vec<Record> {
+    let mut flag = |sequence: &[Record]| {
+        row.forbid(sequence[0].cluster, sequence[sequence.len() - 1].cluster);
+    };
     let mut parted: Vec<Record> = Vec::with_capacity(characters.len());
     // The last two that aren't hidden, and their places.
     let (mut before, mut places) = (['\0'; 2], [0; 2]);
@@ -166,7 +170,7 @@ fn part_vowel_signs(characters: &[Record]) -> Vec<Record> {
         }
         if record.hidden == 0 {
             if let Some(start) = open.take() {
-                flag(&mut parted[start..]);
+                flag(&parted[start..]);
             }
             if let Some(first) = imitated(before, record.character) {
                 open = Some(places[first]);
@@ -180,7 +184,7 @@ fn part_vowel_signs(characters: &[Record]) -> Vec<Record> {
         parted.push(record);
     }
     if let Some(start) = open {
-        flag(&mut parted[start..]);
+        flag(&parted[start..]);
     }
     parted
 }
@@ -193,16 +197,6 @@ fn imitated(before: [char; 2], last: char) -> Option<usize> {
     match SEQUENCES[found.ok()?][0] {
         '\0' => Some(1),
         first => (first == before[0]).then_some(0),
-    }
-}
-
-/// Says that a break among `characters` is unsafe. O(characters).
-pub(super) fn flag(characters: &mut [Record]) {
-    let lowest = characters.iter().map(|record| record.cluster).min();
-    for record in characters {
-        if Some(record.cluster) > lowest {
-            record.history |= history::UNSAFE;
-        }
     }
 }
 
@@ -223,7 +217,7 @@ fn mirror(job: &Job, characters: &mut [Record]) {
 /// Puts `characters` into the row, letter by letter. O(characters + marks × log
 /// of the longest row of them), times the log of the font's ranges.
 fn letters(job: &mut Job, characters: &mut [Record]) {
-    job.row.reserve(characters.len());
+    job.row.reserve(characters.len(), job.run.range.len());
     let maker = Maker::new(job);
     let rewrite = job.recipe.part.rewrite.as_ref();
     let (mut fell, mut buffers) = ((u32::MAX, 0), Default::default());
@@ -259,7 +253,7 @@ fn put(
     let behind = characters[characters.len() - 1].cluster;
     for record in &mut *letter {
         if record.cluster == fell.0 {
-            record.fall(fell.1, 0);
+            record.cluster = record.cluster.min(fell.1);
         }
     }
     if let Some(rewrite) = &job.recipe.part.rewrite {

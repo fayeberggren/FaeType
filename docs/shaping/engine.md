@@ -190,8 +190,8 @@ subtable") and leaves out how. This section says how.
 
 - **L1** `spec, H` The new glyph stands in the place of the first one taken, and
   the glyphs stepped over follow it in their old order. The lookup goes on
-  behind the last glyph taken. `H`: the new glyph has the features and the flag
-  of the first one, as every piece has those of the glyph it came from.
+  behind the last glyph taken. `H`: the new glyph has the features of the first
+  one, as every piece has those of the glyph it came from.
 
 **Homes.** A glyph can have a *home*: one ligature, and the number of one of its
 letters, counted from 1. No glyph has one at the start.
@@ -303,10 +303,9 @@ from the first to the last. What the glyph stood for goes to a neighbour:
 
 - If the next glyph has the same cluster, nothing changes.
 - Otherwise it goes to the nearest glyph before it that stays. When this one has
-  a higher cluster, it takes the lower cluster and the flag of the glyph that
-  leaves, along with all glyphs directly before it that share its cluster. Else
-  it keeps its own, and the cluster of the glyph that leaves can be gone from
-  the output.
+  a higher cluster, it takes the lower one, along with all glyphs directly
+  before it that share its cluster. Else it keeps its own, and the cluster of
+  the glyph that leaves can be gone from the output.
 - When no glyph stays before it, it goes to the next one: this one, with all
   that share its cluster, takes the lower of the two clusters.
 
@@ -314,9 +313,10 @@ A higher cluster before it is found where clusters fall along the run: in the
 output of right-to-left text, and among the lookups of a run [against its
 script](run.md#directions). When nothing is left, the run is empty.
 
-**C3.** A glyph whose cluster joining lowers loses its flag. The glyphs that had
-the lowest cluster keep theirs. In the [result](run.md#the-result) all glyphs of
-a cluster have the flag when one of them has it.
+**C3. Where a flag stays.** A flag belongs to a cluster, as that is a place in
+the text, and not to a glyph. So a glyph whose cluster falls has the flag of the
+lower one from then on. `F` A cluster also keeps the flag when the glyphs that
+were flagged leave it, as long as it has others.
 
 **C4.** `F` A range is flagged whatever its length.
 
@@ -335,8 +335,8 @@ first glyph to its last, everything between them included:
 | Alternate drawn at random | The whole run |
 | Single, multiple, alternate, ligature; an adjustment of one glyph | None |
 
-A context rule, one without records too, flags its range before its records run,
-so what these make inherits the flags (L1).
+A context rule, one without records too, flags its range by the clusters that it
+has before its records run.
 
 **C6.** `F` A range is flagged whatever the lookup did to the run before it: one
 flag too many costs time, one too few draws wrong text. HarfBuzz leaves out some

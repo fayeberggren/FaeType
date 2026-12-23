@@ -334,9 +334,14 @@ mod tests {
                 job.row.set_kind(place, *kind, 0);
             }
             substitutions(job);
-            let shown = |its: &Record| (its.syllable, its.switches, its.is(history::UNSAFE));
+            let shown = |(its, flag): (&Record, bool)| (its.syllable, its.switches, flag);
+            let shown = records(job)
+                .iter()
+                .zip(job.row.flags())
+                .map(shown)
+                .collect::<Vec<_>>();
             assert_eq!(
-                records(job).iter().map(shown).collect::<Vec<_>>(),
+                shown,
                 [
                     (0, 0b101, false),
                     (0, 0, true),
@@ -431,7 +436,7 @@ mod tests {
             // Unless the work ends, which it does at another place.
             let run = |units| {
                 let work = Work::of_run(0);
-                let mut out = Vec::new();
+                let (mut out, mut flags) = (Vec::new(), Vec::new());
                 with(&lookups, &text, &work, |job| {
                     job.recipe = keep(Recipe {
                         units,
@@ -446,6 +451,7 @@ mod tests {
                     }
                     substitutions(job);
                     out = records(job);
+                    flags = job.row.flags();
                 });
                 // Which number a ligature has doesn't matter.
                 let mut numbers = HashMap::from([(0, 0)]);
@@ -454,7 +460,7 @@ mod tests {
                     let number = numbers.entry(record.home.ligature).or_insert(next);
                     record.home.ligature = *number;
                 }
-                (!work.spent()).then_some(out)
+                (!work.spent()).then_some((out, flags))
             };
             if let (Some(whole), Some(units)) = (run(0..0), run(0..inside)) {
                 assert_eq!(whole, units, "{text} {lookups:?}");

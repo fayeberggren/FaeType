@@ -261,13 +261,9 @@ fn stretch(job: &mut Job) {
             continue;
         }
         let end = end_of(text..glyphs.len(), |place| is_covered(&job.row[place]));
-        let begin = job.placed.len();
         lay(job, &mut glyphs, start..text, text..end);
         job.placed.extend_from_slice(&glyphs[text..end]);
-        let lowest = glyphs[start..end].iter().map(|glyph| glyph.cluster).min();
-        for glyph in &mut job.placed[begin..] {
-            glyph.unsafe_to_break |= Some(glyph.cluster) > lowest;
-        }
+        job.row.flag(start..end);
         start = end;
     }
     if backwards {
@@ -391,13 +387,14 @@ mod tests {
             (reading.script, reading.around) = (script, [before, behind]);
             reading.job(&text(codes), |job| {
                 forms(job);
-                let one = |record: &Record| {
+                let one = |(record, flag): (&Record, bool)| {
                     let form = (0..7).find(|bit| record.switches == 1 << bit);
                     let form = form.map_or('.', |form: usize| NAMES[form]);
-                    let flag = if record.is(history::UNSAFE) { "!" } else { "" };
+                    let flag = if flag { "!" } else { "" };
                     format!("{form}{flag}")
                 };
-                let shown: Vec<String> = job.row.all().iter().map(one).collect();
+                let flags = job.row.flags();
+                let shown: Vec<String> = job.row.all().iter().zip(flags).map(one).collect();
                 assert_eq!(shown.join(" "), expected, "{before}[{codes}]{behind}");
             });
         }

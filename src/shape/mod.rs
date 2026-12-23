@@ -36,6 +36,7 @@
 mod apple;
 mod around;
 mod beside;
+mod breaks;
 mod cache;
 mod check;
 mod compare;
@@ -231,15 +232,6 @@ impl Record {
         switches == 0 || switches & self.switches != 0
     }
 
-    /// Lowers its cluster to `cluster`. If it falls it loses its flag (C3) for
-    /// `flag`.
-    fn fall(&mut self, cluster: u32, flag: u8) {
-        if self.cluster > cluster {
-            self.cluster = cluster;
-            self.history = self.history & !history::UNSAFE | flag;
-        }
-    }
-
     /// Takes the classes of its glyph from `gdef`. In a font without glyph
     /// classes it has `class` (G4). O(log classes).
     fn classify(&mut self, gdef: &Gdef, class: u8) {
@@ -307,15 +299,13 @@ mod history {
     pub const FROM_LIGATURE: u8 = 1 << 2;
     /// It came from one glyph that became several (G5).
     pub const PIECE: u8 = 1 << 3;
-    /// A break before it is unsafe.
-    pub const UNSAFE: u8 = 1 << 4;
     /// The rule for missing spaces gave its advance.
-    pub const SPACE: u8 = 1 << 5;
+    pub const SPACE: u8 = 1 << 4;
     /// It is the dotted circle of a broken syllable, and no lookup has
     /// replaced it.
-    pub const CIRCLE: u8 = 1 << 6;
+    pub const CIRCLE: u8 = 1 << 5;
     /// No entry of the recipe begins at it.
-    pub const INERT: u8 = 1 << 7;
+    pub const INERT: u8 = 1 << 6;
 }
 
 /// A syllable as it was cut.

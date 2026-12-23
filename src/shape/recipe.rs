@@ -784,7 +784,7 @@ mod tests {
     use crate::face::{Face, Scratch};
     use crate::shape::check::check;
     use crate::shape::work::Work;
-    use crate::shape::{Record, Stage, history};
+    use crate::shape::{Record, Stage};
     use crate::tables::tests::{Bytes, sfnt};
 
     const LTR: Direction = Direction::LeftToRight;
@@ -1669,11 +1669,11 @@ mod tests {
         }
         records.into_iter().for_each(|record| job.row.push(record));
         settle(&mut job);
-        let row = || (0..job.row.len()).map(|place| &job.row[place]);
-        let unsafe_before = |record: &Record| if record.is(history::UNSAFE) { '!' } else { '.' };
+        let row = (0..job.row.len()).map(|place| &job.row[place]);
+        let shown = |flag| if flag { '!' } else { '.' };
         (
-            row().map(|record| record.switches).collect(),
-            row().map(unsafe_before).collect(),
+            row.map(|record| record.switches).collect(),
+            job.row.flags().into_iter().map(shown).collect(),
         )
     }
 
