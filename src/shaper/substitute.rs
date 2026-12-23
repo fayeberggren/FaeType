@@ -186,8 +186,8 @@ fn reverse(
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::*;
     use super::substitute;
+    use crate::shaper::*;
     use crate::tables::tests::Bytes;
     use crate::test_fonts::bundled;
 
@@ -229,7 +229,7 @@ pub(super) mod tests {
                 switch: 0,
                 alternate: None,
             }],
-            ..super::super::tests::recipe()
+            ..crate::shaper::tests::recipe()
         };
         let (checked, mut scratch) = (Checked::default(), Scratch::default());
         let mut job = Job::new(&instance, &run, &[], &checked, &recipe, work, &mut scratch);

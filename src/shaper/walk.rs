@@ -104,13 +104,13 @@ pub(super) fn walk(job: &mut Job, entries: Range<u16>) {
 mod tests {
     use std::collections::HashMap;
 
-    use super::super::compare::tests::words;
-    use super::super::rules::tests::{Written, contexts, delta, with};
-    use super::super::substitute::tests::{array, glyphs, ligatures, listing};
-    use super::super::syllable::tables::khmer;
-    use super::super::work::Work;
-    use super::super::*;
     use super::*;
+    use crate::shaper::compare::tests::words;
+    use crate::shaper::rules::tests::{Written, contexts, delta, with};
+    use crate::shaper::substitute::tests::{array, glyphs, ligatures, listing};
+    use crate::shaper::syllable::tables::khmer;
+    use crate::shaper::work::Work;
+    use crate::shaper::*;
 
     /// A recipe with an entry of `GSUB` for each lookup, on by these switches.
     /// The first `inside` keep to syllables.
@@ -128,7 +128,7 @@ mod tests {
             placing: switches.len() as u16,
             units: 0..inside,
             steps: steps.to_vec(),
-            ..super::super::tests::recipe()
+            ..crate::shaper::tests::recipe()
         }
     }
 

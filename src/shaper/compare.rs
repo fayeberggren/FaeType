@@ -484,9 +484,9 @@ pub(super) fn numbers(array: &[u8]) -> impl ExactSizeIterator<Item = u16> {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::substitute::tests::{array, at_work, input, listing};
-    use super::super::*;
     use super::*;
+    use crate::shaper::substitute::tests::{array, at_work, input, listing};
+    use crate::shaper::*;
     use crate::tables::layout::flag;
 
     pub fn words(numbers: &[u16]) -> Vec<u8> {

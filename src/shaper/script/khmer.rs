@@ -2,15 +2,15 @@
 
 use std::ops::Range;
 
-use super::super::recipe::{ask, plain};
-use super::super::row::Row;
-use super::super::syllable::kinds;
-use super::super::syllable::tables::khmer::kind::{CIRCLE, HALANT, LEFT, RA};
-use super::super::syllable::tables::khmer::{AUTOMATON, syllable};
-use super::super::{Job, Joiners, Part, Place, Reach, Shaper, Stage};
 use super::common::{FRONT, circles, inside, order, stage, switches, syllables};
+use crate::shaper::recipe::{ask, plain};
+use crate::shaper::row::Row;
+use crate::shaper::syllable::kinds;
+use crate::shaper::syllable::tables::khmer::kind::{CIRCLE, HALANT, LEFT, RA};
+use crate::shaper::syllable::tables::khmer::{AUTOMATON, syllable};
+use crate::shaper::{Job, Joiners, Part, Place, Reach, Shaper, Stage};
 
-pub static KHMER: Part = Part {
+pub(in crate::shaper) static KHMER: Part = Part {
     stages: &[
         Stage {
             asks: &[],
@@ -73,8 +73,8 @@ fn subscript_ra(row: &Row, places: Range<Place>) -> Range<Place> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::common::tests::check;
     use super::*;
+    use crate::shaper::script::common::tests::check;
 
     const PICKED: &[(&[u8; 4], char)] = &[(b"blwf", 'b'), (b"cfar", 'c'), (b"pref", 'p')];
 

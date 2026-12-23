@@ -3,9 +3,9 @@
 
 use std::ops::Range;
 
-use super::super::recipe::ask;
-use super::super::row::Row;
-use super::super::{Ask, Job, Joiners, Place, Reach, Record, Stage, history};
+use crate::shaper::recipe::ask;
+use crate::shaper::row::Row;
+use crate::shaper::{Ask, Job, Joiners, Place, Reach, Record, Stage, history};
 
 /// The rank of what [`order`] puts at the front, the last one first.
 pub const FRONT: u8 = 0;
@@ -135,13 +135,13 @@ pub fn last_first(row: &mut Row, places: Range<Place>, leads: impl Fn(&Record) -
 
 #[cfg(test)]
 pub mod tests {
-    use super::super::super::read::tests::{Reading, text};
-    use super::super::super::rules::tests::with;
-    use super::super::super::substitute::tests::glyphs;
-    use super::super::super::walk::substitutions;
-    use super::super::super::work::Work;
-    use super::super::super::{Part, Recipe, Setting, Shaper};
     use super::*;
+    use crate::shaper::read::tests::{Reading, text};
+    use crate::shaper::rules::tests::with;
+    use crate::shaper::substitute::tests::glyphs;
+    use crate::shaper::walk::substitutions;
+    use crate::shaper::work::Work;
+    use crate::shaper::{Part, Recipe, Setting, Shaper};
     use crate::tables::Tag;
 
     /// Lines of a text and its row behind the arrangement of `part`, in a font of

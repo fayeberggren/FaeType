@@ -1,17 +1,17 @@
 //! The part of the scripts that the Universal Shaping Engine serves
 //! (`clusters-of-letters.md`, Universal Shaping Engine).
 
-use super::super::recipe::{ask, plain};
-use super::super::row::Row;
-use super::super::syllable::kinds;
-use super::super::syllable::tables::universal::{AUTOMATON, kind, syllable};
-use super::super::{Job, Joiners, Part, Place, Reach, Record, Shaper, Stage, history};
 use super::common::{FRONT, circles, inside, is_plain, order, shift, stage, switches, syllables};
 use super::joining::forms;
+use crate::shaper::recipe::{ask, plain};
+use crate::shaper::row::Row;
+use crate::shaper::syllable::kinds;
+use crate::shaper::syllable::tables::universal::{AUTOMATON, kind, syllable};
+use crate::shaper::{Job, Joiners, Part, Place, Reach, Record, Shaper, Stage, history};
 use crate::tables::Tag;
 use crate::unicode::props::Script;
 
-pub static UNIVERSAL: Part = Part {
+pub(in crate::shaper) static UNIVERSAL: Part = Part {
     stages: &[
         // Of the direction, fractions and `rand`.
         stage(&[]),
@@ -236,11 +236,11 @@ fn goes_before(record: &Record) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::rules::tests::with;
-    use super::super::super::substitute::tests::glyphs;
-    use super::super::super::work::Work;
-    use super::super::super::{Home, Record};
     use super::*;
+    use crate::shaper::rules::tests::with;
+    use crate::shaper::substitute::tests::glyphs;
+    use crate::shaper::work::Work;
+    use crate::shaper::{Home, Record};
 
     /// Calls `then` with a letter syllable of glyphs of these kinds, `a` the
     /// first.
