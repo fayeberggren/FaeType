@@ -152,16 +152,8 @@ impl Table {
     #[inline(always)]
     pub(super) fn decode_at(&self, reader: &mut Reader, at: u32) -> Option<(Option<u16>, u32)> {
         reader.fill(at + MAX_LENGTH as u32);
-        loop {
-            let (symbol, length) = self.lookup(reader.peek(at));
-            if at + length <= reader.count() {
-                return Some((symbol, length));
-            }
-            // The input ended: pull what is needed, byte by byte.
-            if !reader.fill(reader.count() + 1) {
-                return None;
-            }
-        }
+        let (symbol, length) = self.lookup(reader.peek(at));
+        (at + length <= reader.count()).then_some((symbol, length))
     }
 }
 
