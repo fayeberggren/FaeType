@@ -100,7 +100,10 @@ impl Documents {
     /// parsed; `None` when either fails or passes a limit, [`MAX_READ`] and
     /// [`MAX_KEPT`] among them. O(n) for n decoded bytes, plus the parse.
     fn parse(&self, data: &[u8]) -> Option<SvgDocument> {
-        let limits = Limits::DEFAULT;
+        let limits = Limits {
+            input: Inflation::SVG.output as usize,
+            ..Limits::DEFAULT
+        };
         self.read(data.len() as u64)?;
         let decoded;
         let bytes = if data.starts_with(&[0x1f, 0x8b, 0x08]) {

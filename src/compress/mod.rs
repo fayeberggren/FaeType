@@ -79,8 +79,8 @@ impl Limits {
         blocks: u64::MAX,
     };
 
-    /// A gzip-compressed SVG-in-OpenType document: the SVG input limit of
-    /// 16 MiB.
+    /// A gzip-compressed SVG-in-OpenType document: 16 MiB, the most of one
+    /// that is not compressed too.
     pub const SVG: Limits = Limits {
         output: 16 << 20,
         window: 32 << 10,

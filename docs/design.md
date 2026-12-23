@@ -2870,7 +2870,7 @@ whole pixels over the sum of these values (`paint::blur`):
 
 | Limit | Value |
 |---|---|
-| Input | 16 MiB, after gunzipping an SVG-in-OpenType document |
+| Input | 256 MiB, or 16 MiB of an SVG-in-OpenType document, after gunzipping it |
 | Elements | 100.000 in the document. Also 100.000 drawn after references expand: each element counts each time it is drawn or read for one that is, as gradient stops and filter primitives are, whether it draws anything or not. Bounding boxes measure at most as many again, each element once for a viewport |
 | Path data | 64 MiB of outline commands, 28 bytes each and 8 more for an arc's cubic, for all the path data and points in the document, drawn or not |
 | Compiled picture | 64 MiB of ops, outlines, stops, and filter primitives with their inputs |
@@ -3021,7 +3021,7 @@ operations.
 up to about 1,9 bytes a pixel, which a photograph may pass, and none of
 4.096 × 4.096 does. A JPEG of 4.096 × 4.096 fits up to 0,7 bytes a pixel. A
 standalone document of 537 million units and 64 a byte draws as many photographs
-as its 16 MiB hold:
+as its 256 MiB hold, such as five of 50 megapixels at 40 MB each:
 
 | Image | Units a pixel, and more for each byte |
 |---|---|
@@ -3038,7 +3038,7 @@ A document costs what its images take and what its picture does, each up to its
 own limit ([Limits of a picture](#limits-of-a-picture)). The dearest images
 measured are those of one PNG, a pixel wide and 60.000 high, drawn at 600 sizes:
 a document of 100 kB takes 3,6 × 10¹⁰ instructions. Each byte of image data
-allows up to 4.400 more, so a document of 16 MiB up to 9 × 10¹⁰. A program that
+allows up to 4.400 more, so a document of 256 MiB up to 9 × 10¹¹. A program that
 draws documents it does not trust can lower that with `svg::Limits::input`.
 
 ## Unicode
