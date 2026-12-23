@@ -24,9 +24,9 @@
 //! does not resolve leaves the element unfiltered, as Filter Effects
 //! states, and a filter without primitives hides it.
 //!
-//! Under a rotation, skew, or flip, an element's filters run in an image
-//! of what the drawn pixels show of the filter region, whose pixels lie
-//! along the axes of user space, and which then draws in its place.
+//! Under a rotation or skew, an element's filters run in an image of what
+//! the drawn pixels show of the filter region, whose pixels lie along the
+//! axes of user space, and which then draws in its place.
 
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -1279,13 +1279,13 @@ impl<'a> Compiler<'a> {
             None => None,
         };
         // A filter works along the axes of user space. Where these do not
-        // run as the device's do, under a rotation, skew, or flip, the
-        // content draws into an image whose pixels lie along them, as many
-        // for a unit as the unit is long on the device, and that image then
-        // draws where the element stands.
+        // lie along the device's, under a rotation or skew, the content draws
+        // into an image whose pixels lie along them, as many for a unit as
+        // the unit is long on the device, and that image then draws where the
+        // element stands: nowhere, where a unit has no length.
         let m = state.transform;
         let (sx, sy) = (m[0].hypot(m[1]), m[2].hypot(m[3]));
-        let complex = m[1] != 0.0 || m[2] != 0.0 || m[0] <= 0.0 || m[3] <= 0.0;
+        let complex = m[1] != 0.0 || m[2] != 0.0 || m[0] == 0.0 || m[3] == 0.0;
         let filter_state = State {
             transform: match complex {
                 true => [sx, 0.0, 0.0, sy, 0.0, 0.0],

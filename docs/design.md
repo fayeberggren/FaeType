@@ -2827,9 +2827,9 @@ read as transparent.
 - A side less than 1/512 px from the edge of a pixel counts as on it, and an
   offset so near a whole number of pixels as that number, as rounding puts them
   there.
-- Under a rotation, skew, or flip, filters run in an image whose pixels lie along
-  the axes of user space, as many for a unit as the unit is long on the device.
-  That image then draws where the element stands.
+- Under a rotation or skew, filters run in an image whose pixels lie along the
+  axes of user space, as many for a unit as the unit is long on the device. That
+  image then draws where the element stands.
 
 **Blurs.** `feGaussianBlur` and the shadow of `feDropShadow` convolve
 premultiplied colours, along each axis on its own, with the Gaussian's values at

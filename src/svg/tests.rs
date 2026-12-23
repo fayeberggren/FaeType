@@ -1630,6 +1630,27 @@ fn a_flood_paints_nothing_only_where_the_document_itself_leaves_it_clear() {
     assert!(paints(r#"flood-color="var(--color0)""#));
 }
 
+#[test]
+fn a_flipped_element_is_filtered_on_the_device_s_pixels() {
+    let flipped = |transform: &str, sides: &str, deviation: f64| {
+        doc(&format!(
+            r##"<filter id="f" x="-1" y="-1" width="3" height="3"><feOffset dx="2" dy="1"/>
+                 <feGaussianBlur stdDeviation="{deviation}"/></filter>
+               <rect {sides} fill="#08f" transform="{transform}" filter="url(#f)"/>"##
+        ))
+    };
+    // The picture turned by half a turn shows it as one that is not flipped,
+    // its sides as sharp.
+    let sides = r#"x="3.25" y="4.5" width="6" height="7""#;
+    let drawn = |transform| draw(&flipped(transform, sides, 1.0), 20, 20);
+    let mut turned = drawn("matrix(-1 0 0 -1 20.5 20.5)");
+    turned.pixels = turned.pixels.rchunks(4).flatten().copied().collect();
+    assert!(turned == drawn("translate(-.5 -.5)"));
+    // It takes no image, so no more memory than another.
+    let page = flipped("matrix(-1 0 0 -1 20 20)", r#"width="20" height="20""#, 0.01);
+    assert!(work_at(&page, 4096).is_ok());
+}
+
 /// The pixels of `part` in `whole`, a picture from the origin.
 fn cut_out(whole: &Picture, part: Raster) -> Picture {
     let (x, y) = (part.x as usize, part.y as usize);
