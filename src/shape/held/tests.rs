@@ -806,3 +806,17 @@ fn a_face_lets_go_of_what_was_longest_unused() {
     assert!(catch_unwind(panics).is_err());
     assert!(fill(15, 0, alone) < 1000);
 }
+
+#[test]
+fn a_box_counts_what_it_has_from_the_start() {
+    let entry = |number: u32| Entry {
+        switches: 1 << (number % 32),
+        ..crate::shape::tests::recipe().entries[0].clone()
+    };
+    let recipe = Recipe {
+        entries: (0..6400).map(entry).collect(),
+        ..crate::shape::tests::recipe()
+    };
+    // For each 64 entries, 32 kinds of switches with a word of bits each.
+    assert!(Held::new(&recipe, BYTES).bytes() > 100 * 32 * 12);
+}

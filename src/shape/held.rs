@@ -36,6 +36,8 @@ pub(super) struct Held {
     turns: Vec<Turns>,
     /// Room for a set at work.
     spare: Vec<u32>,
+    /// The bytes of all but `pairs`, `sets` and `idle`.
+    fixed: usize,
     /// The bytes that it may hold.
     most: usize,
 }
@@ -99,12 +101,19 @@ impl Held {
             }
             turns
         });
+        let turns: Vec<_> = turns.collect();
+        let switched = |its: &Turns| size_of_val(&its.switched[..]);
+        // A set has two words for each 64 entries.
+        let each = size_of::<Turns>() + 2 * size_of::<u32>();
         let seed = Seed::new();
         let mut held = Held {
             pairs: Ledger::new(seed),
             sets: Sets::new(seed, 2 * turns.len()),
             idle: Vec::new(),
-            turns: turns.collect(),
+            fixed: size_of::<Held>()
+                + turns.len() * each
+                + turns.iter().map(switched).sum::<usize>(),
+            turns,
             spare: Vec::new(),
             most,
         };
@@ -113,7 +122,7 @@ impl Held {
     }
 
     pub fn bytes(&self) -> usize {
-        self.pairs.bytes() + self.sets.bytes() + size_of_val(&self.idle[..])
+        self.fixed + self.pairs.bytes() + self.sets.bytes() + size_of_val(&self.idle[..])
     }
 
     /// Whether anything more may be kept, if the run may still learn.
