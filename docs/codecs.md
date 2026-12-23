@@ -24,7 +24,7 @@ with `LimitExceeded` instead of exhausting memory or time.
 | DEFLATE (RFC 1951), zlib (RFC 1950), gzip (RFC 1952) | WOFF tables, PNG, gzip-compressed SVG-in-OpenType documents | Huffman codes decoded by a 10-bit primary table and secondary tables; an 8-byte bit buffer refilled without branches; matches copied with a fast path for overlapping ones |
 | Brotli (RFC 7932) | WOFF2 | Context modelling, the static dictionary with its transforms, and metablocks |
 | CRC-32 | PNG chunks, gzip streams | Eight bytes at a time through tables (slice-by-8) |
-| SHA-256 | The golden coverage hashes of the font-corpus tests ([Tests](design.md#tests)) | FIPS 180-4, tested with its published vectors |
+| SHA-256 | The colour bitmap tests, to compare a strike's images with their recorded hashes ([Testing](testing.md#suites)) | FIPS 180-4, tested with its published vectors |
 | Adler-32 | zlib streams | Running sums, reduced modulo 65.521 every 5.552 bytes, the most that cannot overflow 32 bits |
 
 Each stream decoder's `decompress(input, output)` returns a

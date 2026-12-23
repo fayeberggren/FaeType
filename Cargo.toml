@@ -40,6 +40,10 @@ name = "raster"
 harness = false
 
 [[test]]
+name = "golden"
+harness = false
+
+[[test]]
 name = "font_fuzz"
 harness = false
 

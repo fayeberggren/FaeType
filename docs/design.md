@@ -3386,15 +3386,14 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   FæType departs from HarfBuzz, the test lists each such glyph with its reason.
   KaTeX's WOFF and WOFF2 fonts decode to exactly the glyphs, advances, and
   character mapping of their TTF builds.
-- **Outlines and grid fitting:** Google Fonts and Noto (every script, colour
-  emoji in COLRv1 and CBDT forms), the fonts of a default Arch Linux install,
-  and fuzz findings, fetched by pinned revision into `target/data/`. Every
-  glyph at three sizes and both grid-fitting modes is compared against golden
-  coverage stored as one SHA-256 per glyph, so the repository holds hashes
-  rather than renders of fonts it may not redistribute, with images kept only
-  for the sample of each script that a person reviews and for every changed
-  golden. GPU coverage matches the CPU executor's bit for bit, including at
-  the coordinate extremes.
+- **Golden coverage:** every glyph of a corpus at three sizes, unfitted,
+  grid-fitted, and in colour, against recorded hashes of its pixels. The corpus
+  is pinned by revision. It holds a font of every script that Noto covers,
+  TrueType, CFF, and CFF2 outlines, variable faces at three locations, and
+  colour glyphs in COLRv1 and CBDT form
+  ([Testing](testing.md#golden-coverage)). The repository keeps the hashes, and
+  no picture of a font. GPU coverage matches the CPU executor's bit for bit,
+  including at the coordinate extremes.
 - **SIMD:** every kernel that the test machine's CPU supports, called directly,
   gives the scalar reference's result bit for bit, on the corpus and on fuzzed
   coverage buffers, on x86-64 and AArch64.
