@@ -33,8 +33,7 @@ use faetype::face::{Face, FaceInstance};
 use faetype::shape::{
     Direction, Feature, Run, ShapedRun, is_default_ignorable, native_direction, shape,
 };
-use faetype::tables::cff::{Cff, Index};
-use faetype::tables::{Tag, u16_at};
+use faetype::tables::Tag;
 use faetype::unicode::props::{self, Script};
 
 use super::common::number;
@@ -177,149 +176,15 @@ const EXCLUDED_OPTIONS: &[(&str, &str)] = &[
     ("--direction=B", "vertical layout (design.md, Tests)"),
 ];
 
-/// Glyph names: `post`'s, else the CFF charset's, else, also for an empty
-/// name, `gidN`, as `hb-shape` prints them.
-struct Names {
-    names: Vec<Option<String>>,
-}
-
-impl Names {
-    /// O(glyphs + post and CFF strings).
-    fn new(face: &Face, mac: &[String], standard: &[String]) -> Names {
-        let count = usize::from(face.glyph_count);
-        let font = face.font();
-        let mut names = vec![None; count];
-        if let Some(post) = font.table(Tag::new(b"post")) {
-            post_names(post, mac, &mut names);
-        }
-        if names.iter().all(Option::is_none) {
-            if let Some(cff) = font.table(Tag::new(b"CFF ")) {
-                cff_names(cff, standard, &mut names);
-            }
-        }
-        Names { names }
-    }
-
-    fn get(&self, glyph: u16) -> String {
-        match self.names.get(usize::from(glyph)) {
-            Some(Some(name)) if !name.is_empty() => name.clone(),
-            _ => format!("gid{glyph}"),
-        }
-    }
-}
-
-/// `post` formats 1 and 2. O(glyphs + strings).
-fn post_names(post: &[u8], mac: &[String], names: &mut [Option<String>]) {
-    let version = faetype::tables::u32_at(post, 0).unwrap_or(0);
-    match version {
-        0x0001_0000 => {
-            for (glyph, name) in names.iter_mut().enumerate().take(mac.len()) {
-                *name = Some(mac[glyph].clone());
-            }
-        }
-        0x0002_0000 => {
-            let Ok(count) = u16_at(post, 32) else { return };
-            let count = usize::from(count);
-            let mut strings = Vec::new();
-            let mut at = 34 + 2 * count;
-            while let Some(&length) = post.get(at) {
-                let Some(bytes) = post.get(at + 1..at + 1 + usize::from(length)) else {
-                    break;
-                };
-                strings.push(String::from_utf8_lossy(bytes).into_owned());
-                at += 1 + usize::from(length);
-            }
-            for (glyph, name) in names.iter_mut().enumerate().take(count) {
-                let Ok(index) = u16_at(post, 34 + 2 * glyph) else {
-                    break;
-                };
-                let index = usize::from(index);
-                *name = if index < 258 {
-                    mac.get(index).cloned()
-                } else {
-                    strings.get(index - 258).cloned()
-                };
-            }
-        }
-        _ => {}
-    }
-}
-
-/// A name-keyed CFF's charset names. O(glyphs).
-fn cff_names(cff: &[u8], standard: &[String], names: &mut [Option<String>]) {
-    let Ok(parsed) = Cff::parse(cff, false) else {
-        return;
+/// The names of `face`'s glyphs as `hb-shape` prints them, `gidN` for one it
+/// does not name. O(g + b) for g glyphs and names of b bytes together.
+fn glyph_names(face: &Face) -> Vec<String> {
+    let names = face.glyph_names();
+    let name = |glyph| match names.as_ref().and_then(|names| names.name(glyph)) {
+        Some(name) => String::from_utf8_lossy(name).into_owned(),
+        None => format!("gid{glyph}"),
     };
-    if parsed.cid || parsed.charset < 3 && parsed.charset != 0 {
-        return;
-    }
-    let header = usize::from(cff[2]);
-    let strings = (|| {
-        let (_, at) = Index::parse(cff, header, false).ok()?;
-        let (_, at) = Index::parse(cff, at, false).ok()?;
-        Index::parse(cff, at, false).ok()
-    })();
-    let Some((strings, _)) = strings else { return };
-    let name_of = |sid: u16| -> Option<String> {
-        let sid = usize::from(sid);
-        if sid < standard.len() {
-            return Some(standard[sid].clone());
-        }
-        let bytes = strings.get(cff, (sid - standard.len()) as u32).ok()?;
-        Some(String::from_utf8_lossy(bytes).into_owned())
-    };
-    let count = names.len();
-    let mut sids = vec![0u16; count];
-    if parsed.charset == 0 {
-        for (glyph, sid) in sids.iter_mut().enumerate() {
-            *sid = glyph as u16;
-        }
-    } else {
-        let at = parsed.charset as usize;
-        let Some(&format) = cff.get(at) else { return };
-        let mut glyph = 1;
-        let mut at = at + 1;
-        while glyph < count {
-            match format {
-                0 => {
-                    let Ok(sid) = u16_at(cff, at) else { break };
-                    sids[glyph] = sid;
-                    glyph += 1;
-                    at += 2;
-                }
-                1 | 2 => {
-                    let Ok(first) = u16_at(cff, at) else { break };
-                    let left = if format == 1 {
-                        cff.get(at + 2).map(|&b| usize::from(b))
-                    } else {
-                        u16_at(cff, at + 2).ok().map(usize::from)
-                    };
-                    let Some(left) = left else { break };
-                    at += if format == 1 { 3 } else { 4 };
-                    for k in 0..=left {
-                        if glyph >= count {
-                            break;
-                        }
-                        sids[glyph] = first.wrapping_add(k as u16);
-                        glyph += 1;
-                    }
-                }
-                _ => return,
-            }
-        }
-    }
-    for (name, sid) in names.iter_mut().zip(sids) {
-        *name = name_of(sid);
-    }
-}
-
-/// The quoted strings of HarfBuzz's `HB_STR("...")` lists. O(text).
-fn hb_strings(text: &str) -> Vec<String> {
-    text.lines()
-        .filter_map(|line| line.trim().strip_prefix("HB_STR(\""))
-        .filter_map(|rest| rest.strip_suffix("\")"))
-        .map(str::to_string)
-        .collect()
+    (0..face.glyph_count).map(name).collect()
 }
 
 /// A test line's options.
@@ -452,24 +317,22 @@ fn split_options(text: &str) -> Vec<String> {
 }
 
 /// A face of the suite and its glyph names.
-type Loaded = (Arc<Face>, Arc<Names>);
+type Loaded = (Arc<Face>, Arc<Vec<String>>);
 
 /// The faces of the suite, by file and index, and their glyph names.
+#[derive(Default)]
 struct Fonts {
     faces: HashMap<(PathBuf, u32), Option<Loaded>>,
-    mac: Vec<String>,
-    standard: Vec<String>,
 }
 
 impl Fonts {
     fn get(&mut self, path: &Path, index: u32) -> Option<Loaded> {
-        let (mac, standard) = (&self.mac, &self.standard);
         self.faces
             .entry((path.to_path_buf(), index))
             .or_insert_with(|| {
                 let bytes = fs::read(path).ok()?;
                 let face = Arc::new(Face::parse(Cow::Owned(bytes), index).ok()?);
-                let names = Arc::new(Names::new(&face, mac, standard));
+                let names = Arc::new(glyph_names(&face));
                 Some((face, names))
             })
             .clone()
@@ -511,7 +374,7 @@ fn only_unsafe_to_break(text: &str) -> String {
 /// `scale` 65.536ths of a font unit. O(glyphs).
 fn serialize(
     shaped: &ShapedRun,
-    names: &Names,
+    names: &[String],
     options: &Options,
     cluster_of: &dyn Fn(u32) -> u32,
     instance: &FaceInstance,
@@ -529,7 +392,10 @@ fn serialize(
         if options.no_glyph_names {
             write!(out, "{}", glyph.glyph).unwrap();
         } else {
-            out.push_str(&names.get(glyph.glyph));
+            match names.get(usize::from(glyph.glyph)) {
+                Some(name) => out.push_str(name),
+                None => _ = write!(out, "gid{}", glyph.glyph),
+            }
         }
         if !options.no_clusters {
             write!(out, "={}", cluster_of(glyph.cluster)).unwrap();
@@ -803,23 +669,12 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str, checked: bool) -> Outcome
 pub fn run() -> ExitCode {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/data/harfbuzz");
     let data = root.join("test/shape/data");
-    let (Ok(mac), Ok(standard)) = (
-        fs::read_to_string(root.join("src/hb-ot-post-macroman.hh")),
-        fs::read_to_string(root.join("src/hb-ot-cff1-std-str.hh")),
-    ) else {
-        println!("shaping: not run: harfbuzz is missing (tools/fetch-data.sh harfbuzz fetches it)");
-        return ExitCode::SUCCESS;
-    };
     if !data.is_dir() {
-        println!("shaping: not run: harfbuzz/test/shape/data is missing");
+        println!("shaping: not run: harfbuzz is missing (tools/fetch-data.sh harfbuzz fetches it)");
         return ExitCode::SUCCESS;
     }
     let filter = std::env::args().nth(1);
-    let mut fonts = Fonts {
-        faces: HashMap::new(),
-        mac: hb_strings(&mac),
-        standard: hb_strings(&standard),
-    };
+    let mut fonts = Fonts::default();
     let (mut passed, mut failed, mut skipped) =
         (Vec::new(), Vec::new(), HashMap::<String, usize>::new());
     let own = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/shaping");

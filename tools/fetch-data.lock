@@ -65,9 +65,8 @@ languages        file  9e583287b2e690a9fbb6c82d432f3a699eb32e4bfdaae4a3a832d1fa9
 
 # HarfBuzz at the commit docs/design.md's limits cite: its API test fonts, small
 # TrueType, CFF, CFF2, and variable faces for tests/outlines.rs and
-# tests/font_fuzz.rs; its shaping test data for tests/shaping/, with the
-# standard Macintosh and CFF glyph names that suite prints glyphs by.
-harfbuzz         git   ed51d202cfd0c29372d3ee056eb0dc715688a410                          https://github.com/harfbuzz/harfbuzz  /COPYING /test/api/fonts/ /test/shape/data/ /src/hb-ot-post-macroman.hh /src/hb-ot-cff1-std-str.hh
+# tests/font_fuzz.rs; its shaping test data for tests/shaping/.
+harfbuzz         git   ed51d202cfd0c29372d3ee056eb0dc715688a410                          https://github.com/harfbuzz/harfbuzz  /COPYING /test/api/fonts/ /test/shape/data/
 
 # KaTeX 0.16.22's fonts, each in TTF, WOFF, and WOFF2, for the container
 # tests of tests/outlines.rs and the WOFF seeds of tests/font_fuzz.rs.
