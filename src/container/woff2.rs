@@ -333,58 +333,49 @@ fn reconstruct_glyf(data: &[u8], loca_length: u32) -> Result<Rebuilt> {
     for size in &mut sizes {
         *size = reader.u32()? as usize;
     }
+    if loca_length as usize != (glyphs + 1) * if long { 4 } else { 2 } {
+        return Err(Error::Malformed("WOFF2 loca length"));
+    }
+    let mut streams = [Reader::new(&[]); 7];
+    for (stream, size) in streams.iter_mut().zip(sizes) {
+        *stream = Reader::new(reader.bytes(size)?);
+    }
+    let overlap = if options & 1 != 0 {
+        Some(reader.bytes(glyphs.div_ceil(8))?)
+    } else {
+        None
+    };
     let [
         contours,
         points,
         flags,
-        glyph_stream,
+        glyph_data,
         composites,
-        boxes,
+        mut boxes,
         instructions,
-    ] = sizes;
-    if loca_length as usize != (glyphs + 1) * if long { 4 } else { 2 } {
-        return Err(Error::Malformed("WOFF2 loca length"));
-    }
-    let mut at = reader.offset();
-    let mut stream = |size: usize| -> Result<&[u8]> {
-        let bytes = slice(data, at, size)?;
-        at += size;
-        Ok(bytes)
-    };
-    let contour_stream = stream(contours)?;
-    let point_stream = stream(points)?;
-    let flag_stream = stream(flags)?;
-    let glyph_data = stream(glyph_stream)?;
-    let composite_stream = stream(composites)?;
-    let box_stream = stream(boxes)?;
-    let instruction_stream = stream(instructions)?;
-    let overlap = if options & 1 != 0 {
-        Some(stream(glyphs.div_ceil(8))?)
-    } else {
-        None
-    };
+    ] = streams;
     let bitmap_size = 4 * glyphs.div_ceil(32);
-    if box_stream.len() < bitmap_size || contour_stream.len() < 2 * glyphs {
+    if boxes.remaining() < bitmap_size || contours.remaining() < 2 * glyphs {
         return Err(Error::Malformed("WOFF2 glyf streams"));
     }
-    let mut streams = Streams {
-        contours: Reader::new(contour_stream),
-        points: Reader::new(point_stream),
-        flags: Reader::new(flag_stream),
-        glyphs: Reader::new(glyph_data),
-        composites: Reader::new(composite_stream),
-        boxes: Reader::new(&box_stream[bitmap_size..]),
-        box_bitmap: &box_stream[..bitmap_size],
-        instructions: Reader::new(instruction_stream),
-        overlap,
-    };
     // Each glyph's header, padding, and instruction length, and per point
     // at most a flag and two words, bound the output before it is made.
     let bound = 13 * glyphs as u64
-        + 2 * points as u64
-        + instructions as u64
-        + 5 * flags as u64
-        + composites as u64;
+        + 2 * points.remaining() as u64
+        + instructions.remaining() as u64
+        + 5 * flags.remaining() as u64
+        + composites.remaining() as u64;
+    let mut streams = Streams {
+        contours,
+        points,
+        flags,
+        glyphs: glyph_data,
+        composites,
+        box_bitmap: boxes.bytes(bitmap_size)?,
+        boxes,
+        instructions,
+        overlap,
+    };
     if bound > Limits::FONT.output {
         return Err(Error::Limit("decoded font size"));
     }
