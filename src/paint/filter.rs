@@ -9,13 +9,13 @@
 //! its inputs, the source, its alpha, or an earlier primitive's result,
 //! converted into the colour space it operates in, linear light or
 //! sRGB-encoded values, as `color-interpolation-filters` selects; a flood
-//! is produced in sRGB-encoded values and an offset keeps its input's
-//! space. Results are premultiplied colour clamped to 0 to 1; the last
-//! primitive's result, converted to the picture's space, is the group's
-//! content.
+//! is produced in sRGB-encoded values and an offset by whole pixels keeps
+//! its input's space. Results are premultiplied colour clamped to 0 to 1;
+//! the last primitive's result, converted to the picture's space, is the
+//! group's content.
 //!
 //! Blurs are Gaussian to a fifth of a step of 8 bits (`paint::blur`), and
-//! offsets whole device pixels.
+//! offsets by a fraction of a pixel bilinear.
 //!
 //! Each image holds only the pixels where it may be other than transparent
 //! and what reads it uses it: the pixels used of the filter's result, moved
@@ -95,15 +95,15 @@ pub enum Operator {
 pub enum Kind {
     /// `feGaussianBlur`, σ per axis in device pixels.
     Blur { input: Input, sigma: [f64; 2] },
-    /// `feOffset`, in whole device pixels.
-    Offset { input: Input, offset: [i32; 2] },
+    /// `feOffset`, in device pixels.
+    Offset { input: Input, offset: [f64; 2] },
     /// `feDropShadow`: the input over its alpha blurred, offset, and
     /// filled with a straight sRGB-encoded colour whose alpha includes
     /// `flood-opacity`.
     DropShadow {
         input: Input,
         sigma: [f64; 2],
-        offset: [i32; 2],
+        offset: [f64; 2],
         color: Color,
     },
     /// `feFlood`: a straight sRGB-encoded colour whose alpha includes
@@ -193,7 +193,7 @@ impl Filter {
             let clear = [0.0; 4];
             let painted = match &primitive.kind {
                 Kind::Blur { input, sigma } => Blur::new(*sigma).around(of(input)),
-                Kind::Offset { input, offset } => of(input).moved(*offset),
+                Kind::Offset { input, offset } => onto(of(input), *offset),
                 Kind::DropShadow {
                     input,
                     sigma,
@@ -201,7 +201,7 @@ impl Filter {
                     ..
                 } => {
                     let shadow = Blur::new(*sigma).around(of(input));
-                    of(input).union(&shadow.intersect(&region).moved(*offset))
+                    of(input).union(&onto(shadow.intersect(&region), *offset))
                 }
                 Kind::Flood { .. } => region,
                 Kind::Composite {
@@ -266,18 +266,15 @@ impl Filter {
             };
             match &primitive.kind {
                 Kind::Blur { input, sigma } => read(input, Blur::new(*sigma).around(target)),
-                Kind::Offset { input, offset } => {
-                    read(input, target.moved(offset.map(i32::saturating_neg)));
-                }
+                Kind::Offset { input, offset } => read(input, under(target, *offset)),
                 Kind::DropShadow {
                     input,
                     sigma,
                     offset,
                     ..
                 } => {
-                    let shadow = target.moved(offset.map(i32::saturating_neg));
                     read(input, target);
-                    read(input, Blur::new(*sigma).around(shadow));
+                    read(input, Blur::new(*sigma).around(under(target, *offset)));
                 }
                 kind => inputs(kind).iter().for_each(|input| read(input, target)),
             }
@@ -392,9 +389,14 @@ impl Canvas {
         let mut images = Images::new(source, filter);
         for (index, primitive) in filter.primitives.iter().enumerate() {
             // Also for a result that is not used here, so that what else reads
-            // the images reads the same bits wherever it is. An offset and a
-            // pass keep their input's space.
-            if !matches!(primitive.kind, Kind::Offset { .. } | Kind::Pass { .. }) {
+            // the images reads the same bits wherever it is. An offset by
+            // whole pixels and a pass keep their input's space.
+            let keeps = match primitive.kind {
+                Kind::Offset { offset, .. } => steps(offset).count() == 1,
+                Kind::Pass { .. } => true,
+                _ => false,
+            };
+            if !keeps {
                 for input in inputs(&primitive.kind) {
                     if let Some(image) = images.colors_mut(input) {
                         self.convert(image, primitive.space)?;
@@ -466,6 +468,25 @@ impl Canvas {
         Ok(plane)
     }
 
+    /// The colours of `reader` over `window` once moved by `offset`, their
+    /// bytes charged. O(p) for its p pixels.
+    fn moved(
+        &mut self,
+        reader: Reader,
+        offset: [f64; 2],
+        window: Bounds,
+    ) -> Result<Plane<Block>, Error> {
+        let mut plane = self.plane(window)?;
+        for ([dx, dy], share) in steps(offset) {
+            let add = move |sum: Pixel, p: Pixel| std::array::from_fn(|c| sum[c] + p[c] * share);
+            plane.map(|y| {
+                let row = reader.row(y.saturating_sub(dy));
+                move |x, sum| sum.zip(&row(x.saturating_sub(dx)), add)
+            });
+        }
+        Ok(plane)
+    }
+
     /// The result of `filter`'s primitive `index` over `target`, before it is
     /// clamped. O(p) for each input over the p pixels.
     fn primitive(
@@ -483,27 +504,17 @@ impl Canvas {
                 let plane = self.blur(images.reader(*input), *sigma, target)?;
                 Image { plane, space }
             }
-            Kind::Offset { input, offset } => {
-                let [dx, dy] = *offset;
-                let reader = images.reader(*input);
-                let mut plane = self.plane(target)?;
-                plane.map(|y| {
-                    let row = reader.row(y.saturating_sub(dy));
-                    move |x, _| row(x.saturating_sub(dx))
-                });
-                let space = own(*input);
-                Image { plane, space }
-            }
+            Kind::Offset { input, offset } => Image {
+                plane: self.moved(images.reader(*input), *offset, target)?,
+                space: own(*input),
+            },
             Kind::DropShadow {
                 input,
                 sigma,
                 offset,
                 color,
             } => {
-                let [dx, dy] = *offset;
-                let shadowed = target
-                    .moved([dx, dy].map(i32::saturating_neg))
-                    .intersect(&Bounds::new(filter.region));
+                let shadowed = under(target, *offset).intersect(&Bounds::new(filter.region));
                 let reader = images.reader(*input);
                 let alpha = Reader {
                     alpha: true,
@@ -512,10 +523,13 @@ impl Canvas {
                 let mut shadow = self.blur(alpha, *sigma, shadowed)?;
                 let flood = premultiply(*color, space);
                 shadow.map(|_| |_, block| block.map(|[.., a]| flood.map(|v| v * fraction(a))));
-                let mut plane = self.read(reader, target)?;
-                plane.map(|y| {
-                    let row = shadow.row(y.saturating_sub(dy));
-                    move |x, block| block.onto(&row.from(x.saturating_sub(dx)), Mode::SourceOver)
+                let below = Reader {
+                    plane: Some(&shadow),
+                    alpha: false,
+                };
+                let mut plane = self.moved(below, *offset, target)?;
+                combine(&mut plane, reader, |below, p| {
+                    p.onto(&below, Mode::SourceOver)
                 });
                 self.release(shadow.bytes());
                 Image { plane, space }
@@ -615,6 +629,33 @@ fn combine(plane: &mut Plane<Block>, reader: Reader, mix: impl Fn(Block, Block) 
         let row = reader.row(y);
         move |x, block| mix(block, row(x))
     });
+}
+
+/// The whole offsets next to `offset`, two along an axis on which it lies
+/// between them, each with the share of a colour that moves by it, greater the
+/// nearer it is. The shares sum to 1. NaN moves nothing. O(1).
+fn steps(offset: [f64; 2]) -> impl Iterator<Item = ([i32; 2], f32)> {
+    let [x, y] = offset.map(|v| {
+        let past = fraction((v - v.floor()) as f32);
+        let whole = v.floor() as i32;
+        [(whole, 1.0 - past), (whole.saturating_add(1), past)]
+    });
+    let across = move |(y, down): (i32, f32)| x.map(|(x, right)| ([x, y], right * down));
+    y.into_iter()
+        .flat_map(across)
+        .filter(|(_, share)| *share > 0.0)
+}
+
+/// The pixels that those of `bounds` show in once moved by `offset`. O(1).
+fn onto(bounds: Bounds, offset: [f64; 2]) -> Bounds {
+    let moved = steps(offset).map(|(by, _)| bounds.moved(by));
+    moved.fold(Bounds::EMPTY, |all, moved| all.union(&moved))
+}
+
+/// The pixels that show in those of `bounds` once moved by `offset`. O(1).
+fn under(bounds: Bounds, offset: [f64; 2]) -> Bounds {
+    let moved = steps(offset).map(|(by, _)| bounds.moved(by.map(i32::saturating_neg)));
+    moved.fold(Bounds::EMPTY, |all, moved| all.union(&moved))
 }
 
 /// The inputs `kind` reads. O(inputs).

@@ -512,6 +512,16 @@ const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
         ],
     ),
     (
+        "resvg cuts an offset to whole pixels; the renderer mixes the pixels that it lies \
+         between, and its pictures are byte for byte those of the rectangle drawn where the \
+         offset moves it",
+        Some(255),
+        &[
+            "filters/feOffset/fractional-offset",
+            "filters/feOffset/with-primitiveUnits=objectBoundingBox",
+        ],
+    ),
+    (
         "properties outside the design's list: transform in a style declaration, and \
          background-color",
         Some(255),

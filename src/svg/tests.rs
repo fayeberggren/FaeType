@@ -1340,6 +1340,52 @@ fn runs_filters() {
 }
 
 #[test]
+fn an_offset_between_pixels_mixes_those_it_lies_between() {
+    let filtered = |effect: &str, content: &str| {
+        let svg = doc(&format!(
+            r##"<filter id="f" filterUnits="userSpaceOnUse" x="-20" y="-20" width="60"
+                 height="60">{effect}</filter><g filter="url(#f)">{content}</g>"##
+        ));
+        draw(&svg, 20, 20)
+    };
+    let pixel = r#"<rect x="8" y="8" width="1" height="1"/>"#;
+    let offset =
+        |dx: &str, dy: &str| filtered(&format!(r#"<feOffset dx="{dx}" dy="{dy}"/>"#), pixel);
+    // Three quarters and a quarter across, and a half each down.
+    let moved = offset("2.25", "-2.5");
+    let shares = [(10, 96), (11, 32)];
+    let mut left = moved.clone();
+    for (x, y, share) in [5, 6]
+        .into_iter()
+        .flat_map(|y| shares.map(|(x, a)| (x, y, a)))
+    {
+        assert_eq!(at(&moved, x, y), [0, 0, 0, share], "{x}, {y}");
+        left.pixels[4 * (y * 20 + x) as usize + 3] = 0;
+    }
+    assert!(left.pixels.iter().all(|&v| v == 0));
+    // A shadow without a blur is its input's alpha moved so.
+    let shadow = filtered(
+        r#"<feDropShadow stdDeviation="0" dx="2.25" dy="-2.5"/>"#,
+        pixel,
+    );
+    assert_eq!(at(&shadow, 10, 5), [0, 0, 0, 96]);
+    assert_eq!(at(&shadow, 11, 6), [0, 0, 0, 32]);
+    // White and black mix to half the light, or half the encoded value.
+    let pair = r#"<rect width="8" height="20" fill="white"/><rect x="8" width="8" height="20"/>"#;
+    let edge = |dx: &str, space: &str| {
+        let effect = format!(r#"<feOffset dx="{dx}" color-interpolation-filters="{space}"/>"#);
+        filtered(&effect, pair)
+    };
+    for (space, grey) in [("linearRGB", 188), ("sRGB", 128)] {
+        let mixed = at(&edge(".5", space), 8, 9);
+        assert_eq!(mixed, [grey, grey, grey, 255], "{space}");
+    }
+    // Whole but for the rounding of a length: it leaves black black.
+    assert!(edge("2.001", "linearRGB") == edge("2", "linearRGB"));
+    assert!(edge("1.999", "linearRGB") == edge("2", "linearRGB"));
+}
+
+#[test]
 fn a_filter_region_holds_every_pixel_it_covers_in_part() {
     // The columns, and the rows, that a flood paints over a region or a
     // subregion of each side given.

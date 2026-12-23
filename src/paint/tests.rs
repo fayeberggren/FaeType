@@ -1713,7 +1713,7 @@ fn counting_takes_the_work_drawing_takes() {
         filter::Kind::Pass { input },
         filter::Kind::Offset {
             input,
-            offset: [3, -2],
+            offset: [3.0, -2.25],
         },
         filter::Kind::ColorMatrix {
             input,
@@ -1732,7 +1732,7 @@ fn counting_takes_the_work_drawing_takes() {
         filter::Kind::DropShadow {
             input,
             sigma: [1.0, 4.0],
-            offset: [2, 2],
+            offset: [2.5, 2.0],
             color,
         },
     ];
@@ -1830,7 +1830,7 @@ fn filters_charge_the_work_and_the_memory_they_take() {
     let shadow = |input, sigma| Kind::DropShadow {
         input,
         sigma,
-        offset: [0; 2],
+        offset: [0.0; 2],
         color: [0.1, 0.2, 0.3, 0.8],
     };
     let flood = Kind::Flood {
@@ -2072,7 +2072,7 @@ fn filters(region: [i32; 4]) -> Vec<Filter> {
     let shadow = |sigma| Kind::DropShadow {
         input: source,
         sigma,
-        offset: [6, -5],
+        offset: [6.25, -5.0],
         color: [0.1, 0.2, 0.3, 0.8],
     };
     let flood = Kind::Flood {
@@ -2092,7 +2092,7 @@ fn filters(region: [i32; 4]) -> Vec<Filter> {
         vec![shadow([0.7, 1.2])],
         two(Kind::Offset {
             input: last,
-            offset: [-9, 7],
+            offset: [-9.0, 7.5],
         }),
         two(Kind::Composite {
             input: source,
@@ -2415,7 +2415,12 @@ fn a_blur_of_any_deviation_draws_over_any_region() {
     for region in regions {
         for sigma in odd.into_iter().zip(odd.into_iter().cycle().skip(3)) {
             for sigma in [[sigma.0, sigma.1], [sigma.1, sigma.0]] {
-                for offset in [[0; 2], [least, most], [-7, least]] {
+                for offset in [
+                    [0.0; 2],
+                    [least.into(), most.into()],
+                    [-7.5, f64::NEG_INFINITY],
+                    [f64::NAN, 1e30],
+                ] {
                     let input = Input::Source;
                     let color = [0.1, 0.2, 0.3, 0.8];
                     let shadow = Kind::DropShadow {

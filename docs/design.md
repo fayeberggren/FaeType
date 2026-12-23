@@ -2944,11 +2944,14 @@ its input through. BackgroundImage, BackgroundAlpha, FillPaint, and StrokePaint
 read as transparent.
 
 - Blurs are Gaussian (below).
-- Offsets are whole device pixels.
+- An offset by a fraction of a pixel mixes the nearest pixels bilinearly, in the
+  primitive's colour space.
 - A filter's region and its primitives' subregions hold every pixel that they
-  cover in part (Filter Effects 1, section 9.4). A side less than 1/512 px past
-  the edge of a pixel counts as on it, as rounding puts it there. A region may
-  have any size ([Limits of a picture](#limits-of-a-picture)).
+  cover in part (Filter Effects 1, section 9.4). A region may have any size
+  ([Limits of a picture](#limits-of-a-picture)).
+- A side less than 1/512 px from the edge of a pixel counts as on it, and an
+  offset so near a whole number of pixels as that number, as rounding puts them
+  there.
 - Under a rotation, skew, or flip, filters run in an image whose pixels lie along
   the axes of user space, as many for a unit as the unit is long on the device.
   That image then draws where the element stands.

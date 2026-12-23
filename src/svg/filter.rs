@@ -10,12 +10,11 @@
 //! device pixel that they cover in part. A standard deviation is a length
 //! along an axis of user space, so it scales by the length that a unit of
 //! that axis has on the device, and an offset by the transform's linear
-//! part, truncated to whole device pixels. An `in` names the closest
-//! preceding `result` of that name; a missing or forward one reads as if
-//! absent: the previous result, or SourceGraphic for the first primitive.
-//! BackgroundImage, BackgroundAlpha, FillPaint, and StrokePaint read as
-//! transparent, and a primitive this renderer does not implement passes
-//! its input through.
+//! part. An `in` names the closest preceding `result` of that name; a
+//! missing or forward one reads as if absent: the previous result, or
+//! SourceGraphic for the first primitive. BackgroundImage,
+//! BackgroundAlpha, FillPaint, and StrokePaint read as transparent, and a
+//! primitive this renderer does not implement passes its input through.
 
 use std::mem::size_of;
 use std::sync::Arc;
@@ -45,8 +44,9 @@ fn pixels(rect: [f64; 4], m: &Affine) -> [i32; 4] {
 
 /// `v`, or the whole number of pixels less than 1/512 from it. Lengths come
 /// from decimals and `f32` points, so one meant to be whole may miss it by a
-/// little, which must not add a pixel that hardly any of a region covers. Of
-/// so little of a pixel its colour takes at most 1/512. O(1).
+/// little, which must neither add a pixel that hardly any of a region covers
+/// nor mix pixels under an offset. Of so little of a pixel its colour takes at
+/// most 1/512. O(1).
 fn on_grid(v: f64) -> f64 {
     let whole = v.round();
     if (v - whole).abs() < 1.0 / 512.0 {
@@ -113,7 +113,7 @@ impl Compiler<'_> {
             let by = [dx * scale_x, dy * scale_y];
             let v = apply(&[m[0], m[1], m[2], m[3], 0.0, 0.0], by);
             let limit = f64::from(1 << 24);
-            v.map(|v| v.clamp(-limit, limit) as i32)
+            v.map(|v| on_grid(v).clamp(-limit, limit))
         };
         let mut steps: Vec<Step> = Vec::new();
         // The last primitive so far of each result name.
