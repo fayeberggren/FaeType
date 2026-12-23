@@ -5,6 +5,8 @@
 //! A machine works on the row in its own processing order: the row is turned
 //! for one that runs backwards. So "before" is always at the lower place.
 
+use std::collections::VecDeque;
+use std::mem::take;
 use std::ops::{Range, RangeInclusive};
 
 use super::row::Row;
@@ -201,6 +203,10 @@ impl Morx {
                         place: 0,
                         mark: None,
                         end: 0,
+                        order: VecDeque::new(),
+                        joined: 0,
+                        waiting: Vec::new(),
+                        awaited: 0,
                         stack: Vec::new(),
                     };
                     if !run.wakes() {
@@ -731,6 +737,16 @@ struct Run<'m, 'r> {
     mark: Option<Place>,
     /// Behind the last glyph to rearrange, or 0 for none.
     end: Place,
+    /// How a range is rearranged, which the row learns once another is marked:
+    /// where each glyph stands in the row now, or nothing if none has moved. All
+    /// up to `joined` becomes one cluster.
+    order: VecDeque<Place>,
+    joined: Place,
+    /// Lists that go beside the marked glyph once another is marked, and whether
+    /// each goes before it.
+    waiting: Vec<(bool, &'m [u8])>,
+    /// The number of their glyphs.
+    awaited: usize,
     /// The glyphs pushed, places rising. The glyphs of a range are one cluster:
     /// it begins at the glyph and ends behind the last one joined to it.
     stack: Vec<Range<Place>>,
@@ -810,14 +826,16 @@ impl Run<'_, '_> {
         let mut state = 0;
         loop {
             let row = &*self.row;
-            if state == 0 {
-                let moves = |&place: &Place| self.sieves[0].may_hold(row[place].glyph);
-                self.place = (self.place..row.len()).find(moves).unwrap_or(row.len());
+            let mut current = self.current();
+            let moves = |&place: &Place| self.sieves[0].may_hold(row[place].glyph);
+            if state == 0 && current < row.len() && !moves(&current) {
+                self.place = (self.place + 1..row.len()).find(moves).unwrap_or(row.len());
+                current = self.place;
             }
             let ends = self.place == row.len();
             let class = match ends {
                 true => class::END,
-                false => (self.listed(row[self.place].glyph)).unwrap_or(class::UNLISTED),
+                false => (self.listed(row[current].glyph)).unwrap_or(class::UNLISTED),
             };
             let entry = self.entry(state, class);
             if self.place > 0 && !ends && !self.may_break(state, class, entry) {
@@ -832,6 +850,7 @@ impl Run<'_, '_> {
                 Kind::Insertion => new = self.insert(entry),
             }
             if ends {
+                self.settle();
                 return;
             }
             state = entry.next;
@@ -841,11 +860,32 @@ impl Run<'_, '_> {
         }
     }
 
+    /// Where the current glyph stands in the row.
+    fn current(&self) -> Place {
+        let place = self.order.get(self.place - self.mark.unwrap_or(0));
+        *place.unwrap_or(&self.place)
+    }
+
+    /// Does what waits until another glyph is marked, so that a mark far behind
+    /// costs its way once. O(from the mark to the current glyph + new glyphs).
+    fn settle(&mut self) {
+        let mark = self.mark.unwrap_or(0);
+        if !self.order.is_empty() {
+            self.row.one_cluster(mark..self.joined);
+            self.row.reorder(mark, &take(&mut self.order));
+        }
+        for (before, glyphs) in take(&mut self.waiting) {
+            self.place += insert_beside(self.row, mark, before, glyphs);
+        }
+        self.awaited = 0;
+    }
+
     /// Marks the ends of a range, and rearranges what lies between (MR1 to
-    /// MR7). O(range), or up to the current glyph if that lies further.
+    /// MR7). O(glyphs that are new in the range).
     fn rearrange(&mut self, entry: Entry) {
         let here = self.row.len().min(self.place + 1);
         if entry.has(flag::MARK) {
+            self.settle();
             self.mark = Some(self.place);
         }
         if entry.has(flag::LAST) {
@@ -858,16 +898,21 @@ impl Run<'_, '_> {
         if moved == 0 || end < first + moved || self.work.spent() {
             return;
         }
-        let row = &mut *self.row;
-        row.one_cluster(first..end.max(here));
-        row.rotate(first..end, back.len());
-        row.rotate(first..end - back.len(), end - first - moved);
-        if front == "DC" {
-            row.rotate(first..first + 2, 1);
-        }
-        if back == "BA" {
-            row.rotate(end - 2..end, 1);
-        }
+        let order = &mut self.order;
+        order.extend(first + order.len()..end);
+        self.joined = here;
+        let count = order.len();
+        let named = |letter| match letter {
+            'A' => order[0],
+            'B' => order[1],
+            'C' => order[count - 2],
+            _ => order[count - 1],
+        };
+        let [front, back] = [front, back].map(|side| side.chars().map(named).collect::<Vec<_>>());
+        order.drain(..back.len());
+        order.truncate(count - moved);
+        (front.into_iter().rev()).for_each(|place| order.push_front(place));
+        order.extend(back);
     }
 
     /// Replaces the marked glyph and the current one, or at the end of the text
@@ -940,7 +985,7 @@ impl Run<'_, '_> {
 
     /// Inserts a list beside the marked glyph and one beside the current one
     /// (MI1 to MI12). Gives how many new glyphs a step goes past that advances
-    /// (MI5). O(new glyphs + from the mark to the current glyph).
+    /// (MI5). O(new glyphs).
     fn insert(&mut self, entry: Entry) -> usize {
         let [for_current, for_marked] = entry.indices;
         // Two bytes a glyph; nothing if it leads outside.
@@ -952,15 +997,25 @@ impl Run<'_, '_> {
         let current = list(for_current, entry.flags >> 5 & 0x1F);
         let marked = list(for_marked, entry.flags & 0x1F);
         // An entry that would pass the limit of glyphs does nothing at all.
-        let glyphs = self.row.len() + (current.len() + marked.len()) / 2;
-        if !self.work.allows(glyphs) {
+        let glyphs = self.awaited + (current.len() + marked.len()) / 2;
+        if !self.work.allows(self.row.len() + glyphs) {
             return 0;
+        }
+        if entry.has(flag::MARK) {
+            self.settle();
         }
         let (mark, place) = (self.mark.unwrap_or(0), self.place);
         if for_marked != NONE {
             self.row.flag(mark..self.row.len().min(place + 1));
         }
-        self.place += insert_beside(self.row, mark, entry.has(flag::MARKED_BEFORE), marked);
+        if !marked.is_empty() {
+            self.waiting.push((entry.has(flag::MARKED_BEFORE), marked));
+            self.awaited += marked.len() / 2;
+        }
+        // The current glyph moves along at once if it is the marked one (MI10).
+        if entry.has(flag::MARK) || mark == place {
+            self.settle();
+        }
         // The mark is where the current glyph was (MI9).
         if entry.has(flag::MARK) {
             self.mark = Some(place);
@@ -2070,7 +2125,7 @@ mod tests {
     }
 
     /// Subtables of all kinds that act all over a text of `ab`, each by itself.
-    fn busy() -> [Part; 7] {
+    fn busy() -> [Part; 9] {
         let push = flag::MARK | flag::LIGATE;
         let chained = [('a', 0, 0), ('a', 0, LAST)];
         [
@@ -2095,6 +2150,20 @@ mod tests {
             ),
             inserting(flag::CURRENT_BEFORE | 2 << 5 | 1, 0, 1, "XYZ"),
             inserting(flag::MARKED_BEFORE | 1, NONE, 0, "X"),
+            // A range that grows, and a mark that stays behind.
+            machine(
+                REARRANGE,
+                "ab",
+                &["000011"; 2],
+                &[PASS, [0, flag::LAST | 7, 0, 0]],
+                &[],
+            ),
+            insertion(
+                "ab",
+                &["000010", "000010", "033332"],
+                &[PASS, MARK, [2, 1 << 5 | 1, 0, 1], [2, 0, NONE, NONE]],
+                "XY",
+            ),
         ]
     }
 

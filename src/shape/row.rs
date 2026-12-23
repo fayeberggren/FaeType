@@ -3,10 +3,12 @@
 //! a record; what others may write has a function here.
 //!
 //! Clusters rise along the row, or fall where the run is shaped against its
-//! script. Every function but [`Row::arrange`] and [`Row::reverse`] keeps that
-//! order. A record doesn't always know its cluster: ask [`Row::cluster`].
+//! script. Every function but [`Row::arrange`], [`Row::reorder`] and
+//! [`Row::reverse`] keeps that order. A record doesn't always know its cluster:
+//! ask [`Row::cluster`].
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::mem::take;
 use std::ops::{Index, Range};
 
@@ -761,6 +763,20 @@ impl<'a> Row<'a> {
         self.edit(places.len());
         self.touch(places.clone());
         self.slice(places).rotate_left(count);
+    }
+
+    /// Puts the glyphs of the places `order` in that order from `start` on, where
+    /// they all stood in another. The clusters go along, as in [`Row::arrange`].
+    /// O(order).
+    pub fn reorder(&mut self, start: Place, order: &VecDeque<Place>) {
+        let places = start..start + order.len();
+        self.edit(places.len());
+        self.settle(start);
+        self.touch(places.clone());
+        let ordered: Vec<Record> = order.iter().map(|&place| self[place]).collect();
+        for (place, record) in places.zip(ordered) {
+            *self.record(place) = record;
+        }
     }
 
     /// Turns `places` round. The clusters go along, as in [`Row::arrange`].

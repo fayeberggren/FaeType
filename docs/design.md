@@ -652,7 +652,9 @@ that passes over a glyph reads that record and at most a mark filtering set.
   rules of clusters, flags, ligatures, and hidden characters each stand in one
   place.
 - **An edit costs what it changes.** The vector has a gap that goes along with
-  the edits, so a pass with any number of them moves each record once.
+  the edits, so a pass with any number of them moves each record once. A machine
+  of `morx` can come back to its mark from any distance, so what it inserts and
+  rearranges there waits until it sets another.
 - **An edit is made whole or not at all.** It is charged to the run's
   [work](#work-and-its-limits) before it begins.
 - **A search passes over a glyph once.** While a lookup is at work, the row knows
