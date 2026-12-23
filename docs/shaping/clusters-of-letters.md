@@ -869,7 +869,10 @@ features gets no forms, though its letters are flagged all the same. In addition
 - **Flags.** Where a letter joins the next, or an Alaph's form depends on the
   next, the range from the letter through the next letter, marks between them
   included, is flagged. If that next one is context, the range goes to the end
-  of the run. Context before the run's first glyph flags nothing. In a run that is
+  of the run. Context before the run's first glyph flags nothing, unless five or
+  more T characters stand between its letter and the first one of the run. A line
+  that is cut before that one no longer sees the letter, so the range from the
+  start of the run through it is flagged (`F`). In a run that is
   [turned round](run.md#directions), a grapheme can hold two characters that are
   not T, beside the joiners that [go before it](run.md#joiners-in-a-turned-run):
   a letter and a spacing mark of another script, or a ZWJ and such a mark. The

@@ -2,7 +2,7 @@
 //! parts of Arabic and Syriac, and the forms of letters, which other scripts have
 //! too.
 
-use std::mem::{swap, take};
+use std::mem::take;
 use std::ops::Range;
 
 use crate::shape::Joiners::{SteppedOver, ZwjSeen};
@@ -13,7 +13,7 @@ use crate::shape::recipe::{ask, plain};
 use crate::shape::row::Row;
 use crate::shape::script::common::stage;
 use crate::shape::{
-    Ask, Direction, Home, Job, Part, Place, Record, ShapedGlyph, Shaper, Stage, history,
+    Ask, CONTEXT, Direction, Home, Job, Part, Place, Record, ShapedGlyph, Shaper, Stage, history,
 };
 use crate::unicode::props::GeneralCategory::{Lm, Lo, Nd, Nl, No, Sc, Sk, Sm, So};
 use crate::unicode::props::{JoiningGroup, JoiningType, Properties, Script, get};
@@ -112,10 +112,11 @@ pub(in crate::shape) fn joins(script: Script) -> bool {
 /// laid over the switches. O(glyphs).
 pub(in crate::shape) fn forms(job: &mut Job) {
     let switches = FORMS.map(|tag| job.recipe.setting(tag).map_or(0, |its| its.switch));
-    let [mut first, mut last] = [nearest(before(job.run)), nearest(behind(job.run))];
+    let mut sides = [nearest(before(job.run)), nearest(behind(job.run))];
     if job.turned() {
-        swap(&mut first, &mut last);
+        sides.reverse();
     }
+    let [(passed, first), (_, last)] = sides;
     let mut waiting = Waiting {
         letter: first,
         forms: [LetterForm::None; 2],
@@ -133,6 +134,15 @@ pub(in crate::shape) fn forms(job: &mut Job) {
     }
     waiting.meet(last, end, row, &switches, selectors);
     row.flag(waiting.start..end);
+    // Past a context's length of marks, a line that is cut before the first letter
+    // doesn't see the one before the run.
+    let marks = (0..end)
+        .take_while(|&at| get(row[at].character).joining_type == JoiningType::T)
+        .count();
+    let joins = first.joining_type != JoiningType::U;
+    if joins && (1..end).contains(&marks) && marks + passed >= CONTEXT {
+        row.flag(0..marks + 1);
+    }
     if job.turned() {
         flag_pairs(&mut job.row);
     }
@@ -215,12 +225,12 @@ fn switch_selectors(row: &mut Row, places: Range<Place>, switch: u32) {
 }
 
 /// The first of `context` that joining doesn't pass over, or a character that
-/// doesn't join. O(1), as a context is short.
+/// doesn't join, behind how many. O(1), as a context is short.
 #[inline(never)]
-fn nearest(context: impl Iterator<Item = char>) -> &'static Properties {
-    let mut letters = context.map(get);
-    let found = letters.find(|letter| letter.joining_type != JoiningType::T);
-    found.unwrap_or(get('\0'))
+fn nearest(context: impl Iterator<Item = char>) -> (usize, &'static Properties) {
+    let mut letters = context.map(get).enumerate();
+    let found = letters.find(|(_, letter)| letter.joining_type != JoiningType::T);
+    found.unwrap_or((0, get('\0')))
 }
 
 /// The forms of `letter` behind `before`: without a letter behind it that joins
@@ -416,6 +426,11 @@ mod tests {
             // The context joins, but only what stands behind it is tied to it.
             (Script::Arabic, "\u{628}\u{64E}", "64E 628 64E AD", "\u{64E}\u{627}", ". M . .!"),
             (Script::Arabic, "\u{628}", "64E 64E", "\u{628}", ". ."),
+            // From the fifth mark on, a line that begins with the letter would lose
+            // the one before the run.
+            (Script::Arabic, "\u{628}\u{64E}", "64E 64E 64E 628", "", ". . . F"),
+            (Script::Arabic, "\u{628}\u{64E}", "64E 64E 64E 64E 628", "", ". . . . F!"),
+            (Script::Arabic, "\u{20}\u{64E}", "64E 64E 64E 64E 628", "", ". . . . O"),
             (Script::Arabic, "\u{628}\u{200C}", "628", " \u{628}", "O"),
             // Alaph, behind each kind of letter.
             (Script::Syriac, "", "712 710 20 712 710 712", "", "I F! . I 5! O!"),

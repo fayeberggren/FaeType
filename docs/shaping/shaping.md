@@ -218,6 +218,7 @@ Here HarfBuzz's output is not the reference. A comment that begins with
 | `init` and `stch` | Unassigned and private-use characters neither continue a word nor stand under a stretched mark | Nobody knows what they are |
 | [Stretching](clusters-of-letters.md#stretching) | Copies are bounded by the glyph limit alone, pieces without width are drawn once, and left to right is the mirror image of right to left | A mark covers its text whatever the length, on either side alike |
 | Context rules of format 3 when a letter's form is tested | The first glyph is tested [exactly](clusters-of-letters.md#forms-that-the-font-gives-a-letter) | The rule names its glyphs |
+| A letter [joined](clusters-of-letters.md#joining-forms) to one before the run, across five marks or more | It is flagged | The break is unsafe: a run sees five characters before it |
 | Marks 10EF4, 10EF6 and 10EF9 | They are [modifier combining marks](clusters-of-letters.md#order-of-arabic-marks) | Unicode 18 has them so |
 | **`morx`** | | |
 | Vertical forms (G3) | They are on in a vertical run | `vert` is on there too |
