@@ -2879,6 +2879,20 @@ fn a_box_breaks_reorders_and_widens_as_unicode_and_css_say() {
 }
 
 #[test]
+fn a_box_stands_only_in_a_span_whose_style_has_one() {
+    // The second span's U+FFFC is a character, which another face draws.
+    let faces = ['a', '\u{fffc}'].map(|c| mapping(&[(c, c, 1)]));
+    let plain = style(&[&faces[0], &faces[1]], 100.0);
+    let mut held = plain.clone();
+    held.inline_box = Some(low(3.0));
+    let spans = [(0..1, held), (1..4, plain)].map(|(range, style)| StyleSpan { range, style });
+    let (cache, flow) = (&mut ShapeCache::new(), ParagraphStyle::default());
+    let layout = ParagraphLayout::new(cache, "a\u{fffc}", &spans, &flow);
+    assert_eq!(boxes(&layout), [[]]);
+    assert_eq!(placed(&layout), [[(1, 0.0), (1, 50.0)]]);
+}
+
+#[test]
 fn boxes_in_a_row_take_letter_spacing_as_one_character() {
     let [mono, ..] = faces();
     let mut style = style(&[&mono], MONO);

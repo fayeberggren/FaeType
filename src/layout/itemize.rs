@@ -334,9 +334,12 @@ impl<'a> Itemizer<'a> {
                 let [first, next] = [first, span].map(|span| &spans[span].styled.style);
                 alike = first.shapes_like(next);
             }
-            let is_box = c == BOX && spans[span].styled.style.inline_box.is_some();
+            let holds_box = |span: usize| spans[span].styled.style.inline_box.is_some();
+            let is_box = c == BOX && holds_box(span);
             let alone = is_box || c == '\t';
-            let apart = after_alone || alone || flags[start] & MANDATORY != 0;
+            // A U+FFFC without a box is no item of a span before it that has one.
+            let boxless = c == BOX && holds_box(first);
+            let apart = after_alone || alone || boxless || flags[start] & MANDATORY != 0;
             after_alone = alone;
             let run = items.last().filter(|last| last.level == level);
             let joins = run.is_some() && alike && !apart;
