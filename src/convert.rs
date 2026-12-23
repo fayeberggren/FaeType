@@ -35,7 +35,7 @@ use crate::container::{self, Sfnt};
 use crate::tables::cff::Cff;
 use crate::tables::glyf::{self, Packed};
 use crate::tables::glyph_names::{self, MACINTOSH};
-use crate::tables::{Error, Result, Tag, name, round, u16_at};
+use crate::tables::{Error, Result, Tag, name, round, u16_at, var};
 use charstrings::{Charstrings, Drawing};
 use shape::Glyphs;
 use truetype::{Contours, Variations};
@@ -463,7 +463,8 @@ fn to_cff(face: &Sfnt, work: &mut u64, losses: &mut Vec<Loss>) -> Result<Outline
         let (regions, axes) = (&glyphs.regions, glyphs.axes);
         add(CFF2, cff::cff2(charstrings, units, &store, regions, axes)?);
         let [advances, origins, heights] = rows;
-        if !face.tables.contains_key(&HVAR) {
+        let own = face.tables.get(&HVAR);
+        if !own.is_some_and(|own| var::Metrics::new(own).is_ok()) {
             add(HVAR, metrics[0].metrics([advances], regions, axes));
         }
         if vertical {
@@ -746,6 +747,19 @@ mod tests {
         let back = convert(&data, Outlines::TrueType).unwrap();
         assert_eq!(back.losses, [Loss::Hints]);
         assert!(!read(&back.data)[0].tables.contains_key(&cvt));
+    }
+
+    #[test]
+    fn broken_tables_that_a_face_can_do_without_are_no_error() {
+        let there = convert(REGULAR, Outlines::Cff).unwrap();
+        for (data, to) in [(REGULAR, Outlines::Cff), (&there.data, Outlines::TrueType)] {
+            let mut face = read(data).remove(0);
+            for tag in [VHEA, VMTX, VORG, Tag::new(b"fvar"), GVAR, HVAR, VVAR] {
+                face.tables.insert(tag, Cow::Owned(vec![0]));
+            }
+            let data = container::write(&[face]).unwrap();
+            assert!(convert(&data, to).is_ok());
+        }
     }
 
     #[test]

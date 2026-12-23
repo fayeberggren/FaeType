@@ -256,14 +256,15 @@ impl<'a> Glyphs<'a> {
         let mut count = glyph_count(required(b"maxp", "no maxp table")?)?;
         let hhea = Header::parse(required(b"hhea", "no hhea table")?)?;
         let hmtx = Metrics::new(required(b"hmtx", "no hmtx table")?, hhea.metrics)?;
-        let vmtx = match (table(b"vhea"), table(b"vmtx")) {
-            (Some(vhea), Some(vmtx)) => Some(Metrics::new(vmtx, Header::parse(vhea)?.metrics)?),
-            _ => None,
-        };
-        let axes = match table(b"fvar") {
-            Some(fvar) => Fvar::parse(fvar)?.axes.len(),
-            None => 0,
-        };
+        // Of the others, those that cannot be read are as good as missing, as
+        // for `crate::face::Face`.
+        let vmtx = table(b"vhea").zip(table(b"vmtx"));
+        let vmtx = vmtx.and_then(|(vhea, vmtx)| {
+            let vhea = Header::parse(vhea).ok()?;
+            Metrics::new(vmtx, vhea.metrics).ok()
+        });
+        let fvar = table(b"fvar").and_then(|fvar| Fvar::parse(fvar).ok());
+        let axes = fvar.map_or(0, |fvar| fvar.axes.len());
         let varied = |tag| table(tag).filter(|_| axes > 0);
         let source = if cff {
             let (data, cff2) = match table(b"CFF2") {
@@ -271,18 +272,17 @@ impl<'a> Glyphs<'a> {
                 None => (required(b"CFF ", "no CFF table")?, false),
             };
             let cff = Cff::parse(data, cff2)?;
-            let store = cff.variation_store(data).map(Store::new).transpose()?;
+            let store = cff.variation_store(data).filter(|_| axes > 0);
             let vvar = varied(b"VVAR").filter(|_| vmtx.is_some());
+            let metrics = |table: &'a [u8]| var::Metrics::new(table).ok();
             Source::Cff {
                 data,
                 cff,
-                store: store.filter(|_| axes > 0),
-                vorg: table(b"VORG").map(Vorg::new).transpose()?,
-                metrics: [
-                    varied(b"HVAR").map(var::Metrics::new).transpose()?,
-                    vvar.map(var::Metrics::new).transpose()?,
-                ],
-                origins: vvar.and_then(var::Metrics::origins),
+                store: store.and_then(|store| Store::new(store).ok()),
+                vorg: table(b"VORG").and_then(|vorg| Vorg::new(vorg).ok()),
+                metrics: [varied(b"HVAR").and_then(metrics), vvar.and_then(metrics)],
+                origins: (vvar.filter(|vvar| metrics(vvar).is_some()))
+                    .and_then(var::Metrics::origins),
                 scratch: Box::default(),
             }
         } else {
@@ -301,7 +301,7 @@ impl<'a> Glyphs<'a> {
                 hmtx,
                 vmtx,
                 vertical: (hhea.ascender, hhea.descender),
-                gvar: (varied(b"gvar").map(|gvar| Gvar::new(gvar, axes))).transpose()?,
+                gvar: varied(b"gvar").and_then(|gvar| Gvar::new(gvar, axes).ok()),
             };
             Source::Glyf {
                 source,
