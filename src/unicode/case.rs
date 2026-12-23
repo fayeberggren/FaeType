@@ -29,7 +29,9 @@ pub fn to_titlecase(text: &str, language: &str) -> String {
     let mut words = segment::words(text).peekable();
     let mut titled = true;
     map(text, language, |at, c| {
-        titled &= words.next_if_eq(&at).is_none();
+        if words.next_if_eq(&at).is_some() {
+            titled = false;
+        }
         if titled {
             return Some(Kind::Lower);
         }
