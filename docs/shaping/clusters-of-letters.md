@@ -785,8 +785,10 @@ is *broken*, and gets a circle.
 
 ### Moves of USE
 
-**What features change.** `rphf` is on at the first glyph if that is an R, and
-otherwise at the first three, a circle included. `pref` is on at all.
+**What features change.** `pref` is on at all glyphs, and `rphf` at the first
+three, a circle included, as the page has it. A repha is made of a letter and its
+halant, and the third glyph leaves room for a CS before them or for a nukta or a
+joiner with them. Where the first glyph is an R, `rphf` is on at that one alone.
 
 - The first glyph of a syllable that `rphf` replaced, in whatever way, becomes an
   R, whoever turned the feature on there. (`F` where a caller asks for `rphf` on
