@@ -1,13 +1,10 @@
 //! Regenerates the committed Unicode tables in `src/unicode/tables/` from
 //! the Unicode Character Database and ICU's dictionary sources, the
 //! language tag table in `src/shape/tables/` from HarfBuzz's
-//! `hb-ot-tag-table.hh`, the Universal Shaping Engine's category overrides
-//! there from Microsoft's font-tools, and the codes of Windows 3.1's Arabic
-//! font pages in `src/tables/cmap/` from HarfBuzz's
-//! `ArabicPUASimplified.txt` and `ArabicPUATraditional.txt`; the UCD, ICU's
-//! sources, HarfBuzz's, and Microsoft's `tools/fetch-data.sh ucd icu
-//! harfbuzz ms-font-tools` fetches into `target/data/` (`docs/testing.md`,
-//! Test data).
+//! `hb-ot-tag-table.hh`, and the Universal Shaping Engine's category overrides
+//! there from Microsoft's font-tools; the UCD, ICU's sources, HarfBuzz's, and
+//! Microsoft's `tools/fetch-data.sh ucd icu harfbuzz ms-font-tools` fetches into
+//! `target/data/` (`docs/testing.md`, Test data).
 //!
 //! Usage: `cargo run -p ucd-gen [--check]`. With `--check` it writes
 //! nothing and fails when a committed table differs from what the data
@@ -18,7 +15,6 @@ mod case;
 mod dictionary;
 mod normalize;
 mod props;
-mod pua;
 mod segment;
 mod tags;
 mod trie;
@@ -69,14 +65,6 @@ fn generate(root: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     files.push((
         root.join("src/shape/tables/language.rs"),
         tags::generate(&harfbuzz("hb-ot-tag-table.hh")?)?.into_bytes(),
-    ));
-    files.push((
-        root.join("src/tables/cmap/arabic.rs"),
-        pua::generate(
-            &harfbuzz("ArabicPUASimplified.txt")?,
-            &harfbuzz("ArabicPUATraditional.txt")?,
-        )?
-        .into_bytes(),
     ));
     files.push((
         root.join("src/shape/tables/universal.rs"),

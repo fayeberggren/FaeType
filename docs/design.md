@@ -179,7 +179,7 @@ its encoding, its font page, in the high byte of `fsSelection` in a version 0
 | Font page | Second lookup |
 |---|---|
 | 0, none | At U+F000 plus the code point, as above |
-| 0xB2, Simplified Arabic, and 0xB3, Traditional Arabic | At the private-use code that HarfBuzz's table for the page gives the character (`src/tables/cmap/arabic.rs`) |
+| 0xB2, Simplified Arabic, and 0xB3, Traditional Arabic | At the private-use code that Microsoft's [Legacy Arabic Font Encodings](https://learn.microsoft.com/en-us/typography/legacy/legacy_arabic_fonts) gives the character, a letter in its isolated form; an ASCII mark that has its glyph there at the code of its own byte (`src/tables/cmap/arabic.rs`) |
 | Any other | None |
 
 ### `BASE`: baselines

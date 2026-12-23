@@ -292,7 +292,7 @@ fn lookup(data: &[u8], offset: usize, format: u16, c: u32) -> Result<Option<u16>
 /// walk repeat code points. O(s + n) for s segments or groups and n code
 /// points of formats 0, 6, and 10 and of format 4 segments with glyph
 /// arrays; format 4 segments without one, and format 12 and 13 groups, take
-/// O(1) each, and each of a font page's at most 268 characters O(log s).
+/// O(1) each, and each of a font page's at most 253 characters O(log s).
 pub fn coverage(data: &[u8], choice: &Choice, glyph_count: u16, mut cover: impl FnMut(u32, u32)) {
     let Some((offset, format, how)) = choice.subtable else {
         return;
@@ -794,6 +794,7 @@ mod tests {
             (0xb100, None, None),
         ] {
             let choice = choose(&data, page).unwrap();
+            assert!(private_codes(choice.subtable.unwrap().2).is_sorted());
             assert_eq!(glyph(&data, &choice, 0x20), space, "{page:x}");
             assert_eq!(glyph(&data, &choice, 0x627), alef, "{page:x}");
             // A code itself maps under each.
