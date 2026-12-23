@@ -140,8 +140,7 @@ full reset leaves freed video memory uncleared until a reboot.
 | `tests/svg.rs` | resvg's test documents against its reference images, within the tolerances of design.md's [Tests](design.md#tests), and against the limits ([below](#real-fonts-against-the-limits)). HarfBuzz's SVG-in-OpenType fonts. Pictures drawn from a document's list of shapes | `resvg`, `harfbuzz`, `lucide` |
 | `tests/svg_fuzz.rs` | SVG parsing, drawing, and lists of shapes on mutated documents from fixed seeds | `resvg` |
 | `tests/bitmaps.rs` | CBDT and sbix strike records against fontTools, and strike choice, pixels, and placement | `harfbuzz`, the derived `bitmaps` |
-| `tests/shaping.rs` | Shaping against HarfBuzz's expected output | `harfbuzz` |
-| `tests/shaper.rs` | The same of `faetype::shaper`, also against the cases of `tests/data/shaping/`, and that a run cut before any cluster without `unsafe_to_break` gives the same glyphs | `harfbuzz`, `tests/data/shaping/` |
+| `tests/shaping.rs`, `tests/shaper.rs` | Shaping against the output that the cases expect ([below](#the-shapers-cases)), and in `tests/shaper.rs` that a run cut before any cluster without `unsafe_to_break` gives the same glyphs | `harfbuzz`, `tests/data/shaping/` |
 | `tests/hostile/` | Shaping with fonts built in code to make it slow: the glyphs and, where the instruction counter opens, that a character retires no more instructions as the text grows or the font asks for more | None |
 | `tests/layout.rs` | Paragraph layout ([below](#layout)) | `ucd`, `emoji`, `noto-emoji`, `harfbuzz`, `tests/fonts/` |
 | `tests/simd.rs` | Every SIMD kernel that the CPU runs against the scalar reference ([below](#simd-kernels)) | `harfbuzz`, `katex`, `color-fonts`, `noto-emoji`, `tests/fonts/` |
@@ -223,6 +222,49 @@ tags and scripts with the reference tool's reading of the table.
 builds through the atlas, which must give what drawing it directly gives. The
 first 8 of each build whose 300 px pictures pass an atlas entry must be kept as
 images.
+
+### The shaper's cases
+
+A case is a line `font;options;text;expected`: a font's path, options of
+HarfBuzz's program `hb-shape`, code points, and what that program prints. It
+passes when FæType's result, printed in the same way, is the same text. In place
+of the output, `[]` stands for a run without glyphs, and `*` asks only that
+shaping ends.
+
+The cases are HarfBuzz's own test data and those of `tests/data/shaping/`, whose
+fonts have a few glyphs each:
+
+| Folder | Shows | Written by |
+|---|---|---|
+| `engine`, `rules` | [`engine.md`](shaping/engine.md) | `make.lua` there |
+| `apple` | [`apple.md`](shaping/apple.md) | `make.lua` there |
+| `more` | More of `engine.md`, `run.md`, and `clusters-of-letters.md` | `make.lua` there |
+| `run` | [`run.md`](shaping/run.md), also with fonts of HarfBuzz's test data | Hand |
+| `letters` | [`clusters-of-letters.md`](shaping/clusters-of-letters.md) | Hand |
+
+Above each group stands the label of its rule, or its document and section. The
+expected output is what HarfBuzz 15.2.0 prints, unless the line above begins
+with `# FæType's own:`. There FæType
+[differs](shaping/shaping.md#where-fætype-differs), and the output follows by
+hand from the rule that the line names.
+
+To change or add a case of a folder with a `make.lua`, edit its script, write
+the folder anew, and compare all cases with HarfBuzz again. `compare.lua` prints
+each one that differs without saying so, or says so and does not:
+
+```sh
+LC_ALL=C lua tests/data/shaping/engine/make.lua <hb-shape 15.2.0>
+LC_ALL=C lua tests/data/shaping/compare.lua <hb-shape 15.2.0> target/data/harfbuzz
+```
+
+No case shows these rules of `engine.md`: P10, W5, the exact limits, and that
+the glyph of a sequence of one is no piece (R4). Nor does one show a run without
+a language for G2 of `apple.md`.
+
+In running text the differences are rare. HarfBuzz with nearly all of them built
+in gave another result for 37 of 28.362.690 runs (295.738 texts in 557
+languages, in each of 887 installed faces that can draw them): 36 differed in
+their flags (C6), and one in a dotted circle, in Chakma.
 
 ### Layout
 
@@ -335,7 +377,7 @@ Third-party material that FæType contains is listed with its licence in
 | `tests/fonts/ComicNeue-Regular.ttf`, `ComicNeue-Bold.ttf` | Comic Neue, the same | OFL 1.1 (`tests/fonts/ComicNeue-OFL.txt`) |
 | `tests/data/pngsuite-rgba.gz` | libpng 1.6.59's decoding of every PngSuite image it accepts, the PNG references of `tests/images.rs` | PngSuite's free-use notice |
 | `tests/data/languages.txt` | The OpenType language system tags of each language code, worked out from the sources of `languages` apart from `tools/ucd-gen/`, for `src/shaper/tags.rs`'s unit test | As those sources (`THIRD-PARTY.txt`) |
-| `tests/data/shaping/` | Fonts of a few glyphs made to show single rules of shaping, and `.tests` files that give a font, options, a text and the glyphs expected, read by `tests/shaper.rs` | FæType's own |
+| `tests/data/shaping/` | [The shaper's cases](#the-shapers-cases): fonts of a few glyphs, each made to show one rule, the texts with the glyphs expected, and the scripts that write them | FæType's own |
 
 ### Fetched inputs
 
