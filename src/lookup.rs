@@ -22,11 +22,10 @@
 //!   which keys share a home differs between tables and processes and
 //!   cannot be chosen without the seed. Only a key part hashed without it, a
 //!   path's points, a face instance's coordinates, or bytes taken through
-//!   CRC-32C or a polynomial ([`Mix::bytes`]), can be made to collide, and
-//!   the polynomial's also on some edits of a text (`neon_polynomial`);
-//!   then only the probe bound limits it. A standard map has no such bound,
-//!   so it takes bytes through seeded folds ([`Mix::fold_bytes`]). No hash
-//!   leaves the process, so each CPU may take bytes its own way.
+//!   CRC-32C or NEON ([`Mix::bytes`]), can be made to collide; then only the
+//!   probe bound limits it. A standard map has no such bound, so it takes
+//!   bytes through seeded folds ([`Mix::fold_bytes`]). No hash leaves the
+//!   process, so each CPU may take bytes its own way.
 //!
 //! A caller compares a key's bytes with [`same_bytes`].
 
@@ -141,96 +140,79 @@ fn crc32c(bytes: &[u8]) -> u64 {
     state
 }
 
-/// The factor of [`neon_polynomial`]: odd, so that a product by it keeps a
-/// change of a lane a change, and 2³² over the golden ratio.
+/// The factor of [`neon_hash`]'s rounds that take a text's vectors in, 2³²
+/// over the golden ratio, and that of those that join its four states, 2³²
+/// times √2 − 1: odd, so that a product by either keeps a change of a lane a
+/// change.
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-const FACTOR: u32 = 0x9E37_79B9;
+const FACTORS: [u32; 2] = [0x9E37_79B9, 0x6A09_E667];
 
-/// `bytes` and their length as a polynomial in [`FACTOR`], lane by lane
-/// modulo 2³² in NEON: the bytes read as vectors of four little-endian
-/// 32-bit lanes, the first vector the constant term and each next one the
-/// term of the next power, then the length, a word in each half. Of
-/// 64 bytes or more, four vectors a step, each into a sum of its own in
-/// powers of [`FACTOR`]⁴, the sums then joined; then a vector a step, the
-/// last overlapping the one before when the length is not a multiple of
-/// 16; of fewer than 16, one vector of two words ([`tail`]). A step adds
-/// each vector times the power it reaches, which the step then raises: a
-/// 64-byte step is its loads, four multiply-adds, and a multiply. No byte is read twice at one place of a
-/// vector, where a change of its top bit would add 2³¹ times an odd power
-/// twice, which cancels; so every vector read has a power of its own, by
-/// which a change of one of its bytes stays a change, and with the length,
-/// the lanes tell every byte apart.
+/// `bytes` and their length hashed in NEON, four 32-bit lanes apart from one
+/// another, into two words. A round takes the next vector of 16 bytes into a
+/// state: the state plus itself shifted down by 15 bits, times a factor, plus
+/// the vector, modulo 2³². Of 64 bytes or more, four vectors a step, each into
+/// a state of its own, which rounds then join; of 16 to 63, a vector a round;
+/// the second step or vector overlaps the first, by which the others end with
+/// the bytes, when their length is not a multiple of its size; of fewer than
+/// 16, one vector of two words ([`tail`]). The last round takes the length, a
+/// word in each half.
 ///
-/// The polynomial is linear and unseeded, so texts can be made to collide
-/// whatever the seed, and some edits of a text collide as they come: a
-/// change d of a lane's top byte in vector j adds d × 2²⁴ × [`FACTOR`]ʲ,
-/// of which only the power's low 8 bits count, so changes d₁ and d₂ at
-/// one place of vectors j and k cancel where d₁ × [`FACTOR`]ʲ +
-/// d₂ × [`FACTOR`]ᵏ is a multiple of 2⁸. As [`FACTOR`] is 1 modulo 8, that
-/// holds for any two flips of a top byte's bit 7, a letter's case changed
-/// one way in one vector and the other way in another (d = ±0x20) at any
-/// distance, and two bytes swapped that differ by a multiple of 0x10 an
-/// even number of vectors apart, by a multiple of 4 a multiple of 8
-/// vectors apart, or by anything a multiple of 32 apart. A text that
-/// collides so still finds its own entry, past the other's: a slower hit,
-/// and a miss only where more than [`PROBES`] keys share a home's window.
-/// Texts of fewer than 16 bytes keep every byte ([`tail`]) and never
-/// collide so.
+/// The shift brings a lane's top bits down before the product, which would
+/// else carry them out of the lane: a change of a top bit would leave a
+/// change of that bit alone, which the same change of a later vector cancels.
+/// The joins have a factor of their own, as a change in one state goes
+/// through as many rounds by joins as one in another goes through by steps,
+/// and two such changes would cancel by one factor. So the edits that people
+/// make, such as a change of two letters' case or two bytes swapped, collide
+/// no more often than chance has it. The hash is unseeded, though, so texts
+/// can be made to collide whatever the seed.
 ///
 /// O(n) for n bytes.
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[inline(always)]
-fn neon_polynomial(bytes: &[u8]) -> [u64; 2] {
+fn neon_hash(bytes: &[u8]) -> [u64; 2] {
     use std::arch::aarch64::*;
     let n = bytes.len();
     // SAFETY: the build enables NEON, as the `cfg` above checks, so every
     // CPU it runs on has it, and each load reads the 16 or 64 bytes of the
     // array it is given, at any alignment.
     unsafe {
-        let factor = vdupq_n_u32(FACTOR);
-        let load16 = |x: &[u8]| {
-            let x: &[u8; 16] = x.try_into().expect("16");
-            vreinterpretq_u32_u8(vld1q_u8(x.as_ptr()))
+        let [step, join] = FACTORS.map(|factor| vdupq_n_u32(factor));
+        let round =
+            |state, vector, factor| vmlaq_u32(vector, vsraq_n_u32::<15>(state, state), factor);
+        let load16 = |x: &[u8; 16]| vreinterpretq_u32_u8(vld1q_u8(x.as_ptr()));
+        let load64 = |x: &[u8; 64]| {
+            let x = vld1q_u8_x4(x.as_ptr());
+            [x.0, x.1, x.2, x.3].map(|x| vreinterpretq_u32_u8(x))
         };
-        // The sum so far, the power the next vector reaches, and the bytes
-        // after those summed.
-        let (mut lanes, mut power, rest) = if n < 16 {
-            let [a, b] = tail(bytes);
-            let words = vcombine_u64(vcreate_u64(a), vcreate_u64(b));
-            (vreinterpretq_u32_u64(words), factor, &[][..])
-        } else if n < 64 {
-            (load16(&bytes[..16]), factor, &bytes[16..])
-        } else {
-            let load64 = |x: &[u8]| {
-                let x: &[u8; 64] = x.try_into().expect("64");
-                let x = vld1q_u8_x4(x.as_ptr());
-                [x.0, x.1, x.2, x.3].map(|x| vreinterpretq_u32_u8(x))
-            };
-            let factor4 = vdupq_n_u32(FACTOR.wrapping_pow(4));
-            let mut steps = bytes.chunks_exact(64);
-            let mut sums = load64(steps.next().expect("64 bytes"));
-            let mut power = factor4;
-            for step in &mut steps {
-                for (sum, x) in sums.iter_mut().zip(load64(step)) {
-                    *sum = vmlaq_u32(*sum, x, power);
+        let state = if let Some(first) = bytes.first_chunk::<64>() {
+            let mut states = load64(first);
+            let mut take = |x: &[u8; 64]| {
+                for (state, vector) in states.iter_mut().zip(load64(x)) {
+                    *state = round(*state, vector, step);
                 }
-                power = vmulq_u32(power, factor4);
+            };
+            // Two steps a turn, which costs a third less than one.
+            let (steps, _) = bytes[(n - 1) % 64 + 1..].as_chunks();
+            let (pairs, single) = steps.as_chunks();
+            for [a, b] in pairs {
+                take(a);
+                take(b);
             }
-            let [a, b, c, d] = sums;
-            let joined = vmlaq_u32(a, vmlaq_u32(b, vmlaq_u32(c, d, factor), factor), factor);
-            (joined, power, steps.remainder())
+            if let [x] = single {
+                take(x);
+            }
+            let [a, b, c, d] = states;
+            round(round(round(a, b, join), c, join), d, join)
+        } else if let Some(first) = bytes.first_chunk::<16>() {
+            let (vectors, _) = bytes[(n - 1) % 16 + 1..].as_chunks();
+            (vectors.iter()).fold(load16(first), |state, x| round(state, load16(x), step))
+        } else {
+            let [a, b] = tail(bytes);
+            vreinterpretq_u32_u64(vcombine_u64(vcreate_u64(a), vcreate_u64(b)))
         };
-        let mut vectors = rest.chunks_exact(16);
-        for vector in &mut vectors {
-            lanes = vmlaq_u32(lanes, load16(vector), power);
-            power = vmulq_u32(power, factor);
-        }
-        if !vectors.remainder().is_empty() {
-            lanes = vmlaq_u32(lanes, load16(&bytes[n - 16..]), power);
-            power = vmulq_u32(power, factor);
-        }
         let length = vreinterpretq_u32_u64(vdupq_n_u64(n as u64));
-        let words = vreinterpretq_u64_u32(vmlaq_u32(lanes, length, power));
+        let words = vreinterpretq_u64_u32(round(state, length, step));
         [vgetq_lane_u64::<0>(words), vgetq_lane_u64::<1>(words)]
     }
 }
@@ -370,8 +352,8 @@ impl Mix {
     }
 
     /// Folds in `bytes` and their length: through `crc32c` on x86-64 with
-    /// SSE4.2, as a polynomial (`neon_polynomial`) on AArch64 with NEON,
-    /// else through folds ([`Mix::fold_bytes`]). O(n) for n bytes.
+    /// SSE4.2, through `neon_hash` on AArch64 with NEON, else through folds
+    /// ([`Mix::fold_bytes`]). O(n) for n bytes.
     #[inline(always)]
     pub fn bytes(&mut self, bytes: &[u8]) {
         #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
@@ -383,7 +365,7 @@ impl Mix {
         }
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         {
-            let [a, b] = neon_polynomial(bytes);
+            let [a, b] = neon_hash(bytes);
             self.pair(a, b);
         }
         #[cfg(not(any(
@@ -908,6 +890,41 @@ mod tests {
         assert_ne!(mix.finish(), of(text));
     }
 
+    /// The edits that people make most, two letters' case changed, two bytes
+    /// swapped, or two bytes' top bits flipped, at any two places of a text,
+    /// change its hash, whether read a vector at a time or in steps, and with
+    /// the last ones overlapping or not.
+    #[test]
+    fn mixes_tell_edits_of_two_places_apart() {
+        let seed = Seed::new();
+        let of = |bytes: &[u8]| {
+            let mut mix = seed.mix();
+            mix.bytes(bytes);
+            mix.finish()
+        };
+        let mut text =
+            *b"The Quick brown Fox jumps over the lazy Dog, twice over; Pack my box With \
+                          five dozen liquor Jugs, and how vexingly Quick daft zebras jump. The \
+                          Quick brown fox Jumps over the lazy dog";
+        for n in [40, 64, 105, 128, 180] {
+            let hash = of(&text[..n]);
+            for i in 0..n {
+                for j in 0..i {
+                    for change in [0x20, 0x80, text[i] ^ text[j]] {
+                        text[i] ^= change;
+                        text[j] ^= change;
+                        assert!(
+                            change == 0 || of(&text[..n]) != hash,
+                            "{n} bytes, {change:#x} at {j} and {i}"
+                        );
+                        text[i] ^= change;
+                        text[j] ^= change;
+                    }
+                }
+            }
+        }
+    }
+
     /// The CRC32 instructions take every word of [`crc32c`] once, in order:
     /// their hash of bytes of every length to 300 is the bitwise CRC-32C,
     /// reflected and without inversions, of the bytes of its steps, the
@@ -947,54 +964,52 @@ mod tests {
         }
     }
 
-    /// NEON takes every vector of [`neon_polynomial`] once, in order: its
-    /// lanes of bytes of every length to 300 are the polynomial's, taken a
-    /// vector at a time in scalar arithmetic, the last vector overlapping
-    /// the one before; and a change of any one byte, by 1 or of its top
-    /// bit, changes them.
+    /// NEON takes every vector of [`neon_hash`] in, in order: its words of
+    /// bytes of every length to 300 are those of its rounds taken a lane at a
+    /// time in scalar arithmetic; and a change of any one byte, by 1 or of its
+    /// top bit, changes them.
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     #[test]
     fn neon_takes_every_vector_in_order() {
+        type Lanes = [u32; 4];
+        let round = |state: Lanes, vector: Lanes, factor: u32| -> Lanes {
+            std::array::from_fn(|at| {
+                let mixed = state[at].wrapping_add(state[at] >> 15);
+                mixed.wrapping_mul(factor).wrapping_add(vector[at])
+            })
+        };
+        let lanes = |bytes: &[u8]| -> Lanes {
+            std::array::from_fn(|at| {
+                u32::from_le_bytes(bytes[4 * at..4 * at + 4].try_into().expect("4"))
+            })
+        };
+        let [step, join] = FACTORS;
         let reference = |bytes: &[u8]| {
             let n = bytes.len();
-            let mut vectors: Vec<[u8; 16]> = Vec::new();
-            if n < 16 {
-                let [a, b] = tail(bytes);
-                let mut vector = [0; 16];
-                vector[..8].copy_from_slice(&a.to_le_bytes());
-                vector[8..].copy_from_slice(&b.to_le_bytes());
-                vectors.push(vector);
-            } else {
-                let mut chunks = bytes.chunks_exact(16);
-                vectors.extend((&mut chunks).map(|chunk| <[u8; 16]>::try_from(chunk).expect("16")));
-                if !chunks.remainder().is_empty() {
-                    vectors.push(bytes[n - 16..].try_into().expect("16"));
-                }
+            let size = if n < 64 { 16 } else { 64 };
+            let words = tail(&bytes[..n.min(15)]).map(u64::to_le_bytes).concat();
+            let mut pieces = vec![&words[..]];
+            if n >= 16 {
+                pieces = vec![&bytes[..size]];
+                pieces.extend(bytes[(n - 1) % size + 1..].chunks(size));
             }
-            let mut length = [0; 16];
-            length[..8].copy_from_slice(&(n as u64).to_le_bytes());
-            length[8..].copy_from_slice(&(n as u64).to_le_bytes());
-            vectors.push(length);
-            let mut lanes = [0u32; 4];
-            let mut power = 1u32;
-            for vector in &vectors {
-                for (lane, at) in lanes.iter_mut().zip((0..16).step_by(4)) {
-                    let term = u32::from_le_bytes(vector[at..at + 4].try_into().expect("4"));
-                    *lane = lane.wrapping_add(term.wrapping_mul(power));
-                }
-                power = power.wrapping_mul(FACTOR);
-            }
-            let word = |at: usize| u64::from(lanes[at]) | u64::from(lanes[at + 1]) << 32;
-            [word(0), word(2)]
+            let states = (0..size).step_by(16).map(|at| {
+                let vectors = pieces.iter().map(|piece| lanes(&piece[at..at + 16]));
+                vectors.reduce(|state, vector| round(state, vector, step))
+            });
+            let state = states.map(Option::unwrap);
+            let state = state.reduce(|state, next| round(state, next, join));
+            let [a, b, c, d] = round(state.unwrap(), [n as u32, 0, n as u32, 0], step);
+            [[a, b], [c, d]].map(|[a, b]| u64::from(a) | u64::from(b) << 32)
         };
         let mut bytes: Vec<u8> = values(10).take(300).map(|value| value as u8).collect();
         for n in 0..=bytes.len() {
-            let lanes = neon_polynomial(&bytes[..n]);
-            assert_eq!(lanes, reference(&bytes[..n]), "{n} bytes");
+            let words = neon_hash(&bytes[..n]);
+            assert_eq!(words, reference(&bytes[..n]), "{n} bytes");
             for at in 0..n {
                 for change in [1, 0x80] {
                     bytes[at] ^= change;
-                    assert_ne!(neon_polynomial(&bytes[..n]), lanes, "{n} bytes, {at}");
+                    assert_ne!(neon_hash(&bytes[..n]), words, "{n} bytes, {at}");
                     bytes[at] ^= change;
                 }
             }
