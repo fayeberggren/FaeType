@@ -3,14 +3,14 @@
 use std::ops::Range;
 
 use super::common::{FRONT, circles, inside, order, stage, switches, syllables};
-use crate::shaper::recipe::{ask, plain};
-use crate::shaper::row::Row;
-use crate::shaper::syllable::kinds;
-use crate::shaper::syllable::tables::khmer::kind::{HALANT, LEFT, PLACEHOLDER, RA};
-use crate::shaper::syllable::tables::khmer::{AUTOMATON, syllable};
-use crate::shaper::{Job, Joiners, Part, Place, Reach, Shaper, Stage};
+use crate::shape::recipe::{ask, plain};
+use crate::shape::row::Row;
+use crate::shape::syllable::kinds;
+use crate::shape::syllable::tables::khmer::kind::{HALANT, LEFT, PLACEHOLDER, RA};
+use crate::shape::syllable::tables::khmer::{AUTOMATON, syllable};
+use crate::shape::{Job, Joiners, Part, Place, Reach, Shaper, Stage};
 
-pub(in crate::shaper) static KHMER: Part = Part {
+pub(in crate::shape) static KHMER: Part = Part {
     stages: &[
         Stage {
             asks: &[],
@@ -73,7 +73,7 @@ fn subscript_ra(row: &Row, places: Range<Place>) -> Range<Place> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shaper::script::common::tests::check;
+    use crate::shape::script::common::tests::check;
 
     const PICKED: &[(&[u8; 4], char)] = &[(b"blwf", 'b'), (b"cfar", 'c'), (b"pref", 'p')];
 

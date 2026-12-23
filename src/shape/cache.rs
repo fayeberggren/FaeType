@@ -314,7 +314,7 @@ impl ShapeCache {
 mod tests {
     use super::*;
     use crate::lookup::PROBES;
-    use crate::shaper::Direction;
+    use crate::shape::Direction;
     use crate::tables::Tag;
     use crate::test_fonts::bundled;
     use crate::unicode::props::Script;

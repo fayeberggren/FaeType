@@ -25,7 +25,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::paint::Color;
-use crate::shaper::{Direction, Feature, ShapeCache};
+use crate::shape::{Direction, Feature, ShapeCache};
 use crate::unicode::bidi;
 
 pub use faces::Faces;

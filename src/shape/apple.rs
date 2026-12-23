@@ -950,7 +950,7 @@ const VERBS: [&str; 16] = [
 mod tests {
     use super::action::{LAST, STORE};
     use super::*;
-    use crate::shaper::{Record, history};
+    use crate::shape::{Record, history};
     use crate::tables::Directory;
     use crate::tables::layout::Gdef;
     use crate::tables::tests::{Bytes, sfnt};

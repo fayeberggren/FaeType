@@ -1,10 +1,10 @@
 //! Thai and Lao (`run.md`, Thai and Lao): SARA AM is written as its two parts,
 //! and the first of them goes under the marks above the letter.
 
-use crate::shaper::recipe::plain;
-use crate::shaper::{Job, Part, Record, Rewrite, Shaper};
+use crate::shape::recipe::plain;
+use crate::shape::{Job, Part, Record, Rewrite, Shaper};
 
-pub(in crate::shaper) static THAI: Part = Part {
+pub(in crate::shape) static THAI: Part = Part {
     goes_on: |character| parts(character).is_some(),
     rewrite: Some(Rewrite {
         takes: |character| parts(character).is_some(),
@@ -60,8 +60,8 @@ fn part_sara_am(_: &mut Job, letter: &mut Vec<Record>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shaper::read::tests::Reading;
-    use crate::shaper::work::Work;
+    use crate::shape::read::tests::Reading;
+    use crate::shape::work::Work;
 
     const GLYPHS: &str = "E01 E32 E33 E38 E48 E4D E81 EB2 EB3 EC8 ECD 61 200D";
 

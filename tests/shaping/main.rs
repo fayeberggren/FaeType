@@ -1,14 +1,14 @@
-//! Shaping conformance of `faetype::shaper`, on HarfBuzz's test data and on that
+//! Shaping conformance of `faetype::shape`, on HarfBuzz's test data and on that
 //! of `tests/data/shaping`.
 
+#[path = "../common/mod.rs"]
 mod common;
-#[path = "shaping/runner.rs"]
 mod runner;
 mod shaper {
     use std::ops::Range;
 
-    pub use faetype::shaper::{Direction, Feature, Run, ShapedRun, is_default_ignorable};
-    pub use faetype::shaper::{native_direction, shape, shape_holding};
+    pub use faetype::shape::{Direction, Feature, Run, ShapedRun, is_default_ignorable};
+    pub use faetype::shape::{native_direction, shape, shape_holding};
     use faetype::tables::Tag;
 
     /// `tag` set to `value` for the bytes of `range`, or for the whole run.
@@ -21,7 +21,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use faetype::face::FaceInstance;
-use faetype::shaper::ShapeCache;
+use faetype::shape::ShapeCache;
 
 use shaper::{Direction, Feature, Run, ShapedRun, native_direction, shape, shape_holding};
 

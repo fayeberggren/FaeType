@@ -74,8 +74,8 @@ mod tests {
 
     use super::tables::{indic, khmer, myanmar, universal};
     use super::*;
-    use crate::shaper::Record;
-    use crate::shaper::work::{SYLLABLE, Work};
+    use crate::shape::Record;
+    use crate::shape::work::{SYLLABLE, Work};
     use crate::tables::layout::Gdef;
 
     /// Nodes of a [`Table`], a bit each.

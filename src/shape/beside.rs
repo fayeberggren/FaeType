@@ -250,8 +250,8 @@ impl Bounds {
 mod tests {
     use super::*;
     use crate::face::FaceInstance;
-    use crate::shaper::Work;
-    use crate::shaper::boxes::{classes, font, shaped, shaped_within, tables};
+    use crate::shape::Work;
+    use crate::shape::boxes::{classes, font, shaped, shaped_within, tables};
 
     /// Each text and what comes of it, as `hb-shape` prints it for this font.
     fn check(font: &FaceInstance, cases: &[(&str, &str)]) {

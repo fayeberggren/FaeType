@@ -1,6 +1,6 @@
 //! Shaping for paragraph layout (`docs/design.md`, Paragraph layout, step
 //! 2): an item, or the piece of one that a line break cuts, shaped through
-//! the caller's cache with up to [`CONTEXT`](crate::shaper::CONTEXT)
+//! the caller's cache with up to [`CONTEXT`](crate::shape::CONTEXT)
 //! characters of its paragraph on each side, and its glyphs grouped into
 //! clusters in logical order, one for each grapheme cluster, with their
 //! advances in pixels and whether a break before them is safe. A ligature
@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::face::FaceInstance;
-use crate::shaper::{
+use crate::shape::{
     Direction, Feature, Run, ShapeCache, ShapedGlyph, ShapedRun, is_default_ignorable,
 };
 use crate::unicode::bidi;

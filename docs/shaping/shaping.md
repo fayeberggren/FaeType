@@ -4,7 +4,7 @@ Shaping turns a run of characters in one face, script, language and direction
 into placed glyphs. Runs are horizontal, left to right or right to left. These
 documents state every rule of it. [The design](../design.md#shaping) says how
 the code carries them out, and the [module's
-documentation](../../src/shaper/mod.rs) what a caller may rely on.
+documentation](../../src/shape/mod.rs) what a caller may rely on.
 
 | Read | For |
 |---|---|

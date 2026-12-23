@@ -32,7 +32,7 @@ use super::outline::{
 };
 use super::overlap::Sweep;
 use super::raster::{self, FillRule, Line, Raster, SUPERSAMPLE, UNIT};
-use super::shaper::{Kept, script_tags};
+use super::shape::{Kept, script_tags};
 use super::strips::{self, Tiling};
 use super::tables::base::{self, BaseTable, Baseline, Baselines};
 use super::tables::cff::Cff;

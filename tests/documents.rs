@@ -118,9 +118,9 @@ fn every_rule_and_section_that_the_shaper_cites_is_there() {
     let states = |name: &str, label: &str| documents[name].1.contains(label);
     let mut wrong = Vec::new();
 
-    let mut citing = files("src/shaper", &["rs"]);
+    let mut citing = files("src/shape", &["rs"]);
     citing.extend(files("tests/data/shaping", &["tests"]));
-    citing.push("tests/shaper.rs".into());
+    citing.push("tests/shaping/main.rs".into());
     for path in citing {
         let text = comments(&path);
         // A label that names no document is one of these.

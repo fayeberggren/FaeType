@@ -2,13 +2,13 @@
 //! character that the font has, or the character its letters, and a tone mark
 //! goes before them.
 
-use crate::shaper::letter::{is_mark, is_selector};
-use crate::shaper::read::{CIRCLE, circle, flag};
-use crate::shaper::recipe::{ask, plain};
-use crate::shaper::{Job, Joiners, Part, Reach, Recipe, Record, Rewrite, Shaper, Stage};
+use crate::shape::letter::{is_mark, is_selector};
+use crate::shape::read::{CIRCLE, circle, flag};
+use crate::shape::recipe::{ask, plain};
+use crate::shape::{Job, Joiners, Part, Reach, Recipe, Record, Rewrite, Shaper, Stage};
 use crate::unicode::normalize::{compose, decompose_once};
 
-pub(in crate::shaper) static HANGUL: Part = Part {
+pub(in crate::shape) static HANGUL: Part = Part {
     stages: &[Stage {
         asks: &[
             ask(&FEATURES, Reach::Picked, Joiners::SteppedOver),
@@ -181,8 +181,8 @@ fn switched(recipe: &Recipe, mut record: Record, within: bool) -> Record {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shaper::read::tests::{Reading, text};
-    use crate::shaper::{Setting, history};
+    use crate::shape::read::tests::{Reading, text};
+    use crate::shape::{Setting, history};
     use crate::tables::Tag;
 
     const CALT: u32 = 1;

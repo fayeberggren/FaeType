@@ -18,7 +18,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use crate::shaper::{ShapeCache, is_default_ignorable};
+use crate::shape::{ShapeCache, is_default_ignorable};
 use crate::tables::base::Baselines;
 use crate::unicode::complex;
 use crate::unicode::props::{self, Script};

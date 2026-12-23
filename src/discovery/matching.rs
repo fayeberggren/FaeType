@@ -38,7 +38,7 @@ use super::record::{Axes, FaceRecord, Interval};
 use super::rules::{self, Pattern};
 use super::{FaceId, FontCollection};
 use crate::outline::Setting;
-use crate::shaper::{is_default_ignorable, own_shaper, script_tags};
+use crate::shape::{is_default_ignorable, own_shaper, script_tags};
 use crate::tables::Tag;
 use crate::unicode::case;
 use crate::unicode::props::{self, GeneralCategory, Script};

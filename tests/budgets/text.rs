@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use faetype::face::{Face, FaceInstance};
 use faetype::layout::{Align, Decoration, Faces, ParagraphLayout, Style, StyleSpan};
-use faetype::shaper::{self, CONTEXT, Direction, Run, ShapeCache};
+use faetype::shape::{self, CONTEXT, Direction, Run, ShapeCache};
 use faetype::tables::Tag;
 use faetype::tables::math::{Axis, Constant, Corner, Stretched};
 use faetype::tables::metrics;
@@ -132,7 +132,7 @@ fn shaping(data: &Path, counter: &Counter, text: &Text) -> Result<Measured, Stri
     for instance in &instances {
         for sentence in text.sentences {
             let run = run(sentence, 0..sentence.len(), text);
-            let shaped = shaper::shape(instance, &run, &[]);
+            let shaped = shape::shape(instance, &run, &[]);
             if shaped.glyphs.iter().any(|glyph| glyph.glyph == 0) {
                 return Err(format!(
                     "a face of {:?} lacks a glyph of {sentence:?}",
@@ -140,7 +140,7 @@ fn shaping(data: &Path, counter: &Counter, text: &Text) -> Result<Measured, Stri
                 ));
             }
             for _ in 0..REPETITIONS {
-                let shaped = recorder.part("shape", || shaper::shape(instance, &run, &[]));
+                let shaped = recorder.part("shape", || shape::shape(instance, &run, &[]));
                 recorder.end(shaped.glyphs.len() as f64);
             }
         }

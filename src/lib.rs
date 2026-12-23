@@ -25,8 +25,7 @@ pub mod overlap;
 pub mod paint;
 pub mod raster;
 mod shader;
-#[doc(hidden)]
-pub mod shaper;
+pub mod shape;
 #[cfg(target_os = "linux")]
 pub mod shared;
 pub mod simd;

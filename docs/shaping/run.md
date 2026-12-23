@@ -160,7 +160,7 @@ language system tags follow from the registries by the rules here (`F`).
 3. The language alone, by the list below. A code of three letters that is not in
    it gives its own capitals (`kor` KOR). Any other gives nothing.
 
-**The list** is `src/shaper/tables/languages.rs`, which `tools/ucd-gen/` makes
+**The list** is `src/shape/tables/languages.rs`, which `tools/ucd-gen/` makes
 from the registries by the rules below.
 [`tests/data/languages.txt`](../../tests/data/languages.txt) is the same list,
 worked out apart, and a test compares the two.

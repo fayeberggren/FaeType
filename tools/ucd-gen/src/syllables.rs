@@ -1,4 +1,4 @@
-//! `src/shaper/tables/syllables.rs`: what the scripts whose letters form
+//! `src/shape/tables/syllables.rs`: what the scripts whose letters form
 //! syllables take each character for, and the automata that cut their runs.
 //!
 //! A line of a table of kinds is a kind and what has it: code points as
@@ -475,7 +475,7 @@ pub fn generate(
     let mut out = format!(
         "{header}// The Universal shaper's kinds are from Microsoft's font-tools too, under the\n\
          // MIT License (THIRD-PARTY.txt).\n\n\
-         use crate::shaper::Automaton;\n\n"
+         use crate::shape::Automaton;\n\n"
     );
     let mut kinds_of = vec![[0; 4]; CODE_POINTS];
     for (at, (shaper, properties, tables, syllables)) in shapers.into_iter().enumerate() {

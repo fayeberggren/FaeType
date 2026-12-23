@@ -467,8 +467,8 @@ pub(super) fn numbers(array: &[u8]) -> impl ExactSizeIterator<Item = u16> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::shaper::substitute::tests::{array, at_work, input, listing};
-    use crate::shaper::*;
+    use crate::shape::substitute::tests::{array, at_work, input, listing};
+    use crate::shape::*;
     use crate::tables::layout::flag;
     use crate::tables::layout::tests::coverage1;
 

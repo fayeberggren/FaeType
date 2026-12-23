@@ -8,15 +8,15 @@ use std::ops::Range;
 use super::common::{
     circles, crossed, inside, is_plain, last_first, shift, stage, switches, syllables,
 };
-use crate::shaper::row::Row;
-use crate::shaper::rules::has_form;
-use crate::shaper::syllable::kinds;
-use crate::shaper::syllable::tables::indic::kind::{
+use crate::shape::row::Row;
+use crate::shape::rules::has_form;
+use crate::shape::syllable::kinds;
+use crate::shape::syllable::tables::indic::kind::{
     CIRCLE, CONSONANT, HALANT, LATE_MATRA, LOOSE_SIGN, MATRA, MEDIAL, NUKTA, PLACEHOLDER, RA,
     REPHA, SIGN, STACKER, SYMBOL, TONE, VOWEL, ZWJ, ZWNJ,
 };
-use crate::shaper::syllable::tables::indic::{AUTOMATON, syllable};
-use crate::shaper::{Form, Job, Joiners, Part, Place, Reach, Record, Shaper, Stage, history};
+use crate::shape::syllable::tables::indic::{AUTOMATON, syllable};
+use crate::shape::{Form, Job, Joiners, Part, Place, Reach, Record, Shaper, Stage, history};
 use crate::unicode::props::{GeneralCategory, IndicPositionalCategory, Script, get};
 
 /// The places of a syllable in their order (Order inside the syllable).
@@ -58,7 +58,7 @@ const JOINERS: [u8; 2] = [ZWJ, ZWNJ];
 /// The types of syllable that are arranged.
 const ARRANGED: [u8; 2] = [syllable::LETTER, syllable::BROKEN];
 
-pub(in crate::shaper) static INDIC: Part = Part {
+pub(in crate::shape) static INDIC: Part = Part {
     shaper: Shaper::Indic,
     stages: &[
         stage(&[]),
@@ -606,7 +606,7 @@ fn rearrange(job: &mut Job) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shaper::script::common::tests::check;
+    use crate::shape::script::common::tests::check;
 
     const FONT: &str = "20 900..97F 9A4..9CD A02..A40 25CC 200C 200D";
     const PICKED: &[(&[u8; 4], char)] = &[(b"half", 'h'), (b"init", 'i'), (b"pstf", 'p')];

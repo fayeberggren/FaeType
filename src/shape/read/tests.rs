@@ -8,8 +8,8 @@ use std::sync::{Arc, OnceLock};
 
 use super::*;
 use crate::face::{Face, FaceInstance, Scratch};
-use crate::shaper::work::Work;
-use crate::shaper::{Checked, Part, Recipe, Rewrite, Setting, hidden, script};
+use crate::shape::work::Work;
+use crate::shape::{Checked, Part, Recipe, Rewrite, Setting, hidden, script};
 use crate::tables::Tag;
 use crate::tables::tests::{Bytes, sfnt};
 use crate::unicode::normalize::{Form, normalize};

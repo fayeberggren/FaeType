@@ -494,9 +494,9 @@ found in [searching](#face-strain) are those of Handjet's Armenian. They take
 
 Shaping turns a run of characters in one face, script, language, and direction
 into placed glyphs. The [shaping documents](shaping/shaping.md) state every rule
-of it, and the code in `src/shaper/` cites them by file, section, and number.
+of it, and the code in `src/shape/` cites them by file, section, and number.
 This section says how the code carries the rules out. What a caller may rely on
-stands in the [module's documentation](../src/shaper/mod.rs).
+stands in the [module's documentation](../src/shape/mod.rs).
 
 | Files | Own |
 |---|---|

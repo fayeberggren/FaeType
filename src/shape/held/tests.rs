@@ -3,12 +3,12 @@
 use super::*;
 use crate::face::FaceInstance;
 use crate::shader::interpret::Random;
-use crate::shaper::boxes::{font, glyph, tables};
-use crate::shaper::check::tests::{Part, join, table};
-use crate::shaper::read::read;
-use crate::shaper::run::{BYTES, close, lookups};
-use crate::shaper::work::Work;
-use crate::shaper::*;
+use crate::shape::boxes::{font, glyph, tables};
+use crate::shape::check::tests::{Part, join, table};
+use crate::shape::read::read;
+use crate::shape::run::{BYTES, close, lookups};
+use crate::shape::work::Work;
+use crate::shape::*;
 use crate::tables::layout::tests::{classes2, coverage1, coverage2};
 
 /// What the rules of a font are about: letters, marks, and a character that is

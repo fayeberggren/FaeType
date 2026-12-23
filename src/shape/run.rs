@@ -360,7 +360,7 @@ mod tests {
     use super::*;
     use crate::face::Face;
     use crate::shader::interpret::Random;
-    use crate::shaper::Run;
+    use crate::shape::Run;
     use crate::tables::Tag;
     use crate::test_fonts::bundled;
 

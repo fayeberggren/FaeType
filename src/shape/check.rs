@@ -640,7 +640,7 @@ pub(super) mod tests {
     macro_rules! table {
         ($($part:expr),* $(,)?) => { join(vec![$(Part::from($part)),*]) };
     }
-    pub(in crate::shaper) use table;
+    pub(in crate::shape) use table;
 
     fn long(number: u32) -> Part {
         Part::Bytes(number.to_be_bytes().to_vec())

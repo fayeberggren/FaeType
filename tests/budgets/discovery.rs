@@ -19,7 +19,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use faetype::discovery::{CacheState, Environment, FontCollection, Options, Query};
 use faetype::layout::{Align, Decoration, Faces, Families, ParagraphLayout, Style, StyleSpan};
-use faetype::shaper::ShapeCache;
+use faetype::shape::ShapeCache;
 use faetype::unicode::props::Script;
 
 use crate::TempDir;

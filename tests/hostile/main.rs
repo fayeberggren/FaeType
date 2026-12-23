@@ -13,7 +13,7 @@ mod font;
 mod text;
 
 use faetype::face::FaceInstance;
-use faetype::shaper::{Direction, Feature, Run, ShapedGlyph, shape};
+use faetype::shape::{Direction, Feature, Run, ShapedGlyph, shape};
 use faetype::unicode::props::Script;
 
 use counter::Counter;

@@ -30,7 +30,7 @@ use faetype::layout::{
     Affinity, Align, Cursor, Decoration, Faces, Glyph, GlyphRun, Line, ParagraphLayout,
     Presentation, Style, StyleSpan,
 };
-use faetype::shaper::{Direction, ShapeCache};
+use faetype::shape::{Direction, ShapeCache};
 use faetype::tables::base::Baseline;
 use faetype::unicode::props::{self, BidiClass, EastAsianWidth, GeneralCategory, LineBreak};
 use faetype::unicode::{bidi, complex, segment};

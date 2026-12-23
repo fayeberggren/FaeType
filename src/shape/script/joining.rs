@@ -5,20 +5,20 @@
 use std::mem::take;
 use std::ops::Range;
 
-use crate::shaper::Joiners::{SteppedOver, ZwjSeen};
-use crate::shaper::Reach::{Picked, Whole};
-use crate::shaper::read::{before, behind};
-use crate::shaper::recipe::{ask, plain};
-use crate::shaper::row::Row;
-use crate::shaper::script::common::stage;
-use crate::shaper::{
+use crate::shape::Joiners::{SteppedOver, ZwjSeen};
+use crate::shape::Reach::{Picked, Whole};
+use crate::shape::read::{before, behind};
+use crate::shape::recipe::{ask, plain};
+use crate::shape::row::Row;
+use crate::shape::script::common::stage;
+use crate::shape::{
     Ask, Direction, Home, Job, Part, Place, Record, ShapedGlyph, Shaper, Stage, history,
 };
 use crate::unicode::props::GeneralCategory::{Lm, Lo, Nd, Nl, No, Sc, Sk, Sm, So};
 use crate::unicode::props::{JoiningGroup, JoiningType, Properties, Script, get};
 
-pub(in crate::shaper) static ARABIC: Part = joining(&STAGES);
-pub(in crate::shaper) static SYRIAC: Part = joining(&SYRIAC_STAGES);
+pub(in crate::shape) static ARABIC: Part = joining(&STAGES);
+pub(in crate::shape) static SYRIAC: Part = joining(&SYRIAC_STAGES);
 
 const STAGES: [Stage; 12] = [
     Stage {
@@ -87,7 +87,7 @@ enum LetterForm {
 /// Joining forms) and flags where a cut would change one. This is a step for
 /// every script whose letters join, to be taken before the caller's ranges are
 /// laid over the switches. O(glyphs).
-pub(in crate::shaper) fn forms(job: &mut Job) {
+pub(in crate::shape) fn forms(job: &mut Job) {
     let switches = FORMS.map(|tag| job.recipe.setting(tag).map_or(0, |its| its.switch));
     let mut waiting = Waiting {
         letter: nearest(before(job.run)),
@@ -331,8 +331,8 @@ fn lay(job: &mut Job, glyphs: &mut [ShapedGlyph], pieces: Range<Place>, text: Ra
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shaper::Setting;
-    use crate::shaper::read::tests::{Reading, text};
+    use crate::shape::Setting;
+    use crate::shape::read::tests::{Reading, text};
     use crate::tables::Tag;
 
     /// A run in a font with `features`, of which the switch of each is the bit of

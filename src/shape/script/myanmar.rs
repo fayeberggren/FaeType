@@ -3,16 +3,16 @@
 use std::ops::Range;
 
 use super::common::{FRONT, circles, inside, is_plain, order, stage, syllables};
-use crate::shaper::recipe::{ask, plain};
-use crate::shaper::row::Row;
-use crate::shaper::syllable::kinds;
-use crate::shaper::syllable::tables::myanmar::kind::{
+use crate::shape::recipe::{ask, plain};
+use crate::shape::row::Row;
+use crate::shape::syllable::kinds;
+use crate::shape::syllable::tables::myanmar::kind::{
     ANUSVARA, ASAT, BELOW, CONSONANT, HALANT, LEFT, MEDIAL_RA, PLACEHOLDER, RA, SELECTOR,
 };
-use crate::shaper::syllable::tables::myanmar::{AUTOMATON, syllable};
-use crate::shaper::{Ask, Job, Joiners, Part, Place, Reach, Shaper, Stage};
+use crate::shape::syllable::tables::myanmar::{AUTOMATON, syllable};
+use crate::shape::{Ask, Job, Joiners, Part, Place, Reach, Shaper, Stage};
 
-pub(in crate::shaper) static MYANMAR: Part = Part {
+pub(in crate::shape) static MYANMAR: Part = Part {
     stages: &[
         stage(&[]),
         Stage {
@@ -113,9 +113,9 @@ fn set_ranks(row: &mut Row, places: Range<Place>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shaper::Home;
-    use crate::shaper::read::tests::{Reading, text};
-    use crate::shaper::script::common::tests::check;
+    use crate::shape::Home;
+    use crate::shape::read::tests::{Reading, text};
+    use crate::shape::script::common::tests::check;
 
     const FONT: &str = "1000..109F FE00";
 

@@ -1,4 +1,4 @@
-//! `src/shaper/tables/languages.rs`: the OpenType language system tags of
+//! `src/shape/tables/languages.rs`: the OpenType language system tags of
 //! each language code, from OpenType's registry of the tags, IANA's of
 //! language subtags, and CLDR's aliases of languages.
 

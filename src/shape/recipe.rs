@@ -728,9 +728,9 @@ mod tests {
 
     use super::*;
     use crate::face::{Face, Scratch};
-    use crate::shaper::check::check;
-    use crate::shaper::work::Work;
-    use crate::shaper::{Record, Stage, history};
+    use crate::shape::check::check;
+    use crate::shape::work::Work;
+    use crate::shape::{Record, Stage, history};
     use crate::tables::tests::{Bytes, sfnt};
 
     const LTR: Direction = Direction::LeftToRight;

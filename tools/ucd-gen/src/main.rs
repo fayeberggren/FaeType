@@ -1,6 +1,6 @@
 //! Regenerates the committed Unicode tables in `src/unicode/tables/` from
 //! the Unicode Character Database and ICU's dictionary sources, the
-//! shaper's syllables and vowel signs in `src/shaper/tables/` from the same
+//! shaper's syllables and vowel signs in `src/shape/tables/` from the same
 //! database and Microsoft's font-tools, its language tags there from the
 //! registries of OpenType and IANA and from CLDR;
 //! `tools/fetch-data.sh ucd icu ms-font-tools languages` fetches them into
@@ -61,7 +61,7 @@ fn generate(root: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
         (tables.join("case.rs"), case.into_bytes()),
         (tables.join("normalize.rs"), normalize.into_bytes()),
         (
-            root.join("src/shaper/tables/syllables.rs"),
+            root.join("src/shape/tables/syllables.rs"),
             syllables.into_bytes(),
         ),
     ];
@@ -70,11 +70,11 @@ fn generate(root: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     };
     let vowel_signs = read(additional.join("IndicShapingInvalidCluster.txt"))?;
     files.push((
-        root.join("src/shaper/tables/vowel_signs.rs"),
+        root.join("src/shape/tables/vowel_signs.rs"),
         vowel_signs::generate(&vowel_signs)?.into_bytes(),
     ));
     files.push((
-        root.join("src/shaper/tables/languages.rs"),
+        root.join("src/shape/tables/languages.rs"),
         languages::generate(&root.join("target/data/languages"))?.into_bytes(),
     ));
     // ICU's dictionary sources, by the script whose runs they break.

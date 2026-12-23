@@ -173,12 +173,12 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::shaper::compare::tests::words;
-    use crate::shaper::rules::tests::{Written, contexts, delta, with};
-    use crate::shaper::substitute::tests::{array, glyphs, ligatures, listing};
-    use crate::shaper::syllable::tables::khmer;
-    use crate::shaper::work::Work;
-    use crate::shaper::*;
+    use crate::shape::compare::tests::words;
+    use crate::shape::rules::tests::{Written, contexts, delta, with};
+    use crate::shape::substitute::tests::{array, glyphs, ligatures, listing};
+    use crate::shape::syllable::tables::khmer;
+    use crate::shape::work::Work;
+    use crate::shape::*;
 
     /// A recipe with an entry of `GSUB` for each lookup, on by these switches.
     /// The first `inside` keep to syllables.
@@ -196,7 +196,7 @@ mod tests {
             placing: switches.len() as u16,
             units: 0..inside,
             steps: steps.to_vec(),
-            ..crate::shaper::tests::recipe()
+            ..crate::shape::tests::recipe()
         }
     }
 

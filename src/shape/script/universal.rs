@@ -3,15 +3,15 @@
 
 use super::common::{FRONT, circles, inside, is_plain, order, shift, stage, switches, syllables};
 use super::joining::forms;
-use crate::shaper::recipe::{ask, plain};
-use crate::shaper::row::Row;
-use crate::shaper::syllable::kinds;
-use crate::shaper::syllable::tables::universal::{AUTOMATON, kind, syllable};
-use crate::shaper::{Job, Joiners, Part, Place, Reach, Record, Shaper, Stage, history};
+use crate::shape::recipe::{ask, plain};
+use crate::shape::row::Row;
+use crate::shape::syllable::kinds;
+use crate::shape::syllable::tables::universal::{AUTOMATON, kind, syllable};
+use crate::shape::{Job, Joiners, Part, Place, Reach, Record, Shaper, Stage, history};
 use crate::tables::Tag;
 use crate::unicode::props::Script;
 
-pub(in crate::shaper) static UNIVERSAL: Part = Part {
+pub(in crate::shape) static UNIVERSAL: Part = Part {
     stages: &[
         // Of the direction, fractions and `rand`.
         stage(&[]),
@@ -221,10 +221,10 @@ fn goes_before(record: &Record) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shaper::rules::tests::with;
-    use crate::shaper::substitute::tests::glyphs;
-    use crate::shaper::work::Work;
-    use crate::shaper::{Home, Record};
+    use crate::shape::rules::tests::with;
+    use crate::shape::substitute::tests::glyphs;
+    use crate::shape::work::Work;
+    use crate::shape::{Home, Record};
 
     /// Calls `then` with a letter syllable of glyphs of these kinds, `a` the
     /// first.

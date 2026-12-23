@@ -1,4 +1,4 @@
-//! `src/shaper/tables/vowel_signs.rs`: the letters and vowel signs that
+//! `src/shape/tables/vowel_signs.rs`: the letters and vowel signs that
 //! together look like another letter, from Microsoft's
 //! `USE/IndicShapingInvalidCluster.txt` in microsoft/font-tools.
 

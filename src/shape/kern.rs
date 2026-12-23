@@ -205,9 +205,9 @@ mod tests {
 
     use super::*;
     use crate::face::FaceInstance;
-    use crate::shaper::Feature;
-    use crate::shaper::Work;
-    use crate::shaper::boxes::{self, Tables, classes, glyph, positions, shaped, shaped_within};
+    use crate::shape::Feature;
+    use crate::shape::Work;
+    use crate::shape::boxes::{self, Tables, classes, glyph, positions, shaped, shaped_within};
     use crate::tables::kern::tests::{classes as by_class, pairs, table};
     use crate::tables::layout::glyph_class;
 

@@ -214,9 +214,9 @@ pub(super) fn has_form(job: &Job, entries: Range<u16>, glyphs: &[u16]) -> Form {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::shaper::compare::tests::{chain, words};
-    use crate::shaper::substitute::tests::{array, glyphs, listing, with_tables};
-    use crate::shaper::*;
+    use crate::shape::compare::tests::{chain, words};
+    use crate::shape::substitute::tests::{array, glyphs, listing, with_tables};
+    use crate::shape::*;
     use crate::tables::layout::tests::coverage1;
 
     /// Tries the lookup `number` at the first glyph, as the walk does.

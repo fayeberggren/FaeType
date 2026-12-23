@@ -4,7 +4,7 @@
 // The Universal shaper's kinds are from Microsoft's font-tools too, under the
 // MIT License (THIRD-PARTY.txt).
 
-use crate::shaper::Automaton;
+use crate::shape::Automaton;
 
 pub mod indic {
 pub mod kind {

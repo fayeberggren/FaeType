@@ -8,7 +8,7 @@ use super::breaking::{Breaker, Broken, Piece, Reach};
 use super::shaped::{Cluster, Item, Kind, Setting, Shaped, Shapes, is_break};
 use super::*;
 use crate::face::FaceInstance;
-use crate::shaper::ShapedRun;
+use crate::shape::ShapedRun;
 use crate::tables::base::{Baseline, Baselines};
 use crate::test_fonts;
 use crate::unicode::bidi::Paragraph as Bidi;
