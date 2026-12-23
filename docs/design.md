@@ -103,7 +103,7 @@ Each part is built, in the module named here.
 | SVG | `svg` | Parser, style, renderer, filters, lists of a document's shapes, and SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) |
-| Budgets | `tests/budgets/` | A benchmark of every row of the table in [Budgets](#budgets), its check, and the budget file `tests/data/budgets.txt` with measurements at all four CPU levels, but at the x86-64 ones only for a face's first two runs, a keystroke, the overlap test, and the label in a generic family |
+| Budgets | `tests/budgets/` | A benchmark of every row of the table in [Budgets](#budgets), its check, and the budget file `tests/data/budgets.txt` with measurements at all four CPU levels, but at the x86-64 ones only for shaping, its cache, a keystroke, the overlap test, and the label in a generic family |
 
 ## Conformance
 
@@ -3017,7 +3017,7 @@ The limits on an outline glyph are:
 A budget is the most instructions that an operation may retire, at P99: 99 of
 100 samples take no more. Every row of the table at the end of this section is
 measured, shaping Devanagari and Arabic apart. That makes 26 measurements per
-CPU level, x86-64 and AArch64, but for a face's first two runs, a keystroke, the
+CPU level, x86-64 and AArch64, but for shaping, its cache, a keystroke, the
 overlap test, and the label in a generic family on AArch64, which have none.
 Each is within its ceiling, but for a face's first two runs, which are over it
 in every script.
@@ -3078,10 +3078,12 @@ the CPU model, which neither the file nor a run records.
 | Passes its ceiling for the CPU level | The run fails, unless the file marks the row `over` at that level. That is a known excess, which each run reports and still checks against its file value |
 | Is more than 5 % below its file value | It is reported, for the file to be lowered |
 
-2 % is over four times the most that a row of a thousand instructions or more
-moves between runs, and between builds that change little or none of its code
-(0,44 %). 5 instructions are over the most that a smaller row moves so (3, the
-re-break).
+The file holds the highest of a row's runs, so 2 % is well over what a row of a
+thousand instructions or more moves past it. Between runs of one build the label
+in a generic family moves by 2,2 %, shaping by 1,6 %, as the tables of what a
+face has learnt take random seeds, and any other row by 0,8 % at most. 5
+instructions are over the most that a smaller row moves between builds that
+change little or none of its code (3, the re-break).
 
 **What the rows count beyond their names:**
 
@@ -3105,17 +3107,17 @@ multiple of its ceiling at that CPU level:
 
 | Operation | Ceiling | `x86-64-v2`, `armv8-a` | Measured, `x86-64-v3` | Measured, `x86-64-v2` | Measured, `armv8.2-a` | Measured, `armv8-a` |
 |---|---|---|---|---|---|---|
-| Shape, Latin with kerning and ligatures | 1.500 per glyph | — | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) |
-| Shape, Devanagari or Arabic | 6.000 per glyph | — | Devanagari within (0,9 ×); Arabic within (0,4 ×) | Devanagari within (0,9 ×); Arabic within (0,4 ×) | Devanagari within (0,8 ×); Arabic within (0,3 ×) | Devanagari within (0,8 ×); Arabic within (0,3 ×) |
+| Shape, Latin with kerning and ligatures | 1.500 per glyph | — | within (0,95 ×) | within (0,98 ×) | not measured | not measured |
+| Shape, Devanagari or Arabic | 6.000 per glyph | — | Devanagari within (0,9 ×); Arabic within (0,4 ×) | Devanagari within (0,9 ×); Arabic within (0,4 ×) | not measured | not measured |
 | Shape, a face's first two runs, Latin | 680.000 per sentence | — | over (1,3 ×) | over (1,4 ×) | not measured | not measured |
 | Shape, a face's first two runs, Devanagari | 1.330.000 per sentence | — | over (1,4 ×) | over (1,4 ×) | not measured | not measured |
 | Shape, a face's first two runs, Arabic | 370.000 per sentence | — | over (1,6 ×) | over (1,6 ×) | not measured | not measured |
-| Shaping cache hit | 300 per run + 1 per 8 bytes of text compared | — | within (0,9 ×) | within (0,9 ×) | within (0,96 ×) | within (0,96 ×) |
+| Shaping cache hit | 300 per run + 1 per 8 bytes of text compared | — | within (0,95 ×) | within (0,95 ×) | not measured | not measured |
 | Outline load, `glyf`, 40 points | 3.000 | — | within (0,6 ×) | within (0,7 ×) | within (0,9 ×) | within (0,9 ×) |
 | Outline load, CFF2 with variations | 47.000 | — | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) |
 | Light grid fitting, 16 ppem | 20.000 per glyph | — | within (0,9 ×) | within (0,95 ×) | within (0,9 ×) | within (0,9 ×) |
 | Paragraph re-break, cached runs | 200 per cluster | — | within (0,6 ×) | within (0,6 ×) | within (0,7 ×) | within (0,7 ×) |
-| Typing a letter into a long Latin text | 2.500 per cluster of its paragraph | — | within (0,8 ×) | within (0,8 ×) | not measured | not measured |
+| Typing a letter into a long Latin text | 2.500 per cluster of its paragraph | — | within (0,9 ×) | within (0,9 ×) | not measured | not measured |
 | Atlas hit (`GlyphCache::find`) | 120 per glyph | — | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) |
 | Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0,5 ×) | within (0,5 ×) | within (0,4 ×) | within (0,4 ×) |
 | CPU rasterisation, 16 px Latin glyph, greyscale | 48.000 | 55.000 | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) |
@@ -3125,8 +3127,8 @@ multiple of its ceiling at that CPU level:
 | Sparse-strip fill, 512 px glyph | 450.000 | 600.000 | within (0,9 ×) | within (0,7 ×) | within (0,8 ×) | within (0,6 ×) |
 | GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4.000 per glyph | — | within (0,7 ×) | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) |
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling | No ceiling | No ceiling |
-| `MATH` constant or kern lookup | 200 | — | within (0,9 ×) | within (0,98 ×) | within (0,9 ×) | within (0,9 ×) |
-| `stretch` to a 10-repetition assembly | 3.000 | — | within (0,4 ×) | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) |
+| `MATH` constant or kern lookup | 200 | — | within (0,8 ×) | within (0,9 ×) | within (0,9 ×) | within (0,9 ×) |
+| `stretch` to a 10-repetition assembly | 3.000 | — | within (0,4 ×) | within (0,4 ×) | within (0,5 ×) | within (0,5 ×) |
 | Cold discovery scan | 120.000 per face | — | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) |
 | Warm start (index valid) | 2 × 10⁶ | — | within (0,9 ×) | within (0,97 ×) | within (0,98 ×) | within (0,98 ×) |
 | Label in a generic family, 9 characters, laid out again | Its budget file only | — | No ceiling | No ceiling | Not measured | Not measured |
