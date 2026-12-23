@@ -195,29 +195,51 @@ fn outline_with<const CFF2: bool, S: CffSink>(
     pen: &mut S,
     work: &mut Work,
 ) -> Result<Info> {
-    let Scratch {
-        values,
-        active,
-        transient,
-    } = scratch;
-    let mut machine = Machine::new(source, glyph, pen, hints, active, transient, *work)?;
-    let (pos, end) = source.cff.charstring_range(source.data, glyph)?;
-    let drawn = machine.run_inner::<CFF2>(values, pos, end);
-    *work = machine.work();
+    hints.clear();
+    if source.data.len() > u32::MAX as usize {
+        return Err(TRUNCATED);
+    }
+    let cap = most_ops(work);
+    let mut machine = Machine {
+        source,
+        pen,
+        hints,
+        hints_valid: true,
+        point: [0.0, 0.0],
+        open: false,
+        stems: 0,
+        mask_len: 0,
+        width_done: CFF2,
+        work: *work,
+        cap,
+        left: cap,
+        local: Index::default(),
+        vsindex: 0,
+        regions: None,
+        active: &mut scratch.active,
+        transient: &mut scratch.transient,
+        stored: 0,
+        in_seac: false,
+        bounds: Bounds::EMPTY,
+    };
+    machine.select(glyph)?;
+    let range = source.cff.charstring_range(source.data, glyph)?;
+    let drawn = machine.run::<CFF2>(&mut scratch.values, range);
+    // Each operator and operand counted is a unit of work.
+    let ops = u64::from(machine.cap - machine.left);
+    work.spent = machine.work.spent.saturating_add(ops);
     drawn?;
-    let bounds = machine.bounds;
-    let valid = machine.hints_valid;
     machine.pen.close();
-    if !valid || machine.hints.stems.len() > MAX_STEMS {
-        machine.hints.clear();
-    } else if !machine.hints.stems.is_empty() {
-        if let Some([x0, y0, x1, y1]) = bounds.get() {
-            for stem in &mut machine.hints.stems {
-                let (low, high) = if stem.horizontal { (y0, y1) } else { (x0, x1) };
-                stem.position = fmin(fmax(stem.position, low), high);
-                if stem.width >= 0.0 {
-                    stem.width = fmin(stem.width, high - stem.position);
-                }
+    let (valid, bounds) = (machine.hints_valid, machine.bounds.get());
+    if !valid || hints.stems.len() > MAX_STEMS {
+        hints.clear();
+    }
+    if let Some([x0, y0, x1, y1]) = bounds {
+        for stem in &mut hints.stems {
+            let (low, high) = if stem.horizontal { (y0, y1) } else { (x0, x1) };
+            stem.position = fmin(fmax(stem.position, low), high);
+            if stem.width >= 0.0 {
+                stem.width = fmin(stem.width, high - stem.position);
             }
         }
     }
@@ -225,6 +247,13 @@ fn outline_with<const CFF2: bool, S: CffSink>(
         kind: if CFF2 { Kind::Cff2 } else { Kind::Cff },
         overlap_flag: false,
     })
+}
+
+/// The most operators and operands a load may execute with `work` spent:
+/// [`MAX_OPS`], or what the limit leaves, whichever is less. O(1).
+fn most_ops(work: &Work) -> u32 {
+    let left = work.limit.saturating_sub(work.spent);
+    left.min(u64::from(MAX_OPS)) as u32
 }
 
 /// Axis-aligned bounding box of drawn points stored as `[-x_min, -y_min,
@@ -334,35 +363,76 @@ struct Subrs {
 impl Subrs {
     /// O(1).
     fn new(index: Index) -> Subrs {
-        Subrs {
-            index,
-            bias: bias(index.count),
-        }
+        let bias = match index.count {
+            ..1240 => 107,
+            1240..33_900 => 1131,
+            _ => 32_768,
+        };
+        Subrs { index, bias }
     }
 
-    /// Where in `data` the code lies that `number` names in a call from
-    /// `depth` subroutines deep. O(1).
+    /// The subroutine of `data` that a call names by `number`. O(1).
     #[inline(always)]
-    fn code(&self, data: &[u8], number: i32, depth: usize) -> Result<(u32, u32)> {
-        if depth >= MAX_SUBR_DEPTH as usize {
-            return Err(Error::Limit("subroutine nesting"));
-        }
+    fn code(&self, data: &[u8], number: i32) -> Result<Code> {
         let number = number.wrapping_add(self.bias) as u32;
-        let (start, end) = self.index.range(data, number)?;
-        Ok((start as u32, end as u32))
+        Ok(Code::new(self.index.range(data, number)?))
     }
 }
 
-/// A subroutine's bias, by its INDEX's count. O(1).
-#[inline(always)]
-fn bias(count: u32) -> i32 {
-    if count < 1240 {
-        107
-    } else if count < 33_900 {
-        1131
-    } else {
-        32_768
+/// Where in the table, of at most 2³² − 1 bytes, the part of a charstring
+/// lies that is not read yet.
+#[derive(Clone, Copy, Default)]
+struct Code {
+    at: u32,
+    end: u32,
+}
+
+impl Code {
+    #[inline(always)]
+    fn new((start, end): (usize, usize)) -> Code {
+        Code {
+            at: start as u32,
+            end: end as u32,
+        }
     }
+
+    /// The next `N` bytes, passing them. O(1).
+    #[inline(always)]
+    fn take<const N: usize>(&mut self, data: &[u8]) -> Result<[u8; N]> {
+        let at = self.at as usize;
+        match data.get(at..at + N) {
+            Some(bytes) if self.end - self.at >= N as u32 => {
+                self.at += N as u32;
+                Ok(bytes.try_into().expect("N bytes"))
+            }
+            _ => Err(Error::Malformed("charstring truncated")),
+        }
+    }
+}
+
+/// Puts `code`, where a call left it, on top of the `depth` codes in
+/// `callers`. O(1).
+#[inline(always)]
+fn enter(
+    callers: &mut [Code; MAX_SUBR_DEPTH as usize],
+    depth: &mut usize,
+    code: Code,
+) -> Result<()> {
+    let Some(caller) = callers.get_mut(*depth) else {
+        return Err(Error::Limit("subroutine nesting"));
+    };
+    *caller = code;
+    *depth += 1;
+    Ok(())
+}
+
+/// Takes the code on top of the `depth` codes in `callers`, where the
+/// caller goes on, if there is one. O(1).
+#[inline(always)]
+fn leave(callers: &[Code; MAX_SUBR_DEPTH as usize], depth: &mut usize) -> Option<Code> {
+    let caller = callers.get(depth.wrapping_sub(1))?;
+    *depth -= 1;
+    Some(*caller)
 }
 
 /// Adds to each of `values` its deltas, one for each of `regions` regions,
@@ -415,117 +485,51 @@ fn remove_first(values: &mut [f32], len: usize) -> usize {
     len - 1
 }
 
-/// Converts a 16.16 fixed-point operand (`255`) to `f32`. O(1).
-#[cold]
-#[inline(never)]
-fn decode_fixed(bytes: [u8; 4]) -> f32 {
-    i32::from_be_bytes(bytes) as f32 / 65536.0
+/// Puts `value` on the stack of `len` operands, which holds `most`, and
+/// returns how many there are then. O(1).
+#[inline(always)]
+fn push(values: &mut [f32], len: usize, most: usize, value: f32) -> Result<usize> {
+    if len >= most {
+        return Err(Error::Limit("charstring operand stack"));
+    }
+    values[len] = value;
+    Ok(len + 1)
 }
 
-/// Converts a non-1-byte `blend` operand count to `usize`, clamping negative
-/// values to 0. O(1).
-#[cold]
-#[inline(never)]
-fn blend_count_f32(raw: f32) -> usize {
-    raw.max(0.0) as usize
-}
-
-/// Converts a `vsindex` operand to `u16`, clamping to `0..=65535`. O(1).
-#[cold]
-#[inline(never)]
-fn vsindex_f32(raw: f32) -> u16 {
-    raw.clamp(0.0, 65535.0) as u16
-}
-
-struct Machine<'s, 'p, 'h, 'b, S: CffSink> {
-    source: &'s Source<'s>,
-    pen: &'p mut S,
-    hints: &'h mut Hints,
+/// The interpreter of one glyph's charstrings.
+struct Machine<'a, S: CffSink> {
+    source: &'a Source<'a>,
+    pen: &'a mut S,
+    hints: &'a mut Hints,
     hints_valid: bool,
     point: Point,
     open: bool,
     stems: usize,
     mask_len: usize,
     width_done: bool,
-    /// The operators and operands counted.
-    ops: u32,
-    /// The work charged besides them: the work's at the start, and the
-    /// operands `blend` reads.
-    charged: u64,
-    work_limit: u64,
-    /// The most operators and operands that may be counted: [`MAX_OPS`],
-    /// or what the work limit leaves past `charged`, whichever is less.
+    /// The work spent, but for the operators and operands counted.
+    work: Work,
+    /// The most operators and operands that may be counted ([`most_ops`]),
+    /// and how many of them are left.
     cap: u32,
+    left: u32,
     local: Index,
     vsindex: u16,
-    /// The region count of the item variation data `vsindex` selects, or
-    /// `usize::MAX` while its active regions are not loaded.
-    blend_k: usize,
+    /// The region count of the item variation data `vsindex` selects, once
+    /// its active regions are loaded.
+    regions: Option<usize>,
     /// Its active regions.
-    active: &'b mut Vec<ActiveRegion>,
+    active: &'a mut Vec<ActiveRegion>,
     /// The array of `put` and `get`, whose element i holds what the current
     /// charstring stored where bit i of `stored` is set.
-    transient: &'b mut [f32; TRANSIENT],
+    transient: &'a mut [f32; TRANSIENT],
     stored: u32,
     in_seac: bool,
     /// The bounds of the points drawn in the current charstring.
     bounds: Bounds,
 }
 
-impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
-    fn new(
-        source: &'s Source<'s>,
-        glyph: u16,
-        pen: &'p mut S,
-        hints: &'h mut Hints,
-        active: &'b mut Vec<ActiveRegion>,
-        transient: &'b mut [f32; TRANSIENT],
-        work: Work,
-    ) -> Result<Self> {
-        hints.clear();
-        let mut machine = Machine {
-            source,
-            pen,
-            hints,
-            hints_valid: true,
-            point: [0.0, 0.0],
-            open: false,
-            stems: 0,
-            mask_len: 0,
-            width_done: source.cff.cff2,
-            ops: 0,
-            charged: work.spent,
-            work_limit: work.limit,
-            cap: 0,
-            local: Index::default(),
-            vsindex: 0,
-            blend_k: usize::MAX,
-            active,
-            transient,
-            stored: 0,
-            in_seac: false,
-            bounds: Bounds::EMPTY,
-        };
-        machine.cap = machine.cap();
-        machine.select(glyph)?;
-        Ok(machine)
-    }
-
-    /// The work spent so far. O(1).
-    fn work(&self) -> Work {
-        Work {
-            spent: self.charged.saturating_add(u64::from(self.ops)),
-            limit: self.work_limit,
-        }
-    }
-
-    /// The most operators and operands that may be counted. O(1).
-    #[inline(always)]
-    fn cap(&self) -> u32 {
-        let left = self.work_limit.saturating_sub(self.charged);
-        left.min(u64::from(MAX_OPS)) as u32
-    }
-
+impl<'a, S: CffSink> Machine<'a, S> {
     /// Takes the local subroutines and default `vsindex` of `glyph`'s font.
     /// O(log r) for r FDSelect ranges, O(1) for single-font CFF.
     fn select(&mut self, glyph: u16) -> Result<()> {
@@ -533,17 +537,26 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
         let private = self.source.cff.fonts[font];
         self.local = private.subrs;
         self.vsindex = private.vsindex;
-        self.blend_k = usize::MAX;
+        self.regions = None;
         Ok(())
     }
 
-    /// Counts the operator or operand that passes a limit, recording the
-    /// incremented count in `self.ops`. O(1).
+    /// Runs `f`, which counts in the machine, where `left` holds what is
+    /// left of the count. O(1) beyond `f`.
+    #[inline(always)]
+    fn counted<T>(&mut self, left: &mut u32, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.left = *left;
+        let result = f(self);
+        *left = self.left;
+        result
+    }
+
+    /// Counts the operator or operand that passes a limit. O(1).
     #[cold]
     #[inline(never)]
-    fn count_past(&mut self, ops: u32) -> Error {
-        self.ops = ops + 1;
-        if self.charged.saturating_add(u64::from(self.ops)) > self.work_limit {
+    fn count_past(&mut self) -> Error {
+        self.work.spent = self.work.spent.saturating_add(1);
+        if self.work.spent.saturating_add(u64::from(self.cap)) > self.work.limit {
             return Error::Limit("outline work");
         }
         Error::Limit("charstring operations")
@@ -635,63 +648,49 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
             .source
             .store
             .ok_or(Error::Malformed("blend without a store"))?;
-        let regions = store.data_regions(self.vsindex)?;
-        let count = regions.len() / 2;
+        let regions = store.data_regions(self.vsindex)?.as_chunks().0;
         if n == 0 {
             return Ok(0);
         }
-        if count > MAX_BLEND_REGIONS {
+        if regions.len() > MAX_BLEND_REGIONS {
             return Err(Error::Malformed("blend operands"));
         }
         self.active.clear();
-        for (at, region) in (0..).zip(regions.chunks_exact(2)) {
-            let region = usize::from(u16::from_be_bytes([region[0], region[1]]));
+        for (at, &region) in (0..).zip(regions) {
+            let region = usize::from(u16::from_be_bytes(region));
             let scalar = self.source.scalars.get(region).copied().unwrap_or(0.0);
             if scalar != 0.0 {
                 self.active.push((at, scalar));
             }
         }
-        self.blend_k = count;
-        Ok(count)
+        self.regions = Some(regions.len());
+        Ok(regions.len())
     }
 
-    /// Executes a `blend` operator of `n` values on `values[..stack_len]`,
-    /// returning the updated `(stack_len, rem)`. O(1 + n × k) for k regions,
+    /// Executes a `blend` operator of `n` values on `values[..len]`,
+    /// returning how many operands are left. O(1 + n × k) for k regions,
     /// each of the n × k deltas counted.
     #[inline(never)]
-    fn do_blend(
-        &mut self,
-        values: &mut [f32],
-        stack_len: usize,
-        n: usize,
-        mut rem: u32,
-    ) -> Result<(usize, u32)> {
-        let k = if self.blend_k != usize::MAX {
-            self.blend_k
-        } else {
-            self.load_active(n)?
+    fn blend(&mut self, values: &mut [f32], len: usize, n: usize) -> Result<usize> {
+        let k = match self.regions {
+            Some(k) => k,
+            None => self.load_active(n)?,
         };
         let total = n.saturating_mul(k + 1);
-        let Some(base) = stack_len.checked_sub(total) else {
+        let Some(base) = len.checked_sub(total) else {
             return Err(Error::Malformed("blend operands"));
         };
         // Without regions a blend costs n but leaves the stack as it was.
-        let charged = self.charged.saturating_add(total as u64);
-        self.charged = charged;
-        if charged > self.work_limit.saturating_sub(u64::from(MAX_OPS)) {
-            let ops = self.cap - rem;
-            if charged.saturating_add(u64::from(ops)) > self.work_limit {
-                return Err(Error::Limit("outline work"));
-            }
-            let cap = self.cap();
-            self.cap = cap;
-            rem = cap.saturating_sub(ops);
-        }
-        let (values, deltas) = values[base..stack_len].split_at_mut(n);
+        self.work.spent = self.work.spent.saturating_add(total as u64);
+        let cap = most_ops(&self.work);
+        let left = cap.checked_sub(self.cap - self.left);
+        self.left = left.ok_or(Error::Limit("outline work"))?;
+        self.cap = cap;
+        let (values, deltas) = values[base..len].split_at_mut(n);
         if n > 0 {
             blend(values, deltas, k, self.active);
         }
-        Ok((base + n, rem))
+        Ok(base + n)
     }
 
     /// The path operator `op`, other than a move, over `args`, of which it
@@ -913,371 +912,258 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
         Ok(())
     }
 
-    /// Runs the charstring at `data[pos..end]` and the subroutines it calls,
-    /// specialised for CFF vs CFF2. Keeping the cursor as `(pos, end)` offsets
-    /// into the whole table lets even short subroutines decode one-byte number
-    /// runs in one fixed 8-byte SIMD step whenever
-    /// `pos < data.len().saturating_sub(7)`, `stack_len <= stack_cap - 8`, and
-    /// `rem >= 9`. O(min(o + w, limit)) for [`Pen`], O(min(o + w, limit) +
+    /// Runs the charstring at `pos..end` in the table and the subroutines
+    /// it calls. O(min(o + w, limit)) for [`Pen`], O(min(o + w, limit) +
     /// min(s, flatten_limit)) for [`FlattenPen`] sampling s points.
     #[inline(never)]
-    fn run_inner<const CFF2: bool>(
+    fn run<const CFF2: bool>(
         &mut self,
         values: &mut [f32; CFF2_STACK + 8],
-        pos: usize,
-        end: usize,
+        range: (usize, usize),
+    ) -> Result<()> {
+        // A load takes 1 % fewer instructions than with the count in the
+        // machine.
+        let mut left = self.left;
+        let result = self.interpret::<CFF2>(values, range, &mut left);
+        self.left = left;
+        result
+    }
+
+    /// [`Machine::run`], with what is left of the count in `left`.
+    #[inline(always)]
+    fn interpret<const CFF2: bool>(
+        &mut self,
+        values: &mut [f32; CFF2_STACK + 8],
+        range: (usize, usize),
+        left: &mut u32,
     ) -> Result<()> {
         let data = self.source.data;
-        if data.len() > u32::MAX as usize {
-            return Err(TRUNCATED);
-        }
-        let mut pos = pos as u32;
-        let mut end = end as u32;
-        let stack_cap: usize = if CFF2 { CFF2_STACK } else { CFF_STACK };
-        let safe_stack: usize = stack_cap - 8;
-        let mut frames = [(0u32, 0u32); 16];
+        let mut code = Code::new(range);
+        let most = if CFF2 { CFF2_STACK } else { CFF_STACK };
+        let local = Subrs::new(self.local);
+        let global = Subrs::new(self.source.cff.global_subrs);
+        // Where the callers of the current subroutine go on.
+        let mut callers = [Code::default(); MAX_SUBR_DEPTH as usize];
         let mut depth = 0usize;
-        let mut stack_len = 0usize;
-        let mut rem = self.cap.saturating_sub(self.ops);
-        let local_subrs = Subrs::new(self.local);
-        let global_subrs = Subrs::new(self.source.cff.global_subrs);
-        let truncated = Error::Malformed("charstring truncated");
-
-        let result: Result<()> = 'run: loop {
-            if pos >= end {
+        // The operands on the stack.
+        let mut len = 0;
+        loop {
+            if code.at >= code.end {
                 // The charstring ran out: a subroutine returns.
-                if depth == 0 {
-                    break 'run Ok(());
+                match leave(&callers, &mut depth) {
+                    Some(caller) => code = caller,
+                    None => return Ok(()),
                 }
-                depth -= 1;
-                (pos, end) = frames[depth & 15];
                 continue;
             }
-            let pos_u = pos as usize;
-            let b0 = if let Some(chunk) = (stack_len <= safe_stack && rem >= 9)
-                .then(|| pos_u.checked_add(8).and_then(|hi| data.get(pos_u..hi)))
-                .flatten()
+            let at = code.at as usize;
+            let mut op = data[at];
+            // Numbers of one byte come in runs, up to 8 of which are read at
+            // once where the stack and the count have room for as many and
+            // an operator.
+            if matches!(op, 32..=246)
+                && len <= most - 8
+                && let Some(bytes) = data.get(at..at + 8)
+                && *left > 8
             {
-                let chunk: &[u8; 8] = chunk.try_into().expect("8");
-                if !CFF2 && chunk[0].wrapping_sub(32) >= 215 {
-                    rem -= 1;
-                    pos += 1;
-                    chunk[0]
-                } else {
-                    let dst: &mut [f32; 8] = (&mut values[stack_len..stack_len + 8])
-                        .try_into()
-                        .expect("8");
-                    let decoded = crate::simd::cff_decode_1b_8(chunk, dst);
-                    let left = (end - pos) as usize;
-                    if decoded < left {
-                        if decoded < 8 {
-                            rem -= (decoded + 1) as u32;
-                            pos += (decoded + 1) as u32;
-                            let stopped = chunk[decoded];
-                            if decoded > 0 {
-                                let prev = chunk[decoded - 1];
-                                if stopped == 10 || (!CFF2 && stopped == 29) {
-                                    stack_len += decoded - 1;
-                                    let number = i32::from(prev) - 139;
-                                    let range = if stopped == 10 {
-                                        local_subrs.code(data, number, depth)
-                                    } else {
-                                        global_subrs.code(data, number, depth)
-                                    };
-                                    match range {
-                                        Ok((s, e)) => {
-                                            frames[depth & 15] = (pos, end);
-                                            depth += 1;
-                                            (pos, end) = (s, e);
-                                            continue 'run;
-                                        }
-                                        Err(e) => break 'run Err(e),
-                                    }
-                                }
-                                if CFF2 && stopped == 16 {
-                                    stack_len += decoded - 1;
-                                    let blend_n = (i32::from(prev) - 139).max(0) as usize;
-                                    match self.do_blend(values, stack_len, blend_n, rem) {
-                                        Ok((new_len, new_rem)) => {
-                                            stack_len = new_len;
-                                            rem = new_rem;
-                                        }
-                                        Err(e) => break 'run Err(e),
-                                    }
-                                    continue 'run;
-                                }
-                                stack_len += decoded;
-                            }
-                            stopped
-                        } else {
-                            rem -= 8;
-                            stack_len += 8;
-                            pos += 8;
-                            continue 'run;
+                let bytes: &[u8; 8] = bytes.try_into().expect("8");
+                let room = (&mut values[len..len + 8]).try_into().expect("8");
+                let numbers = crate::simd::cff_decode_1b_8(bytes, room) as u32;
+                let rest = code.end - code.at;
+                // A CFF2 subroutine, which has no return operator, often
+                // ends in numbers. Returning here saves 1 % of the
+                // instructions of the budget's CFF2 loads.
+                if CFF2 && numbers >= rest {
+                    *left -= rest;
+                    len += rest as usize;
+                    match leave(&callers, &mut depth) {
+                        Some(caller) => code = caller,
+                        None => return Ok(()),
+                    }
+                    continue;
+                }
+                if numbers >= rest || numbers == 8 {
+                    let numbers = numbers.min(rest);
+                    *left -= numbers;
+                    code.at += numbers;
+                    len += numbers as usize;
+                    continue;
+                }
+                *left -= numbers + 1;
+                code.at += numbers + 1;
+                len += numbers as usize;
+                op = bytes[numbers as usize];
+                // In CFF2 most calls and blends follow their number at once.
+                // Taking it here saves 7 % of those loads' instructions.
+                if CFF2 && numbers > 0 {
+                    let number = i32::from(bytes[numbers as usize - 1]) - 139;
+                    match op {
+                        10 => {
+                            enter(&mut callers, &mut depth, code)?;
+                            code = local.code(data, number)?;
+                            len -= 1;
+                            continue;
                         }
-                    } else {
-                        // Run reached `end` of the current charstring or subroutine.
-                        rem -= left as u32;
-                        stack_len += left;
-                        if depth == 0 {
-                            break 'run Ok(());
+                        16 => {
+                            let (top, n) = (len - 1, number.max(0) as usize);
+                            len = self.counted(left, |machine| machine.blend(values, top, n))?;
+                            continue;
                         }
-                        depth -= 1;
-                        (pos, end) = frames[depth & 15];
-                        continue 'run;
+                        _ => {}
                     }
                 }
             } else {
-                if rem == 0 {
-                    return Err(self.count_past(self.cap));
+                if *left == 0 {
+                    return Err(self.count_past());
                 }
-                rem -= 1;
-                let first = data[pos_u];
-                pos += 1;
-                if first.wrapping_sub(32) < 215 {
-                    if stack_len >= stack_cap {
-                        break 'run Err(Error::Limit("charstring operand stack"));
-                    }
-                    values[stack_len] = (i32::from(first) - 139) as f32;
-                    stack_len += 1;
-                    continue 'run;
-                }
-                first
-            };
-
-            match b0 {
+                *left -= 1;
+                code.at += 1;
+            }
+            // Each operand and operator leaves so many operands.
+            len = match op {
+                32..=246 => push(values, len, most, (i32::from(op) - 139) as f32)?,
                 247..=254 => {
-                    if pos >= end {
-                        break 'run Err(truncated);
-                    }
-                    let b1 = data[pos as usize];
-                    pos += 1;
-                    if stack_len >= stack_cap {
-                        break 'run Err(Error::Limit("charstring operand stack"));
-                    }
-                    let mag = ((i32::from(b0) - 247) & 3) * 256 + i32::from(b1) + 108;
-                    let value = if b0 < 251 { mag } else { -mag };
-                    values[stack_len] = value as f32;
-                    stack_len += 1;
+                    let [low] = code.take(data)?;
+                    let magnitude = i32::from((op - 247) % 4) * 256 + i32::from(low) + 108;
+                    let value = if op < 251 { magnitude } else { -magnitude };
+                    push(values, len, most, value as f32)?
                 }
                 28 => {
-                    if end - pos < 2 {
-                        break 'run Err(truncated);
-                    }
-                    let at = pos as usize;
-                    let hi = data[at];
-                    let lo = data[at + 1];
-                    pos += 2;
-                    if stack_len >= stack_cap {
-                        break 'run Err(Error::Limit("charstring operand stack"));
-                    }
-                    values[stack_len] = f32::from(i16::from_be_bytes([hi, lo]));
-                    stack_len += 1;
+                    let value = i16::from_be_bytes(code.take(data)?);
+                    push(values, len, most, f32::from(value))?
                 }
                 255 => {
-                    if end - pos < 4 {
-                        break 'run Err(truncated);
-                    }
-                    let at = pos as usize;
-                    let bytes = [data[at], data[at + 1], data[at + 2], data[at + 3]];
-                    pos += 4;
-                    if stack_len >= stack_cap {
-                        break 'run Err(Error::Limit("charstring operand stack"));
-                    }
-                    values[stack_len] = decode_fixed(bytes);
-                    stack_len += 1;
+                    let value = i32::from_be_bytes(code.take(data)?);
+                    push(values, len, most, from_fixed(value.into()))?
                 }
                 10 | 29 => {
-                    if stack_len == 0 {
-                        break 'run Err(Error::Malformed("callsubr without an index"));
-                    }
-                    stack_len -= 1;
-                    let number = values[stack_len] as i32;
-                    let range = if b0 == 10 {
-                        local_subrs.code(data, number, depth)
-                    } else {
-                        global_subrs.code(data, number, depth)
+                    let Some(top) = len.checked_sub(1) else {
+                        return Err(Error::Malformed("callsubr without an index"));
                     };
-                    match range {
-                        Ok((s, e)) => {
-                            frames[depth & 15] = (pos, end);
-                            depth += 1;
-                            (pos, end) = (s, e);
-                        }
-                        Err(e) => break 'run Err(e),
-                    }
+                    enter(&mut callers, &mut depth, code)?;
+                    let number = values[top] as i32;
+                    code = if op == 10 {
+                        local.code(data, number)?
+                    } else {
+                        global.code(data, number)?
+                    };
+                    top
+                }
+                11 if CFF2 => return Err(Error::Malformed("return in CFF2")),
+                11 => {
+                    code.at = code.end;
+                    len
                 }
                 16 if CFF2 => {
-                    if stack_len == 0 {
-                        break 'run Err(Error::Malformed("blend without a count"));
-                    }
-                    stack_len -= 1;
-                    let n = blend_count_f32(values[stack_len]);
-                    match self.do_blend(values, stack_len, n, rem) {
-                        Ok((new_len, new_rem)) => {
-                            stack_len = new_len;
-                            rem = new_rem;
-                        }
-                        Err(e) => break 'run Err(e),
-                    }
+                    let Some(top) = len.checked_sub(1) else {
+                        return Err(Error::Malformed("blend without a count"));
+                    };
+                    let n = (values[top] as i32).max(0) as usize;
+                    self.counted(left, |machine| machine.blend(values, top, n))?
                 }
                 5..=8 | 24..=27 | 30 | 31 => {
-                    self.path(b0, &values[..stack_len]);
-                    stack_len = 0;
+                    self.path(op, &values[..len]);
+                    0
                 }
-                21 => {
-                    if !CFF2 {
-                        stack_len = self.width(values, stack_len, 2, false);
-                    }
-                    if stack_len < 2 {
-                        break 'run Err(Error::Malformed("charstring operands"));
-                    }
-                    let dx = values[stack_len - 2];
-                    let dy = values[stack_len - 1];
+                4 | 21 | 22 => {
+                    let expected = if op == 21 { 2 } else { 1 };
+                    let len = self.width(values, len, expected, false);
+                    let (dx, dy) = match (op, &values[..len]) {
+                        (21, &[.., dx, dy]) => (dx, dy),
+                        (22, &[.., dx]) => (dx, 0.0),
+                        (4, &[.., dy]) => (0.0, dy),
+                        _ => return Err(Error::Malformed("charstring operands")),
+                    };
                     self.move_by(dx, dy);
-                    stack_len = 0;
+                    0
                 }
-                22 | 4 => {
-                    if !CFF2 {
-                        stack_len = self.width(values, stack_len, 1, false);
-                    }
-                    if stack_len < 1 {
-                        break 'run Err(Error::Malformed("charstring operands"));
-                    }
-                    let d = values[stack_len - 1];
-                    if b0 == 22 {
-                        self.move_by(d, 0.0);
-                    } else {
-                        self.move_by(0.0, d);
-                    }
-                    stack_len = 0;
-                }
-                11 => {
-                    if CFF2 {
-                        break 'run Err(Error::Malformed("return in CFF2"));
-                    }
-                    if depth == 0 {
-                        break 'run Ok(());
-                    }
-                    depth -= 1;
-                    (pos, end) = frames[depth & 15];
-                }
+                14 if CFF2 => return Err(Error::Malformed("endchar in CFF2")),
                 14 => {
-                    if CFF2 {
-                        break 'run Err(Error::Malformed("endchar in CFF2"));
-                    }
                     // A width before endchar makes one or five operands.
-                    if !self.width_done {
-                        self.width_done = true;
-                        if matches!(stack_len, 1 | 5) {
-                            stack_len = remove_first(values, stack_len);
-                        }
+                    if !self.width_done && matches!(len, 1 | 5) {
+                        len = remove_first(values, len);
                     }
-                    if stack_len == 4 {
-                        self.ops = self.cap - rem;
-                        let args: [f32; 4] = values[..4].try_into().expect("4");
-                        self.seac(values, args)?;
-                        self.close();
-                        return Ok(());
+                    if let [adx, ady, bchar, achar] = values[..len] {
+                        self.counted(left, |machine| {
+                            machine.seac(values, [adx, ady], [bchar, achar])
+                        })?;
                     }
                     self.close();
-                    break 'run Ok(());
+                    return Ok(());
                 }
                 1 | 3 | 18 | 23 => {
-                    self.stems(values, stack_len, matches!(b0, 1 | 18));
-                    stack_len = 0;
+                    self.stems(values, len, matches!(op, 1 | 18));
+                    0
                 }
                 19 | 20 => {
                     // The operands left before a mask are vertical stems.
-                    if stack_len > 0 {
-                        self.stems(values, stack_len, false);
+                    if len > 0 {
+                        self.stems(values, len, false);
                     }
                     self.width_done = true;
-                    let rest = &data[pos as usize..end as usize];
+                    let rest = &data[code.at as usize..code.end as usize];
                     let Some(mask) = rest.get(..self.mask_len) else {
-                        break 'run Err(Error::Malformed("hintmask truncated"));
+                        return Err(Error::Malformed("hintmask truncated"));
                     };
-                    pos += mask.len() as u32;
-                    if b0 == 19 && !self.in_seac && mask.len() <= MAX_STEMS / 8 {
+                    code.at += mask.len() as u32;
+                    if op == 19 && !self.in_seac && mask.len() <= MAX_STEMS / 8 {
                         let mut bytes = [0; MAX_STEMS / 8];
                         bytes[..mask.len()].copy_from_slice(mask);
                         self.hints.masks.push((self.pen.len(), bytes));
                     }
-                    stack_len = 0;
+                    0
                 }
                 15 if CFF2 => {
-                    if stack_len < 1 {
-                        break 'run Err(Error::Malformed("charstring operands"));
-                    }
-                    self.vsindex = vsindex_f32(values[stack_len - 1]);
-                    self.blend_k = usize::MAX;
-                    stack_len = 0;
+                    let [.., outer] = values[..len] else {
+                        return Err(Error::Malformed("charstring operands"));
+                    };
+                    self.vsindex = (outer as i32).clamp(0, 0xffff) as u16;
+                    self.regions = None;
+                    0
                 }
-                12 => {
-                    if pos >= end {
-                        break 'run Err(truncated);
-                    }
-                    let b1 = data[pos as usize];
-                    pos += 1;
+                12 => match code.take(data)? {
                     // `dotsection` does nothing; in CFF it leaves its
                     // operands to the next operator, so a `seac` endchar
                     // after it composes, and in CFF2 it clears them, as in
                     // HarfBuzz. TN 5177 marks it as clearing the stack.
-                    if b1 == 0 {
-                        if CFF2 {
-                            stack_len = 0;
-                        }
-                    } else if !CFF2 && b1 < 34 {
-                        stack_len = match self.calculate(b1, values, stack_len) {
-                            Ok(len) => len,
-                            Err(e) => break 'run Err(e),
-                        };
-                    } else {
-                        if let Err(e) = self.escape(b1, &values[..stack_len]) {
-                            break 'run Err(e);
-                        }
-                        stack_len = 0;
+                    [0] if CFF2 => 0,
+                    [0] => len,
+                    [escaped @ ..34] if !CFF2 => self.calculate(escaped, values, len)?,
+                    [escaped] => {
+                        self.escape(escaped, &values[..len])?;
+                        0
                     }
-                }
-                _ => break 'run Err(Error::Malformed("charstring operator")),
-            }
-        };
-        self.ops = self.cap - rem;
-        result
+                },
+                _ => return Err(Error::Malformed("charstring operator")),
+            };
+        }
     }
 
     /// `seac`: the base glyph of Standard Encoding code `bchar`, then the
-    /// accent of `achar` moved by (adx, ady), from the operands adx, ady,
-    /// bchar, achar; a seac inside a seac fails, as in HarfBuzz. O(o) for
-    /// the o operations of the two components, beside the charset's glyphs
-    /// at the font's first `seac`.
+    /// accent of `achar` moved by `offset`; a seac inside a seac fails, as
+    /// in HarfBuzz. It ends its charstring, whose state the components'
+    /// replaces. O(o) for the o operations of the two components, beside
+    /// the charset's glyphs at the font's first `seac`.
     #[cold]
     #[inline(never)]
     fn seac(
         &mut self,
         values: &mut [f32; CFF2_STACK + 8],
-        [adx, ady, bchar, achar]: [f32; 4],
+        offset: Point,
+        [bchar, achar]: [f32; 2],
     ) -> Result<()> {
         if self.in_seac {
             return Err(Error::Malformed("seac within seac"));
         }
         let glyph = |code: f32| {
-            let code = code.clamp(0.0, 255.0) as u8;
-            let glyph = self.source.cff.standard_glyph(self.source.data, code);
+            let glyph = (self.source.cff).standard_glyph(self.source.data, code as u8);
             glyph.ok_or(Error::Malformed("seac glyph"))
         };
         let (base, accent) = (glyph(bchar)?, glyph(achar)?);
         self.close();
-        let saved = (
-            self.local,
-            self.vsindex,
-            self.width_done,
-            self.stems,
-            self.mask_len,
-        );
-        let mut merged = self.bounds;
         self.in_seac = true;
-        for (glyph, offset) in [(base, [0.0, 0.0]), (accent, [adx, ady])] {
+        let mut merged = self.bounds;
+        for (glyph, offset) in [(base, [0.0, 0.0]), (accent, offset)] {
             self.select(glyph)?;
             self.point = [0.0, 0.0];
             self.width_done = false;
@@ -1286,8 +1172,8 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
             self.stored = 0;
             self.bounds = Bounds::EMPTY;
             self.pen.set_offset(offset);
-            let (pos, end) = self.source.cff.charstring_range(self.source.data, glyph)?;
-            self.run_inner::<false>(values, pos, end)?;
+            let range = self.source.cff.charstring_range(self.source.data, glyph)?;
+            self.run::<false>(values, range)?;
             self.close();
             if let Some([x0, y0, x1, y1]) = self.bounds.get() {
                 let [ox, oy] = offset;
@@ -1297,14 +1183,6 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
         }
         self.bounds = merged;
         self.pen.set_offset([0.0, 0.0]);
-        (
-            self.local,
-            self.vsindex,
-            self.width_done,
-            self.stems,
-            self.mask_len,
-        ) = saved;
-        self.in_seac = false;
         Ok(())
     }
 }
