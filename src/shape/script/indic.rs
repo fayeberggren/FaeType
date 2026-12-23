@@ -557,6 +557,12 @@ impl Model {
             shift(&mut job.row, given..given + 1, seat);
         }
 
+        // Without a base a glyph can stand before others that came first.
+        let cluster = |place| job.row.cluster(place);
+        if base.is_none() && !places.is_sorted_by_key(cluster) {
+            job.row.one_cluster(start..end);
+        }
+
         if job.row[start].rank == LEFT {
             let alone = beside(job, start);
             let before = match start {

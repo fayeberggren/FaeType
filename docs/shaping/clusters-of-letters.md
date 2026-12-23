@@ -551,6 +551,8 @@ and so are the flags, and `init` in the other eight scripts.
   leftmost left matra's final place through the base, also when the matras stay
   in front, from the syllable's start through the reph's final place, and from
   the `pref` form's final place through its old one.
+- If a syllable without a base, which a font without a dotted circle leaves so,
+  then has a cluster before a lower one, the whole syllable joins. `F`
 
 ## Khmer
 

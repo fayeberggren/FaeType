@@ -294,6 +294,8 @@ face("no-dotted", {})
 F.without = nil
 for _, t in ipairs { "u093F u094D", "zwnj u093F u094D", "u0915 u093F u094D" } do case(t, SHORT .. "--script=deva") end
 case("zwnj u093F zwnj u093F u094D", SHORT .. "--script=deva")
+case("u093F zwnj u0941 u094D u093E", SHORT .. "--script=deva", "[u0941=0|u094D=0|u093F=0|space=0|u093E=0]",
+  "without a base clusters out of order become one")
 note "Reph: where rphf takes a halant first, what that becomes stays in front"
 F.without = "dotted"
 face("reph-halant", deva({ { "rphf", 0 }, { "vatu", 1 } }, { { F.ligature { { "u094D u0930", "x1" } } }, { F.ligature { { "u094D u0930", "x2" } } } }))

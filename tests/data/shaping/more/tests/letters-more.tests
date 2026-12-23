@@ -154,6 +154,8 @@
 ../fonts/no-dotted.ttf;--no-positions --script=deva;U+200C,U+093F,U+094D;[space=0|u094D=0|u093F=0]
 ../fonts/no-dotted.ttf;--no-positions --script=deva;U+0915,U+093F,U+094D;[u093F=0|u0915=0|u094D=0]
 ../fonts/no-dotted.ttf;--no-positions --script=deva;U+200C,U+093F,U+200C,U+093F,U+094D;[space=0|u094D=0|u093F=0|u093F=0|space=0]
+# FæType's own: without a base clusters out of order become one
+../fonts/no-dotted.ttf;--no-positions --script=deva;U+093F,U+200C,U+0941,U+094D,U+093E;[u0941=0|u094D=0|u093F=0|space=0|u093E=0]
 # Reph: where rphf takes a halant first, what that becomes stays in front
 ../fonts/reph-halant.ttf;--no-positions;U+094D,U+0930,U+094D,U+0915;[x2=0|u094D=0|u0915=3]
 # The base: a ZWJ behind a halant ends the search, also when it begins a ligature
