@@ -3036,10 +3036,11 @@ or an 8-bit PNG of up to 53, once.
 
 A document costs what its images take and what its picture does, each up to its
 own limit ([Limits of a picture](#limits-of-a-picture)). The dearest images
-measured are those of one PNG, a pixel wide and 60.000 high, drawn at 600 sizes:
-a document of 100 kB takes 3,6 × 10¹⁰ instructions. Each byte of image data
-allows up to 4.400 more, so a document of 256 MiB up to 9 × 10¹¹. A program that
-draws documents it does not trust can lower that with `svg::Limits::input`.
+measured are those of one PNG, a pixel wide and 60.000 high, drawn at 1.100
+sizes: a document of 140 kB takes 5,7 × 10¹⁰ instructions. Each byte of image
+data allows up to 6.800 more, so a document of 256 MiB up to 1,4 × 10¹². A
+program that draws documents it does not trust can lower that with
+`svg::Limits::input`.
 
 ## Unicode
 
