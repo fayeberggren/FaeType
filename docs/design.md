@@ -465,13 +465,13 @@ heaviest real one measured, of glyph 380 of Geist Pixel, had it no `HVAR`, takes
 
 A glyph whose outline is malformed can therefore still have its phantom points.
 Where they cannot be read, or not within that limit, a glyph advances half an
-em, and its vertical origin is 1 em. Both are 0 for a glyph that lies outside
-`glyf`. HarfBuzz gives the same metrics where contours, points, component
-records or a tuple's data are cut short, but others in these malformed glyphs:
+em, and its vertical origin is 1 em. Both are 0 for a glyph that `loca` does
+not end inside `glyf`. HarfBuzz gives the same metrics there, and where contours,
+points, component records or a tuple's data are cut short, but others in these
+malformed glyphs:
 
 | Malformed | FæType | HarfBuzz |
 |---|---|---|
-| `loca` ends the glyph before its start | Takes it as empty: `hmtx`'s advance, and the origin from `vmtx` | Gives 0 for both |
 | A run of point numbers that passes their count | Takes those within the count | Refuses the read for a tuple's own numbers, and ignores the glyph's variations for the shared ones |
 | Deltas that run past the glyph's points | Takes those within them | Refuses the read |
 | Tuples' data that starts past the end of the glyph's variations | Moves nothing | Refuses the read |
@@ -3298,7 +3298,7 @@ What FæType does when it cannot draw something as asked:
 | Failure | Behaviour |
 |---|---|
 | Malformed font or required table | The face is rejected, and logged once per file |
-| A required table that a broken subset still leaves readable | It is read as follows. A `loca` too short for `maxp`'s glyphs: the face has as many as it holds. An `indexToLocFormat` other than 0 and 1: 1. An FDSelect that names a font past FDArray: the last. A glyph outside FDSelect's ranges: the nearest range's font. A byte that CFF reserves in a DICT: skipped |
+| A required table that a broken subset still leaves readable | It is read as follows. A `loca` too short for `maxp`'s glyphs: the face has as many as it holds. A `loca` that ends a glyph before its start or past `glyf`: the glyph's data goes on to the end of `glyf`. An `indexToLocFormat` other than 0 and 1: 1. An FDSelect that names a font past FDArray: the last. A glyph outside FDSelect's ranges: the nearest range's font. A byte that CFF reserves in a DICT: skipped |
 | A font that [needs its bytecode](#fonts-that-need-their-bytecode) | Discovery leaves it out. Opened by its path, it draws its strokes where its records place them |
 | Malformed optional table (layout, colour, `MATH`, `BASE`), or a `GSUB` or `GPOS` that fails its [checks](shaping/shaping.md#checks-on-gsub-and-gpos) | The table is ignored for the face, a `GSUB` or `GPOS` whole. Of these, some device tables and anchors that lie outside only count as empty (T2 of [`engine.md`](shaping/engine.md#2-which-tables-count)) |
 | Stem hints dropped by validation | The glyph is fitted by outline analysis, or not fitted |

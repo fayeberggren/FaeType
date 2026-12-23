@@ -51,8 +51,8 @@ impl<'a> Loca<'a> {
         Loca { data, long, glyphs }
     }
 
-    /// The byte range of `glyph`'s data in `glyf`, empty for an empty
-    /// glyph or one whose end comes before its start. O(1).
+    /// The byte range of `glyph`'s data in `glyf`, empty for an empty glyph,
+    /// and up to `usize::MAX` for one whose end comes before its start. O(1).
     pub fn range(&self, glyph: u16) -> Result<std::ops::Range<usize>> {
         if glyph >= self.glyphs {
             return Err(Error::Malformed("glyph past maxp's count"));
@@ -75,11 +75,7 @@ impl<'a> Loca<'a> {
                 2 * usize::from(u16::from_be_bytes([c, d])),
             )
         };
-        Ok(if end > start {
-            start..end
-        } else {
-            start..start
-        })
+        Ok(start..if end < start { usize::MAX } else { end })
     }
 }
 
@@ -95,15 +91,17 @@ pub struct Glyph<'a> {
     pub tail: &'a [u8],
 }
 
-/// The data of `glyph`, `None` for an empty glyph. O(1).
+/// The data of `glyph`, `None` for an empty glyph. One that `loca` ends before
+/// its start or past `glyf`, as in some subsets in PDF files, has what `glyf`
+/// holds from its start on. O(1).
 #[inline]
 pub fn glyph<'a>(glyf: &'a [u8], loca: &Loca, glyph: u16) -> Result<Option<Glyph<'a>>> {
     let range = loca.range(glyph)?;
-    if range.is_empty() {
+    if range.is_empty() || range.start == glyf.len() {
         return Ok(None);
     }
     let tail = glyf.get(range.start..).ok_or(TRUNCATED)?;
-    let data = tail.get(..range.len()).ok_or(TRUNCATED)?;
+    let data = &tail[..range.len().min(tail.len())];
     let (Some((header, body)), Some(tail)) = (data.split_first_chunk::<10>(), tail.get(10..))
     else {
         return Err(TRUNCATED);
@@ -131,8 +129,8 @@ mod tests {
         assert_eq!(loca.range(0), Ok(0..0));
         assert_eq!(loca.range(1), Ok(0..12));
         assert_eq!(loca.range(2), Ok(12..12));
-        // An end before its start reads as empty.
-        assert_eq!(loca.range(3), Ok(12..12));
+        // An end before its start.
+        assert_eq!(loca.range(3), Ok(12..usize::MAX));
         assert!(loca.range(4).is_err());
         assert!(Loca::new(&short, false, 5).is_err());
         assert_eq!(Loca::room(short.len(), false), 4);
@@ -149,7 +147,24 @@ mod tests {
                 tail: &[9, 9, 9, 9, 7],
             }))
         );
-        glyf.truncate(13);
+        glyf.truncate(9);
         assert_eq!(glyph(&glyf, &loca, 0), Err(TRUNCATED));
+    }
+
+    #[test]
+    fn reads_a_glyph_to_the_end_of_glyf_where_loca_ends_it_elsewhere() {
+        let glyf = [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4];
+        let body = |start: u16, end: u16| {
+            let loca = [start.to_be_bytes(), end.to_be_bytes()].concat();
+            let loca = Loca::new(&loca, false, 1).unwrap();
+            glyph(&glyf, &loca, 0).map(|glyph| glyph.map(|glyph| glyph.body.to_vec()))
+        };
+        assert_eq!(body(0, 6), Ok(Some(vec![1, 2])));
+        assert_eq!(body(0, 8), Ok(Some(vec![1, 2, 3, 4])));
+        assert_eq!(body(1, 0), Ok(Some(vec![3, 4])));
+        assert_eq!(body(3, 0), Err(TRUNCATED));
+        // Nothing lies at the end of `glyf`, and no glyph past it.
+        assert_eq!((body(7, 0), body(7, 9)), (Ok(None), Ok(None)));
+        assert_eq!((body(9, 9), body(9, 0)), (Ok(None), Err(TRUNCATED)));
     }
 }
