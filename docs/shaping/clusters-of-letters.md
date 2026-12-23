@@ -739,10 +739,11 @@ Overrides beside Microsoft's files: 0F18 0F19 0F3E 0F3F are Vowel_Dependent, and
 
 **Characters that the cut does not see:** every one of the class CGJ, so also
 ZWJ and the variation selectors, and a ZWNJ when the next character that is no
-CGJ is a mark (general category M). They belong to the syllable they follow.
-Those at the start of the run are a syllable of their own of the type *letter*,
-and `F` no match leaves it. (The page describes both characters, and has a break
-between two ZWJ.)
+CGJ is a mark (general category M), and in a run that is
+[turned round](run.md#directions) one of the same grapheme (`F`). They belong to
+the syllable they follow. Those at the start of the run are a syllable of their
+own of the type *letter*, and `F` no match leaves it. (The page describes both
+characters, and has a break between two ZWJ.)
 
 The slots that follow a letter. "Row" means any number of each, in the order
 given. A *linker* is an H, AL, ST or TT.

@@ -61,10 +61,14 @@ fn longest(row: &Row, automaton: &Automaton, start: Place, limit: usize) -> Syll
 }
 
 /// Whether the next character behind `place` that isn't of the kind `cgj` is a
-/// mark. O(characters of that kind).
+/// mark, and in a run that is turned round of its cluster. O(characters of that
+/// kind).
 fn is_before_mark(row: &Row, place: Place, cgj: u8) -> bool {
     let next = (place + 1..row.len()).find(|&next| row[next].kind != cgj);
-    next.is_some_and(|next| props::get(row[next].character).general_category.is_mark())
+    next.is_some_and(|next| {
+        row[next].cluster >= row[place].cluster
+            && props::get(row[next].character).general_category.is_mark()
+    })
 }
 
 #[cfg(test)]
@@ -533,6 +537,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_zwnj_asks_no_other_grapheme_of_a_turned_run_for_a_mark() {
+        use universal::kind::{VABV, ZWNJ};
+        use universal::syllable::{BROKEN, LETTER};
+        let ends = |clusters: [u32; 2]| {
+            let work = Work::of_run(2);
+            let mut row = Row::new(Gdef::default(), &work);
+            for (cluster, kind) in clusters.into_iter().zip([ZWNJ, VABV]) {
+                row.push(Record {
+                    character: if kind == VABV { '\u{300}' } else { 'a' },
+                    kind,
+                    cluster,
+                    ..Record::default()
+                });
+            }
+            let cuts = cut(&mut row, &universal::AUTOMATON, SYLLABLE);
+            let ends = cuts.iter().map(|its| (its.end, its.syllable_type));
+            ends.collect::<Vec<_>>()
+        };
+        assert_eq!(ends([0, 0]), [(1, LETTER), (2, BROKEN)]);
+        assert_eq!(ends([1, 0]), [(1, BROKEN), (2, BROKEN)]);
     }
 
     #[test]
