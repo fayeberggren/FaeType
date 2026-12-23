@@ -17,7 +17,7 @@
 mod arabic;
 
 use super::name::{TURKISH, from_mac_roman, from_mac_turkish, to_mac_roman, to_mac_turkish};
-use super::{Error, Reader, Result, TRUNCATED, slice, u16_at, u32_at};
+use super::{Error, Reader, Result, TRUNCATED, partition_point, slice, u16_at, u32_at};
 
 /// How a character reaches the chosen subtable's codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,21 +174,6 @@ pub fn glyph(data: &[u8], choice: &Choice, c: u32) -> Option<u16> {
     }
 }
 
-/// The first of `count` records whose key, which `key` reads by its index,
-/// is at least `value`, or `count`. O(log count).
-fn first_from<K: Ord>(count: usize, value: K, key: impl Fn(usize) -> Result<K>) -> Result<usize> {
-    let (mut low, mut high) = (0, count);
-    while low < high {
-        let middle = (low + high) / 2;
-        if key(middle)? < value {
-            low = middle + 1;
-        } else {
-            high = middle;
-        }
-    }
-    Ok(low)
-}
-
 /// The last code of segment `index` of the format 4 subtable at `offset`.
 /// O(1).
 #[inline(always)]
@@ -263,7 +248,8 @@ fn lookup(data: &[u8], offset: usize, format: u16, c: u32) -> Result<u16> {
         4 if c <= 0xffff => {
             let c = c as u16;
             let segments = usize::from(u16_at(data, offset + 6)? / 2);
-            let index = first_from(segments, c, |index| segment_end(data, offset, index))?;
+            let ends_before = |index| segment_end(data, offset, index).is_ok_and(|end| end < c);
+            let index = partition_point(segments, ends_before);
             // Most characters a face lacks are told by the start alone.
             if index == segments || u16_at(data, segment_start_at(offset, segments, index))? > c {
                 return Ok(0);
@@ -280,7 +266,8 @@ fn lookup(data: &[u8], offset: usize, format: u16, c: u32) -> Result<u16> {
         12 | 13 => {
             let groups = u32_at(data, offset + 12)? as usize;
             let group_at = |index| offset + 16 + 12 * index;
-            let index = first_from(groups, c, |index| u32_at(data, group_at(index) + 4))?;
+            let ends_before = |index| u32_at(data, group_at(index) + 4).is_ok_and(|end| end < c);
+            let index = partition_point(groups, ends_before);
             if index == groups {
                 return Ok(0);
             }
@@ -503,7 +490,8 @@ fn u24_at(data: &[u8], at: usize) -> Result<u32> {
 /// Where the record of `key` lies among `count` of `size` bytes from
 /// `start`, sorted by the 24-bit keys they start with. O(log count).
 fn record(data: &[u8], start: usize, count: usize, size: usize, key: u32) -> Result<Option<usize>> {
-    let index = first_from(count, key, |index| u24_at(data, start + size * index))?;
+    let key_at = |index| u24_at(data, start + size * index);
+    let index = partition_point(count, |index| key_at(index).is_ok_and(|found| found < key));
     let at = start + size * index;
     Ok((index < count && u24_at(data, at)? == key).then_some(at))
 }
@@ -522,7 +510,7 @@ fn variant_in(data: &[u8], offset: usize, c: u32, selector: u32) -> Result<Varia
         let ranges = offset + defaults + 4;
         let count = u32_at(data, offset + defaults)? as usize;
         let start_at = |index| u24_at(data, ranges + 4 * index);
-        let past = first_from(count, c.saturating_add(1), start_at)?;
+        let past = partition_point(count, |index| start_at(index).is_ok_and(|start| start <= c));
         if past > 0 {
             let range = u32_at(data, ranges + 4 * (past - 1))?;
             if c <= (range >> 8) + (range & 0xff) {

@@ -223,6 +223,23 @@ pub fn long(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(*data.get(at..)?.first_chunk()?))
 }
 
+/// How many of the first `count` numbers `comes_before` holds for, which are
+/// those from 0 up to some one: a slice's `partition_point` for records of any
+/// size. O(log count).
+#[inline]
+pub fn partition_point(count: usize, comes_before: impl Fn(usize) -> bool) -> usize {
+    let (mut low, mut high) = (0, count);
+    while low < high {
+        let middle = low.midpoint(high);
+        if comes_before(middle) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
 /// A table's place in the font's bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Record {

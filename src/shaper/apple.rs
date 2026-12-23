@@ -11,7 +11,7 @@ use super::row::Row;
 use super::sieve::Sieve;
 use super::work::Work;
 use super::{Direction, Place, Record, ShapedGlyph, hidden};
-use crate::tables::{Font, Tag, long, metrics, word};
+use crate::tables::{Font, Tag, long, metrics, partition_point, word};
 
 /// The number of a deleted glyph.
 const DELETED: u16 = 0xFFFF;
@@ -439,19 +439,10 @@ impl<'a> Values<'a> {
     /// The value of `glyph`, if the table lists it. O(log units).
     fn get(&self, glyph: u16) -> Option<u16> {
         let unit = match self.format {
-            2 | 4 | 6 => {
-                // The first unit that doesn't end before the glyph.
-                let (mut unit, mut end) = (0, self.units);
-                while unit < end {
-                    let middle = unit.midpoint(end);
-                    if word(self.table, self.start + middle * self.size)? < glyph {
-                        unit = middle + 1;
-                    } else {
-                        end = middle;
-                    }
-                }
-                unit
-            }
+            // The first unit that doesn't end before the glyph.
+            2 | 4 | 6 => partition_point(self.units, |unit| {
+                word(self.table, self.start + unit * self.size) < Some(glyph)
+            }),
             _ => usize::from(glyph.checked_sub(self.first)?),
         };
         if unit >= self.units {

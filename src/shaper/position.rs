@@ -5,7 +5,6 @@
 //! Until that pass a glyph's offset counts from what the glyph hangs or sits
 //! on, so it holds no advance of a glyph between the two.
 
-use std::cmp::Ordering;
 use std::{iter, mem};
 
 use super::compare::{listed, table};
@@ -14,7 +13,7 @@ use super::work::Work;
 use super::{Direction, Home, Job, Place, Saw, ShapedGlyph, Shaper, Tried, UNKNOWN, View};
 use crate::tables::layout::{class, coverage, device_delta, device_size, flag};
 use crate::tables::var::Store;
-use crate::tables::{self, round};
+use crate::tables::{self, partition_point, round};
 
 /// Begins the result: each glyph with its advance and without an offset.
 /// O(glyphs).
@@ -184,17 +183,11 @@ fn pair_values(
     let size = width(word(table, 4)?) + width(word(table, 6)?);
     if format == 1 {
         let pairs = listed(table, 8, index);
-        let (mut low, mut high) = (0, word(pairs, 0)?);
-        while low < high {
-            let middle = (low + high) / 2;
-            let at = 2 + middle * (2 + size);
-            match word(pairs, at)?.cmp(&second.into()) {
-                Ordering::Less => low = middle + 1,
-                Ordering::Greater => high = middle,
-                Ordering::Equal => return Some((pairs, at + 2)),
-            }
-        }
-        return None;
+        let (count, second) = (word(pairs, 0)?, Some(second.into()));
+        let glyph = |pair: usize| word(pairs, 2 + pair * (2 + size));
+        let pair = partition_point(count, |pair| glyph(pair) < second);
+        let has = pair < count && glyph(pair) == second;
+        return has.then_some((pairs, 4 + pair * (2 + size)));
     }
     let of = |at, glyph| usize::from(class(linked(table, at), glyph));
     let (row, column) = (of(8, first), of(10, second));
