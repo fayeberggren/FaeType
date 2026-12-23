@@ -1,6 +1,6 @@
 //! The least-significant-bit-first reader DEFLATE and Brotli share.
 //!
-//! A decoder keeps up to 64 bits of input in [`Bits`] between calls and
+//! A decoder keeps up to 63 bits of input in [`Bits`] between calls and
 //! reads through a [`Reader`] over each call's input. A read that needs
 //! more bits than the buffer holds pulls input: eight bytes at once without
 //! branches while eight remain, byte by byte near the end. The fast refill
@@ -8,15 +8,15 @@
 //! so a later pull ORs identical bits; [`Reader::finish`] masks them off.
 
 /// Bits saved between calls: the buffer, its first bit in bit 0, and how
-/// many of its bits are input.
+/// many of its bits are input, at most 63.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Bits {
     buffer: u64,
     count: u32,
 }
 
-/// The most bits one read may ask for, so a pull never overflows the
-/// buffer: a byte is pulled only while fewer bits are held.
+/// The most bits one read may ask for, so a pull never fills the buffer: a
+/// byte is pulled only while fewer bits are held, and leaves at most 63.
 pub(super) const MAX_READ: u32 = 56;
 
 pub(super) struct Reader<'a> {
@@ -47,18 +47,11 @@ impl<'a> Reader<'a> {
             self.pos -= bytes;
             self.count -= 8 * bytes as u32;
         }
-        let buffer = if self.count == 64 {
-            self.buffer
-        } else {
-            self.buffer & ((1 << self.count) - 1)
+        let bits = Bits {
+            buffer: self.buffer & ((1 << self.count) - 1),
+            count: self.count,
         };
-        (
-            self.pos,
-            Bits {
-                buffer,
-                count: self.count,
-            },
-        )
+        (self.pos, bits)
     }
 
     /// Makes at least `n` ≤ [`MAX_READ`] bits available; false when the
@@ -113,7 +106,7 @@ impl<'a> Reader<'a> {
     #[inline]
     pub(super) fn consume(&mut self, n: u32) {
         debug_assert!(n <= self.count);
-        self.buffer = if n == 64 { 0 } else { self.buffer >> n };
+        self.buffer >>= n;
         self.count -= n;
     }
 
