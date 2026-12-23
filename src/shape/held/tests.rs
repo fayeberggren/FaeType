@@ -1,5 +1,8 @@
 //! Random small fonts, shaped with and without what a box holds.
 
+use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
 use super::*;
 use crate::face::FaceInstance;
 use crate::shader::interpret::Random;
@@ -749,11 +752,15 @@ fn threads_that_open_a_face_together_get_the_same() {
 fn a_face_lets_go_of_what_was_longest_unused() {
     let font = Maker::new(0).font();
     let kept = font.face().shaping();
+    let language = Cell::new("en");
     // Puts at least so many bytes into the box of a request, and says how many
     // were there.
-    let fill = |request: u32, bytes: usize| {
+    let fill = |request: u32, bytes: usize, meanwhile: &dyn Fn()| {
         let (features, work) = ([Feature::new(b"ss01", request)], Work::of_run(1));
-        let run = run("a", 0, Direction::LeftToRight);
+        let run = Run {
+            language: language.get(),
+            ..run("a", 0, Direction::LeftToRight)
+        };
         kept.with_job(&font, &run, &features, &work, |job| {
             let new = || Held::new(job.recipe, BYTES).into();
             let held = job.held.get_or_insert_with(new);
@@ -762,13 +769,40 @@ fn a_face_lets_go_of_what_was_longest_unused() {
             while held.bytes() < bytes {
                 held.pairs.put(keys.next().expect("a key"), 0);
             }
+            meanwhile();
             before
         })
     };
+    let alone = &|| ();
     for request in 1..=12 {
-        assert!(fill(request, BYTES / 5) < 1000);
+        assert!(fill(request, BYTES / 5, alone) < 1000);
         assert!((BYTES / 5..=BYTES).contains(&kept.bytes()));
     }
-    assert!(fill(12, 0) >= BYTES / 5);
-    assert!(fill(1, 0) < 1000);
+    assert!(fill(12, 0, alone) >= BYTES / 5);
+    assert!(fill(1, 0, alone) < 1000);
+
+    // A run brings its box back as it was, and another kept one meanwhile, for the
+    // same request or not. Of two boxes of a request one stays.
+    let most = BYTES / 5 * 3;
+    for other in [13, 14] {
+        fill(13, most, alone);
+        fill(13, 0, &|| {
+            fill(other, most, alone);
+        });
+        assert!(kept.bytes() <= BYTES);
+        assert!(fill(other, 0, alone) >= most);
+    }
+    fill(15, most, &|| {
+        fill(15, most, alone);
+    });
+    // To the font this is the same request, so its box counts once.
+    language.set("fr");
+    assert!(fill(15, 0, alone) >= most);
+    fill(16, 1, alone);
+    assert!(fill(15, 0, alone) >= most);
+
+    // A run that panics takes its box with it, and the next one starts another.
+    let panics = AssertUnwindSafe(|| fill(15, 0, &|| panic!("as asked for")));
+    assert!(catch_unwind(panics).is_err());
+    assert!(fill(15, 0, alone) < 1000);
 }

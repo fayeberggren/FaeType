@@ -190,17 +190,31 @@ struct Request {
 struct Answer {
     question: Question,
     recipe: Recipe,
-    /// What its runs hold, for the coordinates of each, the latest last. A run
-    /// takes one along, so that nobody waits for it.
-    at_rest: Mutex<Vec<AtRest>>,
+    boxes: Mutex<Boxes>,
 }
 
-/// Coordinates, and what runs with them hold. The first of them holds nothing, as
-/// many a face shapes one short text and no more.
-type AtRest = (Box<[i32]>, Option<Box<Held>>);
+/// What the runs of a recipe hold. Each takes its own along, so that nobody waits
+/// for it.
+#[derive(Default)]
+struct Boxes {
+    /// The latest last.
+    at_rest: Vec<AtRest>,
+    /// The bytes of what runs have along, as it was when they took it. One that
+    /// panics leaves its own here, and then the recipe leaves the sooner.
+    out: usize,
+}
 
-/// The bytes of all recipes of a face and what they hold, while no run is at
-/// work.
+struct AtRest {
+    coords: Box<[i32]>,
+    /// What runs with these coordinates hold. The first of them holds nothing, as
+    /// many a face shapes one short text and no more.
+    held: Option<Box<Held>>,
+    /// Of both.
+    bytes: usize,
+}
+
+/// The bytes of all recipes of a face and what their runs hold, but for what runs
+/// at work add to that.
 pub(super) const BYTES: usize = 2 << 20;
 
 /// What a thread that panicked leaves is whole: it only pushes and takes.
@@ -211,30 +225,48 @@ fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Answer {
     /// What a run with `coords` has at hand.
     fn take(&self, coords: &[i32]) -> AtRest {
-        let mut at_rest = lock(&self.at_rest);
-        let Some(place) = at_rest.iter().rposition(|its| *its.0 == *coords) else {
-            return (coords.into(), None);
+        let mut boxes = lock(&self.boxes);
+        let same = |its: &AtRest| *its.coords == *coords;
+        let Some(place) = boxes.at_rest.iter().rposition(same) else {
+            return AtRest {
+                coords: coords.into(),
+                held: None,
+                bytes: 0,
+            };
         };
-        let (coords, held) = at_rest.remove(place);
+        let mut its = boxes.at_rest.remove(place);
+        boxes.out += its.bytes;
         let new = || Held::new(&self.recipe, BYTES).into();
-        (coords, Some(held.unwrap_or_else(new)))
+        its.held.get_or_insert_with(new);
+        its
     }
 
-    /// Puts back what a run has taken.
-    fn put(&self, its: AtRest) {
-        let mut at_rest = lock(&self.at_rest);
-        if at_rest.len() == REQUESTS {
-            at_rest.remove(0);
+    /// Puts back what a run has taken. Whether there is more of it now.
+    fn put(&self, mut its: AtRest) -> bool {
+        let before = its.bytes;
+        its.bytes = size_of_val(&*its.coords) + its.held.as_deref().map_or(0, Held::bytes);
+        let more = before == 0 || its.bytes > before;
+        let mut boxes = lock(&self.boxes);
+        boxes.out -= before;
+        if boxes.at_rest.len() == REQUESTS {
+            boxes.at_rest.remove(0);
         }
-        at_rest.reserve_exact(1);
-        at_rest.push(its);
+        boxes.at_rest.reserve_exact(1);
+        boxes.at_rest.push(its);
+        more
     }
 
+    /// Lets go of the boxes at rest that were longest unused until the recipe and
+    /// the others have `most` bytes or fewer, if they can. What they then have.
     /// O(boxes at rest).
-    fn bytes(&self) -> usize {
-        let at_rest = lock(&self.at_rest);
-        let held = at_rest.iter().filter_map(|its| its.1.as_deref());
-        self.recipe.bytes() + held.map(Held::bytes).sum::<usize>()
+    fn fit(&self, most: usize) -> usize {
+        let mut boxes = lock(&self.boxes);
+        let at_rest: usize = boxes.at_rest.iter().map(|its| its.bytes).sum();
+        let mut bytes = self.recipe.bytes() + boxes.out + at_rest;
+        while bytes > most && !boxes.at_rest.is_empty() {
+            bytes -= boxes.at_rest.remove(0).bytes;
+        }
+        bytes
     }
 }
 
@@ -267,14 +299,11 @@ impl Kept {
             work,
             &mut scratch,
         );
-        let (coords, held) = answer.take(instance.coords());
-        let bytes = |held: &Option<Box<Held>>| held.as_deref().map_or(0, Held::bytes);
-        let before = bytes(&held);
-        job.held = held;
+        let mut its = answer.take(instance.coords());
+        job.held = its.held.take();
         let result = then(&mut job);
-        let after = bytes(&job.held);
-        answer.put((coords, job.held));
-        if before == 0 || after > before {
+        its.held = job.held;
+        if answer.put(its) {
             self.let_go();
         }
         result
@@ -312,7 +341,7 @@ impl Kept {
                 Arc::new(Answer {
                     question,
                     recipe,
-                    at_rest: Mutex::default(),
+                    boxes: Mutex::default(),
                 })
             }
         };
@@ -333,20 +362,27 @@ impl Kept {
     #[cfg(test)]
     pub(super) fn bytes(&self) -> usize {
         let requests = lock(&self.requests);
-        requests.iter().map(|request| request.answer.bytes()).sum()
+        let bytes = |request: &Request| request.answer.fit(usize::MAX);
+        requests.iter().map(bytes).sum()
     }
 
-    /// Lets go of the requests that were longest unused, with their recipes and
-    /// boxes, until the others fit. A box past the bound leaves too, as a run
-    /// would add nothing to it. O(requests + boxes at rest).
+    /// Lets go of the boxes and requests that were longest unused until the others
+    /// fit. A box past the bound leaves too, as a run would add nothing to it.
+    /// O(requests + boxes at rest).
     fn let_go(&self) {
         let mut left = BYTES;
-        lock(&self.requests).retain(|request| {
-            let bytes = request.answer.bytes();
-            let fits = bytes <= left;
-            left -= if fits { bytes } else { left };
-            fits
-        });
+        let mut requests = lock(&self.requests);
+        for request in take(&mut *requests) {
+            let same = |its: &Request| Arc::ptr_eq(&its.answer, &request.answer);
+            if !requests.iter().any(same) {
+                let bytes = request.answer.fit(left);
+                if bytes > left {
+                    break;
+                }
+                left -= bytes;
+            }
+            requests.push(request);
+        }
     }
 }
 
@@ -410,11 +446,11 @@ mod tests {
         let answer = kept.answer(&font, &run("a"), &[]);
         for coordinate in 0..=REQUESTS as i32 {
             let first = answer.take(&[coordinate]);
-            assert!(first.1.is_none());
+            assert!(first.held.is_none());
             answer.put(first);
         }
-        assert!(answer.take(&[0]).1.is_none());
-        assert!(answer.take(&[REQUESTS as i32]).1.is_some());
+        assert!(answer.take(&[0]).held.is_none());
+        assert!(answer.take(&[REQUESTS as i32]).held.is_some());
     }
 
     #[test]
