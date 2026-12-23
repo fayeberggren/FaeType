@@ -169,7 +169,7 @@ const ORDER: &[u8] = &[
     202, 214, 216, 218, 220, 222, 224, 226, 228, 230, 232, 233, 234, 240, LAST,
 ];
 
-pub(super) fn rank(character: char) -> u8 {
+fn rank(character: char) -> u8 {
     let class = match character {
         '\u{F39}' => FIRST_OF_TIBETAN,
         '\u{FC6}' | '\u{1A60}' => LAST,

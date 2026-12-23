@@ -293,9 +293,9 @@ mod tests {
              AC01 11A8 302E: AC01=0 11A8=1 302E=1 25CC=1
              AC00 302E 302F 302E: 302E=0 AC00=0 25CC=0 302F=0 302E=0 25CC=0";
         check(&font(WHOLE), tones);
-        // It sorts with the marks that it comes to stand behind.
+        // It sorts with the marks of its own letter alone.
         let marks = "AC00 301 302E: AC00=0 302E=0 301=0 25CC=0
-             61 301 AC00 302E: 61=0 302E=0 301=0 AC00=0";
+             61 301 AC00 302E: 61=0 301=0 302E=2 AC00=2";
         check(&font(WHOLE), marks);
         let without_circle = "61 302E: 61=0 302E=0
              302E: 302E=0

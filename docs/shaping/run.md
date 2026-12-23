@@ -632,10 +632,10 @@ first row that holds counts:
 
 - The dotted circle comes only when the font has 25CC, and shares the tone
   mark's cluster. Without it the tone mark stays alone.
-- A tone mark that moved is sorted among the marks that end the letter before,
-  and joins the clusters of those it passes. In a run [against its
-  script](#directions), one with advance 0 that began the text keeps its own
-  cluster behind a syllable.
+- A tone mark that moved stays beside its syllable, whatever marks end the letter
+  before it. `F`
+- In a run [against its script](#directions), a tone mark with advance 0 that
+  began the text keeps its own cluster behind a syllable.
 - Marks that follow are sorted but nothing is composed. Marks keep their
   advances, except those that [fallback placement](#fallback-positions-of-marks)
   puts on a syllable.

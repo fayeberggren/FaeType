@@ -2,7 +2,7 @@
 //! (`run.md`, First clusters to Default ignorables). Here a run becomes
 //! letters, in the order that it is shaped in; `letter.rs` makes each one.
 
-use super::letter::{Maker, is_mark, rank};
+use super::letter::{Maker, is_mark};
 use super::{CONTEXT, Direction, Job, Recipe, Record, Run, Shaper, hidden, history};
 use crate::unicode::props::{self, GraphemeBreak};
 use vowel_signs::SEQUENCES;
@@ -238,15 +238,6 @@ fn put(
     };
     if first.cluster < before && place > 0 && job.row.cluster(place - 1) == before {
         shared.push(place);
-    }
-    // A tone mark that has gone before its syllable sorts with the marks there.
-    let (rank_of_first, row) = (rank(first.character), &mut job.row);
-    if rank_of_first != 0 {
-        let marks = (0..place).rev().map(|at| rank(row[at].character));
-        let crossed = marks.take_while(|&rank| rank > rank_of_first).count();
-        if crossed > 0 {
-            row.rotate(place - crossed..place + 1, crossed);
-        }
     }
     (behind, job.row.cluster(job.row.len() - 1))
 }

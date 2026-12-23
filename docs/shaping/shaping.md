@@ -192,6 +192,7 @@ Here HarfBuzz's output is not the reference. A comment that begins with
 | Places of Thai and Lao marks, 0F39 and 0FC6 [without `GPOS`](run.md#fallback-positions-of-marks) | Thai and Lao marks go by their script and `Indic_Positional_Category`, the other two by their class | Unicode says where they stand. A list of single characters is no rule |
 | Bounds of colour glyphs and of some CFF outlines, for the same | Those of the outline | One measure for every glyph |
 | **Scripts** | | |
+| A Hangul [tone mark](run.md#hangul) before its syllable | It doesn't sort among the marks of the letter before | It belongs to its syllable |
 | Hidden characters that a lookup replaced early in a USE run (S6) | They are drawn, as in every other shaper | Text must not vanish, and no page undoes a replacement |
 | The [cut into syllables](clusters-of-letters.md#cutting-the-run-into-syllables) | It comes before every lookup, those of `rvrn`, the direction and fractions too | Microsoft's page cuts before it applies any feature |
 | The unseen characters at the start of a USE run ([syllables](clusters-of-letters.md#use-syllables)) | No match leaves their syllable | Microsoft's page applies the features one cluster at a time |
