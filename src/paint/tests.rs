@@ -1537,22 +1537,27 @@ fn rows_encode_as_each_pixel_alone_does() {
             block
         })
         .collect();
-    for form in [Form::Linear, Form::Srgb, Form::Straight] {
+    for form in [Form::Linear, Form::Srgb, Form::Straight, Form::Alpha] {
         let alone: Vec<[u8; 4]> = pixels
             .iter()
             .map(|&pixel| pixels::encoded(pixel, form))
             .collect();
         for kernel in Kernel::supported() {
-            let mut out = vec![0; pixels.len() * 4];
+            let mut out = vec![0; pixels.len() * form.bytes()];
             kernel.run(pixels::Encode {
                 row: &row,
                 skip: 0,
                 form,
                 out: &mut out,
             });
-            for (i, (out, alone)) in out.chunks_exact(4).zip(&alone).enumerate() {
+            for (i, (out, alone)) in out.chunks_exact(form.bytes()).zip(&alone).enumerate() {
                 let (level, pixel) = (kernel.name(), pixels[i]);
-                assert_eq!(out, alone, "{level}, {form:?}: {pixel:?}");
+                // The alpha is the last byte of four.
+                assert_eq!(
+                    out,
+                    &alone[4 - form.bytes()..],
+                    "{level}, {form:?}: {pixel:?}"
+                );
             }
         }
     }

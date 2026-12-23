@@ -2983,3 +2983,81 @@ fn a_list_of_shapes_keeps_within_the_limits() {
     let over = list(&repeated(&rect, 90));
     assert_eq!(over, Err(Error::Paint(crate::paint::Error::Work)));
 }
+
+#[test]
+fn a_picture_of_one_colour_is_its_coverage_and_that_colour() {
+    use crate::atlas::Kind;
+    const RED: &str = r#"<path d="M1 1h9.5v9z" fill="red"/>"#;
+    // An area that starts and ends within a block of eight pixels.
+    let area = Raster {
+        x: 3,
+        y: 1,
+        width: 14,
+        height: 17,
+    };
+    let red = Some([1.0, 0.0, 0.0, 1.0]);
+    let rect = r#"<rect x="4.5" width="9" height="9.5""#;
+    let defs = r##"<clipPath id="c"><circle cx="8" cy="8" r="6"/></clipPath>
+           <mask id="m"><rect width="9" height="9" fill="white"/></mask>
+           <linearGradient id="g"><stop stop-color="red"/><stop offset="1"/></linearGradient>
+           <filter id="f"><feOffset dx="1"/></filter>"##;
+    for (body, color) in [
+        (RED.to_string(), red),
+        // Shapes over one another, a semi-transparent one, faded, and clipped.
+        (format!(r#"{RED}{rect} fill="none" stroke="red"/>"#), red),
+        (
+            format!(r#"{RED}{rect} fill="red" fill-opacity=".3"/>"#),
+            red,
+        ),
+        (
+            format!(r#"{RED}<g opacity=".4">{rect} fill="red"/>{RED}</g>"#),
+            red,
+        ),
+        (
+            format!(r#"{RED}<g clip-path="url(#c)">{rect} fill="red"/></g>"#),
+            red,
+        ),
+        (
+            format!(r#"<g color="lime">{rect} fill="currentColor"/></g>"#),
+            Some([0.0, 1.0, 0.0, 1.0]),
+        ),
+        (
+            format!(r#"{rect} fill="currentColor"/>"#),
+            Some([0.0, 0.0, 0.0, 1.0]),
+        ),
+        (format!(r#"{RED}{rect}/>"#), None),
+        // Outside the area.
+        (format!(r#"{RED}<path d="M0 0h2v9"/>"#), None),
+        (format!(r##"{RED}{rect} fill="#ff0100"/>"##), None),
+        (format!(r#"{rect} fill="url(#g)"/>"#), None),
+        (
+            format!(r#"{RED}<g mask="url(#m)">{rect} fill="red"/></g>"#),
+            None,
+        ),
+        (
+            format!(r#"{RED}<g filter="url(#f)">{rect} fill="red"/></g>"#),
+            None,
+        ),
+        (
+            format!(r#"{RED}<g style="mix-blend-mode:screen">{rect} fill="red"/></g>"#),
+            None,
+        ),
+        (String::new(), None),
+    ] {
+        let svg = doc(&format!("<defs>{defs}</defs>{body}"));
+        let document = SvgDocument::parse(svg.as_bytes(), &Limits::DEFAULT).unwrap();
+        let picture = document.render(&crate::paint::IDENTITY, area).unwrap();
+        let (image, own) = document.image(&crate::paint::IDENTITY, area).unwrap();
+        assert_eq!(own, color, "{body}");
+        let (kind, pixels) = match color {
+            Some(_) => {
+                let alphas = picture.pixels.chunks_exact(4).map(|p| p[3]);
+                (Kind::Coverage, alphas.collect())
+            }
+            None => (Kind::Color, picture.pixels),
+        };
+        assert_eq!((image.kind, image.origin), (kind, [3, 1]), "{body}");
+        assert_eq!((image.width, image.height), (14, 17), "{body}");
+        assert_eq!(image.pixels, pixels, "{body}");
+    }
+}

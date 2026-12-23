@@ -47,6 +47,11 @@
 //! and a document within three, unless its list leaves something out, which
 //! no icon's may.
 //!
+//! **One colour.** At the same sizes each comes out as
+//! [`SvgDocument::image`] gives it: the same bytes, or, where it comes to one
+//! colour, as every icon must, coverage that is the picture's alpha bit for
+//! bit, and in that colour comes as near to the picture.
+//!
 //! The suite prints one line per category and one per exclusion reason,
 //! the least stroke and picture margins at each size, and "not run"
 //! without its data.
@@ -61,13 +66,14 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use faetype::atlas::Image;
 use faetype::color::{Rendered, Style, render};
 use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::flatten::{Polygons, TOLERANCE, flatten};
 use faetype::image::{Form, MAX_WORK, Work, color, png};
 use faetype::outline::Command;
 use faetype::overlap::Sweep;
-use faetype::paint::{self, Group, Mode, Op, Space};
+use faetype::paint::{self, Group, Mode, Op, Picture, Space};
 use faetype::raster::{FillRule, Raster};
 use faetype::stroke::stroke;
 use faetype::svg::{Error, Limits, Shape, SvgDocument};
@@ -1007,14 +1013,64 @@ fn drawn(shape: &Shape) -> Vec<Op> {
     [group].into_iter().chain(fills).chain([Op::Pop]).collect()
 }
 
-/// Each document at `files` drawn from its list of shapes at each of
-/// [`SHAPE_SIZES`] against [`SvgDocument::render`]: how many pictures came out
-/// within `most` steps, of how many the list leaves something out, and what
-/// failed. A document `render` refuses is not counted. O(f) drawings for f
-/// files.
-fn shapes(files: &[PathBuf], most: u8) -> (usize, usize, Vec<String>) {
+/// How far `picture`, `most` steps at most, lies from what
+/// [`SvgDocument::image`] gives, whose coverage is drawn in its colour on
+/// nothing, and whether it is coverage; `None` where their alphas or the
+/// pixels of a picture in colour differ at all. O(p) for its p pixels.
+fn apart(picture: &Picture, image: &Image, color: Option<paint::Color>) -> Option<(u8, bool)> {
+    let Some(color) = color else {
+        return (image.pixels == picture.pixels).then_some((0, false));
+    };
+    let drawn: Vec<[u8; 4]> = (0..=255)
+        .map(|alpha| {
+            let part = |v: f32| color::srgb_decode(f64::from(v)) * f64::from(alpha) / 255.0;
+            let byte = |v: f32| (color::srgb_encode(part(v)) * 255.0).round() as u8;
+            [byte(color[0]), byte(color[1]), byte(color[2]), alpha]
+        })
+        .collect();
+    let mut most = 0;
+    for (&alpha, pixel) in image.pixels.iter().zip(picture.pixels.chunks_exact(4)) {
+        if pixel[3] != alpha {
+            return None;
+        }
+        let bytes = drawn[usize::from(alpha)].iter().zip(pixel);
+        most = bytes.map(|(a, b)| a.abs_diff(*b)).fold(most, u8::max);
+    }
+    Some((most, true))
+}
+
+/// What the other forms of documents' pictures gave.
+#[derive(Default)]
+struct Forms {
+    /// The pictures drawn from a list of shapes that came out alike, and
+    /// those whose list leaves something out.
+    passed: usize,
+    lacking: usize,
+    /// The pictures that come to one colour.
+    one_colour: usize,
+    failed: Vec<String>,
+}
+
+impl Forms {
+    /// The line the suite prints. O(1).
+    fn line(&self) -> String {
+        format!(
+            "{} passed, {} failed, {} with something left out, {} in one colour",
+            number(self.passed),
+            number(self.failed.len()),
+            number(self.lacking),
+            number(self.one_colour)
+        )
+    }
+}
+
+/// Each document at `files` drawn from its list of shapes, and as an atlas
+/// keeps it, at each of [`SHAPE_SIZES`] against [`SvgDocument::render`],
+/// within `most` steps. A document `render` refuses is not counted. O(f)
+/// drawings for f files.
+fn forms(files: &[PathBuf], most: u8) -> Forms {
     let drawn_at = |size: f32| {
-        let (mut passed, mut lacking, mut failed) = (0, 0, Vec::new());
+        let mut forms = Forms::default();
         for path in files {
             let bytes = fs::read(path).unwrap_or_default();
             let Ok(document) = SvgDocument::parse(&bytes, &Limits::DEFAULT) else {
@@ -1024,9 +1080,20 @@ fn shapes(files: &[PathBuf], most: u8) -> (usize, usize, Vec<String>) {
             let Ok(expected) = document.render(&transform, area) else {
                 continue;
             };
+            let mut fail = |apart: &dyn std::fmt::Debug| {
+                let (path, size) = (path.display(), number(size));
+                forms.failed.push(format!("{path} at {size} px: {apart:?}"));
+            };
+            let image = document.image(&transform, area);
+            match image.map(|(image, color)| apart(&expected, &image, color)) {
+                Ok(Some((apart, coverage))) if apart <= most => {
+                    forms.one_colour += usize::from(coverage);
+                }
+                apart => fail(&apart),
+            }
             let picture = match document.shapes(&transform) {
                 Ok(shapes) if !shapes.left_out.is_empty() => {
-                    lacking += 1;
+                    forms.lacking += 1;
                     continue;
                 }
                 Ok(shapes) => {
@@ -1040,24 +1107,21 @@ fn shapes(files: &[PathBuf], most: u8) -> (usize, usize, Vec<String>) {
                 bytes.map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0)
             });
             match apart {
-                Ok(apart) if apart <= most => passed += 1,
-                apart => failed.push(format!(
-                    "{} at {} px: {apart:?}",
-                    path.display(),
-                    number(size)
-                )),
+                Ok(apart) if apart <= most => forms.passed += 1,
+                apart => fail(&apart),
             }
         }
-        (passed, lacking, failed)
+        forms
     };
     std::thread::scope(|scope| {
         let sizes = SHAPE_SIZES.map(|size| scope.spawn(move || drawn_at(size)));
-        let mut all = (0, 0, Vec::new());
+        let mut all = Forms::default();
         for size in sizes {
-            let (passed, lacking, failed) = size.join().unwrap();
-            all.0 += passed;
-            all.1 += lacking;
-            all.2.extend(failed);
+            let forms = size.join().unwrap();
+            all.passed += forms.passed;
+            all.lacking += forms.lacking;
+            all.one_colour += forms.one_colour;
+            all.failed.extend(forms.failed);
         }
         all
     })
@@ -1472,28 +1536,19 @@ fn main() -> ExitCode {
         println!("svg: pictures: failed: {failure}");
     }
     let files: Vec<PathBuf> = documents.into_iter().map(|(_, path)| path).collect();
-    let (passed, lacking, mut unlike) = shapes(&files, 3);
-    println!(
-        "svg: shapes: {} passed, {} failed, {} with something left out",
-        number(passed),
-        number(unlike.len()),
-        number(lacking)
-    );
+    let found = forms(&files, 3);
+    println!("svg: shapes: {}", found.line());
+    let mut unlike = found.failed;
     let icons = target.join("lucide/icons");
     if icons.is_dir() {
         let mut files = Vec::new();
         self::documents(&icons, &mut files);
-        let (passed, lacking, failed) = shapes(&files, 1);
-        println!(
-            "svg: icons: {} passed, {} failed, {} with something left out",
-            number(passed),
-            number(failed.len()),
-            number(lacking)
-        );
-        unlike.extend(failed);
-        if lacking > 0 {
-            unlike.push("an icon's list leaves something out".into());
+        let found = forms(&files, 1);
+        println!("svg: icons: {}", found.line());
+        if found.lacking > 0 || found.one_colour < found.passed {
+            unlike.push("an icon's list leaves something out, or it has two colours".into());
         }
+        unlike.extend(found.failed);
     } else {
         println!("svg: icons: not run: target/data/lucide is absent (tools/fetch-data.sh lucide)");
     }

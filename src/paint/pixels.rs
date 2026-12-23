@@ -300,6 +300,15 @@ pub(crate) enum Form {
     Srgb,
     /// Straight sRGB-encoded values of the same.
     Straight,
+    /// The alpha alone.
+    Alpha,
+}
+
+impl Form {
+    /// The bytes a pixel takes. O(1).
+    pub fn bytes(self) -> usize {
+        if self == Form::Alpha { 1 } else { 4 }
+    }
 }
 
 /// A premultiplied pixel in `form`, NaN as 0: what [`Encode`] gives. O(1).
@@ -311,7 +320,7 @@ pub(super) fn encoded([r, g, b, a]: Pixel, form: Form) -> [u8; 4] {
         to_byte(match form {
             Form::Linear => srgb_encode(f64::from(fraction(c)).min(a)),
             Form::Srgb => srgb_encode(srgb_decode(straight) * a),
-            Form::Straight => straight,
+            Form::Straight | Form::Alpha => straight,
         })
     };
     [color(r), color(g), color(b), to_byte(f64::from(a))]
@@ -336,7 +345,7 @@ fn steps([r, g, b, a]: Pixel, form: Form) -> [f32; 3] {
                 Form::Linear => encode(clamp(c, a)),
                 Form::Srgb => encode(decode(clamp(c / a, 1.0)) * a),
                 Form::Straight if a > 0.0 => clamp(c / a, 1.0),
-                Form::Straight => 0.0,
+                Form::Straight | Form::Alpha => 0.0,
             }
     };
     [color(r), color(g), color(b)]
@@ -351,8 +360,9 @@ fn alpha_step(a: f32) -> u32 {
     (255.0 * f64::from(fraction(a)) + WHOLE).to_bits() as u32 & 255
 }
 
-/// Writes a row's pixels in `form` as RGBA8 over all of `out`, NaN as 0, from
-/// the pixel `skip` of its first block on. O(w) for its w pixels.
+/// Writes a row's pixels in `form`, RGBA8 or the alpha alone, over all of
+/// `out`, NaN as 0, from the pixel `skip` of its first block on. O(w) for its
+/// w pixels.
 pub(crate) struct Encode<'a> {
     pub row: &'a [Block],
     pub skip: usize,
@@ -367,6 +377,7 @@ impl Task for Encode<'_> {
             Form::Linear => self.row(Form::Linear),
             Form::Srgb => self.row(Form::Srgb),
             Form::Straight => self.row(Form::Straight),
+            Form::Alpha => self.row(Form::Alpha),
         }
     }
 }
@@ -375,13 +386,14 @@ impl Encode<'_> {
     /// The loop, compiled for each form alone. O(w) for the row's w pixels.
     #[inline(always)]
     fn row(self, form: Form) {
+        let size = form.bytes();
         let mut last = (Block::default(), [0; 4 * LANES]);
-        let (mut out, mut skip) = (self.out, 4 * self.skip);
+        let (mut out, mut skip) = (self.out, size * self.skip);
         for block in self.row {
             if !block.same(&last.0) {
                 last = (*block, encode_block(block, form));
             }
-            let pixels = &last.1[skip..];
+            let pixels = &last.1[skip..size * LANES];
             let (here, rest) = out.split_at_mut(pixels.len().min(out.len()));
             here.copy_from_slice(&pixels[..here.len()]);
             (out, skip) = (rest, 0);
@@ -389,11 +401,19 @@ impl Encode<'_> {
     }
 }
 
-/// The bytes of a block's pixels in `form`: their [`steps`] rounded and their
-/// [`alpha_step`]s, and [`encoded`] of a pixel with a colour component too
-/// near the middle between two bytes for that. O(1).
+/// The bytes of a block's pixels in `form`, first in the array: their
+/// [`steps`] rounded and their [`alpha_step`]s, and [`encoded`] of a pixel
+/// with a colour component too near the middle between two bytes for that.
+/// O(1).
 #[inline(always)]
 fn encode_block(block: &Block, form: Form) -> [u8; 4 * LANES] {
+    let mut bytes = [0; 4 * LANES];
+    if form == Form::Alpha {
+        for (byte, &a) in bytes.iter_mut().zip(&block.0[3]) {
+            *byte = alpha_step(a) as u8;
+        }
+        return bytes;
+    }
     // Adding 2²³ rounds to a whole number, which the low bits then hold.
     const WHOLE: f32 = (1 << 23) as f32;
     let mut out = [0; LANES];
@@ -414,7 +434,6 @@ fn encode_block(block: &Block, form: Form) -> [u8; 4 * LANES] {
             }
         }
     }
-    let mut bytes = [0; 4 * LANES];
     for (bytes, pixel) in bytes.chunks_exact_mut(4).zip(out) {
         bytes.copy_from_slice(&pixel.to_le_bytes());
     }

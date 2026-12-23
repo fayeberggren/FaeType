@@ -10,8 +10,9 @@
 //! `switch`, transforms, shapes, strokes, paints, images, opacity, blending,
 //! clip paths, masks, and filters (`render`), and runs the ops in
 //! sRGB-encoded values, as SVG's `color-interpolation` of `sRGB`
-//! composites. [`SvgDocument::shapes`] instead gives out the shapes that the
-//! same walk finds, with their paints and strokes (`shapes`).
+//! composites. [`SvgDocument::image`] draws the same as coverage where it
+//! comes to one colour, and [`SvgDocument::shapes`] instead gives out the
+//! shapes that the same walk finds, with their paints and strokes (`shapes`).
 //!
 //! Nothing outside the document is read: a reference to another document
 //! is ignored, and an `image` draws only a `data:image/png;base64,` or
@@ -54,6 +55,7 @@ use std::fmt;
 pub(crate) use render::Spent;
 pub use shapes::{Shape, Shapes};
 
+use crate::atlas::{self, Image};
 use crate::paint::{self, Affine, Picture, Space};
 use crate::raster::Raster;
 use element::Kind;
@@ -243,6 +245,35 @@ impl SvgDocument {
             size,
             &mut work,
         )?)
+    }
+
+    /// [`SvgDocument::render`]'s picture in the form an atlas keeps in the
+    /// fewest bytes. Where all it paints has one colour, as in most line
+    /// icons, that is its coverage, and the colour, opaque, comes with it:
+    /// the coverage drawn in it, as a letter is in the text's, gives the
+    /// picture, and drawn in another colour the picture in that. Otherwise it
+    /// is the picture, and no colour. What draws outside `area` counts too,
+    /// and `currentColor` is black where the document gives no `color`.
+    /// O(as for `render`).
+    pub fn image(
+        &self,
+        transform: &Affine,
+        area: Raster,
+    ) -> Result<(Image, Option<paint::Color>), Error> {
+        let mut work = 0;
+        let (compiled, size) = self.compile_document(transform, area, false, &mut work)?;
+        let (pixels, color) = paint::execute_compact(&compiled.ops, area, size, &mut work)?;
+        let image = Image {
+            kind: match color {
+                Some(_) => atlas::Kind::Coverage,
+                None => atlas::Kind::Color,
+            },
+            width: area.width,
+            height: area.height,
+            origin: [area.x, area.y],
+            pixels,
+        };
+        Ok((image, color))
     }
 
     /// The most fill work any stroke of the document takes as

@@ -71,7 +71,8 @@ const CLASSES: usize = ((MAX_ENTRY + 2 * GUTTER).div_ceil(CLASS)) as usize;
 /// What a page holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
-    /// R8 coverage, which the path renderer fills.
+    /// R8 coverage, which the path renderer fills, or of a finished picture
+    /// in one colour.
     Coverage,
     /// RGBA8 color, premultiplied in linear light and sRGB-encoded, from
     /// finished pictures.
@@ -132,8 +133,9 @@ pub enum Key {
     },
     /// The picture `document` draws into `size` device pixels from its
     /// origin, its CSS pixels scaled by `scale`, the bits of the `f32`
-    /// device pixels per CSS pixel: [`SvgDocument::render`] of that
-    /// uniform scale into the area from (0, 0) of that size.
+    /// device pixels per CSS pixel: [`SvgDocument::image`] of that uniform
+    /// scale into the area from (0, 0) of that size, coverage in a page of
+    /// that kind where it comes to one colour, which its caller keeps.
     Svg {
         document: Document,
         size: [u32; 2],
@@ -1091,17 +1093,14 @@ mod tests {
             width: 300,
             height: 300,
         };
-        let picture = document.0.render(&crate::paint::IDENTITY, area).unwrap();
+        let (image, color) = document.0.image(&crate::paint::IDENTITY, area).unwrap();
+        assert_eq!(
+            (image.kind, color),
+            (Kind::Coverage, Some([1.0, 0.0, 0.0, 1.0]))
+        );
         let mut cache = GlyphCache::new();
         cache.begin_frame();
         assert!(cache.find_image(&key(300)).is_none());
-        let image = Image {
-            kind: Kind::Color,
-            width: picture.width,
-            height: picture.height,
-            origin: [0, 0],
-            pixels: picture.pixels,
-        };
         let kept = cache.insert_image(key(300), image);
         cache.begin_frame();
         assert!(Arc::ptr_eq(&cache.find_image(&key(300)).unwrap(), &kept));

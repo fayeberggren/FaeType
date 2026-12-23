@@ -542,16 +542,71 @@ pub fn execute_spent(
         Space::Linear => Form::Linear,
         Space::Srgb => Form::Srgb,
     };
-    let surface = Surface::new(ops, area, space, size)?;
-    let (width, height) = (area.width, area.height);
-    let mut pixels = vec![0; width as usize * height as usize * 4];
-    let rows = pixels.chunks_exact_mut(width.max(1) as usize * 4);
-    surface.draw(ops, spent, form, rows)?;
     Ok(Picture {
-        width,
-        height,
-        pixels,
+        width: area.width,
+        height: area.height,
+        pixels: execute_as(form, ops, area, space, size, spent)?,
     })
+}
+
+/// The pixels of [`execute_spent`]'s picture in [`Space::Srgb`], or, where
+/// all it paints has one colour, their coverage, its alpha, in a byte each,
+/// and that colour, opaque: the coverage drawn in it gives the picture.
+/// O(as for `execute_spent`).
+pub(crate) fn execute_compact(
+    ops: &[Op],
+    area: Raster,
+    size: f32,
+    spent: &mut u64,
+) -> Result<(Vec<u8>, Option<Color>), Error> {
+    let color = one_color(ops);
+    let form = match color {
+        Some(_) => Form::Alpha,
+        None => Form::Srgb,
+    };
+    let pixels = execute_as(form, ops, area, Space::Srgb, size, spent)?;
+    Ok((pixels, color))
+}
+
+/// The colour, made opaque, that every fill of `ops` has, when each only adds
+/// to how much of it a pixel holds: source-over, whatever its alpha and the
+/// clips and opacities of its groups. O(n) for n ops, up to the first that
+/// does otherwise.
+fn one_color(ops: &[Op]) -> Option<Color> {
+    let mut one = None;
+    for op in ops {
+        match op {
+            Op::Fill {
+                paint: Paint::Solid([r, g, b, _]),
+                ..
+            } => {
+                let color = [*r, *g, *b, 1.0];
+                if *one.get_or_insert(color) != color {
+                    return None;
+                }
+            }
+            Op::Push(group) if group.mode == Mode::SourceOver && group.filter.is_none() => {}
+            Op::Pop => {}
+            _ => return None,
+        }
+    }
+    one
+}
+
+/// The pixels, in `form`, of [`execute_spent`]'s picture. O(as for it).
+fn execute_as(
+    form: Form,
+    ops: &[Op],
+    area: Raster,
+    space: Space,
+    size: f32,
+    spent: &mut u64,
+) -> Result<Vec<u8>, Error> {
+    let surface = Surface::new(ops, area, space, size)?;
+    let row = area.width as usize * form.bytes();
+    let mut pixels = vec![0; row * area.height as usize];
+    surface.draw(ops, spent, form, pixels.chunks_exact_mut(row.max(1)))?;
+    Ok(pixels)
 }
 
 /// [`execute_spent`] in [`Space::Srgb`] into `rows`, each the bytes of one
@@ -624,8 +679,8 @@ impl Surface {
         })
     }
 
-    /// Draws `ops` into `rows`, the RGBA8 pixels of `form` of each of its
-    /// rows, top to bottom. O(as for [`execute`]).
+    /// Draws `ops` into `rows`, the pixels in `form` of each of its rows, top
+    /// to bottom. O(as for [`execute`]).
     fn draw<'a>(
         &self,
         ops: &[Op],

@@ -1642,7 +1642,8 @@ O(pixels).
 - The caller copies it into a page of format R8 (one byte a pixel) with
   `vkCmdCopyBufferToImage`, `bufferRowLength` set to the padded width, so it
   needs no storage-image format feature either.
-- RGBA8 pages take the paint pipeline's CPU pictures, which the caller uploads.
+- RGBA8 pages take the paint pipeline's CPU pictures, and R8 pages those of
+  [one colour](#svg), as coverage. The caller uploads them.
 
 ### Fill work
 
@@ -2262,6 +2263,12 @@ Each entry stores its segments, its centre line and style, or its document's
 identity, and compares it bit for bit on a hit, as the shaping cache compares
 its text. So a hash collision is a miss.
 
+**SVG pictures.** The caller draws one with `SvgDocument::image` and inserts what
+that gives. A picture [of one colour](#svg) goes into an R8 page, as a letter
+does, and takes a quarter of the bytes: 576 at 24 × 24 px instead of 2.304. The
+caller keeps its colour beside the document and draws the entry in that, or in
+any other, which needs neither a new drawing nor a second entry.
+
 **Finding a glyph.** `GlyphCache::glyph` draws a glyph in its face's order of
 preference ([Colour glyphs](#colour-glyphs)), from the forms that the face has,
 read once per face. It looks for these in order:
@@ -2457,9 +2464,10 @@ name those of W3C Compositing and Blending Level 1: the Porter–Duff operators
 (clear, source, destination, the four pairs `over`, `in`, `out`, and `atop`,
 xor, and plus) and the separable and non-separable blend modes.
 
-**Executor.** The CPU executor writes the finished picture as RGBA8 pixels for
-an atlas slot, or above 256 px for an image of its drawn size. The caller
-uploads it. The GPU kernels draw coverage only.
+**Executor.** The CPU executor writes the finished picture as RGBA8 pixels, or
+an SVG picture of [one colour](#svg) as its coverage, for an atlas slot, or above
+256 px for an image of its drawn size. The caller uploads it. The GPU kernels
+draw coverage only.
 
 - It first plans the picture from the operations: the pixels that each step
   works on, and what it takes ([Limits of a picture](#limits-of-a-picture)). It
@@ -2868,6 +2876,22 @@ whole pixels over the sum of these values (`paint::blur`):
 | Path segments | 262.144 after `use` references expand, since nested `use` can multiply segments without bound under the element count, and as many measured for bounding boxes. Each command that a shape draws counts, its arcs' cubics as its transform cuts them. Parsing and measuring, which know no transform, count them at a quarter of a turn each, so 6 commands for a circle or ellipse, and 10 for a rounded rect, as which parsing counts any rect |
 | Entities | Nested at most 8 deep, their expanded text at most the input size. The five predefined entities, character references, and the general entities that a document defines itself apply. Illustrator writes the last for its namespaces. External entities are never fetched |
 
+**One colour.** Most line icons come to a single colour. Such a picture is a
+shape and that colour, as a letter is, and `SvgDocument::image` gives it so: its
+coverage, one byte a pixel instead of four, with the colour beside it. Any other
+picture it gives as `render` does.
+
+| In the picture | One colour |
+|---|---|
+| Solid fills and strokes of the same colour, `currentColor` among them; semi-transparent ones; a group's opacity; a clip path | Yes. All but the first only say how much of the colour a pixel holds |
+| A second colour, in the area drawn or beside it; a gradient, pattern, or image; a mask, a filter, or a blend mode | No |
+
+The coverage is the picture's alpha, bit for bit. Drawn in the picture's colour
+over an opaque ground it gives the picture to within a step of 255, and drawn in
+another colour the picture in that. Only the faintest edge pixels of
+semi-transparent shapes may lie further off, up to 7 steps for a bright colour
+on black, where the 8 bits of alpha are coarse.
+
 **Shapes.** `SvgDocument::shapes` gives the shapes that a document draws,
 instead of a picture, to a caller that strokes and fills them itself, such as
 one that keeps the centre lines of icons. The renderer's own walk finds them, in
@@ -3040,7 +3064,7 @@ dictionaries.
 | `stroke(path, style, transform, tolerance) -> (Path, u64)` | The [stroker](#stroker). `Stroked` is a centre line and its style, as an atlas key holds them |
 | `raster::gpu::{Kernel, Push, plan, coverage}` | The [GPU executor](#gpu-executor)'s SPIR-V modules and push constants, and each sequence's clear, dispatches, and copies |
 | `shared::SharedCache` | The [shared cache](#shared-cache): `open(dir)`, `begin_frame(now)`, `find(file, key)` and `insert` on atlas glyph keys, `publish`, and `close` |
-| `SvgDocument::parse(bytes, limits)`, `size()`, `render(transform, area)`, `shapes(transform)` | [SVG](#svg) into an RGBA picture through the paint pipeline, or into its shapes |
+| `SvgDocument::parse(bytes, limits)`, `size()`, `render(transform, area)`, `image(transform, area)`, `shapes(transform)` | [SVG](#svg) into an RGBA picture through the paint pipeline, into what an atlas keeps of it, or into its shapes |
 
 `ParagraphLayout` gives:
 
@@ -3433,6 +3457,9 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   list of shapes lacks nothing, is drawn from its list at 16 to 256 px and
   compared with the picture that `render` draws. No byte may differ by more than
   1 step in an icon, and 3 in another document.
+- **SVG, one colour:** the same icons and documents, drawn by `image` at the same
+  sizes. A coverage must be the alpha of `render`'s picture, bit for bit, and in
+  its colour give that picture as closely. Every icon must come to one colour.
 - **SVG, ignored content:** documents with scripts, event attributes,
   `foreignObject`, `<style>`, unsupported images, and external references render
   bit for bit like the same documents without those parts, and open no file or
