@@ -6,12 +6,13 @@
 //! collision is a miss: a path's points, a stroke's centre line and style,
 //! a glyph's face instance, glyph, size, and subpixel phase, a colour
 //! glyph's palette and the text colour its picture reads, an SVG
-//! document's identity, size, and scale, or a picture's image. A key is hashed with the
-//! cache's random seed and found in a table that compares a bounded number
-//! of keys per lookup (`crate::lookup`), so keys that collide cost misses,
-//! their own and those of keys of nearby homes, never longer lookups. Each page packs entries in shelves per height
-//! class, multiples of 4 px, left to right, with an empty pixel around
-//! each, so bilinear sampling under a rotation never reads a neighbor.
+//! document's identity, size, and scale, or a picture's image. A key is
+//! hashed with the cache's random seed and found in a table that compares a
+//! bounded number of keys per lookup (`crate::lookup`), so keys that collide
+//! cost misses, their own and those of keys of nearby homes, never longer
+//! lookups. Each page packs entries in shelves per height class, multiples
+//! of 4 px, left to right, with an empty pixel around each, so bilinear
+//! sampling under a rotation never reads a neighbor.
 //! A page of a kind is added only when no page of that kind has room, up
 //! to the kind's budget; past it, the least recently used page that the
 //! frame being built has not used is cleared whole. Its entries are found
@@ -187,12 +188,11 @@ impl Key {
     /// variant packed in a word, and its path's, stroke's, or face
     /// instance's address, or its picture's ID; or for a colour glyph or an
     /// SVG picture, whose fields fit no word, [`COMPARED`], which no entry
-    /// holds. Keys of
-    /// one identity other than that are equal while both live; equal keys that do not share
-    /// their path, stroke, or instance differ in it. The hash folds the
-    /// fields' word with the path's, stroke's, or instance's own hash or
-    /// the picture's ID, so keys of two variants may share it, which costs
-    /// a comparison. O(1).
+    /// holds. Keys of one identity other than that are equal while both
+    /// live; equal keys that do not share their path, stroke, or instance
+    /// differ in it. The hash folds the fields' word with the path's,
+    /// stroke's, or instance's own hash or the picture's ID, so keys of two
+    /// variants may share it, which costs a comparison. O(1).
     #[inline(always)]
     fn lookup(&self, seed: &Seed) -> (u64, [u64; 2]) {
         let (own, fields, shared) = match self {
