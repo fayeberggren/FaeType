@@ -293,8 +293,9 @@ pub(crate) fn cbdt_face(list: Vec<(u8, u8, Vec<Subtable>)>) -> Face {
 /// The decoded pixels of a PNG in the texture form.
 fn texture(data: &[u8]) -> Vec<u8> {
     let size = png::size(data).unwrap();
+    let (part, mut work) = (Part::whole(size), Work::new(MAX_WORK));
     let mut out = vec![0; size.bytes()];
-    png::decode(data, Form::Texture, &mut Work::new(MAX_WORK), &mut out).unwrap();
+    png::decode(data, &part, Form::Texture, &mut work, &mut out).unwrap();
     out
 }
 

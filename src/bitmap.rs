@@ -30,6 +30,7 @@ mod scale;
 pub(crate) mod tests;
 
 use crate::face::{Face, MAX_DECODED, Meter};
+use crate::image::part::Part;
 use crate::image::{self, Form, Work, jpeg, png};
 use crate::tables::ebdt::{self, Ebdt, Image};
 use crate::tables::eblc::{self, Eblc, Location};
@@ -347,16 +348,20 @@ fn decode(data: &[u8], jpeg: bool, expected: Option<(u8, u8)>, work: &mut Work) 
         png::size(data)
     }
     .ok()?;
+    if size.width.max(size.height) > image::MAX_DIMENSION {
+        return None;
+    }
     if let Some((width, height)) = expected
         && (u32::from(width), u32::from(height)) != (size.width, size.height)
     {
         return None;
     }
+    let part = Part::whole(size);
     let mut out = vec![0; size.bytes()];
     let decoded: std::result::Result<image::Size, image::Error> = if jpeg {
-        jpeg::decode(data, Form::Texture, work, &mut out)
+        jpeg::decode(data, &part, Form::Texture, work, &mut out)
     } else {
-        png::decode(data, Form::Texture, work, &mut out)
+        png::decode(data, &part, Form::Texture, work, &mut out)
     };
     decoded.ok()?;
     Some(Decoded {

@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use faetype::compress::{Brotli, Error, Inflate, Limits, Progress, crc32};
+use faetype::image::part::Part;
 use faetype::image::{self, Form, MAX_WORK, Size, Work, jpeg, png};
 
 use common::number;
@@ -217,19 +218,45 @@ fn check_stream(input: &[u8], random: &mut Random, new: impl Fn() -> Decompress)
 /// An image decoder's result.
 type Decoded = Result<Size, image::Error>;
 
-/// An image decoder must report a size within the limits and decode into a
-/// buffer of that size. O(input + pixels).
+/// An image decoder must report a size within the limits, and decode a part
+/// of the image as it decodes the whole of it, here reduced to at most 256
+/// pixels a side. O(input + pixels).
 fn check_image(
     input: &[u8],
     size: fn(&[u8]) -> Decoded,
-    decode: fn(&[u8], Form, &mut Work, &mut [u8]) -> Decoded,
+    decode: fn(&[u8], &Part, Form, &mut Work, &mut [u8]) -> Decoded,
 ) {
     if let Ok(found) = size(input) {
-        assert!(found.width <= 4096 && found.height <= 4096, "{found:?}");
-        let mut output = vec![0; found.bytes()];
-        let mut work = Work::new(MAX_WORK);
-        if let Ok(decoded) = decode(input, Form::Texture, &mut work, &mut output) {
-            assert_eq!(decoded, found);
+        let side = found.width.max(found.height);
+        assert!((1..=65_535).contains(&side), "{found:?}");
+        let factor = [found.width, found.height].map(|side| side.div_ceil(256));
+        let whole = Part::reduced(found, factor);
+        let pixels = |part: &Part| {
+            let mut output = vec![0; part.size.bytes()];
+            let mut work = Work::new(MAX_WORK);
+            let decoded = decode(input, part, Form::Straight, &mut work, &mut output);
+            decoded.map(|size| (size, output))
+        };
+        let all = pixels(&whole);
+        let from = [whole.size.width / 3, whole.size.height / 3];
+        let size = Size {
+            width: (whole.size.width - from[0]).div_ceil(2),
+            height: (whole.size.height - from[1]).div_ceil(2),
+        };
+        let some = pixels(&Part {
+            from,
+            size,
+            ..whole
+        });
+        let (Ok((decoded, all)), Ok((_, some))) = (&all, &some) else {
+            assert_eq!(all.err(), some.err());
+            return;
+        };
+        assert_eq!(*decoded, found);
+        let [left, top] = from.map(|from| from as usize);
+        let rows = all.chunks(4 * whole.size.width as usize).skip(top);
+        for (row, part) in rows.zip(some.chunks(4 * size.width as usize)) {
+            assert_eq!(&row[4 * left..][..part.len()], part);
         }
     }
 }

@@ -23,7 +23,8 @@ use super::render::{Compiler, Extent, State, user_sides};
 use super::style::Style;
 use super::units;
 use super::{Error, path};
-use crate::image::{self, Form, Size, Work, jpeg, png};
+use crate::image::part::Part;
+use crate::image::{self, Form, MAX_DIMENSION, Size, Work, jpeg, png};
 use crate::paint::{self, Extend, Image, ImagePaint, Op, multiply};
 
 /// The characters of an `href` that take one unit of [`image::Work`] to
@@ -115,6 +116,7 @@ fn header(jpeg: bool, data: &[u8], work: &mut Work) -> Option<Size> {
         png::size(data)
     }
     .ok()
+    .filter(|size| size.width.max(size.height) <= MAX_DIMENSION)
 }
 
 /// The image of `data`, whose header declares `size`, `None` when it
@@ -122,11 +124,12 @@ fn header(jpeg: bool, data: &[u8], work: &mut Work) -> Option<Size> {
 /// decoding `data`. O(b + p + k) for its b bytes, p pixels, and the k
 /// blocks a JPEG's scans code.
 fn decode(jpeg: bool, data: &[u8], size: Size, work: &mut Work) -> Option<Image> {
+    let part = Part::whole(size);
     let mut pixels = vec![0; size.bytes()];
     let decoded = if jpeg {
-        jpeg::decode(data, Form::Straight, work, &mut pixels)
+        jpeg::decode(data, &part, Form::Straight, work, &mut pixels)
     } else {
-        png::decode(data, Form::Straight, work, &mut pixels)
+        png::decode(data, &part, Form::Straight, work, &mut pixels)
     };
     decoded.ok()?;
     Image::new(size.width, size.height, pixels)

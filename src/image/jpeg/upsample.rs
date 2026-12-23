@@ -5,8 +5,9 @@
 //! component at most two samples wide. Samples past a component's edge
 //! repeat the edge.
 
-/// A component's decoded samples: its rows `stride` apart, `width` by
-/// `height` of them real, the rest padding to whole blocks.
+/// A component's samples as they decode, `width` by `height` of them real,
+/// the rest padding to whole blocks: the last rows decoded, `stride` apart,
+/// each at its number modulo the rows held.
 pub(super) struct Plane<'a> {
     pub(super) samples: &'a [u8],
     pub(super) stride: usize,
@@ -17,7 +18,7 @@ pub(super) struct Plane<'a> {
 impl Plane<'_> {
     /// Row `y`, clamped to the real rows.
     fn row(&self, y: usize) -> &[u8] {
-        let y = y.min(self.height - 1);
+        let y = y.min(self.height - 1) % (self.samples.len() / self.stride);
         &self.samples[y * self.stride..][..self.width]
     }
 }

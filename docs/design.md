@@ -1812,7 +1812,7 @@ The second or third such draw turns the face hostile:
 |---|---|
 | An SVG glyph of 18 16-bit 512 × 512 PNGs of one-bit literals, converted through a `cHRM` matrix | 7,8 × 10⁹ |
 | 9 strikes of 1.000 × 1.000 PNGs, each failing at its last row | 6,7 × 10⁹, and 7,0 × 10⁹ with a tenth of 256 × 256 pixels, scaled to 4.096 × 4.096 |
-| A bitmap of a 1.216 × 1.216 JPEG of 4 components, each coded 12 times with every coefficient | 6,0 × 10⁹ |
+| A bitmap of a 1.216 × 1.216 JPEG of 4 components, each coded 12 times with every coefficient | 5,3 × 10⁹ |
 | A PNG of 8,25 MB of deflate blocks that hold only their tables | 4,1 × 10⁹ in a bitmap and 4,6 × 10⁹ in an SVG glyph, where the limit stops them |
 
 **What is not metered.**
@@ -2506,7 +2506,7 @@ light does. sRGB-encoded values are those that image files and screens hold. A
 | Limit | Value |
 |---|---|
 | Group depth | 64 |
-| One group layer | The 4.096 × 4.096 pixels of [Codecs](codecs.md) |
+| One group layer | 4.096 × 4.096 pixels |
 | Memory of the layers and images alive at once | 64 MiB, past which the picture draws in parts, at most 64. It counts the group layers and a filter's images, at 16 bytes a pixel of premultiplied `f32` colour, so 2²² layer pixels, what blurs work in, and the picture's images, each as its header declares it before it decodes, whether it decodes or not. It does not count the picture's own working surface, up to 256 MiB at 4.096 × 4.096 where a filter needs all of its rows; nor a shape's coverage, a byte for each pixel of the rows drawn at once; nor the shapes' lines, 16 bytes each and about one for each flattened point, of which a picture compiles to at most 2²³. A pattern's tile or a filtered image, drawn before the picture, counts its layers beside the picture's images so far, its own among them, and of the surface it draws on what passes the s² pixels that the picture's own may take: only one exists at a time |
 | Pixel operations | 2²² + 2¹⁷ s + 2⁸ s², and at most 2³¹, which it reaches from 2.649 px (`paint::max_work`). s is a COLR or SVG glyph's pixels per em, or the longer side of a whole SVG document or of the area it draws in, whichever is longer, in whole pixels rounded up |
 | Each fill's or clip's coverage | The paint [fill-work limit](#fill-work) of the size it draws at, 2²⁰ + 2¹⁷ s + 64 s² units |
@@ -2957,7 +2957,7 @@ work is done, whether the image then decodes or not:
 | Every two characters of an SVG image's `href` | 1 |
 | Each byte of its data | 1 for a PNG, 4 for a JPEG |
 | Once its header passes, each pixel, a JPEG's padded pixels | 2 |
-| Each byte of a PNG's filtered rows, the pixels as PNG prepares them for compression | 2 |
+| Each byte of a PNG's filtered rows, the pixels as PNG prepares them for compression, and of an interlaced one's those before each pass again | 2 |
 | Each deflate block of a PNG with Huffman codes, whose tables take up to 45.000 instructions to build however little it holds | 1.024 |
 | Setting up a PNG's conversion by `gAMA` or `cHRM`, whose tables take 68.000 instructions, and 25.000 more for a palette | 1.024 |
 | Each block that each of a JPEG's scans codes, counted from its markers | 24 |
@@ -2967,15 +2967,17 @@ work is done, whether the image then decodes or not:
 The limit does not refuse scaling, which 4.096 pixels a side bound, and which
 one bitmap a draw takes at most.
 
-A unit retires at most about 72 instructions in the inputs measured:
+A unit retires at most about 72 instructions in the inputs measured, but in PNGs
+of a few pixels across:
 
 | Input measured | Instructions a unit |
 |---|---|
 | A PNG of one-bit literals whose `cHRM` primaries convert through a matrix | 72 |
 | A PNG of one pixel whose palette a `cHRM` matrix converts | 67 |
-| A sequential JPEG of 4 components, each coded 12 times | 37 to 60 |
+| A sequential JPEG of 4 components, each coded 12 times | 12 to 53 |
 | Scaling a bitmap by the same factor on both axes | 7 to 72 |
 | PNG deflate blocks that hold only their tables | 41 |
+| An 8-bit RGB PNG one pixel wide, whose rows each cost more than their pixel | 107 |
 
 The units of an SVG glyph's or colour bitmap's images fill its face's decode
 meter ([Face strain](#face-strain)), and none count as a picture's pixel
@@ -2985,8 +2987,7 @@ operations.
 up to about 1,9 bytes a pixel in a colour bitmap and 1,1 in an SVG glyph, which
 a photograph may pass, and none of 4.096 × 4.096 does. A JPEG of 4.096 × 4.096
 fits up to 0,7 bytes a pixel. A standalone document draws every image of up to
-4.096 × 4.096 pixels that its 16 MiB hold, but for a progressive JPEG whose
-coefficients pass their [memory](codecs.md#jpeg):
+4.096 × 4.096 pixels that its 16 MiB hold:
 
 | Image of 4.096 × 4.096 pixels | Units at most |
 |---|---|

@@ -1,23 +1,29 @@
 //! Decoders of the bitmaps fonts and SVG documents embed
 //! (`docs/codecs.md`): PNG and JPEG.
 //!
-//! Each format's `size` reads an image's dimensions and `decode` writes its
-//! pixels into the caller's buffer of [`Size::bytes`], never allocating
-//! output on its own, as RGBA8 in the [`Form`] the caller picks. Every
-//! input is untrusted: an image wider or taller than [`MAX_DIMENSION`], or
-//! whose decoding would pass the [`Work`] the caller allows, fails with
-//! [`Error::LimitExceeded`], and a corrupt one with [`Error::Corrupt`],
-//! failing only its own decode.
+//! Each format's `size` reads an image's dimensions and `decode` writes the
+//! [`Part`](part::Part) of it the caller asks for, reduced or not, into the
+//! caller's buffer of its [`Size::bytes`], as RGBA8 in the [`Form`] the
+//! caller picks. The decoders hold a few rows of the image beside that, so
+//! its own size sets no memory. Every input is untrusted: an image wider or
+//! taller than [`MAX_SOURCE_SIDE`], or whose decoding would pass the
+//! [`Work`] the caller allows, fails with [`Error::LimitExceeded`], and a
+//! corrupt one with [`Error::Corrupt`], failing only its own decode.
 
 pub mod color;
 pub mod jpeg;
+pub mod part;
 pub mod png;
 
 use std::fmt;
 
-/// The widest and tallest image the decoders accept: 4.096 pixels, the
-/// size every Vulkan device can sample as a texture.
+/// The widest and tallest image a glyph or a picture becomes: 4.096 pixels,
+/// the size every Vulkan device can sample as a texture.
 pub const MAX_DIMENSION: u32 = 4096;
+
+/// The widest and tallest image the decoders read: 65.535 pixels, the most
+/// a JPEG's header can hold.
+pub const MAX_SOURCE_SIDE: u32 = 65_535;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Size {
@@ -34,22 +40,23 @@ impl Size {
 
 /// The most work the images of one glyph's draw, those a bitmap glyph
 /// tries or an SVG glyph embeds, may take together: 3 × 2²⁵ units, at most
-/// about 7,3 × 10⁹ instructions. An 8-bit PNG with alpha of 3.840 × 2.160
-/// pixels fits up to about 1,9 bytes a pixel, and a JPEG of 4.096 × 4.096
-/// up to 0,7; every 8-bit 1.000 × 1.000 PNG, the largest Fontself asks of a
-/// bitmap SVG font's glyphs, takes at most a sixth of it.
+/// about 7,3 × 10⁹ instructions but in PNGs of a few pixels across. An 8-bit
+/// PNG with alpha of 3.840 × 2.160 pixels fits up to about 1,9 bytes a
+/// pixel, and a JPEG of 4.096 × 4.096 up to 0,7; every 8-bit 1.000 × 1.000
+/// PNG, the largest Fontself asks of a bitmap SVG font's glyphs, takes at
+/// most a sixth of it.
 pub const MAX_WORK: u64 = 3 << 25;
 
 /// [`MAX_WORK`] for a standalone SVG document's draw: 3 × 2²⁷ units, so
-/// every image the decoders take draws, up to [`MAX_DIMENSION`] a side, that
-/// the document's 16 MiB hold: a PNG takes at most about 331 million units,
+/// every image of up to [`MAX_DIMENSION`] a side that the document's 16 MiB
+/// hold draws: a PNG takes at most about 331 million units,
 /// as 16-bit RGBA, and a JPEG 394 million, of all the scans [`jpeg`] allows.
 pub const MAX_DOCUMENT_WORK: u64 = 3 << 27;
 
 /// The work of reading, decoding, and scaling images, counted before it is
 /// done, and kept within a limit but for scaling's. Of every image measured
 /// a unit retires at most about 72 instructions, whatever the image's
-/// format, content, and size:
+/// format, content, and size, but up to 107 of a PNG one pixel wide:
 ///
 /// | Part | Units | Instructions |
 /// |---|---|---|
@@ -145,12 +152,12 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Checks dimensions against the limits.
+/// Checks an image's own dimensions. O(1).
 fn check_size(width: u32, height: u32) -> Result<Size, Error> {
     if width == 0 || height == 0 {
         return Err(Error::Corrupt("empty image"));
     }
-    if width > MAX_DIMENSION || height > MAX_DIMENSION {
+    if width > MAX_SOURCE_SIDE || height > MAX_SOURCE_SIDE {
         return Err(Error::LimitExceeded);
     }
     Ok(Size { width, height })

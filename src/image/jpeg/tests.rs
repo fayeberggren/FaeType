@@ -25,10 +25,22 @@ fn frame_body(width: u16, height: u16, components: &[(u8, u8)]) -> Vec<u8> {
 
 /// Decodes into a fresh buffer. O(pixels).
 fn decoded(file: &[u8]) -> Result<Vec<u8>, Error> {
-    let size = size(file)?;
-    let mut output = vec![0; size.bytes()];
-    decode(file, Form::Straight, &mut Work::new(MAX_WORK), &mut output)?;
+    decoded_part(file, &Part::whole(size(file)?), &mut Work::new(MAX_WORK))
+}
+
+/// `part` of `file`'s image, decoded into a fresh buffer. O(pixels).
+fn decoded_part(file: &[u8], part: &Part, work: &mut Work) -> Result<Vec<u8>, Error> {
+    let mut output = vec![0; part.size.bytes()];
+    decode(file, part, Form::Straight, work, &mut output)?;
     Ok(output)
+}
+
+/// The padded pixels of `file`'s image and the blocks its scans code, as
+/// [`read`] finds them. O(bytes).
+fn extent(file: &[u8]) -> Result<(u64, u64), Error> {
+    let (frame, _, scans) = read(file)?;
+    let blocks = scans.iter().map(|scan| scan.blocks(&frame)).sum();
+    Ok((frame.padded(), blocks))
 }
 
 /// An 8 × 8 gray progressive file with `scans` DC refinement scans, each
@@ -84,8 +96,7 @@ fn before_scans(ids: &[u8], markers: &[(u8, &[u8])]) -> Vec<u8> {
 }
 
 /// Appends a scan of the components of the given IDs, over all 64
-/// coefficients, with the entropy-coded `bits` (as text, padded with ones).
-/// O(n).
+/// coefficients, with the entropy-coded `bits` ([`push_bits`]). O(n).
 fn push_scan(file: &mut Vec<u8>, ids: &[u8], bits: &str) {
     let mut scan = vec![ids.len() as u8];
     for &id in ids {
@@ -93,6 +104,11 @@ fn push_scan(file: &mut Vec<u8>, ids: &[u8], bits: &str) {
     }
     scan.extend_from_slice(&[0, 63, 0]);
     push_segment(file, 0xda, &scan);
+    push_bits(file, bits);
+}
+
+/// Appends entropy-coded `bits`, as text, padded with ones. O(n).
+fn push_bits(file: &mut Vec<u8>, bits: &str) {
     let mut bits = bits.to_owned();
     while !bits.len().is_multiple_of(8) {
         bits.push('1');
@@ -262,39 +278,33 @@ fn chooses_the_color_space_by_the_markers_and_ids() {
 }
 
 #[test]
-fn extent_pads_the_frame_to_whole_mcus() {
-    let file = |width, height, components: &[(u8, u8)]| {
-        let mut file = vec![0xff, 0xd8];
-        push_segment(&mut file, 0xc0, &frame_body(width, height, components));
-        file.extend_from_slice(&[0xff, 0xd9]);
-        file
+fn pads_the_frame_to_whole_mcus() {
+    let padded = |width, height, components: &[(u8, u8)]| {
+        let frame = parse_frame(0xc0, &frame_body(width, height, components));
+        frame.unwrap().padded()
     };
-    assert_eq!(extent(&file(9, 9, &[(1, 0x11)])), Ok((16 * 16, 0)));
+    assert_eq!(padded(9, 9, &[(1, 0x11)]), 16 * 16);
     // Four components sampled 4 × 4 fill 32 pixels across an image 1
     // pixel wide.
     let four = [(1, 0x44), (2, 0x44), (3, 0x44), (4, 0x44)];
-    assert_eq!(extent(&file(1, 4096, &four)), Ok((32 * 4096, 0)));
+    assert_eq!(padded(1, 4096, &four), 32 * 4096);
 }
 
 #[test]
-fn extent_counts_the_blocks_each_scan_codes() {
+fn counts_the_blocks_each_scan_codes() {
     // 17 × 17 at 4:2:0: 2 × 2 MCUs of 16 × 16 pixels.
     let mut file = vec![0xff, 0xd8];
-    // A scan before the frame decodes nothing.
-    push_scan(&mut file, &[1], "");
+    push_segment(&mut file, 0xdb, &[&[0][..], &[1; 64]].concat());
     let components = [(1, 0x22), (2, 0x11), (3, 0x11)];
-    push_segment(&mut file, 0xc2, &frame_body(17, 17, &components));
-    // Interleaved: 4 MCUs of 4 + 1 + 1 blocks.
-    push_scan(&mut file, &[1, 2, 3], "");
+    push_segment(&mut file, 0xc0, &frame_body(17, 17, &components));
     // Alone, a component's own extent: luma 17 × 17 in 3 × 3 blocks,
     // chroma 9 × 9 in 2 × 2.
     push_scan(&mut file, &[1], "");
     push_scan(&mut file, &[2], "");
-    // A component the frame lacks, or a malformed header, decodes nothing.
-    push_scan(&mut file, &[9], "");
-    push_segment(&mut file, 0xda, &[1, 1, 0x00, 0, 63]);
+    // Interleaved: 4 MCUs of 4 + 1 + 1 blocks.
+    push_scan(&mut file, &[1, 2, 3], "");
     file.extend_from_slice(&[0xff, 0xd9]);
-    assert_eq!(extent(&file), Ok((32 * 32, 24 + 9 + 4)));
+    assert_eq!(extent(&file), Ok((32 * 32, 9 + 4 + 24)));
 }
 
 /// As djpeg does, so a file's scans cannot decode its whole image again and
@@ -321,7 +331,8 @@ fn refuses_a_scan_after_a_complete_sequential_image() {
         assert_eq!(decoded(&repeated), refused, "{scans:?}");
         // Before anything decodes.
         let mut work = Work::new(MAX_WORK);
-        let _ = decode(&repeated, Form::Straight, &mut work, &mut [0; 256]);
+        let whole = Part::whole(size(&repeated).unwrap());
+        let _ = decoded_part(&repeated, &whole, &mut work);
         assert_eq!(work.spent(), 0);
     }
     // After a first scan that names fewer, scans of any components follow.
@@ -336,7 +347,7 @@ fn refuses_a_scan_after_a_complete_sequential_image() {
 }
 
 #[test]
-fn limits_scans_their_blocks_and_progressive_memory() {
+fn limits_scans_and_their_blocks() {
     // Each refinement raises the DC coefficient's low bit, so the block is
     // 128 + 1/8 → 128. An MCU of 32 × 32 pixels admits 500 scans of the
     // one block the image covers, and no more.
@@ -362,7 +373,7 @@ fn limits_scans_their_blocks_and_progressive_memory() {
     assert_eq!((extent(&over), extent(&dense)), (refused, refused));
     let spent = |file: &[u8], limit| {
         let mut work = Work::new(limit);
-        let result = decode(file, Form::Straight, &mut work, &mut [0; 256]);
+        let result = decoded_part(file, &Part::whole(size(file).unwrap()), &mut work);
         (result.map(|_| ()), work.spent())
     };
     let units = 2 * 64 + 24 * 48;
@@ -374,49 +385,53 @@ fn limits_scans_their_blocks_and_progressive_memory() {
     // `cjpeg -progressive` codes each block of four components 6 times,
     // half the limit: twice over it still passes, and one block more does
     // not.
-    let mut file = vec![0xff, 0xd8];
-    let cmyk = [(1, 0x11), (2, 0x11), (3, 0x11), (4, 0x11)];
-    push_segment(&mut file, 0xc2, &frame_body(8, 8, &cmyk));
+    let mut file = before_scans(&[1, 2, 3, 4], &[]);
     for _ in 0..2 {
-        // DC first and refinement, each interleaved; four AC passes alone.
-        for _ in 0..2 {
-            push_scan(&mut file, &[1, 2, 3, 4], "");
-        }
         for _ in 0..4 {
             for id in 1..=4 {
                 push_scan(&mut file, &[id], "");
             }
         }
+        for _ in 0..2 {
+            push_scan(&mut file, &[1, 2, 3, 4], "");
+        }
     }
-    let ended = |file: &[u8]| {
-        let mut file = file.to_vec();
-        file.extend_from_slice(&[0xff, 0xd9]);
-        file
-    };
+    let ended = |file: &[u8]| [file, &[0xff, 0xd9]].concat();
     assert_eq!(extent(&ended(&file)), Ok((64, 2 * 24)));
     push_scan(&mut file, &[1], "");
     assert_eq!(extent(&ended(&file)), refused);
-    // 4.096 × 4.096 at 4:2:0 takes 48 MiB of coefficients; at 4:4:4,
-    // 96 MiB.
-    let mut frame = parse_frame(
-        0xc2,
-        &frame_body(4096, 4096, &[(1, 0x22), (2, 0x11), (3, 0x11)]),
-    )
-    .unwrap();
-    assert!(allocate(&mut frame).is_ok());
-    let mut frame = parse_frame(
-        0xc2,
-        &frame_body(4096, 4096, &[(1, 0x11), (2, 0x11), (3, 0x11)]),
-    )
-    .unwrap();
-    assert_eq!(allocate(&mut frame), Err(Error::LimitExceeded));
-    // Sequential images of the same size decode without coefficients.
-    let mut frame = parse_frame(
-        0xc0,
-        &frame_body(4096, 4096, &[(1, 0x11), (2, 0x11), (3, 0x11)]),
-    )
-    .unwrap();
-    assert!(allocate(&mut frame).is_ok());
+}
+
+/// 4.000 × 3.000 pixels in full colour have 72 MB of coefficients, and as
+/// many bytes of samples and pixels together.
+#[test]
+fn decodes_a_large_progressive_image_in_the_memory_of_its_rows() {
+    let mut file = vec![0xff, 0xd8];
+    push_segment(&mut file, 0xdb, &[&[0][..], &[8; 64]].concat());
+    let components = [(1, 0x11), (2, 0x11), (3, 0x11)];
+    push_segment(&mut file, 0xc2, &frame_body(4000, 3000, &components));
+    // A DC code with 0 for size 0 and 10 for size 4.
+    let counts = [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    push_segment(&mut file, 0xc4, &[&[0][..], &counts, &[0, 4]].concat());
+    // Every DC coefficient 15 at its low bit but one, then that bit 1.
+    push_segment(&mut file, 0xda, &[3, 1, 0, 2, 0, 3, 0, 0, 0, 0x01]);
+    let blocks = 500 * 375;
+    let mut bits = String::from("101111").repeat(3);
+    bits.push_str(&"0".repeat(3 * (blocks - 1)));
+    push_bits(&mut file, &bits);
+    push_segment(&mut file, 0xda, &[3, 1, 0, 2, 0, 3, 0, 0, 0, 0x10]);
+    push_bits(&mut file, &"1".repeat(3 * blocks));
+    file.extend_from_slice(&[0xff, 0xd9]);
+
+    let part = Part::reduced(size(&file).unwrap(), [8, 8]);
+    let mut work = Work::new(u64::MAX);
+    let (pixels, peak) =
+        crate::test_memory::peak_while(|| decoded_part(&file, &part, &mut work).unwrap());
+    // 31 is 159 of each component.
+    let [r, g, b] = ycc_to_rgb(159, 159, 159);
+    assert!(pixels.chunks(4).all(|pixel| pixel == [r, g, b, 255]));
+    let rows = 4000 * 8 * 3 * (2 * 9 / 8 + 2);
+    assert!(peak < part.size.bytes() + 2 * rows, "{peak}");
 }
 
 #[test]
@@ -538,8 +553,8 @@ fn rejects_unsupported_and_malformed_files() {
         Err(Error::Unsupported("precision other than 8 bits"))
     );
     assert_eq!(
-        size(&with_frame(0xc0, &frame_body(4097, 8, &[(1, 0x11)]))),
-        Err(Error::LimitExceeded)
+        size(&with_frame(0xc0, &frame_body(0, 8, &[(1, 0x11)]))),
+        Err(Error::Corrupt("empty image"))
     );
     assert_eq!(
         size(&with_frame(
@@ -561,7 +576,7 @@ fn rejects_unsupported_and_malformed_files() {
     );
     // A scan cut short of its last block, and a file cut off after it.
     let mut cut = refinement_scans(1, 0x11);
-    cut.truncate(cut.len() - 4);
+    cut.drain(cut.len() - 4..cut.len() - 2);
     assert_eq!(
         decoded(&cut),
         Err(Error::Corrupt("entropy-coded data ends early"))

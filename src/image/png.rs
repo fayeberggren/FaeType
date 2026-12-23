@@ -10,6 +10,7 @@
 //! the image when critical, as libpng treats them.
 
 use super::color::{Conversion, chromaticity_matrix, to_texture};
+use super::part::{Part, Rows};
 use super::{DEFLATE_BLOCK_WORK, Error, Form, Size, Work, check_size};
 use crate::compress::{self, Inflate, Limits, crc32};
 
@@ -80,15 +81,6 @@ impl Header {
             })
             .filter(|pass| self.width > pass.0 && self.height > pass.1)
             .collect()
-    }
-
-    /// The bytes the zlib stream holds: each row of each pass one filter
-    /// byte and its filtered bytes. O(1).
-    fn filtered_bytes(&self) -> usize {
-        self.passes()
-            .iter()
-            .map(|&(_, _, _, _, width, height)| height * (1 + self.row_bytes(width)))
-            .sum()
     }
 }
 
@@ -197,20 +189,25 @@ const FILTERED_WORK: u64 = 2;
 const PIXEL_WORK: u64 = 2;
 const CONVERSION_WORK: u64 = 1 << 10;
 
-/// Decodes the image into `output`, at least [`Size::bytes`] long, as
-/// `form` says, and returns its size, charging `work` for what it takes
-/// beyond [`read_work`](super::read_work): its filtered bytes and pixels
-/// before it inflates them, the deflate blocks it then reads, no more
-/// than `work` has left for, and its color conversion's tables. O(compressed
-/// bytes + pixels).
-pub fn decode(data: &[u8], form: Form, work: &mut Work, output: &mut [u8]) -> Result<Size, Error> {
+/// Decodes `part` of the image into `output`, at least its [`Size::bytes`]
+/// long, as `form` says, and returns the image's size, charging `work` for
+/// what it takes beyond [`read_work`](super::read_work): its filtered bytes
+/// and pixels before it inflates them, the deflate blocks it then reads, no
+/// more than `work` has left for, and its color conversion's tables. It
+/// holds 64 KiB of rows, or two where those take more, and of an interlaced
+/// image as much for each pass. O(compressed bytes + pixels).
+pub fn decode(
+    data: &[u8],
+    part: &Part,
+    form: Form,
+    work: &mut Work,
+    output: &mut [u8],
+) -> Result<Size, Error> {
     let header = header(data)?;
     let size = Size {
         width: header.width as u32,
         height: header.height as u32,
     };
-    assert!(output.len() >= size.bytes(), "the output holds the image");
-    let output = &mut output[..size.bytes()];
 
     let mut metadata = Metadata::default();
     let mut image_data: Vec<&[u8]> = Vec::new();
@@ -286,83 +283,171 @@ pub fn decode(data: &[u8], form: Form, work: &mut Work, output: &mut [u8]) -> Re
         return Err(Error::Corrupt("no palette"));
     }
 
-    let pixels = header.width as u64 * header.height as u64;
-    work.charge(FILTERED_WORK * header.filtered_bytes() as u64 + PIXEL_WORK * pixels)?;
-    let mut filtered = vec![0; header.filtered_bytes()];
-    inflate(&image_data, work, &mut filtered)?;
+    // Where each pass's rows start in the inflated data, whose passes before
+    // it reading them inflates too.
+    let passes = header.passes();
+    let mut filtered = 0;
+    let mut starts = Vec::with_capacity(passes.len());
+    for &(.., width, height) in &passes {
+        starts.push(filtered);
+        filtered += height * (1 + header.row_bytes(width));
+    }
+    let inflated = filtered + starts.iter().sum::<usize>();
+    let pixels = header.width * header.height;
+    work.charge(FILTERED_WORK * inflated as u64 + PIXEL_WORK * pixels as u64)?;
     let conversion = color_conversion(&metadata, work)?;
     let palette = palette(&header, &metadata, conversion.as_ref());
     let transparency = transparency(&header, &metadata);
+    let mut readers = Vec::with_capacity(passes.len());
+    for (&(.., width, height), start) in passes.iter().zip(starts) {
+        let row = 1 + header.row_bytes(width);
+        readers.push(PassRows::new(&image_data, start, row, height, work)?);
+    }
+    let mut rows = Rows::new(*part, header.height, output);
     let mut row = vec![0; header.width * 4];
-    let mut start = 0;
-    for (x0, y0, dx, dy, width, height) in header.passes() {
-        let row_bytes = header.row_bytes(width);
-        for y in 0..height {
-            let (done, rest) = filtered[start..].split_at_mut(y * (1 + row_bytes));
-            let previous = if y == 0 {
-                None
-            } else {
-                Some(&done[done.len() - row_bytes..])
-            };
-            let (filter, current) = rest[..1 + row_bytes].split_first_mut().unwrap();
-            unfilter(*filter, current, previous, header.filter_distance())?;
-            let pixels = &mut row[..width * 4];
-            expand(&header, current, pixels, &palette, transparency);
+    let mut own = vec![0; header.width * 4];
+    for y in 0..header.height {
+        for (&(x0, y0, dx, dy, width, _), reader) in passes.iter().zip(&mut readers) {
+            if y % dy != y0 {
+                continue;
+            }
+            let filtered = reader.next(header.filter_distance(), work)?;
+            let pixels = if dx == 1 { &mut row } else { &mut own };
+            let pixels = &mut pixels[..width * 4];
+            expand(&header, filtered, pixels, &palette, transparency);
             if let Some(conversion) = &conversion {
                 if header.color_type != 3 {
                     conversion.apply(pixels, header.color_type & 2 == 0);
                 }
             }
-            let target = 4 * (y0 + y * dy) * header.width;
-            if dx == 1 {
-                output[target..target + pixels.len()].copy_from_slice(pixels);
-            } else {
-                for (x, pixel) in pixels.chunks_exact(4).enumerate() {
-                    let at = target + 4 * (x0 + x * dx);
-                    output[at..at + 4].copy_from_slice(pixel);
+            if dx != 1 {
+                let places = row.chunks_exact_mut(4).skip(x0).step_by(dx);
+                for (place, pixel) in places.zip(own.chunks_exact(4)) {
+                    place.copy_from_slice(pixel);
                 }
             }
         }
-        start += height * (1 + row_bytes);
+        rows.push(&row);
     }
     if form == Form::Texture {
-        to_texture(output);
+        to_texture(&mut output[..part.size.bytes()]);
     }
     Ok(size)
 }
 
-/// Inflates the concatenated `IDAT` data into `filtered`, the bytes the
-/// header implies, and no further, charging `work` for its Huffman-coded
-/// blocks: a crop that rewrites the header alone leaves more, which libpng
-/// ignores too. O(compressed bytes + filtered bytes).
-fn inflate(chunks: &[&[u8]], work: &mut Work, filtered: &mut [u8]) -> Result<(), Error> {
-    let joined: Vec<u8>;
-    let stream = if let [only] = chunks {
-        *only
-    } else {
-        joined = chunks.concat();
-        &joined
-    };
-    let limits = Limits {
-        // `filtered` bounds it.
-        output: u64::MAX,
-        window: 32 << 10,
-        blocks: work.left() / DEFLATE_BLOCK_WORK,
-    };
-    let mut inflate = Inflate::zlib(limits);
-    let progress = inflate.decompress(stream, filtered);
-    work.charge(DEFLATE_BLOCK_WORK * inflate.blocks())?;
-    let progress = progress.map_err(|error| match error {
-        compress::Error::Corrupt(_) => Error::Corrupt("corrupt image data"),
-        compress::Error::LimitExceeded => Error::LimitExceeded,
-    })?;
-    // Input left once `filtered` is full is surplus; a stream cut off
-    // before its end leaves none.
-    let surplus = progress.consumed < stream.len();
-    if progress.produced == filtered.len() && (progress.done || surplus) {
-        Ok(())
-    } else {
+/// The image data, inflated as it is asked for.
+struct Stream<'a> {
+    inflate: Inflate,
+    /// The data left, by chunks, the first from `at` on.
+    chunks: &'a [&'a [u8]],
+    at: usize,
+}
+
+impl Stream<'_> {
+    /// Inflates the next bytes into all of `output`, charging `work` for the
+    /// Huffman-coded blocks begun, no more than it has left for. Data left
+    /// after the last bytes is surplus, as a crop that rewrites the header
+    /// alone leaves it, which libpng ignores too; a stream cut off before
+    /// its end leaves none. O(compressed bytes + output).
+    fn fill(&mut self, output: &mut [u8], work: &mut Work) -> Result<(), Error> {
+        let mut filled = 0;
+        while let Some((chunk, rest)) = self.chunks.split_first() {
+            let begun = self.inflate.blocks();
+            self.inflate.allow_blocks(work.left() / DEFLATE_BLOCK_WORK);
+            let (input, output) = (&chunk[self.at..], &mut output[filled..]);
+            let progress = self.inflate.decompress(input, output);
+            work.charge(DEFLATE_BLOCK_WORK * (self.inflate.blocks() - begun))?;
+            let progress = progress.map_err(|error| match error {
+                compress::Error::Corrupt(_) => Error::Corrupt("corrupt image data"),
+                compress::Error::LimitExceeded => Error::LimitExceeded,
+            })?;
+            let full = progress.produced == output.len();
+            if full && (progress.done || progress.consumed < input.len()) {
+                self.at += progress.consumed;
+                return Ok(());
+            }
+            if progress.done {
+                break;
+            }
+            filled += progress.produced;
+            (self.chunks, self.at) = (rest, 0);
+        }
         Err(Error::Corrupt("image data ends early"))
+    }
+}
+
+/// The rows of one pass. Each pass of an interlaced image reads the image
+/// data by itself, so that the image's rows come in order, each put together
+/// from the passes that hold a part of it.
+struct PassRows<'a> {
+    stream: Stream<'a>,
+    /// The bytes of a row, its filter type first, and those of the pass not
+    /// yet inflated.
+    row: usize,
+    left: usize,
+    /// The row before the next one, unfiltered, at `previous`, zeros above
+    /// the first, and after it the rows inflated.
+    buffer: Vec<u8>,
+    previous: usize,
+}
+
+impl<'a> PassRows<'a> {
+    /// The `height` rows of `row` bytes that `start` bytes of the data in
+    /// `chunks` come before, which it inflates to pass by them. O(as for
+    /// [`Stream::fill`]).
+    fn new(
+        chunks: &'a [&'a [u8]],
+        start: usize,
+        row: usize,
+        height: usize,
+        work: &mut Work,
+    ) -> Result<PassRows<'a>, Error> {
+        let limits = Limits {
+            // The header bounds it.
+            output: u64::MAX,
+            window: 32 << 10,
+            blocks: 0,
+        };
+        let mut stream = Stream {
+            inflate: Inflate::zlib(limits),
+            chunks,
+            at: 0,
+        };
+        let held = ((64 << 10) / row).clamp(1, height);
+        let mut buffer = vec![0; (1 + held) * row];
+        let mut before = start;
+        while before > 0 {
+            let bytes = before.min(buffer.len());
+            stream.fill(&mut buffer[..bytes], work)?;
+            before -= bytes;
+        }
+        buffer.fill(0);
+        Ok(PassRows {
+            stream,
+            row,
+            left: row * height,
+            buffer,
+            previous: held * row,
+        })
+    }
+
+    /// The pass's next row, unfiltered, without its filter type;
+    /// `distance` is [`Header::filter_distance`]. O(as for
+    /// [`Stream::fill`]).
+    fn next(&mut self, distance: usize, work: &mut Work) -> Result<&[u8], Error> {
+        if self.previous + self.row == self.buffer.len() {
+            self.buffer.copy_within(self.previous.., 0);
+            self.previous = 0;
+            self.buffer.truncate(self.row + self.left);
+            let rows = &mut self.buffer[self.row..];
+            self.left -= rows.len();
+            self.stream.fill(rows, work)?;
+        }
+        let (previous, rows) = self.buffer[self.previous..].split_at_mut(self.row);
+        let (filter, row) = rows[..self.row].split_first_mut().unwrap();
+        unfilter(*filter, row, &previous[1..], distance)?;
+        self.previous += self.row;
+        Ok(row)
     }
 }
 
@@ -543,15 +628,10 @@ fn expand(
     }
 }
 
-/// Undoes a row's filter in place, given the previous row of its pass and
-/// the byte distance to the previous pixel. O(row bytes).
-fn unfilter(
-    filter: u8,
-    row: &mut [u8],
-    previous: Option<&[u8]>,
-    distance: usize,
-) -> Result<(), Error> {
-    let up = |i: usize| previous.map_or(0, |previous| previous[i]);
+/// Undoes a row's filter in place, given the previous row of its pass, zeros
+/// before the first, and the byte distance to the previous pixel. O(row
+/// bytes).
+fn unfilter(filter: u8, row: &mut [u8], previous: &[u8], distance: usize) -> Result<(), Error> {
     match filter {
         0 => {}
         1 => {
@@ -560,26 +640,25 @@ fn unfilter(
             }
         }
         2 => {
-            if let Some(previous) = previous {
-                for (byte, &above) in row.iter_mut().zip(previous) {
-                    *byte = byte.wrapping_add(above);
-                }
+            for (byte, &above) in row.iter_mut().zip(previous) {
+                *byte = byte.wrapping_add(above);
             }
         }
         3 => {
             for i in 0..row.len() {
                 let left = if i >= distance { row[i - distance] } else { 0 };
-                row[i] = row[i].wrapping_add(((u16::from(left) + u16::from(up(i))) / 2) as u8);
+                row[i] =
+                    row[i].wrapping_add(((u16::from(left) + u16::from(previous[i])) / 2) as u8);
             }
         }
         4 => {
             for i in 0..row.len() {
                 let (left, upper_left) = if i >= distance {
-                    (row[i - distance], up(i - distance))
+                    (row[i - distance], previous[i - distance])
                 } else {
                     (0, 0)
                 };
-                row[i] = row[i].wrapping_add(paeth(left, up(i), upper_left));
+                row[i] = row[i].wrapping_add(paeth(left, previous[i], upper_left));
             }
         }
         _ => return Err(Error::Corrupt("invalid filter type")),

@@ -7,12 +7,12 @@ Fonts and SVG documents carry compressed data and bitmaps. `src/compress/` and
 within limits:
 
 - It writes into buffers that the caller provides, and never allocates output
-  on its own.
+  on its own. An image decoder holds a few rows beside that.
 - A `Limits` value caps a stream's total output, and the window memory kept
   between calls.
-- The image decoders cap dimensions, coefficient memory, and a JPEG's scans and
-  the blocks they code, and count their work against a limit for all the images
-  of one draw together ([Embedded images](design.md#embedded-images)).
+- The image decoders cap dimensions and a JPEG's scans and the blocks they code,
+  and count their work against a limit for all the images of one draw together
+  ([Embedded images](design.md#embedded-images)).
 
 So a decompression bomb, a small file that expands to an enormous size, stops
 with `LimitExceeded` instead of exhausting memory or time.
@@ -37,7 +37,7 @@ the stream is complete. It takes O(input + output).
 | Brotli window (`Limits::FONT`) | 16 MiB, RFC 7932's largest |
 | gzip output of an SVG-in-OpenType document (`Limits::SVG`) | 16 MiB, the [SVG](design.md#svg) input limit |
 | gzip blocks of Huffman codes of such a document | As many as what its face may still read allows, at 1 KiB each ([Colour glyphs](design.md#colour-glyphs)) |
-| PNG inflate output | Exactly the filtered rows that the `IHDR` header implies. Each row is one filter byte and ⌈width × bits per pixel ÷ 8⌉ bytes, summed over Adam7's seven passes when interlaced. Image data past them is not inflated |
+| PNG inflate output | Exactly the filtered rows that the `IHDR` header implies. Each row is one filter byte and ⌈width × bits per pixel ÷ 8⌉ bytes, summed over Adam7's seven passes when interlaced, each of which inflates those before it again. Image data past them is not inflated |
 | PNG deflate blocks of Huffman codes | As many as the work left to the image's draw allows, at 1.024 units each ([Embedded images](design.md#embedded-images)) |
 
 ## Images
@@ -50,10 +50,22 @@ The caller picks one of two forms:
 | Texture | Colour premultiplied, multiplied by its alpha, in linear light and then sRGB-encoded, `encode(decode(c) × a)`, with linear alpha | Sampling through an `_SRGB` format yields linear premultiplied colour, and filtering happens in linear light |
 | Straight | sRGB-encoded colour that is not premultiplied, with alpha | The [paint pipeline](design.md#paint-pipeline), which composites SVG pictures in premultiplied sRGB-encoded values. It premultiplies in its own space, so no conversion between the two forms loses precision at low alpha |
 
-An image has at most 4.096 × 4.096 pixels. The images of one draw share a limit
+An image has at most 65.535 pixels a side. The images of one draw share a limit
 of work, and the paint pipeline adds a memory cap per picture
 ([Embedded images](design.md#embedded-images)). A corrupt or oversized image
 fails its own decode only. Decoding takes O(compressed bytes + pixels).
+
+**Parts.** The caller picks what it gets of an image (`image::part::Part`): its
+own pixels, or the exact averages of blocks of them, a whole number of pixels
+along each axis; and all of those, or a rectangle of them. Averages are of
+premultiplied colour in sRGB-encoded values. The decoders produce the image's
+rows from the top down and keep none, so the memory of an image is that of the
+part, whatever the image's own size:
+
+| Decoder | Holds beside the part |
+|---|---|
+| PNG | 64 KiB of filtered rows, or two rows where those take more, and as much for each pass of an interlaced image, with a 32 KiB window each |
+| JPEG | The coefficients of one row of MCUs, and the samples of two. An image 8.160 pixels wide of three components takes 0,8 MB, sampled 4:4:4 or 4:2:0. The most, of 65.535 pixels across in four components sampled 4 × 4, is 35 MB |
 
 ### PNG
 
@@ -61,6 +73,9 @@ PNG serves the CBDT/CBLC and sbix glyph strikes and SVG `data:image/png` images.
 
 - All colour types and bit depths, Adam7 interlacing, and `tRNS` transparency
   decode. An animated PNG gives its static `IDAT` image.
+- Interlaced images decode their passes side by side, so that rows come in
+  order: each pass reads the image data by itself, past the passes before it.
+  They inflate about twice what others do.
 - The colour space comes from the first of these chunks that the image has, as
   PNG's third edition ranks them:
   1. `cICP`, when it names sRGB exactly: BT.709 primaries, the sRGB transfer,
@@ -75,7 +90,8 @@ PNG serves the CBDT/CBLC and sbix glyph strikes and SVG `data:image/png` images.
 JPEG serves sbix `jpg ` strikes and SVG `data:image/jpeg` images. It codes an
 image as blocks of 8 × 8 samples per component (such as Y, Cb, and Cr), grouped
 into MCUs (minimum coded units). Each pass over them is a scan. A progressive
-image refines its blocks over several scans.
+image refines its blocks over several scans. The decoder first finds where every
+scan starts, and then reads all of them side by side, a row of MCUs at a time.
 
 | Feature | Decoded |
 |---|---|
@@ -105,20 +121,13 @@ What the components mean:
 |---|---|
 | Scans | One for a sequential image whose first scan names every component, else 500 |
 | Blocks that the scans code | 48 for every 64 of the frame's pixels, padded to whole MCUs |
-| Coefficients of a progressive image | 64 MiB, at two bytes per sample of every component, so 2²⁵ samples in all. A mask of each block's non-zero coefficients adds a 16th |
-
-At 4.096 × 4.096 a progressive image with 4:2:0 colour (48 MiB) decodes, and one
-with 4:4:4 colour (96 MiB) or four components (128 MiB) fails. With 4:4:4 colour
-it may have up to 11,2 million pixels, and with four components up to 8,4
-million. A sequential image of any allowed size decodes.
 
 **Why some images have one scan.** Where the first scan of a sequential image
 names every component, it holds the whole image, and `djpeg` too expects the
 image to end after it. An image whose first scan names fewer codes the others in
 further scans, and a progressive one may always go on.
 
-**Why the blocks are limited.** Each scan passes over the blocks it codes, and
-for a sequential image the decoder transforms every block of each scan. So the
+**Why the blocks are limited.** Each scan passes over the blocks it codes. So the
 limit keeps an image's work within a few times its pixels. 48 codes each block
 of four full-resolution components 12 times, twice the 6 of `cjpeg -progressive`
 for four components, the most of any encoder measured. 184 JPEGs were measured:
@@ -135,8 +144,9 @@ GraphicsMagick, and libvips encode progressively:
 it decodes, charges the image's work for them (`image::Work`), and refuses an
 image past a limit there. A 1.704 × 1.704 sequential image of 4 components,
 whose first scan codes one of them and whose others then code every block 12
-times, takes 1.155 instructions a pixel, against 6 to 226 for the test data's
-baseline images of 32 × 32 pixels and more.
+times, takes 337 instructions a pixel with one coefficient beside the mean of
+each block and 3.582 with all 63, against 32 to 266 for the test data's baseline
+images of 64 × 64 pixels and more.
 
 ## Tests
 

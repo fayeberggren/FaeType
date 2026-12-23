@@ -178,6 +178,12 @@ impl Inflate {
         self.blocks
     }
 
+    /// Allows `blocks` Huffman-coded blocks past those begun, for a caller
+    /// whose limit several streams share. O(1).
+    pub fn allow_blocks(&mut self, blocks: u64) {
+        self.limits.blocks = self.blocks + blocks;
+    }
+
     /// Counts one more Huffman-coded block, unless it passes the limit.
     /// O(1).
     fn count_block(&mut self) -> Result<(), Error> {

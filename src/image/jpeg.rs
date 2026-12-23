@@ -12,14 +12,18 @@
 //! otherwise, where djpeg inverts every CMYK image. A progressive image
 //! whose scans leave coefficients unrefined decodes without the smoothing
 //! across blocks djpeg then applies. Arithmetic coding, lossless and
-//! hierarchical processes, and 12-bit precision are unsupported. A
-//! progressive image's coefficients may take at most 64 MiB, and an image
-//! at most 500 scans, coding at most 48 blocks in all for each 64 of its
-//! pixels padded to whole MCUs; an image past either fails before it
+//! hierarchical processes, and 12-bit precision are unsupported. An image
+//! may have at most 500 scans, coding at most 48 blocks in all for each 64
+//! of its pixels padded to whole MCUs; an image past either fails before it
 //! decodes, as does a sequential one with a scan after a first that names
 //! every component. A segment's entropy-coded data that ends before its
 //! last block fails the image, as do a missing restart marker and a file
 //! cut off before its end-of-image marker.
+//!
+//! An image decodes a row of MCUs at a time, from the top down, each of its
+//! scans read as far as that row by a reader of its own. So it holds the
+//! coefficients of one row of MCUs and the samples of two, however many
+//! rows and scans it has.
 
 mod entropy;
 mod idct;
@@ -28,14 +32,13 @@ mod upsample;
 #[cfg(test)]
 mod tests;
 
+use std::rc::Rc;
+
 use entropy::{Band, BitReader, Block, DEFAULT_AC, DEFAULT_DC, Table, ZIGZAG};
 use upsample::{Plane, upsample_row};
 
+use super::part::{Part, Rows};
 use super::{Error, Form, Size, Work, check_size};
-
-/// The most progressive coefficient memory, at two bytes per sample. Each
-/// block's mask adds a 16th.
-const MAX_COEFFICIENT_BYTES: usize = 64 << 20;
 
 /// The most scans an image may have.
 const MAX_SCANS: usize = 500;
@@ -65,19 +68,19 @@ struct Component {
     horizontal: usize,
     vertical: usize,
     quant: usize,
-    /// Blocks across and down, padded to whole MCUs.
+    /// Blocks across, padded to whole MCUs.
     blocks_wide: usize,
-    blocks_high: usize,
     /// Blocks a non-interleaved scan covers.
     coded_wide: usize,
     coded_high: usize,
     /// Real samples across and down.
     width: usize,
     height: usize,
-    /// Decoded samples, `8 × blocks_wide` per row.
-    samples: Vec<u8>,
-    /// A progressive image's blocks.
+    /// The blocks of the row of MCUs that decodes, `blocks_wide` per row.
     blocks: Vec<Block>,
+    /// The samples of two rows of MCUs, that one and the one above it, the
+    /// even one first, `8 × blocks_wide` per row.
+    samples: Vec<u8>,
     /// The quantization table, in rows, as it was at the component's first
     /// scan.
     quant_table: Option<[u16; 64]>,
@@ -145,99 +148,6 @@ pub fn size(data: &[u8]) -> Result<Size, Error> {
     }
 }
 
-/// What decoding `data` fills and passes over, counted from its markers
-/// without decoding it, in the first frame header that parses, 0 and 0
-/// when none does: its pixels padded to whole MCUs, which every
-/// component's blocks cover; and the blocks its scans code, each scan's as
-/// [`decode`] walks them, a superset of those it accepts. Fails when
-/// [`Scans::add`] refuses a scan. O(bytes).
-fn extent(data: &[u8]) -> Result<(u64, u64), Error> {
-    let mut reader = BitReader::new(data, 2);
-    let mut frame: Option<Frame> = None;
-    let mut scans = Scans::default();
-    while let Some(marker) = reader.next_marker() {
-        let at = reader.position();
-        match marker {
-            0xd9 => break,
-            0xd8 | 0x01 | 0xd0..=0xd7 => continue,
-            _ => {}
-        }
-        let Ok(body) = segment(data, at) else {
-            break;
-        };
-        if marker == 0xda {
-            if let Some(frame) = &frame {
-                scans.add(frame, body)?;
-            }
-        } else if frame.is_none() && starts_frame(marker) {
-            frame = parse_frame(marker, body).ok();
-        }
-        reader = BitReader::new(data, at + 2 + body.len());
-    }
-    Ok((frame.map_or(0, |frame| frame.padded()), scans.blocks))
-}
-
-/// The scans of a frame passed so far.
-#[derive(Default)]
-struct Scans {
-    count: usize,
-    /// The blocks they code.
-    blocks: u64,
-    /// Whether the frame is sequential and its first scan names as many
-    /// components as it has, which ends the image.
-    complete: bool,
-}
-
-impl Scans {
-    /// Counts the next scan of `frame`, whose header is `body`. Fails when
-    /// the scans before it complete the image, as djpeg does: a sequential
-    /// image has further scans only after a first that names fewer
-    /// components than the frame, while a progressive one always may. Fails
-    /// too when it passes [`MAX_SCANS`], or codes blocks past
-    /// [`MAX_BLOCKS_PER_64_PIXELS`]. O(c × d) for the c components the scan
-    /// names and d of the frame's.
-    fn add(&mut self, frame: &Frame, body: &[u8]) -> Result<(), Error> {
-        if self.complete {
-            return Err(Error::Corrupt("scan after a complete sequential image"));
-        }
-        self.count += 1;
-        self.blocks = self.blocks.saturating_add(scan_blocks(frame, body));
-        let most = frame.padded().saturating_mul(MAX_BLOCKS_PER_64_PIXELS);
-        if self.count > MAX_SCANS || self.blocks.saturating_mul(64) > most {
-            return Err(Error::LimitExceeded);
-        }
-        let named = usize::from(body.first().copied().unwrap_or(0));
-        self.complete = self.count == 1 && !frame.progressive && named >= frame.components.len();
-        Ok(())
-    }
-}
-
-/// The blocks a scan whose header is `body` codes in `frame`, as
-/// [`decode_scan`] walks them, at least as many as it decodes: those of
-/// every whole MCU of an interleaved scan, else those of its component's
-/// own extent. A header with an invalid component count or length, or
-/// naming no component of the frame, counts 0; one that `decode_scan`
-/// refuses for another reason (a duplicate or unknown component beside
-/// known ones, more than 10 blocks an MCU, an invalid progression or table
-/// slot) still counts the blocks of each known component it names.
-/// O(c × d) for the c components the scan names and d of the frame's.
-fn scan_blocks(frame: &Frame, body: &[u8]) -> u64 {
-    let count = usize::from(body.first().copied().unwrap_or(0));
-    if !(1..=4).contains(&count) || body.len() != 4 + 2 * count {
-        return 0;
-    }
-    let members = body[1..1 + 2 * count]
-        .chunks_exact(2)
-        .filter_map(|fields| frame.components.iter().find(|c| c.id == fields[0]));
-    let blocks: usize = if count > 1 {
-        let per_mcu: usize = members.map(|c| c.horizontal * c.vertical).sum();
-        per_mcu * frame.mcus_wide * frame.mcus_high
-    } else {
-        members.map(|c| c.coded_wide * c.coded_high).sum()
-    };
-    blocks as u64
-}
-
 /// Whether `marker` starts a frame: SOF0 to SOF15, which leave out DHT,
 /// JPG, and DAC. O(1).
 fn starts_frame(marker: u8) -> bool {
@@ -300,13 +210,12 @@ fn parse_frame(marker: u8, body: &[u8]) -> Result<Frame, Error> {
             vertical,
             quant: usize::from(fields[2]),
             blocks_wide: 0,
-            blocks_high: 0,
             coded_wide: 0,
             coded_high: 0,
             width: 0,
             height: 0,
-            samples: Vec::new(),
             blocks: Vec::new(),
+            samples: Vec::new(),
             quant_table: None,
         });
     }
@@ -322,7 +231,6 @@ fn parse_frame(marker: u8, body: &[u8]) -> Result<Frame, Error> {
     let mcus_high = height.div_ceil(8 * max_vertical);
     for component in &mut components {
         component.blocks_wide = mcus_wide * component.horizontal;
-        component.blocks_high = mcus_high * component.vertical;
         component.width = (width * component.horizontal).div_ceil(max_horizontal);
         component.height = (height * component.vertical).div_ceil(max_vertical);
         component.coded_wide = component.width.div_ceil(8);
@@ -343,29 +251,71 @@ fn parse_frame(marker: u8, body: &[u8]) -> Result<Frame, Error> {
 /// What the markers before and between scans define.
 struct Tables {
     quant: [Option<[u16; 64]>; 4],
-    dc: [Option<Table>; 4],
-    ac: [Option<Table>; 4],
+    dc: [Option<Rc<Table>>; 4],
+    ac: [Option<Rc<Table>>; 4],
     restart_interval: usize,
     jfif: bool,
     adobe_transform: Option<u8>,
 }
 
-/// Decodes the image into `output`, at least [`Size::bytes`] long, and
-/// returns its size. JPEG has no alpha, so both forms are the same. An
-/// image whose scans number over 500 or code over 48 blocks for every 64
-/// padded pixels fails with [`Error::LimitExceeded`] before it decodes, and
-/// a sequential one with a scan after a first that names every component
-/// with [`Error::Corrupt`], as `extent` finds, and each scan is checked
-/// again before it decodes. So does one fail whose padded pixels and coded
+/// Decodes `part` of the image into `output`, at least its [`Size::bytes`]
+/// long, and returns the image's size. JPEG has no alpha, so both forms are
+/// the same. Fails before it decodes when the file is not whole or its scans
+/// pass a limit of the module, or when the image's padded pixels and coded
 /// blocks take more than `work` has left, which it charges for them, beyond
-/// [`read_work`](super::read_work). O(compressed bytes + padded pixels),
-/// its scans coding at most 3 blocks for every 4 padded pixels.
-pub fn decode(data: &[u8], _form: Form, work: &mut Work, output: &mut [u8]) -> Result<Size, Error> {
+/// [`read_work`](super::read_work). O(compressed bytes + padded pixels), its
+/// scans coding at most 3 blocks for every 4 padded pixels.
+pub fn decode(
+    data: &[u8],
+    part: &Part,
+    _form: Form,
+    work: &mut Work,
+    output: &mut [u8],
+) -> Result<Size, Error> {
+    let (mut frame, color, mut scans) = read(data)?;
+    let coded: u64 = scans.iter().map(|scan| scan.blocks(&frame)).sum();
+    work.charge(PIXEL_WORK * frame.padded() + BLOCK_WORK * coded)?;
+    for component in &mut frame.components {
+        let blocks = component.blocks_wide * component.vertical;
+        component.blocks = vec![Block::default(); blocks];
+        component.samples = vec![0; 2 * 64 * blocks];
+    }
+    let mut rows = Rows::new(*part, frame.height, output);
+    let mut converter = Converter::new(&frame, color);
+    let mut y = 0;
+    for row in 0..frame.mcus_high {
+        for component in &mut frame.components {
+            component.blocks.fill(Block::default());
+        }
+        for scan in &mut scans {
+            scan.decode_row(&mut frame, row)?;
+        }
+        for component in &mut frame.components {
+            component.transform(row);
+        }
+        // The last row of pixels may take samples from the next MCUs.
+        let end = if row + 1 == frame.mcus_high {
+            frame.height
+        } else {
+            (row + 1) * 8 * frame.max_vertical - 1
+        };
+        for y in y..end {
+            rows.push(converter.row(&frame, y));
+        }
+        y = end;
+    }
+    Ok(frame.size())
+}
+
+/// Reads all the markers of an image: its frame, the color it holds, and its
+/// scans, none of them decoded yet. Fails when the image is not whole, its
+/// scans number over 500 or code over 48 blocks for every 64 padded pixels,
+/// or a sequential one has a scan after a first that names every component,
+/// as djpeg does. O(bytes).
+fn read(data: &[u8]) -> Result<(Frame, ColorSpace, Vec<Scan<'_>>), Error> {
     if !data.starts_with(&[0xff, 0xd8]) {
         return Err(Error::Corrupt("not a JPEG file"));
     }
-    let (padded, coded) = extent(data)?;
-    work.charge(PIXEL_WORK * padded + BLOCK_WORK * coded)?;
     let mut tables = Tables {
         quant: [None; 4],
         dc: [None, None, None, None],
@@ -375,16 +325,16 @@ pub fn decode(data: &[u8], _form: Form, work: &mut Work, output: &mut [u8]) -> R
         adobe_transform: None,
     };
     let mut frame: Option<Frame> = None;
-    let mut scans = Scans::default();
+    let mut scans: Vec<Scan> = Vec::new();
+    let mut coded = 0;
     let mut reader = BitReader::new(data, 2);
-    let mut ended = false;
-    while let Some(marker) = reader.next_marker() {
+    loop {
+        let Some(marker) = reader.next_marker() else {
+            return Err(Error::Corrupt("no end-of-image marker"));
+        };
         let at = reader.position();
         match marker {
-            0xd9 => {
-                ended = true;
-                break;
-            }
+            0xd9 => break,
             0xd8 | 0x01 | 0xd0..=0xd7 => continue,
             _ => {}
         }
@@ -404,74 +354,47 @@ pub fn decode(data: &[u8], _form: Form, work: &mut Work, output: &mut [u8]) -> R
             0xee if body.len() >= 12 && body.starts_with(b"Adobe") => {
                 tables.adobe_transform = Some(body[11])
             }
-            0xc0..=0xcf if marker != 0xc8 && marker != 0xcc => {
+            0xcc => return Err(Error::Unsupported("arithmetic coding")),
+            _ if starts_frame(marker) => {
                 if frame.is_some() {
                     return Err(Error::Corrupt("second frame header"));
                 }
-                let mut parsed = parse_frame(marker, body)?;
-                allocate(&mut parsed)?;
-                frame = Some(parsed);
+                frame = Some(parse_frame(marker, body)?);
             }
-            0xcc => return Err(Error::Unsupported("arithmetic coding")),
             0xda => {
                 let Some(frame) = frame.as_mut() else {
                     return Err(Error::Corrupt("scan before the frame"));
                 };
-                scans.add(frame, body)?;
-                reader = BitReader::new(data, next);
-                decode_scan(frame, &mut tables, body, &mut reader)?;
-                continue;
+                if let ([only], false) = (&scans[..], frame.progressive) {
+                    if only.members.len() == frame.components.len() {
+                        return Err(Error::Corrupt("scan after a complete sequential image"));
+                    }
+                }
+                let coded_data = BitReader::new(data, next);
+                let scan = parse_scan(frame, &mut tables, body, coded_data)?;
+                coded += scan.blocks(frame);
+                scans.push(scan);
+                let most = frame.padded() * MAX_BLOCKS_PER_64_PIXELS;
+                if scans.len() > MAX_SCANS || coded * 64 > most {
+                    return Err(Error::LimitExceeded);
+                }
             }
             // A DNL marker after a frame with a height is skipped, as
             // djpeg skips it.
             0xdc | 0xe0..=0xef | 0xfe => {}
             _ => return Err(Error::Corrupt("unknown marker")),
         }
+        // A scan's entropy-coded data holds no markers but restarts.
         reader = BitReader::new(data, next);
     }
-    let Some(mut frame) = frame else {
+    let Some(frame) = frame else {
         return Err(Error::Corrupt("no frame header"));
     };
-    if scans.count == 0 {
+    if scans.is_empty() {
         return Err(Error::Corrupt("no scan"));
     }
-    if !ended {
-        return Err(Error::Corrupt("no end-of-image marker"));
-    }
-    let size = frame.size();
-    assert!(output.len() >= size.bytes(), "the output holds the image");
-    if frame.progressive {
-        for component in &mut frame.components {
-            transform_blocks(component);
-        }
-    }
     let color = color_space(&frame, &tables);
-    write_pixels(&frame, color, &mut output[..size.bytes()]);
-    Ok(size)
-}
-
-/// Allocates each component's samples, at 128, the value of an all-zero
-/// block, and a progressive image's coefficients, within their limit.
-/// O(samples).
-fn allocate(frame: &mut Frame) -> Result<(), Error> {
-    if frame.progressive {
-        let coefficients: usize = frame
-            .components
-            .iter()
-            .map(|c| 64 * c.blocks_wide * c.blocks_high)
-            .sum();
-        if 2 * coefficients > MAX_COEFFICIENT_BYTES {
-            return Err(Error::LimitExceeded);
-        }
-    }
-    for component in &mut frame.components {
-        component.samples = vec![128; 64 * component.blocks_wide * component.blocks_high];
-        if frame.progressive {
-            component.blocks =
-                vec![Block::default(); component.blocks_wide * component.blocks_high];
-        }
-    }
-    Ok(())
+    Ok((frame, color, scans))
 }
 
 /// Reads a DHT segment's tables. O(segment).
@@ -491,9 +414,9 @@ fn define_huffman_tables(tables: &mut Tables, mut body: &[u8]) -> Result<(), Err
             .ok_or(Error::Corrupt("truncated DHT"))?;
         let table = Table::new(&counts, symbols, class == 0)?;
         if class == 0 {
-            tables.dc[slot] = Some(table);
+            tables.dc[slot] = Some(Rc::new(table));
         } else {
-            tables.ac[slot] = Some(table);
+            tables.ac[slot] = Some(Rc::new(table));
         }
         body = &body[17 + total..];
     }
@@ -523,21 +446,36 @@ fn define_quantization_tables(tables: &mut Tables, mut body: &[u8]) -> Result<()
     Ok(())
 }
 
-/// A scan's component, by index into the frame, and its table slots.
-struct ScanComponent {
-    index: usize,
-    dc: usize,
-    ac: usize,
+/// A scan, decoded as far as its reader stands.
+struct Scan<'a> {
+    members: Vec<Member>,
+    band: Band,
+    restart_interval: usize,
+    reader: BitReader<'a>,
+    /// The MCUs decoded.
+    mcus: usize,
+    /// The blocks left of a run that codes nothing for its band.
+    end_run: u32,
+    next_restart: u8,
 }
 
-/// Reads a scan header and decodes its entropy-coded data, leaving the
-/// reader past it. O(segment + blocks in the scan × band).
-fn decode_scan(
+/// A scan's component, by index into the frame, with the tables that the
+/// scan's coding needs.
+struct Member {
+    index: usize,
+    dc: Option<Rc<Table>>,
+    ac: Option<Rc<Table>>,
+    prediction: i32,
+}
+
+/// Reads the header of a scan, whose entropy-coded data `reader` reads.
+/// O(segment).
+fn parse_scan<'a>(
     frame: &mut Frame,
     tables: &mut Tables,
     body: &[u8],
-    reader: &mut BitReader,
-) -> Result<(), Error> {
+    reader: BitReader<'a>,
+) -> Result<Scan<'a>, Error> {
     let count = usize::from(
         *body
             .first()
@@ -546,21 +484,21 @@ fn decode_scan(
     if !(1..=4).contains(&count) || body.len() != 4 + 2 * count {
         return Err(Error::Corrupt("invalid scan header"));
     }
-    let mut members: Vec<ScanComponent> = Vec::with_capacity(count);
+    let mut named: Vec<(usize, usize, usize)> = Vec::with_capacity(count);
     for fields in body[1..1 + 2 * count].chunks_exact(2) {
         let index = frame
             .components
             .iter()
             .position(|component| component.id == fields[0])
             .ok_or(Error::Corrupt("scan names no frame component"))?;
-        if members.iter().any(|member| member.index == index) {
+        if named.iter().any(|named| named.0 == index) {
             return Err(Error::Corrupt("scan names a component twice"));
         }
         let (dc, ac) = (usize::from(fields[1] >> 4), usize::from(fields[1] & 15));
         if dc > 3 || ac > 3 {
             return Err(Error::Corrupt("invalid scan header"));
         }
-        members.push(ScanComponent { index, dc, ac });
+        named.push((index, dc, ac));
     }
     let parameters = &body[1 + 2 * count..];
     let band = Band {
@@ -583,15 +521,11 @@ fn decode_scan(
             return Err(Error::Corrupt("invalid progression"));
         }
     }
-    let interleaved = count > 1;
-    if interleaved {
-        let blocks: usize = members
-            .iter()
-            .map(|m| frame.components[m.index].horizontal * frame.components[m.index].vertical)
-            .sum();
-        if blocks > MAX_MCU_BLOCKS {
-            return Err(Error::Corrupt("too many blocks in an MCU"));
-        }
+    let blocks = |&(index, ..): &(usize, usize, usize)| {
+        frame.components[index].horizontal * frame.components[index].vertical
+    };
+    if count > 1 && named.iter().map(blocks).sum::<usize>() > MAX_MCU_BLOCKS {
+        return Err(Error::Corrupt("too many blocks in an MCU"));
     }
     if sequential {
         // Slots 0 and 1 left empty hold T.81's tables, which Motion JPEG
@@ -599,118 +533,135 @@ fn decode_scan(
         for slot in 0..2 {
             if tables.dc[slot].is_none() {
                 let (counts, symbols) = DEFAULT_DC[slot];
-                tables.dc[slot] = Some(Table::new(&counts, symbols, true)?);
+                tables.dc[slot] = Some(Rc::new(Table::new(&counts, symbols, true)?));
             }
             if tables.ac[slot].is_none() {
                 let (counts, symbols) = DEFAULT_AC[slot];
-                tables.ac[slot] = Some(Table::new(&counts, symbols, false)?);
+                tables.ac[slot] = Some(Rc::new(Table::new(&counts, symbols, false)?));
             }
         }
     }
-    let missing = Error::Corrupt("missing Huffman table");
     let needs_dc = sequential || (band.start == 0 && band.high == 0);
     let needs_ac = sequential || band.start > 0;
-    let mut codes = Vec::with_capacity(count);
-    for member in &members {
-        let dc = if needs_dc {
-            Some(tables.dc[member.dc].as_ref().ok_or(missing)?)
-        } else {
-            None
+    let mut members = Vec::with_capacity(count);
+    for (index, dc, ac) in named {
+        let table = |needed: bool, slot: &Option<Rc<Table>>| match slot {
+            _ if !needed => Ok(None),
+            Some(table) => Ok(Some(Rc::clone(table))),
+            None => Err(Error::Corrupt("missing Huffman table")),
         };
-        let ac = if needs_ac {
-            Some(tables.ac[member.ac].as_ref().ok_or(missing)?)
-        } else {
-            None
-        };
+        members.push(Member {
+            index,
+            dc: table(needs_dc, &tables.dc[dc])?,
+            ac: table(needs_ac, &tables.ac[ac])?,
+            prediction: 0,
+        });
         // A component keeps the quantization table of its first scan.
-        let component = &mut frame.components[member.index];
+        let component = &mut frame.components[index];
         if component.quant_table.is_none() {
             component.quant_table = Some(
                 tables.quant[component.quant]
                     .ok_or(Error::Corrupt("missing quantization table"))?,
             );
         }
-        codes.push((dc, ac));
+    }
+    Ok(Scan {
+        members,
+        band,
+        restart_interval: tables.restart_interval,
+        reader,
+        mcus: 0,
+        end_run: 0,
+        next_restart: 0,
+    })
+}
+
+impl Scan<'_> {
+    /// The blocks it codes: those of every whole MCU when it interleaves
+    /// components, else those of its component's own extent. O(components).
+    fn blocks(&self, frame: &Frame) -> u64 {
+        let component = |member: &Member| &frame.components[member.index];
+        let blocks = if let [only] = &self.members[..] {
+            component(only).coded_wide * component(only).coded_high
+        } else {
+            let members = self.members.iter().map(component);
+            let per_mcu: usize = members.map(|c| c.horizontal * c.vertical).sum();
+            per_mcu * frame.mcus_wide * frame.mcus_high
+        };
+        blocks as u64
     }
 
-    let (mcus_wide, mcus_high) = if interleaved {
-        (frame.mcus_wide, frame.mcus_high)
-    } else {
-        let component = &frame.components[members[0].index];
-        (component.coded_wide, component.coded_high)
-    };
-    let mut predictions = [0i32; 4];
-    let mut end_run = 0;
-    let mut next_restart = 0;
-    for mcu in 0..mcus_wide * mcus_high {
-        if tables.restart_interval > 0 && mcu > 0 && mcu % tables.restart_interval == 0 {
-            if reader.next_marker() != Some(0xd0 + next_restart) {
-                return Err(Error::Corrupt("missing restart marker"));
+    /// Decodes what it codes of the frame's row `row` of MCUs into the
+    /// components' blocks, having decoded the rows above. O(blocks × band).
+    fn decode_row(&mut self, frame: &mut Frame, row: usize) -> Result<(), Error> {
+        // An MCU of a component alone is one block.
+        let alone = self.members.len() == 1;
+        let (wide, high) = if alone {
+            let component = &frame.components[self.members[0].index];
+            let left = component.coded_high - row * component.vertical;
+            (component.coded_wide, component.vertical.min(left))
+        } else {
+            (frame.mcus_wide, 1)
+        };
+        let reader = &mut self.reader;
+        for (mcu_y, mcu_x) in (0..high).flat_map(|y| (0..wide).map(move |x| (y, x))) {
+            let interval = self.restart_interval;
+            if interval > 0 && self.mcus > 0 && self.mcus.is_multiple_of(interval) {
+                if reader.next_marker() != Some(0xd0 + self.next_restart) {
+                    return Err(Error::Corrupt("missing restart marker"));
+                }
+                self.next_restart = (self.next_restart + 1) % 8;
+                self.end_run = 0;
+                for member in &mut self.members {
+                    member.prediction = 0;
+                }
             }
-            next_restart = (next_restart + 1) % 8;
-            predictions = [0; 4];
-            end_run = 0;
-        }
-        let (mcu_x, mcu_y) = (mcu % mcus_wide, mcu / mcus_wide);
-        for (i, member) in members.iter().enumerate() {
-            let component = &mut frame.components[member.index];
-            let (wide, high) = if interleaved {
-                (component.horizontal, component.vertical)
-            } else {
-                (1, 1)
-            };
-            for v in 0..high {
-                for h in 0..wide {
-                    let (x, y) = (mcu_x * wide + h, mcu_y * high + v);
-                    let (dc, ac) = codes[i];
-                    if sequential {
-                        let mut block = Block::default();
-                        entropy::decode_block(
-                            reader,
-                            dc.unwrap(),
-                            ac.unwrap(),
-                            &mut predictions[i],
-                            &mut block,
-                        )?;
-                        let stride = 8 * component.blocks_wide;
-                        let quant = component.quant_table.as_ref().unwrap();
-                        idct::idct(
-                            &block,
-                            quant,
-                            &mut component.samples[8 * (y * stride + x)..],
-                            stride,
-                        );
-                        continue;
-                    }
+            self.mcus += 1;
+            for member in &mut self.members {
+                let component = &mut frame.components[member.index];
+                let (dc, ac) = (member.dc.as_deref(), member.ac.as_deref());
+                let (across, down) = if alone {
+                    (1, 1)
+                } else {
+                    (component.horizontal, component.vertical)
+                };
+                for (v, h) in (0..down).flat_map(|v| (0..across).map(move |h| (v, h))) {
+                    let (x, y) = (mcu_x * across + h, mcu_y * down + v);
                     let block = &mut component.blocks[y * component.blocks_wide + x];
-                    if band.start == 0 {
-                        entropy::decode_dc(reader, dc, band, &mut predictions[i], block)?;
+                    let (band, prediction) = (self.band, &mut member.prediction);
+                    if !frame.progressive {
+                        // A further scan of the component replaces it.
+                        *block = Block::default();
+                        entropy::decode_block(reader, dc.unwrap(), ac.unwrap(), prediction, block)?;
+                    } else if band.start == 0 {
+                        entropy::decode_dc(reader, dc, band, prediction, block)?;
                     } else if band.high == 0 {
-                        entropy::decode_ac_first(reader, ac.unwrap(), band, &mut end_run, block)?;
+                        let end_run = &mut self.end_run;
+                        entropy::decode_ac_first(reader, ac.unwrap(), band, end_run, block)?;
                     } else {
-                        entropy::decode_ac_refine(reader, ac.unwrap(), band, &mut end_run, block)?;
+                        let end_run = &mut self.end_run;
+                        entropy::decode_ac_refine(reader, ac.unwrap(), band, end_run, block)?;
                     }
                 }
             }
+            reader.check()?;
         }
-        reader.check()?;
+        Ok(())
     }
-    Ok(())
 }
 
-/// Transforms a progressive component's coefficients into samples.
-/// O(blocks).
-fn transform_blocks(component: &mut Component) {
-    let quant = component.quant_table.unwrap_or([0; 64]);
-    let stride = 8 * component.blocks_wide;
-    for y in 0..component.blocks_high {
-        for x in 0..component.blocks_wide {
-            idct::idct(
-                &component.blocks[y * component.blocks_wide + x],
-                &quant,
-                &mut component.samples[8 * (y * stride + x)..],
-                stride,
-            );
+impl Component {
+    /// Transforms the blocks of the row `row` of MCUs into samples, those of
+    /// a component no scan names into 128. O(blocks).
+    fn transform(&mut self, row: usize) {
+        let quant = self.quant_table.unwrap_or([0; 64]);
+        let stride = 8 * self.blocks_wide;
+        let first = row % 2 * self.vertical;
+        for (y, blocks) in self.blocks.chunks_exact(self.blocks_wide).enumerate() {
+            for (x, block) in blocks.iter().enumerate() {
+                let samples = &mut self.samples[8 * ((first + y) * stride + x)..];
+                idct::idct(block, &quant, samples, stride);
+            }
         }
     }
 }
@@ -760,58 +711,66 @@ fn write_row<const N: usize>(
     }
 }
 
-/// Upsamples the components and converts their color into RGBA8 rows.
-/// O(pixels × components).
-fn write_pixels(frame: &Frame, color: ColorSpace, output: &mut [u8]) {
-    let width = frame.width;
-    let ratio = |component: &Component| {
-        (
-            frame.max_horizontal / component.horizontal,
-            frame.max_vertical / component.vertical,
-        )
-    };
-    // Each component's row, as wide as its samples make it.
-    let mut rows: Vec<Vec<u8>> = frame
-        .components
-        .iter()
-        .map(|component| vec![0; component.width * ratio(component).0])
-        .collect();
-    let planes: Vec<Plane> = frame
-        .components
-        .iter()
-        .map(|component| Plane {
-            samples: &component.samples,
-            stride: 8 * component.blocks_wide,
-            width: component.width,
-            height: component.height,
-        })
-        .collect();
-    let mut sums = Vec::new();
-    for (y, pixels) in output.chunks_exact_mut(4 * width).enumerate() {
-        for ((row, plane), component) in rows.iter_mut().zip(&planes).zip(&frame.components) {
-            let (horizontal, vertical) = ratio(component);
-            upsample_row(plane, horizontal, vertical, y, &mut sums, row);
+/// Makes rows of pixels from the components' samples.
+struct Converter {
+    color: ColorSpace,
+    /// Each component's row at the image's resolution, as wide as its
+    /// samples make it.
+    upsampled: Vec<Vec<u8>>,
+    sums: Vec<u16>,
+    pixels: Vec<u8>,
+}
+
+impl Converter {
+    fn new(frame: &Frame, color: ColorSpace) -> Converter {
+        let upsampled = |component: &Component| {
+            let ratio = frame.max_horizontal / component.horizontal;
+            vec![0; component.width * ratio]
+        };
+        Converter {
+            color,
+            upsampled: frame.components.iter().map(upsampled).collect(),
+            sums: Vec::new(),
+            pixels: vec![0; 4 * frame.width],
         }
-        match color {
-            ColorSpace::Gray => write_row(&rows, pixels, |[y]| [y; 3]),
-            ColorSpace::Rgb => write_row(&rows, pixels, |rgb| rgb),
+    }
+
+    /// Row `y` of the image, RGBA8: its components upsampled and their
+    /// color converted. O(pixels × components).
+    fn row(&mut self, frame: &Frame, y: usize) -> &[u8] {
+        for (out, component) in self.upsampled.iter_mut().zip(&frame.components) {
+            let plane = Plane {
+                samples: &component.samples,
+                stride: 8 * component.blocks_wide,
+                width: component.width,
+                height: component.height,
+            };
+            let horizontal = frame.max_horizontal / component.horizontal;
+            let vertical = frame.max_vertical / component.vertical;
+            upsample_row(&plane, horizontal, vertical, y, &mut self.sums, out);
+        }
+        let (rows, pixels) = (&self.upsampled, &mut self.pixels);
+        match self.color {
+            ColorSpace::Gray => write_row(rows, pixels, |[y]| [y; 3]),
+            ColorSpace::Rgb => write_row(rows, pixels, |rgb| rgb),
             ColorSpace::YCbCr => {
-                write_row(&rows, pixels, |[y, cb, cr]| ycc_to_rgb(y, cb, cr));
+                write_row(rows, pixels, |[y, cb, cr]| ycc_to_rgb(y, cb, cr));
             }
             ColorSpace::Cmyk { inverted: true } => {
-                write_row(&rows, pixels, |[c, m, y, k]| {
+                write_row(rows, pixels, |[c, m, y, k]| {
                     [c, m, y].map(|ink| scaled(ink, k))
                 });
             }
             ColorSpace::Cmyk { inverted: false } => {
-                write_row(&rows, pixels, |[c, m, y, k]| {
+                write_row(rows, pixels, |[c, m, y, k]| {
                     [c, m, y].map(|ink| scaled(255 - ink, 255 - k))
                 });
             }
             // YCC holds the inks inverted, and K is stored so.
-            ColorSpace::Ycck => write_row(&rows, pixels, |[y, cb, cr, k]| {
+            ColorSpace::Ycck => write_row(rows, pixels, |[y, cb, cr, k]| {
                 ycc_to_rgb(y, cb, cr).map(|light| scaled(255 - light, k))
             }),
         }
+        pixels
     }
 }

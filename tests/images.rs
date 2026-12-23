@@ -29,6 +29,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use faetype::compress::{Inflate, Limits};
+use faetype::image::part::Part;
 use faetype::image::{Error, Form, MAX_WORK, Work, jpeg, png};
 
 use common::number;
@@ -197,7 +198,8 @@ fn pngsuite(data: &Path, report: &mut Report) {
         let result = match references.get(&name) {
             None => match png::size(&file).and_then(|size| {
                 let mut output = vec![0; size.bytes()];
-                png::decode(&file, Form::Straight, &mut Work::new(MAX_WORK), &mut output)
+                let (part, mut work) = (Part::whole(size), Work::new(MAX_WORK));
+                png::decode(&file, &part, Form::Straight, &mut work, &mut output)
             }) {
                 Ok(_) => Err("libpng rejects it, but it decoded".into()),
                 Err(_) => Ok(()),
@@ -217,7 +219,8 @@ fn pngsuite(data: &Path, report: &mut Report) {
                     (Form::Texture, texture(&expected)),
                 ] {
                     let mut output = vec![0; size.bytes()];
-                    png::decode(&file, form, &mut Work::new(MAX_WORK), &mut output)
+                    let (part, mut work) = (Part::whole(size), Work::new(MAX_WORK));
+                    png::decode(&file, &part, form, &mut work, &mut output)
                         .map_err(|error| error.to_string())?;
                     if let Some(at) = (0..output.len()).find(|&i| output[i] != expected[i]) {
                         return Err(format!(
@@ -326,7 +329,8 @@ fn jpegs(data: &Path, report: &mut Report) {
         let file = fs::read(&path).unwrap();
         let decoded = jpeg::size(&file).and_then(|size| {
             let mut output = vec![0; size.bytes()];
-            jpeg::decode(&file, Form::Straight, &mut Work::new(MAX_WORK), &mut output)
+            let (part, mut work) = (Part::whole(size), Work::new(MAX_WORK));
+            jpeg::decode(&file, &part, Form::Straight, &mut work, &mut output)
                 .map(|_| (size, output))
         });
         let result =

@@ -57,9 +57,9 @@ fn png(
 
 /// Decodes into a fresh buffer. O(pixels).
 fn decoded(data: &[u8], form: Form) -> Result<Vec<u8>, Error> {
-    let size = size(data)?;
-    let mut output = vec![0; size.bytes()];
-    decode(data, form, &mut Work::new(MAX_WORK), &mut output)?;
+    let part = Part::whole(size(data)?);
+    let mut output = vec![0; part.size.bytes()];
+    decode(data, &part, form, &mut Work::new(MAX_WORK), &mut output)?;
     Ok(output)
 }
 
@@ -106,16 +106,18 @@ fn empty_blocks(blocks: usize) -> Vec<u8> {
 fn charges_rows_pixels_huffman_coded_blocks_and_conversions() {
     let spent = |file: &[u8], limit| {
         let mut work = Work::new(limit);
-        let result = decode(file, Form::Straight, &mut work, &mut [0; 256]);
+        let part = Part::whole(size(file).unwrap());
+        let result = decode(file, &part, Form::Straight, &mut work, &mut [0; 256]);
         (result.map(|_| ()), work.spent())
     };
     // 5 × 5 pixels of 16-bit grey: 5 rows of 11 bytes, and interlaced, by
-    // Adam7's passes of 1, 1, 2, 2 × 1, 3, 3 × 2, and 2 × 5 pixels, 61.
+    // Adam7's passes of 1, 1, 2, 2 × 1, 3, 3 × 2, and 2 × 5 pixels, 61, of
+    // which reading them passes over 3, 6, 11, 17, 24, and 39 again.
     let rows = [0; 256];
     let plain = png(5, 5, 16, 0, 0, &[], &rows[..55]);
     assert_eq!(spent(&plain, MAX_WORK), (Ok(()), 2 * 55 + 2 * 25));
     let laced = png(5, 5, 16, 0, 1, &[], &rows[..61]);
-    assert_eq!(spent(&laced, MAX_WORK), (Ok(()), 2 * 61 + 2 * 25));
+    assert_eq!(spent(&laced, MAX_WORK), (Ok(()), 2 * (61 + 100) + 2 * 25));
     // Refused for them, it inflates nothing.
     assert_eq!(spent(&plain, 159), (Err(Error::LimitExceeded), 0));
     // Each of 2 × 100 empty blocks counts, and the block that would pass
@@ -156,18 +158,19 @@ fn predicts_by_paeth() {
 fn undoes_each_filter() {
     let previous = [10, 20, 30, 40, 50, 60];
     let row = [1, 2, 3, 4, 5, 6];
-    let unfiltered = |filter: u8, previous: Option<&[u8]>| {
+    let unfiltered = |filter: u8, previous: &[u8]| {
         let mut row = row;
         unfilter(filter, &mut row, previous, 3).unwrap();
         row
     };
-    assert_eq!(unfiltered(0, Some(&previous)), [1, 2, 3, 4, 5, 6]);
-    assert_eq!(unfiltered(1, Some(&previous)), [1, 2, 3, 5, 7, 9]);
-    assert_eq!(unfiltered(2, Some(&previous)), [11, 22, 33, 44, 55, 66]);
-    assert_eq!(unfiltered(2, None), [1, 2, 3, 4, 5, 6]);
+    let first = [0; 6];
+    assert_eq!(unfiltered(0, &previous), [1, 2, 3, 4, 5, 6]);
+    assert_eq!(unfiltered(1, &previous), [1, 2, 3, 5, 7, 9]);
+    assert_eq!(unfiltered(2, &previous), [11, 22, 33, 44, 55, 66]);
+    assert_eq!(unfiltered(2, &first), [1, 2, 3, 4, 5, 6]);
     // Average: (left + above) / 2, with left of the first pixel 0.
     assert_eq!(
-        unfiltered(3, Some(&previous)),
+        unfiltered(3, &previous),
         [
             6,
             12,
@@ -178,13 +181,13 @@ fn undoes_each_filter() {
         ]
     );
     // Paeth on the first row predicts from the left only.
-    assert_eq!(unfiltered(4, None), [1, 2, 3, 5, 7, 9]);
+    assert_eq!(unfiltered(4, &first), [1, 2, 3, 5, 7, 9]);
     let mut row = [1, 2, 3, 4, 5, 6];
-    unfilter(4, &mut row, Some(&previous), 3).unwrap();
+    unfilter(4, &mut row, &previous, 3).unwrap();
     assert_eq!(row[..3], [11, 22, 33]);
     assert_eq!(row[3], 4u8.wrapping_add(paeth(11, 40, 10)));
     assert_eq!(
-        unfilter(5, &mut [0], None, 1),
+        unfilter(5, &mut [0], &[0], 1),
         Err(Error::Corrupt("invalid filter type"))
     );
 }
@@ -450,7 +453,7 @@ fn rejects_corrupt_and_oversized_images() {
         Err(Error::Corrupt("image data ends early"))
     );
     assert_eq!(
-        size(&png(4097, 1, 8, 0, 0, &[], &[])),
+        size(&png(65_536, 1, 8, 0, 0, &[], &[])),
         Err(Error::LimitExceeded)
     );
     assert_eq!(
@@ -495,4 +498,41 @@ fn reads_image_data_split_across_chunks_and_skips_animation_chunks() {
         decoded(&image, Form::Straight).unwrap(),
         [7, 7, 7, 255, 9, 9, 9, 255]
     );
+}
+
+/// The passes of an interlaced image decode at once into rows in order, its
+/// image data split anywhere.
+#[test]
+fn gives_an_interlaced_image_the_pixels_of_a_plain_one() {
+    for (width, height) in [(1, 1), (3, 2), (5, 5), (9, 17), (300, 70)] {
+        let pixel = |x: usize, y: usize| [(x * 7) as u8, (y * 5) as u8, (x * y) as u8];
+        let row = |xs: &mut dyn Iterator<Item = usize>, y| {
+            let mut row = vec![0];
+            row.extend(xs.flat_map(|x| pixel(x, y)));
+            row
+        };
+        let plain: Vec<u8> = (0..height).flat_map(|y| row(&mut (0..width), y)).collect();
+        let mut laced = Vec::new();
+        for (x0, y0, dx, dy) in ADAM7 {
+            for y in (y0..height).step_by(dy).filter(|_| x0 < width) {
+                laced.extend(row(&mut (x0..width).step_by(dx), y));
+            }
+        }
+        let (w, h) = (width as u32, height as u32);
+        let plain = decoded(&png(w, h, 8, 2, 0, &[], &plain), Form::Straight).unwrap();
+        let stream = zlib_stored(&laced);
+        for split in [1, 7, stream.len() / 2, stream.len()] {
+            let mut file = SIGNATURE.to_vec();
+            let header = [w.to_be_bytes(), h.to_be_bytes(), [8, 2, 0, 0]].concat();
+            push_chunk(&mut file, b"IHDR", &[&header[..], &[1]].concat());
+            for part in stream.chunks(split) {
+                push_chunk(&mut file, b"IDAT", part);
+            }
+            push_chunk(&mut file, b"IEND", &[]);
+            assert!(
+                decoded(&file, Form::Straight).as_ref() == Ok(&plain),
+                "{split}"
+            );
+        }
+    }
 }

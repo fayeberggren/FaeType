@@ -70,6 +70,7 @@ use faetype::atlas::Image;
 use faetype::color::{Rendered, Style, render};
 use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::flatten::{Polygons, TOLERANCE, flatten};
+use faetype::image::part::Part;
 use faetype::image::{Form, MAX_WORK, Work, color, png};
 use faetype::outline::Command;
 use faetype::overlap::Sweep;
@@ -624,7 +625,8 @@ fn reference(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
     let data = fs::read(path).ok()?;
     let size = png::size(&data).ok()?;
     let mut pixels = vec![0; size.bytes()];
-    png::decode(&data, Form::Straight, &mut Work::new(MAX_WORK), &mut pixels).ok()?;
+    let (part, mut work) = (Part::whole(size), Work::new(MAX_WORK));
+    png::decode(&data, &part, Form::Straight, &mut work, &mut pixels).ok()?;
     Some((size.width, size.height, pixels))
 }
 
