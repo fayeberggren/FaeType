@@ -1806,12 +1806,13 @@ computed on the CPU:
 
 | Draw | 16 px | 64 px | 256 px |
 |---|---|---|---|
-| An outline that draws | 8,0 × 10⁸ | 8,8 × 10⁸ | 1,1 × 10⁹ |
-| An outline that is refused, and the `.notdef` that draws instead | 1,6 × 10⁹ | 1,7 × 10⁹ | 1,9 × 10⁹ |
+| An outline that draws | 8,5 × 10⁸ | 9,4 × 10⁸ | 1,1 × 10⁹ |
+| An outline that is refused, and its `.notdef`, which is refused too | 2,1 × 10⁹ | 2,1 × 10⁹ | 2,1 × 10⁹ |
+| The first glyph of an SVG document, whose reading it takes besides its picture | 5,7 × 10⁹ | 5,7 × 10⁹ | 5,7 × 10⁹ |
 | A COLR or SVG glyph's picture, without images | Under 6,8 × 10⁸ | 1,3 × 10⁹ | 5,4 × 10⁹ |
 | An SVG glyph's images, besides its picture | 7,8 × 10⁹ | 7,8 × 10⁹ | 7,8 × 10⁹ |
 | A colour bitmap | 7,0 × 10⁹ | 7,0 × 10⁹ | 7,0 × 10⁹ |
-| An EBDT composite of 256 components | 7,3 × 10⁸ | 7,3 × 10⁸ | 7,3 × 10⁸ |
+| An EBDT composite, of 239 bitmaps of 64 × 64 pixels. A strike has at most 255 px an em | 4,5 × 10⁷ | 4,5 × 10⁷ | – |
 
 **From about 2.650 px a hostile picture holds its caller for up to 24 seconds.**
 It may take 2³¹ pixel operations there, and the dearest measured, of a radial
@@ -1837,8 +1838,8 @@ once, and most of its cost is the load. Past that it is of dense curves:
 
 | Size, px | The dearest outline | The heaviest real glyph |
 |---|---|---|
-| 16 | 8,0 × 10⁸ | 8,8 × 10⁷ |
-| 64 | 8,8 × 10⁸ | 9,1 × 10⁷ |
+| 16 | 8,5 × 10⁸ | 8,8 × 10⁷ |
+| 64 | 9,4 × 10⁸ | 9,1 × 10⁷ |
 | 256 | 1,1 × 10⁹ | 1,0 × 10⁸ |
 | 1.024 | 1,6 × 10⁹ | 1,5 × 10⁸ |
 | 4.096 | 7,6 × 10⁹ | 5,2 × 10⁸ |
@@ -1849,6 +1850,10 @@ once, and most of its cost is the load. Past that it is of dense curves:
 |---|---|
 | Loading in just under 3 × 2²¹ units, most of them for the headers of `gvar` tuples with an intermediate region on the one axis | 7,7 × 10⁸ a load |
 | Six combs apart, together 190.812 of the 200.000 points a glyph may have, nearly all of them extrema to the [overlap test](#overlapping-contours), at 16 px | 2,0 × 10⁸ a raster |
+
+The dearest refusal is of six such combs whose crossings pass the fill limit
+once they are loaded, grid-fitted, and tested. The dearest SVG document is 16 MiB
+of `fill:hsl(1 1 1);` in one `style`, entities adding as much again.
 
 | Images measured | Instructions |
 |---|---|
@@ -1862,7 +1867,8 @@ side for as long as its entry lives, and larger pictures and bitmaps within its
 image budget. It remembers what it refuses as well, so a refused picture or
 outline is not tried again at each frame: finding one takes about 580
 instructions. Larger outlines, and images past the budget, draw anew each frame.
-`FaceInstance::raster` keeps nothing between calls.
+`FaceInstance::raster` keeps nothing between calls. A face keeps the SVG
+documents that it has read ([Colour glyphs](#colour-glyphs)).
 
 **What shaping and measuring cost.** This work comes before a draw:
 
