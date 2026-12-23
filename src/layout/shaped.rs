@@ -313,11 +313,6 @@ impl Shapes {
         (self.clusters[last].opportunities - self.clusters[first].opportunities) as usize
     }
 
-    /// Whether `item`, one of its items, is a tab, which is one alone. O(1).
-    pub fn is_tab(&self, item: &Item) -> bool {
-        self.clusters[item.shaped.clusters.start].kind == Kind::Tab
-    }
-
     /// Pushes `cluster`, advancing `advance` pixels. O(1).
     pub fn push(&mut self, cluster: Cluster, advance: f32) {
         let at = self.count();
