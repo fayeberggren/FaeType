@@ -1,26 +1,27 @@
 //! Seeded mutation fuzzing of font opening, outlines, and rasters: the test
-//! fonts in `tests/fonts/`, one built here with a `cmap` of format 2, and when
-//! `tools/fetch-data.sh` has fetched them, the HarfBuzz API test fonts, KaTeX's WOFF and WOFF2 fonts, and the COLRv1
-//! test fonts of googlefonts/color-fonts, each at most 64 KiB, and the `CFF `
-//! tables of those that have one, alone. Each of a fixed number of iterations
-//! mutates one seed with a generator seeded by the iteration, opens every
-//! face of the result (up to four), and at random coordinates loads the
-//! outlines, advances, rasters, colour glyphs (COLR pictures and colour
-//! bitmaps), and `EBDT` bitmaps of its first glyphs and some random ones,
-//! every other glyph grid-fitted, and reads its metrics, names, character
-//! mapping, glyph names, codes, and CIDs, `MATH` table (every constant, and
-//! the glyph information of random glyphs, stretched to targets from below
+//! fonts in `tests/fonts/`, one built here with a `cmap` of format 2, and
+//! when `tools/fetch-data.sh` has fetched them, the HarfBuzz API test
+//! fonts, KaTeX's WOFF and WOFF2 fonts, and the COLRv1 test fonts of
+//! googlefonts/color-fonts, each at most 64 KiB, and the `CFF ` tables of
+//! those that have one, alone. Each of a fixed number of iterations mutates
+//! one seed with a generator seeded by the iteration, opens every face of
+//! the result (up to four), and at random coordinates loads the outlines,
+//! advances, rasters, colour glyphs (COLR pictures and colour bitmaps), and
+//! `EBDT` bitmaps of its first glyphs and some random ones, every other
+//! glyph grid-fitted, and reads its metrics, names, character mapping,
+//! glyph names, codes, and CIDs, `MATH` table (every constant, and the
+//! glyph information of random glyphs, stretched to targets from below
 //! their variants to past the repetition cap), and `BASE` table (every
 //! script's baselines and extents, and the baselines of four scripts),
 //! checking that nothing panics, that every raster and picture stays within
-//! the size it reports, that fitting moves no point horizontally and none by
-//! more than a pixel vertically, that every glyph assembly holds the glyphs
-//! its repetitions give, that a glyph's name or CID leads back to the first
-//! glyph that has it, and that a WOFF or WOFF2 face that decodes whole also
-//! decodes in part, listing its tables at their lengths and giving each one
-//! asked for as the whole face holds it. A failure prints the iteration,
-//! which reproduces its input. Missing fetched corpora print "not run"; the
-//! test-font seeds always run.
+//! the size it reports, that fitting moves no point horizontally and none
+//! by more than a pixel vertically, that every glyph assembly holds the
+//! glyphs its repetitions give, that a glyph's name or CID leads back to
+//! the first glyph that has it, and that a WOFF or WOFF2 face that decodes
+//! whole also decodes in part, listing its tables at their lengths and
+//! giving each one asked for as the whole face holds it. A failure prints
+//! the iteration, which reproduces its input. Missing fetched corpora print
+//! "not run"; the test-font seeds always run.
 
 mod common;
 
