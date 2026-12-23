@@ -227,7 +227,8 @@ struct Streams {
 /// The transform of a `glyf` with its `loca`, whose offsets are `long` or
 /// short, and each glyph's x minimum. What a decoder could not give back is
 /// an error: glyphs that end early, or out of order, or no contours in a
-/// box. O(n) for n bytes.
+/// box. So are points that take more bytes than `glyf`, where one that lies
+/// on the last takes none. O(n) for n bytes.
 fn transform_glyf(glyf: &[u8], loca: &[u8], long: bool) -> Result<(Vec<u8>, Vec<i16>)> {
     const COUNT: Error = Error::Malformed("loca length");
     let size = if long { 4 } else { 2 };
@@ -241,9 +242,15 @@ fn transform_glyf(glyf: &[u8], loca: &[u8], long: bool) -> Result<(Vec<u8>, Vec<
     let mut box_bitmap = vec![0; 4 * count.div_ceil(32)];
     let mut overlap = vec![0; count.div_ceil(8)];
     let mut x_minima: Vec<i16> = Vec::with_capacity(count);
+    let mut end = 0;
     for index in 0..glyphs {
-        if loca.range(index)?.end > glyf.len() {
-            return Err(Error::Malformed("loca past glyf"));
+        let range = loca.range(index)?;
+        if range.start < end || range.end > glyf.len() {
+            return Err(Error::Malformed("loca back or past glyf"));
+        }
+        end = range.end;
+        if streams.flags.len() + streams.glyphs.len() > glyf.len() {
+            return Err(Error::Limit("points of a glyf transform"));
         }
         let (byte, bit) = (usize::from(index / 8), 0x80 >> (index % 8));
         let (mut contours, mut x_min) = (0, 0);
@@ -632,6 +639,34 @@ mod tests {
             let mut face = face(&[triangle.clone(), triangle.clone()]);
             let loca = face.tables.get_mut(&LOCA).unwrap().to_mut();
             loca[4..].copy_from_slice(&end.to_be_bytes());
+            let file = to_woff2(&write(std::slice::from_ref(&face)).unwrap()).unwrap();
+            let (tables, transformed) = unpacked(&file, 0);
+            assert_eq!(transformed, []);
+            assert_eq!(cleared(tables), kept(&face));
+        }
+    }
+
+    #[test]
+    fn keeps_a_glyf_that_a_transform_would_enlarge() {
+        // A composite of 1.000 bytes that every other glyph gives again.
+        let mut composite = Bytes::default();
+        composite.i16(-1).bytes(&[0; 8]);
+        composite
+            .u16(0x0100)
+            .u16(0)
+            .u16(0)
+            .u16(982)
+            .bytes(&[7; 982]);
+        let mut again = face(&[composite.0]);
+        let loca = [0u16, 500].repeat(20).into_iter();
+        let loca = loca.flat_map(u16::to_be_bytes);
+        again.tables.insert(LOCA, Cow::Owned(loca.collect()));
+        // 40.000 points at one place, whose flag 157 bytes repeat.
+        let mut points = Bytes::default();
+        points.i16(1).bytes(&[0; 8]).u16(39_999).u16(0);
+        points.bytes(&[0x39, 255].repeat(156)).bytes(&[0x39, 63]);
+        let points = face(&[points.0.clone(), points.0]);
+        for face in [again, points] {
             let file = to_woff2(&write(std::slice::from_ref(&face)).unwrap()).unwrap();
             let (tables, transformed) = unpacked(&file, 0);
             assert_eq!(transformed, []);

@@ -394,11 +394,13 @@ Three functions convert whole font files. Each takes any of the formats:
   W3C WOFF2 requires, it leaves out `DSIG`, a signature that no longer holds,
   and sets bit 11 of `head`'s `flags`, which says that the font was compressed.
 - **Transforms** apply only where they lose nothing. A `glyf` stays as it is
-  when one of its glyphs ends early or past the table, has a box without
-  contours, or has contours or flags that do not fit its points. `hmtx` leaves
-  out side bearings that all equal the glyphs' x minima. In a file of several
-  faces it stays as it is, because `woff2_decompress` 1.0.3 fails on such a
-  transform beside a `glyf` that an earlier face lists.
+  when `loca` leads back or past the table, or when one of its glyphs ends
+  early, has a box without contours, or has contours or flags that do not fit
+  its points. It also does when its points would take more bytes than the whole
+  table, as thousands on one spot can. `hmtx` leaves out side bearings that all
+  equal the glyphs' x minima. In a file of several faces it stays as it is,
+  because `woff2_decompress` 1.0.3 fails on such a transform beside a `glyf`
+  that an earlier face lists.
 - **Faces that share only one of `glyf` and `loca`** each get a pair of their
   own. W3C WOFF2, section 4.2, has an encoder reject such a collection, but the
   file written shares both or neither, as the section wants, and
