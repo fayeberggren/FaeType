@@ -3993,6 +3993,23 @@ fn watcher_looks_only_at_what_changed() {
     assert!(rescanned.is_none() && looks.is_empty());
 }
 
+/// A font directory in another, where `<selectfont>` rejects it, keeps its place
+/// after that one when a rescan looks elsewhere.
+#[test]
+fn watcher_keeps_the_place_of_a_font_directory_rejected_in_another() {
+    let root = TempDir::new("rejected");
+    let own = root.path().join("fonts/own").display().to_string();
+    let body = format!(
+        "<dir>{own}</dir><selectfont><rejectfont><glob>{own}</glob></rejectfont></selectfont>"
+    );
+    let fonts = ["own/a.ttf", "z/b.ttf"].map(|name| (name, font(&spec("Alpha", "a"))));
+    let mut watcher = watcher_of(&root, &body, &fonts);
+    root.write("fonts/z/c.ttf", font(&spec("Beta", "b")));
+    let collection = settled(&mut watcher);
+    assert_eq!(collection.faces().len(), 3);
+    assert_eq!(collection.faces(), scanned_anew(&root).faces());
+}
+
 /// Files of the configuration are written, made, and removed, one of them
 /// behind a link: font directories come and go with them.
 #[test]

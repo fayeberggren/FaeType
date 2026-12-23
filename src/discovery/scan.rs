@@ -492,12 +492,16 @@ impl Walk<'_> {
                     below.push(visit);
                 }
             } else if kind == Kind::Directory || kind == Kind::Link && old.is_none() {
-                // A link that is no file may lead to a directory.
-                below.push(Visit {
-                    path: dir.join(name),
-                    look,
-                    place: None,
-                });
+                // A link that is no file may lead to a directory. One that is
+                // rejected here may be known as a root.
+                let path = dir.join(name);
+                if self.accept.is_none_or(|accept| accept(&path)) {
+                    below.push(Visit {
+                        path,
+                        look,
+                        place: None,
+                    });
+                }
             } else if let Some((at, _)) = old {
                 self.keep(at);
             }
