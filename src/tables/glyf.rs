@@ -40,6 +40,11 @@ impl<'a> Loca<'a> {
         Ok(Loca { data, long, glyphs })
     }
 
+    /// The glyphs that a `loca` of `length` bytes has room for. O(1).
+    pub(crate) fn room(length: usize, long: bool) -> usize {
+        (length / if long { 4 } else { 2 }).saturating_sub(1)
+    }
+
     /// A `loca` table that [`Loca::new`] has already checked. O(1).
     pub(crate) fn checked(data: &'a [u8], long: bool, glyphs: u16) -> Loca<'a> {
         debug_assert!(Loca::new(data, long, glyphs).is_ok());
@@ -130,6 +135,8 @@ mod tests {
         assert_eq!(loca.range(3), Ok(12..12));
         assert!(loca.range(4).is_err());
         assert!(Loca::new(&short, false, 5).is_err());
+        assert_eq!(Loca::room(short.len(), false), 4);
+        assert_eq!((Loca::room(7, true), Loca::room(0, true)), (0, 0));
         let long: Vec<u8> = [0u32, 14].iter().flat_map(|v| v.to_be_bytes()).collect();
         let loca = Loca::new(&long, true, 1).unwrap();
         let mut glyf = vec![0, 1, 0xff, 0xf6, 0, 0, 0, 100, 0, 50, 9, 9, 9, 9, 7];

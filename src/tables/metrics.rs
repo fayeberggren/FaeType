@@ -11,7 +11,7 @@ pub struct Head {
     /// The font-wide bounding box: x min, y min, x max, y max.
     pub bounds: [i16; 4],
     pub mac_style: u16,
-    /// `loca` offsets are 32-bit.
+    /// `loca` offsets are 32-bit, as any `indexToLocFormat` but 0 says.
     pub long_loca: bool,
 }
 
@@ -25,11 +25,6 @@ impl Head {
         if !(16..=16384).contains(&units_per_em) {
             return Err(Error::Malformed("unitsPerEm outside 16–16.384"));
         }
-        let long_loca = match i16_at(data, 50)? {
-            0 => false,
-            1 => true,
-            _ => return Err(Error::Malformed("indexToLocFormat")),
-        };
         Ok(Head {
             units_per_em,
             bounds: [
@@ -39,7 +34,7 @@ impl Head {
                 i16_at(data, 42)?,
             ],
             mac_style: u16_at(data, 44)?,
-            long_loca,
+            long_loca: i16_at(data, 50)? != 0,
         })
     }
 }
@@ -296,7 +291,8 @@ mod tests {
         assert!(Head::parse(&head(15, 0)).is_err());
         assert!(Head::parse(&head(16385, 0)).is_err());
         assert!(Head::parse(&head(16, 0)).is_ok());
-        assert!(Head::parse(&head(1000, 2)).is_err());
+        assert!(!Head::parse(&head(1000, 0)).unwrap().long_loca);
+        assert!(Head::parse(&head(1000, 256)).unwrap().long_loca);
         assert!(Head::parse(&head(1000, 0)[..53]).is_err());
     }
 

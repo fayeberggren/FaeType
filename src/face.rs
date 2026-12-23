@@ -233,7 +233,7 @@ impl Face {
         let font = Font::new(&data, &directory);
         let get = |tag: Tag| font.table(tag);
         let head = Head::parse(&data[required(tag::HEAD)?])?;
-        let glyph_count = metrics::glyph_count(&data[required(tag::MAXP)?])?;
+        let mut glyph_count = metrics::glyph_count(&data[required(tag::MAXP)?])?;
         let hhea = Header::parse(&data[required(tag::HHEA)?])?;
         let hmtx = required(tag::HMTX)?;
         Metrics::new(&data[hmtx.clone()], hhea.metrics)?;
@@ -274,6 +274,9 @@ impl Face {
             tables.mvar = optional(tag::MVAR, &|t| Mvar::new(t).is_ok());
         }
         let outlines = if let (Some(glyf), Some(loca)) = (range(tag::GLYF), range(tag::LOCA)) {
+            // A subset may count glyphs that its `loca` has no place for.
+            let room = Loca::room(loca.len(), head.long_loca);
+            glyph_count = glyph_count.min(room.try_into().unwrap_or(u16::MAX));
             Loca::new(&data[loca.clone()], head.long_loca, glyph_count)?;
             Outlines::Glyf {
                 glyf,
@@ -2577,6 +2580,20 @@ pub mod tests {
         face.characters(|c, _| panic!("{c}"));
         let square = extents(&FaceInstance::new(Arc::new(face), &[]), 1);
         assert_eq!(square, [0, 1000, 1000, -1000]);
+    }
+
+    #[test]
+    fn a_face_has_no_more_glyphs_than_its_loca_has_room_for() {
+        let glyphs = [vec![], square(), square(), square()];
+        let short = |length: usize| {
+            let (_, mut loca, _) = tables(&glyphs);
+            loca.truncate(length);
+            Face::parse(font_with(&glyphs, vec![(b"loca", loca)]).into(), 0)
+        };
+        let face = short(7).unwrap();
+        assert_eq!(face.glyph_count, 2);
+        assert_eq!((face.glyph('A'), face.glyph('B')), (Some(1), None));
+        assert!(short(1).is_err());
     }
 
     #[test]
