@@ -79,7 +79,9 @@ pub(super) fn begins<'a>(
 
 /// Tries the subtable `data` of the lookup `open`, whose coverage has the glyph
 /// at `place` at `index`. `Err` if the next one is to be asked. An adjustment by
-/// 0 is no match, but none is asked behind it (P3).
+/// 0 is no match, but none is asked behind it (P3). A function of its own, as at
+/// most glyphs that a lookup is tried at no subtable begins.
+#[inline(never)]
 fn apply(
     job: &mut Job,
     open: &Open,
