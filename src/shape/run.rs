@@ -495,7 +495,8 @@ mod tests {
         // Most of them are ranges of the text.
         let mut ends = [0; 2].map(|_| below(text.len() + 2));
         if below(16) > 0 {
-            ends = ends.map(|end| text.floor_char_boundary(end));
+            let starts = |&at: &usize| text.is_char_boundary(at);
+            ends = ends.map(|end| (0..=end).rev().find(starts).unwrap());
             ends.sort();
         }
         let scripts = [
