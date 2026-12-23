@@ -85,7 +85,7 @@ pub const MAX_WORK: u64 = 1 << 31;
 
 /// The most pixel operations one picture drawn at `size` may take, counted
 /// before it draws, each at most about 100 instructions with AVX2, but for
-/// some of blurs and of the picture's own surface:
+/// some of filters and of the picture's own surface:
 ///
 /// - reading its ops, 32 for each and more for what they hold;
 /// - for each pixel of its own surface, of a layer, of a fill without a shape,

@@ -1759,9 +1759,9 @@ in 2,6 s.
 | 2.048 | 15 s | 1,3 × 10¹¹ |
 | 2.649 and more | 24 s | 2,1 × 10¹¹ |
 
-Small blurs retire up to a third more instructions, in less time. A picture at
-its limit turns its face hostile at once from 502 to 3.069 px. One within what
-it lets out never does.
+Filters over a pixel or a few retire up to 1,7 times as many instructions, in
+less time. A picture at its limit turns its face hostile at once from 502 to
+3.069 px. One within what it lets out never does.
 
 An outline glyph within what a raster lets out never turns its face hostile.
 This is what the dearest measured costs at each draw, with its coverage computed
@@ -1882,7 +1882,7 @@ work fits it:
 | SVG stroke | 798,6 | 708,5 | 566,2 | 502,7 | 344,6 | 172,3 | 94,0 |
 | Picture limit | 5.259.264 | 6.356.992 | 8.650.752 | 13.631.488 | 54.525.952 | 406.847.488 | 2.147.483.648 |
 | Colour picture | 6,0 | 7,2 | 9,4 | 12,9 | 7,4 | 6,1 | 11,5 |
-| SVG picture | 476,6 | 383,8 | 208,3 | 77,2 | 29,3 | 13,9 | 2,6 |
+| SVG picture | 476,6 | 383,8 | 208,3 | 77,2 | 29,3 | 13,9 | 2,8 |
 
 | Row | What was drawn |
 |---|---|
@@ -1914,8 +1914,9 @@ limit 5,1 times and the raster drain 3,2 at 4.096 px.
   other sizes. It keeps 2,1 or more from 8 to 512 px, 1,8 at 1.024, 1,6 at 2.048,
   and 1,3 at 2.900, and passes 4.096 px a side from 2.914.
 - **Pictures not measured** do not fit the [layer memory](#limits-of-a-picture) in
-  64 parts: no glyph's, and, of 1.779 documents, none at 2.048 px, 7 at 3.072,
-  and 20 at 4.096, 18 of these with wide blurs.
+  64 parts: no glyph's; of resvg's 1.779 documents none at 2.048 px, 7 at 3.072,
+  and 20 at 4.096; and of the desktop's 2.118 none, 7, and 13. All but 3 of those
+  33 have wide blurs, and the 3 patterns whose tile fills the picture.
 
 ### GPU executor
 
@@ -2596,7 +2597,7 @@ which makes each of these cost what others do. On a CPU with AVX2:
 | Of a gradient | 7 to 99, the most of a radial one that reflects up to 13 stops within a few pixels |
 | Of an image | 35 to 91 |
 | Of a group | 6 to 38, or up to 67 under a blend mode, hue and saturation the heaviest |
-| Of a filter | 6 to 69, or up to 98 of a blur of one row and 131 of a blur of one pixel |
+| Of a filter | 8 to 74, the most of two images mixed under hue, or up to 88 of a blur of one row, and, over one pixel, 129 of a blur and 168 of a drop shadow between pixels |
 | Of the picture's own | 8 to 43, the most of a translucent picture in sRGB-encoded values, or up to 230 of a colour all but midway between two bytes |
 | Of reading the operations | 8 to 92, the most for points whose lines the bounds leave out |
 
