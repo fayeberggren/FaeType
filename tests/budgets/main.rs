@@ -16,14 +16,14 @@
 //! be lowered. Budget-file values bind only the CPU level and the features
 //! they were measured with.
 //!
-//! Each sample runs after a first run of the same input that warms what
-//! the operation keeps between calls (shaping plans, fitting metrics),
-//! unless the operation is cold by definition (the cold scan). Debug
-//! builds, builds for a CPU level the Budgets table does not bind, a counter
-//! the kernel refuses or multiplexes, and absent data print "not run" and
-//! pass. The counts hold only for the release profile's single codegen
-//! unit (`Cargo.toml`) and for the Rust toolchain and C library that
-//! measured them.
+//! Each sample runs after runs of the same input that warm what the
+//! operation keeps between calls (what shaping learns of a face, fitting
+//! metrics), unless the operation is cold by definition (a face's first two
+//! runs, the cold scan). Debug builds, builds for a CPU level the Budgets
+//! table does not bind, a counter the kernel refuses or multiplexes, and
+//! absent data print "not run" and pass. The counts hold only for the
+//! release profile's single codegen unit (`Cargo.toml`) and for the Rust
+//! toolchain and C library that measured them.
 
 #[path = "../common/mod.rs"]
 mod common;
@@ -114,7 +114,7 @@ const WARM_START: Result<Measure, &str> = Err("discovery is built for Linux only
 #[cfg(not(target_os = "linux"))]
 const LABEL: Result<Measure, &str> = Err("discovery is built for Linux only");
 
-const ROWS: [Row; 23] = [
+const ROWS: [Row; 26] = [
     Row {
         key: "shape-latin",
         operation: "Shape, Latin with kerning and ligatures",
@@ -138,6 +138,30 @@ const ROWS: [Row; 23] = [
         ceiling: Some(6_000.0),
         fallback: None,
         measure: Ok(text::shape_arabic),
+    },
+    Row {
+        key: "first-runs-latin",
+        operation: "Shape, a face's first two runs: Latin",
+        unit: "per sentence",
+        ceiling: Some(680_000.0),
+        fallback: None,
+        measure: Ok(text::first_runs_latin),
+    },
+    Row {
+        key: "first-runs-devanagari",
+        operation: "Shape, a face's first two runs: Devanagari",
+        unit: "per sentence",
+        ceiling: Some(1_330_000.0),
+        fallback: None,
+        measure: Ok(text::first_runs_devanagari),
+    },
+    Row {
+        key: "first-runs-arabic",
+        operation: "Shape, a face's first two runs: Arabic",
+        unit: "per sentence",
+        ceiling: Some(370_000.0),
+        fallback: None,
+        measure: Ok(text::first_runs_arabic),
     },
     Row {
         key: "shape-cache-hit",

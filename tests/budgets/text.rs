@@ -122,9 +122,10 @@ fn instances(data: &Path, text: &Text) -> Result<Vec<FaceInstance>, String> {
         .collect()
 }
 
-/// Shaping each sentence of `text` as one run in each of its faces, its
-/// plan built by a first shaping, per glyph shaped. A sentence that maps a
-/// character to `.notdef` is an error: the face does not cover the text.
+/// Shaping each sentence of `text` as one run in each of its faces, per
+/// glyph shaped, after the two runs from which on the face keeps all that it
+/// learns of the sentence ([`first_runs`] counts them). A sentence that maps
+/// a character to `.notdef` is an error: the face does not cover the text.
 /// O(f × s × r) shapings for f faces, s sentences, and r repetitions.
 fn shaping(data: &Path, counter: &Counter, text: &Text) -> Result<Measured, String> {
     let mut recorder = Recorder::new(counter);
@@ -132,12 +133,14 @@ fn shaping(data: &Path, counter: &Counter, text: &Text) -> Result<Measured, Stri
     for instance in &instances {
         for sentence in text.sentences {
             let run = run(sentence, 0..sentence.len(), text);
-            let shaped = shape::shape(instance, &run, &[]);
-            if shaped.glyphs.iter().any(|glyph| glyph.glyph == 0) {
-                return Err(format!(
-                    "a face of {:?} lacks a glyph of {sentence:?}",
-                    text.faces
-                ));
+            for _ in 0..2 {
+                let shaped = shape::shape(instance, &run, &[]);
+                if shaped.glyphs.iter().any(|glyph| glyph.glyph == 0) {
+                    return Err(format!(
+                        "a face of {:?} lacks a glyph of {sentence:?}",
+                        text.faces
+                    ));
+                }
             }
             for _ in 0..REPETITIONS {
                 let shaped = recorder.part("shape", || shape::shape(instance, &run, &[]));
@@ -162,6 +165,44 @@ pub fn shape_devanagari(data: &Path, counter: &Counter) -> Result<Measured, Stri
 
 pub fn shape_arabic(data: &Path, counter: &Counter) -> Result<Measured, String> {
     shaping(data, counter, &ARABIC_TEXT)
+}
+
+/// The first two runs of each sentence of `text` in each of its faces, both
+/// together, per sentence, in a face opened anew for each sample, which isn't
+/// counted. They are all the work that [`shaping`] leaves out: the first
+/// checks the face's tables and makes the recipe, and the second learns what
+/// later runs skip. O(f × s × r) shapings and parses for f faces, s
+/// sentences, and r repetitions.
+fn first_runs(data: &Path, counter: &Counter, text: &Text) -> Result<Measured, String> {
+    let mut recorder = Recorder::new(counter);
+    for sentence in text.sentences {
+        let run = run(sentence, 0..sentence.len(), text);
+        for _ in 0..REPETITIONS {
+            for instance in instances(data, text)? {
+                for part in ["first run", "second run"] {
+                    recorder.part(part, || shape::shape(&instance, &run, &[]));
+                }
+                recorder.end(1.0);
+            }
+        }
+    }
+    let sentences = text.sentences.len();
+    Ok(recorder.finish(format!(
+        "{sentences} sentences as runs in {}, {REPETITIONS} times each",
+        text.faces.join(", ")
+    )))
+}
+
+pub fn first_runs_latin(data: &Path, counter: &Counter) -> Result<Measured, String> {
+    first_runs(data, counter, &LATIN_TEXT)
+}
+
+pub fn first_runs_devanagari(data: &Path, counter: &Counter) -> Result<Measured, String> {
+    first_runs(data, counter, &DEVANAGARI_TEXT)
+}
+
+pub fn first_runs_arabic(data: &Path, counter: &Counter) -> Result<Measured, String> {
+    first_runs(data, counter, &ARABIC_TEXT)
 }
 
 /// The bytes of `text` a cache hit on `range` compares: the run with up to

@@ -103,7 +103,7 @@ Each part is built, in the module named here.
 | SVG | `svg` | Parser, style, renderer, filters, lists of a document's shapes, and SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) |
-| Budgets | `tests/budgets/` | A benchmark of every row of the table in [Budgets](#budgets), its check, and the budget file `tests/data/budgets.txt` with measurements at all four CPU levels, but at the x86-64 ones only for the overlap test and the label in a generic family |
+| Budgets | `tests/budgets/` | A benchmark of every row of the table in [Budgets](#budgets), its check, and the budget file `tests/data/budgets.txt` with measurements at all four CPU levels, but at the x86-64 ones only for a face's first two runs, a keystroke, the overlap test, and the label in a generic family |
 
 ## Conformance
 
@@ -3016,10 +3016,11 @@ The limits on an outline glyph are:
 
 A budget is the most instructions that an operation may retire, at P99: 99 of
 100 samples take no more. Every row of the table at the end of this section is
-measured, shaping Devanagari and Arabic apart. That makes 23 measurements per
-CPU level, x86-64 and AArch64, but for the overlap test, a keystroke, and the
-label in a generic family on AArch64, which have none. Each is within its
-ceiling.
+measured, shaping Devanagari and Arabic apart. That makes 26 measurements per
+CPU level, x86-64 and AArch64, but for a face's first two runs, a keystroke, the
+overlap test, and the label in a generic family on AArch64, which have none.
+Each is within its ceiling, but for a face's first two runs, which are over it
+in every script.
 
 **CPU levels.** A CPU level is the set of instructions that a build may use:
 
@@ -3043,9 +3044,10 @@ every CPU level.
 **How a row is measured.** `tests/budgets/` runs each row's operation in a
 release build on the test data's fonts, and the stroke row on an icon it draws.
 
-- Each sample comes after a run that warms what the operation keeps between
-  calls. It counts the user-space instructions that the measuring thread
-  retires, through Linux's `perf_event_open`.
+- Each sample comes after runs that warm what the operation keeps between
+  calls, but for a face's first two runs and the cold scan. It counts the
+  user-space instructions that the measuring thread retires, through Linux's
+  `perf_event_open`.
 - A row's result is the nearest-rank P99 of its samples, in the row's unit.
 - The suite measures the CPU level that its build targets. Before any row it
   makes the CPU executor and `Polygons::lines_within` use that level's kernels
@@ -3085,7 +3087,8 @@ re-break).
 
 | Row | Counts |
 |---|---|
-| Shape | A whole sentence as one run, per glyph shaped |
+| Shape | A whole sentence as one run, per glyph shaped, in a face that has shaped it twice before. After its second run a face keeps [all that it learns](#what-a-face-keeps) of a sentence |
+| Shape, a face's first two runs | All that the rows above leave out: each of their sentences shaped twice in a face just opened, both runs together. The first checks the face's tables and makes the recipe, and the second learns. Opening the face isn't counted. The ceilings are what HarfBuzz 15.2.0, as CachyOS builds it, spends on the same two runs: 676.151 instructions in Latin, 1.320.553 in Devanagari, and 365.657 in Arabic |
 | Shaping cache hit | The hit, less one instruction per 8 bytes of the run and its context |
 | Light grid fitting | The fitted load less the plain load of the same glyph |
 | Paragraph re-break | A laid-out paragraph broken again at each of eight widths in turn, per grapheme cluster of the paragraph |
@@ -3104,6 +3107,9 @@ multiple of its ceiling at that CPU level:
 |---|---|---|---|---|---|---|
 | Shape, Latin with kerning and ligatures | 1.500 per glyph | — | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) |
 | Shape, Devanagari or Arabic | 6.000 per glyph | — | Devanagari within (0,9 ×); Arabic within (0,4 ×) | Devanagari within (0,9 ×); Arabic within (0,4 ×) | Devanagari within (0,8 ×); Arabic within (0,3 ×) | Devanagari within (0,8 ×); Arabic within (0,3 ×) |
+| Shape, a face's first two runs, Latin | 680.000 per sentence | — | over (1,3 ×) | over (1,4 ×) | not measured | not measured |
+| Shape, a face's first two runs, Devanagari | 1.330.000 per sentence | — | over (1,4 ×) | over (1,4 ×) | not measured | not measured |
+| Shape, a face's first two runs, Arabic | 370.000 per sentence | — | over (1,6 ×) | over (1,6 ×) | not measured | not measured |
 | Shaping cache hit | 300 per run + 1 per 8 bytes of text compared | — | within (0,9 ×) | within (0,9 ×) | within (0,96 ×) | within (0,96 ×) |
 | Outline load, `glyf`, 40 points | 3.000 | — | within (0,6 ×) | within (0,7 ×) | within (0,9 ×) | within (0,9 ×) |
 | Outline load, CFF2 with variations | 47.000 | — | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) |
