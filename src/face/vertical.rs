@@ -1,4 +1,5 @@
-//! How far a vertical line goes on at a glyph, and where its pen stands there.
+//! How far a vertical line goes on at a glyph, and where its pen stands there
+//! (`docs/shaping/vertical.md`, Advances and origins).
 
 use super::{FaceInstance, Outlines, Scratch, Vorg, round, var};
 

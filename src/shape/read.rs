@@ -43,7 +43,10 @@ pub(super) fn read(job: &mut Job) {
     if matches!(recipe.part.shaper, Shaper::Indic | Shaper::Universal) {
         characters = part_vowel_signs(&characters);
     }
-    if run.direction == Direction::RightToLeft {
+    if matches!(
+        run.direction,
+        Direction::RightToLeft | Direction::BottomToTop
+    ) {
         mirror(job, &mut characters);
     }
     letters(job, &mut characters);

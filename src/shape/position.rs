@@ -43,7 +43,7 @@ fn advance_by_outline(advances: &Advances, glyph: u16, work: &Work, scratch: &mu
 /// Begins the result: each glyph with its advance and without an offset.
 /// O(glyphs).
 pub(super) fn place(job: &mut Job) {
-    let advances = job.instance.advances();
+    let advances = job.advances();
     job.placed.clear();
     job.placed.reserve(job.row.len());
     for record in job.row.all() {
@@ -57,12 +57,19 @@ pub(super) fn place(job: &mut Job) {
             ..ShapedGlyph::default()
         });
     }
+    if job.recipe.shaped.is_vertical() {
+        for glyph in &mut job.placed {
+            let origin = job.instance.vertical_origin(glyph.glyph, job.scratch);
+            let [x, y] = origin.map(|units| units as i32);
+            (glyph.x_offset, glyph.y_offset) = (y, -x);
+        }
+    }
     stop_marks(job, Stop::BeforeGpos);
 }
 
 /// Ends the placing, behind the last lookup and `kern`: marks and hidden
 /// glyphs lose their advances, and then every glyph gets its offset from the
-/// pen (P8). O(glyphs).
+/// pen (P8). The page of a vertical run is turned back. O(glyphs).
 pub(super) fn settle(job: &mut Job) {
     stop_marks(job, Stop::AtTheEnd);
     for (place, glyph) in job.placed.iter_mut().enumerate() {
@@ -71,6 +78,14 @@ pub(super) fn settle(job: &mut Job) {
         }
     }
     job.links.settle(&mut job.placed, job.recipe.shaped);
+    if job.recipe.shaped.is_vertical() {
+        for glyph in &mut job.placed {
+            glyph.y_advance = glyph.x_advance.wrapping_neg();
+            glyph.x_advance = 0;
+            let down = glyph.x_offset.wrapping_neg();
+            (glyph.x_offset, glyph.y_offset) = (glyph.y_offset, down);
+        }
+    }
 }
 
 /// When marks lose their advances.
@@ -99,7 +114,7 @@ fn stop_marks(job: &mut Job, now: Stop) {
         return;
     }
     let unplaced = recipe.beside || without_kern && !recipe.gpos;
-    let back = unplaced && !recipe.morx && recipe.shaped == Direction::LeftToRight;
+    let back = unplaced && !recipe.morx && recipe.shaped != Direction::RightToLeft;
     for (place, glyph) in job.placed.iter_mut().enumerate() {
         if job.row[place].is_mark() {
             if back {
@@ -232,7 +247,8 @@ fn cursive(
     let point = |index: u16, side: usize| {
         let index = usize::from(index);
         let has = index < word(table, 4)?;
-        has.then(|| anchor(job, table, 6 + 4 * index + side))?
+        let point = has.then(|| anchor(job, table, 6 + 4 * index + side))?;
+        point.map(|point| along(job, point))
     };
     let entry = point(index, 0).ok_or(Saw::First)?;
     let row = &job.row;
@@ -246,8 +262,8 @@ fn cursive(
     // On the page the left one ends where the anchors meet, and the right one
     // begins there.
     let [(left, end), (right, start)] = match job.recipe.shaped {
-        Direction::LeftToRight => ends,
         Direction::RightToLeft => turned,
+        _ => ends,
     };
     let glyph = &mut job.placed[left];
     glyph.x_advance = whole(end[0]).wrapping_add(glyph.x_offset);
@@ -309,7 +325,7 @@ fn mark(
     let own = recorded.then(|| anchor(job, marks, 4 + 4 * index));
     let own = own.flatten().unwrap_or_default();
     job.row.took(seat, place);
-    let from = [whole(x - own[0]), whole(y - own[1])];
+    let from = along(job, [x - own[0], y - own[1]]).map(whole);
     job.links.sit(&mut job.placed, place, seat, from);
     Ok(attached(place))
 }
@@ -388,26 +404,45 @@ struct Value {
 impl Value {
     /// The value of `fields` at `at` of `parent`, from whose start its offsets
     /// count (P1, P2). O(1).
-    fn read(job: &Job, parent: &[u8], fields: usize, mut at: usize) -> Option<Value> {
+    fn read(job: &Job, parent: &[u8], fields: usize, at: usize) -> Option<Value> {
+        // The fields are x, y, and the advances in x and in y. The one across the
+        // line doesn't count, nor does its table.
+        match job.recipe.shaped.is_vertical() {
+            true => Value::sort([(1, 1), (0, -1), (2, 0), (2, 1)], job, parent, fields, at),
+            false => Value::sort([(0, 1), (1, 1), (2, 1), (2, 0)], job, parent, fields, at),
+        }
+    }
+
+    /// As [`Value::read`], where each field goes `to` a place of
+    /// [`Value::added`] with a sign, or doesn't count if that is 0.
+    #[inline(always)]
+    fn sort(
+        to: [(usize, i32); 4],
+        job: &Job,
+        parent: &[u8],
+        fields: usize,
+        mut at: usize,
+    ) -> Option<Value> {
         let mut value = Value::default();
-        for (field, added) in value.added.iter_mut().enumerate() {
+        for (field, (place, sign)) in to.into_iter().enumerate() {
             if fields >> field & 1 != 0 {
-                let number = word(parent, at)? as i16;
-                *added = number.into();
-                value.counts |= number != 0;
+                if sign != 0 {
+                    let number = word(parent, at)? as i16;
+                    value.added[place] = sign * i32::from(number);
+                    value.counts |= number != 0;
+                }
                 at += 2;
             }
         }
         if fields & 0xF0 == 0 {
             return Some(value);
         }
-        // The advance across the line doesn't count, nor does its table.
-        at += 2 * (fields >> 3 & 1);
-        for (field, added) in value.added.iter_mut().enumerate() {
+        for (field, (place, sign)) in to.into_iter().enumerate() {
             if fields >> field & 0x10 != 0 {
-                if word(parent, at)? != 0 {
+                if sign != 0 && word(parent, at)? != 0 {
                     let (delta, sized) = device(job, parent, at);
-                    *added = added.wrapping_add(whole(delta.unwrap_or(0.0)));
+                    let more = sign.wrapping_mul(whole(delta.unwrap_or(0.0)));
+                    value.added[place] = value.added[place].wrapping_add(more);
                     // To C5 one that counts isn't 0, whatever it adds.
                     value.counts |= delta.is_some();
                     value.sized |= sized;
@@ -454,6 +489,14 @@ fn device(job: &Job, parent: &[u8], at: usize) -> (Option<f32>, bool) {
     job.work.charge(1);
     job.work.pass(regions as u64);
     (Some(delta), sized)
+}
+
+/// A distance in x and y, as one along the line and one across it.
+fn along(job: &Job, [x, y]: [f32; 2]) -> [f32; 2] {
+    match job.recipe.shaped.is_vertical() {
+        true => [-y, x],
+        false => [x, y],
+    }
 }
 
 /// The point of the anchor that the offset at `at` of `parent` leads to, or
@@ -651,7 +694,7 @@ impl<'a> Links<'a> {
             let begin = glyph.x_offset.wrapping_add(from);
             self.list[place].begin = begin;
             glyph.x_offset = begin.wrapping_sub(pen);
-            if shaped == Direction::LeftToRight {
+            if shaped != Direction::RightToLeft {
                 pen = pen.wrapping_add(glyph.x_advance);
             }
         }

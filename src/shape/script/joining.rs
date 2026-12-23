@@ -2,7 +2,7 @@
 //! parts of Arabic and Syriac, and the forms of letters, which other scripts have
 //! too.
 
-use std::mem::take;
+use std::mem::{swap, take};
 use std::ops::Range;
 
 use crate::shape::Joiners::{SteppedOver, ZwjSeen};
@@ -90,8 +90,12 @@ enum LetterForm {
 /// laid over the switches. O(glyphs).
 pub(in crate::shape) fn forms(job: &mut Job) {
     let switches = FORMS.map(|tag| job.recipe.setting(tag).map_or(0, |its| its.switch));
+    let [mut first, mut last] = [nearest(before(job.run)), nearest(behind(job.run))];
+    if job.run.direction == Direction::BottomToTop {
+        swap(&mut first, &mut last);
+    }
     let mut waiting = Waiting {
-        letter: nearest(before(job.run)),
+        letter: first,
         forms: [LetterForm::None; 2],
         place: 0,
         start: 0,
@@ -105,7 +109,7 @@ pub(in crate::shape) fn forms(job: &mut Job) {
             waiting.meet(next, at, row, &switches, selectors);
         }
     }
-    waiting.meet(nearest(behind(job.run)), end, row, &switches, selectors);
+    waiting.meet(last, end, row, &switches, selectors);
     row.flag(waiting.start..end);
 }
 
@@ -286,7 +290,7 @@ fn is_covered(record: &Record) -> bool {
 /// it takes to cover the text. O(pieces + text + copies).
 fn lay(job: &mut Job, glyphs: &mut [ShapedGlyph], pieces: Range<Place>, text: Range<Place>) {
     let there = job.placed.len() + glyphs.len() - pieces.start;
-    let advances = job.instance.advances();
+    let advances = job.advances();
     for piece in &mut glyphs[pieces.clone()] {
         piece.x_advance = advance(&advances, piece.glyph, job.work, job.scratch);
     }
@@ -317,8 +321,8 @@ fn lay(job: &mut Job, glyphs: &mut [ShapedGlyph], pieces: Range<Place>, text: Ra
             let from = edge - if copy > 0 { overlap } else { 0 };
             edge = from + i64::from(glyphs[place].x_advance);
             let left = match job.recipe.shaped {
-                Direction::LeftToRight => from,
                 Direction::RightToLeft => -edge,
+                _ => from,
             };
             job.placed.push(ShapedGlyph {
                 x_advance: 0,

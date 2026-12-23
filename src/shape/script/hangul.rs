@@ -115,7 +115,7 @@ fn rewrite(job: &mut Job, letter: &mut Vec<Record>) {
     let glyph = |character| instance.face().cmap_glyph(character);
     let has = |character| glyph(character).is_some();
     let mut is_narrow = |tone| {
-        let width = |glyph| advance(&instance.advances(), glyph, job.work, job.scratch);
+        let width = |glyph| advance(&instance.advances(false), glyph, job.work, job.scratch);
         glyph(tone).map(width) == Some(0)
     };
     let first = letter[0].character;

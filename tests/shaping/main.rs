@@ -14,6 +14,8 @@ use faetype::shape::{
 };
 
 const LONG: &str = "a long syllable, whose letters keep their own clusters here";
+const DOWN: &str = "kern is not read in vertical runs (vertical.md, Positions)";
+const FORMS: &str = "vertical presentation forms are not used (vertical.md, Features)";
 const MIRROR: &str = "a stretched mark from left to right, here the mirror image of right to left";
 
 /// Lines that show a choice of FæType's own, each with its reason.
@@ -47,6 +49,68 @@ const EXCLUDED_LINES: &[(&str, &str)] = &[
         "../fonts/morx-long-language-tag.ttf;--no-glyph-names \
          --language=sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss-sub;41;",
         "a language tag that HarfBuzz compares in part",
+    ),
+    (
+        "../fonts/NotoSans-VF.abc.ttf;--direction=t --font-size=2000;U+0062,U+0063;",
+        "half of an odd advance, rounded at the scaled size, in font units here",
+    ),
+    (
+        "../fonts/ba51123c80fa9526c9c3032cd41c22700a4bc3e2.ttf;--show-extents --direction=ttb;",
+        "a mark above, whose way HarfBuzz halves (vertical.md, Marks without GPOS)",
+    ),
+    (
+        "../fonts/mvar-huge-ascender.ttf;--no-glyph-names --direction=ttb",
+        "metrics that FæType clamps (design.md, Tables)",
+    ),
+    (
+        "../fonts/2681c1c72d6484ed3410417f521b1b819b4e2392.ttf;--no-clusters --no-positions \
+         --direction=t;",
+        FORMS,
+    ),
+    (
+        "../fonts/2681c1c72d6484ed3410417f521b1b819b4e2392.ttf;--no-clusters --no-positions \
+         --direction=b;",
+        FORMS,
+    ),
+    (
+        "../fonts/e671efb00d233d04699b796e0495015fa4e73335.ttf;--shapers=ot --font-funcs=ot \
+         --direction=ttb --font-size=1000 --features=vkrn=1;",
+        DOWN,
+    ),
+    (
+        "../fonts/e671efb00d233d04699b796e0495015fa4e73335.ttf;--shapers=ot --font-funcs=ot \
+         --direction=ttb --font-size=1000 --features=vkrn[0:2];",
+        DOWN,
+    ),
+    (
+        "../fonts/e671efb00d233d04699b796e0495015fa4e73335.ttf;--shapers=ot --font-funcs=ot \
+         --direction=ttb --font-size=2000 --features=vkrn=1;",
+        DOWN,
+    ),
+    (
+        "../fonts/e671efb00d233d04699b796e0495015fa4e73335.ttf;--shapers=ot --font-funcs=ot \
+         --direction=ttb --font-size=2000 --features=vkrn[0:2];",
+        DOWN,
+    ),
+    (
+        "../fonts/3e5f05f2524819d989682a3ee8d8c108d06cc190.ttf;--shapers=ot --font-funcs=ot \
+         --direction=ttb --font-size=1000 --features=vkrn=1;",
+        DOWN,
+    ),
+    (
+        "../fonts/3e5f05f2524819d989682a3ee8d8c108d06cc190.ttf;--shapers=ot --font-funcs=ot \
+         --direction=ttb --font-size=1000 --features=vkrn[0:2];",
+        DOWN,
+    ),
+    (
+        "../fonts/3e5f05f2524819d989682a3ee8d8c108d06cc190.ttf;--shapers=ot --font-funcs=ot \
+         --direction=ttb --font-size=2000 --features=vkrn=1;",
+        DOWN,
+    ),
+    (
+        "../fonts/3e5f05f2524819d989682a3ee8d8c108d06cc190.ttf;--shapers=ot --font-funcs=ot \
+         --direction=ttb --font-size=2000 --features=vkrn[0:2];",
+        DOWN,
     ),
 ];
 
@@ -84,7 +148,7 @@ fn check(
         }
     }
     let native = native_direction(run.script);
-    if native.is_some_and(|native| native != run.direction)
+    if native.is_some_and(|native| native != run.direction && !run.direction.is_vertical())
         || features.iter().any(|feature| feature.range.is_some())
         || UNCUT.iter().any(|start| line.starts_with(start))
     {
@@ -116,8 +180,8 @@ fn check(
         let left = piece(run.range.start..middle, 0);
         let right = piece(middle..run.range.end, at);
         let pieces = match run.direction {
-            Direction::LeftToRight => [left, right].concat(),
-            Direction::RightToLeft => [right, left].concat(),
+            Direction::LeftToRight | Direction::TopToBottom => [left, right].concat(),
+            Direction::RightToLeft | Direction::BottomToTop => [right, left].concat(),
         };
         if pieces != whole {
             return Some(format!("breaks before {at}: {pieces:?} for {whole:?}"));

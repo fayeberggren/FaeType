@@ -453,9 +453,8 @@ units:
 | Vertical advance (`FaceInstance::vertical_advance`) | `vmtx`, moved by `VVAR` | As for the advance, with the top and bottom phantom points and `vmtx` |
 | Vertical origin (`FaceInstance::vertical_origin`), the height that vertical text hangs the glyph from, at half of its advance | `VORG`, moved by `VVAR`'s vertical-origin map | In a `glyf` face with `vmtx`, the top phantom point |
 
-Without `vmtx` each glyph advances from the descender to the ascender, and its
-origin puts its box in the middle of that. In a `CFF` face with `vmtx` but
-without `VORG` the origin lies `vmtx`'s bearing above the box.
+[Vertical runs](shaping/vertical.md#advances-and-origins) say what stands in for
+both in any other face.
 
 The phantom points are read without the outline. A composite's are those of its
 last `USE_MY_METRICS` component, so the read goes from component to component
@@ -3472,7 +3471,6 @@ These lines are not run. `tests/shaping/` lists them with their reasons:
 | Lines | Why not |
 |---|---|
 | `kerx`, `trak`, `mort`, and format 1 of `kern` | FæType does not read [these tables](#tables) |
-| Vertical and rotated text | Runs are horizontal |
 | CoreText, DirectWrite, Uniscribe, Graphite, kbts, macOS's fonts, and HarfBuzz's shaper without tables | They test another shaper |
 | Zawgyi, Arabic presentation forms, and lookups that `FeatureVariations` 1.1 varies | FæType [leaves them out](shaping/shaping.md#what-fætype-leaves-out) |
 | Cluster levels other than 0, synthetic slant and bold, and a glyph for variation sequences that the font lacks | They are options of HarfBuzz's program |

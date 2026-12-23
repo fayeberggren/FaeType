@@ -1,10 +1,10 @@
 # Shaping: the overview
 
 Shaping turns a run of characters in one face, script, language and direction
-into placed glyphs. Runs are horizontal, left to right or right to left. These
-documents state every rule of it. [The design](../design.md#shaping) says how
-the code carries them out, and the [module's
-documentation](../../src/shape/mod.rs) what a caller may rely on.
+into placed glyphs. A run goes from left to right or right to left, or down or up
+a vertical line. These documents state every rule of it. [The
+design](../design.md#shaping) says how the code carries them out, and the
+[module's documentation](../../src/shape/mod.rs) what a caller may rely on.
 
 | Read | For |
 |---|---|
@@ -12,6 +12,7 @@ documentation](../../src/shape/mod.rs) what a caller may rely on.
 | [`engine.md`](engine.md) | Lookups: `GSUB`, `GPOS`, `GDEF`, `kern`, their clusters and flags, the budget |
 | [`clusters-of-letters.md`](clusters-of-letters.md) | Indic, Khmer, Myanmar, the Universal Shaping Engine, Arabic, Syriac and the other joining scripts |
 | [`apple.md`](apple.md) | `morx` |
+| [`vertical.md`](vertical.md) | What is different in a vertical run, which the others leave aside |
 
 Most rules come from a page of a specification, which the text names. Where the
 pages are silent or leave a choice, the output of HarfBuzz 15.2.0 decides, so
@@ -52,7 +53,8 @@ the title of the section in the other documents, stands above the
 
 **Before and after** are meant in the order of the lookups: the order of the
 text, or its reverse where a run is shaped [against its
-script](run.md#directions). The output has the order of the page, left to right.
+script](run.md#directions). The output has the order of the page, left to right
+or top to bottom.
 
 **A cluster** is a number that each glyph carries: the place in the text of the
 first character that it came from. Glyphs of one cluster belong together.
@@ -150,7 +152,6 @@ bounded by the run and the font, and going through them is work.
 
 | Left out | What happens instead | Why |
 |---|---|---|
-| Vertical text | Runs are horizontal | FæType's lines are horizontal |
 | `mort`, `kerx`, `ankr`, `trak`, `feat`, formats 1 and 3 of `kern` | They are not read. A face without `GPOS` is positioned by its advances, by formats 0 and 2 of `kern` and by the outlines of its marks | `morx` took the place of `mort`. The others would position what `GPOS` does |
 | A caller's features in a run that `morx` serves | They change nothing | OpenType's tags do not map onto Apple's settings |
 | Arabic presentation forms for a font without joining features, and private-use glyphs for shifted Thai marks | They are not used | They make up for fonts older than the features |
@@ -191,7 +192,9 @@ Here HarfBuzz's output is not the reference. A comment that begins with
 | A run that spends its budget (W5) | It may differ by what was shaped before | What a face keeps saves work, and the budget counts work |
 | Number of subtables in a table (Q7, X14) | It has no limit | The bytes checked bound the time |
 | Places of Thai and Lao marks, 0F39 and 0FC6 [without `GPOS`](run.md#fallback-positions-of-marks) | Thai and Lao marks go by their script and `Indic_Positional_Category`, the other two by their class | Unicode says where they stand. A list of single characters is no rule |
-| Bounds of colour glyphs and of some CFF outlines, for the same | Those of the outline | One measure for every glyph |
+| Bounds of colour glyphs and of some CFF outlines, for the same and for [vertical origins](vertical.md#advances-and-origins) | Those of the outline | One measure for every glyph |
+| The way of a mark above without `GPOS`, in a [vertical run](vertical.md#positions) | It counts from the base | It is that of a horizontal run |
+| The context of a run from [bottom to top](vertical.md#directions) | It is turned round with the run | Letters join the ones beside them, and a break is safe where no flag is |
 | **Scripts** | | |
 | A run [against its script](run.md#directions) | It is turned round by the graphemes of UAX #29, and no character goes on from the one that follows its own in the text | A letter keeps its marks, its syllable and its caret |
 | A Hangul [tone mark](run.md#hangul) before its syllable | It doesn't sort among the marks of the letter before | It belongs to its syllable |

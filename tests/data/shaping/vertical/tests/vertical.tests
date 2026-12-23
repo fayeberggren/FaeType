@@ -1,0 +1,82 @@
+# vertical.md, Advances and origins: vmtx, its bearing above the box
+../fonts/metrics.ttf;--direction=ttb --show-flags;U+0061,U+0062;[a=0@-255,-540+0,-720|b=1@-260,-540+0,-740]
+# vertical.md, Advances and origins: VORG goes before the box
+../fonts/vorg.ttf;--direction=ttb --show-flags;U+0061,U+0062;[a=0@-255,-880+0,-720|b=1@-260,-700+0,-740]
+# vertical.md, Advances and origins: neither: the ink in the middle of the line
+../fonts/bare.ttf;--direction=ttb --show-flags;U+0061,U+0062,U+0020;[a=0@-255,-750+0,-1000|b=1@-260,-750+0,-1000|space=2@-460,-750+0,-1000]
+# vertical.md, Directions: text from top to bottom keeps its order, whatever its script; from bottom to top its graphemes are turned round and mirrored
+../fonts/directions.ttf;--direction=ttb --show-flags;U+0061,U+0301,U+0062;[a=0@-255,-540+0,-720|acute=0@-435,742+0|b=2@-260,-540+0,-740]
+../fonts/directions.ttf;--direction=btt --show-flags;U+0061,U+0301,U+0062;[b=2@-260,-540+0,-740|a=0@-255,-540+0,-720|acute=0@-435,742+0]
+../fonts/directions.ttf;--direction=ttb --show-flags;U+10900,U+10901;[alf=0@-480,-540+0,-1620|bet=1@-485,-540+0,-1640]
+../fonts/directions.ttf;--direction=btt --show-flags;U+10900,U+10901;[bet=1@-485,-540+0,-1640|alf=0@-480,-540+0,-1620]
+../fonts/directions.ttf;--direction=ttb --show-flags;U+0028,U+0061,U+0029;[u0028=0@-515,-540+0,-1760|a=1@-255,-540+0,-720|u0029=2@-520,-540+0,-1780]
+../fonts/directions.ttf;--direction=btt --show-flags;U+0028,U+0061,U+0029;[u0028=2@-515,-540+0,-1760|a=1@-255,-540+0,-720|u0029=0@-520,-540+0,-1780]
+# vertical.md, Features: what is on without being asked for
+../fonts/features.ttf;--direction=ttb --show-flags;U+0061,U+0062,U+0063,U+0064,U+0065,U+0066,U+0067,U+0068,U+0069,U+006A,U+006B,U+006C,U+006D,U+006E,U+006F,U+0070,U+0071,U+0072,U+0073,U+0074,U+0075,U+0076,U+0077,U+0078;[x1=0@-390,-540+0,-1260|x1=1@-390,-540+0,-1260|c=2@-265,-540+0,-760|x1=3@-390,-540+0,-1260|e=4@-275,-540+0,-800|f=5@-280,-540+0,-820|g=6@-285,-540+0,-840|h=7@-290,-540+0,-860|i=8@-295,-540+0,-880|x1=9@-390,-540+0,-1260|k=10@-305,-540+0,-920|l=11@-310,-540+0,-940|m=12@-315,-540+0,-960|x1=13@-390,-540+0,-1260|o=14@-325,-540+0,-1000|p=15@-330,-540+0,-1020|q=16@-335,-540+0,-1040|x1=17@-390,-540+0,-1260|s=18@-345,-540+0,-1080|t=19@-350,-540+0,-1100|u=20@-355,-540+0,-1120|v=21@-360,-540+0,-1140|w=22@-365,-540+0,-1160|x=23@-370,-540+0,-1180]
+../fonts/features.ttf;--direction=btt --show-flags;U+0061,U+0062,U+0063,U+0064,U+0065,U+0066,U+0067,U+0068,U+0069,U+006A,U+006B,U+006C,U+006D,U+006E,U+006F,U+0070,U+0071,U+0072,U+0073,U+0074,U+0075,U+0076,U+0077,U+0078;[x=23@-370,-540+0,-1180|w=22@-365,-540+0,-1160|v=21@-360,-540+0,-1140|u=20@-355,-540+0,-1120|t=19@-350,-540+0,-1100|s=18@-345,-540+0,-1080|x1=17@-390,-540+0,-1260|q=16@-335,-540+0,-1040|p=15@-330,-540+0,-1020|o=14@-325,-540+0,-1000|x1=13@-390,-540+0,-1260|m=12@-315,-540+0,-960|l=11@-310,-540+0,-940|k=10@-305,-540+0,-920|x1=9@-390,-540+0,-1260|i=8@-295,-540+0,-880|h=7@-290,-540+0,-860|g=6@-285,-540+0,-840|f=5@-280,-540+0,-820|e=4@-275,-540+0,-800|x1=3@-390,-540+0,-1260|c=2@-265,-540+0,-760|x1=1@-390,-540+0,-1260|x1=0@-390,-540+0,-1260]
+../fonts/features.ttf;--direction=ttb --show-flags --features=liga,vkrn,-vert;U+0061,U+0062,U+0063,U+0064,U+0065,U+0066,U+0067,U+0068,U+0069,U+006A,U+006B,U+006C,U+006D,U+006E,U+006F,U+0070,U+0071,U+0072,U+0073,U+0074,U+0075,U+0076,U+0077,U+0078;[x1=0@-390,-540+0,-1260|x1=1@-390,-540+0,-1260|c=2@-265,-540+0,-760|x1=3@-390,-540+0,-1260|e=4@-275,-540+0,-800|f=5@-280,-540+0,-820|g=6@-285,-540+0,-840|h=7@-290,-540+0,-860|x1=8@-390,-540+0,-1260|x1=9@-390,-540+0,-1260|k=10@-305,-540+0,-920|l=11@-310,-540+0,-940|m=12@-315,-540+0,-960|x1=13@-390,-540+0,-1260|o=14@-325,-540+0,-1000|p=15@-330,-540+0,-1020|q=16@-335,-540+0,-1040|r=17@-340,-540+0,-1060|s=18@-345,-540+0,-1080|x1=19@-390,-540+0,-1260|u=20@-355,-540+0,-1120|v=21@-360,-540+0,-1140|w=22@-365,-540+0,-1160|x=23@-370,-540+0,-1180]
+# vertical.md, Features: calt is off in Hangul too
+../fonts/features.ttf;--direction=ttb --show-flags --script=hang;U+0061,U+0062,U+0063,U+0064,U+0065,U+0066,U+0067,U+0068,U+0069,U+006A,U+006B,U+006C,U+006D,U+006E,U+006F,U+0070,U+0071,U+0072,U+0073,U+0074,U+0075,U+0076,U+0077,U+0078;[x1=0@-390,-540+0,-1260|x1=1@-390,-540+0,-1260|c=2@-265,-540+0,-760|x1=3@-390,-540+0,-1260|e=4@-275,-540+0,-800|f=5@-280,-540+0,-820|g=6@-285,-540+0,-840|h=7@-290,-540+0,-860|i=8@-295,-540+0,-880|x1=9@-390,-540+0,-1260|k=10@-305,-540+0,-920|l=11@-310,-540+0,-940|m=12@-315,-540+0,-960|x1=13@-390,-540+0,-1260|o=14@-325,-540+0,-1000|p=15@-330,-540+0,-1020|q=16@-335,-540+0,-1040|x1=17@-390,-540+0,-1260|s=18@-345,-540+0,-1080|t=19@-350,-540+0,-1100|u=20@-355,-540+0,-1120|v=21@-360,-540+0,-1140|w=22@-365,-540+0,-1160|x=23@-370,-540+0,-1180]
+../fonts/features.ttf;--direction=ttb --show-flags --script=hang --features=calt;U+0061,U+0062,U+0063,U+0064,U+0065,U+0066,U+0067,U+0068,U+0069,U+006A,U+006B,U+006C,U+006D,U+006E,U+006F,U+0070,U+0071,U+0072,U+0073,U+0074,U+0075,U+0076,U+0077,U+0078;[x1=0@-390,-540+0,-1260|x1=1@-390,-540+0,-1260|x1=2@-390,-540+0,-1260|x1=3@-390,-540+0,-1260|e=4@-275,-540+0,-800|f=5@-280,-540+0,-820|g=6@-285,-540+0,-840|h=7@-290,-540+0,-860|i=8@-295,-540+0,-880|x1=9@-390,-540+0,-1260|k=10@-305,-540+0,-920|l=11@-310,-540+0,-940|m=12@-315,-540+0,-960|x1=13@-390,-540+0,-1260|o=14@-325,-540+0,-1000|p=15@-330,-540+0,-1020|q=16@-335,-540+0,-1040|x1=17@-390,-540+0,-1260|s=18@-345,-540+0,-1080|t=19@-350,-540+0,-1100|u=20@-355,-540+0,-1120|v=21@-360,-540+0,-1140|w=22@-365,-540+0,-1160|x=23@-370,-540+0,-1180]
+# vertical.md, Features: vert counts in a font that lists it for another script only, and nothing else does
+../fonts/vert-elsewhere.ttf;--direction=ttb --show-flags;U+0061,U+0062;[x1=0@-390,-540+0,-1260|b=1@-260,-540+0,-740]
+../fonts/vert-elsewhere.ttf;--direction=ttb --show-flags --features=ccmp;U+0061,U+0062;[x1=0@-390,-540+0,-1260|b=1@-260,-540+0,-740]
+../fonts/vert-elsewhere.ttf;--direction=ttb --show-flags --features=-vert;U+0061,U+0062;[a=0@-255,-540+0,-720|b=1@-260,-540+0,-740]
+../fonts/vert-elsewhere.ttf;--direction=ltr --show-flags --features=vert;U+0061,U+0062;[a=0+510|b=1+520]
+# vertical.md, Features: with vrt2 both run, in the order of the lookups
+../fonts/vrt2.ttf;--direction=ttb --show-flags;U+0061,U+0062;[x1=0@-390,-540+0,-1260|x2=1@-395,-540+0,-1280]
+../fonts/vrt2.ttf;--direction=ttb --show-flags --features=vrt2;U+0061,U+0062;[x2=0@-395,-540+0,-1280|x2=1@-395,-540+0,-1280]
+# vertical.md, Features: letters that join from right to left stand apart
+../fonts/joining.ttf;--direction=ttb --show-flags;U+0628,U+0628,U+0628;[u0628=0@-555,-540+0,-1920|u0628=1@-555,-540+0,-1920|u0628=2@-555,-540+0,-1920]
+../fonts/joining-syrc.ttf;--direction=ttb --show-flags;U+0712,U+0712,U+0712;[u0712=0@-565,-540+0,-1960|u0712=1@-565,-540+0,-1960|u0712=2@-565,-540+0,-1960]
+# vertical.md, Features: and those of a script that Universal shapes join
+../fonts/joining-nko.ttf;--direction=ttb --show-flags;U+07CA,U+07CA,U+07CA;[x2=0@-395,-540+0,-1280|x3=1@-400,-540+0,-1300#1|x4=2@-405,-540+0,-1320#1]
+# vertical.md, Directions: in a run from bottom to top the text behind it stands above it
+../fonts/joining-nko.ttf;--direction=ttb --show-flags --unicodes-before=07CA;U+07CA,U+07CA;[x3=0@-400,-540+0,-1300|x4=1@-405,-540+0,-1320#1]
+../fonts/joining-nko.ttf;--direction=ttb --show-flags --unicodes-after=07CA;U+07CA,U+07CA;[x2=0@-395,-540+0,-1280|x3=1@-400,-540+0,-1300#1]
+# FæType's own: letters join the one that they stand beside, so that a break is safe where no flag is
+../fonts/joining-nko.ttf;--direction=btt --show-flags --unicodes-before=07CA;U+07CA,U+07CA;[x2=1@-395,-540+0,-1280#1|x3=0@-400,-540+0,-1300]
+# FæType's own: letters join the one that they stand beside, so that a break is safe where no flag is
+../fonts/joining-nko.ttf;--direction=btt --show-flags --unicodes-after=07CA;U+07CA,U+07CA;[x3=1@-400,-540+0,-1300#1|x4=0@-405,-540+0,-1320]
+# vertical.md, Features: a fraction reads downwards
+../fonts/fraction.ttf;--direction=ttb --show-flags;U+0031,U+2044,U+0032;[x1=0@-390,-540+0,-1260|u2044=1@-535,-540+0,-1840#1|x4=2@-405,-540+0,-1320#1]
+../fonts/fraction.ttf;--direction=btt --show-flags;U+0031,U+2044,U+0032;[x2=2@-395,-540+0,-1280#1|u2044=1@-535,-540+0,-1840#1|x3=0@-400,-540+0,-1300]
+# vertical.md, Positions: the fields of a value: x and y move the glyph, and the advance in y counts, down the line
+../fonts/values.ttf;--direction=ttb --show-flags --features=ss01;U+0061,U+0062;[a=0@-245,-520+0,-800|b=1@-260,-540+0,-740]
+../fonts/values.ttf;--direction=btt --show-flags --features=ss01;U+0061,U+0062;[b=1@-260,-540+0,-740|a=0@-245,-520+0,-800]
+../fonts/values.ttf;--direction=ttb --show-flags --features=ss02;U+0061,U+0062;[a=0@-255,-540+0,-820|b=1@-260,-540+0,-740]
+../fonts/values.ttf;--direction=ttb --show-flags --features=ss02 --font-ppem=10;U+0061,U+0062;[a=0@-255,-540+0,-920|b=1@-260,-540+0,-740]
+../fonts/values.ttf;--direction=ttb --show-flags --features=ss04 --font-ppem=10;U+0061,U+0062;[a=0@-255,-540+0,-720|b=1@-260,-540+0,-740]
+../fonts/values.ttf;--direction=ttb --show-flags --features=ss03;U+0061,U+0062,U+0061,U+0063,U+0061;[a=0@-255,-540+0,-750|b=1@-260,-540+0,-740#1|a=2@-255,-540+0,-720|c=3@-265,-540+0,-760|a=4@-255,-540+0,-720]
+../fonts/values.ttf;--direction=btt --show-flags --features=ss03;U+0061,U+0062,U+0061,U+0063,U+0061;[a=4@-255,-540+0,-720|c=3@-265,-540+0,-760|a=2@-255,-540+0,-750#1|b=1@-260,-540+0,-740|a=0@-255,-540+0,-720]
+# vertical.md, Positions: a join goes down the line
+../fonts/cursive.ttf;--direction=ttb --show-flags --features=ss01;U+0061,U+0061,U+0062,U+0063;[a=0@-255,-540+0,-600|a=1@-225,-480+0,-540#1|b=2@-255,-500+0,-700#1|c=3@-265,-540+0,-760]
+../fonts/cursive.ttf;--direction=btt --show-flags --features=ss01;U+0061,U+0061,U+0062,U+0063;[c=3@-265,-540+0,-760|b=2@-260,-540+0,-550#1|a=1@-220,-480+0,-540#1|a=0@-190,-480+0,-660]
+../fonts/cursive.ttf;--direction=ttb --show-flags --features=ss02;U+0061,U+0061,U+0062,U+0063;[a=0@-260,-540+0,-600|a=1@-230,-480+0,-540#1|b=2@-260,-500+0,-700#1|c=3@-265,-540+0,-760]
+../fonts/cursive.ttf;--direction=btt --show-flags --features=ss02;U+0061,U+0061,U+0062,U+0063;[c=3@-265,-540+0,-760|b=2@-325,-540+0,-550#1|a=1@-285,-480+0,-540#1|a=0@-255,-480+0,-660]
+# vertical.md, Positions: anchors meet, and a mark has no advance
+../fonts/anchors.ttf;--direction=ttb --show-flags;U+0061,U+006D,U+006E,U+0062;[a=0@-255,-540+0,-720|m=1@-105,770+0#1|n=2@-85,1050+0#1|b=3@-260,-540+0,-740]
+../fonts/anchors.ttf;--direction=btt --show-flags;U+0061,U+006D,U+006E,U+0062;[b=3@-260,-540+0,-740#1|n=2@-90,790+0#1|m=1@-100,800+0|a=0@-255,-540+0,-720]
+../fonts/anchors.ttf;--direction=ttb --show-flags;U+0061,U+006D,U+0062,U+006E;[a=0@-255,-540+0,-720|m=1@-105,770+0#1|b=2@-260,-540+0,-740|n=3@-90,790+0#1]
+../fonts/anchors.ttf;--direction=btt --show-flags;U+0061,U+006D,U+0062,U+006E;[n=3@-320,-540+0|b=2@-260,-540+0,-740#1|m=1@-100,800+0|a=0@-255,-540+0,-720]
+../fonts/anchors.ttf;--direction=ttb --show-flags --features=ss01;U+0061,U+006D;[a=0@-250,-534+0,-727|m=1@-105,783+0#1]
+../fonts/anchors.ttf;--direction=btt --show-flags --features=ss01;U+0061,U+006D;[m=1@-315,-540+0|a=0@-250,-534+0,-727]
+# vertical.md, Positions: a hidden glyph has neither an advance nor an offset along the line
+../fonts/hidden.ttf;--direction=ttb --show-flags --features=ss01;U+200C,U+0061,U+0062;[space=0@-465,0+0|a=1@-255,-540+0,-720|b=2@-260,-540+0,-740]
+../fonts/hidden.ttf;--direction=btt --show-flags --features=ss01;U+200C,U+0061,U+0062;[b=2@-260,-540+0,-740|a=1@-255,-540+0,-720|space=0@-465,0+0]
+# vertical.md, Positions: a space that the font lacks is as high as it is wide
+../fonts/hidden.ttf;--direction=ttb --show-flags;U+0061,U+2003,U+2006,U+3000,U+0062;[a=0@-255,-540+0,-720|u2003=1@-545,-540+0,-1880|u2006=2@-550,-540+0,-1900|u3000=3@-540,-540+0,-1860|b=4@-260,-540+0,-740]
+../fonts/spaces.ttf;--direction=ttb --show-flags;U+0061,U+2003,U+2009,U+0062;[a=0@-255,-540+0,-720|space=1@-460,-540+0,-1000|space=2@-460,-540+0,-200|b=3@-260,-540+0,-740]
+# vertical.md, Positions: without GPOS marks go by the outlines
+# FæType's own: the way of a mark counts from its base, as in a horizontal run
+../fonts/beside.ttf;--direction=ttb --show-flags;U+0061,U+0301,U+0323,U+0301,U+0062;[a=0@-255,-700+0,-720|below=0@-445,-542+0|acute=0@-435,582+0|acute=0@-435,1144+0|b=4@-260,-880+0,-740]
+# FæType's own: the way of a mark counts from its base, as in a horizontal run
+../fonts/beside.ttf;--direction=btt --show-flags;U+0061,U+0301,U+0323,U+0301,U+0062;[b=4@-260,-880+0,-740|a=0@-255,-700+0,-720|below=0@-445,-542+0|acute=0@-435,582+0|acute=0@-435,1144+0]
+# FæType's own: the way of a mark counts from its base, as in a horizontal run
+../fonts/beside.ttf;--direction=ttb --show-flags;U+0062,U+0301,U+0062,U+0301;[x1=0@-390,-880+0,-1260|acute=0@-630,942+0|acute=0@-240,942+0]
+# FæType's own: the way of a mark counts from its base, as in a horizontal run
+../fonts/beside.ttf;--direction=ttb --show-flags --script=hebr;U+0062,U+0301,U+0062,U+0301;[x1=0@-390,-880+0,-1260|acute=0@-240,942+0|acute=0@-630,942+0]
+# FæType's own: the way of a mark counts from its base, as in a horizontal run
+../fonts/beside.ttf;--direction=btt --show-flags;U+0062,U+0301,U+0062,U+0301;[x1=0@-390,-880+0,-1260|acute=0@-630,942+0|acute=0@-240,942+0]
+# FæType's own: the way of a mark counts from its base, as in a horizontal run
+../fonts/beside.ttf;--direction=btt --show-flags --script=hebr;U+0062,U+0301,U+0062,U+0301;[x1=0@-390,-880+0,-1260|acute=0@-240,942+0|acute=0@-630,942+0]

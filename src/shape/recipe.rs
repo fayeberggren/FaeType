@@ -38,11 +38,17 @@ pub(super) const fn plain(shaper: Shaper) -> Part {
 type Names = &'static [&'static [u8; 4]];
 
 /// What every run asks for in its last stage, but for `mark` and `mkmk`.
-#[rustfmt::skip]
-static EVERY_RUN: Ask = ask(&[
-    b"abvm", b"blwm", b"calt", b"ccmp", b"clig", b"curs", b"dist", b"kern", b"liga", b"locl",
-    b"rclt", b"rlig",
-], Reach::Whole, Joiners::SteppedOver);
+fn every_run(direction: Direction) -> Names {
+    #[rustfmt::skip]
+    let horizontal: Names = &[
+        b"abvm", b"blwm", b"calt", b"ccmp", b"clig", b"curs", b"dist", b"kern", b"liga", b"locl",
+        b"rclt", b"rlig",
+    ];
+    match direction.is_vertical() {
+        true => &[b"abvm", b"blwm", b"ccmp", b"locl", b"rlig", b"vert"],
+        false => horizontal,
+    }
+}
 
 /// Matches of these features go across syllables.
 pub(super) const fn ask(tags: Names, reach: Reach, joiners: Joiners) -> Ask {
@@ -121,11 +127,17 @@ impl Question {
             let table = tables[its].filter(|_| counts[its])?;
             System::find(&table, run.script, languages, records[its])
         });
-        let shaper = tags::shaper(run.script, systems[0].map(|system| system.tag));
+        let shaper = match tags::shaper(run.script, systems[0].map(|system| system.tag)) {
+            // Letters that join from right to left stand apart when upright.
+            Shaper::Arabic if run.direction.is_vertical() => Shaper::Default,
+            shaper => shaper,
+        };
         let mut wishes = Vec::new();
         if !features.is_empty() {
             let picks = checked.gsub.as_ref().is_some_and(|gsub| gsub.has_type_3);
-            wishes = wishes_of(features, &listed_in(&tables, &systems), picks);
+            let anyway = every_run(run.direction);
+            let listed = listed_in(&tables, &systems, run.direction);
+            wishes = wishes_of(features, &listed, anyway, picks);
         }
         let default = morx || shaper == Shaper::Default;
         Question {
@@ -140,11 +152,13 @@ impl Question {
     }
 }
 
-/// The direction that the lookups of `run` go in. O(1), and O(characters) where a
-/// right-to-left script is asked for left to right.
+/// The direction that the lookups of `run` go in, down any vertical line
+/// (`vertical.md`, Directions). O(1), and O(characters) where a right-to-left
+/// script is asked for left to right.
 pub(super) fn shaped(run: &Run) -> Direction {
     let as_asked = || digits_without_letters(&run.text[run.range.clone()]);
     match (native_direction(run.script), run.direction) {
+        (_, asked) if asked.is_vertical() => Direction::TopToBottom,
         (Some(Direction::RightToLeft), asked @ Direction::LeftToRight) if as_asked() => asked,
         (native, asked) => native.unwrap_or(asked),
     }
@@ -190,18 +204,29 @@ fn tables(font: Font<'_>) -> [Option<Table<'_>>; 2] {
 /// one, and its number in `GSUB` or `GPOS`.
 type Listed = (Tag, bool, [Option<u16>; 2]);
 
-/// All of them, in the order of the tables. O(features).
-fn listed_in(tables: &[Option<Table>; 2], systems: &[Option<System>; 2]) -> Vec<Listed> {
+/// All of them, in the order of the tables, and behind those of the language
+/// system for a vertical run the first `vert` of any (`vertical.md`, Features).
+/// O(features).
+fn listed_in(
+    tables: &[Option<Table>; 2],
+    systems: &[Option<System>; 2],
+    direction: Direction,
+) -> Vec<Listed> {
     let mut listed = Vec::new();
-    for (number, its) in tables.iter().zip(systems).enumerate() {
-        let (Some(table), Some(system)) = its else {
+    for (number, (table, system)) in tables.iter().zip(systems).enumerate() {
+        let Some(table) = table else {
             continue;
         };
-        let script = table.script(system.script);
-        let language = script.and_then(|script| script.language(system.language));
+        let language = system.and_then(|system| {
+            let script = table.script(system.script).ok()?;
+            script.language(system.language).ok()
+        });
         let language = language.unwrap_or(LangSys::EMPTY);
+        let vert = || table.find_feature(Tag::new(b"vert"));
+        let vert = direction.is_vertical().then(vert).flatten();
         let features = language.features().map(|feature| (feature, false));
-        for (feature, required) in features.chain([(language.required, true)]) {
+        let others = [(language.required, true)].into_iter();
+        for (feature, required) in features.chain(others.chain(vert.map(|its| (its, false)))) {
             if feature < table.feature_count()
                 && let Ok(tag) = table.feature_tag(feature)
             {
@@ -213,9 +238,10 @@ fn listed_in(tables: &[Option<Table>; 2], systems: &[Option<System>; 2]) -> Vec<
     listed
 }
 
-/// What `features` come to in a font that has those `listed`. `picks`: whether
-/// it has alternates to pick from. O((requests + listed) × log requests).
-fn wishes_of(features: &[Feature], listed: &[Listed], picks: bool) -> Vec<Wish> {
+/// What `features` come to in a font that has those `listed`, for a run that
+/// asks for some `anyway`. `picks`: whether the font has alternates to pick
+/// from. O((requests + listed) × log requests).
+fn wishes_of(features: &[Feature], listed: &[Listed], anyway: Names, picks: bool) -> Vec<Wish> {
     let mut order: Vec<usize> = (0..features.len()).collect();
     order.sort_by_key(|&number| features[number].tag);
     // With the number of the last request, and whether the font has it.
@@ -246,7 +272,7 @@ fn wishes_of(features: &[Feature], listed: &[Listed], picks: bool) -> Vec<Wish> 
     wishes.retain(|(_, has, wish)| {
         // What is so anyway only shows where values are compared.
         let idle = wish.whole == Some(1) && wish.ranged.is_empty();
-        let idle = !picks && idle && EVERY_RUN.tags.contains(&&wish.tag.0);
+        let idle = !picks && idle && anyway.contains(&&wish.tag.0);
         *has && !idle && wish.tag != REQUIRED
     });
     wishes.sort_unstable_by_key(|its| its.0);
@@ -308,13 +334,15 @@ fn wants_of<'a>(question: &'a Question, part: &Part, listed: &[Listed]) -> Vec<W
     let (whole, picked): (Names, Names) = match question.requested {
         Direction::LeftToRight => (&[b"ltra", b"ltrm"], &[b"frac", b"numr", b"dnom"]),
         Direction::RightToLeft => (&[b"rtla"], &[b"frac", b"numr", b"dnom", b"rtlm"]),
+        Direction::TopToBottom | Direction::BottomToTop => (&[], &[b"frac", b"numr", b"dnom"]),
     };
+    let plain = ask(every_run(question.requested), Whole, SteppedOver);
     let every = [
         (0, 1, ask(&[b"rvrn", &REQUIRED.0], Whole, SteppedOver)),
         (1, 1, ask(whole, Whole, SteppedOver)),
         (1, 1, ask(picked, Picked, SteppedOver)),
         (1, DRAWN, ask(&[b"rand"], Whole, SteppedOver)),
-        (last, 1, EVERY_RUN),
+        (last, 1, plain),
         (last, 1, ask(&[b"mark", b"mkmk"], Whole, ZwjSeen)),
     ];
     let mut wants = Vec::new();
@@ -337,11 +365,11 @@ fn wants_of<'a>(question: &'a Question, part: &Part, listed: &[Listed]) -> Vec<W
         }
     }
     for wish in (1..).zip(&question.wishes) {
-        add(wish.1.tag, last, 0, EVERY_RUN, Some(wish), [None; 2]);
+        add(wish.1.tag, last, 0, plain, Some(wish), [None; 2]);
     }
     for &(tag, required, features) in listed {
         let tag = if required { REQUIRED } else { tag };
-        add(tag, last, 0, EVERY_RUN, None, features);
+        add(tag, last, 0, plain, None, features);
     }
     // Of a language system's features with one tag the first counts.
     wants.sort_by_key(|want| want.tag);
@@ -359,6 +387,10 @@ fn wants_of<'a>(question: &'a Question, part: &Part, listed: &[Listed]) -> Vec<W
     for want in &mut wants {
         if Some(want.stage) == calt {
             want.stage = last;
+        }
+        // Down a line it is off, though Hangul asks for it.
+        if question.requested.is_vertical() && want.tag.0 == *b"calt" {
+            want.value = 0;
         }
         if let Some((_, on)) = part.fixed.iter().find(|its| *its.0 == want.tag.0) {
             (want.wish, want.value) = (None, u32::from(*on));
@@ -421,22 +453,24 @@ fn settings_of(wants: &[Want]) -> (Vec<Setting>, u32) {
 /// A stage, a lookup, and the place of a feature that names it among the wants.
 type Named = (u16, u16, u32);
 
-/// The lookups that `wants` name in table `number`, in the order in which they
-/// run, `room` at most. O(n log n) for them and the variations.
+/// The lookups that `wants` name in table `number`, whose `record` of the
+/// feature variations holds, in the order in which they run, `room` at most.
+/// O(n log n) for them and the variations.
 fn lookups_of(
     number: usize,
-    table: Option<(Table, System)>,
+    table: Option<Table>,
+    record: Option<u32>,
     lookups: &Lookups,
     wants: &[Want],
     mut room: usize,
 ) -> Vec<Named> {
     let mut named = Vec::new();
-    let Some((table, system)) = table else {
+    let Some(table) = table else {
         return named;
     };
     // Of a feature that is replaced twice the first counts.
     let mut replaced: Vec<(u16, Option<layout::Feature>)> = Vec::new();
-    if let (Some(variations), Some(record)) = (table.feature_variations(), system.record) {
+    if let (Some(variations), Some(record)) = (table.feature_variations(), record) {
         replaced.extend(variations.substitutions(record));
         replaced.sort_by_key(|its| its.0);
     }
@@ -492,13 +526,15 @@ impl Recipe {
         let hebrew = places.is_some_and(|system| system.tag.0 == *b"hebr");
         let gpos = checked.gpos.is_some() && (shaper != Hebrew || question.morx || hebrew);
         let systems = [substitutes, places.filter(|_| gpos)];
-        let tables = tables(font);
-        let listed = listed_in(&tables, &systems);
+        let [gsub, places] = tables(font);
+        let tables = [gsub, places.filter(|_| gpos)];
+        let listed = listed_in(&tables, &systems, question.requested);
 
         let falls_back = matches!(shaper, Default | Arabic | Hangul | Hebrew);
         let kerns = |its: &Listed| its.0.0 == *b"kern" && !its.1 && its.2[1].is_some();
         // Who asks for the table `kern` first has it checked.
-        let kern = match falls_back && !listed.iter().any(kerns) {
+        let vertical = question.shaped.is_vertical();
+        let kern = match falls_back && !vertical && !listed.iter().any(kerns) {
             true => checked.kern(&font),
             false => None,
         };
@@ -538,13 +574,19 @@ impl Recipe {
             !want.settings.is_empty()
         });
         wants.sort_by_key(|want| Reverse(want.turn()));
-        let none = Lookups::default();
+        let (none, records) = (Lookups::default(), records(instance));
         for (number, lookups) in [&checked.gsub, &checked.gpos].into_iter().enumerate() {
             recipe.placing = recipe.entries.len() as u16;
             let lookups = lookups.as_ref().unwrap_or(&none);
-            let table = tables[number].zip(systems[number]);
             let room = usize::from(u16::MAX - recipe.placing);
-            let named = lookups_of(number, table, lookups, &wants, room);
+            let named = lookups_of(
+                number,
+                tables[number],
+                records[number],
+                lookups,
+                &wants,
+                room,
+            );
             let picks = number == 0 && lookups.has_type_3;
             recipe.enter(number == 1, &named, &wants, picks);
         }
@@ -697,8 +739,8 @@ fn fractions(job: &mut Job) {
     }
     let [frac, numr, dnom] = [frac, numr, dnom].map(|switch| switch.unwrap_or(0));
     let (before, after) = match job.recipe.shaped {
-        Direction::LeftToRight => (numr, dnom),
         Direction::RightToLeft => (dnom, numr),
+        _ => (numr, dnom),
     };
     let is_digit = |job: &Job, place: &Place| {
         get(job.row[*place].character).general_category == GeneralCategory::Nd

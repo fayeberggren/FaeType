@@ -183,7 +183,7 @@ impl<'a> Maker<'a> {
     pub fn new(job: &Job<'a>) -> Maker<'a> {
         Maker {
             face: job.instance.face(),
-            advances: job.instance.advances(),
+            advances: job.advances(),
             work: job.work,
             gdef: job.gdef,
             kind: job.recipe.part.kind,

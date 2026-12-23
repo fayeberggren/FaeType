@@ -8,9 +8,9 @@
 //!
 //! Files and lines outside what FæType implements or shapes are listed in
 //! `EXCLUDED` and by option, each with its reason, and are counted apart
-//! from passes: the tables FæType does not read, vertical and rotated
-//! layout, other shaping backends, HarfBuzz output options, Zawgyi, and
-//! Arabic presentation-form fallback, as `docs/design.md` excludes them.
+//! from passes: the tables FæType does not read, other shaping backends,
+//! HarfBuzz output options, Zawgyi, and Arabic presentation-form fallback, as
+//! `docs/design.md` excludes them.
 //! Of the glyph flags only `unsafe to break` is compared: FæType keeps
 //! neither `unsafe to concat` nor `safe to insert tatweel`.
 //! FæType shapes in font units; at `--font-size`, the
@@ -47,8 +47,6 @@ const EXCLUDED: &[(&str, &str)] = &[
         "kern format 1 is not read (design.md, Tables)",
     ),
     ("MORT-1.tests", "mort is not read (design.md, Tables)"),
-    ("vertical.tests", "vertical layout (design.md, Tests)"),
-    ("rotation.tests", "rotated layout (design.md, Tests)"),
     (
         "coretext.tests",
         "another shaping backend (design.md, Tests)",
@@ -170,10 +168,6 @@ const EXCLUDED_OPTIONS: &[(&str, &str)] = &[
     ),
     ("--font-slant", "a HarfBuzz output option (synthetic slant)"),
     ("--font-bold", "a HarfBuzz output option (synthetic bold)"),
-    ("--direction=t", "vertical layout (design.md, Tests)"),
-    ("--direction=b", "vertical layout (design.md, Tests)"),
-    ("--direction=T", "vertical layout (design.md, Tests)"),
-    ("--direction=B", "vertical layout (design.md, Tests)"),
 ];
 
 /// The names of `face`'s glyphs as `hb-shape` prints them, `gidN` for one it
@@ -459,7 +453,12 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str, checked: bool) -> Outcome
     let input = code_points(input);
     let mut options = Options::default();
     let mut feature_text = Vec::new();
-    for option in split_options(option_text) {
+    let mut words = split_options(option_text).into_iter();
+    while let Some(mut option) = words.next() {
+        if option == "--variations" {
+            // Its value is the next word.
+            option = format!("{option}={}", words.next().unwrap_or_default());
+        }
         let (name, value) = option.split_once('=').unwrap_or((option.as_str(), ""));
         match name {
             "--features" => feature_text.push(value.to_string()),
@@ -478,10 +477,12 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str, checked: bool) -> Outcome
                 }
             }
             "--direction" => {
-                options.direction = Some(match value {
-                    "ltr" | "l" | "LTR" | "L" => Direction::LeftToRight,
-                    "rtl" | "r" | "RTL" | "R" => Direction::RightToLeft,
-                    other => return Outcome::Skip(format!("direction {other}")),
+                options.direction = Some(match value.to_ascii_lowercase().get(..1) {
+                    Some("l") => Direction::LeftToRight,
+                    Some("r") => Direction::RightToLeft,
+                    Some("t") => Direction::TopToBottom,
+                    Some("b") => Direction::BottomToTop,
+                    _ => return Outcome::Fail(format!("direction {value}")),
                 })
             }
             "--language" => options.language = value.to_string(),
@@ -679,7 +680,10 @@ pub fn run() -> ExitCode {
         (Vec::new(), Vec::new(), HashMap::<String, usize>::new());
     let own = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/shaping");
     let theirs = ["in-house", "aots", "text-rendering-tests"].map(|suite| (&data, suite));
-    let ours = ["engine", "rules", "run", "letters", "more", "apple"].map(|suite| (&own, suite));
+    let ours = [
+        "engine", "rules", "run", "letters", "more", "apple", "vertical",
+    ]
+    .map(|suite| (&own, suite));
     for (data, suite) in theirs.into_iter().chain(ours) {
         let tests = data.join(suite).join("tests");
         let Ok(entries) = fs::read_dir(&tests) else {

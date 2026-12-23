@@ -244,11 +244,11 @@ impl Maker {
     fn value(&mut self, fields: u16) -> Vec<Part> {
         let field = |bit: u16| match fields >> bit & 1 {
             0 => None,
-            _ if bit == 6 && self.one_in(3) => Some(Part::from(table![9, 12, 1, 0x5555])),
-            _ if bit == 6 && self.one_in(2) => {
+            _ if bit >= 6 && self.one_in(3) => Some(Part::from(table![9, 12, 1, 0x5555])),
+            _ if bit >= 6 && self.one_in(2) => {
                 Some(Part::from(table![0, self.below(4) as u16, 0x8000]))
             }
-            _ if bit == 6 => Some(Part::from(0)),
+            _ if bit >= 6 => Some(Part::from(0)),
             _ => Some(Part::from(self.one_of(&[0, 0, 10, 65_526, 300, 32_600]))),
         };
         (0..8).filter_map(field).collect()
@@ -269,7 +269,9 @@ impl Maker {
         let glyphs = self.different();
         let covered = Part::from(self.coverage(&glyphs));
         let mut parts = vec![Part::from(1), covered];
-        let fields = self.one_of(&[4, 4, 4, 5, 0x44, 0]);
+        let across = self.one_of(&[4, 4, 4, 5, 0x44, 0]);
+        // The same in `y`, for vertical runs.
+        let fields = across | across << self.below(2);
         match kind {
             1 => {
                 parts.push(Part::from(fields));
@@ -562,8 +564,8 @@ fn shaped(
 
 fn run(text: &str, size: u16, direction: Direction) -> Run<'_> {
     let script = match direction {
-        Direction::LeftToRight => Script::Latin,
         Direction::RightToLeft => Script::Phoenician,
+        _ => Script::Latin,
     };
     let range = 0..text.len();
     Run {
@@ -606,7 +608,11 @@ fn nearly_numbered(make: &mut Maker, recipe: &Recipe) -> Box<Held> {
 fn compare(number: u64) -> usize {
     let mut make = Maker::new(number);
     let font = make.font();
-    let direction = make.one_of(&[Direction::LeftToRight, Direction::RightToLeft]);
+    let direction = make.one_of(&[
+        Direction::LeftToRight,
+        Direction::RightToLeft,
+        Direction::TopToBottom,
+    ]);
     let mut features = vec![Feature {
         range: make.one_of(&[None, None, Some(1..5)]),
         ..Feature::new(b"ss02", 1)

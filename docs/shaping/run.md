@@ -19,11 +19,11 @@ units per em, and all lengths are integers in font units.
 
 ## The result
 
-- **Order.** Glyphs come out in the order of the page, left to right. Text
-  shaped right to left is reversed whole at the end, so a mark stands before its
-  base in the output. `H`
-- **Clusters.** They rise in the output of a left-to-right request and fall in
-  that of a right-to-left one, never both.
+- **Order.** Glyphs come out in the order of the page, left to right or top to
+  bottom. Text shaped right to left is reversed whole at the end, so a mark
+  stands before its base in the output. `H`
+- **Clusters.** They rise in the output of a left-to-right or top-to-bottom
+  request and fall in that of any other, never both.
 - **Flags.** After everything else, all adjacent glyphs of one cluster take the
   flag that any one of them has. `H`
 - **Empty.** An empty run, and a run whose every glyph is removed, give no
@@ -46,6 +46,9 @@ script](#directions).
 The first character of the run starts a grapheme whatever it is.
 
 ## Directions
+
+This section is about horizontal runs. [`vertical.md`](vertical.md#directions)
+has the others.
 
 **Native directions.** These scripts are right to left by the direction that UAX #9
 gives their letters: Adlm Arab Armi Avst Chrs Cprt Elym Gara Hatr Hebr Khar Lydi
@@ -233,6 +236,9 @@ placed marks still follows the script.
 ## Features
 
 ### What is on
+
+In a horizontal run, that is, and [`vertical.md`](vertical.md#features) has the
+others:
 
 | Feature | On for | Kind of rule |
 |---|---|---|

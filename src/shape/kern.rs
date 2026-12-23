@@ -60,8 +60,8 @@ fn is_stepped_over(record: &Record) -> bool {
 impl Line {
     fn place(&self, step: usize) -> Place {
         match self.shaped {
-            Direction::LeftToRight => step,
             Direction::RightToLeft => self.count - 1 - step,
+            _ => step,
         }
     }
 

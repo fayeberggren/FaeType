@@ -29,8 +29,8 @@ use crate::unicode::props::Script;
 /// The glyphs of a run in the order of the page.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShapedRun {
-    /// Their clusters rise if the run was asked for from left to right, and fall
-    /// if it was from right to left.
+    /// Their clusters rise if the run was asked for from left to right or top to
+    /// bottom, and fall if it was from right to left or bottom to top.
     pub glyphs: Vec<ShapedGlyph>,
     /// The font units that an em has.
     pub units_per_em: u16,
@@ -490,6 +490,13 @@ mod tests {
         Some(start..start + number(12 + 16 * at + 12))
     }
 
+    const DIRECTIONS: [Direction; 4] = [
+        Direction::LeftToRight,
+        Direction::RightToLeft,
+        Direction::TopToBottom,
+        Direction::BottomToTop,
+    ];
+
     fn any_run<'a>(random: &mut Random, text: &'a str) -> Run<'a> {
         let mut below = |end: usize| random.below(end as u64) as usize;
         // Most of them are ranges of the text.
@@ -518,20 +525,21 @@ mod tests {
             range: ends[0]..ends[1],
             script: scripts[below(scripts.len())],
             language: ["", "en", "tr", "sr-Cyrl", "x-hbot-41424344"][below(5)],
-            direction: [Direction::LeftToRight, Direction::RightToLeft][below(2)],
+            direction: DIRECTIONS[below(4)],
             size: [0, 12, 65_535][below(3)],
         }
     }
 
     fn any_feature(random: &mut Random) -> Feature {
         let tags = [
-            b"kern", b"liga", b"half", b"calt", b"rand", b"frac", b"mark", b"test",
+            b"kern", b"liga", b"half", b"calt", b"rand", b"frac", b"mark", b"test", b"vert",
+            b"vkrn",
         ];
         let mut below = |end: u64| random.below(end) as u32;
         Feature {
             range: [None, Some(below(40)..below(40)), Some(0..u32::MAX)][below(3) as usize].clone(),
             ..Feature::new(
-                tags[below(8) as usize],
+                tags[below(10) as usize],
                 [0, 1, 2, u32::MAX][below(4) as usize],
             )
         }
@@ -600,8 +608,8 @@ mod tests {
                 assert!(is_run || glyphs.is_empty(), "{path:?} {run:?}");
                 assert!(glyphs.iter().all(sound), "{path:?} {run:?}");
                 let ordered = glyphs.is_sorted_by(|one, next| match run.direction {
-                    Direction::LeftToRight => one.cluster <= next.cluster,
-                    Direction::RightToLeft => one.cluster >= next.cluster,
+                    Direction::LeftToRight | Direction::TopToBottom => one.cluster <= next.cluster,
+                    Direction::RightToLeft | Direction::BottomToTop => one.cluster >= next.cluster,
                 });
                 assert!(ordered, "{path:?} {run:?} {glyphs:?}");
             }

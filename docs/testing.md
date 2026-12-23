@@ -302,6 +302,7 @@ fonts have a few glyphs each:
 | `engine`, `rules` | [`engine.md`](shaping/engine.md) | `make.lua` there |
 | `apple` | [`apple.md`](shaping/apple.md) | `make.lua` there |
 | `more` | More of `engine.md`, `run.md`, and `clusters-of-letters.md` | `make.lua` there |
+| `vertical` | [`vertical.md`](shaping/vertical.md) | `make.lua` there |
 | `run` | [`run.md`](shaping/run.md), also with fonts of HarfBuzz's test data | Hand |
 | `letters` | [`clusters-of-letters.md`](shaping/clusters-of-letters.md) | Hand |
 

@@ -93,6 +93,11 @@ impl<'a> Table<'a> {
         record_data(self.features, index).and_then(Feature::new)
     }
 
+    /// The first feature with `tag`, of any script. O(f).
+    pub fn find_feature(&self, tag: Tag) -> Option<u16> {
+        (0..self.feature_count()).find(|&index| self.feature_tag(index) == Ok(tag))
+    }
+
     /// The `FeatureVariations` table, if any.
     pub fn feature_variations(&self) -> Option<FeatureVariations<'a>> {
         self.variations.map(|data| FeatureVariations { data })

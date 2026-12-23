@@ -10,10 +10,10 @@
 //! arguments give the same one on every thread, whatever was shaped before.
 //! Only a run that spends its work may come out otherwise (W5 of `engine.md`).
 //!
-//! The glyphs of a [`ShapedRun`] stand in the order of the page, left to right.
-//! Adjacent glyphs of one cluster belong together, and the cluster's characters
-//! reach to the start of the next one. The first characters of a run may have no
-//! glyph.
+//! The glyphs of a [`ShapedRun`] stand in the order of the page, left to right
+//! or top to bottom. Adjacent glyphs of one cluster belong together, and the
+//! cluster's characters reach to the start of the next one. The first characters
+//! of a run may have no glyph.
 //!
 //! # Breaking lines
 //!
@@ -78,7 +78,7 @@ use self::row::Row;
 use self::script::indic;
 use self::sieve::Sieve;
 use self::work::Work;
-use crate::face::{FaceInstance, Scratch};
+use crate::face::{Advances, FaceInstance, Scratch};
 use crate::tables::Tag;
 use crate::tables::layout::{Gdef, coverage, flag, glyph_class};
 use crate::unicode::props::Script;
@@ -87,10 +87,22 @@ use crate::unicode::props::Script;
 /// farther away counts.
 pub const CONTEXT: usize = 5;
 
+/// The direction that a run is read in. In a vertical one every character stands
+/// upright (`vertical.md`). What a vertical line sets on its side, such as
+/// Latin, is a horizontal run, and whoever lays out the line turns its glyphs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Direction {
     LeftToRight,
     RightToLeft,
+    TopToBottom,
+    /// That of text from right to left in a vertical line.
+    BottomToTop,
+}
+
+impl Direction {
+    pub fn is_vertical(self) -> bool {
+        matches!(self, Direction::TopToBottom | Direction::BottomToTop)
+    }
 }
 
 /// A feature set to `value`: 0 is off, and any other is on or picks an
@@ -136,15 +148,20 @@ pub struct Run<'a> {
     pub size: u16,
 }
 
-/// A glyph of the result, in font units, y upwards.
+/// A glyph of the result, in font units, x to the right and y upwards.
+///
+/// The pen draws the glyph's own origin at its offset from itself, and moves on
+/// by the advance. In a vertical run it goes down the middle of the line, on
+/// which the glyph's horizontal advance is centred.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShapedGlyph {
     /// One that the font lacks has the advance 0.
     pub glyph: u16,
     /// Bytes from the run's start to the first character of its cluster.
     pub cluster: u32,
+    /// 0 in a vertical run.
     pub x_advance: i32,
-    /// Always 0.
+    /// 0 in a horizontal run, and else negative, as the pen goes down.
     pub y_advance: i32,
     pub x_offset: i32,
     pub y_offset: i32,
@@ -600,7 +617,7 @@ struct Recipe {
     shaper: Shaper,
     /// The script tag that `GSUB` chose.
     tag: Option<Tag>,
-    /// The direction that the lookups run in.
+    /// The direction that the lookups run in, never from bottom to top.
     shaped: Direction,
     /// In the order they run, 65.535 at most.
     entries: Vec<Entry>,
@@ -726,7 +743,8 @@ struct Job<'a> {
     /// What stands around the glyph of the try at work, for each side of a rule.
     lines: [Line; 3],
     /// The result: from the start of placing on, a glyph for each record, in
-    /// the same order.
+    /// the same order. Until [`position::settle`] a vertical run stands on a page
+    /// turned a quarter, so that its line goes to the right.
     placed: Vec<ShapedGlyph>,
     /// What those glyphs hang and sit on.
     links: Links<'a>,
@@ -781,6 +799,11 @@ impl<'a> Job<'a> {
             held: None,
             learning: work.share(),
         }
+    }
+
+    /// Those along the line.
+    fn advances(&self) -> Advances<'a> {
+        self.instance.advances(self.recipe.shaped.is_vertical())
     }
 
     /// The table of the entry at work.

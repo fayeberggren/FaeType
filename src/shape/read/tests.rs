@@ -197,6 +197,7 @@ impl Reading {
         self.direction = match self.recipe.shaped {
             Direction::LeftToRight => Direction::RightToLeft,
             Direction::RightToLeft => Direction::LeftToRight,
+            _ => Direction::BottomToTop,
         };
         self
     }

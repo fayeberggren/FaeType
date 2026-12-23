@@ -5,13 +5,13 @@ use std::ops::Range;
 
 use super::position::advance;
 use super::row::Row;
-use super::{Direction, Home, Job, Place, Record, Work};
+use super::{Direction, Home, Job, Place, Record, Work, native_direction};
 use crate::face::{Extents, FaceInstance, Scratch};
 use crate::tables::layout::glyph_class;
 use crate::unicode::props::{self, GeneralCategory, IndicPositionalCategory, Script};
 
-/// Places the marks of the run. O(glyphs), and an outline to load for each mark
-/// and for each base of one, by [`ink`].
+/// Places the marks of the run, whose page is turned back. O(glyphs), and an
+/// outline to load for each mark and for each base of one, by [`ink`].
 pub(super) fn beside(job: &mut Job) {
     let count = job.row.len();
     // Before the first base a hidden glyph is one too.
@@ -62,11 +62,18 @@ fn place_group(job: &mut Job, group: Range<Place>) {
     let whole = bounds(job, base);
     let gap = i64::from(job.instance.face().units_per_em() / 16);
     let shaped = job.recipe.shaped;
-    // How far the pen is from the base's origin where the next glyph begins.
-    let mut pen = match shaped {
-        Direction::LeftToRight => i64::from(job.placed[base].x_advance),
-        Direction::RightToLeft => 0,
+    // From which side a ligature has its letters.
+    let side = match job.run.direction {
+        asked if asked.is_vertical() => native_direction(job.run.script),
+        asked => Some(asked),
     };
+    // How far the pen is from the base's origin where the next glyph begins.
+    let its = &job.placed[base];
+    let mut pen = [-i64::from(its.x_offset), -i64::from(its.y_offset)];
+    if shaped != Direction::RightToLeft {
+        pen[0] += i64::from(its.x_advance);
+        pen[1] += i64::from(its.y_advance);
+    }
     // What the last mark was put on, and what it left for one like it.
     let mut last = None;
     for place in base + 1..group.end {
@@ -74,7 +81,7 @@ fn place_group(job: &mut Job, group: Range<Place>) {
         let placed = &mut job.placed[place];
         match (whole, spot(record.character)) {
             (Some(whole), Some(spot)) => {
-                let slice = slice(letters, record.home, job.run.direction);
+                let slice = slice(letters, record.home, side);
                 let mut bounds = match last {
                     Some((like, bounds)) if like == (spot, slice) => bounds,
                     _ => whole.slice(slice),
@@ -82,22 +89,26 @@ fn place_group(job: &mut Job, group: Range<Place>) {
                 let ink = ink(job.instance, record.glyph, job.work, job.scratch);
                 let [x, y] = ink.map_or([0; 2], |ink| bounds.put(spot, ink, gap, shaped));
                 last = Some(((spot, slice), bounds));
-                placed.x_advance = 0;
-                placed.x_offset = narrow(x - pen);
-                placed.y_offset = narrow(y);
+                (placed.x_advance, placed.y_advance) = (0, 0);
+                placed.x_offset = narrow(x - pen[0]);
+                placed.y_offset = narrow(y - pen[1]);
             }
             (None, _) if category(record) == GeneralCategory::Mn => {
-                if shaped == Direction::LeftToRight {
+                if shaped != Direction::RightToLeft {
                     placed.x_offset = placed.x_offset.saturating_sub(placed.x_advance);
+                    placed.y_offset = placed.y_offset.saturating_sub(placed.y_advance);
                 }
-                placed.x_advance = 0;
+                (placed.x_advance, placed.y_advance) = (0, 0);
             }
             _ => {}
         }
-        pen += match shaped {
-            Direction::LeftToRight => i64::from(placed.x_advance),
-            Direction::RightToLeft => -i64::from(placed.x_advance),
-        };
+        match shaped {
+            Direction::RightToLeft => pen[0] -= i64::from(placed.x_advance),
+            _ => {
+                pen[0] += i64::from(placed.x_advance);
+                pen[1] += i64::from(placed.y_advance);
+            }
+        }
     }
 }
 
@@ -118,15 +129,15 @@ fn narrow(units: i64) -> i32 {
 
 /// The number, from the left, of the slice that a mark goes to, and how many
 /// there are: one for each letter of a ligature, and one of any other base.
-fn slice(base: Home, mark: Home, requested: Direction) -> [i64; 2] {
+fn slice(base: Home, mark: Home, side: Option<Direction>) -> [i64; 2] {
     let count = base.letters.max(1);
     let letter = match mark.is_home() && mark.ligature == base.ligature {
         true => mark.letter.clamp(1, count),
         false => count,
     };
-    let number = match requested {
-        Direction::LeftToRight => letter - 1,
-        Direction::RightToLeft => count - letter,
+    let number = match side {
+        Some(Direction::RightToLeft) => count - letter,
+        _ => letter - 1,
     };
     [number, count].map(i64::from)
 }
@@ -153,7 +164,7 @@ enum Across {
     Left,
     Centre,
     Right,
-    /// Over the edge to the next base.
+    /// Over the edge to the next base, but in a vertical run in the centre.
     Double,
 }
 
@@ -200,17 +211,16 @@ struct Bounds {
     top: i64,
 }
 
-/// The box of the base at `place`: as wide as its advance in the font, as high
-/// as its ink, and moved with it. `None` without an outline.
+/// The box of the base at `place`: as wide as its advance in the font and as high
+/// as its ink. `None` without an outline.
 fn bounds(job: &mut Job, place: Place) -> Option<Bounds> {
-    let (glyph, placed) = (job.row[place].glyph, &job.placed[place]);
+    let glyph = job.row[place].glyph;
     let ink = ink(job.instance, glyph, job.work, job.scratch)?;
-    let width = advance(&job.instance.advances(), glyph, job.work, job.scratch);
-    let left = i64::from(placed.x_offset);
-    let top = i64::from(placed.y_offset) + i64::from(ink.y_bearing);
+    let width = advance(&job.instance.advances(false), glyph, job.work, job.scratch);
+    let top = i64::from(ink.y_bearing);
     Some(Bounds {
-        left,
-        right: left + i64::from(width),
+        left: 0,
+        right: i64::from(width),
         bottom: top + i64::from(ink.height),
         top,
     })
@@ -233,10 +243,10 @@ impl Bounds {
         let width = i64::from(ink.width);
         let left = match (spot.across, shaped) {
             (Across::Left, _) => self.left,
-            (Across::Centre, _) => self.left + (self.right - self.left - width) / 2,
             (Across::Right, _) => self.right - width,
             (Across::Double, Direction::LeftToRight) => self.right - width / 2,
             (Across::Double, Direction::RightToLeft) => self.left - width / 2,
+            _ => self.left + (self.right - self.left - width) / 2,
         };
         let top = i64::from(ink.y_bearing);
         let bottom = top + i64::from(ink.height);
@@ -354,6 +364,27 @@ mod tests {
             ("\u{10900}\u{360}", "double=0@-198,-19+0|alf=0+500"),
         ];
         check(&font(tables(&boxes)), &cases);
+    }
+
+    #[test]
+    fn a_double_mark_stays_over_its_base_in_a_vertical_run() {
+        let ink = Extents {
+            x_bearing: 0,
+            y_bearing: 700,
+            width: 400,
+            height: -100,
+        };
+        let left = |shaped| {
+            let mut bounds = Bounds {
+                left: 0,
+                right: 500,
+                bottom: 0,
+                top: 500,
+            };
+            bounds.put(spot('\u{360}').unwrap(), ink, 0, shaped)[0]
+        };
+        let [right, down] = [Direction::RightToLeft, Direction::TopToBottom].map(left);
+        assert_eq!((left(Direction::LeftToRight), right, down), (300, -200, 50));
     }
 
     #[test]

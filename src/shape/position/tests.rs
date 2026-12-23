@@ -267,8 +267,8 @@ impl Slow {
     fn pen(&self, place: Place, shaped: Direction) -> i32 {
         let sum = |places: &[ShapedGlyph]| places.iter().map(|glyph| glyph.x_advance).sum::<i32>();
         match shaped {
-            Direction::LeftToRight => sum(&self.placed[..place]),
             Direction::RightToLeft => -sum(&self.placed[..=place]),
+            _ => sum(&self.placed[..place]),
         }
     }
 
