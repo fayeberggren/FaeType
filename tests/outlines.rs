@@ -10,8 +10,8 @@
 //! order within 1/64 of a font unit at the default location and within
 //! 1/32 elsewhere, where HarfBuzz's single-precision sums of interpolated
 //! deltas part from FæType's by up to 0,02, and with the same advance and
-//! vertical origin, which both round to whole units, and none where
-//! HarfBuzz makes an origin up. The glyphs in `EXCEPTIONS`, and the
+//! vertical origin's height, which both round to whole units, where the
+//! face's tables give an origin. The glyphs in `EXCEPTIONS`, and the
 //! faces whose list is empty, are skipped, and the advances of the glyphs
 //! in `ADVANCE_EXCEPTIONS`, each for its reason: where FæType departs from
 //! HarfBuzz 15.2.0.
@@ -272,8 +272,8 @@ fn same_segments(ours: &[Segment], reference: &[Segment], tolerance: f64) -> Res
     Ok(())
 }
 
-/// One glyph of a reference: its advance, its vertical origin when its
-/// face has them, and its commands or that HarfBuzz has no outline for it.
+/// One glyph of a reference: its advance, its vertical origin's height when
+/// its face has them, and its commands or that HarfBuzz has no outline for it.
 struct Glyph {
     id: u16,
     advance: f64,
@@ -429,12 +429,13 @@ fn compare_font(name: &str, font: &[u8], reference: &[ReferenceFace], report: &m
                         }
                     })
                     .and_then(|()| {
-                        let origin = instance.vertical_origin(glyph.id, &mut scratch);
-                        if origin.map(f64::from) == glyph.origin {
+                        let [_, origin] = instance.vertical_origin(glyph.id, &mut scratch);
+                        let origin = f64::from(origin);
+                        if glyph.origin.is_none_or(|expected| expected == origin) {
                             Ok(())
                         } else {
                             Err(format!(
-                                "{what}: vertical origin {origin:?} against {:?}",
+                                "{what}: vertical origin {origin} against {:?}",
                                 glyph.origin
                             ))
                         }

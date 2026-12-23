@@ -151,7 +151,7 @@ the [fonts that need them](#fonts-that-need-their-bytecode).
 | Counts and offsets | Checked against the table's length and the limits stated per table. A count that cannot fit its table rejects that table |
 | `unitsPerEm` | Outside 16 to 16.384, it rejects the face |
 | Outline points, the metrics of `FaceInstance::metrics`, vertical origins, and `CFF`'s alignment zones | Clamped after variations to ±65.535 units, so that no 16-bit value is cut, or to ±16 × `unitsPerEm` where that is more (`outline::limit`) |
-| Advances from `hmtx` | Clamped after variations to 0 and the same limit, as HarfBuzz gives one below 0 as 0 |
+| Advances from `hmtx` and `vmtx` | Clamped after variations to 0 and the same limit, as HarfBuzz gives one below 0 as 0 |
 | Values of `GPOS`, `kern`, `MATH`, and `BASE`, and the bounds in a `glyf` glyph's header | Not clamped, as in HarfBuzz. Each is a 16-bit number of font units plus its deltas. Scaled values are floating-point |
 | An embedded bitmap's own bearings, origin offsets, and advance | Not clamped. Each is at most a 16-bit number of strike pixels |
 | Stem hints | Positions and widths are clamped to the glyph's bounding box. A negative width other than the −20 and −21 of edge hints (hints for one edge alone, Adobe Technical Note 5177), or more than 96 stems in a glyph, drops the glyph's hints |
@@ -450,9 +450,12 @@ units:
 | Metric | Source | Without it |
 |---|---|---|
 | Advance (`FaceInstance::advance`) | `hmtx`, moved by `HVAR` | Away from the default location, in a face with `gvar`, the distance between the left and right phantom points. Any other face gives `hmtx`'s |
-| Vertical origin (`FaceInstance::vertical_origin`), the height that vertical text hangs the glyph from | `VORG`, moved by `VVAR`'s vertical-origin map | In a `glyf` face with `vmtx`, the top phantom point. Any other face gives none |
+| Vertical advance (`FaceInstance::vertical_advance`) | `vmtx`, moved by `VVAR` | As for the advance, with the top and bottom phantom points and `vmtx` |
+| Vertical origin (`FaceInstance::vertical_origin`), the height that vertical text hangs the glyph from, at half of its advance | `VORG`, moved by `VVAR`'s vertical-origin map | In a `glyf` face with `vmtx`, the top phantom point |
 
-FæType gives no vertical advance, so nothing reads `VVAR`'s advance heights.
+Without `vmtx` each glyph advances from the descender to the ascender, and its
+origin puts its box in the middle of that. In a `CFF` face with `vmtx` but
+without `VORG` the origin lies `vmtx`'s bearing above the box.
 
 The phantom points are read without the outline. A composite's are those of its
 last `USE_MY_METRICS` component, so the read goes from component to component
@@ -463,15 +466,15 @@ numbers that its tuples share are read once.
 
 A read may take 2¹⁶ units of the decoder work below (`MAX_PHANTOM_WORK`). The
 heaviest real one measured, of glyph 380 of Geist Pixel, had it no `HVAR`, takes
-8.281. An instance keeps the advances that it reads this way, and those of
-`HVAR`, in 512 entries by glyph ID.
+8.281. An instance keeps the horizontal advances that it reads this way, and those
+of `HVAR`, in 512 entries by glyph ID.
 
 A glyph whose outline is malformed can therefore still have its phantom points.
 Where they cannot be read, or not within that limit, a glyph advances half an
-em, and its vertical origin is 1 em. Both are 0 for a glyph that `loca` does
-not end inside `glyf`. HarfBuzz gives the same metrics there, and where contours,
-points, component records or a tuple's data are cut short, but others in these
-malformed glyphs:
+em, or 1 em in vertical text, and its vertical origin is 1 em. All are 0 for a
+glyph that `loca` does not end inside `glyf`. HarfBuzz gives the same metrics
+there, and where contours, points, component records or a tuple's data are cut
+short, but others in these malformed glyphs:
 
 | Malformed | FæType | HarfBuzz |
 |---|---|---|
@@ -2001,7 +2004,7 @@ documents that it has read ([Colour glyphs](#colour-glyphs)).
 | Work | When | Instructions at most |
 |---|---|---|
 | Loading a script's reference characters ([Grid fitting](#grid-fitting)) | Once for each script at an instance, when it first analyses an outline of the script. Each setting of a variable face's axes is an instance of its own | 7,9 × 10⁹ a script. 7,6 × 10⁸ for the heaviest real script, Handjet's Armenian |
-| Reading a glyph's phantom points, for a varied advance without `HVAR` or a vertical origin without `VORG` | For an advance, once while the instance keeps it. For an origin, at each call | 7,7 × 10⁶ a glyph, and for a run's advances towards its [work](#work-and-its-limits) |
+| Reading a glyph's phantom points, for a varied advance without `HVAR` or `VVAR` or a vertical origin without `VORG` | For a horizontal advance, once while the instance keeps it. Else at each call | 7,7 × 10⁶ a glyph, and for a run towards its [work](#work-and-its-limits) |
 | Loading an outline for its extents, which place marks in a font without anchors for them | Once for each mark and each base of a run, which the shaping cache then keeps | 7,7 × 10⁸ a glyph, and towards the [work of the run](#work-and-its-limits) |
 
 ### Margins of real fonts

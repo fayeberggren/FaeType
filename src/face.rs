@@ -50,6 +50,8 @@ use super::tables::var::{self, Avar, Axis, Fvar, Mvar, NamedInstance, Stat, Stor
 use super::tables::{Directory, Error, Font, Result, Tag, round};
 use super::unicode::props::Script;
 
+mod vertical;
+
 /// How a face's glyphs are stored.
 #[derive(Clone, Debug, PartialEq)]
 enum Outlines {
@@ -287,7 +289,7 @@ impl Face {
             tables.avar = optional(tag::AVAR, &|t| Avar::new(t, axes).is_ok());
             tables.gvar = optional(tag::GVAR, &|t| Gvar::new(t, axes).is_ok());
             tables.hvar = optional(tag::HVAR, &|t| var::Metrics::new(t).is_ok());
-            tables.vvar = optional(tag::VVAR, &|t| var::Origins::new(t).is_ok());
+            tables.vvar = optional(tag::VVAR, &|t| var::Metrics::new(t).is_ok());
             tables.mvar = optional(tag::MVAR, &|t| Mvar::new(t).is_ok());
         }
         let outlines = if let (Some(glyf), Some(loca)) = (range(tag::GLYF), range(tag::LOCA)) {
@@ -580,10 +582,15 @@ impl Face {
         self.bytes(&self.tables.hvar).map(var::Metrics::checked)
     }
 
-    /// `VVAR`, checked when the face opened. O(1).
-    fn vvar(&self) -> Option<var::Origins<'_>> {
-        self.bytes(&self.tables.vvar)
-            .and_then(|table| var::Origins::new(table).ok())
+    /// `vmtx`, as [`Face::hvar`]. O(1).
+    fn vmtx(&self) -> Option<Metrics<'_>> {
+        let table = self.bytes(&self.tables.vmtx)?;
+        Some(Metrics::checked(table, self.vhea?.metrics))
+    }
+
+    /// `VVAR`, as [`Face::hvar`]. O(1).
+    fn vvar(&self) -> Option<var::Metrics<'_>> {
+        self.bytes(&self.tables.vvar).map(var::Metrics::checked)
     }
 
     /// The matrix that takes `glyph`'s charstring to font units, `None` for
@@ -770,11 +777,12 @@ pub struct Scratch {
 impl Scratch {
     /// The decoder work of the last [`FaceInstance::outline`],
     /// [`FaceInstance::outline_within`], or [`FaceInstance::extents`] with
-    /// it, or of the last advance or vertical origin off the default
-    /// location, whether it succeeded or failed, as [`Work`] counts it, each
-    /// part charged before the decoder does it, a failed load's including the
-    /// charge that passed its limit; 0 for a glyph past `maxp`'s count and
-    /// for what is given without the glyph's outline.
+    /// it, or of the last [`FaceInstance::vertical_advance`] or
+    /// [`FaceInstance::vertical_origin`], or horizontal advance off the
+    /// default location, whether it succeeded or failed, as [`Work`] counts
+    /// it, each part charged before the decoder does it, a failed load's
+    /// including the charge that passed its limit; 0 for a glyph past `maxp`'s
+    /// count and for what is given without the glyph's outline.
     pub fn work(&self) -> u64 {
         self.work
     }
@@ -810,8 +818,8 @@ impl Scratch {
 const MAX_RASTER: i32 = raster::MAX_RASTER as i32;
 
 /// The most decoder work one read of phantom points may take, for a varied
-/// advance without `HVAR` or a vertical origin without `VORG`: 2¹⁶ units.
-/// The heaviest read of the real fonts measured, of glyph 380 of Geist
+/// advance without `HVAR` or `VVAR` or a vertical origin without `VORG`: 2¹⁶
+/// units. The heaviest read of the real fonts measured, of glyph 380 of Geist
 /// Pixel, had it no `HVAR`, takes 8.281.
 const MAX_PHANTOM_WORK: u64 = 1 << 16;
 
@@ -1126,50 +1134,6 @@ impl FaceInstance {
             return base;
         }
         self.varied_advance(glyph, base, face.hvar().as_ref(), scratch)
-    }
-
-    /// The vertical origin of `glyph` in font units, where vertical text
-    /// takes it from: its height over the horizontal baseline, as HarfBuzz
-    /// reads it, clamped as [`FaceInstance::metrics`] are. It is `VORG`'s,
-    /// plus `VVAR`'s delta for it; or else, in a `glyf` face with `vmtx`,
-    /// the glyph's top phantom point at the instance, 1 em where it cannot be
-    /// read, or not within 2¹⁶ units of decoder work, and 0 for a glyph past
-    /// `maxp`'s count. Each is rounded halves up. `None` for any other face,
-    /// whose glyphs HarfBuzz centres on its line by their extents.
-    /// O(log g + r) with `VORG` for its g records and a delta set's r
-    /// regions, plus O(r × a) on the instance's first call for a axes; else
-    /// O(as for [`glyf::phantoms`]).
-    pub fn vertical_origin(&self, glyph: u16, scratch: &mut Scratch) -> Option<f32> {
-        let face = &self.0.face;
-        let origin = if let Some(vorg) = face.bytes(&face.tables.vorg) {
-            f32::from(Vorg::new(vorg).ok()?.origin(glyph)) + round(self.origin_delta(glyph))
-        } else if !matches!(face.outlines, Outlines::Glyf { .. }) || face.tables.vmtx.is_none() {
-            return None;
-        } else if glyph >= face.glyph_count {
-            0.0
-        } else {
-            match self.phantoms(glyph, scratch) {
-                Some(Ok([_, _, top, _])) => round(top[1]),
-                _ => f32::from(face.head.units_per_em),
-            }
-        };
-        let limit = self.limit();
-        Some(origin.clamp(-limit, limit))
-    }
-
-    /// `VVAR`'s delta of `glyph`'s vertical origin at the instance, 0
-    /// without the table. O(as for [`FaceInstance::vertical_origin`]).
-    fn origin_delta(&self, glyph: u16) -> f32 {
-        match self.0.face.vvar() {
-            Some(vvar) if self.varied() => {
-                let scalars = self
-                    .0
-                    .vvar
-                    .get_or_init(|| vvar.store.scalars(&self.0.coords));
-                vvar.delta(glyph, scalars)
-            }
-            _ => 0.0,
-        }
     }
 
     /// What reading the instance's advances needs, found once for a
@@ -1966,7 +1930,6 @@ impl fmt::Debug for FaceInstance {
 pub mod tests {
     use super::super::outline::glyf::tests::{composite, simple_glyph, tables};
     use super::super::tables::tests::{Bytes, sfnt};
-    use super::super::tables::var::tests::store;
     use super::*;
 
     /// A face of upem 1.000: an empty `.notdef`, a square, a composite of
@@ -1983,7 +1946,7 @@ pub mod tests {
     }
 
     /// A square from (0, 0) to (1.000, 1.000).
-    fn square() -> Vec<u8> {
+    pub(super) fn square() -> Vec<u8> {
         simple_glyph(
             &[vec![
                 (0, 0, true),
@@ -2002,7 +1965,7 @@ pub mod tests {
     }
 
     /// [`font_of`], with the tables `extra` besides or in place of its own.
-    fn font_with(glyphs: &[Vec<u8>], extra: Vec<(&[u8; 4], Vec<u8>)>) -> Vec<u8> {
+    pub(super) fn font_with(glyphs: &[Vec<u8>], extra: Vec<(&[u8; 4], Vec<u8>)>) -> Vec<u8> {
         let count = glyphs.len() as u16;
         let (glyf, loca, hmtx) = tables(glyphs);
         let mut head = Bytes::default();
@@ -2393,92 +2356,6 @@ pub mod tests {
         // The ideographic em box takes the same descender.
         let baselines = face(0).baselines(Script::Han, 1000.0);
         assert_eq!(baselines.get(Baseline::IdeographicUnder), Some(-120.0));
-    }
-
-    /// The vertical origins of `face`'s glyphs 0 to 2 at `weight`.
-    fn origins(face: &Arc<Face>, weight: f32) -> [Option<f32>; 3] {
-        let instance = FaceInstance::new(face.clone(), &[(Tag::new(b"wght"), weight)]);
-        [0, 1, 2].map(|glyph| instance.vertical_origin(glyph, &mut Scratch::default()))
-    }
-
-    #[test]
-    fn vertical_origins_come_from_vorg_moved_by_vvar() {
-        // `.notdef` at the default 880, moved by 100 at 900, and the square
-        // at 900, moved by −41. HarfBuzz 15.2.0 gives the same.
-        let mut vorg = Bytes::default();
-        vorg.u16(1).u16(0).i16(880).u16(1).u16(1).i16(900);
-        let region = vec![(0, 0x4000, 0x4000)];
-        let store = |regions: usize, rows: &[Vec<i32>]| {
-            store(1, &vec![region.clone(); regions], rows, true)
-        };
-        let vvar = |store: &[u8], mapped: bool| {
-            let mut vvar = Bytes::default();
-            let map = if mapped { 24 + store.len() as u32 } else { 0 };
-            vvar.u32(0x0001_0000).u32(24).u32(0).u32(0).u32(0).u32(map);
-            // Format 0: two entries of a byte, one bit of it the row.
-            vvar.bytes(store).u8(0).u8(0).u16(2).u8(0).u8(1);
-            vvar.0
-        };
-        let face = |vorg: Vec<u8>, vvar: Vec<u8>| {
-            let tables = vec![(b"fvar", wght_fvar()), (b"VORG", vorg), (b"VVAR", vvar)];
-            let data = font_with(&[vec![], square()], tables);
-            Arc::new(Face::parse(Cow::Owned(data), 0).unwrap())
-        };
-        let moved = store(1, &[vec![100], vec![-41]]);
-        let mapped = face(vorg.0.clone(), vvar(&moved, true));
-        assert_eq!(origins(&mapped, 400.0)[..2], [Some(880.0), Some(900.0)]);
-        // At half, −20,5 rounds up.
-        assert_eq!(origins(&mapped, 650.0)[..2], [Some(930.0), Some(880.0)]);
-        assert_eq!(origins(&mapped, 900.0)[..2], [Some(980.0), Some(859.0)]);
-        // Without a map for them, the origins stay.
-        let unmapped = face(vorg.0.clone(), vvar(&moved, false));
-        assert_eq!(origins(&unmapped, 900.0)[..2], [Some(880.0), Some(900.0)]);
-        // They stop at 65.535, where HarfBuzz lets them go on.
-        let far = store(3, &[vec![32_767; 3], vec![-32_768; 3]]);
-        let far = face(vorg.0, vvar(&far, true));
-        let ends = [Some(65_535.0), Some(-65_535.0)];
-        assert_eq!(origins(&far, 900.0)[..2], ends);
-        // An instance may come to hold a scalar for each region of the store.
-        #[cfg(target_os = "linux")]
-        {
-            let most = |face: &Arc<Face>| {
-                FaceInstance::new(face.clone(), &[(Tag::new(b"wght"), 900.0)]).most_bytes()
-            };
-            assert_eq!(most(&far), most(&mapped) + 2 * size_of::<f32>());
-        }
-    }
-
-    #[test]
-    fn vertical_origins_without_vorg_are_the_top_phantom_points() {
-        // The square's top at 1.000 and its top side bearing of 120, moved
-        // by 41 at 900. HarfBuzz 15.2.0 gives the same, and 0 past
-        // `maxp`'s count.
-        let mut vhea = Bytes::default();
-        vhea.u32(0x0001_1000)
-            .i16(500)
-            .i16(-500)
-            .bytes(&[0; 26])
-            .u16(2);
-        let mut vmtx = Bytes::default();
-        vmtx.u16(1000).i16(880).u16(1000).i16(120);
-        let mut tables = vec![
-            (b"fvar", wght_fvar()),
-            (b"gvar", gvar_moving([0, 0, 0, 0, 0, 0, 41, 0], true)),
-            (b"vhea", vhea.0),
-            (b"vmtx", vmtx.0),
-        ];
-        let glyphs = [vec![], square()];
-        let data = font_with(&glyphs, tables.clone());
-        let face = Arc::new(Face::parse(Cow::Owned(data), 0).unwrap());
-        let of = |square: f32| [Some(880.0), Some(square), Some(0.0)];
-        assert_eq!(origins(&face, 400.0), of(1120.0));
-        assert_eq!(origins(&face, 650.0), of(1141.0));
-        assert_eq!(origins(&face, 900.0), of(1161.0));
-        // Without `vmtx` the face has none.
-        tables.pop();
-        let data = font_with(&glyphs, tables);
-        let face = Arc::new(Face::parse(Cow::Owned(data), 0).unwrap());
-        assert_eq!(origins(&face, 900.0), [None; 3]);
     }
 
     #[test]

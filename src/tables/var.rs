@@ -529,33 +529,17 @@ impl<'a> Metrics<'a> {
     }
 }
 
-/// `VVAR`: deltas of `VORG`'s vertical origins through the store, by the
-/// table's map for them.
-#[derive(Clone, Copy, Debug)]
-pub struct Origins<'a> {
-    pub store: Store<'a>,
-    /// `None` when the table leaves the origins where they are.
-    map: Option<IndexMap<'a>>,
-}
-
-impl<'a> Origins<'a> {
-    /// O(1).
-    pub fn new(data: &'a [u8]) -> Result<Origins<'a>> {
-        let store = Store::new(from(data, u32_at(data, 4)? as usize)?)?;
-        let map = match u32_at(data, 20)? as usize {
-            0 => None,
-            at => Some(IndexMap::new(from(data, at)?)),
-        };
-        Ok(Origins { store, map })
-    }
-
-    /// The vertical origin's delta of `glyph` under the store's region
-    /// `scalars`. O(r) for r regions.
-    pub fn delta(&self, glyph: u16, scalars: &[f32]) -> f32 {
-        self.map.map_or(0.0, |map| {
-            self.store.delta(map.get(u32::from(glyph)), scalars)
-        })
-    }
+/// The delta of the y of `glyph`'s vertical origin in the `VVAR` table `data`,
+/// which [`Metrics::new`] accepted, under the region `scalars` of its store, 0
+/// if it has none for origins. O(r) for r regions.
+pub(crate) fn origin_delta(data: &[u8], glyph: u16, scalars: &[f32]) -> f32 {
+    let map = match u32_at(data, 20) {
+        Ok(at @ 1..) => data.get(at as usize..),
+        _ => None,
+    };
+    let index = map.map(|map| IndexMap::new(map).get(u32::from(glyph)));
+    let delta = index.map(|index| Metrics::checked(data).store.bounded_delta(index, scalars));
+    delta.map_or(0.0, |delta| delta.0)
 }
 
 /// `MVAR`: font-wide metric deltas by tag.
