@@ -23,7 +23,8 @@
 //! builds.
 //!
 //! [`write()`] makes a font file of the tables of one or several faces, with
-//! the checksums other programs ask for.
+//! the checksums other programs ask for, and [`unpack`] one of a WOFF or WOFF2
+//! file.
 //!
 //! A WOFF2 `head` beside a transformed `glyf` always gives the offset size
 //! of the `loca` listed with it: the rebuilt one's, whose offsets take four
@@ -32,6 +33,7 @@
 //! stream to that `glyf`'s end.
 
 pub(crate) mod cff;
+mod woff;
 mod woff2;
 mod write;
 
@@ -130,6 +132,24 @@ pub fn open(data: &[u8], index: u32) -> Result<Opened<'_>> {
         }
         _ => Err(Error::Malformed("face index past the file")),
     }
+}
+
+/// The font file in `data` as every program reads one: an sfnt or a
+/// collection as it is, a WOFF or WOFF2 file decompressed, with the
+/// checksums that its tables have. A bare `CFF ` table comes in an sfnt that
+/// holds it alone, though most programs need other tables too. O(1) for the
+/// first two, O(output bytes) for the others.
+pub fn unpack(data: &[u8]) -> Result<Cow<'_, [u8]>> {
+    Ok(match format(data)? {
+        Format::Sfnt | Format::Collection => Cow::Borrowed(data),
+        Format::Woff => Cow::Owned(woff::unpack(data)?),
+        Format::Woff2 => Cow::Owned(woff2::unpack(data)?),
+        Format::Cff => {
+            let tables = [(cff::CFF, Cow::Borrowed(data))].into();
+            let version = cff::OTTO;
+            Cow::Owned(write(&[Face { version, tables }])?)
+        }
+    })
 }
 
 /// A table of a decoded WOFF or WOFF2 face: its tag, its length, and its
@@ -283,6 +303,15 @@ pub mod tests {
     use super::super::tables::tests::{Bytes, sfnt as build_sfnt};
     use super::super::tables::{Directory, Font};
     use super::*;
+
+    #[test]
+    fn unpacks_a_bare_cff_into_an_sfnt() {
+        let cff = [1, 0, 4, 1, 0];
+        let font = unpack(&cff).unwrap();
+        let face = Face::read(&font, 0).unwrap();
+        assert_eq!(face.version, cff::OTTO);
+        assert_eq!(face.tables, [(cff::CFF, Cow::Borrowed(&cff[..]))].into());
+    }
 
     #[test]
     fn opens_sfnts_and_collection_faces() {
@@ -451,6 +480,12 @@ pub mod tests {
         let face = open(&woff.0, 0).unwrap();
         let directory = Directory::parse(&face.data, 0).unwrap();
         let font = Font::new(&face.data, &directory);
+        assert_eq!(font.table(Tag::new(b"head")), Some(&[9u8, 8, 7, 6][..]));
+        assert_eq!(font.table(Tag::new(b"maxp")), Some(&zeros[..]));
+        // Unpacked, it holds them too, each with its checksum.
+        let font = unpack(&woff.0).unwrap();
+        let directory = Directory::parse(&font, 0).unwrap();
+        let font = Font::new(&font, &directory);
         assert_eq!(font.table(Tag::new(b"head")), Some(&[9u8, 8, 7, 6][..]));
         assert_eq!(font.table(Tag::new(b"maxp")), Some(&zeros[..]));
         // A compressed length past the original one is malformed.

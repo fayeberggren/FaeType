@@ -377,6 +377,8 @@ face, a collection of several, whose equal tables lie in the file once. The
 tables follow one another in the order of their tags, each on four bytes, with
 their checksums in the directory and the whole file's in `head`, as OpenType
 1.9 asks. It makes no file past the limit of a decoded font.
+`container::unpack` makes one of a WOFF or WOFF2 file, a collection where that
+holds several faces, and of a bare `CFF ` table an sfnt that holds it alone.
 
 ## Outlines and variations
 

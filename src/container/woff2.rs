@@ -6,13 +6,15 @@
 //! the glyphs' x minima).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry as Slot;
 use std::ops::Range;
 
 use super::super::tables::glyf::{
     ON_CURVE, OVERLAP_SIMPLE, REPEAT, X_SAME_OR_POSITIVE, X_SHORT, Y_SAME_OR_POSITIVE, Y_SHORT,
 };
 use super::super::tables::{Error, Reader, Result, Tag, slice, u16_at};
-use super::{Decoded, Table, failed};
+use super::{Decoded, Face, Table, failed, write};
 use crate::compress::{Brotli, Limits};
 
 /// The tags of known-tag codes 0 to 62.
@@ -66,6 +68,8 @@ fn u255(reader: &mut Reader) -> Result<u16> {
 /// and where it starts and how long it is in the decompressed stream.
 #[derive(Clone, Copy, Debug)]
 struct Entry {
+    /// Its place in the directory.
+    index: u16,
     tag: Tag,
     transformed: bool,
     original: u32,
@@ -105,7 +109,7 @@ fn header(data: &[u8]) -> Result<Header> {
     reader.skip(4 + 12 + 8)?;
     let mut entries = Vec::with_capacity(count.min(data.len()));
     let mut total = 0;
-    for _ in 0..count {
+    for index in 0..count {
         let flags = reader.u8()?;
         let tag = match flags & 0x3f {
             63 => reader.tag()?,
@@ -130,6 +134,7 @@ fn header(data: &[u8]) -> Result<Header> {
             return Err(Error::Malformed("WOFF2 loca transform length"));
         }
         entries.push(Entry {
+            index: index as u16,
             tag,
             transformed,
             original,
@@ -176,6 +181,71 @@ pub fn faces(data: &[u8]) -> Result<u32> {
     Ok(header(data)?.faces.len() as u32)
 }
 
+/// The tables of a face.
+struct Listed {
+    flavor: u32,
+    /// Sorted by tag, the first that the face lists of each.
+    entries: Vec<Entry>,
+    /// A transformed `glyf` and its `loca`.
+    glyf: Option<(Entry, Entry)>,
+    /// A transformed `hmtx` and its `hhea`.
+    hmtx: Option<(Entry, Entry)>,
+}
+
+impl Header {
+    /// The tables of face `index`, checked for those that a transform takes.
+    /// O(t log t) for t tables.
+    fn face(&self, index: usize) -> Result<Listed> {
+        let face = self.faces.get(index);
+        let (flavor, mut indices) = face
+            .cloned()
+            .ok_or(Error::Malformed("face index past the file"))?;
+        let tag = |index: u16| self.entries[usize::from(index)].tag;
+        // A stable sort keeps the first listed of two tables with one tag first.
+        indices.sort_by_key(|&index| tag(index));
+        indices.dedup_by_key(|index| tag(*index));
+        let entries = indices.iter().map(|&i| self.entries[usize::from(i)]);
+        let entries: Vec<Entry> = entries.collect();
+        let find = |tag: Tag| {
+            let at = entries.binary_search_by_key(&tag, |entry| entry.tag);
+            at.ok().map(|at| entries[at])
+        };
+        // A table when it is transformed, with the other its rebuilding takes.
+        let transformed = |tag, other, missing| match find(tag).filter(|table| table.transformed) {
+            Some(table) => Ok(Some((table, find(other).ok_or(Error::Malformed(missing))?))),
+            None => Ok(None),
+        };
+        let glyf = transformed(GLYF, LOCA, "WOFF2 glyf without loca")?;
+        let hmtx = transformed(HMTX, HHEA, "WOFF2 hmtx without hhea")?;
+        if glyf.is_none() && hmtx.is_some() {
+            return Err(Error::Malformed("WOFF2 hmtx transform without glyf"));
+        }
+        if glyf.is_none() && find(LOCA).is_some_and(|loca| loca.transformed) {
+            return Err(Error::Malformed("WOFF2 loca transformed without glyf"));
+        }
+        Ok(Listed {
+            flavor,
+            entries,
+            glyf,
+            hmtx,
+        })
+    }
+
+    /// The first `end` bytes of the decompressed stream of `data`, which has
+    /// this header. O(end).
+    fn run(&self, data: &[u8], end: usize) -> Result<Vec<u8>> {
+        let (at, length) = self.stream;
+        let mut stream = vec![0; end];
+        let progress = Brotli::new(Limits::font(data.len()))
+            .decompress(&data[at..at + length], &mut stream)
+            .map_err(|error| failed(error, "WOFF2 stream"))?;
+        if progress.produced != end || progress.done != (end as u64 == self.total) {
+            return Err(Error::Malformed("WOFF2 stream length"));
+        }
+        Ok(stream)
+    }
+}
+
 /// Face `index` of a WOFF2 file, the tables `wanted` holds decoded: the
 /// Brotli stream runs only as far as the last of them ends, or the last
 /// table read for them, unless every table of the file is wanted, and a
@@ -191,35 +261,15 @@ pub fn faces(data: &[u8]) -> Result<u32> {
 /// `wanted` per table.
 pub fn decode(data: &[u8], index: u32, wanted: &dyn Fn(Tag) -> bool) -> Result<Decoded<'static>> {
     let header = header(data)?;
-    let (flavor, mut indices) = (header.faces.into_iter())
-        .nth(index as usize)
-        .ok_or(Error::Malformed("face index past the file"))?;
-    let tag = |index: u16| header.entries[usize::from(index)].tag;
-    // A stable sort keeps the first listed of two tables with one tag first.
-    indices.sort_by_key(|&index| tag(index));
-    indices.dedup_by_key(|index| tag(*index));
-    let entries = indices.iter().map(|&i| header.entries[usize::from(i)]);
-    let entries: Vec<Entry> = entries.collect();
+    let Listed {
+        flavor,
+        entries,
+        glyf,
+        hmtx,
+    } = header.face(index as usize)?;
     let limits = Limits::font(data.len());
     if header.total > limits.output {
         return Err(Error::Limit("decoded font size"));
-    }
-    let find = |tag: Tag| {
-        let at = entries.binary_search_by_key(&tag, |entry| entry.tag);
-        at.ok().map(|at| entries[at])
-    };
-    // A table when it is transformed, with the other its rebuilding takes.
-    let transformed = |tag, other, missing| match find(tag).filter(|table| table.transformed) {
-        Some(table) => Ok(Some((table, find(other).ok_or(Error::Malformed(missing))?))),
-        None => Ok(None),
-    };
-    let glyf = transformed(GLYF, LOCA, "WOFF2 glyf without loca")?;
-    let hmtx = transformed(HMTX, HHEA, "WOFF2 hmtx without hhea")?;
-    if glyf.is_none() && hmtx.is_some() {
-        return Err(Error::Malformed("WOFF2 hmtx transform without glyf"));
-    }
-    if glyf.is_none() && find(LOCA).is_some_and(|loca| loca.transformed) {
-        return Err(Error::Malformed("WOFF2 loca transformed without glyf"));
     }
     let bearings = hmtx.is_some() && wanted(HMTX);
     let rebuild = glyf.is_some() && (wanted(GLYF) || wanted(LOCA) || bearings);
@@ -237,14 +287,7 @@ pub fn decode(data: &[u8], index: u32, wanted: &dyn Fn(Tag) -> bool) -> Result<D
     if header.entries.iter().all(|entry| wanted(entry.tag)) {
         end = header.total as usize;
     }
-    let (at, length) = header.stream;
-    let mut stream = vec![0; end];
-    let progress = Brotli::new(limits)
-        .decompress(&data[at..at + length], &mut stream)
-        .map_err(|error| failed(error, "WOFF2 stream"))?;
-    if progress.produced != end || progress.done != (end as u64 == header.total) {
-        return Err(Error::Malformed("WOFF2 stream length"));
-    }
+    let stream = header.run(data, end)?;
     let stored = |entry: &Entry| &stream[entry.range()];
     let mut rebuilt = match glyf {
         Some((glyf, loca)) if rebuild => Some(reconstruct_glyf(
@@ -287,6 +330,96 @@ pub fn decode(data: &[u8], index: u32, wanted: &dyn Fn(Tag) -> bool) -> Result<D
         tables.push(Table { tag, length, data });
     }
     Ok(Decoded { flavor, tables })
+}
+
+/// The WOFF2 file `data` as an sfnt or, of several faces, a collection, in
+/// which they share the tables that they share in the file. O(t + n) for t
+/// tables that its faces list and n bytes of the stream and the font.
+pub fn unpack(data: &[u8]) -> Result<Vec<u8>> {
+    const UNPAIRED: Error = Error::Malformed("WOFF2 glyf and loca not in pairs");
+    let header = header(data)?;
+    // A few bytes of a transformed `hmtx` make many; others make no more
+    // than a few times their own.
+    let rebuilt = header.entries.iter();
+    let rebuilt = rebuilt.filter(|entry| entry.tag == HMTX && entry.transformed);
+    let rebuilt: u64 = rebuilt.map(|entry| u64::from(entry.original)).sum();
+    // What each `glyf` leaves for those after it.
+    let mut left = Limits::font(data.len()).output;
+    if header.total + rebuilt > left {
+        return Err(Error::Limit("decoded font size"));
+    }
+    let stream = header.run(data, header.total as usize)?;
+    let stored = |entry: Entry| &stream[entry.range()];
+    let listed = (0..header.faces.len()).map(|face| header.face(face));
+    let listed: Vec<Listed> = listed.collect::<Result<_>>()?;
+    // Each table, once those that are transformed are rebuilt; and by the
+    // index of a rebuilt `glyf` that of its `loca`, with what else it gives.
+    let tables = header
+        .entries
+        .iter()
+        .map(|&entry| Cow::Borrowed(stored(entry)));
+    let mut tables: Vec<Cow<[u8]>> = tables.collect();
+    let mut rebuilt: HashMap<u16, (u16, Rebuilt)> = HashMap::new();
+    // The offset size that each `head` states.
+    let mut heads: HashMap<u16, bool> = HashMap::new();
+    for face in &listed {
+        let Some((glyf, loca)) = face.glyf else {
+            continue;
+        };
+        let (paired, rebuilt) = match rebuilt.entry(glyf.index) {
+            Slot::Occupied(slot) => slot.into_mut(),
+            Slot::Vacant(slot) => {
+                if matches!(tables[usize::from(loca.index)], Cow::Owned(_)) {
+                    return Err(UNPAIRED);
+                }
+                let mut rebuilt = reconstruct_glyf(stored(glyf), loca.original, left)?;
+                left -= rebuilt.glyf.len() as u64;
+                tables[usize::from(glyf.index)] = Cow::Owned(std::mem::take(&mut rebuilt.glyf));
+                tables[usize::from(loca.index)] = Cow::Owned(std::mem::take(&mut rebuilt.loca));
+                slot.insert((loca.index, rebuilt))
+            }
+        };
+        if *paired != loca.index {
+            return Err(UNPAIRED);
+        }
+        if let Some(head) = face.entries.iter().find(|entry| entry.tag == HEAD) {
+            let long = rebuilt.long;
+            if *heads.entry(head.index).or_insert(long) != long {
+                return Err(Error::Malformed("WOFF2 head of unlike loca"));
+            }
+            set_offset_size(&mut tables[usize::from(head.index)], long);
+        }
+        if let Some((hmtx, hhea)) = face.hmtx {
+            // An `hmtx` that faces share is what the glyphs of each give.
+            let table = &mut tables[usize::from(hmtx.index)];
+            if matches!(table, Cow::Borrowed(_)) {
+                let metrics = u16_at(stored(hhea), 34)?;
+                let whole =
+                    reconstruct_hmtx(stored(hmtx), metrics, &rebuilt.x_mins, hmtx.original)?;
+                *table = Cow::Owned(whole);
+            }
+        }
+    }
+    let faces = listed.iter().map(|face| {
+        let tables = face.entries.iter().map(|entry| {
+            let table = &*tables[usize::from(entry.index)];
+            (entry.tag, Cow::Borrowed(table))
+        });
+        Face {
+            version: face.flavor,
+            tables: tables.collect(),
+        }
+    });
+    write(&faces.collect::<Vec<Face>>())
+}
+
+/// Sets the `indexToLocFormat` of `head` to that of a `loca` whose offsets
+/// are `long` or short. O(1), or O(n) for a borrowed one of n bytes.
+fn set_offset_size(head: &mut Cow<[u8]>, long: bool) {
+    let format = u16::from(long).to_be_bytes();
+    if head.get(50..52).is_some_and(|old| *old != format) {
+        head.to_mut()[50..52].copy_from_slice(&format);
+    }
 }
 
 /// The streams of a transformed `glyf`.
@@ -804,13 +937,15 @@ mod tests {
         }
     }
 
-    /// The WOFF2 `file` as a collection of one face that lists the tables
-    /// `indices`, each below 253.
-    fn collection(mut file: Vec<u8>, indices: &[u8]) -> Vec<u8> {
+    /// The WOFF2 `file` as a collection of `faces`, each the indices of the
+    /// tables it lists, all below 253.
+    fn collection(mut file: Vec<u8>, faces: &[&[u8]]) -> Vec<u8> {
         let mut directory = Bytes::default();
-        directory.u32(0x0001_0000).u8(1);
-        directory.u8(253).u16(indices.len() as u16);
-        directory.u32(0x0001_0000).bytes(indices);
+        directory.u32(0x0001_0000).u8(faces.len() as u8);
+        for indices in faces {
+            directory.u8(253).u16(indices.len() as u16);
+            directory.u32(0x0001_0000).bytes(indices);
+        }
         let stream = u32::from_be_bytes(file[20..24].try_into().unwrap());
         let end = file.len() - stream as usize;
         file.splice(end..end, directory.0);
@@ -826,7 +961,7 @@ mod tests {
         let file = woff2(&[name(1), name(2), (1, None, 4, vec![3; 4])]);
         let mut indices = vec![0; 0xffff];
         (indices[0], indices[7]) = (1, 2);
-        let file = collection(file, &indices);
+        let file = collection(file, &[&indices]);
         let name = Tag::new(b"name");
         let (face, peak) = peak_while(|| super::super::tables(&file, 0, &[HEAD, name]).unwrap());
         // The face's list, two bytes a table, as it grows and is sorted.
@@ -839,6 +974,33 @@ mod tests {
         let (whole, peak) = peak_while(|| super::super::open(&file, 0).unwrap());
         assert_eq!(whole.data.len(), 12 + 2 * 16 + 4 + (4 << 10));
         assert!(peak < 512 << 10, "{peak} bytes");
+    }
+
+    #[test]
+    fn unpacks_only_faces_that_agree_on_what_they_share() {
+        let glyf = |format| contour_glyphs(format, &[(&[(300, 300, true)], 0)]);
+        let file = woff2(&[
+            (10, None, 0, glyf(0)),
+            (11, None, 4, vec![]),
+            (10, None, 0, glyf(1)),
+            (11, None, 8, vec![]),
+            (1, None, 54, vec![0; 54]),
+        ]);
+        let unpack = |faces: &[&[u8]]| unpack(&collection(file.clone(), faces));
+        let font = unpack(&[&[0, 1, 4], &[0, 1], &[2, 3]]).unwrap();
+        assert_eq!(super::super::faces(&font), Ok(3));
+        // One `loca` with two `glyf`, one `glyf` with two `loca`, and one
+        // `head` beside offsets of two sizes.
+        assert!(unpack(&[&[0, 1], &[2, 1]]).is_err());
+        assert!(unpack(&[&[0, 1], &[0, 3]]).is_err());
+        assert!(unpack(&[&[0, 1, 4], &[2, 3, 4]]).is_err());
+    }
+
+    #[test]
+    fn limits_the_side_bearings_that_few_bytes_make() {
+        let hmtx = (0x40 | 3, None, 128 << 20, vec![3]);
+        let file = woff2(&[hmtx.clone(), hmtx]);
+        assert_eq!(unpack(&file), Err(Error::Limit("decoded font size")));
     }
 
     #[test]

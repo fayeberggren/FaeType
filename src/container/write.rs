@@ -78,6 +78,15 @@ pub(super) fn directory(
 /// overlap in the file they were read from can ask for any size. O(t + n)
 /// for t tables and the n bytes they lie in, those in one place once.
 pub fn write(faces: &[Face]) -> Result<Vec<u8>> {
+    let tables = faces.iter().flat_map(|face| &face.tables);
+    write_in_order(faces, tables.map(|(&tag, table)| (tag, &**table)))
+}
+
+/// [`write()`] with the tables of `faces` stored as `tables` lists them all.
+pub(super) fn write_in_order<'a>(
+    faces: &[Face],
+    tables: impl Iterator<Item = (Tag, &'a [u8])>,
+) -> Result<Vec<u8>> {
     let header = if faces.len() == 1 {
         0
     } else {
@@ -92,8 +101,7 @@ pub fn write(faces: &[Face]) -> Result<Vec<u8>> {
     // those a collection's faces share without reading them, and by its
     // bytes.
     let (mut places, mut contents) = (HashMap::new(), HashMap::new());
-    for (&tag, table) in faces.iter().flat_map(|face| &face.tables) {
-        let table = &**table;
+    for (tag, table) in tables {
         places.entry((tag, &raw const *table)).or_insert_with(|| {
             read += table.len();
             *contents.entry((tag, table)).or_insert_with(|| {
