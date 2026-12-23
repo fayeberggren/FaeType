@@ -2910,6 +2910,37 @@ fn every_box_and_indent_give_finite_positions() {
     }
 }
 
+#[test]
+fn a_negative_line_gap_counts_as_none() {
+    // An `OS/2` table whose own ascender, descender, and line gap count.
+    let mut os2 = [0; 96];
+    (os2[1], os2[63]) = (4, 0x80);
+    for (at, value) in [(68, 800i16), (70, -200), (72, -90)] {
+        os2[at..at + 2].copy_from_slice(&value.to_be_bytes());
+    }
+    let face = crate::color::tests::face_of(&[Vec::new()], &[(b"OS/2", os2.to_vec())]);
+    assert_eq!(face.metrics().line_gap, -90.0);
+    // A line of text, one with a box that fits it, and the empty last one.
+    let mut held = style(&[&face], 100.0);
+    held.inline_box = Some(InlineBox {
+        width: 1.0,
+        ascent: 80.0,
+        descent: 20.0,
+    });
+    let spans = [(0..2, style(&[&face], 100.0)), (2..6, held)];
+    let spans = spans.map(|(range, style)| StyleSpan { range, style });
+    let flow = ParagraphStyle::default();
+    let layout = ParagraphLayout::new(&mut ShapeCache::new(), "a\n\u{fffc}\n", &spans, &flow);
+    for (n, line) in layout.lines().enumerate() {
+        let top = 100.0 * n as f32;
+        assert_eq!(
+            (line.top, line.baseline, line.height()),
+            (top, top + 80.0, 100.0)
+        );
+    }
+    assert_eq!(layout.line_count(), 3);
+}
+
 /// `text` in `faces` over spans of the lengths and sizes that `parts` gives, in
 /// lines `line_height` high.
 fn leaded(

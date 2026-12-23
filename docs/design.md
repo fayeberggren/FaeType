@@ -1145,11 +1145,12 @@ plus one `FaceInstance::baselines` for each style, script, and face that an edit
 lays out.
 
 **Line height.** A line is as high as its ascent, descent, and line gap, with half
-the gap above and half below. `ParagraphStyle::line_height` sets another height, in
-pixels, by the half-leading of CSS Inline 3 (5.3): what the height leaves beside
-the ascent and descent of the text goes half above and half below. A height
-smaller than the text leaves less than nothing, so lines overlap, and the text
-reaches past the heights that hit tests and edits go by.
+the gap above and half below. A font's negative gap counts as none (CSS Inline 3,
+3.2.2). `ParagraphStyle::line_height` sets another height, in pixels, by CSS's
+half-leading (5.3): what the height leaves beside the ascent and descent of the
+text goes half above and half below. A height smaller than the text leaves less
+than nothing, so lines overlap, and the text reaches past the heights that hit
+tests and edits go by.
 
 - The text is that of one style, the dominant run's, in the style's first face.
   Every line of a paragraph is then as high as is set, and its baseline as far

@@ -99,7 +99,7 @@ pub(super) struct Setting {
 pub(super) struct ScriptMetrics {
     /// Pixels per font unit.
     pub scale: f32,
-    /// Its ascent, descent, and line gap in pixels.
+    /// Its ascent, descent, and line gap in pixels, the gap not negative.
     pub metrics: [f32; 3],
     pub baselines: Baselines,
     /// Half its style's letter spacing in pixels ([`spacing::half`]).
@@ -130,9 +130,11 @@ impl ScriptMetrics {
             let size = pixels(style);
             let scale = size / f32::from(face.face().units_per_em().max(1));
             let m = face.metrics();
+            // CSS Inline 3 (3.2.2) floors it at zero.
+            let line_gap = m.line_gap.max(0.0);
             ScriptMetrics {
                 scale,
-                metrics: [m.ascender * scale, -m.descender * scale, m.line_gap * scale],
+                metrics: [m.ascender * scale, -m.descender * scale, line_gap * scale],
                 baselines: face.baselines(script, size),
                 spacing: spacing::half(style),
             }
@@ -150,11 +152,11 @@ impl ScriptMetrics {
             _ => table.alphabetic() - own.alphabetic(),
         };
         let [ascent, descent, line_gap] = self.metrics;
-        let metrics = [ascent + shift, descent - shift, line_gap].map(|metric| metric.max(0.0));
+        let (ascent, descent) = ((ascent + shift).max(0.0), (descent - shift).max(0.0));
         Setting {
             scale: self.scale,
             shift,
-            metrics: frame.strut.unwrap_or(metrics),
+            metrics: frame.strut.unwrap_or([ascent, descent, line_gap]),
             spacing: self.spacing,
         }
     }
