@@ -1172,6 +1172,7 @@ fn harfbuzz_collection(
         config: Some(dir.join("fonts.conf")),
         cache: None,
         language: String::new(),
+        map_installed: true,
     };
     Some((Arc::new(FontCollection::scan(options)), dir))
 }

@@ -114,6 +114,7 @@ fn options(data: &Path) -> Result<(Options, [TempDir; 2]), String> {
         config: None,
         cache: Some(cache.0.join("index")),
         language: String::new(),
+        map_installed: true,
     };
     Ok((options, [tree, cache]))
 }

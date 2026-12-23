@@ -1,10 +1,11 @@
 //! Read-only file mappings (`docs/design.md`, Discovery and Shared
 //! cache): faces in the font directories under `/usr/share`, which only the
-//! package manager writes, are mapped rather than read, so their pages stay
-//! shared with the page cache and every other process mapping them, and
-//! only the pages a face touches take memory; strike files of the
-//! [shared cache](crate::shared) are mapped shared, so every process that
-//! maps one holds its pages once.
+//! package manager writes, are mapped rather than read, unless
+//! [`Options::map_installed`](super::Options::map_installed) says no, so
+//! their pages stay shared with the page cache and every other process
+//! mapping them, and only the pages a face touches take memory; strike
+//! files of the [shared cache](crate::shared) are mapped shared, so every
+//! process that maps one holds its pages once.
 //!
 //! The standard library has no memory mapping, so this module declares the
 //! C library's `mmap` and `munmap`. A read-only mapping of a file that is
@@ -135,7 +136,7 @@ impl Drop for Mapping {
     }
 }
 
-/// Whether the font at `path` is mapped rather than read: it lies, its
+/// Whether the font at `path` may be mapped rather than read: it lies, its
 /// links followed, in a package-managed directory, on a target that maps
 /// files. O(path length) plus the kernel's work.
 pub fn package_managed(path: &Path) -> bool {

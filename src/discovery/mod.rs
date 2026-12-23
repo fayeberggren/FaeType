@@ -10,9 +10,9 @@
 //! it against the collection's index. A [`Watcher`] reports when a font
 //! directory or the configuration changes, and rescans only where it did.
 //! Faces load on first use: those in the font directories under `/usr/share`
-//! mapped read-only (`map`), every other one read whole into memory, so a
-//! file truncated in place cannot fault the process. The faces of one file
-//! share its bytes.
+//! mapped read-only (`map`), unless [`Options::map_installed`] says no, and
+//! every other one read whole into memory, so a file truncated in place cannot
+//! fault the process. The faces of one file share its bytes.
 //!
 //! The directories, in order: `$XDG_DATA_HOME/fonts`, `~/.fonts`, each
 //! `$XDG_DATA_DIRS` entry's `fonts`, then every Fontconfig `<dir>`; a
@@ -151,6 +151,27 @@ pub struct Options {
     /// the row a Han run without a language of its own takes, before the
     /// locale's.
     pub language: String,
+    /// Whether installed fonts, those under `/usr/share`, are mapped rather
+    /// than read into memory. Every other font is read, and so are these where
+    /// pointers are not 64 bits wide. [`Options::new`] sets it.
+    ///
+    /// - **Mapped**, a font takes only the pages that are used, and shares them
+    ///   with every process that maps it. But whoever writes over the file in
+    ///   place, as `cp` onto an installed font does, changes the bytes under its
+    ///   faces, for which Rust promises nothing. If the file gets shorter, the
+    ///   next read of a page past its end kills this process with `SIGBUS`.
+    ///   Package managers put a new file in place of the old one, which harms
+    ///   nobody.
+    /// - **Read**, a loaded face stays as it is whatever happens to its file. But
+    ///   each process holds every file it loads whole, and it loads all faces of
+    ///   a style's fallback chain. Where a desktop's Fontconfig aliases add Noto
+    ///   Sans CJK and Noto Color Emoji, that is 30 MiB even for a Latin text,
+    ///   where mapped fonts take 2 to 4 MiB, shared.
+    ///
+    /// Clear it where the end of the process costs more than that memory: a
+    /// compositor takes the whole session with it. The strikes of a [shared
+    /// cache](crate::shared) are mapped either way.
+    pub map_installed: bool,
 }
 
 impl Options {
@@ -167,6 +188,7 @@ impl Options {
             config: Some(PathBuf::from("/etc/fonts/fonts.conf")),
             cache,
             language: String::new(),
+            map_installed: true,
         }
     }
 }
@@ -466,10 +488,10 @@ impl FontCollection {
     }
 
     /// The bytes of `record`'s file, mapped if it lies under `/usr/share` and
-    /// read whole otherwise, checked against the size and modification time
-    /// the scan saw, not the status-change time, which a new hard link to the
-    /// file moves too, as each deployment of OSTree makes. O(file bytes) when
-    /// read.
+    /// the options allow it, and read whole otherwise, checked against the size
+    /// and modification time the scan saw, not the status-change time, which a
+    /// new hard link to the file moves too, as each deployment of OSTree makes.
+    /// O(file bytes) when read.
     fn read(&self, record: &FaceRecord) -> Result<Shared, &'static str> {
         const CHANGED: &str = "unreadable or changed";
         let path = record.path();
@@ -478,7 +500,7 @@ impl FontCollection {
         if !unchanged {
             return Err(CHANGED);
         }
-        let bytes: Shared = if map::package_managed(path) {
+        let bytes: Shared = if self.options.map_installed && map::package_managed(path) {
             Arc::new(map::Mapping::open(path).map_err(|_| CHANGED)?)
         } else {
             Arc::new(fs::read(path).map_err(|_| CHANGED)?)

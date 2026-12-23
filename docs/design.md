@@ -1439,10 +1439,36 @@ what it found holds until an event says otherwise:
 
 | Faces in | Are |
 |---|---|
-| The font directories under `/usr/share`, which only the package manager writes | Memory-mapped read-only on 64-bit targets. Elsewhere they are read into memory. Package managers replace those files rather than truncate them |
+| The font directories under `/usr/share`, which only the package manager writes | Memory-mapped read-only on 64-bit targets, unless the caller clears `Options::map_installed`. Elsewhere they are read into memory. Package managers replace those files rather than truncate them |
 | `~/.fonts`, `$XDG_DATA_HOME/fonts`, and `/usr/local/share/fonts`, which users and administrators write, and every other directory | Read into memory. Copying a file over one truncates it in place, which would fault a process that maps it with `SIGBUS` |
 
 The faces of one file share its bytes, mapped or read, across rescans too.
+
+`Options::map_installed` is the caller's choice between memory and safety:
+
+| | Mapped, the default | Read |
+|---|---|---|
+| Memory | Only the pages that are used, shared by every process that maps the file and with the page cache | Every loaded file whole, in each process |
+| A Latin text in Noto Sans on a desktop | 1,8 MiB, shared | 30,5 MiB, private |
+| Text in ten scripts with an emoji there | 4 MiB, shared | 30,7 MiB, private |
+| A file replaced by a new one, as package managers do | The loaded face keeps the old one | The same |
+| A file written over in place, as `cp` onto it does | Its bytes change under the face, for which Rust promises nothing | The loaded face stays as it is |
+| A file that gets shorter in place | The next read of a page past its end kills the process with `SIGBUS` | The loaded face stays as it is |
+
+A Latin text costs almost as much to read as any other there, because the faces
+of a kept chain all load when the chain is made, and that desktop's Fontconfig
+aliases add Noto Sans CJK (18,6 MiB) and Noto Color Emoji (10,2 MiB) to each. A
+chain of Noto Sans alone costs 0,6 MiB to read.
+
+Map in a program that can be started again. Read where its end costs more than
+the memory, as in a compositor, which takes the session with it. A compositor
+that opens the [shared cache](#shared-cache) still maps its strikes.
+
+Linux offers a library no way to share the pages and rule the fault out. No flag
+of `mmap` holds the pages of a file that shrinks, only the owner of a file or a
+privileged process may take a lease on it, and only a `memfd`, which is a copy,
+can be sealed against shrinking. A handler for `SIGBUS` would belong to the whole
+process.
 
 The standard library has no memory mapping or inotify. So discovery and the
 [shared cache](#shared-cache) declare the C library's `mmap`, `munmap`,
@@ -1624,8 +1650,8 @@ wrote a strike chose what its glyphs look like.
 ### Other memory
 
 Font files under `/usr/share` are already mapped read-only and shared through
-the page cache. The face index cache is read into memory, and shaping caches
-stay private.
+the page cache, unless the caller [has them read](#reading-font-files). The face
+index cache is read into memory, and shaping caches stay private.
 
 ## Rasterisation
 

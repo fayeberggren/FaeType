@@ -102,6 +102,7 @@ fn options(root: &Path) -> Options {
         config: Some(root.join("etc/fonts.conf")),
         cache: Some(root.join("cache")),
         language: String::new(),
+        map_installed: true,
     }
 }
 
@@ -3452,6 +3453,46 @@ fn the_faces_of_a_file_share_its_bytes() {
     assert_ne!(bytes(&second, "Another"), one);
 }
 
+/// A font under `/usr/share/fonts`, if any is installed.
+fn installed() -> Option<PathBuf> {
+    let mut found = vec![PathBuf::from("/usr/share/fonts")];
+    while let Some(path) = found.pop() {
+        if path.extension().is_some_and(|extension| extension == "ttf") {
+            return fs::canonicalize(path).ok();
+        }
+        let entries = fs::read_dir(path).into_iter().flatten().flatten();
+        found.extend(entries.map(|entry| entry.path()));
+    }
+    None
+}
+
+#[test]
+fn an_installed_font_is_mapped_unless_the_options_say_no() {
+    let Some(font) = installed() else {
+        return eprintln!("not run: no font is installed under /usr/share/fonts");
+    };
+    let root = TempDir::new("installed");
+    let link = root.path().join("share/fonts/link.ttf");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&font, link).unwrap();
+    for map_installed in [false, true] {
+        let collection = FontCollection::scan(Options {
+            map_installed,
+            ..options_of(root.path().join("share"))
+        });
+        let bytes = collection.face(FaceId(0)).unwrap().shared().unwrap();
+        let at = (*bytes).as_ref().as_ptr().addr();
+        let maps = fs::read_to_string("/proc/self/maps").unwrap();
+        let mapped = maps.lines().any(|line| {
+            let (first, rest) = line.split_once('-').unwrap();
+            let end = rest.split(' ').next().unwrap();
+            let [first, end] = [first, end].map(|x| usize::from_str_radix(x, 16).unwrap());
+            (first..end).contains(&at) && rest.ends_with(font.to_str().unwrap())
+        });
+        assert_eq!(mapped, map_installed && cfg!(target_pointer_width = "64"));
+    }
+}
+
 #[test]
 fn passes_over_faces_that_fail_to_load() {
     let root = TempDir::new("broken");
@@ -4333,6 +4374,7 @@ fn options_of(share: PathBuf) -> Options {
         config: None,
         cache: None,
         language: String::new(),
+        map_installed: true,
     }
 }
 
