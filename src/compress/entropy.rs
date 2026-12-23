@@ -89,11 +89,13 @@ impl Tally {
 }
 
 /// What each symbol costs, in [`FINE`]s, in a code for symbols that occur
-/// `counts` times, one that does not as if it did half a time. O(s) for s
-/// symbols.
+/// `counts` times, one that does not as if it did half a time: a bit at least,
+/// as in every code but that of a single symbol. O(s) for s symbols.
 pub(super) fn symbol_costs(counts: &[u32]) -> Vec<u32> {
     let total = log2(2 * counts.iter().sum::<u32>() + counts.len() as u32);
-    let cost = |&count: &u32| (total - log2(2 * count + 1)) / (BIT / FINE);
+    let used = counts.iter().filter(|&&count| count > 0).count();
+    let least = if used > 1 { FINE } else { 0 };
+    let cost = |&count: &u32| ((total - log2(2 * count + 1)) / (BIT / FINE)).max(least);
     counts.iter().map(cost).collect()
 }
 
@@ -185,8 +187,11 @@ mod tests {
         let bits = 60 + 40 + 4 * 1600;
         assert_eq!(price(&[100; 16]), bits * u64::from(BIT));
         assert_eq!(price(&[0; 5]), 0);
-        // Of 2 × 4 + 4 halves, 1, 7, 1 and 3.
-        let costs = [1.0, 7.0, 1.0, 3.0].map(|n: f64| ((12.0 / n).log2() * f64::from(FINE)) as u32);
+        // Of 2 × 4 + 4 halves, 1, 7, 1 and 3, where 7 of 12 make less than a bit.
+        let bits = |n: f64, of: f64| ((of / n).log2() * f64::from(FINE)) as u32;
+        let costs = [bits(1.0, 12.0), FINE, bits(1.0, 12.0), bits(3.0, 12.0)];
         assert_eq!(symbol_costs(&[0, 3, 0, 1]), costs);
+        // One symbol alone.
+        assert_eq!(symbol_costs(&[0, 3]), [bits(1.0, 8.0), bits(7.0, 8.0)]);
     }
 }

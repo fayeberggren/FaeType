@@ -76,7 +76,7 @@ they are, and copies of earlier bytes, in three steps:
 
 Both take O(n) for n bytes. Of a font's bytes, each takes `to_brotli` about
 5.500 instructions and `to_zlib` 1.600. The slowest data found, random bytes of
-two values, takes 27.000 with Brotli. A collection of 20 MB takes `to_woff2`
+two values, takes 30.000 with Brotli. A collection of 20 MB takes `to_woff2`
 240 MiB of memory. Costs are integers, so the same input gives the same bytes on
 every machine.
 

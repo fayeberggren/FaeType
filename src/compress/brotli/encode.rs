@@ -1089,6 +1089,14 @@ mod tests {
     }
 
     #[test]
+    fn copies_runs_of_a_byte_that_would_take_a_bit_each() {
+        // One byte in 20 is a 1; as literals, all take an eighth.
+        let bytes = random(4, 20, 100_000).into_iter();
+        let data: Vec<u8> = bytes.map(|byte| u8::from(byte == 0)).collect();
+        assert!(to_brotli(&data).len() < 100_000 / 18);
+    }
+
+    #[test]
     fn cuts_blocks_where_the_bytes_change() {
         // Three kinds of bytes, of which the last occurs the most. The types
         // are numbered as they come.
