@@ -169,6 +169,18 @@ case("u1B13 u1B44 u1B13", SHORT)
 face("use-pref-stop", { GSUB = as("bali", F.layout({ { "pref", 0 } },
   { { F.chain(6, { "u1B44" }, { "u1B13" }, {}, { { 0, 1 } }) }, { F.single { u1B13 = "x1" } } })) })
 case("u1B13 u1B44 u1B13", SHORT)
+note "Moves of USE: a later piece stays where it is, also once it has taken a mark"
+face("use-piece-with-mark", { GDEF = F.gdef { [1] = "u1B13 x1 x2", [3] = "u1B3E" },
+  GSUB = as("bali", F.layout({ { "ccmp", 0 }, { "blwf", 2 } },
+    { { F.chain(6, { "u1B13" }, { "u1B3E" }, {}, { { 0, 1 } }) }, { F.multiple { u1B3E = "x1 x2" } }, { F.ligature { { "x2 u1B3E", "x3" } } } })) })
+case("u1B13 u1B3E", SHORT)
+case("u1B13 u1B3E u1B3E", SHORT)
+note "Moves of USE: a vowel sign that is at home in a ligature stays"
+face("use-at-home", { GDEF = F.gdef { [1] = "u1B13 x2", [3] = "u1B3E" },
+  GSUB = as("bali", F.layout({ { "ccmp", 0 }, { "blwf", 2 } },
+    { { F.chain(6, { "u1B13", "u1B3E" }, { "u1B3E" }, {}, { { 0, 1 } }) }, { F.single { u1B3E = "x2" } }, { flag = 8, F.ligature { { "u1B13 x2", "x1" } } } })) })
+case("u1B13 u1B3E", SHORT)
+case("u1B13 u1B3E u1B3E", SHORT)
 note "Order of Arabic marks: a row of any length is sorted and moved"
 face("arabic", {})
 case("u0628 " .. ("u064E "):rep(24) .. "u0654", SHORT)
@@ -201,6 +213,11 @@ for _, f in ipairs { "rvrn", "ltra", "ltrm", "ccmp" } do
   case("u1B13 u1B13 u1B3E", SHORT, own and "[x1=0|u1B3E=0]", own and EARLY)
   face("indic-cut-" .. f, deva({ { f, 0 } }, { { F.ligature { { "u0915 u0915", "x1" } } } }))
   case("u0915 u0915 u093F", SHORT, own and "[x1=0|u093F=0]", own and EARLY)
+end
+note "USE: the features of the direction and `rand` come before the script's first stage"
+for _, f in ipairs { "ltra", "ltrm", "rand" } do
+  face("use-first-" .. f, bali({ { "ccmp", 0 }, { f, 1 } }, { { F.single { u1B13 = "x1" } }, { F.single { u1B13 = "x2" } } }))
+  case("u1B13", SHORT)
 end
 note "Two syllables stay two when what stood between them is taken or deleted"
 face("cut-taken", deva({ { "ccmp", 0 } }, { { F.ligature { { "u094D zwnj", "x1" } } } }))

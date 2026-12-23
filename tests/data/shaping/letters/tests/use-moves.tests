@@ -76,6 +76,12 @@
 ../fonts/use-words.ttf;--no-positions --show-flags --script=bali --features=init[1:2];U+1B13,U+0020,U+1B14;[ka.isol=0|space=1|kha.isol=2]
 ../fonts/use-words.ttf;--no-positions --show-flags --script=bali --features=-medi[0:9];U+1B13,U+1B14,U+1B13;[ka.init=0|kha.medi=1#1|ka.fina=2#1]
 ../fonts/use-words.ttf;--no-positions --show-flags --script=bali --features=-medi[0:9];U+1B13,U+0020,U+1B14;[ka.isol=0|space=1|kha.isol=2]
+../fonts/use-words.ttf;--no-positions --show-flags --script=bali --features=init,-init[0:1];U+1B13,U+1B14,U+1B13;[ka.init=0|kha.medi=1#1|ka.fina=2#1]
+../fonts/use-words.ttf;--no-positions --show-flags --script=bali --features=medi,medi[0:1]=2;U+1B13,U+1B14,U+1B13;[ka.init=0|kha.medi=1#1|ka.fina=2#1]
+# FæType's own: a range that repeats the value of the whole run changes nothing
+../fonts/use-words.ttf;--no-positions --show-flags --script=bali --features=init,init[1:2];U+1B13,U+1B14,U+1B13;[ka.init=0|kha.init=1#1|ka.init=2#1]
+# FæType's own: a range's setting is lost inside a word, whatever its value
+../fonts/use-words.ttf;--no-positions --show-flags --script=bali --features=init,init[1:2]=2;U+1B13,U+1B14,U+1B13;[ka.init=0|kha.medi=1#1|ka.fina=2#1]
 # one of the four is enough
 ../fonts/use-words-medi.ttf;--no-positions --show-flags --script=bali;U+1B13,U+1B14,U+1B13;[ka=0|kha.medi=1#1|ka=2#1]
 ../fonts/use-words-medi.ttf;--no-positions --show-flags --script=bali;U+1B13,U+1B14;[ka=0|kha=1#1]

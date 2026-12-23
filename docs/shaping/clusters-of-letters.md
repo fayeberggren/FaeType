@@ -108,9 +108,14 @@ features change that as follows (`H`):
 | 1 for a range | On in the range as well as where the shaper has it |
 | 0 for a range | Works on features that are on for the whole run, and on the joining forms of [joining scripts](#joining-scripts). Without effect on the glyph-by-glyph features of Indic, Khmer and USE, since the shaper chooses those glyphs later |
 
+A value of 2 or more for the whole run counts as 1 in this table (`F`). For a
+range it turns the feature on as well, but in USE a glyph that `rphf` replaces
+there is then no R.
+
 One exception, the word forms of [USE](#word-forms-in-scripts-that-do-not-join):
-one that is set to 1 for the whole run is on everywhere, and the others still go
-by place. A range's setting is lost inside a word.
+one with a value for the whole run is on everywhere, and the others go by place.
+So does one that only a range sets, or that a range gives another value than the
+whole run. In a word the range's setting is then lost, whatever its value (`F`).
 
 ## Stages
 
@@ -789,7 +794,9 @@ after stage 4. A *stop* is a plain glyph of class H, AL or ST.
 - Each VPre and VMPre goes back to just after the last stop before it, or to the
   start. A later one goes before an earlier one.
 - When a lookup split a VPre or VMPre, only its first piece moves, as the page
-  has it for split vowels.
+  has it for split vowels. A later one stays, also once it has taken marks into
+  itself ([L2](engine.md#6-ligatures-and-their-marks)), and so does a VPre or
+  VMPre that is at home in a ligature (`H`).
 - A move joins the range it crosses.
 - Medials before the base (MPre) stay, as the page says.
 
@@ -800,8 +807,8 @@ other USE scripts, a font that has at least one of the four gets them by
 syllable (`H`):
 
 - A word is an unbroken row of *letter*, *number* and *broken* syllables.
-- A *letter* syllable whose base (behind an R or CS) is a GB is outside, and so
-  are all others.
+- A *letter* syllable with a GB at the start, or directly behind an R or CS
+  there, is outside, and so are all others.
 - A syllable with a ZWNJ in it is the last of its word.
 - All glyphs of the only syllable of a word have `isol`, of the first `init`, of
   the last `fina`, of the others `medi`. This is settled before stage 1.

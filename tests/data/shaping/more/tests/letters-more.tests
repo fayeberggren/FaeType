@@ -41,6 +41,12 @@
 # Moves of USE: what pref replaced goes to the front, or stops behind a plain halant
 ../fonts/use-pref.ttf;--no-positions;U+1B13,U+1B44,U+1B13;[x1=0|u1B13=0]
 ../fonts/use-pref-stop.ttf;--no-positions;U+1B13,U+1B44,U+1B13;[u1B13=0|u1B44=0|x1=2]
+# Moves of USE: a later piece stays where it is, also once it has taken a mark
+../fonts/use-piece-with-mark.ttf;--no-positions;U+1B13,U+1B3E;[x1=0|u1B13=0|x2=0]
+../fonts/use-piece-with-mark.ttf;--no-positions;U+1B13,U+1B3E,U+1B3E;[x1=0|u1B13=0|x3=0]
+# Moves of USE: a vowel sign that is at home in a ligature stays
+../fonts/use-at-home.ttf;--no-positions;U+1B13,U+1B3E;[u1B3E=0|u1B13=0]
+../fonts/use-at-home.ttf;--no-positions;U+1B13,U+1B3E,U+1B3E;[x1=0|u1B3E=0]
 # Order of Arabic marks: a row of any length is sorted and moved
 ../fonts/arabic.ttf;--no-positions;U+0628,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+0654;[u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u064E=0|u0654=0|u0628=0]
 # FæType's own: a row of any length is sorted
@@ -81,6 +87,10 @@
 ../fonts/indic-cut-ltrm.ttf;--no-positions;U+0915,U+0915,U+093F;[x1=0|u093F=0]
 ../fonts/use-cut-ccmp.ttf;--no-positions;U+1B13,U+1B13,U+1B3E;[u1B13=0|u1B3E=1|u1B13=1]
 ../fonts/indic-cut-ccmp.ttf;--no-positions;U+0915,U+0915,U+093F;[u0915=0|u093F=1|u0915=1]
+# USE: the features of the direction and `rand` come before the script's first stage
+../fonts/use-first-ltra.ttf;--no-positions;U+1B13;[x2=0]
+../fonts/use-first-ltrm.ttf;--no-positions;U+1B13;[x2=0]
+../fonts/use-first-rand.ttf;--no-positions;U+1B13;[x2=0]
 # Two syllables stay two when what stood between them is taken or deleted
 ../fonts/cut-taken.ttf;--no-positions;U+0915,U+094D,U+200C,U+0915,U+093F;[u0915=0|x1=0|u093F=3|u0915=3]
 ../fonts/cut-deleted.ttf;--no-positions;U+0915,U+094D,U+200C,U+0915,U+093F;[u0915=0|u094D=0|u093F=3|u0915=3]

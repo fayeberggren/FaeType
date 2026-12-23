@@ -16,6 +16,7 @@ use super::script::joining::{ARABIC, SYRIAC};
 use super::script::khmer::KHMER;
 use super::script::myanmar::MYANMAR;
 use super::script::thai::THAI;
+use super::script::universal::UNIVERSAL;
 use super::walk::{substitutions, walk};
 use super::work::Work;
 use super::{Checked, Direction, Feature, Job, Part, Recipe, Run, ShapedGlyph, Shaper, history};
@@ -132,7 +133,7 @@ fn part_of(shaper: Shaper, script: Script) -> &'static Part {
         Shaper::Khmer => &KHMER,
         Shaper::Myanmar => &MYANMAR,
         Shaper::Thai => &THAI,
-        Shaper::Universal => &DEFAULT,
+        Shaper::Universal => &UNIVERSAL,
     }
 }
 

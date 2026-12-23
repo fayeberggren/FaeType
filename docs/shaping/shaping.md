@@ -172,6 +172,7 @@ Here HarfBuzz's output is not the reference. A comment that begins with
 | A lookup under several features (R3) | It takes the value of the one that the caller named last. When the caller named none, it draws at random if `rand` is one of them | The caller's last word counts |
 | How many features find [room](run.md#what-a-caller-asks-for) | 32 that differ from glyph to glyph, and any number for the whole run | A feature that is on everywhere needs no room |
 | `rand` with a value ([Random alternates](run.md#random-alternates)) | Every value that the caller gives picks that alternate | No value needs a second meaning |
+| Ranges for the word forms of USE ([settings](clusters-of-letters.md#a-shapers-features-and-the-callers)) | One that repeats the value of the whole run changes nothing. Any other is lost inside a word | A value means itself |
 | `half` at 1 for a whole Indic run ([settings](clusters-of-letters.md#a-shapers-features-and-the-callers)) | A ZWNJ takes `half` away, and nothing else | A ZWNJ prevents half forms |
 | [Language tags](run.md#languages) of some codes and of malformed strings | They follow from the registries and from RFC 5646 | These are the sources |
 | **Lookups** | | |

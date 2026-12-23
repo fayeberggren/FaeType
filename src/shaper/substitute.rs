@@ -123,12 +123,7 @@ fn join(row: &mut Row, parts: &[Place], glyph: u16) {
         if base {
             (last + 1..end).for_each(|place| row.set_home(place, Home::default()));
         }
-        // It is no piece any more.
-        let home = match old.home.ligature {
-            0 => Home::default(),
-            _ => old.home,
-        };
-        return row.join(parts, glyph, old.class, home);
+        return row.join(parts, glyph, old.class, old.home);
     }
     let ligature = row.number_ligature();
     let mut letters = 0;

@@ -235,7 +235,8 @@ struct Home {
     /// A number for each ligature of the run from 1, or 0 for none.
     ligature: u16,
     /// At home in a ligature, the letter it belongs to, from 1. Else its
-    /// number as a piece, 0 for the first and for what is no piece.
+    /// number as a piece, which it keeps when it takes marks into itself, 0 for
+    /// the first one and for what never was a piece.
     letter: u8,
     /// How many letters it has if it is the ligature itself, else 0.
     letters: u8,

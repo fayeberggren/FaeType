@@ -6,3 +6,4 @@ pub(super) mod joining;
 pub(super) mod khmer;
 pub(super) mod myanmar;
 pub(super) mod thai;
+pub(super) mod universal;

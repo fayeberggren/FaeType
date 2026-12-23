@@ -77,16 +77,25 @@ const UNCUT: &[&str] = &[
 ];
 
 /// The scripts with a part of their own that the shaper has.
-const PARTS: &[Script] = &[
-    Script::Arabic,
-    Script::Hangul,
-    Script::Hebrew,
-    Script::Khmer,
-    Script::Lao,
-    Script::Myanmar,
-    Script::Syriac,
-    Script::Thai,
-];
+#[rustfmt::skip]
+const PARTS: &[Script] = {
+    use Script::*;
+    &[
+        Arabic, Hangul, Hebrew, Khmer, Lao, Myanmar, Syriac, Thai,
+        // The Universal Shaping Engine's.
+        Adlam, Ahom, Balinese, Batak, BeriaErfe, Bhaiksuki, Brahmi, Buginese, Buhid, Chakma, Cham,
+        Chorasmian, CyproMinoan, DivesAkuru, Dogra, Duployan, EgyptianHieroglyphs, Elymaic, Garay,
+        Grantha, GunjalaGondi, GurungKhema, HanifiRohingya, Hanunoo, Javanese, Jurchen, Kaithi,
+        Kawi, KayahLi, Kharoshthi, KhitanSmallScript, Khojki, Khudawadi, KiratRai, Lepcha, Limbu,
+        Mahajani, Makasar, Mandaic, Manichaean, Marchen, MasaramGondi, Medefaidrin, MeeteiMayek,
+        Miao, Modi, Mongolian, Multani, NagMundari, Nandinagari, Newa, Nko, NyiakengPuachueHmong,
+        OlOnal, OldSogdian, OldUyghur, PahawhHmong, PhagsPa, ProtoCuneiform, PsalterPahlavi, Rejang,
+        Saurashtra, Seal, Sharada, Siddham, Sidetic, Sinhala, Sogdian, Soyombo, Sundanese, Sunuwar,
+        SylotiNagri, Tagalog, Tagbanwa, TaiLe, TaiTham, TaiViet, TaiYo, Takri, Tangsa, Tibetan,
+        Tifinagh, Tirhuta, Todhri, TolongSiki, Toto, TuluTigalari, Vithkuqi, Wancho, Yezidi,
+        ZanabazarSquare,
+    ]
+};
 
 /// Runs whose script asks for a part that the shaper doesn't have yet.
 fn waits(face: &Face, script: Script) -> Option<&'static str> {
