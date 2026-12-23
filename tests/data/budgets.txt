@@ -26,12 +26,12 @@ groups x86-64-v2 avx512bw avx512f avx512vl ermsb
 groups armv8.2-a
 groups armv8-a
 
-shape-latin x86-64-v3 1428
-shape-devanagari x86-64-v3 5518
-shape-arabic x86-64-v3 2533
-first-runs-latin x86-64-v3 900283 over
-first-runs-devanagari x86-64-v3 1866751 over
-first-runs-arabic x86-64-v3 591484 over
+shape-latin x86-64-v3 1436
+shape-devanagari x86-64-v3 5510
+shape-arabic x86-64-v3 2521
+first-runs-latin x86-64-v3 899866 over
+first-runs-devanagari x86-64-v3 1861188 over
+first-runs-arabic x86-64-v3 590284 over
 shape-cache-hit x86-64-v3 285
 outline-glyf x86-64-v3 1918
 outline-cff2 x86-64-v3 23171
@@ -53,12 +53,12 @@ discovery-cold x86-64-v3 91732
 discovery-warm x86-64-v3 1852659
 label-generic x86-64-v3 37561
 
-shape-latin x86-64-v2 1473
-shape-devanagari x86-64-v2 5628
-shape-arabic x86-64-v2 2601
-first-runs-latin x86-64-v2 936975 over
-first-runs-devanagari x86-64-v2 1911362 over
-first-runs-arabic x86-64-v2 606453 over
+shape-latin x86-64-v2 1467
+shape-devanagari x86-64-v2 5593
+shape-arabic x86-64-v2 2577
+first-runs-latin x86-64-v2 937887 over
+first-runs-devanagari x86-64-v2 1909127 over
+first-runs-arabic x86-64-v2 602878 over
 shape-cache-hit x86-64-v2 286
 outline-glyf x86-64-v2 2135
 outline-cff2 x86-64-v2 24915

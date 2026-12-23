@@ -3109,7 +3109,7 @@ multiple of its ceiling at that CPU level:
 
 | Operation | Ceiling | `x86-64-v2`, `armv8-a` | Measured, `x86-64-v3` | Measured, `x86-64-v2` | Measured, `armv8.2-a` | Measured, `armv8-a` |
 |---|---|---|---|---|---|---|
-| Shape, Latin with kerning and ligatures | 1.500 per glyph | — | within (0,95 ×) | within (0,98 ×) | not measured | not measured |
+| Shape, Latin with kerning and ligatures | 1.500 per glyph | — | within (0,96 ×) | within (0,98 ×) | not measured | not measured |
 | Shape, Devanagari or Arabic | 6.000 per glyph | — | Devanagari within (0,9 ×); Arabic within (0,4 ×) | Devanagari within (0,9 ×); Arabic within (0,4 ×) | not measured | not measured |
 | Shape, a face's first two runs, Latin | 680.000 per sentence | — | over (1,3 ×) | over (1,4 ×) | not measured | not measured |
 | Shape, a face's first two runs, Devanagari | 1.330.000 per sentence | — | over (1,4 ×) | over (1,4 ×) | not measured | not measured |
