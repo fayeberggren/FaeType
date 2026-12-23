@@ -1027,18 +1027,14 @@ impl<'a> Compiler<'a> {
         let paint =
             |c: &mut Self, paint, opacity| c.paint(paint, opacity, style.color, &commands, state);
         let fill = paint(self, &style.fill, style.fill_opacity)?;
+        let mut stroke = None;
         // No stroke needs no stroke style.
-        let stroke_style = match style.stroke {
-            super::style::Paint::None => None,
-            _ => self.stroke_style(style, state.viewport)?,
-        };
-        let stroke = match stroke_style {
-            Some(stroke_style) => {
-                let paint = paint(self, &style.stroke, style.stroke_opacity)?;
-                paint.map(|paint| (paint, stroke_style))
-            }
-            None => None,
-        };
+        if !matches!(style.stroke, super::style::Paint::None)
+            && let Some(stroke_style) = self.stroke_style(style, state.viewport)?
+            && let Some(paint) = paint(self, &style.stroke, style.stroke_opacity)?
+        {
+            stroke = Some((paint, stroke_style));
+        }
         if self.shapes.is_some() {
             let fill = fill.map(|paint| (paint, style.fill_rule));
             self.list(super::Shape {
@@ -1251,15 +1247,16 @@ impl<'a> Compiler<'a> {
         }
         if self.shapes.is_some() {
             // A shape is listed with its own opacity.
-            let asked = [
+            for (asked, name) in [
                 (container && opacity < 1.0, "opacity"),
                 (style.mix_blend_mode != Mode::SourceOver, "mix-blend-mode"),
                 (style.clip_path.is_some(), "clip-path"),
                 (style.mask.is_some(), "mask"),
                 (style.filter.is_some(), "filter"),
-            ];
-            for (_, name) in asked.into_iter().filter(|&(asked, _)| asked) {
-                self.leave_out(name);
+            ] {
+                if asked {
+                    self.leave_out(name);
+                }
             }
             return Ok(Effects::Plain);
         }

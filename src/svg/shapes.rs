@@ -75,17 +75,14 @@ impl Compiler<'_> {
         true
     }
 
-    /// Lists `shape` unless it draws nothing. O(1).
+    /// Lists `shape` unless it has neither a fill nor a stroke. O(1).
     pub fn list(&mut self, shape: Shape) -> Result<(), Error> {
         if shape.fill.is_none() && shape.stroke.is_none() {
             return Ok(());
         }
-        let dashes = shape.stroke.iter().map(|(_, style)| style.dashes.len());
-        self.charge(
-            size_of::<Shape>()
-                + size_of_val(&*shape.path)
-                + size_of::<f32>() * dashes.sum::<usize>(),
-        )?;
+        let dashes = shape.stroke.as_ref();
+        let dashes = dashes.map_or(0, |(_, style)| size_of_val(&*style.dashes));
+        self.charge(size_of::<Shape>() + size_of_val(&*shape.path) + dashes)?;
         self.shapes.get_or_insert_default().list.push(shape);
         Ok(())
     }
