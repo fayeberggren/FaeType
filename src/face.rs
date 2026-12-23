@@ -37,7 +37,7 @@ use super::shape::{Kept, script_tags};
 use super::strips::{self, Tiling};
 use super::tables::base::{self, BaseTable, Baseline, Baselines};
 use super::tables::cff::{Cff, Cids};
-use super::tables::cmap::{self, Choice, Variant};
+use super::tables::cmap::{self, Choice, Subtable, Variant};
 use super::tables::glyf::Loca;
 use super::tables::glyph_names::{self, GlyphNames};
 use super::tables::gvar::Gvar;
@@ -397,6 +397,32 @@ impl Face {
         name::name(self.bytes(&self.tables.name)?, id)
             .ok()
             .flatten()
+    }
+
+    /// The `cmap` subtable of `platform` and `encoding`, read by its own
+    /// codes, `None` without one: where [`Face::glyph`] maps a character
+    /// through the subtable that serves it best, this gives the one asked
+    /// for, as PDF does to find a TrueType font's glyphs. O(r) for r encoding
+    /// records.
+    pub fn cmap_subtable(&self, platform: u16, encoding: u16) -> Option<Subtable<'_>> {
+        let table = self.bytes(&self.tables.cmap)?;
+        Subtable::find(table, platform, encoding, self.glyph_count)
+    }
+
+    /// Calls `visit` with each character that the face maps and its glyph,
+    /// as [`Face::glyph`] gives it, in no order and some maybe twice. O(s +
+    /// c log s) for s segments or groups of `cmap` and the c codes they span.
+    pub fn characters(&self, mut visit: impl FnMut(char, u16)) {
+        let Some(table) = self.bytes(&self.tables.cmap) else {
+            return;
+        };
+        cmap::coverage(table, &self.cmap, self.glyph_count, |first, last| {
+            for c in (first..=last).filter_map(char::from_u32) {
+                if let Some(glyph) = self.glyph(c) {
+                    visit(c, glyph);
+                }
+            }
+        });
     }
 
     /// The names of the glyphs, `None` for a face without any: those of a
@@ -1363,14 +1389,8 @@ impl FaceInstance {
                 face.glyph_count,
                 |visit| {
                     let symbol = matches!(face.cmap.subtable, Some((_, _, cmap::Encoding::Symbol)));
-                    if let Some(table) = face.bytes(&face.tables.cmap).filter(|_| !symbol) {
-                        cmap::coverage(table, &face.cmap, face.glyph_count, |first, last| {
-                            for c in (first..=last).filter_map(char::from_u32) {
-                                if let Some(glyph) = face.glyph(c) {
-                                    visit(u32::from(c), glyph);
-                                }
-                            }
-                        });
+                    if !symbol {
+                        face.characters(|c, glyph| visit(u32::from(c), glyph));
                     }
                 },
                 blues,
@@ -2535,6 +2555,28 @@ pub mod tests {
             extents.width,
             extents.height,
         ]
+    }
+
+    #[test]
+    fn a_truetype_subset_opens_without_the_tables_pdf_leaves_out() {
+        let mut data = font();
+        let face = Face::parse(data.clone().into(), 0).unwrap();
+        let mut found = Vec::new();
+        face.characters(|c, glyph| found.push((c, glyph)));
+        assert_eq!(found, [('A', 1), ('B', 2), ('C', 3)]);
+        let map = face.cmap_subtable(3, 1).unwrap();
+        assert_eq!((map.glyph(0x42), map.glyph(0x44)), (Some(2), None));
+        assert!(face.cmap_subtable(1, 0).is_none());
+        // No `cmap`, and none of `name`, `OS/2`, and `post`.
+        let at = data.windows(4).position(|tag| tag == b"cmap").unwrap();
+        data[at..at + 4].copy_from_slice(b"none");
+        let face = Face::parse(data.into(), 0).unwrap();
+        assert_eq!((face.glyph('A'), face.name(1)), (None, None));
+        assert!(face.cmap_subtable(3, 1).is_none() && face.glyph_names().is_none());
+        assert!(face.encoding().is_none() && face.cids().is_none());
+        face.characters(|c, _| panic!("{c}"));
+        let square = extents(&FaceInstance::new(Arc::new(face), &[]), 1);
+        assert_eq!(square, [0, 1000, 1000, -1000]);
     }
 
     #[test]

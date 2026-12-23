@@ -174,6 +174,54 @@ pub fn glyph(data: &[u8], choice: &Choice, c: u32) -> Option<u16> {
     }
 }
 
+/// A subtable read by its own codes, whatever its platform and encoding
+/// say of them.
+#[derive(Clone, Copy, Debug)]
+pub struct Subtable<'a> {
+    data: &'a [u8],
+    offset: u32,
+    format: u16,
+    glyph_count: u16,
+}
+
+impl<'a> Subtable<'a> {
+    /// The first subtable of `platform` and `encoding` in the `cmap` table
+    /// `data` of a font of `glyph_count` glyphs that maps codes to glyphs and
+    /// whose counts fit it, `None` without one. O(r) for r encoding records.
+    pub fn find(
+        data: &[u8],
+        platform: u16,
+        encoding: u16,
+        glyph_count: u16,
+    ) -> Option<Subtable<'_>> {
+        let records = Reader::at(data, 2).ok()?.u16().ok()?;
+        (0..usize::from(records)).find_map(|index| {
+            let mut record = Reader::at(data, 4 + 8 * index).ok()?;
+            if (record.u16().ok()?, record.u16().ok()?) != (platform, encoding) {
+                return None;
+            }
+            let offset = record.u32().ok()?;
+            let format = check(data, offset as usize)
+                .ok()
+                .filter(|&format| format != 14)?;
+            Some(Subtable {
+                data,
+                offset,
+                format,
+                glyph_count,
+            })
+        })
+    }
+
+    /// The glyph of `code`, `None` for one that the subtable maps to glyph 0,
+    /// to a glyph that the font lacks, or not at all. O(log s) for s segments
+    /// or groups.
+    pub fn glyph(&self, code: u32) -> Option<u16> {
+        let glyph = lookup(self.data, self.offset as usize, self.format, code).ok()?;
+        (glyph != 0 && glyph < self.glyph_count).then_some(glyph)
+    }
+}
+
 /// The last code of segment `index` of the format 4 subtable at `offset`.
 /// O(1).
 #[inline(always)]
@@ -546,6 +594,37 @@ mod tests {
             out.bytes(data);
         }
         out.0
+    }
+
+    #[test]
+    fn finds_subtables_by_platform_and_encoding_and_reads_their_own_codes() {
+        // A Symbol subtable of U+F041 to glyph 3, a Mac one of code 0x8e to
+        // glyph 5, and a Unicode one whose counts pass the table.
+        let mut mac = vec![0, 0, 1, 6, 0, 0];
+        mac.extend([0; 256]);
+        mac[6 + 0x8e] = 5;
+        let mut cut = format4(&[(65, 65, 0, &[])]);
+        cut[6] = 0xff;
+        let symbol = format4(&[(0xf041, 0xf041, 3 - 0xf041u16 as i16, &[])]);
+        let table = cmap(&[(3, 0, symbol.clone()), (3, 1, cut), (1, 0, mac)]);
+        let glyph = |platform, encoding, code| {
+            Subtable::find(&table, platform, encoding, 6).map(|map| map.glyph(code))
+        };
+        assert_eq!(glyph(3, 0, 0xf041), Some(Some(3)));
+        assert_eq!(glyph(3, 0, 0x41), Some(None));
+        assert_eq!(glyph(1, 0, 0x8e), Some(Some(5)));
+        assert_eq!(glyph(1, 0, 0xe9), Some(None));
+        assert_eq!(glyph(1, 0, 0x1_0000), Some(None));
+        assert_eq!((glyph(3, 1, 65), glyph(0, 3, 65)), (None, None));
+        // A glyph past the font's, and the second of two records.
+        let map = Subtable::find(&table, 1, 0, 5).unwrap();
+        assert_eq!(map.glyph(0x8e), None);
+        let table = cmap(&[(3, 1, vec![0, 9]), (3, 1, symbol)]);
+        assert_eq!(
+            Subtable::find(&table, 3, 1, 9).unwrap().glyph(0xf041),
+            Some(3)
+        );
+        assert!(Subtable::find(&table[..11], 3, 1, 9).is_none());
     }
 
     /// Format 4 of segments (start, end, delta, glyphs), each mapped by

@@ -182,6 +182,12 @@ its encoding, its font page, in the high byte of `fsSelection` in a version 0
 | 0xB2, Simplified Arabic, and 0xB3, Traditional Arabic | At the private-use code that Microsoft's [Legacy Arabic Font Encodings](https://learn.microsoft.com/en-us/typography/legacy/legacy_arabic_fonts) gives the character, a letter in its isolated form; an ASCII mark that has its glyph there at the code of its own byte (`src/tables/cmap/arabic.rs`) |
 | Any other | None |
 
+**A subtable by name.** `Face::cmap_subtable(platform, encoding)` gives the one
+you ask for instead, read by its own codes, as PDF's rules for simple TrueType
+fonts need 3/0, 3/1, and 1/0 apart. `Face::characters` goes over all that the
+face maps, with the glyph of each, so that you can go from a glyph back to a
+character.
+
 ### Glyph names, codes, and CIDs
 
 A PDF file names the glyphs of its fonts in three ways, which a `Face` answers
