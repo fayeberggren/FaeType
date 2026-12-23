@@ -1657,7 +1657,8 @@ most 4.096:
 | A glyph | Its pixels per em |
 | A COLR or SVG glyph's picture | The glyph's pixels per em |
 | A stroke of a glyph's outline | The glyph's pixels per em |
-| Any other path, or an SVG document | The longer side of the area it draws in, never its own extent |
+| Any other path | The longer side of the area it draws in, never its own extent |
+| An SVG document, or a tile of one | The longer side of the area it draws in or of the whole document at that scale, whichever is longer |
 
 | Limit | Units | Why |
 |---|---|---|
@@ -2496,7 +2497,7 @@ light does. sRGB-encoded values are those that image files and screens hold. A
 | Group depth | 64 |
 | One group layer | The 4.096 × 4.096 pixels of [Codecs](codecs.md) |
 | Memory of the layers and images alive at once | 64 MiB, past which the picture draws in parts, at most 64. It counts the group layers and a filter's images, at 16 bytes a pixel of premultiplied `f32` colour, so 2²² layer pixels, what blurs work in, and the picture's images, each as its header declares it before it decodes, whether it decodes or not. It does not count the picture's own working surface, up to 256 MiB at 4.096 × 4.096 where a filter needs all of its rows; nor a shape's coverage, a byte for each pixel of the rows drawn at once; nor the shapes' lines. A pattern's tile or a filtered image, drawn before the picture, counts its layers beside the picture's images so far, its own among them, and of the surface it draws on what passes the s² pixels that the picture's own may take: only one exists at a time |
-| Pixel operations | 2²² + 2¹⁷ s + 2⁸ s², and at most 2³¹, which it reaches from 2.649 px (`paint::max_work`). s is a COLR or SVG glyph's pixels per em, or the longer side of an SVG document's area, in whole pixels rounded up |
+| Pixel operations | 2²² + 2¹⁷ s + 2⁸ s², and at most 2³¹, which it reaches from 2.649 px (`paint::max_work`). s is a COLR or SVG glyph's pixels per em, or the longer side of a whole SVG document or of the area it draws in, whichever is longer, in whole pixels rounded up |
 | Each fill's or clip's coverage | The paint [fill-work limit](#fill-work) of the size it draws at, 2²⁰ + 2¹⁷ s + 64 s² units |
 | Compiled COLR glyph | 64 MiB of ops, outline commands, flattened points, and colour stops |
 | Decoding work of a COLR glyph | 2²⁴ units, and no more than its picture's limit, which its drawing then shares |
@@ -2543,10 +2544,17 @@ and widened by the reach of its blurs. What it gives them does not depend on how
 much more it runs over. A picture is abandoned where a shape spans more than
 8.192 px across of that part.
 
-**A tile**, a piece of a picture that the caller draws by itself, has the limits
-of its own size, so that the tiles together stay within a fixed multiple of the
-whole's work. Wide blurs read far around a small tile, which can then pass its
-limit where the whole picture draws.
+**A tile**, a piece of an SVG document that the caller draws by itself, has the
+limits of the whole document, so it draws wherever the whole does. Its own size
+says little about its work, since wide blurs read far around it: a few shadows
+over most of an icon make a small tile take a large part of the whole's work. Of
+the 2.118 SVG files of a desktop and 1.779 of resvg's, drawn 1.024 px large, none
+loses a tile of 64 px.
+
+A hostile document can take the whole's limit in every tile. And a caller that
+scales documents by anything but their size, `SvgDocument::size`, lets each
+choose its limits: one that declares 4.096 px or more has those of 4.096 px in
+an area of any size.
 
 **Pixel operations** count the parts below, all before anything is drawn:
 

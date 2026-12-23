@@ -1583,6 +1583,21 @@ fn draws_what_shows_of_a_filter_region_of_any_size() {
     assert!(drawn.pixels.iter().any(|&v| v != 0));
 }
 
+/// The pixels of `part` in `whole`, a picture from the origin.
+fn cut_out(whole: &Picture, part: Raster) -> Picture {
+    let (x, y) = (part.x as usize, part.y as usize);
+    let rows = whole.pixels.chunks(4 * whole.width as usize);
+    let shown = rows.skip(y).take(part.height as usize);
+    Picture {
+        width: part.width,
+        height: part.height,
+        pixels: shown
+            .flat_map(|row| &row[4 * x..4 * (x + part.width as usize)])
+            .copied()
+            .collect(),
+    }
+}
+
 #[test]
 fn draws_a_part_of_a_filtered_picture_as_the_whole_shows_it() {
     let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
@@ -1606,18 +1621,49 @@ fn draws_a_part_of_a_filtered_picture_as_the_whole_shows_it() {
             width,
             height,
         };
-        let part = document.render(&crate::paint::IDENTITY, part).unwrap();
-        let mut pixels = Vec::new();
-        for row in 0..height {
-            let from = 4 * ((y as u32 + row) * 200 + x as u32) as usize;
-            pixels.extend_from_slice(&whole.pixels[from..from + 4 * width as usize]);
-        }
-        let shown = Picture {
-            width,
-            height,
-            pixels,
-        };
-        assert!(part == shown, "at {x}, {y}");
+        let drawn = document.render(&crate::paint::IDENTITY, part).unwrap();
+        assert!(drawn == cut_out(&whole, part), "at {x}, {y}");
+    }
+}
+
+#[test]
+fn a_tile_of_a_filtered_icon_draws_wherever_the_whole_does() {
+    // An inner shadow, a blur, and a drop shadow, each over most of an icon
+    // of 24 units and five times over, drawn 512 px large. A tile of 8 px in
+    // its middle reads so much around it that it takes more work than a
+    // picture of 8 px may.
+    let layers = r##"<g filter="url(#inner)"><circle cx="12" cy="12" r="7" fill="#e85"/></g>
+        <path d="M7 7L17 17" stroke="#fff" stroke-width="3" filter="url(#soft)"/>
+        <rect x="9" y="6" width="6" height="12" rx="2" fill="#5ae" filter="url(#drop)"/>"##;
+    let region = r#"filterUnits="userSpaceOnUse" x="4" y="4" width="16" height="16""#;
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+        <filter id="inner" {region}>
+          <feColorMatrix in="SourceAlpha" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 99 0"
+            result="hard"/>
+          <feOffset dx="2" dy="1"/><feGaussianBlur stdDeviation="2"/>
+          <feComposite in2="hard" operator="arithmetic" k2="-1" k3="1"/>
+          <feBlend in2="SourceGraphic"/></filter>
+        <filter id="soft" {region}><feGaussianBlur stdDeviation="3"/></filter>
+        <filter id="drop" {region}><feOffset dx="1" dy="1"/>
+          <feGaussianBlur stdDeviation="3"/><feBlend in="SourceGraphic"/></filter>{}</svg>"##,
+        layers.repeat(5)
+    );
+    let document = SvgDocument::parse(svg.as_bytes(), &Limits::DEFAULT).unwrap();
+    let scale = [512.0 / 24.0, 0.0, 0.0, 512.0 / 24.0, 0.0, 0.0];
+    let square = |x, y, side| Raster {
+        x,
+        y,
+        width: side,
+        height: side,
+    };
+    let whole = document.render(&scale, square(0, 0, 512)).unwrap();
+    for x in [248, 256] {
+        let tile = square(x, 256, 8);
+        let work = document.picture_work(&scale, tile).unwrap();
+        assert!(work > crate::paint::max_work(8.0), "{work}");
+        let drawn = document.render(&scale, tile).unwrap();
+        assert!(drawn == cut_out(&whole, tile), "at {x}");
     }
 }
 

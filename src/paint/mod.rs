@@ -517,12 +517,12 @@ pub fn fill_work(ops: &[Op], area: Raster) -> u64 {
 /// Runs `ops` into a picture of the device pixels `area`, compositing in
 /// `space`, each fill's and clip's coverage within [`max_fill_work`] of
 /// `size`, the size it draws at: the pixels per em of a glyph's picture,
-/// or the longer side of the area another draws in; and the picture, its
-/// area's pixels first, within [`max_work`] of it. Where its layers would
-/// pass [`MEMORY`], it draws in parts of whole rows, which come out alike.
-/// O(ops × covered pixels), and for each part more, O(n + p + l) for n ops
-/// and their shapes' p points and l lines, and the rows its filters read
-/// again.
+/// or the longer side of another whole, of which `area` may be a tile; and
+/// the picture, its area's pixels first, within [`max_work`] of it. Where
+/// its layers would pass [`MEMORY`], it draws in parts of whole rows, which
+/// come out alike. O(ops × covered pixels), and for each part more,
+/// O(n + p + l) for n ops and their shapes' p points and l lines, and the
+/// rows its filters read again.
 pub fn execute(ops: &[Op], area: Raster, space: Space, size: f32) -> Result<Picture, Error> {
     execute_spent(ops, area, space, size, &mut 0)
 }

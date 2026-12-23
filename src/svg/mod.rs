@@ -219,16 +219,20 @@ impl SvgDocument {
 
     /// Draws the document into the device pixels `area`, its CSS pixels
     /// mapped to device pixels by `transform`, each fill and clip within
-    /// the fill-work limit of the area's longer side
+    /// the fill-work limit of the size it draws at
     /// ([`paint::max_fill_work`]) and the whole picture, its compilation's
     /// work among it, within that size's picture limit
     /// ([`paint::max_work`]), and its images within the reading and
-    /// decoding work of one draw ([`crate::image::MAX_DOCUMENT_WORK`]). A
-    /// small part of a document under wide blurs, which read far around it,
-    /// can pass the picture limit where the whole draws; a larger part takes
-    /// less for each pixel. O(e + s + o × p + d) for e elements and s path
-    /// segments drawn, o ops each covering p pixels, and the images'
-    /// decoding work d.
+    /// decoding work of one draw ([`crate::image::MAX_DOCUMENT_WORK`]).
+    ///
+    /// The size is the longer side of `area` or of the whole document under
+    /// `transform` ([`Self::size`]), whichever is longer. So `area` may be a
+    /// tile of the document, which draws wherever the whole does, though
+    /// under wide blurs, which read far around it, a tile may take as much
+    /// work as the whole. A caller that scales documents by anything but
+    /// their size lets each choose its limits, up to those of 4.096 px.
+    /// O(e + s + o × p + d) for e elements and s path segments drawn, o ops
+    /// each covering p pixels, and the images' decoding work d.
     pub fn render(&self, transform: &Affine, area: Raster) -> Result<Picture, Error> {
         let mut work = 0;
         let (compiled, size) = self.compile_document(transform, area, false, &mut work)?;
@@ -275,7 +279,10 @@ impl SvgDocument {
         work: &mut u64,
     ) -> Result<(render::Compiled, f32), Error> {
         let context = Context::document();
-        let size = area.width.max(area.height) as f32;
+        let [width, height] = self.size();
+        let [x0, y0, x1, y1] = render::map_rect([0.0, 0.0, width, height], transform);
+        let whole = (x1 - x0).max(y1 - y0);
+        let size = whole.max(f64::from(area.width.max(area.height))) as f32;
         let root = render::Root::Document(area);
         let (compiled, spent) = render::compile(self, &context, root, transform, size, strokes);
         *work = spent.work;
