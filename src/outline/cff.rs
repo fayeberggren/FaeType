@@ -912,8 +912,8 @@ impl<'a, S: CffSink> Machine<'a, S> {
         Ok(())
     }
 
-    /// Runs the charstring at `pos..end` in the table and the subroutines
-    /// it calls. O(min(o + w, limit)) for [`Pen`], O(min(o + w, limit) +
+    /// Runs the charstring at `range` in the table and the subroutines it
+    /// calls. O(min(o + w, limit)) for [`Pen`], O(min(o + w, limit) +
     /// min(s, flatten_limit)) for [`FlattenPen`] sampling s points.
     #[inline(never)]
     fn run<const CFF2: bool>(
