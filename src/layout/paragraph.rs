@@ -6,8 +6,8 @@
 
 use crate::shape::cache::ShapeCache;
 use crate::tables::base::Baselines;
-use crate::unicode::bidi;
 use crate::unicode::props::Script;
+use crate::unicode::{bidi, has_language};
 
 use super::Align;
 use super::breaking::{self, Breaker, GRAPHEME, Reach};
@@ -92,13 +92,6 @@ fn level_runs(text: &str, bidi: &bidi::Paragraph, flags: &[u8]) -> Vec<(usize, u
     runs
 }
 
-/// Whether BCP 47 `language` is Chinese or Japanese, for line breaking's
-/// tailoring. O(tag length).
-fn chinese_or_japanese(language: &str) -> bool {
-    let primary = language.split(['-', '_']).next().unwrap_or("");
-    primary.eq_ignore_ascii_case("zh") || primary.eq_ignore_ascii_case("ja")
-}
-
 impl Paragraph {
     /// The paragraph `text` in `spans`, which partition it, at embedding
     /// level `base`, or the level of its first strong character (P2, P3)
@@ -118,7 +111,8 @@ impl Paragraph {
         let last = spans.partition_point(|span| span.end < text.len());
         let styling = spans.iter().take(last + 1);
         let mut languages = styling.map(|span| &span.styled.style.language);
-        let flags = breaking::flags(text, languages.all(|tag| chinese_or_japanese(tag)));
+        let chinese_or_japanese = languages.all(|tag| has_language(tag, &["zh", "ja"]));
+        let flags = breaking::flags(text, chinese_or_japanese);
         let items = itemizer.items(text, &spans, &bidi.levels, &flags);
         let mut metrics = |item: &Item| itemizer.metrics(item, &spans[item.span].styled);
         let baselines =
