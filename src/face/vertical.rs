@@ -3,7 +3,7 @@
 
 use std::mem;
 
-use super::{FaceInstance, Outlines, Scratch, Vorg, round, var};
+use super::{Advances, FaceInstance, Outlines, Scratch, Vorg, round, var};
 
 impl FaceInstance {
     /// How far a vertical line goes on below `glyph`, in font units: `vmtx`'s
@@ -38,6 +38,23 @@ impl FaceInstance {
             }
         };
         advance.clamp(0.0, self.limit())
+    }
+
+    /// What reading the instance's vertical advances needs, as
+    /// [`FaceInstance::advances`]. O(1).
+    #[cold]
+    pub(crate) fn vertical_advances(&self) -> Advances<'_> {
+        let face = &self.0.face;
+        let across = self.advances();
+        let vmtx = face.vmtx();
+        let by_font = vmtx.is_none() || face.vvar().is_some() || face.tables.gvar.is_none();
+        Advances {
+            table: vmtx.unwrap_or(across.table),
+            plain: across.plain && vmtx.is_some(),
+            vertical: true,
+            by_outlines: !across.plain && !by_font,
+            ..across
+        }
     }
 
     /// Where the pen of a vertical line stands at `glyph`, from the glyph's own

@@ -1,6 +1,7 @@
-//! Characters that a font without the feature `vert` has in a form of their own
-//! for vertical lines (`vertical.md`, Presentation forms).
+//! What only vertical runs take (`vertical.md`): the presentation forms of a font
+//! without the feature `vert`, and the way of the glyphs onto the line and off it.
 
+use super::position::advance;
 use super::{Direction, Job, Record, Run, ShapeCache, ShapedRun};
 use crate::face::FaceInstance;
 use crate::unicode::props::Script;
@@ -37,6 +38,32 @@ pub(super) fn stand(job: &Job, characters: &mut [Record]) {
         {
             record.character = FORMS[at].1;
         }
+    }
+}
+
+/// Moves each glyph from its origin onto the line, as
+/// [`FaceInstance::vertical_origin`], but once the work is spent without another
+/// outline. O(glyphs), times what an origin takes.
+#[cold]
+pub(super) fn onto_line(job: &mut Job) {
+    let widths = job.instance.advances();
+    for glyph in &mut job.placed {
+        let width = advance(&widths, glyph.glyph, job.work, job.scratch);
+        let load = !job.work.spent();
+        glyph.x_offset = job.instance.top(glyph.glyph, load, job.scratch) as i32;
+        glyph.y_offset = -(width / 2);
+        job.work.load(job.scratch.work());
+    }
+}
+
+/// Turns the page back, from along and across the line to x and y. O(glyphs).
+#[cold]
+pub(super) fn turn_page(job: &mut Job) {
+    for glyph in &mut job.placed {
+        glyph.y_advance = glyph.x_advance.wrapping_neg();
+        glyph.x_advance = 0;
+        let down = glyph.x_offset.wrapping_neg();
+        (glyph.x_offset, glyph.y_offset) = (glyph.y_offset, down);
     }
 }
 

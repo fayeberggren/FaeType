@@ -716,18 +716,17 @@ impl Default for Deltas {
 }
 
 /// What reading an instance's advances along a line needs: its face's `hmtx`,
-/// or `vmtx` down a vertical one, checked when the face opened, and glyph count,
-/// and off the default location what gives them there: its face's `HVAR` or
-/// `VVAR`, also checked then, or the outlines.
+/// or `vmtx` down a vertical one, checked when the face opened, and glyph
+/// count, whether that table alone gives them, and what does so off the default
+/// location: its face's `HVAR`, also checked then, or the outlines.
 #[derive(Clone, Copy)]
 pub(crate) struct Advances<'a> {
     instance: &'a FaceInstance,
     table: Metrics<'a>,
     glyph_count: u16,
-    /// Whether the table alone gives them.
     plain: bool,
     vertical: bool,
-    deltas: Option<var::Metrics<'a>>,
+    hvar: Option<var::Metrics<'a>>,
     /// Whether an advance is read from the glyph's outline, which takes
     /// [`Scratch::work`], unless the instance keeps it.
     pub(crate) by_outlines: bool,
@@ -748,11 +747,20 @@ impl Advances<'_> {
         if self.plain {
             return base;
         }
-        if self.vertical {
-            return self.instance.vertical_advance(glyph, scratch);
+        self.moved(glyph, base, scratch)
+    }
+
+    /// That of a glyph with the advance `base` in the table, which alone doesn't
+    /// give it. Out of line, so that [`Advances::get`] stays small enough to be
+    /// inlined. O(as for it).
+    #[inline(never)]
+    fn moved(&self, glyph: u16, base: f32, scratch: &mut Scratch) -> f32 {
+        match self.vertical {
+            true => self.instance.vertical_advance(glyph, scratch),
+            false => self
+                .instance
+                .varied_advance(glyph, base, self.hvar.as_ref(), scratch),
         }
-        self.instance
-            .varied_advance(glyph, base, self.deltas.as_ref(), scratch)
     }
 
     /// The advances at the default location.
@@ -1146,40 +1154,27 @@ impl FaceInstance {
         self.varied_advance(glyph, base, face.hvar().as_ref(), scratch)
     }
 
-    /// What reading the instance's advances needs, those down a `vertical`
-    /// line or the horizontal ones, found once for a caller that reads many,
-    /// such as shaping. O(1).
-    pub(crate) fn advances(&self, vertical: bool) -> Advances<'_> {
+    /// What reading the instance's advances needs, found once for a caller
+    /// that reads many, such as shaping. O(1).
+    pub(crate) fn advances(&self) -> Advances<'_> {
         let face = &self.0.face;
         let varied = self.varied();
-        let table = if vertical {
-            face.vmtx()
-        } else {
-            Some(face.hmtx())
-        };
-        let deltas = match vertical {
-            _ if !varied => None,
-            true => face.vvar(),
-            false => face.hvar(),
-        };
+        let hvar = if varied { face.hvar() } else { None };
         Advances {
             instance: self,
-            plain: !varied && table.is_some(),
-            by_outlines: varied
-                && table.is_some()
-                && deltas.is_none()
-                && face.tables.gvar.is_some(),
-            table: table.unwrap_or(face.hmtx()),
+            table: face.hmtx(),
             glyph_count: face.glyph_count,
-            vertical,
-            deltas,
+            plain: !varied,
+            vertical: false,
+            by_outlines: varied && hvar.is_none() && face.tables.gvar.is_some(),
+            hvar,
         }
     }
 
     /// [`FaceInstance::advance`] of `glyph` away from the default
     /// location, from its `hmtx` advance `base` and its face's `HVAR`.
     /// O(as for it).
-    #[inline(never)]
+    #[inline]
     fn varied_advance(
         &self,
         glyph: u16,

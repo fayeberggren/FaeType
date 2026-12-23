@@ -216,7 +216,7 @@ struct Bounds {
 fn bounds(job: &mut Job, place: Place) -> Option<Bounds> {
     let glyph = job.row[place].glyph;
     let ink = ink(job.instance, glyph, job.work, job.scratch)?;
-    let width = advance(&job.instance.advances(false), glyph, job.work, job.scratch);
+    let width = advance(&job.instance.advances(), glyph, job.work, job.scratch);
     let top = i64::from(ink.y_bearing);
     Some(Bounds {
         left: 0,

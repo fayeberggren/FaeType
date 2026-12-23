@@ -51,6 +51,7 @@ pub(super) fn read(job: &mut Job) {
 /// are on from its start, and what they are hidden as. Until a letter is made,
 /// the rank of a record is 1 if it goes on from the letter before it, else 0.
 /// O(characters).
+#[inline(always)]
 fn characters(text: &str, recipe: &Recipe) -> Vec<Record> {
     let mut characters = Vec::with_capacity(text.chars().count());
     let (mut cluster, mut behind_zwj, mut odd) = (0, false, false);

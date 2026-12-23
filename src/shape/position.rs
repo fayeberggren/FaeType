@@ -9,6 +9,7 @@ use std::{iter, mem};
 
 use super::compare::{listed, table};
 use super::row::Row;
+use super::vertical::{onto_line, turn_page};
 use super::work::Work;
 use super::{Direction, Home, Job, Place, Saw, ShapedGlyph, Shaper, Tried, UNKNOWN, View};
 use crate::face::{Advances, Scratch};
@@ -58,16 +59,7 @@ pub(super) fn place(job: &mut Job) {
         });
     }
     if job.recipe.shaped.is_vertical() {
-        // As `FaceInstance::vertical_origin`, but once the work is spent without
-        // another outline.
-        let widths = job.instance.advances(false);
-        for glyph in &mut job.placed {
-            let width = advance(&widths, glyph.glyph, job.work, job.scratch);
-            let load = !job.work.spent();
-            glyph.x_offset = job.instance.top(glyph.glyph, load, job.scratch) as i32;
-            glyph.y_offset = -(width / 2);
-            job.work.load(job.scratch.work());
-        }
+        onto_line(job);
     }
     stop_marks(job, Stop::BeforeGpos);
 }
@@ -84,12 +76,7 @@ pub(super) fn settle(job: &mut Job) {
     }
     job.links.settle(&mut job.placed, job.recipe.shaped);
     if job.recipe.shaped.is_vertical() {
-        for glyph in &mut job.placed {
-            glyph.y_advance = glyph.x_advance.wrapping_neg();
-            glyph.x_advance = 0;
-            let down = glyph.x_offset.wrapping_neg();
-            (glyph.x_offset, glyph.y_offset) = (glyph.y_offset, down);
-        }
+        turn_page(job);
     }
 }
 

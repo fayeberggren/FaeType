@@ -803,8 +803,12 @@ impl<'a> Job<'a> {
     }
 
     /// Those along the line.
+    #[inline]
     fn advances(&self) -> Advances<'a> {
-        self.instance.advances(self.recipe.shaped.is_vertical())
+        match self.recipe.shaped.is_vertical() {
+            true => self.instance.vertical_advances(),
+            false => self.instance.advances(),
+        }
     }
 
     /// The table of the entry at work.
