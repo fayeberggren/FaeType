@@ -1340,6 +1340,55 @@ fn runs_filters() {
 }
 
 #[test]
+fn a_filter_region_holds_every_pixel_it_covers_in_part() {
+    // The columns, and the rows, that a flood paints over a region or a
+    // subregion of each side given.
+    let painted = |[start, length]: [&str; 2], transform: &str| {
+        let sides = format!(r#"x="{start}" y="{start}" width="{length}" height="{length}""#);
+        let all = r#"x="-40" y="-40" width="80" height="80""#;
+        let [region, subregion] = [[sides.as_str(), ""], [all, sides.as_str()]].map(|[f, p]| {
+            let svg = doc(&format!(
+                r##"<filter id="f" filterUnits="userSpaceOnUse" {f}><feFlood {p}/></filter>
+                   <rect width="1" height="1" filter="url(#f)" transform="{transform}"/>"##
+            ));
+            let p = draw(&svg, 20, 20);
+            let line = |paints: &dyn Fn(u32, u32) -> bool| {
+                let any = |a: &u32| (0..20).any(|b| paints(*a, b));
+                let first = (0..20).find(any).unwrap();
+                [first, (0..20).rfind(any).unwrap() + 1]
+            };
+            let columns = line(&|x, y| at(&p, x, y)[3] == 255);
+            assert_eq!(columns, line(&|y, x| at(&p, x, y)[3] == 255), "{sides}");
+            columns
+        });
+        assert_eq!(region, subregion, "{sides}");
+        region
+    };
+    for (sides, pixels) in [
+        (["2", "5"], [2, 7]),
+        (["2.5", "5"], [2, 8]),
+        (["2.9", "5.2"], [2, 9]),
+        (["2.2", "5.7"], [2, 8]),
+        (["2.2", ".1"], [2, 3]),
+        (["2.01", "4.98"], [2, 7]),
+        // Whole but for the rounding of a length.
+        (["2", "5.000001"], [2, 7]),
+        (["2", "4.999999"], [2, 7]),
+        (["1.999999", "5"], [2, 7]),
+        (["2.000001", "5"], [2, 7]),
+        (["1.999", "5.002"], [2, 7]),
+        (["1.99", "5"], [1, 7]),
+        (["2", "5.01"], [2, 8]),
+        // Never none.
+        (["2.9999", ".0002"], [3, 4]),
+    ] {
+        assert_eq!(painted(sides, ""), pixels, "{sides:?}");
+    }
+    assert_eq!(painted(["1", "2.5"], "scale(1.5)"), [1, 6]);
+    assert_eq!(painted(["1", "2.5"], "translate(.75 .75)"), [1, 5]);
+}
+
+#[test]
 fn draws_what_shows_of_a_filter_region_of_any_size() {
     // Its result has a sharp edge without the blur.
     let filter = |region: [i32; 4], sigma: f64| {

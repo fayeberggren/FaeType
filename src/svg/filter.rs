@@ -6,17 +6,16 @@
 //! element's object bounding box (`filterUnits`); each primitive's
 //! subregion defaults to the union of its inputs' subregions, or to the
 //! region when it reads a standard input or none, and every length of a
-//! primitive is in `primitiveUnits`. Regions become device pixels as
-//! resvg rounds them: their transformed bounding box's corner rounded
-//! down, its width and height rounded up. A standard deviation is a
-//! length along an axis of user space, so it scales by the length that a
-//! unit of that axis has on the device, and an offset by the transform's
-//! linear part, truncated to whole device pixels as resvg
-//! truncates them. An `in` names the closest preceding `result` of that
-//! name; a missing or forward one reads as if absent: the previous
-//! result, or SourceGraphic for the first primitive. BackgroundImage,
-//! BackgroundAlpha, FillPaint, and StrokePaint read as transparent, and a
-//! primitive this renderer does not implement passes its input through.
+//! primitive is in `primitiveUnits`. Region and subregions hold every
+//! device pixel that they cover in part. A standard deviation is a length
+//! along an axis of user space, so it scales by the length that a unit of
+//! that axis has on the device, and an offset by the transform's linear
+//! part, truncated to whole device pixels. An `in` names the closest
+//! preceding `result` of that name; a missing or forward one reads as if
+//! absent: the previous result, or SourceGraphic for the first primitive.
+//! BackgroundImage, BackgroundAlpha, FillPaint, and StrokePaint read as
+//! transparent, and a primitive this renderer does not implement passes
+//! its input through.
 
 use std::mem::size_of;
 use std::sync::Arc;
@@ -31,19 +30,30 @@ use super::units::Length;
 use crate::paint::filter::{Filter, Input, Kind as Primitive, Primitive as Step};
 use crate::paint::{Affine, apply};
 
-/// The device pixels of a user-space rectangle `[x, y, w, h]` under `m`,
-/// as resvg rounds its regions: the bounding box's corner rounded down
-/// and its width and height rounded up, at least 1. O(1).
+/// The device pixels that the user-space rectangle `[x, y, w, h]` covers in
+/// part under `m`, at least one along each axis: all that its bounding box
+/// partly intersects, as Filter Effects 1 requires of the filter region and
+/// of primitive subregions (section 9.4). O(1).
 fn pixels(rect: [f64; 4], m: &Affine) -> [i32; 4] {
-    let [x0, y0, x1, y1] = map_rect([rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]], m);
     let limit = f64::from(1 << 24);
-    let clamp = |v: f64| v.clamp(-limit, limit) as i32;
-    let (x, y) = (clamp(x0.floor()), clamp(y0.floor()));
-    let (w, h) = (
-        clamp((x1 - x0).ceil()).max(1),
-        clamp((y1 - y0).ceil()).max(1),
-    );
-    [x, y, x.saturating_add(w), y.saturating_add(h)]
+    let sides = map_rect([rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]], m);
+    let [x0, y0, x1, y1] = sides.map(|v| on_grid(v).clamp(-limit, limit));
+    let [left, top] = [x0, y0].map(|v| v.floor() as i32);
+    let [right, bottom] = [x1, y1].map(|v| v.ceil() as i32);
+    [left, top, right.max(left + 1), bottom.max(top + 1)]
+}
+
+/// `v`, or the whole number of pixels less than 1/512 from it. Lengths come
+/// from decimals and `f32` points, so one meant to be whole may miss it by a
+/// little, which must not add a pixel that hardly any of a region covers. Of
+/// so little of a pixel its colour takes at most 1/512. O(1).
+fn on_grid(v: f64) -> f64 {
+    let whole = v.round();
+    if (v - whole).abs() < 1.0 / 512.0 {
+        whole
+    } else {
+        v
+    }
 }
 
 impl Compiler<'_> {

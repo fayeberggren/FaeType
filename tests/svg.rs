@@ -299,7 +299,6 @@ const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
             "filters/filter/recursive-xlink-href",
             "filters/filter/self-recursive-xlink-href",
             "filters/filter/simple-case",
-            "filters/filter/subregion-and-primitiveUnits=objectBoundingBox-3",
             "filters/filter/transform-on-filter",
             "filters/filter/transform-on-shape",
             "filters/filter/unresolved-xlink-href",
@@ -307,8 +306,8 @@ const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
             "filters/filter/with-mask",
             "filters/filter/with-multiple-transforms-1",
             "filters/filter/with-region-and-filterUnits=userSpaceOnUse",
+            "filters/filter/with-region-and-subregion",
             "filters/filter/with-region-outside-the-canvas",
-            "filters/filter/with-subregion-1",
             "filters/filter/with-subregion-2",
             "filters/filter/with-subregion-3",
             "filters/filter/without-region-and-filterUnits=userSpaceOnUse",
@@ -499,15 +498,18 @@ const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
         ],
     ),
     (
-        "resvg rounds this primitive subregion's right edge a pixel further out",
+        "a filter region or primitive subregion holds every pixel it covers in part (Filter \
+         Effects 1, section 9.4); resvg leaves out the last row or column of these, of which \
+         they cover 0,15 to 0,5 (feFlood's, drawn under a rotation, also differs by up to 133 \
+         steps along its edges)",
         Some(255),
-        &["filters/filter/with-region-and-subregion"],
-    ),
-    (
-        "the edges of a filter result drawn under a rotation: up to 133 steps on 380 edge \
-         pixels, the inside matching",
-        Some(133),
-        &["filters/feFlood/complex-transform"],
+        &[
+            "filters/feFlood/complex-transform",
+            "filters/feOffset/complex-transform",
+            "filters/filter/path-bbox",
+            "filters/filter/subregion-and-primitiveUnits=objectBoundingBox-3",
+            "filters/filter/with-subregion-1",
+        ],
     ),
     (
         "properties outside the design's list: transform in a style declaration, and \
