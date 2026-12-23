@@ -130,11 +130,6 @@ fn word_forms(job: &mut Job) {
     let of_words = [syllable::LETTER, syllable::NUMBER, syllable::BROKEN];
     syllables(job, &of_words, |job, places| {
         let row = &mut job.row;
-        let first = &row[places.start];
-        let base = places.start + usize::from(matches!(first.kind, kind::R | kind::CS));
-        if first.syllable_type == syllable::LETTER && row[base].kind == kind::GB {
-            return;
-        }
         let mut form = isol;
         if !last.is_empty() && last.end == places.start {
             (last.clone()).for_each(|place| row.switch(place, all, before));

@@ -767,8 +767,9 @@ The other things that can follow a head:
 
 | Type | Head | Followed by |
 |---|---|---|
-| letter | A B or a GB. An R or a CS may stand before it | The slots |
+| letter | A B. An R or a CS may stand before it | The slots |
 | number | An N | Digits |
+| symbol | A GB. An R or a CS may stand before it | The slots |
 | symbol | An O, a GB or an SB | The slots or symbol signs |
 | foreign | Any number of SB, and a quadrat | Any number of these: a J, any number of SB, and at most one quadrat |
 | foreign | A single FXPst | Nothing |
@@ -813,9 +814,9 @@ The page has `isol`, `init`, `medi` and `fina` for joining scripts only. In the
 other USE scripts, a font that has at least one of the four gets them by
 syllable (`H`):
 
-- A word is an unbroken row of *letter*, *number* and *broken* syllables.
-- A *letter* syllable with a GB at the start, or directly behind an R or CS
-  there, is outside, and so are all others.
+- A word is an unbroken row of *letter*, *number* and *broken* syllables. All
+  others are outside, so also those of a GB. (`F` where a character that the cut
+  does not see stands between it and the R or CS before it.)
 - A syllable with a ZWNJ in it is the last of its word.
 - All glyphs of the only syllable of a word have `isol`, of the first `init`, of
   the last `fina`, of the others `medi`. This is settled before stage 1.

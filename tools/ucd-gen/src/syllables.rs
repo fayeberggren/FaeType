@@ -208,8 +208,9 @@ const UNIVERSAL: &str = "
     digits      = (HN N)* HN?
     quadrat     = G HR? HM? SE*
     letter      : CGJ
-    letter      : (R | CS)? (B | GB) slots ZWNJ?
+    letter      : (R | CS)? B slots ZWNJ?
     number      : N digits ZWNJ?
+    symbol      : (R | CS)? GB slots ZWNJ?
     symbol      : (O | GB | SB) (slots | symbols) ZWNJ?
     foreign     : SB* quadrat (J SB* quadrat?)* ZWNJ?
     foreign     : FXPst

@@ -314,7 +314,7 @@ mod tests {
         };
         let digits = |at| t.maybe(t.repeat(at, |at| t.one(t.one(at, &[HN]), &[N])), &[HN]);
         let quadrat = |at| t.many(t.each(t.one(at, &[G]), &[HR, HM]), &[SE]);
-        let letter = t.one(t.maybe(START, &[R, CS]), &[B, GB]);
+        let behind_repha = t.maybe(START, &[R, CS]);
         let symbol = t.one(START, &[O, GB, SB]);
         let hieroglyph = t.repeat(quadrat(t.many(START, &[SB])), |at| {
             let more = t.many(t.one(at, &[J]), &[SB]);
@@ -323,8 +323,9 @@ mod tests {
         let broken = t.maybe(START, &[R]);
         let zwnj = |at| t.maybe(at, &[ZWNJ]);
         vec![
-            (syllable::LETTER, zwnj(slots(letter))),
+            (syllable::LETTER, zwnj(slots(t.one(behind_repha, &[B])))),
             (syllable::NUMBER, zwnj(digits(t.one(START, &[N])))),
+            (syllable::SYMBOL, zwnj(slots(t.one(behind_repha, &[GB])))),
             (syllable::SYMBOL, zwnj(slots(symbol) | symbols(symbol))),
             (syllable::FOREIGN, zwnj(hieroglyph)),
             (syllable::FOREIGN, t.one(START, &[FXPST])),

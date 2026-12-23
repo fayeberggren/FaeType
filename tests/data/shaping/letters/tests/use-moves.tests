@@ -82,6 +82,8 @@
 ../fonts/use-words.ttf;--no-positions --show-flags --script=bali --features=init,init[1:2];U+1B13,U+1B14,U+1B13;[ka.init=0|kha.init=1#1|ka.init=2#1]
 # FæType's own: a range's setting is lost inside a word, whatever its value
 ../fonts/use-words.ttf;--no-positions --show-flags --script=bali --features=init,init[1:2]=2;U+1B13,U+1B14,U+1B13;[ka.init=0|kha.medi=1#1|ka.fina=2#1]
+# FæType's own: a syllable of a placeholder is outside the words, also with a joiner before the placeholder
+../fonts/use-words.ttf;--no-positions --show-flags --script=bali;U+1B13,U+1CF5,U+200D,U+00A0,U+1B13;[ka.isol=0|.notdef=1|space=1|nbsp=3#1|ka.isol=4]
 # one of the four is enough
 ../fonts/use-words-medi.ttf;--no-positions --show-flags --script=bali;U+1B13,U+1B14,U+1B13;[ka=0|kha.medi=1#1|ka=2#1]
 ../fonts/use-words-medi.ttf;--no-positions --show-flags --script=bali;U+1B13,U+1B14;[ka=0|kha=1#1]
