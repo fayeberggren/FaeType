@@ -82,7 +82,7 @@ Each part is built, in the module named here.
 
 | Part | Module | Built |
 |---|---|---|
-| Containers | `container` | sfnt, TTC/OTC, WOFF, WOFF2, and a bare `CFF ` table |
+| Containers | `container` | Reading sfnt, TTC/OTC, WOFF, WOFF2, and a bare `CFF ` table; writing sfnt and TTC/OTC |
 | Tables | `tables` | The tables that [Tables](#tables) lists |
 | Faces | `face` | `Face` and `FaceInstance`: metrics, coverage, outlines, `BASE` and baselines, and glyph rasters with the overlap decision and grid fitting |
 | Outlines | `outline` | `glyf` with composites, CFF, CFF2, variation instances, stem-hint collection |
@@ -296,7 +296,7 @@ records of WOFF and WOFF2 files.
 
 | Format | Design |
 |---|---|
-| sfnt | The plain layout of TrueType and OpenType files, a directory of tables. Checksums are ignored |
+| sfnt | The plain layout of TrueType and OpenType files, a directory of tables. A reader ignores its checksums |
 | TTC/OTC | A TrueType or OpenType collection of sfnt faces. An index selects one |
 | WOFF | The Web Open Font Format: each table compressed by zlib, decompressed into a reconstructed sfnt |
 | WOFF2 | Its second version: all tables in one Brotli stream, collections included |
@@ -369,6 +369,14 @@ font.
 
 A TrueType font needs its `glyf`, `loca`, `head`, `hhea`, `hmtx`, and `maxp`,
 which PDF asks for too. Its other tables may be missing.
+
+### Writing font files
+
+`container::write` makes a font file of the tables you give it: an sfnt of one
+face, a collection of several, whose equal tables lie in the file once. The
+tables follow one another in the order of their tags, each on four bytes, with
+their checksums in the directory and the whole file's in `head`, as OpenType
+1.9 asks. It makes no file past the limit of a decoded font.
 
 ## Outlines and variations
 

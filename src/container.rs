@@ -22,6 +22,9 @@
 //! on the size of the sfnt the whole face makes, which only [`open`]
 //! builds.
 //!
+//! [`write()`] makes a font file of the tables of one or several faces, with
+//! the checksums other programs ask for.
+//!
 //! A WOFF2 `head` beside a transformed `glyf` always gives the offset size
 //! of the `loca` listed with it: the rebuilt one's, whose offsets take four
 //! bytes when two do not reach the end of `glyf`, or, when it is not
@@ -30,11 +33,14 @@
 
 pub(crate) mod cff;
 mod woff2;
+mod write;
 
 use std::borrow::Cow;
 
 use super::tables::{Error, Reader, Result, Tag, slice};
 use crate::compress::{self, Inflate, Limits};
+
+pub use write::{Face, checksum, write};
 
 /// What a font file is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,23 +187,13 @@ fn sfnt(face: &Decoded) -> Result<Vec<u8>> {
         return Err(Error::Limit("decoded font size"));
     }
     let mut out = Vec::with_capacity(size as usize);
-    let power = count.checked_ilog2().unwrap_or(0);
-    // The directory's search fields, wrapping as 16-bit fields do for
-    // 4.096 tables or more; readers ignore them.
-    let search = 16usize << power;
-    out.extend(face.flavor.to_be_bytes());
-    out.extend((count as u16).to_be_bytes());
-    out.extend((search as u16).to_be_bytes());
-    out.extend((power as u16).to_be_bytes());
-    out.extend(((16 * count).wrapping_sub(search) as u16).to_be_bytes());
-    let mut offset = 12 + 16 * count;
-    for table in tables {
-        out.extend(table.tag.0);
-        out.extend(0u32.to_be_bytes());
-        out.extend((offset as u32).to_be_bytes());
-        out.extend(table.length.to_be_bytes());
-        offset += (table.length as usize).next_multiple_of(4);
-    }
+    let mut offset = 12 + 16 * count as u32;
+    let records = tables.iter().map(|table| {
+        let fields = [0, offset, table.length];
+        offset += table.length.next_multiple_of(4);
+        (table.tag, fields)
+    });
+    write::directory(&mut out, face.flavor, records);
     for table in tables {
         out.extend(table.data.as_deref().expect("every table decoded"));
         out.resize(out.len().next_multiple_of(4), 0);
