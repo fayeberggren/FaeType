@@ -227,10 +227,13 @@ fn face_of(
     };
     let ranked = || of_chain(true).chain(&chain.emoji).chain(of_chain(false));
     let composed = normalize::normalize(cluster, Form::Nfc);
-    let decomposed = LazyCell::new(|| normalize::normalize(cluster, Form::Nfd));
+    // Most clusters have one form.
+    let decomposed = LazyCell::new(|| {
+        Some(normalize::normalize(cluster, Form::Nfd)).filter(|form| *form != composed)
+    });
     let whole = ranked().find(|face| {
         let covered = |text: &str| text.chars().all(|c| covers(face, c));
-        covered(&composed) || covered(&decomposed)
+        covered(&composed) || decomposed.as_deref().is_some_and(covered)
     });
     if let Some(face) = whole {
         return (Some(face.clone()), presentation);
