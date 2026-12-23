@@ -48,6 +48,15 @@ pub(super) struct Source {
 pub(super) const BOX: char = '\u{fffc}';
 
 impl Source {
+    /// How a character that is not upright on a vertical line stands on its
+    /// lines. O(1).
+    pub fn lying(&self) -> Orientation {
+        match self.vertical {
+            true => Orientation::Turned,
+            false => Orientation::Level,
+        }
+    }
+
     /// The box that `item`, one of the paragraph's, stands for, if any, its
     /// lengths as they are laid out ([`length`]). O(1).
     pub fn inline_box(&self, item: &Item) -> Option<InlineBox> {

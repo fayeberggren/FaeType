@@ -27,8 +27,7 @@ pub(super) use crate::unicode::segment::{BREAK, GRAPHEME, MANDATORY};
 use super::itemize::Presentation;
 use super::paragraph::{Measure, Paragraph};
 use super::shaped::{
-    Alone, Cluster, Frame, Item, Kind, Orientation, ScriptMetrics, Shaped, Shapes, Source,
-    is_space, shape_alone,
+    Alone, Cluster, Frame, Item, Kind, ScriptMetrics, Shaped, Shapes, Source, is_space, shape_alone,
 };
 use super::tabs::TabStops;
 
@@ -517,8 +516,7 @@ impl<'a> Breaker<'a> {
     /// does not fit. Then the ellipsis, at the paragraph's level and in its
     /// `frame`, which stands for the text after them, so the line runs to the
     /// text's end, byte offset `end`. On a vertical line it is turned (UAX #50).
-    /// Its pieces are put in
-    /// `out`. O(log c) for the paragraph's c clusters, plus
+    /// Its pieces are put in `out`. O(log c) for the paragraph's c clusters, plus
     /// [`Breaker::last_fitting`] and the ellipsis's shaping.
     pub fn truncate(
         &mut self,
@@ -532,10 +530,7 @@ impl<'a> Breaker<'a> {
         let span = span.partition_point(|span| span.end <= start);
         let styled = &self.source.spans[span].styled;
         let ellipsis = styled.faces.ellipsis.as_ref();
-        let orientation = match self.source.vertical {
-            true => Orientation::Turned,
-            false => Orientation::Level,
-        };
+        let orientation = self.source.lying();
         let mut item = Item {
             range: start..end,
             face: ellipsis.cloned(),

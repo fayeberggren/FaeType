@@ -212,6 +212,11 @@ fn the_ideographic_em_box_stands_in_the_middle_of_its_line() {
             (1, [54.5 - 40.0, 100.0], true)
         ]
     );
+    // As in an empty line.
+    let layout = laid("a\n", &[&face], &how);
+    for line in layout.lines() {
+        assert_eq!((line.ascent, line.descent), (90.0, 10.0));
+    }
     // As it does in a line of a set height.
     how.line_height = Some(150.0);
     let layout = laid("\u{3042}a", &[&face], &how);

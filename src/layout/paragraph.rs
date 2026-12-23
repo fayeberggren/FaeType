@@ -242,7 +242,8 @@ impl Paragraph {
             // A line separator ends no paragraph, so starts none.
             let starts = last.is_none_or(|c| props::get(c).bidi_class == BidiClass::B);
             let indent = if starts { measure.indent } else { 0.0 };
-            let metrics = self.after().metrics;
+            let after = self.after();
+            let metrics = after.on(&Frame::new(&after), self.source.lying()).metrics;
             let height = measure.line_height;
             let metrics = height.map_or(metrics, |height| about(metrics, height));
             rows.push(Row::empty((len, segments.len()), metrics, top, indent));
