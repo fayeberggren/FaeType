@@ -19,7 +19,9 @@ use crate::tables::{Result, Tag, u16_at, u32_at};
 /// largest `GPOS` of real fonts.
 const MAX_STEPS: usize = 1 << 24;
 
-/// Where `GDEF` has the offset of its list of ligature carets.
+/// Where `GDEF` has the offsets of its list of the points that anchors use,
+/// and of its list of ligature carets.
+const ATTACHMENTS: usize = 6;
 const CARETS: usize = 8;
 
 /// Apple's tables with a format that gives places by points, each with the
@@ -29,8 +31,9 @@ const APPLE: [(&[u8; 4], u16); 3] = [(b"bsln", 2), (b"lcar", 1), (b"opbd", 1)];
 /// Takes the points out of `face`'s tables, and says whether a place is lost
 /// with them. Each anchor and coordinate of format 2 becomes one of format 1,
 /// which has the same fields before the point, in its place. The other tables
-/// that give a place by a point alone go, and of `GDEF` its list of ligature
-/// carets. O(b) for the b bytes of its tables.
+/// that give a place by a point alone go, and of `GDEF` its lists of ligature
+/// carets and of the points that anchors use, which gives no place. O(b) for
+/// the b bytes of its tables.
 pub fn forget(face: &mut Sfnt) -> bool {
     let mut lost = false;
     for (tag, first) in APPLE {
@@ -44,6 +47,11 @@ pub fn forget(face: &mut Sfnt) -> bool {
     let kerx = face.tables.get(&Tag::new(b"kerx"));
     lost |= kerx.is_some_and(|kerx| attaches(kerx).unwrap_or(false));
     let [gpos, gdef] = [Tag::new(b"GPOS"), Tag::new(b"GDEF")];
+    if let Some(table) = face.tables.get_mut(&gdef)
+        && u16_at(table, ATTACHMENTS).is_ok_and(|list| list != 0)
+    {
+        Cow::to_mut(table)[ATTACHMENTS..ATTACHMENTS + 2].fill(0);
+    }
     for tag in [gpos, Tag::new(b"BASE"), gdef] {
         let Some(table) = face.tables.get_mut(&tag) else {
             continue;
@@ -370,5 +378,11 @@ mod tests {
         let (table, lost) = forgotten(b"GDEF", gdef([1, 2]));
         assert!(lost);
         assert_eq!(table[CARETS..CARETS + 2], [0, 0]);
+    }
+
+    #[test]
+    fn the_points_that_anchors_use_go() {
+        let gdef = |list| words(&[1, 0, 0, list, 0, 0]);
+        assert_eq!(forgotten(b"GDEF", gdef(12)), (gdef(0), false));
     }
 }
