@@ -605,6 +605,9 @@ fn compare(number: u64) -> usize {
         }
         let held = forgetful.as_mut().expect("a box");
         held.pairs.forget(|| make.one_in(2));
+        held.idle
+            .iter_mut()
+            .for_each(|bits| *bits &= make.random.next());
         // What fails for want of work teaches nothing.
         let work = make.below(500);
         shaped(

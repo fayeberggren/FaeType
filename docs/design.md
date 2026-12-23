@@ -656,7 +656,7 @@ a *box* (`held.rs`), which has
 
 | For | |
 |---|---|
-| A glyph | The entries that begin at it: those that cover it in a subtable and don't pass over it |
+| A glyph | The entries that begin at it: those that cover it in a subtable and don't pass over it. If there are none, one bit says so |
 | A glyph and the next one | Those of them that may still act there, and the sum that the others add to the first one's advance. So a kerned pair costs one addition |
 
 - **It never changes a result.** An entry leaves a pair only once a try there has

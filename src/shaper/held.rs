@@ -31,6 +31,8 @@ pub(super) struct Held {
     /// Each different set of entries once, a bit each in words of 32. The
     /// first is empty.
     sets: Words,
+    /// A bit for each glyph that is known to begin nothing, as most ideographs.
+    idle: Vec<u64>,
     /// For each 64 entries.
     turns: Vec<Turns>,
     /// Room for a set at work.
@@ -102,6 +104,7 @@ impl Held {
         let mut held = Held {
             pairs: Ledger::new(seed),
             sets: Words::new(seed),
+            idle: Vec::new(),
             turns: turns.collect(),
             spare: Vec::new(),
             most,
@@ -111,12 +114,27 @@ impl Held {
     }
 
     pub fn bytes(&self) -> usize {
-        self.pairs.bytes() + self.sets.bytes()
+        self.pairs.bytes() + self.sets.bytes() + size_of_val(&self.idle[..])
     }
 
     /// Whether anything more may be kept, if the run has work left.
     pub fn has_room(&self) -> bool {
         self.bytes() < self.most
+    }
+
+    fn is_idle(&self, glyph: u16) -> bool {
+        let bits = self.idle.get(usize::from(glyph / 64));
+        bits.is_some_and(|bits| bits >> (glyph % 64) & 1 != 0)
+    }
+
+    /// Notes that no entry begins at `glyph`. O(1), and O(glyphs of the font)
+    /// when it grows.
+    fn set_idle(&mut self, glyph: u16) {
+        let word = usize::from(glyph / 64);
+        if self.idle.len() <= word {
+            self.idle.resize(word + 1, 0);
+        }
+        self.idle[word] |= 1 << (glyph % 64);
     }
 
     fn pair(&self, glyph: u16, next: u16) -> Option<Pair> {
@@ -200,6 +218,9 @@ impl Held {
         if record.is(history::CIRCLE) {
             return None;
         }
+        if self.is_idle(record.glyph) {
+            return Some((0, 0));
+        }
         let next = behind(&job.row, place);
         let pair = match self.pair(record.glyph, next) {
             Some(pair) => pair,
@@ -256,7 +277,11 @@ impl Held {
             set: number?,
             sum: 0,
         };
-        self.pairs.put(key(record.glyph, UNSEEN), own.value());
+        if own.set == 0 {
+            self.set_idle(record.glyph);
+        } else {
+            self.pairs.put(key(record.glyph, UNSEEN), own.value());
+        }
         Some(own)
     }
 }
