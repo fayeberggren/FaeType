@@ -125,23 +125,19 @@ fn word_forms(job: &mut Job) {
         return;
     }
     let [isol, init, medi, fina] = FORMS.map(|tag| switches(job, &[tag]));
-    // The word's last syllable so far, and its form if another one follows.
-    let (mut last, mut before) = (0..0, init);
     let of_words = [syllable::LETTER, syllable::NUMBER, syllable::BROKEN];
+    // Where the syllable before begins, if the word goes on behind it.
+    let mut before = None;
     syllables(job, &of_words, |job, places| {
         let row = &mut job.row;
-        let mut form = isol;
-        if !last.is_empty() && last.end == places.start {
-            (last.clone()).for_each(|place| row.switch(place, all, before));
-            row.flag(last.start..places.end);
-            (form, before) = (fina, medi);
-        } else {
-            before = init;
-        }
-        (places.clone()).for_each(|place| row.switch(place, all, form));
         // A ZWNJ ends the word.
-        let ends = (places.clone()).any(|place| row[place].kind == kind::ZWNJ);
-        last = if ends { 0..0 } else { places };
+        let ends = places.end == row.len()
+            || !of_words.contains(&row[places.end].syllable_type)
+            || (places.clone()).any(|place| row[place].kind == kind::ZWNJ);
+        let form = [[init, isol], [medi, fina]][usize::from(before.is_some())][usize::from(ends)];
+        (places.clone()).for_each(|place| row.switch(place, all, form));
+        row.flag(before.unwrap_or(places.start)..places.end);
+        before = (!ends).then_some(places.start);
     });
 }
 
