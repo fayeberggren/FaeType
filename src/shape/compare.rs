@@ -431,7 +431,7 @@ pub(super) fn table(data: &[u8], offset: u16) -> &[u8] {
     }
 }
 
-/// Table `index` of those whose offsets are an [`array`] at `at` of `data`, an
+/// Table `index` of those whose offsets are an [`array()`] at `at` of `data`, an
 /// empty one if there are fewer or it is null.
 pub(super) fn listed(data: &[u8], at: usize, index: u16) -> &[u8] {
     table(data, number(array(data, at), index.into()).unwrap_or(0))
@@ -452,12 +452,12 @@ fn part(data: &[u8], at: usize, numbers: usize) -> &[u8] {
     slice(data, at, 2 * numbers).unwrap_or(&[])
 }
 
-/// Number `at` of an [`array`].
+/// Number `at` of an [`array()`].
 pub(super) fn number(array: &[u8], at: usize) -> Option<u16> {
     word(array, 2 * at)
 }
 
-/// All numbers of an [`array`].
+/// All numbers of an [`array()`].
 pub(super) fn numbers(array: &[u8]) -> impl ExactSizeIterator<Item = u16> {
     array
         .chunks_exact(2)

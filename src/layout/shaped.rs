@@ -736,7 +736,7 @@ fn equally(texts: &[&str], advance: f32) -> Vec<f32> {
 /// pixels at `ppem`, in pixels from the cluster's leading side,
 /// in the font's order from there. O(g × log l + c × r) for g glyphs, l
 /// ligatures with carets, c carets, up to `most`, and r regions of a caret's
-/// variation delta set, as [`Gdef::lig_carets`].
+/// variation delta set, as [`lig_carets`](crate::tables::layout::Gdef::lig_carets).
 fn ligature_carets(
     item: &Item,
     glyphs: &[ShapedGlyph],
