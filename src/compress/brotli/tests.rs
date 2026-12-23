@@ -191,16 +191,24 @@ fn prefix_code(alphabet: usize, write: impl Fn(&mut Writer)) -> Result<Vec<u8>, 
         write(writer.bits(0, skip));
         let stream = &writer.bytes;
         let (mut code, mut table) = (CodeReader::new(), Table::new());
-        code.start(alphabet);
         let mut r = Reader::new(Bits::default(), &stream[..1]);
         r.take(skip);
         let (mut at, mut bits) = r.finish(false);
         loop {
             let end = stream.len().min(at + step);
-            let mut r = Reader::new(bits, &stream[at..end]);
-            let done = code.read(&mut r, &mut table)?;
+            let mut input = Input {
+                reader: Reader::new(bits, &stream[at..end]),
+                group: 0,
+            };
+            let done = match code.read(&mut input, alphabet, &mut table) {
+                Err(Stop::Failed(error)) => return Err(error),
+                read => read.is_ok(),
+            };
+            if done {
+                input.consume();
+            }
             let consumed;
-            (consumed, bits) = r.finish(done);
+            (consumed, bits) = input.reader.finish(done);
             at += consumed;
             if done {
                 let left = Reader::new(bits, &[]).count() as usize;
