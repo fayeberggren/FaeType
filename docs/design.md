@@ -3331,6 +3331,7 @@ What FæType does when it cannot draw something as asked:
 | Stem hints dropped by validation | The glyph is fitted by outline analysis, or not fitted |
 | A run's [limit](shaping/shaping.md#limits) of glyphs or work reached | No further lookup applies, and each glyph stays as the lookups so far left it |
 | A character that no face has | `.notdef` of the primary face |
+| A face whose `hhea`, or whichever table gives its metrics, has 0 for both ascender and descender | It takes `OS/2`'s typographic ones, or its Windows ones where those are 0 too. Without either, its lines have no height |
 | A family-list style whose collection has no face that loads, so no primary face | Its text lays out without glyphs, advance, or line height. Lines, cursors, carets, and breaking again work, and nothing is drawn |
 | An outline, its flattening, or its fill over a limit (below) | `.notdef` of its face, logged once per face, or nothing when `.notdef` is itself over a limit. The [atlas](#atlas) remembers which. `FaceInstance::polygons` returns the error and leaves its polygons as they were |
 | A glyph whose raster passes 2²⁰ px a side | Nothing |

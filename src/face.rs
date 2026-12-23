@@ -1220,19 +1220,30 @@ impl FaceInstance {
     /// The metrics at the instance: ascender, descender, and line gap from
     /// `hhea`, or `OS/2`'s typographic ones under `USE_TYPO_METRICS`, and
     /// x-height and cap height from `OS/2`, each moved by `MVAR`'s delta
-    /// and clamped to ±65.535 units, or ±16 em where that is more. The
+    /// and clamped to ±65.535 units, or ±16 em where that is more. Where the
+    /// ascender and descender are both 0, `OS/2`'s typographic ones count, or
+    /// where those are 0 too its Windows ones, which have no gap. The
     /// ascender is never negative and the descender never positive, whatever
     /// sign the font gives them, as in HarfBuzz. O(log n + r) per metric.
     pub fn metrics(&self) -> FaceMetrics {
         let face = &self.0.face;
         let vary = |value: i16, tag: &[u8; 4]| self.vary(value, tag);
+        let hhea = (face.hhea.ascender, face.hhea.descender, face.hhea.line_gap);
         let typo = face
             .os2
-            .filter(|os2| os2.selection & Os2::USE_TYPO_METRICS != 0);
-        let typo = typo
             .and_then(|os2| Some((os2.typo_ascender?, os2.typo_descender?, os2.typo_line_gap?)));
-        let (ascender, descender, line_gap) =
-            typo.unwrap_or((face.hhea.ascender, face.hhea.descender, face.hhea.line_gap));
+        let windows = face
+            .os2
+            .and_then(|os2| Some((os2.win_ascent? as i16, os2.win_descent? as i16, 0)));
+        let prefers_typo = |os2: Os2| os2.selection & Os2::USE_TYPO_METRICS != 0;
+        let chosen = typo
+            .filter(|_| face.os2.is_some_and(prefers_typo))
+            .unwrap_or(hhea);
+        let (ascender, descender, line_gap) = [Some(chosen), typo, windows]
+            .into_iter()
+            .flatten()
+            .find(|&(ascender, descender, _)| (ascender, descender) != (0, 0))
+            .unwrap_or(chosen);
         FaceMetrics {
             units_per_em: face.head.units_per_em,
             ascender: self.ascender(ascender),
@@ -2340,6 +2351,39 @@ pub mod tests {
         // As HarfBuzz 15.2.0 gives them, half an em for glyph 3.
         let advances = [1, 2, 3, 4].map(|glyph| instance.advance(glyph, &mut scratch));
         assert_eq!(advances, [540.0, 540.0, 500.0, 540.0]);
+    }
+
+    #[test]
+    fn a_face_without_an_ascender_and_a_descender_takes_those_of_os2() {
+        let metrics = |own: [i16; 3], typo: [i16; 3], windows: [u16; 2], selection: u16| {
+            let mut hhea = Bytes::default();
+            hhea.u32(0x0001_0000);
+            for value in own {
+                hhea.i16(value);
+            }
+            hhea.bytes(&[0; 24]).u16(2);
+            let mut os2 = Bytes::default();
+            os2.u16(0).i16(500).u16(400).u16(5).bytes(&[0; 54]);
+            os2.u16(selection).u16(0).u16(0);
+            for value in typo {
+                os2.i16(value);
+            }
+            for value in windows {
+                os2.u16(value);
+            }
+            let tables = vec![(b"hhea", hhea.0), (b"OS/2", os2.0)];
+            let metrics = instance(font_with(&[vec![], square()], tables)).metrics();
+            (metrics.ascender, metrics.descender, metrics.line_gap)
+        };
+        let (own, typo, windows) = ([700, -300, 10], [800, -200, 20], [900, 100]);
+        let (none, flag) = ([0, 0, 30], Os2::USE_TYPO_METRICS);
+        assert_eq!(metrics(own, typo, windows, 0), (700.0, -300.0, 10.0));
+        assert_eq!(metrics(none, typo, windows, 0), (800.0, -200.0, 20.0));
+        assert_eq!(metrics(none, none, windows, 0), (900.0, -100.0, 0.0));
+        assert_eq!(metrics(own, none, windows, flag), (900.0, -100.0, 0.0));
+        // One of the two alone counts, and without any the gap stays.
+        assert_eq!(metrics([0, -1, 0], typo, windows, 0), (0.0, -1.0, 0.0));
+        assert_eq!(metrics(none, none, [0, 0], 0), (0.0, 0.0, 30.0));
     }
 
     #[test]
