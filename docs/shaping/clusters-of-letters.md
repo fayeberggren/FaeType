@@ -520,13 +520,14 @@ Otherwise they stay, and hold the [base](#the-base).
 the second arrangement, and no word goes on before it. A word goes on when the
 glyph before, as its own syllable's features leave it (`F`), is a letter, a mark
 or a format character (general categories L, M and Cf). For the run's first glyph
-the character before its cluster in the text counts. From left to right that is
-the one before the run, and from right to left mostly one of the run (`F`).
+the character before its cluster in the text counts, or in a run that is turned
+round the one behind the run, which [stands there](run.md#the-start-of-the-text)
+(`F`).
 
 | Before the syllable | `init` | Flag |
 |---|---|---|
 | A glyph with which a word goes on | Off | The two glyphs around the boundary |
-| Another glyph | On | The two glyphs, if a word goes on from the character before the syllable in the text (`F`) |
+| Another glyph | On | The two glyphs, if a word goes on from the character that a run beginning with the syllable would have before it (`F`) |
 | The context, whatever it is | By the rule | None |
 
 The page for Bengali has "at the beginning of a word". What a word is, is `H`,
@@ -862,11 +863,17 @@ features gets no forms, though its letters are flagged all the same. In addition
 
 - **Mongolian** 180B–180D and 180F have the feature of the character before
   them, whatever it is, in a run of the script Mongolian. Elsewhere they are
-  transparent like other marks.
+  transparent like other marks, and so is one that begins the run, even if the run
+  is [turned round](run.md#directions) and it then stands behind another letter
+  (`F`).
 - **Flags.** Where a letter joins the next, or an Alaph's form depends on the
   next, the range from the letter through the next letter, marks between them
   included, is flagged. If that next one is context, the range goes to the end
-  of the run. Context before the run flags nothing.
+  of the run. Context before the run's first glyph flags nothing. In a run that is
+  [turned round](run.md#directions), a grapheme can hold two characters that are
+  neither T nor joiners, such as a letter and a spacing mark of another script.
+  The next letter on each side of it then stands beside the one that is farther
+  off in the text, so all from the one of them to the other is flagged (`F`).
 
 ### Order of Arabic marks
 

@@ -198,9 +198,9 @@ Here HarfBuzz's output is not the reference. A comment that begins with
 | [Vertical origins](vertical.md#advances-and-origins) of a CFF font with `vmtx` and without `VORG` | `vmtx`'s bearing gives them | OpenType's page on `vmtx` says so |
 | The way of a mark above without `GPOS`, in a [vertical run](vertical.md#positions) | It counts from the base | It is that of a horizontal run |
 | The table `kern` in a [vertical run](vertical.md#kerning) | A value above 0 moves glyphs apart, and one across the line leaves them their origins | OpenType's page says so |
-| The context of a run from [bottom to top](vertical.md#directions) | It is turned round with the run | Letters join the ones beside them, and a break is safe where no flag is |
 | **Scripts** | | |
 | A run [against its script](run.md#directions) | It is turned round by the graphemes of UAX #29, and no character goes on from the one that follows its own in the text. A [joiner](run.md#joiners-in-a-turned-run) stays between the two letters that it joins or parts | A letter keeps its marks, its syllable, its caret and the side on which it joins |
+| The [context](run.md#the-start-of-the-text) of a run that is turned round, against its script or [from bottom to top](vertical.md#directions) | It is turned round with the run | Letters join the ones beside them, and a break is safe where no flag is |
 | A Hangul [tone mark](run.md#hangul) before its syllable | It doesn't sort among the marks of the letter before | It belongs to its syllable |
 | Hidden characters that a lookup replaced early in a USE run (S6) | They are drawn, as in every other shaper | Text must not vanish, and no page undoes a replacement |
 | The [cut into syllables](clusters-of-letters.md#cutting-the-run-into-syllables) | It comes before every lookup, those of `rvrn`, the direction and fractions too | Microsoft's page cuts before it applies any feature |

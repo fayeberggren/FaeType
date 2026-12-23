@@ -161,3 +161,24 @@
 ../fonts/forms-nko.ttf;--no-positions --show-flags --script=nkoo --direction=ltr;U+07CA,U+200C,U+07D3;[a.isol=0|space=0|ba.isol=2]
 # FæType's own: a ZWNJ before the letter that it follows in the text gets no circle
 ../fonts/forms-nko.ttf;--no-positions --show-flags --script=nkoo --direction=ltr;U+07CA,U+200C;[a.isol=0|space=0]
+# The text around it goes round with the run (run.md, The start of the text)
+# FæType's own: the text around a turned run is turned round with it
+../fonts/forms-arabic.ttf;--no-positions --show-flags --script=arab --direction=ltr --unicodes-before=0628;U+0628,U+0628;[beh.medi=0|beh.init=1#1]
+# FæType's own: the text around a turned run is turned round with it
+../fonts/forms-arabic.ttf;--no-positions --show-flags --script=arab --direction=ltr --unicodes-after=0628;U+0628,U+0628;[beh.fina=0|beh.medi=1#1]
+../fonts/forms-arabic.ttf;--no-positions --show-flags --script=arab --direction=ltr --unicodes-before=0628,200C;U+0628,U+0628;[beh.fina=0|beh.init=1#1]
+../fonts/forms-arabic.ttf;--no-positions --show-flags --script=arab --direction=ltr --unicodes-after=200C,0628;U+0628,U+0628;[beh.fina=0|beh.init=1#1]
+# FæType's own: the text around a turned run is turned round with it
+../fonts/forms-arabic.ttf;--no-positions --show-flags --script=arab --direction=ltr --unicodes-after=0628,200C;U+0628,U+0628;[beh.fina=0|beh.medi=1#1]
+# FæType's own: the text around a turned run is turned round with it
+../fonts/forms-mongolian.ttf;--no-positions --show-flags --script=mong --direction=rtl --unicodes-after=1820;U+1820;[a.fina=0]
+# Both ends of a grapheme of two letters are flagged there (clusters-of-letters.md, Joining forms)
+# FæType's own: a line that ends or begins there would have the other of the two beside it
+../fonts/forms-arabic.ttf;--no-positions --show-flags --script=arab --direction=ltr;U+0628,U+0628,U+0E33,U+0628;[beh.isol=0|.notdef=1#1|beh.fina=1#1|beh.init=3#1]
+# FæType's own: a line that ends or begins there would have the other of the two beside it
+../fonts/forms-arabic.ttf;--no-positions --show-flags --script=arab --direction=ltr;U+0D4E,U+0628,U+0628;[beh.isol=0|.notdef=0|beh.isol=2#1]
+# FæType's own: as far as the next letter, past what joining doesn't see
+../fonts/forms-arabic.ttf;--no-positions --show-flags --script=arab --direction=ltr;U+0628,U+200B,U+0628,U+0E33;[beh.isol=0|space=1#1|.notdef=2#1|beh.isol=2#1]
+# A selector has the form of the letter before it in the text (clusters-of-letters.md, Joining forms)
+# FæType's own: there is none, though in the turned run it stands behind one
+../fonts/forms-mongolian.ttf;--no-positions --show-flags --script=mong --direction=rtl --unicodes-before=0020;U+180B,U+1820;[a.isol=1|space=0]

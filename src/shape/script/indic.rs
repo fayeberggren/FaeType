@@ -558,22 +558,36 @@ impl Model {
         }
 
         if job.row[start].rank == LEFT {
-            let text = job.run.range.start + job.row.cluster(start) as usize;
-            let text = job.run.text.get(..text).unwrap_or("");
+            let alone = beside(job, start);
             let before = match start {
-                0 => text.chars().next_back(),
+                0 => alone,
                 _ => Some(job.row[start - 1].character),
             };
             let inside = before.is_some_and(goes_on);
             if !inside {
                 job.row.switch(start, 0, self.init);
             }
-            // Cut off here, it would have the last character before it.
-            if start > 0 && (inside || text.ends_with(goes_on)) {
+            if start > 0 && (inside || alone.is_some_and(goes_on)) {
                 job.row.flag(start - 1..start + 1);
             }
         }
     }
+}
+
+/// The character of the text around it that a run whose first glyph is the one at
+/// `start` has before that: the last one before its cluster, or where the run is
+/// turned round, the first one behind it. O(1).
+fn beside(job: &Job, start: Place) -> Option<char> {
+    let (run, at) = (job.run, |place| job.row.cluster(place) as usize);
+    if !job.turned() {
+        let text = run.text.get(..run.range.start + at(start))?;
+        return text.chars().next_back();
+    }
+    let end = match start {
+        0 => run.range.end,
+        _ => run.range.start + at(start - 1),
+    };
+    run.text.get(end..)?.chars().next()
 }
 
 /// Whether a word goes on behind `character`.

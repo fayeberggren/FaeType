@@ -113,6 +113,13 @@ count, marks and hidden ones included. They matter to the joining of Arabic-type
 letters, to `init` in Indic and to the dotted circle, and to nothing else. No
 lookup sees them.
 
+`F` A run that is turned round, [against its script](#directions) or [from bottom
+to top](vertical.md#directions), has the text around it turned round too. For
+joining and for `init` the text behind the run then stands before its first
+glyph, and the text before the run behind its last one. So a letter has the same
+form at the start or end of a line as in the whole text, wherever a break is
+safe. HarfBuzz leaves the two where they are.
+
 ## Scripts and languages
 
 **Script tags.** The OpenType script tag registry gives each script's tags.

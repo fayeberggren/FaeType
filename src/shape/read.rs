@@ -33,7 +33,7 @@ pub(super) fn read(job: &mut Job) {
     {
         characters.insert(0, circle(first));
     }
-    if run.direction != recipe.shaped {
+    if job.turned() {
         characters = turn(text, run.script, characters);
     }
     if matches!(recipe.part.shaper, Shaper::Indic | Shaper::Universal) {
@@ -285,14 +285,14 @@ fn put(
 }
 
 /// The characters before a run that its glyphs can depend on, the nearest
-/// first. They stand before the row's first glyph, also where the run is
-/// turned round.
+/// first. They stand before the row's first glyph, or behind its last one where
+/// the run is [turned](Job::turned) round.
 pub(super) fn before<'a>(run: &Run<'a>) -> impl Iterator<Item = char> + use<'a> {
     let text = run.text.get(..run.range.start).unwrap_or("");
     text.chars().rev().take(CONTEXT)
 }
 
-/// The characters behind a run, as [`before`].
+/// The characters behind a run, as [`before`], and on the other side of it.
 pub(super) fn behind<'a>(run: &Run<'a>) -> impl Iterator<Item = char> + use<'a> {
     let text = run.text.get(run.range.end..).unwrap_or("");
     text.chars().take(CONTEXT)

@@ -9,9 +9,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use faetype::face::FaceInstance;
-use faetype::shape::{
-    Direction, Feature, Run, ShapeCache, ShapedRun, native_direction, shape, shape_holding,
-};
+use faetype::shape::{Direction, Feature, Run, ShapeCache, ShapedRun, shape, shape_holding};
 
 const LONG: &str = "a long syllable, whose letters keep their own clusters here";
 const DOWN: &str =
@@ -115,6 +113,12 @@ const UNCUT: &[&str] = &[
     "../fonts/state-other.ttf;",
     // The table `kern` takes a mark as the first of a pair where a run begins.
     "../fonts/kern-plain.ttf;--show-flags;U+006D,U+007A,U+006D,U+0062;",
+    // Against a right-to-left script, a piece of digits without letters is shaped
+    // as asked (`run.md`, Directions).
+    "../fonts/b082211be29a3e2cf91f0fd43497e40b2a27b344.ttf;--direction=ltr --script=arab;U+06DD,\
+     U+0661,U+0662,U+0628;",
+    "../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--script=hebr \
+     --direction=ltr;U+0061,U+0031,U+2044,U+0032;",
 ];
 
 /// Cuts the run before each cluster without the flag and shapes both pieces
@@ -137,9 +141,7 @@ fn check(
             return Some(format!("with {most} bytes kept the result is another"));
         }
     }
-    let native = native_direction(run.script);
-    if native.is_some_and(|native| native != run.direction && !run.direction.is_vertical())
-        || features.iter().any(|feature| feature.range.is_some())
+    if features.iter().any(|feature| feature.range.is_some())
         || UNCUT.iter().any(|start| line.starts_with(start))
     {
         return None;

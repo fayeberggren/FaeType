@@ -113,7 +113,7 @@ pub(in crate::shape) fn joins(script: Script) -> bool {
 pub(in crate::shape) fn forms(job: &mut Job) {
     let switches = FORMS.map(|tag| job.recipe.setting(tag).map_or(0, |its| its.switch));
     let [mut first, mut last] = [nearest(before(job.run)), nearest(behind(job.run))];
-    if job.run.direction == Direction::BottomToTop {
+    if job.turned() {
         swap(&mut first, &mut last);
     }
     let mut waiting = Waiting {
@@ -133,6 +133,32 @@ pub(in crate::shape) fn forms(job: &mut Job) {
     }
     waiting.meet(last, end, row, &switches, selectors);
     row.flag(waiting.start..end);
+    if job.turned() {
+        flag_pairs(&mut job.row);
+    }
+}
+
+/// Flags both ends of each grapheme of a turned run that holds two letters, as
+/// far as the next letter on each side. That one stands beside the letter that is
+/// farther off in the text, but in a line that ends between them beside the nearer
+/// one. O(glyphs).
+#[cold]
+fn flag_pairs(row: &mut Row) {
+    let is_letter = |record: &&Record| {
+        !matches!(record.character, '\u{200C}' | '\u{200D}')
+            && get(record.character).joining_type != JoiningType::T
+    };
+    let letters = row.all().iter().filter(is_letter);
+    let clusters: Vec<u32> = letters.map(|letter| letter.cluster).collect();
+    let mut behind = None;
+    let mut graphemes = clusters.chunk_by(|a, b| a == b).peekable();
+    while let Some(letters) = graphemes.next() {
+        if letters.len() > 1 {
+            let before = graphemes.peek().map_or(0, |letters| letters[0]);
+            row.forbid(before, behind.unwrap_or(letters[0]));
+        }
+        behind = Some(letters[0]);
+    }
 }
 
 /// The letter whose form the next one settles, at first that of the context.
@@ -175,11 +201,13 @@ impl Waiting {
     }
 }
 
-/// Gives the Mongolian selectors directly behind a letter its form. O(places).
+/// Gives the Mongolian selectors directly behind a letter, in its cluster, its
+/// form. O(places).
 #[inline(never)]
 fn switch_selectors(row: &mut Row, places: Range<Place>, switch: u32) {
     for place in places {
-        if !matches!(row[place].character, '\u{180B}'..='\u{180D}' | '\u{180F}') {
+        let is_selector = matches!(row[place].character, '\u{180B}'..='\u{180D}' | '\u{180F}');
+        if !is_selector || row[place].cluster != row[place - 1].cluster {
             break;
         }
         row.switch(place, 0, switch);
@@ -425,6 +453,14 @@ mod tests {
     #[test]
     fn letters_join_in_a_turned_run_as_in_the_text_turned_round() {
         let (mut straight, mut turned) = (reading(&FORMS), reading(&FORMS).turned());
+        // Texts around the run, and each turned round.
+        let around = [
+            ["", ""],
+            ["\u{628}", "\u{628}"],
+            ["\u{627}\u{64E}", "\u{627}\u{64E}"],
+            ["\u{628}\u{200C}", "\u{200C}\u{628}"],
+            ["\u{200D}\u{20}", "\u{20}\u{200D}"],
+        ];
         let forms = |reading: &Reading, text: &str| {
             let mut out = Vec::new();
             reading.job(text, |job| {
@@ -465,7 +501,12 @@ mod tests {
                 }
                 parts.reverse();
                 let other = parts.concat();
-                assert_eq!(forms(&turned, &read), forms(&straight, &other), "{read:?}");
+                let [before, behind] = [0; 2].map(|_| around[drawn.below(around.len())]);
+                turned.around = [before[0], behind[0]];
+                straight.around = [behind[1], before[1]];
+                let found = forms(&turned, &read);
+                let around = turned.around;
+                assert_eq!(found, forms(&straight, &other), "{read:?} in {around:?}");
             }
         }
     }

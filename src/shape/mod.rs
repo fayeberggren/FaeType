@@ -790,6 +790,13 @@ impl<'a> Job<'a> {
         }
     }
 
+    /// Whether the run is turned round, and the text around it with it (`run.md`,
+    /// Directions).
+    #[inline]
+    fn turned(&self) -> bool {
+        self.run.direction != self.recipe.shaped
+    }
+
     /// Those along the line.
     #[inline]
     fn advances(&self) -> Advances<'a> {
