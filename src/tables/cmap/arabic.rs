@@ -9,9 +9,12 @@
 //! U+200C's, and isolated lam-alef's with hamza below, which it cuts short.
 //!
 //! On both pages the Arabic digits and marks have the bytes listed for the
-//! Traditional one, and the ASCII marks listed here keep ASCII's own. An ASCII
-//! character at whose byte Microsoft's page or HarfBuzz has another glyph, or
-//! none, is left out, so that a fallback font can draw it.
+//! Traditional one, and the ASCII marks listed here keep ASCII's own.
+//! Microsoft's page doesn't say which ASCII characters these fonts have. The
+//! marks listed are those that HarfBuzz 15.2.0 finds at their own byte in a font
+//! of the page that has a glyph at every byte, but for `;` and `?`, whose bytes
+//! hold the Arabic ones. Every other ASCII character is left out, so that a
+//! fallback font can draw it.
 
 /// Characters and their codes, sorted.
 #[rustfmt::skip]
