@@ -16,14 +16,22 @@ use crate::tables::layout::{class, coverage, device_delta, device_size, flag};
 use crate::tables::var::Store;
 use crate::tables::{self, partition_point, round};
 
-/// The advance of `glyph`. The read of an outline that it takes counts towards
-/// the `work` of the run, and once that is spent the advance is that at the
-/// default location. O(as for [`Advances::get`]).
+/// The advance of `glyph`, by [`advance_by_outline`] where only an outline gives
+/// it. O(as for [`Advances::get`]).
 #[inline(always)]
 pub(super) fn advance(advances: &Advances, glyph: u16, work: &Work, scratch: &mut Scratch) -> i32 {
-    if !advances.by_outlines {
-        return advances.get(glyph, scratch) as i32;
+    if advances.by_outlines {
+        return advance_by_outline(advances, glyph, work, scratch);
     }
+    advances.get(glyph, scratch) as i32
+}
+
+/// The advance that the outline of `glyph` gives. The read counts towards the
+/// `work` of the run, and once that is spent the advance is that at the default
+/// location. O(as for [`Advances::get`]).
+#[cold]
+#[inline(never)]
+fn advance_by_outline(advances: &Advances, glyph: u16, work: &Work, scratch: &mut Scratch) -> i32 {
     if work.spent() {
         return advances.unvaried().get(glyph, scratch) as i32;
     }
