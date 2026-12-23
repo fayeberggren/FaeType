@@ -5,9 +5,10 @@
 //! insert-and-copy length with its insert extra bits, a literal, a distance
 //! with its extra bits, a step of a prefix code or context map, and
 //! consumes it only once all of it is buffered, so a call can stop at any
-//! input byte. Prefix codes decode through tables with an 8-bit primary
-//! level; matches copy within the output and reach into the saved history
-//! only for output of earlier calls.
+//! input byte. The steps of a command run on into each other. Prefix codes
+//! decode through tables with an 8-bit primary level; matches copy within
+//! the output and reach into the saved history only for output of earlier
+//! calls.
 
 mod dictionary;
 #[cfg(test)]
@@ -317,7 +318,7 @@ pub struct Brotli {
     map_code: Table,
     /// The last four distances, the latest first.
     distances: [u32; 4],
-    /// The last two bytes produced, `p1` the most recent.
+    /// The last two bytes earlier calls produced, `p1` the most recent.
     p1: u8,
     p2: u8,
     /// The current command's literals left, copy length, and whether its
@@ -391,6 +392,7 @@ impl Brotli {
             return Err(error);
         }
         if paused {
+            (self.p1, self.p2) = self.last_two(&output[..at]);
             self.history.append(&output[..at]);
         }
         let consumed;
@@ -403,16 +405,14 @@ impl Brotli {
         })
     }
 
-    /// Takes the last two of `written`, the bytes just put at `at` of the
-    /// output, as the literal context, and counts them all. O(1).
-    fn wrote(&mut self, written: &[u8], at: &mut usize) {
+    /// The last two bytes produced, the most recent first, `written` by this
+    /// call. O(1).
+    fn last_two(&self, written: &[u8]) -> (u8, u8) {
         match written {
-            [] => {}
-            [only] => (self.p2, self.p1) = (self.p1, *only),
-            [.., second, last] => (self.p2, self.p1) = (*second, *last),
+            [] => (self.p1, self.p2),
+            [only] => (*only, self.p1),
+            [.., second, last] => (*last, *second),
         }
-        *at += written.len();
-        self.remaining -= written.len() as u32;
     }
 
     /// Goes from state to state until it stops. A state that reads more than
@@ -453,7 +453,8 @@ impl Brotli {
                     if copied == 0 {
                         return Err(Stop::NeedInput);
                     }
-                    self.wrote(&output[*at..*at + copied], at);
+                    *at += copied;
+                    self.remaining -= copied as u32;
                     State::Uncompressed
                 }
                 State::BlockTypes(category) => {
@@ -562,71 +563,11 @@ impl Brotli {
                         State::Codes { category, index: 0 }
                     }
                 }
-                State::Command => {
-                    let commands = &mut self.categories[COMMAND];
-                    if commands.left == 0 {
-                        commands.switch(input)?;
-                    }
-                    let symbol = input.symbol(&commands.codes[commands.current])?;
-                    let (insert_cell, copy_cell) = CELLS[symbol >> 6];
-                    let insert_code = insert_cell + (symbol >> 3 & 7);
-                    self.insert =
-                        INSERT_BASE[insert_code] + input.bits(INSERT_EXTRA[insert_code])?;
-                    self.implicit_distance = symbol < 128;
-                    commands.left -= 1;
-                    if self.insert > self.remaining {
-                        return Err(corrupt("more literals than the meta-block holds"));
-                    }
-                    let code = copy_cell + (symbol & 7);
-                    State::CopyLength { code }
-                }
-                State::CopyLength { code } => {
-                    self.copy = COPY_BASE[code] + input.bits(COPY_EXTRA[code])?;
-                    State::Literals
-                }
-                State::Literals => {
-                    self.literals(input, output, at)?;
-                    if self.remaining == 0 {
-                        // The copy length of the meta-block's last command is
-                        // ignored.
-                        State::Header
-                    } else {
-                        State::Distance
-                    }
-                }
-                State::Distance => {
-                    let (distance, new) = if self.implicit_distance {
-                        (self.distances[0], false)
-                    } else {
-                        let distances = &mut self.categories[DISTANCE];
-                        if distances.left == 0 {
-                            distances.switch(input)?;
-                        }
-                        let context = self.copy.min(5) as usize - 2;
-                        let code = input.symbol(distances.code(context))? as u32;
-                        let distance = self.distance(code, input)?;
-                        self.categories[DISTANCE].left -= 1;
-                        (distance, code != 0)
-                    };
-                    self.resolve(distance, new, *at)?
-                }
-                State::Copy {
-                    mut length,
-                    distance,
-                } => {
-                    if *at == output.len() {
-                        return Err(Stop::OutputFull);
-                    }
-                    let (back, most) = (distance as usize, length as usize);
-                    let copied = copy_match(output, *at, &self.history, back, most);
-                    self.wrote(&output[*at..*at + copied], at);
-                    length -= copied as u32;
-                    if length > 0 {
-                        State::Copy { length, distance }
-                    } else {
-                        State::Command
-                    }
-                }
+                State::Command
+                | State::CopyLength { .. }
+                | State::Literals
+                | State::Distance
+                | State::Copy { .. } => self.commands(input, output, at)?,
                 State::Word { next, length } => {
                     if *at == output.len() {
                         return Err(Stop::OutputFull);
@@ -634,7 +575,8 @@ impl Brotli {
                     let copied = (output.len() - *at).min(usize::from(length - next));
                     let word = &self.word[usize::from(next)..][..copied];
                     output[*at..*at + copied].copy_from_slice(word);
-                    self.wrote(&output[*at..*at + copied], at);
+                    *at += copied;
+                    self.remaining -= copied as u32;
                     let next = next + copied as u8;
                     State::Word { next, length }
                 }
@@ -644,6 +586,82 @@ impl Brotli {
             input.consume();
             self.state = next;
         }
+    }
+
+    /// Carries out commands from the state's step on, up to the meta-block's
+    /// end or a dictionary word. The state is saved before each step, so a
+    /// pause resumes there. O(input + output).
+    fn commands(
+        &mut self,
+        input: &mut Input,
+        output: &mut [u8],
+        at: &mut usize,
+    ) -> Result<State, Stop> {
+        while self.remaining > 0 {
+            if let State::Command = self.state {
+                let commands = &mut self.categories[COMMAND];
+                if commands.left == 0 {
+                    commands.switch(input)?;
+                }
+                let symbol = input.symbol(&commands.codes[commands.current])?;
+                let (insert_cell, copy_cell) = CELLS[symbol >> 6];
+                let insert_code = insert_cell + (symbol >> 3 & 7);
+                self.insert = INSERT_BASE[insert_code] + input.bits(INSERT_EXTRA[insert_code])?;
+                self.implicit_distance = symbol < 128;
+                commands.left -= 1;
+                if self.insert > self.remaining {
+                    return Err(corrupt("more literals than the meta-block holds"));
+                }
+                input.consume();
+                let code = copy_cell + (symbol & 7);
+                self.state = State::CopyLength { code };
+            }
+            if let State::CopyLength { code } = self.state {
+                self.copy = COPY_BASE[code] + input.bits(COPY_EXTRA[code])?;
+                input.consume();
+                self.state = State::Literals;
+            }
+            if let State::Literals = self.state {
+                self.literals(input, output, at)?;
+                if self.remaining == 0 {
+                    // The copy length of the meta-block's last command is
+                    // ignored.
+                    break;
+                }
+                self.state = State::Distance;
+            }
+            if let State::Distance = self.state {
+                let (distance, new) = if self.implicit_distance {
+                    (self.distances[0], false)
+                } else {
+                    let distances = &mut self.categories[DISTANCE];
+                    if distances.left == 0 {
+                        distances.switch(input)?;
+                    }
+                    let context = self.copy.min(5) as usize - 2;
+                    let code = input.symbol(distances.code(context))? as u32;
+                    let distance = self.distance(code, input)?;
+                    self.categories[DISTANCE].left -= 1;
+                    (distance, code != 0)
+                };
+                input.consume();
+                self.state = self.resolve(distance, new, *at)?;
+            }
+            let State::Copy { length, distance } = self.state else {
+                return Ok(self.state);
+            };
+            let (back, most) = (distance as usize, length as usize);
+            let copied = copy_match(output, *at, &self.history, back, most) as u32;
+            *at += copied as usize;
+            self.remaining -= copied;
+            if copied < length {
+                let length = length - copied;
+                self.state = State::Copy { length, distance };
+                return Err(Stop::OutputFull);
+            }
+            self.state = State::Command;
+        }
+        Ok(State::Header)
     }
 
     /// Reads a meta-block header (section 9.2) as one group of at most 31
@@ -695,6 +713,7 @@ impl Brotli {
         output: &mut [u8],
         at: &mut usize,
     ) -> Result<(), Stop> {
+        let (mut p1, mut p2) = self.last_two(&output[..*at]);
         let literals = &mut self.categories[LITERAL];
         while self.insert > 0 {
             if *at == output.len() {
@@ -703,13 +722,13 @@ impl Brotli {
             if literals.left == 0 {
                 literals.switch(input)?;
             }
-            let context = literal_context(self.modes[literals.current], self.p1, self.p2);
+            let context = literal_context(self.modes[literals.current], p1, p2);
             let literal = input.symbol(literals.code(context))? as u8;
             input.consume();
             literals.left -= 1;
             output[*at] = literal;
             *at += 1;
-            (self.p2, self.p1) = (self.p1, literal);
+            (p2, p1) = (p1, literal);
             self.insert -= 1;
             self.remaining -= 1;
         }
