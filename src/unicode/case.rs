@@ -8,10 +8,9 @@
 #[path = "tables/case.rs"]
 mod data;
 
-use data::{CASES, Condition, LANGUAGES, Language, Mapping, SPECIAL, TURKIC_FOLDS};
+use data::{CASES, Condition, Mapping, SPECIAL, TURKIC_FOLDS};
 
-use super::props;
-use super::segment;
+use super::{has_language, props, segment};
 
 /// The full lowercase mapping of `text` (Unicode, R2). O(n).
 pub fn to_lowercase(text: &str, language: &str) -> String {
@@ -43,38 +42,34 @@ pub fn to_titlecase(text: &str, language: &str) -> String {
 /// The full case folding of `text` (Unicode, R4), with the Turkic foldings
 /// of dotted and dotless I for Turkish and Azeri. O(n).
 pub fn fold(text: &str, language: &str) -> String {
-    let turkic = matches!(parse(language), Some(Language::Tr | Language::Az));
+    let turkic = has_language(language, &["tr", "az"]);
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         let turkic_fold = TURKIC_FOLDS.iter().find(|&&(from, _)| turkic && from == c);
         match turkic_fold {
             Some(&(_, to)) => out.push(to),
-            None => push(&mut out, c, CASES[props::get(c).case as usize].fold),
+            None => {
+                let case = &CASES[usize::from(props::get(c).case)];
+                push(&mut out, c, &case[Kind::Fold as usize]);
+            }
         }
     }
     out
 }
 
-/// Which mapping a character takes.
+/// A mapping of a case record, by its place there.
 #[derive(Clone, Copy)]
 enum Kind {
     Lower,
     Upper,
     Title,
-}
-
-/// The `SpecialCasing.txt` language of a BCP 47 tag. O(tag length).
-fn parse(tag: &str) -> Option<Language> {
-    let primary = tag.split(['-', '_']).next().unwrap_or("");
-    LANGUAGES
-        .iter()
-        .find(|(subtag, _)| subtag.eq_ignore_ascii_case(primary))
-        .map(|&(_, language)| language)
+    Fold,
 }
 
 /// Appends `c` mapped by `mapping`. O(mapping length).
-fn push(out: &mut String, c: char, mapping: Mapping) {
-    match mapping {
+#[inline(always)]
+fn push(out: &mut String, c: char, mapping: &Mapping) {
+    match *mapping {
         Mapping::Delta(delta) => {
             out.push(char::from_u32((c as i32 + delta) as u32).expect("a mapping to a character"))
         }
@@ -109,15 +104,14 @@ fn holds(condition: Condition, text: &str, at: usize) -> bool {
         Condition::MoreAbove => {
             blocking(after).is_some_and(|c| props::get(c).canonical_combining_class == 230)
         }
-        Condition::BeforeDot => blocking(after) == Some('\u{307}'),
+        Condition::NotBeforeDot => blocking(after) != Some('\u{307}'),
     }
 }
 
 /// Maps each character by what `kind` gives for its offset and itself, or
 /// keeps it where that is nothing. O(n) for n characters, plus `kind` for
 /// each.
-fn map(text: &str, tag: &str, mut kind: impl FnMut(usize, char) -> Option<Kind>) -> String {
-    let language = parse(tag);
+fn map(text: &str, language: &str, mut kind: impl FnMut(usize, char) -> Option<Kind>) -> String {
     let mut out = String::with_capacity(text.len());
     for (at, c) in text.char_indices() {
         let Some(kind) = kind(at, c) else {
@@ -126,27 +120,11 @@ fn map(text: &str, tag: &str, mut kind: impl FnMut(usize, char) -> Option<Kind>)
         };
         let special = SPECIAL.iter().find(|special| {
             special.c == c
-                && (special.language.is_none() || special.language == language)
-                && special
-                    .condition
-                    .is_none_or(|condition| holds(condition, text, at) != special.negated)
+                && (special.language).is_none_or(|own| has_language(language, &[own]))
+                && (special.condition).is_none_or(|condition| holds(condition, text, at))
         });
-        match special {
-            Some(special) => out.extend(match kind {
-                Kind::Lower => special.lower,
-                Kind::Upper => special.upper,
-                Kind::Title => special.title,
-            }),
-            None => {
-                let case = &CASES[props::get(c).case as usize];
-                let mapping = match kind {
-                    Kind::Lower => case.lower,
-                    Kind::Upper => case.upper,
-                    Kind::Title => case.title,
-                };
-                push(&mut out, c, mapping);
-            }
-        }
+        let case = special.map_or(props::get(c).case, |special| special.case);
+        push(&mut out, c, &CASES[usize::from(case)][kind as usize]);
     }
     out
 }

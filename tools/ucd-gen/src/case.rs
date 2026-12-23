@@ -44,7 +44,7 @@ pub fn char_list(points: &[u32]) -> String {
 /// A record: lowercase, uppercase, titlecase, and case folding.
 type Case = [Mapping; 4];
 
-/// The camel-case Rust name of a SpecialCasing condition or language. O(name).
+/// The camel-case Rust name of a SpecialCasing condition. O(name).
 fn camel(name: &str) -> String {
     name.split('_')
         .map(|part| {
@@ -62,10 +62,8 @@ struct Special {
     point: u32,
     language: Option<String>,
     condition: Option<String>,
-    negated: bool,
-    lower: Vec<u32>,
-    title: Vec<u32>,
-    upper: Vec<u32>,
+    /// The code point's record where it applies, without a folding.
+    case: Case,
 }
 
 /// Generates `tables/case.rs` and returns it with each code point's index
@@ -104,32 +102,24 @@ pub fn generate(ucd: &Ucd, header: &str) -> Result<(String, Vec<u16>), String> {
     let mut specials = Vec::new();
     for line in ucd::lines(&ucd.read("SpecialCasing.txt")?)? {
         let point = line.first;
-        let lower = ucd::sequence(line.fields[0])?;
-        let title = ucd::sequence(line.fields[1])?;
-        let upper = ucd::sequence(line.fields[2])?;
+        let mapping =
+            |field: usize| ucd::sequence(line.fields[field]).map(|t| Mapping::of(point, &t));
+        // The file gives the lowercase, the titlecase, then the uppercase.
+        let case = [mapping(0)?, mapping(2)?, mapping(1)?, Mapping::Delta(0)];
         let conditions = line.fields.get(3).copied().unwrap_or("");
         if conditions.is_empty() {
-            let case = cases.entry(point).or_insert_with(|| identity.clone());
-            case[0] = Mapping::of(point, &lower);
-            case[1] = Mapping::of(point, &upper);
-            case[2] = Mapping::of(point, &title);
+            cases.insert(point, case);
             continue;
         }
         let mut special = Special {
             point,
             language: None,
             condition: None,
-            negated: false,
-            lower,
-            title,
-            upper,
+            case,
         };
         for word in conditions.split_whitespace() {
             if word.chars().all(|c| c.is_ascii_lowercase()) {
                 special.language = Some(word.to_string());
-            } else if let Some(condition) = word.strip_prefix("Not_") {
-                special.condition = Some(camel(condition));
-                special.negated = true;
             } else {
                 special.condition = Some(camel(word));
             }
@@ -152,25 +142,20 @@ pub fn generate(ucd: &Ucd, header: &str) -> Result<(String, Vec<u16>), String> {
         }
     }
 
-    let mut records: Vec<Case> = vec![identity.clone()];
-    let mut record_index: HashMap<Case, u16> = HashMap::from([(identity, 0)]);
-    let mut per_point = Vec::with_capacity(CODE_POINTS);
-    for point in 0..CODE_POINTS as u32 {
-        let Some(case) = cases.remove(&point) else {
-            per_point.push(0);
-            continue;
-        };
-        let next = records.len() as u16;
-        let index = *record_index.entry(case.clone()).or_insert_with(|| {
-            records.push(case);
-            next
-        });
-        per_point.push(index);
-    }
+    let mut records: Vec<Case> = Vec::new();
+    let mut record_index: HashMap<Case, u16> = HashMap::new();
+    let mut record = |case: &Case| {
+        *record_index.entry(case.clone()).or_insert_with(|| {
+            records.push(case.clone());
+            records.len() as u16 - 1
+        })
+    };
+    record(&identity);
+    let per_point = (0..CODE_POINTS as u32)
+        .map(|point| cases.get(&point).map_or(0, &mut record))
+        .collect();
+    let special_records: Vec<u16> = specials.iter().map(|s| record(&s.case)).collect();
 
-    let mut languages: Vec<String> = specials.iter().filter_map(|s| s.language.clone()).collect();
-    languages.sort();
-    languages.dedup();
     let mut conditions: Vec<String> = specials
         .iter()
         .filter_map(|s| s.condition.clone())
@@ -186,39 +171,21 @@ pub fn generate(ucd: &Ucd, header: &str) -> Result<(String, Vec<u16>), String> {
          pub(super) enum Mapping {\n    Delta(i32),\n    Chars(&'static [char]),\n}\n\n",
     );
     out.push_str(
-        "/// A code point's full case mappings and folding.\n\
-         pub(super) struct Case {\n    pub(super) lower: Mapping,\n    pub(super) upper: Mapping,\n    \
-         pub(super) title: Mapping,\n    pub(super) fold: Mapping,\n}\n\n",
+        "/// A code point's full case mappings and folding, in the order of `Kind`.\n\
+         pub(super) type Case = [Mapping; 4];\n\n",
     );
-    out.push_str("/// The languages `SpecialCasing.txt` names.\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub(super) enum Language {\n");
-    for language in &languages {
-        writeln!(out, "    {},", camel(language)).unwrap();
-    }
-    out.push_str("}\n\n");
-    out.push_str("/// Each language's BCP 47 primary language subtag.\n");
-    writeln!(
-        out,
-        "pub(super) static LANGUAGES: [(&str, Language); {}] = [",
-        languages.len()
-    )
-    .unwrap();
-    for language in &languages {
-        writeln!(out, "    (\"{language}\", Language::{}),", camel(language)).unwrap();
-    }
-    out.push_str("];\n\n");
     out.push_str("/// The casing contexts of `SpecialCasing.txt` (Unicode, Table 3-17).\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub(super) enum Condition {\n");
     for condition in &conditions {
         writeln!(out, "    {condition},").unwrap();
     }
     out.push_str("}\n\n");
     out.push_str(
-        "/// A conditional mapping of `SpecialCasing.txt`, which applies when its\n\
-         /// language is given (or it names none) and its condition holds (or fails\n\
-         /// when `negated`).\n\
-         pub(super) struct Special {\n    pub(super) c: char,\n    pub(super) language: Option<Language>,\n    \
-         pub(super) condition: Option<Condition>,\n    pub(super) negated: bool,\n    \
-         pub(super) lower: &'static [char],\n    pub(super) title: &'static [char],\n    \
-         pub(super) upper: &'static [char],\n}\n\n",
+        "/// A conditional mapping of `SpecialCasing.txt`: `c` maps by record `case` of\n\
+         /// `CASES`, which has no folding, where `condition` holds, in text of\n\
+         /// `language`, a BCP 47 primary subtag; `None` stands for any.\n\
+         pub(super) struct Special {\n    pub(super) c: char,\n    \
+         pub(super) language: Option<&'static str>,\n    \
+         pub(super) condition: Option<Condition>,\n    pub(super) case: u16,\n}\n\n",
     );
 
     writeln!(
@@ -232,16 +199,9 @@ pub fn generate(ucd: &Ucd, header: &str) -> Result<(String, Vec<u16>), String> {
         records.len()
     )
     .unwrap();
-    for [lower, upper, title, fold] in &records {
-        writeln!(
-            out,
-            "    Case {{ lower: {}, upper: {}, title: {}, fold: {} }},",
-            lower.rust(),
-            upper.rust(),
-            title.rust(),
-            fold.rust()
-        )
-        .unwrap();
+    for record in &records {
+        let [lower, upper, title, fold] = record.each_ref().map(Mapping::rust);
+        writeln!(out, "    [{lower}, {upper}, {title}, {fold}],").unwrap();
     }
     out.push_str("];\n\n");
 
@@ -256,24 +216,15 @@ pub fn generate(ucd: &Ucd, header: &str) -> Result<(String, Vec<u16>), String> {
         specials.len()
     )
     .unwrap();
-    for special in &specials {
-        let language = match &special.language {
-            Some(language) => format!("Some(Language::{})", camel(language)),
-            None => "None".into(),
-        };
+    for (special, case) in specials.iter().zip(special_records) {
         let condition = match &special.condition {
             Some(condition) => format!("Some(Condition::{condition})"),
             None => "None".into(),
         };
         writeln!(
             out,
-            "    Special {{ c: '\\u{{{:X}}}', language: {language}, condition: {condition}, \
-             negated: {}, lower: &[{}], title: &[{}], upper: &[{}] }},",
-            special.point,
-            special.negated,
-            char_list(&special.lower),
-            char_list(&special.title),
-            char_list(&special.upper)
+            "    Special {{ c: '\\u{{{:X}}}', language: {:?}, condition: {condition}, case: {case} }},",
+            special.point, special.language
         )
         .unwrap();
     }
@@ -320,6 +271,6 @@ mod tests {
     fn names_become_camel_case() {
         assert_eq!(camel("Final_Sigma"), "FinalSigma");
         assert_eq!(camel("After_I"), "AfterI");
-        assert_eq!(camel("lt"), "Lt");
+        assert_eq!(camel("Not_Before_Dot"), "NotBeforeDot");
     }
 }
