@@ -85,13 +85,13 @@ impl Limits {
     /// fonts.
     pub const MAX_FONT: u64 = 256 << 20;
 
-    /// The tables of a WOFF or WOFF2 file of `length` bytes together:
-    /// [`Limits::MAX_FONT`] of output; 2¹⁹ units of work and 4 for each of
-    /// its bytes, more than four times what any real font measured takes;
-    /// and RFC 7932's largest window.
+    /// The tables of a WOFF or WOFF2 file of `length` bytes together, more
+    /// than four times what any real font measured takes: 16 MiB of output
+    /// and 64 bytes for each of the file's, up to [`Limits::MAX_FONT`]; 2¹⁹
+    /// units of work and 4 for each byte; and RFC 7932's largest window.
     pub fn font(length: usize) -> Limits {
         Limits {
-            output: Limits::MAX_FONT,
+            output: Limits::MAX_FONT.min((16 << 20) + 64 * length as u64),
             window: 16 << 20,
             work: (1 << 19) + 4 * length as u64,
         }

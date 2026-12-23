@@ -33,7 +33,7 @@ the stream is complete. It takes O(input + output).
 
 | Limit | Value |
 |---|---|
-| WOFF and WOFF2 output (`Limits::font`) | 256 MiB, all tables together, above the largest system fonts' uncompressed size |
+| WOFF and WOFF2 output (`Limits::font`) | 16 MiB and 64 bytes for each of the file's, all tables together, up to 256 MiB, above the largest system fonts' uncompressed size |
 | WOFF and WOFF2 work (`Limits::font`) | 2¹⁹ units and 4 for each of the file's bytes, all tables together |
 | Brotli window (`Limits::font`) | 16 MiB, RFC 7932's largest |
 | gzip output of an SVG-in-OpenType document (`Limits::SVG`) | 16 MiB, the [SVG](design.md#svg) input limit of such a document |

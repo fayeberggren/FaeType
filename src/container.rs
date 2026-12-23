@@ -391,6 +391,21 @@ pub mod tests {
     }
 
     #[test]
+    fn limits_a_woffs_decoded_size_by_its_file() {
+        let data = zeros_after(0);
+        let open = |length| {
+            let woff = woff_of(&[(b"abcd", [0, data.len()], length)], &data);
+            open(&woff, 0).map(|_| ())
+        };
+        let file = 44 + 20 + data.len() as u32;
+        let most = (16 << 20) + 64 * file - 12 - 16;
+        let size = Err(Error::Limit("decoded font size"));
+        assert_eq!(open(most + 1), size);
+        let stream = Err(Error::Malformed("WOFF table length"));
+        assert_eq!(open(most), stream);
+    }
+
+    #[test]
     fn decodes_woff_tables_stored_and_compressed() {
         let mut woff = Bytes::default();
         woff.tag(b"wOFF")
