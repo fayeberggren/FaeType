@@ -224,7 +224,8 @@ location, and at the least and the greatest value of all its axes.
 
 `tests/data/golden.txt` holds a 32-bit hash for each 32 glyphs of a face at a
 location, of all their pixels that are not empty and where they lie. A failure
-names the face, the location, and the glyphs. One file serves every CPU.
+names the face, the location, and the glyphs. The hashes are the same at every
+SIMD level of x86-64. They have not been checked on AArch64.
 
 A TrueType face with hinting instructions is drawn again from a copy without
 its `fpgm`, `prep`, `cvt `, and `cvar` tables and its glyphs' instructions, and
