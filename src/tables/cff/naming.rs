@@ -655,10 +655,17 @@ mod tests {
             ..Parts::default()
         };
         let table = table.write();
-        let cff = Cff::parse(&table, false).unwrap();
+        let mut cff = Cff::parse(&table, false).unwrap();
         assert_eq!(cff.glyph_names(&table), None);
         assert_eq!(cff.encoding(&table), None);
-        cff.cids(&table)
+        let cids = cff.cids(&table);
+        // A predefined charset, of names, stands for none.
+        for predefined in 0..=2 {
+            cff.charset = predefined;
+            let cids = cff.cids(&table).unwrap();
+            assert_eq!((cids.glyph(3), cids.glyph(4)), (Some(3), None));
+        }
+        cids
     }
 
     #[test]

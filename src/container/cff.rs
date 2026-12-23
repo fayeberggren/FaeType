@@ -285,6 +285,11 @@ mod tests {
             (vec![], (1000, 800.0, -200.0)),
             (em_2000, (2000, 1600.0, -400.0)),
             (entry(&[0.0; 4], BOUNDS), (1000, 800.0, -200.0)),
+            // Negative bounds written without their sign.
+            (
+                entry(&[65_080.0, 65_231.0, 2158.0, 989.0], BOUNDS),
+                (1000, 800.0, -200.0),
+            ),
             // Bounds wholly above the baseline.
             (
                 entry(&[0.0, 10.0, 500.0, 700.0], BOUNDS),
@@ -381,6 +386,34 @@ mod tests {
     }
 
     #[test]
+    fn stem_hints_in_other_units_than_the_fonts_do_not_fit_a_glyph() {
+        // A box without a stem hint, and one with that of a thin stem.
+        let hints = [n(330), n(40), vec![1]].concat();
+        let plain = rectangle(None);
+        let hinted = [hints, plain.clone()].concat();
+        let fitted = |scale: f64| {
+            let matrix = entry(&[0.001 * scale, 0.0, 0.0, 0.001, 0.0, 0.0], MATRIX);
+            let face = open(
+                Parts {
+                    charstrings: vec![vec![14], plain.clone(), hinted.clone()],
+                    ..boxes(matrix)
+                }
+                .write(),
+            );
+            [1, 2].map(|glyph| {
+                let (mut scratch, mut out) = (Scratch::default(), Vec::new());
+                face.fitted_outline(glyph, 13.0, Mode::Light, &mut scratch, &mut out)
+                    .unwrap();
+                out
+            })
+        };
+        let [plain_fit, hinted_fit] = fitted(1.0);
+        assert_ne!(plain_fit, hinted_fit);
+        let [plain_fit, hinted_fit] = fitted(0.5);
+        assert_eq!(plain_fit, hinted_fit);
+    }
+
+    #[test]
     fn a_matrix_that_no_font_could_have_counts_as_none() {
         for matrix in [
             [0.0; 6],
@@ -433,6 +466,10 @@ mod tests {
             assert_eq!(advances_of(&face), [600.0; 2]);
             assert_eq!(outline(&face, 1), whole);
         }
+        // Both scale: 2.000 units.
+        let face = cid_keyed(&UPRIGHT, &[&[0.5, 0.0, 0.0, 0.5, 0.0, 0.0]]);
+        assert_eq!(face.metrics().units_per_em, 2000);
+        assert_eq!(outline(&face, 0), whole);
         // Fonts of 1.000 and 2.000 units, in those of the first.
         let half = [0.0005, 0.0, 0.0, 0.0005, 0.0, 0.0];
         let face = cid_keyed(&[], &[&UPRIGHT, &half]);
@@ -493,6 +530,11 @@ mod tests {
         let face = open(sfnt(OTTO, &tables[..2]));
         assert_eq!(face.metrics().units_per_em, 2000);
         assert_eq!(face.glyph('A'), Some(2));
+        // An `hhea` without its `hmtx` is written anew with it.
+        let hhea = (b"hhea", vec![0; 36]);
+        let face = open(sfnt(OTTO, &[tables[0].clone(), hhea]));
+        assert_eq!(face.metrics().ascender, 1600.0);
+        assert_eq!(advances_of(&face), [600.0, 600.0, 450.0]);
         // Nothing stands in for the tables of other fonts.
         let glyf = [(b"glyf", vec![0; 4]), (b"loca", vec![0; 4])];
         assert!(Face::parse(sfnt(0x0001_0000, &glyf).into(), 0).is_err());
