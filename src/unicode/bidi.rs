@@ -21,25 +21,15 @@ const BRACKET_STACK: usize = 63;
 /// The byte ranges of `text`'s paragraphs (P1): each ends after a
 /// paragraph separator, CR LF counting as one. O(n).
 pub fn paragraphs(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let separator = |c| props::get(c).bidi_class == BidiClass::B;
     let mut start = 0;
     std::iter::from_fn(move || {
-        if start >= text.len() {
-            return None;
+        let paragraph = text[start..].split_inclusive(separator).next()?;
+        let mut end = start + paragraph.len();
+        if paragraph.ends_with('\r') && text[end..].starts_with('\n') {
+            end += 1;
         }
-        let mut end = text.len();
-        let mut chars = text[start..].char_indices().peekable();
-        while let Some((offset, c)) = chars.next() {
-            if props::get(c).bidi_class == BidiClass::B {
-                end = start + offset + c.len_utf8();
-                if c == '\r' && chars.peek().is_some_and(|&(_, next)| next == '\n') {
-                    end += 1;
-                }
-                break;
-            }
-        }
-        let range = start..end;
-        start = end;
-        Some(range)
+        Some(std::mem::replace(&mut start, end)..end)
     })
 }
 
