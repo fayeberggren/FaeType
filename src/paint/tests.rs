@@ -2317,7 +2317,7 @@ fn a_part_counts_all_that_it_reads() {
     let filtered = |kinds| plan::reading(&filter_ops(8, kinds));
     let merge = |inputs| filter::Kind::Merge { inputs };
     let source = filter::Input::Source;
-    assert_eq!(plan::reading(&[gradient(3)]), 32 + 3);
+    assert_eq!(plan::reading(&[gradient(3)]), 32 + 3 * 8);
     assert_eq!(filtered(vec![merge(vec![])]), 4 * 32);
     assert_eq!(filtered(vec![merge(vec![]); 2]), 5 * 32);
     assert_eq!(filtered(vec![merge(vec![source; 3])]), 4 * 32 + 3);

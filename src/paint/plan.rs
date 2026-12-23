@@ -31,6 +31,10 @@ use crate::raster::{Line, SUPERSAMPLE, UNIT, line_work, push_line};
 /// a template choice: each then takes 5 to 33 instructions.
 const READING: u64 = 32;
 
+/// Those that preparing a stop of a gradient counts: 135 instructions, and up
+/// to 592 of 60.000 stops out of order.
+const STOP: u64 = 8;
+
 /// The widest and the tallest pixels a shape rasterises in: as wide as
 /// [`BAND`] rows, supersampled, fit the rasteriser's
 /// [`SCRATCH`](crate::raster::SCRATCH) in, and as tall as its units count in an
@@ -351,9 +355,9 @@ impl<'a> Planner<'a, '_> {
 }
 
 /// The pixel operations that reading `ops` once counts: [`READING`] for each
-/// and for each primitive of their filters, and one for each point of their
-/// shapes, stop of their gradients, and input of the primitives. O(n + f) for
-/// n ops and their filters' f primitives' inputs.
+/// and for each primitive of their filters, [`STOP`] for each stop of their
+/// gradients, and one for each point of their shapes and input of the
+/// primitives. O(n + f) for n ops and their filters' f primitives' inputs.
 pub(super) fn reading(ops: &[Op]) -> u64 {
     let read = |op: &Op| {
         let (shape, stops, filter) = match op {
@@ -363,7 +367,7 @@ pub(super) fn reading(ops: &[Op]) -> u64 {
         };
         let points = shape.map_or(0, |shape| shape.polygons.points.len());
         let (primitives, inputs) = filter.map_or((0, 0), |f| (f.primitives.len(), f.inputs()));
-        READING * (1 + primitives as u64) + (points + stops + inputs) as u64
+        READING * (1 + primitives as u64) + STOP * stops as u64 + (points + inputs) as u64
     };
     ops.iter().map(read).sum()
 }

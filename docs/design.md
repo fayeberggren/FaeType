@@ -2535,8 +2535,8 @@ none of its tiles of 32 px.
 
 **Pixel operations** count the parts below, all before anything is drawn:
 
-- reading the operations: 32 for each operation and filter primitive, and one
-  for each point, gradient stop, and filter input;
+- reading the operations: 32 for each operation and filter primitive, 8 for
+  each gradient stop, and one for each point and filter input;
 - each pixel of the picture's own surface;
 - each pixel that a layer clears or composites, or that a fill without a shape
   covers, twice for a composite under a blend mode;

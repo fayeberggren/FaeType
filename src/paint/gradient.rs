@@ -180,7 +180,8 @@ pub(super) struct Ramp {
 
 impl Ramp {
     /// `None` when the line draws nothing: no stops, or repeated or
-    /// reflected with every stop at one offset. O(s log s) for s stops.
+    /// reflected with every stop at one offset. O(s) for s stops in order,
+    /// else O(s log s), of which a COLR line holds at most 65.535.
     fn new(line: &ColorLine, space: Space) -> Option<Ramp> {
         let mut stops: Vec<Stop> = line
             .stops
