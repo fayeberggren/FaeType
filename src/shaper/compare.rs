@@ -8,7 +8,7 @@ use super::row::Row;
 use super::work::Work;
 use super::{Form, Job, Place, Saw, Seen, View};
 use crate::tables::layout::{class, coverage};
-use crate::tables::{from, slice};
+use crate::tables::{from, slice, word};
 
 /// Where the glyphs stand that a rule asks for besides its first one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -483,11 +483,6 @@ pub(super) fn listed(data: &[u8], at: usize, index: u16) -> &[u8] {
 /// stands.
 pub(super) fn array(data: &[u8], at: usize) -> &[u8] {
     part(data, at + 2, count(data, at))
-}
-
-/// The 16-bit number at `at` of `data`.
-fn word(data: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_be_bytes(*data.get(at..)?.first_chunk()?))
 }
 
 fn count(data: &[u8], at: usize) -> usize {

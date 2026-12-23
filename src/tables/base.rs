@@ -20,7 +20,7 @@
 
 use super::layout::{self, offset16};
 use super::var::Store;
-use super::{Error, Result, TRUNCATED, Tag, from, slice, u16_at, u32_at};
+use super::{Error, Result, TRUNCATED, Tag, from, slice, u16_at, u32_at, word};
 
 /// The default script's tag, whose record serves a script the table does
 /// not list.
@@ -43,13 +43,6 @@ pub enum Axis {
     Horizontal,
     /// `VertAxis`: x coordinates, for vertical text.
     Vertical,
-}
-
-/// The big-endian 16-bit word at `at` of `data`, `None` past its end.
-/// O(1).
-fn word(data: &[u8], at: usize) -> Option<u16> {
-    let pair = data.get(at..at.checked_add(2)?)?;
-    Some(u16::from_be_bytes([pair[0], pair[1]]))
 }
 
 /// The tag at `at` of `data`, `None` past its end. O(1).

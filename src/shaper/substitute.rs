@@ -5,7 +5,7 @@ use super::compare::{Rules, array, listed, number, numbers, table};
 use super::row::Row;
 use super::{Home, Job, Place, Record, Saw, Tried, View, history};
 use crate::tables::layout::glyph_class;
-use crate::tables::u16_at;
+use crate::tables::word;
 
 /// Tries the subtable `data` of type `kind`, 1 to 4 or 8, at the glyph at
 /// `place`, which has `index` in the subtable's coverage. Its lookup sees its
@@ -38,8 +38,8 @@ pub(super) fn substitute(
 /// Type 1. As all of these, it gives the place where the pass goes on, or
 /// `None` if the next subtable is to be tried.
 fn single(job: &mut Job, data: &[u8], index: u16, place: Place) -> Option<Place> {
-    let glyph = match u16_at(data, 0).ok()? {
-        1 => job.row[place].glyph.wrapping_add(u16_at(data, 4).ok()?),
+    let glyph = match word(data, 0)? {
+        1 => job.row[place].glyph.wrapping_add(word(data, 4)?),
         2 => number(array(data, 4), index.into())?,
         _ => return None,
     };
@@ -92,7 +92,7 @@ fn ligature(
     let start = job.taken.len();
     let (fit, saw) = Rules::ligatures(data, index).first_fit(job, view, place);
     let on = fit.filter(|_| !job.work.spent()).and_then(|(rule, _)| {
-        let glyph = u16_at(rule.then(), 0).ok()?;
+        let glyph = word(rule.then(), 0)?;
         let parts = &job.taken[start..];
         join(&mut job.row, parts, glyph);
         Some(parts.last()? + 2 - parts.len())

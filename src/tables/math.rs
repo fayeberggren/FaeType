@@ -18,7 +18,7 @@
 
 use super::layout::{self, offset16};
 use super::var::Store;
-use super::{Error, Result, from, slice, u16_at};
+use super::{Error, Result, from, slice, u16_at, word};
 
 /// A length constant of `MathConstants`, in table order: its two `UFWORD`
 /// minimum heights, then its 51 `MathValueRecord`s. The three percentages
@@ -172,15 +172,6 @@ pub enum Corner {
 pub enum Axis {
     Vertical,
     Horizontal,
-}
-
-/// The big-endian 16-bit word at `at` of `data`, `None` past its end: the
-/// lookups' read, which, unlike [`u16_at`], builds no error to discard.
-/// O(1).
-#[inline]
-fn word(data: &[u8], at: usize) -> Option<u16> {
-    let pair = data.get(at..at.checked_add(2)?)?;
-    Some(u16::from_be_bytes([pair[0], pair[1]]))
 }
 
 /// The data at the 16-bit offset at `at` of `base`, `None` for a null

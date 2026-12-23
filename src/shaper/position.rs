@@ -13,8 +13,8 @@ use super::row::Row;
 use super::work::Work;
 use super::{Direction, Home, Job, Place, Saw, Seen, ShapedGlyph, Shaper, Tried, UNKNOWN, View};
 use crate::tables::layout::{class, coverage, device_delta, device_size, flag};
-use crate::tables::round;
 use crate::tables::var::Store;
+use crate::tables::{self, round};
 
 /// Begins the result: each glyph with its advance and without an offset.
 /// O(glyphs).
@@ -358,8 +358,7 @@ fn nearest(mut place: Place, see: impl Fn(Place) -> Seen) -> Option<Place> {
 
 /// The 16-bit number at `at`: a count, a class or an offset.
 fn word(data: &[u8], at: usize) -> Option<usize> {
-    let bytes = data.get(at..)?.first_chunk()?;
-    Some(u16::from_be_bytes(*bytes).into())
+    tables::word(data, at).map(usize::from)
 }
 
 /// The table that the offset at `at` leads to, an empty one if that is null.

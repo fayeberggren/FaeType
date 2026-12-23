@@ -210,6 +210,19 @@ pub fn u32_at(data: &[u8], offset: usize) -> Result<u32> {
     Reader::at(data, offset)?.u32()
 }
 
+/// The 16-bit number at `at` of `data`, `None` past its end: the lookups'
+/// read, which, unlike [`u16_at`], builds no error to discard. O(1).
+#[inline]
+pub fn word(data: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(*data.get(at..)?.first_chunk()?))
+}
+
+/// As [`word`], of 32 bits.
+#[inline]
+pub fn long(data: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(*data.get(at..)?.first_chunk()?))
+}
+
 /// A table's place in the font's bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Record {

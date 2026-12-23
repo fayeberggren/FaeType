@@ -11,7 +11,7 @@ use super::row::Row;
 use super::sieve::Sieve;
 use super::work::Work;
 use super::{Direction, Place, Record, ShapedGlyph, hidden};
-use crate::tables::{Font, Tag, metrics};
+use crate::tables::{Font, Tag, long, metrics, word};
 
 /// The number of a deleted glyph.
 const DELETED: u16 = 0xFFFF;
@@ -64,18 +64,6 @@ mod role {
     pub const FINISHES: u8 = 1 << 1;
     /// They lead out of state 0, or do something there (R4).
     pub const STARTS: u8 = 1 << 2;
-}
-
-/// The big-endian number at byte `at`.
-fn word(data: &[u8], at: usize) -> Option<u16> {
-    let bytes = data.get(at..)?.first_chunk()?;
-    Some(u16::from_be_bytes(*bytes))
-}
-
-/// As [`word`], of four bytes.
-fn long(data: &[u8], at: usize) -> Option<u32> {
-    let bytes = data.get(at..)?.first_chunk()?;
-    Some(u32::from_be_bytes(*bytes))
 }
 
 /// `morx` as its check found it. It stays with the face.
