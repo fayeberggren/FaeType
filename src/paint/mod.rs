@@ -680,7 +680,7 @@ impl Surface {
         while let Some((part, halvings)) = left.pop() {
             canvas.spend(reading)?;
             let before = canvas.spent;
-            let mut plan = match Plan::new(ops, self, part, canvas) {
+            let plan = match Plan::new(ops, self, part, canvas) {
                 Err(Error::Memory) if halvings > 0 && part.height() > 1 => {
                     canvas.spent = before;
                     let [top, bottom] = part.halves();
@@ -690,7 +690,7 @@ impl Surface {
                 plan => plan?,
             };
             if let Some(emit) = &mut emit {
-                draw(&mut plan, self.space, emit)?;
+                draw(&plan, self.space, emit)?;
             }
         }
         Ok(())

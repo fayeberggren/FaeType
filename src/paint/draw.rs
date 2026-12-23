@@ -6,7 +6,7 @@ use super::blend::Mode;
 use super::canvas::{Canvas, Layer};
 use super::gradient::Shader;
 use super::pixels::{self, Block, Cover, LANES, Plane};
-use super::plan::{self, Coverage, Plan, Step};
+use super::plan::{Coverage, Plan, Step};
 use super::{BAND, Bounds, Error, MaskKind, Pixel, Space, fraction};
 use crate::raster::{CpuRasterizer, Line, SUPERSAMPLE, UNIT};
 use crate::simd::{Kernel, Task};
@@ -18,7 +18,7 @@ struct Drawing<'a> {
     canvas: Canvas,
     rasterizer: CpuRasterizer,
     /// The plan's lines.
-    lines: &'a mut Vec<Line>,
+    lines: &'a [Line],
     /// The coverage of the shape rasterised last.
     cover: Plane<Cover>,
 }
@@ -29,7 +29,7 @@ pub(super) type Emit<'a> = dyn FnMut(&Plane<Block>) + 'a;
 /// Draws `plan` in `space` and gives `emit` each of its bands, top to
 /// bottom. O(n + b) for its n steps and b bands, and for each band O(s +
 /// covered pixels × s) for the s steps that reach it.
-pub(super) fn draw(plan: &mut Plan, space: Space, emit: &mut Emit) -> Result<(), Error> {
+pub(super) fn draw(plan: &Plan, space: Space, emit: &mut Emit) -> Result<(), Error> {
     let mut drawing = Drawing {
         space,
         canvas: Canvas {
@@ -39,7 +39,7 @@ pub(super) fn draw(plan: &mut Plan, space: Space, emit: &mut Emit) -> Result<(),
             ..Canvas::default()
         },
         rasterizer: CpuRasterizer::default(),
-        lines: &mut plan.lines,
+        lines: &plan.lines,
         cover: Plane::default(),
     };
     let (part, steps) = (plan.part, &plan.steps);
@@ -145,14 +145,7 @@ impl Drawing<'_> {
     /// pixels.
     fn rasterize(&mut self, coverage: &Coverage, region: Bounds) {
         let (shape, bounds) = (coverage.shape, coverage.bounds);
-        let lines = match &coverage.lines {
-            Some(lines) => &self.lines[lines.clone()],
-            None => {
-                self.lines.clear();
-                plan::lines(shape, bounds, u64::MAX, self.lines);
-                &self.lines[..]
-            }
-        };
+        let lines = &self.lines[coverage.lines.clone()];
         let rows = Bounds {
             y0: region.y0,
             y1: region.y1,

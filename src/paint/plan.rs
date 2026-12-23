@@ -87,9 +87,8 @@ pub(super) struct Coverage<'a> {
     pub shape: &'a Shape,
     /// Its pixels in its layer's frame.
     pub bounds: Bounds,
-    /// Its lines among the plan's, which keeps those of a part of several
-    /// bands, as each band draws them again.
-    pub lines: Option<Range<usize>>,
+    /// Its lines among the plan's.
+    pub lines: Range<usize>,
 }
 
 /// Rows of a picture ready to draw.
@@ -100,7 +99,7 @@ pub(super) struct Plan<'a> {
     /// others.
     pub height: usize,
     pub steps: Vec<Step<'a>>,
-    /// The lines of its shapes ([`Coverage::lines`]), or room for one's.
+    /// The lines of its shapes ([`Coverage::lines`]).
     pub lines: Vec<Line>,
 }
 
@@ -322,11 +321,7 @@ impl<'a> Planner<'a, '_> {
         }
         let left = self.canvas.left();
         let most = max_fill_work(self.size);
-        let kept = self.plan.part.height() > BAND;
         let lines = &mut self.plan.lines;
-        if !kept {
-            lines.clear();
-        }
         let start = lines.len();
         let rows = Bounds {
             y0: region.y0,
@@ -349,7 +344,7 @@ impl<'a> Planner<'a, '_> {
         Ok(Coverage {
             shape,
             bounds,
-            lines: kept.then_some(start..self.plan.lines.len()),
+            lines: start..self.plan.lines.len(),
         })
     }
 }

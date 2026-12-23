@@ -1280,25 +1280,6 @@ fn a_shape_resolves_only_the_rows_its_layer_holds() {
 }
 
 #[test]
-fn a_picture_of_several_bands_makes_the_lines_of_a_shape_once() {
-    let bar = |x1| Op::Fill {
-        shape: Some(rectangle(-4.5, -9.0, x1, 200.0)),
-        paint: Paint::Solid([1.0; 4]),
-    };
-    let ops = [bar(3.5), bar(5.5)];
-    let kept = |height| {
-        let plan = plan(&ops, area(8, height), Space::Linear);
-        let lines = |step: &plan::Step| match step {
-            plan::Step::Fill { coverage, .. } => coverage.as_ref().unwrap().lines.clone(),
-            step => panic!("{step:?}"),
-        };
-        plan.steps.iter().map(lines).collect::<Vec<_>>()
-    };
-    assert_eq!(kept(BAND as u32), [None, None]);
-    assert_eq!(kept(BAND as u32 + 1), [Some(0..2), Some(2..4)]);
-}
-
-#[test]
 fn each_paint_and_mode_counts_what_it_costs() {
     let solid = Paint::Solid([1.0; 4]);
     let image = Paint::Image(ImagePaint {
@@ -2212,14 +2193,14 @@ fn drawn_in(rows: usize, ops: &[Op], area: Raster, space: Space) -> Vec<u32> {
     let surface = Surface::new(ops, area, space, SIZE).unwrap();
     let mut bits = Vec::new();
     for part in surface.area.bands(rows) {
-        let mut plan = Plan::new(ops, &surface, part, &mut unlimited()).unwrap();
+        let plan = Plan::new(ops, &surface, part, &mut unlimited()).unwrap();
         let mut emit = |band: &Plane<Block>| {
             for y in band.window().y0..band.window().y1 {
                 let row = band.row(y);
                 bits.extend((part.x0..part.x1).flat_map(|x| row.from(x).get(0).map(f32::to_bits)));
             }
         };
-        draw(&mut plan, space, &mut emit).unwrap();
+        draw(&plan, space, &mut emit).unwrap();
     }
     bits
 }
