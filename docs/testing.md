@@ -62,7 +62,7 @@ own program (`harness = false`):
 - `tests/shaping/` also prints one `not run` line per exclusion reason, with its
   count.
 - `tests/font_fuzz.rs` always runs its seeds from `tests/fonts/` and the font it
-  builds.
+  builds, and `tests/fuzz/` its texts in the fonts of `tests/`.
 
 ## Run the GPU kernels on a device
 
@@ -151,6 +151,7 @@ full reset leaves freed video memory uncleared until a reboot.
 | `tests/shaping/` | Shaping, and the glyph names it prints, against the output that the cases expect ([below](#the-shapers-cases)), that a run cut before any cluster without `unsafe_to_break` gives the same glyphs, and that each case comes out the same with a new face and behind any other of its font | `harfbuzz`, `tests/data/shaping/` |
 | `tests/documents.rs` | That the sections and rules which the shaper's code and cases cite, and the links in `docs/`, are there | None |
 | `tests/hostile/` | Shaping with fonts built in code, and texts chosen, to make it slow: the glyphs and, where the instruction counter opens, that a character retires no more instructions as the text grows or the font asks for more | None |
+| `tests/fuzz/` | Random texts, shaped and laid out, and random outlines about their limits, from fixed seeds ([below](#random-texts-and-outlines)) | `tests/fonts/`, `tests/data/shaping/`, then `harfbuzz` and `noto-emoji` |
 | `tests/layout.rs` | Paragraph layout ([below](#layout)) | `ucd`, `emoji`, `noto-emoji`, `harfbuzz`, `tests/fonts/` |
 | `tests/simd.rs` | Every SIMD kernel that the CPU runs against the scalar reference ([below](#simd-kernels)) | `harfbuzz`, `katex`, `color-fonts`, `noto-emoji`, `tests/fonts/` |
 | `tests/dispatch.rs` | That the paint pipeline's loops over pixels run AVX2 where the CPU has it, in release builds for a lower CPU level, by the instructions they retire | None |
@@ -268,6 +269,36 @@ When you change pixels on purpose:
 - `MATH` tables with stretching, and `BASE` tables with baselines;
 - WOFF and WOFF2 faces decoded in part (`container::tables`), which must give
   the whole face's tables and lengths.
+
+### Random texts and outlines
+
+`tests/fuzz/` makes the input of each iteration from its number:
+
+| Fuzzer | Iterations | An iteration |
+|---|---|---|
+| `shaping` | 100.000 | Three runs of one text in one font |
+| `layout` | 40.000 | A paragraph in up to three fonts, broken again and edited by turns, five times in all |
+| `outlines` | 1.000 | Two fonts made in code, whole and then damaged |
+
+What has to hold is in design.md's [Fuzzing](design.md#fuzzing). A quarter of
+the fonts for texts have fields of their shaping and layout tables overwritten.
+A third of the runs are vertical. No run is cut in a damaged font that `morx`
+serves, or in one of those that `UNCUT` in `tests/fuzz/fonts.rs` names, which
+show an exception on the list in `src/shape/mod.rs` or spend the work of a run.
+Nor are lines held to their width in a font that `morx` serves, or in those that
+`SPENT` in `tests/fuzz/layout.rs` names, where to find their ends can use up
+[the work there is for it](design.md#step-3-break-lines).
+
+A failure prints the range that repeats it, such as
+`fuzz: FAILED: layout:17..18`. To run it, or iterations past the suite's own,
+name the range:
+
+```sh
+FAETYPE_FUZZ=layout:17..18 cargo test --release --test fuzz
+```
+
+`tests/fuzz/text.rs` makes the texts, features, and styles of both. A new field
+of `Style` takes one line there.
 
 ### Baselines
 
@@ -444,7 +475,7 @@ tests alone: its test fonts and their expected output are fetched.
 
 | Committed | Content | Licence |
 |---|---|---|
-| `tests/fonts/ComicMono.ttf`, `ComicMono-Bold.ttf` | Comic Mono, opened by unit tests and seeding font fuzzing | MIT (`tests/fonts/ComicMono-LICENSE.txt`) |
+| `tests/fonts/ComicMono.ttf`, `ComicMono-Bold.ttf` | Comic Mono, opened by unit tests and seeding `tests/font_fuzz.rs` and `tests/fuzz/` | MIT (`tests/fonts/ComicMono-LICENSE.txt`) |
 | `tests/fonts/ComicNeue-Regular.ttf`, `ComicNeue-Bold.ttf` | Comic Neue, the same | OFL 1.1 (`tests/fonts/ComicNeue-OFL.txt`) |
 | `tests/data/golden.txt` | Hashes of FæType's own drawings of the [golden corpus](#golden-coverage) | None needed: it holds no part of a font |
 | `tests/data/pngsuite-rgba.gz` | libpng 1.6.59's decoding of every PngSuite image it accepts, the PNG references of `tests/images.rs` | PngSuite's free-use notice |
@@ -470,10 +501,10 @@ To add test data, add a pinned line to `tools/fetch-data.lock` and rerun
 | `ucd` | The Unicode Character Database 18.0.0 and its conformance files, `unicode.org/Public/18.0.0/ucd/` | Unicode License v3 | `tools/ucd-gen/`, `tests/unicode.rs`, `tests/layout.rs`, the unit tests of `src/shape/read.rs` and `src/shape/letter.rs` |
 | `emoji` | UTS #51 18.0's `emoji-test.txt`, `unicode.org/Public/18.0.0/emoji/` | Unicode License v3 | `tests/layout.rs` |
 | `icu` | ICU 79.1's dictionary sources for Thai, Lao, Khmer, and Burmese, unicode-org/icu `icu4c/source/data/brkitr/dictionaries/` | ICU's `LICENSE` | `tools/ucd-gen/` |
-| `harfbuzz` | harfbuzz/harfbuzz at `ed51d202cfd0`: `test/api/fonts/` and `test/shape/data/` | MIT (`COPYING`); each font under its own licence | `tests/outlines.rs`, `tests/baselines.rs`, `tests/color.rs`, `tests/font_fuzz.rs`, `tests/bitmaps.rs`, `tests/shaping/`, `tests/layout.rs`, `tests/fitting.rs`, `tests/math.rs`, `tests/svg.rs`, `src/raster/gpu/tests.rs`, `src/face.rs`'s unit tests, `src/discovery/tests.rs`, `tests/simd.rs`, `tests/raster.rs`, `tests/golden/`, `tests/budgets/` |
+| `harfbuzz` | harfbuzz/harfbuzz at `ed51d202cfd0`: `test/api/fonts/` and `test/shape/data/` | MIT (`COPYING`); each font under its own licence | `tests/outlines.rs`, `tests/baselines.rs`, `tests/color.rs`, `tests/font_fuzz.rs`, `tests/bitmaps.rs`, `tests/shaping/`, `tests/fuzz/`, `tests/layout.rs`, `tests/fitting.rs`, `tests/math.rs`, `tests/svg.rs`, `src/raster/gpu/tests.rs`, `src/face.rs`'s unit tests, `src/discovery/tests.rs`, `tests/simd.rs`, `tests/raster.rs`, `tests/golden/`, `tests/budgets/` |
 | `katex` | KaTeX 0.16.22's fonts, each in TTF, WOFF, and WOFF2, KaTeX/KaTeX `fonts/` | OFL 1.1 | `tests/outlines.rs`, `tests/font_fuzz.rs`, `tests/fitting.rs`, `src/raster/gpu/tests.rs`, `tests/simd.rs`, `tests/raster.rs`, `tests/golden/`, `tests/budgets/`, `src/discovery/tests.rs` |
 | `color-fonts` | googlefonts/color-fonts at `e830e042b0e9`: `fonts/test_glyphs-glyf_colr_1*.ttf`, the noto, noto_flags, and twemoji COLRv1 builds in glyf, CFF, and CFF2, `glyph_descriptions.md`, `config/test_glyphs-glyf_colr_1.py` | Apache 2.0 (`LICENSE`) | `tests/color.rs`, `tests/font_fuzz.rs`, `tests/outlines.rs`, `tests/simd.rs`, `tests/raster.rs`, `tests/golden/`, `tests/budgets/` |
-| `noto-emoji` | googlefonts/noto-emoji at v2.051 (`8998f5dd6834`): `fonts/Noto-COLRv1.ttf`, `fonts/NotoColorEmoji.ttf`, `fonts/LICENSE` | OFL 1.1 | `tests/color.rs`, `tests/outlines.rs`, `tests/layout.rs`, `tests/simd.rs`, `tests/raster.rs`, `tests/golden/`, `tests/budgets/` |
+| `noto-emoji` | googlefonts/noto-emoji at v2.051 (`8998f5dd6834`): `fonts/Noto-COLRv1.ttf`, `fonts/NotoColorEmoji.ttf`, `fonts/LICENSE` | OFL 1.1 | `tests/color.rs`, `tests/outlines.rs`, `tests/fuzz/`, `tests/layout.rs`, `tests/simd.rs`, `tests/raster.rs`, `tests/golden/`, `tests/budgets/` |
 | `resvg` | linebender/resvg 0.50.0: `crates/resvg/tests/tests/`, `resources/` | MIT or Apache-2.0 | `tests/svg.rs`, `tests/svg_fuzz.rs` |
 | `lucide` | lucide-icons/lucide 1.94.0: `icons/*.svg` | ISC, and MIT for the parts from Feather (`LICENSE`) | `tests/svg.rs`, `tests/icons.rs` |
 | `ms-font-tools` | microsoft/font-tools at `27a31fa6e5ba`: `USE/IndicShapingInvalidCluster.txt`; at `9dcd14bcc9d9`: `USE/IndicSyllabicCategory-Additional.txt`, `USE/IndicPositionalCategory-Additional.txt` | MIT | `tools/ucd-gen/` |

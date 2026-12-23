@@ -92,6 +92,10 @@ name = "svg_fuzz"
 harness = false
 
 [[test]]
+name = "fuzz"
+harness = false
+
+[[test]]
 name = "simd"
 harness = false
 

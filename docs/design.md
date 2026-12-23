@@ -3817,13 +3817,25 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
 
 ### Fuzzing
 
-- **Fuzzing:** face open and every outline at random coordinates and modes,
-  seeded with composite trees and subroutine chains that hit each outline
-  limit; WOFF/WOFF2; shaping random text with random features; layout
-  invariants (every cluster appears once, hit-testing round-trips); COLRv1
-  paint; SVG; strokes with random styles; `MATH` and `BASE` tables; the
-  index cache; strike files; Fontconfig parsing; CPU rasterisation against
-  the `f64` reference. Crash reproducers stay as regression tests.
+Each fuzzer runs a fixed number of iterations and seeds each by its number, so
+that every run does the same, and a failure names the iteration that repeats it.
+No input may panic, and what comes of it has to be sound:
+
+| Input | What holds | Where |
+|---|---|---|
+| Texts of every script with bidi controls, joiners, variation selectors, lone marks, and emoji sequences, in whole and damaged fonts at random coordinates, with random features, ranges, and languages, in all four directions | Clusters are in order, begin at characters, and have one flag each. Shaping through a cache, with nothing or everything learnt, or without the text farther off than the context gives the same. A run cut where the flag allows it gives the same in two pieces, but for the exceptions that `src/shape/mod.rs` lists. No run takes more instructions or glyphs than [its limits](shaping/shaping.md#limits) | `tests/fuzz/` |
+| Paragraphs of such texts in styles of up to three fonts, some with letter spacing or an inline box, at random widths, line limits, line heights, alignments, and indents, broken again and edited | Each equals a new layout of its text. Clusters partition the text, advances and boxes add up to the lines' widths, each box lies within its line's height, and only what [step 3](#step-3-break-lines) names overflows. A point in a cluster hits it, carets and hits agree, and paint moves nothing | `tests/fuzz/` |
+| Glyphs about each [limit of an outline](#outlines-and-variations), below and past it: trees of composites, with and without variations, and charstrings of nested subroutines and blends. Then the same fonts damaged | A glyph loads or fails as a count of its visits, points, levels, operands, operators, and work says, takes exactly that work, and draws only within the flattening and fill limits | `tests/fuzz/` |
+| Mutated fonts, WOFF and WOFF2 among them: outlines at random coordinates and modes, rasters, colour glyphs, bitmaps, `MATH`, and `BASE` | [Testing](testing.md#font-fuzzing) lists it | `tests/font_fuzz.rs` |
+| Mutated images and compressed streams | [Codecs](codecs.md#tests) | `tests/codec_fuzz.rs` |
+| Mutated SVG documents | One that draws gives a picture of the size asked for, and lists its shapes | `tests/svg_fuzz.rs` |
+| Runs and rules in small fonts made at random | The same glyphs with and without what a face keeps | The unit tests of `src/shape/` |
+| Edits of paragraphs of mixed scripts, tabs, and separators | Each equals a new layout, and draws anew only what it says | `src/layout/tests.rs` |
+| Strokes with random paths and styles | They cover what a stroke's definition does | `src/stroke/tests.rs` |
+| The index cache, faces indexed from mutated fonts, and Fontconfig documents | A cache that differs is refused | `src/discovery/tests.rs` |
+| Strike files | One that differs is ignored | `src/shared/tests.rs` |
+
+What once failed stays as a test of its own.
 
 ## Sources
 

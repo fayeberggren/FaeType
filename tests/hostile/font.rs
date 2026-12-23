@@ -12,7 +12,7 @@ use faetype::tables::Tag;
 /// The glyphs of every font. The glyph of a character from '!' to U+20FF
 /// is the character's own number, so a run's glyphs read as its text; the
 /// space has none.
-const GLYPHS: u16 = 0x2100;
+pub const GLYPHS: u16 = 0x2100;
 
 /// The advance of every glyph.
 pub const ADVANCE: i32 = 500;
@@ -170,9 +170,15 @@ pub fn nested(first: u16, count: u16) -> [Table; 2] {
     [composites.collect(), places.collect()]
 }
 
-/// A font of `tables` beside, or in place of, those every font needs, with
-/// a weight axis, at its heaviest. O(glyphs + the tables' values).
+/// The font of `tables` ([`open`]), which must open.
 pub fn font(tables: &[(&[u8; 4], Table)]) -> FaceInstance {
+    open(tables).expect("the font parses")
+}
+
+/// A font of `tables` beside, or in place of, those every font needs, with
+/// a weight axis, at its heaviest, if it opens. O(glyphs + the tables'
+/// values).
+pub fn open(tables: &[(&[u8; 4], Table)]) -> Option<FaceInstance> {
     let head = [
         1, 0, 0, 0, 0, 0, 0x5F0F, 0x3CF5, 0, 1000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 2, 0,
         0,
@@ -211,6 +217,7 @@ pub fn font(tables: &[(&[u8; 4], Table)]) -> FaceInstance {
         out.resize(out.len().next_multiple_of(2), 0);
     }
     let data: Vec<u8> = out.iter().flat_map(|value| value.to_be_bytes()).collect();
-    let face = Face::parse(Cow::Owned(data), 0).expect("the font parses");
-    FaceInstance::new(Arc::new(face), &[(Tag::new(b"wght"), 900.0)])
+    let face = Face::parse(Cow::Owned(data), 0).ok()?;
+    let heaviest = [(Tag::new(b"wght"), 900.0)];
+    Some(FaceInstance::new(Arc::new(face), &heaviest))
 }
