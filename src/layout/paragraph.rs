@@ -127,9 +127,12 @@ impl Paragraph {
         for mut item in items {
             item.setting = metrics(&item).on(&baselines);
             if let Some(held) = source.inline_box(&item) {
-                let [ascent, descent, _] = &mut item.setting.metrics;
-                *ascent = ascent.max(held.ascent + baselines.alphabetic());
-                *descent = descent.max(held.descent - baselines.alphabetic());
+                // The line gap, half above the line's ascent and half below its
+                // descent, belongs to the text: a box reaches into it.
+                let [ascent, descent, line_gap] = &mut item.setting.metrics;
+                let (raise, half) = (baselines.alphabetic(), *line_gap / 2.0);
+                *ascent = ascent.max(held.ascent + raise - half);
+                *descent = descent.max(held.descent - raise - half);
             }
             shapes.shape(cache, &source, item);
         }

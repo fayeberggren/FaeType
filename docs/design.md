@@ -976,7 +976,7 @@ properties of U+FFFC:
 |---|---|
 | Breaks | One before it and one after it (UAX #14, class CB), except where a character beside it forbids one: a closing bracket, comma, or full stop after it, an opening bracket before it, a word joiner, or a no-break space. CSS Text 4 (6.1) breaks beside a no-break space too, for the sake of old pages |
 | Direction | A neutral, which goes with the text around it |
-| Height | The line is as high as it, and as the text of its style's first face |
+| Height | The line is as high as it, and as the text of its style's first face with its line gap. The gap adds nothing to a higher box (CSS Inline 3, 5.3) |
 | Baseline | Its baseline is the alphabetic one of its paragraph, as CSS Inline 3 aligns an image or formula in a sentence |
 | Letter spacing | A run of boxes counts as one character (CSS Text 4, 8.2) |
 | Decorations | It has no glyph run, so no underline runs across it |

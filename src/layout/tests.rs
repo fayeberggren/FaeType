@@ -2743,6 +2743,17 @@ fn a_box_stands_in_its_line_as_a_character() {
             assert_eq!(line.line_gap, plain.line_gap);
         }
     }
+    // A line gap, here 9 px, is the text's: a higher box fills its line.
+    let gapped = crate::color::tests::face_of(&[Vec::new()], &[]);
+    for (size, height, above) in [(high, 500.0, 300.0), (low(1.0), 109.0, 84.5)] {
+        let mut style = style(&[&gapped], 100.0);
+        style.inline_box = Some(size);
+        let range = 0..text.len();
+        let spans = [StyleSpan { range, style }];
+        let layout = ParagraphLayout::new(&mut ShapeCache::new(), text, &spans, &unwrapped);
+        let line = first(&layout);
+        assert_eq!((layout.height(), line.baseline - line.top), (height, above));
+    }
     // Cursors stand on either side of it.
     let layout = boxed(text, high, &unwrapped);
     let affinity = Affinity::Downstream;

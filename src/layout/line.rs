@@ -400,7 +400,8 @@ pub struct Line<'a> {
     pub baseline: f32,
     /// The largest ascent, descent, and line gap of its faces, in pixels,
     /// each ascent and descent from `baseline`, moved by its item's
-    /// baseline shift.
+    /// baseline shift. A box that reaches past them and half the line gap
+    /// adds the rest to them.
     pub ascent: f32,
     pub descent: f32,
     pub line_gap: f32,
