@@ -541,6 +541,10 @@ harfbuzz/test/api/fonts/cff1_encoding_many_codes.otf 0 default 769
  84222325 84222325 84222325 84222325 84222325 84222325 84222325 84222325
  84222325 84222325 84222325 84222325 84222325 84222325 84222325 84222325
  84222325
+harfbuzz/test/api/fonts/cff1_encoding_supplement.42,43.otf 0 default 3
+ 84222325
+harfbuzz/test/api/fonts/cff1_encoding_supplement.otf 0 default 4
+ 84222325
 harfbuzz/test/api/fonts/cff1_expert.2D,F6E9,FB00.otf 0 default 4
  84222325
 harfbuzz/test/api/fonts/cff1_expert.otf 0 default 87
@@ -557,6 +561,8 @@ harfbuzz/test/api/fonts/cff1_seac_subr_endchar.otf 0 default 4
  02a0e6a8
 harfbuzz/test/api/fonts/cff1_seac_subr_operands.otf 0 default 4
  02a0e6a8
+harfbuzz/test/api/fonts/cff1_subr_loop.otf 0 default 3
+ 84222325
 harfbuzz/test/api/fonts/cff2-empty.otf 0 default 2
  84222325
 harfbuzz/test/api/fonts/cff2-empty.otf 0 greatest 2

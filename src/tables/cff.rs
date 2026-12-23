@@ -12,6 +12,7 @@ use std::collections::hash_map::Entry;
 
 pub use naming::Cids;
 use naming::StandardGlyphs;
+pub(crate) use naming::Top;
 
 use super::var::Store;
 use super::{Error, Reader, Result, TRUNCATED, from, padded, slice, u16_at, u32_at};
@@ -103,6 +104,7 @@ impl Index {
 
 /// DICT operators, escaped ones as 1200 + the second byte.
 pub mod op {
+    pub const FONT_BBOX: u16 = 5;
     pub const BLUE_VALUES: u16 = 6;
     pub const OTHER_BLUES: u16 = 7;
     pub const BLUE_SCALE: u16 = 1209;
@@ -119,6 +121,7 @@ pub mod op {
     pub const BLEND: u16 = 23;
     pub const VSTORE: u16 = 24;
     pub const CHARSTRING_TYPE: u16 = 1206;
+    pub const FONT_MATRIX: u16 = 1207;
     pub const ROS: u16 = 1230;
     pub const FD_ARRAY: u16 = 1236;
     pub const FD_SELECT: u16 = 1237;

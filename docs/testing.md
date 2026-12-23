@@ -134,7 +134,7 @@ full reset leaves freed video memory uncleared until a reboot.
 | `tests/compression.rs` | DEFLATE, zlib, gzip, and Brotli streams, whole and in pieces | `pngsuite`, `brotli`, the derived `gzip` streams |
 | `tests/images.rs` | PNG and JPEG decoding against reference pixels | `pngsuite` with `tests/data/pngsuite-rgba.gz`, `libjpeg-turbo`, `jpeg-decoder`, the derived `djpeg` references |
 | `tests/codec_fuzz.rs` | Every decoder on mutated input, from fixed seeds and for a fixed number of iterations each | The codec corpora |
-| `tests/outlines.rs` | Outlines, advances, and vertical origins against HarfBuzz, the overlap test against a brute-force test, and WOFF and WOFF2 against their TTF builds. The limits on real glyphs ([below](#real-fonts-against-the-limits)) | `harfbuzz`, `katex`, the derived `outlines`, `tests/fonts/`, `color-fonts`, `noto-emoji` |
+| `tests/outlines.rs` | Outlines, advances, and vertical origins against HarfBuzz, the overlap test against a brute-force test, WOFF and WOFF2 against their TTF builds, and `CFF ` tables alone against their OTFs. The limits on real glyphs ([below](#real-fonts-against-the-limits)) | `harfbuzz`, `katex`, the derived `outlines`, `tests/fonts/`, `color-fonts`, `noto-emoji`, `stix-two`, `lm-math` |
 | `tests/raster.rs` | CPU coverage against the exact area that the same lines fill of each pixel ([below](#rasters-against-the-exact-area)) | `harfbuzz`, `katex`, `color-fonts`, `noto-emoji`, `noto`, `noto-cjk`, `tests/fonts/` |
 | `tests/golden/` | The pixels of every glyph of a pinned corpus against recorded hashes, and fonts with their hinting instructions against the same fonts without them ([below](#golden-coverage)) | `harfbuzz`, `katex`, `stix-two`, `lm-math`, `noto`, `noto-cjk`, `source-sans`, `noto-emoji`, `color-fonts`, `tests/fonts/`, `tests/data/golden.txt` |
 | `tests/masters.rs` | The named instances of a variable font, in TrueType and CFF2 outlines, against the static fonts that its makers build | `source-sans` |
@@ -256,8 +256,9 @@ When you change pixels on purpose:
 
 `tests/font_fuzz.rs` runs these on mutated fonts:
 
-- face opening, metrics, names, character mapping, and whether a face needs its
-  bytecode;
+- face opening, metrics, names, character mapping, glyph names, codes, and CIDs,
+  and whether a face needs its bytecode;
+- `CFF ` tables alone, as well as the whole fonts;
 - outlines, rasters, and grid fitting, which must not move a point
   horizontally, nor more than 1 px vertically;
 - colour glyphs (COLR pictures and colour bitmaps), whether a face has colour,
@@ -476,8 +477,8 @@ To add test data, add a pinned line to `tools/fetch-data.lock` and rerun
 | `noto` | Noto at one revision, notofonts/notofonts.github.io at `fbe71b8489db`: `fonts/LICENSE`, and the 215 hinted Regular fonts, `fonts/*/hinted/ttf/*-Regular.ttf` but for the UI variants | OFL 1.1 (`fonts/LICENSE`) | `tests/raster.rs`, `tests/golden/` |
 | `noto-cjk` | Noto Sans KR, a CID-keyed CFF font with stem hints, notofonts/noto-cjk at `f8d157532fbf`: `Sans/SubsetOTF/KR/NotoSansKR-Regular.otf`, `Sans/LICENSE` | OFL 1.1 (`Sans/LICENSE`) | `tests/raster.rs`, `tests/golden/` |
 | `source-sans` | Source Sans 3, upright, adobe-fonts/source-sans at `6ff242b93a9b`: the variable font in CFF2 and TrueType outlines, `VF/SourceSans3VF-Upright.*`, and the static font of each named instance, `OTF/*.otf` and `TTF/*.ttf` | OFL 1.1 (`LICENSE.md`) | `tests/golden/`, `tests/masters.rs` |
-| `stix-two` | STIX Two Math 2.13 b171, stipub/stixfonts at `744a22a4dd62`: `fonts/static_otf/STIXTwoMath-Regular.otf`, `OFL.txt` | OFL 1.1 | `tests/math.rs`, `tests/golden/`, `tests/budgets/` |
-| `lm-math` | Latin Modern Math 1.959, GUST's `latinmodern-math-1959.zip`, unpacked | GUST Font License, an instance of LPPL 1.3c (`doc/GUST-FONT-LICENSE.txt`) | `tests/math.rs`, `tests/golden/`, `tests/budgets/` |
+| `stix-two` | STIX Two Math 2.13 b171, stipub/stixfonts at `744a22a4dd62`: `fonts/static_otf/STIXTwoMath-Regular.otf`, `OFL.txt` | OFL 1.1 | `tests/math.rs`, `tests/outlines.rs`, `tests/golden/`, `tests/budgets/` |
+| `lm-math` | Latin Modern Math 1.959, GUST's `latinmodern-math-1959.zip`, unpacked | GUST Font License, an instance of LPPL 1.3c (`doc/GUST-FONT-LICENSE.txt`) | `tests/math.rs`, `tests/outlines.rs`, `tests/golden/`, `tests/budgets/` |
 | `pngsuite` | PngSuite, the full suite, `www.schaik.com/pngsuite/PngSuite-2017jul19.tgz`; it holds no `cICP` images | PngSuite's free-use notice | `tests/images.rs`, `tests/compression.rs`, `tests/codec_fuzz.rs` |
 | `brotli` | google/brotli `tests/testdata` | MIT | `tests/compression.rs`, `tests/codec_fuzz.rs` |
 | `libjpeg-turbo` | libjpeg-turbo `testimages/` | IJG and BSD-3-Clause | `tests/images.rs`, `tests/codec_fuzz.rs` |

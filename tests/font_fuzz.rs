@@ -1,25 +1,26 @@
-//! Seeded mutation fuzzing of font opening, outlines, and rasters: the
-//! test fonts in `tests/fonts/`, and when `tools/fetch-data.sh` has fetched them, the
-//! HarfBuzz API test fonts, KaTeX's WOFF and WOFF2 fonts, and the COLRv1
-//! test fonts of googlefonts/color-fonts, each at most 64 KiB. Each of a fixed number of iterations mutates one seed with a
-//! generator seeded by the iteration, opens every face of the result (up
-//! to four), and at random coordinates loads the outlines, advances,
-//! rasters, colour glyphs (COLR pictures and colour bitmaps), and `EBDT`
-//! bitmaps of its first glyphs and some random ones, every other glyph
-//! grid-fitted, and reads its metrics, names, character mapping,
-//! `MATH` table (every constant, and the glyph information of random
-//! glyphs, stretched to targets from below their variants to past the
-//! repetition cap), and `BASE` table (every script's baselines and
-//! extents, and the baselines of four scripts), checking that nothing
-//! panics, that every raster and
-//! picture stays within the size it reports, that fitting moves no point
-//! horizontally and none by more than a pixel vertically, that every
-//! glyph assembly holds the glyphs its repetitions give, and that a WOFF
-//! or WOFF2 face that decodes whole also decodes in part, listing its
-//! tables at their lengths and giving each one asked for as the whole face
-//! holds it. A failure
-//! prints the iteration, which reproduces its input. Missing fetched
-//! corpora print "not run"; the test-font seeds always run.
+//! Seeded mutation fuzzing of font opening, outlines, and rasters: the test
+//! fonts in `tests/fonts/`, and when `tools/fetch-data.sh` has fetched them,
+//! the HarfBuzz API test fonts, KaTeX's WOFF and WOFF2 fonts, and the COLRv1
+//! test fonts of googlefonts/color-fonts, each at most 64 KiB, and the `CFF `
+//! tables of those that have one, alone. Each of a fixed number of iterations
+//! mutates one seed with a generator seeded by the iteration, opens every
+//! face of the result (up to four), and at random coordinates loads the
+//! outlines, advances, rasters, colour glyphs (COLR pictures and colour
+//! bitmaps), and `EBDT` bitmaps of its first glyphs and some random ones,
+//! every other glyph grid-fitted, and reads its metrics, names, character
+//! mapping, glyph names, codes, and CIDs, `MATH` table (every constant, and
+//! the glyph information of random glyphs, stretched to targets from below
+//! their variants to past the repetition cap), and `BASE` table (every
+//! script's baselines and extents, and the baselines of four scripts),
+//! checking that nothing panics, that every raster and picture stays within
+//! the size it reports, that fitting moves no point horizontally and none by
+//! more than a pixel vertically, that every glyph assembly holds the glyphs
+//! its repetitions give, that a glyph's name or CID leads back to the first
+//! glyph that has it, and that a WOFF or WOFF2 face that decodes whole also
+//! decodes in part, listing its tables at their lengths and giving each one
+//! asked for as the whole face holds it. A failure prints the iteration,
+//! which reproduces its input. Missing fetched corpora print "not run"; the
+//! test-font seeds always run.
 
 mod common;
 
@@ -304,6 +305,39 @@ fn check_parts(data: &[u8], index: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// Checks that the name and CID of each glyph of `face` lead back to the
+/// first glyph that has them, and reads its encoding and the `cmap`
+/// subtables that PDF asks for. O(g) for g glyphs.
+fn exercise_names(face: &Face) -> Result<(), String> {
+    let _ = face.encoding();
+    for (platform, encoding) in [(3, 0), (3, 1), (1, 0)] {
+        let map = face.cmap_subtable(platform, encoding);
+        for code in [0, 65, 255, 0xf041, 0x1_f600] {
+            let _ = map.and_then(|map| map.glyph(code));
+        }
+    }
+    let (names, cids) = (face.glyph_names(), face.cids());
+    for glyph in 0..face.glyph_count {
+        if let Some(names) = &names
+            && let Some(name) = names.name(glyph)
+        {
+            let first = names.glyph(name);
+            if first.is_none_or(|first| first > glyph || names.name(first) != Some(name)) {
+                return Err(format!("glyph {glyph}'s name leads to {first:?}"));
+            }
+        }
+        if let Some(cids) = &cids
+            && let Some(cid) = cids.cid(glyph)
+        {
+            let first = cids.glyph(cid);
+            if first.is_none_or(|first| first > glyph || cids.cid(first) != Some(cid)) {
+                return Err(format!("glyph {glyph}'s CID leads to {first:?}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Exercises every face of `data`. O(faces × glyphs tried × their cost).
 fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
     let faces = container::faces(data).unwrap_or(1).min(4);
@@ -435,6 +469,7 @@ fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
             let _ = face.glyph(c);
             let _ = face.variant(c, '\u{fe0f}');
         }
+        exercise_names(&face)?;
         let _ = face.name(1);
         let _ = face.stat();
         let _ = face.gasp(12);
@@ -483,6 +518,12 @@ fn main() -> ExitCode {
             None => not_run.push(dir),
         }
     }
+    let bare = |font: &Vec<u8>| {
+        let face = Face::parse(Cow::Owned(font.clone()), 0).ok()?;
+        Some(face.font().table(Tag::new(b"CFF "))?.to_vec())
+    };
+    let tables: Vec<Vec<u8>> = corpus.iter().filter_map(bare).collect();
+    corpus.extend(tables);
     let mut failed = Vec::new();
     for iteration in 0..ITERATIONS {
         let mut random = Random::new(iteration);

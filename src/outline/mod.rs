@@ -285,6 +285,13 @@ pub(crate) trait Sink {
 /// A [`Sink`] for CFF and CFF2 outlines, which also offset points (`seac`)
 /// and index commands (`hintmask`).
 pub(crate) trait CffSink: Sink {
+    /// Whether the sink takes only the charstring's width, after which the
+    /// interpreter stops.
+    const WIDTH: bool = false;
+    /// Takes the operand that a CFF charstring has for its width, when it has
+    /// one. O(1).
+    #[inline(always)]
+    fn width(&mut self, _operand: f32) {}
     /// Sets the font-unit offset applied to subsequent points. O(1).
     fn set_offset(&mut self, offset: Point);
     /// Number of commands emitted so far, matching [`Pen::len`] so `hintmask`

@@ -181,6 +181,54 @@ fn rounded_quotient(a: i64, b: i64) -> i64 {
     (a + half) / b
 }
 
+/// A charstring's width operand, and nothing of its outline.
+struct Width(Option<f32>);
+
+impl Sink for Width {
+    fn move_to(&mut self, _: f32, _: f32) {}
+    fn line_to(&mut self, _: f32, _: f32) {}
+    fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+    fn cubic_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+    fn close(&mut self) {}
+}
+
+impl CffSink for Width {
+    const WIDTH: bool = true;
+    fn width(&mut self, operand: f32) {
+        self.0 = Some(operand);
+    }
+    fn set_offset(&mut self, _: Point) {}
+    fn len(&self) -> usize {
+        0
+    }
+}
+
+/// The advance of `glyph` of the CFF table `source`, in its charstring's
+/// units: the operand its first stack-clearing operator has beyond its own
+/// and nominalWidthX, or defaultWidthX when it has none, as when it fails
+/// before (Adobe TN 5177, section 3.1). Counts its work into `work`, as
+/// [`outline`] does. O(min(o, limit)) for the o operators and operands up to
+/// that one.
+pub(crate) fn width(source: &Source, glyph: u16, scratch: &mut Scratch, work: &mut Work) -> f32 {
+    let Ok(font) = source.cff.font(source.data, glyph) else {
+        return 0.0;
+    };
+    let private = &source.cff.fonts[font];
+    let mut width = Width(None);
+    let _ = outline_with::<false, _>(
+        source,
+        glyph,
+        &mut Hints::default(),
+        scratch,
+        &mut width,
+        work,
+    );
+    match width.0 {
+        Some(operand) => private.nominal_width + operand,
+        None => private.default_width,
+    }
+}
+
 /// Runs CFF (`CFF2 = false`) or CFF2 (`CFF2 = true`) decoding into `pen`,
 /// collecting stem hints into `hints`. O(min(o + w, limit)) for [`Pen`],
 /// O(min(o + w, limit) + min(s, flatten_limit)) for [`FlattenPen`] sampling
@@ -569,6 +617,7 @@ impl<'a, S: CffSink> Machine<'a, S> {
         self.width_done = true;
         let extra = if pairs { len % 2 == 1 } else { len > expected };
         if extra {
+            self.pen.width(values[0]);
             remove_first(values, len)
         } else {
             len
@@ -943,6 +992,9 @@ impl<'a, S: CffSink> Machine<'a, S> {
         // The operands on the stack.
         let mut len = 0;
         loop {
+            if S::WIDTH && self.width_done {
+                return Ok(());
+            }
             if code.at >= code.end {
                 // The charstring ran out: a subroutine returns.
                 match leave(&callers, &mut depth) {
@@ -1076,7 +1128,11 @@ impl<'a, S: CffSink> Machine<'a, S> {
                 14 => {
                     // A width before endchar makes one or five operands.
                     if !self.width_done && matches!(len, 1 | 5) {
+                        self.pen.width(values[0]);
                         len = remove_first(values, len);
+                    }
+                    if S::WIDTH {
+                        return Ok(());
                     }
                     if let [adx, ady, bchar, achar] = values[..len] {
                         self.counted(left, |machine| {
@@ -1277,7 +1333,7 @@ pub mod tests {
     }
 
     /// A charstring number.
-    fn n(value: i32) -> Vec<u8> {
+    pub fn n(value: i32) -> Vec<u8> {
         if (-107..=107).contains(&value) {
             vec![(value + 139) as u8]
         } else {

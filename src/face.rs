@@ -32,6 +32,7 @@ use super::outline::{
     apply, cff, glyf, variation,
 };
 use super::overlap::Sweep;
+use super::paint::{Affine, multiply};
 use super::raster::{self, FillRule, Line, Raster, SUPERSAMPLE, UNIT};
 use super::shape::{Kept, script_tags};
 use super::strips::{self, Tiling};
@@ -97,6 +98,9 @@ pub struct Face {
     pub fvar: Fvar,
     cmap: Choice,
     outlines: Outlines,
+    /// What takes the charstrings of each font of a CFF table without a
+    /// `head` to font units, none where all are in font units.
+    matrices: Vec<Affine>,
     tables: Ranges,
     /// Whether an outline failure has been logged.
     logged: AtomicBool,
@@ -177,9 +181,15 @@ mod tag {
 
 impl Face {
     /// Face `index` of the font file `data`: an sfnt, a collection, WOFF,
-    /// or WOFF2. O(t log t + d + r + a × i + s) for t tables, d bytes decoded,
-    /// r `cmap` encoding records, a axes and i named instances of `fvar`, and
-    /// s bytes of `STAT`, plus the CFF DICTs read.
+    /// WOFF2, or a bare `CFF ` table. O(t log t + d + r + a × i + s) for t
+    /// tables, d bytes decoded, r `cmap` encoding records, a axes and i named
+    /// instances of `fvar`, and s bytes of `STAT`, plus the CFF DICTs read.
+    ///
+    /// Fonts embedded in PDF files open too. A CFF font that lacks `head`,
+    /// `hhea`, `hmtx`, or `maxp` is given what it lacks from its FontMatrix,
+    /// its FontBBox, and its charstrings' count and widths, in O(d + min(o,
+    /// [`MAX_WORK`])) for the o operators and operands before those widths.
+    /// A face without a `cmap` maps no character.
     pub fn parse(data: Cow<'static, [u8]>, index: u32) -> Result<Face> {
         Face::open(Bytes::Cow(data), index)
     }
@@ -193,8 +203,8 @@ impl Face {
 
     /// O(as for [`Face::parse`]).
     fn open(data: Bytes, index: u32) -> Result<Face> {
-        let (data, offset) = match container::format(&data)? {
-            Format::Woff | Format::Woff2 => (
+        let (mut data, offset) = match container::format(&data)? {
+            Format::Woff | Format::Woff2 | Format::Cff => (
                 Bytes::Cow(Cow::Owned(container::open(&data, index)?.data.into_owned())),
                 0,
             ),
@@ -203,8 +213,15 @@ impl Face {
                 (data, offset)
             }
         };
-        let directory = Directory::parse(&data, offset)?;
+        let mut directory = Directory::parse(&data, offset)?;
+        let mut matrices = Vec::new();
+        if let Some(completed) = container::cff::complete(&data, &directory)? {
+            directory = Directory::parse(&completed.sfnt, 0)?;
+            data = Bytes::Cow(Cow::Owned(completed.sfnt));
+            matrices = completed.matrices;
+        }
         let mut face = Face::check(data, directory)?;
+        face.matrices = matrices;
         static NEXT: AtomicU64 = AtomicU64::new(1);
         face.id = NEXT.fetch_add(1, Ordering::Relaxed);
         Ok(face)
@@ -307,6 +324,7 @@ impl Face {
             fvar,
             cmap,
             outlines,
+            matrices: Vec::new(),
             tables,
             logged: AtomicBool::new(false),
             shaping: OnceLock::new(),
@@ -566,6 +584,26 @@ impl Face {
     fn vvar(&self) -> Option<var::Origins<'_>> {
         self.bytes(&self.tables.vvar)
             .and_then(|table| var::Origins::new(table).ok())
+    }
+
+    /// The matrix that takes `glyph`'s charstring to font units, `None` for
+    /// one in font units. O(log r) for r FDSelect ranges.
+    #[cold]
+    fn matrix(&self, glyph: u16) -> Option<&Affine> {
+        let (cff, table) = self.cff()?;
+        self.matrices.get(cff.font(table, glyph).unwrap_or(0))
+    }
+
+    /// Puts before `transform` what takes `glyph`'s charstring to font
+    /// units. O(1), and in a face with [matrices](Face::matrices) O(log r)
+    /// for r FDSelect ranges.
+    #[inline(always)]
+    fn place(&self, glyph: u16, transform: &mut Transform) {
+        if !self.matrices.is_empty()
+            && let Some(matrix) = self.matrix(glyph)
+        {
+            *transform = multiply(&transform.map(f64::from), matrix).map(|value| value as f32);
+        }
     }
 
     /// Logs an outline failure once per face.
@@ -1310,7 +1348,7 @@ impl FaceInstance {
     pub fn outline_within(
         &self,
         glyph: u16,
-        transform: Transform,
+        mut transform: Transform,
         scratch: &mut Scratch,
         out: &mut Vec<Command>,
         limit: u64,
@@ -1320,6 +1358,7 @@ impl FaceInstance {
         if glyph >= face.glyph_count {
             return Err(Error::Malformed("glyph past maxp's count"));
         }
+        face.place(glyph, &mut transform);
         let mut pen = Pen::new(out, transform, face.head.units_per_em);
         let mut work = Work::new(limit);
         let drawn = match &face.outlines {
@@ -1449,7 +1488,8 @@ impl FaceInstance {
         let scale = size / f32::from(face.head.units_per_em);
         let (instance, scaled) = (Arc::as_ptr(&self.0), &mut scratch.scaled);
         let font = match &face.outlines {
-            Outlines::Cff(cff) | Outlines::Cff2(cff) => {
+            // Stem hints are in the units of their charstring.
+            Outlines::Cff(cff) | Outlines::Cff2(cff) if face.matrices.is_empty() => {
                 let table = face
                     .bytes(&face.tables.cff)
                     .expect("a CFF face has its table");
@@ -1645,10 +1685,12 @@ impl FaceInstance {
     ) -> Result<()> {
         // An outline past the flattener's coordinate limit is cut from its
         // commands.
-        if mode == Mode::None
-            && let Some(map) = FlattenMap::new(transform, self.0.face.head.units_per_em)
-        {
-            return self.outline_flatten(glyph, map, limit, scratch, polygons);
+        if mode == Mode::None {
+            let (face, mut placed) = (&self.0.face, transform);
+            face.place(glyph, &mut placed);
+            if let Some(map) = FlattenMap::new(placed, face.head.units_per_em) {
+                return self.outline_flatten(glyph, map, limit, scratch, polygons);
+            }
         }
         let mut commands = std::mem::take(&mut scratch.commands);
         commands.clear();

@@ -82,7 +82,7 @@ Each part is built, in the module named here.
 
 | Part | Module | Built |
 |---|---|---|
-| Containers | `container` | sfnt, TTC/OTC, WOFF, WOFF2 |
+| Containers | `container` | sfnt, TTC/OTC, WOFF, WOFF2, and a bare `CFF ` table |
 | Tables | `tables` | The tables that [Tables](#tables) lists |
 | Faces | `face` | `Face` and `FaceInstance`: metrics, coverage, outlines, `BASE` and baselines, and glyph rasters with the overlap decision and grid fitting |
 | Outlines | `outline` | `glyf` with composites, CFF, CFF2, variation instances, stem-hint collection |
@@ -292,6 +292,7 @@ records of WOFF and WOFF2 files.
 | TTC/OTC | A TrueType or OpenType collection of sfnt faces. An index selects one |
 | WOFF | The Web Open Font Format: each table compressed by zlib, decompressed into a reconstructed sfnt |
 | WOFF2 | Its second version: all tables in one Brotli stream, collections included |
+| CFF | A `CFF ` table alone, as PDF files embed fonts (`FontFile3`). [Discovery](#discovery) passes it over |
 
 Of the tables that a face lists under one tag, the first counts, and WOFF and
 WOFF2 decode only that one. An sfnt's or collection's table that reaches outside
@@ -328,6 +329,38 @@ as WOFF2, takes a fourth of either. The most a file takes is:
 | Rebuilding a `glyf` | 41 for each byte that the file may decode to: 7 × 10⁸ in a file of 135 bytes, 9 × 10⁸ in one of 75 kB, and 1,1 × 10¹⁰ from 3,75 MB on, where that is 256 MiB |
 
 A real font takes 60 to 120 instructions for each byte it decodes to.
+
+### CFF fonts that lack tables
+
+A PDF file embeds a CFF font as its `CFF ` table alone, or in an sfnt that need
+hold no more than that and a `cmap` (ISO 32000-1, 9.9). When such a font lacks
+`head`, `hhea`, `hmtx`, or `maxp`, `container::cff` writes it a new sfnt with
+them, and every other part of FæType reads that as it reads any face:
+
+| Table | Written from |
+|---|---|
+| `head` | Units per em: how many the Top DICT's FontMatrix fits into an em upward, rounded. The bounds: its FontBBox |
+| `hhea` | The ascender and descender: how far the FontBBox goes above and below the baseline, or 0,8 and 0,2 em without one. No line gap |
+| `hmtx` | Each charstring's width, read only up to the operator that gives it. All of a font's together stay within `MAX_WORK` operators and operands, past which a glyph has the default width |
+| `maxp` | The number of charstrings |
+
+`hhea` and `hmtx` are written together, as the one counts the other. A `head`
+that is there gives the units, whatever FontMatrix says, as in every OpenType
+font.
+
+- **FontMatrix.** That of a CID-keyed font is its Top DICT's times its Font
+  DICT's, or either where the other is not given. Without one it is 0,001. So is
+  one that no font could have: an entry over ±1, or units outside 16 to 16.384.
+- **What a matrix does beyond its scale**, such as slanting, narrowing, or
+  bringing one Font DICT's units to another's, the face keeps for each Font DICT
+  (`Face::matrices`) and draws its outlines through. Such a face fits its glyphs
+  by outline analysis, as the stem hints are in the units of the charstrings.
+- **The rest is absent.** A face without a `cmap` maps no character, and one
+  without `OS/2`, `post`, or `name` has no x-height, no underline, and no name.
+  Its glyphs still have [names, codes, and CIDs](#glyph-names-codes-and-cids).
+
+A TrueType font needs its `glyf`, `loca`, `head`, `hhea`, `hmtx`, and `maxp`,
+which PDF asks for too. Its other tables may be missing.
 
 ## Outlines and variations
 
@@ -3446,7 +3479,10 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   drawing of it, segment by segment, with its advance and vertical origin. Where
   FæType departs from HarfBuzz, the test lists each such glyph with its reason.
   KaTeX's WOFF and WOFF2 fonts decode to exactly the glyphs, advances, and
-  character mapping of their TTF builds.
+  character mapping of their TTF builds. The `CFF ` table of every OTF, opened
+  alone, gives the glyphs, names, codes, and CIDs of the whole font, and its
+  advances and units per em but for the fonts made for tests whose `hmtx` or
+  `head` contradicts their charstrings, which the test lists.
 - **Golden coverage:** every glyph of a corpus at three sizes, unfitted,
   grid-fitted, and in colour, against recorded hashes of its pixels. The corpus
   is pinned by revision. It holds a font of every script that Noto covers,
@@ -3692,6 +3728,7 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
 | Fonts | OpenType 1.9 (<https://learn.microsoft.com/en-us/typography/opentype/spec/>), including `MATH` (<https://learn.microsoft.com/en-us/typography/opentype/spec/math>), `BASE` (<https://learn.microsoft.com/en-us/typography/opentype/spec/base>), and the baseline tag registry (<https://learn.microsoft.com/en-us/typography/opentype/spec/baselinetags>) |
 | TrueType outlines | The TrueType Reference Manual (<https://developer.apple.com/fonts/TrueType-Reference-Manual/>) |
 | CFF and Type 2 charstrings | Adobe Technical Notes 5176 and 5177 |
+| Fonts embedded in PDF files | ISO 32000-1, 9.6 to 9.9 (<https://opensource.adobe.com/dc-acrobat-sdk-docs/pdfstandards/PDF32000_2008.pdf>) |
 | WOFF2 | <https://www.w3.org/TR/WOFF2/> |
 | Script shapers | The Microsoft script-development specifications (<https://learn.microsoft.com/en-us/typography/script-development/>), and the output of HarfBuzz 15.2.0 where they leave a choice |
 | Outline limits | HarfBuzz at `ed51d202cfd0`: `src/hb-limits.hh`, `src/OT/glyf/Glyph.hh`, and `src/hb-cff-interp-cs-common.hh` |

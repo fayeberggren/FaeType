@@ -26,6 +26,11 @@
 //! the same tables: each WOFF and WOFF2 face must decode to the TTF's
 //! glyphs, advances, and character mapping exactly.
 //!
+//! **CFF tables alone.** The `CFF ` table of each OTF of the test data must
+//! open by itself, as a PDF file embeds it, with the whole font's glyphs,
+//! names, codes, and CIDs, and, but for the fonts in `OTHER_METRICS`, its
+//! advances and units per em.
+//!
 //! **Limits.** Every glyph of every face of the HarfBuzz, KaTeX,
 //! color-fonts, and Noto Color Emoji font files and of `tests/fonts/`, at
 //! the default location, each axis's extremes, each named instance, and
@@ -76,29 +81,61 @@ use common::number;
 /// face's opening for an empty list, each with its reason. Faces with a
 /// `VARC` table, whose variable composites FæType does not read, are
 /// skipped too.
-const EXCEPTIONS: &[(&str, &[u16], &str)] = &[
-    ("harfbuzz/CFF2.vardata-budget.otf", &[], NO_METRICS),
-    ("harfbuzz/cff1_subr_loop.otf", &[], NO_METRICS),
-    ("harfbuzz/cff1_encoding_supplement.otf", &[], NO_METRICS),
-    (
-        "harfbuzz/cff1_encoding_supplement.42,43.otf",
-        &[],
-        NO_METRICS,
-    ),
-];
-
-/// A face without tables OpenType requires.
-const NO_METRICS: &str = "no hhea or hmtx, and in the cff1_encoding_supplement fonts no head \
-                          either, without which FæType rejects the face and HarfBuzz draws it";
+const EXCEPTIONS: &[(&str, &[u16], &str)] = &[(
+    "harfbuzz/CFF2.vardata-budget.otf",
+    &[],
+    "no hhea or hmtx, without which FæType rejects a face of CFF2 outlines and HarfBuzz \
+         draws it",
+)];
 
 /// Glyphs whose advances the comparison skips, their outlines still
 /// compared, by set and file name, each with its reason.
-const ADVANCE_EXCEPTIONS: &[(&str, &[u16], &str)] = &[(
-    "harfbuzz/hvar-long-deltas.ttf",
-    &[0, 1],
-    "HVAR makes a 6 × 10⁹-unit advance, which FæType clamps to 65.535 units and HarfBuzz \
+const ADVANCE_EXCEPTIONS: &[(&str, &[u16], &str)] = &[
+    (
+        "harfbuzz/hvar-long-deltas.ttf",
+        &[0, 1],
+        "HVAR makes a 6 × 10⁹-unit advance, which FæType clamps to 65.535 units and HarfBuzz \
          gives as -1",
-)];
+    ),
+    ("harfbuzz/cff1_subr_loop.otf", &[0, 1, 2], NO_HMTX),
+    (
+        "harfbuzz/cff1_encoding_supplement.otf",
+        &[0, 1, 2, 3],
+        NO_HMTX,
+    ),
+    (
+        "harfbuzz/cff1_encoding_supplement.42,43.otf",
+        &[0, 1, 2],
+        NO_HMTX,
+    ),
+];
+
+/// A CFF font without `hmtx`.
+const NO_HMTX: &str = "no hmtx, for which FæType takes the charstrings' widths, all 0, and \
+                       HarfBuzz half an em";
+
+/// Fonts made for tests whose `hmtx` or `head` says otherwise than their
+/// charstrings and their FontMatrix, by a part of their path: their `CFF `
+/// table alone is compared without its advances and units per em.
+const OTHER_METRICS: &[&str] = &[
+    "/aots/",
+    "/3113f846b81ea15c",
+    "/341421e629668b1a",
+    "/55c88ebbe938680b",
+    "/573d3a3177c9a864",
+    "/663aef6b019dbf45",
+    "/8116e5d8fedfbec7",
+    "/a014549f766436cf",
+    "/SourceHanSans-Regular.41,4C2E.retaingids",
+    "/cff1-truncated-charstrings",
+    "/cff1_caller_subr",
+    "/cff1_cid_seac",
+    "/cff1_encoding0_",
+    "/cff1_encoding1_",
+    "/cff1_expert",
+    "/cff1_flex",
+    "/repacker_expected",
+];
 
 /// Whether glyph `glyph` of `name` is skipped. O(e).
 fn skipped(name: &str, glyph: u16) -> bool {
@@ -593,6 +630,96 @@ fn references(data: &Path, root: &Path, report: &mut Report) -> Vec<String> {
     not_run
 }
 
+/// Whether `decoded` has the glyph count, outlines, and, for `advances`,
+/// advances of `reference`, the same glyphs in another file. O(g × c) for g
+/// glyphs of c commands each.
+fn same_glyphs(
+    decoded: &FaceInstance,
+    reference: &FaceInstance,
+    advances: bool,
+) -> Result<(), String> {
+    let count = reference.face().glyph_count;
+    if decoded.face().glyph_count != count {
+        return Err(format!(
+            "{} glyphs against {}",
+            number(decoded.face().glyph_count),
+            number(count)
+        ));
+    }
+    let mut scratch = Scratch::default();
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    for glyph in 0..count {
+        a.clear();
+        b.clear();
+        let ours = decoded.outline(glyph, IDENTITY, &mut scratch, &mut a);
+        let theirs = reference.outline(glyph, IDENTITY, &mut scratch, &mut b);
+        if ours.is_ok() != theirs.is_ok() || a != b {
+            return Err(format!("glyph {glyph} differs"));
+        }
+        let [ours, theirs] = [decoded, reference].map(|face| face.advance(glyph, &mut scratch));
+        if advances && ours != theirs {
+            return Err(format!("glyph {glyph} advances {ours} for {theirs}"));
+        }
+    }
+    Ok(())
+}
+
+/// The `CFF ` table of each OTF of the test data, opened alone as a PDF file
+/// embeds it, against the whole font: the same glyphs, with the same names,
+/// codes, and CIDs, and but for [`OTHER_METRICS`] the same advances and units
+/// per em. O(b + g × c) for b bytes of files and g glyphs of c commands each.
+fn bare_fonts(data: &Path, report: &mut Report) -> Vec<String> {
+    let mut paths = Vec::new();
+    for set in ["harfbuzz/test", "color-fonts/fonts", "stix-two", "lm-math"] {
+        corpus::font_files(&data.join(set), &mut paths);
+    }
+    if paths.is_empty() {
+        return vec!["bare CFF fonts: no OTF is there".into()];
+    }
+    for path in paths {
+        let what = path.strip_prefix(data).unwrap().display();
+        let Ok(whole) = Face::parse(Cow::Owned(fs::read(&path).unwrap()), 0) else {
+            continue;
+        };
+        // Only a face that draws from its `CFF ` has the one or the other.
+        if whole.encoding().is_none() && whole.cids().is_none() {
+            continue;
+        }
+        let table = whole.font().table(Tag::new(b"CFF ")).unwrap().to_vec();
+        let metrics = !OTHER_METRICS
+            .iter()
+            .any(|part| path.to_string_lossy().contains(part));
+        let result = Face::parse(Cow::Owned(table), 0)
+            .map_err(|error| error.to_string())
+            .and_then(|bare| same_font(bare, whole, metrics));
+        report.check(result.map_err(|error| format!("{what}: its CFF table alone: {error}")));
+    }
+    Vec::new()
+}
+
+/// Whether the CFF face `bare` has the glyphs of `whole`, with their names,
+/// codes, and CIDs, and for `metrics` their advances and units per em. O(g ×
+/// c) for g glyphs of c commands each.
+fn same_font(bare: Face, whole: Face, metrics: bool) -> Result<(), String> {
+    let names = |face: &Face| -> Vec<Option<Vec<u8>>> {
+        let names = face.glyph_names();
+        let name = |glyph| Some(names.as_ref()?.name(glyph)?.to_vec());
+        (0..face.glyph_count).map(name).collect()
+    };
+    if names(&bare) != names(&whole)
+        || bare.encoding() != whole.encoding()
+        || bare.cids() != whole.cids()
+    {
+        return Err("names, codes, or CIDs differ".into());
+    }
+    let units = [&bare, &whole].map(|face| face.units_per_em());
+    if metrics && units[0] != units[1] {
+        return Err(format!("{} units per em for {}", units[0], units[1]));
+    }
+    let [bare, whole] = [bare, whole].map(|face| FaceInstance::new(Arc::new(face), &[]));
+    same_glyphs(&bare, &whole, metrics)
+}
+
 /// Each WOFF and WOFF2 KaTeX font against its TTF build. O(g × c) for g
 /// glyphs and c commands each.
 fn containers(data: &Path, report: &mut Report) -> Vec<String> {
@@ -620,30 +747,8 @@ fn containers(data: &Path, report: &mut Report) -> Vec<String> {
             let path = ttf.with_extension(extension);
             let what = path.file_name().unwrap().to_string_lossy().into_owned();
             let result = open(&path).and_then(|decoded| {
-                let count = reference.face().glyph_count;
-                if decoded.face().glyph_count != count {
-                    return Err(format!(
-                        "{what}: {} glyphs against {}",
-                        number(decoded.face().glyph_count),
-                        number(count)
-                    ));
-                }
-                let mut scratch = Scratch::default();
-                let (mut a, mut b) = (Vec::new(), Vec::new());
-                for glyph in 0..count {
-                    a.clear();
-                    b.clear();
-                    let ours = decoded.outline(glyph, IDENTITY, &mut scratch, &mut a);
-                    let theirs = reference.outline(glyph, IDENTITY, &mut scratch, &mut b);
-                    if ours.is_ok() != theirs.is_ok() || a != b {
-                        return Err(format!("{what}: glyph {glyph} differs"));
-                    }
-                    if decoded.advance(glyph, &mut scratch)
-                        != reference.advance(glyph, &mut scratch)
-                    {
-                        return Err(format!("{what}: glyph {glyph}'s advance differs"));
-                    }
-                }
+                same_glyphs(&decoded, &reference, true)
+                    .map_err(|error| format!("{what}: {error}"))?;
                 for c in (0..=0xffffu32).filter_map(char::from_u32) {
                     if decoded.glyph(c) != reference.glyph(c) {
                         return Err(format!("{what}: U+{:04X} maps differently", c as u32));
@@ -1120,6 +1225,7 @@ fn main() -> ExitCode {
     let mut report = Report::default();
     let mut not_run = references(&data, root, &mut report);
     not_run.extend(containers(&data, &mut report));
+    not_run.extend(bare_fonts(&data, &mut report));
     let mut bounded = Report::default();
     let (limits_not_run, peaks) = limits(&data, root, &mut bounded);
     for reason in not_run.iter().chain(&limits_not_run) {

@@ -1,5 +1,6 @@
 //! Font containers (`docs/design.md`, Containers): sfnt, TTC/OTC
-//! collections, WOFF, and WOFF2.
+//! collections, WOFF, WOFF2, and a `CFF ` table alone, for which an sfnt
+//! that holds it is made. `cff` writes the tables such a font lacks.
 //!
 //! An sfnt or a collection's face is read in place, its table directory
 //! at an offset of the file, checksums ignored. WOFF and WOFF2 decode into
@@ -27,6 +28,7 @@
 //! rebuilt, the one the transform states. Asking for `head` thus runs the
 //! stream to that `glyf`'s end.
 
+pub(crate) mod cff;
 mod woff2;
 
 use std::borrow::Cow;
@@ -41,6 +43,8 @@ pub enum Format {
     Collection,
     Woff,
     Woff2,
+    /// A bare `CFF ` table, as PDF files embed fonts.
+    Cff,
 }
 
 /// The format of `data` by its first four bytes. O(1).
@@ -50,6 +54,8 @@ pub fn format(data: &[u8]) -> Result<Format> {
         b"wOFF" => Format::Woff,
         b"wOF2" => Format::Woff2,
         b"OTTO" | b"true" | [0, 1, 0, 0] => Format::Sfnt,
+        // Version 1.0, and the size of a header, which holds these bytes.
+        [1, 0, 4..=255, _] => Format::Cff,
         _ => return Err(Error::Malformed("not a font file")),
     })
 }
@@ -57,14 +63,14 @@ pub fn format(data: &[u8]) -> Result<Format> {
 /// The faces in `data`. O(1).
 pub fn faces(data: &[u8]) -> Result<u32> {
     match format(data)? {
-        Format::Sfnt | Format::Woff => Ok(1),
+        Format::Sfnt | Format::Woff | Format::Cff => Ok(1),
         Format::Collection => Reader::at(data, 8)?.u32(),
         Format::Woff2 => woff2::faces(data),
     }
 }
 
-/// A face's sfnt bytes, borrowed from the file or decoded, and where its
-/// table directory starts in them.
+/// A face's sfnt bytes, borrowed from the file or made, and where its table
+/// directory starts in them.
 #[derive(Debug)]
 pub struct Opened<'a> {
     pub data: Cow<'a, [u8]>,
@@ -72,7 +78,8 @@ pub struct Opened<'a> {
 }
 
 /// Face `index` of `data`. O(1) for an sfnt or a collection, O(output
-/// bytes) for WOFF and WOFF2.
+/// bytes) for WOFF, WOFF2, and a bare CFF, of whose sfnt `CFF ` is the one
+/// table.
 pub fn open(data: &[u8], index: u32) -> Result<Opened<'_>> {
     let every = |_: Tag| true;
     match format(data)? {
@@ -100,6 +107,16 @@ pub fn open(data: &[u8], index: u32) -> Result<Opened<'_>> {
             data: Cow::Owned(sfnt(&woff2::decode(data, index, &every)?)?),
             offset: 0,
         }),
+        Format::Cff if index == 0 => {
+            let tables = vec![Table::whole(cff::CFF, Cow::Borrowed(data))];
+            Ok(Opened {
+                data: Cow::Owned(sfnt(&Decoded {
+                    flavor: cff::OTTO,
+                    tables,
+                })?),
+                offset: 0,
+            })
+        }
         _ => Err(Error::Malformed("face index past the file")),
     }
 }
@@ -117,6 +134,18 @@ pub struct Table<'a> {
     /// longer offsets.
     pub length: u32,
     pub data: Option<Cow<'a, [u8]>>,
+}
+
+impl<'a> Table<'a> {
+    /// The table `tag` of the bytes `data`. O(1).
+    fn whole(tag: Tag, data: Cow<'a, [u8]>) -> Table<'a> {
+        Table {
+            tag,
+            // A longer one is past what [`sfnt`] makes.
+            length: u32::try_from(data.len()).unwrap_or(u32::MAX),
+            data: Some(data),
+        }
+    }
 }
 
 /// A face decoded from a WOFF or WOFF2 file: its sfnt flavor and its
@@ -139,7 +168,7 @@ pub fn tables<'a>(data: &'a [u8], index: u32, wanted: &[Tag]) -> Result<Decoded<
         Format::Woff if index == 0 => woff(data, &wanted),
         Format::Woff2 => woff2::decode(data, index, &wanted),
         Format::Woff => Err(Error::Malformed("face index past the file")),
-        Format::Sfnt | Format::Collection => Err(Error::Malformed("not a WOFF or WOFF2 file")),
+        _ => Err(Error::Malformed("not a WOFF or WOFF2 file")),
     }
 }
 

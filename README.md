@@ -12,6 +12,8 @@ It goes the whole way from a string to an image:
   included;
 - draws glyphs, paths, and strokes on the CPU, and has compute kernels with
   which a Vulkan renderer can fill them on the GPU;
+- opens the fonts that PDF files embed, and gives their glyph names, codes, and
+  character identifiers;
 - draws colour emoji and SVG images, or gives out the shapes of an SVG image.
 
 [docs/design.md](docs/design.md) describes the design and what is built.

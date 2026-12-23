@@ -864,6 +864,8 @@ pub(crate) fn read_file(
                 }
             }
         }
+        // A part of another file, without a name or a character map.
+        Format::Cff => return Err(FileError::NotFont),
         Format::Woff | Format::Woff2 => {
             let data = source.read(0, size as usize)?.ok_or(FileError::NotFont)?;
             let declared = container::faces(&data).unwrap_or(0);

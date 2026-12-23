@@ -1,8 +1,9 @@
-//! What a `CFF ` table calls its glyphs (Adobe TN 5176, sections 9 to 13 and
-//! 18): the charset, by which each glyph has a name, or a CID in a CID-keyed
-//! font; and the built-in encoding, by which codes reach glyphs. Each is read
-//! when it is asked for, and nothing of it is kept but the glyphs that `seac`
-//! composes from.
+//! What a `CFF ` table says of its glyphs beside their outlines (Adobe TN
+//! 5176, sections 9 to 13 and 18): the charset, by which each glyph has a
+//! name, or a CID in a CID-keyed font; the built-in encoding, by which codes
+//! reach glyphs; and the Top DICT's matrices and bounding box, which give a
+//! font without a wrapper its metrics. Each is read when it is asked for, and
+//! nothing of it is kept but the glyphs that `seac` composes from.
 //!
 //! What a broken font cuts short is read as far as it goes: the glyphs past
 //! the end of a charset have no name and no CID, and the codes past the end
@@ -12,6 +13,7 @@ use std::sync::OnceLock;
 
 use super::super::{Error, Reader, Result};
 use super::{Cff, Index, dict, first_font, offset, op};
+use crate::paint::{Affine, multiply};
 use crate::tables::glyph_names::MAX_NAME;
 
 /// The glyph of each SID that Standard Encoding uses, 0 to 149, and 0 for
@@ -28,18 +30,25 @@ impl PartialEq for StandardGlyphs {
 
 /// The Top DICT's fields that outlines do not need.
 #[derive(Default)]
-struct Top {
+pub(crate) struct Top {
     strings: Index,
     /// A CID-keyed font's registry and ordering, as SIDs, and its supplement.
     collection: Option<[f64; 3]>,
     /// The encoding's offset, 0 and 1 for the predefined ones.
     encoding: usize,
+    pub bounds: Option<[f64; 4]>,
+    matrix: Option<Affine>,
+    /// The offset of the Font DICTs of a CID-keyed font.
+    fd_array: Option<usize>,
 }
 
 impl Top {
+    /// The FontMatrix of a font that gives none.
+    pub const MATRIX: Affine = [0.001, 0.0, 0.0, 0.001, 0.0, 0.0];
+
     /// The fields in the `CFF ` table `data`. O(d) for the d bytes of its
     /// Top DICT.
-    fn read(data: &[u8]) -> Result<Top> {
+    pub fn read(data: &[u8]) -> Result<Top> {
         let (fields, strings, _) = first_font(data)?;
         let mut top = Top {
             strings,
@@ -50,11 +59,46 @@ impl Top {
             match op {
                 op::ROS => top.collection = operands.first_chunk().copied(),
                 op::ENCODING => top.encoding = offset(first).unwrap_or_default(),
+                op::FONT_BBOX => top.bounds = operands.first_chunk().copied(),
+                op::FONT_MATRIX => top.matrix = operands.first_chunk().copied(),
+                op::FD_ARRAY => top.fd_array = Some(offset(first)?),
                 _ => {}
             }
             Ok(())
         })?;
         Ok(top)
+    }
+
+    /// The matrix from the charstrings of each of the table's fonts, one per
+    /// [`Cff::fonts`], to a text space of 1 em: a CID-keyed font's own and
+    /// then the Top DICT's, either alone where the other is not given, and
+    /// 0,001 where neither is. O(d) for the d bytes of the Font DICTs.
+    pub fn matrices(&self, data: &[u8]) -> Vec<Affine> {
+        let mut own = vec![None];
+        if let Some(at) = self.fd_array
+            && let Ok((fonts, _)) = Index::parse(data, at, false)
+            && fonts.count > 0
+        {
+            own = (0..fonts.count)
+                .map(|font| {
+                    let mut matrix = None;
+                    // A malformed DICT gives what it holds up to there.
+                    let _ = dict(fonts.get(data, font).ok()?, None, |op, operands| {
+                        if op == op::FONT_MATRIX {
+                            matrix = operands.first_chunk().copied();
+                        }
+                        Ok(())
+                    });
+                    matrix
+                })
+                .collect();
+        }
+        own.into_iter()
+            .map(|own| match (self.matrix, own) {
+                (Some(top), Some(own)) => multiply(&top, &own),
+                (top, own) => top.or(own).unwrap_or(Top::MATRIX),
+            })
+            .collect()
     }
 
     /// The table's strings, by SID, empty for one it lacks or that is over
