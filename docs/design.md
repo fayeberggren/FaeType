@@ -1554,7 +1554,8 @@ Every strike file is untrusted input, bounds-checked as font tables are:
 A glyph is looked up by its atlas key and face file, first in the mapping, then
 among the glyphs that this process rasterised and inserted. Strikes hold the
 outline coverage that processes with embedded bitmaps off draw, so a key whose
-EBDT bitmap replaces the outline is neither looked up nor inserted.
+EBDT bitmap replaces the outline is neither looked up nor inserted. Nor is that
+of a turned glyph, as vertical text is rare.
 
 After a miss the reader checks the file with `stat`, at most once per frame
 per strike:

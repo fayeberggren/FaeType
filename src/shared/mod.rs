@@ -604,9 +604,9 @@ fn make_room(dir: &Path, replacing: &HashSet<OsString>, adding: u64) -> io::Resu
 }
 
 /// A glyph atlas key's strike, glyph, and phase, with its face file;
-/// `None` for another key, a phase past the 16 the atlas uses, or a glyph
-/// whose `EBDT` strike replaces outlines, which strikes do not hold. O(a)
-/// for a variation axes.
+/// `None` for another key, a turned glyph, whose phase is past the 16 of
+/// upright ones, or a glyph whose `EBDT` strike replaces outlines, which
+/// strikes do not hold. O(a) for a variation axes.
 fn split(file: &FaceFile, key: &Key) -> Option<(StrikeKey, u16, u8)> {
     let Key::Glyph {
         instance,

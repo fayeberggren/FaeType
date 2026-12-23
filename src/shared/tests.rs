@@ -570,6 +570,12 @@ fn glyphs_of_embedded_bitmap_strikes_are_not_shared() {
     let glyph = glyphs(&instance)[0];
     let outline = key(&instance, glyph, 0, Mode::None);
     draw(&mut cache, &file, &outline);
+    // Nor is a glyph turned a quarter clockwise.
+    assert!(
+        cache
+            .find(&file, &key(&instance, glyph, 16, Mode::None))
+            .is_none()
+    );
     let embedded = match outline {
         Key::Glyph {
             instance,
