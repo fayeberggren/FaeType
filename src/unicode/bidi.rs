@@ -61,14 +61,13 @@ pub struct Paragraph {
     classes: Vec<BidiClass>,
 }
 
-/// The strong direction a class counts as in P2, X5c, N0, and N1: L, or R
-/// for R, AL, EN, and AN when `numbers` count. O(1).
-fn strong(class: BidiClass, numbers: bool) -> Option<BidiClass> {
+/// The strong direction a type counts as in N0 and N1 after the weak rules:
+/// R for numbers too. O(1).
+fn strong(class: BidiClass) -> Option<BidiClass> {
     use BidiClass::*;
     match class {
         L => Some(L),
-        R | AL => Some(R),
-        EN | AN if numbers => Some(R),
+        R | EN | AN => Some(R),
         _ => None,
     }
 }
@@ -113,14 +112,14 @@ fn direction(level: u8) -> BidiClass {
 /// The level of the first strong character of `classes[range]`, skipping
 /// isolates, by P2 and P3: 1 for R or AL, else 0. O(range length).
 fn first_strong_level(classes: &[BidiClass], range: Range<usize>, matching: &[usize]) -> u8 {
+    use BidiClass::*;
     let mut index = range.start;
     while index < range.end {
-        let class = classes[index];
-        match strong(class, false) {
-            Some(BidiClass::L) => return 0,
-            Some(_) => return 1,
-            None if isolate_initiator(class) => index = matching[index],
-            None => {}
+        match classes[index] {
+            L => return 0,
+            R | AL => return 1,
+            LRI | RLI | FSI => index = matching[index],
+            _ => {}
         }
         index += 1;
     }
@@ -538,10 +537,10 @@ fn resolve_sequence(
 
     // N1, N2: neutrals between strong types of one direction take it, and
     // others the embedding direction.
-    let neutral = |class| strong(class, true).is_none();
+    let neutral = |class| strong(class).is_none();
     fill_between(&mut types, (sos, eos), neutral, |before, after| {
-        let before = strong(before, true);
-        let agree = before.filter(|_| before == strong(after, true));
+        let before = strong(before);
+        let agree = before.filter(|_| before == strong(after));
         agree.unwrap_or(direction(level))
     });
 
@@ -626,7 +625,7 @@ fn pair_brackets(
     let mut matching_before = vec![0usize; count + 1];
     let mut opposite_before = vec![0usize; count + 1];
     for (position, &class) in types.iter().enumerate() {
-        let strong = strong(class, true);
+        let strong = strong(class);
         matching_before[position + 1] =
             matching_before[position] + usize::from(strong == Some(embedding));
         opposite_before[position + 1] =
@@ -641,7 +640,7 @@ fn pair_brackets(
             continue;
         };
         while cursor < open {
-            if let Some(class) = strong(types[cursor], true) {
+            if let Some(class) = strong(types[cursor]) {
                 context = class;
             }
             cursor += 1;
