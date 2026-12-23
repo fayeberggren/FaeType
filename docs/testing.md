@@ -291,11 +291,17 @@ Nor are lines held to their width in a font that `morx` serves, or in those that
 [the work there is for it](design.md#step-3-break-lines).
 
 A failure prints the range that repeats it, such as
-`fuzz: FAILED: layout:17..18`. To run it, or iterations past the suite's own,
-name the range:
+`fuzz: FAILED: layout:17..18`, for as long as the code and the fonts stay the
+same. To run it, name the range:
 
 ```sh
 FAETYPE_FUZZ=layout:17..18 cargo test --release --test fuzz
+```
+
+To look for new failures, name a range past the suite's own:
+
+```sh
+FAETYPE_FUZZ=shaping:100000..800000 cargo test --release --test fuzz
 ```
 
 `tests/fuzz/text.rs` makes the texts, features, and styles of both. A new field

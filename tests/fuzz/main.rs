@@ -5,7 +5,7 @@
 //! The fonts of the texts are those of `tests/fonts/` and `tests/data/shaping/`,
 //! and when `tools/fetch-data.sh` has fetched them, HarfBuzz's test fonts and
 //! Noto Color Emoji, some of them with damaged tables. An iteration's number
-//! seeds all that it does, so it alone reproduces a failure:
+//! seeds all that it does, so with the same fonts it reproduces a failure:
 //!
 //! ```sh
 //! FAETYPE_FUZZ=layout:17..18 cargo test --release --test fuzz

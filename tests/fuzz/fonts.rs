@@ -207,10 +207,13 @@ impl Fonts {
 }
 
 /// Collects the texts of the shaping cases below `dir`, lines of
-/// `font;options;text;expected`, by the names of their fonts. O(files' bytes).
+/// `font;options;text;expected`, by the names of their fonts, those of each folder
+/// in the order of their names. O(files' bytes + f log f) for f files.
 fn read_texts(dir: &Path, texts: &mut HashMap<String, Vec<String>>) {
-    for entry in fs::read_dir(dir).into_iter().flatten() {
-        let path = entry.unwrap().path();
+    let entries = fs::read_dir(dir).into_iter().flatten();
+    let mut paths: Vec<PathBuf> = entries.map(|entry| entry.unwrap().path()).collect();
+    paths.sort();
+    for path in paths {
         if path.is_dir() {
             read_texts(&path, texts);
         } else if path
