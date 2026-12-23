@@ -283,9 +283,7 @@ fn the_first_clusters_are_those_of_the_table() {
     for character in (0..=0x10_FFFF).filter_map(char::from_u32) {
         let joins = |before: &str| {
             let text = format!("{before}{character}");
-            let read = characters(&text, &recipe, false)
-                .pop()
-                .expect("a character");
+            let read = characters(&text, &recipe).pop().expect("a character");
             read.cluster as usize != before.len()
         };
         let properties = props::get(character);
@@ -300,10 +298,7 @@ fn the_first_clusters_are_those_of_the_table() {
         let starts: Vec<u32> = text.char_indices().map(|(at, _)| at as u32).collect();
         let number =
             |read: &Record| starts.binary_search(&read.cluster).expect("a character") as u32;
-        characters(&text, &recipe, false)
-            .iter()
-            .map(number)
-            .collect()
+        characters(&text, &recipe).iter().map(number).collect()
     };
     // Regional indicators in pairs, counted anew behind any other character.
     assert_eq!(clusters("1F1E6 1F1E7 1F1E8 1F1E9 1F1EA"), [0, 0, 2, 2, 4]);
@@ -646,7 +641,7 @@ fn hidden_characters_say_what_they_are_hidden_as() {
             _ if props::get(character).default_ignorable => hidden::OTHER,
             _ => 0,
         };
-        let read = characters(&character.to_string(), &reading.recipe, false);
+        let read = characters(&character.to_string(), &reading.recipe);
         assert_eq!(read[0].hidden, expected, "{character:?}");
     }
     let row = reading.row("a\u{200D}\u{200C}\u{E0041}\u{AD}\u{1160}");

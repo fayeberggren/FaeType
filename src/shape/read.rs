@@ -22,8 +22,7 @@ const ZWNJ: char = '\u{200C}';
 pub(super) fn read(job: &mut Job) {
     let (run, recipe) = (job.run, job.recipe);
     let text = run.text.get(run.range.clone()).unwrap_or("");
-    let turned = run.direction != recipe.shaped;
-    let mut characters = characters(text, recipe, turned);
+    let mut characters = characters(text, recipe);
     if run.range.start == 0
         && let Some(&first) = characters.first()
         && is_mark(first.character)
@@ -31,7 +30,8 @@ pub(super) fn read(job: &mut Job) {
     {
         characters.insert(0, circle(first));
     }
-    if turned {
+    if run.direction != recipe.shaped {
+        join_graphemes(text, &mut characters);
         // No cluster goes on from the one that now stands before it.
         let clusters = characters.chunk_by_mut(|a, b| a.cluster == b.cluster);
         let clusters = clusters.rev().flat_map(|cluster| {
@@ -50,15 +50,12 @@ pub(super) fn read(job: &mut Job) {
 }
 
 /// The characters of a run's text with their first clusters, the switches that
-/// are on from its start, and what they are hidden as. In a run to be turned
-/// round, what UAX #29 keeps together is a cluster too, but for a sign that spans
-/// a row of characters (`run.md`, Directions). Until a letter is made, the rank
-/// of a record is 1 if it goes on from the letter before it, else 0.
+/// are on from its start, and what they are hidden as. Until a letter is made,
+/// the rank of a record is 1 if it goes on from the letter before it, else 0.
 /// O(characters).
-fn characters(text: &str, recipe: &Recipe, turned: bool) -> Vec<Record> {
+fn characters(text: &str, recipe: &Recipe) -> Vec<Record> {
     let mut characters = Vec::with_capacity(text.chars().count());
-    let mut graphemes = graphemes(text).peekable();
-    let (mut cluster, mut behind_zwj, mut behind_sign, mut odd) = (0, false, false, false);
+    let (mut cluster, mut behind_zwj, mut odd) = (0, false, false);
     for (at, character) in text.char_indices() {
         let properties = props::get(character);
         let is_mark = properties.general_category.is_mark();
@@ -68,13 +65,10 @@ fn characters(text: &str, recipe: &Recipe, turned: bool) -> Vec<Record> {
             GraphemeBreak::RegionalIndicator => odd,
             _ => is_mark || behind_zwj && properties.extended_pictographic,
         };
-        let kept = turned && graphemes.next_if_eq(&at).is_none();
-        if !joins && (!kept || behind_sign) {
+        if !joins {
             cluster = at as u32;
         }
         behind_zwj = character == ZWJ;
-        behind_sign = properties.grapheme_break == GraphemeBreak::Prepend
-            && properties.general_category == GeneralCategory::Cf;
         odd = properties.grapheme_break == GraphemeBreak::RegionalIndicator && !odd;
         characters.push(Record {
             character,
@@ -89,6 +83,26 @@ fn characters(text: &str, recipe: &Recipe, turned: bool) -> Vec<Record> {
         });
     }
     characters
+}
+
+/// Makes a cluster of what UAX #29 keeps together, but for a sign that spans a
+/// row of characters (`run.md`, Directions). O(characters).
+fn join_graphemes(text: &str, characters: &mut [Record]) {
+    let mut starts = graphemes(text).peekable();
+    let (mut cluster, mut behind_sign) = (0, false);
+    for joined in characters.chunk_by_mut(|a, b| a.cluster == b.cluster) {
+        let start = joined[0].cluster;
+        while starts.next_if(|&at| at < start as usize).is_some() {}
+        if behind_sign || starts.peek() == Some(&(start as usize)) {
+            cluster = start;
+        }
+        for record in joined {
+            record.cluster = cluster;
+            let properties = props::get(record.character);
+            behind_sign = properties.grapheme_break == GraphemeBreak::Prepend
+                && properties.general_category == GeneralCategory::Cf;
+        }
+    }
 }
 
 /// Whether the character of `code` isn't drawn: Unicode calls it default
