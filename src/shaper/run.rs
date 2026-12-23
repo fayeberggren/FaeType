@@ -229,3 +229,211 @@ impl Kept {
         answer
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::ops::Range;
+    use std::path::Path;
+    use std::{fs, thread};
+
+    use super::*;
+    use crate::face::Face;
+    use crate::shader::interpret::Random;
+    use crate::shaper::Run;
+    use crate::tables::Tag;
+    use crate::test_fonts::bundled;
+
+    fn run(text: &str) -> Run<'_> {
+        Run {
+            text,
+            range: 0..text.len(),
+            script: Script::Latin,
+            language: "",
+            direction: Direction::LeftToRight,
+            size: 16,
+        }
+    }
+
+    #[test]
+    fn a_face_keeps_the_recipes_of_its_last_requests() {
+        let font = FaceInstance::new(bundled()[2].clone(), &[]);
+        let kept = Kept::new(&font.face().font());
+        let answer = |language, value| {
+            let run = Run {
+                language,
+                ..run("text")
+            };
+            kept.answer(&font, &run, &[Feature::new(b"kern", value)])
+        };
+        let first = answer("en", 0);
+        assert!(Arc::ptr_eq(&first, &answer("en", 0)));
+        assert!(!Arc::ptr_eq(&first, &answer("en", 1)));
+        // Another request, but the font has nothing of its own for French.
+        assert!(Arc::ptr_eq(&first, &answer("fr", 0)));
+        assert_eq!(kept.requests.lock().unwrap().len(), 3);
+        for others in [REQUESTS - 1, REQUESTS] {
+            let first = answer("de", 0);
+            for value in 2..2 + others as u32 {
+                answer("de", value);
+            }
+            let again = Arc::ptr_eq(&first, &answer("de", 0));
+            assert_eq!(again, others < REQUESTS);
+            assert_eq!(kept.requests.lock().unwrap().len(), REQUESTS);
+        }
+    }
+
+    #[test]
+    fn threads_that_begin_with_a_face_together_give_the_same() {
+        let shape_all = |font: &FaceInstance| {
+            let texts = ["AVATAR", "office", "To. We", "\u{E9}\u{301}\u{323}"];
+            let features = |value| [Feature::new(b"kern", value)];
+            (0..32)
+                .map(|at| shape(font, &run(texts[at % 4]), &features(at as u32 / 8)))
+                .collect::<Vec<_>>()
+        };
+        let expected = shape_all(&FaceInstance::new(bundled()[2].clone(), &[]));
+        let font = &FaceInstance::new(bundled()[2].clone(), &[]);
+        thread::scope(|scope| {
+            let threads = [0; 4].map(|_| scope.spawn(|| shape_all(font)));
+            for thread in threads {
+                assert_eq!(thread.join().unwrap(), expected);
+            }
+        });
+    }
+
+    /// Characters that the fonts of the cases have, and what hides, joins,
+    /// stacks or goes from right to left.
+    const POOL: &str = "aabbccddefghijklmnopqrstuvwxyzABC0123456789 /\u{2044}(\u{301}\u{302}\
+        \u{323}\u{34F}\u{200C}\u{200D}\u{200E}\u{2028}\u{FE0F}\u{5D0}\u{5D1}\u{5B7}\u{5BC}\u{628}\
+        \u{627}\u{64E}\u{654}\u{E01}\u{E33}\u{E38}\u{915}\u{94D}\u{93F}\u{1100}\u{1161}\u{AC00}\
+        \u{1780}\u{17D2}\u{1000}\u{A98F}\u{10900}\u{10901}\u{1F468}";
+
+    /// Where the table `tag` lies in the font `data`.
+    fn place_of(data: &[u8], tag: &[u8; 4]) -> Option<Range<usize>> {
+        let number = |at: usize| u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+        let records = data[12..].chunks(16).take(number(4) >> 16);
+        let at = records
+            .map(|record| &record[..4])
+            .position(|its| its == tag)?;
+        let start = number(12 + 16 * at + 8);
+        Some(start..start + number(12 + 16 * at + 12))
+    }
+
+    fn any_run<'a>(random: &mut Random, text: &'a str) -> Run<'a> {
+        let mut below = |end: usize| random.below(end as u64) as usize;
+        // Most of them are ranges of the text.
+        let mut ends = [0; 2].map(|_| below(text.len() + 2));
+        if below(16) > 0 {
+            ends = ends.map(|end| text.floor_char_boundary(end));
+            ends.sort();
+        }
+        let scripts = [
+            Script::Latin,
+            Script::Latin,
+            Script::Common,
+            Script::Hebrew,
+            Script::Arabic,
+            Script::Phoenician,
+            Script::Devanagari,
+            Script::Thai,
+            Script::Hangul,
+            Script::Khmer,
+            Script::Myanmar,
+            Script::Javanese,
+        ];
+        Run {
+            text,
+            range: ends[0]..ends[1],
+            script: scripts[below(scripts.len())],
+            language: ["", "en", "tr", "sr-Cyrl", "x-hbot-41424344"][below(5)],
+            direction: [Direction::LeftToRight, Direction::RightToLeft][below(2)],
+            size: [0, 12, 65_535][below(3)],
+        }
+    }
+
+    fn any_feature(random: &mut Random) -> Feature {
+        let tags = [
+            b"kern", b"liga", b"half", b"calt", b"rand", b"frac", b"mark", b"test",
+        ];
+        let mut below = |end: u64| random.below(end) as u32;
+        Feature {
+            range: [None, Some(below(40)..below(40)), Some(0..u32::MAX)][below(3) as usize].clone(),
+            ..Feature::new(
+                tags[below(8) as usize],
+                [0, 1, 2, u32::MAX][below(4) as usize],
+            )
+        }
+    }
+
+    #[test]
+    fn any_font_and_any_text_give_a_sound_run() {
+        let mut random = Random(0x9E37_79B9_7F4A_7C15);
+        let cases = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/shaping");
+        let mut fonts = Vec::new();
+        for folder in ["engine", "rules", "run", "letters", "more", "apple"] {
+            for font in fs::read_dir(cases.join(folder).join("fonts")).unwrap() {
+                fonts.push(font.unwrap().path());
+            }
+        }
+        // The order of a folder is the file system's.
+        fonts.sort();
+        assert!(fonts.len() > 500);
+        let characters: Vec<char> = POOL.chars().collect();
+        let open = |data: &[u8]| {
+            let face = Face::parse(Cow::Owned(data.to_vec()), 0).unwrap();
+            let weight = (Tag::new(b"wght"), 650.0);
+            FaceInstance::new(Arc::new(face), &[weight])
+        };
+        for path in fonts {
+            let sound = fs::read(&path).unwrap();
+            let kept = Kept::new(&open(&sound).face().font());
+            for _ in 0..8 {
+                let mut data = sound.clone();
+                // The lookups bound by themselves what they read, so that their
+                // tables can also be damaged behind the check.
+                let behind = random.below(2) == 0;
+                let tags = [b"GSUB", b"GPOS", b"GDEF", b"kern", b"morx"];
+                for tag in &tags[..if behind { 3 } else { 5 }] {
+                    let Some(place) = place_of(&data, tag).filter(|place| !place.is_empty()) else {
+                        continue;
+                    };
+                    for _ in 0..random.below(5) {
+                        let at = place.start + random.below(place.len() as u64) as usize;
+                        data[at] = [0, 1, 2, 0x7F, 0xFF][random.below(5) as usize];
+                    }
+                }
+                let instance = open(&data);
+                let picked = |_| characters[random.below(characters.len() as u64) as usize];
+                let text: String = (0..40).map(picked).collect();
+                let run = any_run(&mut random, &text);
+                let is_run = text
+                    .get(run.range.clone())
+                    .is_some_and(|text| !text.is_empty());
+                let features = [0; 3].map(|_| any_feature(&mut random));
+                let features = &features[..random.below(4) as usize];
+                let glyphs = if behind && is_run {
+                    let work = Work::of_run(run.range.len());
+                    kept.with_job(&instance, &run, features, &work, |job| {
+                        read(job);
+                        lookups(job);
+                        close(job)
+                    })
+                } else {
+                    shape(&instance, &run, features).glyphs
+                };
+                let sound = |glyph: &ShapedGlyph| {
+                    let at = run.range.start + glyph.cluster as usize;
+                    run.range.contains(&at) && text.is_char_boundary(at)
+                };
+                assert!(is_run || glyphs.is_empty(), "{path:?} {run:?}");
+                assert!(glyphs.iter().all(sound), "{path:?} {run:?}");
+                let ordered = glyphs.is_sorted_by(|one, next| match run.direction {
+                    Direction::LeftToRight => one.cluster <= next.cluster,
+                    Direction::RightToLeft => one.cluster >= next.cluster,
+                });
+                assert!(ordered, "{path:?} {run:?} {glyphs:?}");
+            }
+        }
+    }
+}
