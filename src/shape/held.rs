@@ -301,8 +301,7 @@ fn behind(row: &Row, place: Place) -> u16 {
 /// uncharged: it is asked for once for every 64 entries, and again only behind a
 /// pass, which goes by as many.
 pub(super) fn mark(job: &mut Job, word: usize) -> u64 {
-    // Outside of the job no write to a row can seem to change it, so its fields
-    // are read once.
+    // It learns from the job, so it can't be in it.
     let Some(mut held) = job.held.take() else {
         return u64::MAX;
     };
