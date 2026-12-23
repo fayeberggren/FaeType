@@ -137,7 +137,9 @@ impl<'a> Matches<'a> {
             let mut passed = 1;
             if let Some(last) = found.last_mut().filter(|last| last.length as usize == LONG) {
                 let from = at - last.distance as usize;
-                last.length += common(&data[from + LONG..], &data[at + LONG..]) as u32;
+                // Only as far as the range, or each would run to the data's end.
+                let rest = &data[at + LONG..range.end.max(at + LONG)];
+                last.length += common(&data[from + LONG..], rest) as u32;
                 passed = (last.length as usize).min(range.end - at);
             }
             for found in found {
