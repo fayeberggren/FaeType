@@ -73,7 +73,7 @@ fn main() -> ExitCode {
     if let Err(why) = Counter::open() {
         println!("fuzz: shaping's work is not measured: {why}");
     }
-    let mut failed = 0;
+    let (mut ran, mut failed) = (0, 0);
     for (name, count, check) in FUZZERS {
         let iterations: Vec<u64> = asked(name).unwrap_or(0..count).collect();
         let sound = corpus::share(&iterations, |&iteration| {
@@ -90,9 +90,13 @@ fn main() -> ExitCode {
             number(iterations.len()),
             number(failures)
         );
+        ran += iterations.len();
         failed += failures;
     }
-    if failed == 0 {
+    if ran == 0 {
+        println!("fuzz: FAILED: FAETYPE_FUZZ names no iterations, as shaping:17..18 does");
+    }
+    if ran > 0 && failed == 0 {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
