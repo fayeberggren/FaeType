@@ -28,7 +28,7 @@ use super::{
 use crate::raster::{Line, SUPERSAMPLE, UNIT, line_work, push_line};
 
 /// The pixel operations that reading an op or a filter primitive once counts,
-/// a template choice: each then takes 5 to 33 instructions.
+/// a template choice: each then takes 8 to 89 instructions.
 const READING: u64 = 32;
 
 /// Those that preparing a stop of a gradient counts: 135 instructions, and up

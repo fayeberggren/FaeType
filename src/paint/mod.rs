@@ -84,17 +84,19 @@ pub const MEMORY: u64 = 64 << 20;
 pub const MAX_WORK: u64 = 1 << 30;
 
 /// The most pixel operations one picture drawn at `size` may take, counted
-/// before it draws, each at most about 100 instructions with AVX2:
+/// before it draws, each at most about 100 instructions with AVX2, but for
+/// some of blurs and of the picture's own surface:
 ///
 /// - reading its ops, 32 for each and more for what they hold;
-/// - for each pixel of its own surface, of a layer, and of what a paint or a
-///   composite works on, in whole blocks of eight: 1, but 2 of a composite
-///   under a blend mode, 3 of a sweep gradient, 8 of an image, and more of a
-///   gradient that repeats or has many stops;
-/// - for each shape, 1 for each pixel of its bounds,
-///   [`CROSSING`](crate::raster::CROSSING) for each cell its lines, but
-///   horizontal ones, may cross, and 1 for each line in each band after the
-///   first;
+/// - for each pixel of its own surface, of a layer, of a fill without a shape,
+///   and of a composite, in whole blocks of eight: 1, but 2 of a composite
+///   under a blend mode;
+/// - for each shape, 1 for each pixel of its bounds in such blocks, for both
+///   its coverage and its colour, [`CROSSING`](crate::raster::CROSSING) for
+///   each cell its lines, but horizontal ones, may cross, and 1 for each line
+///   in each band after the first;
+/// - for each pixel painted, 2 more of a sweep gradient, 7 more of an image,
+///   and more of a gradient that repeats or has many stops;
 /// - what its filters take ([`filter`]).
 ///
 /// 2²² + 3 × 2¹⁰ s² for s its [`crate::raster::work_size`], at most
