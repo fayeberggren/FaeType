@@ -100,7 +100,7 @@ Each part is built, in the module named here.
 | Bitmap glyphs | `bitmap` | CBDT/CBLC, sbix, and EBDT/EBLC glyphs: strike choice, decoding, scaling, placement. The atlas draws colour bitmaps into RGBA8 pages and EBDT bitmaps into R8 pages |
 | COLR colour glyphs, paint pipeline | `color`, `paint` | COLRv1 and COLRv0 compiled to the paint pipeline's operations, the face's colour-format preference, and the CPU executor with every paint, composite mode, and limit |
 | Stroker | `stroke` | User-space and non-scaling stroking, dashes, joins, caps, zero-length subpaths, limits |
-| SVG | `svg` | Parser, style, renderer, filters, and SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) |
+| SVG | `svg` | Parser, style, renderer, filters, lists of a document's shapes, and SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) |
 | Budgets | `tests/budgets/` | A benchmark of every row of the table in [Budgets](#budgets), its check, and the budget file `tests/data/budgets.txt` with measurements at all four CPU levels, but at the x86-64 ones only for the overlap test and the label in a generic family |
@@ -2976,9 +2976,30 @@ read as transparent.
 | Path segments | 262.144 after `use` references expand, since nested `use` can multiply segments without bound under the element count, and as many measured for bounding boxes. Each command that a shape draws counts: a path's own, each arc's cubics among them, 18 for a circle or ellipse, and 22 for a rect |
 | Entities | Nested at most 8 deep, their expanded text at most the input size. The five predefined entities, character references, and the general entities that a document defines itself apply. Illustrator writes the last for its namespaces. External entities are never fetched |
 
-A standalone document over a limit is rejected at parse. A picture over a limit
-draws nothing. An SVG-in-OpenType document's elements and path segments drawn
-count only as a glyph of it draws.
+**Shapes.** `SvgDocument::shapes` gives the shapes that a document draws,
+instead of a picture, to a caller that strokes and fills them itself, such as
+one that keeps the centre lines of icons. The renderer's own walk finds them, in
+the order in which they draw. Each has:
+
+- its path of lines and quadratic and cubic curves in its user space, and the
+  transform from there to pixels. A stroke under a skew or an uneven scale is
+  not the stroke of a transformed path, so the two stay apart;
+- its fill, as a paint and a fill rule, and its stroke, as a paint and the
+  [stroker](#stroker)'s style, whichever it has. A paint is a solid colour or a
+  gradient;
+- its opacity, which fades fill and stroke as one.
+
+Such a list cannot hold everything. What it lacks it names: `clip-path`, `mask`,
+`filter`, `mix-blend-mode`, the `opacity` of a group, the `overflow` of a nested
+viewport that clips to it, `pattern`, and `image`. The shapes under such a
+property are still listed, as if it were not there. When it names nothing, its
+shapes drawn one over another are all that `render` draws. A few pixels may
+differ by 1 to 3 steps of 255, since the public flattener and stroker take and
+give points as 32-bit floats, and the renderer rounds its 64-bit ones only once.
+
+A standalone document over a limit is rejected at parse. A picture or a list of
+shapes over a limit is an error, never a part of one. An SVG-in-OpenType
+document's elements and path segments drawn count only as a glyph of it draws.
 
 ### Embedded images
 
@@ -3118,7 +3139,7 @@ dictionaries.
 | `stroke(path, style, transform, tolerance) -> (Path, u64)` | The [stroker](#stroker). `Stroked` is a centre line and its style, as an atlas key holds them |
 | `raster::gpu::{Kernel, Push, plan, coverage}` | The [GPU executor](#gpu-executor)'s SPIR-V modules and push constants, and each sequence's clear, dispatches, and copies |
 | `shared::SharedCache` | The [shared cache](#shared-cache): `open(dir)`, `begin_frame(now)`, `find(file, key)` and `insert` on atlas glyph keys, `publish`, and `close` |
-| `SvgDocument::parse(bytes, limits)`, `size()`, `render(transform, area)` | [SVG](#svg) into an RGBA picture through the paint pipeline |
+| `SvgDocument::parse(bytes, limits)`, `size()`, `render(transform, area)`, `shapes(transform)` | [SVG](#svg) into an RGBA picture through the paint pipeline, or into its shapes |
 
 `ParagraphLayout` gives:
 

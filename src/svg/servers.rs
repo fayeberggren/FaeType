@@ -102,6 +102,7 @@ impl Compiler<'_> {
                 let target = self.tree.target(*id);
                 let bbox = path::bounds(commands, |p| p);
                 let server = match target.map(|t| (t, &self.tree.nodes[t].kind)) {
+                    Some((_, Kind::Pattern(_))) if self.leave_out("pattern") => Server::Nothing,
                     Some((node, Kind::Pattern(_))) => self.pattern(node, opacity, bbox, state)?,
                     Some((node, Kind::Gradient(_))) => self.gradient(node, opacity, bbox, state)?,
                     _ => Server::Unusable,

@@ -40,7 +40,7 @@ use super::path;
 use super::style::{Context, Property, Style};
 use super::tree::{Id, Tree};
 use super::units::{self, Axis, Length};
-use super::{Error, Limits, MAX_COMPILED, MAX_NESTING, MAX_REFERENCES, SvgDocument};
+use super::{Error, Limits, MAX_COMPILED, MAX_NESTING, MAX_REFERENCES, Shapes, SvgDocument};
 use crate::flatten::{self, Polygons};
 use crate::image;
 use crate::lookup::Seed;
@@ -205,6 +205,9 @@ pub(super) struct Compiler<'a> {
     bboxes: HashMap<BoxKey, Option<[f64; 4]>, Seed>,
     /// The fills of the strokes compiled so far, when kept.
     strokes: Option<Vec<Op>>,
+    /// The shapes found so far, when the document's are listed, not drawn
+    /// ([`SvgDocument::shapes`]): then nothing compiles to ops.
+    pub shapes: Option<Shapes>,
     /// The fills' overlap test.
     sweep: Sweep,
     stroker: Strokes,
@@ -553,6 +556,7 @@ impl<'a> Compiler<'a> {
             styles: HashMap::with_hasher(seed),
             bboxes: HashMap::with_hasher(seed),
             strokes: None,
+            shapes: None,
             sweep: Sweep::default(),
             stroker: Strokes::default(),
         }
@@ -848,7 +852,7 @@ impl<'a> Compiler<'a> {
         let Some((content, rect)) = viewport_space(viewport, state, via_use) else {
             return Ok(None);
         };
-        if style.overflow_visible {
+        if style.overflow_visible || self.leave_out("overflow") {
             return self.children(node, style, &content);
         }
         let Some(clip) = self.open_viewport(rect, state)? else {
@@ -1005,7 +1009,7 @@ impl<'a> Compiler<'a> {
         }))
     }
 
-    /// Fills and strokes `shape`. O(as for its fill and stroke).
+    /// Fills and strokes `shape`, or lists it. O(as for its fill and stroke).
     fn shape(
         &mut self,
         shape: &path::Shape,
@@ -1020,33 +1024,44 @@ impl<'a> Compiler<'a> {
         if commands.is_empty() {
             return Ok(None);
         }
-        let mut extent = None;
-        if let Some(paint) = self.paint(
-            &style.fill,
-            style.fill_opacity,
-            style.color,
-            &commands,
-            state,
-        )? {
-            let m = state.transform;
-            if let Some((shape, bounds)) = self.fill_shape(&commands, &m, style.fill_rule)? {
-                self.emit(Op::Fill {
-                    shape: Some(shape),
-                    paint,
-                })?;
-                extent = union(extent, Some(bounds));
-            }
-        }
+        let paint =
+            |c: &mut Self, paint, opacity| c.paint(paint, opacity, style.color, &commands, state);
+        let fill = paint(self, &style.fill, style.fill_opacity)?;
         // No stroke needs no stroke style.
-        if !matches!(style.stroke, super::style::Paint::None)
-            && let Some(stroke_style) = self.stroke_style(style, state.viewport)?
-            && let Some(paint) = self.paint(
-                &style.stroke,
-                style.stroke_opacity,
-                style.color,
-                &commands,
-                state,
-            )?
+        let stroke_style = match style.stroke {
+            super::style::Paint::None => None,
+            _ => self.stroke_style(style, state.viewport)?,
+        };
+        let stroke = match stroke_style {
+            Some(stroke_style) => {
+                let paint = paint(self, &style.stroke, style.stroke_opacity)?;
+                paint.map(|paint| (paint, stroke_style))
+            }
+            None => None,
+        };
+        if self.shapes.is_some() {
+            let fill = fill.map(|paint| (paint, style.fill_rule));
+            self.list(super::Shape {
+                path: commands.into_owned(),
+                transform: state.transform,
+                fill,
+                stroke,
+                opacity: paint::fraction(style.opacity),
+            })?;
+            return Ok(None);
+        }
+        let mut extent = None;
+        if let Some(paint) = fill
+            && let Some((shape, bounds)) =
+                self.fill_shape(&commands, &state.transform, style.fill_rule)?
+        {
+            self.emit(Op::Fill {
+                shape: Some(shape),
+                paint,
+            })?;
+            extent = Some(bounds);
+        }
+        if let Some((paint, stroke_style)) = stroke
             && let Some((shape, bounds)) =
                 self.stroke_shape(&commands, &stroke_style, &state.transform)?
         {
@@ -1233,6 +1248,20 @@ impl<'a> Compiler<'a> {
         }
         if opacity <= 0.0 {
             return Ok(Effects::Hidden);
+        }
+        if self.shapes.is_some() {
+            // A shape is listed with its own opacity.
+            let asked = [
+                (container && opacity < 1.0, "opacity"),
+                (style.mix_blend_mode != Mode::SourceOver, "mix-blend-mode"),
+                (style.clip_path.is_some(), "clip-path"),
+                (style.mask.is_some(), "mask"),
+                (style.filter.is_some(), "filter"),
+            ];
+            for (_, name) in asked.into_iter().filter(|&(asked, _)| asked) {
+                self.leave_out(name);
+            }
+            return Ok(Effects::Plain);
         }
         let needs_bbox =
             style.clip_path.is_some() || style.mask.is_some() || style.filter.is_some();

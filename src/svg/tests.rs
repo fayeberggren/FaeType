@@ -2543,3 +2543,181 @@ fn a_fill_past_its_size_limit_abandons_the_document() {
     assert_eq!(try_draw(&fill(2_000), 16, 16).map(|_| ()), Ok(()));
     assert!(20_000 * 520 > crate::paint::max_fill_work(16.0));
 }
+
+/// The shapes of a document of `body` in a 20 × 20 viewport, at one pixel a
+/// CSS pixel.
+fn shapes(body: &str) -> Result<Shapes, Error> {
+    let document = SvgDocument::parse(doc(body).as_bytes(), &Limits::DEFAULT)?;
+    document.shapes(&crate::paint::IDENTITY)
+}
+
+#[test]
+fn lists_the_drawn_shapes_in_order() {
+    use crate::raster::FillRule;
+    use crate::stroke::{Cap, Join, StrokeStyle};
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"
+             viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+             stroke-linecap="round" stroke-linejoin="round">
+           <defs><line id="l" x1="1" x2="50%" y2="3"/></defs>
+           <path d="m2 3 1 1q1 0 1 1t1 1c0 1 1 1 1 0z" transform="translate(1 2)"/>
+           <polyline points="1,2 3,4" stroke="none"/>
+           <polyline points="1,2 3,4" visibility="hidden"/>
+           <g display="none"><polyline points="1,2 3,4"/></g>
+           <text>A</text>
+           <rect width="5"/>
+           <polygon points="1,2 3,4 5,2" fill="red" fill-rule="evenodd" stroke="none"
+             fill-opacity=".5" opacity=".25"/>
+           <use href="#l" x="7" stroke="#00f" stroke-opacity=".5"/>
+         </svg>"##;
+    let document = SvgDocument::parse(svg.as_bytes(), &Limits::DEFAULT).unwrap();
+    let shapes = document.shapes(&[3.0, 0.0, 0.0, 3.0, 10.0, 0.0]).unwrap();
+    assert_eq!(shapes.left_out, [""; 0]);
+    let round = StrokeStyle {
+        width: 2.0,
+        cap: Cap::Round,
+        join: Join::Round,
+        ..StrokeStyle::default()
+    };
+    let solid = crate::paint::Paint::Solid;
+    let stroke = |color| Some((solid(color), round.clone()));
+    let path = Shape {
+        path: vec![
+            Command::Move([2.0, 3.0]),
+            Command::Line([3.0, 4.0]),
+            Command::Quad([4.0, 4.0], [4.0, 5.0]),
+            Command::Quad([4.0, 6.0], [5.0, 6.0]),
+            Command::Cubic([5.0, 7.0], [6.0, 7.0], [6.0, 6.0]),
+            Command::Close,
+        ],
+        transform: [6.0, 0.0, 0.0, 6.0, 16.0, 12.0],
+        fill: None,
+        stroke: stroke([0.0, 0.0, 0.0, 1.0]),
+        opacity: 1.0,
+    };
+    let polygon = Shape {
+        path: vec![
+            Command::Move([1.0, 2.0]),
+            Command::Line([3.0, 4.0]),
+            Command::Line([5.0, 2.0]),
+            Command::Close,
+        ],
+        transform: [6.0, 0.0, 0.0, 6.0, 10.0, 0.0],
+        fill: Some((solid([1.0, 0.0, 0.0, 0.5]), FillRule::EvenOdd)),
+        stroke: None,
+        opacity: 0.25,
+    };
+    let line = Shape {
+        path: vec![Command::Move([1.0, 0.0]), Command::Line([12.0, 3.0])],
+        transform: [6.0, 0.0, 0.0, 6.0, 52.0, 0.0],
+        fill: None,
+        stroke: stroke([0.0, 0.0, 1.0, 0.5]),
+        opacity: 1.0,
+    };
+    assert_eq!(shapes.list, [path, polygon, line]);
+    // As for a picture, nothing draws under a transform that is no map.
+    let nowhere = document.shapes(&[f64::NAN; 6]);
+    assert_eq!(nowhere, Ok(Shapes::default()));
+}
+
+#[test]
+fn names_what_a_list_of_shapes_lacks() {
+    let rect = r#"<rect width="9" height="9"/>"#;
+    let left_out = |body: &str| {
+        let shapes = shapes(body).unwrap();
+        (shapes.list.len(), shapes.left_out)
+    };
+    for (body, listed, names) in [
+        (rect.to_string(), 1, &[][..]),
+        (
+            format!(r#"<g opacity=".5">{rect}{rect}</g>"#),
+            2,
+            &["opacity"],
+        ),
+        (format!(r#"<g opacity="0">{rect}</g>"#), 0, &[]),
+        (
+            format!(r#"<g style="isolation:isolate">{rect}</g>"#),
+            1,
+            &[],
+        ),
+        (
+            format!(r#"<g style="mix-blend-mode:screen">{rect}</g>"#),
+            1,
+            &["mix-blend-mode"],
+        ),
+        (
+            format!(
+                r##"<clipPath id="c">{rect}</clipPath><mask id="m">{rect}</mask>
+                   <filter id="f"><feOffset dx="1"/></filter>
+                   <g clip-path="url(#c)">{rect}</g>
+                   <g filter="url(#f)" mask="url(#m)" clip-path="url(#c)">{rect}</g>"##
+            ),
+            2,
+            &["clip-path", "mask", "filter"],
+        ),
+        (
+            format!(r#"<svg width="5" height="5">{rect}</svg>"#),
+            1,
+            &["overflow"],
+        ),
+        (
+            format!(r#"<svg width="5" height="5" overflow="visible">{rect}</svg>"#),
+            1,
+            &[],
+        ),
+        (
+            r##"<pattern id="p" width="1" height="1"><path d="M0 0h1v1"/></pattern>
+               <rect width="9" height="9" fill="url(#p)"/>
+               <rect width="9" height="9" fill="url(#p)" stroke="red"/>"##
+                .to_string(),
+            1,
+            &["pattern"],
+        ),
+        (
+            r#"<image width="9" height="9" href="data:image/png;base64,"/>
+               <image visibility="hidden"/>"#
+                .to_string(),
+            0,
+            &["image"],
+        ),
+    ] {
+        assert_eq!(left_out(&body), (listed, names.to_vec()), "{body}");
+    }
+    // A gradient is a paint like another, placed in pixels.
+    let gradient = r##"<linearGradient id="g"><stop stop-color="red"/><stop offset="1"/>
+           </linearGradient><rect x="2" width="8" height="4" fill="url(#g)"/>"##;
+    let shapes = shapes(gradient).unwrap();
+    assert_eq!(shapes.left_out, [""; 0]);
+    let Some((crate::paint::Paint::Linear(linear), _)) = &shapes.list[0].fill else {
+        panic!("{shapes:?}");
+    };
+    assert_eq!(linear.transform, [8.0, 0.0, 0.0, 4.0, 2.0, 0.0]);
+}
+
+#[test]
+fn a_list_of_shapes_keeps_within_the_limits() {
+    let repeated = |target: &str, times: usize| {
+        let users = r##"<use href="#a"/>"##.repeat(times);
+        doc(&format!("<defs>{target}</defs>{users}"))
+    };
+    let limits = Limits {
+        segments: u64::MAX,
+        ..Limits::DEFAULT
+    };
+    let list = |svg: &str| {
+        let document = SvgDocument::parse(svg.as_bytes(), &limits).unwrap();
+        let shapes = document.shapes(&crate::paint::IDENTITY);
+        shapes.map(|shapes| shapes.list.len())
+    };
+    // Each shape holds its 10.000 commands, 28 bytes each.
+    let path = format!(r#"<path id="a" d="M0 0{}"/>"#, "h1".repeat(9_999));
+    assert_eq!(list(&repeated(&path, 200)), Ok(200));
+    let over = list(&repeated(&path, 240));
+    assert_eq!(over, Err(Error::Limit("compiled size")));
+    // And its own 50.000 dash lengths, each a unit of work.
+    let dashes = "1 ".repeat(50_000);
+    let rect =
+        format!(r#"<rect id="a" width="9" height="9" stroke="red" stroke-dasharray="{dashes}"/>"#);
+    assert_eq!(list(&repeated(&rect, 80)), Ok(80));
+    let over = list(&repeated(&rect, 90));
+    assert_eq!(over, Err(Error::Paint(crate::paint::Error::Work)));
+}

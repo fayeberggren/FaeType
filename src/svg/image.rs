@@ -199,7 +199,7 @@ impl Compiler<'_> {
         style: &Style,
         state: &State,
     ) -> Result<Extent, Error> {
-        if !style.visible {
+        if !style.visible || self.leave_out("image") {
             return Ok(None);
         }
         let Some(image) = self.decoded(node, own)? else {

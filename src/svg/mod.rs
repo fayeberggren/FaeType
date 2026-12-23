@@ -10,7 +10,8 @@
 //! `switch`, transforms, shapes, strokes, paints, images, opacity, blending,
 //! clip paths, masks, and filters (`render`), and runs the ops in
 //! sRGB-encoded values, as SVG's `color-interpolation` of `sRGB`
-//! composites.
+//! composites. [`SvgDocument::shapes`] instead gives out the shapes that the
+//! same walk finds, with their paints and strokes (`shapes`).
 //!
 //! Nothing outside the document is read: a reference to another document
 //! is ignored, and an `image` draws only a `data:image/png;base64,` or
@@ -39,6 +40,7 @@ mod image;
 mod path;
 mod render;
 mod servers;
+mod shapes;
 pub(crate) mod style;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -48,6 +50,7 @@ mod units;
 use std::fmt;
 
 pub(crate) use render::Spent;
+pub use shapes::{Shape, Shapes};
 
 use crate::paint::{self, Affine, Picture, Space};
 use crate::raster::Raster;
@@ -96,9 +99,9 @@ pub const MAX_REFERENCES: usize = 32;
 pub const MAX_NESTING: usize = crate::xml::MAX_DEPTH;
 
 /// The bytes of ops, outlines, gradient stops, and filter primitives with
-/// their inputs one picture may compile to, and those of the outline
-/// commands one document's path data and points may come to: 64 MiB, a
-/// template choice.
+/// their inputs one picture may compile to, those one list of shapes may
+/// hold, and those of the outline commands one document's path data and
+/// points may come to: 64 MiB, a template choice.
 pub const MAX_COMPILED: usize = 64 << 20;
 
 /// Why a document was rejected or a picture abandoned.
