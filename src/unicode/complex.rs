@@ -6,92 +6,58 @@
 //! further word follows, trying at most the 3 longest candidates, and text
 //! no word starts passes one grapheme cluster at a time until one does.
 
+use std::ops::Range;
+
 use super::props::{self, LineBreak, Script};
 use super::segment::{BREAK, GRAPHEME, MARK};
 
 /// The most candidates tried at one position.
 const CANDIDATES: usize = 3;
 
-static THAI: &[u8] = include_bytes!("tables/thai.dict");
-static LAO: &[u8] = include_bytes!("tables/lao.dict");
-static KHMER: &[u8] = include_bytes!("tables/khmer.dict");
-static MYANMAR: &[u8] = include_bytes!("tables/myanmar.dict");
-
-/// One script's word automaton.
+/// One script's word automaton: the numbers of its file, little-endian.
 #[derive(Clone, Copy)]
-struct Dictionary(&'static [u8]);
+struct Dictionary {
+    alphabet: &'static [[u8; 4]],
+    edges: &'static [[u8; 4]],
+}
 
 impl Dictionary {
     /// The dictionary for runs of `script`, if it has one.
     fn of(script: Script) -> Option<Dictionary> {
-        match script {
-            Script::Thai => Some(Dictionary(THAI)),
-            Script::Lao => Some(Dictionary(LAO)),
-            Script::Khmer => Some(Dictionary(KHMER)),
-            Script::Myanmar => Some(Dictionary(MYANMAR)),
-            _ => None,
-        }
+        let file: &[u8] = match script {
+            Script::Thai => include_bytes!("tables/thai.dict"),
+            Script::Lao => include_bytes!("tables/lao.dict"),
+            Script::Khmer => include_bytes!("tables/khmer.dict"),
+            Script::Myanmar => include_bytes!("tables/myanmar.dict"),
+            _ => return None,
+        };
+        let (&letters, numbers) = file.as_chunks().0.split_first()?;
+        let (alphabet, edges) = numbers.split_at(u32::from_le_bytes(letters) as usize);
+        Some(Dictionary { alphabet, edges })
     }
 
-    /// The `u32` at `index`. O(1).
-    fn read(self, index: usize) -> u32 {
-        let bytes = &self.0[4 * index..4 * index + 4];
-        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-    }
-
-    /// `c`'s symbol, its index in the alphabet. O(log alphabet).
-    fn symbol(self, c: char) -> Option<u32> {
-        let letters = self.read(0) as usize;
-        let (mut low, mut high) = (0, letters);
-        while low < high {
-            let middle = (low + high) / 2;
-            match self.read(1 + middle).cmp(&(c as u32)) {
-                std::cmp::Ordering::Less => low = middle + 1,
-                std::cmp::Ordering::Greater => high = middle,
-                std::cmp::Ordering::Equal => return Some(middle as u32),
-            }
-        }
-        None
-    }
-
-    /// Calls `found` with the end of each word that starts at `start` and
-    /// ends by `end`, shortest first, until it returns false. O(w × a) for
-    /// words of at most w characters over an alphabet of a.
-    fn prefixes(self, text: &str, start: usize, end: usize, mut found: impl FnMut(usize) -> bool) {
-        let edges = 1 + self.read(0) as usize;
+    /// The ends of the words that start where `range` of `text` does and end
+    /// in it, the shortest first. O(w × a) for words of at most w characters
+    /// over an alphabet of a.
+    fn words(self, text: &str, range: Range<usize>) -> impl Iterator<Item = usize> + '_ {
+        let start = range.start;
         let mut list = 1;
-        for (offset, c) in text[start..end].char_indices() {
-            let Some(symbol) = self.symbol(c) else { return };
-            let mut index = list;
-            let edge = loop {
-                let edge = self.read(edges + index);
-                if edge & 0xFF == symbol {
-                    break edge;
-                }
-                if edge >> 9 & 1 == 1 {
-                    return;
-                }
-                index += 1;
-            };
-            if edge >> 8 & 1 == 1 && !found(start + offset + c.len_utf8()) {
-                return;
-            }
-            list = (edge >> 10) as usize;
+        let steps = text[range].char_indices().map_while(move |(offset, c)| {
             if list == 0 {
-                return;
+                return None;
             }
-        }
-    }
-
-    /// Whether a word starts at `start` and ends by `end`. O(w × a) for
-    /// words of at most w characters over an alphabet of a.
-    fn starts_word(self, text: &str, start: usize, end: usize) -> bool {
-        let mut any = false;
-        self.prefixes(text, start, end, |_| {
-            any = true;
-            false
+            let letter = |&letter: &[u8; 4]| u32::from_le_bytes(letter);
+            let symbol = self.alphabet.binary_search_by_key(&(c as u32), letter);
+            let symbol = symbol.ok()? as u32;
+            let mut edges = self.edges[list..]
+                .iter()
+                .map(|&edge| u32::from_le_bytes(edge));
+            let edge = edges.find(|edge| edge & 0xFF == symbol || edge >> 9 & 1 == 1)?;
+            list = (edge >> 10) as usize;
+            let end = (edge >> 8 & 1 == 1).then_some(start + offset + c.len_utf8());
+            (edge & 0xFF == symbol).then_some(end)
         });
-        any
+        steps.flatten()
     }
 }
 
@@ -126,7 +92,7 @@ pub fn breaks(text: &str, flags: &mut [u8]) {
 
 /// Breaks one run. O(r × 3 × w × a) for r bytes, words of at most w
 /// characters, and an alphabet of a.
-fn break_run(dictionary: Dictionary, text: &str, run: std::ops::Range<usize>, flags: &mut [u8]) {
+fn break_run(dictionary: Dictionary, text: &str, run: Range<usize>, flags: &mut [u8]) {
     let mut position = run.start;
     while position < run.end {
         // The first cluster boundary at or after `offset` that is before no
@@ -137,32 +103,24 @@ fn break_run(dictionary: Dictionary, text: &str, run: std::ops::Range<usize>, fl
             }
             offset
         };
-        let mut longest = [0usize; CANDIDATES];
-        let mut found = 0;
-        dictionary.prefixes(text, position, run.end, |end| {
-            longest.rotate_left(1);
-            longest[CANDIDATES - 1] = end;
-            found += 1;
-            true
-        });
-        let next = if found == 0 {
+        let followed =
+            |&end: &usize| end == run.end || dictionary.words(text, end..run.end).next().is_some();
+        let mut longest = [None; CANDIDATES];
+        for end in dictionary.words(text, position..run.end) {
+            longest.rotate_right(1);
+            longest[0] = Some(end);
+        }
+        let mut candidates = longest.iter().flatten().map(|&end| settle(end));
+        let word = candidates.clone().find(followed);
+        let word = word.or_else(|| candidates.next());
+        let next = word.unwrap_or_else(|| {
             // No word starts here: pass clusters until one does.
             let mut next = settle(position + 1);
-            while next < run.end && !dictionary.starts_word(text, next, run.end) {
+            while !followed(&next) {
                 next = settle(next + 1);
             }
             next
-        } else {
-            let candidates = longest
-                .iter()
-                .rev()
-                .take(found.min(CANDIDATES))
-                .map(|&end| settle(end));
-            let followed = candidates
-                .clone()
-                .find(|&end| end >= run.end || dictionary.starts_word(text, end, run.end));
-            followed.unwrap_or_else(|| settle(longest[CANDIDATES - 1]))
-        };
+        });
         if next < run.end {
             flags[next] |= BREAK;
         }
@@ -190,12 +148,8 @@ mod tests {
 
     fn is_word(script: Script, word: &str) -> bool {
         let dictionary = Dictionary::of(script).unwrap();
-        let mut whole = false;
-        dictionary.prefixes(word, 0, word.len(), |end| {
-            whole |= end == word.len();
-            true
-        });
-        whole
+        let mut words = dictionary.words(word, 0..word.len());
+        words.any(|end| end == word.len())
     }
 
     #[test]
