@@ -1904,10 +1904,10 @@ fn a_filter_s_inputs_count_each_time_it_compiles() {
 
 #[test]
 fn decodes_images_larger_than_the_picture_within_its_memory() {
-    // A 2.440 × 2.048 photo draws at 16 px, though its pixels outnumber
+    // A 2.560 × 2.560 photo draws at 16 px, though its pixels outnumber
     // the pixel operations the picture may take at that size.
-    let photo = jpeg_gray_of(2440, 2048);
-    assert!(2440 * 2048 > crate::paint::max_work(16.0));
+    let photo = jpeg_gray_of(2560, 2560);
+    assert!(2560 * 2560 > crate::paint::max_work(16.0));
     let svg = doc(&format!(
         r#"<image width="16" height="16" href="{}"/>"#,
         data_uri("jpeg", &photo)
@@ -2321,7 +2321,7 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
         );
         compiled.map(|_| spent.work)
     };
-    // At 1.024 px the picture may take all of its 2³⁰.
+    // At 1.024 px the picture may take 406.847.488.
     let work = |body: &str| compile(body, 1024.0).unwrap();
     // A stroke of zero-length butt dashes draws nothing, but each instance
     // charges its 2 dash lengths resolved, and its 2 commands, 2 dash
@@ -2334,7 +2334,7 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
     );
     assert_eq!(dotted, 3 * (2 + 300_003 * 16));
     // The same charge passes the limit of a picture drawn at 20 px,
-    // 5.423.104.
+    // 6.918.144.
     let body = r##"<defs><path id="p" d="M0 0H100000" fill="none" stroke="black"
               stroke-dasharray="0 1"/></defs><use href="#p"/><use href="#p"/><use href="#p"/>"##;
     assert!(dotted > crate::paint::max_work(20.0));
@@ -2657,9 +2657,6 @@ fn a_fill_past_its_size_limit_abandons_the_document() {
     // fill-work limit of a picture drawn in 16 px, 3,2 × 10⁶, as a fill,
     // as a clip, and stroked, a stroke's outline filled as a shape is, and
     // within that of one drawn in 256 px; 2.000 fill the 16 px picture.
-    // Stroked, its stroke's work, at 16 units a unit, leaves less of the
-    // 16 px picture's own limit than the fill-work limit, so the picture
-    // passes that first.
     let zigzag = |n: usize| {
         let mut d = String::from("M0 0");
         for _ in 0..n / 2 {
@@ -2684,13 +2681,11 @@ fn a_fill_past_its_size_limit_abandons_the_document() {
             zigzag(n)
         ))
     };
-    let refused = |error| Err(Error::Paint(error));
-    for (svg, error) in [
-        (fill(20_000), crate::paint::Error::Fill),
-        (clip(20_000), crate::paint::Error::Fill),
-        (stroke(20_000), crate::paint::Error::Work),
-    ] {
-        assert_eq!(try_draw(&svg, 16, 16).map(|_| ()), refused(error));
+    for svg in [fill(20_000), clip(20_000), stroke(20_000)] {
+        assert_eq!(
+            try_draw(&svg, 16, 16).map(|_| ()),
+            Err(Error::Paint(crate::paint::Error::Fill))
+        );
         assert_eq!(try_draw(&svg, 256, 256).map(|_| ()), Ok(()));
     }
     assert_eq!(try_draw(&fill(2_000), 16, 16).map(|_| ()), Ok(()));

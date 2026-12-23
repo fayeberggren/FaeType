@@ -36,7 +36,7 @@
 //! [`MARGIN_SIZES`] pixels, must take at most [`paint::max_work`] of the
 //! size / [`PICTURE_MARGIN`] in all, compilation, surface, and drawing
 //! counted as drawing counts them ([`SvgDocument::picture_work`]), up to
-//! 1.024 px; at 4.096 px, where the limit is its 2³⁰ cap, the heaviest,
+//! 1.024 px; at 4.096 px, where the limit is its 2³¹ cap, the heaviest,
 //! and the documents past the limit, are printed only.
 //!
 //! **Shapes.** Every runnable document and every Lucide icon
@@ -742,14 +742,13 @@ fn check(svg: &Path, png: &Path, diffs: Option<&Path>, name: &str) -> Outcome {
 /// Rasterisation).
 const MARGIN_SIZES: [f32; 7] = [8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 4096.0];
 
-/// The margin every stroke's fill work keeps under the smaller of its limit
-/// and its picture's, the least measured, rounded down: at 4.096 px, against
-/// the picture's.
-const STROKE_MARGIN: u64 = 62;
+/// The margin every stroke's fill work keeps under its limit, the least
+/// measured, rounded down: at 4.096 px.
+const STROKE_MARGIN: u64 = 93;
 
 /// The margin every picture keeps under [`paint::max_work`] of its size
 /// up to 1.024 px, the least measured, rounded down.
-const PICTURE_MARGIN: u64 = 36;
+const PICTURE_MARGIN: u64 = 13;
 
 /// The greatest share of its limit a stroke or a picture takes at each of
 /// [`MARGIN_SIZES`], in 2⁻²⁰, and where.
@@ -791,11 +790,10 @@ fn fitted([w, h]: [f64; 2], size: f32) -> ([f64; 6], Raster) {
 }
 
 /// The strokes of each of `documents`, named, drawn with their longer
-/// side at each of [`MARGIN_SIZES`] pixels, within the smaller of
-/// [`paint::max_fill_work`] and [`paint::max_work`] of the size /
-/// [`STROKE_MARGIN`], the documents shared among the CPUs. O(d × z × c)
-/// for d documents, z sizes, and c, a compilation's and its strokes'
-/// count's cost.
+/// side at each of [`MARGIN_SIZES`] pixels, within
+/// [`paint::max_fill_work`] of the size / [`STROKE_MARGIN`], the documents
+/// shared among the CPUs. O(d × z × c) for d documents, z sizes, and c, a
+/// compilation's and its strokes' count's cost.
 fn strokes(documents: &[(String, PathBuf)]) -> Margins {
     let next = AtomicUsize::new(0);
     let merged = Mutex::new(Margins::default());
@@ -825,16 +823,15 @@ fn strokes(documents: &[(String, PathBuf)]) -> Margins {
                                 continue;
                             }
                         };
-                        let fill_limit = paint::max_fill_work(size);
-                        let share = ((u128::from(work) << 20) / u128::from(fill_limit)) as u64;
+                        let limit = paint::max_fill_work(size);
+                        let share = ((u128::from(work) << 20) / u128::from(limit)) as u64;
                         let candidate = (
                             share,
-                            format!("{}: {} of {}", at(), number(work), number(fill_limit)),
+                            format!("{}: {} of {}", at(), number(work), number(limit)),
                         );
                         if candidate > own.heaviest[k] {
                             own.heaviest[k] = candidate;
                         }
-                        let limit = fill_limit.min(paint::max_work(size));
                         if work <= limit / STROKE_MARGIN {
                             own.passed += 1;
                         } else {

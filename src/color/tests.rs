@@ -754,9 +754,9 @@ fn outline_work_past_its_limit_abandons_the_glyph() {
 
 #[test]
 fn layers_past_the_table_strain_their_face_by_the_work_before_them() {
-    // Glyph 1's version 0 layers load 34 heavy roots; glyph 2's load the
+    // Glyph 1's version 0 layers load 40 heavy roots; glyph 2's load the
     // same roots, then run past the table's records.
-    let count = 34;
+    let count = 40;
     let records: Vec<(u16, u16)> = (0..count).map(|i| (ROOTS + i, 0)).collect();
     let table = colr(&[], &[], &[], &[(1, 0, count), (2, 0, count + 1)], &records);
     let instance = face_of(&heavy_glyphs(), &[(b"COLR", table), (b"CPAL", cpal())]);
@@ -772,10 +772,10 @@ fn layers_past_the_table_strain_their_face_by_the_work_before_them() {
 
 #[test]
 fn pictures_that_draw_nothing_let_out_no_more_than_they_add() {
-    // Glyph 1's version 0 layers load 34 heavy roots, which draw
+    // Glyph 1's version 0 layers load 40 heavy roots, which draw
     // nothing; glyph 2's load the empty glyph 1, then run past the
     // table's records, which no atlas remembers.
-    let count = 34;
+    let count = 40;
     let mut records: Vec<(u16, u16)> = (0..count).map(|i| (ROOTS + i, 0)).collect();
     records.push((1, 0));
     let table = colr(&[], &[], &[], &[(1, 0, count), (2, count, 2)], &records);
@@ -818,12 +818,12 @@ fn combs() -> Vec<Vec<u8>> {
 #[test]
 fn the_overlap_test_runs_once_per_glyph_within_the_cap() {
     use crate::color::colr::MAX_DECODE_WORK;
-    // Glyphs 1 and 2 draw the pair once and twice; glyph 3 255 times.
-    let layers = [(glyph_fill(2, 0), 255)];
+    // Glyphs 1 and 2 draw the pair once and twice; glyph 3 510 times.
+    let mut layers = vec![(glyph_fill(2, 0), 510)];
     let bases = [
         (1, P::Layers(0, 1)),
         (2, P::Layers(0, 2)),
-        (3, P::Layers(0, 255)),
+        (3, cover(0, 510, &mut layers)),
     ];
     let table = colr(&bases, &layers, &[], &[], &[]);
     let glyphs = combs();
@@ -853,12 +853,12 @@ fn the_overlap_test_runs_once_per_glyph_within_the_cap() {
     // The test is charged on the first visit only.
     assert_eq!(work(1), load + visit + test);
     assert_eq!(work(2), load + 2 * visit + test);
-    assert_eq!(work(3), load + 255 * visit + test);
+    assert_eq!(work(3), load + 510 * visit + test);
     // Charged on every visit, it would pass the picture's limit, which is
     // the smaller at 10 px per em.
     let limit = paint::max_work(STYLE.size);
     assert!(
-        limit < MAX_DECODE_WORK && 255 * (visit + test) > limit,
+        limit < MAX_DECODE_WORK && 510 * (visit + test) > limit,
         "{test}"
     );
 }
@@ -915,7 +915,7 @@ fn variation_deltas_count_as_decoding_work() {
     assert!(matches!(draw(&instance, 2), Ok(Rendered::Picture(_))));
     assert!(draw_capped(&varied, 1).is_ok());
     assert_eq!(draw_capped(&varied, 2), Err(Error::Graph("decoding work")));
-    // At 10 px the picture's own limit, 4.501.504, binds first.
+    // At 10 px the picture's own limit, 5.530.624, binds first.
     assert!(crate::paint::max_work(STYLE.size) < MAX_DECODE_WORK / 2);
     assert_eq!(draw(&varied, 1), Err(Error::Graph("decoding work")));
 }
@@ -1292,16 +1292,16 @@ fn svg_glyphs_over_a_limit_are_abandoned() {
 #[test]
 fn a_picture_s_drain_grows_until_it_is_its_limit() {
     let limit = crate::paint::max_work;
-    for size in [0.0, 16.0, 590.0] {
+    for size in [0.0, 16.0, 2648.0] {
         assert_eq!(super::drain(size), limit(size) / 4 * 3, "{size}");
     }
-    assert!(super::drain(681.0) < limit(681.0));
-    for size in [682.0, 4096.0, 1e9] {
+    assert!(super::drain(3095.0) < limit(3095.0));
+    for size in [3096.0, 4096.0, 1e9] {
         assert_eq!(super::drain(size), limit(size), "{size}");
     }
     let instance = face(&[]);
     let level = || instance.face().strain(Meter::Picture);
-    for (n, size) in [(1, 512.0), (2, 650.0)] {
+    for (n, size) in [(1, 512.0), (2, 3000.0)] {
         super::strain(instance.face(), size, super::drain(size) + 1, true);
         assert_eq!(level(), n * 32);
     }
@@ -1321,7 +1321,7 @@ fn a_picture_s_drain_grows_until_it_is_its_limit() {
 #[test]
 fn heavy_pictures_strain_their_face() {
     // At 10 px per em each rect, 409 em wide, covers 4.090 × 10 px: glyph
-    // 1's 120 pass the picture's limit there, glyph 2's 92 its drain, and
+    // 1's 140 pass the picture's limit there, glyph 2's 112 its drain, and
     // glyph 3 is an em square.
     // Glyph 4 draws glyph 2's rects, then groups nested one deeper than
     // the paint pipeline allows.
@@ -1332,9 +1332,9 @@ fn heavy_pictures_strain_their_face() {
         <g id="glyph2">{}</g><rect id="glyph3" x="0" y="-1000" width="1000"
         height="1000"/><g id="glyph4">{}{deep}<rect x="0" y="-1000"
         width="1000" height="1000"/>{}</g></svg>"#,
-        rects(120),
-        rects(92),
-        rects(92),
+        rects(140),
+        rects(112),
+        rects(112),
         "</g>".repeat(crate::paint::MAX_DEPTH + 1)
     );
     let instance = face(&[(b"SVG ", svg_table(&[(1, 4, document.as_bytes())]))]);

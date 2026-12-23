@@ -1663,8 +1663,8 @@ most 4.096:
 |---|---|---|
 | Glyph (`raster::max_work`) | 2²⁰ + 2¹⁷ s + 16 s². Past 4.096 px, as many times that as its size is of 4.096 px (`RasterWork::max_fill`) | The walks and strips along an outline grow with its length, s times its em's. The cells of a raster as large as its em grow with s², supersampled 16 s². The floor covers a detailed glyph's many lines at small sizes. Past 4.096 px its strips grow on with its outline. Its lines' walks alone keep the 806.354.944 units there, as a tiling takes memory for each tile row that a line crosses |
 | Path (`raster::PATH_WORK`) | 4 times the glyph's | A stroke's outline has several times the lines of the path it strokes |
-| Paint fill or clip (`paint::max_fill_work`) | 2²⁰ + 2¹⁷ s + 64 s² | A picture may span 2 em a side, so four times a glyph's cells. From 3.197 px its picture's own limit is the smaller |
-| Picture (`paint::max_work`) | 2²² + 3 × 2¹⁰ s², and at most 2³⁰, which it reaches from 591 px | The floor covers a detailed picture's many line walks at small sizes, and 3 × 2¹⁰ s² a glyph of dozens of overlapping gradients |
+| Paint fill or clip (`paint::max_fill_work`) | 2²⁰ + 2¹⁷ s + 64 s² | A picture may span 2 em a side, so four times a glyph's cells |
+| Picture (`paint::max_work`) | 2²² + 2¹⁷ s + 2⁸ s², and at most 2³¹, which it reaches from 2.649 px | The floor covers a detailed picture's many lines at small sizes, 2¹⁷ s the walks along them, and 2⁸ s² the pixels of dozens of overlapping gradients |
 
 A picture's limit counts its compilation's work, its own surface's pixels, and
 everything it draws, in pixel operations ([Paint pipeline](#paint-pipeline)).
@@ -1709,7 +1709,7 @@ anew each time, cannot make room for heavy ones.
 |---|---|---|---|
 | Raster | Each raster, a glyph's and any `.notdef` drawn in its place together | Its weighted work (below) | 3 × 2²⁵, the weight of an outline load at its limit, plus half of the glyph limit (`RasterWork::drain`) |
 | Raster | Each read of phantom points, for a variable advance without `HVAR` or a vertical origin without `VORG` | Its decoder work, 16 a unit | No more than it adds, and at most 2¹⁹, the weight of 2¹⁵ units |
-| Picture | A COLR or SVG glyph's picture, at every size | 32 for each pixel operation it took, its compilation's among them, up to its limit | 32 for each of three quarters of 2²² + 3 × 2¹⁰ s², which is all of the limit from 682 px (`color::drain`) |
+| Picture | A COLR or SVG glyph's picture, at every size | 32 for each pixel operation it took, its compilation's among them, up to its limit | 32 for each of three quarters of 2²² + 2¹⁷ s + 2⁸ s², which is all of the limit from 3.096 px (`color::drain`) |
 | Decode | An SVG glyph or colour bitmap, at every size | 16 for each unit of its images' reading, decoding, and scaling work ([Embedded images](#embedded-images)) | 16 for each of 2²⁶ units (`face::MAX_DECODED`) |
 
 An outline load of `FaceInstance::extents` fills no bucket, as it weighs no
@@ -1743,10 +1743,24 @@ out, however many it draws, beyond 2³⁰ units and one raster at its limits for
 each thread drawing. Its SVG glyphs and colour bitmaps read, decode, and scale at
 most 2²⁶ units each without raising the decode strain.
 
-A picture at its limit costs up to 1,4 × 10⁹ instructions at 64 px, 1,7 × 10¹⁰
-at 256 px, and 9,0 × 10¹⁰ from 591 px, and up to twice that where the most stops
-that count nothing lie within every eight pixels of its gradients. It turns its
-face hostile at once from 206 to 670 px. One within what it lets out never does.
+**From about 2.650 px a hostile picture holds its caller for up to 24 seconds.**
+It may take 2³¹ pixel operations there, and the dearest measured, of a radial
+gradient of 13 stops, take 11,1 ns each on one core of a Ryzen 9 9950X3D. The
+limit is no lower because a real picture takes 1,6 × 10⁹ at 2.900 px, which draw
+in 2,6 s.
+
+| Size, px | A picture at its limit takes up to | Instructions |
+|---|---|---|
+| 20 | 0,08 s | 6,8 × 10⁸ |
+| 64 | 0,15 s | 1,3 × 10⁹ |
+| 256 | 0,6 s | 5,4 × 10⁹ |
+| 1.024 | 4,5 s | 4,0 × 10¹⁰ |
+| 2.048 | 15 s | 1,3 × 10¹¹ |
+| 2.649 and more | 24 s | 2,1 × 10¹¹ |
+
+Small blurs retire up to a third more instructions, in less time. A picture at
+its limit turns its face hostile at once from 502 to 3.069 px. One within what
+it lets out never does.
 
 An outline glyph within what a raster lets out never turns its face hostile.
 This is what the dearest measured costs at each draw, with its coverage computed
@@ -1817,7 +1831,7 @@ below was drawn three times at each of 8, 16, 32, 64, and 256 px, and at
 | Heaviest | Under what it lets out |
 |---|---|
 | Raster: glyphs 1554, 1555, 1562, and 1563 of Handjet | 1,8 times or more at the sizes of the table below, 1,6 at 16.384 px, and 1,2 at 65.536 px. From 78.700 px their walks pass their limit, and `.notdef` draws |
-| Colour picture: glyph 402 of Bitcount Grid Double Ink, 44 overlapping layers of gradients, at the settings that make it heaviest | 2,3 times or more from 8 to 1.480 px, and 1,3 at 2.048 |
+| Colour picture: glyph 408 of Bitcount Ink, 44 overlapping layers of gradients, at the settings that make it heaviest | 1,5 times or more from 8 to 512 px, 1,4 at 1.024 px, and 1,2 at 2.048 and 2.900 px |
 | Read of phantom points: glyph 380 of Geist Pixel, had it no `HVAR`, 8.281 units | 3,96 times |
 | Image of a real colour bitmap font: an 820 × 820 PNG of HarfBuzz's `sbix.ttf`, 54.202 bytes | 9,9 times, and 1,6 scaled to 4.096 × 4.096 pixels |
 
@@ -1865,9 +1879,9 @@ work fits it:
 | Paint fill limit | 2.101.248 | 3.162.112 | 5.308.416 | 9.699.328 | 38.797.312 | 202.375.168 | 1.611.661.312 |
 | COLR fill | 14,9 | 20,4 | 25,8 | 30,6 | 27,6 | 27,0 | 96,3 |
 | SVG stroke | 798,6 | 708,5 | 566,2 | 502,7 | 344,6 | 172,3 | 94,0 |
-| Picture limit | 4.390.912 | 4.980.736 | 7.340.032 | 16.777.216 | 205.520.896 | 1.073.741.824 | 1.073.741.824 |
-| Colour picture | 5,0 | 5,6 | 8,0 | 15,9 | 27,7 | 16,1 | 5,8 |
-| SVG picture | 400,4 | 304,9 | 178,4 | 95,2 | 110,8 | 36,7 | 1,3 |
+| Picture limit | 5.259.264 | 6.356.992 | 8.650.752 | 13.631.488 | 54.525.952 | 406.847.488 | 2.147.483.648 |
+| Colour picture | 6,0 | 7,2 | 9,4 | 12,9 | 7,4 | 6,1 | 11,5 |
+| SVG picture | 476,6 | 383,8 | 208,3 | 77,2 | 29,3 | 13,9 | 2,6 |
 
 | Row | What was drawn |
 |---|---|
@@ -1885,20 +1899,19 @@ limit 5,1 times and the raster drain 3,2 at 4.096 px.
 
 - **COLR fills** grow with the size until their picture passes 4.096 px a side,
   so 2.048, 3.072, and 3.584 px are measured too, with margins of 41,6; 60,1;
-  and 75,2. Against the picture's limit, 2³⁰ there and the smaller, the heaviest
-  has 62,4 at 3.584 px and 64,1 at 4.096.
+  and 75,2.
 - **SVG strokes** around a whole picture, as most of resvg's documents have for
   a frame, count each of its pixels: at 4.096 px the heaviest takes 17.149.760.
-  Against the picture's 2³⁰ there, its margin is 62,6.
-- **Pictures** from 591 px share the limit of 2³⁰. The test data's heaviest
-  glyphs, 2636 of Noto Color Emoji and 2461 of color-fonts' noto builds, take
-  763 million at 3.584 px, and pass 4.096 px a side at 4.096. None of
-  resvg's documents measured passes the limit.
+- **Pictures** of the test data's heaviest glyphs, 2636 of Noto Color Emoji and
+  2461 of color-fonts' noto builds, take 763 million pixel operations at
+  3.584 px, 2,8 times under the limit, and pass 4.096 px a side at 4.096. Of the
+  2.118 SVG files of a desktop none measured passes the limit up to 4.096 px,
+  where the heaviest keeps 1,2.
 - **The heaviest picture found** is glyph 408 of Bitcount Ink, 44 overlapping
   layers of gradients, with its like in five sister fonts. Its settings were
   searched from the default place, from random ones, and from the heaviest of
-  other sizes. It keeps 1,66 at 20 px, the least from 8 to 1.024 px, and 1,31 at
-  2.048, and passes the limit near 2.350 px.
+  other sizes. It keeps 2,1 or more from 8 to 512 px, 1,8 at 1.024, 1,6 at 2.048,
+  and 1,3 at 2.900, and passes 4.096 px a side from 2.914.
 - **Pictures not measured** do not fit the [layer memory](#limits-of-a-picture) in
   64 parts: no glyph's, and, of 1.776 documents, none at 2.048 px, 7 at 3.072,
   and 20 at 4.096, 18 of these with wide blurs.
@@ -2483,7 +2496,7 @@ light does. sRGB-encoded values are those that image files and screens hold. A
 | Group depth | 64 |
 | One group layer | The 4.096 × 4.096 pixels of [Codecs](codecs.md) |
 | Memory of the layers and images alive at once | 64 MiB, past which the picture draws in parts, at most 64. It counts the group layers and a filter's images, at 16 bytes a pixel of premultiplied `f32` colour, so 2²² layer pixels, what blurs work in, and the picture's images, each as its header declares it before it decodes, whether it decodes or not. It does not count the picture's own working surface, up to 256 MiB at 4.096 × 4.096 where a filter needs all of its rows; nor a shape's coverage, a byte for each pixel of the rows drawn at once; nor the shapes' lines. A pattern's tile or a filtered image, drawn before the picture, counts its layers beside the picture's images so far, its own among them, and of the surface it draws on what passes the s² pixels that the picture's own may take: only one exists at a time |
-| Pixel operations | 2²² + 3 × 2¹⁰ s², and at most 2³⁰, which it reaches from 591 px (`paint::max_work`). s is a COLR or SVG glyph's pixels per em, or the longer side of an SVG document's area, in whole pixels rounded up |
+| Pixel operations | 2²² + 2¹⁷ s + 2⁸ s², and at most 2³¹, which it reaches from 2.649 px (`paint::max_work`). s is a COLR or SVG glyph's pixels per em, or the longer side of an SVG document's area, in whole pixels rounded up |
 | Each fill's or clip's coverage | The paint [fill-work limit](#fill-work) of the size it draws at, 2²⁰ + 2¹⁷ s + 64 s² units |
 | Compiled COLR glyph | 64 MiB of ops, outline commands, flattened points, and colour stops |
 | Decoding work of a COLR glyph | 2²⁴ units, and no more than its picture's limit, which its drawing then shares |
@@ -2533,9 +2546,7 @@ much more it runs over. A picture is abandoned where a shape spans more than
 **A tile**, a piece of a picture that the caller draws by itself, has the limits
 of its own size, so that the tiles together stay within a fixed multiple of the
 whole's work. Wide blurs read far around a small tile, which can then pass its
-limit where the whole picture draws. With blurs of σ 31, 61, and 92 px merged in
-a picture of 1.024 px that they fill, 100 of its 4.096 tiles of 16 px do, and
-none of its tiles of 32 px.
+limit where the whole picture draws.
 
 **Pixel operations** count the parts below, all before anything is drawn:
 

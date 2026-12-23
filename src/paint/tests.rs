@@ -1110,13 +1110,13 @@ fn limits_abandon_the_picture() {
         execute(&ops, area(1, 1), Space::Linear, SIZE),
         Err(Error::Memory)
     );
-    // 2³⁰ pixel operations: a 1.024² picture's own surface and 1.022
-    // whole fills of it, which count more to read.
-    let ops: Vec<Op> = (0..1022).map(|_| whole()).collect();
-    assert!(execute(&ops, area(1024, 1024), Space::Linear, SIZE).is_ok());
-    let ops: Vec<Op> = (0..1023).map(|_| whole()).collect();
+    // 388 × 2²⁰ pixel operations at 1.024 px: a 1.024² picture's own surface
+    // and 386 whole fills of it, which count more to read.
+    let ops: Vec<Op> = (0..386).map(|_| whole()).collect();
+    assert!(execute(&ops, area(1024, 1024), Space::Linear, 1024.0).is_ok());
+    let ops: Vec<Op> = (0..387).map(|_| whole()).collect();
     assert_eq!(
-        execute(&ops, area(1024, 1024), Space::Linear, SIZE),
+        execute(&ops, area(1024, 1024), Space::Linear, 1024.0),
         Err(Error::Work)
     );
     // Unbalanced ops.
@@ -1145,7 +1145,7 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
     let zigzag = |n: i32| Shape {
         polygons: Polygons {
             points: (0..n)
-                .map(|i| [i * 6, if i % 2 == 0 { 0 } else { 1024 * 256 }])
+                .map(|i| [i * 5, if i % 2 == 0 { 0 } else { 1024 * 256 }])
                 .collect(),
             ends: vec![n as usize],
         },
@@ -1181,15 +1181,13 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
     let drawn = execute_spent(&[op], area(1024, 1024), Space::Linear, 16.0, &mut spent);
     assert_eq!(drawn, Err(Error::Fill));
     assert!((before..before + 1600).contains(&spent), "{spent}");
-    // 40.000 lines, 1,3 × 10⁹, pass the limit up to 3.196 px, as a clip
-    // too, and from there the picture's budget, the smaller, at any size.
-    assert!(walked(40_000) > max_fill_work(3196.0) && walked(40_000) > MAX_WORK);
-    assert_eq!(draw(zigzag(40_000), 2048.0), Err(Error::Fill));
-    for size in [4096.0, 1e6] {
-        assert_eq!(draw(zigzag(40_000), size), Err(Error::Work));
+    // 50.000 lines, 1,6 × 10⁹, pass the limit at any size, as a clip too.
+    for size in [2048.0, 4096.0, 1e6] {
+        assert!(walked(50_000) > max_fill_work(size));
+        assert_eq!(draw(zigzag(50_000), size), Err(Error::Fill));
     }
     let mut clipped = Group::new(Mode::SourceOver);
-    clipped.clip = Some(zigzag(40_000));
+    clipped.clip = Some(zigzag(50_000));
     let whole = fill(Paint::Solid([1.0; 4]));
     let ops = [Op::Push(clipped), whole, Op::Pop];
     assert_eq!(
@@ -1197,18 +1195,18 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
         Err(Error::Fill)
     );
     // Planning stops making lines once they pass the fill's limit.
-    let shape = zigzag(40_000);
+    let shape = zigzag(50_000);
     let mut out = Vec::new();
     let most = max_fill_work(16.0);
     assert_eq!(plan::lines(&shape, shape.pixels(), most, &mut out), None);
     assert!(out.len() < 1000, "{}", out.len());
     // Counted alone, within the picture, it takes what walking it takes and
-    // the pixels of the blocks that hold its 10 × 1.024 px bounds.
+    // the pixels of the blocks that hold its 8 × 1.024 px bounds.
     let op = Op::Fill {
         shape: Some(zigzag(400)),
         paint: Paint::Solid([1.0; 4]),
     };
-    assert_eq!(fill_work(&[op], area(1024, 1024)), walked(400) + 16 * 1024);
+    assert_eq!(fill_work(&[op], area(1024, 1024)), walked(400) + 8 * 1024);
 }
 
 #[test]
@@ -1585,23 +1583,34 @@ fn images_repeat_and_reflect_past_their_edges() {
 
 #[test]
 fn the_picture_limit_scales_with_its_size() {
-    assert_eq!(max_work(16.0), (1 << 22) + 256 * 3072);
+    assert_eq!(max_work(16.0), (1 << 22) + (16 << 17) + (256 << 8));
     assert_eq!(max_work(15.2), max_work(16.0));
     assert_eq!(max_work(f32::NAN), 1 << 22);
-    assert!(max_work(590.0) < MAX_WORK);
-    assert_eq!(max_work(591.0), MAX_WORK);
+    assert!(max_work(2648.0) < MAX_WORK);
+    assert_eq!(max_work(2649.0), MAX_WORK);
     assert_eq!(max_work(1e9), MAX_WORK);
-    // At 16 px a 64² picture takes its own surface and 1.205 whole fills
-    // of it, within 4.980.736 pixel operations, and not 1.206; at 1.024 px
+    // The heaviest picture known of a real font draws at each size with a
+    // quarter of its work to spare (`docs/design.md`, Margins of real fonts).
+    for (size, heaviest) in [
+        (8.0, 2_545_954),
+        (20.0, 3_264_032),
+        (256.0, 23_095_951),
+        (1024.0, 222_855_016),
+        (2900.0, 1_605_659_876),
+    ] {
+        assert!(max_work(size) > heaviest / 4 * 5, "{size}");
+    }
+    // At 16 px a 64² picture takes its own surface and 1.538 whole fills
+    // of it, within 6.356.992 pixel operations, and not 1.539; at 1.024 px
     // all.
     let whole = || fill(Paint::Solid([1.0; 4]));
     let fills = |n| (0..n).map(|_| whole()).collect::<Vec<Op>>();
     let drawn = |n, size| execute(&fills(n), area(64, 64), Space::Linear, size).map(|_| ());
-    assert_eq!(drawn(1205, 16.0), Ok(()));
-    assert_eq!(drawn(1206, 16.0), Err(Error::Work));
-    assert_eq!(drawn(1206, 1024.0), Ok(()));
+    assert_eq!(drawn(1538, 16.0), Ok(()));
+    assert_eq!(drawn(1539, 16.0), Err(Error::Work));
+    assert_eq!(drawn(1539, 1024.0), Ok(()));
     let taken = |n| work(&fills(n), area(64, 64), Space::Srgb, 1024.0, 0).unwrap();
-    assert!(taken(1205) <= max_work(16.0) && taken(1206) > max_work(16.0));
+    assert!(taken(1538) <= max_work(16.0) && taken(1539) > max_work(16.0));
     // A picture whose own surface passes it draws nothing.
     assert_eq!(
         execute(&[], area(4096, 4096), Space::Linear, 16.0).map(|_| ()),

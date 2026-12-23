@@ -126,13 +126,13 @@ pub fn has_color_glyph(face: &Face, glyph: u16) -> bool {
 }
 
 /// The pixel operations a colour picture drawn at `size` lets out of its
-/// face's [`Meter::Picture`] strain: three quarters of 2²² + 3 × 2¹⁰ s² for s
-/// its [`work_size`](crate::raster::work_size), so of its limit
-/// ([`paint::max_work`]) until that stops growing, and all of it from 682 px
-/// per em. O(1).
+/// face's [`Meter::Picture`] strain: three quarters of 2²² + 2¹⁷ s + 2⁸ s²
+/// for s its [`work_size`](crate::raster::work_size), so of its limit
+/// ([`paint::max_work`]) until that stops growing, and all of it from
+/// 3.096 px per em. O(1).
 pub fn drain(size: f32) -> u64 {
     let s = crate::raster::work_size(size);
-    paint::MAX_WORK.min(3 * ((1 << 20) + (3 << 8) * s * s))
+    paint::MAX_WORK.min(3 * ((1 << 20) + (1 << 15) * s + (1 << 6) * s * s))
 }
 
 /// Strains `face` by a colour picture of `size`: by the pixel operations of

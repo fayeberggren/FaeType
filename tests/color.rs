@@ -1234,7 +1234,7 @@ const FILL_MARGIN: u64 = 14;
 /// The sizes the picture check draws at, in pixels per em, and the margin
 /// every real picture keeps under [`paint::max_work`] up to 1.024 px.
 const PICTURE_SIZES: [f32; 8] = [8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 2048.0, 4096.0];
-const PICTURE_MARGIN: u64 = 5;
+const PICTURE_MARGIN: u64 = 6;
 
 /// HarfBuzz's SVG-in-OpenType test fonts, under `target/data/`, whose
 /// glyphs the picture check draws too.

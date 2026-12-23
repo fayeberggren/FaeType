@@ -79,9 +79,9 @@ pub const MAX_SIDE: u32 = crate::image::MAX_DIMENSION;
 pub const MEMORY: u64 = 64 << 20;
 
 /// The most pixel operations one picture may take at any size, the cap of
-/// [`max_work`]: 2³⁰, a template choice, about 64 passes over a picture of
+/// [`max_work`]: 2³¹, a template choice, 128 passes over a picture of
 /// [`MAX_SIDE`]² pixels.
-pub const MAX_WORK: u64 = 1 << 30;
+pub const MAX_WORK: u64 = 1 << 31;
 
 /// The most pixel operations one picture drawn at `size` may take, counted
 /// before it draws, each at most about 100 instructions with AVX2, but for
@@ -99,21 +99,20 @@ pub const MAX_WORK: u64 = 1 << 30;
 ///   and more of a gradient that repeats or has many stops;
 /// - what its filters take ([`filter`]).
 ///
-/// 2²² + 3 × 2¹⁰ s² for s its [`crate::raster::work_size`], at most
-/// [`MAX_WORK`], which it reaches from 591 px. The floor covers a detailed
-/// picture's many line walks at small sizes, and 3 × 2¹⁰ s² a glyph of dozens
-/// of overlapping gradients. O(1).
+/// 2²² + 2¹⁷ s + 2⁸ s² for s its [`crate::raster::work_size`], at most
+/// [`MAX_WORK`], which it reaches from 2.649 px. The floor covers a detailed
+/// picture's many lines at small sizes, 2¹⁷ s the walks along them, and
+/// 2⁸ s² the pixels of dozens of overlapping gradients. O(1).
 pub fn max_work(size: f32) -> u64 {
     let s = crate::raster::work_size(size);
-    MAX_WORK.min((1 << 22) + (3 << 10) * s * s)
+    MAX_WORK.min((1 << 22) + (1 << 17) * s + (1 << 8) * s * s)
 }
 
 /// The most work the coverage of one fill or clip of a picture drawn at
 /// `size` may take, counted before it draws: 2²⁰ + 2¹⁷ s + 64 s² for s its
 /// [`crate::raster::work_size`], [`crate::raster::max_work`] of the size
 /// but for its cells, of which a picture may span 2 em a side, so four
-/// times as many. From 3.197 px it passes the picture's own limit
-/// ([`max_work`]), which then bounds a fill instead. O(1).
+/// times as many. O(1).
 pub fn max_fill_work(size: f32) -> u64 {
     let s = crate::raster::work_size(size);
     crate::raster::max_work(size) + 48 * s * s
