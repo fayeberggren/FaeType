@@ -87,8 +87,6 @@ pub struct Face {
     /// up from 1 over the process, so no other face takes it, even once this
     /// one is dropped.
     id: u64,
-    /// A bundled face, whose overlap flags cannot be trusted.
-    bundled: bool,
     pub head: Head,
     pub glyph_count: u16,
     pub hhea: Header,
@@ -220,14 +218,6 @@ impl Face {
         }
     }
 
-    /// A bundled face: face 0 of static bytes, whose glyphs always take
-    /// the overlap test. O(as for [`Face::parse`]).
-    pub fn bundled(data: &'static [u8]) -> Result<Face> {
-        let mut face = Face::parse(Cow::Borrowed(data), 0)?;
-        face.bundled = true;
-        Ok(face)
-    }
-
     /// Reads and checks the tables. O(log t + r + a × i + s + c + f) for t
     /// tables, r `cmap` encoding records, a axes and i named instances of
     /// `fvar`, s bytes of `STAT`, and c DICT bytes and f fonts of a CFF table.
@@ -304,7 +294,6 @@ impl Face {
             data,
             directory,
             id: 0,
-            bundled: false,
             head,
             glyph_count,
             hhea,
@@ -669,7 +658,7 @@ pub struct Scratch {
     scaled: Option<(Weak<Instance>, u32, Option<usize>, fit::ScaledStyle)>,
     /// The last outline load's decoder work.
     work: u64,
-    sweep: Sweep,
+    pub(crate) sweep: Sweep,
     /// The strips of the last raster larger than an atlas entry.
     tiling: Tiling,
 }
@@ -1697,36 +1686,6 @@ impl FaceInstance {
         drawn
     }
 
-    /// Whether the path renderer supersamples `polygons`, the flattening
-    /// of an outline `info` describes: the [overlap flag](super::overlap)
-    /// of its entry. O(as for [`Sweep::overlaps`]) when the overlap test
-    /// decides it, else O(1).
-    pub fn overlap(&self, info: Info, polygons: &Polygons) -> bool {
-        self.overlap_within(info, polygons, u64::MAX, &mut Scratch::default())
-            .0
-    }
-
-    /// [`FaceInstance::overlap`] with the overlap test within `limit`
-    /// ([`Sweep::overlaps`]), and the work the test spent, 0 when it does
-    /// not run. O(as for [`Sweep::overlaps`]) when it runs, else O(1).
-    pub fn overlap_within(
-        &self,
-        info: Info,
-        polygons: &Polygons,
-        limit: u64,
-        scratch: &mut Scratch,
-    ) -> (bool, u64) {
-        let face = &self.0.face;
-        let mut test = || scratch.sweep.overlaps(polygons, limit);
-        match info.kind {
-            _ if face.bundled => test(),
-            Kind::Glyf { .. } if info.overlap_flag => (true, 0),
-            Kind::Glyf { components } if !face.fvar.axes.is_empty() || components >= 2 => test(),
-            Kind::Cff2 => test(),
-            Kind::Glyf { .. } | Kind::Cff => (false, 0),
-        }
-    }
-
     /// The coverage lines of `glyph` at `size` device pixels per em, its
     /// pen at `phase` device pixels right of and below a whole pixel,
     /// appended to `lines`, relative to its raster's corner and four times
@@ -1788,7 +1747,7 @@ impl FaceInstance {
             scratch,
             &mut polygons,
         );
-        let drawn = info.and_then(|info| self.fill(info, &polygons, size, scratch, lines));
+        let drawn = info.and_then(|_| Self::fill(&polygons, size, scratch, lines));
         scratch.polygons = polygons;
         drawn.inspect_err(|&error| {
             lines.truncate(start);
@@ -1797,15 +1756,13 @@ impl FaceInstance {
     }
 
     /// The coverage lines and raster of `polygons`, the flattening of an
-    /// outline `info` describes, at `size` px per em, appended to `lines`;
-    /// an error when filling them would pass [`max_fill`], or walking them
+    /// outline at `size` px per em, the lines appended to `lines`; an error
+    /// when filling them would pass [`max_fill`], or walking them
     /// [`raster::max_work`], which `scratch` counts for a raster larger than
     /// an atlas entry. O(s + k log k + min(f, l)) for s points, k of them
     /// extrema of their contours, the fill's f units of work, and the limit
     /// l.
     fn fill(
-        &self,
-        info: Info,
         polygons: &Polygons,
         size: f32,
         scratch: &mut Scratch,
@@ -1828,7 +1785,7 @@ impl FaceInstance {
             width: (right - left) as u32,
             height: (bottom - top) as u32,
         };
-        let (overlap, _) = self.overlap_within(info, polygons, u64::MAX, scratch);
+        let (overlap, _) = scratch.sweep.overlaps(polygons, u64::MAX);
         let factor = if overlap { SUPERSAMPLE as i32 } else { 1 };
         let start = lines.len();
         let over = Error::Limit("fill work");
@@ -2561,7 +2518,7 @@ pub mod tests {
     }
 
     #[test]
-    fn rasters_glyphs_at_a_size_and_phase_and_tests_composites_for_overlap() {
+    fn rasters_glyphs_at_a_size_and_phase_and_tests_them_for_overlap() {
         let face = instance(font());
         assert_eq!(face.glyph('A'), Some(1));
         assert_eq!(face.glyph('D'), None);
@@ -2620,6 +2577,47 @@ pub mod tests {
             face.raster(0, 10.0, [0.0, 0.0], Mode::None, &mut scratch, &mut lines),
             None
         );
+    }
+
+    #[test]
+    fn tests_every_outline_for_overlap_whatever_its_table_and_flags() {
+        let apart = square();
+        let across = |flag| {
+            let at = |v: i16| vec![(v, v, true), (v, v + 100, true), (v + 100, v, true)];
+            simple_glyph(&[at(0), at(20)], flag)
+        };
+        let flagged = simple_glyph(&[vec![(0, 0, true), (0, 100, true), (100, 0, true)]], true);
+        let glyf = instance(font_of(&[apart, flagged, across(false), across(true)]));
+        // Charstrings of one square, and of two that overlap.
+        let n = |v: i32| (v + 139) as u8;
+        let square = |x, y| {
+            let sides = [n(100), n(0), n(0), n(100), n(-100), n(0), 5];
+            [[n(x), n(y), 21].as_slice(), &sides].concat()
+        };
+        let one = [square(0, 0), vec![14]].concat();
+        let two = [square(0, 0), square(50, -50), vec![14]].concat();
+        let cff = instance(cff_font(&[vec![14], one, two]));
+        let mut scratch = Scratch::default();
+        for (face, glyph, overlap) in [
+            (&glyf, 0, false),
+            (&glyf, 1, false),
+            (&glyf, 2, true),
+            (&glyf, 3, true),
+            (&cff, 1, false),
+            (&cff, 2, true),
+        ] {
+            let drawn = face
+                .raster(
+                    glyph,
+                    50.0,
+                    [0.0; 2],
+                    Mode::None,
+                    &mut scratch,
+                    &mut Vec::new(),
+                )
+                .unwrap();
+            assert_eq!(drawn.overlap, overlap, "glyph {glyph}");
+        }
     }
 
     #[test]
@@ -2756,13 +2754,14 @@ pub mod tests {
 
     #[test]
     fn a_fill_whose_strips_pass_the_size_limit_draws_notdef() {
-        // Glyph 1: 2.560 squares of 10 units, 250 apart, overlap-flagged,
-        // so supersampled: at 64 px per em each takes a 16 px tile of its
-        // own, and their 2.560 tiles resolve 4.096 cells each, past the
-        // limit there, though walking their lines takes far less; .notdef
-        // a square.
+        // Glyph 1: 2.560 squares of 10 units, 250 apart, one of them twice,
+        // so the glyph overlaps and is supersampled: at 64 px per em each
+        // place takes a 16 px tile of its own, and their 2.560 tiles
+        // resolve 4.096 cells each, past the limit there, though walking
+        // their lines takes far less; .notdef a square.
         let squares: Vec<Vec<(i16, i16, bool)>> = (0..64i16)
             .flat_map(|i| (0..40i16).map(move |j| (100 + 250 * i, -15_900 + 250 * j)))
+            .chain([(100, -15_900)])
             .map(|(x, y)| {
                 vec![
                     (x, y, true),
@@ -2772,7 +2771,7 @@ pub mod tests {
                 ]
             })
             .collect();
-        let face = instance(font_of(&[square(), simple_glyph(&squares, true)]));
+        let face = instance(font_of(&[square(), simple_glyph(&squares, false)]));
         let mut scratch = Scratch::default();
         let mut polygons = Polygons::default();
         let at = [0.064, 0.0, 0.0, -0.064, 0.0, 0.0];
@@ -2818,8 +2817,8 @@ pub mod tests {
     #[test]
     fn a_fill_past_its_size_limit_draws_notdef_within_its_limit() {
         // Glyph 1: a zigzag of 20.000 lines 15 em wide, between 16 em
-        // below the baseline and 16 em above it, overlap-flagged, so
-        // supersampled: at 16 px per em each line crosses 2.048 raster rows
+        // below the baseline and 16 em above it, which crosses itself, so
+        // it is supersampled: at 16 px per em each line crosses 2.048 raster rows
         // in two pieces, 16.416 units, 3,3 × 10⁸ in all, 104 times the
         // limit there; glyph 2 the first 100 of those lines; .notdef a
         // square.
@@ -2836,8 +2835,8 @@ pub mod tests {
         };
         let face = instance(font_of(&[
             square(),
-            simple_glyph(&[zigzag(20_000)], true),
-            simple_glyph(&[zigzag(100)], true),
+            simple_glyph(&[zigzag(20_000)], false),
+            simple_glyph(&[zigzag(100)], false),
         ]));
         let mut scratch = Scratch::default();
         let mut polygons = Polygons::default();

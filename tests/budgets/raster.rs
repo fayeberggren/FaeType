@@ -27,15 +27,16 @@ const REPETITIONS: usize = 10;
 /// The four horizontal subpixel phases glyphs are drawn at.
 const PHASES: [f32; 4] = [0.0, 0.25, 0.5, 0.75];
 
-/// Latin faces whose glyphs the overlap decision leaves unflagged: a
-/// `glyf` face without variations or overlap flags, and a CFF face.
-const UNFLAGGED_FACES: [&str; 2] = [
+/// Latin faces whose glyphs' contours lie apart: a `glyf` face and a CFF
+/// face.
+const APART_FACES: [&str; 2] = [
     "harfbuzz/test/api/fonts/OpenSans-Regular.ttf",
     "harfbuzz/test/api/fonts/SourceSansPro-Regular.otf",
 ];
 
-/// Noto Sans Bold sets `OVERLAP_SIMPLE` on 4.629 of its 4.664 glyphs.
-const FLAGGED_FACE: &str = "harfbuzz/test/api/fonts/NotoSans-Bold.ttf";
+/// A face with overlapping contours in 19 of its 52 Latin letters.
+const OVERLAPPING_FACE: &str =
+    "harfbuzz/test/shape/data/text-rendering-tests/fonts/Selawik-variable.ttf";
 
 /// The faces searched for glyphs of the overlap row's shape.
 const OVERLAP_FACES: [&str; 5] = [
@@ -151,11 +152,11 @@ fn latin_rasters(
 }
 
 pub fn raster_latin(data: &Path, counter: &Counter) -> Result<Measured, String> {
-    latin_rasters(data, counter, &UNFLAGGED_FACES, false)
+    latin_rasters(data, counter, &APART_FACES, false)
 }
 
 pub fn raster_flagged(data: &Path, counter: &Counter) -> Result<Measured, String> {
-    latin_rasters(data, counter, &[FLAGGED_FACE], true)
+    latin_rasters(data, counter, &[OVERLAPPING_FACE], true)
 }
 
 /// The transform from `instance`'s font units to `size` device pixels per
@@ -341,7 +342,7 @@ pub fn strips(data: &Path, counter: &Counter) -> Result<Measured, String> {
     let (mut batch, mut cpu) = (RasterBatch::default(), CpuRasterizer::default());
     let mut out = Vec::new();
     let mut count = 0;
-    for path in UNFLAGGED_FACES {
+    for path in APART_FACES {
         let instance = FaceInstance::new(face(data, path)?, &[]);
         for glyph in latin_glyphs(instance.face()) {
             let mut sample = |recorder: &mut Recorder| -> Option<usize> {
@@ -394,7 +395,7 @@ pub fn strips(data: &Path, counter: &Counter) -> Result<Measured, String> {
     Ok(recorder.finish(format!(
         "{} glyphs of the Latin sentences in {} at 512 px, {REPETITIONS} times each",
         number(count),
-        UNFLAGGED_FACES.join(", ")
+        APART_FACES.join(", ")
     )))
 }
 
@@ -416,7 +417,7 @@ pub fn gpu_cpu_side(data: &Path, counter: &Counter) -> Result<Measured, String> 
         Vec::new(),
     );
     let mut frames = 0;
-    for path in UNFLAGGED_FACES {
+    for path in APART_FACES {
         let instance = FaceInstance::new(face(data, path)?, &[]);
         for sentence in LATIN {
             for phase in PHASES {
@@ -432,7 +433,7 @@ pub fn gpu_cpu_side(data: &Path, counter: &Counter) -> Result<Measured, String> 
                     seen.push(glyph);
                     let mut commands = Vec::new();
                     let transform = device(&instance, 16.0, phase);
-                    let info = instance
+                    instance
                         .outline(glyph, transform, &mut scratch, &mut commands)
                         .map_err(|error| format!("{path} glyph {glyph}: {error}"))?;
                     polygons.clear();
@@ -440,7 +441,8 @@ pub fn gpu_cpu_side(data: &Path, counter: &Counter) -> Result<Measured, String> 
                     if polygons.points.is_empty() {
                         continue;
                     }
-                    glyphs.push((commands, instance.overlap(info, &polygons)));
+                    let (overlap, _) = Sweep::default().overlaps(&polygons, u64::MAX);
+                    glyphs.push((commands, overlap));
                 }
                 let mut frame = |recorder: &mut Recorder| {
                     batch.clear();
@@ -503,7 +505,7 @@ pub fn gpu_cpu_side(data: &Path, counter: &Counter) -> Result<Measured, String> 
         "{} frames, each a Latin sentence's distinct glyphs at 16 px and one phase in {}, \
          {REPETITIONS} times each",
         number(frames),
-        UNFLAGGED_FACES.join(", ")
+        APART_FACES.join(", ")
     )))
 }
 

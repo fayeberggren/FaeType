@@ -917,7 +917,7 @@ fn check_fill(
         format!("{}: {error} at {} px per em", what(), number(size))
     };
     let mut commands = Vec::new();
-    let info = instance
+    instance
         .outline(glyph, transform, scratch, &mut commands)
         .map_err(|error| failed(&error))?;
     let mut polygons = Polygons::default();
@@ -946,7 +946,7 @@ fn check_fill(
     if width == 0 || height == 0 {
         return Ok(());
     }
-    let (overlap, _) = instance.overlap_within(info, &polygons, u64::MAX, scratch);
+    let (overlap, _) = Sweep::default().overlaps(&polygons, u64::MAX);
     let factor = if overlap {
         raster::SUPERSAMPLE as i32
     } else {

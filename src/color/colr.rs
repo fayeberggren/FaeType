@@ -51,7 +51,7 @@ use std::ops::Range;
 use super::{ColorPicture, Error, Rendered, Style};
 use crate::face::{Face, FaceInstance, Scratch};
 use crate::flatten::{self, Polygons};
-use crate::outline::{self, Command, IDENTITY, Info, Point};
+use crate::outline::{self, Command, IDENTITY, Point};
 use crate::paint::{
     self, Affine, Color, ColorLine, Extend, Group, Interpolation, Linear, MAX_SIDE, Mode, Op,
     Paint, Radial, Shape, Space, Stop, Sweep, apply, multiply,
@@ -447,7 +447,6 @@ struct Outline {
     commands: Range<usize>,
     /// The magnitudes its points' x and y reach.
     reach: Point,
-    info: Info,
     /// The overlap decision, once its first drawn flattening has taken it.
     overlap: Option<bool>,
 }
@@ -814,10 +813,9 @@ impl Compiler<'_, '_> {
             self.spend(self.scratch.work())?;
             let commands = start..self.commands.len();
             self.charge(size_of::<Command>() * commands.len())?;
-            let outline = loaded.map(|info| Outline {
+            let outline = loaded.map(|_| Outline {
                 reach: reach(&self.commands[commands.clone()]),
                 commands,
-                info,
                 overlap: None,
             });
             self.outlines.insert(glyph, outline);
@@ -825,7 +823,7 @@ impl Compiler<'_, '_> {
         let Some(kept) = &self.outlines[&glyph] else {
             return Ok(None);
         };
-        let (info, overlap, commands) = (kept.info, kept.overlap, kept.commands.clone());
+        let (overlap, commands) = (kept.overlap, kept.commands.clone());
         let [x, y] = kept.reach;
         // Each visit transforms the commands and samples their flattening
         // anew.
@@ -880,9 +878,7 @@ impl Compiler<'_, '_> {
             Some(overlap) => overlap,
             None => {
                 let left = self.limit.saturating_sub(self.work);
-                let (overlap, spent) =
-                    self.instance
-                        .overlap_within(info, &polygons, left, self.scratch);
+                let (overlap, spent) = self.scratch.sweep.overlaps(&polygons, left);
                 self.spend(spent)?;
                 if let Some(Some(outline)) = self.outlines.get_mut(&glyph) {
                     outline.overlap = Some(overlap);

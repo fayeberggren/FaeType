@@ -1,6 +1,7 @@
 //! The faces the unit tests open: Comic Mono Regular and Bold, then Comic
 //! Neue Regular and Bold, from `tests/fonts/` (`THIRD-PARTY.txt`).
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::face::Face;
@@ -13,5 +14,5 @@ pub(crate) fn bundled() -> [Arc<Face>; 4] {
         include_bytes!("../tests/fonts/ComicNeue-Regular.ttf"),
         include_bytes!("../tests/fonts/ComicNeue-Bold.ttf"),
     ]
-    .map(|data| Arc::new(Face::bundled(data).expect("the test fonts parse")))
+    .map(|data| Arc::new(Face::parse(Cow::Borrowed(data), 0).expect("the test fonts parse")))
 }

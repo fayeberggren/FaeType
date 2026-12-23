@@ -80,13 +80,10 @@ pub fn work_size(size: f32) -> u64 {
 /// s times its em's, and the cells of a raster as large as its em, which
 /// fits an atlas entry, with s², supersampled 16 s²; the floor covers the
 /// many lines of a detailed glyph at small sizes. The heaviest glyph of the
-/// test data's real fonts takes, at 8, 16, 32, 64, 256, 1.024, and 4.096 px
-/// per em, 153.180, 168.480, 293.984, 669.176, 4.215.584, 18.187.120, and
-/// 75.078.880 (Selawik's glyph 383, overlap-flagged, 2.552 × 2.988 px),
-/// margins of 13,7; 18,7; 17,9; 14,2; 8,5; 8,4; and 10,7. At 16 px a raster
-/// just within the limit takes about 9,5 × 10⁶ instructions to draw, and
-/// the count of one past it stops at the line that passes it, before any
-/// job runs. O(1).
+/// test data's real fonts stays 8 times or more below it
+/// (`docs/design.md`, Margins of real fonts). At 16 px a raster just within
+/// the limit takes about 9,5 × 10⁶ instructions to draw, and the count of
+/// one past it stops at the line that passes it, before any job runs. O(1).
 pub fn max_work(size: f32) -> u64 {
     let s = work_size(size);
     (1 << 20) + (1 << 17) * s + 16 * s * s

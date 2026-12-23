@@ -103,7 +103,7 @@ Each part is built, in the module named here.
 | SVG | `svg` | Parser, style, renderer, filters, lists of a document's shapes, and SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) |
 | Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) |
-| Budgets | `tests/budgets/` | A benchmark of every row of the table in [Budgets](#budgets), its check, and the budget file `tests/data/budgets.txt` with measurements at all four CPU levels, but at the x86-64 ones only for shaping, its cache, a keystroke, the overlap test, and the label in a generic family |
+| Budgets | `tests/budgets/` | A benchmark of every row of the table in [Budgets](#budgets), its check, and the budget file `tests/data/budgets.txt` with measurements at all four CPU levels, but at the x86-64 ones only for the rows that [Budgets](#budgets) names |
 
 ## Conformance
 
@@ -1402,7 +1402,7 @@ comes first, as in Fontconfig.
 
 | Step | FæType | Caller |
 |---|---|---|
-| Warm start | A `FontCollection` loads from a valid index cache within the warm-start budget | Opens the faces it embeds with `Face::bundled` |
+| Warm start | A `FontCollection` loads from a valid index cache within the warm-start budget | Opens the faces it embeds |
 | Scan | Without a valid index, a scan builds a new `FontCollection`. It blocks until done | Runs the scan on its own thread. Until it ends, runs that need a system face draw `.notdef`. Then the caller swaps in the new collection, and reshapes and repaints the affected paragraphs |
 | Rescan | A `Watcher` scans, and watches what it finds (below). Its rescan looks only where something changed, and gives a new collection if anything did | Polls the watcher's file descriptor in its event loop. When the watcher reports a change, runs its rescan on its own thread, with the descriptor out of the loop meanwhile |
 
@@ -1915,15 +1915,15 @@ work fits it:
 | Size, px | 8 | 16 | 32 | 64 | 256 | 1.024 | 4.096 |
 |---|---|---|---|---|---|---|---|
 | Glyph limit | 2.098.176 | 3.149.824 | 5.259.264 | 9.502.720 | 35.651.584 | 152.043.520 | 806.354.944 |
-| Glyph | 13,7 | 18,7 | 17,5 | 13,3 | 8,0 | 8,2 | 10,6 |
+| Glyph | 13,6 | 18,7 | 17,5 | 13,3 | 8,0 | 8,2 | 10,6 |
 | Stroke, against 4 × the glyph limit | 7,3 | 8,1 | 8,8 | 9,8 | 11,9 | 12,5 | 13,7 |
 | Flattening cap | 131.136 | 196.864 | 328.704 | 593.920 | 2.097.152 | 2.097.152 | 2.097.152 |
 | Raster's flattening | 14,6 | 21,7 | 34,1 | 46,9 | 104,6 | 59,2 | 32,2 |
 | Paint fill limit | 2.101.248 | 3.162.112 | 5.308.416 | 9.699.328 | 38.797.312 | 202.375.168 | 1.611.661.312 |
-| COLR fill | 14,9 | 20,4 | 25,8 | 30,6 | 27,6 | 27,0 | 96,3 |
+| COLR fill | 14,8 | 20,4 | 25,8 | 30,6 | 27,6 | 27,0 | 96,3 |
 | SVG stroke | 798,6 | 708,5 | 566,2 | 502,7 | 344,6 | 172,3 | 94,0 |
 | Picture limit | 5.259.264 | 6.356.992 | 8.650.752 | 13.631.488 | 54.525.952 | 406.847.488 | 2.147.483.648 |
-| Colour picture | 6,0 | 7,2 | 9,4 | 12,9 | 7,4 | 6,1 | 11,5 |
+| Colour picture | 5,8 | 6,9 | 8,8 | 11,0 | 7,4 | 6,1 | 11,5 |
 | SVG picture | 476,6 | 383,8 | 208,3 | 77,2 | 29,3 | 13,9 | 2,8 |
 
 | Row | What was drawn |
@@ -2090,12 +2090,15 @@ that decision, its `overlap` flag, when it is created:
 
 | Outline | Flag |
 |---|---|
-| TrueType simple glyph with `OVERLAP_SIMPLE` (bit 6) in its first point flag, or composite with `OVERLAP_COMPOUND` (`0x0400`) on any component | Set |
+| A glyph, or an SVG path fill with `nonzero` | The overlap test below |
+| An SVG path fill with `evenodd` | Set |
 | Stroker output, whose joins and caps overlap by construction | Set |
-| SVG path fill with `fill-rule: evenodd` | Set |
-| Any other `glyf` outline of a face with `fvar`, a composite of two or more components, a CFF2 outline, or an SVG path fill with `nonzero` | The overlap test below |
-| A glyph of a face opened with `Face::bundled`, the static bytes that a caller embeds | The overlap test below, since the flags of embedded faces are not trusted. FontForge's Embolden made Comic Mono Bold with crossing contours in 15 glyphs, among them `K`, `Q`, and `m`, at every flattening density, and with no flag set |
-| Any other simple `glyf` outline of a face without `fvar` and without the flags, or CFF version 1 | Clear |
+
+A font's own marks do not count: `OVERLAP_SIMPLE` on a glyph's first point and
+`OVERLAP_COMPOUND` on a component. Fonts leave them out where contours overlap,
+as Symbols Nerd Font does on 2.546 of its icons, and set them where none do, as
+Noto Sans Bold does on its Latin letters. Untested, those icons would be up to
+208 of 255 steps off at 16 px.
 
 A flagged outline runs steps 3 and 4 with the device transform scaled by 4 on
 both axes. Each 4 × 4 block of resolved values is averaged into its pixel,
@@ -3227,10 +3230,11 @@ The limits on an outline glyph are:
 A budget is the most instructions that an operation may retire, at P99: 99 of
 100 samples take no more. Every row of the table at the end of this section is
 measured, shaping Devanagari and Arabic apart. That makes 26 measurements per
-CPU level, x86-64 and AArch64, but for shaping, its cache, a keystroke, the
-overlap test, and the label in a generic family on AArch64, which have none.
-Each is within its ceiling, but for a face's first two runs, which are over it
-in every script.
+CPU level on x86-64. On AArch64 these have none: shaping and its cache, a
+keystroke, a Latin and an overlap-flagged glyph, the overlap test, the
+sparse-strip fill, the emoji, and the label in a generic family. Each is within
+its ceiling, but for a face's first two runs, which are over it in every
+script.
 
 **CPU levels.** A CPU level is the set of instructions that a build may use:
 
@@ -3331,11 +3335,11 @@ multiple of its ceiling at that CPU level:
 | Typing a letter into a long Latin text | 2.500 per cluster of its paragraph | — | within (0,9 ×) | within (0,9 ×) | not measured | not measured |
 | Atlas hit (`GlyphCache::find`) | 120 per glyph | — | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) |
 | Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0,5 ×) | within (0,5 ×) | within (0,4 ×) | within (0,4 ×) |
-| CPU rasterisation, 16 px Latin glyph, greyscale | 48.000 | 55.000 | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) |
-| CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110.000 | 140.000 | within (0,3 ×) | within (0,3 ×) | within (0,3 ×) | within (0,2 ×) |
+| CPU rasterisation, 16 px Latin glyph, greyscale | 48.000 | 55.000 | within (0,7 ×) | within (0,7 ×) | not measured | not measured |
+| CPU rasterisation, 16 px overlap-flagged glyph, greyscale | 110.000 | 140.000 | within (0,4 ×) | within (0,3 ×) | not measured | not measured |
 | Overlap test, 16 px glyph, 120 segments, 3 contours | 33.000 | 37.000 | within (0,9 ×) | within (0,8 ×) | not measured | not measured |
 | Stroke and rasterise a 24 px centre-line icon (overlap-flagged) | 190.000 | 200.000 | within (0,5 ×) | within (0,5 ×) | within (0,6 ×) | within (0,6 ×) |
-| Sparse-strip fill, 512 px glyph | 450.000 | 600.000 | within (0,9 ×) | within (0,7 ×) | within (0,8 ×) | within (0,6 ×) |
+| Sparse-strip fill, 512 px glyph | 450.000 | 600.000 | within (0,93 ×) | within (0,8 ×) | not measured | not measured |
 | GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the overlap test | 4.000 per glyph | — | within (0,7 ×) | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) |
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling | No ceiling | No ceiling |
 | `MATH` constant or kern lookup | 200 | — | within (0,8 ×) | within (0,9 ×) | within (0,9 ×) | within (0,9 ×) |

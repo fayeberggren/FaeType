@@ -89,6 +89,7 @@ use faetype::color::{self, ColorPicture, Rendered, Style};
 use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::flatten::Polygons;
 use faetype::image::color::{srgb_decode, srgb_encode};
+use faetype::overlap::Sweep;
 use faetype::paint;
 use faetype::tables::Tag;
 use faetype::tables::colr::{self, ColorIndex, ColorLine, Colr, Paint};
@@ -604,11 +605,10 @@ impl Evaluation<'_> {
     fn glyph_coverage(&mut self, glyph: u16, m: &Affine) -> Option<Vec<f64>> {
         let mut polygons = Polygons::default();
         let t = m.map(|v| v as f32);
-        let info = self
-            .instance
+        self.instance
             .polygons(glyph, t, &mut self.scratch, &mut polygons)
             .ok()?;
-        let supersample = !polygons.points.is_empty() && self.instance.overlap(info, &polygons);
+        let (supersample, _) = Sweep::default().overlaps(&polygons, u64::MAX);
         Some(self.cover(&polygons, supersample))
     }
 
@@ -1230,7 +1230,7 @@ const FILL_MARGIN: u64 = 14;
 /// The sizes the picture check draws at, in pixels per em, and the margin
 /// every real picture keeps under [`paint::max_work`] up to 1.024 px.
 const PICTURE_SIZES: [f32; 8] = [8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 2048.0, 4096.0];
-const PICTURE_MARGIN: u64 = 6;
+const PICTURE_MARGIN: u64 = 5;
 
 /// HarfBuzz's SVG-in-OpenType test fonts, under `target/data/`, whose
 /// glyphs the picture check draws too.

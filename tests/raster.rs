@@ -13,10 +13,8 @@
 //! at the default location, unfitted and grid-fitted, and at each axis's
 //! extremes, each named instance, and [`places::INSIDE`] places inside the
 //! design space. A glyph that the overlap test clears must match without an
-//! allowance, so the test may not miss an overlap. A glyph that
-//! `docs/design.md` (Overlapping contours) leaves unflagged without the
-//! test, though its contours overlap, is counted and not compared. So is
-//! one whose lines repeat an earlier glyph's or location's of its face.
+//! allowance, so the test may not miss an overlap. One whose lines repeat an
+//! earlier glyph's or location's of its face is counted and not compared.
 //!
 //! A set that is absent prints "not run".
 
@@ -40,7 +38,7 @@ use faetype::fit::Mode;
 use faetype::flatten::{Polygons, flatten};
 use faetype::outline::Command;
 use faetype::overlap::Sweep;
-use faetype::raster::{self, FillRule, Line, UNIT};
+use faetype::raster::{self, FillRule, UNIT};
 
 use common::number;
 
@@ -177,23 +175,8 @@ fn shape(seed: u64) -> Result<usize, String> {
 struct Glyphs {
     flagged: usize,
     cleared: usize,
-    untested: usize,
     repeated: usize,
     failed: Vec<String>,
-}
-
-/// The contours that `lines`, each contour's from its first point back to
-/// it, go round. O(n).
-fn polygons(lines: &[Line]) -> Polygons {
-    let (mut polygons, mut first) = (Polygons::default(), 0);
-    for (index, line) in lines.iter().enumerate() {
-        polygons.points.push([line.x0, line.y0]);
-        if (line.x1, line.y1) == (lines[first].x0, lines[first].y0) {
-            first = index + 1;
-            polygons.ends.push(first);
-        }
-    }
-    polygons
 }
 
 /// Every glyph of the font file at `path`, named `name`. O(f × l × g ×
@@ -203,7 +186,7 @@ fn glyphs(path: &Path, name: &str) -> Glyphs {
     let data = fs::read(path).unwrap();
     let faces = faetype::container::faces(&data).unwrap_or(1);
     let data: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(data);
-    let (mut scratch, mut sweep, mut lines) = (Scratch::default(), Sweep::default(), Vec::new());
+    let (mut scratch, mut lines) = (Scratch::default(), Vec::new());
     for index in 0..faces {
         let Ok(face) = Face::parse_shared(data.clone(), index) else {
             continue;
@@ -232,9 +215,6 @@ fn glyphs(path: &Path, name: &str) -> Glyphs {
                 }
                 if drawn.overlap {
                     out.flagged += 1;
-                } else if sweep.overlaps(&polygons(&lines), u64::MAX).0 {
-                    out.untested += 1;
-                    continue;
                 } else {
                     out.cleared += 1;
                 }
@@ -284,7 +264,6 @@ fn main() -> ExitCode {
     }) {
         all.flagged += own.flagged;
         all.cleared += own.cleared;
-        all.untested += own.untested;
         all.repeated += own.repeated;
         failed.extend(own.failed);
     }
@@ -293,12 +272,11 @@ fn main() -> ExitCode {
     }
     println!(
         "raster: {} rasters of shapes, {} glyphs flagged, and {} cleared compared, {} failed; {} \
-         glyphs overlap without a flag or test, and {} repeat another",
+         glyphs repeat another",
         number(shapes),
         number(all.flagged),
         number(all.cleared),
         number(failed.len()),
-        number(all.untested),
         number(all.repeated)
     );
     if failed.is_empty() {

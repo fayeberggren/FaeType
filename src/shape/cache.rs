@@ -385,7 +385,8 @@ mod tests {
     #[test]
     fn other_coordinates_are_another_run() {
         let data = include_bytes!("../../tests/data/shaping/engine/fonts/round-advance.ttf");
-        let face = Arc::new(Face::bundled(data).expect("the font parses"));
+        let face = Face::parse(data.as_slice().into(), 0).expect("the font parses");
+        let face = Arc::new(face);
         let at = |weight| FaceInstance::new(face.clone(), &[(Tag::new(b"wght"), weight)]);
         let mut cache = ShapeCache::new();
         let mut shape = |weight| cache.shape(&at(weight), &run("two"), &[]);

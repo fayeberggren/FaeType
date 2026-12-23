@@ -797,11 +797,11 @@ fn the_overlap_test_runs_once_per_glyph_within_the_cap() {
     let load = scratch.work();
     commands.clear();
     let at = [0.01, 0.0, 0.0, -0.01, 0.0, 0.0];
-    let info = plain.outline(2, at, &mut scratch, &mut commands).unwrap();
+    plain.outline(2, at, &mut scratch, &mut commands).unwrap();
     let mut polygons = crate::flatten::Polygons::default();
     let sampled = crate::flatten::flatten_within(&commands, &mut polygons, usize::MAX).unwrap();
     let visit = (commands.len() + sampled) as u64;
-    let (flagged, test) = plain.overlap_within(info, &polygons, u64::MAX, &mut scratch);
+    let (flagged, test) = scratch.sweep.overlaps(&polygons, u64::MAX);
     assert!(!flagged && test > visit, "{test}");
     // The test is charged on the first visit only.
     assert_eq!(work(1), load + visit + test);
