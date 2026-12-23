@@ -12,9 +12,28 @@ pub mod props;
 pub mod segment;
 
 /// Whether the primary language subtag of `tag`, a BCP 47 tag or empty, is
-/// one of `languages`. O(tag length + languages).
+/// one of `languages`. O(bytes of the languages).
 pub(crate) fn has_language(tag: &str, languages: &[&str]) -> bool {
-    let primary = tag.split(['-', '_']).next().unwrap_or("");
-    let same = |language: &&str| language.eq_ignore_ascii_case(primary);
-    languages.iter().any(same)
+    languages.iter().any(|language| {
+        let parts = tag.split_at_checked(language.len());
+        parts.is_some_and(|(primary, rest)| {
+            primary.eq_ignore_ascii_case(language)
+                && matches!(rest.chars().next(), None | Some('-' | '_'))
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_language_is_a_whole_first_subtag() {
+        for tag in ["tr", "TR", "tr-Latn-TR", "tr_TR", "az-", "Az"] {
+            assert!(has_language(tag, &["tr", "az"]), "{tag}");
+        }
+        for tag in ["", "t", "trx", "-tr", "en-tr", "t\u{E9}", "\u{1F600}"] {
+            assert!(!has_language(tag, &["tr", "az"]), "{tag}");
+        }
+    }
 }
