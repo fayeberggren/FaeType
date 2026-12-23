@@ -182,9 +182,11 @@ const MAX_TABLES: usize = 1 << 16;
 
 /// The work a conversion may spend on outlines, in units of the decoders'
 /// ([`crate::outline::Work`]), for any file and for each of its bytes, and at
-/// most: ten times what the heaviest font at hand takes, NotoSerifCJK with
-/// 405.512.681 for 26 MB, so that a collection of its weights converts too.
-const WORK: [u64; 3] = [1 << 28, 1 << 8, 1 << 32];
+/// most. A variable font that repeats a few components takes more than its size
+/// says: Handjet 389.515.016 for 0,3 MB, two thirds of its share. The most is
+/// ten times what the heaviest font at hand takes, NotoSerifCJK-Bold with
+/// 446.029.724 for 27 MB, so that a collection of its weights converts too.
+const WORK: [u64; 3] = [1 << 29, 1 << 8, 1 << 32];
 
 const TRUETYPE: u32 = 0x0001_0000;
 const OPENTYPE: u32 = u32::from_be_bytes(*b"OTTO");
@@ -474,7 +476,6 @@ fn to_cff(face: &Sfnt, work: &mut u64, losses: &mut Vec<Loss>) -> Result<Outline
         let mut spent = 0;
         let drawing =
             (glyphs.shape.as_ref()).and_then(|shape| Drawing::new(shape, grid, &mut spent));
-        glyphs.charge(spent)?;
         blank += usize::from(drawing.is_none());
         let vsindex = match &drawing {
             Some(drawing) if !drawing.regions.is_empty() => store.data(&drawing.regions)?,
@@ -489,7 +490,8 @@ fn to_cff(face: &Sfnt, work: &mut u64, losses: &mut Vec<Loss>) -> Result<Outline
             let more = i32::from(advance) - i32::from(nominal);
             Some((advance != default).then(|| more.clamp(i16::MIN.into(), i16::MAX.into())))
         };
-        still += usize::from(charstrings.push(drawing.as_ref(), width, vsindex));
+        still += usize::from(charstrings.push(drawing.as_ref(), width, vsindex, &mut spent));
+        glyphs.charge(spent)?;
         within(charstrings.bytes())?;
         if variable || vertical {
             origins.push(placement.origin.map_or(0, |y| round(y) as i16));

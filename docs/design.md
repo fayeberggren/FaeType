@@ -640,9 +640,11 @@ draw a letter with many copies of one component, as TrueType stores those once:
 952 of Bitcount's 1.044 glyphs and 1.575 of Handjet's 1.605 no longer vary. A font
 whose regions pass the 65.535 bytes that `CFF2` has for them is refused.
 
-**Hostile fonts.** Reading, the overlap test, and fitting curves take from one
-budget for the whole file: 2²⁸ units of decoder work and 2⁸ for each of its
-bytes, 2³² at most. The heaviest font tried, Noto Serif CJK, takes 405.512.681.
+**Hostile fonts.** Reading, the overlap test, fitting curves, and drawing
+charstrings take from one budget for the whole file: 2²⁹ units of decoder work
+and 2⁸ for each of its bytes, 2³² at most. A unit is 50 to 100 instructions. Of
+the fonts tried, Handjet takes the largest part of its budget, 64 %, and Noto
+Serif CJK the most units, 446.029.724.
 A glyph that cannot be read, or that does not fit the other kind, is blank and
 counted. The new file has the size limit of a decoded one.
 

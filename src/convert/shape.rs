@@ -22,6 +22,10 @@ use crate::tables::{Error, Result, Tag};
 /// operands of its operator.
 const MAX_REGIONS: usize = CFF2_STACK - 1 - CFF_STACK;
 
+/// The parts of a layer, as [`Grid::next`] adds them, that its points take
+/// themselves with all that is done to each, measured.
+const PLACED: usize = 32;
+
 /// The most units per em a font may have.
 const MAX_UNITS: u16 = 1 << 14;
 
@@ -151,7 +155,7 @@ impl<'a> Grid<'a> {
         let default = (at > 0).then_some((0, 1.0));
         // What those before leave at this one's peak.
         let mut due: Vec<Point> = vec![[0.0; 2]; places.len()];
-        let mut parts = 4;
+        let mut parts = PLACED;
         for (place, share) in before.chain(default) {
             parts += usize::from(!self.left[place].is_empty());
             let due = due.as_flattened_mut().iter_mut();

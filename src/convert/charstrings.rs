@@ -354,6 +354,11 @@ pub struct Objects {
     pub ends: Vec<usize>,
 }
 
+/// The work of a segment, in units of [`crate::outline::Work`]: that of
+/// [`plan`], and that of each layer of its steps. Measured.
+const PLANNED: u64 = 50;
+const WRITTEN: u64 = 10;
+
 impl Charstrings {
     /// Appends the charstring of `drawing`, or of nothing: for CFF where
     /// `width` is one, its difference from `nominalWidthX`, unless it is the
@@ -361,13 +366,14 @@ impl Charstrings {
     /// regions being those of the item variation data `vsindex`. One that
     /// passes [`MAX_BYTES`] with its variations, its contours as subroutines,
     /// or [`MAX_DRAWN`] with these, goes without them, and the answer is true.
-    /// O(p × (o + r)) for p points, r regions, and the o operands an operator
-    /// takes at most.
+    /// The work joins `work`. O(p × (o + r)) for p points, r regions, and the o
+    /// operands an operator takes at most.
     pub fn push(
         &mut self,
         drawing: Option<&Drawing>,
         width: Option<Option<i32>>,
         vsindex: u16,
+        work: &mut u64,
     ) -> bool {
         if let Some(Some(width)) = width {
             number(&mut self.code, width, 0);
@@ -379,7 +385,7 @@ impl Charstrings {
                 number(&mut self.code, vsindex.into(), 0);
                 self.code.push(VSINDEX);
             }
-            self.draw(drawing, &drawing.steps);
+            self.draw(drawing, &drawing.steps, work);
             let own = &self.contours[contours..];
             let called = own.iter().map(|own| own.len().saturating_sub(MAX_CALL));
             let drawn = self.code.len() - start;
@@ -391,7 +397,7 @@ impl Charstrings {
             if varies && !fits {
                 self.code.truncate(start);
                 self.contours.truncate(contours);
-                self.draw(drawing, &drawing.steps[..1]);
+                self.draw(drawing, &drawing.steps[..1], work);
             }
             if self.code.len() - start > MAX_BYTES {
                 self.long.extend_from_slice(&self.contours[contours..]);
@@ -411,7 +417,7 @@ impl Charstrings {
 
     /// Appends the contours of `drawing` with these of its layers' `steps`.
     /// O(as for [`Charstrings::push`]).
-    fn draw(&mut self, drawing: &Drawing, steps: &[Vec<i32>]) {
+    fn draw(&mut self, drawing: &Drawing, steps: &[Vec<i32>], work: &mut u64) {
         let Drawing { verbs, grid, .. } = drawing;
         let out = &mut self.code;
         // Whether each step varies, whether it is 0 whatever the location, and
@@ -463,6 +469,7 @@ impl Charstrings {
                 }
                 Entry::Vacant(new) => new,
             };
+            *work += segments.len() as u64 * (PLANNED + WRITTEN * steps.len() as u64);
             for (draw, run) in plan(&segments, &still, &varied, &costs) {
                 let (draw, code) = DRAWS[draw];
                 let mut list = Vec::with_capacity(CFF_STACK);
@@ -650,7 +657,7 @@ mod tests {
     fn alone(shape: &Shape) -> Vec<u8> {
         let mut charstrings = Charstrings::default();
         let drawing = on_grid(shape, 0).unwrap();
-        charstrings.push(Some(&drawing), None, 0);
+        charstrings.push(Some(&drawing), None, 0, &mut 0);
         charstrings.code
     }
 
@@ -779,8 +786,8 @@ mod tests {
         let still = on_grid(&lines(&points), 0).unwrap();
         let varied = on_grid(&varied(lines(&points), by, 0), 0).unwrap();
         let [mut one, mut other] = [Charstrings::default(), Charstrings::default()];
-        assert!(!one.push(Some(&still), None, 0));
-        assert!(other.push(Some(&varied), None, 0));
+        assert!(!one.push(Some(&still), None, 0, &mut 0));
+        assert!(other.push(Some(&varied), None, 0, &mut 0));
         assert_eq!(one.code, other.code);
         assert!(one.bytes() <= MAX_BYTES);
     }
@@ -808,7 +815,7 @@ mod tests {
     }
 
     #[test]
-    fn a_contour_that_repeats_takes_the_same_bytes() {
+    fn a_contour_that_repeats_is_planned_once() {
         let square = [[0.0, 0.0], [0.0, 50.0], [50.0, 50.0], [50.0, 0.0]];
         let mut shape = lines(&square);
         for _ in 1..5 {
@@ -820,17 +827,18 @@ mod tests {
             shape.layers[0].extend(next);
         }
         let [one, five] = [lines(&square), shape].map(|shape| {
-            let mut charstrings = Charstrings::default();
+            let (mut charstrings, mut work) = (Charstrings::default(), 0);
             let drawing = on_grid(&shape, 0).unwrap();
-            charstrings.push(Some(&drawing), None, 0);
-            charstrings
+            charstrings.push(Some(&drawing), None, 0, &mut work);
+            (charstrings, work)
         });
-        let contours = &five.contours;
+        assert_eq!(one.1, five.1);
+        let contours = &five.0.contours;
         assert_eq!(contours.len(), 5);
         for contour in contours {
             assert_eq!(
-                five.code[contour.clone()],
-                one.code[one.contours[0].clone()]
+                five.0.code[contour.clone()],
+                one.0.code[one.0.contours[0].clone()]
             );
         }
     }
@@ -853,7 +861,7 @@ mod tests {
             .collect();
         let drawing = on_grid(&varied(shape, by, 0), 0).unwrap();
         let mut charstrings = Charstrings::default();
-        assert!(!charstrings.push(Some(&drawing), None, 0));
+        assert!(!charstrings.push(Some(&drawing), None, 0, &mut 0));
         let bytes = charstrings.bytes();
         assert!(bytes > MAX_BYTES);
         let [charstrings, subroutines] = charstrings.finish(true);
@@ -906,7 +914,7 @@ mod tests {
         let mut charstrings = Charstrings::default();
         for place in [0.0, 5.0, 200.0] {
             for number in 1..=1500 {
-                charstrings.push(Some(&star(number, place)), Some(None), 0);
+                charstrings.push(Some(&star(number, place)), Some(None), 0, &mut 0);
             }
         }
         let plain = charstrings.bytes();
@@ -923,7 +931,7 @@ mod tests {
             let number = glyph % 1500 + 1;
             let place = [0.0, 5.0, 200.0][usize::from(glyph / 1500)];
             let mut alone = Charstrings::default();
-            alone.push(Some(&star(number, place)), Some(None), 0);
+            alone.push(Some(&star(number, place)), Some(None), 0, &mut 0);
             let (alone, _) = super::super::cff::cff(alone, &fields);
             assert_eq!(drawn(&table, glyph), drawn(&alone, 0), "glyph {glyph}");
         }

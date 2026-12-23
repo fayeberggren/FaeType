@@ -335,7 +335,7 @@ mod tests {
     fn blank(count: u16, names: Option<Vec<Cow<[u8]>>>) -> (Vec<u8>, bool) {
         let mut charstrings = Charstrings::default();
         for _ in 0..count {
-            charstrings.push(None, Some(None), 0);
+            charstrings.push(None, Some(None), 0, &mut 0);
         }
         let fields = Fields {
             units_per_em: 2048,
