@@ -429,10 +429,13 @@ fn every_mode_composites_black_and_white_paints_exactly() {
 #[test]
 fn burn_and_dodge_take_what_rounding_leaves_of_white_and_black_for_them() {
     let opaque = |v: f32| [v, v, v, 1.0];
-    assert_eq!(
-        composite(Mode::ColorDodge, opaque(1.0), opaque(1e-6)),
-        opaque(0.0)
-    );
+    // White dodges black to black, and any other colour to white.
+    for (backdrop, dodged) in [(5e-7, 0.0), (1e-5, 1.0)] {
+        let dodge = composite(Mode::ColorDodge, opaque(1.0), opaque(backdrop));
+        assert_eq!(dodge, opaque(dodged));
+        let burn = composite(Mode::ColorBurn, opaque(0.0), opaque(1.0 - backdrop));
+        assert_eq!(burn, opaque(1.0 - dodged));
+    }
     // White onto white is white under a blend mode, but for the last bits
     // of its colour or its alpha.
     for alphas in 0..=u16::MAX {

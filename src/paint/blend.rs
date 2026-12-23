@@ -207,11 +207,12 @@ fn hard_light(b: f32, s: f32) -> f32 {
     }
 }
 
-/// How far from black and white rounding may leave a backdrop that is: more
-/// than the curves, a few composites, and unpremultiplying err, and under a
-/// tenth of the least that an 8-bit colour does. [`color_dodge`] jumps at the
-/// one and [`color_burn`] at the other.
-const ROUNDED: f32 = 1.0 / 65_536.0;
+/// How far from black and white rounding may leave a backdrop that is: 2⁻²⁰.
+/// Up to 256 composites of white leave at most 8 × 2⁻²⁴, and 11 with a
+/// conversion between the spaces. A wider range would take more of a
+/// gradient's darkest colours for black. [`color_dodge`] jumps at the one and
+/// [`color_burn`] at the other.
+const ROUNDED: f32 = 1.0 / 1_048_576.0;
 
 fn color_dodge(b: f32, s: f32) -> f32 {
     if b <= ROUNDED {
