@@ -37,7 +37,7 @@ pub use hit::{Affinity, Caret, CaretRect, Cursor};
 use itemize::Itemizer;
 pub use itemize::Presentation;
 use line::Row;
-pub use line::{Glyph, GlyphRun, Line};
+pub use line::{Glyph, GlyphRun, Line, PlacedBox};
 use paragraph::{Measure, Paragraph};
 use shaped::pixels;
 use tabs::TabStops;
@@ -71,11 +71,15 @@ pub struct Style {
     /// take too.
     pub color: Color,
     pub decoration: Decoration,
+    /// The box that each U+FFFC OBJECT REPLACEMENT CHARACTER in the span
+    /// stands for, drawn by you where [`Line::boxes`] places it; without one
+    /// U+FFFC is a character as any other.
+    pub inline_box: Option<InlineBox>,
 }
 
 impl Style {
     /// Whether text in `self` and in `other` shapes alike: they differ at
-    /// most in colour, decoration, and the feature ranges shaping ignores.
+    /// most in colour, decoration, box, and the feature ranges shaping ignores.
     /// O(faces + families + features + language).
     fn shapes_like(&self, other: &Style) -> bool {
         let same = |(a, b): (&Feature, &Feature)| (a.tag, a.value) == (b.tag, b.value);
@@ -86,6 +90,25 @@ impl Style {
             && self.features.iter().zip(&other.features).all(same)
             && self.language == other.language
     }
+}
+
+/// A box in a line of text, such as a formula or a picture, which you draw:
+/// its width, and how far it reaches above and below its baseline, in pixels.
+/// A length over 65.535 lays out as 65.535, and a negative width or a length
+/// that is not finite as 0.
+///
+/// It stands on the alphabetic baseline of the text around it. Its line is at
+/// least as high as it and as the text of its span's style would be. A line may
+/// break on either side of it, but not before a closing bracket or a comma, and
+/// not beside a word joiner (U+2060) or a no-break space (UAX #14, class CB).
+/// It takes part in the rest as a character does: reordering, as a neutral one
+/// (UAX #9), justification, letter spacing, an ellipsis, which hides it whole,
+/// cursors, and edits.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct InlineBox {
+    pub width: f32,
+    pub ascent: f32,
+    pub descent: f32,
 }
 
 /// The lines drawn with a span's glyphs, as CSS `text-decoration-line`;

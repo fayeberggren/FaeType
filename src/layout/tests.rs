@@ -32,6 +32,7 @@ fn style(faces: &[&FaceInstance], size: f32) -> Style {
         language: String::new(),
         color: [0.0, 0.0, 0.0, 1.0],
         decoration: Decoration::default(),
+        inline_box: None,
     }
 }
 
@@ -1175,11 +1176,11 @@ fn soft_broken_lines_justify() {
 type Case = (&'static str, f32, Option<Direction>, Align, Option<usize>);
 
 /// Layouts that hit-testing must invert: wrapped, bidi, justified,
-/// centred, truncated, with separators and an empty last line, each with and
-/// without letter spacing. O(their layouts).
+/// centred, truncated, with separators and an empty last line, each plain,
+/// and with letter spacing and boxes. O(their layouts).
 fn hit_cases() -> Vec<(String, ParagraphLayout)> {
     let ltr = Some(Direction::LeftToRight);
-    let cases: [Case; 10] = [
+    let cases: [Case; 11] = [
         ("ab cd ef", 3.5, ltr, Align::Start, None),
         (
             "ab \u{5d0}\u{5d1} cd",
@@ -1214,6 +1215,13 @@ fn hit_cases() -> Vec<(String, ParagraphLayout)> {
             Some(1),
         ),
         ("ab \u{5d0}\u{5d1} cd ef", 6.5, ltr, Align::Justify, Some(1)),
+        (
+            "ab\u{fffc} \u{5d0}\u{fffc} cd",
+            5.5,
+            None,
+            Align::Start,
+            None,
+        ),
     ];
     cases
         .into_iter()
@@ -1221,7 +1229,7 @@ fn hit_cases() -> Vec<(String, ParagraphLayout)> {
             let layout = limited(text, chars, direction, align, max_lines);
             let mut apart = layout.clone();
             let mut style = style(&[&faces()[0]], MONO);
-            style.letter_spacing = ADVANCE / 4.0;
+            (style.letter_spacing, style.inline_box) = (ADVANCE / 4.0, Some(low(1.5)));
             let span = StyleSpan {
                 range: 0..text.len(),
                 style,
@@ -1902,9 +1910,9 @@ impl Random {
 /// Pieces of texts that join, part, reorder, or break beside one another:
 /// separators, which U+000D and U+000A are together too, words that kern,
 /// tabs, bidi letters, numbers, brackets, embeddings and isolates, marks and
-/// emoji sequences, scripts whose clusters or words span several letters, and
-/// a dash that Japanese parts from what it follows.
-const PIECES: [&str; 41] = [
+/// emoji sequences, scripts whose clusters or words span several letters, a
+/// dash that Japanese parts from what it follows, and what stands for a box.
+const PIECES: [&str; 42] = [
     "a",
     "To",
     "AV-",
@@ -1946,6 +1954,7 @@ const PIECES: [&str; 41] = [
     "\u{4e00}\u{3001}",
     "\u{202f}",
     "\u{30a2}\u{30a2}\u{301c}",
+    "\u{fffc}",
 ];
 
 /// A text by its characters, each with its style's index, and the style of
@@ -1998,7 +2007,7 @@ fn drawn(line: &Line) -> impl PartialEq + Debug + use<> {
 /// measure.
 fn edited_styles() -> Vec<Style> {
     let [mono, _, neue, _] = faces();
-    let mut styles = vec![style(&[&neue, &mono], 40.0); 7];
+    let mut styles = vec![style(&[&neue, &mono], 40.0); 9];
     styles[1].color = [1.0, 0.0, 0.0, 1.0];
     styles[2] = style(&[&mono, &neue], 24.0);
     styles[3].language = "ja".into();
@@ -2006,6 +2015,13 @@ fn edited_styles() -> Vec<Style> {
     styles[4].decoration.underline = true;
     styles[5].letter_spacing = 7.3;
     styles[6].letter_spacing = -3.0;
+    let size = |width, ascent, descent| InlineBox {
+        width,
+        ascent,
+        descent,
+    };
+    styles[7].inline_box = Some(size(30.0, 90.0, 4.5));
+    styles[8].inline_box = Some(size(200.0, -10.0, 60.0));
     styles
 }
 
@@ -2028,7 +2044,7 @@ fn edits_give_the_layout_of_the_text_they_leave() {
         let direction = random.of(&directions);
         let (mut width, mut limit, mut align) = (random.of(&widths), None, Align::Start);
         // Characters of every style, or of the Japanese one alone.
-        let written = random.of(&[&[0, 1, 2, 3, 4][..], &[0, 1, 4, 5, 6], &[3]]);
+        let written = random.of(&[&[0, 1, 2, 3, 4][..], &[0, 1, 5, 6, 7, 8], &[3]]);
         let mut model = Styles::default();
         let spans = model.spans(&styles);
         let mut layout = ParagraphLayout::new(
@@ -2473,22 +2489,27 @@ fn letters_stand_apart_but_not_from_the_ends_of_a_line() {
     assert_eq!(lefts(&layout), [[0.0, 16.0]]);
 }
 
+/// Those of [`PIECES`] whose characters each have one glyph wherever they
+/// stand, and which Comic Mono draws at its one width.
+fn plain_pieces() -> Vec<&'static str> {
+    let plain = |c: char| {
+        use props::GraphemeBreak::{CR, Control, LF, Other};
+        let properties = props::get(c);
+        let alone = matches!(properties.grapheme_break, Other | CR | LF | Control);
+        let other = matches!(c, '\u{202f}' | '\u{fffc}');
+        alone && !other && !super::spacing::is_cursive(properties.script)
+    };
+    let pieces = PIECES.iter().copied();
+    let plain: Vec<&str> = pieces.filter(|piece| piece.chars().all(plain)).collect();
+    assert!(plain.len() > 20);
+    plain
+}
+
 #[test]
 fn spaced_letters_lie_like_wider_ones() {
     // Where each letter has one glyph, letters apart lie where wider ones
     // do in a line wider by one space.
-    let alone = |piece: &&&str| {
-        piece.chars().all(|c| {
-            use props::GraphemeBreak::{CR, Control, LF, Other};
-            let properties = props::get(c);
-            let whole = matches!(properties.grapheme_break, Other | CR | LF | Control);
-            // This space is half as wide as a letter.
-            let wide = c != '\u{202f}';
-            whole && wide && !super::spacing::is_cursive(properties.script)
-        })
-    };
-    let pieces: Vec<&str> = PIECES.iter().filter(alone).copied().collect();
-    assert!(pieces.len() > 20);
+    let pieces = plain_pieces();
     let [mono, ..] = faces();
     let space = mono.face().glyph(' ').unwrap();
     let mut random = Random(0xd1b5_4a32_d192_ed03);
@@ -2643,5 +2664,221 @@ fn every_letter_spacing_gives_finite_positions() {
         assert_eq!(lines(1e30, width), lines(65_535.0 / ADVANCE, width));
         lines(-1.0, width);
         lines(f32::MIN_POSITIVE, width);
+    }
+}
+
+/// `text` in Comic Mono, whose every U+FFFC is a box `size`, laid out by
+/// `flow`.
+fn boxed(text: &str, size: InlineBox, flow: &ParagraphStyle) -> ParagraphLayout {
+    let [mono, ..] = faces();
+    let mut style = style(&[&mono], MONO);
+    style.inline_box = Some(size);
+    let range = 0..text.len();
+    let spans = [StyleSpan { range, style }];
+    ParagraphLayout::new(&mut ShapeCache::new(), text, &spans, flow)
+}
+
+/// A box as low as Comic Mono's letters, `chars` of their advances wide.
+fn low(chars: f32) -> InlineBox {
+    InlineBox {
+        width: chars * ADVANCE,
+        ascent: 1.0,
+        descent: 0.0,
+    }
+}
+
+/// Each line's boxes: the byte offset, left edge in advances, and width in
+/// advances of each. O(segments).
+fn boxes(layout: &ParagraphLayout) -> Vec<Vec<(usize, f32, f32)>> {
+    let line = |line: Line| {
+        let boxes = line.boxes();
+        let place = |b: PlacedBox| (b.cluster, b.x / ADVANCE, b.size.width / ADVANCE);
+        boxes.map(place).collect()
+    };
+    layout.lines().map(line).collect()
+}
+
+#[test]
+fn a_box_stands_in_its_line_as_a_character() {
+    let unwrapped = ParagraphStyle::default();
+    let high = InlineBox {
+        width: 2.0 * ADVANCE,
+        ascent: 300.0,
+        descent: 200.0,
+    };
+    let text = "a\u{fffc}b";
+    let layout = boxed(text, high, &unwrapped);
+    assert_eq!(lefts(&layout), [[0.0, 3.0]]);
+    let line = first(&layout);
+    let placed: Vec<PlacedBox> = line.boxes().collect();
+    let [only] = placed[..] else {
+        panic!("{placed:?}")
+    };
+    assert_eq!((only.x, only.y), (ADVANCE, line.baseline));
+    assert_eq!((only.size, only.cluster), (high, 1));
+    assert_eq!(only.style.inline_box, Some(high));
+    assert_eq!((line.width, line.runs().count()), (4.0 * ADVANCE, 2));
+    // The line is as high as the box and the text need.
+    assert_eq!((line.ascent, line.descent), (300.0, 200.0));
+    let plain = mono("a", 9.0);
+    let plain = first(&plain);
+    let raised = InlineBox {
+        ascent: 300.0,
+        descent: -100.0,
+        ..high
+    };
+    for text in [text, "\u{fffc}"] {
+        for (size, ascent) in [(low(1.0), plain.ascent), (raised, 300.0)] {
+            let layout = boxed(text, size, &unwrapped);
+            let line = first(&layout);
+            assert_eq!((line.ascent, line.descent), (ascent, plain.descent));
+            assert_eq!(line.line_gap, plain.line_gap);
+        }
+    }
+    // Cursors stand on either side of it.
+    let layout = boxed(text, high, &unwrapped);
+    let affinity = Affinity::Downstream;
+    let carets = [0, 1, 4, 5].map(|offset| {
+        let caret = layout.caret(Cursor { offset, affinity });
+        assert_eq!(caret.primary.height, 500.0);
+        caret.primary.x / ADVANCE
+    });
+    assert_eq!(carets, [0.0, 1.0, 3.0, 4.0]);
+    assert_eq!(layout.hit_test(1.9 * ADVANCE, 0.0).offset, 1);
+    assert_eq!(layout.hit_test(2.1 * ADVANCE, 0.0).offset, 4);
+    // U+FFFC is a character where its style has no box.
+    assert_eq!(boxes(&mono(text, 9.0)), [[]]);
+    assert_eq!(lefts(&mono(text, 9.0)), [[0.0, 1.0, 2.0]]);
+}
+
+#[test]
+fn a_box_breaks_reorders_and_widens_as_unicode_and_css_say() {
+    let lines = |text: &'static str, width: f32, chars: f32| {
+        texts(&boxed(text, low(width), &wide(chars * ADVANCE)), text)
+    };
+    // A line may break on either side of a box, but where punctuation or a
+    // word joiner keeps it (UAX #14, LB20 after the rules before it).
+    assert_eq!(lines("aa\u{fffc}bb", 1.0, 3.0), ["aa\u{fffc}", "bb"]);
+    assert_eq!(lines("aa\u{fffc}bb", 1.0, 2.0), ["aa", "\u{fffc}", "bb"]);
+    assert_eq!(
+        lines("aa (\u{fffc}), b", 1.0, 6.0),
+        ["aa ", "(\u{fffc}), b"]
+    );
+    assert_eq!(lines("c a\u{fffc}b", 1.0, 3.5), ["c a", "\u{fffc}b"]);
+    let joined = "c a\u{2060}\u{fffc}\u{2060}b";
+    assert_eq!(
+        lines(joined, 1.0, 3.5),
+        ["c ", "a\u{2060}\u{fffc}\u{2060}b"]
+    );
+    // One wider than the line overflows it, alone.
+    assert_eq!(lines("ab\u{fffc}cd", 5.0, 3.0), ["ab", "\u{fffc}", "cd"]);
+    // It is neutral: it goes with the letters around it, else the paragraph.
+    let unwrapped = ParagraphStyle::default();
+    let layout = |text: &str| boxed(text, low(2.0), &unwrapped);
+    let hebrew = layout("\u{5d0}\u{fffc}\u{5d1}");
+    assert_eq!(
+        (boxes(&hebrew), lefts(&hebrew)),
+        (vec![vec![(2, 1.0, 2.0)]], vec![vec![0.0, 3.0]])
+    );
+    let within = layout("a \u{5d0}\u{fffc}\u{5d1}");
+    assert_eq!(
+        visual(&within, "a \u{5d0}\u{fffc}\u{5d1}"),
+        ["a \u{5d1}\u{5d0}"]
+    );
+    assert_eq!(boxes(&within), [[(4, 3.0, 2.0)]]);
+    assert_eq!(boxes(&layout("a \u{5d0}\u{fffc} b")), [[(4, 3.0, 2.0)]]);
+    // Justification widens the spaces beside it, not the box.
+    let justified = ParagraphStyle {
+        align: Align::Justify,
+        ..wide(8.0 * ADVANCE)
+    };
+    let layout = boxed("a \u{fffc} b cccc", low(2.0), &justified);
+    assert_eq!(boxes(&layout), [vec![(2, 3.0, 2.0)], vec![]]);
+    assert_eq!(lefts(&layout)[0][..4], [0.0, 1.0, 5.0, 7.0]);
+    // An ellipsis hides it whole.
+    let limited = ParagraphStyle {
+        max_lines: NonZeroUsize::new(1),
+        ..wide(4.9 * ADVANCE)
+    };
+    let layout = boxed("a\u{fffc}\u{fffc}\u{fffc}", low(2.0), &limited);
+    assert_eq!(boxes(&layout), [[(1, 1.0, 2.0)]]);
+    assert_eq!(lefts(&layout), [[0.0, 3.0]]);
+}
+
+#[test]
+fn boxes_in_a_row_take_letter_spacing_as_one_character() {
+    let [mono, ..] = faces();
+    let mut style = style(&[&mono], MONO);
+    (style.inline_box, style.letter_spacing) = (Some(low(1.0)), ADVANCE);
+    let text = "a\u{fffc}\u{2060}\u{fffc}b";
+    let range = 0..text.len();
+    let spans = [StyleSpan { range, style }];
+    let (cache, flow) = (&mut ShapeCache::new(), ParagraphStyle::default());
+    let layout = ParagraphLayout::new(cache, text, &spans, &flow);
+    assert_eq!(boxes(&layout), [[(1, 2.0, 1.0), (7, 3.0, 1.0)]]);
+    assert_eq!(first(&layout).width, 6.0 * ADVANCE);
+}
+
+#[test]
+fn a_box_needs_no_face_and_no_shaping() {
+    // A family list whose collection has no face gives a style none.
+    let mut styles = [style(&[], MONO), style(&[], MONO)];
+    styles[1].inline_box = Some(low(2.0));
+    let text = "ab\u{fffc}";
+    let span = |end, style: &Style| {
+        let styled = Styled::new(style, None);
+        Span { end, styled }
+    };
+    let spans = vec![span(2, &styles[0]), span(5, &styles[1])];
+    let (cache, itemizer) = (&mut ShapeCache::new(), &mut Itemizer::default());
+    let paragraph = Paragraph::new(cache, text, spans, None, itemizer);
+    assert_eq!(paragraph.shapes.advance(0..3), f64::from(2.0 * ADVANCE));
+    // A box before a text in its own style decides no baselines.
+    let [mono, _, neue, _] = faces();
+    let mut before = style(&[&neue], 2.0 * MONO);
+    before.inline_box = Some(low(2.0));
+    let spans = vec![span(3, &before), span(4, &style(&[&mono], MONO))];
+    let itemizer = &mut Itemizer::default();
+    let paragraph = Paragraph::new(cache, "\u{fffc}x", spans, None, itemizer);
+    let dominant = super::shaped::dominant(&paragraph.shapes.items);
+    assert_eq!(dominant.expect("an item").face.as_ref(), Some(&mono));
+}
+
+#[test]
+fn every_box_gives_finite_positions() {
+    let text = "a\u{fffc}b \u{5d0}\u{fffc}\n\u{fffc}";
+    let odd = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        1e30,
+        -1e30,
+        -3.0,
+    ];
+    for width in odd {
+        for height in odd {
+            let size = InlineBox {
+                width,
+                ascent: height,
+                descent: height,
+            };
+            for (max_width, align) in [(100.0, Align::Center), (f32::INFINITY, Align::End)] {
+                let layout = boxed(
+                    text,
+                    size,
+                    &ParagraphStyle {
+                        align,
+                        ..wide(max_width)
+                    },
+                );
+                let mut values = vec![layout.width(), layout.height()];
+                for line in layout.lines() {
+                    values.extend([line.x, line.width, line.content_width(), line.baseline]);
+                    values.extend(line.boxes().flat_map(|b| [b.x, b.y, b.size.width]));
+                    assert!(line.boxes().all(|b| b.size.width >= 0.0));
+                }
+                assert!(values.iter().all(|value| value.is_finite()), "{values:?}");
+            }
+        }
     }
 }

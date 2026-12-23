@@ -11,7 +11,7 @@ use crate::shape::is_default_ignorable;
 use crate::unicode::props::{self, GeneralCategory, JoiningType, Script};
 
 use super::Style;
-use super::shaped::{length, on_grid};
+use super::shaped::{BOX, length, on_grid};
 
 /// Half the letter spacing of `style` in pixels, on the grid ([`on_grid`]).
 /// O(1).
@@ -56,13 +56,18 @@ impl Space {
 
 /// Whether no space goes between a cluster and what stands beside it, whose
 /// characters are `own` and `beside`, from their boundary on: whether the first
-/// of each that is neither hidden nor a mark is a letter that joins. O(1) for
-/// each up to those, and of `beside` only where that of `own` joins.
+/// of each that is neither hidden nor a mark is a letter that joins, or stands
+/// for a box, as a run of boxes counts as one character (CSS Text 4, 8.2). O(1)
+/// for each up to those, and of `beside` only where that of `own` may join.
 fn joined(mut own: impl Iterator<Item = char>, mut beside: impl Iterator<Item = char>) -> bool {
     let shows = |&c: &char| {
         props::get(c).joining_type != JoiningType::T && !is_default_ignorable(u32::from(c))
     };
-    own.find(shows).is_some_and(joins) && beside.find(shows).is_some_and(joins)
+    match own.find(shows) {
+        Some(BOX) => beside.find(shows) == Some(BOX),
+        Some(c) => joins(c) && beside.find(shows).is_some_and(joins),
+        None => false,
+    }
 }
 
 /// Whether `c` is a letter or number of a cursive script, or joins as one.

@@ -19,11 +19,11 @@ use crate::unicode::props::{
     self, BidiClass, EastAsianWidth, GeneralCategory, LineBreak, Properties, Script,
 };
 
-use super::Style;
 use super::breaking::GRAPHEME;
 use super::faces::Span;
 use super::itemize::{Presentation, is_own};
 use super::spacing::{self, Space, is_cursive};
+use super::{InlineBox, Style};
 use crate::tables::base::Baselines;
 
 /// What shaping and breaking the items of a bidi paragraph read of it.
@@ -40,6 +40,23 @@ pub(super) struct Source {
     pub flags: Vec<u8>,
     /// Whether any of its styles has letter spacing.
     pub spaced: bool,
+}
+
+/// U+FFFC OBJECT REPLACEMENT CHARACTER, which stands for a box.
+pub(super) const BOX: char = '\u{fffc}';
+
+impl Source {
+    /// The box that `item`, one of the paragraph's, stands for, if any, its
+    /// lengths as they are laid out ([`length`]). O(1).
+    pub fn inline_box(&self, item: &Item) -> Option<InlineBox> {
+        let given = self.spans[item.span].styled.style.inline_box?;
+        let is_box = self.text[item.range.clone()].starts_with(BOX);
+        is_box.then(|| InlineBox {
+            width: length(given.width).max(0.0),
+            ascent: length(given.ascent),
+            descent: length(given.descent),
+        })
+    }
 }
 
 /// An item: a range of one face, script, presentation, style span, and
@@ -425,13 +442,22 @@ impl Shapes {
     /// apply to the whole range, through `cache`; without a face, a cluster
     /// per grapheme cluster without glyphs or advance. Letters that spacing
     /// parts form no optional ligature unless the features ask for it, by
-    /// which alone spacing changes what is shaped. A tab, which is an
-    /// item alone, is not shaped, and has no advance until its line gives it
-    /// one ([`Shapes::push_tab`]). O(range), plus [`ShapeCache::shape`]'s
-    /// cost.
+    /// which alone spacing changes what is shaped. A box and a tab, each an
+    /// item alone, are not shaped: the box is a cluster as wide as it is, and
+    /// the tab has no advance until its line gives it one
+    /// ([`Shapes::push_tab`]). O(range), plus [`ShapeCache::shape`]'s cost.
     pub fn shape(&mut self, cache: &mut ShapeCache, source: &Source, item: Item) {
         let style = &source.spans[item.span].styled.style;
         let first = self.count();
+        if let Some(InlineBox { width, .. }) = source.inline_box(&item) {
+            let alone = Group {
+                advance: width,
+                ..Group::blank(item.range.clone())
+            };
+            self.group(source, &item, &[], alone);
+            self.space_out(source, &item, first);
+            return self.push_item(item, first, None);
+        }
         let Some(face) = &item.face else {
             let mut start = item.range.start;
             for at in item.range.start + 1..=item.range.end {
@@ -930,6 +956,7 @@ mod tests {
             language: String::new(),
             color: [0.0, 0.0, 0.0, 1.0],
             decoration: Decoration::default(),
+            inline_box: None,
         };
         let metrics = ScriptMetrics::new(Some(&face), Script::Latin, &style);
         let item = |range, level| Item {

@@ -107,6 +107,7 @@ fn spans(text: &str, faces: &[&FaceInstance], size: f32) -> Vec<StyleSpan> {
             language: String::new(),
             color: [0.0, 0.0, 0.0, 1.0],
             decoration: Decoration::default(),
+            inline_box: None,
         },
     }]
 }

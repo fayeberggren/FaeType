@@ -121,6 +121,11 @@ impl Paragraph {
         let mut shapes = Shapes::with_capacity(graphemes - 1);
         for mut item in items {
             item.setting = metrics(&item).on(&baselines);
+            if let Some(held) = source.inline_box(&item) {
+                let [ascent, descent, _] = &mut item.setting.metrics;
+                *ascent = ascent.max(held.ascent + baselines.alphabetic());
+                *descent = descent.max(held.descent - baselines.alphabetic());
+            }
             shapes.shape(cache, &source, item);
         }
         Paragraph {

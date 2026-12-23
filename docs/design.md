@@ -857,6 +857,8 @@ The text splits where one of these changes:
 - the style properties that change shaping: font, size, weight, variations,
   features, letter spacing, and language.
 
+A tab is an item alone, and so is a [box](#step-2-shape).
+
 A change of colour or decoration splits only the painted runs, so Arabic
 joining, ligatures, and kerning continue across it. A glyph that spans such a
 change paints in the style of its first character. Itemising takes
@@ -961,6 +963,23 @@ has it:
 The amount is added to the clusters' advances after shaping. So texts that
 differ only in it share their runs in the [shaping cache](#shaping-cache), and
 every sum, search, and caret below has it already.
+
+**Inline boxes.** A formula or a picture in a sentence is a box that you draw
+yourself. You write U+FFFC OBJECT REPLACEMENT CHARACTER in the text where it
+stands, in a span whose style has an `InlineBox`: a width, and an ascent and a
+descent about the baseline. So a box moves with the text around it in an edit, and
+`Line::boxes` gives the place of each. Shaping makes it a cluster of that width
+without glyphs, and it goes through the steps below as any character does, by the
+properties of U+FFFC:
+
+| Question | Answer |
+|---|---|
+| Breaks | One before it and one after it (UAX #14, class CB), except where a character beside it forbids one: a closing bracket, comma, or full stop after it, an opening bracket before it, a word joiner, or a no-break space. CSS Text 4 (6.1) breaks beside a no-break space too, for the sake of old pages |
+| Direction | A neutral, which goes with the text around it |
+| Height | The line is as high as it, and as the text of its style's first face |
+| Baseline | Its baseline is the alphabetic one of its paragraph, as CSS Inline 3 aligns an image or formula in a sentence |
+| Letter spacing | A run of boxes counts as one character (CSS Text 4, 8.2) |
+| Decorations | It has no glyph run, so no underline runs across it |
 
 ### Step 3: break lines
 
@@ -3129,7 +3148,7 @@ dictionaries.
 | `FaceInstance` | A face at variation coordinates: metrics, coverage, outlines, rasters, and the grid-fitting analysis |
 | `FaceInstance::math(size)` | The [`MATH`](#math-table) view, with `stretch` |
 | `FaceInstance::base(size)`, `baselines(script, size)` | The [`BASE`](#base-baselines) view. A script's baselines for horizontal text, and the one it aligns by |
-| `Style`, `StyleSpan` | A span's faces, size, features, [letter spacing](#step-2-shape), language, colour, and decoration (underline, overline, line-through). The faces are `Faces::Chain`, a fallback chain of face instances, or `Faces::Families`, a collection's family list with a weight, width, slope, and variations |
+| `Style`, `StyleSpan` | A span's faces, size, features, [letter spacing](#step-2-shape), language, colour, decoration (underline, overline, line-through), and the [inline box](#step-2-shape) that U+FFFC stands for in it. The faces are `Faces::Chain`, a fallback chain of face instances, or `Faces::Families`, a collection's family list with a weight, width, slope, and variations |
 | `shape(instance, run, features) -> ShapedRun` | [Shaping](#shaping) a run: glyph IDs, advances and offsets in font units, clusters as byte offsets from the run's start, and where a line can break. `ShapeCache::shape` is the cached form |
 | `ParagraphLayout::new(cache, text, spans, style)` | A text of one or more paragraphs laid out through your `ShapeCache` (below), by a `ParagraphStyle`: its direction, the width and number of its lines, and their alignment |
 | `GlyphCache` | The [atlas](#atlas) (below) |
@@ -3148,6 +3167,7 @@ dictionaries.
 - each line's glyph runs (`Line::runs`), with their style, whose `glyphs()`
   places each glyph as it is read, and whose `x()` and `width()` say where to
   draw a decoration;
+- the place of each of its boxes (`Line::boxes`);
 - `edit(cache, range, text, spans)`, which replaces a range of the text, lays
   out only the [paragraphs it touches](#paragraphs-and-edits), and returns the
   heights to draw again;
@@ -3460,6 +3480,8 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   - random edits, each of which leaves the layout that its text has when new;
   - the examples of CSS Text 4 for letter spacing, and random texts whose
     spaced letters must lie where wider ones do;
+  - boxes between letters: their breaks, order, places, and the height of their
+    lines;
   - fallback across mixed scripts;
   - Latin, Han, and Devanagari runs that share a line by their baselines, in
     fonts with and without `BASE`, at one size and two;

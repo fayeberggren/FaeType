@@ -205,6 +205,7 @@ pub fn label(data: &Path, counter: &Counter) -> Result<Measured, String> {
             language: "en".to_owned(),
             color: [0.0, 0.0, 0.0, 1.0],
             decoration: Decoration::default(),
+            inline_box: None,
         },
     }];
     let mut cache = ShapeCache::new();

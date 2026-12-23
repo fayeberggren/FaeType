@@ -39,7 +39,7 @@ use crate::unicode::props::{self, GeneralCategory, GraphemeBreak, Script};
 
 use super::breaking::{GRAPHEME, MANDATORY};
 use super::faces::{Resolver, Span, StyleFaces, Styled};
-use super::shaped::{Item, ScriptMetrics, Setting, Shaped, is_break};
+use super::shaped::{BOX, Item, ScriptMetrics, Setting, Shaped, is_break};
 
 /// U+FE0E VARIATION SELECTOR-15, the text presentation selector.
 const VS15: char = '\u{FE0E}';
@@ -283,10 +283,11 @@ impl<'a> Itemizer<'a> {
     /// whole at its first character's level and in its span, joined while they
     /// keep one script, presentation, and face within a run of one level and of
     /// style spans that shape alike, between mandatory breaks, so no cluster
-    /// holds one; and each tab alone. An item takes the first span of its run,
-    /// and its faces from that one's style. A cluster's script is its first
-    /// character's; common and inherited characters take the script before them,
-    /// else the first after them, across the runs, and `Common` where the
+    /// holds one; and each tab alone, and each box, in its style's first face
+    /// and the Common script. An item takes the first span of its run, and its
+    /// faces from that one's style. A cluster's script is its first
+    /// character's; common and inherited characters take the script before
+    /// them, else the first after them, across the runs, and `Common` where the
     /// paragraph has no other. O(n + s × (faces + features) + k × f) for n
     /// characters, s spans, whose styles are compared at each change, and k
     /// distinct clusters of a style's faces and a script, for each of which
@@ -306,7 +307,7 @@ impl<'a> Itemizer<'a> {
         let mut items: Vec<Item> = Vec::new();
         // The current span, and whether it shapes like the run's first, `first`.
         let (mut span, mut first, mut alike) = (0, 0, false);
-        let mut after_tab = false;
+        let mut after_alone = false;
         // Whether shaping hides all of the run so far.
         let mut blank = false;
         let Some(Span { styled, .. }) = spans.first() else {
@@ -333,8 +334,10 @@ impl<'a> Itemizer<'a> {
                 let [first, next] = [first, span].map(|span| &spans[span].styled.style);
                 alike = first.shapes_like(next);
             }
-            let apart = after_tab || c == '\t' || flags[start] & MANDATORY != 0;
-            after_tab = c == '\t';
+            let is_box = c == BOX && spans[span].styled.style.inline_box.is_some();
+            let alone = is_box || c == '\t';
+            let apart = after_alone || alone || flags[start] & MANDATORY != 0;
+            after_alone = alone;
             let run = items.last().filter(|last| last.level == level);
             let joins = run.is_some() && alike && !apart;
             if !joins {
@@ -346,6 +349,20 @@ impl<'a> Itemizer<'a> {
                 continue;
             }
             let styled = &spans[first].styled;
+            if is_box {
+                items.push(Item {
+                    range: start..end,
+                    face: styled.faces.first.clone(),
+                    script: Script::Common,
+                    presentation: Presentation::Text,
+                    span: first,
+                    level,
+                    setting: Setting::default(),
+                    shaped: Shaped::default(),
+                });
+                blank = false;
+                continue;
+            }
             if key != (Arc::as_ptr(&styled.faces), cluster_script) {
                 key = (Arc::as_ptr(&styled.faces), cluster_script);
                 known = found.entry(key).or_default();
@@ -401,6 +418,7 @@ mod tests {
             language: String::new(),
             color: [0.0, 0.0, 0.0, 1.0],
             decoration: Decoration::default(),
+            inline_box: None,
         };
         let styled = Styled::new(&style, None);
         Span { end, styled }

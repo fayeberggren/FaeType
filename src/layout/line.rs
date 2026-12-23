@@ -18,7 +18,7 @@ use super::itemize::Presentation;
 use super::paragraph::Paragraph;
 use super::shaped::{Cluster, Item, Kind, Shapes, on_grid, opens, pixels};
 use super::spacing::Space;
-use super::{Align, ParagraphLayout, Style};
+use super::{Align, InlineBox, ParagraphLayout, Style};
 
 /// A glyph placed in the layout.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -140,6 +140,20 @@ impl PartialEq for GlyphRun<'_> {
             && (self.x(), self.width()) == (other.x(), other.width())
             && self.glyphs().eq(other.glyphs())
     }
+}
+
+/// A box ([`Style::inline_box`]) placed in the layout.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacedBox<'a> {
+    /// Its left edge and its baseline in pixels from the layout's top left, y
+    /// downward.
+    pub x: f32,
+    pub y: f32,
+    /// The box as it is laid out.
+    pub size: InlineBox,
+    /// The byte offset in the text of its U+FFFC.
+    pub cluster: usize,
+    pub style: &'a Style,
 }
 
 /// The justification of a segment: the space after each opportunity, and the
@@ -468,8 +482,9 @@ impl<'a> Line<'a> {
             let item = placed.item();
             let face = item.face.as_ref()?;
             // A face's shaping has glyphs for every cluster or, drawing
-            // nothing it covers, for none, and a tab has none. Separators
-            // end a line and draw nothing; a part of them alone has no run.
+            // nothing it covers, for none, and a tab and a box have none.
+            // Separators end a line and draw nothing; a part of them alone has
+            // no run.
             let first = placed.cluster(placed.clusters().start).kind;
             let draws = !item.glyphs().is_empty() || first == Kind::Tab;
             (draws && first != Kind::Break).then(|| GlyphRun {
@@ -481,6 +496,26 @@ impl<'a> Line<'a> {
                 placed,
                 baseline,
                 start,
+            })
+        })
+    }
+
+    /// Its boxes, from left to right. O(1) for each of its segments.
+    pub fn boxes(&self) -> impl Iterator<Item = PlacedBox<'a>> + use<'a> {
+        let (source, start) = (&self.paragraph.source, self.start);
+        let y = self.baseline - self.baselines.alphabetic();
+        self.placed().filter_map(move |placed| {
+            let (item, first) = (placed.item(), placed.clusters().start);
+            // An ellipsis may stand for a box, and draws none.
+            if placed.cluster(first).kind == Kind::Ellipsis {
+                return None;
+            }
+            Some(PlacedBox {
+                x: placed.glyphs_left(first) as f32,
+                y,
+                size: source.inline_box(item)?,
+                cluster: start + item.range.start,
+                style: &source.spans[placed.segment.span].styled.style,
             })
         })
     }
@@ -532,8 +567,8 @@ pub(super) struct Visual {
 }
 
 impl PartialEq for Line<'_> {
-    /// The same characters, level, and place, and the same clusters and
-    /// glyph runs at the same places. O(clusters + glyphs).
+    /// The same characters, level, and place, and the same clusters, glyph
+    /// runs, and boxes at the same places. O(clusters + glyphs).
     fn eq(&self, other: &Line) -> bool {
         let line = |line: &Line| {
             let edges = [line.top, line.baseline, line.x, line.width];
@@ -545,6 +580,7 @@ impl PartialEq for Line<'_> {
             && self.baselines == other.baselines
             && self.clusters().eq(other.clusters())
             && self.runs().eq(other.runs())
+            && self.boxes().eq(other.boxes())
     }
 }
 

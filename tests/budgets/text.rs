@@ -292,6 +292,7 @@ fn span(paragraph: &str, instance: &FaceInstance, text: &Text) -> StyleSpan {
             language: text.language.to_string(),
             color: [0.0, 0.0, 0.0, 1.0],
             decoration: Decoration::default(),
+            inline_box: None,
         },
     }
 }
