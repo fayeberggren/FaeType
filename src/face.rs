@@ -211,6 +211,15 @@ impl Face {
         Ok(face)
     }
 
+    /// The bytes it was given to share, unless it was decoded from them. O(1).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn shared(&self) -> Option<Arc<dyn AsRef<[u8]> + Send + Sync>> {
+        match &self.data {
+            Bytes::Shared(data) => Some(data.clone()),
+            Bytes::Cow(_) => None,
+        }
+    }
+
     /// A bundled face: face 0 of static bytes, whose glyphs always take
     /// the overlap test. O(as for [`Face::parse`]).
     pub fn bundled(data: &'static [u8]) -> Result<Face> {

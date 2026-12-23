@@ -3427,6 +3427,31 @@ fn records_woff_and_woff2_faces_as_their_whole_sfnts() {
     }
 }
 
+/// Two faces of one file read it once: when they load at the same time, and
+/// when only one was loaded before a rescan.
+#[test]
+fn the_faces_of_a_file_share_its_bytes() {
+    let root = TempDir::new("shared");
+    let pair = collection(&[font(&spec("One", "a")), font(&spec("Two", "b"))]);
+    let fonts = [("pair.ttc", pair), ("z.ttf", font(&spec("Other", "c")))];
+    let first = collection_of(&root, "", &fonts);
+    let bytes = |of: &FontCollection, family: &str| {
+        let face = of.face(of.family(family)[0]).unwrap();
+        Arc::as_ptr(&face.shared().unwrap()).addr()
+    };
+    let [one, two] = std::thread::scope(|scope| {
+        let loads = ["One", "Two"].map(|family| scope.spawn(|| bytes(&first, family)));
+        loads.map(|load| load.join().unwrap())
+    });
+    assert_eq!(one, two);
+    let first = scanned_anew(&root);
+    let one = bytes(&first, "One");
+    root.write("fonts/z.ttf", font(&spec("Another", "cd")));
+    let second = first.rescan().unwrap();
+    assert_eq!(bytes(&second, "Two"), one);
+    assert_ne!(bytes(&second, "Another"), one);
+}
+
 #[test]
 fn passes_over_faces_that_fail_to_load() {
     let root = TempDir::new("broken");

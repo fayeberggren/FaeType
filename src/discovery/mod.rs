@@ -11,7 +11,8 @@
 //! directory or the configuration changes, and rescans only where it did.
 //! Faces load on first use: those in the font directories under `/usr/share`
 //! mapped read-only (`map`), every other one read whole into memory, so a
-//! file truncated in place cannot fault the process.
+//! file truncated in place cannot fault the process. The faces of one file
+//! share its bytes.
 //!
 //! The directories, in order: `$XDG_DATA_HOME/fonts`, `~/.fonts`, each
 //! `$XDG_DATA_DIRS` entry's `fonts`, then every Fontconfig `<dir>`; a
@@ -34,7 +35,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 pub use cache::Corrupt;
 use chains::Kept;
@@ -212,8 +213,8 @@ pub struct FontCollection {
     /// The chains paragraph layout has asked for.
     kept: Mutex<Kept>,
     loaded: Vec<OnceLock<Option<Arc<Face>>>>,
-    /// The bytes of the files whose faces are loaded, by path.
-    files: Mutex<HashMap<PathBuf, Weak<FileBytes>>>,
+    /// One for each file, at the first of its faces, held while one loads.
+    loading: Vec<Mutex<()>>,
     report: ScanReport,
 }
 
@@ -279,8 +280,7 @@ impl Found {
 }
 
 /// A file's bytes, shared by the faces loaded from it.
-type FileBytes = dyn AsRef<[u8]> + Send + Sync;
-type Shared = Arc<FileBytes>;
+type Shared = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 impl std::fmt::Debug for FontCollection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -399,7 +399,7 @@ impl FontCollection {
                     .collect()
             })
             .unwrap_or_default();
-        let loaded = records
+        let loaded: Vec<_> = records
             .iter()
             .map(|face| {
                 let cell = OnceLock::new();
@@ -418,8 +418,8 @@ impl FontCollection {
             families,
             pages: OnceLock::new(),
             kept: Mutex::default(),
+            loading: loaded.iter().map(|_| Mutex::default()).collect(),
             loaded,
-            files: Mutex::new(HashMap::new()),
             report,
         }
     }
@@ -427,16 +427,30 @@ impl FontCollection {
     /// The face `id`, parsed on first use from its file's bytes, which the
     /// faces of one file share while any is loaded; `None` when the file
     /// cannot be read, has changed size or modification time since the
-    /// scan, or does not parse, the failure logged once. O(file bytes + as
-    /// for [`Face::parse`]) once.
+    /// scan, or does not parse, the failure logged once. O(file bytes + faces
+    /// of the file + as for [`Face::parse`]) once.
     pub fn face(&self, id: FaceId) -> Option<Arc<Face>> {
-        let record = self.records().get(id.0 as usize)?;
-        self.loaded[id.0 as usize]
+        let at = id.0 as usize;
+        if let Some(loaded) = self.loaded.get(at)?.get() {
+            return loaded.clone();
+        }
+        let records = self.records();
+        let record = &records[at];
+        let of_file = |other: &&FaceRecord| other.path() == record.path();
+        let first = at - records[..at].iter().rev().take_while(of_file).count();
+        let count = records[first..].iter().take_while(of_file).count();
+        // One at a time, so that no two of them read the file.
+        let _loading = self.loading[first]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.loaded[at]
             .get_or_init(|| {
-                let loaded = self.file_bytes(record).and_then(|bytes| {
+                let mut others = self.loaded[first..first + count].iter();
+                let held = others.find_map(|loaded| loaded.get()?.as_ref()?.shared());
+                let loaded = held.map_or_else(|| self.read(record), Ok);
+                match loaded.and_then(|bytes| {
                     Face::parse_shared(bytes, record.index).map_err(|_| "does not parse")
-                });
-                match loaded {
+                }) {
                     Ok(face) => Some(Arc::new(face)),
                     Err(reason) => {
                         crate::log::line(format_args!(
@@ -451,39 +465,26 @@ impl FontCollection {
             .clone()
     }
 
-    /// The bytes of `record`'s file: those another face of the file holds,
-    /// else the file mapped when it lies under `/usr/share` and read whole
-    /// otherwise, checked against the size and modification time the scan
-    /// saw, not the status-change time, which a new hard link to the file
-    /// moves too, as each deployment of OSTree makes. O(file bytes) when
+    /// The bytes of `record`'s file, mapped if it lies under `/usr/share` and
+    /// read whole otherwise, checked against the size and modification time
+    /// the scan saw, not the status-change time, which a new hard link to the
+    /// file moves too, as each deployment of OSTree makes. O(file bytes) when
     /// read.
-    fn file_bytes(&self, record: &FaceRecord) -> Result<Shared, &'static str> {
-        let lock = || self.files.lock().unwrap_or_else(PoisonError::into_inner);
-        let path = record.path();
-        if let Some(bytes) = lock().get(path).and_then(Weak::upgrade) {
-            return Ok(bytes);
-        }
+    fn read(&self, record: &FaceRecord) -> Result<Shared, &'static str> {
         const CHANGED: &str = "unreadable or changed";
+        let path = record.path();
         let unchanged = fs::metadata(path)
             .is_ok_and(|meta| meta.len() == record.size && scan::mtime(&meta) == record.mtime);
         if !unchanged {
             return Err(CHANGED);
         }
         let bytes: Shared = if map::package_managed(path) {
-            let mapping = map::Mapping::open(path).map_err(|_| CHANGED)?;
-            if mapping.as_ref().len() as u64 != record.size {
-                return Err(CHANGED);
-            }
-            Arc::new(mapping)
+            Arc::new(map::Mapping::open(path).map_err(|_| CHANGED)?)
         } else {
-            let data = fs::read(path).map_err(|_| CHANGED)?;
-            if data.len() as u64 != record.size {
-                return Err(CHANGED);
-            }
-            Arc::new(data)
+            Arc::new(fs::read(path).map_err(|_| CHANGED)?)
         };
-        lock().insert(path.to_owned(), Arc::downgrade(&bytes));
-        Ok(bytes)
+        let whole = (*bytes).as_ref().len() as u64 == record.size;
+        whole.then_some(bytes).ok_or(CHANGED)
     }
 
     /// The font directories the collection walks, in walk order.

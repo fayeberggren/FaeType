@@ -1439,8 +1439,10 @@ what it found holds until an event says otherwise:
 
 | Faces in | Are |
 |---|---|
-| The font directories under `/usr/share`, which only the package manager writes | Memory-mapped read-only on 64-bit targets, one mapping per file, shared by its faces. Elsewhere they are read into memory. Package managers replace those files rather than truncate them |
+| The font directories under `/usr/share`, which only the package manager writes | Memory-mapped read-only on 64-bit targets. Elsewhere they are read into memory. Package managers replace those files rather than truncate them |
 | `~/.fonts`, `$XDG_DATA_HOME/fonts`, and `/usr/local/share/fonts`, which users and administrators write, and every other directory | Read into memory. Copying a file over one truncates it in place, which would fault a process that maps it with `SIGBUS` |
+
+The faces of one file share its bytes, mapped or read, across rescans too.
 
 The standard library has no memory mapping or inotify. So discovery and the
 [shared cache](#shared-cache) declare the C library's `mmap`, `munmap`,
