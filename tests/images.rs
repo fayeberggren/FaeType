@@ -56,12 +56,9 @@ fn png_references() -> BTreeMap<String, (u32, u32, Vec<u8>)> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/pngsuite-rgba.gz");
     let stream = fs::read(path).unwrap();
     let mut data = vec![0; 1 << 20];
-    let progress = Inflate::gzip(Limits {
-        output: 1 << 20,
-        ..Limits::FONT
-    })
-    .decompress(&stream, &mut data)
-    .unwrap();
+    let progress = Inflate::gzip(Limits::SVG)
+        .decompress(&stream, &mut data)
+        .unwrap();
     assert!(progress.done);
     data.truncate(progress.produced);
     let mut references = BTreeMap::new();

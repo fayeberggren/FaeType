@@ -36,6 +36,11 @@ const FIXED_CODE_LENGTHS: [u8; 6] = [2, 4, 3, 2, 2, 4];
 /// [`share`] says.
 const CODE_SPACE: usize = 1 << MAX_LENGTH;
 
+/// The [`Limits::work`] of a prefix code besides its alphabet's symbols, and
+/// of a command read from no bits.
+const CODE_WORK: usize = 64;
+const FREE_COMMAND_WORK: usize = 4;
+
 /// Section 5: insert lengths, copy lengths, and the insert and copy
 /// length codes each 64-symbol cell of the insert-and-copy alphabet
 /// starts at.
@@ -184,6 +189,8 @@ struct CodeReader {
     stage: CodeStage,
     /// The code the lengths being read are written in.
     code: Table,
+    /// What is left of [`Limits::work`].
+    work: u64,
     /// The code lengths read so far, and what they fill of `CODE_SPACE`.
     lengths: Vec<u8>,
     filled: usize,
@@ -365,7 +372,7 @@ impl Brotli {
             insert: 0,
             copy: 0,
             implicit_distance: false,
-            codes: CodeReader::new(),
+            codes: CodeReader::new(limits.work),
             word: [0; dictionary::MAX_TRANSFORMED],
         }
     }
@@ -506,6 +513,7 @@ impl Brotli {
                     entry.codes.resize_with(trees, Table::new);
                     entry.map.clear();
                     if trees > 1 {
+                        self.codes.charge(2 * entry.types * entry.contexts)?;
                         State::MapRuns(category)
                     } else {
                         entry.map.resize(entry.types * entry.contexts, 0);
@@ -611,6 +619,9 @@ impl Brotli {
                 commands.left -= 1;
                 if self.insert > self.remaining {
                     return Err(corrupt("more literals than the meta-block holds"));
+                }
+                if input.group == 0 {
+                    self.codes.charge(FREE_COMMAND_WORK)?;
                 }
                 input.consume();
                 let code = copy_cell + (symbol & 7);
@@ -724,6 +735,9 @@ impl Brotli {
             }
             let context = literal_context(self.modes[literals.current], p1, p2);
             let literal = input.symbol(literals.code(context))? as u8;
+            if input.group == 0 {
+                self.codes.charge(1)?;
+            }
             input.consume();
             literals.left -= 1;
             output[*at] = literal;
@@ -878,13 +892,22 @@ fn inverse_move_to_front(values: &mut [u8]) {
 }
 
 impl CodeReader {
-    fn new() -> Self {
+    /// A reader of codes that take at most `work` units.
+    fn new(work: u64) -> Self {
         CodeReader {
             stage: CodeStage::Start,
             code: Table::new(),
+            work,
             lengths: Vec::new(),
             filled: 0,
         }
+    }
+
+    /// Takes `units` of work, unless they pass the limit. O(1).
+    fn charge(&mut self, units: usize) -> Result<(), Stop> {
+        let left = self.work.checked_sub(units as u64);
+        self.work = left.ok_or(Stop::Failed(Error::LimitExceeded))?;
+        Ok(())
     }
 
     /// Continues reading a code over `alphabet` symbols into `table`, up to
@@ -897,6 +920,7 @@ impl CodeReader {
             if skipped == 1 {
                 return self.simple(input, alphabet, table);
             }
+            self.charge(CODE_WORK + alphabet)?;
             input.consume();
             build(&mut self.code, &FIXED_CODE_LENGTHS);
             self.lengths.clear();
@@ -1000,6 +1024,7 @@ impl CodeReader {
             _ if input.bits(1)? == 1 => &[1, 2, 3, 3],
             _ => &[2, 2, 2, 2],
         };
+        self.charge(CODE_WORK + alphabet)?;
         self.lengths.clear();
         self.lengths.resize(alphabet, 0);
         for (&symbol, &length) in symbols.iter().zip(lengths) {

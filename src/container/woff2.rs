@@ -12,7 +12,7 @@ use super::super::tables::glyf::{
     ON_CURVE, OVERLAP_SIMPLE, REPEAT, X_SAME_OR_POSITIVE, X_SHORT, Y_SAME_OR_POSITIVE, Y_SHORT,
 };
 use super::super::tables::{Error, Reader, Result, Tag, slice, u16_at};
-use super::{Decoded, Table};
+use super::{Decoded, Table, failed};
 use crate::compress::{Brotli, Limits};
 
 /// The tags of known-tag codes 0 to 62.
@@ -200,7 +200,8 @@ pub fn decode(data: &[u8], index: u32, wanted: &dyn Fn(Tag) -> bool) -> Result<D
     indices.dedup_by_key(|index| tag(*index));
     let entries = indices.iter().map(|&i| header.entries[usize::from(i)]);
     let entries: Vec<Entry> = entries.collect();
-    if header.total > Limits::FONT.output {
+    let limits = Limits::font(data.len());
+    if header.total > limits.output {
         return Err(Error::Limit("decoded font size"));
     }
     let find = |tag: Tag| {
@@ -238,9 +239,9 @@ pub fn decode(data: &[u8], index: u32, wanted: &dyn Fn(Tag) -> bool) -> Result<D
     }
     let (at, length) = header.stream;
     let mut stream = vec![0; end];
-    let progress = Brotli::new(Limits::FONT)
+    let progress = Brotli::new(limits)
         .decompress(&data[at..at + length], &mut stream)
-        .map_err(|_| Error::Malformed("WOFF2 stream"))?;
+        .map_err(|error| failed(error, "WOFF2 stream"))?;
     if progress.produced != end || progress.done != (end as u64 == header.total) {
         return Err(Error::Malformed("WOFF2 stream length"));
     }
@@ -376,7 +377,7 @@ fn reconstruct_glyf(data: &[u8], loca_length: u32) -> Result<Rebuilt> {
         instructions,
         overlap,
     };
-    if bound > Limits::FONT.output {
+    if bound > Limits::MAX_FONT {
         return Err(Error::Limit("decoded font size"));
     }
     let mut glyf = Vec::with_capacity(bound as usize);
@@ -700,16 +701,15 @@ mod tests {
     use super::super::super::test_memory::peak_while;
     use super::*;
 
+    /// Appends the low `count` bits of `value`, least significant first.
+    fn put(bits: &mut Vec<bool>, value: u32, count: u32) {
+        bits.extend((0..count).map(|i| value >> i & 1 != 0));
+    }
+
     /// A Brotli stream holding `data` in uncompressed meta-blocks, then an
     /// empty last one.
     fn brotli_stored(data: &[u8]) -> Vec<u8> {
-        // Bits, least significant first.
         let mut bits: Vec<bool> = Vec::new();
-        let put = |bits: &mut Vec<bool>, value: u32, count: u32| {
-            for i in 0..count {
-                bits.push(value >> i & 1 != 0);
-            }
-        };
         // WBITS 16: a single 0 bit.
         put(&mut bits, 0, 1);
         let mut bytes = Vec::new();
@@ -751,7 +751,11 @@ mod tests {
     /// A WOFF2 of `tables`.
     fn woff2(tables: &[Spec]) -> Vec<u8> {
         let stream: Vec<u8> = tables.iter().flat_map(|t| t.3.clone()).collect();
-        let compressed = brotli_stored(&stream);
+        woff2_of(tables, &brotli_stored(&stream))
+    }
+
+    /// A WOFF2 of `tables`, whose data the Brotli stream `compressed` holds.
+    fn woff2_of(tables: &[Spec], compressed: &[u8]) -> Vec<u8> {
         let mut out = Bytes::default();
         out.tag(b"wOF2")
             .u32(0x0001_0000)
@@ -779,7 +783,7 @@ mod tests {
                 base(&mut out, data.len() as u32);
             }
         }
-        out.bytes(&compressed);
+        out.bytes(compressed);
         out.0
     }
 
@@ -1224,6 +1228,31 @@ mod tests {
             (63, Some(b"ABCD"), 3, vec![]),
         ]);
         assert!(super::super::tables(&file, 0, &[Tag::new(b"head")]).is_err());
+    }
+
+    #[test]
+    fn limits_the_work_of_a_files_stream() {
+        // Meta-blocks of one byte x, each with three codes of one symbol:
+        // (64 + 256) + (64 + 704) + (64 + 64) units in under ten bytes.
+        let open = |blocks: u32| {
+            let mut bits = Vec::new();
+            put(&mut bits, 0, 1);
+            for _ in 0..blocks {
+                put(&mut bits, 0, 1 + 2 + 16 + 1);
+                put(&mut bits, 0, 3 + 6 + 2 + 2);
+                for (symbol, width) in [(u32::from(b'x'), 8), (8, 10), (0, 6)] {
+                    put(&mut bits, 1, 4);
+                    put(&mut bits, symbol, width);
+                }
+            }
+            put(&mut bits, 0b11, 2);
+            let mut stream = Vec::new();
+            flush(&mut bits, &mut stream);
+            let file = woff2_of(&[(1, None, blocks, Vec::new())], &stream);
+            super::super::open(&file, 0).map(|face| face.data.len())
+        };
+        assert_eq!(open(400), Ok(12 + 16 + 400));
+        assert_eq!(open(450), Err(Error::Limit("work of decoding a font")));
     }
 
     #[test]

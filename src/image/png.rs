@@ -11,7 +11,7 @@
 
 use super::color::{Conversion, chromaticity_matrix, to_texture};
 use super::part::{Part, Rows};
-use super::{DEFLATE_BLOCK_WORK, Error, Form, Size, Work, check_size};
+use super::{Error, Form, Size, Work, check_size};
 use crate::compress::{self, Inflate, Limits, crc32};
 
 #[cfg(test)]
@@ -356,7 +356,7 @@ impl<'a> Stream<'a> {
             // The header bounds it.
             output: u64::MAX,
             window: 32 << 10,
-            blocks: 0,
+            work: 0,
         };
         Stream {
             inflate: Inflate::zlib(limits),
@@ -384,11 +384,10 @@ impl<'a> Stream<'a> {
     fn fill(&mut self, output: &mut [u8], work: &mut Work) -> Result<(), Error> {
         let mut filled = 0;
         while let Some((chunk, rest)) = self.chunks.split_first() {
-            let begun = self.inflate.blocks();
-            self.inflate.allow_blocks(work.left() / DEFLATE_BLOCK_WORK);
+            self.inflate.allow_work(work.left());
             let (input, output) = (&chunk[self.at..], &mut output[filled..]);
             let progress = self.inflate.decompress(input, output);
-            work.charge(DEFLATE_BLOCK_WORK * (self.inflate.blocks() - begun))?;
+            work.charge(work.left() - self.inflate.work_left())?;
             let progress = progress.map_err(|error| match error {
                 compress::Error::Corrupt(_) => Error::Corrupt("corrupt image data"),
                 compress::Error::LimitExceeded => Error::LimitExceeded,

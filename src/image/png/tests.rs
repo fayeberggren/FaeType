@@ -1,6 +1,6 @@
 use super::super::color::{srgb_decode, srgb_encode};
 use super::*;
-use crate::compress::adler32;
+use crate::compress::{BLOCK_WORK, adler32};
 use crate::image::MAX_WORK;
 
 /// A zlib stream holding `data` in stored blocks. O(n).
@@ -124,13 +124,10 @@ fn charges_rows_pixels_huffman_coded_blocks_and_conversions() {
     // the limit fails the image.
     let own = 2 * 5 + 2;
     let empty = empty_blocks(100);
+    assert_eq!(spent(&empty, MAX_WORK), (Ok(()), own + 200 * BLOCK_WORK));
     assert_eq!(
-        spent(&empty, MAX_WORK),
-        (Ok(()), own + 200 * DEFLATE_BLOCK_WORK)
-    );
-    assert_eq!(
-        spent(&empty, own + 200 * DEFLATE_BLOCK_WORK - 1),
-        (Err(Error::LimitExceeded), own + 199 * DEFLATE_BLOCK_WORK)
+        spent(&empty, own + 200 * BLOCK_WORK - 1),
+        (Err(Error::LimitExceeded), own + 199 * BLOCK_WORK)
     );
     // A colour conversion's tables count, and an sRGB image has none.
     let gamma: (&[u8; 4], &[u8]) = (b"gAMA", &[0, 0, 0, 1]);

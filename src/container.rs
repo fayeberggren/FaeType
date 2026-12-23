@@ -7,9 +7,10 @@
 //! `src/compress/`, whose total size is bounded before anything is
 //! allocated: from each table's `origLength` for WOFF, and for WOFF2 from
 //! each table's length in the Brotli stream and, for a transformed `glyf`,
-//! from its glyph count and its streams' sizes, all capped by
-//! [`Limits::FONT`]. WOFF2's `totalSfntSize` is only a reference, as W3C
-//! WOFF2 requires, so a correctly decoded font never fails on it.
+//! from its glyph count and its streams' sizes. What decoding may take in
+//! all follows from the file's size ([`Limits::font`]). WOFF2's
+//! `totalSfntSize` is only a reference, as W3C WOFF2 requires, so a
+//! correctly decoded font never fails on it.
 //!
 //! [`tables`] decodes only the tables a caller names of a WOFF or WOFF2
 //! face, listing the others with their lengths: WOFF inflates only those,
@@ -31,7 +32,7 @@ mod woff2;
 use std::borrow::Cow;
 
 use super::tables::{Error, Reader, Result, Tag, slice};
-use crate::compress::{Inflate, Limits};
+use crate::compress::{self, Inflate, Limits};
 
 /// What a font file is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,8 +144,8 @@ pub fn tables<'a>(data: &'a [u8], index: u32, wanted: &[Tag]) -> Result<Decoded<
 }
 
 /// The sfnt of `face`, whose every table is decoded, each 4-byte aligned,
-/// with zero checksums; one past [`Limits::FONT`] is not made. O(n) for n
-/// output bytes.
+/// with zero checksums; one past [`Limits::MAX_FONT`] is not made. O(n) for
+/// n output bytes.
 fn sfnt(face: &Decoded) -> Result<Vec<u8>> {
     let tables = &face.tables;
     let count = tables.len();
@@ -154,7 +155,7 @@ fn sfnt(face: &Decoded) -> Result<Vec<u8>> {
             .iter()
             .map(|t| u64::from(t.length).next_multiple_of(4))
             .sum::<u64>();
-    if size > Limits::FONT.output {
+    if size > Limits::MAX_FONT {
         return Err(Error::Limit("decoded font size"));
     }
     let mut out = Vec::with_capacity(size as usize);
@@ -193,6 +194,7 @@ fn woff<'a>(data: &'a [u8], wanted: &dyn Fn(Tag) -> bool) -> Result<Decoded<'a>>
     let count = usize::from(reader.u16()?);
     reader.skip(2 + 4 + 4 + 12 + 8)?;
     let mut entries = Vec::with_capacity(count.min(data.len() / 20));
+    let mut limits = Limits::font(data.len());
     let mut total = 12 + 16 * count as u64;
     for _ in 0..count {
         let tag = reader.tag()?;
@@ -204,7 +206,7 @@ fn woff<'a>(data: &'a [u8], wanted: &dyn Fn(Tag) -> bool) -> Result<Decoded<'a>>
             return Err(Error::Malformed("WOFF table longer compressed"));
         }
         total += u64::from(original).next_multiple_of(4);
-        if total > Limits::FONT.output {
+        if total > limits.output {
             return Err(Error::Limit("decoded font size"));
         }
         slice(data, offset, compressed)?;
@@ -230,13 +232,11 @@ fn woff<'a>(data: &'a [u8], wanted: &dyn Fn(Tag) -> bool) -> Result<Decoded<'a>>
             Some(Cow::Borrowed(stored))
         } else {
             let mut out = vec![0; original as usize];
-            let mut inflate = Inflate::zlib(Limits {
-                output: u64::from(original),
-                ..Limits::FONT
-            });
+            let mut inflate = Inflate::zlib(limits);
             let progress = inflate
                 .decompress(stored, &mut out)
-                .map_err(|_| Error::Malformed("WOFF table stream"))?;
+                .map_err(|error| failed(error, "WOFF table stream"))?;
+            limits.work = inflate.work_left();
             if !progress.done || progress.produced != out.len() {
                 return Err(Error::Malformed("WOFF table length"));
             }
@@ -249,6 +249,15 @@ fn woff<'a>(data: &'a [u8], wanted: &dyn Fn(Tag) -> bool) -> Result<Decoded<'a>>
         });
     }
     Ok(Decoded { flavor, tables })
+}
+
+/// The error of a face whose stream ended with `error`, `corrupt` when it
+/// breaks its format.
+fn failed(error: compress::Error, corrupt: &'static str) -> Error {
+    match error {
+        compress::Error::Corrupt(_) => Error::Malformed(corrupt),
+        compress::Error::LimitExceeded => Error::Limit("work of decoding a font"),
+    }
 }
 
 #[cfg(test)]
@@ -337,6 +346,48 @@ pub mod tests {
         assert_eq!(open(&[(b"abcd", [0, 4], 4), (b"name", [0, 4], 4)]), overlap);
         // An empty one shares no byte.
         assert_eq!(open(&[(b"abcd", [2, 2], 0), (b"name", [0, 4], 4)]), Ok(()));
+    }
+
+    /// The zlib stream of 517 zeros after `blocks` empty blocks, all of the
+    /// fixed code.
+    fn zeros_after(blocks: usize) -> Vec<u8> {
+        // A block's header and its end; the last holds a zero and two
+        // matches of 258 at distance 1.
+        let last = [
+            "110",
+            "00110000",
+            "1100010100000",
+            "1100010100000",
+            "0000000",
+        ];
+        let bits = ["010", "0000000"].concat().repeat(blocks) + &last.concat();
+        let byte = |bits: &[u8]| {
+            (bits.iter().rev()).fold(0, |byte, &bit| byte << 1 | u8::from(bit == b'1'))
+        };
+        let mut stream = vec![0x78, 0x01];
+        stream.extend(bits.as_bytes().chunks(8).map(byte));
+        stream.extend([2, 5, 0, 1]);
+        stream
+    }
+
+    #[test]
+    fn limits_the_work_of_a_woffs_tables_together() {
+        let open = |first, second| {
+            let [mut data, second] = [first, second].map(zeros_after);
+            let middle = data.len();
+            data.extend(second);
+            let tables = [
+                (b"abcd", [0, middle], 517),
+                (b"name", [middle, data.len()], 517),
+            ];
+            let woff = woff_of(&tables, &data);
+            open(&woff, 0).map(|face| face.data.len())
+        };
+        // 512 blocks, and one for each 256 bytes of the file.
+        let size = 12 + 2 * 16 + 2 * 520;
+        assert_eq!(open(400, 0), Ok(size));
+        assert_eq!(open(0, 400), Ok(size));
+        assert_eq!(open(400, 400), Err(Error::Limit("work of decoding a font")));
     }
 
     #[test]

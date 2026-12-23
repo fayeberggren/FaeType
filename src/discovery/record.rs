@@ -47,9 +47,8 @@ use crate::tables::name::{self, Names};
 use crate::tables::var::Fvar;
 use crate::tables::{Tag, cmap, u16_at, u32_at};
 
-/// The largest font file discovery reads: WOFF and WOFF2 decoding's
-/// output limit, 256 MiB, above the largest system fonts.
-pub const MAX_FILE: u64 = Limits::FONT.output;
+/// The largest font file discovery reads: as large as a decoded one.
+pub const MAX_FILE: u64 = Limits::MAX_FONT;
 
 /// The most faces discovery records of one collection.
 pub const MAX_FACES: u32 = 1024;

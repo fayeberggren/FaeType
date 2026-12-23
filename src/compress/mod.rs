@@ -40,8 +40,8 @@ pub struct Progress {
 pub enum Error {
     /// The stream breaks its format, for the stated reason.
     Corrupt(&'static str),
-    /// The stream would produce more output, or keep a larger window, than
-    /// the limits allow.
+    /// The stream would produce more output, keep a larger window, or take
+    /// more work than the limits allow.
     LimitExceeded,
 }
 
@@ -64,27 +64,44 @@ pub struct Limits {
     /// The most history, in bytes, the decoder may keep between calls for
     /// later matches to reach.
     pub window: usize,
-    /// The most Huffman-coded blocks, fixed or dynamic, a DEFLATE stream
-    /// may begin; a Brotli stream has none. Building a block's code tables
-    /// takes up to about 45.000 instructions, however little it holds, so
-    /// empty blocks cost far more than their bytes.
-    pub blocks: u64,
+    /// The most work a few of the stream's bits, or none, may ask for. A
+    /// unit retires at most about 81 instructions:
+    ///
+    /// | Part | Units |
+    /// |---|---|
+    /// | A DEFLATE block of Huffman codes, fixed or dynamic | [`BLOCK_WORK`] |
+    /// | A Brotli prefix code | 64, and 1 for each symbol of its alphabet |
+    /// | A value of a context map of more than one tree | 2 |
+    /// | A command read from no bits | 4 |
+    /// | A literal read from no bits | 1 |
+    pub work: u64,
 }
 
+/// The [`Limits::work`] of a DEFLATE block of Huffman codes.
+pub const BLOCK_WORK: u64 = 1 << 10;
+
 impl Limits {
-    /// WOFF and WOFF2 tables: 256 MiB of output, above the largest system
-    /// fonts' sfnt size, and RFC 7932's largest Brotli window, 16 MiB.
-    pub const FONT: Limits = Limits {
-        output: 256 << 20,
-        window: 16 << 20,
-        blocks: u64::MAX,
-    };
+    /// The most bytes of a decoded font: 256 MiB, above the largest system
+    /// fonts.
+    pub const MAX_FONT: u64 = 256 << 20;
+
+    /// The tables of a WOFF or WOFF2 file of `length` bytes together:
+    /// [`Limits::MAX_FONT`] of output; 2¹⁹ units of work and 4 for each of
+    /// its bytes, more than four times what any real font measured takes;
+    /// and RFC 7932's largest window.
+    pub fn font(length: usize) -> Limits {
+        Limits {
+            output: Limits::MAX_FONT,
+            window: 16 << 20,
+            work: (1 << 19) + 4 * length as u64,
+        }
+    }
 
     /// A gzip-compressed SVG-in-OpenType document: 16 MiB, the most of one
     /// that is not compressed too.
     pub const SVG: Limits = Limits {
         output: 16 << 20,
         window: 32 << 10,
-        blocks: u64::MAX,
+        work: u64::MAX,
     };
 }

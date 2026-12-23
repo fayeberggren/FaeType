@@ -12,7 +12,7 @@ fn hex(text: &str) -> Vec<u8> {
 const UNLIMITED: Limits = Limits {
     output: u64::MAX,
     window: usize::MAX,
-    blocks: u64::MAX,
+    work: u64::MAX,
 };
 
 /// Decodes `input` in one call into room for `capacity` bytes. O(n).
@@ -506,7 +506,7 @@ fn reports_progress_when_output_fills_exactly_at_the_end() {
 }
 
 #[test]
-fn limits_the_huffman_coded_blocks() {
+fn limits_the_work_of_huffman_coded_blocks() {
     // An empty stored block, two of the fixed code of a byte each, and an
     // empty stored one that ends the stream.
     let mut writer = Writer::default();
@@ -515,14 +515,15 @@ fn limits_the_huffman_coded_blocks() {
         writer.bits(0, 1).bits(1, 2).fixed(byte).fixed(256);
     }
     writer.bits(1, 3).whole_bytes(&[0, 0, 0xff, 0xff]);
-    let run = |blocks| {
-        let mut decoder = Inflate::raw(Limits {
-            blocks,
-            ..UNLIMITED
-        });
+    let run = |work| {
+        let mut decoder = Inflate::raw(Limits { work, ..UNLIMITED });
         let result = decoder.decompress(&writer.bytes, &mut [0; 4]);
-        (result.map(|progress| progress.produced), decoder.blocks())
+        (
+            result.map(|progress| progress.produced),
+            decoder.work_left(),
+        )
     };
-    assert_eq!(run(2), (Ok(2), 2));
-    assert_eq!(run(1), (Err(Error::LimitExceeded), 1));
+    assert_eq!(run(2 * BLOCK_WORK + 1), (Ok(2), 1));
+    let short = 2 * BLOCK_WORK - 1;
+    assert_eq!(run(short), (Err(Error::LimitExceeded), short - BLOCK_WORK));
 }

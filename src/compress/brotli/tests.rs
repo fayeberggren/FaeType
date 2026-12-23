@@ -11,7 +11,7 @@ fn hex(text: &str) -> Vec<u8> {
 const UNLIMITED: Limits = Limits {
     output: u64::MAX,
     window: usize::MAX,
-    blocks: u64::MAX,
+    work: u64::MAX,
 };
 
 /// Decodes `input` in one call into room for `capacity` bytes. O(n).
@@ -153,18 +153,18 @@ impl Writer {
     }
 }
 
-/// A 16-bit-window stream's last meta-block header for one byte, with one
-/// block type and one tree per category, no postfix or direct distance
+/// A 16-bit-window stream's last meta-block header for `length` bytes, with
+/// one block type and one tree per category, no postfix or direct distance
 /// codes, and the LSB6 context mode, up to its prefix codes.
-fn one_byte_header() -> Writer {
+fn block_header(length: u32) -> Writer {
     let mut writer = Writer::default();
-    // Window bits 16; ISLAST, not empty, four nibbles of MLEN − 1 = 0.
+    // Window bits 16; ISLAST, not empty, four nibbles of MLEN − 1.
     writer
         .bits(0, 1)
         .bits(1, 1)
         .bits(0, 1)
         .bits(0, 2)
-        .bits(0, 16);
+        .bits(length - 1, 16);
     // NBLTYPESL, NBLTYPESI, NBLTYPESD = 1; NPOSTFIX, NDIRECT = 0; mode 0;
     // NTREESL, NTREESD = 1.
     writer.bits(0, 3).bits(0, 6).bits(0, 2).bits(0, 2);
@@ -173,13 +173,77 @@ fn one_byte_header() -> Writer {
 
 #[test]
 fn decodes_single_symbol_codes_from_no_bits() {
-    let mut writer = one_byte_header();
+    let mut writer = block_header(1);
     // Simple codes of one symbol each: the literal x, insert-and-copy code
     // 8 (one literal, then the implicit last distance), distance code 0.
     writer.bits(1, 2).bits(0, 2).bits(u32::from(b'x'), 8);
     writer.bits(1, 2).bits(0, 2).bits(8, 10);
     writer.bits(1, 2).bits(0, 2).bits(0, 6);
     assert_eq!(brotli(UNLIMITED, &writer.bytes, 16).unwrap(), b"x");
+}
+
+/// Whether `stream` decodes to `expected` for `work` units and no less,
+/// whole and byte by byte.
+fn assert_work(stream: &[u8], expected: &[u8], work: u64) {
+    for step in [1, stream.len()] {
+        let run = |work| {
+            let limits = Limits { work, ..UNLIMITED };
+            brotli_in_pieces(limits, stream, step, 16)
+        };
+        assert_eq!(run(work).unwrap(), expected);
+        assert_eq!(run(work - 1), Err(Error::LimitExceeded));
+    }
+}
+
+/// The work of the codes of literals, of commands, and of distances.
+const CODES: u64 = (64 + 256) + (64 + 704) + (64 + 64);
+
+#[test]
+fn limits_the_work_of_code_tables() {
+    let mut writer = Writer::default();
+    // As in `block_header`, but with two literal trees: no runs, a map code
+    // of symbol 1 alone, and no move-to-front transform.
+    writer.bits(0, 1).bits(1, 2).bits(0, 2).bits(0, 16);
+    writer.bits(0, 3).bits(0, 6).bits(0, 2).bits(0b0001, 4);
+    writer
+        .bits(0, 1)
+        .bits(1, 2)
+        .bits(0, 2)
+        .bits(1, 1)
+        .bits(0, 1);
+    writer.bits(0, 1);
+    // Literals by a complex code of 256 lengths of 8, and y alone; a
+    // command of one literal; distance code 0.
+    writer.text("11 00 00 00 00 00 1110").bits(0, 18);
+    writer.text("01 01 01 10");
+    writer.bits(1, 2).bits(0, 2).bits(u32::from(b'y'), 8);
+    writer.bits(1, 2).bits(0, 2).bits(8, 10);
+    writer.bits(1, 2).bits(0, 2).bits(0, 6);
+    let map = 2 * 64 + (64 + 2);
+    // The command and its literal take no bits.
+    assert_work(&writer.bytes, b"y", CODES + (64 + 256) + map + 4 + 1);
+}
+
+#[test]
+fn limits_the_work_of_what_takes_no_bits() {
+    // Of five literals and a copy of two from four back, two commands fill
+    // twelve bytes, the second without its copy.
+    let stream = |commands: &[u32]| {
+        let mut writer = block_header(12);
+        writer.bits(1, 2).bits(0, 2).bits(u32::from(b'x'), 8);
+        writer.bits(1, 2).bits(commands.len() as u32 - 1, 2);
+        for &command in commands {
+            writer.bits(command, 10);
+        }
+        writer.bits(1, 2).bits(0, 2).bits(0, 6);
+        writer
+    };
+    let writer = stream(&[40]);
+    assert_work(&writer.bytes, &[b'x'; 12], CODES + 2 * 4 + 10);
+    // Read from a bit each, the commands count nothing.
+    let mut writer = stream(&[40, 41]);
+    writer.bits(0, 2);
+    assert_work(&writer.bytes, &[b'x'; 12], CODES + 10);
 }
 
 /// The code lengths of the prefix code over `alphabet` that `write` writes,
@@ -191,7 +255,7 @@ fn prefix_code(alphabet: usize, write: impl Fn(&mut Writer)) -> Result<Vec<u8>, 
         let mut writer = Writer::default();
         write(writer.bits(0, skip));
         let stream = &writer.bytes;
-        let (mut code, mut table) = (CodeReader::new(), Table::new());
+        let (mut code, mut table) = (CodeReader::new(u64::MAX), Table::new());
         let mut r = Reader::new(Bits::default(), &stream[..1]);
         r.take(skip);
         let (mut at, mut bits) = r.finish(false);
@@ -347,7 +411,7 @@ fn rejects_malformed_streams() {
     let mut writer = Writer::default();
     writer.bits(0, 1).bits(0, 1).bits(3, 2).bits(1, 1);
     assert_eq!(corrupt(&writer.bytes), "reserved meta-block bit set");
-    let mut writer = one_byte_header();
+    let mut writer = block_header(1);
     writer
         .bits(1, 2)
         .bits(1, 2)
@@ -355,7 +419,7 @@ fn rejects_malformed_streams() {
         .bits(u32::from(b'a'), 8);
     assert_eq!(corrupt(&writer.bytes), "simple code repeats a symbol");
     // Insert-and-copy code 16, two literals, in a one-byte meta-block.
-    let mut writer = one_byte_header();
+    let mut writer = block_header(1);
     writer.bits(1, 2).bits(0, 2).bits(u32::from(b'x'), 8);
     writer.bits(1, 2).bits(0, 2).bits(16, 10);
     writer.bits(1, 2).bits(0, 2).bits(0, 6);
@@ -364,7 +428,7 @@ fn rejects_malformed_streams() {
         "more literals than the meta-block holds"
     );
     // A complex code whose code length code has lengths 1 and 2 only.
-    let mut writer = one_byte_header();
+    let mut writer = block_header(1);
     writer.bits(0, 2).bits(0b0111, 4).bits(0b011, 3);
     for _ in 0..16 {
         writer.bits(0, 2);

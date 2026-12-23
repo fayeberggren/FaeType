@@ -24,7 +24,6 @@ use std::sync::{Arc, OnceLock};
 use super::{ColorPicture, Error, Rendered, Style};
 use crate::compress::{Inflate, Limits as Inflation};
 use crate::face::{FaceInstance, MAX_DECODED, Meter};
-use crate::image::DEFLATE_BLOCK_WORK;
 use crate::paint::Color;
 use crate::svg::{Limits, Spent, SvgDocument};
 use crate::tables::Tag;
@@ -37,8 +36,8 @@ const CPAL: Tag = Tag::new(b"CPAL");
 /// The bytes one face reads of its documents, each as it is stored and as
 /// it gunzips, whether it then parses or not: 128 MiB, a template choice.
 /// Records may name the same bytes many times over. Each deflate block of
-/// Huffman codes counts [`DEFLATE_BLOCK_WORK`] more, since one that holds
-/// nothing takes up to 45.000 instructions.
+/// Huffman codes counts [`BLOCK_WORK`](crate::compress::BLOCK_WORK) more,
+/// since one that holds nothing takes up to 45.000 instructions.
 pub const MAX_READ: u64 = 128 << 20;
 
 /// The bytes one face keeps of its parsed documents: 128 MiB, a template
@@ -129,16 +128,16 @@ impl Documents {
         let left = MAX_READ.saturating_sub(self.read.load(Ordering::Relaxed));
         let mut inflate = Inflate::gzip(Inflation {
             output: limit as u64,
-            blocks: left / DEFLATE_BLOCK_WORK,
+            work: left,
             ..Inflation::SVG
         });
         let mut out = Vec::new();
         let mut buffer = vec![0; 64 << 10];
         let mut at = 0;
         loop {
-            let blocks = inflate.blocks();
+            let before = inflate.work_left();
             let progress = inflate.decompress(&data[at..], &mut buffer);
-            self.read(DEFLATE_BLOCK_WORK * (inflate.blocks() - blocks))?;
+            self.read(before - inflate.work_left())?;
             let progress = progress.ok()?;
             self.read(progress.produced as u64)?;
             out.extend_from_slice(&buffer[..progress.produced]);

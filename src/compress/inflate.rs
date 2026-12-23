@@ -13,7 +13,7 @@ use super::bits::{Bits, Reader};
 use super::checksum::{adler32, crc32};
 use super::huffman::{Fill, Table};
 use super::window::{History, copy_match};
-use super::{Error, Limits, Progress};
+use super::{BLOCK_WORK, Error, Limits, Progress};
 
 #[cfg(test)]
 mod tests;
@@ -109,9 +109,8 @@ pub struct Inflate {
     state: State,
     bits: Bits,
     history: History,
+    /// Its limits, less the work spent.
     limits: Limits,
-    /// The Huffman-coded blocks begun.
-    blocks: u64,
     /// Bytes produced by earlier calls.
     total: u64,
     /// The running Adler-32 or CRC-32 of the output.
@@ -156,7 +155,6 @@ impl Inflate {
             bits: Bits::default(),
             history: History::new(WINDOW),
             limits,
-            blocks: 0,
             total: 0,
             check: if format == Format::Zlib { 1 } else { 0 },
             flags: 0,
@@ -174,24 +172,22 @@ impl Inflate {
         }
     }
 
-    /// The Huffman-coded blocks begun so far.
-    pub fn blocks(&self) -> u64 {
-        self.blocks
+    /// What is left of [`Limits::work`].
+    pub fn work_left(&self) -> u64 {
+        self.limits.work
     }
 
-    /// Allows `blocks` Huffman-coded blocks past those begun, for a caller
-    /// whose limit several streams share. O(1).
-    pub fn allow_blocks(&mut self, blocks: u64) {
-        self.limits.blocks = self.blocks + blocks;
+    /// Allows `work` from here on, for a caller whose limit several streams
+    /// share. O(1).
+    pub fn allow_work(&mut self, work: u64) {
+        self.limits.work = work;
     }
 
-    /// Counts one more Huffman-coded block, unless it passes the limit.
-    /// O(1).
+    /// Takes one more Huffman-coded block's work, unless it passes the
+    /// limit. O(1).
     fn count_block(&mut self) -> Result<(), Error> {
-        if self.blocks == self.limits.blocks {
-            return Err(Error::LimitExceeded);
-        }
-        self.blocks += 1;
+        let left = self.limits.work.checked_sub(BLOCK_WORK);
+        self.limits.work = left.ok_or(Error::LimitExceeded)?;
         Ok(())
     }
 

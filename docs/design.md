@@ -284,9 +284,13 @@ WOFF2 decodes in three parts:
 
 The output is bounded before allocation by the sum of each untransformed
 table's `origLength` and, for `glyf` and `loca`, a bound from `numGlyphs` and
-the transformed streams' sizes, capped by the limit of
-[Codecs](codecs.md#compression). `totalSfntSize` is only a reference, as W3C
+the transformed streams' sizes. `totalSfntSize` is only a reference, as W3C
 WOFF2 requires, so a mismatch never rejects a font that decodes correctly.
+
+**What opening may cost.** A WOFF or WOFF2 file may decode to 256 MiB, and take
+2¹⁹ units of [work](codecs.md#compression) and 4 for each of its bytes, all its
+tables together. No real font of 12.568 files measured, the sfnts among them
+compressed as WOFF2, takes a fourth of that work.
 
 ## Outlines and variations
 

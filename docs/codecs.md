@@ -33,12 +33,25 @@ the stream is complete. It takes O(input + output).
 
 | Limit | Value |
 |---|---|
-| WOFF and WOFF2 output (`Limits::FONT`) | 256 MiB, above the largest system fonts' uncompressed size |
-| Brotli window (`Limits::FONT`) | 16 MiB, RFC 7932's largest |
+| WOFF and WOFF2 output (`Limits::font`) | 256 MiB, all tables together, above the largest system fonts' uncompressed size |
+| WOFF and WOFF2 work (`Limits::font`) | 2¹⁹ units and 4 for each of the file's bytes, all tables together |
+| Brotli window (`Limits::font`) | 16 MiB, RFC 7932's largest |
 | gzip output of an SVG-in-OpenType document (`Limits::SVG`) | 16 MiB, the [SVG](design.md#svg) input limit of such a document |
-| gzip blocks of Huffman codes of such a document | As many as what its face may still read allows, at 1 KiB each ([Colour glyphs](design.md#colour-glyphs)) |
+| gzip work of such a document | A unit for each byte that its face may still read ([Colour glyphs](design.md#colour-glyphs)) |
 | PNG inflate output | Exactly the filtered rows that the `IHDR` header implies. Each row is one filter byte and ⌈width × bits per pixel ÷ 8⌉ bytes, summed over Adam7's seven passes when interlaced, all but the last of which inflate twice. Image data past them is not inflated |
-| PNG deflate blocks of Huffman codes | As many as the work left to the image's draw allows, at 1.024 units each ([Embedded images](design.md#embedded-images)) |
+| PNG inflate work | What is left of the work of the image's draw ([Embedded images](design.md#embedded-images)) |
+
+Work is what a few bits of a stream, or none, can ask for: code tables for a
+block that holds little, and what a code of one symbol gives without reading a
+bit.
+
+| Part | Units | Instructions at most |
+|---|---|---|
+| A DEFLATE block of Huffman codes, fixed or dynamic | 1.024 | 45.000 |
+| A Brotli prefix code | 64, and 1 for each symbol of its alphabet | 81 a unit, besides reading the lengths of its codes |
+| A value of a Brotli context map of more than one tree | 2 | 81 |
+| A Brotli command read from no bits | 4 | 300 |
+| A Brotli literal read from no bits | 1 | 55 |
 
 ## Images
 

@@ -113,9 +113,6 @@ impl Work {
     }
 }
 
-/// The [`Work`] of a deflate block of Huffman codes.
-pub const DEFLATE_BLOCK_WORK: u64 = 1 << 10;
-
 /// The work of reading `bytes` of image data, a JPEG's when `jpeg`, whether
 /// it then decodes or not, which a caller charges before it reads the
 /// size: 256 to set up, and what walking each byte takes ([`Work`]). O(1).
