@@ -39,7 +39,7 @@ use crate::unicode::props::{self, GeneralCategory, GraphemeBreak, Script};
 
 use super::breaking::{GRAPHEME, MANDATORY};
 use super::faces::{Resolver, Span, StyleFaces, Styled};
-use super::shaped::{BOX, Item, ScriptMetrics, Setting, Shaped, is_break};
+use super::shaped::{BOX, Item, ScriptMetrics, Setting, Shaped, is_break, is_hidden};
 
 /// U+FE0E VARIATION SELECTOR-15, the text presentation selector.
 const VS15: char = '\u{FE0E}';
@@ -343,7 +343,7 @@ impl<'a> Itemizer<'a> {
             if !joins {
                 (first, alike) = (span, true);
             }
-            let hidden = cluster.chars().all(|c| is_default_ignorable(u32::from(c)));
+            let hidden = is_hidden(cluster);
             if joins && hidden && !blank {
                 items.last_mut().expect("the run's").range.end = end;
                 continue;

@@ -651,6 +651,10 @@ fn hidden_characters_take_no_part_of_a_ligature() {
     let thirds = [0, 1, 2, 4, 5].map(|at| (caret(at) / caret(5) * 3e3).round() / 1e3);
     assert_eq!(thirds, [0.0, 1.0, 2.0, 2.0, 3.0]);
     assert_eq!(whole.width(), lay("1/2").width());
+    // Where not even one character fits, a hidden one stays with it.
+    let mut narrow = whole.clone();
+    narrow.rebreak(&mut ShapeCache::new(), 0.0, None, Align::Start);
+    assert_eq!(texts(&narrow, "1/\u{ad}2"), ["1", "/\u{ad}", "2"]);
 }
 
 /// The paragraph `text` at level 0, of a style without a face.

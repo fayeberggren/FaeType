@@ -698,6 +698,11 @@ impl Shapes {
         for (k, bound) in bounds.windows(2).enumerate() {
             let after = ends.get(k).map_or(advance, |&end| on_grid(end));
             let part = Cluster {
+                kind: if is_hidden(texts[k]) {
+                    Kind::Hidden
+                } else {
+                    cluster.kind
+                },
                 start: bound[0] as u32,
                 end: bound[1] as u32,
                 first_glyph: match k {
@@ -798,6 +803,11 @@ pub(super) fn shape_alone(
         run,
         advance: on_grid(advance * scale),
     }
+}
+
+/// Whether shaping hides all the characters of `text`. O(text).
+pub(super) fn is_hidden(text: &str) -> bool {
+    text.chars().all(|c| is_default_ignorable(u32::from(c)))
 }
 
 /// The kind and the justification class of a cluster of characters `text`,
@@ -910,9 +920,8 @@ fn by_carets(texts: &[&str], carets: &[f32], advance: f32) -> Option<Vec<f32>> {
 /// except that one whose characters shaping hides takes nothing, unless all
 /// are. O(texts).
 fn equally(texts: &[&str], advance: f32) -> Vec<f32> {
-    let hidden = |text: &&str| text.chars().all(|c| is_default_ignorable(u32::from(c)));
-    let all = texts.iter().all(hidden);
-    let shown = |text: &&str| all || !hidden(text);
+    let all = texts.iter().all(|text| is_hidden(text));
+    let shown = |text: &&str| all || !is_hidden(text);
     let total = texts.iter().filter(|text| shown(text)).count() as f32;
     let mut count = 0;
     let end = |text: &&str| {
