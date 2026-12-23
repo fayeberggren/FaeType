@@ -21,8 +21,7 @@ pub(super) fn place(job: &mut Job) {
     let advances = job.instance.advances();
     job.placed.clear();
     job.placed.reserve(job.row.len());
-    for place in 0..job.row.len() {
-        let record = &job.row[place];
+    for record in job.row.all() {
         job.placed.push(ShapedGlyph {
             glyph: record.glyph,
             cluster: record.cluster,

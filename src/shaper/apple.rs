@@ -852,7 +852,7 @@ impl Run<'_, '_> {
     /// Pushes the current glyph and makes ligatures of what is pushed (ML1 to
     /// ML10). `None` if a list leads outside, or work ends it: what it stored
     /// before stays (ML9). O(actions + glyphs joined), which in a run is
-    /// O(glyphs + actions) as long as clusters rise.
+    /// O(glyphs + actions).
     fn ligate(&mut self, entry: Entry) -> Option<()> {
         let (row, stack, place) = (&mut *self.row, &mut self.stack, self.place);
         if entry.has(flag::MARK) && stack.last().is_none_or(|top| top.start != place) {
@@ -2014,7 +2014,7 @@ mod tests {
                 let mut row = row(&text, &work);
                 morx.substitute(&font, "en", shaped, &mut row, &work);
                 leave(&mut row, &mut Vec::new(), shaped == RTL);
-                let clusters: Vec<u32> = (0..row.len()).map(|place| row[place].cluster).collect();
+                let clusters: Vec<u32> = (0..row.len()).map(|place| row.cluster(place)).collect();
                 assert!(clusters.is_sorted() && row.len() <= 14_000);
                 let within = |&cluster: &u32| (cluster as usize) < text.len();
                 assert!(clusters.iter().all(within));

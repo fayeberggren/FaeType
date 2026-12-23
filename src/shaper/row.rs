@@ -4,8 +4,9 @@
 //!
 //! Clusters rise along the row, or fall where the run is shaped against its
 //! script. Every function but [`Row::arrange`] and [`Row::reverse`] keeps that
-//! order.
+//! order. A record doesn't always know its cluster: ask [`Row::cluster`].
 
+use std::mem::take;
 use std::ops::{Index, Range};
 
 use super::work::Work;
@@ -28,6 +29,7 @@ pub(super) struct Row<'a> {
     stepped: Range<Place>,
     pass: u8,
     flagged: Flagged,
+    sunk: Sunk,
     /// Gives a replaced glyph its classes (G4).
     gdef: Gdef<'a>,
     /// Each edit is charged.
@@ -50,6 +52,16 @@ impl Flagged {
     };
 }
 
+/// Glyphs whose records don't have their cluster yet, nor their flag, which is
+/// `flag`. Where clusters fall along the row, one that grows falls each time, and
+/// so all of it is written once.
+#[derive(Default)]
+struct Sunk {
+    places: Range<Place>,
+    cluster: u32,
+    flag: u8,
+}
+
 impl<'a> Row<'a> {
     pub fn new(gdef: Gdef<'a>, work: &'a Work) -> Row<'a> {
         Row {
@@ -61,6 +73,7 @@ impl<'a> Row<'a> {
             stepped: 0..0,
             pass: 0,
             flagged: Flagged::NONE,
+            sunk: Sunk::default(),
             gdef,
             work,
         }
@@ -299,6 +312,7 @@ impl<'a> Row<'a> {
                 lowest: u32::MAX,
             };
         }
+        self.settle(places.start);
         let new = self.flagged.places.end..places.end;
         let mut visited = new.len();
         for place in new {
@@ -318,17 +332,27 @@ impl<'a> Row<'a> {
         self.work.charge(visited);
     }
 
+    /// The cluster of the glyph at `place`.
+    pub fn cluster(&self, place: Place) -> u32 {
+        match self.sunk.places.contains(&place) {
+            true => self.sunk.cluster,
+            false => self[place].cluster,
+        }
+    }
+
     /// Joins `places`: all take the lowest cluster there, with the glyphs beside
     /// them that share that of the first or the last one (C1). O(places +
-    /// glyphs whose cluster falls).
+    /// glyphs whose cluster falls), but of those before `places` only the ones
+    /// that haven't sunk yet.
     pub fn one_cluster(&mut self, places: Range<Place>) {
         self.edit(places.len());
+        self.settle(places.start);
         let Some(lowest) = self.lowest(places.clone()) else {
             return;
         };
-        let before = self.sharing_before(places.start, lowest);
         let behind = self.sharing_behind(places.end - 1, lowest);
-        self.lower(before..behind, lowest, 0);
+        self.sink(places.start, lowest, 0);
+        self.lower(places.start..behind, lowest, 0);
     }
 
     /// The lowest cluster of `places`. O(places).
@@ -336,17 +360,57 @@ impl<'a> Row<'a> {
         places.map(|place| self[place].cluster).min()
     }
 
-    /// Where the unbroken row of glyphs that share the cluster of the one at
-    /// `place` begins, or `place` if that is `lowest` already. O(that row).
-    fn sharing_before(&self, mut place: Place, lowest: u32) -> Place {
-        let cluster = self[place].cluster;
-        while cluster > lowest && place > 0 && self[place - 1].cluster == cluster {
-            place -= 1;
+    /// Lowers the glyphs before `place` that share the cluster of the one there,
+    /// as [`Row::lower`], but has [`Row::settle`] write it. O(those of them that
+    /// haven't sunk yet).
+    fn sink(&mut self, place: Place, cluster: u32, flag: u8) {
+        let own = self[place].cluster;
+        if own <= cluster {
+            return;
         }
-        place
+        let mut start = place;
+        while start > self.sunk.places.end && self[start - 1].cluster == own {
+            start -= 1;
+        }
+        self.work.charge(place - start);
+        if start == self.sunk.places.end && self.sunk.cluster == own {
+            start = self.sunk.places.start;
+        } else {
+            self.settle(0);
+        }
+        self.sunk = Sunk {
+            places: start..place,
+            cluster,
+            flag,
+        };
     }
 
-    /// Behind which glyph that row ends, as [`Row::sharing_before`].
+    /// Writes the clusters and flags of the sunk glyphs from `place` on. Before
+    /// an edit there, or a look at the records. O(those).
+    #[inline]
+    fn settle(&mut self, place: Place) {
+        if place < self.sunk.places.end {
+            self.settle_some(place);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn settle_some(&mut self, place: Place) {
+        let sunk = take(&mut self.sunk);
+        let start = sunk.places.start;
+        self.lower(place.max(start)..sunk.places.end, sunk.cluster, sunk.flag);
+        if start < place {
+            self.sunk = Sunk {
+                places: start..place,
+                ..sunk
+            };
+        }
+    }
+
+    /// Behind which glyph the unbroken row of those ends that share the cluster of
+    /// the one at `place`, or behind `place` if that is `lowest` already.
+    /// O(that row).
     fn sharing_behind(&self, mut place: Place, lowest: u32) -> Place {
         let cluster = self[place].cluster;
         place += 1;
@@ -394,6 +458,7 @@ impl<'a> Row<'a> {
     /// the run may not grow so far, and then nothing has changed.
     /// O(glyphs) in a pass.
     pub fn split(&mut self, place: Place, glyphs: impl ExactSizeIterator<Item = u16>) -> bool {
+        self.settle(place);
         let old = self[place];
         let class = match u16::from(old.class) {
             glyph_class::LIGATURE => glyph_class::BASE as u8,
@@ -441,6 +506,7 @@ impl<'a> Row<'a> {
     /// what stands so.
     pub fn delete(&mut self, places: Range<Place>) {
         self.edit(places.len());
+        self.settle(places.start.saturating_sub(1));
         if places.start > 0 {
             let before = self[places.start - 1].cluster;
             let (mut cluster, mut flag) = (before, 0);
@@ -451,8 +517,8 @@ impl<'a> Row<'a> {
                     (cluster, flag) = (gone.cluster, gone.history & history::UNSAFE);
                 }
             }
-            let from = self.sharing_before(places.start - 1, cluster);
-            self.lower(from..places.start, cluster, flag);
+            self.sink(places.start - 1, cluster, flag);
+            self.lower(places.start - 1..places.start, cluster, flag);
         } else if places.end < self.len() {
             let lowest = self.lowest(places.clone()).unwrap_or(u32::MAX);
             let to = self.sharing_behind(places.end, lowest);
@@ -470,6 +536,7 @@ impl<'a> Row<'a> {
         like: Place,
         glyphs: impl ExactSizeIterator<Item = u16>,
     ) -> bool {
+        self.settle(place.min(like));
         let like = self[like];
         let opened = self.open(place, glyphs.len());
         if opened {
@@ -485,6 +552,7 @@ impl<'a> Row<'a> {
     /// in the cluster and with the features of the one at `first`. It has no
     /// class, whatever `GDEF` says. False as [`Row::split`]. O(1) in a pass.
     pub fn insert_circle(&mut self, place: Place, first: Place, glyph: u16) -> bool {
+        self.settle(place.min(first));
         let first = self[first];
         let opened = self.open(place, 1);
         if opened {
@@ -613,8 +681,10 @@ impl<'a> Row<'a> {
     }
 
     /// The records of `places` side by side. O(1), or O(places) if the gap lies
-    /// among them.
+    /// among them, and O(those that settle).
+    #[inline]
     fn slice(&mut self, places: Range<Place>) -> &mut [Record] {
+        self.settle(places.start);
         if places.start < self.gap && self.gap < places.end {
             self.shift(places.end);
         }
@@ -709,7 +779,15 @@ mod tests {
     }
 
     fn all(row: &Row) -> Vec<Record> {
-        (0..row.len()).map(|place| row[place]).collect()
+        let record = |place| {
+            let mut record = row[place];
+            if row.sunk.places.contains(&place) {
+                record.fall(row.sunk.cluster, row.sunk.flag);
+            }
+            assert_eq!(record.cluster, row.cluster(place));
+            record
+        };
+        (0..row.len()).map(record).collect()
     }
 
     /// Glyphs with their clusters, and `!` where a break is unsafe.
@@ -1763,9 +1841,11 @@ mod tests {
         }
         // A cluster that grows by a glyph at a time, at its end or its start.
         let falling = falling(rising.clone());
-        let end = cost(&rising, &|row, place| {
-            row.one_cluster(place..row.len().min(place + 2));
-            place + 1
+        let end = [&rising, &falling].map(|records| {
+            cost(records, &|row, place| {
+                row.one_cluster(place..row.len().min(place + 2));
+                place + 1
+            })
         });
         let start = cost(&falling, &|row, place| {
             let last = row.len() - place;
@@ -1777,7 +1857,25 @@ mod tests {
             row.delete(place + 1..row.len());
             place + 1
         });
-        assert!(end.max(start).max(shrink) < 6.0, "{end} {start} {shrink}");
+        // Each glyph made one with a piece of the next, so that all share a
+        // cluster.
+        let pieces = cost(&falling, &|row, place| {
+            if place + 1 < row.len() {
+                assert!(row.split(place + 1, [1, 2].into_iter()));
+                row.join(&[place, place + 1], 1, LIGATURE, Home::default());
+            }
+            place + 1
+        });
+        // A large cluster that falls with each glyph that leaves behind it.
+        let mut large = falling.clone();
+        large[..5000].iter_mut().for_each(|r| r.cluster = 9999);
+        let left = cost(&large, &|row, place| {
+            row.delete(place.max(5000)..place.max(5000) + 1);
+            place.max(5000)
+        });
+        for cost in [end[0], end[1], start, shrink, pieces, left] {
+            assert!(cost < 8.0, "{end:?} {start} {shrink} {pieces} {left}");
+        }
     }
 
     #[test]

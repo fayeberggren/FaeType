@@ -666,7 +666,7 @@ pub(super) fn settle(job: &mut Job) {
             let (mut low, mut high) = (0, job.row.len());
             while low < high {
                 let middle = (low + high) / 2;
-                if (job.row[middle].cluster < byte) == rises {
+                if (job.row.cluster(middle) < byte) == rises {
                     low = middle + 1;
                 } else {
                     high = middle;

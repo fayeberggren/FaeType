@@ -236,7 +236,7 @@ fn put(
     let Some(first) = made.first() else {
         return fell;
     };
-    if first.cluster < before && place > 0 && job.row[place - 1].cluster == before {
+    if first.cluster < before && place > 0 && job.row.cluster(place - 1) == before {
         shared.push(place);
     }
     // A tone mark that has gone before its syllable sorts with the marks there.
@@ -248,7 +248,7 @@ fn put(
             row.rotate(place - crossed..place + 1, crossed);
         }
     }
-    (behind, job.row[job.row.len() - 1].cluster)
+    (behind, job.row.cluster(job.row.len() - 1))
 }
 
 /// The characters before a run that its glyphs can depend on, the nearest

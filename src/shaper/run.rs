@@ -104,8 +104,7 @@ pub(super) fn close(job: &mut Job) -> Vec<ShapedGlyph> {
     if space == Some(None) {
         leave(&mut job.row, &mut job.placed, false);
     }
-    for (place, glyph) in job.placed.iter_mut().enumerate() {
-        let record = &job.row[place];
+    for (glyph, record) in job.placed.iter_mut().zip(job.row.all()) {
         glyph.cluster = record.cluster;
         glyph.unsafe_to_break = record.is(history::UNSAFE);
     }

@@ -338,7 +338,7 @@ impl Model {
     fn arrange(&self, job: &mut Job, places: Range<Place>) {
         let (start, end) = (places.start, places.end);
         // The next syllable can go on with the cluster of the last glyph.
-        let shared = end < job.row.len() && job.row[end - 1].cluster == job.row[end].cluster;
+        let shared = end < job.row.len() && job.row.cluster(end - 1) == job.row.cluster(end);
         let has = |at: usize, kind| is_plain(&job.row[start + at], &[kind]);
         if self.script == Script::Kannada
             && places.len() > 2
@@ -567,7 +567,7 @@ impl Model {
         }
 
         if job.row[start].rank == LEFT {
-            let text = job.run.range.start + job.row[start].cluster as usize;
+            let text = job.run.range.start + job.row.cluster(start) as usize;
             let text = job.run.text.get(..text).unwrap_or("");
             let before = match start {
                 0 => text.chars().next_back(),

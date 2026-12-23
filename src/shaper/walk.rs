@@ -46,8 +46,8 @@ pub(super) fn substitutions(job: &mut Job) {
 /// that share a cluster with it. O(its glyphs).
 fn end_of_unit(row: &Row, start: Place) -> Place {
     let begins = |place: &Place| {
-        let (before, record) = (&row[place - 1], &row[*place]);
-        before.syllable != record.syllable && before.cluster != record.cluster
+        let (before, place) = (place - 1, *place);
+        row[before].syllable != row[place].syllable && row.cluster(before) != row.cluster(place)
     };
     (start + 1..row.len()).find(begins).unwrap_or(row.len())
 }

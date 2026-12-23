@@ -188,8 +188,7 @@ fn find(job: &mut Job, on: u32, becomes: u8) {
 }
 
 /// Puts the glyphs of each syllable in the order of the script (Moves of USE).
-/// O(glyphs × log glyphs of a syllable), but O(glyphs²) in a run against the
-/// script's direction if each syllable spans two clusters.
+/// O(glyphs × log glyphs of a syllable).
 fn arrange(job: &mut Job) {
     let types = [syllable::LETTER, syllable::SYMBOL, syllable::BROKEN];
     syllables(job, &types, |job, places| {
@@ -321,5 +320,27 @@ mod tests {
         syllable_of(&[kind::B, kind::VPRE].repeat(10_000), &work, arrange);
         syllable_of(&[kind::H, kind::VPRE].repeat(10_000), &work, arrange);
         assert!((before - work.left()) / 16 < 10 * 60_000);
+    }
+
+    #[test]
+    fn a_run_against_the_script_is_arranged_in_linear_time() {
+        let work = Work::of_run(20_000);
+        syllable_of(&[kind::B; 20_000], &work, |job| {
+            // Each syllable begins in the cluster that the one before it ends in.
+            for place in (1..19_999).step_by(2) {
+                job.row.one_cluster(place..place + 2);
+            }
+            job.row.turn();
+            for place in (0..20_000).step_by(2) {
+                let number = (place / 2) as u8;
+                job.row.set_kind(place + 1, kind::VPRE, 0);
+                job.row
+                    .set_syllable(place..place + 2, number, syllable::LETTER);
+            }
+            let before = work.left();
+            arrange(job);
+            assert!(job.row.all().iter().all(|record| record.cluster == 0));
+            assert!((before - work.left()) / 16 < 10 * 20_000);
+        });
     }
 }

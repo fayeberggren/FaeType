@@ -515,9 +515,7 @@ stands in the [module's documentation](../src/shaper/mod.rs).
 | `cache.rs` | The [last runs](#shaping-cache) |
 
 A run passes through these stages. Beside the lookups each is O(glyphs), but
-where it sorts n marks of a letter or n glyphs of a syllable, in O(n log n), and
-where syllables join clusters in a run against its script's direction, in up to
-O(glyphs²), which the [work](#work-and-its-limits) bounds:
+where it sorts n marks of a letter or n glyphs of a syllable, in O(n log n):
 
 1. **Read.** Characters become letters, and letters become glyphs in the row.
 2. **Substitute.** The script cuts the row into syllables and takes its first

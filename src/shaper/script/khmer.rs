@@ -33,8 +33,7 @@ const LAST: &[&[u8; 4]] = &[b"pres", b"abvs", b"blws", b"psts"];
 
 /// Puts circles into the broken syllables, switches the features on where they
 /// belong, and brings a subscript ra and the left matras to the front of each
-/// syllable. O(glyphs × log glyphs of a syllable), but O(glyphs²) in a run against
-/// the script's direction if each syllable spans two clusters.
+/// syllable. O(glyphs × log glyphs of a syllable).
 fn arrange(job: &mut Job) {
     circles(job, syllable::BROKEN, CIRCLE, None);
     let pref = switches(job, &[b"pref"]);

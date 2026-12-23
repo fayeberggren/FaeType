@@ -57,8 +57,7 @@ mod rank {
 }
 
 /// Puts circles into the broken syllables and sorts each syllable.
-/// O(glyphs × log glyphs of a syllable), but O(glyphs²) in a run against the
-/// script's direction if each syllable spans two clusters.
+/// O(glyphs × log glyphs of a syllable).
 fn arrange(job: &mut Job) {
     circles(job, syllable::BROKEN, CIRCLE, None);
     syllables(job, &[syllable::LETTER, syllable::BROKEN], |job, places| {
