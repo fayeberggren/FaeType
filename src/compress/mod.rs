@@ -65,7 +65,7 @@ pub struct Limits {
     /// later matches to reach.
     pub window: usize,
     /// The most work a few of the stream's bits, or none, may ask for. A
-    /// unit retires at most about 81 instructions:
+    /// unit retires at most about 98 instructions:
     ///
     /// | Part | Units |
     /// |---|---|
