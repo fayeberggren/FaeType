@@ -282,9 +282,10 @@ When you change pixels on purpose:
 
 What has to hold is in design.md's [Fuzzing](design.md#fuzzing). A quarter of
 the fonts for texts have fields of their shaping and layout tables overwritten.
-A third of the runs are vertical. No run is cut in a damaged font that `morx`
-serves, or in one of those that `UNCUT` in `tests/fuzz/fonts.rs` names, which
-show an exception on the list in `src/shape/mod.rs` or spend the work of a run.
+A third of the runs and half of the paragraphs are vertical. No run is cut in a
+damaged font that `morx` serves, or in one of those that `UNCUT` in
+`tests/fuzz/fonts.rs` names, which show an exception on the list in
+`src/shape/mod.rs` or spend the work of a run.
 Nor are lines held to their width in a font that `morx` serves, or in those that
 `SPENT` in `tests/fuzz/layout.rs` names, where to find their ends can use up
 [the work there is for it](design.md#step-3-break-lines).

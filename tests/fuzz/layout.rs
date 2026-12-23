@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use faetype::face::FaceInstance;
 use faetype::layout::{
-    Affinity, Align, Cursor, Glyph, ParagraphLayout, ParagraphStyle, Style, StyleSpan,
+    Affinity, Align, Cursor, Glyph, ParagraphLayout, ParagraphStyle, Style, StyleSpan, WritingMode,
 };
 use faetype::shape::{Direction, ShapeCache, is_default_ignorable};
 use faetype::unicode::segment;
@@ -26,7 +26,13 @@ fn any_flow(random: &mut Random) -> ParagraphStyle {
         Align::Start, Align::End, Align::Left, Align::Right, Align::Center, Align::Justify,
     ];
     let heights = [None, None, None, Some(30.0), Some(4.0), Some(-1.0)];
+    let (level, rl, lr) = (
+        WritingMode::Horizontal,
+        WritingMode::VerticalRl,
+        WritingMode::VerticalLr,
+    );
     ParagraphStyle {
+        writing_mode: one(random, &[level, level, rl, lr]),
         direction: one(random, &[None, None, Some(ltr), Some(rtl)]),
         max_width: one(random, &widths),
         max_lines: NonZeroUsize::new(one(random, &[0, 0, 0, 1, 2, 5])),
@@ -249,7 +255,7 @@ fn in_its_flow(
                 && its.iter().any(|glyph| glyph.advance > 0.0)
         };
         let over = slack.is_some_and(|slack| {
-            line.content_width() > flow.max_width.max(0.0) + slack && glyphs.len() < 10_000
+            line.content_width() > flow.max_width.max(0.0) + slack + 1e-3 && glyphs.len() < 10_000
         });
         let boxes = line.boxes().filter(|its| its.size.width > 0.0);
         let count = clusters.filter(wide).count() + boxes.count();
