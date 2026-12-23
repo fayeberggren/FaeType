@@ -582,12 +582,13 @@ it still land on the base. A mark with an empty outline is placed as a point.
 
 ### Ligatures
 
-A base that a ligature of n letters made is cut into n slices of width / n, and
-a mark lands on the slice of the letter it followed. A mark that followed no
-letter of that ligature, such as every mark after the ligature's last glyph,
-takes the last one. Letter i, from 0, is slice i from the left when the
-*requested* direction is left to right and slice n − 1 − i when it is right to
-left.
+A base of the class *ligature* that a ligature of n letters made is cut into n
+slices of width / n, and a mark lands on the slice of the letter it followed. A
+mark that followed no letter of that ligature, such as every mark after the
+ligature's last glyph, takes the last one. Letter i, from 0, is slice i from the
+left when the *requested* direction is left to right and slice n − 1 − i when it
+is right to left. A base of any other class stays whole (`H`), as a ligature
+that `GDEF` calls none does.
 
 ## Hangul
 

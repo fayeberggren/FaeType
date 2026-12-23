@@ -6,6 +6,7 @@ use std::ops::Range;
 use super::row::Row;
 use super::{Direction, Home, Job, Place, Record};
 use crate::face::Extents;
+use crate::tables::layout::glyph_class;
 use crate::unicode::props::{self, GeneralCategory, IndicPositionalCategory, Script};
 
 /// Places the marks of the run. O(glyphs), and an outline to load for each mark
@@ -51,7 +52,12 @@ fn category(record: &Record) -> GeneralCategory {
 /// Places the marks of `group`, whose first glyph is their base. O(group).
 fn place_group(job: &mut Job, group: Range<Place>) {
     job.row.flag(group.clone());
-    let (base, letters) = (group.start, job.row[group.start].home);
+    let base = group.start;
+    // Only what is of the class of ligatures is cut.
+    let letters = match u16::from(job.row[base].class) {
+        glyph_class::LIGATURE => job.row[base].home,
+        _ => Home::default(),
+    };
     let whole = bounds(job, base);
     let gap = i64::from(job.instance.face().units_per_em() / 16);
     let shaped = job.recipe.shaped;
@@ -379,7 +385,9 @@ mod tests {
             ('\u{10900}', 599, [0, 0, 599, 500]),
             ('\u{301}', 0, [0, 0, 870, 500]),
         ];
-        let font = font(tables(&boxes));
+        let mut tables = tables(&boxes);
+        tables.push(classes(&[('a', 2), ('\u{10900}', 2), ('b', 1)]));
+        let font = font(tables);
         let shape = |base: char, letters: &[u8]| {
             let text = format!("{base}{}", "\u{301}".repeat(letters.len()));
             let work = Work::of_run(text.len());
@@ -407,6 +415,11 @@ mod tests {
         assert_eq!(
             shape('a', &[2, 2, 9]),
             "a=0+599|acute=0@-735,562+0|acute=0@-735,1124+0|acute=0@-535,562+0"
+        );
+        // What `GDEF` calls no ligature stays whole.
+        assert_eq!(
+            shape('b', &[1, 2]),
+            "b=0+520|acute=0@-695,562+0|acute=0@-695,1124+0"
         );
     }
 
