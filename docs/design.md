@@ -594,7 +594,10 @@ than a try:
   before them, and these are asked for again before the next entry.
 - **Sieves.** The check of a table keeps which glyphs each lookup and each
   subtable begins at: 256 and 64 bits, by the last bits of the glyph's number.
-  Only a glyph that both let through is searched in the subtable's coverage.
+  The row has one of its own glyphs, those of one syllable while the walk is in
+  it, and an entry whose sieve shares no bit with it is passed by in one step.
+  Elsewhere only a glyph that the lookup's sieve and the subtable's let through is
+  searched in the subtable's coverage.
 
 A contextual lookup can hold a rule for each distance at which some glyph may
 stand, each in a subtable of its own, and Duployan's do. So a try finds the

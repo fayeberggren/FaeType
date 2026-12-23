@@ -11,6 +11,7 @@ use std::mem::take;
 use std::ops::{Index, Range};
 
 use super::passed::{Kind, Passed, SHORT, Slot, Sought};
+use super::sieve::Sieve;
 use super::work::Work;
 use super::{Home, Place, Record, Saw, Seen, UNKNOWN, View, hidden, history};
 use crate::tables::layout::{Gdef, coverage, flag, glyph_class};
@@ -35,6 +36,9 @@ pub(super) struct Row<'a> {
     room: usize,
     /// Where `next` and `before` stop.
     stretch: Range<Place>,
+    /// Its glyphs, and some that edits have replaced, once [`Row::may_hold`] is
+    /// asked.
+    holds: Option<Sieve>,
     /// How many ligatures have a number.
     ligatures: u16,
     /// An edit cuts out what it touches ([`Row::touch`]).
@@ -91,6 +95,7 @@ impl<'a> Row<'a> {
             gap: 0,
             room: 0,
             stretch: 0..0,
+            holds: None,
             ligatures: 0,
             passed: RefCell::default(),
             flagged: Flagged::NONE,
@@ -120,11 +125,13 @@ impl<'a> Row<'a> {
         self.records.push(record);
         self.marks.push(ASK);
         self.stretch.end += 1;
+        self.holds = None;
     }
 
     /// Shuts the lookups up in `places`, a unit. Until [`Row::widen`], edit
     /// nothing outside.
     pub fn narrow(&mut self, places: Range<Place>) {
+        self.holds = None;
         self.stretch = places;
         self.word = None;
     }
@@ -164,6 +171,24 @@ impl<'a> Row<'a> {
 
     pub fn mark_at(&self, place: Place) -> u64 {
         self.marks[self.at(place)]
+    }
+
+    /// Whether one of the glyphs there may be one of `glyphs`. O(1), but O(places)
+    /// for the first question about a stretch.
+    #[inline(always)]
+    pub fn may_hold(&mut self, glyphs: &Sieve) -> bool {
+        if self.holds.is_none() {
+            let held = self.stretch().map(|place| self[place].glyph);
+            self.holds = Some(Sieve::of(held));
+        }
+        self.holds.is_some_and(|holds| holds.may_meet(glyphs))
+    }
+
+    /// Has the stretch hold `glyph` too.
+    fn hold(&mut self, glyph: u16) {
+        if let Some(holds) = &mut self.holds {
+            holds.add(glyph, true);
+        }
     }
 
     /// The first glyph behind `from` that the flags don't pass over, if it lies
@@ -737,6 +762,7 @@ impl<'a> Row<'a> {
                 history: history::CIRCLE | first.history & history::UNSAFE,
                 ..Record::default()
             };
+            self.hold(glyph);
         }
         opened
     }
@@ -827,6 +853,7 @@ impl<'a> Row<'a> {
     /// Writes `glyph` at `place`, and all that goes with it. O(log classes).
     fn write(&mut self, place: Place, glyph: u16, class: u8) -> &mut Record {
         self.touch(place..place + 1);
+        self.hold(glyph);
         let at = self.at(place);
         let (gdef, record) = (&self.gdef, &mut self.records[at]);
         record.glyph = glyph;
@@ -1191,6 +1218,32 @@ mod tests {
         assert_eq!(looks(&mut || row.nearest_behind(0, &all), 20), short);
         row.forget_passed();
         assert_eq!(looks(&mut || row.nearest_behind(21, &all), 61), 16 + 40);
+    }
+
+    #[test]
+    fn a_stretch_holds_its_glyphs_and_those_of_its_edits() {
+        let work = Work::of_run(99);
+        let mut row = row("abc", &work);
+        let held = |row: &mut Row| -> Vec<u16> {
+            let held = |glyph: &u16| row.may_hold(&Sieve::of(std::iter::once(*glyph)));
+            (0..256).filter(held).collect()
+        };
+        assert_eq!(held(&mut row), [97, 98, 99]);
+        row.narrow(1..2);
+        assert_eq!(held(&mut row), [98]);
+        row.change(1, 1);
+        assert!(row.split(1, [2, 3].into_iter()));
+        assert!(row.insert(1, 1, [4].into_iter()));
+        assert!(row.insert_circle(1, 1, 5));
+        row.join(&[1, 2], 6, 0, Home::default());
+        assert_eq!(held(&mut row), [1, 2, 3, 4, 5, 6, 98]);
+        row.widen();
+        assert_eq!(held(&mut row), [2, 3, 6, 97, 99]);
+        row.push(Record {
+            glyph: 98,
+            ..row[0]
+        });
+        assert_eq!(held(&mut row), [2, 3, 6, 97, 98, 99]);
     }
 
     #[test]

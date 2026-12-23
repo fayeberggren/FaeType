@@ -793,10 +793,16 @@ impl<'a> Job<'a> {
         }
     }
 
-    /// The lookup `number` of that table, if it has it (T6).
+    /// That table and its lookup `number`, if it has it (T6).
+    fn lookup(&self, number: u16) -> Option<(Layout<'a>, &'a Lookup)> {
+        let layout = self.layout()?;
+        let lookup = layout.lookups.list.get(usize::from(number))?;
+        Some((layout, lookup))
+    }
+
+    /// The same lookup, to be tried.
     fn open(&self, number: u16) -> Option<Open<'a>> {
-        let Layout { data, lookups } = self.layout()?;
-        let lookup = lookups.list.get(usize::from(number))?;
+        let (Layout { data, lookups }, lookup) = self.lookup(number)?;
         Some(Open {
             data,
             lookup,

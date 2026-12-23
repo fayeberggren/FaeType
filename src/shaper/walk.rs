@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use super::held::{add_sums, learn, mark};
 use super::recipe::settle;
-use super::row::Row;
+use super::row::{ASK, Row};
 use super::rules::try_at;
 use super::syllable::cut;
 use super::work::SYLLABLE;
@@ -67,11 +67,17 @@ fn stages(job: &mut Job, entries: Range<u16>, steps: &[(u16, Step)]) {
 
 /// Tries each of `entries` in turn at every glyph of the row's stretch where it
 /// may act: from the first to the last, but a reverse chain from the last to the
-/// first (S1). Once the work is spent, it does nothing (W3). O(glyphs) for every
-/// 64 entries and for each that may act somewhere, and what it costs there.
+/// first (S1). Once the work is spent, it does nothing (W3). O(entries), O(glyphs)
+/// for every 64 of them and for each that may act somewhere, and what it costs
+/// there.
 pub(super) fn walk(job: &mut Job, entries: Range<u16>) {
     if job.held.is_none() {
-        return entries.for_each(|number| pass(job, number));
+        for number in entries {
+            if may_begin(job, number) {
+                pass(job, number);
+            }
+        }
+        return;
     }
     let (mut start, end) = (u32::from(entries.start), u32::from(entries.end));
     while start < end {
@@ -83,7 +89,11 @@ pub(super) fn walk(job: &mut Job, entries: Range<u16>) {
         }
         while marked & left != 0 {
             let number = (marked & left).trailing_zeros();
-            pass(job, (64 * word + number) as u16);
+            let entry = (64 * word + number) as u16;
+            // All are marked for a glyph of which nothing is known.
+            if marked != ASK || may_begin(job, entry) {
+                pass(job, entry);
+            }
             left &= !1 << number;
             if left != 0 && job.row.has_changed() {
                 // A later one may only now have something to do.
@@ -92,6 +102,18 @@ pub(super) fn walk(job: &mut Job, entries: Range<u16>) {
         }
         start = next;
     }
+}
+
+/// Whether entry `number` may begin at one of the stretch's glyphs, by the sieves
+/// alone. O(1), but as [`Row::may_hold`].
+fn may_begin(job: &mut Job, number: u16) -> bool {
+    job.entry = number;
+    let lookup = job.lookup(job.recipe.entries[usize::from(number)].lookup);
+    let begins = lookup.is_some_and(|(_, lookup)| job.row.may_hold(&lookup.sieve));
+    if !begins {
+        job.work.pass(1);
+    }
+    begins
 }
 
 /// Tries entry `number` where the marks say that it may act, or at every glyph
@@ -335,16 +357,16 @@ mod tests {
             substitutions(job);
             assert_eq!((glyphs(job).as_str(), job.placed.len()), ("aa", 4));
         });
-        // A pass is work, also where the entry is off or the row is empty.
+        // A pass is work, also where the entry is off. One look at the row tells
+        // that no glyph of it begins the lookup.
         let many = vec![lookups[0]; 1000];
-        for (text, passes) in [("a".repeat(999), 0..1000), (String::new(), 0..1000)] {
+        for (text, cost) in [("a".repeat(999), 999 + 16), ("b".repeat(999), 1)] {
             let work = Work::of_run(0);
             with(&many, &text, &work, |job| {
                 job.recipe = keep(recipe(&[1; 1000], 0, &[]));
                 let before = work.left();
-                walk(job, passes);
-                let passes = 1000 * (text.len() as u64 + 16);
-                assert_eq!(before.saturating_sub(passes), work.left());
+                walk(job, 0..1000);
+                assert_eq!(before.saturating_sub(1000 * cost), work.left());
                 assert_eq!(glyphs(job), text);
             });
         }

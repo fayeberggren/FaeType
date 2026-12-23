@@ -250,23 +250,16 @@ impl Held {
     /// subtables of those that may × log glyphs covered).
     fn beginning(&mut self, job: &mut Job, record: &Record) -> Option<Pair> {
         let at_work = job.entry;
-        let (entries, placing) = (&job.recipe.entries, job.recipe.placing);
+        let entries = &job.recipe.entries;
         let mut set = take(&mut self.spare);
         set.clear();
         set.resize(2 * entries.len().div_ceil(64), 0);
-        let tables = [
-            (job.gsub, 0..placing),
-            (job.gpos, placing..entries.len() as u16),
-        ];
-        for (layout, numbers) in tables {
-            let lookups = layout.map_or(&[][..], |layout| &layout.lookups.list);
-            for number in numbers {
-                let lookup = lookups.get(usize::from(entries[usize::from(number)].lookup));
-                if lookup.is_some_and(|its| its.sieve.may_hold(record.glyph)) {
-                    job.entry = number;
-                    let on = u32::from(begins_at(job, record));
-                    set[usize::from(number / 32)] |= on << (number % 32);
-                }
+        for (number, entry) in (0..).zip(entries) {
+            job.entry = number;
+            let lookup = job.lookup(entry.lookup);
+            if lookup.is_some_and(|(_, its)| its.sieve.may_hold(record.glyph)) {
+                let on = u32::from(begins_at(job, record));
+                set[usize::from(number / 32)] |= on << (number % 32);
             }
         }
         job.entry = at_work;
