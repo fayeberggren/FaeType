@@ -165,6 +165,8 @@ pub struct Glyphs<'a> {
     /// The bounds of the font's glyphs, as `head` gives them.
     pub bounds: [i16; 4],
     source: Source<'a>,
+    /// `VVAR` read as `HVAR` is, for its advances.
+    vvar: Option<var::Metrics<'a>>,
     /// The work that may still be spent.
     work: &'a mut u64,
     commands: Vec<Command>,
@@ -182,8 +184,8 @@ enum Source<'a> {
         cff: Cff,
         store: Option<Store<'a>>,
         vorg: Option<Vorg<'a>>,
-        /// `HVAR`; `VVAR` read as one, for its advances; and its origins.
-        metrics: [Option<var::Metrics<'a>>; 2],
+        hvar: Option<var::Metrics<'a>>,
+        /// `VVAR`'s vertical origins.
         origins: Option<var::Metrics<'a>>,
         scratch: Box<cff::Scratch>,
     },
@@ -271,6 +273,7 @@ impl<'a> Glyphs<'a> {
         let fvar = table(b"fvar").and_then(|fvar| Fvar::parse(fvar).ok());
         let axes = fvar.map_or(0, |fvar| fvar.axes.len());
         let varied = |tag| table(tag).filter(|_| axes > 0);
+        let vvar = varied(b"VVAR").filter(|vvar| vmtx.is_some() && var::Metrics::new(vvar).is_ok());
         let source = if cff {
             let (data, cff2) = match table(b"CFF2") {
                 Some(data) => (data, true),
@@ -278,16 +281,13 @@ impl<'a> Glyphs<'a> {
             };
             let cff = Cff::parse(data, cff2)?;
             let store = cff.variation_store(data).filter(|_| axes > 0);
-            let vvar = varied(b"VVAR").filter(|_| vmtx.is_some());
-            let metrics = |table: &'a [u8]| var::Metrics::new(table).ok();
             Source::Cff {
                 data,
                 cff,
                 store: store.and_then(|store| Store::new(store).ok()),
                 vorg: table(b"VORG").and_then(|vorg| Vorg::new(vorg).ok()),
-                metrics: [varied(b"HVAR").and_then(metrics), vvar.and_then(metrics)],
-                origins: (vvar.filter(|vvar| metrics(vvar).is_some()))
-                    .and_then(var::Metrics::origins),
+                hvar: varied(b"HVAR").and_then(|hvar| var::Metrics::new(hvar).ok()),
+                origins: vvar.and_then(var::Metrics::origins),
                 scratch: Box::default(),
             }
         } else {
@@ -327,6 +327,7 @@ impl<'a> Glyphs<'a> {
             still: 0,
             bounds: head.bounds,
             source,
+            vvar: vvar.and_then(|vvar| var::Metrics::new(vvar).ok()),
             work,
             commands: Vec::new(),
             polygons: Polygons::default(),
@@ -591,39 +592,52 @@ impl<'a> Glyphs<'a> {
             advance: self.hmtx.advance(glyph),
             ..Placement::default()
         };
-        let axes = self.axes;
-        let Source::Cff {
-            vorg,
-            metrics,
-            origins,
-            ..
-        } = &self.source
-        else {
-            let found = RefCell::default();
-            let noting = Noting {
-                axes,
-                found: &found,
-            };
-            let base = self.phantoms(glyph, &noting)?;
-            placement.origin = self.vmtx.map(|_| base[1]);
-            for region in found.into_inner() {
-                let there = self.phantoms(glyph, &Only(&region))?;
-                let moves = [0, 1, 2].map(|i| there[i] - base[i]);
-                if moves != [0.0; 3] {
-                    placement.moves.push((self.regions.id(region)?, moves));
-                }
+        let (axes, vvar) = (self.axes, self.vvar);
+        let (hvar, origins) = match &self.source {
+            Source::Cff {
+                vorg,
+                hvar,
+                origins,
+                ..
+            } => {
+                let vorg = vorg.filter(|_| self.vmtx.is_some());
+                placement.origin = vorg.map(|vorg| vorg.origin(glyph).into());
+                (*hvar, *origins)
             }
-            return Ok(placement);
+            Source::Glyf { .. } => {
+                let found = RefCell::default();
+                let noting = Noting {
+                    axes,
+                    found: &found,
+                };
+                let base = self.phantoms(glyph, &noting)?;
+                placement.origin = self.vmtx.map(|_| base[1]);
+                for region in found.into_inner() {
+                    let there = self.phantoms(glyph, &Only(&region))?;
+                    let mut moves = [0, 1, 2].map(|i| there[i] - base[i]);
+                    if vvar.is_some() {
+                        // Its vertical advances are the ones that count.
+                        moves[2] = 0.0;
+                    }
+                    if moves != [0.0; 3] {
+                        placement.moves.push((self.regions.id(region)?, moves));
+                    }
+                }
+                (None, None)
+            }
         };
-        placement.origin = (vorg.filter(|_| self.vmtx.is_some())).map(|v| v.origin(glyph).into());
-        let ([hvar, vvar], origins) = (*metrics, *origins);
         let moved = |place: usize, scalars: &[f32]| match place {
             0 => hvar.map_or(0.0, |hvar| hvar.advance(glyph, scalars)),
             1 => origins.map_or(0.0, |origins| origins.advance(glyph, scalars)),
             _ => vvar.map_or(0.0, |vvar| vvar.advance(glyph, scalars)),
         };
-        for (place, metrics) in [hvar, vvar, vvar].into_iter().enumerate() {
-            let Some(var::Metrics { store, .. }) = metrics else {
+        let stores = [
+            hvar.map(|hvar| hvar.store),
+            origins.map(|origins| origins.store),
+            vvar.map(|vvar| vvar.store),
+        ];
+        for (place, store) in stores.into_iter().enumerate() {
+            let Some(store) = store else {
                 continue;
             };
             let count = store.region_count();
@@ -654,6 +668,7 @@ impl<'a> Glyphs<'a> {
 #[cfg(test)]
 mod tests {
     use super::super::truetype::{Contours, Variations};
+    use super::super::variations;
     use super::*;
     use crate::tables::glyf::Packed;
 
@@ -761,5 +776,23 @@ mod tests {
             let shape = glyphs.shape(0).unwrap().unwrap();
             assert_eq!((shape.layers.len(), glyphs.still), (layers, still));
         }
+    }
+
+    #[test]
+    fn vertical_advances_vary_as_vvar_has_them() {
+        let mut face = moved(1);
+        let (mut store, mut list) = (variations::Store::default(), Regions::default());
+        let region = list.id([[0, 1, 0x4000]].into()).unwrap();
+        let row = store.row(&[(region, 30)]).unwrap();
+        let vvar = store.metrics([vec![row], vec![row]], &list, 1);
+        face.tables.insert(Tag::new(b"VVAR"), vvar.into());
+        for (tag, from) in [(b"vhea", b"hhea"), (b"vmtx", b"hmtx")] {
+            let table = face.tables[&Tag::new(from)].clone();
+            face.tables.insert(Tag::new(tag), table);
+        }
+        let mut work = u64::MAX;
+        let mut glyphs = Glyphs::new(&face, false, &mut work).unwrap();
+        let moves = glyphs.placement(0).unwrap().moves;
+        assert_eq!(moves, [(0, [0.0, 0.0, 30.0])]);
     }
 }
