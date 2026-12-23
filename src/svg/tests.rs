@@ -395,7 +395,8 @@ fn cuts_arcs_into_as_few_cubics_as_keep_the_curve_and_its_length_at_a_scale() {
     // Three quarters of an ellipse turned by 30°, and a quarter about the tip
     // of a thin one.
     let turned = "M 866.0254037844386 500 A 1000 300 30 1 1 150 -259.8076211353316";
-    let tip = "M 707.1067811865476 -70.71067811865476 A 1000 100 0 0 1                707.1067811865476 70.71067811865476";
+    let tip = "M 707.1067811865476 -70.71067811865476 A 1000 100 0 0 1 \
+               707.1067811865476 70.71067811865476";
     // Each with its smaller radius beside 1.000, its angle, the first
     // parameter in turns, and the quarters of a turn it runs.
     for (shape, ry, angle, start, quarters) in [
