@@ -704,6 +704,8 @@ a *box* (`held.rs`), which has
   each other. One that finds it gone starts another.
 - **What a run learns counts apart**, up to a sixteenth of its
   [work](#work-and-its-limits). So with a box no run spends more than without.
+  As it may spend less, a hostile font's text can depend at the limit on what was
+  shaped before, but a real font's never does.
 - **Its size is bounded.** The recipes and boxes of a face take 2 MiB at most
   while no run is at work. Past that the boxes and requests that were longest
   unused leave. A box of 2 MiB learns nothing more, and a recipe keeps at most 16
