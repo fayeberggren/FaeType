@@ -535,7 +535,8 @@ impl<'a> Breaker<'a> {
             .map(|face| shape_alone(self.cache, face, &styled.style, "\u{2026}", direction));
         let mut room = alone.as_ref().map_or(0.0, |alone| f64::from(alone.advance));
         let ends = self.ends(first);
-        let mark = room + 2.0 * f64::from(item.setting.spacing);
+        // However close its style sets it, it leaves the text no more room.
+        let mark = (room + 2.0 * f64::from(item.setting.spacing)).max(0.0);
         let shown = self.last_fitting(&ends, At::Ellipsis(mark), out);
         if let Some((next, needed)) = shown {
             item.range.start = self.cluster(next - 1).range().end;

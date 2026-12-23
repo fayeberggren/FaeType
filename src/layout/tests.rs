@@ -2404,6 +2404,13 @@ fn letters_stand_apart_but_not_from_the_ends_of_a_line() {
         layout.caret(Cursor { offset, affinity }).primary.x / ADVANCE
     });
     assert_eq!(carets, [0.0, 1.5, 3.5, 5.0]);
+    // An ellipsis takes the place of some text, however close it stands.
+    let mut layout = apart("abcd", &[(1, -3.0), (4, 0.0)], f32::INFINITY);
+    let (cache, one_line) = (&mut ShapeCache::new(), NonZeroUsize::new(1));
+    layout.rebreak(cache, 2.0 * ADVANCE, one_line, Align::Start);
+    let glyphs = first(&layout).runs().flat_map(|run| run.glyphs());
+    let clusters: Vec<usize> = glyphs.map(|glyph| glyph.cluster).collect();
+    assert_eq!(clusters, [0, 1, 2, 3]);
     // What follows a tab starts on its stop, eight spaces and their spacing
     // along, whatever its own.
     let layout = apart("a\tb", &[(2, 1.0), (3, 0.5)], f32::INFINITY);
