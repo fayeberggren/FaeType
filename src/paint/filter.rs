@@ -14,7 +14,7 @@
 //! primitive's result, converted to the picture's space, is the group's
 //! content.
 //!
-//! Blurs are Gaussian to a sixth of a step of 8 bits (`paint::blur`), and
+//! Blurs are Gaussian to a fifth of a step of 8 bits (`paint::blur`), and
 //! offsets whole device pixels.
 //!
 //! Each image holds only the pixels where it may be other than transparent

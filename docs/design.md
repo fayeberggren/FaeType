@@ -2959,7 +2959,7 @@ whole pixels over the sum of these values (`paint::blur`):
 | More | The weighted sum of the nine nearest of samples σ / 1,45 apart. Each of these is the weighted sum of the pixels that have it among their nine nearest. Both weights are a Gaussian of σ / √2, which applied twice is one of σ | ⌈6,2σ⌉ px away |
 
 - **Error:** no picture brings a pixel further from the exact convolution than
-  0,03 steps of 8 bits, or 0,16 where linear light is then encoded as sRGB.
+  0,03 steps of 8 bits, or 0,18 where linear light is then encoded as sRGB.
 - **Position:** the samples lie at multiples of their distance from the device's
   origin, so a pixel has the same bits in every tile and part of a picture.
 - **Cost:** past a σ of 1,8 a wider blur has fewer samples and takes less. The

@@ -15,8 +15,8 @@
 //! first one's samples, of which a wider blur has fewer.
 //!
 //! No picture brings a pixel further from the exact convolution than
-//! 5 × 10⁻⁵ of the values' range along an axis: along both, 0,03 steps of 8
-//! bits, or 0,16 where linear light is then encoded as sRGB.
+//! 5,2 × 10⁻⁵ of the values' range along an axis: along both, 0,03 steps of 8
+//! bits, or 0,18 where linear light is then encoded as sRGB.
 //!
 //! The samples lie at whole multiples of their distance from the device's
 //! origin, and every sum adds in the order of the positions. So a pixel's bits
