@@ -168,9 +168,9 @@ impl Paragraph {
     /// The rules up to I2. O(n).
     fn resolve(original: Vec<BidiClass>, brackets: &[Bracket], level: Option<u8>) -> Paragraph {
         let n = original.len();
-        // BD9: each isolate initiator's matching PDI, or n.
+        // BD9: each isolate initiator's matching PDI and each PDI's matching
+        // initiator, or n.
         let mut matching = vec![n; n];
-        let mut matched_pdi = vec![false; n];
         let mut open = Vec::new();
         for (index, &class) in original.iter().enumerate() {
             if isolate_initiator(class) {
@@ -178,7 +178,7 @@ impl Paragraph {
             } else if class == BidiClass::PDI {
                 if let Some(initiator) = open.pop() {
                     matching[initiator] = index;
-                    matched_pdi[index] = true;
+                    matching[index] = initiator;
                 }
             } else if class == BidiClass::B {
                 open.clear();
@@ -215,7 +215,7 @@ impl Paragraph {
         let mut sequence = Vec::new();
         for run in &runs {
             let first = kept[run.start];
-            if original[first] == BidiClass::PDI && matched_pdi[first] {
+            if original[first] == BidiClass::PDI && matching[first] < n {
                 continue;
             }
             sequence.clear();
@@ -404,7 +404,6 @@ fn explicit(
     let mut stack = vec![initial];
     let mut overflow_isolates = 0usize;
     let mut overflow_embeddings = 0usize;
-    let mut valid_isolates = 0usize;
     for index in 0..classes.len() {
         let top = *stack.last().expect("the stack keeps its first entry");
         let class = original[index];
@@ -446,7 +445,6 @@ fn explicit(
                     (top.level + 2) & !1
                 };
                 if level <= MAX_DEPTH && overflow_isolates == 0 && overflow_embeddings == 0 {
-                    valid_isolates += 1;
                     stack.push(Status {
                         level,
                         override_class: None,
@@ -459,13 +457,9 @@ fn explicit(
             PDI => {
                 if overflow_isolates > 0 {
                     overflow_isolates -= 1;
-                } else if valid_isolates > 0 {
+                } else if matching[index] < matching.len() {
                     overflow_embeddings = 0;
-                    while !stack.last().expect("an isolate entry").isolate {
-                        stack.pop();
-                    }
-                    stack.pop();
-                    valid_isolates -= 1;
+                    while !stack.pop().expect("the initiator's entry").isolate {}
                 }
                 let top = *stack.last().expect("the stack keeps its first entry");
                 levels[index] = top.level;
@@ -489,7 +483,6 @@ fn explicit(
                 stack.truncate(1);
                 overflow_isolates = 0;
                 overflow_embeddings = 0;
-                valid_isolates = 0;
             }
             BN => levels[index] = top.level,
             _ => {
@@ -509,7 +502,8 @@ struct Context<'a> {
     /// The embedding levels X1–X8 give.
     embedding: &'a [u8],
     brackets: &'a [Bracket],
-    /// Each isolate initiator's matching PDI, or the paragraph's length.
+    /// Each isolate initiator's matching PDI and each PDI's matching
+    /// initiator, or the paragraph's length.
     matching: &'a [usize],
     paragraph_level: u8,
 }
