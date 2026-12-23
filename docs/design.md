@@ -197,11 +197,14 @@ character.
 
 A PDF file names the glyphs of its fonts in three ways, which a `Face` answers
 from its tables. It reads them when you ask and keeps nothing of them, so a
-face that nobody asks costs nothing more.
+face that nobody asks costs nothing more. What else a PDF reader needs it brings
+itself: Type 1 fonts (`FontFile`), which FæType does not open, the encodings that
+PDF names, such as `WinAnsiEncoding`, the Adobe Glyph List, by which a name
+stands for a character, and CMaps.
 
 | Function of `Face` | Gives | From |
 |---|---|---|
-| `glyph_names()` | A glyph's name and a name's glyph, the first of several | A name-keyed CFF font's charset, else `post` versions 1, 2, and 2.5 |
+| `glyph_names()` | A glyph's name and a name's glyph, the first of several | A name-keyed CFF font's charset, else `post` versions 1, 2, and 2.5. Versions 3 and 4 hold no names |
 | `encoding()` | The glyph of each code from 0 to 255, 0 for none | A name-keyed CFF font's built-in encoding |
 | `cids()` | A CID's glyph and a glyph's CID, with the registry, ordering, and supplement of the character collection | A CID-keyed CFF font's charset |
 
