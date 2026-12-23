@@ -579,7 +579,6 @@ impl<T> Table<T> {
         for (hash, value) in old.into_iter().flatten() {
             let dropped = self.place(hash, value);
             debug_assert!(dropped.is_none(), "doubling drops no entry");
-            self.len -= usize::from(dropped.is_some());
         }
     }
 
