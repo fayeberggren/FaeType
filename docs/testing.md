@@ -61,7 +61,8 @@ own program (`harness = false`):
   rather than a pass count.
 - `tests/shaping/` also prints one `not run` line per exclusion reason, with its
   count.
-- `tests/font_fuzz.rs` always runs its seeds from `tests/fonts/`.
+- `tests/font_fuzz.rs` always runs its seeds from `tests/fonts/` and the font it
+  builds.
 
 ## Run the GPU kernels on a device
 
@@ -139,7 +140,7 @@ full reset leaves freed video memory uncleared until a reboot.
 | `tests/golden/` | The pixels of every glyph of a pinned corpus against recorded hashes, and fonts with their hinting instructions against the same fonts without them ([below](#golden-coverage)) | `harfbuzz`, `katex`, `stix-two`, `lm-math`, `noto`, `noto-cjk`, `source-sans`, `noto-emoji`, `color-fonts`, `tests/fonts/`, `tests/data/golden.txt` |
 | `tests/masters.rs` | The named instances of a variable font, in TrueType and CFF2 outlines, against the static fonts that its makers build | `source-sans` |
 | `tests/icons.rs` | The outline and raster of every Lucide icon's stroke, and the picture of each document, against the area that a round pen sweeps over | `lucide` |
-| `tests/font_fuzz.rs` | Everything that reads a font, on mutated fonts from fixed seeds ([below](#font-fuzzing)) | `tests/fonts/`, then `harfbuzz`, `katex`, and `color-fonts` |
+| `tests/font_fuzz.rs` | Everything that reads a font, on mutated fonts from fixed seeds ([below](#font-fuzzing)) | `tests/fonts/` and a font it builds, then `harfbuzz`, `katex`, and `color-fonts` |
 | `tests/fitting.rs` | Grid fitting of 26 faces at 9–23 ppem: movement limits, whole-pixel stems and zones, validation clamps, and repeatability. It prints refit rates | `katex`, `harfbuzz`, `tests/fonts/` |
 | `tests/baselines.rs` | `BASE` tables against HarfBuzz and the reference tool's reading of them ([below](#baselines)) | `harfbuzz`, the derived `baselines` |
 | `tests/math.rs` | `MATH` constants, glyph information, kern lists, constructions, and device tables against fontTools. `stretch` of parentheses, brackets, braces, radicals, and arrows at 20 sizes against assemblies built from the font data | `stix-two`, `lm-math`, `harfbuzz`, the derived `math` |
@@ -259,6 +260,7 @@ When you change pixels on purpose:
 - face opening, metrics, names, character mapping, glyph names, codes, and CIDs,
   and whether a face needs its bytecode;
 - `CFF ` tables alone, as well as the whole fonts;
+- a font built in the test, whose `cmap` has format 2;
 - outlines, rasters, and grid fitting, which must not move a point
   horizontally, nor more than 1 px vertically;
 - colour glyphs (COLR pictures and colour bitmaps), whether a face has colour,

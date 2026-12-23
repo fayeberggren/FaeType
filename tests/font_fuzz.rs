@@ -1,6 +1,6 @@
 //! Seeded mutation fuzzing of font opening, outlines, and rasters: the test
-//! fonts in `tests/fonts/`, and when `tools/fetch-data.sh` has fetched them,
-//! the HarfBuzz API test fonts, KaTeX's WOFF and WOFF2 fonts, and the COLRv1
+//! fonts in `tests/fonts/`, one built here with a `cmap` of format 2, and when
+//! `tools/fetch-data.sh` has fetched them, the HarfBuzz API test fonts, KaTeX's WOFF and WOFF2 fonts, and the COLRv1
 //! test fonts of googlefonts/color-fonts, each at most 64 KiB, and the `CFF `
 //! tables of those that have one, alone. Each of a fixed number of iterations
 //! mutates one seed with a generator seeded by the iteration, opens every
@@ -312,7 +312,7 @@ fn exercise_names(face: &Face) -> Result<(), String> {
     let _ = face.encoding();
     for (platform, encoding) in [(3, 0), (3, 1), (1, 0)] {
         let map = face.cmap_subtable(platform, encoding);
-        for code in [0, 65, 255, 0xf041, 0x1_f600] {
+        for code in [0, 65, 255, 0x8140, 0xf041, 0x1_f600] {
             let _ = map.and_then(|map| map.glyph(code));
         }
     }
@@ -478,6 +478,55 @@ fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
     Ok(())
 }
 
+/// A font of four empty glyphs whose `cmap` maps through format 2: the bytes
+/// 0x41 to 0x43 alone, and 0x40 to 0x42 after 0x81. O(1).
+fn two_byte_font() -> Vec<u8> {
+    const GLYPHS: u16 = 4;
+    let mut keys = [0; 256];
+    keys[0x81] = 8;
+    // Each subheader's first low byte, how many, delta, and range offset.
+    let subheaders = [[0x41, 3, 0, 10], [0x40, 3, 0xffff, 8]];
+    let glyphs = [1, 2, 3, 2, 3, 4];
+    let mut subtable = vec![2, 2 * (3 + 256 + 8 + 6), 0];
+    subtable.extend(keys);
+    subtable.extend(subheaders.as_flattened());
+    subtable.extend(glyphs);
+    let mut cmap = vec![0, 2, 1, 0, 0, 20, 3, 1, 0, 20];
+    cmap.extend(subtable);
+    let mut head = vec![1, 0, 1, 0, 0, 0, 0x5f0f, 0x3cf5, 0, 1000];
+    head.extend([0; 12]);
+    head.extend([0, 8, 2, 0, 0]);
+    let mut hhea = vec![1, 0, 800, 0xff38, 0];
+    hhea.extend([0; 12]);
+    hhea.push(1);
+    let mut hmtx = vec![500];
+    hmtx.extend([0; GLYPHS as usize]);
+    let tables = [
+        (b"cmap", cmap),
+        (b"glyf", vec![0; 2]),
+        (b"head", head),
+        (b"hhea", hhea),
+        (b"hmtx", hmtx),
+        (b"loca", vec![0; GLYPHS as usize + 1]),
+        (b"maxp", vec![0, 0x5000, GLYPHS]),
+    ];
+    let mut data: Vec<u8> = [1, 0, tables.len() as u16, 64, 2, 48]
+        .map(u16::to_be_bytes)
+        .concat();
+    let mut at = data.len() + 16 * tables.len();
+    for (tag, table) in &tables {
+        let length = 2 * table.len();
+        data.extend(*tag);
+        data.extend([0, at as u32, length as u32].map(u32::to_be_bytes).concat());
+        at += length.next_multiple_of(4);
+    }
+    for (_, table) in &tables {
+        data.extend(table.iter().flat_map(|word: &u16| word.to_be_bytes()));
+        data.resize(data.len().next_multiple_of(4), 0);
+    }
+    data
+}
+
 /// The fetched files under `dir` with one of `extensions`, at most
 /// `MAX_SEED` bytes, or `None` when `dir` is absent. O(f log f).
 fn seeds(dir: &Path, extensions: &[&str]) -> Option<Vec<Vec<u8>>> {
@@ -507,6 +556,11 @@ fn main() -> ExitCode {
     .iter()
     .map(|font| font.to_vec())
     .collect();
+    let own = two_byte_font();
+    let face = Face::parse(Cow::Owned(own.clone()), 0).expect("the built font opens");
+    let mapped = ['A', 'C', '\u{8140}', '\u{8142}'].map(|c| face.glyph(c));
+    assert_eq!(mapped, [Some(1), Some(3), Some(1), Some(3)]);
+    corpus.push(own);
     let mut not_run = Vec::new();
     for (dir, extensions) in [
         ("harfbuzz/test/api/fonts", &["ttf", "otf"][..]),

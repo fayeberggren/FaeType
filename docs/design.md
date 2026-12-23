@@ -134,7 +134,7 @@ first bad read, never undefined behaviour. Parsing contains no `unsafe`.
 | Group | Tables |
 |---|---|
 | Required and metrics | `head`, `hhea`, `hmtx`, `maxp`, `name`, `OS/2`, `post`, `vhea`, `vmtx`, `VORG`, `gasp` |
-| Character mapping | `cmap` formats 0, 4, 6, 10, 12, 13, and 14 (below) |
+| Character mapping | `cmap` formats 0, 2, 4, 6, 10, 12, 13, and 14 (below) |
 | Outlines | `loca` and `glyf`; `CFF ` with Type 2 charstrings (each glyph's outline as a list of drawing operators), local and global subroutines, FDArray and FDSelect (a font's parts and the part each glyph belongs to), and CID-keyed fonts (glyphs numbered by character collection); `CFF2` with `blend`, `vsindex`, and its item variation store |
 | Variations | `fvar`, `avar` versions 1 and 2, `gvar` with shared tuples and private point numbers, `HVAR`, `VVAR`, `MVAR`, `STAT`, and item variation stores (shared tables of deltas) with delta-set index maps |
 | Layout | `GDEF` (glyph classes, mark sets, ligature carets, variation store), `GSUB` (substitution), `GPOS` (positioning), `BASE` (below), and `kern` formats 0 and 2 with Apple's and Microsoft's headers. `JSTF` is ignored |
@@ -181,6 +181,11 @@ its encoding, its font page, in the high byte of `fsSelection` in a version 0
 | 0, none | At U+F000 plus the code point, as above |
 | 0xB2, Simplified Arabic, and 0xB3, Traditional Arabic | At the private-use code that Microsoft's [Legacy Arabic Font Encodings](https://learn.microsoft.com/en-us/typography/legacy/legacy_arabic_fonts) gives the character, a letter in its isolated form; an ASCII mark that has its glyph there at the code of its own byte (`src/tables/cmap/arabic.rs`) |
 | Any other | None |
+
+**Codes of one and two bytes.** Format 2 was made for encodings such as
+Shift-JIS, in which some bytes are a code alone and others begin one of two
+bytes. A code up to 0xFF is looked up as one byte, and one past it as two, the
+high byte first. A byte that begins a code maps to nothing by itself.
 
 **A subtable by name.** `Face::cmap_subtable(platform, encoding)` gives the one
 you ask for instead, read by its own codes, as PDF's rules for simple TrueType

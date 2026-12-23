@@ -1,4 +1,4 @@
-//! `cmap`: characters to glyphs, through formats 0, 4, 6, 10, 12, and 13,
+//! `cmap`: characters to glyphs, through formats 0, 2, 4, 6, 10, 12, and 13,
 //! and variation sequences through format 14.
 //!
 //! The subtable is chosen once per face in HarfBuzz's order: 3/0 Symbol,
@@ -91,6 +91,8 @@ fn check(data: &[u8], offset: usize) -> Result<u16> {
     let format = u16_at(data, offset)?;
     let (header, record, count) = match format {
         0 => (6, 1, 256),
+        // The key of each byte, and the first subheader.
+        2 => (518, 8, 1),
         4 => (16, 8, u32::from(u16_at(data, offset + 6)? / 2)),
         6 => (10, 2, u16_at(data, offset + 8)?.into()),
         10 => (20, 2, u32_at(data, offset + 16)?),
@@ -107,7 +109,7 @@ fn check(data: &[u8], offset: usize) -> Result<u16> {
 /// of `format`. O(1).
 fn language(data: &[u8], offset: usize, format: u16) -> Result<u32> {
     match format {
-        0 | 4 | 6 => u16_at(data, offset + 4).map(u32::from),
+        0 | 2 | 4 | 6 => u16_at(data, offset + 4).map(u32::from),
         _ => u32_at(data, offset + 8),
     }
 }
@@ -236,9 +238,10 @@ fn segment_start_at(offset: usize, count: usize, index: usize) -> usize {
     offset + 16 + 2 * count + 2 * index
 }
 
-/// A format 4 segment. A code from `start` on maps to its own value plus
-/// `delta` modulo 65.536, or with a glyph array, at `glyphs` in the table,
-/// to its entry there plus `delta`, and to 0 where that is 0.
+/// A format 4 segment, or the low bytes of a format 2 subheader. A code from
+/// `start` on maps to its own value plus `delta` modulo 65.536, or with a
+/// glyph array, at `glyphs` in the table, to its entry there plus `delta`,
+/// and to 0 where that is 0.
 struct Segment {
     start: u16,
     delta: u16,
@@ -276,6 +279,38 @@ impl Segment {
     }
 }
 
+/// Which subheader of the format 2 subtable at `offset` `byte` has: 0 when
+/// it is a code of its own, another when it is the high byte of codes of
+/// two bytes. O(1).
+fn subheader(data: &[u8], offset: usize, byte: usize) -> Result<usize> {
+    Ok(usize::from(u16_at(data, offset + 6 + 2 * byte)? / 8))
+}
+
+/// The glyph `code`, of one byte up to 0xff and of two past it, maps to in
+/// the format 2 subtable at `offset`, 0 for none. O(1).
+fn mixed(data: &[u8], offset: usize, code: u16) -> Result<u16> {
+    let [high, low] = code.to_be_bytes();
+    let single = high == 0;
+    let byte = if single { low } else { high };
+    let index = subheader(data, offset, byte.into())?;
+    if single != (index == 0) {
+        return Ok(0);
+    }
+    let at = offset + 518 + 8 * index;
+    let (count, range) = (u16_at(data, at + 2)?, u16_at(data, at + 6)?);
+    let row = Segment {
+        start: u16_at(data, at)?,
+        delta: u16_at(data, at + 4)?,
+        glyphs: Some(at + 6 + usize::from(range)),
+    };
+    let low = u16::from(low);
+    // The range offset counts from its own place, so 0 leads to no glyphs.
+    if range == 0 || low < row.start || low - row.start >= count {
+        return Ok(0);
+    }
+    row.glyph(data, low)
+}
+
 /// The first code of the array of format 6 or 10 at `offset`, how many it
 /// maps, and where in the table their glyphs lie. O(1).
 fn array(data: &[u8], offset: usize, format: u16) -> Result<(u32, u32, usize)> {
@@ -293,6 +328,7 @@ fn array(data: &[u8], offset: usize, format: u16) -> Result<(u32, u32, usize)> {
 fn lookup(data: &[u8], offset: usize, format: u16, c: u32) -> Result<u16> {
     match format {
         0 if c <= 0xff => Ok(data[offset + 6 + c as usize].into()),
+        2 if c <= 0xffff => mixed(data, offset, c as u16),
         4 if c <= 0xffff => {
             let c = c as u16;
             let segments = usize::from(u16_at(data, offset + 6)? / 2);
@@ -342,9 +378,10 @@ fn lookup(data: &[u8], offset: usize, format: u16, c: u32) -> Result<u16> {
 /// of an earlier one is read only past that end, as [`glyph`]'s binary
 /// search would rarely reach it, so a malformed subtable cannot make the
 /// walk repeat code points. O(s + n) for s segments or groups and n code
-/// points of formats 0, 6, and 10 and of format 4 segments with glyph
-/// arrays; format 4 segments without one, and format 12 and 13 groups, take
-/// O(1) each, and each of a font page's at most 253 characters O(log s).
+/// points of formats 0, 6, and 10, of format 4 segments with glyph arrays,
+/// and under format 2's high bytes; format 4 segments without a glyph array,
+/// and format 12 and 13 groups, take O(1) each, and each of a font page's at
+/// most 253 characters O(log s).
 pub fn coverage(data: &[u8], choice: &Choice, glyph_count: u16, mut cover: impl FnMut(u32, u32)) {
     let Some((offset, format, how)) = choice.subtable else {
         return;
@@ -438,6 +475,17 @@ fn codes_in(data: &[u8], offset: usize, format: u16, runs: &mut Runs) -> Result<
         0 => {
             for (code, &glyph) in (0..).zip(slice(data, offset + 6, 256)?) {
                 runs.code(code, glyph.into());
+            }
+        }
+        2 => {
+            for high in 0..=0xff {
+                if high != 0 && subheader(data, offset, high.into())? == 0 {
+                    continue;
+                }
+                for low in 0..=0xff {
+                    let code = u16::from_be_bytes([high, low]);
+                    runs.code(code.into(), mixed(data, offset, code)?);
+                }
             }
         }
         4 => {
@@ -670,6 +718,119 @@ mod tests {
         let length = out.len() as u16;
         out.0[2..4].copy_from_slice(&length.to_be_bytes());
         out.0
+    }
+
+    /// Format 2 whose bytes `highs` have the subheaders given with them, of
+    /// `rows` (first low byte, delta, glyphs), and the others row 0. O(n).
+    fn format2(highs: &[(u8, u16)], rows: &[(u16, i16, &[u16])]) -> Vec<u8> {
+        let mut keys = [0; 256];
+        for &(high, row) in highs {
+            keys[usize::from(high)] = 8 * row;
+        }
+        let glyphs: usize = rows.iter().map(|(.., glyphs)| glyphs.len()).sum();
+        let mut out = Bytes::default();
+        out.u16(2)
+            .u16((518 + 8 * rows.len() + 2 * glyphs) as u16)
+            .u16(0);
+        for key in keys {
+            out.u16(key);
+        }
+        // Range offsets: from each to its row's glyphs after the subheaders.
+        let mut glyphs_at = 8 * rows.len();
+        for (index, &(first, delta, glyphs)) in rows.iter().enumerate() {
+            out.u16(first).u16(glyphs.len() as u16).i16(delta);
+            out.u16((glyphs_at - 8 * index - 6) as u16);
+            glyphs_at += 2 * glyphs.len();
+        }
+        for &(.., glyphs) in rows {
+            for &glyph in glyphs {
+                out.u16(glyph);
+            }
+        }
+        out.0
+    }
+
+    /// Format 2 of the bytes 0x41 to 0x43, of the low bytes 0x40 to 0x42 of
+    /// 0x81, and of 0xfe and 0xff of 0x82 and 0x9f.
+    fn shift_jis() -> Vec<u8> {
+        let rows: [(u16, i16, &[u16]); 3] = [
+            (0x41, 0, &[1, 0, 3]),
+            (0x40, -2, &[6, 1, 0]),
+            (0xfe, 5, &[1, 2]),
+        ];
+        format2(&[(0x81, 1), (0x82, 2), (0x9f, 2)], &rows)
+    }
+
+    #[test]
+    fn maps_codes_of_one_and_two_bytes_through_format_2() {
+        let data = cmap(&[(3, 1, shift_jis()), (1, 0, shift_jis())]);
+        let choice = choose(&data, 0).unwrap();
+        assert_eq!(choice.subtable.map(|s| s.1), Some(2));
+        let map = Subtable::find(&data, 1, 0, u16::MAX).unwrap();
+        for (code, expected) in [
+            (0x40, None),
+            (0x41, Some(1)),
+            (0x42, None),
+            (0x43, Some(3)),
+            (0x44, None),
+            // A high byte alone, and a low byte after one of one byte.
+            (0x81, None),
+            (0x4141, None),
+            (0x813f, None),
+            (0x8140, Some(4)),
+            // The glyph wraps past 0, and one of 0 takes no delta.
+            (0x8141, Some(0xffff)),
+            (0x8142, None),
+            (0x8143, None),
+            (0x82fe, Some(6)),
+            (0x9fff, Some(7)),
+            (0x1_8140, None),
+        ] {
+            assert_eq!(glyph(&data, &choice, code), expected, "{code:#x}");
+            let expected = expected.filter(|&glyph| glyph != u16::MAX);
+            assert_eq!(map.glyph(code), expected, "{code:#x}");
+        }
+        // One byte short of the first subheader's end.
+        let mut short = cmap(&[(3, 1, format2(&[], &[(0, 0, &[])]))]);
+        assert!(Subtable::find(&short, 3, 1, 9).is_some());
+        short.pop();
+        assert!(Subtable::find(&short, 3, 1, 9).is_none());
+    }
+
+    #[test]
+    fn a_malformed_format_2_subtable_maps_within_the_table() {
+        let whole = cmap(&[(3, 1, shift_jis())]);
+        let read = |data: &[u8]| {
+            let choice = choose(data, 0).unwrap();
+            let mut codes = 0;
+            coverage(data, &choice, u16::MAX, |first, last| {
+                assert!(first <= last && last <= 0xffff);
+                codes += last - first + 1;
+            });
+            for high in [0, 0x41, 0x81, 0x82, 0x9f, 0xff] {
+                for low in 0..=0xff {
+                    let _ = glyph(data, &choice, high << 8 | low);
+                }
+            }
+            codes
+        };
+        // 0x41, 0x43, 0x8140, and two of 0x82 and of 0x9f, but not 0x8141,
+        // whose glyph is past the count.
+        assert_eq!(read(&whole), 7);
+        // Without the range offset of 0x41 to 0x43.
+        let mut data = whole.clone();
+        data[12 + 518 + 6..][..2].fill(0);
+        assert_eq!(read(&data), 5);
+        for end in 12..whole.len() {
+            assert!(read(&whole[..end]) <= 7, "cut at {end}");
+        }
+        for at in (12..whole.len() - 1).step_by(2) {
+            for value in [0u16, 1, 8, 0x7fff, 0x8000, 0xfff8, 0xffff] {
+                let mut data = whole.clone();
+                data[at..at + 2].copy_from_slice(&value.to_be_bytes());
+                read(&data);
+            }
+        }
     }
 
     fn format12(groups: &[(u32, u32, u32)], format: u16) -> Vec<u8> {
@@ -916,6 +1077,10 @@ mod tests {
         format0.bytes(&glyphs);
         assert_coverage_agrees(&cmap(&[(1, 0, format0.0.clone())]), 0, 5);
         assert_coverage_agrees(&cmap(&[(1, 1, format0.0)]), 0, 5);
+        for (platform, encoding) in [(3, 1), (3, 0), (1, 0), (1, 1)] {
+            let data = cmap(&[(platform, encoding, shift_jis())]);
+            assert_coverage_agrees(&data, 0, 7);
+        }
         // Overlapping groups are walked once each past the earlier end.
         let overlapping = format12(&[(0, 0x10_ffff, 1), (0, 0x10_ffff, 1)], 13);
         let data = cmap(&[(3, 10, overlapping)]);
