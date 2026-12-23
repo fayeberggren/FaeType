@@ -49,8 +49,13 @@ const WIDEST: f64 = (1 << 24) as f64;
 /// The samples a sum takes at a time.
 const TAPS: usize = 9;
 
-/// Eight neighbouring values of a row.
-type Lane = [f32; LANES];
+/// Eight neighbouring values of a row, aligned as a [`Block`]'s are. A build
+/// for x86-64-v2 moves eight unaligned ones as two fours, in the AVX2 kernel
+/// too, and a wide blur of 128² px or more then takes 1,6 to 1,9 times the
+/// instructions.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(align(32))]
+struct Lane([f32; LANES]);
 
 /// Pixels or samples along an axis.
 type Span = Range<i64>;
@@ -247,10 +252,10 @@ impl Sheet {
         let mut rows: [&mut [Lane]; TAPS] =
             from_fn(|_| &mut rows.next().expect("a row to each tap")[..width]);
         let weights = link.weights[0].map(|weight| [weight * scale; LANES]);
-        for (at, from) in line.iter().enumerate() {
+        for (at, Lane(from)) in line.iter().copied().enumerate() {
             for (row, weights) in rows.iter_mut().zip(&weights) {
-                let to = row[at];
-                row[at] = from_fn(|i| to[i] + weights[i] * from[i]);
+                let to = row[at].0;
+                row[at].0 = from_fn(|i| to[i] + weights[i] * from[i]);
             }
         }
     }
@@ -265,9 +270,9 @@ impl Sheet {
                 let mut to = to.chunks_exact_mut(self.width).map(|row| &mut row[at]);
                 let to: [&mut Lane; LANES] = from_fn(|_| to.next().expect("eight rows"));
                 for i in 0..LANES {
-                    let from = &group[i * from.width + column];
+                    let from = &group[i * from.width + column].0;
                     for j in 0..LANES {
-                        to[j][i] = from[j];
+                        to[j].0[i] = from[j];
                     }
                 }
             }
@@ -275,25 +280,27 @@ impl Sheet {
     }
 }
 
-/// Makes `line` the sum of as many `rows` as there are `weights`, each by its
-/// own. O(n t) for its n values and t weights.
+/// Makes `line` the sum of as many `rows`, of what `eight` gives of each eight,
+/// as there are `weights`, each by its own. O(n t) for its n values and t
+/// weights.
 #[inline(always)]
-fn take<'a>(
-    mut rows: impl Iterator<Item = &'a [Lane]>,
+fn take<'a, T: 'a>(
+    mut rows: impl Iterator<Item = &'a [T]>,
+    eight: impl Fn(&T) -> [f32; LANES],
     weights: &[[f32; TAPS]],
     line: &mut [Lane],
 ) {
     let width = line.len();
     for (round, weights) in weights.iter().enumerate() {
-        let rows: [&[Lane]; TAPS] = from_fn(|_| &rows.next().expect("a row to each tap")[..width]);
+        let rows: [&[T]; TAPS] = from_fn(|_| &rows.next().expect("a row to each tap")[..width]);
         let weights = weights.map(|weight| [weight; LANES]);
         for (at, to) in line.iter_mut().enumerate() {
-            let mut sum = if round == 0 { Lane::default() } else { *to };
+            let mut sum = if round == 0 { [0.0; LANES] } else { to.0 };
             for (row, weights) in rows.iter().zip(&weights) {
-                let from = row[at];
+                let from = eight(&row[at]);
                 sum = from_fn(|i| sum[i] + weights[i] * from[i]);
             }
-            *to = sum;
+            to.0 = sum;
         }
     }
 }
@@ -376,7 +383,8 @@ impl Pass {
         (across + down) * self.components.len() as u64 / 4
     }
 
-    /// The eights of its longest line and of its largest [`Sheet`]. O(1).
+    /// The eights of its longest line, of at most three, and of its largest
+    /// [`Sheet`]. O(1).
     fn lanes(&self) -> [usize; 2] {
         let widths = [&self.from, &self.to, &self.samples].map(|spans| length(&spans[0]));
         let width = widths.into_iter().fold(0, usize::max);
@@ -388,7 +396,7 @@ impl Pass {
     pub fn bytes(&self) -> u64 {
         let [line, sheet] = self.lanes();
         let sheets = if self.axes[0].is_narrow() { 1 } else { 2 };
-        let lanes = (2 * line + sheets * sheet) * size_of::<Lane>();
+        let lanes = (3 * line + sheets * sheet) * size_of::<Lane>();
         let links = |axis: usize| length(&union(&self.from[axis], &self.to[axis]));
         (lanes + (links(0) + links(1)) * size_of::<Link>()) as u64
     }
@@ -415,34 +423,46 @@ impl Task for Run<'_> {
         let [_, lanes] = pass.lanes();
         let mut sheet = Sheet::new(lanes);
         let mut turned = Sheet::new(if x.is_narrow() { 0 } else { lanes });
-        // Narrow sums along a row take values up to its samples' sides.
-        let columns = if x.is_narrow() { samples_x } else { from_x };
-        let skip = (from_x.start - columns.start) as usize;
+        // A row's narrow sums take its place.
+        let columns = if x.is_narrow() {
+            &union(from_x, to_x)
+        } else {
+            from_x
+        };
+        let skip = (from_x.start - columns.start) as usize / LANES;
         let line = |columns: &Span| vec![Lane::default(); length(columns).div_ceil(LANES)];
         let (mut read, mut taken) = (line(columns), line(to_x));
         for component in pass.components.clone() {
             // The rows, or the samples down the columns that they are given to.
             sheet.reset(samples_y, columns);
             for (row, link) in links_y.of(from_y) {
-                let line = read.as_flattened_mut()[skip..].as_chunks_mut().0;
-                for (to, from) in line.iter_mut().zip(input.span(row as i32, &pass.ink)) {
-                    *to = from.0[component];
-                }
-                if y.is_narrow() {
-                    sheet.row_mut(row).copy_from_slice(&read);
+                let line = if y.is_narrow() {
+                    sheet.row_mut(row)
                 } else {
+                    &mut read[..]
+                };
+                let pixels = input.span(row as i32, &pass.ink);
+                for (to, from) in line[skip..].iter_mut().zip(pixels) {
+                    to.0 = from.0[component];
+                }
+                if !y.is_narrow() {
                     sheet.give(&read, link, y.scale());
                 }
             }
             // These blurred along themselves, from the target's first column on.
             if x.is_narrow() {
                 let (_, link) = links_x.of(to_x).next().expect("a column");
-                let first = (link.first - columns.start) as usize;
+                let [first, own] =
+                    [link.first, columns.start].map(|at| (at - samples_x.start) as usize);
+                // A row between zeros, up to its samples' sides.
+                let mut flat = vec![0.0; length(samples_x)];
                 for row in samples_y.clone() {
                     let row = sheet.row_mut(row);
-                    let from = &row.as_flattened()[first..];
-                    let moved = (0..).map(|tap| from[tap..].as_chunks().0);
-                    take(moved, &link.weights[..x.rounds], &mut taken);
+                    for (to, from) in flat[own..].as_chunks_mut().0.iter_mut().zip(&*row) {
+                        *to = from.0;
+                    }
+                    let moved = (0..).map(|tap| flat[first + tap..].as_chunks::<LANES>().0);
+                    take(moved, |eight| *eight, &link.weights[..x.rounds], &mut taken);
                     row[..taken.len()].copy_from_slice(&taken);
                 }
             } else {
@@ -454,17 +474,22 @@ impl Task for Run<'_> {
                 turned.reset(to_x, samples_y);
                 for (row, link) in links_x.of(to_x) {
                     let rows = sheet.from(link.first);
-                    take(rows, &link.weights[..x.rounds], turned.row_mut(row));
+                    take(
+                        rows,
+                        |lane| lane.0,
+                        &link.weights[..x.rounds],
+                        turned.row_mut(row),
+                    );
                 }
                 sheet.turn(&turned);
             }
             // The rows of the result, taken from them.
             for (row, link) in links_y.of(to_y) {
                 let rows = sheet.from(link.first);
-                take(rows, &link.weights[..y.rounds], &mut taken);
+                take(rows, |lane| lane.0, &link.weights[..y.rounds], &mut taken);
                 let to = result.span_mut(row as i32, &pass.target);
                 for (to, from) in to.iter_mut().zip(&taken) {
-                    to.0[component] = *from;
+                    to.0[component] = from.0;
                 }
             }
         }

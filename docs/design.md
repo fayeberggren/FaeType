@@ -2736,7 +2736,7 @@ which makes each of these cost what others do. On a CPU with AVX2:
 | Of a gradient | 27 to 84, or up to 170 where up to 13 stops lie within a few pixels |
 | Of an image | 50 to 82 |
 | Of a group | 15 to 38, or up to 70 under a blend mode, hue the heaviest |
-| Of a filter | 6 to 69, or up to 97 of a blur of one row |
+| Of a filter | 6 to 69, or up to 98 of a blur of one row and 131 of a blur of one pixel |
 | Of the picture's own | 8 to 43, the most of a translucent picture in sRGB-encoded values |
 | Of reading the operations | 5 to 33 |
 
@@ -2963,15 +2963,16 @@ whole pixels over the sum of these values (`paint::blur`):
 - **Position:** the samples lie at multiples of their distance from the device's
   origin, so a pixel has the same bits in every tile and part of a picture.
 - **Cost:** past a σ of 1,8 a wider blur has fewer samples and takes less. The
-  table gives the retired instructions of a blur of all four components on a CPU
-  with AVX2, and the memory it works in beside the 16 bytes a pixel read or
-  written. A shadow blurs the alpha alone, in a quarter of the instructions.
+  table gives the retired instructions of a blur of all four components in the
+  `x86-64-v2` build on a CPU with AVX2, and the memory it works in beside the 16
+  bytes a pixel read or written. A shadow blurs the alpha alone, in a quarter of
+  the instructions.
 
 | σ, px | 0,5 | 1 | 1,5 | 2 | 5 | 20 | 100 |
 |---|---|---|---|---|---|---|---|
-| Instructions a pixel of 32² px | 102 | 102 | 162 | 179 | 163 | 147 | 147 |
-| Instructions a pixel of 128² px | 48 | 48 | 84 | 107 | 79 | 67 | 63 |
-| Instructions a pixel of 1.024² px | 34 | 34 | 63 | 86 | 58 | 44 | 40 |
+| Instructions a pixel of 32² px | 117 | 117 | 195 | 178 | 162 | 146 | 146 |
+| Instructions a pixel of 128² px | 63 | 63 | 110 | 108 | 80 | 68 | 64 |
+| Instructions a pixel of 1.024² px | 48 | 48 | 88 | 87 | 59 | 46 | 42 |
 | Bytes a pixel of 1.024² px | 4,2 | 4,2 | 4,4 | 6,0 | 2,6 | 0,9 | 0,4 |
 
 | Limit | Value |
