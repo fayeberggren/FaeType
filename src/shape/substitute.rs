@@ -106,21 +106,21 @@ fn join(row: &mut Row, parts: &[Place], glyph: u16, work: &Work) {
         // L7.
         return parts.iter().for_each(|&place| row.change(place, glyph));
     };
-    // Behind the last part, those at home in the same ligature or in it.
+    let old = row[first];
+    let base = u16::from(old.class) == glyph_class::BASE;
+    let marks = parts[1..].iter().all(|&place| row[place].is_mark());
+    // Behind the last part, those at home in the same ligature or in it. Where only
+    // marks are taken all homes stay.
     let home = row[last].home.ligature;
     let behind = (last + 1..row.len()).take_while(|&place| {
         let other = row[place].home;
-        other.is_home() && other.ligature == home
+        !(marks && old.is_mark()) && other.is_home() && other.ligature == home
     });
     let end = last + 1 + behind.count();
     work.ask(end - first);
 
-    let old = row[first];
-    let base = u16::from(old.class) == glyph_class::BASE;
-    if (base || old.is_mark()) && parts[1..].iter().all(|&place| row[place].is_mark()) {
-        if base {
-            (last + 1..end).for_each(|place| row.set_home(place, Home::default()));
-        }
+    if marks && (base || old.is_mark()) {
+        (last + 1..end).for_each(|place| row.set_home(place, Home::default()));
         return row.join(parts, glyph, old.class, old.home);
     }
     let ligature = row.number_ligature();
@@ -431,6 +431,33 @@ pub(super) mod tests {
             cost
         };
         assert_eq!(cost(1000) - cost(10), 990);
+    }
+
+    #[test]
+    fn marks_that_become_one_cost_nothing_for_those_behind_them() {
+        // Two marks at a time of as many as lie in one ligature.
+        let set = ligatures(&[("m", b'1')]);
+        let cost = |marks: usize| {
+            let work = Work::of_run(marks);
+            let mut cost = 0;
+            at_work(&"m".repeat(marks), &work, |job| {
+                let home = Home {
+                    ligature: 1,
+                    letter: 1,
+                    letters: 0,
+                };
+                (0..marks).for_each(|mark| job.row.set_home(mark, home));
+                let before = work.left();
+                (0..marks / 2).for_each(|place| {
+                    assert!(tried(job, 4, 0, &set, place).matched);
+                });
+                assert_eq!(glyphs(job), "1".repeat(marks / 2));
+                assert!((0..marks / 2).all(|place| job.row[place].home == home));
+                cost = before - work.left();
+            });
+            cost
+        };
+        assert!(cost(1000) < 11 * cost(100));
     }
 
     #[test]
