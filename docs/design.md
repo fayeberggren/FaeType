@@ -2994,8 +2994,14 @@ Such a list cannot hold everything. What it lacks it names: `clip-path`, `mask`,
 viewport that clips to it, `pattern`, and `image`. The shapes under such a
 property are still listed, as if it were not there. When it names nothing, its
 shapes drawn one over another are all that `render` draws. A few pixels may
-differ by 1 to 3 steps of 255, since the public flattener and stroker take and
-give points as 32-bit floats, and the renderer rounds its 64-bit ones only once.
+differ, since the public flattener and stroker take and give points as 32-bit
+floats, and the renderer rounds its 64-bit ones only once:
+
+- by 1 step of 255 in coverage. In a pixel that is almost clear that is up to 13
+  steps of a colour, which is encoded in sRGB;
+- by more in a stroke far from the pixels' origin, since the public stroker's
+  transform is 32-bit too. Past 2¹⁶ px it moves by up to 1/256 px, and past
+  2²⁰ px by up to 1/16 px.
 
 A standalone document over a limit is rejected at parse. A picture or a list of
 shapes over a limit is an error, never a part of one. An SVG-in-OpenType
