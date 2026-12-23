@@ -241,14 +241,11 @@ impl Paragraph {
     /// The runs of one level in `line`, as character ranges with their
     /// levels, in visual order from left to right (L1, L2). O(line length).
     pub fn visual_runs(&self, line: Range<usize>) -> Vec<(Range<usize>, u8)> {
-        let start = line.start;
-        let levels = self.line_levels(line);
-        let mut runs: Vec<(Range<usize>, u8)> = Vec::new();
-        for (offset, &level) in levels.iter().enumerate() {
-            match runs.last_mut() {
-                Some((run, run_level)) if *run_level == level => run.end = start + offset + 1,
-                _ => runs.push((start + offset..start + offset + 1, level)),
-            }
+        let mut start = line.start;
+        let mut runs = Vec::new();
+        for run in self.line_levels(line).chunk_by(|a, b| a == b) {
+            runs.push((start..start + run.len(), run[0]));
+            start += run.len();
         }
         reorder(&mut runs, |run| run.1);
         runs
