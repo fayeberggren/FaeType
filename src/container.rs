@@ -108,7 +108,12 @@ pub fn open(data: &[u8], index: u32) -> Result<Opened<'_>> {
             offset: 0,
         }),
         Format::Cff if index == 0 => {
-            let tables = vec![Table::whole(cff::CFF, Cow::Borrowed(data))];
+            let tables = vec![Table {
+                tag: cff::CFF,
+                // A longer one is past what [`sfnt`] makes.
+                length: u32::try_from(data.len()).unwrap_or(u32::MAX),
+                data: Some(Cow::Borrowed(data)),
+            }];
             Ok(Opened {
                 data: Cow::Owned(sfnt(&Decoded {
                     flavor: cff::OTTO,
@@ -134,18 +139,6 @@ pub struct Table<'a> {
     /// longer offsets.
     pub length: u32,
     pub data: Option<Cow<'a, [u8]>>,
-}
-
-impl<'a> Table<'a> {
-    /// The table `tag` of the bytes `data`. O(1).
-    fn whole(tag: Tag, data: Cow<'a, [u8]>) -> Table<'a> {
-        Table {
-            tag,
-            // A longer one is past what [`sfnt`] makes.
-            length: u32::try_from(data.len()).unwrap_or(u32::MAX),
-            data: Some(data),
-        }
-    }
 }
 
 /// A face decoded from a WOFF or WOFF2 file: its sfnt flavor and its

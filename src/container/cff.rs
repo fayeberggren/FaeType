@@ -1,18 +1,16 @@
 //! The tables a CFF font lacks that every face has: a PDF file embeds such
 //! a font as its bare `CFF ` table, or in an sfnt that need not hold much
 //! more (ISO 32000-1, 9.9, table 126). They are written from its Top DICT and
-//! its charstrings (Adobe TN 5176 and 5177) into an sfnt, which is then read
-//! as any other.
+//! its charstrings (Adobe TN 5176 and 5177) after the font's own bytes, which
+//! are then read as any other font's.
 
-use std::borrow::Cow;
-
-use super::{Decoded, Table, sfnt};
+use crate::compress::Limits;
 use crate::outline::cff::{Scratch, Source, width};
 use crate::outline::{MAX_WORK, Work};
 use crate::paint::{Affine, IDENTITY};
 use crate::tables::cff::{Cff, Top};
 use crate::tables::metrics::Head;
-use crate::tables::{Directory, Font, Result, Tag};
+use crate::tables::{Directory, Error, Font, Record, Result, Tag};
 
 pub(super) const CFF: Tag = Tag::new(b"CFF ");
 const HEAD: Tag = Tag::new(b"head");
@@ -24,7 +22,10 @@ pub(super) const OTTO: u32 = u32::from_be_bytes(*b"OTTO");
 
 /// A font given the tables it lacked.
 pub(crate) struct Completed {
-    pub sfnt: Vec<u8>,
+    /// Its bytes, and after them the tables it was given.
+    pub data: Vec<u8>,
+    /// Where its tables lie in those.
+    pub directory: Directory,
     /// What takes the charstrings of each font of its CFF table to font
     /// units, none where all are in font units.
     pub matrices: Vec<Affine>,
@@ -42,8 +43,8 @@ pub(crate) struct Completed {
 ///   operators and operands together have the default one.
 /// - `maxp`: the count of the charstrings.
 ///
-/// O(t log t + d + min(o, [`MAX_WORK`])) for t tables of d bytes and the o
-/// operators and operands up to where the charstrings give their widths.
+/// O(t + d + min(o, [`MAX_WORK`])) for t tables, the d bytes of `data`, and
+/// the o operators and operands up to where the charstrings give their widths.
 pub(crate) fn complete(data: &[u8], directory: &Directory) -> Result<Option<Completed>> {
     let font = Font::new(data, directory);
     let Some(table) = font.table(CFF) else {
@@ -66,16 +67,18 @@ pub(crate) fn complete(data: &[u8], directory: &Directory) -> Result<Option<Comp
         Some(head) => (head.units_per_em, Vec::new()),
         None => font_units(top.matrices(table)),
     };
-    let mut tables: Vec<Table> = directory
-        .records()
-        .iter()
-        .filter(|record| measured || ![HHEA, HMTX].contains(&record.tag))
-        .filter_map(|record| {
-            let data = font.table(record.tag)?;
-            Some(Table::whole(record.tag, Cow::Borrowed(data)))
-        })
-        .collect();
-    let mut add = |tag: Tag, data: Vec<u8>| tables.push(Table::whole(tag, Cow::Owned(data)));
+    if data.len() as u64 > Limits::MAX_FONT {
+        return Err(Error::Limit("completed font size"));
+    }
+    let (mut data, mut directory) = (data.to_vec(), directory.clone());
+    let mut add = |tag: Tag, table: &[u8]| {
+        directory.set(Record {
+            tag,
+            offset: data.len() as u32,
+            length: table.len() as u32,
+        });
+        data.extend(table);
+    };
     if head.is_none() {
         let mut head = vec![0; 54];
         head[..4].copy_from_slice(&[0, 1, 0, 0]);
@@ -83,7 +86,7 @@ pub(crate) fn complete(data: &[u8], directory: &Directory) -> Result<Option<Comp
         head[18..20].copy_from_slice(&units.to_be_bytes());
         let bounds = bounds.unwrap_or_default().map(|v| (v as i16).to_be_bytes());
         head[36..44].copy_from_slice(bounds.as_flattened());
-        add(HEAD, head);
+        add(HEAD, &head);
     }
     if !measured {
         let em = f64::from(units);
@@ -95,19 +98,19 @@ pub(crate) fn complete(data: &[u8], directory: &Directory) -> Result<Option<Comp
         // An upright caret.
         hhea[19] = 1;
         hhea[34..].copy_from_slice(&count);
-        add(HHEA, hhea);
-        add(HMTX, advances(table, &cff, &matrices));
+        add(HHEA, &hhea);
+        add(HMTX, &advances(table, &cff, &matrices));
     }
     if !counted {
         // Version 0.5, which a CFF font has.
-        add(MAXP, [[0, 0, 0x50, 0].as_slice(), &count].concat());
+        add(MAXP, &[[0, 0, 0x50, 0].as_slice(), &count].concat());
     }
-    tables.sort_by_key(|table| table.tag);
-    let sfnt = sfnt(&Decoded {
-        flavor: OTTO,
-        tables,
-    })?;
-    Ok(Some(Completed { sfnt, matrices }))
+    data.shrink_to_fit();
+    Ok(Some(Completed {
+        data,
+        directory,
+        matrices,
+    }))
 }
 
 /// The units per em of a font whose FontMatrices are `matrices`, one per
@@ -438,6 +441,33 @@ mod tests {
         assert_eq!(outline(&face, 0), whole);
         assert_eq!(outline(&face, 1), mapped(|x, y| [x / 2.0, y / 2.0]));
         assert_eq!(face.face().cids().unwrap().registry, b"Adobe");
+    }
+
+    #[test]
+    fn tables_that_share_their_bytes_make_no_larger_font() {
+        // 1.000 tables of the same 2.000 bytes.
+        let table = boxes(vec![]).write();
+        let mut data = OTTO.to_be_bytes().to_vec();
+        data.extend(1001u16.to_be_bytes());
+        data.extend([0; 6]);
+        let start = 12 + 16 * 1001u32;
+        let mut record = |tag: [u8; 4], length: usize| {
+            data.extend(tag);
+            data.extend(
+                [0, start, length as u32]
+                    .map(u32::to_be_bytes)
+                    .as_flattened(),
+            );
+        };
+        record(*b"CFF ", table.len());
+        (0..1000u32).for_each(|tag| record((tag + 0x7000_0000).to_be_bytes(), 2000));
+        data.extend(table);
+        data.resize(start as usize + 2000, 0);
+        let directory = Directory::parse(&data, 0).unwrap();
+        assert_eq!(directory.records().len(), 1001);
+        let completed = complete(&data, &directory).unwrap().unwrap();
+        assert!(completed.data.len() < data.len() + 200);
+        assert_eq!(completed.directory.records().len(), 1005);
     }
 
     #[test]

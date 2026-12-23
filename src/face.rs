@@ -216,8 +216,8 @@ impl Face {
         let mut directory = Directory::parse(&data, offset)?;
         let mut matrices = Vec::new();
         if let Some(completed) = container::cff::complete(&data, &directory)? {
-            directory = Directory::parse(&completed.sfnt, 0)?;
-            data = Bytes::Cow(Cow::Owned(completed.sfnt));
+            data = Bytes::Cow(Cow::Owned(completed.data));
+            directory = completed.directory;
             matrices = completed.matrices;
         }
         let mut face = Face::check(data, directory)?;

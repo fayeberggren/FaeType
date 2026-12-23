@@ -339,8 +339,8 @@ A real font takes 60 to 120 instructions for each byte it decodes to.
 
 A PDF file embeds a CFF font as its `CFF ` table alone, or in an sfnt that need
 hold no more than that and a `cmap` (ISO 32000-1, 9.9). When such a font lacks
-`head`, `hhea`, `hmtx`, or `maxp`, `container::cff` writes it a new sfnt with
-them, and every other part of FæType reads that as it reads any face:
+`head`, `hhea`, `hmtx`, or `maxp`, `container::cff` writes them after a copy of
+the font, and every other part of FæType reads that as it reads any face:
 
 | Table | Written from |
 |---|---|

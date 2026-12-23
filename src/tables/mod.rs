@@ -308,6 +308,15 @@ impl Directory {
     pub fn records(&self) -> &[Record] {
         &self.records
     }
+
+    /// Lists `record`, whose table lies inside the font's bytes, in place of
+    /// any other of its tag. O(n).
+    pub(crate) fn set(&mut self, record: Record) {
+        match self.records.binary_search_by_key(&record.tag, |r| r.tag) {
+            Ok(index) => self.records[index] = record,
+            Err(index) => self.records.insert(index, record),
+        }
+    }
 }
 
 /// A face's bytes and its directory.
