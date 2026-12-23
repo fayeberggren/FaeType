@@ -339,6 +339,22 @@ Only facts are taken from this page: which tag stands for which language
 code. Its text and its names of languages are not.
 
 ================================================================================
+The standard names of glyphs
+Used for: the names, encodings and charsets in src/tables/cff/naming.rs, and
+the Macintosh names in src/tables/glyph_names.rs
+================================================================================
+
+Adobe Technical Note 5176, The Compact Font Format Specification, appendices
+A to C
+(https://adobe-type-tools.github.io/font-tech-notes/pdfs/5176.CFF.pdf)
+
+Apple, TrueType Reference Manual, the post table
+(https://developer.apple.com/fonts/TrueType-Reference-Manual/RM06/Chap6post.html)
+
+Only facts are taken from these documents: which glyph name has which number,
+and which code. Their text is not.
+
+================================================================================
 PngSuite, by Willem van Schaik
 Used for: the reference pixels in tests/data/pngsuite-rgba.gz, decoded from
 its images
