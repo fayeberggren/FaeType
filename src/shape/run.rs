@@ -27,7 +27,7 @@ use crate::tables::Font;
 use crate::unicode::props::Script;
 
 /// The glyphs of a run in the order of the page.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShapedRun {
     /// Their clusters rise if the run was asked for from left to right, and fall
     /// if it was from right to left.

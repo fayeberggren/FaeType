@@ -1,6 +1,7 @@
 //! The shaping cache: what the last runs came to, found again by all that a
 //! result depends on (`docs/design.md`, Shaping cache).
 
+use std::fmt;
 use std::sync::Arc;
 
 use super::{CONTEXT, Feature, Run, ShapedGlyph, ShapedRun, shape};
@@ -151,6 +152,17 @@ impl Default for ShapeCache {
             free: 0,
             held: 0,
         }
+    }
+}
+
+/// How much it holds, and no hash of a run, as those would tell which ones
+/// collide.
+impl fmt::Debug for ShapeCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShapeCache")
+            .field("runs", &self.places.len())
+            .field("bytes", &self.bytes())
+            .finish_non_exhaustive()
     }
 }
 
