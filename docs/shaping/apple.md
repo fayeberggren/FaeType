@@ -17,7 +17,7 @@ The numbers of the rules have gaps, and T, G, R, S and C here are not those of
 | Font Tables (lookup tables, state tables) | <https://developer.apple.com/fonts/TrueType-Reference-Manual/RM06/Chap6Tables.html> |
 
 - **Text order** runs from the run's first character to its last. **Page order**
-  runs from left to right.
+  runs from left to right or from top to bottom.
 - A **machine** is a subtable with a state table. It takes **steps**. A step
   looks at the **current** glyph, or at the end of the text, and reads one
   entry. An entry either **advances** to the next glyph or, with Apple's
@@ -64,8 +64,9 @@ The numbers of the rules have gaps, and T, G, R, S and C here are not those of
 
 A chain has default flags and a list of records: feature type, setting, flags to
 keep, flags to add. A record **holds** when its setting is requested. Only the
-run's language requests settings here. The features a caller asks for leave
-`morx` alone (`F`), so every record of another type than 39 is passed over.
+run's language and a vertical direction request settings here. The features a
+caller asks for leave `morx` alone (`F`), so every record of another type than 39
+and 4 is passed over.
 
 - **F7** `spec` Start from the default flags, and for each holding record in the
   table's order keep and then add its flags (`morx`, "Feature Table"). A
@@ -82,15 +83,19 @@ run's language requests settings here. The features a caller asks for leave
   can hold. `F`: it can have any length.
 - **G2** `H` A setting past the end of the list, or an empty tag, matches a run
   that has no language at all, and no other run.
+- **G3** `F` A record of type 4 (Vertical Substitution) with setting 0 holds in a
+  [vertical run](vertical.md#features), as `vert` is on there. HarfBuzz waits for
+  a caller's request.
 
 ## 4. Which subtables run, and in which direction
 
 - **R1** `spec` A subtable serves horizontal text, vertical text, or both, by
-  its coverage bits (`morx`, "Metamorphosis Subtables"). Those for vertical text
-  alone are passed over.
+  its coverage bits (`morx`, "Metamorphosis Subtables"). One that does not serve
+  the run's direction is passed over.
 - **R2** `spec` Its processing order comes from the bits for descending and
   logical order: page order, page order backwards, text order, text order
-  backwards. In text from right to left, page order is text order backwards.
+  backwards. In text from right to left, page order is text order backwards. In
+  a vertical run both go down.
 - **R4** `H` A subtable with a machine runs only if the run holds a **starting**
   glyph: one that the class table lists, with a class whose entry in state 0
   leads out of state 0, sets something up, or acts. Consequences:

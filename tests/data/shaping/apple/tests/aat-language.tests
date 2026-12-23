@@ -13,3 +13,7 @@
 # [G2] a record past the list or with an empty tag does not hold for a run with a language
 ../fonts/language-past.ttf;--language=tr;U+0061,U+0062;[a=0+510|b=1+520]
 ../fonts/language-none.ttf;--language=tr;U+0061,U+0062;[a=0+510|b=1+520]
+# [G3] the record for vertical forms holds in a vertical run
+../fonts/vertical-forms.ttf;;U+0061,U+0062;[a=0+510|b=1+520]
+# FæType's own: vertical forms are on by themselves (G3)
+../fonts/vertical-forms.ttf;--direction=ttb;U+0061,U+0062;[x1=0@-345,-845+0,-1000|b=1@-260,-760+0,-1000]

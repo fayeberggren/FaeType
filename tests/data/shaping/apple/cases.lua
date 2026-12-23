@@ -89,6 +89,13 @@ face("language-past", language({ 2, 3 }, { "tr", "" }))
 case("ab", "--language=tr")
 face("language-none", language({ 1 }, nil))
 case("ab", "--language=tr")
+note "[G3] the record for vertical forms holds in a vertical run"
+face("vertical-forms", { morx = F.morx {
+  default = 0, features = { { 4, 0, 1, ON }, { 4, 1, 2, ON } },
+  with(plain { a = "x1" }, { flags = 1, coverage = ALL }), with(plain { b = "x2" }, { flags = 2, coverage = ALL }),
+} })
+case "ab"
+case("ab", "--direction=ttb", "[x1=0@-345,-845+0,-1000|b=1@-260,-760+0,-1000]", "vertical forms are on by themselves (G3)")
 
 ---------------------------------------------------------------- directions
 group "aat-direction"
@@ -98,6 +105,8 @@ face("coverage-axis", { morx = F.morx {
   with(plain { c = "x3" }, { coverage = ALL }), with(plain { d = "x4" }, { coverage = VERTICAL | ALL }),
 } })
 case "abcd"
+case("abcd", "--direction=ttb")
+case("abcd", "--direction=btt")
 note "[R2] the four orders: the first letter marks, the second replaces the marked"
 local order = {
   n = 6, class = { a = 4, b = 5, alef = 4, bet = 5 },

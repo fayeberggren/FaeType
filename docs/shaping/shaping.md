@@ -217,6 +217,7 @@ Here HarfBuzz's output is not the reference. A comment that begins with
 | Context rules of format 3 when a letter's form is tested | The first glyph is tested [exactly](clusters-of-letters.md#forms-that-the-font-gives-a-letter) | The rule names its glyphs |
 | Marks 10EF4, 10EF6 and 10EF9 | They are [modifier combining marks](clusters-of-letters.md#order-of-arabic-marks) | Unicode 18 has them so |
 | **`morx`** | | |
+| Vertical forms (G3) | They are on in a vertical run | `vert` is on there too |
 | A face with `GSUB` and `morx` (T2) | `GSUB` serves it | `GPOS` can then position its glyphs |
 | Which glyphs start or finish a subtable (R4 to R6) | Those that the run holds when its turn comes, for any number of classes | Glyphs that are gone cannot start anything |
 | Long tags in `ltag` (G1) | They are compared whole | A part of a tag is another tag |

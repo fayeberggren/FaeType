@@ -1,5 +1,7 @@
 # [R1] vertical bit, and the bit for both axes
 ../fonts/coverage-axis.ttf;;U+0061,U+0062,U+0063,U+0064;[x1=0+690|b=1+520|x3=2+710|x4=3+720]
+../fonts/coverage-axis.ttf;--direction=ttb;U+0061,U+0062,U+0063,U+0064;[a=0@-255,-755+0,-1000|x2=1@-350,-850+0,-1000|x3=2@-355,-855+0,-1000|x4=3@-360,-860+0,-1000]
+../fonts/coverage-axis.ttf;--direction=btt;U+0061,U+0062,U+0063,U+0064;[x4=3@-360,-860+0,-1000|x3=2@-355,-855+0,-1000|x2=1@-350,-850+0,-1000|a=0@-255,-755+0,-1000]
 # [R2] the four orders: the first letter marks, the second replaces the marked
 ../fonts/direction-layout.ttf;--show-flags;U+0061,U+0062;[x1=0+690|b=1+520#1]
 ../fonts/direction-layout.ttf;--show-flags;U+0062,U+0061;[b=0+520|a=1+510]

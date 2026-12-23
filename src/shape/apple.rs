@@ -78,18 +78,25 @@ pub(super) struct Morx {
 struct Chain {
     /// The flags to start from (F7).
     flags: u32,
-    languages: Vec<Language>,
-    /// Those that can act on horizontal text.
+    records: Vec<Switch>,
     subtables: Vec<Subtable>,
 }
 
-/// A feature record that holds in a language (G1).
+/// A feature record that can hold.
 #[derive(Debug)]
-struct Language {
-    /// Where its tag stands in `ltag`, or nowhere for a number past the list.
-    tag: Range<usize>,
+struct Switch {
+    when: When,
     keep: u32,
     add: u32,
+}
+
+#[derive(Debug)]
+enum When {
+    /// In a language (G1): where its tag stands in `ltag`, or nowhere for a
+    /// number past the list.
+    Speaks(Range<usize>),
+    /// In a vertical run (G3).
+    Vertical,
 }
 
 #[derive(Debug)]
@@ -138,9 +145,9 @@ impl Morx {
             }
             chains.push(Chain {
                 flags: long(data, at)?,
-                languages: records
+                records: records
                     .chunks_exact(12)
-                    .filter_map(|record| language(record, &tags))
+                    .filter_map(|record| switch(record, &tags))
                     .collect(),
                 subtables,
             });
@@ -168,10 +175,10 @@ impl Morx {
         let (mut held, mut turned) = (None, false);
         for chain in &self.chains {
             // Once this spends the work, no charge below passes.
-            work.charge(chain.languages.len() + chain.subtables.len());
-            let on = chain.on(ltag, language);
+            work.charge(chain.records.len() + chain.subtables.len());
+            let on = chain.on(ltag, language, shaped);
             for subtable in &chain.subtables {
-                if subtable.flags & on == 0 {
+                if subtable.flags & on == 0 || !subtable.serves(shaped) {
                     continue;
                 }
                 let glyphs = held
@@ -217,15 +224,24 @@ impl Morx {
 }
 
 impl Chain {
-    /// Its flags for a run of a language (F7). O(records · tag).
-    fn on(&self, ltag: &[u8], language: &str) -> u32 {
-        let speaks = |record: &&Language| speaks(&ltag[record.tag.clone()], language);
-        let holding = self.languages.iter().filter(speaks);
+    /// Its flags for a run of a language and direction (F7). O(records · tag).
+    fn on(&self, ltag: &[u8], language: &str, shaped: Direction) -> u32 {
+        let holds = |record: &&Switch| match &record.when {
+            When::Speaks(tag) => speaks(&ltag[tag.clone()], language),
+            When::Vertical => shaped.is_vertical(),
+        };
+        let holding = self.records.iter().filter(holds);
         holding.fold(self.flags, |flags, record| flags & record.keep | record.add)
     }
 }
 
 impl Subtable {
+    /// Whether it acts on text of this direction (R1).
+    fn serves(&self, shaped: Direction) -> bool {
+        self.coverage & coverage::BOTH_AXES != 0
+            || shaped.is_vertical() == (self.coverage & coverage::VERTICAL != 0)
+    }
+
     /// Whether it goes from the row's end to its start (R2).
     fn is_backwards(&self, shaped: Direction) -> bool {
         let by_page = self.coverage & coverage::LOGICAL == 0;
@@ -241,8 +257,8 @@ fn claimed(data: &[u8], at: usize, field: usize, least: usize) -> Option<usize> 
     (length >= least && length <= data.len() - at).then_some(length)
 }
 
-/// The `count` subtables from `at` that can act on horizontal text (R1, X4),
-/// and where the last one ends. O(bytes that it checks).
+/// Those of the `count` subtables from `at` that can act (X4), and where the last
+/// one ends. O(bytes that it checks).
 fn check_subtables(
     data: &[u8],
     mut at: usize,
@@ -270,8 +286,7 @@ fn check_subtables(
             5 => Some(run(Kind::Insertion)?),
             _ => None,
         };
-        let axes = coverage & (coverage::VERTICAL | coverage::BOTH_AXES);
-        if let Some((machine, sieves)) = found.filter(|_| axes != coverage::VERTICAL) {
+        if let Some((machine, sieves)) = found {
             subtables.push(Subtable {
                 flags,
                 coverage,
@@ -300,11 +315,15 @@ fn check_coverage(data: &[u8], at: usize, count: u32, glyphs: u16, work: &Work) 
 }
 
 /// The feature record `record` if it can hold: a language's, but not setting 0,
-/// which is none (G1).
-fn language(record: &[u8], tags: &[Range<usize>]) -> Option<Language> {
-    let number = usize::from(word(record, 2)?).checked_sub(1)?;
-    (word(record, 0)? == 39).then_some(Language {
-        tag: tags.get(number).cloned().unwrap_or_default(),
+/// which is none (G1), and that for vertical forms (G3).
+fn switch(record: &[u8], tags: &[Range<usize>]) -> Option<Switch> {
+    let when = match (word(record, 0)?, usize::from(word(record, 2)?)) {
+        (39, number @ 1..) => When::Speaks(tags.get(number - 1).cloned().unwrap_or_default()),
+        (4, 0) => When::Vertical,
+        _ => return None,
+    };
+    Some(Switch {
+        when,
         keep: long(record, 8)?,
         add: long(record, 4)?,
     })
@@ -957,6 +976,7 @@ mod tests {
 
     const LTR: Direction = Direction::LeftToRight;
     const RTL: Direction = Direction::RightToLeft;
+    const DOWN: Direction = Direction::TopToBottom;
 
     /// The kinds of subtables.
     const REARRANGE: u32 = 0;
@@ -1204,21 +1224,26 @@ mod tests {
             (coverage::BACKWARDS, RTL, forwards),
             (coverage::LOGICAL, RTL, forwards),
             (coverage::LOGICAL | coverage::BACKWARDS, RTL, backwards),
+            (0, DOWN, forwards),
+            (coverage::BACKWARDS, DOWN, backwards),
+            (coverage::LOGICAL, DOWN, forwards),
         ] {
             let mut part = marked_pair();
-            part.0 |= order;
+            part.0 |= order | coverage::BOTH_AXES;
             let parts = [part];
             let shaped = ["ab", "ba"].map(|text| shape(&parts, text, shaped));
             assert_eq!(shaped, expected, "{order:#x}");
         }
         // R1.
-        for (axes, expected) in [
-            (coverage::VERTICAL, "a0"),
-            (coverage::BOTH_AXES, "X0"),
-            (coverage::VERTICAL | coverage::BOTH_AXES, "X0"),
+        for (axes, right, down) in [
+            (0, "X0", "a0"),
+            (coverage::VERTICAL, "a0", "X0"),
+            (coverage::BOTH_AXES, "X0", "X0"),
+            (coverage::VERTICAL | coverage::BOTH_AXES, "X0", "X0"),
         ] {
             let (kind, body) = mapping("a", "X");
-            assert_eq!(shape(&[(kind | axes, body)], "a", LTR), expected);
+            let parts = [(kind | axes, body)];
+            assert_eq!([LTR, DOWN].map(|to| shape(&parts, "a", to)), [right, down]);
         }
     }
 
@@ -1749,7 +1774,7 @@ mod tests {
     }
 
     #[test]
-    fn a_chain_is_set_by_the_language() {
+    fn a_chain_is_set_by_the_language_and_the_direction() {
         // F7, G1, G2.
         for (tag, language, holds) in [
             ("tr", "tr", true),
@@ -1773,21 +1798,25 @@ mod tests {
             ltag.0
         };
         // The first record is off, the second on, the third past the list, the
-        // fourth is none, and the last is no language's.
+        // fourth is none, the fifth is no language's, and the last is on in a
+        // vertical run (G3).
         let records = [
             [39, 1, 0b01, !0],
             [39, 2, 0b10, !0b01],
             [39, 3, 0b100, !0],
             [39, 0, 0b1000, !0],
             [38, 2, 0b1_0000, !0],
+            [4, 0, 0b100_0000, !0],
         ];
         let table = table(2, &[(0b10_0001, &records, &[])]);
-        let on = |ltag: &[u8], language| {
+        let on_in = |shaped, ltag: &[u8], language| {
             let data = font(&table, ltag);
             let directory = Directory::parse(&data, 0).unwrap();
             let morx = Morx::check(&Font::new(&data, &directory)).unwrap();
-            morx.chains[0].on(ltag, language)
+            morx.chains[0].on(ltag, language, shaped)
         };
+        let on = |ltag: &[u8], language| on_in(LTR, ltag, language);
+        assert_eq!(on_in(DOWN, &tags(1, 2), "no-NO"), 0b110_0010);
         assert_eq!(on(&tags(1, 2), "no-NO"), 0b10_0010);
         assert_eq!(on(&tags(1, 2), "tr"), 0b10_0001);
         assert_eq!(on(&tags(1, 2), ""), 0b10_0101);
@@ -1981,7 +2010,7 @@ mod tests {
             let some: Vec<Part> = (0..=below(3))
                 .map(|_| {
                     let (kind, body) = parts[below(parts.len())].clone();
-                    (kind | (below(8) as u32) << 28 & !coverage::VERTICAL, body)
+                    (kind | (below(16) as u32) << 28, body)
                 })
                 .collect();
             let mut bytes = morx(&some);
@@ -1993,7 +2022,7 @@ mod tests {
             let text: String = (0..below(12))
                 .map(|_| char::from(b"abcX-."[below(6)]))
                 .collect();
-            let shaped = [LTR, RTL][below(2)];
+            let shaped = [LTR, RTL, DOWN][below(3)];
             let data = font(&bytes, &[]);
             let directory = Directory::parse(&data, 0).unwrap();
             let font = Font::new(&data, &directory);

@@ -74,6 +74,8 @@ where no glyph is flagged can change a letter's form.
   is off like that of the others. Arabic and Syriac go to the Default shaper, so
   that each letter stands alone, as CSS Writing Modes 4, section 5.1, has it. The
   other joining scripts, such as Mongolian and N'Ko, join down the line.
+- **`morx`** runs its subtables for vertical text and has its vertical forms on
+  (R1 and G3 of [`apple.md`](apple.md)).
 
 ## Presentation forms
 
