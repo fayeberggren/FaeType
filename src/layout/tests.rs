@@ -2899,6 +2899,12 @@ fn a_box_needs_no_face_and_no_shaping() {
     let (cache, itemizer) = (&mut ShapeCache::new(), &mut Itemizer::default());
     let paragraph = Paragraph::new(cache, text, spans, None, None, itemizer);
     assert_eq!(paragraph.shapes.advance(0..3), f64::from(2.0 * ADVANCE));
+    // It takes its letter spacing on either side all the same.
+    styles[1].letter_spacing = ADVANCE;
+    let spans = vec![span(2, &styles[0]), span(5, &styles[1])];
+    let itemizer = &mut Itemizer::default();
+    let paragraph = Paragraph::new(cache, text, spans, None, None, itemizer);
+    assert_eq!(paragraph.shapes.advance(0..3), f64::from(3.0 * ADVANCE));
     // A box before a text in its own style decides no baselines.
     let [mono, _, neue, _] = faces();
     let mut before = style(&[&neue], 2.0 * MONO);

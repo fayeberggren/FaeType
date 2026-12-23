@@ -529,6 +529,8 @@ impl Shapes {
         if !source.spaced {
             return;
         }
+        // Not its setting's, which comes of a face: a box may have none.
+        let half = spacing::half(&source.spans[item.span].styled.style);
         let space = |pair: &[Cluster]| {
             let [cluster, next] = pair else {
                 return Space::default();
@@ -538,7 +540,6 @@ impl Shapes {
             }
             let part = cluster.inner || next.inner;
             let glyphs = if part { 0 } else { cluster.glyphs().len() };
-            let half = item.setting.spacing;
             let space = Space::about(&source.text, cluster.range(), half, glyphs);
             Space {
                 lead: if cluster.inner { 0.0 } else { space.lead },
