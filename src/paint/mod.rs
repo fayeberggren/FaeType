@@ -111,11 +111,7 @@ pub fn max_work(size: f32) -> u64 {
 /// [`crate::raster::work_size`], [`crate::raster::max_work`] of the size
 /// but for its cells, of which a picture may span 2 em a side, so four
 /// times as many. From 3.197 px it passes the picture's own limit
-/// ([`max_work`]), which then bounds a fill instead. The heaviest fill or
-/// clip of a COLR glyph of Noto Color Emoji's and color-fonts' builds keeps,
-/// at 8, 16, 32, 64, 256, 1.024, 2.048, 3.072, 3.584, and 4.096 px per em,
-/// margins of 14,9; 20,4; 25,8; 30,7; 50,3; 62,4; 41,7; 72,2; 75,4; and
-/// 96,6. O(1).
+/// ([`max_work`]), which then bounds a fill instead. O(1).
 pub fn max_fill_work(size: f32) -> u64 {
     let s = crate::raster::work_size(size);
     crate::raster::max_work(size) + 48 * s * s

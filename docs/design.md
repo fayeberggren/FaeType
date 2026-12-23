@@ -1863,10 +1863,10 @@ work fits it:
 | Raster drain, what a raster lets out | 101.712.384 | 102.238.208 | 103.292.928 | 105.414.656 | 118.489.088 | 176.685.056 | 503.840.768 |
 | Raster | 17,2 | 17,2 | 17,4 | 17,6 | 18,0 | 9,4 | 6,5 |
 | Paint fill limit | 2.101.248 | 3.162.112 | 5.308.416 | 9.699.328 | 38.797.312 | 202.375.168 | 1.611.661.312 |
-| COLR fill | 14,9 | 20,4 | 25,8 | 30,7 | 27,7 | 27,1 | 96,6 |
-| SVG stroke | 802,3 | 710,9 | 571,7 | 512,0 | 346,6 | 172,9 | 94,1 |
+| COLR fill | 14,9 | 20,4 | 25,8 | 30,6 | 27,6 | 27,0 | 96,3 |
+| SVG stroke | 798,6 | 708,5 | 566,2 | 502,7 | 344,6 | 172,3 | 94,0 |
 | Picture limit | 4.390.912 | 4.980.736 | 7.340.032 | 16.777.216 | 205.520.896 | 1.073.741.824 | 1.073.741.824 |
-| Colour picture | 5,2 | 5,8 | 8,2 | 16,4 | 27,7 | 16,3 | 5,8 |
+| Colour picture | 5,0 | 5,6 | 8,0 | 15,9 | 27,7 | 16,1 | 5,8 |
 | SVG picture | 400,4 | 304,9 | 178,4 | 95,2 | 110,8 | 36,7 | 1,3 |
 
 | Row | What was drawn |
@@ -1884,17 +1884,21 @@ often at larger sizes. Glyph 303 of Jersey 25 Charted, of 654, fits the glyph
 limit 5,1 times and the raster drain 3,2 at 4.096 px.
 
 - **COLR fills** grow with the size until their picture passes 4.096 px a side,
-  so 2.048, 3.072, and 3.584 px are measured too, with margins of 41,7; 60,2;
-  and 75,4. Against the picture's limit, 2³⁰ there and the smaller, the heaviest
-  has 62,6 at 3.584 px and 64,3 at 4.096.
+  so 2.048, 3.072, and 3.584 px are measured too, with margins of 41,6; 60,1;
+  and 75,2. Against the picture's limit, 2³⁰ there and the smaller, the heaviest
+  has 62,4 at 3.584 px and 64,1 at 4.096.
 - **SVG strokes** around a whole picture, as most of resvg's documents have for
-  a frame, count each of its pixels: at 4.096 px the heaviest takes 17.133.456.
-  Against the picture's 2³⁰ there, its margin is 62,7.
-- **Pictures** from 591 px share the limit of 2³⁰. The heaviest glyphs, 2636 of
-  Noto Color Emoji and 2461 of color-fonts' noto builds, take 760 million at
-  3.584 px, and pass 4.096 px a side at 4.096. Glyph 402 of Bitcount Grid Double
-  Ink, at the settings that [face strain](#face-strain) searched, passes the
-  limit near 2.400 px.
+  a frame, count each of its pixels: at 4.096 px the heaviest takes 17.149.760.
+  Against the picture's 2³⁰ there, its margin is 62,6.
+- **Pictures** from 591 px share the limit of 2³⁰. The test data's heaviest
+  glyphs, 2636 of Noto Color Emoji and 2461 of color-fonts' noto builds, take
+  763 million at 3.584 px, and pass 4.096 px a side at 4.096. None of
+  resvg's documents measured passes the limit.
+- **The heaviest picture found** is glyph 408 of Bitcount Ink, 44 overlapping
+  layers of gradients, with its like in five sister fonts. Its settings were
+  searched from the default place, from random ones, and from the heaviest of
+  other sizes. It keeps 1,66 at 20 px, the least from 8 to 1.024 px, and 1,31 at
+  2.048, and passes the limit near 2.350 px.
 - **Pictures not measured** do not fit the [layer memory](#limits-of-a-picture) in
   64 parts: no glyph's, and, of 1.776 documents, none at 2.048 px, 7 at 3.072,
   and 20 at 4.096, 18 of these with wide blurs.
