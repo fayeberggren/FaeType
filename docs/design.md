@@ -1,6 +1,6 @@
 # FæType design
 
-[Codecs](codecs.md) · [Testing](testing.md)
+[Shaping](shaping/shaping.md) · [Codecs](codecs.md) · [Testing](testing.md)
 
 FæType is a Rust library that turns text and fonts into pixels. It finds and
 parses fonts, shapes and lays out text, draws glyphs, paths, and strokes,
@@ -58,7 +58,7 @@ measures itself against.
 | [Tables](#tables) | Zero-copy, bounds-checked readers over font bytes | O(1) per field read |
 | [Outlines](#outlines-and-variations) | Font variations, and the three outline formats: TrueType's `glyf`, the Compact Font Format (CFF), and its variable version CFF2 | O(points) per glyph |
 | [Grid fitting](#grid-fitting) | Fitting by CFF and CFF2 stem hints or by analysing the outline | O(points log points) per glyph |
-| [Shaping](#shaping) | The OpenType Layout engine with its script shapers, and Apple's `morx` | O(characters × applied lookups) |
+| [Shaping](#shaping) | OpenType Layout with its script shapers, and Apple's `morx` | O(characters × lookups that can begin at them) |
 | [Paragraph layout](#paragraph-layout) | Splitting text into runs, fallback, line breaking, reordering, alignment, hit-testing | Per step |
 | [Math table](#math-table) | OpenType `MATH` constants, glyph information, and stretchy constructions | Per accessor |
 | [Rasterisation](#rasterisation) | One path renderer for glyphs, SVG, and strokes, with a CPU executor and a GPU executor | O(segment crossings + pixels) |
@@ -87,7 +87,7 @@ Each part is built, in the module named here.
 | Faces | `face` | `Face` and `FaceInstance`: metrics, coverage, outlines, `BASE` and baselines, and glyph rasters with the overlap decision and grid fitting |
 | Outlines | `outline` | `glyf` with composites, CFF, CFF2, variation instances, stem-hint collection |
 | Grid fitting | `fit` | The modes, stem hints with alignment zones, and outline analysis with per-face zones and stems, snapping, and interpolation |
-| Shaping | `shape` | The `GSUB` and `GPOS` engine, normalisation, mirroring, every shaper of [Shaping](#shaping), `morx`, the `kern` and mark-positioning fallbacks, language tags, the shaping cache |
+| Shaping | `shape` | Every rule of the [shaping documents](shaping/shaping.md), and the shaping cache |
 | Paragraph layout | `layout` | `ParagraphLayout`, `Style`, `StyleSpan`, and every step of [Paragraph layout](#paragraph-layout) |
 | Math table | `tables::math` | `MathTable` through `FaceInstance::math(size)`: constants, glyph information, kerning, constructions, `stretch` |
 | Discovery | `discovery` | `FontCollection`: directories, the Fontconfig subset, face records, the index cache, rescan, matching, fallback, inotify watching |
@@ -109,9 +109,8 @@ Each part is built, in the module named here.
 
 | Subject | What governs it |
 |---|---|
-| Font data and shaping | OpenType 1.9 and Microsoft's script-development specifications |
-| The cases the shaping test data lists | The data's expected outputs ([Tests](#tests)), over both of the above |
-| A script page of Microsoft's that only repeats the general Indic text | The Unicode Standard's section on that script. So Telugu's reph, a Ra written as a mark, is Ra + virama + zero-width joiner (Unicode 18.0 §12.7) |
+| Font data | OpenType 1.9 |
+| Shaping | OpenType 1.9, Microsoft's script-development specifications, and the Unicode Standard. Where they leave a choice, the output of HarfBuzz, but for the [rules of FæType's own](shaping/shaping.md#where-fætype-differs) |
 | Layout | Unicode's Standard Annexes (UAX) #9 for bidirectional text, #14 for line breaking, and #29 for text segmentation, and its Technical Standard (UTS) #51 for emoji, with their conformance files |
 
 ## Capability levels
@@ -139,7 +138,7 @@ first bad read, never undefined behaviour. Parsing contains no `unsafe`.
 | Outlines | `loca` and `glyf`; `CFF ` with Type 2 charstrings (each glyph's outline as a list of drawing operators), local and global subroutines, FDArray and FDSelect (a font's parts and the part each glyph belongs to), and CID-keyed fonts (glyphs numbered by character collection); `CFF2` with `blend`, `vsindex`, and its item variation store |
 | Variations | `fvar`, `avar` versions 1 and 2, `gvar` with shared tuples and private point numbers, `HVAR`, `VVAR`, `MVAR`, `STAT`, and item variation stores (shared tables of deltas) with delta-set index maps |
 | Layout | `GDEF` (glyph classes, mark sets, ligature carets, variation store), `GSUB` (substitution), `GPOS` (positioning), `BASE` (below), and `kern` formats 0 and 2 with Apple's and Microsoft's headers. `JSTF` is ignored |
-| Apple layout | `morx` with `ltag` (below) |
+| Apple layout | `morx` with `ltag` ([rules](shaping/apple.md)) |
 | Math | `MATH` (constants, glyph information, variants) |
 | Colour and bitmaps | `COLR` versions 0 and 1 (paint graph, clip boxes, variable paints), `CPAL`, `SVG `, `CBDT`/`CBLC`, `sbix`, `EBDT`/`EBLC` |
 
@@ -252,37 +251,6 @@ of OpenType. The `BASE` chapter's examples make the hanging baseline
 Devanagari's default, the ideographic one Han's, and the alphabetic one Latin's
 and Cyrillic's. The baseline tag registry calls the hanging baseline that of
 Tibetan and similar scripts.
-
-### `morx`: Apple's layout table
-
-Some Apple fonts, Apple Color Emoji among them, have no `GSUB` and describe
-their substitutions in `morx`, the glyph metamorphosis table of Apple Advanced
-Typography (AAT). FæType reads it for faces without `GSUB`:
-
-- Its rearrangement, contextual, ligature, noncontextual, and insertion
-  subtables run in order. The operation limit of [shaping](#shaping) that
-  bounds `GSUB` bounds each state machine too.
-- The length that a chain or a subtable claims leads to the next one and does
-  not bound what it holds, as HarfBuzz has it for the GeezaPro of macOS 15.
-- As in HarfBuzz, a subtable runs only when the run holds a glyph of its class
-  table that leaves the start state or acts in it. Unless its state machine can
-  act at the end of the text or on a glyph its table does not list, the run
-  must also hold a glyph whose class acts in some state the machine can reach.
-  FæType looks among the glyphs the run holds at that point. HarfBuzz, from
-  four glyphs on, also counts those that earlier subtables replaced.
-- A chain's default flags select the subtables that run, together with its
-  language-tag features that match the run's language in `ltag`.
-- OpenType feature tags do not map to AAT feature settings, so the features a
-  caller asks for leave `morx` faces alone.
-- Apple Color Emoji forms its joined, skin-tone, and flag emoji through it.
-- It replaces the script shaper of [shaping](#shaping) step 3, as HarfBuzz
-  replaces any complex shaper for such faces, since `morx` does its own
-  reordering.
-
-When a face has both tables, FæType uses `GSUB`, whose glyphs it can position by
-`GPOS`. HarfBuzz prefers `morx`. AAT's own positioning tables, `kerx` and
-`trak`, are not read. A face with only AAT tables is positioned by its advances
-and the fallbacks of shaping step 5.
 
 ## Containers
 
@@ -525,414 +493,171 @@ found in [searching](#face-strain) are those of Handjet's Armenian. They take
 ## Shaping
 
 Shaping turns a run of characters in one face, script, language, and direction
-into placed glyphs. Runs are horizontal, left to right or right to left.
-Shaping takes five steps, each described below:
+into placed glyphs. The [shaping documents](shaping/shaping.md) state every rule
+of it, and the code in `src/shaper/` cites them by file, section, and number.
+This section says how the code carries the rules out. What a caller may rely on
+stands in the [module's documentation](../src/shaper/mod.rs).
 
-1. Normalise the characters.
-2. Map them to glyphs.
-3. Select the script's shaper.
-4. Apply the font's features.
-5. Fall back where the font lacks positioning.
-
-| Term | Meaning |
+| Files | Own |
 |---|---|
-| Lookup | One list of a font's layout rules. A `GSUB` lookup replaces glyphs, and a `GPOS` lookup moves them |
-| Coverage table | The list of glyphs that a lookup or a table applies to. A glyph's coverage index is its place in it |
-| Feature | A named set of lookups, such as `liga` (ligatures). Its name is a tag of four characters |
-| Shaper | The code that applies one script's rules: which features, in what order, with what reordering |
-| Combining class | Unicode's number for a mark, by which the marks on one base are sorted |
-| Default-ignorable | A character with no drawing of its own, such as a joiner or a variation selector |
-| ZWJ, ZWNJ | The zero-width joiner (U+200D), which asks its neighbours to join, and the zero-width non-joiner (U+200C), which keeps them apart |
-| CGJ | The combining grapheme joiner (U+034F), an invisible character that keeps the marks around it from being reordered |
-| Halant, or virama | A sign that removes a consonant's built-in vowel, so that it joins the next consonant |
-| Matra | A vowel sign, written on any side of its consonant. A split one is written on two sides |
-| Reph | The mark that a Ra + halant at a syllable's start becomes, drawn over the syllable, or after it in Kannada and Telugu |
-| Dotted circle | U+25CC ◌, inserted as the base of a sign that lacks one |
-| USE | The Universal Shaping Engine, Microsoft's design for one shaper that serves many scripts |
+| `run.rs` | The order of a run, and what a face keeps |
+| `check.rs` | The [checks](shaping/shaping.md#checks-on-gsub-and-gpos) of a face's tables, on which all later reading relies |
+| `tags.rs`, `recipe.rs` | Which lookups and steps a request comes to |
+| `read.rs`, `letter.rs` | The way from characters to the first glyphs |
+| `row.rs` | The run's glyphs, and every change to them |
+| `syllable.rs`, `script/` | What single scripts do |
+| `walk.rs` | Where each lookup is tried, and in what order |
+| `sieve.rs` | The glyphs that a lookup can begin at, in a few bits |
+| `rules.rs`, `compare.rs`, `substitute.rs` | One lookup at one glyph |
+| `apple.rs` | [`morx`](shaping/apple.md) |
+| `position.rs`, `kern.rs`, `beside.rs` | Advances and offsets: by `GPOS`, by `kern`, and by outlines |
+| `work.rs` | The count of work |
 
-### Step 1: normalise
+A run passes through these stages. Beside the lookups each is O(glyphs), but
+where it sorts n marks of a letter or n glyphs of a syllable, in O(n log n), and
+where syllables join clusters in a run against its script's direction, in up to
+O(glyphs²), which the [work](#work-and-its-limits) bounds:
 
-One letter with its marks can be one character or several, and a font may
-support either form. Normalising takes O(n):
+1. **Read.** Characters become letters, and letters become glyphs in the row.
+2. **Substitute.** The script cuts the row into syllables and takes its first
+   steps. Then the lookups of `GSUB` run with the script's steps between them,
+   or `morx` does.
+3. **Place.** Each glyph takes its advance, and the lookups of `GPOS` and the
+   table `kern` run. Until the next stage, an offset counts from the glyph that
+   its own hangs or sits on.
+4. **Settle.** One pass turns these links into offsets on the line, each link
+   once however long the chain is.
+5. **Close.** The glyphs go into the order of the page, hidden ones vanish, and
+   the glyphs of a cluster share their flag.
 
-1. Decompose each character that the font has no glyph for, or that marks
-   follow, into parts the font has.
-2. Sort the marks by modified combining class.
-3. Recompose a mark with its base where the font has the composed glyph.
+### The row
 
-A base whose marks include a variation selector stays undecomposed, and so do
-they. More than 32 marks in a row are not sorted.
+A run is one vector of records from its first character to its last lookup. A
+record has 32 bytes: the glyph, its advance and cluster, the character it was
+read from, its classes in `GDEF`, its syllable, the ligature that it belongs to,
+one bit for each feature that is on at it, and what became of it. So a lookup
+that passes over a glyph reads that record and at most a mark filtering set.
 
-The modified class is Unicode's, changed as HarfBuzz changes it so that marks
-sort in the order fonts expect. The Hebrew, Arabic, Syriac, Telugu, Thai, Lao,
-and Tibetan classes are remapped, and U+1A60, U+0FC6, and U+0F39 are moved.
+- **Only `row.rs` changes a record.** All other code calls its functions, so the
+  rules of clusters, flags, ligatures, and hidden characters each stand in one
+  place.
+- **An edit costs what it changes.** The vector has a gap that goes along with
+  the edits, so a pass with any number of them moves each record once.
+- **An edit is made whole or not at all.** It is charged to the run's
+  [work](#work-and-its-limits) before it begins.
 
-Some shapers differ:
+### The recipe
 
-| Shaper | Difference |
+A request (a script, language, direction, features, and the instance's
+coordinates) comes to a *recipe*: the lookups in the order in which they run,
+the script's steps between them, and who positions the glyphs. Each *entry* of
+it has a lookup, the bits by which it is on, the joiners that it steps over, and
+whether its matches stay inside a syllable. The walk reads no feature list, no
+language system, and no caller's request.
+
+A feature that is on everywhere has no bit. The others share the 32 bits of a
+record. The script turns them on at its glyphs, such as `init` at the first
+letter of an Arabic word, or the caller does for a range.
+
+A recipe is found in two steps:
+
+1. The *question* is what the request means to this font: the shaper, the script
+   and language system that `GSUB` and `GPOS` have for it, the record of the
+   feature variations, and those of the caller's features that the font has.
+   O(log scripts + log languages), and the caller's features.
+2. The recipe is made of the question alone, so all requests that ask the same
+   share one.
+
+### The walk
+
+The walk takes the entries in order and tries each one at every glyph where it
+is on, from the first to the last, or backwards for a reverse chain. There
+`rules.rs` asks the lookup's subtables until one applies. The same function
+serves `GSUB` and `GPOS`, and a rule that calls lookups calls it again one level
+deeper. The cost is O(entries × subtables × glyphs × log glyphs covered), and
+that of the rules begun.
+
+Most lookups begin at none of a run's glyphs, so the check of the table keeps a
+*sieve* of those that each lookup and each subtable begins at: 256 and 64 bits,
+by the last bits of the glyph's number. Only a glyph that both let through is
+searched in the subtable's coverage.
+
+Entries whose matches stay inside syllables run syllable by syllable: all of
+them over the first one, then all over the next. The result is that of whole
+passes, since no match leaves its syllable.
+
+### Scripts
+
+What a script does is a constant, a `Part`, and all scripts share the walk. The
+Default and Hebrew parts are empty.
+
+| A part has | For |
 |---|---|
-| Hebrew | After the sort, a meteg or below mark (these are vowel and stress points) moves between a patah or qamats and the sheva or hiriq after it |
-| Indic, Khmer, Myanmar, USE | They decompose wherever the font has the parts, even when it has the composed glyph |
-| Indic | It keeps Devanagari RRA, Bengali RRA and RHA, and Tamil AU whole. It recomposes no split vowel sign. It recomposes Bengali YYA, which Unicode excludes from composition |
-| Khmer | It splits U+17BE, U+17BF, U+17C0, U+17C4, and U+17C5 into U+17C1 and themselves |
-| USE | It recomposes no split vowel sign |
-| Hangul | It decomposes only what the font has no glyph for, and recomposes nothing, as the shaper composes syllables itself (step 3) |
+| Stages | The features that it asks of `GSUB`, each with where it is on and how it takes joiners and syllables, and a step behind the stage |
+| Fixed features | Those that a caller cannot change |
+| A kind for each character | What the script takes it for, such as a consonant or a left matra |
+| A rewriting of letters | Other characters in the place of a letter's, as for Hangul and Thai |
+| An automaton | The cut into syllables, which `tools/ucd-gen/` makes from Unicode's data and the grammars |
+| First and last steps | What it does before every lookup, and to the finished glyphs |
 
-### Step 2: map characters to glyphs
+A step is a function that works on the row, such as the reordering of syllables.
+`script/common.rs` has what the scripts with syllables share. A new script needs
+its tags and its shaper in `tags.rs`, and a part if none fits.
 
-`cmap` gives each character's glyph, and its format 14 subtable gives the glyph
-of a character followed by a variation selector.
+### Work and its limits
 
-**Mirroring.** In right-to-left text, at an odd bidi level (see
-[Paragraph layout](#paragraph-layout)), a bracket faces the other way:
+A hostile font can make a few characters cost any amount of time, so a run
+counts its work and stops at a [limit](shaping/shaping.md#limits). The count is
+a number of things done, never a time, so a run ends at the same place on every
+machine.
 
-- A character with a `Bidi_Mirroring_Glyph` maps to its mirror when the font
-  has it.
-- Every other character of the run gets the `rtlm` feature, as HarfBuzz gives
-  it. That includes mirrored characters with no mirror code point, such as ∑.
+- One unit is one thing done: an edit, a subtable tried, a rule begun. What only
+  looks costs a sixteenth: a value compared, a glyph stepped over, a link
+  followed.
+- Whatever a font or a text can make repeat is charged. An uncharged loop is a
+  fault, and `tests/hostile/` looks for them with fonts built for it.
+- The check of a table counts the bytes that it reads, however often it comes to
+  the same ones.
+- When the work is spent, no other lookup begins. A script's steps still run, as
+  each goes through the row a fixed number of times, but arrange no other
+  syllable.
 
-**Default-ignorables.** They keep their own glyphs through `GSUB` and `GPOS`,
-and are marked, so an emoji sequence still forms its ligature, which names the
-ZWJ glyph as a component. After `GPOS`, those that no lookup replaced get no
-advance and the space glyph. A face without a space glyph has them removed.
+<!-- What real fonts need of the work, and how the limits follow from it. -->
 
-A lookup that meets a skippable default-ignorable matches it when it is the
-glyph the lookup expects, and otherwise steps over it, as HarfBuzz's matcher
-does (`SKIP_MAYBE`):
-
-| Character | In `GSUB` | In `GPOS` |
-|---|---|---|
-| ZWJ | Skippable | Skippable |
-| ZWNJ | Skippable only in backtrack and lookahead, the glyphs around the matched ones. So it still blocks a ligature | Skippable |
-| Mongolian free variation selectors (U+180B–U+180D, U+180F), tag characters, and a CGJ that blocks a reordering | Not skippable | Skippable |
-| Any other default-ignorable, such as any other CGJ | Skippable | Skippable |
-
-For the features below, HarfBuzz's manual-joiner flags narrow this. A ZWJ is
-stepped over only in backtrack and lookahead, and a ZWNJ nowhere in `GSUB`:
-
-| Shaper | Joiner | Features |
-|---|---|---|
-| Indic, Khmer | ZWJ and ZWNJ | Their own feature lists, not `locl`, `ccmp`, or the common features |
-| Myanmar | ZWJ | Its own features |
-| Arabic | ZWJ | `ccmp`, `locl`, the joining forms, `rlig`, `calt`, `liga`, `clig`, and `mset` |
-| USE | ZWJ | `akhn`, `rphf`, `pref`, and its basic and other features |
-| All | ZWJ | `mark` and `mkmk`, so no mark attaches across one |
-
-### Step 3: select the script shaper
-
-HarfBuzz's rules (`hb-ot-shaper.hh`) pick the shaper from the run's script and
-from the script tag that `GSUB` offers for it. `DFLT` is a font's default
-script and `latn` its Latin one, which a font without rules for the run's
-script falls back to:
-
-| Script | Shaper | The default shaper serves it instead when |
-|---|---|---|
-| Arabic | Arabic | — |
-| Syriac | Arabic | The font uses `DFLT` |
-| Hebrew | Hebrew | — |
-| Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam | Indic, or USE for a font with a tag ending in 3, such as `dev3` | The font uses `DFLT` or `latn` |
-| Khmer | Khmer | — |
-| Myanmar | Myanmar | The font uses `DFLT`, `latn`, or the old tag `mymr` |
-| Thai, Lao | Thai | — |
-| Hangul (Korean) | Hangul | — |
-| Balinese, Javanese, Tibetan, Sinhala, Tai Tham, Batak, the joining scripts listed below, and every other USE script | USE | The font uses `DFLT` or `latn` |
-| Latin, Greek, Cyrillic, Armenian, Georgian, Chinese, Japanese, and every script without complex shaping | Default | — |
-
-**Arabic.**
-
-- Each letter takes the form that its neighbours ask for (`isol`, `init`,
-  `medi`, `fina`), by joining states from Unicode's `ArabicShaping.txt`.
-- The Syriac letter Alaph takes `fin2` or `fin3` by Unicode's rules S2 and S3,
-  after any non-joining character.
-- Modifier combining marks (MCM) move to the front of their mark sequence, by
-  `Modifier_Combining_Mark` of Unicode 18. HarfBuzz's list lacks three of its
-  characters: U+10EF4, U+10EF6, and U+10EF9.
-- `stch` stretches a mark, such as the Syriac Abbreviation Mark, over the text
-  it encloses. A mark wider than its text is centred over it.
-
-**Hebrew.**
-
-- When `GPOS` applies no `mark` feature to the run, letters and points compose
-  into the presentation forms, single characters for a letter with its point.
-- After the mark sort, a meteg or below mark (classes 22 and 220) moves when
-  it comes right after a sheva or hiriq (10, 14) that follows a patah or
-  qamats (17, 18). It moves before the sheva or hiriq and keeps its class, as
-  HarfBuzz has it. The SBL Hebrew manual has newer engines perform "corrective
-  mark ordering during rendering".
-- `GPOS` applies only when its `hebr` script was chosen. Otherwise `kern` and
-  the fallbacks of step 5 apply.
-
-Every broken syllable in the Indic, Khmer, and Myanmar shapers and USE gets a
-dotted circle. HarfBuzz, which numbers syllables from 1 to 15, leaves out the
-circle of one that is 15 syllables after the last it gave one.
-
-**Indic.**
-
-- Vowel sequences that imitate another letter get a dotted circle, by
-  Microsoft's `IndicShapingInvalidCluster.txt`.
-- A state machine finds the syllables. A broken one gets a dotted circle.
-- In each syllable the shaper finds the base consonant, forms the reph and the
-  forms that go before the base, moves the matras written before it, and forms
-  halant forms. The reph comes from Ra + halant, from Ra + halant + ZWJ in
-  Telugu, and from Malayalam's dot reph.
-- The basic features `nukt`…`cjct` apply one stage each, and the presentation
-  features `init`…`haln` together, all within syllables.
-- Both of a font's models are served: new tags such as `dev2`, and old ones
-  such as `deva`.
-- `liga` applies only when asked for.
-
-**Khmer.**
-
-- Split vowels decompose.
-- Syllables follow HarfBuzz's grammar. A broken one gets a dotted circle.
-- Vowels written before the base move to the syllable's start. So does a
-  COENG + RO, the subscript form of RO, when it is among the first two
-  subscripts.
-- `pref`, `blwf`, `abvf`, `pstf`, and `cfar` apply to the glyphs that the
-  reordering gives them, in one stage with `locl` and `ccmp`, within
-  syllables. `pres`, `abvs`, `blws`, and `psts` follow.
-- `liga` applies only when asked for, and `clig`, which spelling needs, even
-  when turned off. Marks keep their advances.
-
-**Myanmar.**
-
-- Syllables follow HarfBuzz's grammar, with kinzi, a small NGA written over
-  the next consonant. A broken syllable gets a dotted circle.
-- The kinzi moves after the base, and the medial RA before it. Vowels written
-  before the base move to the start, the last typed first. An anusvara, a
-  nasal sign, moves before below-base vowels.
-- `rphf`, `pref`, `blwf`, and `pstf` each apply alone, within syllables.
-  `pres`, `abvs`, `blws`, and `psts` follow.
-- The advances of marks, by their `GDEF` class, become 0 before `GPOS`.
-
-**Universal Shaping Engine.**
-
-- Each character's class comes from Unicode data, with the overrides of
-  Microsoft's `IndicSyllabicCategory-Additional.txt` and
-  `IndicPositionalCategory-Additional.txt`, divided as HarfBuzz divides it.
-- Clusters follow Microsoft's grammar as HarfBuzz's extends it.
-- A broken cluster gets a dotted circle, inserted before `locl` and `ccmp`, as
-  Microsoft's specification orders its stages. HarfBuzz inserts it at
-  reordering, after the basic features.
-- The vowel constraints of `IndicShapingInvalidCluster.txt` apply.
-- The reph and the glyphs that go before the base move after the basic
-  features.
-- The advances of marks become 0 before `GPOS`.
-- Its joining scripts are Adlam, Chorasmian, Hanifi Rohingya, Mandaic,
-  Manichaean, Mongolian, N'Ko, Old Uyghur, Phags-pa, Psalter Pahlavi, and
-  Sogdian. Their `isol`, `init`, `medi`, and `fina` forms come from joining
-  states, as in the Arabic shaper. A Mongolian free variation selector takes
-  its letter's form.
-- In every other USE script, a cluster takes those forms by its place in the
-  word, as HarfBuzz gives them.
-
-**Thai and Lao.**
-
-- The vowel SARA AM decomposes into the ring NIKHAHIT and the vowel sign SARA
-  AA.
-  The NIKHAHIT moves before the above-base marks typed before it.
-- Marks sort by modified combining class.
-- Fonts that place marks through Private Use characters are not supported.
-
-**Hangul.** The letters of a syllable (jamo) compose into one character, or a
-syllable decomposes into its letters, by what the font covers.
-
-### Step 4: apply the features
-
-The shaper's stages run the `GSUB` lookups first and the `GPOS` lookups after
-them:
-
-| Table | Lookup types |
-|---|---|
-| `GSUB` | Single, multiple, alternate, ligature, contextual, chained contextual, extension, reverse chained single |
-| `GPOS` | Single, pair with class kerning, cursive, mark-to-base, mark-to-ligature, mark-to-mark, contextual, chained contextual, extension, all with device and variation deltas |
-
-- **Lookup flags** apply: ignoring marks, bases, or ligatures, mark filtering
-  sets, and mark attachment classes.
-- **A caller's features** (`kern`, `liga`, `dlig`, `smcp`, `tnum`, `ss01`…,
-  each for a range of the text) merge with the shaper's defaults.
-- **The language system**, the font's set of features for a script and
-  language, is the one that the run's language tag (BCP 47, such as `en-GB`)
-  and its script map to, through HarfBuzz's `hb-ot-tag` tables.
-- **`FeatureVariations`** of `GSUB` and `GPOS` 1.1 replace features at the
-  instance's coordinates. `rvrn` applies first. A condition is a range of one
-  axis, format 1, the only one that OpenType 1.9 defines. A condition of any
-  other format does not hold, as the specification asks. HarfBuzz also
-  evaluates formats 2 to 5.
-- **Cursive attachment** honours the `RIGHT_TO_LEFT` lookup flag.
-- **Attachment chains** resolve after the last lookup, so marks follow the
-  bases they hang on.
-- **An anchor's contour point** (format 2) is not read, since no outline is
-  hinted. Its coordinates apply.
-- **Mark advances** become 0 before `GPOS`, after it, or never, as each shaper
-  sets it (HarfBuzz's zero-width-marks modes).
-- **A font without `GDEF`** gets its glyph classes from Unicode general
-  categories.
-
-**The base of a mark.** A lookup searches backwards for the glyph that a mark
-attaches to. A multiple substitution turns one glyph into several pieces, and
-the search passes over some of them, as HarfBuzz's does, when the lookup does
-not cover them:
-
-| Lookup | Passes over |
-|---|---|
-| Mark-to-base | A later piece right after the piece before it, or after a mark of another ligature ID |
-| Mark-to-ligature | Every later piece |
-
-So a mark after the pieces reaches the ligature that took the first one. Until
-the lookup ends, the base found serves each later mark that no other candidate
-precedes. That holds in nested lookups too, and whichever attachment type
-found the base.
-
-### Step 5: fall back
-
-| Fallback | Applies when | Shapers |
-|---|---|---|
-| The `kern` table | The run's `GPOS` language system has no `kern` feature, or the shaper applies no `GPOS`. Its subtables that move glyphs across the line apply only in the second case | Default, Arabic, Hebrew, Hangul |
-| Mark positioning from outline bounds and combining classes | Neither `GPOS` is applied, nor a `kern` table that also moves glyphs across the line | Default, Arabic, Hebrew, Hangul |
-| The glyph of U+0020, at the missing space's own width | The font has U+0020 but no glyph for another space character, U+1680 OGHAM SPACE MARK apart | All |
-
-The Indic, Khmer, Myanmar, USE, and Thai shapers take neither of the first
-two, even with `kern` asked for, as in HarfBuzz. A face shaped through `morx`
-follows its script's shaper here too, though `morx` replaces that shaper in
-step 3.
-
-HarfBuzz's bounds for these marks differ from FæType's in three ways:
-
-- A colour glyph's come from its bitmap or `COLR` paint before its outline.
-- An accented CFF glyph's leave out a part that is flat in one axis.
-- A CFF outline's fractional steps are summed in double precision, not single,
-  which can move a bound, rounded outward, by a unit.
-
-### Checks on `GSUB` and `GPOS`
-
-A face prepares `GSUB` and `GPOS` once they pass the checks that HarfBuzz's
-sanitizer makes of a table (`hb-sanitize.hh`). FæType makes them as HarfBuzz
-15.2.0 does when run as a black box. Where any check fails, HarfBuzz rejects
-the table, and FæType ignores it for the face.
-
-| Subject | Check |
-|---|---|
-| Extent | Every structure that the table reaches lies within it, for the lookup types and formats that OpenType 1.9 defines |
-| Version | The minor version is at most 1. `FeatureVariations` and its substitutions are of major version 1 |
-| Context and chained context, format 3 | The subtable has input glyphs |
-| Extension | It names no extension, and one lookup's subtables share one type |
-| `size` feature parameters | They hold a design size, and either nothing else or a range that holds it and a name ID from 256 to 32.767 |
-| Number of subtables | Fewer than 16.384 over all lookups. A lookup listed twice counts twice |
-| Bytes checked | Fewer than 64 per byte of the table. That limit is at least 16.384 and at most 2³⁰ − 1. It counts every array checked, and a lookup's subtable offsets twice, as HarfBuzz counts them |
-
-Two things are outside the extent check:
-
-- The anchors of cursive attachments and of anchor matrices, and the device
-  tables of value records, which HarfBuzz checks only as it reads them.
-- Lookup types and formats that OpenType 1.9 does not define. They apply
-  nothing and are read no further than their format, as HarfBuzz reads them.
-  HarfBuzz also reads some formats beyond OpenType 1.9, such as the 24-bit
-  ones of ISO/IEC 14496-22, which FæType neither applies nor checks.
-
-Checking and preparing a table take O(lookups + table bytes) time and hold at
-most 16.383 subtables, in 512 KiB.
+Outlines that shaping loads, for marks placed without `GPOS` and for the
+advances of a variable face without `HVAR`, count towards the
+[face's strain](#face-strain) instead.
 
 ### What a face keeps
 
-| Kept per face | What for |
-|---|---|
-| For each lookup, the exact set of glyphs that its subtables start at: a bit per glyph, where these span at most 8.192 glyph IDs in at most 8.192 ranges, within 64 KiB per table | Skipping the lookup at a glyph it cannot match |
-| For each lookup and subtable, a coverage digest: 3 × 64 bits of hashed glyph IDs, which can report a glyph it lacks but never miss one it has | Skipping the lookup or subtable in O(1) |
-| For each subtable of `morx` with at most 512 classes, a bit per class whose glyphs can complete an action | Skipping the subtable in a run without such a glyph |
-| Each character's glyph, in 512 entries | Mapping |
-| Each glyph's coverage index, class, and `GDEF` properties, and for each pair of glyphs which subtable of a pair lookup applies, or the advance it adds when that is all it does; each glyph's class and substitute in `morx`, and each pair's kerning in a `kern` subtable; in 4.096 entries together | Later shaping calls |
+A face keeps what shaping prepares from its first run on, for all its instances
+and all threads:
 
-| Kept per instance | What for |
-|---|---|
-| Which records of `GSUB`'s and `GPOS`'s feature variations hold | Later shaping calls |
-| Each glyph's `HVAR` delta, in 512 entries, from the first varied advance | Advances |
+- its checked tables, with the place and the [sieve](#the-walk) of every
+  subtable;
+- the last 16 requests with their recipes.
 
-An entry for characters, glyphs, or pairs is one atomic word, which threads
-share without locks.
+It is prepared once, in O(lookups + bytes of the tables), so opening a face
+costs none of it. Its size does not grow with the texts shaped, and no lock is
+held while a run shapes.
 
-### Limits
-
-Untrusted fonts are bounded as HarfBuzz bounds them (`hb-limits.hh`), so heavy
-contextual fonts that HarfBuzz shapes in full, such as Nastaliq ones, shape in
-full here too:
-
-| Limit | Value |
-|---|---|
-| Nested contextual lookups | 64 levels |
-| Input sequences and ligature components | Longer than 64 glyphs do not match |
-| Syllables | Longer than 64 glyphs are cut into pieces of 64, and their glyphs merge into one cluster (`HB_MAX_SYLLABLE_LENGTH`) |
-| Subtables of `morx` | 1.024 over all its chains. A table that claims more is ignored |
-| Bytes of `morx` | Fewer than 64 per byte of the table, as for `GSUB`, both of its chains' feature records and of the state machines searched for the classes that complete an action. A table with more records is ignored. A subtable past the search's limit runs whenever a glyph sets it off |
-| Subtables of `kern` | A table of more than 1.024 is ignored (`HB_AAT_MAX_SUBTABLES`) |
-| Glyph buffer | 512 × the run's input length, and never less than 65.536 glyphs |
-| Operations | 65.536 × the run's input length, never less than 524.288 nor more than 1.073.741.823 |
-
-At the glyph or operation limit no further lookup applies, and each glyph stays
-as the lookups so far left it. HarfBuzz drops what the lookup it stopped in
-wrote.
-
-A range of more than 255 glyphs is not flagged unsafe to break, as in HarfBuzz.
-HarfBuzz also leaves out short ranges after a lookup has lengthened the run,
-since it subtracts their output index from an input one.
-
-Operations are charged wherever HarfBuzz counts down `max_ops`, at its commit
-`ed51d202cfd0`:
-
-- per nested lookup, and per glyph that a lookup shifts or moves;
-- per 32 glyphs that the matcher skips in one search, and per lookup record it
-  skips;
-- a 16th of the run's glyphs per lookup pass;
-- per ligature component walked, and per mark whose ligature ID a ligature
-  rewrites;
-- where a shaper asks which forms a font has (`would_apply`), per lookup, per
-  subtable, and per rule or ligature of a set, all before they are read;
-- per mark for the glyphs from it to its base, and per glyph that the
-  mark-to-base and mark-to-ligature searches rescan;
-- per cluster merge, per glyph-flag range, per deletion, and per mask reset.
-
-HarfBuzz leaves some work uncounted that a hostile font can draw out for
-minutes. FæType bounds it, so it cuts such a font's run off where HarfBuzz
-would shape on:
-
-| Work | Bound |
-|---|---|
-| The rules or ligatures of a set that a context or ligature lookup reads | 1 operation each, before they are read, and 1 for each value of one whose first value matches |
-| A chained rule alone in its subtable | 1 operation for each of its values, where it has more than 16 |
-| The cursive chain read for how far a mark's base lies off the line | 1 operation a glyph, and none for one read before, until an attachment or a value changes the chain |
-| A nested lookup's subtables | 1 operation each, before any is tried |
-| The delta sets that the device tables of a position's values and anchors name | 1 operation for each region |
-| The regions of a variation's delta set | 1.024. A larger set adds nothing, neither to an advance nor through a device table of a lookup, a caret, `MATH`, or `BASE` |
-
-No real font comes near. In 1.758 font files the longest rule has 15 values,
-and the largest delta set 84 regions. With HarfBuzz's own charges, words of
-Noto Sans Duployan take the most operations, up to 13.100 of the 65.536 that a
-run gets for each character, and Noto Sans Grantha follows with 6.502. One
-Duployan letter written over and over takes more the longer it goes on, from
-33.000, and is cut off after about 3.500, where HarfBuzz cuts it off after
-about 5.000.
+<!-- What a face learns from its runs, and the bound of its size. -->
 
 ### Shaping cache
 
-A 4 MiB cache keeps shaped runs. Its key is the face instance, size, features,
-script, language, direction, and the text with its context, the characters
-around the run.
+A `ShapeCache` belongs to one user, whom it gives the result of an earlier run
+again (`Arc<ShapedRun>`). A run is known by all that its result depends on:
 
-- The key names the instance by its face's number, which no other face of the
-  process ever takes, and its coordinates. So the cache keeps no face open.
-- A run is found by a seeded hash of its text with the nearest 5 bytes of
-  context on each side. A lookup takes O(run length).
-- Each entry stores its text, and a hit compares it, so two texts with one
-  hash cost a miss and never a wrong result.
-- Clusters count from the run's start. So a run found is, bit for bit, the run
-  shaped, wherever in a text it lies.
-- The least recently used run leaves first. An entry may leave earlier when 16
-  entries crowd the window of places where its hash may put it.
+- the face and its coordinates, the size, script, language, direction, and
+  features;
+- its text;
+- the characters around it that count, at most 5 on each side, and whether the
+  text ends there.
 
-You own the cache and pass it to every layout. One per thread serves all its
-text. A layout shapes every run through it: its items, the pieces that a line
-cuts at an unsafe break, and the ellipsis. So laying a text out again shapes
-nothing while its runs are kept.
+A hit compares all of these, not only a hash, in O(bytes of the text +
+features). The hash has a random seed, and a look-up compares a bounded number
+of keys, so no text can slow it down. The cache holds at most 4 MiB, keys
+included, and the runs used longest ago leave first.
 
 ## Math table
 
@@ -1095,11 +820,10 @@ has no glyphs (see [Failure modes](#failure-modes)).
 ### Step 2: shape
 
 Each item is shaped through the [shaping cache](#shaping-cache) that you pass,
-with up to 5 code points of context on each side, as HarfBuzz's pre- and
-post-context (`CONTEXT_LENGTH`). The context decides
-Arabic joining, and whether a leading mark gets a dotted circle across an item
-boundary. Lookups see only the item's own glyphs. That suffices, because
-changes of colour and decoration do not split items.
+with up to 5 code points of context on each side. The context decides Arabic
+joining, and whether a leading mark gets a dotted circle across an item
+boundary. Lookups see only the item's own glyphs. That suffices, because changes
+of colour and decoration do not split items.
 
 A grapheme cluster takes its first character's level and style. The glyphs that
 shaping parts it into, such as those of a conjunct that its face does not form,
@@ -1121,7 +845,7 @@ have no spaces between them. Advances come from the shaped runs.
 
 | Case | What happens |
 |---|---|
-| The break falls at a glyph flagged unsafe to break | Both pieces are shaped again, and the line ends there if it fits as it is then. Shaping sets the flag wherever a substitution, ligature, joining form, or kerning pair spans the boundary, as HarfBuzz's `UNSAFE_TO_BREAK` |
+| The break falls at a glyph flagged unsafe to break | Both pieces are shaped again, and the line ends there if it fits as it is then. Shaping sets the flag wherever a substitution, ligature, joining form, or kerning pair spans the boundary |
 | The break falls elsewhere | The glyphs split as they are |
 | A word is wider than the line, and so has no opportunity in it | It breaks at grapheme boundaries, as with CSS `overflow-wrap: anywhere`. So a line overflows only where one grapheme cluster is wider than it, or where the work below has run out |
 | The layout has a line limit, and the text goes on past it | The last line ends with an ellipsis, U+2026 from the fallback chain, after the last grapheme cluster that fits, at the end of the paragraph's own direction |
@@ -3153,7 +2877,7 @@ dictionaries.
 | `FaceInstance::math(size)` | The [`MATH`](#math-table) view, with `stretch` |
 | `FaceInstance::base(size)`, `baselines(script, size)` | The [`BASE`](#base-baselines) view. A script's baselines for horizontal text, and the one it aligns by |
 | `Style`, `StyleSpan` | A span's faces, size, features, language, colour, and decoration (underline, overline, line-through). The faces are `Faces::Chain`, a fallback chain of face instances, or `Faces::Families`, a collection's family list with a weight, width, slope, and variations |
-| `shape(instance, run, features) -> ShapedRun` | Glyph IDs, advances and offsets in font units, and clusters as byte offsets from the run's start. `ShapeCache::shape` is the cached form |
+| `shape(instance, run, features) -> ShapedRun` | [Shaping](#shaping) a run: glyph IDs, advances and offsets in font units, clusters as byte offsets from the run's start, and where a line can break. `ShapeCache::shape` is the cached form |
 | `ParagraphLayout::new(cache, text, spans, max_width, direction, max_lines, align)` | A text of one or more paragraphs laid out through your `ShapeCache` (below) |
 | `GlyphCache` | The [atlas](#atlas) (below) |
 | `RasterBatch`, `CpuRasterizer` | The segments and jobs for the GPU executor. The CPU executor, which draws a batch's job (`job`) or straight from lines (`fill`) |
@@ -3197,9 +2921,9 @@ What FæType does when it cannot draw something as asked:
 | Failure | Behaviour |
 |---|---|
 | Malformed font or required table | The face is rejected, and logged once per file |
-| Malformed optional table (layout, colour, `MATH`, `BASE`), or a `GSUB` or `GPOS` that fails the [checks of shaping](#checks-on-gsub-and-gpos) | The table is ignored for the face, a `GSUB` or `GPOS` whole. A cursive or anchor-matrix anchor that reads past its data attaches nothing, and a value record's device table that does adds nothing, since HarfBuzz checks those only as it reads them |
+| Malformed optional table (layout, colour, `MATH`, `BASE`), or a `GSUB` or `GPOS` that fails its [checks](shaping/shaping.md#checks-on-gsub-and-gpos) | The table is ignored for the face, a `GSUB` or `GPOS` whole. Of these, some device tables and anchors that lie outside only count as empty (T2 of [`engine.md`](shaping/engine.md#2-which-tables-count)) |
 | Stem hints dropped by validation | The glyph is fitted by outline analysis, or not fitted |
-| Shaping's glyph or operation limit reached | No further lookup applies, and each glyph stays as the lookups so far left it |
+| A run's [limit](shaping/shaping.md#limits) of glyphs or work reached | No further lookup applies, and each glyph stays as the lookups so far left it |
 | A character that no face has | `.notdef` of the primary face |
 | A family-list style whose collection has no face that loads, so no primary face | Its text lays out without glyphs, advance, or line height. Lines, cursors, carets, and breaking again work, and nothing is drawn |
 | An outline, its flattening, or its fill over a limit (below) | `.notdef` of its face, logged once per face, or nothing when `.notdef` is itself over a limit. `FaceInstance::polygons` returns the error and leaves its polygons as they were |
@@ -3343,30 +3067,27 @@ projects serve as data only.
 
 ### Shaping
 
-The HarfBuzz project's shaping test data (`test/shape/data`) gives fonts and
-the glyphs, clusters, and positions expected of them. It includes the Indic,
-USE, Khmer, and Myanmar syllable files and the `aots` and
-`text-rendering-tests` sets. The test list names each excluded file and line
-with its reason.
+Every line of HarfBuzz's shaping test data and of `tests/data/shaping/` must
+give the glyphs, clusters, advances, offsets, and unsafe-to-break flags that it
+expects ([how the cases are made](testing.md#the-shapers-cases)). Each run is
+also cut before every cluster without the flag, and the pieces must give the
+same glyphs.
 
-| Excluded | Which |
+These lines are not run. `tests/shaping/runner.rs` lists them with their
+reasons:
+
+| Lines | Why not |
 |---|---|
-| Tables that FæType does not read | The files `aat-kerx`, `aat-trak`, `kern-format1`, and `MORT-1`, and the lines of `aat-kern-cross-stream` whose font has `kerx` |
-| Vertical and rotated layout | `vertical.tests`, `rotation.tests`, and lines with a vertical `--direction` |
-| Files for other shaping backends | `coretext`, `directwrite`, `uniscribe`, `graphite2`, `kbts`, `macos.tests` |
-| Lines at a HarfBuzz cluster level other than 0 | FæType's clusters are those of level 0, HarfBuzz's default |
-| Files for features that FæType does not have | Zawgyi Myanmar, an encoding other than Unicode's (`myanmar-zawgyi.tests`), and Arabic shaping through presentation forms for fonts without layout tables (`arabic-fallback-shaping.tests`) |
-| Lines that use other options of HarfBuzz | `--shaper=fallback` in `simple.tests`, `--not-found-variation-selector-glyph` in `variation-selectors.tests` |
-| Files that the suites' own `DISABLED` lists name | All but `CMAP-3.tests`, whose Mac OS Turkish `cmap` FæType maps |
-| Lines for other backends, for fonts that FæType rejects, and for features of `morx` faces | — |
-| `FeatureVariations` 1.1's lookup variations | OpenType 1.9 does not define them |
-| Lines that remove default-ignorables present in their input | — |
-| The extents, not the glyphs and positions, of lines on a colour face | HarfBuzz gives the bounds of a glyph's bitmap or picture, and FæType its outline's |
-| Eight lines with a `--font-size` | One with a size per axis. Two of a varied face, whose `GPOS` deltas HarfBuzz rounds at the scaled size. Five of a stretched mark, whose copies' overlap it rounds there or, at a negative size, turns into a gap |
+| `kerx`, `trak`, `mort`, and format 1 of `kern` | FæType does not read [these tables](#tables) |
+| Vertical and rotated text | Runs are horizontal |
+| CoreText, DirectWrite, Uniscribe, Graphite, kbts, macOS's fonts, and HarfBuzz's shaper without tables | They test another shaper |
+| Zawgyi, Arabic presentation forms, and lookups that `FeatureVariations` 1.1 varies | FæType [leaves them out](shaping/shaping.md#what-fætype-leaves-out) |
+| Cluster levels other than 0, synthetic slant and bold, and a glyph for variation sequences that the font lacks | They are options of HarfBuzz's program |
+| Resource-fork fonts, and faces without `head`, `hhea`, or `hmtx` | FæType does not open them |
+| Single lines | Their expected output is rounded at the scaled size, or FæType [differs](shaping/shaping.md#where-fætype-differs) |
 
-FæType shapes in font units. Other lines at a `--font-size` take HarfBuzz's
-16.16 scaling of the result. Of the glyph flags, only unsafe to break is
-compared.
+Of a line on a colour face the extents are not compared: HarfBuzz gives the
+bounds of a glyph's bitmap or picture, and FæType its outline's.
 
 ### Outlines, fitting, and rasterisation
 
@@ -3596,9 +3317,8 @@ compared.
 | TrueType outlines | The TrueType Reference Manual (<https://developer.apple.com/fonts/TrueType-Reference-Manual/>) |
 | CFF and Type 2 charstrings | Adobe Technical Notes 5176 and 5177 |
 | WOFF2 | <https://www.w3.org/TR/WOFF2/> |
-| Script shapers | The Microsoft script-development specifications (<https://learn.microsoft.com/en-us/typography/script-development/>), and HarfBuzz, whose shapers the shaping rules follow |
+| Script shapers | The Microsoft script-development specifications (<https://learn.microsoft.com/en-us/typography/script-development/>), and the output of HarfBuzz 15.2.0 where they leave a choice |
 | Outline limits | HarfBuzz at `ed51d202cfd0`: `src/hb-limits.hh`, `src/OT/glyf/Glyph.hh`, and `src/hb-cff-interp-cs-common.hh` |
-| Joining scripts | HarfBuzz at `ed51d202cfd0`: `src/hb-ot-shaper-use.cc` and `src/hb-ot-shaper-arabic-joining-list.hh` |
 | Text | UAX #9, #14, #29, and UTS #51 |
 | Baseline alignment | CSS Inline Layout 3 (<https://www.w3.org/TR/css-inline-3/>) |
 | SVG | SVG 1.1, SVG 2 (<https://www.w3.org/TR/SVG2/>), and Filter Effects 1 (<https://www.w3.org/TR/filter-effects-1/>) |
