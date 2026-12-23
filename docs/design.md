@@ -408,6 +408,9 @@ Three functions convert whole font files. Each takes any of the formats:
   bytes, and cut off two-byte offsets that then do not reach the last one. For
   such a font the file states four-byte offsets, in `head` too. In a file of
   several faces, which can share a `head`, its `glyf` stays as it is.
+- **Length.** The directory gives the length of the `glyf` that these decoders
+  make, not of the one given, since FreeType 2.15 refuses some files that state
+  a longer one.
 - **Faces that share only one of `glyf` and `loca`** each get a pair of their
   own. W3C WOFF2, section 4.2, has an encoder reject such a collection, but the
   file written shares both or neither, as the section wants, and

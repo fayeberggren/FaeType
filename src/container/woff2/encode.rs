@@ -11,7 +11,7 @@ use super::super::super::tables::glyf::{
 };
 use super::super::super::tables::{Directory, Error, Reader, Result, Tag, slice, u16_at};
 use super::super::{Format, faces, format, open, unpack};
-use super::{GLYF, HEAD, HHEA, HMTX, KNOWN, LOCA, SHORT_LOCA, components};
+use super::{GLYF, HEAD, HHEA, HMTX, KNOWN, LOCA, SHORT_LOCA, components, reconstruct_glyf};
 use crate::compress::{Limits, to_brotli};
 
 const DSIG: Tag = Tag::new(b"DSIG");
@@ -24,7 +24,7 @@ const RESERVED: u8 = 0x80;
 struct Table<'a> {
     tag: Tag,
     original: &'a [u8],
-    /// Its length before the transform, as the directory gives it.
+    /// Its length in the font that a decoder makes.
     length: u32,
     /// What the stream holds of it.
     stored: Cow<'a, [u8]>,
@@ -102,6 +102,8 @@ pub fn to_woff2(data: &[u8]) -> Result<Vec<u8>> {
     let mut stream = Vec::new();
     for table in &tables {
         stream.extend(&*table.stored);
+        size -= (table.original.len() as u64).next_multiple_of(4);
+        size += u64::from(table.length).next_multiple_of(4);
     }
     let stream = to_brotli(&stream);
 
@@ -178,10 +180,10 @@ fn transform(tables: &mut [Table], listed: &[(u32, Vec<u16>)]) {
         }
         let [glyphs, offsets] = [glyf, loca].map(|index| tables[index].original);
         let long = long != 0;
-        let Ok((streams, x_minima, states_long)) = transform_glyf(glyphs, offsets, long) else {
+        let Ok((streams, rebuilt)) = transform_glyf(glyphs, offsets, long) else {
             continue;
         };
-        if states_long != long {
+        if rebuilt.long != long {
             // The `head` of several faces may serve a short `loca` as well.
             let ([_], Some(head)) = (listed, find(HEAD)) else {
                 continue;
@@ -189,13 +191,14 @@ fn transform(tables: &mut [Table], listed: &[(u32, Vec<u16>)]) {
             tables[head].stored.to_mut()[51] = 1;
             tables[loca].length *= 2;
         }
+        tables[glyf].length = rebuilt.length;
         tables[glyf].transform(streams);
         tables[loca].transform(Vec::new());
         // Decoders in use read the bearings only beside the first face that
         // lists a `glyf`, so a collection keeps its `hmtx`.
         if let ([_], Some(hmtx), Some(advances)) = (listed, hmtx, advances) {
             let table = tables[hmtx].original;
-            let given = given_bearings(table, advances, &x_minima);
+            let given = given_bearings(table, advances, &rebuilt.x_minima);
             if given != 0 {
                 tables[hmtx].transform(transform_hmtx(table, advances, given));
             }
@@ -242,15 +245,22 @@ struct Streams {
     instructions: Vec<u8>,
 }
 
+/// What `woff2_decompress`, FreeType, and browsers rebuild of a `glyf`,
+/// each glyph on four bytes.
+struct Aligned {
+    length: u32,
+    /// Whether its offsets take four bytes. The transform must say so: these
+    /// decoders cut off offsets that do not fit in two.
+    long: bool,
+    x_minima: Vec<i16>,
+}
+
 /// The transform of a `glyf` with its `loca`, whose offsets are `long` or
-/// short, each glyph's x minimum, and whether the transform states long
-/// offsets: also where short ones do not reach the end of the glyphs on four
-/// bytes each, as `woff2_decompress` and browsers lay them, which cut the
-/// offsets off otherwise. What a decoder could not give back is an error:
-/// glyphs that end early, or out of order, or no contours in a box. So are
-/// points that take more bytes than `glyf`, where one that lies on the last
-/// takes none. O(n) for n bytes.
-fn transform_glyf(glyf: &[u8], loca: &[u8], long: bool) -> Result<(Vec<u8>, Vec<i16>, bool)> {
+/// short, and what decoders make of it. What they could not give back is an
+/// error: glyphs that end early, or out of order, or no contours in a box.
+/// So are points that take more bytes than `glyf`, where one that lies on
+/// the last takes none. O(n) for n bytes.
+fn transform_glyf(glyf: &[u8], loca: &[u8], long: bool) -> Result<(Vec<u8>, Aligned)> {
     const COUNT: Error = Error::Malformed("loca length");
     let size = if long { 4 } else { 2 };
     let count = (loca.len() / size).checked_sub(1).ok_or(COUNT)?;
@@ -258,28 +268,26 @@ fn transform_glyf(glyf: &[u8], loca: &[u8], long: bool) -> Result<(Vec<u8>, Vec<
     if !loca.len().is_multiple_of(size) {
         return Err(COUNT);
     }
+    let loca_length = loca.len() as u32;
     let loca = Loca::new(loca, long, glyphs)?;
     let mut streams = Streams::default();
     let mut box_bitmap = vec![0; 4 * count.div_ceil(32)];
     let mut overlap = vec![0; count.div_ceil(8)];
-    let mut x_minima: Vec<i16> = Vec::with_capacity(count);
-    let (mut end, mut aligned) = (0, 0);
+    let mut end = 0;
     for index in 0..glyphs {
         let range = loca.range(index)?;
         if range.start < end || range.end > glyf.len() {
             return Err(Error::Malformed("loca back or past glyf"));
         }
         end = range.end;
-        aligned += range.len().next_multiple_of(4);
         if streams.flags.len() + streams.glyphs.len() > glyf.len() {
             return Err(Error::Limit("points of a glyf transform"));
         }
         let (byte, bit) = (usize::from(index / 8), 0x80 >> (index % 8));
-        let (mut contours, mut x_min) = (0, 0);
+        let mut contours = 0;
         if let Some(glyph) = glyph(glyf, &loca, index)? {
             // Any negative count is a composite's.
             contours = glyph.contours.max(-1);
-            x_min = glyph.bounds[0];
             let body = Reader::new(glyph.body);
             let computed = match contours {
                 0 if glyph.bounds != [0; 4] => {
@@ -305,7 +313,6 @@ fn transform_glyf(glyf: &[u8], loca: &[u8], long: bool) -> Result<(Vec<u8>, Vec<
             }
         }
         streams.contours.extend(contours.to_be_bytes());
-        x_minima.push(x_min);
     }
     let overlaps = overlap.iter().any(|&byte| byte != 0);
     let boxes = [box_bitmap, streams.boxes].concat();
@@ -318,7 +325,6 @@ fn transform_glyf(glyf: &[u8], loca: &[u8], long: bool) -> Result<(Vec<u8>, Vec<
         boxes,
         streams.instructions,
     ];
-    let long = long || aligned > SHORT_LOCA;
     let mut out = Vec::new();
     for field in [0, overlaps.into(), glyphs, long.into()] {
         out.extend(field.to_be_bytes());
@@ -330,7 +336,20 @@ fn transform_glyf(glyf: &[u8], loca: &[u8], long: bool) -> Result<(Vec<u8>, Vec<
     if overlaps {
         out.extend(overlap);
     }
-    Ok((out, x_minima, long))
+    let rebuilt = reconstruct_glyf(&out, loca_length, Limits::MAX_FONT)?;
+    let offsets = Loca::new(&rebuilt.loca, rebuilt.long, glyphs)?;
+    let mut length = 0;
+    for index in 0..glyphs {
+        length += offsets.range(index)?.len().next_multiple_of(4);
+    }
+    let long = long || length > SHORT_LOCA;
+    out[7] = long.into();
+    let aligned = Aligned {
+        length: length as u32,
+        long,
+        x_minima: rebuilt.x_mins,
+    };
+    Ok((out, aligned))
 }
 
 /// Adds a simple glyph of `contours` contours, which `reader` holds from
@@ -708,6 +727,21 @@ mod tests {
             assert_eq!(transformed, []);
             assert_eq!(cleared(tables), kept(&face));
         }
+    }
+
+    #[test]
+    fn states_the_length_of_the_rebuilt_glyf() {
+        // The second has bytes of its own past its end.
+        let triangle = simple_glyph(&[vec![(0, 0, true), (3, 0, true), (0, 3, true)]], false);
+        let longer = [&triangle[..], &[0; 200]].concat();
+        let file = to_woff2(&write(&[face(&[triangle, longer])]).unwrap()).unwrap();
+        let entries = header(&file).unwrap().entries;
+        let glyf = entries.iter().find(|entry| entry.tag == GLYF).unwrap();
+        // Both take 22 bytes, on 24 where glyphs lie on four.
+        assert_eq!(glyf.original, 2 * 24);
+        // So does `totalSfntSize` count them.
+        let size = open(&file, 0).unwrap().data.len() + 2 * 24 - 2 * 22;
+        assert_eq!(u32_at(&file, 16), Ok(size as u32));
     }
 
     #[test]
