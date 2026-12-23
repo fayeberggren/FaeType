@@ -44,8 +44,8 @@ gives.
 
 ### Read the results
 
-Every suite in `tests/`, and `regenerate.rs`, is its own program
-(`harness = false`):
+Every suite in `tests/` but `tests/documents.rs`, and `regenerate.rs`, is its
+own program (`harness = false`):
 
 - It prints its counts, such as
   `shaping: <passed> passed, <failed> failed, <not run> not run`.
@@ -141,6 +141,7 @@ full reset leaves freed video memory uncleared until a reboot.
 | `tests/svg_fuzz.rs` | SVG parsing, drawing, and lists of shapes on mutated documents from fixed seeds | `resvg` |
 | `tests/bitmaps.rs` | CBDT and sbix strike records against fontTools, and strike choice, pixels, and placement | `harfbuzz`, the derived `bitmaps` |
 | `tests/shaping.rs`, `tests/shaper.rs` | Shaping against the output that the cases expect ([below](#the-shapers-cases)), and in `tests/shaper.rs` that a run cut before any cluster without `unsafe_to_break` gives the same glyphs | `harfbuzz`, `tests/data/shaping/` |
+| `tests/documents.rs` | That the sections and rules which the shaper's code and cases cite, and the links in `docs/`, are there | None |
 | `tests/hostile/` | Shaping with fonts built in code to make it slow: the glyphs and, where the instruction counter opens, that a character retires no more instructions as the text grows or the font asks for more | None |
 | `tests/layout.rs` | Paragraph layout ([below](#layout)) | `ucd`, `emoji`, `noto-emoji`, `harfbuzz`, `tests/fonts/` |
 | `tests/simd.rs` | Every SIMD kernel that the CPU runs against the scalar reference ([below](#simd-kernels)) | `harfbuzz`, `katex`, `color-fonts`, `noto-emoji`, `tests/fonts/` |
@@ -265,6 +266,9 @@ In running text the differences are rare. HarfBuzz with nearly all of them built
 in gave another result for 37 of 28.362.690 runs (295.738 texts in 557
 languages, in each of 887 installed faces that can draw them): 36 differed in
 their flags (C6), and one in a dotted circle, in Chakma.
+
+`tests/documents.rs` holds the code and the cases to the documents: every rule
+and section that they cite has to stand in `docs/shaping/`.
 
 ### Layout
 

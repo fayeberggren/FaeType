@@ -1,7 +1,8 @@
 //! The shaper: turns a run of text into placed glyphs, for every script.
 //! `docs/shaping/` holds its rules, which comments here cite by the file and
-//! the section or the number, and `docs/design.md`, Shaping, its structure.
-//! Here stand the types that more than one of its parts names.
+//! the section or the number, and `docs/design.md`, Shaping, its structure. A
+//! number alone is one of `engine.md`, and in `apple.rs` one of `apple.md`. Here
+//! stand the types that more than one of its parts names.
 //!
 //! # What holds for every run
 //!
@@ -252,7 +253,7 @@ impl Home {
 }
 
 /// What a glyph that isn't drawn is hidden as, a bit each. A lookup of `GSUB`
-/// that replaces the glyph clears them (S6), `morx` doesn't (D4).
+/// that replaces the glyph clears them (S6), `morx` doesn't (D4 of `apple.md`).
 mod hidden {
     pub const ZWJ: u8 = 1;
     pub const ZWNJ: u8 = 1 << 1;
@@ -261,8 +262,8 @@ mod hidden {
     pub const FIXED: u8 = 1 << 2;
     pub const OTHER: u8 = 1 << 3;
     /// `morx` deleted it: it leaves the row when all of `morx` has run, whatever
-    /// stands there by then (D3). Beside that it is what its other bits say. At
-    /// the end also what stays hidden in a font without a space.
+    /// stands there by then (D3 of `apple.md`). Beside that it is what its other
+    /// bits say. At the end also what stays hidden in a font without a space.
     pub const DELETED: u8 = 1 << 4;
 }
 
@@ -566,7 +567,8 @@ type Step = fn(&mut Job);
 struct Recipe {
     /// The Default one where `morx` serves the run.
     part: &'static Part,
-    /// The script's own shaper, also where `morx` serves the run (T7).
+    /// The script's own shaper, also where `morx` serves the run (T7 of
+    /// `apple.md`).
     shaper: Shaper,
     /// Common if the part is the Default one, which serves many.
     script: Script,

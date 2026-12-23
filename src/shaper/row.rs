@@ -339,13 +339,15 @@ impl<'a> Row<'a> {
         self.replace(place, glyph, self[place].class);
     }
 
-    /// Puts `glyph` at `place`, as `morx` does: what is hidden stays so (D4).
+    /// Puts `glyph` at `place`, as `morx` does: what is hidden stays so (D4 of
+    /// `apple.md`).
     pub fn set_glyph(&mut self, place: Place, glyph: u16) {
         self.edit(1);
         self.write(place, glyph, self[place].class);
     }
 
-    /// Marks `places` for leaving once `morx` is done (D3). O(places).
+    /// Marks `places` for leaving once `morx` is done (D3 of `apple.md`).
+    /// O(places).
     pub fn mark_deleted(&mut self, places: Range<Place>) {
         for place in places {
             self.record(place).hidden |= hidden::DELETED;
@@ -425,8 +427,8 @@ impl<'a> Row<'a> {
     }
 
     /// Puts `glyphs` before the one at `place`, in all else copies of the one at
-    /// `like`, as `morx` does (MI1). False as [`Row::split`]. O(glyphs) in a
-    /// pass.
+    /// `like`, as `morx` does (MI1 of `apple.md`). False as [`Row::split`].
+    /// O(glyphs) in a pass.
     pub fn insert(
         &mut self,
         place: Place,
@@ -1011,7 +1013,7 @@ mod tests {
                 };
                 assert_eq!(row[0], expected);
             }
-            // D4: `morx` leaves a hidden character hidden.
+            // D4 of `apple.md`: `morx` leaves a hidden character hidden.
             *row.record(0) = read;
             row.set_glyph(0, 1);
             assert_eq!((row[0].hidden, row[0].glyph), (hidden::ZWJ, 1));
