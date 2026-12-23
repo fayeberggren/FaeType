@@ -2466,6 +2466,28 @@ fn a_blur_of_any_deviation_draws_over_any_region() {
 }
 
 #[test]
+fn a_filter_over_every_device_pixel_passes_the_work_limit() {
+    use filter::{Input, Kind};
+    let all = [i32::MIN, i32::MIN, i32::MAX, i32::MAX];
+    // The first primitive lights every pixel, and each of the others reads 10⁸
+    // px further around the picture.
+    let mut matrix = [0.0; 20];
+    matrix[19] = 1.0;
+    let input = Input::Source;
+    let mut kinds = vec![Kind::ColorMatrix { input, matrix }];
+    kinds.extend((0..30).map(|i| Kind::Blur {
+        input: Input::Result(i),
+        sigma: [1e30; 2],
+    }));
+    let mut filter = square_filter(24, kinds);
+    filter.region = all;
+    filter.primitives.iter_mut().for_each(|p| p.subregion = all);
+    let ops = filtered(filter, 8.0, 9.0);
+    let work = work(&ops, area(24, 24), Space::Srgb, 24.0, 0);
+    assert_eq!(work, Err(Error::Work));
+}
+
+#[test]
 fn a_filtered_page_larger_than_its_picture_draws() {
     // Whole, the 2.040² pixels around a page of 1.700 would take 20 times
     // 16 MiB; one of its quarters draws.

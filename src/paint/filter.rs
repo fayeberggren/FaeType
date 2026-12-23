@@ -414,7 +414,7 @@ impl Canvas {
                     _ => 1,
                 };
                 let count = mix + inputs(&primitive.kind).len() as u64;
-                self.spend(count * worked(&target))?;
+                self.spend(worked(&target).saturating_mul(count))?;
                 self.primitive(filter, index, target, &images)?
             };
             let clamped = |[r, g, b, a]: Pixel| {
