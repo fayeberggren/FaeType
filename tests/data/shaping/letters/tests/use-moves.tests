@@ -87,3 +87,6 @@
 # one of the four is enough
 ../fonts/use-words-medi.ttf;--no-positions --show-flags --script=bali;U+1B13,U+1B14,U+1B13;[ka=0|kha.medi=1#1|ka=2#1]
 ../fonts/use-words-medi.ttf;--no-positions --show-flags --script=bali;U+1B13,U+1B14;[ka=0|kha=1#1]
+# Against the script, a reph stays with its own letter
+# FæType's own: no character goes on from the letter that follows its own in the text
+../fonts/use-reph.ttf;--no-positions --show-flags --script=bali --direction=rtl;U+1B13,U+1B2C,U+1B44,U+1B14;[kha=1|reph=1|ka=0]

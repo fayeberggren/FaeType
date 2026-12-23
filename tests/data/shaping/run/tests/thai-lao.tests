@@ -10,3 +10,8 @@
 ../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--script=laoo;U+0E81,U+0E48,U+0EB3;[gid130=0+1000|gid206=0@-1000,0+0|gid73=0@-1000,0+0|gid179=0+1000]
 # Only the Thai shaper splits SARA AM
 ../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--script=latn;U+0E81,U+0EB3;[gid130=0+1000|gid180=1+1000]
+# Against the script, SARA AM stays with its letter
+# FæType's own: no character goes on from the letter that follows its own in the text
+../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--no-positions --direction=rtl;U+0E01,U+0E33,U+0E02;[gid3=2|gid2=0|gid78=0|gid51=0]
+# FæType's own: no character goes on from the letter that follows its own in the text
+../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--no-positions --direction=rtl;U+0E81,U+0EC8,U+0EB3,U+0E82;[gid131=3|gid130=0|gid206=0|gid201=0|gid179=0]

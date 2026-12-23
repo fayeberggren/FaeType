@@ -232,12 +232,9 @@ impl<'a> Maker<'a> {
         {
             return letter.push(only);
         }
-        // Whether a rule takes marks of two clusters together, as can happen
-        // where the run is turned round. Then the letter becomes one.
-        let mut joins = false;
         for group in characters.chunk_by(|_, next| is_mark(next.character)) {
             if group.iter().any(|record| is_selector(record.character)) {
-                joins |= self.select(group, letter);
+                self.select(group, letter);
             } else {
                 for record in group {
                     self.split(record, group.len() > 1, letter, scratch);
@@ -251,8 +248,6 @@ impl<'a> Maker<'a> {
             if marks[0].rank != 0 {
                 marks.sort_by_key(|mark| mark.rank);
                 (self.rules.order)(marks);
-                // Along a turned run clusters fall, unless they are mixed.
-                joins |= !marks.is_sorted_by(|a, b| a.cluster >= b.cluster);
             }
         }
         for at in 1..letter.len().saturating_sub(1) {
@@ -263,18 +258,7 @@ impl<'a> Maker<'a> {
                 letter[at].history &= !history::AS_READ;
             }
         }
-        joins |= self.join(letter);
-        if joins {
-            // The marks that begin the text have the lowest cluster, and the
-            // characters that they stand behind the last of the others.
-            let lowest = characters.iter().map(|record| record.cluster).min();
-            let lowest = lowest.unwrap_or(0);
-            let others = characters.iter().map(|record| record.cluster);
-            if let Some(last) = others.rev().find(|&cluster| cluster != lowest) {
-                let joined = letter.iter_mut().filter(|record| record.cluster == last);
-                joined.for_each(|record| record.fall(lowest, 0));
-            }
-        }
+        self.join(letter);
         for record in letter {
             self.finish(record, scratch);
         }
@@ -282,10 +266,9 @@ impl<'a> Maker<'a> {
 
     /// The characters of a group with a variation selector: none splits, and
     /// nothing stands in for a missing one (`run.md`, Variation selectors).
-    /// True if one glyph takes two clusters. O(characters × log of the font's
-    /// ranges).
-    fn select(&self, group: &[Record], letter: &mut Vec<Record>) -> bool {
-        let (mut rest, mut joins) = (group, false);
+    /// O(characters × log of the font's ranges).
+    fn select(&self, group: &[Record], letter: &mut Vec<Record>) {
+        let mut rest = group;
         while let [record, behind @ ..] = rest {
             rest = behind;
             let own = self.face.cmap_glyph(record.character);
@@ -300,7 +283,6 @@ impl<'a> Maker<'a> {
                 };
                 if form.is_some() {
                     (glyph, rest) = (form, behind);
-                    joins |= selector.cluster != record.cluster;
                 }
             }
             let mut record = read_as(record, record.character, glyph.unwrap_or(0));
@@ -309,7 +291,6 @@ impl<'a> Maker<'a> {
             }
             letter.push(record);
         }
-        joins
     }
 
     /// Splits a character as far as the font and the shaper have it
@@ -398,10 +379,9 @@ impl<'a> Maker<'a> {
     }
 
     /// Joins marks with the last glyph of class 0 before them (`run.md`,
-    /// Joining again). True if that joins two clusters. O(records × log of the
-    /// font's ranges).
-    fn join(&self, letter: &mut Vec<Record>) -> bool {
-        let (mut seat, mut kept, mut joins) = (None::<usize>, 0, false);
+    /// Joining again). O(records × log of the font's ranges).
+    fn join(&self, letter: &mut Vec<Record>) {
+        let (mut seat, mut kept) = (None::<usize>, 0);
         for at in 0..letter.len() {
             let mark = letter[at];
             if let Some(seat) = seat
@@ -410,7 +390,6 @@ impl<'a> Maker<'a> {
                 && let Some(character) = (self.rules.join)(letter[seat].character, mark.character)
                 && let Some(glyph) = self.face.cmap_glyph(character)
             {
-                joins |= letter[seat].cluster != mark.cluster;
                 letter[seat] = read_as(&letter[seat], character, glyph);
                 continue;
             }
@@ -421,7 +400,6 @@ impl<'a> Maker<'a> {
             kept += 1;
         }
         letter.truncate(kept);
-        joins
     }
 }
 

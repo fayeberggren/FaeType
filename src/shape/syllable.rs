@@ -33,8 +33,9 @@ pub(super) fn cut(row: &mut Row, automaton: &Automaton, limit: usize) -> Vec<Syl
     syllables
 }
 
-/// The longest syllable at `start`. A single character always is one.
-/// O(limit).
+/// The longest syllable at `start`. A single character always is one. In a run
+/// that is turned round none goes past its cluster, as what stands behind that
+/// comes before it in the text. O(limit).
 fn longest(row: &Row, automaton: &Automaton, start: Place, limit: usize) -> Syllable {
     let mut syllable = Syllable {
         start,
@@ -48,7 +49,7 @@ fn longest(row: &Row, automaton: &Automaton, start: Place, limit: usize) -> Syll
             (kind, _) => kind,
         };
         state = usize::from(automaton.next[state * automaton.kinds + usize::from(kind)]);
-        if state == 0 {
+        if state == 0 || row[place].cluster < row[start].cluster {
             break;
         }
         if automaton.ends[state] != 0 {

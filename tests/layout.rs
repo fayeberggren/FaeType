@@ -3,9 +3,9 @@
 //! `ParagraphLayout` in the bundled Comic Mono, which draws what it lacks
 //! as `.notdef`, one glyph per cluster, each case also keeping the layout
 //! invariants (every cluster once, cursors round-trip through carets);
-//! fallback across scripts, ligature carets, and runs of different
-//! scripts and faces aligned by their baselines in HarfBuzz's API test
-//! fonts; and presentation (UTS #51): face order by presentation, and
+//! fallback across scripts, ligature carets, a word turned round, and runs
+//! of different scripts and faces aligned by their baselines in HarfBuzz's
+//! test fonts; and presentation (UTS #51): face order by presentation, and
 //! UTS #51's `emoji-test.txt` with Noto Color Emoji's COLRv1 and CBDT
 //! builds. Each suite whose data `tools/fetch-data.sh` has not fetched
 //! prints "not run" and passes.
@@ -680,6 +680,23 @@ fn ligature_carets(fonts: &Path) -> Option<Result<String, String>> {
         Ok("3 carets placed and hit".into())
     } else {
         Err(failures.join("; "))
+    })
+}
+
+/// A Thai word turned round by an override: SARA AM, drawn in two parts, stays
+/// with its own letter, so the letter behind it has a cluster and a caret of its
+/// own. O(1).
+fn turned_word(root: &Path) -> Option<Result<String, String>> {
+    let fonts = root.join("target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts");
+    let thai = open(&fonts.join("FDArrayTest257.otf"))?;
+    let text = "\u{202e}\u{e01}\u{e33}\u{e02}";
+    let layout = one_line(text, &[&thai]);
+    let glyphs = first(&layout).runs().flat_map(|run| run.glyphs());
+    let clusters: Vec<usize> = glyphs.map(|glyph| glyph.cluster).collect();
+    Some(match invariants(&layout, text) {
+        // The override has a glyph too, without an advance.
+        Ok(()) if clusters != [0, 9, 3, 3, 3] => Err(format!("its clusters are {clusters:?}")),
+        checked => checked.map(|()| "2 letters in their clusters".into()),
     })
 }
 
@@ -1425,11 +1442,12 @@ fn main() -> ExitCode {
     let fonts = root.join("target/data/harfbuzz/test/api/fonts");
     let mono = open(&root.join("tests/fonts/ComicMono.ttf")).expect("Comic Mono opens");
     let neue = open(&root.join("tests/fonts/ComicNeue-Regular.ttf")).expect("Comic Neue opens");
-    let suites: [(&str, Option<Result<String, String>>); 9] = [
+    let suites: [(&str, Option<Result<String, String>>); 10] = [
         ("LineBreakTest.txt", line_breaks(&ucd, &mono)),
         ("BidiCharacterTest.txt", bidi_characters(&ucd, &mono)),
         ("fallback", fallback(&fonts)),
         ("ligature carets", ligature_carets(&fonts)),
+        ("turned word", turned_word(root)),
         ("colour spans", colour_spans(&fonts)),
         ("baselines", baselines(&fonts)),
         (

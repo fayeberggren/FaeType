@@ -218,10 +218,10 @@ fn marks_reach_back_to_their_base() {
     assert_eq!(glyphs, [&letters[..], &[mark; 16_000]].concat());
 }
 
-/// Text written against its script's direction, whose clusters descend,
-/// each character's merged into the one before.
+/// Text written against its script's direction, whose clusters descend, each
+/// the start of a user-perceived character.
 #[test]
-fn descending_clusters_merge() {
+fn long_graphemes_turn_round_whole() {
     let case = |script, text| Case {
         script,
         direction: Direction::RightToLeft,
@@ -234,11 +234,11 @@ fn descending_clusters_merge() {
     let glyphs = steady([4_000, 16_000], |count| {
         case(Script::Latin, format!("a{}b", "\u{200C}".repeat(count)))
     });
-    assert_eq!(clusters(glyphs), [(B, 1), (A, 0)]);
+    assert_eq!(clusters(glyphs), [(B, 1 + 3 * 16_000), (A, 0)]);
     // A SARA AM is written as a SARA AA after a NIKHAHIT, which goes before
     // a tone mark.
     let glyphs = steady([2_000, 8_000], |count| {
-        let text = format!("{}\u{E01}\u{E4B}", "\u{E33}".repeat(count));
+        let text = format!("\u{E01}\u{E4B}{}", "\u{E33}".repeat(count));
         case(Script::Thai, text)
     });
     let first = [(0xE01, 0), (0xE4D, 0), (0xE4B, 0), (0xE32, 0)];

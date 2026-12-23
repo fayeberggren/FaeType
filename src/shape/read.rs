@@ -4,7 +4,8 @@
 
 use super::letter::{Maker, is_mark};
 use super::{CONTEXT, Direction, Job, Recipe, Record, Run, Shaper, hidden, history};
-use crate::unicode::props::{self, GraphemeBreak};
+use crate::unicode::props::{self, GeneralCategory, GraphemeBreak};
+use crate::unicode::segment::graphemes;
 use vowel_signs::SEQUENCES;
 
 #[rustfmt::skip]
@@ -21,7 +22,8 @@ const ZWNJ: char = '\u{200C}';
 pub(super) fn read(job: &mut Job) {
     let (run, recipe) = (job.run, job.recipe);
     let text = run.text.get(run.range.clone()).unwrap_or("");
-    let mut characters = characters(text, recipe);
+    let turned = run.direction != recipe.shaped;
+    let mut characters = characters(text, recipe, turned);
     if run.range.start == 0
         && let Some(&first) = characters.first()
         && is_mark(first.character)
@@ -29,9 +31,14 @@ pub(super) fn read(job: &mut Job) {
     {
         characters.insert(0, circle(first));
     }
-    if run.direction != recipe.shaped {
-        let clusters = characters.chunk_by(|a, b| a.cluster == b.cluster);
-        characters = clusters.rev().flatten().copied().collect();
+    if turned {
+        // No cluster goes on from the one that now stands before it.
+        let clusters = characters.chunk_by_mut(|a, b| a.cluster == b.cluster);
+        let clusters = clusters.rev().flat_map(|cluster| {
+            cluster[0].rank = 0;
+            &*cluster
+        });
+        characters = clusters.copied().collect();
     }
     if matches!(recipe.part.shaper, Shaper::Indic | Shaper::Universal) {
         characters = part_vowel_signs(&characters);
@@ -43,12 +50,15 @@ pub(super) fn read(job: &mut Job) {
 }
 
 /// The characters of a run's text with their first clusters, the switches that
-/// are on from its start, and what they are hidden as. Until a letter is made,
-/// the rank of a record is 1 if it goes on from the letter before it, else 0.
+/// are on from its start, and what they are hidden as. In a run to be turned
+/// round, what UAX #29 keeps together is a cluster too, but for a sign that spans
+/// a row of characters (`run.md`, Directions). Until a letter is made, the rank
+/// of a record is 1 if it goes on from the letter before it, else 0.
 /// O(characters).
-fn characters(text: &str, recipe: &Recipe) -> Vec<Record> {
+fn characters(text: &str, recipe: &Recipe, turned: bool) -> Vec<Record> {
     let mut characters = Vec::with_capacity(text.chars().count());
-    let (mut cluster, mut behind_zwj, mut odd) = (0, false, false);
+    let mut graphemes = graphemes(text).peekable();
+    let (mut cluster, mut behind_zwj, mut behind_sign, mut odd) = (0, false, false, false);
     for (at, character) in text.char_indices() {
         let properties = props::get(character);
         let is_mark = properties.general_category.is_mark();
@@ -58,10 +68,13 @@ fn characters(text: &str, recipe: &Recipe) -> Vec<Record> {
             GraphemeBreak::RegionalIndicator => odd,
             _ => is_mark || behind_zwj && properties.extended_pictographic,
         };
-        if !joins {
+        let kept = turned && graphemes.next_if_eq(&at).is_none();
+        if !joins && (!kept || behind_sign) {
             cluster = at as u32;
         }
         behind_zwj = character == ZWJ;
+        behind_sign = properties.grapheme_break == GraphemeBreak::Prepend
+            && properties.general_category == GeneralCategory::Cf;
         odd = properties.grapheme_break == GraphemeBreak::RegionalIndicator && !odd;
         characters.push(Record {
             character,
@@ -109,7 +122,8 @@ pub(super) fn circle(record: Record) -> Record {
 
 /// Puts a dotted circle before each vowel sign that would make another letter
 /// of what it follows (`clusters-of-letters.md`, Vowel signs that imitate
-/// another letter), and flags what the rule takes in. O(characters).
+/// another letter), and flags what the rule takes in. None goes past a cluster
+/// in a run that is turned round. O(characters).
 fn part_vowel_signs(characters: &[Record]) -> Vec<Record> {
     let mut parted: Vec<Record> = Vec::with_capacity(characters.len());
     // The last two that aren't hidden, and their places.
@@ -118,6 +132,12 @@ fn part_vowel_signs(characters: &[Record]) -> Vec<Record> {
     // behind it.
     let mut open = None;
     for &record in characters {
+        if parted
+            .last()
+            .is_some_and(|last| record.cluster < last.cluster)
+        {
+            before = ['\0'; 2];
+        }
         if record.hidden == 0 {
             if let Some(start) = open.take() {
                 flag(&mut parted[start..]);
@@ -181,7 +201,6 @@ fn letters(job: &mut Job, characters: &mut [Record]) {
     let maker = Maker::new(job);
     let rewrite = job.recipe.part.rewrite.as_ref();
     let (mut fell, mut buffers) = ((u32::MAX, 0), Default::default());
-    let mut shared = Vec::new();
     for letter in characters.chunk_by_mut(|_, next| next.rank != 0) {
         // Most characters are a letter and a cluster by themselves, and stay as
         // they are.
@@ -192,21 +211,15 @@ fn letters(job: &mut Job, characters: &mut [Record]) {
         {
             job.row.push(*only);
         } else {
-            fell = put(job, &maker, letter, fell, &mut buffers, &mut shared);
+            fell = put(job, &maker, letter, fell, &mut buffers);
         }
-    }
-    // What shares the cluster of a letter's end falls with it (C1). The last
-    // first, as a fall can go on from letter to letter.
-    for place in shared.into_iter().rev() {
-        job.row.one_cluster(place - 1..place + 1);
     }
 }
 
 /// Puts the letter of `characters` into the row. `fell` is the cluster that the
 /// end of the one before had, and the one that it has: gives the same for this
-/// one, and its place to `shared` if it has a lower cluster than its beginning
-/// had before, which the end of the one before still has. O(characters + marks ×
-/// log of the longest row of them), times the log of the font's ranges.
+/// one. O(characters + marks × log of the longest row of them), times the log of
+/// the font's ranges.
 #[inline(never)]
 fn put(
     job: &mut Job,
@@ -214,7 +227,6 @@ fn put(
     characters: &[Record],
     fell: (u32, u32),
     [letter, made]: &mut [Vec<Record>; 2],
-    shared: &mut Vec<usize>,
 ) -> (u32, u32) {
     letter.clear();
     letter.extend_from_slice(characters);
@@ -224,22 +236,14 @@ fn put(
             record.fall(fell.1, 0);
         }
     }
-    let before = letter[0].cluster;
     if let Some(rewrite) = &job.recipe.part.rewrite {
         (rewrite.letter)(job, letter);
     }
     maker.make(letter, made, job.scratch);
-    let place = job.row.len();
     for &record in &*made {
         job.row.push(record);
     }
-    let Some(first) = made.first() else {
-        return fell;
-    };
-    if first.cluster < before && place > 0 && job.row.cluster(place - 1) == before {
-        shared.push(place);
-    }
-    (behind, job.row.cluster(job.row.len() - 1))
+    (behind, made.last().map_or(fell.1, |last| last.cluster))
 }
 
 /// The characters before a run that its glyphs can depend on, the nearest

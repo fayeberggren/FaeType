@@ -68,3 +68,8 @@
 # A base that locl ligated is no letter: the next one is the base
 ../fonts/myanmar-ligature.ttf;--no-positions --show-flags --script=mymr;U+1000,U+1039,U+1001,U+1031;[left=0|ka_virama=0|kha=0]
 ../fonts/myanmar-ligature.ttf;--no-positions --show-flags --script=mymr;U+1000,U+1039,U+1001,U+103C;[ka_virama=0|medialra=2#1|kha=2#1]
+# Against the script, a letter below and a kinzi stay with their own letter
+# FæType's own: no character goes on from the letter that follows its own in the text
+../fonts/khmer.ttf;--no-positions --show-flags --script=khmr --direction=rtl;U+1781,U+1780,U+17D2,U+179A;[ro.pref=1|ka=1|kha=0]
+# FæType's own: no character goes on from the letter that follows its own in the text
+../fonts/myanmar.ttf;--no-positions --show-flags --script=mymr --direction=rtl;U+1000,U+1004,U+103A,U+1039,U+1001;[kha=1|kinzi=1|ka=0]

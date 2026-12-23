@@ -47,15 +47,16 @@
 ../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--no-positions;U+0071,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316;[gid114=0|gid23=0|gid23=0|gid23=0|gid23=0|gid23=0|gid23=0|gid23=0|gid23=0|gid23=0|gid23=0|gid23=0|gid23=0|gid23=0|gid23=0|gid23=0|gid23=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0]
 # FæType's own: a row of any length is sorted
 ../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--no-positions;U+0071,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301,U+0316,U+0301;[gid114=0|gid23=0|gid23=0|gid23=0|gid23=0|gid23=0|gid23=0|gid23=0|gid23=0|gid23=0|gid23=0|gid23=0|gid23=0|gid23=0|gid23=0|gid23=0|gid23=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0|gid2=0]
-# Marks of two clusters, that the order mixes and that it leaves apart
-# FæType's own: a font without joining features gets no presentation forms
-../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--no-positions --show-flags --direction=ltr --script=arab --unicodes-before=U+0020;U+0654,U+0628,U+064E;[gid79=0|gid85=0|gid41=0]
-../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--no-positions --show-flags --direction=ltr --script=hebr --unicodes-before=U+0020;U+05BD,U+05D0,U+05B7,U+05B0;[gid177=0|gid190=0|gid47=0]
-# FæType's own: clusters join only if the last order of the marks mixes them, and no presentation forms
+# Marks that begin a run against its script neither sort nor compose with those of the last letter
+# FæType's own: no character goes on from the letter that follows its own in the text
+../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--no-positions --show-flags --direction=ltr --script=arab --unicodes-before=U+0020;U+0654,U+0628,U+064E;[gid85=0|gid79=1#1|gid41=1#1]
+# FæType's own: no character goes on from the letter that follows its own in the text
 ../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--no-positions --show-flags --direction=ltr --script=arab --unicodes-before=U+0020;U+0654,U+0628,U+0654;[gid85=0|gid85=1#1|gid41=1#1]
-# FæType's own: clusters join only if the last order of the marks mixes them, and no presentation forms
+# FæType's own: no character goes on from the letter that follows its own in the text
 ../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--no-positions --show-flags --direction=ltr --script=arab --unicodes-before=U+0020;U+064E,U+0628,U+0654;[gid79=0|gid85=1#1|gid41=1#1]
-# FæType's own: clusters join only if the last order of the marks mixes them
+# FæType's own: no character goes on from the letter that follows its own in the text
+../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--no-positions --show-flags --direction=ltr --script=hebr --unicodes-before=U+0020;U+05BD,U+05D0,U+05B7,U+05B0;[gid190=0|gid177=1#1|gid47=1#1]
+# FæType's own: no character goes on from the letter that follows its own in the text
 ../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--no-positions --show-flags --direction=ltr --script=hebr --unicodes-before=U+0020;U+05B0,U+05D0,U+05B7,U+05BD;[gid177=0|gid190=1#1|gid47=1#1]
 # Spaces and the hyphen
 ../../../../../target/data/harfbuzz/test/shape/data/in-house/fonts/e39391c77a6321c2ac7a2d644de0396470cd4bfe.ttf;;U+2009,U+0042;[space=0+200|B=1+733]

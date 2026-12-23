@@ -28,15 +28,16 @@ fn is_above(character: char) -> bool {
         || matches!(character, '\u{EB1}' | '\u{EB4}'..='\u{EB7}' | '\u{EBB}' | '\u{EC8}'..='\u{ECE}')
 }
 
-/// Parts each SARA AM of a letter. Each joins the clusters from the character
-/// before its NIKHAHIT on, so the letter is one through the last of them.
+/// Parts each SARA AM of a letter, which becomes one cluster if it has any.
 /// O(characters).
 fn part_sara_am(_: &mut Job, letter: &mut Vec<Record>) {
-    let is_sara_am = |record: &Record| parts(record.character).is_some();
-    let Some(last) = letter.iter().rposition(is_sara_am) else {
+    if !letter
+        .iter()
+        .any(|record| parts(record.character).is_some())
+    {
         return;
-    };
-    let lowest = letter[0].cluster.min(letter[last].cluster);
+    }
+    let lowest = letter[0].cluster;
     // The new letter stands behind the old one until that leaves.
     let (count, mut above) = (letter.len(), 0);
     for at in 0..count {
@@ -61,7 +62,6 @@ fn part_sara_am(_: &mut Job, letter: &mut Vec<Record>) {
 mod tests {
     use super::*;
     use crate::shape::read::tests::Reading;
-    use crate::shape::work::Work;
 
     const GLYPHS: &str = "E01 E32 E33 E38 E48 E4D E81 EB2 EB3 EC8 ECD 61 200D";
 
@@ -91,25 +91,20 @@ mod tests {
     }
 
     #[test]
-    fn a_run_shaped_against_its_script_parts_sara_am_too() {
+    fn a_sara_am_stays_with_its_letter_in_a_run_shaped_against_its_script() {
         font(GLYPHS).turned().check(
-            "E01 E33: E4D=1 E32=1 E01=0
-             E33 E01: E01=0 E4D=0 E32=0",
+            "E01 E33 61: 61=2 E01=0 E4D=0 E32=0
+             E01 E48 E33 61: 61=3 E01=0 E4D=0 E48=0 E32=0
+             61 E01 E33: E01=1 E4D=1 E32=1 61=0
+             E33 E01: E01=1 E4D=0 E32=0",
         );
     }
 
     #[test]
-    fn a_run_of_letters_that_all_become_one_cluster_is_read_in_steady_work() {
-        let font = font(GLYPHS).turned();
-        let spent = |letters: usize| {
-            let mut left = 0;
-            let text = "\u{E33}\u{200D}".repeat(letters);
-            font.job(&text, |job| {
-                assert!(job.row.all().iter().all(|record| record.cluster == 0));
-                left = job.work.left();
-            });
-            Work::of_run(2 * letters).left() - left
-        };
-        assert!(spent(800) < 9 * spent(100));
+    fn so_does_that_of_lao() {
+        font(GLYPHS).turned().check(
+            "E81 EB3 61: 61=2 E81=0 ECD=0 EB2=0
+             E81 EC8 EB3 61: 61=3 E81=0 ECD=0 EC8=0 EB2=0",
+        );
     }
 }

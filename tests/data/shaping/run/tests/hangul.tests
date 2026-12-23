@@ -49,6 +49,8 @@
 ../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--script=hang;U+0061,U+0301;[a=0+604|acutecomb=0@-44,0+0]
 ../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--script=hang;U+1EA5,U+0301;[uni1EA5=0+604|acutecomb=0@-44,266+0]
 ../../../../../target/data/harfbuzz/test/api/fonts/NotoSans-Bold.ttf;--script=hang;U+0061,U+0301,U+0327;[a=0+604|uni0327=0@-302,0+0|acutecomb=0@-44,0+0]
-# A tone mark belongs to its syllable
+# A tone mark belongs to its syllable, and so do letters in a run against the script
 # FæType's own: it doesn't sort with the marks of the letter before
 ../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--no-positions --script=hang;U+0061,U+0301,U+AC00,U+302E;[gid98=0|gid2=0|gid47=2|gid1=2]
+# FæType's own: no character goes on from the letter that follows its own in the text
+../../../../../target/data/harfbuzz/test/shape/data/text-rendering-tests/fonts/FDArrayTest257.otf;--no-positions --direction=rtl;U+1100,U+1161,U+11A8,U+1100,U+1161;[gid1=3|gid2=0]

@@ -54,6 +54,8 @@ all be empty.
   safe inside one, whatever the font does. `H`
 - **Long syllables.** `F` A match ends at the [limit](shaping.md#limits) at the
   latest, and the next syllable begins there. The clusters stay as they are.
+- **Turned round.** `F` In a run [against its script](run.md#directions) a
+  syllable ends with its grapheme at the latest.
 - **Growth.** `F` A syllable that grows later stays one syllable, whatever its
   length.
 

@@ -283,7 +283,9 @@ fn the_first_clusters_are_those_of_the_table() {
     for character in (0..=0x10_FFFF).filter_map(char::from_u32) {
         let joins = |before: &str| {
             let text = format!("{before}{character}");
-            let read = characters(&text, &recipe).pop().expect("a character");
+            let read = characters(&text, &recipe, false)
+                .pop()
+                .expect("a character");
             read.cluster as usize != before.len()
         };
         let properties = props::get(character);
@@ -298,7 +300,10 @@ fn the_first_clusters_are_those_of_the_table() {
         let starts: Vec<u32> = text.char_indices().map(|(at, _)| at as u32).collect();
         let number =
             |read: &Record| starts.binary_search(&read.cluster).expect("a character") as u32;
-        characters(&text, &recipe).iter().map(number).collect()
+        characters(&text, &recipe, false)
+            .iter()
+            .map(number)
+            .collect()
     };
     // Regional indicators in pairs, counted anew behind any other character.
     assert_eq!(clusters("1F1E6 1F1E7 1F1E8 1F1E9 1F1EA"), [0, 0, 2, 2, 4]);
@@ -641,7 +646,7 @@ fn hidden_characters_say_what_they_are_hidden_as() {
             _ if props::get(character).default_ignorable => hidden::OTHER,
             _ => 0,
         };
-        let read = characters(&character.to_string(), &reading.recipe);
+        let read = characters(&character.to_string(), &reading.recipe, false);
         assert_eq!(read[0].hidden, expected, "{character:?}");
     }
     let row = reading.row("a\u{200D}\u{200C}\u{E0041}\u{AD}\u{1160}");
@@ -713,13 +718,6 @@ fn arabic_marks_that_modify_a_letter_come_first() {
     // In no other shaper.
     let default = Reading::new(Shaper::Default, "628 64E 654");
     default.check("628 654 64E: 628=0 64E=0 654=0");
-    // Clusters join if the last order mixes them, whatever the first one did.
-    reading.turned().check(
-        "654 628 654: 628=1 654=1 654=0
-         64E 628 654: 628=1 654=1 64E=0
-         654 628 64E: 628=0 654=0 64E=0
-         654 628 64E 654: 628=0 654=0 654=0 64E=0",
-    );
 }
 
 #[test]
@@ -748,34 +746,33 @@ fn hebrew_swaps_one_pair_and_joins_points_without_a_mark_feature() {
     );
     let default = Reading::new(Shaper::Default, glyphs);
     default.check("5D0 5B7: 5D0=0 5B7=0\nFB2E 5BC: 5D0=0 5BC=0 5B7=0");
-    // Clusters join if the last order mixes them, whatever the first one did.
-    Reading::new(Shaper::Hebrew, glyphs).turned().check(
-        "5B0 5D0 5B7 5BD: 5D0=1 5B7=1 5BD=1 5B0=0
-         5BD 5D0 5B7 5B0: 5D0=0 5B7=0 5BD=0 5B0=0",
-    );
 }
 
 #[test]
-fn a_run_shaped_against_its_script_turns_its_clusters_round() {
+fn a_run_shaped_against_its_script_turns_its_graphemes_round() {
     let reading = Reading::new(Shaper::Default, LATIN).turned();
+    // All that UAX #29 keeps together does, unchanged and in one cluster: a
+    // ZWNJ, a line end, a prefix, a conjunct, and a syllable of letters. But a
+    // sign over a row of digits doesn't join the first of them.
     reading.check(
         "61 301 62: 62=2 E1=0
          61 200D 301 62 327: 62=3 327=3 61=0 0=0 301=0
-         62: 62=0",
+         62: 62=0
+         61 200C 62: 62=2 61=0 0=0
+         61 D A 62: 62=3 0=1 0=1 61=0
+         D4E 61 62: 62=2 0=0 61=0
+         6DD 61 62: 62=2 61=1 0=0
+         61 915 94D 937 62: 62=4 0=1 0=1 0=1 61=0
+         61 1100 1161 11A8 62: 62=4 0=1 0=1 0=1 61=0",
     );
-    // Marks that begin the run come behind the letter that ends it, and are
-    // read with it. If they mix with its own marks, all of them and what else
-    // was in its cluster become one.
+    // Marks that begin the run don't go on from the letter that comes before
+    // them now, whose own marks they neither sort nor compose with.
     reading.check(
         "316 62 327: 62=1 327=1 316=0
-         327 62 316: 62=0 327=0 316=0
-         301 61: E1=0
-         301 61 327: E1=0 327=0
-         301 62 200D 61: 61=3 62=1 0=1 301=0
-         301 62 200D 2764: 62=1 0=1 0=1 301=0
-         327 62 200D 2764 301: 62=0 0=0 0=0 327=0 301=0
-         344 62: 62=1 308=0 301=0
-         344 200D: 344=0 0=0",
+         327 62 316: 62=1 316=1 327=0
+         301 61: 61=1 301=0
+         301 327 61: 61=2 327=0 301=0
+         344 62: 62=1 344=0",
     );
 }
 
@@ -863,14 +860,13 @@ fn a_vowel_sign_that_imitates_a_letter_gets_a_dotted_circle() {
     assert_eq!(flags(&reading, "61 930 94D 907 200B 200B 61"), "...!!!!.");
     assert_eq!(flags(&reading, "930 94D 200B 907 61 200B"), "..!!!..");
     assert_eq!(flags(&reading, "905 946 200B"), "...!");
-    // The sequences are looked for in the order that the run is shaped in.
-    let turned = Reading::new(Shaper::Indic, glyphs).turned();
-    turned.check("930 94D 907: 907=2 930=0 94D=0\n907 930 94D: 930=1 94D=1 25CC=0 907=0");
-    assert_eq!(flags(&turned, "907 930 94D"), "!!..");
-    // What falls to the lowest cluster loses its flag.
-    let form = Reading::of(Shaper::Indic, 1000, glyphs, "905 FE00 907", "").turned();
-    form.check("FE00 946 905: 907=0 25CC=0 946=0");
-    assert_eq!(flags(&form, "FE00 946 905"), "...");
+    // No sequence goes from one grapheme to another that is turned round.
+    Reading::new(Shaper::Indic, glyphs).turned().check(
+        "905 946 61: 61=2 905=0 25CC=0 946=0
+         930 94D 907: 907=2 930=0 94D=0
+         907 930 94D: 930=1 94D=1 907=0
+         946 905: 905=1 946=0",
+    );
 }
 
 #[test]
@@ -928,7 +924,7 @@ fn a_script_puts_other_characters_in_the_place_of_a_letters() {
     );
     rewriting()
         .turned()
-        .check("63 61 200D 61: 62=3 61=3 62=0 61=0 62=0 200D=0 63=0");
+        .check("63 61 200D 61: 62=3 61=3 62=1 61=1 62=1 200D=1 62=0 63=0");
     // No letter of the Default part has these.
     let plain = Reading::new(Shaper::Thai, "61 63 200D");
     plain.check("61 63 200D: 61=0 63=1 200D=1");
@@ -1013,6 +1009,40 @@ fn a_text_reads_as_its_letters_read_alone() {
     }
 }
 
+/// Gives a reading the part of its shaper, if that rewrites letters.
+fn rewrites(reading: &mut Reading) {
+    match reading.recipe.shaper {
+        Shaper::Hangul => reading.recipe.part = &script::hangul::HANGUL,
+        Shaper::Thai => reading.recipe.part = &script::thai::THAI,
+        _ => (),
+    }
+}
+
+#[test]
+fn a_text_turned_round_reads_as_its_graphemes_read_alone() {
+    let odd: Vec<char> = text(ODD).chars().collect();
+    let mut drawn = Drawn(19);
+    for shaper in SHAPERS {
+        let mut reading = Reading::new(shaper, "61 301 915 93C 25CC AC00 1100 1161 302E").turned();
+        rewrites(&mut reading);
+        for _ in 0..1000 {
+            let text = drawn.text(&odd, 12);
+            let whole = reading.row(&text);
+            let starts: BTreeSet<u32> = whole.iter().map(|record| record.cluster).collect();
+            let (mut graphemes, mut end) = (Vec::new(), text.len());
+            for &cluster in starts.iter().rev() {
+                let alone = reading.row(&text[cluster as usize..end]).into_iter();
+                graphemes.extend(alone.map(|record| {
+                    assert_eq!(record.cluster, 0);
+                    Record { cluster, ..record }
+                }));
+                end = cluster as usize;
+            }
+            assert_eq!(whole, graphemes, "of {text:?} by {shaper:?}");
+        }
+    }
+}
+
 #[test]
 fn any_text_gives_a_sound_row() {
     let odd: Vec<char> = text(ODD).chars().collect();
@@ -1022,13 +1052,7 @@ fn any_text_gives_a_sound_row() {
             Reading::new(shaper, "61 301 915 93C 25CC AC00 1100 1161 302E"),
             Reading::new(shaper, ""),
         ];
-        for reading in &mut readings {
-            match shaper {
-                Shaper::Hangul => reading.recipe.part = &script::hangul::HANGUL,
-                Shaper::Thai => reading.recipe.part = &script::thai::THAI,
-                _ => (),
-            }
-        }
+        readings.iter_mut().for_each(rewrites);
         for turned in [false, true] {
             for round in 0..1000 {
                 let any = |drawn: &mut Drawn| char::from_u32(drawn.below(0x11_0000) as u32);

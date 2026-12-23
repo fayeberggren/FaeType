@@ -181,7 +181,6 @@ Here HarfBuzz's output is not the reference. A comment that begins with
 | Nesting past the limit (N9) | That call does nothing, and the run goes on | One bad rule must not switch off all others |
 | Long rules and many positions (N10) | They work at any length | The run bounds them |
 | Marks in a row ([Order of marks](run.md#order-of-marks)) | They are sorted, however many | UAX #15 has no limit |
-| Two clusters in a row of marks | They join only if the last order mixes them | Unmixed, each can stand alone |
 | Long ranges (C4) | They are flagged like short ones | The break is as unsafe |
 | Ranges behind an insertion in the same lookup (C6, and U2 of `apple.md`) | They are flagged | It is the safer flag |
 | A rule that keeps to a syllable, and has lost its last glyph (N5) | Its records find no glyph of the next syllable | The feature works one syllable at a time |
@@ -192,6 +191,7 @@ Here HarfBuzz's output is not the reference. A comment that begins with
 | Places of Thai and Lao marks, 0F39 and 0FC6 [without `GPOS`](run.md#fallback-positions-of-marks) | Thai and Lao marks go by their script and `Indic_Positional_Category`, the other two by their class | Unicode says where they stand. A list of single characters is no rule |
 | Bounds of colour glyphs and of some CFF outlines, for the same | Those of the outline | One measure for every glyph |
 | **Scripts** | | |
+| A run [against its script](run.md#directions) | It is turned round by the graphemes of UAX #29, and no character goes on from the one that follows its own in the text | A letter keeps its marks, its syllable and its caret |
 | A Hangul [tone mark](run.md#hangul) before its syllable | It doesn't sort among the marks of the letter before | It belongs to its syllable |
 | Hidden characters that a lookup replaced early in a USE run (S6) | They are drawn, as in every other shaper | Text must not vanish, and no page undoes a replacement |
 | The [cut into syllables](clusters-of-letters.md#cutting-the-run-into-syllables) | It comes before every lookup, those of `rvrn`, the direction and fractions too | Microsoft's page cuts before it applies any feature |

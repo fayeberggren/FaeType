@@ -281,7 +281,7 @@ and section that they cite has to stand in `docs/shaping/`.
 - the UCD's line-break and bidi files, through whole paragraphs;
 - the layout's invariants, and that breaking again at every width equals a new
   layout (`ParagraphLayout ==`);
-- fallback, ligature carets, and colour spans;
+- fallback, ligature carets, a Thai word turned round, and colour spans;
 - runs of Latin, Han, and Devanagari that share a line by their baselines;
 - the order of faces by presentation, in 22 clusters. Among them, a span's own
   face keeps text-presented emoji characters;

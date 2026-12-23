@@ -33,7 +33,8 @@ units per em, and all lengths are integers in font units.
 
 A character joins the one before it, whatever that is, in these cases and no
 others. UAX #29 has more: here Hangul letters, CR LF, prepended marks, ZWNJ and
-Indic conjuncts do not join. `H`
+Indic conjuncts do not join (`H`), unless the run is shaped [against its
+script](#directions).
 
 | Joins the character before | Condition |
 |---|---|
@@ -57,6 +58,16 @@ they are shaped as asked (`H`). Every other script is left to right.
 - The graphemes are put in reverse order, each unchanged inside, and shaped in
   the script's native direction. So Latin asked for right to left gives a mark
   after its base in the output, and no ligature `fi` from `f`, `i`.
+- `F` What UAX #29 keeps together is one grapheme here too, such as a letter with
+  its SARA AM, the letters of a Hangul syllable, or a conjunct. Only a
+  `Prepended_Concatenation_Mark`, such as 06DD, does not join the character after
+  it, as it spans a whole row of them.
+- `F` No grapheme goes on into the next one of this order, which comes before it
+  in the text. Marks sort and compose, and tone marks and SARA AM join, within
+  their own. No [syllable](clusters-of-letters.md#cutting-the-run-into-syllables)
+  and no [sequence with a vowel
+  sign](clusters-of-letters.md#vowel-signs-that-imitate-another-letter) reaches
+  over two. Only lookups see them side by side.
 - One exception: a run of a right-to-left script, asked for left to right, that
   holds a decimal digit (Nd) or a regional indicator and no letter (any category
   L) is shaped left to right.
@@ -380,12 +391,6 @@ so far. The depth taken is `H`:
 Each unbroken row of marks with a class other than 0 is sorted by class, equal
 ones keeping their order (UAX #15), however long the row is (`F`).
 
-Where a run asked for against its script begins with marks, these stand in one
-row with those of the letter that comes before them in the run's order, and have
-another cluster. The two clusters join if, in the row's last order, one of these
-marks stands before one of the letter's own. That holds in every script, and
-nothing that the sorting does on the way to this order counts (`F`).
-
 The classes stand in Unicode's order, with these exceptions (`H`):
 
 | Marks | Order of their classes in Unicode | Source |
@@ -406,8 +411,8 @@ into the last glyph of class 0 before it when
 - every glyph between them was itself composed away, or the one directly before
   the mark has a lower class than the mark.
 
-The two clusters join. The glyph of class 0 may be a mark itself, except in the
-Indic, Khmer and USE shapers.
+The glyph of class 0 may be a mark itself, except in the Indic, Khmer and USE
+shapers.
 
 So `a` + acute + cedilla is `á` + cedilla: the cedilla sorts first but `a` has
 no form with it, and the acute, of a higher class, still reaches the `a`. A
@@ -634,8 +639,6 @@ first row that holds counts:
   mark's cluster. Without it the tone mark stays alone.
 - A tone mark that moved stays beside its syllable, whatever marks end the letter
   before it. `F`
-- In a run [against its script](#directions), a tone mark with advance 0 that
-  began the text keeps its own cluster behind a syllable.
 - Marks that follow are sorted but nothing is composed. Marks keep their
   advances, except those that [fallback placement](#fallback-positions-of-marks)
   puts on a syllable.

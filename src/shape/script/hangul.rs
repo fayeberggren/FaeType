@@ -135,8 +135,8 @@ fn rewrite(job: &mut Job, letter: &mut Vec<Record>) {
     let leads = owned && !is_narrow(next);
     read += usize::from(leads);
     // What the syllable takes in becomes one cluster, with all that shares it.
+    let lowest = letter[0].cluster;
     let last = letter[read.max(1) - 1].cluster;
-    let lowest = letter[0].cluster.min(last);
     for (at, record) in letter.iter_mut().enumerate() {
         if at < read || record.cluster == last {
             record.fall(lowest, 0);
@@ -304,13 +304,15 @@ mod tests {
     }
 
     #[test]
-    fn a_run_shaped_against_its_script_makes_syllables_of_its_row() {
-        let turned = "AC00 11C3: 11C3=1 AC00=0
-             11C3 AC00: 1100l=0 1161v=0 11C3t=0
-             302E AC00: 302E=0 AC00=0
-             302F AC00: AC00=1 302F=0
+    fn a_run_shaped_against_its_script_keeps_the_syllables_of_the_text() {
+        let turned = "AC00 11C3: 1100l=0 1161v=0 11C3t=0
+             11C3 AC00: AC00=1 11C3=0
+             1100 1161 1113 1161: 1113l=2 1161v=2 AC00=0
+             302E AC00: AC00=1 302E=0 25CC=0
+             302F AC00: AC00=1 25CC=0 302F=0
              61 AC00 302E: 302E=1 AC00=1 61=0
-             301 302E 11A8 301 1161: 1161=4 11A8=0 302E=0 301=0 301=0 25CC=0";
+             61 301 AC00 302E: 302E=2 AC00=2 61=0 301=0
+             301 302E 11A8 301 1161: 1161=4 11A8=2 301=2 302E=0 301=0 25CC=0";
         check(&font(WHOLE).turned(), turned);
     }
 }
