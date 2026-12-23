@@ -338,7 +338,6 @@ pub(super) fn learn(job: &mut Job, open: &Open, place: Place, tried: &Tried) {
         return;
     };
     let entry = &job.recipe.entries[usize::from(job.entry)];
-    let positions = job.entry >= job.recipe.placing;
     // A lookup takes nothing from the pairs behind it only if it is plain, and
     // a join would replace the advance (P4, P6).
     let adds = open.lookup.plain
@@ -348,10 +347,9 @@ pub(super) fn learn(job: &mut Job, open: &Open, place: Place, tried: &Tried) {
             .gpos
             .as_ref()
             .is_some_and(|gpos| gpos.has_type_3);
-    // Which alternate there is depends on the feature's value. Without classes
-    // of the font flags pass over a glyph for what the run did to it.
-    let varies = open.lookup.kind == 3 && !positions
-        || open.lookup.flags != 0 && !job.gdef.has_glyph_classes();
+    // Without classes of the font flags pass over a glyph for what the run did to
+    // it.
+    let varies = open.lookup.flags != 0 && !job.gdef.has_glyph_classes();
     let next = behind(&job.row, place);
     // At a next glyph that the entry can't take it sees an end.
     let ends =

@@ -23,7 +23,8 @@ pub(super) fn substitute(
     let (on, saw) = match kind {
         1 => (single(job, data, index, place), Saw::First),
         2 => (multiple(job, data, index, place), Saw::First),
-        3 => alternate(job, data, index, place),
+        // The value of a feature decides, or chance.
+        3 => (alternate(job, data, index, place), Saw::More),
         4 => ligature(job, view, data, index, place),
         8 => reverse(job, view, data, index, place),
         _ => (None, Saw::First),
@@ -57,27 +58,24 @@ fn multiple(job: &mut Job, data: &[u8], index: u16, place: Place) -> Option<Plac
 }
 
 /// Type 3 (R3). O(choices), and for one drawn at random O(glyphs) in a pass.
-fn alternate(job: &mut Job, data: &[u8], index: u16, place: Place) -> (Option<Place>, Saw) {
+fn alternate(job: &mut Job, data: &[u8], index: u16, place: Place) -> Option<Place> {
     let entry = &job.recipe.entries[usize::from(job.entry)];
     let choices = &job.recipe.choices[usize::from(entry.choices.start)..entry.choices.end.into()];
     let record = &job.row[place];
     let choice = choices.iter().find(|choice| record.has_on(choice.switch));
     let alternates = array(listed(data, 4, index), 0);
-    let (at, saw) = match choice.map(|choice| choice.alternate) {
-        Some(Some(alternate)) => (alternate as usize, Saw::First),
-        Some(None) if !alternates.is_empty() => {
+    let at = match choice?.alternate {
+        Some(alternate) => alternate as usize,
+        None if alternates.is_empty() => return None,
+        None => {
             job.drawn = job.drawn.wrapping_mul(48_271) % 0x7FFF_FFFF;
             job.row.flag(0..job.row.len());
-            (job.drawn as usize % (alternates.len() / 2) + 1, Saw::More)
+            job.drawn as usize % (alternates.len() / 2) + 1
         }
-        _ => (0, Saw::First),
     };
-    let glyph = at.checked_sub(1).and_then(|at| number(alternates, at));
-    let on = glyph.map(|glyph| {
-        job.row.change(place, glyph);
-        place + 1
-    });
-    (on, saw)
+    let glyph = number(alternates, at.checked_sub(1)?)?;
+    job.row.change(place, glyph);
+    Some(place + 1)
 }
 
 /// Type 4 (R5, L1). O(ligatures + glyphs from the first part to the last).
