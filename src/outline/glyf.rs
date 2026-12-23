@@ -32,6 +32,8 @@
 //! identity transform points that all lie within the pen's limit are drawn
 //! as they are, as mapping them would leave them.
 
+use std::convert::Infallible;
+
 use super::super::flatten::{Flattener, Polygons};
 use super::super::simd;
 use super::super::tables::glyf::{
@@ -438,6 +440,17 @@ pub(crate) fn needs_bytecode<D: AsRef<[u8]>, E>(
         }
     }
     Ok(votes > 0)
+}
+
+/// [`needs_bytecode`] by every glyph of a face, whose data lies in `glyf`
+/// where `loca` has it. O(as for [`needs_bytecode`]).
+pub(crate) fn face_needs_bytecode(units_per_em: u16, glyf: &[u8], loca: &Loca, count: u16) -> bool {
+    let data = |glyph| {
+        let data = loca.range(glyph).ok().and_then(|range| glyf.get(range));
+        Ok::<_, Infallible>(data.map(|data| &data[..data.len().min(ASKED_BYTES)]))
+    };
+    let Ok(needs) = needs_bytecode(units_per_em, 0..count, data);
+    needs
 }
 
 /// The contours in a glyph's header, negative for a composite, and its box:
@@ -1031,7 +1044,6 @@ pub mod tests {
     use super::super::{IDENTITY, MAX_WORK};
     use super::*;
     use crate::tables::glyf::OVERLAP_SIMPLE;
-    use std::convert::Infallible;
 
     /// A simple glyph of `contours`, each points (x, y, on), with its
     /// first flag carrying `overlap`. Deltas are stored as words or bytes

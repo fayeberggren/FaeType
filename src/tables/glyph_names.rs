@@ -93,7 +93,7 @@ pub(crate) fn post(data: &[u8], count: u16) -> Option<Vec<&[u8]>> {
 
 /// The names that Macintosh fonts have in their standard order (Apple,
 /// TrueType Reference Manual, `post`, format 1).
-const MACINTOSH: &str = "\
+pub(crate) const MACINTOSH: &str = "\
     .notdef .null nonmarkingreturn space exclam quotedbl numbersign dollar \
     percent ampersand quotesingle parenleft parenright asterisk plus comma \
     hyphen period slash zero one two three four five six seven eight nine \

@@ -12,7 +12,7 @@ use std::collections::hash_map::Entry;
 
 pub use naming::Cids;
 use naming::StandardGlyphs;
-pub(crate) use naming::Top;
+pub(crate) use naming::{STANDARD_STRINGS, Top};
 
 use super::var::Store;
 use super::{Error, Reader, Result, TRUNCATED, from, padded, slice, u16_at, u32_at};
@@ -123,6 +123,7 @@ pub mod op {
     pub const CHARSTRING_TYPE: u16 = 1206;
     pub const FONT_MATRIX: u16 = 1207;
     pub const ROS: u16 = 1230;
+    pub const CID_COUNT: u16 = 1234;
     pub const FD_ARRAY: u16 = 1236;
     pub const FD_SELECT: u16 = 1237;
 }

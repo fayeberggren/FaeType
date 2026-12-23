@@ -520,6 +520,20 @@ impl<'a> Metrics<'a> {
         }
     }
 
+    /// The `VVAR` table in `data`, which [`Metrics::new`] accepted, with the y
+    /// of each glyph's vertical origin in place of its advance; `None` if the
+    /// table has no deltas for origins. O(1).
+    pub(crate) fn origins(data: &'a [u8]) -> Option<Metrics<'a>> {
+        let map = match u32_at(data, 20) {
+            Ok(at @ 1..) => data.get(at as usize..)?,
+            _ => return None,
+        };
+        Some(Metrics {
+            advance_map: Some(IndexMap::new(map)),
+            ..Metrics::checked(data)
+        })
+    }
+
     /// The advance delta of `glyph` under the store's region `scalars`
     /// ([`Store::bounded_delta`]). O(r) for r regions.
     pub fn advance(&self, glyph: u16, scalars: &[f32]) -> f32 {
@@ -535,13 +549,7 @@ impl<'a> Metrics<'a> {
 /// which [`Metrics::new`] accepted, under the region `scalars` of its store, 0
 /// if it has none for origins. O(r) for r regions.
 pub(crate) fn origin_delta(data: &[u8], glyph: u16, scalars: &[f32]) -> f32 {
-    let map = match u32_at(data, 20) {
-        Ok(at @ 1..) => data.get(at as usize..),
-        _ => None,
-    };
-    let index = map.map(|map| IndexMap::new(map).get(u32::from(glyph)));
-    let delta = index.map(|index| Metrics::checked(data).store.bounded_delta(index, scalars));
-    delta.map_or(0.0, |delta| delta.0)
+    Metrics::origins(data).map_or(0.0, |origins| origins.advance(glyph, scalars))
 }
 
 /// `MVAR`: font-wide metric deltas by tag.

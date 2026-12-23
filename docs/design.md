@@ -57,6 +57,7 @@ measures itself against.
 | [Containers](#containers) | The file formats fonts come in: single fonts, collections, and the compressed web formats | O(output bytes) |
 | [Tables](#tables) | Zero-copy, bounds-checked readers over font bytes | O(1) per field read |
 | [Outlines](#outlines-and-variations) | Font variations, and the three outline formats: TrueType's `glyf`, the Compact Font Format (CFF), and its variable version CFF2 | O(points) per glyph |
+| [Conversion](#conversion) | Making a font file with CFF outlines from one with TrueType's | O(points × regions) per glyph |
 | [Grid fitting](#grid-fitting) | Fitting by CFF and CFF2 stem hints or by analysing the outline | O(points log points) per glyph |
 | [Shaping](#shaping) | OpenType Layout with its script shapers, and Apple's `morx` | O(characters × lookups that can begin at them) |
 | [Paragraph layout](#paragraph-layout) | Splitting text into runs, fallback, line breaking, reordering, alignment, hit-testing | Per step |
@@ -86,6 +87,7 @@ Each part is built, in the module named here.
 | Tables | `tables` | The tables that [Tables](#tables) lists |
 | Faces | `face` | `Face` and `FaceInstance`: metrics, coverage, outlines, `BASE` and baselines, and glyph rasters with the overlap decision and grid fitting |
 | Outlines | `outline` | `glyf` with composites, CFF, CFF2, variation instances, stem-hint collection |
+| Conversion | `convert` | `glyf` to CFF and CFF2, variations included, with the tables that go with them |
 | Grid fitting | `fit` | The modes, stem hints with alignment zones, and outline analysis with per-face zones and stems, snapping, and interpolation |
 | Shaping | `shape` | Every rule of the [shaping documents](shaping/shaping.md), and the shaping cache |
 | Paragraph layout | `layout` | `ParagraphLayout`, `Style`, `StyleSpan`, and every step of [Paragraph layout](#paragraph-layout) |
@@ -575,6 +577,60 @@ component over a 16th of the em outside their own box. All 152 do in those two
 subsets, whose fonts are from one foundry. None of the 96.989 in 489 other fonts
 does. A font that draws well without its bytecode but gives its glyphs such boxes
 would be taken for one that needs it. None of those 489 is.
+
+## Conversion
+
+`convert(data, Outlines::Cff)` makes a font file whose outlines are cubic curves
+in `CFF ` or, for a variable font, `CFF2`, from one with TrueType's, quadratic
+curves in `glyf`. It takes any font file of [Containers](#containers) and
+gives an sfnt, or a collection for one. A `CFF ` table alone, or a font that
+lacks `head`, `hhea`, `hmtx`, or `maxp`, is refused, and so is one that
+[needs its bytecode](#fonts-that-need-their-bytecode). A face that has CFF
+outlines already keeps them. The result lists its `Loss`es, each of which has a
+sentence for a user to read, such as `the digital signature is left out`.
+
+It draws each glyph with FæType's own decoders: at the default location, and once
+for each region of its variations with that region applied whole and no other. An
+outline is linear in how far its regions apply, so these drawings hold its whole
+variation. Glyphs keep their numbers, and every table that says nothing about
+outlines is copied byte for byte.
+
+| Subject | To CFF |
+|---|---|
+| Curves | A quadratic curve is a cubic one exactly |
+| Points | On the font's grid, or on halves or finer parts of it until an em has 1.000 of them |
+| Composites | Drawn into each glyph. A contour that several glyphs have is stored once, as a subroutine |
+| Glyph names | From `post` into the charset. A font without names is keyed by CIDs that are its glyphs' numbers |
+| Metrics | `HVAR` where the font had none, and `VORG` and `VVAR` for vertical layout |
+| Left out | `cvt `, `fpgm`, `prep`, `cvar`, `gasp`, `hdmx`, `VDMX`, `LTSH`, `DSIG` |
+
+**Rounding.** The points at the default location move to the nearest place of
+the grid, and each region's deltas are rounded so that they make good what the
+regions before it are off by at its peak. So a point is off by at most half a
+place at each peak, however many regions apply there.
+
+**Overlapping contours** stay as they are. A `glyf` glyph has a flag for them. In
+a `CFF ` table the losses count such glyphs, as some programs draw a hole where
+two contours overlap.
+
+**Points named by other tables.** A conversion changes the points of a contour,
+and some tables name a point by its number. A `GPOS` anchor or a `BASE`
+coordinate also gives a place, which stays. `GDEF`'s ligature carets, and
+Apple's `bsln`, `lcar`, `opbd`, and `kerx` attachments by points, give the
+number alone. Carets and the first three are left out, and the losses name all
+of them.
+
+**What a variable font cannot keep.** A glyph whose `blend` operands are results
+of other blends is not linear in its regions, and one with many points and
+regions can pass the 65.535 bytes of a charstring or of a glyph's deltas. Each
+keeps its default outline alone, and the losses count it. A font whose regions
+pass the 65.535 bytes that `CFF2` has for them is refused.
+
+**Hostile fonts.** Reading and the overlap test take from one
+budget for the whole file: 2²⁸ units of decoder work and 2⁸ for each of its
+bytes, 2³² at most. The heaviest font tried, Noto Serif CJK, takes 405.512.681.
+A glyph that cannot be read, or that does not fit the other kind, is blank and
+counted. The new file has the size limit of a decoded one.
 
 ## Grid fitting
 
@@ -3433,6 +3489,7 @@ dictionaries.
 | `FaceInstance::math(size)` | The [`MATH`](#math-table) view, with `stretch` |
 | `FaceInstance::base(size)`, `baselines(script, size)` | The [`BASE`](#base-baselines) view. A script's baselines for horizontal text, and the one it aligns by |
 | `Style`, `StyleSpan` | A span's faces and size (`Style::new`), features, [letter spacing](#step-2-shape), language, colour, decoration (underline, overline, line-through), and the [inline box](#step-2-shape) that U+FFFC stands for in it. The faces are `Faces::Chain`, a fallback chain of face instances, or `Faces::Families`, a collection's family list with a weight, width, slope, and variations |
+| `convert(data, to) -> Converted` | A font file [with CFF outlines](#conversion), and what it lost (`Loss`) |
 | `shape(instance, run, features) -> ShapedRun` | [Shaping](#shaping) a run: glyph IDs, advances and offsets in font units, clusters as byte offsets from the run's start, and where a line can break. `ShapeCache::shape` is the cached form, and `ShapeCache::has_vertical_form` says whether a character may stand upright |
 | `ParagraphLayout::new(cache, text, spans, style)` | A text of one or more paragraphs laid out through your `ShapeCache` (below), by a `ParagraphStyle`: its writing mode and direction, the width and number of its lines, their alignment and [height](#step-4-reorder-and-align), and the [indent](#step-3-break-lines) of the first |
 | `GlyphCache` | The [atlas](#atlas) (below) |

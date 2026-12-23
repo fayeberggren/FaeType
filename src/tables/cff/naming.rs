@@ -437,7 +437,7 @@ const EXPERT_SUBSET: &[(u16, u16)] = &[
 ];
 
 /// The strings of SIDs 0 to 390 (TN 5176, appendix A).
-const STANDARD_STRINGS: &str = "\
+pub(crate) const STANDARD_STRINGS: &str = "\
     .notdef space exclam quotedbl numbersign dollar percent ampersand \
     quoteright parenleft parenright asterisk plus comma hyphen period slash \
     zero one two three four five six seven eight nine colon semicolon less \

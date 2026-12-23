@@ -17,7 +17,6 @@
 //! supersampled ([overlap test](super::overlap)).
 
 use std::borrow::Cow;
-use std::convert::Infallible;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -505,12 +504,7 @@ impl Face {
         };
         let loca = Loca::checked(&self.data[loca.clone()], *long_loca, self.glyph_count);
         let glyf = &self.data[glyf.clone()];
-        let data = |glyph| {
-            let data = loca.range(glyph).ok().and_then(|range| glyf.get(range));
-            Ok::<_, Infallible>(data.map(|data| &data[..data.len().min(glyf::ASKED_BYTES)]))
-        };
-        let Ok(needs) = glyf::needs_bytecode(self.head.units_per_em, 0..self.glyph_count, data);
-        needs
+        glyf::face_needs_bytecode(self.head.units_per_em, glyf, &loca, self.glyph_count)
     }
 
     /// `gasp`'s behavior at `ppem` pixels per em, 0 without the table.

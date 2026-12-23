@@ -11,6 +11,7 @@ mod chain;
 pub mod color;
 pub mod compress;
 pub mod container;
+pub mod convert;
 #[cfg(target_os = "linux")]
 pub mod discovery;
 pub mod face;
