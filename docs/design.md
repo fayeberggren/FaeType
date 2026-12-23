@@ -584,8 +584,8 @@ than a try:
   say whether the entry may act on the glyph. They come from what earlier runs
   have [learnt](#what-a-face-keeps); without that all are set. An entry goes only
   to the glyphs marked for it, and one that no glyph is marked for is left out
-  whole. An edit takes the marks of the glyphs that it changes, and these are
-  asked for again before the next entry.
+  whole. An edit takes the marks of the glyphs that it changes and of the one
+  before them, and these are asked for again before the next entry.
 - **Sieves.** The check of a table keeps which glyphs each lookup and each
   subtable begins at: 256 and 64 bits, by the last bits of the glyph's number.
   Only a glyph that both let through is searched in the subtable's coverage.
@@ -650,15 +650,21 @@ and all threads:
 The tables are checked once, in O(lookups + bytes), at the first run, so opening
 a face costs none of it. No lock is held while a run shapes.
 
-**What runs learn.** The runs of one recipe at the same coordinates share a *box*
-(`held.rs`). For each glyph met it has the entries that begin there: those that
-cover it in a subtable and don't pass over it.
+**What runs learn.** What an entry does at a glyph mostly depends on this glyph
+and the next one alone. So the runs of one recipe at the same coordinates share
+a *box* (`held.rs`), which has
 
-- **It never changes a result.** What isn't known leaves every entry on.
-  `held/tests.rs` compares runs with a box in any state with runs without one, on
-  random fonts.
-- **Sets of entries are kept once.** Many glyphs share one, so a glyph takes 8
-  bytes: its key and the number of its set.
+| For | |
+|---|---|
+| A glyph | The entries that begin at it: those that cover it in a subtable and don't pass over it |
+| A glyph and the next one | Those of them that may still act there |
+
+- **It never changes a result.** An entry leaves a pair only once a try there has
+  read nothing but these two glyphs and did nothing. What isn't known leaves
+  every entry on. `held/tests.rs` compares runs with a box in any state with runs
+  without one, on random fonts.
+- **Sets of entries are kept once.** Many glyphs share one, so a glyph or a pair
+  takes 8 bytes: its key and the number of its set.
 - **The first run of a request has none.** Learning makes a short run a fifth
   dearer, and many a face shapes one short text and no more.
 - **A run takes the box along** and brings it back, so threads never wait for

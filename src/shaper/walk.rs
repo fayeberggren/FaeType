@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use super::held::mark;
+use super::held::{learn, mark};
 use super::recipe::settle;
 use super::row::Row;
 use super::rules::try_at;
@@ -103,38 +103,42 @@ fn pass(job: &mut Job, number: u16) {
     if !job.work.pass(16 + job.row.stretch().len() as u64) {
         return;
     }
-    let bit = 1 << (number % 64);
+    let (bit, learns) = (1 << (number % 64), job.held.is_some());
     if open.lookup.kind == 8 && number < job.recipe.placing {
         for place in job.row.stretch().rev() {
             if job.row.mark_at(place) & bit != 0 {
-                go_on(job, &open, place);
+                go_on(job, &open, place, learns);
             }
         }
-    } else if job.held.is_some() {
+    } else if learns {
         let mut place = job.row.stretch().start;
         while place < job.row.stretch().end {
             place = match job.row.mark_at(place) & bit {
                 0 => place + 1,
-                _ => go_on(job, &open, place),
+                _ => go_on(job, &open, place, true),
             };
         }
     } else {
         let mut place = job.row.stretch().start;
         while place < job.row.stretch().end {
-            place = go_on(job, &open, place);
+            place = go_on(job, &open, place, false);
         }
     }
 }
 
 /// Tries the entry at work, which has the lookup `open`, at `place` if it may
-/// begin there. Where its pass goes on.
+/// begin there, and has the box learn from that if it `learns`. Where its pass
+/// goes on.
 #[inline(always)]
-fn go_on(job: &mut Job, open: &Open, place: Place) -> Place {
+fn go_on(job: &mut Job, open: &Open, place: Place, learns: bool) -> Place {
     let record = &job.row[place];
     if !open.view.is_on(record) || !open.lookup.sieve.may_hold(record.glyph) {
         return place + 1;
     }
     let tried = try_at(job, open, place, None, 0);
+    if learns {
+        learn(job, open, place, &tried);
+    }
     if tried.matched { tried.on } else { place + 1 }
 }
 

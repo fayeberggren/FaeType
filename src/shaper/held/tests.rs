@@ -61,7 +61,7 @@ impl Maker {
 
     fn glyph(&mut self) -> u16 {
         if self.one_in(24) {
-            return self.one_of(&[65_534, 65_535]);
+            return self.one_of(&[END, UNSEEN]);
         }
         if self.one_in(3 * self.hidden) {
             return glyph('\u{200D}');
@@ -604,7 +604,7 @@ fn compare(number: u64) -> usize {
             }
         }
         let held = forgetful.as_mut().expect("a box");
-        held.glyphs.forget(|| make.one_in(2));
+        held.pairs.forget(|| make.one_in(2));
         // What fails for want of work teaches nothing.
         let work = make.below(500);
         shaped(
@@ -671,7 +671,7 @@ fn a_face_lets_go_of_what_was_longest_unused() {
             let before = held.bytes();
             let mut keys = 1..;
             while held.bytes() < bytes {
-                held.glyphs.put(keys.next().expect("a key"), 0);
+                held.pairs.put(keys.next().expect("a key"), 0);
             }
             before
         })

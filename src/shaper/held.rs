@@ -1,5 +1,5 @@
 //! What a recipe's runs find out about the font, held for the next ones: the
-//! entries that begin at a glyph.
+//! entries that can act on a glyph before another.
 //!
 //! An entry too many costs a try, one too few is an error. So whatever isn't
 //! known leaves every entry on.
@@ -7,16 +7,24 @@
 use std::mem::take;
 
 use super::ledger::{Ledger, Words};
-use super::row::ASK;
+use super::row::{ASK, Row};
 use super::rules::begins;
-use super::{Job, Place, Recipe, Record, history};
+use super::{Job, Open, Place, Recipe, Record, Saw, Tried, history};
 use crate::lookup::Seed;
+
+/// Stands for the next glyph in a pair whose first one the row or the syllable
+/// ends with.
+const END: u16 = 65_534;
+
+/// Stands for a next glyph whose number says too little: one that may be stepped
+/// over, an inserted circle, and the glyphs of these two numbers.
+const UNSEEN: u16 = 65_535;
 
 /// What the runs of one recipe keep, all with the same coordinates.
 #[derive(Debug)]
 pub(super) struct Held {
-    /// For each glyph the number of a set.
-    glyphs: Ledger,
+    /// For a glyph and the next one the number of a set.
+    pairs: Ledger,
     /// Each different set of entries once, a bit each in words of 32. The
     /// first is empty.
     sets: Words,
@@ -35,6 +43,11 @@ struct Turns {
     whole: u64,
     /// Those on where one of these switches is.
     switched: Vec<(u32, u64)>,
+}
+
+/// Never 0 but for glyph 65.535 before what is [`UNSEEN`], which isn't kept.
+fn key(glyph: u16, next: u16) -> u32 {
+    !(u32::from(glyph) << 16 | u32::from(next))
 }
 
 impl Held {
@@ -56,7 +69,7 @@ impl Held {
         });
         let seed = Seed::new();
         let mut held = Held {
-            glyphs: Ledger::new(seed),
+            pairs: Ledger::new(seed),
             sets: Words::new(seed),
             turns: turns.collect(),
             spare: Vec::new(),
@@ -67,12 +80,16 @@ impl Held {
     }
 
     pub fn bytes(&self) -> usize {
-        self.glyphs.bytes() + self.sets.bytes()
+        self.pairs.bytes() + self.sets.bytes()
     }
 
     /// Whether anything more may be kept, if the run has work left.
     pub fn has_room(&self) -> bool {
         self.bytes() < self.most
+    }
+
+    fn pair(&self, glyph: u16, next: u16) -> Option<u16> {
+        self.pairs.get(key(glyph, next)).map(|set| set as u16)
     }
 
     /// Where the set of that number stands in `sets`.
@@ -101,6 +118,24 @@ impl Held {
         u16::try_from(place / (set.len() + 1)).ok()
     }
 
+    /// Notes that entry `number` does nothing at the pair. O(entries / 32).
+    fn settle(&mut self, glyph: u16, next: u16, number: u16) {
+        let Some(own) = self.pair(glyph, next) else {
+            return;
+        };
+        let mut set = take(&mut self.spare);
+        set.clear();
+        set.extend_from_slice(self.sets.entry(self.place(own))[0]);
+        let (word, bit) = (usize::from(number / 32), 1 << (number % 32));
+        // Another place of the row can have settled it before.
+        let new = set[word] & bit != 0;
+        set[word] &= !bit;
+        if new && let Some(set) = self.number(&set) {
+            self.pairs.change(key(glyph, next), set.into());
+        }
+        self.spare = set;
+    }
+
     /// As the function [`mark`].
     fn mark(&mut self, job: &mut Job, word: usize) -> u64 {
         job.row.stand_for(word);
@@ -119,7 +154,7 @@ impl Held {
     }
 
     /// The entries of `word` that may act on the glyph at `place`. `None` if it
-    /// isn't known. O(1) for a known glyph, but for the switches.
+    /// isn't known. O(1) for a known pair, but for the switches.
     #[inline]
     fn ask(&mut self, job: &mut Job, place: Place, word: usize) -> Option<u64> {
         let record = job.row[place];
@@ -127,19 +162,33 @@ impl Held {
         if record.is(history::CIRCLE) {
             return None;
         }
-        let set = match self.glyphs.get(!u32::from(record.glyph)) {
-            Some(set) => set as u16,
-            None if self.has_room() => self.beginning(job, &record)?,
-            None => return None,
+        let next = behind(&job.row, place);
+        let set = match self.pair(record.glyph, next) {
+            Some(set) => set,
+            None => self.meet(job, &record, next)?,
         };
         Some(self.entries(set, word, record.switches))
+    }
+
+    /// The set for the glyph of `record` before `next`, which it wasn't met with
+    /// yet: all that begin at the glyph may act on it.
+    #[cold]
+    #[inline(never)]
+    fn meet(&mut self, job: &mut Job, record: &Record, next: u16) -> Option<u16> {
+        let own = match self.pair(record.glyph, UNSEEN) {
+            Some(own) => own,
+            None if self.has_room() => self.beginning(job, record)?,
+            None => return None,
+        };
+        if next != UNSEEN && own != 0 && self.has_room() {
+            self.pairs.put(key(record.glyph, next), own.into());
+        }
+        Some(own)
     }
 
     /// The set of the entries that begin at the glyph of `record`, from now on
     /// known. `None` if there is no room or work left for that. O(entries +
     /// subtables of those that may × log glyphs covered).
-    #[cold]
-    #[inline(never)]
     fn beginning(&mut self, job: &mut Job, record: &Record) -> Option<u16> {
         let at_work = job.entry;
         let (entries, placing) = (&job.recipe.entries, job.recipe.placing);
@@ -165,9 +214,19 @@ impl Held {
         let whole = job.work.pass(entries.len() as u64);
         let number = if whole { self.number(&set) } else { None };
         self.spare = set;
-        self.glyphs.put(!u32::from(record.glyph), number?.into());
+        self.pairs.put(key(record.glyph, UNSEEN), number?.into());
         number
     }
+}
+
+/// What stands behind the glyph at `place`, as pairs name it. O(1).
+fn behind(row: &Row, place: Place) -> u16 {
+    if place + 1 == row.stretch().end {
+        return END;
+    }
+    let next = &row[place + 1];
+    let unseen = next.hidden != 0 || next.is(history::CIRCLE) || next.glyph == END;
+    if unseen { UNSEEN } else { next.glyph }
 }
 
 /// Asks for the marks of the stretch that are to be asked for: those of the 64
@@ -196,6 +255,33 @@ fn begins_at(job: &Job, record: &Record) -> bool {
                 job.work.charge(1) && begins(open.data, subtable, record.glyph).is_some()
             })
     })
+}
+
+/// Learns from a try of the entry at work at `place`, which has the lookup
+/// `open`. O(entries / 32).
+pub(super) fn learn(job: &mut Job, open: &Open, place: Place, tried: &Tried) {
+    // Only what these two glyphs decide.
+    if tried.saw > Saw::Next || tried.matched {
+        return;
+    }
+    let record = job.row[place];
+    let Some(held) = &mut job.held else {
+        return;
+    };
+    let entry = &job.recipe.entries[usize::from(job.entry)];
+    let positions = job.entry >= job.recipe.placing;
+    // Which alternate there is depends on the feature's value. Without classes
+    // of the font flags pass over a glyph for what the run did to it.
+    let varies = open.lookup.kind == 3 && !positions
+        || open.lookup.flags != 0 && !job.gdef.has_glyph_classes();
+    let next = behind(&job.row, place);
+    // At a next glyph that the entry can't take it sees an end.
+    let ends =
+        |next: &Record| !open.view.is_on(next) || entry.inside && next.syllable != record.syllable;
+    if varies || next == UNSEEN || next != END && ends(&job.row[place + 1]) {
+        return;
+    }
+    held.settle(record.glyph, next, job.entry);
 }
 
 #[cfg(test)]

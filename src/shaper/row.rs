@@ -157,9 +157,10 @@ impl<'a> Row<'a> {
         self.marks[self.at(place)]
     }
 
-    /// Has the glyphs of `places` asked again. O(places).
+    /// Has the glyphs of `places` and the one before them asked again: what may
+    /// act on a glyph depends on the next one too. O(places).
     fn ask_again(&mut self, places: Range<Place>) {
-        for place in places {
+        for place in places.start.saturating_sub(1)..places.end {
             let at = self.at(place);
             self.marks[at] = ASK;
         }
@@ -856,11 +857,17 @@ mod tests {
             } = *record;
             (glyph, switches, syllable, hidden, circle)
         };
+        let pair =
+            |records: &[Record], place| [place, place + 1].map(|at| records.get(at).map(says));
         let mut left = Vec::new();
         for place in 0..row.len() {
             let mark = row.mark_at(place);
             if mark != ASK {
-                assert_eq!(says(&all(row)[place]), says(&records[mark as usize]));
+                assert_eq!(
+                    pair(&all(row), place),
+                    pair(records, mark as usize),
+                    "{records:?}"
+                );
                 left.push(mark);
             }
         }
@@ -1454,27 +1461,24 @@ mod tests {
     }
 
     #[test]
-    fn a_mark_stays_until_its_glyph_changes() {
+    fn a_mark_stays_until_its_glyph_or_the_next_one_changes() {
         type Change<'e> = &'e dyn Fn(&mut Row);
         let edits: [(Change, &[u64]); 11] = [
-            (&|row| row.switch(2, 0, 1), &[0, 1, 3, 4]),
-            (&|row| row.set_syllable(2..4, 1, 0), &[0, 1, 4]),
-            (&|row| row.mark_deleted(2..3), &[0, 1, 3, 4]),
-            (&|row| row.change(2, 7), &[0, 1, 3, 4]),
-            (&|row| row.delete(2..3), &[0, 1, 3, 4]),
-            (
-                &|row| assert!(row.split(2, [7, 8].into_iter())),
-                &[0, 1, 3, 4],
-            ),
-            (&|row| assert!(row.insert_circle(2, 2, 7)), &[0, 1, 2, 3, 4]),
-            (&|row| row.rotate(2..4, 1), &[0, 1, 4]),
+            (&|row| row.switch(2, 0, 1), &[0, 3, 4]),
+            (&|row| row.set_syllable(2..4, 1, 0), &[0, 4]),
+            (&|row| row.mark_deleted(2..3), &[0, 3, 4]),
+            (&|row| row.change(2, 7), &[0, 3, 4]),
+            (&|row| row.delete(2..3), &[0, 3, 4]),
+            (&|row| assert!(row.split(2, [7, 8].into_iter())), &[0, 3, 4]),
+            (&|row| assert!(row.insert_circle(2, 2, 7)), &[0, 2, 3, 4]),
+            (&|row| row.rotate(2..4, 1), &[0, 4]),
             (&|row| row.reverse(0..2), &[2, 3, 4]),
             (
                 &|row| {
                     row.set_rank(3, 1);
                     row.arrange(3..5);
                 },
-                &[0, 1, 2],
+                &[0, 1],
             ),
             (&|row| row.one_cluster(0..5), &[0, 1, 2, 3, 4]),
         ];
