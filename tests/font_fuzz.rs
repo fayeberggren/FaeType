@@ -17,11 +17,12 @@
 //! the size it reports, that fitting moves no point horizontally and none
 //! by more than a pixel vertically, that every glyph assembly holds the
 //! glyphs its repetitions give, that a glyph's name or CID leads back to
-//! the first glyph that has it, and that a WOFF or WOFF2 face that decodes
-//! whole also decodes in part, listing its tables at their lengths and
-//! giving each one asked for as the whole face holds it. A failure prints
-//! the iteration, which reproduces its input. Missing fetched corpora print
-//! "not run"; the test-font seeds always run.
+//! the first glyph that has it, that a WOFF or WOFF2 face that decodes whole
+//! also decodes in part, listing its tables at their lengths and giving
+//! each one asked for as the whole face holds it, and that what of the
+//! result compresses to WOFF or WOFF2 unpacks to as many faces, which open.
+//! A failure prints the iteration, which reproduces its input. Missing
+//! fetched corpora print "not run"; the test-font seeds always run.
 
 mod common;
 #[path = "common/random.rs"]
@@ -320,8 +321,39 @@ fn exercise_names(face: &Face) -> Result<(), String> {
     Ok(())
 }
 
+/// The largest input that is compressed, one in eight, to keep iterations
+/// quick.
+const MAX_SOURCE: usize = 16 << 10;
+
+/// Checks that what `data` compresses to unpacks to as many faces, which
+/// open. O(n) for n bytes, by the encoders' work for each.
+fn check_writers(data: &[u8]) -> Result<(), String> {
+    let faces = container::faces(data).unwrap_or(0);
+    for (file, faces) in [
+        (container::to_woff(data, 0), 1),
+        (container::to_woff2(data), faces),
+    ] {
+        let Ok(file) = file else {
+            continue;
+        };
+        let fail = |error| format!("what it compresses to: {error}");
+        let font = container::unpack(&file).map_err(fail)?;
+        if container::faces(&font) != Ok(faces) {
+            return Err("other faces once compressed".into());
+        }
+        for index in 0..faces {
+            container::open(&file, index).map_err(fail)?;
+        }
+    }
+    Ok(())
+}
+
 /// Exercises every face of `data`. O(faces × glyphs tried × their cost).
 fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
+    let _ = container::unpack(data);
+    if data.len() <= MAX_SOURCE && random.below(8) == 0 {
+        check_writers(data)?;
+    }
     let faces = container::faces(data).unwrap_or(1).min(4);
     let woff = matches!(container::format(data), Ok(Format::Woff | Format::Woff2));
     for index in 0..faces {

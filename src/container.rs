@@ -23,8 +23,19 @@
 //! builds.
 //!
 //! [`write()`] makes a font file of the tables of one or several faces, with
-//! the checksums other programs ask for, and [`unpack`] one of a WOFF or WOFF2
-//! file. [`to_woff`] compresses a face.
+//! the checksums other programs ask for. [`to_woff`] and [`to_woff2`]
+//! compress a font file, and [`unpack`] makes one that every program reads
+//! of a compressed one:
+//!
+//! ```no_run
+//! use faetype::container;
+//!
+//! let font = std::fs::read("Font.ttf")?;
+//! std::fs::write("Font.woff2", container::to_woff2(&font)?)?;
+//! let web = std::fs::read("Other.woff")?;
+//! std::fs::write("Other.ttf", container::unpack(&web)?)?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 //!
 //! A WOFF2 `head` beside a transformed `glyf` always gives the offset size
 //! of the `loca` listed with it: the rebuilt one's, whose offsets take four
@@ -43,6 +54,7 @@ use super::tables::{Error, Reader, Result, Tag, slice};
 use crate::compress::{self, Inflate, Limits};
 
 pub use woff::to_woff;
+pub use woff2::to_woff2;
 pub use write::{Face, checksum, write};
 
 /// What a font file is.
@@ -312,6 +324,9 @@ pub mod tests {
         let face = Face::read(&font, 0).unwrap();
         assert_eq!(face.version, cff::OTTO);
         assert_eq!(face.tables, [(cff::CFF, Cow::Borrowed(&cff[..]))].into());
+        for file in [to_woff(&cff, 0), to_woff2(&cff)] {
+            assert_eq!(unpack(&file.unwrap()), Ok(Cow::Borrowed(&*font)));
+        }
     }
 
     #[test]

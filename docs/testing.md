@@ -134,6 +134,7 @@ full reset leaves freed video memory uncleared until a reboot.
 | `tests/unicode.rs` | `src/unicode/` against the conformance files of the Unicode Character Database (UCD) | `ucd` |
 | `tests/compression.rs` | DEFLATE, zlib, gzip, and Brotli streams, whole and in pieces, and that the encoders' streams decode and are no larger than `gzip -9`'s | `pngsuite`, `brotli`, the derived `gzip` streams |
 | `tests/images.rs` | PNG and JPEG decoding against reference pixels | `pngsuite` with `tests/data/pngsuite-rgba.gz`, `libjpeg-turbo`, `jpeg-decoder`, the derived `djpeg` references |
+| `tests/containers.rs` | Every test font to WOFF and WOFF2 and back ([below](#font-files)) | `tests/fonts/`, and every font in `target/data/` |
 | `tests/codec_fuzz.rs` | Every codec on mutated input, from fixed seeds and for a fixed number of iterations each | The codec corpora |
 | `tests/outlines.rs` | Outlines, advances, and vertical origins against HarfBuzz, the overlap test against a brute-force test, WOFF and WOFF2 against their TTF builds, and `CFF ` tables alone against their OTFs. The limits on real glyphs ([below](#real-fonts-against-the-limits)) | `harfbuzz`, `katex`, the derived `outlines`, `tests/fonts/`, `color-fonts`, `noto-emoji`, `stix-two`, `lm-math` |
 | `tests/raster.rs` | CPU coverage against the exact area that the same lines fill of each pixel ([below](#rasters-against-the-exact-area)) | `harfbuzz`, `katex`, `color-fonts`, `noto-emoji`, `noto`, `noto-cjk`, `tests/fonts/` |
@@ -268,7 +269,22 @@ When you change pixels on purpose:
   and EBDT bitmaps;
 - `MATH` tables with stretching, and `BASE` tables with baselines;
 - WOFF and WOFF2 faces decoded in part (`container::tables`), which must give
-  the whole face's tables and lengths.
+  the whole face's tables and lengths;
+- WOFF and WOFF2 files written of one in eight of the fonts up to 16 KiB, which
+  must unpack.
+
+### Font files
+
+`tests/containers.rs` compresses each font to WOFF and WOFF2 and unpacks it
+again. From WOFF, every table must come back as it was, and a well-formed file
+bit for bit. From WOFF2, every table but `DSIG`, `glyf`, and `loca` must come
+back as it was, and the glyphs with the same outlines, boxes, instructions, and
+components. It leaves out files over 1 MiB. To check all fonts in other
+directories, name these:
+
+```sh
+cargo test --release --test containers -- /usr/share/fonts
+```
 
 ### Random texts and outlines
 

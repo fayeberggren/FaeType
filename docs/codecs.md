@@ -3,8 +3,9 @@
 [Design](design.md) · [Testing](testing.md)
 
 Fonts and SVG documents carry compressed data and bitmaps. `src/compress/` and
-`src/image/` decode them, and `src/compress/` also [compresses](#encoders).
-Every input is untrusted, so each decoder works within limits:
+`src/image/` decode them, and `src/compress/` also [compresses](#encoders) the
+tables of [font files](design.md#containers). Every input is untrusted, so each
+decoder works within limits:
 
 - It writes into buffers that the caller provides, and never allocates output
   on its own. An image decoder holds a few rows beside that.
@@ -75,11 +76,14 @@ they are, and copies of earlier bytes, in three steps:
 
 Both take O(n) for n bytes. Of a font's bytes, each takes `to_brotli` about
 5.500 instructions and `to_zlib` 1.600. The slowest data found, random bytes of
-two values, takes 27.000 with Brotli. Costs are integers, so the same input gives
-the same bytes on every machine.
+two values, takes 27.000 with Brotli. A collection of 20 MB takes `to_woff2`
+240 MiB of memory. Costs are integers, so the same input gives the same bytes on
+every machine.
 
 | Written | Compared with | Size |
 |---|---|---|
+| WOFF2 files of every font under `/usr/share/fonts` | `woff2_compress` 1.0.3 | 0,7 % smaller in all, and the collections 3,3 %. One font is 9 % larger, the others from 1 % larger to 5 % smaller |
+| WOFF2 files of the 958 fonts under `target/data/` that both take, most under 20 KB | `woff2_compress` 1.0.3 | 0,5 % smaller in all. Small fonts with much licence text are up to 9 % larger, and one of 65.535 alike font dictionaries is 61 % smaller |
 | zlib streams of the 182 tables of the fonts in `tests/fonts/` and of Noto Sans, Noto Sans Devanagari, Noto Nastaliq Urdu, DejaVu Sans, Liberation Sans, Cantarell, and Nimbus Roman | `gzip -9` 1.15 | 4,7 % smaller in all, without the wrappers |
 
 Brotli has more ways to code data than `to_brotli` uses. These are the ones it
@@ -211,7 +215,8 @@ from. The images and streams of other projects serve as data only.
   `tests/testdata` corpus, since the RFCs carry no test vectors. Streams are
   also split at every byte boundary, and bombs must stop at the limit.
 - **Encoders:** what they write of the same files decodes to these and takes no
-  more than `gzip -9`.
+  more than `gzip -9`. The [container suite](testing.md#font-files) compresses
+  every test font.
 - **PNG:** the PngSuite images against reference pixels, which libpng decoded
   once without gamma correction and the repository holds. PngSuite has no
   `cICP` images, so `cICP` selection is checked against synthetic chunks. The

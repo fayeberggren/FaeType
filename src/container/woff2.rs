@@ -5,6 +5,8 @@
 //! and instruction streams, overlap flags) and `hmtx` (side bearings from
 //! the glyphs' x minima).
 
+mod encode;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry as Slot;
@@ -16,6 +18,8 @@ use super::super::tables::glyf::{
 use super::super::tables::{Error, Reader, Result, Tag, slice, u16_at};
 use super::{Decoded, Face, Table, failed, write};
 use crate::compress::{Brotli, Limits};
+
+pub use encode::to_woff2;
 
 /// The tags of known-tag codes 0 to 62.
 const KNOWN: [&[u8; 4]; 63] = [
@@ -693,14 +697,26 @@ fn explicit_box(boxes: &mut Reader) -> Result<[i16; 4]> {
 fn rebuild_composite(streams: &mut Streams, glyf: &mut Vec<u8>) -> Result<i16> {
     let bounds = explicit_box(&mut streams.boxes)?;
     push_header(glyf, -1, bounds);
-    // Walk the component records to find their length.
-    let mut end = streams.composites;
-    let mut instructions = false;
+    let (length, instructed) = components(streams.composites)?;
+    glyf.extend(streams.composites.bytes(length)?);
+    if instructed {
+        let length = u255(&mut streams.glyphs)?;
+        glyf.extend(length.to_be_bytes());
+        glyf.extend(streams.instructions.bytes(usize::from(length))?);
+    }
+    Ok(bounds[0])
+}
+
+/// The length of the component records that `reader` starts with, and
+/// whether instructions follow them. O(c) for c components.
+fn components(mut reader: Reader) -> Result<(usize, bool)> {
+    let start = reader.offset();
+    let mut instructed = false;
     loop {
-        let flags = end.u16()?;
-        end.skip(2)?;
-        end.skip(if flags & 0x0001 != 0 { 4 } else { 2 })?;
-        end.skip(if flags & 0x0008 != 0 {
+        let flags = reader.u16()?;
+        reader.skip(2)?;
+        reader.skip(if flags & 0x0001 != 0 { 4 } else { 2 })?;
+        reader.skip(if flags & 0x0008 != 0 {
             2
         } else if flags & 0x0040 != 0 {
             4
@@ -709,19 +725,11 @@ fn rebuild_composite(streams: &mut Streams, glyf: &mut Vec<u8>) -> Result<i16> {
         } else {
             0
         })?;
-        instructions |= flags & 0x0100 != 0;
+        instructed |= flags & 0x0100 != 0;
         if flags & 0x0020 == 0 {
-            break;
+            return Ok((reader.offset() - start, instructed));
         }
     }
-    let length = end.offset() - streams.composites.offset();
-    glyf.extend(streams.composites.bytes(length)?);
-    if instructions {
-        let length = u255(&mut streams.glyphs)?;
-        glyf.extend(length.to_be_bytes());
-        glyf.extend(streams.instructions.bytes(usize::from(length))?);
-    }
-    Ok(bounds[0])
 }
 
 /// [`rebuild_glyph`] for a simple glyph of `contours` contours, whose

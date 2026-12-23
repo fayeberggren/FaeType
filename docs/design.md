@@ -73,8 +73,8 @@ measures itself against.
 | [Unicode](#unicode) | Character properties, normalisation, case, segmentation, bidirectional text | O(n) per algorithm |
 
 `src/compress/` and `src/image/` decode compressed tables and embedded
-bitmaps ([Codecs](codecs.md)). `src/xml/` reads SVG and Fontconfig
-configuration.
+bitmaps, and the former compresses tables ([Codecs](codecs.md)). `src/xml/`
+reads SVG and Fontconfig configuration.
 
 ## Status
 
@@ -82,7 +82,7 @@ Each part is built, in the module named here.
 
 | Part | Module | Built |
 |---|---|---|
-| Containers | `container` | Reading sfnt, TTC/OTC, WOFF, WOFF2, and a bare `CFF ` table; writing sfnt, TTC/OTC, and WOFF |
+| Containers | `container` | Reading and writing sfnt, TTC/OTC, WOFF, and WOFF2; reading a bare `CFF ` table |
 | Tables | `tables` | The tables that [Tables](#tables) lists |
 | Faces | `face` | `Face` and `FaceInstance`: metrics, coverage, outlines, `BASE` and baselines, and glyph rasters with the overlap decision and grid fitting |
 | Outlines | `outline` | `glyf` with composites, CFF, CFF2, variation instances, stem-hint collection |
@@ -102,7 +102,7 @@ Each part is built, in the module named here.
 | Stroker | `stroke` | User-space and non-scaling stroking, dashes, joins, caps, zero-length subpaths, limits |
 | SVG | `svg` | Parser, style, renderer, filters, lists of a document's shapes, and SVG-in-OpenType, on the XML reader (`xml`) and the PNG and JPEG decoders (`image`) |
 | Unicode | `unicode` | Every module of [Unicode](#unicode) |
-| Codecs | `compress`, `image` | Every decoder of [Codecs](codecs.md) |
+| Codecs | `compress`, `image` | Every decoder and encoder of [Codecs](codecs.md) |
 | Budgets | `tests/budgets/` | A benchmark of every row of the table in [Budgets](#budgets), its check, and the budget file `tests/data/budgets.txt` with measurements at all four CPU levels, but at the x86-64 ones only for the rows that [Budgets](#budgets) names |
 
 ## Conformance
@@ -377,16 +377,34 @@ face, a collection of several, whose equal tables lie in the file once. The
 tables follow one another in the order of their tags, each on four bytes, with
 their checksums in the directory and the whole file's in `head`, as OpenType
 1.9 asks. It makes no file past the limit of a decoded font.
-`container::unpack` makes one of a WOFF or WOFF2 file, a collection where that
-holds several faces, and of a bare `CFF ` table an sfnt that holds it alone.
 
-`container::to_woff` compresses one face, of a file of any format, to WOFF, which
-holds no more. Each table is a zlib stream, or as it is where that is no longer.
-A well-formed font comes back from it bit for bit, as W3C WOFF, section 5,
-requires, since it keeps the order in which the tables lie. A font with wrong
-checksums, or with gaps or other bytes between its tables, comes back
-well-formed. The metadata and private data that a WOFF or WOFF2 file may hold
-beside the font are neither written nor kept.
+Three functions convert whole font files. Each takes any of the formats:
+
+| Function | Gives |
+|---|---|
+| `container::to_woff` | One face as WOFF, which holds no more. Each table is a zlib stream, or as it is where that is no longer |
+| `container::to_woff2` | The whole file as WOFF2, a collection with the tables that its faces share |
+| `container::unpack` | The sfnt or collection, as every program reads it; of a bare `CFF ` table, an sfnt that holds it alone |
+
+- **WOFF** gives a well-formed font back bit for bit, as W3C WOFF, section 5,
+  requires, since it keeps the order in which the tables lie. A font with wrong
+  checksums, or with gaps or other bytes between its tables, comes back
+  well-formed.
+- **WOFF2** gives back the same glyphs, but `glyf` may take other bytes. As
+  W3C WOFF2 requires, it leaves out `DSIG`, a signature that no longer holds,
+  and sets bit 11 of `head`'s `flags`, which says that the font was compressed.
+- **Transforms** apply only where they lose nothing. A `glyf` stays as it is
+  when one of its glyphs ends early or past the table, has a box without
+  contours, or has contours or flags that do not fit its points. `hmtx` leaves
+  out side bearings that all equal the glyphs' x minima. In a file of several
+  faces it stays as it is, because `woff2_decompress` 1.0.3 fails on such a
+  transform beside a `glyf` that an earlier face lists.
+- **Faces that share only one of `glyf` and `loca`** each get a pair of their
+  own. W3C WOFF2, section 4.2, has an encoder reject such a collection, but the
+  file written shares both or neither, as the section wants, and
+  `container::write` makes such collections when only one of the two is equal.
+- **Metadata and private data**, two blocks that WOFF and WOFF2 files may hold
+  beside the font, are neither written nor kept.
 
 ## Outlines and variations
 
@@ -3602,6 +3620,9 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   alone, gives the glyphs, names, codes, and CIDs of the whole font, and its
   advances and units per em but for the fonts made for tests whose `hmtx` or
   `head` contradicts their charstrings, which the test lists.
+- **Font files:** every test font compressed to WOFF and WOFF2 and unpacked has
+  the same tables, and where WOFF2 rebuilds `glyf`, the same glyphs and
+  outlines.
 - **Golden coverage:** every glyph of a corpus at three sizes, unfitted,
   grid-fitted, and in colour, against recorded hashes of its pixels. The corpus
   is pinned by revision. It holds a font of every script that Noto covers,

@@ -15,7 +15,8 @@ It goes the whole way from a string to an image:
 - opens the TrueType, OpenType, and CFF fonts that PDF files embed, though not
   their Type 1 fonts, and gives the names, codes, and character identifiers of
   their glyphs;
-- draws colour emoji and SVG images, or gives out the shapes of an SVG image.
+- draws colour emoji and SVG images, or gives out the shapes of an SVG image;
+- converts font files between TTF or OTF, WOFF, and WOFF2.
 
 [docs/design.md](docs/design.md) describes the design and what is built.
 

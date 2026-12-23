@@ -2,7 +2,8 @@
 //! (`docs/codecs.md`): DEFLATE with its zlib and gzip wrappers, and
 //! Brotli; CRC-32 and Adler-32, which those formats check; and SHA-256.
 //!
-//! [`to_zlib`] and [`to_brotli`] compress.
+//! [`to_zlib`] and [`to_brotli`] compress, for the font files that
+//! [`container`](crate::container) writes.
 //!
 //! [`Inflate`] and [`Brotli`] decode over caller-provided buffers: each
 //! `decompress(input, output)` call takes the next input bytes and the free

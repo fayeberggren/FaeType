@@ -24,6 +24,10 @@ name = "compression"
 harness = false
 
 [[test]]
+name = "containers"
+harness = false
+
+[[test]]
 name = "images"
 harness = false
 
