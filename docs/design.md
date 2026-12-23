@@ -401,6 +401,10 @@ Three functions convert whole font files. Each takes any of the formats:
   equal the glyphs' x minima. In a file of several faces it stays as it is,
   because `woff2_decompress` 1.0.3 fails on such a transform beside a `glyf`
   that an earlier face lists.
+- **Offsets.** `woff2_decompress` and browsers lay each rebuilt glyph on four
+  bytes, and cut off two-byte offsets that then do not reach the last one. For
+  such a font the file states four-byte offsets, in `head` too. In a file of
+  several faces, which can share a `head`, its `glyf` stays as it is.
 - **Faces that share only one of `glyf` and `loca`** each get a pair of their
   own. W3C WOFF2, section 4.2, has an encoder reject such a collection, but the
   file written shares both or neither, as the section wants, and

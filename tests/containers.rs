@@ -7,9 +7,10 @@
 //!
 //! **WOFF2.** The whole file gives back each face with every table but
 //! `DSIG`: `glyf` with the same outlines, boxes, instructions, and
-//! composites, `loca` for it, `head` with bit 11 of its flags set, and any
-//! other as it is; and `container::open` gives the same tables. A
-//! collection's faces share the tables that they shared.
+//! composites, `loca` for it, `head` with bit 11 of its flags set and the
+//! size of that `loca`'s offsets, and any other as it is; and
+//! `container::open` gives the same tables. A collection's faces share the
+//! tables that they shared.
 //!
 //! Files past [`MAX_FILE`] bytes run only in directories given as
 //! arguments; they, and files with a face that does not open, are counted as
@@ -233,12 +234,15 @@ fn check(data: &[u8]) -> Result<Counts, String> {
         if let Some(flags) = expected.get_mut(&head).and_then(|head| head.get_mut(16)) {
             *flags |= 8;
         }
-        if expected.get(&glyf) != found.get(&glyf) {
+        // Offsets of another size may lead to the same glyphs.
+        if [glyf, loca].map(|tag| expected.get(&tag) == found.get(&tag)) != [true; 2] {
             same_glyphs(&expected, &found).map_err(|error| format!("WOFF2: {error}"))?;
             same_outlines(data, &unpacked, index as u32)?;
             for tables in [&mut expected, &mut found] {
                 tables.remove(&glyf);
                 tables.remove(&loca);
+                // `same_glyphs` goes by the size of the offsets.
+                tables.get_mut(&head).unwrap()[50..52].fill(0);
             }
         }
         for (tag, table) in &expected {
