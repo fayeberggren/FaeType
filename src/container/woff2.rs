@@ -677,8 +677,12 @@ fn reconstruct_hmtx(data: &[u8], metrics: u16, x_mins: &[i16], length: u32) -> R
         if long {
             out.extend(advances.bytes(2)?);
         }
-        let absent = flags & if long { 1 } else { 2 } != 0;
-        let bearing = if absent { x_min } else { reader.i16()? };
+        let left_out = if long { 1 } else { 2 };
+        let bearing = if flags & left_out != 0 {
+            x_min
+        } else {
+            reader.i16()?
+        };
         out.extend(bearing.to_be_bytes());
     }
     Ok(out)
