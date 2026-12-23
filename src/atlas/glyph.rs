@@ -11,13 +11,14 @@
 //! colour only when its picture reads it, so a frame looks for the glyph
 //! under the key without it first, then with it, then under its coverage
 //! key. A colour glyph that falls back, to its coverage, `.notdef`, or
-//! nothing, is remembered by its coverage key, so its picture is not
-//! attempted again while the cache remembers it. What fits no entry, or
-//! no page this frame, is drawn without one: coverage as sparse strips
-//! each frame, pixels as an image of their own, kept beside the pages
-//! within their budget ([`super::images`]) and found there, before any
-//! rendering, by the same keys; a kept image found that fits an entry
-//! moves into one when an insertion gives it a slot.
+//! nothing, and an outline that is refused or covers nothing are
+//! remembered by their coverage key, so neither is attempted again while
+//! the cache remembers it. What fits no entry, or no page this frame, is
+//! drawn without one: coverage as sparse strips each frame, pixels as an
+//! image of their own, kept beside the pages within their budget
+//! ([`super::images`]) and found there, before any rendering, by the same
+//! keys; a kept image found that fits an entry moves into one when an
+//! insertion gives it a slot.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -114,7 +115,7 @@ pub enum Drawn {
 /// A glyph's outline coverage the atlas lacks, as [`GlyphCache::glyph`]
 /// reports it: the [`Key::Glyph`] of the glyph whose outline draws, the
 /// glyph asked for or, for a colour glyph whose bitmaps fail without an
-/// outline, `.notdef`.
+/// outline and for a glyph the cache remembers as refused, `.notdef`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outline(Key);
 
@@ -125,9 +126,9 @@ impl Outline {
     }
 }
 
-/// What a colour glyph drew instead of its picture: by the glyph's coverage
-/// key, the glyph whose coverage it draws, its own or `.notdef`, or `None`
-/// for nothing.
+/// What a glyph draws instead of its colour presentation or its outline: by
+/// its coverage key, the glyph whose coverage it draws, its own or
+/// `.notdef`, or `None` for nothing.
 #[derive(Debug)]
 pub(super) struct Fallback {
     key: Key,
@@ -135,7 +136,7 @@ pub(super) struct Fallback {
 }
 
 /// The fallbacks a cache remembers before it forgets them all, each then
-/// costing one more attempt at its picture.
+/// costing one more attempt at its picture or outline.
 const FALLBACKS: usize = 4096;
 
 /// The forms a face's glyphs take besides their outlines: whether it has
@@ -185,15 +186,16 @@ impl GlyphCache {
     /// one whose bitmap records all fail without an outline draws
     /// `.notdef`'s colour bitmap under the glyph's own colour key, or
     /// without one `.notdef`'s coverage under `.notdef`'s key; one that
-    /// paints nothing draws nothing; and the cache remembers each fallback
-    /// to coverage or to nothing by the glyph's coverage key, at most
-    /// `FALLBACKS` of them, so its picture is not
-    /// attempted again meanwhile. A bitmap is placed at the
-    /// whole pixel nearest its position. The entry the atlas holds is drawn
-    /// ([`Drawn::Entry`]), and an image kept beside the pages is drawn
-    /// again, or moved into a new entry when it fits one and an insertion
-    /// gives it a slot; a picture or bitmap drawn is inserted for the
-    /// caller to upload
+    /// paints nothing draws nothing; and a glyph whose outline
+    /// [`GlyphCache::outline`] found refused draws `.notdef`'s coverage under
+    /// `.notdef`'s key, or nothing when that is refused too. The cache
+    /// remembers each fallback by the glyph's coverage key, at most
+    /// `FALLBACKS` of them, so neither picture nor outline is attempted
+    /// again meanwhile. A bitmap is placed at the whole pixel nearest its
+    /// position. The entry the atlas holds is drawn ([`Drawn::Entry`]), and
+    /// an image kept beside the pages is drawn again, or moved into a new
+    /// entry when it fits one and an insertion gives it a slot; a picture or
+    /// bitmap drawn is inserted for the caller to upload
     /// ([`Drawn::Upload`]), or, past [`MAX_ENTRY`] a side or with every
     /// page of its kind full and used this frame, given as an image and
     /// kept within the image budget ([`Drawn::Image`]); an outline the
@@ -245,48 +247,71 @@ impl GlyphCache {
                 }
             }
         }
-        if embedded && let Some(image) = self.find_image(&own) {
-            return self.kept(own, image, create);
-        }
-        let mut drawn = glyph;
-        if formats.color {
-            match self.color_glyph(instance, glyph, style, &own, scratch, create) {
-                Ok(picture) => return picture,
-                Err(fallback) => drawn = fallback,
+        let drawn = match self.fallback(&own) {
+            Some(fallback) => fallback,
+            None if formats.color => {
+                match self.color_glyph(instance, glyph, style, &own, scratch, create) {
+                    Ok(picture) => return picture,
+                    Err(fallback) => fallback,
+                }
             }
+            None => Some(glyph),
+        };
+        match drawn {
+            Some(drawn) if drawn == glyph => self.coverage(own, create),
+            Some(drawn) => self.coverage(coverage(drawn), create),
+            None => Drawn::Nothing,
         }
-        let mut key = own;
-        if drawn != glyph {
-            key = coverage(drawn);
-            if let Some(slot) = self.find(&key) {
-                return Drawn::Entry(slot);
-            }
-            if embedded && let Some(image) = self.find_image(&key) {
+    }
+
+    /// The coverage of `key`, a [`Key::Glyph`]'s: its entry; its image kept
+    /// beside the pages, or else its bitmap, where an `EBDT` strike replaces
+    /// outlines; nothing when the cache remembers that it draws nothing; or
+    /// its outline, which the atlas lacks. O(as for [`GlyphCache::glyph`]).
+    fn coverage(&mut self, key: Key, create: &mut dyn FnMut(usize, Kind) -> bool) -> Drawn {
+        if let Some(slot) = self.find(&key) {
+            return Drawn::Entry(slot);
+        }
+        let Key::Glyph {
+            instance,
+            glyph,
+            size,
+            phase,
+            embedded,
+            ..
+        } = &key
+        else {
+            unreachable!("coverage is a glyph's");
+        };
+        if *embedded {
+            if let Some(image) = self.find_image(&key) {
                 return self.kept(key, image, create);
             }
+            let ppem = (size / 4) as f32;
+            if let Some(b) =
+                bitmap::coverage_glyph(instance.face(), *glyph, ppem, EmbeddedBitmap(true))
+            {
+                let image = Image {
+                    kind: Kind::Coverage,
+                    width: b.width,
+                    height: b.height,
+                    origin: bitmap_origin(*phase, b.left as f32, b.top as f32),
+                    pixels: b.coverage,
+                };
+                return self.place(key, image, create);
+            }
         }
-        if embedded
-            && let Some(b) = bitmap::coverage_glyph(face, drawn, ppem as f32, style.embedded_bitmap)
-        {
-            let image = Image {
-                kind: Kind::Coverage,
-                width: b.width,
-                height: b.height,
-                origin: bitmap_origin(style.phase, b.left as f32, b.top as f32),
-                pixels: b.coverage,
-            };
-            return self.place(key, image, create);
+        match self.fallback(&key) {
+            Some(None) => Drawn::Nothing,
+            _ => Drawn::Outline(Outline(key)),
         }
-        Drawn::Outline(Outline(key))
     }
 
     /// Draws `glyph`'s colour presentation, which the atlas does not hold,
-    /// or gives the glyph whose coverage draws instead: `glyph` or
-    /// `.notdef`, which the cache then remembers under `own`, `glyph`'s
-    /// coverage key, unless there is no colour presentation. O(as for
-    /// [`color::render`], and an insertion or
-    /// [`GlyphCache::insert_image`]), O(k) for comparing the key with each
-    /// of the boundedly many fallbacks of its hash once it is remembered.
+    /// or gives what draws instead: the coverage of `glyph` or `.notdef`, or
+    /// nothing, which the cache then remembers under `own`, `glyph`'s
+    /// coverage key. O(as for [`color::render`], and an insertion or
+    /// [`GlyphCache::insert_image`]).
     fn color_glyph(
         &mut self,
         instance: &FaceInstance,
@@ -295,10 +320,7 @@ impl GlyphCache {
         own: &Key,
         scratch: &mut Scratch,
         create: &mut dyn FnMut(usize, Kind) -> bool,
-    ) -> Result<Drawn, u16> {
-        if let Some(fallback) = self.fallback(own) {
-            return fallback.map_or(Ok(Drawn::Nothing), Err);
-        }
+    ) -> Result<Drawn, Option<u16>> {
         #[cfg(test)]
         tests::RENDERS.with(|renders| renders.set(renders.get() + 1));
         let color_style = color::Style {
@@ -308,7 +330,7 @@ impl GlyphCache {
             foreground: style.foreground,
         };
         let fallback = match color::render(instance, glyph, &color_style, scratch) {
-            Ok(Rendered::Absent) => return Err(glyph),
+            Ok(Rendered::Absent) => Some(glyph),
             Ok(Rendered::Picture(p)) => {
                 let image = Image {
                     kind: Kind::Color,
@@ -342,11 +364,11 @@ impl GlyphCache {
             }
         };
         self.remember(own.clone(), fallback);
-        fallback.map_or(Ok(Drawn::Nothing), Err)
+        Err(fallback)
     }
 
-    /// What the colour glyph of coverage key `key` fell back to, if the
-    /// cache remembers it. O(k) for comparing the key with each of the
+    /// What the glyph of coverage key `key` fell back to, if the cache
+    /// remembers it. O(k) for comparing the key with each of the
     /// boundedly many fallbacks of its hash.
     fn fallback(&self, key: &Key) -> Option<Option<u16>> {
         let (hash, _) = key.lookup(&self.seed);
@@ -354,14 +376,15 @@ impl GlyphCache {
         Some(fallback.drawn)
     }
 
-    /// Remembers that the colour glyph of coverage key `key`, which the
-    /// cache does not remember, fell back to `drawn`, forgetting every
-    /// fallback first when it holds [`FALLBACKS`]. O(k) amortised.
+    /// Remembers that the glyph of coverage key `key` fell back to `drawn`,
+    /// in place of what it fell back to before, forgetting every fallback
+    /// first when it holds [`FALLBACKS`]. O(k) amortised.
     fn remember(&mut self, key: Key, drawn: Option<u16>) {
         if self.fallbacks.len() >= FALLBACKS {
             self.fallbacks = Table::default();
         }
         let (hash, _) = key.lookup(&self.seed);
+        self.fallbacks.remove(hash, |fallback| fallback.key == key);
         self.fallbacks.insert(hash, Fallback { key, drawn });
     }
 
@@ -371,9 +394,14 @@ impl GlyphCache {
     /// for the caller to fill from them ([`Drawn::Rasterise`]); or, past
     /// [`MAX_ENTRY`] a side or with every coverage page full and used this
     /// frame, its strips and spans in `scratch` ([`Drawn::Strips`]),
-    /// `lines` left as it was. `create` adds pages, as for
-    /// [`GlyphCache::insert`]. O(as for [`FaceInstance::raster`] and an
-    /// insertion, and for building strips when no page has room).
+    /// `lines` left as it was. One that covers no pixel draws nothing, and
+    /// one that is refused `.notdef`'s coverage under `.notdef`'s key, as
+    /// the entry or pixels the atlas has of it or drawn likewise, or nothing
+    /// when that is refused too; the cache remembers either, so that
+    /// [`GlyphCache::glyph`] does not report that outline again. `create`
+    /// adds pages, as for [`GlyphCache::insert`]. O(as for
+    /// [`FaceInstance::raster`] and an insertion, and for building strips
+    /// when no page has room).
     pub fn outline(
         &mut self,
         outline: &Outline,
@@ -394,9 +422,23 @@ impl GlyphCache {
         };
         let start = lines.len();
         let size = *size as f32 / 4.0;
-        let Some(drawn) = instance.raster(*glyph, size, offset(*phase), *fit, scratch, lines)
-        else {
-            return Drawn::Nothing;
+        #[cfg(test)]
+        tests::RASTERS.with(|rasters| rasters.set(rasters.get() + 1));
+        let drawn = instance.raster_lines(*glyph, size, offset(*phase), *fit, scratch, lines);
+        let refused = drawn.is_err() && *glyph != 0;
+        let Ok(Some(drawn)) = drawn else {
+            self.remember(outline.0.clone(), refused.then_some(0));
+            if !refused {
+                return Drawn::Nothing;
+            }
+            let mut notdef = outline.0.clone();
+            if let Key::Glyph { glyph, .. } = &mut notdef {
+                *glyph = 0;
+            }
+            return match self.coverage(notdef, create) {
+                Drawn::Outline(notdef) => self.outline(&notdef, scratch, lines, create),
+                drawn => drawn,
+            };
         };
         let raster = drawn.raster;
         if raster.width <= MAX_ENTRY && raster.height <= MAX_ENTRY {

@@ -10,7 +10,8 @@ use std::sync::Arc;
 use super::*;
 use crate::atlas::{PAGE, Slot};
 use crate::bitmap::tests::{cbdt_face, format17, sbix_face, small, solid, strikes, variable};
-use crate::color::tests::{P, colr, cpal, face as color_face, svg_table};
+use crate::color::tests::{P, colr, cpal, face as color_face, face_of, svg_table};
+use crate::outline::glyf::tests::simple_glyph;
 use crate::raster::{CpuRasterizer, rasterize};
 use crate::tables::tests::Bytes;
 
@@ -18,6 +19,8 @@ thread_local! {
     /// The colour presentations [`GlyphCache::glyph`] has rendered on this
     /// thread.
     pub(super) static RENDERS: Cell<usize> = const { Cell::new(0) };
+    /// The outlines [`GlyphCache::outline`] has tried on this thread.
+    pub(super) static RASTERS: Cell<usize> = const { Cell::new(0) };
 }
 
 fn renders() -> usize {
@@ -636,6 +639,21 @@ fn colour_glyphs_fall_back_as_the_design_says() {
         assert!(matches!(outline.key(), Key::Glyph { glyph: 0, .. }));
         assert_eq!(pages.atlas.fallbacks.len(), 4);
     }
+    // The same for one with an outline: larger than an entry, its strips
+    // each time, its image tried once.
+    let strike = vec![variable(
+        1,
+        17,
+        vec![(1, format17(4, 4, 0, 4, 4, &corrupt))],
+    )];
+    let (cblc, cbdt) = strikes(3, vec![(20, 32, strike)]);
+    let face = color_face(&[(b"CBLC", cblc), (b"CBDT", cbdt)]);
+    let before = renders();
+    for _ in 0..2 {
+        let strips = pages.draw(&face, 1, &large).unwrap();
+        assert_eq!(strips, direct_outline(&face, 1, &large).unwrap());
+        assert_eq!(renders(), before + 1);
+    }
 }
 
 /// A picture larger than an entry draws as an image of its own size, and
@@ -890,4 +908,60 @@ fn an_image_past_the_budget_draws_without_being_kept() {
         assert_eq!(shown.pixels, direct_color(&face, 1, &large).unwrap().texels);
     }
     assert_eq!(atlas.images.len(), 0);
+}
+
+/// A glyph whose outline is refused draws `.notdef`'s coverage under
+/// `.notdef`'s key, in an entry or as strips, or nothing when that is
+/// refused too, and one that covers nothing draws nothing: none is tried
+/// again, in any later frame.
+#[test]
+fn a_refused_outline_is_tried_once() {
+    let square = |side: i16| {
+        simple_glyph(
+            &[vec![
+                (0, 0, true),
+                (0, side, true),
+                (side, side, true),
+                (side, 0, true),
+            ]],
+            false,
+        )
+    };
+    // Glyphs 1 and 2 lack their contours' ends, and glyph 3 is empty.
+    let cut = square(1000)[..10].to_vec();
+    let glyphs = |notdef: Vec<u8>| [notdef, cut.clone(), cut.clone(), vec![]];
+    let tried = |pages: &mut Pages, face: &FaceInstance, glyph, style: &GlyphStyle| {
+        pages.begin_frame();
+        let before = RASTERS.with(Cell::get);
+        let shown = pages.draw(face, glyph, style);
+        (shown, RASTERS.with(Cell::get) - before)
+    };
+    let mut pages = Pages::new([8, 4]);
+    let face = face_of(&glyphs(square(300)), &[]);
+    let small = style(40, 0);
+    let (notdef, tries) = tried(&mut pages, &face, 1, &small);
+    assert_eq!(tries, 2);
+    let notdef = notdef.unwrap();
+    assert_eq!(
+        notdef.clone_pixels(),
+        direct_outline(&face, 0, &small).unwrap()
+    );
+    // From then on glyphs 1 and 2 and `.notdef` share one entry.
+    for (glyph, tries) in [(1, 0), (2, 1), (2, 0), (0, 0)] {
+        let (shown, again) = tried(&mut pages, &face, glyph, &small);
+        assert_eq!((shown.as_ref(), again), (Some(&notdef), tries));
+    }
+    // Larger than an entry, `.notdef`'s strips alone are drawn anew.
+    let large = style(4000, 0);
+    for tries in [2, 1] {
+        let strips = direct_outline(&face, 0, &large);
+        assert_eq!(tried(&mut pages, &face, 1, &large), (strips, tries));
+    }
+    for tries in [1, 0] {
+        assert_eq!(tried(&mut pages, &face, 3, &small), (None, tries));
+    }
+    let face = face_of(&glyphs(cut.clone()), &[]);
+    for (glyph, tries) in [(1, 2), (1, 0), (2, 1), (2, 0), (0, 0)] {
+        assert_eq!(tried(&mut pages, &face, glyph, &small), (None, tries));
+    }
 }

@@ -1861,9 +1861,10 @@ once, and most of its cost is the load. Past that it is of dense curves:
 
 **What is paid once.** The [atlas](#atlas) keeps what it draws of up to 256 px a
 side for as long as its entry lives, and larger pictures and bitmaps within its
-image budget. It remembers a refused picture as well, so that is not tried again
-at each frame. Larger outlines, and images past the budget, draw anew each
-frame. `FaceInstance::raster` keeps nothing between calls.
+image budget. It remembers what it refuses as well, so a refused picture or
+outline is not tried again at each frame: finding one takes about 580
+instructions. Larger outlines, and images past the budget, draw anew each frame.
+`FaceInstance::raster` keeps nothing between calls.
 
 **What shaping and measuring cost.** This work comes before a draw:
 
@@ -2312,14 +2313,16 @@ On a miss it draws the first of these that the glyph has:
 
 | Glyph | What is drawn |
 |---|---|
+| An outline over a limit, or malformed | `.notdef`'s coverage, under `.notdef`'s key, or nothing where that is refused too |
 | Colour, over a limit | Its coverage, the EBDT bitmap or the outline as above, under its own coverage key. One line is logged |
 | Colour, whose bitmaps all fail, without an outline | `.notdef`'s colour bitmap under the glyph's own colour key, else `.notdef`'s coverage under `.notdef`'s key |
 | That paints nothing | Nothing |
 | A picture or bitmap past 256 px a side, or drawn while every page of its kind is full and used this frame | An image of its drawn size, kept as below |
 | An outline past an entry's size, or drawn while every R8 page is full and used this frame | [Sparse strips](#sparse-strips), each frame |
 
-The cache remembers each colour glyph's fallback by its coverage key, up to
-4.096 before it forgets them all. So the picture is not attempted again
+The cache remembers by its coverage key what each colour glyph and refused
+outline falls back to, and which glyphs draw nothing, up to 4.096 before it
+forgets them all. So neither a picture nor an outline is attempted again
 meanwhile, even where the coverage takes no entry. Finding a glyph takes O(k +
 log n), for up to nine keys k compared among the entries, the fallbacks, and
 the n kept images.
@@ -3168,7 +3171,7 @@ What FæType does when it cannot draw something as asked:
 | A run's [limit](shaping/shaping.md#limits) of glyphs or work reached | No further lookup applies, and each glyph stays as the lookups so far left it |
 | A character that no face has | `.notdef` of the primary face |
 | A family-list style whose collection has no face that loads, so no primary face | Its text lays out without glyphs, advance, or line height. Lines, cursors, carets, and breaking again work, and nothing is drawn |
-| An outline, its flattening, or its fill over a limit (below) | `.notdef` of its face, logged once per face, or nothing when `.notdef` is itself over a limit. `FaceInstance::polygons` returns the error and leaves its polygons as they were |
+| An outline, its flattening, or its fill over a limit (below) | `.notdef` of its face, logged once per face, or nothing when `.notdef` is itself over a limit. The [atlas](#atlas) remembers which. `FaceInstance::polygons` returns the error and leaves its polygons as they were |
 | A glyph whose raster passes 2²⁰ px a side | Nothing |
 | COLR or SVG over limits | Monochrome coverage: the outline, or the EBDT bitmap that replaces it at a strike's size. One log line names the glyph each time its picture is abandoned, which the [atlas](#atlas) then remembers |
 | Stroke past its limits (2¹⁹ vertices, 2²¹ points, 2²¹ steps along its dashes), or a stroke's or path's fill past 4 times the [fill-work limit](#fill-work) of the size it draws at | An empty outline |
