@@ -2159,10 +2159,10 @@ work fits it:
 | Flattening cap | 131.136 | 196.864 | 328.704 | 593.920 | 2.097.152 | 2.097.152 | 2.097.152 |
 | Raster's flattening | 14,6 | 21,7 | 34,1 | 46,9 | 104,6 | 59,2 | 32,2 |
 | Paint fill limit | 2.101.248 | 3.162.112 | 5.308.416 | 9.699.328 | 38.797.312 | 202.375.168 | 1.611.661.312 |
-| COLR fill | 14,8 | 19,3 | 23,1 | 30,6 | 27,6 | 23,5 | 96,3 |
+| COLR fill | 14,8 | 19,3 | 23,1 | 30,6 | 27,6 | 23,5 | 87,2 |
 | SVG stroke | 818,6 | 703,7 | 594,8 | 507,0 | 344,5 | 172,3 | 94,0 |
 | Picture limit | 5.259.264 | 6.356.992 | 8.650.752 | 13.631.488 | 54.525.952 | 406.847.488 | 2.147.483.648 |
-| Colour picture | 5,8 | 6,9 | 8,8 | 11,0 | 7,4 | 6,1 | 11,5 |
+| Colour picture | 5,8 | 6,9 | 8,8 | 11,0 | 7,4 | 6,1 | 2,2 |
 | SVG picture | 476,6 | 383,8 | 200,1 | 75,7 | 29,1 | 13,9 | 2,9 |
 
 | Row | What was drawn |
@@ -2188,18 +2188,17 @@ to a limit than the test data's:
 | 1554, 1555, 1562, and 1563 of Handjet, in filling | They pass it from 78.700 px, where `.notdef` draws |
 | 308 of Rubik Pixels, of 298 components | 5,0 the glyph limit and 4,0 the flattening cap at 8 px, and more at larger sizes |
 | 303 of Jersey 25 Charted, of 654 components | 5,1 the glyph limit at 4.096 px |
-| 408 of Bitcount Ink, 44 overlapping layers of gradients, with its like in five sister fonts | 2,1 or more the picture limit from 8 to 512 px, 1,8 at 1.024, 1,6 at 2.048, and 1,3 at 2.900. It passes 4.096 px a side from 2.914 px |
+| 408 of Bitcount Ink, 44 overlapping layers of gradients, with its like in five sister fonts | 2,1 or more the picture limit from 8 to 512 px, 1,9 at 1.024, 1,7 at 2.048, and 1,0 at 3.700. It passes the limit from about 3.800 px, where its outline draws |
 
-- **COLR fills** grow with the size until their picture passes 4.096 px a side,
-  so 2.048, 3.072, and 3.584 px are measured too, with margins of 31,7; 59,6;
-  and 72,1.
+- **COLR fills** grow with the size until their picture is 4.096 px a side, so
+  2.048, 3.072, and 3.584 px are measured too, with margins of 31,7; 59,6; and
+  72,1.
 - **SVG strokes** around a whole picture, as most of resvg's documents have for
   a frame, count each of its pixels: at 4.096 px the heaviest takes 17.149.760.
-- **Pictures** of the test data's heaviest glyphs, 2636 of Noto Color Emoji and
-  2461 of color-fonts' noto builds, take 763 million pixel operations at
-  3.584 px, 2,8 times under the limit, and pass 4.096 px a side at 4.096. Of the
-  2.118 SVG files of a desktop none measured passes the limit up to 4.096 px,
-  where the heaviest keeps 1,2.
+- **Pictures** of the test data's heaviest glyph, 2461 of color-fonts' noto
+  builds, take 991 million pixel operations at 4.096 px. Of the 2.118 SVG files of
+  a desktop none measured passes the limit up to 4.096 px, where the heaviest
+  keeps 1,2.
 - **Pictures not measured** do not fit the [layer memory](#limits-of-a-picture) in
   64 parts: no glyph's; of resvg's 1.779 documents none at 2.048 px, 4 at 3.072,
   and 16 at 4.096; and of the desktop's 2.118 none, 5, and 11. All of them have
@@ -2807,6 +2806,7 @@ light does. sRGB-encoded values are those that image files and screens hold. A
 
 | Limit | Value |
 |---|---|
+| A glyph's picture | 4.096 × 4.096 pixels. Along an axis where the glyph paints more, those nearest the middle of its em square (`paint::picture_area`) |
 | Group depth | 64 |
 | One group layer | 4.096 × 4.096 pixels |
 | Memory of the layers and images alive at once | 64 MiB, past which the picture draws in parts, at most 64. It counts the group layers and a filter's images, at 16 bytes a pixel of premultiplied `f32` colour, so 2²² layer pixels, what blurs work in, and what the picture's [images](#embedded-images) take past 16 s² bytes, s as below, up to 256 MiB: what images that cover the picture once take, each drawn at just over half its size. It does not count the picture's own working surface, up to 256 MiB at 4.096 × 4.096 where a filter or images that take turns need all of its rows; nor a shape's coverage, a byte for each pixel of the rows drawn at once; nor the shapes' lines, 16 bytes each and about one for each flattened point, of which a picture compiles to at most 2²³. A pattern's tile or a filtered image, drawn before the picture, counts its layers beside the images drawn before the picture so far, its own among them, and of the surface it draws on what passes the s² pixels that the picture's own may take: only one exists at a time |
@@ -2815,7 +2815,7 @@ light does. sRGB-encoded values are those that image files and screens hold. A
 | Compiled COLR glyph | 64 MiB of ops, outline commands, flattened points, and colour stops |
 | Decoding work of a COLR glyph | 2²⁴ units, and no more than its picture's limit, which its drawing then shares |
 
-A picture that would pass a limit is abandoned: a glyph draws its monochrome
+A picture that would pass another limit is abandoned: a glyph draws its monochrome
 outline, an SVG draws nothing, and one log line names it.
 [Margins of real fonts](#margins-of-real-fonts) gives how far real pictures
 stay under these limits, and [What one draw costs](#what-one-draw-costs) what a

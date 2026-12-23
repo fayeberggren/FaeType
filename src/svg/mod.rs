@@ -419,24 +419,11 @@ impl SvgDocument {
         let size = (em * em * s).sqrt() as f32;
         let root = render::Root::Element(node, em);
         let compiled = render::compile(self, &context, root, transform, size, false)?;
-        let Some([x0, y0, x1, y1]) = compiled.extent else {
-            return Ok(None);
-        };
-        let (left, top, right, bottom) = (x0.floor(), y0.floor(), x1.ceil(), y1.ceil());
-        let side = f64::from(paint::MAX_SIDE);
-        if !(right - left <= side && bottom - top <= side) {
-            return Err(Error::Paint(paint::Error::Size));
-        }
-        let area = Raster {
-            x: left as i32,
-            y: top as i32,
-            width: (right - left) as u32,
-            height: (bottom - top) as u32,
-        };
-        if area.width == 0 || area.height == 0 {
-            return Ok(None);
-        }
-        Ok(Some((compiled, area, size, context.reads_foreground.get())))
+        let middle = paint::apply(transform, [em / 2.0, -em / 2.0]);
+        let area = compiled
+            .extent
+            .and_then(|painted| paint::picture_area(painted, middle));
+        Ok(area.map(|area| (compiled, area, size, context.reads_foreground.get())))
     }
 }
 

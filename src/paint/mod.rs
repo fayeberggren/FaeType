@@ -76,6 +76,31 @@ pub const MAX_DEPTH: usize = 64;
 /// The widest and tallest picture: the decoders' 4.096 pixels.
 pub const MAX_SIDE: u32 = crate::image::MAX_DIMENSION;
 
+/// The device pixels of the picture of a glyph that paints within `[x0, y0,
+/// x1, y1]`, `None` when it paints none: all of them, or, along an axis where
+/// they pass [`MAX_SIDE`], as many as that, those nearest `middle`, the middle
+/// of the glyph's em square. O(1).
+pub(crate) fn picture_area([x0, y0, x1, y1]: [f64; 4], middle: [f64; 2]) -> Option<Raster> {
+    let side = f64::from(MAX_SIDE);
+    // The first pixel along an axis, and how many.
+    let along = |from: f64, to: f64, middle: f64| {
+        let (from, to) = (from.floor(), to.ceil());
+        if to - from <= side {
+            return (from as i32, (to - from) as u32);
+        }
+        let nearest = (middle - side / 2.0).floor();
+        (nearest.max(from).min(to - side) as i32, MAX_SIDE)
+    };
+    let (x, width) = along(x0, x1, middle[0]);
+    let (y, height) = along(y0, y1, middle[1]);
+    (width > 0 && height > 0).then_some(Raster {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
 /// The bytes the live layers, a filter's images among them, and the decoded
 /// images of one picture may take while a part of it draws: 64 MiB, a template
 /// choice. It leaves out what the shapes take: the coverage of one, a byte a

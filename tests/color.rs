@@ -17,8 +17,8 @@
 //! at its centre or nudged 1/64 px either way, so a pixel on a gradient's
 //! discontinuity may take either side; pixels around the picture must
 //! evaluate to transparent; a glyph the evaluation finds unbounded
-//! without a clip box must draw nothing, and one abandoned for a picture
-//! past 4.096 px a side must reach past it.
+//! without a clip box must draw nothing, and one that paints more than
+//! 4.096 px along an axis is checked around its em, which it must show.
 //!
 //! **Variations.** At each axis extreme, the variable font's glyphs must
 //! draw as those of HarfBuzz's static instance there do
@@ -49,15 +49,14 @@
 //! drawing counted as drawing counts them ([`paint::work`]), up to
 //! 1.024 px, and at most that limit at 2.048 px; at 4.096 px, where the
 //! heaviest may pass it, they are printed only. A picture abandoned for its
-//! memory or size is counted apart, as unmeasured. It prints its own count
-//! and the least margin at each size.
+//! memory is counted apart, as unmeasured. It prints its own count and the
+//! least margin at each size.
 //!
 //! **Fill work.** Every fill and clip of the same glyphs, at each of
 //! [`FILL_SIZES`] px per em, counted within its picture, must take at
 //! most [`paint::max_fill_work`] of the size / [`FILL_MARGIN`], so the
-//! paint pipeline's fill limit keeps that margin; a glyph whose picture
-//! passes 4.096 px a side draws no picture and is passed over. It prints
-//! its own count and the least margin at each size.
+//! paint pipeline's fill limit keeps that margin. It prints its own count
+//! and the least margin at each size.
 //!
 //! **Atlas.** Every colour glyph of Noto Color Emoji's COLRv1 and CBDT
 //! builds, drawn through a `GlyphCache` at 20 px per em with the pen a
@@ -1018,40 +1017,14 @@ fn check_glyph(instance: &FaceInstance, glyph: u16, label: &str) -> Result<(), S
     };
     let root = colr.base_paint(glyph);
     let v0 = colr.layers(glyph);
-    let rendered = match color::render(instance, glyph, &STYLE, &mut Scratch::default()) {
-        Ok(rendered) => rendered,
-        // A picture past 4.096 px a side is abandoned: the graph must reach
-        // that far.
-        Err(color::Error::Paint(paint::Error::Size)) => {
-            let mut evaluation = Evaluation {
-                instance,
-                colr,
-                cpal,
-                scalars,
-                palette: 0,
-                x0: 0,
-                y0: 0,
-                width: 0,
-                height: 0,
-                scratch: Scratch::default(),
-                path: Vec::new(),
-            };
-            let reach = match root {
-                Some(root) => evaluation.reach_glyph(glyph, root, m),
-                None => Reach::Empty,
-            };
-            return match reach {
-                Reach::Rect(r) if r[2] - r[0] > 4096.0 || r[3] - r[1] > 4096.0 => Ok(()),
-                other => Err(format!(
-                    "{label} glyph {glyph}: abandoned as oversized, but reaches {other:?}"
-                )),
-            };
-        }
-        Err(e) => return Err(format!("{label} glyph {glyph}: {e}")),
-    };
+    let rendered = color::render(instance, glyph, &STYLE, &mut Scratch::default())
+        .map_err(|e| format!("{label} glyph {glyph}: {e}"))?;
     let (x0, y0, width, height) = match &rendered {
-        Rendered::Picture(p) => (p.x, p.y, p.picture.width as i32, p.picture.height as i32),
-        // A glyph that draws nothing is checked over twice its em.
+        Rendered::Picture(p) if p.picture.width.max(p.picture.height) < paint::MAX_SIDE => {
+            (p.x, p.y, p.picture.width as i32, p.picture.height as i32)
+        }
+        // A glyph that draws nothing, or may show only the pixels nearest its
+        // em, is checked over twice its em.
         _ => (
             -(SIZE as i32),
             -(SIZE as i32) * 3 / 2,
@@ -1129,23 +1102,26 @@ fn check_glyph(instance: &FaceInstance, glyph: u16, label: &str) -> Result<(), S
     let w = evaluation.width;
     for y in 0..evaluation.height {
         for x in 0..w {
-            let (px, py) = (x as i32 - MARGIN, y as i32 - MARGIN);
-            let inside = picture.is_some() && (0..width).contains(&px) && (0..height).contains(&py);
-            let actual = match picture {
-                Some(p) if inside => {
-                    let at = 4 * (py as usize * p.picture.width as usize + px as usize);
-                    decode(&p.picture.pixels[at..at + 4])
-                }
-                _ => [0.0; 4],
-            };
+            let (px, py) = (x0 - MARGIN + x as i32, y0 - MARGIN + y as i32);
+            let inside = picture.and_then(|p| {
+                let (x, y) = ((px - p.x) as u32, (py - p.y) as u32);
+                (x < p.picture.width && y < p.picture.height)
+                    .then(|| 4 * (y as usize * p.picture.width as usize + x as usize))
+                    .map(|at| &p.picture.pixels[at..at + 4])
+            });
+            let actual = inside.map_or([0.0; 4], decode);
             let e = &expected[y * w + x];
             if !matches(actual, e) {
                 return Err(format!(
                     "{label} glyph {glyph}: pixel ({}, {}) is {actual:.4?}, expected {:.4?}{}",
-                    x0 + px,
-                    y0 + py,
+                    px,
+                    py,
                     e[0],
-                    if inside { "" } else { " outside the picture" }
+                    if inside.is_some() {
+                        ""
+                    } else {
+                        " outside the picture"
+                    }
                 ));
             }
         }
@@ -1219,8 +1195,8 @@ const CAP_SIZES: [f32; 4] = [20.0, 256.0, 1024.0, 4096.0];
 const CAP_MARGIN: u64 = 15;
 
 /// The sizes the fill check draws at, in pixels per em, 2.048 to 3.584
-/// among them as a fill's work grows with the size until its picture
-/// passes 4.096 px a side, and the margin every real fill keeps under
+/// among them as a fill's work grows with the size until its picture is
+/// 4.096 px a side, and the margin every real fill keeps under
 /// [`paint::max_fill_work`].
 const FILL_SIZES: [f32; 10] = [
     8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 2048.0, 3072.0, 3584.0, 4096.0,
@@ -1242,7 +1218,7 @@ const SVG_FONTS: [&str; 4] = [
 ];
 
 /// What the picture check found: its count, the pictures abandoned for
-/// their memory or size, and the greatest share of the limit at each of
+/// their memory, and the greatest share of the limit at each of
 /// [`PICTURE_SIZES`], in 2⁻²⁰, and where.
 #[derive(Default)]
 struct Pictures {
@@ -1329,9 +1305,9 @@ fn pictures(data: &Path) -> (Vec<String>, Pictures) {
                                         });
                                     }
                                 }
-                                Err(color::Error::Paint(
-                                    paint::Error::Memory | paint::Error::Size,
-                                )) => own.unmeasured += 1,
+                                Err(color::Error::Paint(paint::Error::Memory)) => {
+                                    own.unmeasured += 1;
+                                }
                                 Err(color::Error::Paint(paint::Error::Work)) if !enforced => {
                                     let candidate = (
                                         u64::MAX,
@@ -1421,9 +1397,7 @@ fn fills(data: &Path, report: &mut Report) -> (Vec<String>, Heaviest<{ FILL_SIZE
                                 match color::colr::fill_work(instance, glyph, &style, &mut scratch)
                                 {
                                     Ok(Some(work)) => work,
-                                    Ok(None) | Err(color::Error::Paint(paint::Error::Size)) => {
-                                        continue;
-                                    }
+                                    Ok(None) => continue,
                                     Err(error) => {
                                         own.check(Err(format!(
                                             "{} at {} px: {error}",

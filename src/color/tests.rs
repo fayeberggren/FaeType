@@ -1236,12 +1236,56 @@ fn an_svg_glyph_draws_from_a_document_of_200_000_elements() {
     assert!(matches!(draw(&instance, 1), Ok(Rendered::Picture(_))));
 }
 
+/// A glyph that paints more than 4.096 px along an axis shows those nearest the
+/// middle of its em square.
 #[test]
-fn svg_glyphs_over_a_limit_are_abandoned() {
-    let wide = br#"<svg xmlns="http://www.w3.org/2000/svg">
-        <rect id="glyph1" x="0" y="-1000" width="1000000" height="1000"/></svg>"#;
-    let instance = face(&[(b"SVG ", svg_table(&[(1, 1, wide)]))]);
-    assert!(matches!(draw(&instance, 1), Err(Error::Paint(_))));
+fn a_picture_past_the_longest_side_is_cut_around_the_em() {
+    let style = Style {
+        size: 512.0,
+        ..STYLE
+    };
+    let draw = |instance: &FaceInstance, glyph| {
+        picture(render(instance, glyph, &style, &mut Scratch::default()).unwrap())
+    };
+    let bounds = |p: &ColorPicture| (p.x, p.y, p.picture.width, p.picture.height);
+    // Fills of 5.120 px to the right of the em or above it, of 9.216 on both
+    // sides of it, and one that ends 512 px left of it.
+    let boxes = [
+        [0, 0, 10_000, 1000],
+        [0, 0, 1000, 10_000],
+        [-9000, 0, 9000, 1000],
+        [-10_000, 0, -1000, 1000],
+    ];
+    let shown = [
+        (0, -512, 4096, 512),
+        (0, -4096, 512, 4096),
+        (-1792, -512, 4096, 512),
+        (-4608, -512, 4096, 512),
+    ];
+    let table = colr(
+        &[1, 2, 3, 4].map(|glyph| (glyph, P::Solid(2, 0x4000))),
+        &[],
+        &[1, 2, 3, 4].map(|glyph| (glyph, glyph, boxes[usize::from(glyph) - 1])),
+        &[],
+        &[],
+    );
+    let instance = face(&[(b"COLR", table), (b"CPAL", cpal())]);
+    for (glyph, shown) in (1..).zip(shown) {
+        let p = draw(&instance, glyph);
+        assert_eq!(bounds(&p), shown, "{glyph}");
+        assert!(p.picture.pixels.chunks(4).all(|v| v == [0, 0, 255, 255]));
+    }
+    // Artwork that lies outside those pixels leaves an SVG glyph as it is.
+    let em = r#"<path d="M0 0L500 -1000L1000 0"/>"#;
+    let far = r#"<path d="M-9000 0h9v9zM9000 0h9v9zM0 9000h9v9z"/>"#;
+    let document = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><g id="glyph1">{em}</g>
+            <g id="glyph2">{em}{far}</g></svg>"#
+    );
+    let instance = face(&[(b"SVG ", svg_table(&[(1, 2, document.as_bytes())]))]);
+    let p = draw(&instance, 1);
+    assert_eq!(bounds(&p), (0, -512, 512, 512));
+    assert_eq!(draw(&instance, 2), p);
 }
 
 /// A glyph whose picture passes its limit is refused alone, however often:

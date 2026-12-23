@@ -8,15 +8,15 @@ color-fonts/fonts/test_glyphs-glyf_colr_1_no_cliplist.ttf 0 default 221
 color-fonts/fonts/test_glyphs-glyf_colr_1_variable.ttf 0 default 221
  289a35fe 2765647d 9d23a0ad 708c6822 b5a325ba 2c993e11 e5941187
 color-fonts/fonts/test_glyphs-glyf_colr_1_variable.ttf 0 greatest 221
- a15f6b09 48e8c45e c16571c0 e9aceb62 fa108e10 91827c8f e5941187
+ a15f6b09 48e8c45e c16571c0 9ec0753d fa108e10 91827c8f e5941187
 color-fonts/fonts/test_glyphs-glyf_colr_1_variable.ttf 0 least 221
- 0de3d79b ef786822 c3937e06 66baa7e2 a9217f06 aa734d9f e5941187
+ 0de3d79b ef786822 c3937e06 75d4caf4 a9217f06 aa734d9f e5941187
 color-fonts/fonts/test_glyphs-glyf_colr_1_variable_no_cliplist.ttf 0 default 221
  289a35fe 2765647d 9d23a0ad 708c6822 e1a8a0ac 9d2d6bd3 e5941187
 color-fonts/fonts/test_glyphs-glyf_colr_1_variable_no_cliplist.ttf 0 greatest 221
- a15f6b09 48e8c45e c16571c0 e9aceb62 59479c1a 9839f4f7 e5941187
+ a15f6b09 48e8c45e c16571c0 9ec0753d 59479c1a 9839f4f7 e5941187
 color-fonts/fonts/test_glyphs-glyf_colr_1_variable_no_cliplist.ttf 0 least 221
- 0de3d79b ef786822 c3937e06 66baa7e2 575b8dcb c2a2e30b e5941187
+ 0de3d79b ef786822 c3937e06 75d4caf4 575b8dcb c2a2e30b e5941187
 harfbuzz/test/api/fonts/AdobeVFPrototype-Subset.otf 0 default 3
  f5b11c32
 harfbuzz/test/api/fonts/AdobeVFPrototype-Subset.otf 0 greatest 3
@@ -953,9 +953,9 @@ harfbuzz/test/api/fonts/test_glyphs-glyf_colr_1.ttf 0 default 221
 harfbuzz/test/api/fonts/test_glyphs-glyf_colr_1_variable.ttf 0 default 221
  289a35fe 2765647d 9d23a0ad 708c6822 b5a325ba 2c993e11 e5941187
 harfbuzz/test/api/fonts/test_glyphs-glyf_colr_1_variable.ttf 0 greatest 221
- a15f6b09 48e8c45e c16571c0 e9aceb62 fa108e10 91827c8f e5941187
+ a15f6b09 48e8c45e c16571c0 9ec0753d fa108e10 91827c8f e5941187
 harfbuzz/test/api/fonts/test_glyphs-glyf_colr_1_variable.ttf 0 least 221
- 0de3d79b ef786822 c3937e06 66baa7e2 a9217f06 aa734d9f e5941187
+ 0de3d79b ef786822 c3937e06 75d4caf4 a9217f06 aa734d9f e5941187
 harfbuzz/test/api/fonts/varc-6868.ttf 0 default 10
  7d51062e
 harfbuzz/test/api/fonts/varc-6868.ttf 0 greatest 10

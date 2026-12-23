@@ -53,8 +53,8 @@ use crate::face::{Face, FaceInstance, Scratch};
 use crate::flatten::{self, Polygons};
 use crate::outline::{self, Command, IDENTITY, Point};
 use crate::paint::{
-    self, Affine, Color, ColorLine, Extend, Group, Images, Interpolation, Linear, MAX_SIDE, Mode,
-    Op, Paint, Radial, Shape, Space, Stop, Sweep, apply, multiply,
+    self, Affine, Color, ColorLine, Extend, Group, Images, Interpolation, Linear, Mode, Op, Paint,
+    Radial, Shape, Space, Stop, Sweep, apply, multiply,
 };
 use crate::raster::{FillRule, Raster, UNIT};
 use crate::tables::Tag;
@@ -203,7 +203,7 @@ pub fn render(
     let Some(mut compiled) = compile(instance, glyph, style, scratch)? else {
         return Ok(Rendered::Absent);
     };
-    let Some(area) = picture_area(compiled.extent)? else {
+    let Some(area) = picture_area(compiled.extent, style) else {
         return Ok(Rendered::Nothing);
     };
     let (ops, work) = (&compiled.ops, &mut compiled.work);
@@ -217,33 +217,23 @@ pub fn render(
     }))
 }
 
-/// The device pixels of the picture `extent` covers, `None` when it
-/// covers none or is unbounded, and [`paint::Error::Size`] past
-/// [`MAX_SIDE`] a side. O(1).
-fn picture_area(extent: Extent) -> Result<Option<Raster>, Error> {
-    let Extent::Rect([x0, y0, x1, y1]) = extent else {
-        return Ok(None);
+/// The device pixels of the picture of a glyph in `style` that covers
+/// `extent` ([`paint::picture_area`]), `None` when it covers none or is
+/// unbounded. O(1).
+fn picture_area(extent: Extent, style: &Style) -> Option<Raster> {
+    let Extent::Rect(painted) = extent else {
+        return None;
     };
-    let (left, top, right, bottom) = (x0.floor(), y0.floor(), x1.ceil(), y1.ceil());
-    let side = f64::from(MAX_SIDE);
-    if !(right - left <= side && bottom - top <= side) {
-        return Err(Error::Paint(paint::Error::Size));
-    }
-    Ok(Some(Raster {
-        x: left as i32,
-        y: top as i32,
-        width: (right - left) as u32,
-        height: (bottom - top) as u32,
-    }))
+    let ([x, y], half) = (style.phase, style.size / 2.0);
+    paint::picture_area(painted, [x + half, y - half].map(f64::from))
 }
 
 /// The most fill work any fill or clip of the `COLR` presentation of
 /// `glyph` in `style` takes, as [`render`] compiles it and as the paint
 /// pipeline counts it within the picture ([`paint::fill_work`]), without
 /// drawing it: 0 when it draws nothing, `None` when the face has none,
-/// and the limit's [`Error`] when the compilation or the picture's size
-/// passes one. O(as for [`render`]'s compilation, and each shape's points
-/// and lines).
+/// and the limit's [`Error`] when the compilation passes one. O(as for
+/// [`render`]'s compilation, and each shape's points and lines).
 pub fn fill_work(
     instance: &FaceInstance,
     glyph: u16,
@@ -253,7 +243,7 @@ pub fn fill_work(
     let Some(compiled) = compile(instance, glyph, style, scratch)? else {
         return Ok(None);
     };
-    Ok(Some(match picture_area(compiled.extent)? {
+    Ok(Some(match picture_area(compiled.extent, style) {
         Some(area) => paint::fill_work(&compiled.ops, area),
         None => 0,
     }))
@@ -274,7 +264,7 @@ pub fn picture_work(
     let Some(compiled) = compile(instance, glyph, style, scratch)? else {
         return Ok(None);
     };
-    Ok(Some(match picture_area(compiled.extent)? {
+    Ok(Some(match picture_area(compiled.extent, style) {
         Some(area) => paint::work(
             &compiled.ops,
             area,
