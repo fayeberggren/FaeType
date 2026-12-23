@@ -2998,6 +2998,7 @@ fn a_picture_of_one_colour_is_its_coverage_and_that_colour() {
     let red = Some([1.0, 0.0, 0.0, 1.0]);
     let rect = r#"<rect x="4.5" width="9" height="9.5""#;
     let defs = r##"<clipPath id="c"><circle cx="8" cy="8" r="6"/></clipPath>
+           <clipPath id="d"><circle r="9"/><circle cx="9" cy="9" r="3"/></clipPath>
            <mask id="m"><rect width="9" height="9" fill="white"/></mask>
            <linearGradient id="g"><stop stop-color="red"/><stop offset="1"/></linearGradient>
            <filter id="f"><feOffset dx="1"/></filter>"##;
@@ -3032,6 +3033,10 @@ fn a_picture_of_one_colour_is_its_coverage_and_that_colour() {
         (format!(r#"{rect} fill="url(#g)"/>"#), None),
         (
             format!(r#"{RED}<g mask="url(#m)">{rect} fill="red"/></g>"#),
+            None,
+        ),
+        (
+            format!(r#"{RED}<g clip-path="url(#d)">{rect} fill="red"/></g>"#),
             None,
         ),
         (

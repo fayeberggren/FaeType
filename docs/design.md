@@ -2883,8 +2883,8 @@ picture it gives as `render` does.
 
 | In the picture | One colour |
 |---|---|
-| Solid fills and strokes of the same colour, `currentColor` among them; semi-transparent ones; a group's opacity; a clip path | Yes. All but the first only say how much of the colour a pixel holds |
-| A second colour, in the area drawn or beside it; a gradient, pattern, or image; a mask, a filter, or a blend mode | No |
+| Solid fills and strokes of the same colour, `currentColor` among them; semi-transparent ones; a group's opacity; a clip path of one shape | Yes. All but the first only say how much of the colour a pixel holds |
+| A second colour, in the area drawn or beside it; a gradient, pattern, or image; a mask, a clip path of several shapes, a filter, or a blend mode | No |
 
 The coverage is the picture's alpha, bit for bit. Drawn in the picture's colour
 over an opaque ground it gives the picture to within a step of 255, and drawn in
