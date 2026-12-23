@@ -187,15 +187,7 @@ impl Paragraph {
         let paragraph_level =
             level.unwrap_or_else(|| first_strong_level(&original, 0..n, &matching));
 
-        let mut classes = original.clone();
-        let mut embedding = vec![paragraph_level; n];
-        explicit(
-            &mut classes,
-            &mut embedding,
-            &original,
-            &matching,
-            paragraph_level,
-        );
+        let (mut classes, embedding) = explicit(&original, &matching, paragraph_level);
         let mut levels = embedding.clone();
 
         // X10: the level runs of the characters X9 keeps, linked across
@@ -386,113 +378,86 @@ pub fn visual_order(levels: &[u8]) -> Vec<usize> {
     Vec::new()
 }
 
-/// X1–X9: explicit levels and overrides, leaving the classes X9 removes in
-/// place for the caller to skip. O(n).
+/// X1–X8: each character's class, an override's under one, and its level,
+/// both without meaning for the characters X9 removes. O(n).
 fn explicit(
-    classes: &mut [BidiClass],
-    levels: &mut [u8],
     original: &[BidiClass],
     matching: &[usize],
     paragraph_level: u8,
-) {
+) -> (Vec<BidiClass>, Vec<u8>) {
     use BidiClass::*;
-    let initial = Status {
+    let n = original.len();
+    let (mut classes, mut levels) = (original.to_vec(), vec![paragraph_level; n]);
+    let paragraph = Status {
         level: paragraph_level,
         override_class: None,
         isolate: false,
     };
-    let mut stack = vec![initial];
-    let mut overflow_isolates = 0usize;
-    let mut overflow_embeddings = 0usize;
-    for index in 0..classes.len() {
-        let top = *stack.last().expect("the stack keeps its first entry");
-        let class = original[index];
+    // The innermost embedding or isolate, or the paragraph, and those around
+    // it.
+    let (mut inner, mut around) = (paragraph, Vec::new());
+    let (mut overflow_isolates, mut overflow_embeddings) = (0usize, 0usize);
+    for (index, &class) in original.iter().enumerate() {
+        // What ends an embedding or isolate lies outside it.
         match class {
-            RLE | LRE | RLO | LRO => {
-                let level = if matches!(class, RLE | RLO) {
-                    (top.level + 1) | 1
-                } else {
-                    (top.level + 2) & !1
-                };
-                levels[index] = top.level;
-                if level <= MAX_DEPTH && overflow_isolates == 0 && overflow_embeddings == 0 {
-                    stack.push(Status {
-                        level,
-                        override_class: match class {
-                            RLO => Some(R),
-                            LRO => Some(L),
-                            _ => None,
-                        },
-                        isolate: false,
-                    });
-                } else if overflow_isolates == 0 {
-                    overflow_embeddings += 1;
-                }
-            }
-            RLI | LRI | FSI => {
-                levels[index] = top.level;
-                if let Some(class) = top.override_class {
-                    classes[index] = class;
-                }
-                let rtl = match class {
-                    RLI => true,
-                    LRI => false,
-                    _ => first_strong_level(original, index + 1..matching[index], matching) == 1,
-                };
-                let level = if rtl {
-                    (top.level + 1) | 1
-                } else {
-                    (top.level + 2) & !1
-                };
-                if level <= MAX_DEPTH && overflow_isolates == 0 && overflow_embeddings == 0 {
-                    stack.push(Status {
-                        level,
-                        override_class: None,
-                        isolate: true,
-                    });
-                } else {
-                    overflow_isolates += 1;
-                }
-            }
-            PDI => {
-                if overflow_isolates > 0 {
-                    overflow_isolates -= 1;
-                } else if matching[index] < matching.len() {
-                    overflow_embeddings = 0;
-                    while !stack.pop().expect("the initiator's entry").isolate {}
-                }
-                let top = *stack.last().expect("the stack keeps its first entry");
-                levels[index] = top.level;
-                if let Some(class) = top.override_class {
-                    classes[index] = class;
-                }
-            }
-            PDF => {
-                levels[index] = top.level;
-                if overflow_isolates == 0 {
-                    if overflow_embeddings > 0 {
-                        overflow_embeddings -= 1;
-                    } else if !top.isolate && stack.len() >= 2 {
-                        stack.pop();
-                    }
-                }
-            }
-            B => {
-                // X8: a paragraph separator ends every embedding.
-                levels[index] = paragraph_level;
-                stack.truncate(1);
-                overflow_isolates = 0;
+            PDI if overflow_isolates > 0 => overflow_isolates -= 1,
+            PDI if matching[index] < n => {
                 overflow_embeddings = 0;
-            }
-            BN => levels[index] = top.level,
-            _ => {
-                levels[index] = top.level;
-                if let Some(class) = top.override_class {
-                    classes[index] = class;
+                let mut ended = false;
+                while !ended {
+                    ended = inner.isolate;
+                    inner = around.pop().expect("what is around the isolate");
                 }
             }
+            PDF if overflow_isolates > 0 => {}
+            PDF if overflow_embeddings > 0 => overflow_embeddings -= 1,
+            PDF if !inner.isolate => inner = around.pop().unwrap_or(inner),
+            // X8: a paragraph separator ends them all.
+            B => {
+                (inner, overflow_isolates, overflow_embeddings) = (paragraph, 0, 0);
+                around.clear();
+            }
+            _ => {}
+        }
+        levels[index] = inner.level;
+        if let Some(class) = inner.override_class {
+            classes[index] = class;
+        }
+        // What starts one lies outside it too.
+        let (side, override_class) = match class {
+            LRE | LRI => (L, None),
+            RLE | RLI => (R, None),
+            LRO => (L, Some(L)),
+            RLO => (R, Some(R)),
+            FSI => {
+                let inside = index + 1..matching[index];
+                (
+                    direction(first_strong_level(original, inside, matching)),
+                    None,
+                )
+            }
+            _ => continue,
+        };
+        // The least level above that is of its side.
+        let level = match side {
+            R => (inner.level + 1) | 1,
+            _ => (inner.level + 2) & !1,
+        };
+        let isolate = isolate_initiator(class);
+        if level <= MAX_DEPTH && overflow_isolates == 0 && overflow_embeddings == 0 {
+            around.push(inner);
+            inner = Status {
+                level,
+                override_class,
+                isolate,
+            };
+        } else if isolate {
+            overflow_isolates += 1;
+        } else if overflow_isolates == 0 {
+            overflow_embeddings += 1;
         }
     }
+    (classes, levels)
 }
 
 /// What every isolating run sequence of a paragraph reads.
