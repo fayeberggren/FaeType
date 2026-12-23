@@ -3427,8 +3427,14 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   printable ASCII glyph of Comic Mono and Comic Neue, Regular and Bold, at 300
   to 600 px per em, on and off the pixel grid, drawn by `Tiling::draw`, equals
   its whole raster filled as one job by the scalar reference.
-- **Variations:** instances at axis extremes and named instances against
-  static masters where a family ships both.
+- **Variations:** each named instance of Source Sans 3's variable font, in
+  TrueType and in CFF2 outlines, against the static font that its makers build
+  of that weight, at 48 px. The static fonts round each point to a whole unit
+  and cut curves anew, so a pixel may differ by as much as moving an edge by 3
+  units, 1/1.000 em each, changes it: 36 of 255 steps. Advances may differ by a
+  unit. The test lists the characters that it leaves out, 2 of 1.614 in the
+  TrueType outlines and 104 in the CFF2 ones, whose points the variable font
+  itself puts elsewhere.
 - **GPU executor:** both kernels pass `spirv-val --target-env vulkan1.2`. An
   interpreter of the emitted SPIR-V, built for the tests, runs each sequence's
   plan and fails on races, out-of-bounds accesses, and operations that Vulkan

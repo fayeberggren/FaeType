@@ -44,6 +44,10 @@ name = "golden"
 harness = false
 
 [[test]]
+name = "masters"
+harness = false
+
+[[test]]
 name = "font_fuzz"
 harness = false
 

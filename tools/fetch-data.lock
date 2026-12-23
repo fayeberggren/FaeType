@@ -108,5 +108,6 @@ noto             git   fbe71b8489db71939ab646f91dd3fb6e8d9cdc82                 
 noto-cjk         git   f8d157532fbfaeda587e826d4cd5b21a49186f7c                          https://github.com/notofonts/noto-cjk  /Sans/LICENSE /Sans/SubsetOTF/KR/NotoSansKR-Regular.otf
 
 # Source Sans 3, upright: its variable font in CFF2 and TrueType outlines, for
-# tests/golden/.
-source-sans      git   6ff242b93a9b863cbe55a27630e0d2d26bcc11de                          https://github.com/adobe-fonts/source-sans  /LICENSE.md /VF/SourceSans3VF-Upright.*
+# tests/golden/, and the static font of each named instance in both, for
+# tests/masters.rs.
+source-sans      git   6ff242b93a9b863cbe55a27630e0d2d26bcc11de                          https://github.com/adobe-fonts/source-sans  /LICENSE.md /VF/SourceSans3VF-Upright.* /OTF/*.otf /TTF/*.ttf !/OTF/*It.otf !/TTF/*It.ttf
