@@ -26,16 +26,18 @@ use super::faces::Span;
 use super::itemize::{Presentation, is_own};
 use crate::tables::base::Baselines;
 
-/// A bidi paragraph, as shaping and breaking its items read it.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Source<'a> {
-    pub text: &'a str,
-    /// Its style spans, which partition it in order.
-    pub spans: &'a [Span],
+/// What shaping and breaking the items of a bidi paragraph read of it.
+#[derive(Clone, Debug)]
+pub(super) struct Source {
+    pub text: Box<str>,
+    /// Its style spans: they partition its text in order, none empty but
+    /// the last where it gives the empty line after the text its style.
+    /// Spans of one style never meet.
+    pub spans: Vec<Span>,
     /// Its embedding level.
     pub level: u8,
     /// Its break [`flags`](super::breaking::flags).
-    pub flags: &'a [u8],
+    pub flags: Vec<u8>,
 }
 
 /// An item: a range of one face, script, presentation, style span, and
@@ -378,7 +380,7 @@ impl Shapes {
             return self.push_tab(item, 0.0);
         }
         let run = Run {
-            text: source.text,
+            text: &source.text,
             range: item.range.clone(),
             script: item.script,
             language: &style.language,
@@ -804,13 +806,13 @@ mod tests {
             shaped: Shaped::default(),
         };
         let source = Source {
-            text,
-            spans: &[Span {
+            text: text.into(),
+            spans: vec![Span {
                 end: text.len(),
                 styled: Styled::new(&style, None),
             }],
             level: 0,
-            flags: &flags(text, false),
+            flags: flags(text, false),
         };
         let mut cache = ShapeCache::new();
         let mut shape = |item| {

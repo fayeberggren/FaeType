@@ -172,9 +172,10 @@ impl Draft {
     /// empty line after it keeps its own. O(range + spans).
     fn part(&mut self, paragraph: &Paragraph, range: Range<usize>) {
         let mut start = 0;
-        for span in &paragraph.spans {
+        for span in &paragraph.source.spans {
             if start <= range.end && span.end >= range.start {
-                self.text += &paragraph.text[start.max(range.start)..span.end.min(range.end)];
+                self.text +=
+                    &paragraph.source.text[start.max(range.start)..span.end.min(range.end)];
                 self.style(&span.styled);
             }
             start = span.end;
@@ -335,9 +336,9 @@ impl ParagraphLayout {
         }
         draft.new_text(text, spans);
         if let Some((before, last)) = holding(range.end) {
-            end = before.bytes + last.text.len();
+            end = before.bytes + last.source.text.len();
             if range.end < bytes || spans.is_empty() {
-                draft.part(last, range.end - before.bytes..last.text.len());
+                draft.part(last, range.end - before.bytes..last.source.text.len());
             }
         }
         let width = self.width();
@@ -354,7 +355,7 @@ impl ParagraphLayout {
         if kept || paragraphs.iter().any(holds_tab) {
             let first = before.seek(|_| true).next();
             let first = first.map_or(&paragraphs[0], |(_, first)| first);
-            let styled = &first.spans[0].styled;
+            let styled = &first.source.spans[0].styled;
             tabs = TabStops::new(cache, &styled.style, styled.faces.first.as_ref());
         }
         let all = kept && tabs != self.measure.tabs || self.max_lines.is_some();
@@ -363,7 +364,7 @@ impl ParagraphLayout {
             let mut following = after.sum().bytes;
             for paragraph in paragraphs.iter_mut().rev() {
                 paragraph.break_lines(cache, &self.measure, usize::MAX, following);
-                following += paragraph.text.len();
+                following += paragraph.source.text.len();
             }
         }
         let (top, edited) = (before.sum().height, Tree::new(paragraphs));
@@ -415,7 +416,7 @@ impl ParagraphLayout {
         let mut after = self.paragraphs.sum().bytes;
         self.truncated = false;
         self.paragraphs.update(&mut |paragraph| {
-            after -= paragraph.text.len();
+            after -= paragraph.source.text.len();
             self.truncated |= paragraph.break_lines(cache, &self.measure, limit, after);
             limit -= paragraph.rows.len();
         });

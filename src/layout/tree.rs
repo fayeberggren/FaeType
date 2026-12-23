@@ -231,7 +231,7 @@ mod tests {
             for (index, text) in texts.iter().enumerate() {
                 let found = tree.seek(|end| end.bytes > start).next();
                 let (before, paragraph) = found.expect("a paragraph");
-                assert_eq!((before.bytes, &*paragraph.text), (start, *text));
+                assert_eq!((before.bytes, &*paragraph.source.text), (start, *text));
                 if index % 100 == 0 {
                     let (before, after) = tree.split(start);
                     assert_eq!(before.sum().bytes, start);
@@ -240,7 +240,9 @@ mod tests {
                 }
                 start += text.len();
             }
-            let all = tree.seek(|_| true).map(|(_, paragraph)| &*paragraph.text);
+            let all = tree
+                .seek(|_| true)
+                .map(|(_, paragraph)| &*paragraph.source.text);
             assert!(all.eq(texts.iter().copied()));
         }
     }

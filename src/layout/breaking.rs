@@ -214,7 +214,7 @@ impl Piece {
 /// through.
 pub(super) struct Breaker<'a> {
     pub cache: &'a mut ShapeCache,
-    source: Source<'a>,
+    source: &'a Source,
     /// The shaping of the paragraph's items, and the [`Reach`] of their
     /// clusters.
     own: &'a Shapes,
@@ -245,7 +245,7 @@ impl<'a> Breaker<'a> {
     ) -> Breaker<'a> {
         Breaker {
             cache,
-            source: paragraph.source(),
+            source: &paragraph.source,
             own: &paragraph.shapes,
             reach: &paragraph.reach,
             kept: (0, 0),
@@ -297,7 +297,7 @@ impl<'a> Breaker<'a> {
             .or_else(|| self.last_fitting(&ends, At::Anywhere, out))
             .unwrap_or_else(|| {
                 let rest = self.own.clusters[first + 1..self.reach.stop(first)].iter();
-                let shows = |cluster: &&Cluster| shows(self.source.text, cluster);
+                let shows = |cluster: &&Cluster| shows(&self.source.text, cluster);
                 let hidden = rest.clone().take_while(|c| !shows(c)).count();
                 let hanging = rest.skip(hidden).take_while(|c| c.kind.hangs());
                 let next = first + 1 + hidden + hanging.count();
@@ -555,7 +555,7 @@ impl<'a> Breaker<'a> {
                 Piece::last(self.cut)
             } else if self.cuts(from, to) {
                 let range = self.cluster(from).range().start..self.cluster(to - 1).range().end;
-                self.cut.shape(self.cache, &self.source, item.part(range));
+                self.cut.shape(self.cache, self.source, item.part(range));
                 Piece::last(self.cut)
             } else {
                 Piece {

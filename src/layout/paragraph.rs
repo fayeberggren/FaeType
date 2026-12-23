@@ -20,19 +20,11 @@ use super::tree::Extent;
 
 #[derive(Clone, Debug)]
 pub(super) struct Paragraph {
-    pub text: Box<str>,
-    /// Its style spans: they partition its text in order, none empty but
-    /// the last where it gives the empty line after the text its style.
-    /// Spans of one style never meet.
-    pub spans: Vec<Span>,
-    /// Its embedding level.
-    pub level: u8,
+    pub source: Source,
     /// Its clusters' levels as one line, after L1, which a line's end changes
     /// only by resetting the clusters it ends with that L1 resets there: the
     /// runs of one level, each up to the byte offset it names.
     pub levels: Vec<(usize, u8)>,
-    /// Its break [`flags`](breaking::flags).
-    flags: Vec<u8>,
     /// Its items and their clusters, and what breaking reads of them.
     pub shapes: Shapes,
     pub reach: Reach,
@@ -114,43 +106,31 @@ impl Paragraph {
         let chinese_or_japanese = languages.all(|tag| has_language(tag, &["zh", "ja"]));
         let flags = breaking::flags(text, chinese_or_japanese);
         let items = itemizer.items(text, &spans, &bidi.levels, &flags);
-        let mut metrics = |item: &Item| itemizer.metrics(item, &spans[item.span].styled);
+        let source = Source {
+            text: text.into(),
+            spans,
+            level: bidi.level,
+            flags,
+        };
+        let mut metrics = |item: &Item| itemizer.metrics(item, &source.spans[item.span].styled);
         let baselines =
             dominant(&items).map_or_else(Baselines::default, |item| metrics(item).baselines);
-        let source = Source {
-            text,
-            spans: &spans,
-            level: bidi.level,
-            flags: &flags,
-        };
-        let graphemes = flags.iter().filter(|&&flag| flag & GRAPHEME != 0).count();
+        let flags = source.flags.iter();
+        let graphemes = flags.filter(|&&flag| flag & GRAPHEME != 0).count();
         let mut shapes = Shapes::with_capacity(graphemes - 1);
         for mut item in items {
             item.setting = metrics(&item).on(&baselines);
             shapes.shape(cache, &source, item);
         }
         Paragraph {
-            level: bidi.level,
-            levels: level_runs(text, &bidi, &flags),
-            reach: Reach::new(&shapes, &flags),
-            text: text.into(),
-            spans,
-            flags,
+            levels: level_runs(text, &bidi, &source.flags),
+            reach: Reach::new(&shapes, &source.flags),
+            source,
             shapes,
             baselines,
             cut: Shapes::with_capacity(0),
             rows: Vec::new(),
             segments: Vec::new(),
-        }
-    }
-
-    /// Its text and what shaping and breaking read of it. O(1).
-    pub fn source(&self) -> Source<'_> {
-        Source {
-            text: &self.text,
-            spans: &self.spans,
-            level: self.level,
-            flags: &self.flags,
         }
     }
 
@@ -179,7 +159,7 @@ impl Paragraph {
         cut.truncate(0, 0);
         segments.clear();
         rows.clear();
-        let (len, count) = (self.text.len(), self.shapes.count());
+        let (len, count) = (self.source.text.len(), self.shapes.count());
         let mut breaker = Breaker::new(cache, self, &mut cut, measure);
         let mut pieces = Vec::new();
         let (mut top, mut first, mut truncated) = (0.0, 0, false);
@@ -199,7 +179,7 @@ impl Paragraph {
             rows.push(row);
             first = next;
         }
-        let last = self.text.chars().next_back();
+        let last = self.source.text.chars().next_back();
         let ended = last.is_none_or(|c| is_break(props::get(c)));
         if after == 0 && ended && !truncated && rows.len() < limit {
             rows.push(Row::empty(len, self.after().metrics, top, segments.len()));
@@ -211,18 +191,16 @@ impl Paragraph {
     /// What the first face of its last span gives an empty line after its text,
     /// which has no items, in Common script. O(as for [`ScriptMetrics::new`]).
     pub fn after(&self) -> ScriptMetrics {
-        self.spans
-            .last()
-            .map_or_else(ScriptMetrics::default, |span| {
-                let styled = &span.styled;
-                ScriptMetrics::new(styled.faces.first.as_ref(), Script::Common, &styled.style)
-            })
+        let last = self.source.spans.last();
+        last.map_or_else(ScriptMetrics::default, |Span { styled, .. }| {
+            ScriptMetrics::new(styled.faces.first.as_ref(), Script::Common, &styled.style)
+        })
     }
 
     /// What it adds to the layout. O(lines).
     pub fn extent(&self) -> Extent {
         Extent {
-            bytes: self.text.len(),
+            bytes: self.source.text.len(),
             rows: self.rows.len(),
             height: self.rows.last().map_or(0.0, Row::bottom),
             content: self.rows.iter().map(|row| row.content).fold(0.0, f32::max),

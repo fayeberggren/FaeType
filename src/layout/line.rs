@@ -16,7 +16,7 @@ use crate::unicode::props;
 use super::breaking::{Broken, Piece};
 use super::itemize::Presentation;
 use super::paragraph::Paragraph;
-use super::shaped::{Cluster, Item, Kind, Shapes, on_grid, opens, pixels};
+use super::shaped::{Cluster, Item, Kind, Shapes, Source, on_grid, opens, pixels};
 use super::{Align, ParagraphLayout, Style};
 
 /// A glyph placed in the layout.
@@ -388,7 +388,7 @@ impl<'a> Line<'a> {
         let top = above + row.top;
         Line {
             range: start + row.range.start..start + row.range.end,
-            level: paragraph.level,
+            level: paragraph.source.level,
             top: top as f32,
             baseline: (top + f64::from(line_gap) / 2.0 + f64::from(ascent)) as f32,
             ascent,
@@ -399,7 +399,7 @@ impl<'a> Line<'a> {
             } else {
                 paragraph.baselines
             },
-            x: row.align(layout.align, layout.width(), paragraph.level),
+            x: row.align(layout.align, layout.width(), paragraph.source.level),
             width: row.width,
             hard_break: row.hard_break,
             paragraph,
@@ -445,9 +445,9 @@ impl<'a> Line<'a> {
             let first = placed.cluster(placed.clusters().start);
             (draws && first.kind != Kind::Break).then(|| GlyphRun {
                 face,
-                size: pixels(&paragraph.spans[item.span].styled.style),
+                size: pixels(&paragraph.source.spans[item.span].styled.style),
                 presentation: item.presentation,
-                style: &paragraph.spans[placed.segment.span].styled.style,
+                style: &paragraph.source.spans[placed.segment.span].styled.style,
                 level: placed.segment.level,
                 placed,
                 baseline,
@@ -573,13 +573,10 @@ pub(super) fn place(
     top: f64,
     segments: &mut Vec<Segment>,
 ) -> Row {
-    let Paragraph {
-        text,
-        spans,
-        level,
-        levels,
-        ..
-    } = context.paragraph;
+    let Paragraph { source, levels, .. } = context.paragraph;
+    let Source {
+        text, spans, level, ..
+    } = source;
     let shapes = |piece: &Piece| piece.shapes(&context.paragraph.shapes, context.cut);
     let metrics = pieces.iter().fold([0.0f32; 3], |max, piece| {
         let m = shapes(piece).items[piece.item].setting.metrics;
