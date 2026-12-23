@@ -205,7 +205,7 @@ pub(crate) fn face(extra: &[(&[u8; 4], Vec<u8>)]) -> FaceInstance {
 }
 
 /// A face of upem 1.000 holding `glyphs`, each advancing 500 units, with
-/// `extra` tables.
+/// `extra` tables, which take the place of its own.
 pub(crate) fn face_of(glyphs: &[Vec<u8>], extra: &[(&[u8; 4], Vec<u8>)]) -> FaceInstance {
     let count = glyphs.len() as u16;
     let (glyf, loca, hmtx) = tables(glyphs);
@@ -243,6 +243,7 @@ pub(crate) fn face_of(glyphs: &[Vec<u8>], extra: &[(&[u8; 4], Vec<u8>)]) -> Face
         (b"loca", loca),
         (b"maxp", maxp.0),
     ];
+    list.retain(|(tag, _)| extra.iter().all(|(own, _)| own != tag));
     list.extend(extra.iter().cloned());
     list.sort_by_key(|(tag, _)| **tag);
     let data = sfnt(0x0001_0000, &list);

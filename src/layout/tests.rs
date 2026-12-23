@@ -503,6 +503,16 @@ fn unsafe_breaks_reshape_both_pieces() {
 /// order and a ligature of the glyphs `whole`, each advancing half an em;
 /// with `caret` font units from the left as the ligature's caret in `GDEF`.
 fn ligature_face(characters: &[char], whole: &[u16], caret: Option<u16>) -> FaceInstance {
+    ligature_face_of(500, characters, whole, caret)
+}
+
+/// The same with a ligature that advances `advance` thousandths of an em.
+fn ligature_face_of(
+    advance: u16,
+    characters: &[char],
+    whole: &[u16],
+    caret: Option<u16>,
+) -> FaceInstance {
     let count = characters.len() as u16;
     let mut groups: Vec<(char, char, u32)> =
         (1..).zip(characters).map(|(g, &c)| (c, c, g)).collect();
@@ -527,7 +537,13 @@ fn ligature_face(characters: &[char], whole: &[u16], caret: Option<u16>) -> Face
     gsub.extend([1, 14 + 2 * length, 1, 8, 1, 4, count + 1, length]);
     gsub.extend(&whole[1..]);
     gsub.extend([1, 1, whole[0]]);
-    let mut tables = vec![(b"cmap", cmap(&groups)), (b"GSUB", bytes(&gsub))];
+    let mut hmtx = [500, 0].repeat(characters.len() + 1);
+    hmtx.extend([advance, 0]);
+    let mut tables = vec![
+        (b"cmap", cmap(&groups)),
+        (b"GSUB", bytes(&gsub)),
+        (b"hmtx", bytes(&hmtx)),
+    ];
     if let Some(caret) = caret {
         // The header, the ligature caret list with one ligature of one
         // caret, and the coverage.
@@ -645,6 +661,19 @@ fn a_line_that_overflows_once_the_work_is_spent_says_so() {
     for line in layout.lines() {
         assert!(line.content_width() >= line.width);
     }
+}
+
+#[test]
+fn an_ellipsis_stands_for_text() {
+    // Fifty letters draw as one as wide as eight. The first line takes eight, and
+    // to find where the second ends takes the rest of the work. By their own
+    // advance alone all others then fit, and an ellipsis with them.
+    let face = ligature_face_of(4100, &['a'], &[1; 50], None);
+    let layout = small(&"a".repeat(50), &face, 40.0, Some(2));
+    let last = layout.lines().last().expect("two lines");
+    let clusters = last.runs().flat_map(|run| run.glyphs()).map(|g| g.cluster);
+    assert!(clusters.eq(8..50));
+    assert!(!layout.truncated());
 }
 
 #[test]

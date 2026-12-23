@@ -222,9 +222,9 @@ impl Paragraph {
         let (mut top, mut first, mut truncated) = (0.0, 0, false);
         while first < count && rows.len() < limit {
             let (next, mut broken) = breaker.line(first, &mut pieces);
-            truncated = rows.len() + 1 == limit && broken.range.end < len + after;
-            if truncated {
-                broken = breaker.truncate(first, &self.frame, len + after, &mut pieces);
+            if rows.len() + 1 == limit && broken.range.end < len + after {
+                (broken, truncated) =
+                    breaker.truncate(first, &self.frame, len + after, &mut pieces);
             }
             let context = line::Context {
                 paragraph: self,

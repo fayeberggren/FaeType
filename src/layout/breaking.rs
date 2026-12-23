@@ -516,7 +516,9 @@ impl<'a> Breaker<'a> {
     /// does not fit. Then the ellipsis, at the paragraph's level and in its
     /// `frame`, which stands for the text after them, so the line runs to the
     /// text's end, byte offset `end`. On a vertical line it is turned (UAX #50).
-    /// Its pieces are put in `out`. O(log c) for the paragraph's c clusters, plus
+    /// Its pieces are put in `out`. And whether it hides text: all of it can fit
+    /// where `work` was spent since [`Breaker::line`] found an end, and then has
+    /// no ellipsis. O(log c) for the paragraph's c clusters, plus
     /// [`Breaker::last_fitting`] and the ellipsis's shaping.
     pub fn truncate(
         &mut self,
@@ -524,7 +526,7 @@ impl<'a> Breaker<'a> {
         frame: &Frame,
         end: usize,
         out: &mut Vec<Piece>,
-    ) -> Broken {
+    ) -> (Broken, bool) {
         let start = self.cluster(first).range().start;
         let span = &self.source.spans;
         let span = span.partition_point(|span| span.end <= start);
@@ -559,14 +561,18 @@ impl<'a> Breaker<'a> {
         } else {
             self.pieces(first, first, out);
         }
-        self.cut.push_ellipsis(item, alone);
-        out.push(Piece::last(self.cut));
-        Broken {
+        let hides = !item.range.is_empty();
+        if hides {
+            self.cut.push_ellipsis(item, alone);
+            out.push(Piece::last(self.cut));
+        }
+        let broken = Broken {
             range: start..end,
             indent: self.start,
             room,
             hard: true,
-        }
+        };
+        (broken, hides)
     }
 
     /// Whether cluster `k` is a separator, is hidden, or holds only white space
