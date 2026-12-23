@@ -2569,10 +2569,11 @@ an area of any size.
 - 1 more for each pixel of a gradient that repeats or reflects, and
   ⌊log₂ (n + 2) / 4⌋ more for its n stops, none for up to 13;
 - the pixels of a filter primitive's result, once and once more for each input,
-  or twice more for two mixed under a blend mode; 1 for each four sums of nine
-  values that a [blur](#svg) takes, 2 to 9 a pixel in all four components; and
-  the pixels converted between linear light and sRGB-encoded values, as an input
-  or as the filter's result;
+  or twice more for two mixed under a blend mode; for an offset by a fraction of
+  a pixel, which adds up to four moved images, once more along one axis and three
+  times more along both; 1 for each four sums of nine values that a [blur](#svg)
+  takes, 2 to 9 a pixel in all four components; and the pixels converted between
+  linear light and sRGB-encoded values, as an input or as the filter's result;
 - 8 for each cell that the walk of a coverage line crosses, but for horizontal
   lines, and 1 for each line in each band of 32 rows after the first.
 

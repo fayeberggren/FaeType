@@ -25,11 +25,12 @@
 //!
 //! Against the picture's work limit, in whole blocks of eight pixels, each
 //! primitive charges its result's pixels once for the result and once for each
-//! input, mixing two under a blend mode counting as a group's composite does;
-//! a blur one more for each four sums of nine values it takes; and an image
-//! converted into another space once. Each image held charges its bytes
-//! against the memory limit until its last reader has run, and a blur those it
-//! works in while it does.
+//! input, mixing two under a blend mode counting as a group's composite does,
+//! and moving one by a fraction of a pixel once for each of the up to four
+//! images it adds; a blur one more for each four sums of nine values it takes;
+//! and an image converted into another space once. Each image held charges its
+//! bytes against the memory limit until its last reader has run, and a blur
+//! those it works in while it does.
 
 use super::blend::Mode;
 use super::blur::{Blur, Pass};
@@ -410,9 +411,13 @@ impl Canvas {
                     space: primitive.space,
                 }
             } else {
-                // Mixing its inputs into its result, and reading each.
+                // Mixing its inputs into its result, up to four times one that
+                // moves by a fraction of a pixel, and reading each.
                 let mix = match primitive.kind {
                     Kind::Blend { mode, .. } => mode.work(),
+                    Kind::Offset { offset, .. } | Kind::DropShadow { offset, .. } => {
+                        steps(offset).count() as u64
+                    }
                     _ => 1,
                 };
                 let count = mix + inputs(&primitive.kind).len() as u64;

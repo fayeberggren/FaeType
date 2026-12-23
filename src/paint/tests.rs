@@ -1822,10 +1822,11 @@ fn filters_charge_the_work_and_the_memory_they_take() {
     use filter::{Input, Kind, Operator};
     let (input, last) = (Input::Source, Input::Result(0));
     let blur = |sigma| Kind::Blur { input, sigma };
-    let shadow = |input, sigma| Kind::DropShadow {
+    let moved = |offset| Kind::Offset { input, offset };
+    let shadow = |input, sigma, offset| Kind::DropShadow {
         input,
         sigma,
-        offset: [0.0; 2],
+        offset,
         color: [0.1, 0.2, 0.3, 0.8],
     };
     let flood = Kind::Flood {
@@ -1834,11 +1835,16 @@ fn filters_charge_the_work_and_the_memory_they_take() {
     let two = |second| vec![flood.clone(), second];
     // For each pixel: the picture's and the group's composite; the layer's
     // and its fill's where the filter reads it; for each primitive its
-    // result's, 2 where it blends, and one more an input; and one where it
-    // turns the flood, in sRGB-encoded values, into linear light.
+    // result's, 2 where it blends, or 2 or 4 where it moves an image by a
+    // fraction of a pixel, and one more an input; and one where it turns the
+    // flood, in sRGB-encoded values, into linear light.
     let cases = [
         (vec![flood.clone()], 2 + 1 + 1),
         (vec![blur([0.0; 2])], 4 + 2),
+        (vec![moved([1.0, 0.0])], 4 + 2),
+        (vec![moved([0.5, 0.0])], 4 + 3),
+        (vec![moved([0.5, 0.25])], 4 + 5),
+        (vec![shadow(input, [0.0; 2], [0.5, 0.25])], 4 + 5),
         (two(Kind::Pass { input: last }), 2 + 1 + 2 + 1),
         (
             two(Kind::Composite {
@@ -1879,7 +1885,10 @@ fn filters_charge_the_work_and_the_memory_they_take() {
         ([0.8, 1.5], 49 * 64 + 32 * 64 * 2),
     ];
     for (sigma, sums) in sums {
-        for (kind, sums) in [(blur(sigma), sums), (shadow(input, sigma), sums / 4)] {
+        for (kind, sums) in [
+            (blur(sigma), sums),
+            (shadow(input, sigma, [0.0; 2]), sums / 4),
+        ] {
             let ops = filter_ops(32, vec![kind]);
             let work = work(&ops, area(32, 32), Space::Linear, SIZE, 0);
             let rest = plan::reading(&ops) + (4 + 2) * 32 * 32;
@@ -1889,8 +1898,8 @@ fn filters_charge_the_work_and_the_memory_they_take() {
     let count = |side, kinds| parts(&filter_ops(side, kinds), area(side, side));
     // A drop shadow frees its shadow: 1.024² images take 16 MiB each, and
     // each primitive of a chain holds three of them.
-    let mut chain = vec![shadow(input, [0.0; 2])];
-    chain.extend((0..4).map(|i| shadow(Input::Result(i), [0.0; 2])));
+    let mut chain = vec![shadow(input, [0.0; 2], [0.0; 2])];
+    chain.extend((0..4).map(|i| shadow(Input::Result(i), [0.0; 2], [0.0; 2])));
     assert_eq!(count(1024, chain), Ok(1));
 }
 
