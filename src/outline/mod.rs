@@ -100,6 +100,17 @@ pub struct Mapping {
 }
 
 impl Mapping {
+    /// `transform` for the coordinates of a font of `units_per_em`, moved by
+    /// nothing. O(1).
+    fn new(transform: Transform, units_per_em: u16) -> Mapping {
+        Mapping {
+            identity: transform.map(f32::to_bits) == IDENTITY.map(f32::to_bits),
+            transform,
+            limit: limit(units_per_em),
+            offset: [0.0, 0.0],
+        }
+    }
+
     /// `p` moved, clamped, and transformed. O(1).
     #[inline(always)]
     pub fn map(&self, p: Point) -> Point {
@@ -176,12 +187,7 @@ impl<'a> Pen<'a> {
     pub fn new(out: &'a mut Vec<Command>, transform: Transform, units_per_em: u16) -> Pen<'a> {
         Pen {
             out,
-            mapping: Mapping {
-                identity: transform.map(f32::to_bits) == IDENTITY.map(f32::to_bits),
-                transform,
-                limit: limit(units_per_em),
-                offset: [0.0, 0.0],
-            },
+            mapping: Mapping::new(transform, units_per_em),
             open: false,
         }
     }
@@ -361,45 +367,24 @@ impl FlattenMap {
     /// O(1).
     #[inline]
     pub(crate) fn new(transform: Transform, units_per_em: u16) -> Option<Self> {
-        let limit = limit(units_per_em);
-        let mapping = Mapping {
-            identity: transform.map(f32::to_bits) == IDENTITY.map(f32::to_bits),
-            transform,
-            limit,
-            offset: [0.0, 0.0],
+        let mapping = Mapping::new(transform, units_per_em);
+        let limit = f64::from(mapping.limit);
+        let [a, b, c, d, e, f] = transform;
+        let bound = |x: f32, y: f32, offset: f32| {
+            let [x, y, offset] = [x, y, offset].map(|v| f64::from(v).abs());
+            x * limit + y * limit + offset
         };
-        let diagonal = transform[1].to_bits() == 0 && transform[2].to_bits() == 0;
-        let lim = f64::from(limit);
-        let bound_x = f64::from(transform[0]).abs() * lim
-            + f64::from(transform[2]).abs() * lim
-            + f64::from(transform[4]).abs();
-        let bound_y = f64::from(transform[1]).abs() * lim
-            + f64::from(transform[3]).abs() * lim
-            + f64::from(transform[5]).abs();
-        if !(bound_x <= 4_000_000.0 && bound_y <= 4_000_000.0) {
+        if !(bound(a, c, e) <= 4_000_000.0 && bound(b, d, f) <= 4_000_000.0) {
             return None;
         }
-        let normal_or_zero = |v: f32| v == 0.0 || v.abs() >= MIN_PREMULT;
-        let premult_units = if diagonal
-            && normal_or_zero(transform[0])
-            && normal_or_zero(transform[3])
-            && normal_or_zero(transform[4])
-            && normal_or_zero(transform[5])
-        {
-            let unit = UNIT as f32;
-            Some([
-                transform[0] * unit,
-                transform[3] * unit,
-                transform[4] * unit,
-                transform[5] * unit,
-            ])
-        } else {
-            None
-        };
+        let diagonal = b.to_bits() == 0 && c.to_bits() == 0;
+        let units = [a, d, e, f];
+        let exact = |v: &f32| *v == 0.0 || v.abs() >= MIN_PREMULT;
         Some(Self {
             mapping,
             diagonal,
-            premult_units,
+            premult_units: (diagonal && units.iter().all(exact))
+                .then(|| units.map(|v| v * UNIT as f32)),
         })
     }
 
