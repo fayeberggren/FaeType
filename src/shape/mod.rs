@@ -27,7 +27,7 @@
 //!   and digits (`run.md`, Directions);
 //! - where a rule changes a glyph behind its input, after it has deleted one of
 //!   the input (N5 of `engine.md`);
-//! - where the table `kern` finds a mark at the start of a piece (Q3 of
+//! - where the table `kern` finds a mark at the left end of a piece (Q3 of
 //!   `engine.md`);
 //! - in a run that spends its work.
 
