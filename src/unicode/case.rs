@@ -15,20 +15,29 @@ use super::segment;
 
 /// The full lowercase mapping of `text` (Unicode, R2). O(n).
 pub fn to_lowercase(text: &str, language: &str) -> String {
-    map(text, language, Kind::Lower, None)
+    map(text, language, |_, _| Some(Kind::Lower))
 }
 
 /// The full uppercase mapping of `text` (Unicode, R1). O(n).
 pub fn to_uppercase(text: &str, language: &str) -> String {
-    map(text, language, Kind::Upper, None)
+    map(text, language, |_, _| Some(Kind::Upper))
 }
 
 /// The full titlecase mapping of `text` (Unicode, R3): in each word of UAX
 /// #29, the first cased character to titlecase and the rest of the word to
 /// lowercase. O(n).
 pub fn to_titlecase(text: &str, language: &str) -> String {
-    let words: Vec<usize> = segment::words(text).collect();
-    map(text, language, Kind::Lower, Some(&words))
+    let mut words = segment::words(text).peekable();
+    let mut titled = true;
+    map(text, language, |at, c| {
+        titled &= words.next_if_eq(&at).is_none();
+        if titled {
+            return Some(Kind::Lower);
+        }
+        // Before its first cased character, a word stays as it is.
+        titled = props::get(c).cased;
+        titled.then_some(Kind::Title)
+    })
 }
 
 /// The full case folding of `text` (Unicode, R4), with the Turkic foldings
@@ -46,8 +55,8 @@ pub fn fold(text: &str, language: &str) -> String {
     out
 }
 
-/// Which mapping a pass applies.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Which mapping a character takes.
+#[derive(Clone, Copy)]
 enum Kind {
     Lower,
     Upper,
@@ -104,30 +113,16 @@ fn holds(condition: Condition, text: &str, at: usize) -> bool {
     }
 }
 
-/// Maps every character by `kind`; with `words`, the word boundaries,
-/// titlecases the first cased character of each word and maps the rest of
-/// the word by `kind`. O(n).
-fn map(text: &str, tag: &str, kind: Kind, words: Option<&[usize]>) -> String {
+/// Maps each character by what `kind` gives for its offset and itself, or
+/// keeps it where that is nothing. O(n) for n characters, plus `kind` for
+/// each.
+fn map(text: &str, tag: &str, mut kind: impl FnMut(usize, char) -> Option<Kind>) -> String {
     let language = parse(tag);
     let mut out = String::with_capacity(text.len());
-    let mut boundaries = words.unwrap_or(&[]).iter().peekable();
-    let mut titled = true;
     for (at, c) in text.char_indices() {
-        if boundaries.next_if(|&&boundary| boundary == at).is_some() {
-            titled = false;
-        }
-        let properties = props::get(c);
-        let kind = match words {
-            // Before a word's first cased character, text stays as it is.
-            Some(_) if !titled && !properties.cased => {
-                out.push(c);
-                continue;
-            }
-            Some(_) if !titled => {
-                titled = true;
-                Kind::Title
-            }
-            _ => kind,
+        let Some(kind) = kind(at, c) else {
+            out.push(c);
+            continue;
         };
         let special = SPECIAL.iter().find(|special| {
             special.c == c
@@ -143,7 +138,7 @@ fn map(text: &str, tag: &str, kind: Kind, words: Option<&[usize]>) -> String {
                 Kind::Title => special.title,
             }),
             None => {
-                let case = &CASES[properties.case as usize];
+                let case = &CASES[props::get(c).case as usize];
                 let mapping = match kind {
                     Kind::Lower => case.lower,
                     Kind::Upper => case.upper,
