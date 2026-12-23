@@ -23,7 +23,7 @@ use crate::unicode::props::{
 use super::Style;
 use super::breaking::GRAPHEME;
 use super::faces::Span;
-use super::itemize::Presentation;
+use super::itemize::{Presentation, is_own};
 use crate::tables::base::Baselines;
 
 /// A bidi paragraph, as shaping and breaking its items read it.
@@ -156,17 +156,11 @@ impl Item {
 /// The dominant run of a paragraph whose items are `items`, whose baselines
 /// are its baseline table, as OpenType's `BASE` defines baselines relative to
 /// one run of one script at one size: its first item with a face and a script
-/// other than Common, Inherited, and Unknown, else its first with a face.
-/// O(items).
+/// of its own ([`is_own`]), else its first with a face. O(items).
 pub(super) fn dominant(items: &[Item]) -> Option<&Item> {
-    let real = |item: &&Item| {
-        !matches!(
-            item.script,
-            Script::Common | Script::Inherited | Script::Unknown
-        )
-    };
-    let with_face = || items.iter().filter(|item| item.face.is_some());
-    with_face().find(real).or_else(|| with_face().next())
+    let mut with_face = items.iter().filter(|item| item.face.is_some());
+    let own = with_face.clone().find(|item| is_own(item.script));
+    own.or_else(|| with_face.next())
 }
 
 /// What a cluster's characters are, for line breaking.

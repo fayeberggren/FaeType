@@ -72,6 +72,12 @@ enum Order {
     Chain,
 }
 
+/// Whether `script` is one of its own, which common and inherited characters
+/// around its characters take. O(1).
+pub(super) fn is_own(script: Script) -> bool {
+    !matches!(script, Script::Common | Script::Inherited | Script::Unknown)
+}
+
 /// Whether `face` draws `c`: maps it, or `c` draws nothing (what shaping
 /// hides, a tab, or a separator) or is a space the face's U+0020 draws.
 /// O(log s).
@@ -295,11 +301,7 @@ impl<'a> Itemizer<'a> {
         let Itemizer {
             resolver, found, ..
         } = self;
-        let own = |c: char| {
-            let script = props::get(c).script;
-            let none = matches!(script, Script::Common | Script::Inherited | Script::Unknown);
-            (!none).then_some(script)
-        };
+        let own = |c: char| Some(props::get(c).script).filter(|&script| is_own(script));
         let mut script = text.chars().find_map(own).unwrap_or(Script::Common);
         let mut items: Vec<Item> = Vec::new();
         // The current span, and whether it shapes like the run's first, `first`.
