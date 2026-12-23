@@ -2946,8 +2946,9 @@ read as transparent.
 - Blurs are Gaussian (below).
 - Offsets are whole device pixels, and regions round as resvg rounds them. A
   region may have any size ([Limits of a picture](#limits-of-a-picture)).
-- Under a rotation or skew, filters run in the space that the transform's
-  column lengths scale to, and the result draws as an image.
+- Under a rotation, skew, or flip, filters run in an image whose pixels lie along
+  the axes of user space, as many for a unit as the unit is long on the device.
+  That image then draws where the element stands.
 
 **Blurs.** `feGaussianBlur` and the shadow of `feDropShadow` convolve
 premultiplied colours, along each axis on its own, with the Gaussian's values at

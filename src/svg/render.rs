@@ -24,9 +24,9 @@
 //! does not resolve leaves the element unfiltered, as Filter Effects
 //! states, and a filter without primitives hides it.
 //!
-//! Under a rotation, skew, or flip, an element's filters run in a space
-//! that only scales, into an image of what the drawn pixels show of the
-//! filter region, which then draws under the rest of the transform.
+//! Under a rotation, skew, or flip, an element's filters run in an image
+//! of what the drawn pixels show of the filter region, whose pixels lie
+//! along the axes of user space, and which then draws in its place.
 
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -479,11 +479,12 @@ struct Filtering {
     image: Option<FilteredImage>,
 }
 
-/// An image filtered content draws into, in a space that only scales.
+/// An image filtered content draws into, its pixels along the axes of user
+/// space.
 struct FilteredImage {
-    /// From that space to device pixels.
+    /// From its pixels to the device's.
     placed: Affine,
-    /// The pixels of the space whose place the picture shows.
+    /// Its pixels whose place the picture shows.
     shown: [i32; 4],
     /// The ops, and [`Compiler::drawn_bytes`], before it.
     ops: Vec<Op>,
@@ -1281,9 +1282,11 @@ impl<'a> Compiler<'a> {
             },
             None => None,
         };
-        // Under a rotation, skew, or flip, filters run in the space the
-        // transform's column lengths scale to, as resvg runs them, and
-        // their result draws as an image under the rest of the transform.
+        // A filter works along the axes of user space. Where these do not
+        // run as the device's do, under a rotation, skew, or flip, the
+        // content draws into an image whose pixels lie along them, as many
+        // for a unit as the unit is long on the device, and that image then
+        // draws where the element stands.
         let m = state.transform;
         let (sx, sy) = (m[0].hypot(m[1]), m[2].hypot(m[3]));
         let complex = m[1] != 0.0 || m[2] != 0.0 || m[0] <= 0.0 || m[3] <= 0.0;
@@ -1313,10 +1316,11 @@ impl<'a> Compiler<'a> {
         let (filtering, state) = if filters.is_empty() {
             (None, *state)
         } else {
-            // The rest of the transform: the device transform with its
-            // columns' lengths divided out.
-            let rest = [m[0] / sx, m[1] / sx, m[2] / sy, m[3] / sy, m[4], m[5]];
-            let filtering = self.open_filters(filters, complex.then_some(rest))?;
+            // From the image's pixels to the place on the device where the
+            // element stands: the transform without the lengths of its units,
+            // which the image's pixels already have.
+            let placed = [m[0] / sx, m[1] / sx, m[2] / sy, m[3] / sy, m[4], m[5]];
+            let filtering = self.open_filters(filters, complex.then_some(placed))?;
             if filtering.is_none() {
                 self.ops.truncate(mark);
                 return Ok(Effects::Hidden);

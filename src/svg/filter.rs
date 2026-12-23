@@ -8,9 +8,10 @@
 //! region when it reads a standard input or none, and every length of a
 //! primitive is in `primitiveUnits`. Regions become device pixels as
 //! resvg rounds them: their transformed bounding box's corner rounded
-//! down, its width and height rounded up. Standard deviations scale by
-//! the length of the transform's columns, as resvg scales them, and
-//! offsets by its linear part, truncated to whole device pixels as resvg
+//! down, its width and height rounded up. A standard deviation is a
+//! length along an axis of user space, so it scales by the length that a
+//! unit of that axis has on the device, and an offset by the transform's
+//! linear part, truncated to whole device pixels as resvg
 //! truncates them. An `in` names the closest preceding `result` of that
 //! name; a missing or forward one reads as if absent: the previous
 //! result, or SourceGraphic for the first primitive. BackgroundImage,
