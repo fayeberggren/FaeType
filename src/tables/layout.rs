@@ -9,7 +9,7 @@
 //! by linear search, coverage and class ranges by binary search.
 
 use super::var::Store;
-use super::{Error, Reader, Result, TRUNCATED, Tag, from, i16_at, u16_at, u32_at};
+use super::{Error, Reader, Result, TRUNCATED, Tag, from, i16_at, u16_at, u32_at, word};
 
 /// A `GSUB` or `GPOS` table: its lists, found once.
 #[derive(Clone, Copy, Debug)]
@@ -312,72 +312,55 @@ pub fn extension(data: &[u8]) -> Result<(u16, &[u8])> {
     Ok((kind, from(data, offset)?))
 }
 
-/// The 16-bit value at word `index` of `data`, bytes `2 × index` on, as
-/// coverage and class tables keep every value at an even offset. O(1).
-fn word(data: &[u8], index: usize) -> Option<u16> {
-    let bytes = data.get(2 * index..2 * index + 2)?;
-    Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+/// The format of a coverage or class table, its next number, and what
+/// follows them.
+fn header(data: &[u8]) -> Option<(u16, u16, &[u8])> {
+    let (&[a, b, c, d], rest) = data.split_first_chunk()?;
+    Some((u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d]), rest))
 }
 
 /// The coverage index of `glyph`, `None` when it is not covered or the
 /// table is malformed. O(log n).
-#[inline]
 pub fn coverage(data: &[u8], glyph: u16) -> Option<u16> {
-    match word(data, 0)? {
-        1 => {
-            let (count, glyphs) = records(data)?;
-            let (mut low, mut high) = (0, count);
-            while low < high {
-                let middle = (low + high) / 2;
-                let found = u16::from_be_bytes(*glyphs.get(middle)?);
-                if found < glyph {
-                    low = middle + 1;
-                } else if found > glyph {
-                    high = middle;
-                } else {
-                    return Some(middle as u16);
-                }
-            }
-            None
+    match header(data)? {
+        (1, count, glyphs) => {
+            let glyphs = records::<2>(glyphs, count);
+            let index = glyphs.partition_point(|&found| u16::from_be_bytes(found) < glyph);
+            (word(glyphs.get(index)?, 0) == Some(glyph)).then_some(index as u16)
         }
-        2 => {
-            let (start, end, value) = find_range(data, glyph)?;
+        (2, count, ranges) => {
+            let (first, index) = range(ranges, count, glyph)?;
             // An index past 16 bits matches nothing, as in HarfBuzz.
-            let index = u32::from(value) + u32::from(glyph - start);
-            (glyph <= end).then(|| u16::try_from(index).ok()).flatten()
+            index.checked_add(glyph - first)
         }
         _ => None,
     }
 }
 
-/// The records of `N` bytes that stand behind a format and their number: that
-/// number, and those that the table has room for. O(1).
-#[inline]
-fn records<const N: usize>(data: &[u8]) -> Option<(usize, &[[u8; N]])> {
-    let (&[_, _, high, low], records) = data.split_first_chunk()?;
-    let count = u16::from_be_bytes([high, low]);
-    Some((count.into(), records.as_chunks().0))
+/// The first `count` records of `N` bytes, or those that are there. O(1).
+fn records<const N: usize>(data: &[u8], count: u16) -> &[[u8; N]] {
+    let records = data.as_chunks().0;
+    records.get(..count.into()).unwrap_or(records)
 }
 
-/// The range record of a coverage or class format 2 table that may
-/// contain `glyph`: (start, end, value). O(log n).
-#[inline]
-fn find_range(data: &[u8], glyph: u16) -> Option<(u16, u16, u16)> {
-    let (count, ranges) = records(data)?;
-    let (mut low, mut high) = (0, count);
-    while low < high {
-        let middle = (low + high) / 2;
-        let &[a, b, c, d, e, f] = ranges.get(middle)?;
-        let [start, end, value] = [[a, b], [c, d], [e, f]].map(u16::from_be_bytes);
-        if glyph < start {
-            high = middle;
-        } else if glyph > end {
-            low = middle + 1;
-        } else {
-            return Some((start, end, value));
-        }
+/// The first glyph and the value of the one of the first `count` ranges of a
+/// coverage or class table that holds `glyph`. O(log n).
+fn range(ranges: &[u8], count: u16, glyph: u16) -> Option<(u16, u16)> {
+    let ranges = records::<6>(ranges, count);
+    // Each begins behind the one before it, at least a glyph on.
+    let most = glyph.checked_sub(word(ranges.first()?, 0)?)?;
+    let mut left = ranges.get(..=usize::from(most)).unwrap_or(ranges);
+    // The last one that begins at the glyph or before it.
+    while left.len() > 1 {
+        let (before, behind) = left.split_at(left.len() / 2);
+        left = match word(&behind[0], 0) {
+            Some(first) if first <= glyph => behind,
+            _ => before,
+        };
     }
-    None
+    let &[a, b, c, d, e, f] = left.first()?;
+    let [first, last, value] = [[a, b], [c, d], [e, f]].map(u16::from_be_bytes);
+    (glyph <= last).then_some((first, value))
 }
 
 /// Calls `add` with each range of glyphs a coverage table covers, first
@@ -412,18 +395,15 @@ pub fn coverage_ranges(data: &[u8], mut add: impl FnMut(u16, u16)) {
 /// The class of `glyph` in a class definition table, 0 when it has none
 /// or the table is malformed. O(log n).
 pub fn class(data: &[u8], glyph: u16) -> u16 {
-    match word(data, 0) {
-        Some(1) => {
-            let start = word(data, 1).unwrap_or(0);
-            let count = word(data, 2).unwrap_or(0);
-            match glyph.checked_sub(start) {
-                Some(i) if i < count => word(data, 3 + usize::from(i)).unwrap_or(0),
-                _ => 0,
-            }
-        }
-        Some(2) => find_range(data, glyph).map_or(0, |(_, _, class)| class),
-        _ => 0,
-    }
+    let class = match header(data) {
+        Some((1, first, classes)) => glyph
+            .checked_sub(first)
+            .filter(|&index| Some(index) < word(classes, 0))
+            .and_then(|index| word(classes, 2 + 2 * usize::from(index))),
+        Some((2, count, ranges)) => range(ranges, count, glyph).map(|(_, class)| class),
+        _ => None,
+    };
+    class.unwrap_or(0)
 }
 
 /// A device or variation index table's adjustment, in font units, for
@@ -443,7 +423,7 @@ const VARIATION_INDEX: u16 = 0x8000;
 /// its header, and for the sizes of a hinting table, 2, 4, or 8 bits each,
 /// whole words; `None` when its header does not fit. O(1).
 pub fn device_size(data: &[u8]) -> Option<usize> {
-    let (first, last, format) = (word(data, 0)?, word(data, 1)?, word(data, 2)?);
+    let (first, last, format) = (word(data, 0)?, word(data, 2)?, word(data, 4)?);
     let words = match format {
         1..=3 if first <= last => usize::from(last - first) / (16 >> format) + 1,
         _ => 0,
@@ -808,6 +788,50 @@ pub mod tests {
     }
 
     #[test]
+    fn a_glyph_that_a_coverage_in_any_order_finds_lies_in_its_ranges() {
+        // The shaper asks a subtable about no glyph outside of them.
+        for number in 0..5usize.pow(6) {
+            let digits: Vec<u16> = (0..6)
+                .map(|place| (number / 5usize.pow(place) % 5) as u16)
+                .collect();
+            let ranges: Vec<_> = digits.chunks(2).map(|ends| (ends[0], ends[1], 0)).collect();
+            for table in [coverage1(&digits), coverage2(&ranges)] {
+                let mut covered = 0u8;
+                coverage_ranges(&table, |first, last| {
+                    (first..=last).for_each(|glyph| covered |= 1 << glyph);
+                });
+                let found = (0..5).filter(|&glyph| coverage(&table, glyph).is_some());
+                let found = found.fold(0, |all, glyph| all | 1u8 << glyph);
+                assert_eq!(found & !covered, 0, "{table:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn searches_find_what_a_look_at_each_record_finds() {
+        // Every choice of the glyphs from 5 to 14, and of ranges of two or
+        // three from 5 to 34, some of them joined.
+        for chosen in 0..1 << 10 {
+            let places = (0..10).filter(|place| chosen >> place & 1 != 0);
+            let glyphs: Vec<u16> = places.clone().map(|place| 5 + place).collect();
+            let ranges: Vec<_> = places
+                .map(|place| (5 + 3 * place, 6 + 3 * place + place % 2, 40 * place))
+                .collect();
+            let (listed, covered) = (coverage1(&glyphs), coverage2(&ranges));
+            for glyph in 0..40 {
+                let index = glyphs.iter().position(|&found| found == glyph);
+                assert_eq!(coverage(&listed, glyph).map(usize::from), index);
+                let range = ranges
+                    .iter()
+                    .find(|range| (range.0..=range.1).contains(&glyph));
+                let index = range.map(|&(first, _, index)| index + glyph - first);
+                assert_eq!(coverage(&covered, glyph), index);
+                assert_eq!(class(&covered, glyph), range.map_or(0, |range| range.2));
+            }
+        }
+    }
+
+    #[test]
     fn classes_default_to_zero() {
         let mut one = Bytes::default();
         one.u16(1).u16(5).u16(3).u16(1).u16(2).u16(0);
@@ -822,16 +846,15 @@ pub mod tests {
     }
 
     #[test]
-    fn truncated_tables_fail_only_the_searches_reaching_past_them() {
-        // Five glyphs counted, four present: a search that stops before the
-        // missing one finds its glyph.
+    fn truncated_tables_give_what_they_have() {
+        // Five glyphs counted, four present.
         let mut one = coverage1(&[3, 7, 9, 200, 300]);
         one.truncate(one.len() - 2);
         assert_eq!(coverage(&one, 3), Some(0));
         assert_eq!(coverage(&one, 9), Some(2));
+        assert_eq!(coverage(&one, 200), Some(3));
         assert_eq!(coverage(&one, 300), None);
-        // The last range lacks its value: its bounds still steer the
-        // search, and only a glyph inside it finds nothing.
+        // The last range lacks its value.
         let mut two = classes2(&[(1, 4, 7), (9, 9, 2), (20, 30, 5)]);
         two.truncate(two.len() - 2);
         assert_eq!(class(&two, 2), 7);
