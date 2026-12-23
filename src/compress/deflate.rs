@@ -34,7 +34,7 @@ const ALPHABETS: [usize; 2] = [286, 30];
 /// The symbol that ends a block; those of lengths follow it.
 const END: usize = 256;
 
-/// A literal byte or a copy.
+/// A literal byte or a copy; one past [`LONGEST`] is written as several.
 #[derive(Clone, Copy)]
 enum Step {
     Literal(u8),
@@ -126,39 +126,43 @@ fn parse(data: &[u8], range: Range<usize>, matches: &Matches, costs: &[Vec<u32>;
     let mut steps = Vec::new();
     let mut at = block.len();
     while at > 0 {
-        let (_, mut length, distance) = nodes[at];
+        let (_, length, distance) = nodes[at];
         at -= length as usize;
-        if distance == 0 {
-            steps.push(Step::Literal(block[at]));
-            continue;
-        }
-        while length > 0 {
-            // Leaves none or enough for another copy.
-            let mut part = length.min(LONGEST);
-            if (1..COPIES.start).contains(&(length - part)) {
-                part -= COPIES.start;
-            }
-            steps.push(Step::Copy {
-                length: part,
-                distance,
-            });
-            length -= part;
-        }
+        steps.push(match distance {
+            0 => Step::Literal(block[at]),
+            _ => Step::Copy { length, distance },
+        });
     }
     steps.reverse();
     steps
 }
 
+/// The lengths of the copies that a copy of `length` bytes is written as.
+/// O(c) for c copies.
+fn copies(mut length: u32) -> impl Iterator<Item = u32> {
+    std::iter::from_fn(move || {
+        // Leaves none or enough for another copy.
+        let mut part = length.min(LONGEST);
+        if (1..COPIES.start).contains(&(length - part)) {
+            part -= COPIES.start;
+        }
+        length -= part;
+        (part > 0).then_some(part)
+    })
+}
+
 /// How often the literal/length and the distance symbols of `steps` occur.
-/// O(n) for n steps.
+/// O(n) for n steps and copies.
 fn count(steps: &[Step]) -> [Vec<u32>; 2] {
     let mut counts = ALPHABETS.map(|symbols| vec![0; symbols]);
     for step in steps {
         match *step {
             Step::Literal(byte) => counts[0][usize::from(byte)] += 1,
             Step::Copy { length, distance } => {
-                counts[0][END + 1 + symbol(&LENGTH_BASE, length).0] += 1;
-                counts[1][symbol(&DISTANCE_BASE, distance).0] += 1;
+                for length in copies(length) {
+                    counts[0][END + 1 + symbol(&LENGTH_BASE, length).0] += 1;
+                    counts[1][symbol(&DISTANCE_BASE, distance).0] += 1;
+                }
             }
         }
     }
@@ -255,12 +259,14 @@ fn write_block(out: &mut Writer, steps: &[Step], last: bool) {
         match *step {
             Step::Literal(byte) => literals.write(out, byte.into()),
             Step::Copy { length, distance } => {
-                let (length, extra) = symbol(&LENGTH_BASE, length);
-                literals.write(out, END + 1 + length);
-                out.bits(extra, LENGTH_EXTRA[length].into());
-                let (distance, extra) = symbol(&DISTANCE_BASE, distance);
-                distances.write(out, distance);
-                out.bits(extra, DISTANCE_EXTRA[distance].into());
+                for length in copies(length) {
+                    let (length, extra) = symbol(&LENGTH_BASE, length);
+                    literals.write(out, END + 1 + length);
+                    out.bits(extra, LENGTH_EXTRA[length].into());
+                    let (distance, extra) = symbol(&DISTANCE_BASE, distance);
+                    distances.write(out, distance);
+                    out.bits(extra, DISTANCE_EXTRA[distance].into());
+                }
             }
         }
     }
@@ -319,6 +325,14 @@ mod tests {
         let data: Vec<u8> = half(1, 0).chain(half(2, 100)).collect();
         // One code for both takes five bits a byte, 37.500 bytes in all.
         assert!(to_zlib(&data).len() < 34_000);
+    }
+
+    #[test]
+    fn cuts_no_block_within_a_long_copy() {
+        // 1.000 literals and 384 copies of the longest length: more than a
+        // block has at least, and none of what is copied is matched itself.
+        let data = random(4, 256, 1000).repeat(100);
+        assert!(to_zlib(&data).len() < 1_700);
     }
 
     #[test]
