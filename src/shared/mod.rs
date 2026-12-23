@@ -548,21 +548,12 @@ fn ours(name: &[u8]) -> bool {
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
     };
     let number = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
-    if strike(name) {
-        return true;
+    let parts: Vec<&[u8]> = name.split(|&byte| byte == b'.').collect();
+    match parts[..] {
+        [name] => strike(name),
+        [b"", name, process, write, b"tmp"] => strike(name) && number(process) && number(write),
+        _ => false,
     }
-    let Some(inner) = name
-        .strip_prefix(b".")
-        .and_then(|rest| rest.strip_suffix(b".tmp"))
-    else {
-        return false;
-    };
-    let mut parts = inner.split(|&byte| byte == b'.');
-    matches!(
-        (parts.next(), parts.next(), parts.next(), parts.next()),
-        (Some(name), Some(process), Some(write), None)
-            if strike(name) && number(process) && number(write)
-    )
 }
 
 /// The cache's regular file `entry`, other than the strikes `replacing`:
