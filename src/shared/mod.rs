@@ -402,7 +402,7 @@ impl Strike {
         if self.inserted.len() < PUBLISH_GLYPHS {
             return None;
         }
-        let mut size = self.mapped.as_ref().map_or(HEADER, |m| m.table.compact);
+        let mut size = self.size() - self.inserted_bytes;
         let mut chosen = Vec::new();
         for (&order, glyph) in &self.inserted {
             if size + glyph.cost() <= MAX_STRIKE {
@@ -421,38 +421,32 @@ impl Strike {
         let mapped = self.mapped.clone();
         let entries = mapped.as_ref().map_or(&[][..], |m| &m.table.entries[..]);
         let bytes = mapped.as_ref().map_or(&[][..], |mapped| mapped.bytes());
-        let mut glyphs = Vec::with_capacity(entries.len() + chosen.len());
-        let (mut old, mut new) = (entries.iter().peekable(), chosen.iter().peekable());
-        loop {
-            let take_old = match (old.peek(), new.peek()) {
-                (Some(entry), Some(&&order)) => Entry::order(entry.glyph, entry.phase) < order,
-                (Some(_), None) => true,
-                (None, Some(_)) => false,
-                (None, None) => break,
+        let inserted = |&order: &u32| {
+            let glyph = &self.inserted[&order];
+            let entry = Entry {
+                glyph: (order >> 8) as u16,
+                phase: order as u8,
+                width: glyph.width,
+                height: glyph.height,
+                origin: glyph.origin,
+                start: 0,
             };
-            if take_old {
-                // Validation placed the entry within the mapping's length.
-                let entry = old.next().expect("peeked");
-                glyphs.push(Written {
-                    entry: *entry,
-                    coverage: &bytes[entry.start..entry.start + entry.len()],
-                });
-            } else {
-                let order = *new.next().expect("peeked");
-                let glyph = &self.inserted[&order];
-                glyphs.push(Written {
-                    entry: Entry {
-                        glyph: (order >> 8) as u16,
-                        phase: order as u8,
-                        width: glyph.width,
-                        height: glyph.height,
-                        origin: glyph.origin,
-                        start: 0,
-                    },
-                    coverage: glyph.coverage(),
-                });
+            let coverage = glyph.coverage();
+            Written { entry, coverage }
+        };
+        // Both in order, merged.
+        let mut glyphs = Vec::with_capacity(entries.len() + chosen.len());
+        let mut new = chosen.iter().peekable();
+        for &entry in entries {
+            let order = Entry::order(entry.glyph, entry.phase);
+            while let Some(new) = new.next_if(|&&new| new < order) {
+                glyphs.push(inserted(new));
             }
+            // Validation placed the entry within the mapping's length.
+            let coverage = &bytes[entry.start..entry.start + entry.len()];
+            glyphs.push(Written { entry, coverage });
         }
+        glyphs.extend(new.map(inserted));
         let data = strike::encode(key, &glyphs);
         drop(glyphs);
         // The file read back as a reader reads it, which also gives its
