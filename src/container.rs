@@ -149,9 +149,10 @@ pub fn open(data: &[u8], index: u32) -> Result<Opened<'_>> {
 
 /// The font file in `data` as every program reads one: an sfnt or a
 /// collection as it is, a WOFF or WOFF2 file decompressed, with the
-/// checksums that its tables have. A bare `CFF ` table comes in an sfnt that
-/// holds it alone, though most programs need other tables too. O(1) for the
-/// first two, O(output bytes) for the others.
+/// checksums that its tables have and without the metadata and private data
+/// that such a file may hold. A bare `CFF ` table comes in an sfnt that holds
+/// it alone, though most programs need other tables too. O(1) for the first
+/// two, O(output bytes) for the others.
 pub fn unpack(data: &[u8]) -> Result<Cow<'_, [u8]>> {
     Ok(match format(data)? {
         Format::Sfnt | Format::Collection => Cow::Borrowed(data),

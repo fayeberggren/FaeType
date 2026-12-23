@@ -12,7 +12,8 @@ const RECORD: usize = 20;
 /// Face `index` of the font file `data` as a WOFF file, a format that holds
 /// one face only. [`unpack`](super::unpack) gives back the same bytes for a
 /// font whose tables lie one after another with right checksums and zeros
-/// between, and one like it for any other. O(n) for n bytes of the face, by
+/// between, and one like it for any other. The metadata and private data of
+/// a WOFF or WOFF2 file are left out. O(n) for n bytes of the face, by
 /// [`to_zlib`]'s work for each.
 pub fn to_woff(data: &[u8], index: u32) -> Result<Vec<u8>> {
     let opened = open(data, index)?;

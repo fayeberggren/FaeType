@@ -39,11 +39,13 @@ impl Table<'_> {
 }
 
 /// The WOFF2 file of the font file `data`: of a collection, one of all its
-/// faces, which keep sharing the tables they share. It says all that the
-/// font says, but for the signature of a `DSIG` table, which no longer holds
-/// and is left out; bit 11 of `head`'s `flags` tells that the font went
-/// through this. A font past [`Limits::MAX_FONT`] is rejected. O(n) for n bytes
-/// of the font, by [`to_brotli`]'s work for each.
+/// faces, which keep sharing the tables they share, but `glyf` and `loca`
+/// only as a pair. It says all that the font says, but for the signature of
+/// a `DSIG` table, which no longer holds and is left out; bit 11 of `head`'s
+/// `flags` tells that the font went through this. The metadata and private
+/// data of a WOFF or WOFF2 file are left out too. A font past
+/// [`Limits::MAX_FONT`] is rejected. O(n) for n bytes of the font, by
+/// [`to_brotli`]'s work for each.
 pub fn to_woff2(data: &[u8]) -> Result<Vec<u8>> {
     let data = &*unpack(data)?;
     let mut tables: Vec<Table> = Vec::new();

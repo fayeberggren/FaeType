@@ -389,7 +389,8 @@ Three functions convert whole font files. Each takes any of the formats:
 - **WOFF** gives a well-formed font back bit for bit, as W3C WOFF, section 5,
   requires, since it keeps the order in which the tables lie. A font with wrong
   checksums, or with gaps or other bytes between its tables, comes back
-  well-formed.
+  well-formed. Its `DSIG` stays, though section 6 advises to remove it, since
+  the signature no longer holds.
 - **WOFF2** gives back the same glyphs, but `glyf` may take other bytes. As
   W3C WOFF2 requires, it leaves out `DSIG`, a signature that no longer holds,
   and sets bit 11 of `head`'s `flags`, which says that the font was compressed.
@@ -400,7 +401,9 @@ Three functions convert whole font files. Each takes any of the formats:
   bytes than the whole table, as thousands on one spot can. `hmtx` leaves out
   side bearings that all equal the glyphs' x minima. In a file of several faces
   it stays as it is, because `woff2_decompress` 1.0.3 fails on such a transform
-  beside a `glyf` that an earlier face lists.
+  beside a `glyf` that an earlier face lists. For a box without contours, W3C
+  WOFF2, section 5.1, has an encoder reject the font, but untransformed the
+  glyph comes through as it is.
 - **Offsets.** `woff2_decompress` and browsers lay each rebuilt glyph on four
   bytes, and cut off two-byte offsets that then do not reach the last one. For
   such a font the file states four-byte offsets, in `head` too. In a file of
