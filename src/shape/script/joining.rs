@@ -7,6 +7,7 @@ use std::ops::Range;
 
 use crate::shape::Joiners::{SteppedOver, ZwjSeen};
 use crate::shape::Reach::{Picked, Whole};
+use crate::shape::position::advance;
 use crate::shape::read::{before, behind};
 use crate::shape::recipe::{ask, plain};
 use crate::shape::row::Row;
@@ -287,7 +288,7 @@ fn lay(job: &mut Job, glyphs: &mut [ShapedGlyph], pieces: Range<Place>, text: Ra
     let there = job.placed.len() + glyphs.len() - pieces.start;
     let advances = job.instance.advances();
     for piece in &mut glyphs[pieces.clone()] {
-        piece.x_advance = advances.get(piece.glyph, job.scratch) as i32;
+        piece.x_advance = advance(&advances, piece.glyph, job.work, job.scratch);
     }
     let row = &job.row;
     let of = |kind| (pieces.clone()).filter(move |&place| row[place].kind == kind);

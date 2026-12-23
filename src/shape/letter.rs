@@ -4,7 +4,7 @@
 //! letter is a character with the marks behind it, and more where its script
 //! says so. Its records depend on nothing but its own.
 
-use super::{Job, Recipe, Record, Shaper, hidden, history};
+use super::{Job, Recipe, Record, Shaper, Work, hidden, history, position};
 use crate::face::{Advances, Face, Scratch};
 use crate::tables::cmap::Variant;
 use crate::tables::layout::{Gdef, glyph_class};
@@ -17,6 +17,7 @@ const CGJ: char = '\u{34F}';
 pub(super) struct Maker<'a> {
     face: &'a Face,
     advances: Advances<'a>,
+    work: &'a Work,
     gdef: Gdef<'a>,
     kind: fn(char) -> [u8; 2],
     rules: Rules,
@@ -183,6 +184,7 @@ impl<'a> Maker<'a> {
         Maker {
             face: job.instance.face(),
             advances: job.instance.advances(),
+            work: job.work,
             gdef: job.gdef,
             kind: job.recipe.part.kind,
             rules: Rules::of(job.recipe),
@@ -375,7 +377,7 @@ impl<'a> Maker<'a> {
     }
 
     fn advance(&self, glyph: u16, scratch: &mut Scratch) -> i32 {
-        self.advances.get(glyph, scratch) as i32
+        position::advance(&self.advances, glyph, self.work, scratch)
     }
 
     /// Joins marks with the last glyph of class 0 before them (`run.md`,

@@ -79,6 +79,12 @@ impl Work {
         !self.spent()
     }
 
+    /// Counts what a load of an outline took in `units` of the decoder's, of about
+    /// 120 instructions each. As [`Work::charge`].
+    pub fn load(&self, units: u64) -> bool {
+        self.pass(5 * units)
+    }
+
     /// Whether the run may come to hold `glyphs`; if not, its work is spent.
     pub fn allows(&self, glyphs: usize) -> bool {
         if glyphs > self.glyphs {

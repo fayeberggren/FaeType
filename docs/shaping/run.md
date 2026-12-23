@@ -513,7 +513,9 @@ Unicode core specification describes the classes only as places around a letter.
 
 **Bounds.** (`F`) The ink of a mark or base is the bounds of its outline, as
 `FaceInstance::extents` gives them. HarfBuzz's differ for glyphs in colour, for
-some accented glyphs of CFF fonts, and by a unit for some CFF outlines.
+some accented glyphs of CFF fonts, and by a unit for some CFF outlines. Loading
+outlines is [work](../design.md#work-and-its-limits). Once the run's is spent, a
+base has no box, and a mark goes with its origin to that of its base.
 
 **Groups.** A group is a base, which is a glyph that is neither a mark nor
 hidden, with all marks and hidden glyphs after it. The group is a flagged range,

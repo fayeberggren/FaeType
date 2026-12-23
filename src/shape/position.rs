@@ -11,9 +11,26 @@ use super::compare::{listed, table};
 use super::row::Row;
 use super::work::Work;
 use super::{Direction, Home, Job, Place, Saw, ShapedGlyph, Shaper, Tried, UNKNOWN, View};
+use crate::face::{Advances, Scratch};
 use crate::tables::layout::{class, coverage, device_delta, device_size, flag};
 use crate::tables::var::Store;
 use crate::tables::{self, partition_point, round};
+
+/// The advance of `glyph`. The read of an outline that it takes counts towards
+/// the `work` of the run, and once that is spent the advance is that at the
+/// default location. O(as for [`Advances::get`]).
+#[inline(always)]
+pub(super) fn advance(advances: &Advances, glyph: u16, work: &Work, scratch: &mut Scratch) -> i32 {
+    if !advances.by_outlines {
+        return advances.get(glyph, scratch) as i32;
+    }
+    if work.spent() {
+        return advances.unvaried().get(glyph, scratch) as i32;
+    }
+    let advance = advances.get(glyph, scratch);
+    work.load(scratch.work());
+    advance as i32
+}
 
 /// Begins the result: each glyph with its advance and without an offset.
 /// O(glyphs).
@@ -26,7 +43,7 @@ pub(super) fn place(job: &mut Job) {
             glyph: record.glyph,
             cluster: record.cluster,
             x_advance: match record.advance {
-                UNKNOWN => advances.get(record.glyph, job.scratch) as i32,
+                UNKNOWN => advance(&advances, record.glyph, job.work, job.scratch),
                 advance => advance,
             },
             ..ShapedGlyph::default()

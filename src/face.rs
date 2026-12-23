@@ -683,7 +683,8 @@ impl Default for Deltas {
 
 /// What reading an instance's advances needs: its face's `hmtx`, checked
 /// when the face opened, and glyph count, whether the instance is off the
-/// default location, and there its face's `HVAR`, also checked then.
+/// default location, and what gives its advances there: its face's `HVAR`,
+/// also checked then, or the outlines.
 #[derive(Clone, Copy)]
 pub(crate) struct Advances<'a> {
     instance: &'a FaceInstance,
@@ -691,6 +692,9 @@ pub(crate) struct Advances<'a> {
     glyph_count: u16,
     varied: bool,
     hvar: Option<var::Metrics<'a>>,
+    /// Whether an advance is read from the glyph's outline, which takes
+    /// [`Scratch::work`], unless the instance keeps it.
+    pub(crate) by_outlines: bool,
 }
 
 impl Advances<'_> {
@@ -709,6 +713,14 @@ impl Advances<'_> {
         }
         self.instance
             .varied_advance(glyph, base, self.hvar.as_ref(), scratch)
+    }
+
+    /// The advances at the default location.
+    pub(crate) fn unvaried(self) -> Self {
+        Advances {
+            varied: false,
+            ..self
+        }
     }
 }
 
@@ -734,11 +746,13 @@ pub struct Scratch {
 }
 
 impl Scratch {
-    /// The decoder work of the last [`FaceInstance::outline`] or
-    /// [`FaceInstance::outline_within`] with it, whether it succeeded or
-    /// failed, as [`Work`] counts it, each part charged before the
-    /// decoder does it, a failed load's including the charge that passed
-    /// its limit; 0 for a glyph past `maxp`'s count.
+    /// The decoder work of the last [`FaceInstance::outline`],
+    /// [`FaceInstance::outline_within`], or [`FaceInstance::extents`] with
+    /// it, or of the last advance or vertical origin off the default
+    /// location, whether it succeeded or failed, as [`Work`] counts it, each
+    /// part charged before the decoder does it, a failed load's including the
+    /// charge that passed its limit; 0 for a glyph past `maxp`'s count and
+    /// for what is given without the glyph's outline.
     pub fn work(&self) -> u64 {
         self.work
     }
@@ -1249,12 +1263,14 @@ impl FaceInstance {
     pub(crate) fn advances(&self) -> Advances<'_> {
         let face = &self.0.face;
         let varied = self.varied();
+        let hvar = if varied { face.hvar() } else { None };
         Advances {
             instance: self,
             hmtx: face.hmtx(),
             glyph_count: face.glyph_count,
             varied,
-            hvar: if varied { face.hvar() } else { None },
+            by_outlines: varied && hvar.is_none() && face.tables.gvar.is_some(),
+            hvar,
         }
     }
 
@@ -1269,6 +1285,7 @@ impl FaceInstance {
         hvar: Option<&var::Metrics>,
         scratch: &mut Scratch,
     ) -> f32 {
+        scratch.work = 0;
         let limit = self.limit();
         if let Some(hvar) = hvar {
             let deltas = self.0.deltas.get_or_init(Deltas::default);
@@ -1298,6 +1315,7 @@ impl FaceInstance {
         let mut work = Work::new(MAX_WORK);
         let coords = &self.0.coords;
         let phantoms = glyf::phantoms(&source, glyph, coords, &mut scratch.glyf, &mut work);
+        scratch.work = work.spent;
         let read = RasterWork {
             decode: work.spent.min(MAX_WORK),
             ..RasterWork::default()
@@ -1675,6 +1693,7 @@ impl FaceInstance {
     /// outlines, the outline fails, or a hostile face would load it. O(the
     /// outline's points).
     pub fn extents(&self, glyph: u16, scratch: &mut Scratch) -> Option<Extents> {
+        scratch.work = 0;
         let face = &self.0.face;
         if glyph >= face.glyph_count || matches!(face.outlines, Outlines::None) {
             return None;
@@ -2127,7 +2146,7 @@ impl fmt::Debug for FaceInstance {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::super::outline::glyf::tests::{composite, simple_glyph, tables};
     use super::super::tables::tests::{Bytes, sfnt};
     use super::super::tables::var::tests::store;
@@ -2221,7 +2240,7 @@ mod tests {
     }
 
     /// An `fvar` of one axis, wght, from 100 to 900 at 400.
-    fn wght_fvar() -> Vec<u8> {
+    pub fn wght_fvar() -> Vec<u8> {
         let mut fvar = Bytes::default();
         fvar.u32(0x0001_0000)
             .u16(16)
@@ -2244,29 +2263,35 @@ mod tests {
         gvar(&[vec![], moving(by, vertical)])
     }
 
-    /// A square's `gvar` data of one tuple, peak 1 on the axis, which moves
-    /// its 4 points and 4 phantom points by `by` along x, or y when
+    /// A glyph's `gvar` data of one tuple, peak 1 on the axis, which moves
+    /// its points and 4 phantom points, N in all, by `by` along x, or y when
     /// `vertical`.
-    fn moving(by: [i16; 8], vertical: bool) -> Vec<u8> {
+    pub fn moving<const N: usize>(by: [i16; N], vertical: bool) -> Vec<u8> {
+        let run = N as u8 - 1;
         // Deltas as words on one axis, zero on the other.
         let mut deltas = Bytes::default();
-        deltas.u16(1).u16(10).u16(18).u16(0x8000).i16(0x4000);
+        deltas
+            .u16(1)
+            .u16(10)
+            .u16(2 + 2 * N as u16)
+            .u16(0x8000)
+            .i16(0x4000);
         if vertical {
-            deltas.u8(0x87);
+            deltas.u8(0x80 | run);
         }
-        deltas.u8(0x47);
+        deltas.u8(0x40 | run);
         for delta in by {
             deltas.i16(delta);
         }
         if !vertical {
-            deltas.u8(0x87);
+            deltas.u8(0x80 | run);
         }
         deltas.0
     }
 
     /// A `gvar` of one axis, each glyph's data in turn, each of an even
     /// length.
-    fn gvar(glyphs: &[Vec<u8>]) -> Vec<u8> {
+    pub fn gvar(glyphs: &[Vec<u8>]) -> Vec<u8> {
         let array_at = 22 + 2 * glyphs.len() as u32;
         let mut gvar = Bytes::default();
         gvar.u16(1).u16(0).u16(1).u16(0).u32(array_at);

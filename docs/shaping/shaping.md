@@ -138,7 +138,9 @@ are `F`.
 
 The run's characters are those that the caller gave, without the context. At the
 limit of glyphs or work each glyph stays as the lookups so far left it, and
-marks still go to their bases.
+marks still go to their bases, but without `GPOS` only those whose
+[outlines](run.md#fallback-positions-of-marks) the work sufficed for. An advance
+that only an outline gives is then that of the font's default location.
 
 Nothing else has a limit: not the parts of a rule or a ligature, the marks in a
 row, the length of a flagged range, nor the subtables of a table. They are

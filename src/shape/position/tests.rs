@@ -3,8 +3,10 @@ use std::fs;
 use std::sync::Arc;
 
 use super::*;
+use crate::face::tests::{gvar, moving, wght_fvar};
 use crate::face::{Face, FaceInstance, Scratch};
 use crate::shader::interpret::Random;
+use crate::shape::boxes::{font, glyph, shaped_with, tables};
 use crate::shape::read::read;
 use crate::shape::rules::tests::try_first;
 use crate::shape::tests::recipe;
@@ -442,4 +444,27 @@ fn values_and_anchors_vary_with_the_weight() {
         let [shadda, fatha] = marks.map(|y| [0, 892, y]);
         assert_eq!(found, [fatha, shadda, [1782, 0, 0]], "{weight}");
     }
+}
+
+#[test]
+fn an_advance_read_from_an_outline_counts_towards_the_work_of_the_run() {
+    // The right phantom point of a's triangle moves by 40 at weight 900.
+    let mut deltas = vec![vec![]; usize::from(glyph('\u{360}')) + 1];
+    deltas[usize::from(glyph('a'))] = moving([0, 0, 0, 0, 40, 0, 0], false);
+    let mut tables = tables(&[]);
+    tables.extend([(b"fvar", wght_fvar()), (b"gvar", gvar(&deltas))]);
+    let regular = font(tables);
+    let bold = || FaceInstance::new(regular.face().clone(), &[(Tag::new(b"wght"), 900.0)]);
+    let mut scratch = Scratch::default();
+    assert_eq!(bold().advance(glyph('a'), &mut scratch), 550.0);
+    let read = 5 * scratch.work();
+    assert!(read > 0);
+    let (rest, glyphs) = shaped_with(&regular, "a", 100_000);
+    assert_eq!(glyphs, "a=0+510");
+    assert_eq!(
+        shaped_with(&bold(), "a", 100_000),
+        (rest - read, "a=0+550".into())
+    );
+    // Once the work is spent none is read.
+    assert_eq!(shaped_with(&bold(), "a", 0), (0, "a=0+510".into()));
 }

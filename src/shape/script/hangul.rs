@@ -3,6 +3,7 @@
 //! goes before them.
 
 use crate::shape::letter::{is_mark, is_selector};
+use crate::shape::position::advance;
 use crate::shape::read::{CIRCLE, circle, flag};
 use crate::shape::recipe::{ask, plain};
 use crate::shape::{Job, Joiners, Part, Reach, Recipe, Record, Rewrite, Shaper, Stage};
@@ -114,8 +115,8 @@ fn rewrite(job: &mut Job, letter: &mut Vec<Record>) {
     let glyph = |character| instance.face().cmap_glyph(character);
     let has = |character| glyph(character).is_some();
     let mut is_narrow = |tone| {
-        let advance = glyph(tone).map(|glyph| instance.advance(glyph, job.scratch));
-        advance.is_some_and(|advance| advance == 0.0)
+        let width = |glyph| advance(&instance.advances(), glyph, job.work, job.scratch);
+        glyph(tone).map(width) == Some(0)
     };
     let first = letter[0].character;
     let (mut read, parts) = begin(has, letter);

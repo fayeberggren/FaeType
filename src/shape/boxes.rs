@@ -128,6 +128,15 @@ pub fn shaped(font: &FaceInstance, text: &str, features: &[Feature]) -> String {
     shaped_within(font, text, features, &work, |_| ())
 }
 
+/// The sixteenths left of `left` once `text` is shaped, and its glyphs as
+/// [`shaped`] prints them.
+pub fn shaped_with(font: &FaceInstance, text: &str, left: u64) -> (u64, String) {
+    let work = Work::of_run(1);
+    work.pass(work.left() - left);
+    let glyphs = shaped_within(font, text, &[], &work, |_| ());
+    (work.left(), glyphs)
+}
+
 /// [`shaped`] with `change` made to the row that is read, before any lookup.
 pub fn shaped_within(
     font: &FaceInstance,

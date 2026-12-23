@@ -3,14 +3,15 @@
 
 use std::ops::Range;
 
+use super::position::advance;
 use super::row::Row;
-use super::{Direction, Home, Job, Place, Record};
-use crate::face::Extents;
+use super::{Direction, Home, Job, Place, Record, Work};
+use crate::face::{Extents, FaceInstance, Scratch};
 use crate::tables::layout::glyph_class;
 use crate::unicode::props::{self, GeneralCategory, IndicPositionalCategory, Script};
 
 /// Places the marks of the run. O(glyphs), and an outline to load for each mark
-/// and for each base of one.
+/// and for each base of one, by [`ink`].
 pub(super) fn beside(job: &mut Job) {
     let count = job.row.len();
     // Before the first base a hidden glyph is one too.
@@ -78,7 +79,7 @@ fn place_group(job: &mut Job, group: Range<Place>) {
                     Some((like, bounds)) if like == (spot, slice) => bounds,
                     _ => whole.slice(slice),
                 };
-                let ink = job.instance.extents(record.glyph, job.scratch);
+                let ink = ink(job.instance, record.glyph, job.work, job.scratch);
                 let [x, y] = ink.map_or([0; 2], |ink| bounds.put(spot, ink, gap, shaped));
                 last = Some(((spot, slice), bounds));
                 placed.x_advance = 0;
@@ -98,6 +99,17 @@ fn place_group(job: &mut Job, group: Range<Place>) {
             Direction::RightToLeft => -i64::from(placed.x_advance),
         };
     }
+}
+
+/// The ink of `glyph`, whose outline counts towards the `work` of the run. Once
+/// that is spent there is none, as without an outline.
+fn ink(instance: &FaceInstance, glyph: u16, work: &Work, scratch: &mut Scratch) -> Option<Extents> {
+    if work.spent() {
+        return None;
+    }
+    let ink = instance.extents(glyph, scratch);
+    work.load(scratch.work());
+    ink
 }
 
 fn narrow(units: i64) -> i32 {
@@ -192,12 +204,13 @@ struct Bounds {
 /// as its ink, and moved with it. `None` without an outline.
 fn bounds(job: &mut Job, place: Place) -> Option<Bounds> {
     let (glyph, placed) = (job.row[place].glyph, &job.placed[place]);
-    let ink = job.instance.extents(glyph, job.scratch)?;
+    let ink = ink(job.instance, glyph, job.work, job.scratch)?;
+    let width = advance(&job.instance.advances(), glyph, job.work, job.scratch);
     let left = i64::from(placed.x_offset);
     let top = i64::from(placed.y_offset) + i64::from(ink.y_bearing);
     Some(Bounds {
         left,
-        right: left + job.instance.advance(glyph, job.scratch) as i64,
+        right: left + i64::from(width),
         bottom: top + i64::from(ink.height),
         top,
     })
@@ -249,9 +262,9 @@ impl Bounds {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::face::FaceInstance;
-    use crate::shape::Work;
-    use crate::shape::boxes::{classes, font, shaped, shaped_within, tables};
+    use crate::face::tests::wght_fvar;
+    use crate::shape::boxes::{classes, font, glyph, shaped, shaped_with, shaped_within, tables};
+    use crate::tables::Tag;
 
     /// Each text and what comes of it, as `hb-shape` prints it for this font.
     fn check(font: &FaceInstance, cases: &[(&str, &str)]) {
@@ -468,5 +481,34 @@ mod tests {
         let text = format!("a{}", "\u{323}".repeat(70_000));
         let glyphs = shaped(&font(tables(&boxes)), &text, &[]);
         assert!(glyphs.ends_with(",-2147483648+0"));
+    }
+    #[test]
+    fn outlines_count_towards_the_work_of_the_run() {
+        let mut tables = tables(&[]);
+        tables.push((b"fvar", wght_fvar()));
+        let font = font(tables);
+        let bold = FaceInstance::new(font.face().clone(), &[(Tag::new(b"wght"), 900.0)]);
+        let text = "a\u{301}\u{300}";
+        let shape = |font, left| shaped_with(font, text, left);
+        let placed = "a=0+510|acute=0@-690,562+0|grave=0@-695,1124+0";
+        let mut scratch = Scratch::default();
+        let [a, acute, grave] = ['a', '\u{301}', '\u{300}'].map(|character| {
+            bold.extents(glyph(character), &mut scratch).unwrap();
+            5 * scratch.work()
+        });
+        assert!(a.min(acute).min(grave) > 0);
+        // Headers give the default instance its extents.
+        let (rest, glyphs) = shape(&font, 1_000_000);
+        assert_eq!(glyphs, placed);
+        assert_eq!(
+            shape(&bold, 1_000_000),
+            (rest - a - acute - grave, placed.into())
+        );
+        // One that the work before it leaves nothing for is not loaded.
+        let used = 1_000_000 - rest;
+        assert_eq!(
+            shape(&bold, used + a + acute),
+            (0, "a=0+510|acute=0@-690,562+0|grave=0@-510,0+0".into())
+        );
     }
 }
