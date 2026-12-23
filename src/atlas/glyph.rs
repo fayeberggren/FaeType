@@ -150,6 +150,14 @@ fn offset(phase: u8) -> [f32; 2] {
     [f32::from(phase & 3) / 4.0, f32::from(phase >> 2 & 3) / 4.0]
 }
 
+/// Where a bitmap `left` pixels right of the pen and `top` above it starts
+/// from the pen's whole pixel, at `phase`: the whole pixel nearest its
+/// position. O(1).
+fn bitmap_origin(phase: u8, left: f32, top: f32) -> [i32; 2] {
+    let [x, y] = offset(phase);
+    [(x + left).round() as i32, (y - top).round() as i32]
+}
+
 impl GlyphCache {
     /// Draws `glyph` of `instance` in `style` through the atlas, in the
     /// face's order of preference (`docs/design.md`, Colour glyphs): its
@@ -237,7 +245,6 @@ impl GlyphCache {
                 return self.kept(own, image, create);
             }
         }
-        let offset = offset(phase);
         let mut drawn = if face.hostile() { 0 } else { glyph };
         if formats.color && drawn == glyph {
             let fallen = match self.fallback(&own) {
@@ -247,7 +254,7 @@ impl GlyphCache {
                     tests::RENDERS.with(|renders| renders.set(renders.get() + 1));
                     let color_style = color::Style {
                         size: style.size as f32 / 4.0,
-                        phase: offset,
+                        phase: offset(phase),
                         palette: style.palette,
                         foreground: style.foreground,
                     };
@@ -255,19 +262,25 @@ impl GlyphCache {
                         Ok(Rendered::Absent) => None,
                         Ok(Rendered::Nothing) => Some(None),
                         Ok(Rendered::Picture(p)) => {
+                            let image = Image {
+                                kind: Kind::Color,
+                                width: p.picture.width,
+                                height: p.picture.height,
+                                origin: [p.x, p.y],
+                                pixels: p.picture.pixels,
+                            };
                             let key = color(p.reads_foreground.then_some(style.foreground));
-                            let size = [p.picture.width, p.picture.height];
-                            let (origin, pixels) = ([p.x, p.y], p.picture.pixels);
-                            return self.place(key, Kind::Color, size, origin, pixels, create);
+                            return self.place(key, image, create);
                         }
                         Ok(Rendered::Bitmap(b)) => {
-                            let origin = [
-                                (offset[0] + b.left).round() as i32,
-                                (offset[1] - b.top).round() as i32,
-                            ];
-                            let size = [b.width, b.height];
-                            let key = color(None);
-                            return self.place(key, Kind::Color, size, origin, b.pixels, create);
+                            let image = Image {
+                                kind: Kind::Color,
+                                width: b.width,
+                                height: b.height,
+                                origin: bitmap_origin(phase, b.left, b.top),
+                                pixels: b.pixels,
+                            };
+                            return self.place(color(None), image, create);
                         }
                         Ok(Rendered::Notdef) => Some(Some(0)),
                         Err(error) => {
@@ -307,12 +320,14 @@ impl GlyphCache {
         if embedded {
             let setting = style.embedded_bitmap;
             if let Some(b) = bitmap::coverage_glyph(face, drawn, ppem as f32, setting) {
-                let origin = [
-                    (offset[0] + b.left as f32).round() as i32,
-                    (offset[1] - b.top as f32).round() as i32,
-                ];
-                let size = [b.width, b.height];
-                return self.place(key, Kind::Coverage, size, origin, b.coverage, create);
+                let image = Image {
+                    kind: Kind::Coverage,
+                    width: b.width,
+                    height: b.height,
+                    origin: bitmap_origin(phase, b.left as f32, b.top as f32),
+                    pixels: b.coverage,
+                };
+                return self.place(key, image, create);
             }
         }
         Drawn::Outline(Outline(key))
@@ -418,54 +433,55 @@ impl GlyphCache {
         image: Arc<Image>,
         create: &mut dyn FnMut(usize, Kind) -> bool,
     ) -> Drawn {
-        let Image {
+        let Some(slot) = self.enter(&key, &image, create) else {
+            return Drawn::Image(image);
+        };
+        let (hash, _) = key.lookup(&self.seed);
+        self.images.remove(hash, &key);
+        let pixels = Arc::unwrap_or_clone(image).pixels;
+        Drawn::Upload { slot, pixels }
+    }
+
+    /// `image`, just drawn, inserted as `key`'s entry for the caller to
+    /// upload, or past [`MAX_ENTRY`] a side or with no page of room as it
+    /// is, kept beside the pages within the image budget; nothing for no
+    /// pixels. O(as for an insertion, or for keeping an image).
+    fn place(
+        &mut self,
+        key: Key,
+        image: Image,
+        create: &mut dyn FnMut(usize, Kind) -> bool,
+    ) -> Drawn {
+        if image.width == 0 || image.height == 0 {
+            return Drawn::Nothing;
+        }
+        match self.enter(&key, &image, create) {
+            Some(slot) => Drawn::Upload {
+                slot,
+                pixels: image.pixels,
+            },
+            None => Drawn::Image(self.insert_image(key, image)),
+        }
+    }
+
+    /// A slot for `image` as `key`'s entry, when it fits one and an
+    /// insertion gives it a slot. O(as for an insertion).
+    fn enter(
+        &mut self,
+        key: &Key,
+        image: &Image,
+        create: &mut dyn FnMut(usize, Kind) -> bool,
+    ) -> Option<Slot> {
+        let &Image {
             kind,
             width,
             height,
             origin,
             ..
-        } = *image;
-        if width <= MAX_ENTRY && height <= MAX_ENTRY {
-            if let Some(slot) = self.insert(key.clone(), kind, width, height, origin, create) {
-                let (hash, _) = key.lookup(&self.seed);
-                self.images.remove(hash, &key);
-                let pixels = Arc::try_unwrap(image)
-                    .map_or_else(|shared| shared.pixels.clone(), |image| image.pixels);
-                return Drawn::Upload { slot, pixels };
-            }
+        } = image;
+        if width > MAX_ENTRY || height > MAX_ENTRY {
+            return None;
         }
-        Drawn::Image(image)
-    }
-
-    /// `pixels` of `size` texels of `kind`, starting `origin` pixels from
-    /// the pen's whole pixel, inserted as `key`'s entry for the caller to
-    /// upload, or past [`MAX_ENTRY`] a side or with no page of room an
-    /// image, kept beside the pages within the image budget; nothing for no
-    /// pixels. O(as for an insertion, or for keeping an image).
-    fn place(
-        &mut self,
-        key: Key,
-        kind: Kind,
-        [width, height]: [u32; 2],
-        origin: [i32; 2],
-        pixels: Vec<u8>,
-        create: &mut dyn FnMut(usize, Kind) -> bool,
-    ) -> Drawn {
-        if width == 0 || height == 0 {
-            return Drawn::Nothing;
-        }
-        if width <= MAX_ENTRY && height <= MAX_ENTRY {
-            if let Some(slot) = self.insert(key.clone(), kind, width, height, origin, create) {
-                return Drawn::Upload { slot, pixels };
-            }
-        }
-        let image = Image {
-            kind,
-            width,
-            height,
-            origin,
-            pixels,
-        };
-        Drawn::Image(self.insert_image(key, image))
+        self.insert(key.clone(), kind, width, height, origin, create)
     }
 }
