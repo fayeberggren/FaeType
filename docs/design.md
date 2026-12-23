@@ -507,6 +507,7 @@ stands in the [module's documentation](../src/shaper/mod.rs).
 | `row.rs` | The run's glyphs, and every change to them |
 | `syllable.rs`, `script/` | What single scripts do |
 | `walk.rs` | Where each lookup is tried, and in what order |
+| `held.rs`, `ledger.rs` | What runs [learn](#what-a-face-keeps) of the font for the next ones |
 | `sieve.rs` | The glyphs that a lookup can begin at, in a few bits |
 | `rules.rs`, `compare.rs`, `substitute.rs` | One lookup at one glyph |
 | `apple.rs` | [`morx`](shaping/apple.md) |
@@ -569,17 +570,25 @@ A recipe is found in two steps:
 
 ### The walk
 
-The walk takes the entries in order and tries each one at every glyph where it
-is on, from the first to the last, or backwards for a reverse chain. There
-`rules.rs` asks the lookup's subtables until one applies. The same function
-serves `GSUB` and `GPOS`, and a rule that calls lookups calls it again one level
-deeper. The cost is O(entries × subtables × glyphs × log glyphs covered), and
-that of the rules begun.
+The walk takes the entries in order and tries each one from the first glyph to
+the last, or backwards for a reverse chain. At a glyph `rules.rs` asks the
+lookup's subtables until one applies. The same function serves `GSUB` and
+`GPOS`, and a rule that calls lookups calls it again one level deeper. The cost
+is O(entries × subtables × glyphs × log glyphs covered), and that of the rules
+begun.
 
-Most lookups begin at none of a run's glyphs, so the check of the table keeps a
-*sieve* of those that each lookup and each subtable begins at: 256 and 64 bits,
-by the last bits of the glyph's number. Only a glyph that both let through is
-searched in the subtable's coverage.
+Most lookups do nothing at most glyphs, and two things find that out for less
+than a try:
+
+- **Marks.** Beside each record stand 64 bits, one for each of 64 entries, which
+  say whether the entry may act on the glyph. They come from what earlier runs
+  have [learnt](#what-a-face-keeps); without that all are set. An entry goes only
+  to the glyphs marked for it, and one that no glyph is marked for is left out
+  whole. An edit takes the marks of the glyphs that it changes, and these are
+  asked for again before the next entry.
+- **Sieves.** The check of a table keeps which glyphs each lookup and each
+  subtable begins at: 256 and 64 bits, by the last bits of the glyph's number.
+  Only a glyph that both let through is searched in the subtable's coverage.
 
 Entries whose matches stay inside syllables run syllable by syllable: all of
 them over the first one, then all over the next. The result is that of whole
@@ -635,13 +644,29 @@ and all threads:
 
 - its checked tables, with the place and the [sieve](#the-walk) of every
   subtable;
-- the last 16 requests with their recipes.
+- the last 16 requests with their recipes;
+- what the runs of each recipe have learnt.
 
-It is prepared once, in O(lookups + bytes of the tables), so opening a face
-costs none of it. Its size does not grow with the texts shaped, and no lock is
-held while a run shapes.
+The tables are checked once, in O(lookups + bytes), at the first run, so opening
+a face costs none of it. No lock is held while a run shapes.
 
-<!-- What a face learns from its runs, and the bound of its size. -->
+**What runs learn.** The runs of one recipe at the same coordinates share a *box*
+(`held.rs`). For each glyph met it has the entries that begin there: those that
+cover it in a subtable and don't pass over it.
+
+- **It never changes a result.** What isn't known leaves every entry on.
+  `held/tests.rs` compares runs with a box in any state with runs without one, on
+  random fonts.
+- **Sets of entries are kept once.** Many glyphs share one, so a glyph takes 8
+  bytes: its key and the number of its set.
+- **The first run of a request has none.** Learning makes a short run a fifth
+  dearer, and many a face shapes one short text and no more.
+- **A run takes the box along** and brings it back, so threads never wait for
+  each other. One that finds it gone starts another.
+- **Its size is bounded.** The recipes and boxes of a face take 2 MiB at most
+  while no run is at work. Past that the requests that were longest unused leave.
+  A box of 2 MiB learns nothing more, and a recipe keeps those of the last 16
+  coordinates.
 
 ### Shaping cache
 

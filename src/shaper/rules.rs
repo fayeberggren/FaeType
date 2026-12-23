@@ -62,7 +62,11 @@ fn nothing(place: Place) -> Tried {
 /// The bytes of `subtable` of `table` from its start on, and the index of `glyph`
 /// in its coverage. `None` if it doesn't begin there. O(log glyphs), and O(1)
 /// for most glyphs that it doesn't begin at.
-fn begins<'a>(table: &'a [u8], subtable: &Subtable, glyph: u16) -> Option<(&'a [u8], u16)> {
+pub(super) fn begins<'a>(
+    table: &'a [u8],
+    subtable: &Subtable,
+    glyph: u16,
+) -> Option<(&'a [u8], u16)> {
     if subtable.glyphs >> (glyph & 63) & 1 == 0 {
         return None;
     }

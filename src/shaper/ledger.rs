@@ -187,6 +187,11 @@ impl Words {
         [question, &rest[..(lengths & 0xFFFF) as usize]]
     }
 
+    /// Word `at` of the question that has the entry `number`. O(1).
+    pub fn asked(&self, number: u32, at: usize) -> u32 {
+        self.words[number as usize + 1 + at]
+    }
+
     /// The hash of `question`, never 0. O(question).
     fn hash(&self, question: &[u32]) -> u32 {
         let mut mix = self.seed.mix();
@@ -196,6 +201,20 @@ impl Words {
             mix.pair(word(0) | word(1) << 32, word(2) | word(3) << 32);
         }
         (mix.finish() as u32).max(1)
+    }
+}
+
+#[cfg(test)]
+impl Ledger {
+    /// Forgets the keys for which `forgets` says so. O(places).
+    pub fn forget(&mut self, mut forgets: impl FnMut() -> bool) {
+        let places = std::mem::take(&mut self.places);
+        self.held = 0;
+        for [key, value] in places {
+            if key != 0 && !forgets() {
+                self.put(key, value);
+            }
+        }
     }
 }
 

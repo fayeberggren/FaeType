@@ -3,12 +3,13 @@
 
 use std::ops::Range;
 
+use super::held::mark;
 use super::recipe::settle;
 use super::row::Row;
 use super::rules::try_at;
 use super::syllable::cut;
 use super::work::SYLLABLE;
-use super::{Job, Place, Step};
+use super::{Job, Open, Place, Step};
 
 /// All that happens between reading and placing: the cut into syllables, the
 /// steps and settings before every lookup, and the entries of `GSUB` with the
@@ -65,39 +66,76 @@ fn stages(job: &mut Job, entries: Range<u16>, steps: &[(u16, Step)]) {
 }
 
 /// Tries each of `entries` in turn at every glyph of the row's stretch where it
-/// is on: from the first to the last, but a reverse chain from the last to the
-/// first (S1). Once the work is spent, it does nothing (W3). O(entries × glyphs),
-/// and what the tries cost where a lookup may begin at a glyph.
+/// may act: from the first to the last, but a reverse chain from the last to the
+/// first (S1). Once the work is spent, it does nothing (W3). O(glyphs) for every
+/// 64 entries and for each that may act somewhere, and what it costs there.
 pub(super) fn walk(job: &mut Job, entries: Range<u16>) {
-    for number in entries {
-        job.entry = number;
-        let lookup = job.recipe.entries[usize::from(number)].lookup;
-        let Some(open) = job.open(lookup) else {
-            continue;
-        };
-        let places = job.row.stretch();
-        if !job.work.pass(16 + places.len() as u64) {
-            return;
+    if job.held.is_none() {
+        return entries.for_each(|number| pass(job, number));
+    }
+    let (mut start, end) = (u32::from(entries.start), u32::from(entries.end));
+    while start < end {
+        let (word, next) = (start / 64, end.min((start / 64 + 1) * 64));
+        let mut left = u64::MAX << (start % 64) & u64::MAX >> (63 - (next - 1) % 64);
+        let mut marked = mark(job, word as usize);
+        while marked & left != 0 {
+            let number = (marked & left).trailing_zeros();
+            pass(job, (64 * word + number) as u16);
+            left &= !1 << number;
+            if left != 0 && job.row.has_changed() {
+                // A later one may only now have something to do.
+                marked = mark(job, word as usize);
+            }
         }
-        let go_on = |job: &mut Job, place: Place| {
-            let record = &job.row[place];
-            if !open.view.is_on(record) || !open.lookup.sieve.may_hold(record.glyph) {
-                return place + 1;
+        start = next;
+    }
+}
+
+/// Tries entry `number` where the marks say that it may act, or at every glyph
+/// if there is no box to mark them by.
+#[inline(always)]
+fn pass(job: &mut Job, number: u16) {
+    job.entry = number;
+    let entry = &job.recipe.entries[usize::from(number)];
+    let Some(open) = job.open(entry.lookup) else {
+        return;
+    };
+    if !job.work.pass(16 + job.row.stretch().len() as u64) {
+        return;
+    }
+    let bit = 1 << (number % 64);
+    if open.lookup.kind == 8 && number < job.recipe.placing {
+        for place in job.row.stretch().rev() {
+            if job.row.mark_at(place) & bit != 0 {
+                go_on(job, &open, place);
             }
-            let tried = try_at(job, &open, place, None, 0);
-            if tried.matched { tried.on } else { place + 1 }
-        };
-        if open.lookup.kind == 8 && number < job.recipe.placing {
-            for place in places.rev() {
-                go_on(job, place);
-            }
-        } else {
-            let mut place = places.start;
-            while place < job.row.stretch().end {
-                place = go_on(job, place);
-            }
+        }
+    } else if job.held.is_some() {
+        let mut place = job.row.stretch().start;
+        while place < job.row.stretch().end {
+            place = match job.row.mark_at(place) & bit {
+                0 => place + 1,
+                _ => go_on(job, &open, place),
+            };
+        }
+    } else {
+        let mut place = job.row.stretch().start;
+        while place < job.row.stretch().end {
+            place = go_on(job, &open, place);
         }
     }
+}
+
+/// Tries the entry at work, which has the lookup `open`, at `place` if it may
+/// begin there. Where its pass goes on.
+#[inline(always)]
+fn go_on(job: &mut Job, open: &Open, place: Place) -> Place {
+    let record = &job.row[place];
+    if !open.view.is_on(record) || !open.lookup.sieve.may_hold(record.glyph) {
+        return place + 1;
+    }
+    let tried = try_at(job, open, place, None, 0);
+    if tried.matched { tried.on } else { place + 1 }
 }
 
 #[cfg(test)]

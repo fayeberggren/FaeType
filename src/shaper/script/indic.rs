@@ -155,6 +155,7 @@ fn of_rank(row: &Row, places: Range<Place>, rank: u8) -> Range<Place> {
 
 /// What the rules of a syllable go by beside its glyphs, and the switches that
 /// they give (Glyphs that each Indic feature reaches). It stays with the recipe.
+#[cfg_attr(test, derive(Clone))]
 pub struct Model {
     script: Script,
     /// Whether it is the new one.

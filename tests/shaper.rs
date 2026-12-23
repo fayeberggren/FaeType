@@ -8,7 +8,7 @@ mod shaper {
     use std::ops::Range;
 
     pub use faetype::shaper::{Direction, Feature, Run, ShapedRun, is_default_ignorable};
-    pub use faetype::shaper::{native_direction, shape};
+    pub use faetype::shaper::{native_direction, shape, shape_holding};
     use faetype::tables::Tag;
 
     /// `tag` set to `value` for the bytes of `range`, or for the whole run.
@@ -23,7 +23,7 @@ use std::sync::Arc;
 use faetype::face::FaceInstance;
 use faetype::shaper::ShapeCache;
 
-use shaper::{Direction, Feature, Run, ShapedRun, native_direction, shape};
+use shaper::{Direction, Feature, Run, ShapedRun, native_direction, shape, shape_holding};
 
 const LONG: &str = "a long syllable, whose letters keep their own clusters here";
 const MIRROR: &str = "a stretched mark from left to right, here the mirror image of right to left";
@@ -76,7 +76,8 @@ const UNCUT: &[&str] = &[
 ];
 
 /// Cuts the run before each cluster without the flag and shapes both pieces
-/// (`Breaking lines`), and asks a cache for it twice. O(clusters × shaping).
+/// (`Breaking lines`), asks a cache for it twice, and shapes it with all that a
+/// run can keep and with nothing. O(clusters × shaping).
 fn check(
     line: &str,
     instance: &FaceInstance,
@@ -88,6 +89,11 @@ fn check(
     let kept = cache.shape(instance, run, features);
     if *kept != *shaped || !Arc::ptr_eq(&kept, &cache.shape(instance, run, features)) {
         return Some("the cache gives another result".into());
+    }
+    for most in [0, usize::MAX] {
+        if shape_holding(most, instance, run, features) != *shaped {
+            return Some(format!("with {most} bytes kept the result is another"));
+        }
     }
     let native = native_direction(run.script);
     if native.is_some_and(|native| native != run.direction)

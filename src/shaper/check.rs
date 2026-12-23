@@ -564,7 +564,7 @@ impl Check<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::tables::Directory;
     use crate::tables::layout::tests::{classes2, coverage1, coverage2};
@@ -572,7 +572,7 @@ mod tests {
     use crate::test_fonts::bundled;
 
     /// A part of a structure.
-    enum Part {
+    pub enum Part {
         Bytes(Vec<u8>),
         /// The 16-bit offset of a structure.
         Near(Vec<u8>),
@@ -600,7 +600,7 @@ mod tests {
 
     /// The structure of `parts`, and behind it in order what its offsets lead
     /// to. O(bytes).
-    fn join(parts: Vec<Part>) -> Vec<u8> {
+    pub fn join(parts: Vec<Part>) -> Vec<u8> {
         let size = |part: &Part| match part {
             Part::Bytes(bytes) => bytes.len(),
             Part::Near(_) => 2,
@@ -631,6 +631,7 @@ mod tests {
     macro_rules! table {
         ($($part:expr),* $(,)?) => { join(vec![$(Part::from($part)),*]) };
     }
+    pub(in crate::shaper) use table;
 
     fn long(number: u32) -> Part {
         Part::Bytes(number.to_be_bytes().to_vec())

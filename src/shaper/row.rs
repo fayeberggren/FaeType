@@ -13,11 +13,22 @@ use super::work::Work;
 use super::{Home, Place, Record, Saw, Seen, UNKNOWN, View, hidden, history};
 use crate::tables::layout::{Gdef, glyph_class};
 
+/// The mark of a glyph that has to be asked for. Until then every entry may act
+/// on it.
+pub(super) const ASK: u64 = u64::MAX;
+
 /// A run's glyphs in the order of the lookups.
 pub(super) struct Row<'a> {
     /// In order, but for `room` free ones before the glyph at `gap`. The gap
     /// goes along with the edits, so a pass moves each record once.
     records: Vec<Record>,
+    /// Beside each record a bit for each of 64 entries that may act on it.
+    marks: Vec<u64>,
+    /// Which 64 entries of the recipe they stand for, if they do so in all of the
+    /// stretch.
+    word: Option<usize>,
+    /// Whether an edit has left an [`ASK`].
+    changed: bool,
     gap: Place,
     room: usize,
     /// Where `next` and `before` stop.
@@ -66,6 +77,9 @@ impl<'a> Row<'a> {
     pub fn new(gdef: Gdef<'a>, work: &'a Work) -> Row<'a> {
         Row {
             records: Vec::new(),
+            marks: Vec::new(),
+            word: None,
+            changed: false,
             gap: 0,
             room: 0,
             stretch: 0..0,
@@ -91,11 +105,13 @@ impl<'a> Row<'a> {
     /// Makes room for `count` records, for reading.
     pub fn reserve(&mut self, count: usize) {
         self.records.reserve(count);
+        self.marks.reserve(count);
     }
 
     /// Puts `record` at the end, for reading.
     pub fn push(&mut self, record: Record) {
         self.records.push(record);
+        self.marks.push(ASK);
         self.stretch.end += 1;
     }
 
@@ -103,16 +119,51 @@ impl<'a> Row<'a> {
     /// nothing outside.
     pub fn narrow(&mut self, places: Range<Place>) {
         self.stretch = places;
+        self.word = None;
     }
 
     pub fn widen(&mut self) {
-        self.stretch = 0..self.len();
+        self.narrow(0..self.len());
     }
 
     /// The places for the lookups to go through: all, or those left by
     /// [`Row::narrow`]. Its end moves with each edit.
     pub fn stretch(&self) -> Range<Place> {
         self.stretch.clone()
+    }
+
+    /// Has the marks stand for the 64 entries of `word`: if they stood for others,
+    /// all glyphs of the stretch are to be asked. O(1), or O(glyphs) then.
+    pub fn stand_for(&mut self, word: usize) {
+        if self.word != Some(word) {
+            self.ask_again(self.stretch());
+            self.word = Some(word);
+        }
+        self.changed = false;
+    }
+
+    /// Whether an edit has left an [`ASK`] since [`Row::stand_for`].
+    pub fn has_changed(&self) -> bool {
+        self.changed
+    }
+
+    /// Marks the glyph at `place` with the entries that may act on it.
+    pub fn mark(&mut self, place: Place, entries: u64) {
+        let at = self.at(place);
+        self.marks[at] = entries;
+    }
+
+    pub fn mark_at(&self, place: Place) -> u64 {
+        self.marks[self.at(place)]
+    }
+
+    /// Has the glyphs of `places` asked again. O(places).
+    fn ask_again(&mut self, places: Range<Place>) {
+        for place in places {
+            let at = self.at(place);
+            self.marks[at] = ASK;
+        }
+        self.changed = true;
     }
 
     /// The first glyph behind `from` that the flags don't pass over, if it lies
@@ -249,6 +300,7 @@ impl<'a> Row<'a> {
     pub fn switch(&mut self, place: Place, off: u32, on: u32) {
         let switches = &mut self.record(place).switches;
         *switches = *switches & !off | on;
+        self.ask_again(place..place + 1);
     }
 
     /// Gives the glyph at `place` another kind and rank, for a script.
@@ -265,6 +317,7 @@ impl<'a> Row<'a> {
     /// Makes `places` a syllable of a number and a type, for the cut.
     /// O(places).
     pub fn set_syllable(&mut self, places: Range<Place>, number: u8, syllable_type: u8) {
+        self.ask_again(places.clone());
         for place in places {
             let record = self.record(place);
             (record.syllable, record.syllable_type) = (number, syllable_type);
@@ -448,6 +501,7 @@ impl<'a> Row<'a> {
     /// Marks `places` for leaving once `morx` is done (D3 of `apple.md`).
     /// O(places).
     pub fn mark_deleted(&mut self, places: Range<Place>) {
+        self.ask_again(places.clone());
         for place in places {
             self.record(place).hidden |= hidden::DELETED;
         }
@@ -575,6 +629,7 @@ impl<'a> Row<'a> {
     /// join what this mixes. O(p log p) for p places.
     pub fn arrange(&mut self, places: Range<Place>) {
         self.edit(places.len());
+        self.ask_again(places.clone());
         self.slice(places).sort_by_key(|record| record.rank);
     }
 
@@ -591,6 +646,7 @@ impl<'a> Row<'a> {
     /// along, as in [`Row::arrange`]. O(places).
     pub fn slide(&mut self, places: Range<Place>, count: usize) {
         self.edit(places.len());
+        self.ask_again(places.clone());
         self.slice(places).rotate_left(count);
     }
 
@@ -598,6 +654,7 @@ impl<'a> Row<'a> {
     /// O(places).
     pub fn reverse(&mut self, places: Range<Place>) {
         self.edit(places.len());
+        self.ask_again(places.clone());
         self.slice(places).reverse();
     }
 
@@ -624,6 +681,7 @@ impl<'a> Row<'a> {
 
     /// Writes `glyph` at `place`, and all that goes with it. O(log classes).
     fn write(&mut self, place: Place, glyph: u16, class: u8) -> &mut Record {
+        self.ask_again(place..place + 1);
         let at = self.at(place);
         let (gdef, record) = (&self.gdef, &mut self.records[at]);
         record.glyph = glyph;
@@ -651,12 +709,15 @@ impl<'a> Row<'a> {
             let more = (count - self.room).max(rest.len() / 2);
             self.records.resize(rest.end + more, Record::default());
             self.records.copy_within(rest.clone(), rest.start + more);
+            self.marks.resize(rest.end + more, ASK);
+            self.marks.copy_within(rest.clone(), rest.start + more);
             self.work.charge(rest.len());
             self.room += more;
         }
         self.gap += count;
         self.room -= count;
         self.stretch.end += count;
+        self.ask_again(place..place + count);
         true
     }
 
@@ -665,6 +726,7 @@ impl<'a> Row<'a> {
         self.shift(places.start);
         self.room += places.len();
         self.stretch.end -= places.len();
+        self.ask_again(places.start..places.start);
     }
 
     /// Moves the gap before the glyph at `place`. O(records between).
@@ -675,7 +737,8 @@ impl<'a> Row<'a> {
                 false => (self.gap + self.room..place + self.room, self.gap),
             };
             self.work.charge(from.len());
-            self.records.copy_within(from, to);
+            self.records.copy_within(from.clone(), to);
+            self.marks.copy_within(from, to);
         }
         self.gap = place;
     }
@@ -760,18 +823,48 @@ mod tests {
         text.bytes().enumerate().map(record).collect()
     }
 
-    /// `records` with the gap before `gap`, of `room` places.
+    /// `records` with the gap before `gap`, of `room` places. Each is marked with
+    /// its place.
     fn with_gap<'a>(records: &[Record], gap: Place, room: usize, work: &'a Work) -> Row<'a> {
         let mut row = Row::new(Gdef::default(), work);
         for (place, &record) in records.iter().enumerate() {
             if place == gap {
                 row.records.resize(gap + room, Record::default());
+                row.marks.resize(gap + room, ASK);
             }
             row.push(record);
         }
         row.records.resize(records.len() + room, Record::default());
+        row.marks.resize(records.len() + room, ASK);
         (row.gap, row.room) = (gap, room);
+        (0..records.len()).for_each(|place| row.mark(place, place as u64));
         row
+    }
+
+    /// Checks that `row`, made of `records` by [`with_gap`] and then edited, has
+    /// left no mark on a glyph for which it may be another now. Whose marks are
+    /// left.
+    fn left(records: &[Record], row: &Row) -> Vec<u64> {
+        let says = |record: &Record| {
+            let circle = record.is(history::CIRCLE);
+            let Record {
+                glyph,
+                switches,
+                syllable,
+                hidden,
+                ..
+            } = *record;
+            (glyph, switches, syllable, hidden, circle)
+        };
+        let mut left = Vec::new();
+        for place in 0..row.len() {
+            let mark = row.mark_at(place);
+            if mark != ASK {
+                assert_eq!(says(&all(row)[place]), says(&records[mark as usize]));
+                left.push(mark);
+            }
+        }
+        left
     }
 
     fn row<'a>(text: &str, work: &'a Work) -> Row<'a> {
@@ -1361,6 +1454,42 @@ mod tests {
     }
 
     #[test]
+    fn a_mark_stays_until_its_glyph_changes() {
+        type Change<'e> = &'e dyn Fn(&mut Row);
+        let edits: [(Change, &[u64]); 11] = [
+            (&|row| row.switch(2, 0, 1), &[0, 1, 3, 4]),
+            (&|row| row.set_syllable(2..4, 1, 0), &[0, 1, 4]),
+            (&|row| row.mark_deleted(2..3), &[0, 1, 3, 4]),
+            (&|row| row.change(2, 7), &[0, 1, 3, 4]),
+            (&|row| row.delete(2..3), &[0, 1, 3, 4]),
+            (
+                &|row| assert!(row.split(2, [7, 8].into_iter())),
+                &[0, 1, 3, 4],
+            ),
+            (&|row| assert!(row.insert_circle(2, 2, 7)), &[0, 1, 2, 3, 4]),
+            (&|row| row.rotate(2..4, 1), &[0, 1, 4]),
+            (&|row| row.reverse(0..2), &[2, 3, 4]),
+            (
+                &|row| {
+                    row.set_rank(3, 1);
+                    row.arrange(3..5);
+                },
+                &[0, 1, 2],
+            ),
+            (&|row| row.one_cluster(0..5), &[0, 1, 2, 3, 4]),
+        ];
+        let records = records("abcde");
+        for (number, (edit, stay)) in edits.iter().enumerate() {
+            for (gap, room) in [(0, 0), (2, 3), (5, 1)] {
+                let work = Work::of_run(9);
+                let mut row = with_gap(&records, gap, room, &work);
+                edit(&mut row);
+                assert_eq!(left(&records, &row), *stay, "edit {number}, gap {gap}");
+            }
+        }
+    }
+
+    #[test]
     fn an_edit_past_the_limit_changes_nothing() {
         // 10.400 glyphs for one character.
         let work = Work::of_run(1);
@@ -1602,6 +1731,7 @@ mod tests {
                         edit(&mut row);
                         assert_eq!(all(&row), expected.0, "{records:?}, gap {gap}, {room}");
                         assert_eq!(row.stretch(), 0..row.len());
+                        left(&records, &row);
                     }
                 };
                 for places in ranges(length) {

@@ -2,11 +2,12 @@
 //! what a face keeps for the next one.
 
 use std::mem::take;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::apple::leave;
 use super::beside::beside;
 use super::check::check;
+use super::held::Held;
 use super::kern::kern;
 use super::position::{place, settle};
 use super::read::read;
@@ -39,14 +40,35 @@ pub struct ShapedRun {
 /// begin at them), but for what the rules of the font cost, which
 /// the run's budget bounds (`engine.md`, 13).
 pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> ShapedRun {
+    shape_by(instance, run, features, from_text_to_page)
+}
+
+/// As [`shape`], but keeping at most `most` bytes of what the run learns of the
+/// font, and only for itself.
+#[doc(hidden)]
+pub fn shape_holding(
+    most: usize,
+    instance: &FaceInstance,
+    run: &Run,
+    features: &[Feature],
+) -> ShapedRun {
+    shape_by(instance, run, features, |job| {
+        let held = job.held.replace(Held::new(job.recipe, most).into());
+        let glyphs = from_text_to_page(job);
+        job.held = held;
+        glyphs
+    })
+}
+
+fn shape_by(
+    instance: &FaceInstance,
+    run: &Run,
+    features: &[Feature],
+    shape: impl FnOnce(&mut Job) -> Vec<ShapedGlyph>,
+) -> ShapedRun {
     let face = instance.face();
     let characters = run.text.get(run.range.clone()).unwrap_or("").chars();
     let work = Work::of_run(characters.clone().count());
-    let shape = |job: &mut Job| {
-        read(job);
-        lookups(job);
-        close(job)
-    };
     ShapedRun {
         glyphs: match characters.as_str() {
             "" => Vec::new(),
@@ -54,6 +76,12 @@ pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> Shaped
         },
         units_per_em: face.units_per_em(),
     }
+}
+
+fn from_text_to_page(job: &mut Job) -> Vec<ShapedGlyph> {
+    read(job);
+    lookups(job);
+    close(job)
 }
 
 /// Changes the glyphs and places them. O(glyphs) but for the lookups.
@@ -139,11 +167,12 @@ fn part_of(shaper: Shaper, script: Script) -> &'static Part {
 /// What a face keeps for shaping from its first run on.
 pub(crate) struct Kept {
     checked: Checked,
-    /// The last requests, each once and the latest first.
+    /// The last requests, each once and the latest first. Those at the end leave
+    /// when all recipes and what they hold come to more than [`BYTES`].
     requests: Mutex<Vec<Request>>,
 }
 
-/// The requests that a face keeps at most.
+/// The requests that a face keeps at most, and the boxes at rest of each.
 const REQUESTS: usize = 16;
 
 /// What runs ask for in their callers' words, and what that comes to.
@@ -154,7 +183,59 @@ struct Request {
     language: String,
     records: [Option<u32>; 2],
     features: Vec<Feature>,
-    answer: Arc<(Question, Recipe)>,
+    answer: Arc<Answer>,
+}
+
+/// What requests that ask the same share.
+struct Answer {
+    question: Question,
+    recipe: Recipe,
+    /// What its runs hold, for the coordinates of each, the latest last. A run
+    /// takes one along, so that nobody waits for it.
+    at_rest: Mutex<Vec<AtRest>>,
+}
+
+/// Coordinates, and what runs with them hold. The first of them holds nothing, as
+/// many a face shapes one short text and no more.
+type AtRest = (Box<[i32]>, Option<Box<Held>>);
+
+/// The bytes of all recipes of a face and what they hold, while no run is at
+/// work.
+pub(super) const BYTES: usize = 2 << 20;
+
+/// What a thread that panicked leaves is whole: it only pushes and takes.
+fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Answer {
+    /// What a run with `coords` has at hand.
+    fn take(&self, coords: &[i32]) -> AtRest {
+        let mut at_rest = lock(&self.at_rest);
+        let Some(place) = at_rest.iter().rposition(|its| *its.0 == *coords) else {
+            return (coords.into(), None);
+        };
+        let (coords, held) = at_rest.remove(place);
+        let new = || Held::new(&self.recipe, BYTES).into();
+        (coords, Some(held.unwrap_or_else(new)))
+    }
+
+    /// Puts back what a run has taken.
+    fn put(&self, its: AtRest) {
+        let mut at_rest = lock(&self.at_rest);
+        if at_rest.len() == REQUESTS {
+            at_rest.remove(0);
+        }
+        at_rest.reserve_exact(1);
+        at_rest.push(its);
+    }
+
+    /// O(boxes at rest).
+    fn bytes(&self) -> usize {
+        let at_rest = lock(&self.at_rest);
+        let held = at_rest.iter().filter_map(|its| its.1.as_deref());
+        self.recipe.bytes() + held.map(Held::bytes).sum::<usize>()
+    }
 }
 
 impl Kept {
@@ -175,30 +256,36 @@ impl Kept {
         work: &Work,
         then: impl FnOnce(&mut Job) -> T,
     ) -> T {
-        let (checked, recipe) = (&self.checked, &self.answer(instance, run, features).1);
+        let answer = self.answer(instance, run, features);
         let mut scratch = Scratch::default();
-        then(&mut Job::new(
+        let mut job = Job::new(
             instance,
             run,
             features,
-            checked,
-            recipe,
+            &self.checked,
+            &answer.recipe,
             work,
             &mut scratch,
-        ))
+        );
+        let (coords, held) = answer.take(instance.coords());
+        let bytes = |held: &Option<Box<Held>>| held.as_deref().map_or(0, Held::bytes);
+        let before = bytes(&held);
+        job.held = held;
+        let result = then(&mut job);
+        let after = bytes(&job.held);
+        answer.put((coords, job.held));
+        if before == 0 || after > before {
+            self.let_go();
+        }
+        result
     }
 
     /// The recipe for `run`, with its question. Different requests that come to
     /// one question share it. O(length of the language and features) for a
     /// request that is kept.
-    fn answer(
-        &self,
-        instance: &FaceInstance,
-        run: &Run,
-        features: &[Feature],
-    ) -> Arc<(Question, Recipe)> {
+    fn answer(&self, instance: &FaceInstance, run: &Run, features: &[Feature]) -> Arc<Answer> {
         let (directions, records) = ([run.direction, shaped(run)], records(instance));
-        let mut requests = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut requests = lock(&self.requests);
         let known = requests.iter().position(|request| {
             (request.script, request.directions) == (run.script, directions)
                 && request.records == records
@@ -211,7 +298,9 @@ impl Kept {
         }
         let checked = &self.checked;
         let question = Question::new(instance, checked, checked.morx.is_some(), run, features);
-        let same = requests.iter().find(|request| request.answer.0 == question);
+        let same = requests
+            .iter()
+            .find(|request| request.answer.question == question);
         let answer = match same {
             Some(request) => request.answer.clone(),
             None => {
@@ -220,7 +309,11 @@ impl Kept {
                     None => part_of(question.shaper, question.script),
                 };
                 let recipe = Recipe::new(instance, checked, &question, part);
-                Arc::new((question, recipe))
+                Arc::new(Answer {
+                    question,
+                    recipe,
+                    at_rest: Mutex::default(),
+                })
             }
         };
         requests.truncate(REQUESTS - 1);
@@ -234,6 +327,26 @@ impl Kept {
         };
         requests.insert(0, request);
         answer
+    }
+
+    /// The bytes of all recipes and what they hold.
+    #[cfg(test)]
+    pub(super) fn bytes(&self) -> usize {
+        let requests = lock(&self.requests);
+        requests.iter().map(|request| request.answer.bytes()).sum()
+    }
+
+    /// Lets go of the requests that were longest unused, with their recipes and
+    /// boxes, until the others fit. A box past the bound leaves too, as a run
+    /// would add nothing to it. O(requests + boxes at rest).
+    fn let_go(&self) {
+        let mut left = BYTES;
+        lock(&self.requests).retain(|request| {
+            let bytes = request.answer.bytes();
+            let fits = bytes <= left;
+            left -= if fits { bytes } else { left };
+            fits
+        });
     }
 }
 
@@ -288,6 +401,20 @@ mod tests {
             assert_eq!(again, others < REQUESTS);
             assert_eq!(kept.requests.lock().unwrap().len(), REQUESTS);
         }
+    }
+
+    #[test]
+    fn a_recipe_has_boxes_for_the_last_coordinates() {
+        let font = FaceInstance::new(bundled()[2].clone(), &[]);
+        let kept = Kept::new(&font.face().font());
+        let answer = kept.answer(&font, &run("a"), &[]);
+        for coordinate in 0..=REQUESTS as i32 {
+            let first = answer.take(&[coordinate]);
+            assert!(first.1.is_none());
+            answer.put(first);
+        }
+        assert!(answer.take(&[0]).1.is_none());
+        assert!(answer.take(&[REQUESTS as i32]).1.is_some());
     }
 
     #[test]

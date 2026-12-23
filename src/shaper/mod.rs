@@ -41,6 +41,7 @@ mod beside;
 mod cache;
 mod check;
 mod compare;
+mod held;
 mod kern;
 mod ledger;
 mod letter;
@@ -67,9 +68,10 @@ use std::sync::OnceLock;
 pub use self::cache::{BUDGET, ShapeCache};
 pub use self::read::is_default_ignorable;
 pub(crate) use self::run::Kept;
-pub use self::run::{ShapedRun, shape};
+pub use self::run::{ShapedRun, shape, shape_holding};
 pub use self::tags::{native_direction, own_shaper, script_tags};
 
+use self::held::Held;
 use self::kern::Kerning;
 use self::position::Links;
 use self::row::Row;
@@ -586,6 +588,7 @@ enum Joiners {
 type Step = fn(&mut Job);
 
 /// What a run asks of its font, worked out for all runs that ask the same.
+#[cfg_attr(test, derive(Clone))]
 struct Recipe {
     /// The Default one where `morx` serves the run.
     part: &'static Part,
@@ -648,6 +651,14 @@ impl Recipe {
         let tag = Tag::new(tag);
         let first = self.settings.partition_point(|setting| setting.tag < tag);
         self.settings.get(first).filter(|its| its.tag == tag)
+    }
+
+    /// The bytes that it holds.
+    fn bytes(&self) -> usize {
+        size_of_val(&self.entries[..])
+            + size_of_val(&self.steps[..])
+            + size_of_val(&self.choices[..])
+            + size_of_val(&self.settings[..])
     }
 }
 
@@ -718,6 +729,9 @@ struct Job<'a> {
     links: Links<'a>,
     /// For advances and outlines.
     scratch: &'a mut Scratch,
+    /// What is known of the font from earlier runs. Without it every entry is
+    /// tried at every glyph, and the result is the same.
+    held: Option<Box<Held>>,
 }
 
 impl<'a> Job<'a> {
@@ -757,6 +771,7 @@ impl<'a> Job<'a> {
             placed: Vec::new(),
             links: Links::new(work),
             scratch,
+            held: None,
         }
     }
 
