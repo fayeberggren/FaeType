@@ -17,3 +17,19 @@
 ../fonts/kern-carry-twice.ttf;--show-flags;U+0061,U+0062,U+0063,U+0064,U+0065;[a=0+510|b=1@0,50+520#1|c=2@0,80+530#1|d=3@0,20+540#1|e=4@0,20+550#1]
 # [G2, G4] without GDEF classes a new glyph keeps the old one's class: the same glyph from a mark is skipped, from a letter not
 ../fonts/class-kept.ttf;--no-positions;U+0062,U+00B4,U+0061,U+0301;[b=0|x2=1|a=2|x1=2]
+# Contexts of GSUB and GPOS that are equal byte for byte, at equal offsets, and begin at other glyphs: a in GSUB, c in GPOS
+../fonts/tables-alike.ttf;--show-flags;U+0061,U+0062,U+0063,U+0062,U+0061,U+0064,U+0063,U+0064,U+0061,U+0065,U+0063,U+0065;[x1=0+780|b=1+520#1|c=2+630|b=3+520#1|x1=4+780|d=5+540#1|c=6+630|d=7+540#1|x1=8+780|e=9+550#1|c=10+630|e=11+550#1]
+../fonts/tables-alike.ttf;--show-flags;U+0063,U+0062,U+0061,U+0062,U+0063,U+0064,U+0061,U+0064,U+0063,U+0065,U+0061,U+0065;[c=0+630|b=1+520#1|x1=2+780|b=3+520#1|c=4+630|d=5+540#1|x1=6+780|d=7+540#1|c=8+630|e=9+550#1|x1=10+780|e=11+550#1]
+# Glyphs 65.534 and 65.535, the last numbers there are, put out by a substitution: as neighbours, and as the first of a rule
+../fonts/glyphs-last.ttf;--show-flags;U+0061,U+0062;[gid65534=0+20|gid65535=1+0#1]
+../fonts/glyphs-last.ttf;--show-flags;U+0061,U+0061,U+0062,U+0062,U+0061;[gid65534=0+10|gid65534=1+20#1|gid65535=2+40#1|gid65535=3+30#1|gid65534=4+0#1]
+../fonts/glyphs-last.ttf;--show-flags;U+0061,U+0063,U+0062,U+0063;[x1=0+780|x2=2+790]
+../fonts/glyphs-last.ttf;--show-flags;U+0064,U+0062,U+0064;[d=0+590|gid65535=1+60#1|d=2+540#1]
+../fonts/glyphs-last.ttf;--show-flags;U+0062;[gid65535=0+0]
+../fonts/glyphs-last.ttf;--show-flags --features=ss01;U+0061,U+0062,U+0064,U+0061,U+0062;[x3=0+800|x4=1+810|d=2+540|x3=3+800|x4=4+810]
+# Glyph 0 beside glyph 0: characters that the font lacks, and U+0000
+../fonts/notdefs.ttf;--show-flags;U+0000;[.notdef=0+500]
+../fonts/notdefs.ttf;--show-flags;U+0000,U+0000;[.notdef=0+510|.notdef=1+500#1]
+../fonts/notdefs.ttf;--show-flags;U+E000,U+E001,U+E002;[.notdef=0+510|.notdef=1+510#1|.notdef=2+500#1]
+../fonts/notdefs.ttf;--show-flags;U+0061,U+0000,U+E000,U+0061;[a=0+540|.notdef=1+510#1|.notdef=2+520#1|a=3+510#1]
+../fonts/notdefs.ttf;--show-flags --features=ss01;U+E000,U+0000,U+E000,U+0061;[x1=0+780|.notdef=2+520|a=3+510#1]

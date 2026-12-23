@@ -320,3 +320,35 @@ case("abcde", "--show-flags")
 note "[G2, G4] without GDEF classes a new glyph keeps the old one's class: the same glyph from a mark is skipped, from a letter not"
 face("class-kept", { GSUB = F.layout({ { "ccmp", 0, 1 } }, { { F.single { acute = "x1", u00B4 = "x1" } }, { flag = F.IGNORE.mark, F.single { x1 = "x2" } } }) })
 case("b u00B4 a acute", SHORT)
+note "Contexts of GSUB and GPOS that are equal byte for byte, at equal offsets, and begin at other glyphs: a in GSUB, c in GPOS"
+local function contexts(kind, first)
+  local w, cover = F.words, F.coverage(first)
+  local function rule(second) return F.join { 1, w { 2, 1, second, 0, 3 } } end
+  return { { kind, F.join { 1, cover, 1, rule(G.b) } } },
+    { { kind, F.join { 2, cover, F.classes { [1] = "d" }, 1, rule(1) } } },
+    { { kind, F.join { 3, 2, 1, cover, F.coverage "e", 0, 3 } } }
+end
+local function alike(kind, first, change)
+  local one, two, three = contexts(kind, first)
+  return F.layout({ { kind == 5 and "calt" or "dist", 0, 1, 2 } }, { one, two, three, { change } })
+end
+face("tables-alike", { GSUB = alike(5, "a", F.single { a = "x1" }), GPOS = alike(7, "c", F.adjust("c", { w = 100 })) })
+case("abcbadcdaece", "--show-flags")
+case("cbabcdadceae", "--show-flags")
+note "Glyphs 65.534 and 65.535, the last numbers there are, put out by a substitution: as neighbours, and as the first of a rule"
+local LAST = { 65534, 65535 }
+face("glyphs-last", { GSUB = F.layout({ { "calt", 0, 1 }, { "ss01", 2 } }, {
+  { F.single { a = LAST[1], b = LAST[2] } },
+  { F.ligature { { { LAST[1], "c" }, "x1" }, { { LAST[2], "c" }, "x2" } } },
+  { F.single { [LAST[1]] = "x3", [LAST[2]] = "x4" } },
+}), GPOS = F.layout({ { "dist", 0 } }, { { F.pair {
+  { LAST[1], LAST[1], { w = 10 } }, { LAST[1], LAST[2], { w = 20 } }, { LAST[2], LAST[1], { w = 30 } },
+  { LAST[2], LAST[2], { w = 40 } }, { "d", LAST[2], { w = 50 } }, { LAST[2], "d", { w = 60 } },
+} } }) })
+for _, t in ipairs { "ab", "aabba", "acbc", "dbd", "b" } do case(t, "--show-flags") end
+case("abdab", "--show-flags --features=ss01")
+note "Glyph 0 beside glyph 0: characters that the font lacks, and U+0000"
+face("notdefs", { GSUB = F.layout({ { "ss01", 0 } }, { { F.ligature { { ".notdef .notdef", "x1" } } } }),
+  GPOS = F.layout({ { "dist", 0 } }, { { F.pair { { ".notdef", ".notdef", { w = 10 } }, { ".notdef", "a", { w = 20 } }, { "a", ".notdef", { w = 30 } } } } }) })
+for _, t in ipairs { "U+0000", "U+0000 U+0000", "U+E000 U+E001 U+E002", "a U+0000 U+E000 a" } do case(t, "--show-flags") end
+case("U+E000 U+0000 U+E000 a", "--show-flags --features=ss01")
