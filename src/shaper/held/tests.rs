@@ -633,6 +633,21 @@ fn what_a_box_holds_changes_nothing() {
 }
 
 #[test]
+fn a_sum_that_would_hide_what_was_added_is_not_kept() {
+    let pair = |sum| Pair { set: 1, sum };
+    for (sum, more, both) in [
+        (0, 0, Some(0)),
+        (0, 10, Some(10)),
+        (10, 0, Some(10)),
+        (10, -20, Some(-10)),
+        (10, -10, None),
+        (i16::MAX, 1, None),
+    ] {
+        assert_eq!(pair(sum).plus(more), both, "{sum} and {more}");
+    }
+}
+
+#[test]
 fn threads_that_open_a_face_together_get_the_same() {
     for number in 0..10 {
         let mut make = Maker::new(number);

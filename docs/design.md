@@ -657,14 +657,14 @@ a *box* (`held.rs`), which has
 | For | |
 |---|---|
 | A glyph | The entries that begin at it: those that cover it in a subtable and don't pass over it |
-| A glyph and the next one | Those of them that may still act there |
+| A glyph and the next one | Those of them that may still act there, and the sum that the others add to the first one's advance. So a kerned pair costs one addition |
 
 - **It never changes a result.** An entry leaves a pair only once a try there has
-  read nothing but these two glyphs and did nothing. What isn't known leaves
-  every entry on. `held/tests.rs` compares runs with a box in any state with runs
-  without one, on random fonts.
+  read nothing but these two glyphs, and either did nothing or only added to the
+  advance. What isn't known leaves every entry on. `held/tests.rs` compares runs
+  with a box in any state with runs without one, on random fonts.
 - **Sets of entries are kept once.** Many glyphs share one, so a glyph or a pair
-  takes 8 bytes: its key and the number of its set.
+  takes 8 bytes: its key, the number of its set, and its sum.
 - **The first run of a request has none.** Learning makes a short run a fifth
   dearer, and many a face shapes one short text and no more.
 - **A run takes the box along** and brings it back, so threads never wait for

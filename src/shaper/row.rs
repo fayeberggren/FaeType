@@ -147,10 +147,12 @@ impl<'a> Row<'a> {
         self.changed
     }
 
-    /// Marks the glyph at `place` with the entries that may act on it.
-    pub fn mark(&mut self, place: Place, entries: u64) {
+    /// Marks the glyph at `place` with the entries that may act on it, and notes
+    /// the `sum` that its pair with the next one adds.
+    pub fn mark(&mut self, place: Place, entries: u64, sum: i16) {
         let at = self.at(place);
         self.marks[at] = entries;
+        self.records[at].sum = sum;
     }
 
     pub fn mark_at(&self, place: Place) -> u64 {
@@ -838,7 +840,7 @@ mod tests {
         row.records.resize(records.len() + room, Record::default());
         row.marks.resize(records.len() + room, ASK);
         (row.gap, row.room) = (gap, room);
-        (0..records.len()).for_each(|place| row.mark(place, place as u64));
+        (0..records.len()).for_each(|place| row.mark(place, place as u64, 0));
         row
     }
 

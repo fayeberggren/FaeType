@@ -1,10 +1,12 @@
 //! What a recipe's runs find out about the font, held for the next ones: the
-//! entries that can act on a glyph before another.
+//! entries that can act on a glyph before another, and what pairs that need no
+//! more tries add.
 //!
 //! An entry too many costs a try, one too few is an error. So whatever isn't
 //! known leaves every entry on.
 
 use std::mem::take;
+use std::ops::Range;
 
 use super::ledger::{Ledger, Words};
 use super::row::{ASK, Row};
@@ -23,7 +25,8 @@ const UNSEEN: u16 = 65_535;
 /// What the runs of one recipe keep, all with the same coordinates.
 #[derive(Debug)]
 pub(super) struct Held {
-    /// For a glyph and the next one the number of a set.
+    /// For a glyph and the next one the number of a set, and the sum that those
+    /// add which the set leaves out for it.
     pairs: Ledger,
     /// Each different set of entries once, a bit each in words of 32. The
     /// first is empty.
@@ -43,6 +46,34 @@ struct Turns {
     whole: u64,
     /// Those on where one of these switches is.
     switched: Vec<(u32, u64)>,
+}
+
+/// What is known of a glyph before another one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pair {
+    /// The number of its set.
+    set: u16,
+    sum: i16,
+}
+
+impl Pair {
+    fn read(value: u32) -> Pair {
+        Pair {
+            set: (value >> 16) as u16,
+            sum: value as i16,
+        }
+    }
+
+    fn value(self) -> u32 {
+        u32::from(self.set) << 16 | u32::from(self.sum as u16)
+    }
+
+    /// Its sum with `more`, unless the two come to 0: that would say that no
+    /// entry adds anything, and those that do also flag the glyph.
+    fn plus(self, more: i16) -> Option<i16> {
+        let sum = self.sum.checked_add(more)?;
+        (sum != 0 || more == 0).then_some(sum)
+    }
 }
 
 /// Never 0 but for glyph 65.535 before what is [`UNSEEN`], which isn't kept.
@@ -88,8 +119,8 @@ impl Held {
         self.bytes() < self.most
     }
 
-    fn pair(&self, glyph: u16, next: u16) -> Option<u16> {
-        self.pairs.get(key(glyph, next)).map(|set| set as u16)
+    fn pair(&self, glyph: u16, next: u16) -> Option<Pair> {
+        self.pairs.get(key(glyph, next)).map(Pair::read)
     }
 
     /// Where the set of that number stands in `sets`.
@@ -118,20 +149,25 @@ impl Held {
         u16::try_from(place / (set.len() + 1)).ok()
     }
 
-    /// Notes that entry `number` does nothing at the pair. O(entries / 32).
-    fn settle(&mut self, glyph: u16, next: u16, number: u16) {
-        let Some(own) = self.pair(glyph, next) else {
+    /// Notes that entry `number` needs no more tries at the pair, as all it does
+    /// is to add `sum`. O(entries / 32).
+    fn settle(&mut self, glyph: u16, next: u16, number: u16, sum: i16) {
+        let Some(pair) = self.pair(glyph, next) else {
             return;
         };
         let mut set = take(&mut self.spare);
         set.clear();
-        set.extend_from_slice(self.sets.entry(self.place(own))[0]);
+        set.extend_from_slice(self.sets.entry(self.place(pair.set))[0]);
         let (word, bit) = (usize::from(number / 32), 1 << (number % 32));
         // Another place of the row can have settled it before.
         let new = set[word] & bit != 0;
         set[word] &= !bit;
-        if new && let Some(set) = self.number(&set) {
-            self.pairs.change(key(glyph, next), set.into());
+        if new
+            && let Some(sum) = pair.plus(sum)
+            && let Some(set) = self.number(&set)
+        {
+            self.pairs
+                .change(key(glyph, next), Pair { set, sum }.value());
         }
         self.spare = set;
     }
@@ -145,51 +181,53 @@ impl Held {
         for place in places {
             let mut entries = job.row.mark_at(place);
             if entries == ASK {
-                entries = self.ask(job, place, word).unwrap_or(ASK);
-                job.row.mark(place, entries);
+                let sum;
+                (entries, sum) = self.ask(job, place, word).unwrap_or((ASK, 0));
+                job.row.mark(place, entries, sum);
             }
             all |= entries;
         }
         all
     }
 
-    /// The entries of `word` that may act on the glyph at `place`. `None` if it
-    /// isn't known. O(1) for a known pair, but for the switches.
+    /// The entries of `word` that may act on the glyph at `place`, and what the
+    /// others add to it. `None` if it isn't known. O(1) for a known pair, but for
+    /// the switches.
     #[inline]
-    fn ask(&mut self, job: &mut Job, place: Place, word: usize) -> Option<u64> {
+    fn ask(&mut self, job: &mut Job, place: Place, word: usize) -> Option<(u64, i16)> {
         let record = job.row[place];
         // It has no class, whatever `GDEF` says of its glyph.
         if record.is(history::CIRCLE) {
             return None;
         }
         let next = behind(&job.row, place);
-        let set = match self.pair(record.glyph, next) {
-            Some(set) => set,
+        let pair = match self.pair(record.glyph, next) {
+            Some(pair) => pair,
             None => self.meet(job, &record, next)?,
         };
-        Some(self.entries(set, word, record.switches))
+        Some((self.entries(pair.set, word, record.switches), pair.sum))
     }
 
-    /// The set for the glyph of `record` before `next`, which it wasn't met with
-    /// yet: all that begin at the glyph may act on it.
+    /// What is known of the glyph of `record` before `next`, which it wasn't met
+    /// with yet: all that begin at the glyph may act on it.
     #[cold]
     #[inline(never)]
-    fn meet(&mut self, job: &mut Job, record: &Record, next: u16) -> Option<u16> {
+    fn meet(&mut self, job: &mut Job, record: &Record, next: u16) -> Option<Pair> {
         let own = match self.pair(record.glyph, UNSEEN) {
             Some(own) => own,
             None if self.has_room() => self.beginning(job, record)?,
             None => return None,
         };
-        if next != UNSEEN && own != 0 && self.has_room() {
-            self.pairs.put(key(record.glyph, next), own.into());
+        if next != UNSEEN && own.set != 0 && self.has_room() {
+            self.pairs.put(key(record.glyph, next), own.value());
         }
         Some(own)
     }
 
-    /// The set of the entries that begin at the glyph of `record`, from now on
-    /// known. `None` if there is no room or work left for that. O(entries +
+    /// The glyph of `record` with the set of the entries that begin at it, from
+    /// now on known. `None` if there is no room or work left for that. O(entries +
     /// subtables of those that may × log glyphs covered).
-    fn beginning(&mut self, job: &mut Job, record: &Record) -> Option<u16> {
+    fn beginning(&mut self, job: &mut Job, record: &Record) -> Option<Pair> {
         let at_work = job.entry;
         let (entries, placing) = (&job.recipe.entries, job.recipe.placing);
         let mut set = take(&mut self.spare);
@@ -214,13 +252,21 @@ impl Held {
         let whole = job.work.pass(entries.len() as u64);
         let number = if whole { self.number(&set) } else { None };
         self.spare = set;
-        self.pairs.put(key(record.glyph, UNSEEN), number?.into());
-        number
+        let own = Pair {
+            set: number?,
+            sum: 0,
+        };
+        self.pairs.put(key(record.glyph, UNSEEN), own.value());
+        Some(own)
     }
 }
 
 /// What stands behind the glyph at `place`, as pairs name it. O(1).
 fn behind(row: &Row, place: Place) -> u16 {
+    // A pair can step over this one, which then begins none itself.
+    if row[place].hidden != 0 {
+        return UNSEEN;
+    }
     if place + 1 == row.stretch().end {
         return END;
     }
@@ -261,7 +307,7 @@ fn begins_at(job: &Job, record: &Record) -> bool {
 /// `open`. O(entries / 32).
 pub(super) fn learn(job: &mut Job, open: &Open, place: Place, tried: &Tried) {
     // Only what these two glyphs decide.
-    if tried.saw > Saw::Next || tried.matched {
+    if tried.saw > Saw::Next || tried.matched && tried.sum == 0 {
         return;
     }
     let record = job.row[place];
@@ -270,6 +316,15 @@ pub(super) fn learn(job: &mut Job, open: &Open, place: Place, tried: &Tried) {
     };
     let entry = &job.recipe.entries[usize::from(job.entry)];
     let positions = job.entry >= job.recipe.placing;
+    // A lookup takes nothing from the pairs behind it only if it is plain, and
+    // a join would replace the advance (P4, P6).
+    let adds = open.lookup.plain
+        && entry.switches == 0
+        && !job
+            .checked
+            .gpos
+            .as_ref()
+            .is_some_and(|gpos| gpos.has_type_3);
     // Which alternate there is depends on the feature's value. Without classes
     // of the font flags pass over a glyph for what the run did to it.
     let varies = open.lookup.kind == 3 && !positions
@@ -278,10 +333,27 @@ pub(super) fn learn(job: &mut Job, open: &Open, place: Place, tried: &Tried) {
     // At a next glyph that the entry can't take it sees an end.
     let ends =
         |next: &Record| !open.view.is_on(next) || entry.inside && next.syllable != record.syllable;
-    if varies || next == UNSEEN || next != END && ends(&job.row[place + 1]) {
+    if tried.matched && !adds
+        || varies
+        || next == UNSEEN
+        || next != END && ends(&job.row[place + 1])
+    {
         return;
     }
-    held.settle(record.glyph, next, job.entry);
+    held.settle(record.glyph, next, job.entry, tried.sum);
+}
+
+/// Adds the sums of all pairs to the advances, and flags those that count (C5).
+/// O(glyphs).
+pub(super) fn add_sums(job: &mut Job, places: Range<Place>) {
+    for place in places {
+        let sum = job.row[place].sum;
+        if sum != 0 {
+            let glyph = &mut job.placed[place];
+            glyph.x_advance = glyph.x_advance.wrapping_add(sum.into());
+            job.row.took(place, place + 1);
+        }
+    }
 }
 
 #[cfg(test)]

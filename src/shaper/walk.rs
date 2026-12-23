@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use super::held::{learn, mark};
+use super::held::{add_sums, learn, mark};
 use super::recipe::settle;
 use super::row::Row;
 use super::rules::try_at;
@@ -78,6 +78,9 @@ pub(super) fn walk(job: &mut Job, entries: Range<u16>) {
         let (word, next) = (start / 64, end.min((start / 64 + 1) * 64));
         let mut left = u64::MAX << (start % 64) & u64::MAX >> (63 - (next - 1) % 64);
         let mut marked = mark(job, word as usize);
+        if start == u32::from(job.recipe.placing) {
+            add_sums(job, job.row.stretch());
+        }
         while marked & left != 0 {
             let number = (marked & left).trailing_zeros();
             pass(job, (64 * word + number) as u16);
