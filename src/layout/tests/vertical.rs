@@ -272,6 +272,34 @@ fn sizes_and_faces_share_the_central_baseline() {
 }
 
 #[test]
+fn a_line_of_small_text_is_as_high_as_that_text() {
+    let face = kana(true, &[]);
+    let text = "\u{3042}\u{3042}";
+    let spans = [(0..3, 100.0), (3..6, 20.0)].map(|(range, size)| StyleSpan {
+        range,
+        style: style(&[&face], size),
+    });
+    // In no width, each character has a line of its own.
+    for mode in MODES {
+        let how = long(mode, 0.0);
+        let layout = ParagraphLayout::new(&mut ShapeCache::new(), text, &spans, &how);
+        let heights: Vec<f32> = layout.lines().map(|line| line.height()).collect();
+        assert_eq!(heights.len(), 2);
+        assert!((heights[0] - 109.0).abs() < 1e-3, "{mode:?}");
+        assert!((heights[1] - 21.8).abs() < 1e-3, "{mode:?}: {heights:?}");
+    }
+    // In a vertical line it is centred 30 px above the first text's baseline,
+    // so all of it lies above that.
+    let how = long(WritingMode::VerticalRl, 0.0);
+    let layout = ParagraphLayout::new(&mut ShapeCache::new(), text, &spans, &how);
+    let line = layout.lines().last().unwrap();
+    assert!((line.ascent - 40.0).abs() < 1e-3 && (line.descent + 20.0).abs() < 1e-3);
+    // The upright glyph, 10 px wide, starts 5 px left of the line's centre.
+    let glyph = line.runs().next().unwrap().glyphs().next().unwrap();
+    assert!((glyph.y - line.top - 10.9 - 5.0).abs() < 1e-3);
+}
+
+#[test]
 fn vertical_lines_break_justify_and_end_with_an_ellipsis() {
     let face = kana(true, &[]);
     let text = "\u{3042}".repeat(5);

@@ -410,7 +410,8 @@ pub struct Line<'a> {
     pub baseline: f32,
     /// The largest ascent, descent, and line gap of its faces, in pixels,
     /// each ascent and descent from `baseline`, moved by its item's
-    /// baseline shift. A box that reaches past them and half the line gap
+    /// baseline shift. One is negative where the whole line lies on the other
+    /// side of `baseline`. A box that reaches past them and half the line gap
     /// adds the rest to them. A set [`ParagraphStyle::line_height`] is
     /// shared out between the ascent and the descent instead, with no gap.
     ///

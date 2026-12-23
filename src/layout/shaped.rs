@@ -100,9 +100,10 @@ pub(super) struct Setting {
     /// How far in pixels its glyphs' pen moves above its line's baseline.
     pub shift: f32,
     /// The ascent, descent, and line gap of its face in pixels, the ascent
-    /// and descent from its line's baseline, none of them negative; or those that
-    /// a set line height gives ([`Frame::strut`]), for a fallback face raised to
-    /// hold it ([`raised`]). Its lines take the largest of their items'.
+    /// and descent from its line's baseline, one of them negative where all of
+    /// it lies on the other side; or those that a set line height gives
+    /// ([`Frame::strut`]), for a fallback face raised to hold it ([`raised`]).
+    /// Its lines take the largest of their items'.
     pub metrics: [f32; 3],
     /// Half its style's letter spacing in pixels ([`spacing::half`]).
     pub spacing: f32,
@@ -235,7 +236,7 @@ impl ScriptMetrics {
             Orientation::Upright => (frame.central, frame.central - self.middle()),
         };
         let [ascent, descent, line_gap] = self.metrics;
-        let (ascent, descent) = ((ascent + moved).max(0.0), (descent - moved).max(0.0));
+        let (ascent, descent) = (ascent + moved, descent - moved);
         Setting {
             scale: self.scale,
             shift,
