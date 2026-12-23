@@ -1914,7 +1914,7 @@ limit 5,1 times and the raster drain 3,2 at 4.096 px.
   other sizes. It keeps 2,1 or more from 8 to 512 px, 1,8 at 1.024, 1,6 at 2.048,
   and 1,3 at 2.900, and passes 4.096 px a side from 2.914.
 - **Pictures not measured** do not fit the [layer memory](#limits-of-a-picture) in
-  64 parts: no glyph's, and, of 1.776 documents, none at 2.048 px, 7 at 3.072,
+  64 parts: no glyph's, and, of 1.779 documents, none at 2.048 px, 7 at 3.072,
   and 20 at 4.096, 18 of these with wide blurs.
 
 ### GPU executor
@@ -2529,14 +2529,14 @@ would, bit for bit.
   part take them.
 
 No COLR glyph's picture passes the memory, up to 4.096 px a side. Of resvg's
-1.776 documents these do, all with filters:
+1.779 documents these do, all with filters:
 
 | Size | Documents in parts | Most parts | Work, against drawing whole |
 |---|---|---|---|
 | 1.024 px | 1 | 2 | 1,05 times |
-| 2.048 px | 230 | 32 | 1,08 times on average, 7,76 at most |
-| 3.072 px | 292 | 36 | 1,14 times on average, 5,82 at most |
-| 4.096 px | 292 | 48 | 1,27 times on average, 4,64 at most |
+| 2.048 px | 99 | 32 | 1,16 times on average, 7,76 at most |
+| 3.072 px | 258 | 36 | 1,14 times on average, 5,82 at most |
+| 4.096 px | 266 | 44 | 1,29 times on average, 4,64 at most |
 
 **Filter regions** may have any size. A filter runs over the part of its region
 that the picture's pixels come from: those pixels, moved by the filter's offsets

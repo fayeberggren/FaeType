@@ -1903,6 +1903,43 @@ fn filters_charge_the_work_and_the_memory_they_take() {
     assert_eq!(count(1024, chain), Ok(1));
 }
 
+#[test]
+fn a_primitive_draws_alike_in_the_image_it_reads_and_in_a_copy() {
+    use filter::{Input, Kind, Operator};
+    let (source, input) = (Input::Source, Input::Result(0));
+    let matrix = std::array::from_fn(|i| (i % 7) as f32 / 8.0);
+    let blend = |input, input2, mode| Kind::Blend {
+        input,
+        input2,
+        mode,
+    };
+    for kind in [
+        Kind::Pass { input },
+        Kind::ColorMatrix { input, matrix },
+        blend(input, source, Mode::Multiply),
+        blend(input, input, Mode::Multiply),
+        Kind::Composite {
+            input,
+            input2: input,
+            operator: Operator::Arithmetic([0.5, 0.25, -0.5, 0.125]),
+        },
+    ] {
+        // Its result, over the image it reads, or over another like it.
+        let over = |result, below| {
+            let [result, below] = [result, below].map(Input::Result);
+            blend(result, below, Mode::SourceOver)
+        };
+        let blur = Kind::Blur {
+            input: source,
+            sigma: [2.0; 2],
+        };
+        let drawn = |kinds| run(&filter_ops(24, kinds), 24, 24, Space::Srgb);
+        let copy = drawn(vec![blur.clone(), kind.clone(), over(1, 0)]);
+        let own = drawn(vec![blur.clone(), blur, kind.clone(), over(2, 1)]);
+        assert!(own == copy, "{kind:?}");
+    }
+}
+
 /// `ops` with a transparent fill of the whole layer at the start of each
 /// layer, the picture's too, which paints nothing and makes each layer hold
 /// all the pixels the layers below use.
@@ -2246,8 +2283,8 @@ fn a_picture_draws_in_parts_as_it_does_whole() {
 #[test]
 fn a_picture_whose_filters_pass_the_memory_draws_in_parts() {
     // Whole, layers of 1.024² pixels take 16 MiB each, of which four fit
-    // the 64 MiB: those of three groups whose filters pass their content on,
-    // and the result of one. Opaque, they show their shape as it is.
+    // the 64 MiB: those of as many groups whose filters pass on their content
+    // itself. Opaque, they show their shape as it is.
     let alone = [Op::Fill {
         shape: Some(rectangle(10.3, 5.6, 1000.2, 1010.7)),
         paint: Paint::Solid([0.2, 0.5, 0.8, 1.0]),
@@ -2266,8 +2303,8 @@ fn a_picture_whose_filters_pass_the_memory_draws_in_parts() {
         held_whole(&ops)
     };
     let square = area(1024, 1024);
-    assert_eq!(parts(&nested(3), square), Ok(1));
-    let nested = nested(4);
+    assert_eq!(parts(&nested(4), square), Ok(1));
+    let nested = nested(5);
     assert_eq!(parts(&nested, square), Ok(2));
     let mut spent = 0;
     let picture = execute_spent(&nested, square, Space::Srgb, SIZE, &mut spent).unwrap();

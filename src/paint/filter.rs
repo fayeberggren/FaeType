@@ -29,8 +29,8 @@
 //! and moving one by a fraction of a pixel once for each of the up to four
 //! images it adds; a blur one more for each four sums of nine values it takes;
 //! and an image converted into another space once. Each image held charges its
-//! bytes against the memory limit until its last reader has run, and a blur
-//! those it works in while it does.
+//! bytes against the memory limit until its last reader has run, which may make
+//! its result in it, and a blur those it works in while it does.
 
 use super::blend::Mode;
 use super::blur::{Blur, Pass};
@@ -293,7 +293,8 @@ struct Image {
 
 /// The images alive while a filter runs: the source, then each primitive's
 /// result, `None` once its last reader has run.
-struct Images {
+struct Images<'a> {
+    filter: &'a Filter,
     held: Vec<Option<Image>>,
     /// The images each primitive is the last to read.
     frees: Vec<Vec<usize>>,
@@ -320,10 +321,10 @@ impl Reader<'_> {
     }
 }
 
-impl Images {
+impl Images<'_> {
     /// The images `filter` starts from. O(p + i) for its p primitives and
     /// their i inputs.
-    fn new(source: Image, filter: &Filter) -> Images {
+    fn new(source: Image, filter: &Filter) -> Images<'_> {
         let primitives = &filter.primitives;
         // Each image's last reader, a result's its own primitive when none
         // reads it; the last result is kept.
@@ -340,6 +341,7 @@ impl Images {
             frees[reader].push(image);
         }
         Images {
+            filter,
             held: vec![Some(source)],
             frees,
         }
@@ -422,7 +424,7 @@ impl Canvas {
                 };
                 let count = mix + inputs(&primitive.kind).len() as u64;
                 self.spend(worked(&target).saturating_mul(count))?;
-                self.primitive(filter, index, target, &images)?
+                self.primitive(&mut images, index, target)?
             };
             let clamped = |[r, g, b, a]: Pixel| {
                 let a = fraction(a);
@@ -465,6 +467,30 @@ impl Canvas {
         }
     }
 
+    /// The colours that primitive `index` reads as `input` over `window`, to
+    /// make its result of, their bytes charged: the image itself where that
+    /// holds the same pixels and is not read again, else a copy. O(p) for its
+    /// p pixels.
+    fn own(
+        &mut self,
+        images: &mut Images,
+        index: usize,
+        input: Input,
+        window: Bounds,
+    ) -> Result<Plane<Block>, Error> {
+        let reads = inputs(&images.filter.primitives[index].kind);
+        let times = reads.iter().filter(|read| read.image() == input.image());
+        let mut freed = images.frees[index].iter();
+        if let Some(&image) = freed.find(|&&image| Some(image) == input.image())
+            && times.count() == 1
+            && input != Input::SourceAlpha
+            && let Some(own) = images.held[image].take_if(|own| own.plane.window() == window)
+        {
+            return Ok(own.plane);
+        }
+        self.read(images.reader(input), window)
+    }
+
     /// The colours of `reader` over `window`, their bytes charged. O(p)
     /// for its p pixels.
     fn read(&mut self, reader: Reader, window: Bounds) -> Result<Plane<Block>, Error> {
@@ -492,27 +518,26 @@ impl Canvas {
         Ok(plane)
     }
 
-    /// The result of `filter`'s primitive `index` over `target`, before it is
-    /// clamped. O(p) for each input over the p pixels.
+    /// The result of primitive `index` of `images`' filter over `target`,
+    /// before it is clamped. O(p) for each input over the p pixels.
     fn primitive(
         &mut self,
-        filter: &Filter,
+        images: &mut Images,
         index: usize,
         target: Bounds,
-        images: &Images,
     ) -> Result<Image, Error> {
+        let filter = images.filter;
         let primitive = &filter.primitives[index];
-        let space = primitive.space;
-        let own = |input: Input| images.get(input).map_or(space, |image| image.space);
-        Ok(match &primitive.kind {
-            Kind::Blur { input, sigma } => {
-                let plane = self.blur(images.reader(*input), *sigma, target)?;
-                Image { plane, space }
-            }
-            Kind::Offset { input, offset } => Image {
-                plane: self.moved(images.reader(*input), *offset, target)?,
-                space: own(*input),
-            },
+        let space = match primitive.kind {
+            Kind::Offset { input, .. } | Kind::Pass { input } => images
+                .get(input)
+                .map_or(primitive.space, |image| image.space),
+            Kind::Flood { .. } => Space::Srgb,
+            _ => primitive.space,
+        };
+        let plane = match &primitive.kind {
+            Kind::Blur { input, sigma } => self.blur(images.reader(*input), *sigma, target)?,
+            Kind::Offset { input, offset } => self.moved(images.reader(*input), *offset, target)?,
             Kind::DropShadow {
                 input,
                 sigma,
@@ -537,28 +562,25 @@ impl Canvas {
                     p.onto(&below, Mode::SourceOver)
                 });
                 self.release(shadow.bytes());
-                Image { plane, space }
+                plane
             }
             Kind::Flood { color } => {
                 let mut plane = self.plane(target)?;
-                let color = Block::splat(premultiply(*color, Space::Srgb));
+                let color = Block::splat(premultiply(*color, space));
                 plane.map(|_| move |_, _| color);
-                Image {
-                    plane,
-                    space: Space::Srgb,
-                }
+                plane
             }
             Kind::Composite {
                 input,
                 input2,
                 operator,
             } => {
-                let mut plane = self.read(images.reader(*input), target)?;
+                let mut plane = self.own(images, index, *input, target)?;
                 combine(&mut plane, images.reader(*input2), |s, d| match operator {
                     Operator::Mode(mode) => s.onto(&d, *mode),
                     Operator::Arithmetic(k) => s.zip(&d, |s, d| arithmetic(*k, s, d)),
                 });
-                Image { plane, space }
+                plane
             }
             Kind::Merge { inputs } => {
                 let mut plane = self.plane(target)?;
@@ -566,31 +588,26 @@ impl Canvas {
                     let over = |d, s: Block| s.onto(&d, Mode::SourceOver);
                     combine(&mut plane, images.reader(*input), over);
                 }
-                Image { plane, space }
+                plane
             }
             Kind::ColorMatrix { input, matrix } => {
-                let mut plane = self.read(images.reader(*input), target)?;
+                let mut plane = self.own(images, index, *input, target)?;
                 plane.map(|_| |_, block| block.map(|p| color_matrix(matrix, p)));
-                Image { plane, space }
+                plane
             }
             Kind::Blend {
                 input,
                 input2,
                 mode,
             } => {
-                let mut plane = self.read(images.reader(*input), target)?;
+                let mut plane = self.own(images, index, *input, target)?;
                 combine(&mut plane, images.reader(*input2), |s, d| s.onto(&d, *mode));
-                Image { plane, space }
+                plane
             }
-            Kind::Pass { input } => Image {
-                plane: self.read(images.reader(*input), target)?,
-                space: own(*input),
-            },
-            Kind::Transparent => Image {
-                plane: Plane::default(),
-                space,
-            },
-        })
+            Kind::Pass { input } => self.own(images, index, *input, target)?,
+            Kind::Transparent => Plane::default(),
+        };
+        Ok(Image { plane, space })
     }
 
     /// `reader`'s pixels blurred by `sigma`, over those of `target` in its
