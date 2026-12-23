@@ -115,8 +115,9 @@ pub(super) struct Watches {
     /// The directories of each watch: several where several paths lead to
     /// one, as through a bind mount.
     by_watch: HashMap<c_int, Vec<usize>>,
-    /// The font directories by the paths that walks come to them by.
-    fonts: HashMap<OsString, FontDirectory>,
+    /// The places of the font directories, by the paths that walks come to
+    /// them by.
+    fonts: HashMap<OsString, usize>,
     /// Whether the scan under way, or else the next, looks at everything.
     pub everything: bool,
     /// Whether an event told of a change since the last scan began.
@@ -137,13 +138,11 @@ struct Directory {
     ways: HashMap<OsString, Option<usize>>,
     /// Whether it is a directory of configuration files.
     configuration: bool,
-    /// The path that walks come to it by, where it is a font directory.
-    fonts: Option<OsString>,
+    /// Where it is a font directory.
+    fonts: Option<FontDirectory>,
 }
 
 pub(super) struct FontDirectory {
-    /// Its place among the watched directories.
-    pub place: usize,
     /// Its device and inode.
     pub id: (u64, u64),
     /// Its entries that events told of since the last scan.
@@ -254,7 +253,7 @@ impl Watches {
             let hidden = name.first() == Some(&b'.');
             let name = OsStr::from_bytes(name);
             for &at in self.by_watch.get(&wd).into_iter().flatten() {
-                let directory = &self.directories[at];
+                let directory = &mut self.directories[at];
                 // One without a name is of the directory itself: it was
                 // removed or renamed, its permissions changed, which can hide
                 // what lies below it, or its file system was unmounted.
@@ -263,9 +262,7 @@ impl Watches {
                     || directory.configuration && !hidden
                 {
                     (self.everything, self.changed) = (true, true);
-                } else if let Some(path) = directory.fonts.as_ref().filter(|_| !hidden)
-                    && let Some(fonts) = self.fonts.get_mut(path)
-                {
+                } else if let Some(fonts) = directory.fonts.as_mut().filter(|_| !hidden) {
                     fonts.named.insert(name.to_owned());
                     self.changed = true;
                 }
@@ -327,19 +324,19 @@ impl Watches {
         at
     }
 
-    /// The font directory that the last walk came to by `path`, if any.
-    /// O(path length) expected.
-    pub fn known(&mut self, path: &Path) -> Option<&mut FontDirectory> {
-        self.fonts.get_mut(path.as_os_str())
+    /// The font directory that the last walk came to by `path`, if any, with
+    /// its place. O(path length) expected.
+    pub fn known(&mut self, path: &Path) -> Option<(usize, &mut FontDirectory)> {
+        let &place = self.fonts.get(path.as_os_str())?;
+        Some((place, self.directories[place].fonts.as_mut()?))
     }
 
     /// Notes that a walk came to the directory `place`, of the device and
     /// inode `id`, by `path`. O(path length) expected.
     pub fn walked(&mut self, place: usize, path: &Path, id: (u64, u64)) {
-        let path = path.as_os_str().to_owned();
-        self.directories[place].fonts = Some(path.clone());
         let named = HashSet::new();
-        self.fonts.insert(path, FontDirectory { place, id, named });
+        self.directories[place].fonts = Some(FontDirectory { id, named });
+        self.fonts.insert(path.as_os_str().to_owned(), place);
     }
 
     /// Watches the way of a configuration file, or of a directory of them and

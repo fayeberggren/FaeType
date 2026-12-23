@@ -463,7 +463,7 @@ impl Walk<'_> {
             self.look_at(&path, at)?
         } else {
             // One that the last walk did not come to stays out of the index.
-            let known = watches.as_mut()?.known(&path)?;
+            let (watched, known) = watches.as_mut()?.known(&path)?;
             named = mem::take(&mut known.named);
             if named.is_empty() {
                 if !self.visited.insert(known.id) {
@@ -471,7 +471,7 @@ impl Walk<'_> {
                 }
                 (known.id, None)
             } else {
-                place = Some(known.place);
+                place = Some(watched);
                 self.look_at(&path, at)?
             }
         };
