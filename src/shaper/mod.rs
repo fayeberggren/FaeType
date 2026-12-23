@@ -204,6 +204,12 @@ impl Record {
         u16::from(self.class) == glyph_class::MARK
     }
 
+    /// Whether a feature with these switches is on (S4): one of them is, or it
+    /// has none.
+    fn has_on(&self, switches: u32) -> bool {
+        switches == 0 || switches & self.switches != 0
+    }
+
     /// Lowers its cluster to `cluster`. If it falls it loses its flag (C3) for
     /// `flag`.
     fn fall(&mut self, cluster: u32, flag: u8) {
@@ -352,7 +358,7 @@ impl View<'_> {
 
     /// Whether a switch asked for is on (S4).
     fn is_on(&self, record: &Record) -> bool {
-        self.switches == 0 || self.switches & record.switches != 0
+        record.has_on(self.switches)
     }
 }
 

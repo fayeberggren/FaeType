@@ -65,10 +65,6 @@ impl Line {
         }
     }
 
-    fn is_on(&self, record: &Record) -> bool {
-        self.switches == 0 || self.switches & record.switches != 0
-    }
-
     /// The steps of the next pair in `records` for whose glyphs `find` finds
     /// something, and what it found. The first glyph is at `from` or behind it,
     /// and `begins` holds for it. O(glyphs) for all pairs of a run together.
@@ -82,12 +78,14 @@ impl Line {
         let at = |step| (step, &records[self.place(step)]);
         let mut steps = (from..self.count).map(at);
         while let Some((step, first)) = steps.find(|(_, record)| begins(record.glyph)) {
-            if !self.is_on(first) || is_stepped_over(first) && !self.begins_anew(records, step) {
+            if !first.has_on(self.switches)
+                || is_stepped_over(first) && !self.begins_anew(records, step)
+            {
                 continue;
             }
             let mut behind = (step + 1..self.count).map(at);
             let (next, second) = behind.find(|(_, record)| !is_stepped_over(record))?;
-            if !self.is_on(second) {
+            if !second.has_on(self.switches) {
                 continue;
             }
             if let Some(found) = find([first.glyph, second.glyph]) {
@@ -102,8 +100,8 @@ impl Line {
     /// feature off. O(steps back to a glyph that has it on).
     fn begins_anew(&self, records: &[Record], step: usize) -> bool {
         let mut before = (0..step).rev().map(|step| &records[self.place(step)]);
-        let last = before.find(|record| self.is_on(record) || !is_stepped_over(record));
-        last.is_none_or(|record| !self.is_on(record))
+        let last = before.find(|record| record.has_on(self.switches) || !is_stepped_over(record));
+        last.is_none_or(|record| !record.has_on(self.switches))
     }
 }
 

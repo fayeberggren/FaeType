@@ -60,10 +60,8 @@ fn multiple(job: &mut Job, data: &[u8], index: u16, place: Place) -> Option<Plac
 fn alternate(job: &mut Job, data: &[u8], index: u16, place: Place) -> (Option<Place>, Saw) {
     let entry = &job.recipe.entries[usize::from(job.entry)];
     let choices = &job.recipe.choices[usize::from(entry.choices.start)..entry.choices.end.into()];
-    let switches = job.row[place].switches;
-    let choice = choices
-        .iter()
-        .find(|choice| choice.switch == 0 || choice.switch & switches != 0);
+    let record = &job.row[place];
+    let choice = choices.iter().find(|choice| record.has_on(choice.switch));
     let alternates = array(listed(data, 4, index), 0);
     let (at, saw) = match choice.map(|choice| choice.alternate) {
         Some(Some(alternate)) => (alternate as usize, Saw::First),
