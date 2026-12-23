@@ -631,7 +631,7 @@ fn classify(text: &str, at_level: bool) -> (Kind, Widens) {
     let (mut breaks, mut hangs, mut block) = (true, true, false);
     for c in text.chars() {
         let properties = props::get(c);
-        breaks &= separates(properties);
+        breaks &= is_break(properties);
         hangs &= hanging_space(c, properties, at_level);
         block |= is_block(properties);
     }
@@ -650,30 +650,20 @@ fn classify(text: &str, at_level: bool) -> (Kind, Widens) {
     (kind, widens)
 }
 
-/// Whether `c` separates lines or paragraphs ([`separates`]). O(1).
-pub(super) fn is_break(c: char) -> bool {
-    separates(props::get(c))
-}
-
 /// Whether a character of `properties` separates lines or paragraphs: a
 /// mandatory break of UAX #14 (BK, CR, LF, NL) or a paragraph separator of
 /// UAX #9 (B). O(1).
-fn separates(properties: &Properties) -> bool {
+pub(super) fn is_break(properties: &Properties) -> bool {
     matches!(
         properties.line_break,
         LineBreak::BK | LineBreak::CR | LineBreak::LF | LineBreak::NL
     ) || properties.bidi_class == BidiClass::B
 }
 
-/// Whether `c` is white space as CSS Text 3 (4.1.2) hangs it: a tab, or
-/// a space or other space separator (`Zs` but U+00A0 NO-BREAK SPACE).
-/// O(1).
-pub(super) fn is_space(c: char) -> bool {
-    white(c, props::get(c))
-}
-
-/// [`is_space`] of `c`, which has `properties`. O(1).
-fn white(c: char, properties: &Properties) -> bool {
+/// Whether `c`, which has `properties`, is white space as CSS Text 3 (4.1.2)
+/// hangs it: a tab, or a space or other space separator (`Zs` but U+00A0
+/// NO-BREAK SPACE). O(1).
+pub(super) fn is_space(c: char, properties: &Properties) -> bool {
     c == '\t' || (properties.general_category == GeneralCategory::Zs && c != '\u{A0}')
 }
 
@@ -686,7 +676,7 @@ fn white(c: char, properties: &Properties) -> bool {
 /// the paragraph's. Above it, U+202F stays content, even where L2 leaves it
 /// at the line's end. O(1).
 fn hanging_space(c: char, properties: &Properties, at_level: bool) -> bool {
-    white(c, properties) && (at_level || bidi::resets_at_line_end(properties.bidi_class))
+    is_space(c, properties) && (at_level || bidi::resets_at_line_end(properties.bidi_class))
 }
 
 /// Whether `c` separates words, which inter-word justification widens:

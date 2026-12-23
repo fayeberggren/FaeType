@@ -76,10 +76,11 @@ enum Order {
 /// hides, a tab, or a separator) or is a space the face's U+0020 draws.
 /// O(log s).
 fn covers(face: &FaceInstance, c: char) -> bool {
-    if is_default_ignorable(u32::from(c)) || c == '\t' || is_break(c) {
+    let properties = props::get(c);
+    if is_default_ignorable(u32::from(c)) || c == '\t' || is_break(properties) {
         return true;
     }
-    if props::get(c).general_category == GeneralCategory::Zs && c != '\u{1680}' {
+    if properties.general_category == GeneralCategory::Zs && c != '\u{1680}' {
         return face.glyph(' ').is_some();
     }
     face.glyph(c).is_some()

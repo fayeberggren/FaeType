@@ -12,7 +12,7 @@ use crate::shape::ShapedRun;
 use crate::tables::base::{Baseline, Baselines};
 use crate::test_fonts;
 use crate::unicode::bidi::Paragraph as Bidi;
-use crate::unicode::props::Script;
+use crate::unicode::props::{self, Script};
 
 /// A size and Comic Mono's advance at it.
 const MONO: f32 = 128.0;
@@ -2040,7 +2040,8 @@ fn edits_give_the_layout_of_the_text_they_leave() {
             let (text, mut spans) = (model.text(), model.spans(&styles));
             // A text that goes on to its end gives its empty span nothing to
             // style, so none, or another, gives the same layout.
-            if text.chars().next_back().is_some_and(|c| !is_break(c)) {
+            let last = text.chars().next_back();
+            if last.is_some_and(|c| !is_break(props::get(c))) {
                 let last = spans.pop().expect("the empty span");
                 if random.below(2) == 0 {
                     spans.push(StyleSpan {

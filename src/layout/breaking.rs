@@ -22,7 +22,7 @@ use crate::shape::cache::ShapeCache;
 use crate::shape::unicode::is_default_ignorable;
 use crate::tables::base::Baselines;
 use crate::unicode::complex;
-use crate::unicode::props::Script;
+use crate::unicode::props::{self, Script};
 use crate::unicode::segment::{self, MARK};
 pub(super) use crate::unicode::segment::{BREAK, GRAPHEME, MANDATORY};
 
@@ -530,7 +530,8 @@ impl<'a> Breaker<'a> {
     /// ([`is_space`]). O(cluster).
     fn white_space(&self, k: usize) -> bool {
         let cluster = self.cluster(k);
-        cluster.kind == Kind::Break || self.source.text[cluster.range()].chars().all(is_space)
+        let mut chars = self.source.text[cluster.range()].chars();
+        cluster.kind == Kind::Break || chars.all(|c| is_space(c, props::get(c)))
     }
 
     /// Puts in `out`, whatever it held, the pieces of the items over

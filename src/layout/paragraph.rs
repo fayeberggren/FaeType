@@ -6,7 +6,7 @@
 
 use crate::shape::cache::ShapeCache;
 use crate::tables::base::Baselines;
-use crate::unicode::props::Script;
+use crate::unicode::props::{self, Script};
 use crate::unicode::{bidi, has_language};
 
 use super::Align;
@@ -199,7 +199,8 @@ impl Paragraph {
             rows.push(row);
             first = next;
         }
-        let ended = self.text.chars().next_back().is_none_or(is_break);
+        let last = self.text.chars().next_back();
+        let ended = last.is_none_or(|c| is_break(props::get(c)));
         if after == 0 && ended && !truncated && rows.len() < limit {
             rows.push(Row::empty(len, self.after().metrics, top, segments.len()));
         }
