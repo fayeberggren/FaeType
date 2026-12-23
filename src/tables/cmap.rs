@@ -153,7 +153,10 @@ pub fn choose(data: &[u8], font_page: u16) -> Result<Choice> {
 /// O(log s) for s segments or groups.
 pub fn glyph(data: &[u8], choice: &Choice, c: u32) -> Option<u16> {
     let (offset, format, how) = choice.subtable?;
-    let at = |code| lookup(data, offset as usize, format, code).ok().flatten();
+    let at = |code| {
+        let glyph = lookup(data, offset as usize, format, code).ok()?;
+        (glyph != 0).then_some(glyph)
+    };
     match how {
         Encoding::Unicode => at(c),
         Encoding::Symbol => at(c).or_else(|| if c <= 0xff { at(0xf000 + c) } else { None }),
@@ -164,110 +167,133 @@ pub fn glyph(data: &[u8], choice: &Choice, c: u32) -> Option<u16> {
                 .ok()?;
             at(u32::from(codes[index].1))
         }),
-        Encoding::MacRoman => to_mac_roman(char::from_u32(c)?).and_then(|byte| at(u32::from(byte))),
-        Encoding::MacTurkish => {
-            to_mac_turkish(char::from_u32(c)?).and_then(|byte| at(u32::from(byte)))
-        }
-        Encoding::MacAscii => (c < 0x80).then(|| at(c)).flatten(),
+        Encoding::MacRoman => at(to_mac_roman(char::from_u32(c)?)?.into()),
+        Encoding::MacTurkish => at(to_mac_turkish(char::from_u32(c)?)?.into()),
+        Encoding::MacAscii if c < 0x80 => at(c),
+        Encoding::MacAscii => None,
     }
 }
 
-/// The glyph of code `c` in the subtable at `offset` of `format`, checked
-/// already. O(log s) for s segments or groups.
-fn lookup(data: &[u8], offset: usize, format: u16, c: u32) -> Result<Option<u16>> {
-    let glyph = match format {
-        0 => {
-            if c > 0xff {
-                return Ok(None);
-            }
-            u16::from(data[offset + 6 + c as usize])
+/// The first of `count` records whose key, which `key` reads by its index,
+/// is at least `value`, or `count`. O(log count).
+fn first_from<K: Ord>(count: usize, value: K, key: impl Fn(usize) -> Result<K>) -> Result<usize> {
+    let (mut low, mut high) = (0, count);
+    while low < high {
+        let middle = (low + high) / 2;
+        if key(middle)? < value {
+            low = middle + 1;
+        } else {
+            high = middle;
         }
-        4 => {
-            if c > 0xffff {
-                return Ok(None);
-            }
+    }
+    Ok(low)
+}
+
+/// The last code of segment `index` of the format 4 subtable at `offset`.
+/// O(1).
+#[inline(always)]
+fn segment_end(data: &[u8], offset: usize, index: usize) -> Result<u16> {
+    u16_at(data, offset + 14 + 2 * index)
+}
+
+/// Where the first code of segment `index` of the `count` of the format 4
+/// subtable at `offset` lies. O(1).
+#[inline(always)]
+fn segment_start_at(offset: usize, count: usize, index: usize) -> usize {
+    offset + 16 + 2 * count + 2 * index
+}
+
+/// A format 4 segment. A code from `start` on maps to its own value plus
+/// `delta` modulo 65.536, or with a glyph array, at `glyphs` in the table,
+/// to its entry there plus `delta`, and to 0 where that is 0.
+struct Segment {
+    start: u16,
+    delta: u16,
+    glyphs: Option<usize>,
+}
+
+impl Segment {
+    /// Segment `index` of the `count` of the subtable at `offset`. O(1).
+    #[inline(always)]
+    fn read(data: &[u8], offset: usize, count: usize, index: usize) -> Result<Segment> {
+        // Four arrays of a word per segment: the ends, a word of padding,
+        // the starts, the deltas, and the range offsets, each of which
+        // counts from its own place unless it is 0.
+        let start_at = segment_start_at(offset, count, index);
+        let range_at = start_at + 4 * count;
+        let range = usize::from(u16_at(data, range_at)?);
+        Ok(Segment {
+            start: u16_at(data, start_at)?,
+            delta: u16_at(data, start_at + 2 * count)?,
+            glyphs: (range != 0).then_some(range_at + range),
+        })
+    }
+
+    /// The glyph `code`, at least `start`, maps to, 0 for none. O(1).
+    #[inline(always)]
+    fn glyph(&self, data: &[u8], code: u16) -> Result<u16> {
+        let entry = match self.glyphs {
+            None => code,
+            Some(glyphs) => match u16_at(data, glyphs + 2 * usize::from(code - self.start))? {
+                0 => return Ok(0),
+                entry => entry,
+            },
+        };
+        Ok(entry.wrapping_add(self.delta))
+    }
+}
+
+/// The first code of the array of format 6 or 10 at `offset`, how many it
+/// maps, and where in the table their glyphs lie. O(1).
+fn array(data: &[u8], offset: usize, format: u16) -> Result<(u32, u32, usize)> {
+    Ok(if format == 6 {
+        let count = u16_at(data, offset + 8)?.into();
+        (u16_at(data, offset + 6)?.into(), count, offset + 10)
+    } else {
+        let count = u32_at(data, offset + 16)?;
+        (u32_at(data, offset + 12)?, count, offset + 20)
+    })
+}
+
+/// The glyph of code `c` in the subtable at `offset` of `format`, checked
+/// already, or 0. O(log s) for s segments or groups.
+fn lookup(data: &[u8], offset: usize, format: u16, c: u32) -> Result<u16> {
+    match format {
+        0 if c <= 0xff => Ok(data[offset + 6 + c as usize].into()),
+        4 if c <= 0xffff => {
             let c = c as u16;
             let segments = usize::from(u16_at(data, offset + 6)? / 2);
-            let ends = offset + 14;
-            let starts = ends + 2 * segments + 2;
-            let deltas = starts + 2 * segments;
-            let ranges = deltas + 2 * segments;
-            // The first segment whose end is at least c.
-            let (mut low, mut high) = (0, segments);
-            while low < high {
-                let middle = (low + high) / 2;
-                if u16_at(data, ends + 2 * middle)? < c {
-                    low = middle + 1;
-                } else {
-                    high = middle;
-                }
+            let index = first_from(segments, c, |index| segment_end(data, offset, index))?;
+            // Most characters a face lacks are told by the start alone.
+            if index == segments || u16_at(data, segment_start_at(offset, segments, index))? > c {
+                return Ok(0);
             }
-            if low == segments || u16_at(data, starts + 2 * low)? > c {
-                return Ok(None);
-            }
-            let start = u16_at(data, starts + 2 * low)?;
-            let delta = u16_at(data, deltas + 2 * low)?;
-            let range = usize::from(u16_at(data, ranges + 2 * low)?);
-            if range == 0 {
-                c.wrapping_add(delta)
-            } else {
-                let at = ranges + 2 * low + range + 2 * usize::from(c - start);
-                match u16_at(data, at)? {
-                    0 => 0,
-                    glyph => glyph.wrapping_add(delta),
-                }
-            }
+            Segment::read(data, offset, segments, index)?.glyph(data, c)
         }
-        6 => {
-            let first = u32::from(u16_at(data, offset + 6)?);
-            let count = u32::from(u16_at(data, offset + 8)?);
+        6 | 10 => {
+            let (first, count, glyphs) = array(data, offset, format)?;
             if c < first || c - first >= count {
-                return Ok(None);
+                return Ok(0);
             }
-            u16_at(data, offset + 10 + 2 * (c - first) as usize)?
-        }
-        10 => {
-            let first = u32_at(data, offset + 12)?;
-            let count = u32_at(data, offset + 16)?;
-            if c < first || c - first >= count {
-                return Ok(None);
-            }
-            u16_at(data, offset + 20 + 2 * (c - first) as usize)?
+            u16_at(data, glyphs + 2 * (c - first) as usize)
         }
         12 | 13 => {
             let groups = u32_at(data, offset + 12)? as usize;
-            let (mut low, mut high) = (0, groups);
-            while low < high {
-                let middle = (low + high) / 2;
-                let at = offset + 16 + 12 * middle;
-                if u32_at(data, at + 4)? < c {
-                    low = middle + 1;
-                } else {
-                    high = middle;
-                }
+            let group_at = |index| offset + 16 + 12 * index;
+            let index = first_from(groups, c, |index| u32_at(data, group_at(index) + 4))?;
+            if index == groups {
+                return Ok(0);
             }
-            if low == groups {
-                return Ok(None);
-            }
-            let at = offset + 16 + 12 * low;
-            let start = u32_at(data, at)?;
+            let start = u32_at(data, group_at(index))?;
             if start > c {
-                return Ok(None);
+                return Ok(0);
             }
-            let first = u32_at(data, at + 8)?;
-            let glyph = if format == 12 {
-                first.checked_add(c - start)
-            } else {
-                Some(first)
-            };
-            match glyph {
-                Some(glyph) if glyph <= 0xffff => glyph as u16,
-                _ => return Ok(None),
-            }
+            let first = u32_at(data, group_at(index) + 8)?;
+            let past = if format == 12 { c - start } else { 0 };
+            Ok(u16::try_from(first.saturating_add(past)).unwrap_or(0))
         }
-        _ => return Err(TRUNCATED),
-    };
-    Ok((glyph != 0).then_some(glyph))
+        _ => Ok(0),
+    }
 }
 
 /// Calls `cover` with ranges of characters, first and last inclusive, that
@@ -381,58 +407,29 @@ fn codes_in(data: &[u8], offset: usize, format: u16, runs: &mut Runs) -> Result<
         }
         4 => {
             let segments = usize::from(u16_at(data, offset + 6)? / 2);
-            let ends = offset + 14;
-            let starts = ends + 2 * segments + 2;
-            let deltas = starts + 2 * segments;
-            let ranges = deltas + 2 * segments;
             // The first code no earlier segment has reached.
             let mut next = 0u32;
             for index in 0..segments {
-                let end = u32::from(u16_at(data, ends + 2 * index)?);
-                let segment_start = u32::from(u16_at(data, starts + 2 * index)?);
-                let start = segment_start.max(next);
-                let delta = u16_at(data, deltas + 2 * index)?;
-                let range = usize::from(u16_at(data, ranges + 2 * index)?);
-                if range == 0 {
-                    delta_codes(start, end, delta, runs);
-                } else if start <= end {
-                    // The glyph array's entries for `start` to `end`, as
-                    // far as the table holds them.
-                    let first = ranges + 2 * index + range + 2 * (start - segment_start) as usize;
-                    let count = (end - start + 1) as usize;
-                    let held = count.min(data.len().saturating_sub(first) / 2);
-                    let entries = data.get(first..first + 2 * held).unwrap_or_default();
-                    for (code, entry) in (start..).zip(entries.chunks_exact(2)) {
-                        let glyph = match u16::from_be_bytes([entry[0], entry[1]]) {
-                            0 => 0,
-                            glyph => glyph.wrapping_add(delta),
-                        };
-                        runs.code(code, glyph);
-                    }
-                    if held < count {
-                        return Err(TRUNCATED);
+                let segment = Segment::read(data, offset, segments, index)?;
+                let end = u32::from(segment_end(data, offset, index)?);
+                let start = u32::from(segment.start).max(next);
+                if segment.glyphs.is_none() {
+                    delta_codes(start, end, segment.delta, runs);
+                } else {
+                    for code in start..=end {
+                        runs.code(code, segment.glyph(data, code as u16)?);
                     }
                 }
                 next = next.max(end + 1);
             }
         }
-        6 => {
-            let first = u32::from(u16_at(data, offset + 6)?);
-            let count = u32::from(u16_at(data, offset + 8)?);
-            for index in 0..count {
-                let glyph = u16_at(data, offset + 10 + 2 * index as usize)?;
-                runs.code(first + index, glyph);
-            }
-        }
-        10 => {
-            let first = u32_at(data, offset + 12)?;
-            let count = u32_at(data, offset + 16)?;
+        6 | 10 => {
+            let (first, count, glyphs) = array(data, offset, format)?;
             for index in 0..count {
                 let Some(code) = first.checked_add(index).filter(|&c| c <= 0x10_ffff) else {
                     break;
                 };
-                let glyph = u16_at(data, offset + 20 + 2 * index as usize)?;
-                runs.code(code, glyph);
+                runs.code(code, u16_at(data, glyphs + 2 * index as usize)?);
             }
         }
         12 | 13 => {
@@ -498,73 +495,45 @@ pub fn variant(data: &[u8], choice: &Choice, c: u32, selector: u32) -> Variant {
     variant_in(data, offset as usize, c, selector).unwrap_or(Variant::NotFound)
 }
 
-/// The first of `count` records of `size` bytes from `start` whose 24-bit
-/// key at `key` is at least `value`, and that key. O(log count).
-fn search(
-    data: &[u8],
-    start: usize,
-    count: usize,
-    size: usize,
-    value: u32,
-) -> Result<Option<(usize, u32)>> {
-    let key_at = |index: usize| Reader::at(data, start + size * index).and_then(|mut r| r.u24());
-    let (mut low, mut high) = (0, count);
-    while low < high {
-        let middle = (low + high) / 2;
-        if key_at(middle)? < value {
-            low = middle + 1;
-        } else {
-            high = middle;
-        }
-    }
-    if low == count {
-        return Ok(None);
-    }
-    Ok(Some((start + size * low, key_at(low)?)))
+/// The 24-bit number at `at`. O(1).
+fn u24_at(data: &[u8], at: usize) -> Result<u32> {
+    Reader::at(data, at)?.u24()
+}
+
+/// Where the record of `key` lies among `count` of `size` bytes from
+/// `start`, sorted by the 24-bit keys they start with. O(log count).
+fn record(data: &[u8], start: usize, count: usize, size: usize, key: u32) -> Result<Option<usize>> {
+    let index = first_from(count, key, |index| u24_at(data, start + size * index))?;
+    let at = start + size * index;
+    Ok((index < count && u24_at(data, at)? == key).then_some(at))
 }
 
 /// [`variant`] in the format 14 subtable at `offset`.
 fn variant_in(data: &[u8], offset: usize, c: u32, selector: u32) -> Result<Variant> {
     let records = u32_at(data, offset + 6)? as usize;
-    let Some((record, found)) = search(data, offset + 10, records, 11, selector)? else {
+    let Some(record_at) = record(data, offset + 10, records, 11, selector)? else {
         return Ok(Variant::NotFound);
     };
-    if found != selector {
-        return Ok(Variant::NotFound);
-    }
-    let defaults = u32_at(data, record + 3)? as usize;
-    let mappings = u32_at(data, record + 7)? as usize;
+    let defaults = u32_at(data, record_at + 3)? as usize;
+    let mappings = u32_at(data, record_at + 7)? as usize;
     if defaults != 0 {
-        // Ranges of a start and a count of more code points; the last range
-        // starting at or before c.
-        let at = offset + defaults;
-        let count = u32_at(data, at)? as usize;
-        let (mut low, mut high) = (0, count);
-        let start_at =
-            |index: usize| Reader::at(data, at + 4 + 4 * index).and_then(|mut r| r.u24());
-        while low < high {
-            let middle = (low + high) / 2;
-            if start_at(middle)? <= c {
-                low = middle + 1;
-            } else {
-                high = middle;
-            }
-        }
-        if low > 0 {
-            let start = start_at(low - 1)?;
-            let more = u32::from(slice(data, at + 4 + 4 * (low - 1) + 3, 1)?[0]);
-            if c <= start + more {
+        // Ranges of a start and, in a byte, how many more code points; the
+        // last range starting at or before c.
+        let ranges = offset + defaults + 4;
+        let count = u32_at(data, offset + defaults)? as usize;
+        let start_at = |index| u24_at(data, ranges + 4 * index);
+        let past = first_from(count, c.saturating_add(1), start_at)?;
+        if past > 0 {
+            let range = u32_at(data, ranges + 4 * (past - 1))?;
+            if c <= (range >> 8) + (range & 0xff) {
                 return Ok(Variant::Default);
             }
         }
     }
     if mappings != 0 {
-        let at = offset + mappings;
-        let count = u32_at(data, at)? as usize;
-        if let Some((mapping, found)) = search(data, at + 4, count, 5, c)? {
-            if found == c {
-                return Ok(Variant::Glyph(u16_at(data, mapping + 3)?));
-            }
+        let count = u32_at(data, offset + mappings)? as usize;
+        if let Some(mapping) = record(data, offset + mappings + 4, count, 5, c)? {
+            return Ok(Variant::Glyph(u16_at(data, mapping + 3)?));
         }
     }
     Ok(Variant::NotFound)
