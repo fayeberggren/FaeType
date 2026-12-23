@@ -578,6 +578,20 @@ fn a_break_inside_a_ligature_draws_its_characters() {
 }
 
 #[test]
+fn a_separator_behind_a_hidden_character_draws_nothing() {
+    // The face has no space to hide a character with, so shaping deletes it, and
+    // right to left the separator's glyph takes its cluster.
+    let face = ligature_face(&['\u{5d0}'], &[1; 60], None);
+    for hidden in ["", "\u{200f}", "\u{200f}\u{ad}"] {
+        let text = format!("\u{5d0}{hidden}\n\u{5d0}");
+        let layout = small(&text, &face, 100.0, None);
+        let ids = placed(&layout).concat().into_iter().map(|(id, _)| id);
+        assert!(ids.eq([1, 1]), "{text:?}");
+        assert!(layout.lines().all(|line| line.width == 5.0));
+    }
+}
+
+#[test]
 fn a_line_that_overflows_once_the_work_is_spent_says_so() {
     // Sixty letters draw as one as wide as each, so a line of a few of them
     // that ends inside another has room by its own advance alone, and takes

@@ -698,10 +698,11 @@ impl Shapes {
         for (k, bound) in bounds.windows(2).enumerate() {
             let after = ends.get(k).map_or(advance, |&end| on_grid(end));
             let part = Cluster {
-                kind: if is_hidden(texts[k]) {
-                    Kind::Hidden
-                } else {
-                    cluster.kind
+                kind: match cluster.kind {
+                    // The first part has its glyph, which stays undrawn.
+                    Kind::Break => Kind::Break,
+                    _ if is_hidden(texts[k]) => Kind::Hidden,
+                    kind => kind,
                 },
                 start: bound[0] as u32,
                 end: bound[1] as u32,
@@ -811,23 +812,25 @@ pub(super) fn is_hidden(text: &str) -> bool {
 }
 
 /// The kind and the justification class of a cluster of characters `text`,
-/// in an item at its paragraph's embedding level (`at_level`) or not: a
-/// separator, white space that hangs ([`hanging_space`]), hidden, or content;
-/// and widened around it where any character is of a block script, else after it
-/// where its first separates words. O(text).
+/// in an item at its paragraph's embedding level (`at_level`) or not: hidden, a
+/// separator, among characters that shaping hides or alone, white space that
+/// hangs ([`hanging_space`]), or content; and widened around it where any
+/// character is of a block script, else after it where its first separates
+/// words. O(text).
 fn classify(text: &str, at_level: bool) -> (Kind, Widens) {
     let (mut breaks, mut hangs, mut hidden, mut block) = (true, true, true, false);
     for c in text.chars() {
         let properties = props::get(c);
-        breaks &= is_break(properties);
+        let hides = properties.default_ignorable && is_default_ignorable(u32::from(c));
+        breaks &= hides || is_break(properties);
         hangs &= hanging_space(c, properties, at_level);
-        hidden &= properties.default_ignorable && is_default_ignorable(u32::from(c));
+        hidden &= hides;
         block |= is_block(properties);
     }
-    let kind = match (breaks, hangs, hidden) {
-        (true, ..) => Kind::Break,
-        (_, true, _) => Kind::Space,
-        (.., true) => Kind::Hidden,
+    let kind = match (hidden, breaks, hangs) {
+        (true, ..) => Kind::Hidden,
+        (_, true, _) => Kind::Break,
+        (.., true) => Kind::Space,
         _ => Kind::Content,
     };
     let widens = if block {
