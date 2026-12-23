@@ -35,7 +35,7 @@ use crate::container::{self, Sfnt};
 use crate::tables::cff::Cff;
 use crate::tables::glyf::{self, Packed};
 use crate::tables::glyph_names::{self, MACINTOSH};
-use crate::tables::{Error, Result, Tag, layout, name, round, u16_at, var};
+use crate::tables::{Error, Result, Tag, layout, name, round, u16_at, u32_at, var};
 use charstrings::{Charstrings, Drawing};
 use shape::Glyphs;
 use truetype::{Contours, Variations};
@@ -82,6 +82,8 @@ pub enum Loss {
     Kerning,
     /// A signature over the file.
     Signature,
+    /// What a WOFF file has beside its font: metadata, or private data.
+    Metadata,
     /// So many glyphs whose contours overlap, in a `CFF ` table.
     Overlaps(usize),
     /// So many glyphs that are blank, as they could not be read or do not fit.
@@ -114,6 +116,10 @@ impl fmt::Display for Loss {
                  the old `kern` table in a font of this kind"
             ),
             Loss::Signature => write!(f, "the digital signature is left out"),
+            Loss::Metadata => write!(
+                f,
+                "the notes in the web font file are left out, such as who made it and its licence"
+            ),
             Loss::Overlaps(count) => write!(
                 f,
                 "glyphs with overlapping contours, which some programs draw with holes: {count}"
@@ -216,6 +222,9 @@ pub fn convert(data: &[u8], to: Outlines) -> Result<Converted> {
     if signed(data, opened.len()) {
         lose(&mut losses, Loss::Signature);
     }
+    if annotated(data) {
+        lose(&mut losses, Loss::Metadata);
+    }
     for face in &opened {
         let mut face = Sfnt::read(&face.data, face.offset)?;
         keep_drawn(&mut face);
@@ -272,6 +281,17 @@ pub fn convert(data: &[u8], to: Outlines) -> Result<Converted> {
 fn signed(data: &[u8], faces: usize) -> bool {
     let end = 12 + 4 * faces;
     data.starts_with(b"ttcf\0\x02") && data.get(end..end + 4) == Some(b"DSIG")
+}
+
+/// Whether `data` is a WOFF file with metadata or private data, by the lengths
+/// of the two in its header. O(1).
+fn annotated(data: &[u8]) -> bool {
+    let lengths = match data.get(..4) {
+        Some(b"wOFF") => [28, 40],
+        Some(b"wOF2") => [32, 44],
+        _ => return false,
+    };
+    (lengths.iter()).any(|&at| u32_at(data, at).is_ok_and(|length| length > 0))
 }
 
 /// Takes out of `face` the outlines that are not drawn, where it has both
@@ -825,6 +845,20 @@ mod tests {
         assert!(super::signed(&header, 1));
         header[5] = 1;
         assert!(!super::signed(&header, 1));
+    }
+
+    #[test]
+    fn metadata_of_a_web_font_is_left_out() {
+        for (signature, metadata, private) in [(b"wOFF", 24, 36), (b"wOF2", 28, 40)] {
+            let mut file = [&signature[..], &[0; 44]].concat();
+            assert!(!annotated(&file));
+            for at in [metadata, private] {
+                // The low byte of the length, which follows the offset.
+                file[at + 7] = 1;
+                assert!(annotated(&file));
+                file[at + 7] = 0;
+            }
+        }
     }
 
     #[test]
