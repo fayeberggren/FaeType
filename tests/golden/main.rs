@@ -11,6 +11,10 @@
 //! takes each pixel that is not empty with its place relative to the pen, so
 //! the box that a raster is drawn in may change without it.
 //!
+//! **Instructions.** Each `glyf` face with `fpgm`, `prep`, `cvt `, `cvar`,
+//! or glyph instructions must give the same hashes without them
+//! ([`instructions`]).
+//!
 //! Without an argument, the suite compares the corpus with the file. After
 //! `cargo test --release --test golden --`, one of these does another thing:
 //!
@@ -31,6 +35,7 @@ mod common;
 mod compare;
 #[path = "../common/corpus.rs"]
 mod corpus;
+mod instructions;
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -160,6 +165,8 @@ struct Entry {
     /// or the repository.
     name: String,
     instance: FaceInstance,
+    /// The same without instructions, for a face that has any.
+    bare: Option<FaceInstance>,
 }
 
 impl Entry {
@@ -224,7 +231,8 @@ fn blocks(entries: &[Entry]) -> Vec<Block<'_>> {
 }
 
 /// The entries of the font file at `path`, named `name`, none of a face that
-/// does not open. O(f × (as for [`Face::parse_shared`])) for f faces.
+/// does not open. O(f × (as for [`Face::parse_shared`] and
+/// [`instructions::strip`])) for f faces.
 fn entries(path: &Path, name: &str) -> Vec<Entry> {
     let data = fs::read(path).unwrap();
     let faces = faetype::container::faces(&data).unwrap_or(1);
@@ -234,6 +242,8 @@ fn entries(path: &Path, name: &str) -> Vec<Entry> {
         let Ok(face) = Face::parse_shared(data.clone(), index) else {
             continue;
         };
+        let bare = instructions::strip((*data).as_ref(), index)
+            .map(|data| Arc::new(Face::parse(data.into(), 0).unwrap()));
         let face = Arc::new(face);
         let axes = face.axes();
         let mut locations = vec![("default", Vec::new())];
@@ -245,6 +255,7 @@ fn entries(path: &Path, name: &str) -> Vec<Entry> {
         entries.extend(locations.into_iter().map(|(location, settings)| Entry {
             name: format!("{name} {index} {location}"),
             instance: FaceInstance::new(face.clone(), &settings),
+            bare: bare.clone().map(|face| FaceInstance::new(face, &settings)),
         }));
     }
     entries
@@ -377,11 +388,28 @@ fn main() -> ExitCode {
     }
     let mut drawn = Golden::new();
     let mut failed = Vec::new();
-    let results = corpus::share(&blocks, |block| block.hashes(&block.entry.instance));
-    for (block, hashes) in blocks.iter().zip(results) {
+    let mut bare = 0;
+    let results = corpus::share(&blocks, |block| {
+        let hashes = block.hashes(&block.entry.instance);
+        let same = block
+            .entry
+            .bare
+            .as_ref()
+            .map(|bare| block.hashes(bare) == hashes);
+        (hashes, same)
+    });
+    for (block, (hashes, same)) in blocks.iter().zip(results) {
         let entry = drawn.entry(block.entry.name.clone()).or_default();
         entry.0 = block.entry.glyphs();
         entry.1.extend(hashes);
+        match same {
+            Some(true) => bare += block.glyphs().len(),
+            Some(false) => failed.push(format!(
+                "{} draws other glyphs from {} on without its instructions",
+                block.entry.name, block.first
+            )),
+            None => {}
+        }
     }
     let glyphs: usize = drawn.values().map(|(glyphs, _)| usize::from(*glyphs)).sum();
     let path = root.join("tests/data/golden.txt");
@@ -404,9 +432,11 @@ fn main() -> ExitCode {
         println!("FAILED: {failure}");
     }
     println!(
-        "golden: {} glyphs of {} faces and locations drawn, {} failures",
+        "golden: {} glyphs of {} faces and locations drawn, {} of them again without \
+         instructions, {} failures",
         number(glyphs),
         number(drawn.len()),
+        number(bare),
         number(failed.len())
     );
     if failed.is_empty() {

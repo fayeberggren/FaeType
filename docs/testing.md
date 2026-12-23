@@ -136,7 +136,7 @@ full reset leaves freed video memory uncleared until a reboot.
 | `tests/codec_fuzz.rs` | Every decoder on mutated input, from fixed seeds and for a fixed number of iterations each | The codec corpora |
 | `tests/outlines.rs` | Outlines, advances, and vertical origins against HarfBuzz, the overlap test against a brute-force test, and WOFF and WOFF2 against their TTF builds. The limits on real glyphs ([below](#real-fonts-against-the-limits)) | `harfbuzz`, `katex`, the derived `outlines`, `tests/fonts/`, `color-fonts`, `noto-emoji` |
 | `tests/raster.rs` | CPU coverage against the exact area that the same lines fill of each pixel ([below](#rasters-against-the-exact-area)) | `harfbuzz`, `katex`, `color-fonts`, `noto-emoji`, `noto`, `noto-cjk`, `tests/fonts/` |
-| `tests/golden/` | The pixels of every glyph of a pinned corpus against recorded hashes ([below](#golden-coverage)) | `harfbuzz`, `katex`, `stix-two`, `lm-math`, `noto`, `noto-cjk`, `source-sans`, `noto-emoji`, `color-fonts`, `tests/fonts/`, `tests/data/golden.txt` |
+| `tests/golden/` | The pixels of every glyph of a pinned corpus against recorded hashes, and fonts with their hinting instructions against the same fonts without them ([below](#golden-coverage)) | `harfbuzz`, `katex`, `stix-two`, `lm-math`, `noto`, `noto-cjk`, `source-sans`, `noto-emoji`, `color-fonts`, `tests/fonts/`, `tests/data/golden.txt` |
 | `tests/font_fuzz.rs` | Everything that reads a font, on mutated fonts from fixed seeds ([below](#font-fuzzing)) | `tests/fonts/`, then `harfbuzz`, `katex`, and `color-fonts` |
 | `tests/fitting.rs` | Grid fitting of 26 faces at 9–23 ppem: movement limits, whole-pixel stems and zones, validation clamps, and repeatability. It prints refit rates | `katex`, `harfbuzz`, `tests/fonts/` |
 | `tests/baselines.rs` | `BASE` tables against HarfBuzz and the reference tool's reading of them ([below](#baselines)) | `harfbuzz`, the derived `baselines` |
@@ -223,6 +223,10 @@ location, and at the least and the greatest value of all its axes.
 `tests/data/golden.txt` holds a 32-bit hash for each 32 glyphs of a face at a
 location, of all their pixels that are not empty and where they lie. A failure
 names the face, the location, and the glyphs. One file serves every CPU.
+
+A TrueType face with hinting instructions is drawn again from a copy without
+its `fpgm`, `prep`, `cvt `, and `cvar` tables and its glyphs' instructions, and
+must give the same hashes.
 
 When you change pixels on purpose:
 

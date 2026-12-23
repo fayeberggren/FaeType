@@ -3394,13 +3394,14 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   ([Testing](testing.md#golden-coverage)). The repository keeps the hashes, and
   no picture of a font. GPU coverage matches the CPU executor's bit for bit,
   including at the coordinate extremes.
+- **Instructions:** each TrueType face of that corpus that has `fpgm`, `prep`,
+  `cvt `, `cvar`, or glyph instructions, a composite's among them, draws every
+  glyph the same without them.
 - **SIMD:** every kernel that the test machine's CPU supports, called directly,
   gives the scalar reference's result bit for bit, on the corpus and on fuzzed
   coverage buffers, on x86-64 and AArch64.
 - **Validation:** fonts with out-of-range counts, coordinates, deltas, stem
-  hints, and blue values load with the clamping rules applied; a font with
-  `fpgm`, `prep`, and glyph instructions renders identically with those tables
-  removed.
+  hints, and blue values load with the clamping rules applied.
 - **Rasterisation reference:** an `f64` computation of the exact filled area
   per pixel from the same flattened segments, by horizontal strips at every row
   boundary, end point, and intersection, O(s² + strips × s) for s segments. It
