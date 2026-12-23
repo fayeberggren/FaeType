@@ -90,3 +90,6 @@ noto-emoji       git   8998f5dd683424a73e2314a8c1f1e359c19e8742                 
 # resvg 0.50.0's test suite: its SVG documents and reference PNGs, rendered
 # at 300 px wide, and its licences, for tests/svg.rs.
 resvg            git   5bdbae64eefadc4bf0caa56dcf91702037929086                          https://github.com/linebender/resvg  /LICENSE-MIT /LICENSE-APACHE /crates/resvg/tests/tests/ /crates/resvg/tests/resources/
+
+# Lucide 1.94.0's icons, for tests/svg.rs.
+lucide           file  87657154b89374c1d11842cfe2e86f128d5a0991ef28324e6442d8b1ec8fe124  https://registry.npmjs.org/lucide-static/-/lucide-static-1.94.0.tgz

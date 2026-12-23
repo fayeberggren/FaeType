@@ -3522,6 +3522,10 @@ compared.
   | On antialiased edges, a 3 × 3 neighbourhood that spans more than 8 steps | 64 steps, the bound for resvg's 4 × 4 coverage sampling (tiny-skia's `path_aa.rs`). One of its sample rows is 4/16 of a pixel's coverage, 64 of 255 steps, against the exact coverage computed here |
 
   Each known difference is listed with its reason and a bound.
+- **SVG, shapes:** every Lucide icon, and every document of that suite whose
+  list of shapes lacks nothing, is drawn from its list at 16 to 256 px and
+  compared with the picture that `render` draws. No byte may differ by more than
+  1 step in an icon, and 3 in another document.
 - **SVG, ignored content:** documents with scripts, event attributes,
   `foreignObject`, `<style>`, unsupported images, and external references render
   bit for bit like the same documents without those parts, and open no file or

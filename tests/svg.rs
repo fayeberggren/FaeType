@@ -39,6 +39,14 @@
 //! 1.024 px; at 4.096 px, where the limit is its 2³⁰ cap, the heaviest,
 //! and the documents past the limit, are printed only.
 //!
+//! **Shapes.** Every runnable document and every Lucide icon
+//! (`target/data/lucide/`) is drawn at each of [`SHAPE_SIZES`] pixels from its
+//! list of shapes ([`SvgDocument::shapes`]) by the public flattener, overlap
+//! test, and stroker, whose points round to `f32` pixels first. An icon must
+//! come out within one step of a byte of what [`SvgDocument::render`] draws,
+//! and a document within three, unless its list leaves something out, which
+//! no icon's may.
+//!
 //! The suite prints one line per category and one per exclusion reason,
 //! the least stroke and picture margins at each size, and "not run"
 //! without its data.
@@ -55,10 +63,14 @@ use std::sync::{Arc, Mutex};
 
 use faetype::color::{Rendered, Style, render};
 use faetype::face::{Face, FaceInstance, Scratch};
+use faetype::flatten::{Polygons, TOLERANCE, flatten};
 use faetype::image::{Form, MAX_WORK, Work, color, png};
-use faetype::paint;
-use faetype::raster::Raster;
-use faetype::svg::{Error, Limits, SvgDocument};
+use faetype::outline::Command;
+use faetype::overlap::Sweep;
+use faetype::paint::{self, Group, Mode, Op, Space};
+use faetype::raster::{FillRule, Raster};
+use faetype::stroke::stroke;
+use faetype::svg::{Error, Limits, Shape, SvgDocument};
 
 use common::number;
 
@@ -913,6 +925,119 @@ fn pictures(documents: &[(String, PathBuf)]) -> Margins {
     found
 }
 
+/// The sizes, in pixels on a document's longer side, its shapes are drawn at.
+const SHAPE_SIZES: [f32; 6] = [16.0, 24.0, 32.0, 48.0, 96.0, 256.0];
+
+/// The ops that draw `shape`, listed in pixels. O(as for flattening and
+/// stroking it).
+fn drawn(shape: &Shape) -> Vec<Op> {
+    let fill = shape.fill.iter().map(|(paint, rule)| {
+        let at = |p: [f32; 2]| paint::apply(&shape.transform, p.map(f64::from)).map(|v| v as f32);
+        let commands = shape.path.iter().map(|command| match *command {
+            Command::Move(p) => Command::Move(at(p)),
+            Command::Line(p) => Command::Line(at(p)),
+            Command::Quad(c, p) => Command::Quad(at(c), at(p)),
+            Command::Cubic(c0, c1, p) => Command::Cubic(at(c0), at(c1), at(p)),
+            Command::Close => Command::Close,
+        });
+        let mut polygons = Polygons::default();
+        flatten(&commands.collect::<Vec<_>>(), &mut polygons);
+        let crosses = Sweep::default().overlaps(&polygons, u64::MAX).0;
+        (
+            paint,
+            polygons,
+            *rule,
+            *rule == FillRule::EvenOdd || crosses,
+        )
+    });
+    let strokes = shape.stroke.iter().map(|(paint, style)| {
+        let transform = shape.transform.map(|v| v as f32);
+        let (outline, _) = stroke(&shape.path, style, &transform, TOLERANCE);
+        let mut polygons = Polygons::default();
+        for contour in outline.contours() {
+            let lines = contour.iter().skip(1).map(|&p| Command::Line(p));
+            let mut commands = vec![Command::Move(contour[0])];
+            commands.extend(lines);
+            flatten(&commands, &mut polygons);
+        }
+        (paint, polygons, FillRule::NonZero, true)
+    });
+    let fills = fill
+        .chain(strokes)
+        .map(|(paint, polygons, rule, supersample)| Op::Fill {
+            shape: Some(paint::Shape {
+                polygons,
+                rule,
+                supersample,
+            }),
+            paint: paint.clone(),
+        });
+    if shape.opacity == 1.0 {
+        return fills.collect();
+    }
+    let group = Op::Push(Group {
+        opacity: shape.opacity,
+        ..Group::new(Mode::SourceOver)
+    });
+    [group].into_iter().chain(fills).chain([Op::Pop]).collect()
+}
+
+/// Each document at `files` drawn from its list of shapes at each of
+/// [`SHAPE_SIZES`] against [`SvgDocument::render`]: how many pictures came out
+/// within `most` steps, of how many the list leaves something out, and what
+/// failed. A document `render` refuses is not counted. O(f) drawings for f
+/// files.
+fn shapes(files: &[PathBuf], most: u8) -> (usize, usize, Vec<String>) {
+    let drawn_at = |size: f32| {
+        let (mut passed, mut lacking, mut failed) = (0, 0, Vec::new());
+        for path in files {
+            let bytes = fs::read(path).unwrap_or_default();
+            let Ok(document) = SvgDocument::parse(&bytes, &Limits::DEFAULT) else {
+                continue;
+            };
+            let (transform, area) = fitted(document.size(), size);
+            let Ok(expected) = document.render(&transform, area) else {
+                continue;
+            };
+            let picture = match document.shapes(&transform) {
+                Ok(shapes) if !shapes.left_out.is_empty() => {
+                    lacking += 1;
+                    continue;
+                }
+                Ok(shapes) => {
+                    let ops: Vec<Op> = shapes.list.iter().flat_map(drawn).collect();
+                    paint::execute(&ops, area, Space::Srgb, size).map_err(Error::Paint)
+                }
+                Err(error) => Err(error),
+            };
+            let apart = picture.map(|picture| {
+                let bytes = picture.pixels.iter().zip(&expected.pixels);
+                bytes.map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0)
+            });
+            match apart {
+                Ok(apart) if apart <= most => passed += 1,
+                apart => failed.push(format!(
+                    "{} at {} px: {apart:?}",
+                    path.display(),
+                    number(size)
+                )),
+            }
+        }
+        (passed, lacking, failed)
+    };
+    std::thread::scope(|scope| {
+        let sizes = SHAPE_SIZES.map(|size| scope.spawn(move || drawn_at(size)));
+        let mut all = (0, 0, Vec::new());
+        for size in sizes {
+            let (passed, lacking, failed) = size.join().unwrap();
+            all.0 += passed;
+            all.1 += lacking;
+            all.2.extend(failed);
+        }
+        all
+    })
+}
+
 /// Whether the 3 × 3 neighbourhood of pixel (`x`, `y`) of premultiplied
 /// `pixels` spans more than [`STEP`] in a channel. O(1).
 fn on_edge(pixels: &[u8], width: usize, height: usize, x: usize, y: usize) -> bool {
@@ -1098,8 +1223,8 @@ fn opentype() -> Vec<String> {
 }
 
 fn main() -> ExitCode {
-    let root =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("target/data/resvg/crates/resvg/tests/tests");
+    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/data");
+    let root = target.join("resvg/crates/resvg/tests/tests");
     if !root.is_dir() {
         println!("svg: not run: target/data/resvg is absent (tools/fetch-data.sh resvg)");
         return ExitCode::SUCCESS;
@@ -1321,11 +1446,45 @@ fn main() -> ExitCode {
     for failure in &pictures.failed {
         println!("svg: pictures: failed: {failure}");
     }
+    let files: Vec<PathBuf> = documents.into_iter().map(|(_, path)| path).collect();
+    let (passed, lacking, mut unlike) = shapes(&files, 3);
+    println!(
+        "svg: shapes: {} passed, {} failed, {} with something left out",
+        number(passed),
+        number(unlike.len()),
+        number(lacking)
+    );
+    let icons = target.join("lucide/package/icons");
+    if icons.is_dir() {
+        let mut files = Vec::new();
+        self::documents(&icons, &mut files);
+        let (passed, lacking, failed) = shapes(&files, 1);
+        println!(
+            "svg: icons: {} passed, {} failed, {} with something left out",
+            number(passed),
+            number(failed.len()),
+            number(lacking)
+        );
+        unlike.extend(failed);
+        if lacking > 0 {
+            unlike.push("an icon's list leaves something out".into());
+        }
+    } else {
+        println!("svg: icons: not run: target/data/lucide is absent (tools/fetch-data.sh lucide)");
+    }
+    for failure in &unlike {
+        println!("svg: shapes: failed: {failure}");
+    }
     let opentype_failures = opentype();
     for failure in &opentype_failures {
         println!("svg: failed: {failure}");
     }
-    let checks = [&strokes.failed, &pictures.failed, &opentype_failures];
+    let checks = [
+        &strokes.failed,
+        &pictures.failed,
+        &unlike,
+        &opentype_failures,
+    ];
     if failures.is_empty() && checks.iter().all(|failed| failed.is_empty()) {
         ExitCode::SUCCESS
     } else {

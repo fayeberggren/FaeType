@@ -136,8 +136,8 @@ full reset leaves freed video memory uncleared until a reboot.
 | `tests/baselines.rs` | `BASE` tables against HarfBuzz and the reference tool's reading of them ([below](#baselines)) | `harfbuzz`, the derived `baselines` |
 | `tests/math.rs` | `MATH` constants, glyph information, kern lists, constructions, and device tables against fontTools. `stretch` of parentheses, brackets, braces, radicals, and arrows at 20 sizes against assemblies built from the font data | `stix-two`, `lm-math`, `harfbuzz`, the derived `math` |
 | `tests/color.rs` | COLR glyphs against an `f64` evaluation, and the variable font against HarfBuzz's instances. The limits on real pictures ([below](#real-fonts-against-the-limits)). Colour glyphs through the atlas ([below](#colour-glyphs-through-the-atlas)) | `color-fonts`, the derived `colr-instances`, `noto-emoji`, `harfbuzz` |
-| `tests/svg.rs` | resvg's test documents against its reference images, within the tolerances of design.md's [Tests](design.md#tests), and against the limits ([below](#real-fonts-against-the-limits)). HarfBuzz's SVG-in-OpenType fonts | `resvg`, `harfbuzz` |
-| `tests/svg_fuzz.rs` | SVG parsing and drawing on mutated documents from fixed seeds | `resvg` |
+| `tests/svg.rs` | resvg's test documents against its reference images, within the tolerances of design.md's [Tests](design.md#tests), and against the limits ([below](#real-fonts-against-the-limits)). HarfBuzz's SVG-in-OpenType fonts. Pictures drawn from a document's list of shapes | `resvg`, `harfbuzz`, `lucide` |
+| `tests/svg_fuzz.rs` | SVG parsing, drawing, and lists of shapes on mutated documents from fixed seeds | `resvg` |
 | `tests/bitmaps.rs` | CBDT and sbix strike records against fontTools, and strike choice, pixels, and placement | `harfbuzz`, the derived `bitmaps` |
 | `tests/shaping.rs` | Shaping against HarfBuzz's expected output | `harfbuzz` |
 | `tests/hostile/` | Shaping with fonts built in code to make it slow: the glyphs and, where the instruction counter opens, that a character retires no more instructions as the text grows or the font asks for more | None |
@@ -356,6 +356,7 @@ To add test data, add a pinned line to `tools/fetch-data.lock` and rerun
 | `color-fonts` | googlefonts/color-fonts at `e830e042b0e9`: `fonts/test_glyphs-glyf_colr_1*.ttf`, the noto, noto_flags, and twemoji COLRv1 builds in glyf, CFF, and CFF2, `glyph_descriptions.md`, `config/test_glyphs-glyf_colr_1.py` | Apache 2.0 (`LICENSE`) | `tests/color.rs`, `tests/font_fuzz.rs`, `tests/outlines.rs`, `tests/simd.rs`, `tests/budgets/` |
 | `noto-emoji` | googlefonts/noto-emoji at v2.051 (`8998f5dd6834`): `fonts/Noto-COLRv1.ttf`, `fonts/NotoColorEmoji.ttf`, `fonts/LICENSE` | OFL 1.1 | `tests/color.rs`, `tests/outlines.rs`, `tests/layout.rs`, `tests/simd.rs`, `tests/budgets/` |
 | `resvg` | linebender/resvg 0.50.0: `crates/resvg/tests/tests/`, `resources/` | MIT or Apache-2.0 | `tests/svg.rs`, `tests/svg_fuzz.rs` |
+| `lucide` | Lucide 1.94.0's icons, the npm package `lucide-static` | ISC, and MIT for the parts from Feather (`LICENSE`) | `tests/svg.rs` |
 | `ms-font-tools` | microsoft/font-tools at `27a31fa6e5ba`: `USE/IndicShapingInvalidCluster.txt`; at `9dcd14bcc9d9`: `USE/IndicSyllabicCategory-Additional.txt`, `USE/IndicPositionalCategory-Additional.txt` | MIT | `src/shape/vowel.rs`'s unit test; `tools/ucd-gen/` |
 | `fonttools` | fontTools 4.68.0, fonttools/fonttools `Lib/` | MIT | `tools/bitmap-reference.py`, `tools/math-reference.py` |
 | `stix-two` | STIX Two Math 2.13 b171, stipub/stixfonts at `744a22a4dd62`: `fonts/static_otf/STIXTwoMath-Regular.otf`, `OFL.txt` | OFL 1.1 | `tests/math.rs`, `tests/budgets/` |

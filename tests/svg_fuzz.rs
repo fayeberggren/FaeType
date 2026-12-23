@@ -3,8 +3,9 @@
 //! SVG tokens (elements, references, units, filters, path commands) into
 //! it, with a generator seeded by the iteration, then parses it and draws
 //! it at a random transform into a 64 × 64 picture. A document must parse
-//! or be rejected, and draw or be abandoned, without panicking, and a
-//! picture must have its requested size; the suite prints how many of the
+//! or be rejected, and draw or be abandoned, without panicking, a picture
+//! must have its requested size, and the shapes of a document that draws
+//! must be listed; the suite prints how many of the
 //! mutated documents drew. The seeds are the documents
 //! below, which exercise every feature, and, when `tools/fetch-data.sh`
 //! has fetched them, resvg's test documents of at most 16 KiB. A failure
@@ -240,8 +241,8 @@ fn corpus(dir: &Path) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Parses and draws `input` at a transform `random` picks, returning
-/// whether it drew. O(the document's drawing).
+/// Parses and draws `input` at a transform `random` picks, and lists its
+/// shapes, returning whether it drew. O(the document's drawing).
 fn check(input: &[u8], random: &mut Random) -> bool {
     let Ok(document) = SvgDocument::parse(input, &Limits::DEFAULT) else {
         return false;
@@ -258,8 +259,10 @@ fn check(input: &[u8], random: &mut Random) -> bool {
         width: 64,
         height: 64,
     };
+    let shapes = document.shapes(&transform);
     match document.render(&transform, area) {
         Ok(picture) => {
+            assert!(shapes.is_ok(), "{shapes:?}");
             assert_eq!((picture.width, picture.height), (64, 64));
             assert_eq!(picture.pixels.len(), 64 * 64 * 4);
             true
