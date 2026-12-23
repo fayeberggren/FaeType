@@ -6,6 +6,7 @@
 //! window of its output in a ring here, grown only as far as output
 //! arrives, which a later match reads before continuing in the new output.
 
+#[derive(Clone)]
 pub(super) struct History {
     ring: Vec<u8>,
     size: usize,

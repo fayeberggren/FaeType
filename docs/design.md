@@ -2991,7 +2991,7 @@ work is done, whether the image then decodes or not:
 | Each image tried, and each time it decodes again | 256 |
 | Each byte of its data | 1 for a PNG, 4 for a JPEG |
 | Once its header passes, each pixel, a JPEG's padded pixels | 2 |
-| Each byte of a PNG's filtered rows, the pixels as PNG prepares them for compression, and of an interlaced one's those before each pass again | 2 |
+| Each byte of a PNG's filtered rows, the pixels as PNG prepares them for compression, and of an interlaced one's all but the last pass's again | 2 |
 | Each deflate block of a PNG with Huffman codes, whose tables take up to 45.000 instructions to build however little it holds | 1.024 |
 | Setting up a PNG's conversion by `gAMA` or `cHRM`, whose tables take 68.000 instructions, and 25.000 more for a palette | 1.024 |
 | Each block that each of a JPEG's scans codes, counted from its markers | 24 |
@@ -3029,7 +3029,7 @@ as its 256 MiB hold, such as five of 50 megapixels at 40 MB each:
 | JPEG, 4:4:4, in the 10 scans of `cjpeg -progressive` | 7,3, and 4 |
 | JPEG, in as many scans as its limits allow | 20, and 4 |
 | PNG, 8-bit RGBA | 10, and 1 |
-| PNG, 16-bit RGBA, interlaced | 34, and 1 |
+| PNG, 16-bit RGBA, interlaced | 26, and 1 |
 
 So of images that take next to no bytes, it draws a JPEG of up to 200 megapixels,
 or an 8-bit PNG of up to 53, once.

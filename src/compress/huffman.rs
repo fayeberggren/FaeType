@@ -22,6 +22,7 @@ const END: u16 = u16::MAX;
 const LINK: u32 = 1 << 24;
 const INVALID: u32 = 1 << 25;
 
+#[derive(Clone)]
 pub(super) struct Table {
     entries: Vec<u32>,
     root: u32,

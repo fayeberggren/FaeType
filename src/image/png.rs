@@ -30,6 +30,10 @@ const ADAM7: [(usize, usize, usize, usize); 7] = [
     (0, 1, 1, 2),
 ];
 
+/// A pass: its first column and row, column and row steps, and size in
+/// pixels.
+type Pass = (usize, usize, usize, usize, usize, usize);
+
 #[derive(Clone, Copy, Debug)]
 struct Header {
     width: usize,
@@ -61,9 +65,8 @@ impl Header {
         (self.channels() * self.depth as usize / 8).max(1)
     }
 
-    /// Each pass's first column and row, steps, and size in pixels; one
-    /// pass of the whole image when not interlaced. O(1).
-    fn passes(&self) -> Vec<(usize, usize, usize, usize, usize, usize)> {
+    /// Its passes, one of the whole image when not interlaced. O(1).
+    fn passes(&self) -> Vec<Pass> {
         if !self.interlaced {
             return vec![(0, 0, 1, 1, self.width, self.height)];
         }
@@ -283,26 +286,28 @@ pub fn decode(
         return Err(Error::Corrupt("no palette"));
     }
 
-    // Where each pass's rows start in the inflated data, whose passes before
-    // it reading them inflates too.
+    // Every pass but the last inflates twice: to find where the next starts,
+    // and to give its rows.
     let passes = header.passes();
-    let mut filtered = 0;
-    let mut starts = Vec::with_capacity(passes.len());
-    for &(.., width, height) in &passes {
-        starts.push(filtered);
-        filtered += height * (1 + header.row_bytes(width));
-    }
-    let inflated = filtered + starts.iter().sum::<usize>();
+    let row_bytes = |width| 1 + header.row_bytes(width);
+    let filtered = |&(.., width, height): &Pass| height * row_bytes(width);
+    let (last, before) = passes.split_last().expect("an image has a pass");
+    let inflated = filtered(last) + 2 * before.iter().map(filtered).sum::<usize>();
     let pixels = header.width * header.height;
     work.charge(FILTERED_WORK * inflated as u64 + PIXEL_WORK * pixels as u64)?;
     let conversion = color_conversion(&metadata, work)?;
     let palette = palette(&header, &metadata, conversion.as_ref());
     let transparency = transparency(&header, &metadata);
-    let mut readers = Vec::with_capacity(passes.len());
-    for (&(.., width, height), start) in passes.iter().zip(starts) {
-        let row = 1 + header.row_bytes(width);
-        readers.push(PassRows::new(&image_data, start, row, height, work)?);
+    let mut streams = vec![Stream::new(&image_data)];
+    for (i, pass) in before.iter().enumerate() {
+        let mut next = streams[i].clone();
+        next.skip(filtered(pass), work)?;
+        streams.push(next);
     }
+    let reader = |(&(.., width, height), stream): (&Pass, _)| {
+        PassRows::new(stream, row_bytes(width), height)
+    };
+    let mut readers: Vec<PassRows> = passes.iter().zip(streams).map(reader).collect();
     let mut rows = Rows::new(*part, header.height, output);
     let mut row = vec![0; header.width * 4];
     let mut own = vec![0; header.width * 4];
@@ -336,6 +341,7 @@ pub fn decode(
 }
 
 /// The image data, inflated as it is asked for.
+#[derive(Clone)]
 struct Stream<'a> {
     inflate: Inflate,
     /// The data left, by chunks, the first from `at` on.
@@ -343,7 +349,33 @@ struct Stream<'a> {
     at: usize,
 }
 
-impl Stream<'_> {
+impl<'a> Stream<'a> {
+    /// All the data in `chunks`. O(1).
+    fn new(chunks: &'a [&'a [u8]]) -> Stream<'a> {
+        let limits = Limits {
+            // The header bounds it.
+            output: u64::MAX,
+            window: 32 << 10,
+            blocks: 0,
+        };
+        Stream {
+            inflate: Inflate::zlib(limits),
+            chunks,
+            at: 0,
+        }
+    }
+
+    /// Passes by the next `bytes`. O(as for [`Self::fill`]).
+    fn skip(&mut self, mut bytes: usize, work: &mut Work) -> Result<(), Error> {
+        let mut passed = vec![0; bytes.min(HELD)];
+        while bytes > 0 {
+            let next = bytes.min(HELD);
+            self.fill(&mut passed[..next], work)?;
+            bytes -= next;
+        }
+        Ok(())
+    }
+
     /// Inflates the next bytes into all of `output`, charging `work` for the
     /// Huffman-coded blocks begun, no more than it has left for. Data left
     /// after the last bytes is surplus, as a crop that rewrites the header
@@ -376,6 +408,10 @@ impl Stream<'_> {
     }
 }
 
+/// The bytes of rows a pass inflates at a time, or one row where that takes
+/// more.
+const HELD: usize = 64 << 10;
+
 /// The rows of one pass. Each pass of an interlaced image reads the image
 /// data by itself, so that the image's rows come in order, each put together
 /// from the passes that hold a part of it.
@@ -392,43 +428,17 @@ struct PassRows<'a> {
 }
 
 impl<'a> PassRows<'a> {
-    /// The `height` rows of `row` bytes that `start` bytes of the data in
-    /// `chunks` come before, which it inflates to pass by them. O(as for
-    /// [`Stream::fill`]).
-    fn new(
-        chunks: &'a [&'a [u8]],
-        start: usize,
-        row: usize,
-        height: usize,
-        work: &mut Work,
-    ) -> Result<PassRows<'a>, Error> {
-        let limits = Limits {
-            // The header bounds it.
-            output: u64::MAX,
-            window: 32 << 10,
-            blocks: 0,
-        };
-        let mut stream = Stream {
-            inflate: Inflate::zlib(limits),
-            chunks,
-            at: 0,
-        };
-        let held = ((64 << 10) / row).clamp(1, height);
-        let mut buffer = vec![0; (1 + held) * row];
-        let mut before = start;
-        while before > 0 {
-            let bytes = before.min(buffer.len());
-            stream.fill(&mut buffer[..bytes], work)?;
-            before -= bytes;
-        }
-        buffer.fill(0);
-        Ok(PassRows {
+    /// The `height` rows of `row` bytes that `stream` gives next. O(1) for
+    /// its zeroed memory.
+    fn new(stream: Stream<'a>, row: usize, height: usize) -> PassRows<'a> {
+        let held = (HELD / row).clamp(1, height);
+        PassRows {
             stream,
             row,
             left: row * height,
-            buffer,
+            buffer: vec![0; (1 + held) * row],
             previous: held * row,
-        })
+        }
     }
 
     /// The pass's next row, unfiltered, without its filter type;

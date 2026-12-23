@@ -112,12 +112,12 @@ fn charges_rows_pixels_huffman_coded_blocks_and_conversions() {
     };
     // 5 × 5 pixels of 16-bit grey: 5 rows of 11 bytes, and interlaced, by
     // Adam7's passes of 1, 1, 2, 2 × 1, 3, 3 × 2, and 2 × 5 pixels, 61, of
-    // which reading them passes over 3, 6, 11, 17, 24, and 39 again.
+    // which it passes over all but the last pass's 22 first.
     let rows = [0; 256];
     let plain = png(5, 5, 16, 0, 0, &[], &rows[..55]);
     assert_eq!(spent(&plain, MAX_WORK), (Ok(()), 2 * 55 + 2 * 25));
     let laced = png(5, 5, 16, 0, 1, &[], &rows[..61]);
-    assert_eq!(spent(&laced, MAX_WORK), (Ok(()), 2 * (61 + 100) + 2 * 25));
+    assert_eq!(spent(&laced, MAX_WORK), (Ok(()), 2 * (61 + 39) + 2 * 25));
     // Refused for them, it inflates nothing.
     assert_eq!(spent(&plain, 159), (Err(Error::LimitExceeded), 0));
     // Each of 2 × 100 empty blocks counts, and the block that would pass

@@ -103,6 +103,7 @@ enum Stop {
 /// returns once it needs more input, has filled the output, or has reached
 /// the stream's end, which [`Progress::done`] reports. A gzip decoder
 /// reads one member.
+#[derive(Clone)]
 pub struct Inflate {
     format: Format,
     state: State,

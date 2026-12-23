@@ -37,7 +37,7 @@ the stream is complete. It takes O(input + output).
 | Brotli window (`Limits::FONT`) | 16 MiB, RFC 7932's largest |
 | gzip output of an SVG-in-OpenType document (`Limits::SVG`) | 16 MiB, the [SVG](design.md#svg) input limit of such a document |
 | gzip blocks of Huffman codes of such a document | As many as what its face may still read allows, at 1 KiB each ([Colour glyphs](design.md#colour-glyphs)) |
-| PNG inflate output | Exactly the filtered rows that the `IHDR` header implies. Each row is one filter byte and ⌈width × bits per pixel ÷ 8⌉ bytes, summed over Adam7's seven passes when interlaced, each of which inflates those before it again. Image data past them is not inflated |
+| PNG inflate output | Exactly the filtered rows that the `IHDR` header implies. Each row is one filter byte and ⌈width × bits per pixel ÷ 8⌉ bytes, summed over Adam7's seven passes when interlaced, all but the last of which inflate twice. Image data past them is not inflated |
 | PNG deflate blocks of Huffman codes | As many as the work left to the image's draw allows, at 1.024 units each ([Embedded images](design.md#embedded-images)) |
 
 ## Images
@@ -74,8 +74,9 @@ PNG serves the CBDT/CBLC and sbix glyph strikes and SVG `data:image/png` images.
 - All colour types and bit depths, Adam7 interlacing, and `tRNS` transparency
   decode. An animated PNG gives its static `IDAT` image.
 - Interlaced images decode their passes side by side, so that rows come in
-  order: each pass reads the image data by itself, past the passes before it.
-  They inflate about twice what others do.
+  order. The image data inflates up to the last pass once to find where each
+  starts, and then each pass inflates its own rows from there, about one and a
+  half times what other images inflate.
 - The colour space comes from the first of these chunks that the image has, as
   PNG's third edition ranks them:
   1. `cICP`, when it names sRGB exactly: BT.709 primaries, the sRGB transfer,
