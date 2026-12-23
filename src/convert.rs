@@ -192,9 +192,9 @@ const MAX_TABLES: usize = 1 << 16;
 /// The work a conversion may spend on outlines, in units of the decoders'
 /// ([`crate::outline::Work`]), for any file and for each of its bytes, and at
 /// most. A variable font that repeats a few components takes more than its size
-/// says: Handjet 389.515.016 for 0,3 MB, two thirds of its share. The most is
+/// says: Handjet 390 million for 0,3 MB, two thirds of its share. The most is
 /// ten times what the heaviest font at hand takes, NotoSerifCJK-Bold with
-/// 446.029.724 for 27 MB, so that a collection of its weights converts too.
+/// 450 million for 27 MB, so that a collection of its weights converts too.
 const WORK: [u64; 3] = [1 << 29, 1 << 8, 1 << 32];
 
 const TRUETYPE: u32 = 0x0001_0000;

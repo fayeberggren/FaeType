@@ -27,6 +27,10 @@ const MAX_REGIONS: usize = CFF2_STACK - 1 - CFF_STACK;
 /// themselves with all that is done to each, measured.
 const PLACED: usize = 32;
 
+/// The work of a glyph beside that on its outline, measured: an empty one takes
+/// 3.000 to 6.000 instructions.
+const GLYPH: u64 = 128;
+
 /// The most units per em a font may have.
 const MAX_UNITS: u16 = 1 << 14;
 
@@ -524,7 +528,7 @@ impl<'a> Glyphs<'a> {
             placement.vary(2, vvar.deltas(glyph), regions);
         }
         placement.moves.retain(|_, by| *by != [0.0; 3]);
-        self.charge(work.spent)?;
+        self.charge(GLYPH + work.spent)?;
         let Some(contours) = drawn else {
             return Ok(placement);
         };
