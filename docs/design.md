@@ -3390,7 +3390,7 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   grid-fitted, and in colour, against recorded hashes of its pixels. The corpus
   is pinned by revision. It holds a font of every script that Noto covers,
   TrueType, CFF, and CFF2 outlines, variable faces at three locations, and
-  colour glyphs in COLRv1 and CBDT form
+  colour glyphs in COLRv1, CBDT, and SVG form
   ([Testing](testing.md#golden-coverage)). The repository keeps the hashes, and
   no picture of a font. GPU coverage matches the CPU executor's bit for bit,
   including at the coordinate extremes.
