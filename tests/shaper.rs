@@ -18,9 +18,10 @@ mod shaper {
 }
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use faetype::face::{Face, FaceInstance};
-use faetype::shaper::own_shaper;
+use faetype::shaper::{ShapeCache, own_shaper};
 use faetype::tables::Tag;
 use faetype::unicode::props::Script;
 
@@ -106,7 +107,7 @@ fn waits(face: &Face, script: Script) -> Option<&'static str> {
 }
 
 /// Cuts the run before each cluster without the flag and shapes both pieces
-/// (`Breaking lines`). O(clusters × shaping).
+/// (`Breaking lines`), and asks a cache for it twice. O(clusters × shaping).
 fn check(
     line: &str,
     instance: &FaceInstance,
@@ -114,6 +115,11 @@ fn check(
     features: &[Feature],
     shaped: &ShapedRun,
 ) -> Option<String> {
+    let mut cache = ShapeCache::new();
+    let kept = cache.shape(instance, run, features);
+    if *kept != *shaped || !Arc::ptr_eq(&kept, &cache.shape(instance, run, features)) {
+        return Some("the cache gives another result".into());
+    }
     let native = native_direction(run.script);
     if native.is_some_and(|native| native != run.direction)
         || features.iter().any(|feature| feature.range.is_some())

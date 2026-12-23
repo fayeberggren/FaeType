@@ -471,6 +471,15 @@ impl<T> Table<T> {
         self.len
     }
 
+    /// The bytes of its buckets, with room for `more` entries, 0 or 1. O(1).
+    pub fn bytes(&self, more: usize) -> usize {
+        let mut buckets = self.buckets.len();
+        if (self.len + more) * 2 > buckets {
+            buckets = (buckets * 2).max(PROBES);
+        }
+        buckets * size_of::<Option<(u64, T)>>()
+    }
+
     /// How far bucket `at` lies past the home of `hash`, under `mask`, the
     /// buckets less one.
     fn distance(at: usize, hash: u64, mask: usize) -> usize {

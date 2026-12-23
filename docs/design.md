@@ -512,6 +512,7 @@ stands in the [module's documentation](../src/shaper/mod.rs).
 | `apple.rs` | [`morx`](shaping/apple.md) |
 | `position.rs`, `kern.rs`, `beside.rs` | Advances and offsets: by `GPOS`, by `kern`, and by outlines |
 | `work.rs` | The count of work |
+| `cache.rs` | The [last runs](#shaping-cache) |
 
 A run passes through these stages. Beside the lookups each is O(glyphs), but
 where it sorts n marks of a letter or n glyphs of a syllable, in O(n log n), and
@@ -656,8 +657,8 @@ again (`Arc<ShapedRun>`). A run is known by all that its result depends on:
 
 A hit compares all of these, not only a hash, in O(bytes of the text +
 features). The hash has a random seed, and a look-up compares a bounded number
-of keys, so no text can slow it down. The cache holds at most 4 MiB, keys
-included, and the runs used longest ago leave first.
+of keys, so no text can slow it down. The cache holds at most 4 MiB, its keys
+and its table included, and the runs used longest ago leave first.
 
 ## Math table
 

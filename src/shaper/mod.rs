@@ -38,6 +38,7 @@
 
 mod apple;
 mod beside;
+mod cache;
 mod check;
 mod compare;
 mod kern;
@@ -63,6 +64,7 @@ mod boxes;
 use std::ops::Range;
 use std::sync::OnceLock;
 
+pub use self::cache::{BUDGET, ShapeCache};
 pub use self::read::is_default_ignorable;
 pub(crate) use self::run::Kept;
 pub use self::run::{ShapedRun, shape};
