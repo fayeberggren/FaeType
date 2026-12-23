@@ -36,9 +36,10 @@ use super::raster::{self, FillRule, Line, Raster, SUPERSAMPLE, UNIT};
 use super::shape::{Kept, script_tags};
 use super::strips::{self, Tiling};
 use super::tables::base::{self, BaseTable, Baseline, Baselines};
-use super::tables::cff::Cff;
+use super::tables::cff::{Cff, Cids};
 use super::tables::cmap::{self, Choice, Variant};
 use super::tables::glyf::Loca;
+use super::tables::glyph_names::{self, GlyphNames};
 use super::tables::gvar::Gvar;
 use super::tables::layout::Gdef;
 use super::tables::math::{self, MathTable};
@@ -396,6 +397,42 @@ impl Face {
         name::name(self.bytes(&self.tables.name)?, id)
             .ok()
             .flatten()
+    }
+
+    /// The names of the glyphs, `None` for a face without any: those of a
+    /// name-keyed CFF font's charset, else those of `post`. They are read at
+    /// each call. O(g + b) for g glyphs and names of b bytes together.
+    pub fn glyph_names(&self) -> Option<GlyphNames<'_>> {
+        let names = self
+            .cff()
+            .and_then(|(cff, table)| cff.glyph_names(table))
+            .or_else(|| glyph_names::post(self.font().table(tag::POST)?, self.glyph_count))?;
+        Some(GlyphNames::new(names))
+    }
+
+    /// The built-in encoding of a name-keyed CFF font: the glyph of each
+    /// code, 0 for a code without one. `None` for any other face. It is read
+    /// at each call. O(g) for g glyphs.
+    pub fn encoding(&self) -> Option<[u16; 256]> {
+        let (cff, table) = self.cff()?;
+        cff.encoding(table)
+    }
+
+    /// The glyphs of a CID-keyed CFF font by CID, `None` for any other face,
+    /// which tells the two kinds of CFF font apart. They are read at each
+    /// call. O(g + m) for g glyphs and the largest CID, m.
+    pub fn cids(&self) -> Option<Cids> {
+        let (cff, table) = self.cff()?;
+        cff.cids(table)
+    }
+
+    /// The structure of `CFF ` and its bytes, `None` for a face without
+    /// CFF outlines. O(1).
+    fn cff(&self) -> Option<(&Cff, &[u8])> {
+        match &self.outlines {
+            Outlines::Cff(cff) => Some((cff, self.bytes(&self.tables.cff)?)),
+            _ => None,
+        }
     }
 
     /// `STAT`, when the face has a valid one. O(a + v).

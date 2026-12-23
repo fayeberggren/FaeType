@@ -182,6 +182,27 @@ its encoding, its font page, in the high byte of `fsSelection` in a version 0
 | 0xB2, Simplified Arabic, and 0xB3, Traditional Arabic | At the private-use code that Microsoft's [Legacy Arabic Font Encodings](https://learn.microsoft.com/en-us/typography/legacy/legacy_arabic_fonts) gives the character, a letter in its isolated form; an ASCII mark that has its glyph there at the code of its own byte (`src/tables/cmap/arabic.rs`) |
 | Any other | None |
 
+### Glyph names, codes, and CIDs
+
+A PDF file names the glyphs of its fonts in three ways, which a `Face` answers
+from its tables. It reads them when you ask and keeps nothing of them, so a
+face that nobody asks costs nothing more.
+
+| Function of `Face` | Gives | From |
+|---|---|---|
+| `glyph_names()` | A glyph's name and a name's glyph, the first of several | A name-keyed CFF font's charset, else `post` versions 1, 2, and 2.5 |
+| `encoding()` | The glyph of each code from 0 to 255, 0 for none | A name-keyed CFF font's built-in encoding |
+| `cids()` | A CID's glyph and a glyph's CID, with the registry, ordering, and supplement of the character collection | A CID-keyed CFF font's charset |
+
+Only a CID-keyed CFF font has `cids()`, which tells the two kinds of CFF font
+apart. Names are bytes, as fonts and PDF files give them. One over 255 bytes,
+the most that `post` can hold, counts as none.
+
+A subset in a PDF file is often broken. What there is of a charset or an
+encoding that ends early counts, and the glyphs after it have no name, CID, or
+code. A CID-keyed font with a predefined charset, which Technical Note 5176
+does not allow, has each glyph's number as its CID.
+
 ### `BASE`: baselines
 
 Scripts sit on different baselines: Latin letters stand on theirs, and

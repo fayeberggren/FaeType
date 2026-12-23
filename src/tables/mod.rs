@@ -18,6 +18,7 @@ pub mod cpal;
 pub mod ebdt;
 pub mod eblc;
 pub mod glyf;
+pub mod glyph_names;
 pub mod gvar;
 pub mod kern;
 pub mod layout;

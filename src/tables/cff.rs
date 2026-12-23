@@ -1,13 +1,17 @@
 //! The structure of `CFF ` and `CFF2`: INDEXes, DICTs, the Top and Private
 //! DICTs' outline fields, the Private DICT's alignment zones at an
 //! instance for grid fitting, FDArray and FDSelect for CID-keyed and CFF2
-//! fonts, the charset and Standard Encoding that `seac` composes through,
-//! and CFF2's item variation store. The charstring interpreter is
+//! fonts, CFF2's item variation store, and, by submodule, what gives a
+//! CFF's glyphs their names, CIDs and codes. The charstring interpreter is
 //! `outline::cff`'s.
+
+mod naming;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::sync::OnceLock;
+
+pub use naming::Cids;
+use naming::StandardGlyphs;
 
 use super::var::Store;
 use super::{Error, Reader, Result, TRUNCATED, from, padded, slice, u16_at, u32_at};
@@ -286,18 +290,6 @@ pub struct Cff {
     standard: StandardGlyphs,
 }
 
-/// The glyph of each SID that Standard Encoding uses, 1 to 149, and 0 for
-/// one no glyph has: [`Cff::standard_glyphs`], kept from the first `seac`
-/// on. Any two are equal, as the table decides what they hold.
-#[derive(Clone, Debug, Default)]
-struct StandardGlyphs(OnceLock<Box<[u16; 150]>>);
-
-impl PartialEq for StandardGlyphs {
-    fn eq(&self, _: &StandardGlyphs) -> bool {
-        true
-    }
-}
-
 /// The most Private DICTs a font may have, which FDSelect's byte indices
 /// limit in CFF; CFF2's 16-bit ones are capped here too.
 const MAX_FONTS: u32 = 256;
@@ -324,10 +316,8 @@ impl Cff {
             let length = usize::from(u16_at(data, 3)?);
             (slice(data, header, length)?, header + length)
         } else {
-            let (_names, at) = Index::parse(data, header, false)?;
-            let (tops, at) = Index::parse(data, at, false)?;
-            let (_strings, at) = Index::parse(data, at, false)?;
-            (tops.get(data, 0)?, at)
+            let (top, _strings, at) = first_font(data)?;
+            (top, at)
         };
         let (global, _) = Index::parse(data, after_top, cff2)?;
         cff.global_subrs = global;
@@ -485,63 +475,6 @@ impl Cff {
         Ok(font as usize)
     }
 
-    /// The glyph of Standard Encoding's code `code`, `None` when no glyph
-    /// has it. O(g) for g glyphs the first time, O(1) from then on.
-    pub fn standard_glyph(&self, data: &[u8], code: u8) -> Option<u16> {
-        let glyphs = self.standard.0.get_or_init(|| self.standard_glyphs(data));
-        let glyph = glyphs[usize::from(standard_sid(code))];
-        (glyph != 0).then_some(glyph)
-    }
-
-    /// The first glyph of each of Standard Encoding's SIDs in the charset,
-    /// whose glyphs count up to its end where it is truncated. O(g) for g
-    /// glyphs.
-    fn standard_glyphs(&self, data: &[u8]) -> Box<[u16; 150]> {
-        let mut glyphs = Box::new([0; 150]);
-        // `count` glyphs from `glyph` on have the SIDs from `first` on.
-        let mut run = |first: u16, glyph: u32, count: u32| {
-            for (sid, glyph) in (usize::from(first)..150).zip(glyph..glyph + count) {
-                if sid != 0 && glyphs[sid] == 0 && glyph < self.charstrings.count {
-                    glyphs[sid] = glyph as u16;
-                }
-            }
-        };
-        match self.charset {
-            // ISOAdobe: glyph i has SID i.
-            0 => run(1, 1, 149),
-            1 | 2 => {}
-            at => {
-                let _ = self.charset_runs(data, at as usize, run);
-            }
-        }
-        glyphs
-    }
-
-    /// Calls `run` with each run of the charset at `at`: its first SID, its
-    /// first glyph, and its length. O(g) for g glyphs, without `run`'s cost.
-    fn charset_runs(
-        &self,
-        data: &[u8],
-        at: usize,
-        mut run: impl FnMut(u16, u32, u32),
-    ) -> Result<()> {
-        let mut reader = Reader::at(data, at)?;
-        let format = reader.u8()?;
-        let mut glyph = 1;
-        while glyph < self.charstrings.count {
-            let first = reader.u16()?;
-            let count = match format {
-                0 => 1,
-                1 => u32::from(reader.u8()?) + 1,
-                2 => u32::from(reader.u16()?) + 1,
-                _ => return Err(Error::Malformed("charset format")),
-            };
-            run(first, glyph, count);
-            glyph += count;
-        }
-        Ok(())
-    }
-
     /// The alignment-zone fields of font `font`'s Private DICT, with CFF2's
     /// blends evaluated at the region scalars `scalars` of the table's item
     /// variation store, indexed by region; empty for a font without a
@@ -602,25 +535,15 @@ fn offset(value: f64) -> Result<usize> {
     Ok(value as usize)
 }
 
-/// The SID of Standard Encoding's code `code`, 0 for `.notdef`. O(1).
-pub fn standard_sid(code: u8) -> u16 {
-    match code {
-        32..=126 => u16::from(code) - 31,
-        161..=175 => u16::from(code) - 65,
-        177..=180 => u16::from(code) - 66,
-        182..=189 => u16::from(code) - 67,
-        191 => 123,
-        193..=200 => u16::from(code) - 69,
-        202 | 203 => u16::from(code) - 70,
-        205..=208 => u16::from(code) - 71,
-        225 => 138,
-        227 => 139,
-        232..=235 => u16::from(code) - 92,
-        241 => 144,
-        245 => 145,
-        248..=251 => u16::from(code) - 102,
-        _ => 0,
-    }
+/// The Top DICT of the first font in the `CFF ` table `data`, the strings of
+/// the table, and where its global subroutines follow them (TN 5176, section
+/// 2). O(1).
+fn first_font(data: &[u8]) -> Result<(&[u8], Index, usize)> {
+    let header = usize::from(Reader::at(data, 2)?.u8()?);
+    let (_names, at) = Index::parse(data, header, false)?;
+    let (tops, at) = Index::parse(data, at, false)?;
+    let (strings, at) = Index::parse(data, at, false)?;
+    Ok((tops.get(data, 0)?, strings, at))
 }
 
 #[cfg(test)]
@@ -659,6 +582,68 @@ pub mod tests {
         let mut out = vec![29];
         out.extend(value.to_be_bytes());
         out
+    }
+
+    /// What a `CFF ` table is written from.
+    #[derive(Clone, Default)]
+    pub struct Parts {
+        pub charstrings: Vec<Vec<u8>>,
+        /// The strings from SID 391 on.
+        pub strings: Vec<Vec<u8>>,
+        /// The Top DICT's entries but for the offsets of what follows, each
+        /// of which has none while it is empty.
+        pub top: Vec<u8>,
+        pub charset: Vec<u8>,
+        pub encoding: Vec<u8>,
+        pub fd_select: Vec<u8>,
+        /// Each Font DICT's entries and those of its Private DICT, one of
+        /// them for the Top DICT itself in a name-keyed font.
+        pub fonts: Vec<(Vec<u8>, Vec<u8>)>,
+        pub cid: bool,
+    }
+
+    impl Parts {
+        /// The table. O(n).
+        pub fn write(&self) -> Vec<u8> {
+            let charstrings = index(&self.charstrings);
+            let write = |base: usize| {
+                let (mut top, mut data) = (self.top.clone(), charstrings.clone());
+                top.extend([int(base as i32), vec![17]].concat());
+                for (part, op) in [
+                    (&self.charset, &[15][..]),
+                    (&self.encoding, &[16]),
+                    (&self.fd_select, &[12, 37]),
+                ] {
+                    if !part.is_empty() {
+                        top.extend([&int((base + data.len()) as i32), op].concat());
+                        data.extend(part);
+                    }
+                }
+                let mut fonts = Vec::new();
+                for (font, private) in &self.fonts {
+                    let place = [int(private.len() as i32), int((base + data.len()) as i32)];
+                    fonts.push([&font[..], &place.concat(), &[18]].concat());
+                    data.extend(private);
+                }
+                if self.cid {
+                    top.extend([int((base + data.len()) as i32), vec![12, 36]].concat());
+                    data.extend(index(&fonts));
+                } else {
+                    top.extend(fonts.concat());
+                }
+                let head = [
+                    vec![1, 0, 4, 1],
+                    index(&[b"T".to_vec()]),
+                    index(&[top]),
+                    index(&self.strings),
+                    index(&[]),
+                ];
+                (head.concat(), data)
+            };
+            // Offsets take five bytes each, whatever they are.
+            let (head, data) = write(write(0).0.len());
+            [head, data].concat()
+        }
     }
 
     #[test]
@@ -848,23 +833,6 @@ pub mod tests {
     }
 
     #[test]
-    fn maps_standard_encoding_codes_to_sids() {
-        assert_eq!(standard_sid(b'A'), 34);
-        assert_eq!(standard_sid(b'~'), 95);
-        assert_eq!(standard_sid(161), 96);
-        assert_eq!(standard_sid(175), 110);
-        assert_eq!(standard_sid(176), 0);
-        assert_eq!(standard_sid(180), 114);
-        assert_eq!(standard_sid(189), 122);
-        assert_eq!(standard_sid(200), 131);
-        assert_eq!(standard_sid(203), 133);
-        assert_eq!(standard_sid(208), 137);
-        assert_eq!(standard_sid(235), 143);
-        assert_eq!(standard_sid(251), 149);
-        assert_eq!(standard_sid(252), 0);
-    }
-
-    #[test]
     fn selects_fonts_through_fd_select_ranges() {
         // Format 3: glyphs 0–4 in font 1, 5–9 in font 0, sentinel 10.
         let mut data = Bytes::default();
@@ -887,50 +855,5 @@ pub mod tests {
         assert_eq!(cff.font(&[0, 1, 0, 3], 0), Ok(1));
         assert_eq!(cff.font(&[0, 1, 0, 3], 1), Ok(0));
         assert!(cff.font(&[0, 1, 0, 3], 2).is_err());
-    }
-
-    #[test]
-    fn finds_standard_encodings_glyphs_through_charsets() {
-        let cff = |charset| Cff {
-            charstrings: Index {
-                count: 10,
-                size: 1,
-                offsets: 0,
-                data_base: 10,
-            },
-            charset,
-            ..Cff::default()
-        };
-        let glyphs = |charset: u32, data: &[u8], codes: &[u8]| -> Vec<Option<u16>> {
-            let cff = cff(charset);
-            codes.iter().map(|&c| cff.standard_glyph(data, c)).collect()
-        };
-        // Codes 32 to 126 have SIDs 1 to 95, and 176 none. ISOAdobe has
-        // glyph i of SID i, of 10 glyphs, and the Expert charsets none.
-        assert_eq!(
-            glyphs(0, &[], &[32, 40, 41, 176]),
-            [Some(1), Some(9), None, None]
-        );
-        assert_eq!(glyphs(1, &[], &[32]), [None]);
-        // Format 1 at offset 3: SIDs 40–42 for glyphs 1–3, then 41–46 for
-        // glyphs 4–9; the first glyph of a SID counts.
-        let data = [0, 0, 0, 1, 0, 40, 2, 0, 41, 5];
-        assert_eq!(
-            glyphs(3, &data, &[70, 71, 73, 74, 77, 78]),
-            [None, Some(1), Some(3), Some(6), Some(9), None]
-        );
-        // Format 2: a run past the last glyph.
-        let data = [0, 0, 0, 2, 0, 40, 1, 0];
-        assert_eq!(glyphs(3, &data, &[71, 79, 80]), [Some(1), Some(9), None]);
-        // Format 0, truncated: SIDs 0, 7, and 9 for glyphs 1 to 3.
-        let data = [0, 0, 0, 0, 0, 0, 0, 7, 0, 9];
-        assert_eq!(
-            glyphs(3, &data, &[31, 38, 39, 40]),
-            [None, Some(2), None, Some(3)]
-        );
-        // What a lookup keeps makes no table differ from itself.
-        let looked_up = cff(0);
-        looked_up.standard_glyph(&[], 32);
-        assert_eq!(looked_up, cff(0));
     }
 }
