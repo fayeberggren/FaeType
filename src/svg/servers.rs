@@ -331,9 +331,12 @@ impl Compiler<'_> {
             transform: multiply(&to_image, &content),
             viewport,
         };
+        let before = self.drawn_bytes;
         let image = self.tiles(children_of, opacity, &tile_state, [&columns, &rows]);
         self.leave();
-        let image = image?;
+        let Some(image) = self.fitting(image, before)? else {
+            return Ok(Server::Nothing);
+        };
         self.cut |= columns.pixels < columns.tile || rows.pixels < rows.tile;
         let (sx, sy) = (tw / columns.tile, th / rows.tile);
         let x = tx + columns.before * tw + columns.start * sx;

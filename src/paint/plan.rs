@@ -22,8 +22,8 @@ use super::filter::Spans;
 use super::gradient::Shader;
 use super::pixels::{Plane, worked};
 use super::{
-    BAND, Bounds, Error, Group, MAX_DEPTH, MAX_SIDE, MaskKind, Mode, Op, Pixel, Shape, Space,
-    Surface, max_fill_work,
+    BAND, Bounds, Error, Group, MAX_DEPTH, MAX_SIDE, MEMORY, MaskKind, Mode, Op, Pixel, Shape,
+    Space, Surface, image_memory, max_fill_work,
 };
 use crate::raster::{Line, SUPERSAMPLE, UNIT, line_work, push_line};
 
@@ -96,11 +96,13 @@ pub(super) struct Coverage<'a> {
 pub(super) struct Plan<'a> {
     pub part: Bounds,
     /// The rows it draws at once: [`BAND`], but all where a filter reads
-    /// others.
+    /// others or images take turns.
     pub height: usize,
     pub steps: Vec<Step<'a>>,
     /// The lines of its shapes ([`Coverage::lines`]).
     pub lines: Vec<Line>,
+    /// The bytes that its encoded images may take, decoded.
+    pub room: u64,
 }
 
 /// A plan being made.
@@ -133,43 +135,52 @@ struct Open {
 
 impl<'a> Plan<'a> {
     /// The plan of drawing the rows `part` of `surface` by `ops`, charging
-    /// `canvas` all that takes. O(n + p + f + min(l, limit)) for n ops, their
-    /// shapes' p points and l lines, their filters' f primitives' inputs, and
-    /// the limit of `canvas`.
+    /// `canvas` all that takes, with room for `encoded` bytes of its encoded
+    /// images: those that need more take turns. O(n + p + f + min(l, limit))
+    /// for n ops, their shapes' p points and l lines, their filters' f
+    /// primitives' inputs, and the limit of `canvas`.
     pub fn new(
         ops: &'a [Op],
         surface: &Surface,
         part: Bounds,
+        encoded: u64,
         canvas: &mut Canvas,
     ) -> Result<Plan<'a>, Error> {
         let mut planner = Planner {
             plan: Plan {
                 part,
-                height: if surface.filtered {
+                height: if surface.filtered || encoded < surface.images.encoded {
                     i32::MAX as usize
                 } else {
                     BAND
                 },
                 steps: Vec::with_capacity(ops.len()),
                 lines: Vec::new(),
+                room: 0,
             },
             size: surface.size,
             space: surface.space,
             canvas,
         };
+        // What images take past what they may beside [`MEMORY`] counts in it.
+        let (drawn, beside) = (surface.images.drawn, image_memory(surface.size));
+        let room = encoded.max(beside.saturating_sub(drawn));
+        planner.canvas.live = drawn + room - beside;
+        planner.canvas.peak = 0;
         planner.read(ops, surface)?;
+        planner.plan.room = room + (MEMORY - planner.canvas.peak);
         Ok(planner.plan)
     }
 }
 
 impl<'a> Planner<'a, '_> {
-    /// Adds the steps that draw `ops` on `surface`. O(as for [`Plan::new`]).
+    /// Adds the steps that draw `ops` on `surface`, beside the images that
+    /// the canvas counts. O(as for [`Plan::new`]).
     fn read(&mut self, ops: &'a [Op], surface: &Surface) -> Result<(), Error> {
         let part = self.plan.part;
         self.canvas.spend(worked(&part))?;
         let rows = self.rows(part);
         let counted = rows.area().saturating_sub(surface.uncounted);
-        self.canvas.live = surface.images;
         self.canvas.charge(counted * size_of::<Pixel>() as u64)?;
         self.canvas.layers = vec![Layer {
             window: rows,

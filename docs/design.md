@@ -2201,9 +2201,10 @@ to a limit than the test data's:
   2.118 SVG files of a desktop none measured passes the limit up to 4.096 px,
   where the heaviest keeps 1,2.
 - **Pictures not measured** do not fit the [layer memory](#limits-of-a-picture) in
-  64 parts: no glyph's; of resvg's 1.779 documents none at 2.048 px, 7 at 3.072,
-  and 20 at 4.096; and of the desktop's 2.118 none, 7, and 13. All but 3 of those
-  33 have wide blurs, and the 3 patterns whose tile fills the picture.
+  64 parts: no glyph's; of resvg's 1.779 documents none at 2.048 px, 4 at 3.072,
+  and 16 at 4.096; and of the desktop's 2.118 none, 5, and 11. All of them have
+  wide blurs. One more document of each loses an element at both sizes, turned by
+  about 45° and with a filter, whose own image is too large.
 - **Images.** The largest found in a colour bitmap font, an 820 × 820 PNG of
   HarfBuzz's `sbix.ttf`, fits the limit of a draw's images 14 times. No real
   font's SVG glyph measured embeds an image. Fontself, a tool that makes bitmap
@@ -2775,7 +2776,7 @@ draw coverage only.
 - It first plans the picture from the operations: the pixels that each step
   works on, and what it takes ([Limits of a picture](#limits-of-a-picture)). It
   then runs the steps over bands of 32 rows, or, where a filter reads other
-  rows, over all of them at once.
+  rows or [images take turns](#embedded-images), over all of them at once.
 - Each fill's or clip's coverage is rasterised by the path renderer's CPU
   executor, at most 32 rows at a time.
 - A layer holds its pixels in blocks of eight neighbours, each component's eight
@@ -2808,7 +2809,7 @@ light does. sRGB-encoded values are those that image files and screens hold. A
 |---|---|
 | Group depth | 64 |
 | One group layer | 4.096 × 4.096 pixels |
-| Memory of the layers and images alive at once | 64 MiB, past which the picture draws in parts, at most 64. It counts the group layers and a filter's images, at 16 bytes a pixel of premultiplied `f32` colour, so 2²² layer pixels, what blurs work in, and what the picture's [images](#embedded-images) take past 16 s² bytes, s as below, up to 256 MiB: what images that cover the picture once take, each drawn at just over half its size. It does not count the picture's own working surface, up to 256 MiB at 4.096 × 4.096 where a filter needs all of its rows; nor a shape's coverage, a byte for each pixel of the rows drawn at once; nor the shapes' lines, 16 bytes each and about one for each flattened point, of which a picture compiles to at most 2²³. A pattern's tile or a filtered image, drawn before the picture, counts its layers beside the picture's images so far, its own among them, and of the surface it draws on what passes the s² pixels that the picture's own may take: only one exists at a time |
+| Memory of the layers and images alive at once | 64 MiB, past which the picture draws in parts, at most 64. It counts the group layers and a filter's images, at 16 bytes a pixel of premultiplied `f32` colour, so 2²² layer pixels, what blurs work in, and what the picture's [images](#embedded-images) take past 16 s² bytes, s as below, up to 256 MiB: what images that cover the picture once take, each drawn at just over half its size. It does not count the picture's own working surface, up to 256 MiB at 4.096 × 4.096 where a filter or images that take turns need all of its rows; nor a shape's coverage, a byte for each pixel of the rows drawn at once; nor the shapes' lines, 16 bytes each and about one for each flattened point, of which a picture compiles to at most 2²³. A pattern's tile or a filtered image, drawn before the picture, counts its layers beside the images drawn before the picture so far, its own among them, and of the surface it draws on what passes the s² pixels that the picture's own may take: only one exists at a time |
 | Pixel operations | 2²² + 2¹⁷ s + 2⁸ s², and at most 2³¹, which it reaches from 2.649 px (`paint::max_work`). s is a COLR or SVG glyph's pixels per em, or the longer side of a whole SVG document or of the area it draws in, whichever is longer, in whole pixels rounded up |
 | Each fill's or clip's coverage | The paint [fill-work limit](#fill-work) of the size it draws at, 2²⁰ + 2¹⁷ s + 64 s² units |
 | Compiled COLR glyph | 64 MiB of ops, outline commands, flattened points, and colour stops |
@@ -2836,9 +2837,9 @@ would, bit for bit.
   shades, and composites only its own rows, and the rows that a blur reads
   around them.
 - Each part counts reading the operations, and so does each that is halved.
-- A picture that does not fit in 64 parts is abandoned, such as one whose images
-  take all of the memory by themselves, or whose blur is so wide that the rows
-  around a part take it.
+- A picture that does not fit in 64 parts is abandoned, such as one whose blur is
+  so wide that the rows around a part take all of the memory. Embedded images
+  that have no room beside the layers are left out before that.
 
 No COLR glyph's picture passes the memory, up to 4.096 px a side. Of resvg's
 1.779 documents these do, all with filters:
@@ -3242,7 +3243,8 @@ bytes).
 | 65.535 pixels a side of an SVG's image, the most that a JPEG's header can hold | The image is skipped, and the rest draws, as for one that fails to decode |
 | 4.096 pixels a side of a colour bitmap, as it decodes and once scaled | The image is skipped |
 | 3 × 2²⁵ units of reading and decoding work (below) for all the images that one glyph's draw tries (`image::MAX_WORK`). For those of a standalone SVG document, 2²⁹ units and 64 more for each byte of its image files (`image::document_work`) | An image that would pass it is skipped |
-| The [paint limit](#limits-of-a-picture) of 64 MiB, for an SVG picture's images, and 16 s² bytes beside it (`paint::image_memory`). The pixels that it takes of each image count before the image decodes, whether it decodes or not | The whole picture is abandoned |
+| The [paint limit](#limits-of-a-picture) of 64 MiB, for an SVG picture's images, and 16 s² bytes beside it (`paint::image_memory`) | The images take turns (below). Pattern tiles and filtered images, which draw before the picture, cannot: one that brings them past 56 MiB and 16 s² bytes, or that passes 4.096 px a side, is left out alone |
+| 56 MiB and 16 s² bytes for one image (`paint::max_image`). Only a rotation, a skew, or a glyph several em wide can show so much of one | It decodes into averages of more pixels |
 | 48 blocks coded for every 64 padded pixels, over all scans of a JPEG. That is twice the most that any encoder measured codes ([Codecs](codecs.md)) | The JPEG fails before it decodes, and counts only its reading |
 
 A JPEG codes its pixels in blocks of 8 × 8, grouped into MCUs (minimum coded
@@ -3261,16 +3263,24 @@ image's own size (`svg/image.rs`):
 - **Part.** Only the pixels that show decode into memory: those inside the
   picture's area, the image's viewport, and a pattern's or filter's part. The
   decoder reads the others and drops them.
-- **Reuse.** An image drawn again at the same reduction takes the pixels held
-  when they hold its own. When they do not, it decodes whole, for the next times
-  to find, while that fits in the 64 MiB.
+- **Reuse.** An image drawn again at the same reduction takes the part that it
+  drew the last time when that holds its own. When it does not, it takes the
+  whole image, for the next times to find, unless that passes 56 MiB and
+  16 s² bytes.
+- **Turns.** An image decodes when the first fill that shows it draws, and is
+  held for the next. Where the memory does not hold all of them beside the
+  layers, the picture draws all of its rows at once, and the images decoded first
+  are dropped as the next needs their room (`paint::Images`). So each decodes
+  once, however many there are. Where the layers of all rows then pass the memory,
+  the picture draws in parts. Each part decodes its images again, within a share
+  of the decoding work as large as its share of the rows.
 
 The decoders give an image's rows in order and hold a few at a time
 ([Codecs](codecs.md#images)). So a photograph of 50 megapixels drawn 400 pixels
 wide takes about 1 MB, and any number of photographs side by side fit in the
-picture's 16 s² bytes. Photographs one over another can pass the memory: of those
-that each cover a 4:3 picture and draw at just over half their size, where they
-take the most, six fit at 1.000 pixels across, two at 2.000, and one at 4.096.
+picture's 16 s² bytes. Of photographs one over another, which each cover a 4:3
+picture and draw at just over half their size, where they take the most, six are
+held at 1.000 pixels across, two at 2.000, and one at 4.096. More take turns.
 
 The averages come nearer to the exact average of the image over each device
 pixel than bilinear samples of its own pixels do. This is the root of the mean

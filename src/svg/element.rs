@@ -3,12 +3,15 @@
 //! when its attribute is, or is malformed, and an attribute with a default
 //! in every use has that instead.
 
+use std::sync::Arc;
+
 use super::Error;
-use super::image::Embedded;
+use super::image;
 use super::path::{self, Shape};
 use super::style::blend_mode;
 use super::tree::{Id, Reader};
 use super::units::{self, AspectRatio, Length};
+use crate::image::Encoded;
 use crate::paint::filter::Operator;
 use crate::paint::{Affine, Extend, Mode};
 use crate::xml::{Attribute, attribute};
@@ -57,7 +60,7 @@ pub(super) struct Image {
     pub sides: Sides,
     pub ratio: AspectRatio,
     /// The image its `href` holds, `None` when it is none that draws.
-    pub embedded: Option<Embedded>,
+    pub encoded: Option<Arc<Encoded>>,
 }
 
 /// A `linearGradient` or `radialGradient`.
@@ -222,7 +225,7 @@ impl Kind {
             "image" => Kind::Image(Box::new(Image {
                 sides: sides(),
                 ratio: ratio().unwrap_or_default(),
-                embedded: href.and_then(Embedded::read),
+                encoded: href.and_then(image::read).map(Arc::new),
             })),
             "path" => {
                 let data = text("d").unwrap_or_default();
@@ -282,8 +285,8 @@ impl Kind {
             Kind::Use(sides) => size_of_val(&**sides),
             Kind::Shape(shape) => shape.bytes(),
             Kind::Image(image) => {
-                let data = image.embedded.as_ref();
-                size_of_val(&**image) + data.map_or(0, |image| image.data.capacity())
+                let encoded = image.encoded.as_ref();
+                size_of_val(&**image) + encoded.map_or(0, |e| size_of::<Encoded>() + e.bytes())
             }
             Kind::Gradient(gradient) => size_of_val(&**gradient),
             Kind::Pattern(pattern) => size_of_val(&**pattern),

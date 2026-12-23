@@ -150,7 +150,7 @@ impl Tree {
     /// The bytes of the image files it holds. O(n) for its n elements.
     pub fn image_bytes(&self) -> usize {
         let data = |node: &Node| match &node.kind {
-            Kind::Image(image) => image.embedded.as_ref().map_or(0, |image| image.data.len()),
+            Kind::Image(image) => image.encoded.as_ref().map_or(0, |e| e.bytes()),
             _ => 0,
         };
         self.nodes.iter().map(data).sum()

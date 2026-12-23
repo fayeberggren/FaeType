@@ -5,6 +5,9 @@
 //! executor.
 
 use super::*;
+use crate::bitmap::tests::png;
+use crate::image::part::Part;
+use crate::image::{Encoded, Work};
 use crate::raster::FillRule;
 
 /// sRGB decoding and encoding in `f64`.
@@ -69,7 +72,7 @@ fn run(ops: &[Op], width: u32, height: u32, space: Space) -> Picture {
 /// The plan of drawing `ops` over all of `area`.
 fn plan(ops: &[Op], area: Raster, space: Space) -> Plan<'_> {
     let surface = Surface::new(ops, area, space, SIZE).unwrap();
-    Plan::new(ops, &surface, surface.area, &mut unlimited()).unwrap()
+    Plan::new(ops, &surface, surface.area, 0, &mut unlimited()).unwrap()
 }
 
 fn unlimited() -> Canvas {
@@ -1077,7 +1080,7 @@ fn limits_abandon_the_picture() {
         ops.extend((0..10).flat_map(|_| [push(), content.clone()]));
         ops.extend((0..10).map(|_| Op::Pop));
         let mut surface = Surface::new(&ops, area(4096, 4096), Space::Linear, SIZE)?;
-        surface.images = MEMORY - left;
+        surface.images.drawn = image_memory(SIZE) + MEMORY - left;
         surface.run(&ops, &mut 0, None)
     };
     assert_eq!(nested(whole(), 20 << 20), Ok(()));
@@ -1179,7 +1182,14 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
     };
     let before = plan::reading(std::slice::from_ref(&op)) + 1024 * 1024;
     let mut spent = 0;
-    let drawn = execute_spent(&[op], area(1024, 1024), Space::Linear, 16.0, &mut spent);
+    let drawn = execute_spent(
+        &[op],
+        area(1024, 1024),
+        Space::Linear,
+        16.0,
+        &mut spent,
+        &mut Images::default(),
+    );
     assert_eq!(drawn, Err(Error::Fill));
     assert!((before..before + 1600).contains(&spent), "{spent}");
     // 50.000 lines, 1,6 × 10⁹, pass the limit at any size, as a clip too.
@@ -1624,18 +1634,90 @@ fn the_picture_limit_scales_with_its_size() {
     );
 }
 
-/// The pixels that [`execute_image`] draws beside `images` bytes of images.
+/// Encoded images draw alike whether the memory holds them all, or they take
+/// turns in a picture of one part or of two that share the decoding work; and
+/// one that the layers leave no room for is left out alone.
+#[test]
+fn images_past_the_memory_take_turns() {
+    const ANY: u64 = 1 << 40;
+    let encoded = |side: u32, seed: u32| {
+        let texel = |i: u32| {
+            let [r, g, b, _] = (i + seed).wrapping_mul(0x9e37_79b1).to_be_bytes();
+            [r, g, b, 90]
+        };
+        let texels: Vec<u8> = (0..side * side).flat_map(texel).collect();
+        let encoded = Encoded::new(png(side, side, &texels), false).unwrap();
+        let part = Part::whole(encoded.size());
+        fill(Paint::Image(ImagePaint {
+            image: Arc::new(Image::encoded(Arc::new(encoded), part)),
+            transform: IDENTITY,
+            extend: Extend::Pad,
+        }))
+    };
+    // What `ops` draw over 200 × 200 pixels where `left` bytes of the memory
+    // are, with `images`, or with `work` for them; and the work these took.
+    let draw = |ops: &[Op], left: u64, images: &mut Images| {
+        let mut surface = Surface::new(ops, area(200, 200), Space::Srgb, SIZE).unwrap();
+        surface.images.drawn = image_memory(SIZE) + MEMORY - left;
+        let mut pixels = vec![0; 200 * 200 * 4];
+        let rows = pixels.chunks_exact_mut(200 * 4);
+        let done = surface.draw(ops, &mut 0, images, Form::Srgb, rows);
+        done.map(|()| (pixels, images.work.spent()))
+    };
+    let drawn = |ops: &[Op], left, work| draw(ops, left, &mut Images::new(Work::new(work)));
+    // Twelve images of 160.000 bytes, the last drawn twice.
+    let mut ops: Vec<Op> = (0..12).map(|seed| encoded(200, seed)).collect();
+    ops.push(ops[11].clone());
+    let (all, once) = drawn(&ops, 4 << 20, ANY).unwrap();
+    assert_eq!(drawn(&ops, 1 << 20, once), Ok((all, once)));
+    // Two layers of 640.000 bytes fit beside one image in halves.
+    let nest = |ops: &[Op]| {
+        let push = || Op::Push(Group::new(Mode::Multiply));
+        let ground = fill(Paint::Solid([0.9, 0.8, 0.7, 1.0]));
+        let mut nested = vec![ground.clone(), push(), ground, push()];
+        nested.extend_from_slice(ops);
+        nested.extend([Op::Pop, Op::Pop]);
+        nested
+    };
+    let (all, _) = drawn(&nest(&ops), 4 << 20, ANY).unwrap();
+    assert_eq!(drawn(&nest(&ops), 1 << 20, 2 * once), Ok((all, 2 * once)));
+    // An image that half of the work has no room for draws in neither half.
+    let (all, _) = drawn(&nest(&ops[..11]), 4 << 20, ANY).unwrap();
+    let (fewer, _) = drawn(&nest(&ops), 1 << 20, 2 * once - 2).unwrap();
+    assert!(all == fewer);
+    let mut ops: Vec<Op> = [100, 200, 60].map(|side| encoded(side, 0)).into();
+    let (all, _) = drawn(&ops, 100_000, ANY).unwrap();
+    ops.remove(1);
+    assert!(all == drawn(&ops, 100_000, ANY).unwrap().0);
+    // One that a drawing decoded makes room for what the next needs.
+    let mut images = Images::default();
+    let ops = [encoded(200, 0)];
+    let Op::Fill { paint, .. } = &ops[0] else {
+        unreachable!()
+    };
+    let Paint::Image(ImagePaint { image, .. }) = paint else {
+        unreachable!()
+    };
+    for (ops, left, held) in [(&ops[..], 4 << 20, 1), (&[], 160_000, 1), (&[], 159_999, 0)] {
+        draw(ops, left, &mut images).unwrap();
+        assert_eq!(Arc::strong_count(image), 1 + held, "{left}");
+    }
+}
+
+/// The pixels that [`execute_image`] draws beside `drawn` bytes of images.
 fn image(
     ops: &[Op],
     area: Raster,
     size: f32,
-    images: u64,
+    drawn: u64,
     spent: &mut u64,
 ) -> Result<Vec<u8>, Error> {
     let pixels = vec![0; (area.width * area.height * 4) as usize];
     let mut image = Image::new(area.width, area.height, pixels).unwrap();
     let rows = image.rows_mut([0, 0]);
-    execute_image(ops, area, size, images, spent, rows).map(|()| image.pixels)
+    let images = &mut Images::default();
+    execute_image(ops, area, size, drawn, spent, images, rows)?;
+    Ok(image.rows_mut([0, 0]).flatten().map(|v| *v).collect())
 }
 
 #[test]
@@ -1659,13 +1741,27 @@ fn pictures_draw_into_straight_images_within_a_shared_budget() {
     assert_eq!(drawn(1, most + 1), Err(Error::Memory));
     // Work already spent counts against the picture's limit.
     let mut spent = MAX_WORK - 1;
-    let drawn = execute_spent(&ops, area(2, 1), Space::Srgb, SIZE, &mut spent);
+    let drawn = execute_spent(
+        &ops,
+        area(2, 1),
+        Space::Srgb,
+        SIZE,
+        &mut spent,
+        &mut Images::default(),
+    );
     assert_eq!(drawn.map(|_| ()), Err(Error::Work));
     // A refused picture still adds what it took: reading it, its own block,
     // and the fill's before an unbalanced pop.
     let mut spent = 0;
     let unbalanced = [ops[0].clone(), Op::Pop];
-    let drawn = execute_spent(&unbalanced, area(2, 1), Space::Srgb, SIZE, &mut spent);
+    let drawn = execute_spent(
+        &unbalanced,
+        area(2, 1),
+        Space::Srgb,
+        SIZE,
+        &mut spent,
+        &mut Images::default(),
+    );
     assert_eq!(drawn.map(|_| ()), Err(Error::Unbalanced));
     assert_eq!(spent, plan::reading(&unbalanced) + 2 * 8);
 }
@@ -1773,7 +1869,17 @@ fn counting_takes_the_work_drawing_takes() {
     for space in [Space::Linear, Space::Srgb] {
         for spent in [0, 1000] {
             let mut drawn = spent;
-            assert!(execute_spent(&ops, area(48, 40), space, 32.0, &mut drawn).is_ok());
+            assert!(
+                execute_spent(
+                    &ops,
+                    area(48, 40),
+                    space,
+                    32.0,
+                    &mut drawn,
+                    &mut Images::default()
+                )
+                .is_ok()
+            );
             assert_eq!(work(&ops, area(48, 40), space, 32.0, spent), Ok(drawn));
         }
     }
@@ -1785,7 +1891,15 @@ fn counting_takes_the_work_drawing_takes() {
     );
     let mut drawn = spent;
     assert_eq!(
-        execute_spent(&ops, area(48, 40), Space::Linear, 32.0, &mut drawn).map(|_| ()),
+        execute_spent(
+            &ops,
+            area(48, 40),
+            Space::Linear,
+            32.0,
+            &mut drawn,
+            &mut Images::default()
+        )
+        .map(|_| ()),
         Err(Error::Work)
     );
 }
@@ -1820,7 +1934,8 @@ fn filter_ops(side: u32, kinds: Vec<filter::Kind>) -> [Op; 3] {
 fn parts(ops: &[Op], area: Raster) -> Result<usize, Error> {
     let mut count = 0;
     let surface = Surface::new(ops, area, Space::Linear, SIZE)?;
-    surface.run(ops, &mut 0, Some(&mut |_| count += 1))?;
+    let (mut emit, images) = (|_: &Plane<Block>| count += 1, &mut Images::default());
+    surface.run(ops, &mut 0, Some((&mut emit, images)))?;
     Ok(count)
 }
 
@@ -2256,14 +2371,14 @@ fn drawn_in(rows: usize, ops: &[Op], area: Raster, space: Space) -> Vec<u32> {
     let surface = Surface::new(ops, area, space, SIZE).unwrap();
     let mut bits = Vec::new();
     for part in surface.area.bands(rows) {
-        let plan = Plan::new(ops, &surface, part, &mut unlimited()).unwrap();
+        let plan = Plan::new(ops, &surface, part, 0, &mut unlimited()).unwrap();
         let mut emit = |band: &Plane<Block>| {
             for y in band.window().y0..band.window().y1 {
                 let row = band.row(y);
                 bits.extend((part.x0..part.x1).flat_map(|x| row.from(x).get(0).map(f32::to_bits)));
             }
         };
-        draw(&plan, space, &mut emit).unwrap();
+        draw(&plan, space, &mut Images::default(), &mut emit).unwrap();
     }
     bits
 }
@@ -2314,7 +2429,15 @@ fn a_picture_whose_filters_pass_the_memory_draws_in_parts() {
     let nested = nested(5);
     assert_eq!(parts(&nested, square), Ok(2));
     let mut spent = 0;
-    let picture = execute_spent(&nested, square, Space::Srgb, SIZE, &mut spent).unwrap();
+    let picture = execute_spent(
+        &nested,
+        square,
+        Space::Srgb,
+        SIZE,
+        &mut spent,
+        &mut Images::default(),
+    )
+    .unwrap();
     assert!(picture == execute(&alone, square, Space::Srgb, SIZE).unwrap());
     assert_eq!(work(&nested, square, Space::Srgb, SIZE, 0), Ok(spent));
     let image = |ops, area, size| image(ops, area, size, 0, &mut 0).unwrap();
@@ -2336,11 +2459,11 @@ fn a_picture_whose_filters_pass_the_memory_draws_in_parts() {
     let mut halved = unlimited();
     halved.spent = 3 * plan::reading(&nested);
     for part in surface.area.halves() {
-        Plan::new(&nested, &surface, part, &mut halved).unwrap();
+        Plan::new(&nested, &surface, part, 0, &mut halved).unwrap();
     }
     assert_eq!(spent, halved.spent);
     // Images too large in any part stop it.
-    surface.images = MEMORY + 1;
+    surface.images.drawn = image_memory(SIZE) + MEMORY + 1;
     assert_eq!(surface.run(&nested, &mut 0, None), Err(Error::Memory));
 }
 

@@ -1885,6 +1885,7 @@ fn reads_nothing_outside_the_document() {
         include_str!("../paint/mod.rs"),
         include_str!("../paint/filter.rs"),
         include_str!("../paint/gradient.rs"),
+        include_str!("../paint/image.rs"),
         include_str!("../image/png.rs"),
         include_str!("../image/jpeg.rs"),
     ];
@@ -2035,101 +2036,86 @@ fn decodes_images_larger_than_the_picture_within_its_memory() {
     );
 }
 
+/// Under a skew whose axes hardly part, the 20 × 20 pixels of the picture show
+/// all of an image, at its own size: five photographs then take 80 MiB, and
+/// draw one over another as small ones stretched over their place do.
 #[test]
-fn counts_images_against_the_picture_s_memory() {
-    // Under a skew whose axes hardly part, the 20 × 20 pixels of the picture
-    // show all of an image, at its own size. Its bytes count toward the
-    // picture's memory before it decodes, whether it decodes or not: a frame
-    // without a scan fails while the rest draws, up to 64 MiB and the 1.600
-    // pixels that images may take beside those at this size, and one of 40
-    // more abandons the picture.
-    let empty = |width: u16, height: u16| {
-        let ([x1, x0], [y1, y0]) = (width.to_be_bytes(), height.to_be_bytes());
-        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, y1, y0, x1, x0];
-        jpeg.extend_from_slice(&[1, 1, 0x11, 0, 0xff, 0xd9]);
-        let href = data_uri("jpeg", &jpeg);
-        format!(r#"<image transform="matrix(1 0 -1 .001 0 0)" href="{href}"/>"#)
-    };
-    let image = empty(4096, 4096) + &empty(40, 40);
-    let rect = r#"<rect width="5" height="5"/>"#;
-    let p = draw(&doc(&format!("{image}{rect}")), 20, 20);
-    assert_eq!(at(&p, 2, 2), [0, 0, 0, 255]);
-    let over = empty(4096, 4096) + &empty(41, 40);
-    assert_eq!(
-        try_draw(&doc(&format!("{over}{rect}")), 20, 20),
-        Err(Error::Paint(crate::paint::Error::Memory))
-    );
-    // So does a pattern's tile, and so does a filtered image.
-    for drawn in [
-        r##"<pattern id="p" width="1" height="1"><path d="M0 0h5v5"/></pattern>
-            <rect width="5" height="5" fill="url(#p)"/>"##,
-        r##"<filter id="f"><feOffset dx="1"/></filter>
-            <rect width="5" height="5" transform="skewX(10)" filter="url(#f)"/>"##,
-    ] {
-        assert!(try_draw(&doc(drawn), 20, 20).is_ok());
-        assert_eq!(
-            try_draw(&doc(&format!("{image}{drawn}")), 20, 20),
-            Err(Error::Paint(crate::paint::Error::Memory)),
-            "{drawn}"
+fn draws_photographs_one_over_another_in_the_memory_of_the_picture() {
+    let picture = |side: u16| {
+        let href = data_uri("jpeg", &jpeg_gray_of(side, side));
+        let image = format!(
+            r#"<image width="2048" height="2048" opacity=".4"
+                 transform="matrix(1 0 -1 .001 0 0)" href="{href}"/>"#
         );
-    }
-    // And the layers a tile draws in: images that leave 1.024 bytes leave
-    // 624 beside its own 10 × 10 pixels, of which a layer takes 256 a row.
-    let images = empty(4096, 4096) + &empty(64, 21);
-    let tile = |layers: usize| {
-        let layer = r#"<g opacity=".9"><rect width="10" height="10"/>"#.repeat(layers);
-        let ends = "</g>".repeat(layers);
+        let svg = doc(&format!(
+            r##"<rect width="20" height="20" fill="#f00"/>{}
+                <rect width="5" height="5"/>"##,
+            image.repeat(5)
+        ));
+        SvgDocument::parse(svg.as_bytes(), &Limits::DEFAULT).unwrap()
+    };
+    let area = Raster {
+        x: 0,
+        y: 0,
+        width: 20,
+        height: 20,
+    };
+    let (small, large) = (picture(8), picture(2048));
+    let (p, peak) =
+        crate::test_memory::peak_while(|| large.render(&crate::paint::IDENTITY, area).unwrap());
+    assert!(p == small.render(&crate::paint::IDENTITY, area).unwrap());
+    assert_eq!(at(&p, 2, 2), [0, 0, 0, 255]);
+    assert_eq!(at(&p, 10, 10)[1], at(&p, 10, 10)[2]);
+    assert!((60 << 20..65 << 20).contains(&peak), "{peak}");
+}
+
+/// A pattern's tile or a filtered element whose image passes the picture's
+/// memory, beside those that ops still to draw hold, is left out alone.
+#[test]
+fn leaves_out_tiles_and_filtered_elements_past_the_memory() {
+    // Under the skew the picture shows a tile whole. One of 4.096 × 3.584
+    // pixels leaves the 160.000 bytes that images may take beside the memory
+    // at this size.
+    let tile = |id: &str, [width, height]: [u32; 2], content: &str| {
         format!(
-            r##"<pattern id="p" width=".5" height=".5">{layer}{ends}</pattern>
-                <rect width="20" height="20" fill="url(#p)"/>"##
+            r##"<pattern id="{id}" width="{width}" height="{height}" patternUnits="userSpaceOnUse"
+                  patternTransform="matrix(1 0 -1 .001 0 0)">{content}</pattern>
+                <rect width="100" height="100" fill="url(#{id})"/>"##
         )
     };
-    let beside = |layers| try_draw(&doc(&format!("{images}{}", tile(layers))), 20, 20);
-    assert_eq!(beside(2), try_draw(&doc(&tile(2)), 20, 20));
-    assert!(try_draw(&doc(&tile(3)), 20, 20).is_ok());
-    assert_eq!(beside(3), Err(Error::Paint(crate::paint::Error::Memory)));
-    // The parts of a larger tile draw straight into its image: 14 × 14
-    // pixels leave 240 of the 1.024 bytes, fewer than either part takes.
-    let tile = r##"<pattern id="p" x="9" width="100" height="100" patternUnits="userSpaceOnUse">
-            <rect width="50" height="100"/></pattern>
-        <rect width="20" height="20" fill="url(#p)"/>"##;
-    let alone = try_draw(&doc(tile), 10, 10);
-    assert!(alone.is_ok());
-    let images = empty(4096, 4096) + &empty(12, 12);
-    assert_eq!(try_draw(&doc(&format!("{images}{tile}")), 10, 10), alone);
-    // The images that a tile or a filtered image draws, here of 8 × 8 pixels,
-    // 256 bytes, are gone once it is drawn: beside images that leave 1.152,
-    // two tiles of 256 bytes with two such each take 1.024 at most, and two
-    // of 320 with one each beside a filter's 256 for a row take them all.
-    let images = empty(4096, 4096) + &empty(41, 32);
-    let inner = r##"<pattern id="q" width="8" height="8" patternUnits="userSpaceOnUse">
-        <rect width="4" height="8"/></pattern>"##;
-    let tiles = r##"<pattern id="p" width="8" height="8" patternUnits="userSpaceOnUse">
-            <rect width="8" height="4" fill="url(#q)"/>
-            <rect y="4" width="8" height="4" fill="url(#q)"/></pattern>
-        <rect width="20" height="10" fill="url(#p)"/>
-        <rect y="10" width="20" height="10" fill="url(#p)"/>"##;
-    let turned = r##"<rect width="4" height="20" fill="url(#q)" filter="url(#f)"
-        transform="matrix(0 1 -1 0 20 0)"/>"##;
-    let filtered = format!(
-        r#"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="4" height="20">
-             <feOffset/></filter>{turned}{turned}"#
-    );
-    for drawn in [tiles, &filtered] {
-        let alone = try_draw(&doc(&format!("{inner}{drawn}")), 20, 20);
-        assert!(alone.is_ok());
-        let beside = try_draw(&doc(&format!("{images}{inner}{drawn}")), 20, 20);
-        assert_eq!(beside, alone, "{drawn}");
-    }
-    // Images that are measured but clipped away abandon nothing.
-    let p = draw(
-        &doc(&format!(
-            r##"<clipPath id="c"/><g clip-path="url(#c)">{over}</g>{rect}"##
-        )),
-        20,
-        20,
-    );
-    assert_eq!(at(&p, 2, 2), [0, 0, 0, 255]);
+    let alone = |drawn: &str| {
+        let rest = r#"<rect width="5" height="5" fill="red"/>"#;
+        draw(&doc(&format!("{drawn}{rest}")), 100, 100)
+    };
+    let large = tile("large", [4096, 3584], "<g/>");
+    let beside = |drawn: &str| alone(&format!("{large}{drawn}"));
+    let nothing = alone("");
+    let path = r#"<path d="M0 0h199v199"/>"#;
+    let [fits, over] = [200, 201].map(|side| tile("p", [side; 2], path));
+    assert!(beside(&fits) == alone(&fits) && alone(&fits) != nothing);
+    assert!(beside(&over) == nothing && alone(&over) != nothing);
+    let filtered = |n: usize| {
+        r##"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="100"
+             height="100"><feOffset/></filter><rect width="100" height="100" opacity=".5"
+             transform="matrix(0 1 -1 0 100 0)" filter="url(#f)"/>"##
+            .repeat(n)
+    };
+    assert!(beside(&filtered(4)) == alone(&filtered(4)));
+    assert!(beside(&filtered(5)) == alone(&filtered(4)));
+    assert!(alone(&filtered(5)) != alone(&filtered(4)));
+    // Two tiles of 40.000 bytes that each draw two others, which are gone once
+    // it is drawn.
+    let inner = r##"<pattern id="q" width="100" height="100" patternUnits="userSpaceOnUse">
+        <path d="M0 0h9v9"/></pattern>"##;
+    let content = r##"<rect width="100" height="100" fill="url(#q)"/>"##.repeat(2);
+    let two = [tile("p", [100; 2], &content), tile("r", [100; 2], &content)].concat();
+    let nested = format!("{inner}{two}");
+    assert!(beside(&nested) == alone(&nested));
+    // A filtered element of more than 4.096 pixels a side.
+    let long = r##"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="100"
+             height="9000"><feOffset/></filter><rect width="100" height="9000"
+             transform="matrix(1 0 -1 .001 0 0)" filter="url(#f)"/>"##;
+    assert!(alone(long) == nothing);
 }
 
 /// Photographs of 12 and 50 megapixels draw side by side in the memory of

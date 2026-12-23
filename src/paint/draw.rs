@@ -1,13 +1,13 @@
 //! Drawing a [`Plan`]: its steps run over one band of its part's rows at a
 //! time, so its layers hold a band's pixels at most, but over all of them at
-//! once where a filter reads others.
+//! once where a filter reads others or its images take turns.
 
 use super::blend::Mode;
 use super::canvas::{Canvas, Layer};
 use super::gradient::Shader;
 use super::pixels::{self, Block, Cover, LANES, Plane};
 use super::plan::{Coverage, Plan, Step};
-use super::{BAND, Bounds, Error, MaskKind, Pixel, Space, fraction};
+use super::{BAND, Bounds, Error, Images, MaskKind, Pixel, Space, fraction};
 use crate::raster::{CpuRasterizer, Line, SUPERSAMPLE, UNIT};
 use crate::simd::{Kernel, Task};
 
@@ -21,15 +21,25 @@ struct Drawing<'a> {
     lines: &'a [Line],
     /// The coverage of the shape rasterised last.
     cover: Plane<Cover>,
+    images: &'a mut Images,
+    /// The bytes that encoded images may take, decoded.
+    room: u64,
 }
 
 /// Takes a band of a picture's pixels.
 pub(super) type Emit<'a> = dyn FnMut(&Plane<Block>) + 'a;
 
-/// Draws `plan` in `space` and gives `emit` each of its bands, top to
-/// bottom. O(n + b) for its n steps and b bands, and for each band O(s +
-/// covered pixels × s) for the s steps that reach it.
-pub(super) fn draw(plan: &Plan, space: Space, emit: &mut Emit) -> Result<(), Error> {
+/// Draws `plan` in `space`, its encoded images decoded into `images`, and
+/// gives `emit` each of its bands, top to bottom. O(n + b) for its n steps and
+/// b bands, and for each band O(s + covered pixels × s) for the s steps that
+/// reach it, and what decoding the images takes ([`Images::pixels`]).
+pub(super) fn draw(
+    plan: &Plan,
+    space: Space,
+    images: &mut Images,
+    emit: &mut Emit,
+) -> Result<(), Error> {
+    images.keep(plan.room);
     let mut drawing = Drawing {
         space,
         canvas: Canvas {
@@ -41,6 +51,8 @@ pub(super) fn draw(plan: &Plan, space: Space, emit: &mut Emit) -> Result<(), Err
         rasterizer: CpuRasterizer::default(),
         lines: &plan.lines,
         cover: Plane::default(),
+        images,
+        room: plan.room,
     };
     let (part, steps) = (plan.part, &plan.steps);
     // The steps that start with each band, as lists in their order: each
@@ -84,8 +96,16 @@ impl Drawing<'_> {
             } => {
                 let region = region.intersect(&band);
                 self.cover(coverage.as_ref(), region);
+                let pixels = match shader {
+                    Shader::Image(texture) => self.images.pixels(&texture.image, self.room),
+                    _ => Some(&[][..]),
+                };
+                let Some(pixels) = pixels else {
+                    return Ok(());
+                };
                 Kernel::chosen().run(Fill {
                     shader,
+                    pixels,
                     region,
                     cover: &self.cover,
                     plane: self.canvas.top()?,
@@ -181,6 +201,8 @@ impl Drawing<'_> {
 /// gradient stops.
 struct Fill<'a> {
     shader: &'a Shader,
+    /// The pixels of its image, if it draws one.
+    pixels: &'a [u8],
     region: Bounds,
     cover: &'a Plane<Cover>,
     plane: &'a mut Plane<Block>,
@@ -193,7 +215,8 @@ impl Task for Fill<'_> {
         let first = pixels::blocks(region).start;
         for y in region.y0..region.y1 {
             let row = self.plane.span_mut(y, region);
-            self.shader.fill(row, self.cover.span(y, region), first, y);
+            let cover = self.cover.span(y, region);
+            self.shader.fill(row, cover, first, y, self.pixels);
         }
     }
 }

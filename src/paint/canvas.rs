@@ -8,9 +8,11 @@ use super::{Bounds, Error, MEMORY};
 #[derive(Debug, Default)]
 pub(super) struct Canvas {
     pub layers: Vec<Layer>,
-    /// The bytes of the layers, a filter's images, and the decoded images
-    /// alive.
+    /// The bytes of the layers, a filter's images, and what the picture's
+    /// images take of [`MEMORY`].
     pub live: u64,
+    /// The most that was.
+    pub peak: u64,
     /// The pixel operations taken, and the most it may
     /// ([`max_work`](super::max_work)).
     pub spent: u64,
@@ -44,6 +46,7 @@ impl Canvas {
     /// Charges `bytes` against [`MEMORY`]. O(1).
     pub fn charge(&mut self, bytes: u64) -> Result<(), Error> {
         self.live += bytes;
+        self.peak = self.peak.max(self.live);
         if self.live > MEMORY {
             Err(Error::Memory)
         } else {

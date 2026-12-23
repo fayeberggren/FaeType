@@ -9,25 +9,23 @@
 //! What an image takes follows what is drawn of it, not its own size: it
 //! decodes into the pixels that show, and, drawn at half its size or smaller
 //! along an axis, into averages of several along it ([`part_shown`]). An
-//! image drawn again takes the pixels already decoded when they hold those
-//! that show. Their bytes count toward the picture's memory
-//! ([`Compiler::hold`]) before they decode, whether they do or not, and
-//! passing that abandons the picture. The work of reading and decoding an
-//! image's data ([`image::Work`]), each time it decodes, goes into
-//! [`Compiler::decoding`], within [`image::MAX_WORK`] a glyph's picture and
-//! [`image::document_work`] a document's, an image that would pass it being
-//! skipped too. That work is no part of the picture's pixel operations.
+//! image drawn again takes the same pixels when they hold those that show.
+//! It decodes once the picture comes to draw it ([`paint::Images`]), within
+//! the reading and decoding work ([`crate::image::Work`]) of
+//! [`crate::image::MAX_WORK`] a glyph's picture and
+//! [`crate::image::document_work`] a document's, an image that would pass it
+//! being skipped too. That work is no part of the picture's pixel operations.
 
 use std::borrow::Cow;
 use std::sync::Arc;
 
 use super::element;
-use super::render::{Compiler, Extent, State, Tried, map_rect, user_sides};
+use super::render::{Compiler, Extent, State, map_rect, user_sides};
 use super::style::Style;
 use super::units;
 use super::{Error, path};
 use crate::image::part::Part;
-use crate::image::{self, Form, Size, Work, jpeg, png};
+use crate::image::{Encoded, Size};
 use crate::paint::{self, Affine, Extend, Image, ImagePaint, Op, invert, multiply};
 
 /// The bytes of base64 `text`, whitespace skipped and padding optional;
@@ -107,47 +105,10 @@ fn data_uri(href: &str) -> Option<(bool, Vec<u8>)> {
     Some((jpeg, base64(&percent_decoded(data))?))
 }
 
-/// The image file an `href` holds.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct Embedded {
-    jpeg: bool,
-    /// The image's size, as its header declares it.
-    size: Size,
-    pub data: Vec<u8>,
-}
-
-impl Embedded {
-    /// The image file in `href`, `None` when it is none FæType draws. O(n).
-    pub fn read(href: &str) -> Option<Embedded> {
-        let (jpeg, data) = data_uri(href)?;
-        let size = if jpeg {
-            jpeg::size(&data)
-        } else {
-            png::size(&data)
-        };
-        Some(Embedded {
-            jpeg,
-            size: size.ok()?,
-            data,
-        })
-    }
-
-    /// The pixels of `part` of it, `None` when it fails or passes a limit,
-    /// `work`'s among them, which it charges for reading and decoding it.
-    /// O(b + p + k) for its b bytes, p pixels, and the k blocks a JPEG's
-    /// scans code.
-    fn decode(&self, part: &Part, work: &mut Work) -> Option<Image> {
-        let reading = image::read_work(self.data.len(), self.jpeg);
-        work.charge(reading).ok()?;
-        let mut pixels = vec![0; part.size.bytes()];
-        let decoded = if self.jpeg {
-            jpeg::decode(&self.data, part, Form::Straight, work, &mut pixels)
-        } else {
-            png::decode(&self.data, part, Form::Straight, work, &mut pixels)
-        };
-        decoded.ok()?;
-        Image::new(part.size.width, part.size.height, pixels)
-    }
+/// The image in `href`, `None` when it is none FæType draws. O(n).
+pub(super) fn read(href: &str) -> Option<Encoded> {
+    let (jpeg, data) = data_uri(href)?;
+    Encoded::new(data, jpeg)
 }
 
 /// The part of an image of `size`, its pixels mapped to the device's by
@@ -156,8 +117,10 @@ impl Embedded {
 /// ⌊(r + 1) / 1,5⌋: single pixels until the image draws at half its size, and
 /// below that nearly r / 1,5, as the bilinear filter that then samples them
 /// averages neighbours too. So it holds at most two along an axis for each
-/// device pixel. O(1).
-fn part_shown(size: Size, placed: &Affine, shown: [f64; 4]) -> Option<Part> {
+/// device pixel. Where it would pass `most` bytes, as under a rotation or skew,
+/// which show pixels between those, it has averages of more.
+/// O(√(b / `most`)) for the b bytes it would take.
+fn part_shown(size: Size, placed: &Affine, shown: [f64; 4], most: u64) -> Option<Part> {
     if !(shown[2] > shown[0] && shown[3] > shown[1]) {
         return None;
     }
@@ -167,60 +130,57 @@ fn part_shown(size: Size, placed: &Affine, shown: [f64; 4]) -> Option<Part> {
         let held = 1.0 / scale;
         ((held + 1.0) / 1.5).clamp(1.0, side.into()) as u32
     };
-    let factor = [
+    let mut factor = [
         factor(a.hypot(b), size.width),
         factor(c.hypot(d), size.height),
     ];
-    let mut part = Part::reduced(size, factor);
-    let [across, down] = factor.map(f64::from);
     // The pixels either side of a point weigh into it.
     let window = |from: f64, to: f64, side: u32| {
         let clamp = |v: f64| v.clamp(0.0, side.into()) as u32;
         (clamp(from.floor() - 1.0), clamp(to.ceil() + 1.0))
     };
-    let (left, right) = window(x0 / across, x1 / across, part.size.width);
-    let (top, bottom) = window(y0 / down, y1 / down, part.size.height);
-    part.from = [left, top];
-    part.size = Size {
-        width: right.saturating_sub(left),
-        height: bottom.saturating_sub(top),
-    };
-    (part.size.bytes() > 0).then_some(part)
+    loop {
+        let mut part = Part::reduced(size, factor);
+        let [across, down] = factor.map(f64::from);
+        let (left, right) = window(x0 / across, x1 / across, part.size.width);
+        let (top, bottom) = window(y0 / down, y1 / down, part.size.height);
+        part.from = [left, top];
+        part.size = Size {
+            width: right.saturating_sub(left),
+            height: bottom.saturating_sub(top),
+        };
+        if part.size.bytes() as u64 <= most {
+            return (part.size.bytes() > 0).then_some(part);
+        }
+        factor = factor.map(|pixels| pixels + 1);
+    }
 }
 
+/// A part of an image, and that part as an image to draw.
+pub(super) type Shown = (Part, Arc<Image>);
+
 impl Compiler<'_> {
-    /// Decoded pixels of `embedded`, element `node`'s, that hold `part` of
-    /// it, and which part they are; `None` when it fails to decode, which it
-    /// is tried once for at each reduction. An image drawn a second time
-    /// decodes whole, for the next times to find, while that fits in
-    /// [`paint::MEMORY`]. O(k) for the k parts of it decoded so far with this
-    /// reduction, more than two only of an image over that memory, and as for
-    /// [`Embedded::decode`] when none of them holds this one.
-    fn decoded(
-        &mut self,
-        node: usize,
-        embedded: &Embedded,
-        mut part: Part,
-    ) -> Result<Option<(Part, Arc<Image>)>, Error> {
+    /// `part` of `encoded`, element `node`'s, or one that holds it. The one that the last use of it at
+    /// this reduction draws serves again where it holds this part. Where it
+    /// does not, this use takes the whole, for the next ones, unless that
+    /// passes [`paint::max_image`]. O(1) expected.
+    fn part_of(&mut self, node: usize, encoded: &Arc<Encoded>, mut part: Part) -> Shown {
         let key = (node, part.factor);
-        if let Some(parts) = self.images.get(&key) {
-            let fits = |(held, image): &&Tried| image.is_none() || held.holds(&part);
-            if let Some((held, image)) = parts.iter().find(fits) {
-                return Ok(image.clone().map(|image| (*held, image)));
+        if let Some((held, image)) = self.images.get(&key) {
+            if held.holds(&part) {
+                return (*held, image.clone());
             }
-            let whole = Part::reduced(embedded.size, part.factor);
-            if self.images_alive()? + whole.size.bytes() as u64 <= paint::MEMORY {
+            let whole = Part::reduced(encoded.size(), part.factor);
+            if whole.size.bytes() as u64 <= paint::max_image(self.size) {
                 part = whole;
             }
         }
-        self.hold(part.size.bytes() as u64)?;
-        let image = embedded.decode(&part, &mut self.decoding).map(Arc::new);
-        let parts = self.images.entry(key).or_default();
-        parts.push((part, image.clone()));
-        Ok(image.map(|image| (part, image)))
+        let image = Arc::new(Image::encoded(encoded.clone(), part));
+        self.images.insert(key, (part, image.clone()));
+        (part, image)
     }
 
-    /// Draws image `node`, `own`. O(as for [`Self::decoded`]).
+    /// Draws image `node`, `own`. O(1) expected, and as for [`part_shown`].
     pub fn image(
         &mut self,
         node: usize,
@@ -231,13 +191,13 @@ impl Compiler<'_> {
         if !style.visible || self.leave_out("image") {
             return Ok(None);
         }
-        let Some(embedded) = &own.embedded else {
+        let Some(encoded) = &own.encoded else {
             return Ok(None);
         };
         let Some([x, y, w, h]) = own.rect(state.viewport) else {
             return Ok(None);
         };
-        let size = embedded.size;
+        let size = encoded.size();
         let (iw, ih) = (f64::from(size.width), f64::from(size.height));
         let Some(fit) = units::fit([0.0, 0.0, iw, ih], own.ratio, [x, y, w, h]) else {
             return Ok(None);
@@ -269,13 +229,11 @@ impl Compiler<'_> {
             let [left, top, right, bottom] = shown;
             shown = [left.max(x0), top.max(y0), right.min(x1), bottom.min(y1)];
         }
-        let Some(part) = part_shown(size, &placed, shown) else {
+        let Some(part) = part_shown(size, &placed, shown, paint::max_image(self.size)) else {
             self.cut = true;
             return Ok(Some(bounds));
         };
-        let Some((part, image)) = self.decoded(node, embedded, part)? else {
-            return Ok(None);
-        };
+        let (part, image) = self.part_of(node, encoded, part);
         self.cut |= part != Part::reduced(size, part.factor);
         let [across, down] = part.factor.map(f64::from);
         let [left, top] = part.from.map(f64::from);
@@ -301,7 +259,7 @@ impl element::Image {
         let (w, h) = match (w, h) {
             (Some(w), Some(h)) => (w, h),
             _ => {
-                let size = self.embedded.as_ref()?.size;
+                let size = self.encoded.as_ref()?.size();
                 let (iw, ih) = (f64::from(size.width), f64::from(size.height));
                 match (w, h) {
                     (Some(w), None) => (w, w * ih / iw),

@@ -53,8 +53,8 @@ use crate::face::{Face, FaceInstance, Scratch};
 use crate::flatten::{self, Polygons};
 use crate::outline::{self, Command, IDENTITY, Point};
 use crate::paint::{
-    self, Affine, Color, ColorLine, Extend, Group, Interpolation, Linear, MAX_SIDE, Mode, Op,
-    Paint, Radial, Shape, Space, Stop, Sweep, apply, multiply,
+    self, Affine, Color, ColorLine, Extend, Group, Images, Interpolation, Linear, MAX_SIDE, Mode,
+    Op, Paint, Radial, Shape, Space, Stop, Sweep, apply, multiply,
 };
 use crate::raster::{FillRule, Raster, UNIT};
 use crate::tables::Tag;
@@ -206,8 +206,9 @@ pub fn render(
     let Some(area) = picture_area(compiled.extent)? else {
         return Ok(Rendered::Nothing);
     };
-    let work = &mut compiled.work;
-    let picture = paint::execute_spent(&compiled.ops, area, Space::Linear, style.size, work)?;
+    let (ops, work) = (&compiled.ops, &mut compiled.work);
+    let mut images = Images::default();
+    let picture = paint::execute_spent(ops, area, Space::Linear, style.size, work, &mut images)?;
     Ok(Rendered::Picture(ColorPicture {
         picture,
         x: area.x,

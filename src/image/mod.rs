@@ -2,7 +2,7 @@
 //! (`docs/codecs.md`): PNG and JPEG.
 //!
 //! Each format's `size` reads an image's dimensions and `decode` writes the
-//! [`Part`](part::Part) of it the caller asks for, reduced or not, into the
+//! [`Part`] of it the caller asks for, reduced or not, into the
 //! caller's buffer of its [`Size::bytes`], as RGBA8 in the [`Form`] the
 //! caller picks. The decoders hold a few rows of the image beside that, so
 //! its own size sets no memory. Every input is untrusted: an image wider or
@@ -16,6 +16,8 @@ pub mod part;
 pub mod png;
 
 use std::fmt;
+
+use part::Part;
 
 /// The widest and tallest image a glyph or a picture becomes: 4.096 pixels,
 /// the size every Vulkan device can sample as a texture.
@@ -103,6 +105,17 @@ impl Work {
         self.spent += units;
         Ok(())
     }
+
+    /// Keeps `units` of those left for work after the next, until
+    /// [`Work::release`] gives them back. O(1).
+    pub fn reserve(&mut self, units: u64) {
+        self.limit -= units;
+    }
+
+    /// Gives back `units` reserved. O(1).
+    pub fn release(&mut self, units: u64) {
+        self.limit += units;
+    }
 }
 
 /// The work of reading `bytes` of image data, a JPEG's when `jpeg`, whether
@@ -110,6 +123,58 @@ impl Work {
 /// size: 256 to set up, and what walking each byte takes ([`Work`]). O(1).
 pub fn read_work(bytes: usize, jpeg: bool) -> u64 {
     256 + bytes as u64 * if jpeg { 4 } else { 1 }
+}
+
+/// An encoded image whose format is known, its header read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Encoded {
+    /// Whether it is a JPEG, or else a PNG.
+    jpeg: bool,
+    size: Size,
+    data: Box<[u8]>,
+}
+
+impl Encoded {
+    /// The JPEG, when `jpeg`, or else the PNG that `data` holds, `None` when
+    /// its header does not give a size within the limits. O(n) for n bytes.
+    pub fn new(data: Vec<u8>, jpeg: bool) -> Option<Encoded> {
+        let size = if jpeg {
+            jpeg::size(&data)
+        } else {
+            png::size(&data)
+        };
+        Some(Encoded {
+            jpeg,
+            size: size.ok()?,
+            data: data.into_boxed_slice(),
+        })
+    }
+
+    /// The image's size, as its header declares it.
+    pub fn size(&self) -> Size {
+        self.size
+    }
+
+    /// The bytes of its data. O(1).
+    pub fn bytes(&self) -> usize {
+        self.data.len()
+    }
+
+    /// The pixels of `part` of it, in [`Form::Straight`], `None` when it
+    /// fails or passes a limit, `work`'s among them, which it charges for
+    /// reading and decoding it. O(b + p + k) for its b bytes, p pixels, and
+    /// the k blocks a JPEG's scans code.
+    pub fn decode(&self, part: &Part, work: &mut Work) -> Option<Vec<u8>> {
+        work.charge(read_work(self.data.len(), self.jpeg)).ok()?;
+        let mut pixels = vec![0; part.size.bytes()];
+        let decoded = if self.jpeg {
+            jpeg::decode(&self.data, part, Form::Straight, work, &mut pixels)
+        } else {
+            png::decode(&self.data, part, Form::Straight, work, &mut pixels)
+        };
+        decoded.ok()?;
+        Some(pixels)
+    }
 }
 
 /// The two RGBA8 forms a decoder writes.

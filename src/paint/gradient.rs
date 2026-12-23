@@ -308,7 +308,7 @@ pub(super) enum Shader {
 #[derive(Clone, Debug)]
 pub(super) struct Texture {
     inverse: Affine,
-    image: Arc<Image>,
+    pub image: Arc<Image>,
     space: Space,
     extend: Extend,
 }
@@ -420,10 +420,17 @@ impl Shader {
     }
 
     /// Composites the paint source-over onto `row`, whose blocks start with
-    /// block `first` of the device row `y`, weighted by `cover`. O(w log s)
-    /// for the row's w pixels and s stops.
+    /// block `first` of the device row `y`, weighted by `cover`; an image's
+    /// from its `pixels`. O(w log s) for the row's w pixels and s stops.
     #[inline(always)]
-    pub(super) fn fill(&self, row: &mut [Block], cover: &[Cover], first: i32, y: i32) {
+    pub(super) fn fill(
+        &self,
+        row: &mut [Block],
+        cover: &[Cover],
+        first: i32,
+        y: i32,
+        pixels: &[u8],
+    ) {
         const NONE: Cover = [0; LANES];
         let covered = |(_, (_, cover)): &(usize, (&mut Block, &Cover))| **cover != NONE;
         let y = f64::from(y) + 0.5;
@@ -448,7 +455,7 @@ impl Shader {
             }
             Shader::Image(texture) => {
                 for (i, (block, cover)) in blocks.enumerate().filter(covered) {
-                    block.over(&texture.block(left(i), y), cover);
+                    block.over(&texture.block(left(i), y, pixels), cover);
                 }
             }
         }
@@ -553,13 +560,13 @@ fn wrap(i: i64, n: i64, extend: Extend) -> usize {
 }
 
 impl Texture {
-    /// The image at the eight device points from (`left`, `y`) on, a pixel
-    /// apart. O(1).
-    fn block(&self, left: f64, y: f64) -> Block {
+    /// The image, of these `pixels`, at the eight device points from (`left`,
+    /// `y`) on, a pixel apart. O(1).
+    fn block(&self, left: f64, y: f64, pixels: &[u8]) -> Block {
         let mut block = Block::default();
         for i in 0..LANES {
             let [u, v] = super::apply(&self.inverse, [left + i as f64, y]);
-            block.set(i, self.sample(u - 0.5, v - 0.5));
+            block.set(i, self.sample(u - 0.5, v - 0.5, pixels));
         }
         block
     }
@@ -567,14 +574,15 @@ impl Texture {
     /// The image's bilinear sample at texel coordinates (`u`, `v`), texel
     /// centres on whole numbers, extended past its edges, each texel
     /// premultiplied before filtering. O(1).
-    fn sample(&self, u: f64, v: f64) -> Pixel {
+    fn sample(&self, u: f64, v: f64, pixels: &[u8]) -> Pixel {
         let Texture {
             image,
             space,
             extend,
             ..
         } = self;
-        let (width, height) = (image.width as i64, image.height as i64);
+        let size = image.size();
+        let (width, height) = (i64::from(size.width), i64::from(size.height));
         if width == 0 || height == 0 || !u.is_finite() || !v.is_finite() {
             return [0.0; 4];
         }
@@ -592,8 +600,8 @@ impl Texture {
         let texel = |x: i64, y: i64| -> [f32; 4] {
             let x = wrap(x, width, *extend);
             let y = wrap(y, height, *extend);
-            let at = 4 * (y * image.width as usize + x);
-            let p = &image.pixels[at..at + 4];
+            let at = 4 * (y * size.width as usize + x);
+            let p = &pixels[at..at + 4];
             let a = f32::from(p[3]) / 255.0;
             let c = |byte: u8| match space {
                 Space::Linear => decode[usize::from(byte)] * a,

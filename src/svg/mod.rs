@@ -238,13 +238,13 @@ impl SvgDocument {
     /// each covering p pixels, and the images' decoding work d.
     pub fn render(&self, transform: &Affine, area: Raster) -> Result<Picture, Error> {
         let (mut compiled, size) = self.compile_document(transform, area, false)?;
-        let work = &mut compiled.work;
         Ok(paint::execute_spent(
             &compiled.ops,
             area,
             Space::Srgb,
             size,
-            work,
+            &mut compiled.work,
+            &mut compiled.images,
         )?)
     }
 
@@ -263,8 +263,8 @@ impl SvgDocument {
         area: Raster,
     ) -> Result<(Image, Option<paint::Color>), Error> {
         let (mut compiled, size) = self.compile_document(transform, area, false)?;
-        let work = &mut compiled.work;
-        let (pixels, color) = paint::execute_compact(&compiled.ops, area, size, work)?;
+        let (work, images) = (&mut compiled.work, &mut compiled.images);
+        let (pixels, color) = paint::execute_compact(&compiled.ops, area, size, work, images)?;
         let image = Image {
             kind: match color {
                 Some(_) => atlas::Kind::Coverage,
@@ -342,7 +342,7 @@ impl SvgDocument {
     /// within the pixels it paints, the device pixel of its top-left
     /// corner, and whether a `currentColor` resolved to the text colour, or
     /// `None` when there is no such element or it draws nothing whatever its
-    /// colours are. O(as for `render`).
+    /// colours and images are. O(as for `render`).
     pub(crate) fn render_element(
         &self,
         glyph: u16,
@@ -356,8 +356,8 @@ impl SvgDocument {
         else {
             return Ok(None);
         };
-        let work = &mut compiled.work;
-        let picture = paint::execute_spent(&compiled.ops, area, Space::Srgb, size, work)?;
+        let (work, images) = (&mut compiled.work, &mut compiled.images);
+        let picture = paint::execute_spent(&compiled.ops, area, Space::Srgb, size, work, images)?;
         let (picture, [left, top]) = trimmed(&picture);
         let (x, y) = (area.x + left as i32, area.y + top as i32);
         Ok(Some((picture, x, y, reads_foreground)))

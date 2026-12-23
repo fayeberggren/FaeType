@@ -34,18 +34,19 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::element::{Kind, Region, Sides, Viewport};
+use super::image::Shown;
 use super::path;
 use super::style::{Context, Property, Style};
 use super::tree::{Id, Tree};
 use super::units::{self, Axis, Length};
 use super::{Error, Limits, MAX_COMPILED, MAX_NESTING, MAX_REFERENCES, Shapes, SvgDocument};
 use crate::flatten::{self, Polygons};
-use crate::image::{self, part::Part};
+use crate::image;
 use crate::lookup::Seed;
 use crate::outline::Command;
 use crate::overlap::Sweep;
 use crate::paint::{
-    self, Affine, Group, IDENTITY, Image, MaskKind, Mode, Op, Shape, apply, multiply,
+    self, Affine, Group, IDENTITY, Image, Images, MaskKind, Mode, Op, Shape, apply, multiply,
 };
 use crate::raster::{FillRule, Raster, UNIT};
 use crate::stroke::{StrokeStyle, Strokes};
@@ -81,6 +82,8 @@ pub(super) struct Compiled {
     /// The work compiling it took of [`paint::max_work`]
     /// ([`Compiler::work`]).
     pub work: u64,
+    /// Its images decoded so far, for its drawing to go on with.
+    pub images: Images,
 }
 
 /// Device pixels painted, `[x0, y0, x1, y1]`, `None` for none.
@@ -156,9 +159,6 @@ impl Room {
     }
 }
 
-/// A part of an image and its pixels, `None` when it failed to decode.
-pub(super) type Tried = (Part, Option<Arc<Image>>);
-
 /// A compilation in progress.
 pub(super) struct Compiler<'a> {
     pub tree: &'a Tree,
@@ -174,24 +174,22 @@ pub(super) struct Compiler<'a> {
     /// The referenced elements being drawn, innermost last.
     pub refs: Vec<usize>,
     depth: usize,
-    /// The parts of images tried so far, by element and [`Part::factor`],
-    /// with their pixels, none for one that failed.
-    pub images: HashMap<(usize, [u32; 2]), Vec<Tried>, Seed>,
-    /// The RGBA8 bytes of the parts of images tried so far, and of the
-    /// filtered regions and pattern tiles drawn into images of their own, but
-    /// those only ops already drawn and gone held: both against
-    /// [`paint::MEMORY`] and [`paint::image_memory`] of `size`.
-    decoded_bytes: u64,
+    /// The part of itself that each image drew last, by element and
+    /// [`Part::factor`](image::part::Part::factor).
+    pub images: HashMap<(usize, [u32; 2]), Shown, Seed>,
+    /// Those decoded for pattern tiles and filtered images so far, within
+    /// [`image::MAX_WORK`] for a glyph and [`image::document_work`] for a
+    /// document.
+    decoded: Images,
+    /// The RGBA8 bytes of the filtered regions and pattern tiles drawn into
+    /// images of their own, but those only ops already drawn and gone held,
+    /// against [`paint::max_image`] of `size`.
     pub drawn_bytes: u64,
     /// The work against [`paint::max_work`] of `size` spent so far: the
     /// points flattening samples, the overlap tests' work, the strokes' at
     /// [`STROKE_UNIT`] a unit, and the pixel operations of pattern tiles
     /// and filtered images drawn beforehand.
     pub work: u64,
-    /// The reading and decoding work of the images tried so far, within
-    /// [`image::MAX_WORK`] for a glyph and [`image::document_work`] for a
-    /// document.
-    pub decoding: image::Work,
     /// The pixels the content compiled now draws into: the picture's, its
     /// pattern image's, or those a filter around it reads; `None` for a
     /// glyph's picture, whose pixels its content decides.
@@ -250,6 +248,7 @@ pub(super) fn compile(
         extent,
         strokes: compiler.strokes.unwrap_or_default(),
         work: compiler.work,
+        images: compiler.decoded,
     })
 }
 
@@ -530,14 +529,13 @@ impl<'a> Compiler<'a> {
             refs: Vec::new(),
             depth: 0,
             images: HashMap::with_hasher(seed),
-            decoded_bytes: 0,
-            drawn_bytes: 0,
-            work: 0,
-            decoding: image::Work::new(if context.opentype {
+            decoded: Images::new(image::Work::new(if context.opentype {
                 image::MAX_WORK
             } else {
                 image::document_work(document.tree.image_bytes())
-            }),
+            })),
+            drawn_bytes: 0,
+            work: 0,
             area,
             cut: false,
             size,
@@ -571,32 +569,18 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// The bytes of the images alive, or [`paint::Error::Memory`] past
-    /// [`paint::MEMORY`] and [`paint::image_memory`] of the size. O(1).
-    pub fn images_alive(&self) -> Result<u64, Error> {
-        let bytes = self.decoded_bytes.saturating_add(self.drawn_bytes);
-        if bytes > paint::MEMORY + paint::image_memory(self.size) {
-            Err(Error::Paint(paint::Error::Memory))
-        } else {
-            Ok(bytes)
-        }
-    }
-
-    /// Counts `bytes` more of images decoded. O(1).
-    pub fn hold(&mut self, bytes: u64) -> Result<(), Error> {
-        self.decoded_bytes = self.decoded_bytes.saturating_add(bytes);
-        self.images_alive().map(|_| ())
-    }
-
-    /// A clear image to draw into, counted until its ops are gone. O(1) for
-    /// its zeroed memory.
+    /// A clear image to draw into, counted until its ops are gone, or
+    /// [`paint::Error::Memory`] past [`Self::drawn_bytes`]' limit. O(1) for its
+    /// zeroed memory.
     pub fn blank(&mut self, width: u32, height: u32) -> Result<Image, Error> {
         if width.max(height) > paint::MAX_SIDE {
             return Err(Error::Paint(paint::Error::Size));
         }
         let bytes = 4 * u64::from(width) * u64::from(height);
-        self.drawn_bytes = self.drawn_bytes.saturating_add(bytes);
-        self.images_alive()?;
+        self.drawn_bytes += bytes;
+        if self.drawn_bytes > paint::max_image(self.size) {
+            return Err(Error::Paint(paint::Error::Memory));
+        }
         let image = Image::new(width, height, vec![0; bytes as usize]);
         image.ok_or(Error::Paint(paint::Error::Size))
     }
@@ -609,9 +593,28 @@ impl<'a> Compiler<'a> {
         area: Raster,
         rows: impl Iterator<Item = &'p mut [u8]>,
     ) -> Result<(), Error> {
-        let (size, images) = (self.size, self.images_alive()?);
-        let work = &mut self.work;
-        Ok(paint::execute_image(ops, area, size, images, work, rows)?)
+        let (size, drawn) = (self.size, self.drawn_bytes);
+        let (work, images) = (&mut self.work, &mut self.decoded);
+        Ok(paint::execute_image(
+            ops, area, size, drawn, work, images, rows,
+        )?)
+    }
+
+    /// An image `drawn` beforehand since [`Self::drawn_bytes`] was `before`,
+    /// `None` for one past the picture's memory or [`paint::MAX_SIDE`], which
+    /// is left out alone. O(1).
+    pub fn fitting(
+        &mut self,
+        drawn: Result<Image, Error>,
+        before: u64,
+    ) -> Result<Option<Image>, Error> {
+        match drawn {
+            Err(Error::Paint(paint::Error::Memory | paint::Error::Size)) => {
+                self.drawn_bytes = before;
+                Ok(None)
+            }
+            drawn => drawn.map(Some),
+        }
     }
 
     pub fn emit(&mut self, op: Op) -> Result<(), Error> {
@@ -1411,7 +1414,8 @@ impl<'a> Compiler<'a> {
     }
 
     /// Draws the ops since `image` began, painting `extent`, into an image
-    /// that then fills their place. O(the ops and the image's pixels).
+    /// that then fills their place, or nothing where it does not fit
+    /// ([`Self::fitting`]). O(the ops and the image's pixels).
     fn close_image(&mut self, image: FilteredImage, extent: Extent) -> Result<Extent, Error> {
         self.widen(image.outer);
         let ops = std::mem::replace(&mut self.ops, image.ops);
@@ -1426,19 +1430,24 @@ impl<'a> Compiler<'a> {
                 width: (i64::from(x1) - i64::from(x0)) as u32,
                 height: (i64::from(y1) - i64::from(y0)) as u32,
             };
-            let mut pixels = self.blank(area.width, area.height)?;
-            self.draw_ahead(&ops, area, pixels.rows_mut([0, 0]))?;
-            let corner = [1.0, 0.0, 0.0, 1.0, f64::from(x0), f64::from(y0)];
-            let shape;
-            (shape, extent) = rectangle(region.map(f64::from), &image.placed);
-            self.emit(Op::Fill {
-                shape: Some(shape),
-                paint: paint::Paint::Image(paint::ImagePaint {
-                    image: Arc::new(pixels),
-                    transform: multiply(&image.placed, &corner),
-                    extend: paint::Extend::Pad,
-                }),
-            })?;
+            let before = self.drawn_bytes;
+            let drawn = self.blank(area.width, area.height).and_then(|mut pixels| {
+                self.draw_ahead(&ops, area, pixels.rows_mut([0, 0]))?;
+                Ok(pixels)
+            });
+            if let Some(pixels) = self.fitting(drawn, before)? {
+                let corner = [1.0, 0.0, 0.0, 1.0, f64::from(x0), f64::from(y0)];
+                let shape;
+                (shape, extent) = rectangle(region.map(f64::from), &image.placed);
+                self.emit(Op::Fill {
+                    shape: Some(shape),
+                    paint: paint::Paint::Image(paint::ImagePaint {
+                        image: Arc::new(pixels),
+                        transform: multiply(&image.placed, &corner),
+                        extend: paint::Extend::Pad,
+                    }),
+                })?;
+            }
         }
         self.drawn_bytes -= inner;
         Ok(extent)
