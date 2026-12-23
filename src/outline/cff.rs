@@ -253,31 +253,6 @@ impl Bounds {
     }
 }
 
-/// Copies a wide `hintmask` (`3..=MAX_STEMS / 8` bytes) into `bytes`. O(m)
-/// for m mask bytes.
-#[cold]
-#[inline(never)]
-fn copy_mask_wide(bytes: &mut [u8; MAX_STEMS / 8], mask: &[u8]) {
-    bytes[..mask.len()].copy_from_slice(mask);
-}
-
-/// Copies a `hintmask` byte slice (`mask.len() <= MAX_STEMS / 8`) into a
-/// zero-padded fixed array. O(m) for m mask bytes.
-#[inline(always)]
-fn copy_mask(mask: &[u8]) -> [u8; MAX_STEMS / 8] {
-    let mut bytes = [0u8; MAX_STEMS / 8];
-    match mask.len() {
-        0 => {}
-        1 => bytes[0] = mask[0],
-        2 => {
-            bytes[0] = mask[0];
-            bytes[1] = mask[1];
-        }
-        _ => copy_mask_wide(&mut bytes, mask),
-    }
-    bytes
-}
-
 /// Starts a contour at `point`, which an operator other than a move does
 /// only in a malformed charstring. O(1).
 #[cold]
@@ -575,30 +550,20 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
     }
 
     /// Drops the width before the first stack-clearing operator of a CFF
-    /// charstring, present when the operands are one more than `expected`
-    /// allows, by parity when `pairs`, returning the updated stack length.
-    /// O(s) when a width is dropped, O(1) after.
+    /// charstring, present when the `len` operands are one more than
+    /// `expected` allows, by parity when `pairs`, returning how many are
+    /// left. O(s) when a width is dropped, O(1) after.
     #[inline(always)]
-    fn width(
-        &mut self,
-        values: &mut [f32],
-        stack_len: usize,
-        expected: usize,
-        pairs: bool,
-    ) -> usize {
+    fn width(&mut self, values: &mut [f32], len: usize, expected: usize, pairs: bool) -> usize {
         if self.width_done {
-            return stack_len;
+            return len;
         }
         self.width_done = true;
-        let extra = if pairs {
-            stack_len % 2 == 1
+        let extra = if pairs { len % 2 == 1 } else { len > expected };
+        if extra {
+            remove_first(values, len)
         } else {
-            stack_len > expected
-        };
-        if extra && stack_len > 0 {
-            remove_first(values, stack_len)
-        } else {
-            stack_len
+            len
         }
     }
 
@@ -634,42 +599,29 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
         }
     }
 
-    /// Records the stems of the operands, horizontal ones for `hstem`.
-    /// Clears the stack conceptually (caller resets `stack_len = 0`).
-    /// O(s) for s operands.
+    /// Records the stems of the `len` operands, horizontal ones for
+    /// `hstem`. O(s) for s operands.
     #[inline(never)]
-    fn stems(&mut self, values: &mut [f32], stack_len: usize, horizontal: bool) {
-        let stack_len = self.width(values, stack_len, 0, true);
-        let pairs = stack_len / 2;
-        let mut valid = self.hints_valid;
-        if self.in_seac {
-            for pair in values[..stack_len].chunks_exact(2) {
-                let width = pair[1];
-                if width < 0.0 && width != -20.0 && width != -21.0 {
-                    valid = false;
-                }
+    fn stems(&mut self, values: &mut [f32], len: usize, horizontal: bool) {
+        let len = self.width(values, len, 0, true);
+        let pairs = values[..len].as_chunks().0;
+        self.stems += pairs.len();
+        self.mask_len = self.stems.div_ceil(8);
+        let mut edge = 0.0;
+        for &[from, width] in pairs {
+            let position = edge + from;
+            edge = position + width;
+            if width < 0.0 && width != -20.0 && width != -21.0 {
+                self.hints_valid = false;
             }
-        } else {
-            let stems = &mut self.hints.stems;
-            stems.reserve(pairs);
-            let mut edge = 0.0;
-            for pair in values[..stack_len].chunks_exact(2) {
-                let position = edge + pair[0];
-                let width = pair[1];
-                edge = position + width;
-                if width < 0.0 && width != -20.0 && width != -21.0 {
-                    valid = false;
-                }
-                stems.push(Stem {
+            if !self.in_seac {
+                self.hints.stems.push(Stem {
                     horizontal,
                     position,
                     width,
                 });
             }
         }
-        self.hints_valid = valid;
-        self.stems += pairs;
-        self.mask_len = self.stems.div_ceil(8);
     }
 
     /// Loads the active regions of the item variation data `vsindex`
@@ -701,44 +653,6 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
         }
         self.blend_k = count;
         Ok(count)
-    }
-
-    /// Records the mask bytes for `hintmask` (19) or skips them for
-    /// `cntrmask` (20) starting at `pos` within `end`, returning the updated
-    /// offset. O(m) for m mask bytes.
-    #[inline(always)]
-    fn record_mask(&mut self, data: &[u8], b0: u8, pos: usize, end: usize) -> Result<usize> {
-        let length = self.mask_len;
-        if length > end - pos {
-            return Err(Error::Malformed("hintmask truncated"));
-        }
-        if b0 == 19 && !self.in_seac && length <= MAX_STEMS / 8 {
-            let bytes = copy_mask(&data[pos..pos + length]);
-            self.hints.masks.push((self.pen.len(), bytes));
-        }
-        Ok(pos + length)
-    }
-
-    /// Handles `hintmask` (19) and `cntrmask` (20) when implied vstem operands
-    /// or an unconsumed width precede the mask, returning the updated table
-    /// offset. Caller resets `stack_len = 0`. O(s + m) for s implied vstem
-    /// operands and m mask bytes.
-    #[inline(never)]
-    fn hintmask<const CFF2: bool>(
-        &mut self,
-        b0: u8,
-        values: &mut [f32],
-        stack_len: usize,
-        pos: usize,
-        end: usize,
-    ) -> Result<usize> {
-        if stack_len > 0 {
-            self.stems(values, stack_len, false);
-        }
-        if !CFF2 {
-            let _ = self.width(values, 0, 0, true);
-        }
-        self.record_mask(self.source.data, b0, pos, end)
     }
 
     /// Executes a `blend` operator of `n` values on `values[..stack_len]`,
@@ -1269,24 +1183,26 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
                     self.close();
                     break 'run Ok(());
                 }
-                1 | 18 => {
-                    self.stems(values, stack_len, true);
-                    stack_len = 0;
-                }
-                3 | 23 => {
-                    self.stems(values, stack_len, false);
+                1 | 3 | 18 | 23 => {
+                    self.stems(values, stack_len, matches!(b0, 1 | 18));
                     stack_len = 0;
                 }
                 19 | 20 => {
-                    let next = if stack_len == 0 && self.width_done {
-                        self.record_mask(data, b0, pos as usize, end as usize)
-                    } else {
-                        self.hintmask::<CFF2>(b0, values, stack_len, pos as usize, end as usize)
+                    // The operands left before a mask are vertical stems.
+                    if stack_len > 0 {
+                        self.stems(values, stack_len, false);
+                    }
+                    self.width_done = true;
+                    let rest = &data[pos as usize..end as usize];
+                    let Some(mask) = rest.get(..self.mask_len) else {
+                        break 'run Err(Error::Malformed("hintmask truncated"));
                     };
-                    pos = match next {
-                        Ok(next) => next as u32,
-                        Err(e) => break 'run Err(e),
-                    };
+                    pos += mask.len() as u32;
+                    if b0 == 19 && !self.in_seac && mask.len() <= MAX_STEMS / 8 {
+                        let mut bytes = [0; MAX_STEMS / 8];
+                        bytes[..mask.len()].copy_from_slice(mask);
+                        self.hints.masks.push((self.pen.len(), bytes));
+                    }
                     stack_len = 0;
                 }
                 15 if CFF2 => {
