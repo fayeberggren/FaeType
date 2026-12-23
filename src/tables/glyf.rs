@@ -1,5 +1,5 @@
-//! `loca` and `glyf`: where each glyph's data lies, its header, and the
-//! flags of a simple glyph's points. The outline decoder in
+//! `loca` and `glyf`: where each glyph's data lies, its header, the flags
+//! of a simple glyph's points, and writing the two. The outline decoder in
 //! `outline::glyf` reads the rest.
 
 use super::{Error, Result, TRUNCATED};
@@ -113,6 +113,114 @@ pub fn glyph<'a>(glyf: &'a [u8], loca: &Loca, glyph: u16) -> Result<Option<Glyph
         body,
         tail,
     }))
+}
+
+/// The points of a simple glyph as `glyf` packs them: a flag for each, and
+/// the bytes of its x and of its y.
+#[derive(Debug, Default)]
+pub(crate) struct Packed {
+    flags: Vec<u8>,
+    x: Vec<u8>,
+    y: Vec<u8>,
+}
+
+/// Appends the coordinate that lies `delta` from the last point's to `out`
+/// in the fewest bytes, and returns its bits of the point's flag, of its
+/// axis's `short` and `same`. A delta past the 16 bits `glyf` holds is
+/// malformed. O(1).
+fn push_delta(out: &mut Vec<u8>, delta: i32, short: u8, same: u8) -> Result<u8> {
+    Ok(match delta {
+        0 => same,
+        -255..=255 => {
+            out.push(delta.unsigned_abs() as u8);
+            if delta > 0 { short | same } else { short }
+        }
+        _ => {
+            let delta =
+                i16::try_from(delta).map_err(|_| Error::Malformed("point delta past glyf's"))?;
+            out.extend(delta.to_be_bytes());
+            0
+        }
+    })
+}
+
+impl Packed {
+    pub fn clear(&mut self) {
+        self.flags.clear();
+        self.x.clear();
+        self.y.clear();
+    }
+
+    /// Adds a point that lies (`x`, `y`) from the last one, `on` the curve or
+    /// off it; an error where that is past 16 bits. O(1).
+    #[inline]
+    pub fn push(&mut self, [x, y]: [i32; 2], on: bool) -> Result<()> {
+        let x_bits = push_delta(&mut self.x, x, X_SHORT, X_SAME_OR_POSITIVE)?;
+        let y_bits = push_delta(&mut self.y, y, Y_SHORT, Y_SAME_OR_POSITIVE)?;
+        let on = if on { ON_CURVE } else { 0 };
+        self.flags.push(on | x_bits | y_bits);
+        Ok(())
+    }
+
+    /// Appends the glyph of these points to `glyf`, its contours ending
+    /// before the point numbers `ends`, and flagged where they may `overlap`.
+    /// O(p) for p points.
+    pub fn write(
+        &mut self,
+        glyf: &mut Vec<u8>,
+        bounds: [i16; 4],
+        ends: &[usize],
+        overlap: bool,
+        instructions: &[u8],
+    ) {
+        if let (true, Some(first)) = (overlap, self.flags.first_mut()) {
+            *first |= OVERLAP_SIMPLE;
+        }
+        push_header(glyf, ends.len() as i16, bounds);
+        for &end in ends {
+            glyf.extend(((end as u16).wrapping_sub(1)).to_be_bytes());
+        }
+        glyf.extend((instructions.len() as u16).to_be_bytes());
+        glyf.extend(instructions);
+        // A flag and the count of its repeats, up to 255, take two bytes.
+        // Two equal flags stay apart: as long, and read in fewer steps.
+        let runs = self.flags.chunk_by(|a, b| a == b);
+        for run in runs.flat_map(|run| run.chunks(256)) {
+            if run.len() > 2 {
+                glyf.extend([run[0] | REPEAT, (run.len() - 1) as u8]);
+            } else {
+                glyf.extend(run);
+            }
+        }
+        glyf.extend(&self.x);
+        glyf.extend(&self.y);
+    }
+}
+
+/// Appends a glyph's header to `glyf`. O(1).
+pub(crate) fn push_header(glyf: &mut Vec<u8>, contours: i16, bounds: [i16; 4]) {
+    for value in [contours].iter().chain(&bounds) {
+        glyf.extend(value.to_be_bytes());
+    }
+}
+
+/// The longest `glyf` that two-byte `loca` offsets, which count pairs of
+/// bytes, reach the end of.
+pub(crate) const SHORT_LOCA: usize = 2 * 0xffff;
+
+/// The `loca` of glyphs that start, and the last of which ends, at `offsets`,
+/// all even: in four bytes each where `long` asks for them or the end is past
+/// [`SHORT_LOCA`], or else in two; and whether it takes four. O(g) for g
+/// glyphs.
+pub(crate) fn loca(offsets: &[u32], long: bool) -> (Vec<u8>, bool) {
+    let long = long || offsets.last().is_some_and(|&end| end as usize > SHORT_LOCA);
+    let loca = if long {
+        offsets.iter().flat_map(|at| at.to_be_bytes()).collect()
+    } else {
+        let halves = offsets.iter().map(|at| (at / 2) as u16);
+        halves.flat_map(u16::to_be_bytes).collect()
+    };
+    (loca, long)
 }
 
 #[cfg(test)]

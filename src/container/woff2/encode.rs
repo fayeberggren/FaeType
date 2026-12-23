@@ -6,12 +6,12 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::super::super::tables::glyf::{
-    Loca, ON_CURVE, OVERLAP_SIMPLE, REPEAT, X_SAME_OR_POSITIVE, X_SHORT, Y_SAME_OR_POSITIVE,
-    Y_SHORT, glyph,
+    Loca, ON_CURVE, OVERLAP_SIMPLE, REPEAT, SHORT_LOCA, X_SAME_OR_POSITIVE, X_SHORT,
+    Y_SAME_OR_POSITIVE, Y_SHORT, glyph,
 };
 use super::super::super::tables::{Directory, Error, Reader, Result, Tag, slice, u16_at};
 use super::super::{Format, faces, format, open, unpack, unpackable};
-use super::{GLYF, HEAD, HHEA, HMTX, KNOWN, LOCA, SHORT_LOCA, components, reconstruct_glyf};
+use super::{GLYF, HEAD, HHEA, HMTX, KNOWN, LOCA, components, reconstruct_glyf};
 use crate::compress::{Limits, to_brotli};
 
 const DSIG: Tag = Tag::new(b"DSIG");

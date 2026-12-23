@@ -12,9 +12,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry as Slot;
 use std::ops::Range;
 
-use super::super::tables::glyf::{
-    ON_CURVE, OVERLAP_SIMPLE, REPEAT, X_SAME_OR_POSITIVE, X_SHORT, Y_SAME_OR_POSITIVE, Y_SHORT,
-};
+use super::super::tables::glyf::{self, Packed, push_header};
 use super::super::tables::{Error, Reader, Result, Tag, slice, u16_at};
 use super::{Decoded, Sfnt, Table, failed, wants, write};
 use crate::compress::{Brotli, Limits};
@@ -487,10 +485,6 @@ struct Rebuilt {
     x_mins: Vec<i16>,
 }
 
-/// The longest `glyf` that two-byte `loca` offsets, which count pairs of
-/// bytes, reach the end of.
-const SHORT_LOCA: usize = 2 * 0xffff;
-
 /// Whether the transformed `glyf` in `data` states four-byte `loca`
 /// offsets, as every `indexFormat` but 0 does (W3C WOFF2, 5.3). O(1).
 fn long_offsets(data: &[u8]) -> Result<bool> {
@@ -563,7 +557,7 @@ fn reconstruct_glyf(data: &[u8], loca_length: u32, limit: u64) -> Result<Rebuilt
     let mut glyf = Vec::with_capacity(bound as usize);
     let mut offsets = Vec::with_capacity(glyphs + 1);
     let mut x_mins = Vec::with_capacity(glyphs);
-    let mut points = Points::default();
+    let mut points = Packed::default();
     for glyph in 0..glyphs {
         offsets.push(glyf.len() as u32);
         let x_min = rebuild_glyph(&mut streams, glyph, &mut glyf, &mut points)?;
@@ -575,13 +569,7 @@ fn reconstruct_glyf(data: &[u8], loca_length: u32, limit: u64) -> Result<Rebuilt
         }
     }
     offsets.push(glyf.len() as u32);
-    let long = long || glyf.len() > SHORT_LOCA;
-    let loca = if long {
-        offsets.iter().flat_map(|at| at.to_be_bytes()).collect()
-    } else {
-        let halves = offsets.iter().map(|at| (at / 2) as u16);
-        halves.flat_map(u16::to_be_bytes).collect()
-    };
+    let (loca, long) = glyf::loca(&offsets, long);
     Ok(Rebuilt {
         glyf,
         loca,
@@ -667,34 +655,6 @@ fn triplet(flag: u8, reader: &mut Reader) -> Result<(i32, i32)> {
     Ok((delta(0, x), delta(1, y)))
 }
 
-/// A simple glyph's flags, one a point, and the bytes of its x and of its
-/// y coordinates.
-#[derive(Default)]
-struct Points {
-    flags: Vec<u8>,
-    x: Vec<u8>,
-    y: Vec<u8>,
-}
-
-/// Appends the coordinate that lies `delta` from the last point's to `out`
-/// in the fewest bytes, and returns its bits of the point's flag, of its
-/// axis's `short` and `same`. A delta past the 16 bits `glyf` holds is
-/// malformed. O(1).
-fn push_delta(out: &mut Vec<u8>, delta: i32, short: u8, same: u8) -> Result<u8> {
-    Ok(match delta {
-        0 => same,
-        -255..=255 => {
-            out.push(delta.unsigned_abs() as u8);
-            if delta > 0 { short | same } else { short }
-        }
-        _ => {
-            let delta = i16::try_from(delta).map_err(|_| Error::Malformed("WOFF2 point delta"))?;
-            out.extend(delta.to_be_bytes());
-            0
-        }
-    })
-}
-
 /// Writes `glyph`'s data to `glyf`, a simple glyph's points packed in
 /// `points` first, and returns its x minimum. O(p) for its p points, or
 /// its composite's bytes.
@@ -702,7 +662,7 @@ fn rebuild_glyph(
     streams: &mut Streams,
     glyph: usize,
     glyf: &mut Vec<u8>,
-    points: &mut Points,
+    points: &mut Packed,
 ) -> Result<i16> {
     let contours = streams.contours.i16()?;
     let explicit = bit(streams.box_bitmap, glyph);
@@ -716,13 +676,6 @@ fn rebuild_glyph(
             rebuild_simple(streams, contours, explicit, overlap, glyf, points)
         }
         _ => Err(Error::Malformed("WOFF2 contour count")),
-    }
-}
-
-/// Writes a glyph's header. O(1).
-fn push_header(glyf: &mut Vec<u8>, contours: i16, bounds: [i16; 4]) {
-    for value in [contours].iter().chain(&bounds) {
-        glyf.extend(value.to_be_bytes());
     }
 }
 
@@ -778,7 +731,7 @@ fn rebuild_simple(
     explicit: bool,
     overlap: bool,
     glyf: &mut Vec<u8>,
-    points: &mut Points,
+    points: &mut Packed,
 ) -> Result<i16> {
     let mut ends = Vec::with_capacity(contours as usize);
     let mut total = 0usize;
@@ -789,25 +742,17 @@ fn rebuild_simple(
         }
         ends.push(total);
     }
-    points.flags.clear();
-    points.x.clear();
-    points.y.clear();
+    points.clear();
     let (mut x, mut y) = (0i32, 0i32);
     let mut computed = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
     for _ in 0..total {
         let flag = streams.flags.u8()?;
         let (dx, dy) = triplet(flag, &mut streams.glyphs)?;
-        let x_bits = push_delta(&mut points.x, dx, X_SHORT, X_SAME_OR_POSITIVE)?;
-        let y_bits = push_delta(&mut points.y, dy, Y_SHORT, Y_SAME_OR_POSITIVE)?;
+        points.push([dx, dy], flag & 0x80 == 0)?;
         // 65.535 deltas of 16 bits sum within 32.
         (x, y) = (x + dx, y + dy);
         let [x_min, y_min, x_max, y_max] = computed;
         computed = [x_min.min(x), y_min.min(y), x_max.max(x), y_max.max(y)];
-        let on = if flag & 0x80 == 0 { ON_CURVE } else { 0 };
-        points.flags.push(on | x_bits | y_bits);
-    }
-    if let (true, Some(first)) = (overlap, points.flags.first_mut()) {
-        *first |= OVERLAP_SIMPLE;
     }
     let length = u255(&mut streams.glyphs)?;
     let instructions = streams.instructions.bytes(usize::from(length))?;
@@ -820,24 +765,7 @@ fn rebuild_simple(
         // the x minimum places the outline at its side bearing.
         computed.map(|value| value as i16)
     };
-    push_header(glyf, contours, bounds);
-    for &end in &ends {
-        glyf.extend(((end as u16).wrapping_sub(1)).to_be_bytes());
-    }
-    glyf.extend(length.to_be_bytes());
-    glyf.extend(instructions);
-    // A flag and the count of its repeats, up to 255, take two bytes.
-    // Two equal flags stay apart: as long, and read in fewer steps.
-    let runs = points.flags.chunk_by(|a, b| a == b);
-    for run in runs.flat_map(|run| run.chunks(256)) {
-        if run.len() > 2 {
-            glyf.extend([run[0] | REPEAT, (run.len() - 1) as u8]);
-        } else {
-            glyf.extend(run);
-        }
-    }
-    glyf.extend(&points.x);
-    glyf.extend(&points.y);
+    points.write(glyf, bounds, &ends, overlap, instructions);
     Ok(bounds[0])
 }
 
