@@ -14,7 +14,7 @@ use super::faces::Span;
 use super::itemize::Itemizer;
 use super::line::{self, Row, Segment};
 use super::shaped::{
-    Frame, Item, ScriptMetrics, Shapes, Source, dominant, is_break, length, on_grid,
+    BOX, Frame, Item, ScriptMetrics, Shapes, Source, dominant, is_break, length, on_grid,
 };
 use super::tabs::TabStops;
 use super::tree::Extent;
@@ -134,8 +134,16 @@ impl Paragraph {
         let last = spans.partition_point(|span| span.end < text.len());
         let mut styles = spans.iter().take(last + 1).map(|span| &span.styled.style);
         let spaced = styles.clone().any(|style| style.letter_spacing != 0.0);
+        let boxed = styles.clone().any(|style| style.inline_box.is_some());
         let chinese_or_japanese = styles.all(|style| has_language(&style.language, &["zh", "ja"]));
-        let flags = breaking::flags(text, chinese_or_japanese);
+        let mut flags = breaking::flags(text, chinese_or_japanese);
+        if boxed {
+            // No character before a box joins it, as a prepended mark does the
+            // character after it (UAX #29, GB9b).
+            for (at, _) in text.match_indices(BOX) {
+                flags[at] |= GRAPHEME;
+            }
+        }
         let items = itemizer.items(text, &spans, &bidi.levels, &flags);
         let source = Source {
             text: text.into(),

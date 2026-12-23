@@ -2846,6 +2846,9 @@ fn a_box_breaks_reorders_and_widens_as_unicode_and_css_say() {
         (boxes(&hebrew), lefts(&hebrew)),
         (vec![vec![(2, 1.0, 2.0)]], vec![vec![0.0, 3.0]])
     );
+    // An Arabic number sign, which joins the character after it (UAX #29,
+    // GB9b), leaves it alone.
+    assert_eq!(boxes(&layout("\u{600}\u{fffc}")), [[(2, 1.0, 2.0)]]);
     let within = layout("a \u{5d0}\u{fffc}\u{5d1}");
     assert_eq!(
         visual(&within, "a \u{5d0}\u{fffc}\u{5d1}"),
