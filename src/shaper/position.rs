@@ -152,8 +152,11 @@ fn pair(
     let fields = [4, 6].map(|at| word(table, at).unwrap_or(0));
     let behind = at + width(fields[0]);
     let first = Value::read(job, parent, fields[0], at).ok_or(saw)?;
-    let other = Value::read(job, parent, fields[1], behind).ok_or(saw)?;
     let both = width(fields[1]) != 0;
+    let other = match both {
+        true => Value::read(job, parent, fields[1], behind).ok_or(saw)?,
+        false => Value::default(),
+    };
     if both || first.counts {
         job.row.took(place, second + usize::from(both));
     }
@@ -377,6 +380,7 @@ pub(super) fn width(fields: usize) -> usize {
 }
 
 /// A value record.
+#[derive(Default)]
 struct Value {
     /// To the offsets along and across the line, and to the advance.
     added: [i32; 3],
@@ -390,31 +394,31 @@ impl Value {
     /// The value of `fields` at `at` of `parent`, from whose start its offsets
     /// count (P1, P2). O(1).
     fn read(job: &Job, parent: &[u8], fields: usize, mut at: usize) -> Option<Value> {
-        let mut value = Value {
-            added: [0; 3],
-            counts: false,
-            sized: false,
-        };
-        let mut left = fields & 0xFF;
-        while left != 0 {
-            let field = left.trailing_zeros() as usize;
-            left &= left - 1;
-            let number = word(parent, at)? as i16;
-            // The advance across the line doesn't count, nor does its table.
-            if number != 0 && field % 4 != 3 {
-                let (added, counts) = match field {
-                    0..4 => (number.into(), true),
-                    _ => {
-                        let (delta, sized) = device(job, parent, at);
-                        value.sized |= sized;
-                        (whole(delta), device_counts(job, sized))
-                    }
-                };
-                value.counts |= counts;
-                let sum = &mut value.added[field % 4];
-                *sum = sum.wrapping_add(added);
+        let mut value = Value::default();
+        for (field, added) in value.added.iter_mut().enumerate() {
+            if fields >> field & 1 != 0 {
+                let number = word(parent, at)? as i16;
+                *added = number.into();
+                value.counts |= number != 0;
+                at += 2;
             }
-            at += 2;
+        }
+        if fields & 0xF0 == 0 {
+            return Some(value);
+        }
+        // The advance across the line doesn't count, nor does its table.
+        at += 2 * (fields >> 3 & 1);
+        for (field, added) in value.added.iter_mut().enumerate() {
+            if fields >> field & 0x10 != 0 {
+                if word(parent, at)? != 0 {
+                    let (delta, sized) = device(job, parent, at);
+                    *added = added.wrapping_add(whole(delta.unwrap_or(0.0)));
+                    // To C5 one that counts isn't 0, whatever it adds.
+                    value.counts |= delta.is_some();
+                    value.sized |= sized;
+                }
+                at += 2;
+            }
         }
         Some(value)
     }
@@ -431,17 +435,21 @@ impl Value {
 }
 
 /// What the device or variation index table adds in this run that the offset at
-/// `at` of `parent` leads to, and whether it asks for a size. One that doesn't
-/// lie inside whole adds nothing (T2). O(regions of its delta).
-fn device(job: &Job, parent: &[u8], at: usize) -> (f32, bool) {
-    if word(parent, at) == Some(0) {
-        return (0.0, false);
-    }
+/// `at` of `parent` leads to, `None` if tables of its kind don't count (P2),
+/// and whether it asks for a size. One that doesn't lie inside whole adds 0
+/// (T2). O(axes + regions of its delta).
+fn device(job: &Job, parent: &[u8], at: usize) -> (Option<f32>, bool) {
     let table = linked(parent, at);
     let sized = word(table, 4) != Some(0x8000);
-    let is_whole = device_size(table).is_some_and(|size| size <= table.len());
-    if !is_whole || !device_counts(job, sized) {
-        return (0.0, sized);
+    let counts = match sized {
+        true => job.run.size != 0,
+        false => job.instance.coords().iter().any(|&coord| coord != 0),
+    };
+    if !counts {
+        return (None, sized);
+    }
+    if device_size(table).is_none_or(|size| size > table.len()) {
+        return (Some(0.0), sized);
     }
     let store = job.gdef.store.and_then(|store| Store::new(store).ok());
     let em = job.instance.face().units_per_em();
@@ -449,16 +457,7 @@ fn device(job: &Job, parent: &[u8], at: usize) -> (f32, bool) {
     let delta = device_delta(table, job.run.size, em, store.as_ref(), scalars);
     let (delta, regions) = delta.unwrap_or_default();
     job.work.pass(regions as u64);
-    (delta, sized)
-}
-
-/// Whether device tables, or if not `sized` variation index tables, count in
-/// this run (P2). To C5 one that counts isn't 0, whatever it adds.
-fn device_counts(job: &Job, sized: bool) -> bool {
-    match sized {
-        true => job.run.size != 0,
-        false => job.instance.coords().iter().any(|&coord| coord != 0),
-    }
+    (Some(delta), sized)
 }
 
 /// The point of the anchor that the offset at `at` of `parent` leads to, or
@@ -476,8 +475,8 @@ fn anchor(job: &Job, parent: &[u8], at: usize) -> Option<[f32; 2]> {
     match size {
         _ if anchor.len() < size => None,
         10 => Some([
-            point[0] + device(job, anchor, 6).0,
-            point[1] + device(job, anchor, 8).0,
+            point[0] + device(job, anchor, 6).0.unwrap_or(0.0),
+            point[1] + device(job, anchor, 8).0.unwrap_or(0.0),
         ]),
         _ => Some(point),
     }
