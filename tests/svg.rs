@@ -749,7 +749,7 @@ const STROKE_MARGIN: u64 = 62;
 
 /// The margin every picture keeps under [`paint::max_work`] of its size
 /// up to 1.024 px, the least measured, rounded down.
-const PICTURE_MARGIN: u64 = 24;
+const PICTURE_MARGIN: u64 = 36;
 
 /// The greatest share of its limit a stroke or a picture takes at each of
 /// [`MARGIN_SIZES`], in 2⁻²⁰, and where.
