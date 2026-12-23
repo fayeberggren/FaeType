@@ -7,8 +7,9 @@
 //! checks that the decoder returns without panicking, produces no more
 //! than its limits allow, and, for the streaming decoders, gives the same
 //! result decoding the input whole and in pieces. A failure prints the
-//! decoder and iteration, which reproduce its input. A corpus that is
-//! absent prints "not run".
+//! decoder and iteration, which reproduce its input. Both encoders write
+//! streams of mutated files that decode to these. A corpus that is absent
+//! prints "not run".
 
 mod common;
 #[path = "common/random.rs"]
@@ -19,7 +20,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use faetype::compress::{Brotli, Error, Inflate, Limits, Progress, crc32};
+use faetype::compress::{Brotli, Error, Inflate, Limits, Progress, crc32, to_brotli, to_zlib};
 use faetype::image::part::Part;
 use faetype::image::{self, Form, MAX_WORK, Size, Work, jpeg, png};
 
@@ -247,7 +248,28 @@ fn check_image(
     }
 }
 
-/// Fuzzes every decoder. O(iterations × input) per decoder.
+/// The most of an input that is compressed, to keep iterations quick.
+const MAX_SOURCE: usize = 4 << 10;
+
+/// What the encoders write of `input` decodes to it. O(input).
+fn check_encoders(input: &[u8]) {
+    let input = &input[..input.len().min(MAX_SOURCE)];
+    let (mut zlib, mut brotli) = (Inflate::zlib(LIMITS), Brotli::new(LIMITS));
+    let decoders: [(Decompress, Vec<u8>); 2] = [
+        (Box::new(move |i, o| zlib.decompress(i, o)), to_zlib(input)),
+        (
+            Box::new(move |i, o| brotli.decompress(i, o)),
+            to_brotli(input),
+        ),
+    ];
+    for (decompress, written) in decoders {
+        let (output, done) = stream(decompress, &written, None).unwrap();
+        assert!(done && output == input);
+    }
+}
+
+/// Fuzzes every decoder, and the encoders together. O(iterations × input) for
+/// each.
 fn main() -> ExitCode {
     // Panics are caught and reported with their iteration.
     std::panic::set_hook(Box::new(|_| {}));
@@ -305,13 +327,14 @@ fn main() -> ExitCode {
     });
     match brotli {
         Some(seeds) => {
+            failures.extend(fuzz("encoders", &seeds, |input, _| check_encoders(input)));
             failures.extend(fuzz("brotli", &seeds, |input, random| {
                 check_stream(input, random, || {
                     let mut decoder = Brotli::new(LIMITS);
                     Box::new(move |i, o| decoder.decompress(i, o))
                 })
             }));
-            runs += 1;
+            runs += 2;
         }
         None => not_run.push("target/data/brotli"),
     }
@@ -340,7 +363,7 @@ fn main() -> ExitCode {
         println!("codec_fuzz: FAILED {failure}");
     }
     println!(
-        "codec_fuzz: {} decoders, {} iterations each, {} failed",
+        "codec_fuzz: {} checks, {} iterations each, {} failed",
         number(runs),
         number(ITERATIONS),
         number(failures.len())

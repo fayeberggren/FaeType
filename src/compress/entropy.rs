@@ -44,18 +44,48 @@ fn log2(n: u32) -> u32 {
 
 /// About what symbols that occur `counts` times take with a code of their
 /// own, which is written first, in [`BIT`]s: their entropy, and for the code
-/// 60 bits and 2,5 for each symbol that occurs. O(s) for s symbols.
+/// 60 bits and 2,5 for each symbol that occurs, or 4 bits and 10 for each
+/// where that is less. O(s) for s symbols.
 pub(super) fn price(counts: &[u32]) -> u64 {
-    let (mut total, mut used, mut sum) = (0, 0, 0);
+    let mut tally = Tally::default();
     for &count in counts.iter().filter(|&&count| count > 0) {
-        total += count;
-        used += 1;
-        sum += u64::from(count) * u64::from(log2(count));
+        tally.add(0, count);
     }
-    if used == 0 {
-        return 0;
+    tally.price()
+}
+
+/// What the [`price`] of counts follows from.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Tally {
+    total: u32,
+    /// The symbols that occur.
+    used: u32,
+    /// Each count times its logarithm.
+    sum: u64,
+}
+
+impl Tally {
+    /// Counts a symbol `more` times, `before` times so far. O(1).
+    #[inline]
+    pub(super) fn add(&mut self, before: u32, more: u32) {
+        let product = |count: u32| match count {
+            0 => 0,
+            _ => u64::from(count) * u64::from(log2(count)),
+        };
+        self.total += more;
+        self.used += u32::from(before == 0);
+        self.sum += product(before + more) - product(before);
     }
-    (60 + 5 * used / 2) * u64::from(BIT) + u64::from(total) * u64::from(log2(total)) - sum
+
+    /// O(1).
+    pub(super) fn price(&self) -> u64 {
+        if self.used == 0 {
+            return 0;
+        }
+        let code = (60 + 5 * self.used / 2).min(4 + 10 * self.used);
+        let code = u64::from(code) * u64::from(BIT);
+        code + u64::from(self.total) * u64::from(log2(self.total)) - self.sum
+    }
 }
 
 /// What each symbol costs, in [`FINE`]s, in a code for symbols that occur
@@ -87,6 +117,16 @@ pub(super) fn smoothed(counts: &[u32]) -> Vec<u32> {
     }
     // Repeats of repeats, each with so many extra bits, make any count.
     let repeats = |n: usize, bits: u32| (n - 2).ilog2() / bits + 1;
+    // What a run of symbols that occur takes for its lengths, and log2 of how
+    // many it has.
+    let run = |n: usize| {
+        let half_bits = match n {
+            ..4 => 3 + 5 * n as u32,
+            _ => 8 + 10 * repeats(n - 1, 2),
+        };
+        (half_bits, log2(n.max(1) as u32))
+    };
+    let runs: [(u32, u32); RUN + 1] = std::array::from_fn(run);
     // The least that the symbols up to each take, and where the last run of
     // them starts; what all would take alike left out.
     let mut best = vec![(0, 0)];
@@ -98,19 +138,14 @@ pub(super) fn smoothed(counts: &[u32]) -> Vec<u32> {
             if total > 0 && n > RUN {
                 break;
             }
-            let half_bits = match (total, n) {
+            let (half_bits, each) = match (total, n) {
                 // Those after the last length are not written.
-                (0, _) if end == counts.len() => 0,
-                (0, ..3) => 4 * n as u32,
-                (0, _) => 10 * repeats(n, 3),
-                (_, ..4) => 8 + 5 * (n as u32 - 1),
-                _ => 8 + 10 * repeats(n - 1, 2),
+                (0, _) if end == counts.len() => (0, 0),
+                (0, ..3) => (4 * n as u32, 0),
+                (0, _) => (10 * repeats(n, 3), 0),
+                _ => (runs[n].0, i64::from(runs[n].1) - i64::from(log2(total))),
             };
-            let mut cost = i64::from(half_bits) * i64::from(BIT / 2);
-            if total > 0 {
-                let each = i64::from(log2(n as u32)) - i64::from(log2(total));
-                cost += i64::from(total) * each;
-            }
+            let cost = i64::from(half_bits) * i64::from(BIT / 2) + i64::from(total) * each;
             least = least.min((best[start].0 + cost, start));
         }
         best.push(least);
@@ -144,9 +179,11 @@ mod tests {
             let exact = f64::from(n).log2() * f64::from(BIT);
             assert!((f64::from(log2(n)) - exact).abs() < 3.0, "log2({n})");
         }
-        // Two bits a symbol, and the code.
-        let bits = 60 + 10 + 2 * 400;
+        // Two bits a symbol, and then four, and the code.
+        let bits = 4 + 40 + 2 * 400;
         assert_eq!(price(&[100, 0, 100, 100, 100]), bits * u64::from(BIT));
+        let bits = 60 + 40 + 4 * 1600;
+        assert_eq!(price(&[100; 16]), bits * u64::from(BIT));
         assert_eq!(price(&[0; 5]), 0);
         // Of 2 × 4 + 4 halves, 1, 7, 1 and 3.
         let costs = [1.0, 7.0, 1.0, 3.0].map(|n: f64| ((12.0 / n).log2() * f64::from(FINE)) as u32);

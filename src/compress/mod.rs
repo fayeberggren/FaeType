@@ -2,7 +2,7 @@
 //! (`docs/codecs.md`): DEFLATE with its zlib and gzip wrappers, and
 //! Brotli; CRC-32 and Adler-32, which those formats check; and SHA-256.
 //!
-//! [`to_zlib`] compresses.
+//! [`to_zlib`] and [`to_brotli`] compress.
 //!
 //! [`Inflate`] and [`Brotli`] decode over caller-provided buffers: each
 //! `decompress(input, output)` call takes the next input bytes and the free
@@ -25,7 +25,7 @@ mod window;
 
 use std::fmt;
 
-pub use brotli::Brotli;
+pub use brotli::{Brotli, to_brotli};
 pub use checksum::{adler32, crc32};
 pub use deflate::to_zlib;
 pub use inflate::Inflate;

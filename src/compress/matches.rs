@@ -211,6 +211,10 @@ pub(super) mod tests {
         for length in (1..20).chain(250..270).chain(510..525) {
             samples.push([vec![9; length], random(length as u32, 256, 9)].concat());
         }
+        // A long match that starts within a copy from elsewhere.
+        let (before, long) = (random(7, 256, 60), random(8, 256, 3000));
+        let parts = [&before, &long[..100], &random(9, 256, 50), &long];
+        samples.push([&parts.concat(), &random(10, 256, 50)[..], &before, &long].concat());
         // Up to 100 stretches of bytes of their own.
         let stretch = |i: u32| {
             random(i + 1, 2 + i % 40, 700)

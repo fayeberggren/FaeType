@@ -55,25 +55,42 @@ bit.
 
 ### Encoders
 
-`to_zlib` turns its input into literals, bytes written as they are, and copies of
-earlier bytes, in three steps:
+`to_zlib` and `to_brotli` each turn their input into literals, bytes written as
+they are, and copies of earlier bytes, in three steps:
 
 1. **Matches.** The positions that start with the same two bytes form a binary
    tree. A search at most 32 deep finds, for each length, the nearest earlier
    place with the same bytes. A match of 256 bytes or more is taken whole.
-2. **Choice.** The literals and copies are the shortest path through 128 KiB,
-   where each step costs the bits that its symbols take. A first path goes by
-   guessed costs, and a second one by those of the codes that the first one leads
-   to.
-3. **Codes.** Stretches with alike statistics share a prefix code. Code lengths
-   are the best that their limit allows (package-merge), for counts that are
-   first levelled wherever equal lengths, which take fewer bits to write, save
-   more than they cost.
+2. **Choice.** The literals and copies are the shortest path through 128 KiB for
+   DEFLATE and 1 MiB for Brotli, where each step costs the bits that its symbols
+   take. A first path goes by guessed costs, and a second one by those of the
+   codes that the first one leads to. In Brotli a copy from one of the last four
+   distances takes fewer bits, so the search keeps the cheapest ways to each
+   position, each with another last distance: two for the first path and eight for
+   the second.
+3. **Codes.** Stretches with alike statistics share a prefix code, and in Brotli
+   so do contexts. Code lengths are the best that their limit allows
+   (package-merge), for counts that are first levelled wherever equal lengths,
+   which take fewer bits to write, save more than they cost.
 
-It takes O(n) for n bytes, about 2.000 instructions for each byte of a font.
-Costs are integers, so the same input gives the same bytes on every machine. The
-zlib streams of 415 font tables take 4,9 % less than `gzip -9` 1.15 makes of
-them.
+Both take O(n) for n bytes. Of a font's bytes, each takes `to_brotli` about
+5.500 instructions and `to_zlib` 1.600. The slowest data found, random bytes of
+two values, takes 27.000 with Brotli. Costs are integers, so the same input gives
+the same bytes on every machine.
+
+| Written | Compared with | Size |
+|---|---|---|
+| zlib streams of the 182 tables of the fonts in `tests/fonts/` and of Noto Sans, Noto Sans Devanagari, Noto Nastaliq Urdu, DejaVu Sans, Liberation Sans, Cantarell, and Nimbus Roman | `gzip -9` 1.15 | 4,7 % smaller in all, without the wrappers |
+
+Brotli has more ways to code data than `to_brotli` uses. These are the ones it
+leaves out, with what they would save:
+
+| Never written | Would save |
+|---|---|
+| Words of the static dictionary | 0,06 % of the installed fonts, and 2 % of the one with most of them. A small test font that is mostly licence text would shrink by 16 % |
+| Context modes but the one for signed numbers | Nothing in fonts, and 1 % of text |
+| Direct distance codes | 0,05 % |
+| Uncompressed metablocks | Up to 70 bytes of a few thousand that nothing shortens, and 16 of each MiB of them |
 
 ## Images
 
@@ -193,6 +210,8 @@ from. The images and streams of other projects serve as data only.
   compression-level images, `gzip` output at every level, and the google/brotli
   `tests/testdata` corpus, since the RFCs carry no test vectors. Streams are
   also split at every byte boundary, and bombs must stop at the limit.
+- **Encoders:** what they write of the same files decodes to these and takes no
+  more than `gzip -9`.
 - **PNG:** the PngSuite images against reference pixels, which libpng decoded
   once without gamma correction and the repository holds. PngSuite has no
   `cICP` images, so `cICP` selection is checked against synthetic chunks. The
@@ -208,6 +227,6 @@ from. The images and streams of other projects serve as data only.
   four-component output by R = C·K / 255 on the stored values, as FæType does
   for the Adobe-marked files that these corpora hold. Corrupt and truncated
   streams fail without reading out of bounds.
-- **Fuzzing:** a seeded mutation loop over the test corpora runs every decoder a
+- **Fuzzing:** a seeded mutation loop over the test corpora runs every codec a
   fixed number of times, in a `harness = false` test, since FæType depends on no
   crates. Inputs that crashed a decoder stay as regression tests.

@@ -1,10 +1,11 @@
-//! The decoders of `src/compress/` against the corpora that
+//! The codecs of `src/compress/` against the corpora that
 //! `tools/fetch-data.sh` writes into `target/data/`: the zlib streams of
 //! PngSuite's compression-level images, `gzip -1` to `-9` of the other
 //! fetched files, and google/brotli's `tests/testdata`. Each stream decodes
 //! whole, with its input cut into pieces, one byte at a time for streams up
-//! to 64 KiB, and with its output offered in pieces. A corpus that is
-//! absent prints "not run".
+//! to 64 KiB, and with its output offered in pieces. The encoders compress
+//! those files again, to no more than `gzip -9` gives, and Brotli to less
+//! than zlib. A corpus that is absent prints "not run".
 
 mod common;
 
@@ -12,7 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use faetype::compress::{Brotli, Error, Inflate, Limits, Progress};
+use faetype::compress::{Brotli, Error, Inflate, Limits, Progress, to_brotli, to_zlib};
 
 use common::number;
 
@@ -258,6 +259,61 @@ fn brotli_streams(data: &Path, report: &mut Report) {
     }
 }
 
+/// The largest file that is compressed, to keep the suite quick.
+const MAX_SOURCE: usize = 1 << 20;
+
+/// The sources of the `gzip -9` streams, compressed by both encoders: each
+/// decodes to itself, and all together take no more than those streams, less
+/// with Brotli. O(n) for n bytes of sources, by the encoders' work for each.
+fn encoders(data: &Path, report: &mut Report) {
+    let dir = data.join("gzip");
+    if !dir.join(".done").is_file() {
+        return;
+    }
+    let mut sizes = [0; 3];
+    for path in files(&dir) {
+        let Some(name) = path.to_str().and_then(|name| name.strip_suffix(".9.gz")) else {
+            continue;
+        };
+        let source = fs::read(data.join(&name[dir.to_str().unwrap().len() + 1..])).unwrap();
+        if source.len() > MAX_SOURCE {
+            continue;
+        }
+        let streams = [to_zlib(&source), to_brotli(&source)];
+        let mut decoders = (Inflate::zlib(UNLIMITED), Brotli::new(UNLIMITED));
+        let capacity = source.len() + 1;
+        let decoded = [
+            decode(
+                |i, o| decoders.0.decompress(i, o),
+                &streams[0],
+                capacity,
+                Feed::Whole,
+            ),
+            decode(
+                |i, o| decoders.1.decompress(i, o),
+                &streams[1],
+                capacity,
+                Feed::Whole,
+            ),
+        ];
+        for (decoded, encoder) in decoded.into_iter().zip(["to_zlib", "to_brotli"]) {
+            let same = decoded.and_then(|output| match output == source {
+                true => Ok(()),
+                false => Err("output differs".into()),
+            });
+            report.check(format!("{encoder} of {name}"), same);
+        }
+        sizes[0] += fs::metadata(&path).unwrap().len() as usize;
+        sizes[1] += streams[0].len();
+        sizes[2] += streams[1].len();
+    }
+    let smaller = match sizes.is_sorted_by(|a, b| a > b) {
+        true => Ok(()),
+        false => Err(format!("gzip -9, zlib, and Brotli: {sizes:?} bytes")),
+    };
+    report.check("the encoders' sizes", smaller);
+}
+
 /// Runs every corpus. O(n) for n bytes of the corpora.
 fn main() -> ExitCode {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/data");
@@ -269,6 +325,7 @@ fn main() -> ExitCode {
     zlib_streams(&data, &mut report);
     gzip_streams(&data, &mut report);
     brotli_streams(&data, &mut report);
+    encoders(&data, &mut report);
     for input in &report.not_run {
         println!("compression: not run: {input} is absent; tools/fetch-data.sh fetches it");
     }

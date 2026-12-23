@@ -11,6 +11,8 @@
 //! calls.
 
 mod dictionary;
+mod encode;
+pub use encode::to_brotli;
 #[cfg(test)]
 mod tests;
 
@@ -150,6 +152,10 @@ fn literal_context(mode: u8, p1: u8, p2: u8) -> usize {
         _ => ((LUT2[p1 as usize] << 3) | LUT2[p2 as usize]) as usize,
     }
 }
+
+/// Section 4: the last four distances at the start of a stream, the latest
+/// first.
+const FIRST_DISTANCES: [u32; 4] = [4, 11, 15, 16];
 
 /// The literal, insert-and-copy, and distance block categories.
 const LITERAL: usize = 0;
@@ -366,7 +372,7 @@ impl Brotli {
             modes: Vec::new(),
             map_runs: 0,
             map_code: Table::new(),
-            distances: [4, 11, 15, 16],
+            distances: FIRST_DISTANCES,
             p1: 0,
             p2: 0,
             insert: 0,
@@ -765,14 +771,8 @@ impl Brotli {
     /// Reads the extra bits of the distance code `code` and gives the
     /// distance they stand for together (section 4). O(1).
     fn distance(&self, code: u32, input: &mut Input) -> Result<u32, Stop> {
-        const NEAR: [i32; 6] = [-1, 1, -2, 2, -3, 3];
-        if code < 4 {
-            return Ok(self.distances[code as usize]);
-        }
         if code < 16 {
-            let near = code as usize - 4;
-            let distance = self.distances[near / 6].checked_add_signed(NEAR[near % 6]);
-            let distance = distance.filter(|&distance| distance > 0);
+            let distance = short_distance(&self.distances, code);
             return distance.ok_or(corrupt("distance short code below 1"));
         }
         let Some(code) = code.checked_sub(16 + self.direct) else {
@@ -865,6 +865,19 @@ fn after_map(category: usize) -> State {
             index: 0,
         }
     }
+}
+
+/// The distance that the short code `code` < 16 gives after the last four
+/// distances, the latest first, unless it is below 1 (section 4). O(1).
+#[inline]
+fn short_distance(last: &[u32; 4], code: u32) -> Option<u32> {
+    const NEAR: [i32; 6] = [-1, 1, -2, 2, -3, 3];
+    if code < 4 {
+        return Some(last[code as usize]);
+    }
+    let near = code as usize - 4;
+    let distance = last[near / 6].checked_add_signed(NEAR[near % 6]);
+    distance.filter(|&distance| distance > 0)
 }
 
 /// Reads section 9.1's window bits, 10 to 24. O(1).

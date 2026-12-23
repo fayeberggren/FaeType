@@ -132,9 +132,9 @@ full reset leaves freed video memory uncleared until a reboot.
 |---|---|---|
 | Unit tests (`src/`) | Each module's behaviour ([below](#unit-tests)) | `tests/fonts/`, and `harfbuzz`, `katex`, and `ucd` where the [Test data](#test-data) table names a unit test |
 | `tests/unicode.rs` | `src/unicode/` against the conformance files of the Unicode Character Database (UCD) | `ucd` |
-| `tests/compression.rs` | DEFLATE, zlib, gzip, and Brotli streams, whole and in pieces | `pngsuite`, `brotli`, the derived `gzip` streams |
+| `tests/compression.rs` | DEFLATE, zlib, gzip, and Brotli streams, whole and in pieces, and that the encoders' streams decode and are no larger than `gzip -9`'s | `pngsuite`, `brotli`, the derived `gzip` streams |
 | `tests/images.rs` | PNG and JPEG decoding against reference pixels | `pngsuite` with `tests/data/pngsuite-rgba.gz`, `libjpeg-turbo`, `jpeg-decoder`, the derived `djpeg` references |
-| `tests/codec_fuzz.rs` | Every decoder on mutated input, from fixed seeds and for a fixed number of iterations each | The codec corpora |
+| `tests/codec_fuzz.rs` | Every codec on mutated input, from fixed seeds and for a fixed number of iterations each | The codec corpora |
 | `tests/outlines.rs` | Outlines, advances, and vertical origins against HarfBuzz, the overlap test against a brute-force test, WOFF and WOFF2 against their TTF builds, and `CFF ` tables alone against their OTFs. The limits on real glyphs ([below](#real-fonts-against-the-limits)) | `harfbuzz`, `katex`, the derived `outlines`, `tests/fonts/`, `color-fonts`, `noto-emoji`, `stix-two`, `lm-math` |
 | `tests/raster.rs` | CPU coverage against the exact area that the same lines fill of each pixel ([below](#rasters-against-the-exact-area)) | `harfbuzz`, `katex`, `color-fonts`, `noto-emoji`, `noto`, `noto-cjk`, `tests/fonts/` |
 | `tests/golden/` | The pixels of every glyph of a pinned corpus against recorded hashes, and fonts with their hinting instructions against the same fonts without them ([below](#golden-coverage)) | `harfbuzz`, `katex`, `stix-two`, `lm-math`, `noto`, `noto-cjk`, `source-sans`, `noto-emoji`, `color-fonts`, `tests/fonts/`, `tests/data/golden.txt` |
