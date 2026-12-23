@@ -521,6 +521,24 @@ face("nested-endless-positions", { GPOS = F.layout({ { "ss01", 0, 1 } }, {
 }) })
 case("ab", on "ss01", "[a=0+610|b=1+620]", "the call past the last level does nothing, and the run goes on (N9)")
 
+note "[W3] letters of 200 glyphs, whose marks 60 lookups pass over again and again, as in fonts for Duployan: the work of real fonts is no reason to stop, so the last lookup still turns each x0 into x1"
+do
+  local parts = {}
+  for i = 0, 199 do parts[i + 1] = i % 15 == 0 and "x0" or "m" end
+  local lookups = { { F.multiple { a = parts } } }
+  for _ = 1, 60 do
+    local subtables = { flag = 8 }
+    for i = 1, 16 do subtables[i] = F.chain(6, {}, { "x0" }, { "x0", "x0", "b" }, {}) end
+    lookups[#lookups + 1] = subtables
+  end
+  lookups[#lookups + 1] = { F.multiple { m = {} } }
+  lookups[#lookups + 1] = { F.single { x0 = "x1" } }
+  local feature = { "ccmp" }
+  for i = 1, #lookups do feature[i + 1] = i - 1 end
+  face("letters-of-many-marks", { GDEF = marks, GSUB = F.layout({ feature }, lookups) })
+end
+case("aaaaaaa", "--no-positions")
+
 group "engine-faetype"
 ------------------------------------------------------------------------
 local KEPT = "no glyph is lost, and marks still go to their seats (W4)"

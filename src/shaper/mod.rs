@@ -370,6 +370,18 @@ enum Seen {
     },
 }
 
+impl Seen {
+    /// The glyph, if the feature is on there (S4).
+    fn taken(self) -> Option<Place> {
+        match self {
+            Seen::At {
+                place, on: true, ..
+            } => Some(place),
+            _ => None,
+        }
+    }
+}
+
 /// What a try of a lookup at a glyph did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Tried {

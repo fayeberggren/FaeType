@@ -9,7 +9,7 @@
 use std::ops::{Index, Range};
 
 use super::work::Work;
-use super::{Home, Place, Record, Seen, UNKNOWN, View, hidden, history};
+use super::{Home, Place, Record, Saw, Seen, UNKNOWN, View, hidden, history};
 use crate::tables::layout::{Gdef, glyph_class};
 
 /// A run's glyphs in the order of the lookups.
@@ -103,37 +103,71 @@ impl<'a> Row<'a> {
     }
 
     /// The first glyph behind `from` that the flags don't pass over, if it lies
-    /// in the same syllable where the view asks for that (S7). O(passed over).
+    /// in the same syllable where the view asks for that (S7). O(passed over), as
+    /// all of these, and charged.
     #[inline]
     pub fn next(&self, from: Place, view: &View) -> Seen {
-        self.first_seen(from, view, from + 1..self.stretch.end)
+        self.first_seen(from, view, from + 1..self.stretch.end, false)
     }
 
     /// The first one before `from`, as [`Row::next`].
     #[inline]
     pub fn before(&self, from: Place, view: &View) -> Seen {
-        self.first_seen(from, view, (self.stretch.start..from).rev())
+        self.first_seen(from, view, (self.stretch.start..from).rev(), false)
     }
 
-    /// The first of `places`, those on one side of `from`. O(passed over).
+    /// As [`Row::next`], but also past those that may be stepped over, as nothing
+    /// particular is asked for (S5).
+    pub fn nearest_behind(&self, from: Place, view: &View) -> Seen {
+        self.first_seen(from, view, from + 1..self.stretch.end, true)
+    }
+
+    /// The nearest one before `from`, as [`Row::nearest_behind`].
+    pub fn nearest_before(&self, from: Place, view: &View) -> Seen {
+        self.first_seen(from, view, (self.stretch.start..from).rev(), true)
+    }
+
+    /// The first of `places`, those on one side of `from`, that isn't passed
+    /// over, nor `skipped` as one that may be stepped over.
     #[inline(always)]
-    fn first_seen(&self, from: Place, view: &View, places: impl Iterator<Item = Place>) -> Seen {
+    fn first_seen(
+        &self,
+        from: Place,
+        view: &View,
+        places: impl Iterator<Item = Place>,
+        skipped: bool,
+    ) -> Seen {
         for place in places {
             let record = &self[place];
             if view.inside && record.syllable != self[from].syllable {
                 break;
             }
+            self.work.pass(1);
             // Most lookups have no flags, and then nothing is passed over.
-            if view.flags == 0 || !view.passes(record) {
+            let passed = view.flags != 0 && view.passes(record);
+            let may_pass = view.may_pass(record);
+            if !passed && !(skipped && may_pass) {
                 return Seen::At {
                     place,
-                    may_pass: view.may_pass(record),
+                    may_pass,
                     on: view.is_on(record),
                 };
             }
-            self.work.pass(1);
         }
         Seen::End
+    }
+
+    /// How far a search behind `from` looked that found `seen`.
+    pub fn saw(&self, from: Place, view: &View, seen: Seen) -> Saw {
+        let behind = from + 1;
+        let direct = match seen {
+            Seen::At { place, .. } => place == behind,
+            Seen::End => {
+                behind >= self.stretch.end
+                    || view.inside && self[behind].syllable != self[from].syllable
+            }
+        };
+        if direct { Saw::Next } else { Saw::More }
     }
 
     /// The glyph that a mark is put on by a subtable of type 5, if
@@ -154,6 +188,7 @@ impl<'a> Row<'a> {
         self.stepped = place..mark;
         while place > self.stretch.start {
             place -= 1;
+            self.work.pass(1);
             let record = &self[place];
             if !view.is_on(record) {
                 return None;
@@ -758,6 +793,58 @@ mod tests {
         assert_eq!(row.before(1, &view), of(0, false, false));
         view.pass = hidden::ZWNJ;
         assert_eq!(row.next(0, &view), of(1, false, false));
+    }
+
+    #[test]
+    fn where_nothing_is_asked_for_hidden_glyphs_are_passed_over_too() {
+        let work = Work::of_run(9);
+        let row = row("a+m+b+", &work);
+        let marks = view(flag::IGNORE_MARKS, hidden::ZWJ);
+        let behind = [0, 1, 4].map(|from| row.nearest_behind(from, &marks));
+        assert_eq!(behind, [at(4), at(4), Seen::End]);
+        let before = [5, 4, 0].map(|from| row.nearest_before(from, &marks));
+        assert_eq!(before, [at(4), at(0), Seen::End]);
+        assert_eq!(row.nearest_behind(2, &view(0, 0)), at(3));
+    }
+
+    #[test]
+    fn a_search_tells_whether_it_looked_past_the_next_glyph() {
+        let work = Work::of_run(9);
+        let mut row = row("abmcm", &work);
+        row.set_syllable(3..5, 1, 1);
+        let mut marks = view(flag::IGNORE_MARKS, 0);
+        let saw = |view: &View| {
+            [0, 1, 2, 3, 4].map(|from| row.saw(from, view, row.next(from, view)) == Saw::Next)
+        };
+        assert_eq!(saw(&marks), [true, false, true, false, true]);
+        marks.inside = true;
+        assert_eq!(saw(&marks), [true, false, true, false, true]);
+        assert_eq!(row.next(2, &marks), Seen::End);
+    }
+
+    #[test]
+    fn a_search_is_charged_for_each_glyph_that_it_looks_at() {
+        let work = Work::of_run(9);
+        let cost = |search: &mut dyn FnMut()| {
+            let before = work.left();
+            search();
+            before - work.left()
+        };
+        let some = row("a++mb", &work);
+        let (all, marks) = (view(0, hidden::ZWJ), view(flag::IGNORE_MARKS, hidden::ZWJ));
+        assert_eq!(cost(&mut || _ = some.next(0, &all)), 1);
+        assert_eq!(cost(&mut || _ = some.next(2, &marks)), 2);
+        assert_eq!(cost(&mut || _ = some.nearest_behind(0, &marks)), 4);
+        assert_eq!(cost(&mut || _ = some.nearest_before(4, &marks)), 4);
+        assert_eq!(cost(&mut || _ = some.nearest_behind(4, &marks)), 0);
+        // The mark and the joiner, which the next mark then knows, and all four
+        // pieces.
+        let mut pieces = row("wxyz+mm", &work);
+        number_pieces(&mut pieces, "0123...");
+        for (mark, looks) in [(5, 5), (6, 5)] {
+            let mut seat = || assert_eq!(pieces.seat(mark, &all, true, |_| false), Some(0));
+            assert_eq!(cost(&mut seat), looks, "{mark}");
+        }
     }
 
     #[test]

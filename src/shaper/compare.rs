@@ -4,7 +4,6 @@
 use std::mem::take;
 use std::ops::RangeInclusive;
 
-use super::row::Row;
 use super::work::Work;
 use super::{Form, Job, Place, Saw, Seen, View};
 use crate::tables::layout::{class, coverage};
@@ -308,11 +307,19 @@ impl<'a> Rules<'a> {
             };
             if let Some((side, number)) = rule.asks(1) {
                 let (view, by) = (views[side as usize], self.by[side as usize]);
-                let nearest = nearest[usize::from(side == Side::Lookahead)]
-                    .get_or_insert_with(|| Nearest::find(&job.row, first, view, by));
-                saw = saw.max(nearest.saw);
-                if !nearest.name.fits(number) {
-                    at = self.pass_over(at, side, nearest.name, job.work);
+                let nearest = &mut nearest[usize::from(side == Side::Lookahead)];
+                let (name, looked) = *nearest.get_or_insert_with(|| {
+                    let seen = job.row.next(first, view);
+                    let name = match seen {
+                        Seen::At { may_pass: true, .. } => Name::Any,
+                        _ => (seen.taken())
+                            .map_or(Name::Nothing, |place| by.name(job.row[place].glyph)),
+                    };
+                    (name, job.row.saw(first, view, seen))
+                });
+                saw = saw.max(looked);
+                if !name.fits(number) {
+                    at = self.pass_over(at, side, name, job.work);
                     continue;
                 }
                 saw = Saw::More;
@@ -405,7 +412,6 @@ impl<'a> Rules<'a> {
                 else {
                     return None;
                 };
-                job.work.pass(1);
                 place = at;
                 if on && by.name(job.row[place].glyph).fits(number) {
                     if !take(place) {
@@ -422,36 +428,6 @@ impl<'a> Rules<'a> {
     }
 }
 
-/// The glyph directly behind the first one that the flags leave.
-struct Nearest<'a> {
-    name: Name<'a>,
-    /// How far the search for it looked.
-    saw: Saw,
-}
-
-impl Nearest<'_> {
-    /// That behind `first`, as `by` names it. O(passed over + log classes).
-    fn find<'a>(row: &Row, first: Place, view: &View, by: By<'a>) -> Nearest<'a> {
-        let behind = first + 1;
-        let ends = behind >= row.stretch().end
-            || view.inside && row[behind].syllable != row[first].syllable;
-        let seen = row.next(first, view);
-        let name = match seen {
-            Seen::At { may_pass: true, .. } => Name::Any,
-            Seen::At {
-                place, on: true, ..
-            } => by.name(row[place].glyph),
-            _ => Name::Nothing,
-        };
-        let saw = match seen {
-            Seen::End if ends => Saw::Next,
-            Seen::At { place, .. } if place == behind => Saw::Next,
-            _ => Saw::More,
-        };
-        Nearest { name, saw }
-    }
-}
-
 /// Whether the flags of a lookup of `GSUB` step over the ligature that the glyph
 /// at `place` is at home in (L3). O(glyphs at home there before it).
 fn skips_ligature(job: &Job, place: Place, view: &View) -> bool {
@@ -460,7 +436,7 @@ fn skips_ligature(job: &Job, place: Place, view: &View) -> bool {
         && (0..place)
             .rev()
             .map(|before| &job.row[before])
-            .take_while(|record| job.work.pass(1) && record.home.ligature == ligature)
+            .take_while(|record| job.work.charge(1) && record.home.ligature == ligature)
             .find(|record| record.home.is_ligature())
             .is_some_and(|record| view.passes(record))
 }

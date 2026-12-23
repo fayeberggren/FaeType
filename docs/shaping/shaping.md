@@ -132,7 +132,7 @@ are `F`.
 
 | Limit | Value | Past it |
 |---|---|---|
-| Work of a run | 30.000 for each character and 500.000 more | No further lookup applies ([the budget](engine.md#13-the-budget)) |
+| Work of a run | 100.000 for each character and 500.000 more | No further lookup applies ([the budget](engine.md#13-the-budget)) |
 | Glyphs of a run | 400 for each character and 10.000 more | The same |
 | Nested lookups | 32 levels | The call does nothing, and the run goes on (N9) |
 | Syllable | 128 characters | It ends there, and the next one begins |

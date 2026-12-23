@@ -3,6 +3,7 @@
 
 use super::compare::{Rules, array, listed, number, numbers, table};
 use super::row::Row;
+use super::work::Work;
 use super::{Home, Job, Place, Record, Saw, Tried, View, history};
 use crate::tables::layout::glyph_class;
 use crate::tables::word;
@@ -94,7 +95,7 @@ fn ligature(
     let on = fit.filter(|_| !job.work.spent()).and_then(|(rule, _)| {
         let glyph = word(rule.then(), 0)?;
         let parts = &job.taken[start..];
-        join(&mut job.row, parts, glyph);
+        join(&mut job.row, parts, glyph, job.work);
         Some(parts.last()? + 2 - parts.len())
     });
     job.taken.truncate(start);
@@ -104,7 +105,7 @@ fn ligature(
 /// Makes the glyphs at `parts` one, and says to which letters those between and
 /// behind them belong (L2, L6). O(from the first part to the last + glyphs at
 /// home behind it).
-fn join(row: &mut Row, parts: &[Place], glyph: u16) {
+fn join(row: &mut Row, parts: &[Place], glyph: u16, work: &Work) {
     let &[first, .., last] = parts else {
         // L7.
         return parts.iter().for_each(|&place| row.change(place, glyph));
@@ -116,6 +117,7 @@ fn join(row: &mut Row, parts: &[Place], glyph: u16) {
         other.is_home() && other.ligature == home
     });
     let end = last + 1 + behind.count();
+    work.charge(end - first);
 
     let old = row[first];
     let base = u16::from(old.class) == glyph_class::BASE;
@@ -411,15 +413,39 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_ligature_is_charged_for_what_is_at_home_behind_it() {
+        let set = ligatures(&[("b", b'1')]);
+        let work = Work::of_run(9);
+        let cost = |marks: usize| {
+            let mut cost = 0;
+            at_work(&format!("ab{}", "m".repeat(marks)), &work, |job| {
+                let home = |letter, letters| Home {
+                    ligature: 1,
+                    letter,
+                    letters,
+                };
+                job.row.set_home(1, home(0, 2));
+                (0..marks).for_each(|mark| job.row.set_home(2 + mark, home(1, 0)));
+                let before = work.left();
+                assert!(tried(job, 4, flag::IGNORE_MARKS, &set, 0).matched);
+                assert_eq!(job.row[marks].home.letter, 2);
+                cost = (before - work.left()) / 16;
+            });
+            cost
+        };
+        assert_eq!(cost(1000) - cost(10), 990);
+    }
+
+    #[test]
     fn a_run_whose_work_is_spent_stays_as_it_is() {
         let set = ligatures(&[("b", b'1')]);
-        for left in 0..40 {
+        for left in 0..80 {
             let work = Work::of_run(2);
             work.pass(work.left() - left);
             at_work("ab", &work, |job| {
                 let tried = tried(job, 4, 0, &set, 0);
                 assert_eq!(glyphs(job), if tried.matched { "1" } else { "ab" });
-                assert_eq!(tried.matched, left > 17);
+                assert_eq!(tried.matched, left > 18);
             });
         }
     }

@@ -488,7 +488,7 @@ mod tests {
         let stage = font(&vec![(HORIZONTAL, rows(&[('a', 'b', 2)])); 3000]);
         assert_eq!(shaped(&stage, "ab", &[]), "a=0+3510|b=1@3000,0+3520#1");
         let work = Work::of_run(2);
-        work.charge(560_000 - 8999);
+        work.pass(work.left() - 16 * 8_999 - 1);
         assert_eq!(
             shaped_within(&stage, "ab", &[], &work, |_| ()),
             "a=0+510|b=1+520"

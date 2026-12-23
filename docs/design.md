@@ -612,9 +612,10 @@ counts its work and stops at a [limit](shaping/shaping.md#limits). The count is
 a number of things done, never a time, so a run ends at the same place on every
 machine.
 
-- One unit is one thing done: an edit, a subtable tried, a rule begun. What only
-  looks costs a sixteenth: a value compared, a glyph stepped over, a link
-  followed.
+- One unit is one thing done: an edit, a subtable tried, a rule begun. What is a
+  single comparison costs a sixteenth: a value, a link followed, a glyph that the
+  walk goes by or that a search looks at on the way to the next one that a rule
+  takes.
 - Whatever a font or a text can make repeat is charged. An uncharged loop is a
   fault, and `tests/hostile/` looks for them with fonts built for it.
 - The check of a table counts the bytes that it reads, however often it comes to

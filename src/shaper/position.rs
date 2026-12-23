@@ -11,7 +11,7 @@ use std::{iter, mem};
 use super::compare::{listed, table};
 use super::row::Row;
 use super::work::Work;
-use super::{Direction, Home, Job, Place, Saw, Seen, ShapedGlyph, Shaper, Tried, UNKNOWN, View};
+use super::{Direction, Home, Job, Place, Saw, ShapedGlyph, Shaper, Tried, UNKNOWN, View};
 use crate::tables::layout::{class, coverage, device_delta, device_size, flag};
 use crate::tables::var::Store;
 use crate::tables::{self, round};
@@ -141,10 +141,9 @@ fn pair(
     place: Place,
 ) -> Result<Tried, Saw> {
     let row = &job.row;
-    let second = nearest(place, |from| row.next(from, view));
-    let direct = second.unwrap_or(row.stretch().end) == place + 1;
-    let saw = if direct { Saw::Next } else { Saw::More };
-    let second = second.ok_or(saw)?;
+    let seen = row.nearest_behind(place, view);
+    let saw = row.saw(place, view, seen);
+    let second = seen.taken().ok_or(saw)?;
 
     let glyphs = (row[place].glyph, row[second].glyph);
     let found = pair_values(format, table, index, glyphs);
@@ -167,7 +166,7 @@ fn pair(
     Ok(Tried {
         // Where a glyph was stepped over the pass goes on behind it, so that
         // it begins no pair.
-        matched: both || first.counts || !direct,
+        matched: both || first.counts || second > place + 1,
         saw,
         on: second + usize::from(both),
         sum: if both { 0 } else { sum },
@@ -220,7 +219,7 @@ fn cursive(
     };
     let entry = point(index, 0).ok_or(Saw::First)?;
     let row = &job.row;
-    let previous = nearest(place, |from| row.before(from, view)).ok_or(Saw::More)?;
+    let previous = row.nearest_before(place, view).taken().ok_or(Saw::More)?;
     let index = coverage(linked(table, 2), row[previous].glyph).ok_or(Saw::More)?;
     let exit = point(index, 2).ok_or(Saw::More)?;
     job.row.took(previous, place);
@@ -307,8 +306,8 @@ fn mark_before(row: &Row, view: &View, place: Place) -> Option<Place> {
         flags: view.flags & !flag::WHOLE_CLASSES,
         ..*view
     };
-    nearest(place, |from| row.before(from, &view))
-        .filter(|&seat| row[seat].is_mark() && belong_together(row[place].home, row[seat].home))
+    let seat = row.nearest_before(place, &view).taken();
+    seat.filter(|&seat| row[seat].is_mark() && belong_together(row[place].home, row[seat].home))
 }
 
 /// Whether a mark may be put on another (A6).
@@ -337,25 +336,6 @@ fn attached(place: Place) -> Tried {
         saw: Saw::More,
         on: place + 1,
         sum: 0,
-    }
-}
-
-/// The nearest glyph on the side of `place` that `see` looks to: past those
-/// that may be stepped over, as nothing particular is asked for (S5), and none
-/// if the feature is off there (S4). O(glyphs passed over).
-fn nearest(mut place: Place, see: impl Fn(Place) -> Seen) -> Option<Place> {
-    loop {
-        match see(place) {
-            Seen::At {
-                place: next,
-                may_pass: true,
-                ..
-            } => place = next,
-            Seen::At {
-                place, on: true, ..
-            } => return Some(place),
-            _ => return None,
-        }
     }
 }
 

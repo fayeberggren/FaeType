@@ -22,7 +22,7 @@ pub(super) struct Work {
 impl Work {
     /// For a run of `characters`, the context not counted.
     pub fn of_run(characters: usize) -> Work {
-        Work::new(characters, 30_000, 500_000)
+        Work::new(characters, 100_000, 500_000)
     }
 
     /// For the check of a table of `bytes`, each structure and array charged
@@ -45,8 +45,9 @@ impl Work {
         self.pass((amount as u64).saturating_mul(16))
     }
 
-    /// Counts `things` that cost a sixteenth each: values compared, glyphs
-    /// stepped over, links followed. As [`Work::charge`].
+    /// Counts `things` that cost a sixteenth each: values compared, links
+    /// followed, glyphs that a pass goes by or a search looks at. As
+    /// [`Work::charge`].
     pub fn pass(&self, things: u64) -> bool {
         self.left.set(self.left.get().saturating_sub(things));
         !self.spent()
@@ -77,9 +78,9 @@ mod tests {
 
     #[test]
     fn a_charge_past_the_amount_spends_it_for_good() {
-        // 500.000 and 30.000 for each of two characters.
+        // 500.000 and 100.000 for each of two characters.
         let work = Work::of_run(2);
-        assert!(work.charge(559_999));
+        assert!(work.charge(699_999));
         assert!(work.pass(16));
         assert!(!work.spent());
         assert!(!work.pass(1));

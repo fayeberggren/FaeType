@@ -7,3 +7,5 @@
 # [N9] a lookup that calls itself without end keeps no other from positioning
 # FæType's own: the call past the last level does nothing, and the run goes on (N9)
 ../fonts/nested-endless-positions.ttf;--show-flags --features=ss01;U+0061,U+0062;[a=0+610|b=1+620]
+# [W3] letters of 200 glyphs, whose marks 60 lookups pass over again and again, as in fonts for Duployan: the work of real fonts is no reason to stop, so the last lookup still turns each x0 into x1
+../fonts/letters-of-many-marks.ttf;--no-positions;U+0061,U+0061,U+0061,U+0061,U+0061,U+0061,U+0061;[x1=0|x1=0|x1=0|x1=0|x1=0|x1=0|x1=0|x1=0|x1=0|x1=0|x1=0|x1=0|x1=0|x1=0|x1=1|x1=1|x1=1|x1=1|x1=1|x1=1|x1=1|x1=1|x1=1|x1=1|x1=1|x1=1|x1=1|x1=1|x1=2|x1=2|x1=2|x1=2|x1=2|x1=2|x1=2|x1=2|x1=2|x1=2|x1=2|x1=2|x1=2|x1=2|x1=3|x1=3|x1=3|x1=3|x1=3|x1=3|x1=3|x1=3|x1=3|x1=3|x1=3|x1=3|x1=3|x1=3|x1=4|x1=4|x1=4|x1=4|x1=4|x1=4|x1=4|x1=4|x1=4|x1=4|x1=4|x1=4|x1=4|x1=4|x1=5|x1=5|x1=5|x1=5|x1=5|x1=5|x1=5|x1=5|x1=5|x1=5|x1=5|x1=5|x1=5|x1=5|x1=6|x1=6|x1=6|x1=6|x1=6|x1=6|x1=6|x1=6|x1=6|x1=6|x1=6|x1=6|x1=6|x1=6]
