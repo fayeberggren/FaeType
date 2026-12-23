@@ -497,7 +497,8 @@ fn with_syllables(make: &mut Maker, recipe: &mut Recipe) {
 /// What most runs of these texts don't come near.
 const ENOUGH: usize = 30_000;
 
-/// The glyphs of a run, or `None` if it spends the `work` that it has.
+/// The glyphs of a run and the work that it leaves, or `None` if it spends the
+/// `work` that it has.
 fn shaped(
     font: &FaceInstance,
     recipe: &'static Recipe,
@@ -505,7 +506,7 @@ fn shaped(
     features: &[Feature],
     held: &mut Option<Box<Held>>,
     work: usize,
-) -> Option<Vec<ShapedGlyph>> {
+) -> Option<(Vec<ShapedGlyph>, u64)> {
     let run = run(text, *size, recipe.shaped);
     let left = work;
     let work = Work::of_run(text.len());
@@ -524,7 +525,7 @@ fn shaped(
             *held = job.held.take();
             close(job)
         });
-    (!work.spent()).then_some(glyphs)
+    (!work.spent()).then(|| (glyphs, work.left()))
 }
 
 fn run(text: &str, size: u16, direction: Direction) -> Run<'_> {
@@ -544,7 +545,8 @@ fn run(text: &str, size: u16, direction: Direction) -> Run<'_> {
 }
 
 /// Shapes texts in font `number` with a box in each state that one can be in,
-/// and compares with what comes out without any. How many came out.
+/// and compares with what comes out without any, and with what that spends. How
+/// many came out.
 fn compare(number: u64) -> usize {
     let mut make = Maker::new(number);
     let font = make.font();
@@ -595,12 +597,14 @@ fn compare(number: u64) -> usize {
             ("forgetful", &mut forgetful),
         ] {
             let found = shaped(&font, recipe, &texts[at], &features, held, ENOUGH);
-            if found.is_some() && expected[at].is_some() {
-                assert_eq!(
-                    found, expected[at],
+            if let Some((glyphs, left)) = &expected[at] {
+                let case = format!(
                     "font {number}, text {at} {:?}, round {round}, {state}",
                     texts[at]
                 );
+                let (found, more) = found.expect(&case);
+                assert_eq!(&found, glyphs, "{case}");
+                assert!(more >= *left, "{case}: {left} left without, {more} with it");
             }
         }
         let held = forgetful.as_mut().expect("a box");

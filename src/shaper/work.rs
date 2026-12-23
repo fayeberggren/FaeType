@@ -42,6 +42,14 @@ impl Work {
         }
     }
 
+    /// A sixteenth of what is left, counted apart, for what a run can do without.
+    pub fn share(&self) -> Work {
+        Work {
+            left: Cell::new(self.left.get() / 16),
+            ..*self
+        }
+    }
+
     /// Counts `amount` as done: the bytes that a check reads, or what subtables
     /// do at a glyph where they begin. False once the work is spent, and from
     /// then on. Ask before an edit, never within one.

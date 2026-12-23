@@ -740,6 +740,9 @@ struct Job<'a> {
     /// What is known of the font from earlier runs. Without it every entry is
     /// tried at every glyph, and the result is the same.
     held: Option<Box<Held>>,
+    /// What the box may do, apart from `work`: with one no run spends more than
+    /// without.
+    learning: Work,
 }
 
 impl<'a> Job<'a> {
@@ -781,6 +784,7 @@ impl<'a> Job<'a> {
             links: Links::new(work),
             scratch,
             held: None,
+            learning: work.share(),
         }
     }
 

@@ -117,7 +117,7 @@ impl Held {
         self.pairs.bytes() + self.sets.bytes() + size_of_val(&self.idle[..])
     }
 
-    /// Whether anything more may be kept, if the run has work left.
+    /// Whether anything more may be kept, if the run may still learn.
     pub fn has_room(&self) -> bool {
         self.bytes() < self.most
     }
@@ -194,7 +194,9 @@ impl Held {
     fn mark(&mut self, job: &mut Job, word: usize) -> u64 {
         job.row.stand_for(word);
         let places = job.row.stretch();
-        job.work.pass(2 * places.len() as u64);
+        // It goes on when nothing more may be learnt. Marks asked for anew cost less
+        // than the entry whose edit asks for them was charged.
+        job.learning.pass(2 * places.len() as u64);
         let mut all = 0;
         for place in places {
             let mut entries = job.row.mark_at(place);
@@ -246,8 +248,8 @@ impl Held {
     }
 
     /// The glyph of `record` with the set of the entries that begin at it, from
-    /// now on known. `None` if there is no room or work left for that. O(entries +
-    /// subtables of those that may × log glyphs covered).
+    /// now on known. `None` if there is no room for that, or the run may not learn
+    /// more. O(entries + subtables of those that may × log glyphs covered).
     fn beginning(&mut self, job: &mut Job, record: &Record) -> Option<Pair> {
         let at_work = job.entry;
         let entries = &job.recipe.entries;
@@ -263,7 +265,7 @@ impl Held {
             }
         }
         job.entry = at_work;
-        let whole = job.work.pass(entries.len() as u64);
+        let whole = job.learning.pass(entries.len() as u64);
         let number = if whole { self.number(&set) } else { None };
         self.spare = set;
         let own = Pair {
@@ -316,7 +318,7 @@ fn begins_at(job: &Job, record: &Record) -> bool {
         let passed_over = job.gdef.has_glyph_classes() && open.view.passes(record);
         !passed_over
             && open.subtables.iter().any(|subtable| {
-                job.work.ask(1) && begins(open.data, subtable, record.glyph).is_some()
+                job.learning.ask(1) && begins(open.data, subtable, record.glyph).is_some()
             })
     })
 }
@@ -355,6 +357,7 @@ pub(super) fn learn(job: &mut Job, open: &Open, place: Place, tried: &Tried) {
         || varies
         || next == UNSEEN
         || next != END && ends(&job.row[place + 1])
+        || !job.learning.pass(held.turns.len() as u64)
     {
         return;
     }
