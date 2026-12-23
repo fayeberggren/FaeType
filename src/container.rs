@@ -166,6 +166,16 @@ pub fn unpack(data: &[u8]) -> Result<Cow<'_, [u8]>> {
     })
 }
 
+/// The WOFF or WOFF2 file `file` that an encoder made, once it unpacks: a font
+/// that shrank so far that [`Limits::font`] refuses the file is an error.
+/// O(n) for n bytes of the font.
+fn unpackable(file: Vec<u8>) -> Result<Vec<u8>> {
+    match unpack(&file).map(drop) {
+        Err(Error::Limit(_)) => Err(Error::Limit("what readers decode of so small a file")),
+        unpacked => unpacked.map(|()| file),
+    }
+}
+
 /// A table of a decoded WOFF or WOFF2 face: its tag, its length, and its
 /// data when it was decoded.
 #[derive(Debug)]
@@ -328,6 +338,17 @@ pub mod tests {
         for file in [to_woff(&cff, 0), to_woff2(&cff)] {
             assert_eq!(unpack(&file.unwrap()), Ok(Cow::Borrowed(&*font)));
         }
+    }
+
+    #[test]
+    fn makes_no_file_that_it_would_refuse_to_open() {
+        // 20 MB of zeros make a few bytes, which may decode to 16 MiB.
+        let font = build_sfnt(0x0001_0000, &[(b"cvt ", vec![0; 20_000_000])]);
+        let past = Err(Error::Limit("what readers decode of so small a file"));
+        assert_eq!(to_woff(&font, 0), past);
+        assert_eq!(to_woff2(&font), past);
+        let font = build_sfnt(0x0001_0000, &[(b"cvt ", vec![0; 16_000_000])]);
+        assert!(to_woff(&font, 0).is_ok() && to_woff2(&font).is_ok());
     }
 
     #[test]

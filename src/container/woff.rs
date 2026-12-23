@@ -2,7 +2,7 @@
 
 use super::super::tables::{Directory, Reader, Record, Result, Tag, slice, u16_at, u32_at};
 use super::write::write_in_order;
-use super::{Sfnt, open, woff};
+use super::{Sfnt, open, unpackable, woff};
 use crate::compress::to_zlib;
 
 /// The lengths of a WOFF file's header and of a record of its directory.
@@ -13,8 +13,9 @@ const RECORD: usize = 20;
 /// one face only. [`unpack`](super::unpack) gives back the same bytes for a
 /// font whose tables lie one after another with right checksums and zeros
 /// between, and one like it for any other. The metadata and private data of
-/// a WOFF or WOFF2 file are left out. O(n) for n bytes of the face, by
-/// [`to_zlib`]'s work for each.
+/// a WOFF or WOFF2 file are left out. A font that shrinks so far that
+/// [`Limits::font`](crate::compress::Limits::font) refuses the file is
+/// rejected. O(n) for n bytes of the face, by [`to_zlib`]'s work for each.
 pub fn to_woff(data: &[u8], index: u32) -> Result<Vec<u8>> {
     let opened = open(data, index)?;
     let directory = Directory::parse(&opened.data, opened.offset)?;
@@ -59,7 +60,7 @@ pub fn to_woff(data: &[u8], index: u32) -> Result<Vec<u8>> {
     out.resize(HEADER, 0);
     out.extend(records.as_flattened());
     out.extend(stored);
-    Ok(out)
+    unpackable(out)
 }
 
 /// The records of `directory` as their tables lie in the file, each with its

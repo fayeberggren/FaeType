@@ -10,7 +10,7 @@ use super::super::super::tables::glyf::{
     Y_SHORT, glyph,
 };
 use super::super::super::tables::{Directory, Error, Reader, Result, Tag, slice, u16_at};
-use super::super::{Format, faces, format, open, unpack};
+use super::super::{Format, faces, format, open, unpack, unpackable};
 use super::{GLYF, HEAD, HHEA, HMTX, KNOWN, LOCA, SHORT_LOCA, components, reconstruct_glyf};
 use crate::compress::{Limits, to_brotli};
 
@@ -44,7 +44,8 @@ impl Table<'_> {
 /// a `DSIG` table, which no longer holds and is left out; bit 11 of `head`'s
 /// `flags` tells that the font went through this. The metadata and private
 /// data of a WOFF or WOFF2 file are left out too. A font past
-/// [`Limits::MAX_FONT`] is rejected. O(n) for n bytes of the font, by
+/// [`Limits::MAX_FONT`] is rejected, as is one that shrinks so far that
+/// [`Limits::font`] refuses the file. O(n) for n bytes of the font, by
 /// [`to_brotli`]'s work for each.
 pub fn to_woff2(data: &[u8]) -> Result<Vec<u8>> {
     let data = &*unpack(data)?;
@@ -156,7 +157,7 @@ pub fn to_woff2(data: &[u8]) -> Result<Vec<u8>> {
     out.resize(out.len().next_multiple_of(4), 0);
     let length = out.len() as u32;
     out[8..12].copy_from_slice(&length.to_be_bytes());
-    Ok(out)
+    unpackable(out)
 }
 
 /// Transforms the `glyf` and `loca` of the faces `listed`, and the `hmtx` of

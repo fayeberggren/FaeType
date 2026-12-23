@@ -415,6 +415,9 @@ Three functions convert whole font files. Each takes any of the formats:
   own. W3C WOFF2, section 4.2, has an encoder reject such a collection, but the
   file written shares both or neither, as the section wants, and
   `container::write` makes such collections when only one of the two is equal.
+- **Limits.** Neither encoder gives a file that opening would refuse for its
+  cost, as above: a font that shrinks so far, such as 20 MB of zeros, is an
+  error. To be sure, both unpack what they made.
 - **Metadata and private data**, two blocks that WOFF and WOFF2 files may hold
   beside the font, are neither written nor kept.
 
