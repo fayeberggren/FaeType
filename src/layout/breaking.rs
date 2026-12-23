@@ -267,7 +267,7 @@ impl<'a> Breaker<'a> {
     /// spacing before the first and after the last. O(clusters).
     pub fn measure(&self, pieces: &[Piece]) -> f64 {
         let lead = pieces.iter().find_map(|piece| self.lead(piece));
-        let (mut x, mut content, mut tail) = (-f64::from(lead.unwrap_or(0.0)), 0.0f64, 0.0);
+        let (mut x, mut content, mut tail) = (-lead.unwrap_or(0.0), 0.0f64, 0.0);
         for piece in pieces {
             let shapes = piece.shapes(self.own, self.cut);
             let first = piece.clusters.start;
@@ -283,15 +283,10 @@ impl<'a> Breaker<'a> {
     }
 
     /// The letter spacing before the first cluster of `piece` that shows, if
-    /// any does. O(as for [`Shapes::shown`]), O(1) in a paragraph without
-    /// spacing.
-    fn lead(&self, piece: &Piece) -> Option<f32> {
-        if !self.source.spaced {
-            return Some(0.0);
-        }
+    /// any does. O(as for [`Shapes::lead`]).
+    fn lead(&self, piece: &Piece) -> Option<f64> {
         let shapes = piece.shapes(self.own, self.cut);
-        let shown = shapes.shown(piece.clusters.clone())?;
-        Some(shapes.space(shown).lead)
+        shapes.lead(piece.clusters.clone())
     }
 
     /// The advance of the tab that is cluster `k`, `x` pixels past its line's
@@ -299,8 +294,9 @@ impl<'a> Breaker<'a> {
     /// after its own, on the next stop (CSS Text 4, 4.1.2). O(as for
     /// [`Shapes::lead`]).
     fn tab(&self, k: usize, x: f64) -> f32 {
-        let (space, next) = (self.own.space(k), k + 1..self.own.count());
-        self.tabs.advance(x + f64::from(space.lead)) - space.tail - self.own.lead(next)
+        let space = self.own.space(k);
+        let next = self.own.lead(k + 1..self.own.count()).unwrap_or(0.0);
+        self.tabs.advance(x + f64::from(space.lead)) - space.tail - next as f32
     }
 
     /// The line from cluster `first`, one of the paragraph's c, with its
@@ -355,9 +351,9 @@ impl<'a> Breaker<'a> {
     fn ends(&mut self, first: usize) -> Ends<'a> {
         let reach = self.reach;
         let last = reach.stop(first);
-        let lead = self.own.lead(first..last);
+        let lead = self.own.lead(first..last).unwrap_or(0.0);
         // Where the first cluster that shows starts, after its own space.
-        let base = self.own.advance(0..first) + f64::from(lead);
+        let base = self.own.advance(0..first) + lead;
         let content = &reach.content;
         let most = self.most();
         let tab = reach.tab(first).min(last);
@@ -370,7 +366,7 @@ impl<'a> Breaker<'a> {
             };
         }
         let mut content = vec![0.0f64];
-        let (mut x, mut reached, mut tail) = (-f64::from(lead), 0.0f64, 0.0);
+        let (mut x, mut reached, mut tail) = (-lead, 0.0f64, 0.0);
         for k in first..last {
             let kind = self.cluster(k).kind;
             if kind == Kind::Tab {
@@ -544,7 +540,7 @@ impl<'a> Breaker<'a> {
         if let Some((next, needed)) = shown {
             item.range.start = self.cluster(next - 1).range().end;
             // Its own space stands only after what shows.
-            if self.own.shown(first..next).is_some() {
+            if self.own.lead(first..next).is_some() {
                 room = needed;
             }
         } else {
@@ -595,7 +591,7 @@ impl<'a> Breaker<'a> {
             };
             if lead.is_none() {
                 lead = self.lead(&piece);
-                x -= f64::from(lead.unwrap_or(0.0));
+                x -= lead.unwrap_or(0.0);
             }
             if self.cluster(from).kind == Kind::Tab {
                 let tab = item.part(item.range.clone());

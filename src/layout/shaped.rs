@@ -342,19 +342,14 @@ impl Shapes {
         self.spaces.get(k).copied().unwrap_or_default()
     }
 
-    /// The first of clusters `range` that shaping does not hide, if any. O(h)
-    /// for the h hidden ones before it.
-    pub fn shown(&self, mut range: Range<usize>) -> Option<usize> {
-        range.find(|&k| self.clusters[k].kind != Kind::Hidden)
-    }
-
-    /// The letter spacing before the first of clusters `range` that shows, 0
-    /// where none does. O(as for [`Shapes::shown`]), O(1) without spacing.
-    pub fn lead(&self, range: Range<usize>) -> f32 {
+    /// The letter spacing before the first of clusters `range` that shows, if
+    /// any does. O(h) for the h hidden ones before it, O(1) without spacing.
+    pub fn lead(&self, mut range: Range<usize>) -> Option<f64> {
         if !self.spaced() {
-            return 0.0;
+            return Some(0.0);
         }
-        self.shown(range).map_or(0.0, |k| self.space(k).lead)
+        let shown = range.find(|&k| self.clusters[k].kind != Kind::Hidden)?;
+        Some(f64::from(self.space(shown).lead))
     }
 
     /// The letter spacing after the last cluster up to `k` that shows, where
