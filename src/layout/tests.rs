@@ -2359,6 +2359,15 @@ fn letters_stand_apart_but_not_from_the_ends_of_a_line() {
     let (found, width) = one("abc\u{5d0}\u{5d1}\u{5d2}", &[(2, 1.0), (5, 2.0), (9, 1.0)]);
     assert_eq!(found, [0.0, 2.0, 4.5, 7.0, 9.0, 11.5]);
     assert_eq!(width, 12.5);
+    // The layout is as wide, also where the last letter of the text is the
+    // further apart.
+    let layout = apart(
+        "abc\u{5d0}\u{5d1}\u{5d2}",
+        &[(2, 2.0), (5, 1.0), (9, 2.0)],
+        f32::INFINITY,
+    );
+    assert_eq!(first(&layout).width, 14.5 * ADVANCE);
+    assert_eq!(layout.width(), 14.5 * ADVANCE);
     // A character that shows nothing takes no part, whatever its span's
     // spacing, at the ends of a line too.
     let joined = one("ab", &[(2, 1.0)]);
@@ -2505,8 +2514,12 @@ fn cursive_words_stay_joined() {
     let word = format!("{lam}{meem}");
     assert_eq!(width(&word), 10.0);
     assert_eq!(width(&format!("{word} {word}")), 25.0 + 4.0);
-    assert_eq!(width(&format!("{lam}\u{200c}{meem}\u{6f1}")), 15.0);
+    assert_eq!(width(&format!("{lam}\u{200c}{meem}")), 10.0);
     assert_eq!(width(&format!("{word}a{word}")), 25.0 + 4.0);
+    // The half space of a number lies at its end, which reordering puts beside
+    // the letters before it.
+    assert_eq!(width("\u{6f1}\u{6f1}"), 10.0);
+    assert_eq!(width(&format!("{word}\u{6f1}")), 15.0 + 1.0);
     let layout = small_apart(&format!("{lam}{lam}"), &face, Vec::new());
     assert_eq!(placed(&layout), [[(6, 0.0)]]);
 }

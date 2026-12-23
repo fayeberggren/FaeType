@@ -797,14 +797,16 @@ pub(super) fn place(
         let clusters = segment.piece.clusters.clone();
         x += context.placed(segment).advance(clusters);
     }
+    // Without content all of it hangs, but for what its ends drop.
+    let hang = last.map_or(x, |_| hang);
     Row {
         range: broken.range,
         top,
         metrics,
         width: x as f32,
-        content,
-        // Without content all of it hangs, but for what its ends drop.
-        hang: last.map_or(x, |_| hang) as f32,
+        // Its ends as reordered may drop less than those of its text.
+        content: content.max((x - hang) as f32),
+        hang: hang as f32,
         hard_break: broken.hard,
         content_end,
         segments: first_segment..first_segment + segments.len(),

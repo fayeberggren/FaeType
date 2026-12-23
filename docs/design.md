@@ -953,7 +953,7 @@ has it:
 | Between two grapheme clusters | Half of each one's spacing, so the mean where their styles differ. A caret stands between the halves |
 | At the ends of a line | None. A right-aligned or justified line ends flush |
 | Beside a character that shaping hides | As if that were not there |
-| Between two letters or numbers of a cursive script, such as Arabic, Syriac, or Mongolian | None, so a word stays joined and takes space at its ends alone (8.2.1). The scripts are those that Appendix D lists, and the others whose letters have joining types |
+| Between two letters or numbers of a cursive script, such as Arabic, Syriac, or Mongolian | None, so a word stays joined and takes space at its ends alone (8.2.1). The scripts are those that Appendix D lists, and the others whose letters have joining types. The ends are those in the order of the text, so where a number follows a letter directly, the space that is due after the number stands between the two |
 | In a ligature | None between its parts. Characters that spacing parts form no optional ligature (`liga`, `clig`), unless the style's own features turn it on |
 | In a cluster that ends in a Thai or Lao sara am | A whole one before its sara aa, which is a letter of its own (1.3.1) |
 | Before an ellipsis | The whole spacing of its own style, which CSS leaves open |
@@ -1039,7 +1039,8 @@ isolate formatters, the characters that X9 removes, and separators.
 line's content, as the line shows them after reordering. Breaking drops it at
 the first and last in the order of the text. The two differ only where a line of
 several directions also has several spacings at its ends, by half the difference
-between these.
+between these. Such a line can be that much wider than the width it was broken
+in, and its `Line::content_width` with it.
 
 **Alignment.** Alignment and justification apply next. Justification widens the
 opportunities that shaping chose per cluster: CSS Text 3's word separators, and
