@@ -1,5 +1,5 @@
 //! The library's messages, one line each on standard error, all written
-//! by [`line`].
+//! by [`line()`].
 //!
 //! `eprintln!` panics when a write to standard error fails, as on a full
 //! disk. No message is worth the caller's process, so one that cannot be

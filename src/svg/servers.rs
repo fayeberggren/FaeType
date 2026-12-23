@@ -5,7 +5,7 @@
 //! its children when it has none, from the templates its `href` chain
 //! names, the nearest first, linear and radial gradients sharing
 //! `gradientUnits`, `gradientTransform`, `spreadMethod`, and stops; the
-//! chain is followed at most [`MAX_REFERENCES`](super::MAX_REFERENCES) deep
+//! chain is followed at most [`MAX_REFERENCES`] deep
 //! and stops at a cycle. Stop offsets are clamped to 0 to 1 and to at least
 //! the previous offset; no stops paint nothing and one paints its colour; a
 //! linear gradient whose ends coincide, or a radial one of zero radius,
