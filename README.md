@@ -16,7 +16,8 @@ It goes the whole way from a string to an image:
   their Type 1 fonts, and gives the names, codes, and character identifiers of
   their glyphs;
 - draws colour emoji and SVG images, or gives out the shapes of an SVG image;
-- converts font files between TTF or OTF, WOFF, and WOFF2.
+- converts font files between TTF or OTF, WOFF, and WOFF2, and between TrueType
+  and OpenType (CFF) outlines.
 
 [docs/design.md](docs/design.md) describes the design and what is built.
 

@@ -60,6 +60,10 @@ name = "font_fuzz"
 harness = false
 
 [[test]]
+name = "convert"
+harness = false
+
+[[test]]
 name = "shaping"
 harness = false
 

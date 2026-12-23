@@ -153,6 +153,8 @@ pub struct Glyphs<'a> {
     pub regions: Regions,
     pub hmtx: Metrics<'a>,
     pub vmtx: Option<Metrics<'a>>,
+    /// Whether an outline drawn so far has stem hints.
+    pub hinted: bool,
     /// The outlines drawn so far that came without their variations.
     pub still: usize,
     /// The bounds of the font's glyphs, as `head` gives them.
@@ -316,6 +318,7 @@ impl<'a> Glyphs<'a> {
             regions: Regions::default(),
             hmtx,
             vmtx,
+            hinted: false,
             still: 0,
             bounds: head.bounds,
             source,
@@ -371,6 +374,7 @@ impl<'a> Glyphs<'a> {
         let mut pen = Pen::new(&mut self.commands, IDENTITY, self.units_per_em);
         let (mut hints, mut work) = (Hints::default(), Work::new(MAX_WORK));
         let drawn = cff::outline_into(&source, glyph, &mut hints, scratch, &mut pen, &mut work);
+        self.hinted |= !hints.stems.is_empty();
         self.charge(work.spent)?;
         Ok(drawn.is_ok())
     }

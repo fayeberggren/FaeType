@@ -21,8 +21,10 @@
 //! also decodes in part, listing its tables at their lengths and giving
 //! each one asked for as the whole face holds it, and that what of the
 //! result compresses to WOFF or WOFF2 unpacks to as many faces, which open.
-//! A failure prints the iteration, which reproduces its input. Missing
-//! fetched corpora print "not run"; the test-font seeds always run.
+//! Every [`CONVERTED`]th input also goes to the other kind of outlines and
+//! back, where each face that opened must open, with as many glyphs, all of
+//! which draw. A failure prints the iteration, which reproduces its input.
+//! Missing fetched corpora print "not run"; the test-font seeds always run.
 
 mod common;
 #[path = "common/random.rs"]
@@ -38,6 +40,7 @@ use std::sync::Arc;
 use faetype::bitmap::{self, EmbeddedBitmap};
 use faetype::color::{self, Rendered, Style};
 use faetype::container::{self, Format};
+use faetype::convert::{Outlines, convert};
 use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::fit::Mode;
 use faetype::outline::{Command, IDENTITY};
@@ -56,6 +59,9 @@ const ITERATIONS: u64 = 20_000;
 
 /// Seeds larger than this are left out, to keep iterations quick.
 const MAX_SEED: u64 = 64 << 10;
+
+/// Of how many inputs one is converted.
+const CONVERTED: usize = 8;
 
 /// Applies one to eight mutations: a flipped bit, a byte or a 16-bit
 /// field set to a boundary or random value, an inserted or deleted byte,
@@ -205,6 +211,59 @@ fn exercise_math(
                     ));
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Whether face `index` of `data`, which opens, has outlines of `kind`. O(n)
+/// for n bytes.
+fn has(data: &[u8], index: u32, kind: Outlines) -> bool {
+    let opened = container::open(data, index).unwrap();
+    let face = container::Sfnt::read(&opened.data, opened.offset).unwrap();
+    let has = |tag| face.tables.contains_key(&Tag::new(tag));
+    match kind {
+        Outlines::TrueType => has(b"glyf"),
+        Outlines::Cff => has(b"CFF ") || has(b"CFF2"),
+    }
+}
+
+/// Whether what `data` converts to, and that again, opens as it does, with
+/// glyphs that all draw. O(its conversions' cost).
+fn check_converted(data: &[u8]) -> Result<(), String> {
+    for kinds in [
+        [Outlines::Cff, Outlines::TrueType],
+        [Outlines::TrueType, Outlines::Cff],
+    ] {
+        let mut last = Cow::Borrowed(data);
+        for kind in kinds {
+            let Ok(converted) = convert(&last, kind) else {
+                break;
+            };
+            for index in 0..container::faces(&last).unwrap() {
+                let open = |data: &[u8]| Face::parse(Cow::Owned(data.to_vec()), index);
+                let Ok(before) = open(&last) else {
+                    continue;
+                };
+                let after = match open(&converted.data) {
+                    Ok(after) if after.glyph_count == before.glyph_count => Arc::new(after),
+                    other => {
+                        let other = other.map(|face| number(face.glyph_count));
+                        return Err(format!("as {kind:?}, face {index} opens as {other:?}"));
+                    }
+                };
+                if has(&last, index, kind) {
+                    continue;
+                }
+                let instance = FaceInstance::new(after, &[]);
+                let (mut scratch, mut commands) = (Scratch::default(), Vec::new());
+                for glyph in 0..before.glyph_count {
+                    commands.clear();
+                    (instance.outline(glyph, IDENTITY, &mut scratch, &mut commands))
+                        .map_err(|error| format!("as {kind:?}, glyph {glyph}: {error:?}"))?;
+                }
+            }
+            last = Cow::Owned(converted.data);
         }
     }
     Ok(())
@@ -500,6 +559,9 @@ fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
         let _ = face.stat();
         let _ = face.gasp(12);
         let _ = face.needs_bytecode();
+    }
+    if random.below(CONVERTED) == 0 {
+        check_converted(data)?;
     }
     Ok(())
 }

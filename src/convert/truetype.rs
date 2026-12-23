@@ -1,0 +1,473 @@
+//! `glyf`, `loca`, and `gvar` of outlines (OpenType 1.9, the chapters of
+//! those names): simple glyphs without instructions, and their variations.
+
+use std::collections::HashMap;
+
+use super::quadratics::fit;
+use super::shape::{Shape, Verb};
+use super::variations::{Region, Regions};
+use crate::outline::Point;
+use crate::tables::Result;
+use crate::tables::glyf::Packed;
+
+/// The most points and contours `maxp` can count, and the tuple variations a
+/// glyph may have.
+const MAX_POINTS: usize = 0xffff;
+const MAX_CONTOURS: usize = 0x7fff;
+const MAX_TUPLES: usize = 0xfff;
+
+/// What a control point found by [`fit`] costs beside a unit of the
+/// decoders' work ([`crate::outline::Work`]), measured.
+const WORK: u64 = 64;
+
+/// The contours of a simple glyph.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Contours {
+    /// The points at the default location, then for each of `regions` how
+    /// far it moves each of them.
+    pub layers: Vec<Vec<[i32; 2]>>,
+    pub regions: Vec<u16>,
+    /// Whether each point lies on the curve.
+    on: Vec<bool>,
+    /// Where each contour ends.
+    ends: Vec<usize>,
+}
+
+impl Contours {
+    /// Those of a glyph that draws nothing.
+    pub fn none() -> Contours {
+        Contours {
+            layers: vec![Vec::new()],
+            ..Contours::default()
+        }
+    }
+
+    /// The contours of `shape`, in the direction `glyf` fills, its cubic
+    /// curves as quadratic ones within `tolerance`, at the default location
+    /// and where any one region applies whole; and whether any had to be made
+    /// anew. `None` where they do not fit `glyf`. The fits' [`WORK`] goes to
+    /// `work`. O(as for [`fit`] of each curve and [`Shape::on_grid`]).
+    pub fn new(shape: &Shape, tolerance: f64, work: &mut u64) -> Option<(Contours, bool)> {
+        let count = shape.layers.len();
+        let mut layers: Vec<Vec<[f64; 2]>> = vec![Vec::new(); count];
+        let (mut on, mut ends) = (Vec::new(), Vec::new());
+        let mut redrawn = false;
+        let mut at = 0;
+        for contour in shape.verbs.chunk_by(|_, next| *next != Verb::Move) {
+            let mut curves = vec![[[0.0; 2]; 4]; count];
+            for verb in contour {
+                let range = at..at + verb.points();
+                at = range.end;
+                if *verb == Verb::Cubic {
+                    for (curve, points) in curves.iter_mut().zip(&shape.layers) {
+                        for (to, point) in curve[1..].iter_mut().zip(&points[range.clone()]) {
+                            *to = point.map(f64::from);
+                        }
+                    }
+                    // Where a region applies, its part joins the outline.
+                    let mut places = curves.clone();
+                    for place in 1..count {
+                        for point in 0..4 {
+                            for axis in 0..2 {
+                                places[place][point][axis] += places[0][point][axis];
+                            }
+                        }
+                    }
+                    let mut controls = fit(&places, tolerance);
+                    *work += WORK * (count * controls[0].len()) as u64;
+                    let (default, varied) = controls.split_at_mut(1);
+                    for (control, default) in varied
+                        .iter_mut()
+                        .flat_map(|own| own.iter_mut().zip(&default[0]))
+                    {
+                        *control = [control[0] - default[0], control[1] - default[1]];
+                    }
+                    redrawn |= default[0].len() > 1;
+                    on.extend(default[0].iter().map(|_| false));
+                    for (layer, controls) in layers.iter_mut().zip(controls) {
+                        layer.extend(controls);
+                    }
+                }
+                // Its control point of a quadratic one, and its last point.
+                let kept = if *verb == Verb::Quad { 2 } else { 1 };
+                for (layer, points) in layers.iter_mut().zip(&shape.layers) {
+                    layer.extend(points[range.end - kept..range.end].iter().map(double));
+                }
+                on.extend((1..kept).map(|_| false).chain([true]));
+                for (curve, layer) in curves.iter_mut().zip(&layers) {
+                    curve[0] = layer[layer.len() - 1];
+                }
+            }
+            ends.push(on.len());
+            // At most every other point is left out for the two beside it.
+            if on.len() > 2 * MAX_POINTS {
+                return None;
+            }
+        }
+        let (layers, regions) = shape.on_grid(layers, 1.0);
+        let mut contours = Contours {
+            layers: vec![Vec::new(); layers.len()],
+            regions,
+            ..Contours::default()
+        };
+        let mut start = 0;
+        for end in ends {
+            contours.push(&layers, &on, start..end);
+            start = end;
+        }
+        let fits = contours.on.len() <= MAX_POINTS
+            && contours.ends.len() <= MAX_CONTOURS
+            && contours.regions.len() <= MAX_TUPLES
+            && (contours.layers.iter().flatten().flatten())
+                .all(|&value| i16::try_from(value).is_ok());
+        fits.then_some((contours, redrawn))
+    }
+
+    /// Appends the contour of `layers`' points at `range`, `on` the curve or
+    /// off it, turned round, without the points that change nothing: one that
+    /// lies where the one before it does, and one on the curve that the two
+    /// off it imply. O(p × l) for p points in l layers.
+    fn push(&mut self, layers: &[Vec<[i32; 2]>], on: &[bool], range: std::ops::Range<usize>) {
+        let start = range.start;
+        // From its first point round to that again, which goes unless it is
+        // the only one.
+        let mut points: Vec<usize> = [start].into_iter().chain(range.rev()).collect();
+        let same = |a: usize, b: usize| layers.iter().all(|layer| layer[a] == layer[b]);
+        points.dedup_by(|b, a| on[*a] && on[*b] && same(*a, *b));
+        if points.len() > 1 && same(points[0], points[points.len() - 1]) {
+            points.pop();
+        }
+        let count = points.len();
+        if count < 2 {
+            return;
+        }
+        for (place, &point) in points.iter().enumerate() {
+            let (before, after) = (
+                points[(place + count - 1) % count],
+                points[(place + 1) % count],
+            );
+            let implied = place > 0
+                && on[point]
+                && !on[before]
+                && !on[after]
+                && !extreme(layers[0][before], layers[0][after])
+                && halfway(layers, [before, point, after]);
+            if !implied {
+                self.on.push(on[point]);
+                for (own, layer) in self.layers.iter_mut().zip(layers) {
+                    own.push(layer[point]);
+                }
+            }
+        }
+        self.ends.push(self.on.len());
+    }
+
+    /// The bounds of the points at the default location, `None` for a glyph
+    /// without any. O(p) for p points.
+    pub fn bounds(&self) -> Option<[i16; 4]> {
+        let points = &self.layers[0];
+        let &[x, y] = points.first()?;
+        let bounds = points.iter().fold([x, y, x, y], |[a, b, c, d], &[x, y]| {
+            [a.min(x), b.min(y), c.max(x), d.max(y)]
+        });
+        Some(bounds.map(|value| value as i16))
+    }
+
+    /// Its points and contours. O(1).
+    pub fn counts(&self) -> [usize; 2] {
+        [self.on.len(), self.ends.len()]
+    }
+
+    /// Appends the glyph to `glyf`, padded to two bytes, flagged where its
+    /// contours may `overlap`. Fails where two points lie farther apart than
+    /// `glyf` holds, leaving it as it was. O(p) for p points.
+    pub fn write(&self, glyf: &mut Vec<u8>, overlap: bool, packed: &mut Packed) -> Result<()> {
+        let Some(bounds) = self.bounds() else {
+            return Ok(());
+        };
+        packed.clear();
+        let mut last = [0, 0];
+        for (&[x, y], &on) in self.layers[0].iter().zip(&self.on) {
+            packed.push([x - last[0], y - last[1]], on)?;
+            last = [x, y];
+        }
+        packed.write(glyf, bounds, &self.ends, overlap, &[]);
+        glyf.resize(glyf.len().next_multiple_of(2), 0);
+        Ok(())
+    }
+}
+
+fn double(point: &Point) -> [f64; 2] {
+    point.map(f64::from)
+}
+
+/// Whether the point of a smooth curve between control points at `a` and `b`
+/// is an extreme of it, or level or upright there.
+fn extreme(a: [i32; 2], b: [i32; 2]) -> bool {
+    a[0] == b[0] || a[1] == b[1]
+}
+
+/// Whether point `p` of `layers` lies within half a unit of the midpoint of
+/// points `a` and `b`, wherever their regions apply. O(l) for l layers.
+fn halfway(layers: &[Vec<[i32; 2]>], [a, p, b]: [usize; 3]) -> bool {
+    [0, 1].iter().all(|&axis| {
+        let off = |layer: &Vec<[i32; 2]>| 2 * layer[p][axis] - layer[a][axis] - layer[b][axis];
+        let offs = layers.iter().map(|layer| i64::from(off(layer).abs()));
+        offs.sum::<i64>() <= 1
+    })
+}
+
+/// `gvar` in the making.
+#[derive(Debug, Default)]
+pub struct Variations {
+    /// Each glyph's tuple variations: its regions, and their packed deltas.
+    glyphs: Vec<Vec<(u16, Vec<u8>)>>,
+    /// The bytes of the deltas.
+    pub bytes: usize,
+}
+
+impl Variations {
+    /// Adds the next glyph, of `contours`, whose advance, vertical origin,
+    /// and vertical advance move by `moves` in each region. O(p × r) for p
+    /// points and r regions.
+    pub fn push(&mut self, contours: &Contours, moves: &[(u16, [i32; 3])]) {
+        let count = contours.on.len();
+        let regions = contours
+            .regions
+            .iter()
+            .chain(moves.iter().map(|(region, _)| region));
+        let mut regions: Vec<u16> = regions.copied().collect();
+        regions.sort_unstable();
+        regions.dedup();
+        let tuples = regions.into_iter().map(|region| {
+            let outline = contours.regions.iter().position(|&own| own == region);
+            let moved = moves.iter().find(|(own, _)| *own == region);
+            let [advance, origin, height] = moved.map_or([0; 3], |(_, by)| *by);
+            // The four phantom points follow the outline's.
+            let phantoms = [[0, 0], [advance, 0], [0, origin], [0, origin - height]];
+            let mut packed = Vec::new();
+            for axis in 0..2 {
+                let mut deltas: Vec<i32> = match outline {
+                    Some(at) => contours.layers[at + 1].iter().map(|by| by[axis]).collect(),
+                    None => vec![0; count],
+                };
+                deltas.extend(phantoms.map(|by| by[axis]));
+                pack(&mut packed, &deltas);
+            }
+            (region, packed)
+        });
+        let tuples: Vec<(u16, Vec<u8>)> = tuples.collect();
+        self.bytes += tuples.iter().map(|(_, packed)| packed.len()).sum::<usize>();
+        self.glyphs.push(tuples);
+    }
+
+    /// The table, over `axes` axes, and how many glyphs it leaves without
+    /// their variations, whose deltas pass what its offsets reach. O(b) for
+    /// its b bytes, and O(r log r) for r regions.
+    pub fn write(&self, regions: &Regions, axes: usize) -> (Vec<u8>, usize) {
+        // The peaks that several tuples have go into the table once.
+        let mut uses: HashMap<Vec<i16>, usize> = HashMap::new();
+        let peak = |region: &Region| -> Vec<i16> { region.iter().map(|axis| axis[1]).collect() };
+        for (region, _) in self.glyphs.iter().flatten() {
+            *uses.entry(peak(regions.get(*region))).or_default() += 1;
+        }
+        let mut shared: Vec<(usize, Vec<i16>)> = (uses.into_iter())
+            .filter(|(_, uses)| *uses > 1)
+            .map(|(peak, uses)| (uses, peak))
+            .collect();
+        shared.sort_by(|a, b| b.cmp(a));
+        shared.truncate(MAX_TUPLES + 1);
+        let numbers: HashMap<&[i16], u16> =
+            shared.iter().map(|(_, peak)| &peak[..]).zip(0..).collect();
+        let words = |out: &mut Vec<u8>, values: &mut dyn Iterator<Item = i16>| {
+            out.extend(values.flat_map(i16::to_be_bytes));
+        };
+        let (mut data, mut offsets, mut left_out) = (Vec::new(), vec![0], 0);
+        for tuples in &self.glyphs {
+            let mut headers = Vec::new();
+            for (region, packed) in tuples {
+                let region = regions.get(*region);
+                let peak = peak(region);
+                headers.extend((packed.len() as u16).to_be_bytes());
+                let implied = (region.iter()).all(|&[a, b, c]| a == b.min(0) && c == b.max(0));
+                let number = numbers.get(&peak[..]);
+                let index = number.map_or(EMBEDDED_PEAK, |number| *number)
+                    | if implied { 0 } else { INTERMEDIATE };
+                headers.extend(index.to_be_bytes());
+                if number.is_none() {
+                    words(&mut headers, &mut peak.into_iter());
+                }
+                if !implied {
+                    for end in [0, 2] {
+                        words(&mut headers, &mut region.iter().map(|axis| axis[end]));
+                    }
+                }
+            }
+            let start = 4 + headers.len();
+            let fits = start <= 0xffff
+                && tuples.len() <= MAX_TUPLES
+                && tuples.iter().all(|(_, packed)| packed.len() <= 0xffff);
+            if !fits {
+                left_out += 1;
+            } else if !tuples.is_empty() {
+                // Every tuple shares the point numbers, 0 of them for all.
+                data.extend((tuples.len() as u16 | SHARED_POINTS).to_be_bytes());
+                data.extend((start as u16).to_be_bytes());
+                data.extend(headers);
+                data.push(0);
+                data.extend(tuples.iter().flat_map(|(_, packed)| packed));
+                data.resize(data.len().next_multiple_of(2), 0);
+            }
+            offsets.push(data.len() as u32);
+        }
+        let (offsets, long) = crate::tables::glyf::loca(&offsets, false);
+        let shared_at = 20 + offsets.len();
+        let data_at = shared_at + 2 * axes * shared.len();
+        let mut out = vec![0, 1, 0, 0];
+        out.extend((axes as u16).to_be_bytes());
+        out.extend((shared.len() as u16).to_be_bytes());
+        out.extend((shared_at as u32).to_be_bytes());
+        out.extend((self.glyphs.len() as u16).to_be_bytes());
+        out.extend(u16::from(long).to_be_bytes());
+        out.extend((data_at as u32).to_be_bytes());
+        out.extend(offsets);
+        words(&mut out, &mut shared.into_iter().flat_map(|(_, peak)| peak));
+        out.extend(data);
+        (out, left_out)
+    }
+}
+
+const SHARED_POINTS: u16 = 0x8000;
+const EMBEDDED_PEAK: u16 = 0x8000;
+const INTERMEDIATE: u16 = 0x4000;
+
+/// Appends `deltas` in runs of up to 64: of zeros, which take no bytes, of
+/// bytes, and of words. A single 0 between two bytes stays with them, as does
+/// a byte between two words, as a run of its own takes no fewer bytes. O(d)
+/// for d deltas.
+fn pack(out: &mut Vec<u8>, deltas: &[i32]) {
+    // The bytes a delta takes.
+    let size = |delta: i32| match delta {
+        0 => 0,
+        -128..=127 => 1,
+        _ => 2,
+    };
+    let mut at = 0;
+    while at < deltas.len() {
+        let own = size(deltas[at]);
+        let mut end = at + 1;
+        while end < deltas.len() && end - at < 64 {
+            let next = size(deltas[end]);
+            let after = deltas.get(end + 1).map(|&delta| size(delta));
+            if next != own && !(next + 1 == own && after == Some(own)) {
+                break;
+            }
+            end += 1;
+        }
+        let run = (end - at - 1) as u8;
+        out.push(match own {
+            0 => 0x80 | run,
+            1 => run,
+            _ => 0x40 | run,
+        });
+        for delta in &deltas[at..end] {
+            out.extend(&delta.to_be_bytes()[4 - own..]);
+        }
+        at = end;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The contours of `verbs` through `layers`, the regions numbered from 0.
+    fn contours(verbs: &[Verb], layers: Vec<Vec<Point>>) -> Contours {
+        let shape = Shape {
+            verbs: verbs.to_vec(),
+            regions: (0..layers.len() as u16 - 1).collect(),
+            shares: vec![Vec::new(); layers.len() - 1],
+            layers,
+        };
+        Contours::new(&shape, 0.5, &mut 0).unwrap().0
+    }
+
+    #[test]
+    fn a_circle_keeps_its_extremes_and_drops_what_is_implied() {
+        let (r, k) = (500.0, 276.0);
+        let circle = vec![
+            [r, 0.0],
+            [r, k],
+            [k, r],
+            [0.0, r],
+            [-k, r],
+            [-r, k],
+            [-r, 0.0],
+            [-r, -k],
+            [-k, -r],
+            [0.0, -r],
+            [k, -r],
+            [r, -k],
+            [r, 0.0],
+        ];
+        let verbs = [&[Verb::Move][..], &[Verb::Cubic; 4]].concat();
+        let circle = contours(&verbs, vec![circle]);
+        // Three curves a quarter, and the extremes, but none between two.
+        assert_eq!(circle.counts(), [16, 1]);
+        let on = circle.layers[0].iter().zip(&circle.on);
+        let on: Vec<[i32; 2]> = on.filter(|(_, on)| **on).map(|(p, _)| *p).collect();
+        assert_eq!(on, [[500, 0], [0, -500], [-500, 0], [0, 500]]);
+        assert_eq!(circle.bounds(), Some([-500, -500, 500, 500]));
+    }
+
+    #[test]
+    fn a_point_is_implied_only_where_it_is_everywhere() {
+        let verbs = [Verb::Move, Verb::Quad, Verb::Quad, Verb::Line];
+        let base = vec![
+            [0.0, 0.0],
+            [0.0, 80.0],
+            [50.0, 90.0],
+            [100.0, 100.0],
+            [200.0, 0.0],
+            [100.0, -50.0],
+        ];
+        let still = vec![[0.0; 2]; 6];
+        let mut moved = still.clone();
+        let count = |layers| contours(&verbs, layers).counts()[0];
+        assert_eq!(count(vec![base.clone()]), 5);
+        // One that a region takes from between its neighbours is not.
+        moved[2] = [0.0, 20.0];
+        assert_eq!(count(vec![base.clone(), moved.clone()]), 6);
+        // One that goes with them is.
+        moved[1] = [0.0, 20.0];
+        moved[3] = [0.0, 20.0];
+        assert_eq!(count(vec![base, moved]), 5);
+    }
+
+    #[test]
+    fn degenerate_contours_go() {
+        let point = contours(&[Verb::Move], vec![vec![[5.0, 5.0]]]);
+        assert_eq!(point.counts(), [0, 0]);
+        let twice = contours(&[Verb::Move, Verb::Line], vec![vec![[5.0, 5.0]; 2]]);
+        assert_eq!(twice.counts(), [0, 0]);
+        let far = Shape {
+            verbs: vec![Verb::Move, Verb::Line],
+            layers: vec![vec![[0.0, 0.0], [40_000.0, 0.0]]],
+            ..Shape::default()
+        };
+        assert!(Contours::new(&far, 0.5, &mut 0).is_none());
+    }
+
+    #[test]
+    fn deltas_pack_in_runs() {
+        let packed = |deltas: &[i32]| {
+            let mut out = Vec::new();
+            pack(&mut out, deltas);
+            out
+        };
+        assert_eq!(packed(&[0; 70]), [0x80 | 63, 0x80 | 5]);
+        assert_eq!(packed(&[1, 0, -2, 0, 0, 3]), [2, 1, 0, 254, 0x81, 0, 3]);
+        assert_eq!(packed(&[300, 5, -300]), [0x42, 1, 44, 0, 5, 254, 212]);
+        assert_eq!(packed(&[300, 5]), [0x40, 1, 44, 0, 5]);
+    }
+}
