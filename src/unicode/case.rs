@@ -73,58 +73,34 @@ fn push(out: &mut String, c: char, mapping: Mapping) {
     }
 }
 
-/// Whether a character passed blocks the dot conditions: Unicode's Table
-/// 3-17 lets only characters of combining class other than 0 and 230
-/// intervene. O(1).
-fn blocks_dot(c: char) -> bool {
-    matches!(props::get(c).canonical_combining_class, 0 | 230)
+/// The first of `chars` that blocks the dot conditions: Unicode's Table 3-17
+/// lets only characters of combining class other than 0 and 230 intervene.
+/// O(characters up to it).
+fn blocking(mut chars: impl Iterator<Item = char>) -> Option<char> {
+    chars.find(|&c| matches!(props::get(c).canonical_combining_class, 0 | 230))
 }
 
-/// Whether `condition` holds for the character at `at`, whose context
-/// before it is `before`. O(characters scanned after it).
-fn holds(condition: Condition, text: &str, at: usize, before: &Before) -> bool {
-    let c = text[at..].chars().next().expect("a character at `at`");
-    let mut after = text[at + c.len_utf8()..].chars();
+/// Whether `chars` start with a cased letter, after any case-ignorable
+/// characters. O(characters up to it).
+fn cased(chars: impl Iterator<Item = char>) -> bool {
+    let first = chars.map(props::get).find(|c| c.cased || !c.case_ignorable);
+    first.is_some_and(|c| c.cased)
+}
+
+/// Whether `condition` holds for the character at `at`. O(characters read on
+/// either side of it): over every character of a text with a condition O(n),
+/// as each of them ends what the others read.
+fn holds(condition: Condition, text: &str, at: usize) -> bool {
+    let before = text[..at].chars().rev();
+    let after = text[at..].chars().skip(1);
     match condition {
-        Condition::FinalSigma => {
-            // A cased letter and case-ignorables before, and no
-            // case-ignorables and a cased letter after.
-            let followed = after
-                .map(props::get)
-                .find(|next| next.cased || !next.case_ignorable)
-                .is_some_and(|next| next.cased);
-            before.cased && !followed
+        Condition::FinalSigma => !cased(after) && cased(before),
+        Condition::AfterSoftDotted => blocking(before).is_some_and(|c| props::get(c).soft_dotted),
+        Condition::AfterI => blocking(before) == Some('I'),
+        Condition::MoreAbove => {
+            blocking(after).is_some_and(|c| props::get(c).canonical_combining_class == 230)
         }
-        Condition::AfterSoftDotted => before
-            .dot_base
-            .is_some_and(|base| props::get(base).soft_dotted),
-        Condition::AfterI => before.dot_base == Some('I'),
-        Condition::MoreAbove => after
-            .find(|&next| blocks_dot(next))
-            .is_some_and(|next| props::get(next).canonical_combining_class == 230),
-        Condition::BeforeDot => {
-            after.find(|&next| blocks_dot(next) || next == '\u{307}') == Some('\u{307}')
-        }
-    }
-}
-
-/// What the conditions need of the text before a character.
-#[derive(Default)]
-struct Before {
-    /// Whether a cased letter and then only case-ignorables precede.
-    cased: bool,
-    /// The last character of combining class 0 or 230.
-    dot_base: Option<char>,
-}
-
-impl Before {
-    /// Takes in the character just passed. O(1).
-    fn push(&mut self, c: char) {
-        let properties = props::get(c);
-        self.cased = properties.cased || (properties.case_ignorable && self.cased);
-        if blocks_dot(c) {
-            self.dot_base = Some(c);
-        }
+        Condition::BeforeDot => blocking(after) == Some('\u{307}'),
     }
 }
 
@@ -134,7 +110,6 @@ impl Before {
 fn map(text: &str, tag: &str, kind: Kind, words: Option<&[usize]>) -> String {
     let language = parse(tag);
     let mut out = String::with_capacity(text.len());
-    let mut before = Before::default();
     let mut boundaries = words.unwrap_or(&[]).iter().peekable();
     let mut titled = true;
     for (at, c) in text.char_indices() {
@@ -146,7 +121,6 @@ fn map(text: &str, tag: &str, kind: Kind, words: Option<&[usize]>) -> String {
             // Before a word's first cased character, text stays as it is.
             Some(_) if !titled && !properties.cased => {
                 out.push(c);
-                before.push(c);
                 continue;
             }
             Some(_) if !titled => {
@@ -160,7 +134,7 @@ fn map(text: &str, tag: &str, kind: Kind, words: Option<&[usize]>) -> String {
                 && (special.language.is_none() || special.language == language)
                 && special
                     .condition
-                    .is_none_or(|condition| holds(condition, text, at, &before) != special.negated)
+                    .is_none_or(|condition| holds(condition, text, at) != special.negated)
         });
         match special {
             Some(special) => out.extend(match kind {
@@ -178,7 +152,6 @@ fn map(text: &str, tag: &str, kind: Kind, words: Option<&[usize]>) -> String {
                 push(&mut out, c, mapping);
             }
         }
-        before.push(c);
     }
     out
 }
