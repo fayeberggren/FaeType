@@ -151,7 +151,8 @@ impl Images {
         if image.pixels.is_empty() || *self.used_by(frame) + charge > self.budget {
             return image;
         }
-        // The oldest is none of this frame's, beside which the image fits.
+        // This frame's images and the new one fit together, so each image
+        // dropped is an earlier frame's.
         while self.bytes + charge > self.budget
             && let Some((used, hash)) = self.order.pop_first()
         {
