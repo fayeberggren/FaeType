@@ -2494,170 +2494,7 @@ pub fn rasterize(
 pub mod tests {
     use super::*;
     use crate::strips::Tiling;
-
-    /// A line in f64 pixels and its winding direction.
-    #[derive(Clone, Copy, Debug)]
-    struct Edge {
-        x0: f64,
-        y0: f64,
-        x1: f64,
-        y1: f64,
-    }
-
-    impl Edge {
-        fn x_at(&self, y: f64) -> f64 {
-            self.x0 + (y - self.y0) * (self.x1 - self.x0) / (self.y1 - self.y0)
-        }
-    }
-
-    /// The area of the band from `top` to `bottom` between −∞ and `x`
-    /// that lies right of the edge from `x_top` to `x_bottom`. O(1).
-    fn left_of(x_top: f64, x_bottom: f64, height: f64, x: f64) -> f64 {
-        let (low, high) = (x_top.min(x_bottom), x_top.max(x_bottom));
-        if x <= low {
-            0.0
-        } else if x >= high {
-            height * (x - (x_top + x_bottom) * 0.5)
-        } else {
-            (x - low) * (x - low) * height / (2.0 * (high - low))
-        }
-    }
-
-    /// The exact filled area of each pixel of a `width` × `height` image
-    /// under `rule`, from `lines` in raster units, `factor` raster pixels
-    /// per pixel: by horizontal bands at every row boundary, end point, and
-    /// intersection, in which the lines keep their order, each pair of
-    /// neighbors bounding a trapezoid whose area by column is exact. O(s² +
-    /// b × s log s) for s lines and b bands.
-    pub fn exact(lines: &[Line], width: u32, height: u32, rule: FillRule, factor: u32) -> Vec<f64> {
-        let scale = 1.0 / (f64::from(UNIT) * f64::from(factor));
-        let edges: Vec<(Edge, f64)> = lines
-            .iter()
-            .filter(|line| line.y0 != line.y1)
-            .map(|line| {
-                let edge = Edge {
-                    x0: f64::from(line.x0) * scale,
-                    y0: f64::from(line.y0) * scale,
-                    x1: f64::from(line.x1) * scale,
-                    y1: f64::from(line.y1) * scale,
-                };
-                (edge, if line.y1 > line.y0 { 1.0 } else { -1.0 })
-            })
-            .collect();
-        let mut ys: Vec<f64> = (0..=height).map(f64::from).collect();
-        for (edge, _) in &edges {
-            ys.extend([edge.y0, edge.y1]);
-        }
-        for (i, (a, _)) in edges.iter().enumerate() {
-            for (b, _) in &edges[i + 1..] {
-                // The intersection of the two segments, if they cross.
-                let (dax, day) = (a.x1 - a.x0, a.y1 - a.y0);
-                let (dbx, dby) = (b.x1 - b.x0, b.y1 - b.y0);
-                let denominator = dax * dby - day * dbx;
-                if denominator == 0.0 {
-                    continue;
-                }
-                let t = ((b.x0 - a.x0) * dby - (b.y0 - a.y0) * dbx) / denominator;
-                let u = ((b.x0 - a.x0) * day - (b.y0 - a.y0) * dax) / denominator;
-                if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
-                    ys.push(a.y0 + t * day);
-                }
-            }
-        }
-        ys.retain(|y| (0.0..=f64::from(height)).contains(y));
-        ys.sort_by(f64::total_cmp);
-        ys.dedup();
-        let mut area = vec![0.0; width as usize * height as usize];
-        let mut active = Vec::new();
-        for band in ys.windows(2) {
-            let (top, bottom) = (band[0], band[1]);
-            if bottom - top < 1e-12 {
-                continue;
-            }
-            let middle = (top + bottom) * 0.5;
-            let row = middle.floor() as usize;
-            active.clear();
-            for (edge, dir) in &edges {
-                let (low, high) = (edge.y0.min(edge.y1), edge.y0.max(edge.y1));
-                if low <= middle && middle < high {
-                    active.push((edge.x_at(middle), edge.x_at(top), edge.x_at(bottom), *dir));
-                }
-            }
-            active.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut winding = 0.0;
-            for pair in active.windows(2) {
-                winding += pair[0].3;
-                let filled = match rule {
-                    FillRule::NonZero => winding != 0.0,
-                    FillRule::EvenOdd => (winding as i64).rem_euclid(2) == 1,
-                };
-                if !filled {
-                    continue;
-                }
-                let (left, right) = (pair[0], pair[1]);
-                let h = bottom - top;
-                let within =
-                    |x: f64| left_of(left.1, left.2, h, x) - left_of(right.1, right.2, h, x);
-                let first = left.1.min(left.2).floor().max(0.0) as u32;
-                let last = (right.1.max(right.2).ceil() as u32).min(width);
-                for column in first..last {
-                    let x = f64::from(column);
-                    area[row * width as usize + column as usize] += within(x + 1.0) - within(x);
-                }
-            }
-        }
-        area
-    }
-
-    /// The subcells of a supersampled job that edges of two different
-    /// contours, or two edges of one contour that do not meet end to end,
-    /// both cross, counted per pixel: where accumulation may count area
-    /// twice. Each edge's subcells are found by sampling it every 1/32 of a
-    /// subcell. O(s × l + c²) for s lines of l subcells and c crossings.
-    pub fn doubled(contours: &[Vec<Line>], width: u32, height: u32) -> Vec<u32> {
-        use std::collections::HashMap;
-        let mut crossed: HashMap<(i32, i32), Vec<(usize, usize)>> = HashMap::new();
-        for (contour, lines) in contours.iter().enumerate() {
-            for (index, line) in lines.iter().enumerate() {
-                let length = (line.x1 - line.x0).abs().max((line.y1 - line.y0).abs());
-                let steps = (length / 8).max(1);
-                let mut seen = Vec::new();
-                for step in 0..=steps {
-                    let t = f64::from(step) / f64::from(steps);
-                    let x = f64::from(line.x0) + t * f64::from(line.x1 - line.x0);
-                    let y = f64::from(line.y0) + t * f64::from(line.y1 - line.y0);
-                    // The subcells this point touches, on boundaries both.
-                    for cx in [(x / 256.0).floor(), ((x - 1e-9) / 256.0).floor()] {
-                        for cy in [(y / 256.0).floor(), ((y - 1e-9) / 256.0).floor()] {
-                            let cell = (cx as i32, cy as i32);
-                            if !seen.contains(&cell) {
-                                seen.push(cell);
-                            }
-                        }
-                    }
-                }
-                for cell in seen {
-                    crossed.entry(cell).or_default().push((contour, index));
-                }
-            }
-        }
-        let mut count = vec![0; width as usize * height as usize];
-        for ((cx, cy), edges) in crossed {
-            let meet = |a: (usize, usize), b: (usize, usize)| {
-                let n = contours[a.0].len();
-                a.0 == b.0 && (a.1 == b.1 || (a.1 + 1) % n == b.1 || (b.1 + 1) % n == a.1)
-            };
-            let twice = edges
-                .iter()
-                .enumerate()
-                .any(|(i, &a)| edges[i + 1..].iter().any(|&b| !meet(a, b)));
-            let (px, py) = (cx.div_euclid(4), cy.div_euclid(4));
-            if twice && (0..width as i32).contains(&px) && (0..height as i32).contains(&py) {
-                count[(py as u32 * width + px as u32) as usize] += 1;
-            }
-        }
-        count
-    }
+    use crate::test_area::{compare, exact};
 
     /// A closed polygon of `n` points around (`cx`, `cy`) at `radius`,
     /// clockwise in y-down coordinates when `clockwise`, in raster units
@@ -2723,29 +2560,12 @@ pub mod tests {
     }
 
     /// Checks `contours`, as one unflagged or flagged job, against the
-    /// exact area: within 1/255 per pixel, plus 1/16 for each subcell
-    /// where a flagged job may count area twice. O(s² + c + p).
+    /// exact area ([`compare`]). O(as for it).
     fn check(contours: &[Vec<Line>], width: u32, height: u32, rule: FillRule, supersample: bool) {
-        let lines: Vec<Line> = contours.concat();
+        let lines = contours.concat();
         let coverage = rasterize(width, height, rule, supersample, &lines);
-        let factor = if supersample { SUPERSAMPLE } else { 1 };
-        let exact = exact(&lines, width, height, rule, factor);
-        let doubled = if supersample {
-            doubled(contours, width, height)
-        } else {
-            vec![0; exact.len()]
-        };
-        for (index, (&byte, &area)) in coverage.iter().zip(&exact).enumerate() {
-            let allowed = 1.0 + 255.0 / 16.0 * f64::from(doubled[index]);
-            let error = (f64::from(byte) - 255.0 * area).abs();
-            assert!(
-                error <= allowed + 1e-9,
-                "{rule:?}, pixel ({}, {}): {byte} against exact {:.3}",
-                index as u32 % width,
-                index as u32 / width,
-                255.0 * area
-            );
-        }
+        let compared = compare(&lines, [width, height], rule, supersample, &coverage);
+        assert_eq!(compared, Ok(()), "{rule:?}");
     }
 
     #[test]

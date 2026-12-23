@@ -3400,7 +3400,10 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   removed.
 - **Rasterisation reference:** an `f64` computation of the exact filled area
   per pixel from the same flattened segments, by horizontal strips at every row
-  boundary, end point, and intersection, O(s² + strips × s) for s segments.
+  boundary, end point, and intersection, O(s² + strips × s) for s segments. It
+  runs on random sets of overlapping contours and on every glyph of the corpus,
+  a variable face's at its default location, each axis's extremes, each named
+  instance, and 16 places inside its design space.
 
   | Outlines | Match the reference within |
   |---|---|
@@ -3412,10 +3415,9 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   winding, on every contour of up to five points of a 3 × 3 grid and on random
   contour sets of up to 600 points. Some of these have their points at the ends
   of the 24.8 range and about 0, where only exact products give the right signs.
-  The sweep's tree stays level wherever chains start and end. Every glyph of the
-  variable fonts in the corpus is tested at every named instance too: a glyph
-  the test clears rasterises within 1/255 per pixel of the reference, and every
-  glyph whose reference winding leaves {0, s} is flagged.
+  The sweep's tree stays level wherever chains start and end. A glyph of the
+  corpus that the test clears rasterises within 1/255 per pixel of the
+  reference above, so no overlap that shows goes unflagged.
 - **Sparse strips:** strips match the atlas path bit for bit on shapes with
   filled interiors between edge tiles, such as a ring and a bowl. Every
   printable ASCII glyph of Comic Mono and Comic Neue, Regular and Bold, at 300

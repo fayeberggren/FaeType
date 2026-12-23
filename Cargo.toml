@@ -36,6 +36,10 @@ name = "outlines"
 harness = false
 
 [[test]]
+name = "raster"
+harness = false
+
+[[test]]
 name = "font_fuzz"
 harness = false
 

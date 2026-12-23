@@ -99,3 +99,10 @@ resvg            git   5bdbae64eefadc4bf0caa56dcf91702037929086                 
 
 # Lucide 1.94.0's icons and its licence, for tests/svg.rs.
 lucide           git   4efd7845f98665cbc764c055fa90f3ac526ffc90                          https://github.com/lucide-icons/lucide  /LICENSE /icons/*.svg
+
+# Noto at one revision of its fonts: the hinted Regular of every family but
+# the UI variants, for the corpus of tests/raster.rs.
+noto             git   fbe71b8489db71939ab646f91dd3fb6e8d9cdc82                          https://github.com/notofonts/notofonts.github.io  /fonts/LICENSE /fonts/*/hinted/ttf/*-Regular.ttf !/fonts/*/hinted/ttf/*UI-Regular.ttf
+
+# Noto Sans KR, for Hangul and for CID-keyed CFF outlines, in the same corpus.
+noto-cjk         git   f8d157532fbfaeda587e826d4cd5b21a49186f7c                          https://github.com/notofonts/noto-cjk  /Sans/LICENSE /Sans/SubsetOTF/KR/NotoSansKR-Regular.otf
