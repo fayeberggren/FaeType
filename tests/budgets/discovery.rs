@@ -199,6 +199,7 @@ pub fn label(data: &Path, counter: &Counter) -> Result<Measured, String> {
             }),
             size: 16.0,
             features: Vec::new(),
+            letter_spacing: 0.0,
             language: "en".to_owned(),
             color: [0.0, 0.0, 0.0, 1.0],
             decoration: Decoration::default(),

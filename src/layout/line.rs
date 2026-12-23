@@ -17,6 +17,7 @@ use super::breaking::{Broken, Piece};
 use super::itemize::Presentation;
 use super::paragraph::Paragraph;
 use super::shaped::{Cluster, Item, Kind, Shapes, on_grid, opens, pixels};
+use super::spacing::Space;
 use super::{Align, ParagraphLayout, Style};
 
 /// A glyph placed in the layout.
@@ -28,7 +29,7 @@ pub struct Glyph {
     /// glyph's offset.
     pub x: f32,
     pub y: f32,
-    /// Its advance in pixels.
+    /// Its advance in pixels, without letter spacing and justification.
     pub advance: f32,
     /// The byte offset in the text of the first character it draws.
     pub cluster: usize,
@@ -66,7 +67,8 @@ impl<'a> GlyphRun<'a> {
     }
 
     /// Its advance width in pixels, with its white space, even that which
-    /// hangs at its line's end, and its justification. O(1).
+    /// hangs at its line's end, its letter spacing, and its justification.
+    /// O(1).
     pub fn width(&self) -> f32 {
         self.placed.advance(self.placed.clusters()) as f32
     }
@@ -91,7 +93,12 @@ impl<'a> GlyphRun<'a> {
                 _ => ligature.take().unwrap_or(left),
             };
             let at = start + cluster.range().start;
-            glyphs[cluster.glyphs()].iter().map(move |glyph| {
+            let (Range { end, .. }, inside) = (cluster.glyphs(), placed.space(k).inside);
+            cluster.glyphs().map(move |g| {
+                let glyph = &glyphs[g];
+                if g + 1 == end {
+                    pen += f64::from(inside);
+                }
                 let advance = glyph.x_advance as f32 * scale;
                 let x = pen as f32 + glyph.x_offset as f32 * scale;
                 pen += f64::from(advance);
@@ -154,6 +161,9 @@ pub(super) struct Segment {
     /// Its left edge from the line's.
     x: f64,
     justify: Justify,
+    /// The clusters of its shaping whose letter spacing before, and after,
+    /// them is dropped, as a line has none at its ends.
+    trim: [Option<usize>; 2],
 }
 
 /// A segment in the layout: what it draws, and its left edge there.
@@ -180,6 +190,19 @@ impl<'a> Placed<'a> {
     pub fn flip(&self, at: usize) -> usize {
         let Range { start, end } = self.segment.piece.clusters;
         if self.rtl() { start + end - 1 - at } else { at }
+    }
+
+    /// The letter spacing of cluster `k`, without what is dropped. O(1).
+    fn space(&self, k: usize) -> Space {
+        let mut space = self.shapes.space(k);
+        let [lead, tail] = self.segment.trim;
+        if lead == Some(k) {
+            space.lead = 0.0;
+        }
+        if tail == Some(k) {
+            space.tail = 0.0;
+        }
+        space
     }
 
     /// Its clusters from left to right. O(1) each.
@@ -217,10 +240,21 @@ impl<'a> Placed<'a> {
         self.shapes.opportunities(range.start, end.min(last)) + usize::from(end > last)
     }
 
-    /// The advance of its clusters `range`, with their justification space.
-    /// O(1).
-    fn advance(&self, range: Range<usize>) -> f64 {
+    /// The advance of its clusters `range` with their letter spacing. O(1).
+    fn own(&self, range: Range<usize>) -> f64 {
         let own = self.shapes.advance(range.clone());
+        if !self.shapes.spaced() {
+            return own;
+        }
+        let trim = self.segment.trim.map(|k| k.filter(|k| range.contains(k)));
+        let [lead, tail] = trim.map(|k| k.map_or_else(Space::default, |k| self.shapes.space(k)));
+        own - f64::from(lead.lead) - f64::from(tail.tail)
+    }
+
+    /// The advance of its clusters `range`, with their letter spacing and
+    /// justification space. O(1).
+    fn advance(&self, range: Range<usize>) -> f64 {
+        let own = self.own(range.clone());
         match self.segment.justify.each {
             0.0 => own,
             each => own + each * self.opportunities(range) as f64,
@@ -243,13 +277,14 @@ impl<'a> Placed<'a> {
         }
     }
 
-    /// Where the glyphs of cluster `k` start: at its left edge, or right to
-    /// left after its justification space. O(1).
+    /// Where the glyphs of cluster `k` start: past the letter spacing on its
+    /// left, and right to left past its justification space. O(1).
     fn glyphs_left(&self, k: usize) -> f64 {
+        let space = self.space(k);
         if self.rtl() {
-            self.edge(k) - self.shapes.advance(k..k + 1)
+            self.edge(k) - self.own(k..k + 1) + f64::from(space.tail)
         } else {
-            self.edge(k)
+            self.edge(k) + f64::from(space.lead)
         }
     }
 }
@@ -610,6 +645,7 @@ impl<'a> Context<'a> {
                 span,
                 x: 0.0,
                 justify: Justify::default(),
+                trim: [None; 2],
             });
             k = end;
         }
@@ -636,6 +672,39 @@ impl<'a> Context<'a> {
             }
         }
         (None, hang, content_end)
+    }
+
+    /// Drops the letter spacing at both ends of the line `segments`, in
+    /// logical order, as L2 orders them: before what shows first along its
+    /// paragraph's direction, and after what shows last up to `last`, its last
+    /// content cluster ([`Context::content`]), and before an ellipsis, whose
+    /// own space stands between them. O(s + h) for s segments and h clusters
+    /// at its ends that hang or are hidden.
+    fn trim(&self, segments: &mut [Segment], last: Option<(usize, usize)>) {
+        let level = self.paragraph.source.level;
+        // Whether a segment runs against its paragraph's direction.
+        let turned = |segment: &Segment| segment.level % 2 != level % 2;
+        let mut order: Vec<usize> = (0..segments.len()).collect();
+        bidi::reorder(&mut order, |&s| segments[s].level);
+        if level % 2 == 1 {
+            order.reverse();
+        }
+        let along = order.iter().flat_map(|&s| {
+            let (Range { start, end }, turned) =
+                (segments[s].piece.clusters.clone(), turned(&segments[s]));
+            (start..end).map(move |k| (s, if turned { start + end - 1 - k } else { k }))
+        });
+        let kind = |(s, k): (usize, usize)| self.shapes(&segments[s].piece).clusters[k].kind;
+        let first = along.clone().find(|&at| kind(at) != Kind::Hidden);
+        let last = along
+            .rev()
+            .find(|&at| Some(at) <= last && !matches!(kind(at), Kind::Hidden | Kind::Ellipsis));
+        for (side, found) in [first, last].into_iter().enumerate() {
+            if let Some((s, k)) = found {
+                let side = side ^ usize::from(turned(&segments[s]));
+                segments[s].trim[side] = Some(k);
+            }
+        }
     }
 
     /// Shares `room` pixels equally by the opportunities of the line
@@ -672,20 +741,20 @@ impl<'a> Context<'a> {
     }
 }
 
-/// The line `broken` of `pieces`, its top `top` pixels below its
-/// paragraph's: its pieces cut into segments of one style span and level,
-/// at the levels after L1 of their clusters' first characters, which the
-/// paragraph gives for itself as one line, the clusters that end the line
-/// holding only characters L1 resets there taking the paragraph's level; the
-/// segments reordered by L2, which, a segment's level being uniform, reverses
-/// the clusters of each odd one and keeps each cluster's glyphs in their
-/// shaped order, which is visual, so a run shaped right to left reads right
-/// to left and marks stay with their bases (L3); justified when the context
-/// asks, the space put after each opportunity's cluster on its logical end's
-/// side; its metrics the largest of its pieces' faces', moved by their items'
-/// baseline shifts. O(p + h + s × (log spans + log r + log c)) for p pieces,
-/// h clusters that hang at its end, s segments, r runs of one level, and c
-/// clusters, plus the bytes of the clusters that end the line where the
+/// The line `broken` of `pieces`, its top `top` pixels below its paragraph's:
+/// its pieces cut into segments of one style span and level, at the levels
+/// after L1 of their clusters' first characters, which the paragraph gives for
+/// itself as one line, the clusters that end the line holding only characters
+/// L1 resets there taking the paragraph's level; the letter spacing at its ends
+/// dropped; the segments reordered by L2, which, a segment's level being
+/// uniform, reverses the clusters of each odd one and keeps each cluster's
+/// glyphs in their shaped order, which is visual, so a run shaped right to left
+/// reads right to left and marks stay with their bases (L3); justified when the
+/// context asks, the space put after each opportunity's cluster on its logical
+/// end's side; its metrics the largest of its pieces' faces', moved by their
+/// items' baseline shifts. O(p + h + s × (log spans + log r + log c)) for p
+/// pieces, h clusters that hang at its end, s segments, r runs of one level,
+/// and c clusters, plus the bytes of the clusters that end the line where the
 /// paragraph's levels differ from its own.
 pub(super) fn place(
     context: &Context,
@@ -706,10 +775,16 @@ pub(super) fn place(
     }
     let segments = &mut segments[first_segment..];
     let (last, hang, content_end) = context.content(segments, broken.range.end);
+    if context.paragraph.source.spaced {
+        context.trim(segments, last);
+    }
     let mut content = round_up(broken.room);
     if let (Some(width), Some((s, k))) = (context.justify, last) {
-        let advance = |piece: &Piece| context.shapes(piece).advance(piece.clusters.clone());
-        let room = f64::from(width) - (pieces.iter().map(advance).sum::<f64>() - hang);
+        let advance = |segment: &Segment| {
+            let clusters = segment.piece.clusters.clone();
+            context.placed(segment).advance(clusters)
+        };
+        let room = f64::from(width) - (segments.iter().map(advance).sum::<f64>() - hang);
         if context.fill(&mut segments[..=s], k, room) {
             content = width;
         }
@@ -728,7 +803,8 @@ pub(super) fn place(
         metrics,
         width: x as f32,
         content,
-        hang: hang as f32,
+        // Without content all of it hangs, but for what its ends drop.
+        hang: last.map_or(x, |_| hang) as f32,
         hard_break: broken.hard,
         content_end,
         segments: first_segment..first_segment + segments.len(),

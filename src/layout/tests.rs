@@ -6,6 +6,7 @@ use std::fmt::Debug;
 
 use super::breaking::{Breaker, Broken, Piece, Reach};
 use super::shaped::{Cluster, Item, Kind, Setting, Shaped, Shapes, is_break};
+use super::spacing::Space;
 use super::*;
 use crate::face::FaceInstance;
 use crate::shape::ShapedRun;
@@ -27,6 +28,7 @@ fn style(faces: &[&FaceInstance], size: f32) -> Style {
         faces: Faces::Chain(faces.iter().map(|&face| face.clone()).collect()),
         size,
         features: Vec::new(),
+        letter_spacing: 0.0,
         language: String::new(),
         color: [0.0, 0.0, 0.0, 1.0],
         decoration: Decoration::default(),
@@ -682,7 +684,8 @@ fn push_faceless(
             "\u{2028}" => Kind::Break,
             _ => Kind::Content,
         };
-        shapes.push(Cluster::blank(range.clone(), kind), advance(cluster));
+        let cluster_advance = advance(cluster);
+        shapes.push(Cluster::blank(range.clone(), kind), cluster_advance);
     }
     let item = Item {
         range: ranges[0].start..ranges[ranges.len() - 1].end,
@@ -1177,8 +1180,8 @@ fn soft_broken_lines_justify() {
 type Case = (&'static str, f32, Option<Direction>, Align, Option<usize>);
 
 /// Layouts that hit-testing must invert: wrapped, bidi, justified,
-/// centred, truncated, with separators and an empty last line. O(their
-/// layouts).
+/// centred, truncated, with separators and an empty last line, each with and
+/// without letter spacing. O(their layouts).
 fn hit_cases() -> Vec<(String, ParagraphLayout)> {
     let ltr = Some(Direction::LeftToRight);
     let cases: [Case; 10] = [
@@ -1219,9 +1222,17 @@ fn hit_cases() -> Vec<(String, ParagraphLayout)> {
     ];
     cases
         .into_iter()
-        .map(|(text, chars, direction, align, max_lines)| {
+        .flat_map(|(text, chars, direction, align, max_lines)| {
             let layout = limited(text, chars, direction, align, max_lines);
-            (text.to_string(), layout)
+            let mut apart = layout.clone();
+            let mut style = style(&[&faces()[0]], MONO);
+            style.letter_spacing = ADVANCE / 4.0;
+            let span = StyleSpan {
+                range: 0..text.len(),
+                style,
+            };
+            apart.edit(&mut ShapeCache::new(), 0..text.len(), text, &[span]);
+            [layout, apart].map(|layout| (text.to_string(), layout))
         })
         .collect()
 }
@@ -1947,15 +1958,18 @@ fn drawn(line: &Line) -> impl PartialEq + Debug + use<> {
 }
 
 /// Styles that shape apart, or differ only in what they paint, or only in
-/// their language, in faces, sizes, and features that lines measure.
+/// their language, in faces, sizes, features, and letter spacing that lines
+/// measure.
 fn edited_styles() -> Vec<Style> {
     let [mono, _, neue, _] = faces();
-    let mut styles = vec![style(&[&neue, &mono], 40.0); 5];
+    let mut styles = vec![style(&[&neue, &mono], 40.0); 7];
     styles[1].color = [1.0, 0.0, 0.0, 1.0];
     styles[2] = style(&[&mono, &neue], 24.0);
     styles[3].language = "ja".into();
     styles[4].features = vec![Feature::new(b"kern", 0)];
     styles[4].decoration.underline = true;
+    styles[5].letter_spacing = 7.3;
+    styles[6].letter_spacing = -3.0;
     styles
 }
 
@@ -1978,7 +1992,7 @@ fn edits_give_the_layout_of_the_text_they_leave() {
         let direction = random.of(&directions);
         let (mut width, mut limit, mut align) = (random.of(&widths), None, Align::Start);
         // Characters of every style, or of the Japanese one alone.
-        let written = random.of(&[&[0, 1, 2, 3, 4][..], &[0, 1, 2, 3, 4], &[3]]);
+        let written = random.of(&[&[0, 1, 2, 3, 4][..], &[0, 1, 4, 5, 6], &[3]]);
         let mut model = Styles::default();
         let spans = model.spans(&styles);
         let mut layout =
@@ -2228,8 +2242,9 @@ fn an_edit_past_the_text_panics() {
 #[test]
 fn hits_and_carets_are_those_a_walk_over_the_line_finds() {
     // Clusters of bidi texts that advance nothing or go back, as
-    // positioning can make them.
+    // positioning can make them, or letter spacing.
     let advances = [0.0, 0.0, -30.0, -0.5, 1.0, 4.5, 9.0, 20.0];
+    let halves = [0.0, 0.0, 0.0, 2.5, 8.0, -1.5];
     let [mono_face, ..] = faces();
     let styled = Styled::new(&style(&[&mono_face], MONO), None);
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
@@ -2246,15 +2261,26 @@ fn hits_and_carets_are_those_a_walk_over_the_line_finds() {
         let mut paragraph = Paragraph::new(cache, text, spans, None, &mut Itemizer::default());
         let mut shapes = Shapes::with_capacity(0);
         for item in &paragraph.shapes.items {
-            let first = shapes.count();
+            let (first, mut spaces) = (shapes.count(), Vec::new());
             for cluster in &paragraph.shapes.clusters[item.shaped.clusters.clone()] {
+                let half = match cluster.kind {
+                    Kind::Content | Kind::Space => random.of(&halves),
+                    _ => 0.0,
+                };
+                let space = Space {
+                    lead: random.of(&[0.0, half]),
+                    tail: random.of(&[0.0, half]),
+                    inside: 0.0,
+                };
                 shapes.push(cluster.clone(), random.of(&advances));
+                spaces.push(space);
             }
+            shapes.set_apart(first, spaces);
             let part = item.part(item.range.clone());
             shapes.push_item(part, first, None);
         }
         paragraph.reach = Reach::new(&shapes, &breaking::flags(text, false));
-        paragraph.shapes = shapes;
+        (paragraph.shapes, paragraph.source.spaced) = (shapes, true);
         let mut layout = mono("", 1.0);
         layout.paragraphs = Tree::new(vec![paragraph]);
         let width = random.of(&[f32::INFINITY, 10.0, 60.0]);
@@ -2296,4 +2322,245 @@ fn hits_and_carets_are_those_a_walk_over_the_line_finds() {
         }
     }
     assert!(hits > 5000, "{hits}");
+}
+
+/// `text` in Comic Mono, `width` wide, in spans of a letter spacing each, up
+/// to the byte offset beside it; both in Comic Mono's advances.
+fn apart(text: &str, spacings: &[(usize, f32)], width: f32) -> ParagraphLayout {
+    let [mono, ..] = faces();
+    let mut start = 0;
+    let spans = spacings.iter().map(|&(end, spacing)| {
+        let mut style = style(&[&mono], MONO);
+        style.letter_spacing = spacing * ADVANCE;
+        let range = std::mem::replace(&mut start, end)..end;
+        StyleSpan { range, style }
+    });
+    let spans: Vec<StyleSpan> = spans.collect();
+    let (cache, width) = (&mut ShapeCache::new(), width * ADVANCE);
+    ParagraphLayout::new(cache, text, &spans, width, None, None, Align::Start)
+}
+
+#[test]
+fn letters_stand_apart_but_not_from_the_ends_of_a_line() {
+    // The examples of CSS Text 4, 8.2, its ems advances here.
+    let one = |text: &str, spacings: &[(usize, f32)]| {
+        let layout = apart(text, spacings, f32::INFINITY);
+        let width = first(&layout).width / ADVANCE;
+        (lefts(&layout).remove(0), width)
+    };
+    assert_eq!(one("abc", &[(3, 1.0)]), (vec![0.0, 2.0, 4.0], 5.0));
+    assert_eq!(one("abc", &[(3, -0.5)]), (vec![0.0, 0.5, 1.0], 2.0));
+    // Between two styles stands the mean of theirs.
+    let (found, width) = one("aabbcc", &[(2, 1.0), (4, 2.0), (6, 1.0)]);
+    assert_eq!(found, [0.0, 2.0, 4.5, 7.5, 10.0, 12.0]);
+    assert_eq!(width, 13.0);
+    // The space is there after bidi reordering: the alef, the second of the
+    // letters further apart, ends the line.
+    let (found, width) = one("abc\u{5d0}\u{5d1}\u{5d2}", &[(2, 1.0), (5, 2.0), (9, 1.0)]);
+    assert_eq!(found, [0.0, 2.0, 4.5, 7.0, 9.0, 11.5]);
+    assert_eq!(width, 12.5);
+    // A character that shows nothing takes no part, whatever its span's
+    // spacing, at the ends of a line too.
+    let joined = one("ab", &[(2, 1.0)]);
+    for (text, at) in [("a\u{200b}b", [1, 4, 5]), ("a\u{ad}b", [1, 3, 4])] {
+        for spacing in [0.0, 1.0, 3.0] {
+            let spans = [(at[0], 1.0), (at[1], spacing), (at[2], 1.0)];
+            let (found, width) = one(text, &spans);
+            assert_eq!([found[0], found[2]], *joined.0, "{text:?}");
+            assert_eq!(width, joined.1);
+        }
+    }
+    let (found, width) = one("\u{2060}ab\u{2060}", &[(8, 1.0)]);
+    assert_eq!((&found[1..3], width), (&joined.0[..], joined.1));
+    // Each line is as wide as its letters and the spaces between them.
+    let text = "aaa bbb";
+    let layout = apart(text, &[(7, 1.0)], 5.0);
+    assert_eq!(texts(&layout, text), ["aaa ", "bbb"]);
+    assert!(
+        lefts(&layout)
+            .iter()
+            .all(|line| line[..3] == [0.0, 2.0, 4.0])
+    );
+    assert!(
+        layout
+            .lines()
+            .all(|line| line.content_width() == 5.0 * ADVANCE)
+    );
+    assert_eq!(apart(text, &[(7, 1.0)], 13.0).line_count(), 1);
+    assert_eq!(apart(text, &[(7, 1.0)], 12.9).line_count(), 2);
+    // A caret stands in the middle of the space between two letters.
+    let layout = apart("abc", &[(3, 1.0)], f32::INFINITY);
+    let carets = [0, 1, 2, 3].map(|offset| {
+        let affinity = Affinity::Downstream;
+        layout.caret(Cursor { offset, affinity }).primary.x / ADVANCE
+    });
+    assert_eq!(carets, [0.0, 1.5, 3.5, 5.0]);
+    // What follows a tab starts on its stop, eight spaces and their spacing
+    // along, whatever its own.
+    let layout = apart("a\tb", &[(2, 1.0), (3, 0.5)], f32::INFINITY);
+    assert_eq!(lefts(&layout), [[0.0, 16.0]]);
+}
+
+#[test]
+fn spaced_letters_lie_like_wider_ones() {
+    // Where each letter has one glyph, letters apart lie where wider ones
+    // do in a line wider by one space.
+    let alone = |piece: &&&str| {
+        piece.chars().all(|c| {
+            use props::GraphemeBreak::{CR, Control, LF, Other};
+            let properties = props::get(c);
+            let whole = matches!(properties.grapheme_break, Other | CR | LF | Control);
+            // This space is half as wide as a letter.
+            let wide = c != '\u{202f}';
+            whole && wide && !super::spacing::is_cursive(properties.script)
+        })
+    };
+    let pieces: Vec<&str> = PIECES.iter().filter(alone).copied().collect();
+    assert!(pieces.len() > 20);
+    let [mono, ..] = faces();
+    let space = mono.face().glyph(' ').unwrap();
+    let mut random = Random(0xd1b5_4a32_d192_ed03);
+    let limits = [None, None, NonZeroUsize::new(1), NonZeroUsize::new(2)];
+    let aligns = [Align::Start, Align::Justify, Align::Center, Align::End];
+    let cache = &mut ShapeCache::new();
+    let mut lines = 0;
+    for _ in 0..600 {
+        let count = 1 + random.below(24);
+        let text: String = (0..count).map(|_| random.of(&pieces)).collect();
+        // A letter as wide as one of another size, less or more a space.
+        let (spacing, size) = random.of(&[(ADVANCE, 2.0 * MONO), (-ADVANCE / 2.0, MONO / 2.0)]);
+        let width = random.of(&[f32::INFINITY, 1.0, 1.5, 3.0, 4.5, 8.0, 16.0]) * ADVANCE;
+        let (limit, align) = (random.of(&limits), random.of(&aligns));
+        let direction = random.of(&[None, Some(Direction::RightToLeft)]);
+        let mut lay = |letter_spacing, size, width| {
+            let mut style = style(&[&mono], size);
+            style.letter_spacing = letter_spacing;
+            let range = 0..text.len();
+            let spans = [StyleSpan { range, style }];
+            ParagraphLayout::new(cache, &text, &spans, width, direction, limit, align)
+        };
+        let apart = lay(spacing, MONO, width);
+        let wider = lay(0.0, size, width + spacing);
+        let what = format!("{text:?} {spacing} px apart in {width}, {limit:?}, {align:?}");
+        assert_eq!(apart.line_count(), wider.line_count(), "{what}");
+        assert_eq!(apart.truncated(), wider.truncated(), "{what}");
+        for (apart, wider) in apart.lines().zip(wider.lines()) {
+            // What draws nothing may lie elsewhere: white space at a line's
+            // end hangs half a space nearer.
+            let shown = |line: &Line| -> Vec<Glyph> {
+                let glyphs = line.runs().flat_map(|run| run.glyphs());
+                let shows = |glyph: &Glyph| glyph.advance > 0.0 && glyph.id != space;
+                glyphs.filter(shows).collect()
+            };
+            let (a, b) = (shown(&apart), shown(&wider));
+            assert_eq!((&apart.range, a.len()), (&wider.range, b.len()), "{what}");
+            let alone = a.len() == 1;
+            for (a, b) in a.iter().zip(&b) {
+                // An ellipsis alone may stand for what draws nothing or
+                // after it.
+                let place = |glyph: &Glyph| (glyph.id, if alone { 0 } else { glyph.cluster });
+                assert_eq!(place(a), place(b), "{what}");
+                assert!((a.x - b.x).abs() < 1e-2, "{what}: {a:?}, {b:?}");
+            }
+            if !a.is_empty() {
+                let content = apart.content_width() + spacing;
+                assert!((content - wider.content_width()).abs() < 1e-2, "{what}");
+                lines += 1;
+            }
+        }
+    }
+    assert!(lines > 1000, "{lines}");
+}
+
+/// [`small`] unwrapped, 2 px apart, with `features`.
+fn small_apart(text: &str, face: &FaceInstance, features: Vec<Feature>) -> ParagraphLayout {
+    let mut style = style(&[face], 10.0);
+    (style.letter_spacing, style.features) = (2.0, features);
+    let range = 0..text.len();
+    let spans = [StyleSpan { range, style }];
+    let (cache, width) = (&mut ShapeCache::new(), f32::INFINITY);
+    ParagraphLayout::new(cache, text, &spans, width, None, None, Align::Start)
+}
+
+#[test]
+fn letters_apart_form_no_ligature_unless_asked() {
+    let face = ligature_face(&['f', 'i', 'l'], &[1, 2], None);
+    let layout = small_apart("fil", &face, Vec::new());
+    assert_eq!(placed(&layout), [[(1, 0.0), (2, 7.0), (3, 14.0)]]);
+    let layout = small_apart("fil", &face, vec![Feature::new(b"liga", 1)]);
+    assert_eq!(placed(&layout), [[(4, 0.0), (3, 7.0)]]);
+    // Its letters divide it alone, not the space beside it.
+    let affinity = Affinity::Downstream;
+    let carets = [0, 1, 2, 3].map(|offset| layout.caret(Cursor { offset, affinity }).primary.x);
+    assert_eq!(carets, [0.0, 2.5, 6.0, 12.0]);
+}
+
+#[test]
+fn cursive_words_stay_joined() {
+    // Lam and meem, as one glyph too; the marks and joiners between them and
+    // the numbers of their script part nothing.
+    let (lam, meem) = ('\u{644}', '\u{645}');
+    let face = ligature_face(&[lam, meem, ' ', '\u{6f1}', 'a'], &[1, 1], None);
+    let width = |text: &str| small_apart(text, &face, Vec::new()).width();
+    let word = format!("{lam}{meem}");
+    assert_eq!(width(&word), 10.0);
+    assert_eq!(width(&format!("{word} {word}")), 25.0 + 4.0);
+    assert_eq!(width(&format!("{lam}\u{200c}{meem}\u{6f1}")), 15.0);
+    assert_eq!(width(&format!("{word}a{word}")), 25.0 + 4.0);
+    let layout = small_apart(&format!("{lam}{lam}"), &face, Vec::new());
+    assert_eq!(placed(&layout), [[(6, 0.0)]]);
+}
+
+#[test]
+fn a_sara_am_stands_apart_in_its_cluster() {
+    // It draws a nikhahit over the letter before it and a sara aa after.
+    let thai = ['\u{e01}', '\u{e4d}', '\u{e32}', '\u{e33}'];
+    let face = ligature_face(&thai, &[1, 1], None);
+    let layout = small_apart("\u{e01}\u{e33}\u{e01}", &face, Vec::new());
+    assert_eq!(placed(&layout), [[(1, 0.0), (2, 0.0), (3, 7.0), (1, 14.0)]]);
+    assert_eq!(layout.width(), 19.0);
+}
+
+#[test]
+fn letter_spacing_shapes_nothing_again() {
+    let text = "Letters apart \u{5d0}\u{5d1}\u{5d2}";
+    let [mono, _, neue, _] = faces();
+    let cache = &mut ShapeCache::new();
+    let mut bytes = Vec::new();
+    for spacing in [1.0, 2.5, -1.0] {
+        let mut style = style(&[&neue, &mono], 20.0);
+        style.letter_spacing = spacing;
+        let range = 0..text.len();
+        let spans = [StyleSpan { range, style }];
+        let width = f32::INFINITY;
+        ParagraphLayout::new(cache, text, &spans, width, None, None, Align::Start);
+        bytes.push(cache.bytes());
+    }
+    assert_eq!(bytes, [bytes[0]; 3]);
+}
+
+#[test]
+fn every_letter_spacing_gives_finite_positions() {
+    let text = "ab\tc \u{5d0}\u{5d1} cd ef\u{ad}\ngh \u{627}\u{644}";
+    let lines = |spacing: f32, width: f32| {
+        let layout = apart(text, &[(4, spacing), (text.len(), -spacing)], width);
+        let lines = layout.lines().map(|line| {
+            let glyphs = line.runs().flat_map(|run| run.glyphs());
+            let mut values = vec![line.x, line.width, line.content_width()];
+            values.extend(glyphs.flat_map(|glyph| [glyph.x, glyph.advance]));
+            values
+        });
+        let lines: Vec<f32> = lines.flatten().collect();
+        assert!(lines.iter().all(|value| value.is_finite()), "{spacing}");
+        lines
+    };
+    for width in [0.0, 3.0, 1e3, f32::INFINITY] {
+        let none = lines(0.0, width);
+        for spacing in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(lines(spacing, width), none);
+        }
+        assert_eq!(lines(1e30, width), lines(65_535.0 / ADVANCE, width));
+        lines(-1.0, width);
+        lines(f32::MIN_POSITIVE, width);
+    }
 }

@@ -397,6 +397,7 @@ mod tests {
             faces: Faces::Chain(faces.iter().map(|&face| face.clone()).collect()),
             size: 16.0,
             features: Vec::new(),
+            letter_spacing: 0.0,
             language: String::new(),
             color: [0.0, 0.0, 0.0, 1.0],
             decoration: Decoration::default(),

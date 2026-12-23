@@ -99,11 +99,11 @@ impl Paragraph {
         itemizer: &mut Itemizer<'a>,
     ) -> Paragraph {
         let bidi = bidi::Paragraph::new(text, base);
-        // An empty span after its characters has no say in their breaks.
+        // An empty span after its characters has no say in them.
         let last = spans.partition_point(|span| span.end < text.len());
-        let styling = spans.iter().take(last + 1);
-        let mut languages = styling.map(|span| &span.styled.style.language);
-        let chinese_or_japanese = languages.all(|tag| has_language(tag, &["zh", "ja"]));
+        let mut styles = spans.iter().take(last + 1).map(|span| &span.styled.style);
+        let spaced = styles.clone().any(|style| style.letter_spacing != 0.0);
+        let chinese_or_japanese = styles.all(|style| has_language(&style.language, &["zh", "ja"]));
         let flags = breaking::flags(text, chinese_or_japanese);
         let items = itemizer.items(text, &spans, &bidi.levels, &flags);
         let source = Source {
@@ -111,6 +111,7 @@ impl Paragraph {
             spans,
             level: bidi.level,
             flags,
+            spaced,
         };
         let mut metrics = |item: &Item| itemizer.metrics(item, &source.spans[item.span].styled);
         let baselines =

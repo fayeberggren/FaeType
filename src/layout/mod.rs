@@ -17,6 +17,7 @@ mod itemize;
 mod line;
 mod paragraph;
 mod shaped;
+mod spacing;
 mod tabs;
 mod tree;
 
@@ -54,6 +55,14 @@ pub struct Style {
     /// Pixels per em; a size over 65.535 lays out as 65.535, a negative or
     /// non-finite one as 0.
     pub size: f32,
+    /// The space between characters in pixels, as CSS `letter-spacing`: half
+    /// of it on each side of every grapheme cluster, none at the ends of a
+    /// line. A negative one brings them together, one over 65.535 lays out as
+    /// 65.535, and a non-finite one as 0. The letters of a cursive script,
+    /// such as Arabic, stay joined, and only their words stand apart. Other
+    /// letters form no optional ligature (`liga`, `clig`) unless `features`
+    /// asks for it.
+    pub letter_spacing: f32,
     /// Features for the whole span; their ranges are ignored.
     pub features: Vec<Feature>,
     /// A BCP 47 language tag, or empty.
@@ -72,6 +81,7 @@ impl Style {
         let same = |(a, b): (&Feature, &Feature)| (a.tag, a.value) == (b.tag, b.value);
         self.faces == other.faces
             && pixels(self) == pixels(other)
+            && spacing::half(self) == spacing::half(other)
             && self.features.len() == other.features.len()
             && self.features.iter().zip(&other.features).all(same)
             && self.language == other.language

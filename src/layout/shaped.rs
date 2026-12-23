@@ -23,6 +23,7 @@ use super::Style;
 use super::breaking::GRAPHEME;
 use super::faces::Span;
 use super::itemize::{Presentation, is_own};
+use super::spacing::{self, Space, is_cursive};
 use crate::tables::base::Baselines;
 
 /// What shaping and breaking the items of a bidi paragraph read of it.
@@ -37,6 +38,8 @@ pub(super) struct Source {
     pub level: u8,
     /// Its break [`flags`](super::breaking::flags).
     pub flags: Vec<u8>,
+    /// Whether any of its styles has letter spacing.
+    pub spaced: bool,
 }
 
 /// An item: a range of one face, script, presentation, style span, and
@@ -67,6 +70,8 @@ pub(super) struct Setting {
     /// The ascent, descent, and line gap of its face in pixels, the ascent
     /// and descent moved by the shift, which its lines take the largest of.
     pub metrics: [f32; 3],
+    /// Half its style's letter spacing in pixels ([`spacing::half`]).
+    pub spacing: f32,
 }
 
 /// What a face gives text of one script at one size: zeros and the default
@@ -78,6 +83,8 @@ pub(super) struct ScriptMetrics {
     /// Its ascent, descent, and line gap in pixels.
     pub metrics: [f32; 3],
     pub baselines: Baselines,
+    /// Half its style's letter spacing in pixels ([`spacing::half`]).
+    pub spacing: f32,
 }
 
 impl ScriptMetrics {
@@ -92,6 +99,7 @@ impl ScriptMetrics {
                 scale,
                 metrics: [m.ascender * scale, -m.descender * scale, m.line_gap * scale],
                 baselines: face.baselines(script, size),
+                spacing: spacing::half(style),
             }
         })
     }
@@ -111,6 +119,7 @@ impl ScriptMetrics {
             scale: self.scale,
             shift,
             metrics: [ascent + shift, descent - shift, line_gap],
+            spacing: self.spacing,
         }
     }
 }
@@ -169,6 +178,10 @@ pub(super) fn dominant(items: &[Item]) -> Option<&Item> {
 pub(super) enum Kind {
     /// Anything drawn.
     Content,
+    /// Only characters that shaping hides, which draw nothing: told from
+    /// content in a paragraph with letter spacing alone, which passes over
+    /// them.
+    Hidden,
     /// White space that hangs at the end of a line ([`hanging_space`]).
     Space,
     /// A tab, which draws nothing, advances to a tab stop of its line, and
@@ -263,8 +276,12 @@ pub(super) struct Shapes {
     /// The items' clusters, item after item, then an end mark, whose sums
     /// are those of all of them.
     pub clusters: Vec<Cluster>,
-    /// The clusters that advance less than nothing, in order.
+    /// The clusters that advance less than nothing, in order, with their
+    /// letter spacing or without it.
     pub backward: Vec<usize>,
+    /// The letter spacing of the clusters, none in a paragraph without any: it
+    /// is in the sums too.
+    spaces: Vec<Space>,
 }
 
 /// Whether justification may widen the boundary between `cluster` and
@@ -282,6 +299,7 @@ impl Shapes {
             items: Vec::new(),
             clusters: Vec::with_capacity(clusters + 1),
             backward: Vec::new(),
+            spaces: Vec::new(),
         };
         shapes.clusters.push(Cluster::blank(0..0, Kind::Break));
         shapes
@@ -299,9 +317,11 @@ impl Shapes {
         // The first cluster dropped has the sums of those before it.
         self.clusters.truncate(clusters + 1);
         while self.backward.pop_if(|&mut at| at >= clusters).is_some() {}
+        self.spaces.truncate(clusters);
     }
 
-    /// The advance of clusters `range` in pixels, exact. O(1).
+    /// The advance of clusters `range` in pixels, their letter spacing with
+    /// it, exact. O(1).
     pub fn advance(&self, range: Range<usize>) -> f64 {
         self.clusters[range.end].x - self.clusters[range.start].x
     }
@@ -310,6 +330,43 @@ impl Shapes {
     /// `first` to `last`. O(1).
     pub fn opportunities(&self, first: usize, last: usize) -> usize {
         (self.clusters[last].opportunities - self.clusters[first].opportunities) as usize
+    }
+
+    /// Whether its clusters have letter spacing. O(1).
+    pub fn spaced(&self) -> bool {
+        !self.spaces.is_empty()
+    }
+
+    /// The letter spacing of cluster `k`. O(1).
+    pub fn space(&self, k: usize) -> Space {
+        self.spaces.get(k).copied().unwrap_or_default()
+    }
+
+    /// The first of clusters `range` that shaping does not hide, if any. O(h)
+    /// for the h hidden ones before it.
+    pub fn shown(&self, mut range: Range<usize>) -> Option<usize> {
+        range.find(|&k| self.clusters[k].kind != Kind::Hidden)
+    }
+
+    /// The letter spacing before the first of clusters `range` that shows, 0
+    /// where none does. O(as for [`Shapes::shown`]), O(1) without spacing.
+    pub fn lead(&self, range: Range<usize>) -> f32 {
+        if !self.spaced() {
+            return 0.0;
+        }
+        self.shown(range).map_or(0.0, |k| self.space(k).lead)
+    }
+
+    /// The letter spacing after the last cluster up to `k` that shows, where
+    /// `before` is that for the cluster before `k`. O(1).
+    pub fn tail(&self, k: usize, before: f64) -> f64 {
+        if !self.spaced() {
+            return 0.0;
+        }
+        match self.clusters[k].kind {
+            Kind::Hidden => before,
+            _ => f64::from(self.space(k).tail),
+        }
     }
 
     /// Pushes `cluster`, advancing `advance` pixels. O(1).
@@ -339,6 +396,24 @@ impl Shapes {
         }
     }
 
+    /// Gives the clusters from `first` on, which have no letter spacing,
+    /// `spaces`, one for each. O(clusters from there on), amortised.
+    pub fn set_apart(&mut self, first: usize, spaces: Vec<Space>) {
+        while self.backward.pop_if(|&mut at| at >= first).is_some() {}
+        let (mut start, mut added) = (self.clusters[first].x, 0.0);
+        for (k, space) in (first..).zip(&spaces) {
+            let end = &mut self.clusters[k + 1].x;
+            let (advance, sum) = (*end - start, space.sum());
+            (start, added) = (*end, added + sum);
+            *end += added;
+            if advance < 0.0 || advance + sum < 0.0 {
+                self.backward.push(k);
+            }
+        }
+        self.spaces.resize(first, Space::default());
+        self.spaces.extend(spaces);
+    }
+
     /// Pushes `item`, whose clusters are those from `first` on, with its
     /// glyphs `run`. O(1).
     pub fn push_item(&mut self, mut item: Item, first: usize, run: Option<Arc<ShapedRun>>) {
@@ -353,7 +428,9 @@ impl Shapes {
     /// at grapheme boundaries, and pushes it: its text in its face, script,
     /// and direction with its style's size, language, and features, which
     /// apply to the whole range, through `cache`; without a face, a cluster
-    /// per grapheme cluster without glyphs or advance. A tab, which is an
+    /// per grapheme cluster without glyphs or advance. Letters that spacing
+    /// parts form no optional ligature unless the features ask for it, by
+    /// which alone spacing changes what is shaped. A tab, which is an
     /// item alone, is not shaped, and has no advance until its line gives it
     /// one ([`Shapes::push_tab`]). O(range), plus [`ShapeCache::shape`]'s
     /// cost.
@@ -385,21 +462,76 @@ impl Shapes {
             range: None,
             ..*feature
         };
-        let features: Vec<Feature> = style.features.iter().map(whole).collect();
+        let mut features = Vec::new();
+        if item.setting.spacing != 0.0 && !is_cursive(item.script) {
+            // The style's own come after them and win.
+            features.extend([b"liga", b"clig"].map(|tag| Feature::new(tag, 0)));
+        }
+        features.extend(style.features.iter().map(whole));
         let run = cache.shape(face, &run, &features);
         self.groups(source, &item, &run.glyphs);
+        self.space_out(source, &item, first);
         self.push_item(item, first, Some(run));
     }
 
-    /// Pushes the tab `item`, which advances `advance` pixels. O(1).
+    /// Gives the clusters from `first` on, those of `item`, the letter spacing
+    /// of its style ([`Space::about`]): none for a separator and for one that
+    /// shaping hides, which it marks, and none between the parts of a
+    /// ligature. O(range), plus [`Space::about`], and O(1) in a paragraph
+    /// without spacing.
+    fn space_out(&mut self, source: &Source, item: &Item, first: usize) {
+        if !source.spaced {
+            return;
+        }
+        for cluster in &mut self.clusters[first..] {
+            let mut chars = source.text[cluster.range()].chars();
+            let hidden = chars.all(|c| is_default_ignorable(u32::from(c)));
+            if cluster.kind == Kind::Content && hidden {
+                cluster.kind = Kind::Hidden;
+            }
+        }
+        let space = |pair: &[Cluster]| {
+            let [cluster, next] = pair else {
+                return Space::default();
+            };
+            if !matches!(cluster.kind, Kind::Content | Kind::Space) {
+                return Space::default();
+            }
+            let part = cluster.inner || next.inner;
+            let glyphs = if part { 0 } else { cluster.glyphs().len() };
+            let half = item.setting.spacing;
+            let space = Space::about(&source.text, cluster.range(), half, glyphs);
+            Space {
+                lead: if cluster.inner { 0.0 } else { space.lead },
+                tail: if next.inner { 0.0 } else { space.tail },
+                ..space
+            }
+        };
+        let spaces = self.clusters[first..].windows(2).map(space).collect();
+        self.set_apart(first, spaces);
+    }
+
+    /// Pushes the tab `item`, which advances `advance` pixels between its
+    /// letter spacing. O(1).
     pub fn push_tab(&mut self, item: Item, advance: f32) {
         let first = self.count();
-        self.push(Cluster::blank(item.range.clone(), Kind::Tab), advance);
+        let tab = Cluster::blank(item.range.clone(), Kind::Tab);
+        self.push(tab, advance);
+        let half = item.setting.spacing;
+        if half != 0.0 {
+            let space = Space {
+                lead: half,
+                tail: half,
+                inside: 0.0,
+            };
+            self.set_apart(first, vec![space]);
+        }
         self.push_item(item, first, None);
     }
 
     /// Pushes the ellipsis `item`, shaped as `alone`, over the text it hides:
-    /// one cluster, without glyphs when the item has no face. O(1).
+    /// one cluster, without glyphs when the item has no face, its style's
+    /// whole letter spacing before it. O(1).
     pub fn push_ellipsis(&mut self, item: Item, alone: Option<Alone>) {
         let first = self.count();
         let (run, advance) = match alone {
@@ -411,6 +543,13 @@ impl Shapes {
             ..Cluster::blank(item.range.clone(), Kind::Ellipsis)
         };
         self.push(cluster, advance);
+        if item.setting.spacing != 0.0 {
+            let space = Space {
+                lead: 2.0 * item.setting.spacing,
+                ..Space::default()
+            };
+            self.set_apart(first, vec![space]);
+        }
         self.push_item(item, first, run);
     }
 
@@ -563,6 +702,16 @@ const GRID: f32 = 65_536.0;
 /// of lengths are exact, whatever their order, up to 2³⁷ px. O(1).
 pub(super) fn on_grid(length: f32) -> f32 {
     (length * GRID).round_ties_even() / GRID
+}
+
+/// The pixels of a length that a caller gives, on the grid ([`on_grid`]):
+/// within ±[`u16::MAX`], as [`pixels`] is, and 0 when it is not finite. O(1).
+pub(super) fn length(given: f32) -> f32 {
+    let most = f32::from(u16::MAX);
+    match given.is_finite() {
+        true => on_grid(given.clamp(-most, most)),
+        false => 0.0,
+    }
 }
 
 /// The pixels per em of `style`: its size, up to [`u16::MAX`], the most a
@@ -782,6 +931,7 @@ mod tests {
             faces: Faces::Chain(vec![face.clone()]),
             size: 20.0,
             features: Vec::new(),
+            letter_spacing: 0.0,
             language: String::new(),
             color: [0.0, 0.0, 0.0, 1.0],
             decoration: Decoration::default(),
@@ -805,6 +955,7 @@ mod tests {
             }],
             level: 0,
             flags: flags(text, false),
+            spaced: false,
         };
         let mut cache = ShapeCache::new();
         let mut shape = |item| {

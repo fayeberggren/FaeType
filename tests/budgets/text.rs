@@ -286,6 +286,7 @@ fn span(paragraph: &str, instance: &FaceInstance, text: &Text) -> StyleSpan {
             faces: Faces::Chain(vec![instance.clone()]),
             size: f32::from(SIZE),
             features: Vec::new(),
+            letter_spacing: 0.0,
             language: text.language.to_string(),
             color: [0.0, 0.0, 0.0, 1.0],
             decoration: Decoration::default(),

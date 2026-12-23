@@ -1,18 +1,18 @@
-//! Tab stops (`docs/design.md`, Paragraph layout, step 3): a tab draws
-//! nothing and advances to the next stop of its line, as CSS Text 3's
-//! preserved tabs do (4.1.2). The stops lie at the multiples of eight
-//! advances of U+0020 from the line's start, `tab-size`'s initial value
-//! (4.2), in the first face and size of the text's first span, which stands
-//! for the paragraph's own style. CSS measures them from the edge of the
-//! block that holds the line, which is the line's start where it is aligned
-//! to it; elsewhere the line's place follows from its width, tabs included,
-//! so the stops move with the line.
+//! Tab stops (`docs/design.md`, Paragraph layout, step 3): a tab draws nothing
+//! and advances to the next stop of its line, as CSS Text 3's preserved tabs do
+//! (4.1.2). The stops lie at the multiples of eight advances of U+0020 from the
+//! line's start, `tab-size`'s initial value (4.2), in the first face, size, and
+//! letter spacing of the text's first span, which stands for the paragraph's
+//! own style. CSS measures them from the edge of the block that holds the line,
+//! which is the line's start where it is aligned to it; elsewhere the line's
+//! place follows from its width, tabs included, so the stops move with the
+//! line.
 
 use crate::face::FaceInstance;
 use crate::shape::{Direction, ShapeCache};
 
-use super::Style;
 use super::shaped::{pixels, shape_alone};
+use super::{Style, spacing};
 
 /// The spaces a tab stop is wide.
 const SPACES: f64 = 8.0;
@@ -42,7 +42,7 @@ impl TabStops {
         };
         let (space, zero) = (advance(" "), advance("0"));
         TabStops {
-            every: SPACES * space,
+            every: SPACES * (space + 2.0 * f64::from(spacing::half(style))),
             least: match face.glyph('0') {
                 Some(_) => zero / 2.0,
                 None => f64::from(pixels(style)) / 4.0,

@@ -855,7 +855,7 @@ The text splits where one of these changes:
 - the presentation, emoji or text (below);
 - the face;
 - the style properties that change shaping: font, size, weight, variations,
-  features, and language.
+  features, letter spacing, and language.
 
 A change of colour or decoration splits only the painted runs, so Arabic
 joining, ligatures, and kerning continue across it. A glyph that spans such a
@@ -944,6 +944,24 @@ hides, which take nothing. The carets of format 2 count as absent, since they
 are given as an outline point. The glyphs belong to the first part, no
 justification goes between the parts, and a break between them is unsafe.
 
+**Letter spacing.** A style's `letter_spacing` is a length in pixels, as its
+size is, and may be negative. It stands between characters as CSS Text 4 (8.2)
+has it:
+
+| Where | Space |
+|---|---|
+| Between two grapheme clusters | Half of each one's spacing, so the mean where their styles differ. A caret stands between the halves |
+| At the ends of a line | None. A right-aligned or justified line ends flush |
+| Beside a character that shaping hides | As if that were not there |
+| Between two letters or numbers of a cursive script, such as Arabic, Syriac, or Mongolian | None, so a word stays joined and takes space at its ends alone (8.2.1). The scripts are those that Appendix D lists, and the others whose letters have joining types |
+| In a ligature | None between its parts. Characters that spacing parts form no optional ligature (`liga`, `clig`), unless the style's own features turn it on |
+| In a cluster that ends in a Thai or Lao sara am | A whole one before its sara aa, which is a letter of its own (1.3.1) |
+| Before an ellipsis | The whole spacing of its own style, which CSS leaves open |
+
+The amount is added to the clusters' advances after shaping. So texts that
+differ only in it share their runs in the [shaping cache](#shaping-cache), and
+every sum, search, and caret below has it already.
+
 ### Step 3: break lines
 
 Lines break greedily at the opportunities of UAX #14, the places where a line
@@ -964,7 +982,9 @@ as with CSS `hyphens: none`.
 (4.1.2) has it.
 
 - The stops lie at multiples of eight spaces, `tab-size`'s initial value, in the
-  first face and size of the text's first span.
+  first face, size, and letter spacing of the text's first span.
+- What follows a tab starts on the stop. The letter spacing before it lies
+  before the stop.
 - A stop less than half a "0" away is passed over for the next.
 - They are measured from the line's start, where CSS measures from the edge of
   the block that holds it. The two are the same on a line aligned to the start.
@@ -993,9 +1013,9 @@ lists its mandatory breaks and its tabs.
   it has. After that, its lines end where the advances of the shaped items put
   them. Such a line overflows where its pieces, shaped again, are wider, and
   `Line::content_width` gives their width.
-- **Tabs, and negative advances**, which positioning can give, make a line's
-  content depend on where the line starts. Its clusters are then summed once, up
-  to twice its width.
+- **Tabs, and negative advances**, which positioning and negative letter spacing
+  can give, make a line's content depend on where the line starts. Its clusters
+  are then summed once, up to twice its width.
 - **A width fits what it was measured from.** Cluster advances are multiples of
   1/65.536 px, whose sums in `f64` are exact however they are taken. A layout
   whose lines fit keeps them, unless the work runs out, in every width from the
@@ -1014,6 +1034,12 @@ A cluster takes its first character's level after L1, which the paragraph
 computes once. At a line's end, L1 gives the paragraph's level only to the
 clusters that end the line and whose characters it resets all: white space,
 isolate formatters, the characters that X9 removes, and separators.
+
+**Letter spacing** is dropped before the first cluster and after the last of a
+line's content, as the line shows them after reordering. Breaking drops it at
+the first and last in the order of the text. The two differ only where a line of
+several directions also has several spacings at its ends, by half the difference
+between these.
 
 **Alignment.** Alignment and justification apply next. Justification widens the
 opportunities that shaping chose per cluster: CSS Text 3's word separators, and
@@ -1062,7 +1088,8 @@ lays out.
 shaping placed by its left edge. The position of a cluster or glyph is worked
 out when read, from the shaping's sums of advances and the opportunities before
 it. So a line allocates nothing, except where it reshapes a piece, sums its
-clusters, ends with the ellipsis, or holds segments of several bidi levels.
+clusters, ends with the ellipsis, has letter spacing, or holds segments of
+several bidi levels.
 
 Placing a line costs per segment, O(pieces + h + segments × (log spans +
 log levels + log clusters)), for the h clusters that hang at its end and the
@@ -3101,7 +3128,7 @@ dictionaries.
 | `FaceInstance` | A face at variation coordinates: metrics, coverage, outlines, rasters, and the grid-fitting analysis |
 | `FaceInstance::math(size)` | The [`MATH`](#math-table) view, with `stretch` |
 | `FaceInstance::base(size)`, `baselines(script, size)` | The [`BASE`](#base-baselines) view. A script's baselines for horizontal text, and the one it aligns by |
-| `Style`, `StyleSpan` | A span's faces, size, features, language, colour, and decoration (underline, overline, line-through). The faces are `Faces::Chain`, a fallback chain of face instances, or `Faces::Families`, a collection's family list with a weight, width, slope, and variations |
+| `Style`, `StyleSpan` | A span's faces, size, features, [letter spacing](#step-2-shape), language, colour, and decoration (underline, overline, line-through). The faces are `Faces::Chain`, a fallback chain of face instances, or `Faces::Families`, a collection's family list with a weight, width, slope, and variations |
 | `shape(instance, run, features) -> ShapedRun` | [Shaping](#shaping) a run: glyph IDs, advances and offsets in font units, clusters as byte offsets from the run's start, and where a line can break. `ShapeCache::shape` is the cached form |
 | `ParagraphLayout::new(cache, text, spans, max_width, direction, max_lines, align)` | A text of one or more paragraphs laid out through your `ShapeCache` (below) |
 | `GlyphCache` | The [atlas](#atlas) (below) |
@@ -3430,6 +3457,8 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
 - **Layout:**
   - the conformance files of UAX #9, #14, and #29;
   - random edits, each of which leaves the layout that its text has when new;
+  - the examples of CSS Text 4 for letter spacing, and random texts whose
+    spaced letters must lie where wider ones do;
   - fallback across mixed scripts;
   - Latin, Han, and Devanagari runs that share a line by their baselines, in
     fonts with and without `BASE`, at one size and two;

@@ -103,6 +103,7 @@ fn spans(text: &str, faces: &[&FaceInstance], size: f32) -> Vec<StyleSpan> {
             faces: Faces::Chain(faces.iter().map(|&face| face.clone()).collect()),
             size,
             features: Vec::new(),
+            letter_spacing: 0.0,
             language: String::new(),
             color: [0.0, 0.0, 0.0, 1.0],
             decoration: Decoration::default(),
