@@ -225,26 +225,14 @@ impl Paragraph {
     /// L1 resets separators and the whitespace before them and at the line's
     /// end to the paragraph level. O(line length).
     pub fn line_levels(&self, line: Range<usize>) -> Vec<u8> {
-        use BidiClass::*;
         let mut levels = self.levels[line.clone()].to_vec();
-        let classes = &self.classes[line];
-        // Whitespace, isolate formatters, and the characters X9 removed,
-        // which count as whitespace here (UAX #9, section 5.2).
-        let space =
-            |class: BidiClass| matches!(class, WS | FSI | LRI | RLI | PDI) || removed(class);
-        let mut trailing = levels.len();
-        for index in (0..levels.len()).rev() {
-            let class = classes[index];
-            if matches!(class, S | B) {
-                levels[index] = self.level;
-                trailing = index;
-            } else if space(class) {
-                if trailing == index + 1 {
-                    levels[index] = self.level;
-                    trailing = index;
-                }
-            } else {
-                trailing = usize::MAX;
+        // Whether all up to the next separator or the line's end reset.
+        let mut trailing = true;
+        for (level, &class) in levels.iter_mut().zip(&self.classes[line]).rev() {
+            let separator = matches!(class, BidiClass::S | BidiClass::B);
+            trailing = separator || trailing && resets_at_line_end(class);
+            if trailing {
+                *level = self.level;
             }
         }
         levels
