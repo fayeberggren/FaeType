@@ -9,11 +9,6 @@
 //! its [`Spans`]. A group that composites as its content would without it,
 //! alone over pixels nothing has painted, has no layer: its content draws
 //! into the one below.
-//!
-//! A shape rasterises within its layer's frame, the pixels its group's
-//! clip and those around it leave, which holds the layer's window: cut to
-//! the window, lines crossing its left side would round differently
-//! ([`clip_edge`]).
 
 use std::ops::Range;
 
@@ -25,7 +20,7 @@ use super::{
     BAND, Bounds, Error, Group, MAX_DEPTH, MAX_SIDE, MEMORY, MaskKind, Mode, Op, Pixel, Shape,
     Space, Surface, image_memory, max_fill_work,
 };
-use crate::raster::{Line, SUPERSAMPLE, UNIT, line_work, push_line};
+use crate::raster::{Line, SUPERSAMPLE, UNIT, line_work, push_line_within};
 
 /// The pixel operations that reading an op or a filter primitive once counts,
 /// a template choice: each then takes 8 to 89 instructions.
@@ -85,7 +80,7 @@ pub(super) struct Composite<'a> {
 #[derive(Debug)]
 pub(super) struct Coverage<'a> {
     pub shape: &'a Shape,
-    /// Its pixels in its layer's frame.
+    /// The pixels it is for, of those the shape may cover.
     pub bounds: Bounds,
     /// Its lines among the plan's.
     pub lines: Range<usize>,
@@ -120,7 +115,8 @@ struct Planner<'a, 'b> {
 struct Open {
     /// Its first step.
     start: usize,
-    /// Where its shapes rasterise.
+    /// What the clips of its group and those around it leave of the picture,
+    /// or what the filter of its group reads of that.
     frame: Bounds,
     /// The pixels it holds.
     window: Bounds,
@@ -204,14 +200,13 @@ impl<'a> Planner<'a, '_> {
                     let Some(shader) = Shader::new(paint, surface.space) else {
                         continue;
                     };
-                    let bounds = pixels.intersect(&top.frame);
-                    let region = bounds.intersect(&top.window);
+                    let region = pixels.intersect(&top.window);
                     if region.is_empty() {
                         continue;
                     }
                     // Its coverage counts each pixel once already.
                     let (coverage, counted) = match shape {
-                        Some(shape) => (Some(self.coverage(shape, bounds, region)?), 1),
+                        Some(shape) => (Some(self.coverage(shape, region)?), 1),
                         None => (None, 0),
                     };
                     self.canvas
@@ -245,8 +240,7 @@ impl<'a> Planner<'a, '_> {
                     let Some((Some((group, clip)), open)) = layers.pop() else {
                         return Err(Error::Unbalanced);
                     };
-                    let (_, below) = layers.last_mut().expect("the picture's layer");
-                    self.close(group, clip, open, below.frame)?;
+                    self.close(group, clip, open)?;
                 }
             }
         }
@@ -270,17 +264,10 @@ impl<'a> Planner<'a, '_> {
         window.bands(self.plan.height).next().unwrap_or_default()
     }
 
-    /// Plans the composite of `group`, whose clip may cover `pixels`, onto
-    /// a layer whose shapes rasterise in `below`, or drops its steps where
-    /// it changes nothing used. O(p + l) for its clip's p points and l
-    /// lines.
-    fn close(
-        &mut self,
-        group: &'a Group,
-        pixels: Bounds,
-        open: Open,
-        below: Bounds,
-    ) -> Result<(), Error> {
+    /// Plans the composite of `group`, whose clip may cover `pixels`, or drops
+    /// its steps where it changes nothing used. O(p + l) for its clip's p
+    /// points and l lines.
+    fn close(&mut self, group: &'a Group, pixels: Bounds, open: Open) -> Result<(), Error> {
         if open.joins {
             return Ok(());
         }
@@ -293,7 +280,7 @@ impl<'a> Planner<'a, '_> {
             return Ok(());
         }
         let clip = match &group.clip {
-            Some(clip) => Some(self.coverage(clip, pixels.intersect(&below), region)?),
+            Some(clip) => Some(self.coverage(clip, pixels.intersect(&region))?),
             None => None,
         };
         self.canvas.spend(worked(&region) * group.mode.work())?;
@@ -315,18 +302,12 @@ impl<'a> Planner<'a, '_> {
         Ok(())
     }
 
-    /// The coverage of `shape`, whose pixels in its layer's frame are
-    /// `bounds`, over the rows of `region`, at least one of each, its work
-    /// charged: [`Error::Fill`] where that passes [`max_fill_work`], else
-    /// [`Error::Work`] past the picture's limit, for either only the lines
-    /// made until then charged. O(p + min(l, limit)) for its p points and l
-    /// lines.
-    fn coverage(
-        &mut self,
-        shape: &'a Shape,
-        bounds: Bounds,
-        region: Bounds,
-    ) -> Result<Coverage<'a>, Error> {
+    /// The coverage of `shape` over `bounds`, at least one of the pixels it
+    /// may cover, its work charged: [`Error::Fill`] where that passes
+    /// [`max_fill_work`], else [`Error::Work`] past the picture's limit, for
+    /// either only the lines made until then charged. O(p + min(l, limit))
+    /// for its p points and l lines.
+    fn coverage(&mut self, shape: &'a Shape, bounds: Bounds) -> Result<Coverage<'a>, Error> {
         if bounds.width() > WIDEST || bounds.height() > TALLEST {
             return Err(Error::Size);
         }
@@ -334,12 +315,7 @@ impl<'a> Planner<'a, '_> {
         let most = max_fill_work(self.size);
         let lines = &mut self.plan.lines;
         let start = lines.len();
-        let rows = Bounds {
-            y0: region.y0,
-            y1: region.y1,
-            ..bounds
-        };
-        let work = coverage_work(shape, bounds, rows, left.min(most), lines);
+        let work = coverage_work(shape, bounds, left.min(most), lines);
         let made = (lines.len() - start) as u64;
         let Some(work) = work else {
             self.canvas.spent += made;
@@ -350,7 +326,7 @@ impl<'a> Planner<'a, '_> {
             });
         };
         // Each band after the first goes through all of them again.
-        let again = made * (rows.height() / BAND) as u64;
+        let again = made * (bounds.height() / BAND) as u64;
         self.canvas.spend(work + again)?;
         Ok(Coverage {
             shape,
@@ -397,7 +373,7 @@ pub(super) fn fill_work(ops: &[Op], area: Bounds) -> u64 {
         let bounds = shape.pixels().intersect(&area);
         if !bounds.is_empty() {
             out.clear();
-            let work = coverage_work(shape, bounds, bounds, u64::MAX, &mut out);
+            let work = coverage_work(shape, bounds, u64::MAX, &mut out);
             most = most.max(work.unwrap_or(0));
         }
     }
@@ -405,22 +381,16 @@ pub(super) fn fill_work(ops: &[Op], area: Bounds) -> u64 {
 }
 
 /// Appends the [`lines`] of `shape` to `out` and counts the work its
-/// coverage of the pixels `rows` takes: theirs, and one for each pixel of
+/// coverage of the pixels `bounds` takes: theirs, and one for each pixel of
 /// whole blocks; `None` once that passes `limit`. O(as for [`lines`]).
-fn coverage_work(
-    shape: &Shape,
-    bounds: Bounds,
-    rows: Bounds,
-    limit: u64,
-    out: &mut Vec<Line>,
-) -> Option<u64> {
-    let pixels = worked(&rows);
+fn coverage_work(shape: &Shape, bounds: Bounds, limit: u64, out: &mut Vec<Line>) -> Option<u64> {
+    let pixels = worked(&bounds);
     let left = limit.checked_sub(pixels)?;
     Some(pixels + lines(shape, bounds, left, out)?)
 }
 
-/// Appends the lines of `shape` within `bounds`, its pixels in an extent,
-/// at least one, to `out`, in raster units from the corner of `bounds`, and
+/// Appends the lines that cover what `shape` does of `bounds`, at least one of
+/// the pixels it may cover, to `out`, in raster units from their corner, and
 /// counts the [`line_work`] of each but horizontal ones, which cover nothing;
 /// `None` once that passes `limit`. O(p + min(l, limit)) for p points and l
 /// lines.
@@ -440,83 +410,27 @@ pub(super) fn lines(shape: &Shape, bounds: Bounds, limit: u64, out: &mut Vec<Lin
         }
         out.truncate(start);
     }
-    let unit = f64::from(UNIT * factor);
-    let sides = [bounds.width(), bounds.height()].map(|side| side as f64 * unit);
-    let from = |v: i32, corner: i32| {
-        ((i64::from(v) - i64::from(corner) * i64::from(UNIT)) * i64::from(factor)) as f64
-    };
-    let at = |[x, y]: [i32; 2]| [from(x, bounds.x0), from(y, bounds.y0)];
+    let factor = i64::from(factor);
+    let unit = i64::from(UNIT) * factor;
+    let [left, top] = [bounds.x0, bounds.y0].map(|v| i64::from(v) * unit);
+    let sides = [bounds.width(), bounds.height()].map(|side| side as i64 * unit);
+    let at = |[x, y]: [i32; 2]| [i64::from(x) * factor - left, i64::from(y) * factor - top];
     let mut work = 0;
     for contour in shape.polygons.contours() {
-        let mut a = contour.last().map_or([0.0; 2], |&point| at(point));
+        let Some(&last) = contour.last() else {
+            continue;
+        };
+        let mut from = at(last);
         for &point in contour {
-            let b = at(point);
-            if a[1] != b[1] {
-                clip_edge(a, b, sides, |from, to| work += push_line(out, from, to));
-                if work > limit {
-                    return None;
-                }
+            let to = at(point);
+            work += push_line_within(out, from, to, sides);
+            if work > limit {
+                return None;
             }
-            a = b;
+            from = to;
         }
     }
     Some(work)
-}
-
-/// Clips the edge from `a` to `b`, not horizontal, in raster units from the
-/// corner of a box of `sides`: parts above or below it dropped, and parts
-/// left of it moved onto its side, which keeps the winding they carry into
-/// it. Gives `emit` each part's ends, rounded to whole units, but parts right
-/// of the box. O(1), with at most three parts.
-fn clip_edge(
-    a: [f64; 2],
-    b: [f64; 2],
-    [right, bottom]: [f64; 2],
-    mut emit: impl FnMut([i32; 2], [i32; 2]),
-) {
-    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    // The parameter range within the rows.
-    let (ta, tb) = (-a[1] / dy, (bottom - a[1]) / dy);
-    let (t0, t1) = (ta.min(tb).max(0.0), ta.max(tb).min(1.0));
-    if t0 >= t1 {
-        return;
-    }
-    let mut cuts = [t0, t1, t1, t1];
-    let mut count = 2;
-    if dx != 0.0 {
-        for x in [0.0, right] {
-            let t = (x - a[0]) / dx;
-            if t0 < t && t < t1 {
-                cuts[count] = t;
-                count += 1;
-            }
-        }
-    }
-    let cuts = &mut cuts[..count];
-    cuts.sort_by(f64::total_cmp);
-    let point = |t: f64| -> [f64; 2] {
-        if t == 0.0 {
-            a
-        } else if t == 1.0 {
-            b
-        } else {
-            [a[0] + t * dx, a[1] + t * dy]
-        }
-    };
-    let round = |v: f64| v.round() as i32;
-    for pair in cuts.windows(2) {
-        let (p, q) = (point(pair[0]), point(pair[1]));
-        let middle = (p[0] + q[0]) * 0.5;
-        if middle > right {
-            continue;
-        }
-        let (px, qx) = if middle < 0.0 {
-            (0.0, 0.0)
-        } else {
-            (p[0].clamp(0.0, right), q[0].clamp(0.0, right))
-        };
-        emit([round(px), round(p[1])], [round(qx), round(q[1])]);
-    }
 }
 
 /// A group while its ops are read.

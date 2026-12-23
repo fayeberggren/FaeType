@@ -2203,11 +2203,7 @@ fn draws_smaller_images_near_to_their_area_averages() {
             let tile = document.render(&transform, tile).unwrap();
             for (row, pixels) in tile.pixels.chunks(4 * 40).enumerate() {
                 let at = 4 * ((y as usize + row) * 150 + x as usize);
-                let pixels = pixels.chunks(4).zip(whole.pixels[at..].chunks(4));
-                // Its slanted edges may round otherwise.
-                for (part, whole) in pixels.filter(|(_, whole)| whole[3] == 255) {
-                    assert_eq!(part, whole, "{scale} {angle}");
-                }
+                assert_eq!(pixels, &whole.pixels[at..][..4 * 40], "{scale} {angle}");
             }
         }
         let inverse = crate::paint::invert(&transform).unwrap();

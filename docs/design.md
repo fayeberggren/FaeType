@@ -2159,11 +2159,11 @@ work fits it:
 | Flattening cap | 131.136 | 196.864 | 328.704 | 593.920 | 2.097.152 | 2.097.152 | 2.097.152 |
 | Raster's flattening | 14,6 | 21,7 | 34,1 | 46,9 | 104,6 | 59,2 | 32,2 |
 | Paint fill limit | 2.101.248 | 3.162.112 | 5.308.416 | 9.699.328 | 38.797.312 | 202.375.168 | 1.611.661.312 |
-| COLR fill | 14,8 | 20,4 | 25,8 | 30,6 | 27,6 | 27,0 | 96,3 |
-| SVG stroke | 798,6 | 708,5 | 566,2 | 502,7 | 344,6 | 172,3 | 94,0 |
+| COLR fill | 14,8 | 19,3 | 23,1 | 30,6 | 27,6 | 23,5 | 96,3 |
+| SVG stroke | 818,6 | 703,7 | 594,8 | 507,0 | 344,5 | 172,3 | 94,0 |
 | Picture limit | 5.259.264 | 6.356.992 | 8.650.752 | 13.631.488 | 54.525.952 | 406.847.488 | 2.147.483.648 |
 | Colour picture | 5,8 | 6,9 | 8,8 | 11,0 | 7,4 | 6,1 | 11,5 |
-| SVG picture | 476,6 | 383,8 | 208,3 | 77,2 | 29,3 | 13,9 | 2,8 |
+| SVG picture | 476,6 | 383,8 | 200,1 | 75,7 | 29,1 | 13,9 | 2,9 |
 
 | Row | What was drawn |
 |---|---|
@@ -2191,8 +2191,8 @@ to a limit than the test data's:
 | 408 of Bitcount Ink, 44 overlapping layers of gradients, with its like in five sister fonts | 2,1 or more the picture limit from 8 to 512 px, 1,8 at 1.024, 1,6 at 2.048, and 1,3 at 2.900. It passes 4.096 px a side from 2.914 px |
 
 - **COLR fills** grow with the size until their picture passes 4.096 px a side,
-  so 2.048, 3.072, and 3.584 px are measured too, with margins of 41,6; 60,1;
-  and 75,2.
+  so 2.048, 3.072, and 3.584 px are measured too, with margins of 31,7; 59,6;
+  and 72,1.
 - **SVG strokes** around a whole picture, as most of resvg's documents have for
   a frame, count each of its pixels: at 4.096 px the heaviest takes 17.149.760.
 - **Pictures** of the test data's heaviest glyphs, 2636 of Noto Color Emoji and

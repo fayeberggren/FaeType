@@ -530,28 +530,32 @@ pub fn push_line(out: &mut Vec<Line>, a: [i32; 2], b: [i32; 2]) -> u64 {
     CROSSING * (1 + dx.div_ceil(UNIT as u64) + dy.div_ceil(UNIT as u64))
 }
 
+/// How many pieces [`push_line`] splits a line that goes by `d` into. O(1).
+fn pieces([dx, dy]: [i64; 2]) -> i64 {
+    let limit = i64::from(MAX_EXTENT);
+    let extent = dx.abs().max(dy.abs());
+    ((extent + limit - 1) / limit).max(1)
+}
+
+/// Where the first `i` of its `n` pieces end along an axis, from `base`:
+/// `d` × `i` / `n`, rounded to nearest, halves up. O(1).
+fn along(base: i64, d: i64, i: i64, n: i64) -> i64 {
+    base + (2 * d * i + n).div_euclid(2 * n)
+}
+
 /// [`push_line`] of a line that takes more than one piece. O(n) for n
 /// pieces.
 #[inline(never)]
 fn split_line(out: &mut Vec<Line>, a: [i32; 2], b: [i32; 2]) -> u64 {
-    let (dx, dy) = (
-        i64::from(b[0]) - i64::from(a[0]),
-        i64::from(b[1]) - i64::from(a[1]),
-    );
-    let limit = i64::from(MAX_EXTENT);
-    let pieces = ((dx.abs() + limit - 1) / limit)
-        .max((dy.abs() + limit - 1) / limit)
-        .max(1);
-    // a + d × i / n, rounded to nearest, halves up, summed in i64: the
-    // offset alone can pass i32 when the ends are more than 2³¹ apart, but
-    // the sum lies between the ends, so it fits.
-    let along = |base: i32, d: i64, i: i64| {
-        (i64::from(base) + (2 * d * i + pieces).div_euclid(2 * pieces)) as i32
-    };
+    // In i64, as the ends can be more than 2³¹ apart. The pieces end between
+    // them, so within i32.
+    let base = a.map(i64::from);
+    let d = [i64::from(b[0]) - base[0], i64::from(b[1]) - base[1]];
+    let pieces = pieces(d);
     let mut from = a;
     let mut work = 0u64;
     for i in 1..=pieces {
-        let to = [along(a[0], dx, i), along(a[1], dy, i)];
+        let to = [0, 1].map(|axis| along(base[axis], d[axis], i, pieces) as i32);
         let line = Line {
             x0: from[0],
             y0: from[1],
@@ -560,6 +564,42 @@ fn split_line(out: &mut Vec<Line>, a: [i32; 2], b: [i32; 2]) -> u64 {
         };
         out.push(line);
         work = work.saturating_add(line_work(&line));
+        from = to;
+    }
+    work
+}
+
+/// Appends to `out` what the line from `a` to `b` covers of a raster of
+/// `sides` units from 0 on, as it covers those pixels of any raster around it:
+/// each piece of the line ([`push_line`]) that reaches into it, whole, and in
+/// place of a piece left of it, whose winding goes on into it, one along its
+/// side. Pieces above, below and right of it cover nothing, nor do horizontal
+/// ones. Returns their work, and 1 for each piece of a line of several. O(n)
+/// for n pieces.
+pub fn push_line_within(
+    out: &mut Vec<Line>,
+    a: [i64; 2],
+    b: [i64; 2],
+    [right, bottom]: [i64; 2],
+) -> u64 {
+    let (top, low) = (a[1].min(b[1]), a[1].max(b[1]));
+    if top == low || low <= 0 || top >= bottom || a[0].min(b[0]) >= right {
+        return 0;
+    }
+    if a[0].max(b[0]) <= 0 {
+        let [from, to] = [a, b].map(|[_, y]| [0, y.clamp(0, bottom) as i32]);
+        return push_line(out, from, to);
+    }
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let pieces = pieces(d);
+    if pieces == 1 {
+        return push_line(out, a.map(|v| v as i32), b.map(|v| v as i32));
+    }
+    let mut from = a;
+    let mut work = 0;
+    for i in 1..=pieces {
+        let to = [0, 1].map(|axis| along(a[axis], d[axis], i, pieces));
+        work += 1 + push_line_within(out, from, to, [right, bottom]);
         from = to;
     }
     work

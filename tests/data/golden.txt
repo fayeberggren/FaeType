@@ -92,9 +92,9 @@ harfbuzz/test/api/fonts/AdobeVFPrototype_vsindex.otf 0 greatest 4
 harfbuzz/test/api/fonts/AdobeVFPrototype_vsindex.otf 0 least 4
  95d9c680
 harfbuzz/test/api/fonts/BitcountInk.H.ttf 0 default 15
- 47f175d4
+ 06c3dc5f
 harfbuzz/test/api/fonts/BitcountInk.H.ttf 0 greatest 15
- 9dbebc52
+ 29e3ff5e
 harfbuzz/test/api/fonts/BitcountInk.H.ttf 0 least 15
  4c13ca5e
 harfbuzz/test/api/fonts/COLRv0.extents.ttf 0 default 14
@@ -2690,7 +2690,7 @@ harfbuzz/test/shape/data/text-rendering-tests/fonts/TestSFNTOne.otf 0 default 4
 harfbuzz/test/shape/data/text-rendering-tests/fonts/TestSFNTTwo.ttf 0 default 4
  f8a111f7
 harfbuzz/test/shape/data/text-rendering-tests/fonts/TestSVGgradientTransform.otf 0 default 5
- 76023972
+ 23d31c80
 harfbuzz/test/shape/data/text-rendering-tests/fonts/TestSVGgzip.otf 0 default 4
  a3916b43
 harfbuzz/test/shape/data/text-rendering-tests/fonts/TestSVGmultiGlyphs.otf 0 default 14

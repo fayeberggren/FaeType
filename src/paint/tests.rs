@@ -1278,9 +1278,10 @@ fn a_shape_resolves_only_the_rows_its_layer_holds() {
         solid(&mask),
         Op::Pop,
     ];
-    let walk = |shape| plan::lines(shape, shape.pixels(), u64::MAX, &mut Vec::new()).unwrap();
-    // Reading the operations, the surface, both shapes' lines, and the 2
-    // rows of both layers cleared and covered, then composited.
+    let held = Bounds::new([0, 10, 64, 12]);
+    let walk = |shape| plan::lines(shape, held, u64::MAX, &mut Vec::new()).unwrap();
+    // Reading the operations, the surface, both shapes' lines within the 2
+    // rows, and those of both layers cleared and covered, then composited.
     let read = plan::reading(&ops);
     assert_eq!(
         work(&ops, area(64, 64), Space::Linear, SIZE, 0),
@@ -1632,6 +1633,54 @@ fn the_picture_limit_scales_with_its_size() {
         execute(&[], area(4096, 4096), Space::Linear, 16.0).map(|_| ()),
         Err(Error::Work)
     );
+}
+
+/// A shape covers a tile as it covers those pixels of the whole picture, along
+/// edges slanted any way, past the picture's sides, and longer than the lines
+/// that the rasteriser takes.
+#[test]
+fn a_shape_covers_a_tile_as_it_does_the_whole() {
+    let turned = |[x, y]: [f64; 2], radius: f64, corners: u32, angle: f64| {
+        let corner = |i| {
+            let (sin, cos) =
+                (angle + f64::from(i) * std::f64::consts::TAU / f64::from(corners)).sin_cos();
+            [x + radius * cos, y + radius * sin]
+        };
+        polygon(&(0..corners).map(corner).collect::<Vec<_>>())
+    };
+    let shapes = [
+        turned([60.0, 40.0], 38.0, 5, 0.1),
+        turned([10.0, 70.0], 90.0, 4, 0.3),
+        turned([60.0, 40.0], 5.0, 7, 0.9),
+        // One whose edges are 3.000 px long, whole in a picture this wide,
+        // and one of 100.000.
+        polygon(&[[2.0, 3.0], [3000.0, 70.0], [2990.0, 85.5], [5.0, 30.25]]),
+        turned([70_000.0, 30.0], 70_710.0, 4, 0.01),
+    ];
+    for (mut shape, width) in shapes.into_iter().zip([120, 120, 120, 3000, 120]) {
+        for supersample in [false, true] {
+            shape.supersample = supersample;
+            let ops = [Op::Fill {
+                shape: Some(shape.clone()),
+                paint: Paint::Solid([1.0; 4]),
+            }];
+            let draw = |area| execute(&ops, area, Space::Srgb, SIZE).unwrap().pixels;
+            let whole = draw(area(width, 90));
+            assert!(whole.iter().any(|v| !matches!(v, 0 | 255)));
+            for [x, y] in [[0, 0], [7, 13], [40, 32], [83, 50], [89, 1]] {
+                let tile = draw(Raster {
+                    x,
+                    y,
+                    width: 31,
+                    height: 40,
+                });
+                for (row, tile) in tile.chunks(4 * 31).enumerate() {
+                    let at = 4 * ((y as usize + row) * width as usize + x as usize);
+                    assert!(tile == &whole[at..][..4 * 31], "{shape:?} at {x}, {y}");
+                }
+            }
+        }
+    }
 }
 
 /// Encoded images draw alike whether the memory holds them all, or they take
