@@ -158,11 +158,7 @@ fn sfnt(face: &Decoded) -> Result<Vec<u8>> {
         return Err(Error::Limit("decoded font size"));
     }
     let mut out = Vec::with_capacity(size as usize);
-    let power = if count == 0 {
-        0
-    } else {
-        usize::BITS - 1 - count.leading_zeros()
-    };
+    let power = count.checked_ilog2().unwrap_or(0);
     // The directory's search fields, wrapping as 16-bit fields do for
     // 4.096 tables or more; readers ignore them.
     let search = 16usize << power;
