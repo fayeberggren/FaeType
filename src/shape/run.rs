@@ -550,7 +550,9 @@ mod tests {
         let mut random = Random(0x9E37_79B9_7F4A_7C15);
         let cases = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/shaping");
         let mut fonts = Vec::new();
-        for folder in ["engine", "rules", "run", "letters", "more", "apple"] {
+        for folder in [
+            "engine", "rules", "run", "letters", "more", "apple", "vertical",
+        ] {
             for font in fs::read_dir(cases.join(folder).join("fonts")).unwrap() {
                 fonts.push(font.unwrap().path());
             }
