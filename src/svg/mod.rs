@@ -31,10 +31,10 @@
 //! drawn or not. A document over a limit at parse is rejected, and a
 //! picture over one at render is abandoned with an [`Error`], drawing
 //! nothing, as are the paint pipeline's own limits. Parsing counts the
-//! elements and segments that the root draws, an arc's cubics as those of a
-//! quarter of a turn each, which a scale may cut finer (`path`); an
-//! SVG-in-OpenType document's root is not drawn, so its glyphs' count only as
-//! they draw.
+//! elements and segments that the root draws; an SVG-in-OpenType document's
+//! root is not drawn, so its glyphs' count only as they draw. Parsed or
+//! measured, an arc's cubics count as those of a quarter of a turn each, which
+//! a scale may cut finer where they draw (`path`).
 
 mod element;
 mod filter;

@@ -2764,8 +2764,10 @@ bounds in pixels:
 | 1/16 turn | 6,7 × 10⁻⁸ | 5,3 × 10⁻⁷ | 58.700 px |
 | 1/32 turn | 1,1 × 10⁻⁹ | 8,4 × 10⁻⁹ | 3,7 × 10⁶ px. Past that the points, 32-bit floats, round by more |
 
-A bounding box is measured in user space, without a transform, from the
-shortest cubics.
+A clip, mask, or filter goes by an element's box in user space, the same at any
+scale. The box of a circle, an ellipse, or a `rect` is exact, since their
+quarters end at their extremes. That of path data is the box of cubics of at
+most 1/16 turn.
 
 **Filters.** `feGaussianBlur`, `feOffset`, `feFlood`, `feComposite`, `feMerge`,
 `feColorMatrix`, `feBlend`, and `feDropShadow` apply. Any other primitive passes
@@ -2818,7 +2820,7 @@ whole pixels over the sum of these values (`paint::blur`):
 | Path data | 64 MiB of outline commands, 28 bytes each and 8 more for an arc's cubic, for all the path data and points in the document, drawn or not |
 | Compiled picture | 64 MiB of ops, outlines, stops, and filter primitives with their inputs |
 | Nesting | 256, drawn within a 2 MiB thread's stack even unoptimised |
-| Path segments | 262.144 after `use` references expand, since nested `use` can multiply segments without bound under the element count, and as many measured for bounding boxes. Each command that a shape draws counts, its arcs' cubics as its transform cuts them. Parsing, which knows no transform, counts them at a quarter of a turn each, so 6 commands for a circle or ellipse, and 10 for any rect |
+| Path segments | 262.144 after `use` references expand, since nested `use` can multiply segments without bound under the element count, and as many measured for bounding boxes. Each command that a shape draws counts, its arcs' cubics as its transform cuts them. Parsing and measuring, which know no transform, count them at a quarter of a turn each, so 6 commands for a circle or ellipse, and 10 for a rounded rect, as which parsing counts any rect |
 | Entities | Nested at most 8 deep, their expanded text at most the input size. The five predefined entities, character references, and the general entities that a document defines itself apply. Illustrator writes the last for its namespaces. External entities are never fetched |
 
 **Shapes.** `SvgDocument::shapes` gives the shapes that a document draws,

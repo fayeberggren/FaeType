@@ -1015,7 +1015,7 @@ impl<'a> Compiler<'a> {
         if !style.visible {
             return Ok(None);
         }
-        let commands = shape.geometry(state.viewport, Some(&state.transform), &mut self.drawn)?;
+        let commands = shape.geometry(state.viewport, &state.transform, &mut self.drawn)?;
         if commands.is_empty() {
             return Ok(None);
         }
@@ -1107,10 +1107,7 @@ impl<'a> Compiler<'a> {
         via_use: Option<UseSize>,
     ) -> Result<Extent, Error> {
         match &self.tree.nodes[node].kind {
-            Kind::Shape(shape) => {
-                let commands = shape.geometry(viewport, None, &mut self.measured)?;
-                Ok(path::bounds(&commands, |p| p))
-            }
+            Kind::Shape(shape) => shape.bounds(viewport, &mut self.measured),
             Kind::Image(image) => {
                 let rect = self.image_rect(node, image, viewport);
                 Ok(rect.map(|[x, y, w, h]| [x, y, x + w, y + h]))
@@ -1639,7 +1636,7 @@ impl<'a> Compiler<'a> {
             };
             let own = shape_node.transform;
             let shape_m = multiply(&space, &own);
-            let commands = shape.geometry(state.viewport, Some(&shape_m), &mut self.drawn)?;
+            let commands = shape.geometry(state.viewport, &shape_m, &mut self.drawn)?;
             if commands.is_empty() {
                 continue;
             }

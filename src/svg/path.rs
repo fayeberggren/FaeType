@@ -68,16 +68,8 @@ impl Shape {
     }
 
     /// Its outline in user space under a viewport of size `viewport`, empty
-    /// when it draws nothing, its arcs' cubics as close to them as
-    /// [`ARC_TOLERANCE`] asks under `transform`, or as they come without one.
-    /// `room` counts its segments first. O(s) for s segments when it halves
-    /// such cubics, else O(1).
-    pub fn geometry(
-        &self,
-        viewport: [f64; 2],
-        transform: Option<&Affine>,
-        room: &mut Room,
-    ) -> Result<Cow<'_, [Command]>, Error> {
+    /// when it draws nothing. O(1).
+    fn outline(&self, viewport: [f64; 2]) -> Cow<'_, Outline> {
         let point =
             |[x, y]: [Length; 2]| [x.resolve(Axis::X, viewport), y.resolve(Axis::Y, viewport)];
         // A radius that is absent or negative is `auto`, the other one's.
@@ -90,14 +82,14 @@ impl Shape {
                 .filter(|&r| r >= 0.0);
             [rx.or(ry).unwrap_or(0.0), ry.or(rx).unwrap_or(0.0)]
         };
-        let outline = match self {
+        match self {
             Shape::Path(outline) => Cow::Borrowed(&**outline),
             Shape::Rect(rect) => {
                 let (sides, corner) = &**rect;
                 let [x, y, width, height] = sides.map(|side| side.unwrap_or(Length::ZERO));
                 let ([x, y], [w, h]) = (point([x, y]), point([width, height]));
                 if !(w > 0.0 && h > 0.0) {
-                    return Ok(Cow::default());
+                    return Cow::default();
                 }
                 let [rx, ry] = radii(*corner);
                 Cow::Owned(self::rect(x, y, w, h, rx.min(w / 2.0), ry.min(h / 2.0)))
@@ -115,7 +107,21 @@ impl Shape {
                 let [x1, y1, x2, y2] = **line;
                 Cow::Owned(polyline([point([x1, y1]), point([x2, y2])], false))
             }
-        };
+        }
+    }
+
+    /// The commands of its outline in user space under a viewport of size
+    /// `viewport`, empty when it draws nothing, its arcs' cubics as close to
+    /// them as [`ARC_TOLERANCE`] asks under `transform`. `room` counts its
+    /// segments first. O(s) for s segments when it halves such cubics, else
+    /// O(1).
+    pub fn geometry(
+        &self,
+        viewport: [f64; 2],
+        transform: &Affine,
+        room: &mut Room,
+    ) -> Result<Cow<'_, [Command]>, Error> {
+        let outline = self.outline(viewport);
         let halvings = outline.halvings(transform);
         room.segments(outline.segments(halvings))?;
         Ok(match outline {
@@ -123,6 +129,22 @@ impl Shape {
             Cow::Borrowed(outline) => Cow::Borrowed(&outline.commands),
             Cow::Owned(outline) => Cow::Owned(outline.commands),
         })
+    }
+
+    /// The box of its outline in user space under a viewport of size
+    /// `viewport`, `None` when it draws nothing. `room` counts its segments
+    /// first, with its arcs in the fewest cubics. O(c) for its c commands.
+    pub fn bounds(&self, viewport: [f64; 2], room: &mut Room) -> Result<Option<[f64; 4]>, Error> {
+        let outline = self.outline(viewport);
+        room.segments(outline.segments(0))?;
+        // The quarters of a basic shape end at its extremes. An arc of a path
+        // may have one inside a cubic, which at a sixteenth of a turn strays
+        // from the arc by about as little as `f32` points round.
+        let commands = match self {
+            Shape::Path(_) if !outline.arcs.is_empty() => &outline.cut(2),
+            _ => &outline.commands,
+        };
+        Ok(bounds(commands, |p| p))
     }
 }
 
@@ -168,14 +190,14 @@ impl Outline {
     }
 
     /// How often the cubics of its arcs halve to run at most
-    /// [`ARC_TOLERANCE`] longer under `transform`, or the most they do
-    /// without one: three times, to a thirty-second of a turn each, where
-    /// they are as close as `f32` points come. O(1).
-    fn halvings(&self, transform: Option<&Affine>) -> u32 {
+    /// [`ARC_TOLERANCE`] longer under `transform`, or three times, to a
+    /// thirty-second of a turn each, where they are as close as `f32` points
+    /// come. O(1).
+    fn halvings(&self, transform: &Affine) -> u32 {
         if self.arcs.is_empty() {
             return 0;
         }
-        let mut excess = self.excess * transform.map_or(f64::INFINITY, largest_stretch);
+        let mut excess = self.excess * largest_stretch(transform);
         let mut halvings = 0;
         while excess > ARC_TOLERANCE && halvings < 3 {
             excess /= 64.0;

@@ -305,9 +305,50 @@ fn boxes_reach_the_extremes_of_curves() {
     }
 }
 
-/// The outline of `shape` under `transform`, or as close to its arcs as it
-/// comes without one.
-fn geometry(shape: &path::Shape, transform: Option<&crate::paint::Affine>) -> Vec<Command> {
+/// The shape of path data `d`.
+fn path_shape(d: &str) -> path::Shape {
+    path::Shape::Path(Box::new(path::parse(d, usize::MAX)))
+}
+
+#[test]
+fn boxes_reach_the_extremes_of_arcs_and_count_them_at_a_quarter_turn_a_cubic() {
+    let user = units::Length::user;
+    let circle = path::Shape::Circle(Box::new([0.0, 0.0, 1000.0].map(user)));
+    // An ellipse of radii 1.000 and 300 turned by 30°, from its tip, and a
+    // piece of a circle too short to reach further than its ends.
+    let turned = "M 866.0254037844386 500 A 1000 300 30 1 1 -866.0254037844386 -500 \
+                  A 1000 300 30 1 1 866.0254037844386 500";
+    let across = (750_000f64 + 22_500.0).sqrt();
+    let down = (250_000f64 + 67_500.0).sqrt();
+    for (shape, segments, expected) in [
+        (circle, 6, [-1000.0, -1000.0, 1000.0, 1000.0]),
+        (path_shape(turned), 5, [-across, -down, across, down]),
+        (
+            path_shape("M 6 8 A 10 10 0 0 0 8 6"),
+            2,
+            [6.0, 6.0, 8.0, 8.0],
+        ),
+    ] {
+        let bounds = |segments| {
+            let limits = Limits {
+                segments,
+                ..Limits::DEFAULT
+            };
+            shape.bounds([0.0; 2], &mut render::Room::new(&limits))
+        };
+        let b = bounds(segments).unwrap().unwrap();
+        // Beside the rounding of points of up to 1.000 to f32.
+        let near = b.iter().zip(expected).all(|(v, e)| (v - e).abs() < 2e-4);
+        assert!(near, "{b:?} for {expected:?}");
+        assert_eq!(
+            bounds(segments - 1),
+            Err(Error::Limit("path segments drawn"))
+        );
+    }
+}
+
+/// The outline of `shape` under `transform`.
+fn geometry(shape: &path::Shape, transform: &crate::paint::Affine) -> Vec<Command> {
     let mut room = render::Room::new(&Limits::DEFAULT);
     let commands = shape.geometry([0.0; 2], transform, &mut room).unwrap();
     commands.into_owned()
@@ -349,7 +390,6 @@ fn cuts_arcs_into_as_few_cubics_as_keep_the_curve_and_its_length_at_a_scale() {
         };
         (4.0 * chords(256) - chords(128)) / 3.0
     };
-    let parse = |d: &str| path::Shape::Path(Box::new(path::parse(d, usize::MAX)));
     let circle = path::Shape::Circle(Box::new([0.0, 0.0, 1000.0].map(units::Length::user)));
     let turn = " A 1000 1000 0 0 1 -1000 0 A 1000 1000 0 0 1 1000 0";
     // Three quarters of an ellipse turned by 30°, and a quarter about the tip
@@ -360,16 +400,16 @@ fn cuts_arcs_into_as_few_cubics_as_keep_the_curve_and_its_length_at_a_scale() {
     // parameter in turns, and the quarters of a turn it runs.
     for (shape, ry, angle, start, quarters) in [
         (circle, 1000.0, 0f64, 0.0, 4),
-        (parse(&format!("M 1000 0{turn}")), 1000.0, 0.0, 0.0, 4),
+        (path_shape(&format!("M 1000 0{turn}")), 1000.0, 0.0, 0.0, 4),
         (
-            parse(&format!("M 1000 0{}", turn.repeat(10))),
+            path_shape(&format!("M 1000 0{}", turn.repeat(10))),
             1000.0,
             0.0,
             0.0,
             40,
         ),
-        (parse(turned), 300.0, 30.0, 0.0, 3),
-        (parse(tip), 100.0, 0.0, -0.125, 1),
+        (path_shape(turned), 300.0, 30.0, 0.0, 3),
+        (path_shape(tip), 100.0, 0.0, -0.125, 1),
     ] {
         let arc = |turns: f64| {
             let (y, x) = (std::f64::consts::TAU * turns).sin_cos();
@@ -388,9 +428,11 @@ fn cuts_arcs_into_as_few_cubics_as_keep_the_curve_and_its_length_at_a_scale() {
             (58.0 * 64.0, 4),
             (57.0 * 4096.0, 4),
             (58.0 * 4096.0, 8),
+            // As close as they come.
+            (1e9, 8),
         ] {
             let scale = radii / f64::from(quarters) / 1000.0;
-            let commands = geometry(&shape, Some(&[0.0, scale, -scale, 0.0, 9.0, 9.0]));
+            let commands = geometry(&shape, &[0.0, scale, -scale, 0.0, 9.0, 9.0]);
             let cubics = cubics(&commands);
             assert_eq!(cubics.len(), pieces * quarters as usize, "{radii} px");
             // Beside the rounding of points of up to 1.000 to f32.
@@ -411,8 +453,6 @@ fn cuts_arcs_into_as_few_cubics_as_keep_the_curve_and_its_length_at_a_scale() {
                 excess * scale <= 1.0 / 32.0 + 1e-6 * true_length * scale,
                 "{excess} at {radii} px"
             );
-            // Without a scale they are as close as they come.
-            assert!(pieces < 8 || geometry(&shape, None) == commands);
         }
     }
     // A rounded rect has a move, four sides, four corners, and a close, as
@@ -423,8 +463,8 @@ fn cuts_arcs_into_as_few_cubics_as_keep_the_curve_and_its_length_at_a_scale() {
     );
     // Commands about an arc stay as they are.
     let commands = geometry(
-        &parse("M9 9H8 A1 1 0 0 1 9 9 Q1 2 3 4 A1 1 0 0 1 4 5 Z"),
-        None,
+        &path_shape("M9 9H8 A1 1 0 0 1 9 9 Q1 2 3 4 A1 1 0 0 1 4 5 Z"),
+        &[1e9, 0.0, 0.0, 1e9, 0.0, 0.0],
     );
     assert_eq!(commands.len(), 1 + 1 + 8 + 1 + 8 + 1);
     assert_eq!(
