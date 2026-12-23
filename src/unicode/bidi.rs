@@ -491,34 +491,25 @@ fn resolve_sequence(
     };
     let (sos, eos) = (direction(level.max(before)), direction(level.max(after)));
     let mut types: Vec<BidiClass> = sequence.iter().map(|&index| classes[index]).collect();
-    let count = types.len();
 
     // W1: marks take the type before them, or ON after an isolate formatter.
-    for i in 0..count {
-        if types[i] == NSM {
-            types[i] = match i.checked_sub(1).map(|i| types[i]) {
-                None => sos,
-                Some(previous) if isolate_initiator(previous) || previous == PDI => ON,
-                Some(previous) => previous,
-            };
-        }
-    }
     // W2, W3: European numbers after Arabic letters are Arabic; AL is R.
-    let mut last_strong = sos;
-    for class in types.iter_mut() {
+    let (mut previous, mut last_strong) = (sos, sos);
+    for class in &mut types {
+        if *class == NSM {
+            let formatter = isolate_initiator(previous) || previous == PDI;
+            *class = if formatter { ON } else { previous };
+        }
+        previous = *class;
         match *class {
-            L | R | AL => last_strong = *class,
+            L | R => last_strong = *class,
+            AL => (last_strong, *class) = (AL, R),
             EN if last_strong == AL => *class = AN,
             _ => {}
         }
     }
-    for class in types.iter_mut() {
-        if *class == AL {
-            *class = R;
-        }
-    }
     // W4: one separator between numbers of a kind joins them.
-    for i in 1..count.saturating_sub(1) {
+    for i in 1..types.len().saturating_sub(1) {
         let (previous, next) = (types[i - 1], types[i + 1]);
         types[i] = match (previous, types[i], next) {
             (EN, ES | CS, EN) => EN,
@@ -527,23 +518,14 @@ fn resolve_sequence(
         };
     }
     // W5: terminators beside European numbers become them.
-    let mut i = 0;
-    while i < count {
-        if types[i] != ET {
-            i += 1;
-            continue;
-        }
-        let end = i + types[i..].iter().take_while(|&&class| class == ET).count();
-        let beside = (i > 0 && types[i - 1] == EN) || (end < count && types[end] == EN);
-        if beside {
-            types[i..end].fill(EN);
-        }
-        i = end;
-    }
+    let terminator = |class| class == ET;
+    fill_between(&mut types, (sos, eos), terminator, |before, after| {
+        if before == EN || after == EN { EN } else { ET }
+    });
     // W6, W7: remaining separators and terminators are neutral; European
     // numbers after L are L.
     let mut last_strong = sos;
-    for class in types.iter_mut() {
+    for class in &mut types {
         match *class {
             ES | ET | CS => *class = ON,
             L | R => last_strong = *class,
@@ -556,31 +538,12 @@ fn resolve_sequence(
 
     // N1, N2: neutrals between strong types of one direction take it, and
     // others the embedding direction.
-    let neutral = |class: BidiClass| matches!(class, B | S | WS | ON | LRI | RLI | FSI | PDI);
-    let embedding = direction(level);
-    let mut i = 0;
-    while i < count {
-        if !neutral(types[i]) {
-            i += 1;
-            continue;
-        }
-        let end = i + types[i..]
-            .iter()
-            .take_while(|&&class| neutral(class))
-            .count();
-        let before = if i == 0 {
-            sos
-        } else {
-            strong(types[i - 1], true).unwrap_or(embedding)
-        };
-        let after = if end == count {
-            eos
-        } else {
-            strong(types[end], true).unwrap_or(embedding)
-        };
-        types[i..end].fill(if before == after { before } else { embedding });
-        i = end;
-    }
+    let neutral = |class| strong(class, true).is_none();
+    fill_between(&mut types, (sos, eos), neutral, |before, after| {
+        let before = strong(before, true);
+        let agree = before.filter(|_| before == strong(after, true));
+        agree.unwrap_or(direction(level))
+    });
 
     // I1, I2.
     for (&index, &class) in sequence.iter().zip(&types) {
@@ -590,6 +553,26 @@ fn resolve_sequence(
             (1, L | EN | AN) => 1,
             _ => 0,
         };
+    }
+}
+
+/// Gives each longest stretch of `types` that are `inside` the type `fill`
+/// gives for the types before and after it, `ends` beside the first and the
+/// last. O(types).
+fn fill_between(
+    types: &mut [BidiClass],
+    ends: (BidiClass, BidiClass),
+    inside: impl Fn(BidiClass) -> bool,
+    fill: impl Fn(BidiClass, BidiClass) -> BidiClass,
+) {
+    let mut end = 0;
+    while let Some(skipped) = types[end..].iter().position(|&class| inside(class)) {
+        let start = end + skipped;
+        let stretch = types[start..].iter().take_while(|&&class| inside(class));
+        end = start + stretch.count();
+        let before = start.checked_sub(1).map_or(ends.0, |last| types[last]);
+        let after = types.get(end).copied().unwrap_or(ends.1);
+        types[start..end].fill(fill(before, after));
     }
 }
 
