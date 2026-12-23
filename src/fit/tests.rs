@@ -415,14 +415,6 @@ fn widens_a_thin_stem_its_zone_and_the_grid_would_close() {
     };
     // Glyph 2, which no character maps to, takes the face's main script.
     let latin = globals.script_of(2);
-    // The scripts that share the reference characters' work are counted.
-    let each = |visit: &mut dyn FnMut(u32, u16)| {
-        "xωжשע"
-            .chars()
-            .zip(0..)
-            .for_each(|(c, id)| visit(u32::from(c), id));
-    };
-    assert_eq!(Globals::new(1000, 5, each, Vec::new()).covered(), 4);
     let scale = 0.02;
     let style = globals.style(latin, &mut load).scaled(scale);
     assert_eq!(globals.style(latin, &mut load).zones.len(), 2);

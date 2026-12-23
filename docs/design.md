@@ -523,13 +523,11 @@ it first analyses an outline of it (`FaceInstance::fit_style`), loading each of
 the script's reference characters once. A `Scratch` keeps the zones and stem
 scaled for the instance, size, and script it last fitted.
 
-The reference characters load within 2²⁸ units of
-[decoder work](#outlines-and-variations) an instance (`MAX_REFERENCE_WORK`),
-shared evenly among the scripts that the face covers, a quarter each at most. A
-character past its script's share counts as one that the face lacks. The
-heaviest found in [searching](#margins-of-real-fonts) are those of Handjet's
-Armenian. They take 31.143.119 units, 1,4 times less than the share of Handjet's
-six scripts.
+A script's reference characters load within 2²⁶ units of
+[decoder work](#outlines-and-variations) together (`MAX_REFERENCE_WORK`). One
+past that counts as a character that the face lacks. The heaviest found in
+[searching](#margins-of-real-fonts) are those of Handjet's Armenian, which take
+31.143.119 units, 2,2 times less.
 
 ## Shaping
 
@@ -1870,7 +1868,7 @@ instructions. Larger outlines, and images past the budget, draw anew each frame.
 
 | Work | When | Instructions at most |
 |---|---|---|
-| Loading a script's reference characters ([Grid fitting](#grid-fitting)) | Once for each script at an instance, when it first analyses an outline of the script. Each setting of a variable face's axes is an instance of its own | 7,9 × 10⁹ a script, and 4 times that an instance. 7,6 × 10⁸ for the heaviest real script, Handjet's Armenian |
+| Loading a script's reference characters ([Grid fitting](#grid-fitting)) | Once for each script at an instance, when it first analyses an outline of the script. Each setting of a variable face's axes is an instance of its own | 7,9 × 10⁹ a script. 7,6 × 10⁸ for the heaviest real script, Handjet's Armenian |
 | Reading a glyph's phantom points, for a varied advance without `HVAR` or a vertical origin without `VORG` | For an advance, once while the instance keeps it. For an origin, at each call | 7,7 × 10⁶ a glyph, and for a run's advances towards its [work](#work-and-its-limits) |
 | Loading an outline for its extents, which place marks in a font without anchors for them | Once for each mark and each base of a run, which the shaping cache then keeps | 7,7 × 10⁸ a glyph, and towards the [work of the run](#work-and-its-limits) |
 

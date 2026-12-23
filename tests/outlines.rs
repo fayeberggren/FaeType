@@ -40,8 +40,8 @@
 //! margin over real fonts. Each raster's flattening there keeps within
 //! [`max_flattened`] / [`RASTER_MARGIN`] points. The reference characters
 //! that grid fitting measures a script by load within
-//! [`FaceInstance::reference_limit`] / [`REFERENCE_MARGIN`] of decoder work
-//! together at each location. It prints its own count, the heaviest glyphs,
+//! [`MAX_REFERENCE_WORK`] / [`REFERENCE_MARGIN`] of decoder work together
+//! at each location. It prints its own count, the heaviest glyphs,
 //! and the least margin at each size.
 //!
 //! A suite whose data is absent prints "not run".
@@ -59,7 +59,9 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use faetype::face::{Face, FaceInstance, GlyphRaster, MAX_FLATTENED, Scratch, max_flattened};
+use faetype::face::{
+    Face, FaceInstance, GlyphRaster, MAX_FLATTENED, MAX_REFERENCE_WORK, Scratch, max_flattened,
+};
 use faetype::fit::Mode;
 use faetype::flatten::{self, Polygons};
 use faetype::outline::{Command, IDENTITY, MAX_WORK};
@@ -689,7 +691,7 @@ const RASTER_MARGIN: u64 = 14;
 const STROKE_WIDTH: f32 = 1.0 / 25.0;
 
 /// The margin each script's reference characters keep under
-/// [`FaceInstance::reference_limit`] at each location.
+/// [`MAX_REFERENCE_WORK`] at each location.
 const REFERENCE_MARGIN: u64 = 195;
 
 /// The font files under `dir`, sorted, WOFF and WOFF2 builds left out as
@@ -817,7 +819,7 @@ fn check_limits(path: &Path, name: &str, report: &mut Report, peaks: &mut Peaks)
             let references = reference_work(&instance, &mut scratch);
             let at = || format!("{name} face {index} at {location:?}");
             peaks.references.take(references, at);
-            report.check(if references <= instance.reference_limit() / REFERENCE_MARGIN {
+            report.check(if references <= MAX_REFERENCE_WORK / REFERENCE_MARGIN {
                 Ok(())
             } else {
                 Err(format!(

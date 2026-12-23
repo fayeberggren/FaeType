@@ -46,8 +46,6 @@ pub struct Globals {
     styles: Vec<OnceLock<Style>>,
     /// Each glyph's index in them.
     script_of_glyph: Vec<u8>,
-    /// The scripts that glyphs have.
-    covered: usize,
     blues: Vec<Blues>,
 }
 
@@ -173,7 +171,6 @@ impl Globals {
                 counts[index] += 1;
             }
         });
-        let covered = counts.iter().filter(|&&count| count > 0).count();
         if let Some(main) = (0..SCRIPTS.len())
             .filter(|&index| counts[index] > 0)
             .max_by_key(|&index| (counts[index], std::cmp::Reverse(index)))
@@ -186,7 +183,6 @@ impl Globals {
             units_per_em: f32::from(units_per_em),
             styles: vec![OnceLock::new(); SCRIPTS.len()],
             script_of_glyph,
-            covered,
             blues,
         }
     }
@@ -200,11 +196,6 @@ impl Globals {
     pub fn script_of(&self, glyph: u16) -> Option<usize> {
         let script = *self.script_of_glyph.get(usize::from(glyph))?;
         (script != NO_SCRIPT).then_some(usize::from(script))
-    }
-
-    /// The scripts that the face's glyphs have.
-    pub fn covered(&self) -> usize {
-        self.covered
     }
 
     /// The style of script `script`, no zones for `None`, measured on the

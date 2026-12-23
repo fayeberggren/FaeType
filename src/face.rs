@@ -713,10 +713,11 @@ const MAX_RASTER: i32 = raster::MAX_RASTER as i32;
 /// Pixel, had it no `HVAR`, takes 8.281.
 const MAX_PHANTOM_WORK: u64 = 1 << 16;
 
-/// The most decoder work ([`Scratch::work`]) the reference characters of
-/// all of a face's scripts may take at an instance: 2²⁸ units, shared out
-/// evenly ([`FaceInstance::reference_limit`]).
-const MAX_REFERENCE_WORK: u64 = 1 << 28;
+/// The most decoder work ([`Scratch::work`]) one script's reference
+/// characters may take at an instance ([`FaceInstance::fit_style`]): 2²⁶
+/// units. The heaviest found, Handjet's Armenian inside its design space,
+/// take 31.143.119, 2,2 times less.
+pub const MAX_REFERENCE_WORK: u64 = 1 << 26;
 
 /// The most points one glyph's flattening may sample, kept or dropped:
 /// 2²¹, 16 MiB of 24.8 points, sized from the raster limit. A curve's
@@ -1346,22 +1347,12 @@ impl FaceInstance {
     }
 
     /// Grid fitting's zones and standard stem height for `glyph`'s script,
-    /// measured when a glyph of it first asks, the script's reference
-    /// characters loaded within [`FaceInstance::reference_limit`]. O(1)
-    /// after [`FaceInstance::fit_globals`], and once a script those loads
-    /// ([`Globals::style`]).
+    /// measured when a glyph of it first asks. A reference character past
+    /// [`MAX_REFERENCE_WORK`] counts as one the face lacks. O(1) after
+    /// [`FaceInstance::fit_globals`], and once a script its reference
+    /// characters' loads ([`Globals::style`]).
     pub fn fit_style(&self, glyph: u16) -> &fit::Style {
-        self.fit_style_within(glyph, self.reference_limit())
-    }
-
-    /// The most decoder work ([`Scratch::work`]) one script's reference
-    /// characters may take, a character past it counting as one the face
-    /// lacks: 2²⁸ units shared among the scripts the face covers, a quarter
-    /// at most. The heaviest found, Handjet's Armenian inside its design
-    /// space, take 31.143.119, 1,4 times less than Handjet's sixth. O(1)
-    /// after [`FaceInstance::fit_globals`].
-    pub fn reference_limit(&self) -> u64 {
-        MAX_REFERENCE_WORK / self.fit_globals().covered().max(4) as u64
+        self.fit_style_within(glyph, MAX_REFERENCE_WORK)
     }
 
     /// [`FaceInstance::fit_style`] with the reference characters loaded
