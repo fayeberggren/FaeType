@@ -284,8 +284,9 @@ WOFF2 decodes in three parts:
 
 The output is bounded before allocation by the sum of each untransformed
 table's `origLength` and, for `glyf` and `loca`, a bound from `numGlyphs` and
-the transformed streams' sizes. `totalSfntSize` is only a reference, as W3C
-WOFF2 requires, so a mismatch never rejects a font that decodes correctly.
+the transformed streams' sizes. Neither may pass what the file may decode
+to (below). `totalSfntSize` is only a reference, as W3C WOFF2 requires,
+so a mismatch never rejects a font that decodes correctly.
 
 **What opening may cost.** A WOFF or WOFF2 file may decode to 16 MiB and 64
 bytes for each of its own, up to 256 MiB, and take 2¹⁹ units of
@@ -297,7 +298,7 @@ as WOFF2, takes a fourth of either. The most a file takes is:
 |---|---|
 | Its work | 4,2 × 10⁷, and 320 a byte |
 | Reading its bits | 2.300 a byte, for Brotli commands of one bit each that copy two bytes |
-| Rebuilding a `glyf` | 100 for each byte decoded: 1,6 × 10⁹ in a file of 135 bytes, 2,1 × 10⁹ in one of 75 kB, and 1,1 × 10¹⁰ from 1,5 MB on, where the rebuilt table reaches its bound |
+| Rebuilding a `glyf` | 41 for each byte that the file may decode to: 7 × 10⁸ in a file of 135 bytes, 9 × 10⁸ in one of 75 kB, and 1,1 × 10¹⁰ from 3,75 MB on, where that is 256 MiB |
 
 A real font takes 60 to 120 instructions for each byte it decodes to.
 

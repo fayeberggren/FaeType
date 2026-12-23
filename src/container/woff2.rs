@@ -247,7 +247,11 @@ pub fn decode(data: &[u8], index: u32, wanted: &dyn Fn(Tag) -> bool) -> Result<D
     }
     let stored = |entry: &Entry| &stream[entry.range()];
     let mut rebuilt = match glyf {
-        Some((glyf, loca)) if rebuild => Some(reconstruct_glyf(stored(&glyf), loca.original)?),
+        Some((glyf, loca)) if rebuild => Some(reconstruct_glyf(
+            stored(&glyf),
+            loca.original,
+            limits.output,
+        )?),
         _ => None,
     };
     // Whether loca's offsets take four bytes, for head.
@@ -322,8 +326,9 @@ fn long_offsets(data: &[u8]) -> Result<bool> {
 /// bytes long before compression. `loca`'s offsets take the size the
 /// transform states, as W3C WOFF2, 5.3, requires, or four bytes when two
 /// do not reach the end of the rebuilt `glyf`, whose flags an encoder may
-/// have packed tighter. O(output bytes).
-fn reconstruct_glyf(data: &[u8], loca_length: u32) -> Result<Rebuilt> {
+/// have packed tighter. A `glyf` that may take more than `limit` bytes is
+/// not rebuilt. O(output bytes).
+fn reconstruct_glyf(data: &[u8], loca_length: u32, limit: u64) -> Result<Rebuilt> {
     let long = long_offsets(data)?;
     let mut reader = Reader::new(data);
     reader.skip(2)?;
@@ -377,7 +382,7 @@ fn reconstruct_glyf(data: &[u8], loca_length: u32) -> Result<Rebuilt> {
         instructions,
         overlap,
     };
-    if bound > Limits::MAX_FONT {
+    if bound > limit {
         return Err(Error::Limit("decoded font size"));
     }
     let mut glyf = Vec::with_capacity(bound as usize);
@@ -1029,7 +1034,9 @@ mod tests {
         // A header, an end point, an instruction length, a flag, two words,
         // and a byte of padding.
         let glyf = contour_glyphs(0, &[(&[(300, 300, true)], 0)]);
-        assert_eq!(reconstruct_glyf(&glyf, 4).unwrap().glyf.len(), 20);
+        assert_eq!(reconstruct_glyf(&glyf, 4, 20).unwrap().glyf.len(), 20);
+        let short = reconstruct_glyf(&glyf, 4, 19).map(|_| ());
+        assert_eq!(short, Err(Error::Limit("decoded font size")));
     }
 
     #[test]
@@ -1039,7 +1046,7 @@ mod tests {
         for (last, end, long) in [(65_519, 131_070, false), (65_521, 131_072, true)] {
             let point = &[(0, 0, true)][..];
             let glyf = contour_glyphs(0, &[(point, 65_521), (point, last)]);
-            let rebuilt = reconstruct_glyf(&glyf, 6).unwrap();
+            let rebuilt = reconstruct_glyf(&glyf, 6, u64::MAX).unwrap();
             assert_eq!((rebuilt.glyf.len(), rebuilt.long), (end, long));
             let loca = glyf::Loca::new(&rebuilt.loca, long, 2).unwrap();
             assert_eq!(loca.range(1), Ok(65_536..end));
@@ -1078,7 +1085,10 @@ mod tests {
 
     #[test]
     fn keeps_points_whose_positions_leave_16_bits() {
-        let rebuild = |deltas: &[Delta]| reconstruct_glyf(&contour_glyphs(0, &[(deltas, 0)]), 4);
+        let rebuild = |deltas: &[Delta]| {
+            let glyf = contour_glyphs(0, &[(deltas, 0)]);
+            reconstruct_glyf(&glyf, 4, u64::MAX)
+        };
         // Points at 0, 20.000, 40.000, and 20.000 along x, and at the same
         // below 0 along y.
         let forth = (20_000, -20_000, true);
@@ -1253,6 +1263,54 @@ mod tests {
         };
         assert_eq!(open(400), Ok(12 + 16 + 400));
         assert_eq!(open(450), Err(Error::Limit("work of decoding a font")));
+    }
+
+    #[test]
+    fn limits_a_files_decoded_size_by_its_own() {
+        // The limit of a WOFF2 of `tables`, and what opening it gives.
+        let open = |tables: &[Spec], stream: &[u8]| {
+            let file = woff2_of(tables, stream);
+            let opened = super::super::open(&file, 0).map(|_| ());
+            ((16 << 20) + 64 * file.len() as u32, opened)
+        };
+        let past = Err(Error::Limit("decoded font size"));
+        let table = |length| open(&[(1, None, length, Vec::new())], &[]);
+        let (limit, _) = table(16 << 20);
+        let cut = Err(Error::Malformed("WOFF2 stream length"));
+        assert_eq!(table(limit), (limit, cut));
+        assert_eq!(table(limit + 1), (limit, past));
+        // A glyf transform of one empty glyph, and flags that no point takes.
+        let glyf = |flags: u32| {
+            let mut head = [0; 38];
+            (head[5], head[11], head[31]) = (1, 2, 4);
+            head[16..20].copy_from_slice(&flags.to_be_bytes());
+            let length = 38 + flags + 4;
+            let (mut bits, mut stream) = (Vec::new(), Vec::new());
+            // Up to the glyph's contour count as they are.
+            put(&mut bits, 0, 4);
+            put(&mut bits, 38 - 1, 16);
+            put(&mut bits, 1, 1);
+            flush(&mut bits, &mut stream);
+            stream.extend(head);
+            // The zeros after it in one copy from four bytes back, of 2.118
+            // bytes and what 24 bits say.
+            put(&mut bits, 0b1001, 4);
+            put(&mut bits, length - 38 - 1, 24);
+            put(&mut bits, 0, 3 + 6 + 2 + 2);
+            for (symbol, width) in [(0, 8), (6 << 6 | 7, 10), (0, 6)] {
+                put(&mut bits, 1, 4);
+                put(&mut bits, symbol, width);
+            }
+            put(&mut bits, length - 38 - 2118, 24);
+            flush(&mut bits, &mut stream);
+            let table = (10, None, length, vec![0; length as usize]);
+            open(&[table, (11, None, 4, Vec::new())], &stream)
+        };
+        // A flag may give five bytes, and the glyph 13.
+        let (limit, _) = glyf(3 << 20);
+        let most = (limit - 13) / 5;
+        assert_eq!(glyf(most), (limit, Ok(())));
+        assert_eq!(glyf(most + 1), (limit, past));
     }
 
     #[test]
