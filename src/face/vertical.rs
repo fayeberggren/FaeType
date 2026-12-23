@@ -1,6 +1,8 @@
 //! How far a vertical line goes on at a glyph, and where its pen stands there
 //! (`docs/shaping/vertical.md`, Advances and origins).
 
+use std::mem;
+
 use super::{FaceInstance, Outlines, Scratch, Vorg, round, var};
 
 impl FaceInstance {
@@ -12,6 +14,7 @@ impl FaceInstance {
     /// past `maxp`'s count. O(1) at the default location, else O(r) for the r
     /// regions of `VVAR`, else as [`FaceInstance::advance`].
     pub fn vertical_advance(&self, glyph: u16, scratch: &mut Scratch) -> f32 {
+        scratch.work = 0;
         let face = &self.0.face;
         if glyph >= face.glyph_count {
             return 0.0;
@@ -47,19 +50,33 @@ impl FaceInstance {
     /// `VORG` and the r regions of `VVAR`, else what the glyph's phantom points
     /// or its outline take to read.
     pub fn vertical_origin(&self, glyph: u16, scratch: &mut Scratch) -> [f32; 2] {
+        scratch.work = 0;
         let middle = (self.advance(glyph, scratch) / 2.0).floor();
-        let limit = self.limit();
-        [middle, self.top(glyph, scratch).clamp(-limit, limit)]
+        let work = mem::take(&mut scratch.work);
+        let top = self.top(glyph, true, scratch);
+        scratch.work += work;
+        [middle, top]
     }
 
-    /// The y of [`FaceInstance::vertical_origin`].
-    fn top(&self, glyph: u16, scratch: &mut Scratch) -> f32 {
+    /// The y of [`FaceInstance::vertical_origin`]. Without leave to `load` an
+    /// outline, a glyph that needs its own has the ascender.
+    pub(crate) fn top(&self, glyph: u16, load: bool, scratch: &mut Scratch) -> f32 {
+        let limit = self.limit();
+        self.unclamped_top(glyph, load, scratch)
+            .clamp(-limit, limit)
+    }
+
+    fn unclamped_top(&self, glyph: u16, load: bool, scratch: &mut Scratch) -> f32 {
+        scratch.work = 0;
         let face = &self.0.face;
         let vorg = face.bytes(&face.tables.vorg);
         if let Some(vorg) = vorg.and_then(|table| Vorg::new(table).ok()) {
             let vvar = face.bytes(&face.tables.vvar).filter(|_| self.varied());
             let delta = vvar.map(|vvar| var::origin_delta(vvar, glyph, self.vvar_scalars()));
             return f32::from(vorg.origin(glyph)) + round(delta.unwrap_or(0.0));
+        }
+        if !load {
+            return self.line()[1];
         }
         let vmtx = face.vmtx();
         if vmtx.is_some() && matches!(face.outlines, Outlines::Glyf { .. }) {
@@ -228,5 +245,15 @@ mod tests {
         assert_eq!(lines(&face, 650.0), expected);
         let expected = [expected[0], [961.0, 250.0, 1074.0], cut, [0.0; 3]];
         assert_eq!(lines(&face, 900.0), expected);
+        // Each read counts, that of the advance at the first origin too.
+        let bold = FaceInstance::new(face, &[(Tag::new(b"wght"), 900.0)]);
+        let scratch = &mut Scratch::default();
+        bold.vertical_advance(1, scratch);
+        let read = scratch.work();
+        assert!(read > 0);
+        for reads in [2, 1] {
+            bold.vertical_origin(1, scratch);
+            assert_eq!(scratch.work(), reads * read);
+        }
     }
 }

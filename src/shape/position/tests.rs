@@ -468,3 +468,43 @@ fn an_advance_read_from_an_outline_counts_towards_the_work_of_the_run() {
     // Once the work is spent none is read.
     assert_eq!(shaped_with(&bold(), "a", 0), (0, "a=0+510".into()));
 }
+
+#[test]
+fn what_a_vertical_run_reads_from_outlines_counts_towards_its_work() {
+    // As above, with `vmtx`'s advance of 900 and bearing of 0 above each box.
+    let mut deltas = vec![vec![]; usize::from(glyph('\u{360}')) + 1];
+    deltas[usize::from(glyph('a'))] = moving([0, 0, 0, 0, 40, 0, 0], false);
+    let mut tables = tables(&[]);
+    let vhea = [vec![0, 1, 0x10, 0], vec![0; 30], vec![0, 1]].concat();
+    let vmtx = [vec![0x3, 0x84], vec![0; 2 * deltas.len()]].concat();
+    tables.extend([(b"fvar", wght_fvar()), (b"gvar", gvar(&deltas))]);
+    tables.extend([(b"vhea", vhea), (b"vmtx", vmtx)]);
+    let regular = font(tables);
+    let bold = || FaceInstance::new(regular.face().clone(), &[(Tag::new(b"wght"), 900.0)]);
+    let mut scratch = Scratch::default();
+    assert_eq!(bold().vertical_advance(glyph('a'), &mut scratch), 900.0);
+    let one = 5 * scratch.work();
+    assert!(one > 0);
+    let shaped = |font: &FaceInstance, left: u64| {
+        let work = Work::of_run(1);
+        work.pass(work.left() - left);
+        let run = run("a", Direction::TopToBottom);
+        let placed = (font.face().shaping()).with_job(font, &run, &[], &work, |job| {
+            read(job);
+            place(job);
+            settle(job);
+            job.placed[0]
+        });
+        let offset = [placed.x_offset, placed.y_offset];
+        (work.left(), offset, placed.y_advance)
+    };
+    // The origin at the default location takes a look at the glyph's header.
+    let (rest, offset, advance) = shaped(&regular, 100_000);
+    assert_eq!((offset, advance), ([-255, -500], -900));
+    let header = 5;
+    // The two advances and the origin.
+    let bold_ones = shaped(&bold(), 100_000);
+    assert_eq!(bold_ones, (rest + header - 3 * one, [-275, -500], -900));
+    // Once the work is spent none is read, and the ascender is the origin.
+    assert_eq!(shaped(&bold(), 0), (0, [-255, 0], -900));
+}

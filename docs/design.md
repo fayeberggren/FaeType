@@ -795,16 +795,17 @@ is 31 × 10⁹, and 69 × 10⁹ in HarfBuzz. A longer run takes 262 × 10⁹ in 
 font for its first 5.000 characters and 1,8 × 10⁶ for each further one: 344 × 10⁹
 for 51.200. With 32 subtables of 32.000 rules that fail, those take 92 × 10⁹.
 
-Two things take reads of outlines: the advances of a variable font without
-`HVAR`, and the places of marks in a font without `GPOS`, for which a variable
-or CFF font has to load each outline. A unit of
+Three things take reads of outlines: the advances of a variable font without
+`HVAR`, or `VVAR` in a vertical run, the vertical origins of a font without
+`VORG`, and the places of marks in a font without `GPOS`. A variable or CFF font
+has to load each outline for the last two. A unit of
 [decoder work](#outlines-and-variations) then counts five sixteenths. The share
 of each of the first 5.000 characters is thus 208.000 of these units, 4,3 times
 what the heaviest glyph of a real font without `GPOS` needs, a flag of Noto
 Color Emoji's CFF build. Each further one has 7.040, which among those fonts
 only glyphs of Noto Color Emoji pass. Once the run's work is spent no other
-outline is read, and an advance is that of the default location, so a run passes
-its limit by one outline at most.
+outline is read. An advance is then that of the default location, and a vertical
+origin the ascender, so a run passes its limit by one outline at most.
 
 ### What a face keeps
 

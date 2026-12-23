@@ -58,10 +58,15 @@ pub(super) fn place(job: &mut Job) {
         });
     }
     if job.recipe.shaped.is_vertical() {
+        // As `FaceInstance::vertical_origin`, but once the work is spent without
+        // another outline.
+        let widths = job.instance.advances(false);
         for glyph in &mut job.placed {
-            let origin = job.instance.vertical_origin(glyph.glyph, job.scratch);
-            let [x, y] = origin.map(|units| units as i32);
-            (glyph.x_offset, glyph.y_offset) = (y, -x);
+            let width = advance(&widths, glyph.glyph, job.work, job.scratch);
+            let load = !job.work.spent();
+            glyph.x_offset = job.instance.top(glyph.glyph, load, job.scratch) as i32;
+            glyph.y_offset = -(width / 2);
+            job.work.load(job.scratch.work());
         }
     }
     stop_marks(job, Stop::BeforeGpos);
