@@ -76,7 +76,8 @@ pub enum Loss {
     Cids,
     /// Places given by the number of a point on an outline: those of the text
     /// cursor within ligatures, and in Apple's tables also of baselines, optical
-    /// bounds, and marks.
+    /// bounds, and marks. Of these tables, kerning that varies with the outlines
+    /// too.
     Points,
     /// Kerning, for the programs that read a `kern` table only beside
     /// TrueType's outlines, as OpenType has it. The table stays.
@@ -108,8 +109,8 @@ impl fmt::Display for Loss {
             Loss::Cids => write!(f, "character collection numbers (CIDs) are left out"),
             Loss::Points => write!(
                 f,
-                "positions tied to points of the outlines are left out, such as the cursor's \
-                 within ligatures"
+                "positions tied to the old outlines are left out, such as the cursor's within \
+                 ligatures"
             ),
             Loss::Kerning => write!(
                 f,

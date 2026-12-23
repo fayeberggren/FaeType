@@ -7,13 +7,14 @@
 //! Their format 1 is the same place without a point. Where there is the number
 //! alone, the place is lost: the carets of `GDEF` in format 2, and in Apple's
 //! tables (TrueType Reference Manual) the baselines, ligature carets, and
-//! optical bounds of the formats that say so, and the attachments of `kerx`.
+//! optical bounds of the formats that say so, and the attachments of `kerx`,
+//! whose kerning may also vary with the tuples of `gvar`, by their numbers.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use crate::container::Sfnt;
-use crate::tables::{Result, Tag, u16_at, u32_at};
+use crate::tables::{Result, TRUNCATED, Tag, u16_at, u32_at};
 
 /// The most offsets and counts read of a table, several times those of the
 /// largest `GPOS` of real fonts.
@@ -29,11 +30,12 @@ const CARETS: usize = 8;
 const APPLE: [(&[u8; 4], u16); 3] = [(b"bsln", 2), (b"lcar", 1), (b"opbd", 1)];
 
 /// Takes the points out of `face`'s tables, and says whether a place is lost
-/// with them. Each anchor and coordinate of format 2 becomes one of format 1,
+/// with them, or kerning. Each anchor and coordinate of format 2 becomes one of format 1,
 /// which has the same fields before the point, in its place. The other tables
 /// that give a place by a point alone go, and of `GDEF` its lists of ligature
-/// carets and of the points that anchors use, which gives no place. O(b) for
-/// the b bytes of its tables.
+/// carets and of the points that anchors use, which gives no place, and of
+/// `kerx` its subtables that name points or tuples. O(b) for the b bytes of its
+/// tables.
 pub fn forget(face: &mut Sfnt) -> bool {
     let mut lost = false;
     for (tag, first) in APPLE {
@@ -44,8 +46,13 @@ pub fn forget(face: &mut Sfnt) -> bool {
             lost = true;
         }
     }
-    let kerx = face.tables.get(&Tag::new(b"kerx"));
-    lost |= kerx.is_some_and(|kerx| attaches(kerx).unwrap_or(false));
+    let kerx = Tag::new(b"kerx");
+    if let Some(table) = face.tables.get(&kerx)
+        && let Ok(Some(rest)) = without_outlines(table)
+    {
+        face.tables.insert(kerx, rest.into());
+        lost = true;
+    }
     let [gpos, gdef] = [Tag::new(b"GPOS"), Tag::new(b"GDEF")];
     if let Some(table) = face.tables.get_mut(&gdef)
         && u16_at(table, ATTACHMENTS).is_ok_and(|list| list != 0)
@@ -83,18 +90,29 @@ pub fn forget(face: &mut Sfnt) -> bool {
     lost
 }
 
-/// Whether a subtable of `kerx` attaches glyphs by their points: one of format
-/// 4 whose flags have action type 0. O(s) for s subtables.
-fn attaches(kerx: &[u8]) -> Result<bool> {
-    let mut at = 8;
-    for _ in 0..u32_at(kerx, 4)? {
+/// `kerx` without the subtables that name points or tuples of the outlines: of
+/// format 4, those whose flags have action type 0, and from version 4 on those
+/// with a count of tuples. `None` where it has none of them. O(b) for its b
+/// bytes.
+fn without_outlines(kerx: &[u8]) -> Result<Option<Vec<u8>>> {
+    let [version, count] = [u16_at(kerx, 0)?.into(), u32_at(kerx, 4)?];
+    let (mut rest, mut kept, mut at) = (kerx[..8].to_vec(), 0, 8);
+    for _ in 0..count {
+        let size = (u32_at(kerx, at)? as usize).max(12);
         // The flags follow the subtable's header and that of its state table.
-        if u32_at(kerx, at + 4)? & 0xff == 4 && u32_at(kerx, at + 28)? >> 30 == 0 {
-            return Ok(true);
+        let attaches = u32_at(kerx, at + 4)? & 0xff == 4 && u32_at(kerx, at + 28)? >> 30 == 0;
+        if !attaches && (version < 4 || u32_at(kerx, at + 8)? == 0) {
+            rest.extend(kerx.get(at..at + size).ok_or(TRUNCATED)?);
+            kept += 1u32;
         }
-        at += (u32_at(kerx, at)? as usize).max(12);
+        at += size;
     }
-    Ok(false)
+    rest[4..8].copy_from_slice(&kept.to_be_bytes());
+    if version >= 3 {
+        // No list, for any subtable, of the glyphs that it is for.
+        rest.resize(rest.len() + 4 * kept as usize, 0xff);
+    }
+    Ok((kept < count).then_some(rest))
 }
 
 /// A walk through a table by its offsets, which ends where they lead past it.
@@ -332,38 +350,42 @@ mod tests {
 
     #[test]
     fn apples_tables_by_points_go() {
-        let kerx = |action: u16| {
-            words(&[
-                4,
-                0,
-                0,
-                1,
-                0,
-                32,
-                0,
-                4,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                action << 14,
-                0,
-            ])
-        };
-        assert_eq!(forgotten(b"kerx", kerx(0)), (kerx(0), true));
-        assert_eq!(forgotten(b"kerx", kerx(1)), (kerx(1), false));
         let table = |format| words(&[1, 0, format, 0]);
         for (tag, first) in APPLE {
             let kept = table(first - 1);
             assert_eq!(forgotten(tag, kept.clone()), (kept, false));
             assert_eq!(forgotten(tag, table(first)), (Vec::new(), true));
         }
+    }
+
+    #[test]
+    fn kerning_by_points_or_tuples_goes_from_among_the_rest() {
+        // The header of a subtable of format 4 and of its state table, then the
+        // flags, whose action type is 1 for anchors.
+        let subtable = |tuples: u16, action: u16| {
+            let header = [0, 32, 0, 4, 0, tuples];
+            [&header[..], &[0; 8], &[action << 14, 0]].concat()
+        };
+        let kerx = |version: u16, subtables: &[Vec<u16>]| {
+            let header = vec![version, 0, 0, subtables.len() as u16];
+            // From version 3 on, no list of glyphs for each.
+            let lists = vec![0xffff; if version > 2 { 2 * subtables.len() } else { 0 }];
+            words(&[header, subtables.concat(), lists].concat())
+        };
+        let [points, anchors, tuples] = [(0, 0), (0, 1), (3, 1)].map(|(a, b)| subtable(a, b));
+        let all = [points.clone(), anchors.clone(), tuples.clone()];
+        let without = |version, subtables: &[_]| forgotten(b"kerx", kerx(version, subtables));
+        assert_eq!(
+            without(4, &all),
+            (kerx(4, std::slice::from_ref(&anchors)), true)
+        );
+        assert_eq!(
+            without(2, &all),
+            (kerx(2, &[anchors.clone(), tuples]), true)
+        );
+        assert_eq!(without(4, &[points]), (kerx(4, &[]), true));
+        let kept = kerx(4, &[anchors]);
+        assert_eq!(forgotten(b"kerx", kept.clone()), (kept, false));
     }
 
     #[test]

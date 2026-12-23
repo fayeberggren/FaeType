@@ -73,6 +73,15 @@ const CHANGED: [&[u8; 4]; 27] = [
     b"cvar", b"hdmx", b"VDMX", b"LTSH", b"GPOS", b"BASE", b"GDEF",
 ];
 
+/// The tables that a conversion leaves out or cuts down only where it reports
+/// the loss beside each.
+const REPORTED: [(&[u8; 4], Loss); 4] = [
+    (b"kerx", Loss::Points),
+    (b"lcar", Loss::Points),
+    (b"bsln", Loss::Points),
+    (b"opbd", Loss::Points),
+];
+
 /// Fonts whose glyphs' advances and texts are not compared, or that are refused,
 /// each with its reason.
 const EXCEPTIONS: [(&str, &str); 3] = [
@@ -388,8 +397,14 @@ fn tables(data: &[u8], index: u32) -> Result<BTreeMap<Tag, Vec<u8>>, Error> {
 }
 
 /// Whether face `index` of `to` has the outlines `kind` and the tables of
-/// that face of `from`. O(n) for their n bytes.
-fn check_tables(from: &[u8], to: &[u8], index: u32, kind: Outlines) -> Result<(), String> {
+/// that face of `from`, but for those that `lost` explains. O(n) for their n
+/// bytes.
+fn check_tables(
+    [from, to]: [&[u8]; 2],
+    index: u32,
+    kind: Outlines,
+    lost: &[Loss],
+) -> Result<(), String> {
     let [from, to] = [from, to].map(|data| tables(data, index));
     let (from, to) = (from.unwrap(), to.map_err(|error| format!("{error:?}"))?);
     let has = |tag| to.contains_key(&Tag::new(tag));
@@ -402,7 +417,9 @@ fn check_tables(from: &[u8], to: &[u8], index: u32, kind: Outlines) -> Result<()
     if !right {
         return Err(format!("not the outlines of {kind:?}"));
     }
-    let changed = CHANGED.map(Tag::new);
+    let reported = REPORTED.iter().filter(|(_, loss)| lost.contains(loss));
+    let changed = CHANGED.iter().chain(reported.map(|(tag, _)| tag));
+    let changed: Vec<Tag> = changed.map(|tag| Tag::new(tag)).collect();
     let kept = |tables: &BTreeMap<Tag, Vec<u8>>| -> BTreeMap<Tag, Vec<u8>> {
         let mut kept = tables.clone();
         kept.retain(|tag, _| !changed.contains(tag));
@@ -467,7 +484,7 @@ fn check(path: &Path, report: &mut Report) {
     };
     report.fonts += 1;
     let mut last = data.clone();
-    let mut lost_names = false;
+    let mut lost = Vec::new();
     let [mut blank, mut still] = [0; 2];
     for (ways, kind) in [(1, to), (2, from)] {
         let Converted { data: made, losses } = match convert(&last, kind) {
@@ -480,7 +497,7 @@ fn check(path: &Path, report: &mut Report) {
             }
         };
         for loss in losses {
-            lost_names |= loss == Loss::Names;
+            lost.push(loss);
             match loss {
                 Loss::Blank(glyphs) => blank += glyphs,
                 Loss::Still(glyphs) => still += glyphs,
@@ -502,10 +519,10 @@ fn check(path: &Path, report: &mut Report) {
                 1 => format!("{name} ({ways})"),
                 _ => format!("{name}, face {index} ({ways})"),
             };
-            if let Err(failure) = check_tables(&data, &made, index as u32, kind) {
+            if let Err(failure) = check_tables([&data, &made], index as u32, kind, &lost) {
                 report.failed.push(format!("{name}: {failure}"));
             }
-            if let Some(glyph) = renamed(before, after).filter(|_| !lost_names) {
+            if let Some(glyph) = renamed(before, after).filter(|_| !lost.contains(&Loss::Names)) {
                 (report.failed).push(format!("{name}: glyph {glyph} lost its name unsaid"));
             }
             compare(

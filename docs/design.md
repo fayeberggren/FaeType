@@ -622,8 +622,8 @@ two contours overlap.
 and some tables name a point by its number. A `GPOS` anchor or a `BASE`
 coordinate also gives a place, which stays. `GDEF`'s ligature carets, and
 Apple's `bsln`, `lcar`, `opbd`, and `kerx` attachments by points, give the
-number alone. Carets and the first three are left out, and the losses name all
-of them.
+number alone. They are left out, and so is what `kerx` kerns by the tuples of
+`gvar`, and the losses say so. The other subtables of `kerx` stay.
 
 **Kerning in `kern`.** OpenType has this table beside TrueType's outlines alone,
 and browsers ignore it in a font with CFF ones. It stays, for the programs that
