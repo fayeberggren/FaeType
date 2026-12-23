@@ -1810,7 +1810,7 @@ computed on the CPU:
 | An outline that is refused, and its `.notdef`, which is refused too | 2,1 × 10⁹ | 2,1 × 10⁹ | 2,1 × 10⁹ |
 | The first glyph of an SVG document, whose reading it takes besides its picture | 1,2 × 10¹⁰ | 1,2 × 10¹⁰ | 1,2 × 10¹⁰ |
 | A COLR or SVG glyph's picture, without images | Under 6,8 × 10⁸ | 1,3 × 10⁹ | 5,4 × 10⁹ |
-| An SVG glyph's images, besides its picture | 7,8 × 10⁹ | 7,8 × 10⁹ | 7,8 × 10⁹ |
+| An SVG glyph's images, besides its picture | 1,1 × 10¹⁰ | 1,1 × 10¹⁰ | 1,1 × 10¹⁰ |
 | A colour bitmap | 7,0 × 10⁹ | 7,0 × 10⁹ | 7,0 × 10⁹ |
 | An EBDT composite, of 239 bitmaps of 64 × 64 pixels. A strike has at most 255 px an em | 4,5 × 10⁷ | 4,5 × 10⁷ | – |
 
@@ -1857,6 +1857,7 @@ of `fill:hsl(1 1 1);` in one `style`, entities adding as much again.
 
 | Images measured | Instructions |
 |---|---|
+| An SVG glyph of RGB PNGs one pixel wide, for the whole limit of units at the most that [one takes](#embedded-images) in them | 1,1 × 10¹⁰ |
 | An SVG glyph of 18 16-bit 512 × 512 PNGs of one-bit literals, converted through a `cHRM` matrix | 7,8 × 10⁹ |
 | 9 strikes of 1.000 × 1.000 PNGs, each failing at its last row | 6,7 × 10⁹, and 7,0 × 10⁹ with a tenth of 256 × 256 pixels, scaled to 4.096 × 4.096 |
 | A bitmap of a 1.216 × 1.216 JPEG of 4 components, each coded 12 times with every coefficient | 5,3 × 10⁹ |
@@ -1941,8 +1942,7 @@ to a limit than the test data's:
   font's SVG glyph measured embeds an image. Fontself, a tool that makes bitmap
   SVG fonts, could not be measured, as no font of its was available. It asks for
   glyph images of at most 1.000 × 1.000 pixels. Such a PNG of 16-bit noise with
-  alpha, which no compression shrinks, fits an SVG glyph's limit 3,2 times, its
-  base64 text included.
+  alpha, which no compression shrinks, fits an SVG glyph's limit 3,8 times.
 
 ### GPU executor
 
