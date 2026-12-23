@@ -669,23 +669,16 @@ fn reconstruct_hmtx(data: &[u8], metrics: u16, x_mins: &[i16], length: u32) -> R
     if metrics == 0 || metrics > glyphs || length as usize != 4 * metrics + 2 * (glyphs - metrics) {
         return Err(Error::Malformed("WOFF2 hmtx counts"));
     }
-    let advances = (0..metrics)
-        .map(|_| reader.u16())
-        .collect::<Result<Vec<u16>>>()?;
-    let mut bearings = Vec::with_capacity(glyphs);
-    for (glyph, &x_min) in x_mins.iter().enumerate() {
-        let present = if glyph < metrics {
-            flags & 1 == 0
-        } else {
-            flags & 2 == 0
-        };
-        bearings.push(if present { reader.i16()? } else { x_min });
-    }
+    let mut advances = reader;
+    reader.skip(2 * metrics)?;
     let mut out = Vec::with_capacity(length as usize);
-    for (glyph, bearing) in bearings.iter().enumerate() {
-        if let Some(advance) = advances.get(glyph) {
-            out.extend(advance.to_be_bytes());
+    for (glyph, &x_min) in x_mins.iter().enumerate() {
+        let long = glyph < metrics;
+        if long {
+            out.extend(advances.bytes(2)?);
         }
+        let absent = flags & if long { 1 } else { 2 } != 0;
+        let bearing = if absent { x_min } else { reader.i16()? };
         out.extend(bearing.to_be_bytes());
     }
     Ok(out)
