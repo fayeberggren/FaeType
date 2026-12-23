@@ -41,9 +41,13 @@ use crate::tables::{Error, Font, Result, Tag};
 /// The deepest nesting of `EBDT` composites.
 const MAX_COMPOSITE_DEPTH: u32 = 16;
 
-/// The most components one `EBDT` glyph draws, nested ones included, over
-/// every strike it tries.
-const MAX_COMPONENTS: u32 = 256;
+/// The most work one `EBDT` glyph takes over every strike it tries: a unit
+/// for each pixel of the bitmaps it draws, its components' included, and
+/// [`EBDT_BITMAP_WORK`] for each bitmap. At least 16 bitmaps of any size fit.
+const MAX_EBDT_WORK: usize = 1 << 20;
+
+/// The work of an `EBDT` bitmap besides its pixels.
+const EBDT_BITMAP_WORK: usize = 256;
 
 mod tag {
     use super::Tag;
@@ -539,9 +543,10 @@ pub fn coverage_sizes(face: &Face) -> [bool; 256] {
 /// `glyph` from the face's `EBDT` strike of exactly `ppem` pixels per em,
 /// when `setting` is on; `None` otherwise, or when no such strike has a
 /// record for it that decodes, the face then drawing its outline.
-/// O(s × (log r + n) + c × 255²) for s strikes, r index records per strike,
-/// n glyphs of the largest index subtable searched, and c ≤ 256
-/// components, each at most 255 × 255.
+/// O((s + c) × (log r + log n) + p) for s strikes, r index records per
+/// strike, n glyphs of the largest index subtable searched, and c bitmaps of
+/// p pixels, the glyph's and its components', at most 2²⁰ pixels and 4.096
+/// bitmaps.
 pub fn coverage_glyph(
     face: &Face,
     glyph: u16,
@@ -554,7 +559,7 @@ pub fn coverage_glyph(
     let font = face.font();
     let eblc = Eblc::parse(font.table(tag::EBLC)?).ok()?;
     let ebdt = Ebdt::parse(font.table(tag::EBDT)?).ok()?;
-    let mut components = 0;
+    let mut work = MAX_EBDT_WORK;
     for index in 0..eblc.strike_count() {
         let Ok(strike) = eblc.strike(index) else {
             continue;
@@ -562,8 +567,7 @@ pub fn coverage_glyph(
         if f32::from(strike.ppem_x) != ppem || f32::from(strike.ppem_y) != ppem {
             continue;
         }
-        let Ok(Some((metrics, coverage))) =
-            bitmap(&eblc, &ebdt, &strike, glyph, 0, &mut components)
+        let Ok(Some((metrics, coverage))) = bitmap(&eblc, &ebdt, &strike, glyph, 0, &mut work)
         else {
             continue;
         };
@@ -584,16 +588,17 @@ pub fn coverage_glyph(
 /// components with each component's top-left corner at its offset, `None`
 /// when the strike has no record for it. The glyph at `depth` 0 must have
 /// horizontal metrics, checked before it is drawn. A missing component,
-/// nesting past 16, or more than 256 `components` in all fails the glyph.
-/// O(c × (log r + n + 255²)) for c components and r index records and n
-/// glyphs of the largest index subtable searched.
+/// nesting past [`MAX_COMPOSITE_DEPTH`], or more than the `work` left fails
+/// the glyph. O(c × (log r + log n) + p) for c bitmaps of p pixels together,
+/// which [`MAX_EBDT_WORK`] bounds, r index records, and n glyphs of the
+/// largest index subtable searched.
 fn bitmap(
     eblc: &Eblc,
     ebdt: &Ebdt,
     strike: &eblc::Strike,
     glyph: u16,
     depth: u32,
-    components: &mut u32,
+    work: &mut usize,
 ) -> Result<Option<(eblc::Metrics, Vec<u8>)>> {
     let Some(location) = eblc.locate(strike, glyph)? else {
         return Ok(None);
@@ -606,6 +611,9 @@ fn bitmap(
         usize::from(record.metrics.width),
         usize::from(record.metrics.height),
     );
+    *work = work
+        .checked_sub(width * height + EBDT_BITMAP_WORK)
+        .ok_or(Error::Limit("EBDT work"))?;
     let mut out = vec![0; width * height];
     match record.image {
         Image::Bitmap { data, bit_aligned } => {
@@ -616,12 +624,8 @@ fn bitmap(
                 return Err(Error::Limit("EBDT composite depth"));
             }
             for component in list.iter() {
-                *components += 1;
-                if *components > MAX_COMPONENTS {
-                    return Err(Error::Limit("EBDT components"));
-                }
                 let (metrics, coverage) =
-                    bitmap(eblc, ebdt, strike, component.glyph, depth + 1, components)?
+                    bitmap(eblc, ebdt, strike, component.glyph, depth + 1, work)?
                         .ok_or(Error::Malformed("EBDT component without a bitmap"))?;
                 let (part_width, part_height) =
                     (usize::from(metrics.width), usize::from(metrics.height));

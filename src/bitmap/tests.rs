@@ -862,6 +862,35 @@ fn draws_ebdt_glyphs_only_at_their_strike_size_while_enabled() {
 }
 
 #[test]
+fn bounds_the_work_of_ebdt_composites() {
+    // Glyph 1: 255 × 255 pixels of ink; 2 and 3: composites as large, of
+    // glyph 1 15 times, the most that fit, and 16 times.
+    let mut ink = Bytes::default();
+    small(&mut ink, 255, 255, 0, 0, 0);
+    ink.bytes(&[0xff; 32 * 255]);
+    let composite = |count: u16| {
+        let mut out = Bytes::default();
+        small(&mut out, 255, 255, 0, 0, 0);
+        out.u8(0).u16(count);
+        for _ in 0..count {
+            out.u16(1).u16(0);
+        }
+        out.0
+    };
+    let face = ebdt_face(vec![(
+        12,
+        1,
+        vec![
+            variable(1, 1, vec![(1, ink.0)]),
+            variable(1, 8, vec![(2, composite(15)), (3, composite(16))]),
+        ],
+    )]);
+    let draw = |glyph| coverage_glyph(&face, glyph, 12.0, EmbeddedBitmap(true));
+    assert!(draw(2).unwrap().coverage.iter().all(|&c| c == 255));
+    assert_eq!(draw(3), None);
+}
+
+#[test]
 fn ignores_malformed_tables() {
     let (cblc, cbdt) = strikes(
         3,

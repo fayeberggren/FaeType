@@ -2510,8 +2510,9 @@ The results go into RGBA8 pages ([Atlas](#atlas)).
 
 EBDT/EBLC holds monochrome and grey strikes, not colour ones. A strike replaces
 the outline only at its exact ppem, and only while Fontconfig's
-`embeddedbitmap` is true, its default. It is drawn unscaled. Colour bitmaps do
-not depend on that setting.
+`embeddedbitmap` is true, its default. It is drawn unscaled. A composite whose
+bitmap and components take over 2²⁰ units, one for each pixel and 256 for each
+bitmap, draws the outline. Colour bitmaps do not depend on that setting.
 
 **COLRv1.** The paint pipeline evaluates solid paints; linear, radial, and
 sweep gradients with their extend modes; glyph clips; transforms; composites in
