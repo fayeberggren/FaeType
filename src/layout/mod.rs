@@ -160,7 +160,8 @@ pub struct ParagraphStyle {
     /// start edge, as CSS `text-indent`: from the left, or the right in a
     /// paragraph that runs right to left. A negative one starts it outside the
     /// layout. The line has that much less room, and its tab stops stay where
-    /// those of the other lines are.
+    /// those of the other lines are. After a line separator (U+2028), the break
+    /// within a paragraph, no new first line starts.
     ///
     /// To indent all lines but the first, as of a list item whose label stands
     /// before it, lay the text out in a width smaller by that much, with the
