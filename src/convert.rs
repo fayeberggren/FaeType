@@ -101,7 +101,7 @@ impl fmt::Display for Loss {
             ),
             Loss::Curves => write!(
                 f,
-                "curves are redrawn, by about 1/1000 of the font size at most"
+                "curves are redrawn, and move by about 1/1000 of the font size at most"
             ),
             Loss::Names => write!(f, "glyph names are left out"),
             Loss::Cids => write!(f, "character collection numbers (CIDs) are left out"),
@@ -130,7 +130,10 @@ impl fmt::Display for Loss {
                     "glyphs that are blank, as they could not be converted: {count}"
                 )
             }
-            Loss::Still(count) => write!(f, "glyphs that no longer vary: {count}"),
+            Loss::Still(count) => write!(
+                f,
+                "glyphs that no longer change with the weight or another axis: {count}"
+            ),
         }
     }
 }
