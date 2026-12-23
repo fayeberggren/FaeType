@@ -1,6 +1,7 @@
-//! Places inside a variable face's design space, for the suites that check
-//! the work limits there.
+//! Places in a variable face's design space, for the suites that check its
+//! glyphs there.
 
+use faetype::face::Face;
 use faetype::tables::Tag;
 use faetype::tables::var::Axis;
 
@@ -25,4 +26,16 @@ pub fn inside(axes: &[Axis]) -> Vec<Vec<(Tag, f32)>> {
         axes.iter().enumerate().map(along).collect()
     };
     (1..=INSIDE).map(at).collect()
+}
+
+/// Each axis's extremes and each named instance of `face`, none for a face
+/// without axes. O(a × n) for a axes and n named instances.
+pub fn extremes(face: &Face) -> Vec<Vec<(Tag, f32)>> {
+    let axes = face.axes();
+    let ends = |axis: &Axis| [vec![(axis.tag, axis.min)], vec![(axis.tag, axis.max)]];
+    let named = face.named_instances().iter().map(|instance| {
+        let tags = axes.iter().map(|axis| axis.tag);
+        tags.zip(instance.coordinates.iter().copied()).collect()
+    });
+    axes.iter().flat_map(ends).chain(named).collect()
 }

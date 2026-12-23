@@ -35,12 +35,12 @@
 //! **Decoding-work cap.** Every colour glyph of Noto Color Emoji's COLRv1
 //! build, of googlefonts/color-fonts' noto, noto_flags, and twemoji
 //! builds in glyf, CFF, and CFF2, and of the test fonts and HarfBuzz's
-//! BitcountInk.H.ttf at each axis's extremes and at [`places::INSIDE`]
-//! places inside the design space, compiled at each of [`CAP_SIZES`] px
-//! per em, must spend at most [`MAX_DECODE_WORK`], or the picture's limit
-//! at the size ([`paint::max_work`]) when that is smaller, /
-//! [`CAP_MARGIN`], so the cap keeps that margin over real colour fonts. It
-//! prints its own count and the heaviest glyph at each size.
+//! BitcountInk.H.ttf at each axis's extremes, each named instance, and
+//! [`places::INSIDE`] places inside the design space, compiled at each of
+//! [`CAP_SIZES`] px per em, must spend at most [`MAX_DECODE_WORK`], or the
+//! picture's limit at the size ([`paint::max_work`]) when that is smaller,
+//! / [`CAP_MARGIN`], so the cap keeps that margin over real colour fonts.
+//! It prints its own count and the heaviest glyph at each size.
 //!
 //! **Picture work.** The same glyphs, and every SVG glyph of HarfBuzz's
 //! SVG-in-OpenType test fonts ([`SVG_FONTS`]), drawn at each of
@@ -1171,11 +1171,8 @@ fn graphs(data: &Path, report: &mut Report) -> Option<String> {
         let Some(face) = open(&dir.join(name)) else {
             return Some(format!("{name} is missing"));
         };
-        let mut locations: Vec<Vec<(Tag, f32)>> = vec![Vec::new()];
-        for axis in face.axes() {
-            locations.push(vec![(axis.tag, axis.min)]);
-            locations.push(vec![(axis.tag, axis.max)]);
-        }
+        let mut locations = vec![Vec::new()];
+        locations.extend(places::extremes(&face));
         for location in &locations {
             let instance = FaceInstance::new(face.clone(), location);
             let label = match location.first() {
@@ -1370,8 +1367,9 @@ fn pictures(data: &Path) -> (Vec<String>, Pictures) {
 type Instances = Vec<(&'static str, FaceInstance, Vec<(Tag, f32)>)>;
 
 /// Each face of [`CAP_FONTS`] at its default location, each axis's
-/// extremes, and [`places::INSIDE`] places inside its design space, each
-/// named, and the fonts that are missing. O(f × a) for f fonts and a axes.
+/// extremes, each named instance, and [`places::INSIDE`] places inside its
+/// design space, each named, and the fonts that are missing. O(f × a × n)
+/// for f fonts, a axes, and n named instances.
 fn colour_instances(data: &Path) -> (Vec<String>, Instances) {
     let mut not_run = Vec::new();
     let mut jobs = Vec::new();
@@ -1380,11 +1378,8 @@ fn colour_instances(data: &Path) -> (Vec<String>, Instances) {
             not_run.push(format!("{name} is missing"));
             continue;
         };
-        let mut locations: Vec<Vec<(Tag, f32)>> = vec![Vec::new()];
-        for axis in face.axes() {
-            locations.push(vec![(axis.tag, axis.min)]);
-            locations.push(vec![(axis.tag, axis.max)]);
-        }
+        let mut locations = vec![Vec::new()];
+        locations.extend(places::extremes(&face));
         locations.extend(places::inside(face.axes()));
         for location in locations {
             jobs.push((name, FaceInstance::new(face.clone(), &location), location));

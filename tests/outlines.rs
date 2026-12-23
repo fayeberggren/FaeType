@@ -47,6 +47,8 @@
 //! A suite whose data is absent prints "not run".
 
 mod common;
+#[path = "common/corpus.rs"]
+mod corpus;
 #[path = "common/places.rs"]
 mod places;
 
@@ -55,9 +57,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use faetype::face::{
     Face, FaceInstance, GlyphRaster, MAX_FLATTENED, MAX_REFERENCE_WORK, Scratch, max_flattened,
@@ -694,25 +693,6 @@ const STROKE_WIDTH: f32 = 1.0 / 25.0;
 /// [`MAX_REFERENCE_WORK`] at each location.
 const REFERENCE_MARGIN: u64 = 195;
 
-/// The font files under `dir`, sorted, WOFF and WOFF2 builds left out as
-/// the TTFs' copies. O(f log f) for f files.
-fn font_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = entries.map(|entry| entry.unwrap().path()).collect();
-    paths.sort();
-    for path in paths {
-        if path.is_dir() {
-            font_files(&path, out);
-        } else if path.extension().is_some_and(|extension| {
-            ["ttf", "otf", "ttc", "otc"].contains(&extension.to_string_lossy().as_ref())
-        }) {
-            out.push(path);
-        }
-    }
-}
-
 /// The greatest value seen, and where.
 #[derive(Default)]
 struct Peak {
@@ -754,23 +734,33 @@ struct Peaks {
     flattenings: [Peak; FILL_SIZES.len()],
 }
 
+impl Peaks {
+    /// Keeps the heavier of each of its peaks and `other`'s. O(1).
+    fn merge(&mut self, other: Peaks) {
+        self.work.merge(other.work);
+        self.references.merge(other.references);
+        self.points.merge(other.points);
+        for (all, one) in [
+            (&mut self.fills, other.fills),
+            (&mut self.strokes, other.strokes),
+            (&mut self.flattenings, other.flattenings),
+        ] {
+            for (peak, one) in all.iter_mut().zip(one) {
+                peak.merge(one);
+            }
+        }
+    }
+}
+
 /// The default location and, for a variable face, [`places::INSIDE`]
 /// places inside its design space; then each axis's extremes and each named
 /// instance; and how many come before those. O(a × n) for a axes and n
 /// named instances.
 fn locations(face: &Face) -> (Vec<Vec<(Tag, f32)>>, usize) {
-    let axes = face.axes();
     let mut locations = vec![Vec::new()];
-    locations.extend(places::inside(axes));
+    locations.extend(places::inside(face.axes()));
     let inside = locations.len();
-    for axis in axes {
-        locations.push(vec![(axis.tag, axis.min)]);
-        locations.push(vec![(axis.tag, axis.max)]);
-    }
-    for instance in face.named_instances() {
-        let settings = axes.iter().map(|axis| axis.tag);
-        locations.push(settings.zip(instance.coordinates.iter().copied()).collect());
-    }
+    locations.extend(places::extremes(face));
     (locations, inside)
 }
 
@@ -1103,44 +1093,23 @@ fn limits(data: &Path, root: &Path, report: &mut Report) -> (Vec<String>, Peaks)
         if !dir.is_dir() {
             not_run.push(format!("limits: {} is absent", dir.display()));
         }
-        font_files(&dir, &mut files);
+        corpus::font_files(&dir, &mut files);
     }
-    font_files(&root.join("tests/fonts"), &mut files);
+    corpus::font_files(&root.join("tests/fonts"), &mut files);
     let name = |path: &Path| {
         let relative = path.strip_prefix(data).or_else(|_| path.strip_prefix(root));
         relative.unwrap_or(path).display().to_string()
     };
-    let next = AtomicUsize::new(0);
-    let merged = Mutex::new((Report::default(), Peaks::default()));
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                let (mut own, mut peaks) = (Report::default(), Peaks::default());
-                while let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    check_limits(path, &name(path), &mut own, &mut peaks);
-                }
-                let mut merged = merged.lock().unwrap();
-                merged.0.passed += own.passed;
-                merged.0.failed.extend(own.failed);
-                merged.1.work.merge(peaks.work);
-                merged.1.references.merge(peaks.references);
-                merged.1.points.merge(peaks.points);
-                for (all, one) in merged.1.fills.iter_mut().zip(peaks.fills) {
-                    all.merge(one);
-                }
-                for (all, one) in merged.1.strokes.iter_mut().zip(peaks.strokes) {
-                    all.merge(one);
-                }
-                for (all, one) in merged.1.flattenings.iter_mut().zip(peaks.flattenings) {
-                    all.merge(one);
-                }
-            });
-        }
-    });
-    let (own, peaks) = merged.into_inner().unwrap();
-    report.passed += own.passed;
-    report.failed.extend(own.failed);
+    let mut peaks = Peaks::default();
+    for (own, heaviest) in corpus::share(&files, |path| {
+        let (mut own, mut peaks) = (Report::default(), Peaks::default());
+        check_limits(path, &name(path), &mut own, &mut peaks);
+        (own, peaks)
+    }) {
+        report.passed += own.passed;
+        report.failed.extend(own.failed);
+        peaks.merge(heaviest);
+    }
     (not_run, peaks)
 }
 

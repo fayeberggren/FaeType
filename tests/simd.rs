@@ -26,14 +26,15 @@
 //! A suite whose data is absent prints "not run".
 
 mod common;
+#[path = "common/corpus.rs"]
+mod corpus;
 
 use std::collections::HashSet;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::flatten::Polygons;
@@ -234,25 +235,6 @@ impl Checker {
     }
 }
 
-/// The font files under `dir`, sorted, WOFF and WOFF2 builds left out as
-/// the TTFs' copies. O(f log f) for f files.
-fn font_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = entries.map(|entry| entry.unwrap().path()).collect();
-    paths.sort();
-    for path in paths {
-        if path.is_dir() {
-            font_files(&path, out);
-        } else if path.extension().is_some_and(|extension| {
-            ["ttf", "otf", "ttc", "otc"].contains(&extension.to_string_lossy().as_ref())
-        }) {
-            out.push(path);
-        }
-    }
-}
-
 /// Every glyph of every face of the file at `path`, named `name`, at
 /// `size` px per em, through `checker`: as one job at one of
 /// [`ENTRY_SIZES`], else as the jobs of its strips; a glyph whose
@@ -342,9 +324,9 @@ fn main() -> ExitCode {
         if !dir.is_dir() {
             not_run.push(format!("{} is absent", dir.display()));
         }
-        font_files(&dir, &mut files);
+        corpus::font_files(&dir, &mut files);
     }
-    font_files(&root.join("tests/fonts"), &mut files);
+    corpus::font_files(&root.join("tests/fonts"), &mut files);
     let name = |path: &Path| {
         let relative = path
             .strip_prefix(&data)
@@ -359,35 +341,27 @@ fn main() -> ExitCode {
         .iter()
         .flat_map(|path| sizes.clone().map(move |size| (path, size)))
         .collect();
-    let next = AtomicUsize::new(0);
-    let merged = Mutex::new(Report::default());
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                let mut checker = Checker {
-                    kernels: kernels.clone(),
-                    batch: RasterBatch::default(),
-                    cells: Vec::new(),
-                    cleared: Vec::new(),
-                    expected: Vec::new(),
-                    out: Vec::new(),
-                    expected_lines: Vec::new(),
-                    lines: Vec::new(),
-                };
-                let mut own = Report::default();
-                while let Some(&(path, size)) = units.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    check_file(path, &name(path), size, &mut checker, &mut own);
-                }
-                let mut merged = merged.lock().unwrap();
-                merged.passed += own.passed;
-                merged.skipped += own.skipped;
-                merged.repeats += own.repeats;
-                merged.failed.extend(own.failed);
-            });
-        }
-    });
-    let report = merged.into_inner().unwrap();
+    let mut report = Report::default();
+    for own in corpus::share(&units, |&(path, size)| {
+        let mut checker = Checker {
+            kernels: kernels.clone(),
+            batch: RasterBatch::default(),
+            cells: Vec::new(),
+            cleared: Vec::new(),
+            expected: Vec::new(),
+            out: Vec::new(),
+            expected_lines: Vec::new(),
+            lines: Vec::new(),
+        };
+        let mut own = Report::default();
+        check_file(path, &name(path), size, &mut checker, &mut own);
+        own
+    }) {
+        report.passed += own.passed;
+        report.skipped += own.skipped;
+        report.repeats += own.repeats;
+        report.failed.extend(own.failed);
+    }
     for reason in &not_run {
         println!("simd: not run: {reason}");
     }
