@@ -871,9 +871,10 @@ features gets no forms, though its letters are flagged all the same. In addition
   included, is flagged. If that next one is context, the range goes to the end
   of the run. Context before the run's first glyph flags nothing. In a run that is
   [turned round](run.md#directions), a grapheme can hold two characters that are
-  neither T nor joiners, such as a letter and a spacing mark of another script.
-  The next letter on each side of it then stands beside the one that is farther
-  off in the text, so all from the one of them to the other is flagged (`F`).
+  not T, beside the joiners that [go before it](run.md#joiners-in-a-turned-run):
+  a letter and a spacing mark of another script, or a ZWJ and such a mark. The
+  next letter on each side of it then stands beside the one that is farther off
+  in the text, so all from the one of them to the other is flagged (`F`).
 
 ### Order of Arabic marks
 

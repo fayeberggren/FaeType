@@ -179,6 +179,8 @@
 ../fonts/forms-arabic.ttf;--no-positions --show-flags --script=arab --direction=ltr;U+0D4E,U+0628,U+0628;[beh.isol=0|.notdef=0|beh.isol=2#1]
 # FæType's own: as far as the next letter, past what joining doesn't see
 ../fonts/forms-arabic.ttf;--no-positions --show-flags --script=arab --direction=ltr;U+0628,U+200B,U+0628,U+0E33;[beh.isol=0|space=1#1|.notdef=2#1|beh.isol=2#1]
+# FæType's own: a ZWJ that a hidden character keeps from its letter counts as one
+../fonts/forms-arabic.ttf;--no-positions --show-flags --script=arab --direction=ltr;U+0628,U+202E,U+200D,U+0903;[beh.isol=0|.notdef=1#1|zwj.isol=1#1|space=1#1]
 # A selector has the form of the letter before it in the text (clusters-of-letters.md, Joining forms)
 # FæType's own: there is none, though in the turned run it stands behind one
 ../fonts/forms-mongolian.ttf;--no-positions --show-flags --script=mong --direction=rtl --unicodes-before=0020;U+180B,U+1820;[a.isol=1|space=0]

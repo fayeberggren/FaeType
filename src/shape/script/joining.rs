@@ -141,14 +141,14 @@ pub(in crate::shape) fn forms(job: &mut Job) {
 /// Flags both ends of each grapheme of a turned run that holds two letters, as
 /// far as the next letter on each side. That one stands beside the letter that is
 /// farther off in the text, but in a line that ends between them beside the nearer
-/// one. O(glyphs).
+/// one. A joiner is a letter here, but for those that went before their grapheme.
+/// O(glyphs).
 #[cold]
 fn flag_pairs(row: &mut Row) {
-    let is_letter = |record: &&Record| {
-        !matches!(record.character, '\u{200C}' | '\u{200D}')
-            && get(record.character).joining_type != JoiningType::T
-    };
-    let letters = row.all().iter().filter(is_letter);
+    let is_joiner = |record: &&Record| matches!(record.character, '\u{200C}' | '\u{200D}');
+    let is_letter = |record: &&Record| get(record.character).joining_type != JoiningType::T;
+    let graphemes = row.all().chunk_by(|a, b| a.cluster == b.cluster);
+    let letters = graphemes.flat_map(|its| its.iter().skip_while(is_joiner).filter(is_letter));
     let clusters: Vec<u32> = letters.map(|letter| letter.cluster).collect();
     let mut behind = None;
     let mut graphemes = clusters.chunk_by(|a, b| a == b).peekable();
