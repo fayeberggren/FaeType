@@ -128,11 +128,9 @@ They bound what a hostile font can cost, and are wide enough for heavy
 contextual fonts such as those for Nastaliq and Duployan to shape in full. All
 are `F`.
 
-<!-- The numbers are to be measured again: src/shaper/work.rs has them. -->
-
 | Limit | Value | Past it |
 |---|---|---|
-| Work of a run | 100.000 for each character and 500.000 more | No further lookup applies ([the budget](engine.md#13-the-budget)) |
+| Work of a run | 65.000 [units](../design.md#work-and-its-limits) for each character and 10.000 more | No further lookup applies ([the budget](engine.md#13-the-budget)) |
 | Glyphs of a run | 400 for each character and 10.000 more | The same |
 | Nested lookups | 32 levels | The call does nothing, and the run goes on (N9) |
 | Syllable | 128 characters | It ends there, and the next one begins |

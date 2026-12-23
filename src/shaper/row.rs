@@ -434,6 +434,7 @@ impl<'a> Row<'a> {
             let previous = place.checked_sub(1).map(|place| &self[place]);
             previous.is_some_and(|record| !record.is_mark() && number(record) == Some(before))
         };
+        self.work.ask(1);
         (to_ligature || follows()) && coverage(covered, record.glyph).is_none()
     }
 
@@ -524,7 +525,7 @@ impl<'a> Row<'a> {
             }
             self.flagged.places.end = place + 1;
         }
-        self.work.charge(visited);
+        self.work.pass(visited as u64);
     }
 
     /// The cluster of the glyph at `place`.
@@ -567,7 +568,7 @@ impl<'a> Row<'a> {
         while start > self.sunk.places.end && self[start - 1].cluster == own {
             start -= 1;
         }
-        self.work.charge(place - start);
+        self.work.pass((place - start) as u64);
         if start == self.sunk.places.end && self.sunk.cluster == own {
             start = self.sunk.places.start;
         } else {
@@ -618,7 +619,7 @@ impl<'a> Row<'a> {
     /// Lowers the clusters of `places` to `cluster`, as [`Record::fall`].
     /// O(places).
     fn lower(&mut self, places: Range<Place>, cluster: u32, flag: u8) {
-        self.work.charge(places.len());
+        self.work.pass(places.len() as u64);
         for place in places {
             self.record(place).fall(cluster, flag);
         }
@@ -628,7 +629,7 @@ impl<'a> Row<'a> {
     /// one.
     pub fn change(&mut self, place: Place, glyph: u16) {
         // The clusters stay, and so does what was flagged last.
-        self.work.charge(1);
+        self.work.ask(1);
         self.replace(place, glyph, self[place].class);
     }
 
@@ -837,7 +838,7 @@ impl<'a> Row<'a> {
 
     /// Charges an edit of `records` and forgets what one can change.
     fn edit(&mut self, records: usize) {
-        self.work.charge(records);
+        self.work.ask(records);
         self.flagged = Flagged::NONE;
     }
 
@@ -883,7 +884,7 @@ impl<'a> Row<'a> {
             self.records.copy_within(rest.clone(), rest.start + more);
             self.marks.resize(rest.end + more, ASK);
             self.marks.copy_within(rest.clone(), rest.start + more);
-            self.work.charge(rest.len());
+            self.work.pass(rest.len() as u64);
             self.passed.get_mut().clear();
             self.room += more;
         }
@@ -909,7 +910,7 @@ impl<'a> Row<'a> {
                 true => (place..self.gap, place + self.room),
                 false => (self.gap + self.room..place + self.room, self.gap),
             };
-            self.work.charge(from.len());
+            self.work.pass(from.len() as u64);
             self.cut(to..to + from.len());
             self.records.copy_within(from.clone(), to);
             self.marks.copy_within(from, to);

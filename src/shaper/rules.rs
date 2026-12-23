@@ -30,13 +30,15 @@ pub(super) fn try_at(
     }
     job.lines.iter_mut().for_each(Line::forget);
     for at in 0..only.map_or(open.subtables.len(), <[u16]>::len) {
-        if !job.work.charge(1) {
+        if !job.work.ask(1) {
             break;
         }
         let subtable = (open.subtables).get(only.map_or(at, |only| only[at].into()));
         let glyph = job.row[place].glyph;
         let begins = subtable.and_then(|subtable| begins(open.data, subtable, glyph));
-        if let Some((data, index)) = begins {
+        if let Some((data, index)) = begins
+            && job.work.charge(1)
+        {
             match apply(job, open, data, index, place, level) {
                 Ok(applied) => {
                     let saw = tried.saw.max(applied.saw);
@@ -139,7 +141,7 @@ fn call(job: &mut Job, records: &[u8], start: usize, level: u8) -> Place {
     let own = first.map(|&first| job.row[first].syllable);
     for record in records.chunks_exact(4) {
         // N9.
-        if level == LEVELS || !job.work.charge(1) {
+        if level == LEVELS || !job.work.ask(1) {
             break;
         }
         let [position, lookup] = [0, 2].map(|at| u16::from_be_bytes([record[at], record[at + 1]]));
@@ -192,7 +194,7 @@ pub(super) fn has_form(job: &Job, entries: Range<u16>, glyphs: &[u16]) -> Form {
             continue;
         };
         for subtable in layout.lookups.subtables_of(lookup) {
-            if form == Form::Alone || !job.work.charge(1) {
+            if form == Form::Alone || !job.work.ask(1) {
                 return form;
             }
             let Some((data, index)) = begins(layout.data, subtable, first) else {

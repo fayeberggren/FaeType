@@ -426,6 +426,7 @@ fn device(job: &Job, parent: &[u8], at: usize) -> (Option<f32>, bool) {
     let scalars = job.instance.layout_scalars();
     let delta = device_delta(table, job.run.size, em, store.as_ref(), scalars);
     let (delta, regions) = delta.unwrap_or_default();
+    job.work.charge(1);
     job.work.pass(regions as u64);
     (Some(delta), sized)
 }

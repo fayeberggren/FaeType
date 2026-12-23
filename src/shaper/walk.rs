@@ -431,7 +431,6 @@ mod tests {
             // Unless the work ends, which it does at another place.
             let run = |units| {
                 let work = Work::of_run(0);
-                work.charge(490_000);
                 let mut out = Vec::new();
                 with(&lookups, &text, &work, |job| {
                     job.recipe = keep(Recipe {

@@ -1,5 +1,8 @@
-//! What a run may do and what a check may read, counted as they go. The
-//! limits are first values, to be measured before they are fixed.
+//! What a run may do and what a check may read, counted as they go.
+//!
+//! What a run does is weighed by the instructions that it takes, so that a font
+//! gets as far with one kind of work as with another: a unit is about 400,
+//! counted with fonts made to repeat one kind each.
 
 use std::cell::Cell;
 
@@ -22,7 +25,7 @@ pub(super) struct Work {
 impl Work {
     /// For a run of `characters`, the context not counted.
     pub fn of_run(characters: usize) -> Work {
-        Work::new(characters, 100_000, 500_000)
+        Work::new(characters, 65_000, 10_000)
     }
 
     /// For the check of a table of `bytes`, each structure and array charged
@@ -39,15 +42,23 @@ impl Work {
         }
     }
 
-    /// Counts `amount` as done; false once the work is spent, and from then
-    /// on. Ask before an edit, never within one.
+    /// Counts `amount` as done: the bytes that a check reads, or what subtables
+    /// do at a glyph where they begin. False once the work is spent, and from
+    /// then on. Ask before an edit, never within one.
     pub fn charge(&self, amount: usize) -> bool {
         self.pass((amount as u64).saturating_mul(16))
     }
 
-    /// Counts `things` that cost a sixteenth each: values compared, links
-    /// followed, glyphs that a pass goes by or a search looks at. As
+    /// Counts `questions` that cost a quarter each: what a glyph is to a
+    /// subtable, a rule or `GDEF`, and which lookup a rule names. As
     /// [`Work::charge`].
+    pub fn ask(&self, questions: usize) -> bool {
+        self.pass((questions as u64).saturating_mul(4))
+    }
+
+    /// Counts `things` that cost a sixteenth each: values compared, links
+    /// followed, glyphs that a pass goes by, a search looks at or an edit moves.
+    /// As [`Work::charge`].
     pub fn pass(&self, things: u64) -> bool {
         self.left.set(self.left.get().saturating_sub(things));
         !self.spent()
@@ -78,10 +89,10 @@ mod tests {
 
     #[test]
     fn a_charge_past_the_amount_spends_it_for_good() {
-        // 500.000 and 100.000 for each of two characters.
+        // 10.000, and 65.000 for each of two characters.
         let work = Work::of_run(2);
-        assert!(work.charge(699_999));
-        assert!(work.pass(16));
+        assert!(work.charge(139_999));
+        assert!(work.ask(3) && work.pass(4));
         assert!(!work.spent());
         assert!(!work.pass(1));
         assert!(work.spent());

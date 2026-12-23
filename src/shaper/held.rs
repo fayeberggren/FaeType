@@ -316,7 +316,7 @@ fn begins_at(job: &Job, record: &Record) -> bool {
         let passed_over = job.gdef.has_glyph_classes() && open.view.passes(record);
         !passed_over
             && open.subtables.iter().any(|subtable| {
-                job.work.charge(1) && begins(open.data, subtable, record.glyph).is_some()
+                job.work.ask(1) && begins(open.data, subtable, record.glyph).is_some()
             })
     })
 }

@@ -634,10 +634,12 @@ counts its work and stops at a [limit](shaping/shaping.md#limits). The count is
 a number of things done, never a time, so a run ends at the same place on every
 machine.
 
-- One unit is one thing done: an edit, a subtable tried, a rule begun. What is a
-  single comparison costs a sixteenth: a value, a link followed, a glyph that the
-  walk goes by or that a search looks at on the way to the next one that a rule
-  takes.
+- The units weigh alike, so that a font gets as far with one kind of work as with
+  another. One is about 400 instructions: what a subtable does at a glyph where
+  it begins. A question costs a quarter: whether a subtable begins at a glyph,
+  whether a rule or a glyph fits, what `GDEF` says of a new glyph, which lookup a
+  rule names. A single step costs a sixteenth: a value compared, a link followed,
+  a glyph that the walk goes by, a search looks at, or an edit flags or moves.
 - Whatever a font or a text can make repeat is charged. An uncharged loop is a
   fault, and `tests/hostile/` looks for them with fonts built for it.
 - The check of a table counts the bytes that it reads, however often it comes to
@@ -646,7 +648,23 @@ machine.
   each goes through the row a fixed number of times, but arrange no other
   syllable.
 
-<!-- What real fonts need of the work, and how the limits follow from it. -->
+The limit is at least twice what a real font needs. Noto Sans Duployan needs by
+far the most, as a letter can become 290 glyphs there. The most units for each
+character that a search among 807 fonts of all scripts has found:
+
+| Characters | 1 | 3 | 7 | 100 |
+|---|---|---|---|---|
+| Noto Sans Duployan | 34.438 | 32.939 | 32.691 | 31.606 |
+| Noto Sans Grantha | 1.125 | 1.457 | 1.407 | 651 |
+| Noto Nastaliq Urdu | 636 | 583 | 551 | 563 |
+| All others | 482 | 368 | 346 | 168 |
+| The limit | 75.000 | 68.333 | 66.429 | 65.100 |
+
+A hostile font can use all of it, at up to about 800 instructions a unit. The
+dearest one known, whose rules each look for another glyph past a thousand
+joiners, takes 52 × 10⁹ instructions for a line of 1.000 characters, for which
+HarfBuzz 15.2.0 takes 154 × 10⁹. With four rules of 900 glyphs that fail at the
+last one it is 31 × 10⁹, and 69 × 10⁹ in HarfBuzz.
 
 Outlines that shaping loads, for marks placed without `GPOS` and for the
 advances of a variable face without `HVAR`, count towards the

@@ -39,7 +39,7 @@ impl Name {
         };
         let asked = (table.as_ptr().addr(), covers);
         if self.asked != asked {
-            work.pass(1);
+            work.ask(1);
             self.asked = asked;
             self.says = match covers {
                 true => coverage(table, self.glyph).is_some().into(),
@@ -176,9 +176,9 @@ mod tests {
         };
         let (glyph, classes) = (By::Glyph, By::Class(&subtable[2..]));
         assert_eq!((cost(glyph, 2, true), cost(glyph, 5, false)), (0, 0));
-        assert_eq!((cost(classes, 5, true), cost(classes, 1, false)), (1, 0));
+        assert_eq!((cost(classes, 5, true), cost(classes, 1, false)), (4, 0));
         let covered = By::Coverage(&subtable);
-        assert_eq!((cost(covered, 2, true), cost(covered, 2, true)), (1, 0));
-        assert_eq!(cost(classes, 1, false), 1);
+        assert_eq!((cost(covered, 2, true), cost(covered, 2, true)), (4, 0));
+        assert_eq!(cost(classes, 1, false), 4);
     }
 }

@@ -240,7 +240,7 @@ impl<'a> Rules<'a> {
         let mut names: Vec<_> = others.iter().map(|&glyph| Name::new(glyph)).collect();
         let mut form = Form::None;
         for at in 0..self.len() {
-            if form == Form::Alone || !work.charge(1) {
+            if form == Form::Alone || !work.ask(1) {
                 break;
             }
             let Some(rule) = self.get(at) else {
@@ -282,7 +282,7 @@ impl<'a> Rules<'a> {
             lines: &mut job.lines,
         };
         let (mut at, mut saw) = (0, Saw::First);
-        while at < self.len() && around.work.charge(1) {
+        while at < self.len() && around.work.ask(1) {
             let rule = self.get(at);
             at += 1;
             let Some(rule) = rule else {
@@ -323,7 +323,7 @@ impl<'a> Rules<'a> {
             && let Some((asked, number)) = self.get(at).and_then(|rule| rule.asks(1))
             && asked == side
             && name != Some(number)
-            && work.charge(1)
+            && work.ask(1)
         {
             at += 1;
         }
@@ -387,7 +387,7 @@ impl<'a> Rules<'a> {
         // behind it search.
         let mut strays = false;
         for (distance, number) in numbers(rule.numbers(side)).enumerate() {
-            work.pass(1);
+            work.ask(1);
             strays = strays
                 || match around.met(side, from, distance) {
                     Met::One(next, name, may_pass) => {
@@ -418,7 +418,7 @@ fn skips_ligature(row: &Row, place: Place, view: &View, work: &Work) -> bool {
     (0..place)
         .rev()
         .map(|before| &row[before])
-        .take_while(|record| work.charge(1) && record.home.ligature == ligature)
+        .take_while(|record| work.pass(1) && record.home.ligature == ligature)
         .find(|record| record.home.is_ligature())
         .is_some_and(|record| view.passes(record))
 }
@@ -716,7 +716,7 @@ pub(super) mod tests {
             });
             // The rule, and its five numbers. Before that, a look at each glyph and
             // a question to each coverage too.
-            assert_eq!(costs, [16 + 5 + 5 + 5, 16 + 5]);
+            assert_eq!(costs, [4 + 5 + 4 * 5 + 4 * 5, 4 + 4 * 5]);
         });
     }
 }

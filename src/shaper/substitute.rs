@@ -115,7 +115,7 @@ fn join(row: &mut Row, parts: &[Place], glyph: u16, work: &Work) {
         other.is_home() && other.ligature == home
     });
     let end = last + 1 + behind.count();
-    work.charge(end - first);
+    work.ask(end - first);
 
     let old = row[first];
     let base = u16::from(old.class) == glyph_class::BASE;
@@ -407,7 +407,7 @@ pub(super) mod tests {
         at_work("a ", &work, |job| {
             let before = work.left();
             assert!(!tried(job, 4, 0, &set, 0).matched);
-            assert_eq!((before - work.left()) / 16, rules.len() as u64);
+            assert_eq!((before - work.left()) / 4, rules.len() as u64);
         });
     }
 
@@ -428,7 +428,7 @@ pub(super) mod tests {
                 let before = work.left();
                 assert!(tried(job, 4, flag::IGNORE_MARKS, &set, 0).matched);
                 assert_eq!(job.row[marks].home.letter, 2);
-                cost = (before - work.left()) / 16;
+                cost = (before - work.left()) / 4;
             });
             cost
         };
@@ -444,7 +444,7 @@ pub(super) mod tests {
             at_work("ab", &work, |job| {
                 let tried = tried(job, 4, 0, &set, 0);
                 assert_eq!(glyphs(job), if tried.matched { "1" } else { "ab" });
-                assert_eq!(tried.matched, left > 18);
+                assert_eq!(tried.matched, left > 9);
             });
         }
     }
