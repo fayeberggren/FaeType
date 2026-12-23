@@ -173,6 +173,8 @@ case("u0930 u094D u0915 zwj", SHORT .. "--features=pref")
 note "The base: a halant left behind a ligature is none, so the matra goes before the ligature"
 face("base-taken", { GSUB = as("mlm2", F.layout({ { "akhn", 0 } }, { { F.ligature { { "u0D15 u0D4D u0D15", "x1" } } } })) })
 case("u0D15 u0D4D u0D15 u0D46 u0D4D", SHORT)
+case("u0D15 u0D4D u0D15 u0D4D u0D4D u0D15 u0D46 u0D4D", SHORT .. "--show-flags",
+  "[x1=0|u0D4D=0|dotted=2#1|u0D4D=2#1|u0D46=5#1|u0D15=5#1|u0D4D=5#1]", "a cluster that begins in the syllable before is flagged")
 note "Reph: with no base behind it, its Ra is the base, and the letters take the places of their forms"
 face("reph-alone", { GSUB = as("bng2", F.layout({ { "rphf", 0 }, { "blwf", 1 } },
   { { F.ligature { { "u09B0 u09CD", "x1" } } }, { F.ligature { { "u09CD u0995", "x2" } } } })) })

@@ -41,6 +41,8 @@
 ../fonts/pref-given.ttf;--no-positions --features=pref;U+0930,U+094D,U+0915,U+200D;[u0915=0|space=0|x1=0]
 # The base: a halant left behind a ligature is none, so the matra goes before the ligature
 ../fonts/base-taken.ttf;--no-positions;U+0D15,U+0D4D,U+0D15,U+0D46,U+0D4D;[u0D46=0|x1=0|u0D4D=0]
+# FæType's own: a cluster that begins in the syllable before is flagged
+../fonts/base-taken.ttf;--no-positions --show-flags;U+0D15,U+0D4D,U+0D15,U+0D4D,U+0D4D,U+0D15,U+0D46,U+0D4D;[x1=0|u0D4D=0|dotted=2#1|u0D4D=2#1|u0D46=5#1|u0D15=5#1|u0D4D=5#1]
 # Reph: with no base behind it, its Ra is the base, and the letters take the places of their forms
 ../fonts/reph-alone.ttf;--no-positions;U+09B0,U+09CD,U+0995,U+09CD,U+09B0,U+09CD,U+200D;[u09B0=0|u09CD=0|u09B0=0|u09CD=0|space=0|x2=0]
 # Reph: it goes behind the first halant and a ZWJ after that

@@ -51,7 +51,9 @@ all be empty.
 - **Lookups stay inside.** Where the [stages](#stages) say so, a match with its
   backtrack and lookahead lies in one syllable (the pages ask for this).
 - **Flags.** Each syllable is flagged as a range when it is cut. So no break is
-  safe inside one, whatever the font does. `H`
+  safe inside one, whatever the font does. `H` The next syllable can begin inside
+  the last cluster of this one. No break is safe before that cluster, wherever its
+  glyphs go. `F`
 - **Long syllables.** `F` A match ends at the [limit](shaping.md#limits) at the
   latest, and the next syllable begins there. The clusters stay as they are.
 - **Turned round.** `F` In a run [against its script](run.md#directions) a
@@ -545,9 +547,6 @@ and so are the flags, and `init` in the other eight scripts.
   glyphs between two such boundaries join. The base begins a new range.
 - Neither joins anything before the base, or in a syllable without one, but for
   what the halant crosses (`F`).
-- The next syllable can begin inside the cluster of this one's last glyph. If the
-  first arrangement takes that glyph into a lower cluster, the two glyphs around
-  the boundary are flagged. `F`
 - In the second arrangement each move joins the range it crosses: from the
   leftmost left matra's final place through the base, also when the matras stay
   in front, from the syllable's start through the reph's final place, and from
