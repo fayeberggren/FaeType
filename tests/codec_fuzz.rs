@@ -220,7 +220,8 @@ type Decoded = Result<Size, image::Error>;
 
 /// An image decoder must report a size within the limits, and decode a part
 /// of the image as it decodes the whole of it, here reduced to at most 256
-/// pixels a side. O(input + pixels).
+/// pixels a side, and up to three times further, as the input's length picks.
+/// O(input + pixels).
 fn check_image(
     input: &[u8],
     size: fn(&[u8]) -> Decoded,
@@ -229,7 +230,11 @@ fn check_image(
     if let Ok(found) = size(input) {
         let side = found.width.max(found.height);
         assert!((1..=65_535).contains(&side), "{found:?}");
-        let factor = [found.width, found.height].map(|side| side.div_ceil(256));
+        let further = input.len() as u32;
+        let factor = [
+            found.width.div_ceil(256) * (1 + further % 3),
+            found.height.div_ceil(256) * (1 + further % 2),
+        ];
         let whole = Part::reduced(found, factor);
         let pixels = |part: &Part| {
             let mut output = vec![0; part.size.bytes()];
