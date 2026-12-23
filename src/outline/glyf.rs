@@ -35,13 +35,13 @@
 use super::super::flatten::{Flattener, Polygons};
 use super::super::simd;
 use super::super::tables::glyf::{
-    self, Loca, ON_CURVE, OVERLAP_SIMPLE, REPEAT, X_SAME_OR_POSITIVE, Y_SAME_OR_POSITIVE,
+    self, Loca, ON_CURVE, REPEAT, X_SAME_OR_POSITIVE, Y_SAME_OR_POSITIVE,
 };
 use super::super::tables::gvar::Gvar;
 use super::super::tables::metrics::Metrics;
 use super::super::tables::{Error, Reader, Result, TRUNCATED, padded, u16_at};
 use super::variation::{self, Deltas};
-use super::{Command, FlattenMap, FlattenPen, Info, Kind, Mapping, Pen, Point, Sink, Work};
+use super::{Command, FlattenMap, FlattenPen, Mapping, Pen, Point, Sink, Work};
 
 /// The deepest composite nesting.
 pub const MAX_DEPTH: u32 = 16;
@@ -72,7 +72,6 @@ const WE_HAVE_AN_X_AND_Y_SCALE: u16 = 0x0040;
 const WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080;
 const WE_HAVE_INSTRUCTIONS: u16 = 0x0100;
 const USE_MY_METRICS: u16 = 0x0200;
-const OVERLAP_COMPOUND: u16 = 0x0400;
 const SCALED_COMPONENT_OFFSET: u16 = 0x0800;
 const UNSCALED_COMPONENT_OFFSET: u16 = 0x1000;
 
@@ -168,19 +167,12 @@ impl Component {
 /// What a load counts against the limits.
 struct Budget {
     visits: u32,
-    overlap: bool,
-    components: u32,
     work: Work,
 }
 
 impl Budget {
     fn new(work: Work) -> Budget {
-        Budget {
-            visits: 0,
-            overlap: false,
-            components: 0,
-            work,
-        }
+        Budget { visits: 0, work }
     }
 
     /// Counts a visit to a glyph. O(1).
@@ -191,16 +183,6 @@ impl Budget {
             return Err(Error::Limit("glyphs visited"));
         }
         Ok(())
-    }
-
-    /// What the load reports of its outline.
-    fn info(&self) -> Info {
-        Info {
-            kind: Kind::Glyf {
-                components: self.components,
-            },
-            overlap_flag: self.overlap,
-        }
     }
 }
 
@@ -215,7 +197,7 @@ pub fn outline(
     scratch: &mut Scratch,
     pen: &mut Pen,
     work: &mut Work,
-) -> Result<Info> {
+) -> Result<()> {
     let mut budget = Budget::new(*work);
     let loaded = load(source, glyph, coords, scratch, &mut budget);
     *work = budget.work;
@@ -232,7 +214,7 @@ pub fn outline(
         let mapping = pen.mapping;
         draw_slots(pen, &mapping, scratch);
     }
-    Ok(budget.info())
+    Ok(())
 }
 
 /// Decodes `glyph` at normalized `coords` and streams its mapped contours
@@ -250,7 +232,7 @@ pub(crate) fn outline_flatten(
     polygons: &mut Polygons,
     flatten_limit: usize,
     work: &mut Work,
-) -> (Result<Info>, Option<usize>) {
+) -> (Result<()>, Option<usize>) {
     let mut budget = Budget::new(*work);
     let loaded = load(source, glyph, coords, scratch, &mut budget);
     *work = budget.work;
@@ -262,7 +244,7 @@ pub(crate) fn outline_flatten(
         Ok(_) => draw_flat(FlattenPen::<false, false>::new(flattener, map), scratch),
         Err(_) => flattener.finish(),
     };
-    (loaded.map(|_| budget.info()), finished)
+    (loaded.map(|_| ()), finished)
 }
 
 /// Loads `glyph` at normalized `coords` into `scratch`'s points, flags, and
@@ -564,7 +546,6 @@ fn load_glyph(
             break;
         }
     }
-    budget.components += components.len() as u32;
     scratch.own.clear();
     for component in &components {
         let offset = if component.flags & ARGS_ARE_XY_VALUES != 0 {
@@ -591,7 +572,6 @@ fn load_glyph(
     let base = scratch.points.len();
     scratch.path.push(glyph);
     for (component, offset) in components.iter().zip(offsets) {
-        budget.overlap |= component.flags & OVERLAP_COMPOUND != 0;
         if scratch.path.contains(&component.glyph) {
             continue;
         }
@@ -735,7 +715,6 @@ fn read_simple(
     // are found to end past the glyph's data once they are read.
     let at = read_flags(data.tail, at as u32, base, count, &mut scratch.flags);
     let flags = &scratch.flags[base..base + count.next_multiple_of(simd::GLYF_FLAGS)];
-    budget.overlap |= flags.first().is_some_and(|flag| flag & OVERLAP_SIMPLE != 0);
     let room = base + count.next_multiple_of(simd::GLYF_POINTS);
     if scratch.points.len() < room {
         scratch.points.resize(room, [0.0, 0.0]);
@@ -1036,6 +1015,7 @@ pub mod tests {
     use super::super::super::tables::tests::Bytes;
     use super::super::{IDENTITY, MAX_WORK};
     use super::*;
+    use crate::tables::glyf::OVERLAP_SIMPLE;
     use std::convert::Infallible;
 
     /// A simple glyph of `contours`, each points (x, y, on), with its
@@ -1134,12 +1114,12 @@ pub mod tests {
     }
 
     /// The commands of `glyph` of `glyphs` in font units.
-    fn decode(glyphs: &[Vec<u8>], glyph: u16) -> Result<(Vec<Command>, Info)> {
+    fn decode(glyphs: &[Vec<u8>], glyph: u16) -> Result<Vec<Command>> {
         decode_work(glyphs, glyph).0
     }
 
     /// [`decode`], with the load's work, failed or not.
-    fn decode_work(glyphs: &[Vec<u8>], glyph: u16) -> (Result<(Vec<Command>, Info)>, u64) {
+    fn decode_work(glyphs: &[Vec<u8>], glyph: u16) -> (Result<Vec<Command>>, u64) {
         decode_varied(glyphs, None, &[], glyph, MAX_WORK)
     }
 
@@ -1151,7 +1131,7 @@ pub mod tests {
         coords: &[i32],
         glyph: u16,
         limit: u64,
-    ) -> (Result<(Vec<Command>, Info)>, u64) {
+    ) -> (Result<Vec<Command>>, u64) {
         let (glyf, loca, hmtx) = tables(glyphs);
         let source = Source {
             glyf: &glyf,
@@ -1164,7 +1144,7 @@ pub mod tests {
         let mut out = Vec::new();
         let mut pen = Pen::new(&mut out, IDENTITY, 1000);
         let mut work = Work::new(limit);
-        let info = outline(
+        let drawn = outline(
             &source,
             glyph,
             coords,
@@ -1172,7 +1152,7 @@ pub mod tests {
             &mut pen,
             &mut work,
         );
-        (info.map(|info| (out, info)), work.spent)
+        (drawn.map(|()| out), work.spent)
     }
 
     /// A `gvar` over `axes` axes giving glyph 0 `tuples` tuples of its one
@@ -1267,14 +1247,14 @@ pub mod tests {
             MAX_WORK,
         );
         assert_eq!(work, read + 2 + 2 + 2 * (8 + 2 + 2));
-        let (commands, _) = drawn.unwrap();
+        let commands = drawn.unwrap();
         assert_eq!(commands[0], Command::Move([2.0, 2.0]));
         // Each delta packed as a run of its own.
         let single = gvar_table(1, 2, &[2, 0x01, 0, 2], &[0, 1, 0, 1, 0, 1, 0, 1]);
         let squares = std::slice::from_ref(&square);
         let (same, work) = decode_varied(squares, Some(&single), &[16384], 0, MAX_WORK);
         assert_eq!(work, read + 2 + 2 + 2 * (8 + 2 + 4));
-        assert_eq!(same.unwrap().0, commands);
+        assert_eq!(same.unwrap(), commands);
         // Where no tuple applies, the shared numbers and headers still
         // count.
         let (_, work) = decode_varied(&[square], Some(&gvar), &[-16384], 0, MAX_WORK);
@@ -1408,7 +1388,7 @@ pub mod tests {
             ],
             true,
         );
-        let (commands, info) = decode(&[glyph], 0).unwrap();
+        let commands = decode(&[glyph], 0).unwrap();
         assert_eq!(
             commands,
             [
@@ -1425,8 +1405,6 @@ pub mod tests {
                 Command::Close,
             ]
         );
-        assert_eq!(info.kind, Kind::Glyf { components: 0 });
-        assert!(info.overlap_flag);
     }
 
     #[test]
@@ -1449,7 +1427,7 @@ pub mod tests {
             composite(&[
                 (
                     0,
-                    ARGS_ARE_XY_VALUES | WE_HAVE_A_SCALE | OVERLAP_COMPOUND,
+                    ARGS_ARE_XY_VALUES | WE_HAVE_A_SCALE,
                     [100, 0],
                     vec![half],
                 ),
@@ -1463,20 +1441,13 @@ pub mod tests {
                 vec![half],
             )]),
         ];
-        let (commands, info) = decode(&glyphs, 1).unwrap();
-        assert_eq!(
-            info,
-            Info {
-                kind: Kind::Glyf { components: 2 },
-                overlap_flag: true
-            }
-        );
+        let commands = decode(&glyphs, 1).unwrap();
         assert_eq!(commands[0], Command::Move([100.0, 0.0]));
         assert_eq!(commands[2], Command::Line([105.0, 5.0]));
         // The second square starts at the composite's point 2, (105, 5).
         assert_eq!(commands[6], Command::Move([105.0, 5.0]));
         assert_eq!(commands[8], Command::Line([115.0, 15.0]));
-        let (commands, _) = decode(&glyphs, 2).unwrap();
+        let commands = decode(&glyphs, 2).unwrap();
         assert_eq!(commands[0], Command::Move([50.0, 0.0]));
     }
 
@@ -1491,7 +1462,7 @@ pub mod tests {
                 (0, ARGS_ARE_XY_VALUES, [0, 0], vec![]),
                 (0, WE_HAVE_A_SCALE, points, vec![8192]),
             ]);
-            decode(&[square.clone(), pair], 1).unwrap().0[6]
+            decode(&[square.clone(), pair], 1).unwrap()[6]
         };
         // The component's, at (250, 0) once halved, onto (10, 10).
         assert_eq!(second([2, 5]), Command::Move([-240.0, 10.0]));
@@ -1511,7 +1482,7 @@ pub mod tests {
             square.clone(),
             composite(&[(1, xy, [0, 0], vec![]), (0, xy, [5, 5], vec![])]),
         ];
-        let (commands, _) = decode(&glyphs, 1).unwrap();
+        let commands = decode(&glyphs, 1).unwrap();
         assert_eq!(commands.len(), 5);
         assert_eq!(commands[0], Command::Move([5.0, 5.0]));
         // A chain 17 composites deep passes the depth limit; 16 does not.
@@ -1526,7 +1497,7 @@ pub mod tests {
         );
         // 654 components, as a glyph of Jersey 25 Charted has, all draw.
         let parts = vec![(0, xy, [0, 0], vec![]); 654];
-        let (commands, _) = decode(&[square.clone(), composite(&parts)], 1).unwrap();
+        let commands = decode(&[square.clone(), composite(&parts)], 1).unwrap();
         assert_eq!(commands.len(), 5 * 654);
         // A tree of 16 levels of 2 components visits 2¹⁶ glyphs.
         let mut tree = vec![square];
@@ -1738,38 +1709,6 @@ pub mod tests {
     }
 
     #[test]
-    fn takes_no_overlap_flag_from_an_earlier_load_for_a_glyph_without_points() {
-        // The flags the first glyph leaves in the scratch start with its
-        // overlap bit; the second glyph, of no contours, has no first
-        // flag to carry one.
-        let triangle = vec![(0, 0, true), (10, 0, true), (0, 10, true)];
-        let glyphs = [
-            simple_glyph(&[triangle], true),
-            simple_glyph::<i16>(&[], false),
-        ];
-        let (glyf, loca, hmtx) = tables(&glyphs);
-        let source = Source {
-            glyf: &glyf,
-            loca: Loca::new(&loca, false, 2).unwrap(),
-            hmtx: Metrics::new(&hmtx, 2).unwrap(),
-            vmtx: None,
-            vertical: (800, -200),
-            gvar: None,
-        };
-        let mut scratch = Scratch::default();
-        let mut overlap = |glyph| {
-            let mut out = Vec::new();
-            let mut pen = Pen::new(&mut out, IDENTITY, 1000);
-            let mut work = Work::new(MAX_WORK);
-            outline(&source, glyph, &[], &mut scratch, &mut pen, &mut work)
-                .unwrap()
-                .overlap_flag
-        };
-        assert!(overlap(0));
-        assert!(!overlap(1));
-    }
-
-    #[test]
     fn clamps_points_past_the_limit_under_the_identity() {
         // At 1.000 units per em the limit is 65.535: the off-curve points
         // at 80.000 are clamped, and the point implied between them is
@@ -1787,7 +1726,7 @@ pub mod tests {
             ]],
             false,
         );
-        let (commands, _) = decode(&[glyph], 0).unwrap();
+        let commands = decode(&[glyph], 0).unwrap();
         assert_eq!(
             commands,
             [
@@ -1920,7 +1859,7 @@ pub mod tests {
             .map(|index| (10 * index as i16, 10 * (index % 2) as i16, true))
             .collect();
         let glyph = simple_glyph(std::slice::from_ref(&points), false);
-        let (commands, _) = decode(&[glyph], 0).unwrap();
+        let commands = decode(&[glyph], 0).unwrap();
         let point = |&(x, y, _): &(i16, i16, bool)| [f32::from(x), f32::from(y)];
         let mut expected = vec![Command::Move(point(&points[0]))];
         expected.extend(points[1..].iter().map(|p| Command::Line(point(p))));
@@ -1951,7 +1890,7 @@ pub mod tests {
         for &delta in &deltas {
             glyph.i16(delta);
         }
-        let (commands, _) = decode(&[glyph.0], 0).unwrap();
+        let commands = decode(&[glyph.0], 0).unwrap();
         let mut sum = 0i32;
         let mut points = deltas.iter().map(|&delta| {
             sum += i32::from(delta);

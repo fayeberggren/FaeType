@@ -39,7 +39,7 @@ mod tests;
 pub use globals::{Globals, ScaledStyle, Style};
 pub use points::Points;
 
-use super::outline::{Command, Hints, Kind};
+use super::outline::{Command, Hints};
 
 /// How a glyph is fitted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -100,23 +100,17 @@ impl Scratch {
     }
 }
 
-/// The glyph a fit applies to: how its outline was stored, and for a CFF
-/// or CFF2 glyph its stem hints and the index of its Private DICT.
-pub struct Glyph<'a> {
-    pub kind: Kind,
-    pub hints: Option<(&'a mut Hints, usize)>,
-}
-
-/// Fits `commands`, an outline in font units of `glyph`, at `scale` pixels
-/// per font unit: by the glyph's CFF stem hints when it has horizontal
-/// ones, which are then rewritten to their fitted positions, and else by
-/// outline analysis against `style`, its script's at that size, which is
-/// asked for only then; an outline with a coordinate that is not finite is
-/// left alone. Only y coordinates change. O(p log p) for p points, plus
-/// O(m × h) for m hint masks over h ≤ 96 stems.
+/// Fits `commands`, an outline in font units, at `scale` pixels per font
+/// unit: by `hints`, a CFF or CFF2 glyph's stem hints and the index of its
+/// Private DICT, when some are horizontal, which are then rewritten to
+/// their fitted positions, and else by outline analysis against `style`,
+/// its script's at that size, which is asked for only then; an outline with
+/// a coordinate that is not finite is left alone. Only y coordinates
+/// change. O(p log p) for p points, plus O(m × h) for m hint masks over
+/// h ≤ 96 stems.
 pub fn fit<'a>(
     commands: &mut [Command],
-    glyph: Glyph,
+    hints: Option<(&mut Hints, usize)>,
     globals: &Globals,
     scale: f32,
     style: impl FnOnce() -> &'a ScaledStyle,
@@ -137,17 +131,16 @@ pub fn fit<'a>(
     if scratch.points.is_empty() || !finite(&scratch.points.x) || !finite(&scratch.points.y) {
         return;
     }
-    let hinted = match glyph.hints {
-        Some((hints, font)) if matches!(glyph.kind, Kind::Cff | Kind::Cff2) => hinted::fit(
+    let hinted = hints.is_some_and(|(hints, font)| {
+        hinted::fit(
             &mut scratch.points,
             hints,
             globals.blues(font),
             scale,
             &mut scratch.hinted,
             &mut scratch.stems,
-        ),
-        _ => false,
-    };
+        )
+    });
     if !hinted {
         autofit::fit(
             &mut scratch.points,

@@ -552,27 +552,6 @@ impl<const PREMULT: bool, const COUNT: bool> Sink for FlattenPen<'_, PREMULT, CO
     }
 }
 
-/// How an outline was stored, which decides whether its overlap flag can
-/// be trusted ([overlapping contours](super::overlap)).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    /// A `glyf` glyph of `components` components, 0 for a simple glyph.
-    Glyf {
-        components: u32,
-    },
-    Cff,
-    Cff2,
-}
-
-/// What a decoder reports of an outline.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Info {
-    pub kind: Kind,
-    /// `OVERLAP_SIMPLE` on a simple glyph's first point, or
-    /// `OVERLAP_COMPOUND` on any component, anywhere in the glyph's tree.
-    pub overlap_flag: bool,
-}
-
 /// A CFF stem hint in font units: its edge and width, horizontal for an
 /// `hstem`, whose edge is a y.
 #[derive(Clone, Copy, Debug, PartialEq)]

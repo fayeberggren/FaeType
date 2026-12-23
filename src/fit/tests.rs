@@ -1,5 +1,5 @@
 use super::super::face::{FaceInstance, Scratch as FaceScratch};
-use super::super::outline::{Command, Hints, Kind, MAX_STEMS, Stem};
+use super::super::outline::{Command, Hints, MAX_STEMS, Stem};
 use super::super::tables::cff::HintValues;
 use super::blues::{Blues, Zone};
 use super::*;
@@ -291,10 +291,7 @@ fn snaps_stems_and_zones_of_an_analysed_outline() {
     let mut scratch = Scratch::default();
     fit(
         &mut commands,
-        Glyph {
-            kind: Kind::Glyf { components: 0 },
-            hints: None,
-        },
+        None,
         &globals,
         0.011,
         || &style,
@@ -310,17 +307,7 @@ fn snaps_stems_and_zones_of_an_analysed_outline() {
     }
     // Fitting it again changes nothing.
     let mut again = commands.clone();
-    fit(
-        &mut again,
-        Glyph {
-            kind: Kind::Glyf { components: 0 },
-            hints: None,
-        },
-        &globals,
-        0.011,
-        || &style,
-        &mut scratch,
-    );
+    fit(&mut again, None, &globals, 0.011, || &style, &mut scratch);
     assert_eq!(again, commands);
 }
 
@@ -355,10 +342,7 @@ fn fits_cff_stems_by_their_masks_and_zones() {
     let mut scratch = Scratch::default();
     fit(
         &mut commands,
-        Glyph {
-            kind: Kind::Cff,
-            hints: Some((&mut hints, 0)),
-        },
+        Some((&mut hints, 0)),
         &globals,
         scale,
         || unreachable!("a hinted glyph needs no zones"),
@@ -385,10 +369,7 @@ fn fits_cff_stems_by_their_masks_and_zones() {
     let mut fitted = hints.clone();
     fit(
         &mut again,
-        Glyph {
-            kind: Kind::Cff,
-            hints: Some((&mut fitted, 0)),
-        },
+        Some((&mut fitted, 0)),
         &globals,
         scale,
         || unreachable!("a hinted glyph needs no zones"),
@@ -424,10 +405,7 @@ fn widens_a_thin_stem_its_zone_and_the_grid_would_close() {
     let mut scratch = Scratch::default();
     fit(
         &mut commands,
-        Glyph {
-            kind: Kind::Glyf { components: 0 },
-            hints: None,
-        },
+        None,
         &globals,
         scale,
         || &style,
@@ -456,10 +434,7 @@ fn snaps_a_bottom_edge_hint_into_its_zone() {
     };
     fit(
         &mut commands,
-        Glyph {
-            kind: Kind::Cff,
-            hints: Some((&mut hints, 0)),
-        },
+        Some((&mut hints, 0)),
         &globals,
         scale,
         || unreachable!("a hinted glyph needs no zones"),
@@ -485,10 +460,7 @@ fn fits_contours_of_coincident_points_in_linear_time() {
     let style = ScaledStyle::default();
     fit(
         &mut commands,
-        Glyph {
-            kind: Kind::Glyf { components: 0 },
-            hints: None,
-        },
+        None,
         &globals,
         0.016,
         || &style,
@@ -567,23 +539,15 @@ fn fits_random_outlines_and_hints_within_a_pixel() {
         }
         hints.masks.sort_by_key(|mask| mask.0);
         let mut id = u16::MAX;
-        let (glyph, globals) = if iteration % 2 == 0 {
-            let glyph = Glyph {
-                kind: Kind::Cff,
-                hints: Some((&mut hints, 0)),
-            };
-            (glyph, &cff_globals)
+        let (hints, globals) = if iteration % 2 == 0 {
+            (Some((&mut hints, 0)), &cff_globals)
         } else {
             id = random.below(u64::from(instance.face().glyph_count) + 2) as u16;
-            let glyph = Glyph {
-                kind: Kind::Glyf { components: 0 },
-                hints: None,
-            };
-            (glyph, globals)
+            (None, globals)
         };
         let style = instance.fit_style(id).scaled(scale);
         let style = || &style;
-        fit(&mut commands, glyph, globals, scale, style, &mut scratch);
+        fit(&mut commands, hints, globals, scale, style, &mut scratch);
         for (a, b) in original.iter().zip(ys(&commands)) {
             assert!(
                 ((b - a) * scale).abs() <= 1.0 + 1e-3,

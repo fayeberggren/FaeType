@@ -30,8 +30,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use faetype::face::{Face, FaceInstance, Scratch};
-use faetype::fit::{self, Glyph, Mode, Points};
-use faetype::outline::{Command, IDENTITY, Kind};
+use faetype::fit::{self, Mode, Points};
+use faetype::outline::{Command, IDENTITY};
 
 use common::number;
 
@@ -172,7 +172,7 @@ fn every_glyph(
             continue;
         }
         fitted.clear();
-        let info = instance
+        instance
             .fitted_outline(glyph, size, Mode::Light, scratch, &mut fitted)
             .map_err(|error| format!("{}: {error}", at()))?;
         let stems = scratch.fitted_stems().to_vec();
@@ -208,15 +208,11 @@ fn every_glyph(
         }
         let mut again = fitted.clone();
         let mut hints = hints;
-        let cff = matches!(info.kind, Kind::Cff | Kind::Cff2);
         let style = instance.fit_style(glyph).scaled(scale);
-        let hinted = cff && hints.stems.iter().any(|stem| stem.horizontal);
+        let hinted = hints.stems.iter().any(|stem| stem.horizontal);
         fit::fit(
             &mut again,
-            Glyph {
-                kind: info.kind,
-                hints: cff.then_some((&mut hints, 0)),
-            },
+            Some((&mut hints, 0)),
             globals,
             scale,
             || &style,
@@ -243,7 +239,6 @@ fn main() -> ExitCode {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/data");
     let mut report = Report::default();
     let mut not_run = Vec::new();
-    let mut scratch = Scratch::default();
     for name in FACES {
         let Ok(bytes) = fs::read(data.join(name)) else {
             not_run.push(*name);
@@ -257,6 +252,8 @@ fn main() -> ExitCode {
             }
         };
         let instance = FaceInstance::new(face, &[]);
+        // Its own, so a `glyf` face has no stem hints.
+        let mut scratch = Scratch::default();
         let (mut moved, mut total) = (0, 0);
         for ppem in 9..=23 {
             report.check(zones(name, &instance, ppem, &mut scratch));

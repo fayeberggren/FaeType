@@ -28,8 +28,8 @@ use super::container::{self, Format};
 use super::fit::{self, Globals, Mode, blues::Blues};
 use super::flatten::{self, Polygons};
 use super::outline::{
-    self, Command, FlattenMap, Hints, IDENTITY, Info, Kind, MAX_WORK, Pen, Point, Setting,
-    Transform, Work, apply, cff, glyf, variation,
+    self, Command, FlattenMap, Hints, IDENTITY, MAX_WORK, Pen, Point, Setting, Transform, Work,
+    apply, cff, glyf, variation,
 };
 use super::overlap::Sweep;
 use super::raster::{self, FillRule, Line, Raster, SUPERSAMPLE, UNIT};
@@ -1234,7 +1234,7 @@ impl FaceInstance {
         transform: Transform,
         scratch: &mut Scratch,
         out: &mut Vec<Command>,
-    ) -> Result<Info> {
+    ) -> Result<()> {
         self.outline_within(glyph, transform, scratch, out, MAX_WORK)
     }
 
@@ -1248,7 +1248,7 @@ impl FaceInstance {
         scratch: &mut Scratch,
         out: &mut Vec<Command>,
         limit: u64,
-    ) -> Result<Info> {
+    ) -> Result<()> {
         let face = &self.0.face;
         scratch.work = 0;
         if glyph >= face.glyph_count {
@@ -1290,10 +1290,7 @@ impl FaceInstance {
                     &mut work,
                 )
             }
-            Outlines::None => Ok(Info {
-                kind: Kind::Cff,
-                overlap_flag: false,
-            }),
+            Outlines::None => Ok(()),
         };
         scratch.work = work.spent;
         drawn
@@ -1381,11 +1378,11 @@ impl FaceInstance {
         mode: Mode,
         scratch: &mut Scratch,
         out: &mut Vec<Command>,
-    ) -> Result<Info> {
+    ) -> Result<()> {
         let start = out.len();
-        let info = self.outline(glyph, IDENTITY, scratch, out)?;
+        self.outline(glyph, IDENTITY, scratch, out)?;
         if mode == Mode::None {
-            return Ok(info);
+            return Ok(());
         }
         let face = &self.0.face;
         let globals = self.fit_globals();
@@ -1412,10 +1409,7 @@ impl FaceInstance {
         }
         fit::fit(
             &mut out[start..],
-            fit::Glyph {
-                kind: info.kind,
-                hints: font.map(|font| (&mut scratch.hints, font)),
-            },
+            font.map(|font| (&mut scratch.hints, font)),
             globals,
             scale,
             || {
@@ -1434,7 +1428,7 @@ impl FaceInstance {
         if font.is_some() {
             shift(&mut scratch.hints, start as isize);
         }
-        Ok(info)
+        Ok(())
     }
 
     /// Draws `glyph` under `transform` as [`FaceInstance::outline`] does,
@@ -1449,12 +1443,12 @@ impl FaceInstance {
         transform: Transform,
         scratch: &mut Scratch,
         out: &mut Vec<Command>,
-    ) -> Result<Info> {
+    ) -> Result<()> {
         if mode == Mode::None {
             return self.outline(glyph, transform, scratch, out);
         }
         let start = out.len();
-        let info = self.fitted_outline(glyph, size, mode, scratch, out)?;
+        self.fitted_outline(glyph, size, mode, scratch, out)?;
         let map = |p: Point| apply(&transform, p);
         for command in &mut out[start..] {
             *command = match *command {
@@ -1465,7 +1459,7 @@ impl FaceInstance {
                 Command::Close => Command::Close,
             };
         }
-        Ok(info)
+        Ok(())
     }
 
     /// The extents of the outline of `glyph` in font units, as HarfBuzz
@@ -1561,7 +1555,7 @@ impl FaceInstance {
         transform: Transform,
         scratch: &mut Scratch,
         polygons: &mut Polygons,
-    ) -> Result<Info> {
+    ) -> Result<()> {
         let flattened = MAX_FLATTENED;
         self.fitted_polygons(
             glyph,
@@ -1588,7 +1582,7 @@ impl FaceInstance {
         limit: usize,
         scratch: &mut Scratch,
         polygons: &mut Polygons,
-    ) -> Result<Info> {
+    ) -> Result<()> {
         // An outline past the flattener's coordinate limit is cut from its
         // commands.
         if mode == Mode::None
@@ -1598,15 +1592,15 @@ impl FaceInstance {
         }
         let mut commands = std::mem::take(&mut scratch.commands);
         commands.clear();
-        let mut info = self.draw(glyph, size, mode, transform, scratch, &mut commands);
+        let mut drawn = self.draw(glyph, size, mode, transform, scratch, &mut commands);
         let (points, ends) = (polygons.points.len(), polygons.ends.len());
-        if info.is_ok() && flatten::flatten_within(&commands, polygons, limit).is_none() {
+        if drawn.is_ok() && flatten::flatten_within(&commands, polygons, limit).is_none() {
             polygons.points.truncate(points);
             polygons.ends.truncate(ends);
-            info = Err(Error::Limit("flattened points"));
+            drawn = Err(Error::Limit("flattened points"));
         }
         scratch.commands = commands;
-        info
+        drawn
     }
 
     /// Streams `glyph`'s unfitted outline under `map` directly into
@@ -1620,7 +1614,7 @@ impl FaceInstance {
         limit: usize,
         scratch: &mut Scratch,
         polygons: &mut Polygons,
-    ) -> Result<Info> {
+    ) -> Result<()> {
         let face = &self.0.face;
         scratch.work = 0;
         if glyph >= face.glyph_count {
@@ -1666,18 +1660,12 @@ impl FaceInstance {
                     &mut work,
                 )
             }
-            Outlines::None => (
-                Ok(Info {
-                    kind: Kind::Cff,
-                    overlap_flag: false,
-                }),
-                Some(0),
-            ),
+            Outlines::None => (Ok(()), Some(0)),
         };
         scratch.work = work.spent;
-        let drawn = drawn.and_then(|info| {
+        let drawn = drawn.and_then(|()| {
             let within = finished.ok_or(Error::Limit("flattened points"));
-            within.map(|_| info)
+            within.map(|_| ())
         });
         if drawn.is_err() {
             polygons.points.truncate(points);
@@ -1738,7 +1726,7 @@ impl FaceInstance {
         let mut polygons = std::mem::take(&mut scratch.polygons);
         polygons.clear();
         let flattened = max_flattened(size);
-        let info = self.fitted_polygons(
+        let drawn = self.fitted_polygons(
             glyph,
             size,
             mode,
@@ -1747,7 +1735,7 @@ impl FaceInstance {
             scratch,
             &mut polygons,
         );
-        let drawn = info.and_then(|_| Self::fill(&polygons, size, scratch, lines));
+        let drawn = drawn.and_then(|()| Self::fill(&polygons, size, scratch, lines));
         scratch.polygons = polygons;
         drawn.inspect_err(|&error| {
             lines.truncate(start);
@@ -2994,9 +2982,9 @@ pub mod tests {
                     let work_direct = scratch_a.work();
                     let res_buf = inst.outline(glyph, t, &mut scratch_b, &mut commands);
                     let work_buf = scratch_b.work();
-                    let res_buf = res_buf.and_then(|info| {
+                    let res_buf = res_buf.and_then(|()| {
                         match flatten::flatten_within(&commands, &mut buffered, MAX_FLATTENED) {
-                            Some(_) => Ok(info),
+                            Some(_) => Ok(()),
                             None => {
                                 buffered.clear();
                                 Err(Error::Limit("flattened points"))

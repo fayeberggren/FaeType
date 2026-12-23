@@ -30,9 +30,7 @@ use super::super::flatten::{Flattener, Polygons};
 use super::super::tables::cff::{Cff, Index};
 use super::super::tables::var::Store;
 use super::super::tables::{Error, Result, TRUNCATED};
-use super::{
-    CffSink, FlattenMap, FlattenPen, Hints, Info, Kind, MAX_STEMS, Pen, Point, Sink, Stem, Work,
-};
+use super::{CffSink, FlattenMap, FlattenPen, Hints, MAX_STEMS, Pen, Point, Sink, Stem, Work};
 
 /// The operand stack's depth in CFF and in CFF2.
 pub const CFF_STACK: usize = 48;
@@ -101,7 +99,7 @@ pub fn outline(
     hints: &mut Hints,
     pen: &mut Pen,
     work: &mut Work,
-) -> Result<Info> {
+) -> Result<()> {
     let mut scratch = Scratch::default();
     outline_into(source, glyph, hints, &mut scratch, pen, work)
 }
@@ -115,7 +113,7 @@ pub(crate) fn outline_into(
     scratch: &mut Scratch,
     pen: &mut Pen,
     work: &mut Work,
-) -> Result<Info> {
+) -> Result<()> {
     if source.cff.cff2 {
         outline_with::<true, _>(source, glyph, hints, scratch, pen, work)
     } else {
@@ -138,7 +136,7 @@ pub(crate) fn outline_flatten(
     polygons: &mut Polygons,
     flatten_limit: usize,
     work: &mut Work,
-) -> (Result<Info>, Option<usize>) {
+) -> (Result<()>, Option<usize>) {
     let flattener = Flattener::new(polygons, flatten_limit);
     if source.cff.cff2 {
         let mut pen = FlattenPen::<false, true>::new(flattener, map);
@@ -194,7 +192,7 @@ fn outline_with<const CFF2: bool, S: CffSink>(
     scratch: &mut Scratch,
     pen: &mut S,
     work: &mut Work,
-) -> Result<Info> {
+) -> Result<()> {
     hints.clear();
     if source.data.len() > u32::MAX as usize {
         return Err(TRUNCATED);
@@ -243,10 +241,7 @@ fn outline_with<const CFF2: bool, S: CffSink>(
             }
         }
     }
-    Ok(Info {
-        kind: if CFF2 { Kind::Cff2 } else { Kind::Cff },
-        overlap_flag: false,
-    })
+    Ok(())
 }
 
 /// The most operators and operands a load may execute with `work` spent:
