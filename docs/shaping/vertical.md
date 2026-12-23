@@ -20,7 +20,7 @@ the point of the glyph that goes to the pen, on the axis of the line.
 | | Without `vmtx`: from the descender to the ascender of the face, the same for every glyph | `H` |
 | Origin, x | Half of the glyph's horizontal advance, rounded down | `H` |
 | Origin, y | `VORG`, with the deltas of `VVAR` | OpenType, `VORG`. `H`: also in a font with `glyf`, which that page excludes |
-| | Without `VORG`: `vmtx`'s bearing above the glyph's box, which in a font with `glyf` is the top [phantom point](../design.md#outlines-and-variations) | OpenType, `vmtx` |
+| | Without `VORG`: `vmtx`'s bearing above the glyph's box, which in a font with `glyf` is the top [phantom point](../design.md#outlines-and-variations) | OpenType, `vmtx`. `F`: HarfBuzz has this only with `glyf`, and centres the glyphs of a font with `CFF` as below |
 | | Without `vmtx`: what puts the middle of the glyph's box in the middle of its advance, rounded down | `H` |
 | | For a glyph without a box: the ascender | `H` |
 

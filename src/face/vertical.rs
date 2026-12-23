@@ -121,7 +121,7 @@ mod tests {
     use std::borrow::Cow;
     use std::sync::Arc;
 
-    use super::super::tests::{font_with, gvar, moving, square, wght_fvar};
+    use super::super::tests::{cff_font_with, font_with, gvar, moving, square, wght_fvar};
     use super::super::{Face, FaceInstance, Scratch};
     use crate::outline::glyf::tests::simple_glyph;
     use crate::tables::Tag;
@@ -183,6 +183,17 @@ mod tests {
         tables.push(vorg());
         let expected = [[900.0, 250.0, 880.0], [900.0, 250.0, 777.0]];
         assert_eq!(lines(&face(&glyphs(), tables), 400.0), expected);
+    }
+
+    #[test]
+    fn a_cff_font_without_vorg_has_the_bearing_above_the_ink_too() {
+        // A triangle from 0 to 100, moved to by `rmoveto` and drawn by `rlineto`.
+        let [zero, most] = [139, 239];
+        let glyph = vec![zero, zero, 21, most, zero, zero, most, 5, 14];
+        let font = cff_font_with(&[vec![14], glyph], vmtx());
+        let face = Arc::new(Face::parse(Cow::Owned(font), 0).unwrap());
+        let expected = [[900.0, 250.0, 0.0], [900.0, 250.0, 133.0]];
+        assert_eq!(lines(&face, 400.0), expected);
     }
 
     #[test]

@@ -3139,6 +3139,11 @@ pub mod tests {
     /// A CFF font of `glyphs`, charstrings of 1.000 units per em, each 500
     /// wide, glyph 1 that of A. O(n).
     fn cff_font(glyphs: &[Vec<u8>]) -> Vec<u8> {
+        cff_font_with(glyphs, vec![])
+    }
+
+    /// [`cff_font`] with further tables. O(n).
+    pub fn cff_font_with(glyphs: &[Vec<u8>], extra: Vec<(&[u8; 4], Vec<u8>)>) -> Vec<u8> {
         use super::super::outline::cff::tests::cff1;
         let mut head = Bytes::default();
         head.u32(0x0001_0000)
@@ -3181,6 +3186,7 @@ pub mod tests {
             (b"hmtx", hmtx.0),
             (b"maxp", maxp.0),
         ];
+        tables.extend(extra);
         tables.sort_by_key(|&(tag, _)| *tag);
         sfnt(0x4f54_544f, &tables)
     }
