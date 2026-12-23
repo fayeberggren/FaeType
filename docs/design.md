@@ -3139,8 +3139,7 @@ expects ([how the cases are made](testing.md#the-shapers-cases)). Each run is
 also cut before every cluster without the flag, and the pieces must give the
 same glyphs.
 
-These lines are not run. `tests/shaping/runner.rs` lists them with their
-reasons:
+These lines are not run. `tests/shaping/` lists them with their reasons:
 
 | Lines | Why not |
 |---|---|

@@ -30,14 +30,14 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use faetype::face::{Face, FaceInstance};
+use faetype::shape::{
+    Direction, Feature, Run, ShapedRun, is_default_ignorable, native_direction, shape,
+};
 use faetype::tables::cff::{Cff, Index};
 use faetype::tables::{Tag, u16_at};
 use faetype::unicode::props::{self, Script};
 
 use super::common::number;
-use super::shaper::{
-    Direction, Feature, Run, ShapedRun, feature, is_default_ignorable, native_direction, shape,
-};
 
 /// Test files not run, each with its reason.
 const EXCLUDED: &[(&str, &str)] = &[
@@ -423,7 +423,8 @@ fn parse_features(text: &str, char_starts: &[u32], text_len: u32) -> Option<Vec<
             },
         };
         let range = Some(range).filter(|range| *range != (0..u32::MAX));
-        features.push(feature(Tag(tag), value, range));
+        let tag = Tag(tag);
+        features.push(Feature { tag, value, range });
     }
     Some(features)
 }
@@ -564,19 +565,6 @@ fn serialize(
     out
 }
 
-/// What of the lines a test runs.
-pub struct Choice {
-    /// The folders of `tests/data/shaping` with lines of FæType's own.
-    pub folders: &'static [&'static str],
-    /// Lines not run, as [`EXCLUDED_LINES`].
-    pub excluded: &'static [(&'static str, &'static str)],
-    /// Says what else is wrong with the result of the run of a line.
-    pub check: fn(&str, &FaceInstance, &Run, &[Feature], &ShapedRun) -> Option<String>,
-    /// Whether to run each line again with a new face, and all of them in the
-    /// opposite order: what a face keeps from run to run must not show.
-    pub again: bool,
-}
-
 /// `glyphs`, in `hb-shape`'s text format, without the extents that
 /// `--show-extents` adds to each glyph. O(bytes).
 fn without_extents(glyphs: &str) -> String {
@@ -586,13 +574,14 @@ fn without_extents(glyphs: &str) -> String {
         .collect()
 }
 
-/// Runs one test line. O(the line's shaping).
-fn run_line(fonts: &mut Fonts, dir: &Path, line: &str, choice: &Choice) -> Outcome {
+/// Runs one test line, with [`super::check`] if it is `checked`. O(the line's
+/// shaping).
+fn run_line(fonts: &mut Fonts, dir: &Path, line: &str, checked: bool) -> Outcome {
     let fields: Vec<&str> = line.splitn(4, ';').collect();
     let [font, option_text, input, expected] = fields[..] else {
         return Outcome::Fail(format!("unparsed line {line}"));
     };
-    let mut excluded = EXCLUDED_LINES.iter().chain(choice.excluded);
+    let mut excluded = EXCLUDED_LINES.iter().chain(super::EXCLUDED_LINES);
     if let Some((_, reason)) = excluded.find(|(start, _)| line.starts_with(start)) {
         return Outcome::Skip((*reason).into());
     }
@@ -758,7 +747,9 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str, choice: &Choice) -> Outco
         size: options.ppem,
     };
     let mut shaped = shape(&instance, &run, &options.features);
-    let wrong = (choice.check)(line, &instance, &run, &options.features, &shaped);
+    let wrong = checked
+        .then(|| super::check(line, &instance, &run, &options.features, &shaped))
+        .flatten();
     if let Some(mult) = scale {
         let em = |v: i32| ((i64::from(v) * mult + 32768) >> 16) as i32;
         // HarfBuzz rounds a mark's attachment at the scaled size before
@@ -808,8 +799,8 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str, choice: &Choice) -> Outco
     }
 }
 
-/// Runs the lines that `choice` leaves. O(test lines × shaping).
-pub fn run(choice: &Choice) -> ExitCode {
+/// Runs the lines that are not excluded. O(test lines × shaping).
+pub fn run() -> ExitCode {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/data/harfbuzz");
     let data = root.join("test/shape/data");
     let (Ok(mac), Ok(standard)) = (
@@ -833,8 +824,8 @@ pub fn run(choice: &Choice) -> ExitCode {
         (Vec::new(), Vec::new(), HashMap::<String, usize>::new());
     let own = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/shaping");
     let theirs = ["in-house", "aots", "text-rendering-tests"].map(|suite| (&data, suite));
-    let suites = choice.folders.iter().map(|&suite| (&own, suite));
-    for (data, suite) in theirs.into_iter().chain(suites) {
+    let ours = ["engine", "rules", "run", "letters", "more", "apple"].map(|suite| (&own, suite));
+    for (data, suite) in theirs.into_iter().chain(ours) {
         let tests = data.join(suite).join("tests");
         let Ok(entries) = fs::read_dir(&tests) else {
             continue;
@@ -890,7 +881,7 @@ pub fn run(choice: &Choice) -> ExitCode {
                         .or_default() += 1;
                     continue;
                 }
-                match run_line(&mut fonts, &tests, line, choice) {
+                match run_line(&mut fonts, &tests, line, true) {
                     Outcome::Pass => passed.push((tests.clone(), line.to_string())),
                     Outcome::Fail(message) => failed.push(format!("{suite}/{name}: {message}")),
                     Outcome::Skip(reason) => *skipped.entry(reason).or_default() += 1,
@@ -898,23 +889,18 @@ pub fn run(choice: &Choice) -> ExitCode {
             }
         }
     }
-    if choice.again {
-        let choice = Choice {
-            check: |_, _, _, _, _| None,
-            ..*choice
-        };
-        let mut run_again = |fonts: &mut Fonts, (tests, line): &(PathBuf, String), how| {
-            if let Outcome::Fail(message) = run_line(fonts, tests, line, &choice) {
-                failed.push(format!("{how}: {message}"));
-            }
-        };
-        for line in &passed {
-            fonts.faces.clear();
-            run_again(&mut fonts, line, "with a new face");
+    // What a face keeps from run to run must not show.
+    let mut run_again = |fonts: &mut Fonts, (tests, line): &(PathBuf, String), how| {
+        if let Outcome::Fail(message) = run_line(fonts, tests, line, false) {
+            failed.push(format!("{how}: {message}"));
         }
-        for line in passed.iter().rev() {
-            run_again(&mut fonts, line, "backwards");
-        }
+    };
+    for line in &passed {
+        fonts.faces.clear();
+        run_again(&mut fonts, line, "with a new face");
+    }
+    for line in passed.iter().rev() {
+        run_again(&mut fonts, line, "backwards");
     }
     let mut reasons: Vec<_> = skipped.into_iter().collect();
     reasons.sort();

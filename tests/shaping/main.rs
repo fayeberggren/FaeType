@@ -4,26 +4,14 @@
 #[path = "../common/mod.rs"]
 mod common;
 mod runner;
-mod shaper {
-    use std::ops::Range;
-
-    pub use faetype::shape::{Direction, Feature, Run, ShapedRun, is_default_ignorable};
-    pub use faetype::shape::{native_direction, shape, shape_holding};
-    use faetype::tables::Tag;
-
-    /// `tag` set to `value` for the bytes of `range`, or for the whole run.
-    pub fn feature(tag: Tag, value: u32, range: Option<Range<u32>>) -> Feature {
-        Feature { tag, value, range }
-    }
-}
 
 use std::ops::Range;
 use std::sync::Arc;
 
 use faetype::face::FaceInstance;
-use faetype::shape::ShapeCache;
-
-use shaper::{Direction, Feature, Run, ShapedRun, native_direction, shape, shape_holding};
+use faetype::shape::{
+    Direction, Feature, Run, ShapeCache, ShapedRun, native_direction, shape, shape_holding,
+};
 
 const LONG: &str = "a long syllable, whose letters keep their own clusters here";
 const MIRROR: &str = "a stretched mark from left to right, here the mirror image of right to left";
@@ -139,10 +127,5 @@ fn check(
 }
 
 fn main() -> std::process::ExitCode {
-    runner::run(&runner::Choice {
-        folders: &["engine", "rules", "run", "letters", "more", "apple"],
-        excluded: EXCLUDED_LINES,
-        check,
-        again: true,
-    })
+    runner::run()
 }
