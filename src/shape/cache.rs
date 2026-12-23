@@ -325,6 +325,7 @@ impl ShapeCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::face::Face;
     use crate::lookup::PROBES;
     use crate::shape::Direction;
     use crate::tables::Tag;
@@ -379,6 +380,27 @@ mod tests {
             assert!(!is_found(&comic, &plain, &kern), "{kern:?}");
         }
         assert!(is_found(&comic, &plain, &[]));
+    }
+
+    #[test]
+    fn other_coordinates_are_another_run() {
+        let data = include_bytes!("../../tests/data/shaping/engine/fonts/round-advance.ttf");
+        let face = Arc::new(Face::bundled(data).expect("the font parses"));
+        let at = |weight| FaceInstance::new(face.clone(), &[(Tag::new(b"wght"), weight)]);
+        let mut cache = ShapeCache::new();
+        let mut shape = |weight| cache.shape(&at(weight), &run("two"), &[]);
+        let (light, bold) = (shape(0.0), shape(1.0));
+        assert!(!Arc::ptr_eq(&light, &bold));
+        assert!(Arc::ptr_eq(&light, &shape(0.0)) && Arc::ptr_eq(&bold, &shape(1.0)));
+    }
+
+    #[test]
+    fn a_face_goes_with_its_last_user_though_its_runs_stay() {
+        let (font, mut cache) = (font(2), ShapeCache::new());
+        cache.shape(&font, &run("two"), &[]);
+        let face = Arc::downgrade(font.face());
+        drop(font);
+        assert_eq!((face.strong_count(), cache.places.len()), (0, 1));
     }
 
     #[test]
