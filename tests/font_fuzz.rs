@@ -24,6 +24,8 @@
 //! "not run"; the test-font seeds always run.
 
 mod common;
+#[path = "common/random.rs"]
+mod random;
 
 use std::borrow::Cow;
 use std::fs;
@@ -46,34 +48,13 @@ use faetype::tables::{Directory, Font};
 use faetype::unicode::props::Script;
 
 use common::number;
+use random::Random;
 
 /// Mutated inputs in all.
 const ITERATIONS: u64 = 20_000;
 
 /// Seeds larger than this are left out, to keep iterations quick.
 const MAX_SEED: u64 = 64 << 10;
-
-/// A xorshift generator.
-struct Random(u64);
-
-impl Random {
-    fn new(seed: u64) -> Self {
-        Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
-    }
-
-    /// O(1).
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    /// A value below `bound`, at least 1. O(1).
-    fn below(&mut self, bound: usize) -> usize {
-        (self.next() % bound.max(1) as u64) as usize
-    }
-}
 
 /// Applies one to eight mutations: a flipped bit, a byte or a 16-bit
 /// field set to a boundary or random value, an inserted or deleted byte,

@@ -11,6 +11,8 @@
 //! absent prints "not run".
 
 mod common;
+#[path = "common/random.rs"]
+mod random;
 
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -22,6 +24,7 @@ use faetype::image::part::Part;
 use faetype::image::{self, Form, MAX_WORK, Size, Work, jpeg, png};
 
 use common::number;
+use random::Random;
 
 /// Mutated inputs per decoder.
 const ITERATIONS: u64 = 3000;
@@ -35,28 +38,6 @@ const LIMITS: Limits = Limits {
 
 /// Corpus files larger than this are left out, to keep iterations quick.
 const MAX_SEED: u64 = 32 << 10;
-
-/// A xorshift generator.
-struct Random(u64);
-
-impl Random {
-    fn new(seed: u64) -> Self {
-        Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
-    }
-
-    /// O(1).
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    /// A value below `bound`, at least 1. O(1).
-    fn below(&mut self, bound: usize) -> usize {
-        (self.next() % bound.max(1) as u64) as usize
-    }
-}
 
 /// Applies one to four mutations: a flipped bit, a byte set to a boundary
 /// or random value, an inserted or deleted byte, a truncation, or a copied

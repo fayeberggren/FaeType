@@ -12,6 +12,8 @@
 //! 16 KiB. A failure prints the iteration, which reproduces its input.
 
 mod common;
+#[path = "common/random.rs"]
+mod random;
 
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -22,6 +24,7 @@ use faetype::raster::Raster;
 use faetype::svg::{Limits, SvgDocument};
 
 use common::number;
+use random::Random;
 
 /// Mutated documents drawn.
 const ITERATIONS: u64 = 4000;
@@ -127,28 +130,6 @@ const VALUES: &[&str] = &[
     ")",
     "(",
 ];
-
-/// A xorshift generator.
-struct Random(u64);
-
-impl Random {
-    fn new(seed: u64) -> Self {
-        Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
-    }
-
-    /// O(1).
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    /// A value below `bound`, at least 1. O(1).
-    fn below(&mut self, bound: usize) -> usize {
-        (self.next() % bound.max(1) as u64) as usize
-    }
-}
 
 /// The positions just inside attribute values, after a quote that
 /// follows `=`, and just after tags' ends. O(n).
