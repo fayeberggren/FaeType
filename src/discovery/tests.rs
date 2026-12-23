@@ -1048,6 +1048,30 @@ fn walks_past_entries_it_could_not_index() {
     assert_eq!(families, ["A", "C", "D", "G", "F", "E"]);
 }
 
+/// A directory whose listing breaks off, as the kernel's of an ended
+/// process's network files does, counts as unreadable for a walk, which
+/// leaves it out of the index, and for the configuration.
+#[test]
+fn counts_a_directory_whose_listing_breaks_off_as_unreadable() {
+    let root = TempDir::new("breaks-off");
+    let mut ended = std::process::Command::new("true").spawn().unwrap();
+    let dir = PathBuf::from(format!("/proc/{}/net", ended.id()));
+    // It opens, and gives its error only once it is listed.
+    let broken = (0..1000).any(|_| {
+        std::thread::sleep(Duration::from_millis(1));
+        fs::read_dir(&dir).is_ok_and(|mut entries| matches!(entries.next(), Some(Err(_))))
+    });
+    let (index, stats) = indexed(std::slice::from_ref(&dir), &scan::Index::default(), None);
+    let config = Config::load(&dir, &environment(root.path()));
+    ended.wait().unwrap();
+    if !broken {
+        eprintln!("not run: no directory whose listing breaks off");
+        return;
+    }
+    assert_eq!((stats.unreadable, index.directories.len()), (1, 0));
+    assert_eq!(config.diagnostics.unreadable, 1);
+}
+
 /// Roots walked in another order find each directory's stored entries by
 /// path, listing none, and give what a walk from nothing gives.
 #[test]

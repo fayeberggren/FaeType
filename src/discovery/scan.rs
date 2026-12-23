@@ -316,14 +316,12 @@ fn nanoseconds(seconds: i64, nanos: i64) -> i64 {
     i64::try_from(sum).unwrap_or(if sum < 0 { i64::MIN } else { i64::MAX })
 }
 
-/// The entries of `dir`, sorted by name, without those starting with `.`.
-/// O(e log e) for e entries.
+/// The entries of `dir`, sorted by name, without those starting with `.`;
+/// `None` where they cannot be read to the last. O(e log e) for e entries.
 fn list(dir: &Path) -> Option<Entries> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(dir).ok()? {
-        let Ok(entry) = entry else {
-            continue;
-        };
+        let entry = entry.ok()?;
         let name = entry.file_name();
         if name.as_encoded_bytes().first() == Some(&b'.') {
             continue;

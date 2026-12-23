@@ -26,7 +26,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 use super::Environment;
@@ -309,13 +309,15 @@ impl Loader<'_> {
             return;
         }
         if path.is_dir() {
-            let Ok(entries) = fs::read_dir(path) else {
+            let entries = fs::read_dir(path).and_then(Iterator::collect::<io::Result<Vec<_>>>);
+            let Ok(entries) = entries else {
                 self.config.diagnostics.unreadable += 1;
                 return;
             };
             let mut files: Vec<PathBuf> = entries
+                .iter()
                 .filter_map(|entry| {
-                    let name = entry.ok()?.file_name();
+                    let name = entry.file_name();
                     let bytes = name.as_encoded_bytes();
                     let wanted =
                         bytes.first().is_some_and(u8::is_ascii_digit) && bytes.ends_with(b".conf");
