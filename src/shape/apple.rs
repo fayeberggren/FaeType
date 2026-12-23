@@ -1012,8 +1012,9 @@ impl Run<'_, '_> {
             self.waiting.push((entry.has(flag::MARKED_BEFORE), marked));
             self.awaited += marked.len() / 2;
         }
-        // The current glyph moves along at once if it is the marked one (MI10).
-        if entry.has(flag::MARK) || mark == place {
+        // The current glyph, at the end of the text the last one (MI6), moves along
+        // at once if it is the marked one (MI10).
+        if entry.has(flag::MARK) || mark == place.min(self.row.len() - 1) {
             self.settle();
         }
         // The mark is where the current glyph was (MI9).
@@ -1813,6 +1814,13 @@ mod tests {
             ];
             let part = insertion("a", &["00001", "00001", "23001"], &entries, "X");
             all_give(&[part], &[("ab", "a0 b1! X1!")]);
+        }
+        // MI10 there: X goes behind the last glyph of the marked list, and leaves
+        // with it (MI11).
+        for (list, expected) in [("XY", "a0 b1 Y1 X1"), ("X-", "a0 b1")] {
+            let entries = [PASS, MARK, [0, 1 << 5 | 1, 0, 1]];
+            let part = insertion("b", &["00001", "00001", "20001"], &entries, list);
+            all_give(&[part], &[("ab", expected)]);
         }
         // MI9: the new mark is where the current glyph was.
         let marks = flag::MARK | flag::MARKED_BEFORE | 1;
