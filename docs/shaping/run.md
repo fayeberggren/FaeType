@@ -314,10 +314,9 @@ caller gives picks that alternate, as in another feature (`F`). R3 of
 
 - Each glyph that an alternate substitution replaces draws once, in the order
   the lookup replaces them. The alternate is number (x mod count) + 1. `H`
-- The numbers are xₙ₊₁ = 48271 · xₙ mod (2³¹ − 1), from x₀ = 1, so the first
-  draw uses
-  48271. They start afresh in each run. This is the generator that the C++
-         standard calls `minstd_rand`. `H`
+- The numbers are xₙ₊₁ = 48271 · xₙ mod (2³¹ − 1), from x₀ = 1, so 48271 is what
+  the first draw uses. They start afresh in each run. This is the generator that
+  the C++ standard calls `minstd_rand`. `H`
 
 ### Fractions
 
@@ -558,10 +557,10 @@ the right, Lao's centred, those of the category Bottom (0E38–0E3A, 0EB8–0EBA
 0EBC) below, and all others, whose category is Top, above.
 
 **Across.** Left and right put the mark's ink edge on the same edge of the box.
-Centred puts the ink's left edge (box width − ink width) / 2 to the right of the
-box's, rounded towards
-0. A double mark's ink is centred on the box's right edge when the shaped
-   direction is left to right, and on its left edge when it is right to left.
+Centred puts the ink's left edge (box width − ink width) / 2, rounded towards 0,
+to the right of the box's. A double mark's ink is centred on the box's right edge
+when the shaped direction is left to right, and on its left edge when it is right
+to left.
 
 **Up and down.** The gap is em / 16, rounded down, and 0 for the touching
 places.
