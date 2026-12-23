@@ -1500,16 +1500,17 @@ fn rows_encode_as_each_pixel_alone_does() {
     // Every byte's edges, in light and in values, and the floats beside
     // them, under several alphas; values no picture holds; and random ones.
     let mut pixels: Vec<Pixel> = Vec::new();
+    let near = |v: f32, ulps: i32| f32::from_bits((v.to_bits() as i32 + ulps) as u32);
     for byte in 0..=255 {
         let edge = (f64::from(byte) + 0.5) / 255.0;
-        for value in [edge, crate::image::color::srgb_decode(edge)] {
-            for alpha in [1.0, 0.75, 0.2, 0.013] {
-                let near = |ulps: i32| {
-                    let v = value as f32 * alpha;
-                    f32::from_bits((v.to_bits() as i32 + ulps) as u32)
-                };
-                pixels.extend((-3..4).map(|k| [near(k), near(-k), near(4 * k), alpha]));
-                pixels.push([0.5 * alpha, 0.0, alpha, value as f32]);
+        for value in [edge, crate::image::color::srgb_decode(edge)].map(|value| value as f32) {
+            for (alpha, k) in [1.0, 0.75, 0.2, 0.013]
+                .into_iter()
+                .flat_map(|alpha| (-3..4).map(move |k| (alpha, k)))
+            {
+                let v = value * alpha;
+                pixels.push([near(v, k), near(v, -k), near(v, 4 * k), alpha]);
+                pixels.push([0.5 * alpha, 0.0, alpha, near(value, k)]);
             }
         }
     }

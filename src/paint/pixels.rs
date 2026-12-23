@@ -321,15 +321,15 @@ pub(super) fn encoded([r, g, b, a]: Pixel, form: Form) -> [u8; 4] {
 /// the most that [`steps`] errs.
 const NEAR: f32 = 1.0 / 2048.0;
 
-/// A premultiplied pixel in `form`, on 0 to 255, not yet rounded, each
-/// component within half of [`NEAR`]. O(1).
+/// The colour of a premultiplied pixel in `form`, on 0 to 255, not yet
+/// rounded, each component within half of [`NEAR`]. O(1).
 #[inline(always)]
-fn steps([r, g, b, a]: Pixel, form: Form) -> Pixel {
+fn steps([r, g, b, a]: Pixel, form: Form) -> [f32; 3] {
     let clamp = |v: f32, most: f32| {
         let v = if v > 0.0 { v } else { 0.0 };
         if v < most { v } else { most }
     };
-    let a = clamp(a, 1.0);
+    let a = fraction(a);
     let color = |c: f32| {
         255.0
             * match form {
@@ -339,7 +339,16 @@ fn steps([r, g, b, a]: Pixel, form: Form) -> Pixel {
                 Form::Straight => 0.0,
             }
     };
-    [color(r), color(g), color(b), 255.0 * a]
+    [color(r), color(g), color(b)]
+}
+
+/// An alpha as its nearest 8-bit step, exactly, NaN as 0. The one alpha
+/// half-way, 0,5, goes to the even 128. O(1).
+#[inline(always)]
+fn alpha_step(a: f32) -> u32 {
+    // Adding 2⁵² rounds to a whole number, which the low bits then hold.
+    const WHOLE: f64 = (1_u64 << 52) as f64;
+    (255.0 * f64::from(fraction(a)) + WHOLE).to_bits() as u32 & 255
 }
 
 /// Writes a row's pixels in `form` as RGBA8 over all of `out`, NaN as 0, from
@@ -384,8 +393,8 @@ impl Encode<'_> {
 }
 
 /// A block's pixels in `form`, each a little-endian RGBA8: its [`steps`]
-/// rounded, and [`encoded`] of a pixel with a component too near the middle
-/// between two bytes for that. O(1).
+/// rounded and its [`alpha_step`], and [`encoded`] of a pixel with a colour
+/// component too near the middle between two bytes for that. O(1).
 #[inline(always)]
 fn encode_block(block: &Block, form: Form) -> [u32; LANES] {
     // Adding 2²³ rounds to a whole number, which the low bits then hold.
@@ -393,12 +402,13 @@ fn encode_block(block: &Block, form: Form) -> [u32; LANES] {
     let mut out = [0; LANES];
     let mut near = [0; LANES];
     for i in 0..LANES {
-        let steps = steps(block.get(i), form);
+        let pixel = block.get(i);
+        let steps = steps(pixel, form);
         let whole = steps.map(|step| step + WHOLE);
-        let [r, g, b, a] = whole.map(|whole| whole.to_bits() & 255);
-        out[i] = r | g << 8 | b << 16 | a << 24;
+        let [r, g, b] = whole.map(|whole| whole.to_bits() & 255);
+        out[i] = r | g << 8 | b << 16 | alpha_step(pixel[3]) << 24;
         let near_middle = |k: usize| u32::from((steps[k] - (whole[k] - WHOLE)).abs() > 0.5 - NEAR);
-        near[i] = near_middle(0) | near_middle(1) | near_middle(2) | near_middle(3);
+        near[i] = near_middle(0) | near_middle(1) | near_middle(2);
     }
     if near.iter().fold(0, |any, near| any | near) != 0 {
         for i in 0..LANES {
