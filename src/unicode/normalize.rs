@@ -260,29 +260,23 @@ fn reorder(chars: &mut [char]) {
 /// ordered text, in place. O(n log k) for starters of at most k composites.
 fn compose_all(chars: &mut Vec<char>) {
     let mut written = 0;
-    // The last starter written and the combining class of the last
-    // character written after it, which blocks composition when it is 0 or
-    // at least the candidate's.
-    let mut starter: Option<usize> = None;
-    let mut last_class: Option<u8> = None;
+    // The last starter written, and the combining class of the last character
+    // written: the starter's 0, or that of a mark after it, which blocks
+    // composition with it for a class up to its own.
+    let (mut starter, mut last_class) = (None, 0);
     for read in 0..chars.len() {
         let c = chars[read];
         let class = props::get(c).canonical_combining_class;
-        if let Some(at) = starter {
-            let blocked = last_class.is_some_and(|last| last == 0 || last >= class);
-            if !blocked {
-                if let Some(composite) = compose(chars[at], c) {
-                    chars[at] = composite;
-                    continue;
-                }
+        if let Some(at) = starter.filter(|_| last_class == 0 || last_class < class) {
+            if let Some(composite) = compose(chars[at], c) {
+                chars[at] = composite;
+                continue;
             }
         }
         if class == 0 {
             starter = Some(written);
-            last_class = None;
-        } else {
-            last_class = Some(class);
         }
+        last_class = class;
         chars[written] = c;
         written += 1;
     }
