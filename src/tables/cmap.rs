@@ -321,9 +321,10 @@ pub fn coverage(data: &[u8], choice: &Choice, glyph_count: u16, mut cover: impl 
     let mut runs = Runs {
         cover: &mut codes,
         run: None,
+        glyph_count,
     };
     // A malformed subtable stops the walk at its first bad read.
-    let _ = codes_in(data, offset as usize, format, glyph_count, &mut runs);
+    let _ = codes_in(data, offset as usize, format, &mut runs);
     runs.finish();
     for &(c, _) in private_codes(how) {
         let c = u32::from(c);
@@ -333,11 +334,13 @@ pub fn coverage(data: &[u8], choice: &Choice, glyph_count: u16, mut cover: impl 
     }
 }
 
-/// Ranges of codes being reported, each joined to the one before when
-/// they are adjacent, and passed on when the next is not.
+/// Ranges of codes being reported, those that map to a glyph below
+/// `glyph_count`, each joined to the one before when they are adjacent, and
+/// passed on when the next is not.
 struct Runs<'a> {
     cover: &'a mut dyn FnMut(u32, u32),
     run: Option<(u32, u32)>,
+    glyph_count: u16,
 }
 
 impl Runs<'_> {
@@ -353,9 +356,9 @@ impl Runs<'_> {
         }
     }
 
-    /// Covers `code` when `glyph` is below `glyph_count` and not 0. O(1).
-    fn code(&mut self, code: u32, glyph: u32, glyph_count: u16) {
-        if glyph != 0 && glyph < u32::from(glyph_count) {
+    /// Covers `code` when `glyph` is below the glyph count and not 0. O(1).
+    fn code(&mut self, code: u32, glyph: u16) {
+        if glyph != 0 && glyph < self.glyph_count {
             self.range(code, code);
         }
     }
@@ -369,21 +372,11 @@ impl Runs<'_> {
 }
 
 /// [`coverage`] in the subtable's own codes. O(as for [`coverage`]).
-fn codes_in(
-    data: &[u8],
-    offset: usize,
-    format: u16,
-    glyph_count: u16,
-    runs: &mut Runs,
-) -> Result<()> {
+fn codes_in(data: &[u8], offset: usize, format: u16, runs: &mut Runs) -> Result<()> {
     match format {
         0 => {
-            for code in 0..256 {
-                runs.code(
-                    code,
-                    u32::from(data[offset + 6 + code as usize]),
-                    glyph_count,
-                );
+            for (code, &glyph) in (0..).zip(slice(data, offset + 6, 256)?) {
+                runs.code(code, glyph.into());
             }
         }
         4 => {
@@ -401,7 +394,7 @@ fn codes_in(
                 let delta = u16_at(data, deltas + 2 * index)?;
                 let range = usize::from(u16_at(data, ranges + 2 * index)?);
                 if range == 0 {
-                    delta_codes(start, end, delta, glyph_count, runs);
+                    delta_codes(start, end, delta, runs);
                 } else if start <= end {
                     // The glyph array's entries for `start` to `end`, as
                     // far as the table holds them.
@@ -414,7 +407,7 @@ fn codes_in(
                             0 => 0,
                             glyph => glyph.wrapping_add(delta),
                         };
-                        runs.code(code, u32::from(glyph), glyph_count);
+                        runs.code(code, glyph);
                     }
                     if held < count {
                         return Err(TRUNCATED);
@@ -428,7 +421,7 @@ fn codes_in(
             let count = u32::from(u16_at(data, offset + 8)?);
             for index in 0..count {
                 let glyph = u16_at(data, offset + 10 + 2 * index as usize)?;
-                runs.code(first + index, u32::from(glyph), glyph_count);
+                runs.code(first + index, glyph);
             }
         }
         10 => {
@@ -439,7 +432,7 @@ fn codes_in(
                     break;
                 };
                 let glyph = u16_at(data, offset + 20 + 2 * index as usize)?;
-                runs.code(code, u32::from(glyph), glyph_count);
+                runs.code(code, glyph);
             }
         }
         12 | 13 => {
@@ -453,7 +446,7 @@ fn codes_in(
                 let end = end.min(0x10_ffff);
                 let low = start.max(next);
                 next = next.max(end + 1);
-                let count = u64::from(glyph_count);
+                let count = u64::from(runs.glyph_count);
                 let (low, high) = if format == 12 {
                     // Code c maps to first + (c - start), valid from 1 to
                     // count - 1.
@@ -481,9 +474,9 @@ fn codes_in(
 /// glyph array, whose glyph is the code plus `delta` modulo 65.536, that
 /// map below `glyph_count` and not to 0: at most two ranges, the codes
 /// before the glyph wraps past 65.535 and those after. O(1).
-fn delta_codes(first: u32, last: u32, delta: u16, glyph_count: u16, runs: &mut Runs) {
+fn delta_codes(first: u32, last: u32, delta: u16, runs: &mut Runs) {
     let (first, last) = (i64::from(first), i64::from(last));
-    let (delta, count) = (i64::from(delta), i64::from(glyph_count));
+    let (delta, count) = (i64::from(delta), i64::from(runs.glyph_count));
     // Code c maps to c + shift, from c = low to c = high.
     for (shift, low, high) in [
         (delta, first, last.min(0xffff - delta)),
