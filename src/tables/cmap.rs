@@ -296,19 +296,27 @@ fn mixed(data: &[u8], offset: usize, code: u16) -> Result<u16> {
     if single != (index == 0) {
         return Ok(0);
     }
+    let (row, count) = low_bytes(data, offset, index)?;
+    let low = u16::from(low);
+    if low < row.start || low - row.start >= count {
+        return Ok(0);
+    }
+    row.glyph(data, low)
+}
+
+/// The low bytes that subheader `index` of the format 2 subtable at `offset`
+/// maps, from the segment's start on, and how many. O(1).
+fn low_bytes(data: &[u8], offset: usize, index: usize) -> Result<(Segment, u16)> {
     let at = offset + 518 + 8 * index;
-    let (count, range) = (u16_at(data, at + 2)?, u16_at(data, at + 6)?);
+    let range = u16_at(data, at + 6)?;
     let row = Segment {
         start: u16_at(data, at)?,
         delta: u16_at(data, at + 4)?,
         glyphs: Some(at + 6 + usize::from(range)),
     };
-    let low = u16::from(low);
     // The range offset counts from its own place, so 0 leads to no glyphs.
-    if range == 0 || low < row.start || low - row.start >= count {
-        return Ok(0);
-    }
-    row.glyph(data, low)
+    let count = if range == 0 { 0 } else { u16_at(data, at + 2)? };
+    Ok((row, count))
 }
 
 /// The first code of the array of format 6 or 10 at `offset`, how many it
@@ -378,10 +386,9 @@ fn lookup(data: &[u8], offset: usize, format: u16, c: u32) -> Result<u16> {
 /// of an earlier one is read only past that end, as [`glyph`]'s binary
 /// search would rarely reach it, so a malformed subtable cannot make the
 /// walk repeat code points. O(s + n) for s segments or groups and n code
-/// points of formats 0, 6, and 10, of format 4 segments with glyph arrays,
-/// and under format 2's high bytes; format 4 segments without a glyph array,
-/// and format 12 and 13 groups, take O(1) each, and each of a font page's at
-/// most 253 characters O(log s).
+/// points of formats 0, 2, 6, and 10 and of format 4 segments with glyph
+/// arrays; format 4 segments without one, and format 12 and 13 groups, take
+/// O(1) each, and each of a font page's at most 253 characters O(log s).
 pub fn coverage(data: &[u8], choice: &Choice, glyph_count: u16, mut cover: impl FnMut(u32, u32)) {
     let Some((offset, format, how)) = choice.subtable else {
         return;
@@ -478,12 +485,19 @@ fn codes_in(data: &[u8], offset: usize, format: u16, runs: &mut Runs) -> Result<
             }
         }
         2 => {
+            // Under a high byte of 0 the codes of one byte, by subheader 0.
             for high in 0..=0xff {
-                if high != 0 && subheader(data, offset, high.into())? == 0 {
+                let index = if high == 0 {
+                    0
+                } else {
+                    subheader(data, offset, high)?
+                };
+                if index == 0 && high != 0 {
                     continue;
                 }
-                for low in 0..=0xff {
-                    let code = u16::from_be_bytes([high, low]);
+                let (row, count) = low_bytes(data, offset, index)?;
+                for low in row.start..row.start.saturating_add(count).min(0x100) {
+                    let code = (high as u16) << 8 | low;
                     runs.code(code.into(), mixed(data, offset, code)?);
                 }
             }
