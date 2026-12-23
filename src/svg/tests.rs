@@ -1694,6 +1694,31 @@ fn draws_a_part_of_a_filtered_picture_as_the_whole_shows_it() {
     }
 }
 
+/// The slanted sides of a filtered element under a skew lie alike in every tile.
+#[test]
+fn a_skewed_filtered_element_draws_in_tiles_as_in_the_whole() {
+    let svg = doc(
+        r##"<filter id="f" x="0" y="0" width="1" height="1"><feOffset/></filter>
+        <rect x="3" y="1" width="11" height="17" fill="#175" filter="url(#f)"
+            transform="skewX(50) skewY(7) translate(-9.3 -.7)"/>"##,
+    );
+    let document = SvgDocument::parse(svg.as_bytes(), &Limits::DEFAULT).unwrap();
+    let scale = [10.0, 0.0, 0.0, 10.0, 0.0, 0.0];
+    let square = |x, y, side| Raster {
+        x,
+        y,
+        width: side,
+        height: side,
+    };
+    let whole = document.render(&scale, square(0, 0, 200)).unwrap();
+    assert_eq!(at(&whole, 100, 100), [17, 119, 85, 255]);
+    for (x, y) in (0..25).map(|i| (i % 5 * 40, i / 5 * 40)) {
+        let tile = square(x, y, 40);
+        let drawn = document.render(&scale, tile).unwrap();
+        assert!(drawn == cut_out(&whole, tile), "at {x}, {y}");
+    }
+}
+
 #[test]
 fn a_tile_of_a_filtered_icon_draws_wherever_the_whole_does() {
     // An inner shadow, a blur, and a drop shadow, each over most of an icon

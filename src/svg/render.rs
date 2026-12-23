@@ -475,7 +475,9 @@ struct Filtering {
 struct FilteredImage {
     /// From its pixels to the device's.
     placed: Affine,
-    /// Its pixels whose place the picture shows.
+    /// The outermost filter's region, and its pixels whose place the picture
+    /// shows.
+    region: [i32; 4],
     shown: [i32; 4],
     /// The ops, and [`Compiler::drawn_bytes`], before it.
     ops: Vec<Op>,
@@ -1406,6 +1408,7 @@ impl<'a> Compiler<'a> {
         self.cut |= shown != region;
         (shown[2] > shown[0] && shown[3] > shown[1]).then(|| FilteredImage {
             placed,
+            region,
             shown,
             ops: std::mem::take(&mut self.ops),
             drawn_bytes: self.drawn_bytes,
@@ -1420,8 +1423,11 @@ impl<'a> Compiler<'a> {
         self.widen(image.outer);
         let ops = std::mem::replace(&mut self.ops, image.ops);
         let inner = self.drawn_bytes - image.drawn_bytes;
-        let region = extent.map_or([0; 4], |painted| sampled(painted, image.shown));
-        let [x0, y0, x1, y1] = region;
+        // Its pixels, whose sides lie alike whatever part of them shows.
+        let whole = extent.map_or([0; 4], |painted| sampled(painted, image.region));
+        let [left, top, right, bottom] = image.shown;
+        let [x0, x1] = [whole[0], whole[2]].map(|x| x.clamp(left, right));
+        let [y0, y1] = [whole[1], whole[3]].map(|y| y.clamp(top, bottom));
         let mut extent = None;
         if x1 > x0 && y1 > y0 {
             let area = Raster {
@@ -1438,7 +1444,7 @@ impl<'a> Compiler<'a> {
             if let Some(pixels) = self.fitting(drawn, before)? {
                 let corner = [1.0, 0.0, 0.0, 1.0, f64::from(x0), f64::from(y0)];
                 let shape;
-                (shape, extent) = rectangle(region.map(f64::from), &image.placed);
+                (shape, extent) = rectangle(whole.map(f64::from), &image.placed);
                 self.emit(Op::Fill {
                     shape: Some(shape),
                     paint: paint::Paint::Image(paint::ImagePaint {
