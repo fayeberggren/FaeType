@@ -456,7 +456,7 @@ fn to_cff(face: &Sfnt, work: &mut u64, losses: &mut Vec<Loss>) -> Result<Outline
     }
     lose(losses, Loss::Blank(blank));
     lose(losses, Loss::Overlaps(overlaps));
-    lose(losses, Loss::Still(still));
+    lose(losses, Loss::Still(glyphs.still + still));
     let mut tables = [GLYF, LOCA, GVAR, VORG].map(|tag| (tag, None)).to_vec();
     let mut add = |tag, table| tables.push((tag, Some(table)));
     if variable {

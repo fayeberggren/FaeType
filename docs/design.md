@@ -625,8 +625,9 @@ number alone. Carets and the first three are left out, and the losses name all
 of them.
 
 **What a variable font cannot keep.** A glyph whose `blend` operands are results
-of other blends is not linear in its regions, and one with many points and
-regions can pass the 65.535 bytes of a charstring or of a glyph's deltas. Each
+of other blends is not linear in its regions, one of more than 464 regions passes
+the operands that `CFF2` can blend, and one with many points and regions can pass
+the 65.535 bytes of a charstring or of a glyph's deltas. Each
 keeps its default outline alone, and the losses count it. A font whose regions
 pass the 65.535 bytes that `CFF2` has for them is refused.
 

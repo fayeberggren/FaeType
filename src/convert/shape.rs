@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use super::variations::{Region, Regions};
 use crate::container::Sfnt;
 use crate::flatten::{Polygons, flatten_within};
+use crate::outline::cff::{CFF_STACK, CFF2_STACK};
 use crate::outline::{Command, Hints, IDENTITY, MAX_WORK, Pen, Point, Work, cff, glyf};
 use crate::overlap::Sweep;
 use crate::tables::cff::Cff;
@@ -19,6 +20,10 @@ use crate::tables::gvar::{Gvar, Location};
 use crate::tables::metrics::{Head, Header, Metrics, Vorg, glyph_count};
 use crate::tables::var::{self, Fvar, Store};
 use crate::tables::{Error, Result, Tag};
+
+/// The most regions of a glyph: those of a CFF2 `blend` beside the other
+/// operands of its operator.
+const MAX_REGIONS: usize = CFF2_STACK - 1 - CFF_STACK;
 
 /// The most points of a glyph over all its layers.
 const MAX_LAYERED: usize = 1 << 23;
@@ -394,8 +399,8 @@ impl<'a> Glyphs<'a> {
     }
 
     /// Adds what the commands drawn move of `shape` to its layer of
-    /// `region`, and says whether they have its points. O(p + r) for p points
-    /// and r regions.
+    /// `region`, and says whether they have its points and it has room for
+    /// them. O(p + r) for p points and r regions.
     fn layer(&mut self, shape: &mut Shape, region: Region) -> Result<bool> {
         let mut points = self.points();
         let default = &shape.layers[0];
@@ -416,7 +421,9 @@ impl<'a> Glyphs<'a> {
             }
             return Ok(true);
         }
-        if points.len() * (shape.layers.len() + 1) > MAX_LAYERED {
+        if shape.regions.len() == MAX_REGIONS
+            || points.len() * (shape.layers.len() + 1) > MAX_LAYERED
+        {
             return Ok(false);
         }
         shape.layers.push(points);
@@ -425,8 +432,9 @@ impl<'a> Glyphs<'a> {
     }
 
     /// The outline of `glyph`, `None` where it has none that can be read.
-    /// An outline that is no sum of its regions' parts, as one with a blend of
-    /// blends is not, comes without them, and [`Glyphs::still`] counts it.
+    /// An outline with more regions than there is room for, or that is no sum
+    /// of its regions' parts, as one with a blend of blends is not, comes
+    /// without them, and [`Glyphs::still`] counts it.
     /// O(r × (w + r × a)) for its r regions of a axes and w units of [`Work`].
     pub fn shape(&mut self, glyph: u16) -> Result<Option<Shape>> {
         let found = RefCell::default();
@@ -460,9 +468,11 @@ impl<'a> Glyphs<'a> {
             layers: vec![self.points()],
             ..Shape::default()
         };
+        let mut whole = true;
         for region in found.into_inner() {
-            if !self.draw_glyf(glyph, &Only(&region))? || !self.layer(&mut shape, region)? {
-                return Ok(None);
+            whole = self.draw_glyf(glyph, &Only(&region))? && self.layer(&mut shape, region)?;
+            if !whole {
+                break;
             }
         }
         if let Some(Some(store)) = store {
@@ -476,18 +486,19 @@ impl<'a> Glyphs<'a> {
                 let drawn = self.draw_cff(glyph, &scalars)?;
                 scalars[index] = 0.0;
                 halves[index] = 0.5;
-                if !drawn || !self.layer(&mut shape, region)? {
-                    return Ok(None);
+                whole = drawn && self.layer(&mut shape, region)?;
+                if !whole {
+                    break;
                 }
             }
-            if !shape.regions.is_empty() {
-                let drawn = self.draw_cff(glyph, &halves)?;
-                if !drawn || !self.halfway(&shape) {
-                    shape.layers.truncate(1);
-                    shape.regions.clear();
-                    self.still += 1;
-                }
+            if whole && !shape.regions.is_empty() {
+                whole = self.draw_cff(glyph, &halves)? && self.halfway(&shape);
             }
+        }
+        if !whole {
+            shape.layers.truncate(1);
+            shape.regions.clear();
+            self.still += 1;
         }
         self.order(&mut shape)?;
         Ok(Some(shape))
@@ -642,7 +653,9 @@ impl<'a> Glyphs<'a> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::truetype::{Contours, Variations};
     use super::*;
+    use crate::tables::glyf::Packed;
 
     #[test]
     fn each_peak_makes_good_what_the_others_left() {
@@ -698,5 +711,55 @@ mod tests {
             shape.shares,
             [vec![], vec![], vec![(0, 0.5)], vec![(0, 1.0)]]
         );
+    }
+
+    /// A font of one glyph, which `regions` regions move, on one axis.
+    fn moved(regions: u16) -> Sfnt<'static> {
+        let data = include_bytes!("../../tests/fonts/ComicMono.ttf");
+        let mut face = Sfnt::read(data, 0).unwrap();
+        let mut list = Regions::default();
+        let ids = (1..=regions as i16).map(|peak| list.id([[0, peak, 0x4000]].into()).unwrap());
+        let ids: Vec<u16> = ids.collect();
+        let points = vec![[0.0, 0.0], [0.0, 50.0], [100.0, 50.0]];
+        let mut shape = Shape {
+            verbs: vec![Verb::Move, Verb::Line, Verb::Line],
+            layers: vec![vec![[1.0, 0.0]; 3]; ids.len() + 1],
+            shares: vec![vec![]; ids.len()],
+            regions: ids,
+        };
+        shape.layers[0] = points;
+        let (contours, _) = Contours::new(&shape, 0.5, &mut 0).unwrap();
+        let (mut glyf, mut variations) = (Vec::new(), Variations::default());
+        contours
+            .write(&mut glyf, false, &mut Packed::default())
+            .unwrap();
+        variations.push(&contours, &[]);
+        let axis = [
+            &b"\0\x01\0\0\0\x10\0\x02\0\x01\0\x14\0\0\0\x08"[..],
+            b"wght\0\0\0\0\0\0\0\0\0\x01\0\0\0\0\x01\0",
+        ];
+        let offsets = [0, glyf.len() as u32];
+        let mut maxp = face.tables[&Tag::new(b"maxp")].to_vec();
+        maxp[4..6].copy_from_slice(&[0, 1]);
+        for (tag, table) in [
+            (b"loca", crate::tables::glyf::loca(&offsets, false).0),
+            (b"glyf", glyf),
+            (b"gvar", variations.write(&list, 1).0),
+            (b"fvar", axis.concat()),
+            (b"maxp", maxp),
+        ] {
+            face.tables.insert(Tag::new(tag), table.into());
+        }
+        face
+    }
+
+    #[test]
+    fn a_glyph_of_more_regions_than_a_blend_takes_stays_still() {
+        for (regions, layers, still) in [(464, 465, 0), (465, 1, 1)] {
+            let (face, mut work) = (moved(regions), u64::MAX);
+            let mut glyphs = Glyphs::new(&face, false, &mut work).unwrap();
+            let shape = glyphs.shape(0).unwrap().unwrap();
+            assert_eq!((shape.layers.len(), glyphs.still), (layers, still));
+        }
     }
 }

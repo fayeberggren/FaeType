@@ -64,8 +64,7 @@ fn raised(verbs: &[Verb], points: &[Point]) -> Vec<[f64; 2]> {
 impl Drawing {
     /// The drawing of `shape` on a grid of 2^`grid` points to the font unit,
     /// `None` where a step passes the 16 bits a charstring's number has
-    /// before its fraction, or one operand's deltas the stack beside the
-    /// operands before it. O(as for [`Shape::on_grid`]).
+    /// before its fraction. O(as for [`Shape::on_grid`]).
     pub fn new(shape: &Shape, grid: u32) -> Option<Drawing> {
         let layers = (shape.layers.iter()).map(|points| raised(&shape.verbs, points));
         let (points, regions) = shape.on_grid(layers.collect(), f64::from(1u32 << grid));
@@ -113,8 +112,7 @@ impl Drawing {
         }
         let limit = 1i64 << (15 + grid);
         let fits = |&step: &i32| (-limit..limit).contains(&step.into());
-        let blends = drawing.regions.len() <= CFF2_STACK - 1 - CFF_STACK;
-        (blends && drawing.steps.iter().flatten().all(fits)).then_some(drawing)
+        (drawing.steps.iter().flatten().all(fits)).then_some(drawing)
     }
 
     /// Appends a verb whose points are `points`' at `range`, `last` being the
@@ -655,12 +653,6 @@ mod tests {
     fn what_does_not_fit_is_refused() {
         let far = lines(&[[-20_000.0, 0.0], [0.0, 9.0], [20_000.0, 0.0]]);
         assert_eq!(Drawing::new(&far, 0), None);
-        let mut many = lines(&[[0.0, 0.0], [0.0, 50.0], [100.0, 50.0]]);
-        for region in 0..464 {
-            many = varied(many, vec![[f32::from(region) + 1.0, 0.0]; 3], region);
-        }
-        assert!(Drawing::new(&many, 0).is_some());
-        assert_eq!(Drawing::new(&varied(many, vec![[9.0; 2]; 3], 464), 0), None);
     }
 
     #[test]
