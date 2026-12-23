@@ -194,8 +194,12 @@ See `morx`, "Contextual Glyph Substitution Subtable".
 - **MC4** `spec` The entry's own mark is set after both replacements.
 - **MC5** `H` A substitution table of format 10 replaces nothing (S7).
 - **MC6** `H` A replacement by 0xFFFF deletes the glyph (section 7).
-- **MC7** `H` Replacing the marked glyph flags the range from it to the current
-  one, at the end of the text to the last one. This comes on top of U1.
+- **MC7** `F` An entry that names a table for the marked glyph flags the range
+  from it to the current one, whether or not the table lists the glyph: in a
+  piece of the text that begins in between, another glyph is the marked one
+  (MC1). At the end of the text every entry that acts flags from the mark to the
+  last glyph, since a piece without a mark does nothing there (S1). This comes
+  on top of U1.
 
 ### Ligatures
 
@@ -228,6 +232,8 @@ latest back.
   the component that was pushed first of those used.
 - **ML11** `H` A ligature does not remember its components. A mark that follows
   is placed on the ligature as a whole.
+- **ML12** `F` Each pushed glyph that a list takes is flagged as a range with
+  all glyphs up to the current one, whether or not a ligature comes of it.
 
 ### Noncontextual substitution
 
@@ -327,9 +333,10 @@ See `morx`, "Glyph Insertion Subtable". The flags for "kashida-like" and
   - Right: this side starts a machine on the glyph, in state 0. Does the machine
     that comes from the left go on from the glyph as that one does, without an
     action? It does if its step asks for nothing and leads to where that one
-    starts, which is state 0 on this glyph, or to where the first step of that
-    one leads, if that asks for nothing either: to the same state, and past the
-    glyph or not alike.
+    starts, which is state 0 on this glyph, and marks or pushes nothing. It also
+    does if the first step of that one asks for nothing either, and the two are
+    alike: they lead to the same state, past the glyph or not, and mark or push
+    the glyph or not.
 
   Where a break is not safe in this sense, the previous glyph and the current
   one are flagged as a range. A step that acts always flags. The first glyph has
@@ -338,10 +345,18 @@ See `morx`, "Glyph Insertion Subtable". The flags for "kashida-like" and
   glyph just inserted.
 - **U2** `F` This holds whatever has been inserted before. HarfBuzz leaves out
   some ranges behind glyphs that the subtable inserted.
-- **U3** `H` Other rules flag more ranges: MC7, and each marked insertion, from
-  the marked glyph to the current one with the new glyphs between (MI4).
+- **U3** `F` The state is not all that a machine carries over a break: it also
+  has the glyphs that it marked or pushed. So a step that uses one of them flags
+  all from there to the current glyph: MC7, ML12, and each marked insertion,
+  with the new glyphs between (MI4). A rearrangement needs no flag, as it makes
+  one cluster of that range (MR1).
 - **U4** `H` U1 and U3 flag by the clusters that the range has before the step
   does its work.
+- **U5** `F` A piece of the text without a starting glyph skips the subtable
+  (R4), and that can matter if state 0 sets something up, acts or is left on
+  class 1, or acts on class 0. For such a subtable the glyphs up to the first
+  starting one are flagged as a range, and so are those from the last one on. So
+  either side of a break keeps a starting glyph, or the break is flagged.
 
 ## 9. Malformed tables
 

@@ -25,8 +25,6 @@
 //!
 //! - in a run against its script, whose direction depends on all its letters
 //!   and digits (`run.md`, Directions);
-//! - where a subtable of `morx` acts only because of a glyph elsewhere in the
-//!   run (R4 of `apple.md`);
 //! - where a rule changes a glyph behind its input, after it has deleted one of
 //!   the input (N5 of `engine.md`);
 //! - where the table `kern` finds a mark at the start of a piece (Q3 of

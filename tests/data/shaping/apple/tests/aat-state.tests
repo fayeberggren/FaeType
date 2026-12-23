@@ -5,7 +5,8 @@
 ../fonts/state-end.ttf;--show-flags;U+0063,U+0061;[c=0+530|x1=1+690#1]
 # [R4] an action on glyphs the class table does not list needs a listed glyph too
 ../fonts/state-other.ttf;--show-flags;U+0062,U+0063;[b=0+520|c=1+530]
-../fonts/state-other.ttf;--show-flags;U+0062,U+0063,U+0061;[x2=0+700|x3=1+710#1|a=2+510]
+# FæType's own: a piece without the listed glyph skips the subtable (U5)
+../fonts/state-other.ttf;--show-flags;U+0062,U+0063,U+0061;[x2=0+700|x3=1+710#1|a=2+510#1]
 # [R4] a listed glyph that does nothing in the start state does not start the subtable
 ../fonts/state-idle.ttf;;U+0061,U+0063;[a=0+510|c=1+530]
 ../fonts/state-idle.ttf;;U+0062,U+0063;[b=0+520|x3=1+710]

@@ -192,7 +192,7 @@ impl Morx {
                     let Some(tables) = Tables::read(machine.kind, content, self.glyphs) else {
                         continue;
                     };
-                    let run = Run {
+                    let mut run = Run {
                         machine,
                         tables,
                         sieves: subtable.sieves,
@@ -206,6 +206,7 @@ impl Morx {
                     if !run.wakes() {
                         continue;
                     }
+                    run.flag_sleepers();
                     if subtable.is_backwards(shaped) != turned {
                         run.row.turn();
                         turned = !turned;
@@ -750,6 +751,25 @@ impl Run<'_, '_> {
         })
     }
 
+    /// Flags the glyphs on either side that no part of the run cut among them
+    /// would wake for, if the machine does anything there (U5).
+    /// O(glyphs · log class units).
+    fn flag_sleepers(&mut self) {
+        let unlisted = self.machine.roles[usize::from(class::UNLISTED)];
+        if unlisted & role::STARTS == 0 && !self.entry(0, class::END).acts {
+            return;
+        }
+        let starts = |&place: &Place| {
+            let class = self.listed(self.row[place].glyph);
+            class.is_some_and(|class| self.machine.roles[usize::from(class)] & role::STARTS != 0)
+        };
+        let count = self.row.len();
+        let first = (0..count).find(starts).unwrap_or(0);
+        let last = (0..count).rfind(starts).unwrap_or(0);
+        self.row.flag(0..first + 1);
+        self.row.flag(last..count);
+    }
+
     /// The class that the table gives `glyph`, or that a deleted one has (S5,
     /// S6). O(log units).
     fn listed(&self, glyph: u16) -> Option<u16> {
@@ -771,10 +791,16 @@ impl Run<'_, '_> {
         let left = !self.entry(state, class::END).acts;
         // The right side starts on the glyph, in state 0. This machine goes on as
         // that one does if its step leads to where that one starts, or to where
-        // the first step of that one leads.
-        let behind = |step: Entry| (!step.acts).then_some((step.next, step.has(flag::STAY)));
+        // the first step of that one leads, and sets the same up.
+        let setup = match self.machine.kind {
+            Kind::Rearrangement => flag::MARK | flag::LAST,
+            _ => flag::MARK,
+        };
+        let behind =
+            |step: Entry| (!step.acts).then_some((step.next, step.flags & (flag::STAY | setup)));
         let here = behind(step);
-        left && here.is_some() && (here == Some((0, true)) || here == behind(self.entry(0, class)))
+        left && here.is_some()
+            && (here == Some((0, flag::STAY)) || here == behind(self.entry(0, class)))
     }
 
     /// Goes over the row once. A step that stays is charged, and once the work
@@ -853,10 +879,13 @@ impl Run<'_, '_> {
             let [for_marked, for_current] =
                 entry.indices.map(|index| self.tables.substitution(index));
             let value = |table: Option<Values>, glyph| table?.get(glyph);
+            // At the end of the text all depends on whether there is a mark.
+            if entry.indices[0] != NONE || self.place == self.row.len() && entry.acts {
+                self.row.flag(marked..current + 1);
+            }
             if let Some(glyph) = value(for_marked, self.row[marked].glyph)
                 && !self.work.spent()
             {
-                self.row.flag(marked..current + 1);
                 write(self.row, marked, glyph);
             }
             if let Some(glyph) = value(for_current, self.row[current].glyph) {
@@ -886,6 +915,7 @@ impl Run<'_, '_> {
                 break;
             }
             taken -= 1;
+            row.flag(stack[taken].start..place + 1);
             let action = long(actions, 4 * number).filter(|_| self.work.charge(1))?;
             let glyph = i32::from(row[stack[taken].start].glyph);
             // The low 30 bits, with their sign.
@@ -1250,14 +1280,15 @@ mod tests {
 
     #[test]
     fn a_machine_runs_only_if_the_row_can_start_and_finish_it() {
-        // R4: class 1 acts, but only `a` starts it; `b` does nothing in state 0.
+        // R4: class 1 acts, but only `a` starts it; `b` does nothing in state 0. A
+        // piece without `a` would lose what it does (U5).
         let entries = [PASS, [0, 0, NONE, 0], [2, 0, NONE, NONE]];
         let states = ["010020", "010020", "010020"];
         let tables = [("bcd", "YZW")];
         let part = contextual("ab", &states, &entries, &tables);
         all_give(
             std::slice::from_ref(&part),
-            &[("cd", "c0 d1"), ("bcd", "b0 c1 d2"), ("cda", "Z0 W1! a2")],
+            &[("cd", "c0 d1"), ("bcd", "b0 c1 d2"), ("cda", "Z0 W1! a2!")],
         );
         // R6: an `a` that is gone starts nothing.
         all_give(&[mapping("a", "X"), part], &[("acd", "X0 c1 d2")]);
@@ -1362,6 +1393,97 @@ mod tests {
         let states = ["0000102", "0000102", "0100130"];
         let part = contextual("abd", &states, &entries, &[("d", "Y")]);
         all_give(&[part], &[("abd", "a0 b1 Y2!"), ("acd", "a0 c1! d2!")]);
+    }
+
+    /// Random numbers below a bound.
+    fn random(mut state: u64) -> impl FnMut(usize) -> usize {
+        move |bound| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        }
+    }
+
+    /// A machine of a random kind and order over `a` to `c`, so small that states,
+    /// marks and pushes meet often.
+    fn small(below: &mut impl FnMut(usize) -> usize) -> Part {
+        let kind = [REARRANGE, REPLACE, LIGATE, INSERT][below(4)];
+        // The flags that only this kind has, and how many numbers its lists have.
+        let (own, bound) =
+            [(0x000F, 1), (0, 3), (0, 4), (0, 1), (0, 1), (0x0C21, 6)][kind as usize];
+        let mut entries = vec![PASS];
+        for _ in 0..5 {
+            let flags = (below(1 << 16) & below(1 << 16)) as u16 & (0xE000 | own);
+            let next = below(3) as u16;
+            let mut index = || match below(2) {
+                0 if kind != LIGATE => NONE,
+                _ => below(bound) as u16,
+            };
+            entries.push([next, flags, index(), index()]);
+        }
+        let mut digits = || char::from(b"0000012345"[below(10)]);
+        let states: [String; 3] = std::array::from_fn(|_| (0..7).map(|_| digits()).collect());
+        let states = states.each_ref().map(String::as_str);
+        let (kind, body) = match kind {
+            REARRANGE => machine(kind, "abc", &states, &entries, &[]),
+            REPLACE => {
+                let tables = [("abc", "bXc"), ("ab", "c-"), ("ac", "ba")];
+                contextual("abc", &states, &entries, &tables)
+            }
+            LIGATE => {
+                // Each glyph is its own component, by its number.
+                let mut action = |ends| ('a', 97, if ends { LAST } else { [0, STORE][below(2)] });
+                let actions = [false, true, false, true].map(&mut action);
+                let components: Vec<u16> = (0..128).map(|glyph| glyph % 3).collect();
+                ligatures("abc", &states, &entries, &actions, &components, "abXc-ba")
+            }
+            _ => insertion("abc", &states, &entries, "abcXba"),
+        };
+        (kind | (below(8) as u32) << 28, body)
+    }
+
+    #[test]
+    fn a_text_cut_at_safe_breaks_gives_the_glyphs_of_the_whole() {
+        let mut below = random(0x2545_F491_4F6C_DD1D);
+        let (mut breaks, mut safe) = (0, 0);
+        for number in 0..2_000 {
+            let parts: Vec<Part> = (0..=below(2)).map(|_| small(&mut below)).collect();
+            let data = font(&morx(&parts), &[]);
+            let directory = Directory::parse(&data, 0).unwrap();
+            let font = Font::new(&data, &directory);
+            let morx = Morx::check(&font).unwrap();
+            let shaped = [LTR, RTL][below(2)];
+            // Glyphs, clusters and flags of a text that begins at cluster `from`.
+            let shape = |text: &str, from: u32| {
+                let work = Work::of_check(0).share();
+                let mut row = row(text, &work);
+                morx.substitute(&font, "en", shaped, &mut row, &work);
+                leave(&mut row, &mut Vec::new(), shaped == RTL);
+                let one = |place| (name(row[place].glyph), from + row.cluster(place));
+                let glyphs: Vec<_> = (0..row.len()).map(one).collect();
+                (!work.spent()).then(|| (glyphs, row.flags()))
+            };
+            let text: String = (0..2 + below(8))
+                .map(|_| char::from(b"abcabcx"[below(7)]))
+                .collect();
+            let Some((whole, flags)) = shape(&text, 0) else {
+                continue;
+            };
+            let ends = whole.windows(2).zip(&flags[1.min(flags.len())..]);
+            for (pair, flag) in ends.filter(|(pair, _)| pair[0].1 < pair[1].1) {
+                breaks += 1;
+                let cut = pair[1].1;
+                let (left, right) = text.split_at(cut as usize);
+                if let (false, Some(left), Some(right)) = (flag, shape(left, 0), shape(right, cut))
+                {
+                    safe += 1;
+                    let pieces = [left.0, right.0].concat();
+                    assert_eq!(pieces, whole, "{number}: {text} before {cut}");
+                }
+            }
+        }
+        assert!(3 * safe > breaks, "{safe} of {breaks}");
     }
 
     #[test]
@@ -1998,13 +2120,7 @@ mod tests {
 
     #[test]
     fn damaged_tables_and_odd_text_come_to_an_end() {
-        let mut random = 0x9E37_79B9_7F4A_7C15_u64;
-        let mut below = |bound: usize| {
-            random ^= random << 13;
-            random ^= random >> 7;
-            random ^= random << 17;
-            (random % bound as u64) as usize
-        };
+        let mut below = random(0x9E37_79B9_7F4A_7C15);
         let parts = busy();
         let mut counted = 0;
         for _ in 0..2_000 {

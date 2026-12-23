@@ -1,6 +1,8 @@
 # [MC1] without a mark, the first glyph in processing order is the marked one
 ../fonts/contextual-unmarked.ttf;--show-flags;U+0061,U+0063,U+0062;[x1=0+690|c=1+530#1|b=2+520#1]
 ../fonts/contextual-unmarked.ttf;--show-flags;U+0062;[x2=0+700]
+# FæType's own: a piece marks a first glyph of its own (MC7)
+../fonts/contextual-unmarked.ttf;--show-flags;U+0062,U+0061,U+0062;[x2=0+700|a=1+510#1|b=2+520#1]
 ../fonts/contextual-unmarked-back.ttf;--show-flags;U+0062,U+0063,U+0061;[b=0+520|c=1+530#1|x1=2+690#1]
 # [MC2] at the end of the text, an action without a mark does nothing
 ../fonts/contextual-end-unmarked.ttf;--show-flags;U+0062,U+0061;[b=0+520|a=1+510]
@@ -9,6 +11,8 @@
 ../fonts/contextual-same.ttf;;U+0061;[x2=0+700]
 # [C2] a mark ends with its subtable: the next one starts at the first glyph again
 ../fonts/contextual-two.ttf;--show-flags;U+0063,U+0061,U+0062;[x3=0+710|a=1+510#1|b=2+520#1]
+# FæType's own: a piece marks a first glyph of its own (MC7)
+../fonts/contextual-two.ttf;--show-flags;U+0061,U+0062,U+0063,U+0061,U+0062;[x1=0+690|b=1+520#1|c=2+530#1|a=3+510#1|b=4+520#1]
 # [MC4, MC7] the entry's own mark is set after its replacements; the range from the marked glyph is flagged
 ../fonts/contextual-mark-after.ttf;--show-flags;U+0061,U+0061,U+0063,U+0061;[x1=0+690|a=1+510#1|c=2+530|a=3+510]
 ../fonts/contextual-mark-after.ttf;--show-flags;U+0061,U+0061,U+0061;[x1=0+690|x1=1+690#1|a=2+510#1]

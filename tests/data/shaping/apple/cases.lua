@@ -144,7 +144,7 @@ face("state-other", { morx = F.morx { contextual({
   entries = { { 0, 0, NONE, NONE }, { 0, 0, NONE, 0 }, { 2, 0, NONE, NONE } },
 }, { all }) } })
 case("bc", FLAGS)
-case("bca", FLAGS)
+case("bca", FLAGS, "[x2=0+700|x3=1+710#1|a=2+510#1]", "a piece without the listed glyph skips the subtable (U5)")
 note "[R4] a listed glyph that does nothing in the start state does not start the subtable"
 face("state-idle", { morx = F.morx { contextual({
   n = 6, class = { a = 4, b = 5 },
@@ -302,6 +302,7 @@ local unmarked = {
 face("contextual-unmarked", { morx = F.morx { contextual(unmarked, { all }) } })
 case("acb", FLAGS)
 case("b", FLAGS)
+case("bab", FLAGS, "[x2=0+700|a=1+510#1|b=2+520#1]", "a piece marks a first glyph of its own (MC7)")
 face("contextual-unmarked-back", { morx = F.morx { with(contextual(unmarked, { all }), { coverage = BACK }) } })
 case("bca", FLAGS)
 note "[MC2] at the end of the text, an action without a mark does nothing"
@@ -330,6 +331,7 @@ face("contextual-two", { morx = F.morx { contextual({
   entries = { { 0, 0, NONE, NONE }, { 0, 0x8000, NONE, NONE } },
 }, { all }), contextual(unmarked, { all }) } })
 case("cab", FLAGS)
+case("abcab", FLAGS, "[x1=0+690|b=1+520#1|c=2+530#1|a=3+510#1|b=4+520#1]", "a piece marks a first glyph of its own (MC7)")
 note "[MC4, MC7] the entry's own mark is set after its replacements; the range from the marked glyph is flagged"
 face("contextual-mark-after", { morx = F.morx { contextual({
   n = 6, class = { a = 4, b = 5 },

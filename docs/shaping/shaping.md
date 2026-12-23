@@ -223,6 +223,7 @@ Here HarfBuzz's output is not the reference. A comment that begins with
 | Vertical forms (G3) | They are on in a vertical run | `vert` is on there too |
 | A face with `GSUB` and `morx` (T2) | `GSUB` serves it | `GPOS` can then position its glyphs |
 | Which glyphs start or finish a subtable (R4 to R6) | Those that the run holds when its turn comes, for any number of classes | Glyphs that are gone cannot start anything |
+| Breaks near what a machine has marked or pushed, and in pieces that would skip it (U1, U3, U5) | They are flagged | The break is unsafe |
 | Long tags in `ltag` (G1) | They are compared whole | A part of a tag is another tag |
 | Long ranges and stacks (MR4, ML8) | A range of any length is rearranged, and the stack holds every push | The run bounds them |
 | A letter that `morx` deletes before marks placed by outlines (D2) | It belongs to no group, so none is flagged for it | It has left when the marks are placed |
