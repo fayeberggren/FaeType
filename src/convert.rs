@@ -35,7 +35,7 @@ use crate::container::{self, Sfnt};
 use crate::tables::cff::Cff;
 use crate::tables::glyf::{self, Packed};
 use crate::tables::glyph_names::{self, MACINTOSH};
-use crate::tables::{Error, Result, Tag, name, round, u16_at, var};
+use crate::tables::{Error, Result, Tag, layout, name, round, u16_at, var};
 use charstrings::{Charstrings, Drawing};
 use shape::Glyphs;
 use truetype::{Contours, Variations};
@@ -77,6 +77,9 @@ pub enum Loss {
     /// cursor within ligatures, and in Apple's tables also of baselines, optical
     /// bounds, and marks.
     Points,
+    /// Kerning, for the programs that read a `kern` table only beside
+    /// TrueType's outlines, as OpenType has it. The table stays.
+    Kerning,
     /// A signature over the file.
     Signature,
     /// So many glyphs whose contours overlap, in a `CFF ` table.
@@ -104,6 +107,11 @@ impl fmt::Display for Loss {
                 f,
                 "positions tied to points of the outlines are left out, such as the cursor's \
                  within ligatures"
+            ),
+            Loss::Kerning => write!(
+                f,
+                "letters are no longer kerned in browsers and some other programs, which ignore \
+                 the old `kern` table in a font of this kind"
             ),
             Loss::Signature => write!(f, "the digital signature is left out"),
             Loss::Overlaps(count) => write!(
@@ -317,7 +325,22 @@ fn replace<'a>(face: &mut Sfnt<'a>, outlined: &'a Outlined, losses: &mut Vec<Los
     if named_points::forget(face) {
         lose(losses, Loss::Points);
     }
+    if face.version == OPENTYPE && kerned_by_kern(face) {
+        lose(losses, Loss::Kerning);
+    }
     Ok(())
+}
+
+/// Whether the kerning of `face` is in `kern` and not in `GPOS`. O(f) for the
+/// f features of `GPOS`.
+fn kerned_by_kern(face: &Sfnt) -> bool {
+    let kern = Tag::new(b"kern");
+    let gpos = face.tables.get(&Tag::new(b"GPOS"));
+    let gpos = gpos.and_then(|gpos| layout::Table::parse(gpos).ok());
+    let in_gpos = gpos.is_some_and(|gpos| {
+        (0..gpos.feature_count()).any(|index| gpos.feature_tag(index) == Ok(kern))
+    });
+    !in_gpos && face.tables.contains_key(&kern)
 }
 
 /// Adds `loss` to `losses`, or its count to that of one of its kind. O(l) for
@@ -802,6 +825,21 @@ mod tests {
         assert!(super::signed(&header, 1));
         header[5] = 1;
         assert!(!super::signed(&header, 1));
+    }
+
+    #[test]
+    fn kerning_outside_gpos_is_lost_to_some_programs() {
+        let mut face = read(REGULAR).remove(0);
+        let kern = Cow::Owned(vec![0; 4]);
+        face.tables.insert(Tag::new(b"kern"), kern);
+        let losses = |face: &Sfnt, to| {
+            let data = container::write(std::slice::from_ref(face)).unwrap();
+            convert(&data, to).unwrap().losses
+        };
+        assert!(!losses(&face, Outlines::Cff).contains(&Loss::Kerning));
+        face.tables.remove(&Tag::new(b"GPOS"));
+        assert!(losses(&face, Outlines::Cff).contains(&Loss::Kerning));
+        assert_eq!(losses(&face, Outlines::TrueType), []);
     }
 
     #[test]

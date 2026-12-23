@@ -624,6 +624,10 @@ Apple's `bsln`, `lcar`, `opbd`, and `kerx` attachments by points, give the
 number alone. Carets and the first three are left out, and the losses name all
 of them.
 
+**Kerning in `kern`.** OpenType has this table beside TrueType's outlines alone,
+and browsers ignore it in a font with CFF ones. It stays, for the programs that
+read it there, and the losses name it if `GPOS` has no kerning.
+
 **What a variable font cannot keep.** A glyph whose `blend` operands are results
 of other blends is not linear in its regions, one of more than 464 regions passes
 the operands that `CFF2` can blend, and one with many points and regions can pass
