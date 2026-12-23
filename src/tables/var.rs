@@ -179,20 +179,12 @@ impl<'a> Avar<'a> {
         let store = part(store_at).and_then(|data| Store::new(data).ok());
         let rounded: Vec<i32> = coords.iter().copied().map(to_2_14).collect();
         let scalars = store.map_or(Vec::new(), |store| store.scalars(&rounded));
-        let mapped: Vec<i32> = coords
-            .iter()
-            .enumerate()
-            .map(|(axis, &coord)| {
-                let index = match map {
-                    Some(map) => map_index(map, axis as u32),
-                    None => axis as u32,
-                };
-                let delta = 4.0 * store.map_or(0.0, |store| store.delta(index, &scalars));
-                let delta = super::round(delta.clamp(-MOST_DELTA, MOST_DELTA)) as i32;
-                (coord + delta).clamp(-ONE_16_16, ONE_16_16)
-            })
-            .collect();
-        coords.copy_from_slice(&mapped);
+        for (axis, coord) in (0..).zip(coords) {
+            let index = map.map_or(axis, |map| map_index(map, axis));
+            let delta = 4.0 * store.map_or(0.0, |store| store.delta(index, &scalars));
+            let delta = super::round(delta.clamp(-MOST_DELTA, MOST_DELTA)) as i32;
+            *coord = (*coord + delta).clamp(-ONE_16_16, ONE_16_16);
+        }
     }
 }
 
