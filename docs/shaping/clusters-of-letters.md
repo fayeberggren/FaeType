@@ -108,9 +108,7 @@ features change that as follows (`H`):
 | 1 for a range | On in the range as well as where the shaper has it |
 | 0 for a range | Works on features that are on for the whole run, and on the joining forms of [joining scripts](#joining-scripts). Without effect on the glyph-by-glyph features of Indic, Khmer and USE, since the shaper chooses those glyphs later |
 
-A value of 2 or more for the whole run counts as 1 in this table (`F`). For a
-range it turns the feature on as well, but in USE a glyph that `rphf` replaces
-there is then no R.
+A value of 2 or more counts as 1 in this table (`F`).
 
 One exception, the word forms of [USE](#word-forms-in-scripts-that-do-not-join):
 one with a value for the whole run is on everywhere, and the others go by place.
@@ -791,8 +789,9 @@ is *broken*, and gets a circle.
 **What features change.** `rphf` is on at the first glyph if that is an R, and
 otherwise at the first three, a circle included. `pref` is on at all.
 
-- The first of the syllable's leading glyphs with `rphf` on that `rphf`
-  replaced, in whatever way, becomes an R.
+- The first glyph of a syllable that `rphf` replaced, in whatever way, becomes an
+  R, whoever turned the feature on there. (`F` where a caller asks for `rphf` on
+  a range.)
 - The first glyph that `pref` replaced becomes a VPre.
 
 **Order.** In *letter*, *symbol* and *broken* syllables, in the arrangement

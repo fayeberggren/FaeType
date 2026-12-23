@@ -158,31 +158,26 @@ fn forget(job: &mut Job) {
 
 /// Behind `rphf`: the first glyph that it replaced is a repha. O(glyphs).
 fn find_repha(job: &mut Job) {
-    let rphf = switches(job, &[b"rphf"]);
-    find(job, rphf, kind::R);
+    find(job, kind::R);
     forget(job);
 }
 
 /// Behind `pref`: the first glyph that it replaced is a vowel sign before the
 /// base. O(glyphs).
 fn find_vowel(job: &mut Job) {
-    find(job, 0, kind::VPRE);
+    find(job, kind::VPRE);
 }
 
 /// Gives the first glyph of each syllable that the last stage replaced the kind
-/// `becomes`, if the switches `on` are on at all glyphs up to it. O(glyphs).
-fn find(job: &mut Job, on: u32, becomes: u8) {
+/// `becomes`. O(glyphs).
+fn find(job: &mut Job, becomes: u8) {
     let replaced = |row: &Row, place: Place| row[place].is(history::REPLACED);
     if !(job.row.stretch()).any(|place| replaced(&job.row, place)) {
         return;
     }
-    syllables(job, &ALL, |job, places| {
-        let row = &mut job.row;
-        let found = places
-            .take_while(|&place| row[place].switches & on == on)
-            .find(|&place| replaced(row, place));
-        if let Some(place) = found {
-            row.set_kind(place, becomes, 0);
+    syllables(job, &ALL, |job, mut places| {
+        if let Some(place) = places.find(|&place| replaced(&job.row, place)) {
+            job.row.set_kind(place, becomes, 0);
         }
     });
 }

@@ -187,6 +187,11 @@ case("u1B13 u1B44 u1B13", SHORT)
 face("use-pref-stop", { GSUB = as("bali", F.layout({ { "pref", 0 } },
   { { F.chain(6, { "u1B44" }, { "u1B13" }, {}, { { 0, 1 } }) }, { F.single { u1B13 = "x1" } } })) })
 case("u1B13 u1B44 u1B13", SHORT)
+note "Moves of USE: a vowel sign that a caller's rphf replaced is an R, which stays where it is"
+face("use-rphf-range", { GSUB = as("bali", F.layout({ { "rphf", 0 } }, { { F.single { u1B3E = "x1" } } })) })
+case("u1B13 u1B44 u1B13 u1B3E", SHORT .. "--features=rphf[2:3]")
+case("u1B13 u1B44 u1B13 u1B44 u1B13 u1B3E", SHORT .. "--features=rphf[4:5]", "[u1B13=0|u1B44=0|u1B13=2|u1B44=2|u1B13=4|x1=4]",
+  "it is an R whoever turned rphf on there")
 note "Moves of USE: a later piece stays where it is, also once it has taken a mark"
 face("use-piece-with-mark", { GDEF = F.gdef { [1] = "u1B13 x1 x2", [3] = "u1B3E" },
   GSUB = as("bali", F.layout({ { "ccmp", 0 }, { "blwf", 2 } },
