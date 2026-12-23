@@ -518,8 +518,8 @@ Otherwise they stay, and hold the [base](#the-base).
 the second arrangement, and no word goes on before it. A word goes on when the
 glyph before, as its own syllable's features leave it (`F`), is a letter, a mark
 or a format character (general categories L, M and Cf). For the run's first glyph
-the character before its cluster in the text counts, which from left to right is
-the nearest context.
+the character before its cluster in the text counts. From left to right that is
+the one before the run, and from right to left mostly one of the run (`F`).
 
 | Before the syllable | `init` | Flag |
 |---|---|---|
