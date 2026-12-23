@@ -1698,18 +1698,14 @@ impl FaceInstance {
         scratch: &mut Scratch,
         lines: &mut Vec<Line>,
     ) -> Option<GlyphRaster> {
-        match self.raster_lines(glyph, size, phase, mode, scratch, lines) {
-            Err(_) if glyph != 0 => self
-                .raster_lines(0, size, phase, mode, scratch, lines)
-                .unwrap_or(None),
-            drawn => drawn.unwrap_or(None),
-        }
+        let transform = self.placed(size, phase, false);
+        self.raster_under(glyph, size, transform, mode, scratch, lines)
     }
 
-    /// [`FaceInstance::raster`] of `glyph` alone: an error, logged once per
-    /// face, with `lines` as it was, where that draws `.notdef` in its
-    /// place. O(as for [`FaceInstance::raster`]).
-    pub(crate) fn raster_lines(
+    /// [`FaceInstance::raster`] of the glyph turned a quarter clockwise about
+    /// its pen, as a Latin word in a vertical line is: what lies above the
+    /// pen lies right of it. O(as for it).
+    pub fn turned_raster(
         &self,
         glyph: u16,
         size: f32,
@@ -1717,12 +1713,55 @@ impl FaceInstance {
         mode: Mode,
         scratch: &mut Scratch,
         lines: &mut Vec<Line>,
+    ) -> Option<GlyphRaster> {
+        let transform = self.placed(size, phase, true);
+        self.raster_under(glyph, size, transform, mode, scratch, lines)
+    }
+
+    /// The transform from font units to device pixels at `size` pixels per
+    /// em, the pen at (`x`, `y`), where `turned` a quarter clockwise about it.
+    /// O(1).
+    pub(crate) fn placed(&self, size: f32, [x, y]: [f32; 2], turned: bool) -> Transform {
+        let scale = size / f32::from(self.0.face.head.units_per_em);
+        match turned {
+            true => [0.0, scale, scale, 0.0, x, y],
+            false => [scale, 0.0, 0.0, -scale, x, y],
+        }
+    }
+
+    /// [`FaceInstance::raster`] under `transform`, from font units to device
+    /// pixels at `size` ([`FaceInstance::placed`]). O(as for it).
+    fn raster_under(
+        &self,
+        glyph: u16,
+        size: f32,
+        transform: Transform,
+        mode: Mode,
+        scratch: &mut Scratch,
+        lines: &mut Vec<Line>,
+    ) -> Option<GlyphRaster> {
+        match self.raster_lines(glyph, size, transform, mode, scratch, lines) {
+            Err(_) if glyph != 0 => self
+                .raster_lines(0, size, transform, mode, scratch, lines)
+                .unwrap_or(None),
+            drawn => drawn.unwrap_or(None),
+        }
+    }
+
+    /// [`FaceInstance::raster_under`] of `glyph` alone: an error, logged once
+    /// per face, with `lines` as it was, where that draws `.notdef` in its
+    /// place. O(as for [`FaceInstance::raster`]).
+    pub(crate) fn raster_lines(
+        &self,
+        glyph: u16,
+        size: f32,
+        transform: Transform,
+        mode: Mode,
+        scratch: &mut Scratch,
+        lines: &mut Vec<Line>,
     ) -> Result<Option<GlyphRaster>> {
         let start = lines.len();
         scratch.tiling.clear();
-        let face = &self.0.face;
-        let scale = size / f32::from(face.head.units_per_em);
-        let transform = [scale, 0.0, 0.0, -scale, phase[0], phase[1]];
         let mut polygons = std::mem::take(&mut scratch.polygons);
         polygons.clear();
         let flattened = max_flattened(size);
@@ -1739,7 +1778,7 @@ impl FaceInstance {
         scratch.polygons = polygons;
         drawn.inspect_err(|&error| {
             lines.truncate(start);
-            face.log_once(glyph, error);
+            self.0.face.log_once(glyph, error);
         })
     }
 
@@ -2729,8 +2768,9 @@ pub mod tests {
         let mut polygons = Polygons::default();
         assert!(face.polygons(2, at, &mut scratch, &mut polygons).is_ok());
         let mut lines = Vec::new();
+        let placed = face.placed(16.0, [0.0, 0.0], false);
         assert_eq!(
-            face.raster_lines(2, 16.0, [0.0, 0.0], Mode::None, &mut scratch, &mut lines),
+            face.raster_lines(2, 16.0, placed, Mode::None, &mut scratch, &mut lines),
             Err(Error::Limit("flattened points"))
         );
         // The raster draws .notdef's square in its place.
@@ -2888,7 +2928,7 @@ pub mod tests {
             let drawn = instance.raster_lines(
                 glyph,
                 size,
-                [0.0, 0.0],
+                instance.placed(size, [0.0, 0.0], false),
                 Mode::None,
                 &mut scratch,
                 &mut lines,

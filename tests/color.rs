@@ -1747,6 +1747,7 @@ fn atlas(data: &Path, report: &mut Report) -> Vec<String> {
     let style = GlyphStyle {
         size: 80,
         phase: 1 | 2 << 2,
+        turned: false,
         fit: faetype::fit::Mode::None,
         palette: 0,
         foreground: FOREGROUND,

@@ -44,6 +44,9 @@ pub struct GlyphStyle {
     /// right (bits 0 and 1) and down (bits 2 and 3); the higher bits are
     /// ignored.
     pub phase: u8,
+    /// Whether the glyph is turned a quarter clockwise about its pen, as
+    /// a Latin word in a vertical line is.
+    pub turned: bool,
     /// How outlines are grid-fitted.
     pub fit: Mode,
     /// The CPAL palette of colour glyphs, palette 0 for one past the
@@ -57,6 +60,12 @@ pub struct GlyphStyle {
 }
 
 impl GlyphStyle {
+    /// Its [`phase`](GlyphStyle::phase) as its keys have it, with bit 4 for
+    /// a turned glyph. O(1).
+    fn key_phase(&self) -> u8 {
+        self.phase & 15 | u8::from(self.turned) << 4
+    }
+
     /// The key of `glyph`'s colour picture in this style, with the text's
     /// colour when the picture reads it. O(1).
     fn color_key(&self, instance: &FaceInstance, glyph: u16, reads_foreground: bool) -> Key {
@@ -65,7 +74,7 @@ impl GlyphStyle {
             instance: instance.clone(),
             glyph,
             size: self.size,
-            phase: self.phase & 15,
+            phase: self.key_phase(),
             palette: self.palette,
             foreground: foreground.map(|color| color.map(f32::to_bits)),
         }
@@ -160,17 +169,60 @@ impl Formats {
     }
 }
 
+/// Whether the glyph of a key's `phase` is turned.
+fn is_turned(phase: u8) -> bool {
+    phase >> 4 != 0
+}
+
 /// The pen's offset from its whole pixel that `phase` (bits 0 to 3 of a
 /// key's) stands for, in pixels. O(1).
 fn offset(phase: u8) -> [f32; 2] {
     [f32::from(phase & 3) / 4.0, f32::from(phase >> 2 & 3) / 4.0]
 }
 
+/// The pen's offset at which a picture is drawn upright for `phase`: that of
+/// `phase`, or the one that [`turn`] brings to it. O(1).
+fn picture_offset(phase: u8) -> [f32; 2] {
+    match offset(phase) {
+        [x, y] if is_turned(phase) => [y, (1.0 - x).fract()],
+        offset => offset,
+    }
+}
+
+/// `image`, drawn at [`picture_offset`], as `phase` asks for it: where it is
+/// turned, its row y becomes the column y from the right. O(p) for its p
+/// pixels.
+fn turn(image: Image, phase: u8) -> Image {
+    if !is_turned(phase) {
+        return image;
+    }
+    let (width, height) = (image.width as usize, image.height as usize);
+    let texel = image.pixels.len() / (width * height).max(1);
+    let mut pixels = Vec::with_capacity(image.pixels.len());
+    for x in 0..width {
+        for y in (0..height).rev() {
+            let at = (y * width + x) * texel;
+            pixels.extend_from_slice(&image.pixels[at..at + texel]);
+        }
+    }
+    // The pixels below the pen's own row end up left of its column, which is
+    // the next one where the two offsets add up to a pixel.
+    let column = i32::from(phase & 3 != 0);
+    let [x, y] = image.origin;
+    Image {
+        width: image.height,
+        height: image.width,
+        origin: [column - y - image.height as i32, x],
+        pixels,
+        ..image
+    }
+}
+
 /// Where a bitmap `left` pixels right of the pen and `top` above it starts
-/// from the pen's whole pixel, at `phase`: the whole pixel nearest its
-/// position. O(1).
+/// from the pen's whole pixel, at `phase` before it is [turned](turn): the
+/// whole pixel nearest its position. O(1).
 fn bitmap_origin(phase: u8, left: f32, top: f32) -> [i32; 2] {
-    let [x, y] = offset(phase);
+    let [x, y] = picture_offset(phase);
     [(x + left).round() as i32, (y - top).round() as i32]
 }
 
@@ -220,11 +272,12 @@ impl GlyphCache {
         let embedded = style.embedded_bitmap.0
             && style.size.is_multiple_of(4)
             && formats.ebdt.get(ppem as usize) == Some(&true);
+        let phase = style.key_phase();
         let coverage = |glyph| Key::Glyph {
             instance: instance.clone(),
             glyph,
             size: style.size,
-            phase: style.phase & 15,
+            phase,
             fit: style.fit,
             embedded,
         };
@@ -298,6 +351,7 @@ impl GlyphCache {
                     origin: bitmap_origin(*phase, b.left as f32, b.top as f32),
                     pixels: b.coverage,
                 };
+                let image = turn(image, *phase);
                 return self.place(key, image, create);
             }
         }
@@ -323,9 +377,10 @@ impl GlyphCache {
     ) -> Result<Drawn, Option<u16>> {
         #[cfg(test)]
         tests::RENDERS.with(|renders| renders.set(renders.get() + 1));
+        let phase = style.key_phase();
         let color_style = color::Style {
             size: style.size as f32 / 4.0,
-            phase: offset(style.phase),
+            phase: picture_offset(phase),
             palette: style.palette,
             foreground: style.foreground,
         };
@@ -340,18 +395,18 @@ impl GlyphCache {
                     pixels: p.picture.pixels,
                 };
                 let key = style.color_key(instance, glyph, p.reads_foreground);
-                return Ok(self.place(key, image, create));
+                return Ok(self.place(key, turn(image, phase), create));
             }
             Ok(Rendered::Bitmap(b)) => {
                 let image = Image {
                     kind: Kind::Color,
                     width: b.width,
                     height: b.height,
-                    origin: bitmap_origin(style.phase, b.left, b.top),
+                    origin: bitmap_origin(phase, b.left, b.top),
                     pixels: b.pixels,
                 };
                 let key = style.color_key(instance, glyph, false);
-                return Ok(self.place(key, image, create));
+                return Ok(self.place(key, turn(image, phase), create));
             }
             Ok(Rendered::Nothing) => None,
             Ok(Rendered::Notdef) => Some(0),
@@ -424,7 +479,8 @@ impl GlyphCache {
         let size = *size as f32 / 4.0;
         #[cfg(test)]
         tests::RASTERS.with(|rasters| rasters.set(rasters.get() + 1));
-        let drawn = instance.raster_lines(*glyph, size, offset(*phase), *fit, scratch, lines);
+        let placed = instance.placed(size, offset(*phase), is_turned(*phase));
+        let drawn = instance.raster_lines(*glyph, size, placed, *fit, scratch, lines);
         let refused = drawn.is_err() && *glyph != 0;
         let Ok(Some(drawn)) = drawn else {
             self.remember(outline.0.clone(), refused.then_some(0));

@@ -381,9 +381,19 @@ fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
                     })?;
                 }
             }
-            if let Some(raster) =
-                instance.raster(glyph, size, phase, mode, &mut scratch, &mut lines)
-            {
+            let raster = match glyph % 4 {
+                0 | 1 => FaceInstance::raster,
+                _ => FaceInstance::turned_raster,
+            };
+            if let Some(raster) = raster(
+                &instance,
+                glyph,
+                size,
+                phase,
+                mode,
+                &mut scratch,
+                &mut lines,
+            ) {
                 let factor = if raster.overlap {
                     SUPERSAMPLE as i32
                 } else {

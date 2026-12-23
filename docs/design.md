@@ -1685,6 +1685,10 @@ horizontal phases of that offset. Text at a fractional vertical position, such
 as in a slide animation, has 4 vertical phases too. Laid-out text sits on whole
 device rows.
 
+A glyph that a vertical line turns a quarter clockwise is the same outline,
+fitted as when it stands upright, under a transform that swaps the axes
+(`FaceInstance::turned_raster`). So its coverage is the upright glyph's, turned.
+
 The raster is axis-aligned, and its key holds no transform. A caller that
 animates scale draws through an offscreen layer. A rotation or skew samples the
 entry bilinearly through the instance's transform.
@@ -2307,7 +2311,7 @@ emoji at 20, 32, and 64 px fill 91 %.
 
 | Entry | Key |
 |---|---|
-| Every glyph | The face instance (the face and a hash of the normalised coordinates), the glyph ID, the size in 1/4 px, and the subpixel phase |
+| Every glyph | The face instance (the face and a hash of the normalised coordinates), the glyph ID, the size in 1/4 px, the subpixel phase, and whether the glyph is turned a quarter clockwise |
 | A coverage glyph, also | The grid-fitting mode, and whether the face's EBDT strike of exactly that size replaces outlines |
 | A colour glyph, also | The palette of the `CPAL` table and, when its picture reads it ([Colour glyphs](#colour-glyphs)), the text colour's bits |
 | A filled path | A hash of its segments, the fill rule, and the device scale |
@@ -2343,6 +2347,10 @@ On a miss it draws the first of these that the glyph has:
 | A colour presentation | An RGBA8 entry, keyed by the text colour only when the picture reads it. A colour bitmap is placed at the whole pixel nearest its position |
 | A bitmap of the EBDT strike, where embedded bitmaps replace outlines at exactly the size | An R8 entry, placed likewise |
 | An outline | It is reported to the caller, who finds it in the [shared cache](#shared-cache) by its key, or has `GlyphCache::outline` turn it into lines for a new entry |
+
+A turned glyph's picture or bitmap is drawn upright, at the subpixel phase that
+a quarter turn brings to the asked one, and its pixels are turned in O(p) for p
+pixels.
 
 **Exceptions:**
 
@@ -3527,6 +3535,9 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   EBDT bitmaps draw through the atlas exactly as rendered directly, both when
   inserted and when found a frame later. A picture or outline past an entry
   draws on its own.
+- **Atlas, turned glyphs:** outlines, colour glyphs of each format, and EBDT
+  bitmaps, turned, are the upright ones turned, at each of the 16 phases:
+  pictures bit for bit, outlines within 2/255 of coverage.
 - **Atlas, keys:** keys tell apart the text colours that a picture reads,
   sizes, phases, palettes, fitting modes, and the embedded-bitmap setting. A
   caller's SVG picture is found by its key. A table crowded by colliding keys

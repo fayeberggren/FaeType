@@ -5,6 +5,7 @@
 //! around the entries a frame draws.
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::*;
@@ -240,6 +241,7 @@ fn style(size: u32, phase: u8) -> GlyphStyle {
     GlyphStyle {
         size,
         phase,
+        turned: false,
         fit: Mode::None,
         palette: 0,
         foreground: FOREGROUND,
@@ -506,6 +508,75 @@ fn a_picture_that_the_text_colour_leaves_clear_draws_in_another() {
             [false, false, true],
             "{body}"
         );
+    }
+}
+
+/// The texels of `shown` that show anything, by their pixel from the pen's.
+fn texels(shown: &Shown) -> BTreeMap<[i32; 2], Vec<u8>> {
+    let size = shown.texels.len() / (shown.width * shown.height) as usize;
+    let texels = shown.texels.chunks(size).enumerate();
+    let placed = texels.map(|(at, texel)| {
+        let (x, y) = (at as u32 % shown.width, at as u32 / shown.width);
+        let [left, top] = shown.origin;
+        ([left + x as i32, top + y as i32], texel.to_vec())
+    });
+    placed
+        .filter(|(_, texel)| texel.iter().any(|&value| value > 0))
+        .collect()
+}
+
+/// A turned glyph's pixels are those it has upright, a quarter turn
+/// clockwise about the pen: a pixel `y` above the pen's row lies as far right
+/// of its column, in every format. An outline's flattening, rounded in the
+/// other direction, may differ by a step of its grid.
+#[test]
+fn turned_glyphs_are_upright_ones_turned() {
+    let latin = FaceInstance::new(crate::test_fonts::bundled()[2].clone(), &[]);
+    let g = latin.glyph('g').unwrap();
+    let faces: [(FaceInstance, u16, u32, u8); 8] = [
+        (colr_face(), 1, 81, 0),
+        (colr_face(), 3, 40, 0),
+        (svg_face(), 1, 97, 0),
+        (cbdt(), 1, 80, 0),
+        (cbdt(), 1, 120, 0),
+        (sbix(), 1, 122, 0),
+        (ebdt(), 2, 48, 0),
+        (latin, g, 74, 2),
+    ];
+    let mut pages = Pages::new([8, 4]);
+    for (face, glyph, size, tolerance) in faces {
+        for phase in 0..16u8 {
+            let (x, y) = (phase & 3, phase >> 2);
+            pages.begin_frame();
+            let turned = GlyphStyle {
+                turned: true,
+                ..style(size, phase)
+            };
+            let turned = pages.draw(&face, glyph, &turned).unwrap();
+            // The upright pen lies y right of its pixel, and x above the next.
+            let upright = style(size, y | ((4 - x) % 4) << 2);
+            let upright = pages.draw(&face, glyph, &upright).unwrap();
+            assert_ne!(turned.slot, upright.slot);
+            assert_eq!(turned.kind, upright.kind);
+            let next = i32::from(x > 0);
+            let expected: BTreeMap<[i32; 2], Vec<u8>> = texels(&upright)
+                .into_iter()
+                .map(|([right, down], texel)| ([next - 1 - down, right], texel))
+                .collect();
+            let shown = texels(&turned);
+            if tolerance == 0 {
+                assert_eq!(shown, expected, "glyph {glyph} at {size}, {phase}");
+                continue;
+            }
+            for at in shown.keys().chain(expected.keys()) {
+                let value = |of: &BTreeMap<_, Vec<u8>>| of.get(at).map_or(0, |texel| texel[0]);
+                let (shown, expected) = (value(&shown), value(&expected));
+                assert!(
+                    shown.abs_diff(expected) <= tolerance,
+                    "{at:?} at {phase}: {shown}, {expected}"
+                );
+            }
+        }
     }
 }
 

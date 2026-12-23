@@ -107,7 +107,8 @@ pub enum Key {
     Stroke { stroke: Stroked, scale: u32 },
     /// Coverage glyph `glyph` of `instance` at `size` quarter device
     /// pixels per em, its pen `phase` quarter pixels right of (bits 0
-    /// and 1) and below (bits 2 and 3) a whole pixel, grid-fitted under
+    /// and 1) and below (bits 2 and 3) a whole pixel, turned a quarter
+    /// clockwise about it (bit 4) or not, grid-fitted under
     /// `fit`; `embedded` when the face's `EBDT` strike of exactly that
     /// size replaces outlines ([`crate::bitmap::EmbeddedBitmap`]), so the
     /// coverage is the strike's bitmap where the strike holds the glyph.
