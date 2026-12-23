@@ -114,13 +114,15 @@ impl Style {
 ///
 /// It stands on the alphabetic baseline of the text around it. In a vertical
 /// line, along which its width runs, it stands on the central one, so one whose
-/// ascent and descent are equal is centred. Its line is at least as high as it
-/// and as the text of its span's style would be. A line may break on either side
-/// of it, but not before a closing bracket or a comma, and not beside a word
-/// joiner (U+2060) or a no-break space (UAX #14, class CB). It takes part in the
-/// rest as a character does: reordering, as a neutral one (UAX #9),
-/// justification, letter spacing, an ellipsis, which hides it whole, cursors,
-/// and edits.
+/// ascent and descent are equal is centred. A picture that is upright on the page
+/// takes its height as the width, and half its width as each of the other two.
+///
+/// Its line is at least as high as it and as the text of its span's style would
+/// be. A line may break on either side of it, but not before a closing bracket or
+/// a comma, and not beside a word joiner (U+2060) or a no-break space (UAX #14,
+/// class CB). It takes part in the rest as a character does: reordering, as a
+/// neutral one (UAX #9), justification, letter spacing, an ellipsis, which hides
+/// it whole, cursors, and edits.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct InlineBox {
     pub width: f32,
@@ -243,7 +245,9 @@ impl Default for ParagraphStyle {
 /// and y across them, from the side that is on the page's right, and
 /// [`ParagraphLayout::to_page`] turns a place. So an underline lies below the
 /// baseline, `Align::Left` is the page's top, and text drawn, decorated, and
-/// selected through `to_page` is so in any writing mode.
+/// selected through `to_page` is so in any writing mode. Below is the page's
+/// left. Japanese, Korean, and Mongolian have the underline on the right, above
+/// the text.
 #[derive(Clone, Debug)]
 pub struct ParagraphLayout {
     writing_mode: WritingMode,

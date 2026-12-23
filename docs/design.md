@@ -1301,7 +1301,9 @@ clockwise. In all that a layout gives and takes, x runs along the lines and y
 across them, from their over side, which is on the page's right in both modes.
 So lines break, reorder, align, and justify as horizontal ones do, tabs, the
 ellipsis, carets, and hits are found alike, and an underline lies below the
-baseline.
+baseline, on the page's left. Japanese, Korean, and Mongolian have it on the
+right (CSS Text Decoration 3, Appendix B), so for them you draw it above the text
+of the layout.
 
 | | On the page |
 |---|---|
@@ -1864,7 +1866,7 @@ The glyph's outline is taken at the instance's coordinates, grid-fitted by its
 mode, and moved to device space with its subpixel offset. There are 4
 horizontal phases of that offset. Text at a fractional vertical position, such
 as in a slide animation, has 4 vertical phases too. Laid-out text sits on whole
-device rows.
+device rows, and in vertical lines on whole columns, with the 4 vertical phases.
 
 A glyph that a [vertical line](#vertical-text) turns a quarter clockwise is the
 same outline, fitted as when it stands upright, under a transform that swaps the
