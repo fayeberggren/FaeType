@@ -592,6 +592,29 @@ fn a_separator_behind_a_hidden_character_draws_nothing() {
 }
 
 #[test]
+fn a_space_behind_a_hidden_character_hangs_and_widens() {
+    let face = ligature_face(&['\u{5d0}'], &[1; 60], None);
+    for hidden in ["", "\u{200f}", "\u{200f}\u{ad}"] {
+        let text = format!("\u{5d0}{hidden} \u{5d0} \u{5d0}");
+        let widths = |max_width, align| -> Vec<f32> {
+            let spans = [StyleSpan {
+                range: 0..text.len(),
+                style: style(&[&face], 10.0),
+            }];
+            let flow = ParagraphStyle {
+                max_width,
+                align,
+                ..ParagraphStyle::default()
+            };
+            let layout = ParagraphLayout::new(&mut ShapeCache::new(), &text, &spans, &flow);
+            layout.lines().map(|line| line.content_width()).collect()
+        };
+        assert_eq!(widths(5.0, Align::Start), [5.0; 3], "{text:?}");
+        assert_eq!(widths(17.0, Align::Justify), [17.0, 5.0], "{text:?}");
+    }
+}
+
+#[test]
 fn a_line_that_overflows_once_the_work_is_spent_says_so() {
     // Sixty letters draw as one as wide as each, so a line of a few of them
     // that ends inside another has room by its own advance alone, and takes

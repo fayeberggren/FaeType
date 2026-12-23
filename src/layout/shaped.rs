@@ -813,29 +813,29 @@ pub(super) fn is_hidden(text: &str) -> bool {
 
 /// The kind and the justification class of a cluster of characters `text`,
 /// in an item at its paragraph's embedding level (`at_level`) or not: hidden, a
-/// separator, among characters that shaping hides or alone, white space that
-/// hangs ([`hanging_space`]), or content; and widened around it where any
-/// character is of a block script, else after it where its first separates
-/// words. O(text).
+/// separator or white space that hangs ([`hanging_space`]), among characters
+/// that shaping hides or alone, or content; and widened around it where any
+/// character is of a block script, else after it where the first that isn't
+/// hidden separates words. O(text).
 fn classify(text: &str, at_level: bool) -> (Kind, Widens) {
-    let (mut breaks, mut hangs, mut hidden, mut block) = (true, true, true, false);
+    let (mut breaks, mut hangs, mut first, mut block) = (true, true, None, false);
     for c in text.chars() {
         let properties = props::get(c);
         let hides = properties.default_ignorable && is_default_ignorable(u32::from(c));
         breaks &= hides || is_break(properties);
-        hangs &= hanging_space(c, properties, at_level);
-        hidden &= hides;
+        hangs &= hides || hanging_space(c, properties, at_level);
+        first = first.or((!hides).then_some(c));
         block |= is_block(properties);
     }
-    let kind = match (hidden, breaks, hangs) {
-        (true, ..) => Kind::Hidden,
+    let kind = match (first, breaks, hangs) {
+        (None, ..) => Kind::Hidden,
         (_, true, _) => Kind::Break,
         (.., true) => Kind::Space,
         _ => Kind::Content,
     };
     let widens = if block {
         Widens::Around
-    } else if text.chars().next().is_some_and(is_word_separator) {
+    } else if first.is_some_and(is_word_separator) {
         Widens::After
     } else {
         Widens::Nowhere
