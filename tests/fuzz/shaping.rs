@@ -1,16 +1,13 @@
 //! Random runs, which must keep what `faetype::shape` promises of every run.
 
 use std::ops::Range;
-use std::sync::Arc;
 
 use faetype::face::FaceInstance;
-use faetype::shape::{
-    CONTEXT, Direction, Feature, Run, ShapeCache, ShapedGlyph, native_direction, shape,
-    shape_holding,
-};
+use faetype::shape::{CONTEXT, Direction, Run, ShapeCache, ShapedGlyph, native_direction, shape};
 use faetype::unicode::props::GeneralCategory::Nd;
 use faetype::unicode::props::{self, Script};
 
+use crate::again::{again, breaks, cut};
 use crate::counter::Counter;
 use crate::fonts::Fonts;
 use crate::random::Random;
@@ -40,21 +37,20 @@ pub fn check(fonts: &Fonts, random: &mut Random) {
         if let Err(why) = sound(&run, &shaped.glyphs) {
             panic!("{why}: {}, {} glyphs", what(), shaped.glyphs.len());
         }
-        let kept = cache.shape(&instance, &run, &features);
-        assert!(*kept == shaped, "through a cache: {}", what());
-        let again = cache.shape(&instance, &run, &features);
-        assert!(Arc::ptr_eq(&kept, &again), "not kept: {}", what());
-        for most in [0, usize::MAX] {
-            let held = shape_holding(most, &instance, &run, &features);
-            assert!(held == shaped, "with {most} bytes learnt: {}", what());
-        }
+        again(&mut cache, &instance, &run, &features, &shaped)
+            .unwrap_or_else(|why| panic!("{why}: {}", what()));
         let (spent, near) = counted(|| shape(&instance, &nearby(&run), &features));
         assert!(near == shaped, "without what is far off: {}", what());
         let units = 65_000 * text[run.range.clone()].chars().count() as u64 + 10_000;
         assert!(spent <= UNIT * units, "{spent} instructions: {}", what());
         let ranges = features.iter().any(|feature| feature.range.is_some());
-        if !ranges && !by_letters(&run) && !font.is_uncut(whole) {
-            cut(random, &instance, &run, &features, &shaped.glyphs)
+        // A run of fewer glyphs than any may have did not meet that limit.
+        let limited = shaped.glyphs.len() >= 10_000;
+        let uncut = ranges || limited || by_letters(&run) || font.is_uncut(whole);
+        let places = breaks(&shaped.glyphs);
+        if !uncut && !places.is_empty() {
+            let at = one(random, &places);
+            cut(&instance, &run, &features, &shaped.glyphs, at)
                 .unwrap_or_else(|why| panic!("{why}: {}", what()));
         }
     }
@@ -172,73 +168,4 @@ fn by_letters(run: &Run) -> bool {
     run.direction == Direction::LeftToRight
         && native_direction(run.script) == Some(Direction::RightToLeft)
         && run.text[run.range.clone()].contains(counts)
-}
-
-/// Whether `run` cut before one of the clusters that a line can begin at gives
-/// `whole`, its glyphs, in two pieces. O(what shaping it costs).
-fn cut(
-    random: &mut Random,
-    instance: &FaceInstance,
-    run: &Run,
-    features: &[Feature],
-    whole: &[ShapedGlyph],
-) -> Result<(), String> {
-    // A run with fewer glyphs than any may have did not meet that limit.
-    if whole.len() >= 10_000 {
-        return Ok(());
-    }
-    let first = whole.iter().map(|glyph| glyph.cluster).min();
-    let safe = |glyph: &&ShapedGlyph| !glyph.unsafe_to_break && Some(glyph.cluster) != first;
-    let mut places: Vec<u32> = whole
-        .iter()
-        .filter(safe)
-        .map(|glyph| glyph.cluster)
-        .collect();
-    places.dedup();
-    if places.is_empty() {
-        return Ok(());
-    }
-    let at = one(random, &places);
-    let middle = run.range.start + at as usize;
-    let piece = |range: Range<usize>, more: u32| {
-        let run = Run {
-            range,
-            ..run.clone()
-        };
-        let mut glyphs = shape(instance, &run, features).glyphs;
-        glyphs.iter_mut().for_each(|glyph| glyph.cluster += more);
-        glyphs
-    };
-    let mut pieces = [
-        piece(run.range.start..middle, 0),
-        piece(middle..run.range.end, at),
-    ];
-    if matches!(
-        run.direction,
-        Direction::RightToLeft | Direction::BottomToTop
-    ) {
-        pieces.reverse();
-    }
-    let plain = |glyphs: &[ShapedGlyph]| -> Vec<ShapedGlyph> {
-        let unsafe_to_break = false;
-        let glyphs = glyphs.iter();
-        glyphs
-            .map(|&glyph| ShapedGlyph {
-                unsafe_to_break,
-                ..glyph
-            })
-            .collect()
-    };
-    let (pieces, whole) = (plain(&pieces.concat()), plain(whole));
-    let differ = |index: &usize| pieces.get(*index) != whole.get(*index);
-    if let Some(first) = (0..pieces.len().max(whole.len())).find(differ) {
-        let part = |glyphs: &[ShapedGlyph]| -> Vec<ShapedGlyph> {
-            glyphs.iter().skip(first).take(8).copied().collect()
-        };
-        let (pieces, whole) = (part(&pieces), part(&whole));
-        return Err(format!(
-            "cut before {at}, from glyph {first}: {pieces:?} for {whole:?}"
-        ));
-    }
-    Ok(())
 }

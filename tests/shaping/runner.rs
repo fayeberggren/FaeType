@@ -616,7 +616,7 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str, checked: bool) -> Outcome
     let mut shaped = shape(&instance, &run, &options.features);
     let wrong = checked
         .then(|| super::check(line, &instance, &run, &options.features, &shaped))
-        .flatten();
+        .and_then(Result::err);
     if let Some(mult) = scale {
         let em = |v: i32| ((i64::from(v) * mult + 32768) >> 16) as i32;
         // HarfBuzz rounds a mark's attachment at the scaled size before

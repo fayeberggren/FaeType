@@ -1,15 +1,15 @@
 //! Shaping conformance of `faetype::shape`, on HarfBuzz's test data and on that
 //! of `tests/data/shaping`.
 
+#[path = "../common/again.rs"]
+mod again;
 #[path = "../common/mod.rs"]
 mod common;
 mod runner;
 
-use std::ops::Range;
-use std::sync::Arc;
-
+use again::{again, breaks, cut};
 use faetype::face::FaceInstance;
-use faetype::shape::{Direction, Feature, Run, ShapeCache, ShapedRun, shape, shape_holding};
+use faetype::shape::{Feature, Run, ShapeCache, ShapedRun};
 
 const LONG: &str = "a long syllable, whose letters keep their own clusters here";
 const DOWN: &str =
@@ -121,65 +121,23 @@ const UNCUT: &[&str] = &[
      --direction=ltr;U+0061,U+0031,U+2044,U+0032;",
 ];
 
-/// Cuts the run before each cluster without the flag and shapes both pieces
-/// (`Breaking lines`), asks a cache for it twice, and shapes it with all that a
-/// run can keep and with nothing. O(clusters × shaping).
+/// Shapes the run again in other ways ([`again`]), and in two pieces, cut before
+/// each cluster without the flag (`Breaking lines`). O(clusters × shaping).
 fn check(
     line: &str,
     instance: &FaceInstance,
     run: &Run,
     features: &[Feature],
     shaped: &ShapedRun,
-) -> Option<String> {
-    let mut cache = ShapeCache::new();
-    let kept = cache.shape(instance, run, features);
-    if *kept != *shaped || !Arc::ptr_eq(&kept, &cache.shape(instance, run, features)) {
-        return Some("the cache gives another result".into());
-    }
-    for most in [0, usize::MAX] {
-        if shape_holding(most, instance, run, features) != *shaped {
-            return Some(format!("with {most} bytes kept the result is another"));
-        }
-    }
+) -> Result<(), String> {
+    again(&mut ShapeCache::new(), instance, run, features, shaped)?;
     if features.iter().any(|feature| feature.range.is_some())
         || UNCUT.iter().any(|start| line.starts_with(start))
     {
-        return None;
+        return Ok(());
     }
-    let first = shaped.glyphs.iter().map(|glyph| glyph.cluster).min()?;
-    let mut whole = shaped.glyphs.clone();
-    whole
-        .iter_mut()
-        .for_each(|glyph| glyph.unsafe_to_break = false);
-    for cluster in shaped.glyphs.chunk_by(|a, b| a.cluster == b.cluster) {
-        let at = cluster[0].cluster;
-        if cluster[0].unsafe_to_break || at == first {
-            continue;
-        }
-        let middle = run.range.start + at as usize;
-        let piece = |range: Range<usize>, more: u32| {
-            let run = Run {
-                range,
-                ..run.clone()
-            };
-            let mut glyphs = shape(instance, &run, features).glyphs;
-            for glyph in &mut glyphs {
-                glyph.unsafe_to_break = false;
-                glyph.cluster += more;
-            }
-            glyphs
-        };
-        let left = piece(run.range.start..middle, 0);
-        let right = piece(middle..run.range.end, at);
-        let pieces = match run.direction {
-            Direction::LeftToRight | Direction::TopToBottom => [left, right].concat(),
-            Direction::RightToLeft | Direction::BottomToTop => [right, left].concat(),
-        };
-        if pieces != whole {
-            return Some(format!("breaks before {at}: {pieces:?} for {whole:?}"));
-        }
-    }
-    None
+    let mut places = breaks(&shaped.glyphs).into_iter();
+    places.try_for_each(|at| cut(instance, run, features, &shaped.glyphs, at))
 }
 
 fn main() -> std::process::ExitCode {

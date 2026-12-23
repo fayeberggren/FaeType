@@ -14,6 +14,8 @@
 //! runs iteration 17 of the layouts, and a wider range past the suite's own
 //! looks for new failures.
 
+#[path = "../common/again.rs"]
+mod again;
 /// Fonts of tables made in code, of which outlines need a part.
 #[allow(dead_code)]
 #[path = "../hostile/font.rs"]
