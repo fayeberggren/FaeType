@@ -551,6 +551,12 @@ impl Face {
         self.bytes(&self.tables.hvar).map(var::Metrics::checked)
     }
 
+    /// `VVAR`, checked when the face opened. O(1).
+    fn vvar(&self) -> Option<var::Origins<'_>> {
+        self.bytes(&self.tables.vvar)
+            .and_then(|table| var::Origins::new(table).ok())
+    }
+
     /// Logs an outline failure once per face.
     fn log_once(&self, glyph: u16, error: Error) {
         if !self.logged.swap(true, Ordering::Relaxed) {
@@ -994,7 +1000,8 @@ impl FaceInstance {
         let mut words = coords.len() + hvar.len() + mvar.len() + cff2.len();
         if self.varied() {
             let base = face.base().and_then(base::variation_store);
-            let stores = [face.gdef_store(), base].into_iter().flatten();
+            let vvar = face.vvar().map(|vvar| vvar.store);
+            let stores = [face.gdef_store(), base, vvar].into_iter().flatten();
             words += 2 * DELTAS + stores.map(|store| store.region_count()).sum::<usize>();
         }
         let fonts = match &face.outlines {
@@ -1200,11 +1207,7 @@ impl FaceInstance {
     /// `VVAR`'s delta of `glyph`'s vertical origin at the instance, 0
     /// without the table. O(as for [`FaceInstance::vertical_origin`]).
     fn origin_delta(&self, glyph: u16) -> f32 {
-        let face = &self.0.face;
-        let vvar = face
-            .bytes(&face.tables.vvar)
-            .and_then(|t| var::Origins::new(t).ok());
-        match vvar {
+        match self.0.face.vvar() {
             Some(vvar) if self.varied() => {
                 let scalars = self
                     .0
@@ -2568,6 +2571,14 @@ mod tests {
         let far = face(vorg.0, vvar(&far, true));
         let ends = [Some(65_535.0), Some(-65_535.0)];
         assert_eq!(origins(&far, 900.0)[..2], ends);
+        // An instance may come to hold a scalar for each region of the store.
+        #[cfg(target_os = "linux")]
+        {
+            let most = |face: &Arc<Face>| {
+                FaceInstance::new(face.clone(), &[(Tag::new(b"wght"), 900.0)]).most_bytes()
+            };
+            assert_eq!(most(&far), most(&mapped) + 2 * size_of::<f32>());
+        }
     }
 
     #[test]
