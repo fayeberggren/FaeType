@@ -778,9 +778,9 @@ impl Source {
     }
 }
 
-/// The tables a face record reads; of the others it needs only whether
-/// they are present and their lengths, so a WOFF or WOFF2 face decodes
-/// only these.
+/// The tables a face record reads of a WOFF or WOFF2 face, which decodes only
+/// these; of the others it needs only whether they are present and their
+/// lengths.
 const READ: [Tag; 11] = [
     Tag::new(b"COLR"),
     Tag::new(b"GPOS"),
@@ -959,7 +959,8 @@ impl Tables<'_> {
     }
 
     /// `length` bytes from `start` of the table at `at` in the list, `tag`,
-    /// one of [`READ`]; `None` past its end. O(length).
+    /// which is one of [`READ`] where the tables are decoded; `None` past its
+    /// end. O(length).
     fn read(
         &mut self,
         at: usize,
