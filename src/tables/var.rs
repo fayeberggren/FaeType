@@ -354,15 +354,17 @@ impl<'a> Store<'a> {
     /// bytes, which a store [`Store::new`] accepts has none of, scales by
     /// 0. O(r × a) for r regions and a axes.
     pub fn scalars(&self, coords: &[i32]) -> Vec<f32> {
-        let at = u32_at(self.data, 2).unwrap_or(0) as usize + 4;
-        let size = 6 * self.region_axes;
         (0..self.regions)
-            .map(|region| {
-                let start = at + size * region;
-                let region = self.data.get(start..start + size);
-                region.map_or(0.0, |region| region_scalar(region, coords))
-            })
+            .map(|region| (self.region(region)).map_or(0.0, |region| region_scalar(region, coords)))
             .collect()
+    }
+
+    /// Region `index` as its bytes, a (start, peak, end) for each axis,
+    /// `None` past the store's bytes. O(1).
+    pub(crate) fn region(&self, index: usize) -> Option<&'a [u8]> {
+        let size = 6 * self.region_axes;
+        let start = u32_at(self.data, 2).ok()? as usize + 4 + size * index;
+        self.data.get(start..start + size)
     }
 
     /// The delta of `index`, outer index × 2¹⁶ + inner index, under the

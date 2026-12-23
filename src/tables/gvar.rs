@@ -16,6 +16,35 @@ const INTERMEDIATE_REGION: u16 = 0x4000;
 const PRIVATE_POINT_NUMBERS: u16 = 0x2000;
 const TUPLE_INDEX_MASK: u16 = 0x0fff;
 
+/// Where a glyph's tuple variations are read: at normalized coordinates, one
+/// for each axis, or wherever else each has a scalar.
+pub trait Location {
+    /// The axes it has a place on. O(1).
+    fn axes(&self) -> usize;
+
+    /// The scalar of a tuple whose region has these starts, peaks, and ends,
+    /// one of each for each axis. O(a) for a axes.
+    fn scalar(&self, region: impl Iterator<Item = [i32; 3]>) -> f32;
+}
+
+impl<C: AsRef<[i32]> + ?Sized> Location for C {
+    fn axes(&self) -> usize {
+        self.as_ref().len()
+    }
+
+    #[inline(always)]
+    fn scalar(&self, region: impl Iterator<Item = [i32; 3]>) -> f32 {
+        let mut scalar = 1.0;
+        for ([start, peak, end], &coord) in region.zip(self.as_ref()) {
+            scalar *= axis_scalar(start, peak, end, coord);
+            if scalar == 0.0 {
+                break;
+            }
+        }
+        scalar
+    }
+}
+
 /// The table's header.
 #[derive(Clone, Copy, Debug)]
 pub struct Gvar<'a> {
@@ -380,16 +409,20 @@ impl<'a> Tuples<'a> {
         self.remaining == 0
     }
 
-    /// The next tuple and its scalar at normalized `coords`, one for each
-    /// axis, passing over tuples whose scalar is 0; `None` after the last,
-    /// or, as in HarfBuzz, where the headers run past the glyph's data.
+    /// The next tuple and its scalar at `location`, passing over tuples
+    /// whose scalar is 0; `None` after the last, or, as in HarfBuzz, where
+    /// the headers run past the glyph's data.
     /// It charges `work` for the point numbers of the tuple's own. O(a) for
     /// a axes per tuple header read, and O(r) for the r point runs of the
     /// tuple returned.
-    pub fn next(&mut self, coords: &[i32], work: &mut Work) -> Result<Option<Tuple<'a>>> {
+    pub fn next<L: Location + ?Sized>(
+        &mut self,
+        location: &L,
+        work: &mut Work,
+    ) -> Result<Option<Tuple<'a>>> {
         while self.remaining > 0 {
             self.remaining -= 1;
-            let Ok((size, index, scalar)) = self.header(coords) else {
+            let Ok((size, index, scalar)) = self.header(location) else {
                 break;
             };
             let at = self.next;
@@ -418,9 +451,9 @@ impl<'a> Tuples<'a> {
     }
 
     /// Reads the next tuple's header: its data's size, its index with its
-    /// flags, and its scalar at `coords`, 0 where the index names a shared
+    /// flags, and its scalar at `location`, 0 where the index names a shared
     /// tuple that is not there. O(a) for a axes.
-    fn header(&mut self, coords: &[i32]) -> Result<(usize, u16, f32)> {
+    fn header<L: Location + ?Sized>(&mut self, location: &L) -> Result<(usize, u16, f32)> {
         let width = 2 * self.axes;
         let header = self.headers.u32()?;
         let (size, index) = ((header >> 16) as usize, header as u16);
@@ -438,22 +471,18 @@ impl<'a> Tuples<'a> {
         let Some(peak) = peak else {
             return Ok((size, index, 0.0));
         };
-        let mut scalar = 1.0;
-        for (axis, (peak, &coord)) in peak.chunks_exact(2).zip(coords).enumerate() {
+        let region = peak.chunks_exact(2).enumerate().map(|(axis, peak)| {
             let peak = coordinate(peak);
-            let (start, end) = match intermediate {
-                Some((starts, ends)) => (
+            match intermediate {
+                Some((starts, ends)) => [
                     coordinate(&starts[2 * axis..]),
+                    peak,
                     coordinate(&ends[2 * axis..]),
-                ),
-                None => (peak.min(0), peak.max(0)),
-            };
-            scalar *= axis_scalar(start, peak, end, coord);
-            if scalar == 0.0 {
-                break;
+                ],
+                None => [peak.min(0), peak, peak.max(0)],
             }
-        }
-        Ok((size, index, scalar))
+        });
+        Ok((size, index, location.scalar(region)))
     }
 }
 
