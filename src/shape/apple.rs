@@ -208,6 +208,7 @@ impl Morx {
                         waiting: Vec::new(),
                         awaited: 0,
                         stack: Vec::new(),
+                        joins: Vec::new(),
                     };
                     if !run.wakes() {
                         continue;
@@ -747,9 +748,11 @@ struct Run<'m, 'r> {
     waiting: Vec<(bool, &'m [u8])>,
     /// The number of their glyphs.
     awaited: usize,
-    /// The glyphs pushed, places rising. The glyphs of a range are one cluster:
-    /// it begins at the glyph and ends behind the last one joined to it.
-    stack: Vec<Range<Place>>,
+    /// The glyphs pushed, places rising.
+    stack: Vec<Place>,
+    /// The glyphs that ligatures join, each range one cluster at the end, so that
+    /// one that grows costs its glyphs once. The ranges rise and lie apart.
+    joins: Vec<Range<Place>>,
 }
 
 impl Run<'_, '_> {
@@ -867,7 +870,8 @@ impl Run<'_, '_> {
     }
 
     /// Does what waits until another glyph is marked, so that a mark far behind
-    /// costs its way once. O(from the mark to the current glyph + new glyphs).
+    /// costs its way once, or until the end. O(from the mark to the current glyph +
+    /// new glyphs + glyphs joined).
     fn settle(&mut self) {
         let mark = self.mark.unwrap_or(0);
         if !self.order.is_empty() {
@@ -878,6 +882,9 @@ impl Run<'_, '_> {
             self.place += insert_beside(self.row, mark, before, glyphs);
         }
         self.awaited = 0;
+        for range in take(&mut self.joins) {
+            self.row.one_cluster(range);
+        }
     }
 
     /// Marks the ends of a range, and rearranges what lies between (MR1 to
@@ -944,12 +951,11 @@ impl Run<'_, '_> {
 
     /// Pushes the current glyph and makes ligatures of what is pushed (ML1 to
     /// ML10). `None` if a list leads outside, or work ends it: what it stored
-    /// before stays (ML9). O(actions + glyphs joined), which in a run is
-    /// O(glyphs + actions).
+    /// before stays (ML9). O(actions), shared out over the calls.
     fn ligate(&mut self, entry: Entry) -> Option<()> {
         let (row, stack, place) = (&mut *self.row, &mut self.stack, self.place);
-        if entry.has(flag::MARK) && stack.last().is_none_or(|top| top.start != place) {
-            stack.push(place..place + 1);
+        if entry.has(flag::MARK) && stack.last() != Some(&place) {
+            stack.push(place);
         }
         let [actions, components, ligatures] = self.tables.lists;
         let (mut taken, mut sum) = (stack.len(), 0);
@@ -960,22 +966,24 @@ impl Run<'_, '_> {
                 break;
             }
             taken -= 1;
-            row.flag(stack[taken].start..place + 1);
+            row.flag(stack[taken]..place + 1);
             let action = long(actions, 4 * number).filter(|_| self.work.charge(1))?;
-            let glyph = i32::from(row[stack[taken].start].glyph);
+            let glyph = i32::from(row[stack[taken]].glyph);
             // The low 30 bits, with their sign.
             let component = usize::try_from(glyph + ((action << 2) as i32 >> 2));
             sum += usize::from(word(components, 2 * component.ok()?)?);
             if action & (action::LAST | action::STORE) != 0 {
                 let ligature = word(ligatures, 2 * sum)?;
-                for gone in &stack[taken + 1..] {
-                    write(row, gone.start, DELETED);
+                for &gone in &stack[taken + 1..] {
+                    write(row, gone, DELETED);
                 }
-                write(row, stack[taken].start, ligature);
-                let end = stack[stack.len() - 1].end;
-                row.one_cluster(stack[taken].end - 1..end);
+                write(row, stack[taken], ligature);
+                let mut range = stack[taken]..stack[stack.len() - 1] + 1;
+                while let Some(last) = self.joins.pop_if(|last| last.end > range.start) {
+                    range = last.start.min(range.start)..last.end.max(range.end);
+                }
+                self.joins.push(range);
                 stack.truncate(taken + 1);
-                stack[taken].end = end;
             }
             goes_on = action & action::LAST == 0;
             number += 1;
@@ -2177,11 +2185,26 @@ mod tests {
 
     #[test]
     fn a_subtable_costs_the_same_for_each_glyph() {
-        for (number, part) in busy().into_iter().enumerate() {
+        // Each `b` joins the last ligature and the `a` before it, so it grows on
+        // both sides.
+        let entries = [
+            [0, 0, 0, 0],
+            [0, flag::MARK, 0, 0],
+            [0, flag::MARK | flag::LIGATE, 0, 0],
+        ];
+        let actions = [0, 0, LAST].map(|flags| ('a', 97, flags));
+        let grows = ligatures("ab", &["000012"; 2], &entries, &actions, &[0; 128], "X");
+        let mixed = |pairs| "ab".repeat(pairs);
+        let sorted = |pairs| "a".repeat(pairs) + &"b".repeat(pairs);
+        let busy = busy().map(|part| (part, mixed as fn(usize) -> String));
+        let parts = busy
+            .into_iter()
+            .chain([(grows, sorted as fn(usize) -> String)]);
+        for (number, (part, text)) in parts.enumerate() {
             let table = morx(&[part]);
             let cost = |pairs: usize| {
                 let work = Work::of_run(2 * pairs);
-                let mut row = row(&"ab".repeat(pairs), &work);
+                let mut row = row(&text(pairs), &work);
                 let left = work.left();
                 substitute(&table, &mut row, LTR, &work);
                 let mut placed = vec![ShapedGlyph::default(); row.len()];
