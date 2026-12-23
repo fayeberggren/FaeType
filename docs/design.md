@@ -1158,10 +1158,10 @@ tests and edits go by.
   below its top, whichever sizes, scripts, and fallback faces it mixes. So a
   label needs no more than its size and its line height, and a paragraph with
   code or a formula in it keeps its rhythm.
-- This is CSS with the height on the block and a `line-height` of 0 on the spans
-  in it. In CSS a span inherits the block's height and lays it about its own
-  text, so a span of another size or face makes its line higher than the set
-  height.
+- In CSS a span inherits the block's height and lays it about its own text, so a
+  span of another size or face makes its line higher than the set height. A
+  `line-height` of 0 on the spans gives the lines here, but for a span whose
+  text has its middle outside the height, as much larger text can have.
 - A box that reaches farther above or below the baseline than the line raises it
   on that side alone. One that the ellipsis hides does not.
 - An empty last line lies about the text of its own style.
