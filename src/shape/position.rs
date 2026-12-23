@@ -548,6 +548,9 @@ struct Link {
     as_of: u32,
     /// Where the last pass found it to begin along the line.
     begin: i32,
+    /// How far before it another glyph of its group stands, or 0 for the first
+    /// one ([`Links::group`]).
+    back: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -570,7 +573,8 @@ impl<'a> Links<'a> {
     }
 
     /// Hangs the glyph `hung` on the glyph `on`, `above` it (P7). What it hung
-    /// on until now turns to hang on it, up to `on`. O(links followed).
+    /// on until now turns to hang on it, up to `on`. O(links turned + log glyphs),
+    /// and O(links from `on`) more where the two are of one group already.
     fn hang(&mut self, placed: &mut [ShapedGlyph], hung: Place, on: Place, above: i32) {
         self.list.resize(placed.len(), Link::default());
         let mut followed = 0;
@@ -587,9 +591,10 @@ impl<'a> Links<'a> {
             last = turned;
             followed += 1;
         }
-        // It is a ring if `on` leads to `hung`. It can't where nothing hangs on
-        // `hung`, nor where `hung` itself led to `on` until now.
-        let ring = self.list[hung].held
+        // It is a ring if `on` leads to `hung`. It can't from another group, nor
+        // where `hung` itself led to `on` until now.
+        let groups = [hung, on].map(|place| self.group(place));
+        let ring = groups[0] == groups[1]
             && next != On::Hangs(on)
             && (self.way(on).inspect(|_| followed += 1)).any(|place| place == hung);
         if ring || self.list[on].on == On::Sits(hung) {
@@ -597,10 +602,24 @@ impl<'a> Links<'a> {
             placed[on].y_offset = 0;
             self.moved(on);
         }
+        self.list[groups[0].max(groups[1])].back = groups[0].abs_diff(groups[1]);
         self.list[on].held = true;
         self.list[hung].as_of = self.change.wrapping_sub(1);
         self.moved(hung);
         self.work.pass(followed);
+    }
+
+    /// The first glyph of the group of the one at `place`: a join makes one of the
+    /// groups of its two glyphs, and no two of different groups ever hung together.
+    /// O(log glyphs), shared out over the calls.
+    fn group(&mut self, mut place: Place) -> Place {
+        while self.list[place].back > 0 {
+            // It skips the next one from now on.
+            let next = place - self.list[place].back;
+            self.list[place].back += self.list[next].back;
+            place -= self.list[place].back;
+        }
+        place
     }
 
     /// Puts `mark` on `seat`, a glyph before it, `from` the seat's place as it is

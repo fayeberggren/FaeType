@@ -345,6 +345,13 @@ fn long_words_follow_each_link_a_few_times() {
     type Act = fn(&mut dyn FnMut(Place, Option<Place>), usize);
     let forwards: Act = |act, letters| (1..letters).for_each(|i| act(2 * i, Some(2 * i - 2)));
     let backwards: Act = |act, letters| (1..letters).for_each(|i| act(2 * i - 2, Some(2 * i)));
+    // Words of three letters, whose letters hang on the next one, and which then
+    // hang on the word before.
+    let words: Act = |act, letters| {
+        let (firsts, others): (Vec<_>, Vec<_>) = (1..letters).partition(|i| i % 3 == 0);
+        others.iter().for_each(|i| act(2 * i - 2, Some(2 * i)));
+        firsts.iter().for_each(|i| act(2 * i, Some(2 * i - 2)));
+    };
     let marks: Act = |act, letters| (0..letters).for_each(|i| act(2 * i + 1, None));
     let each_with_its_mark: Act = |act, letters| {
         (1..letters).for_each(|i| {
@@ -359,6 +366,7 @@ fn long_words_follow_each_link_a_few_times() {
         &[forwards, backwards, marks],
         &[backwards, forwards, marks],
         &[marks, backwards, marks, forwards],
+        &[words, marks],
     ] {
         let run = |letters: usize, compare: bool| {
             let glyph = ShapedGlyph {
