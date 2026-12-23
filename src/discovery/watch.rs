@@ -24,14 +24,15 @@
 //! home directory, is no change, nor is one of an entry of a font directory
 //! whose name starts with `.`, which walks skip.
 //!
-//! inotify does not tell of a file system mounted over a directory, of one
-//! unmounted there but still mounted elsewhere, as a bind mount is, of a change
-//! that another machine makes in a network file system, or of a write to a font
-//! through a hard link elsewhere. Of a font truncated, or given another
-//! modification time alone, without being opened for writing, it tells only in
-//! an event that comes with every write to a file too, and so is not asked
-//! for. Only a look at everything finds these, for which a caller that knows of
-//! one asks with [`Watcher::distrust`].
+//! A font written in place is looked at once its writer closes it. inotify does
+//! not tell of a file system mounted over a directory, of one unmounted there
+//! but still mounted elsewhere, as a bind mount is, of a change that another
+//! machine makes in a network file system, or of a write to a font through
+//! another hard link to it. Of a font truncated, or given another modification
+//! time alone, without being opened for writing, it tells only in an event that
+//! comes with every write to a file too, and so is not asked for. Only a look at
+//! everything finds these, for which a caller that knows of one asks with
+//! [`Watcher::distrust`].
 //!
 //! The standard library has no inotify, so this module declares the C
 //! library's `inotify_init1`, `inotify_add_watch`, and `inotify_rm_watch`.
@@ -226,7 +227,10 @@ impl Watcher {
         Some(Arc::clone(&self.collection))
     }
 
-    /// Makes a rescan due that looks at everything.
+    /// Makes a rescan due that looks at everything, as after a mount, of which
+    /// `/proc/self/mountinfo` tells whoever polls it for `POLLPRI`. The
+    /// watcher's descriptor does not become readable for it, so call
+    /// [`Watcher::rescan`] yourself.
     pub fn distrust(&mut self) {
         (self.watches.everything, self.watches.changed) = (true, true);
     }

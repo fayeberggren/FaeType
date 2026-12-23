@@ -1502,13 +1502,15 @@ what it found holds until an event says otherwise:
 - **Without a full report** a rescan looks at everything as well: after more
   events than the kernel queues, and while a watch could not be added or
   something could not be read.
+- **A file written in place** is looked at once its writer closes it.
 - **inotify does not tell** of a change on another machine of a network file
-  system or through a hard link elsewhere, of a file system mounted over a
-  directory, and of one unmounted there but still mounted elsewhere, as a bind
+  system or through another hard link to the file, of a file system mounted over
+  a directory, and of one unmounted there but still mounted elsewhere, as a bind
   mount is. The watcher does not ask for the event of a file truncated, or given
   another mtime alone, without being opened for writing, since every write gives
   it too. A rescan that looks at everything finds these, which a caller that
-  knows of one can ask for (`Watcher::distrust`), and so does the next start.
+  knows of one can ask for (`Watcher::distrust`), and so does the next start. To
+  learn of mounts, poll `/proc/self/mountinfo` for `POLLPRI`.
 
 ### Reading font files
 
