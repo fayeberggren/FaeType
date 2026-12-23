@@ -238,6 +238,17 @@ pub(super) struct Breaker<'a> {
     pub work: usize,
 }
 
+/// How many of `items` lie before the first for which `holds` does not, which
+/// holds for none after that. O(log n) for these n, however many follow.
+fn prefix<T>(items: &[T], holds: impl Fn(&T) -> bool) -> usize {
+    let mut end = 1;
+    while end < items.len() && holds(&items[end]) {
+        end *= 2;
+    }
+    let start = end / 2;
+    start + items[start..end.min(items.len())].partition_point(holds)
+}
+
 /// How many clusters breaking a paragraph measures one by one, for each it
 /// has, before lines end where the items' own advances alone put them.
 const WORK: usize = 32;
@@ -456,14 +467,15 @@ impl<'a> Breaker<'a> {
 
     /// The end `at` allows after `end`, past what fits by the items' own
     /// advances: none where they alone give its line's content
-    /// ([`Breaker::cuts`]), or it is past the farthest tried. O(log c), or
-    /// for an ellipsis O(w) for the w clusters of white space before it.
+    /// ([`Breaker::cuts`]), or it is past the farthest tried. O(log d) for the d
+    /// clusters up to it, or for an ellipsis O(w) for the w clusters of white
+    /// space before it.
     fn next(&self, ends: &Ends, at: At, end: usize) -> Option<usize> {
         let last = ends.first + ends.content.len() - 1;
         let after = match at {
             At::Opportunity => {
                 let breaks = &self.reach.breaks[end + 1..];
-                end + 1 + breaks.partition_point(|&last| last as usize <= end)
+                end + 1 + prefix(breaks, |&last| last as usize <= end)
             }
             At::Anywhere => end + 1,
             At::Ellipsis(_) => end + 1 + (end..last).take_while(|&k| self.white_space(k)).count(),
@@ -750,6 +762,16 @@ mod tests {
             }
         }
         (past, far)
+    }
+
+    #[test]
+    fn a_prefix_counts_up_to_the_first_other_item() {
+        for len in 0..40 {
+            for count in 0..=len {
+                let items: Vec<usize> = (0..len).collect();
+                assert_eq!(prefix(&items, |&item| item < count), count, "{len}");
+            }
+        }
     }
 
     #[test]
