@@ -517,7 +517,6 @@ impl Recipe {
         let mut recipe = Recipe {
             part,
             shaper,
-            script: question.script,
             tag: substitutes.map(|system| system.tag),
             shaped: question.shaped,
             entries: Vec::new(),

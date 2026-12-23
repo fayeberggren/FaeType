@@ -33,9 +33,6 @@
 //!   `engine.md`);
 //! - in a run that spends its work.
 
-// Some of it waits for the parts of the scripts, and for what a face keeps.
-#![allow(dead_code)]
-
 mod apple;
 mod around;
 mod beside;
@@ -601,8 +598,6 @@ struct Recipe {
     /// The script's own shaper, also where `morx` serves the run (T7 of
     /// `apple.md`).
     shaper: Shaper,
-    /// Common if the part is the Default one, which serves many.
-    script: Script,
     /// The script tag that `GSUB` chose.
     tag: Option<Tag>,
     /// The direction that the lookups run in.
@@ -965,7 +960,6 @@ mod tests {
         Recipe {
             part: &recipe::DEFAULT,
             shaper: Shaper::Default,
-            script: Script::Latin,
             tag: None,
             shaped: Direction::LeftToRight,
             entries: vec![entry(true, 0b10), entry(false, 0)],

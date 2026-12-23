@@ -155,7 +155,6 @@ impl Reading {
             recipe: Recipe {
                 part: Box::leak(Box::new(part(shaper))),
                 shaper,
-                script: Script::Latin,
                 tag: None,
                 shaped: direction,
                 entries: vec![],

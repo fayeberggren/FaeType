@@ -7,6 +7,7 @@
 use crate::shape::Automaton;
 
 pub mod indic {
+#[allow(dead_code)]
 pub mod kind {
 pub const ZWJ: u8 = 1;
 pub const ZWNJ: u8 = 2;
@@ -27,6 +28,7 @@ pub const PLACEHOLDER: u8 = 16;
 pub const CIRCLE: u8 = 17;
 pub const SYMBOL: u8 = 18;
 }
+#[allow(dead_code)]
 pub mod syllable {
 pub const LETTER: u8 = 1;
 pub const FOREIGN: u8 = 2;
@@ -92,6 +94,7 @@ ends: &[
 }
 
 pub mod khmer {
+#[allow(dead_code)]
 pub mod kind {
 pub const ZWJ: u8 = 1;
 pub const ZWNJ: u8 = 2;
@@ -107,6 +110,7 @@ pub const HALANT: u8 = 11;
 pub const END: u8 = 12;
 pub const PLACEHOLDER: u8 = 13;
 }
+#[allow(dead_code)]
 pub mod syllable {
 pub const LETTER: u8 = 1;
 pub const BROKEN: u8 = 2;
@@ -146,6 +150,7 @@ ends: &[
 }
 
 pub mod myanmar {
+#[allow(dead_code)]
 pub mod kind {
 pub const ZWJ: u8 = 1;
 pub const ZWNJ: u8 = 2;
@@ -170,6 +175,7 @@ pub const LOOSE_SIGN: u8 = 20;
 pub const PWO: u8 = 21;
 pub const PLACEHOLDER: u8 = 22;
 }
+#[allow(dead_code)]
 pub mod syllable {
 pub const LETTER: u8 = 1;
 pub const FOREIGN: u8 = 2;
@@ -233,6 +239,7 @@ ends: &[
 }
 
 pub mod universal {
+#[allow(dead_code)]
 pub mod kind {
 pub const H: u8 = 1;
 pub const AL: u8 = 2;
@@ -278,6 +285,7 @@ pub const O: u8 = 41;
 pub const SB: u8 = 42;
 pub const J: u8 = 43;
 }
+#[allow(dead_code)]
 pub mod syllable {
 pub const LETTER: u8 = 1;
 pub const NUMBER: u8 = 2;

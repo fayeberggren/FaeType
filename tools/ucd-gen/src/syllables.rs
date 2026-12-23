@@ -427,9 +427,10 @@ fn is_given(kind: &str, tables: &[&str]) -> bool {
     })
 }
 
-/// Writes a module of constants, the `names` numbered from 1. O(names).
+/// Writes a module of constants, the `names` numbered from 1, of which the
+/// shaper's code names some. O(names).
 fn numbered(out: &mut String, module: &str, names: &[&str]) {
-    writeln!(out, "pub mod {module} {{").unwrap();
+    writeln!(out, "#[allow(dead_code)]\npub mod {module} {{").unwrap();
     for (number, name) in (1..).zip(names) {
         writeln!(out, "pub const {}: u8 = {number};", name.to_uppercase()).unwrap();
     }
