@@ -165,7 +165,7 @@ fn main() -> ExitCode {
         compare(variable, built, weight, otherwise)
     });
     for (((format, _), (name, _)), (failed, compared, most)) in pairs.iter().zip(results) {
-        for failure in &failed {
+        for failure in failed.iter().take(40) {
             println!("FAILED: {name}.{format}: {failure}");
         }
         println!(
