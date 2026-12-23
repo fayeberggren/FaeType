@@ -269,6 +269,7 @@ fn rebreaks(
                 max_width: width,
                 max_lines,
                 align,
+                indent: 0.0,
             },
         );
         if *layout != fresh {

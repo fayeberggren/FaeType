@@ -175,6 +175,8 @@ enum At {
 #[derive(Debug)]
 pub(super) struct Broken {
     pub range: Range<usize>,
+    /// How far from its paragraph's start edge it starts.
+    pub indent: f32,
     /// The width its end needs, [`Breaker::fit`]'s.
     pub room: f64,
     /// A mandatory break or the paragraph's end ends it.
@@ -226,6 +228,11 @@ pub(super) struct Breaker<'a> {
     kept: (usize, usize),
     tabs: TabStops,
     pub max_width: f64,
+    /// How far from the start edge the paragraph's first line starts, and the
+    /// current line, which has `room` pixels up to the other edge.
+    indent: f32,
+    start: f32,
+    room: f64,
     /// How many more clusters [`Breaker::fit`] and [`Breaker::ends`] may
     /// measure one by one, from [`WORK`] times the paragraph's.
     pub work: usize,
@@ -253,6 +260,9 @@ impl<'a> Breaker<'a> {
             cut,
             tabs: measure.tabs,
             max_width: f64::from(measure.width),
+            indent: measure.indent,
+            start: 0.0,
+            room: 0.0,
             work: WORK * paragraph.shapes.count(),
         }
     }
@@ -296,7 +306,8 @@ impl<'a> Breaker<'a> {
     fn tab(&self, k: usize, x: f64) -> f32 {
         let space = self.own.space(k);
         let next = self.own.lead(k + 1..self.own.count()).unwrap_or(0.0);
-        self.tabs.advance(x + f64::from(space.lead)) - space.tail - next as f32
+        let x = f64::from(self.start) + x + f64::from(space.lead);
+        self.tabs.advance(x) - space.tail - next as f32
     }
 
     /// The line from cluster `first`, one of the paragraph's c, with its
@@ -312,6 +323,8 @@ impl<'a> Breaker<'a> {
     /// for any text and font.
     pub fn line(&mut self, first: usize, out: &mut Vec<Piece>) -> (usize, Broken) {
         self.kept = (self.cut.items.len(), self.cut.count());
+        self.start = if first == 0 { self.indent } else { 0.0 };
+        self.room = (self.max_width - f64::from(self.start)).max(0.0);
         let ends = self.ends(first);
         let (next, room) = self
             .last_fitting(&ends, At::Opportunity, out)
@@ -323,12 +336,13 @@ impl<'a> Breaker<'a> {
                 let hanging = rest.skip(hidden).take_while(|c| c.kind.hangs());
                 let next = first + 1 + hidden + hanging.count();
                 self.pieces(first, next, out);
-                (next, self.measure(out).max(self.max_width))
+                (next, self.measure(out).max(self.room))
             });
         let start = self.cluster(first).range().start;
         let end = self.cluster(next - 1).range().end;
         let broken = Broken {
             range: start..end,
+            indent: self.start,
             room,
             hard: self.source.flags[end] & MANDATORY != 0,
         };
@@ -338,7 +352,7 @@ impl<'a> Breaker<'a> {
     /// The farthest content of an end that is tried: twice the width, or the
     /// width once `work` is spent.
     fn most(&self) -> f64 {
-        self.max_width * if self.work > 0 { 2.0 } else { 1.0 }
+        self.room * if self.work > 0 { 2.0 } else { 1.0 }
     }
 
     /// The ends a line from cluster `first` may take, up to the first
@@ -402,7 +416,7 @@ impl<'a> Breaker<'a> {
             At::Ellipsis(advance) => advance,
             At::Opportunity | At::Anywhere => 0.0,
         };
-        let fitting = ends.fitting(self.max_width - mark);
+        let fitting = ends.fitting(self.room - mark);
         let mut found = None;
         let mut next = self.next(ends, at, fitting);
         while let Some(end) = next {
@@ -480,21 +494,17 @@ impl<'a> Breaker<'a> {
         let first = ends.first;
         let own = ends.content(end) + mark;
         let (safe, spent) = (!self.cuts(first, end), self.work == 0);
-        if (safe || spent) && own > self.max_width {
+        if (safe || spent) && own > self.room {
             return None;
         }
         self.pieces(first, end, out);
-        let least = if spent {
-            self.max_width
-        } else {
-            own.min(self.max_width)
-        };
+        let least = if spent { self.room } else { own.min(self.room) };
         if safe {
             return Some(least);
         }
         self.work = self.work.saturating_sub(end - first);
         let content = self.measure(out) + mark;
-        (spent || content <= self.max_width).then(|| content.max(least))
+        (spent || content <= self.room).then(|| content.max(least))
     }
 
     /// The last line of a layout its line limit cuts, which starts at cluster
@@ -551,6 +561,7 @@ impl<'a> Breaker<'a> {
         out.push(Piece::last(self.cut));
         Broken {
             range: start..end,
+            indent: self.start,
             room,
             hard: true,
         }

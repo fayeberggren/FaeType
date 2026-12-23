@@ -313,6 +313,8 @@ pub(super) struct Row {
     metrics: [f32; 3],
     /// [`Line::width`].
     width: f32,
+    /// How far from its paragraph's start edge it starts.
+    indent: f32,
     /// [`Line::content_width`].
     pub content: f32,
     /// The advance of the white space and separators that hang at its
@@ -335,15 +337,16 @@ fn height([ascent, descent, line_gap]: [f32; 3]) -> f32 {
 }
 
 impl Row {
-    /// The empty line at `at` of `metrics`, its top at `top`, after
-    /// `segments` segments.
-    pub fn empty(at: usize, metrics: [f32; 3], top: f64, segments: usize) -> Row {
+    /// The empty line at `at` of `metrics`, its top at `top` and its start
+    /// `indent` pixels in, after `segments` segments.
+    pub fn empty((at, segments): (usize, usize), metrics: [f32; 3], top: f64, indent: f32) -> Row {
         Row {
             range: at..at,
             top,
             metrics,
             width: 0.0,
-            content: 0.0,
+            indent,
+            content: indent.max(0.0),
             hang: 0.0,
             hard_break: true,
             content_end: at,
@@ -356,20 +359,21 @@ impl Row {
         self.top + f64::from(height(self.metrics))
     }
 
-    /// The left edge of a line of level `level` aligned in `width` pixels by
-    /// `align` (CSS `text-align`): its content, without the white space that
-    /// hangs at its visual end, lies at the left or right edge or in the
-    /// centre, start and end following its paragraph's direction; a
-    /// justified line, and a `Justify` line that is not, align to the start,
-    /// as does content wider than `width`. O(1).
+    /// The left edge of a line of level `level` aligned in `width` pixels, less
+    /// its indent on their start side, by `align` (CSS `text-align`): its
+    /// content, without the white space that hangs at its visual end, lies at
+    /// the left or right edge or in the centre, start and end following its
+    /// paragraph's direction; a justified line, and a `Justify` line that is
+    /// not, align to the start, as does content wider than `width`. O(1).
     fn align(&self, align: Align, width: f32, level: u8) -> f32 {
         let rtl = level % 2 == 1;
+        let width = width - self.indent;
         let content = self.width - self.hang;
         // The content's left edge from the line's.
         let left = if rtl { self.hang } else { 0.0 };
         let (to_left, to_right) = (-left, width - content - left);
         let start = if rtl { to_right } else { to_left };
-        match align {
+        let x = match align {
             _ if content > width => start,
             Align::Start | Align::Justify => start,
             Align::End if rtl => to_left,
@@ -377,7 +381,8 @@ impl Row {
             Align::Left => to_left,
             Align::Right => to_right,
             Align::Center => (width - content) / 2.0 - left,
-        }
+        };
+        if rtl { x } else { x + self.indent }
     }
 }
 
@@ -463,11 +468,11 @@ impl<'a> Line<'a> {
         height(self.row.metrics)
     }
 
-    /// The width it needs: that of its content, without the white space
-    /// that hangs at its end, or of the room its break was found in where a
-    /// piece shaped again there is narrower; for a justified line, the width
-    /// it fills. In every width from the largest of its lines' to the one it
-    /// was broken in, a layout that overflows neither keeps its lines, laid
+    /// The width it needs: its indent and that of its content, without the
+    /// white space that hangs at its end, or of the room its break was found in
+    /// where a piece shaped again there is narrower; for a justified line, the
+    /// width it fills. In every width from the largest of its lines' to the one
+    /// it was broken in, a layout that overflows neither keeps its lines, laid
     /// out again or re-broken, unless measuring them runs out of work
     /// (`docs/design.md`, Paragraph layout, step 3).
     pub fn content_width(&self) -> f32 {
@@ -814,13 +819,14 @@ pub(super) fn place(
     if context.paragraph.source.spaced {
         context.trim(segments, last);
     }
-    let mut content = round_up(broken.room);
+    let indent = f64::from(broken.indent);
+    let mut content = round_up(broken.room + indent).max(0.0);
     if let (Some(width), Some((s, k))) = (context.justify, last) {
         let advance = |segment: &Segment| {
             let clusters = segment.piece.clusters.clone();
             context.placed(segment).advance(clusters)
         };
-        let room = f64::from(width) - (segments.iter().map(advance).sum::<f64>() - hang);
+        let room = f64::from(width) - indent - (segments.iter().map(advance).sum::<f64>() - hang);
         if context.fill(&mut segments[..=s], k, room) {
             content = width;
         }
@@ -840,8 +846,9 @@ pub(super) fn place(
         top,
         metrics,
         width: x as f32,
+        indent: broken.indent,
         // Its ends as reordered may drop less than those of its text.
-        content: content.max((x - hang) as f32),
+        content: content.max((x - hang + indent) as f32),
         hang: hang as f32,
         hard_break: broken.hard,
         content_end,

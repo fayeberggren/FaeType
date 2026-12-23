@@ -113,6 +113,7 @@ fn limited(
             max_width: chars * ADVANCE,
             max_lines,
             align,
+            indent: 0.0,
         },
     )
 }
@@ -712,7 +713,7 @@ fn broken_by(text: &str, width: f32, advance: impl Fn(&str) -> f32) -> (Vec<&str
     push_faceless(&mut paragraph.shapes, (text, 0), &ranges, advance);
     paragraph.reach = Reach::new(&paragraph.shapes, &breaking::flags(text, false));
     let (cache, cut) = (&mut ShapeCache::new(), &mut Shapes::with_capacity(0));
-    let measure = Measure::new(width, Align::Start, TabStops::default());
+    let measure = Measure::new(width, Align::Start, TabStops::default(), 0.0);
     let mut breaker = Breaker::new(cache, &paragraph, cut, &measure);
     let work = breaker.work;
     let (mut lines, mut first) = (Vec::new(), 0);
@@ -918,6 +919,7 @@ fn a_reshaped_piece_keeps_the_levels_after_it() {
         range: 0..text.len(),
         room: 5.0,
         hard: true,
+        indent: 0.0,
     };
     let mut segments = Vec::new();
     paragraph.rows = vec![line::place(&context, broken, &pieces, 0.0, &mut segments)];
@@ -1723,6 +1725,7 @@ fn a_layout_keeps_its_lines_in_its_own_width() {
                                     max_width: width,
                                     max_lines,
                                     align,
+                                    indent: [0.0, 17.3, -9.1][step % 3],
                                     ..ParagraphStyle::default()
                                 },
                             )
@@ -1792,6 +1795,7 @@ fn tabs_advance_to_the_next_stop() {
                 max_width: width,
                 max_lines,
                 align,
+                indent: 0.0,
             },
         )
     };
@@ -2042,6 +2046,7 @@ fn edits_give_the_layout_of_the_text_they_leave() {
     let (mut edits, mut paragraphs, mut kept) = (0, 0, 0);
     for _ in 0..60 {
         let direction = random.of(&directions);
+        let indent = random.of(&[0.0, 0.0, 33.3, -20.0]);
         let (mut width, mut limit, mut align) = (random.of(&widths), None, Align::Start);
         // Characters of every style, or of the Japanese one alone.
         let written = random.of(&[&[0, 1, 2, 3, 4][..], &[0, 1, 5, 6, 7, 8], &[3]]);
@@ -2056,6 +2061,7 @@ fn edits_give_the_layout_of_the_text_they_leave() {
                 max_width: width,
                 max_lines: limit,
                 align,
+                indent,
             },
         );
         for _ in 0..60 {
@@ -2134,6 +2140,7 @@ fn edits_give_the_layout_of_the_text_they_leave() {
                     max_width: width,
                     max_lines: limit,
                     align,
+                    indent,
                 },
             );
             let what = format!("{text:?} after {range:?} in {width}, {limit:?}, {align:?}");
@@ -2535,6 +2542,7 @@ fn spaced_letters_lie_like_wider_ones() {
                 max_width: width,
                 max_lines: limit,
                 align,
+                indent: 0.0,
             };
             ParagraphLayout::new(cache, &text, &spans, &flow)
         };
@@ -2845,7 +2853,7 @@ fn a_box_needs_no_face_and_no_shaping() {
 }
 
 #[test]
-fn every_box_gives_finite_positions() {
+fn every_box_and_indent_give_finite_positions() {
     let text = "a\u{fffc}b \u{5d0}\u{fffc}\n\u{fffc}";
     let odd = [
         f32::NAN,
@@ -2868,6 +2876,7 @@ fn every_box_gives_finite_positions() {
                     size,
                     &ParagraphStyle {
                         align,
+                        indent: height,
                         ..wide(max_width)
                     },
                 );
@@ -2881,4 +2890,127 @@ fn every_box_gives_finite_positions() {
             }
         }
     }
+}
+
+/// [`mono`] by `flow`, its first lines `indent` advances in.
+fn indented(text: &str, indent: f32, flow: ParagraphStyle) -> ParagraphLayout {
+    let indent = indent * ADVANCE;
+    boxed(text, low(0.0), &ParagraphStyle { indent, ..flow })
+}
+
+#[test]
+fn an_indent_moves_the_first_line_of_each_paragraph() {
+    let chars = |chars: f32| wide(chars * ADVANCE);
+    let text = "aaa bbb ccc";
+    let layout = indented(text, 2.0, chars(7.0));
+    assert_eq!(texts(&layout, text), ["aaa ", "bbb ccc"]);
+    assert_eq!(lefts(&layout)[0][..3], [2.0, 3.0, 4.0]);
+    assert_eq!(lefts(&layout)[1][0], 0.0);
+    let widths: Vec<f32> = layout.lines().map(|line| line.content_width()).collect();
+    assert_eq!(widths, [5.0 * ADVANCE, 7.0 * ADVANCE]);
+    // It counts in the width of an unwrapped layout, and may be negative.
+    let unwrapped = ParagraphStyle::default();
+    assert_eq!(indented(text, 2.0, unwrapped).width(), 13.0 * ADVANCE);
+    assert_eq!(indented(text, -2.0, unwrapped).width(), 9.0 * ADVANCE);
+    let layout = indented(text, -2.0, chars(5.0));
+    assert_eq!(texts(&layout, text), ["aaa bbb ", "ccc"]);
+    assert_eq!([lefts(&layout)[0][0], lefts(&layout)[1][0]], [-2.0, 0.0]);
+    // Another width keeps it.
+    let mut again = layout.clone();
+    again.rebreak(&mut ShapeCache::new(), 7.0 * ADVANCE, None, Align::Start);
+    let new = indented(text, -2.0, chars(7.0));
+    assert_eq!(
+        (texts(&again, text), lefts(&again)),
+        (texts(&new, text), lefts(&new))
+    );
+    // A line separator starts no paragraph.
+    let first_lefts = |text: &str| -> Vec<f32> {
+        let lines = lefts(&indented(text, 2.0, chars(9.0))).into_iter();
+        lines.map(|line| line[0]).collect()
+    };
+    assert_eq!(first_lefts("a\nb\u{2028}c\u{2029}d"), [2.0, 2.0, 0.0, 2.0]);
+    // Empty lines, which draw nothing, have carets there.
+    for (text, x) in [("", 2.0), ("a\n", 2.0), ("a\u{2028}", 0.0)] {
+        let layout = indented(text, 2.0, chars(9.0));
+        let caret = layout.caret(Cursor {
+            offset: text.len(),
+            affinity: Affinity::Downstream,
+        });
+        assert_eq!(caret.primary.x, x * ADVANCE, "{text:?}");
+    }
+    // Lines align and justify beside it, right to left on the right.
+    let aligned = |text: &str, align, indent| {
+        let flow = ParagraphStyle {
+            align,
+            ..chars(7.0)
+        };
+        lefts(&indented(text, indent, flow)).remove(0)
+    };
+    assert_eq!(aligned("aaa", Align::End, 2.0), [4.0, 5.0, 6.0]);
+    assert_eq!(aligned("aaa", Align::Center, 2.0), [3.0, 4.0, 5.0]);
+    assert_eq!(
+        aligned("aa aa aa", Align::Justify, 1.0)[..5],
+        [1.0, 2.0, 3.0, 5.0, 6.0]
+    );
+    assert_eq!(aligned("\u{5d0}\u{5d1}", Align::Start, 2.0), [3.0, 4.0]);
+    assert_eq!(aligned("\u{5d0}\u{5d1}", Align::End, 2.0), [0.0, 1.0]);
+    // A tab goes to the stops of the other lines, so the text after the label
+    // of a hanging item to their start.
+    assert_eq!(aligned("a\tb", Align::Start, 2.0)[0], 2.0);
+    let one = |text, indent| lefts(&indented(text, indent, unwrapped)).remove(0);
+    assert_eq!(one("a\tb", 2.0), [2.0, 8.0]);
+    assert_eq!(one("1.\tab", -4.0), [-4.0, -3.0, 0.0, 1.0]);
+    // It takes room from an ellipsis too, and all of the line's.
+    let limited = ParagraphStyle {
+        max_lines: NonZeroUsize::new(1),
+        ..chars(7.0)
+    };
+    assert_eq!(lefts(&indented(text, 2.0, limited)), [[2.0, 3.0, 4.0, 5.0]]);
+    let layout = indented("ab", 3.0, chars(1.0));
+    assert_eq!(lefts(&layout), [[3.0], [0.0]]);
+    assert_eq!(first(&layout).content_width(), 4.0 * ADVANCE);
+}
+
+#[test]
+fn an_indent_lies_as_a_box_before_the_text() {
+    let pieces = plain_pieces();
+    let mut random = Random(0x6a09_e667_f3bc_c909);
+    let limits = [None, None, NonZeroUsize::new(1), NonZeroUsize::new(2)];
+    let aligns = [Align::Start, Align::Center, Align::End];
+    let mut lines = 0;
+    for _ in 0..400 {
+        let count = 1 + random.below(24);
+        let mut text: String = (0..count).map(|_| random.of(&pieces)).collect();
+        text.push('x');
+        // A word joiner keeps each box with the letter that follows it.
+        let after = |before: &str| -> String {
+            let paragraphs = bidi::paragraphs(&text);
+            paragraphs
+                .flat_map(|range| [before, &text[range]])
+                .collect()
+        };
+        let [text, boxed_text] = ["x", "\u{fffc}\u{2060}x"].map(after);
+        let chars = random.of(&[0.0, 0.5, 2.0, 7.0]);
+        let flow = ParagraphStyle {
+            direction: random.of(&[None, Some(Direction::RightToLeft)]),
+            max_lines: random.of(&limits),
+            align: random.of(&aligns),
+            ..wide(random.of(&[f32::INFINITY, 8.0, 9.5, 12.0, 20.0]) * ADVANCE)
+        };
+        let ours = indented(&text, chars, flow);
+        let theirs = boxed(&boxed_text, low(chars), &flow);
+        let drawn = |line: Line| -> (Vec<(u16, f32)>, f32) {
+            let glyphs = line.runs().flat_map(|run| run.glyphs());
+            let shown = glyphs.filter(|glyph| glyph.advance > 0.0);
+            let glyphs = shown.map(|glyph| (glyph.id, glyph.x)).collect();
+            (glyphs, line.content_width())
+        };
+        let (a, b): (Vec<_>, Vec<_>) = (
+            ours.lines().map(drawn).collect(),
+            theirs.lines().map(drawn).collect(),
+        );
+        assert_eq!(a, b, "{text:?} {chars} in, {flow:?}");
+        lines += a.len();
+    }
+    assert!(lines > 700, "{lines}");
 }

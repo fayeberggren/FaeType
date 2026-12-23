@@ -39,7 +39,7 @@ pub use itemize::Presentation;
 use line::Row;
 pub use line::{Glyph, GlyphRun, Line, PlacedBox};
 use paragraph::{Measure, Paragraph};
-use shaped::pixels;
+use shaped::{length, pixels};
 use tabs::TabStops;
 use tree::{Extent, Tree};
 
@@ -156,6 +156,18 @@ pub struct ParagraphStyle {
     pub max_width: f32,
     pub max_lines: Option<NonZeroUsize>,
     pub align: Align,
+    /// How far in pixels the first line of each bidi paragraph starts from the
+    /// start edge, as CSS `text-indent`: from the left, or the right in a
+    /// paragraph that runs right to left. A negative one starts it outside the
+    /// layout. The line has that much less room, and its tab stops stay where
+    /// those of the other lines are.
+    ///
+    /// To indent all lines but the first, as of a list item whose label stands
+    /// before it, lay the text out in a width smaller by that much, with the
+    /// negative of it as the indent, and draw the layout that much further
+    /// along: a label with a tab after it then has the text at the edge of the
+    /// other lines.
+    pub indent: f32,
 }
 
 impl Default for ParagraphStyle {
@@ -165,6 +177,7 @@ impl Default for ParagraphStyle {
             max_width: f32::INFINITY,
             max_lines: None,
             align: Align::Start,
+            indent: 0.0,
         }
     }
 }
@@ -317,7 +330,12 @@ impl ParagraphLayout {
         let mut layout = ParagraphLayout {
             paragraphs: Tree::default(),
             base: style.direction.map(base),
-            measure: Measure::new(style.max_width, style.align, TabStops::default()),
+            measure: Measure::new(
+                style.max_width,
+                style.align,
+                TabStops::default(),
+                length(style.indent),
+            ),
             max_lines: style.max_lines,
             align: style.align,
             truncated: false,
@@ -459,7 +477,8 @@ impl ParagraphLayout {
         max_lines: Option<NonZeroUsize>,
         align: Align,
     ) {
-        self.measure = Measure::new(max_width, align, self.measure.tabs);
+        let Measure { tabs, indent, .. } = self.measure;
+        self.measure = Measure::new(max_width, align, tabs, indent);
         (self.max_lines, self.align) = (max_lines, align);
         self.break_all(cache);
     }

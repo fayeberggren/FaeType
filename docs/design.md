@@ -1005,10 +1005,10 @@ as with CSS `hyphens: none`.
 - What follows a tab starts on the stop. The letter spacing before it lies
   before the stop.
 - A stop less than half a "0" away is passed over for the next.
-- They are measured from the line's start, where CSS measures from the edge of
-  the block that holds it. The two are the same on a line aligned to the start.
-  On any other, the line's place depends on its width, and so on its tabs, and
-  the stops move with it.
+- They are measured from the line's start before its indent, where CSS measures
+  from the edge of the block that holds it. The two are the same on a line
+  aligned to the start. On any other, the line's place depends on its width, and
+  so on its tabs, and the stops move with it.
 - Justification widens only what follows the last tab among a line's content,
   so that text stays at its stops.
 - A tab has a glyph run without glyphs, over which its span's underline can
@@ -1016,6 +1016,20 @@ as with CSS `hyphens: none`.
 
 Every other control draws its face's glyph or `.notdef`, visible as CSS Text 3
 (4) asks.
+
+**Indent.** `ParagraphStyle::indent` moves the start edge of a paragraph's first
+line, on the right in a paragraph that runs right to left, as CSS `text-indent`
+does (CSS Text 4, 9.1). The line breaks, aligns, justifies, and is cut in the room
+that is left.
+
+- A paragraph is one of UAX #9, so a line after a line separator (U+2028) is not
+  a first one, and the empty line after a paragraph separator is.
+- A negative indent starts the line outside the layout, which leaves it more
+  room.
+- The tab stops stay where those of the other lines are. So a list's lines hang
+  from its label with an indent of minus the label's room: the text that a tab
+  parts from the label starts at the first stop, 0, where the lines below it
+  start.
 
 Each paragraph keeps its shaped items, with sums over its clusters: the
 advance, the content reached, and the last opportunity before each. It also
@@ -3150,7 +3164,7 @@ dictionaries.
 | `FaceInstance::base(size)`, `baselines(script, size)` | The [`BASE`](#base-baselines) view. A script's baselines for horizontal text, and the one it aligns by |
 | `Style`, `StyleSpan` | A span's faces, size, features, [letter spacing](#step-2-shape), language, colour, decoration (underline, overline, line-through), and the [inline box](#step-2-shape) that U+FFFC stands for in it. The faces are `Faces::Chain`, a fallback chain of face instances, or `Faces::Families`, a collection's family list with a weight, width, slope, and variations |
 | `shape(instance, run, features) -> ShapedRun` | [Shaping](#shaping) a run: glyph IDs, advances and offsets in font units, clusters as byte offsets from the run's start, and where a line can break. `ShapeCache::shape` is the cached form |
-| `ParagraphLayout::new(cache, text, spans, style)` | A text of one or more paragraphs laid out through your `ShapeCache` (below), by a `ParagraphStyle`: its direction, the width and number of its lines, and their alignment |
+| `ParagraphLayout::new(cache, text, spans, style)` | A text of one or more paragraphs laid out through your `ShapeCache` (below), by a `ParagraphStyle`: its direction, the width and number of its lines, their alignment, and the [indent](#step-3-break-lines) of the first |
 | `GlyphCache` | The [atlas](#atlas) (below) |
 | `RasterBatch`, `CpuRasterizer` | The segments and jobs for the GPU executor. The CPU executor, which draws a batch's job (`job`) or straight from lines (`fill`) |
 | `strips::Tiling` | A path's [sparse strips](#sparse-strips) and spans (`build`), and `draw`, which draws them into a caller's R8 buffer on the CPU |
@@ -3482,6 +3496,7 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
     spaced letters must lie where wider ones do;
   - boxes between letters: their breaks, order, places, and the height of their
     lines;
+  - indents of random texts, which must lie as they do after a box of that width;
   - fallback across mixed scripts;
   - Latin, Han, and Devanagari runs that share a line by their baselines, in
     fonts with and without `BASE`, at one size and two;

@@ -6,7 +6,7 @@
 
 use crate::shape::ShapeCache;
 use crate::tables::base::Baselines;
-use crate::unicode::props::{self, Script};
+use crate::unicode::props::{self, BidiClass, Script};
 use crate::unicode::{bidi, has_language};
 
 use super::Align;
@@ -45,12 +45,16 @@ pub(super) struct Measure {
     /// Whether the lines that a soft break ends fill it.
     pub justify: bool,
     pub tabs: TabStops,
+    /// How far in pixels a paragraph's first line starts from the start edge,
+    /// on the grid ([`super::shaped::length`]).
+    pub indent: f32,
 }
 
 impl Measure {
     /// Lines at most `max_width` pixels wide, a negative width counting as 0
-    /// and NaN as infinite, aligned by `align`, with `tabs`.
-    pub fn new(max_width: f32, align: Align, tabs: TabStops) -> Measure {
+    /// and NaN as infinite, aligned by `align`, with `tabs`, the first of a
+    /// paragraph `indent` pixels in.
+    pub fn new(max_width: f32, align: Align, tabs: TabStops, indent: f32) -> Measure {
         let width = if max_width.is_nan() {
             f32::INFINITY
         } else {
@@ -60,6 +64,7 @@ impl Measure {
             width,
             justify: align == Align::Justify && width.is_finite(),
             tabs,
+            indent,
         }
     }
 }
@@ -188,7 +193,11 @@ impl Paragraph {
         let last = self.source.text.chars().next_back();
         let ended = last.is_none_or(|c| is_break(props::get(c)));
         if after == 0 && ended && !truncated && rows.len() < limit {
-            rows.push(Row::empty(len, self.after().metrics, top, segments.len()));
+            // A line separator ends no paragraph, so starts none.
+            let starts = last.is_none_or(|c| props::get(c).bidi_class == BidiClass::B);
+            let indent = if starts { measure.indent } else { 0.0 };
+            let metrics = self.after().metrics;
+            rows.push(Row::empty((len, segments.len()), metrics, top, indent));
         }
         (self.cut, self.segments, self.rows) = (cut, segments, rows);
         truncated
