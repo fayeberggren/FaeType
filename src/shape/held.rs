@@ -186,12 +186,8 @@ impl Held {
     /// As the function [`mark`].
     fn mark(&mut self, job: &mut Job, word: usize) -> u64 {
         job.row.stand_for(word);
-        let places = job.row.stretch();
-        // It goes on when nothing more may be learnt. Marks asked for anew cost less
-        // than the entry whose edit asks for them was charged.
-        job.learning.pass(2 * places.len() as u64);
         let mut all = 0;
-        for place in places {
+        for place in job.row.stretch() {
             let mut entries = job.row.mark_at(place);
             if entries == ASK {
                 let sum;
@@ -244,6 +240,9 @@ impl Held {
     /// now on known. `None` if there is no room for that, or the run may not learn
     /// more. O(entries + subtables of those that may × log glyphs covered).
     fn beginning(&mut self, job: &mut Job, record: &Record) -> Option<Pair> {
+        if !job.learning.pass(job.recipe.entries.len() as u64) {
+            return None;
+        }
         let at_work = job.entry;
         let entries = &job.recipe.entries;
         let mut set = take(&mut self.spare);
@@ -258,7 +257,7 @@ impl Held {
             }
         }
         job.entry = at_work;
-        let whole = job.learning.pass(entries.len() as u64);
+        let whole = !job.learning.spent();
         let number = if whole { self.number(&set) } else { None };
         self.spare = set;
         let own = Pair {
@@ -289,7 +288,9 @@ fn behind(row: &Row, place: Place) -> u16 {
 }
 
 /// Asks for the marks of the stretch that are to be asked for: those of the 64
-/// entries of `word` that may act on a glyph. All marks together. O(glyphs).
+/// entries of `word` that may act on a glyph. All marks together. O(glyphs), and
+/// uncharged: it is asked for once for every 64 entries, and again only behind a
+/// pass, which goes by as many.
 pub(super) fn mark(job: &mut Job, word: usize) -> u64 {
     // Outside of the job no write to a row can seem to change it, so its fields
     // are read once.

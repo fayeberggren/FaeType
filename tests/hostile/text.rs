@@ -1,5 +1,5 @@
-//! Texts chosen to be slow, in fonts that ask for little: a character of a
-//! long one takes no more work than one of a short one.
+//! Texts chosen to be slow: a character of a long one takes no more work than
+//! one of a short one, nor one in a font that asks for more than a run may do.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -77,4 +77,21 @@ fn hidden_characters_seen_in_two_ways() {
         Case::new(font.clone(), format!("a{}b", "\u{2060}".repeat(count)))
     });
     assert_eq!(glyphs.len(), 2);
+}
+
+/// Lookups that begin at every letter, but only with the last of their
+/// subtables: to find that out takes more work than a run has for it, and what
+/// it couldn't find out it doesn't look for again.
+#[test]
+fn letters_of_which_a_run_cannot_learn_enough() {
+    let context = |first, last| subtable(first, last, [Is(1), Is(0)]);
+    let glyphs = steady([4_000, 8_000], |lookups| {
+        let mut subtables = vec![context(1, 1); 99];
+        subtables.push(context(1, 0x20FF));
+        let mut all = vec![lookup(5, 0, subtables); lookups];
+        all[0] = lookup(1, 0, vec![substitute(A, B)]);
+        Case::new(font(&[gsub(lookups, all)]), "abcdefghij")
+    });
+    // The font is taken as it is, and only the first lookup does something.
+    assert_eq!(ids(&glyphs), plain("bbcdefghij"));
 }

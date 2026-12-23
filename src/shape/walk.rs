@@ -80,7 +80,7 @@ pub(super) fn walk(job: &mut Job, entries: Range<u16>) {
         return;
     }
     let (mut start, end) = (u32::from(entries.start), u32::from(entries.end));
-    while start < end {
+    while start < end && !job.work.spent() {
         let (word, next) = (start / 64, end.min((start / 64 + 1) * 64));
         let mut left = u64::MAX << (start % 64) & u64::MAX >> (63 - (next - 1) % 64);
         let mut marked = mark(job, word as usize);

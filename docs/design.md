@@ -702,8 +702,8 @@ a *box* (`held.rs`), which has
   dearer, and many a face shapes one short text and no more.
 - **A run takes the box along** and brings it back, so threads never wait for
   each other. One that finds it gone starts another.
-- **What it does counts apart**, as a sixteenth of the run's [work](#work-and-its-limits)
-  at most. So with a box no run spends more than without.
+- **What a run learns counts apart**, up to a sixteenth of its
+  [work](#work-and-its-limits). So with a box no run spends more than without.
 - **Its size is bounded.** The recipes and boxes of a face take 2 MiB at most
   while no run is at work. Past that the requests that were longest unused leave.
   A box of 2 MiB learns nothing more, and a recipe keeps those of the last 16
