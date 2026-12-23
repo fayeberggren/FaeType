@@ -45,10 +45,11 @@ The lookups run from top to bottom for every script, one from right to left too
 | Bottom to top | The graphemes are put in reverse order, each unchanged inside, as in a run shaped [against its script](run.md#directions). Mirrored characters take each other's place, as in one [requested right to left](run.md#mirroring) | Fall |
 
 Bottom to top is for upright text at a right-to-left level of UAX #9. The
-[context](run.md#the-start-of-the-text) is turned round too: a letter that joins
-does so with the text behind the run at the run's top, and with the text before
-it at the bottom. `F`: HarfBuzz has the two the other way round, so that a break
-where no glyph is flagged can change a letter's form.
+[context](run.md#the-start-of-the-text) is turned round too, grapheme by
+grapheme: a letter that joins does so with the text behind the run at the run's
+top, and with the text before it at the bottom. A grapheme that may reach past
+the five characters does not count. `F`: HarfBuzz has the two the other way
+round, so that a break where no glyph is flagged can change a letter's form.
 
 ## Features
 

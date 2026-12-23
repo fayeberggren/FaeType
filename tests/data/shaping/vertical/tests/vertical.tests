@@ -38,6 +38,13 @@
 ../fonts/joining-nko.ttf;--direction=btt --show-flags --unicodes-before=07CA;U+07CA,U+07CA;[x2=1@-395,-540+0,-1280#1|x3=0@-400,-540+0,-1300]
 # FæType's own: letters join the one that they stand beside, so that a break is safe where no flag is
 ../fonts/joining-nko.ttf;--direction=btt --show-flags --unicodes-after=07CA;U+07CA,U+07CA;[x3=1@-400,-540+0,-1300#1|x4=0@-405,-540+0,-1320]
+# vertical.md, Directions: a ZWNJ stands below the letter before it, there too
+# FæType's own: letters join the one that they stand beside, so that a break is safe where no flag is
+../fonts/joining-nko.ttf;--direction=btt --show-flags --unicodes-before=07CA,200C;U+07CA,U+07CA;[x2=1@-395,-540+0,-1280#1|x3=0@-400,-540+0,-1300]
+# FæType's own: letters join the one that they stand beside, so that a break is safe where no flag is
+../fonts/joining-nko.ttf;--direction=btt --show-flags --unicodes-after=07CA,200C;U+07CA,U+07CA;[x2=1@-395,-540+0,-1280#1|x4=0@-405,-540+0,-1320]
+# FæType's own: letters join the one that they stand beside, so that a break is safe where no flag is
+../fonts/joining-nko.ttf;--direction=btt --show-flags;U+07CA,U+200C,U+07CA,U+200C,U+07CA;[x2=4@-395,-540+0,-1280#1|x4=2@-405,-540+0,-1320|space=2@-470,0+0|x1=0@-390,-540+0,-1260|space=0@-470,0+0]
 # vertical.md, Features: a fraction reads downwards
 ../fonts/fraction.ttf;--direction=ttb --show-flags;U+0031,U+2044,U+0032;[x1=0@-390,-540+0,-1260|u2044=1@-565,-540+0,-1960#1|x4=2@-405,-540+0,-1320#1]
 ../fonts/fraction.ttf;--direction=btt --show-flags;U+0031,U+2044,U+0032;[x2=2@-395,-540+0,-1280#1|u2044=1@-565,-540+0,-1960#1|x3=0@-400,-540+0,-1300]

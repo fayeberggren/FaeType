@@ -2,13 +2,13 @@
 //! parts of Arabic and Syriac, and the forms of letters, which other scripts have
 //! too.
 
-use std::mem::{swap, take};
+use std::mem::take;
 use std::ops::Range;
 
 use crate::shape::Joiners::{SteppedOver, ZwjSeen};
 use crate::shape::Reach::{Picked, Whole};
 use crate::shape::position::advance;
-use crate::shape::read::{before, behind};
+use crate::shape::read::{above_and_below, before, behind};
 use crate::shape::recipe::{ask, plain};
 use crate::shape::row::Row;
 use crate::shape::script::common::stage;
@@ -90,10 +90,12 @@ enum LetterForm {
 /// laid over the switches. O(glyphs).
 pub(in crate::shape) fn forms(job: &mut Job) {
     let switches = FORMS.map(|tag| job.recipe.setting(tag).map_or(0, |its| its.switch));
-    let [mut first, mut last] = [nearest(before(job.run)), nearest(behind(job.run))];
-    if job.run.direction == Direction::BottomToTop {
-        swap(&mut first, &mut last);
-    }
+    let [first, last] = match job.run.direction {
+        Direction::BottomToTop => {
+            above_and_below(job.run, job.recipe).map(|context| nearest(context.into_iter()))
+        }
+        _ => [nearest(before(job.run)), nearest(behind(job.run))],
+    };
     let mut waiting = Waiting {
         letter: first,
         forms: [LetterForm::None; 2],

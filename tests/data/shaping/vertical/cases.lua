@@ -89,6 +89,10 @@ do
   local why = "letters join the one that they stand beside, so that a break is safe where no flag is"
   case("u07CA u07CA", UP .. FLAGS .. BEFORE, "[x2=1@-395,-540+0,-1280#1|x3=0@-400,-540+0,-1300]", why)
   case("u07CA u07CA", UP .. FLAGS .. BEHIND, "[x3=1@-400,-540+0,-1300#1|x4=0@-405,-540+0,-1320]", why)
+  note "vertical.md, Directions: a ZWNJ stands below the letter before it, there too"
+  case("u07CA u07CA", UP .. FLAGS .. BEFORE .. ",200C", "[x2=1@-395,-540+0,-1280#1|x3=0@-400,-540+0,-1300]", why)
+  case("u07CA u07CA", UP .. FLAGS .. BEHIND .. ",200C", "[x2=1@-395,-540+0,-1280#1|x4=0@-405,-540+0,-1320]", why)
+  case("u07CA zwnj u07CA zwnj u07CA", UP .. FLAGS, "[x2=4@-395,-540+0,-1280#1|x4=2@-405,-540+0,-1320|space=2@-470,0+0|x1=0@-390,-540+0,-1260|space=0@-470,0+0]", why)
 end
 note "vertical.md, Features: a fraction reads downwards"
 face("fraction", with { GSUB = F.layout({ { "numr", 0 }, { "dnom", 1 } }, { { F.single { u0031 = "x1", u0032 = "x2" } }, { F.single { u0031 = "x3", u0032 = "x4" } } }) })

@@ -32,14 +32,7 @@ pub(super) fn read(job: &mut Job) {
         characters.insert(0, circle(first));
     }
     if run.direction != recipe.shaped {
-        join_graphemes(text, &mut characters);
-        // No cluster goes on from the one that now stands before it.
-        let clusters = characters.chunk_by_mut(|a, b| a.cluster == b.cluster);
-        let clusters = clusters.rev().flat_map(|cluster| {
-            cluster[0].rank = 0;
-            &*cluster
-        });
-        characters = clusters.copied().collect();
+        characters = turn(text, characters);
     }
     if matches!(recipe.part.shaper, Shaper::Indic | Shaper::Universal) {
         characters = part_vowel_signs(&characters);
@@ -108,6 +101,19 @@ fn join_graphemes(text: &str, characters: &mut [Record]) {
                 && properties.general_category == GeneralCategory::Cf;
         }
     }
+}
+
+/// Turns the graphemes of `text` round, whose characters these are: the last one
+/// comes first, each as it was inside. O(characters).
+fn turn(text: &str, mut characters: Vec<Record>) -> Vec<Record> {
+    join_graphemes(text, &mut characters);
+    // No cluster goes on from the one that now stands before it.
+    let clusters = characters.chunk_by_mut(|a, b| a.cluster == b.cluster);
+    let clusters = clusters.rev().flat_map(|cluster| {
+        cluster[0].rank = 0;
+        &*cluster
+    });
+    clusters.copied().collect()
 }
 
 /// Whether the character of `code` isn't drawn: Unicode calls it default
@@ -277,6 +283,25 @@ pub(super) fn before<'a>(run: &Run<'a>) -> impl Iterator<Item = char> + use<'a> 
 pub(super) fn behind<'a>(run: &Run<'a>) -> impl Iterator<Item = char> + use<'a> {
     let text = run.text.get(run.range.end..).unwrap_or("");
     text.chars().take(CONTEXT)
+}
+
+/// The characters that stand above a run from bottom to top, and those below it,
+/// the nearest first: what is [`behind`] and [`before`] it, turned round with it.
+/// A grapheme that may go on where the context ends is left out. O(1).
+pub(super) fn above_and_below(run: &Run, recipe: &Recipe) -> [Vec<char>; 2] {
+    let start = before(run).fold(run.range.start, |at, c| at - c.len_utf8());
+    let end = behind(run).fold(run.range.end, |at, c| at + c.len_utf8());
+    let turned = |range| {
+        let text = run.text.get(range).unwrap_or("");
+        turn(text, characters(text, recipe))
+    };
+    let mut above = turned(run.range.end..end);
+    above.reverse();
+    [above, turned(start..run.range.start)].map(|near| {
+        let cut = near.get(CONTEXT - 1).map(|farthest| farthest.cluster);
+        let whole = near.iter().filter(|near| Some(near.cluster) != cut);
+        whole.map(|near| near.character).collect()
+    })
 }
 
 #[cfg(test)]
