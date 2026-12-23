@@ -278,34 +278,75 @@ fn copy_mask(mask: &[u8]) -> [u8; MAX_STEMS / 8] {
     bytes
 }
 
-/// Emits a relative line on an open contour, updating `point` and `bounds`.
-/// O(1) for [`Pen`] and [`FlattenPen`].
-#[inline(always)]
-fn emit_line<S: Sink>(point: &mut Point, bounds: &mut Bounds, pen: &mut S, dx: f32, dy: f32) {
-    let x = point[0] + dx;
-    let y = point[1] + dy;
-    *point = [x, y];
-    bounds.grow(x, y);
-    pen.line_to(x, y);
+/// Starts a contour at `point`, which an operator other than a move does
+/// only in a malformed charstring. O(1).
+#[cold]
+#[inline(never)]
+fn start<S: Sink>(pen: &mut S, [x, y]: Point) {
+    pen.move_to(x, y);
 }
 
-/// Emits a relative cubic curve on an open contour, updating `point` and
-/// `bounds`. O(1) for [`Pen`], O(min(s, limit)) for [`FlattenPen`] sampling s
-/// pieces.
-#[inline(always)]
-fn emit_curve<S: Sink>(point: &mut Point, bounds: &mut Bounds, pen: &mut S, d: [f32; 6]) {
-    let [x, y] = *point;
-    let c0x = x + d[0];
-    let c0y = y + d[1];
-    let c1x = c0x + d[2];
-    let c1y = c0y + d[3];
-    let ex = c1x + d[4];
-    let ey = c1y + d[5];
-    *point = [ex, ey];
-    bounds.grow(c0x, c0y);
-    bounds.grow(c1x, c1y);
-    bounds.grow(ex, ey);
-    pen.cubic_to(c0x, c0y, c1x, c1y, ex, ey);
+/// An open contour while an operator draws on it: the current point, the
+/// bounds of the points drawn, and the pen.
+struct Path<'a, S> {
+    point: Point,
+    bounds: Bounds,
+    open: bool,
+    pen: &'a mut S,
+}
+
+impl<S: Sink> Path<'_, S> {
+    /// Opens a contour at the current point if none is open. O(1).
+    #[inline(always)]
+    fn open(&mut self) {
+        if !self.open {
+            start(self.pen, self.point);
+            self.open = true;
+        }
+    }
+
+    /// Draws a line by (`dx`, `dy`). O(1).
+    #[inline(always)]
+    fn line(&mut self, dx: f32, dy: f32) {
+        self.open();
+        let [x, y] = [self.point[0] + dx, self.point[1] + dy];
+        self.point = [x, y];
+        self.bounds.grow(x, y);
+        self.pen.line_to(x, y);
+    }
+
+    /// Draws a curve through three points, each by its difference from the
+    /// one before. O(1) for [`Pen`], O(min(s, limit)) for [`FlattenPen`]
+    /// sampling s pieces.
+    #[inline(always)]
+    fn curve(&mut self, [dx0, dy0, dx1, dy1, dx2, dy2]: [f32; 6]) {
+        self.open();
+        let [x0, y0] = [self.point[0] + dx0, self.point[1] + dy0];
+        let [x1, y1] = [x0 + dx1, y0 + dy1];
+        let [x2, y2] = [x1 + dx2, y1 + dy2];
+        self.point = [x2, y2];
+        self.bounds.grow(x0, y0);
+        self.bounds.grow(x1, y1);
+        self.bounds.grow(x2, y2);
+        self.pen.cubic_to(x0, y0, x1, y1, x2, y2);
+    }
+
+    /// Draws a line by each pair of `args`. O(a) for a operands.
+    #[inline(always)]
+    fn lines(&mut self, args: &[f32]) {
+        for &[dx, dy] in args.as_chunks().0 {
+            self.line(dx, dy);
+        }
+    }
+
+    /// Draws a curve by each six of `args`. O(a) for a operands, beside
+    /// what [`Path::curve`] takes.
+    #[inline(always)]
+    fn curves(&mut self, args: &[f32]) {
+        for &by in args.as_chunks().0 {
+            self.curve(by);
+        }
+    }
 }
 
 /// The subroutines of an INDEX, which calls name by numbers its count
@@ -561,48 +602,28 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
         }
     }
 
+    /// Starts a contour (`dx`, `dy`) from the current point. O(1).
     #[inline(always)]
     fn move_by(&mut self, dx: f32, dy: f32) {
-        let x = self.point[0] + dx;
-        let y = self.point[1] + dy;
+        let [x, y] = [self.point[0] + dx, self.point[1] + dy];
         self.point = [x, y];
         self.bounds.grow(x, y);
         self.pen.move_to(x, y);
         self.open = true;
     }
 
-    /// Opens a contour at the current point if none is open. O(1).
+    /// Draws with `f` on the open contour, opening one at the current point
+    /// if none is. O(1) beyond `f`.
     #[inline(always)]
-    fn ensure_open(&mut self) {
-        if !self.open {
-            self.open_contour();
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn open_contour(&mut self) {
-        self.pen.move_to(self.point[0], self.point[1]);
-        self.open = true;
-    }
-
-    /// Runs `f` on an open contour with local `point` and `bounds` copies
-    /// written back once when `f` returns. O(1) beyond `f`.
-    #[inline(always)]
-    fn with_open_path(&mut self, f: impl FnOnce(&mut Point, &mut Bounds, &mut S)) {
-        self.ensure_open();
-        let mut point = self.point;
-        let mut bounds = self.bounds;
-        f(&mut point, &mut bounds, self.pen);
-        self.point = point;
-        self.bounds = bounds;
-    }
-
-    /// Emits a relative cubic curve, opening a contour if needed. O(1) for
-    /// [`Pen`], O(min(s, limit)) for [`FlattenPen`] sampling s pieces.
-    #[inline(always)]
-    fn curve_by(&mut self, d: [f32; 6]) {
-        self.with_open_path(|point, bounds, pen| emit_curve(point, bounds, pen, d));
+    fn draw(&mut self, f: impl FnOnce(&mut Path<S>)) {
+        let mut path = Path {
+            point: self.point,
+            bounds: self.bounds,
+            open: self.open,
+            pen: self.pen,
+        };
+        f(&mut path);
+        (self.point, self.bounds, self.open) = (path.point, path.bounds, path.open);
     }
 
     #[inline(always)]
@@ -759,119 +780,76 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
         Ok((base + n, rem))
     }
 
-    /// A path operator `op` (other than a move) over `args`. O(a) for [`Pen`],
-    /// O(a + min(s, limit)) for [`FlattenPen`] sampling s curve pieces across
-    /// its a operands.
+    /// The path operator `op`, other than a move, over `args`, of which it
+    /// draws the whole segments. O(a) for [`Pen`], O(a + min(s, limit)) for
+    /// [`FlattenPen`] sampling s curve pieces across its a operands.
     #[inline(never)]
     fn path(&mut self, op: u8, args: &[f32]) {
-        match op {
-            5 => {
-                if args.len() >= 2 {
-                    self.with_open_path(|point, bounds, pen| {
-                        for pair in args.chunks_exact(2) {
-                            emit_line(point, bounds, pen, pair[0], pair[1]);
-                        }
-                    });
-                }
-            }
+        self.draw(|path| match op {
+            // rlineto: {dx dy}+.
+            5 => path.lines(args),
+            // hlineto and vlineto: lines in turn along x and y.
             6 | 7 => {
-                if !args.is_empty() {
-                    self.with_open_path(|point, bounds, pen| {
-                        let mut horizontal = op == 6;
-                        for &d in args {
-                            if horizontal {
-                                emit_line(point, bounds, pen, d, 0.0);
-                            } else {
-                                emit_line(point, bounds, pen, 0.0, d);
-                            }
-                            horizontal = !horizontal;
-                        }
-                    });
+                let mut horizontal = op == 6;
+                for &d in args {
+                    if horizontal {
+                        path.line(d, 0.0);
+                    } else {
+                        path.line(0.0, d);
+                    }
+                    horizontal = !horizontal;
                 }
             }
-            8 => {
-                if args.len() >= 6 {
-                    self.with_open_path(|point, bounds, pen| {
-                        for six in args.chunks_exact(6) {
-                            emit_curve(point, bounds, pen, six.try_into().expect("six"));
-                        }
-                    });
-                }
-            }
+            // rrcurveto: {dxa dya dxb dyb dxc dyc}+.
+            8 => path.curves(args),
+            24 | 25 if args.len() < 8 => {}
+            // rcurveline: rrcurveto's, then dx dy.
             24 => {
-                if args.len() >= 8 {
-                    self.with_open_path(|point, bounds, pen| {
-                        let curves = (args.len() - 2) / 6;
-                        for six in args[..curves * 6].chunks_exact(6) {
-                            emit_curve(point, bounds, pen, six.try_into().expect("six"));
-                        }
-                        let rest = &args[curves * 6..];
-                        emit_line(point, bounds, pen, rest[0], rest[1]);
-                    });
-                }
+                let (curves, line) = args.split_at((args.len() - 2) / 6 * 6);
+                path.curves(curves);
+                path.line(line[0], line[1]);
             }
+            // rlinecurve: rlineto's, then dxa dya dxb dyb dxc dyc.
             25 => {
-                if args.len() >= 8 {
-                    self.with_open_path(|point, bounds, pen| {
-                        let lines = (args.len() - 6) / 2;
-                        for pair in args[..lines * 2].chunks_exact(2) {
-                            emit_line(point, bounds, pen, pair[0], pair[1]);
-                        }
-                        let six = &args[lines * 2..lines * 2 + 6];
-                        emit_curve(point, bounds, pen, six.try_into().expect("six"));
-                    });
-                }
+                let (lines, curve) = args.split_at((args.len() - 6) / 2 * 2);
+                path.lines(lines);
+                path.curves(curve);
             }
+            // vvcurveto: dx1? {dya dxb dyb dyc}+; hhcurveto: dy1? {dxa dxb
+            // dyb dxc}+.
             26 | 27 => {
-                // vvcurveto: dx1? {dya dxb dyb dyc}+; hhcurveto: dy1?
-                // {dxa dxb dyb dxc}+.
-                let mut args = args;
-                let mut first = 0.0;
-                if args.len() % 4 == 1 {
-                    first = args[0];
-                    args = &args[1..];
-                }
-                if args.len() >= 4 {
-                    self.with_open_path(|point, bounds, pen| {
-                        for four in args.chunks_exact(4) {
-                            let d = if op == 26 {
-                                [first, four[0], four[1], four[2], 0.0, four[3]]
-                            } else {
-                                [four[0], first, four[1], four[2], four[3], 0.0]
-                            };
-                            emit_curve(point, bounds, pen, d);
-                            first = 0.0;
-                        }
+                let (mut first, args) = match args.len() % 4 {
+                    1 => (args[0], &args[1..]),
+                    _ => (0.0, args),
+                };
+                for &[a, b, c, d] in args.as_chunks().0 {
+                    path.curve(if op == 26 {
+                        [first, a, b, c, 0.0, d]
+                    } else {
+                        [a, first, b, c, d, 0.0]
                     });
+                    first = 0.0;
                 }
             }
+            // vhcurveto (30) and hvcurveto: curves that start in turn along
+            // y and x; the last may take a fifth operand.
             _ => {
-                // 30 and 31: curves alternating between starting vertical
-                // and horizontal; the last may take a fifth operand.
-                if args.len() >= 4 {
-                    self.with_open_path(|point, bounds, pen| {
-                        let mut horizontal = op == 31;
-                        let mut index = 0;
-                        while index + 4 <= args.len() {
-                            let a = &args[index..index + 4];
-                            let last = if args.len() - index == 5 {
-                                args[index + 4]
-                            } else {
-                                0.0
-                            };
-                            let d = if horizontal {
-                                [a[0], 0.0, a[1], a[2], last, a[3]]
-                            } else {
-                                [0.0, a[0], a[1], a[2], a[3], last]
-                            };
-                            emit_curve(point, bounds, pen, d);
-                            horizontal = !horizontal;
-                            index += 4;
-                        }
+                let mut horizontal = op == 31;
+                let (fours, rest) = args.as_chunks();
+                for (i, &[a, b, c, d]) in fours.iter().enumerate() {
+                    let last = match *rest {
+                        [last] if i + 1 == fours.len() => last,
+                        _ => 0.0,
+                    };
+                    path.curve(if horizontal {
+                        [a, 0.0, b, c, last, d]
+                    } else {
+                        [0.0, a, b, c, d, last]
                     });
+                    horizontal = !horizontal;
                 }
             }
-        }
+        });
     }
 
     /// The arithmetic, storage, or conditional operator `12 op` over the
@@ -986,40 +964,38 @@ impl<'s, 'p, 'h, 'b, S: CffSink> Machine<'s, 'p, 'h, 'b, S> {
         Ok(left + 1)
     }
 
-    /// The escaped operator `12 op` over `s`, its operands: a flex as its
+    /// The escaped operator `12 op` over its operands `args`: a flex as its
     /// two curves. O(1) for [`Pen`], O(min(p, limit)) for [`FlattenPen`]
     /// sampling p curve pieces.
     #[cold]
     #[inline(never)]
-    fn escape(&mut self, op: u8, s: &[f32]) -> Result<()> {
-        match (op, s.len()) {
-            (35, 13) => {
-                self.curve_by(s[0..6].try_into().expect("six"));
-                self.curve_by(s[6..12].try_into().expect("six"));
+    fn escape(&mut self, op: u8, args: &[f32]) -> Result<()> {
+        let curves = match (op, args) {
+            // flex, whose flex depth is for low resolutions.
+            (35, &[a, b, c, d, e, f, g, h, i, j, k, l, _]) => {
+                [[a, b, c, d, e, f], [g, h, i, j, k, l]]
             }
-            (34, 7) => {
-                self.curve_by([s[0], 0.0, s[1], s[2], s[3], 0.0]);
-                self.curve_by([s[4], 0.0, s[5], -s[2], s[6], 0.0]);
+            // hflex, which starts and ends at one y.
+            (34, &[a, c, d, e, g, i, k]) => [[a, 0.0, c, d, e, 0.0], [g, 0.0, i, -d, k, 0.0]],
+            // hflex1, likewise.
+            (36, &[a, b, c, d, e, g, i, j, k]) => {
+                [[a, b, c, d, e, 0.0], [g, 0.0, i, j, k, -(b + d + j)]]
             }
-            (36, 9) => {
-                self.curve_by([s[0], s[1], s[2], s[3], s[4], 0.0]);
-                let dy6 = -(s[1] + s[3] + s[7]);
-                self.curve_by([s[5], 0.0, s[6], s[7], s[8], dy6]);
-            }
-            (37, 11) => {
-                let dx: f32 = s[0..10].iter().step_by(2).sum();
-                let dy: f32 = s[1..10].iter().step_by(2).sum();
-                self.curve_by(s[0..6].try_into().expect("six"));
-                let (dx6, dy6) = if dx.abs() > dy.abs() {
-                    (s[10], -dy)
+            // flex1, which ends at the start's y or x, as it went farther
+            // along the other.
+            (37, &[a, b, c, d, e, f, g, h, i, j, last]) => {
+                let (dx, dy) = (a + c + e + g + i, b + d + f + h + j);
+                let (k, l) = if dx.abs() > dy.abs() {
+                    (last, -dy)
                 } else {
-                    (-dx, s[10])
+                    (-dx, last)
                 };
-                self.curve_by([s[6], s[7], s[8], s[9], dx6, dy6]);
+                [[a, b, c, d, e, f], [g, h, i, j, k, l]]
             }
             (34..=37, _) => return Err(Error::Malformed("flex operands")),
             _ => return Err(Error::Unsupported("charstring operator")),
-        }
+        };
+        self.draw(|path| path.curves(curves.as_flattened()));
         Ok(())
     }
 
