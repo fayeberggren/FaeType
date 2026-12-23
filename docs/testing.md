@@ -33,6 +33,9 @@ test data from `target/data/`. What each suite must establish is in
    cargo test --workspace --release
    ```
 
+   It also compiles the [README](../README.md#example)'s example as a doc test,
+   which does not run, since what it draws depends on the installed fonts.
+
    SPIRV-Tools' `spirv-val`, when installed, checks the GPU kernels' modules
    under Vulkan 1.2's rules. Without it those checks print
    `spirv-val not run: not installed`.

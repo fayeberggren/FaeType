@@ -44,3 +44,8 @@ mod test_fonts;
 mod test_memory;
 pub mod unicode;
 pub mod xml;
+
+/// Compiles the example of `README.md` as a doc test.
+#[cfg(all(doctest, target_os = "linux"))]
+#[doc = include_str!("../README.md")]
+struct Readme;

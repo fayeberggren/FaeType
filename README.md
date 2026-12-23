@@ -16,6 +16,80 @@ It goes the whole way from a string to an image:
 
 [docs/design.md](docs/design.md) describes the design and what is built.
 
+## Example
+
+This lays a paragraph out in the fonts installed on your system and draws it into
+an image of one byte a pixel, 255 where a glyph covers the pixel whole:
+
+```rust,no_run
+use std::sync::Arc;
+
+use faetype::discovery::{FontCollection, Options, Query};
+use faetype::face::Scratch;
+use faetype::fit::Mode;
+use faetype::layout::{
+    Decoration, Faces, Families, ParagraphLayout, ParagraphStyle, Style, StyleSpan,
+};
+use faetype::raster::{FillRule, rasterize};
+use faetype::shape::ShapeCache;
+
+// Find the fonts. A later run reads what it found from "my-app"'s cache.
+let fonts = Arc::new(FontCollection::scan(Options::new("my-app")));
+
+// Give the text its style, which may change along it from span to span.
+let text = "FæType turns text into pixels: English, עברית, and العربية.";
+let style = Style {
+    faces: Faces::Families(Families {
+        collection: fonts,
+        query: Query::family("sans-serif"),
+        variations: Vec::new(),
+    }),
+    size: 32.0,
+    letter_spacing: 0.0,
+    features: Vec::new(),
+    language: "en".to_owned(),
+    color: [0.0, 0.0, 0.0, 1.0],
+    decoration: Decoration::default(),
+    inline_box: None,
+};
+let spans = [StyleSpan { range: 0..text.len(), style }];
+
+// Lay it out in lines of at most 400 pixels. The cache keeps shaped words for
+// the next text.
+let mut cache = ShapeCache::new();
+let flow = ParagraphStyle { max_width: 400.0, ..ParagraphStyle::default() };
+let layout = ParagraphLayout::new(&mut cache, text, &spans, &flow);
+
+// Draw each glyph where the layout places it.
+let (width, height) = (layout.width().ceil() as usize, layout.height().ceil() as usize);
+let mut image = vec![0u8; width * height];
+let (mut scratch, mut outline) = (Scratch::default(), Vec::new());
+for run in layout.lines().flat_map(|line| line.runs()) {
+    for glyph in run.glyphs() {
+        let (x, y) = (glyph.x.floor(), glyph.y.round());
+        let phase = [glyph.x - x, 0.0];
+        outline.clear();
+        let drawn =
+            run.face.raster(glyph.id, run.size, phase, Mode::None, &mut scratch, &mut outline);
+        // A space has no outline.
+        let Some(drawn) = drawn else { continue };
+        let (area, rule) = (drawn.raster, FillRule::NonZero);
+        let coverage = rasterize(area.width, area.height, rule, drawn.overlap, &outline);
+        for (at, covered) in coverage.into_iter().enumerate() {
+            let (row, column) = (at / area.width as usize, at % area.width as usize);
+            let x = x as i32 + area.x + column as i32;
+            let y = y as i32 + area.y + row as i32;
+            if (0..width as i32).contains(&x) && (0..height as i32).contains(&y) {
+                let pixel = &mut image[y as usize * width + x as usize];
+                *pixel = pixel.saturating_add(covered);
+            }
+        }
+    }
+}
+```
+
+`atlas::GlyphCache` keeps drawn glyphs for a renderer, colour glyphs too.
+
 ## Building and testing
 
 You need Rust 1.88 or later. `cargo build` builds FæType.
