@@ -11,6 +11,8 @@
 //! prints "not run" and passes.
 
 mod common;
+#[path = "common/invariants.rs"]
+mod invariants;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,6 +38,7 @@ use faetype::unicode::props::{self, BidiClass, EastAsianWidth, GeneralCategory, 
 use faetype::unicode::{bidi, complex, segment};
 
 use common::number;
+use invariants::{invariants, is_break};
 
 /// The most failures a suite lists.
 const SHOWN: usize = 10;
@@ -131,90 +134,11 @@ fn css_affix(input: &str, offset: usize) -> bool {
     suffix || prefix
 }
 
-/// Whether `c` ends a line: a mandatory break or a paragraph separator.
-fn is_break(c: char) -> bool {
-    let p = props::get(c);
-    matches!(
-        p.line_break,
-        LineBreak::BK | LineBreak::CR | LineBreak::LF | LineBreak::NL
-    ) || p.bidi_class == BidiClass::B
-}
-
 /// Whether `c` is white space that may hang at the end of a line: layout
 /// hangs it where its bidi class or its item's level puts it at the
 /// paragraph's level.
 fn is_space(c: char) -> bool {
     c == '\t' || (props::get(c).general_category == GeneralCategory::Zs && c != '\u{A0}')
-}
-
-/// The layout invariants (`docs/design.md`, Tests): the lines partition
-/// the text; every glyph's cluster lies on its line, and each cluster's
-/// glyphs are adjacent, so every cluster appears once; and every cursor,
-/// each grapheme boundary on a line up to the separators that end it,
-/// round-trips: hitting its primary caret gives a cursor with a caret at
-/// the same place. O(lines × (graphemes × clusters on a line)).
-fn invariants(layout: &ParagraphLayout, text: &str) -> Result<(), String> {
-    let mut at = 0;
-    for line in layout.lines() {
-        if line.range.start != at {
-            return Err(format!("line {:?} does not start at {at}", line.range));
-        }
-        at = line.range.end;
-        let mut clusters: Vec<usize> = line
-            .runs()
-            .flat_map(|run| run.glyphs())
-            .map(|glyph| glyph.cluster)
-            .collect();
-        if let Some(outside) = clusters.iter().find(|&&c| !line.range.contains(&c)) {
-            return Err(format!("cluster {outside} off line {:?}", line.range));
-        }
-        clusters.dedup();
-        let unique: BTreeSet<usize> = clusters.iter().copied().collect();
-        if unique.len() != clusters.len() {
-            return Err(format!("a cluster of line {:?} is split", line.range));
-        }
-        let content_end = text[line.range.clone()]
-            .char_indices()
-            .rev()
-            .take_while(|&(_, c)| is_break(c))
-            .last()
-            .map_or(line.range.end, |(offset, _)| line.range.start + offset);
-        let soft = !line.hard_break;
-        let mut cursors: Vec<Cursor> = segment::graphemes(text)
-            .chain([text.len()])
-            .filter(|&o| line.range.start <= o && o <= content_end)
-            .filter(|&o| !soft || o < line.range.end)
-            .map(|offset| Cursor {
-                offset,
-                affinity: Affinity::Downstream,
-            })
-            .collect();
-        if soft {
-            cursors.push(Cursor {
-                offset: line.range.end,
-                affinity: Affinity::Upstream,
-            });
-        }
-        for cursor in cursors {
-            let p = layout.caret(cursor).primary;
-            let hit = layout.hit_test(p.x, p.top + p.height / 2.0);
-            let again = layout.caret(hit);
-            let same = [Some(again.primary), again.secondary]
-                .into_iter()
-                .flatten()
-                .any(|c| (c.x - p.x).abs() < 1e-3 && c.top == p.top);
-            if !same {
-                return Err(format!(
-                    "{cursor:?} at {} hits {hit:?} at {again:?}",
-                    number(p.x)
-                ));
-            }
-        }
-    }
-    if at != text.len() {
-        return Err(format!("the lines end at {at}"));
-    }
-    Ok(())
 }
 
 /// Comic Mono's advance at the conformance cases' 16 px per em: 1.116 of
@@ -395,7 +319,7 @@ fn line_break_case(
     if let Some(missed) = forced.iter().find(|at| !ends.contains(at)) {
         return Err(format!("no line ends at the mandatory break {missed}"));
     }
-    invariants(&wrapped, input)?;
+    invariants(&wrapped, input, &ParagraphStyle::default(), 0.0)?;
     for writing_mode in [WritingMode::VerticalRl, WritingMode::VerticalLr] {
         let how = ParagraphStyle {
             writing_mode,
@@ -403,7 +327,8 @@ fn line_break_case(
             ..ParagraphStyle::default()
         };
         let vertical = ParagraphLayout::new(cache, input, &spans, &how);
-        invariants(&vertical, input).map_err(|error| format!("{writing_mode:?}: {error}"))?;
+        invariants(&vertical, input, &how, 0.0)
+            .map_err(|error| format!("{writing_mode:?}: {error}"))?;
     }
     rebreaks(cache, &mut free, input, &spans, None)
 }
@@ -506,7 +431,7 @@ fn bidi_case(
     if found != expected {
         return Err(format!("clusters {found:?}, not {expected:?}"));
     }
-    invariants(&layout, input)?;
+    invariants(&layout, input, &ParagraphStyle::default(), 0.0)?;
     rebreaks(cache, &mut layout, input, &spans, direction)
 }
 
@@ -690,7 +615,8 @@ fn turned_word(root: &Path) -> Option<Result<String, String>> {
     let layout = one_line(text, &[&thai]);
     let glyphs = first(&layout).runs().flat_map(|run| run.glyphs());
     let clusters: Vec<usize> = glyphs.map(|glyph| glyph.cluster).collect();
-    Some(match invariants(&layout, text) {
+    let flow = ParagraphStyle::default();
+    Some(match invariants(&layout, text, &flow, 0.0) {
         // The override has a glyph too, without an advance.
         Ok(()) if clusters != [0, 9, 3, 3, 3] => Err(format!("its clusters are {clusters:?}")),
         checked => checked.map(|()| "2 letters in their clusters".into()),
