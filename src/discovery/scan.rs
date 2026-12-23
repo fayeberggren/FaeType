@@ -451,6 +451,8 @@ struct Walk<'a> {
 impl Walk<'_> {
     /// Walks the directory of `visit`, and gives those below it to go on to,
     /// in name order; `None` for one that is not there or was walked before.
+    /// O(l) expected for the l bytes of its entries' paths, plus
+    /// O(as for [`Walk::look_at`] and [`Walk::entry`]) for what it looks at.
     fn directory(&mut self, visit: Visit, mut watches: Option<&mut Watches>) -> Option<Vec<Visit>> {
         let (path, look, mut place) = (visit.path, visit.look, visit.place);
         let at = self.places.get(path.as_os_str()).copied();
@@ -520,7 +522,8 @@ impl Walk<'_> {
 
     /// Looks at the directory at `path`, `old`'s at `at` if it has it: its
     /// device and inode, and it anew where it changed. `None` where there is
-    /// none, it was walked before, or it cannot be read.
+    /// none, it was walked before, or it cannot be read. O(path length), plus
+    /// O(as for [`list`]) where it is listed.
     fn look_at(
         &mut self,
         path: &Path,
@@ -571,7 +574,8 @@ impl Walk<'_> {
     /// Looks at the entry `name` of `dir`, which was of `kind` when listed, is
     /// the previous index's file `old` if any, and whose way starts at the
     /// place `watched` among the watches; the directory it is or leads to, to
-    /// go on to.
+    /// go on to. O(as for [`Watches::enter`]), plus O(as for
+    /// [`record::read_file`]) for a file that is new or changed.
     fn entry(
         &mut self,
         dir: &Path,

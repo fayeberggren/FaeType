@@ -273,7 +273,8 @@ impl Watches {
         }
     }
 
-    /// Begins a scan: one of everything makes every watch again.
+    /// Begins a scan: one of everything makes every watch again. O(w) for the w
+    /// watches it drops.
     pub fn begin(&mut self) {
         self.changed = false;
         if self.everything {
