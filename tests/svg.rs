@@ -1454,7 +1454,7 @@ fn main() -> ExitCode {
         number(unlike.len()),
         number(lacking)
     );
-    let icons = target.join("lucide/package/icons");
+    let icons = target.join("lucide/icons");
     if icons.is_dir() {
         let mut files = Vec::new();
         self::documents(&icons, &mut files);
