@@ -8,7 +8,7 @@
 use std::mem::take;
 use std::ops::Range;
 
-use super::ledger::{Ledger, Words};
+use super::ledger::{Ledger, Sets};
 use super::row::{ASK, Row};
 use super::rules::begins;
 use super::{Job, Open, Place, Recipe, Record, Saw, Tried, history};
@@ -28,9 +28,8 @@ pub(super) struct Held {
     /// For a glyph and the next one the number of a set, and the sum that those
     /// add which the set leaves out for it.
     pairs: Ledger,
-    /// Each different set of entries once, a bit each in words of 32. The
-    /// first is empty.
-    sets: Words,
+    /// The sets of entries. The first is empty.
+    sets: Sets,
     /// A bit for each glyph that is known to begin nothing, as most ideographs.
     idle: Vec<u64>,
     /// For each 64 entries.
@@ -103,7 +102,7 @@ impl Held {
         let seed = Seed::new();
         let mut held = Held {
             pairs: Ledger::new(seed),
-            sets: Words::new(seed),
+            sets: Sets::new(seed, 2 * turns.len()),
             idle: Vec::new(),
             turns: turns.collect(),
             spare: Vec::new(),
@@ -141,21 +140,16 @@ impl Held {
         self.pairs.get(key(glyph, next)).map(Pair::read)
     }
 
-    /// Where the set of that number stands in `sets`.
-    fn place(&self, number: u16) -> u32 {
-        u32::from(number) * (2 * self.turns.len() as u32 + 1)
-    }
-
     /// The entries of `word` in a set that are on with these `switches`.
     /// O(different switches).
     fn entries(&self, number: u16, word: usize, switches: u32) -> u64 {
-        let half = |at| u64::from(self.sets.asked(self.place(number), at));
+        let set = self.sets.get(number);
         let turns = &self.turns[word];
         let switched = turns.switched.iter();
         let on = switched
             .filter(|its| its.0 & switches != 0)
             .fold(turns.whole, |on, its| on | its.1);
-        (half(2 * word) | half(2 * word + 1) << 32) & on
+        (u64::from(set[2 * word]) | u64::from(set[2 * word + 1]) << 32) & on
     }
 
     /// The number of `set`, if there is room for it. O(entries / 32).
@@ -163,8 +157,7 @@ impl Held {
         if !self.has_room() {
             return None;
         }
-        let place = self.sets.keep(set, &[])? as usize;
-        u16::try_from(place / (set.len() + 1)).ok()
+        self.sets.keep(set)
     }
 
     /// Notes that entry `number` needs no more tries at the pair, as all it does
@@ -175,7 +168,7 @@ impl Held {
         };
         let mut set = take(&mut self.spare);
         set.clear();
-        set.extend_from_slice(self.sets.entry(self.place(pair.set))[0]);
+        set.extend_from_slice(self.sets.get(pair.set));
         let (word, bit) = (usize::from(number / 32), 1 << (number % 32));
         // Another place of the row can have settled it before.
         let new = set[word] & bit != 0;

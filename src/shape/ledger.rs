@@ -1,5 +1,5 @@
-//! The two kinds of table that keep answers: a [`Ledger`] for keys of 4
-//! bytes, and [`Words`] for any others.
+//! What keeps answers from run to run: a [`Ledger`] by keys of 4 bytes, and
+//! [`Sets`], each by its number.
 //!
 //! What a table doesn't keep is asked anew, so it may refuse an answer, but
 //! it never gives a wrong one, and never forgets one that it took.
@@ -119,25 +119,26 @@ impl Ledger {
     }
 }
 
-/// Answers of any length by questions of any length, and one number for each
-/// different content: a row of words beside a ledger.
+/// Sets of numbers, a bit each in words of 32, and all of one size: each
+/// different set once, by the order in which they came.
 ///
-/// The ledger holds a question's hash, and the number of the entry that has
-/// the whole question. Of two questions with one hash only the first is kept.
+/// A ledger has the number of a set by its hash. Of two sets with one hash only
+/// the first is kept.
 #[derive(Debug)]
-pub(super) struct Words {
+pub(super) struct Sets {
     seed: Seed,
     numbers: Ledger,
-    /// Entry after entry: the lengths of its question and its answer, 16
-    /// bits each, then the two.
+    /// How many words a set has.
+    size: usize,
     words: Vec<u32>,
 }
 
-impl Words {
-    pub fn new(seed: Seed) -> Words {
-        Words {
+impl Sets {
+    pub fn new(seed: Seed, size: usize) -> Sets {
+        Sets {
             seed,
             numbers: Ledger::new(seed),
+            size,
             words: Vec::new(),
         }
     }
@@ -147,56 +148,30 @@ impl Words {
         self.numbers.bytes() + size_of::<u32>() * self.words.capacity()
     }
 
-    /// The answer to `question`. O(question).
-    pub fn find(&self, question: &[u32]) -> Option<&[u32]> {
-        let [kept, answer] = self.entry(self.numbers.get(self.hash(question))?);
-        (kept == question).then_some(answer)
+    /// Set `number`. O(1).
+    pub fn get(&self, number: u16) -> &[u32] {
+        &self.words[usize::from(number) * self.size..][..self.size]
     }
 
-    /// Keeps `answer` to `question`, unless it has one already; the number of
-    /// the question's entry, or `None` if there is no room for one. The
-    /// number is the place of the entry's first word, so entries of one size
-    /// have even distances. O(question + answer), as [`Ledger::put`] besides.
-    pub fn keep(&mut self, question: &[u32], answer: &[u32]) -> Option<u32> {
-        let hash = self.hash(question);
+    /// Keeps `set`, unless it is there already; its number, or `None` if there
+    /// is no room for it. O(words of a set), as [`Ledger::put`] besides.
+    pub fn keep(&mut self, set: &[u32]) -> Option<u16> {
+        let hash = self.hash(set);
         if let Some(number) = self.numbers.get(hash) {
-            return (self.entry(number)[0] == question).then_some(number);
+            return Some(number as u16).filter(|&number| self.get(number) == set);
         }
-        let number = u32::try_from(self.words.len()).ok()?;
-        let lengths = [question, answer].map(|words| u16::try_from(words.len()));
-        let [Ok(asked), Ok(answered)] = lengths else {
-            return None;
-        };
-        if !self.numbers.put(hash, number) {
+        let number = u16::try_from(self.numbers.held).ok()?;
+        if !self.numbers.put(hash, number.into()) {
             return None;
         }
-        self.words
-            .push(u32::from(asked) << 16 | u32::from(answered));
-        self.words.extend_from_slice(question);
-        self.words.extend_from_slice(answer);
+        self.words.extend_from_slice(set);
         Some(number)
     }
 
-    /// The question and the answer of the entry that [`Words::keep`] gave
-    /// `number`. O(1).
-    pub fn entry(&self, number: u32) -> [&[u32]; 2] {
-        let (lengths, rest) = self.words[number as usize..]
-            .split_first()
-            .expect("the number of an entry");
-        let (question, rest) = rest.split_at((lengths >> 16) as usize);
-        [question, &rest[..(lengths & 0xFFFF) as usize]]
-    }
-
-    /// Word `at` of the question that has the entry `number`. O(1).
-    pub fn asked(&self, number: u32, at: usize) -> u32 {
-        self.words[number as usize + 1 + at]
-    }
-
-    /// The hash of `question`, never 0. O(question).
-    fn hash(&self, question: &[u32]) -> u32 {
+    /// The hash of `set`, never 0. O(words of a set).
+    fn hash(&self, set: &[u32]) -> u32 {
         let mut mix = self.seed.mix();
-        mix.pair(question.len() as u64, 0);
-        for four in question.chunks(4) {
+        for four in set.chunks(4) {
             let word = |i: usize| u64::from(four.get(i).copied().unwrap_or(0));
             mix.pair(word(0) | word(1) << 32, word(2) | word(3) << 32);
         }
@@ -227,7 +202,7 @@ mod tests {
         Seed::fixed([n.wrapping_mul(0x9E37_79B9_7F4A_7C15), n ^ 0x5851_F42D])
     }
 
-    /// Under this seed every question of one or two words has one hash.
+    /// Under this seed every set of one or two words has one hash.
     fn colliding() -> Seed {
         Seed::fixed([1, 0])
     }
@@ -353,59 +328,37 @@ mod tests {
     }
 
     #[test]
-    fn words_give_equal_questions_one_number() {
-        let mut words = Words::new(seed(5));
-        assert_eq!(words.find(&[]), None);
-        let questions: Vec<Vec<u32>> = (0..300)
-            .map(|n| (0..n % 9).map(|i| i * n).collect())
-            .collect();
-        let numbers: Vec<_> = questions
-            .iter()
-            .map(|q| words.keep(q, &[q.len() as u32, 7]))
-            .collect();
-        for (question, number) in questions.iter().zip(&numbers) {
-            let answer = [question.len() as u32, 7];
-            assert_eq!(words.find(question), Some(&answer[..]));
-            assert_eq!(words.entry(number.expect("kept")), [&question[..], &answer]);
-            // The first answer stays.
-            assert_eq!(words.keep(question, &[1]), *number);
+    fn equal_sets_have_one_number() {
+        let mut sets = Sets::new(seed(5), 3);
+        let set = |n: u16| [n % 200, 7, n % 3].map(u32::from);
+        for n in 0..1200 {
+            assert_eq!(sets.keep(&set(n)), Some(n % 600));
+            assert_eq!(sets.get(n % 600), set(n));
         }
-        let different: std::collections::HashSet<_> = questions.iter().collect();
-        let given: std::collections::HashSet<_> = numbers.iter().collect();
-        assert_eq!(given.len(), different.len());
-        // A question that another begins with is another question.
-        assert!(words.keep(&[1, 2, 3], &[4]).is_some());
-        assert_eq!(words.find(&[1, 2]), None);
-        assert!(words.bytes() >= size_of_val(words.words.as_slice()) + words.numbers.bytes());
+        assert_eq!(sets.words.len(), 3 * 600);
+        assert!(sets.bytes() >= size_of_val(sets.words.as_slice()) + sets.numbers.bytes());
+        // Without entries there is one set.
+        let mut empty = Sets::new(seed(5), 0);
+        assert_eq!((empty.keep(&[]), empty.keep(&[])), (Some(0), Some(0)));
+        assert_eq!(empty.get(0), []);
     }
 
     #[test]
-    fn words_of_one_size_lie_at_even_distances() {
-        let mut sets = Words::new(seed(6));
-        for n in 0..50 {
-            assert_eq!(sets.keep(&[n, n, n, n], &[]), Some(5 * n));
+    fn of_two_sets_with_one_hash_the_first_is_kept() {
+        let mut sets = Sets::new(colliding(), 2);
+        assert_eq!(sets.hash(&[1, 2]), sets.hash(&[3, 0]));
+        assert_eq!(sets.keep(&[1, 2]), Some(0));
+        assert_eq!(sets.keep(&[3, 0]), None);
+        assert_eq!(sets.keep(&[1, 2]), Some(0));
+    }
+
+    #[test]
+    fn no_more_sets_are_kept_than_numbers_there_are() {
+        let mut sets = Sets::new(seed(6), 1);
+        for n in 0..=65_535 {
+            assert_eq!(sets.keep(&[n]), Some(n as u16));
         }
-    }
-
-    #[test]
-    fn of_two_questions_with_one_hash_the_first_is_kept() {
-        let mut words = Words::new(colliding());
-        assert_eq!(words.hash(&[1, 2]), words.hash(&[3]));
-        assert_eq!(words.keep(&[1, 2], &[10]), Some(0));
-        assert_eq!(words.keep(&[3], &[11]), None);
-        assert_eq!(words.keep(&[1], &[12]), None);
-        assert_eq!(words.find(&[1, 2]), Some(&[10][..]));
-        assert_eq!((words.find(&[3]), words.find(&[1])), (None, None));
-    }
-
-    #[test]
-    fn words_refuse_what_is_longer_than_a_length_tells() {
-        let mut words = Words::new(seed(7));
-        let long = vec![1; 1 << 16];
-        assert_eq!(words.keep(&long, &[]), None);
-        assert_eq!(words.keep(&[1], &long), None);
-        assert_eq!(words.find(&[1]), None);
-        assert!(words.keep(&long[1..], &long[1..]).is_some());
-        assert_eq!(words.find(&long[1..]), Some(&long[1..]));
+        assert_eq!(sets.keep(&[65_536]), None);
+        assert_eq!(sets.keep(&[65_535]), Some(65_535));
     }
 }
