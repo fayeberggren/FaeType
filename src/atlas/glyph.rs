@@ -55,6 +55,22 @@ pub struct GlyphStyle {
     pub embedded_bitmap: EmbeddedBitmap,
 }
 
+impl GlyphStyle {
+    /// The key of `glyph`'s colour picture in this style, with the text's
+    /// colour when the picture reads it. O(1).
+    fn color_key(&self, instance: &FaceInstance, glyph: u16, reads_foreground: bool) -> Key {
+        let foreground = reads_foreground.then_some(self.foreground);
+        Key::Color {
+            instance: instance.clone(),
+            glyph,
+            size: self.size,
+            phase: self.phase & 15,
+            palette: self.palette,
+            foreground: foreground.map(|color| color.map(f32::to_bits)),
+        }
+    }
+}
+
 /// What a glyph drawn through the atlas gives the caller this frame.
 #[derive(Debug)]
 pub enum Drawn {
@@ -201,29 +217,21 @@ impl GlyphCache {
     ) -> Drawn {
         let face = instance.face();
         let formats = face.formats();
-        let phase = style.phase & 15;
         let ppem = style.size / 4;
         let embedded = style.embedded_bitmap.0
             && style.size.is_multiple_of(4)
             && formats.ebdt.get(ppem as usize) == Some(&true);
-        let color = |foreground: Option<Color>| Key::Color {
-            instance: instance.clone(),
-            glyph,
-            size: style.size,
-            phase,
-            palette: style.palette,
-            foreground: foreground.map(|c| c.map(f32::to_bits)),
-        };
         let coverage = |glyph| Key::Glyph {
             instance: instance.clone(),
             glyph,
             size: style.size,
-            phase,
+            phase: style.phase & 15,
             fit: style.fit,
             embedded,
         };
+        let color = |reads_foreground| style.color_key(instance, glyph, reads_foreground);
         if formats.color {
-            for key in [color(None), color(Some(style.foreground))] {
+            for key in [color(false), color(true)] {
                 if let Some(slot) = self.find(&key) {
                     return Drawn::Entry(slot);
                 }
@@ -234,103 +242,110 @@ impl GlyphCache {
             return Drawn::Entry(slot);
         }
         if formats.color {
-            for key in [color(None), color(Some(style.foreground))] {
+            for key in [color(false), color(true)] {
                 if let Some(image) = self.find_image(&key) {
                     return self.kept(key, image, create);
                 }
             }
         }
-        if embedded {
-            if let Some(image) = self.find_image(&own) {
-                return self.kept(own, image, create);
-            }
+        if embedded && let Some(image) = self.find_image(&own) {
+            return self.kept(own, image, create);
         }
         let mut drawn = if face.hostile() { 0 } else { glyph };
         if formats.color && drawn == glyph {
-            let fallen = match self.fallback(&own) {
-                Some(fallen) => Some(fallen),
-                None => {
-                    #[cfg(test)]
-                    tests::RENDERS.with(|renders| renders.set(renders.get() + 1));
-                    let color_style = color::Style {
-                        size: style.size as f32 / 4.0,
-                        phase: offset(phase),
-                        palette: style.palette,
-                        foreground: style.foreground,
-                    };
-                    let fallen = match color::render(instance, glyph, &color_style, scratch) {
-                        Ok(Rendered::Absent) => None,
-                        Ok(Rendered::Nothing) => Some(None),
-                        Ok(Rendered::Picture(p)) => {
-                            let image = Image {
-                                kind: Kind::Color,
-                                width: p.picture.width,
-                                height: p.picture.height,
-                                origin: [p.x, p.y],
-                                pixels: p.picture.pixels,
-                            };
-                            let key = color(p.reads_foreground.then_some(style.foreground));
-                            return self.place(key, image, create);
-                        }
-                        Ok(Rendered::Bitmap(b)) => {
-                            let image = Image {
-                                kind: Kind::Color,
-                                width: b.width,
-                                height: b.height,
-                                origin: bitmap_origin(phase, b.left, b.top),
-                                pixels: b.pixels,
-                            };
-                            return self.place(color(None), image, create);
-                        }
-                        Ok(Rendered::Notdef) => Some(Some(0)),
-                        Err(error) => {
-                            crate::log::line(format_args!(
-                                "colour glyph {glyph} of face {} draws its coverage: {error}",
-                                face.id()
-                            ));
-                            Some(Some(glyph))
-                        }
-                    };
-                    if let Some(fallen) = fallen {
-                        self.remember(own.clone(), fallen);
-                    }
-                    fallen
-                }
-            };
-            match fallen {
-                Some(None) => return Drawn::Nothing,
-                Some(Some(fallen)) => drawn = fallen,
-                None => {}
+            match self.color_glyph(instance, glyph, style, &own, scratch, create) {
+                Ok(picture) => return picture,
+                Err(fallback) => drawn = fallback,
             }
         }
-        let key = if drawn == glyph {
-            own
-        } else {
-            let key = coverage(drawn);
+        let mut key = own;
+        if drawn != glyph {
+            key = coverage(drawn);
             if let Some(slot) = self.find(&key) {
                 return Drawn::Entry(slot);
             }
-            if embedded {
-                if let Some(image) = self.find_image(&key) {
-                    return self.kept(key, image, create);
-                }
-            }
-            key
-        };
-        if embedded {
-            let setting = style.embedded_bitmap;
-            if let Some(b) = bitmap::coverage_glyph(face, drawn, ppem as f32, setting) {
-                let image = Image {
-                    kind: Kind::Coverage,
-                    width: b.width,
-                    height: b.height,
-                    origin: bitmap_origin(phase, b.left as f32, b.top as f32),
-                    pixels: b.coverage,
-                };
-                return self.place(key, image, create);
+            if embedded && let Some(image) = self.find_image(&key) {
+                return self.kept(key, image, create);
             }
         }
+        if embedded
+            && let Some(b) = bitmap::coverage_glyph(face, drawn, ppem as f32, style.embedded_bitmap)
+        {
+            let image = Image {
+                kind: Kind::Coverage,
+                width: b.width,
+                height: b.height,
+                origin: bitmap_origin(style.phase, b.left as f32, b.top as f32),
+                pixels: b.coverage,
+            };
+            return self.place(key, image, create);
+        }
         Drawn::Outline(Outline(key))
+    }
+
+    /// Draws `glyph`'s colour presentation, which the atlas does not hold,
+    /// or gives the glyph whose coverage draws instead: `glyph` or
+    /// `.notdef`, which the cache then remembers under `own`, `glyph`'s
+    /// coverage key, unless there is no colour presentation. O(as for
+    /// [`color::render`], and an insertion or
+    /// [`GlyphCache::insert_image`]), O(k) for comparing the key with each
+    /// of the boundedly many fallbacks of its hash once it is remembered.
+    fn color_glyph(
+        &mut self,
+        instance: &FaceInstance,
+        glyph: u16,
+        style: &GlyphStyle,
+        own: &Key,
+        scratch: &mut Scratch,
+        create: &mut dyn FnMut(usize, Kind) -> bool,
+    ) -> Result<Drawn, u16> {
+        if let Some(fallback) = self.fallback(own) {
+            return fallback.map_or(Ok(Drawn::Nothing), Err);
+        }
+        #[cfg(test)]
+        tests::RENDERS.with(|renders| renders.set(renders.get() + 1));
+        let color_style = color::Style {
+            size: style.size as f32 / 4.0,
+            phase: offset(style.phase),
+            palette: style.palette,
+            foreground: style.foreground,
+        };
+        let fallback = match color::render(instance, glyph, &color_style, scratch) {
+            Ok(Rendered::Absent) => return Err(glyph),
+            Ok(Rendered::Picture(p)) => {
+                let image = Image {
+                    kind: Kind::Color,
+                    width: p.picture.width,
+                    height: p.picture.height,
+                    origin: [p.x, p.y],
+                    pixels: p.picture.pixels,
+                };
+                let key = style.color_key(instance, glyph, p.reads_foreground);
+                return Ok(self.place(key, image, create));
+            }
+            Ok(Rendered::Bitmap(b)) => {
+                let image = Image {
+                    kind: Kind::Color,
+                    width: b.width,
+                    height: b.height,
+                    origin: bitmap_origin(style.phase, b.left, b.top),
+                    pixels: b.pixels,
+                };
+                let key = style.color_key(instance, glyph, false);
+                return Ok(self.place(key, image, create));
+            }
+            Ok(Rendered::Nothing) => None,
+            Ok(Rendered::Notdef) => Some(0),
+            Err(error) => {
+                crate::log::line(format_args!(
+                    "colour glyph {glyph} of face {} draws its coverage: {error}",
+                    instance.face().id()
+                ));
+                Some(glyph)
+            }
+        };
+        self.remember(own.clone(), fallback);
+        fallback.map_or(Ok(Drawn::Nothing), Err)
     }
 
     /// What the colour glyph of coverage key `key` fell back to, if the
