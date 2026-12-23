@@ -350,6 +350,16 @@ impl<'a> Itemizer<'a> {
             let (face, presentation) = known
                 .entry(cluster)
                 .or_insert_with(|| face_of(cluster, resolver, styled, cluster_script));
+            let item = |start| Item {
+                range: start..end,
+                face: face.clone(),
+                script: cluster_script,
+                presentation: *presentation,
+                span: first,
+                level,
+                setting: Setting::default(),
+                shaped: Shaped::default(),
+            };
             match items.last_mut().filter(|_| joins) {
                 Some(last)
                     if last.face == *face
@@ -358,26 +368,9 @@ impl<'a> Itemizer<'a> {
                 {
                     last.range.end = end;
                 }
-                last => {
-                    let start = match last {
-                        Some(last) if blank => {
-                            let start = last.range.start;
-                            items.pop();
-                            start
-                        }
-                        _ => start,
-                    };
-                    items.push(Item {
-                        range: start..end,
-                        face: face.clone(),
-                        script: cluster_script,
-                        presentation: *presentation,
-                        span: first,
-                        level,
-                        setting: Setting::default(),
-                        shaped: Shaped::default(),
-                    });
-                }
+                // What shaping hides at a run's start goes with what follows it.
+                Some(last) if blank => *last = item(last.range.start),
+                _ => items.push(item(start)),
             }
             blank = hidden;
         }
