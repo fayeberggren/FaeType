@@ -42,15 +42,10 @@ enum Bracket {
     Close(char),
 }
 
-/// The first character of a bracket's canonical decomposition, which for
-/// a bracket is its whole decomposition: U+2329 and U+232A decompose to
-/// U+3008 and U+3009. O(1).
+/// A bracket's canonical equivalent: U+3008 and U+3009 for U+2329 and
+/// U+232A, the only brackets that decompose. O(1).
 fn canonical(c: char) -> char {
-    let mut first = None;
-    normalize::decompose(c, false, |part| {
-        first.get_or_insert(part);
-    });
-    first.unwrap_or(c)
+    normalize::decompose_once(c).map_or(c, |(equivalent, _)| equivalent)
 }
 
 /// One paragraph's resolved levels.
