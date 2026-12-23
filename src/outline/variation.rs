@@ -14,7 +14,7 @@
 use std::ops::Range;
 
 use super::super::tables::Result;
-use super::super::tables::gvar::{Gvar, Location};
+use super::super::tables::gvar::{Gvar, Location, Tuple};
 use super::super::tables::var::{Avar, Axis, to_2_14};
 use super::{Point, Setting, Work};
 
@@ -45,10 +45,16 @@ pub fn normalize(axes: &[Axis], avar: Option<&Avar>, settings: &[Setting]) -> Ve
 pub struct Deltas {
     /// The summed delta of each point.
     pub total: Vec<Point>,
-    /// A tuple's unpacked deltas, before its scalar.
+    pub tuple: TupleDeltas,
+}
+
+/// The buffers of a tuple's deltas.
+#[derive(Debug, Default)]
+pub struct TupleDeltas {
+    /// The unpacked deltas, before the tuple's scalar.
     x: Vec<f32>,
     y: Vec<f32>,
-    /// The points a tuple lists, ascending, each with its delta.
+    /// The points the tuple lists, ascending, each with its delta.
     listed: Vec<Listed>,
 }
 
@@ -67,14 +73,12 @@ const APPLIED: u64 = 8;
 /// Sums into `deltas.total` the `gvar` deltas of `glyph` at `location` for
 /// its points `original`, phantom points last, whose contours end at the
 /// ascending exclusive indices `ends`, charging `work` as it goes: the
-/// shared point numbers and the axes of every tuple header, then the
-/// points, which IUP may infer, and the listed deltas and their runs of
-/// every tuple applied. It charges each part before it is done but the
-/// runs, which it counts as it unpacks a tuple's deltas. It fails where a
-/// tuple applied is malformed, or once the count passes `work`'s limit;
-/// variations cut short before their tuples move nothing. O(min(m + t ×
-/// (a + n + l), limit) + l) for m shared point numbers, t tuples, a axes,
-/// n points, and l listed deltas per tuple.
+/// shared point numbers and the axes of every tuple header, then for every
+/// tuple applied as [`TupleDeltas::apply`] does. It fails where a tuple
+/// applied is malformed, or once the count passes `work`'s limit; variations
+/// cut short before their tuples move nothing. O(min(m + t × (a + n + l),
+/// limit) + l) for m shared point numbers, t tuples, a axes, n points, and l
+/// listed deltas per tuple.
 pub fn gvar<L: Location + ?Sized>(
     gvar: &Gvar,
     glyph: u16,
@@ -84,20 +88,37 @@ pub fn gvar<L: Location + ?Sized>(
     deltas: &mut Deltas,
     work: &mut Work,
 ) -> Result<()> {
-    let count = original.len();
-    let Deltas {
-        total,
-        x,
-        y,
-        listed,
-    } = deltas;
+    let Deltas { total, tuple } = deltas;
     total.clear();
-    total.resize(count, [0.0, 0.0]);
+    total.resize(original.len(), [0.0, 0.0]);
     let Some(mut tuples) = gvar.glyph(glyph, work)? else {
         return Ok(());
     };
     work.charge(tuples.len() as u64 * location.axes().max(1) as u64)?;
-    while let Some(tuple) = tuples.next(location, work)? {
+    while let Some(next) = tuples.next(location, work)? {
+        tuple.apply(&next, original, ends, total, work)?;
+    }
+    Ok(())
+}
+
+impl TupleDeltas {
+    /// Adds to `total` how far `tuple` moves each of a glyph's points
+    /// `original`, phantom points last, whose contours end at the ascending
+    /// exclusive indices `ends`. It charges `work` for the points, which IUP
+    /// may infer, and the listed deltas before their part is done, and for
+    /// their runs, which it counts as it unpacks them. O(n + l) for n points
+    /// and l listed deltas.
+    #[inline(always)]
+    pub fn apply(
+        &mut self,
+        tuple: &Tuple,
+        original: &[Point],
+        ends: &[usize],
+        total: &mut [Point],
+        work: &mut Work,
+    ) -> Result<()> {
+        let TupleDeltas { x, y, listed } = self;
+        let count = original.len();
         let packed = tuple.points.listed(count);
         // The unit charged for each point number of its own stands for
         // its delta too.
@@ -105,16 +126,16 @@ pub fn gvar<L: Location + ?Sized>(
         work.charge((count + packed - own) as u64)?;
         tuple.deltas(packed, x, y, work)?;
         let scalar = tuple.scalar;
-        let mut tuple_deltas = x.iter().zip(&*y).map(|(x, y)| [x * scalar, y * scalar]);
+        let mut deltas = x.iter().zip(&*y).map(|(x, y)| [x * scalar, y * scalar]);
         if tuple.points.all() {
-            for (total, delta) in total.iter_mut().zip(tuple_deltas) {
+            for (total, delta) in total.iter_mut().zip(deltas) {
                 add(total, delta);
             }
-            continue;
+            return Ok(());
         }
         listed.clear();
         tuple.points.each(|point| {
-            let Some(delta) = tuple_deltas.next().filter(|_| point < count) else {
+            let Some(delta) = deltas.next().filter(|_| point < count) else {
                 return;
             };
             // A point listed again takes the sum of its deltas.
@@ -133,8 +154,8 @@ pub fn gvar<L: Location + ?Sized>(
             infer(original, total, start..end, contour);
             (start, rest) = (end, after);
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Moves `phantoms`, the phantom points of `glyph`, by its `gvar` deltas at

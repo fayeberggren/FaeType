@@ -164,6 +164,95 @@ impl Component {
             matrix,
         })
     }
+
+    /// The records of the composite `data`, charging `work` for each before it
+    /// is read. O(c) for c records.
+    pub fn list(data: &glyf::Glyph, work: &mut Work) -> Result<Vec<Component>> {
+        let mut components = Vec::new();
+        let mut reader = Reader::new(data.body);
+        loop {
+            work.charge(RECORD)?;
+            let component = Component::read(&mut reader)?;
+            components.push(component);
+            if component.flags & MORE_COMPONENTS == 0 {
+                return Ok(components);
+            }
+        }
+    }
+
+    /// Its offset, 0 for a point-matched one: the composite's own point for
+    /// it, which deltas move. O(1).
+    pub fn offset(&self) -> Point {
+        if self.matched() {
+            [0.0; 2]
+        } else {
+            self.args.map(|arg| arg as f32)
+        }
+    }
+
+    /// Whether the composite takes its phantom points.
+    pub fn gives_metrics(&self) -> bool {
+        self.flags & USE_MY_METRICS != 0
+    }
+
+    /// Whether its place is that of a point of the composite.
+    fn matched(&self) -> bool {
+        self.flags & ARGS_ARE_XY_VALUES == 0
+    }
+
+    /// Moves its points, those of `points` from `start` on, to their place
+    /// after the composite's others, by `offset`, or, for a point-matched
+    /// one, so that its point args[1] lands on the composite's point args[0].
+    /// The composite's `phantoms` follow its other points, and the component's
+    /// own follow its points. A number past them matches nothing. O(p) for its
+    /// p points.
+    #[inline(always)]
+    pub fn place(
+        &self,
+        points: &mut [Point],
+        start: usize,
+        offset: Point,
+        phantoms: [Point; 4],
+        own_phantoms: [Point; 4],
+    ) {
+        let [a, b, c, d] = self.matrix;
+        let transform = |[x, y]: Point| [a * x + c * y, b * x + d * y];
+        let scaled = self.flags & (SCALED_COMPONENT_OFFSET | UNSCALED_COMPONENT_OFFSET)
+            == SCALED_COMPONENT_OFFSET;
+        let shift = if scaled { transform(offset) } else { offset };
+        let place = |point: Point| {
+            let moved = transform(point);
+            [moved[0] + shift[0], moved[1] + shift[1]]
+        };
+        let (composite, own) = points.split_at_mut(start);
+        if self.matrix == [1.0, 0.0, 0.0, 1.0] {
+            for point in &mut *own {
+                *point = [point[0] + shift[0], point[1] + shift[1]];
+            }
+        } else {
+            for point in &mut *own {
+                *point = place(*point);
+            }
+        }
+        if self.matched() {
+            let numbered = |points: &[Point], phantoms: [Point; 4], number: i32| {
+                let number = number as usize;
+                match points.get(number) {
+                    Some(&point) => Some(point),
+                    None => phantoms.get(number - points.len()).copied(),
+                }
+            };
+            let target = numbered(composite, phantoms, self.args[0]);
+            let point = numbered(own, own_phantoms.map(place), self.args[1]);
+            if let (Some(target), Some(point)) = (target, point) {
+                let delta = [target[0] - point[0], target[1] - point[1]];
+                for point in own {
+                    point[0] += delta[0];
+                    point[1] += delta[1];
+                }
+            }
+        }
+    }
 }
 
 /// What a load counts against the limits.
@@ -557,25 +646,9 @@ fn load_glyph<L: Location + ?Sized>(
     }
     // The components, then the composite's own points: each component's
     // offset, then the phantom points, which the deltas move.
-    let mut components = Vec::new();
-    let mut reader = Reader::new(data.body);
-    loop {
-        budget.work.charge(RECORD)?;
-        let component = Component::read(&mut reader)?;
-        components.push(component);
-        if component.flags & MORE_COMPONENTS == 0 {
-            break;
-        }
-    }
+    let components = Component::list(&data, &mut budget.work)?;
     scratch.own.clear();
-    for component in &components {
-        let offset = if component.flags & ARGS_ARE_XY_VALUES != 0 {
-            component.args.map(|arg| arg as f32)
-        } else {
-            [0.0, 0.0]
-        };
-        scratch.own.push(offset);
-    }
+    scratch.own.extend(components.iter().map(Component::offset));
     scratch
         .own
         .extend(default_phantoms(source, glyph, x_min, y_max));
@@ -605,47 +678,17 @@ fn load_glyph<L: Location + ?Sized>(
             scratch,
             budget,
         )?;
-        if component.flags & USE_MY_METRICS != 0 {
+        if component.gives_metrics() {
             phantoms = own_phantoms;
         }
         // Placing the component moves each of its points, and matching a
         // point moves them again.
         let moved = (scratch.points.len() - start) as u64;
-        budget.work.charge(moved)?;
-        let [a, b, c, d] = component.matrix;
-        let transform = |[x, y]: Point| [a * x + c * y, b * x + d * y];
-        let scaled = component.flags & (SCALED_COMPONENT_OFFSET | UNSCALED_COMPONENT_OFFSET)
-            == SCALED_COMPONENT_OFFSET;
-        let shift = if scaled { transform(offset) } else { offset };
-        let place = |point: Point| {
-            let moved = transform(point);
-            [moved[0] + shift[0], moved[1] + shift[1]]
-        };
-        for point in &mut scratch.points[start..] {
-            *point = place(*point);
-        }
-        if component.flags & ARGS_ARE_XY_VALUES == 0 {
-            // Point matching: the composite's point args[0], counted from
-            // its first point, and the component's point args[1].
-            let numbered = |points: &[Point], phantoms: [Point; 4], number: i32| {
-                let number = number as usize;
-                match points.get(number) {
-                    Some(&point) => Some(point),
-                    None => phantoms.get(number - points.len()).copied(),
-                }
-            };
-            let (composite, own) = scratch.points[base..].split_at(start - base);
-            let target = numbered(composite, phantoms, component.args[0]);
-            let point = numbered(own, own_phantoms.map(place), component.args[1]);
-            if let (Some(target), Some(point)) = (target, point) {
-                budget.work.charge(moved)?;
-                let delta = [target[0] - point[0], target[1] - point[1]];
-                for point in &mut scratch.points[start..] {
-                    point[0] += delta[0];
-                    point[1] += delta[1];
-                }
-            }
-        }
+        budget
+            .work
+            .charge(moved * if component.matched() { 2 } else { 1 })?;
+        let points = &mut scratch.points[base..];
+        component.place(points, start - base, offset, phantoms, own_phantoms);
         if scratch.points.len() > MAX_POINTS {
             return Err(Error::Limit("points of a glyph"));
         }

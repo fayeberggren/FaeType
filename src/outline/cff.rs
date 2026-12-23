@@ -394,6 +394,118 @@ impl<S: Sink> Path<'_, S> {
             self.curve(by);
         }
     }
+
+    /// The path operator `op`, other than a move, over `args`, of which it
+    /// draws the whole segments. O(a) for [`Pen`], O(a + min(s, limit)) for
+    /// [`FlattenPen`] sampling s curve pieces across its a operands.
+    #[inline(always)]
+    fn operator(&mut self, op: u8, args: &[f32]) {
+        match op {
+            // rlineto: {dx dy}+.
+            5 => self.lines(args),
+            // hlineto and vlineto: lines in turn along x and y.
+            6 | 7 => {
+                let mut horizontal = op == 6;
+                for &d in args {
+                    if horizontal {
+                        self.line(d, 0.0);
+                    } else {
+                        self.line(0.0, d);
+                    }
+                    horizontal = !horizontal;
+                }
+            }
+            // rrcurveto: {dxa dya dxb dyb dxc dyc}+.
+            8 => self.curves(args),
+            24 | 25 if args.len() < 8 => {}
+            // rcurveline: rrcurveto's, then dx dy.
+            24 => {
+                let (curves, line) = args.split_at((args.len() - 2) / 6 * 6);
+                self.curves(curves);
+                self.line(line[0], line[1]);
+            }
+            // rlinecurve: rlineto's, then dxa dya dxb dyb dxc dyc.
+            25 => {
+                let (lines, curve) = args.split_at((args.len() - 6) / 2 * 2);
+                self.lines(lines);
+                self.curves(curve);
+            }
+            // vvcurveto: dx1? {dya dxb dyb dyc}+; hhcurveto: dy1? {dxa dxb
+            // dyb dxc}+.
+            26 | 27 => {
+                let (mut first, args) = match args.len() % 4 {
+                    1 => (args[0], &args[1..]),
+                    _ => (0.0, args),
+                };
+                for &[a, b, c, d] in args.as_chunks().0 {
+                    self.curve(if op == 26 {
+                        [first, a, b, c, 0.0, d]
+                    } else {
+                        [a, first, b, c, d, 0.0]
+                    });
+                    first = 0.0;
+                }
+            }
+            // vhcurveto (30) and hvcurveto: curves that start in turn along
+            // y and x; the last may take a fifth operand.
+            _ => {
+                let mut horizontal = op == 31;
+                let (fours, rest) = args.as_chunks();
+                for (i, &[a, b, c, d]) in fours.iter().enumerate() {
+                    let last = match *rest {
+                        [last] if i + 1 == fours.len() => last,
+                        _ => 0.0,
+                    };
+                    self.curve(if horizontal {
+                        [a, 0.0, b, c, last, d]
+                    } else {
+                        [0.0, a, b, c, d, last]
+                    });
+                    horizontal = !horizontal;
+                }
+            }
+        }
+    }
+}
+
+/// How far the operator `op`, of those that start a contour, moves by its
+/// `operands`, `None` where they are too few. O(1).
+#[inline(always)]
+fn moved(op: u8, operands: &[f32]) -> Option<Point> {
+    match (op, operands) {
+        (21, &[.., dx, dy]) => Some([dx, dy]),
+        (22, &[.., dx]) => Some([dx, 0.0]),
+        (4, &[.., dy]) => Some([0.0, dy]),
+        _ => None,
+    }
+}
+
+/// The two curves of the flex `12 op` over `args`, `default` telling whether
+/// a `flex1` goes farther along x. O(1).
+fn flex(op: u8, args: &[f32], default: &[f32]) -> Result<[[f32; 6]; 2]> {
+    Ok(match (op, args) {
+        // flex, whose flex depth is for low resolutions.
+        (35, &[a, b, c, d, e, f, g, h, i, j, k, l, _]) => [[a, b, c, d, e, f], [g, h, i, j, k, l]],
+        // hflex, which starts and ends at one y.
+        (34, &[a, c, d, e, g, i, k]) => [[a, 0.0, c, d, e, 0.0], [g, 0.0, i, -d, k, 0.0]],
+        // hflex1, likewise.
+        (36, &[a, b, c, d, e, g, i, j, k]) => {
+            [[a, b, c, d, e, 0.0], [g, 0.0, i, j, k, -(b + d + j)]]
+        }
+        // flex1, which ends at the start's y or x, as it went farther along
+        // the other.
+        (37, &[a, b, c, d, e, f, g, h, i, j, last]) => {
+            let (dx, dy) = (a + c + e + g + i, b + d + f + h + j);
+            let [x, y] = [0, 1].map(|axis| {
+                let steps = default[..10].iter().skip(axis).step_by(2);
+                steps.sum::<f32>().abs()
+            });
+            let (k, l) = if x > y { (last, -dy) } else { (-dx, last) };
+            [[a, b, c, d, e, f], [g, h, i, j, k, l]]
+        }
+        (34..=37, _) => return Err(Error::Malformed("flex operands")),
+        _ => return Err(Error::Unsupported("charstring operator")),
+    })
 }
 
 /// The subroutines of an INDEX, which calls name by numbers its count
@@ -737,76 +849,10 @@ impl<'a, S: CffSink> Machine<'a, S> {
         Ok(base + n)
     }
 
-    /// The path operator `op`, other than a move, over `args`, of which it
-    /// draws the whole segments. O(a) for [`Pen`], O(a + min(s, limit)) for
-    /// [`FlattenPen`] sampling s curve pieces across its a operands.
+    /// [`Path::operator`] on the open contour. O(as for it).
     #[inline(never)]
     fn path(&mut self, op: u8, args: &[f32]) {
-        self.draw(|path| match op {
-            // rlineto: {dx dy}+.
-            5 => path.lines(args),
-            // hlineto and vlineto: lines in turn along x and y.
-            6 | 7 => {
-                let mut horizontal = op == 6;
-                for &d in args {
-                    if horizontal {
-                        path.line(d, 0.0);
-                    } else {
-                        path.line(0.0, d);
-                    }
-                    horizontal = !horizontal;
-                }
-            }
-            // rrcurveto: {dxa dya dxb dyb dxc dyc}+.
-            8 => path.curves(args),
-            24 | 25 if args.len() < 8 => {}
-            // rcurveline: rrcurveto's, then dx dy.
-            24 => {
-                let (curves, line) = args.split_at((args.len() - 2) / 6 * 6);
-                path.curves(curves);
-                path.line(line[0], line[1]);
-            }
-            // rlinecurve: rlineto's, then dxa dya dxb dyb dxc dyc.
-            25 => {
-                let (lines, curve) = args.split_at((args.len() - 6) / 2 * 2);
-                path.lines(lines);
-                path.curves(curve);
-            }
-            // vvcurveto: dx1? {dya dxb dyb dyc}+; hhcurveto: dy1? {dxa dxb
-            // dyb dxc}+.
-            26 | 27 => {
-                let (mut first, args) = match args.len() % 4 {
-                    1 => (args[0], &args[1..]),
-                    _ => (0.0, args),
-                };
-                for &[a, b, c, d] in args.as_chunks().0 {
-                    path.curve(if op == 26 {
-                        [first, a, b, c, 0.0, d]
-                    } else {
-                        [a, first, b, c, d, 0.0]
-                    });
-                    first = 0.0;
-                }
-            }
-            // vhcurveto (30) and hvcurveto: curves that start in turn along
-            // y and x; the last may take a fifth operand.
-            _ => {
-                let mut horizontal = op == 31;
-                let (fours, rest) = args.as_chunks();
-                for (i, &[a, b, c, d]) in fours.iter().enumerate() {
-                    let last = match *rest {
-                        [last] if i + 1 == fours.len() => last,
-                        _ => 0.0,
-                    };
-                    path.curve(if horizontal {
-                        [a, 0.0, b, c, last, d]
-                    } else {
-                        [0.0, a, b, c, d, last]
-                    });
-                    horizontal = !horizontal;
-                }
-            }
-        });
+        self.draw(|path| path.operator(op, args));
     }
 
     /// The arithmetic, storage, or conditional operator `12 op` over the
@@ -927,31 +973,7 @@ impl<'a, S: CffSink> Machine<'a, S> {
     #[cold]
     #[inline(never)]
     fn escape(&mut self, op: u8, args: &[f32]) -> Result<()> {
-        let curves = match (op, args) {
-            // flex, whose flex depth is for low resolutions.
-            (35, &[a, b, c, d, e, f, g, h, i, j, k, l, _]) => {
-                [[a, b, c, d, e, f], [g, h, i, j, k, l]]
-            }
-            // hflex, which starts and ends at one y.
-            (34, &[a, c, d, e, g, i, k]) => [[a, 0.0, c, d, e, 0.0], [g, 0.0, i, -d, k, 0.0]],
-            // hflex1, likewise.
-            (36, &[a, b, c, d, e, g, i, j, k]) => {
-                [[a, b, c, d, e, 0.0], [g, 0.0, i, j, k, -(b + d + j)]]
-            }
-            // flex1, which ends at the start's y or x, as it went farther
-            // along the other.
-            (37, &[a, b, c, d, e, f, g, h, i, j, last]) => {
-                let (dx, dy) = (a + c + e + g + i, b + d + f + h + j);
-                let (k, l) = if dx.abs() > dy.abs() {
-                    (last, -dy)
-                } else {
-                    (-dx, last)
-                };
-                [[a, b, c, d, e, f], [g, h, i, j, k, l]]
-            }
-            (34..=37, _) => return Err(Error::Malformed("flex operands")),
-            _ => return Err(Error::Unsupported("charstring operator")),
-        };
+        let curves = flex(op, args, args)?;
         self.draw(|path| path.curves(curves.as_flattened()));
         Ok(())
     }
@@ -1115,11 +1137,8 @@ impl<'a, S: CffSink> Machine<'a, S> {
                 4 | 21 | 22 => {
                     let expected = if op == 21 { 2 } else { 1 };
                     let len = self.width(values, len, expected, false);
-                    let (dx, dy) = match (op, &values[..len]) {
-                        (21, &[.., dx, dy]) => (dx, dy),
-                        (22, &[.., dx]) => (dx, 0.0),
-                        (4, &[.., dy]) => (0.0, dy),
-                        _ => return Err(Error::Malformed("charstring operands")),
+                    let Some([dx, dy]) = moved(op, &values[..len]) else {
+                        return Err(Error::Malformed("charstring operands"));
                     };
                     self.move_by(dx, dy);
                     0
