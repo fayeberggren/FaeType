@@ -16,14 +16,23 @@ pub(super) fn kinds(character: char) -> [u8; 4] {
     tables::KINDS[usize::from(props::syllable_class(character))]
 }
 
-/// Cuts the row into syllables of `limit` characters at most: at each place the
-/// longest one, and of equally long ones the first of the table. Numbers them
-/// in the row. O(glyphs), and O(glyphs × limit) where long starts of syllables
-/// come to nothing.
-pub(super) fn cut(row: &mut Row, automaton: &Automaton, limit: usize) -> Vec<Syllable> {
+/// Cuts the row, `turned` round or not, into syllables of `limit` characters at
+/// most: at each place the longest one, and of equally long ones the first of the
+/// table. Numbers them in the row. O(glyphs), and O(glyphs × limit) where long
+/// starts of syllables come to nothing.
+pub(super) fn cut(
+    row: &mut Row,
+    automaton: &Automaton,
+    limit: usize,
+    turned: bool,
+) -> Vec<Syllable> {
     let mut syllables = Vec::new();
     let mut start = 0;
     while start < row.len() {
+        let limit = match turned && is_end(row, automaton, start) {
+            true => 0,
+            false => limit,
+        };
         let syllable = longest(row, automaton, start, limit);
         let number = syllables.len() as u8;
         row.set_syllable(start..syllable.end, number, syllable.syllable_type);
@@ -69,6 +78,14 @@ fn is_before_mark(row: &Row, place: Place, cgj: u8) -> bool {
         row[next].cluster >= row[place].cluster
             && props::get(row[next].character).general_category.is_mark()
     })
+}
+
+/// Whether the character at `place` of a turned run is a ZWNJ before what it
+/// ends, which is no sign that lacks a base. O(CGJs behind it).
+#[cold]
+fn is_end(row: &Row, automaton: &Automaton, place: Place) -> bool {
+    let ends = |[zwnj, cgj]: [u8; 2]| row[place].kind == zwnj && !is_before_mark(row, place, cgj);
+    automaton.unseen.is_some_and(ends)
 }
 
 #[cfg(test)]
@@ -484,6 +501,15 @@ mod tests {
 
     /// The ends and types that `cut` finds, checked against what it wrote.
     fn cuts(automaton: &Automaton, characters: &[(u8, bool)], limit: usize) -> Vec<(usize, u8)> {
+        cuts_of(automaton, characters, limit, false)
+    }
+
+    fn cuts_of(
+        automaton: &Automaton,
+        characters: &[(u8, bool)],
+        limit: usize,
+        turned: bool,
+    ) -> Vec<(usize, u8)> {
         let work = Work::of_run(characters.len());
         let mut row = Row::new(Gdef::default(), &work);
         for &(kind, mark) in characters {
@@ -493,7 +519,7 @@ mod tests {
                 ..Record::default()
             });
         }
-        let syllables = cut(&mut row, automaton, limit);
+        let syllables = cut(&mut row, automaton, limit, turned);
         let mut start = 0;
         for (number, syllable) in syllables.iter().enumerate() {
             assert_eq!(syllable.start, start);
@@ -554,12 +580,31 @@ mod tests {
                     ..Record::default()
                 });
             }
-            let cuts = cut(&mut row, &universal::AUTOMATON, SYLLABLE);
+            let cuts = cut(&mut row, &universal::AUTOMATON, SYLLABLE, true);
             let ends = cuts.iter().map(|its| (its.end, its.syllable_type));
             ends.collect::<Vec<_>>()
         };
         assert_eq!(ends([0, 0]), [(1, LETTER), (2, BROKEN)]);
-        assert_eq!(ends([1, 0]), [(1, BROKEN), (2, BROKEN)]);
+        assert_eq!(ends([1, 0]), [(1, 0), (2, BROKEN)]);
+    }
+
+    #[test]
+    fn a_zwnj_before_what_it_ends_is_no_broken_syllable() {
+        use universal::kind::{B, CGJ, VABV, ZWNJ};
+        use universal::syllable::{BROKEN, LETTER};
+        let cuts = |kinds: &[u8], turned| {
+            let characters: Vec<(u8, bool)> =
+                kinds.iter().map(|&kind| (kind, kind == VABV)).collect();
+            cuts_of(&universal::AUTOMATON, &characters, SYLLABLE, turned)
+        };
+        assert_eq!(cuts(&[ZWNJ, B], false), [(1, BROKEN), (2, LETTER)]);
+        assert_eq!(cuts(&[ZWNJ, B], true), [(1, 0), (2, LETTER)]);
+        assert_eq!(cuts(&[ZWNJ, ZWNJ, B], true), [(1, 0), (2, 0), (3, LETTER)]);
+        // Before a mark it is one of the characters that the cut doesn't see.
+        for turned in [false, true] {
+            assert_eq!(cuts(&[B, ZWNJ, CGJ, VABV], turned), [(4, LETTER)]);
+        }
+        assert_eq!(cuts(&[ZWNJ, VABV], true), cuts(&[ZWNJ, VABV], false));
     }
 
     #[test]

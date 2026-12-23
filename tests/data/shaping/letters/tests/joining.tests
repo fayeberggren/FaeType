@@ -142,3 +142,22 @@
 ../fonts/marks-order.ttf;--no-positions --show-flags --script=arab;U+0628,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+0654;[fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|hamza=0|beh=0]
 # FæType's own: a row of any length is sorted
 ../fonts/marks-order.ttf;--no-positions --show-flags --script=arab;U+0628,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+064E,U+0654;[fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|fatha=0|hamza=0|beh=0]
+# Against the script (run.md, Directions), a joiner stands between the letters that it stands between in the text
+# FæType's own: a ZWNJ is in the cluster of its letter
+../fonts/forms-arabic.ttf;--no-positions --show-flags --script=arab --direction=ltr;U+0628,U+200C,U+0628;[beh.isol=0|space=0|beh.isol=2]
+# FæType's own: a joiner stands on the side of its letter where its neighbour of the text is
+../fonts/forms-arabic.ttf;--no-positions --show-flags --script=arab --direction=ltr;U+0628,U+200D,U+0020;[beh.fina=0|zwj.init=0|space=2]
+# FæType's own: a joiner stands on the side of its letter where its neighbour of the text is
+../fonts/forms-arabic.ttf;--no-positions --show-flags --script=arab --direction=ltr;U+0628,U+200D,U+0628;[beh.fina=0|zwj.medi=0|beh.init=2#1]
+# FæType's own: a joiner stands on the side of its letter where its neighbour of the text is
+../fonts/forms-arabic.ttf;--no-positions --show-flags --script=arab --direction=ltr;U+0628,U+200D,U+200C,U+0628;[beh.fina=0|zwj.init=0|space=0|beh.isol=3]
+# FæType's own: a ZWNJ is in the cluster of its letter
+../fonts/forms-arabic.ttf;--no-positions --show-flags --script=arab --direction=ltr;U+0628,U+200C,U+064E,U+0628;[fatha=0|beh.isol=0|space=0|beh.isol=3]
+# FæType's own: a ZWNJ is in the cluster of its letter
+../fonts/forms-syriac.ttf;--no-positions --show-flags --script=syrc --direction=ltr;U+0712,U+200C,U+0710;[beth.isol=0|space=0|alaph.isol=2]
+# FæType's own: a joiner stands on the side of its letter where its neighbour of the text is
+../fonts/forms-mongolian.ttf;--no-positions --show-flags --script=mong --direction=rtl;U+1820,U+180B,U+200D,U+0020;[space=3|space=0|a.fina=0|fvs1.fina=0]
+# FæType's own: a ZWNJ is in the cluster of its letter
+../fonts/forms-nko.ttf;--no-positions --show-flags --script=nkoo --direction=ltr;U+07CA,U+200C,U+07D3;[a.isol=0|space=0|ba.isol=2]
+# FæType's own: a ZWNJ before the letter that it follows in the text gets no circle
+../fonts/forms-nko.ttf;--no-positions --show-flags --script=nkoo --direction=ltr;U+07CA,U+200C;[a.isol=0|space=0]

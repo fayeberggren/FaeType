@@ -4,9 +4,10 @@
 
 use super::letter::{Maker, is_mark};
 use super::row::Row;
+use super::script::joining::joins;
 use super::vertical::stand;
 use super::{CONTEXT, Direction, Job, Recipe, Record, Run, Shaper, hidden};
-use crate::unicode::props::{self, GeneralCategory, GraphemeBreak};
+use crate::unicode::props::{self, GeneralCategory, GraphemeBreak, JoiningType, Script};
 use crate::unicode::segment::graphemes;
 use vowel_signs::SEQUENCES;
 
@@ -33,7 +34,7 @@ pub(super) fn read(job: &mut Job) {
         characters.insert(0, circle(first));
     }
     if run.direction != recipe.shaped {
-        characters = turn(text, characters);
+        characters = turn(text, run.script, characters);
     }
     if matches!(recipe.part.shaper, Shaper::Indic | Shaper::Universal) {
         characters = part_vowel_signs(&characters, &mut job.row);
@@ -105,17 +106,34 @@ fn join_graphemes(text: &str, characters: &mut [Record]) {
     }
 }
 
-/// Turns the graphemes of `text` round, whose characters these are: the last one
-/// comes first, each as it was inside. O(characters).
-fn turn(text: &str, mut characters: Vec<Record>) -> Vec<Record> {
+/// Turns the graphemes of `text`, a text of `script`, round, whose characters
+/// these are: the last one comes first, each as it was inside, but for the
+/// joiners that speak of the next one, which go to its front (`run.md`,
+/// Directions). O(characters).
+#[cold]
+fn turn(text: &str, script: Script, mut characters: Vec<Record>) -> Vec<Record> {
     join_graphemes(text, &mut characters);
-    // No cluster goes on from the one that now stands before it.
-    let clusters = characters.chunk_by_mut(|a, b| a.cluster == b.cluster);
-    let clusters = clusters.rev().flat_map(|cluster| {
-        cluster[0].rank = 0;
-        &*cluster
-    });
-    clusters.copied().collect()
+    let joining = joins(script);
+    let is_joiner = |record: &Record| matches!(record.character, ZWJ | ZWNJ);
+    let of_letter = |record: &Record| match joining {
+        true => {
+            let joining_type = props::get(record.character).joining_type;
+            !is_joiner(record) && joining_type != JoiningType::T
+        }
+        false => record.character != ZWNJ,
+    };
+    let mut turned = Vec::with_capacity(characters.len());
+    let graphemes = characters.chunk_by_mut(|a, b| a.cluster == b.cluster);
+    for grapheme in graphemes.rev() {
+        // It doesn't go on from the one that now stands before it.
+        grapheme[0].rank = 0;
+        let end = grapheme.iter().rposition(of_letter);
+        let (letter, behind) = grapheme.split_at(end.map_or(0, |last| last + 1));
+        turned.extend(behind.iter().rev().filter(|record| is_joiner(record)));
+        turned.extend(letter);
+        turned.extend(behind.iter().filter(|record| !is_joiner(record)));
+    }
+    turned
 }
 
 /// Whether the character of `code` isn't drawn: Unicode calls it default
@@ -152,8 +170,11 @@ pub(super) fn circle(record: Record) -> Record {
 /// another letter), and flags what the rule takes in. None goes past a cluster
 /// in a run that is turned round. O(characters).
 fn part_vowel_signs(characters: &[Record], row: &mut Row) -> Vec<Record> {
-    let mut flag = |sequence: &[Record]| {
-        row.forbid(sequence[0].cluster, sequence[sequence.len() - 1].cluster);
+    // Flags the sequence that is open from its first place on, if one is.
+    let mut close = |open: Option<usize>, parted: &[Record]| {
+        if let Some(start) = open {
+            row.forbid(parted[start].cluster, parted[parted.len() - 1].cluster);
+        }
     };
     let mut parted: Vec<Record> = Vec::with_capacity(characters.len());
     // The last two that aren't hidden, and their places.
@@ -167,11 +188,10 @@ fn part_vowel_signs(characters: &[Record], row: &mut Row) -> Vec<Record> {
             .is_some_and(|last| record.cluster < last.cluster)
         {
             before = ['\0'; 2];
+            close(open.take(), &parted);
         }
         if record.hidden == 0 {
-            if let Some(start) = open.take() {
-                flag(&parted[start..]);
-            }
+            close(open.take(), &parted);
             if let Some(first) = imitated(before, record.character) {
                 open = Some(places[first]);
                 before = ['\0'; 2];
@@ -183,9 +203,7 @@ fn part_vowel_signs(characters: &[Record], row: &mut Row) -> Vec<Record> {
         }
         parted.push(record);
     }
-    if let Some(start) = open {
-        flag(&parted[start..]);
-    }
+    close(open, &parted);
     parted
 }
 
@@ -278,25 +296,6 @@ pub(super) fn before<'a>(run: &Run<'a>) -> impl Iterator<Item = char> + use<'a> 
 pub(super) fn behind<'a>(run: &Run<'a>) -> impl Iterator<Item = char> + use<'a> {
     let text = run.text.get(run.range.end..).unwrap_or("");
     text.chars().take(CONTEXT)
-}
-
-/// The characters that stand above a run from bottom to top, and those below it,
-/// the nearest first: what is [`behind`] and [`before`] it, turned round with it.
-/// A grapheme that may go on where the context ends is left out. O(1).
-pub(super) fn above_and_below(run: &Run, recipe: &Recipe) -> [Vec<char>; 2] {
-    let start = before(run).fold(run.range.start, |at, c| at - c.len_utf8());
-    let end = behind(run).fold(run.range.end, |at, c| at + c.len_utf8());
-    let turned = |range| {
-        let text = run.text.get(range).unwrap_or("");
-        turn(text, characters(text, recipe))
-    };
-    let mut above = turned(run.range.end..end);
-    above.reverse();
-    [above, turned(start..run.range.start)].map(|near| {
-        let cut = near.get(CONTEXT - 1).map(|farthest| farthest.cluster);
-        let whole = near.iter().filter(|near| Some(near.cluster) != cut);
-        whole.map(|near| near.character).collect()
-    })
 }
 
 #[cfg(test)]

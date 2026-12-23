@@ -58,9 +58,10 @@ they are shaped as asked (`H`). Every other script is left to right.
 
 **A request against the script.** (`H`)
 
-- The graphemes are put in reverse order, each unchanged inside, and shaped in
-  the script's native direction. So Latin asked for right to left gives a mark
-  after its base in the output, and no ligature `fi` from `f`, `i`.
+- The graphemes are put in reverse order, each unchanged inside but for its
+  [joiners](#joiners-in-a-turned-run), and shaped in the script's native
+  direction. So Latin asked for right to left gives a mark after its base in the
+  output, and no ligature `fi` from `f`, `i`.
 - `F` What UAX #29 keeps together is one grapheme here too, such as a letter with
   its SARA AM, the letters of a Hangul syllable, or a conjunct. Only a
   `Prepended_Concatenation_Mark`, such as 06DD, does not join the character after
@@ -70,7 +71,7 @@ they are shaped as asked (`H`). Every other script is left to right.
   their own. No [syllable](clusters-of-letters.md#cutting-the-run-into-syllables)
   and no [sequence with a vowel
   sign](clusters-of-letters.md#vowel-signs-that-imitate-another-letter) reaches
-  over two. Only lookups see them side by side.
+  over two. Only joining and lookups see them side by side.
 - One exception: a run of a right-to-left script, asked for left to right, that
   holds a decimal digit (Nd) or a regional indicator and no letter (any category
   L) is shaped left to right.
@@ -80,6 +81,24 @@ they are shaped as asked (`H`). Every other script is left to right.
 | Requested | Shaped |
 |---|---|
 | Mirroring, `ltra` `ltrm` `rtla` `rtlm`, the slices of a [ligature](#ligatures) | Lookups, which digits of a [fraction](#fractions) are the numerator, the shift of [marks](#who-positions-and-the-advances-of-marks), kerning |
+
+### Joiners in a turned run
+
+`F` A joiner at the end of a grapheme can speak of two things. If it says how its
+letter joins the next one, it stands between these two in the new order as well.
+If it says how its own letter looks, it stays behind that.
+
+| In a run of | Goes before its grapheme |
+|---|---|
+| A [joining script](clusters-of-letters.md#joining-scripts) | Every ZWJ and ZWNJ behind the last character of the grapheme that is no joiner and not of Joining_Type T |
+| Any other script | Every ZWNJ at the end of the grapheme |
+
+- What goes there keeps its cluster, and several come in reverse order. Marks
+  stay with their letter. So a letter joins on the side where its neighbour
+  stands: 0628 200D 0020 asked for left to right gives the final form, as 0020
+  200D 0628 does in Arabic's own direction, and 0628 200C 0628 two isolated ones.
+- A ZWJ behind a halant, as in 0915 094D 200D, thus keeps its half form, a joiner
+  before a mark still tells where that stands, and an emoji sequence stays whole.
 
 ## The start of the text
 

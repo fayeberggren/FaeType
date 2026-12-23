@@ -90,3 +90,8 @@
 # Against the script, a reph stays with its own letter
 # FæType's own: no character goes on from the letter that follows its own in the text
 ../fonts/use-reph.ttf;--no-positions --show-flags --script=bali --direction=rtl;U+1B13,U+1B2C,U+1B44,U+1B14;[kha=1|reph=1|ka=0]
+# Against the script, a ZWNJ ends the word that stands before it in the text, and gets no circle
+# FæType's own: a ZWNJ is in the cluster of its letter
+../fonts/use-words.ttf;--no-positions --show-flags --script=bali --direction=rtl;U+1B13,U+200C,U+1B14;[kha.isol=2|space=0|ka.isol=0]
+# FæType's own: a ZWNJ before the letter that it follows in the text gets no circle
+../fonts/use-words.ttf;--no-positions --show-flags --script=bali --direction=rtl;U+1B13,U+200C;[space=0|ka.isol=0]

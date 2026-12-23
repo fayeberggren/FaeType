@@ -748,13 +748,14 @@ fn hebrew_swaps_one_pair_and_joins_points_without_a_mark_feature() {
 fn a_run_shaped_against_its_script_turns_its_graphemes_round() {
     let reading = Reading::new(Shaper::Default, LATIN).turned();
     // All that UAX #29 keeps together does, unchanged and in one cluster: a
-    // ZWNJ, a line end, a prefix, a conjunct, and a syllable of letters. But a
-    // sign over a row of digits doesn't join the first of them.
+    // line end, a prefix, a conjunct, and a syllable of letters. But a sign over
+    // a row of digits doesn't join the first of them, and a ZWNJ goes to the
+    // letter's other side.
     reading.check(
         "61 301 62: 62=2 E1=0
          61 200D 301 62 327: 62=3 327=3 61=0 0=0 301=0
          62: 62=0
-         61 200C 62: 62=2 61=0 0=0
+         61 200C 62: 62=2 0=0 61=0
          61 D A 62: 62=3 0=1 0=1 61=0
          D4E 61 62: 62=2 0=0 61=0
          6DD 61 62: 62=2 61=1 0=0
@@ -770,6 +771,51 @@ fn a_run_shaped_against_its_script_turns_its_graphemes_round() {
          301 327 61: 61=2 327=0 301=0
          344 62: 62=1 344=0",
     );
+}
+
+/// A joiner stands between the same two characters in a turned run, if it says
+/// how these two join, and not how its own letter looks.
+#[test]
+fn a_joiner_goes_round_with_the_letters_that_it_stands_between() {
+    let recipe = Reading::new(Shaper::Default, "61").recipe;
+    let turned = |script, codes: &str| {
+        let text = text(codes);
+        let turned = turn(&text, script, characters(&text, &recipe));
+        let codes = turned.iter().map(|record| u32::from(record.character));
+        codes.map(|code| format!("{code:X}")).collect::<Vec<_>>()
+    };
+    #[rustfmt::skip]
+    let cases = [
+        // Between letters that join, with marks before it and behind.
+        (Script::Arabic, "628 200C 627", "627 200C 628"),
+        (Script::Arabic, "628 200D 20", "20 200D 628"),
+        (Script::Arabic, "20 200D 628", "628 200D 20"),
+        (Script::Arabic, "628 200D 200C 627", "627 200C 200D 628"),
+        (Script::Arabic, "628 64E 200C 627", "627 200C 628 64E"),
+        (Script::Arabic, "628 64E 200C 651 200D 627", "627 200D 200C 628 64E 651"),
+        (Script::Arabic, "628 200D", "200D 628"),
+        (Script::Arabic, "200C 64E 628", "628 200C 64E"),
+        (Script::Arabic, "628 200D 1F4BB 627", "627 628 200D 1F4BB"),
+        (Script::Syriac, "712 200C 710", "710 200C 712"),
+        (Script::Mongolian, "1820 180B 200D 1828", "1828 200D 1820 180B"),
+        (Script::Nko, "7CA 7EB 200C 7CB", "7CB 200C 7CA 7EB"),
+        // Half forms and conjuncts, also of a script whose halants join nothing.
+        (Script::Devanagari, "915 94D 200D 20", "20 915 94D 200D"),
+        (Script::Devanagari, "915 94D 200D 937 20", "20 915 94D 200D 937"),
+        (Script::Devanagari, "915 94D 200C 937", "937 200C 915 94D"),
+        (Script::Devanagari, "915 94D 200D 200C 937", "937 200C 915 94D 200D"),
+        (Script::Sinhala, "DBB DCA 200D DBA", "DBA DBB DCA 200D"),
+        // Before marks, whose place it tells.
+        (Script::Khmer, "1780 200C 17CA 17B7 1781", "1781 1780 200C 17CA 17B7"),
+        (Script::Hebrew, "5D0 5B7 200C 5BD 5D1", "5D1 5D0 5B7 200C 5BD"),
+        // Between letters that could make a ligature, and in an emoji.
+        (Script::Latin, "66 200C 200C 69", "69 200C 200C 66"),
+        (Script::Latin, "66 200D 69", "69 66 200D"),
+        (Script::Latin, "1F469 200D 1F4BB 61", "61 1F469 200D 1F4BB"),
+    ];
+    for (script, codes, expected) in cases {
+        assert_eq!(turned(script, codes).join(" "), expected, "of {codes}");
+    }
 }
 
 #[test]
@@ -927,10 +973,10 @@ fn a_script_puts_other_characters_in_the_place_of_a_letters() {
 }
 
 /// Numbers that look drawn, the same in each run.
-struct Drawn(u64);
+pub struct Drawn(pub u64);
 
 impl Drawn {
-    fn below(&mut self, end: usize) -> usize {
+    pub fn below(&mut self, end: usize) -> usize {
         // xorshift64.
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;

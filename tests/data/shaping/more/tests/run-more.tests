@@ -59,3 +59,7 @@
 # The cluster of a removed glyph: it lends its flag along, in a font without a space
 ../fonts/flag-lent.ttf;--no-positions --show-flags;U+10900,U+200C,U+10901;[bet=1|alf=0]
 ../fonts/flag-lent.ttf;--no-positions --show-flags --features=ss01;U+10900,U+200C,U+10901;[bet=1#1|x1=0]
+# Directions: a ZWNJ keeps its two letters apart in a run against the script too
+../fonts/turned-ligature.ttf;--no-positions --direction=rtl;U+0061,U+0062;[x1=0]
+# FæType's own: a ZWNJ is in the cluster of its letter
+../fonts/turned-ligature.ttf;--no-positions --direction=rtl;U+0061,U+200C,U+0062;[b=2|space=0|a=0]

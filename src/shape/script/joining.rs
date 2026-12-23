@@ -2,13 +2,13 @@
 //! parts of Arabic and Syriac, and the forms of letters, which other scripts have
 //! too.
 
-use std::mem::take;
+use std::mem::{swap, take};
 use std::ops::Range;
 
 use crate::shape::Joiners::{SteppedOver, ZwjSeen};
 use crate::shape::Reach::{Picked, Whole};
 use crate::shape::position::advance;
-use crate::shape::read::{above_and_below, before, behind};
+use crate::shape::read::{before, behind};
 use crate::shape::recipe::{ask, plain};
 use crate::shape::row::Row;
 use crate::shape::script::common::stage;
@@ -84,18 +84,38 @@ enum LetterForm {
     None,
 }
 
+/// Whether the letters of `script` join: those of the Arabic shaper's scripts, and
+/// of some of the Universal shaper's.
+pub(in crate::shape) fn joins(script: Script) -> bool {
+    use Script::*;
+    matches!(
+        script,
+        Adlam
+            | Arabic
+            | Chorasmian
+            | HanifiRohingya
+            | Mandaic
+            | Manichaean
+            | Mongolian
+            | Nko
+            | OldUyghur
+            | PhagsPa
+            | PsalterPahlavi
+            | Sogdian
+            | Syriac
+    )
+}
+
 /// Switches on the feature of each letter's form (`clusters-of-letters.md`,
 /// Joining forms) and flags where a cut would change one. This is a step for
 /// every script whose letters join, to be taken before the caller's ranges are
 /// laid over the switches. O(glyphs).
 pub(in crate::shape) fn forms(job: &mut Job) {
     let switches = FORMS.map(|tag| job.recipe.setting(tag).map_or(0, |its| its.switch));
-    let [first, last] = match job.run.direction {
-        Direction::BottomToTop => {
-            above_and_below(job.run, job.recipe).map(|context| nearest(context.into_iter()))
-        }
-        _ => [nearest(before(job.run)), nearest(behind(job.run))],
-    };
+    let [mut first, mut last] = [nearest(before(job.run)), nearest(behind(job.run))];
+    if job.run.direction == Direction::BottomToTop {
+        swap(&mut first, &mut last);
+    }
     let mut waiting = Waiting {
         letter: first,
         forms: [LetterForm::None; 2],
@@ -335,7 +355,7 @@ fn lay(job: &mut Job, glyphs: &mut [ShapedGlyph], pieces: Range<Place>, text: Ra
 mod tests {
     use super::*;
     use crate::shape::Setting;
-    use crate::shape::read::tests::{Reading, text};
+    use crate::shape::read::tests::{Drawn, Reading, text};
     use crate::tables::Tag;
 
     /// A run in a font with `features`, of which the switch of each is the bit of
@@ -397,6 +417,56 @@ mod tests {
                 let shown: Vec<String> = job.row.all().iter().zip(flags).map(one).collect();
                 assert_eq!(shown.join(" "), expected, "{before}[{codes}]{behind}");
             });
+        }
+    }
+
+    /// The measure of a run against its script: its letters look like those of
+    /// a text that reads the other way.
+    #[test]
+    fn letters_join_in_a_turned_run_as_in_the_text_turned_round() {
+        let (mut straight, mut turned) = (reading(&FORMS), reading(&FORMS).turned());
+        let forms = |reading: &Reading, text: &str| {
+            let mut out = Vec::new();
+            reading.job(text, |job| {
+                forms(job);
+                let records = job.row.all().iter();
+                out.extend(records.map(|record| (record.character, record.switches)));
+            });
+            out
+        };
+        let mut drawn = Drawn(23);
+        for (script, sample) in [
+            (Script::Arabic, "628 627 631 640 621 20"),
+            (Script::Syriac, "710 712 715 717 20"),
+            (Script::Mongolian, "1820 1828 A872 20"),
+        ] {
+            (straight.script, turned.script) = (script, script);
+            let letters: Vec<char> = text(sample).chars().collect();
+            for _ in 0..1000 {
+                // Letters and joiners, and marks, each with the last letter.
+                let (mut read, mut parts) = (String::new(), vec![String::new()]);
+                let mut letter = 0;
+                for _ in 0..1 + drawn.below(12) {
+                    let next = match drawn.below(6) {
+                        0 => '\u{200C}',
+                        1 => '\u{200D}',
+                        2 | 3 if letter > 0 => ['\u{64E}', '\u{180B}'][drawn.below(2)],
+                        _ => letters[drawn.below(letters.len())],
+                    };
+                    read.push(next);
+                    match next {
+                        '\u{64E}' | '\u{180B}' => parts[letter].push(next),
+                        '\u{200C}' | '\u{200D}' => parts.push(next.into()),
+                        _ => {
+                            letter = parts.len();
+                            parts.push(next.into());
+                        }
+                    }
+                }
+                parts.reverse();
+                let other = parts.concat();
+                assert_eq!(forms(&turned, &read), forms(&straight, &other), "{read:?}");
+            }
         }
     }
 

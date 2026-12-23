@@ -2,14 +2,13 @@
 //! (`clusters-of-letters.md`, Universal Shaping Engine).
 
 use super::common::{FRONT, circles, inside, is_plain, order, shift, stage, switches, syllables};
-use super::joining::forms;
+use super::joining::{forms, joins};
 use crate::shape::recipe::{ask, plain};
 use crate::shape::row::Row;
 use crate::shape::syllable::kinds;
 use crate::shape::syllable::tables::universal::{AUTOMATON, kind, syllable};
 use crate::shape::{Job, Joiners, Part, Place, Reach, Record, Shaper, Stage, history};
 use crate::tables::Tag;
-use crate::unicode::props::Script;
 
 pub(in crate::shape) static UNIVERSAL: Part = Part {
     stages: &[
@@ -67,25 +66,6 @@ const ALL: [u8; 5] = [
     syllable::FOREIGN,
     syllable::BROKEN,
 ];
-
-/// The scripts whose letters join.
-fn joins(script: Script) -> bool {
-    use Script::*;
-    matches!(
-        script,
-        Adlam
-            | Chorasmian
-            | HanifiRohingya
-            | Mandaic
-            | Manichaean
-            | Mongolian
-            | Nko
-            | OldUyghur
-            | PhagsPa
-            | PsalterPahlavi
-            | Sogdian
-    )
-}
 
 fn joining_forms(job: &mut Job) {
     if joins(job.run.script) {

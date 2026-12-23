@@ -169,3 +169,7 @@
 ../fonts/indic-deva-new.ttf;--no-positions --show-flags --direction=rtl;U+0915,U+0930,U+094D,U+0915;[ka=1|reph=1|ka=0]
 # FæType's own: no character goes on from the letter that follows its own in the text
 ../fonts/indic-deva-new.ttf;--no-positions --show-flags --direction=rtl;U+0915,U+0930,U+094D;[ra=1|virama=1|ka=0]
+# Against the script, a ZWJ stays behind its halant, whose letter it asks for a half form
+../fonts/indic-deva-new.ttf;--no-positions --show-flags --script=deva --direction=rtl;U+0915,U+094D,U+200D,U+0020;[space=3|ka.half=0|space=0]
+# FæType's own: a ZWNJ is in the cluster of its letter
+../fonts/indic-deva-new.ttf;--no-positions --show-flags --script=deva --direction=rtl;U+0915,U+094D,U+200C,U+0915;[ka=3|space=0|ka=0|virama=0]

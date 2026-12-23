@@ -96,6 +96,11 @@ F.without = nil
 case("alf zwnj bet", SHORT .. "--show-flags")
 case("alf zwnj bet", SHORT .. "--show-flags --features=ss01")
 
+note "Directions: a ZWNJ keeps its two letters apart in a run against the script too"
+face("turned-ligature", { GSUB = F.layout({ { "liga", 0 } }, { { F.ligature { { "b a", "x1" } } } }) })
+case("a b", SHORT .. "--direction=rtl")
+case("a zwnj b", SHORT .. "--direction=rtl", "[b=2|space=0|a=0]", "a ZWNJ is in the cluster of its letter")
+
 group "letters-more"
 ------------------------------------------------------------------------
 note "Kinds stay with glyphs: a halant in a ligature no longer holds a left matra; split again it does, when it has the virama's glyph"

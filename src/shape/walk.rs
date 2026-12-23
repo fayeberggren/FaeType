@@ -17,7 +17,8 @@ use super::{Job, Open, Place, Step};
 pub(super) fn substitutions(job: &mut Job) {
     let recipe = job.recipe;
     if let Some(automaton) = recipe.part.automaton {
-        for syllable in cut(&mut job.row, automaton, SYLLABLE) {
+        let turned = job.run.direction != recipe.shaped;
+        for syllable in cut(&mut job.row, automaton, SYLLABLE, turned) {
             job.row.flag(syllable.start..syllable.end);
         }
     }

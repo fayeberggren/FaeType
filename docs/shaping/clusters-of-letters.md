@@ -784,7 +784,9 @@ Every syllable of the table but the single characters can end in one ZWNJ.
 Differences from the page: any O can carry the signs of a letter, a halant can
 follow a medial, Tai Tham's TT and Sinhala's AL have uses of their own, and
 final modifiers can repeat. A ZWNJ with nothing before it that no mark follows
-is *broken*, and gets a circle.
+is *broken*, and gets a circle. But in a run [against its
+script](run.md#joiners-in-a-turned-run), where it stands before what it ends, it
+is a syllable of its own without a type (`F`).
 
 ### Moves of USE
 
