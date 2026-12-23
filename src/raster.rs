@@ -2561,8 +2561,9 @@ pub mod tests {
     fn check(contours: &[Vec<Line>], width: u32, height: u32, rule: FillRule, supersample: bool) {
         let lines = contours.concat();
         let coverage = rasterize(width, height, rule, supersample, &lines);
-        let compared = compare(&lines, [width, height], rule, supersample, &coverage);
-        assert_eq!(compared, Ok(()), "{rule:?}");
+        if let Err(failure) = compare(&lines, [width, height], rule, supersample, &coverage) {
+            panic!("{rule:?}: {failure}");
+        }
     }
 
     #[test]

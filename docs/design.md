@@ -3465,6 +3465,11 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   it.
 - A stroked circle under scale (8, 1), (1, 8), and a shear deviates from the
   exact transformed offset curve by at most the tolerance in device space.
+- Every icon of Lucide is stroked at 16, 20, 24, 32, 40, and 48 logical px and
+  at scales 1, 1,5, and 2, with strokes of 1, 2, 2,5, and 3 px, once of the
+  icon's grid of 24 px and once of the screen. The outline fills each pixel
+  within a 10th of what a round pen sweeps over. The picture that `svg` draws
+  of the icon's document is within an 8th.
 - Dash ends along spirals and along waves of parabolas and of cubics with
   inflections, over four turns, lie within the tolerance of the cut at their
   exact length along the curve.

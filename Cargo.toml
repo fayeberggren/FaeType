@@ -48,6 +48,10 @@ name = "masters"
 harness = false
 
 [[test]]
+name = "icons"
+harness = false
+
+[[test]]
 name = "font_fuzz"
 harness = false
 

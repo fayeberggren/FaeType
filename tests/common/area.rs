@@ -166,9 +166,9 @@ fn doubled(lines: &[Line], width: u32, height: u32) -> Vec<u32> {
     count
 }
 
-/// Whether `coverage`, a `width` × `height` raster of `lines`, closed
-/// contours one after another in raster units, matches the area that they
-/// fill under `rule`: within 1 of 255 in each pixel, and where it is
+/// The area that `lines`, closed contours one after another in raster units,
+/// fill under `rule` of each pixel, where `coverage`, their `width` ×
+/// `height` raster, matches it: within 1 of 255 in each pixel, and where it is
 /// `supersample`d 1/16 of a pixel more for each of its subcells that
 /// accumulation may count twice ([`doubled`]). O(as for [`exact`] and
 /// [`doubled`]).
@@ -178,7 +178,7 @@ pub fn compare(
     rule: FillRule,
     supersample: bool,
     coverage: &[u8],
-) -> Result<(), String> {
+) -> Result<Vec<f64>, String> {
     let factor = if supersample { SUPERSAMPLE } else { 1 };
     let exact = exact(lines, width, height, rule, factor);
     let mut twice = Vec::new();
@@ -201,5 +201,5 @@ pub fn compare(
             ));
         }
     }
-    Ok(())
+    Ok(exact)
 }

@@ -97,7 +97,7 @@ noto-emoji       git   8998f5dd683424a73e2314a8c1f1e359c19e8742                 
 # at 300 px wide, and its licences, for tests/svg.rs.
 resvg            git   5bdbae64eefadc4bf0caa56dcf91702037929086                          https://github.com/linebender/resvg  /LICENSE-MIT /LICENSE-APACHE /crates/resvg/tests/tests/ /crates/resvg/tests/resources/
 
-# Lucide 1.94.0's icons and its licence, for tests/svg.rs.
+# Lucide 1.94.0's icons and its licence, for tests/svg.rs and tests/icons.rs.
 lucide           git   4efd7845f98665cbc764c055fa90f3ac526ffc90                          https://github.com/lucide-icons/lucide  /LICENSE /icons/*.svg
 
 # Noto at one revision of its fonts: the hinted Regular of every family but
