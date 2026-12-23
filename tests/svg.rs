@@ -742,13 +742,14 @@ fn check(svg: &Path, png: &Path, diffs: Option<&Path>, name: &str) -> Outcome {
 /// Rasterisation).
 const MARGIN_SIZES: [f32; 7] = [8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 4096.0];
 
-/// The margin every stroke's fill work keeps under its limit: the least
-/// is 94,1, at 4.096 px.
-const STROKE_MARGIN: u64 = 4;
+/// The margin every stroke's fill work keeps under the smaller of its limit
+/// and its picture's, the least measured, rounded down: at 4.096 px, against
+/// the picture's.
+const STROKE_MARGIN: u64 = 62;
 
 /// The margin every picture keeps under [`paint::max_work`] of its size
-/// up to 1.024 px.
-const PICTURE_MARGIN: u64 = 4;
+/// up to 1.024 px, the least measured, rounded down.
+const PICTURE_MARGIN: u64 = 24;
 
 /// The greatest share of its limit a stroke or a picture takes at each of
 /// [`MARGIN_SIZES`], in 2⁻²⁰, and where.

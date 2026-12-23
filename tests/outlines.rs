@@ -668,10 +668,10 @@ const LIMIT_SETS: [&str; 4] = [
     "noto-emoji/fonts",
 ];
 
-/// The margin every real glyph keeps under [`MAX_WORK`]: the heaviest,
-/// glyph 1 of HarfBuzz's BitcountInk.H.ttf inside its design space, spends
-/// 342.484.
-const WORK_MARGIN: u64 = 16;
+/// The margin every real glyph keeps under [`MAX_WORK`], as each margin here
+/// the least measured, rounded down: the heaviest, glyph 1 of HarfBuzz's
+/// BitcountInk.H.ttf inside its design space, spends 342.484.
+const WORK_MARGIN: u64 = 18;
 
 /// The size at which every glyph flattens, in pixels per em, and the
 /// margin it keeps there under [`MAX_FLATTENED`]: the heaviest, glyph
@@ -682,25 +682,23 @@ const FLATTEN_MARGIN: usize = 32;
 /// The sizes every glyph fills at and every glyph's outline is stroked
 /// at, in pixels per em; the margin each glyph's fill keeps under
 /// [`raster::max_work`] there, and each stroke's under
-/// [`raster::PATH_WORK`] times that, at least 8,0 and 7,3 now; and
-/// the strokes' width in ems.
+/// [`raster::PATH_WORK`] times that; and the strokes' width in ems.
 const FILL_SIZES: [f32; 7] = [8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 4096.0];
-const FILL_MARGIN: u64 = 4;
-const STROKE_MARGIN: u64 = 2;
+const FILL_MARGIN: u64 = 8;
+const STROKE_MARGIN: u64 = 7;
 
 /// The margin each glyph's raster's flattening keeps under
-/// [`RasterWork::max_flattened`] at each of [`FILL_SIZES`], at least 14,6
-/// now.
-const RASTER_MARGIN: u64 = 4;
+/// [`RasterWork::max_flattened`] at each of [`FILL_SIZES`].
+const RASTER_MARGIN: u64 = 14;
 
 /// The margin each glyph's raster keeps under [`RasterWork::drain`] at
-/// each of [`FILL_SIZES`], at least 6,5 now.
-const DRAIN_MARGIN: u64 = 2;
+/// each of [`FILL_SIZES`].
+const DRAIN_MARGIN: u64 = 6;
 const STROKE_WIDTH: f32 = 1.0 / 25.0;
 
 /// The margin each script's reference characters keep under
-/// [`FaceInstance::reference_limit`] at each location, at least 195 now.
-const REFERENCE_MARGIN: u64 = 128;
+/// [`FaceInstance::reference_limit`] at each location.
+const REFERENCE_MARGIN: u64 = 195;
 
 /// The font files under `dir`, sorted, WOFF and WOFF2 builds left out as
 /// the TTFs' copies. O(f log f) for f files.

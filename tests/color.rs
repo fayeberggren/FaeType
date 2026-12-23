@@ -1216,10 +1216,11 @@ const CAP_FONTS: [&str; 15] = [
 /// largest a colour picture of one em draws.
 const CAP_SIZES: [f32; 4] = [20.0, 256.0, 1024.0, 4096.0];
 
-/// The margin every real colour glyph keeps under [`MAX_DECODE_WORK`]:
-/// the heaviest, glyph 254 of color-fonts' noto_flags CFF2 build at 4.096
-/// px per em, spends 337.758, a 49th of it.
-const CAP_MARGIN: u64 = 4;
+/// The margin every real colour glyph keeps under [`MAX_DECODE_WORK`], as
+/// each margin here the least measured, rounded down: the heaviest, glyph 1 of
+/// HarfBuzz's BitcountInk.H.ttf at 4.096 px per em inside its design space,
+/// spends 1.073.471.
+const CAP_MARGIN: u64 = 15;
 
 /// The sizes the fill check draws at, in pixels per em, 2.048 to 3.584
 /// among them as a fill's work grows with the size until its picture
@@ -1228,12 +1229,12 @@ const CAP_MARGIN: u64 = 4;
 const FILL_SIZES: [f32; 10] = [
     8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 2048.0, 3072.0, 3584.0, 4096.0,
 ];
-const FILL_MARGIN: u64 = 4;
+const FILL_MARGIN: u64 = 14;
 
 /// The sizes the picture check draws at, in pixels per em, and the margin
 /// every real picture keeps under [`paint::max_work`] up to 1.024 px.
 const PICTURE_SIZES: [f32; 8] = [8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 2048.0, 4096.0];
-const PICTURE_MARGIN: u64 = 4;
+const PICTURE_MARGIN: u64 = 5;
 
 /// HarfBuzz's SVG-in-OpenType test fonts, under `target/data/`, whose
 /// glyphs the picture check draws too.
