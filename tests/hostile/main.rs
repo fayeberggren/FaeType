@@ -10,6 +10,7 @@
 #[path = "../common/counter.rs"]
 mod counter;
 mod font;
+mod text;
 
 use faetype::face::FaceInstance;
 use faetype::shape::plan::Feature;
@@ -87,10 +88,17 @@ fn shaped(font: FaceInstance, text: &str) -> Vec<ShapedGlyph> {
 
 /// The glyphs of `case` of the larger of `sizes`, a character of which
 /// must take about as much work as one of the smaller.
-fn steady([small, large]: [usize; 2], case: impl Fn(usize) -> Case) -> Vec<ShapedGlyph> {
-    let larger = case(large);
+fn steady(sizes: [usize; 2], case: impl Fn(usize) -> Case) -> Vec<ShapedGlyph> {
+    even(sizes, |counter, size| case(size).work(counter));
+    let larger = case(sizes[1]);
+    larger.shape(&larger.text)
+}
+
+/// Asserts that a character of the larger of `sizes` takes about as much work
+/// as one of the smaller, by the instructions that `work` counts for one.
+fn even([small, large]: [usize; 2], work: impl Fn(&Counter, usize) -> f64) {
     let measured = Counter::open().and_then(|counter| {
-        let work = [case(small).work(&counter), larger.work(&counter)];
+        let work = [small, large].map(|size| work(&counter, size));
         counter.trouble().map(|()| work)
     });
     match measured {
@@ -100,7 +108,6 @@ fn steady([small, large]: [usize; 2], case: impl Fn(usize) -> Case) -> Vec<Shape
         ),
         Err(why) => println!("work not measured: {why}"),
     }
-    larger.shape(&larger.text)
 }
 
 /// The IDs of `glyphs`.
