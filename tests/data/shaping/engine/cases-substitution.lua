@@ -519,6 +519,13 @@ note "[C2] ... in falling clusters the glyph before takes it, with all of its cl
 for _, t in ipairs { "cab", "abc", "bca", "baac" } do case(t, "--show-flags --direction=rtl") end
 case("c acute a b", "--show-flags --direction=rtl")
 case("c a b acute", "--show-flags --direction=rtl")
+note "[C2] ... and another glyph of its cluster takes its flag"
+face("delete-behind", { GSUB = F.layout({ { "calt", 0, 1 } }, {
+  { F.multiple { a = { "x1", "x2" } } },
+  { F.chain(6, { "c" }, { "x1" }, {}, { { 0, 2 } }) },
+  { F.multiple { x1 = {} } },
+}) })
+case("c a b", nil, "[c=0+530|x2=1+790#1|b=2+520]", "the flag of a deleted glyph stays with its cluster")
 note "[C1] joining takes in the skipped glyphs and the whole of the clusters at both ends"
 face("join", { GDEF = marks, GSUB = F.layout({ { "calt", 0, 1 } }, {
   { F.multiple { c = { "x5", "x6" } } },

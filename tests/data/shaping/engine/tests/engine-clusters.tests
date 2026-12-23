@@ -11,6 +11,9 @@
 ../fonts/delete.ttf;--show-flags --direction=rtl;U+0062,U+0061,U+0061,U+0063;[c=1+530|b=0+520]
 ../fonts/delete.ttf;--show-flags --direction=rtl;U+0063,U+0301,U+0061,U+0062;[b=2+520|c=0+530|acute=0@-700,562+0]
 ../fonts/delete.ttf;--show-flags --direction=rtl;U+0063,U+0061,U+0062,U+0301;[b=1+520|acute=1@-695,562+0|c=0+530]
+# [C2] ... and another glyph of its cluster takes its flag
+# FæType's own: the flag of a deleted glyph stays with its cluster
+../fonts/delete-behind.ttf;--show-flags;U+0063,U+0061,U+0062;[c=0+530|x2=1+790#1|b=2+520]
 # [C1] joining takes in the skipped glyphs and the whole of the clusters at both ends
 ../fonts/join.ttf;--show-flags;U+007A,U+0061,U+006D,U+006E,U+0062,U+007A;[z=0+760|x0=1+770|m=1@-630,0+0|n=1@-640,0+0|z=5+760]
 ../fonts/join.ttf;--show-flags;U+007A,U+0063,U+0061,U+007A;[z=0+760|x5=1+820|x1=1+780|z=3+760]
