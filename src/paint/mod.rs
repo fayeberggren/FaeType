@@ -78,6 +78,14 @@ pub const MAX_SIDE: u32 = crate::image::MAX_DIMENSION;
 /// pixel of the rows drawn at once, and their lines.
 pub const MEMORY: u64 = 64 << 20;
 
+/// The bytes of images a picture drawn at `size` may take beside
+/// [`MEMORY`]: 16 s² for s its [`crate::raster::work_size`], at most 256 MiB,
+/// what images that cover the picture once take, each at just over half its
+/// size, below which they reduce ([`crate::image::part`]). O(1).
+pub fn image_memory(size: f32) -> u64 {
+    16 * crate::raster::work_size(size).pow(2)
+}
+
 /// The most pixel operations one picture may take at any size, the cap of
 /// [`max_work`]: 2³¹, a template choice, 128 passes over a picture of
 /// [`MAX_SIDE`]² pixels.
@@ -184,12 +192,9 @@ pub struct Image {
 }
 
 impl Image {
-    /// `None` unless `pixels` holds `width` × `height` RGBA8 pixels within
-    /// [`MAX_SIDE`] a side.
+    /// `None` unless `pixels` holds `width` × `height` RGBA8 pixels.
     pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Option<Image> {
-        let fits = width <= MAX_SIDE
-            && height <= MAX_SIDE
-            && pixels.len() == width as usize * height as usize * 4;
+        let fits = pixels.len() as u64 == u64::from(width) * u64::from(height) * 4;
         fits.then_some(Image {
             width,
             height,
@@ -353,7 +358,7 @@ impl fmt::Display for Error {
         f.write_str(match self {
             Error::Size => "picture over 4.096 pixels a side, or its filters' input over 8.192",
             Error::Depth => "groups nested deeper than 64",
-            Error::Memory => "picture layers and images over 64 MiB",
+            Error::Memory => "picture layers and images over their memory limit",
             Error::Work => "picture over its pixel-operation limit",
             Error::Fill => "picture fill over its fill-work limit",
             Error::Unbalanced => "unbalanced group operations",
@@ -626,7 +631,7 @@ pub fn execute_image<'a>(
     rows: impl Iterator<Item = &'a mut [u8]>,
 ) -> Result<(), Error> {
     let surface = Surface {
-        images,
+        images: images.saturating_sub(image_memory(size)),
         uncounted: crate::raster::work_size(size).pow(2),
         ..Surface::new(ops, area, Space::Srgb, size)?
     };
@@ -654,7 +659,8 @@ struct Surface {
     /// Whether it draws a filter, which reads other rows than those it
     /// gives.
     filtered: bool,
-    /// The bytes of the images alive while it draws.
+    /// The bytes of the images alive while it draws, past what
+    /// [`image_memory`] allows them.
     images: u64,
     /// The pixels of its own that its memory does not count.
     uncounted: u64,
@@ -674,7 +680,7 @@ impl Surface {
             space,
             size,
             filtered: ops.iter().any(is_filtered),
-            images: image_bytes(ops),
+            images: image_bytes(ops).saturating_sub(image_memory(size)),
             uncounted: u64::MAX,
         })
     }

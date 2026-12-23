@@ -1094,7 +1094,7 @@ fn limits_abandon_the_picture() {
         ops.extend([push(), whole(), Op::Pop]);
     }
     assert!(execute(&ops, area(1024, 1024), Space::Linear, SIZE).is_ok());
-    // Images count too, each once.
+    // Images count too, each once, past what the size allows them beside.
     let image = Arc::new(Image::new(4096, 4096, vec![0; 4096 * 4096 * 4]).unwrap());
     let draw = || Op::Fill {
         shape: None,
@@ -1106,8 +1106,9 @@ fn limits_abandon_the_picture() {
     };
     assert!(execute(&[draw(), draw()], area(1, 1), Space::Linear, SIZE).is_ok());
     let ops = [draw(), push(), whole(), Op::Pop];
+    assert!(execute(&ops, area(1, 1), Space::Linear, SIZE).is_ok());
     assert_eq!(
-        execute(&ops, area(1, 1), Space::Linear, SIZE),
+        execute(&ops, area(1, 1), Space::Linear, 1.0),
         Err(Error::Memory)
     );
     // 388 × 2²⁰ pixel operations at 1.024 px: a 1.024² picture's own surface
@@ -1649,12 +1650,13 @@ fn pictures_draw_into_straight_images_within_a_shared_budget() {
     assert_eq!(work, 10 + read + 2 * 8);
     // The rows of its surface alive count against the memory past the
     // picture's own, of 100 pixels for one 10 px large, beside the images
-    // alive.
+    // alive past what that size allows them.
+    let most = MEMORY + image_memory(10.0);
     let drawn = |width, images| image(&ops, area(width, 1), 10.0, images, &mut 0).map(|_| ());
-    assert_eq!(drawn(100, MEMORY), Ok(()));
-    assert_eq!(drawn(101, MEMORY - 16), Ok(()));
-    assert_eq!(drawn(101, MEMORY - 15), Err(Error::Memory));
-    assert_eq!(drawn(1, MEMORY + 1), Err(Error::Memory));
+    assert_eq!(drawn(100, most), Ok(()));
+    assert_eq!(drawn(101, most - 16), Ok(()));
+    assert_eq!(drawn(101, most - 15), Err(Error::Memory));
+    assert_eq!(drawn(1, most + 1), Err(Error::Memory));
     // Work already spent counts against the picture's limit.
     let mut spent = MAX_WORK - 1;
     let drawn = execute_spent(&ops, area(2, 1), Space::Srgb, SIZE, &mut spent);

@@ -40,7 +40,7 @@ use super::tree::{Id, Tree};
 use super::units::{self, Axis, Length};
 use super::{Error, Limits, MAX_COMPILED, MAX_NESTING, MAX_REFERENCES, Shapes, SvgDocument};
 use crate::flatten::{self, Polygons};
-use crate::image;
+use crate::image::{self, part::Part};
 use crate::lookup::Seed;
 use crate::outline::Command;
 use crate::overlap::Sweep;
@@ -153,6 +153,9 @@ impl Room {
     }
 }
 
+/// A part of an image and its pixels, `None` when it failed to decode.
+pub(super) type Tried = (Part, Option<Arc<Image>>);
+
 /// A compilation in progress.
 pub(super) struct Compiler<'a> {
     pub tree: &'a Tree,
@@ -168,12 +171,13 @@ pub(super) struct Compiler<'a> {
     /// The referenced elements being drawn, innermost last.
     pub refs: Vec<usize>,
     depth: usize,
-    /// The images tried so far, by element.
-    pub images: HashMap<usize, Result<Option<Arc<Image>>, Error>, Seed>,
-    /// The RGBA8 bytes of the images tried so far, as their headers declare
-    /// them, and of the filtered regions and pattern tiles drawn into images
-    /// of their own, but those only ops already drawn and gone held: both
-    /// against [`paint::MEMORY`].
+    /// The parts of images tried so far, by element and [`Part::factor`],
+    /// with their pixels, none for one that failed.
+    pub images: HashMap<(usize, [u32; 2]), Vec<Tried>, Seed>,
+    /// The RGBA8 bytes of the parts of images tried so far, and of the
+    /// filtered regions and pattern tiles drawn into images of their own, but
+    /// those only ops already drawn and gone held: both against
+    /// [`paint::MEMORY`] and [`paint::image_memory`] of `size`.
     decoded_bytes: u64,
     pub drawn_bytes: u64,
     /// The work against [`paint::max_work`] of `size` spent so far: the
@@ -182,8 +186,8 @@ pub(super) struct Compiler<'a> {
     /// and filtered images drawn beforehand.
     pub work: u64,
     /// The reading and decoding work of the images tried so far, within
-    /// [`image::MAX_WORK`] for a glyph and [`image::MAX_DOCUMENT_WORK`] for
-    /// a document.
+    /// [`image::MAX_WORK`] for a glyph and [`image::document_work`] for a
+    /// document.
     pub decoding: image::Work,
     /// The pixels the content compiled now draws into: the picture's, its
     /// pattern image's, or those a filter around it reads; `None` for a
@@ -520,7 +524,7 @@ pub(super) enum Filters {
 
 impl<'a> Compiler<'a> {
     /// A compilation of `document` for a picture of the pixels `area` drawn at
-    /// `size`, before it draws anything. O(1).
+    /// `size`, before it draws anything. O(e) for the document's e elements.
     pub fn new(
         document: &'a SvgDocument,
         context: &'a Context,
@@ -544,7 +548,7 @@ impl<'a> Compiler<'a> {
             decoding: image::Work::new(if context.opentype {
                 image::MAX_WORK
             } else {
-                image::MAX_DOCUMENT_WORK
+                image::document_work(document.tree.image_bytes())
             }),
             area,
             cut: false,
@@ -580,10 +584,10 @@ impl<'a> Compiler<'a> {
     }
 
     /// The bytes of the images alive, or [`paint::Error::Memory`] past
-    /// [`paint::MEMORY`]. O(1).
-    fn images_alive(&self) -> Result<u64, Error> {
+    /// [`paint::MEMORY`] and [`paint::image_memory`] of the size. O(1).
+    pub fn images_alive(&self) -> Result<u64, Error> {
         let bytes = self.decoded_bytes.saturating_add(self.drawn_bytes);
-        if bytes > paint::MEMORY {
+        if bytes > paint::MEMORY + paint::image_memory(self.size) {
             Err(Error::Paint(paint::Error::Memory))
         } else {
             Ok(bytes)
@@ -599,7 +603,10 @@ impl<'a> Compiler<'a> {
     /// A clear image to draw into, counted until its ops are gone. O(1) for
     /// its zeroed memory.
     pub fn blank(&mut self, width: u32, height: u32) -> Result<Image, Error> {
-        let bytes = (u64::from(width) * u64::from(height)).saturating_mul(4);
+        if width.max(height) > paint::MAX_SIDE {
+            return Err(Error::Paint(paint::Error::Size));
+        }
+        let bytes = 4 * u64::from(width) * u64::from(height);
         self.drawn_bytes = self.drawn_bytes.saturating_add(bytes);
         self.images_alive()?;
         let image = Image::new(width, height, vec![0; bytes as usize]);
@@ -1109,7 +1116,7 @@ impl<'a> Compiler<'a> {
         match &self.tree.nodes[node].kind {
             Kind::Shape(shape) => shape.bounds(viewport, &mut self.measured),
             Kind::Image(image) => {
-                let rect = self.image_rect(node, image, viewport);
+                let rect = image.rect(viewport);
                 Ok(rect.map(|[x, y, w, h]| [x, y, x + w, y + h]))
             }
             Kind::Group => self.children_bbox(node, viewport, &IDENTITY),

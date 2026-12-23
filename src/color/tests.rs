@@ -1412,13 +1412,9 @@ fn svg_glyphs_images_draw_at_any_size_and_strain_their_face_past_max_decoded() {
     );
     assert_eq!(level(), 0);
     // One past it fills the strain by 16 a unit beyond, also when it fails:
-    // a unit for each two characters of its base64 text, its reading, and
-    // two for each of its filtered bytes and pixels.
+    // its reading, and two for each of its filtered bytes and pixels.
     assert_eq!(draw(2), Rendered::Nothing);
-    let units = uri.len().div_ceil(2) as u64
-        + read_work(broken.len(), false)
-        + 2 * 3000 * (1 + 4 * 3000)
-        + 2 * 3000 * 3000;
+    let units = read_work(broken.len(), false) + 2 * 3000 * (1 + 4 * 3000) + 2 * 3000 * 3000;
     assert_eq!(level(), 16 * (units - MAX_DECODED));
 }
 

@@ -4,6 +4,7 @@
 //! in every use has that instead.
 
 use super::Error;
+use super::image::Embedded;
 use super::path::{self, Shape};
 use super::style::blend_mode;
 use super::tree::{Id, Reader};
@@ -55,8 +56,8 @@ pub(super) struct Viewport {
 pub(super) struct Image {
     pub sides: Sides,
     pub ratio: AspectRatio,
-    /// The text of its `href`, decoded where it draws.
-    pub href: Option<String>,
+    /// The image its `href` holds, `None` when it is none that draws.
+    pub embedded: Option<Embedded>,
 }
 
 /// A `linearGradient` or `radialGradient`.
@@ -221,7 +222,7 @@ impl Kind {
             "image" => Kind::Image(Box::new(Image {
                 sides: sides(),
                 ratio: ratio().unwrap_or_default(),
-                href: href.map(str::to_owned),
+                embedded: href.and_then(Embedded::read),
             })),
             "path" => {
                 let data = text("d").unwrap_or_default();
@@ -274,14 +275,15 @@ impl Kind {
     }
 
     /// The bytes it keeps outside itself: its values, and a path's commands,
-    /// an image's `href`, or a merge's inputs. O(1).
+    /// an image's data, or a merge's inputs. O(1).
     pub fn bytes(&self) -> usize {
         match self {
             Kind::Svg(viewport) | Kind::Symbol(viewport) => size_of_val(&**viewport),
             Kind::Use(sides) => size_of_val(&**sides),
             Kind::Shape(shape) => shape.bytes(),
             Kind::Image(image) => {
-                size_of_val(&**image) + image.href.as_ref().map_or(0, String::capacity)
+                let data = image.embedded.as_ref();
+                size_of_val(&**image) + data.map_or(0, |image| image.data.capacity())
             }
             Kind::Gradient(gradient) => size_of_val(&**gradient),
             Kind::Pattern(pattern) => size_of_val(&**pattern),

@@ -13,7 +13,8 @@
 //! `href` wins over `xlink:href`.
 //!
 //! Every attribute is read here, once: the renderer reads values, however
-//! often a reference draws an element. Only an `image`'s `href` stays text.
+//! often a reference draws an element. An `image`'s data alone waits to be
+//! decoded, for what is drawn of it.
 //! A document's path data and points come to at most [`MAX_COMPILED`] bytes
 //! of outlines; one with more is rejected.
 
@@ -144,6 +145,15 @@ impl Tree {
         };
         let ids = size_of_val(&*self.elements) + size_of_val(&*self.glyphs);
         self.nodes.iter().map(node).sum::<usize>() + ids
+    }
+
+    /// The bytes of the image files it holds. O(n) for its n elements.
+    pub fn image_bytes(&self) -> usize {
+        let data = |node: &Node| match &node.kind {
+            Kind::Image(image) => image.embedded.as_ref().map_or(0, |image| image.data.len()),
+            _ => 0,
+        };
+        self.nodes.iter().map(data).sum()
     }
 
     /// The element `id` names. O(1).

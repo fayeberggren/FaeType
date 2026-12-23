@@ -47,11 +47,15 @@ impl Size {
 /// most a sixth of it.
 pub const MAX_WORK: u64 = 3 << 25;
 
-/// [`MAX_WORK`] for a standalone SVG document's draw: 3 × 2²⁷ units, so
-/// every image of up to [`MAX_DIMENSION`] a side that the document's 16 MiB
-/// hold draws: a PNG takes at most about 331 million units,
-/// as 16-bit RGBA, and a JPEG 394 million, of all the scans [`jpeg`] allows.
-pub const MAX_DOCUMENT_WORK: u64 = 3 << 27;
+/// [`MAX_WORK`] for a standalone SVG document's draw, whose image files take
+/// `bytes`: 2²⁹ units, which decode an 8-bit PNG of 50 million pixels, not
+/// interlaced, however flat, and 64 for each byte, so that as many
+/// photographs draw as the document holds: a JPEG of 2 to 8 pixels a byte
+/// takes 9 to 25 units a byte, or 18 to 62 in full colour and the 14 blocks
+/// for every 64 pixels of `cjpeg -progressive`. O(1).
+pub fn document_work(bytes: usize) -> u64 {
+    (1 << 29) + 64 * bytes as u64
+}
 
 /// The work of reading, decoding, and scaling images, counted before it is
 /// done, and kept within a limit but for scaling's. Of every image measured

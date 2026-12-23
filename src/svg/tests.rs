@@ -2033,23 +2033,30 @@ fn decodes_images_larger_than_the_picture_within_its_memory() {
             .zip([128, 128, 128, 255])
             .all(|(a, e)| a.abs_diff(e) <= 1)
     );
-    // Each image's bytes, as its header declares them, count toward the
-    // picture's memory before it decodes, whether it decodes or not: one
-    // 4.096 × 4.096 frame without a scan, 64 MiB, fails while the rest
-    // draws, and a second abandons the picture.
+}
+
+#[test]
+fn counts_images_against_the_picture_s_memory() {
+    // Under a skew whose axes hardly part, the 20 × 20 pixels of the picture
+    // show all of an image, at its own size. Its bytes count toward the
+    // picture's memory before it decodes, whether it decodes or not: a frame
+    // without a scan fails while the rest draws, up to 64 MiB and the 1.600
+    // pixels that images may take beside those at this size, and one of 40
+    // more abandons the picture.
     let empty = |width: u16, height: u16| {
         let ([x1, x0], [y1, y0]) = (width.to_be_bytes(), height.to_be_bytes());
         let mut jpeg = vec![0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, y1, y0, x1, x0];
         jpeg.extend_from_slice(&[1, 1, 0x11, 0, 0xff, 0xd9]);
         let href = data_uri("jpeg", &jpeg);
-        format!(r#"<image width="20" height="20" href="{href}"/>"#)
+        format!(r#"<image transform="matrix(1 0 -1 .001 0 0)" href="{href}"/>"#)
     };
-    let image = empty(4096, 4096);
+    let image = empty(4096, 4096) + &empty(40, 40);
     let rect = r#"<rect width="5" height="5"/>"#;
     let p = draw(&doc(&format!("{image}{rect}")), 20, 20);
     assert_eq!(at(&p, 2, 2), [0, 0, 0, 255]);
+    let over = empty(4096, 4096) + &empty(41, 40);
     assert_eq!(
-        try_draw(&doc(&format!("{image}{image}{rect}")), 20, 20),
+        try_draw(&doc(&format!("{over}{rect}")), 20, 20),
         Err(Error::Paint(crate::paint::Error::Memory))
     );
     // So does a pattern's tile, and so does a filtered image.
@@ -2068,7 +2075,7 @@ fn decodes_images_larger_than_the_picture_within_its_memory() {
     }
     // And the layers a tile draws in: images that leave 1.024 bytes leave
     // 624 beside its own 10 × 10 pixels, of which a layer takes 256 a row.
-    let images = empty(4096, 4095) + &empty(64, 60);
+    let images = empty(4096, 4096) + &empty(64, 21);
     let tile = |layers: usize| {
         let layer = r#"<g opacity=".9"><rect width="10" height="10"/>"#.repeat(layers);
         let ends = "</g>".repeat(layers);
@@ -2088,12 +2095,13 @@ fn decodes_images_larger_than_the_picture_within_its_memory() {
         <rect width="20" height="20" fill="url(#p)"/>"##;
     let alone = try_draw(&doc(tile), 10, 10);
     assert!(alone.is_ok());
+    let images = empty(4096, 4096) + &empty(12, 12);
     assert_eq!(try_draw(&doc(&format!("{images}{tile}")), 10, 10), alone);
     // The images that a tile or a filtered image draws, here of 8 × 8 pixels,
     // 256 bytes, are gone once it is drawn: beside images that leave 1.152,
     // two tiles of 256 bytes with two such each take 1.024 at most, and two
     // of 320 with one each beside a filter's 256 for a row take them all.
-    let images = empty(4096, 4095) + &empty(56, 68);
+    let images = empty(4096, 4096) + &empty(41, 32);
     let inner = r##"<pattern id="q" width="8" height="8" patternUnits="userSpaceOnUse">
         <rect width="4" height="8"/></pattern>"##;
     let tiles = r##"<pattern id="p" width="8" height="8" patternUnits="userSpaceOnUse">
@@ -2114,15 +2122,174 @@ fn decodes_images_larger_than_the_picture_within_its_memory() {
         assert_eq!(beside, alone, "{drawn}");
     }
     // Images that are measured but clipped away abandon nothing.
-    let measured = image.replace(r#" height="20""#, "").repeat(2);
     let p = draw(
         &doc(&format!(
-            r##"<clipPath id="c"/><g clip-path="url(#c)">{measured}</g>{rect}"##
+            r##"<clipPath id="c"/><g clip-path="url(#c)">{over}</g>{rect}"##
         )),
         20,
         20,
     );
     assert_eq!(at(&p, 2, 2), [0, 0, 0, 255]);
+}
+
+/// Photographs of 12 and 50 megapixels draw side by side in the memory of
+/// what shows of them, whatever they would take whole: here 296 MB.
+#[test]
+fn draws_large_photographs_in_the_memory_of_the_picture() {
+    let image = |x: usize, width: u16, height: u16| {
+        let href = data_uri("jpeg", &jpeg_gray_of(width, height));
+        format!(r#"<image x="{x}" width="10" height="7.5" href="{href}"/>"#)
+    };
+    let photos = [
+        image(0, 4000, 3000),
+        image(10, 4000, 3000),
+        image(20, 8160, 6120),
+    ];
+    let svg = doc(&photos.concat()).replace(r#"width="20""#, r#"width="30""#);
+    let document = SvgDocument::parse(svg.as_bytes(), &Limits::DEFAULT).unwrap();
+    let area = Raster {
+        x: 0,
+        y: 0,
+        width: 300,
+        height: 75,
+    };
+    let (p, peak) =
+        crate::test_memory::peak_while(|| document.render(&[10.0, 0.0, 0.0, 10.0, 0.0, 0.0], area));
+    let grey = |pixel: &[u8]| pixel == [128, 128, 128, 255];
+    assert!(p.unwrap().pixels.chunks_exact(4).all(grey));
+    assert!(peak < 2 << 20, "{peak}");
+}
+
+/// An image drawn at more than half its size draws as the bilinear filter
+/// samples its pixels, and a smaller one at least a third nearer to its exact
+/// average over each device pixel than those samples are; and any part of the
+/// picture draws as the whole has it, though it decodes less of the image.
+#[test]
+fn draws_smaller_images_near_to_their_area_averages() {
+    // Rings that grow finer outwards, to a period of two pixels.
+    let (width, height) = (320, 240);
+    let texel = |x: usize, y: usize| {
+        let (x, y) = (x.min(width - 1), y.min(height - 1));
+        127.0 + (127.0 * ((x * x + y * y) as f64 / 200.0).sin()).round()
+    };
+    let texels = (0..width * height).flat_map(|i| {
+        let value = texel(i % width, i / width) as u8;
+        [value, value, value, 255]
+    });
+    let texels: Vec<u8> = texels.collect();
+    let href = data_uri("png", &png(width as u32, height as u32, &texels));
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">
+             <image href="{href}"/></svg>"#
+    );
+    let document = SvgDocument::parse(svg.as_bytes(), &Limits::DEFAULT).unwrap();
+    let bilinear = |[x, y]: [f64; 2]| {
+        let (x, y) = ((x - 0.5).max(0.0), (y - 0.5).max(0.0));
+        let (i, j) = (x as usize, y as usize);
+        let across = |j| texel(i, j) + (texel(i + 1, j) - texel(i, j)) * x.fract();
+        across(j) + (across(j + 1) - across(j)) * y.fract()
+    };
+    for (scale, angle) in [
+        (0.9, 0.0),
+        (0.55, 0.3),
+        (0.45, 0.0),
+        (0.3, 0.0),
+        (0.3, 0.4),
+        (0.13, 0.0),
+        (0.13, 0.7),
+    ] {
+        let (sin, cos) = f64::sin_cos(angle);
+        let transform = [cos, sin, -sin, cos, 0.3, 0.7].map(|v| v * scale);
+        let area = Raster {
+            x: 0,
+            y: 0,
+            width: 150,
+            height: 200,
+        };
+        let whole = document.render(&transform, area).unwrap();
+        for (x, y) in [(0, 0), (40, 30), (110, 160)] {
+            let tile = Raster {
+                x,
+                y,
+                width: 40,
+                height: 40,
+            };
+            let tile = document.render(&transform, tile).unwrap();
+            for (row, pixels) in tile.pixels.chunks(4 * 40).enumerate() {
+                let at = 4 * ((y as usize + row) * 150 + x as usize);
+                let pixels = pixels.chunks(4).zip(whole.pixels[at..].chunks(4));
+                // Its slanted edges may round otherwise.
+                for (part, whole) in pixels.filter(|(_, whole)| whole[3] == 255) {
+                    assert_eq!(part, whole, "{scale} {angle}");
+                }
+            }
+        }
+        let inverse = crate::paint::invert(&transform).unwrap();
+        let source = |x: f64, y: f64| crate::paint::apply(&inverse, [x, y]);
+        let (mut drawn, mut sampled) = (0.0, 0.0);
+        for (i, pixel) in whole.pixels.chunks_exact(4).enumerate() {
+            let (x, y) = ((i % 150) as f64, (i / 150) as f64);
+            let inside = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]
+                .iter()
+                .all(|c| {
+                    let [u, v] = source(x + c[0], y + c[1]);
+                    (0.0..width as f64).contains(&u) && (0.0..height as f64).contains(&v)
+                });
+            if !inside {
+                continue;
+            }
+            let value = f64::from(pixel[0]);
+            let sample = bilinear(source(x + 0.5, y + 0.5));
+            if scale > 0.5 {
+                assert!(
+                    (value - sample).abs() < 0.51,
+                    "{scale} {angle}: {value} {sample}"
+                );
+                continue;
+            }
+            let points = (0..256).map(|i| {
+                let (i, j) = (f64::from(i % 16), f64::from(i / 16));
+                let [u, v] = source(x + (i + 0.5) / 16.0, y + (j + 0.5) / 16.0);
+                texel(u as usize, v as usize)
+            });
+            let average = points.sum::<f64>() / 256.0;
+            drawn += (value - average).powi(2);
+            sampled += (sample - average).powi(2);
+        }
+        assert!(
+            drawn.sqrt() <= sampled.sqrt() * 2.0 / 3.0,
+            "{scale} {angle}: {} {}",
+            drawn.sqrt(),
+            sampled.sqrt()
+        );
+    }
+}
+
+/// Each of 400 uses shows another part of one image, whose decoding for
+/// each would pass the document's work.
+#[test]
+fn decodes_an_image_once_for_all_that_draw_it() {
+    let href = data_uri("png", &solid(1100, 1100, [255, 0, 0]));
+    let parts: String = (0..400)
+        .map(|i| {
+            let (x, y) = (i % 20, i / 20);
+            format!(
+                r##"<svg x="{x}" y="{y}" width="1" height="1">
+                      <use href="#i" x="{}" y="{}"/></svg>"##,
+                -50 * x,
+                -50 * y
+            )
+        })
+        .collect();
+    let svg = doc(&format!(
+        r#"<defs><image id="i" href="{href}"/></defs>{parts}"#
+    ));
+    let p = draw(&svg, 20, 20);
+    assert!(
+        p.pixels
+            .chunks_exact(4)
+            .all(|pixel| pixel == [255, 0, 0, 255])
+    );
 }
 
 /// The images of a glyph share one draw's decoding work, one that would

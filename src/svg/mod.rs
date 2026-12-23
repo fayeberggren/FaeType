@@ -225,7 +225,7 @@ impl SvgDocument {
     /// ([`paint::max_fill_work`]) and the whole picture, its compilation's
     /// work among it, within that size's picture limit
     /// ([`paint::max_work`]), and its images within the reading and
-    /// decoding work of one draw ([`crate::image::MAX_DOCUMENT_WORK`]).
+    /// decoding work of one draw ([`crate::image::document_work`]).
     ///
     /// The size is the longer side of `area` or of the whole document under
     /// `transform` ([`Self::size`]), whichever is longer. So `area` may be a
