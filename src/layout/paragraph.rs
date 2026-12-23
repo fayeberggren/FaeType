@@ -4,7 +4,7 @@
 //! counts from its start and every height from its top, so it stays as it is
 //! while the text around it changes.
 
-use crate::shape::cache::ShapeCache;
+use crate::shaper::ShapeCache;
 use crate::tables::base::Baselines;
 use crate::unicode::props::{self, Script};
 use crate::unicode::{bidi, has_language};

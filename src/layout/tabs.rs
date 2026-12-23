@@ -9,8 +9,7 @@
 //! so the stops move with the line.
 
 use crate::face::FaceInstance;
-use crate::shape::Direction;
-use crate::shape::cache::ShapeCache;
+use crate::shaper::{Direction, ShapeCache};
 
 use super::Style;
 use super::shaped::{pixels, shape_alone};

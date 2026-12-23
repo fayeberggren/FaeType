@@ -33,8 +33,7 @@ use super::outline::{
 use super::overlap::Sweep;
 use super::raster::{self, FillRule, Line, Raster, SUPERSAMPLE, UNIT};
 use super::shape::accel::Layout;
-use super::shape::tag::script_tags;
-use super::shaper::Kept;
+use super::shaper::{Kept, script_tags};
 use super::strips::{self, Tiling};
 use super::tables::base::{self, BaseTable, Baseline, Baselines};
 use super::tables::cff::Cff;
@@ -540,16 +539,16 @@ impl Face {
             .is_some_and(|pages| pages & (0x1f << 17) != 0)
     }
 
+    /// `GDEF`, `None` without one that parses. O(1).
+    pub(crate) fn gdef(&self) -> Option<Gdef<'_>> {
+        Gdef::parse(self.font().table(tag::GDEF)?).ok()
+    }
+
     /// The item variation store of `GDEF`, which the VariationIndex tables
-    /// of the layout tables and `MATH` index, `None` without a `GDEF` that
-    /// parses, as shaping finds it ([`Layout::new`]), or without a valid
-    /// store. O(1).
+    /// of the layout tables and `MATH` index, `None` without a valid one.
+    /// O(1).
     fn gdef_store(&self) -> Option<Store<'_>> {
-        self.font()
-            .table(tag::GDEF)
-            .and_then(|table| Gdef::parse(table).ok())
-            .and_then(|gdef| gdef.store)
-            .and_then(|store| Store::new(store).ok())
+        Store::new(self.gdef()?.store?).ok()
     }
 
     /// `hmtx`, checked when the face opened. O(1).

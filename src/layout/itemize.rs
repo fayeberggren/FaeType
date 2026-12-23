@@ -32,7 +32,7 @@ use std::sync::Arc;
 
 use crate::face::FaceInstance;
 use crate::lookup::Seed;
-use crate::shape::unicode::is_default_ignorable;
+use crate::shaper::is_default_ignorable;
 use crate::tables::cmap::Variant;
 use crate::unicode::normalize::{self, Form};
 use crate::unicode::props::{self, GeneralCategory, GraphemeBreak, Script};

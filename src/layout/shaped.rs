@@ -1,6 +1,6 @@
 //! Shaping for paragraph layout (`docs/design.md`, Paragraph layout, step
 //! 2): an item, or the piece of one that a line break cuts, shaped through
-//! the caller's cache with up to [`CONTEXT`](crate::shape::CONTEXT)
+//! the caller's cache with up to [`CONTEXT`](crate::shaper::CONTEXT)
 //! characters of its paragraph on each side, and its glyphs grouped into
 //! clusters in logical order, one for each grapheme cluster, with their
 //! advances in pixels and whether a break before them is safe. A ligature
@@ -11,10 +11,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::face::FaceInstance;
-use crate::shape::cache::ShapeCache;
-use crate::shape::unicode::is_default_ignorable;
-use crate::shape::{Direction, Feature, Run, ShapedGlyph, ShapedRun};
-use crate::tables::layout::Gdef;
+use crate::shaper::{
+    Direction, Feature, Run, ShapeCache, ShapedGlyph, ShapedRun, is_default_ignorable,
+};
 use crate::unicode::bidi;
 use crate::unicode::props::{
     self, BidiClass, EastAsianWidth, GeneralCategory, LineBreak, Properties, Script,
@@ -383,8 +382,7 @@ impl Shapes {
             size: pixels(style).round() as u16,
         };
         let whole = |feature: &Feature| Feature {
-            start: 0,
-            end: Feature::GLOBAL_END,
+            range: None,
             ..*feature
         };
         let features: Vec<Feature> = style.features.iter().map(whole).collect();
@@ -748,8 +746,7 @@ fn ligature_carets(
 ) -> Option<Vec<f32>> {
     let instance = item.face.as_ref()?;
     let (face, scale) = (instance.face(), item.setting.scale);
-    let range = face.layout().gdef.clone()?;
-    let gdef = Gdef::parse(face.font().data().get(range)?).ok()?;
+    let gdef = face.gdef()?;
     let mut pen = 0.0;
     for glyph in glyphs {
         let origin = pen + glyph.x_offset as f32 * scale;

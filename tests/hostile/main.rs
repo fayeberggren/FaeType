@@ -13,9 +13,7 @@ mod font;
 mod text;
 
 use faetype::face::FaceInstance;
-use faetype::shape::plan::Feature;
-use faetype::shape::{Direction, Run, ShapedGlyph, shape};
-use faetype::tables::Tag;
+use faetype::shaper::{Direction, Feature, Run, ShapedGlyph, shape};
 use faetype::unicode::props::Script;
 
 use counter::Counter;
@@ -88,17 +86,10 @@ fn shaped(font: FaceInstance, text: &str) -> Vec<ShapedGlyph> {
 
 /// The glyphs of `case` of the larger of `sizes`, a character of which
 /// must take about as much work as one of the smaller.
-fn steady(sizes: [usize; 2], case: impl Fn(usize) -> Case) -> Vec<ShapedGlyph> {
-    even(sizes, |counter, size| case(size).work(counter));
-    let larger = case(sizes[1]);
-    larger.shape(&larger.text)
-}
-
-/// Asserts that a character of the larger of `sizes` takes about as much work
-/// as one of the smaller, by the instructions that `work` counts for one.
-fn even([small, large]: [usize; 2], work: impl Fn(&Counter, usize) -> f64) {
+fn steady([small, large]: [usize; 2], case: impl Fn(usize) -> Case) -> Vec<ShapedGlyph> {
+    let larger = case(large);
     let measured = Counter::open().and_then(|counter| {
-        let work = [small, large].map(|size| work(&counter, size));
+        let work = [case(small).work(&counter), larger.work(&counter)];
         counter.trouble().map(|()| work)
     });
     match measured {
@@ -108,6 +99,7 @@ fn even([small, large]: [usize; 2], work: impl Fn(&Counter, usize) -> f64) {
         ),
         Err(why) => println!("work not measured: {why}"),
     }
+    larger.shape(&larger.text)
 }
 
 /// The IDs of `glyphs`.
@@ -259,10 +251,8 @@ fn descending_clusters_merge() {
 #[test]
 fn ranged_features_apply_in_their_ranges() {
     let smcp = |value, start, end| Feature {
-        tag: Tag::new(b"smcp"),
-        value,
-        start,
-        end,
+        range: Some(start..end),
+        ..Feature::new(b"smcp", value)
     };
     let small = || {
         let lookups = vec![lookup(1, 0, vec![substitute(A, C)])];
@@ -338,19 +328,19 @@ fn failed_matches_are_bounded() {
     type Subtables<'a> = &'a dyn Fn(usize) -> Vec<Table>;
     let cases: [(&str, u16, usize, [usize; 2], Subtables); 8] = [
         ("contexts", 5, 8, [16, 32], &|n| vec![context(0); n]),
-        ("values of contexts", 5, 16, [3, 12], &|n| vec![context(n)]),
+        ("values of contexts", 5, 16, [12, 48], &|n| vec![context(n)]),
         ("chained contexts", 6, 8, [16, 32], &|n| vec![input(); n]),
-        ("values of chained contexts", 6, 16, [3, 12], &|n| {
+        ("values of chained contexts", 6, 16, [12, 48], &|n| {
             vec![ahead(n)]
         }),
         ("ligatures", 4, 8, [16, 32], &|n| vec![ligature(0); n]),
-        ("components of ligatures", 4, 16, [3, 12], &|n| {
+        ("components of ligatures", 4, 16, [12, 48], &|n| {
             vec![ligature(n)]
         }),
-        ("lone chained contexts", 6, 64, [4_000, 16_000], &|n| {
+        ("lone chained contexts", 6, 64, [8_000, 32_000], &|n| {
             vec![chained(); n]
         }),
-        ("lone reverse chains", 8, 64, [4_000, 16_000], &|n| {
+        ("lone reverse chains", 8, 64, [8_000, 32_000], &|n| {
             vec![reverse(); n]
         }),
     ];
@@ -427,8 +417,8 @@ fn marks_follow_a_joined_word() {
 /// raises the word under, 32.000 times: each time it may lie elsewhere.
 #[test]
 fn marks_on_a_moving_word_are_bounded() {
-    let text = format!("{}b\u{310}", "a".repeat(100));
-    let glyphs = steady([4, 16], |times| {
+    let text = format!("{}b\u{310}", "a".repeat(20));
+    let glyphs = steady([16, 64], |times| {
         let turns = [1, 1, 0, 2].repeat(32_000);
         let rule = [vec![2, 64_000, MARK], turns].concat();
         let mut lookups = vec![
@@ -470,20 +460,24 @@ fn marks_follow_what_moved_since_the_last() {
     }
 }
 
-/// Each subtable of `kern` adds its own value to a pair, in a table of at
-/// most 1.024 of them.
+/// Each subtable of `kern` adds its own value to a pair, however many there
+/// are, unless all of them are more than a run may do.
 #[test]
-fn kern_has_a_limit_of_subtables() {
-    for (count, kerning) in [(1, -10), (2, -12), (1_024, -10 - 2 * 1_023), (1_025, 0)] {
+fn subtables_of_kern_are_bounded() {
+    let kern = |count: usize| {
         let pair = |value: i16| [0, 20, 1, 1, 6, 0, 0, A, A, value as u16];
-        let subtables = [-10].into_iter().chain([-2; 1_024]).take(count);
-        let kern = [0, count as u16]
-            .into_iter()
-            .chain(subtables.flat_map(pair));
-        let glyphs = shaped(font(&[(b"kern", kern.collect())]), "aa");
-        let width: i32 = glyphs.iter().map(|glyph| glyph.x_advance).sum();
-        assert_eq!(width, 2 * ADVANCE + kerning, "{count} subtables");
+        let values = std::iter::once(-10).chain(std::iter::repeat(-2));
+        let subtables = values.take(count).flat_map(pair);
+        let kern = [0, count as u16].into_iter().chain(subtables);
+        font(&[(b"kern", kern.collect())])
+    };
+    let width = |glyphs: &[ShapedGlyph]| glyphs.iter().map(|glyph| glyph.x_advance).sum::<i32>();
+    for (count, kerning) in [(1, -10), (2, -12), (2_000, -10 - 2 * 1_999)] {
+        let glyphs = shaped(kern(count), "aa");
+        assert_eq!(width(&glyphs), 2 * ADVANCE + kerning, "{count} subtables");
     }
+    let glyphs = steady([50_000, 65_000], |count| Case::new(kern(count), "aa"));
+    assert_eq!(width(&glyphs), 2 * ADVANCE);
 }
 
 /// Each glyph varies its advance by its own delta, whichever glyph came

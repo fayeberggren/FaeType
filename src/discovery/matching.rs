@@ -38,9 +38,7 @@ use super::record::{Axes, FaceRecord, Interval};
 use super::rules::{self, Pattern};
 use super::{FaceId, FontCollection};
 use crate::outline::Setting;
-use crate::shape::plan::complex_shaper;
-use crate::shape::tag::script_tags;
-use crate::shape::unicode::is_default_ignorable;
+use crate::shaper::{is_default_ignorable, own_shaper, script_tags};
 use crate::tables::Tag;
 use crate::unicode::case;
 use crate::unicode::props::{self, GeneralCategory, Script};
@@ -646,14 +644,14 @@ impl Pages {
 /// The script tags fallback ranks faces by for a run of `script`: for a
 /// script that needs a complex shaper, whose `GSUB` and `GPOS` must know
 /// it, those of its tags under which a font gets that shaper, as
-/// [`complex_shaper`] judges them (so not Myanmar's `mymr`); `None` for a
+/// [`own_shaper`] judges them (so not Myanmar's `mymr`); `None` for a
 /// script the default or Hangul shaper serves, where coverage alone
 /// decides, as CSS Fonts 4 § 5.2 asks for shaping data only "if required
 /// by the containing script". O(1).
 fn ranking_tags(script: Script) -> Option<Vec<Tag>> {
     let tags: Vec<Tag> = script_tags(script)
         .into_iter()
-        .filter(|&tag| complex_shaper(script, Some(tag)))
+        .filter(|&tag| own_shaper(script, Some(tag)))
         .collect();
     (!tags.is_empty()).then_some(tags)
 }

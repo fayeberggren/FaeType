@@ -189,7 +189,7 @@ impl<'a> Iterator for Paragraphs<'a> {
 mod tests {
     use super::super::itemize::Itemizer;
     use super::*;
-    use crate::shape::cache::ShapeCache;
+    use crate::shaper::ShapeCache;
 
     impl Tree {
         /// The most nodes from it down to one without children. O(p).

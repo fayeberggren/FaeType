@@ -18,8 +18,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use crate::shape::cache::ShapeCache;
-use crate::shape::unicode::is_default_ignorable;
+use crate::shaper::{ShapeCache, is_default_ignorable};
 use crate::tables::base::Baselines;
 use crate::unicode::complex;
 use crate::unicode::props::{self, Script};
@@ -746,7 +745,7 @@ mod tests {
         for count in [500, 1000] {
             let nothing = "\u{2061}\u{200b}".repeat(count);
             for text in [
-                format!("\tA{nothing}V"),
+                format!("\tA{nothing}A"),
                 format!("\t{nothing}a"),
                 format!("AV\t{nothing}\tAV"),
                 "\t".repeat(count),
