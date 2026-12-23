@@ -258,9 +258,10 @@ LC_ALL=C lua tests/data/shaping/engine/make.lua <hb-shape 15.2.0>
 LC_ALL=C lua tests/data/shaping/compare.lua <hb-shape 15.2.0> target/data/harfbuzz
 ```
 
-No case shows these rules of `engine.md`: P10, W5, the exact limits, and that
-the glyph of a sequence of one is no piece (R4). Nor does one show a run without
-a language for G2 of `apple.md`.
+No case shows these rules of `engine.md`: P10, the exact limits, that a run which
+spends its budget may come out otherwise (W5), and that the glyph of a sequence
+of one is no piece (R4). Nor does one show a run without a language for G2 of
+`apple.md`.
 
 In running text the differences are rare. HarfBuzz with nearly all of them built
 in gave another result for 37 of 28.362.690 runs (295.738 texts in 557

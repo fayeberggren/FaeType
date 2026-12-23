@@ -490,8 +490,9 @@ case("abc", on "ss01,ss02")
 group "engine-limits"
 ------------------------------------------------------------------------
 -- Lookup 0 runs lookup 4 at each a, and then spends any budget of a short run
--- by 60 × 60 × 4.000 records that name no glyph. Lookup 5 belongs to ss02.
-local function spend(kind, change, later)
+-- by 60 × 60 × 4.000 records that name no glyph. Lookup 5 belongs to ss02. `rule`
+-- is another rule of lookup 0.
+local function spend(kind, change, later, rule)
   local wide, none = {}, {}
   for i = 1, 60 do wide[i] = { 0, 0 } end
   for i = 1, 4000 do none[i] = { 9, 0 } end
@@ -501,7 +502,7 @@ local function spend(kind, change, later)
     return { F.context(kind, { { "a", own }, { "x1", own } }) }
   end
   return F.layout({ { "ss01", 0 }, { "ss02", 5 } }, {
-    { F.context(kind, { { "a", { { 0, 4 }, { 0, 1 } } } }) },
+    { F.context(kind, { { "a", { { 0, 4 }, { 0, 1 } } }, rule }) },
     level(2, wide), level(3, wide), level(3, none), change, later,
   })
 end
@@ -515,6 +516,10 @@ note "[W3] the same while positioning"
 face("spent-positions", { GPOS = spend(7, { F.adjust("a", { w = 100 }) }, { F.adjust("a b", { w = 1000 }) }) })
 case("bab", on "ss01,ss02")
 case("bab", on "ss02")
+note "[W5] a b that nothing was done for, as no work was left, comes out whole in the next run"
+face("spent-same", { GSUB = spend(5, { F.single { a = "x1" } }, later, { "b", { { 0, 5 } } }) })
+case("bab", on "ss01")
+case("b", on "ss01")
 note "[N9] a lookup that calls itself without end keeps no other from positioning"
 face("nested-endless-positions", { GPOS = F.layout({ { "ss01", 0, 1 } }, {
   { F.context(7, { { "a", { { 0, 0 } } } }) }, { F.adjust("a b", { w = 100 }) },
