@@ -225,7 +225,7 @@ fn limits_the_work_of_code_tables() {
 }
 
 #[test]
-fn limits_the_work_of_what_takes_no_bits() {
+fn limits_the_work_of_commands_of_no_bits() {
     // Of five literals and a copy of two from four back, two commands fill
     // twelve bytes, the second without its copy.
     let stream = |commands: &[u32]| {
@@ -239,11 +239,28 @@ fn limits_the_work_of_what_takes_no_bits() {
         writer
     };
     let writer = stream(&[40]);
-    assert_work(&writer.bytes, &[b'x'; 12], CODES + 2 * 4 + 10);
+    assert_work(&writer.bytes, &[b'x'; 12], CODES + 2 * 4);
     // Read from a bit each, the commands count nothing.
     let mut writer = stream(&[40, 41]);
     writer.bits(0, 2);
-    assert_work(&writer.bytes, &[b'x'; 12], CODES + 10);
+    assert_work(&writer.bytes, &[b'x'; 12], CODES);
+}
+
+#[test]
+fn a_fonts_limits_allow_a_repeated_literal_of_no_bits() {
+    // A meta-block of 1 MiB of x, all of them literals of one command.
+    let length = 1 << 20;
+    let mut writer = Writer::default();
+    writer.bits(0, 1).bits(1, 1).bits(0, 1);
+    writer.bits(1, 2).bits(length - 1, 20);
+    writer.bits(0, 3).bits(0, 6).bits(0, 2).bits(0, 2);
+    writer.bits(1, 2).bits(0, 2).bits(u32::from(b'x'), 8);
+    writer.bits(1, 2).bits(0, 2).bits(7 << 6 | 7 << 3, 10);
+    writer.bits(1, 2).bits(0, 2).bits(0, 6);
+    writer.bits(length - INSERT_BASE[23], 24);
+    let limits = Limits::font(writer.bytes.len());
+    let output = brotli(limits, &writer.bytes, length as usize).unwrap();
+    assert!(output == vec![b'x'; length as usize]);
 }
 
 /// The code lengths of the prefix code over `alphabet` that `write` writes,

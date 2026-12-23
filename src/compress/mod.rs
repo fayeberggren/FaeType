@@ -73,7 +73,7 @@ pub struct Limits {
     /// | A Brotli prefix code | 64, and 1 for each symbol of its alphabet |
     /// | A value of a context map of more than one tree | 2 |
     /// | A command read from no bits | 4 |
-    /// | A literal read from no bits | 1 |
+    /// | A literal read from no bits, of several codes or block types | 1 |
     pub work: u64,
 }
 

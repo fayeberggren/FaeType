@@ -126,6 +126,11 @@ impl Table {
         self.entries.push(u32::from(symbol));
     }
 
+    /// The symbol of a code that has no other. O(1).
+    pub(super) fn only(&self) -> Option<u16> {
+        (self.root == 0).then(|| self.entries[0] as u16)
+    }
+
     /// The entry the bits select: symbol or `None` when no code matches,
     /// and the code's length.
     #[inline]

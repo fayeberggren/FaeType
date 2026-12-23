@@ -297,7 +297,7 @@ as WOFF2, takes a fourth of either. The most a file takes is:
 | Part | Instructions |
 |---|---|
 | Its work | 4,2 × 10⁷, and 320 a byte |
-| Reading its bits | 2.300 a byte, for Brotli commands of one bit each that copy two bytes |
+| Reading its bits | 2.200 a byte, for Brotli commands of one bit each that copy two bytes |
 | Rebuilding a `glyf` | 41 for each byte that the file may decode to: 7 × 10⁸ in a file of 135 bytes, 9 × 10⁸ in one of 75 kB, and 1,1 × 10¹⁰ from 3,75 MB on, where that is 256 MiB |
 
 A real font takes 60 to 120 instructions for each byte it decodes to.

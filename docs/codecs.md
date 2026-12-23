@@ -51,7 +51,7 @@ bit.
 | A Brotli prefix code | 64, and 1 for each symbol of its alphabet | 81 a unit, besides reading the lengths of its codes |
 | A value of a Brotli context map of more than one tree | 2 | 81 |
 | A Brotli command read from no bits | 4 | 300 |
-| A Brotli literal read from no bits | 1 | 55 |
+| A Brotli literal read from no bits, in a meta-block of several literal codes or block types | 1 | 55 |
 
 ## Images
 

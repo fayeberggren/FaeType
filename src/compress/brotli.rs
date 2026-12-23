@@ -633,7 +633,9 @@ impl Brotli {
                 self.state = State::Literals;
             }
             if let State::Literals = self.state {
-                self.literals(input, output, at)?;
+                if self.insert > 0 {
+                    self.literals(input, output, at)?;
+                }
                 if self.remaining == 0 {
                     // The copy length of the meta-block's last command is
                     // ignored.
@@ -726,6 +728,17 @@ impl Brotli {
     ) -> Result<(), Stop> {
         let (mut p1, mut p2) = self.last_two(&output[..*at]);
         let literals = &mut self.categories[LITERAL];
+        if let ([code], 1) = (&literals.codes[..], literals.types)
+            && let Some(literal) = code.only()
+        {
+            let run = (self.insert as usize).min(output.len() - *at);
+            output[*at..][..run].fill(literal as u8);
+            *at += run;
+            self.insert -= run as u32;
+            self.remaining -= run as u32;
+            let done = self.insert == 0;
+            return if done { Ok(()) } else { Err(Stop::OutputFull) };
+        }
         while self.insert > 0 {
             if *at == output.len() {
                 return Err(Stop::OutputFull);
