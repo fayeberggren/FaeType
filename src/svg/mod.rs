@@ -269,12 +269,7 @@ impl SvgDocument {
         strokes: bool,
         work: &mut u64,
     ) -> Result<(render::Compiled, f32), Error> {
-        let context = Context {
-            palette: Vec::new(),
-            foreground: [0.0, 0.0, 0.0, 1.0],
-            opentype: false,
-            reads_foreground: Default::default(),
-        };
+        let context = Context::document();
         let size = area.width.max(area.height) as f32;
         let root = render::Root::Document(area);
         let (compiled, spent) = render::compile(self, &context, root, transform, size, strokes);

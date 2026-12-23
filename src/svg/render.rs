@@ -234,7 +234,6 @@ pub(super) fn compile(
     size: f32,
     strokes: bool,
 ) -> (Result<Compiled, Error>, Spent) {
-    let tree = &document.tree;
     let area = match root {
         Root::Document(area) => {
             let (x, y) = (f64::from(area.x), f64::from(area.y));
@@ -243,42 +242,8 @@ pub(super) fn compile(
         }
         Root::Element(..) => None,
     };
-    let seed = Seed::new();
-    let mut compiler = Compiler {
-        tree,
-        context,
-        ops: Vec::new(),
-        bytes: 0,
-        drawn: Room::new(&document.limits),
-        measured: Room::new(&document.limits),
-        refs: Vec::new(),
-        depth: 0,
-        images: HashMap::with_hasher(seed),
-        decoded_bytes: 0,
-        drawn_bytes: 0,
-        work: 0,
-        decoding: image::Work::new(if context.opentype {
-            image::MAX_WORK
-        } else {
-            image::MAX_DOCUMENT_WORK
-        }),
-        area,
-        cut: false,
-        size,
-        styles: HashMap::with_hasher(seed),
-        bboxes: HashMap::with_hasher(seed),
-        strokes: strokes.then(Vec::new),
-        sweep: Sweep::default(),
-        stroker: Strokes::default(),
-    };
-    if !transform.iter().all(|v| v.is_finite()) {
-        let empty = Compiled {
-            ops: Vec::new(),
-            extent: None,
-            strokes: Vec::new(),
-        };
-        return (Ok(empty), Spent::default());
-    }
+    let mut compiler = Compiler::new(document, context, area, size);
+    compiler.strokes = strokes.then(Vec::new);
     let (target, size) = match root {
         Root::Document(_) => (0, document.size()),
         Root::Element(target, em) => (target, [em, em]),
@@ -555,6 +520,44 @@ pub(super) enum Filters {
 }
 
 impl<'a> Compiler<'a> {
+    /// A compilation of `document` for a picture of the pixels `area` drawn at
+    /// `size`, before it draws anything. O(1).
+    pub fn new(
+        document: &'a SvgDocument,
+        context: &'a Context,
+        area: Option<[f64; 4]>,
+        size: f32,
+    ) -> Compiler<'a> {
+        let seed = Seed::new();
+        Compiler {
+            tree: &document.tree,
+            context,
+            ops: Vec::new(),
+            bytes: 0,
+            drawn: Room::new(&document.limits),
+            measured: Room::new(&document.limits),
+            refs: Vec::new(),
+            depth: 0,
+            images: HashMap::with_hasher(seed),
+            decoded_bytes: 0,
+            drawn_bytes: 0,
+            work: 0,
+            decoding: image::Work::new(if context.opentype {
+                image::MAX_WORK
+            } else {
+                image::MAX_DOCUMENT_WORK
+            }),
+            area,
+            cut: false,
+            size,
+            styles: HashMap::with_hasher(seed),
+            bboxes: HashMap::with_hasher(seed),
+            strokes: None,
+            sweep: Sweep::default(),
+            stroker: Strokes::default(),
+        }
+    }
+
     /// Charges `bytes` against [`MAX_COMPILED`].
     pub fn charge(&mut self, bytes: usize) -> Result<(), Error> {
         self.bytes += bytes;
@@ -673,8 +676,17 @@ impl<'a> Compiler<'a> {
     /// unclipped, and any other element as a `use` of it would, an `svg` or
     /// `symbol` as a viewport of its own size. No `use` draws it, so it
     /// enters no reference, and a `use` that is the element enters itself.
-    /// O(as for [`Self::element`]).
-    fn root(&mut self, target: usize, transform: &Affine, size: [f64; 2]) -> Result<Extent, Error> {
+    /// Under a `transform` that is not finite nothing draws. O(as for
+    /// [`Self::element`]).
+    pub fn root(
+        &mut self,
+        target: usize,
+        transform: &Affine,
+        size: [f64; 2],
+    ) -> Result<Extent, Error> {
+        if !transform.iter().all(|v| v.is_finite()) {
+            return Ok(None);
+        }
         let style = self.tree_style(0);
         let node = &self.tree.nodes[0];
         let Kind::Svg(root) = &node.kind else {

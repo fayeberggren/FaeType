@@ -912,6 +912,18 @@ pub(super) struct Context {
     pub reads_foreground: Cell<bool>,
 }
 
+impl Context {
+    /// A standalone document's. O(1).
+    pub fn document() -> Context {
+        Context {
+            palette: Vec::new(),
+            foreground: BLACK,
+            opentype: false,
+            reads_foreground: Cell::default(),
+        }
+    }
+}
+
 impl ColorValue {
     /// The first of its palette entries that `context` has. O(1), of at
     /// most [`MAX_ENTRIES`].
