@@ -16,9 +16,9 @@ use crate::unicode::props;
 use super::breaking::{Broken, Piece};
 use super::itemize::Presentation;
 use super::paragraph::Paragraph;
-use super::shaped::{Cluster, Item, Kind, Shapes, on_grid, opens, pixels};
+use super::shaped::{Cluster, Item, Kind, Orientation, Shapes, on_grid, opens, pixels};
 use super::spacing::Space;
-use super::{Align, InlineBox, ParagraphLayout, Style};
+use super::{Align, InlineBox, ParagraphLayout, Style, WritingMode};
 
 /// A glyph placed in the layout.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -26,7 +26,8 @@ pub struct Glyph {
     pub id: u16,
     /// Its origin in pixels from the layout's top left, y downward: on
     /// its line's baseline, moved by its item's baseline shift and the
-    /// glyph's offset.
+    /// glyph's offset. In vertical text
+    /// [`to_page`](ParagraphLayout::to_page) puts it on the page.
     pub x: f32,
     pub y: f32,
     /// Its advance in pixels, without letter spacing and justification.
@@ -54,6 +55,10 @@ pub struct GlyphRun<'a> {
     pub style: &'a Style,
     /// The bidi level of its characters: odd for right to left.
     pub level: u8,
+    /// Whether its glyphs are drawn turned a quarter clockwise about their
+    /// origins: those of a vertical layout but for upright characters, such as
+    /// Han (UAX #50).
+    pub turned: bool,
     placed: Placed<'a>,
     baseline: f32,
     /// Where its paragraph starts in the text.
@@ -137,6 +142,7 @@ impl PartialEq for GlyphRun<'_> {
             && self.presentation == other.presentation
             && self.style == other.style
             && self.level == other.level
+            && self.turned == other.turned
             && (self.x(), self.width()) == (other.x(), other.width())
             && self.glyphs().eq(other.glyphs())
     }
@@ -146,7 +152,8 @@ impl PartialEq for GlyphRun<'_> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlacedBox<'a> {
     /// Its left edge and its baseline in pixels from the layout's top left, y
-    /// downward.
+    /// downward. In vertical text [`to_page`](ParagraphLayout::to_page) puts
+    /// them on the page.
     pub x: f32,
     pub y: f32,
     /// The box as it is laid out.
@@ -394,7 +401,9 @@ pub struct Line<'a> {
     pub range: Range<usize>,
     /// The embedding level of its bidi paragraph: odd for right to left.
     pub level: u8,
-    /// Its top in pixels, with half its line gap above `ascent`.
+    /// Its top in pixels, with half its line gap above `ascent`. The next
+    /// line's is its bottom, but in a [`WritingMode::VerticalLr`] layout the
+    /// line before it is below it.
     pub top: f32,
     /// Its baseline: `top` plus half the line gap plus `ascent`, where the
     /// glyph origins of its paragraph's dominant run sit.
@@ -419,11 +428,11 @@ pub struct Line<'a> {
     pub width: f32,
     /// A mandatory break or the end of its paragraph ends it.
     pub hard_break: bool,
-    /// Its paragraph, where that starts in the text and in height, and its
-    /// row there.
+    /// Its paragraph, where that starts in the text, its row there, and its
+    /// top, exact.
     paragraph: &'a Paragraph,
     start: usize,
-    above: f64,
+    exact_top: f64,
     pub(super) row: &'a Row,
 }
 
@@ -438,7 +447,10 @@ impl<'a> Line<'a> {
         row: &'a Row,
     ) -> Line<'a> {
         let [ascent, descent, line_gap] = row.metrics;
-        let top = above + row.top;
+        let top = match layout.writing_mode {
+            WritingMode::VerticalLr => layout.paragraphs.sum().height - (above + row.bottom()),
+            _ => above + row.top,
+        };
         Line {
             range: start + row.range.start..start + row.range.end,
             level: paragraph.source.level,
@@ -457,15 +469,15 @@ impl<'a> Line<'a> {
             hard_break: row.hard_break,
             paragraph,
             start,
-            above,
+            exact_top: top,
             row,
         }
     }
 
-    /// Its bottom in pixels: the very `top` of the line after it, which the
+    /// Its bottom in pixels: the very `top` of the line below it, which the
     /// rounded sum of `top` and [`Line::height`] can miss. O(1).
     pub fn bottom(&self) -> f32 {
-        (self.above + self.row.bottom()) as f32
+        (self.exact_top + f64::from(self.height())) as f32
     }
 
     /// Its height: ascent, descent, and line gap, rounded to 1/65.536 px.
@@ -503,6 +515,7 @@ impl<'a> Line<'a> {
                 presentation: item.presentation,
                 style: &paragraph.source.spans[placed.segment.span].styled.style,
                 level: placed.segment.level,
+                turned: item.orientation == Orientation::Turned,
                 placed,
                 baseline,
                 start,
@@ -512,8 +525,7 @@ impl<'a> Line<'a> {
 
     /// Its boxes, from left to right. O(1) for each of its segments.
     pub fn boxes(&self) -> impl Iterator<Item = PlacedBox<'a>> + use<'a> {
-        let (source, start) = (&self.paragraph.source, self.start);
-        let y = self.baseline - self.baselines.alphabetic();
+        let (paragraph, start, baseline) = (self.paragraph, self.start, self.baseline);
         self.placed().filter_map(move |placed| {
             let (item, first) = (placed.item(), placed.clusters().start);
             // An ellipsis may stand for a box, and draws none.
@@ -522,10 +534,10 @@ impl<'a> Line<'a> {
             }
             Some(PlacedBox {
                 x: placed.glyphs_left(first) as f32,
-                y,
-                size: source.inline_box(item)?,
+                y: baseline - paragraph.frame.under_box(item.orientation),
+                size: paragraph.source.inline_box(item)?,
                 cluster: start + item.range.start,
-                style: &source.spans[placed.segment.span].styled.style,
+                style: &paragraph.source.spans[placed.segment.span].styled.style,
             })
         })
     }

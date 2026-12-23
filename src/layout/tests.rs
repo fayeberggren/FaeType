@@ -5,7 +5,7 @@
 use std::fmt::Debug;
 
 use super::breaking::{Breaker, Broken, Piece, Reach};
-use super::shaped::{Cluster, Item, Kind, Setting, Shaped, Shapes, is_break};
+use super::shaped::{Cluster, Item, Kind, Orientation, Setting, Shaped, Shapes, is_break};
 use super::spacing::Space;
 use super::*;
 use crate::face::FaceInstance;
@@ -14,6 +14,10 @@ use crate::tables::base::{Baseline, Baselines};
 use crate::test_fonts;
 use crate::unicode::bidi::Paragraph as Bidi;
 use crate::unicode::props::{self, Script};
+
+mod vertical;
+
+use vertical::MODES;
 
 /// A size and Comic Mono's advance at it.
 const MONO: f32 = 128.0;
@@ -90,25 +94,24 @@ fn limited(
     align: Align,
     max_lines: Option<usize>,
 ) -> ParagraphLayout {
+    let how = ParagraphStyle {
+        direction,
+        max_width: chars * ADVANCE,
+        max_lines: max_lines.and_then(NonZeroUsize::new),
+        align,
+        ..ParagraphStyle::default()
+    };
+    in_mono(text, &how)
+}
+
+/// `text` in Comic Mono, laid out by `how`.
+fn in_mono(text: &str, how: &ParagraphStyle) -> ParagraphLayout {
     let [mono, ..] = faces();
     let spans = [StyleSpan {
         range: 0..text.len(),
         style: style(&[&mono], MONO),
     }];
-    let max_lines = max_lines.and_then(NonZeroUsize::new);
-    ParagraphLayout::new(
-        &mut ShapeCache::new(),
-        text,
-        &spans,
-        &ParagraphStyle {
-            direction,
-            max_width: chars * ADVANCE,
-            max_lines,
-            align,
-            line_height: None,
-            indent: 0.0,
-        },
-    )
+    ParagraphLayout::new(&mut ShapeCache::new(), text, &spans, how)
 }
 
 /// The left edge of each glyph of each line, in advances. O(glyphs).
@@ -730,6 +733,7 @@ fn push_faceless(
         presentation: Presentation::Text,
         span: 0,
         level,
+        orientation: Orientation::Level,
         setting: Setting::default(),
         shaped: Shaped::default(),
     };
@@ -1312,9 +1316,10 @@ fn white_space_hangs_before_hidden_characters() {
 type Case = (&'static str, f32, Option<Direction>, Align, Option<usize>);
 
 /// Layouts that hit-testing must invert: wrapped, bidi, justified,
-/// centred, truncated, with separators and an empty last line, each plain,
-/// and with letter spacing and boxes. O(their layouts).
-fn hit_cases() -> Vec<(String, ParagraphLayout)> {
+/// centred, truncated, with separators and an empty last line, in lines of
+/// `writing_mode`, each plain, and with letter spacing and boxes. O(their
+/// layouts).
+fn hit_cases(writing_mode: WritingMode) -> Vec<(String, ParagraphLayout)> {
     let ltr = Some(Direction::LeftToRight);
     let cases: [Case; 11] = [
         ("ab cd ef", 3.5, ltr, Align::Start, None),
@@ -1362,7 +1367,15 @@ fn hit_cases() -> Vec<(String, ParagraphLayout)> {
     cases
         .into_iter()
         .flat_map(|(text, chars, direction, align, max_lines)| {
-            let layout = limited(text, chars, direction, align, max_lines);
+            let how = ParagraphStyle {
+                writing_mode,
+                direction,
+                max_width: chars * ADVANCE,
+                max_lines: max_lines.and_then(NonZeroUsize::new),
+                align,
+                ..ParagraphStyle::default()
+            };
+            let layout = in_mono(text, &how);
             let mut apart = layout.clone();
             let mut style = style(&[&faces()[0]], MONO);
             (style.letter_spacing, style.inline_box) = (ADVANCE / 4.0, Some(low(1.5)));
@@ -1400,7 +1413,7 @@ fn cursors(text: &str, line: &Line) -> Vec<Cursor> {
 
 #[test]
 fn every_cluster_appears_once() {
-    for (text, layout) in hit_cases() {
+    for (text, layout) in MODES.into_iter().flat_map(hit_cases) {
         let mut ranges: Vec<Range<usize>> = Vec::new();
         for line in layout.lines() {
             let starts: Vec<usize> = line.clusters().map(|c| c.range.start).collect();
@@ -1427,7 +1440,7 @@ fn every_cluster_appears_once() {
 
 #[test]
 fn cursors_round_trip_through_carets() {
-    for (text, layout) in hit_cases() {
+    for (text, layout) in MODES.into_iter().flat_map(hit_cases) {
         let unidirectional =
             !layout.truncated() && !text.chars().any(|c| ('\u{5d0}'..='\u{5ea}').contains(&c));
         for line in layout.lines() {
@@ -1454,7 +1467,7 @@ fn cursors_round_trip_through_carets() {
 
 #[test]
 fn points_hit_the_nearest_caret() {
-    for (text, layout) in hit_cases() {
+    for (text, layout) in MODES.into_iter().flat_map(hit_cases) {
         for line in layout.lines() {
             let y = line.top + line.height() / 2.0;
             let stops: Vec<f32> = cursors(&text, &line)
@@ -1929,8 +1942,7 @@ fn tabs_advance_to_the_next_stop() {
                 max_width: width,
                 max_lines,
                 align,
-                line_height: None,
-                indent: 0.0,
+                ..ParagraphStyle::default()
             },
         )
     };
@@ -2141,6 +2153,16 @@ fn drawn(line: &Line) -> impl PartialEq + Debug + use<> {
     (line.level, line.x, line.width, line.height(), glyphs)
 }
 
+/// The lines of `layout` from the top down, which in a
+/// [`WritingMode::VerticalLr`] one is from the last. O(lines).
+fn downwards(layout: &ParagraphLayout) -> Vec<Line<'_>> {
+    let mut lines = lines(layout);
+    if layout.writing_mode == WritingMode::VerticalLr {
+        lines.reverse();
+    }
+    lines
+}
+
 /// Styles that shape apart, or differ only in what they paint, or only in
 /// their language, in faces, sizes, features, and letter spacing that lines
 /// measure.
@@ -2179,7 +2201,9 @@ fn edits_give_the_layout_of_the_text_they_leave() {
     ];
     let mut cache = ShapeCache::new();
     let (mut edits, mut paragraphs, mut kept) = (0, 0, 0);
-    for _ in 0..60 {
+    for round in 0..120 {
+        // Every other text is horizontal.
+        let writing_mode = MODES[round % 4 % MODES.len()];
         let direction = random.of(&directions);
         let indent = random.of(&[0.0, 0.0, 33.3, -20.0]);
         let line_height = random.of(&[None, None, Some(50.5)]);
@@ -2193,6 +2217,7 @@ fn edits_give_the_layout_of_the_text_they_leave() {
             "",
             &spans,
             &ParagraphStyle {
+                writing_mode,
                 direction,
                 max_width: width,
                 max_lines: limit,
@@ -2238,13 +2263,17 @@ fn edits_give_the_layout_of_the_text_they_leave() {
             let heights = layout.edit(&mut cache, range.clone(), &new.text(), &spans);
             // The lines above those heights are as they were, and those below
             // have moved together.
-            let above = |line: &Line| line.top < heights.start;
-            let same = layout.lines().take_while(above).count();
-            assert!(layout.lines().take(same).eq(old.lines().take_while(above)));
-            let below: Vec<Line> = layout.lines().skip_while(|l| l.top < heights.end).collect();
-            let passed = old.line_count() - below.len();
-            for (line, old_line) in below.iter().zip(old.lines().skip(passed)) {
-                assert_eq!(drawn(line), drawn(&old_line));
+            let (lines, old_lines) = (downwards(&layout), downwards(&old));
+            let over = |height: f32| move |line: &Line| line.top < height;
+            let same = lines.partition_point(over(heights.start));
+            assert_eq!(same, old_lines.partition_point(over(heights.start)));
+            for (line, old_line) in lines[..same].iter().zip(&old_lines) {
+                assert_eq!((line.top, drawn(line)), (old_line.top, drawn(old_line)));
+            }
+            let below = &lines[lines.partition_point(over(heights.end))..];
+            let passed = old_lines.len() - below.len();
+            for (line, old_line) in below.iter().zip(&old_lines[passed..]) {
+                assert_eq!(drawn(line), drawn(old_line));
                 let moved = (line.top - old_line.top) - (layout.height() - old.height());
                 assert!(moved.abs() < 1e-2, "{moved} px");
             }
@@ -2273,6 +2302,7 @@ fn edits_give_the_layout_of_the_text_they_leave() {
                 &text,
                 &spans,
                 &ParagraphStyle {
+                    writing_mode,
                     direction,
                     max_width: width,
                     max_lines: limit,
@@ -2418,17 +2448,23 @@ fn a_line_is_found_at_its_own_top() {
             style: style(&[&neue], size),
         }];
         let cache = &mut ShapeCache::new();
-        let layout = ParagraphLayout::new(cache, &text, &spans, &wide(1e4));
-        assert_eq!(layout.line_count(), 2001);
-        let mut bottom = 0.0;
-        for line in layout.lines() {
-            assert_eq!(line.top, bottom);
-            let found = layout.lines_from(line.top).next().expect("a line");
-            assert_eq!(found.range, line.range);
-            assert_eq!(layout.hit_test(0.0, line.top).offset, line.range.start);
-            bottom = line.bottom();
+        for writing_mode in MODES {
+            let how = ParagraphStyle {
+                writing_mode,
+                ..wide(1e4)
+            };
+            let layout = ParagraphLayout::new(cache, &text, &spans, &how);
+            assert_eq!(layout.line_count(), 2001);
+            let mut bottom = 0.0;
+            for line in downwards(&layout) {
+                assert_eq!(line.top, bottom);
+                let found = layout.lines_from(line.top).next().expect("a line");
+                assert_eq!(found.range, line.range);
+                assert_eq!(layout.hit_test(0.0, line.top).offset, line.range.start);
+                bottom = line.bottom();
+            }
+            assert_eq!(layout.height(), bottom);
         }
-        assert_eq!(layout.height(), bottom);
     }
 }
 
@@ -2681,8 +2717,7 @@ fn spaced_letters_lie_like_wider_ones() {
                 max_width: width,
                 max_lines: limit,
                 align,
-                line_height: None,
-                indent: 0.0,
+                ..ParagraphStyle::default()
             };
             ParagraphLayout::new(cache, &text, &spans, &flow)
         };

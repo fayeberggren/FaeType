@@ -24,7 +24,7 @@ use super::faces::{Span, Styled};
 use super::itemize::{Presentation, is_own};
 use super::spacing::{self, Space, is_cursive};
 use super::{InlineBox, Style};
-use crate::tables::base::Baselines;
+use crate::tables::base::{Baseline, Baselines};
 
 /// What shaping and breaking the items of a bidi paragraph read of it.
 #[derive(Clone, Debug)]
@@ -40,6 +40,8 @@ pub(super) struct Source {
     pub flags: Vec<u8>,
     /// Whether any of its styles has letter spacing.
     pub spaced: bool,
+    /// Whether its lines are vertical.
+    pub vertical: bool,
 }
 
 /// U+FFFC OBJECT REPLACEMENT CHARACTER, which stands for a box.
@@ -59,9 +61,21 @@ impl Source {
     }
 }
 
-/// An item: a range of one face, script, presentation, style span, and
-/// bidi level; of no face when its span's style resolves to none, so it
-/// draws nothing. Or a piece of one, shaped again.
+/// How an item's glyphs stand on their line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Orientation {
+    /// Upright on a horizontal line.
+    #[default]
+    Level,
+    /// On a vertical line, turned with it.
+    Turned,
+    /// On a vertical line, upright, one below the other.
+    Upright,
+}
+
+/// An item: a range of one face, script, presentation, orientation, style
+/// span, and bidi level; of no face when its span's style resolves to none,
+/// so it draws nothing. Or a piece of one, shaped again.
 #[derive(Clone, Debug)]
 pub(super) struct Item {
     pub range: Range<usize>,
@@ -71,6 +85,7 @@ pub(super) struct Item {
     /// The index of its style span.
     pub span: usize,
     pub level: u8,
+    pub orientation: Orientation,
     /// How its paragraph's lines set it ([`ScriptMetrics::on`]).
     pub setting: Setting,
     /// What shaping gives it ([`Shapes::shape`]).
@@ -82,11 +97,11 @@ pub(super) struct Item {
 pub(super) struct Setting {
     /// Pixels per font unit.
     pub scale: f32,
-    /// How far in pixels its glyphs' origin sits above its line's baseline.
+    /// How far in pixels its glyphs' pen moves above its line's baseline.
     pub shift: f32,
     /// The ascent, descent, and line gap of its face in pixels, the ascent
-    /// and descent moved by the shift, none of them negative; or those that a
-    /// set line height gives ([`Frame::strut`]), for a fallback face raised to
+    /// and descent from its line's baseline, none of them negative; or those that
+    /// a set line height gives ([`Frame::strut`]), for a fallback face raised to
     /// hold it ([`raised`]). Its lines take the largest of their items'.
     pub metrics: [f32; 3],
     /// Half its style's letter spacing in pixels ([`spacing::half`]).
@@ -113,9 +128,32 @@ pub(super) struct ScriptMetrics {
 pub(super) struct Frame {
     /// The paragraph's baseline table.
     pub baselines: Baselines,
+    /// The height of the central baseline in it ([`ScriptMetrics::central`]).
+    central: f32,
     /// The ascent, descent, and line gap that text in the first faces of its
     /// styles has where the height of its lines is set.
     pub strut: Option<[f32; 3]>,
+}
+
+impl Frame {
+    /// The frame of a paragraph whose dominant run has `metrics`. O(1).
+    pub fn new(metrics: &ScriptMetrics) -> Frame {
+        Frame {
+            baselines: metrics.baselines,
+            central: metrics.central(),
+            strut: None,
+        }
+    }
+
+    /// The height above the line's baseline of the one that a box in
+    /// `orientation` stands on: the alphabetic one, or on a vertical line the
+    /// central one. O(1).
+    pub fn under_box(&self, orientation: Orientation) -> f32 {
+        match orientation {
+            Orientation::Level => self.baselines.alphabetic(),
+            Orientation::Turned | Orientation::Upright => self.central,
+        }
+    }
 }
 
 /// The ascent, descent, and line gap `strut` with room for a face of the ascent
@@ -156,18 +194,48 @@ impl ScriptMetrics {
         })
     }
 
-    /// Text of it on a line where `frame`, its paragraph's, puts its
-    /// baselines: so that its dominant baseline lies on the table's same
-    /// baseline when both give it, else its alphabetic baseline on the
-    /// table's. O(1).
-    pub fn on(&self, frame: &Frame) -> Setting {
+    /// The height above its glyphs' origin that lies halfway between its
+    /// ascender and descender.
+    fn middle(&self) -> f32 {
+        (self.metrics[0] - self.metrics[1]) / 2.0
+    }
+
+    /// The height of its central baseline above its glyphs' origin: halfway
+    /// between the edges of its ideographic em box, or without one its
+    /// [`middle`](ScriptMetrics::middle) (CSS Writing Modes 4, 4.2). O(1).
+    fn central(&self) -> f32 {
+        let edges = [Baseline::IdeographicUnder, Baseline::IdeographicOver];
+        match edges.map(|edge| self.baselines.get(edge)) {
+            [Some(under), Some(over)] => (under + over) / 2.0,
+            _ => self.middle(),
+        }
+    }
+
+    /// Text of it in `orientation` on a line where `frame`, its paragraph's,
+    /// puts its baselines: so that its dominant baseline lies on the table's
+    /// same baseline when both give it, else its alphabetic baseline on the
+    /// table's. On a vertical line the central baselines meet (CSS Writing Modes
+    /// 4, 4.2): upright glyphs have their pen there, and it takes as much room on
+    /// either side. O(1).
+    pub fn on(&self, frame: &Frame, orientation: Orientation) -> Setting {
         let (own, table) = (&self.baselines, &frame.baselines);
-        let shift = match (table.get(own.dominant), own.get(own.dominant)) {
-            (Some(line), Some(run)) => line - run,
-            _ => table.alphabetic() - own.alphabetic(),
+        // How far its glyphs move, and its ascent and descent.
+        let (shift, moved) = match orientation {
+            Orientation::Level => {
+                let shift = match (table.get(own.dominant), own.get(own.dominant)) {
+                    (Some(line), Some(run)) => line - run,
+                    _ => table.alphabetic() - own.alphabetic(),
+                };
+                (shift, shift)
+            }
+            Orientation::Turned => (
+                frame.central - self.central(),
+                frame.central - self.middle(),
+            ),
+            Orientation::Upright => (frame.central, frame.central - self.middle()),
         };
         let [ascent, descent, line_gap] = self.metrics;
-        let (ascent, descent) = ((ascent + shift).max(0.0), (descent - shift).max(0.0));
+        let (ascent, descent) = ((ascent + moved).max(0.0), (descent - moved).max(0.0));
         Setting {
             scale: self.scale,
             shift,
@@ -206,11 +274,14 @@ impl Item {
         self.level % 2 == 1
     }
 
+    /// The direction it is shaped in: a turned item's is that of its text
+    /// on a horizontal line. O(1).
     pub fn direction(&self) -> Direction {
-        if self.rtl() {
-            Direction::RightToLeft
-        } else {
-            Direction::LeftToRight
+        match (self.orientation, self.rtl()) {
+            (Orientation::Upright, false) => Direction::TopToBottom,
+            (Orientation::Upright, true) => Direction::BottomToTop,
+            (_, false) => Direction::LeftToRight,
+            (_, true) => Direction::RightToLeft,
         }
     }
 
@@ -536,7 +607,10 @@ impl Shapes {
             features.extend([b"liga", b"clig"].map(|tag| Feature::new(tag, 0)));
         }
         features.extend(style.features.iter().map(whole));
-        let run = cache.shape(face, &run, &features);
+        let mut run = cache.shape(face, &run, &features);
+        if item.orientation == Orientation::Upright {
+            run = Arc::new(along_line(&run));
+        }
         self.groups(source, &item, &run.glyphs);
         self.space_out(source, &item, first);
         self.push_item(item, first, Some(run));
@@ -762,6 +836,23 @@ impl Group {
     }
 }
 
+/// `run`, shaped from top to bottom, as its line sees it, which is turned a
+/// quarter clockwise: down is along the line, and right is above its
+/// baseline. O(glyphs).
+fn along_line(run: &ShapedRun) -> ShapedRun {
+    let along = |glyph: &ShapedGlyph| ShapedGlyph {
+        x_advance: glyph.y_advance.saturating_neg(),
+        y_advance: 0,
+        x_offset: glyph.y_offset.saturating_neg(),
+        y_offset: glyph.x_offset,
+        ..*glyph
+    };
+    ShapedRun {
+        glyphs: run.glyphs.iter().map(along).collect(),
+        ..*run
+    }
+}
+
 /// The parts of a pixel cluster advances and line heights are multiples of.
 const GRID: f32 = 65_536.0;
 
@@ -958,9 +1049,11 @@ fn equally(texts: &[&str], advance: f32) -> Vec<f32> {
 /// The carets that `GDEF` gives the first ligature with up to `most` of them
 /// among `glyphs`, one cluster's of `item` with an advance of `advance`
 /// pixels at `ppem`, in pixels from the cluster's leading side,
-/// in the font's order from there. O(g × log l + c × r) for g glyphs, l
-/// ligatures with carets, c carets, up to `most`, and r regions of a caret's
-/// variation delta set, as [`lig_carets`](crate::tables::layout::Gdef::lig_carets).
+/// in the font's order from there; none for upright glyphs of a vertical
+/// line, along which `GDEF` gives no carets. O(g × log l + c × r) for g
+/// glyphs, l ligatures with carets, c carets, up to `most`, and r regions of
+/// a caret's variation delta set, as
+/// [`lig_carets`](crate::tables::layout::Gdef::lig_carets).
 fn ligature_carets(
     item: &Item,
     glyphs: &[ShapedGlyph],
@@ -968,6 +1061,9 @@ fn ligature_carets(
     ppem: u16,
     advance: f32,
 ) -> Option<Vec<f32>> {
+    if item.orientation == Orientation::Upright {
+        return None;
+    }
     let instance = item.face.as_ref()?;
     let (face, scale) = (instance.face(), item.setting.scale);
     let gdef = face.gdef()?;
@@ -1012,10 +1108,8 @@ mod tests {
             presentation: Presentation::Text,
             span: 0,
             level,
-            setting: metrics.on(&Frame {
-                baselines: metrics.baselines,
-                strut: None,
-            }),
+            orientation: Orientation::Level,
+            setting: metrics.on(&Frame::new(&metrics), Orientation::Level),
             shaped: Shaped::default(),
         };
         let source = Source {
@@ -1027,6 +1121,7 @@ mod tests {
             level: 0,
             flags: flags(text, false),
             spaced: false,
+            vertical: false,
         };
         let mut cache = ShapeCache::new();
         let mut shape = |item| {

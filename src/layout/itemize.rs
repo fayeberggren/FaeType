@@ -32,14 +32,14 @@ use std::sync::Arc;
 
 use crate::face::FaceInstance;
 use crate::lookup::Seed;
-use crate::shape::is_default_ignorable;
+use crate::shape::{ShapeCache, is_default_ignorable};
 use crate::tables::cmap::Variant;
 use crate::unicode::normalize::{self, Form};
-use crate::unicode::props::{self, GeneralCategory, GraphemeBreak, Script};
+use crate::unicode::props::{self, GeneralCategory, GraphemeBreak, Script, VerticalOrientation};
 
 use super::breaking::{GRAPHEME, MANDATORY};
 use super::faces::{Resolver, Span, StyleFaces, Styled};
-use super::shaped::{BOX, Item, ScriptMetrics, Setting, Shaped, is_break, is_hidden};
+use super::shaped::{BOX, Item, Orientation, ScriptMetrics, Setting, Shaped, is_break, is_hidden};
 
 /// U+FE0E VARIATION SELECTOR-15, the text presentation selector.
 const VS15: char = '\u{FE0E}';
@@ -253,9 +253,40 @@ fn face_of(
     (face, presentation)
 }
 
-/// The face and presentation of each cluster of one script in styles that
-/// share their faces, by its text, as [`face_of`] found them.
-type Found<'a> = HashMap<&'a str, (Option<FaceInstance>, Presentation), Seed>;
+/// How `cluster` of `script` in `face` stands on a vertical line, by CSS's
+/// `text-orientation: mixed` and UAX #50: as its first character's
+/// `Vertical_Orientation` says, but upright where an enclosing mark holds it
+/// (3.2.1). One of value `Tr` is turned where the face has no vertical form for
+/// it in `language`, except a fullwidth colon or semicolon: faces with forms
+/// for other characters leave these alone as traditional Chinese sets them
+/// upright. O(cluster), plus [`ShapeCache::has_vertical_form`].
+fn orientation(
+    cache: &mut ShapeCache,
+    cluster: &str,
+    face: Option<&FaceInstance>,
+    script: Script,
+    language: &str,
+) -> Orientation {
+    let encloses = |c| props::get(c).general_category == GeneralCategory::Me;
+    let first = cluster.chars().next().unwrap_or(' ');
+    let mut has_form =
+        || face.is_some_and(|face| cache.has_vertical_form(face, first, script, language));
+    let upright = match props::get(first).vertical_orientation {
+        VerticalOrientation::U | VerticalOrientation::Tu => true,
+        VerticalOrientation::Tr => matches!(first, '\u{FF1A}' | '\u{FF1B}') || has_form(),
+        VerticalOrientation::R => false,
+    };
+    if upright || cluster.chars().any(encloses) {
+        Orientation::Upright
+    } else {
+        Orientation::Turned
+    }
+}
+
+/// The face, presentation, and orientation of each cluster of one script in
+/// styles that share their faces, by its text, as [`face_of`] and
+/// [`orientation`] found them.
+type Found<'a> = HashMap<&'a str, (Option<FaceInstance>, Presentation, Orientation), Seed>;
 
 /// Itemises the paragraphs of a text, and keeps what it found for their
 /// clusters, by the address of their style's faces and their script, and what
@@ -263,12 +294,22 @@ type Found<'a> = HashMap<&'a str, (Option<FaceInstance>, Presentation), Seed>;
 /// script. The text's spans keep both addresses meanwhile.
 #[derive(Default)]
 pub(super) struct Itemizer<'a> {
+    /// Whether the text's lines are vertical.
+    pub vertical: bool,
     resolver: Resolver,
     found: HashMap<(*const StyleFaces, Script), Found<'a>, Seed>,
     metrics: HashMap<(*const Styled, Script, Option<FaceInstance>), ScriptMetrics, Seed>,
 }
 
 impl<'a> Itemizer<'a> {
+    /// One for a text in lines that are `vertical` or not.
+    pub fn new(vertical: bool) -> Itemizer<'a> {
+        Itemizer {
+            vertical,
+            ..Itemizer::default()
+        }
+    }
+
     /// What the face of `item`, whose style is `styled`, gives it. O(1) after
     /// the first item of its style, script, and face, which costs
     /// [`ScriptMetrics::new`].
@@ -281,26 +322,32 @@ impl<'a> Itemizer<'a> {
     /// The items of the bidi paragraph `text` in `spans`, whose characters have
     /// `levels` and which has the break `flags`: its grapheme clusters, each
     /// whole at its first character's level and in its span, joined while they
-    /// keep one script, presentation, and face within a run of one level and of
-    /// style spans that shape alike, between mandatory breaks, so no cluster
-    /// holds one; and each tab alone, and each box, in its style's first face
-    /// and the Common script. An item takes the first span of its run, and its
-    /// faces from that one's style. A cluster's script is its first
-    /// character's; common and inherited characters take the script before
-    /// them, else the first after them, across the runs, and `Common` where the
-    /// paragraph has no other. O(n + s × (faces + features) + k × f) for n
-    /// characters, s spans, whose styles are compared at each change, and k
-    /// distinct clusters of a style's faces and a script, for each of which
-    /// [`face_of`] finds a face once, in O(f).
+    /// keep one script, presentation, face, and on a vertical line
+    /// [`orientation`] within a run of one level and of style spans that shape
+    /// alike, between mandatory breaks, so no cluster holds one; and each tab
+    /// alone, and each box, in its style's first face and the Common script. An
+    /// item takes the first span of its run, and its faces from that one's
+    /// style. A cluster's script is its first character's; common and inherited
+    /// characters take the script before them, else the first after them, across
+    /// the runs, and `Common` where the paragraph has no other.
+    /// O(n + s × (faces + features) + k × f) for n characters, s spans, whose
+    /// styles are compared at each change, and k distinct clusters of a style's
+    /// faces and a script, for each of which [`face_of`] finds a face once, in
+    /// O(f), and on a vertical line [`orientation`], through `cache`, how it
+    /// stands.
     pub fn items(
         &mut self,
+        cache: &mut ShapeCache,
         text: &'a str,
         spans: &[Span],
         levels: &[u8],
         flags: &[u8],
     ) -> Vec<Item> {
         let Itemizer {
-            resolver, found, ..
+            vertical,
+            resolver,
+            found,
+            ..
         } = self;
         let own = |c: char| Some(props::get(c).script).filter(|&script| is_own(script));
         let mut script = text.chars().find_map(own).unwrap_or(Script::Common);
@@ -360,6 +407,10 @@ impl<'a> Itemizer<'a> {
                     presentation: Presentation::Text,
                     span: first,
                     level,
+                    orientation: match vertical {
+                        true => Orientation::Upright,
+                        false => Orientation::Level,
+                    },
                     setting: Setting::default(),
                     shaped: Shaped::default(),
                 });
@@ -370,9 +421,15 @@ impl<'a> Itemizer<'a> {
                 key = (Arc::as_ptr(&styled.faces), cluster_script);
                 known = found.entry(key).or_default();
             }
-            let (face, presentation) = known
-                .entry(cluster)
-                .or_insert_with(|| face_of(cluster, resolver, styled, cluster_script));
+            let (face, presentation, orientation) = known.entry(cluster).or_insert_with(|| {
+                let (face, presentation) = face_of(cluster, resolver, styled, cluster_script);
+                let language = &styled.style.language;
+                let orientation = match vertical {
+                    true => orientation(cache, cluster, face.as_ref(), cluster_script, language),
+                    false => Orientation::Level,
+                };
+                (face, presentation, orientation)
+            });
             let item = |start| Item {
                 range: start..end,
                 face: face.clone(),
@@ -380,6 +437,7 @@ impl<'a> Itemizer<'a> {
                 presentation: *presentation,
                 span: first,
                 level,
+                orientation: *orientation,
                 setting: Setting::default(),
                 shaped: Shaped::default(),
             };
@@ -387,7 +445,8 @@ impl<'a> Itemizer<'a> {
                 Some(last)
                     if last.face == *face
                         && last.script == cluster_script
-                        && last.presentation == *presentation =>
+                        && last.presentation == *presentation
+                        && last.orientation == *orientation =>
                 {
                     last.range.end = end;
                 }
@@ -429,7 +488,7 @@ mod tests {
         let spans: Vec<Span> = spans.collect();
         let (levels, flags) = (vec![0; text.len()], flags(text, false));
         Itemizer::default()
-            .items(text, &spans, &levels, &flags)
+            .items(&mut ShapeCache::new(), text, &spans, &levels, &flags)
             .into_iter()
             .map(|item| {
                 let mut chain = runs[item.span].1.iter();
@@ -462,6 +521,45 @@ mod tests {
             assert_eq!(items.len(), count, "{items:?}");
             assert!(items.iter().all(|&(_, face)| face == 0), "{text:?}");
         }
+    }
+
+    #[test]
+    fn clusters_of_a_vertical_line_stand_by_uax_50() {
+        let [mono, ..] = text::bundled();
+        let mono = FaceInstance::new(mono, &[]);
+        let found = |text: &str| -> Vec<(Range<usize>, bool)> {
+            let (levels, flags) = (vec![0; text.len()], flags(text, false));
+            let spans = [span(text.len(), &[&mono])];
+            let cache = &mut ShapeCache::new();
+            let items = Itemizer::new(true).items(cache, text, &spans, &levels, &flags);
+            let items = items.into_iter();
+            items
+                .map(|item| (item.range, item.orientation == Orientation::Upright))
+                .collect()
+        };
+        // Han, kana, Hangul, a fullwidth letter, an ideographic space and full
+        // stop, a copyright sign and an emoji; a fullwidth colon, also without a
+        // vertical form; and a digit in an enclosing mark.
+        let upright = "\u{4e00}\u{3042}\u{d55c}\u{ff21}\u{3000}\u{3002}\u{a9}\u{1f600}\u{ff1a}";
+        for text in upright.chars() {
+            let text = text.to_string();
+            assert_eq!(found(&text), [(0..text.len(), true)], "{text}");
+        }
+        assert_eq!(found("1\u{20dd}"), [(0..4, true)]);
+        assert_eq!(found("1\u{fe0f}\u{20e3}"), [(0..7, true)]);
+        // Latin, a digit, a space, Hebrew, Mongolian, a dash and an ellipsis;
+        // and a corner bracket and a long vowel mark in Comic Mono, which has
+        // no vertical forms.
+        for text in "a1 \u{5d0}\u{1820}\u{2014}\u{2026}\u{300c}\u{30fc}".chars() {
+            let text = text.to_string();
+            assert_eq!(found(&text), [(0..text.len(), false)], "{text}");
+        }
+        // What shaping hides stays with what is beside it.
+        assert_eq!(found("\u{4e00}\u{200b}\u{4e01}"), [(0..9, true)]);
+        assert_eq!(
+            found("\u{200b}\u{4e00}a\u{200b}\u{4e01}"),
+            [(0..6, true), (6..10, false), (10..13, true)]
+        );
     }
 
     #[test]

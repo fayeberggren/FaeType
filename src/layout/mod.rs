@@ -112,13 +112,15 @@ impl Style {
 /// A length over 65.535 lays out as 65.535, and a negative width or a length
 /// that is not finite as 0.
 ///
-/// It stands on the alphabetic baseline of the text around it. Its line is at
-/// least as high as it and as the text of its span's style would be. A line may
-/// break on either side of it, but not before a closing bracket or a comma, and
-/// not beside a word joiner (U+2060) or a no-break space (UAX #14, class CB).
-/// It takes part in the rest as a character does: reordering, as a neutral one
-/// (UAX #9), justification, letter spacing, an ellipsis, which hides it whole,
-/// cursors, and edits.
+/// It stands on the alphabetic baseline of the text around it. In a vertical
+/// line, along which its width runs, it stands on the central one, so one whose
+/// ascent and descent are equal is centred. Its line is at least as high as it
+/// and as the text of its span's style would be. A line may break on either side
+/// of it, but not before a closing bracket or a comma, and not beside a word
+/// joiner (U+2060) or a no-break space (UAX #14, class CB). It takes part in the
+/// rest as a character does: reordering, as a neutral one (UAX #9),
+/// justification, letter spacing, an ellipsis, which hides it whole, cursors,
+/// and edits.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct InlineBox {
     pub width: f32,
@@ -158,16 +160,32 @@ pub enum Align {
     Justify,
 }
 
+/// How lines run and where the next one lies, as CSS `writing-mode` (CSS
+/// Writing Modes 4, 3.2). In the vertical modes Han, kana, and Hangul stand
+/// upright and other scripts lie on their side, as with `text-orientation:
+/// mixed` and by UAX #50.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WritingMode {
+    /// Across the page, the next line below.
+    #[default]
+    Horizontal,
+    /// Down the page, the next line to the left: WebVTT's `vertical:rl`.
+    VerticalRl,
+    /// Down the page, the next line to the right: WebVTT's `vertical:lr`.
+    VerticalLr,
+}
+
 /// How a layout's text flows into lines, as the properties of a CSS block do:
-/// by default in each paragraph's own direction, unwrapped, aligned to the
-/// start.
+/// by default horizontally, in each paragraph's own direction, unwrapped,
+/// aligned to the start.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ParagraphStyle {
+    pub writing_mode: WritingMode,
     /// The direction of every bidi paragraph (UAX #9, P1), or for `None`
     /// that of its own first strong character (P2, P3).
     pub direction: Option<Direction>,
-    /// How wide lines may be, how many there may be, and how they align
-    /// ([`ParagraphLayout::rebreak`]).
+    /// How wide lines may be, or how high vertical ones, how many there may
+    /// be, and how they align ([`ParagraphLayout::rebreak`]).
     pub max_width: f32,
     pub max_lines: Option<NonZeroUsize>,
     pub align: Align,
@@ -204,6 +222,7 @@ pub struct ParagraphStyle {
 impl Default for ParagraphStyle {
     fn default() -> ParagraphStyle {
         ParagraphStyle {
+            writing_mode: WritingMode::Horizontal,
             direction: None,
             max_width: f32::INFINITY,
             max_lines: None,
@@ -218,8 +237,16 @@ impl Default for ParagraphStyle {
 /// pixels from its top left, y downward. [`ParagraphLayout::edit`] changes
 /// its text, and [`ParagraphLayout::rebreak`] its lines. Two layouts are
 /// equal when they place the same lines, clusters, and glyphs.
+///
+/// A vertical layout is laid out as a horizontal one and turned a quarter
+/// clockwise on the page: in all it gives and takes, x runs along the lines
+/// and y across them, from the side that is on the page's right, and
+/// [`ParagraphLayout::to_page`] turns a place. So an underline lies below the
+/// baseline, `Align::Left` is the page's top, and text drawn, decorated, and
+/// selected through `to_page` is so in any writing mode.
 #[derive(Clone, Debug)]
 pub struct ParagraphLayout {
+    writing_mode: WritingMode,
     /// Its bidi paragraphs, at least one, the only one that may be empty.
     paragraphs: Tree,
     /// The level they all take, if any.
@@ -234,7 +261,8 @@ impl PartialEq for ParagraphLayout {
     /// Whether both place the same lines, clusters, and glyph runs in the
     /// same width and height. O(lines + clusters + glyphs) of the lines.
     fn eq(&self, other: &ParagraphLayout) -> bool {
-        self.lines().eq(other.lines())
+        self.writing_mode == other.writing_mode
+            && self.lines().eq(other.lines())
             && self.width() == other.width()
             && self.height() == other.height()
             && self.truncated == other.truncated
@@ -300,17 +328,18 @@ impl Draft {
         }
     }
 
-    /// Its paragraphs at level `base`, or each at its own, with lines
-    /// `line_height` high where that is set, shaped through `cache`, not
-    /// broken: one that is empty where the text is. O(n + s) for n characters
-    /// and s spans, plus [`Paragraph::new`] for each.
+    /// Its paragraphs at level `base`, or each at its own, in lines that are
+    /// `vertical` or not, and `line_height` high where that is set, shaped
+    /// through `cache`, not broken: one that is empty where the text is.
+    /// O(n + s) for n characters and s spans, plus [`Paragraph::new`] for each.
     fn paragraphs(
         &self,
         cache: &mut ShapeCache,
         base: Option<u8>,
+        vertical: bool,
         line_height: Option<f32>,
     ) -> Vec<Paragraph> {
-        let mut itemizer = Itemizer::default();
+        let mut itemizer = Itemizer::new(vertical);
         let mut spans = self.spans.iter().peekable();
         let empty = self.text.is_empty().then_some(0..0);
         let ranges = bidi::paragraphs(&self.text).chain(empty);
@@ -373,6 +402,7 @@ impl ParagraphLayout {
     ) -> ParagraphLayout {
         let base = |direction| u8::from(direction == Direction::RightToLeft);
         let mut layout = ParagraphLayout {
+            writing_mode: style.writing_mode,
             paragraphs: Tree::default(),
             base: style.direction.map(base),
             measure: Measure::new(style),
@@ -410,8 +440,10 @@ impl ParagraphLayout {
     /// Returns the heights to draw again, in pixels from the new layout's top:
     /// those of the paragraphs laid out again, or of the whole layout where all
     /// lines are broken again or [`ParagraphLayout::width`], in which they
-    /// align, changes. The lines above are as they were, and those below have
-    /// only moved, by the change of [`ParagraphLayout::height`].
+    /// align, changes. The lines before are as they were, and those after have
+    /// only moved, by the change of [`ParagraphLayout::height`]; but in a
+    /// [`WritingMode::VerticalLr`] layout, whose lines follow each other
+    /// upwards, those before have moved.
     ///
     /// # Panics
     ///
@@ -460,7 +492,9 @@ impl ParagraphLayout {
             _ if end == bytes => Tree::default(),
             _ => rest.split(end - start).1,
         };
-        let mut paragraphs = draft.paragraphs(cache, self.base, self.measure.line_height);
+        let vertical = self.writing_mode != WritingMode::Horizontal;
+        let height = self.measure.line_height;
+        let mut paragraphs = draft.paragraphs(cache, self.base, vertical, height);
         // The first character's style stands for the text's.
         let mut tabs = TabStops::default();
         let holds_tab = |paragraph: &Paragraph| paragraph.reach.has_tabs();
@@ -489,7 +523,13 @@ impl ParagraphLayout {
         if all || self.width() != width {
             return 0.0..self.height();
         }
-        top as f32..bottom as f32
+        match self.writing_mode {
+            WritingMode::VerticalLr => {
+                let height = self.paragraphs.sum().height;
+                (height - bottom) as f32..(height - top) as f32
+            }
+            _ => top as f32..bottom as f32,
+        }
     }
 
     /// Breaks the layout's shaped items again, into lines at most
@@ -545,20 +585,29 @@ impl ParagraphLayout {
         self.paragraphs.sum().rows
     }
 
-    /// The lines, from the top. O(1) each, over all of them.
+    /// The lines, in the text's order. O(1) each, over all of them.
     pub fn lines(&self) -> impl Iterator<Item = Line<'_>> {
-        self.lines_from(f32::NEG_INFINITY)
+        self.lines_from(match self.writing_mode {
+            WritingMode::VerticalLr => f32::INFINITY,
+            _ => f32::NEG_INFINITY,
+        })
     }
 
-    /// The lines from the one that holds `y` down, `y` in pixels from the
-    /// top: all of them for a `y` above the first, and the last alone for one
-    /// below it. A line holds its `top` but not its [`Line::bottom`]. O(log p +
-    /// log l) for p paragraphs and l lines of one to find the first, then O(1)
-    /// a line.
+    /// The lines from the one that holds `y` on, in the text's order, `y` in
+    /// pixels from the top: all of them for a `y` before the first, and the
+    /// last alone for one after it. A line holds its `top` but not its
+    /// [`Line::bottom`]. O(log p + log l) for p paragraphs and l lines of one to
+    /// find the first, then O(1) a line.
     pub fn lines_from(&self, y: f32) -> impl Iterator<Item = Line<'_>> {
-        let rows = self.line_count();
-        // Rounded as a line's `top` is, so that a line holds its own.
-        let holds = move |bottom: f64| bottom as f32 > y;
+        let Extent { rows, height, .. } = self.paragraphs.sum();
+        let upwards = self.writing_mode == WritingMode::VerticalLr;
+        // Whether a line that ends `end` pixels from the first one's start
+        // holds `y` or comes after it, rounded as a line's `top` is, so that a
+        // line holds its own.
+        let holds = move |end: f64| match upwards {
+            true => (height - end) as f32 <= y,
+            false => end as f32 > y,
+        };
         let past = move |end: &Extent| holds(end.height) || end.rows == rows;
         let paragraphs = self.paragraphs.seek(past);
         paragraphs.flat_map(move |(before, paragraph)| {
@@ -592,6 +641,28 @@ impl ParagraphLayout {
     /// The height of all lines. O(1).
     pub fn height(&self) -> f32 {
         self.paragraphs.sum().height as f32
+    }
+
+    /// Where the place (`x`, `y`) of the layout lies on the page, in pixels
+    /// from its top left corner there: itself in horizontal text, and in
+    /// vertical text that turned a quarter clockwise, where the layout takes
+    /// [`ParagraphLayout::height`] pixels across the page and
+    /// [`ParagraphLayout::width`] down it. O(1).
+    pub fn to_page(&self, [x, y]: [f32; 2]) -> [f32; 2] {
+        match self.writing_mode {
+            WritingMode::Horizontal => [x, y],
+            _ => [self.height() - y, x],
+        }
+    }
+
+    /// The place of the layout that [`ParagraphLayout::to_page`] puts at
+    /// (`x`, `y`), as for a pointer to [hit-test](ParagraphLayout::hit_test).
+    /// O(1).
+    pub fn from_page(&self, [x, y]: [f32; 2]) -> [f32; 2] {
+        match self.writing_mode {
+            WritingMode::Horizontal => [x, y],
+            _ => [y, self.height() - x],
+        }
     }
 }
 

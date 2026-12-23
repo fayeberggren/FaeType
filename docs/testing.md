@@ -339,8 +339,8 @@ and section that they cite has to stand in `docs/shaping/`.
 `tests/layout.rs` checks:
 
 - the UCD's line-break and bidi files, through whole paragraphs;
-- the layout's invariants, and that breaking again at every width equals a new
-  layout (`ParagraphLayout ==`);
+- the layout's invariants, in horizontal and vertical lines, and that breaking
+  again at every width equals a new layout (`ParagraphLayout ==`);
 - fallback, ligature carets, a Thai word turned round, and colour spans;
 - runs of Latin, Han, and Devanagari that share a line by their baselines;
 - the order of faces by presentation, in 22 clusters. Among them, a span's own
@@ -350,11 +350,13 @@ and section that they cite has to stand in `docs/shaping/`.
   decomposed (NFD) cluster that discovery's fallback covers in its composed
   form (NFC).
 
-`src/layout/tests.rs` edits 60 texts of mixed scripts, tabs, and separators 60
-times each at random, with random widths, line limits, and styles. After each
-edit the layout must equal a new one of its text, in its lines, glyphs, carets,
-and hits, and the lines outside the heights that the edit returns must draw what
-they drew.
+`src/layout/tests.rs` edits 120 texts of mixed scripts, tabs, and separators 60
+times each at random, with random widths, line limits, and styles, half of them
+in vertical lines. After each edit the layout must equal a new one of its text,
+in its lines, glyphs, carets, and hits, and the lines outside the heights that
+the edit returns must draw what they drew. `src/layout/tests/vertical.rs` checks
+that turned text lies as in a horizontal layout, that the two vertical modes
+mirror each other, and where upright glyphs stand.
 
 ### SIMD kernels
 

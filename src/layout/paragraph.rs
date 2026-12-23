@@ -5,7 +5,6 @@
 //! while the text around it changes.
 
 use crate::shape::ShapeCache;
-use crate::tables::base::Baselines;
 use crate::unicode::props::{self, BidiClass};
 use crate::unicode::{bidi, has_language};
 
@@ -14,7 +13,7 @@ use super::faces::Span;
 use super::itemize::Itemizer;
 use super::line::{self, Row, Segment};
 use super::shaped::{
-    BOX, Frame, Item, ScriptMetrics, Shapes, Source, dominant, is_break, length, on_grid,
+    BOX, Frame, Item, ScriptMetrics, Setting, Shapes, Source, dominant, is_break, length, on_grid,
 };
 use super::tabs::TabStops;
 use super::tree::Extent;
@@ -144,40 +143,39 @@ impl Paragraph {
                 flags[at] |= GRAPHEME;
             }
         }
-        let items = itemizer.items(text, &spans, &bidi.levels, &flags);
+        let items = itemizer.items(cache, text, &spans, &bidi.levels, &flags);
         let source = Source {
             text: text.into(),
             spans,
             level: bidi.level,
             flags,
             spaced,
+            vertical: itemizer.vertical,
         };
         let mut metrics = |item: &Item| itemizer.metrics(item, &source.spans[item.span].styled);
         let dominant = dominant(&items);
-        let mut frame = Frame {
-            baselines: dominant.map_or_else(Baselines::default, |item| metrics(item).baselines),
-            strut: None,
-        };
+        let mut frame = Frame::new(&dominant.map_or_else(ScriptMetrics::default, &mut metrics));
         // Of the style alone, not of the face that a fallback chose, so that
         // paragraphs of one style have one strut in every script.
         frame.strut = line_height.map(|height| {
-            let text = dominant.map_or_else(ScriptMetrics::default, |item| {
-                ScriptMetrics::first(&source.spans[item.span].styled)
+            let text = dominant.map_or_else(Setting::default, |item| {
+                let first = ScriptMetrics::first(&source.spans[item.span].styled);
+                first.on(&frame, item.orientation)
             });
-            about(text.on(&frame).metrics, height)
+            about(text.metrics, height)
         });
         let flags = source.flags.iter();
         let graphemes = flags.filter(|&&flag| flag & GRAPHEME != 0).count();
         let mut shapes = Shapes::with_capacity(graphemes - 1);
         for mut item in items {
-            item.setting = metrics(&item).on(&frame);
+            item.setting = metrics(&item).on(&frame, item.orientation);
             if let Some(held) = source.inline_box(&item) {
                 // The line gap, half above the line's ascent and half below its
                 // descent, belongs to the text: a box reaches into it.
                 let [ascent, descent, line_gap] = &mut item.setting.metrics;
-                let (raise, half) = (frame.baselines.alphabetic(), *line_gap / 2.0);
-                *ascent = ascent.max(held.ascent + raise - half);
-                *descent = descent.max(held.descent - raise - half);
+                let (under, half) = (frame.under_box(item.orientation), *line_gap / 2.0);
+                *ascent = ascent.max(held.ascent + under - half);
+                *descent = descent.max(held.descent - under - half);
             }
             shapes.shape(cache, &source, item);
         }

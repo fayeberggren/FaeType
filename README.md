@@ -8,8 +8,8 @@ It goes the whole way from a string to an image:
 
 - finds the installed fonts and picks one for each character;
 - shapes text, choosing and placing the glyphs of scripts as different as
-  Latin, Arabic, and Devanagari, and lays it out in lines, right-to-left text
-  included;
+  Latin, Arabic, and Devanagari, and lays it out in lines, right-to-left and
+  vertical text included;
 - draws glyphs, paths, and strokes on the CPU, and has compute kernels with
   which a Vulkan renderer can fill them on the GPU;
 - opens the TrueType, OpenType, and CFF fonts that PDF files embed, though not

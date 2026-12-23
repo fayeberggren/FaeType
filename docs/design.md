@@ -959,6 +959,8 @@ The text splits where one of these changes:
   the surrounding script;
 - the presentation, emoji or text (below);
 - the face;
+- in vertical lines, whether the characters stand upright or lie on their side
+  ([Vertical text](#vertical-text));
 - the style properties that change shaping: font, size, weight, variations,
   features, letter spacing, and language.
 
@@ -1082,7 +1084,7 @@ properties of U+FFFC:
 | Breaks | One before it and one after it (UAX #14, class CB), except where a character beside it forbids one: a closing bracket, comma, or full stop after it, an opening bracket before it, a word joiner, or a no-break space. CSS Text 4 (6.1) breaks beside a no-break space too, for the sake of old pages |
 | Direction | A neutral, which goes with the text around it |
 | Height | The line is as high as it, and as the text of its style's first face with its line gap. The gap adds nothing to a higher box (CSS Inline 3, 5.3) |
-| Baseline | Its baseline is the alphabetic one of its paragraph, as CSS Inline 3 aligns an image or formula in a sentence |
+| Baseline | Its baseline is the alphabetic one of its paragraph, as CSS Inline 3 aligns an image or formula in a sentence. In vertical lines it is the [central](#vertical-text) one |
 | Letter spacing | A run of boxes counts as one character (CSS Text 4, 8.2) |
 | Decorations | It has no glyph run, so no underline runs across it |
 
@@ -1285,6 +1287,66 @@ A caret inside a ligature stands between its parts ([step 2](#step-2-shape)).
 The cost is O(log paragraphs + log lines + segments × log clusters). A point
 costs log clusters more for each cluster of the line that advances less than
 nothing, since the edges from left to right are in order only between those.
+
+### Vertical text
+
+`ParagraphStyle::writing_mode` sets text in vertical lines, which follow each
+other to the left (`VerticalRl`) or to the right (`VerticalLr`), as CSS's
+`writing-mode` and WebVTT's `vertical` setting have them. Han, kana, and Hangul
+stand upright in them, and Latin or Arabic lies on its side, as with CSS's
+`text-orientation: mixed`.
+
+**One layout, turned.** A vertical layout is a horizontal one turned a quarter
+clockwise. In all that a layout gives and takes, x runs along the lines and y
+across them, from their over side, which is on the page's right in both modes.
+So lines break, reorder, align, and justify as horizontal ones do, tabs, the
+ellipsis, carets, and hits are found alike, and an underline lies below the
+baseline.
+
+| | On the page |
+|---|---|
+| The place (x, y) of the layout (`ParagraphLayout::to_page`; `from_page` is the way back) | (height − y, x) |
+| `Align::Left`, `Align::Right` | The line's top and bottom |
+| The next line | To the left, below in the layout. In `VerticalLr` to the right, above in the layout, whose first line's bottom is then its height |
+| A glyph of a run that is `turned` | Turned a quarter clockwise about its origin ([Step 1: outline](#step-1-outline)) |
+| Any other glyph | Upright |
+
+In horizontal text `to_page` changes nothing and no run is turned, so a caller
+draws every mode with the same code.
+
+**Orientation.** A grapheme cluster stands as UAX #50 has it, by the
+`Vertical_Orientation` of its first character:
+
+| Value | Cluster |
+|---|---|
+| `U`, `Tu` | Upright |
+| `R` | Turned |
+| `Tr`, such as brackets and the long vowel mark | Upright in its vertical form. Turned where the face has none for it, which draws both right. The fullwidth colon and semicolon stay upright without one, as traditional Chinese sets them and its fonts expect |
+| Any, with an enclosing mark, such as a keycap | Upright |
+
+Turned items are shaped as in a horizontal line. Upright ones are shaped from
+top to bottom, and their glyphs then written along the line, so that nothing
+after that tells the two apart. `GDEF` gives an upright ligature no carets, so
+its parts are equal.
+
+**Baselines.** In vertical lines the central baselines of the items meet (CSS
+Writing Modes 4, 4.2): halfway between the bottom and the top of the ideographic
+em box where `FaceInstance::baselines` gives both, else halfway between ascender
+and descender. An upright glyph is centred on it. The line's baseline is still
+where the dominant run's turned glyphs sit. An [inline box](#step-2-shape) has
+its own baseline on the central one of the dominant run, so one that reaches as
+far above it as below stands in the middle.
+
+An item is as high as in a horizontal line, its ascender and descender together,
+and takes half of that on either side of the central baseline. So a line is as
+high as the highest of its items, whatever faces they mix, and a set
+[line height](#step-4-reorder-and-align) goes half on either side too. The `vhea`
+table's ascender and descender are not read: those of CJK fonts leave no gap
+between lines, and a line with a Latin word would stand farther from its
+neighbours than one without.
+
+FæType has neither `text-orientation: upright` and `sideways`, nor
+`text-combine-upright`, nor ruby.
 
 ### Paragraphs and edits
 
@@ -1804,9 +1866,10 @@ horizontal phases of that offset. Text at a fractional vertical position, such
 as in a slide animation, has 4 vertical phases too. Laid-out text sits on whole
 device rows.
 
-A glyph that a vertical line turns a quarter clockwise is the same outline,
-fitted as when it stands upright, under a transform that swaps the axes
-(`FaceInstance::turned_raster`). So its coverage is the upright glyph's, turned.
+A glyph that a [vertical line](#vertical-text) turns a quarter clockwise is the
+same outline, fitted as when it stands upright, under a transform that swaps the
+axes (`FaceInstance::turned_raster`). So its coverage is the upright glyph's,
+turned.
 
 The raster is axis-aligned, and its key holds no transform. A caller that
 animates scale draws through an offscreen layer. A rotation or skew samples the
@@ -3283,7 +3346,7 @@ dictionaries.
 | `FaceInstance::base(size)`, `baselines(script, size)` | The [`BASE`](#base-baselines) view. A script's baselines for horizontal text, and the one it aligns by |
 | `Style`, `StyleSpan` | A span's faces and size (`Style::new`), features, [letter spacing](#step-2-shape), language, colour, decoration (underline, overline, line-through), and the [inline box](#step-2-shape) that U+FFFC stands for in it. The faces are `Faces::Chain`, a fallback chain of face instances, or `Faces::Families`, a collection's family list with a weight, width, slope, and variations |
 | `shape(instance, run, features) -> ShapedRun` | [Shaping](#shaping) a run: glyph IDs, advances and offsets in font units, clusters as byte offsets from the run's start, and where a line can break. `ShapeCache::shape` is the cached form, and `ShapeCache::has_vertical_form` says whether a character may stand upright |
-| `ParagraphLayout::new(cache, text, spans, style)` | A text of one or more paragraphs laid out through your `ShapeCache` (below), by a `ParagraphStyle`: its direction, the width and number of its lines, their alignment and [height](#step-4-reorder-and-align), and the [indent](#step-3-break-lines) of the first |
+| `ParagraphLayout::new(cache, text, spans, style)` | A text of one or more paragraphs laid out through your `ShapeCache` (below), by a `ParagraphStyle`: its writing mode and direction, the width and number of its lines, their alignment and [height](#step-4-reorder-and-align), and the [indent](#step-3-break-lines) of the first |
 | `GlyphCache` | The [atlas](#atlas) (below) |
 | `RasterBatch`, `CpuRasterizer` | The segments and jobs for the GPU executor. The CPU executor, which draws a batch's job (`job`) or straight from lines (`fill`) |
 | `strips::Tiling` | A path's [sparse strips](#sparse-strips) and spans (`build`), and `draw`, which draws them into a caller's R8 buffer on the CPU |
@@ -3301,6 +3364,8 @@ dictionaries.
   places each glyph as it is read, and whose `x()` and `width()` say where to
   draw a decoration;
 - the place of each of its boxes (`Line::boxes`);
+- `to_page` and `from_page`, which turn a place of [vertical text](#vertical-text)
+  onto the page and back;
 - `edit(cache, range, text, spans)`, which replaces a range of the text, lays
   out only the [paragraphs it touches](#paragraphs-and-edits), and returns the
   heights to draw again;

@@ -28,7 +28,7 @@ use faetype::face::{Face, FaceInstance};
 use faetype::layout::Families;
 use faetype::layout::{
     Affinity, Align, Cursor, Faces, Glyph, GlyphRun, Line, ParagraphLayout, ParagraphStyle,
-    Presentation, Style, StyleSpan,
+    Presentation, Style, StyleSpan, WritingMode,
 };
 use faetype::shape::{Direction, ShapeCache};
 use faetype::tables::base::Baseline;
@@ -261,8 +261,7 @@ fn rebreaks(
                 max_width: width,
                 max_lines,
                 align,
-                line_height: None,
-                indent: 0.0,
+                ..ParagraphStyle::default()
             },
         );
         if *layout != fresh {
@@ -284,10 +283,10 @@ fn rebreaks(
 /// stretch between usable breaks plus a pixel, every line ends at a usable
 /// break, every mandatory break ends a line, a softly broken line could not
 /// have taken the next usable break (the content up to it is wider than the
-/// line), and the layout keeps the [`invariants`]; and the unwrapped layout
-/// [`rebreaks`] as new layouts break, returning its count of widths; both
-/// shape through `cache`. O(n²) for the widths, plus the invariants' and the
-/// re-breaking's.
+/// line), and the layout keeps the [`invariants`], as it does in vertical
+/// lines; and the unwrapped layout [`rebreaks`] as new layouts break,
+/// returning its count of widths; both shape through `cache`. O(n²) for the
+/// widths, plus the invariants' and the re-breaking's.
 fn line_break_case(
     cache: &mut ShapeCache,
     mono: &FaceInstance,
@@ -397,6 +396,15 @@ fn line_break_case(
         return Err(format!("no line ends at the mandatory break {missed}"));
     }
     invariants(&wrapped, input)?;
+    for writing_mode in [WritingMode::VerticalRl, WritingMode::VerticalLr] {
+        let how = ParagraphStyle {
+            writing_mode,
+            max_width: width,
+            ..ParagraphStyle::default()
+        };
+        let vertical = ParagraphLayout::new(cache, input, &spans, &how);
+        invariants(&vertical, input).map_err(|error| format!("{writing_mode:?}: {error}"))?;
+    }
     rebreaks(cache, &mut free, input, &spans, None)
 }
 
