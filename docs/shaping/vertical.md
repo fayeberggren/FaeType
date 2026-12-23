@@ -72,6 +72,22 @@ where no glyph is flagged can change a letter's form.
   that each letter stands alone, as CSS Writing Modes 4, section 5.1, has it. The
   other joining scripts, such as Mongolian and N'Ko, join down the line.
 
+## Presentation forms
+
+(`H`) When no `vert` applies to the run, as the font has none or the caller
+turns it off, a character takes its presentation form for vertical text if the
+font has a glyph for that. This happens after mirroring, and before anything of
+[normalisation](run.md#characters-to-glyphs).
+
+The forms are Unicode's PRESENTATION FORM FOR VERTICAL …, which are FE10–FE19,
+FE30–FE44, FE47 and FE48. Each stands for the character that its name goes on
+with, or for the FULLWIDTH one of that name. So FF08, a fullwidth parenthesis,
+becomes FE35. An ASCII one stays, as UAX #50 lays it on its side.
+
+UAX #50 also lays a character of its class `Tr`, such as a fullwidth
+parenthesis, on its side when the font has no vertical form of it. That is for
+the caller to do, whom `ShapeCache::has_vertical_form` tells.
+
 ## Positions
 
 The page is thought of as turned by a quarter, so that *along the line* is down

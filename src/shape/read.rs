@@ -3,6 +3,7 @@
 //! letters, in the order that it is shaped in; `letter.rs` makes each one.
 
 use super::letter::{Maker, is_mark};
+use super::vertical::stand;
 use super::{CONTEXT, Direction, Job, Recipe, Record, Run, Shaper, hidden, history};
 use crate::unicode::props::{self, GeneralCategory, GraphemeBreak};
 use crate::unicode::segment::graphemes;
@@ -49,6 +50,7 @@ pub(super) fn read(job: &mut Job) {
     ) {
         mirror(job, &mut characters);
     }
+    stand(job, &mut characters);
     letters(job, &mut characters);
 }
 

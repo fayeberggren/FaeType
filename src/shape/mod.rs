@@ -55,6 +55,7 @@ mod sieve;
 mod substitute;
 mod syllable;
 mod tags;
+mod vertical;
 mod walk;
 mod work;
 

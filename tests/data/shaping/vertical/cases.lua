@@ -156,3 +156,16 @@ do
     case("b acute b acute", way .. FLAGS .. " --script=hebr", "[x1=0@-390,-880+0,-1260|acute=0@-240,942+0|acute=0@-630,942+0]", why)
   end
 end
+
+note "vertical.md, Presentation forms: a character takes its presentation form when no vert applies"
+face("forms", with {})
+both("u3002 uFF08 a uFF09 u2014 ( )")
+note "vertical.md, Presentation forms: and keeps its own when one does, even if that is for others"
+face("forms-vert", with { GSUB = F.layout({ { "vert", 0 } }, { { F.single { a = "x1" } } }) })
+both("u3002 uFF08 a uFF09")
+case("u3002 uFF08 a uFF09", DOWN .. on "-vert")
+note "vertical.md, Presentation forms: and when the font has no form"
+F.without = "uFE12"
+face("forms-less", with {})
+case("u3002 u2014", DOWN .. FLAGS)
+F.without = nil

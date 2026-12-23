@@ -27,8 +27,8 @@
 ../fonts/vrt2.ttf;--direction=ttb --show-flags;U+0061,U+0062;[x1=0@-390,-540+0,-1260|x2=1@-395,-540+0,-1280]
 ../fonts/vrt2.ttf;--direction=ttb --show-flags --features=vrt2;U+0061,U+0062;[x2=0@-395,-540+0,-1280|x2=1@-395,-540+0,-1280]
 # vertical.md, Features: letters that join from right to left stand apart
-../fonts/joining.ttf;--direction=ttb --show-flags;U+0628,U+0628,U+0628;[u0628=0@-555,-540+0,-1920|u0628=1@-555,-540+0,-1920|u0628=2@-555,-540+0,-1920]
-../fonts/joining-syrc.ttf;--direction=ttb --show-flags;U+0712,U+0712,U+0712;[u0712=0@-565,-540+0,-1960|u0712=1@-565,-540+0,-1960|u0712=2@-565,-540+0,-1960]
+../fonts/joining.ttf;--direction=ttb --show-flags;U+0628,U+0628,U+0628;[u0628=0@-535,-540+0,-1840|u0628=1@-535,-540+0,-1840|u0628=2@-535,-540+0,-1840]
+../fonts/joining-syrc.ttf;--direction=ttb --show-flags;U+0712,U+0712,U+0712;[u0712=0@-540,-540+0,-1860|u0712=1@-540,-540+0,-1860|u0712=2@-540,-540+0,-1860]
 # vertical.md, Features: and those of a script that Universal shapes join
 ../fonts/joining-nko.ttf;--direction=ttb --show-flags;U+07CA,U+07CA,U+07CA;[x2=0@-395,-540+0,-1280|x3=1@-400,-540+0,-1300#1|x4=2@-405,-540+0,-1320#1]
 # vertical.md, Directions: in a run from bottom to top the text behind it stands above it
@@ -39,8 +39,8 @@
 # FæType's own: letters join the one that they stand beside, so that a break is safe where no flag is
 ../fonts/joining-nko.ttf;--direction=btt --show-flags --unicodes-after=07CA;U+07CA,U+07CA;[x3=1@-400,-540+0,-1300#1|x4=0@-405,-540+0,-1320]
 # vertical.md, Features: a fraction reads downwards
-../fonts/fraction.ttf;--direction=ttb --show-flags;U+0031,U+2044,U+0032;[x1=0@-390,-540+0,-1260|u2044=1@-535,-540+0,-1840#1|x4=2@-405,-540+0,-1320#1]
-../fonts/fraction.ttf;--direction=btt --show-flags;U+0031,U+2044,U+0032;[x2=2@-395,-540+0,-1280#1|u2044=1@-535,-540+0,-1840#1|x3=0@-400,-540+0,-1300]
+../fonts/fraction.ttf;--direction=ttb --show-flags;U+0031,U+2044,U+0032;[x1=0@-390,-540+0,-1260|u2044=1@-565,-540+0,-1960#1|x4=2@-405,-540+0,-1320#1]
+../fonts/fraction.ttf;--direction=btt --show-flags;U+0031,U+2044,U+0032;[x2=2@-395,-540+0,-1280#1|u2044=1@-565,-540+0,-1960#1|x3=0@-400,-540+0,-1300]
 # vertical.md, Positions: the fields of a value: x and y move the glyph, and the advance in y counts, down the line
 ../fonts/values.ttf;--direction=ttb --show-flags --features=ss01;U+0061,U+0062;[a=0@-245,-520+0,-800|b=1@-260,-540+0,-740]
 ../fonts/values.ttf;--direction=btt --show-flags --features=ss01;U+0061,U+0062;[b=1@-260,-540+0,-740|a=0@-245,-520+0,-800]
@@ -65,7 +65,7 @@
 ../fonts/hidden.ttf;--direction=ttb --show-flags --features=ss01;U+200C,U+0061,U+0062;[space=0@-465,0+0|a=1@-255,-540+0,-720|b=2@-260,-540+0,-740]
 ../fonts/hidden.ttf;--direction=btt --show-flags --features=ss01;U+200C,U+0061,U+0062;[b=2@-260,-540+0,-740|a=1@-255,-540+0,-720|space=0@-465,0+0]
 # vertical.md, Positions: a space that the font lacks is as high as it is wide
-../fonts/hidden.ttf;--direction=ttb --show-flags;U+0061,U+2003,U+2006,U+3000,U+0062;[a=0@-255,-540+0,-720|u2003=1@-545,-540+0,-1880|u2006=2@-550,-540+0,-1900|u3000=3@-540,-540+0,-1860|b=4@-260,-540+0,-740]
+../fonts/hidden.ttf;--direction=ttb --show-flags;U+0061,U+2003,U+2006,U+3000,U+0062;[a=0@-255,-540+0,-720|u2003=1@-550,-540+0,-1900|u2006=2@-555,-540+0,-1920|u3000=3@-570,-540+0,-1980|b=4@-260,-540+0,-740]
 ../fonts/spaces.ttf;--direction=ttb --show-flags;U+0061,U+2003,U+2009,U+0062;[a=0@-255,-540+0,-720|space=1@-460,-540+0,-1000|space=2@-460,-540+0,-200|b=3@-260,-540+0,-740]
 # vertical.md, Positions: without GPOS marks go by the outlines
 # FæType's own: the way of a mark counts from its base, as in a horizontal run
@@ -80,3 +80,12 @@
 ../fonts/beside.ttf;--direction=btt --show-flags;U+0062,U+0301,U+0062,U+0301;[x1=0@-390,-880+0,-1260|acute=0@-630,942+0|acute=0@-240,942+0]
 # FæType's own: the way of a mark counts from its base, as in a horizontal run
 ../fonts/beside.ttf;--direction=btt --show-flags --script=hebr;U+0062,U+0301,U+0062,U+0301;[x1=0@-390,-880+0,-1260|acute=0@-240,942+0|acute=0@-630,942+0]
+# vertical.md, Presentation forms: a character takes its presentation form when no vert applies
+../fonts/forms.ttf;--direction=ttb --show-flags;U+3002,U+FF08,U+0061,U+FF09,U+2014,U+0028,U+0029;[uFE12=0@-580,-540+0,-2020|uFE35=1@-590,-540+0,-2060|a=2@-255,-540+0,-720|uFE36=3@-595,-540+0,-2080|uFE31=4@-585,-540+0,-2040|u0028=5@-515,-540+0,-1760|u0029=6@-520,-540+0,-1780]
+../fonts/forms.ttf;--direction=btt --show-flags;U+3002,U+FF08,U+0061,U+FF09,U+2014,U+0028,U+0029;[u0028=6@-515,-540+0,-1760|u0029=5@-520,-540+0,-1780|uFE31=4@-585,-540+0,-2040|uFE35=3@-590,-540+0,-2060|a=2@-255,-540+0,-720|uFE36=1@-595,-540+0,-2080|uFE12=0@-580,-540+0,-2020]
+# vertical.md, Presentation forms: and keeps its own when one does, even if that is for others
+../fonts/forms-vert.ttf;--direction=ttb --show-flags;U+3002,U+FF08,U+0061,U+FF09;[u3002=0@-575,-540+0,-2000|uFF08=1@-600,-540+0,-2100|x1=2@-390,-540+0,-1260|uFF09=3@-605,-540+0,-2120]
+../fonts/forms-vert.ttf;--direction=btt --show-flags;U+3002,U+FF08,U+0061,U+FF09;[uFF08=3@-600,-540+0,-2100|x1=2@-390,-540+0,-1260|uFF09=1@-605,-540+0,-2120|u3002=0@-575,-540+0,-2000]
+../fonts/forms-vert.ttf;--direction=ttb --show-flags --features=-vert;U+3002,U+FF08,U+0061,U+FF09;[uFE12=0@-580,-540+0,-2020|uFE35=1@-590,-540+0,-2060|a=2@-255,-540+0,-720|uFE36=3@-595,-540+0,-2080]
+# vertical.md, Presentation forms: and when the font has no form
+../fonts/forms-less.ttf;--direction=ttb --show-flags;U+3002,U+2014;[u3002=0@-575,-540+0,-2000|uFE31=1@-585,-540+0,-2040]

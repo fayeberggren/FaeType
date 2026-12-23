@@ -15,7 +15,6 @@ use faetype::shape::{
 
 const LONG: &str = "a long syllable, whose letters keep their own clusters here";
 const DOWN: &str = "kern is not read in vertical runs (vertical.md, Positions)";
-const FORMS: &str = "vertical presentation forms are not used (vertical.md, Features)";
 const MIRROR: &str = "a stretched mark from left to right, here the mirror image of right to left";
 
 /// Lines that show a choice of FæType's own, each with its reason.
@@ -61,16 +60,6 @@ const EXCLUDED_LINES: &[(&str, &str)] = &[
     (
         "../fonts/mvar-huge-ascender.ttf;--no-glyph-names --direction=ttb",
         "metrics that FæType clamps (design.md, Tables)",
-    ),
-    (
-        "../fonts/2681c1c72d6484ed3410417f521b1b819b4e2392.ttf;--no-clusters --no-positions \
-         --direction=t;",
-        FORMS,
-    ),
-    (
-        "../fonts/2681c1c72d6484ed3410417f521b1b819b4e2392.ttf;--no-clusters --no-positions \
-         --direction=b;",
-        FORMS,
     ),
     (
         "../fonts/e671efb00d233d04699b796e0495015fa4e73335.ttf;--shapers=ot --font-funcs=ot \
