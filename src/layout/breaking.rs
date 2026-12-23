@@ -628,7 +628,7 @@ mod tests {
 
     use super::*;
     use crate::face::{Face, FaceInstance};
-    use crate::layout::{Decoration, Faces, ParagraphLayout, ParagraphStyle, Style, StyleSpan};
+    use crate::layout::{Faces, ParagraphLayout, ParagraphStyle, Style, StyleSpan};
     use crate::test_data::not_run;
     use crate::test_fonts;
 
@@ -636,16 +636,7 @@ mod tests {
     fn lay(cache: &mut ShapeCache, text: &str, face: &FaceInstance, size: f32) -> ParagraphLayout {
         let spans = [StyleSpan {
             range: 0..text.len(),
-            style: Style {
-                faces: Faces::Chain(vec![face.clone()]),
-                size,
-                features: Vec::new(),
-                letter_spacing: 0.0,
-                language: String::new(),
-                color: [0.0, 0.0, 0.0, 1.0],
-                decoration: Decoration::default(),
-                inline_box: None,
-            },
+            style: Style::new(Faces::Chain(vec![face.clone()]), size),
         }];
         ParagraphLayout::new(cache, text, &spans, &ParagraphStyle::default())
     }

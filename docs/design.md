@@ -3187,7 +3187,7 @@ dictionaries.
 | `FaceInstance` | A face at variation coordinates: metrics, coverage, outlines, rasters, and the grid-fitting analysis |
 | `FaceInstance::math(size)` | The [`MATH`](#math-table) view, with `stretch` |
 | `FaceInstance::base(size)`, `baselines(script, size)` | The [`BASE`](#base-baselines) view. A script's baselines for horizontal text, and the one it aligns by |
-| `Style`, `StyleSpan` | A span's faces, size, features, [letter spacing](#step-2-shape), language, colour, decoration (underline, overline, line-through), and the [inline box](#step-2-shape) that U+FFFC stands for in it. The faces are `Faces::Chain`, a fallback chain of face instances, or `Faces::Families`, a collection's family list with a weight, width, slope, and variations |
+| `Style`, `StyleSpan` | A span's faces and size (`Style::new`), features, [letter spacing](#step-2-shape), language, colour, decoration (underline, overline, line-through), and the [inline box](#step-2-shape) that U+FFFC stands for in it. The faces are `Faces::Chain`, a fallback chain of face instances, or `Faces::Families`, a collection's family list with a weight, width, slope, and variations |
 | `shape(instance, run, features) -> ShapedRun` | [Shaping](#shaping) a run: glyph IDs, advances and offsets in font units, clusters as byte offsets from the run's start, and where a line can break. `ShapeCache::shape` is the cached form |
 | `ParagraphLayout::new(cache, text, spans, style)` | A text of one or more paragraphs laid out through your `ShapeCache` (below), by a `ParagraphStyle`: its direction, the width and number of its lines, their alignment and [height](#step-4-reorder-and-align), and the [indent](#step-3-break-lines) of the first |
 | `GlyphCache` | The [atlas](#atlas) (below) |

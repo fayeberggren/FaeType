@@ -27,9 +27,7 @@ use std::sync::Arc;
 use faetype::discovery::{FontCollection, Options, Query};
 use faetype::face::Scratch;
 use faetype::fit::Mode;
-use faetype::layout::{
-    Decoration, Faces, Families, ParagraphLayout, ParagraphStyle, Style, StyleSpan,
-};
+use faetype::layout::{Faces, Families, ParagraphLayout, ParagraphStyle, Style, StyleSpan};
 use faetype::raster::{FillRule, rasterize};
 use faetype::shape::ShapeCache;
 
@@ -38,20 +36,12 @@ let fonts = Arc::new(FontCollection::scan(Options::new("my-app")));
 
 // Give the text its style, which may change along it from span to span.
 let text = "FæType turns text into pixels: English, עברית, and العربية.";
-let style = Style {
-    faces: Faces::Families(Families {
-        collection: fonts,
-        query: Query::family("sans-serif"),
-        variations: Vec::new(),
-    }),
-    size: 32.0,
-    letter_spacing: 0.0,
-    features: Vec::new(),
-    language: "en".to_owned(),
-    color: [0.0, 0.0, 0.0, 1.0],
-    decoration: Decoration::default(),
-    inline_box: None,
-};
+let faces = Faces::Families(Families {
+    collection: fonts,
+    query: Query::family("sans-serif"),
+    variations: Vec::new(),
+});
+let style = Style { language: "en".to_owned(), ..Style::new(faces, 32.0) };
 let spans = [StyleSpan { range: 0..text.len(), style }];
 
 // Lay it out in lines of at most 400 pixels. The cache keeps shaped words for

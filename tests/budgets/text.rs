@@ -6,9 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use faetype::face::{Face, FaceInstance};
-use faetype::layout::{
-    Align, Decoration, Faces, ParagraphLayout, ParagraphStyle, Style, StyleSpan,
-};
+use faetype::layout::{Align, Faces, ParagraphLayout, ParagraphStyle, Style, StyleSpan};
 use faetype::shape::{self, CONTEXT, Direction, Run, ShapeCache};
 use faetype::tables::Tag;
 use faetype::tables::math::{Axis, Constant, Corner, Stretched};
@@ -285,14 +283,8 @@ fn span(paragraph: &str, instance: &FaceInstance, text: &Text) -> StyleSpan {
     StyleSpan {
         range: 0..paragraph.len(),
         style: Style {
-            faces: Faces::Chain(vec![instance.clone()]),
-            size: f32::from(SIZE),
-            features: Vec::new(),
-            letter_spacing: 0.0,
             language: text.language.to_string(),
-            color: [0.0, 0.0, 0.0, 1.0],
-            decoration: Decoration::default(),
-            inline_box: None,
+            ..Style::new(Faces::Chain(vec![instance.clone()]), f32::from(SIZE))
         },
     }
 }

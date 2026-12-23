@@ -18,9 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use faetype::discovery::{CacheState, Environment, FontCollection, Options, Query};
-use faetype::layout::{
-    Decoration, Faces, Families, ParagraphLayout, ParagraphStyle, Style, StyleSpan,
-};
+use faetype::layout::{Faces, Families, ParagraphLayout, ParagraphStyle, Style, StyleSpan};
 use faetype::shape::ShapeCache;
 use faetype::unicode::props::Script;
 
@@ -192,21 +190,16 @@ pub fn label(data: &Path, counter: &Counter) -> Result<Measured, String> {
     if faces != 4 {
         return Err(format!("the label's chain has {faces} faces, not 4"));
     }
+    let families = Faces::Families(Families {
+        collection: Arc::new(collection),
+        query,
+        variations: Vec::new(),
+    });
     let spans = [StyleSpan {
         range: 0..LABEL.len(),
         style: Style {
-            faces: Faces::Families(Families {
-                collection: Arc::new(collection),
-                query,
-                variations: Vec::new(),
-            }),
-            size: 16.0,
-            features: Vec::new(),
-            letter_spacing: 0.0,
             language: "en".to_owned(),
-            color: [0.0, 0.0, 0.0, 1.0],
-            decoration: Decoration::default(),
-            inline_box: None,
+            ..Style::new(families, 16.0)
         },
     }];
     let mut cache = ShapeCache::new();

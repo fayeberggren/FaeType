@@ -27,8 +27,8 @@ use faetype::face::{Face, FaceInstance};
 #[cfg(target_os = "linux")]
 use faetype::layout::Families;
 use faetype::layout::{
-    Affinity, Align, Cursor, Decoration, Faces, Glyph, GlyphRun, Line, ParagraphLayout,
-    ParagraphStyle, Presentation, Style, StyleSpan,
+    Affinity, Align, Cursor, Faces, Glyph, GlyphRun, Line, ParagraphLayout, ParagraphStyle,
+    Presentation, Style, StyleSpan,
 };
 use faetype::shape::{Direction, ShapeCache};
 use faetype::tables::base::Baseline;
@@ -97,18 +97,10 @@ fn open(path: &Path) -> Option<FaceInstance> {
 
 /// One span over `text` in `faces` at `size` pixels per em.
 fn spans(text: &str, faces: &[&FaceInstance], size: f32) -> Vec<StyleSpan> {
+    let faces = faces.iter().map(|&face| face.clone()).collect();
     vec![StyleSpan {
         range: 0..text.len(),
-        style: Style {
-            faces: Faces::Chain(faces.iter().map(|&face| face.clone()).collect()),
-            size,
-            features: Vec::new(),
-            letter_spacing: 0.0,
-            language: String::new(),
-            color: [0.0, 0.0, 0.0, 1.0],
-            decoration: Decoration::default(),
-            inline_box: None,
-        },
+        style: Style::new(Faces::Chain(faces), size),
     }]
 }
 

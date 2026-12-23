@@ -958,9 +958,9 @@ fn ligature_carets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::Faces;
     use crate::layout::breaking::flags;
     use crate::layout::faces::Styled;
-    use crate::layout::{Decoration, Faces};
     use crate::test_fonts;
 
     #[test]
@@ -968,16 +968,7 @@ mod tests {
         let [mono, ..] = test_fonts::bundled();
         let face = FaceInstance::new(mono, &[]);
         let text = "x ab\ncd";
-        let style = Style {
-            faces: Faces::Chain(vec![face.clone()]),
-            size: 20.0,
-            features: Vec::new(),
-            letter_spacing: 0.0,
-            language: String::new(),
-            color: [0.0, 0.0, 0.0, 1.0],
-            decoration: Decoration::default(),
-            inline_box: None,
-        };
+        let style = Style::new(Faces::Chain(vec![face.clone()]), 20.0);
         let metrics = ScriptMetrics::new(Some(&face), Script::Latin, &style);
         let item = |range, level| Item {
             range,

@@ -78,6 +78,21 @@ pub struct Style {
 }
 
 impl Style {
+    /// Text in `faces` at `size` pixels per em as it comes: opaque black,
+    /// without letter spacing, features, a language, decoration, or a box.
+    pub fn new(faces: Faces, size: f32) -> Style {
+        Style {
+            faces,
+            size,
+            letter_spacing: 0.0,
+            features: Vec::new(),
+            language: String::new(),
+            color: [0.0, 0.0, 0.0, 1.0],
+            decoration: Decoration::default(),
+            inline_box: None,
+        }
+    }
+
     /// Whether text in `self` and in `other` shapes alike: they differ at
     /// most in colour, decoration, box, and the feature ranges shaping ignores.
     /// O(faces + families + features + language).

@@ -405,22 +405,13 @@ mod tests {
     use super::*;
     use crate::layout::breaking::flags;
     use crate::layout::tests::mapping;
-    use crate::layout::{Decoration, Faces, Style};
+    use crate::layout::{Faces, Style};
     use crate::test_fonts as text;
 
     /// A span up to `end` in `faces`.
     fn span(end: usize, faces: &[&FaceInstance]) -> Span {
-        let style = Style {
-            faces: Faces::Chain(faces.iter().map(|&face| face.clone()).collect()),
-            size: 16.0,
-            features: Vec::new(),
-            letter_spacing: 0.0,
-            language: String::new(),
-            color: [0.0, 0.0, 0.0, 1.0],
-            decoration: Decoration::default(),
-            inline_box: None,
-        };
-        let styled = Styled::new(&style, None);
+        let faces = faces.iter().map(|&face| face.clone()).collect();
+        let styled = Styled::new(&Style::new(Faces::Chain(faces), 16.0), None);
         Span { end, styled }
     }
 
