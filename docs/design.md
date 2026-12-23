@@ -2892,7 +2892,7 @@ whole pixels over the sum of these values (`paint::blur`):
 | Limit | Value |
 |---|---|
 | Input | 256 MiB, or 16 MiB of an SVG-in-OpenType document, after gunzipping it |
-| Elements | 100.000 in the document. Also 100.000 drawn after references expand: each element counts each time it is drawn or read for one that is, as gradient stops and filter primitives are, whether it draws anything or not. Bounding boxes measure at most as many again, each element once for a viewport |
+| Elements | 400.000 in the document. The most found in a real one, the largest of Noto Color Emoji's `SVG ` table, are 105.581. Also 100.000 drawn after references expand: each element counts each time it is drawn or read for one that is, as gradient stops and filter primitives are, whether it draws anything or not. Bounding boxes measure at most as many again, each element once for a viewport |
 | Path data | 64 MiB of outline commands, 28 bytes each and 8 more for an arc's cubic, for all the path data and points in the document, drawn or not |
 | Compiled picture | 64 MiB of ops, outlines, stops, and filter primitives with their inputs |
 | Nesting | 256, drawn within a 2 MiB thread's stack even unoptimised |

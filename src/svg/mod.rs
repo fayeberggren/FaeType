@@ -20,7 +20,7 @@
 //! of [`crate::image`]; one that fails to decode is skipped while the
 //! rest draws.
 //!
-//! Limits ([`Limits`]): the input at most 256 MiB; at most 100.000 elements
+//! Limits ([`Limits`]): the input at most 256 MiB; at most 400.000 elements
 //! in the document and nested at most 256 deep; at most 100.000 elements
 //! and 262.144 path segments drawn once `use` references expand, counting
 //! each element and segment, gradient stops and filter primitives among
@@ -67,7 +67,8 @@ pub struct Limits {
     /// The most input bytes, after an SVG-in-OpenType document is
     /// gunzipped.
     pub input: usize,
-    /// The most elements in the document.
+    /// The most elements in the document. The most found in a real one, the
+    /// largest of Noto Color Emoji's `SVG ` table, are 105.581.
     pub elements: usize,
     /// The most elements drawn, each time a reference draws it, and the most
     /// measured for bounding boxes.
@@ -79,11 +80,11 @@ pub struct Limits {
 
 impl Limits {
     /// The design's limits: 256 MiB, which hold five photographs of 50
-    /// megapixels at 40 MB each, 100.000 elements, 100.000 drawn elements, and
+    /// megapixels at 40 MB each, 400.000 elements, 100.000 drawn elements, and
     /// 262.144 drawn path segments.
     pub const DEFAULT: Limits = Limits {
         input: 256 << 20,
-        elements: 100_000,
+        elements: 400_000,
         instances: 100_000,
         segments: 262_144,
     };

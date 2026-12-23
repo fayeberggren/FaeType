@@ -1221,6 +1221,19 @@ fn colr_is_preferred_to_svg_and_svg_to_colour_bitmaps() {
     assert_eq!(pixel(&p, 2, -5), [255, 255, 255, 255]);
 }
 
+/// A document may hold a whole emoji font's elements, most of them other
+/// glyphs'.
+#[test]
+fn an_svg_glyph_draws_from_a_document_of_200_000_elements() {
+    let document = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg">{}<rect id="glyph1" x="0" y="-1000"
+            width="1000" height="1000"/></svg>"#,
+        "<g/>".repeat(200_000)
+    );
+    let instance = face(&[(b"SVG ", svg_table(&[(1, 1, document.as_bytes())]))]);
+    assert!(matches!(draw(&instance, 1), Ok(Rendered::Picture(_))));
+}
+
 #[test]
 fn svg_glyphs_over_a_limit_are_abandoned() {
     let wide = br#"<svg xmlns="http://www.w3.org/2000/svg">
