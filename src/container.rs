@@ -207,13 +207,23 @@ fn woff<'a>(data: &'a [u8], wanted: &dyn Fn(Tag) -> bool) -> Result<Decoded<'a>>
         if total > Limits::FONT.output {
             return Err(Error::Limit("decoded font size"));
         }
-        entries.push((tag, slice(data, offset, compressed)?, original));
+        slice(data, offset, compressed)?;
+        entries.push((tag, offset..offset + compressed, original));
+    }
+    // W3C WOFF 1.0, section 5, rejects tables that overlap: each would
+    // inflate the bytes they share again.
+    let mut stored: Vec<_> = entries.iter().map(|entry| entry.1.clone()).collect();
+    stored.retain(|range| !range.is_empty());
+    stored.sort_unstable_by_key(|range| range.start);
+    if stored.windows(2).any(|pair| pair[0].end > pair[1].start) {
+        return Err(Error::Malformed("WOFF tables overlap"));
     }
     // A stable sort keeps the first of two tables with one tag first.
     entries.sort_by_key(|entry| entry.0);
     entries.dedup_by_key(|entry| entry.0);
     let mut tables = Vec::with_capacity(entries.len());
     for (tag, stored, original) in entries {
+        let stored = &data[stored];
         let table = if !wanted(tag) {
             None
         } else if stored.len() == original as usize {
@@ -301,6 +311,32 @@ pub mod tests {
         // The first outside the file rejects the face.
         woff.0[44 + 4..44 + 8].copy_from_slice(&1000u32.to_be_bytes());
         assert!(tables(&woff.0, 0, &[head]).is_err());
+    }
+
+    /// A WOFF whose tables, of the tags given, have the data between two
+    /// offsets past the directory and its length decoded.
+    fn woff_of(tables: &[(&[u8; 4], [usize; 2], u32)], data: &[u8]) -> Vec<u8> {
+        let mut woff = Bytes::default();
+        woff.tag(b"wOFF").u32(0x0001_0000).u32(0);
+        woff.u16(tables.len() as u16).bytes(&[0; 30]);
+        let first = 44 + 20 * tables.len();
+        for (tag, [start, end], length) in tables {
+            woff.tag(tag).u32((first + start) as u32);
+            woff.u32((end - start) as u32).u32(*length).u32(0);
+        }
+        woff.bytes(data);
+        woff.0
+    }
+
+    #[test]
+    fn rejects_woff_tables_that_overlap() {
+        let open = |tables: &[_]| open(&woff_of(tables, &[7; 8]), 0).map(|_| ());
+        let overlap = Err(Error::Malformed("WOFF tables overlap"));
+        assert_eq!(open(&[(b"abcd", [4, 8], 4), (b"name", [0, 4], 4)]), Ok(()));
+        assert_eq!(open(&[(b"abcd", [3, 8], 5), (b"name", [0, 4], 4)]), overlap);
+        assert_eq!(open(&[(b"abcd", [0, 4], 4), (b"name", [0, 4], 4)]), overlap);
+        // An empty one shares no byte.
+        assert_eq!(open(&[(b"abcd", [2, 2], 0), (b"name", [0, 4], 4)]), Ok(()));
     }
 
     #[test]

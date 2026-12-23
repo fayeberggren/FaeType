@@ -268,7 +268,8 @@ records of WOFF and WOFF2 files.
 
 Of the tables that a face lists under one tag, the first counts, and WOFF and
 WOFF2 decode only that one. An sfnt's or collection's table that reaches outside
-the file counts as not listed. A WOFF's rejects the face.
+the file counts as not listed. A WOFF's rejects the face, and so do two of its
+tables that share bytes, as W3C WOFF 1.0 requires.
 
 WOFF2 decodes in three parts:
 
