@@ -1,0 +1,216 @@
+# Shaping: the overview
+
+Shaping turns a run of characters in one face, script, language and direction
+into placed glyphs. Runs are horizontal, left to right or right to left. These
+documents state every rule of it. [The design](../design.md#shaping) says how
+the code carries them out, and the [module's
+documentation](../../src/shaper/mod.rs) what a caller may rely on.
+
+| Read | For |
+|---|---|
+| [`run.md`](run.md) | Everything before the first lookup and after the last: clusters, directions, the choice of script, language, shaper and features, normalising, hidden characters, `kern` or `GPOS`, marks placed without `GPOS`, Hangul, Hebrew, Thai |
+| [`engine.md`](engine.md) | Lookups: `GSUB`, `GPOS`, `GDEF`, `kern`, their clusters and flags, the budget |
+| [`clusters-of-letters.md`](clusters-of-letters.md) | Indic, Khmer, Myanmar, the Universal Shaping Engine, Arabic, Syriac and the other joining scripts |
+| [`apple.md`](apple.md) | `morx` |
+
+Most rules come from a page of a specification, which the text names. Where the
+pages are silent or leave a choice, the output of HarfBuzz 15.2.0 decides, so
+that text looks as it does elsewhere, but for the [list](#where-fætype-differs)
+at the end. A mark says which it is:
+
+| Mark | The rule is |
+|---|---|
+| `spec` | That of the page named |
+| `H` | Observed in HarfBuzz's output. No page states it, or one says otherwise |
+| `spec, H` | That of the page, with something added or changed as observed |
+| `F` | FæType's own, against HarfBuzz |
+
+Most rules of `engine.md` and `apple.md` have a label, such as S5. The label, or
+the title of the section in the other documents, stands above the
+[cases](../testing.md#the-shapers-cases) that show the rule.
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Lookup | One list of a font's layout rules. A `GSUB` lookup replaces glyphs, and a `GPOS` lookup moves them |
+| Coverage table | The list of glyphs that a lookup or a table applies to. A glyph's coverage index is its place in it |
+| Feature | A named set of lookups, such as `liga` (ligatures). Its name is a tag of four characters |
+| Shaper | The rules of one group of scripts: which features, in what order, with what reordering |
+| Stage | A group of features whose lookups run together. Stages run one after the other |
+| Combining class | Unicode's number for a mark, by which the marks on one base are sorted |
+| Default-ignorable | A character with no drawing of its own, such as a joiner or a variation selector |
+| Hidden | A default-ignorable that no lookup of `GSUB` has replaced. It is not drawn |
+| ZWJ, ZWNJ | The zero-width joiner (U+200D), which asks its neighbours to join, and the zero-width non-joiner (U+200C), which keeps them apart |
+| CGJ | The combining grapheme joiner (U+034F), an invisible character that keeps the marks around it from being reordered |
+| Halant, or virama | A sign that removes a consonant's built-in vowel, so that it joins the next consonant |
+| Matra | A vowel sign, written on any side of its consonant. A split one is written on two sides |
+| Reph | The mark that a Ra + halant at a syllable's start becomes, drawn over the syllable, or after it in Kannada and Telugu |
+| Dotted circle | U+25CC ◌, inserted as the base of a sign that lacks one |
+| USE | The Universal Shaping Engine, Microsoft's design for one shaper that serves many scripts |
+| Glyph 0 | The glyph `.notdef`, for a character that the font lacks |
+
+**Before and after** are meant in the order of the lookups: the order of the
+text, or its reverse where a run is shaped [against its
+script](run.md#directions). The output has the order of the page, left to right.
+
+**A cluster** is a number that each glyph carries: the place in the text of the
+first character that it came from. Glyphs of one cluster belong together.
+
+**Joining a range** gives every glyph in it the lowest cluster of the range. A
+neighbour outside the range takes it too, when it shared the cluster of the
+range's first glyph or its last, and so do the glyphs beside that neighbour that
+shared it. A glyph whose cluster falls loses its flag (C3 of `engine.md`).
+
+**The flag** *unsafe to break* on a glyph says that the text cannot be cut
+before the glyph's cluster and its halves shaped alone without a change.
+**Flagging a range** sets it on each glyph of the range whose cluster is not the
+lowest of the range.
+
+## The steps
+
+| Step | What happens | Where |
+|---|---|---|
+| Choose | The run's script, language, direction and features settle the shaper, the lookups and who positions | [`run.md`](run.md#scripts-and-languages) |
+| Prepare | Characters join into first clusters. A mark at the start of the text gets a dotted circle. A run against its script is turned round. Hangul, Thai, Indic and USE change some characters, and mirrored characters take each other's place | [`run.md`](run.md#first-clusters) |
+| Normalise and map | Characters split, marks are sorted, characters compose, and `cmap` gives the glyphs | [`run.md`](run.md#characters-to-glyphs) |
+| Cut | The scripts with syllables cut the run into them | [`clusters-of-letters.md`](clusters-of-letters.md#cutting-the-run-into-syllables) |
+| Substitute | The lookups of `GSUB`, stage by stage, with the script's reordering between them, or `morx` | [`engine.md`](engine.md), [`apple.md`](apple.md) |
+| Position | Glyphs take their advances, marks lose theirs early in some shapers, and `GPOS` applies | [`run.md`](run.md#who-positions-and-the-advances-of-marks), [`engine.md`](engine.md#9-adjustments-pairs-and-cursive-joins) |
+| End | The rows below | |
+
+### The end
+
+The order matters, as each row works on what the rows above it left:
+
+| | What happens | Where |
+|---|---|---|
+| 1 | The last lookup of `GPOS`, then `kern` | [`engine.md`](engine.md#11-the-kern-table) |
+| 2 | Marks lose their advance, in the shapers that do this late | [`run.md`](run.md#who-positions-and-the-advances-of-marks) |
+| 3 | Hidden glyphs lose their advance | [`run.md`](run.md#default-ignorables) |
+| 4 | Marks and joined letters take the offsets of what they sit or hang on | P8 of `engine.md` |
+| 5 | Without `GPOS`, marks are placed by outlines | [`run.md`](run.md#fallback-positions-of-marks) |
+| 6 | A run shaped right to left is turned into the order of the page | |
+| 7 | Hidden glyphs take the glyph of the space, or leave | [`run.md`](run.md#default-ignorables) |
+| 8 | A stretched mark is repeated | [`clusters-of-letters.md`](clusters-of-letters.md#stretching) |
+| 9 | Adjacent glyphs of one cluster share the flag | [`run.md`](run.md#the-result) |
+
+## Checks on `GSUB` and `GPOS`
+
+A face's `GSUB` and `GPOS` are checked once, before their first use. Where any
+check fails, the face counts as having no such table. (`H`: OpenType only says
+what a sound table is.)
+
+| Subject | Check |
+|---|---|
+| Extent | Every structure that the table reaches lies within it, for the lookup types and formats that OpenType 1.9 defines |
+| Version | The major version is 1. `F`: the minor one is at most 1, since HarfBuzz's 1.2 is newer than OpenType 1.9. `FeatureVariations` and its substitutions are of major version 1 |
+| Context and chained context, format 3 | The subtable has input glyphs |
+| Extension | It names no extension, and one lookup's subtables share one type |
+| `size` feature parameters | They hold a design size, and either nothing else or a range that holds it and a name ID from 256 to 32.767. Those of a feature whose tag begins with `ss` or `cv` are part of the extent, those of any other are not read |
+| Bytes checked | `F`: at most those of the [limits](#limits). Each structure and each array counts its bytes every time that the check reaches it, one of an unknown format the 2 of its format, and each subtable 16 more, as the face keeps its place and a sieve of its glyphs |
+
+Not part of the extent check:
+
+- the parts that T2 of `engine.md` names, which count as empty when they lie
+  outside;
+- lookup types and formats that OpenType 1.9 does not define. They apply nothing
+  and are read no further than their format. `F`: HarfBuzz also reads some that
+  are newer, such as the 24-bit ones of ISO/IEC 14496-22.
+
+`GDEF` is checked as a whole in the same way (T4 of `engine.md`). `kern` has
+[checks of its own](engine.md#11-the-kern-table) (Q7), and so has
+[`morx`](apple.md#9-malformed-tables).
+
+## Limits
+
+They bound what a hostile font can cost, and are wide enough for heavy
+contextual fonts such as those for Nastaliq and Duployan to shape in full. All
+are `F`.
+
+<!-- The numbers are to be measured again: src/shaper/work.rs has them. -->
+
+| Limit | Value | Past it |
+|---|---|---|
+| Work of a run | 30.000 for each character and 500.000 more | No further lookup applies ([the budget](engine.md#13-the-budget)) |
+| Glyphs of a run | 400 for each character and 10.000 more | The same |
+| Nested lookups | 32 levels | The call does nothing, and the run goes on (N9) |
+| Syllable | 128 characters | It ends there, and the next one begins |
+| Bytes checked in `GSUB`, `GPOS`, `GDEF`, `kern` or `morx` | 44 for each byte of the table and 10.000 more | The table does not count |
+
+The run's characters are those that the caller gave, without the context. At the
+limit of glyphs or work each glyph stays as the lookups so far left it, and
+marks still go to their bases.
+
+Nothing else has a limit: not the parts of a rule or a ligature, the marks in a
+row, the length of a flagged range, nor the subtables of a table. They are
+bounded by the run and the font, and going through them is work.
+
+## What FæType leaves out
+
+| Left out | What happens instead | Why |
+|---|---|---|
+| Vertical text | Runs are horizontal | FæType's lines are horizontal |
+| `mort`, `kerx`, `ankr`, `trak`, `feat`, formats 1 and 3 of `kern` | They are not read. A face without `GPOS` is positioned by its advances, by formats 0 and 2 of `kern` and by the outlines of its marks | `morx` took the place of `mort`. The others would position what `GPOS` does |
+| A caller's features in a run that `morx` serves | They change nothing | OpenType's tags do not map onto Apple's settings |
+| Arabic presentation forms for a font without joining features, and private-use glyphs for shifted Thai marks | They are not used | They make up for fonts older than the features |
+| Zawgyi, an encoding of Burmese on Unicode's code points | Such text is shaped as if it were Unicode | Its code points mean other characters |
+| Conditions and single lookups of `FeatureVariations` (V3), formats and minor versions newer than OpenType 1.9 | They do not hold and apply nothing | FæType follows OpenType 1.9 |
+| OpenType tags in the private-use part of a language string | They are not read | A private-use subtag has no agreed meaning |
+| The flags *unsafe to concatenate* and *safe to insert tatweel* | A glyph has one flag, *unsafe to break* | Layout asks for no other |
+
+## Where FæType differs
+
+Here HarfBuzz's output is not the reference. A comment that begins with
+"FæType's own" stands above a case that shows one of these.
+
+| Subject | FæType | Why |
+|---|---|---|
+| **Values and features** | | |
+| Old fonts with wrong classes in `GDEF` (T5) | Their `GDEF` counts like any other | A list of single fonts to distrust is no rule |
+| The value of a feature ([Values](run.md#what-a-caller-asks-for)) | It is any number. Past the list of alternates it changes nothing | A number means itself |
+| A lookup under several features (R3) | It takes the value of the one that the caller named last. When the caller named none, it draws at random if `rand` is one of them | The caller's last word counts |
+| How many features find [room](run.md#what-a-caller-asks-for) | 32 that differ from glyph to glyph, and any number for the whole run | A feature that is on everywhere needs no room |
+| `rand` with a value ([Random alternates](run.md#random-alternates)) | Every value that the caller gives picks that alternate | No value needs a second meaning |
+| `half` at 1 for a whole Indic run ([settings](clusters-of-letters.md#a-shapers-features-and-the-callers)) | A ZWNJ takes `half` away, and nothing else | A ZWNJ prevents half forms |
+| [Language tags](run.md#languages) of some codes and of malformed strings | They follow from the registries and from RFC 5646 | These are the sources |
+| **Lookups** | | |
+| Letters of a ligature and pieces of a glyph (L8, A3) | Each has its own number, however many there are | A mark belongs to its own letter |
+| The search for a mark's seat (A4) | Each subtable and each mark searches afresh | What one found says nothing of another |
+| Chains of joined glyphs (P8), and how far apart two can be (P10) | They are added up whole, at any distance | A joined line must hold together |
+| Joins that would close a ring (P7) | The glyph that the other now hangs on lets go of its own | Nothing can hang on itself |
+| Nesting past the limit (N9) | That call does nothing, and the run goes on | One bad rule must not switch off all others |
+| Long rules and many positions (N10) | They work at any length | The run bounds them |
+| Marks in a row ([Order of marks](run.md#order-of-marks)) | They are sorted, however many | UAX #15 has no limit |
+| Two clusters in a row of marks | They join only if the last order mixes them | Unmixed, each can stand alone |
+| Long ranges (C4) | They are flagged like short ones | The break is as unsafe |
+| Ranges behind an insertion in the same lookup (C6, and U2 of `apple.md`) | They are flagged | It is the safer flag |
+| A rule that keeps to a syllable, and has lost its last glyph (N5) | Its records find no glyph of the next syllable | The feature works one syllable at a time |
+| The amounts of the [limits](#limits), and what counts as work | FæType's own | They follow from what this shaper costs |
+| Glyphs at the limit (W4, and [section 10](apple.md#10-the-budget) of `apple.md`) | None is lost | Text must not vanish |
+| A run that spends its budget (W5) | It may differ by what was shaped before | What a face keeps saves work, and the budget counts work |
+| Number of subtables in a table (Q7, X14) | It has no limit | The bytes checked bound the time |
+| Places of Thai and Lao marks, 0F39 and 0FC6 [without `GPOS`](run.md#fallback-positions-of-marks) | Thai and Lao marks go by their script and `Indic_Positional_Category`, the other two by their class | Unicode says where they stand. A list of single characters is no rule |
+| Bounds of colour glyphs and of some CFF outlines, for the same | Those of the outline | One measure for every glyph |
+| **Scripts** | | |
+| Hidden characters that a lookup replaced early in a USE run (S6) | They are drawn, as in every other shaper | Text must not vanish, and no page undoes a replacement |
+| The [cut into syllables](clusters-of-letters.md#cutting-the-run-into-syllables) | It comes before every lookup, those of `rvrn`, the direction and fractions too | Microsoft's page cuts before it applies any feature |
+| The unseen characters at the start of a USE run ([syllables](clusters-of-letters.md#use-syllables)) | No match leaves their syllable | Microsoft's page applies the features one cluster at a time |
+| Broken syllables | Every one gets a [dotted circle](clusters-of-letters.md#dotted-circles-in-broken-syllables) | One rule, wherever the sign stands |
+| Dotted circles of USE | They come before every lookup | Microsoft's page orders its stages so |
+| [Long syllables](clusters-of-letters.md#cutting-the-run-into-syllables) | One that reaches the limit ends there, and keeps its clusters. One that grows later stays whole | Joined clusters would take carets and breaks from the text |
+| [Vowel signs](clusters-of-letters.md#vowel-signs-that-imitate-another-letter) | Every sequence of the file counts in a run of any of these scripts | Microsoft's file lists sequences, not scripts |
+| 11302, 1DFB and 20F0 in an Indic run, and 1DFB and the nuktas, tones and stackers of no script in a Myanmar one | Their script and category give their [kind](clusters-of-letters.md#kinds-of-indic-characters), and [Myanmar](clusters-of-letters.md#myanmar) has no place for the last three | Unicode's data decide where the pages of Microsoft name no character |
+| Letters of another script in an Indic, Khmer or Myanmar run | They have no [kind](clusters-of-letters.md#kinds-of-indic-characters) | The pages of Microsoft describe one script each |
+| The [reph](clusters-of-letters.md#reph) before a last halant | It goes directly before the halant after any number of matras | One rule for one matra and for more |
+| 0E3B and 0EC7, which are unassigned, before [SARA AM](run.md#thai-and-lao) | They are no marks above, so NIKHAHIT doesn't go before them | Nobody knows what they are |
+| `init` and `stch` | Unassigned and private-use characters neither continue a word nor stand under a stretched mark | Nobody knows what they are |
+| [Stretching](clusters-of-letters.md#stretching) | Copies are bounded by the glyph limit alone, pieces without width are drawn once, and left to right is the mirror image of right to left | A mark covers its text whatever the length, on either side alike |
+| Context rules of format 3 when a letter's form is tested | The first glyph is tested [exactly](clusters-of-letters.md#forms-that-the-font-gives-a-letter) | The rule names its glyphs |
+| Marks 10EF4, 10EF6 and 10EF9 | They are [modifier combining marks](clusters-of-letters.md#order-of-arabic-marks) | Unicode 18 has them so |
+| **`morx`** | | |
+| A face with `GSUB` and `morx` (T2) | `GSUB` serves it | `GPOS` can then position its glyphs |
+| Which glyphs start or finish a subtable (R4 to R6) | Those that the run holds when its turn comes, for any number of classes | Glyphs that are gone cannot start anything |
+| Long tags in `ltag` (G1) | They are compared whole | A part of a tag is another tag |
+| Long ranges and stacks (MR4, ML8) | A range of any length is rearranged, and the stack holds every push | The run bounds them |
+| A letter that `morx` deletes before marks placed by outlines (D2) | It belongs to no group, so none is flagged for it | It has left when the marks are placed |
