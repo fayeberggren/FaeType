@@ -75,7 +75,8 @@ const CHANGED: [&[u8; 4]; 27] = [
 
 /// The tables that a conversion leaves out or cuts down only where it reports
 /// the loss beside each.
-const REPORTED: [(&[u8; 4], Loss); 4] = [
+const REPORTED: [(&[u8; 4], Loss); 5] = [
+    (b"VARC", Loss::Parts),
     (b"kerx", Loss::Points),
     (b"lcar", Loss::Points),
     (b"bsln", Loss::Points),

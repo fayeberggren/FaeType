@@ -79,6 +79,9 @@ pub enum Loss {
     /// bounds, and marks. Of these tables, kerning that varies with the outlines
     /// too.
     Points,
+    /// Glyphs that a `VARC` table makes of others, each at a place of its own in
+    /// the design space, where not all of these are as they were.
+    Parts,
     /// Kerning, for the programs that read a `kern` table only beside
     /// TrueType's outlines, as OpenType has it. The table stays.
     Kerning,
@@ -112,6 +115,7 @@ impl fmt::Display for Loss {
                 "positions tied to the old outlines are left out, such as the cursor's within \
                  ligatures"
             ),
+            Loss::Parts => write!(f, "glyphs made of parts that vary are left out"),
             Loss::Kerning => write!(
                 f,
                 "letters are no longer kerned in browsers and some other programs, which ignore \
@@ -150,6 +154,7 @@ const POST: Tag = Tag::new(b"post");
 const VORG: Tag = Tag::new(b"VORG");
 const HVAR: Tag = Tag::new(b"HVAR");
 const VVAR: Tag = Tag::new(b"VVAR");
+const VARC: Tag = Tag::new(b"VARC");
 const DSIG: Tag = Tag::new(b"DSIG");
 const GASP: Tag = Tag::new(b"gasp");
 const GLYF: Tag = Tag::new(b"glyf");
@@ -193,12 +198,14 @@ const TRUETYPE: u32 = 0x0001_0000;
 const OPENTYPE: u32 = u32::from_be_bytes(*b"OTTO");
 
 /// The outlines of a face in the other kind: its sfnt version, each table
-/// that takes the place of the one it had, or `None` for one left out, and the
-/// 16-bit fields of `head` that change, each by its offset.
+/// that takes the place of the one it had, or `None` for one left out, the
+/// 16-bit fields of `head` that change, each by its offset, and whether a glyph
+/// lost its outline or its variations.
 struct Outlined {
     version: u32,
     tables: Vec<(Tag, Option<Vec<u8>>)>,
     head: Vec<(usize, u16)>,
+    lost: bool,
 }
 
 /// The font file `data`, of any [format](container::Format), with outlines of
@@ -336,6 +343,11 @@ fn replace<'a>(face: &mut Sfnt<'a>, outlined: &'a Outlined, losses: &mut Vec<Los
             Some(table) => face.tables.insert(*tag, Cow::Borrowed(&**table)),
             None => face.tables.remove(tag),
         };
+    }
+    // It names glyphs and axes alone, so it is right over any outlines that
+    // draw and vary as they did.
+    if outlined.lost && face.tables.remove(&VARC).is_some() {
+        lose(losses, Loss::Parts);
     }
     // Without instructions the advances depend neither on them (bit 4) nor on
     // the size (bit 2).
@@ -506,7 +518,8 @@ fn to_cff(face: &Sfnt, work: &mut u64, losses: &mut Vec<Loss>) -> Result<Outline
     }
     lose(losses, Loss::Blank(blank));
     lose(losses, Loss::Overlaps(overlaps));
-    lose(losses, Loss::Still(glyphs.still + still));
+    still += glyphs.still;
+    lose(losses, Loss::Still(still));
     let mut tables = [GLYF, LOCA, GVAR, VORG].map(|tag| (tag, None)).to_vec();
     let mut add = |tag, table| tables.push((tag, Some(table)));
     if variable {
@@ -546,6 +559,8 @@ fn to_cff(face: &Sfnt, work: &mut u64, losses: &mut Vec<Loss>) -> Result<Outline
         version: OPENTYPE,
         tables,
         head: vec![(50, 0)],
+        // `VARC` has its parts vary in a font without axes as well.
+        lost: blank + still > 0 || !variable && face.tables.contains_key(&GVAR),
     })
 }
 
@@ -624,7 +639,7 @@ fn to_truetype(face: &Sfnt, work: &mut u64, losses: &mut Vec<Loss>) -> Result<Ou
     let [mut horizontal, mut vertical]: [Vec<Metric>; 2] = Default::default();
     let mut bounds: Option<[i16; 4]> = None;
     let mut most = [0; 2];
-    let (mut blank, mut redrawn) = (0, false);
+    let (mut blank, mut still, mut redrawn) = (0, 0, false);
     let mut packed = Packed::default();
     for glyph in 0..count {
         let placement = glyphs.read(glyph)?;
@@ -680,8 +695,9 @@ fn to_truetype(face: &Sfnt, work: &mut u64, losses: &mut Vec<Loss>) -> Result<Ou
     add(GLYF, glyf);
     add(LOCA, loca);
     if axes > 0 {
-        let (gvar, still) = variations.write(&glyphs.regions, axes);
-        lose(losses, Loss::Still(glyphs.still + still));
+        let (gvar, others) = variations.write(&glyphs.regions, axes);
+        still = glyphs.still + others;
+        lose(losses, Loss::Still(still));
         add(GVAR, gvar);
     }
     for (metrics, header, table) in [(horizontal, HHEA, HMTX), (vertical, VHEA, VMTX)] {
@@ -720,6 +736,7 @@ fn to_truetype(face: &Sfnt, work: &mut u64, losses: &mut Vec<Loss>) -> Result<Ou
         version: TRUETYPE,
         tables,
         head,
+        lost: blank + still > 0 || axes == 0 && face.tables.contains_key(&CFF2),
     })
 }
 
@@ -877,6 +894,22 @@ mod tests {
         face.tables.remove(&Tag::new(b"GPOS"));
         assert!(losses(&face, Outlines::Cff).contains(&Loss::Kerning));
         assert_eq!(losses(&face, Outlines::TrueType), []);
+    }
+
+    #[test]
+    fn variable_composites_go_where_their_parts_no_longer_vary() {
+        let mut face = read(REGULAR).remove(0);
+        face.tables.insert(VARC, Cow::Owned(vec![0; 4]));
+        let converted = |face: &Sfnt| {
+            let data = container::write(std::slice::from_ref(face)).unwrap();
+            let converted = convert(&data, Outlines::Cff).unwrap();
+            let kept = read(&converted.data)[0].tables.contains_key(&VARC);
+            (kept, converted.losses.contains(&Loss::Parts))
+        };
+        assert_eq!(converted(&face), (true, false));
+        // Without axes, where the outlines vary for these glyphs alone.
+        face.tables.insert(GVAR, Cow::Owned(vec![0; 4]));
+        assert_eq!(converted(&face), (false, true));
     }
 
     #[test]

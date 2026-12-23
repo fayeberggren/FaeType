@@ -625,6 +625,13 @@ Apple's `bsln`, `lcar`, `opbd`, and `kerx` attachments by points, give the
 number alone. They are left out, and so is what `kerx` kerns by the tuples of
 `gvar`, and the losses say so. The other subtables of `kerx` stay.
 
+**Variable composites.** `VARC` makes a glyph of others, each at a place of its
+own in the design space. It names glyphs and axes alone, so it is right over the
+other kind of outlines too, and stays: HarfBuzz draws the 10 variable `VARC` fonts
+of its tests within 0,2 % of an em of what they were. It is left out, and the
+losses say so, where a glyph came out blank or without its variations, and in a
+font without `fvar` whose outlines have variations, as only `VARC` uses these.
+
 **Kerning in `kern`.** OpenType has this table beside TrueType's outlines alone,
 and browsers ignore it in a font with CFF ones. It stays, for the programs that
 read it there, and the losses name it if `GPOS` has no kerning.
