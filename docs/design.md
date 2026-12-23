@@ -2767,7 +2767,8 @@ bounds in pixels:
 A clip, mask, or filter goes by an element's box in user space, the same at any
 scale. The box of a circle, an ellipse, or a `rect` is exact, since their
 quarters end at their extremes. That of path data is the box of cubics of at
-most 1/16 turn.
+most 1/16 turn. A gradient, a pattern, and a clip on a clip path's shape go by
+the box of the cubics that are drawn.
 
 **Filters.** `feGaussianBlur`, `feOffset`, `feFlood`, `feComposite`, `feMerge`,
 `feColorMatrix`, `feBlend`, and `feDropShadow` apply. Any other primitive passes
