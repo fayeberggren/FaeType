@@ -1,0 +1,155 @@
+//! What symbols cost to code, for the DEFLATE and Brotli encoders. Costs are
+//! integers, so that an encoder writes the same bytes on every machine.
+
+/// One bit, in a [`price`].
+pub(super) const BIT: u32 = 1 << 16;
+
+/// One bit in the costs a parser adds up: 32 bits hold those of a MiB of
+/// literals, each of up to the 21 bits that one may cost.
+pub(super) const FINE: u32 = 1 << 7;
+
+/// log2(1 + i / 256) in [`BIT`]s, by squaring: a square past 2 gives the
+/// next bit of the logarithm.
+static LOG2: [u32; 257] = {
+    let mut table = [0; 257];
+    let mut i = 0;
+    while i < 257 {
+        // 1 to 2, in 2^-30ths.
+        let mut x = (1u64 << 30) + ((i as u64) << 22);
+        let mut log = 0;
+        let mut bit = 0;
+        while bit < 17 {
+            let past = x >> 31;
+            log = log << 1 | past as u32;
+            x >>= past;
+            x = (x * x) >> 30;
+            bit += 1;
+        }
+        table[i] = log;
+        i += 1;
+    }
+    table
+};
+
+/// log2(n) in [`BIT`]s, within a few of them, for n > 0. O(1).
+#[inline]
+fn log2(n: u32) -> u32 {
+    let power = n.ilog2();
+    // The bits below the highest, as a fraction.
+    let fraction = n << (31 - power) << 1;
+    let (index, rest) = ((fraction >> 24) as usize, fraction >> 8 & 0xffff);
+    let (low, high) = (LOG2[index], LOG2[index + 1]);
+    power * BIT + low + (((high - low) * rest) >> 16)
+}
+
+/// About what symbols that occur `counts` times take with a code of their
+/// own, which is written first, in [`BIT`]s: their entropy, and for the code
+/// 60 bits and 2,5 for each symbol that occurs. O(s) for s symbols.
+pub(super) fn price(counts: &[u32]) -> u64 {
+    let (mut total, mut used, mut sum) = (0, 0, 0);
+    for &count in counts.iter().filter(|&&count| count > 0) {
+        total += count;
+        used += 1;
+        sum += u64::from(count) * u64::from(log2(count));
+    }
+    if used == 0 {
+        return 0;
+    }
+    (60 + 5 * used / 2) * u64::from(BIT) + u64::from(total) * u64::from(log2(total)) - sum
+}
+
+/// What each symbol costs, in [`FINE`]s, in a code for symbols that occur
+/// `counts` times, one that does not as if it did half a time. O(s) for s
+/// symbols.
+pub(super) fn symbol_costs(counts: &[u32]) -> Vec<u32> {
+    let total = log2(2 * counts.iter().sum::<u32>() + counts.len() as u32);
+    let cost = |&count: &u32| (total - log2(2 * count + 1)) / (BIT / FINE);
+    counts.iter().map(cost).collect()
+}
+
+/// The longest run of symbols that [`smoothed`] levels.
+const RUN: usize = 128;
+
+/// `counts` levelled within runs of symbols, wherever a code for them then
+/// saves more bits in its lengths, which repeat, than it costs in the
+/// symbols, for more than the four symbols that a code lists without
+/// lengths. The runs are those that together take the fewest bits, with 4
+/// taken for a length, 2,5 for one more like it or 2 for one of 0, and 5 for
+/// each symbol of a repeat. O(s × (r + z)) for s symbols, r = [`RUN`], and z
+/// the longest run of symbols that do not occur.
+pub(super) fn smoothed(counts: &[u32]) -> Vec<u32> {
+    if counts.iter().filter(|&&count| count > 0).count() <= 4 {
+        return counts.to_vec();
+    }
+    let mut sums = vec![0];
+    for &count in counts {
+        sums.push(sums[sums.len() - 1] + count);
+    }
+    // Repeats of repeats, each with so many extra bits, make any count.
+    let repeats = |n: usize, bits: u32| (n - 2).ilog2() / bits + 1;
+    // The least that the symbols up to each take, and where the last run of
+    // them starts; what all would take alike left out.
+    let mut best = vec![(0, 0)];
+    for end in 1..=counts.len() {
+        let mut least = (i64::MAX, 0);
+        for start in (0..end).rev() {
+            let n = end - start;
+            let total = sums[end] - sums[start];
+            if total > 0 && n > RUN {
+                break;
+            }
+            let half_bits = match (total, n) {
+                // Those after the last length are not written.
+                (0, _) if end == counts.len() => 0,
+                (0, ..3) => 4 * n as u32,
+                (0, _) => 10 * repeats(n, 3),
+                (_, ..4) => 8 + 5 * (n as u32 - 1),
+                _ => 8 + 10 * repeats(n - 1, 2),
+            };
+            let mut cost = i64::from(half_bits) * i64::from(BIT / 2);
+            if total > 0 {
+                let each = i64::from(log2(n as u32)) - i64::from(log2(total));
+                cost += i64::from(total) * each;
+            }
+            least = least.min((best[start].0 + cost, start));
+        }
+        best.push(least);
+    }
+    let mut levelled = vec![0; counts.len()];
+    let mut end = counts.len();
+    while end > 0 {
+        let (_, start) = best[end];
+        // Finer than the counts, for the averages; a MiB of them fits.
+        let total = (sums[end] - sums[start]) << 8;
+        levelled[start..end].fill(total / (end - start) as u32);
+        end = start;
+    }
+    levelled
+}
+
+/// Adds `counts` to `total`, symbol by symbol. O(s) for s symbols.
+pub(super) fn add(total: &mut [u32], counts: &[u32]) {
+    for (total, count) in total.iter_mut().zip(counts) {
+        *total += count;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn takes_logarithms_and_entropies() {
+        for n in (1..5000).chain([1 << 20, (1 << 24) - 1, u32::MAX]) {
+            let exact = f64::from(n).log2() * f64::from(BIT);
+            assert!((f64::from(log2(n)) - exact).abs() < 3.0, "log2({n})");
+        }
+        // Two bits a symbol, and the code.
+        let bits = 60 + 10 + 2 * 400;
+        assert_eq!(price(&[100, 0, 100, 100, 100]), bits * u64::from(BIT));
+        assert_eq!(price(&[0; 5]), 0);
+        // Of 2 × 4 + 4 halves, 1, 7, 1 and 3.
+        let costs = [1.0, 7.0, 1.0, 3.0].map(|n: f64| ((12.0 / n).log2() * f64::from(FINE)) as u32);
+        assert_eq!(symbol_costs(&[0, 3, 0, 1]), costs);
+    }
+}

@@ -3,8 +3,8 @@
 [Design](design.md) · [Testing](testing.md)
 
 Fonts and SVG documents carry compressed data and bitmaps. `src/compress/` and
-`src/image/` decode them. Every input is untrusted, so each decoder works
-within limits:
+`src/image/` decode them, and `src/compress/` also [compresses](#encoders).
+Every input is untrusted, so each decoder works within limits:
 
 - It writes into buffers that the caller provides, and never allocates output
   on its own. An image decoder holds a few rows beside that.
@@ -52,6 +52,28 @@ bit.
 | A value of a Brotli context map of more than one tree | 2 | 81 |
 | A Brotli command read from no bits | 4 | 300 |
 | A Brotli literal read from no bits, in a meta-block of several literal codes or block types | 1 | 98 |
+
+### Encoders
+
+`to_zlib` turns its input into literals, bytes written as they are, and copies of
+earlier bytes, in three steps:
+
+1. **Matches.** The positions that start with the same two bytes form a binary
+   tree. A search at most 32 deep finds, for each length, the nearest earlier
+   place with the same bytes. A match of 256 bytes or more is taken whole.
+2. **Choice.** The literals and copies are the shortest path through 128 KiB,
+   where each step costs the bits that its symbols take. A first path goes by
+   guessed costs, and a second one by those of the codes that the first one leads
+   to.
+3. **Codes.** Stretches with alike statistics share a prefix code. Code lengths
+   are the best that their limit allows (package-merge), for counts that are
+   first levelled wherever equal lengths, which take fewer bits to write, save
+   more than they cost.
+
+It takes O(n) for n bytes, about 2.000 instructions for each byte of a font.
+Costs are integers, so the same input gives the same bytes on every machine. The
+zlib streams of 415 font tables take 4,9 % less than `gzip -9` 1.15 makes of
+them.
 
 ## Images
 

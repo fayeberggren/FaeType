@@ -1,6 +1,8 @@
-//! Decoders of the compressed data fonts and SVG documents carry
+//! Codecs of the compressed data fonts and SVG documents carry
 //! (`docs/codecs.md`): DEFLATE with its zlib and gzip wrappers, and
 //! Brotli; CRC-32 and Adler-32, which those formats check; and SHA-256.
+//!
+//! [`to_zlib`] compresses.
 //!
 //! [`Inflate`] and [`Brotli`] decode over caller-provided buffers: each
 //! `decompress(input, output)` call takes the next input bytes and the free
@@ -13,8 +15,11 @@
 mod bits;
 mod brotli;
 mod checksum;
+mod deflate;
+mod entropy;
 mod huffman;
 mod inflate;
+mod matches;
 pub mod sha256;
 mod window;
 
@@ -22,6 +27,7 @@ use std::fmt;
 
 pub use brotli::Brotli;
 pub use checksum::{adler32, crc32};
+pub use deflate::to_zlib;
 pub use inflate::Inflate;
 
 /// What one `decompress` call did.
