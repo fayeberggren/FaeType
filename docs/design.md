@@ -2031,7 +2031,7 @@ work fits it:
 | SVG stroke | 802,3 | 710,9 | 571,7 | 512,0 | 346,6 | 172,9 | 94,1 |
 | Picture limit | 4.390.912 | 4.980.736 | 7.340.032 | 16.777.216 | 205.520.896 | 1.073.741.824 | 1.073.741.824 |
 | Colour picture | 5,2 | 5,8 | 8,2 | 16,4 | 27,7 | 16,3 | 5,8 |
-| SVG picture | 89,8 | 54,1 | 38,8 | 38,3 | 50,9 | 24,7 | Past it |
+| SVG picture | 400,4 | 304,9 | 178,4 | 95,2 | 110,8 | 36,7 | 1,3 |
 
 | Row | What was drawn |
 |---|---|
@@ -2058,11 +2058,10 @@ limit 5,1 times and the raster drain 3,2 at 4.096 px.
   Noto Color Emoji and 2461 of color-fonts' noto builds, take 760 million at
   3.584 px, and pass 4.096 px a side at 4.096. Glyph 402 of Bitcount Grid Double
   Ink, at the settings that [face strain](#face-strain) searched, passes the
-  limit near 2.400 px, and one of resvg's documents at 4.096.
-- **Pictures not measured** are past 4.096 px a side, as a filter's region may be
-  alone, or do not fit the [layer memory](#limits-of-a-picture) in 64 parts: no
-  glyph's, and, of 1.776 documents, one at 2.048 px, 9 at 3.072, and 37 at 4.096,
-  32 of these with wide blurs.
+  limit near 2.400 px.
+- **Pictures not measured** do not fit the [layer memory](#limits-of-a-picture) in
+  64 parts: no glyph's, and, of 1.776 documents, none at 2.048 px, 7 at 3.072,
+  and 20 at 4.096, 18 of these with wide blurs.
 
 ### GPU executor
 
@@ -2546,8 +2545,8 @@ every COLRv1 mode; and variable paints.
   unclipped viewport of one em square.
 - `var(--colorN)` takes the entries of `CPAL`, the font's palettes, and
   `currentColor` starts as the text colour.
-- The picture keeps only the rows and columns that it paints: a narrow blur's
-  values run on for up to 118 px around it, and show in at most 15.
+- The picture keeps only the rows and columns that it paints: a blur's values run
+  on for up to 6,2σ around what it blurs, and show in the nearest 3,7σ.
 
 **CBDT/CBLC and sbix.**
 
@@ -2662,11 +2661,10 @@ that layers over all of it would give. A layer takes its memory with the first
 operation that draws into it and frees it with its composite.
 
 **Parts.** A picture whose layers would pass the memory draws in parts, one after
-another: its upper and lower half, each halved again while it does not fit, or
-while a filter reads more than 4.096 of its rows. The pixels that each layer
-will hold tell what a part takes, so one that does not fit is halved before it
-draws. The parts give the picture that drawing it whole would, bit for bit, but
-where a filter region is cut (below), whose cut follows the part.
+another: its upper and lower half, each halved again while it does not fit. The
+pixels that each layer will hold tell what a part takes, so one that does not
+fit is halved before it draws. The parts give the picture that drawing it whole
+would, bit for bit.
 
 - Each part reads all the operations and makes every line again. It resolves,
   shades, and composites only its own rows, and the rows that a blur reads
@@ -2681,30 +2679,23 @@ No COLR glyph's picture passes the memory, up to 4.096 px a side. Of resvg's
 
 | Size | Documents in parts | Most parts | Work, against drawing whole |
 |---|---|---|---|
-| 1.024 px | 1 | 2 | 1,06 times |
-| 2.048 px | 228 | 14 | 1,06 times on average, 2,13 at most |
-| 3.072 px | 287 | 30 | 1,22 times on average, 4,18 at most |
-| 4.096 px | 274 | 24 | 1,10 times on average, 3,50 at most |
+| 1.024 px | 1 | 2 | 1,05 times |
+| 2.048 px | 230 | 32 | 1,08 times on average, 7,76 at most |
+| 3.072 px | 292 | 36 | 1,14 times on average, 5,82 at most |
+| 4.096 px | 292 | 48 | 1,27 times on average, 4,64 at most |
 
-**Filter regions** may have any size. A filter runs over its whole region up to
-4 s² pixels, 819.196 pixels, and 4.096 px a side. A larger region is cut to the
-part that the picture's pixels come from: those pixels, moved by the filter's
-offsets and widened by the reach of its blurs. Where that is higher than
-4.096 px the picture draws in parts, and where it is wider it is abandoned. A
-cut filter gives what the whole one would, but for rounding:
-
-- The coverage of an edge that crosses the cut may round to another step.
-- The `f64` sums of a blur may differ in their last bits. For a recursive blur
-  the cut leaves out nothing that an `f32` of its result could show.
-- A later primitive that divides by the alpha, such as a colour matrix, can turn
-  either into another colour, in pixels that are all but transparent before it.
+**Filter regions** may have any size. A filter runs over the part of its region
+that the picture's pixels come from: those pixels, moved by the filter's offsets
+and widened by the reach of its blurs. What it gives them does not depend on how
+much more it runs over. A picture is abandoned where a shape spans more than
+8.192 px across of that part.
 
 **A tile**, a piece of a picture that the caller draws by itself, has the limits
 of its own size, so that the tiles together stay within a fixed multiple of the
 whole's work. Wide blurs read far around a small tile, which can then pass its
 limit where the whole picture draws. With blurs of σ 31, 61, and 92 px merged in
-a picture of 1.024 px, 52 of its 256 tiles of 64 px do, and none of its tiles of
-128 px.
+a picture of 1.024 px that they fill, 100 of its 4.096 tiles of 16 px do, and
+none of its tiles of 32 px.
 
 **Pixel operations** count the parts below, all before anything is drawn:
 
@@ -2719,10 +2710,10 @@ a picture of 1.024 px, 52 of its 256 tiles of 64 px do, and none of its tiles of
 - 1 more for each pixel of a gradient that repeats or reflects, and
   ⌊log₂ (n + 2) / 4⌋ more for its n stops, none for up to 13;
 - the pixels of a filter primitive's result, once and once more for each input,
-  or twice more for two mixed under a blend mode; those that a blur's passes run
-  over, 10 times for boxes and 16 for recursive passes; and those converted
-  between linear light and sRGB-encoded values, as an input or as the filter's
-  result;
+  or twice more for two mixed under a blend mode; 1 for each four sums of nine
+  values that a [blur](#svg) takes, 2 to 9 a pixel in all four components; and
+  the pixels converted between linear light and sRGB-encoded values, as an input
+  or as the filter's result;
 - 8 for each cell that the walk of a coverage line crosses, but for horizontal
   lines, and 1 for each line in each band of 32 rows after the first.
 
@@ -2745,7 +2736,7 @@ which makes each of these cost what others do. On a CPU with AVX2:
 | Of a gradient | 27 to 84, or up to 170 where up to 13 stops lie within a few pixels |
 | Of an image | 50 to 82 |
 | Of a group | 15 to 38, or up to 70 under a blend mode, hue the heaviest |
-| Of a filter | 16 to 69 |
+| Of a filter | 6 to 69, or up to 97 of a blur of one row |
 | Of the picture's own | 8 to 43, the most of a translucent picture in sRGB-encoded values |
 | Of reading the operations | 5 to 33 |
 
@@ -2952,19 +2943,36 @@ tolerance, 2⁻²² of the path's extent, at every scale:
 its input through. BackgroundImage, BackgroundAlpha, FillPaint, and StrokePaint
 read as transparent.
 
-- `feGaussianBlur` blurs as resvg does, so resvg's reference images apply:
-
-  | σ, the blur's standard deviation | Blur |
-  |---|---|
-  | At least 2 on either axis | Five box passes per axis, sized as resvg's `box_blur.rs` sizes them: wₗ = ⌊√(12σ²/5) + 1⌋ made odd, m boxes of wₗ, and the rest of wₗ + 2 |
-  | Smaller on both | Four recursive passes each way per axis, with zeros past the region's edges (resvg's `iir_blur.rs`) |
-  | Below 0,05 on an axis | 0 on that axis |
-  | Negative | Disabled |
-
+- Blurs are Gaussian (below).
 - Offsets are whole device pixels, and regions round as resvg rounds them. A
   region may have any size ([Limits of a picture](#limits-of-a-picture)).
 - Under a rotation or skew, filters run in the space that the transform's
   column lengths scale to, and the result draws as an image.
+
+**Blurs.** `feGaussianBlur` and the shadow of `feDropShadow` convolve
+premultiplied colours, along each axis on its own, with the Gaussian's values at
+whole pixels over the sum of these values (`paint::blur`):
+
+| σ, px | A pixel is | It depends on pixels up to |
+|---|---|---|
+| Up to 1,8 | The weighted sum of its neighbours | ⌈5σ⌉ − 1 px away |
+| More | The weighted sum of the nine nearest of samples σ / 1,45 apart. Each of these is the weighted sum of the pixels that have it among their nine nearest. Both weights are a Gaussian of σ / √2, which applied twice is one of σ | ⌈6,2σ⌉ px away |
+
+- **Error:** no picture brings a pixel further from the exact convolution than
+  0,03 steps of 8 bits, or 0,16 where linear light is then encoded as sRGB.
+- **Position:** the samples lie at multiples of their distance from the device's
+  origin, so a pixel has the same bits in every tile and part of a picture.
+- **Cost:** past a σ of 1,8 a wider blur has fewer samples and takes less. The
+  table gives the retired instructions of a blur of all four components on a CPU
+  with AVX2, and the memory it works in beside the 16 bytes a pixel read or
+  written. A shadow blurs the alpha alone, in a quarter of the instructions.
+
+| σ, px | 0,5 | 1 | 1,5 | 2 | 5 | 20 | 100 |
+|---|---|---|---|---|---|---|---|
+| Instructions a pixel of 32² px | 102 | 102 | 162 | 179 | 163 | 147 | 147 |
+| Instructions a pixel of 128² px | 48 | 48 | 84 | 107 | 79 | 67 | 63 |
+| Instructions a pixel of 1.024² px | 34 | 34 | 63 | 86 | 58 | 44 | 40 |
+| Bytes a pixel of 1.024² px | 4,2 | 4,2 | 4,4 | 6,0 | 2,6 | 0,9 | 0,4 |
 
 | Limit | Value |
 |---|---|

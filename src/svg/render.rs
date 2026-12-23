@@ -25,10 +25,8 @@
 //! states, and a filter without primitives hides it.
 //!
 //! Under a rotation, skew, or flip, an element's filters run in a space
-//! that only scales, into an image that then draws under the rest of the
-//! transform. A filter region too large to run whole
-//! ([`paint::Filter::frame`]) has an image of the part of it the drawn
-//! pixels show.
+//! that only scales, into an image of what the drawn pixels show of the
+//! filter region, which then draws under the rest of the transform.
 
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -46,7 +44,6 @@ use crate::image;
 use crate::lookup::Seed;
 use crate::outline::Command;
 use crate::overlap::Sweep;
-use crate::paint::filter::runs_whole;
 use crate::paint::{
     self, Affine, Group, IDENTITY, Image, MaskKind, Mode, Op, Shape, apply, multiply,
 };
@@ -477,8 +474,6 @@ struct Applied {
 struct Filtering {
     /// The first applied first.
     filters: Vec<Arc<paint::Filter>>,
-    /// Whether one reads its whole region, whatever [`Compiler::area`] is.
-    whole: bool,
     outer: Outer,
     /// The image the filtered content draws into, when it takes one.
     image: Option<FilteredImage>,
@@ -1360,14 +1355,12 @@ impl<'a> Compiler<'a> {
             None => None,
         };
         let mut area = self.area;
-        let mut whole = false;
         for filter in filters.iter().rev() {
-            whole |= runs_whole(filter.region, self.size);
-            let frame = match area {
-                Some(area) => filter.frame(area.map(|v| v as i32), self.size),
+            let source = match area {
+                Some(area) => filter.source(area.map(|v| v as i32)),
                 None => filter.region,
             };
-            area = Some(frame.map(f64::from));
+            area = Some(source.map(f64::from));
             self.emit(Op::Push(Group {
                 opacity: 1.0,
                 mode: Mode::SourceOver,
@@ -1377,23 +1370,22 @@ impl<'a> Compiler<'a> {
         }
         Ok(Some(Filtering {
             filters,
-            whole,
             outer: self.narrow(area),
             image,
         }))
     }
 
     /// Closes the filters of `filtering` around content painting `extent`,
-    /// for the extent of the last one's result ([`paint::Filter::extent`]).
+    /// for the extent of the last one's result.
     /// O(the filters' primitives and inputs, and as for the image).
     fn close_filters(&mut self, filtering: Filtering, mut extent: Extent) -> Result<Extent, Error> {
         let cut = self.widen(filtering.outer);
-        self.cut |= cut && !filtering.whole;
+        self.cut |= cut;
         for filter in &filtering.filters {
             self.emit(Op::Pop)?;
             let [x0, y0, x1, y1] = extent.unwrap_or_default();
             let source = [x0.floor(), y0.floor(), x1.ceil(), y1.ceil()].map(|v| v as i32);
-            let result = filter.extent(source, self.size);
+            let result = filter.painted(source);
             extent =
                 (result[2] > result[0] && result[3] > result[1]).then_some(result.map(f64::from));
         }
@@ -1409,14 +1401,11 @@ impl<'a> Compiler<'a> {
     fn open_image(&mut self, region: [i32; 4], placed: Affine) -> Option<FilteredImage> {
         // The pixels whose place under `placed` the ops' own pixels show.
         let shown = match (self.area, paint::invert(&placed)) {
-            _ if runs_whole(region, self.size) => region,
             (None, _) => region,
-            (Some(area), Some(inverse)) => {
-                self.cut = true;
-                sampled(map_rect(area, &inverse), region)
-            }
+            (Some(area), Some(inverse)) => sampled(map_rect(area, &inverse), region),
             (Some(_), None) => return None,
         };
+        self.cut |= shown != region;
         (shown[2] > shown[0] && shown[3] > shown[1]).then(|| FilteredImage {
             placed,
             shown,

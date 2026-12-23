@@ -1339,13 +1339,6 @@ fn runs_filters() {
     assert_eq!(at(&p, 5, 5)[3], 255);
 }
 
-/// Whether two pictures of one size are alike but for one step a channel,
-/// the most a blur's sums starting elsewhere round to.
-fn alike(a: &Picture, b: &Picture) -> bool {
-    (a.width, a.height) == (b.width, b.height)
-        && (a.pixels.iter().zip(&b.pixels)).all(|(a, b)| a.abs_diff(*b) <= 1)
-}
-
 #[test]
 fn draws_what_shows_of_a_filter_region_of_any_size() {
     // Its result has a sharp edge without the blur.
@@ -1392,12 +1385,12 @@ fn draws_what_shows_of_a_filter_region_of_any_size() {
         parts(r#"filter="url(#wide)""#),
     ];
     for (body, sigma) in bodies.iter().flat_map(|body| [(body, 0.0), (body, 2.5)]) {
-        // At most 4 × 20² pixels, holding all that the filter paints.
+        // One that holds all that the filter paints.
         let near = draw(&doc(&(filter([-9, -9, 37, 37], sigma) + body)), 20, 20);
         assert!(near.pixels.iter().any(|&v| v != 0));
         for far in [[-140, -150, 300, 300], [-9_000_000, -9, 18_000_000, 40]] {
             let drawn = draw(&doc(&(filter(far, sigma) + body)), 20, 20);
-            assert!(alike(&drawn, &near), "σ {sigma}, {body} in {far:?}");
+            assert!(drawn == near, "σ {sigma}, {body} in {far:?}");
         }
     }
     // A turned image holds the pixels its content paints, not all that the
@@ -1451,7 +1444,7 @@ fn draws_a_part_of_a_filtered_picture_as_the_whole_shows_it() {
             height,
             pixels,
         };
-        assert!(alike(&part, &shown), "at {x}, {y}");
+        assert!(part == shown, "at {x}, {y}");
     }
 }
 
@@ -1471,9 +1464,9 @@ fn a_glyph_s_picture_holds_the_pixels_a_filter_paints() {
     // Regions of 3 and of 20 boxes a side, 72 and 480 px.
     let near = r#"x="-1" y="-1" width="3" height="3""#;
     let far = r#"x="-9.5" y="-9.5" width="20" height="20""#;
-    // Boxes, whose five of 3 reach 5 px, and recursive passes, which run
-    // on for 118 px but show in fewer.
-    for (sigma, reach) in [(2.0, 5), (1.99, 15), (0.8, 7)] {
+    // A pixel whose centre is 3,6σ from the edge of so wide a square is half
+    // a step of 8 bits, encoded as sRGB, and the blur reads on past it.
+    for (sigma, reach) in [(2.0, 7), (1.5, 5), (0.8, 3)] {
         let (picture, x, y) = draw(sigma, far, square).unwrap();
         assert!(
             Some((picture.clone(), x, y)) == draw(sigma, near, square),
@@ -1501,20 +1494,6 @@ fn a_glyph_s_picture_holds_the_pixels_a_filter_paints() {
     let clear = square.replace("#08f", "#0000");
     let (picture, ..) = draw(2.0, far, &clear).unwrap();
     assert_eq!((picture.width, picture.pixels), (1, vec![0; 4]));
-}
-
-#[test]
-fn box_blur_sizes_follow_resvg() {
-    // σ = 2: ⌊√(48/5) + 1⌋ = 4, odd 3; m = round((48 − 45 − 60 − 15) /
-    // −16), 4,5 rounded to 5, so five boxes of 3.
-    assert_eq!(crate::paint::filter::box_radii(2.0), [1; 5]);
-    assert_eq!(crate::paint::filter::box_radii(0.0), [0; 5]);
-    let r = crate::paint::filter::box_radii(10.0);
-    let variance: f64 = r
-        .iter()
-        .map(|&r| ((2 * r + 1).pow(2) - 1) as f64 / 12.0)
-        .sum();
-    assert!((variance - 100.0).abs() < 6.0, "{variance}");
 }
 
 /// Documents with the parts the design leaves out, and the same without
@@ -2236,7 +2215,7 @@ fn draws_nesting_at_its_limit_within_a_2_mib_stack() {
     // renderer's 256. A debug build's frames are the largest.
     let defs = r#"<defs><clipPath id="c"><rect width="15" height="15"/></clipPath>
         <mask id="m"><rect width="20" height="20" fill="white"/></mask>
-        <filter id="f"><feOffset dx="1"/></filter>
+        <filter id="f"><feOffset/></filter>
         <filter id="u" filterUnits="userSpaceOnUse" x="0" y="0" width="20" height="20">
           <feOffset dx="1"/></filter></defs>"#;
     let effects = r#"<g opacity="0.9" clip-path="url(#c)" mask="url(#m)" filter="url(#f)">"#;

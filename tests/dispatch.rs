@@ -66,18 +66,21 @@ fn pictures() -> Vec<(&'static str, Space, Vec<Op>)> {
     let region = [0, 0, SIZE[0] as i32, SIZE[1] as i32];
     let mut matrix = [0.1; 20];
     (matrix[0], matrix[6], matrix[12], matrix[18]) = (0.6, 0.5, 0.7, 0.8);
-    let color_matrix = Primitive {
-        kind: Kind::ColorMatrix {
-            input: Input::Source,
-            matrix,
-        },
-        subregion: region,
-        space: Space::Linear,
+    let filtered = |kinds: Vec<Kind>| {
+        let primitives = kinds.into_iter().map(|kind| Primitive {
+            kind,
+            subregion: region,
+            space: Space::Linear,
+        });
+        let filter = Filter {
+            region,
+            primitives: primitives.collect(),
+        };
+        group(Some(filter.into()), Vec::new())
     };
-    let filter = Filter {
-        region,
-        primitives: vec![color_matrix; 4],
-    };
+    let input = Input::Source;
+    let color_matrix = Kind::ColorMatrix { input, matrix };
+    let blur = |sigma| Kind::Blur { input, sigma };
     let encoded = vec![linear(Interpolation::SrgbPremultiplied)];
     let mask = vec![Op::Mask(MaskKind::Luminance), light()];
     vec![
@@ -92,10 +95,16 @@ fn pictures() -> Vec<(&'static str, Space, Vec<Op>)> {
         ("encoding sRGB values", Space::Srgb, encoded),
         ("groups", Space::Linear, group(None, Vec::new())),
         ("masks", Space::Linear, group(None, mask)),
+        ("filters", Space::Linear, filtered(vec![color_matrix; 4])),
         (
-            "filters",
+            "narrow blurs",
             Space::Linear,
-            group(Some(filter.into()), Vec::new()),
+            filtered(vec![blur([0.9, 1.7]); 4]),
+        ),
+        (
+            "wide blurs",
+            Space::Linear,
+            filtered(vec![blur([2.0, 5.0]); 4]),
         ),
     ]
 }

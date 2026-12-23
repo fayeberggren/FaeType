@@ -220,23 +220,6 @@ impl<T: Copy + Default> Plane<T> {
         &mut self.values[range]
     }
 
-    /// Keeps the values over `window` only, which lies within its own.
-    /// O(p) for the p pixels kept.
-    pub fn crop(&mut self, window: Bounds) {
-        if window == self.window || self.values.is_empty() {
-            self.window = window;
-            return;
-        }
-        let row = blocks(&window).len();
-        for (at, y) in (window.y0..window.y1).enumerate() {
-            let from = self.range(y, &window);
-            self.values.copy_within(from, at * row);
-        }
-        self.values.truncate(row * window.height());
-        self.values.shrink_to_fit();
-        self.window = window;
-    }
-
     fn range(&self, y: i32, within: &Bounds) -> Range<usize> {
         let (own, part) = (blocks(&self.window), blocks(within));
         let start = (y - self.window.y0) as usize * own.len();
@@ -258,16 +241,6 @@ impl<'a, T: Copy + Default> Row<'a, T> {
 }
 
 impl Row<'_, Block> {
-    /// The pixel at `x`, transparent outside the window. O(1).
-    #[inline(always)]
-    pub fn at(&self, x: i32) -> Pixel {
-        if self.values.is_empty() || x < self.window.x0 || x >= self.window.x1 {
-            return [0.0; 4];
-        }
-        self.block(x.div_euclid(LANES as i32))
-            .get(x.rem_euclid(LANES as i32) as usize)
-    }
-
     /// The eight pixels from `x` on, transparent outside the window. O(1).
     #[inline(always)]
     pub fn from(&self, x: i32) -> Block {

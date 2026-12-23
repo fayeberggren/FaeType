@@ -31,6 +31,13 @@ use crate::raster::{Line, SUPERSAMPLE, UNIT, line_work, push_line};
 /// a template choice: each then takes 5 to 33 instructions.
 const READING: u64 = 32;
 
+/// The widest and the tallest pixels a shape rasterises in: as wide as
+/// [`BAND`] rows, supersampled, fit the rasteriser's
+/// [`SCRATCH`](crate::raster::SCRATCH) in, and as tall as its units count in an
+/// `i32`. Only what a filter reads around a picture passes a picture's own.
+const WIDEST: usize = 2 * MAX_SIDE as usize;
+const TALLEST: usize = 1 << 20;
+
 /// One step of drawing a picture.
 #[derive(Debug)]
 pub(super) enum Step<'a> {
@@ -66,8 +73,7 @@ pub(super) struct Composite<'a> {
     pub region: Bounds,
     pub clip: Option<Coverage<'a>>,
     pub mask: Option<MaskKind>,
-    /// Where its filter runs, and the pixels the filter's images hold.
-    pub frame: Bounds,
+    /// The pixels its filter's images hold.
     pub spans: Spans,
 }
 
@@ -208,11 +214,7 @@ impl<'a> Planner<'a, '_> {
                         return Err(Error::Depth);
                     }
                     let extent = groups.next().ok_or(Error::Unbalanced)?;
-                    let open = extent.open(top, self.plan.steps.len(), self.size);
-                    let side = open.frame.width().max(open.frame.height());
-                    if group.filter.is_some() && side > MAX_SIDE as usize {
-                        return Err(Error::Size);
-                    }
+                    let open = extent.open(top, self.plan.steps.len());
                     if !open.joins {
                         self.layer(open.window, open.region)?;
                     }
@@ -276,20 +278,15 @@ impl<'a> Planner<'a, '_> {
             self.plan.steps.truncate(open.start);
             return Ok(());
         }
-        let around = match group.filter {
-            Some(_) => open.frame,
-            None => below,
-        };
         let clip = match &group.clip {
-            Some(clip) => Some(self.coverage(clip, pixels.intersect(&around), region)?),
+            Some(clip) => Some(self.coverage(clip, pixels.intersect(&below), region)?),
             None => None,
         };
         self.canvas.spend(worked(&region) * group.mode.work())?;
         if let Some(filter) = &group.filter {
-            let (spans, frame) = (&open.spans, open.frame);
             content = self
                 .canvas
-                .run_filter(filter, spans, content, frame, self.space)?;
+                .run_filter(filter, &open.spans, content, self.space)?;
         }
         self.canvas.top()?;
         self.canvas
@@ -299,7 +296,6 @@ impl<'a> Planner<'a, '_> {
             region,
             clip,
             mask: open.mask,
-            frame: open.frame,
             spans: open.spans,
         })));
         Ok(())
@@ -317,6 +313,9 @@ impl<'a> Planner<'a, '_> {
         bounds: Bounds,
         region: Bounds,
     ) -> Result<Coverage<'a>, Error> {
+        if bounds.width() > WIDEST || bounds.height() > TALLEST {
+            return Err(Error::Size);
+        }
         let left = self.canvas.left();
         let most = max_fill_work(self.size);
         let kept = self.plan.part.height() > BAND;
@@ -523,29 +522,21 @@ struct Extent<'a> {
 }
 
 impl Extent<'_> {
-    /// Its layer, opened at the step `start` in the layer `below` of a
-    /// picture drawn at `size`. O(p + i) for its filter's p primitives and
-    /// their i inputs.
-    fn open(&self, below: &Open, start: usize, size: f32) -> Open {
+    /// Its layer, opened at the step `start` in the layer `below`. O(p + i)
+    /// for its filter's p primitives and their i inputs.
+    fn open(&self, below: &Open, start: usize) -> Open {
         let mode = self.group.mode;
-        // The pixels of the layer below that are used.
-        let used = below.window;
         let clipped = |bounds: Bounds| bounds.intersect(&self.clip);
-        let frame = match &self.group.filter {
-            Some(filter) => {
-                let frame = Bounds::new(filter.frame(used.edges(), size));
-                // Nothing of it draws where its clip misses all of it.
-                if clipped(frame).is_empty() {
-                    Bounds::EMPTY
-                } else {
-                    frame
-                }
-            }
-            None => clipped(below.frame),
-        };
+        // Where its result composites, and the pixels its shapes rasterise in
+        // for that.
+        let (mut within, mut frame) = (Bounds::ALL, clipped(below.frame));
+        if let Some(filter) = &self.group.filter {
+            within = Bounds::new(filter.region);
+            frame = Bounds::new(filter.source(frame.edges()));
+        }
         let ink = self.content.intersect(&frame);
         let result = match &self.group.filter {
-            Some(filter) => filter.ink(ink, frame),
+            Some(filter) => filter.ink(ink),
             None => ink,
         };
         let changes = if mode.keeps_backdrop() {
@@ -553,7 +544,7 @@ impl Extent<'_> {
         } else {
             result.union(&self.backdrop)
         };
-        let mut region = clipped(used).intersect(&frame).intersect(&changes);
+        let mut region = clipped(below.window).intersect(&within).intersect(&changes);
         if let Some(mask) = &self.mask {
             region = region.intersect(mask);
         }
@@ -564,7 +555,7 @@ impl Extent<'_> {
         };
         let (window, spans) = match &self.group.filter {
             Some(filter) => {
-                let spans = filter.spans(ink, read, frame);
+                let spans = filter.spans(ink, read);
                 (spans.source, spans)
             }
             None => (ink.intersect(&read), Spans::default()),
@@ -703,7 +694,7 @@ fn extents<'a>(ops: &'a [Op], shapes: &[Bounds], area: Bounds) -> Vec<Extent<'a>
                     None => extent.content = ink,
                 }
                 let result = match &extent.group.filter {
-                    Some(filter) => filter.ink(extent.content, frame),
+                    Some(filter) => filter.ink(extent.content),
                     None => extent.content,
                 };
                 let mode = extent.group.mode;

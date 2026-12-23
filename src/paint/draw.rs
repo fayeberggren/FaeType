@@ -96,10 +96,9 @@ impl Drawing<'_> {
                 let mask = composite.mask.map(|kind| (kind, self.canvas.close()));
                 let mut content = self.canvas.close();
                 if let Some(filter) = &composite.group.filter {
-                    let (spans, frame) = (&composite.spans, composite.frame);
-                    content = self
-                        .canvas
-                        .run_filter(filter, spans, content, frame, self.space)?;
+                    content =
+                        self.canvas
+                            .run_filter(filter, &composite.spans, content, self.space)?;
                 }
                 let region = composite.region.intersect(&band);
                 self.cover(composite.clip.as_ref(), region);

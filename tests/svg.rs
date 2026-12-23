@@ -280,10 +280,8 @@ const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
             "filters/feColorMatrix/type=saturate",
             "filters/feColorMatrix/without-attributes",
             "filters/feComposite/with-subregion-on-input-1",
-            "filters/feGaussianBlur/complex-transform",
             "filters/feGaussianBlur/simple-case",
             "filters/feGaussianBlur/small-stdDeviation",
-            "filters/feGaussianBlur/stdDeviation-with-two-different-values",
             "filters/feGaussianBlur/stdDeviation-with-two-values",
             "filters/feGaussianBlur/stdDeviation=0-5",
             "filters/feGaussianBlur/stdDeviation=5-0",
@@ -303,10 +301,8 @@ const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
             "filters/filter/simple-case",
             "filters/filter/subregion-and-primitiveUnits=objectBoundingBox-3",
             "filters/filter/transform-on-filter",
-            "filters/filter/transform-on-shape-with-filter-region",
             "filters/filter/transform-on-shape",
             "filters/filter/unresolved-xlink-href",
-            "filters/filter/with-clip-path-and-mask",
             "filters/filter/with-clip-path",
             "filters/filter/with-mask",
             "filters/filter/with-multiple-transforms-1",
@@ -466,6 +462,25 @@ const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
         &[
             "masking/mask/recursive-on-child",
             "masking/mask/recursive-on-self",
+        ],
+    ),
+    (
+        "resvg's blurs stray from the Gaussian: they lose colour along every side of a filter's \
+         region that cuts what they blur, as if each pass of a box blur were cut to it, up to \
+         57 steps of alpha, or 94 under a skew, and are up to 25 off elsewhere, the most at \
+         shapes' edges. The renderer's are within 1 of the convolution summed directly in \
+         f64, but for up to 15 at shapes' edges, which differ before the blur",
+        Some(94),
+        &[
+            "filters/feDropShadow/hsla-color",
+            "filters/feGaussianBlur/complex-transform",
+            "filters/feGaussianBlur/stdDeviation-with-two-different-values",
+            "filters/feMerge/color-interpolation-filters=sRGB",
+            "filters/filter/in-to-invalid-2",
+            "filters/filter/on-a-thin-rect",
+            "filters/filter/region-with-stroke",
+            "filters/filter/transform-on-shape-with-filter-region",
+            "filters/filter/with-region",
         ],
     ),
     (

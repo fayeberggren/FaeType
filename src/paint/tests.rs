@@ -1839,16 +1839,11 @@ fn filters_charge_the_work_and_the_memory_they_take() {
     let two = |second| vec![flood.clone(), second];
     // For each pixel: the picture's and the group's composite; the layer's
     // and its fill's where the filter reads it; for each primitive its
-    // result's, 2 where it blends, one more an input, and a blur's passes;
-    // and one for each time it turns the flood, in sRGB-encoded values, into
-    // linear light.
+    // result's, 2 where it blends, and one more an input; and one where it
+    // turns the flood, in sRGB-encoded values, into linear light.
     let cases = [
         (vec![flood.clone()], 2 + 1 + 1),
         (vec![blur([0.0; 2])], 4 + 2),
-        (vec![blur([3.0, 2.0])], 4 + 2 + 10),
-        (vec![blur([1.5, 0.8])], 4 + 2 + 16),
-        (vec![shadow(input, [3.0, 2.0])], 4 + 2 + 10),
-        (vec![shadow(input, [1.5, 0.8])], 4 + 2 + 16),
         (two(Kind::Pass { input: last }), 2 + 1 + 2 + 1),
         (
             two(Kind::Composite {
@@ -1870,7 +1865,7 @@ fn filters_charge_the_work_and_the_memory_they_take() {
             two(Kind::Merge {
                 inputs: vec![last, input, last],
             }),
-            4 + 1 + 4 + 2,
+            4 + 1 + 4 + 1,
         ),
     ];
     for (kinds, each) in cases {
@@ -1879,24 +1874,24 @@ fn filters_charge_the_work_and_the_memory_they_take() {
         let read = plan::reading(&ops);
         assert_eq!(work, Ok(read + each * 32 * 32), "{kinds:?}");
     }
-    // Recursive passes hold their input and result, 16 bytes a pixel each,
-    // and their own 8: 64 MiB for 1.677.721 pixels, in blocks of 8.
+    // A blur counts one more for four sums, of the pixels read and of those
+    // given for each round of nine values a sum takes along y; and along x, of
+    // both in each of the rows, or the samples of 32, that y's sums take. A
+    // shadow blurs one component of the four.
+    let sums = [
+        ([3.0, 2.0], 31 * 64 + 32 * 64),
+        ([1.5, 0.8], 40 * 64 * 2 + 32 * 64),
+        ([0.8, 1.5], 49 * 64 + 32 * 64 * 2),
+    ];
+    for (sigma, sums) in sums {
+        for (kind, sums) in [(blur(sigma), sums), (shadow(input, sigma), sums / 4)] {
+            let ops = filter_ops(32, vec![kind]);
+            let work = work(&ops, area(32, 32), Space::Linear, SIZE, 0);
+            let rest = plan::reading(&ops) + (4 + 2) * 32 * 32;
+            assert_eq!(work, Ok(rest + sums), "{sigma:?}");
+        }
+    }
     let count = |side, kinds| parts(&filter_ops(side, kinds), area(side, side));
-    assert_eq!(count(1288, vec![blur([1.5, 0.8])]), Ok(1));
-    assert_eq!(count(1296, vec![blur([1.5, 0.8])]), Ok(2));
-    // Box passes hold their image, 8 pixels wide here, and eight columns of
-    // pixels and sums, 384 bytes for each of its 4.096 rows, and a sum more.
-    let mut tall = square_filter(8, vec![blur([3.0; 2])]);
-    tall.region[3] = 4096;
-    tall.primitives[0].subregion[3] = 4096;
-    let mut group = Group::new(Mode::SourceOver);
-    group.filter = Some(Arc::new(tall));
-    let ops = [Op::Push(group), fill(Paint::Solid([1.0; 4])), Op::Pop];
-    let mut surface = Surface::new(&ops, area(8, 4096), Space::Linear, SIZE).unwrap();
-    surface.images = MEMORY - 4096 * (8 * 16 + 384) - 256;
-    assert_eq!(surface.run(&ops, &mut 0, None), Ok(()));
-    surface.images += 1;
-    assert_eq!(surface.run(&ops, &mut 0, None), Err(Error::Memory));
     // A drop shadow frees its shadow: 1.024² images take 16 MiB each, and
     // each primitive of a chain holds three of them.
     let mut chain = vec![shadow(input, [0.0; 2])];
@@ -2068,7 +2063,7 @@ fn a_mode_that_clears_past_its_source_leaves_nothing_beside_a_layer() {
     }
 }
 
-/// Filters of each primitive over `region`, among them blurs of both kinds
+/// Filters of each primitive over `region`, among them narrow and wide blurs
 /// and results read from beyond the pixels they show.
 fn filters(region: [i32; 4]) -> Vec<Filter> {
     use filter::{Input, Kind, Operator};
@@ -2159,6 +2154,11 @@ fn filters(region: [i32; 4]) -> Vec<Filter> {
     let primitives = &mut filters.last_mut().expect("the filter").primitives;
     primitives[0].subregion = [3, 2, 8, 4];
     primitives[1].kind = blur(last, [9.0, 6.0]);
+    // A blur over a few rows, in another space than what reads the source as
+    // well, over all.
+    filters.push(filters[9].clone());
+    let primitives = &mut filters.last_mut().expect("the filter").primitives;
+    primitives[0].subregion = [2, 14, 20, 20];
     filters
 }
 
@@ -2212,7 +2212,7 @@ fn drawn_in(rows: usize, ops: &[Op], area: Raster, space: Space) -> Vec<u32> {
         let mut emit = |band: &Plane<Block>| {
             for y in band.window().y0..band.window().y1 {
                 let row = band.row(y);
-                bits.extend((part.x0..part.x1).flat_map(|x| row.at(x).map(f32::to_bits)));
+                bits.extend((part.x0..part.x1).flat_map(|x| row.from(x).get(0).map(f32::to_bits)));
             }
         };
         draw(&mut plan, space, &mut emit).unwrap();
@@ -2271,7 +2271,7 @@ fn a_picture_whose_filters_pass_the_memory_draws_in_parts() {
     assert_eq!(work(&nested, square, Space::Srgb, SIZE, 0), Ok(spent));
     let image = |ops, area, size| image(ops, area, size, 0, &mut 0).unwrap();
     assert!(image(&nested, square, SIZE) == image(&alone, square, SIZE));
-    // So does one with a filter that reads more rows than a side has.
+    // One whose filter reads more rows than a side may have fits.
     let mut tall = square_filter(
         8,
         vec![filter::Kind::Blur {
@@ -2282,7 +2282,7 @@ fn a_picture_whose_filters_pass_the_memory_draws_in_parts() {
     let region = [0, -99, 8, 4195];
     (tall.region, tall.primitives[0].subregion) = (region, region);
     let ops = [filtered(tall), alone[0].clone(), Op::Pop];
-    assert_eq!(parts(&ops, area(8, 4096)), Ok(2));
+    assert_eq!(parts(&ops, area(8, 4096)), Ok(1));
     // The whole counts what it read, and each half too.
     let mut surface = Surface::new(&nested, square, Space::Srgb, SIZE).unwrap();
     let mut halved = unlimited();
@@ -2356,24 +2356,34 @@ fn a_filtered_group_leaves_what_lies_past_its_region() {
 }
 
 #[test]
-fn a_filter_region_too_large_to_run_whole_draws_as_a_whole_one() {
-    // 300² pixels are more than 4 × 24² and less than 4 × 4.096².
+fn a_filter_draws_a_part_of_its_region_as_all_of_it() {
+    // A tile of 24² pixels and a picture that shows the whole region, down to
+    // the bits of each pixel.
     let region = [-140, -150, 160, 150];
+    let around = Raster {
+        x: -144,
+        y: -152,
+        width: 312,
+        height: 304,
+    };
     for filter in filters(region) {
-        assert!(!filter::runs_whole(region, 24.0) && filter::runs_whole(region, SIZE));
         for (x, y) in [(8.0, 9.0), (-7.5, 3.0), (19.25, 21.0)] {
             let ops = filtered(filter.clone(), x, y);
-            let cut = execute(&ops, area(24, 24), Space::Srgb, 24.0).unwrap();
-            let whole = execute(&ops, area(24, 24), Space::Srgb, SIZE).unwrap();
+            let all = drawn_in(304, &ops, around, Space::Srgb);
+            let rows = all.chunks_exact(312 * 4).skip(152).take(24);
+            let shown: Vec<u32> = rows
+                .flat_map(|row| &row[144 * 4..168 * 4])
+                .copied()
+                .collect();
             assert!(
-                (cut.pixels.iter().zip(&whole.pixels)).all(|(a, b)| a.abs_diff(*b) <= 1),
+                drawn_in(24, &ops, area(24, 24), Space::Srgb) == shown,
                 "{:?} at {x}, {y}",
                 filter.primitives
             );
         }
     }
-    // One over 4.096 px a side draws, whatever its size.
-    let far = 1 << 24;
+    // One of any size draws.
+    let far = i32::MAX;
     let filter = filters([-far, -far, far, far]).swap_remove(0);
     let near = filters(region).swap_remove(0);
     let draw = |filter| execute(&filtered(filter, 8.0, 9.0), area(24, 24), Space::Srgb, 24.0);
@@ -2381,52 +2391,82 @@ fn a_filter_region_too_large_to_run_whole_draws_as_a_whole_one() {
 }
 
 #[test]
-fn a_cut_recursive_blur_keeps_every_alpha_a_later_primitive_can_show() {
+fn a_blur_of_any_deviation_draws_over_any_region() {
     use filter::{Input, Kind};
-    // Opaque wherever it is, a pixel keeps its colour however faint its
-    // alpha: 70 to 94 px from the square, past where an `f32` holds one.
-    let mut opaque = [0.0; 20];
-    (opaque[0], opaque[6], opaque[12], opaque[19]) = (1.0, 1.0, 1.0, 1.0);
-    let region = [-140, -150, 160, 150];
-    for sigma in [[1.8, 1.8], [1.999, 0.7], [1.999, 0.0]] {
-        let kinds = [
-            Kind::Blur {
-                input: Input::Source,
-                sigma,
-            },
-            Kind::ColorMatrix {
-                input: Input::Result(0),
-                matrix: opaque,
-            },
-        ];
-        let mut group = Group::new(Mode::SourceOver);
-        group.filter = Some(Arc::new(Filter {
-            region,
-            primitives: kinds
-                .map(|kind| filter::Primitive {
-                    kind,
-                    subregion: region,
-                    space: Space::Srgb,
-                })
-                .to_vec(),
-        }));
-        let square = Op::Fill {
-            shape: Some(rectangle(-130.0, -45.5, -70.0, 14.5)),
-            paint: Paint::Solid([0.1, 0.5, 1.0, 1.0]),
+    let (least, most) = (i32::MIN, i32::MAX);
+    let regions = [
+        [least, least, most, most],
+        [least, 0, 1, most],
+        [most - 9, least, most, least + 9],
+        [0, 0, 24, 24],
+        [5, 5, 5, 9],
+        [9, 9, 2, 2],
+    ];
+    let odd = [
+        f64::NAN,
+        -1.0,
+        -0.0,
+        1e-30,
+        0.2,
+        1e30,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for region in regions {
+        for sigma in odd.into_iter().zip(odd.into_iter().cycle().skip(3)) {
+            for sigma in [[sigma.0, sigma.1], [sigma.1, sigma.0]] {
+                for offset in [[0; 2], [least, most], [-7, least]] {
+                    let input = Input::Source;
+                    let color = [0.1, 0.2, 0.3, 0.8];
+                    let shadow = Kind::DropShadow {
+                        input,
+                        sigma,
+                        offset,
+                        color,
+                    };
+                    let moved = Kind::Offset {
+                        input: Input::Result(0),
+                        offset,
+                    };
+                    for kinds in [vec![Kind::Blur { input, sigma }, moved], vec![shadow]] {
+                        let mut filter = square_filter(24, kinds);
+                        filter.region = region;
+                        filter
+                            .primitives
+                            .iter_mut()
+                            .for_each(|p| p.subregion = region);
+                        let ops = filtered(filter, 8.0, 9.0);
+                        let spent = work(&ops, area(24, 24), Space::Srgb, 24.0, 0);
+                        assert!(
+                            spent.is_ok(),
+                            "{region:?}, {sigma:?}, {offset:?}: {spent:?}"
+                        );
+                        execute(&ops, area(24, 24), Space::Srgb, 24.0).unwrap();
+                    }
+                }
+            }
+        }
+    }
+    // One of 0, or less, or NaN, changes nothing.
+    let drawn = |sigma| {
+        let kind = Kind::Blur {
+            input: Input::Source,
+            sigma,
         };
-        let ops = [Op::Push(group), square, Op::Pop];
-        let draw = |size| execute(&ops, area(24, 24), Space::Srgb, size).unwrap();
-        let (cut, whole) = (draw(24.0), draw(SIZE));
-        assert!(cut == whole, "σ {sigma:?}");
-        let lit = |p: &[u8]| p[2] != 0;
-        assert!(whole.pixels.chunks(4).any(lit) && !whole.pixels.chunks(4).all(lit));
+        run(
+            &filtered(square_filter(24, vec![kind]), 8.25, 9.5),
+            24,
+            24,
+            Space::Srgb,
+        )
+    };
+    for sigma in [f64::NAN, -1.0, -0.0, 1e-30, 0.01] {
+        assert_eq!(drawn([sigma; 2]), drawn([0.0; 2]), "{sigma}");
     }
 }
 
 #[test]
-fn a_filter_runs_whole_only_where_its_images_fit_the_memory() {
-    let square = |side| filter::runs_whole([0, 0, side, side], SIZE);
-    assert!(square(904) && !square(905));
+fn a_filtered_page_larger_than_its_picture_draws() {
     // Whole, the 2.040² pixels around a page of 1.700 would take 20 times
     // 16 MiB; one of its quarters draws.
     let mut filter = square_filter(

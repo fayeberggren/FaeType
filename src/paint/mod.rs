@@ -8,9 +8,9 @@
 //! transparent layer until the matching pop composites it onto the layer
 //! below with its opacity, its [`Mode`], its clip, and an optional mask,
 //! whose content an [`Op::Mask`] starts. A group with a [`Filter`] draws
-//! within the filter's region, or the part of a large one that the
-//! picture shows ([`filter`]), whatever its parent's extent, and its
-//! content is replaced by the filter's result first. Opacity
+//! where the filter's region is and its result reads it ([`filter`]),
+//! whatever its parent's extent, and its content is replaced by the
+//! filter's result first. Opacity
 //! multiplies the group's content; the clip's coverage and the mask's
 //! values limit where the composite takes effect, blending the backdrop
 //! toward the composited result, so outside the clip even a clearing mode
@@ -26,18 +26,20 @@
 //! picture is written in the atlas encoding ([`Picture`]).
 //!
 //! Limits: groups nest at most [`MAX_DEPTH`] deep; a picture is at most
-//! [`MAX_SIDE`] pixels a side, so every layer is too; and the layers alive
-//! at once and the decoded images the ops draw total at most [`MEMORY`]
-//! bytes, the picture's own surface not counted, nor as much of the surface
-//! of an image drawn for it ([`execute_image`]), in each of the at most 64
-//! parts it draws in ([`execute`]); each fill's and clip's coverage takes at
-//! most [`max_fill_work`] of the size the caller draws at; and the picture
-//! takes at most [`max_work`] of that size in pixel operations, its own
-//! surface's pixels among them.
+//! [`MAX_SIDE`] pixels a side, so every layer is too, but that a filter reads
+//! shapes up to twice as wide around it; and the layers alive at once and the
+//! decoded images the ops draw total at most [`MEMORY`] bytes, the picture's
+//! own surface not counted, nor as much of the surface of an image drawn for
+//! it ([`execute_image`]), in each of the at most 64 parts it draws in
+//! ([`execute`]); each fill's and clip's coverage takes at most
+//! [`max_fill_work`] of the size the caller draws at; and the picture takes at
+//! most [`max_work`] of that size in pixel operations, its own surface's
+//! pixels among them.
 //! Passing a limit abandons the picture with an [`Error`], which the
 //! caller maps to its fallback. Cost O(ops × covered pixels).
 
 pub mod blend;
+mod blur;
 mod canvas;
 mod draw;
 pub mod filter;
@@ -333,7 +335,8 @@ pub enum Op {
 /// Why a picture was abandoned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The picture passes [`MAX_SIDE`] pixels a side.
+    /// The picture passes [`MAX_SIDE`] pixels a side, or a shape that a filter
+    /// reads around it twice as many across.
     Size,
     /// Groups nest deeper than [`MAX_DEPTH`].
     Depth,
@@ -351,7 +354,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Error::Size => "picture larger than 4.096 pixels a side",
+            Error::Size => "picture over 4.096 pixels a side, or its filters' input over 8.192",
             Error::Depth => "groups nested deeper than 64",
             Error::Memory => "picture layers and images over 64 MiB",
             Error::Work => "picture over its pixel-operation limit",
@@ -518,12 +521,11 @@ pub fn fill_work(ops: &[Op], area: Raster) -> u64 {
 /// `space`, each fill's and clip's coverage within [`max_fill_work`] of
 /// `size`, the size it draws at: the pixels per em of a glyph's picture,
 /// or the longer side of the area another draws in; and the picture, its
-/// area's pixels first, within [`max_work`] of it. A filter region too
-/// large for `size` runs over a part of it, whose result may round
-/// otherwise ([`filter`]). Where its layers would pass [`MEMORY`], it draws
-/// in parts of whole rows. O(ops × covered pixels), and for each part
-/// more, O(n + p + l) for n ops and their shapes' p points and l lines, and
-/// the rows its filters read again.
+/// area's pixels first, within [`max_work`] of it. Where its layers would
+/// pass [`MEMORY`], it draws in parts of whole rows, which come out alike.
+/// O(ops × covered pixels), and for each part more, O(n + p + l) for n ops
+/// and their shapes' p points and l lines, and the rows its filters read
+/// again.
 pub fn execute(ops: &[Op], area: Raster, space: Space, size: f32) -> Result<Picture, Error> {
     execute_spent(ops, area, space, size, &mut 0)
 }
@@ -665,8 +667,8 @@ impl Surface {
     }
 
     /// [`Self::run`], over all of its rows or, while [`MEMORY`] does not
-    /// hold what drawing them takes, or a side what its filters read, in
-    /// halves. Reading the ops counts each time ([`plan::reading`]).
+    /// hold what drawing them takes, in halves. Reading the ops counts each
+    /// time ([`plan::reading`]).
     fn parts(
         &self,
         ops: &[Op],
@@ -679,7 +681,7 @@ impl Surface {
             canvas.spend(reading)?;
             let before = canvas.spent;
             let mut plan = match Plan::new(ops, self, part, canvas) {
-                Err(Error::Memory | Error::Size) if halvings > 0 && part.height() > 1 => {
+                Err(Error::Memory) if halvings > 0 && part.height() > 1 => {
                     canvas.spent = before;
                     let [top, bottom] = part.halves();
                     left.extend([bottom, top].map(|half| (half, halvings - 1)));
