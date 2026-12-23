@@ -1,5 +1,36 @@
-//! The shaper: turns a run of text into placed glyphs, for every script. Here
-//! stand the types that more than one of its parts names.
+//! The shaper: turns a run of text into placed glyphs, for every script.
+//! `docs/shaping/` holds its rules, which comments here cite by the file and
+//! the section or the number, and `docs/design.md`, Shaping, its structure.
+//! Here stand the types that more than one of its parts names.
+//!
+//! # What holds for every run
+//!
+//! [`shape`] can't fail: any face, text and features give a result. The same
+//! arguments give the same one on every thread, whatever was shaped before.
+//! Only a run that spends its work may come out otherwise (W5 of `engine.md`).
+//!
+//! The glyphs of a [`ShapedRun`] stand in the order of the page, left to right.
+//! Adjacent glyphs of one cluster belong together, and the cluster's characters
+//! reach to the start of the next one. The first characters of a run may have no
+//! glyph.
+//!
+//! # Breaking lines
+//!
+//! A line can begin at a cluster without the flag
+//! [`ShapedGlyph::unsafe_to_break`]: the run up to it and the run from it, of
+//! the same [`Run::text`], give the same glyphs, advances and offsets as the
+//! whole one. The first cluster's flag says nothing, and features for ranges
+//! don't count here. The two pieces can still differ from the whole
+//!
+//! - in a run against its script, whose direction depends on all its letters
+//!   and digits (`run.md`, Directions);
+//! - where a subtable of `morx` acts only because of a glyph elsewhere in the
+//!   run (R4 of `apple.md`);
+//! - where a rule changes a glyph behind its input, after it has deleted one of
+//!   the input (N5 of `engine.md`);
+//! - where the table `kern` finds a mark at the start of a piece (Q3 of
+//!   `engine.md`);
+//! - in a run that spends its work.
 
 // Some of it waits for the parts of the scripts, and for what a face keeps.
 #![allow(dead_code)]
@@ -46,7 +77,8 @@ use crate::tables::Tag;
 use crate::tables::layout::{Gdef, coverage, flag, glyph_class};
 use crate::unicode::props::Script;
 
-/// The characters on each side of a run that its glyphs can depend on.
+/// The characters on each side of a run that its glyphs can depend on. None
+/// farther away counts.
 pub const CONTEXT: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -56,12 +88,14 @@ pub enum Direction {
 }
 
 /// A feature set to `value`: 0 is off, and any other is on or picks an
-/// alternate.
+/// alternate. A tag can be asked for more than once, or be one that no font has
+/// (`run.md`, What a caller asks for).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Feature {
     pub tag: Tag,
     pub value: u32,
-    /// Bytes from the run's start, or `None` for the whole run.
+    /// Bytes from the run's start, or `None` for the whole run. A range that
+    /// happens to cover the run is a range all the same.
     pub range: Option<Range<u32>>,
 }
 
@@ -79,31 +113,38 @@ impl Feature {
 /// A run of text in one script, language and direction.
 #[derive(Clone, Debug)]
 pub struct Run<'a> {
-    /// The run with the text around it.
+    /// The run with the text around it, such as its whole paragraph.
     pub text: &'a str,
-    /// The run's bytes in `text`, on character boundaries.
+    /// The run's bytes in `text`, on character boundaries. From 0 on, the run
+    /// begins the text, so that a mark there gets a dotted circle. A range that
+    /// `text` doesn't have gives no glyphs.
     pub range: Range<usize>,
+    /// The one of its letters. The caller gives Common and Inherited characters
+    /// to the script around them.
     pub script: Script,
-    /// A BCP 47 tag, or nothing.
+    /// A BCP 47 tag, which may be malformed, or nothing.
     pub language: &'a str,
     /// The direction that the text is read in.
     pub direction: Direction,
-    /// Pixels per em for device tables, 0 for none.
+    /// Pixels per em, which only a font's device tables use. At 0 none counts.
     pub size: u16,
 }
 
 /// A glyph of the result, in font units, y upwards.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShapedGlyph {
+    /// One that the font lacks has the advance 0.
     pub glyph: u16,
     /// Bytes from the run's start to the first character of its cluster.
     pub cluster: u32,
     pub x_advance: i32,
+    /// Always 0.
     pub y_advance: i32,
     pub x_offset: i32,
     pub y_offset: i32,
     /// Whether the text can't be cut before its cluster and its halves shaped
-    /// alone.
+    /// alone ([Breaking lines](self#breaking-lines)). It is the same for all
+    /// glyphs of a cluster.
     pub unsafe_to_break: bool,
 }
 
@@ -432,7 +473,7 @@ struct Layout<'a> {
     lookups: &'a Lookups,
 }
 
-/// The shapers of `shaping.md`, step 3.
+/// The shapers of `run.md`, Which shaper.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Shaper {
     Default,

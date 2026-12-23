@@ -35,7 +35,7 @@ pub struct ShapedRun {
 
 /// Shapes `run` with the caller's `features`. O(characters × lookups that can
 /// begin at them), but for what the rules of the font cost, which
-/// [`Work`] bounds.
+/// the run's budget bounds (`engine.md`, 13).
 pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> ShapedRun {
     let face = instance.face();
     let characters = run.text.get(run.range.clone()).unwrap_or("").chars();
