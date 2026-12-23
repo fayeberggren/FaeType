@@ -705,18 +705,14 @@ fn is_block(properties: &Properties) -> bool {
 /// there is one between each two parts or each two characters, kept in
 /// order and within the advance. O(texts).
 fn by_carets(texts: &[&str], carets: &[f32], advance: f32) -> Option<Vec<f32>> {
-    let characters = |text: &&str| text.chars().count();
-    let each_character = carets.len() + 1 == texts.iter().map(characters).sum();
-    if !(advance > 0.0 && (each_character || carets.len() + 1 == texts.len())) {
+    let by_part = carets.len() + 1 == texts.len();
+    let carets_of = |text: &&str| if by_part { 1 } else { text.chars().count() };
+    if !(advance > 0.0 && carets.len() + 1 == texts.iter().map(carets_of).sum()) {
         return None;
     }
     let (mut count, mut least) = (0, 0.0);
     let end = |text: &&str| {
-        count += if carets.len() + 1 == texts.len() {
-            1
-        } else {
-            characters(text)
-        };
+        count += carets_of(text);
         least = carets[count - 1].clamp(least, advance);
         least
     };
