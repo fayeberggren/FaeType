@@ -37,6 +37,7 @@
 #![allow(dead_code)]
 
 mod apple;
+mod around;
 mod beside;
 mod cache;
 mod check;
@@ -71,6 +72,7 @@ pub(crate) use self::run::Kept;
 pub use self::run::{ShapedRun, shape, shape_holding};
 pub use self::tags::{native_direction, own_shaper, script_tags};
 
+use self::around::Line;
 use self::held::Held;
 use self::kern::Kerning;
 use self::position::Links;
@@ -404,9 +406,10 @@ struct Tried {
 }
 
 /// The farthest thing that a try asked for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum Saw {
     /// The glyph itself.
+    #[default]
     First,
     /// The record directly behind it, or that there is none.
     Next,
@@ -724,6 +727,8 @@ struct Job<'a> {
     drawn: u32,
     /// The input of the rule at work, behind that of the rules that called it.
     taken: Vec<Place>,
+    /// What stands around the glyph of the try at work, for each side of a rule.
+    lines: [Line; 3],
     /// The result: from the start of placing on, a glyph for each record, in
     /// the same order.
     placed: Vec<ShapedGlyph>,
@@ -770,6 +775,7 @@ impl<'a> Job<'a> {
             entry: 0,
             drawn: 1,
             taken: Vec::new(),
+            lines: Default::default(),
             placed: Vec::new(),
             links: Links::new(work),
             scratch,

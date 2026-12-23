@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 
+use super::around::Line;
 use super::compare::Rules;
 use super::position::position;
 use super::substitute::substitute;
@@ -27,6 +28,7 @@ pub(super) fn try_at(
     if level == 0 && open.view.passes(&job.row[place]) {
         return tried;
     }
+    job.lines.iter_mut().for_each(Line::forget);
     for at in 0..only.map_or(open.subtables.len(), <[u16]>::len) {
         if !job.work.charge(1) {
             break;

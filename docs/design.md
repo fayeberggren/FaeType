@@ -590,6 +590,12 @@ than a try:
   subtable begins at: 256 and 64 bits, by the last bits of the glyph's number.
   Only a glyph that both let through is searched in the subtable's coverage.
 
+A contextual lookup can hold a rule for each distance at which some glyph may
+stand, each in a subtable of its own, and Duployan's do. So a try finds the
+glyphs around its own once, for all rules of all subtables, each with the last
+answer of a class table or a coverage about it. A rule that asks what the one
+before it asked costs one comparison for each glyph.
+
 Entries whose matches stay inside syllables run syllable by syllable: all of
 them over the first one, then all over the next. The result is that of whole
 passes, since no match leaves its syllable.

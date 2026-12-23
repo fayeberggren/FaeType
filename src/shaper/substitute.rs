@@ -266,6 +266,7 @@ pub(super) mod tests {
     /// Tries a subtable at the glyph at `place`, the first one it covers.
     fn tried(job: &mut Job, kind: u8, flags: u16, data: &[u8], place: Place) -> Tried {
         let view = input(job, flags);
+        job.lines.iter_mut().for_each(Line::forget);
         substitute(job, &view, kind, data, 0, place)
     }
 

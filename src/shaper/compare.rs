@@ -1,12 +1,13 @@
 //! Rules: what a ligature, a context or a reverse chain asks of the glyphs
 //! around the one that it begins at, and whether they are there.
 
-use std::mem::take;
 use std::ops::RangeInclusive;
 
+use super::around::{Around, Met, Name};
+use super::row::Row;
 use super::work::Work;
 use super::{Form, Job, Place, Saw, Seen, View};
-use crate::tables::layout::{class, coverage};
+use crate::tables::layout::class;
 use crate::tables::{from, slice, word};
 
 /// Where the glyphs stand that a rule asks for besides its first one.
@@ -27,37 +28,14 @@ pub(super) enum By<'a> {
     Coverage(&'a [u8]),
 }
 
-/// A glyph as the numbers of a side name it, looked up once for all rules that
-/// ask for it.
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Name<'a> {
-    Number(u16),
-    In(&'a [u8], u16),
-    /// None names it: it isn't there, or not to be taken.
-    Nothing,
-    /// It may be stepped over, so it ends no rule.
-    Any,
-}
-
 impl<'a> By<'a> {
-    /// O(log classes).
-    pub fn name(self, glyph: u16) -> Name<'a> {
+    /// The table that says whether `number` asks for a glyph, an empty one if none
+    /// is needed.
+    pub fn table(self, number: u16) -> &'a [u8] {
         match self {
-            By::Glyph => Name::Number(glyph),
-            By::Class(classes) => Name::Number(class(classes, glyph)),
-            By::Coverage(subtable) => Name::In(subtable, glyph),
-        }
-    }
-}
-
-impl Name<'_> {
-    /// Whether `number` asks for the glyph. O(1), by coverage O(log glyphs).
-    pub fn fits(self, number: u16) -> bool {
-        match self {
-            Name::Number(name) => name == number,
-            Name::In(subtable, glyph) => coverage(table(subtable, number), glyph).is_some(),
-            Name::Nothing => false,
-            Name::Any => true,
+            By::Glyph => &[],
+            By::Class(classes) => classes,
+            By::Coverage(subtable) => table(subtable, number),
         }
     }
 }
@@ -246,10 +224,10 @@ impl<'a> Rules<'a> {
     }
 
     /// Whether a rule has its first glyph and then exactly `others` as its input.
-    /// O(rules + others × log glyphs covered).
+    /// O(rules + others × log glyphs of the tables asked).
     pub fn form(&self, work: &Work, others: &[u16]) -> Form {
         let by = self.by[Side::Input as usize];
-        let names: Vec<_> = others.iter().map(|&glyph| by.name(glyph)).collect();
+        let mut names: Vec<_> = others.iter().map(|&glyph| Name::new(glyph)).collect();
         let mut form = Form::None;
         for at in 0..self.len() {
             if form == Form::Alone || !work.charge(1) {
@@ -260,7 +238,9 @@ impl<'a> Rules<'a> {
             };
             let input = numbers(rule.numbers(Side::Input));
             if input.len() == names.len()
-                && input.zip(&names).all(|(number, name)| name.fits(number))
+                && input
+                    .zip(&mut names)
+                    .all(|(number, name)| name.fits(by, number, work))
             {
                 let around = [Side::Backtrack, Side::Lookahead].map(|side| rule.numbers(side));
                 form = form.max(match around {
@@ -273,60 +253,51 @@ impl<'a> Rules<'a> {
     }
 
     /// The first rule that fits around the glyph at `first`, for a lookup with
-    /// this `input`, and the farthest thing asked for. The places of its input then stand at the
-    /// end of [`Job::taken`], for the caller to take off. No rule fits once the
-    /// work is spent.
+    /// this `input`, and the farthest thing asked for. The places of its input
+    /// then stand at the end of [`Job::taken`], for the caller to take off. No
+    /// rule fits once the work is spent.
     ///
-    /// The nearest glyph behind is looked up once and ends most rules with one
-    /// comparison: O(rules), and for those left O(numbers × log glyphs + glyphs
-    /// stepped over).
+    /// The nearest glyph behind ends most rules with one comparison: O(rules), and
+    /// for those left O(numbers), what [`Name::fits`] and the searches cost that
+    /// no rule of the try has asked for yet, and all searches where a glyph may be
+    /// stepped over.
     pub fn first_fit(&self, job: &mut Job, input: &View, first: Place) -> (Option<Fit<'a>>, Saw) {
-        let mut taken = take(&mut job.taken);
-        let found = self.find(job, input, first, &mut taken);
-        job.taken = taken;
-        found
-    }
-
-    fn find(
-        &self,
-        job: &Job,
-        input: &View,
-        first: Place,
-        taken: &mut Vec<Place>,
-    ) -> (Option<Fit<'a>>, Saw) {
-        let around = job.around(input);
-        let views = [&around, input, &around];
-        // The nearest glyph as input, and as what stands behind it.
-        let mut nearest = [None, None];
+        let outside = job.around(input);
+        let substitutes = job.entry < job.recipe.placing;
+        let taken = &mut job.taken;
+        let mut around = Around {
+            row: &job.row,
+            work: job.work,
+            views: [&outside, input, &outside],
+            lines: &mut job.lines,
+        };
         let (mut at, mut saw) = (0, Saw::First);
-        while at < self.len() && job.work.charge(1) {
+        while at < self.len() && around.work.charge(1) {
             let rule = self.get(at);
             at += 1;
             let Some(rule) = rule else {
                 continue;
             };
             if let Some((side, number)) = rule.asks(1) {
-                let (view, by) = (views[side as usize], self.by[side as usize]);
-                let nearest = &mut nearest[usize::from(side == Side::Lookahead)];
-                let (name, looked) = *nearest.get_or_insert_with(|| {
-                    let seen = job.row.next(first, view);
-                    let name = match seen {
-                        Seen::At { may_pass: true, .. } => Name::Any,
-                        _ => (seen.taken())
-                            .map_or(Name::Nothing, |place| by.name(job.row[place].glyph)),
-                    };
-                    (name, job.row.saw(first, view, seen))
-                });
-                saw = saw.max(looked);
-                if !name.fits(number) {
-                    at = self.pass_over(at, side, name, job.work);
+                let (by, work) = (self.by[side as usize], around.work);
+                let (fits, name) = match around.met(side, first, 0) {
+                    Met::One(_, name, may_pass) => (
+                        name.fits(by, number, work) || may_pass,
+                        Some(name.number(by)),
+                    ),
+                    Met::Nothing => (false, None),
+                    Met::Off => (true, None),
+                };
+                saw = saw.max(around.saw(side));
+                if !fits {
+                    at = self.pass_over(at, side, name, work);
                     continue;
                 }
                 saw = Saw::More;
             } else if rule.asks(-1).is_some() {
                 saw = Saw::More;
             }
-            if let Some(places) = self.fits(job, views, &rule, first, taken) {
+            if let Some(places) = self.fits(&mut around, substitutes, &rule, first, taken) {
                 return (Some((rule, places)), saw);
             }
         }
@@ -334,14 +305,14 @@ impl<'a> Rules<'a> {
     }
 
     /// The first rule from `at` on that doesn't ask for another nearest glyph on
-    /// `side` than `name`. A loop of its own, as most rules of a long list end
-    /// here. O(rules passed over), by coverage × log glyphs.
+    /// `side` than the one with this `name`, if there is one. A loop of its own, as
+    /// most rules of a long list end here. O(rules passed over).
     #[inline(never)]
-    fn pass_over(&self, mut at: usize, side: Side, name: Name, work: &Work) -> usize {
+    fn pass_over(&self, mut at: usize, side: Side, name: Option<u16>, work: &Work) -> usize {
         while at < self.len()
             && let Some((asked, number)) = self.get(at).and_then(|rule| rule.asks(1))
             && asked == side
-            && !name.fits(number)
+            && name != Some(number)
             && work.charge(1)
         {
             at += 1;
@@ -353,29 +324,31 @@ impl<'a> Rules<'a> {
     /// [`Rules::first_fit`].
     fn fits(
         &self,
-        job: &Job,
-        views: [&View; 3],
+        around: &mut Around,
+        substitutes: bool,
         rule: &Rule,
         first: Place,
         taken: &mut Vec<Place>,
     ) -> Option<RangeInclusive<Place>> {
         let start = taken.len();
         taken.push(first);
-        let mut skips = None;
-        let last = self.reach(job, views, rule, Side::Input, first, |place| {
+        let mut skipped = None;
+        let (row, work, input) = (around.row, around.work, around.views[Side::Input as usize]);
+        let last = self.reach(around, rule, Side::Input, first, |place| {
             taken.push(place);
-            let (home, other) = (job.row[first].home, job.row[place].home);
+            let (home, other) = (row[first].home, row[place].home);
             if home.is_home() {
                 // L3.
-                home == other || *skips.get_or_insert_with(|| skips_ligature(job, first, views[1]))
+                let skips = || substitutes && skips_ligature(row, first, input, work);
+                home == other || *skipped.get_or_insert_with(skips)
             } else {
                 // L4.
                 !other.is_home() || home.ligature == other.ligature
             }
         });
         let places = last.and_then(|last| {
-            let end = self.reach(job, views, rule, Side::Lookahead, last, |_| true)?;
-            let start = self.reach(job, views, rule, Side::Backtrack, first, |_| true)?;
+            let end = self.reach(around, rule, Side::Lookahead, last, |_| true)?;
+            let start = self.reach(around, rule, Side::Backtrack, first, |_| true)?;
             Some(start..=end)
         });
         if places.is_none() {
@@ -384,25 +357,45 @@ impl<'a> Rules<'a> {
         places
     }
 
-    /// The last glyph that a side of `rule` takes from `place` on, for each
-    /// number the nearest that fits, if only skippable ones stand between (S4,
-    /// S5). `None` if a number finds none or `take` refuses one.
-    /// O(numbers × log glyphs + glyphs stepped over).
+    /// The last glyph that a side of `rule` takes from `from` on, for each number
+    /// the nearest that fits, if only skippable ones stand between (S4, S5).
+    /// `None` if a number finds none or `take` refuses one. As
+    /// [`Rules::first_fit`] for one rule.
     fn reach(
         &self,
-        job: &Job,
-        views: [&View; 3],
+        around: &mut Around,
         rule: &Rule,
         side: Side,
-        mut place: Place,
+        from: Place,
         mut take: impl FnMut(Place) -> bool,
     ) -> Option<Place> {
-        let (view, by) = (views[side as usize], self.by[side as usize]);
-        for number in numbers(rule.numbers(side)) {
-            loop {
+        let by = self.by[side as usize];
+        let (row, work, view) = (around.row, around.work, around.views[side as usize]);
+        let mut place = from;
+        // Whether a number has passed over a glyph that others take, so that all
+        // behind it search.
+        let mut strays = false;
+        for (distance, number) in numbers(rule.numbers(side)).enumerate() {
+            work.pass(1);
+            strays = strays
+                || match around.met(side, from, distance) {
+                    Met::One(next, name, may_pass) => {
+                        if name.fits(by, number, work) {
+                            place = Some(next).filter(|&next| take(next))?;
+                            continue;
+                        }
+                        may_pass
+                    }
+                    Met::Nothing => false,
+                    Met::Off => true,
+                };
+            if !strays {
+                return None;
+            }
+            let found = loop {
                 let seen = match side {
-                    Side::Backtrack => job.row.before(place, view),
-                    _ => job.row.next(place, view),
+                    Side::Backtrack => row.before(place, view),
+                    _ => row.next(place, view),
                 };
                 let Seen::At {
                     place: at,
@@ -410,19 +403,17 @@ impl<'a> Rules<'a> {
                     on,
                 } = seen
                 else {
-                    return None;
+                    break None;
                 };
                 place = at;
-                if on && by.name(job.row[place].glyph).fits(number) {
-                    if !take(place) {
-                        return None;
-                    }
-                    break;
+                if on && Name::new(row[at].glyph).fits(by, number, work) {
+                    break Some(at);
                 }
                 if !may_pass {
-                    return None;
+                    break None;
                 }
-            }
+            };
+            place = found.filter(|&place| take(place))?;
         }
         Some(place)
     }
@@ -430,15 +421,14 @@ impl<'a> Rules<'a> {
 
 /// Whether the flags of a lookup of `GSUB` step over the ligature that the glyph
 /// at `place` is at home in (L3). O(glyphs at home there before it).
-fn skips_ligature(job: &Job, place: Place, view: &View) -> bool {
-    let ligature = job.row[place].home.ligature;
-    job.entry < job.recipe.placing
-        && (0..place)
-            .rev()
-            .map(|before| &job.row[before])
-            .take_while(|record| job.work.charge(1) && record.home.ligature == ligature)
-            .find(|record| record.home.is_ligature())
-            .is_some_and(|record| view.passes(record))
+fn skips_ligature(row: &Row, place: Place, view: &View, work: &Work) -> bool {
+    let ligature = row[place].home.ligature;
+    (0..place)
+        .rev()
+        .map(|before| &row[before])
+        .take_while(|record| work.charge(1) && record.home.ligature == ligature)
+        .find(|record| record.home.is_ligature())
+        .is_some_and(|record| view.passes(record))
 }
 
 /// The table at `offset` of `data`, an empty one if that is null.
@@ -488,6 +478,7 @@ pub(super) mod tests {
     use crate::shaper::substitute::tests::{array, at_work, input, listing};
     use crate::shaper::*;
     use crate::tables::layout::flag;
+    use crate::tables::layout::tests::coverage1;
 
     pub fn words(numbers: &[u16]) -> Vec<u8> {
         numbers
@@ -604,7 +595,7 @@ pub(super) mod tests {
                     let listed = Rules::context(&set, true, 0, 97);
                     let input = input(job, flags);
                     let (fit, saw) = listed.first_fit(job, &input, first);
-                    let fit = fit.map(|(_, places)| (places, take(&mut job.taken)));
+                    let fit = fit.map(|(_, places)| (places, std::mem::take(&mut job.taken)));
                     let expected = rules.iter().find_map(|[backtrack, input, lookahead]| {
                         let mut taken = vec![first];
                         taken.extend(slowly(&job.row, first, input, 1, flags)?);
@@ -634,5 +625,106 @@ pub(super) mod tests {
             );
         }
         assert!(fits > 200, "{fits}");
+    }
+
+    /// Chained contexts of one rule each, whose sides ask for these of
+    /// `coverages`, and where each begins. The first one has their first glyph.
+    fn by_coverage(rules: &[[Vec<usize>; 3]], coverages: &[Vec<u8>]) -> (Vec<u8>, Vec<usize>) {
+        let bytes = |rule: &[Vec<usize>; 3]| 12 + 2 * rule.iter().map(Vec::len).sum::<usize>();
+        let mut end: usize = rules.iter().map(bytes).sum();
+        let mut stands = Vec::new();
+        for coverage in coverages {
+            stands.push(end);
+            end += coverage.len();
+        }
+        let (mut data, mut starts) = (Vec::new(), Vec::new());
+        for [backtrack, input, lookahead] in rules {
+            let start = data.len();
+            let offset = |&coverage: &usize| (stands[coverage] - start) as u16;
+            let mut subtable = vec![3, backtrack.len() as u16];
+            subtable.extend(backtrack.iter().map(offset));
+            subtable.extend([input.len() as u16 + 1, offset(&0)]);
+            subtable.extend(input.iter().map(offset));
+            subtable.push(lookahead.len() as u16);
+            subtable.extend(lookahead.iter().map(offset));
+            subtable.push(0);
+            data.extend(words(&subtable));
+            starts.push(start);
+        }
+        data.extend(coverages.concat());
+        (data, starts)
+    }
+
+    #[test]
+    fn a_subtable_finds_what_it_would_without_those_before_it() {
+        let mut random = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut some = |most: u64, end: u64| -> Vec<usize> {
+            let mut below = |end: u64| {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                (random % end) as usize
+            };
+            (0..below(most + 1)).map(|_| below(end)).collect()
+        };
+        let coverages = ["a", "b", "ab", "m", "+bm", "+"].map(|glyphs| {
+            let glyphs: Vec<_> = glyphs.bytes().map(u16::from).collect();
+            coverage1(&glyphs)
+        });
+        let work = Work::of_run(100_000);
+        let mut fits = 0;
+        for round in 0..2000 {
+            let rules: Vec<_> = (0..6)
+                .map(|_| [4, 2, 3].map(|most| some(most, 6)))
+                .collect();
+            let (data, starts) = by_coverage(&rules, &coverages);
+            let [before, behind] = [7, 7].map(|most| -> String {
+                let glyphs = some(most, 7).into_iter();
+                glyphs.map(|at| char::from(b"aabmm+|"[at])).collect()
+            });
+            let first = before.bytes().filter(|&byte| byte != b'|').count();
+            at_work(&format!("{before}a{behind}"), &work, |job| {
+                let input = input(job, [0, flag::IGNORE_MARKS][round % 2]);
+                let mut find = |forget: bool| -> Vec<_> {
+                    let find = |&start: &usize| {
+                        if forget {
+                            job.lines.iter_mut().for_each(Line::forget);
+                        }
+                        let rules = Rules::context(&data[start..], true, 0, 97);
+                        let (fit, saw) = rules.first_fit(job, &input, first);
+                        (fit.map(|fit| fit.1), saw, std::mem::take(&mut job.taken))
+                    };
+                    starts.iter().map(find).collect()
+                };
+                let alone = find(true);
+                fits += alone.iter().filter(|found| found.0.is_some()).count();
+                assert_eq!(
+                    find(false),
+                    alone,
+                    "{rules:?} at {first} of {before}a{behind}"
+                );
+            });
+        }
+        assert!(fits > 400, "{fits}");
+    }
+
+    #[test]
+    fn a_rule_asks_what_the_one_before_it_asked_for_the_price_of_a_comparison() {
+        let coverages = ["a", "m", "b"].map(|glyph| coverage1(&[glyph.as_bytes()[0].into()]));
+        let rule = [vec![1, 1, 1, 2], vec![], vec![2]];
+        let (data, starts) = by_coverage(&[rule.clone(), rule], &coverages);
+        let work = Work::of_run(1);
+        at_work("ammmab", &work, |job| {
+            let input = input(job, 0);
+            let costs = [0, 1].map(|at| {
+                let rules = Rules::context(&data[starts[at]..], true, 0, 97);
+                let before = work.left();
+                assert!(rules.first_fit(job, &input, 4).0.is_none());
+                before - work.left()
+            });
+            // The rule, and its five numbers. Before that, a look at each glyph and
+            // a question to each coverage too.
+            assert_eq!(costs, [16 + 5 + 5 + 5, 16 + 5]);
+        });
     }
 }
