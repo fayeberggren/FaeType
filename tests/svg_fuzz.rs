@@ -4,12 +4,12 @@
 //! it, with a generator seeded by the iteration, then parses it and draws
 //! it at a random transform into a 64 × 64 picture. A document must parse
 //! or be rejected, and draw or be abandoned, without panicking, a picture
-//! must have its requested size, and the shapes of a document that draws
-//! must be listed; the suite prints how many of the
-//! mutated documents drew. The seeds are the documents
-//! below, which exercise every feature, and, when `tools/fetch-data.sh`
-//! has fetched them, resvg's test documents of at most 16 KiB. A failure
-//! prints the iteration, which reproduces its input.
+//! must have its requested size and come out alike in the form an atlas
+//! keeps, and the shapes of a document that draws must be listed; the suite
+//! prints how many of the mutated documents drew. The seeds are the
+//! documents below, which exercise every feature, and, when
+//! `tools/fetch-data.sh` has fetched them, resvg's test documents of at most
+//! 16 KiB. A failure prints the iteration, which reproduces its input.
 
 mod common;
 
@@ -241,8 +241,9 @@ fn corpus(dir: &Path) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Parses and draws `input` at a transform `random` picks, and lists its
-/// shapes, returning whether it drew. O(the document's drawing).
+/// Parses and draws `input` at a transform `random` picks, as a picture and in
+/// the form an atlas keeps, and lists its shapes, returning whether it drew.
+/// O(the document's drawing).
 fn check(input: &[u8], random: &mut Random) -> bool {
     let Ok(document) = SvgDocument::parse(input, &Limits::DEFAULT) else {
         return false;
@@ -260,14 +261,24 @@ fn check(input: &[u8], random: &mut Random) -> bool {
         height: 64,
     };
     let shapes = document.shapes(&transform);
+    let image = document.image(&transform, area);
     match document.render(&transform, area) {
         Ok(picture) => {
             assert!(shapes.is_ok(), "{shapes:?}");
             assert_eq!((picture.width, picture.height), (64, 64));
             assert_eq!(picture.pixels.len(), 64 * 64 * 4);
+            let (image, color) = image.unwrap();
+            let pixels = match color {
+                Some(_) => picture.pixels.into_iter().skip(3).step_by(4).collect(),
+                None => picture.pixels,
+            };
+            assert!(image.pixels == pixels, "{color:?}");
             true
         }
-        Err(_) => false,
+        Err(error) => {
+            assert_eq!(image.unwrap_err(), error);
+            false
+        }
     }
 }
 
