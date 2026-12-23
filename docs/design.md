@@ -601,7 +601,7 @@ outlines is copied byte for byte.
 |---|---|---|
 | Curves | A quadratic curve is a cubic one exactly | As few quadratic curves as FæType finds that keep within 0,0005 em of the cubic, or half a font unit where that is more: 0,1 px at 200 px per em |
 | Points | On the font's grid, or on halves or finer parts of it until an em has 1.000 of them | On the font's grid. A point on the curve that the two beside it imply is left out, but not at an extreme |
-| Composites | Drawn into each glyph. A contour that several glyphs have is stored once, as a subroutine | None |
+| Composites | Drawn into each glyph. A contour that several glyphs have is stored once, as a subroutine, as are the contours of a glyph that passes a charstring's 65.535 bytes | None |
 | Glyph names | From `post` into the charset. A font without names is keyed by CIDs that are its glyphs' numbers | From the charset into `post`. A font keyed by CIDs has none |
 | Metrics | `HVAR` where the font had none, and `VORG` and `VVAR` for vertical layout | `hmtx`, `vmtx`, `hhea`, and `vhea` with the new outlines' bounds |
 | Left out | `cvt `, `fpgm`, `prep`, `cvar`, `gasp`, `hdmx`, `VDMX`, `LTSH`, `DSIG` | Stem hints, `DSIG`. `gasp` asks for smoothing at every size |
@@ -627,7 +627,8 @@ of them.
 **What a variable font cannot keep.** A glyph whose `blend` operands are results
 of other blends is not linear in its regions, one of more than 464 regions passes
 the operands that `CFF2` can blend, and one with many points and regions can pass
-the 65.535 bytes of a charstring or of a glyph's deltas. Each
+the 65.535 bytes that a contour or a region's deltas may have, or 196.605 for all
+contours, near the most that HarfBuzz draws of a CFF glyph. Each
 keeps its default outline alone, and the losses count it. A font whose regions
 pass the 65.535 bytes that `CFF2` has for them is refused.
 

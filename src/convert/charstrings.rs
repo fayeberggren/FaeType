@@ -1,8 +1,9 @@
 //! Type 2 charstrings of outlines (Adobe TN 5177, and OpenType 1.9.1's
 //! CFF2 chapter): each contour in the operators that take the fewest bytes,
-//! and those whose bytes repeat as subroutines.
+//! and as subroutines those whose bytes repeat, or that make a charstring
+//! longer than it may be.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use super::shape::{Shape, Verb};
@@ -166,8 +167,17 @@ pub fn number(out: &mut Vec<u8>, value: i32, grid: u32) {
     }
 }
 
-/// The bytes a charstring may have (OpenType 1.9.1, the CFF2 chapter).
+/// The bytes a charstring or a subroutine may have (OpenType 1.9.1, the CFF2
+/// chapter).
 const MAX_BYTES: usize = 0xffff;
+
+/// The bytes a charstring may have with those of the subroutines it calls.
+/// Each number and each operator takes one or more, and HarfBuzz 15.2 draws a
+/// glyph up to about the 200.000th of them.
+const MAX_DRAWN: usize = 3 * MAX_BYTES;
+
+/// The most bytes of a call to a subroutine: its number's and the operator's.
+const MAX_CALL: usize = 4;
 
 const VSINDEX: u8 = 15;
 const BLEND: u8 = 16;
@@ -266,6 +276,8 @@ pub struct Charstrings {
     /// Where the segments of their contours lie, all but the move to the
     /// start of each, in order.
     contours: Vec<Range<usize>>,
+    /// Those of them in charstrings that pass [`MAX_BYTES`].
+    long: Vec<Range<usize>>,
 }
 
 /// Objects of an INDEX, one after another, and where each ends.
@@ -280,9 +292,10 @@ impl Charstrings {
     /// `width` is one, its difference from `nominalWidthX`, unless it is the
     /// default; for CFF2, which has no widths, where `width` is `None`, its
     /// regions being those of the item variation data `vsindex`. One that
-    /// passes [`MAX_BYTES`] with its variations goes without them, and the
-    /// answer is true. O(p × (o + r)) for p points, r regions, and the o
-    /// operands an operator takes at most.
+    /// passes [`MAX_BYTES`] with its variations, its contours as subroutines,
+    /// or [`MAX_DRAWN`] with these, goes without them, and the answer is true.
+    /// O(p × (o + r)) for p points, r regions, and the o operands an operator
+    /// takes at most.
     pub fn push(
         &mut self,
         drawing: Option<&Drawing>,
@@ -300,11 +313,20 @@ impl Charstrings {
                 self.code.push(VSINDEX);
             }
             self.draw(drawing, &drawing.steps);
-            still = drawing.steps.len() > 1 && self.code.len() - start > MAX_BYTES;
+            let own = &self.contours[contours..];
+            let called = own.iter().map(|own| own.len().saturating_sub(MAX_CALL));
+            let drawn = self.code.len() - start;
+            let fits = drawn <= MAX_DRAWN
+                && drawn - called.sum::<usize>() <= MAX_BYTES
+                && own.iter().all(|own| own.len() < MAX_BYTES);
+            still = drawing.steps.len() > 1 && !fits;
             if still {
                 self.code.truncate(start);
                 self.contours.truncate(contours);
                 self.draw(drawing, &drawing.steps[..1]);
+            }
+            if self.code.len() - start > MAX_BYTES {
+                self.long.extend_from_slice(&self.contours[contours..]);
             }
         }
         if width.is_some() {
@@ -377,18 +399,23 @@ impl Charstrings {
     }
 
     /// The charstrings, and the global subroutines they call: the contours
-    /// that repeat, where that takes fewer bytes, for CFF2 without the
-    /// operator that ends each. O(b + c log c) for b bytes and c contours.
+    /// that repeat, where that takes fewer bytes, and those of a charstring
+    /// that passes [`MAX_BYTES`], for CFF2 without the operator that ends
+    /// each. O(b + c log c) for b bytes and c contours.
     pub fn finish(self, cff2: bool) -> [Objects; 2] {
         let mut repeats: HashMap<&[u8], (usize, usize)> = HashMap::new();
         for (place, range) in self.contours.iter().enumerate() {
             let entry = repeats.entry(&self.code[range.clone()]);
             entry.or_insert((0, place)).0 += 1;
         }
-        // A call takes up to four bytes, and a subroutine its offset of four
-        // at most and its last operator.
+        let long = self.long.iter().map(|range| &self.code[range.clone()]);
+        let long: HashSet<&[u8]> = long.filter(|code| code.len() > MAX_CALL).collect();
+        // A subroutine takes its offset of four bytes at most and its last
+        // operator.
         let mut chosen: Vec<(usize, usize, &[u8])> = (repeats.into_iter())
-            .filter(|(code, (uses, _))| (uses - 1) * code.len() > 4 * uses + 5)
+            .filter(|(code, (uses, _))| {
+                long.contains(code) || (uses - 1) * code.len() > MAX_CALL * uses + 5
+            })
             .map(|(code, (uses, first))| (uses, first, code))
             .collect();
         // Those called most have the shortest numbers.
@@ -671,6 +698,33 @@ mod tests {
         assert!(other.push(Some(&varied), None, 0));
         assert_eq!(one.code, other.code);
         assert!(one.bytes() <= MAX_BYTES);
+    }
+
+    #[test]
+    fn a_charstring_past_its_bytes_calls_its_contours() {
+        // Three different contours, which take the bytes together.
+        let mut shape = Shape {
+            layers: vec![Vec::new()],
+            ..Shape::default()
+        };
+        for contour in 1..4 {
+            let points = (0..9000).map(|at| [(at % 90 * contour) as f32, (at / 90) as f32]);
+            let own = lines(&points.collect::<Vec<Point>>());
+            shape.verbs.extend(own.verbs);
+            shape.layers[0].extend(&own.layers[0]);
+        }
+        let by = (shape.layers[0].iter())
+            .map(|&[x, y]| [x * 90.0 + y, x])
+            .collect();
+        let drawing = Drawing::new(&varied(shape, by, 0), 0).unwrap();
+        let mut charstrings = Charstrings::default();
+        assert!(!charstrings.push(Some(&drawing), None, 0));
+        let bytes = charstrings.bytes();
+        assert!(bytes > MAX_BYTES);
+        let [charstrings, subroutines] = charstrings.finish(true);
+        assert_eq!(subroutines.ends.len(), 3);
+        assert!(charstrings.bytes.len() < 100);
+        assert!(charstrings.bytes.len() + subroutines.bytes.len() >= bytes);
     }
 
     /// The commands that glyph `glyph` of the `CFF ` table `data` draws.
