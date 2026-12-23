@@ -6,6 +6,7 @@
 //! the glyphs' x minima).
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use super::super::tables::glyf::{
     ON_CURVE, OVERLAP_SIMPLE, REPEAT, X_SAME_OR_POSITIVE, X_SHORT, Y_SAME_OR_POSITIVE, Y_SHORT,
@@ -62,18 +63,29 @@ fn u255(reader: &mut Reader) -> Result<u16> {
 }
 
 /// A table directory entry: its tag, its transform, its original length,
-/// and its length in the decompressed stream.
+/// and where it starts and how long it is in the decompressed stream.
 #[derive(Clone, Copy, Debug)]
 struct Entry {
     tag: Tag,
     transformed: bool,
     original: u32,
+    start: u64,
     stored: u32,
+}
+
+impl Entry {
+    /// Where it lies in the decompressed stream.
+    fn range(&self) -> Range<usize> {
+        let start = self.start as usize;
+        start..start + self.stored as usize
+    }
 }
 
 /// The parsed header and directories.
 struct Header {
     entries: Vec<Entry>,
+    /// The length of the decompressed stream.
+    total: u64,
     /// Each face's flavor and table indices; one face of every table
     /// outside a collection.
     faces: Vec<(u32, Vec<u16>)>,
@@ -92,6 +104,7 @@ fn header(data: &[u8]) -> Result<Header> {
     let compressed = reader.u32()? as usize;
     reader.skip(4 + 12 + 8)?;
     let mut entries = Vec::with_capacity(count.min(data.len()));
+    let mut total = 0;
     for _ in 0..count {
         let flags = reader.u8()?;
         let tag = match flags & 0x3f {
@@ -120,8 +133,10 @@ fn header(data: &[u8]) -> Result<Header> {
             tag,
             transformed,
             original,
+            start: total,
             stored,
         });
+        total += u64::from(stored);
     }
     let faces = if flavor == u32::from_be_bytes(*b"ttcf") {
         let _version = reader.u32()?;
@@ -150,6 +165,7 @@ fn header(data: &[u8]) -> Result<Header> {
     slice(data, start, compressed)?;
     Ok(Header {
         entries,
+        total,
         faces,
         stream: (start, compressed),
     })
@@ -178,133 +194,93 @@ pub fn decode(data: &[u8], index: u32, wanted: &dyn Fn(Tag) -> bool) -> Result<D
     let (flavor, mut indices) = (header.faces.into_iter())
         .nth(index as usize)
         .ok_or(Error::Malformed("face index past the file"))?;
-    let entry = |index: u16| header.entries[usize::from(index)];
+    let tag = |index: u16| header.entries[usize::from(index)].tag;
     // A stable sort keeps the first listed of two tables with one tag first.
-    indices.sort_by_key(|&index| entry(index).tag);
-    indices.dedup_by_key(|index| entry(*index).tag);
-    // Where each table lies in the decompressed stream.
-    let mut starts = Vec::with_capacity(header.entries.len());
-    let mut total = 0u64;
-    for entry in &header.entries {
-        starts.push(total as usize);
-        total += u64::from(entry.stored);
-    }
-    if total > Limits::FONT.output {
+    indices.sort_by_key(|&index| tag(index));
+    indices.dedup_by_key(|index| tag(*index));
+    let entries = indices.iter().map(|&i| header.entries[usize::from(i)]);
+    let entries: Vec<Entry> = entries.collect();
+    if header.total > Limits::FONT.output {
         return Err(Error::Limit("decoded font size"));
     }
-    let end_of = |index: u16| starts[usize::from(index)] + entry(index).stored as usize;
     let find = |tag: Tag| {
-        let at = indices.binary_search_by_key(&tag, |&index| entry(index).tag);
-        at.ok().map(|at| indices[at])
+        let at = entries.binary_search_by_key(&tag, |entry| entry.tag);
+        at.ok().map(|at| entries[at])
     };
-    let glyf = find(GLYF).filter(|&i| entry(i).transformed);
-    let loca = match glyf {
-        Some(_) => Some(find(LOCA).ok_or(Error::Malformed("WOFF2 glyf without loca"))?),
-        None => None,
+    // A table when it is transformed, with the other its rebuilding takes.
+    let transformed = |tag, other, missing| match find(tag).filter(|table| table.transformed) {
+        Some(table) => Ok(Some((table, find(other).ok_or(Error::Malformed(missing))?))),
+        None => Ok(None),
     };
-    let hhea = find(HHEA);
-    // Every table but a transformed glyf's and its loca's entries, which
-    // the rebuilt pair replaces.
-    let rest = || {
-        indices
-            .iter()
-            .copied()
-            .filter(|&i| glyf.is_none() || (entry(i).tag != GLYF && entry(i).tag != LOCA))
-    };
-    // How far the stream runs, and whether glyf and loca are rebuilt.
-    let mut end = 0;
-    let mut rebuild = glyf.is_some() && (wanted(GLYF) || wanted(LOCA));
-    for index in rest() {
-        let entry = entry(index);
-        if entry.transformed && entry.tag != HMTX {
-            return Err(Error::Malformed("WOFF2 loca transformed without glyf"));
-        }
-        if entry.transformed {
-            let hhea = hhea.ok_or(Error::Malformed("WOFF2 hmtx without hhea"))?;
-            if glyf.is_none() {
-                return Err(Error::Malformed("WOFF2 hmtx transform without glyf"));
-            }
-            if wanted(HMTX) {
-                rebuild = true;
-                end = end.max(end_of(hhea));
-            }
-        }
-        if wanted(entry.tag) {
-            end = end.max(end_of(index));
-        }
+    let glyf = transformed(GLYF, LOCA, "WOFF2 glyf without loca")?;
+    let hmtx = transformed(HMTX, HHEA, "WOFF2 hmtx without hhea")?;
+    if glyf.is_none() && hmtx.is_some() {
+        return Err(Error::Malformed("WOFF2 hmtx transform without glyf"));
     }
-    if let (Some(glyf), true) = (glyf, rebuild || wanted(HEAD)) {
-        end = end.max(end_of(glyf));
+    if glyf.is_none() && find(LOCA).is_some_and(|loca| loca.transformed) {
+        return Err(Error::Malformed("WOFF2 loca transformed without glyf"));
     }
+    let bearings = hmtx.is_some() && wanted(HMTX);
+    let rebuild = glyf.is_some() && (wanted(GLYF) || wanted(LOCA) || bearings);
+    // The tables read from the stream.
+    let read = |entry: &&Entry| match entry.tag {
+        GLYF if glyf.is_some() => rebuild || wanted(HEAD),
+        LOCA if glyf.is_some() => false,
+        HHEA if bearings => true,
+        tag => wanted(tag),
+    };
+    let ends = entries.iter().filter(read).map(|entry| entry.range().end);
+    let mut end = ends.max().unwrap_or(0);
     // Every table of the file wanted, as for a whole face, runs the stream
     // to its end, which must be its declared end.
     if header.entries.iter().all(|entry| wanted(entry.tag)) {
-        end = total as usize;
+        end = header.total as usize;
     }
     let (at, length) = header.stream;
     let mut stream = vec![0; end];
     let progress = Brotli::new(Limits::FONT)
         .decompress(&data[at..at + length], &mut stream)
         .map_err(|_| Error::Malformed("WOFF2 stream"))?;
-    if progress.produced != end || progress.done != (end as u64 == total) {
+    if progress.produced != end || progress.done != (end as u64 == header.total) {
         return Err(Error::Malformed("WOFF2 stream length"));
     }
-    let table = |index: u16| -> &[u8] { &stream[starts[usize::from(index)]..end_of(index)] };
-    let mut tables: Vec<Table> = Vec::with_capacity(indices.len());
-    // The x minimum of each glyph, for an hmtx transform.
-    let mut x_mins = Vec::new();
-    // Whether loca's offsets take four bytes, for head.
-    let mut long = match glyf {
-        Some(glyf) if wanted(HEAD) => Some(long_offsets(table(glyf))?),
+    let stored = |entry: &Entry| &stream[entry.range()];
+    let mut rebuilt = match glyf {
+        Some((glyf, loca)) if rebuild => Some(reconstruct_glyf(stored(&glyf), loca.original)?),
         _ => None,
     };
-    if let (Some(glyf), Some(loca)) = (glyf, loca) {
-        let mut rebuilt = [None, None];
-        if rebuild {
-            let pair = reconstruct_glyf(table(glyf), entry(loca).original)?;
-            rebuilt = [Some(pair.glyf), Some(pair.loca)];
-            x_mins = pair.x_mins;
-            long = Some(pair.long);
-        }
-        for ((tag, index), data) in [(GLYF, glyf), (LOCA, loca)].into_iter().zip(rebuilt) {
-            tables.push(Table {
-                tag,
-                length: data
-                    .as_ref()
-                    .map_or(entry(index).original, |data| data.len() as u32),
-                data: data.filter(|_| wanted(tag)).map(Cow::Owned),
-            });
-        }
-    }
-    for index in rest() {
-        let entry = entry(index);
-        let data = if !wanted(entry.tag) {
-            None
-        } else if entry.transformed {
-            let hhea = table(hhea.expect("checked for a transformed hmtx"));
-            let metrics = Reader::at(hhea, 34)?.u16()?;
-            Some(reconstruct_hmtx(
-                table(index),
-                metrics,
-                &x_mins,
-                entry.original,
-            )?)
-        } else {
-            let mut data = table(index).to_vec();
-            if let (HEAD, Some(long), Some(format)) = (entry.tag, long, data.get_mut(50..52)) {
-                format.copy_from_slice(&u16::from(long).to_be_bytes());
+    // Whether loca's offsets take four bytes, for head.
+    let long = match (&rebuilt, glyf) {
+        (Some(rebuilt), _) => Some(rebuilt.long),
+        (None, Some((glyf, _))) if wanted(HEAD) => Some(long_offsets(stored(&glyf))?),
+        _ => None,
+    };
+    let mut tables = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let tag = entry.tag;
+        let data = match (tag, &mut rebuilt, hmtx) {
+            (GLYF, Some(rebuilt), _) => Some(std::mem::take(&mut rebuilt.glyf)),
+            (LOCA, Some(rebuilt), _) => Some(std::mem::take(&mut rebuilt.loca)),
+            _ if !wanted(tag) => None,
+            (HMTX, Some(rebuilt), Some((_, hhea))) => {
+                let metrics = u16_at(stored(&hhea), 34)?;
+                let (data, x_mins) = (stored(entry), &rebuilt.x_mins);
+                Some(reconstruct_hmtx(data, metrics, x_mins, entry.original)?)
             }
-            Some(data)
+            _ => {
+                let mut data = stored(entry).to_vec();
+                if let (HEAD, Some(long), Some(format)) = (tag, long, data.get_mut(50..52)) {
+                    format.copy_from_slice(&u16::from(long).to_be_bytes());
+                }
+                Some(data)
+            }
         };
-        tables.push(Table {
-            tag: entry.tag,
-            length: data
-                .as_ref()
-                .map_or(entry.original, |data| data.len() as u32),
-            data: data.map(Cow::Owned),
-        });
+        let length = data
+            .as_ref()
+            .map_or(entry.original, |data| data.len() as u32);
+        let data = data.filter(|_| wanted(tag)).map(Cow::Owned);
+        tables.push(Table { tag, length, data });
     }
-    tables.sort_by_key(|table| table.tag);
     Ok(Decoded { flavor, tables })
 }
 
