@@ -499,13 +499,13 @@ impl GlyphCache {
             .find_map(|(index, page)| Some((index, page.allocate(width, height)?)));
         let placed = placed.or_else(|| {
             let count = self.pages.iter().filter(|page| page.kind == kind).count();
-            let index = self.pages.len();
+            let mut index = self.pages.len();
             if count < kind.budget() && create(index, kind) {
                 self.pages.push(Page::new(kind, frame, 0));
                 self.cleared.push(index);
-                return Some((index, self.pages[index].allocate(width, height)?));
+            } else {
+                index = self.evict(kind)?;
             }
-            let index = self.evict(kind)?;
             Some((index, self.pages[index].allocate(width, height)?))
         });
         let (page, (x, y)) = placed?;
