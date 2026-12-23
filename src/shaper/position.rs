@@ -11,9 +11,7 @@ use std::{iter, mem};
 use super::compare::{listed, table};
 use super::row::Row;
 use super::work::Work;
-use super::{
-    Direction, Home, Job, Lookup, Place, Saw, Seen, ShapedGlyph, Shaper, Tried, UNKNOWN, View,
-};
+use super::{Direction, Home, Job, Place, Saw, Seen, ShapedGlyph, Shaper, Tried, UNKNOWN, View};
 use crate::tables::layout::{class, coverage, device_delta, device_size, flag};
 use crate::tables::round;
 use crate::tables::var::Store;
@@ -89,27 +87,25 @@ fn stop_marks(job: &mut Job, now: Stop) {
     }
 }
 
-/// Tries the subtable `table` of `lookup`, of type 1 to 6 of `GPOS`, at the
-/// glyph at `place`, which has `index` in the subtable's coverage. `Err` if it
-/// has nothing for the glyph, and then the lookup's next subtable is asked: what
-/// this one has seen counts for the whole try. O(log subtable + glyphs stepped
-/// over + links followed).
+/// Tries the subtable `table` of `GPOS`, of type `kind`, 1 to 6, at the glyph at
+/// `place`, which has `index` in the subtable's coverage. Its lookup sees its
+/// input as `view`. `Err` if it has nothing for the glyph, and then the lookup's
+/// next subtable is asked: what this one has seen counts for the whole try.
+/// O(log subtable + glyphs stepped over + links followed).
 pub(super) fn position(
     job: &mut Job,
-    lookup: &Lookup,
+    view: &View,
+    kind: u8,
     table: &[u8],
     index: u16,
     place: Place,
 ) -> Result<Tried, Saw> {
     let format = word(table, 0).unwrap_or(0);
-    if lookup.kind == 1 {
-        return single(job, format, table, index.into(), place).ok_or(Saw::First);
-    }
-    let view = &job.input(lookup);
-    match (lookup.kind, format) {
+    match (kind, format) {
+        (1, _) => single(job, format, table, index.into(), place).ok_or(Saw::First),
         (2, _) => pair(job, view, format, table, index, place),
         (3, 1) => cursive(job, view, table, index, place),
-        (4..=6, 1) => mark(job, view, lookup.kind, table, index.into(), place),
+        (4..=6, 1) => mark(job, view, kind, table, index.into(), place),
         _ => Err(Saw::First),
     }
 }

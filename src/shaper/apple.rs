@@ -8,6 +8,7 @@
 use std::ops::{Range, RangeInclusive};
 
 use super::row::Row;
+use super::sieve::Sieve;
 use super::work::Work;
 use super::{Direction, Place, Record, ShapedGlyph, hidden};
 use crate::tables::{Font, Tag, metrics};
@@ -115,37 +116,9 @@ struct Subtable {
     machine: Option<Machine>,
 }
 
-/// Some glyphs, by the last 8 bits of their numbers: it may hold others too.
-#[derive(Clone, Copy, Debug, Default)]
-struct Sieve([u64; 4]);
-
 /// The glyphs that move a machine in state 0, and those that make it act: the
 /// first two [`role`]s.
 type Sieves = [Sieve; 2];
-
-impl Sieve {
-    const ALL: Sieve = Sieve([u64::MAX; 4]);
-
-    /// Those of a row. O(glyphs).
-    fn of(row: &mut Row) -> Sieve {
-        let mut sieve = Sieve::default();
-        (row.all().iter()).for_each(|record| sieve.add(record.glyph, true));
-        sieve
-    }
-
-    /// Adds `glyph` if it `counts`.
-    fn add(&mut self, glyph: u16, counts: bool) {
-        self.0[usize::from(glyph >> 6 & 3)] |= u64::from(counts) << (glyph & 63);
-    }
-
-    fn may_hold(&self, glyph: u16) -> bool {
-        self.0[usize::from(glyph >> 6 & 3)] >> (glyph & 63) & 1 != 0
-    }
-
-    fn may_meet(&self, other: &Sieve) -> bool {
-        self.0.iter().zip(other.0).any(|(a, b)| a & b != 0)
-    }
-}
 
 impl Morx {
     /// The font's `morx`, or `None` if it has none that counts (X1). O(bytes
@@ -213,7 +186,8 @@ impl Morx {
                 if subtable.flags & on == 0 {
                     continue;
                 }
-                let glyphs = held.get_or_insert_with(|| Sieve::of(row));
+                let glyphs = held
+                    .get_or_insert_with(|| Sieve::of(row.all().iter().map(|record| record.glyph)));
                 let may_act = subtable.sieves.iter().all(|sieve| sieve.may_meet(glyphs));
                 if !may_act || !work.charge(row.len()) {
                     continue;

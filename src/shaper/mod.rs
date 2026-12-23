@@ -18,6 +18,7 @@ mod row;
 mod rules;
 mod run;
 mod script;
+mod sieve;
 mod substitute;
 mod syllable;
 mod tags;
@@ -38,6 +39,7 @@ pub use self::tags::{native_direction, own_shaper, script_tags};
 use self::kern::Kerning;
 use self::position::Links;
 use self::row::Row;
+use self::sieve::Sieve;
 use self::work::Work;
 use crate::face::{FaceInstance, Scratch};
 use crate::tables::Tag;
@@ -398,6 +400,8 @@ struct Lookup {
     count: u16,
     /// Whether it is of type 2 and no subtable has a second value format.
     plain: bool,
+    /// The glyphs that its subtables begin at.
+    sieve: Sieve,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -407,6 +411,18 @@ struct Subtable {
     /// Where the coverage of the glyphs that it begins at stands, or `None`
     /// if it begins at no glyph (T3).
     coverage: Option<std::num::NonZeroU32>,
+    /// Those glyphs as [`Sieve::narrow`] has them.
+    glyphs: u64,
+}
+
+/// A lookup as a pass, or a rule that calls it, sees it under the entry at work.
+struct Open<'a> {
+    /// The bytes of its table.
+    data: &'a [u8],
+    lookup: &'a Lookup,
+    subtables: &'a [Subtable],
+    /// Its input.
+    view: View<'a>,
 }
 
 /// A table that counts, with its bytes.
@@ -686,6 +702,18 @@ impl<'a> Job<'a> {
         }
     }
 
+    /// The lookup `number` of that table, if it has it (T6).
+    fn open(&self, number: u16) -> Option<Open<'a>> {
+        let Layout { data, lookups } = self.layout()?;
+        let lookup = lookups.list.get(usize::from(number))?;
+        Some(Open {
+            data,
+            lookup,
+            subtables: lookups.subtables_of(lookup),
+            view: self.input(lookup),
+        })
+    }
+
     /// What `lookup` sees as its input under the entry at work.
     fn input(&self, lookup: &Lookup) -> View<'a> {
         let entry = &self.recipe.entries[usize::from(self.entry)];
@@ -701,12 +729,12 @@ impl<'a> Job<'a> {
         }
     }
 
-    /// What it sees before and after its input.
-    fn around(&self, lookup: &Lookup) -> View<'a> {
+    /// What a lookup sees before and after its `input`.
+    fn around<'v>(&self, input: &View<'v>) -> View<'v> {
         View {
             pass: self.recipe.entries[usize::from(self.entry)].around,
             switches: 0,
-            ..self.input(lookup)
+            ..*input
         }
     }
 }
@@ -886,14 +914,11 @@ mod tests {
         gdef.u16(1).u16(1).u32(8).bytes(&coverage1(&[9]));
         job.gdef = Gdef::parse(&gdef.0).expect("a sound table");
         let mut lookup = Lookup {
-            kind: 4,
             flags: flag::USE_MARK_FILTERING_SET,
-            mark_set: 0,
-            first: 0,
-            count: 0,
-            plain: false,
+            ..Lookup::default()
         };
-        let (input, around) = (job.input(&lookup), job.around(&lookup));
+        let input = job.input(&lookup);
+        let around = job.around(&input);
         assert_eq!((input.pass, around.pass), (hidden::OTHER, 9));
         assert_eq!((input.switches, around.switches), (0b10, 0));
         assert!(input.inside && around.inside);
@@ -907,7 +932,7 @@ mod tests {
         assert_eq!(job.input(&lookup).marks, None);
 
         job.entry = 1;
-        assert!(job.layout().is_none());
+        assert!(job.layout().is_none() && job.open(0).is_none());
         assert!(!job.input(&lookup).inside);
     }
 
@@ -923,14 +948,16 @@ mod tests {
 
     #[test]
     fn a_lookup_has_its_own_subtables() {
-        let subtables: Vec<Subtable> = (1..=5).map(|at| Subtable { at, coverage: None }).collect();
+        let subtable = |at| Subtable {
+            at,
+            coverage: None,
+            glyphs: 0,
+        };
+        let subtables: Vec<Subtable> = (1..=5).map(subtable).collect();
         let lookup = |first, count| Lookup {
-            kind: 1,
-            flags: 0,
-            mark_set: 0,
             first,
             count,
-            plain: false,
+            ..Lookup::default()
         };
         let lookups = Lookups {
             subtables: subtables.clone(),

@@ -6,7 +6,7 @@ use std::ops::RangeInclusive;
 
 use super::row::Row;
 use super::work::Work;
-use super::{Form, Job, Lookup, Place, Saw, Seen, View};
+use super::{Form, Job, Place, Saw, Seen, View};
 use crate::tables::layout::{class, coverage};
 use crate::tables::{from, slice};
 
@@ -273,22 +273,17 @@ impl<'a> Rules<'a> {
         form
     }
 
-    /// The first rule that fits around the glyph at `first` under `lookup`, and
-    /// the farthest thing asked for. The places of its input then stand at the
+    /// The first rule that fits around the glyph at `first`, for a lookup with
+    /// this `input`, and the farthest thing asked for. The places of its input then stand at the
     /// end of [`Job::taken`], for the caller to take off. No rule fits once the
     /// work is spent.
     ///
     /// The nearest glyph behind is looked up once and ends most rules with one
     /// comparison: O(rules), and for those left O(numbers × log glyphs + glyphs
     /// stepped over).
-    pub fn first_fit(
-        &self,
-        job: &mut Job,
-        lookup: &Lookup,
-        first: Place,
-    ) -> (Option<Fit<'a>>, Saw) {
+    pub fn first_fit(&self, job: &mut Job, input: &View, first: Place) -> (Option<Fit<'a>>, Saw) {
         let mut taken = take(&mut job.taken);
-        let found = self.find(job, lookup, first, &mut taken);
+        let found = self.find(job, input, first, &mut taken);
         job.taken = taken;
         found
     }
@@ -296,12 +291,12 @@ impl<'a> Rules<'a> {
     fn find(
         &self,
         job: &Job,
-        lookup: &Lookup,
+        input: &View,
         first: Place,
         taken: &mut Vec<Place>,
     ) -> (Option<Fit<'a>>, Saw) {
-        let (input, around) = (job.input(lookup), job.around(lookup));
-        let views = [&around, &input, &around];
+        let around = job.around(input);
+        let views = [&around, input, &around];
         // The nearest glyph as input, and as what stands behind it.
         let mut nearest = [None, None];
         let (mut at, mut saw) = (0, Saw::First);
@@ -518,7 +513,7 @@ pub(super) fn numbers(array: &[u8]) -> impl ExactSizeIterator<Item = u16> {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::substitute::tests::{array, at_work, listing, lookup};
+    use super::super::substitute::tests::{array, at_work, input, listing};
     use super::super::*;
     use super::*;
     use crate::tables::layout::flag;
@@ -636,7 +631,8 @@ pub(super) mod tests {
                 let mut found = None;
                 at_work(&format!("{before}a{behind}"), &work, |job| {
                     let listed = Rules::context(&set, true, 0, 97);
-                    let (fit, saw) = listed.first_fit(job, &lookup(6, flags), first);
+                    let input = input(job, flags);
+                    let (fit, saw) = listed.first_fit(job, &input, first);
                     let fit = fit.map(|(_, places)| (places, take(&mut job.taken)));
                     let expected = rules.iter().find_map(|[backtrack, input, lookahead]| {
                         let mut taken = vec![first];

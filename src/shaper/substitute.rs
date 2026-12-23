@@ -3,26 +3,28 @@
 
 use super::compare::{Rules, array, listed, number, numbers, table};
 use super::row::Row;
-use super::{Home, Job, Lookup, Place, Record, Saw, Tried, history};
+use super::{Home, Job, Place, Record, Saw, Tried, View, history};
 use crate::tables::layout::glyph_class;
 use crate::tables::u16_at;
 
-/// Tries the subtable `data` of `lookup`, of type 1 to 4 or 8, at the glyph at
-/// `place`, which has `index` in the subtable's coverage. If the work ends in
-/// it, nothing has changed and it hasn't matched.
+/// Tries the subtable `data` of type `kind`, 1 to 4 or 8, at the glyph at
+/// `place`, which has `index` in the subtable's coverage. Its lookup sees its
+/// input as `view`. If the work ends in it, nothing has changed and it hasn't
+/// matched.
 pub(super) fn substitute(
     job: &mut Job,
-    lookup: &Lookup,
+    view: &View,
+    kind: u8,
     data: &[u8],
     index: u16,
     place: Place,
 ) -> Tried {
-    let (on, saw) = match lookup.kind {
+    let (on, saw) = match kind {
         1 => (single(job, data, index, place), Saw::First),
         2 => (multiple(job, data, index, place), Saw::First),
         3 => alternate(job, data, index, place),
-        4 => ligature(job, lookup, data, index, place),
-        8 => reverse(job, lookup, data, index, place),
+        4 => ligature(job, view, data, index, place),
+        8 => reverse(job, view, data, index, place),
         _ => (None, Saw::First),
     };
     Tried {
@@ -82,13 +84,13 @@ fn alternate(job: &mut Job, data: &[u8], index: u16, place: Place) -> (Option<Pl
 /// Type 4 (R5, L1). O(ligatures + glyphs from the first part to the last).
 fn ligature(
     job: &mut Job,
-    lookup: &Lookup,
+    view: &View,
     data: &[u8],
     index: u16,
     place: Place,
 ) -> (Option<Place>, Saw) {
     let start = job.taken.len();
-    let (fit, saw) = Rules::ligatures(data, index).first_fit(job, lookup, place);
+    let (fit, saw) = Rules::ligatures(data, index).first_fit(job, view, place);
     let on = fit.filter(|_| !job.work.spent()).and_then(|(rule, _)| {
         let glyph = u16_at(rule.then(), 0).ok()?;
         let parts = &job.taken[start..];
@@ -168,13 +170,13 @@ fn letters_of(part: &Record, first: bool) -> usize {
 /// Type 8 (R6). O(coverages × log glyphs + glyphs stepped over).
 fn reverse(
     job: &mut Job,
-    lookup: &Lookup,
+    view: &View,
     data: &[u8],
     index: u16,
     place: Place,
 ) -> (Option<Place>, Saw) {
     let start = job.taken.len();
-    let (fit, saw) = Rules::reverse(data).first_fit(job, lookup, place);
+    let (fit, saw) = Rules::reverse(data).first_fit(job, view, place);
     job.taken.truncate(start);
     let on = fit
         .filter(|_| !job.work.spent())
@@ -258,15 +260,18 @@ pub(super) mod tests {
         then(&mut job);
     }
 
-    pub fn lookup(kind: u8, flags: u16) -> Lookup {
-        Lookup {
-            kind,
+    /// What a lookup with `flags` sees as its input.
+    pub fn input<'a>(job: &Job<'a>, flags: u16) -> View<'a> {
+        job.input(&Lookup {
             flags,
-            mark_set: 0,
-            first: 0,
-            count: 1,
-            plain: false,
-        }
+            ..Lookup::default()
+        })
+    }
+
+    /// Tries a subtable at the glyph at `place`, the first one it covers.
+    fn tried(job: &mut Job, kind: u8, flags: u16, data: &[u8], place: Place) -> Tried {
+        let view = input(job, flags);
+        substitute(job, &view, kind, data, 0, place)
     }
 
     /// `numbers` behind their count.
@@ -340,7 +345,7 @@ pub(super) mod tests {
             ("ax", &alone, 0, (true, Saw::First)),
         ] {
             at_work(text, &work, |job| {
-                let tried = substitute(job, &lookup(4, flags), set, 0, 0);
+                let tried = tried(job, 4, flags, set, 0);
                 assert_eq!((tried.matched, tried.saw), expected, "{text}");
             });
         }
@@ -367,7 +372,7 @@ pub(super) mod tests {
             (4, set.clone(), "ambnd", "2mbnd", 1),
         ] {
             at_work(text, &work, |job| {
-                let tried = substitute(job, &lookup(kind, flag::IGNORE_MARKS), &table, 0, 0);
+                let tried = tried(job, kind, flag::IGNORE_MARKS, &table, 0);
                 assert!(tried.matched);
                 assert_eq!((glyphs(job).as_str(), tried.on), (becomes, on), "{text}");
                 assert!(job.taken.is_empty());
@@ -381,7 +386,7 @@ pub(super) mod tests {
         let work = Work::of_run(600);
         let set = ligatures(&[(&"a".repeat(299), b'1')]);
         at_work(&"am".repeat(300), &work, |job| {
-            assert!(substitute(job, &lookup(4, flag::IGNORE_MARKS), &set, 0, 0).matched);
+            assert!(tried(job, 4, flag::IGNORE_MARKS, &set, 0).matched);
             let home = |place: Place| job.row[place].home;
             assert_eq!((home(0).letters, home(0).letter), (255, 0));
             for place in 1..300 {
@@ -405,7 +410,7 @@ pub(super) mod tests {
         let work = Work::of_run(2);
         at_work("a ", &work, |job| {
             let before = work.left();
-            assert!(!substitute(job, &lookup(4, 0), &set, 0, 0).matched);
+            assert!(!tried(job, 4, 0, &set, 0).matched);
             assert_eq!((before - work.left()) / 16, rules.len() as u64);
         });
     }
@@ -417,7 +422,7 @@ pub(super) mod tests {
             let work = Work::of_run(2);
             work.pass(work.left() - left);
             at_work("ab", &work, |job| {
-                let tried = substitute(job, &lookup(4, 0), &set, 0, 0);
+                let tried = tried(job, 4, 0, &set, 0);
                 assert_eq!(glyphs(job), if tried.matched { "1" } else { "ab" });
                 assert_eq!(tried.matched, left > 17);
             });
@@ -431,7 +436,7 @@ pub(super) mod tests {
         at_work(&"a".repeat(10_000), &work, |job| {
             let before = work.left();
             for place in 0..10_000 {
-                let tried = substitute(job, &lookup(3, 0), &set, 0, place);
+                let tried = tried(job, 3, 0, &set, place);
                 assert!(tried.matched && tried.saw == Saw::More);
                 // Each draw flags the whole run.
                 assert!(job.row[9_999].is(history::UNSAFE));

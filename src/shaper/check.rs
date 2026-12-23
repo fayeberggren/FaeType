@@ -14,9 +14,10 @@ use std::sync::OnceLock;
 
 use super::apple::Morx;
 use super::position::width;
+use super::sieve::Sieve;
 use super::work::Work;
 use super::{Checked, Lookup, Lookups, Subtable};
-use crate::tables::layout::{device_size, flag};
+use crate::tables::layout::{coverage_ranges, device_size, flag};
 use crate::tables::{Font, Tag};
 
 /// Checks the tables of `font`. O(lookups + bytes).
@@ -34,9 +35,8 @@ pub(super) fn check(font: &Font) -> Checked {
 }
 
 /// The check of a table at work.
-struct Check {
-    /// The bytes of the table.
-    size: usize,
+struct Check<'t> {
+    table: &'t [u8],
     /// How many bytes more may be checked.
     left: u64,
     /// Whether a pair subtable has a second value format.
@@ -80,11 +80,11 @@ fn three_lists(data: &[u8], at: usize, missing: usize) -> Option<[usize; 3]> {
     Some([second, third, third + 2 + 2 * short(data, third)?])
 }
 
-impl Check {
-    fn new(data: &[u8]) -> Check {
+impl Check<'_> {
+    fn new(table: &[u8]) -> Check<'_> {
         Check {
-            size: data.len(),
-            left: Work::of_check(data.len()).left() / 16,
+            table,
+            left: Work::of_check(table.len()).left() / 16,
             second: false,
         }
     }
@@ -276,7 +276,7 @@ impl Check {
             _ => return self.pass(data, 2).map(|()| 0),
         };
         self.list(data, 4, size)?;
-        Some(self.size - data.len())
+        Some(self.table.len() - data.len())
     }
 
     /// Passes a class definition.
@@ -352,6 +352,7 @@ impl Check {
         let defined = extended || (1..=8).contains(&kind);
         let offsets = if defined { offsets } else { &[] };
         let first = subtables.len();
+        let mut sieve = Sieve::default();
         self.second = false;
         for (index, offset) in offsets.chunks_exact(2).enumerate() {
             let mut subtable = behind(data, offset)?;
@@ -366,9 +367,16 @@ impl Check {
                 let coverage = self.subtable(subtable, kind, positions)?;
                 // What stays with the face counts too.
                 self.left = self.left.checked_sub(size_of::<Subtable>() as u64)?;
+                let mut glyphs = Sieve::default();
+                if coverage != 0 {
+                    let add = |first, last| glyphs.add_range(first, last);
+                    coverage_ranges(&self.table[coverage..], add);
+                }
+                sieve.add_all(&glyphs);
                 subtables.push(Subtable {
-                    at: (self.size - subtable.len()) as u32,
+                    at: (self.table.len() - subtable.len()) as u32,
                     coverage: NonZeroU32::new(coverage as u32),
+                    glyphs: glyphs.narrow(),
                 });
             }
         }
@@ -379,6 +387,7 @@ impl Check {
             first: first as u32,
             count: (subtables.len() - first) as u16,
             plain: kind == 2 && !self.second,
+            sieve,
         })
     }
 
@@ -1223,6 +1232,10 @@ mod tests {
         let input = at(chained[1].at)[8..10].try_into().unwrap();
         let place = chained[1].at + u32::from(u16::from_be_bytes(input));
         assert_eq!(chained[1].coverage.unwrap().get(), place);
+        // Bits 1 and 2, and 4 for the ranges.
+        let glyphs = [singles[0], singles[1], chained[1]].map(|subtable| subtable.glyphs);
+        assert_eq!(glyphs, [0b110, 0, 0b1_0110]);
+        assert_eq!(found.list[1].sieve, Sieve::of([1, 2].into_iter()));
         assert_eq!(lookup(3), ((0, 0x100, 0), &[][..], false));
         assert_eq!(lookup(4), ((3, 0, 0), &[][..], false));
         let (kinds, pieces, plain) = lookup(5);
@@ -1254,7 +1267,7 @@ mod tests {
         assert!(shared(100).is_none());
         // A subtable that says nothing counts too, as it is kept.
         let shared = |times| gsub(&with(sharing(&[], times, sharing(&[1, 0], 200, table![9]))));
-        assert_eq!(shared(10).unwrap().subtables.len(), 2000);
+        assert_eq!(shared(5).unwrap().subtables.len(), 1000);
         assert!(shared(20).is_none());
     }
 
@@ -1345,7 +1358,14 @@ mod tests {
         for lookup in &found.list {
             for subtable in found.subtables_of(lookup) {
                 if let Some(place) = subtable.coverage {
-                    read_coverage(&data[place.get() as usize..]);
+                    let covered = &data[place.get() as usize..];
+                    read_coverage(covered);
+                    coverage_ranges(covered, |first, last| {
+                        for glyph in [first, first.midpoint(last), last] {
+                            assert!(lookup.sieve.may_hold(glyph));
+                            assert!(subtable.glyphs >> (glyph & 63) & 1 != 0);
+                        }
+                    });
                 }
                 read_subtable(&data[subtable.at as usize..], lookup.kind, positions);
             }

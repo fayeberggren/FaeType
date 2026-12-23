@@ -6,7 +6,7 @@ use super::*;
 use crate::face::{Face, FaceInstance, Scratch};
 use crate::shader::interpret::Random;
 use crate::shaper::read::read;
-use crate::shaper::rules::try_at;
+use crate::shaper::rules::tests::try_first;
 use crate::shaper::tests::recipe;
 use crate::shaper::{Checked, Feature, Recipe, Record, Run, hidden, shape};
 use crate::tables::Tag;
@@ -121,7 +121,7 @@ fn a_try_reports_what_it_saw_and_added() {
             place(job);
             job.entry = job.recipe.placing;
             let lookup = job.recipe.entries[usize::from(job.entry)].lookup;
-            try_at(job, lookup, 0, None, 0)
+            try_first(job, lookup, None)
         });
         let found = (found.matched, found.saw, found.on, found.sum);
         assert_eq!(found, tried, "{file} {feature} {size} {text:?}");

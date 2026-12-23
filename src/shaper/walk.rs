@@ -5,10 +5,10 @@ use std::ops::Range;
 
 use super::recipe::settle;
 use super::row::Row;
-use super::rules::{begins, try_at};
+use super::rules::try_at;
 use super::syllable::cut;
 use super::work::SYLLABLE;
-use super::{Job, Place, Step, Subtable};
+use super::{Job, Place, Step};
 
 /// All that happens between reading and placing: the cut into syllables, the
 /// steps and settings before every lookup, and the entries of `GSUB` with the
@@ -66,33 +66,28 @@ fn stages(job: &mut Job, entries: Range<u16>, steps: &[(u16, Step)]) {
 
 /// Tries each of `entries` in turn at every glyph of the row's stretch where it
 /// is on: from the first to the last, but a reverse chain from the last to the
-/// first (S1). Once the work is spent, it does nothing (W3). O(entries × glyphs
-/// × subtables × log glyphs covered), and what those that cover a glyph cost.
+/// first (S1). Once the work is spent, it does nothing (W3). O(entries × glyphs),
+/// and what the tries cost where a lookup may begin at a glyph.
 pub(super) fn walk(job: &mut Job, entries: Range<u16>) {
     for number in entries {
         job.entry = number;
-        let Some(layout) = job.layout() else {
-            return;
+        let lookup = job.recipe.entries[usize::from(number)].lookup;
+        let Some(open) = job.open(lookup) else {
+            continue;
         };
-        let entry = &job.recipe.entries[usize::from(number)];
-        let lookup = &layout.lookups.list[usize::from(entry.lookup)];
-        let subtables = layout.lookups.subtables_of(lookup);
         let places = job.row.stretch();
-        let tries = 1 + places.len() as u64 * subtables.len() as u64;
-        if !job.work.pass(16 * tries) {
+        if !job.work.pass(16 + places.len() as u64) {
             return;
         }
-        let view = job.input(lookup);
         let go_on = |job: &mut Job, place: Place| {
             let record = &job.row[place];
-            let covers = |subtable: &Subtable| begins(layout, subtable, record.glyph).is_some();
-            if !view.is_on(record) || !subtables.iter().any(covers) {
+            if !open.view.is_on(record) || !open.lookup.sieve.may_hold(record.glyph) {
                 return place + 1;
             }
-            let tried = try_at(job, entry.lookup, place, None, 0);
+            let tried = try_at(job, &open, place, None, 0);
             if tried.matched { tried.on } else { place + 1 }
         };
-        if lookup.kind == 8 && number < job.recipe.placing {
+        if open.lookup.kind == 8 && number < job.recipe.placing {
             for place in places.rev() {
                 go_on(job, place);
             }
@@ -302,8 +297,8 @@ mod tests {
                 job.recipe = keep(recipe(&[1; 1000], 0, &[]));
                 let before = work.left();
                 walk(job, passes);
-                let tries = 1000 * (text.len() as u64 + 1);
-                assert_eq!(before.saturating_sub(16 * tries), work.left());
+                let passes = 1000 * (text.len() as u64 + 16);
+                assert_eq!(before.saturating_sub(passes), work.left());
                 assert_eq!(glyphs(job), text);
             });
         }
