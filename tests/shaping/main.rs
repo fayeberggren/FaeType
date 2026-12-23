@@ -14,7 +14,8 @@ use faetype::shape::{
 };
 
 const LONG: &str = "a long syllable, whose letters keep their own clusters here";
-const DOWN: &str = "kern is not read in vertical runs (vertical.md, Positions)";
+const DOWN: &str =
+    "a pair that kern moves apart where HarfBuzz closes it up (vertical.md, Kerning)";
 const MIRROR: &str = "a stretched mark from left to right, here the mirror image of right to left";
 
 /// Lines that show a choice of FæType's own, each with its reason.

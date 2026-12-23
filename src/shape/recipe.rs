@@ -50,6 +50,14 @@ fn every_run(direction: Direction) -> Names {
     }
 }
 
+/// The feature that the table `kern` belongs to in a run of this direction.
+pub(super) fn kerning(direction: Direction) -> &'static [u8; 4] {
+    match direction.is_vertical() {
+        true => b"vkrn",
+        false => b"kern",
+    }
+}
+
 /// Matches of these features go across syllables.
 pub(super) const fn ask(tags: Names, reach: Reach, joiners: Joiners) -> Ask {
     Ask {
@@ -135,9 +143,8 @@ impl Question {
         let mut wishes = Vec::new();
         if !features.is_empty() {
             let picks = checked.gsub.as_ref().is_some_and(|gsub| gsub.has_type_3);
-            let anyway = every_run(run.direction);
             let listed = listed_in(&tables, &systems, run.direction);
-            wishes = wishes_of(features, &listed, anyway, picks);
+            wishes = wishes_of(features, &listed, run.direction, picks);
         }
         let default = morx || shaper == Shaper::Default;
         Question {
@@ -238,10 +245,15 @@ fn listed_in(
     listed
 }
 
-/// What `features` come to in a font that has those `listed`, for a run that
-/// asks for some `anyway`. `picks`: whether the font has alternates to pick
-/// from. O((requests + listed) × log requests).
-fn wishes_of(features: &[Feature], listed: &[Listed], anyway: Names, picks: bool) -> Vec<Wish> {
+/// What `features` come to in a font that has those `listed`, for a run of this
+/// direction. `picks`: whether the font has alternates to pick from.
+/// O((requests + listed) × log requests).
+fn wishes_of(
+    features: &[Feature],
+    listed: &[Listed],
+    direction: Direction,
+    picks: bool,
+) -> Vec<Wish> {
     let mut order: Vec<usize> = (0..features.len()).collect();
     order.sort_by_key(|&number| features[number].tag);
     // With the number of the last request, and whether the font has it.
@@ -263,8 +275,9 @@ fn wishes_of(features: &[Feature], listed: &[Listed], anyway: Names, picks: bool
         }
         wishes.push((last, false, wish));
     }
-    // `kern` may have a table of its own.
-    for tag in listed.iter().map(|its| its.0).chain([Tag::new(b"kern")]) {
+    // Kerning may have a table of its own.
+    let kerning = Tag::new(kerning(direction));
+    for tag in listed.iter().map(|its| its.0).chain([kerning]) {
         if let Ok(place) = wishes.binary_search_by_key(&tag, |its| its.2.tag) {
             wishes[place].1 = true;
         }
@@ -272,7 +285,7 @@ fn wishes_of(features: &[Feature], listed: &[Listed], anyway: Names, picks: bool
     wishes.retain(|(_, has, wish)| {
         // What is so anyway only shows where values are compared.
         let idle = wish.whole == Some(1) && wish.ranged.is_empty();
-        let idle = !picks && idle && anyway.contains(&&wish.tag.0);
+        let idle = !picks && idle && every_run(direction).contains(&&wish.tag.0);
         *has && !idle && wish.tag != REQUIRED
     });
     wishes.sort_unstable_by_key(|its| its.0);
@@ -531,10 +544,10 @@ impl Recipe {
         let listed = listed_in(&tables, &systems, question.requested);
 
         let falls_back = matches!(shaper, Default | Arabic | Hangul | Hebrew);
-        let kerns = |its: &Listed| its.0.0 == *b"kern" && !its.1 && its.2[1].is_some();
+        let kerning = Tag::new(kerning(question.shaped));
+        let kerns = |its: &Listed| its.0 == kerning && !its.1 && its.2[1].is_some();
         // Who asks for the table `kern` first has it checked.
-        let vertical = question.shaped.is_vertical();
-        let kern = match falls_back && !vertical && !listed.iter().any(kerns) {
+        let kern = match falls_back && !listed.iter().any(kerns) {
             true => checked.kern(&font),
             false => None,
         };
@@ -546,10 +559,10 @@ impl Recipe {
         let tag = required.map(|its| its.0);
         let with = wants.iter().find(|want| Some(want.tag) == tag);
         wants[0].stage = with.map_or(0, |want| want.stage);
-        wants.retain(|want| want.features != [None; 2] || kern.is_some() && want.tag.0 == *b"kern");
+        wants.retain(|want| want.features != [None; 2] || kern.is_some() && want.tag == kerning);
         let on = |tag: &[u8; 4]| wants.iter().find(|want| want.tag.0 == *tag);
         let (settings, start) = settings_of(&wants);
-        let is_on = settings.iter().any(|setting| setting.tag.0 == *b"kern");
+        let is_on = settings.iter().any(|setting| setting.tag == kerning);
         let mut recipe = Recipe {
             part,
             shaper,

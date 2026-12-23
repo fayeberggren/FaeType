@@ -67,6 +67,9 @@ where no glyph is flagged can change a letter's form.
   list of features applies. No other feature does so.
 - **`vert` and `vrt2`** both apply when `vrt2` is asked for, in the order of
   their lookups.
+- **`vkrn`** is for the caller to turn on. OpenType's registry suggests this for
+  most vertical text, but not for the glyphs that a `vpal` of the font covers
+  while that is off.
 - **The shapers** keep their own features, with two exceptions. Hangul's `calt`
   is off like that of the others. Arabic and Syriac go to the Default shaper, so
   that each letter stands alone, as CSS Writing Modes 4, section 5.1, has it. The
@@ -103,11 +106,28 @@ then holds as it stands, with the vertical advance.
 | [Marks](run.md#who-positions-and-the-advances-of-marks) | They lose their advance when they do in a horizontal run, and move back as in one shaped left to right |
 | [Hidden glyphs](run.md#default-ignorables) | Their advance and their offset in y are 0. The one in x stays |
 | [Spaces](run.md#spaces-and-the-hyphen) that the font lacks | Their widths are the advances. Where the table names a character's advance, the vertical one counts |
-| The table [`kern`](engine.md#11-the-kern-table) | It is not read |
 
-**Marks without `GPOS`** go to the same place on their base [as in a horizontal
+### Marks without `GPOS`
+
+They go to the same place on their base [as in a horizontal
 run](run.md#fallback-positions-of-marks), whose width is the horizontal advance,
 with two differences (`H`): the slices of a ligature stand in the order of a run
 requested in the script's native direction, and a double mark is centred on the
 box, as the next base is below. `F`: "up" counts from the base. HarfBuzz counts
 it from the pen, and so halves the way of most marks above.
+
+## Kerning
+
+The table `kern` works as [`engine.md`](engine.md#11-the-kern-table) has it, on
+the turned page and with these differences:
+
+- Its feature is `vkrn` and not `kern`. So it kerns a vertical run only when the
+  caller asks for `vkrn` and `GPOS` has none for the run (`H`).
+- Only its vertical subtables count (`kern`, "coverage"). The left glyph of a
+  pair is the upper one.
+- A value above 0 moves the two glyphs apart (`kern`, "Format 0"). `F`: HarfBuzz
+  moves them closer.
+- Across the line a value above 0 goes to the right (`kern`, "coverage"), and
+  the glyph keeps its own origin. `F`: HarfBuzz loses the origin.
+- A `kern` with any subtable across the line, vertical or not, leaves marks
+  without places by their outlines, also when `vkrn` is off (`H`).

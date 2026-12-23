@@ -1,6 +1,7 @@
 //! Kerning by the table `kern`, for a run that `GPOS` doesn't kern
 //! (`engine.md`, section 11).
 
+use super::recipe::kerning as kerning_of;
 use super::{Checked, Direction, Job, Place, Record, hidden};
 use crate::tables::kern::{Kern, Subtable};
 use crate::tables::{Font, Tag};
@@ -47,7 +48,7 @@ impl Checked {
 struct Line {
     count: usize,
     shaped: Direction,
-    /// The switches of `kern`, or 0 if it is on at every glyph.
+    /// The switches of the feature, or 0 if it is on at every glyph.
     switches: u32,
 }
 
@@ -116,14 +117,15 @@ pub(super) fn kern(job: &mut Job) {
     if !(job.work).charge(kerning.firsts.len().saturating_mul(1 + count)) {
         return;
     }
-    let settings = job.recipe.settings_of(Tag::new(b"kern")).iter();
+    let shaped = job.recipe.shaped;
+    let settings = job.recipe.settings_of(Tag::new(kerning_of(shaped))).iter();
     let line = Line {
         count,
-        shaped: job.recipe.shaped,
+        shaped,
         switches: settings.fold(0, |switches, setting| switches | setting.switch),
     };
     let subtables = (table.subtables().zip(&kerning.firsts))
-        .filter(|(subtable, _)| subtable.horizontal && !subtable.variation);
+        .filter(|(subtable, _)| subtable.horizontal != shaped.is_vertical() && !subtable.variation);
     for (subtable, firsts) in subtables.clone() {
         if !subtable.cross_stream {
             kern_along(job, &line, &subtable, firsts);
@@ -160,9 +162,9 @@ fn kern_along(job: &mut Job, line: &Line, subtable: &Subtable, firsts: &[u16]) {
     }
 }
 
-/// Moves glyphs up by the values of their pairs, each from the height of the
-/// glyph before it (Q8). Of a pair's values the last one counts (Q9).
-/// O(glyphs × subtables × log pairs of one left glyph).
+/// Moves glyphs up by the values of their pairs, or right in a vertical run,
+/// each from the height of the glyph before it (Q8). Of a pair's values the last
+/// one counts (Q9). O(glyphs × subtables × log pairs of one left glyph).
 fn kern_across(job: &mut Job, line: &Line, subtables: &[(Subtable, &Vec<u16>)]) {
     let mut height = 0i32;
     let mut raised = false;

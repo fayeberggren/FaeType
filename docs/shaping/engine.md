@@ -498,7 +498,7 @@ coverage lists, whatever its class. What it is put on is its *seat* here.
 
 | Field | Effect |
 |---|---|
-| Horizontal, vertical | A vertical subtable is passed over, as is the table in a [vertical run](vertical.md#positions) |
+| Horizontal, vertical | A subtable counts in runs of its own direction. [`vertical.md`](vertical.md#kerning) has the vertical ones |
 | Several subtables | Their values add up |
 | Minimum, override | `H`: ignored. The values add up as others do |
 | Across the line | Q8. `H`: only when no `GPOS` positions the run |

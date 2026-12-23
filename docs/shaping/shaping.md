@@ -194,6 +194,7 @@ Here HarfBuzz's output is not the reference. A comment that begins with
 | Places of Thai and Lao marks, 0F39 and 0FC6 [without `GPOS`](run.md#fallback-positions-of-marks) | Thai and Lao marks go by their script and `Indic_Positional_Category`, the other two by their class | Unicode says where they stand. A list of single characters is no rule |
 | Bounds of colour glyphs and of some CFF outlines, for the same and for [vertical origins](vertical.md#advances-and-origins) | Those of the outline | One measure for every glyph |
 | The way of a mark above without `GPOS`, in a [vertical run](vertical.md#positions) | It counts from the base | It is that of a horizontal run |
+| The table `kern` in a [vertical run](vertical.md#kerning) | A value above 0 moves glyphs apart, and one across the line leaves them their origins | OpenType's page says so |
 | The context of a run from [bottom to top](vertical.md#directions) | It is turned round with the run | Letters join the ones beside them, and a break is safe where no flag is |
 | **Scripts** | | |
 | A run [against its script](run.md#directions) | It is turned round by the graphemes of UAX #29, and no character goes on from the one that follows its own in the text | A letter keeps its marks, its syllable and its caret |

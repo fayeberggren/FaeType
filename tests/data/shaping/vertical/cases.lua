@@ -169,3 +169,27 @@ F.without = "uFE12"
 face("forms-less", with {})
 case("u3002 u2014", DOWN .. FLAGS)
 F.without = nil
+
+note "vertical.md, Kerning: the vertical subtables of the table kern, when vkrn is asked for"
+do
+  local across, down = { rows = { { "a", "b", 500 } } }, { rows = { { "a", "b", 101 }, { "b", "c", -50 } }, bits = 0 }
+  face("kern", with { kern = F.kern { across, down } })
+  case("abc", DOWN .. FLAGS)
+  case("abc", DOWN .. on "kern")
+  local why = "a value above 0 moves the glyphs apart (kern, Format 0)"
+  case("abc", DOWN .. on "vkrn", "[a=0@-255,-540+0,-770|b=1@-260,-591+0,-766#1|c=2@-265,-515+0,-735#1]", why)
+  case("abc", UP .. on "vkrn")
+  case("cba", UP .. on "vkrn", "[a=2@-255,-540+0,-770#1|b=1@-260,-591+0,-766#1|c=0@-265,-515+0,-735]", why)
+  case("abc", DOWN .. on "vkrn[1:3]", "[a=0@-255,-540+0,-720|b=1@-260,-540+0,-715|c=2@-265,-515+0,-735#1]", why)
+  case("ab", FLAGS .. " --features=vkrn")
+  note "vertical.md, Kerning: across the line a value above 0 goes to the right, from the glyph's own origin"
+  face("kern-across", with { kern = F.kern { down, { rows = { { "a", "b", 33 } }, bits = 4 } } })
+  case("ac acute", DOWN .. FLAGS)
+  case("abc", DOWN .. FLAGS)
+  case("abc", DOWN .. on "vkrn", "[a=0@-255,-540+0,-770|b=1@-227,-591+0,-766#1|c=2@-232,-515+0,-735#1]", why)
+  face("kern-across-ltr", with { kern = F.kern { { rows = { { "a", "b", 33 } }, bits = 5 } } })
+  case("ac acute", DOWN .. FLAGS)
+  note "vertical.md, Kerning: a vkrn in GPOS goes before the table"
+  face("kern-gpos", with { kern = F.kern { down }, GPOS = F.layout({ { "vkrn", 0 } }, { { F.pair { { "a", "b", { h = 7 } } } } }) })
+  case("abc", DOWN .. on "vkrn")
+end
