@@ -290,11 +290,10 @@ fn keep_drawn(face: &mut Sfnt) {
 /// tables changed in part.
 fn replace<'a>(face: &mut Sfnt<'a>, outlined: &'a Outlined, losses: &mut Vec<Loss>) -> Result<()> {
     face.version = outlined.version;
-    if face.version == OPENTYPE {
-        for tag in HINTS {
-            if face.tables.remove(&tag).is_some() && INSTRUCTIONS.contains(&tag) {
-                lose(losses, Loss::Hints);
-            }
+    // A font with CFF outlines may hold them too, where nothing reads them.
+    for tag in HINTS {
+        if face.tables.remove(&tag).is_some() && INSTRUCTIONS.contains(&tag) {
+            lose(losses, Loss::Hints);
         }
     }
     for (tag, table) in &outlined.tables {
@@ -735,6 +734,18 @@ mod tests {
             assert_eq!(face.tables[&tag], before.tables[&tag]);
         }
         assert_eq!(face.tables[&HMTX].len(), before.tables[&HMTX].len());
+    }
+
+    #[test]
+    fn instructions_beside_cff_outlines_go() {
+        let there = convert(REGULAR, Outlines::Cff).unwrap();
+        let mut face = read(&there.data).remove(0);
+        let cvt = INSTRUCTIONS[0];
+        face.tables.insert(cvt, Cow::Owned(vec![0, 1]));
+        let data = container::write(&[face]).unwrap();
+        let back = convert(&data, Outlines::TrueType).unwrap();
+        assert_eq!(back.losses, [Loss::Hints]);
+        assert!(!read(&back.data)[0].tables.contains_key(&cvt));
     }
 
     #[test]
