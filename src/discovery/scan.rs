@@ -92,49 +92,25 @@ pub(crate) enum Kind {
 /// one buffer, and where each entry's name ends with its kind.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Entries {
-    names: Vec<u8>,
-    ends: Vec<(u32, Kind)>,
+    /// The names one after another.
+    pub names: Vec<u8>,
+    /// Where each entry's name ends in them, the last with them, and its kind.
+    pub ends: Vec<(u32, Kind)>,
 }
 
 impl Entries {
-    /// The entries of `names`, one after another, and `ends`, where each
-    /// entry's name ends in them with its kind; `None` when an end is
-    /// before the last or past the names, or the last is not their end.
-    /// O(e) for e entries.
-    pub fn from_parts(names: Vec<u8>, ends: Vec<(u32, Kind)>) -> Option<Entries> {
-        let mut last = 0;
-        for &(end, _) in &ends {
-            if end < last || end as usize > names.len() {
-                return None;
-            }
-            last = end;
-        }
-        (last as usize == names.len()).then_some(Entries { names, ends })
-    }
-
     /// Adds an entry after the others. O(name length) amortised.
     pub fn push(&mut self, name: &OsStr, kind: Kind) {
         self.names.extend_from_slice(name.as_bytes());
         self.ends.push((self.names.len() as u32, kind));
     }
 
-    pub fn len(&self) -> usize {
-        self.ends.len()
-    }
-
-    /// The names one after another.
-    pub fn names(&self) -> &[u8] {
-        &self.names
-    }
-
     /// Each entry's name and kind, in name order.
     pub fn iter(&self) -> impl Iterator<Item = (&OsStr, Kind)> {
-        let starts = std::iter::once(0).chain(self.ends.iter().map(|&(end, _)| end));
-        starts.zip(&self.ends).map(|(start, &(end, kind))| {
-            (
-                OsStr::from_bytes(&self.names[start as usize..end as usize]),
-                kind,
-            )
+        let mut start = 0;
+        self.ends.iter().map(move |&(end, kind)| {
+            let name = &self.names[std::mem::replace(&mut start, end as usize)..end as usize];
+            (OsStr::from_bytes(name), kind)
         })
     }
 }

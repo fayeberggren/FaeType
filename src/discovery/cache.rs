@@ -130,7 +130,7 @@ const ABANDONED: Duration = Duration::from_secs(3600);
 /// not written. O(n + e + FORMAT) for n bytes written and e entries of
 /// `dir`.
 pub(crate) fn store(dir: &Path, index: &Index) -> io::Result<()> {
-    let entries: usize = index.directories.iter().map(|d| d.entries.len()).sum();
+    let entries: usize = index.directories.iter().map(|d| d.entries.ends.len()).sum();
     let data = encode(index);
     if entries > MAX_ENTRIES || data.len() as u64 > MAX_SIZE {
         return Err(io::Error::new(
@@ -235,8 +235,8 @@ pub(crate) fn encode(index: &Index) -> Vec<u8> {
         payload.bytes(dir.path.as_os_str().as_bytes());
         payload.i64(dir.mtime);
         payload.i64(dir.ctime);
-        payload.u32(dir.entries.len() as u32);
-        payload.bytes(dir.entries.names());
+        payload.u32(dir.entries.ends.len() as u32);
+        payload.bytes(&dir.entries.names);
         for (name, kind) in dir.entries.iter() {
             payload.u8(match kind {
                 Kind::Directory => 0,
@@ -431,8 +431,8 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
         }
         let mut ends = Vec::with_capacity(entries);
         let (mut start, mut previous) = (0, None);
-        for _ in 0..entries {
-            let kind = match reader.u8()? {
+        for &[kind, low, high] in reader.take(3 * entries)?.as_chunks().0 {
+            let kind = match kind {
                 0 => Kind::Directory,
                 1 => Kind::File,
                 2 => Kind::Other,
@@ -441,7 +441,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
             };
             // As the walk lists them: no `.` names, which it skips, and
             // in strictly ascending order.
-            let end = start + usize::from(reader.u16()?);
+            let end = start + usize::from(u16::from_le_bytes([low, high]));
             let name = names.get(start..end).ok_or(Corrupt("entry name"))?;
             if name.first().is_none_or(|&first| first == b'.')
                 || name.len() > MAX_NAME
@@ -452,12 +452,15 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
             ends.push((end as u32, kind));
             (start, previous) = (end, Some(name));
         }
-        let entries = Entries::from_parts(names.to_vec(), ends).ok_or(Corrupt("entry names"))?;
+        if start != names.len() {
+            return Err(Corrupt("entry names"));
+        }
+        let names = names.to_vec();
         index.directories.push(Directory {
             path,
             mtime,
             ctime,
-            entries,
+            entries: Entries { names, ends },
         });
     }
     let text = String::from_utf8(reader.bytes()?.to_vec()).map_err(|_| Corrupt("text"))?;
@@ -784,14 +787,6 @@ impl<'a> Reader<'a> {
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N], Corrupt> {
         Ok(self.take(N)?.try_into().expect("N bytes"))
-    }
-
-    fn u8(&mut self) -> Result<u8, Corrupt> {
-        Ok(self.array::<1>()?[0])
-    }
-
-    fn u16(&mut self) -> Result<u16, Corrupt> {
-        Ok(u16::from_le_bytes(self.array()?))
     }
 
     fn u32(&mut self) -> Result<u32, Corrupt> {
