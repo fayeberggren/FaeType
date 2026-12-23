@@ -412,12 +412,13 @@ pub(crate) const ASKED_BYTES: usize = 1024;
 
 /// Whether only their bytecode puts the components of a face's composites in
 /// place, as in some Chinese fonts of the 1990s, whose glyphs are strokes
-/// shared among thousands of characters. The font itself tells: a glyph's box
-/// holds what its bytecode makes of it, and a component lies outside it, by
-/// over a 16th of the em, where its record has it. Most of the composites with
-/// bytecode among `glyphs` decide, so that no single faulty glyph does. `data`
-/// gives a glyph's data, at most its first [`ASKED_BYTES`]. O(g + c) for g
-/// glyphs of c component records.
+/// shared among thousands of characters. The font itself tells: an ordinary
+/// composite's box holds its components' boxes, but in such a font nearly every
+/// box is as large as the em, whatever the glyph holds, so that a component lies
+/// outside its composite's, by over a 16th of the em, where its record has it.
+/// Most of the composites with bytecode among `glyphs` decide, so that a faulty
+/// one among them does not. `data` gives a glyph's data, at most its first
+/// [`ASKED_BYTES`]. O(g + c) for g glyphs of c component records.
 pub(crate) fn needs_bytecode<D: AsRef<[u8]>, E>(
     units_per_em: u16,
     glyphs: impl Iterator<Item = u16>,

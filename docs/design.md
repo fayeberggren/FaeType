@@ -420,15 +420,20 @@ tuples apply, and not at the axes' ends:
 
 In some Chinese fonts of the 1990s, such as versions of PMingLiU and DFKai-SB,
 each character is a composite of strokes that thousands of characters share, and
-only its bytecode moves them into place. Without it the strokes lie strewn
-about. Discovery leaves such a font out, so that another font draws the text. A
-caller who opens one by its path gets it, and can ask `Face::needs_bytecode`.
+only its bytecode gives the strokes their places and lengths. Without it they lie
+strewn about. To move each stroke whole would not mend that: of the 1.458 strokes
+in subsets of these two fonts, the bytecode changes the shape of 1.448. Discovery
+leaves such a font out, so that another font draws the text. A caller who opens
+one by its path gets it, and can ask `Face::needs_bytecode`.
 
-The font itself shows it, since a glyph's box holds what its bytecode makes of
-it. A font needs its bytecode when, of its composites that carry some, most place
-a component over a 16th of the em outside their own box. All 152 do in the two
-such fonts measured, subsets of PMingLiU and DFKai-SB from one foundry. None of
-the 96.989 in 489 other fonts does.
+The font itself shows it. An ordinary composite's box holds the boxes of its
+components. In such a font nearly every glyph has one and the same box, as large
+as the em, so a stroke that its record moves lies outside its character's box. A
+font needs its bytecode when, of its composites that carry some, most place a
+component over a 16th of the em outside their own box. All 152 do in those two
+subsets, whose fonts are from one foundry. None of the 96.989 in 489 other fonts
+does. A font that draws well without its bytecode but gives its glyphs such boxes
+would be taken for one that needs it. None of those 489 is.
 
 ## Grid fitting
 
