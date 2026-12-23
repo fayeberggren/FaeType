@@ -187,56 +187,33 @@ impl Paragraph {
         let paragraph_level =
             level.unwrap_or_else(|| first_strong_level(&original, 0..n, &matching));
 
-        let (mut classes, embedding) = explicit(&original, &matching, paragraph_level);
+        let (classes, embedding) = explicit(&original, &matching, paragraph_level);
+        let context = Context {
+            original: &original,
+            classes: &classes,
+            embedding: &embedding,
+            brackets,
+            matching: &matching,
+            paragraph_level,
+        };
         let mut levels = embedding.clone();
-
-        // X10: the level runs of the characters X9 keeps, linked across
-        // isolates into isolating run sequences.
-        let kept: Vec<usize> = (0..n).filter(|&index| !removed(original[index])).collect();
-        let mut runs: Vec<Range<usize>> = Vec::new();
-        let mut run_of = vec![usize::MAX; n];
-        for (position, &index) in kept.iter().enumerate() {
-            match runs.last_mut() {
-                Some(run) if embedding[kept[run.end - 1]] == embedding[index] => {
-                    run.end = position + 1
-                }
-                _ => runs.push(position..position + 1),
-            }
-            run_of[index] = runs.len() - 1;
-        }
-        let mut sequence = Vec::new();
-        for run in &runs {
-            let first = kept[run.start];
-            if original[first] == BidiClass::PDI && matching[first] < n {
-                continue;
-            }
-            sequence.clear();
-            let mut run = run.clone();
-            loop {
-                sequence.extend(kept[run.clone()].iter().copied());
-                let last = kept[run.end - 1];
-                if !isolate_initiator(original[last]) || matching[last] >= n {
-                    break;
-                }
-                run = runs[run_of[matching[last]]].clone();
-            }
-            let context = Context {
-                original: &original,
-                embedding: &embedding,
-                brackets,
-                matching: &matching,
-                paragraph_level,
-            };
-            resolve_sequence(&sequence, &mut classes, &mut levels, &context);
-        }
-
-        // The characters X9 removed take the level of the one before.
-        let mut previous = paragraph_level;
+        // The embedding level of the last character X9 keeps.
+        let mut before = None;
+        let mut sequence = Vec::with_capacity(n);
         for index in 0..n {
             if removed(original[index]) {
-                levels[index] = previous;
+                let previous = index.checked_sub(1).map(|previous| levels[previous]);
+                levels[index] = previous.unwrap_or(paragraph_level);
+                continue;
             }
-            previous = levels[index];
+            // X10: an isolating run sequence starts with each level run but
+            // those a PDI joins to its initiator's.
+            let joined = original[index] == BidiClass::PDI && matching[index] < n;
+            if before != Some(embedding[index]) && !joined {
+                let before = before.unwrap_or(paragraph_level);
+                resolve_sequence(&context, index, before, &mut sequence, &mut levels);
+            }
+            before = Some(embedding[index]);
         }
         Paragraph {
             level: paragraph_level,
@@ -464,7 +441,8 @@ fn explicit(
 struct Context<'a> {
     /// The characters' classes before the X rules.
     original: &'a [BidiClass],
-    /// The embedding levels X1–X8 give.
+    /// The classes and levels X1–X8 give.
+    classes: &'a [BidiClass],
     embedding: &'a [u8],
     brackets: &'a [Bracket],
     /// Each isolate initiator's matching PDI and each PDI's matching
@@ -473,37 +451,45 @@ struct Context<'a> {
     paragraph_level: u8,
 }
 
-/// W1–I2 for one isolating run sequence, the indices `sequence`. O(length
-/// of the sequence).
+/// X10–I2 for the isolating run sequence from `first` on, the level `before`
+/// it. O(length of the sequence and of the gaps X9 leaves after its
+/// characters).
 fn resolve_sequence(
-    sequence: &[usize],
-    classes: &mut [BidiClass],
-    levels: &mut [u8],
     context: &Context,
+    first: usize,
+    before: u8,
+    sequence: &mut Vec<usize>,
+    levels: &mut [u8],
 ) {
     use BidiClass::*;
     let Context {
         original,
+        classes,
         embedding,
         brackets,
         matching,
         paragraph_level,
     } = *context;
     let n = classes.len();
-    let first = sequence[0];
     let level = embedding[first];
-    let last = *sequence.last().expect("a sequence has a character");
-    // X10: sos and eos from the levels beside the sequence, skipping the
-    // characters X9 removed.
-    let before = (0..first).rev().find(|&index| !removed(original[index]));
-    let after = (last + 1..n).find(|&index| !removed(original[index]));
-    let sos = direction(level.max(before.map_or(paragraph_level, |index| embedding[index])));
-    let unmatched_initiator = isolate_initiator(original[last]) && matching[last] >= n;
-    let eos_level = match after {
-        Some(index) if !unmatched_initiator => embedding[index],
-        _ => paragraph_level,
+    // BD13: it goes on with the next character of its level, else from an
+    // isolate initiator to its PDI. The level after it is the paragraph's at
+    // the end of the text and where no PDI matches.
+    sequence.clear();
+    sequence.push(first);
+    let mut last = first;
+    let after = loop {
+        let next = (last + 1..n).find(|&next| !removed(original[next]));
+        let initiator = isolate_initiator(original[last]);
+        last = match next {
+            Some(next) if embedding[next] == level => next,
+            _ if initiator && matching[last] < n => matching[last],
+            Some(next) if !initiator => break embedding[next],
+            _ => break paragraph_level,
+        };
+        sequence.push(last);
     };
-    let eos = direction(level.max(eos_level));
+    let (sos, eos) = (direction(level.max(before)), direction(level.max(after)));
     let mut types: Vec<BidiClass> = sequence.iter().map(|&index| classes[index]).collect();
     let count = types.len();
 
@@ -604,7 +590,6 @@ fn resolve_sequence(
             (1, L | EN | AN) => 1,
             _ => 0,
         };
-        classes[index] = class;
     }
 }
 
