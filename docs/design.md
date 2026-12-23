@@ -1104,7 +1104,8 @@ in, and its `Line::content_width` with it.
 **Alignment.** Alignment and justification apply next. Justification widens the
 opportunities that shaping chose per cluster: CSS Text 3's word separators, and
 the boundaries next to characters of block scripts (such as Han) or wide ones.
-Line metrics are recorded.
+Characters that shaping hides count as absent: two visible ones have one
+opportunity between them, whatever is hidden there. Line metrics are recorded.
 
 **Hanging white space.** The white space that ends a line hangs past its width,
 as CSS Text 3 hangs spaces, tabs, and other space separators there, where it is

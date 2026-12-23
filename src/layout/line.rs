@@ -157,13 +157,13 @@ pub struct PlacedBox<'a> {
 }
 
 /// The justification of a segment: the space after each opportunity, and the
-/// cluster of its shaping from which its clusters take none: the line's last
-/// content cluster, or the segment's last where that has no opportunity before
-/// the next segment, else the one after it.
-#[derive(Clone, Copy, Debug, Default)]
+/// clusters of its shaping that take it: from its first that shows to the
+/// line's last content cluster, or to the segment's last where that has no
+/// opportunity before the next segment, else to the end.
+#[derive(Clone, Debug, Default)]
 struct Justify {
     each: f64,
-    end: usize,
+    clusters: Range<usize>,
 }
 
 /// A run of a line's clusters of one piece, bidi level, and style span.
@@ -242,16 +242,17 @@ impl<'a> Placed<'a> {
         &self.shapes.items[self.segment.piece.item]
     }
 
-    /// The justification opportunities of its clusters `range`, before the
-    /// justification's end: those onto the next cluster of the shaping, and
+    /// The justification opportunities of its clusters `range` that the
+    /// justification takes: those onto the next cluster of the shaping, and
     /// its last cluster's onto the next segment. O(1).
     fn opportunities(&self, range: Range<usize>) -> usize {
-        let end = range.end.min(self.segment.justify.end);
-        if range.start >= end {
+        let taken = &self.segment.justify.clusters;
+        let (start, end) = (range.start.max(taken.start), range.end.min(taken.end));
+        if start >= end {
             return 0;
         }
         let last = self.clusters().end - 1;
-        self.shapes.opportunities(range.start, end.min(last)) + usize::from(end > last)
+        self.shapes.opportunities(start, end.min(last)) + usize::from(end > last)
     }
 
     /// The advance of its clusters `range` with their letter spacing. O(1).
@@ -755,21 +756,30 @@ impl<'a> Context<'a> {
     /// Shares `room` pixels equally by the opportunities of the line
     /// `segments`, in logical order, up to its last content cluster, cluster
     /// `end` of the last segment, and past the last tab before that, so that
-    /// what follows the tab stays at its stop (CSS Text 3, 6.1). Whether
-    /// there is an opportunity and any room. O(s) for s segments.
+    /// what follows the tab stays at its stop (CSS Text 3, 6.1). Hidden
+    /// clusters count as absent: a segment's opportunity onto the next that
+    /// shows is after its last cluster. Whether there is an opportunity and
+    /// any room. O(s + h) for s segments and h hidden clusters that start one.
     fn fill(&self, segments: &mut [Segment], end: usize, room: f64) -> bool {
         let first = |piece: &Piece| &self.shapes(piece).clusters[piece.clusters.start];
         let is_tab = |segment: &Segment| first(&segment.piece).kind == Kind::Tab;
         let tab = segments.iter().rposition(is_tab);
         let segments = &mut segments[tab.map_or(0, |tab| tab + 1)..];
-        for next in 1..segments.len() {
-            let piece = &segments[next - 1].piece;
-            let last = &self.shapes(piece).clusters[piece.clusters.end - 1];
-            let opens = opens(last, first(&segments[next].piece));
-            segments[next - 1].justify.end = piece.clusters.end - usize::from(!opens);
-        }
-        if let Some(last) = segments.last_mut() {
-            last.justify.end = end;
+        // The last cluster of the last segment so far that shows any.
+        let (count, mut before) = (segments.len(), None);
+        for s in 0..count {
+            let piece = &segments[s].piece;
+            let clusters = &self.shapes(piece).clusters;
+            let Range { start, end: next } = piece.clusters;
+            let last = if s + 1 == count { end } else { next - 1 };
+            let shown = (start..=last).find(|&k| clusters[k].kind != Kind::Hidden);
+            segments[s].justify.clusters = shown.unwrap_or(start)..last;
+            if let Some(shown) = shown {
+                if before.is_some_and(|before| opens(before, &clusters[shown])) {
+                    segments[s - 1].justify.clusters.end += 1;
+                }
+                before = Some(&clusters[last]);
+            }
         }
         let opportunities = |segment: &Segment| {
             let clusters = segment.piece.clusters.clone();

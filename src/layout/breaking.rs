@@ -18,7 +18,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use crate::shape::{ShapeCache, is_default_ignorable};
+use crate::shape::ShapeCache;
 use crate::unicode::complex;
 use crate::unicode::props::{self, Script};
 use crate::unicode::segment::{self, MARK};
@@ -123,13 +123,6 @@ impl Reach {
             .copied()
             .unwrap_or(self.breaks.len() - 1)
     }
-}
-
-/// Whether `cluster`, of `text`, has a character that shaping does not hide.
-/// O(cluster).
-fn shows(text: &str, cluster: &Cluster) -> bool {
-    let mut chars = text[cluster.range()].chars();
-    chars.any(|c| !is_default_ignorable(u32::from(c)))
 }
 
 /// The ends that a line may take, from its first cluster, and
@@ -341,8 +334,8 @@ impl<'a> Breaker<'a> {
             .or_else(|| self.last_fitting(&ends, At::Anywhere, out))
             .unwrap_or_else(|| {
                 let rest = self.own.clusters[first + 1..self.reach.stop(first)].iter();
-                let shows = |cluster: &&Cluster| shows(&self.source.text, cluster);
-                let hidden = rest.clone().take_while(|c| !shows(c)).count();
+                let hidden = rest.clone().take_while(|c| c.kind == Kind::Hidden);
+                let hidden = hidden.count();
                 let hanging = rest.skip(hidden).take_while(|c| c.kind.hangs());
                 let next = first + 1 + hidden + hanging.count();
                 self.pieces(first, next, out);

@@ -216,9 +216,8 @@ pub(super) fn dominant(items: &[Item]) -> Option<&Item> {
 pub(super) enum Kind {
     /// Anything drawn.
     Content,
-    /// Only characters that shaping hides, which draw nothing: told from
-    /// content in a paragraph with letter spacing alone, which passes over
-    /// them.
+    /// Only characters that shaping hides, which draw nothing. Letter spacing
+    /// and justification pass over them.
     Hidden,
     /// White space that hangs at the end of a line ([`hanging_space`]).
     Space,
@@ -262,11 +261,11 @@ pub(super) struct Cluster {
     /// first part has them all.
     first_glyph: u32,
     last_glyph: u32,
-    /// The justification opportunities between the clusters up to it: after
-    /// a cluster that starts with a word separator, or where it or the
-    /// cluster after it holds a block-script character.
+    /// The justification opportunities between the clusters up to it
+    /// ([`opens`]).
     opportunities: u32,
     pub kind: Kind,
+    /// Of a hidden cluster, that of the cluster before it.
     pub widens: Widens,
     /// A break before it would shape differently (HarfBuzz's
     /// `UNSAFE_TO_BREAK`); never at an item's start, where it is safe.
@@ -325,9 +324,11 @@ pub(super) struct Shapes {
 /// Whether justification may widen the boundary between `cluster` and
 /// `next`, the cluster after it on its line: after a word separator, and
 /// on either side of a block-script character (CSS Text 3), but not inside
-/// a ligature. O(1).
+/// a ligature, and of the boundaries around hidden clusters only the last.
+/// O(1).
 pub(super) fn opens(cluster: &Cluster, next: &Cluster) -> bool {
-    !next.inner && (cluster.widens != Widens::Nowhere || next.widens == Widens::Around)
+    let widens = cluster.widens != Widens::Nowhere || next.widens == Widens::Around;
+    widens && !next.inner && next.kind != Kind::Hidden
 }
 
 impl Shapes {
@@ -403,7 +404,7 @@ impl Shapes {
     }
 
     /// Pushes `cluster`, advancing `advance` pixels. O(1).
-    pub fn push(&mut self, cluster: Cluster, advance: f32) {
+    pub fn push(&mut self, mut cluster: Cluster, advance: f32) {
         let at = self.count();
         // The end mark has the sums of those before it.
         let Cluster {
@@ -411,8 +412,12 @@ impl Shapes {
             mut opportunities,
             ..
         } = self.clusters[at];
-        if at > 0 && opens(&self.clusters[at - 1], &cluster) {
-            opportunities += 1;
+        if at > 0 {
+            let before = &self.clusters[at - 1];
+            opportunities += u32::from(opens(before, &cluster));
+            if cluster.kind == Kind::Hidden {
+                cluster.widens = before.widens;
+            }
         }
         self.clusters[at] = Cluster {
             x,
@@ -518,19 +523,11 @@ impl Shapes {
 
     /// Gives the clusters from `first` on, those of `item`, the letter spacing
     /// of its style ([`Space::about`]): none for a separator and for one that
-    /// shaping hides, which it marks, and none between the parts of a
-    /// ligature. O(range), plus [`Space::about`], and O(1) in a paragraph
-    /// without spacing.
+    /// shaping hides, and none between the parts of a ligature. O(range), plus
+    /// [`Space::about`], and O(1) in a paragraph without spacing.
     fn space_out(&mut self, source: &Source, item: &Item, first: usize) {
         if !source.spaced {
             return;
-        }
-        for cluster in &mut self.clusters[first..] {
-            let mut chars = source.text[cluster.range()].chars();
-            let hidden = chars.all(|c| is_default_ignorable(u32::from(c)));
-            if cluster.kind == Kind::Content && hidden {
-                cluster.kind = Kind::Hidden;
-            }
         }
         let space = |pair: &[Cluster]| {
             let [cluster, next] = pair else {
@@ -804,20 +801,22 @@ pub(super) fn shape_alone(
 
 /// The kind and the justification class of a cluster of characters `text`,
 /// in an item at its paragraph's embedding level (`at_level`) or not: a
-/// separator, white space that hangs ([`hanging_space`]), or content; and
-/// widened around it where any character is of a block script, else after it
+/// separator, white space that hangs ([`hanging_space`]), hidden, or content;
+/// and widened around it where any character is of a block script, else after it
 /// where its first separates words. O(text).
 fn classify(text: &str, at_level: bool) -> (Kind, Widens) {
-    let (mut breaks, mut hangs, mut block) = (true, true, false);
+    let (mut breaks, mut hangs, mut hidden, mut block) = (true, true, true, false);
     for c in text.chars() {
         let properties = props::get(c);
         breaks &= is_break(properties);
         hangs &= hanging_space(c, properties, at_level);
+        hidden &= properties.default_ignorable && is_default_ignorable(u32::from(c));
         block |= is_block(properties);
     }
-    let kind = match (breaks, hangs) {
-        (true, _) => Kind::Break,
-        (_, true) => Kind::Space,
+    let kind = match (breaks, hangs, hidden) {
+        (true, ..) => Kind::Break,
+        (_, true, _) => Kind::Space,
+        (.., true) => Kind::Hidden,
         _ => Kind::Content,
     };
     let widens = if block {

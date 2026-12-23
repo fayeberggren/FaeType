@@ -9,7 +9,7 @@ use super::shaped::{Cluster, Item, Kind, Setting, Shaped, Shapes, is_break};
 use super::spacing::Space;
 use super::*;
 use crate::face::FaceInstance;
-use crate::shape::ShapedRun;
+use crate::shape::{ShapedRun, is_default_ignorable};
 use crate::tables::base::{Baseline, Baselines};
 use crate::test_fonts;
 use crate::unicode::bidi::Paragraph as Bidi;
@@ -1172,6 +1172,54 @@ fn soft_broken_lines_justify() {
     let text = "\u{5d0}\u{5d0} \u{5d1}\u{5d1} \u{5d2}\u{5d2}";
     let layout = aligned(text, 5.5, None, Align::Justify);
     assert_eq!(lefts(&layout)[0], [-1.0, 0.0, 1.0, 2.5, 3.5, 4.5]);
+}
+
+#[test]
+fn justification_passes_over_hidden_characters() {
+    let is_hidden = |c: char| is_default_ignorable(u32::from(c));
+    let [mono, ..] = faces();
+    let flow = ParagraphStyle {
+        direction: Some(Direction::LeftToRight),
+        align: Align::Justify,
+        ..wide(4.5 * ADVANCE)
+    };
+    // The places of the letters and spaces in styles that meet at `cut`.
+    let places = |text: &str, cut: usize| {
+        let mut other = style(&[&mono], MONO);
+        other.color = [1.0; 4];
+        let styles = [(0..cut, style(&[&mono], MONO)), (cut..text.len(), other)];
+        let spans = styles.map(|(range, style)| StyleSpan { range, style });
+        let layout = ParagraphLayout::new(&mut ShapeCache::new(), text, &spans, &flow);
+        let shows = |glyph: &Glyph| !text[glyph.cluster..].starts_with(is_hidden);
+        let mut found = Vec::new();
+        for line in layout.lines() {
+            let glyphs = line.runs().flat_map(|run| run.glyphs()).filter(shows);
+            found.extend(glyphs.map(|glyph| (glyph.x, glyph.y)));
+        }
+        found
+    };
+    let near = |(a, b): (&(f32, f32), &(f32, f32))| (a.0 - b.0).abs() < 1e-3 && a.1 == b.1;
+    let han = "\u{4e00}\u{4e8c}\u{4e09}\u{56db}\u{4e94}\u{516d}\u{4e03}\u{516b}\u{4e5d}";
+    let spaced = "\u{4e00}\u{4e8c}\u{4e09}\u{56db} \u{4e94}\u{516d}\u{4e03}\u{516b}\u{4e5d}";
+    let hidden = ["\u{200e}", "\u{200b}", "\u{2067}", "\u{200e}\u{200b}"];
+    // Beside Latin letters and spaces, all but the first move the breaks.
+    let mark = &hidden[..1];
+    for (text, hidden) in [(han, &hidden[..]), (spaced, mark), ("a b c d e f", mark)] {
+        let plain = places(text, 0);
+        assert!(plain[2].0 > 2.1 * ADVANCE, "{plain:?}");
+        let check = |at: usize, hidden: &str| {
+            let text = [&text[..at], hidden, &text[at..]].concat();
+            for (cut, _) in text.char_indices() {
+                let found = places(&text, cut);
+                let same = found.len() == plain.len() && found.iter().zip(&plain).all(near);
+                assert!(same, "{text:?} cut at {cut}: {found:?}, not {plain:?}");
+            }
+        };
+        for hidden in hidden {
+            text.char_indices().for_each(|(at, _)| check(at, hidden));
+            check(text.len(), hidden);
+        }
+    }
 }
 
 /// A text laid out in Comic Mono: its width in advances, base direction,
