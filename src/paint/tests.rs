@@ -1542,22 +1542,22 @@ fn rows_encode_as_each_pixel_alone_does() {
             .iter()
             .map(|&pixel| pixels::encoded(pixel, form))
             .collect();
-        for kernel in Kernel::supported() {
-            let mut out = vec![0; pixels.len() * form.bytes()];
-            kernel.run(pixels::Encode {
-                row: &row,
-                skip: 0,
-                form,
-                out: &mut out,
-            });
-            for (i, (out, alone)) in out.chunks_exact(form.bytes()).zip(&alone).enumerate() {
-                let (level, pixel) = (kernel.name(), pixels[i]);
-                // The alpha is the last byte of four.
-                assert_eq!(
-                    out,
-                    &alone[4 - form.bytes()..],
-                    "{level}, {form:?}: {pixel:?}"
-                );
+        // The whole row, and a part that starts and ends within a block.
+        for part in [0..pixels.len(), 3..pixels.len() - 2] {
+            for kernel in Kernel::supported() {
+                let mut out = vec![0; part.len() * form.bytes()];
+                kernel.run(pixels::Encode {
+                    row: &row,
+                    skip: part.start,
+                    form,
+                    out: &mut out,
+                });
+                for (out, i) in out.chunks_exact(form.bytes()).zip(part.clone()) {
+                    let (level, pixel) = (kernel.name(), pixels[i]);
+                    // The alpha is the last byte of four.
+                    let alone = &alone[i][4 - form.bytes()..];
+                    assert_eq!(out, alone, "{level}, {form:?}: {pixel:?}");
+                }
             }
         }
     }
