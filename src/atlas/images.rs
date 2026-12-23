@@ -63,9 +63,8 @@ struct Held {
 pub(super) struct Images {
     /// The images, by their keys' hashes.
     held: Table<Held>,
-    /// Each kept image's hash and charge by when it was last used, oldest
-    /// first.
-    order: BTreeMap<(u64, u64), (u64, u64)>,
+    /// Each kept image's hash by when it was last used, oldest first.
+    order: BTreeMap<(u64, u64), u64>,
     /// The next use's sequence number.
     next: u64,
     /// The bytes the kept images are charged.
@@ -104,30 +103,22 @@ impl fmt::Debug for Images {
 }
 
 impl Images {
-    /// The bytes of the images `frame` used. O(1).
-    fn used_by(&self, frame: u64) -> u64 {
-        if self.latest.0 == frame {
-            self.latest.1
-        } else {
-            0
-        }
-    }
-
-    /// Counts `bytes` more as used by `frame`, the latest frame. O(1).
-    fn use_in(&mut self, frame: u64, bytes: u64) {
+    /// The bytes of the images `frame`, the latest frame, used. O(1).
+    fn used_by(&mut self, frame: u64) -> &mut u64 {
         if self.latest.0 != frame {
             self.latest = (frame, 0);
         }
-        self.latest.1 += bytes;
+        &mut self.latest.1
     }
 
-    /// Forgets the image last used at `used`, charged `bytes`, from the
-    /// order and the counts. O(log n) for n images kept.
-    fn unorder(&mut self, used: (u64, u64), bytes: u64) {
-        self.order.remove(&used);
-        self.bytes -= bytes;
-        if used.0 == self.latest.0 {
-            self.latest.1 -= bytes;
+    /// Takes `held`, which the table holds no longer, out of the order and
+    /// the counts. O(log n) for n images kept.
+    fn uncount(&mut self, held: &Held) {
+        let charge = held.image.charge();
+        self.order.remove(&held.used);
+        self.bytes -= charge;
+        if held.used.0 == self.latest.0 {
+            self.latest.1 -= charge;
         }
     }
 
@@ -138,13 +129,11 @@ impl Images {
         let held = self.held.find_mut(hash, |held| held.key == *key)?;
         let image = held.image.clone();
         if held.used.0 != frame {
-            let (old, used) = (held.used, (frame, self.next));
-            held.used = used;
+            self.order.remove(&held.used);
+            held.used = (frame, self.next);
+            self.order.insert(held.used, hash);
             self.next += 1;
-            let bytes = image.charge();
-            self.order.remove(&old);
-            self.order.insert(used, (hash, bytes));
-            self.use_in(frame, bytes);
+            *self.used_by(frame) += image.charge();
         }
         Some(image)
     }
@@ -159,28 +148,29 @@ impl Images {
         let image = Arc::new(image);
         self.remove(hash, &key);
         let charge = image.charge();
-        if image.pixels.is_empty() || self.used_by(frame).saturating_add(charge) > self.budget {
+        if image.pixels.is_empty() || *self.used_by(frame) + charge > self.budget {
             return image;
         }
-        while self.bytes + charge > self.budget {
-            match self.order.first_key_value() {
-                Some((&used, _)) if used.0 != frame => self.drop(used),
-                _ => return image,
+        // The oldest is none of this frame's, beside which the image fits.
+        while self.bytes + charge > self.budget
+            && let Some((used, hash)) = self.order.pop_first()
+        {
+            if let Some(oldest) = self.held.remove(hash, |held| held.used == used) {
+                self.uncount(&oldest);
             }
         }
-        let used = (frame, self.next);
-        self.next += 1;
-        self.bytes += charge;
-        self.order.insert(used, (hash, charge));
-        self.use_in(frame, charge);
         let held = Held {
             key,
             image: image.clone(),
-            used,
+            used: (frame, self.next),
         };
+        self.next += 1;
+        self.bytes += charge;
+        *self.used_by(frame) += charge;
+        self.order.insert(held.used, hash);
         // A home crowded past the table's window forgets an image.
         if let Some(dropped) = self.held.insert(hash, held) {
-            self.unorder(dropped.used, dropped.image.charge());
+            self.uncount(&dropped);
         }
         image
     }
@@ -189,16 +179,8 @@ impl Images {
     /// O(k + log n) as for [`Images::find`].
     pub(super) fn remove(&mut self, hash: u64, key: &Key) -> Option<Arc<Image>> {
         let held = self.held.remove(hash, |held| held.key == *key)?;
-        self.unorder(held.used, held.image.charge());
+        self.uncount(&held);
         Some(held.image)
-    }
-
-    /// Stops keeping the image last used at `used`. O(k + log n).
-    fn drop(&mut self, used: (u64, u64)) {
-        if let Some(&(hash, bytes)) = self.order.get(&used) {
-            self.held.remove(hash, |held| held.used == used);
-            self.unorder(used, bytes);
-        }
     }
 
     #[cfg(test)]
@@ -222,9 +204,12 @@ mod tests {
         }
     }
 
-    /// The charges the order holds, which `bytes` must equal. O(n).
+    /// The charges of the images the order names, which `bytes` must equal.
+    /// O(n).
     fn ordered(images: &Images) -> u64 {
-        images.order.values().map(|&(_, bytes)| bytes).sum()
+        let named = |(&used, &hash)| images.held.find(hash, |held| held.used == used);
+        let charge = |held: Option<&Held>| held.unwrap().image.charge();
+        images.order.iter().map(named).map(charge).sum()
     }
 
     /// Images whose keys all share one hash, as an adversary's would: the
