@@ -329,7 +329,7 @@ impl Compiler<'_> {
         let fitting = SCALES.into_iter().find_map(|scale| {
             let columns = Window::new(tw * sx * scale, shown.map(|s| s[0]));
             let rows = Window::new(th * sy * scale, shown.map(|s| s[1]));
-            let fits = self.fits(columns.pixels, rows.pixels);
+            let fits = self.fits(scale, columns.pixels, rows.pixels);
             fits.then_some((scale, columns, rows))
         });
         let Some((scale, columns, rows)) = fitting else {

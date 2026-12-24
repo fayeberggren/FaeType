@@ -61,8 +61,8 @@ const STROKE_UNIT: u64 = 16;
 
 /// The pixels, for each of the device's along an axis, that an image drawn
 /// beforehand may hold: it takes the first at which it fits
-/// ([`Compiler::fits`]). One that does not at the last, where it would show as
-/// a smear, is left out alone.
+/// ([`Compiler::fits`]). One that is too large for an image at the last, where
+/// it would show as a smear, is left out alone.
 pub(super) const SCALES: [f64; 5] = [1.0, 1.0 / 2.0, 1.0 / 4.0, 1.0 / 8.0, 1.0 / 16.0];
 
 /// What a compilation starts from.
@@ -619,13 +619,21 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// Whether an image drawn beforehand may hold `width` × `height` pixels: at
-    /// most [`paint::WIDEST`] a side, and [`Self::most`] in all. One that may
-    /// not draws at the next of the [`SCALES`]. O(1).
-    pub fn fits(&mut self, width: f64, height: f64) -> bool {
-        let fits = width.max(height) <= f64::from(paint::WIDEST) && width * height <= self.most;
+    /// Whether an image drawn beforehand may show `width` × `height` pixels at
+    /// `scale`: at most [`paint::WIDEST`] a side, and [`Self::most`] in all. One
+    /// that may not draws at the next of the [`SCALES`]. At the last it shows more
+    /// than [`Self::most`] too, up to all that [`paint::max_image`] holds: a
+    /// picture without the room for that fails, rather than lack the image. O(1).
+    pub fn fits(&mut self, scale: f64, width: f64, height: f64) -> bool {
+        let pixels = width * height;
+        let most = if scale == SCALES[SCALES.len() - 1] {
+            (paint::max_image(self.size) / 4) as f64
+        } else {
+            self.most
+        };
+        let fits = width.max(height) <= f64::from(paint::WIDEST) && pixels <= most;
         if fits {
-            self.largest = self.largest.max(width * height);
+            self.largest = self.largest.max(pixels);
         }
         fits
     }
@@ -1380,7 +1388,7 @@ impl<'a> Compiler<'a> {
             // How much of it shows is not known before a glyph's pixels are.
             if self.area.is_none() {
                 self.largest = self.most;
-            } else if !self.fits(right - left, bottom - top) {
+            } else if !self.fits(scale, right - left, bottom - top) {
                 continue;
             }
             let place = Place {

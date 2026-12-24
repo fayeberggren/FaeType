@@ -3127,7 +3127,7 @@ picture and is turned by 45° shows √2 times the picture's sides, so a filtere
 image may have 8.192 pixels a side. One that would pass that draws from half as
 many pixels along each axis, or else a quarter, an eighth, or a 16th of them, and
 so a little softer. A non-scaling stroke in it keeps its width in the picture's
-pixels. One that does not fit even then is left out alone.
+pixels. One that would pass it even then is left out alone.
 
 - What the images and the rest of the picture take is known before any of them
   draws. Where it passes the memory or the pixel operations, the picture compiles
@@ -3135,6 +3135,8 @@ pixels. One that does not fit even then is left out alone.
   pixels that the largest had. So the largest draws from half as many pixels along
   each axis, a quarter of them and those that rounding up adds, and small ones
   stay sharp.
+- An image has a 16th of the pixels along each axis at least. A picture without
+  the room for that draws nothing, rather than lack the image.
 - What the compilations that failed took counts apart from the picture's, up to
   as much again. Past that the picture draws nothing.
 - How much of an image shows is not known the first time that an SVG glyph

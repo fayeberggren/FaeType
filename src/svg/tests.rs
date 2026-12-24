@@ -2261,6 +2261,29 @@ fn draws_turned_filtered_elements_past_the_work_from_fewer_pixels() {
     assert!(a >= 254 && r.abs_diff(191) <= 1 && g.abs_diff(225) <= 1 && b.abs_diff(204) <= 1);
 }
 
+/// A picture that has no room for its turned elements with filters from the
+/// fewest pixels either fails, rather than draw without them.
+#[test]
+fn a_picture_past_the_work_never_lacks_its_turned_filtered_elements() {
+    // The offsets take 2,00 × 10⁷ of the 2,04 × 10⁷ pixel operations that the
+    // picture may take, and each turned rect at least 1,2 × 10⁵.
+    let drawn = |turned: usize| {
+        let offsets = "<feOffset/>".repeat(960);
+        let turned = r##"<rect width="100" height="100" fill="red"
+              transform="rotate(45 50 50)" filter="url(#f)"/>"##
+            .repeat(turned);
+        let svg = doc(&format!(
+            r##"<filter id="f"><feOffset/></filter>
+                <filter id="g" x="0" y="0" width="1" height="1">{offsets}</filter>
+                <rect width="100" height="100" filter="url(#g)"/>{turned}"##
+        ));
+        try_draw(&svg, 100, 100)
+    };
+    assert_eq!(at(&drawn(2).unwrap(), 50, 50), [255, 0, 0, 255]);
+    let refused = drawn(3).map(|_| ());
+    assert_eq!(refused, Err(Error::Paint(crate::paint::Error::Work)));
+}
+
 /// A non-scaling stroke is as wide in the picture from an image of fewer pixels:
 /// where a user unit is a pixel, as wide as a scaling one.
 #[test]
