@@ -873,8 +873,9 @@ than a try:
   and the last one of a subtable. Of a coverage that lists more than 64 glyphs or
   ranges only the two ends are read. The row has a sieve of its own glyphs, those
   of one syllable while the walk is in it, and an entry whose sieve shares no bit
-  with it is passed by in one step. Elsewhere only a glyph that the entry's sieve
-  and the subtable's let through is searched in the subtable's coverage.
+  with it is passed by in one step. A try goes through the sieves of the
+  subtables alone, and only where one has the glyph does it read of that subtable,
+  first the coverage and then the rest.
 
 A contextual lookup can hold a rule for each distance at which some glyph may
 stand, each in a subtable of its own, and Duployan's do. So a try finds the

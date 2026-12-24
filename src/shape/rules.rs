@@ -13,11 +13,41 @@ use super::{Form, Job, Open, Place, Saw, Subtable, Tried, View};
 
 /// Tries the `subtables` of the lookup `open` at the glyph at `place`, in order
 /// and until one applies. The walk calls it at level 0, and a rule one level below
-/// its own. O(subtables × log glyphs), and what those that cover the glyph cost.
+/// its own. O(subtables × log glyphs), and as [`try_these`] if one begins there,
+/// which at most glyphs none does.
+#[inline(always)]
 pub(super) fn try_at(
     job: &mut Job,
     open: &Open,
     subtables: impl Iterator<Item = impl Borrow<Subtable>>,
+    place: Place,
+    level: u8,
+) -> Tried {
+    let (work, data, glyph) = (job.work, open.data, job.row[place].glyph);
+    let asked = subtables.take_while(|_| work.ask(1));
+    let mut begun = asked.filter_map(|subtable| {
+        let subtable = subtable.borrow();
+        let (data, index) = subtable.begins(data, glyph)?;
+        Some((subtable.kind, data, index))
+    });
+    match begun.next() {
+        Some(first) => try_these(job, open, first, &mut begun, place, level),
+        None => Tried {
+            matched: work.spent(),
+            ..nothing(place)
+        },
+    }
+}
+
+/// Goes on with [`try_at`] where subtables begin, `first` and then the `others`:
+/// of each the type, the bytes and the index of the glyph in its coverage. O(1)
+/// for each, and what it costs to apply it.
+#[inline(never)]
+fn try_these<'a>(
+    job: &mut Job,
+    open: &Open,
+    first: (u8, &'a [u8], u16),
+    others: &mut impl Iterator<Item = (u8, &'a [u8], u16)>,
     place: Place,
     level: u8,
 ) -> Tried {
@@ -27,23 +57,19 @@ pub(super) fn try_at(
         return tried;
     }
     job.lines.iter_mut().for_each(Line::forget);
-    for subtable in subtables {
-        if !job.work.ask(1) {
-            break;
-        }
-        let (subtable, glyph) = (subtable.borrow(), job.row[place].glyph);
-        if let Some((data, index)) = subtable.begins(open.data, glyph)
-            && job.work.charge(1)
-        {
-            match apply(job, &open.view, subtable.kind, data, index, place, level) {
-                Ok(applied) => {
-                    let saw = tried.saw.max(applied.saw);
-                    tried = Tried { saw, ..applied };
-                    break;
-                }
-                Err(saw) => tried.saw = tried.saw.max(saw),
+    let mut next = Some(first);
+    while let Some((kind, data, index)) = next
+        && job.work.charge(1)
+    {
+        match apply(job, &open.view, kind, data, index, place, level) {
+            Ok(applied) => {
+                let saw = tried.saw.max(applied.saw);
+                tried = Tried { saw, ..applied };
+                break;
             }
+            Err(saw) => tried.saw = tried.saw.max(saw),
         }
+        next = others.next();
     }
     tried.matched |= job.work.spent();
     tried
@@ -62,9 +88,7 @@ fn nothing(place: Place) -> Tried {
 /// Tries the subtable `data` of type `kind`, whose coverage has the glyph at
 /// `place` at `index`, for a lookup that sees its input as `view`. `Err` if the
 /// next one is to be asked. An adjustment by 0 is no match, but none is asked
-/// behind it (P3). A function of its own, as at most glyphs that a lookup is tried
-/// at no subtable begins.
-#[inline(never)]
+/// behind it (P3).
 fn apply(
     job: &mut Job,
     view: &View,
@@ -177,7 +201,7 @@ pub(super) fn has_form(job: &Job, entries: Range<u16>, glyphs: &[u16]) -> Form {
         return form;
     };
     for entry in &job.recipe.entries[entries.start.into()..entries.end.into()] {
-        for subtable in job.recipe.subtables_of(entry) {
+        for subtable in job.recipe.that_may_begin(entry, first, job.work) {
             if form == Form::Alone || !job.work.ask(1) {
                 return form;
             }

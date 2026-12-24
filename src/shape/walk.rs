@@ -161,8 +161,9 @@ fn go_on(job: &mut Job, entry: &Entry, open: &Open, place: Place, learns: bool) 
     if !open.view.is_on(record) || !entry.sieve.may_hold(record.glyph) {
         return place + 1;
     }
-    let subtables = job.recipe.subtables_of(entry);
-    let tried = try_at(job, open, subtables.iter(), place, 0);
+    let recipe = job.recipe;
+    let subtables = recipe.that_may_begin(entry, record.glyph, job.work);
+    let tried = try_at(job, open, subtables, place, 0);
     if learns {
         learn(job, &open.view, place, &tried);
     }

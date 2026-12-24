@@ -654,6 +654,19 @@ impl Recipe {
         &self.subtables[entry.subtables.start as usize..entry.subtables.end as usize]
     }
 
+    /// Those of them whose sieves have `glyph`, in the same order. O(subtables).
+    fn that_may_begin(
+        &self,
+        entry: &Entry,
+        glyph: u16,
+        work: &Work,
+    ) -> impl Iterator<Item = &Subtable> {
+        let subtables = self.subtables_of(entry);
+        work.pass(subtables.len() as u64 / 8);
+        let bit = 1 << (glyph & 63);
+        subtables.iter().filter(move |its| its.glyphs & bit != 0)
+    }
+
     /// The bytes that it holds.
     fn bytes(&self) -> usize {
         size_of_val(&self.entries[..])

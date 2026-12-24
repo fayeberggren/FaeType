@@ -178,10 +178,9 @@ impl<'a> Lookup<'a> {
 impl Subtable {
     /// Its bytes in `table` from its start on, and the index of `glyph` in its
     /// coverage. `None` if it doesn't begin there. O(log glyphs), and O(1) for
-    /// most glyphs that it doesn't begin at.
+    /// a glyph that isn't between its first and its last one.
     pub fn begins<'a>(&self, table: &'a [u8], glyph: u16) -> Option<(&'a [u8], u16)> {
-        let may_begin = self.glyphs >> (glyph & 63) & 1 != 0;
-        if !may_begin || !(self.first..=self.last).contains(&glyph) {
+        if !(self.first..=self.last).contains(&glyph) {
             return None;
         }
         let index = coverage(from(table, self.coverage as usize).ok()?, glyph)?;

@@ -316,9 +316,9 @@ fn begins_at(job: &Job, entry: &Entry, record: &Record) -> bool {
         // the font has classes.
         let passed_over = job.gdef.has_glyph_classes() && open.view.passes(record);
         !passed_over
-            && job.recipe.subtables_of(entry).iter().any(|subtable| {
-                job.learning.ask(1) && subtable.begins(open.data, record.glyph).is_some()
-            })
+            && (job.recipe)
+                .that_may_begin(entry, record.glyph, &job.learning)
+                .any(|its| job.learning.ask(1) && its.begins(open.data, record.glyph).is_some())
     })
 }
 
