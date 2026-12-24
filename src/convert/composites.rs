@@ -16,8 +16,12 @@ const MOST: usize = 16;
 /// The work of a contour beside that on its points, measured.
 const CONTOUR: u64 = 64;
 
+/// The bytes that all may take of what tells their contours apart, several times
+/// what the largest fonts need.
+pub const ROOM: usize = 1 << 26;
+
 /// What tells a glyph's contours from others'.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Glyph {
     /// What each contour is but for where it lies, and how it lies from the one
     /// before it.
@@ -60,15 +64,32 @@ impl Glyph {
 }
 
 /// The glyphs of a font so far.
-#[derive(Debug, Default)]
-pub struct Composites(Vec<Glyph>);
+#[derive(Debug)]
+pub struct Composites {
+    glyphs: Vec<Glyph>,
+    /// The bytes that more may take, [`ROOM`] at first.
+    room: usize,
+}
 
 impl Composites {
+    pub fn new(room: usize) -> Composites {
+        Composites {
+            glyphs: Vec::new(),
+            room,
+        }
+    }
+
     /// Adds the next glyph, as [`Contours::write`] and [`Variations::push`] have
-    /// it. The work joins `work`. O(p × l) for p points in l layers.
+    /// it. One that there is no room for stays as it is, and none is made of it. The
+    /// work joins `work`. O(p × l) for p points in l layers.
     pub fn push(&mut self, glyph: &Contours, moves: Moves, overlap: bool, work: &mut u64) {
         let count = glyph.ends().len();
         *work += CONTOUR * count as u64;
+        let own = size_of::<[u64; 2]>() + glyph.layers.len() * size_of::<[i16; 2]>();
+        let Some(room) = (self.room).checked_sub(count * own + size_of_val(&moves[..])) else {
+            return self.glyphs.push(Glyph::default());
+        };
+        self.room = room;
         let ends = glyph.ends().iter().copied();
         let from: Vec<usize> = [0].into_iter().chain(ends).collect();
         let mut steps: Vec<[i32; 2]> = Vec::new();
@@ -96,7 +117,7 @@ impl Composites {
                 .map(|start| start.map(|value| value as i16))
                 .collect()
         };
-        self.0.push(Glyph {
+        self.glyphs.push(Glyph {
             contours,
             starts: glyph.layers.iter().flat_map(first).collect(),
             regions: glyph.regions.clone(),
@@ -110,12 +131,12 @@ impl Composites {
     /// to the next; none are made of composites. O(c + g log g) for c contours
     /// of g glyphs.
     fn parts(&self, offsets: &[u32]) -> Vec<Vec<(u16, usize)>> {
-        let mut all = vec![Vec::new(); self.0.len()];
-        let mut order: Vec<usize> = (0..self.0.len()).collect();
-        order.sort_by_key(|&at| self.0[at].contours.len());
+        let mut all = vec![Vec::new(); self.glyphs.len()];
+        let mut order: Vec<usize> = (0..self.glyphs.len()).collect();
+        order.sort_by_key(|&at| self.glyphs[at].contours.len());
         let mut known: HashMap<u64, u16> = HashMap::new();
         for at in order {
-            let glyph = &self.0[at];
+            let glyph = &self.glyphs[at];
             let count = glyph.contours.len();
             // With all so near, those of two lie within 16 bits of each other.
             let mut starts = glyph.starts.iter().flatten();
@@ -158,7 +179,7 @@ impl Composites {
         let old = std::mem::take(variations);
         let mut old = old.glyphs();
         let (mut start, mut end) = (0, 0);
-        for ((glyph, parts), offset) in self.0.iter().zip(&parts).zip(&mut offsets[1..]) {
+        for ((glyph, parts), offset) in self.glyphs.iter().zip(&parts).zip(&mut offsets[1..]) {
             let own = start..*offset as usize;
             start = own.end;
             let simple = old.next();
@@ -175,7 +196,9 @@ impl Composites {
                 // each region moves it.
                 let mut places: BTreeMap<Option<u16>, Vec<[i32; 2]>> = BTreeMap::new();
                 for (number, &(part, at)) in parts.iter().enumerate() {
-                    for (own, at, sign) in [(glyph, at, 1), (&self.0[usize::from(part)], 0, -1)] {
+                    for (own, at, sign) in
+                        [(glyph, at, 1), (&self.glyphs[usize::from(part)], 0, -1)]
+                    {
                         for (region, starts) in own.layers() {
                             let still = || vec![[0; 2]; parts.len()];
                             let by = &mut places.entry(region).or_insert_with(still)[number];
@@ -238,8 +261,13 @@ mod tests {
     /// The bytes of glyphs of these contours, made of others where they can be,
     /// their variations, and the most that one is made of.
     fn made(glyphs: &[(&[Part], bool)]) -> (Vec<Vec<u8>>, Variations, usize) {
+        made_in(ROOM, glyphs)
+    }
+
+    /// The same with so much `room`.
+    fn made_in(room: usize, glyphs: &[(&[Part], bool)]) -> (Vec<Vec<u8>>, Variations, usize) {
         let (mut glyf, mut offsets) = (Vec::new(), vec![0]);
-        let (mut variations, mut composites) = (Variations::default(), Composites::default());
+        let (mut variations, mut composites) = (Variations::default(), Composites::new(room));
         for &(parts, overlap) in glyphs {
             let corners = |of: u32| (0..9).map(move |at| [at * of * 37 % 200, at * of * 71 % 300]);
             let at = |[x, y]: [i16; 2]| [x, y].map(f32::from);
@@ -387,5 +415,17 @@ mod tests {
         let (glyphs, _, most) = made(&[(&[near], false), (&[far], false), (&[near, far], false)]);
         assert!(glyphs.iter().all(|glyph| components(glyph).is_none()));
         assert_eq!(most, 0);
+    }
+
+    #[test]
+    fn past_the_room_glyphs_stay_as_they_are() {
+        let letter: Part = (2, [0, 0], None);
+        // Of a contour in two layers, and of what a region does to the metrics.
+        let (own, moves) = (16 + 2 * 4, 16);
+        for (room, most) in [(6 * own + 3 * moves, 3), (6 * own, 2), (own, 0)] {
+            let [one, two, three] = [1, 2, 3].map(|count| vec![letter; count]);
+            let glyphs = [(&one[..], false), (&two, false), (&three, false)];
+            assert_eq!(made_in(room, &glyphs).2, most);
+        }
     }
 }

@@ -733,7 +733,7 @@ fn to_truetype(
     let mut most = [0; 2];
     let (mut blank, mut still, mut redrawn) = (0, 0, false);
     let mut packed = Packed::default();
-    let mut composites = Composites::default();
+    let mut composites = Composites::new(composites::ROOM);
     let mut known = Known::default();
     for glyph in 0..count {
         let placement = glyphs.read(glyph)?;
