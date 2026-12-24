@@ -291,19 +291,19 @@ impl<'a> Rules<'a> {
     pub fn form(&self, work: &Work, others: &[u16]) -> Form {
         let by = self.by(Side::Input);
         let mut names: Vec<_> = others.iter().map(|&glyph| Name::new(glyph)).collect();
-        let mut form = Form::None;
-        for at in 0..self.len() {
-            if form == Form::Alone || !work.ask(1) {
-                break;
-            }
-            let Some(rule) = self.get(at).filter(Rule::is_whole) else {
-                continue;
+        let (mut form, mut at) = (Form::None, 0);
+        while form != Form::Alone && at < self.len() {
+            let rule = self.get(at).filter(|rule| rule.more() == names.len());
+            at += 1;
+            let mut fits = |rule: &Rule| {
+                let places = (rule.input..).step_by(2);
+                (places.zip(&mut names)).all(|(at, name)| {
+                    word(rule.data, at).is_some_and(|its| name.fits(by, its, work))
+                })
             };
-            let input = numbers(rule.numbers(Side::Input));
-            if input.len() == names.len()
-                && input
-                    .zip(&mut names)
-                    .all(|(number, name)| name.fits(by, number, work))
+            if let Some(rule) = rule
+                && fits(&rule)
+                && rule.is_whole()
             {
                 let around = [Side::Backtrack, Side::Lookahead].map(|side| rule.numbers(side));
                 form = form.max(match around {
@@ -312,6 +312,7 @@ impl<'a> Rules<'a> {
                 });
             }
         }
+        work.ask(at);
         form
     }
 
