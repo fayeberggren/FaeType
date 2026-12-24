@@ -15,7 +15,7 @@ mod data;
 
 use data::{CONDITIONAL, Condition, MAPPINGS, SEQUENCES, SPECIAL, TURKIC_FOLDS};
 
-use super::scan::{Edit, Scan, Set, is_letter};
+use super::scan::{self, Edit, Scan, Set, is_letter};
 use super::{has_language, props, segment};
 
 /// The full lowercase mapping of `text` (Unicode, R2), the text itself where no
@@ -48,14 +48,14 @@ pub fn to_titlecase<'a>(text: &'a str, language: &str) -> Cow<'a, str> {
         }
     });
     if language.is_empty() {
-        return map_marked(text, language, Kind::Lower, &mut titles);
+        return map_marked(text, language, Kind::Lower, (0, 0), &mut titles);
     }
     let mut titles = titles.peekable();
     let mut marks = text.bytes().enumerate().filter_map(|(at, byte)| {
         let title = titles.next_if(|title| title.0 == at);
         title.or(is_own(byte, b'A').then_some((at, Kind::Lower)))
     });
-    map_marked(text, language, Kind::Lower, &mut marks)
+    map_marked(text, language, Kind::Lower, (0, 0), &mut marks)
 }
 
 /// The full case folding of `text` (Unicode, R4), with the Turkic foldings
@@ -202,7 +202,10 @@ fn is_own(byte: u8, letters: u8) -> bool {
 fn map<'a>(text: &'a str, language: &str, kind: Kind) -> Cow<'a, str> {
     let language = own(language);
     if language.is_empty() {
-        return map_marked(text, language, kind, &mut std::iter::empty());
+        return match scan::places(text.as_bytes(), 0, &data::PAIRS[kind as usize]) {
+            Some(first) => map_marked(text, language, kind, first, &mut std::iter::empty()),
+            None => map_ascii(text, kind),
+        };
     }
     let mut from = 0;
     let mut letters = std::iter::from_fn(|| {
@@ -210,16 +213,33 @@ fn map<'a>(text: &'a str, language: &str, kind: Kind) -> Cow<'a, str> {
         from += rest.position(|&byte| is_own(byte, kind.letters()))? + 1;
         Some((from - 1, kind))
     });
-    map_marked(text, language, kind, &mut letters)
+    map_marked(text, language, kind, (0, 0), &mut letters)
+}
+
+/// Maps the ASCII of `text` by `kind`. O(n).
+fn map_ascii(text: &str, kind: Kind) -> Cow<'_, str> {
+    let changes = |&byte: &u8| is_letter(byte, kind.letters());
+    let (steps, rest) = text.as_bytes().as_chunks::<16>();
+    // Whole steps, whose every byte is looked at.
+    let step = |step: &[u8; 16]| step.iter().fold(false, |any, byte| any | changes(byte));
+    if !steps.iter().any(step) && !rest.iter().any(changes) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(match kind {
+        Kind::Upper => text.to_ascii_uppercase(),
+        _ => text.to_ascii_lowercase(),
+    })
 }
 
 /// Maps each character of `text` by `kind`, but those that `marks` has, in order,
 /// by the kind that it gives them: titles, and the letters of ASCII that
-/// `language` maps in its [`own`] way. O(n), plus `marks`.
+/// `language` maps in its [`own`] way. `first` is what [`scan::places`] gives at the
+/// text's start, or nothing. O(n), plus `marks`.
 fn map_marked<'a>(
     text: &'a str,
     language: &str,
     kind: Kind,
+    first: (usize, u32),
     marks: &mut dyn Iterator<Item = (usize, Kind)>,
 ) -> Cow<'a, str> {
     let letters = kind.letters();
@@ -230,6 +250,7 @@ fn map_marked<'a>(
             index: &data::INDEX,
             words: &data::WORDS[kind as usize],
         },
+        first,
     );
     // A language's own mappings may lengthen a text a little.
     let spare = if language.is_empty() {
@@ -286,19 +307,10 @@ fn map_marked<'a>(
             }
         }
     }
-    finish(edit, text, letters)
-}
-
-/// The result of `edit` with the ASCII `letters` of the rest of `text` changed.
-/// O(bytes).
-fn finish<'a>(mut edit: Edit<'a>, text: &str, letters: u8) -> Cow<'a, str> {
-    let changes = |&byte: &u8| is_letter(byte, letters);
-    let (steps, rest) = text.as_bytes().as_chunks::<16>();
-    // Whole steps, whose every byte is looked at.
-    let step = |step: &[u8; 16]| step.iter().fold(false, |any, byte| any | changes(byte));
-    if edit.changed() || steps.iter().any(step) || rest.iter().any(changes) {
-        edit.copy_cased(text.len(), letters);
+    if !edit.changed() {
+        return map_ascii(text, kind);
     }
+    edit.copy_cased(text.len(), letters);
     edit.finish()
 }
 

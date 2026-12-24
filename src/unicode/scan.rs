@@ -35,12 +35,13 @@ pub(super) struct Scan<'a, I: 'static> {
 }
 
 impl<'a, I: Copy + Into<usize>> Scan<'a, I> {
-    pub(super) fn new(text: &'a str, set: Set<I>) -> Scan<'a, I> {
+    /// One that starts with what [`places`] found, or with nothing.
+    pub(super) fn new(text: &'a str, set: Set<I>, (ahead, found): (usize, u32)) -> Scan<'a, I> {
         Scan {
             set,
             text,
-            ahead: 0,
-            found: 0,
+            ahead,
+            found,
         }
     }
 

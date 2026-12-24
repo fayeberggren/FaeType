@@ -206,16 +206,15 @@ pub fn compose(first: char, second: char) -> Option<char> {
 /// Whether `text` is in `form`: whether [`normalize`] returns it as it is. O(n)
 /// up to the first change.
 pub fn is_normalized(text: &str, form: Form) -> bool {
-    !Walk::new(text, form).run(true)
+    Walk::new(text, form).is_none_or(|mut walk| !walk.run(true))
 }
 
 /// `text` in `form`, borrowed when it already is. O(n log k), k the most
 /// composites one starter has, a constant of the UCD.
 pub fn normalize(text: &str, form: Form) -> Cow<'_, str> {
-    if text.is_ascii() {
+    let Some(mut walk) = Walk::new(text, form) else {
         return Cow::Borrowed(text);
-    }
-    let mut walk = Walk::new(text, form);
+    };
     walk.run(false);
     walk.edit.finish()
 }
@@ -225,6 +224,8 @@ pub fn normalize(text: &str, form: Form) -> Cow<'_, str> {
 struct Walk<'a> {
     text: &'a str,
     form: Form,
+    /// Where the first characters are that may act, as [`scan::places`] gives them.
+    first: (usize, u32),
     /// The form of the text's first bytes.
     edit: scan::Edit<'a>,
     /// The last characters rewritten, each with its class's rank.
@@ -232,13 +233,18 @@ struct Walk<'a> {
 }
 
 impl<'a> Walk<'a> {
-    fn new(text: &'a str, form: Form) -> Walk<'a> {
-        Walk {
+    /// One over `text`, unless no character there may act. O(bytes up to one).
+    fn new(text: &'a str, form: Form) -> Option<Walk<'a>> {
+        if text.is_ascii() {
+            return None;
+        }
+        Some(Walk {
             text,
             form,
+            first: scan::places(text.as_bytes(), 0, &data::PAIRS[form as usize])?,
             edit: scan::Edit::new(text, 0),
             parts: Vec::new(),
-        }
+        })
     }
 
     /// Whether anything changes, the form of the text in `edit` but for what
@@ -250,7 +256,7 @@ impl<'a> Walk<'a> {
             index: &data::INDEX,
             words: &data::WORDS[self.form as usize],
         };
-        let mut acts = scan::Scan::new(text, acts);
+        let mut acts = scan::Scan::new(text, acts, self.first);
         // The last starter that the form has, where the text has it, and where
         // its form does when it isn't there as it is; no starter stands for the one
         // before `start`.
