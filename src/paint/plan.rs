@@ -16,7 +16,7 @@ use super::gradient::Shader;
 use super::pixels::{Plane, worked};
 use super::{
     BAND, Bounds, Error, Group, MAX_DEPTH, MEMORY, MaskKind, Mode, Op, Pixel, Shape, Space,
-    Surface, WIDEST, image_memory, max_fill_work,
+    Surface, WIDEST, image_memory,
 };
 
 /// The pixel operations that reading an op or a filter primitive once counts,
@@ -84,8 +84,6 @@ pub(super) struct Plan<'a> {
 /// A plan being made.
 struct Planner<'a, 'b> {
     plan: Plan<'a>,
-    /// The size the picture is drawn at, and its space.
-    size: f32,
     space: Space,
     /// Counts what the steps take, each layer as if it started with a band.
     canvas: &'b mut Canvas,
@@ -133,7 +131,6 @@ impl<'a> Plan<'a> {
                 steps: Vec::with_capacity(ops.len()),
                 room: 0,
             },
-            size: surface.size,
             space: surface.space,
             canvas,
         };
@@ -279,20 +276,17 @@ impl<'a> Planner<'a, '_> {
         Ok(())
     }
 
-    /// Charges what covering the pixels `region` with `shape` takes:
-    /// [`Error::Fill`] where that passes [`max_fill_work`], else
+    /// Charges what covering the pixels `region` with `shape` takes, or gives
     /// [`Error::Work`] past the picture's limit. O(p) for its p points.
     fn cover(&mut self, shape: &Shape, region: Bounds) -> Result<(), Error> {
         if region.width() > WIDEST as usize || region.height() > TALLEST {
             return Err(Error::Size);
         }
-        let work = coverage_work(shape, region);
-        if work > max_fill_work(self.size) {
-            return Err(Error::Fill);
-        }
-        // Each band after the first goes through all of its points again.
+        // Each pixel of whole blocks, the lines' walks, and, as each band
+        // after the first goes through all of the points again, those.
         let again = shape.polylines().points.len() * (region.height() / BAND);
-        self.canvas.spend(work + again as u64)
+        self.canvas
+            .spend(worked(&region) + shape.walk(&region.raster()) + again as u64)
     }
 }
 
@@ -312,29 +306,6 @@ pub(super) fn reading(ops: &[Op]) -> u64 {
         READING * (1 + primitives as u64) + STOP * stops as u64 + (points + inputs) as u64
     };
     ops.iter().map(read).sum()
-}
-
-/// The most fill work any fill or clip of `ops` takes within the pixels
-/// `area`, each as a layer over all of them draws it. O(n + p) for n ops and
-/// their shapes' p points.
-pub(super) fn fill_work(ops: &[Op], area: Bounds) -> u64 {
-    let work = |op: &Op| match op {
-        Op::Fill {
-            shape: Some(shape), ..
-        }
-        | Op::Push(Group {
-            clip: Some(shape), ..
-        }) => coverage_work(shape, Bounds::of(shape.pixels()).intersect(&area)),
-        _ => 0,
-    };
-    ops.iter().map(work).max().unwrap_or(0)
-}
-
-/// The work of covering the pixels `region`, which `shape` may cover: one for
-/// each of whole blocks, and walking its lines there ([`Shape::walk`]). O(p)
-/// for its p points.
-fn coverage_work(shape: &Shape, region: Bounds) -> u64 {
-    worked(&region) + shape.walk(&region.raster())
 }
 
 /// A group while its ops are read.

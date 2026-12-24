@@ -76,9 +76,6 @@ pub(super) struct Compiled {
     pub ops: Vec<Op>,
     /// The device pixels it may paint, `[x0, y0, x1, y1]`.
     pub extent: Extent,
-    /// The fills of its strokes, wherever they draw, when [`compile`]
-    /// keeps them; else empty.
-    pub strokes: Vec<Op>,
     /// The work compiling it took of [`paint::max_work`]
     /// ([`Compiler::work`]).
     pub work: u64,
@@ -217,16 +214,13 @@ pub(super) struct Compiler<'a> {
     /// Whether the ops compiled now may draw more parts of a pattern's tile
     /// than `area`, so that their shapes keep what lies outside it.
     pub parted: bool,
-    /// The size the picture draws at, whose fill-work and picture limits
-    /// its pattern tiles and filtered images take too
-    /// ([`paint::max_fill_work`], [`paint::max_work`]).
+    /// The size the picture draws at, whose limits its pattern tiles and
+    /// filtered images take too.
     pub size: f32,
     /// The computed styles found so far ([`Self::tree_style`]).
     styles: HashMap<usize, Rc<Style>, Seed>,
     /// Object bounding boxes found so far.
     bboxes: HashMap<BoxKey, Option<[f64; 4]>, Seed>,
-    /// The fills of the strokes compiled so far, when kept.
-    strokes: Option<Vec<Op>>,
     /// The shapes found so far, when the document's are listed, not drawn
     /// ([`SvgDocument::shapes`]): then nothing compiles to ops.
     pub shapes: Option<Shapes>,
@@ -236,17 +230,15 @@ pub(super) struct Compiler<'a> {
 }
 
 /// Compiles `document` from `root` under `transform`, for a picture drawn
-/// at `size` ([`paint::execute`]), keeping a copy of its strokes' fills
-/// when `strokes` is set. O(e + s + w) expected for the e elements and s
-/// path segments it draws or measures, and the bytes and work w it charges
-/// ([`Compiler::charge`], [`Compiler::spend`]).
+/// at `size` ([`paint::execute`]). O(e + s + w) expected for the e elements
+/// and s path segments it draws or measures, and the bytes and work w it
+/// charges ([`Compiler::charge`], [`Compiler::spend`]).
 pub(super) fn compile(
     document: &SvgDocument,
     context: &Context,
     root: Root,
     transform: &Affine,
     size: f32,
-    strokes: bool,
 ) -> Result<Compiled, Error> {
     let area = match root {
         Root::Document(area) => {
@@ -257,7 +249,6 @@ pub(super) fn compile(
         Root::Element(..) => None,
     };
     let mut compiler = Compiler::new(document, context, area, size);
-    compiler.strokes = strokes.then(Vec::new);
     let (target, size) = match root {
         Root::Document(_) => (0, document.size()),
         Root::Element(target, em) => (target, [em, em]),
@@ -266,7 +257,6 @@ pub(super) fn compile(
     Ok(Compiled {
         ops: compiler.ops,
         extent,
-        strokes: compiler.strokes.unwrap_or_default(),
         work: compiler.work,
         images: compiler.decoded,
     })
@@ -553,7 +543,6 @@ impl<'a> Compiler<'a> {
             size,
             styles: HashMap::with_hasher(seed),
             bboxes: HashMap::with_hasher(seed),
-            strokes: None,
             shapes: None,
             union: Union::default(),
             stroker: Strokes::default(),
@@ -1107,9 +1096,6 @@ impl<'a> Compiler<'a> {
                 shape: Some(shape),
                 paint,
             };
-            if let Some(strokes) = &mut self.strokes {
-                strokes.push(op.clone());
-            }
             self.emit(op)?;
             extent = union(extent, Some(bounds));
         }

@@ -228,27 +228,6 @@ fn picture_area(extent: Extent, style: &Style) -> Option<Raster> {
     paint::picture_area(painted, [x + half, y - half].map(f64::from))
 }
 
-/// The most fill work any fill or clip of the `COLR` presentation of
-/// `glyph` in `style` takes, as [`render`] compiles it and as the paint
-/// pipeline counts it within the picture ([`paint::fill_work`]), without
-/// drawing it: 0 when it draws nothing, `None` when the face has none,
-/// and the limit's [`Error`] when the compilation passes one. O(as for
-/// [`render`]'s compilation, and each shape's points and lines).
-pub fn fill_work(
-    instance: &FaceInstance,
-    glyph: u16,
-    style: &Style,
-    scratch: &mut Scratch,
-) -> Result<Option<u64>, Error> {
-    let Some(compiled) = compile(instance, glyph, style, scratch)? else {
-        return Ok(None);
-    };
-    Ok(Some(match picture_area(compiled.extent, style) {
-        Some(area) => paint::fill_work(&compiled.ops, area),
-        None => 0,
-    }))
-}
-
 /// The pixel operations drawing the `COLR` presentation of `glyph` in
 /// `style` takes, as [`render`] compiles and draws it, counted as the
 /// paint pipeline counts them without drawing ([`paint::work`]): 0 when

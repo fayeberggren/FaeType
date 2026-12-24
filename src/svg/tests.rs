@@ -1057,29 +1057,6 @@ fn parts_of_pattern_tiles_take_the_work_of_what_they_show() {
 }
 
 #[test]
-fn strokes_in_pattern_tiles_count_among_the_strokes() {
-    let line = r##"<path d="M0 20H180" stroke="#000000" stroke-width="8"/>"##;
-    let area = Raster {
-        x: 0,
-        y: 0,
-        width: 100,
-        height: 100,
-    };
-    let work = |body: &str| {
-        let document = SvgDocument::parse(doc(body).as_bytes(), &Limits::DEFAULT).unwrap();
-        document.stroke_work(&crate::paint::IDENTITY, area).unwrap()
-    };
-    // The picture shows a part of one tile, and parts of four.
-    for at in [0, 50] {
-        let tiled = work(&format!(
-            r##"<pattern id="p" patternUnits="userSpaceOnUse" x="{at}" y="{at}" width="180"
-                  height="180">{line}</pattern><rect width="100" height="100" fill="url(#p)"/>"##
-        ));
-        assert_eq!(tiled, work(line), "a tile at {at}");
-    }
-}
-
-#[test]
 fn pattern_tiles_of_whole_pixels_but_for_rounding_stay_sharp() {
     // 0,07 × 100 is 7,000000000000001 in doubles.
     let p = draw(
@@ -2790,14 +2767,7 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
             width: 20,
             height: 20,
         });
-        let compiled = render::compile(
-            &document,
-            &context,
-            root,
-            &crate::paint::IDENTITY,
-            size,
-            false,
-        );
+        let compiled = render::compile(&document, &context, root, &crate::paint::IDENTITY, size);
         compiled.map(|compiled| compiled.work)
     };
     // At 1.024 px the picture may take 406.847.488.
@@ -3101,41 +3071,12 @@ fn unresolved_palette_variables_without_fallbacks_are_unset() {
 }
 
 #[test]
-fn measures_the_fill_work_of_strokes_alone() {
-    let area = Raster {
-        x: 0,
-        y: 0,
-        width: 16,
-        height: 16,
-    };
-    let work = |body: &str| {
-        let svg = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">{body}</svg>"#
-        );
-        SvgDocument::parse(svg.as_bytes(), &Limits::DEFAULT)
-            .unwrap()
-            .stroke_work(&crate::paint::IDENTITY, area)
-            .unwrap()
-    };
-    assert_eq!(work(r#"<rect width="16" height="16"/>"#), 0);
-    // A stroked frame counts each of the 16 × 16 pixels of its bounds once,
-    // besides its lines' walks; the fill under it is not counted.
-    let frame = work(r#"<rect x="1" y="1" width="14" height="14" fill="none" stroke="black"/>"#);
-    assert!((16 * 16..16 * 16 * 16).contains(&frame), "{frame}");
-    assert_eq!(
-        work(r#"<rect x="1" y="1" width="14" height="14" stroke="black"/>"#),
-        frame
-    );
-}
-
-#[test]
-fn a_fill_past_its_size_limit_abandons_the_document() {
+fn a_fill_past_the_limit_abandons_the_document() {
     // A zigzag of n lines down 16 px, whose union takes too long, so drawn
     // four times as large: each line crosses 64 rows, 520 units. 20.000 take
-    // 1,04 × 10⁷, past the fill-work limit of a picture drawn in 16 px,
-    // 3,2 × 10⁶, as a fill, as a clip, and stroked, a stroke's outline filled
-    // as a shape is, and within that of one drawn in 256 px; 2.000 fill the
-    // 16 px picture.
+    // 1,04 × 10⁷, past the limit of a picture drawn in 16 px, 6,4 × 10⁶, as a
+    // fill, as a clip, and stroked, a stroke's outline filled as a shape is,
+    // and within that of one drawn in 256 px; 2.000 fill the 16 px picture.
     let zigzag = |n: usize| {
         let mut d = String::from("M0 0");
         for _ in 0..n / 2 {
@@ -3160,13 +3101,13 @@ fn a_fill_past_its_size_limit_abandons_the_document() {
             zigzag(n)
         ))
     };
-    let refused = Err(Error::Paint(crate::paint::Error::Fill));
+    let refused = Err(Error::Paint(crate::paint::Error::Work));
     for svg in [fill(20_000), clip(20_000), stroke(20_000)] {
         assert_eq!(try_draw(&svg, 16, 16).map(|_| ()), refused);
         assert_eq!(try_draw(&svg, 256, 256).map(|_| ()), Ok(()));
     }
     assert_eq!(try_draw(&fill(2_000), 16, 16).map(|_| ()), Ok(()));
-    assert!(20_000 * 520 > crate::paint::max_fill_work(16.0));
+    assert!(20_000 * 520 > crate::paint::max_work(16.0));
 }
 
 /// The shapes of a document of `body` in a 20 × 20 viewport, at one pixel a

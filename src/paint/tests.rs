@@ -53,7 +53,7 @@ fn atlas_srgb(c: [f64; 4]) -> [f64; 4] {
     ])
 }
 
-/// The size pictures draw at, from which the fill-work limit stops
+/// The size pictures draw at, from which the picture limit stops
 /// growing.
 const SIZE: f32 = 4096.0;
 
@@ -1149,11 +1149,11 @@ fn limits_abandon_the_picture() {
 }
 
 #[test]
-fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
+fn a_fill_whose_lines_pass_the_limit_abandons_the_picture() {
     // A zigzag of n lines down a 1.024 px picture, drawn four times as
     // large: each line crosses 4.096 rows, about 32.800 units.
     let zigzag = |n: i32| {
-        let point = |i| [i * 5, if i % 2 == 0 { 0 } else { 1024 * 256 }];
+        let point = |i| [i * 3, if i % 2 == 0 { 0 } else { 1024 * 256 }];
         shape((0..n).map(point).collect(), FillRule::NonZero, true)
     };
     let walked = |n| zigzag(n).walk(&area(1024, 1024));
@@ -1165,10 +1165,10 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
         execute(&[op], area(1024, 1024), Space::Linear, size).map(|_| ())
     };
     // 400 lines, 1,3 × 10⁷ units, fill a picture drawn at 1.024 px per
-    // em, but not one at 16 px, whose limit is 3,2 × 10⁶.
-    assert!(walked(400) < max_fill_work(1024.0) && walked(400) > max_fill_work(16.0));
+    // em, but not one at 16 px, whose limit is 6,4 × 10⁶.
+    assert!(walked(400) < max_work(1024.0) && walked(400) > max_work(16.0));
     assert_eq!(draw(zigzag(400), 1024.0), Ok(()));
-    assert_eq!(draw(zigzag(400), 16.0), Err(Error::Fill));
+    assert_eq!(draw(zigzag(400), 16.0), Err(Error::Work));
     // Refused, it takes only reading it.
     let op = Op::Fill {
         shape: Some(zigzag(400)),
@@ -1184,28 +1184,21 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
         &mut spent,
         &mut Images::default(),
     );
-    assert_eq!(drawn, Err(Error::Fill));
+    assert_eq!(drawn, Err(Error::Work));
     assert_eq!(spent, read);
-    // 50.000 lines, 1,6 × 10⁹, pass the limit at any size, as a clip too.
+    // 70.000 lines, 2,3 × 10⁹, pass the limit at any size, as a clip too.
     for size in [2048.0, 4096.0, 1e6] {
-        assert!(walked(50_000) > max_fill_work(size));
-        assert_eq!(draw(zigzag(50_000), size), Err(Error::Fill));
+        assert!(walked(70_000) > max_work(size));
+        assert_eq!(draw(zigzag(70_000), size), Err(Error::Work));
     }
     let mut clipped = Group::new(Mode::SourceOver);
-    clipped.clip = Some(zigzag(50_000));
+    clipped.clip = Some(zigzag(70_000));
     let whole = fill(Paint::Solid([1.0; 4]));
     let ops = [Op::Push(clipped), whole, Op::Pop];
     assert_eq!(
         execute(&ops, area(1024, 1024), Space::Linear, 2048.0),
-        Err(Error::Fill)
+        Err(Error::Work)
     );
-    // Counted alone, within the picture, it takes what walking it takes and
-    // the pixels of the blocks that hold its 8 × 1.024 px bounds.
-    let op = Op::Fill {
-        shape: Some(zigzag(400)),
-        paint: Paint::Solid([1.0; 4]),
-    };
-    assert_eq!(fill_work(&[op], area(1024, 1024)), walked(400) + 8 * 1024);
 }
 
 #[test]

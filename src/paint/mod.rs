@@ -32,10 +32,8 @@
 //! the picture's own surface not counted, nor as much of the surface of an
 //! image drawn for it ([`execute_image`]), in each of the at most 64 parts it
 //! draws in ([`execute`]), where encoded ones take turns as that needs
-//! ([`Images`]); each fill's and clip's coverage takes at most
-//! [`max_fill_work`] of the size the caller draws at; and the picture takes at
-//! most [`max_work`] of that size in pixel operations, its own surface's
-//! pixels among them.
+//! ([`Images`]); and the picture takes at most [`max_work`] of the size the
+//! caller draws at in pixel operations, its own surface's pixels among them.
 //! Passing a limit abandons the picture with an [`Error`], which the
 //! caller maps to its fallback. Cost O(ops × covered pixels).
 
@@ -148,23 +146,16 @@ pub fn max_work(size: f32) -> u64 {
     MAX_WORK.min((1 << 22) + (1 << 17) * s + (1 << 8) * s * s)
 }
 
-/// The most work the coverage of one fill or clip of a picture drawn at
-/// `size` may take, counted before it draws: 2²⁰ + 2¹⁷ s + 64 s² for s its
-/// [`crate::raster::work_size`], [`crate::raster::max_work`] of the size
-/// but for its cells, of which a picture may span 2 em a side, so four
-/// times as many. O(1).
-pub fn max_fill_work(size: f32) -> u64 {
-    let s = crate::raster::work_size(size);
-    crate::raster::max_work(size) + 48 * s * s
-}
-
 /// Has `shape`, drawn at `size`, count the area once that its polygons cover
-/// together ([`Shape::unite`]), their union taking at most the work of an
-/// eighth of [`max_fill_work`]; and gives what that takes of [`max_work`],
-/// two pixel operations a unit, each of 40 to 75 instructions, or up to 175 in an
-/// outline that crosses itself thousands of times. O(as there).
+/// together ([`Shape::unite`]), their union taking at most an eighth of 2²⁰ +
+/// 2¹⁷ s + 64 s² for s the [`crate::raster::work_size`]; and gives what that
+/// takes of [`max_work`], two pixel operations a unit, each of 40 to 75
+/// instructions, or up to 175 in an outline that crosses itself thousands of
+/// times. O(as there).
 pub(crate) fn unite(shape: &mut Shape, union: &mut Union, size: f32, most: usize) -> u64 {
-    2 * shape.unite(union, max_fill_work(size) / 8 / UNION, most)
+    let s = crate::raster::work_size(size);
+    let limit = (crate::raster::max_work(size) + 48 * s * s) / 8 / UNION;
+    2 * shape.unite(union, limit, most)
 }
 
 /// A straight (unpremultiplied) sRGB-encoded colour with alpha,
@@ -263,9 +254,6 @@ pub enum Error {
     Memory,
     /// The picture passes its pixel-operation limit ([`max_work`]).
     Work,
-    /// A fill's or clip's coverage passes its fill-work limit
-    /// ([`max_fill_work`]).
-    Fill,
     /// A pop or mask without an open group, or a group left open.
     Unbalanced,
 }
@@ -277,7 +265,6 @@ impl fmt::Display for Error {
             Error::Depth => "groups nested deeper than 64",
             Error::Memory => "picture layers and images over their memory limit",
             Error::Work => "picture over its pixel-operation limit",
-            Error::Fill => "picture fill over its fill-work limit",
             Error::Unbalanced => "unbalanced group operations",
         })
     }
@@ -435,22 +422,12 @@ const BAND: usize = 32;
 /// than a band at once. A template choice.
 const MAX_HALVINGS: u32 = 6;
 
-/// The most fill work any fill or clip of `ops` takes, counted as drawing
-/// counts it but each within the picture's device pixels `area` rather than
-/// its layer's extent, which `area` holds, and without a limit or drawing
-/// them. O(Σ (p + l)) for each shape's p points and l lines.
-pub fn fill_work(ops: &[Op], area: Raster) -> u64 {
-    plan::fill_work(ops, Bounds::of(area))
-}
-
 /// Runs `ops` into a picture of the device pixels `area`, compositing in
-/// `space`, each fill's and clip's coverage within [`max_fill_work`] of
-/// `size`, the size it draws at: the pixels per em of a glyph's picture,
-/// or the longer side of another whole, of which `area` may be a tile; and
-/// the picture, its area's pixels first, within [`max_work`] of it. Where
-/// its layers would pass [`MEMORY`], it draws in parts of whole rows, which
-/// come out alike, its encoded images decoded anew for each that has no room
-/// for them all. O(ops × covered pixels), and for each part more,
+/// `space`, its area's pixels first, within [`max_work`] of `size`, the size it
+/// draws at: the pixels per em of a glyph's picture, or the longer side of
+/// another whole, of which `area` may be a tile. Where its layers would pass
+/// [`MEMORY`], it draws in parts of whole rows, which come out alike, its
+/// encoded images decoded anew for each that has no room for them all. O(ops × covered pixels), and for each part more,
 /// O(n + p + l) for n ops and their shapes' p points and l lines, and the
 /// rows its filters read again.
 pub fn execute(ops: &[Op], area: Raster, space: Space, size: f32) -> Result<Picture, Error> {

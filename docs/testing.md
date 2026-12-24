@@ -208,10 +208,8 @@ decoder work at the axes' extremes and named instances as well:
 | `tests/outlines.rs` | Every real glyph under the decoder-work, flattening, and fill-work limits, filled and stroked | 8 to 4.096 |
 | `tests/outlines.rs` | Each raster's flattening under its cap | 8 to 4.096 |
 | `tests/color.rs` | Every colour glyph of the emoji fonts, and of the variable COLR fonts at each axis's extremes, each named instance, and 16 places inside each design space, under the decoding-work cap | 20, 256, 1.024, and 4.096 |
-| `tests/color.rs` | Each fill and clip of those glyphs under the paint fill-work limit | Ten sizes from 8 to 4.096 |
 | `tests/color.rs` | Every picture of those glyphs and of HarfBuzz's SVG-in-OpenType test fonts under the picture's work limit | 8 to 1.024, and within the limit itself at 2.048 |
-| `tests/svg.rs` | Every stroke of resvg's documents under the paint fill-work limit | 8 to 4.096 |
-| `tests/svg.rs` | Every one of those documents under the picture's work limit | 8 to 1.024 |
+| `tests/svg.rs` | Every one of resvg's documents under the picture's work limit | 8 to 1.024 |
 
 ### Rasters against the exact area
 

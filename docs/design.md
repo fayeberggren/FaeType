@@ -2229,10 +2229,10 @@ O(pixels).
 ### Fill work
 
 A hostile font can ask for a raster of any cost. So before any job of a
-glyph's, a path's, or a paint fill's raster runs, its producer counts the work
-of filling it, and refuses it past a limit. The limits grow with the size
-s that it draws at (`raster::work_size`), in whole pixels rounded up and at
-most 4.096:
+glyph's or a path's raster runs, its producer counts the work of filling it,
+and refuses it past a limit. A picture counts all that it draws together, before
+the first of it. The limits grow with the size s that they draw at
+(`raster::work_size`), in whole pixels rounded up and at most 4.096:
 
 | Drawn | s |
 |---|---|
@@ -2246,7 +2246,6 @@ most 4.096:
 |---|---|---|
 | Glyph (`raster::max_work`) | 2²⁰ + 2¹⁷ s + 16 s². Past 4.096 px, as many times that as its size is of 4.096 px (`face::max_fill`) | What lies along an outline grows with its length, s times its em's, and the pixels of a raster with s². The floor covers a detailed glyph's many lines at small sizes. Past 4.096 px the tiles along its outline grow on with it. Its lines' walks alone keep the 806.354.944 units there, as each line takes memory |
 | Path (`raster::PATH_WORK`) | 4 times the glyph's | A stroke's outline has several times the lines of the path it strokes |
-| Paint fill or clip (`paint::max_fill_work`) | 2²⁰ + 2¹⁷ s + 64 s² | A picture may span 2 em a side, so four times a glyph's cells |
 | Picture (`paint::max_work`) | 2²² + 2¹⁷ s + 2⁸ s², and at most 2³¹, which it reaches from 2.649 px | The floor covers a detailed picture's many lines at small sizes, 2¹⁷ s the walks along them, and 2⁸ s² the pixels of dozens of overlapping gradients |
 
 A picture's limit counts its compilation's work, its own surface's pixels, and
@@ -2282,7 +2281,7 @@ nothing more. At 16 px per em a glyph just within the limit takes at most about
 |---|---|
 | A glyph | Draws `.notdef` ([Failure modes](#failure-modes)) |
 | A stroke or path | Draws nothing |
-| A paint fill | Abandons its picture, whose limit takes these counts too |
+| A picture | Draws nothing, or, for a glyph, its coverage |
 
 A glyph and a path also draw nothing past 2²⁰ px a side.
 
@@ -2394,9 +2393,6 @@ work fits it:
 | Stroke, against 4 × the glyph limit | 12,9 | 12,9 | 12,8 | 13,2 | 14,3 | 15,8 | 19,0 |
 | Flattening cap | 131.136 | 196.864 | 328.704 | 593.920 | 2.097.152 | 2.097.152 | 2.097.152 |
 | Raster's flattening | 14,6 | 21,7 | 34,1 | 46,9 | 104,6 | 59,2 | 32,2 |
-| Paint fill limit | 2.101.248 | 3.162.112 | 5.308.416 | 9.699.328 | 38.797.312 | 202.375.168 | 1.611.661.312 |
-| COLR fill | 33,4 | 39,7 | 43,5 | 46,6 | 27,6 | 23,5 | 92,2 |
-| SVG stroke | 2.388,6 | 1.938,2 | 1.643,5 | 1.238,0 | 526,7 | 187,9 | 96,2 |
 | Picture limit | 5.259.264 | 6.356.992 | 8.650.752 | 13.631.488 | 54.525.952 | 406.847.488 | 2.147.483.648 |
 | Colour picture | 7,8 | 9,2 | 11,6 | 15,0 | 7,4 | 6,1 | 2,2 |
 | SVG picture | 623,0 | 468,7 | 221,2 | 79,3 | 29,6 | 13,9 | 2,9 |
@@ -2405,9 +2401,8 @@ work fits it:
 |---|---|
 | Glyph, and a raster's flattening | The glyphs of the test data's real fonts, at the default location and 16 places inside each design space |
 | Stroke | Every such glyph's outline, 1/25 em wide with round joins, at the glyph's size |
-| COLR fill | The fills and clips of the test data's COLR fonts, the variable ones at each axis's extremes and 16 places inside each design space |
-| Colour picture | The pictures of those COLR fonts and of HarfBuzz's SVG-in-OpenType test fonts, counted in all |
-| SVG stroke, SVG picture | resvg's test documents, each drawn with its longer side at the size |
+| Colour picture | The pictures of the test data's COLR fonts, the variable ones at each axis's extremes and 16 places inside each design space, and of HarfBuzz's SVG-in-OpenType test fonts, counted in all |
+| SVG picture | resvg's test documents, each drawn with its longer side at the size |
 
 Fonts outside the test data were searched for heavier glyphs: 174 variable fonts
 for their outlines, and 21 colour fonts of Google Fonts for their pictures. They
@@ -2680,11 +2675,12 @@ shape that needs much more than a letter, which it frees.
 | `TooDear` | The work passed its limit | The outline's own segments, four times as large |
 
 **Its limit** is an eighth of the [fill limit](#fill-work) of the glyph or path,
-about what drawing it four times as large takes instead. A unit of the
-union's work is a point, a chain that a search or a sort passes, a pair of
-segments that a look compares, or a winding changed. It retires 80 to 150
-instructions, or up to 350 in an outline of a few points and in one that crosses
-itself thousands of times. It counts as 96 units of fill work
+and in a picture of 2²⁰ + 2¹⁷ s + 64 s² for a picture drawn at s: about what
+drawing it four times as large takes instead. A unit of the union's work is a
+point, a chain that a search or a sort passes, a pair of segments that a look
+compares, or a winding changed. It retires 80 to 150 instructions, or up to 350
+in an outline of a few points and in one that crosses itself thousands of times.
+It counts as 96 units of fill work
 (`raster::UNION`). Few glyphs pass the limit:
 
 - 942 glyph rasters and 9.322 strokes of the test data's real fonts, over the
@@ -2703,12 +2699,12 @@ a figure.
 
 **Pictures** draw their fills and clips the same way. A COLR glyph's union is
 found again each time the picture uses the glyph. A rectangle, such as a clip
-box, draws from its own lines. Their unions have an eighth of the paint fill
-limit. Each unit counts for 2 [pixel operations](#limits-of-a-picture). What an
-SVG fill or stroke has outside the pixels it draws into first moves to the
-nearest place on their sides (`Polygons::clamp`), so a small part of a large
-document takes no union of the rest. Only the shapes of a pattern's tile that
-draw several parts of it stay whole.
+box, draws from its own lines. Each unit of their unions counts for 2
+[pixel operations](#limits-of-a-picture). What an SVG fill or stroke has outside
+the pixels it draws into first moves to the nearest place on their sides
+(`Polygons::clamp`), so a small part of a large document takes no union of the
+rest. Only the shapes of a pattern's tile that draw several parts of it stay
+whole.
 
 ### SIMD kernels
 
@@ -3092,7 +3088,6 @@ light does. sRGB-encoded values are those that image files and screens hold. A
 | One group layer | 4.096 × 4.096 pixels, or 8.192 a side in an image drawn before the picture |
 | Memory of the layers and images alive at once | 64 MiB, past which the picture draws in parts, at most 64. It counts the group layers and a filter's images, at 16 bytes a pixel of premultiplied `f32` colour, so 2²² layer pixels, what blurs work in, and what the picture's [images](#embedded-images) take past 16 s² bytes, s as below, up to 256 MiB: what images that cover the picture once take, each drawn at just over half its size. It does not count the picture's own working surface, up to 256 MiB at 4.096 × 4.096 where a filter or images that take turns need all of its rows; nor a shape's coverage, a byte for each pixel of the rows drawn at once; nor the shapes' points, 8 bytes each, of which a picture compiles to at most 2²³. A pattern's tile or a filtered image, drawn before the picture, counts its layers beside the images drawn before the picture so far, its own among them, and of the surface it draws on what passes the s² pixels that the picture's own may take: only one exists at a time |
 | Pixel operations | 2²² + 2¹⁷ s + 2⁸ s², and at most 2³¹, which it reaches from 2.649 px (`paint::max_work`). s is a COLR or SVG glyph's pixels per em, or the longer side of a whole SVG document or of the area it draws in, whichever is longer, in whole pixels rounded up |
-| Each fill's or clip's coverage | The paint [fill-work limit](#fill-work) of the size it draws at, 2²⁰ + 2¹⁷ s + 64 s² units |
 | Compiled COLR glyph | 64 MiB of ops, outline commands, flattened points, and colour stops |
 | Decoding work of a COLR glyph | 2²⁴ units, and no more than its picture's limit, which its drawing then shares |
 

@@ -52,12 +52,6 @@
 //! memory is counted apart, as unmeasured. It prints its own count and the
 //! least margin at each size.
 //!
-//! **Fill work.** Every fill and clip of the same glyphs, at each of
-//! [`FILL_SIZES`] px per em, counted within its picture, must take at
-//! most [`paint::max_fill_work`] of the size / [`FILL_MARGIN`], so the
-//! paint pipeline's fill limit keeps that margin. It prints its own count
-//! and the least margin at each size.
-//!
 //! **Atlas.** Every colour glyph of Noto Color Emoji's COLRv1 and CBDT
 //! builds, drawn through a `GlyphCache` at 20 px per em with the pen a
 //! quarter pixel right of and half a pixel below the grid, must be given
@@ -1168,15 +1162,6 @@ const CAP_SIZES: [f32; 4] = [20.0, 256.0, 1024.0, 4096.0];
 /// spends 3.447.148.
 const CAP_MARGIN: u64 = 4;
 
-/// The sizes the fill check draws at, in pixels per em, 2.048 to 3.584
-/// among them as a fill's work grows with the size until its picture is
-/// 4.096 px a side, and the margin every real fill keeps under
-/// [`paint::max_fill_work`].
-const FILL_SIZES: [f32; 10] = [
-    8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 2048.0, 3072.0, 3584.0, 4096.0,
-];
-const FILL_MARGIN: u64 = 23;
-
 /// Whether an instance of color-fonts' test fonts skews by 90° either way, whose
 /// tangent takes lines as far as coordinates reach, where each is cut into
 /// thousands. No real glyph does; it keeps within the limits, and no margin of
@@ -1348,99 +1333,8 @@ fn colour_instances(data: &Path) -> (Vec<String>, Instances) {
     (not_run, jobs)
 }
 
-/// Every fill and clip of every glyph of [`colour_instances`] at each of
-/// [`FILL_SIZES`] within [`paint::max_fill_work`] / [`FILL_MARGIN`], the
-/// compilations shared among the CPUs: the greatest share of the limit at
-/// each size, in 2⁻²⁰, and where. O(f × l × g × s × c) for f fonts, l
-/// locations, g glyphs, s sizes, and c, a compilation's and its fills'
-/// count's cost.
-fn fills(data: &Path, report: &mut Report) -> (Vec<String>, Heaviest<{ FILL_SIZES.len() }>) {
-    let (not_run, jobs) = colour_instances(data);
-    let next = AtomicUsize::new(0);
-    let merged = Mutex::new((
-        Report::default(),
-        Heaviest::<{ FILL_SIZES.len() }>::default(),
-    ));
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                let (mut own, mut heaviest) = (
-                    Report::default(),
-                    Heaviest::<{ FILL_SIZES.len() }>::default(),
-                );
-                let mut scratch = Scratch::default();
-                while let Some((name, instance, location)) =
-                    jobs.get(next.fetch_add(1, Ordering::Relaxed))
-                {
-                    for glyph in 0..instance.face().glyph_count {
-                        for (k, &size) in FILL_SIZES.iter().enumerate() {
-                            let style = Style { size, ..STYLE };
-                            let what = || format!("{name} at {location:?} glyph {glyph}");
-                            let work =
-                                match color::colr::fill_work(instance, glyph, &style, &mut scratch)
-                                {
-                                    Ok(Some(work)) => work,
-                                    Ok(None) => continue,
-                                    Err(error) => {
-                                        own.check(Err(format!(
-                                            "{} at {} px: {error}",
-                                            what(),
-                                            number(size)
-                                        )));
-                                        continue;
-                                    }
-                                };
-                            let limit = paint::max_fill_work(size);
-                            let share = ((u128::from(work) << 20) / u128::from(limit)) as u64;
-                            let candidate = (
-                                share,
-                                format!(
-                                    "{} at {} px: {} of {}",
-                                    what(),
-                                    number(size),
-                                    number(work),
-                                    number(limit)
-                                ),
-                            );
-                            let steep = is_steep(location);
-                            if candidate > heaviest[k] && !steep {
-                                heaviest[k] = candidate;
-                            }
-                            let margin = if steep { 1 } else { FILL_MARGIN };
-                            own.check(if work <= limit / margin {
-                                Ok(())
-                            } else {
-                                Err(format!(
-                                    "{} at {} px: a fill of {}, against {}",
-                                    what(),
-                                    number(size),
-                                    number(work),
-                                    number(limit)
-                                ))
-                            });
-                        }
-                    }
-                }
-                let mut merged = merged.lock().unwrap();
-                merged.0.passed += own.passed;
-                merged.0.failed.extend(own.failed);
-                for (all, one) in merged.1.iter_mut().zip(heaviest) {
-                    if one > *all {
-                        *all = one;
-                    }
-                }
-            });
-        }
-    });
-    let (own, heaviest) = merged.into_inner().unwrap();
-    report.passed += own.passed;
-    report.failed.extend(own.failed);
-    (not_run, heaviest)
-}
-
 /// The heaviest glyph at each of `N` sizes, [`CAP_SIZES`] or
-/// [`FILL_SIZES`]: its work or share of a limit, and where; of equal
+/// [`PICTURE_SIZES`]: its work or share of a limit, and where; of equal
 /// values, the one named later, so it does not depend on the order the
 /// CPUs take the fonts in.
 type Heaviest<const N: usize = 4> = [(u64, String); N];
@@ -1868,21 +1762,14 @@ fn main() -> ExitCode {
     let atlas_not_run = atlas(&data, &mut atlas_report);
     let mut capped = Report::default();
     let (cap_not_run, heaviest) = cap(&data, &mut capped);
-    let mut filled = Report::default();
-    let (fills_not_run, shares) = fills(&data, &mut filled);
     let (pictures_not_run, pictures) = pictures(&data);
-    // The cap and fill checks compile the same fonts, missing alike.
     for reason in not_run.iter().chain(&cap_not_run) {
         println!("color: not run: {reason}");
     }
     for reason in pictures_not_run.iter().filter(|r| !cap_not_run.contains(r)) {
         println!("color: not run: {reason}");
     }
-    let failures = report
-        .failed
-        .iter()
-        .chain(&capped.failed)
-        .chain(&filled.failed);
+    let failures = report.failed.iter().chain(&capped.failed);
     for failure in failures.chain(&pictures.report.failed).take(60) {
         println!("FAILED: {failure}");
     }
@@ -1903,19 +1790,6 @@ fn main() -> ExitCode {
             "color: cap: the heaviest glyph at {} px spends {} ({what})",
             number(size),
             number(work)
-        );
-    }
-    println!(
-        "color: fills: {} passed, {} failed, {} not run",
-        number(filled.passed),
-        number(filled.failed.len()),
-        number(fills_not_run.len())
-    );
-    for (share, what) in &shares {
-        let margin = f64::from(1 << 20) / (*share).max(1) as f64;
-        println!(
-            "color: fills: the heaviest fill keeps a margin of {} ({what})",
-            number(format_args!("{margin:.1}"))
         );
     }
     println!(
@@ -1948,7 +1822,7 @@ fn main() -> ExitCode {
         number(atlas_report.failed.len()),
         number(atlas_not_run.len())
     );
-    let failed = [&report, &capped, &filled, &pictures.report, &atlas_report];
+    let failed = [&report, &capped, &pictures.report, &atlas_report];
     if failed.iter().all(|report| report.failed.is_empty()) {
         ExitCode::SUCCESS
     } else {

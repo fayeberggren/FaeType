@@ -221,10 +221,8 @@ impl SvgDocument {
     }
 
     /// Draws the document into the device pixels `area`, its CSS pixels
-    /// mapped to device pixels by `transform`, each fill and clip within
-    /// the fill-work limit of the size it draws at
-    /// ([`paint::max_fill_work`]) and the whole picture, its compilation's
-    /// work among it, within that size's picture limit
+    /// mapped to device pixels by `transform`, its compilation's work
+    /// among it, within the picture limit of the size it draws at
     /// ([`paint::max_work`]), and its images within the reading and
     /// decoding work of one draw ([`crate::image::document_work`]).
     ///
@@ -237,7 +235,7 @@ impl SvgDocument {
     /// O(e + s + o × p + d) for e elements and s path segments drawn, o ops
     /// each covering p pixels, and the images' decoding work d.
     pub fn render(&self, transform: &Affine, area: Raster) -> Result<Picture, Error> {
-        let (mut compiled, size) = self.compile_document(transform, area, false)?;
+        let (mut compiled, size) = self.compile_document(transform, area)?;
         Ok(paint::execute_spent(
             &compiled.ops,
             area,
@@ -256,21 +254,10 @@ impl SvgDocument {
         transform: &Affine,
         area: Raster,
     ) -> Result<(Vec<u8>, Option<paint::Color>), Error> {
-        let (mut compiled, size) = self.compile_document(transform, area, false)?;
+        let (mut compiled, size) = self.compile_document(transform, area)?;
         let (work, images) = (&mut compiled.work, &mut compiled.images);
         let compact = paint::execute_compact(&compiled.ops, area, size, work, images)?;
         Ok(compact)
-    }
-
-    /// The most fill work any stroke of the document takes as
-    /// [`SvgDocument::render`] draws it, each counted within the device
-    /// pixels `area` as [`paint::fill_work`] counts, wherever it draws,
-    /// without drawing the picture: 0 when it strokes nothing, and the
-    /// limit's [`Error`] when the compilation passes one. O(as for
-    /// `render`'s compilation, and each stroke's points and lines).
-    pub fn stroke_work(&self, transform: &Affine, area: Raster) -> Result<u64, Error> {
-        let (compiled, _) = self.compile_document(transform, area, true)?;
-        Ok(paint::fill_work(&compiled.strokes, area))
     }
 
     /// The pixel operations [`SvgDocument::render`] takes drawing the
@@ -279,7 +266,7 @@ impl SvgDocument {
     /// limit's [`Error`] when the compilation or the picture passes one.
     /// O(as for `render`'s compilation and for [`paint::work`]).
     pub fn picture_work(&self, transform: &Affine, area: Raster) -> Result<u64, Error> {
-        let (compiled, size) = self.compile_document(transform, area, false)?;
+        let (compiled, size) = self.compile_document(transform, area)?;
         Ok(paint::work(
             &compiled.ops,
             area,
@@ -290,13 +277,11 @@ impl SvgDocument {
     }
 
     /// The document compiled as [`SvgDocument::render`] draws it into
-    /// `area`, with its strokes' fills kept when `strokes` is set, and
-    /// the size it draws at. O(as for `render`'s compilation).
+    /// `area`, and the size it draws at. O(as for `render`'s compilation).
     fn compile_document(
         &self,
         transform: &Affine,
         area: Raster,
-        strokes: bool,
     ) -> Result<(render::Compiled, f32), Error> {
         let context = Context::document();
         let [width, height] = self.size();
@@ -304,7 +289,7 @@ impl SvgDocument {
         let whole = (x1 - x0).max(y1 - y0);
         let size = whole.max(f64::from(area.width.max(area.height))) as f32;
         let root = render::Root::Document(area);
-        let compiled = render::compile(self, &context, root, transform, size, strokes)?;
+        let compiled = render::compile(self, &context, root, transform, size)?;
         Ok((compiled, size))
     }
 
@@ -319,14 +304,13 @@ impl SvgDocument {
     /// Draws the element for `glyph` as SVG-in-OpenType draws a glyph:
     /// as a `use` of it in the root's coordinate system, whose viewport is
     /// `em` units square, with CPAL `palette` and the text's `foreground`
-    /// colour, its units mapped to device pixels by `transform`, each fill
-    /// and clip within the fill-work limit of the pixels per em it draws
-    /// at ([`paint::max_fill_work`]) and the whole picture within that
-    /// size's picture limit ([`paint::max_work`]). Returns the picture
-    /// within the pixels it paints, the device pixel of its top-left
-    /// corner, and whether a `currentColor` resolved to the text colour, or
-    /// `None` when there is no such element or it draws nothing whatever its
-    /// colours and images are. O(as for `render`).
+    /// colour, its units mapped to device pixels by `transform`, within
+    /// the picture limit of the pixels per em it draws at
+    /// ([`paint::max_work`]). Returns the picture within the pixels it
+    /// paints, the device pixel of its top-left corner, and whether a
+    /// `currentColor` resolved to the text colour, or `None` when there is
+    /// no such element or it draws nothing whatever its colours and images
+    /// are. O(as for `render`).
     pub(crate) fn render_element(
         &self,
         glyph: u16,
@@ -402,7 +386,7 @@ impl SvgDocument {
             * (transform[2] * transform[2] + transform[3] * transform[3]).sqrt();
         let size = (em * em * s).sqrt() as f32;
         let root = render::Root::Element(node, em);
-        let compiled = render::compile(self, &context, root, transform, size, false)?;
+        let compiled = render::compile(self, &context, root, transform, size)?;
         let middle = paint::apply(transform, [em / 2.0, -em / 2.0]);
         let area = compiled
             .extent
