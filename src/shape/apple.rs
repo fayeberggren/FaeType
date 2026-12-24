@@ -2113,6 +2113,16 @@ mod tests {
         let mut bytes = good.clone();
         bytes[96..100].copy_from_slice(&12_u32.to_be_bytes());
         assert_eq!(gives(&bytes), "X0 Y1 Z2");
+        // X5: a sound chain or subtable where a length that is too short leads is not
+        // there either.
+        let one = morx(&first[..1]);
+        assert_eq!(gives(&one), "X0 b1 c2");
+        let subtable = [&one[..24], &4_u32.to_be_bytes(), &one[24..]].concat();
+        let chain = [&one[..8], &words([0, 1, 0, 8]), &one[8..]].concat();
+        for (at, mut bytes) in [(20, subtable), (4, chain)] {
+            bytes[at..at + 4].copy_from_slice(&2_u32.to_be_bytes());
+            assert_eq!(gives(&bytes), "a0 b1 c2", "{at}");
+        }
         // X8.
         for (version, counts) in [(0, false), (1, true), (3, true)] {
             bytes[1] = version;
