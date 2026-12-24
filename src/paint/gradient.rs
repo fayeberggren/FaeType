@@ -530,7 +530,7 @@ impl Shader {
                 }
                 Shader::Image(_) => return,
             };
-            let opaque = level.0[3] == [1.0; LANES];
+            let opaque = level.is_opaque();
             for (block, cover) in row.iter_mut().zip(cover) {
                 if opaque && *cover == [255; LANES] {
                     *block = level;

@@ -86,9 +86,16 @@ impl Block {
     #[inline(always)]
     pub fn is_clear(&self) -> bool {
         let [r, g, b, a] = &self.0;
-        [a, r, g, b]
-            .into_iter()
-            .all(|values| *values == [0.0; LANES])
+        // Zeros but for a sign, which the shift drops.
+        let none = |values: &[f32; LANES]| values.iter().fold(0, |all, v| all | v.to_bits() << 1);
+        none(a) == 0 && none(r) == 0 && none(g) == 0 && none(b) == 0
+    }
+
+    /// Whether every pixel is opaque. O(1).
+    #[inline(always)]
+    pub fn is_opaque(&self) -> bool {
+        let one = 1_f32.to_bits();
+        self.0[3].iter().fold(0, |all, a| all | (a.to_bits() ^ one)) == 0
     }
 
     /// Mixed with `other`, each pixel by the share it takes of `other`'s. O(1).
@@ -247,7 +254,7 @@ fn rounded(block: &Block, form: Form) -> [u32; LANES] {
             close[i] |= u32::from((step - (whole - WHOLE)).abs() > 0.5 - near(form));
         }
     }
-    if close != [0; LANES] {
+    if close.iter().fold(0, |any, close| any | close) != 0 {
         for i in 0..LANES {
             if close[i] != 0 {
                 out[i] = u32::from_le_bytes(encoded(block.get(i), form));
@@ -268,7 +275,7 @@ fn encode_block<const N: usize>(block: &Block, form: Form) -> [u8; N] {
         }
         return bytes;
     }
-    let pixels = if form != Form::Linear && a == [1.0; LANES] {
+    let pixels = if form != Form::Linear && block.is_opaque() {
         // The alphas as constants, which nothing divides by.
         rounded(&Block([r, g, b, [1.0; LANES]]), Form::Straight)
     } else {

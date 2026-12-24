@@ -30,7 +30,7 @@ impl Block {
     /// Composites `source`, weighted by `cover`, source-over. O(1).
     #[inline(always)]
     pub fn cover(&mut self, source: &Block, cover: &Cover) {
-        if *cover == [255; LANES] && source.0[3] == [1.0; LANES] {
+        if *cover == [255; LANES] && source.is_opaque() {
             *self = *source;
         } else {
             self.over(source, &weights(cover));
