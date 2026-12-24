@@ -140,6 +140,25 @@ fn a_subtable_is_there_if_all_of_it_is() {
             }
         }
     }
+    // One that counts more than is there behind it, though its coverage is.
+    let counts = |count| kinds(&with(1, vec![table![2, two(), count, 5, 6].into()]), false);
+    assert_eq!([counts(6), counts(7)], [[1], [0]]);
+}
+
+#[test]
+fn a_sieve_holds_every_glyph_covered() {
+    for count in [64, 65, 200, 300] {
+        let glyphs: Vec<u16> = (10..10 + count).collect();
+        let each: Vec<_> = glyphs.iter().map(|&glyph| (glyph, glyph, 0)).collect();
+        for covered in [coverage1(&glyphs), coverage2(&each)] {
+            let data = with(1, vec![table![1, covered, 1].into()]);
+            let (data, positions) = (&data[..], false);
+            let lookup = Layout { data, positions }.lookup(0);
+            let subtable = lookup.and_then(|its| its.subtables().next().flatten());
+            let sieve = subtable.expect("a sound one").sieve(data);
+            assert!(glyphs.iter().all(|&glyph| sieve.may_hold(glyph)), "{count}");
+        }
+    }
 }
 
 #[test]
@@ -647,6 +666,27 @@ fn a_sequence_that_is_not_there_whole_deletes_nothing() {
         let shaped = shape(&font, &run("ab", 0, Direction::LeftToRight), &[]);
         assert_eq!(shaped.glyphs.len(), glyphs);
     }
+}
+
+#[test]
+fn an_anchor_that_is_not_there_whole_places_nothing() {
+    // The mark `b` on `a`, whose anchor is the end of the table.
+    let anchor = |x: u16| table![3, x, 0, 0, 0];
+    let (marks, bases) = (table![1, 0, anchor(100)], table![1, anchor(300)]);
+    let subtable = table![1, coverage1(&[2]), coverage1(&[1]), 1, marks, bases];
+    let list = with(4, vec![subtable.into()])[10..].to_vec();
+    let feature = table![1, b"mark", table![0, 1, 0]];
+    let script = table![1, b"DFLT", table![table![0, 0xFFFF, 1, 0], 0]];
+    let gpos = table![1, 0, script, feature, list];
+    let placed = |end: usize| {
+        let mut tables = Maker::new(0).tables().0;
+        tables.retain(|table| ![b"GSUB", b"GPOS", b"GDEF"].contains(&table.0));
+        tables.push((b"GPOS", gpos[..end].to_vec()));
+        let font = varied(tables, 400.0);
+        shape(&font, &run("ab", 0, Direction::LeftToRight), &[]).glyphs[1].x_offset
+    };
+    let [whole, cut, none] = [0, 2, 10].map(|less| placed(gpos.len() - less));
+    assert!(whole != none && cut == none, "{whole} {cut} {none}");
 }
 
 #[test]
