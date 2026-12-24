@@ -27,6 +27,16 @@ use crate::test_data::not_run;
 mod device;
 mod vulkan;
 
+/// The most instructions the interpreter may run for a batch that a device
+/// takes too: nearly twice the corpus's heaviest batch, the two-sequence
+/// one's 143.311.380.
+const MAX_INSTRUCTIONS: u64 = 1 << 28;
+
+/// The most workgroups of one dispatch a device takes, 8.192 invocations: the
+/// corpus's largest dispatch has 102, and a dispatch that hung would hold few
+/// of the shader engines a compositor shares.
+const MAX_DEVICE_GROUPS: u32 = 128;
+
 /// Adds the job of `polygons` as they are, which lie in a raster of `size`
 /// pixels, to `batch`, from `winding`. O(p) for p points.
 fn push(batch: &mut RasterBatch, polygons: &Polygons, size: [u32; 2], winding: i32) {
@@ -276,6 +286,11 @@ fn on_the_gpu(batch: &RasterBatch, random: &mut Random) -> (Vec<Vec<u8>>, u64) {
             (Kernel::Resolve, resolve, plan.resolve),
         ] {
             for dispatch in dispatches {
+                assert!(
+                    dispatch.groups <= MAX_DEVICE_GROUPS,
+                    "a dispatch of {} workgroups passes {MAX_DEVICE_GROUPS}",
+                    dispatch.groups
+                );
                 let buffers = &mut [
                     (INPUT_BINDING.set, INPUT_BINDING.binding, &mut input[..]),
                     (
@@ -363,6 +378,10 @@ fn accumulates_the_reference_s_cells(
 /// instructions run, c cells crossed, and p raster pixels.
 fn matches_the_reference(batch: &RasterBatch, seed: u64) -> u64 {
     let (got, ran) = on_the_gpu(batch, &mut Random(seed));
+    assert!(
+        ran <= MAX_INSTRUCTIONS,
+        "a batch of {ran} instructions passes {MAX_INSTRUCTIONS}"
+    );
     same_coverage(batch, &got, &expected_coverage(batch), "the kernels");
     ran
 }
@@ -580,17 +599,18 @@ fn matches_the_reference_across_sequences() {
 /// The seed of [`sequences`]' check.
 const SEQUENCES_SEED: u64 = 9;
 
-/// A batch of two sequences: 52 jobs of 256 px a side, of which 51 fill the
+/// A batch of two sequences: 13 jobs of 1.024 × 256 px, of which 12 fill the
 /// first, and a small one, so the second sequence's coverage starts after its
-/// own cells. O(l) for l lines.
+/// own cells. Their few long rows keep each dispatch within
+/// [`MAX_DEVICE_GROUPS`]. O(l) for l lines.
 fn sequences() -> RasterBatch {
     let mut batch = RasterBatch::default();
-    for k in (0..5).cycle().take(52) {
+    for k in (0..5).cycle().take(13) {
         let shapes = [
-            circle(128.0, 128.0, 100.0 + 5.0 * f64::from(k), 200, true),
-            star(128.0, 128.0, 90.0),
+            circle(512.0, 128.0, 100.0 + 5.0 * f64::from(k), 200, true),
+            star(512.0, 128.0, 90.0),
         ];
-        push(&mut batch, &together(&shapes), [256, 256], k - 2);
+        push(&mut batch, &together(&shapes), [1024, 256], k - 2);
     }
     push(&mut batch, &star(6.0, 6.5, 5.0), [13, 13], 0);
     assert_eq!(batch.sequences.len(), 2);
