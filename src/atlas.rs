@@ -440,6 +440,7 @@ pub struct GlyphCache {
     /// By kind, whether the frame has found no room for an entry, though it
     /// cleared no page of that kind.
     full: [bool; 2],
+    /// The pages that the frame clears before it writes into them.
     cleared: Vec<usize>,
 }
 
@@ -459,7 +460,8 @@ impl GlyphCache {
     pub fn begin_frame(&mut self) {
         self.now += 1;
         self.frame = self.now;
-        self.cleared.clear();
+        let pages = &self.pages;
+        self.cleared.retain(|&page| pages[page].hashes.is_empty());
         let full = std::mem::take(&mut self.full);
         for kind in [Kind::Coverage, Kind::Color] {
             if full[kind as usize] {
@@ -556,7 +558,9 @@ impl GlyphCache {
     }
 
     /// The pages the frame clears before it writes into them: those it
-    /// added and those it evicted, in order.
+    /// added and those it evicted, in order. A page evicted as a frame begins
+    /// stays among them until a frame writes into it, so one that writes into
+    /// no page need clear none.
     pub fn cleared(&self) -> &[usize] {
         &self.cleared
     }
@@ -1430,8 +1434,11 @@ mod tests {
         let line = cache.lease(mark).unwrap();
         cache.begin_frame();
         assert!(cache.renew(line) && draw(&mut cache, 50).is_none());
-        cache.begin_frame();
-        assert_eq!(cache.cleared(), [0]);
+        // Each frame names the page until one draws into it.
+        for _ in 0..2 {
+            cache.begin_frame();
+            assert_eq!(cache.cleared(), [0]);
+        }
         assert!(!cache.renew(line));
         assert!(draw(&mut cache, 7).is_some() && draw(&mut cache, 50).is_some());
         cache.begin_frame();
