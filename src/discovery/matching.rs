@@ -382,9 +382,11 @@ pub(crate) fn family_key(name: &str) -> String {
 /// case folding changes only A to Z, else its case folding. O(length).
 fn key_source(name: &str) -> Cow<'_, [u8]> {
     if name.is_ascii() {
-        Cow::Borrowed(name.as_bytes())
-    } else {
-        Cow::Owned(case::fold(name, "").into_bytes())
+        return Cow::Borrowed(name.as_bytes());
+    }
+    match case::fold(name, "") {
+        Cow::Borrowed(name) => Cow::Borrowed(name.as_bytes()),
+        Cow::Owned(folded) => Cow::Owned(folded.into_bytes()),
     }
 }
 

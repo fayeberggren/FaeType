@@ -3,79 +3,81 @@
 //! Lithuanian, Turkish, and Azeri mappings when the text's language is one
 //! of them. Each function takes the language as a BCP 47 tag, empty when
 //! unknown, of which only the primary language subtag matters.
+//!
+//! ASCII is mapped with the copy of the text, and of the rest only the
+//! characters that a mapping changes are looked at (`scan`).
+
+use std::borrow::Cow;
 
 #[rustfmt::skip]
 #[path = "tables/case.rs"]
 mod data;
 
-use data::{CASES, Condition, Mapping, SPECIAL, TURKIC_FOLDS};
+use data::{CONDITIONAL, Condition, MAPPINGS, SEQUENCES, SPECIAL, TURKIC_FOLDS};
 
+use super::scan::{Edit, Scan, Set, is_letter};
 use super::{has_language, props, segment};
 
-/// The full lowercase mapping of `text` (Unicode, R2). O(n).
-pub fn to_lowercase(text: &str, language: &str) -> String {
-    map(text, language, |_, _| Some(Kind::Lower))
+/// The full lowercase mapping of `text` (Unicode, R2), the text itself where no
+/// character changes. O(n).
+pub fn to_lowercase<'a>(text: &'a str, language: &str) -> Cow<'a, str> {
+    map(text, language, Kind::Lower)
 }
 
-/// The full uppercase mapping of `text` (Unicode, R1). O(n).
-pub fn to_uppercase(text: &str, language: &str) -> String {
-    map(text, language, |_, _| Some(Kind::Upper))
+/// The full uppercase mapping of `text` (Unicode, R1), the text itself where no
+/// character changes. O(n).
+pub fn to_uppercase<'a>(text: &'a str, language: &str) -> Cow<'a, str> {
+    map(text, language, Kind::Upper)
 }
 
 /// The full titlecase mapping of `text` (Unicode, R3): in each word of UAX
 /// #29, the first cased character to titlecase and the rest of the word to
-/// lowercase. O(n).
-pub fn to_titlecase(text: &str, language: &str) -> String {
+/// lowercase, the text itself where no character is cased. O(n).
+pub fn to_titlecase<'a>(text: &'a str, language: &str) -> Cow<'a, str> {
+    let language = own(language);
     let mut words = segment::words(text).peekable();
-    let mut titled = true;
-    map(text, language, |at, c| {
-        if words.next_if_eq(&at).is_some() {
-            titled = false;
+    // A character before a word's first cased one has no lowercase mapping.
+    let mut titles = std::iter::from_fn(|| {
+        loop {
+            let start = words.next()?;
+            let word = &text[start..*words.peek()?];
+            let first = word.char_indices().find(|&(_, c)| props::get(c).cased);
+            if let Some((at, _)) = first {
+                return Some((start + at, Kind::Title));
+            }
         }
-        if titled {
-            return Some(Kind::Lower);
-        }
-        // Before its first cased character, a word stays as it is.
-        titled = props::get(c).cased;
-        titled.then_some(Kind::Title)
-    })
+    });
+    if language.is_empty() {
+        return map_marked(text, language, Kind::Lower, &mut titles);
+    }
+    let mut titles = titles.peekable();
+    let mut marks = text.bytes().enumerate().filter_map(|(at, byte)| {
+        let title = titles.next_if(|title| title.0 == at);
+        title.or(is_own(byte, b'A').then_some((at, Kind::Lower)))
+    });
+    map_marked(text, language, Kind::Lower, &mut marks)
 }
 
 /// The full case folding of `text` (Unicode, R4), with the Turkic foldings
-/// of dotted and dotless I for Turkish and Azeri. O(n).
-pub fn fold(text: &str, language: &str) -> String {
-    let turkic = has_language(language, &["tr", "az"]);
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        let turkic_fold = TURKIC_FOLDS.iter().find(|&&(from, _)| turkic && from == c);
-        match turkic_fold {
-            Some(&(_, to)) => out.push(to),
-            None => {
-                let case = &CASES[usize::from(props::get(c).case)];
-                push(&mut out, c, &case[Kind::Fold as usize]);
-            }
-        }
-    }
-    out
+/// of dotted and dotless I for Turkish and Azeri, the text itself where no
+/// character changes. O(n).
+pub fn fold<'a>(text: &'a str, language: &str) -> Cow<'a, str> {
+    map(text, language, Kind::Fold)
 }
 
-/// A mapping of a case record, by its place there.
-#[derive(Clone, Copy)]
+/// A mapping, by its place in [`MAPPINGS`].
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Lower,
     Upper,
-    Title,
     Fold,
+    Title,
 }
 
-/// Appends `c` mapped by `mapping`. O(mapping length).
-#[inline(always)]
-fn push(out: &mut String, c: char, mapping: &Mapping) {
-    match *mapping {
-        Mapping::Delta(delta) => {
-            out.push(char::from_u32((c as i32 + delta) as u32).expect("a mapping to a character"))
-        }
-        Mapping::Chars(chars) => out.extend(chars),
+impl Kind {
+    /// The first of the 26 letters of ASCII that change.
+    fn letters(self) -> u8 {
+        if self == Kind::Upper { b'a' } else { b'A' }
     }
 }
 
@@ -110,30 +112,271 @@ fn holds(condition: Condition, text: &str, at: usize) -> bool {
     }
 }
 
-/// Maps each character by what `kind` gives for its offset and itself, or
-/// keeps it where that is nothing. O(n) for n characters, plus `kind` for
-/// each.
-fn map(text: &str, language: &str, mut kind: impl FnMut(usize, char) -> Option<Kind>) -> String {
-    let mut out = String::with_capacity(text.len());
-    for (at, c) in text.char_indices() {
-        let Some(kind) = kind(at, c) else {
-            out.push(c);
-            continue;
-        };
-        let special = SPECIAL.iter().find(|special| {
-            special.c == c
-                && (special.language).is_none_or(|own| has_language(language, &[own]))
-                && (special.condition).is_none_or(|condition| holds(condition, text, at))
-        });
-        let case = special.map_or(props::get(c).case, |special| special.case);
-        push(&mut out, c, &CASES[usize::from(case)][kind as usize]);
+/// The value of `c` in the trie: its place in each of the [`MAPPINGS`], and
+/// [`CONDITIONAL`]. O(1).
+fn value(c: char) -> u16 {
+    let c = c as usize;
+    let block = data::INDEX.get(c >> 6);
+    block.map_or(0, |&block| data::BLOCKS[usize::from(block) << 6 | c & 63])
+}
+
+/// What `kind` makes of the character `c` of `value` at the byte `at` of `text`,
+/// in a language as [`own`] gives it: one of the [`MAPPINGS`]. O(1) but for
+/// [`holds`].
+#[inline]
+fn mapping(text: &str, language: &str, kind: Kind, at: usize, c: u32, value: u16) -> i32 {
+    if value & CONDITIONAL != 0 {
+        return conditional(text, language, kind, at, c, value & !CONDITIONAL);
     }
-    out
+    MAPPINGS[kind as usize][usize::from(value)]
+}
+
+/// [`mapping`] of a character that [`SPECIAL`] or [`TURKIC_FOLDS`] has, whose
+/// record otherwise is `record`. O(1) but for [`holds`].
+#[inline(never)]
+fn conditional(text: &str, language: &str, kind: Kind, at: usize, c: u32, record: u16) -> i32 {
+    if kind == Kind::Fold {
+        let mut folds = TURKIC_FOLDS.iter();
+        if matches!(language, "tr" | "az")
+            && let Some(&(_, to)) = folds.find(|(from, _)| u32::from(*from) == c)
+        {
+            return (to as i32 - c as i32) << 1;
+        }
+        return MAPPINGS[kind as usize][usize::from(record)];
+    }
+    let special = SPECIAL.iter().find(|special| {
+        u32::from(special.c) == c
+            && (special.language).is_none_or(|own| own == language)
+            && (special.condition).is_none_or(|condition| holds(condition, text, at))
+    });
+    let record = special.map_or(record, |special| special.case);
+    MAPPINGS[kind as usize][usize::from(record)]
+}
+
+/// What `kind` makes of the character of two bytes that `bytes` start with, if
+/// that is always another of two bytes. O(1).
+#[inline(always)]
+fn pair(bytes: &[u8], kind: Kind) -> Option<[u8; 2]> {
+    let &[first @ 0xC2..0xE0, second] = bytes.first_chunk()? else {
+        return None;
+    };
+    let (block, bit) = (usize::from(first & 31), usize::from(second & 63));
+    let value = data::BLOCKS[usize::from(data::INDEX[block]) << 6 | bit];
+    // A conditional one is past them.
+    let to = *MAPPINGS[kind as usize].get(usize::from(value))?;
+    let c = (block << 6 | bit) as i32 + (to >> 1);
+    let alike = to & 1 == 0 && to != 0 && (0x80..0x800).contains(&c);
+    alike.then_some([0xC0 | (c >> 6) as u8, 0x80 | (c & 63) as u8])
+}
+
+/// Has `edit` change the character `c` of its text from the byte `at` to `end`,
+/// `to` being its [`mapping`], and the ASCII `letters` before it. O(bytes since
+/// the last change).
+#[inline(always)]
+fn change(edit: &mut Edit, letters: u8, [at, end]: [usize; 2], c: u32, to: i32) {
+    if at != edit.copied() {
+        edit.copy_cased(at, letters);
+    }
+    if to & 1 == 0 {
+        edit.push(char::from_u32((c as i32 + (to >> 1)) as u32).expect("a mapping to one"));
+    } else {
+        let start = (to >> 6) as usize;
+        edit.put(SEQUENCES, [start, start + (to >> 1 & 31) as usize]);
+    }
+    edit.pass(end);
+}
+
+/// The primary subtag of `language` if it has mappings of its own, else none.
+/// O(1).
+fn own(language: &str) -> &'static str {
+    let mut own = ["tr", "az", "lt"].into_iter();
+    let own = own.find(|own| has_language(language, &[own]));
+    own.unwrap_or("")
+}
+
+/// Whether a language with mappings of its own may map `byte`, one of the
+/// `letters` of ASCII that change, in its own way: i and j. O(1).
+fn is_own(byte: u8, letters: u8) -> bool {
+    byte.wrapping_sub(letters + 8) < 2
+}
+
+/// Maps each character of `text` by `kind`. O(n).
+fn map<'a>(text: &'a str, language: &str, kind: Kind) -> Cow<'a, str> {
+    let language = own(language);
+    if language.is_empty() {
+        return map_marked(text, language, kind, &mut std::iter::empty());
+    }
+    let letters = text
+        .bytes()
+        .enumerate()
+        .filter(|&(_, byte)| is_own(byte, kind.letters()));
+    map_marked(text, language, kind, &mut letters.map(|(at, _)| (at, kind)))
+}
+
+/// Maps each character of `text` by `kind`, but those that `marks` has, in order,
+/// by the kind that it gives them: titles, and the letters of ASCII that
+/// `language` maps in its [`own`] way. O(n), plus `marks`.
+fn map_marked<'a>(
+    text: &'a str,
+    language: &str,
+    kind: Kind,
+    marks: &mut dyn Iterator<Item = (usize, Kind)>,
+) -> Cow<'a, str> {
+    let letters = kind.letters();
+    let mut scan = Scan::new(
+        text,
+        Set {
+            pairs: &data::PAIRS[kind as usize],
+            index: &data::INDEX,
+            words: &data::WORDS[kind as usize],
+        },
+    );
+    let mut edit = Edit::new(text);
+    let mut mark = marks.next();
+    let mut at = 0;
+    'found: loop {
+        let found = scan.follow(at);
+        let start = found.as_ref().map_or(usize::MAX, |found| found.start);
+        while let Some((marked, kind)) = mark
+            && marked <= start
+        {
+            let c = text[marked..].chars().next().expect("a character");
+            at = marked + c.len_utf8();
+            let to = mapping(text, language, kind, marked, c.into(), value(c));
+            // What the copy makes of it.
+            let copied = match c.is_ascii() && is_letter(c as u8, letters) {
+                true => (i32::from(c as u8 ^ 0x20) - c as i32) << 1,
+                false => 0,
+            };
+            if to != copied {
+                change(&mut edit, letters, [marked, at], c.into(), to);
+            }
+            mark = marks.next();
+            if marked == start {
+                continue 'found;
+            }
+        }
+        let Some(character) = found else { break };
+        at = character.end;
+        let value = data::BLOCKS[character.place];
+        let to = mapping(text, language, kind, start, character.c, value);
+        if to != 0 {
+            change(&mut edit, letters, [start, at], character.c, to);
+            // Letters of two bytes that become others of two follow one another in
+            // most alphabets, with single spaces or signs between the words.
+            while mark.is_none_or(|(marked, _)| at < marked) {
+                let rest = &text.as_bytes()[at..];
+                if let Some(to) = pair(rest, kind) {
+                    edit.push_bytes(to);
+                    at += 2;
+                } else if let &[sign @ ..0x40, 0xC2..=0xFF, ..] = rest {
+                    edit.push_bytes([sign]);
+                    at += 1;
+                } else {
+                    break;
+                }
+            }
+            edit.pass(at);
+        }
+    }
+    finish(edit, text, letters)
+}
+
+/// The result of `edit` with the ASCII `letters` of the rest of `text` changed.
+/// O(bytes).
+fn finish<'a>(mut edit: Edit<'a>, text: &str, letters: u8) -> Cow<'a, str> {
+    let changes = |&byte: &u8| is_letter(byte, letters);
+    let (steps, rest) = text.as_bytes().as_chunks::<16>();
+    // Whole steps, whose every byte is looked at.
+    let step = |step: &[u8; 16]| step.iter().fold(false, |any, byte| any | changes(byte));
+    if edit.changed() || steps.iter().any(step) || rest.iter().any(changes) {
+        edit.copy_cased(text.len(), letters);
+    }
+    edit.finish()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `text` mapped as the rules state it: each character on its own, in
+    /// titlecase the first cased one of each word to titlecase.
+    fn model(text: &str, language: &str, kind: Kind) -> String {
+        let words: Vec<usize> = segment::words(text).collect();
+        let mut out = String::new();
+        let mut titled = true;
+        for (at, c) in text.char_indices() {
+            titled &= !words.contains(&at);
+            let kind = match kind {
+                Kind::Title if titled => Kind::Lower,
+                Kind::Title if !props::get(c).cased => {
+                    out.push(c);
+                    continue;
+                }
+                kind => kind,
+            };
+            titled |= kind == Kind::Title;
+            let to = mapping(text, own(language), kind, at, c.into(), value(c));
+            if to & 1 == 0 {
+                out.extend(char::from_u32((c as i32 + (to >> 1)) as u32));
+            } else {
+                out.push_str(&SEQUENCES[(to >> 6) as usize..][..(to >> 1 & 31) as usize]);
+            }
+        }
+        out
+    }
+
+    fn check(text: &str) {
+        for language in ["", "tr", "lt"] {
+            let found = [to_lowercase, to_uppercase, fold, to_titlecase].map(|f| f(text, language));
+            for (kind, found) in [Kind::Lower, Kind::Upper, Kind::Fold, Kind::Title]
+                .into_iter()
+                .zip(found)
+            {
+                let model = model(text, language, kind);
+                assert_eq!(found, model, "{text:?} in {language:?}");
+                let changed = matches!(found, Cow::Owned(_));
+                assert!(
+                    changed == (model != text) || kind == Kind::Title,
+                    "{text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn each_mapping_is_what_the_rules_give() {
+        let (mut own, mut conditional) = (Vec::new(), Vec::new());
+        for c in (0..=0x10_FFFF).filter_map(char::from_u32) {
+            let value = value(c);
+            if value != 0 {
+                check(&format!("{c}"));
+                check(&format!("aΑ{c}\u{316}{c} z"));
+                own.push(c);
+            }
+            if value & CONDITIONAL != 0 {
+                conditional.push(c);
+            }
+        }
+        let plain: Vec<char> = "aiIjJzZ .'0é中\u{300}\u{307}\u{316}ß".chars().collect();
+        let mut state = 1u64;
+        let mut random = |n: usize| {
+            state = state.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+            (state >> 33) as usize % n
+        };
+        for _ in 0..20_000 {
+            let text: String = (0..1 + random(9))
+                .map(|_| {
+                    let of = [&own, &conditional, &plain, &plain][random(4)];
+                    let c = of[random(of.len())];
+                    // Now and then a stretch of one character.
+                    let stretch = random(24).checked_sub(20).map_or(0, |of| 40 * of);
+                    c.to_string().repeat(1 + stretch)
+                })
+                .collect();
+            check(&text);
+        }
+    }
 
     #[test]
     fn simple_and_full_mappings() {

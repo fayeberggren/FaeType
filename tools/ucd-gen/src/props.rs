@@ -220,11 +220,6 @@ const FIELDS: &[Field] = &[
         Kind::Number("u16"),
         "The index of Script_Extensions in `SCRIPT_EXTENSIONS`.",
     ),
-    internal(
-        "case",
-        Kind::Number("u16"),
-        "The index of the case mappings in `case`'s `CASES`.",
-    ),
 ];
 
 /// The variant names of an enum, in `PropertyValueAliases.txt` order, for
@@ -265,10 +260,9 @@ fn variants(ucd: &Ucd, spec: &Enumerated, used: &[bool]) -> Result<Variants, Str
 pub type Columns = HashMap<&'static str, Vec<i64>>;
 
 /// Reads one column per field, keyed by field name, enum fields as indices
-/// into `PropertyValueAliases.txt`'s values, and the Script_Extensions sets,
-/// given each code point's case record from `case::generate`. O(code points ×
-/// fields + UCD files).
-pub fn read_columns(ucd: &Ucd, case: &[u16]) -> Result<(Columns, Vec<Vec<u16>>), String> {
+/// into `PropertyValueAliases.txt`'s values, and the Script_Extensions sets.
+/// O(code points × fields + UCD files).
+pub fn read_columns(ucd: &Ucd) -> Result<(Columns, Vec<Vec<u16>>), String> {
     let n = CODE_POINTS;
     let mut columns: Columns = HashMap::new();
     let widen = |column: Vec<u16>| -> Vec<i64> { column.into_iter().map(i64::from).collect() };
@@ -402,7 +396,6 @@ pub fn read_columns(ucd: &Ucd, case: &[u16]) -> Result<(Columns, Vec<Vec<u16>>),
             .collect();
         columns.insert(name, column);
     }
-    columns.insert("case", case.iter().map(|&index| index as i64).collect());
     Ok((columns, sets))
 }
 

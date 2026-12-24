@@ -6,26 +6,27 @@ use std::borrow::Cow;
 use crate::simd::pairs::{self, Pairs, STEP, WINDOW};
 
 /// A set of characters past ASCII.
-pub(super) struct Set {
+pub(super) struct Set<I: 'static> {
     /// The first bytes of the characters.
     pub pairs: &'static Pairs,
     /// The block of each 64 code points, and for each block a word with a bit
     /// for each of the characters.
-    pub index: &'static [u16],
+    pub index: &'static [I],
     pub words: &'static [u64],
 }
 
-/// A character found: where it starts and ends, and the place of its code point
-/// among those of the set's blocks.
+/// A character found: its code point, where it starts and ends, and the place of
+/// the code point among those of the set's blocks.
 pub(super) struct Found {
+    pub c: u32,
     pub start: usize,
     pub end: usize,
     pub place: usize,
 }
 
 /// A pass over a text from one character of a set to the next.
-pub(super) struct Scan<'a> {
-    set: Set,
+pub(super) struct Scan<'a, I: 'static> {
+    set: Set<I>,
     text: &'a str,
     /// The end of the bytes looked at, and which of the last [`STEP`] of
     /// them may start a character of the set.
@@ -33,8 +34,8 @@ pub(super) struct Scan<'a> {
     found: u32,
 }
 
-impl<'a> Scan<'a> {
-    pub(super) fn new(text: &'a str, set: Set) -> Scan<'a> {
+impl<'a, I: Copy + Into<usize>> Scan<'a, I> {
+    pub(super) fn new(text: &'a str, set: Set<I>) -> Scan<'a, I> {
         Scan {
             set,
             text,
@@ -70,7 +71,7 @@ impl<'a> Scan<'a> {
             }
             if found == 0 {
                 // The last bytes, fewer than a window.
-                if rest.is_empty() {
+                if rest.is_ascii() {
                     return None;
                 }
                 let mut window = [0; WINDOW];
@@ -79,6 +80,21 @@ impl<'a> Scan<'a> {
             }
             ahead = bytes.len() - rest.len() + STEP;
         }
+    }
+
+    /// [`Scan::next`], for a set whose characters often follow one another.
+    #[inline]
+    pub(super) fn follow(&mut self, from: usize) -> Option<Found> {
+        let past_ascii = |&first: &u8| first >= 0xC0;
+        if self.text.as_bytes().get(from).is_some_and(past_ascii)
+            && let Some(character) = self.look(from)
+        {
+            return Some(character);
+        }
+        // Those behind need no second look.
+        let behind = (from + STEP).saturating_sub(self.ahead);
+        self.found &= u32::MAX.checked_shl(behind as u32).unwrap_or(0);
+        self.next(from)
     }
 
     /// The character past ASCII that starts at `start`, if it is in the set.
@@ -101,14 +117,21 @@ impl<'a> Scan<'a> {
             0xF0 => ((word & 7) << 12 | second << 6 | third, word >> 24 & 63, 4),
             _ => (word & 31, second, 2),
         };
-        let block = usize::from(*self.set.index.get(block as usize)?);
+        let c = block << 6 | bit;
+        let block: usize = (*self.set.index.get(block as usize)?).into();
         let holds = self.set.words.get(block)? >> bit & 1 != 0;
         holds.then_some(Found {
+            c,
             start,
             end: start + length,
             place: block << 6 | bit as usize,
         })
     }
+}
+
+/// Whether `byte` is one of the 26 letters of ASCII from `letters` on. O(1).
+pub(super) fn is_letter(byte: u8, letters: u8) -> bool {
+    byte.wrapping_sub(letters) < 26
 }
 
 /// What an operation makes of a text.
@@ -139,6 +162,17 @@ impl<'a> Edit<'a> {
         self.out.len()
     }
 
+    /// [`Edit::copy`], with the other case for each of the 26 letters of ASCII from
+    /// `letters` on. O(bytes).
+    #[inline]
+    pub(super) fn copy_cased(&mut self, to: usize, letters: u8) {
+        let from = self.out.len();
+        self.copy(to);
+        for byte in &mut self.out[from..] {
+            *byte ^= u8::from(is_letter(*byte, letters)) << 5;
+        }
+    }
+
     /// Adds the characters of `pool` from the byte `start` to `end`, where
     /// characters start. O(bytes).
     #[inline]
@@ -160,11 +194,19 @@ impl<'a> Edit<'a> {
     }
 
     /// Adds `c`. O(1).
+    #[inline]
     pub(super) fn push(&mut self, c: char) {
-        let mut bytes = [0; 4];
-        let bytes = c.encode_utf8(&mut bytes).as_bytes();
-        self.room(bytes.len());
-        self.out.extend_from_slice(bytes);
+        let last = |bits: u32| 0x80 | (c as u32 >> bits & 63) as u8;
+        match c as u32 {
+            at @ 0x80..0x800 => self.push_bytes([0xC0 | (at >> 6) as u8, last(0)]),
+            at @ 0x800..0x1_0000 => self.push_bytes([0xE0 | (at >> 12) as u8, last(6), last(0)]),
+            _ => {
+                let mut bytes = [0; 4];
+                let bytes = c.encode_utf8(&mut bytes).as_bytes();
+                self.room(bytes.len());
+                self.out.extend_from_slice(bytes);
+            }
+        }
     }
 
     /// Adds `bytes`, which are whole characters in UTF-8. O(1).
@@ -185,7 +227,9 @@ impl<'a> Edit<'a> {
     }
 
     /// Makes room for `more` bytes and for the rest of the text at the rate the
-    /// result has grown so far, but at least by a fixed share of the result.
+    /// result has grown so far, but at least by a fixed share of the result, unless
+    /// that is more than the rest can need: no character becomes more than 11 times
+    /// as long, as U+FDFA does in NFKC.
     #[cold]
     fn grow(&mut self, more: usize) {
         let rest = self.text.len() - self.copied;
@@ -195,8 +239,8 @@ impl<'a> Edit<'a> {
             let rate = self.out.len() as f64 / self.copied as f64;
             (rest as f64 * rate * 1.0625) as usize
         };
-        self.out
-            .reserve_exact(room.max(more).max(self.out.len() / 64));
+        let share = (self.out.len() / 64).min(12 * rest);
+        self.out.reserve_exact(room.max(more).max(share));
     }
 
     /// Says that the result stands for the text up to the byte `to`, where a
@@ -214,6 +258,11 @@ impl<'a> Edit<'a> {
             self.out.truncate(written);
             self.pass(start);
         }
+    }
+
+    /// How many of the text's first bytes the result stands for.
+    pub(super) fn copied(&self) -> usize {
+        self.copied
     }
 
     /// Whether the result is another than the text so far.

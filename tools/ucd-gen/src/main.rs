@@ -48,13 +48,13 @@ fn generate(root: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
         version(&ucd)?
     );
     let tables = root.join("src/unicode/tables");
-    let (case, case_of) = case::generate(&ucd, &header)?;
-    let (mut columns, extensions) = props::read_columns(&ucd, &case_of)?;
+    let (mut columns, extensions) = props::read_columns(&ucd)?;
     let segment = segment::generate(&ucd, &header, &mut columns)?;
     let additional = root.join("target/data/ms-font-tools");
     let syllables = syllables::generate(&ucd, &header, &mut columns, &extensions, &additional)?;
     let props = props::generate(&ucd, &header, columns, &extensions)?;
     let normalize = normalize::generate(&ucd, &header)?;
+    let case = case::generate(&ucd, &header)?;
     let mut files = vec![
         (tables.join("props.rs"), props.into_bytes()),
         (tables.join("segment.rs"), segment.into_bytes()),

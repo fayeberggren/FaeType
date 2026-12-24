@@ -3540,7 +3540,7 @@ every conformance file.
 - `Default_Ignorable_Code_Point`, East Asian width, emoji properties, and
   vertical orientation
 - Indic syllabic and positional categories
-- Canonical combining class and case mappings
+- Canonical combining class, and whether a character has case
 
 **Normalisation.** Most characters stay as they are in a form. Two kinds may
 not: those that the form replaces, and those that may join the one before them,
@@ -3555,6 +3555,12 @@ The result is made only once something changes, and the text between changes is
 copied as bytes (`scan::Edit`). A text already in the form is returned as it is,
 without memory of its own. `is_normalized` stops at the first change. The tables
 take 97 kB.
+
+**Case mapping.** Of the characters past ASCII a pass visits only those that the
+mapping changes, by the same kind of set. ASCII changes its case while the text
+between them is copied. Titlecase, and the languages with special casing, read
+every byte instead, since they map some letters of ASCII in their own way. A text
+that does not change is returned as it is. The tables take 19 kB.
 
 **Boundary rules.** `tools/ucd-gen/src/segment.rs` holds the rules of UAX #14
 and UAX #29 in the annexes' own notation. The generator compiles each set to an
