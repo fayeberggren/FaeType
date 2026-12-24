@@ -23,7 +23,7 @@
 
 use std::sync::Arc;
 
-use super::{GlyphCache, Image, Key, Kind, MAX_ENTRY, Slot};
+use super::{GlyphCache, Image, Key, Kind, Slot};
 use crate::bitmap::{self, EmbeddedBitmap};
 use crate::color::{self, Rendered};
 use crate::face::{Face, FaceInstance, Scratch};
@@ -247,8 +247,8 @@ impl GlyphCache {
     /// an image kept beside the pages is drawn again, or moved into a new
     /// entry when it fits one and an insertion gives it a slot; a picture or
     /// bitmap drawn is inserted for the caller to upload
-    /// ([`Drawn::Upload`]), or, past [`MAX_ENTRY`] a side or with every
-    /// page of its kind full and used this frame, given as an image and
+    /// ([`Drawn::Upload`]), or, past [`crate::atlas::MAX_ENTRY`] a side or
+    /// with every page of its kind full and used this frame, given as an image and
     /// kept within the image budget ([`Drawn::Image`]); an outline the
     /// atlas lacks is reported ([`Drawn::Outline`]). `create` adds pages,
     /// as for [`GlyphCache::insert`]. O(k + log n) for comparing the keys
@@ -444,8 +444,9 @@ impl GlyphCache {
     /// Draws `outline`'s coverage, which [`GlyphCache::glyph`] reported
     /// missing: `scratch`'s figure becomes what fills it
     /// ([`FaceInstance::raster`]), with its entry inserted for the caller to
-    /// fill with that ([`Drawn::Rasterise`]); or, past [`MAX_ENTRY`] a side
-    /// or with every coverage page full and used this frame, for the caller
+    /// fill with that ([`Drawn::Rasterise`]); or, past
+    /// [`crate::atlas::MAX_ENTRY`] a side or with every coverage page full and
+    /// used this frame, for the caller
     /// to draw as strips ([`Drawn::Strips`]). An outline that only the CPU
     /// draws ([`crate::raster::Shape::is_large`]) is drawn here, for the
     /// caller to upload ([`Drawn::Upload`]), or as an image
@@ -513,13 +514,10 @@ impl GlyphCache {
             };
             return self.place(key, image, create);
         }
-        if width <= MAX_ENTRY && height <= MAX_ENTRY {
-            if let Some(slot) = self.insert(key, kind, width, height, origin, create) {
-                return Drawn::Rasterise(slot);
-            }
+        match self.insert(key, kind, width, height, origin, create) {
+            Some(slot) => Drawn::Rasterise(slot),
+            None => Drawn::Strips(raster),
         }
-        self.outside = self.now;
-        Drawn::Strips(raster)
     }
 
     /// `image`, kept beside the pages as `key`'s and found there: moved
@@ -545,8 +543,8 @@ impl GlyphCache {
     }
 
     /// `image`, just drawn, inserted as `key`'s entry for the caller to
-    /// upload, or past [`MAX_ENTRY`] a side or with no page of room as it
-    /// is, kept beside the pages within the image budget; nothing for no
+    /// upload, or past [`crate::atlas::MAX_ENTRY`] a side or with no page of
+    /// room as it is, kept beside the pages within the image budget; nothing for no
     /// pixels. O(as for an insertion, or for keeping an image).
     fn place(
         &mut self,
@@ -581,9 +579,6 @@ impl GlyphCache {
             origin,
             ..
         } = image;
-        if width > MAX_ENTRY || height > MAX_ENTRY {
-            return None;
-        }
         self.insert(key.clone(), kind, width, height, origin, create)
     }
 }

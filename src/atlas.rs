@@ -719,8 +719,9 @@ impl GlyphCache {
     /// in a page added through `create`, which makes the page's GPU side
     /// and says whether it could, while the kind is within its budget, else
     /// in the least recently used page of the kind the frame has not used,
-    /// cleared; `None` when every page of the kind is full and used by this
-    /// frame. An entry of `key` already held is replaced. An entry that
+    /// cleared; `None` for larger sides, or when every page of the kind is
+    /// full and used by this frame. An entry of `key` already held is
+    /// replaced. An entry that
     /// the lookup table drops for another of its home (`crate::lookup`) is
     /// a miss from then on, its pixels unused until its page is cleared.
     /// O(p + k) for the p pages, at most [`COVERAGE_PAGES`] and
@@ -737,8 +738,11 @@ impl GlyphCache {
         origin: [i32; 2],
         create: &mut dyn FnMut(usize, Kind) -> bool,
     ) -> Option<Slot> {
-        debug_assert!(width <= MAX_ENTRY && height <= MAX_ENTRY);
         let now = self.now;
+        if width.max(height) > MAX_ENTRY {
+            self.outside = now;
+            return None;
+        }
         let placed = self
             .pages
             .iter_mut()
@@ -911,6 +915,23 @@ mod tests {
         assert_eq!((over.x, over.y, cache.rows(0)), (1, 65, 88));
         assert_eq!(cache.find(&picture(2)), Some(b));
         assert_eq!(cache.cleared(), [0]);
+    }
+
+    /// An entry past [`MAX_ENTRY`] a side gets no slot and adds no page, also
+    /// one whose side would fit once cut to 16 bits, and no lease covers it.
+    #[test]
+    fn gives_no_slot_past_the_largest_entry() {
+        let mut cache = GlyphCache::new();
+        cache.begin_frame();
+        for side in [MAX_ENTRY + 1, PAGE_WIDTH, (1 << 16) + 8, u32::MAX] {
+            for [width, height] in [[side, 8], [8, side]] {
+                let mark = cache.mark();
+                let slot = insert(&mut cache, picture(1), Kind::Color, width, height);
+                assert_eq!((slot, cache.pages()), (None, 0), "{width} × {height}");
+                assert!(cache.lease(mark).is_none());
+            }
+        }
+        assert!(insert(&mut cache, picture(1), Kind::Color, MAX_ENTRY, MAX_ENTRY).is_some());
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::*;
-use crate::atlas::{PAGE_WIDTH, Slot};
+use crate::atlas::{MAX_ENTRY, PAGE_WIDTH, Slot};
 use crate::bitmap::tests::{cbdt_face, format17, sbix_face, small, solid, strikes, variable};
 use crate::color::tests::{P, colr, cpal, face as color_face, face_of, svg_table};
 use crate::outline::glyf::tests::simple_glyph;
