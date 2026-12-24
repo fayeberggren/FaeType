@@ -7,13 +7,14 @@
 //! that every other table is carried over as it is. What the other kind of
 //! font cannot hold is left out, and [`Converted::losses`] says so.
 //!
-//! - **To CFF**, a quadratic curve is a cubic one exactly, but for its points,
-//!   which move to the nearest font unit, or a finer grid in a font of fewer
-//!   than 1.000 units per em. A font with `fvar` gets `CFF2`, any other
-//!   `CFF `.
-//! - **To TrueType**, a cubic curve becomes quadratic ones that lie within
-//!   half a thousandth of an em of it, or half a font unit where that is more,
-//!   before their points move to the nearest font unit.
+//! - **To CFF**, quadratic curves that follow each other become one cubic one
+//!   where that lies within half a thousandth of an em of them, and any other is
+//!   a cubic one exactly. A font with `fvar` gets `CFF2`, any other `CFF `.
+//! - **To TrueType**, a cubic curve becomes quadratic ones that lie as near to
+//!   it, or within half a font unit where that is more.
+//!
+//! Then their points move to the nearest font unit, or, in CFF, to a finer grid
+//! in a font of fewer than 1.000 units per em.
 //!
 //! Neither keeps instructions or stem hints: those of the one say nothing to
 //! the other.
@@ -75,7 +76,7 @@ pub struct Converted {
 pub enum Loss {
     /// Instructions, or stem hints and alignment zones.
     Hints,
-    /// Cubic curves drawn as quadratic ones.
+    /// Curves drawn anew, cubic ones as quadratic ones or these as those.
     Curves,
     /// Names of the glyphs.
     Names,
@@ -543,13 +544,13 @@ fn to_cff(
     // A thousandth of an em or finer.
     let grid = (0..).find(|grid| u32::from(units) << grid >= 1000);
     let grid = grid.expect("a power of two that takes any number past 1.000");
-    let mut charstrings = Charstrings::new(grid);
+    let mut charstrings = Charstrings::new(grid, TOLERANCE * f64::from(units));
     let hmtx = glyphs.hmtx;
     let widths = cff::widths((0..count).map(|glyph| hmtx.advance(glyph)));
     let (mut store, mut metrics) = (Store::default(), [Store::default(), Store::default()]);
     let mut rows: [Vec<u32>; 3] = std::array::from_fn(|_| Vec::new());
     let mut origins = Vec::new();
-    let (mut blank, mut overlaps, mut still) = (0, 0, 0);
+    let (mut blank, mut overlaps, mut still, mut redrawn) = (0, 0, 0, false);
     for glyph in 0..count {
         let placement = glyphs.read(glyph)?;
         let width = if variable {
@@ -563,24 +564,23 @@ fn to_cff(
         };
         // Of the variations that do not fit, those along one axis after another go.
         let mut held = false;
-        loop {
+        let anew = loop {
             let shape = glyphs.shape.as_ref();
             let vsindex = match shape {
                 Some(shape) if !shape.regions.is_empty() => store.data(&shape.regions)?,
                 _ => 0,
             };
             let mut spent = 0;
-            let fits = charstrings.push(shape, width, vsindex, &mut spent);
+            let drawn = charstrings.push(shape, width, vsindex, &mut spent);
             glyphs.charge(spent)?;
-            if fits {
-                break;
-            } else if glyphs.varies() {
-                glyphs.hold_an_axis()?;
-            } else {
-                glyphs.shape = None;
+            match drawn {
+                Some(anew) => break anew,
+                None if glyphs.varies() => glyphs.hold_an_axis()?,
+                None => glyphs.shape = None,
             }
             held = true;
-        }
+        };
+        redrawn |= anew;
         blank += usize::from(glyphs.shape.is_none());
         still += usize::from(held && glyphs.shape.is_some());
         within(charstrings.bytes())?;
@@ -595,6 +595,9 @@ fn to_cff(
         }
     }
     lose(losses, Loss::Blank(blank));
+    if redrawn {
+        lose(losses, Loss::Curves);
+    }
     if glyphs.hinted {
         lose(losses, Loss::Hints);
     }
@@ -903,7 +906,8 @@ mod tests {
         assert_eq!(face.version, OPENTYPE);
         assert!(face.tables.contains_key(&CFF) && !face.tables.contains_key(&GLYF));
         let back = convert(&there.data, Outlines::TrueType).unwrap();
-        assert_eq!(back.losses, [], "a quadratic curve comes back as one");
+        assert_eq!(there.losses, [Loss::Curves, Loss::Hints]);
+        assert_eq!(back.losses, [Loss::Curves]);
         let face = &read(&back.data)[0];
         assert_eq!(face.version, TRUETYPE);
         assert!(face.tables.contains_key(&GLYF) && !face.tables.contains_key(&CFF));
@@ -962,7 +966,7 @@ mod tests {
         face.tables.insert(cvt, Cow::Owned(vec![0, 1]));
         let data = container::write(&[face]).unwrap();
         let back = convert(&data, Outlines::TrueType).unwrap();
-        assert_eq!(back.losses, [Loss::Hints]);
+        assert_eq!(back.losses, [Loss::Curves, Loss::Hints]);
         assert!(!read(&back.data)[0].tables.contains_key(&cvt));
     }
 

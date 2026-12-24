@@ -335,7 +335,7 @@ mod tests {
 
     /// The table of `count` blank glyphs with `names`.
     fn blank(count: u16, names: Option<Vec<Cow<[u8]>>>) -> (Vec<u8>, bool) {
-        let mut charstrings = Charstrings::new(0);
+        let mut charstrings = Charstrings::new(0, 0.5);
         for _ in 0..count {
             charstrings.push(None, Some(None), 0, &mut 0);
         }

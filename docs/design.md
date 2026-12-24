@@ -623,14 +623,14 @@ that says nothing about outlines is copied byte for byte.
 
 | Subject | To CFF | To TrueType |
 |---|---|---|
-| Curves | A quadratic curve is a cubic one exactly | As few quadratic curves as FæType finds that keep within 0,0005 em of the cubic, or half a font unit where that is more: 0,1 px at 200 px per em |
+| Curves | A quadratic curve is a cubic one exactly. Up to 16 that join smoothly become one cubic curve where it keeps within 0,0005 em of them, as it does if they were cut from one | As few quadratic curves as FæType finds that keep within 0,0005 em of the cubic, or half a font unit where that is more: 0,1 px at 200 px per em |
 | Points | On the font's grid, or on halves or finer parts of it until an em has 1.000 of them | On the font's grid. A point on the curve that the two beside it imply is left out, but not at an extreme |
 | What repeats | A composite is drawn into its glyph. What the charstrings have in common, from whole contours to a few numbers, is stored once, as subroutines. A charstring of more than 65.535 bytes is cut into some too | A glyph whose contours are those of whole other glyphs is a composite of these, as an accented letter is of the letter and its accent |
 | Glyph names | From `post` into the charset. A font without names is keyed by CIDs that are its glyphs' numbers | From the charset into `post`. A font keyed by CIDs has none |
 | Metrics | `HVAR` where the font had none, and `VORG` and `VVAR` for vertical layout | `hmtx`, `vmtx`, `hhea`, and `vhea` with the new outlines' bounds |
 | Left out | `cvt `, `fpgm`, `prep`, `cvar`, `gasp`, `hdmx`, `VDMX`, `LTSH`, `DSIG` | Stem hints, `DSIG`. `gasp` asks for smoothing at every size |
 
-A quadratic curve that came from TrueType comes back as one.
+A quadratic curve that became a cubic one alone comes back as one.
 
 **Rounding.** The points at the default location move to the nearest place of
 the grid, and each region's deltas are rounded so that they make good what the

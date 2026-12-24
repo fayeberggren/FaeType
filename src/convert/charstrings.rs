@@ -151,8 +151,10 @@ pub struct Charstrings {
     bytes: usize,
     /// The one drawn last, for its room.
     contour: Contour,
-    /// The bits of a number below the font unit.
+    /// The bits of a number below the font unit, and how far a curve may lie from
+    /// those that it takes the place of.
     grid: u32,
+    tolerance: f64,
 }
 
 /// The work of a segment, in units of [`crate::outline::Work`]: that of
@@ -162,10 +164,12 @@ const PLANNED: u64 = 13;
 const WRITTEN: u64 = 40;
 
 impl Charstrings {
-    /// None yet, on a grid of 2^`grid` points to the font unit.
-    pub fn new(grid: u32) -> Charstrings {
+    /// None yet, on a grid of 2^`grid` points to the font unit, with curves within
+    /// `tolerance` of those that they take the place of.
+    pub fn new(grid: u32, tolerance: f64) -> Charstrings {
         Charstrings {
             grid,
+            tolerance,
             ..Charstrings::default()
         }
     }
@@ -186,17 +190,18 @@ impl Charstrings {
     /// `width` is one, its difference from `nominalWidthX`, unless it is the
     /// default; for CFF2, which has no widths, where `width` is `None`, its
     /// regions being those of the item variation data `vsindex`. The answer is
-    /// false, with nothing appended, where a step passes the 16 bits that a number
-    /// has before its fraction, or the variations have it pass [`MAX_DRAWN`]. The
-    /// work joins `work`. O(p × (l + s + o)) for p points in l layers with s shares,
-    /// and the o operands an operator takes at most.
+    /// whether a curve took the place of several, and `None`, with nothing
+    /// appended, where a step passes the 16 bits that a number has before its
+    /// fraction, or the variations have it pass [`MAX_DRAWN`]. The work joins
+    /// `work`. O(p × (l + s + o)) for p points in l layers with s shares, and the o
+    /// operands an operator takes at most.
     pub fn push(
         &mut self,
         shape: Option<&Shape>,
         width: Option<Option<i32>>,
         vsindex: u16,
         work: &mut u64,
-    ) -> bool {
+    ) -> Option<bool> {
         self.symbols.clear();
         self.bytes = 0;
         if let Some(Some(width)) = width {
@@ -206,12 +211,10 @@ impl Charstrings {
             self.number(i32::from(vsindex) << self.grid);
             self.operator(VSINDEX);
         }
-        let fits = shape.is_none_or(|shape| self.draw(shape, work).is_some());
-        if fits {
-            self.count += self.symbols.len();
-            self.glyphs.push(self.symbols.as_slice().into());
-        }
-        fits
+        let redrawn = shape.map_or(Some(false), |shape| self.draw(shape, work))?;
+        self.count += self.symbols.len();
+        self.glyphs.push(self.symbols.as_slice().into());
+        Some(redrawn)
     }
 
     /// The bytes that the charstrings so far take here, with as many to find what
@@ -221,16 +224,17 @@ impl Charstrings {
     }
 
     /// Appends the contours of `shape`. O(as for [`Charstrings::push`]).
-    fn draw(&mut self, shape: &Shape, work: &mut u64) -> Option<()> {
+    fn draw(&mut self, shape: &Shape, work: &mut u64) -> Option<bool> {
         let scale = f64::from(1u32 << self.grid);
         let mut contour = std::mem::take(&mut self.contour);
+        let mut redrawn = false;
         // Where each layer is.
         let mut last = vec![[0; 2]; shape.layers.len()];
         for (verbs, range) in shape.contours() {
             shape.read(range, &mut contour.points, work)?;
             *work += PLANNED + WRITTEN * contour.points.len() as u64;
             shape.rise(&mut contour.points, work);
-            contour.draw(verbs, self.grid);
+            redrawn |= contour.draw(verbs, self.grid, self.tolerance, work);
             let layers = shape.wholes(&contour.drawn, scale);
             // A line that ends the contour goes, as this ends where it starts.
             let line = usize::from(contour.verbs.ends_with(&[Verb::Line]));
@@ -245,7 +249,7 @@ impl Charstrings {
             }
         }
         self.contour = contour;
-        Some(())
+        Some(redrawn)
     }
 
     /// How far each of the first `count` points of `layers` lies from the one
@@ -472,8 +476,8 @@ mod tests {
 
     /// The charstring of `shape` alone.
     fn alone(shape: &Shape) -> Vec<u8> {
-        let mut charstrings = Charstrings::new(0);
-        assert!(charstrings.push(Some(shape), None, 0, &mut 0));
+        let mut charstrings = Charstrings::new(0, 0.5);
+        charstrings.push(Some(shape), None, 0, &mut 0).unwrap();
         let [charstrings, _] = charstrings.finish(true);
         charstrings.bytes
     }
@@ -576,9 +580,9 @@ mod tests {
     #[test]
     fn what_does_not_fit_is_refused() {
         let far = lines(&[[-20_000.0, 0.0], [0.0, 9.0], [20_000.0, 0.0]]);
-        let mut charstrings = Charstrings::new(0);
-        assert!(!charstrings.push(Some(&far), None, 0, &mut 0));
-        assert!(charstrings.push(None, None, 0, &mut 0));
+        let mut charstrings = Charstrings::new(0, 0.5);
+        assert_eq!(charstrings.push(Some(&far), None, 0, &mut 0), None);
+        assert_eq!(charstrings.push(None, None, 0, &mut 0), Some(false));
     }
 
     #[test]
@@ -599,15 +603,19 @@ mod tests {
             let by = points.iter().map(|&[x, y]| [x * 9.0, y * 9.0]);
             shape = varied(shape, by.collect(), region);
         }
-        let mut charstrings = Charstrings::new(0);
+        let mut charstrings = Charstrings::new(0, 0.5);
         let mut works = [0; 2];
-        assert!(!charstrings.push(Some(&shape), None, 0, &mut works[0]));
+        assert_eq!(charstrings.push(Some(&shape), None, 0, &mut works[0]), None);
         assert_eq!(charstrings.bytes(), 0);
         shape.verbs.truncate(500);
-        assert!(charstrings.push(Some(&shape), None, 0, &mut works[1]));
+        assert!(
+            charstrings
+                .push(Some(&shape), None, 0, &mut works[1])
+                .is_some()
+        );
         // The first contour that passes the limit is the last.
         assert!(works[0] < works[1] * 2, "{works:?}");
-        assert!(charstrings.push(Some(&still), None, 0, &mut 0));
+        assert!(charstrings.push(Some(&still), None, 0, &mut 0).is_some());
     }
 
     #[test]
@@ -619,10 +627,10 @@ mod tests {
         });
         let shape = lines(&points.collect::<Vec<Point>>());
         for cff2 in [false, true] {
-            let mut charstrings = Charstrings::new(0);
-            assert!(charstrings.push(Some(&shape), None, 0, &mut 0));
+            let mut charstrings = Charstrings::new(0, 0.5);
+            assert!(charstrings.push(Some(&shape), None, 0, &mut 0).is_some());
             // Beside one that is the same twice.
-            assert!(charstrings.push(Some(&shape), None, 0, &mut 0));
+            assert!(charstrings.push(Some(&shape), None, 0, &mut 0).is_some());
             assert!(charstrings.bytes > 3 * MAX_BYTES, "{}", charstrings.bytes);
             for objects in charstrings.finish(cff2) {
                 let starts = [0].into_iter().chain(objects.ends.iter().copied());
@@ -674,7 +682,7 @@ mod tests {
                 .collect();
             lines(&points)
         };
-        let mut charstrings = Charstrings::new(0);
+        let mut charstrings = Charstrings::new(0, 0.5);
         let mut plain = 0;
         for place in [0.0, 5.0, 200.0] {
             for number in 1..=1500 {
@@ -694,7 +702,7 @@ mod tests {
         for glyph in [0, 1, 700, 1499, 1500, 2999, 3000, 4499] {
             let number = glyph % 1500 + 1;
             let place = [0.0, 5.0, 200.0][usize::from(glyph / 1500)];
-            let mut alone = Charstrings::new(0);
+            let mut alone = Charstrings::new(0, 0.5);
             alone.push(Some(&star(number, place)), Some(None), 0, &mut 0);
             let (alone, _) = super::super::cff::cff(alone, &fields);
             assert_eq!(drawn(&table, glyph), drawn(&alone, 0), "glyph {glyph}");
