@@ -158,6 +158,7 @@ impl Reading {
                 tag: None,
                 shaped: direction,
                 entries: vec![],
+                subtables: vec![],
                 placing: 0,
                 units: 0..0,
                 steps: vec![],

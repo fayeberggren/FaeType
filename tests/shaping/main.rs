@@ -16,6 +16,18 @@ const DOWN: &str =
     "a pair that kern moves apart where HarfBuzz closes it up (vertical.md, Kerning)";
 const MIRROR: &str = "a stretched mark from left to right, here the mirror image of right to left";
 
+/// Lines that must give another output than the one they expect, by a rule of
+/// FæType's own.
+const OWN_LINES: &[(&str, &str)] = &[
+    // The ligature stands whole beside others whose offsets lead outside the table
+    // (T2). HarfBuzz uses none of them. HarfRust, DirectWrite and Uniscribe give
+    // this output too, as the file says.
+    (
+        "../fonts/HarfBust.ttf;;U+0048,U+0061,U+0072,U+0066,U+0042,U+0075,U+0073,U+0074;",
+        "[harfbuzz=0+1671]",
+    ),
+];
+
 /// Lines that show a choice of FæType's own, each with its reason.
 const EXCLUDED_LINES: &[(&str, &str)] = &[
     (

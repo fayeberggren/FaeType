@@ -25,12 +25,16 @@
 ../fonts/class-after-gdef.ttf;--show-flags;U+0062,U+0061,U+0063;[x1=0+780|x3=0@-800,0+0]
 ../fonts/class-after-gdef.ttf;--show-flags;U+0062,U+0064,U+0063;[b=0+520|x4=1+810|c=2+530]
 ../fonts/class-after-gdef.ttf;--show-flags;U+0062,U+0065,U+0065,U+0063;[x1=0+780|x3=0@-800,0+0]
-# [T1] a lookup of two types: every subtable is read as the header's type, here into bytes past the end, so the whole table falls
-../fonts/mixed-types.ttf;--show-flags;U+0061,U+0062;[a=0+510|b=1+520]
+# [T1] [T2] a lookup of two types: every subtable is read as the header's type, here into bytes past the end, so the second one is not there
+# FæType's own: the subtable and the lookup beside it count (T2)
+../fonts/mixed-types.ttf;--show-flags;U+0061,U+0062;[x2=0+790]
+# FæType's own: the subtable and the lookup beside it count (T2)
+../fonts/mixed-types.ttf;--show-flags;U+0062,U+0061;[x3=0+800|a=1+510]
 # [T3] a range that runs backwards covers nothing
 ../fonts/range-backwards.ttf;--show-flags;U+0061,U+0062,U+0063,U+0064,U+0065,U+0066;[a=0+510|b=1+520|c=2+530|d=3+540|f=4+560|g=5+570]
-# [T4] one offset of GDEF past its end, or a major version 2: all of GDEF counts as absent
-../fonts/gdef-broken.ttf;--show-flags;U+0062,U+0061,U+0063;[b=0+520|a=1+510|c=2+530]
+# [T4] each part of GDEF counts by itself: the classes do beside mark classes past the end; with a major version 2 none counts
+# FæType's own: GDEF's classes are there (T4)
+../fonts/gdef-broken.ttf;--show-flags;U+0062,U+0061,U+0063;[x1=0+780|a=0@-510,0+0]
 ../fonts/gdef-version-2.ttf;--show-flags;U+0062,U+0061,U+0063;[b=0+520|a=1+510|c=2+530]
 ../fonts/gdef-whole.ttf;--show-flags;U+0062,U+0061,U+0063;[x1=0+780|a=0@-510,0+0]
 # [T5] a GDEF that holds counts, whatever the lengths of the tables

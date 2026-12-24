@@ -7,10 +7,11 @@ use std::iter::once;
 use std::ops::Range;
 use std::sync::OnceLock;
 
+use super::sieve::Sieve;
 use super::tags::{self, digits_without_letters, language_tags, tags_of};
 use super::{
-    Ask, Checked, Choice, Direction, Entry, Feature, Job, Joiners, Lookups, Part, Place, Reach,
-    Recipe, Run, Setting, Shaper, hidden, native_direction,
+    Ask, Checked, Choice, Direction, Entry, Feature, Job, Joiners, Layout, Part, Place, Reach,
+    Recipe, Run, Setting, Shaper, Subtable, hidden, native_direction,
 };
 use crate::face::FaceInstance;
 use crate::tables::layout::{self, LangSys, Table};
@@ -142,8 +143,18 @@ impl Question {
         };
         let mut wishes = Vec::new();
         if !features.is_empty() {
-            let picks = checked.gsub.as_ref().is_some_and(|gsub| gsub.has_type_3);
             let listed = listed_in(&tables, &systems, run.direction);
+            // Whether there are alternates to pick from.
+            let picks = || {
+                let gsub = checked.gsub.clone().and_then(|gsub| {
+                    let data = instance.face().font().data().get(gsub)?;
+                    Some(Layout {
+                        data,
+                        positions: false,
+                    })
+                });
+                gsub.is_some_and(|gsub| gsub.may_have(3))
+            };
             wishes = wishes_of(features, &listed, run.direction, picks);
         }
         let default = morx || shaper == Shaper::Default;
@@ -246,13 +257,13 @@ fn listed_in(
 }
 
 /// What `features` come to in a font that has those `listed`, for a run of this
-/// direction. `picks`: whether the font has alternates to pick from.
-/// O((requests + listed) × log requests).
+/// direction. `picks`: whether the font may have alternates to pick from, asked
+/// only if that matters. O((requests + listed) × log requests).
 fn wishes_of(
     features: &[Feature],
     listed: &[Listed],
     direction: Direction,
-    picks: bool,
+    picks: impl FnOnce() -> bool,
 ) -> Vec<Wish> {
     let mut order: Vec<usize> = (0..features.len()).collect();
     order.sort_by_key(|&number| features[number].tag);
@@ -282,12 +293,15 @@ fn wishes_of(
             wishes[place].1 = true;
         }
     }
-    wishes.retain(|(_, has, wish)| {
-        // What is so anyway only shows where values are compared.
-        let idle = wish.whole == Some(1) && wish.ranged.is_empty();
-        let idle = !picks && idle && every_run(direction).contains(&&wish.tag.0);
-        *has && !idle && wish.tag != REQUIRED
-    });
+    wishes.retain(|(_, has, wish)| *has && wish.tag != REQUIRED);
+    // What is so anyway only shows where values are compared.
+    let is_idle = |(_, _, wish): &(usize, bool, Wish)| {
+        let as_ever = wish.whole == Some(1) && wish.ranged.is_empty();
+        as_ever && every_run(direction).contains(&&wish.tag.0)
+    };
+    if wishes.iter().any(is_idle) && !picks() {
+        wishes.retain(|wish| !is_idle(wish));
+    }
     wishes.sort_unstable_by_key(|its| its.0);
     wishes.into_iter().map(|its| its.2).collect()
 }
@@ -473,7 +487,6 @@ fn lookups_of(
     number: usize,
     table: Option<Table>,
     record: Option<u32>,
-    lookups: &Lookups,
     wants: &[Want],
     mut room: usize,
 ) -> Vec<Named> {
@@ -499,10 +512,7 @@ fn lookups_of(
         let stage = if number == 0 { want.stage } else { 0 };
         for lookup in feature.iter().flat_map(|its| its.lookups()).take(room) {
             room -= 1;
-            let its = lookups.list.get(usize::from(lookup));
-            if its.is_some_and(|its| its.count > 0) {
-                named.push((stage, lookup, place));
-            }
+            named.push((stage, lookup, place));
         }
     }
     named.sort_unstable();
@@ -569,6 +579,7 @@ impl Recipe {
             tag: substitutes.map(|system| system.tag),
             shaped: question.shaped,
             entries: Vec::new(),
+            subtables: Vec::new(),
             placing: 0,
             units: 0..0,
             steps: Vec::new(),
@@ -587,21 +598,17 @@ impl Recipe {
             !want.settings.is_empty()
         });
         wants.sort_by_key(|want| Reverse(want.turn()));
-        let (none, records) = (Lookups::default(), records(instance));
-        for (number, lookups) in [&checked.gsub, &checked.gpos].into_iter().enumerate() {
+        let records = records(instance);
+        for (number, place) in [&checked.gsub, &checked.gpos].into_iter().enumerate() {
             recipe.placing = recipe.entries.len() as u16;
-            let lookups = lookups.as_ref().unwrap_or(&none);
             let room = usize::from(u16::MAX - recipe.placing);
-            let named = lookups_of(
-                number,
-                tables[number],
-                records[number],
-                lookups,
-                &wants,
-                room,
-            );
-            let picks = number == 0 && lookups.has_type_3;
-            recipe.enter(number == 1, &named, &wants, picks);
+            let named = lookups_of(number, tables[number], records[number], &wants, room);
+            let data = place.clone().and_then(|place| font.data().get(place));
+            let layout = Layout {
+                data: data.unwrap_or(&[]),
+                positions: number == 1,
+            };
+            recipe.enter(layout, &named, &wants);
         }
         let mut entries = recipe.entries.iter();
         let apart = question.requested == question.shaped
@@ -614,17 +621,25 @@ impl Recipe {
     }
 
     /// Adds the entries of `GSUB` with the steps between its stages, or those of
-    /// `GPOS`. `picks`: whether they need choices. O(settings of the features
-    /// named).
-    fn enter(&mut self, positions: bool, named: &[Named], wants: &[Want], picks: bool) {
-        let mut rest = named;
-        let last = if positions { 0 } else { last_stage(self.part) };
+    /// `GPOS`. O(settings of the features named + subtables).
+    fn enter(&mut self, layout: Layout, named: &[Named], wants: &[Want]) {
+        let (mut rest, mut room) = (named, layout.room());
+        let last = if layout.positions {
+            0
+        } else {
+            last_stage(self.part)
+        };
+        // The lists stay as long as the face, so they get their size at once.
+        let lookups = named.chunk_by(|one, next| one.1 == next.1);
+        self.entries.reserve_exact(lookups.clone().count());
+        let sizes = lookups.filter_map(|one| Some(layout.lookup(one[0].1)?.len()));
+        self.subtables.reserve_exact(sizes.sum::<usize>().min(room));
         for stage in 0..=last {
             let (now, later) = rest.split_at(rest.partition_point(|its| its.0 == stage));
             rest = later;
             for one in now.chunk_by(|one, next| one.1 == next.1) {
                 let wants = one.iter().map(|its| &wants[its.2 as usize]);
-                self.add(positions, one[0].1, wants, picks);
+                self.add(layout, one[0].1, wants, &mut room);
             }
             let its = usize::from(stage).checked_sub(1);
             if let Some(then) = its.and_then(|its| self.part.stages.get(its)?.then) {
@@ -633,15 +648,55 @@ impl Recipe {
         }
     }
 
+    /// The entry of lookup `number` as far as `layout` tells, whose subtables join
+    /// [`Recipe::subtables`]. `None` if none begins at a glyph, or there is no
+    /// `room` for them any more. O(subtables).
+    pub(super) fn read_in(
+        &mut self,
+        layout: Layout,
+        number: u16,
+        room: &mut usize,
+    ) -> Option<Entry> {
+        let lookup = layout.lookup(number)?;
+        *room = room.checked_sub(lookup.len())?;
+        let first = self.subtables.len();
+        self.subtables.extend(lookup.subtables().flatten());
+        let subtables = &mut self.subtables[first..];
+        let adjusts = |its: &Subtable| its.kind == 2 && !its.has_second(layout.data);
+        let mut sieve = Sieve::default();
+        for subtable in subtables.iter_mut() {
+            let glyphs = subtable.sieve(layout.data);
+            subtable.glyphs = glyphs.narrow();
+            sieve.add_all(&glyphs);
+        }
+        Some(Entry {
+            lookup: number,
+            flags: lookup.flags,
+            mark_set: lookup.mark_set,
+            backwards: subtables.first()?.kind == 8 && !layout.positions,
+            plain: layout.positions && subtables.iter().all(adjusts),
+            subtables: first as u32..self.subtables.len() as u32,
+            sieve,
+            ..Entry::default()
+        })
+    }
+
     /// Adds the entry of a lookup that the features `wants` name, which stand in
-    /// their turn. O(their settings).
+    /// their turn. O(their settings), and as [`Recipe::read_in`].
     fn add<'a>(
         &mut self,
-        positions: bool,
+        layout: Layout,
         lookup: u16,
         wants: impl Iterator<Item = &'a Want<'a>>,
-        picks: bool,
+        room: &mut usize,
     ) {
+        let Some(entry) = self.read_in(layout, lookup, room) else {
+            return;
+        };
+        let positions = layout.positions;
+        // One of alternates, or a context that may call one.
+        let may_pick = |its: &Subtable| matches!(its.kind, 3 | 5 | 6);
+        let picks = !positions && self.subtables_of(&entry).iter().any(may_pick);
         let (number, start) = (self.entries.len() as u16, self.choices.len());
         let (mut input, mut around, mut switches) = (u8::MAX, u8::MAX, 0);
         let (mut everywhere, mut picked) = (false, !picks);
@@ -671,12 +726,6 @@ impl Recipe {
                 }
             }
         }
-        if !picked {
-            self.choices.push(Choice {
-                switch: 0,
-                alternate: Some(1),
-            });
-        }
         // Behind 65.535 choices, an entry takes those of the one before it.
         let choices = match (u16::try_from(self.choices.len()), self.entries.last()) {
             (Err(_), Some(before)) => before.choices.clone(),
@@ -684,12 +733,12 @@ impl Recipe {
         };
         self.choices.truncate(usize::from(u16::MAX));
         self.entries.push(Entry {
-            lookup,
             switches: if everywhere { 0 } else { switches },
             input,
             around,
             inside,
             choices,
+            ..entry
         });
     }
 }
@@ -782,7 +831,6 @@ mod tests {
 
     use super::*;
     use crate::face::{Face, Scratch};
-    use crate::shape::check::check;
     use crate::shape::work::Work;
     use crate::shape::{Record, Stage};
     use crate::tables::tests::{Bytes, sfnt};
@@ -930,7 +978,7 @@ mod tests {
         ];
         all.extend(tables);
         let face = Face::parse(sfnt(0x0001_0000, &all).into(), 0).expect("a sound face");
-        let checked = check(&face.font());
+        let checked = Checked::new(&face.font());
         Opened {
             instance: FaceInstance::new(Arc::new(face), &[]),
             checked,
@@ -1386,18 +1434,18 @@ mod tests {
                 .join(" ")
         };
         for (listed, asked, expected) in [
-            (&[0, 2, 3][..], "", "1@0"),
+            (&[0, 2, 3][..], "", ""),
             (&[0, 2, 3], "salt=2", "2@0"),
             (&[0, 2, 3], "ccmp=1 salt=2 ss01=3", "3@0"),
             (&[0, 2, 3], "ss01=3 salt=2 ccmp=1", "1@0"),
             (&[0, 2, 3], "ss01=3 salt[0:1]=2", "2@1 3@0"),
-            (&[0, 2, 3], "salt[0:1]=2 salt[1:2]=3", "3@10 2@1 1@0"),
+            (&[0, 2, 3], "salt[0:1]=2 salt[1:2]=3", "3@10 2@1"),
             // Unnamed, `rand` draws, and behind what the caller names.
             (&[0, 1, 2, 3], "", "?@0"),
             (&[0, 1, 2, 3], "salt[0:1]=2", "2@1 ?@0"),
             (&[0, 1, 2, 3], "rand=2", "2@0"),
-            (&[0, 1, 2, 3], "rand=0", "1@0"),
-            (&[0, 1, 2, 3], "rand[0:1]=1", "1@10 ?@1 1@0"),
+            (&[0, 1, 2, 3], "rand=0", ""),
+            (&[0, 1, 2, 3], "rand[0:1]=1", "1@10 ?@1"),
         ] {
             assert_eq!(
                 choices(&features, listed, asked),
@@ -1770,14 +1818,14 @@ mod tests {
 
     #[test]
     fn a_recipe_of_a_hostile_font_ends() {
-        // 200 features that all have one table, of 2.000 lookups.
-        let named: Vec<u16> = (0..2000).collect();
+        // 200 features that all have one table, of 2.100 lookups.
+        let named: Vec<u16> = (0..2100).collect();
         let all: Vec<u16> = (0..200).collect();
         let tags: Vec<[u8; 4]> = (0..200)
             .map(|n: u16| format!("x{n:03}").into_bytes().try_into().unwrap())
             .collect();
         let systems: &Systems = &[(b"DFLT", b"dflt", None, &all)];
-        let mut gsub = layout(systems, &[], &[3; 2000], &[]);
+        let mut gsub = layout(systems, &[], &[3; 2100], &[]);
         let at = u16::try_from(gsub.len()).expect("a place for the features");
         gsub[6..8].copy_from_slice(&at.to_be_bytes());
         gsub.extend(numbers(&[200]));
@@ -1788,18 +1836,17 @@ mod tests {
         gsub.extend(feature(&named));
         let font = open(vec![(b"GSUB", gsub)]);
         assert!(font.checked.gsub.is_some());
-        // Of 400.000 lookups named 65.535 are read, and they are all there are.
-        let asked = |range| (0..200).map(move |n| format!("x{n:03}{range}={} ", n + 1));
-        let recipe = font.latin(&asked("").collect::<String>());
-        assert_eq!((recipe.settings.len(), recipe.entries.len()), (200, 2000));
-        // 33 choices for an entry are too many for the last ones, which share.
-        let recipe = font.latin(&asked("[0:1]").collect::<String>());
-        assert_eq!((recipe.settings.len(), recipe.entries.len()), (32, 2000));
+        // Of 420.000 lookups named 65.535 are read, and they are all there are.
+        let all = (0..200).map(|n| format!("x{n:03}={} ", n + 1));
+        let recipe = font.latin(&all.collect::<String>());
+        assert_eq!((recipe.settings.len(), recipe.entries.len()), (200, 2100));
+        // 32 choices for an entry are too many for the last ones, which share.
+        let one = (0..200).map(|n| format!("x000[0:1]={} ", n + 1));
+        let recipe = font.latin(&one.collect::<String>());
+        assert_eq!((recipe.settings.len(), recipe.entries.len()), (32, 2100));
         assert_eq!(recipe.choices.len(), 65_535);
         for entry in &recipe.entries {
-            assert_eq!(entry.choices.len(), 33);
-            let last = &recipe.choices[usize::from(entry.choices.end) - 1];
-            assert_eq!(last.switch, 0);
+            assert_eq!(entry.choices.len(), 32);
         }
     }
 }

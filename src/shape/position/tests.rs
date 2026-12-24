@@ -123,7 +123,7 @@ fn a_try_reports_what_it_saw_and_added() {
             place(job);
             job.entry = job.recipe.placing;
             let lookup = job.recipe.entries[usize::from(job.entry)].lookup;
-            try_first(job, lookup, None)
+            try_first(job, lookup)
         });
         let found = (found.matched, found.saw, found.on, found.sum);
         assert_eq!(found, tried, "{file} {feature} {size} {text:?}");

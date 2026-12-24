@@ -167,7 +167,7 @@ mod tests {
     fn a_table_is_asked_again_once_another_was() {
         // A coverage of glyphs 2 and 5, and as classes 5 for glyph 2.
         let table = coverage1(&[2, 5]);
-        let subtable = [vec![0; 2], table].concat();
+        let subtable = [vec![0; 2], table, vec![0; 2]].concat();
         let (work, mut name) = (Work::of_run(1), Name::new(2));
         let mut cost = |by: By, number: u16, fits: bool| {
             let before = work.left();

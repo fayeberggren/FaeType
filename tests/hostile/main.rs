@@ -9,6 +9,7 @@
 
 #[path = "../common/counter.rs"]
 mod counter;
+mod first;
 mod font;
 mod text;
 

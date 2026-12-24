@@ -51,17 +51,18 @@ face("class-after-gdef", {
     { flag = M, F.ligature { { "b c", "x1" } } } }),
 })
 for _, t in ipairs { "bac", "bdc", "beec" } do case(t) end
-note "[T1] a lookup of two types: every subtable is read as the header's type, here into bytes past the end, so the whole table falls"
+note "[T1] [T2] a lookup of two types: every subtable is read as the header's type, here into bytes past the end, so the second one is not there"
 face("mixed-types", { GSUB = F.layout({ { "calt", 0, 1 } }, {
   { F.ligature { { "a b", "x2" } }, F.multiple { a = { "x4", "x5" } } }, { F.single { b = "x3" } } }) })
-case "ab"
+case("ab", nil, "[x2=0+790]", "the subtable and the lookup beside it count (T2)")
+case("ba", nil, "[x3=0+800|a=1+510]", "the subtable and the lookup beside it count (T2)")
 note "[T3] a range that runs backwards covers nothing"
 face("range-backwards", { GSUB = F.layout({ { "calt", 0 } }, { { { 1, F.join { 1, F.words { 2, 2, G.c, G.a, 0, G.e, G.f, 3 }, 1 } } } }) })
 case "abcdef"
-note "[T4] one offset of GDEF past its end, or a major version 2: all of GDEF counts as absent"
+note "[T4] each part of GDEF counts by itself: the classes do beside mark classes past the end; with a major version 2 none counts"
 face("gdef-broken", { GDEF = F.words { 1, 0, 12, 0, 0, 0xFFF0 } .. F.classes { [3] = "a" },
   GSUB = F.layout({ { "calt", 0 } }, { { flag = M, F.ligature { { "b c", "x1" } } } }) })
-case "bac"
+case("bac", nil, "[x1=0+780|a=0@-510,0+0]", "GDEF's classes are there (T4)")
 face("gdef-version-2", { GDEF = F.words { 2, 0, 12, 0, 0, 0 } .. F.classes { [3] = "a" },
   GSUB = F.layout({ { "calt", 0 } }, { { flag = M, F.ligature { { "b c", "x1" } } } }) })
 case "bac"

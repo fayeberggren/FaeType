@@ -6,8 +6,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use super::*;
 use crate::face::FaceInstance;
 use crate::shader::interpret::Random;
-use crate::shape::boxes::{font, glyph, tables};
-use crate::shape::check::tests::{Part, join, table};
+use crate::shape::boxes::{Tables, font, glyph, tables};
+use crate::shape::lookups::tests::{Part, join, table};
 use crate::shape::read::read;
 use crate::shape::run::{BYTES, close, lookups};
 use crate::shape::work::Work;
@@ -19,7 +19,7 @@ use crate::tables::layout::tests::{classes2, coverage1, coverage2};
 const USED: [char; 8] = ['a', 'b', 'c', 'd', 'e', '\u{301}', '\u{323}', '\u{200D}'];
 
 /// Makes the parts of a font by chance.
-struct Maker {
+pub(in crate::shape) struct Maker {
     random: Random,
     /// How many lookups each table has.
     lookups: usize,
@@ -31,7 +31,7 @@ struct Maker {
 
 impl Maker {
     /// For font `number`.
-    fn new(number: u64) -> Maker {
+    pub fn new(number: u64) -> Maker {
         let random = Random((number + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut make = Maker {
             random,
@@ -50,7 +50,7 @@ impl Maker {
         make
     }
 
-    fn below(&mut self, end: usize) -> usize {
+    pub fn below(&mut self, end: usize) -> usize {
         self.random.below(end as u64) as usize
     }
 
@@ -58,7 +58,7 @@ impl Maker {
         self.below(times) == 0
     }
 
-    fn one_of<T: Clone>(&mut self, things: &[T]) -> T {
+    pub fn one_of<T: Clone>(&mut self, things: &[T]) -> T {
         things[self.below(things.len())].clone()
     }
 
@@ -436,6 +436,12 @@ impl Maker {
     }
 
     fn font(&mut self) -> FaceInstance {
+        let (tables, weight) = self.tables();
+        varied(tables, weight)
+    }
+
+    /// The tables of a font, and a weight.
+    pub fn tables(&mut self) -> (Tables, f32) {
         let mut all = tables(&[]);
         all.push((
             b"GSUB",
@@ -449,11 +455,10 @@ impl Maker {
         let axis = table![b"wght", 100, 0, 400, 0, 900, 0, 0, 256];
         let head = table![1, 0, 16, 2, 1, 20, 0, 8];
         all.push((b"fvar", [head, axis].concat()));
-        let weight = self.one_of(&[400.0, 400.0, 650.0, 900.0]);
-        FaceInstance::new(font(all).face().clone(), &[(Tag::new(b"wght"), weight)])
+        (all, self.one_of(&[400.0, 400.0, 650.0, 900.0]))
     }
 
-    fn text(&mut self) -> String {
+    pub fn text(&mut self) -> String {
         let length = 1 + self.below(12);
         let mut one = || match self.one_in(self.hidden) {
             true => self.one_of(&['\u{200C}', '\u{34F}', '\u{200D}', '\u{200D}']),
@@ -464,6 +469,11 @@ impl Maker {
         };
         (0..length).map(|_| one()).collect()
     }
+}
+
+/// The font of these tables at a weight.
+pub(in crate::shape) fn varied(tables: Tables, weight: f32) -> FaceInstance {
+    FaceInstance::new(font(tables).face().clone(), &[(Tag::new(b"wght"), weight)])
 }
 
 /// Puts the first glyph of each syllable of the stretch behind the others, and
@@ -562,7 +572,7 @@ fn shaped(
     (!work.spent()).then(|| (glyphs, work.left()))
 }
 
-fn run(text: &str, size: u16, direction: Direction) -> Run<'_> {
+pub(in crate::shape) fn run(text: &str, size: u16, direction: Direction) -> Run<'_> {
     let script = match direction {
         Direction::RightToLeft => Script::Phoenician,
         _ => Script::Latin,

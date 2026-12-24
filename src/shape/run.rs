@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::apple::leave;
 use super::beside::beside;
-use super::check::check;
 use super::held::Held;
 use super::kern::kern;
 use super::position::{place, settle};
@@ -269,10 +268,10 @@ impl Answer {
 }
 
 impl Kept {
-    /// Checks the tables of `font`. O(lookups + bytes).
+    /// As [`Checked::new`].
     pub fn new(font: &Font) -> Kept {
         Kept {
-            checked: check(font),
+            checked: Checked::new(font),
             requests: Mutex::default(),
         }
     }
@@ -558,6 +557,7 @@ mod tests {
         // The order of a folder is the file system's.
         fonts.sort();
         assert!(fonts.len() > 500);
+        let rounds = std::env::var("FAETYPE_TEST_ROUNDS").map_or(8, |its| its.parse().unwrap());
         let characters: Vec<char> = POOL.chars().collect();
         let open = |data: &[u8]| {
             let face = Face::parse(Cow::Owned(data.to_vec()), 0).unwrap();
@@ -566,14 +566,9 @@ mod tests {
         };
         for path in fonts {
             let sound = fs::read(&path).unwrap();
-            let kept = Kept::new(&open(&sound).face().font());
-            for _ in 0..8 {
+            for _ in 0..rounds {
                 let mut data = sound.clone();
-                // The lookups bound by themselves what they read, so that their
-                // tables can also be damaged behind the check.
-                let behind = random.below(2) == 0;
-                let tags = [b"GSUB", b"GPOS", b"GDEF", b"kern", b"morx"];
-                for tag in &tags[..if behind { 3 } else { 5 }] {
+                for tag in [b"GSUB", b"GPOS", b"GDEF", b"kern", b"morx"] {
                     let Some(place) = place_of(&data, tag).filter(|place| !place.is_empty()) else {
                         continue;
                     };
@@ -591,16 +586,12 @@ mod tests {
                     .is_some_and(|text| !text.is_empty());
                 let features = [0; 3].map(|_| any_feature(&mut random));
                 let features = &features[..random.below(4) as usize];
-                let glyphs = if behind && is_run {
-                    let work = Work::of_run(run.range.len());
-                    kept.with_job(&instance, &run, features, &work, |job| {
-                        read(job);
-                        lookups(job);
-                        close(job)
-                    })
-                } else {
-                    shape(&instance, &run, features).glyphs
-                };
+                let glyphs = shape(&instance, &run, features).glyphs;
+                // The next run has what this one learns.
+                for _ in 0..2 {
+                    let again = shape(&instance, &run, features).glyphs;
+                    assert_eq!(again, glyphs, "{path:?} {run:?}");
+                }
                 let sound = |glyph: &ShapedGlyph| {
                     let at = run.range.start + glyph.cluster as usize;
                     run.range.contains(&at) && text.is_char_boundary(at)

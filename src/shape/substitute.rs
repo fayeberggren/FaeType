@@ -51,8 +51,12 @@ fn single(job: &mut Job, data: &[u8], index: u16, place: Place) -> Option<Place>
 
 /// Type 2 (R4). O(pieces).
 fn multiple(job: &mut Job, data: &[u8], index: u16, place: Place) -> Option<Place> {
-    let sequence = table(data, number(array(data, 4), index.into())?);
-    let pieces = numbers(array(sequence, 0));
+    let sequence = match number(array(data, 4), index.into())? {
+        0 => &[0; 2],
+        offset => table(data, offset),
+    };
+    let size = 2 * usize::from(word(sequence, 0)?);
+    let pieces = numbers(sequence.get(2..2 + size)?);
     let on = place + pieces.len();
     job.row.split(place, pieces).then_some(on)
 }
@@ -64,7 +68,7 @@ fn alternate(job: &mut Job, data: &[u8], index: u16, place: Place) -> Option<Pla
     let record = &job.row[place];
     let choice = choices.iter().find(|choice| record.has_on(choice.switch));
     let alternates = array(listed(data, 4, index), 0);
-    let at = match choice?.alternate {
+    let at = match choice.map_or(Some(1), |choice| choice.alternate) {
         Some(alternate) => alternate as usize,
         None if alternates.is_empty() => return None,
         None => {
@@ -197,13 +201,8 @@ pub(super) mod tests {
         with_tables(None, text, work, then);
     }
 
-    /// As [`at_work`], with `layout` as both tables.
-    pub fn with_tables(
-        layout: Option<Layout>,
-        text: &str,
-        work: &Work,
-        then: impl FnOnce(&mut Job),
-    ) {
+    /// As [`at_work`], with `table` as both tables.
+    pub fn with_tables(table: Option<&[u8]>, text: &str, work: &Work, then: impl FnOnce(&mut Job)) {
         let instance = FaceInstance::new(bundled()[2].clone(), &[]);
         let run = Run {
             text: "",
@@ -214,12 +213,11 @@ pub(super) mod tests {
             size: 0,
         };
         let entry = Entry {
-            lookup: 0,
-            switches: 0,
             input: hidden::ZWJ,
             around: hidden::ZWJ,
             inside: true,
             choices: 0..1,
+            ..Entry::default()
         };
         let recipe = Recipe {
             entries: vec![entry.clone(), entry],
@@ -231,7 +229,8 @@ pub(super) mod tests {
         };
         let (checked, mut scratch) = (Checked::default(), Scratch::default());
         let mut job = Job::new(&instance, &run, &[], &checked, &recipe, work, &mut scratch);
-        (job.gsub, job.gpos) = (layout, layout);
+        let layout = |positions| table.map(|data| Layout { data, positions });
+        (job.gsub, job.gpos) = (layout(false), layout(true));
         let mut syllable = 0;
         for (at, byte) in text.bytes().enumerate() {
             if byte == b'|' {
@@ -255,10 +254,7 @@ pub(super) mod tests {
 
     /// What a lookup with `flags` sees as its input.
     pub fn input<'a>(job: &Job<'a>, flags: u16) -> View<'a> {
-        job.input(&Lookup {
-            flags,
-            ..Lookup::default()
-        })
+        job.input(flags, 0)
     }
 
     /// Tries a subtable at the glyph at `place`, the first one it covers.

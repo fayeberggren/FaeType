@@ -9,7 +9,7 @@ use super::row::{ASK, Row};
 use super::rules::try_at;
 use super::syllable::cut;
 use super::work::SYLLABLE;
-use super::{Job, Open, Place, Step};
+use super::{Entry, Job, Open, Place, Step};
 
 /// All that happens between reading and placing: the cut into syllables, the
 /// steps and settings before every lookup, and the entries of `GSUB` with the
@@ -108,9 +108,8 @@ pub(super) fn walk(job: &mut Job, entries: Range<u16>) {
 /// Whether entry `number` may begin at one of the stretch's glyphs, by the sieves
 /// alone. O(1), but as [`Row::may_hold`].
 fn may_begin(job: &mut Job, number: u16) -> bool {
-    job.entry = number;
-    let lookup = job.lookup(job.recipe.entries[usize::from(number)].lookup);
-    let begins = lookup.is_some_and(|(_, lookup)| job.row.may_hold(&lookup.sieve));
+    let entry = &job.recipe.entries[usize::from(number)];
+    let begins = job.row.may_hold(&entry.sieve);
     if !begins {
         job.work.pass(1);
     }
@@ -123,17 +122,17 @@ fn may_begin(job: &mut Job, number: u16) -> bool {
 fn pass(job: &mut Job, number: u16) {
     job.entry = number;
     let entry = &job.recipe.entries[usize::from(number)];
-    let Some(open) = job.open(entry.lookup) else {
+    let Some(open) = job.open(entry.flags, entry.mark_set) else {
         return;
     };
     if !job.work.pass(16 + job.row.stretch().len() as u64) {
         return;
     }
     let (bit, learns) = (1 << (number % 64), job.held.is_some());
-    if open.lookup.kind == 8 && number < job.recipe.placing {
+    if entry.backwards {
         for place in job.row.stretch().rev() {
             if job.row.mark_at(place) & bit != 0 {
-                go_on(job, &open, place, learns);
+                go_on(job, entry, &open, place, learns);
             }
         }
     } else if learns {
@@ -141,30 +140,31 @@ fn pass(job: &mut Job, number: u16) {
         while place < job.row.stretch().end {
             place = match job.row.mark_at(place) & bit {
                 0 => place + 1,
-                _ => go_on(job, &open, place, true),
+                _ => go_on(job, entry, &open, place, true),
             };
         }
     } else {
         let mut place = job.row.stretch().start;
         while place < job.row.stretch().end {
-            place = go_on(job, &open, place, false);
+            place = go_on(job, entry, &open, place, false);
         }
     }
     job.row.forget_passed();
 }
 
-/// Tries the entry at work, which has the lookup `open`, at `place` if it may
+/// Tries `entry`, the one at work, whose lookup is `open`, at `place` if it may
 /// begin there, and has the box learn from that if it `learns`. Where its pass
 /// goes on.
 #[inline(always)]
-fn go_on(job: &mut Job, open: &Open, place: Place, learns: bool) -> Place {
+fn go_on(job: &mut Job, entry: &Entry, open: &Open, place: Place, learns: bool) -> Place {
     let record = &job.row[place];
-    if !open.view.is_on(record) || !open.lookup.sieve.may_hold(record.glyph) {
+    if !open.view.is_on(record) || !entry.sieve.may_hold(record.glyph) {
         return place + 1;
     }
-    let tried = try_at(job, open, place, None, 0);
+    let subtables = job.recipe.subtables_of(entry);
+    let tried = try_at(job, open, subtables.iter(), place, 0);
     if learns {
-        learn(job, open, place, &tried);
+        learn(job, &open.view, place, &tried);
     }
     if tried.matched { tried.on } else { place + 1 }
 }
@@ -175,7 +175,7 @@ mod tests {
 
     use super::*;
     use crate::shape::compare::tests::words;
-    use crate::shape::rules::tests::{Written, contexts, delta, with};
+    use crate::shape::rules::tests::{Written, contexts, delta, go_by, with};
     use crate::shape::substitute::tests::{array, glyphs, ligatures, listing};
     use crate::shape::syllable::tables::khmer;
     use crate::shape::work::Work;
@@ -190,7 +190,7 @@ mod tests {
             input: hidden::ZWJ,
             around: hidden::ZWJ,
             inside: lookup < inside,
-            choices: 0..0,
+            ..Entry::default()
         });
         Recipe {
             entries: entries.collect(),
@@ -199,11 +199,6 @@ mod tests {
             steps: steps.to_vec(),
             ..crate::shape::tests::recipe()
         }
-    }
-
-    /// A job borrows its recipe for longer than a test can.
-    fn keep<T>(thing: T) -> &'static T {
-        Box::leak(Box::new(thing))
     }
 
     fn records(job: &Job) -> Vec<Record> {
@@ -229,7 +224,7 @@ mod tests {
             (2, 1, "abbmc"),
         ] {
             with(&lookups, "aaamb", &work, |job| {
-                job.recipe = keep(recipe(&[switches; 3], 0, &[]));
+                go_by(job, recipe(&[switches; 3], 0, &[]));
                 (1..5).for_each(|place| job.row.switch(place, 0, 1));
                 walk(job, entry..entry + 1);
                 assert_eq!(glyphs(job), becomes);
@@ -238,10 +233,11 @@ mod tests {
         // Behind `placing` the lookups are those of `GPOS`. This one adds 7.
         let lookups = [(1, 0, &[("ab", words(&[1, 0, 4, 7]))][..])];
         with(&lookups, "aaamb", &work, |job| {
-            job.recipe = keep(Recipe {
+            let own = Recipe {
                 placing: 0,
                 ..recipe(&[1], 0, &[])
-            });
+            };
+            go_by(job, own);
             (1..5).for_each(|place| job.row.switch(place, 0, 1));
             job.placed = vec![ShapedGlyph::default(); 5];
             walk(job, 0..1);
@@ -286,7 +282,7 @@ mod tests {
             (0, false, vec![('a', 0, 4), ('b', 0, 4), whole]),
         ] {
             with(&lookups, "a|ab|b", &work, |job| {
-                job.recipe = keep(recipe(&[0; 2], inside, &steps));
+                go_by(job, recipe(&[0; 2], inside, &steps));
                 if share {
                     job.row.one_cluster(0..2);
                 }
@@ -317,15 +313,16 @@ mod tests {
         };
         let work = Work::of_run(4);
         with(&[], "abab", &work, |job| {
-            job.recipe = keep(Recipe {
+            let own = Recipe {
                 part: &PART,
                 ..recipe(&[], 0, &[])
-            });
+            };
+            go_by(job, own);
             // `half` has the switches 1 and 2.
-            job.features = keep([Feature {
+            job.features = Box::leak(Box::new([Feature {
                 range: Some(1..2),
                 ..Feature::new(b"half", 0)
-            }]);
+            }]));
             for (place, kind) in [khmer::kind::CONSONANT, khmer::kind::RIGHT]
                 .iter()
                 .cycle()
@@ -359,7 +356,7 @@ mod tests {
         let work = Work::of_run(2);
         work.charge(usize::MAX);
         with(&lookups, "a|a", &work, |job| {
-            job.recipe = keep(recipe(&[0], 1, &[(0, note), (1, note)]));
+            go_by(job, recipe(&[0], 1, &[(0, note), (1, note)]));
             substitutions(job);
             assert_eq!((glyphs(job).as_str(), job.placed.len()), ("aa", 4));
         });
@@ -369,7 +366,7 @@ mod tests {
         for (text, cost) in [("a".repeat(999), 999 + 16), ("b".repeat(999), 1)] {
             let work = Work::of_run(0);
             with(&many, &text, &work, |job| {
-                job.recipe = keep(recipe(&[1; 1000], 0, &[]));
+                go_by(job, recipe(&[1; 1000], 0, &[]));
                 let before = work.left();
                 walk(job, 0..1000);
                 assert_eq!(before.saturating_sub(1000 * cost), work.left());
@@ -439,10 +436,11 @@ mod tests {
                 let work = Work::of_run(0);
                 let (mut out, mut flags) = (Vec::new(), Vec::new());
                 with(&lookups, &text, &work, |job| {
-                    job.recipe = keep(Recipe {
+                    let own = Recipe {
                         units,
                         ..recipe(&switches, inside, &steps)
-                    });
+                    };
+                    go_by(job, own);
                     (0..glyphs).for_each(|place| job.row.switch(place, 0, on[place]));
                     job.row.one_cluster(joined.clone());
                     let mut start = 0;

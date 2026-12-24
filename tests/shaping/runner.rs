@@ -528,6 +528,10 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str, checked: bool) -> Outcome
         return Outcome::Fail(format!("{font} does not open"));
     };
     let color = [b"COLR", b"CBDT", b"sbix", b"SVG "];
+    let own = super::OWN_LINES
+        .iter()
+        .find(|(start, _)| line.starts_with(start));
+    let expected = own.map_or(expected, |(_, own)| own);
     let mut expected = only_unsafe_to_break(expected.trim());
     if options.show_extents
         && color

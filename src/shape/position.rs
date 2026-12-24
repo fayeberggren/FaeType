@@ -215,6 +215,9 @@ fn pair_values(
     if format == 1 {
         let pairs = listed(table, 8, index);
         let (count, second) = (word(pairs, 0)?, Some(second.into()));
+        if pairs.len() < 2 + count * (2 + size) {
+            return None;
+        }
         let glyph = |pair: usize| word(pairs, 2 + pair * (2 + size));
         let pair = partition_point(count, |pair| glyph(pair) < second);
         let has = pair < count && glyph(pair) == second;
@@ -284,7 +287,7 @@ fn mark(
     index: usize,
     place: Place,
 ) -> Result<Tried, Saw> {
-    let marks = linked(table, 8);
+    let marks = complete(linked(table, 8), 1, 4);
     let recorded = Some(index) < word(marks, 0);
     let in_record = |at| word(marks, at).filter(|_| recorded).unwrap_or(0);
     let (class, classes) = (in_record(2 + 4 * index), word(table, 6).unwrap_or(0));
@@ -308,6 +311,7 @@ fn mark(
             }
             _ => (seats, index.into()),
         };
+        let rows = complete(rows, classes, 2);
         let has = row < word(rows, 0)?;
         has.then(|| anchor(job, rows, 2 + 2 * (row * classes + class)))?
     });
@@ -370,6 +374,15 @@ fn word(data: &[u8], at: usize) -> Option<usize> {
 /// The table that the offset at `at` leads to, an empty one if that is null.
 fn linked(data: &[u8], at: usize) -> &[u8] {
     table(data, word(data, at).unwrap_or(0) as u16)
+}
+
+/// `table`, which begins with its number of rows of so many `columns`, each of
+/// `size` bytes, or an empty one if they aren't all there (T2). O(1).
+fn complete(table: &[u8], columns: usize, size: usize) -> &[u8] {
+    match word(table, 0) {
+        Some(rows) if 2 + rows * columns * size <= table.len() => table,
+        _ => &[],
+    }
 }
 
 /// `x` rounded, halves up (P9).
@@ -458,7 +471,7 @@ impl Value {
 
 /// What the device or variation index table adds in this run that the offset at
 /// `at` of `parent` leads to, `None` if tables of its kind don't count (P2),
-/// and whether it asks for a size. One that doesn't lie inside whole adds 0
+/// and whether it asks for a size. One that isn't there whole doesn't count either
 /// (T2). O(axes + regions of its delta).
 fn device(job: &Job, parent: &[u8], at: usize) -> (Option<f32>, bool) {
     let table = linked(parent, at);
@@ -471,7 +484,7 @@ fn device(job: &Job, parent: &[u8], at: usize) -> (Option<f32>, bool) {
         return (None, sized);
     }
     if device_size(table).is_none_or(|size| size > table.len()) {
-        return (Some(0.0), sized);
+        return (None, sized);
     }
     let store = job.gdef.store.and_then(|store| Store::new(store).ok());
     let em = job.instance.face().units_per_em();
@@ -492,7 +505,7 @@ fn along(job: &Job, [x, y]: [f32; 2]) -> [f32; 2] {
 }
 
 /// The point of the anchor that the offset at `at` of `parent` leads to, or
-/// `None` for a null one and one that doesn't lie inside whole (T2, A8).
+/// `None` for a null one and one that isn't there whole (T2, A8).
 /// O(regions of its deltas).
 fn anchor(job: &Job, parent: &[u8], at: usize) -> Option<[f32; 2]> {
     let anchor = linked(parent, at);

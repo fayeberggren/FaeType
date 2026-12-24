@@ -769,7 +769,7 @@ stands in the [module's documentation](../src/shape/mod.rs).
 | Files | Own |
 |---|---|
 | `run.rs` | The order of a run, and what a face keeps |
-| `check.rs` | The [checks](shaping/shaping.md#checks-on-gsub-and-gpos) of a face's tables, on which all later reading relies |
+| `lookups.rs` | The lookups of `GSUB` and `GPOS` and their subtables, as far as they are [there](shaping/shaping.md#what-is-not-there) |
 | `tags.rs`, `recipe.rs` | Which lookups and steps a request comes to |
 | `read.rs`, `letter.rs` | The way from characters to the first glyphs |
 | `row.rs`, `breaks.rs` | The run's glyphs, and every change to them; where the text can't be cut |
@@ -868,12 +868,13 @@ than a try:
   to the glyphs marked for it, and one that no glyph is marked for is left out
   whole. An edit takes the marks of the glyphs that it changes and of the one
   before them, and these are asked for again before the next entry.
-- **Sieves.** The check of a table keeps which glyphs each lookup and each
-  subtable begins at: 256 and 64 bits, by the last bits of the glyph's number.
-  The row has one of its own glyphs, those of one syllable while the walk is in
-  it, and an entry whose sieve shares no bit with it is passed by in one step.
-  Elsewhere only a glyph that the lookup's sieve and the subtable's let through is
-  searched in the subtable's coverage.
+- **Sieves.** A recipe keeps which glyphs each entry and each of its subtables
+  begin at: 256 and 64 bits, by the last bits of the glyph's number, and the first
+  and the last one of a subtable. Of a coverage that lists more than 64 glyphs or
+  ranges only the two ends are read. The row has a sieve of its own glyphs, those
+  of one syllable while the walk is in it, and an entry whose sieve shares no bit
+  with it is passed by in one step. Elsewhere only a glyph that the entry's sieve
+  and the subtable's let through is searched in the subtable's coverage.
 
 A contextual lookup can hold a rule for each distance at which some glyph may
 stand, each in a subtable of its own, and Duployan's do. So a try finds the
@@ -918,8 +919,9 @@ machine.
   followed, a glyph that the walk goes by, a search looks at, or an edit moves.
 - Whatever a font or a text can make repeat is charged. An uncharged loop is a
   fault, and `tests/hostile/` looks for them with fonts built for it.
-- The check of a table counts the bytes that it reads, however often it comes to
-  the same ones.
+- What is asked before a run begins has limits of its own: the bytes that the
+  check of `morx` or `kern` reads, however often it comes to the same ones, and the
+  subtables that a recipe takes in.
 - When the work is spent, no other lookup begins. A script's steps still run, as
   each goes through the row a fixed number of times, but arrange no other
   syllable.
@@ -978,13 +980,16 @@ origin the ascender, so a run passes its limit by one outline at most.
 A face keeps what shaping prepares from its first run on, for all its instances
 and all threads:
 
-- its checked tables, with the place and the [sieve](#the-walk) of every
-  subtable;
-- the last 16 requests with their recipes;
+- where its tables stand, and `morx` or `kern` checked if they serve it;
+- the last 16 requests with their recipes, which hold the place, the type and the
+  two outermost glyphs of every subtable that they come to;
 - what the runs of each recipe have learnt.
 
-The tables are checked once, in O(lookups + bytes), at the first run, so opening
-a face costs none of it. No lock is held while a run shapes.
+Nothing of `GSUB`, `GPOS` and `GDEF` is read or checked in advance: a recipe costs
+O(lookups + subtables) of those that its features name, and a run reads the
+rules, coverages and values that its glyphs lead it to. Each is judged there, by
+[one rule](shaping/shaping.md#what-is-not-there). `morx` and `kern` are checked
+whole before their first use. No lock is held while a run shapes.
 
 **What runs learn.** What an entry does at a glyph mostly depends on this glyph
 and the next one alone. So the runs of one recipe at the same coordinates share
@@ -3701,7 +3706,8 @@ What FæType does when it cannot draw something as asked:
 | Malformed font or required table | The face is rejected, and logged once per file |
 | A required table that a broken subset still leaves readable | It is read as follows. A `loca` too short for `maxp`'s glyphs: the face has as many as it holds. A `loca` that ends a glyph before its start or past `glyf`: the glyph's data goes on to the end of `glyf`. An `indexToLocFormat` other than 0 and 1: 1. An FDSelect that names a font past FDArray: the last. A glyph outside FDSelect's ranges: the nearest range's font. A byte that CFF reserves in a DICT: skipped |
 | A font that [needs its bytecode](#fonts-that-need-their-bytecode) | Discovery leaves it out. Opened by its path, it draws its strokes where its records place them |
-| Malformed optional table (layout, colour, `MATH`, `BASE`), or a `GSUB` or `GPOS` that fails its [checks](shaping/shaping.md#checks-on-gsub-and-gpos) | The table is ignored for the face, a `GSUB` or `GPOS` whole. Of these, some device tables and anchors that lie outside only count as empty (T2 of [`engine.md`](shaping/engine.md#2-which-tables-count)) |
+| Malformed optional table (`morx`, `kern`, colour, `MATH`, `BASE`) | The table is ignored for the face |
+| Damage in `GSUB`, `GPOS` or `GDEF` | What can't be read whole [is not there](shaping/shaping.md#what-is-not-there), and nothing beside it changes |
 | Stem hints dropped by validation | The glyph is fitted by outline analysis, or not fitted |
 | A run's [limit](shaping/shaping.md#limits) of glyphs or work reached | No further lookup applies, and each glyph stays as the lookups so far left it |
 | A character that no face has | `.notdef` of the primary face |
@@ -3735,7 +3741,7 @@ CPU level on x86-64. On AArch64 these have none: shaping and its cache, a
 keystroke, a Latin, an overlapping, and a CJK glyph, the union, the stroked
 icon, the sparse-strip fill, the GPU's CPU-side work, the emoji, and the label in
 a generic family. Each is within its ceiling, but for a face's first two runs,
-which are over it in every script.
+which are over it in Devanagari and Arabic.
 
 **CPU levels.** A CPU level is the set of instructions that a build may use:
 
@@ -3806,7 +3812,7 @@ change little or none of its code (3, the re-break).
 | Row | Counts |
 |---|---|
 | Shape | A whole sentence as one run, per glyph shaped, in a face that has shaped it twice before. After its second run a face keeps [all that it learns](#what-a-face-keeps) of a sentence |
-| Shape, a face's first two runs | All that the rows above leave out: each of their sentences shaped twice in a face just opened, both runs together. The first checks the face's tables and makes the recipe, and the second learns. Opening the face isn't counted. The ceilings are what HarfBuzz 15.2.0, as CachyOS builds it, spends on the same two runs: 676.151 instructions in Latin, 1.320.553 in Devanagari, and 365.657 in Arabic |
+| Shape, a face's first two runs | All that the rows above leave out: each of their sentences shaped twice in a face just opened, both runs together. The first makes the recipe, and the second learns. Opening the face isn't counted. The ceilings are what HarfBuzz 15.2.0, as CachyOS builds it, spends on the same two runs: 676.151 instructions in Latin, 1.320.553 in Devanagari, and 365.657 in Arabic |
 | Shaping cache hit | The hit, less one instruction per 8 bytes of the run and its context |
 | Light grid fitting | The fitted load less the plain load of the same glyph |
 | Paragraph re-break | A laid-out paragraph broken again at each of eight widths in turn, per grapheme cluster of the paragraph |
@@ -3826,9 +3832,9 @@ multiple of its ceiling at that CPU level:
 |---|---|---|---|---|---|---|
 | Shape, Latin with kerning and ligatures | 1.500 per glyph | — | within (0,96 ×) | within (0,98 ×) | not measured | not measured |
 | Shape, Devanagari or Arabic | 6.000 per glyph | — | Devanagari within (0,9 ×); Arabic within (0,4 ×) | Devanagari within (0,9 ×); Arabic within (0,4 ×) | not measured | not measured |
-| Shape, a face's first two runs, Latin | 680.000 per sentence | — | over (1,3 ×) | over (1,4 ×) | not measured | not measured |
-| Shape, a face's first two runs, Devanagari | 1.330.000 per sentence | — | over (1,4 ×) | over (1,4 ×) | not measured | not measured |
-| Shape, a face's first two runs, Arabic | 370.000 per sentence | — | over (1,6 ×) | over (1,6 ×) | not measured | not measured |
+| Shape, a face's first two runs, Latin | 680.000 per sentence | — | within (0,9 ×) | within (0,9 ×) | not measured | not measured |
+| Shape, a face's first two runs, Devanagari | 1.330.000 per sentence | — | over (1,1 ×) | over (1,1 ×) | not measured | not measured |
+| Shape, a face's first two runs, Arabic | 370.000 per sentence | — | over (1,5 ×) | over (1,5 ×) | not measured | not measured |
 | Shaping cache hit | 300 per run + 1 per 8 bytes of text compared | — | within (0,95 ×) | within (0,95 ×) | not measured | not measured |
 | Outline load, `glyf`, 40 points | 3.000 | — | within (0,6 ×) | within (0,7 ×) | within (0,9 ×) | within (0,9 ×) |
 | Outline load, CFF2 with variations | 47.000 | — | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) |
@@ -3875,6 +3881,9 @@ These lines are not run. `tests/shaping/` lists them with their reasons:
 | Cluster levels other than 0, synthetic slant and bold, and a glyph for variation sequences that the font lacks | They are options of HarfBuzz's program |
 | Resource-fork fonts, and faces without `head`, `hhea`, or `hmtx` | FæType does not open them |
 | Single lines | Their expected output is rounded at the scaled size, or FæType [differs](shaping/shaping.md#where-fætype-differs) |
+
+A line with a ligature that stands whole in a damaged table must give the ligature,
+by FæType's own [rule](shaping/shaping.md#what-is-not-there).
 
 Of a line on a colour face the extents are not compared: HarfBuzz gives the
 bounds of a glyph's bitmap or picture, and FæType its outline's.

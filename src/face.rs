@@ -345,8 +345,8 @@ impl Face {
         self.head.units_per_em
     }
 
-    /// What the shaper keeps for the face, with its tables checked on the first
-    /// call. O(lookups + bytes of the tables) once.
+    /// What the shaper keeps for the face, with `morx` checked on the first call if
+    /// that serves it. O(1), and once O(bytes of `morx`).
     pub(crate) fn shaping(&self) -> &Kept {
         self.shaping.get_or_init(|| Kept::new(&self.font()))
     }

@@ -97,32 +97,41 @@ The order matters, as each row works on what the rows above it left:
 | 8 | A stretched mark is repeated | [`clusters-of-letters.md`](clusters-of-letters.md#stretching) |
 | 9 | Each glyph takes the flag of its cluster | [`run.md`](run.md#the-result) |
 
-## Checks on `GSUB` and `GPOS`
+## What is not there
 
-A face's `GSUB` and `GPOS` are checked once, before their first use. Where any
-check fails, the face counts as having no such table. (`H`: OpenType only says
-what a sound table is.)
+OpenType says what a sound table is, and not what becomes of a broken one. `F`:
+one rule holds for `GSUB`, `GPOS`, `GDEF` and all that is in them. *What can't be
+read whole counts as not there, and nothing beside it changes.*
 
-| Subject | Check |
+A part is whole if its header lies within the table, and so does all that its own
+counts say it has. What it leads to by an offset is a part of its own. So damage
+ends at the part that has it: a lookup keeps its other subtables, a subtable its
+other rules, and a base its other anchors.
+
+No table is checked in advance. Each part is judged where a run comes to it, and
+the answer is the same whoever asks: a feature that names a lookup, a rule that
+calls it, a question about a letter's form, or what a face keeps of earlier runs.
+
+A part that is not there mostly counts like one whose offset is null:
+
+| Not there | What then holds |
 |---|---|
-| Extent | Every structure that the table reaches lies within it, for the lookup types and formats that OpenType 1.9 defines |
-| Version | The major version is 1. `F`: the minor one is at most 1, since HarfBuzz's 1.2 is newer than OpenType 1.9. `FeatureVariations` and its substitutions are of major version 1 |
-| Context and chained context, format 3 | The subtable has input glyphs |
-| Extension | It names no extension, and one lookup's subtables share one type |
-| `size` feature parameters | They hold a design size, and either nothing else or a range that holds it and a name ID from 256 to 32.767. Those of a feature whose tag begins with `ss` or `cv` are part of the extent, those of any other are not read |
-| Bytes checked | `F`: at most those of the [limits](#limits). Each structure and each array counts its bytes every time that the check reaches it, one of an unknown format the 2 of its format, and each subtable 16 more, as the face keeps its place and a sieve of its glyphs |
+| The header of `GSUB` or `GPOS`, or one of its lists of scripts, features and lookups. Also of another version than 1.0 and 1.1 | The face has no such table, and what serves faces without it does (`morx`, `kern`, outlines). HarfBuzz's version 1.2 is newer than OpenType 1.9 |
+| A script, a language system, a feature | It names nothing |
+| `FeatureVariations`, its list of records, or a table of substituted features, each also of another major version than 1 | It replaces no feature |
+| A set of conditions, or a condition | It does not hold |
+| A lookup | It does nothing |
+| A subtable, one of a type or format that OpenType 1.9 does not define, a context of format 3 without input glyphs, an extension that leads to another one | It begins at no glyph, so the next subtable has its turn. HarfBuzz also reads formats that are newer, such as the 24-bit ones of ISO/IEC 14496-22 |
+| A coverage | It covers no glyph |
+| A class table | Every glyph has class 0. For `GDEF`'s glyph classes see T4 of [`engine.md`](engine.md#2-which-tables-count) |
+| A list of rules, ligatures, alternates or pairs, a single rule or ligature | The next one has its turn. A context rule at a *null* offset does stand in the way of the next one (N2) |
+| The pieces that a glyph is taken apart into | The next subtable has its turn. *No pieces*, or a null offset to them, delete the glyph (R4) |
+| Marks with their anchors, a list of anchors, an anchor | It is null (A8) |
+| A device table | It adds nothing |
 
-Not part of the extent check:
-
-- the parts that T2 of `engine.md` names, which count as empty when they lie
-  outside;
-- lookup types and formats that OpenType 1.9 does not define. They apply nothing
-  and are read no further than their format. `F`: HarfBuzz also reads some that
-  are newer, such as the 24-bit ones of ISO/IEC 14496-22.
-
-`GDEF` is checked as a whole in the same way (T4 of `engine.md`). `kern` has
-[checks of its own](engine.md#11-the-kern-table) (Q7), and so has
-[`morx`](apple.md#9-malformed-tables).
+[`kern`](engine.md#11-the-kern-table) (Q7) and
+[`morx`](apple.md#9-malformed-tables) have checks of their own, and count whole or
+not at all.
 
 ## Limits
 
@@ -136,7 +145,9 @@ are `F`.
 | Glyphs of a run | 400 for each character and 10.000 more | The same |
 | Nested lookups | 32 levels | The call does nothing, and the run goes on (N9) |
 | Syllable | 128 characters | It ends there, and the next one begins |
-| Bytes checked in `GSUB`, `GPOS`, `GDEF`, `kern` or `morx` | 44 for each byte of the table and 10.000 more | The table does not count |
+| Bytes checked in `kern` or `morx` | 44 for each byte of the table and 10.000 more | The table does not count |
+| Subtables that a recipe takes in from `GSUB` or `GPOS` | 1 for every 8 bytes of the table and 500 more | A lookup past it does nothing |
+| Conditions asked of `FeatureVariations` | 1 for every 2 bytes of the table and 500 more | No record holds |
 
 The run's characters are those that the caller gave, without the context. At the
 limit of glyphs or work each glyph stays as the lookups so far left it, and
@@ -192,7 +203,9 @@ Here HarfBuzz's output is not the reference. A comment that begins with
 | The amounts of the [limits](#limits), and what counts as work | FæType's own | They follow from what this shaper costs |
 | Glyphs at the limit (W4, and [section 10](apple.md#10-the-budget) of `apple.md`) | None is lost | Text must not vanish |
 | A run that spends its budget (W5) | It may differ by what was shaped before | What a face keeps saves work, and the budget counts work |
-| Number of subtables in a table (Q7, X14) | It has no limit | The bytes checked bound the time |
+| [Damage](#what-is-not-there) in `GSUB`, `GPOS` or `GDEF` (T1, T2, T4) | What can't be read whole is not there, and all beside it counts | One bad offset must not take a font's joins and marks |
+| A lookup whose subtables have several types (T1) | Each extension is of the type that it names itself | It says so |
+| Number of subtables in `kern` and `morx` (Q7, X14) | It has no limit | The bytes checked bound the time |
 | Places of Thai and Lao marks, 0F39 and 0FC6 [without `GPOS`](run.md#fallback-positions-of-marks) | Thai and Lao marks go by their script and `Indic_Positional_Category`, the other two by their class | Unicode says where they stand. A list of single characters is no rule |
 | Bounds of colour glyphs and of some CFF outlines, for the same and for [vertical origins](vertical.md#advances-and-origins) | Those of the outline | One measure for every glyph |
 | [Vertical origins](vertical.md#advances-and-origins) of a CFF font with `vmtx` and without `VORG` | `vmtx`'s bearing gives them | OpenType's page on `vmtx` says so |

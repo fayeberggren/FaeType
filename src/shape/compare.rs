@@ -107,6 +107,19 @@ impl<'a> Rule<'a> {
         self.input + 2 * self.more()
     }
 
+    /// Whether all that it counts is there (T2). O(1).
+    fn is_whole(&self) -> bool {
+        let records = |at| at + 2 + 4 * count(self.data, at);
+        let end = match self.kind {
+            Kind::Ligature => self.end(),
+            Kind::Context => self.end() + 4 * count(self.data, 2),
+            Kind::Chained => records(self.end() + 2 + 2 * count(self.data, self.end())),
+            // As its subtable is.
+            Kind::Reverse => 0,
+        };
+        end <= self.data.len()
+    }
+
     /// The numbers of `side`, from the first glyph outwards.
     fn numbers(&self, side: Side) -> &'a [u8] {
         match (side, self.kind) {
@@ -227,7 +240,14 @@ impl<'a> Rules<'a> {
     #[inline(always)]
     pub fn get(&self, at: usize) -> Option<Rule<'a>> {
         match self.offsets {
-            Some(offsets) => Rule::read(self.kind, table(self.data, number(offsets, at)?), 0),
+            Some(offsets) => {
+                let rule = match number(offsets, at)? {
+                    // It counts nothing (N2).
+                    0 => &[0; 8],
+                    offset => table(self.data, offset),
+                };
+                Rule::read(self.kind, rule, 0)
+            }
             // By coverage, and the first glyph has one too.
             None => Rule::read(self.kind, self.data, 1),
         }
@@ -243,7 +263,7 @@ impl<'a> Rules<'a> {
             if form == Form::Alone || !work.ask(1) {
                 break;
             }
-            let Some(rule) = self.get(at) else {
+            let Some(rule) = self.get(at).filter(Rule::is_whole) else {
                 continue;
             };
             let input = numbers(rule.numbers(Side::Input));
@@ -275,6 +295,7 @@ impl<'a> Rules<'a> {
         let outside = job.around(input);
         let substitutes = job.entry < job.recipe.placing;
         let taken = &mut job.taken;
+        let start = taken.len();
         let mut around = Around {
             row: &job.row,
             work: job.work,
@@ -308,7 +329,11 @@ impl<'a> Rules<'a> {
                 saw = Saw::More;
             }
             if let Some(places) = self.fits(&mut around, substitutes, &rule, first, taken) {
-                return (Some((rule, places)), saw);
+                // Asked last, as most rules don't fit.
+                if rule.is_whole() {
+                    return (Some((rule, places)), saw);
+                }
+                taken.truncate(start);
             }
         }
         (None, saw)

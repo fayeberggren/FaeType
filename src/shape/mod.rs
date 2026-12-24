@@ -36,12 +36,12 @@ mod around;
 mod beside;
 mod breaks;
 mod cache;
-mod check;
 mod compare;
 mod held;
 mod kern;
 mod ledger;
 mod letter;
+mod lookups;
 mod passed;
 mod position;
 mod read;
@@ -431,80 +431,67 @@ enum Form {
     Alone,
 }
 
-/// What the check of a face's tables found. It stays with the face.
+/// What a face has to shape by. It stays with the face.
 #[derive(Debug, Default)]
 struct Checked {
-    /// `None` for a table that is missing or doesn't count (T1).
-    gsub: Option<Lookups>,
-    gpos: Option<Lookups>,
-    /// `morx`, which serves the face only where `gsub` is `None` (T2).
+    /// Where the table lies in the font, `None` for one that is missing or
+    /// doesn't count (T1).
+    gsub: Option<Range<usize>>,
+    gpos: Option<Range<usize>>,
+    /// `morx`, which serves the face only where `gsub` is `None` (T2 of
+    /// `apple.md`).
     morx: Option<apple::Morx>,
-    /// Where `GDEF` lies in the font, if it counts (T4).
     gdef: Option<Range<usize>>,
     /// What [`Checked::kern`] found, once a run has asked it.
     kern: OnceLock<Option<Kerning>>,
+    /// Whether a lookup of `GPOS` may join glyphs, once a run has asked it.
+    joins: OnceLock<bool>,
 }
 
-/// The lookups of a table that counts. Offsets are from the table's start.
-#[derive(Debug, Default)]
-struct Lookups {
-    /// Where the table lies in the font.
-    place: Range<usize>,
-    list: Vec<Lookup>,
-    /// Those of one lookup side by side, in order.
-    subtables: Vec<Subtable>,
-    /// Whether a lookup is of type 3.
-    has_type_3: bool,
+/// A `GSUB` or `GPOS` that counts (T1).
+#[derive(Clone, Copy, Debug)]
+struct Layout<'a> {
+    data: &'a [u8],
+    /// Whether it is `GPOS`.
+    positions: bool,
 }
 
-impl Lookups {
-    fn subtables_of(&self, lookup: &Lookup) -> &[Subtable] {
-        let first = lookup.first as usize;
-        &self.subtables[first..first + usize::from(lookup.count)]
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Lookup {
-    /// The type, for an extension the one that it leads to.
-    kind: u8,
+/// A lookup as its table has it.
+#[derive(Clone, Copy, Debug)]
+struct Lookup<'a> {
+    layout: Layout<'a>,
+    /// Where it stands in the table.
+    at: usize,
+    /// The type that its header names.
+    kind: u16,
     flags: u16,
     mark_set: u16,
-    /// Its first subtable in [`Lookups::subtables`], and their number.
-    first: u32,
-    count: u16,
-    /// Whether it is of type 2 and no subtable has a second value format.
-    plain: bool,
-    /// The glyphs that its subtables begin at.
-    sieve: Sieve,
+    /// Those of its subtables, from its own start.
+    offsets: &'a [u8],
 }
 
+/// A subtable that begins at some glyphs. Offsets are from the table's start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Subtable {
     /// Where it stands, for an extension the one that it leads to.
     at: u32,
-    /// Where the coverage of the glyphs that it begins at stands, or `None`
-    /// if it begins at no glyph (T3).
-    coverage: Option<std::num::NonZeroU32>,
-    /// Those glyphs as [`Sieve::narrow`] has them.
+    /// Where the coverage of the glyphs that it begins at stands.
+    coverage: u32,
+    /// The first of those and the last.
+    first: u16,
+    last: u16,
+    /// Which of them there may be, by the last 6 bits of their numbers.
     glyphs: u64,
+    /// The type, for an extension the one that it names.
+    kind: u8,
 }
 
-/// A lookup as a pass, or a rule that calls it, sees it under the entry at work.
+/// The lookup at work, as a pass or a rule that calls it sees it.
 struct Open<'a> {
     /// The bytes of its table.
     data: &'a [u8],
-    lookup: &'a Lookup,
-    subtables: &'a [Subtable],
     /// Its input.
     view: View<'a>,
-}
-
-/// A table that counts, with its bytes.
-#[derive(Clone, Copy)]
-struct Layout<'a> {
-    data: &'a [u8],
-    lookups: &'a Lookups,
 }
 
 /// The shapers of `run.md`, Which shaper.
@@ -610,6 +597,8 @@ struct Recipe {
     shaped: Direction,
     /// In the order they run, 65.535 at most.
     entries: Vec<Entry>,
+    /// Those of all entries that begin at some glyph.
+    subtables: Vec<Subtable>,
     /// The number of `GPOS`'s first entry, behind all of `GSUB`'s.
     placing: u16,
     /// The entries that stay inside a syllable, from the first one up to the
@@ -660,9 +649,15 @@ impl Recipe {
         self.settings.get(first).filter(|its| its.tag == tag)
     }
 
+    /// The subtables of `entry`, in the order in which they are tried.
+    fn subtables_of(&self, entry: &Entry) -> &[Subtable] {
+        &self.subtables[entry.subtables.start as usize..entry.subtables.end as usize]
+    }
+
     /// The bytes that it holds.
     fn bytes(&self) -> usize {
         size_of_val(&self.entries[..])
+            + size_of_val(&self.subtables[..])
             + size_of_val(&self.steps[..])
             + size_of_val(&self.choices[..])
             + size_of_val(&self.settings[..])
@@ -682,9 +677,20 @@ struct Setting {
 }
 
 /// A lookup in a stage.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Entry {
     lookup: u16,
+    /// Its own flags, and the mark glyph set that they name.
+    flags: u16,
+    mark_set: u16,
+    /// Its part of [`Recipe::subtables`].
+    subtables: Range<u32>,
+    /// The glyphs that those begin at, and others.
+    sieve: Sieve,
+    /// Whether it goes from the last glyph to the first (S1).
+    backwards: bool,
+    /// Whether all it does is to adjust the first glyphs of pairs.
+    plain: bool,
     /// It is on where one of these is, or everywhere if this is 0.
     switches: u32,
     /// The bits of [`hidden`] that it steps over in its input.
@@ -693,13 +699,12 @@ struct Entry {
     around: u8,
     /// Whether a match stays inside a syllable.
     inside: bool,
-    /// Its part of [`Recipe::choices`], if `GSUB` has a lookup of type 3: its
-    /// rules may call one.
+    /// Its part of [`Recipe::choices`], if it may come to an alternate.
     choices: Range<u16>,
 }
 
 /// Which alternate a lookup of type 3 picks (R3). Of an entry's choices the
-/// first that is on at the glyph counts, and the last one always is.
+/// first that is on at the glyph counts, and where none is, it picks the first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Choice {
     /// As [`Setting::switch`].
@@ -759,10 +764,9 @@ impl<'a> Job<'a> {
         scratch: &'a mut Scratch,
     ) -> Job<'a> {
         let font = instance.face().font().data();
-        let layout = |lookups: &'a Option<Lookups>| {
-            let lookups = lookups.as_ref()?;
-            let data = font.get(lookups.place.clone())?;
-            Some(Layout { data, lookups })
+        let layout = |place: &Option<Range<usize>>, positions| {
+            let data = font.get(place.clone()?)?;
+            Some(Layout { data, positions })
         };
         let gdef = checked.gdef.clone().and_then(|place| font.get(place));
         let gdef = gdef.and_then(|data| Gdef::parse(data).ok());
@@ -771,8 +775,8 @@ impl<'a> Job<'a> {
             instance,
             run,
             features,
-            gsub: layout(&checked.gsub),
-            gpos: layout(&checked.gpos),
+            gsub: layout(&checked.gsub, false),
+            gpos: layout(&checked.gpos, true),
             checked,
             gdef,
             recipe,
@@ -815,33 +819,21 @@ impl<'a> Job<'a> {
         }
     }
 
-    /// That table and its lookup `number`, if it has it (T6).
-    fn lookup(&self, number: u16) -> Option<(Layout<'a>, &'a Lookup)> {
-        let layout = self.layout()?;
-        let lookup = layout.lookups.list.get(usize::from(number))?;
-        Some((layout, lookup))
-    }
-
-    /// The same lookup, to be tried.
-    fn open(&self, number: u16) -> Option<Open<'a>> {
-        let (Layout { data, lookups }, lookup) = self.lookup(number)?;
+    /// A lookup of that table with these flags, under the entry at work.
+    fn open(&self, flags: u16, mark_set: u16) -> Option<Open<'a>> {
         Some(Open {
-            data,
-            lookup,
-            subtables: lookups.subtables_of(lookup),
-            view: self.input(lookup),
+            data: self.layout()?.data,
+            view: self.input(flags, mark_set),
         })
     }
 
-    /// What `lookup` sees as its input under the entry at work.
-    fn input(&self, lookup: &Lookup) -> View<'a> {
+    /// What a lookup with these flags sees as its input under the entry at work.
+    fn input(&self, flags: u16, mark_set: u16) -> View<'a> {
         let entry = &self.recipe.entries[usize::from(self.entry)];
-        let filtered = lookup.flags & flag::USE_MARK_FILTERING_SET != 0;
+        let filtered = flags & flag::USE_MARK_FILTERING_SET != 0;
         View {
-            flags: lookup.flags,
-            marks: filtered
-                .then(|| self.gdef.mark_set(lookup.mark_set))
-                .flatten(),
+            flags,
+            marks: filtered.then(|| self.gdef.mark_set(mark_set)).flatten(),
             pass: entry.input,
             inside: entry.inside,
             switches: entry.switches,
@@ -967,12 +959,11 @@ mod tests {
     /// A recipe of two entries for lookup 0, one of each table.
     pub(super) fn recipe() -> Recipe {
         let entry = |inside, switches| Entry {
-            lookup: 0,
             switches,
             input: hidden::OTHER,
             around: hidden::OTHER | hidden::ZWJ,
             inside,
-            choices: 0..0,
+            ..Entry::default()
         };
         let setting = |tag, value, switch| Setting {
             tag: Tag::new(tag),
@@ -986,6 +977,7 @@ mod tests {
             tag: None,
             shaped: Direction::LeftToRight,
             entries: vec![entry(true, 0b10), entry(false, 0)],
+            subtables: vec![],
             placing: 1,
             units: 0..1,
             steps: vec![],
@@ -1013,12 +1005,9 @@ mod tests {
             direction: Direction::LeftToRight,
             size: 0,
         };
-        // `GSUB` counts, and `GPOS` was refused.
+        // `GSUB` counts, and `GPOS` doesn't.
         let checked = Checked {
-            gsub: Some(Lookups {
-                place: font.place(Tag::new(b"GSUB")).expect("a table"),
-                ..Lookups::default()
-            }),
+            gsub: font.place(Tag::new(b"GSUB")),
             ..Checked::default()
         };
         let (recipe, work) = (recipe(), Work::of_run(1));
@@ -1035,11 +1024,8 @@ mod tests {
         gdef.u16(1).u16(2).u32(0).u32(0).u16(14);
         gdef.u16(1).u16(1).u32(8).bytes(&coverage1(&[9]));
         job.gdef = Gdef::parse(&gdef.0).expect("a sound table");
-        let mut lookup = Lookup {
-            flags: flag::USE_MARK_FILTERING_SET,
-            ..Lookup::default()
-        };
-        let input = job.input(&lookup);
+        let filters = flag::USE_MARK_FILTERING_SET;
+        let input = job.input(filters, 0);
         let around = job.around(&input);
         assert_eq!((input.pass, around.pass), (hidden::OTHER, 9));
         assert_eq!((input.switches, around.switches), (0b10, 0));
@@ -1048,14 +1034,12 @@ mod tests {
             (input.marks, around.marks),
             (Some(&gdef.0[22..]), input.marks)
         );
-        lookup.mark_set = 1;
-        assert_eq!(job.input(&lookup).marks, None);
-        (lookup.mark_set, lookup.flags) = (0, 0);
-        assert_eq!(job.input(&lookup).marks, None);
+        assert_eq!(job.input(filters, 1).marks, None);
+        assert_eq!(job.input(0, 0).marks, None);
 
         job.entry = 1;
-        assert!(job.layout().is_none() && job.open(0).is_none());
-        assert!(!job.input(&lookup).inside);
+        assert!(job.layout().is_none() && job.open(0, 0).is_none());
+        assert!(!job.input(0, 0).inside);
     }
 
     #[test]
@@ -1066,26 +1050,5 @@ mod tests {
         assert_eq!(recipe.settings_of(Tag::new(b"half")).len(), 2);
         assert_eq!(recipe.setting(b"haln"), None);
         assert_eq!(recipe.setting(b"abvm"), None);
-    }
-
-    #[test]
-    fn a_lookup_has_its_own_subtables() {
-        let subtable = |at| Subtable {
-            at,
-            coverage: None,
-            glyphs: 0,
-        };
-        let subtables: Vec<Subtable> = (1..=5).map(subtable).collect();
-        let lookup = |first, count| Lookup {
-            first,
-            count,
-            ..Lookup::default()
-        };
-        let lookups = Lookups {
-            subtables: subtables.clone(),
-            ..Lookups::default()
-        };
-        assert_eq!(lookups.subtables_of(&lookup(1, 3)), &subtables[1..4]);
-        assert_eq!(lookups.subtables_of(&lookup(5, 0)), []);
     }
 }

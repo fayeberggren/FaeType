@@ -10,8 +10,7 @@ use std::ops::Range;
 
 use super::ledger::{Ledger, Sets};
 use super::row::{ASK, Row};
-use super::rules::begins;
-use super::{Job, Open, Place, Recipe, Record, Saw, Tried, history};
+use super::{Entry, Job, Place, Recipe, Record, Saw, Tried, View, history};
 use crate::lookup::Seed;
 
 /// Stands for the next glyph in a pair whose first one the row or the syllable
@@ -258,10 +257,9 @@ impl Held {
         set.clear();
         set.resize(2 * entries.len().div_ceil(64), 0);
         for (number, entry) in (0..).zip(entries) {
-            job.entry = number;
-            let lookup = job.lookup(entry.lookup);
-            if lookup.is_some_and(|(_, its)| its.sieve.may_hold(record.glyph)) {
-                let on = u32::from(begins_at(job, record));
+            if entry.sieve.may_hold(record.glyph) {
+                job.entry = number;
+                let on = u32::from(begins_at(job, entry, record));
                 set[usize::from(number / 32)] |= on << (number % 32);
             }
         }
@@ -310,24 +308,23 @@ pub(super) fn mark(job: &mut Job, word: usize) -> u64 {
     all
 }
 
-/// Whether the entry at work begins at the glyph of `record`, wherever that
-/// stands. O(subtables × log glyphs covered).
-fn begins_at(job: &Job, record: &Record) -> bool {
-    let entry = &job.recipe.entries[usize::from(job.entry)];
-    job.open(entry.lookup).is_some_and(|open| {
+/// Whether `entry`, the one at work, begins at the glyph of `record`, wherever
+/// that stands. O(subtables × log glyphs covered).
+fn begins_at(job: &Job, entry: &Entry, record: &Record) -> bool {
+    job.open(entry.flags, entry.mark_set).is_some_and(|open| {
         // Its flags pass over a glyph by the class, which is always the same if
         // the font has classes.
         let passed_over = job.gdef.has_glyph_classes() && open.view.passes(record);
         !passed_over
-            && open.subtables.iter().any(|subtable| {
-                job.learning.ask(1) && begins(open.data, subtable, record.glyph).is_some()
+            && job.recipe.subtables_of(entry).iter().any(|subtable| {
+                job.learning.ask(1) && subtable.begins(open.data, record.glyph).is_some()
             })
     })
 }
 
-/// Learns from a try of the entry at work at `place`, which has the lookup
-/// `open`. O(entries / 32).
-pub(super) fn learn(job: &mut Job, open: &Open, place: Place, tried: &Tried) {
+/// Learns from a try of the entry at work at `place`, whose lookup sees its input
+/// as `view`. O(entries / 32), and once for a face as [`may_have`](super::Layout::may_have).
+pub(super) fn learn(job: &mut Job, view: &View, place: Place, tried: &Tried) {
     // Only what these two glyphs decide.
     if tried.saw > Saw::Next || tried.matched && tried.sum == 0 {
         return;
@@ -339,20 +336,16 @@ pub(super) fn learn(job: &mut Job, open: &Open, place: Place, tried: &Tried) {
     let entry = &job.recipe.entries[usize::from(job.entry)];
     // A lookup takes nothing from the pairs behind it only if it is plain, and
     // a join would replace the advance (P4, P6).
-    let adds = open.lookup.plain
-        && entry.switches == 0
-        && !job
-            .checked
-            .gpos
-            .as_ref()
-            .is_some_and(|gpos| gpos.has_type_3);
+    let gpos = job.gpos;
+    let joins = || gpos.is_some_and(|gpos| gpos.may_have(3));
+    let adds = entry.plain && entry.switches == 0 && !job.checked.joins.get_or_init(joins);
     // Without classes of the font flags pass over a glyph for what the run did to
     // it.
-    let varies = open.lookup.flags != 0 && !job.gdef.has_glyph_classes();
+    let varies = view.flags != 0 && !job.gdef.has_glyph_classes();
     let next = behind(&job.row, place);
     // At a next glyph that the entry can't take it sees an end.
     let ends =
-        |next: &Record| !open.view.is_on(next) || entry.inside && next.syllable != record.syllable;
+        |next: &Record| !view.is_on(next) || entry.inside && next.syllable != record.syllable;
     if tried.matched && !adds
         || varies
         || next == UNSEEN
@@ -378,4 +371,4 @@ pub(super) fn add_sums(job: &mut Job, places: Range<Place>) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

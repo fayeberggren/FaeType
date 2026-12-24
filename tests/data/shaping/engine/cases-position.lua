@@ -80,7 +80,7 @@ face("pair-flags", { GDEF = marks, GPOS = F.layout({ { "ss01", 0 }, { "ss02", 1 
 }) })
 for i = 1, 5 do case("zambcd", on("ss0" .. i)) end
 
-note "[T2] what may lie outside the table: a device table adds 0; a base's anchor is null, and the next subtable is tried; so is a cursive glyph's"
+note "[T2] outside the table: a device table adds nothing; a base's anchor is null, and the next subtable is tried; so is a cursive glyph's"
 do
   local w, far = F.words, 0xF000
   local good = F.attach(4, { m = O }, { a = { { 100, 700 } } })
@@ -92,12 +92,12 @@ do
   case("a", on "ss01" .. " --font-ppem=10")
   case("am", on "ss02")
   case("ab", on "ss03")
-  note "[T2] the own anchor of an attached mark may not: the table falls, with the adjustment of a"
+  note "[T2] and so is the own anchor of an attached mark, which is then the point 0, 0 (A8); the adjustment of a stays"
   face("outside-mark", { GDEF = marks, GPOS = F.layout({ { "calt", 0, 1 } }, {
     { { 4, F.join { 1, F.coverage "m", F.coverage "a", 1, w { 1, 0, far }, w { 1, 4, 1, 0, 0 } } }, good },
     { F.adjust("a", { w = 5 }) },
   }) })
-  case "am"
+  case("am", nil, "[a=0+515|m=1@-515,0+0#1]", "the mark's anchor is null, and the table counts (T2)")
 end
 note "[P9] halves of variation deltas round up, to the larger number: 0,5, -0,5, 1,5 and -1,5 on an advance of a, b, c and d"
 do

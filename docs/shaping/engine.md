@@ -22,29 +22,24 @@ marks `spec`, `H` and `F`.
 
 ## 2. Which tables count
 
-- **T1** `spec, H` `GSUB` and `GPOS` must pass the
-  [checks](shaping.md#checks-on-gsub-and-gpos). `H`: every subtable is checked
-  and read as the type that its lookup's header names, so a lookup that mixes
-  types, which Common forbids, mostly fails and takes the whole table with it. A
-  lookup of an undefined type applies nothing, and its subtable offsets are not
-  read. An extension that is null or of an unknown format has the undefined type
-  0: beside one of another type in the same lookup it takes the table with it,
-  else it applies nothing. One that names a defined type at a null offset always
-  takes the table with it.
-- **T2** `H` These parts may lie outside the table, as they are checked only
-  when they are read: a device table, which then adds 0, and the anchor of a
-  base, a ligature, a cursive glyph or the mark that another sits on, which then
-  counts as null. The own anchor of an attached mark is no such part: when it or
-  one of its device tables lies outside, the whole table is rejected.
+- **T1** `spec, F` `GSUB` and `GPOS` count when their header is of version 1.0 or 1.1,
+  and can be read whole with its lists of scripts, features and lookups. A subtable
+  is of the type that its lookup's header names, and what an extension leads to is
+  of the type that the extension names. `F`: this holds for each one alone, so a
+  lookup may mix types, though Common forbids it.
+- **T2** `F` A part of `GSUB` or `GPOS` that can't be read whole is
+  [not there](shaping.md#what-is-not-there), and nothing beside it changes.
 - **T3** `spec, H` A coverage range whose first glyph is above its last covers
   nothing. A glyph that no class lists has class 0 (Common). A table of an
-  unknown format covers nothing, or gives class 0 to all.
-- **T4** `H` `GDEF` is checked in the same way and as a whole: one offset that
-  leads outside it, even that of a part no lookup uses, makes all of it count as
-  absent. So does a major version other than 1. Mark glyph sets are read from
-  version 1.2 on, the variation store from 1.3 on. A version from 1.4 on is read
-  as 1.3.
-- **T5** `F` A `GDEF` that passes T4 counts, whatever font it is in.
+  unknown format covers nothing, or gives class 0 to all. Coverages rise from
+  glyph to glyph (Common). `F`: a subtable begins at none before the first glyph of
+  its coverage or behind the last, also when others stand between them.
+- **T4** `F` `GDEF` counts when its header is of major version 1, and each of its
+  parts by itself, as in T2: glyph classes that are not there are those of a font
+  without any (G2), and a mark glyph set covers nothing. Mark glyph sets are read
+  from version 1.2 on, the variation store from 1.3 on. A version from 1.4 on is
+  read as 1.3.
+- **T5** `F` A `GDEF` counts whatever font it is in.
 - **T6** `H` A lookup index past the end of the lookup list does nothing.
 
 ## 3. What a glyph is to a lookup

@@ -1,0 +1,210 @@
+//! The lookups of `GSUB` and `GPOS`, read from the table where a feature or a
+//! rule names one. Nothing is read in advance, so a font costs what a run asks
+//! of it. What can't be read whole counts as not there (T2).
+
+use super::apple::Morx;
+use super::compare::{array, number};
+use super::position::width;
+use super::sieve::Sieve;
+use super::{Checked, Layout, Lookup, Subtable};
+use crate::tables::layout::{Table, coverage, coverage_ranges, coverage_span, flag};
+use crate::tables::{Font, Tag, from, long, slice, word};
+
+impl Checked {
+    /// What `font` has to shape by. O(1), and where `morx` serves it O(bytes) of
+    /// that.
+    pub fn new(font: &Font) -> Checked {
+        let place = |tag| font.place(Tag::new(tag));
+        let layout = |tag| {
+            let table = font.table(Tag::new(tag))?;
+            let counts = Table::parse(table).is_ok() && word(table, 2)? <= 1;
+            place(tag).filter(|_| counts)
+        };
+        let gsub = layout(b"GSUB");
+        Checked {
+            // `GSUB` goes before it (T2 of `apple.md`).
+            morx: gsub.is_none().then(|| Morx::check(font)).flatten(),
+            gsub,
+            gpos: layout(b"GPOS"),
+            gdef: place(b"GDEF"),
+            ..Checked::default()
+        }
+    }
+}
+
+impl<'a> Layout<'a> {
+    /// How many subtables are read in advance at most, so that lookups which share
+    /// their bytes can't cost more than the table has: 1 for 8 bytes, as none is
+    /// smaller, and 500 more.
+    pub fn room(self) -> usize {
+        self.data.len() / 8 + 500
+    }
+
+    /// Where the lookup list stands, and the offsets in it.
+    fn list(self) -> Option<(usize, &'a [u8])> {
+        let at = usize::from(word(self.data, 8).filter(|&at| at != 0)?);
+        Some((at, array(self.data, at)))
+    }
+
+    /// Lookup `number`, if the table has it (T6). O(1).
+    pub fn lookup(self, number: u16) -> Option<Lookup<'a>> {
+        let (list, offsets) = self.list()?;
+        self.lookup_at(list, self::number(offsets, number.into())?)
+    }
+
+    fn lookup_at(self, list: usize, offset: u16) -> Option<Lookup<'a>> {
+        let at = list + usize::from(offset);
+        let data = from(self.data, at).ok().filter(|_| offset != 0)?;
+        let (flags, offsets) = (word(data, 2)?, array(data, 4));
+        Some(Lookup {
+            layout: self,
+            at,
+            kind: word(data, 0)?,
+            flags,
+            mark_set: match flags & flag::USE_MARK_FILTERING_SET {
+                0 => 0,
+                _ => word(data, 6 + offsets.len())?,
+            },
+            offsets,
+        })
+    }
+
+    /// Whether a subtable may be of type `kind`. O(lookups + subtables that
+    /// extensions lead to), of which [`Layout::room`] are asked.
+    pub fn may_have(self, kind: u8) -> bool {
+        let Some((list, offsets)) = self.list() else {
+            return false;
+        };
+        let mut left = self.room();
+        let lookups = offsets.chunks_exact(2);
+        lookups
+            .filter_map(|offset| self.lookup_at(list, word(offset, 0)?))
+            .any(|lookup| {
+                left = left.saturating_sub(lookup.len());
+                let extended = lookup.kind == self.extension();
+                let has = || lookup.subtables().flatten().any(|its| its.kind == kind);
+                left == 0 || lookup.kind == kind.into() || extended && has()
+            })
+    }
+
+    /// The type whose subtables lead to others.
+    fn extension(self) -> u16 {
+        if self.positions { 9 } else { 7 }
+    }
+
+    /// The subtable at `at` of a lookup of type `kind`. `None` if it isn't there
+    /// whole, or begins at no glyph (T2, T3). O(1).
+    fn subtable(self, mut kind: u16, mut at: usize) -> Option<Subtable> {
+        if kind == self.extension() {
+            let offset = long(self.data, at + 4).filter(|&offset| offset != 0)?;
+            if word(self.data, at)? != 1 {
+                return None;
+            }
+            kind = word(self.data, at + 2)?;
+            at = at.checked_add(offset as usize)?;
+        }
+        let data = from(self.data, at).ok()?;
+        let (names, size) = extent(data, kind, self.positions)?;
+        let offset = word(data, names).filter(|&offset| offset != 0 && size <= data.len())?;
+        let coverage = at + usize::from(offset);
+        let (first, last) = coverage_span(from(self.data, coverage).ok()?)?;
+        Some(Subtable {
+            at: u32::try_from(at).ok()?,
+            coverage: u32::try_from(coverage).ok()?,
+            first,
+            last,
+            glyphs: u64::MAX,
+            kind: kind as u8,
+        })
+    }
+}
+
+/// Where a subtable of type `kind` has the offset of the coverage of the glyphs
+/// that it begins at, and its size without what its offsets lead to. `None` for a
+/// type or format that OpenType 1.9 doesn't define. O(1).
+fn extent(data: &[u8], kind: u16, positions: bool) -> Option<(usize, usize)> {
+    let count = |at| word(data, at).map(usize::from);
+    // Where the three lists that begin at `at` end.
+    let lists = |at| {
+        let second = at + 2 + 2 * count(at)?;
+        let third = second + 2 + 2 * count(second)?;
+        Some([second, third, third + 2 + 2 * count(third)?])
+    };
+    let value = |at| count(at).map(width);
+    // Contexts have the types 5 and 6 in `GSUB`, and 7 and 8 in `GPOS`.
+    let size = match (positions, kind, count(0)?) {
+        (false, 5, 1) | (true, 7, 1) | (false, 6, 1) | (true, 8, 1) => 6 + 2 * count(4)?,
+        (false, 5, 2) | (true, 7, 2) => 8 + 2 * count(6)?,
+        (false, 5, 3) | (true, 7, 3) => {
+            let glyphs = count(2).filter(|&glyphs| glyphs > 0)?;
+            return Some((6, 6 + 2 * glyphs + 4 * count(4)?));
+        }
+        (false, 6, 2) | (true, 8, 2) => 12 + 2 * count(10)?,
+        (false, 6, 3) | (true, 8, 3) => {
+            let [input, _, records] = lists(2)?;
+            count(input).filter(|&glyphs| glyphs > 0)?;
+            return Some((input + 2, records + 2 + 4 * count(records)?));
+        }
+        (false, 1, 1) => 6,
+        (false, 1, 2) | (false, 2..=4, 1) => 6 + 2 * count(4)?,
+        (false, 8, 1) => lists(4)?[2],
+        (true, 1, 1) => 6 + value(4)?,
+        (true, 1, 2) => 8 + count(6)? * value(4)?,
+        (true, 2, 1) => 10 + 2 * count(8)?,
+        (true, 2, 2) => 16 + count(12)? * count(14)? * (value(4)? + value(6)?),
+        (true, 3, 1) => 6 + 4 * count(4)?,
+        (true, 4..=6, 1) => 12,
+        _ => return None,
+    };
+    Some((2, size))
+}
+
+impl<'a> Lookup<'a> {
+    /// How many subtables it names.
+    pub fn len(&self) -> usize {
+        self.offsets.len() / 2
+    }
+
+    /// Those in their order, `None` for one that begins at no glyph. O(1) each.
+    pub fn subtables(self) -> impl Iterator<Item = Option<Subtable>> + 'a {
+        let offsets = self.offsets.chunks_exact(2);
+        offsets.map(move |offset| {
+            let offset = word(offset, 0).filter(|&offset| offset != 0)?;
+            (self.layout).subtable(self.kind, self.at + usize::from(offset))
+        })
+    }
+}
+
+impl Subtable {
+    /// Its bytes in `table` from its start on, and the index of `glyph` in its
+    /// coverage. `None` if it doesn't begin there. O(log glyphs), and O(1) for
+    /// most glyphs that it doesn't begin at.
+    pub fn begins<'a>(&self, table: &'a [u8], glyph: u16) -> Option<(&'a [u8], u16)> {
+        let may_begin = self.glyphs >> (glyph & 63) & 1 != 0;
+        if !may_begin || !(self.first..=self.last).contains(&glyph) {
+            return None;
+        }
+        let index = coverage(from(table, self.coverage as usize).ok()?, glyph)?;
+        Some((from(table, self.at as usize).ok()?, index))
+    }
+
+    /// The glyphs that it begins at, and others: all between its first and its last
+    /// one if its coverage lists more than 64. O(1).
+    pub fn sieve(&self, table: &[u8]) -> Sieve {
+        let mut sieve = Sieve::default();
+        let coverage = table.get(self.coverage as usize..).unwrap_or(&[]);
+        if !coverage_ranges(coverage, 64, |first, last| sieve.add_range(first, last)) {
+            sieve.add_range(self.first, self.last);
+        }
+        sieve
+    }
+
+    /// Whether it is a pair subtable that has values for the second glyph too.
+    pub fn has_second(&self, table: &[u8]) -> bool {
+        let fields = slice(table, self.at as usize + 6, 2).ok();
+        self.kind == 2 && fields.is_some_and(|fields| width(fields[1].into()) != 0)
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests;

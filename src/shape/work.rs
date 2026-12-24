@@ -99,6 +99,7 @@ impl Work {
     }
 
     /// The sixteenths left.
+    #[cfg(test)]
     pub fn left(&self) -> u64 {
         self.left.get()
     }

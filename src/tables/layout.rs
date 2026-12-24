@@ -16,16 +16,15 @@ use super::{Error, Reader, Result, TRUNCATED, Tag, from, i16_at, u16_at, u32_at,
 pub struct Table<'a> {
     scripts: &'a [u8],
     features: &'a [u8],
-    variations: Option<&'a [u8]>,
+    variations: Option<FeatureVariations<'a>>,
 }
 
-/// The list at the 16-bit offset at `at` of `data`. O(1).
-/// A null offset is an empty list, as HarfBuzz reads it.
-fn list_at(data: &[u8], at: usize) -> Result<&[u8]> {
-    match u16_at(data, at)? {
-        0 => Ok(&[0, 0]),
-        offset => from(data, usize::from(offset)),
-    }
+/// The list of entries of `size` bytes at the 16-bit offset at `at` of `data`, an
+/// empty one if that is null. O(1).
+fn list_at(data: &[u8], at: usize, size: usize) -> Result<&[u8]> {
+    let list = offset16(data, at)?.unwrap_or(&[0, 0]);
+    super::slice(list, 2, size * usize::from(u16_at(list, 0)?))?;
+    Ok(list)
 }
 
 /// The data at the 16-bit offset `offset` of `base`, `None` for a null
@@ -38,30 +37,20 @@ pub fn offset16(base: &[u8], at: usize) -> Result<Option<&[u8]>> {
 }
 
 impl<'a> Table<'a> {
-    /// The table in `data`, versions 1.0 and 1.1; one whose lists do not
-    /// fit is rejected. O(1).
+    /// The table in `data`, of major version 1, if its header and its lists of
+    /// scripts, features and lookups are there whole. O(1).
     pub fn parse(data: &'a [u8]) -> Result<Table<'a>> {
         let major = u16_at(data, 0)?;
         let minor = u16_at(data, 2)?;
         if major != 1 {
             return Err(Error::Unsupported("layout table version"));
         }
-        let scripts = list_at(data, 4)?;
-        let features = list_at(data, 6)?;
+        let (scripts, features) = (list_at(data, 4, 6)?, list_at(data, 6, 6)?);
+        list_at(data, 8, 2)?;
         let variations = match minor {
             0 => None,
-            _ => match u32_at(data, 10)? {
-                0 => None,
-                offset => Some(from(data, offset as usize)?),
-            },
+            _ => FeatureVariations::new(data, u32_at(data, 10)? as usize),
         };
-        // The counts must fit their lists.
-        for list in [scripts, features] {
-            let count = usize::from(u16_at(list, 0)?);
-            if list.len() < 2 + 6 * count {
-                return Err(TRUNCATED);
-            }
-        }
         Ok(Table {
             scripts,
             features,
@@ -74,9 +63,12 @@ impl<'a> Table<'a> {
         find_record(self.scripts, tag)
     }
 
-    /// Script `index`. O(1).
+    /// Script `index`, one without language systems if it isn't there whole. O(1).
     pub fn script(&self, index: u16) -> Result<Script<'a>> {
-        record_data(self.scripts, index).map(|data| Script { data })
+        let data = record_data(self.scripts, index)?;
+        let size = 4 + 6 * usize::from(word(data, 2).unwrap_or(u16::MAX));
+        let data = data.get(..size).map_or(&[0; 4][..], |_| data);
+        Ok(Script { data })
     }
 
     pub fn feature_count(&self) -> u16 {
@@ -100,7 +92,7 @@ impl<'a> Table<'a> {
 
     /// The `FeatureVariations` table, if any.
     pub fn feature_variations(&self) -> Option<FeatureVariations<'a>> {
-        self.variations.map(|data| FeatureVariations { data })
+        self.variations
     }
 }
 
@@ -125,14 +117,15 @@ fn record_tag(list: &[u8], index: u16) -> Result<Tag> {
     Reader::at(list, 2 + 6 * usize::from(index))?.tag()
 }
 
-/// The table of record `index` of a tag-and-offset record list; for a
-/// null offset, the zeros HarfBuzz reads one as: a script without
+/// The table of record `index` of a tag-and-offset record list; for an
+/// offset that is null or leads outside, zeros: a script without
 /// language systems or a feature without lookups. O(1).
 fn record_data(list: &[u8], index: u16) -> Result<&[u8]> {
     if index >= u16_at(list, 0)? {
         return Err(Error::Malformed("record index past the list"));
     }
-    Ok(offset16(list, 2 + 6 * usize::from(index) + 4)?.unwrap_or(&[0; 4]))
+    let table = offset16(list, 2 + 6 * usize::from(index) + 4);
+    Ok(table.ok().flatten().unwrap_or(&[0; 4]))
 }
 
 /// A script table.
@@ -237,7 +230,7 @@ fn header(data: &[u8]) -> Option<(u16, u16, &[u8])> {
 pub fn coverage(data: &[u8], glyph: u16) -> Option<u16> {
     match header(data)? {
         (1, count, glyphs) => {
-            let glyphs = records::<2>(glyphs, count);
+            let glyphs = records::<2>(glyphs, count)?;
             let index = glyphs.partition_point(|&found| u16::from_be_bytes(found) < glyph);
             (word(glyphs.get(index)?, 0) == Some(glyph)).then_some(index as u16)
         }
@@ -250,16 +243,15 @@ pub fn coverage(data: &[u8], glyph: u16) -> Option<u16> {
     }
 }
 
-/// The first `count` records of `N` bytes, or those that are there. O(1).
-fn records<const N: usize>(data: &[u8], count: u16) -> &[[u8; N]] {
-    let records = data.as_chunks().0;
-    records.get(..count.into()).unwrap_or(records)
+/// The first `count` records of `N` bytes, if they are all there. O(1).
+fn records<const N: usize>(data: &[u8], count: u16) -> Option<&[[u8; N]]> {
+    Some(data.get(..N * usize::from(count))?.as_chunks().0)
 }
 
 /// The first glyph and the value of the one of the first `count` ranges of a
 /// coverage or class table that holds `glyph`. O(log n).
 fn range(ranges: &[u8], count: u16, glyph: u16) -> Option<(u16, u16)> {
-    let ranges = records::<6>(ranges, count);
+    let ranges = records::<6>(ranges, count)?;
     // Each begins behind the one before it, at least a glyph on.
     let most = glyph.checked_sub(word(ranges.first()?, 0)?)?;
     let mut left = ranges.get(..=usize::from(most)).unwrap_or(ranges);
@@ -276,47 +268,73 @@ fn range(ranges: &[u8], count: u16, glyph: u16) -> Option<(u16, u16)> {
     (glyph <= last).then_some((first, value))
 }
 
-/// Calls `add` with each range of glyphs a coverage table covers, first
-/// and last; nothing for a malformed table. O(n).
-pub fn coverage_ranges(data: &[u8], mut add: impl FnMut(u16, u16)) {
-    match u16_at(data, 0) {
-        Ok(1) => {
-            let count = u16_at(data, 2).unwrap_or(0);
-            for i in 0..usize::from(count) {
-                let Ok(glyph) = u16_at(data, 4 + 2 * i) else {
-                    return;
-                };
-                add(glyph, glyph);
+/// The first glyph that a coverage table covers and the last one. `None` if it
+/// covers none, or the table is malformed. O(1).
+pub fn coverage_span(data: &[u8]) -> Option<(u16, u16)> {
+    let (first, last) = match header(data)? {
+        (1, count, glyphs) => {
+            let glyphs = records::<2>(glyphs, count)?;
+            (word(glyphs.first()?, 0)?, word(glyphs.last()?, 0)?)
+        }
+        (2, count, ranges) => {
+            let ranges = records::<6>(ranges, count)?;
+            // One that runs backwards covers nothing, but those before it do.
+            let last = ranges.last()?;
+            let last = word(last, 0)?.max(word(last, 2)?);
+            (word(ranges.first()?, 0)?, last)
+        }
+        _ => return None,
+    };
+    (first <= last).then_some((first, last))
+}
+
+/// Calls `add` with the first glyph and the last of each range that a coverage
+/// table covers, if it lists no more than `most` ranges or glyphs. Whether it does.
+/// O(most).
+pub fn coverage_ranges(data: &[u8], most: u16, mut add: impl FnMut(u16, u16)) -> bool {
+    match header(data) {
+        Some((1, count, glyphs)) if count <= most => {
+            for &glyph in records(glyphs, count).unwrap_or(&[]) {
+                add(u16::from_be_bytes(glyph), u16::from_be_bytes(glyph));
             }
         }
-        Ok(2) => {
-            let count = u16_at(data, 2).unwrap_or(0);
-            for i in 0..usize::from(count) {
-                let at = 4 + 6 * i;
-                let (Ok(start), Ok(end)) = (u16_at(data, at), u16_at(data, at + 2)) else {
-                    return;
-                };
-                if start <= end {
-                    add(start, end);
+        Some((2, count, ranges)) if count <= most => {
+            for &[a, b, c, d, ..] in records::<6>(ranges, count).unwrap_or(&[]) {
+                let [first, last] = [[a, b], [c, d]].map(u16::from_be_bytes);
+                if first <= last {
+                    add(first, last);
                 }
             }
         }
-        _ => {}
+        _ => return false,
     }
+    true
 }
 
 /// The class of `glyph` in a class definition table, 0 when it has none
 /// or the table is malformed. O(log n).
 pub fn class(data: &[u8], glyph: u16) -> u16 {
     let class = match header(data) {
-        Some((1, first, classes)) => glyph
-            .checked_sub(first)
-            .filter(|&index| Some(index) < word(classes, 0))
-            .and_then(|index| word(classes, 2 + 2 * usize::from(index))),
+        Some((1, first, classes)) => glyph.checked_sub(first).and_then(|index| {
+            let classes = records::<2>(classes.get(2..)?, word(classes, 0)?)?;
+            word(classes.get(usize::from(index))?, 0)
+        }),
         Some((2, count, ranges)) => range(ranges, count, glyph).map(|(_, class)| class),
         _ => None,
     };
     class.unwrap_or(0)
+}
+
+/// Whether all that a class definition table counts is there, or it is of an
+/// unknown format, which gives every glyph class 0. O(1).
+fn is_whole(classes: &[u8]) -> bool {
+    let count = |at| word(classes, at).map(usize::from);
+    let size = match count(0) {
+        Some(1) => count(4).map(|glyphs| 6 + 2 * glyphs),
+        Some(2) => count(2).map(|ranges| 4 + 6 * ranges),
+        format => format.map(|_| 2),
+    };
+    size.is_some_and(|size| size <= classes.len())
 }
 
 /// A device or variation index table's adjustment, in font units, for
@@ -383,24 +401,39 @@ pub struct FeatureVariations<'a> {
 }
 
 impl<'a> FeatureVariations<'a> {
-    /// The index of the first record whose conditions all hold at the
-    /// normalized `coords`. O(r × c) for r records of c conditions.
-    pub fn find(&self, coords: &[i32]) -> Option<u32> {
-        let count = u32_at(self.data, 4).ok()?;
-        (0..count).find(|&i| self.matches(i, coords).unwrap_or(false))
+    /// The one at `offset` of `table`, `None` for a null offset, one of another
+    /// major version than 1, or a list of records that isn't there whole. O(1).
+    fn new(table: &'a [u8], offset: usize) -> Option<FeatureVariations<'a>> {
+        let data = table.get(offset..).filter(|_| offset != 0)?;
+        let count = u32_at(data, 4).ok()? as usize;
+        let whole = data.len() / 8 > count;
+        (whole && word(data, 0) == Some(1)).then_some(FeatureVariations { data })
     }
 
-    /// Whether record `record`'s conditions hold. O(c).
-    fn matches(&self, record: u32, coords: &[i32]) -> Result<bool> {
+    /// The index of the first record whose conditions all hold at the
+    /// normalized `coords`. One whose set of conditions isn't there whole
+    /// doesn't hold. O(conditions), of which it asks 1 for 2 bytes of the table and
+    /// 500 more, as records can share them.
+    pub fn find(&self, coords: &[i32]) -> Option<u32> {
+        let count = u32_at(self.data, 4).ok()?;
+        let mut left = self.data.len() / 2 + 500;
+        (0..count).find(|&i| self.matches(i, coords, &mut left).unwrap_or(false))
+    }
+
+    /// Whether record `record`'s conditions hold, of which `left` more may be
+    /// asked. O(c).
+    fn matches(&self, record: u32, coords: &[i32], left: &mut usize) -> Result<bool> {
         let at = 8 + 8 * record as usize;
         let set = match u32_at(self.data, at)? {
             0 => return Ok(true),
             offset => from(self.data, offset as usize)?,
         };
         let count = usize::from(u16_at(set, 0)?);
+        let conditions = super::slice(set, 2, 4 * count)?;
+        *left = left.checked_sub(count).ok_or(TRUNCATED)?;
         for i in 0..count {
             // A null condition holds, as in HarfBuzz.
-            let condition = match u32_at(set, 2 + 4 * i)? {
+            let condition = match u32_at(conditions, 4 * i)? {
                 0 => continue,
                 offset => from(set, offset as usize)?,
             };
@@ -432,14 +465,18 @@ impl<'a> FeatureVariations<'a> {
             Ok(offset) if offset != 0 => from(self.data, offset as usize).unwrap_or(&[]),
             _ => &[],
         };
-        let count = usize::from(u16_at(table, 4).unwrap_or(0));
-        (0..count).map_while(move |i| {
-            let at = 6 + 6 * i;
-            let alternate = match u32_at(table, at + 2).ok()? {
+        let count = u16_at(table, 4).unwrap_or(0);
+        let records = match (word(table, 0), table.get(6..)) {
+            (Some(1), Some(data)) => records::<6>(data, count),
+            _ => None,
+        };
+        records.unwrap_or(&[]).iter().map(|record| {
+            let &[a, b, offset @ ..] = record;
+            let alternate = match u32::from_be_bytes(offset) {
                 0 => Some(Feature { lookups: &[] }),
                 offset => from(table, offset as usize).and_then(Feature::new).ok(),
             };
-            Some((u16_at(table, at).ok()?, alternate))
+            (u16::from_be_bytes([a, b]), alternate)
         })
     }
 }
@@ -464,36 +501,24 @@ pub mod glyph_class {
 }
 
 impl<'a> Gdef<'a> {
-    /// The table in `data`, versions 1.0 to 1.3. O(1).
+    /// The table in `data`, versions 1.0 to 1.3. A part of it that isn't there
+    /// whole is as one with a null offset (T4). O(1).
     pub fn parse(data: &'a [u8]) -> Result<Gdef<'a>> {
-        let major = u16_at(data, 0)?;
-        let minor = u16_at(data, 2)?;
+        let (major, minor) = (u16_at(data, 0)?, u16_at(data, 2)?);
         if major != 1 {
             return Err(Error::Unsupported("GDEF version"));
         }
-        let classes = offset16(data, 4)?;
-        // A caret list past the table drops alone, not the table.
-        let lig_carets = offset16(data, 8).ok().flatten();
-        let mark_classes = offset16(data, 10)?;
-        let mark_sets = if minor >= 2 {
-            offset16(data, 12)?
-        } else {
-            None
-        };
-        let store = if minor >= 3 {
-            match u32_at(data, 14)? {
-                0 => None,
-                offset => Some(from(data, offset as usize)?),
-            }
-        } else {
-            None
-        };
+        let part = |at| offset16(data, at).ok().flatten();
+        let store = u32_at(data, 14).ok().filter(|&at| minor >= 3 && at != 0);
         Ok(Gdef {
-            classes,
-            lig_carets,
-            mark_classes,
-            mark_sets,
-            store,
+            classes: part(4).filter(|classes| is_whole(classes)),
+            lig_carets: part(8),
+            mark_classes: part(10),
+            mark_sets: part(12).filter(|sets| {
+                let size = |count| 4 + 4 * usize::from(count);
+                minor >= 2 && word(sets, 2).is_some_and(|count| size(count) <= sets.len())
+            }),
+            store: store.and_then(|at| from(data, at as usize).ok()),
         })
     }
 
@@ -670,29 +695,33 @@ pub mod tests {
         assert_eq!(coverage(&two, 25), Some(8));
         assert_eq!(coverage(&two, 13), None);
         assert_eq!(coverage(&[0, 3], 1), None);
-        let mut ranges = Vec::new();
-        coverage_ranges(&two, |a, b| ranges.push((a, b)));
-        assert_eq!(ranges, [(10, 12), (20, 29)]);
     }
 
     #[test]
-    fn a_glyph_that_a_coverage_in_any_order_finds_lies_in_its_ranges() {
-        // The shaper asks a subtable about no glyph outside of them.
-        for number in 0..5usize.pow(6) {
-            let digits: Vec<u16> = (0..6)
-                .map(|place| (number / 5usize.pow(place) % 5) as u16)
-                .collect();
-            let ranges: Vec<_> = digits.chunks(2).map(|ends| (ends[0], ends[1], 0)).collect();
-            for table in [coverage1(&digits), coverage2(&ranges)] {
-                let mut covered = 0u8;
-                coverage_ranges(&table, |first, last| {
-                    (first..=last).for_each(|glyph| covered |= 1 << glyph);
-                });
-                let found = (0..5).filter(|&glyph| coverage(&table, glyph).is_some());
-                let found = found.fold(0, |all, glyph| all | 1u8 << glyph);
-                assert_eq!(found & !covered, 0, "{table:?}");
-            }
-        }
+    fn a_span_goes_from_the_first_glyph_covered_to_the_last() {
+        assert_eq!(coverage_span(&coverage1(&[3, 7, 200])), Some((3, 200)));
+        assert_eq!(coverage_span(&coverage1(&[3])), Some((3, 3)));
+        let ranges = |ranges| coverage_span(&coverage2(ranges));
+        assert_eq!(ranges(&[(10, 12, 0), (20, 29, 3)]), Some((10, 29)));
+        // The last one runs backwards.
+        assert_eq!(ranges(&[(10, 12, 0), (20, 9, 3)]), Some((10, 20)));
+        // Out of order, or without any glyph, or of an unknown format.
+        assert_eq!(ranges(&[(10, 12, 0), (1, 2, 3)]), None);
+        assert_eq!(ranges(&[]), None);
+        let listed = |table: &[u8], most| {
+            let mut ranges = vec![];
+            let all = coverage_ranges(table, most, |first, last| ranges.push((first, last)));
+            all.then_some(ranges)
+        };
+        let table = coverage2(&[(10, 12, 0), (20, 9, 3), (20, 29, 3)]);
+        assert_eq!(listed(&table, 3), Some(vec![(10, 12), (20, 29)]));
+        assert_eq!(listed(&table, 2), None);
+        let table = coverage1(&[3, 7]);
+        assert_eq!(listed(&table, 2), Some(vec![(3, 3), (7, 7)]));
+        assert_eq!(listed(&table, 1), None);
+        assert_eq!(listed(&[0, 3, 0, 0], 1), None);
+        assert_eq!(coverage_span(&coverage1(&[])), None);
+        assert_eq!(coverage_span(&[0, 3, 0, 1, 0, 1]), None);
     }
 
     #[test]
@@ -734,23 +763,26 @@ pub mod tests {
     }
 
     #[test]
-    fn truncated_tables_give_what_they_have() {
-        // Five glyphs counted, four present.
-        let mut one = coverage1(&[3, 7, 9, 200, 300]);
-        one.truncate(one.len() - 2);
-        assert_eq!(coverage(&one, 3), Some(0));
-        assert_eq!(coverage(&one, 9), Some(2));
-        assert_eq!(coverage(&one, 200), Some(3));
-        assert_eq!(coverage(&one, 300), None);
-        // The last range lacks its value.
-        let mut two = classes2(&[(1, 4, 7), (9, 9, 2), (20, 30, 5)]);
-        two.truncate(two.len() - 2);
-        assert_eq!(class(&two, 2), 7);
-        assert_eq!(class(&two, 25), 0);
-        let mut cut = coverage2(&[(1, 4, 0), (9, 9, 4), (20, 30, 5)]);
-        cut.truncate(cut.len() - 3);
-        assert_eq!(coverage(&cut, 9), Some(4));
-        assert_eq!(coverage(&cut, 25), None);
+    fn tables_that_are_not_there_whole_have_nothing() {
+        let ranges = [(1, 4, 7), (9, 9, 2), (20, 30, 5)];
+        let mut classes1 = Bytes::default();
+        // As a coverage it would count 9 glyphs.
+        classes1.u16(1).u16(9).u16(3).u16(7).u16(2).u16(5);
+        for whole in [
+            coverage1(&[3, 7, 9]),
+            coverage2(&ranges),
+            classes1.0,
+            classes2(&ranges),
+        ] {
+            for end in 0..whole.len() {
+                let cut = &whole[..end];
+                assert_eq!(coverage_span(cut), None, "{whole:?} {end}");
+                for glyph in 0..31 {
+                    assert_eq!(coverage(cut, glyph), None, "{whole:?} {end}");
+                    assert_eq!(class(cut, glyph), 0, "{whole:?} {end}");
+                }
+            }
+        }
     }
 
     #[test]
