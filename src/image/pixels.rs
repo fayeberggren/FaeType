@@ -77,7 +77,7 @@ impl Block {
 
     /// Whether each value has the bits of `other`'s. O(1).
     #[inline(always)]
-    fn same(&self, other: &Block) -> bool {
+    pub fn same(&self, other: &Block) -> bool {
         let values = self.0.as_flattened().iter().zip(other.0.as_flattened());
         values.fold(0, |all, (a, b)| all | (a.to_bits() ^ b.to_bits())) == 0
     }

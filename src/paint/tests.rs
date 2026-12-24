@@ -2309,7 +2309,11 @@ fn drawn_in(rows: usize, ops: &[Op], area: Raster, space: Space) -> Vec<u32> {
         let mut emit = |band: &Plane<Block>| {
             for y in band.window().y0..band.window().y1 {
                 let row = band.row(y);
-                bits.extend((part.x0..part.x1).flat_map(|x| row.from(x).get(0).map(f32::to_bits)));
+                let pixel = |x: i32| {
+                    let block = row.from(x.div_euclid(LANES as i32), 0);
+                    block.get(x.rem_euclid(LANES as i32) as usize)
+                };
+                bits.extend((part.x0..part.x1).flat_map(|x| pixel(x).map(f32::to_bits)));
             }
         };
         draw(&plan, space, &mut Images::default(), &mut emit).unwrap();

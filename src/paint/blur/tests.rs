@@ -19,8 +19,12 @@ fn bounds(edges: [i32; 4]) -> Bounds {
 /// The pixels of `plane`, where each is, and its components.
 fn pixels(plane: &Plane<Block>, within: Bounds) -> Vec<([i32; 2], [f32; 4])> {
     let rows = (within.y0..within.y1).flat_map(|y| (within.x0..within.x1).map(move |x| [x, y]));
-    rows.map(|[x, y]| ([x, y], plane.row(y).from(x).get(0)))
-        .collect()
+    let lanes = LANES as i32;
+    let pixel = |[x, y]: [i32; 2]| {
+        let block = plane.row(y).from(x.div_euclid(lanes), 0);
+        ([x, y], block.get(x.rem_euclid(lanes) as usize))
+    };
+    rows.map(pixel).collect()
 }
 
 /// The pixels `ink` of `picture` blurred by `sigma` with `kernel`, over

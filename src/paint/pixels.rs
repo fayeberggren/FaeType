@@ -9,7 +9,6 @@ use std::ops::Range;
 
 use super::{Bounds, blend, blend::Mode};
 pub(super) use crate::image::pixels::{Block, Encode, Form, LANES, lanes};
-use crate::simd::{Kernel, Task};
 
 /// The coverage of eight neighbouring pixels, of 255.
 pub(super) type Cover = [u8; LANES];
@@ -23,6 +22,9 @@ pub(super) fn weights(cover: &Cover) -> [f32; LANES] {
     let cover = u64::from_le_bytes(*cover);
     lanes(|i| (cover >> (8 * i) & 255) as u32 as i32 as f32 / 255.0)
 }
+
+/// Eight transparent pixels.
+pub(super) const CLEAR: Block = Block([[0.0; LANES]; 4]);
 
 impl Block {
     /// Composites `source`, weighted by `cover`, source-over. O(1).
@@ -61,6 +63,24 @@ impl Block {
     }
 }
 
+/// Eight pixels' values.
+pub(super) trait Values: Copy + Default {
+    /// Makes them zeros. O(1).
+    fn clear(&mut self);
+}
+
+impl Values for Block {
+    fn clear(&mut self) {
+        self.0.as_flattened_mut().fill(0.0);
+    }
+}
+
+impl Values for Cover {
+    fn clear(&mut self) {
+        self.fill(0);
+    }
+}
+
 /// Values in blocks of eight over a window of device pixels, such as a
 /// layer's colour or a shape's coverage, zero everywhere else.
 #[derive(Clone, Debug, Default)]
@@ -71,7 +91,7 @@ pub(super) struct Plane<T> {
 }
 
 /// One row of a plane, or none of its values outside its window.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Row<'a, T> {
     window: Bounds,
     values: &'a [T],
@@ -103,7 +123,7 @@ pub(super) fn sides(bounds: &Bounds) -> [Cover; 2] {
     ]
 }
 
-impl<T: Copy + Default> Plane<T> {
+impl<T: Values> Plane<T> {
     /// Zeros over `window`. O(p) for its p pixels.
     pub fn new(window: Bounds) -> Plane<T> {
         let mut plane = Plane {
@@ -126,9 +146,10 @@ impl<T: Copy + Default> Plane<T> {
     /// pixels.
     pub fn reset(&mut self, window: Bounds) {
         self.window = window;
-        self.values.clear();
-        self.values
-            .resize(blocks(&window).len() * window.height(), T::default());
+        let count = blocks(&window).len() * window.height();
+        self.values.truncate(count);
+        self.values.iter_mut().for_each(T::clear);
+        self.values.resize(count, T::default());
     }
 
     pub fn window(&self) -> Bounds {
@@ -147,6 +168,12 @@ impl<T: Copy + Default> Plane<T> {
 
     pub fn values_mut(&mut self) -> &mut [T] {
         &mut self.values
+    }
+
+    /// Its rows and their ys, top to bottom. O(1), and for each.
+    pub fn rows_mut(&mut self) -> impl Iterator<Item = (i32, &mut [T])> {
+        let across = blocks(&self.window).len().max(1);
+        (self.window.y0..).zip(self.values.chunks_exact_mut(across))
     }
 
     /// The row at `y`. O(1).
@@ -181,7 +208,7 @@ impl<T: Copy + Default> Plane<T> {
     }
 }
 
-impl<'a, T: Copy + Default> Row<'a, T> {
+impl<'a, T: Values> Row<'a, T> {
     pub fn values(&self) -> &'a [T] {
         self.values
     }
@@ -192,64 +219,21 @@ impl<'a, T: Copy + Default> Row<'a, T> {
         let index = at.wrapping_sub(self.window.x0.div_euclid(LANES as i32)) as u32 as usize;
         self.values.get(index)
     }
-
-    /// The block `at`, zeros where the plane has none. O(1).
-    #[inline(always)]
-    pub fn block(&self, at: i32) -> T {
-        self.get(at).copied().unwrap_or_default()
-    }
 }
 
 impl Row<'_, Block> {
-    /// The eight pixels from `x` on, transparent outside the window. O(1).
+    /// The eight pixels that start after `skip` of the block `at`, transparent
+    /// outside the window. O(1).
     #[inline(always)]
-    pub fn from(&self, x: i32) -> Block {
-        let (at, skip) = (
-            x.div_euclid(LANES as i32),
-            x.rem_euclid(LANES as i32) as usize,
-        );
-        let mut block = self.block(at);
-        if skip > 0 {
-            for (values, next) in block.0.iter_mut().zip(self.block(at + 1).0) {
-                let both = [*values, next];
-                *values = lanes(|i| both.as_flattened()[skip + i]);
-            }
+    pub fn from(&self, at: i32, skip: usize) -> Block {
+        let block = self.get(at).unwrap_or(&CLEAR);
+        if skip == 0 {
+            return *block;
         }
-        block
-    }
-}
-
-impl Plane<Block> {
-    /// Sets each block to what `row` gives for its y, given the x of the
-    /// block's first pixel and the block, within the window. O(p) for its p
-    /// pixels.
-    pub fn map<F: Fn(i32, Block) -> Block>(&mut self, row: impl Fn(i32) -> F) {
-        Kernel::chosen().run(Map { plane: self, row });
-    }
-}
-
-/// [`Plane::map`]'s loop.
-struct Map<'a, R> {
-    plane: &'a mut Plane<Block>,
-    row: R,
-}
-
-impl<F: Fn(i32, Block) -> Block, R: Fn(i32) -> F> Task for Map<'_, R> {
-    #[inline(always)]
-    fn run(self) {
-        let window = self.plane.window;
-        let (across, sides) = (blocks(&window), sides(&window));
-        let rows = self.plane.values.chunks_exact_mut(across.len().max(1));
-        for (y, row) in (window.y0..).zip(rows) {
-            let color = (self.row)(y);
-            for (at, block) in across.clone().zip(&mut *row) {
-                *block = color(at * LANES as i32, *block);
-            }
-            for (at, side) in [0, row.len() - 1].into_iter().zip(sides) {
-                for values in &mut row[at].0 {
-                    *values = lanes(|i| if side[i] == 0 { 0.0 } else { values[i] });
-                }
-            }
-        }
+        let next = self.get(at + 1).unwrap_or(&CLEAR);
+        Block::of(|c| {
+            let both = [block.0[c], next.0[c]];
+            lanes(|i| both.as_flattened()[skip + i])
+        })
     }
 }

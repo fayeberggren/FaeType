@@ -36,10 +36,10 @@ use super::blend::Mode;
 use super::blur::{Blur, Pass};
 use super::canvas::Canvas;
 use super::gradient::convert;
-use super::pixels::{Block, Plane, worked};
+use super::pixels::{Block, LANES, Plane, Row, blocks, lanes, sides, worked};
 use super::plan::painted;
 use super::{Bounds, Color, Error, Pixel, Space, fraction, premultiply};
-use crate::simd::Kernel;
+use crate::simd::{Kernel, Task};
 
 /// A filter in device pixels.
 #[derive(Clone, Debug, PartialEq)]
@@ -309,14 +309,162 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    /// Its row at `y`, as the eight colours from each `x` on. O(1), and for
-    /// each eight.
-    fn row(&self, y: i32) -> impl Fn(i32) -> Block + '_ {
-        let row = self.plane.map(|plane| plane.row(y));
-        move |x| match &row {
-            Some(row) if self.alpha => row.from(x).map(|[.., a]| [0.0, 0.0, 0.0, a]),
-            Some(row) => row.from(x),
-            None => Block::default(),
+    /// Its row that lies at `y` once it is moved by `offset`, to read from the
+    /// block `first` of that on. O(1).
+    #[inline(always)]
+    fn row(&self, first: i32, y: i32, [dx, dy]: [i32; 2]) -> ReaderRow<'_> {
+        let x = (first * LANES as i32).saturating_sub(dx);
+        ReaderRow {
+            row: self
+                .plane
+                .map_or(Row::default(), |plane| plane.row(y.saturating_sub(dy))),
+            alpha: self.alpha,
+            first: x.div_euclid(LANES as i32),
+            skip: x.rem_euclid(LANES as i32) as usize,
+        }
+    }
+}
+
+/// A row of a [`Reader`]'s image, from a pixel on.
+#[derive(Clone, Copy, Debug)]
+struct ReaderRow<'a> {
+    row: Row<'a, Block>,
+    alpha: bool,
+    /// The block that holds the pixel, and the pixels of it before that.
+    first: i32,
+    skip: usize,
+}
+
+impl ReaderRow<'_> {
+    /// The eight colours `at` blocks further on. O(1).
+    #[inline(always)]
+    fn block(&self, at: i32) -> Block {
+        let mut block = self.row.from(self.first + at, self.skip);
+        if self.alpha {
+            block.0[..3].fill([0.0; LANES]);
+        }
+        block
+    }
+}
+
+/// What a primitive does to each pixel of its result.
+#[derive(Clone, Copy, Debug)]
+enum Point<'a> {
+    /// Adds the share of an image's pixel that lies so far left and above.
+    Add(Reader<'a>, [i32; 2], f32),
+    /// Makes it a colour.
+    Fill(Pixel),
+    /// Makes it the part of a colour that its alpha is.
+    Tint(Pixel),
+    /// Composites an image's onto it, source-over.
+    Under(Reader<'a>),
+    /// Composites it onto an image's.
+    Onto(Reader<'a>, Mode),
+    /// `feComposite`'s arithmetic operator of it and an image's.
+    Arithmetic(Reader<'a>, [f32; 4]),
+    /// Applies a colour matrix.
+    Matrix(&'a [f32; 20]),
+    /// Converts it from a space into another.
+    Convert(Space, Space),
+    /// Clamps the alpha to 0 to 1 and the colours to 0 to the alpha.
+    Clamp,
+}
+
+impl Point<'_> {
+    /// Does it to the pixels of `row`, whose blocks start with block `first` of
+    /// the row `y`. O(w) for the row's w pixels.
+    #[inline(always)]
+    fn run(self, row: &mut [Block], first: i32, y: i32) {
+        let blocks = (0..).zip(&mut *row);
+        match self {
+            Point::Add(image, offset, share) => {
+                let image = image.row(first, y, offset);
+                for (at, block) in blocks {
+                    let (moved, sum) = (image.block(at).0, block.0);
+                    *block = Block::of(|c| lanes(|i| sum[c][i] + moved[c][i] * share));
+                }
+            }
+            Point::Fill(color) => {
+                for (_, block) in blocks {
+                    *block = Block::splat(color);
+                }
+            }
+            Point::Tint(color) => {
+                for (_, block) in blocks {
+                    let alpha = block.0[3];
+                    *block = Block::of(|c| lanes(|i| color[c] * fraction(alpha[i])));
+                }
+            }
+            Point::Under(image) => {
+                let image = image.row(first, y, [0; 2]);
+                for (at, block) in blocks {
+                    *block = image.block(at).onto(block, Mode::SourceOver);
+                }
+            }
+            Point::Onto(image, mode) => {
+                let image = image.row(first, y, [0; 2]);
+                for (at, block) in blocks {
+                    *block = block.onto(&image.block(at), mode);
+                }
+            }
+            Point::Arithmetic(image, k) => {
+                let image = image.row(first, y, [0; 2]);
+                for (at, block) in blocks {
+                    *block = block.zip(&image.block(at), |s, d| arithmetic(k, s, d));
+                }
+            }
+            Point::Matrix(matrix) => {
+                for (_, block) in blocks {
+                    *block = block.map(|p| color_matrix(matrix, p));
+                }
+            }
+            Point::Convert(from, to) => {
+                // A block like the one before it is converted once with that.
+                let mut same = false;
+                for at in 0..row.len() {
+                    let next = row.get(at + 1).is_some_and(|next| next.same(&row[at]));
+                    if same {
+                        row[at] = row[at - 1];
+                    } else if !row[at].is_clear() {
+                        row[at] = convert(row[at], from, to);
+                    }
+                    same = next;
+                }
+            }
+            Point::Clamp => {
+                for (_, block) in blocks {
+                    let of = block.0;
+                    let alpha = lanes(|i| fraction(of[3][i]));
+                    let color = |c: usize| lanes(|i| fraction(of[c][i]).min(alpha[i]));
+                    *block = Block([color(0), color(1), color(2), alpha]);
+                }
+            }
+        }
+    }
+}
+
+/// Does each of `points` in turn to every pixel of `plane`. O(p n) for its p
+/// pixels and n points.
+struct Points<'a> {
+    plane: &'a mut Plane<Block>,
+    points: &'a [Point<'a>],
+}
+
+impl Task for Points<'_> {
+    #[inline(always)]
+    fn run(self) {
+        let window = self.plane.window();
+        let (first, sides) = (blocks(&window).start, sides(&window));
+        for (y, row) in self.plane.rows_mut() {
+            for point in self.points {
+                point.run(row, first, y);
+            }
+            // The blocks' pixels past the window.
+            for (at, side) in [0, row.len() - 1].into_iter().zip(sides) {
+                for values in &mut row[at].0 {
+                    *values = lanes(|i| if side[i] == 0 { 0.0 } else { values[i] });
+                }
+            }
         }
     }
 }
@@ -407,7 +555,7 @@ impl Canvas {
                 }
             }
             let target = spans.results[index];
-            let mut image = if target.is_empty() {
+            let image = if target.is_empty() {
                 Image {
                     plane: Plane::default(),
                     space: primitive.space,
@@ -426,16 +574,6 @@ impl Canvas {
                 self.work.spend(worked(&target).saturating_mul(count))?;
                 self.primitive(&mut images, index, target)?
             };
-            let clamped = |[r, g, b, a]: Pixel| {
-                let a = fraction(a);
-                [
-                    fraction(r).min(a),
-                    fraction(g).min(a),
-                    fraction(b).min(a),
-                    a,
-                ]
-            };
-            image.plane.map(|_| |_, block| block.map(clamped));
             images.held.push(Some(image));
             self.free(&mut images, index);
         }
@@ -450,9 +588,7 @@ impl Canvas {
         if image.space != space {
             self.work.spend(worked(&image.plane.window()))?;
             let from = std::mem::replace(&mut image.space, space);
-            image
-                .plane
-                .map(|_| move |_, block| convert(block, from, space));
+            run(&mut image.plane, &[Point::Convert(from, space)]);
         }
         Ok(())
     }
@@ -495,31 +631,12 @@ impl Canvas {
     /// for its p pixels.
     fn read(&mut self, reader: Reader, window: Bounds) -> Result<Plane<Block>, Error> {
         let mut plane = self.plane(window)?;
-        combine(&mut plane, reader, |_, p| p);
-        Ok(plane)
-    }
-
-    /// The colours of `reader` over `window` once moved by `offset`, their
-    /// bytes charged. O(p) for its p pixels.
-    fn moved(
-        &mut self,
-        reader: Reader,
-        offset: [f64; 2],
-        window: Bounds,
-    ) -> Result<Plane<Block>, Error> {
-        let mut plane = self.plane(window)?;
-        for ([dx, dy], share) in steps(offset) {
-            let add = move |sum: Pixel, p: Pixel| std::array::from_fn(|c| sum[c] + p[c] * share);
-            plane.map(|y| {
-                let row = reader.row(y.saturating_sub(dy));
-                move |x, sum| sum.zip(&row(x.saturating_sub(dx)), add)
-            });
-        }
+        run(&mut plane, &[Point::Add(reader, [0, 0], 1.0)]);
         Ok(plane)
     }
 
     /// The result of primitive `index` of `images`' filter over `target`,
-    /// before it is clamped. O(p) for each input over the p pixels.
+    /// clamped. O(p) for each input over the p pixels.
     fn primitive(
         &mut self,
         images: &mut Images,
@@ -535,9 +652,19 @@ impl Canvas {
             Kind::Flood { .. } => Space::Srgb,
             _ => primitive.space,
         };
-        let plane = match &primitive.kind {
-            Kind::Blur { input, sigma } => self.blur(images.reader(*input), *sigma, target)?,
-            Kind::Offset { input, offset } => self.moved(images.reader(*input), *offset, target)?,
+        let mut plane;
+        let mut points = Vec::new();
+        // What a drop shadow's points read, and its bytes.
+        let shadow;
+        let mut held = 0;
+        match &primitive.kind {
+            Kind::Blur { input, sigma } => {
+                plane = self.blur(images.reader(*input), *sigma, target)?;
+            }
+            Kind::Offset { input, offset } => {
+                plane = self.plane(target)?;
+                points.extend(moved(images.reader(*input), *offset));
+            }
             Kind::DropShadow {
                 input,
                 sigma,
@@ -550,63 +677,60 @@ impl Canvas {
                     alpha: true,
                     ..reader
                 };
-                let mut shadow = self.blur(alpha, *sigma, shadowed)?;
-                let flood = premultiply(*color, space);
-                shadow.map(|_| |_, block| block.map(|[.., a]| flood.map(|v| v * fraction(a))));
+                let mut blurred = self.blur(alpha, *sigma, shadowed)?;
+                run(&mut blurred, &[Point::Tint(premultiply(*color, space))]);
+                held = blurred.bytes();
+                shadow = blurred;
+                plane = self.plane(target)?;
                 let below = Reader {
                     plane: Some(&shadow),
                     alpha: false,
                 };
-                let mut plane = self.moved(below, *offset, target)?;
-                combine(&mut plane, reader, |below, p| {
-                    p.onto(&below, Mode::SourceOver)
-                });
-                self.release(shadow.bytes());
-                plane
+                points.extend(moved(below, *offset));
+                points.push(Point::Under(reader));
             }
             Kind::Flood { color } => {
-                let mut plane = self.plane(target)?;
-                let color = Block::splat(premultiply(*color, space));
-                plane.map(|_| move |_, _| color);
-                plane
+                plane = self.plane(target)?;
+                points.push(Point::Fill(premultiply(*color, space)));
             }
             Kind::Composite {
                 input,
                 input2,
                 operator,
             } => {
-                let mut plane = self.own(images, index, *input, target)?;
-                combine(&mut plane, images.reader(*input2), |s, d| match operator {
-                    Operator::Mode(mode) => s.onto(&d, *mode),
-                    Operator::Arithmetic(k) => s.zip(&d, |s, d| arithmetic(*k, s, d)),
+                plane = self.own(images, index, *input, target)?;
+                let below = images.reader(*input2);
+                points.push(match operator {
+                    Operator::Mode(mode) => Point::Onto(below, *mode),
+                    Operator::Arithmetic(k) => Point::Arithmetic(below, *k),
                 });
-                plane
             }
             Kind::Merge { inputs } => {
-                let mut plane = self.plane(target)?;
-                for input in inputs {
-                    let over = |d, s: Block| s.onto(&d, Mode::SourceOver);
-                    combine(&mut plane, images.reader(*input), over);
-                }
-                plane
+                plane = self.plane(target)?;
+                points.extend(
+                    inputs
+                        .iter()
+                        .map(|input| Point::Under(images.reader(*input))),
+                );
             }
             Kind::ColorMatrix { input, matrix } => {
-                let mut plane = self.own(images, index, *input, target)?;
-                plane.map(|_| |_, block| block.map(|p| color_matrix(matrix, p)));
-                plane
+                plane = self.own(images, index, *input, target)?;
+                points.push(Point::Matrix(matrix));
             }
             Kind::Blend {
                 input,
                 input2,
                 mode,
             } => {
-                let mut plane = self.own(images, index, *input, target)?;
-                combine(&mut plane, images.reader(*input2), |s, d| s.onto(&d, *mode));
-                plane
+                plane = self.own(images, index, *input, target)?;
+                points.push(Point::Onto(images.reader(*input2), *mode));
             }
-            Kind::Pass { input } => self.own(images, index, *input, target)?,
-            Kind::Transparent => Plane::default(),
-        };
+            Kind::Pass { input } => plane = self.own(images, index, *input, target)?,
+            Kind::Transparent => plane = Plane::default(),
+        }
+        points.push(Point::Clamp);
+        run(&mut plane, &points);
+        self.release(held);
         Ok(Image { plane, space })
     }
 
@@ -643,14 +767,15 @@ impl Canvas {
     }
 }
 
-/// Sets each block of `plane` to `mix` of it and of `reader`'s there. O(p)
-/// for its p pixels.
-fn combine(plane: &mut Plane<Block>, reader: Reader, mix: impl Fn(Block, Block) -> Block) {
-    let mix = &mix;
-    plane.map(|y| {
-        let row = reader.row(y);
-        move |x, block| mix(block, row(x))
-    });
+/// Does each of `points` in turn to every pixel of `plane`. O(p n) for its p
+/// pixels and n points.
+fn run(plane: &mut Plane<Block>, points: &[Point]) {
+    Kernel::chosen().run(Points { plane, points });
+}
+
+/// What adds the pixels of `reader` moved by `offset`. O(1).
+fn moved(reader: Reader<'_>, offset: [f64; 2]) -> impl Iterator<Item = Point<'_>> {
+    steps(offset).map(move |(by, share)| Point::Add(reader, by, share))
 }
 
 /// The whole offsets next to `offset`, two along an axis on which it lies
@@ -698,6 +823,7 @@ pub(crate) fn inputs(kind: &Kind) -> Vec<Input> {
 
 /// feComposite's arithmetic operator on premultiplied colours, each
 /// component clamped to 0 to 1 and the colour to the alpha. O(1).
+#[inline(always)]
 fn arithmetic(k: [f32; 4], i1: [f32; 4], i2: [f32; 4]) -> [f32; 4] {
     let mut out: [f32; 4] = std::array::from_fn(|c| {
         fraction(k[0] * i1[c] * i2[c] + k[1] * i1[c] + k[2] * i2[c] + k[3])
@@ -710,6 +836,7 @@ fn arithmetic(k: [f32; 4], i1: [f32; 4], i2: [f32; 4]) -> [f32; 4] {
 
 /// `matrix` applied to the unpremultiplied colour of `p`, each component
 /// clamped to 0 to 1, premultiplied again. O(1).
+#[inline(always)]
 fn color_matrix(m: &[f32; 20], p: [f32; 4]) -> [f32; 4] {
     let a = p[3];
     let c = if a > 0.0 {

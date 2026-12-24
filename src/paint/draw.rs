@@ -5,7 +5,7 @@
 use super::blend::Mode;
 use super::canvas::{Canvas, Layer};
 use super::gradient::Shader;
-use super::pixels::{self, Block, Cover, LANES, Plane, lanes};
+use super::pixels::{self, Block, CLEAR, Cover, LANES, Plane, lanes};
 use super::plan::{Plan, Step};
 use super::{BAND, Bounds, Error, Images, MaskKind, Pixel, Shape, Space, fraction};
 use crate::raster::cells::Rasterizer;
@@ -180,9 +180,6 @@ impl Task for Fill<'_> {
         }
     }
 }
-
-/// Eight transparent pixels.
-const CLEAR: Block = Block([[0.0; LANES]; 4]);
 
 /// Composites the pixels `region` of `content` onto `plane` under `mode`
 /// and `opacity`, limited by `cover` and the mask. O(p) for its p pixels.
