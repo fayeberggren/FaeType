@@ -116,7 +116,8 @@ impl Pairs {
     fn join(&mut self, glyphs: &mut [Vec<u32>]) {
         // By a pair's hash, how often it occurs, and then the symbol it became.
         // Pairs that meet are counted together, and all but one of them wait.
-        let bits = glyphs.iter().map(Vec::len).sum::<usize>().max(2).ilog2();
+        let mut many = glyphs.iter().map(Vec::len).sum::<usize>();
+        let bits = many.max(2).ilog2();
         let mut table = vec![0u32; 1 << bits];
         let slot = |[a, b]: [u32; 2]| {
             let hash = (u64::from(a).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b))
@@ -130,7 +131,7 @@ impl Pairs {
                     table[slot([pair[0], pair[1] & !ALONE])] += 1;
                 }
             }
-            let (known, mut left) = (self.list.len(), 0);
+            let mut left = 0;
             for symbols in &mut *glyphs {
                 // The pair at a place, its slot, and its count.
                 let look = |symbols: &[u32], table: &[u32], list: &[Pair], at: usize| match symbols
@@ -171,10 +172,11 @@ impl Pairs {
                 }
                 left += end;
             }
-            // What little is left is not worth another round.
-            if self.list.len() - known <= left / 1024 {
+            // The little that goes is not worth another round.
+            if many - left <= left / 256 {
                 break;
             }
+            many = left;
         }
     }
 
@@ -561,6 +563,16 @@ mod tests {
             let [made, plain] = check(&glyphs, &[], cff2);
             assert!(5 * made < plain, "{made} of {plain}");
         }
+    }
+
+    #[test]
+    fn what_repeats_within_itself_is_written_once() {
+        // As the boxes that a glyph of a pixel font has in rows.
+        let glyphs: Vec<Vec<u32>> = (0..40)
+            .map(|glyph| (0..1000 + glyph).flat_map(|_| stretch(1, 5)).collect())
+            .collect();
+        let [made, plain] = check(&glyphs, &[], false);
+        assert!(500 * made < plain, "{made} of {plain}");
     }
 
     #[test]
