@@ -7,6 +7,7 @@ use std::iter::once;
 use std::ops::Range;
 use std::sync::OnceLock;
 
+use super::compare::numbers;
 use super::sieve::Sieve;
 use super::tags::{self, digits_without_letters, language_tags, tags_of};
 use super::{
@@ -635,21 +636,20 @@ impl Recipe {
     /// Adds the entries of `GSUB` with the steps between its stages, or those of
     /// `GPOS`. O(settings of the features named + subtables).
     fn enter(&mut self, layout: Layout, named: &[Named], wants: &[Want]) {
-        let (mut rest, mut room) = (named, layout.room());
+        let mut room = layout.room();
         let last = if layout.positions {
             0
         } else {
             last_stage(self.part)
         };
         // The lists stay as long as the face, so they get their size at once.
-        let lookups = || named.chunk_by(|one, next| one.1 == next.1);
-        self.entries.reserve_exact(lookups().count());
-        let sizes = lookups().filter_map(|one| Some(layout.lookup(one[0].1)?.len()));
+        let lookups = named.chunk_by(|one, next| (one.0, one.1) == (next.0, next.1));
+        self.entries.reserve_exact(lookups.clone().count());
+        let sizes = lookups.clone().map(|one| layout.length(one[0].1));
         self.subtables.reserve_exact(sizes.sum::<usize>().min(room));
+        let mut lookups = lookups.peekable();
         for stage in 0..=last {
-            let (now, later) = rest.split_at(rest.partition_point(|its| its.0 == stage));
-            rest = later;
-            for one in now.chunk_by(|one, next| one.1 == next.1) {
+            while let Some(one) = lookups.next_if(|one| one[0].0 == stage) {
                 let wants = one.iter().map(|its| &wants[its.2 as usize]);
                 self.add(layout, one[0].1, wants, &mut room);
             }
@@ -679,15 +679,16 @@ impl Recipe {
         let lookup = layout.lookup(number)?;
         *room = room.checked_sub(lookup.len())?;
         let first = self.subtables.len();
-        self.subtables.extend(lookup.subtables().flatten());
-        let subtables = &mut self.subtables[first..];
-        let adjusts = |its: &Subtable| its.kind == 2 && !its.has_second(layout.data);
         let mut sieve = Sieve::default();
-        for subtable in subtables.iter_mut() {
-            let glyphs = subtable.sieve(layout.data);
-            subtable.glyphs = glyphs.narrow();
-            sieve.add_all(&glyphs);
+        for offset in numbers(lookup.offsets) {
+            let before = self.subtables[first..].last();
+            if let Some((subtable, glyphs)) = lookup.subtable(offset, before, Some(64)) {
+                sieve.add_all(&glyphs);
+                self.subtables.push(subtable);
+            }
         }
+        let subtables = &self.subtables[first..];
+        let adjusts = |its: &Subtable| its.kind == 2 && !its.has_second(layout.data);
         Some(Entry {
             lookup: number,
             flags: lookup.flags,

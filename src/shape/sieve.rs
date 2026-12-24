@@ -20,13 +20,20 @@ impl Sieve {
     }
 
     /// Adds the glyphs from `first` to `last`, which isn't before it. O(1).
-    pub fn add_range(&mut self, first: u16, last: u16) {
+    #[inline(always)]
+    pub fn add_range(&mut self, mut first: u16, last: u16) {
+        if first == last {
+            return self.add(first, true);
+        }
         // Behind 256 glyphs come the same bits again.
         let last = last.min(first.saturating_add(255));
-        for word in first >> 6..=last >> 6 {
-            let start = first.max(word << 6);
-            let end = last.min(word << 6 | 63);
-            self.0[usize::from(word & 3)] |= u64::MAX >> (63 - (end - start)) << (start & 63);
+        loop {
+            let end = last.min(first | 63);
+            self.0[usize::from(first >> 6 & 3)] |= u64::MAX >> (63 - (end - first)) << (first & 63);
+            if end == last {
+                return;
+            }
+            first = end + 1;
         }
     }
 

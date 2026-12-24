@@ -174,10 +174,20 @@ fn a_sieve_holds_every_glyph_covered() {
         for covered in [coverage1(&glyphs), coverage2(&each)] {
             let data = with(1, vec![table![1, covered, 1].into()]);
             let (data, positions) = (&data[..], false);
-            let lookup = Layout { data, positions }.lookup(0);
-            let subtable = lookup.and_then(|its| its.subtables().next().flatten());
-            let sieve = subtable.expect("a sound one").sieve(data);
+            let lookup = Layout { data, positions }.lookup(0).expect("a lookup");
+            let offset = number(lookup.offsets, 0).expect("a subtable");
+            let read = |before| {
+                lookup
+                    .subtable(offset, before, Some(64))
+                    .expect("a sound one")
+            };
+            let (subtable, sieve) = read(None);
             assert!(glyphs.iter().all(|&glyph| sieve.may_hold(glyph)), "{count}");
+            assert_eq!(subtable.glyphs, sieve.narrow());
+            // Behind one with the same coverage it isn't read again.
+            let (again, none) = read(Some(&subtable));
+            let span = |its: &Subtable| (its.first, its.last, its.glyphs);
+            assert_eq!((span(&again), none), (span(&subtable), Sieve::default()));
         }
     }
 }

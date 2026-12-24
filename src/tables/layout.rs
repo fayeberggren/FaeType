@@ -268,47 +268,43 @@ fn range(ranges: &[u8], count: u16, glyph: u16) -> Option<(u16, u16)> {
     (glyph <= last).then_some((first, value))
 }
 
-/// The first glyph that a coverage table covers and the last one. `None` if it
-/// covers none, or the table is malformed. O(1).
-pub fn coverage_span(data: &[u8]) -> Option<(u16, u16)> {
-    let (first, last) = match header(data)? {
-        (1, count, glyphs) => {
-            let glyphs = records::<2>(glyphs, count)?;
-            (word(glyphs.first()?, 0)?, word(glyphs.last()?, 0)?)
-        }
-        (2, count, ranges) => {
-            let ranges = records::<6>(ranges, count)?;
-            // One that runs backwards covers nothing, but those before it do.
-            let last = ranges.last()?;
-            let last = word(last, 0)?.max(word(last, 2)?);
-            (word(ranges.first()?, 0)?, last)
-        }
-        _ => return None,
-    };
-    (first <= last).then_some((first, last))
-}
-
-/// Calls `add` with the first glyph and the last of each range that a coverage
-/// table covers, if it lists no more than `most` ranges or glyphs. Whether it does.
-/// O(most).
-pub fn coverage_ranges(data: &[u8], most: u16, mut add: impl FnMut(u16, u16)) -> bool {
-    match header(data) {
-        Some((1, count, glyphs)) if count <= most => {
-            for &glyph in records(glyphs, count).unwrap_or(&[]) {
-                add(u16::from_be_bytes(glyph), u16::from_be_bytes(glyph));
+/// The first glyph that a coverage table covers and the last one, `None` if it covers
+/// none or the table is malformed. Calls `add` with those of each range that it lists,
+/// or of the whole if it lists more than `most` ranges or glyphs. O(most).
+#[inline(always)]
+pub fn coverage_ranges(
+    data: &[u8],
+    most: u16,
+    mut add: impl FnMut(u16, u16),
+) -> Option<(u16, u16)> {
+    let (format, count, listed) = header(data)?;
+    let number = u16::from_be_bytes;
+    let (first, last) = match format {
+        1 => {
+            let glyphs = records::<2>(listed, count)?;
+            if count <= most {
+                glyphs.iter().for_each(|&its| add(number(its), number(its)));
             }
+            (number(*glyphs.first()?), number(*glyphs.last()?))
         }
-        Some((2, count, ranges)) if count <= most => {
-            for &[a, b, c, d, ..] in records::<6>(ranges, count).unwrap_or(&[]) {
-                let [first, last] = [[a, b], [c, d]].map(u16::from_be_bytes);
+        2 => {
+            let ranges = records::<6>(listed, count)?;
+            let ends = |&[a, b, c, d, ..]: &[u8; 6]| [number([a, b]), number([c, d])];
+            for [first, last] in ranges.iter().take_while(|_| count <= most).map(ends) {
                 if first <= last {
                     add(first, last);
                 }
             }
+            // One that runs backwards covers nothing, but those before it do.
+            let [first, last] = ends(ranges.last()?);
+            (ends(ranges.first()?)[0], last.max(first))
         }
-        _ => return false,
+        _ => return None,
+    };
+    if count > most && first <= last {
+        add(first, last);
     }
-    true
+    (first <= last).then_some((first, last))
 }
 
 /// The class of `glyph` in a class definition table, 0 when it has none
@@ -704,29 +700,29 @@ pub mod tests {
 
     #[test]
     fn a_span_goes_from_the_first_glyph_covered_to_the_last() {
-        assert_eq!(coverage_span(&coverage1(&[3, 7, 200])), Some((3, 200)));
-        assert_eq!(coverage_span(&coverage1(&[3])), Some((3, 3)));
-        let ranges = |ranges| coverage_span(&coverage2(ranges));
-        assert_eq!(ranges(&[(10, 12, 0), (20, 29, 3)]), Some((10, 29)));
-        // The last one runs backwards.
-        assert_eq!(ranges(&[(10, 12, 0), (20, 9, 3)]), Some((10, 20)));
-        // Out of order, or without any glyph, or of an unknown format.
-        assert_eq!(ranges(&[(10, 12, 0), (1, 2, 3)]), None);
-        assert_eq!(ranges(&[]), None);
         let listed = |table: &[u8], most| {
             let mut ranges = vec![];
-            let all = coverage_ranges(table, most, |first, last| ranges.push((first, last)));
-            all.then_some(ranges)
+            let span = coverage_ranges(table, most, |first, last| ranges.push((first, last)));
+            (span, ranges)
         };
+        let table = coverage1(&[3, 7, 200]);
+        let each = vec![(3, 3), (7, 7), (200, 200)];
+        assert_eq!(listed(&table, 3), (Some((3, 200)), each));
+        assert_eq!(listed(&table, 2), (Some((3, 200)), vec![(3, 200)]));
+        assert_eq!(listed(&coverage1(&[3]), 0), (Some((3, 3)), vec![(3, 3)]));
         let table = coverage2(&[(10, 12, 0), (20, 9, 3), (20, 29, 3)]);
-        assert_eq!(listed(&table, 3), Some(vec![(10, 12), (20, 29)]));
-        assert_eq!(listed(&table, 2), None);
-        let table = coverage1(&[3, 7]);
-        assert_eq!(listed(&table, 2), Some(vec![(3, 3), (7, 7)]));
-        assert_eq!(listed(&table, 1), None);
-        assert_eq!(listed(&[0, 3, 0, 0], 1), None);
-        assert_eq!(coverage_span(&coverage1(&[])), None);
-        assert_eq!(coverage_span(&[0, 3, 0, 1, 0, 1]), None);
+        assert_eq!(
+            listed(&table, 3),
+            (Some((10, 29)), vec![(10, 12), (20, 29)])
+        );
+        assert_eq!(listed(&table, 2), (Some((10, 29)), vec![(10, 29)]));
+        // The last one runs backwards.
+        let span = |ranges| listed(&coverage2(ranges), 0).0;
+        assert_eq!(span(&[(10, 12, 0), (20, 9, 3)]), Some((10, 20)));
+        // Out of order, or without any glyph, or of an unknown format.
+        assert_eq!(span(&[(10, 12, 0), (1, 2, 3)]), None);
+        assert_eq!([span(&[]), listed(&coverage1(&[]), 1).0], [None; 2]);
+        assert_eq!(listed(&[0, 3, 0, 1, 0, 1], 1), (None, vec![]));
     }
 
     #[test]
@@ -781,7 +777,7 @@ pub mod tests {
         ] {
             for end in 0..whole.len() {
                 let cut = &whole[..end];
-                assert_eq!(coverage_span(cut), None, "{whole:?} {end}");
+                assert_eq!(coverage_ranges(cut, 9, |_, _| ()), None, "{whole:?} {end}");
                 for glyph in 0..31 {
                     assert_eq!(coverage(cut, glyph), None, "{whole:?} {end}");
                     assert_eq!(class(cut, glyph), 0, "{whole:?} {end}");

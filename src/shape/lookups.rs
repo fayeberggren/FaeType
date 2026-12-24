@@ -5,11 +5,11 @@
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use super::apple::Morx;
-use super::compare::{array, number};
+use super::compare::{array, count, number, numbers};
 use super::position::width;
 use super::sieve::Sieve;
 use super::{Checked, Layout, Lookup, Saw, Subtable};
-use crate::tables::layout::{Table, coverage, coverage_ranges, coverage_span, flag};
+use crate::tables::layout::{Table, coverage, coverage_ranges, flag};
 use crate::tables::{Font, Tag, from, long, slice, word};
 
 impl Checked {
@@ -56,6 +56,14 @@ impl<'a> Layout<'a> {
         self.lookup_at(list, self::number(offsets, number.into())?)
     }
 
+    /// How many subtables lookup `number` names. O(1).
+    pub fn length(self, number: u16) -> usize {
+        let at = self.list().and_then(|(list, offsets)| {
+            Some(list + usize::from(self::number(offsets, number.into())?))
+        });
+        at.map_or(0, |at| count(self.data, at + 4))
+    }
+
     fn lookup_at(self, list: usize, offset: u16) -> Option<Lookup<'a>> {
         let at = list + usize::from(offset);
         let data = from(self.data, at).ok().filter(|_| offset != 0)?;
@@ -96,9 +104,11 @@ impl<'a> Layout<'a> {
         if self.positions { 9 } else { 7 }
     }
 
-    /// The subtable at `at` of a lookup of type `kind`. `None` if it isn't there
-    /// whole, or begins at no glyph (T2, T3). O(1).
-    fn subtable(self, mut kind: u16, mut at: usize) -> Option<Subtable> {
+    /// The type of the subtable at `at` of a lookup of type `kind`, for an extension the
+    /// one that it leads to, where that stands, and the offset of its coverage. `None` if
+    /// it isn't there whole (T2, T3). O(1).
+    #[inline(always)]
+    fn subtable(self, mut kind: u16, mut at: usize) -> Option<(u8, u32, u16)> {
         if kind == self.extension() {
             let offset = long(self.data, at + 4).filter(|&offset| offset != 0)?;
             if word(self.data, at)? != 1 {
@@ -107,19 +117,10 @@ impl<'a> Layout<'a> {
             kind = word(self.data, at + 2)?;
             at = at.checked_add(offset as usize)?;
         }
-        let data = from(self.data, at).ok()?;
+        let data = self.data.get(at..)?;
         let (names, size) = extent(data, kind, self.positions)?;
-        let offset = word(data, names).filter(|&offset| offset != 0 && size <= data.len())?;
-        let (first, last) = coverage_span(from(data, offset.into()).ok()?)?;
-        Some(Subtable {
-            at: u32::try_from(at).ok()?,
-            coverage: offset,
-            first,
-            last,
-            glyphs: u64::MAX,
-            kind: kind as u8,
-            near: Near::default(),
-        })
+        let coverage = word(data, names).filter(|&offset| offset != 0 && size <= data.len())?;
+        Some((kind as u8, u32::try_from(at).ok()?, coverage))
     }
 }
 
@@ -169,13 +170,53 @@ impl<'a> Lookup<'a> {
         self.offsets.len() / 2
     }
 
-    /// Those in their order, `None` for one that begins at no glyph. O(1) each.
+    /// Those in their order, `None` for one that begins at no glyph, to be asked for one
+    /// glyph each. O(1) each.
     pub fn subtables(self) -> impl Iterator<Item = Option<Subtable>> + 'a {
-        let offsets = self.offsets.chunks_exact(2);
-        offsets.map(move |offset| {
-            let offset = word(offset, 0).filter(|&offset| offset != 0)?;
-            (self.layout).subtable(self.kind, self.at + usize::from(offset))
-        })
+        let read = move |offset| Some(self.subtable(offset, None, None)?.0);
+        numbers(self.offsets).map(read)
+    }
+
+    /// The one at `offset`, and its glyphs: they and maybe others, all between the first
+    /// and the last if its coverage lists more than `most`, or none if they don't matter.
+    /// The one `before` it in the lookup often has the same. `None` if it begins at no
+    /// glyph. O(most).
+    #[inline(always)]
+    pub fn subtable(
+        &self,
+        offset: u16,
+        before: Option<&Subtable>,
+        most: Option<u16>,
+    ) -> Option<(Subtable, Sieve)> {
+        let at = Some(self.at + usize::from(offset)).filter(|_| offset != 0)?;
+        let (kind, at, coverage) = self.layout.subtable(self.kind, at)?;
+        let covered = |its: &Subtable| its.at as usize + usize::from(its.coverage);
+        let mut its = Subtable {
+            at,
+            coverage,
+            first: 0,
+            last: 0,
+            glyphs: 0,
+            kind,
+            near: Near::default(),
+        };
+        let mut sieve = Sieve::default();
+        match before.filter(|before| covered(before) == covered(&its)) {
+            Some(before) => {
+                (its.first, its.last, its.glyphs) = (before.first, before.last, before.glyphs)
+            }
+            None => {
+                let covered = self.layout.data.get(covered(&its)..)?;
+                let add = |first, last| {
+                    if most.is_some() {
+                        sieve.add_range(first, last);
+                    }
+                };
+                (its.first, its.last) = coverage_ranges(covered, most.unwrap_or(0), add)?;
+                its.glyphs = sieve.narrow();
+            }
+        }
+        Some((its, sieve))
     }
 }
 
@@ -215,7 +256,8 @@ impl Near {
             let others = u32::from(last - first).min(31);
             may |= (u32::MAX >> (31 - others)).rotate_left(first.into());
         };
-        let learnt = match failed == 1 && coverage_ranges(coverage, 24, add) {
+        let learnt = match failed == 1 && coverage_ranges(coverage, 24, add).is_some() {
+            true if may == u32::MAX => 0,
             true if before => !may | Near::BEFORE,
             true => !may & !Near::BEFORE,
             false => 0,
@@ -254,18 +296,6 @@ impl Subtable {
     /// Whether `glyph` lies between the first glyph that it begins at and the last.
     pub fn spans(&self, glyph: u16) -> bool {
         (self.first..=self.last).contains(&glyph)
-    }
-
-    /// The glyphs that it begins at, and others: all between its first and its last
-    /// one if its coverage lists more than 64. O(1).
-    pub fn sieve(&self, table: &[u8]) -> Sieve {
-        let mut sieve = Sieve::default();
-        let at = self.at as usize + usize::from(self.coverage);
-        let coverage = table.get(at..).unwrap_or(&[]);
-        if !coverage_ranges(coverage, 64, |first, last| sieve.add_range(first, last)) {
-            sieve.add_range(self.first, self.last);
-        }
-        sieve
     }
 
     /// Whether it is a pair subtable that has values for the second glyph too.
