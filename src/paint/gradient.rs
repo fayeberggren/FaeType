@@ -33,7 +33,7 @@
 use std::array::from_fn;
 use std::sync::Arc;
 
-use super::pixels::{Block, Cover, LANES, Plane, blocks, lanes, weights};
+use super::pixels::{Block, CENTERS, Cover, LANES, Plane, blocks, lanes, weights};
 use super::texture::Texture;
 use super::{Affine, Bounds, Color, Image, Paint, Pixel, Space, fraction, invert};
 use crate::image::color::{decode, encode};
@@ -541,9 +541,6 @@ impl Shader {
         }
     }
 }
-
-/// Where the centres of a block's pixels lie from its left side.
-const CENTERS: [f64; LANES] = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5];
 
 /// Where on its colour line a gradient has the colours of points.
 trait Offsets {

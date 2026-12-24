@@ -14,6 +14,9 @@ use crate::simd::{Kernel, Task};
 /// The coverage of eight neighbouring pixels, of 255.
 pub(super) type Cover = [u8; LANES];
 
+/// Where the centres of a block's pixels lie from its left side.
+pub(super) const CENTERS: [f64; LANES] = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5];
+
 /// The shares that coverage of 255 is. O(1).
 #[inline(always)]
 pub(super) fn weights(cover: &Cover) -> [f32; LANES] {

@@ -1279,11 +1279,14 @@ fn a_shape_resolves_only_the_rows_its_layer_holds() {
 #[test]
 fn each_paint_and_mode_counts_what_it_costs() {
     let solid = Paint::Solid([1.0; 4]);
-    let image = Paint::Image(ImagePaint {
-        image: texture(1, 1, &[255; 4]),
-        transform: IDENTITY,
-        extend: Extend::Pad,
-    });
+    let image = |transform| {
+        Paint::Image(ImagePaint {
+            image: texture(1, 1, &[255; 4]),
+            transform,
+            extend: Extend::Pad,
+        })
+    };
+    let turned = image([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]);
     let line = |stops: usize, extend| ColorLine {
         stops: (0..stops)
             .map(|i| Stop {
@@ -1322,7 +1325,8 @@ fn each_paint_and_mode_counts_what_it_costs() {
         (linear(254, Extend::Pad), 3),
         (linear(2, Extend::Repeat), 2),
         (sweep, 3),
-        (image.clone(), 8),
+        (image(IDENTITY), 1),
+        (turned.clone(), 8),
     ] {
         assert_eq!(of(&[fill(paint.clone())]), each * 32, "{paint:?}");
     }
@@ -1330,7 +1334,7 @@ fn each_paint_and_mode_counts_what_it_costs() {
     // eight pixels of each block that holds some of it.
     let bar = rectangle(0.0, 0.0, 1.0, 4.0);
     let walk = bar.walk(&bar.pixels());
-    for (paint, each) in [(solid.clone(), 1), (linear(2, Extend::Pad), 1), (image, 8)] {
+    for (paint, each) in [(solid.clone(), 1), (linear(2, Extend::Pad), 1), (turned, 8)] {
         let shaped = Op::Fill {
             shape: Some(bar.clone()),
             paint,
