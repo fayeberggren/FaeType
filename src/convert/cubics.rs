@@ -155,7 +155,9 @@ impl Contour {
         let mut lengths = [0.0; 2];
         for (layer, points) in self.points.iter().enumerate() {
             let steps = [from, from + 1, to, to + 1].map(|at| minus(points[at + 1], points[at]));
-            let level = (0..2).any(|axis| steps[1][axis] + steps[2][axis] == 0.0);
+            // Whether the curve is level on either side, however little it slants on
+            // the other.
+            let level = (0..2).any(|axis| steps[1][axis] * steps[2][axis] <= 0.0);
             // One that turns by a right angle or more may swing out between the
             // places compared.
             let back = steps.windows(2).any(|pair| dot(pair[0], pair[1]) <= 0.0);
@@ -549,8 +551,8 @@ mod tests {
                 .filter(|verb| **verb == Verb::Cubic)
                 .count()
         };
-        // An arch over an extreme, a corner, a wave of two sharp turns, and a
-        // point that others share.
+        // An arch over an extreme, one a unit off level after it, a corner, a wave
+        // of two sharp turns, and a point that others share.
         assert_eq!(
             count(&[
                 [0.0, 0.0],
@@ -558,6 +560,16 @@ mod tests {
                 [90.0, 90.0],
                 [180.0, 90.0],
                 [180.0, 0.0]
+            ]),
+            2
+        );
+        assert_eq!(
+            count(&[
+                [20.0, 100.0],
+                [0.0, 80.0],
+                [0.0, 50.0],
+                [1.0, 20.0],
+                [20.0, 0.0]
             ]),
             2
         );
