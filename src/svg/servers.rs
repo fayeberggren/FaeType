@@ -332,6 +332,10 @@ impl Compiler<'_> {
             let tile_state = State {
                 transform: multiply(&to_image, &content),
                 viewport,
+                scale: [
+                    state.scale[0] * scale * columns.scale,
+                    state.scale[1] * scale * rows.scale,
+                ],
             };
             let image = c.tiles(children_of, opacity, &tile_state, [&columns, &rows])?;
             Ok(Some((image, columns, rows)))
@@ -395,7 +399,7 @@ impl Compiler<'_> {
                         self.drawn_bytes = outer;
                         let at = State {
                             transform: multiply(&[1.0, 0.0, 0.0, 1.0, cx, cy], &state.transform),
-                            viewport: state.viewport,
+                            ..*state
                         };
                         self.tile(node, opacity, &at, [x0, y0, x0 + width, y0 + height])?
                     }
@@ -450,8 +454,10 @@ impl Compiler<'_> {
 /// tiles fill: a whole tile, which repeats, or the part of the plane that
 /// shows, where that takes fewer.
 struct Window {
-    /// The pixels a tile takes, whole, so that tiles meet between pixels.
+    /// The pixels a tile takes, whole, so that tiles meet between pixels,
+    /// and how many that is for each it would take whatever fits.
     tile: f64,
+    scale: f64,
     /// The tiles before the one the window is counted from.
     before: f64,
     /// The first pixel, from that tile's corner, and how many.
@@ -487,6 +493,7 @@ impl Window {
             if pixels < tile {
                 return Window {
                     tile,
+                    scale: tile / whole,
                     before,
                     start,
                     pixels,
@@ -496,6 +503,7 @@ impl Window {
         let tile = whole.min(side);
         Window {
             tile,
+            scale: tile / whole,
             before: 0.0,
             start: 0.0,
             pixels: tile,

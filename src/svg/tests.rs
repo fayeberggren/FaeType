@@ -2203,6 +2203,46 @@ fn draws_turned_filtered_elements_that_do_not_fit_from_half_the_pixels() {
     assert!(whole != halved && apart(&whole, &halved) <= 1);
 }
 
+/// A non-scaling stroke is as wide in the picture from an image of fewer pixels:
+/// where a user unit is a pixel, as wide as a scaling one.
+#[test]
+fn non_scaling_strokes_keep_their_width_in_images_of_fewer_pixels() {
+    let ring = |effect: &str| {
+        format!(
+            r##"<path d="M20 20h60v60h-60z" fill="none" stroke="#083" stroke-width="9"
+                  stroke-dasharray="28 6" vector-effect="{effect}"/>"##
+        )
+    };
+    // An image of 141 pixels a side, 80 kB, where 70 are left.
+    let filtered = |effect: &str| {
+        format!(
+            r##"{}<pattern id="p" width="150" height="150" patternUnits="userSpaceOnUse"
+                  patternTransform="matrix(1 0 -1 .001 0 0)"><g/></pattern>
+                <rect width="100" height="100" fill="url(#p)"/>
+                <filter id="f" x="-1" y="-1" width="3" height="3"><feOffset/></filter>
+                <g transform="rotate(45 50 50)" filter="url(#f)">{}</g>"##,
+            memory_taken(100),
+            ring(effect)
+        )
+    };
+    // A tile of twice as many pixels along one axis as an image of it may have,
+    // all of which the picture shows.
+    let tiled = |effect: &str| {
+        format!(
+            r##"<pattern id="p" width="8192" height="100" patternUnits="userSpaceOnUse"
+                  patternTransform="matrix(1 0 -1 .01 0 0)">{}</pattern>
+                <rect width="100" height="100" fill="url(#p)"/>"##,
+            ring(effect)
+        )
+    };
+    let bodies: [&dyn Fn(&str) -> String; 2] = [&filtered, &tiled];
+    for body in bodies {
+        let drawn = |effect| draw(&doc(&body(effect)), 100, 100);
+        let (scaling, kept) = (drawn("none"), drawn("non-scaling-stroke"));
+        assert!(scaling.pixels.contains(&255) && apart(&scaling, &kept) <= 1);
+    }
+}
+
 /// Photographs of 12 and 50 megapixels draw side by side in the memory of
 /// what shows of them, whatever they would take whole: here 296 MB.
 #[test]

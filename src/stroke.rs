@@ -181,7 +181,8 @@ pub fn stroke(
     tolerance: f64,
 ) -> (Path, u64) {
     let mut strokes = Strokes::default();
-    let (after, work) = strokes.outline(path, style, &transform.map(f64::from), tolerance);
+    let transform = transform.map(f64::from);
+    let (after, work) = strokes.outline(path, style, &transform, [1.0; 2], tolerance);
     let Sides { points, ends, .. } = strokes.sides;
     let at = |&p: &V| after.map_or([f32::NAN; 2], |t| map(&t, p).map(|v| v as f32));
     let points: Vec<[f32; 2]> = points.iter().map(at).collect();
@@ -242,17 +243,19 @@ impl Pen {
 impl Strokes {
     /// Appends the outline [`stroke`] makes, but under a transform in f64,
     /// to `out` as polygons, its points in pixels cut to the flattener's
-    /// coordinate limit before they round, and returns the work it took.
-    /// O(as for [`stroke`]).
+    /// coordinate limit before they round, and returns the work it took. The
+    /// pixels are `scale` as many along each axis as those a non-scaling stroke
+    /// is as wide in as its style says. O(as for [`stroke`]).
     pub(crate) fn polygons(
         &mut self,
         path: &[Command],
         style: &StrokeStyle,
         transform: &Map,
+        scale: V,
         tolerance: f64,
         out: &mut Polygons,
     ) -> u64 {
-        let (after, work) = self.outline(path, style, transform, tolerance);
+        let (after, work) = self.outline(path, style, transform, scale, tolerance);
         if let Some(after) = after {
             let mut from = 0;
             for &end in &self.sides.ends {
@@ -274,17 +277,19 @@ impl Strokes {
         path: &[Command],
         style: &StrokeStyle,
         transform: &Map,
+        [sx, sy]: V,
         tolerance: f64,
     ) -> (Option<Map>, u64) {
         const IDENTITY: Map = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
         let mut work = (path.len() + style.dashes.len()) as u64;
+        let [a, b, c, d, e, f] = *transform;
         let (before, after) = if style.non_scaling {
-            (*transform, IDENTITY)
+            let before = [a / sx, b / sy, c / sx, d / sy, e / sx, f / sy];
+            (before, [sx, 0.0, 0.0, sy, 0.0, 0.0])
         } else {
             (IDENTITY, *transform)
         };
         let half = f64::from(style.width) * 0.5;
-        let [a, b, c, d, _, _] = *transform;
         let valid = |v: f64| v > 0.0 && v.is_finite();
         let extent = extent(path, &before);
         if !(valid(half) && valid(tolerance) && extent.is_finite())

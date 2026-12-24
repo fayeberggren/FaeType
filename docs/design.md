@@ -2956,8 +2956,8 @@ pixels for a unit as it is long on the device. A filtered element that fills the
 picture and is turned by 45° shows √2 times the picture's sides, so a filtered
 image may have 8.192 pixels a side. One that passes that, or the memory, draws
 from half as many pixels along each axis, or else a quarter, an eighth, or a 16th
-of them, and so a little softer. One that does not fit even then is left out
-alone.
+of them, and so a little softer. A non-scaling stroke in it keeps its width in
+the picture's pixels. One that does not fit even then is left out alone.
 
 The number halves, although more pixels might fit, because a blur that only just
 fits draws in 64 parts, which each read the same rows around them again. The
@@ -3085,7 +3085,9 @@ skew shapes the pen, and dash lengths stay in user units. The tolerance is the
 rasteriser's divided by the transform's largest singular value, and at least
 2⁻²² of the path's extent plus half the width. Two modes transform first and
 stroke in device space: `vector-effect: non-scaling-stroke`, and the
-absolute-width mode, for icon strokes that keep their width at every size.
+absolute-width mode, for icon strokes that keep their width at every size. In an
+image that an SVG draws [from fewer pixels](#limits-of-a-picture), the first
+strokes in the picture's pixels instead.
 
 **Flatten.** The pen is a line of the stroke's width across the path, and SVG
 2's stroke of a curve is what that line sweeps over. Its ends lie half the

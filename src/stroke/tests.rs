@@ -62,7 +62,7 @@ fn outline(
     tolerance: f64,
 ) -> Option<Shape> {
     let mut strokes = Strokes::default();
-    let (after, _) = strokes.outline(path, style, &transform.map(f64::from), tolerance);
+    let (after, _) = strokes.outline(path, style, &transform.map(f64::from), [1.0; 2], tolerance);
     let after = after?;
     let Sides { points, ends, .. } = strokes.sides;
     let mut from = 0;

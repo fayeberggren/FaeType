@@ -119,6 +119,9 @@ pub(super) struct State {
     pub transform: Affine,
     /// The viewport's size in user units, which percentages refer to.
     pub viewport: [f64; 2],
+    /// The device pixels along each axis for each of the picture's: one, or
+    /// fewer in an image drawn beforehand from fewer ([`Compiler::fitted`]).
+    pub scale: [f64; 2],
 }
 
 /// The `width` and `height`, in user units, a `use` gives the `svg` or
@@ -407,6 +410,7 @@ fn viewport_space(
     let content = State {
         transform: multiply(&state.transform, &fit),
         viewport: inner,
+        scale: state.scale,
     };
     Some((content, [x, y, w, h]))
 }
@@ -718,6 +722,7 @@ impl<'a> Compiler<'a> {
         let state = State {
             transform: multiply(&multiply(transform, &own), &fit),
             viewport: inner,
+            scale: [1.0; 2],
         };
         match target {
             0 => self.composite(0, &style, &state, None, |c, state| {
@@ -763,7 +768,7 @@ impl<'a> Compiler<'a> {
         }
         let inner = State {
             transform: multiply(&state.transform, &self.local(node, state.viewport)),
-            viewport: state.viewport,
+            ..*state
         };
         self.depth += 1;
         let result = self.composite(node, &style, &inner, via_use, |c, state| {
@@ -945,19 +950,19 @@ impl<'a> Compiler<'a> {
         )))
     }
 
-    /// The stroke of `commands`, in user space, under `m`, its work
+    /// The stroke of `commands`, in user space, under `state`, its work
     /// charged at [`STROKE_UNIT`] a unit ([`Compiler::spend`]). O(as for
     /// [`Strokes::polygons`]).
     fn stroke_shape(
         &mut self,
         commands: &[Command],
         style: &StrokeStyle,
-        m: &Affine,
+        state: &State,
     ) -> Result<Option<(Shape, [f64; 4])>, Error> {
         let mut polygons = Polygons::default();
-        let work = self
-            .stroker
-            .polygons(commands, style, m, flatten::TOLERANCE, &mut polygons);
+        let (m, scale, out) = (&state.transform, state.scale, &mut polygons);
+        let stroker = &mut self.stroker;
+        let work = stroker.polygons(commands, style, m, scale, flatten::TOLERANCE, out);
         self.spend(work.saturating_mul(STROKE_UNIT))?;
         self.charge(size_of::<[i32; 2]>() * polygons.points.len() + 8 * polygons.ends.len())?;
         let Some(extent) = polygons.bounds().and_then(|b| device_extent(&b)) else {
@@ -1059,8 +1064,7 @@ impl<'a> Compiler<'a> {
             extent = Some(bounds);
         }
         if let Some((paint, stroke_style)) = stroke
-            && let Some((shape, bounds)) =
-                self.stroke_shape(&commands, &stroke_style, &state.transform)?
+            && let Some((shape, bounds)) = self.stroke_shape(&commands, &stroke_style, state)?
         {
             let op = Op::Fill {
                 shape: Some(shape),
@@ -1124,6 +1128,7 @@ impl<'a> Compiler<'a> {
                 let user = State {
                     transform: IDENTITY,
                     viewport,
+                    scale: [1.0; 2],
                 };
                 match viewport_space(own, &user, via_use) {
                     Some((inner, _)) => self.children_bbox(node, inner.viewport, &inner.transform),
@@ -1302,6 +1307,7 @@ impl<'a> Compiler<'a> {
                 false => m,
             },
             viewport: state.viewport,
+            scale: state.scale.map(|along| along * scale),
         };
         let filters = match &style.filter {
             Some(ids) => match self.filters(ids, bbox, &filter_state)? {
@@ -1668,7 +1674,7 @@ impl<'a> Compiler<'a> {
                 let Some(id) = id else { continue };
                 let user_state = State {
                     transform,
-                    viewport: state.viewport,
+                    ..*state
                 };
                 let user_bbox = path::bounds(&commands, |p| apply(&to_user, p));
                 match self.clip(id, user_bbox, &user_state)? {
