@@ -159,9 +159,11 @@ const LINE: &str = "
     LB31   ÷
 ";
 
-/// The cells of a row, so that a cell with its answers cleared is the place of the
-/// next state's row.
+/// The cells of a row, as many as the answers have values: a cell without them is the
+/// place of the next state's row, of 256 at most.
 const WIDTH: usize = 1 << ANSWERS;
+const STATE: usize = 255 * WIDTH;
+const END: usize = WIDTH - 1;
 
 /// Each table's name, the field of a character's class in it, the property
 /// that a plain name in its rules is a value of, and the rules.
@@ -251,12 +253,14 @@ pub const HELD: u8 = {HELD};
 /// The character is a mark on the one before it, and no boundary parts them (LB9, WB4,
 /// SB5).
 pub const MARK: u8 = {MARK};
-/// How many cells a state has: one for each column, below the bits of the state, where
-/// a cell has its answers.
-pub(super) const WIDTH: usize = {WIDTH};
+/// The bits of a cell that say where the row of its state starts.
+pub(super) const STATE: u16 = {STATE};
+/// The column of the text's end.
+pub(super) const END: u8 = {END};
 
 "
     );
+    let mut table_cells = Vec::new();
     for (table, field, property, rules) in AUTOMATA {
         // The kinds of code point the names tell apart.
         let names = names(rules)?;
@@ -291,19 +295,28 @@ pub(super) const WIDTH: usize = {WIDTH};
         classes.swap(end, WIDTH - 1);
         writeln!(
             out,
-            "/// A row for each state of the rules `{table}`, the first at the text's start,
-/// with a cell for each column of `props`'s `{table}`, and the last for the text's end.
-pub(super) static {table}: [[u16; WIDTH]; {}] = [",
-            rows.len()
+            "/// The cell at the text's start for the rules `{table}`.
+pub(super) const {table}: u16 = {};",
+            table_cells.len()
         )
         .unwrap();
+        let start = table_cells.len() as u16;
         for state in 0..rows.len() {
-            out.push_str("[\n");
-            trie::list(&mut out, classes.iter().map(|class| class[state]));
-            out.push_str("],\n");
+            table_cells.extend(classes.iter().map(|class| start + class[state]));
         }
-        out.push_str("];\n\n");
     }
+    if table_cells.len() > STATE + WIDTH {
+        return Err(format!("{} states", table_cells.len() / WIDTH));
+    }
+    // No column of any byte lies past the end.
+    table_cells.resize(STATE + 256, 0);
+    writeln!(
+        out,
+        "\n/// A row for each state of each set of rules, with a cell for each column of the set in
+/// `props`, and the last for the text's end."
+    )
+    .unwrap();
+    trie::array(&mut out, "CELLS", "u16", &table_cells);
     // In Chinese and Japanese text a line may break before U+301C WAVE DASH and
     // U+30A0 KATAKANA-HIRAGANA DOUBLE HYPHEN, as before an ideograph.
     let mut line = columns["line_class"].clone();

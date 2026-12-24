@@ -3596,7 +3596,8 @@ class to several rules at a time, as `segment::flags` does for grapheme clusters
 and lines:
 
 - `Automaton::step` takes the `Cell` of one kind of boundary from character to
-  character, and `Cell::answers` says what lies before each.
+  character, from `Automaton::start` on, and `Cell::answers` says what lies before
+  each.
 - `Class::bidi` and `Class::bracket` give what UAX #9 asks.
 - `Class` is its number, by which you can keep a table of your own. The numbers
   change with each version of Unicode, so make the table while the program runs.
@@ -3628,7 +3629,11 @@ no rule of the set tells apart. A cell is the next state, whether
 there is a boundary before the character, and whether it is a mark on the one
 before it. Where a rule also reads what follows a boundary, the cell of a later
 character decides it, so a text is read once, in order, and nothing is kept but
-the cell and the last place that waits. The four tables take 21 KiB.
+the cell and the last place that waits.
+
+The automata share one table of 32 KiB, with room for 256 states, of which they have
+168. So a cell gives the place of the next row as it is, and no step needs a check that
+it lies in the table.
 
 **Line-break tailoring.** The opportunities are those of CSS
 `line-break: normal`:
