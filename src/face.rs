@@ -3257,9 +3257,50 @@ pub mod tests {
             (b"hmtx", hmtx.0),
             (b"maxp", maxp.0),
         ];
+        tables.retain(|(tag, _)| extra.iter().all(|(other, _)| tag != other));
         tables.extend(extra);
         tables.sort_by_key(|&(tag, _)| *tag);
         sfnt(0x4f54_544f, &tables)
+    }
+
+    #[test]
+    fn a_load_that_measures_its_script_gives_what_one_after_it_does() {
+        // Glyph 1, that of H, has a horizontal stem, and glyph 2, of no
+        // character and so of Latin too, a vertical one under a mask.
+        let n = |v: i32| (v + 139) as u8;
+        let square = [n(100), n(100), n(-100), 6, 14];
+        let of_h = [&[n(0), n(100), 1, n(10), n(0), 21], &square[..]].concat();
+        let asking = [&[n(10), n(50), 3, 19, 0x80, n(10), n(20), 21], &square[..]].concat();
+        let mut cmap = Bytes::default();
+        cmap.u16(0).u16(1).u16(3).u16(1).u32(12);
+        cmap.u16(6)
+            .u16(12)
+            .u16(0)
+            .u16(u16::from(b'H'))
+            .u16(1)
+            .u16(1);
+        let glyphs = [vec![14], of_h, asking];
+        let face = instance(cff_font_with(&glyphs, vec![(b"cmap", cmap.0)]));
+        let mut scratch = Scratch::default();
+        let mut fit = || {
+            // Past what the reference characters reach.
+            let mut out = vec![Command::Move([0.0, 900.0]), Command::Close];
+            face.fitted_outline(2, 16.0, Mode::Light, &mut scratch, &mut out)
+                .unwrap();
+            let stems = scratch.fitted_stems().to_vec();
+            (out, scratch.hints().clone(), scratch.work(), stems)
+        };
+        let first = fit();
+        assert_eq!((first.1.stems.len(), first.1.masks[0].0), (1, 2));
+        assert_eq!((first.3.len(), &first), (1, &fit()));
+        let zones = |face: &FaceInstance| face.fit_style(2).zones.clone();
+        let alone = FaceInstance::new(face.face().clone(), &[]);
+        assert_eq!(zones(&alone).len(), 2);
+        assert_eq!(zones(&face), zones(&alone));
+        // Glyph 0 draws nothing, and so has no stems.
+        face.fitted_outline(0, 16.0, Mode::Light, &mut scratch, &mut Vec::new())
+            .unwrap();
+        assert!(scratch.fitted_stems().is_empty());
     }
 
     #[test]
