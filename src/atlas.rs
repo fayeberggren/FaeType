@@ -775,6 +775,7 @@ mod tests {
     use super::*;
     use crate::fit::Reference;
     use crate::unicode::props::Script;
+    use std::collections::HashMap;
 
     fn picture(id: u64) -> Key {
         Key::Picture(id)
@@ -1010,7 +1011,6 @@ mod tests {
     /// no two entries of a page overlap, gutters included.
     #[test]
     fn finds_only_entries_whose_pixels_are_theirs() {
-        use std::collections::HashMap;
         let mut state = 5u64;
         let mut below = |n: u64| {
             state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
@@ -1331,95 +1331,140 @@ mod tests {
         assert!(cache.find(&key(other, FillRule::NonZero, 1.5)).is_none());
     }
 
-    /// Over thousands of draws of random lines that clear pages of both kinds
-    /// again and again, a line's lease is renewed until a page that one of its
-    /// slots lies in is cleared, and never after. No frame clears a page of a
-    /// line that it renewed or drew.
+    /// A cache beside a plain model of its caller's textures.
+    #[derive(Default)]
+    struct Modelled {
+        cache: GlyphCache,
+        frame: u64,
+        /// What lies at each corner of an entry, by page, column, and row.
+        texels: HashMap<[u32; 3], u64>,
+        /// How often each page was cleared.
+        clears: [u32; COVERAGE_PAGES + COLOR_PAGES],
+        /// How many of the pages that the frame clears it has cleared.
+        wiped: usize,
+        /// What the frame drew: an entry's picture and slot, or `None` for what
+        /// lies in no page.
+        drawn: Vec<Option<(u64, Slot)>>,
+    }
+
+    impl Modelled {
+        fn holds(&self, &(id, slot): &(u64, Slot)) -> bool {
+            self.texels.get(&[slot.page as u32, slot.x, slot.y]) == Some(&id)
+        }
+
+        /// Clears what the cache says, none of which this frame drew.
+        fn wipe(&mut self) {
+            for &page in &self.cache.cleared()[self.wiped..] {
+                let mut drawn = self.drawn.iter().flatten();
+                assert!(drawn.all(|(_, slot)| slot.page != page));
+                self.texels.retain(|at, _| at[0] != page as u32);
+                self.clears[page] += 1;
+            }
+            self.wiped = self.cache.cleared().len();
+        }
+
+        fn draw(&mut self, id: u64) {
+            let kind = [Kind::Coverage, Kind::Color][usize::from(id.is_multiple_of(3))];
+            let pages = (0..self.cache.pages()).filter(|&page| self.cache.kind(page) == kind);
+            let room = pages.count() < 2;
+            let slot = self.cache.find(&picture(id)).or_else(|| {
+                let slot = self
+                    .cache
+                    .insert(picture(id), kind, 256, 256, [0, 0], &mut |_, _| room);
+                self.wipe();
+                let slot = slot?;
+                let before = self.texels.insert([slot.page as u32, slot.x, slot.y], id);
+                assert_eq!(before, None);
+                Some(slot)
+            });
+            self.drawn.push(slot.map(|slot| (id, slot)));
+            assert!(
+                self.drawn
+                    .last()
+                    .unwrap()
+                    .iter()
+                    .all(|drawn| self.holds(drawn))
+            );
+        }
+    }
+
+    /// Frames, marks that nest and overlap, leases, renewals, and drawing in any
+    /// order over two caches: `lease` gives one exactly when all drawn since a
+    /// mark of the frame has a slot, and `renew` says yes exactly until one of
+    /// the lease's pages is cleared. Each slot under it then holds what was drawn
+    /// there, and no frame clears a page that it used.
     #[test]
     fn a_lease_lasts_until_a_page_of_its_slots_is_cleared() {
-        struct Line {
-            ids: Vec<u64>,
-            slots: Vec<Slot>,
-            lease: Option<Lease>,
-        }
         let mut state = 7u64;
-        let mut below = |n: u64| {
+        let mut below = |n: usize| {
             state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
-            (state >> 33) % n
+            (state >> 33) as usize % n
         };
-        let mut cache = GlyphCache::new();
-        let mut lines: Vec<Line> = (0..600)
-            .map(|_| Line {
-                ids: (0..1 + below(12)).map(|_| below(4000)).collect(),
-                slots: Vec::new(),
-                lease: None,
-            })
-            .collect();
-        let (mut renewed, mut lapsed, mut refused, mut early) = (0, 0, 0, 0);
-        // The frame that last cleared each page.
-        let mut cleared = [0; COVERAGE_PAGES + COLOR_PAGES];
-        let mut drawn = vec![0; lines.len()];
-        for frame in 1..=3000 {
-            cache.begin_frame();
-            for &page in cache.cleared() {
-                cleared[page] = frame;
-                early += 1;
-            }
-            // The lines on the screen move slowly through the text.
-            let first = frame / 4 + below(8) as usize;
-            let shown: Vec<usize> = (first..first + 24).map(|k| k % lines.len()).collect();
-            let mut anew = Vec::new();
-            for &k in &shown {
-                let Some(lease) = lines[k].lease else {
-                    anew.push(k);
-                    continue;
-                };
-                let lost = lines[k]
-                    .slots
-                    .iter()
-                    .any(|slot| cleared[slot.page] > drawn[k]);
-                assert_eq!(cache.renew(lease), !lost);
-                if lost {
-                    lapsed += 1;
-                    anew.push(k);
-                } else {
-                    renewed += 1;
+        let mut both = [Modelled::default(), Modelled::default()];
+        let mut marks = Vec::new();
+        let mut leases = Vec::new();
+        let (mut renewed, mut lapsed, mut refused, mut without) = (0, 0, 0, 0);
+        for _ in 0..200_000 {
+            let k = usize::from(below(8) == 0);
+            let one = &mut both[k];
+            match below(16) {
+                0 => {
+                    one.cache.begin_frame();
+                    one.frame += 1;
+                    one.drawn.clear();
+                    one.wiped = 0;
+                    one.wipe();
                 }
-            }
-            for &k in &anew {
-                let mark = cache.mark();
-                let mut whole = true;
-                lines[k].slots.clear();
-                for id in lines[k].ids.clone() {
-                    let kind = [Kind::Coverage, Kind::Color][usize::from(id % 3 == 0)];
-                    let sides = [128 + id as u32 % 129, 128 + id as u32 / 129 % 129];
-                    let slot = cache
-                        .find(&picture(id))
-                        .or_else(|| insert(&mut cache, picture(id), kind, sides[0], sides[1]));
-                    whole &= slot.is_some();
-                    lines[k].slots.extend(slot);
+                1 | 2 => {
+                    let mark = (k, one.cache.mark(), one.frame, one.drawn.len());
+                    marks.push(mark);
                 }
-                lines[k].lease = cache.lease(mark);
-                drawn[k] = frame;
-                assert_eq!(lines[k].lease.is_some(), whole);
-                refused += usize::from(!whole);
-            }
-            for &page in cache.cleared() {
-                cleared[page] = frame;
-            }
-            // Where a page was cleared, it was before a line of the frame used
-            // it.
-            for &k in &shown {
-                if let Some(lease) = lines[k].lease {
-                    assert!(cache.renew(lease));
-                    for (id, slot) in lines[k].ids.iter().zip(&lines[k].slots) {
-                        assert_eq!(cache.find(&picture(*id)), Some(*slot));
+                3 | 4 if !marks.is_empty() => {
+                    let (of, mark, frame, from) = marks.swap_remove(below(marks.len()));
+                    let drawn = (of == k && frame == one.frame).then(|| &one.drawn[from..]);
+                    let drawn: Option<Vec<_>> =
+                        drawn.and_then(|drawn| drawn.iter().copied().collect());
+                    let lease = one.cache.lease(mark);
+                    assert_eq!(lease.is_some(), drawn.is_some());
+                    match lease.zip(drawn) {
+                        Some((lease, drawn)) => leases.push((k, lease, drawn, one.clears)),
+                        None => without += 1,
                     }
+                }
+                5..=8 if !leases.is_empty() => {
+                    let at = below(leases.len());
+                    let (of, lease, drawn, clears) = &leases[at];
+                    let mut pages = (0..clears.len()).filter(|page| lease.pages >> page & 1 != 0);
+                    let holds = *of == k && pages.all(|page| one.clears[page] == clears[page]);
+                    assert_eq!(one.cache.renew(*lease), holds);
+                    if holds {
+                        assert!(drawn.iter().all(|drawn| one.holds(drawn)));
+                        one.drawn.extend(drawn.iter().copied().map(Some));
+                        renewed += 1;
+                    } else if *of == k {
+                        leases.swap_remove(at);
+                        lapsed += 1;
+                    }
+                }
+                9 if below(8) == 0 => {
+                    let image = Image {
+                        kind: Kind::Color,
+                        width: 1,
+                        height: 1,
+                        origin: [0, 0],
+                        pixels: vec![0; 4],
+                    };
+                    one.cache.insert_image(picture(1000), image);
+                    one.drawn.push(None);
+                }
+                _ => {
+                    one.draw(below(600) as u64);
+                    refused += usize::from(one.drawn.last() == Some(&None));
                 }
             }
         }
         assert!(renewed > 10_000 && lapsed > 100, "{renewed} {lapsed}");
-        assert!(refused > 10 && early > 10, "{refused} {early}");
+        assert!(refused > 100 && without > 1000, "{refused} {without}");
     }
 
     /// Where lines that stay use every page, a letter without room waits a

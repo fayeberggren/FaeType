@@ -4131,18 +4131,20 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
 - **Atlas, full pages:** with its pages full and used, a frame draws its last
   glyphs on their own and keeps every entry it drew, and the next frame clears a
   page. Where a frame shows more than the pages hold, every second one does.
-  A picture and an EBDT bitmap kept while the pages were full move into
+  Pages in which only a letter that stays is still shown are cleared in their
+  turn too. A picture and an EBDT bitmap kept while the pages were full move into
   entries, without a render, once a page has room.
 - **Atlas, cleared pages:** over thousands of insertions of random sizes that
   clear pages again and again, a key finds the slot last given for it until
   that slot's page is cleared and nothing from then on, and no two entries of a
   page overlap. The lookup table holds no more entries than the pages have held.
-- **Atlas, leases:** over thousands of draws of random lines that clear pages
-  again and again, `renew` says yes exactly until a page of one of the line's
-  slots is cleared, and no frame clears a page of a line that it renewed. Real
-  letters under a lease keep the pixels that they were drawn with, beside
-  letters of another density that fill their page. Images, strips, letters
-  without room, marks of an earlier frame, and other caches give no lease.
+- **Atlas, leases:** over 200.000 random steps on two caches, whose marks nest
+  and overlap and whose frames renew and draw in any order, `renew` says yes
+  exactly until a page of the lease is cleared. Every slot under it then holds
+  what was drawn there, and no frame clears a page that it used. Real letters
+  under a lease keep the pixels that they were drawn with, beside letters of
+  another density that fill their page. Images, strips, letters without room,
+  marks of an earlier frame, and other caches give no lease.
 - **Atlas, kept images:**
   - a 300 px picture renders once, counted by the renders, and later frames get
     the very image kept;

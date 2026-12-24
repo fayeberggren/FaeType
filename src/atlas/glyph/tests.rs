@@ -1108,10 +1108,9 @@ fn leased_letters_keep_their_pixels_until_their_page_is_cleared() {
             assert_eq!(again.clone_pixels(), shown.clone_pixels());
         }
     }
-    // Larger than an entry.
-    assert!(
-        draw(&mut pages, 1600, 0)
-            .iter()
-            .any(|(_, lease)| lease.is_none())
-    );
+    // Letters larger than an entry have no lease, though the page has room.
+    let mut pages = Pages::new([1, 0]);
+    pages.begin_frame();
+    let huge = draw(&mut pages, 4000, 0);
+    assert!(huge.iter().all(|(_, lease)| lease.is_none()));
 }
