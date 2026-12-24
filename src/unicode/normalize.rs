@@ -264,10 +264,8 @@ impl<'a> Walk<'a> {
         // The rank that the last character ends with, 0 for that starter, and
         // where it ends.
         let (mut last, mut end) = (0, usize::MAX);
-        let mut next = 0;
-        while let Some(found) = acts.next(next) {
-            let at = found.start;
-            next = found.end;
+        while let Some(found) = acts.next() {
+            let (at, mut next) = (found.start, found.end);
             let fate = Fate(data::BLOCKS[found.place]);
             let entry = fate.entry();
             if fate.joins(entry) {
@@ -314,7 +312,8 @@ impl<'a> Walk<'a> {
                 (start, written, end) = (at, self.edit.copy(at), next);
                 if fate.0 == data::HANGUL {
                     // Marks after them are put in order by themselves.
-                    (next, end) = (self.syllables(at), usize::MAX);
+                    acts.pass(self.syllables(at));
+                    end = usize::MAX;
                     continue;
                 }
                 // Its parts are its form, unless what follows joins them.
@@ -333,6 +332,7 @@ impl<'a> Walk<'a> {
                 self.starter(&mut starter, &mut start);
             }
             next = self.rewrite(start);
+            acts.pass(next);
             let form = self.parts.iter().map(|part| part.1);
             if form.eq(text[start..next].chars()) {
                 continue;

@@ -45,28 +45,34 @@ impl<'a, I: Copy + Into<usize>> Scan<'a, I> {
         }
     }
 
-    /// The next character of the set from the byte `from` on. O(bytes up to
-    /// it).
+    /// Leaves out the characters before the byte `to`. O(1).
     #[inline]
-    pub(super) fn next(&mut self, from: usize) -> Option<Found> {
+    pub(super) fn pass(&mut self, to: usize) {
+        let before = (to + STEP).saturating_sub(self.ahead);
+        self.found &= u32::MAX.checked_shl(before as u32).unwrap_or(0);
+        self.ahead = self.ahead.max(to);
+    }
+
+    /// The next character of the set. O(bytes up to it).
+    #[inline]
+    pub(super) fn next(&mut self) -> Option<Found> {
         let bytes = self.text.as_bytes();
         let (mut ahead, mut found) = (self.ahead, self.found);
         loop {
             while found != 0 {
                 let start = ahead + found.trailing_zeros() as usize - STEP;
                 found &= found - 1;
-                if let Some(character) = self.look(start)
-                    && start >= from
-                {
+                if let Some(character) = self.look(start) {
                     (self.ahead, self.found) = (ahead, found);
                     return Some(character);
                 }
             }
-            (ahead, found) = places(bytes, ahead.max(from), self.set.pairs)?;
+            (ahead, found) = places(bytes, ahead, self.set.pairs)?;
         }
     }
 
-    /// [`Scan::next`], for a set whose characters often follow one another.
+    /// [`Scan::next`] from the byte `from` on, for a set whose characters often follow
+    /// one another.
     #[inline]
     pub(super) fn follow(&mut self, from: usize) -> Option<Found> {
         let past_ascii = |&first: &u8| first >= 0xC0;
@@ -75,10 +81,8 @@ impl<'a, I: Copy + Into<usize>> Scan<'a, I> {
         {
             return Some(character);
         }
-        // Those behind need no second look.
-        let behind = (from + STEP).saturating_sub(self.ahead);
-        self.found &= u32::MAX.checked_shl(behind as u32).unwrap_or(0);
-        self.next(from)
+        self.pass(from);
+        self.next()
     }
 
     /// The character past ASCII that starts at `start`, if it is in the set.
