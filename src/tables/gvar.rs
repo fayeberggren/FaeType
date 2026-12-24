@@ -116,6 +116,7 @@ impl<'a> Gvar<'a> {
     /// point numbers. `None` when it has none, or when they are cut short
     /// before their tuples, so that it fails only past `work`'s limit.
     /// O(1), and O(n) for its n shared point numbers.
+    #[inline(always)]
     pub fn glyph(&self, glyph: u16, work: &mut Work) -> Result<Option<Tuples<'a>>> {
         let tuples = self.read(glyph, work);
         work.charge(0)?;
@@ -124,6 +125,7 @@ impl<'a> Gvar<'a> {
 
     /// [`Gvar::glyph`], which fails where the variations are cut short too.
     /// O(as for it).
+    #[inline(always)]
     fn read(&self, glyph: u16, work: &mut Work) -> Result<Option<Tuples<'a>>> {
         if glyph >= self.glyphs {
             return Ok(None);
