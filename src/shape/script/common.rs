@@ -23,8 +23,8 @@ pub const fn stage(asks: &'static [Ask]) -> Stage {
     Stage { asks, then: None }
 }
 
-/// Hands each syllable of one of `types` to `act`, which may put glyphs in and take them out, until the work is spent (W3).
-/// O(glyphs).
+/// Hands each syllable of one of `types` to `act`, which may put glyphs in and
+/// take them out, until the work is spent (W3). O(glyphs).
 pub fn syllables(job: &mut Job, types: &[u8], mut act: impl FnMut(&mut Job, Range<Place>)) {
     let mut start = 0;
     while start < job.row.len() && !job.work.spent() {

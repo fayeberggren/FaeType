@@ -100,17 +100,18 @@ The order matters, as each row works on what the rows above it left:
 ## What is not there
 
 OpenType says what a sound table is, and not what becomes of a broken one. `F`:
-one rule holds for `GSUB`, `GPOS`, `GDEF`, `morx` and all that is in them. *What can't be
-read whole counts as not there, and nothing beside it changes.*
+one rule holds for `GSUB`, `GPOS`, `GDEF`, `morx` and all that is in them. *What
+can't be read whole counts as not there, and nothing beside it changes.*
 
 A part is whole if its header lies within the table, and so does all that its own
 counts say it has. What it leads to by an offset is a part of its own. So damage
 ends at the part that has it: a lookup keeps its other subtables, a subtable its
 other rules, and a base its other anchors.
 
-None but [`morx`](apple.md#9-malformed-tables) is checked in advance. Each part is judged where a run comes to it, and
-the answer is the same whoever asks: a feature that names a lookup, a rule that
-calls it, a question about a letter's form, or what a face keeps of earlier runs.
+None but [`morx`](apple.md#9-malformed-tables) is checked in advance. Each part
+is judged where a run comes to it, and the answer is the same whoever asks: a
+feature that names a lookup, a rule that calls it, a question about a letter's
+form, or what a face keeps of earlier runs.
 
 A part that is not there mostly counts like one whose offset is null:
 

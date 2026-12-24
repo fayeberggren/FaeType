@@ -2,18 +2,15 @@
 //! modes).
 //!
 //! A [`Face`] owns a font's bytes, borrows static ones, or shares bytes
-//! another owner keeps alive and unchanged, such as a file mapping; it
-//! resolves its
-//! table directory once, and checks its required tables when it opens: a
-//! malformed `head`, `hhea`, `hmtx`, `maxp`, or outline table rejects the
-//! face, while a malformed optional table (`OS/2`, `post`, `vhea`, `vmtx`,
-//! `VORG`, `cmap`, and the variation tables) is ignored for it, as is a
-//! malformed `MATH` or `BASE` table, checked on the face's first read of
-//! it. A [`FaceInstance`] is the face at normalized variation coordinates,
-//! with the region scalars of its item variation stores computed once: its
-//! metrics, its character coverage through `cmap`, its outlines, its
-//! `MATH` and `BASE` tables and its baselines at a size, and the flattened
-//! 24.8 lines the atlas fills from.
+//! another owner keeps alive and unchanged, such as a file mapping. It opens
+//! by what every text needs: a malformed `head`, `hhea`, `hmtx`, `maxp`, or
+//! `loca` rejects the face. Each other table is checked on its first use, and
+//! a malformed one is ignored for the face, which is without outlines if that
+//! is `CFF ` or `CFF2`. A [`FaceInstance`] is the face at normalized variation
+//! coordinates, with the region scalars of its item variation stores computed
+//! once: its metrics, its character coverage through `cmap`, its outlines, its
+//! `MATH` and `BASE` tables and its baselines at a size, and the flattened 24.8
+//! lines the atlas fills from.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -817,9 +814,9 @@ impl Default for Deltas {
 }
 
 /// What reading an instance's advances along a line needs: its face's `hmtx`,
-/// or `vmtx` down a vertical one, checked when the face opened, and glyph
-/// count, whether that table alone gives them, and what does so off the default
-/// location: its face's `HVAR`, also checked then, or the outlines.
+/// or `vmtx` down a vertical one, and glyph count, whether that table alone
+/// gives them, and what does so off the default location: its face's `HVAR` or
+/// the outlines.
 #[derive(Clone, Copy)]
 pub(crate) struct Advances<'a> {
     instance: &'a FaceInstance,
