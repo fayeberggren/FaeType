@@ -47,7 +47,9 @@ pub struct GlyphStyle {
     /// Whether the glyph is turned a quarter clockwise about its pen, as
     /// a Latin word in a vertical line is.
     pub turned: bool,
-    /// How outlines are grid-fitted.
+    /// How outlines are grid-fitted. Light fitting goes by the reference of
+    /// the glyph's own character ([`Reference::of`](crate::fit::Reference::of)),
+    /// so it may change from glyph to glyph in a run.
     pub fit: Mode,
     /// The CPAL palette of colour glyphs, palette 0 for one past the
     /// face's palettes.

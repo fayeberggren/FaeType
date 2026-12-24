@@ -43,6 +43,9 @@ pub const KHUTSURI: u8 = 0;
 pub const DIGITS: u8 = 1;
 pub const LATIN: u8 = 2;
 
+/// The reference characters that a [`Reference`](super::Reference) holds the
+/// place of, as the file of a shared strike does: another order needs another
+/// `shared::strike::FORMAT`.
 pub const REFERENCES: &[Characters] = &[
     // Georgian Khutsuri.
     Characters {

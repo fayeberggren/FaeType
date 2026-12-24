@@ -175,13 +175,15 @@ impl ScaledStyle {
 }
 
 impl Reference {
+    /// Latin's, which also fit a glyph that no text names, such as one that a
+    /// program has by its number alone.
     pub const LATIN: Reference = Reference(LATIN);
 
-    /// What fits a glyph of `c` in text of `script`: the script's own
-    /// characters; Khutsuri's for its letters, which Unicode counts as
-    /// Georgian; and Latin's for a script without any listed, for text of no
-    /// script, and for a character that every script uses, such as a digit or
-    /// a currency sign, which so looks alike beside each of them. O(1).
+    /// What fits a glyph whose first character is `c` in text of `script`: the
+    /// script's own characters; Khutsuri's for its letters, which Unicode
+    /// counts as Georgian; and Latin's for a script without any listed, for
+    /// text of no script, and for a character that every script uses, such as a
+    /// digit or a currency sign, which so looks alike beside each of them. O(1).
     pub fn of(script: Script, c: char) -> Reference {
         match (script, c, props::script_extensions(c)) {
             (_, _, [Script::Common]) => Reference::LATIN,
