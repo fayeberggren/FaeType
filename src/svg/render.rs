@@ -84,7 +84,8 @@ pub(super) struct Compiled {
     pub extent: Extent,
     /// The work compiling it took ([`Compiler::work`]).
     pub work: paint::Work,
-    /// The pixels of the largest image that draws before it, 0 without one.
+    /// The pixels of the largest image that draws before it, as
+    /// [`Compiler::largest`] has them.
     largest: f64,
 }
 
@@ -193,10 +194,11 @@ pub(super) struct Compiler<'a> {
     /// [`Part::factor`](crate::image::part::Part::factor).
     pub images: HashMap<(usize, [u32; 2]), Shown, Seed>,
     /// The most pixels that an image of pattern tiles or filtered content may
-    /// hold: one of more draws from fewer for each of the device's
-    /// ([`SCALES`]).
+    /// show: one of more draws from fewer for each of the device's
+    /// ([`SCALES`]). Infinite where it has no limit.
     most: f64,
-    /// Those of the largest that is drawn.
+    /// Those that the largest shows, infinite where no image holds as many or
+    /// they are not known, and 0 without one.
     largest: f64,
     /// What it took so far of the picture's work: the points flattening
     /// samples, the unions' work, and the strokes' at [`STROKE_UNIT`] a unit.
@@ -250,8 +252,9 @@ pub(super) fn draw<T>(
         Root::Document(area) => Some(area),
         Root::Element(..) => None,
     };
-    let mut most = (paint::max_image(size) / 4) as f64;
-    let (mut attempts, mut failed) = (0, 0);
+    // How much of what its filter's region shows an image paints, and so holds,
+    // is not known before it compiles, so the first time each may show any.
+    let (mut most, mut attempts, mut failed) = (f64::INFINITY, 0, 0);
     loop {
         let compiled = compile(document, context, root, transform, size, area, most)?;
         if let Root::Element(_, em) = root
@@ -271,18 +274,25 @@ pub(super) fn draw<T>(
                     && attempts < SCALES.len()
                     && failed <= compiled.work.limit =>
             {
-                most = compiled.largest / 3.0;
+                most = (compiled.largest / 3.0).min(image_pixels(size));
             }
             prepared => return Ok(Some(draw(prepared?, area)?)),
         }
     }
 }
 
+/// The pixels of the largest image that a picture drawn at `size` holds
+/// ([`paint::max_image`]). O(1).
+fn image_pixels(size: f32) -> f64 {
+    (paint::max_image(size) / 4) as f64
+}
+
 /// Compiles `document` from `root` under `transform`, for a picture of the
 /// pixels `area`, when they are known, drawn at `size`, whose images drawn
-/// beforehand hold at most `most` pixels each. O(e + s + w) expected for the e
-/// elements and s path segments it draws or measures, and the bytes and work w
-/// it charges ([`Compiler::charge`], [`Compiler::spend`]).
+/// beforehand show at most `most` pixels each where they can
+/// ([`Compiler::fits`]). O(e + s + w) expected for the e elements and s path
+/// segments it draws or measures, and the bytes and work w it charges
+/// ([`Compiler::charge`], [`Compiler::spend`]).
 pub(super) fn compile(
     document: &SvgDocument,
     context: &Context,
@@ -620,18 +630,18 @@ impl<'a> Compiler<'a> {
     }
 
     /// Whether an image drawn beforehand may show `width` × `height` pixels at
-    /// `scale`: at most [`paint::WIDEST`] a side, and [`Self::most`] in all. One
-    /// that may not draws at the next of the [`SCALES`]. At the last it shows more
-    /// than [`Self::most`] too, up to all that [`paint::max_image`] holds: a
-    /// picture without the room for that fails, rather than lack the image. O(1).
+    /// `scale`: at most [`Self::most`], and more than [`paint::WIDEST`] a side or
+    /// [`image_pixels`] in all only while that has no limit. One that may not
+    /// draws at the next of the [`SCALES`]. At the last it shows more than
+    /// [`Self::most`] too: a picture without the room for that fails, rather than
+    /// lack the image. O(1).
     pub fn fits(&mut self, scale: f64, width: f64, height: f64) -> bool {
         let pixels = width * height;
-        let most = if scale == SCALES[SCALES.len() - 1] {
-            (paint::max_image(self.size) / 4) as f64
-        } else {
-            self.most
-        };
-        let fits = width.max(height) <= f64::from(paint::WIDEST) && pixels <= most;
+        let possible =
+            width.max(height) <= f64::from(paint::WIDEST) && pixels <= image_pixels(self.size);
+        let last = possible && scale == SCALES[SCALES.len() - 1];
+        let pixels = if possible { pixels } else { f64::INFINITY };
+        let fits = last || pixels <= self.most;
         if fits {
             self.largest = self.largest.max(pixels);
         }

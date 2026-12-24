@@ -3139,6 +3139,10 @@ pixels. One that would pass it even then is left out alone.
   the room for that draws nothing, rather than lack the image.
 - What the compilations that failed took counts apart from the picture's, up to
   as much again. Past that the picture draws nothing.
+- A filter's region may show far more pixels than its element paints, and only
+  these make the image. How many they are is not known the first time that a
+  picture compiles, so each image then draws from all of its pixels. The region
+  decides only where the picture has no room.
 - How much of an image shows is not known the first time that an SVG glyph
   compiles, since what the glyph paints decides its pixels. It then has all of
   its filter's region that anything paints.

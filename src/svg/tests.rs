@@ -2217,6 +2217,28 @@ fn draws_turned_filtered_elements_longer_than_an_image_from_fewer_pixels() {
     assert_eq!([at(&p, 2, 2), at(&p, 50, 0)], [[255, 0, 0, 255], [0; 4]]);
 }
 
+/// A turned element with a filter draws as sharp from a region of which the
+/// picture shows more pixels than an image may hold as from a smaller one, where
+/// what it paints there holds few.
+#[test]
+fn a_filter_region_past_an_image_leaves_a_small_element_sharp() {
+    // Under the skew the picture shows all of either height, and each line fills
+    // one pixel of its first row.
+    let drawn = |height: u32| {
+        let svg = doc(&format!(
+            r##"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="300"
+                  height="{height}"><feOffset/></filter>
+                <path d="M10 0l100 100h1l-100-100zM14 0l100 100h1l-100-100z"
+                  transform="matrix(1 0 -1 .01 0 0)" filter="url(#f)"/>"##
+        ));
+        draw(&svg, 100, 100)
+    };
+    let (small, large) = (drawn(1000), drawn(9000));
+    let [line, gap] = [14, 12].map(|x| at(&small, x, 0)[3]);
+    assert!(line > gap + 100, "{line} {gap}");
+    assert!(small == large);
+}
+
 /// Turned elements with filters whose work passes the picture's limit, alone or
 /// together, all draw, from fewer pixels.
 #[test]
