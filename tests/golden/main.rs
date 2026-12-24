@@ -47,7 +47,6 @@ use std::sync::Arc;
 use faetype::color::{self, Rendered, Style};
 use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::fit::Mode;
-use faetype::raster::{self, FillRule, Line};
 
 use common::number;
 
@@ -103,24 +102,20 @@ impl Drawing {
 
 /// Gives `draw` each drawing of `glyph` that covers a pixel, with its index:
 /// its size's in [`SIZES`] × 3 + its kind's in [`KINDS`]. O(as for
-/// [`FaceInstance::raster`], [`raster::rasterize`], and [`color::render`]).
+/// [`FaceInstance::raster`], [`Scratch::fill`], and [`color::render`]).
 fn drawings(
     instance: &FaceInstance,
     glyph: u16,
     scratch: &mut Scratch,
-    lines: &mut Vec<Line>,
     mut draw: impl FnMut(usize, Drawing),
 ) {
     for (index, (size, phase)) in SIZES.into_iter().enumerate() {
         let phase = [phase, 0.0];
         for (kind, mode) in [Mode::None, Mode::Light].into_iter().enumerate() {
-            lines.clear();
-            let drawn = instance.raster(glyph, size, phase, mode, scratch, lines);
-            if let Some(drawn) = drawn {
-                let area = drawn.raster;
-                let rule = FillRule::NonZero;
-                let pixels = raster::rasterize(area.width, area.height, rule, drawn.overlap, lines);
+            if let Some(area) = instance.raster(glyph, size, phase, mode, scratch) {
                 let (at, width) = ([area.x, area.y], area.width as usize);
+                let mut pixels = vec![0; width * area.height as usize];
+                scratch.fill(&mut pixels, width);
                 draw(
                     3 * index + kind,
                     Drawing {
@@ -191,7 +186,7 @@ impl Block<'_> {
     /// The hash of each [`GROUP`] of its glyphs, as `instance` draws them.
     /// O(as for [`drawings`]).
     fn hashes(&self, instance: &FaceInstance) -> Vec<u32> {
-        let (mut scratch, mut lines, mut hashes) = (Scratch::default(), Vec::new(), Vec::new());
+        let (mut scratch, mut hashes) = (Scratch::default(), Vec::new());
         for glyph in self.glyphs() {
             if glyph % GROUP == 0 {
                 hashes.push(0xcbf2_9ce4_8422_2325u64);
@@ -201,21 +196,15 @@ impl Block<'_> {
                 *hash = (*hash ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
                 *hash ^= *hash >> 32;
             };
-            drawings(
-                instance,
-                glyph,
-                &mut scratch,
-                &mut lines,
-                |index, drawing| {
-                    mix(u64::from(glyph) << 8 | index as u64);
-                    for ([x, y], pixel) in drawing.inked() {
-                        mix(u64::from(x as u32) << 32 | u64::from(y as u32));
-                        mix(pixel
-                            .iter()
-                            .fold(1, |all, &channel| all << 8 | u64::from(channel)));
-                    }
-                },
-            );
+            drawings(instance, glyph, &mut scratch, |index, drawing| {
+                mix(u64::from(glyph) << 8 | index as u64);
+                for ([x, y], pixel) in drawing.inked() {
+                    mix(u64::from(x as u32) << 32 | u64::from(y as u32));
+                    mix(pixel
+                        .iter()
+                        .fold(1, |all, &channel| all << 8 | u64::from(channel)));
+                }
+            });
         }
         hashes.into_iter().map(|hash| hash as u32).collect()
     }

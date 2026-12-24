@@ -8,6 +8,8 @@ use super::*;
 use crate::face::{Face, FaceInstance, Scratch};
 use crate::outline::Command;
 use crate::outline::glyf::tests::{composite, simple_glyph, tables};
+use crate::overlap::Union;
+use crate::raster::{FillRule, Shape};
 use crate::tables::sbix::tests::sbix;
 use crate::tables::tests::{Bytes, sfnt};
 
@@ -749,35 +751,32 @@ fn outline_work_past_its_limit_abandons_the_glyph() {
     assert!((left + 1..=left + 6).contains(&scratch.work()));
 }
 
-/// Glyph `comb`, a sawtooth of 390 teeth 3.000 units high, each 20 wide,
+/// Glyph `comb`, a sawtooth of 100 teeth 3.000 units high, each 20 wide,
 /// over a base 100 units deep, and `pair`, a composite of two such combs
-/// apart, whose two components make its overlap test run: nearly every one
-/// of its 1.566 points is a lowest or a highest of its contour, and the
-/// test takes 16.901 units of work at 10 px per em.
+/// apart, whose two components may overlap.
 fn combs() -> Vec<Vec<u8>> {
     let mut comb: Vec<(i16, i16, bool)> = Vec::new();
-    for tooth in 0..390 {
+    for tooth in 0..100 {
         comb.push((20 * tooth, 0, true));
         comb.push((20 * tooth + 10, 3000, true));
     }
-    comb.extend([(7800, 0, true), (7800, -100, true), (0, -100, true)]);
+    comb.extend([(2000, 0, true), (2000, -100, true), (0, -100, true)]);
     let xy = 0x0002;
     vec![
         vec![],
         simple_glyph(&[comb], false),
-        composite(&[(1, xy, [0, 0], vec![]), (1, xy, [8000, 0], vec![])]),
+        composite(&[(1, xy, [0, 0], vec![]), (1, xy, [2200, 0], vec![])]),
     ]
 }
 
 #[test]
-fn the_overlap_test_runs_once_per_glyph_within_the_cap() {
-    use crate::color::colr::MAX_DECODE_WORK;
-    // Glyphs 1 and 2 draw the pair once and twice; glyph 3 510 times.
-    let mut layers = vec![(glyph_fill(2, 0), 510)];
+fn an_outline_loads_once_and_unites_on_every_visit() {
+    // Glyphs 1 and 2 draw the pair once and twice; glyph 3 255 times.
+    let layers = [(glyph_fill(2, 0), 255)];
     let bases = [
         (1, P::Layers(0, 1)),
         (2, P::Layers(0, 2)),
-        (3, cover(0, 510, &mut layers)),
+        (3, P::Layers(0, 255)),
     ];
     let table = colr(&bases, &layers, &[], &[], &[]);
     let glyphs = combs();
@@ -787,8 +786,8 @@ fn the_overlap_test_runs_once_per_glyph_within_the_cap() {
             .unwrap()
             .unwrap()
     };
-    // The pair's load, its visit, and its overlap test, as the compiler
-    // takes them at 10 px per em.
+    // The pair's load, its visit, and its union, as the compiler takes them
+    // at 10 px per em.
     let plain = face_of(&glyphs, &[]);
     let mut scratch = Scratch::default();
     let mut commands = Vec::new();
@@ -802,19 +801,12 @@ fn the_overlap_test_runs_once_per_glyph_within_the_cap() {
     let mut polygons = crate::flatten::Polygons::default();
     let sampled = crate::flatten::flatten_within(&commands, &mut polygons, usize::MAX).unwrap();
     let visit = (commands.len() + sampled) as u64;
-    let (flagged, test) = scratch.sweep.overlaps(&polygons, u64::MAX);
-    assert!(!flagged && test > visit, "{test}");
-    // The test is charged on the first visit only.
-    assert_eq!(work(1), load + visit + test);
-    assert_eq!(work(2), load + 2 * visit + test);
-    assert_eq!(work(3), load + 510 * visit + test);
-    // Charged on every visit, it would pass the picture's limit, which is
-    // the smaller at 10 px per em.
-    let limit = paint::max_work(STYLE.size);
-    assert!(
-        limit < MAX_DECODE_WORK && 510 * (visit + test) > limit,
-        "{test}"
-    );
+    let mut shape = Shape::new(&polygons, FillRule::NonZero, usize::MAX);
+    let union = paint::unite(&mut shape, &mut Union::default(), STYLE.size, usize::MAX);
+    assert!(union > visit, "{union}");
+    for (glyph, visits) in [(1, 1), (2, 2), (3, 255)] {
+        assert_eq!(work(glyph), load + visits * (visit + union));
+    }
 }
 
 /// A COLR table `table` with the item variation store whose one region

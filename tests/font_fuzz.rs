@@ -13,14 +13,14 @@
 //! glyph information of random glyphs, stretched to targets from below
 //! their variants to past the repetition cap), and `BASE` table (every
 //! script's baselines and extents, and the baselines of four scripts),
-//! checking that nothing panics, that every raster and picture stays within
-//! the size it reports, that fitting moves no point horizontally and none
-//! by more than a pixel vertically, that every glyph assembly holds the
-//! glyphs its repetitions give, that a glyph's name or CID leads back to
-//! the first glyph that has it, that a WOFF or WOFF2 face that decodes whole
-//! also decodes in part, listing its tables at their lengths and giving
-//! each one asked for as the whole face holds it, and that what of the
-//! result compresses to WOFF or WOFF2 unpacks to as many faces, which open.
+//! checking that nothing panics, also in drawing the rasters, that every
+//! raster and picture stays within the size it reports, that fitting moves no
+//! point horizontally and none by more than a pixel vertically, that every
+//! glyph assembly holds the glyphs its repetitions give, that a glyph's name or
+//! CID leads back to the first glyph that has it, that a WOFF or WOFF2 face
+//! that decodes whole also decodes in part, listing its tables at their lengths
+//! and giving each one asked for as the whole face holds it, and that what of
+//! the result compresses to WOFF or WOFF2 unpacks to as many faces, which open.
 //! Every [`CONVERTED`]th input also goes to the other kind of outlines and
 //! back, where each face that opened must open, with as many glyphs, all of
 //! which draw. A failure prints the iteration, which reproduces its input.
@@ -44,7 +44,7 @@ use faetype::convert::{Outlines, convert};
 use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::fit::Mode;
 use faetype::outline::{Command, IDENTITY};
-use faetype::raster::{SUPERSAMPLE, UNIT};
+use faetype::raster::{Raster, UNIT};
 use faetype::tables::Tag;
 use faetype::tables::base::{self, BaseTable, Baseline};
 use faetype::tables::math::{Axis, Constant, Corner, MathTable, Stretched};
@@ -59,6 +59,9 @@ const ITERATIONS: u64 = 20_000;
 
 /// Seeds larger than this are left out, to keep iterations quick.
 const MAX_SEED: u64 = 64 << 10;
+
+/// The most pixels a side of a raster whose coverage is drawn, for the same.
+const MAX_DRAWN: u32 = 1024;
 
 /// Of how many inputs one is converted.
 const CONVERTED: usize = 8;
@@ -449,7 +452,7 @@ fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
         let mut scratch = Scratch::default();
         let mut commands = Vec::new();
         let mut fitted = Vec::new();
-        let mut lines = Vec::new();
+        let mut pixels = Vec::new();
         let count = face.glyph_count;
         let random_glyphs: Vec<u16> = (0..8)
             .map(|_| random.below(usize::from(count)) as u16)
@@ -461,7 +464,6 @@ fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
             let _ = instance.advance(glyph, &mut scratch);
             let _ = instance.vertical_advance(glyph, &mut scratch);
             let _ = instance.vertical_origin(glyph, &mut scratch);
-            lines.clear();
             let size = [1.0, 7.5, 16.0, 31.25, 120.0][random.below(5)];
             let phase = [random.below(4) as f32 / 4.0, random.below(4) as f32 / 4.0];
             let _ = bitmap::color_glyph(&face, glyph, size);
@@ -504,32 +506,26 @@ fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
                 0 | 1 => FaceInstance::raster,
                 _ => FaceInstance::turned_raster,
             };
-            if let Some(raster) = raster(
-                &instance,
-                glyph,
-                size,
-                phase,
-                mode,
-                &mut scratch,
-                &mut lines,
-            ) {
-                let factor = if raster.overlap {
-                    SUPERSAMPLE as i32
-                } else {
-                    1
+            let drawn = raster(&instance, glyph, size, phase, mode, &mut scratch);
+            if let Some(Raster { width, height, .. }) = drawn {
+                let shape = scratch.figure().shape();
+                let unit = if shape.is_large() { 4 * UNIT } else { UNIT };
+                let inside = |&[x, y]: &[i32; 2]| {
+                    (0..=width as i32 * unit).contains(&x)
+                        && (0..=height as i32 * unit).contains(&y)
                 };
-                let width = raster.raster.width as i32 * UNIT * factor;
-                let height = raster.raster.height as i32 * UNIT * factor;
-                let inside = |x: i32, y: i32| (0..=width).contains(&x) && (0..=height).contains(&y);
-                if let Some(line) = lines
-                    .iter()
-                    .find(|l| !inside(l.x0, l.y0) || !inside(l.x1, l.y1))
-                {
+                let points = &shape.polylines().points;
+                if let Some(point) = points.iter().find(|&point| !inside(point)) {
                     return Err(format!(
-                        "glyph {glyph}'s line {line:?} leaves its {} × {} raster",
+                        "glyph {glyph}'s point {point:?} leaves its {} × {} raster",
                         number(width),
                         number(height)
                     ));
+                }
+                if width <= MAX_DRAWN && height <= MAX_DRAWN {
+                    pixels.clear();
+                    pixels.resize((width * height) as usize, 0);
+                    scratch.fill(&mut pixels, width as usize);
                 }
             }
         }

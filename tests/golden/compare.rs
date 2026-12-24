@@ -28,10 +28,10 @@ fn file(dir: &Path, block: &Block) -> PathBuf {
 pub fn keep(blocks: &[Block], dir: &Path) {
     fs::create_dir_all(dir).unwrap();
     corpus::share(blocks, |block| {
-        let (mut scratch, mut lines, mut out) = (Scratch::default(), Vec::new(), Vec::new());
+        let (mut scratch, mut out) = (Scratch::default(), Vec::new());
         for glyph in block.glyphs() {
             let own = &block.entry.instance;
-            drawings(own, glyph, &mut scratch, &mut lines, |index, drawing| {
+            drawings(own, glyph, &mut scratch, |index, drawing| {
                 let ([x, y], width) = (drawing.at, drawing.width as i32);
                 let (channels, bytes) = (drawing.channels as i32, drawing.pixels.len() as i32);
                 for value in [i32::from(glyph), index as i32, x, y, width, channels, bytes] {
@@ -124,12 +124,12 @@ fn differ(change: &mut Change, index: usize, was: Option<&Drawing>, is: Option<&
 /// they are not kept. O(as for [`drawings`] and [`differ`]) a glyph.
 fn changes(block: &Block, dir: &Path) -> Option<Vec<(u16, Change)>> {
     let kept = kept(&fs::read(file(dir, block)).ok()?);
-    let (mut scratch, mut lines, mut changes) = (Scratch::default(), Vec::new(), Vec::new());
+    let (mut scratch, mut changes) = (Scratch::default(), Vec::new());
     for glyph in block.glyphs() {
         let mut change = Change::default();
         let mut drawn = [false; 3 * SIZES.len()];
         let own = &block.entry.instance;
-        drawings(own, glyph, &mut scratch, &mut lines, |index, drawing| {
+        drawings(own, glyph, &mut scratch, |index, drawing| {
             drawn[index] = true;
             let was = kept.get(&(glyph, index));
             if was.is_none_or(|was| was.pixels != drawing.pixels || was.at != drawing.at) {

@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::bitmap::tests::png;
+use crate::flatten::Polygons;
 use crate::image::part::Part;
 use crate::image::{Encoded, Work};
 use crate::raster::FillRule;
@@ -123,14 +124,19 @@ fn rectangle(x0: f64, y0: f64, x1: f64, y1: f64) -> Shape {
 /// The polygon through `points`, in pixels.
 fn polygon(points: &[[f64; 2]]) -> Shape {
     let unit = |v: f64| (v * 256.0).round() as i32;
-    Shape {
-        polygons: Polygons {
-            points: points.iter().map(|point| point.map(unit)).collect(),
-            ends: vec![points.len()],
-        },
-        rule: FillRule::NonZero,
-        supersample: false,
+    let points = points.iter().map(|point| point.map(unit)).collect();
+    shape(points, FillRule::NonZero, false)
+}
+
+/// What the polygon through `points`, in raster units, fills under `rule`,
+/// drawn four times as large if `large`.
+fn shape(points: Vec<[i32; 2]>, rule: FillRule, large: bool) -> Shape {
+    let ends = vec![points.len()];
+    let mut shape = Shape::new(&Polygons { points, ends }, rule, usize::MAX);
+    if large {
+        shape.enlarge(usize::MAX);
     }
+    shape
 }
 
 // The Porter–Duff operators and blend modes, as Compositing and Blending
@@ -537,14 +543,14 @@ fn a_fill_takes_its_coverage_and_shapes_past_the_picture_keep_their_winding() {
         let coverage = (2.5 - (x - 0.5)).clamp(0.0, 1.0);
         atlas([coverage, 0.0, 0.0, coverage])
     });
-    // A supersampled shape and an even-odd one.
-    let mut ring = rectangle(0.0, 0.0, 4.0, 4.0);
-    ring.polygons
-        .points
-        .extend([[256, 256], [768, 256], [768, 768], [256, 768]]);
-    ring.polygons.ends.push(8);
-    ring.rule = FillRule::EvenOdd;
-    ring.supersample = true;
+    // An even-odd ring four times as large.
+    let square = |from, to| [[from, from], [to, from], [to, to], [from, to]];
+    let ring = Polygons {
+        points: [square(0, 1024), square(256, 768)].concat(),
+        ends: vec![4, 8],
+    };
+    let mut ring = Shape::new(&ring, FillRule::EvenOdd, usize::MAX);
+    ring.enlarge(usize::MAX);
     let picture = run(
         &[Op::Fill {
             shape: Some(ring),
@@ -1144,25 +1150,13 @@ fn limits_abandon_the_picture() {
 
 #[test]
 fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
-    // A supersampled zigzag of n lines down a 1.024 px picture: each line
-    // crosses 4.096 raster rows in four 1.024-row pieces, 32.832 units.
-    let zigzag = |n: i32| Shape {
-        polygons: Polygons {
-            points: (0..n)
-                .map(|i| [i * 5, if i % 2 == 0 { 0 } else { 1024 * 256 }])
-                .collect(),
-            ends: vec![n as usize],
-        },
-        rule: FillRule::NonZero,
-        supersample: true,
+    // A zigzag of n lines down a 1.024 px picture, drawn four times as
+    // large: each line crosses 4.096 rows, about 32.800 units.
+    let zigzag = |n: i32| {
+        let point = |i| [i * 5, if i % 2 == 0 { 0 } else { 1024 * 256 }];
+        shape((0..n).map(point).collect(), FillRule::NonZero, true)
     };
-    let walked = |n: i32| {
-        let mut lines = Vec::new();
-        zigzag(n)
-            .polygons
-            .lines_within([0, 0], 4, &mut lines, u64::MAX)
-            .unwrap()
-    };
+    let walked = |n| zigzag(n).walk(&area(1024, 1024));
     let draw = |shape: Shape, size: f32| {
         let op = Op::Fill {
             shape: Some(shape),
@@ -1205,12 +1199,6 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
         execute(&ops, area(1024, 1024), Space::Linear, 2048.0),
         Err(Error::Fill)
     );
-    // Planning stops making lines once they pass the fill's limit.
-    let shape = zigzag(50_000);
-    let mut out = Vec::new();
-    let most = max_fill_work(16.0);
-    assert_eq!(plan::lines(&shape, shape.pixels(), most, &mut out), None);
-    assert!(out.len() < 1000, "{}", out.len());
     // Counted alone, within the picture, it takes what walking it takes and
     // the pixels of the blocks that hold its 8 × 1.024 px bounds.
     let op = Op::Fill {
@@ -1222,7 +1210,7 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
 
 #[test]
 fn long_thin_shapes_stay_far_within_the_picture_limit() {
-    // A line 2 px high through `points`, supersampled.
+    // A line 2 px high through `points`, drawn four times as large.
     let thin = |points: Vec<[f64; 2]>| {
         let edge = |down: f64| points.iter().map(move |&[x, y]| [x, y + down]);
         let around = edge(0.0).chain(edge(2.0).rev());
@@ -1230,14 +1218,7 @@ fn long_thin_shapes_stay_far_within_the_picture_limit() {
             .map(|p| p.map(|v| (v * 256.0).round() as i32))
             .collect();
         Op::Fill {
-            shape: Some(Shape {
-                polygons: Polygons {
-                    ends: vec![points.len()],
-                    points,
-                },
-                rule: FillRule::NonZero,
-                supersample: true,
-            }),
+            shape: Some(shape(points, FillRule::NonZero, true)),
             paint: Paint::Solid([0.0, 0.0, 0.0, 1.0]),
         }
     };
@@ -1278,10 +1259,14 @@ fn a_shape_resolves_only_the_rows_its_layer_holds() {
         solid(&mask),
         Op::Pop,
     ];
-    let held = Bounds::new([0, 10, 64, 12]);
-    let walk = |shape| plan::lines(shape, held, u64::MAX, &mut Vec::new()).unwrap();
-    // Reading the operations, the surface, both shapes' lines within the 2
-    // rows, and those of both layers cleared and covered, then composited.
+    let walk = |shape: &Shape| {
+        shape.walk(&Raster {
+            y: 10,
+            ..area(64, 2)
+        })
+    };
+    // Reading the operations, the surface, both shapes' lines there, and the
+    // 2 rows of both layers cleared and covered, then composited.
     let read = plan::reading(&ops);
     assert_eq!(
         work(&ops, area(64, 64), Space::Linear, SIZE, 0),
@@ -1340,7 +1325,7 @@ fn each_paint_and_mode_counts_what_it_costs() {
     // A shape counts its lines and, once for its coverage and its colour, all
     // eight pixels of each block that holds some of it.
     let bar = rectangle(0.0, 0.0, 1.0, 4.0);
-    let walk = plan::lines(&bar, bar.pixels(), u64::MAX, &mut Vec::new()).unwrap();
+    let walk = bar.walk(&bar.pixels());
     for (paint, each) in [(solid.clone(), 1), (linear(2, Extend::Pad), 1), (image, 8)] {
         let shaped = Op::Fill {
             shape: Some(bar.clone()),
@@ -1376,18 +1361,11 @@ fn a_picture_drawn_in_bands_is_the_one_drawn_whole() {
         seed ^= seed << 5;
         f64::from(seed % 1_000_000) / 1e6 * range - 20.0
     };
-    let mut star = |rule, supersample| {
+    let mut star = |rule, large| {
         let points: Vec<[i32; 2]> = (0..31)
             .map(|_| [random(150.0), random(140.0)].map(|v| (v * 256.0).round() as i32))
             .collect();
-        Some(Shape {
-            polygons: Polygons {
-                ends: vec![points.len()],
-                points,
-            },
-            rule,
-            supersample,
-        })
+        Some(shape(points, rule, large))
     };
     let paint = |color| Paint::Solid(color);
     let mut ops = vec![
@@ -1658,8 +1636,10 @@ fn a_shape_covers_a_tile_as_it_does_the_whole() {
         turned([70_000.0, 30.0], 70_710.0, 4, 0.01),
     ];
     for (mut shape, width) in shapes.into_iter().zip([120, 120, 120, 3000, 120]) {
-        for supersample in [false, true] {
-            shape.supersample = supersample;
+        for large in [false, true] {
+            if large {
+                shape.enlarge(usize::MAX);
+            }
             let ops = [Op::Fill {
                 shape: Some(shape.clone()),
                 paint: Paint::Solid([1.0; 4]),
@@ -1821,9 +1801,12 @@ fn pictures_draw_into_straight_images_within_a_shared_budget() {
 
 #[test]
 fn counting_takes_the_work_drawing_takes() {
-    let shape = |x0, y0, x1, y1, supersample| Shape {
-        supersample,
-        ..rectangle(x0, y0, x1, y1)
+    let shape = |x0, y0, x1, y1, large| {
+        let mut shape = rectangle(x0, y0, x1, y1);
+        if large {
+            shape.enlarge(usize::MAX);
+        }
+        shape
     };
     let group = |clip: Option<Shape>, filter: Option<Arc<Filter>>| {
         Op::Push(Group {
@@ -2200,24 +2183,17 @@ fn random_ops(seed: u32) -> Vec<Op> {
     // For each open group, whether it draws its mask.
     let mut open: Vec<bool> = Vec::new();
     for _ in 0..12 {
-        let mut shape = || {
+        let mut any = || {
             let mut at = || [random(26 * 256), random(20 * 256)].map(|v| v as i32 - 512);
             let points: Vec<[i32; 2]> = (0..3).map(|_| at()).collect();
             let [[x0, y0], [x1, y1]] = [at(), at()].map(|p| p.map(|v| f64::from(v) / 256.0));
             match random(3) {
-                0 => Shape {
-                    polygons: Polygons {
-                        ends: vec![points.len()],
-                        points,
-                    },
-                    rule: FillRule::NonZero,
-                    supersample: random(2) == 0,
-                },
+                0 => shape(points, FillRule::NonZero, random(2) == 0),
                 1 => rectangle(x0, y0, x1, y1),
                 _ => rectangle(x0.round(), y0.round(), x1.round(), y1.round()),
             }
         };
-        let (shape, clip) = (shape(), shape());
+        let (shape, clip) = (any(), any());
         let mut byte = || [0, 130, 201, 255, 255, 255][random(6) as usize] as f32 / 255.0;
         let (color, opacity) = ([byte(), byte(), byte(), byte()], byte());
         match random(8) {
@@ -2531,8 +2507,8 @@ fn a_picture_whose_filters_pass_the_memory_draws_in_parts() {
 
 #[test]
 fn a_part_counts_all_that_it_reads() {
-    // 32 for an op and a primitive, and one for a point, a gradient stop,
-    // and a primitive's input.
+    // 32 for an op and a primitive, and one for a point, a contour's first
+    // again as it ends there, a gradient stop, and a primitive's input.
     let gradient = |count: usize| {
         let mut line = color_line(Extend::Pad);
         line.stops.truncate(count);
@@ -2554,7 +2530,7 @@ fn a_part_counts_all_that_it_reads() {
         shape: Some(rectangle(0.0, 0.0, 4.0, 4.0)),
         paint: Paint::Solid([1.0; 4]),
     };
-    assert_eq!(plan::reading(&[square]), 32 + 4);
+    assert_eq!(plan::reading(&[square]), 32 + 5);
 }
 
 #[test]

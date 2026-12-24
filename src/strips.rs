@@ -7,24 +7,19 @@
 //! tile though they add no cover; each line's hits in one tile row are a
 //! run of columns, and the runs are sorted by row and column with a radix
 //! sort. Touching runs of a tile row merge into a strip of edge tiles,
-//! which the executors fill as one job whose prefix sums start from the
+//! which the GPU fills as one job whose prefix sums start from the
 //! winding of the gap before it. A gap is touched by no line, so its
 //! winding is the same in all its pixel rows: the covers of the strips
 //! left of it, summed over the tile row's height, divided by that height.
-//! A gap the fill rule fills is a span, drawn solid.
-//!
-//! [`fill_work`] counts what filling a raster takes in whichever form the
-//! path renderer fills it, so its producers can bound it
-//! ([`crate::raster::max_work`]) before any job runs. [`Tiling::draw`]
-//! assembles a tiling's strips and spans into a caller's R8 buffer on the
-//! CPU, for a caller without a GPU.
+//! A gap whose winding is not 0 is a span, drawn solid. The lines of a
+//! [union](crate::overlap) leave some level edges out: where one would
+//! part a gap's rows, the covers are no whole number of heights, and the
+//! gap joins the strip.
 
 use std::ops::Range;
 
-use super::atlas::MAX_ENTRY;
-use super::raster::{
-    CROSSING, CpuRasterizer, FillRule, Line, MAX_RASTER, SUPERSAMPLE, UNIT, Walk, resolve_work,
-};
+use super::flatten::Polygons;
+use super::raster::{Figure, Raster, UNIT, Walk};
 
 /// A tile's side in pixels.
 pub const TILE: u32 = 16;
@@ -46,7 +41,7 @@ pub struct Strip {
     pub walks: Range<u32>,
 }
 
-/// A gap between two strips that the fill rule fills.
+/// A gap between two strips that the path fills.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
     pub row: u32,
@@ -54,10 +49,9 @@ pub struct Span {
     pub tiles: u32,
 }
 
-/// A tile's side in raster units as a shift, single-sampled and
-/// supersampled: a power of two, so a floor division by it is a shift.
-const TILE_SHIFT: u32 = (TILE * UNIT as u32).trailing_zeros();
-const SUPERSAMPLED_TILE_SHIFT: u32 = (TILE * SUPERSAMPLE * UNIT as u32).trailing_zeros();
+/// A tile's side in raster units as a shift: a power of two, so a floor
+/// division by it is a shift.
+const SHIFT: u32 = (TILE * UNIT as u32).trailing_zeros();
 
 /// A line's hit on one tile row: its dense tile index `row * columns + first`
 /// in `key`, its last tile index `row * columns + last` in `last`, the cover
@@ -81,16 +75,9 @@ pub struct Tiling {
     pub strips: Vec<Strip>,
     pub spans: Vec<Span>,
     /// Each strip's walks in turn: the lines of its tiles but horizontal
-    /// ones, each clipped to the strip's tile row once, as
-    /// [`crate::raster::Walk::new`] clips a line to a job's rows, relative
-    /// to the strip's top-left corner.
+    /// ones, each clipped to the strip's tile row once, relative to the
+    /// strip's top-left corner.
     pub walks: Vec<Walk>,
-    /// The raster it was built for: its sides in pixels, whether it
-    /// supersamples, and its fill rule.
-    width: u32,
-    height: u32,
-    supersample: bool,
-    rule: FillRule,
     /// The number of hits binned, the first of `hits` and of `clips`,
     /// which grow only when they fill and keep their lengths between
     /// builds; sorting may swap `hits` with `sorted`.
@@ -105,21 +92,19 @@ pub struct Tiling {
     counts: Vec<u32>,
 }
 
-/// A raster's tiles as binning keys them: `shift` the bits of a tile's
-/// side in raster units, and `columns` and `rows` of tiles.
+/// A raster's tiles as binning keys them.
 #[derive(Clone, Copy)]
 struct Grid {
-    shift: u32,
     columns: u32,
     rows: u32,
 }
 
 impl Grid {
-    /// The column of tiles x lies in, those past either side clamped to
-    /// it. O(1).
+    /// The column of tiles x lies in, the last for the raster's right side.
+    /// O(1).
     #[inline(always)]
     fn column(self, x: i32) -> u32 {
-        (x >> self.shift).max(0).min(self.columns as i32 - 1) as u32
+        (x >> SHIFT).min(self.columns as i32 - 1) as u32
     }
 
     /// The hit on tile row `row` between the columns `a` and `b`, either
@@ -136,64 +121,58 @@ impl Grid {
     }
 }
 
-/// Writes each of `lines`' hits on the tile rows of `grid` it crosses into
-/// `hits` from the first, in the order of the lines, and its walk within
-/// each row, relative to the row's left end, into `clips` at the hit's
-/// index, growing both as they fill; returns the number of hits. O(l + h)
-/// for l lines and h hits.
-fn bin(lines: &[Line], grid: Grid, hits: &mut Vec<Hit>, clips: &mut Vec<Walk>) -> usize {
-    let within = if grid.shift == SUPERSAMPLED_TILE_SHIFT {
-        bin_within::<SUPERSAMPLED_TILE_SHIFT>
-    } else {
-        bin_within::<TILE_SHIFT>
-    };
-    let mut at = (0, 0);
-    loop {
-        let room = hits.len().min(clips.len());
-        match within(lines, grid, &mut hits[..room], &mut clips[..room], at) {
-            Ok(n) => return n,
-            Err(full) => at = full,
-        }
-        let len = (2 * room).max(64);
-        hits.resize(hits.len().max(len), Hit::default());
-        clips.resize(clips.len().max(len), Walk::default());
+/// Writes the hits of the lines of `polylines`, which lie within the raster,
+/// on the tile rows of `grid` they cross into `hits` from the first, in the
+/// order of the lines, and each line's walk within each row, relative to the
+/// row's left end, into `clips` at the hit's index, growing both as they
+/// fill; returns the number of hits. O(p + h) for p points and h hits.
+fn bin(polylines: &Polygons, grid: Grid, hits: &mut Vec<Hit>, clips: &mut Vec<Walk>) -> usize {
+    let mut n = 0;
+    for polyline in polylines.contours() {
+        let mut at = (0, n);
+        n = loop {
+            let room = hits.len().min(clips.len());
+            match bin_within(polyline, grid, &mut hits[..room], &mut clips[..room], at) {
+                Ok(n) => break n,
+                Err(full) => at = full,
+            }
+            let len = (2 * room).max(64);
+            hits.resize(hits.len().max(len), Hit::default());
+            clips.resize(clips.len().max(len), Walk::default());
+        };
     }
+    n
 }
 
-/// [`bin`] of `lines` from line `index` and hit `n` into `hits` and
-/// `clips`, of the same length: the number of hits, or where they filled,
-/// the indices of the line that did not fit and of its first hit. O(l + h)
-/// for l lines and h hits.
-fn bin_within<const SHIFT: u32>(
-    lines: &[Line],
+/// [`bin`] of the lines of one polyline from point `index` and hit `n` into
+/// `hits` and `clips`, of the same length: the number of hits, or where they
+/// filled, the indices of the line that did not fit and of its first hit.
+/// O(p + h) for p points and h hits.
+fn bin_within(
+    polyline: &[[i32; 2]],
     grid: Grid,
     hits: &mut [Hit],
     clips: &mut [Walk],
     (mut index, mut n): (usize, usize),
 ) -> Result<usize, (usize, usize)> {
-    let grid = Grid {
-        shift: SHIFT,
-        ..grid
-    };
     let clips = &mut clips[..hits.len()];
-    while let Some(line) = lines.get(index) {
-        let &Line { x0, y0, x1, y1 } = line;
-        let (ya, yb) = (y0.min(y1), y0.max(y1));
+    while let Some(&[from, to]) = polyline[index..].first_chunk() {
+        let up = to[1] < from[1];
+        let ([xa, ya], [xb, yb]) = if up { (to, from) } else { (from, to) };
         let row = ya >> SHIFT;
         if ya == yb || row == (yb - 1) >> SHIFT {
             // Within one tile row, its walk the line itself, unless it is
-            // horizontal.
+            // horizontal, as one on the raster's lower side is, which touches
+            // no tile.
             if (row as u32) < grid.rows {
                 let (Some(hit), Some(clip)) = (hits.get_mut(n), clips.get_mut(n)) else {
                     return Err((index, n));
                 };
-                let (a, b) = (grid.column(x0), grid.column(x1));
+                let (a, b) = (grid.column(xa), grid.column(xb));
                 if ya == yb {
                     *hit = grid.hit(row, a, b, 0, NO_WALK);
                 } else {
-                    *hit = grid.hit(row, a, b, y1 - y0, n as u32);
-                    let up = y1 < y0;
-                    let (xa, xb) = if up { (x1, x0) } else { (x0, x1) };
+                    *hit = grid.hit(row, a, b, to[1] - from[1], n as u32);
                     let oy = row << SHIFT;
                     *clip = Walk {
                         xa,
@@ -209,175 +188,65 @@ fn bin_within<const SHIFT: u32>(
                 }
                 n += 1;
             }
-        } else if row >= 0 && row + 1 == (yb - 1) >> SHIFT && ((row + 1) as u32) < grid.rows {
-            // Across two tile rows of the raster, as most crossing lines
-            // of a glyph's curves are: as `cross` bins it, inline, from
-            // its exact x where it crosses the rows' boundary.
-            let (Some([hit, next]), Some([clip, below])) =
-                (hits.get_mut(n..n + 2), clips.get_mut(n..n + 2))
-            else {
+        } else {
+            let end = n + (((yb - 1) >> SHIFT) + 1 - row) as usize;
+            let (Some(into), Some(walks)) = (hits.get_mut(n..end), clips.get_mut(n..end)) else {
                 return Err((index, n));
             };
-            let up = y1 < y0;
-            let (xa, xb) = if up { (x1, x0) } else { (x0, x1) };
-            let (dir, tag) = if up { (-1, Walk::UP) } else { (1, 0) };
-            let (oy, boundary) = (row << SHIFT, (row + 1) << SHIFT);
-            let (x, r) = x_at(xa, ya, xb, yb, boundary);
-            let crossed = grid.column(x);
-            *hit = grid.hit(
-                row,
-                grid.column(xa),
-                crossed,
-                dir * (boundary - ya),
-                n as u32,
-            );
-            *next = grid.hit(
-                row + 1,
-                crossed,
-                grid.column(xb),
-                dir * (yb - boundary),
-                n as u32 + 1,
-            );
-            *clip = Walk {
-                xa,
-                ya: ya - oy,
-                xb,
-                yb: yb - oy,
-                start_y: ya - oy,
-                start_x: xa,
-                start_r: 0,
-                end_y: 1 << SHIFT,
-                tag,
-            };
-            *below = Walk {
-                xa,
-                ya: ya - boundary,
-                xb,
-                yb: yb - boundary,
-                start_y: 0,
-                start_x: x,
-                start_r: r,
-                end_y: yb - boundary,
-                tag,
-            };
-            n += 2;
-        } else {
-            // Across the raster's rows it crosses: none above or below
-            // them, where its x is never taken.
-            let first = row.max(0);
-            let last = (((yb - 1) >> SHIFT) + 1).min(grid.rows as i32);
-            if first < last {
-                let end = n + (last - first) as usize;
-                let (Some(into), Some(walks)) = (hits.get_mut(n..end), clips.get_mut(n..end))
-                else {
-                    return Err((index, n));
-                };
-                cross::<SHIFT>(line, first, grid, into, walks, n as u32);
-                n = end;
-            }
+            cross([from, to], row, grid, into, walks, n as u32);
+            n = end;
         }
         index += 1;
     }
     Ok(n)
 }
 
-/// The hits of line `line`, which crosses tile rows, on the rows from
-/// `first`, one for each of `hits`, and their walks into `clips`, their
-/// indices from `walk`: from where it enters each row to where it leaves
-/// it. Its x where it enters each row is exact, xa + ⌊(y − ya) dx / dy⌋
-/// and the remainder, as [`Walk::new`] finds where a line enters a job's
-/// rows; its floor finds the same tile as the exact value, and a row's
-/// bottom is the next one's top. O(h) for its h hits.
-#[inline(never)]
-fn cross<const SHIFT: u32>(
-    line: &Line,
+/// The hits of a line that crosses tile rows on each of them, from `first`,
+/// one for each of `hits`, and their walks into `clips`, their indices from
+/// `walk`: from where it enters each row to where it leaves it. Its x where
+/// it enters each row after the first is exact, xa + ⌊(y − ya) dx / dy⌋ and
+/// the remainder; its floor finds the same tile as the exact value, and a
+/// row's bottom is the next one's top. O(h) for its h hits.
+fn cross(
+    [from, to]: [[i32; 2]; 2],
     first: i32,
     grid: Grid,
     hits: &mut [Hit],
     clips: &mut [Walk],
     walk: u32,
 ) {
-    let (xa, ya, xb, yb) = oriented(line);
-    let (dir, tag) = if line.y1 < line.y0 {
-        (-1, Walk::UP)
-    } else {
-        (1, 0)
-    };
-    // First where it enters each row, relative to the row's top, and the
-    // exact x there: the first row at its top end or the raster's top,
-    // each after it at its top. The hits are written after.
-    let top = first << SHIFT;
-    let (y, (x, r)) = if top > ya {
-        (top, x_at(xa, ya, xb, yb, top))
-    } else {
-        (ya, (xa, 0))
-    };
-    let mut rows = clips.iter_mut().zip(first..);
-    if let Some((clip, _)) = rows.next() {
-        (clip.start_y, clip.start_x, clip.start_r) = (y - top, x, r);
-    }
-    for (clip, row) in rows {
-        let (x, r) = x_at(xa, ya, xb, yb, row << SHIFT);
-        (clip.start_y, clip.start_x, clip.start_r) = (0, x, r);
-    }
-    // Where it leaves the last row: at its end, or at the raster's bottom,
-    // at most 2³⁰ raster units within MAX_RASTER a side.
-    let last = first + clips.len() as i32 - 1;
-    let below = i64::from(last + 1) << SHIFT;
-    let (end_x, end_y) = if below < i64::from(yb) {
-        (x_at(xa, ya, xb, yb, below as i32).0, 1 << SHIFT)
-    } else {
-        (xb, yb - (last << SHIFT))
-    };
-    // Each row's hit, from the x where it enters to where it leaves, the
-    // next row's, and the rest of its walk.
-    let mut column = grid.column(x);
-    for (i, ((hit, row), walk)) in hits.iter_mut().zip(first..).zip(walk..).enumerate() {
-        let (next, bottom) = match clips.get(i + 1) {
-            Some(below) => (below.start_x, 1 << SHIFT),
-            None => (end_x, end_y),
+    let up = to[1] < from[1];
+    let ([xa, ya], [xb, yb]) = if up { (to, from) } else { (from, to) };
+    let (dir, tag) = if up { (-1, Walk::UP) } else { (1, 0) };
+    let (dx, dy) = (i64::from(xb) - i64::from(xa), i64::from(yb) - i64::from(ya));
+    let mut enters = (ya, xa, 0);
+    for ((hit, clip), (row, walk)) in hits.iter_mut().zip(clips).zip((first..).zip(walk..)) {
+        let (oy, below) = (row << SHIFT, (row + 1) << SHIFT);
+        // Where it leaves: at its end, or at the row's bottom.
+        let (end, x, r) = if yb <= below {
+            (yb, xb, 0)
+        } else {
+            let across = (i64::from(below) - i64::from(ya)) * dx;
+            // `dy`, at least 1, so that the divisions check for neither zero
+            // nor overflow.
+            let x = i64::from(xa) + across.div_euclid(dy.max(1));
+            (below, x as i32, across.rem_euclid(dy.max(1)) as i32)
         };
-        let next_column = grid.column(next);
-        let clip = &mut clips[i];
-        let oy = row << SHIFT;
-        *hit = grid.hit(
-            row,
-            column,
-            next_column,
-            dir * (bottom - clip.start_y),
-            walk,
-        );
-        (clip.xa, clip.ya, clip.xb, clip.yb) = (xa, ya - oy, xb, yb - oy);
-        (clip.end_y, clip.tag) = (bottom, tag);
-        column = next_column;
+        let (start, start_x, start_r) = std::mem::replace(&mut enters, (end, x, r));
+        let (a, b) = (grid.column(start_x), grid.column(x));
+        *hit = grid.hit(row, a, b, dir * (end - start), walk);
+        *clip = Walk {
+            xa,
+            ya: ya - oy,
+            xb,
+            yb: yb - oy,
+            start_y: start - oy,
+            start_x,
+            start_r,
+            end_y: end - oy,
+            tag,
+        };
     }
-}
-
-/// `line` from its top end to its bottom end, (xa, ya, xb, yb). O(1).
-#[inline(always)]
-fn oriented(&Line { x0, y0, x1, y1 }: &Line) -> (i32, i32, i32, i32) {
-    if y1 < y0 {
-        (x1, y1, x0, y0)
-    } else {
-        (x0, y0, x1, y1)
-    }
-}
-
-/// x at `y` strictly between `ya` and `yb` on the line from (`xa`, `ya`) to
-/// (`xb`, `yb`), exact: xa + ⌊(y − ya) dx / dy⌋ and the remainder. O(1).
-#[inline(always)]
-fn x_at(xa: i32, ya: i32, xb: i32, yb: i32, y: i32) -> (i32, i32) {
-    // dy, at least 1 as ya < yb, taken as at least 1, so the division
-    // checks for neither zero nor overflow.
-    let (dx, dy) = (
-        i64::from(xb) - i64::from(xa),
-        (i64::from(yb) - i64::from(ya)).max(1),
-    );
-    let offset = (i64::from(y) - i64::from(ya)) * dx;
-    (
-        (i64::from(xa) + offset.div_euclid(dy)) as i32,
-        offset.rem_euclid(dy) as i32,
-    )
 }
 
 /// The bits a value up to `max` takes. O(1).
@@ -386,59 +255,39 @@ fn bits(max: u32) -> u32 {
 }
 
 impl Tiling {
-    /// Empties its strips, spans, and walks, and forgets its raster,
-    /// keeping its allocations.
+    /// Empties its strips, spans, and walks, keeping its allocations.
     pub fn clear(&mut self) {
         self.strips.clear();
         self.spans.clear();
         self.walks.clear();
         self.count = 0;
-        (self.width, self.height) = (0, 0);
     }
 
-    /// Tiles `lines`, in raster units relative to the corner of a `width`
-    /// × `height` pixel raster, four times as large when `supersample`,
-    /// into strips and the spans `rule` fills. Each line lies within
-    /// [`MAX_EXTENT`](crate::raster::MAX_EXTENT) along both axes, as the
-    /// path renderer splits them ([`crate::raster::push_line`]): binning's
-    /// arithmetic holds only there. A raster past [`MAX_RASTER`] a side,
-    /// whose tile count (`rows × columns`) would pass the 32 bits a hit's
-    /// dense key holds, takes no strips or spans, so it draws nothing, as a
-    /// path past it draws nothing ([`crate::raster::Path::lines`]).
-    /// O(l + h + s) for l lines, h tile rows they cross, and s strips and
-    /// spans.
-    pub fn build(
-        &mut self,
-        lines: &[Line],
-        width: u32,
-        height: u32,
-        supersample: bool,
-        rule: FillRule,
-    ) {
+    /// Tiles what `figure` fills into strips and spans, and gives whether it
+    /// did: a figure that is drawn [four times as
+    /// large](crate::raster::Shape::is_large) has none, as only the CPU draws
+    /// it. O(p + h + s) for p points, h tile rows their lines cross, and s
+    /// strips and spans.
+    #[must_use]
+    pub fn build(&mut self, figure: &Figure) -> bool {
         self.clear();
-        if width > MAX_RASTER || height > MAX_RASTER {
-            return;
+        if figure.shape().is_large() {
+            return false;
         }
-        (self.width, self.height) = (width, height);
-        (self.supersample, self.rule) = (supersample, rule);
-        let shift = if supersample {
-            SUPERSAMPLED_TILE_SHIFT
-        } else {
-            TILE_SHIFT
-        };
-        let columns = width.div_ceil(TILE);
-        let rows = height.div_ceil(TILE);
+        let Raster { width, height, .. } = figure.raster();
+        let [columns, rows] = [width, height].map(|side| side.div_ceil(TILE));
         if columns == 0 || rows == 0 {
-            return;
+            return true;
         }
-        let grid = Grid {
-            shift,
-            columns,
-            rows,
-        };
-        self.count = bin(lines, grid, &mut self.hits, &mut self.clips);
-        // The greatest dense key: within MAX_RASTER a side, at most
-        // 65.536 × 65.536 − 1 (32 bits).
+        let polylines = figure.shape().polylines();
+        self.count = bin(
+            polylines,
+            Grid { columns, rows },
+            &mut self.hits,
+            &mut self.clips,
+        );
+        // The greatest dense key: of a raster of at most MAX_RASTER a side,
+        // within 65.536 × 65.536 − 1 (32 bits).
         let max = (u64::from(rows) * u64::from(columns) - 1) as u32;
         radix_sort(
             &mut self.hits,
@@ -447,15 +296,16 @@ impl Tiling {
             self.count,
             max,
         );
-        self.merge(shift, columns);
+        self.merge(columns);
+        true
     }
 
     /// Merges the sorted hits' touching runs of each tile row into strips,
     /// fills the gaps between them, and gathers each strip's walks, moved
-    /// to its corner, `shift` and `columns` as [`bin`] took them. A gap's
-    /// winding is the covers of the hits left of it summed over the row,
-    /// divided by a tile's side. O(h + s) for h hits and s strips and spans.
-    fn merge(&mut self, shift: u32, columns: u32) {
+    /// to its corner. A gap's winding is the covers of the hits left of it
+    /// summed over the row, divided by a tile's side. O(h + s) for h hits and
+    /// s strips and spans.
+    fn merge(&mut self, columns: u32) {
         let hits = &self.hits[..self.count];
         let Some(head) = hits.first() else {
             return;
@@ -475,18 +325,11 @@ impl Tiling {
         let mut end = 0;
         for (at, hit) in hits.iter().enumerate() {
             // A hit past the open strip's row, or past the column after its
-            // last, starts another strip.
-            if hit.key > row_end || hit.key > open.last.saturating_add(1) {
-                end = open.close(
-                    shift,
-                    row,
-                    row_start,
-                    self.rule,
-                    end,
-                    at,
-                    &mut self.strips,
-                    &mut self.spans,
-                );
+            // last, starts another strip, if the gap between has the same
+            // winding in all its rows.
+            let whole = (open.before + open.cover) & ((1 << SHIFT) - 1) == 0;
+            if hit.key > row_end || whole && hit.key > open.last.saturating_add(1) {
+                end = open.close(row, row_start, end, at, &mut self.strips, &mut self.spans);
                 let same_row = hit.key <= row_end;
                 if !same_row {
                     if hit.key - row_end <= columns {
@@ -515,10 +358,8 @@ impl Tiling {
             open.cover += i64::from(hit.cover);
         }
         open.close(
-            shift,
             row,
             row_start,
-            self.rule,
             end,
             hits.len(),
             &mut self.strips,
@@ -528,7 +369,7 @@ impl Tiling {
         self.walks.reserve(hits.len());
         let clips = &self.clips[..self.count];
         for strip in &mut self.strips {
-            let ox = (strip.column << shift) as i32;
+            let ox = (strip.column << SHIFT) as i32;
             let start = self.walks.len() as u32;
             for hit in &hits[strip.walks.start as usize..strip.walks.end as usize] {
                 if let Some(walk) = clips.get(hit.walk as usize) {
@@ -545,97 +386,6 @@ impl Tiling {
             strip.walks = start..self.walks.len() as u32;
         }
     }
-
-    /// Draws its strips and spans into `out`, the R8 coverage of the raster
-    /// it was built for, its rows `stride` bytes apart from the raster's
-    /// top-left pixel: each strip through `cpu` as one job from its gap's
-    /// winding, clipped to the raster, and each span at full coverage. Where
-    /// a strip or span lies, `out` takes the coverage of filling the whole
-    /// raster as one job, bit for bit; the pixels between them, which the
-    /// path leaves uncovered, are left as they were, so a zeroed `out`
-    /// holds the whole raster's coverage. O(w + c + p) for w walks of its
-    /// strips, c cells they cross, and p pixels of their tiles and its
-    /// spans.
-    ///
-    /// # Panics
-    ///
-    /// When `stride` is less than the raster's width, or `out` holds fewer
-    /// rows than its height.
-    pub fn draw(&self, cpu: &mut CpuRasterizer, out: &mut [u8], stride: usize) {
-        let (width, height) = (self.width as usize, self.height as usize);
-        if width == 0 || height == 0 {
-            return;
-        }
-        assert!(
-            stride >= width && out.len() >= (height - 1) * stride + width,
-            "a {width} × {height} raster takes rows of at least its width"
-        );
-        let tile = TILE as usize;
-        let mut tiles = Vec::new();
-        for strip in &self.strips {
-            let walks = &self.walks[strip.walks.start as usize..strip.walks.end as usize];
-            let wide = (strip.tiles * TILE) as usize;
-            tiles.clear();
-            tiles.resize(wide * tile, 0);
-            cpu.fill_walks(
-                strip.tiles * TILE,
-                TILE,
-                self.rule,
-                self.supersample,
-                strip.winding,
-                walks,
-                &mut tiles,
-                wide,
-            );
-            let (x, y) = (strip.column as usize * tile, strip.row as usize * tile);
-            let columns = wide.min(width - x);
-            for row in 0..tile.min(height - y) {
-                out[(y + row) * stride + x..][..columns]
-                    .copy_from_slice(&tiles[row * wide..][..columns]);
-            }
-        }
-        for span in &self.spans {
-            let (x, y) = (span.column as usize * tile, span.row as usize * tile);
-            let columns = (span.tiles as usize * tile).min(width - x);
-            for row in y..(y + tile).min(height) {
-                out[row * stride + x..][..columns].fill(255);
-            }
-        }
-    }
-}
-
-/// The work of filling `lines`, in raster units from the corner of a
-/// `width` × `height` pixel raster and four times as large when
-/// `supersample`, as the path renderer fills it, besides walking each line
-/// once ([`crate::raster::line_work`]): one job of the raster's cells,
-/// `tiling` left empty, when both its sides fit an atlas entry
-/// ([`MAX_ENTRY`]), even where it draws as strips, which take at most the
-/// walk and 2²⁰ cells more; else the strips `tiling` builds under `rule`
-/// for the strip path to draw, [`CROSSING`] for each line a strip walks
-/// and the cells of the strips' tiles, which hold 104 bytes or so for each
-/// such line; past [`MAX_RASTER`] a side, where [`Tiling::build`] takes no
-/// strips and the raster draws nothing, 0. `lines` lie within
-/// [`MAX_EXTENT`](crate::raster::MAX_EXTENT), as there. O(1) for a raster
-/// that fits an entry, else as for [`Tiling::build`].
-pub fn fill_work(
-    lines: &[Line],
-    width: u32,
-    height: u32,
-    supersample: bool,
-    rule: FillRule,
-    tiling: &mut Tiling,
-) -> u64 {
-    if width <= MAX_ENTRY && height <= MAX_ENTRY {
-        tiling.clear();
-        return resolve_work(width, height, supersample);
-    }
-    tiling.build(lines, width, height, supersample, rule);
-    let tiles: u64 = tiling
-        .strips
-        .iter()
-        .map(|strip| u64::from(strip.tiles))
-        .sum();
-    CROSSING * tiling.count as u64 + tiles * resolve_work(TILE, TILE, supersample)
 }
 
 /// A strip as [`Tiling::merge`] gathers it: its first and last dense keys
@@ -651,30 +401,25 @@ struct Open {
 
 impl Open {
     /// Ends it before hit `hits`, on tile `row` starting at dense key
-    /// `row_start`, a tile's side `1 << shift` raster units: pushes it to
-    /// `strips`, from the winding of the gap before it, its range of hits as
-    /// its walks, and the gap, from column `end`, to `spans` when `rule`
-    /// fills it; returns the column after it. O(1).
-    #[allow(clippy::too_many_arguments)]
+    /// `row_start`: pushes it to `strips`, from the winding of the gap before
+    /// it, its range of hits as its walks, and the gap, from column `end`, to
+    /// `spans` when its winding is not 0; returns the column after it. O(1).
     #[inline(always)]
     fn close(
         &self,
-        shift: u32,
         row: u32,
         row_start: u32,
-        rule: FillRule,
         end: u32,
         hits: usize,
         strips: &mut Vec<Strip>,
         spans: &mut Vec<Span>,
     ) -> u32 {
         let first = self.key - row_start;
-        // The covers before it over a tile's side, rounded toward zero as
-        // a division rounds: only a strip after another in its row has
-        // any, so a filled gap has a strip on either side.
-        let tile = 1i64 << shift;
-        let winding = ((self.before + (self.before >> 63 & (tile - 1))) >> shift) as i32;
-        if filled(winding, rule) {
+        // The covers before it over a tile's side: only a strip after
+        // another in its row has any, so a filled gap has a strip on either
+        // side.
+        let winding = (self.before >> SHIFT) as i32;
+        if winding != 0 {
             spans.push(Span {
                 row,
                 column: end,
@@ -689,14 +434,6 @@ impl Open {
             walks: self.hits..hits as u32,
         });
         self.last - row_start + 1
-    }
-}
-
-/// Whether winding `winding` is filled under `rule`.
-fn filled(winding: i32, rule: FillRule) -> bool {
-    match rule {
-        FillRule::NonZero => winding != 0,
-        FillRule::EvenOdd => winding % 2 != 0,
     }
 }
 
@@ -803,125 +540,67 @@ fn radix_sort(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raster::rasterize;
-    use crate::raster::tests::{bowl, circle, polygon};
+    use crate::raster::cells::Rasterizer;
+    use crate::raster::reference::draw;
+    use crate::raster::tests::{bowl, circle, figure, polygon, together};
+    use crate::raster::{FillRule, MAX_RASTER};
 
-    /// The coverage of `lines` drawn as strips and spans into a zeroed
-    /// `width` × `height` image ([`Tiling::draw`]). O(c + p) for c cells
-    /// crossed and p raster pixels.
-    fn assembled(
-        lines: &[Line],
-        width: u32,
-        height: u32,
-        supersample: bool,
-        rule: FillRule,
-    ) -> Vec<u8> {
-        let mut tiling = Tiling::default();
-        tiling.build(lines, width, height, supersample, rule);
-        let mut image = vec![0u8; width as usize * height as usize];
-        tiling.draw(&mut CpuRasterizer::default(), &mut image, width as usize);
-        image
-    }
-
-    #[test]
-    fn counts_a_fill_as_one_job_or_as_its_strips() {
-        let mut tiling = Tiling::default();
-        // 100 px a side fits an atlas entry: one job of its cells.
-        let small = polygon(&[
-            [0, 0],
-            [100 * 256, 0],
-            [100 * 256, 100 * 256],
-            [0, 100 * 256],
-        ]);
-        let work = fill_work(&small, 100, 100, true, FillRule::NonZero, &mut tiling);
-        assert_eq!(work, 100 * 100 * 16);
-        // 600 × 20 px does not: its top and bottom edges touch the 38
-        // tiles of both tile rows, which each strip walks with the two
-        // sides, six lines in all.
-        let (w, h) = (600 * 256, 20 * 256);
-        let wide = polygon(&[[0, 0], [w, 0], [w, h], [0, h]]);
-        let work = fill_work(&wide, 600, 20, false, FillRule::NonZero, &mut tiling);
-        assert_eq!(tiling.strips.len(), 2);
-        assert_eq!(work, CROSSING * 6 + 2 * 38 * 16 * 16);
-    }
-
-    #[test]
-    fn matches_the_atlas_path_bit_for_bit() {
-        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
-            // A ring and a bowl with filled interiors between edge tiles.
-            let ring = [
-                circle(300.3, 290.0, 280.0, 360, true, 1),
-                circle(300.3, 290.0, 200.5, 300, false, 1),
-            ]
-            .concat();
-            assert_eq!(
-                assembled(&ring, 600, 580, false, rule),
-                rasterize(600, 580, rule, false, &ring)
-            );
-            let bowl = bowl(260.0, 20.0, 150.0, 250.7, 120, 1);
-            assert_eq!(
-                assembled(&bowl, 520, 280, false, rule),
-                rasterize(520, 280, rule, false, &bowl)
-            );
-            // A polygon reaching past the top and bottom of its raster,
-            // whose walks are clipped to its rows, single-sampled and
-            // supersampled, a triangle wholly above it, and a polygon
-            // reaching past its left and right sides, wholly left of it in
-            // some tile rows.
-            for factor in [1, 4] {
-                let (w, h) = (300 * 256 * factor, 200 * 256 * factor);
-                let mut past = polygon(&[
-                    [10 * 256 * factor, 50 * 256 * factor],
-                    [150 * 256 * factor, -70 * 256 * factor],
-                    [w - 5 * 256 * factor, 120 * 256 * factor],
-                    [170 * 256 * factor, h + 60 * 256 * factor],
-                ]);
-                past.extend(polygon(&[
-                    [10 * 256 * factor, -900 * 256 * factor],
-                    [290 * 256 * factor, -300 * 256 * factor],
-                    [30 * 256 * factor, -100 * 256 * factor],
-                ]));
-                past.extend(polygon(&[
-                    [-40 * 256 * factor, 20 * 256 * factor],
-                    [w + 25 * 256 * factor, 60 * 256 * factor],
-                    [120 * 256 * factor, 110 * 256 * factor],
-                    [-3 * 256 * factor, 150 * 256 * factor],
-                    [-70 * 256 * factor, 90 * 256 * factor],
-                ]));
-                let supersample = factor == 4;
-                assert_eq!(
-                    assembled(&past, 300, 200, supersample, rule),
-                    rasterize(300, 200, rule, supersample, &past)
-                );
+    /// Checks that `figure`'s strips, each drawn as a job from its gap's
+    /// winding, and its spans, full, make the image that its cells draw, bit
+    /// for bit. O(w + c + p) for w walks, c cells crossed, and p pixels.
+    fn check(tiling: &mut Tiling, cells: &mut Rasterizer, figure: &Figure) {
+        assert!(tiling.build(figure));
+        let Raster { width, height, .. } = figure.raster();
+        let (width, height) = (width as usize, height as usize);
+        let mut image = vec![0; width * height];
+        let mut put = |row: u32, column: u32, tiles: u32, coverage: &[u8]| {
+            let (x, y) = ((column * TILE) as usize, (row * TILE) as usize);
+            let wide = (tiles * TILE) as usize;
+            for (y, pixels) in (y..height).zip(coverage.chunks(wide)) {
+                let columns = wide.min(width - x);
+                image[y * width + x..][..columns].copy_from_slice(&pixels[..columns]);
             }
-            // Overlapping circles, supersampled.
-            let pair = [
-                circle(130.0, 150.0, 120.0, 200, true, 4),
-                circle(250.0, 150.4, 120.0, 200, true, 4),
-            ]
-            .concat();
-            assert_eq!(
-                assembled(&pair, 380, 300, true, rule),
-                rasterize(380, 300, rule, true, &pair)
-            );
+        };
+        for strip in &tiling.strips {
+            let walks = &tiling.walks[strip.walks.start as usize..strip.walks.end as usize];
+            let (size, walks) = ([strip.tiles * TILE, TILE], walks.iter().copied());
+            let (_, drawn) = draw(size, strip.winding, FillRule::NonZero, walks);
+            put(strip.row, strip.column, strip.tiles, &drawn);
+        }
+        for span in &tiling.spans {
+            let full = vec![255; (span.tiles * TILE * TILE) as usize];
+            put(span.row, span.column, span.tiles, &full);
+        }
+        let mut whole = vec![0; width * height];
+        figure.draw(cells, &mut whole, width);
+        assert!(image == whole, "{:?}", figure.shape());
+    }
+
+    #[test]
+    fn matches_the_whole_raster_bit_for_bit() {
+        // A ring and a bowl with filled interiors between edge tiles.
+        let ring = together(&[
+            circle(300.3, 290.0, 280.0, 360, true),
+            circle(300.3, 290.0, 200.5, 300, false),
+        ]);
+        let bowl = bowl(260.0, 20.0, 150.0, 250.7, 120);
+        let (mut tiling, mut cells) = (Tiling::default(), Rasterizer::default());
+        for figure in [figure(&ring, [600, 580]), figure(&bowl, [520, 280])] {
+            check(&mut tiling, &mut cells, &figure);
+            assert!(tiling.spans.len() > 20);
         }
     }
 
     /// Every printable ASCII glyph of the bundled faces at 300 to 600 px
-    /// per em, its pen on and off the grid, drawn as strips and spans into
-    /// rows wider than its raster equals its whole raster filled as one
-    /// job by the scalar reference, bit for bit, single-sampled and
-    /// supersampled, and leaves the rows' padding as it was.
+    /// per em, its pen on and off the grid, drawn as strips and spans equals
+    /// what its cells draw, bit for bit.
     #[test]
-    fn draws_real_glyphs_as_their_whole_raster_fills() {
+    fn draws_real_glyphs_as_their_cells_do() {
         use crate::face::{FaceInstance, Scratch};
         use crate::fit::Mode;
-        use crate::raster::{Job, accumulate, resolve};
-        const PAD: usize = 7;
-        let (mut scratch, mut lines) = (Scratch::default(), Vec::new());
-        let (mut cpu, mut tiling, mut cells) =
-            (CpuRasterizer::default(), Tiling::default(), Vec::new());
-        let mut drawn = [0; 2];
+        let mut scratch = Scratch::default();
+        let (mut tiling, mut cells) = (Tiling::default(), Rasterizer::default());
+        let mut drawn = 0;
         for face in crate::test_fonts::bundled() {
             let instance = FaceInstance::new(face, &[]);
             for glyph in ('!'..='~').filter_map(|c| instance.glyph(c)) {
@@ -930,61 +609,58 @@ mod tests {
                     (451.5, [0.25, 0.5]),
                     (600.0, [0.75, 0.0]),
                 ] {
-                    lines.clear();
-                    let Some(raster) =
-                        instance.raster(glyph, size, phase, Mode::None, &mut scratch, &mut lines)
-                    else {
+                    if (instance.raster(glyph, size, phase, Mode::None, &mut scratch)).is_none() {
                         continue;
-                    };
-                    let (width, height) = (raster.raster.width, raster.raster.height);
-                    let supersample = raster.overlap;
-                    let job = Job {
-                        width,
-                        height,
-                        rule: FillRule::NonZero,
-                        supersample,
-                        winding: 0,
-                        lines: 0..0,
-                        walks: 0..0,
-                        cells: 0,
-                        coverage: 0,
-                        sequence: 0,
-                    };
-                    cells.clear();
-                    cells.resize(job.stride() as usize * job.rows() as usize, 0);
-                    for line in &lines {
-                        if let Some(walk) = Walk::new(line, [0, 0], job.rows()) {
-                            accumulate(&walk, job.stride() as i32, &mut cells);
-                        }
                     }
-                    let (width, height) = (width as usize, height as usize);
-                    let mut whole = vec![0u8; width * height];
-                    resolve(&job, &cells, &mut whole, width);
-                    tiling.build(
-                        &lines,
-                        job.width,
-                        job.height,
-                        supersample,
-                        FillRule::NonZero,
-                    );
-                    let stride = width + PAD;
-                    let mut strips = vec![0x5a; stride * height];
-                    for row in strips.chunks_mut(stride) {
-                        row[..width].fill(0);
-                    }
-                    tiling.draw(&mut cpu, &mut strips, stride);
-                    for (y, row) in strips.chunks(stride).enumerate() {
-                        assert!(
-                            row[..width] == whole[y * width..][..width],
-                            "glyph {glyph} at {size} px, row {y}"
-                        );
-                        assert!(row[width..].iter().all(|&v| v == 0x5a));
-                    }
-                    drawn[usize::from(supersample)] += 1;
+                    check(&mut tiling, &mut cells, scratch.figure());
+                    drawn += 1;
                 }
             }
         }
-        assert!(drawn[0] > 0 && drawn[1] > 0, "{drawn:?}");
+        assert!(drawn > 1000, "{drawn}");
+    }
+
+    #[test]
+    fn draws_the_lines_of_a_union_as_their_whole_raster_fills() {
+        use crate::raster::Path;
+        use crate::shader::interpret::Random;
+        // Overlapping rectangles and triangles of up to 700 px. Where a line
+        // ends inside a tile row, and the level edge that goes on is left
+        // out, the winding of the gap beside it differs between the row's
+        // pixels.
+        let mut random = Random(0x9e37_79b9_7f4a_7c15);
+        let (mut figure, mut tiling) = (Figure::default(), Tiling::default());
+        let mut cells = Rasterizer::default();
+        let (mut filled, mut wide) = (0, 0);
+        for round in 0..200 {
+            let contours: Vec<Vec<[f32; 2]>> = (0..2 + round % 5)
+                .map(|_| {
+                    let mut at = || random.below(700 * 4) as f32 / 4.0;
+                    let ([a, b], [c, d]) = ([at(), at()], [at(), at()]);
+                    if round % 3 == 0 {
+                        vec![[a, b], [c, b], [a, d]]
+                    } else {
+                        vec![[a, b], [c, b], [c, d], [a, d]]
+                    }
+                })
+                .collect();
+            let path = Path::new(&contours, true);
+            let rule = [FillRule::NonZero, FillRule::EvenOdd][round % 2];
+            assert!(path.figure(rule, 1.0, 700.0, &mut figure).is_some());
+            check(&mut tiling, &mut cells, &figure);
+            filled += tiling.spans.len();
+            // More tiles than the lines alone touch.
+            let mut next = 0;
+            let new = |hit: &Hit| {
+                let from = hit.key.max(next);
+                next = next.max(hit.last + 1);
+                next - from.min(next)
+            };
+            let touched: u32 = tiling.hits[..tiling.count].iter().map(new).sum();
+            let tiles: u32 = tiling.strips.iter().map(|strip| strip.tiles).sum();
+            wide += usize::from(tiles > touched);
+        }
+        assert!(filled > 1000 && wide > 10, "{filled} {wide}");
     }
 
     #[test]
@@ -1004,7 +680,7 @@ mod tests {
             [160 * 256, 48 * 256],
         ]);
         let mut tiling = Tiling::default();
-        tiling.build(&[outer, inner].concat(), 200, 200, false, FillRule::NonZero);
+        assert!(tiling.build(&figure(&together(&[outer, inner]), [200, 200])));
         // Tile row 5, through the hole: edge tiles at columns 0, 3, 10, and
         // 12, the last clamped to the raster's 13 columns.
         let strips: Vec<(u32, u32, i32)> = tiling
@@ -1028,30 +704,21 @@ mod tests {
         );
     }
 
+    /// The strips of `tiling`: the row, first column, and tiles of each. O(s)
+    /// for s strips.
+    fn strips(tiling: &Tiling) -> Vec<(u32, u32, u32)> {
+        let strips = tiling.strips.iter();
+        strips.map(|s| (s.row, s.column, s.tiles)).collect()
+    }
+
     #[test]
     fn bins_a_line_into_the_tiles_it_touches() {
-        // From (5, 3) px to (40, 37) px: tile rows 0 to 2, each a run.
-        let line = Line {
-            x0: 5 * 256,
-            y0: 3 * 256,
-            x1: 40 * 256,
-            y1: 37 * 256,
-        };
-        let back = Line {
-            x0: line.x1,
-            y0: line.y1,
-            x1: line.x0,
-            y1: line.y0,
-        };
+        // From (5, 3) px to (40, 37) px and back: tile rows 0 to 2, each a
+        // run. x is 18,4 px at y 16 and 34,9 px at y 32.
+        let line = polygon(&[[5 * 256, 3 * 256], [40 * 256, 37 * 256]]);
         let mut tiling = Tiling::default();
-        tiling.build(&[line, back], 48, 48, false, FillRule::NonZero);
-        let runs: Vec<(u32, u32, u32)> = tiling
-            .strips
-            .iter()
-            .map(|strip| (strip.row, strip.column, strip.tiles))
-            .collect();
-        // x is 18,4 px at y 16 and 34,9 px at y 32.
-        assert_eq!(runs, [(0, 0, 2), (1, 1, 2), (2, 2, 1)]);
+        assert!(tiling.build(&figure(&line, [48, 48])));
+        assert_eq!(strips(&tiling), [(0, 0, 2), (1, 1, 2), (2, 2, 1)]);
         assert!(tiling.strips.iter().all(|strip| strip.winding == 0));
         assert!(tiling.spans.is_empty());
     }
@@ -1059,74 +726,54 @@ mod tests {
     #[test]
     fn parts_strips_of_rows_that_meet_at_the_last_column() {
         // 512 px wide, 32 columns, all the bits their keys' columns take:
-        // tile row 0 runs to the last column, past the raster's right
-        // side, and tile row 1 starts at the first, past its left.
-        let line = |x0: i32, y0: i32, x1: i32, y1: i32| Line {
-            x0: x0 * 256,
-            y0: y0 * 256,
-            x1: x1 * 256,
-            y1: y1 * 256,
-        };
-        let lines = [line(100, 5, 600, 6), line(-50, 20, 10, 21)];
+        // tile row 0 runs to the last column, up to the raster's right side,
+        // and tile row 1 starts at the first.
+        let line = |ends: [[i32; 2]; 2]| polygon(&ends.map(|p| p.map(|v| v * 256)));
+        let lines = [line([[100, 5], [512, 6]]), line([[0, 20], [10, 21]])];
         let mut tiling = Tiling::default();
-        tiling.build(&lines, 512, 48, false, FillRule::NonZero);
-        let strips: Vec<(u32, u32, u32)> = tiling
-            .strips
-            .iter()
-            .map(|strip| (strip.row, strip.column, strip.tiles))
-            .collect();
-        assert_eq!(strips, [(0, 6, 26), (1, 0, 1)]);
+        assert!(tiling.build(&figure(&together(&lines), [512, 48])));
+        assert_eq!(strips(&tiling), [(0, 6, 26), (1, 0, 1)]);
     }
 
     #[test]
-    fn sorts_the_keys_of_the_largest_raster_and_draws_nothing_past_it() {
-        let line = |x0: i32, y0: i32, x1: i32, y1: i32| Line {
-            x0: x0 * 256,
-            y0: y0 * 256,
-            x1: x1 * 256,
-            y1: y1 * 256,
-        };
-        let side = MAX_RASTER as i32;
-        let lines = [
-            line(side - 8, side - 9, side - 7, side - 6),
-            line(side - 6, side - 9, side - 5, side - 6),
-            line(200, 20, 201, 21),
-            line(100, 5, 101, 6),
-        ];
-        let strips = |tiling: &Tiling| -> Vec<(u32, u32, u32)> {
-            (tiling.strips.iter())
-                .map(|strip| (strip.row, strip.column, strip.tiles))
-                .collect()
-        };
+    fn sorts_the_keys_of_the_largest_raster() {
         // MAX_RASTER a side: 65.536 tile rows and columns, whose keys take
         // all 32 bits, the last tile's sorting after the first rows'.
+        let line = |x: i32, y: i32| polygon(&[[x, y], [x + 1, y + 3]].map(|p| p.map(|v| v * 256)));
+        let side = MAX_RASTER as i32;
+        let lines = [
+            line(side - 8, side - 9),
+            line(side - 6, side - 9),
+            line(200, 20),
+            line(100, 5),
+        ];
         let mut tiling = Tiling::default();
+        assert!(tiling.build(&figure(&together(&lines), [MAX_RASTER; 2])));
         let last = MAX_RASTER / TILE - 1;
-        for supersample in [false, true] {
-            let factor = if supersample { 4 } else { 1 };
-            let scaled = lines.map(|l| Line {
-                x0: l.x0 * factor,
-                y0: l.y0 * factor,
-                x1: l.x1 * factor,
-                y1: l.y1 * factor,
-            });
-            let (width, height) = (MAX_RASTER, MAX_RASTER);
-            tiling.build(&scaled, width, height, supersample, FillRule::NonZero);
-            assert_eq!(strips(&tiling), [(0, 6, 1), (1, 12, 1), (last, last, 1)]);
-        }
-        // Past it either way, as 400.000 × 2.097.153 px, whose 131.073
-        // tile rows and 25.000 columns would wrap the keys, it takes no
-        // strips or spans and counts no work, so it draws nothing.
-        let mut image = vec![0x5a; 64];
-        for (width, height) in [(400_000, 2_097_153), (MAX_RASTER + 1, 64)] {
-            tiling.build(&lines, width, height, false, FillRule::NonZero);
-            assert!(tiling.strips.is_empty() && tiling.spans.is_empty());
-            tiling.draw(&mut CpuRasterizer::default(), &mut image, 0);
-            let work = fill_work(&lines, width, height, true, FillRule::NonZero, &mut tiling);
-            assert_eq!(work, 0);
-            assert!(tiling.strips.is_empty() && tiling.walks.is_empty());
-        }
-        assert!(image.iter().all(|&v| v == 0x5a));
+        assert_eq!(strips(&tiling), [(0, 6, 1), (1, 12, 1), (last, last, 1)]);
+    }
+
+    #[test]
+    fn leaves_what_only_the_cpu_draws() {
+        // 400 slivers cross each other, whose union takes too long to find.
+        let slivers: Vec<Vec<[f32; 2]>> = (0..400)
+            .map(|i| {
+                vec![
+                    [i as f32, 0.0],
+                    [i as f32 + 1.0, 0.0],
+                    [400.0 - i as f32, 300.0],
+                ]
+            })
+            .collect();
+        let path = crate::raster::Path::new(&slivers, true);
+        let (mut tiling, mut large) = (Tiling::default(), Figure::default());
+        assert!(
+            path.figure(FillRule::NonZero, 1.0, 64.0, &mut large)
+                .is_some()
+                && large.shape().is_large()
+        );
+        assert!(!tiling.build(&large) && tiling.strips.is_empty());
+        assert_eq!(crate::raster::RasterBatch::default().push(&large), None);
     }
 
     #[test]

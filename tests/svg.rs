@@ -41,8 +41,8 @@
 //!
 //! **Shapes.** Every runnable document and every Lucide icon
 //! (`target/data/lucide/`) is drawn at each of [`SHAPE_SIZES`] pixels from its
-//! list of shapes ([`SvgDocument::shapes`]) by the public flattener, overlap
-//! test, and stroker, whose points round to `f32` pixels first. An icon must
+//! list of shapes ([`SvgDocument::shapes`]) by the public flattener, stroker,
+//! and union, whose points round to `f32` pixels first. An icon must
 //! come out within one step of a byte of what [`SvgDocument::render`] draws,
 //! and a document within three, unless its list leaves something out, which
 //! no icon's may.
@@ -73,9 +73,9 @@ use faetype::flatten::{Polygons, TOLERANCE, flatten};
 use faetype::image::part::Part;
 use faetype::image::{Form, MAX_WORK, Work, color, png};
 use faetype::outline::Command;
-use faetype::overlap::Sweep;
+use faetype::overlap::Union;
 use faetype::paint::{self, Group, Mode, Op, Picture, Space};
-use faetype::raster::{FillRule, Raster};
+use faetype::raster::{self, FillRule, Raster};
 use faetype::stroke::stroke;
 use faetype::svg::{Error, Limits, Shape, SvgDocument};
 
@@ -975,13 +975,7 @@ fn drawn(shape: &Shape) -> Vec<Op> {
         });
         let mut polygons = Polygons::default();
         flatten(&commands.collect::<Vec<_>>(), &mut polygons);
-        let crosses = Sweep::default().overlaps(&polygons, u64::MAX).0;
-        (
-            paint,
-            polygons,
-            *rule,
-            *rule == FillRule::EvenOdd || crosses,
-        )
+        (paint, polygons, *rule)
     });
     let strokes = shape.stroke.iter().map(|(paint, style)| {
         let transform = shape.transform.map(|v| v as f32);
@@ -993,18 +987,17 @@ fn drawn(shape: &Shape) -> Vec<Op> {
             commands.extend(lines);
             flatten(&commands, &mut polygons);
         }
-        (paint, polygons, FillRule::NonZero, true)
+        (paint, polygons, FillRule::NonZero)
     });
-    let fills = fill
-        .chain(strokes)
-        .map(|(paint, polygons, rule, supersample)| Op::Fill {
-            shape: Some(paint::Shape {
-                polygons,
-                rule,
-                supersample,
-            }),
+    let mut union = Union::default();
+    let fills = fill.chain(strokes).map(|(paint, polygons, rule)| {
+        let mut shape = raster::Shape::new(&polygons, rule, usize::MAX);
+        shape.unite(&mut union, u64::MAX, usize::MAX);
+        Op::Fill {
+            shape: Some(shape),
             paint: paint.clone(),
-        });
+        }
+    });
     if shape.opacity == 1.0 {
         return fills.collect();
     }

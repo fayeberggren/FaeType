@@ -1,5 +1,5 @@
-//! The path renderer's rows: CPU rasterisation of glyphs, the overlap
-//! test, a stroked icon, sparse strips, the GPU path's CPU-side work, and
+//! The path renderer's rows: CPU rasterisation of glyphs, the union of
+//! contours, a stroked icon, sparse strips, the GPU path's CPU-side work, and
 //! a COLRv1 picture.
 
 use std::hint::black_box;
@@ -10,9 +10,11 @@ use faetype::face::{FaceInstance, MAX_FLATTENED, Scratch};
 use faetype::fit::Mode;
 use faetype::flatten::{self, Polygons};
 use faetype::outline::{Command, Transform};
-use faetype::overlap::Sweep;
-use faetype::raster::{self, CpuRasterizer, FillRule, Line, RasterBatch, SUPERSAMPLE, UNIT, gpu};
-use faetype::strips::{TILE, Tiling};
+use faetype::overlap::Union;
+use faetype::raster::{
+    self, Figure, FillRule, Raster, RasterBatch, UNIT, cells::Rasterizer, close, gpu,
+};
+use faetype::strips::Tiling;
 use faetype::stroke::{self, Cap, Join, StrokeStyle};
 use faetype::tables::Tag;
 
@@ -44,8 +46,8 @@ const OVERLAPPING_FACE: &str =
 const CJK_FACE: &str = "source-han-sans/Variable/OTF/Subset/SourceHanSansJP-VF.otf";
 const CJK_WEIGHT: [(Tag, f32); 1] = [(Tag::new(b"wght"), 500.0)];
 
-/// The faces searched for glyphs of the overlap row's shape.
-const OVERLAP_FACES: [&str; 5] = [
+/// The faces searched for glyphs of the union row's shape.
+const UNION_FACES: [&str; 5] = [
     "harfbuzz/test/api/fonts/NotoSans-Bold.ttf",
     "harfbuzz/test/api/fonts/OpenSans-Regular.ttf",
     "harfbuzz/test/api/fonts/SourceSansPro-Regular.otf",
@@ -55,60 +57,37 @@ const OVERLAP_FACES: [&str; 5] = [
 
 const EMOJI_FACE: &str = "noto-emoji/fonts/Noto-COLRv1.ttf";
 
-/// What filling a glyph's coverage reuses.
-#[derive(Default)]
-struct Fill {
-    scratch: Scratch,
-    lines: Vec<Line>,
-    batch: RasterBatch,
-    cpu: CpuRasterizer,
-    out: Vec<u8>,
-}
-
 /// One sample of `FaceInstance::raster` of `glyph` at `size` px and
-/// `phase`, unfitted, then the CPU executor's fill of its coverage as a
-/// one-job batch; whether it covers anything. O(as for
-/// `FaceInstance::raster` and `CpuRasterizer::job`).
+/// `phase`, unfitted, then the CPU's fill of its coverage into `out`, from
+/// clearing it; whether it covers anything. O(as for
+/// `FaceInstance::raster` and `Scratch::fill`).
 fn rasterize(
     recorder: &mut Recorder,
-    fill: &mut Fill,
+    (scratch, out): &mut (Scratch, Vec<u8>),
     instance: &FaceInstance,
     glyph: u16,
     size: f32,
     phase: f32,
 ) -> bool {
-    fill.lines.clear();
-    let Some(drawn) = recorder.part("outline to lines", || {
-        instance.raster(
-            glyph,
-            size,
-            [phase, 0.0],
-            Mode::None,
-            &mut fill.scratch,
-            &mut fill.lines,
-        )
+    let Some(drawn) = recorder.part("outline to figure", || {
+        instance.raster(glyph, size, [phase, 0.0], Mode::None, scratch)
     }) else {
         return false;
     };
-    let (width, height) = (drawn.raster.width, drawn.raster.height);
-    fill.out.resize(width as usize * height as usize, 0);
-    recorder.part("batch", || {
-        fill.batch.clear();
-        let lines = &fill.lines;
-        fill.batch.push(
-            width,
-            height,
-            FillRule::NonZero,
-            drawn.overlap,
-            0,
-            lines,
-            [0, 0],
-        )
-    });
     recorder.part("fill", || {
-        fill.cpu.job(&fill.batch, 0, &mut fill.out, width as usize)
+        let stride = clear(out, drawn);
+        scratch.fill(out, stride)
     });
     true
+}
+
+/// Makes `out` the pixels of `raster`, all 0, and gives the bytes a row.
+/// O(p) for p pixels.
+fn clear(out: &mut Vec<u8>, raster: Raster) -> usize {
+    let stride = raster.width as usize;
+    out.clear();
+    out.resize(stride * raster.height as usize, 0);
+    stride
 }
 
 /// CPU rasterisation at 16 px of each distinct glyph of `sentences` in
@@ -124,7 +103,7 @@ fn rasters(
 ) -> Result<Measured, String> {
     let mut recorder = Recorder::new(counter);
     let mut warm = Recorder::new(counter);
-    let mut fill = Fill::default();
+    let mut fill = Default::default();
     let mut count = 0;
     for path in faces {
         let instance = FaceInstance::new(face(data, path)?, settings);
@@ -170,16 +149,16 @@ fn device(instance: &FaceInstance, size: f32, phase: f32) -> Transform {
     [scale, 0.0, 0.0, -scale, phase, 0.0]
 }
 
-/// `Sweep::overlaps` on the 16 px flattening of every glyph of five real
+/// `Union::lines` of the 16 px flattening of every glyph of five real
 /// faces with 3 contours and 110 to 130 segments. O(f × g) flattenings for
-/// f faces of g glyphs each, and O(n × r) tests of the n glyphs chosen for
+/// f faces of g glyphs each, and O(n × r) unions of the n glyphs chosen for
 /// r repetitions.
-pub fn overlap_test(data: &Path, counter: &Counter) -> Result<Measured, String> {
+pub fn union(data: &Path, counter: &Counter) -> Result<Measured, String> {
     let mut recorder = Recorder::new(counter);
-    let (mut scratch, mut sweep) = (Scratch::default(), Sweep::default());
-    let mut polygons = Polygons::default();
+    let (mut scratch, mut union) = (Scratch::default(), Union::default());
+    let (mut polygons, mut closed) = (Polygons::default(), Polygons::default());
     let mut count = 0;
-    for path in OVERLAP_FACES {
+    for path in UNION_FACES {
         let instance = FaceInstance::new(face(data, path)?, &[]);
         for glyph in 0..glyph_count(instance.face()) {
             polygons.clear();
@@ -192,8 +171,12 @@ pub fn overlap_test(data: &Path, counter: &Counter) -> Result<Measured, String> 
             {
                 continue;
             }
+            closed.clear();
+            close(&polygons.points, &polygons.ends, |point| point, &mut closed);
             for _ in 0..REPETITIONS {
-                recorder.part("overlap test", || sweep.overlaps(&polygons, u64::MAX));
+                recorder.part("union", || {
+                    union.lines(&closed, FillRule::NonZero, u64::MAX)
+                });
                 recorder.end(1.0);
             }
             count += 1;
@@ -204,9 +187,9 @@ pub fn overlap_test(data: &Path, counter: &Counter) -> Result<Measured, String> 
     }
     Ok(recorder.finish(format!(
         "{} glyphs of {} with 3 contours and 110 to 130 segments at 16 px, \
-         {REPETITIONS} tests each",
+         {REPETITIONS} unions each",
         number(count),
-        OVERLAP_FACES.join(", ")
+        UNION_FACES.join(", ")
     )))
 }
 
@@ -277,7 +260,7 @@ fn icon() -> Vec<Command> {
 }
 
 /// Stroking [`icon`] at 24 px, 1 px a unit, at four horizontal phases, and
-/// rasterising its overlap-flagged outline on the CPU. O(p × r) strokes
+/// rasterising the union of its outline on the CPU. O(p × r) strokes
 /// and rasters for p phases and r repetitions.
 pub fn stroke_icon(_data: &Path, counter: &Counter) -> Result<Measured, String> {
     let mut recorder = Recorder::new(counter);
@@ -288,40 +271,20 @@ pub fn stroke_icon(_data: &Path, counter: &Counter) -> Result<Measured, String> 
         join: Join::Round,
         ..StrokeStyle::default()
     };
-    let (mut lines, mut tiling) = (Vec::new(), Tiling::default());
-    let (mut batch, mut cpu, mut out) =
-        (RasterBatch::default(), CpuRasterizer::default(), Vec::new());
+    let (mut figure, mut cells, mut out) = (Figure::default(), Rasterizer::default(), Vec::new());
     for phase in PHASES {
         let transform = [1.0, 0.0, 0.0, 1.0, phase, 0.0];
         let mut sample = |recorder: &mut Recorder| {
             let (path, _) = recorder.part("stroke", || {
                 stroke::stroke(&commands, &style, &transform, flatten::TOLERANCE)
             });
-            let raster = path.raster(1.0);
-            lines.clear();
-            let drawn = recorder.part("lines", || {
-                path.lines(1.0, 24.0, true, &mut lines, &mut tiling)
+            let work = recorder.part("figure", || {
+                path.figure(FillRule::NonZero, 1.0, 24.0, &mut figure)
             });
-            assert!(
-                drawn && path.overlap(),
-                "the icon strokes to a flagged outline"
-            );
-            out.resize(raster.width as usize * raster.height as usize, 0);
-            recorder.part("batch", || {
-                batch.clear();
-                let lines = &lines;
-                batch.push(
-                    raster.width,
-                    raster.height,
-                    FillRule::NonZero,
-                    true,
-                    0,
-                    lines,
-                    [0, 0],
-                )
-            });
+            assert!(work.is_some() && !figure.shape().is_large());
             recorder.part("fill", || {
-                cpu.job(&batch, 0, &mut out, raster.width as usize)
+                let stride = clear(&mut out, figure.raster());
+                figure.draw(&mut cells, &mut out, stride)
             });
         };
         sample(&mut Recorder::new(counter));
@@ -337,52 +300,31 @@ pub fn stroke_icon(_data: &Path, counter: &Counter) -> Result<Measured, String> 
 }
 
 /// `FaceInstance::raster` at 512 px of each distinct glyph of [`LATIN`] in
-/// the unflagged faces, which tiles it into strips, then the CPU
-/// executor's fill of each strip as a job of one batch. O(f × g × r)
-/// rasters and strip fills for f faces, g glyphs, and r repetitions.
+/// the plain faces, its strips, and the words of the batch of them that the
+/// GPU reads. O(f × g × r) rasters and tilings for f faces, g glyphs, and r
+/// repetitions.
 pub fn strips(data: &Path, counter: &Counter) -> Result<Measured, String> {
     let mut recorder = Recorder::new(counter);
-    let (mut scratch, mut lines) = (Scratch::default(), Vec::new());
-    let (mut batch, mut cpu) = (RasterBatch::default(), CpuRasterizer::default());
-    let mut out = Vec::new();
+    let mut scratch = Scratch::default();
+    let mut tiling = Tiling::default();
+    let (mut batch, mut words) = (RasterBatch::default(), Vec::new());
     let mut count = 0;
     for path in APART_FACES {
         let instance = FaceInstance::new(face(data, path)?, &[]);
         for glyph in glyphs(instance.face(), &LATIN) {
             let mut sample = |recorder: &mut Recorder| -> Option<usize> {
-                lines.clear();
-                let drawn = recorder.part("outline to strips", || {
-                    instance.raster(
-                        glyph,
-                        512.0,
-                        [0.0, 0.0],
-                        Mode::None,
-                        &mut scratch,
-                        &mut lines,
-                    )
+                recorder.part("outline to strips", || {
+                    let at = [0.0, 0.0];
+                    instance.raster(glyph, 512.0, at, Mode::None, &mut scratch)?;
+                    tiling.build(scratch.figure()).then_some(())
                 })?;
-                let tiling = scratch.strips();
                 recorder.part("batch", || {
                     batch.clear();
                     for strip in &tiling.strips {
-                        let walks =
-                            &tiling.walks[strip.walks.start as usize..strip.walks.end as usize];
-                        batch.push_walks(
-                            strip.tiles * TILE,
-                            TILE,
-                            FillRule::NonZero,
-                            drawn.overlap,
-                            strip.winding,
-                            walks,
-                        );
+                        batch.push_strip(&tiling, strip);
                     }
-                });
-                let widest = tiling.strips.iter().map(|strip| strip.tiles).max()?;
-                out.resize((widest * TILE * TILE) as usize, 0);
-                recorder.part("fill", || {
-                    for (job, strip) in tiling.strips.iter().enumerate() {
-                        cpu.job(&batch, job, &mut out, (strip.tiles * TILE) as usize);
-                    }
+                    words.clear();
+                    batch.words(&mut words);
                 });
                 Some(tiling.strips.len())
             };
@@ -404,30 +346,25 @@ pub fn strips(data: &Path, counter: &Counter) -> Result<Measured, String> {
 }
 
 /// The GPU path's CPU-side work for a frame of each sentence of [`LATIN`],
-/// its distinct glyphs at 16 px at one phase in the unflagged faces, per
-/// glyph: each glyph's flattening from its loaded outline, its lines, and
-/// its job in the frame's batch, then the batch's words, each sequence's
-/// dispatch plan with each dispatch's push constants, and each job's copy
-/// region, the outline loads and overlap decisions made before.
+/// its distinct glyphs at 16 px at one phase in [`APART_FACES`], per glyph:
+/// each glyph's flattening from its loaded outline, its figure without
+/// looking for overlaps, and its job in the frame's batch, then the batch's
+/// words, each sequence's dispatch plan with each dispatch's push constants,
+/// and each job's copy region, the outlines loaded before.
 /// O(f × s × p × (c × g + r × g)) for f faces, s sentences of c characters
 /// and g distinct glyphs each, p phases, and r repetitions.
 pub fn gpu_cpu_side(data: &Path, counter: &Counter) -> Result<Measured, String> {
     let mut recorder = Recorder::new(counter);
-    let mut scratch = Scratch::default();
-    let (mut polygons, mut lines, mut batch, mut words) = (
-        Polygons::default(),
-        Vec::new(),
-        RasterBatch::default(),
-        Vec::new(),
-    );
+    let (mut scratch, mut figure) = (Scratch::default(), Figure::default());
+    let (mut polygons, mut batch, mut words) =
+        (Polygons::default(), RasterBatch::default(), Vec::new());
     let mut frames = 0;
     for path in APART_FACES {
         let instance = FaceInstance::new(face(data, path)?, &[]);
         for sentence in LATIN {
             for phase in PHASES {
-                // Each distinct glyph's outline in device pixels and its
-                // overlap decision.
-                let mut glyphs: Vec<(Vec<Command>, bool)> = Vec::new();
+                // Each distinct glyph's outline in device pixels.
+                let mut glyphs: Vec<Vec<Command>> = Vec::new();
                 let mut seen = Vec::new();
                 for c in sentence.chars() {
                     let Some(glyph) = instance.glyph(c).filter(|glyph| !seen.contains(glyph))
@@ -440,44 +377,37 @@ pub fn gpu_cpu_side(data: &Path, counter: &Counter) -> Result<Measured, String> 
                     instance
                         .outline(glyph, transform, &mut scratch, &mut commands)
                         .map_err(|error| format!("{path} glyph {glyph}: {error}"))?;
-                    polygons.clear();
-                    flatten::flatten(&commands, &mut polygons);
-                    if polygons.points.is_empty() {
+                    if commands.is_empty() {
                         continue;
                     }
-                    let (overlap, _) = Sweep::default().overlaps(&polygons, u64::MAX);
-                    glyphs.push((commands, overlap));
+                    glyphs.push(commands);
                 }
                 let mut frame = |recorder: &mut Recorder| {
                     batch.clear();
                     words.clear();
-                    for (commands, overlap) in &glyphs {
+                    for commands in &glyphs {
                         polygons.clear();
                         recorder.part("flatten", || {
                             flatten::flatten_within(commands, &mut polygons, MAX_FLATTENED)
                         });
-                        lines.clear();
-                        let raster = recorder.part("lines", || {
+                        let filled = recorder.part("figure", || {
                             let [x0, y0, x1, y1] = polygons.bounds()?;
                             let (left, top) = (x0.div_euclid(UNIT), y0.div_euclid(UNIT));
                             let (right, bottom) =
                                 (-(-x1).div_euclid(UNIT), -(-y1).div_euclid(UNIT));
-                            let factor = if *overlap { SUPERSAMPLE as i32 } else { 1 };
-                            polygons.lines_within(
-                                [left * UNIT, top * UNIT],
-                                factor,
-                                &mut lines,
-                                raster::max_work(16.0),
-                            )?;
-                            Some(((right - left) as u32, (bottom - top) as u32))
+                            let raster = Raster {
+                                x: left,
+                                y: top,
+                                width: (right - left) as u32,
+                                height: (bottom - top) as u32,
+                            };
+                            let (points, ends) = (&polygons.points, &polygons.ends);
+                            let limit = raster::max_work(16.0);
+                            figure.set(points, ends, |p| p, raster, None, [limit; 2]).0
                         });
-                        let Some((width, height)) = raster else {
-                            continue;
-                        };
-                        recorder.part("batch", || {
-                            let lines = &lines;
-                            batch.push(width, height, FillRule::NonZero, *overlap, 0, lines, [0, 0])
-                        });
+                        if filled.is_some() {
+                            recorder.part("batch", || batch.push(&figure));
+                        }
                     }
                     let tables = recorder.part("words", || batch.words(&mut words));
                     // Each result goes through `black_box`, as a caller

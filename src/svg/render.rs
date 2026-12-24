@@ -7,8 +7,8 @@
 //! gradients, and filters inherit from their own ancestors. A shape fills
 //! and then strokes its geometry; its stroke is expanded by the stroker in
 //! user space, or in device space for `vector-effect:
-//! non-scaling-stroke`. An evenodd fill is drawn supersampled, a nonzero
-//! one as the overlap test decides, and a stroke always.
+//! non-scaling-stroke`. Either draws the union of its contours
+//! ([`paint::unite`]).
 //!
 //! An element with opacity below 1, a blend mode, `isolation: isolate`, a
 //! clip path, a mask, or a filter draws into a group, in SVG's order:
@@ -44,7 +44,7 @@ use crate::flatten::{self, Polygons};
 use crate::image;
 use crate::lookup::Seed;
 use crate::outline::Command;
-use crate::overlap::Sweep;
+use crate::overlap::Union;
 use crate::paint::{
     self, Affine, Group, IDENTITY, Image, Images, MaskKind, Mode, Op, Shape, apply, multiply,
 };
@@ -203,7 +203,7 @@ pub(super) struct Compiler<'a> {
     /// against [`paint::max_image`] of `size`.
     pub drawn_bytes: u64,
     /// The work against [`paint::max_work`] of `size` spent so far: the
-    /// points flattening samples, the overlap tests' work, the strokes' at
+    /// points flattening samples, the unions' work, the strokes' at
     /// [`STROKE_UNIT`] a unit, and the pixel operations of pattern tiles
     /// and filtered images drawn beforehand.
     pub work: u64,
@@ -227,8 +227,8 @@ pub(super) struct Compiler<'a> {
     /// The shapes found so far, when the document's are listed, not drawn
     /// ([`SvgDocument::shapes`]): then nothing compiles to ops.
     pub shapes: Option<Shapes>,
-    /// The fills' overlap test.
-    sweep: Sweep,
+    /// The fills' unions.
+    union: Union,
     stroker: Strokes,
 }
 
@@ -337,21 +337,6 @@ pub(super) fn region(sides: [Length; 4], units: Option<Affine>, viewport: [f64; 
             ]
         }
     }
-}
-
-/// A rectangle as a shape: its corners under `m`. O(1).
-pub(super) fn rectangle(rect: [f64; 4], m: &Affine) -> (Shape, Extent) {
-    let [x0, y0, x1, y1] = rect;
-    let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|p| apply(m, p));
-    let mut polygons = Polygons::default();
-    flatten::polygon(corners, &mut polygons);
-    let extent = polygons.bounds().and_then(|b| device_extent(&b));
-    let shape = Shape {
-        polygons,
-        rule: FillRule::NonZero,
-        supersample: false,
-    };
-    (shape, extent)
 }
 
 /// Raster-unit bounds in device pixels. O(1).
@@ -565,7 +550,7 @@ impl<'a> Compiler<'a> {
             bboxes: HashMap::with_hasher(seed),
             strokes: None,
             shapes: None,
-            sweep: Sweep::default(),
+            union: Union::default(),
             stroker: Strokes::default(),
         }
     }
@@ -910,7 +895,7 @@ impl<'a> Compiler<'a> {
         state: &State,
     ) -> Result<Option<Box<ViewportClip>>, Error> {
         let [x, y, w, h] = rect;
-        let (shape, bounds) = rectangle([x, y, x + w, y + h], &state.transform);
+        let (shape, bounds) = self.rectangle([x, y, x + w, y + h], &state.transform)?;
         let Some(bounds) = bounds else {
             return Ok(None);
         };
@@ -945,11 +930,30 @@ impl<'a> Compiler<'a> {
         Ok(intersect(extent, bounds))
     }
 
+    /// The most points a shape may take of what is left of
+    /// [`MAX_COMPILED`]. O(1).
+    fn room(&self) -> usize {
+        MAX_COMPILED.saturating_sub(self.bytes) / size_of::<[i32; 2]>()
+    }
+
+    /// A rectangle as a shape: its corners under `m`. O(1), and for each
+    /// piece of a long side.
+    pub fn rectangle(&mut self, rect: [f64; 4], m: &Affine) -> Result<(Shape, Extent), Error> {
+        let [x0, y0, x1, y1] = rect;
+        let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|p| apply(m, p));
+        let mut polygons = Polygons::default();
+        flatten::polygon(corners, &mut polygons);
+        let extent = polygons.bounds().and_then(|b| device_extent(&b));
+        let shape = Shape::new(&polygons, FillRule::NonZero, self.room());
+        self.charge(shape.bytes())?;
+        Ok((shape, extent))
+    }
+
     /// The fill of `commands`, in user space, under `m`, with `rule`;
-    /// `None` when it covers nothing. Its sampled points and its overlap
-    /// test's work are charged ([`Compiler::spend`]), the test within what
-    /// is left. O(c + p + k log k) for c commands and p points sampled, k
-    /// of them extrema of their contours.
+    /// `None` when it covers nothing. Its sampled points and its union's
+    /// work are charged ([`Compiler::spend`], [`paint::unite`]). O(c + (p +
+    /// x) log p) for c commands, p points sampled, and x crossings that the
+    /// union finds within its limit.
     pub fn fill_shape(
         &mut self,
         commands: &[Command],
@@ -957,35 +961,19 @@ impl<'a> Compiler<'a> {
         rule: FillRule,
     ) -> Result<Option<(Shape, [f64; 4])>, Error> {
         let mut polygons = Polygons::default();
-        let room = MAX_COMPILED.saturating_sub(self.bytes) / size_of::<[i32; 2]>();
+        let room = self.room();
         let at = |p: [f32; 2]| apply(m, p.map(f64::from));
         let Some(sampled) = flatten::flatten_mapped(commands, at, &mut polygons, room) else {
             return Err(Error::Limit("compiled size"));
         };
         self.spend(sampled as u64)?;
-        self.charge(size_of::<[i32; 2]>() * polygons.points.len() + 8 * polygons.ends.len())?;
-        let Some(extent) = polygons.bounds().and_then(|b| device_extent(&b)) else {
-            return Ok(None);
-        };
-        let supersample = rule == FillRule::EvenOdd || {
-            let left = paint::max_work(self.size).saturating_sub(self.work);
-            let (overlap, work) = self.sweep.overlaps(&polygons, left);
-            self.spend(work)?;
-            overlap
-        };
-        Ok(Some((
-            Shape {
-                polygons,
-                rule,
-                supersample,
-            },
-            extent,
-        )))
+        self.filled(&polygons, rule)
     }
 
-    /// The stroke of `commands`, in user space, under `state`, its work
-    /// charged at [`STROKE_UNIT`] a unit ([`Compiler::spend`]). O(as for
-    /// [`Strokes::polygons`]).
+    /// The stroke of `commands`, in user space, under `state`; `None` when it
+    /// covers nothing. Its work is charged at [`STROKE_UNIT`] a unit, and that
+    /// of its outline's union ([`Compiler::spend`], [`paint::unite`]). O(as
+    /// for [`Strokes::polygons`] and [`Shape::unite`]).
     fn stroke_shape(
         &mut self,
         commands: &[Command],
@@ -997,18 +985,26 @@ impl<'a> Compiler<'a> {
         let stroker = &mut self.stroker;
         let work = stroker.polygons(commands, style, m, scale, flatten::TOLERANCE, out);
         self.spend(work.saturating_mul(STROKE_UNIT))?;
-        self.charge(size_of::<[i32; 2]>() * polygons.points.len() + 8 * polygons.ends.len())?;
+        self.filled(&polygons, FillRule::NonZero)
+    }
+
+    /// What `polygons` fill under `rule`, and the pixels they reach over;
+    /// `None` when they cover nothing. What finding their union takes is
+    /// charged. O(as for [`Shape::unite`]).
+    fn filled(
+        &mut self,
+        polygons: &Polygons,
+        rule: FillRule,
+    ) -> Result<Option<(Shape, [f64; 4])>, Error> {
         let Some(extent) = polygons.bounds().and_then(|b| device_extent(&b)) else {
             return Ok(None);
         };
-        Ok(Some((
-            Shape {
-                polygons,
-                rule: FillRule::NonZero,
-                supersample: true,
-            },
-            extent,
-        )))
+        let room = self.room();
+        let mut shape = Shape::new(polygons, rule, room);
+        let work = paint::unite(&mut shape, &mut self.union, self.size, room);
+        self.spend(work)?;
+        self.charge(shape.bytes())?;
+        Ok(Some((shape, extent)))
     }
 
     /// The stroke style of `style` in the viewport, `None` for no stroke;
@@ -1486,7 +1482,7 @@ impl<'a> Compiler<'a> {
             self.draw_ahead(&ops, area, pixels.rows_mut([0, 0]))?;
             let corner = [1.0, 0.0, 0.0, 1.0, f64::from(x0), f64::from(y0)];
             let shape;
-            (shape, extent) = rectangle(whole.map(f64::from), &image.placed);
+            (shape, extent) = self.rectangle(whole.map(f64::from), &image.placed)?;
             self.emit(Op::Fill {
                 shape: Some(shape),
                 paint: paint::Paint::Image(paint::ImagePaint {
@@ -1539,14 +1535,14 @@ impl<'a> Compiler<'a> {
             self.ops.truncate(mark);
             return Ok(None);
         };
-        let bounds_clip = |painted: [f64; 4]| {
+        let bounds_clip = |compiler: &mut Self, painted: [f64; 4]| {
             let r = [
                 painted[0].floor(),
                 painted[1].floor(),
                 painted[2].ceil(),
                 painted[3].ceil(),
             ];
-            rectangle(r, &IDENTITY).0
+            Ok::<_, Error>(compiler.rectangle(r, &IDENTITY)?.0)
         };
         let mut group_clip = None;
         match clip {
@@ -1566,7 +1562,7 @@ impl<'a> Compiler<'a> {
                     self.ops[inner_mark] = Op::Push(Group {
                         opacity: 1.0,
                         mode: Mode::SourceOver,
-                        clip: Some(bounds_clip(painted)),
+                        clip: Some(bounds_clip(self, painted)?),
                         filter: None,
                     });
                 }
@@ -1583,10 +1579,14 @@ impl<'a> Compiler<'a> {
             };
         }
         self.emit(Op::Pop)?;
+        let clip = match group_clip {
+            Some(clip) => clip,
+            None => bounds_clip(self, painted)?,
+        };
         self.ops[mark] = Op::Push(Group {
             opacity,
             mode,
-            clip: Some(group_clip.unwrap_or_else(|| bounds_clip(painted))),
+            clip: Some(clip),
             filter: None,
         });
         Ok(extent)
@@ -1802,10 +1802,10 @@ impl<'a> Compiler<'a> {
         if let Some(b) = units_of(mask.content_in_box) {
             content.transform = multiply(&state.transform, &b);
         }
-        let (clip, bounds) = rectangle(
+        let (clip, bounds) = self.rectangle(
             [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]],
             &state.transform,
-        );
+        )?;
         let nested = match mask_style.mask {
             Some(id) => match self.mask(id, bbox, state)? {
                 Masking::Apply(kind, ops, _) => Some((kind, ops)),

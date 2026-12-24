@@ -7,7 +7,6 @@ use std::time::Duration;
 use faetype::atlas::Key;
 use faetype::face::{FaceInstance, Scratch};
 use faetype::fit::Mode;
-use faetype::raster::{FillRule, rasterize};
 use faetype::shared::{FaceFile, SharedCache};
 
 use crate::TempDir;
@@ -65,19 +64,12 @@ fn measure(
         let Key::Glyph { glyph, phase, .. } = key else {
             unreachable!("a glyph key")
         };
-        let mut lines = Vec::new();
         let offset = [f32::from(phase & 3) / 4.0, f32::from(phase >> 2) / 4.0];
-        let drawn = instance
-            .raster(*glyph, 16.0, offset, Mode::None, &mut scratch, &mut lines)
+        let raster = instance
+            .raster(*glyph, 16.0, offset, Mode::None, &mut scratch)
             .ok_or("a Latin glyph draws nothing")?;
-        let raster = drawn.raster;
-        let coverage = rasterize(
-            raster.width,
-            raster.height,
-            FillRule::NonZero,
-            drawn.overlap,
-            &lines,
-        );
+        let mut coverage = vec![0; (raster.width * raster.height) as usize];
+        scratch.fill(&mut coverage, raster.width as usize);
         publisher
             .insert(
                 file,

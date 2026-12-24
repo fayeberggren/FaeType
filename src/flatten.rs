@@ -38,16 +38,16 @@ mod limit;
 pub(crate) use limit::polygon;
 
 use super::outline::{Command, Point};
-use super::raster::{Line, UNIT};
-use super::simd::Kernel;
+use super::raster::UNIT;
 use limit::Cutter;
 
 /// The flattening tolerance in device pixels.
 pub const TOLERANCE: f64 = 1.0 / 16.0;
 
-/// The largest coordinate magnitude kept, in raster units: 2³⁰, 2²² px,
-/// so 24.8 coordinates and their differences fit 32 bits.
-const LIMIT: f64 = (1u32 << 30) as f64;
+/// The largest coordinate magnitude kept, in raster units: 2²⁹ − 1, about
+/// 2²¹ px, so 24.8 coordinates also fit 32 bits four times as large
+/// ([`Shape::enlarge`](crate::raster::Shape::enlarge)).
+const LIMIT: f64 = ((1u32 << 29) - 1) as f64;
 
 /// The most pieces one curve is cut into, which a curve within the
 /// coordinate limit, at most about 2¹⁴ pieces at [`TOLERANCE`], never
@@ -81,29 +81,15 @@ impl Polygons {
     /// The least and greatest x and y of the points, `None` without any.
     /// O(p).
     pub fn bounds(&self) -> Option<[i32; 4]> {
-        let first = *self.points.first()?;
-        Some(self.points.iter().fold(
-            [first[0], first[1], first[0], first[1]],
-            |[x0, y0, x1, y1], &[x, y]| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
-        ))
-    }
-
-    /// Appends every edge, moved by −`origin` units and scaled by `factor`,
-    /// to `out`, each split within the rasterizer's extent, stopping once
-    /// the work of walking the lines
-    /// ([`line_work`](crate::raster::line_work)) passes `limit`, for edges
-    /// whose extent untrusted data sets: that work, `None` when it stopped,
-    /// `out` then holding the lines so far; made through the CPU's
-    /// [lines kernel](crate::simd::Kernel::lines). O(p + min(n, limit)) for
-    /// p points and n lines.
-    pub fn lines_within(
-        &self,
-        origin: [i32; 2],
-        factor: i32,
-        out: &mut Vec<Line>,
-        limit: u64,
-    ) -> Option<u64> {
-        Kernel::chosen().lines(&self.points, &self.ends, origin, factor, out, limit)
+        let turned = |&[x, y]: &[i32; 2]| [x, y, !x, !y];
+        // The least of x, y, and both turned round: one kind of step for all
+        // four halves the time.
+        let mut least = turned(self.points.first()?);
+        for point in &self.points {
+            let point = turned(point);
+            least = std::array::from_fn(|i| least[i].min(point[i]));
+        }
+        Some([least[0], least[1], !least[2], !least[3]])
     }
 }
 
@@ -694,31 +680,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn makes_lines_within_their_walking_work() {
-        // A square of 1.000 units a side, each edge crossing 4 cells, and a
-        // point.
-        let square = Polygons {
-            points: vec![[0, 0], [1000, 0], [1000, 1000], [0, 1000], [7, 7]],
-            ends: vec![4, 5],
-        };
-        let each = crate::raster::CROSSING * (1 + 4);
-        let mut lines = Vec::new();
-        let all = square.lines_within([0, 0], 1, &mut lines, u64::MAX);
-        assert_eq!(all, Some(4 * each + crate::raster::CROSSING));
-        assert_eq!(lines.len(), 5);
-        let mut some = Vec::new();
-        assert_eq!(square.lines_within([0, 0], 1, &mut some, 2 * each), None);
-        assert_eq!(some[..], lines[..3]);
-        // Four times as large, each edge crosses 16 cells.
-        let mut large = Vec::new();
-        let work = square.lines_within([0, 0], 4, &mut large, u64::MAX);
-        assert_eq!(
-            work,
-            Some(4 * crate::raster::CROSSING * (1 + 16) + crate::raster::CROSSING)
-        );
-    }
-
-    #[test]
     fn gives_curves_at_each_piece_threshold_the_formulas_count() {
         // Each threshold is the largest squared second difference of its
         // count: the next f64 up takes one piece more.
@@ -733,23 +694,6 @@ mod tests {
                 assert_eq!(curve_pieces(next, small, factor).count, n + 2);
             }
         }
-    }
-
-    #[test]
-    fn stops_lines_of_lone_points_near_their_walking_work() {
-        // 100.000 contours of one point each, a line of one cell apiece,
-        // against a limit of 100 lines' work: the lines stop at the one
-        // that passes it, without making the rest first.
-        let points: Vec<[i32; 2]> = (0..100_000).map(|i| [i % 7 * 10, i % 5 * 10]).collect();
-        let lone = Polygons {
-            ends: (1..=points.len()).collect(),
-            points,
-        };
-        let mut lines = Vec::new();
-        let limit = 100 * crate::raster::CROSSING;
-        assert_eq!(lone.lines_within([0, 0], 1, &mut lines, limit), None);
-        assert_eq!(lines.len(), 101);
-        assert!(lines.capacity() < 1024, "{}", lines.capacity());
     }
 
     #[test]
@@ -783,7 +727,8 @@ mod tests {
         ];
         let mut one = Polygons::default();
         assert_eq!(flatten_within(&far, &mut one, usize::MAX), Some(3));
-        assert_eq!(one.points, [[1 << 30, 1 << 30]]);
+        let limit = (1 << 29) - 1;
+        assert_eq!(one.points, [[limit; 2]]);
         // Partly past it, its slopes stay: the first edge leaves the square
         // half as high as it is wide. NaN is taken as 0.
         let partly = [
@@ -793,7 +738,6 @@ mod tests {
         ];
         let mut within = Polygons::default();
         flatten_within(&partly, &mut within, usize::MAX).unwrap();
-        let limit = 1 << 30;
         assert_eq!(
             within.points[..3],
             [[0, 0], [limit, limit / 2], [limit, limit]]
@@ -804,7 +748,7 @@ mod tests {
     #[test]
     fn drops_the_turning_point_of_collinear_quadratics() {
         // Through (15, 0) and back to (10, 0): the fold encloses nothing, and
-        // would only make the overlap test flag the outline.
+        // would only keep the outline from being clean.
         let folded = flattened(&[
             Command::Move([0.0, 0.0]),
             Command::Quad([15.0, 0.0], [10.0, 0.0]),
@@ -940,27 +884,5 @@ mod tests {
             });
             assert!(error <= bound, "{i}: {p:?}: {error}");
         }
-    }
-
-    #[test]
-    fn makes_lines_from_the_origin_at_a_scale() {
-        let polygons = flattened(&[
-            Command::Move([1.0, 1.0]),
-            Command::Line([3.0, 1.0]),
-            Command::Line([3.0, 2.0]),
-            Command::Close,
-        ]);
-        let mut lines = Vec::new();
-        assert!(
-            polygons
-                .lines_within([256, 256], 4, &mut lines, u64::MAX)
-                .is_some()
-        );
-        assert_eq!(lines.len(), 3);
-        assert_eq!(
-            (lines[0].x0, lines[0].y0, lines[0].x1, lines[0].y1),
-            (0, 0, 2048, 0)
-        );
-        assert_eq!((lines[2].x1, lines[2].y1), (0, 0));
     }
 }

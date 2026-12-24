@@ -67,7 +67,8 @@ own program (`harness = false`):
 ## Run the GPU kernels on a device
 
 Three ignored unit tests run the GPU executor's kernels on a real GPU and
-compare their cells and coverage with the CPU executor's, bit for bit.
+compare their cells and coverage with the reference's, the same arithmetic in
+plain code (`src/raster/reference.rs`), bit for bit.
 `cargo test` skips them. To run them, name the GPU's render node, its device
 file for work without a display:
 
@@ -82,8 +83,8 @@ FAETYPE_TEST_GPU=/dev/dri/renderD128 cargo test --release --lib raster::gpu::tes
 | Test | Runs |
 |---|---|
 | `device_1_runs_kernels_without_loops` | A kernel that does nothing, then one that copies input words and the push constants into the scratch, each with the kernels' bindings between an upload, a clear, and a copy back |
-| `device_2_matches_the_cpu_on_one_small_batch` | Step 1, then one batch of a 16 px and an 8 px job |
-| `device_3_matches_the_cpu_on_the_corpus` | Steps 1 and 2, then every batch of the interpreter tests |
+| `device_2_matches_the_reference_on_one_small_batch` | Step 1, then one batch of a 16 px and an 8 px job |
+| `device_3_matches_the_reference_on_the_corpus` | Steps 1 and 2, then every batch of the interpreter tests |
 
 To watch a first run step by step, run one test at a time, in order, by
 appending `--exact raster::gpu::tests::device::<test>`.
@@ -141,7 +142,7 @@ full reset leaves freed video memory uncleared until a reboot.
 | `tests/images.rs` | PNG and JPEG decoding against reference pixels | `pngsuite` with `tests/data/pngsuite-rgba.gz`, `libjpeg-turbo`, `jpeg-decoder`, the derived `djpeg` references |
 | `tests/containers.rs` | Every test font to WOFF and WOFF2 and back ([below](#font-files)) | `tests/fonts/`, and every font in `target/data/` |
 | `tests/codec_fuzz.rs` | Every codec on mutated input, from fixed seeds and for a fixed number of iterations each | The codec corpora |
-| `tests/outlines.rs` | Outlines, advances, and vertical origins against HarfBuzz, the overlap test against a brute-force test, WOFF and WOFF2 against their TTF builds, and `CFF ` tables alone against their OTFs. The limits on real glyphs ([below](#real-fonts-against-the-limits)) | `harfbuzz`, `katex`, the derived `outlines`, `tests/fonts/`, `color-fonts`, `noto-emoji`, `stix-two`, `lm-math` |
+| `tests/outlines.rs` | Outlines, advances, and vertical origins against HarfBuzz, the union of overlapping contours against the windings, WOFF and WOFF2 against their TTF builds, and `CFF ` tables alone against their OTFs. The limits on real glyphs ([below](#real-fonts-against-the-limits)) | `harfbuzz`, `katex`, the derived `outlines`, `tests/fonts/`, `color-fonts`, `noto-emoji`, `stix-two`, `lm-math` |
 | `tests/raster.rs` | CPU coverage against the exact area that the same lines fill of each pixel ([below](#rasters-against-the-exact-area)) | `harfbuzz`, `katex`, `color-fonts`, `noto-emoji`, `noto`, `noto-cjk`, `tests/fonts/` |
 | `tests/golden/` | The pixels of every glyph of a pinned corpus against recorded hashes, and fonts with their hinting instructions against the same fonts without them ([below](#golden-coverage)) | `harfbuzz`, `katex`, `stix-two`, `lm-math`, `noto`, `noto-cjk`, `source-sans`, `noto-emoji`, `color-fonts`, `tests/fonts/`, `tests/data/golden.txt` |
 | `tests/masters.rs` | The named instances of a variable font, in TrueType and CFF2 outlines, against the static fonts that its makers build | `source-sans` |
@@ -160,7 +161,7 @@ full reset leaves freed video memory uncleared until a reboot.
 | `tests/hostile/` | Shaping with fonts built in code, and texts chosen, to make it slow: the glyphs and, where the instruction counter opens, that a character retires no more instructions as the text grows or the font asks for more | None |
 | `tests/fuzz/` | Random texts, shaped and laid out, and random outlines about their limits, from fixed seeds ([below](#random-texts-and-outlines)) | `tests/fonts/`, `tests/data/shaping/`, then `harfbuzz` and `noto-emoji` |
 | `tests/layout.rs` | Paragraph layout ([below](#layout)) | `ucd`, `emoji`, `noto-emoji`, `harfbuzz`, `tests/fonts/` |
-| `tests/simd.rs` | Every SIMD kernel that the CPU runs against the scalar reference ([below](#simd-kernels)) | `harfbuzz`, `katex`, `color-fonts`, `noto-emoji`, `tests/fonts/` |
+| `tests/simd.rs` | The cells at each level that the CPU runs against the reference ([below](#simd-kernels)) | `harfbuzz`, `katex`, `color-fonts`, `noto-emoji`, `tests/fonts/` |
 | `tests/dispatch.rs` | That the paint pipeline's loops over pixels run AVX2 where the CPU has it, in release builds for a lower CPU level, by the instructions they retire | None |
 | `tests/budgets/` | Each row of design.md's [Budgets](design.md#budgets): its P99 of retired user-space instructions against its ceiling and its measured value in `tests/data/budgets.txt`, in release builds | `harfbuzz`, `katex`, `stix-two`, `lm-math`, `noto-emoji`, `color-fonts`, `source-han-sans` |
 | `tools/ucd-gen/tests/regenerate.rs` | Regenerating the tables gives the committed files byte for byte | `ucd`, `icu`, `ms-font-tools`, `languages` |
@@ -171,7 +172,7 @@ full reset leaves freed video memory uncleared until a reboot.
 Beyond their module's behaviour, the unit tests check:
 
 - the GPU kernels' SPIR-V through `spirv-val` and an interpreter, against the
-  CPU executor, and, when asked for,
+  reference, and, when asked for,
   [on a device](#run-the-gpu-kernels-on-a-device);
 - the device tests' own parts: their Vulkan structure layouts and enumerants,
   driver-manifest reading, and echo kernel, and their watchdog's abort, in a
@@ -213,16 +214,20 @@ decoder work at the axes' extremes and named instances as well:
 
 ### Rasters against the exact area
 
-`tests/raster.rs` computes in `f64` the exact area that a raster's lines fill of
-each pixel. Coverage must lie within 1/255 of it, plus 1/16 of a pixel for each
-subcell of a supersampled raster that two lines cross. It compares:
+`tests/raster.rs` computes in `f64` the exact area that contours fill of each
+pixel. Coverage must lie within 1/255 of it. A raster drawn from the contours'
+union may be off by 1/255 more for each line in a pixel, since the lines'
+crossings are rounded, and one drawn four times as large by 1/16 of a pixel for
+each of its subcells that two lines cross. It compares:
 
 - 100.000 random sets of one to three contours, most of them overlapping pairs,
-  under both fill rules, whole and cut by the raster's sides. Each is
-  supersampled, and single-sampled as well when the overlap test clears it;
-- every glyph of the corpus at 16 px and a quarter-pixel phase: at the default
-  location, unfitted and grid-fitted, and unfitted at each axis's extremes, each
-  named instance, and 16 places inside each design space.
+  under both fill rules, whole and cut by the raster's sides, as their union and
+  four times as large;
+- every glyph of the corpus at 16 px and a quarter-pixel phase, at the default
+  location, each axis's extremes, each named instance, and 16 places inside each
+  design space;
+- those glyphs grid-fitted at the default location, against the lines that draw
+  them.
 
 ### Golden coverage
 
@@ -422,15 +427,9 @@ mirror each other, and where upright glyphs stand.
 
 ### SIMD kernels
 
-`tests/simd.rs` compares each kernel with the scalar reference on every glyph of
-the corpus:
-
-- **Resolve**, byte for byte, single-sampled and supersampled, under both fill
-  rules, into padded rows and rows without gaps. The latter also go through the
-  clearing resolve, which must leave the cells 0. It runs whole jobs at 8 to
-  160 px, and strip jobs from their gap windings at 600 px.
-- **Lines**, line for line with the same work, without a limit and within the
-  fill's.
+`tests/simd.rs` draws every glyph of the corpus by its cells at each level that
+the CPU runs, whole and at 8 to 600 px, under both fill rules. Each must equal
+what the reference draws, byte for byte.
 
 ## Measure the budgets
 

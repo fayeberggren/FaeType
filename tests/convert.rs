@@ -38,8 +38,11 @@ use faetype::container;
 use faetype::convert::{Converted, Loss, Outlines, convert};
 use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::flatten::{Polygons, flatten};
-use faetype::raster::{FillRule, SUPERSAMPLE, UNIT, rasterize};
+use faetype::overlap::Union;
+use faetype::raster::cells::Rasterizer;
+use faetype::raster::{FillRule, Raster, Shape, UNIT};
 use faetype::shape::{Direction, Run, shape};
+use faetype::simd::Kernel;
 use faetype::tables::{Error, Tag};
 use faetype::unicode::props::Script;
 
@@ -62,9 +65,13 @@ const SIZES: [f32; 3] = [16.0, 64.0, 256.0];
 /// The most glyphs of a face compared away from the default location.
 const COMPARED: usize = 20_000;
 
-/// The most pixels compared at once, which the rasterizer takes as one job: a
-/// glyph of more at a size is compared at the smaller ones alone.
+/// The most pixels compared at once: a glyph of more at a size is compared at
+/// the smaller ones alone.
 const MAX_PIXELS: i64 = 230_000;
+
+/// How many times as large glyphs are drawn in each direction to be compared,
+/// so that the flattening of curves changes little.
+const FINE: i32 = 4;
 
 /// The tables that a conversion makes anew, leaves out, or corrects.
 const CHANGED: [&[u8; 4]; 27] = [
@@ -120,8 +127,8 @@ const TEXTS: [(&str, Script, Direction); 6] = [
 /// The greatest change of a pixel's coverage, of 255, at `size` px per em when
 /// a glyph went `ways` ways: that of two edges in it which move by a thousandth
 /// of an em each time, as a curve's new shape and the rounding of its points
-/// may move them, and two steps of the coverage of a sixteenth of a pixel.
-/// O(1).
+/// may move them, and 8 for what flattening, rounding points to raster units and
+/// uniting contours change. O(1).
 fn allowed(size: f32, ways: u32) -> u8 {
     (255.0 * (0.002 * size * ways as f32) + 8.0).min(255.0) as u8
 }
@@ -173,13 +180,13 @@ struct Drawn {
 /// `glyph` of `instance` at `size` px per em, `None` when it cannot be drawn.
 /// O(its outline's cost).
 fn draw(instance: &FaceInstance, glyph: u16, size: f32, scratch: &mut Scratch) -> Option<Drawn> {
-    let scale = SUPERSAMPLE as f32 * size / f32::from(instance.face().units_per_em());
+    let scale = FINE as f32 * size / f32::from(instance.face().units_per_em());
     let mut commands = Vec::new();
     let transform = [scale, 0.0, 0.0, -scale, 0.0, 0.0];
     (instance.outline(glyph, transform, scratch, &mut commands)).ok()?;
     let mut polygons = Polygons::default();
     flatten(&commands, &mut polygons);
-    let pixel = UNIT * SUPERSAMPLE as i32;
+    let pixel = UNIT * FINE;
     let bounds = polygons.bounds().map(|[x0, y0, x1, y1]| {
         [
             x0.div_euclid(pixel),
@@ -215,12 +222,27 @@ fn change(a: &Drawn, b: &Drawn) -> Option<u8> {
 
 /// `drawn` in the pixels of `bounds`. O(p + n) for p pixels and n lines.
 fn coverage(drawn: &Drawn, [x0, y0, x1, y1]: [i32; 4]) -> Vec<u8> {
-    let pixel = UNIT * SUPERSAMPLE as i32;
-    let mut lines = Vec::new();
-    let origin = [x0 * pixel, y0 * pixel];
-    drawn.polygons.lines_within(origin, 1, &mut lines, u64::MAX);
-    let [width, height] = [(x1 - x0) as u32, (y1 - y0) as u32];
-    rasterize(width, height, FillRule::NonZero, true, &lines)
+    let [x, y, width, height] = [x0, y0, x1 - x0, y1 - y0].map(|v| v * FINE);
+    let area = Raster {
+        x,
+        y,
+        width: width as u32,
+        height: height as u32,
+    };
+    let mut shape = Shape::new(&drawn.polygons, FillRule::NonZero, usize::MAX);
+    shape.unite(&mut Union::default(), u64::MAX, usize::MAX);
+    let [stride, fine] = [width as usize, FINE as usize];
+    let mut samples = vec![0; stride * height as usize];
+    Rasterizer::default().fill(Kernel::chosen(), &shape, &area, &mut samples, stride);
+    let mut out = Vec::with_capacity(samples.len() / (fine * fine));
+    for rows in samples.chunks_exact(stride * fine) {
+        out.extend((0..stride).step_by(fine).map(|x| {
+            let row = |y| rows[y * stride + x..][..fine].iter();
+            let sum: u32 = (0..fine).flat_map(row).map(|&v| u32::from(v)).sum();
+            (sum / (fine * fine) as u32) as u8
+        }));
+    }
+    out
 }
 
 /// The font files under `path`, sorted, or `path` itself. O(f log f) for f

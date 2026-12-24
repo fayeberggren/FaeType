@@ -2,8 +2,8 @@
 //! graphs, COLRv0 layers, and SVG documents compile to one list of
 //! [`Op`]s, which [`execute`] runs on the CPU into an RGBA8 picture.
 //!
-//! An op fills a coverage [`Shape`], rasterized by the path renderer's
-//! CPU executor ([`crate::raster`]), with a [`Paint`], composited
+//! An op fills a coverage [`Shape`], drawn by the path renderer
+//! ([`crate::raster::cells`]), with a [`Paint`], composited
 //! source-over; or pushes a [`Group`], whose content draws into its own
 //! transparent layer until the matching pop composites it onto the layer
 //! below with its opacity, its [`Mode`], its clip, and an optional mask,
@@ -61,8 +61,9 @@ pub use gradient::{
 };
 pub use image::{Image, Images, image_memory, max_image};
 
-use crate::flatten::Polygons;
-use crate::raster::{FillRule, Raster, UNIT};
+use crate::overlap::Union;
+pub use crate::raster::Shape;
+use crate::raster::{Raster, UNION};
 use crate::simd::Kernel;
 use canvas::Canvas;
 use draw::{Emit, draw};
@@ -76,9 +77,8 @@ pub const MAX_DEPTH: usize = 64;
 /// The widest and tallest picture: the decoders' 4.096 pixels.
 pub const MAX_SIDE: u32 = crate::image::MAX_DIMENSION;
 
-/// The widest pixels a shape rasterises in: as wide as the 32 rows drawn at
-/// once, supersampled, fit the rasteriser's
-/// [`SCRATCH`](crate::raster::SCRATCH) in.
+/// The widest pixels a shape rasterises in, for which a band of the
+/// rasteriser's cells takes 1 MiB when they are drawn four times as large.
 /// Two things pass a picture's own: what a filter reads around it, and an image
 /// drawn for it ([`execute_image`]), of which it shows up to √2 times its side
 /// under a rotation.
@@ -112,7 +112,7 @@ pub(crate) fn picture_area([x0, y0, x1, y1]: [f64; 4], middle: [f64; 2]) -> Opti
 /// The bytes the live layers, a filter's images among them, and the decoded
 /// images of one picture may take while a part of it draws: 64 MiB, a template
 /// choice. It leaves out what the shapes take: the coverage of one, a byte a
-/// pixel of the rows drawn at once, and their lines.
+/// pixel of the rows drawn at once, and their points.
 pub const MEMORY: u64 = 64 << 20;
 
 /// The most pixel operations one picture may take at any size, the cap of
@@ -129,9 +129,8 @@ pub const MAX_WORK: u64 = 1 << 31;
 ///   and of a composite, in whole blocks of eight: 1, but 2 of a composite
 ///   under a blend mode;
 /// - for each shape, 1 for each pixel of its bounds in such blocks, for both
-///   its coverage and its colour, [`CROSSING`](crate::raster::CROSSING) for
-///   each cell its lines, but horizontal ones, may cross, and 1 for each line
-///   in each band after the first;
+///   its coverage and its colour, what its lines take ([`Shape::walk`]), and 1
+///   for each of its points in each band after the first;
 /// - for each pixel painted, 2 more of a sweep gradient, 7 more of an image,
 ///   and more of a gradient that repeats or has many stops;
 /// - what its filters take ([`filter`]).
@@ -153,6 +152,15 @@ pub fn max_work(size: f32) -> u64 {
 pub fn max_fill_work(size: f32) -> u64 {
     let s = crate::raster::work_size(size);
     crate::raster::max_work(size) + 48 * s * s
+}
+
+/// Has `shape`, drawn at `size`, count the area once that its polygons cover
+/// together ([`Shape::unite`]), their union taking at most the work of an
+/// eighth of [`max_fill_work`]; and gives what that takes of [`max_work`],
+/// two pixel operations a unit, each of 40 to 75 instructions, or up to 175 in an
+/// outline that crosses itself thousands of times. O(as there).
+pub(crate) fn unite(shape: &mut Shape, union: &mut Union, size: f32, most: usize) -> u64 {
+    2 * shape.unite(union, max_fill_work(size) / 8 / UNION, most)
 }
 
 /// `v` clamped to 0 to 1, NaN as 0. O(1).
@@ -233,16 +241,6 @@ impl Paint {
     }
 }
 
-/// A coverage path: closed polygons in 24.8 device pixels, as
-/// [`crate::flatten`] writes them, a fill rule, and whether the path
-/// renderer supersamples it ([overlapping contours](crate::overlap)).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Shape {
-    pub polygons: Polygons,
-    pub rule: FillRule,
-    pub supersample: bool,
-}
-
 /// How a group composites onto the layer below.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Group {
@@ -253,38 +251,6 @@ pub struct Group {
     pub clip: Option<Shape>,
     /// The filter that replaces the group's content before it composites.
     pub filter: Option<Arc<Filter>>,
-}
-
-impl Shape {
-    /// The device pixels it may cover. O(p) for p points.
-    fn pixels(&self) -> Bounds {
-        let Some([x0, y0, x1, y1]) = self.polygons.bounds() else {
-            return Bounds::EMPTY;
-        };
-        Bounds::new([
-            x0.div_euclid(UNIT),
-            y0.div_euclid(UNIT),
-            -(-x1).div_euclid(UNIT),
-            -(-y1).div_euclid(UNIT),
-        ])
-    }
-
-    /// Whether it is an upright rectangle around `[x0, y0, x1, y1]`, in
-    /// device pixels, which covers all of that whole. O(1).
-    pub(crate) fn surrounds(&self, [x0, y0, x1, y1]: [f64; 4]) -> bool {
-        let ([a, b, c, d], 1) = (&self.polygons.points[..], self.polygons.ends.len()) else {
-            return false;
-        };
-        let upright = |[a, b, c, d]: [&[i32; 2]; 4]| {
-            a[0] == b[0] && b[1] == c[1] && c[0] == d[0] && d[1] == a[1]
-        };
-        let within = |axis: usize, from: f64, to: f64| {
-            let (low, high) = (a[axis].min(c[axis]), a[axis].max(c[axis]));
-            let unit = f64::from(UNIT);
-            f64::from(low) <= from * unit && to * unit <= f64::from(high)
-        };
-        (upright([a, b, c, d]) || upright([b, c, d, a])) && within(0, x0, x1) && within(1, y0, y1)
-    }
 }
 
 impl Group {
@@ -404,6 +370,16 @@ impl Bounds {
             y0: area.y,
             x1: area.x.saturating_add(area.width as i32),
             y1: area.y.saturating_add(area.height as i32),
+        }
+    }
+
+    /// Its pixels as a raster. O(1).
+    fn raster(&self) -> Raster {
+        Raster {
+            x: self.x0,
+            y: self.y0,
+            width: self.width() as u32,
+            height: self.height() as u32,
         }
     }
 

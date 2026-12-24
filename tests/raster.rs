@@ -1,19 +1,20 @@
-//! Rasters against the exact area that their lines fill of each pixel
-//! ([`area::exact`]): within 1 of 255 a pixel, and where a raster is
-//! supersampled 1/16 of a pixel more for each subcell that accumulation may
-//! count twice ([`area::compare`]).
+//! Rasters against the exact area that their contours fill of each pixel
+//! ([`area::exact`]): within 1 of 255 a pixel, and as much more as the
+//! union of contours that overlap may move their lines, or as drawing them
+//! four times as large may count twice ([`area::compare`]).
 //!
 //! **Shapes.** [`SHAPES`] random sets of one to three contours, most of them
 //! overlapping pairs, of straight lines and curves, on and off the pixel
 //! grid, wide and degenerate, in either direction, fill a raster of their
-//! bounds or of a part of them under both fill rules, supersampled, and
-//! single-sampled as well where the overlap test clears them.
+//! bounds or of a part of them under both fill rules, as their union and
+//! four times as large.
 //!
 //! **Glyphs.** Every glyph of the font files of [`SETS`] and `tests/fonts/`,
-//! at the default location, unfitted and grid-fitted, and at each axis's
-//! extremes, each named instance, and [`places::INSIDE`] places inside the
-//! design space. A glyph that the overlap test clears must match without an
-//! allowance, so the test may not miss an overlap. One whose lines repeat an
+//! at the default location, and at each axis's extremes, each named instance,
+//! and [`places::INSIDE`] places inside the design space, against its own
+//! contours; and at the default location grid-fitted, against the lines that
+//! draw it. A glyph whose contours are drawn as they are must match without
+//! an allowance, so no overlap may be missed. One whose lines repeat an
 //! earlier glyph's or location's of its face is counted and not compared.
 //!
 //! A set that is absent prints "not run".
@@ -37,9 +38,12 @@ use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::fit::Mode;
 use faetype::flatten::{Polygons, flatten};
 use faetype::outline::Command;
-use faetype::overlap::Sweep;
-use faetype::raster::{self, FillRule, UNIT};
+use faetype::overlap::Union;
+use faetype::raster::cells::Rasterizer;
+use faetype::raster::{self, FillRule, Raster, Shape, UNIT};
+use faetype::simd::Kernel;
 
+use area::Drawn;
 use common::number;
 
 /// The random sets of contours.
@@ -126,6 +130,13 @@ fn contour(random: &mut Random, side: f32, commands: &mut Vec<Command>) {
     commands.push(Command::Close);
 }
 
+/// The lines of `polylines` moved by −`corner`. O(n) for n points.
+fn lines(polylines: &Polygons, corner: [i32; 2]) -> Vec<[[i32; 2]; 2]> {
+    let moved = |p: [i32; 2]| [p[0] - corner[0], p[1] - corner[1]];
+    let pairs = polylines.contours().flat_map(|points| points.windows(2));
+    pairs.map(|ends| [moved(ends[0]), moved(ends[1])]).collect()
+}
+
 /// The random set of contours of `seed`, filled each way; the rasters
 /// compared. O(as for [`area::compare`]).
 fn shape(seed: u64) -> Result<usize, String> {
@@ -150,20 +161,31 @@ fn shape(seed: u64) -> Result<usize, String> {
     if x1 <= x0 || y1 <= y0 {
         return Ok(0);
     }
-    let size = [x1 - x0, y1 - y0].map(|side| side as u32);
-    let clear = !Sweep::default().overlaps(&polygons, u64::MAX).0;
+    let area = Raster {
+        x: x0,
+        y: y0,
+        width: (x1 - x0) as u32,
+        height: (y1 - y0) as u32,
+    };
     let mut compared = 0;
-    let mut lines = Vec::new();
-    for supersample in [true, false].into_iter().take(1 + usize::from(clear)) {
-        let factor = if supersample { raster::SUPERSAMPLE } else { 1 } as i32;
-        lines.clear();
-        let origin = [x0 * UNIT, y0 * UNIT];
-        polygons.lines_within(origin, factor, &mut lines, u64::MAX);
-        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
-            let coverage = raster::rasterize(size[0], size[1], rule, supersample, &lines);
-            area::compare(&lines, size, rule, supersample, &coverage).map_err(|failure| {
-                format!("shape {seed}, {rule:?}, supersampled {supersample}: {failure}")
-            })?;
+    for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+        let whole = Shape::new(&polygons, rule, usize::MAX);
+        let (mut united, mut large) = (whole.clone(), whole.clone());
+        united.unite(&mut Union::default(), u64::MAX, usize::MAX);
+        large.enlarge(usize::MAX);
+        let own = if united.polylines() == whole.polylines() {
+            Drawn::Whole
+        } else {
+            Drawn::United
+        };
+        for (shape, own, drawn) in [(united, &whole, own), (large.clone(), &large, Drawn::Large)] {
+            let scale = if shape.is_large() { 4 * UNIT } else { UNIT };
+            let own = lines(own.polylines(), [x0 * scale, y0 * scale]);
+            let mut coverage = vec![0; area.width as usize * area.height as usize];
+            let stride = area.width as usize;
+            Rasterizer::default().fill(Kernel::chosen(), &shape, &area, &mut coverage, stride);
+            area::compare(&own, [area.width, area.height], rule, drawn, &coverage)
+                .map_err(|failure| format!("shape {seed}, {rule:?}: {failure}"))?;
             compared += 1;
         }
     }
@@ -173,8 +195,9 @@ fn shape(seed: u64) -> Result<usize, String> {
 /// The glyphs of a font file, by what became of them.
 #[derive(Default)]
 struct Glyphs {
-    flagged: usize,
-    cleared: usize,
+    whole: usize,
+    united: usize,
+    large: usize,
     repeated: usize,
     failed: Vec<String>,
 }
@@ -186,7 +209,8 @@ fn glyphs(path: &Path, name: &str) -> Glyphs {
     let data = fs::read(path).unwrap();
     let faces = faetype::container::faces(&data).unwrap_or(1);
     let data: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(data);
-    let (mut scratch, mut lines) = (Scratch::default(), Vec::new());
+    let (mut scratch, mut polygons) = (Scratch::default(), Polygons::default());
+    let mut coverage = Vec::new();
     for index in 0..faces {
         let Ok(face) = Face::parse_shared(data.clone(), index) else {
             continue;
@@ -200,33 +224,52 @@ fn glyphs(path: &Path, name: &str) -> Glyphs {
         for (location, mode) in settings {
             let instance = FaceInstance::new(face.clone(), &location);
             for glyph in 0..face.glyph_count {
-                lines.clear();
-                let drawn = instance.raster(glyph, SIZE, PHASE, mode, &mut scratch, &mut lines);
-                let Some(drawn) = drawn else {
+                let Some(raster) = instance.raster(glyph, SIZE, PHASE, mode, &mut scratch) else {
                     continue;
                 };
+                let shape = scratch.figure().shape();
                 let mut hasher = DefaultHasher::new();
-                for line in &lines {
-                    [line.x0, line.y0, line.x1, line.y1].hash(&mut hasher);
-                }
+                (&shape.polylines().points, shape.is_large()).hash(&mut hasher);
                 if !seen.insert(hasher.finish()) {
                     out.repeated += 1;
                     continue;
                 }
-                if drawn.overlap {
-                    out.flagged += 1;
-                } else {
-                    out.cleared += 1;
+                let mut own = shape.clone();
+                if mode == Mode::None {
+                    // Its contours, but .notdef's where the glyph is refused.
+                    polygons.clear();
+                    let scale = SIZE / f32::from(face.units_per_em());
+                    let transform = [scale, 0.0, 0.0, -scale, PHASE[0], PHASE[1]];
+                    let loaded = instance.polygons(glyph, transform, &mut scratch, &mut polygons);
+                    if loaded.is_ok() {
+                        polygons.points.iter_mut().for_each(|p| {
+                            *p = [p[0] - raster.x * UNIT, p[1] - raster.y * UNIT];
+                        });
+                        let large = own.is_large();
+                        own = Shape::new(&polygons, FillRule::NonZero, usize::MAX);
+                        if large {
+                            own.enlarge(usize::MAX);
+                        }
+                    }
                 }
-                let size = [drawn.raster.width, drawn.raster.height];
-                let rule = FillRule::NonZero;
-                let coverage = raster::rasterize(size[0], size[1], rule, drawn.overlap, &lines);
-                let compared = area::compare(&lines, size, rule, drawn.overlap, &coverage);
+                let shape = scratch.figure().shape();
+                let (drawn, count) = if shape.is_large() {
+                    (Drawn::Large, &mut out.large)
+                } else if shape.polylines() == own.polylines() {
+                    (Drawn::Whole, &mut out.whole)
+                } else {
+                    (Drawn::United, &mut out.united)
+                };
+                *count += 1;
+                let size = [raster.width, raster.height];
+                coverage.clear();
+                coverage.resize(size[0] as usize * size[1] as usize, 0);
+                scratch.fill(&mut coverage, size[0] as usize);
+                let own = lines(own.polylines(), [0; 2]);
+                let compared = area::compare(&own, size, FillRule::NonZero, drawn, &coverage);
                 if let Err(failure) = compared {
-                    let flag = drawn.overlap;
                     out.failed.push(format!(
-                        "{name} face {index} glyph {glyph} at {location:?}, {mode:?}, flagged \
-                         {flag}: {failure}"
+                        "{name} face {index} glyph {glyph} at {location:?}, {mode:?}: {failure}"
                     ));
                 }
             }
@@ -262,8 +305,9 @@ fn main() -> ExitCode {
         let name = path.strip_prefix(&data).or(path.strip_prefix(root));
         glyphs(path, &name.unwrap().display().to_string())
     }) {
-        all.flagged += own.flagged;
-        all.cleared += own.cleared;
+        all.whole += own.whole;
+        all.united += own.united;
+        all.large += own.large;
         all.repeated += own.repeated;
         failed.extend(own.failed);
     }
@@ -271,11 +315,12 @@ fn main() -> ExitCode {
         println!("FAILED: {failure}");
     }
     println!(
-        "raster: {} rasters of shapes, {} glyphs flagged, and {} cleared compared, {} failed; {} \
-         glyphs repeat another",
+        "raster: {} rasters of shapes, and {} glyphs drawn as they are, {} as their union, and {} \
+         four times as large compared, {} failed; {} glyphs repeat another",
         number(shapes),
-        number(all.flagged),
-        number(all.cleared),
+        number(all.whole),
+        number(all.united),
+        number(all.large),
         number(failed.len()),
         number(all.repeated)
     );

@@ -7,9 +7,9 @@
 //! 40 px per em with the pen a quarter and a half pixel off the grid,
 //! must match an `f64` evaluation of the COLR chapter's rendering
 //! algorithm written out here: glyph outlines' coverage as the path
-//! renderer defines it, computed exactly (each cell's signed area, its
-//! magnitude clamped to 1, in 1/4 px cells for an outline the renderer
-//! supersamples), the colour line, gradient, and boundedness rules, and
+//! renderer defines it, computed exactly (the area that the union of its
+//! contours fills of each pixel), the colour line, gradient, and
+//! boundedness rules, and
 //! the compositing and blending formulas of Compositing and Blending
 //! Level 1 in linear light.
 //! A pixel matches when, decoded to linear light, each channel lies
@@ -88,7 +88,6 @@ use faetype::color::{self, ColorPicture, Rendered, Style};
 use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::flatten::Polygons;
 use faetype::image::color::{srgb_decode, srgb_encode};
-use faetype::overlap::Sweep;
 use faetype::paint;
 use faetype::tables::Tag;
 use faetype::tables::colr::{self, ColorIndex, ColorLine, Colr, Paint};
@@ -177,32 +176,21 @@ fn invert(m: &Affine) -> Option<Affine> {
     Some([a, b, c, d, -(a * m[4] + c * m[5]), -(b * m[4] + d * m[5])])
 }
 
-/// The path renderer's coverage of `polygons`, in 24.8 device pixels, of
-/// each pixel of the `width` × `height` area at (`x0`, `y0`), evaluated
-/// exactly: each cell's signed area, its magnitude clamped to 1, in cells
-/// of 1/4 px averaged per pixel when `supersample`. The signed areas sum
-/// by bands at every cell row, vertex, and crossing, within which edges
-/// keep their order and each span between neighbours is a trapezoid
-/// weighted by its winding. O(e² + b × e log e + c) for e edges, b
-/// bands, and c cells.
-fn coverage(
-    polygons: &Polygons,
-    x0: i32,
-    y0: i32,
-    width: usize,
-    height: usize,
-    supersample: bool,
-) -> Vec<f64> {
-    let f = if supersample { 4 } else { 1 };
-    let (cells, rows) = (width * f, height * f);
+/// The area that `polygons`, in 24.8 device pixels, fill of each pixel of
+/// the `width` × `height` area at (`x0`, `y0`) under nonzero winding,
+/// evaluated exactly: summed by bands at every pixel row, vertex, and
+/// crossing, within which edges keep their order and each span between
+/// neighbours is a trapezoid, filled where its winding is not 0. O(e² + b ×
+/// e log e + p) for e edges, b bands, and p pixels.
+fn coverage(polygons: &Polygons, x0: i32, y0: i32, width: usize, height: usize) -> Vec<f64> {
     let mut edges = Vec::new();
     for contour in polygons.contours() {
         for (i, &a) in contour.iter().enumerate() {
             let b = contour[(i + 1) % contour.len()];
             let p = |q: [i32; 2]| {
                 [
-                    (f64::from(q[0]) / 256.0 - f64::from(x0)) * f as f64,
-                    (f64::from(q[1]) / 256.0 - f64::from(y0)) * f as f64,
+                    f64::from(q[0]) / 256.0 - f64::from(x0),
+                    f64::from(q[1]) / 256.0 - f64::from(y0),
                 ]
             };
             let (a, b) = (p(a), p(b));
@@ -211,7 +199,7 @@ fn coverage(
             }
         }
     }
-    let mut ys: Vec<f64> = (0..=rows).map(|y| y as f64).collect();
+    let mut ys: Vec<f64> = (0..=height).map(|y| y as f64).collect();
     for (a, b, _) in &edges {
         ys.extend([a[1], b[1]]);
     }
@@ -229,7 +217,7 @@ fn coverage(
             }
         }
     }
-    ys.retain(|y| (0.0..=rows as f64).contains(y));
+    ys.retain(|y| (0.0..=height as f64).contains(y));
     ys.sort_by(f64::total_cmp);
     ys.dedup();
     let x_at = |a: [f64; 2], b: [f64; 2], y: f64| a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
@@ -245,7 +233,7 @@ fn coverage(
             (x - low) * (x - low) * h / (2.0 * (high - low))
         }
     };
-    let mut signed = vec![0.0; cells * rows];
+    let mut filled = vec![0.0; width * height];
     let mut active = Vec::new();
     for band in ys.windows(2) {
         let (top, bottom) = (band[0], band[1]);
@@ -271,19 +259,14 @@ fn coverage(
             let h = bottom - top;
             let within = |x: f64| left_of(l.1, l.2, h, x) - left_of(r.1, r.2, h, x);
             let first = l.1.min(l.2).floor().max(0.0) as usize;
-            let last = (r.1.max(r.2).ceil().max(0.0) as usize).min(cells);
+            let last = (r.1.max(r.2).ceil().max(0.0) as usize).min(width);
             for column in first..last {
                 let x = column as f64;
-                signed[row * cells + column] += winding * (within(x + 1.0) - within(x));
+                filled[row * width + column] += within(x + 1.0) - within(x);
             }
         }
     }
-    let mut out = vec![0.0; width * height];
-    for (index, value) in signed.iter().enumerate() {
-        let (row, column) = (index / cells, index % cells);
-        out[(row / f) * width + column / f] += value.abs().min(1.0) / (f * f) as f64;
-    }
-    out
+    filled
 }
 
 // Compositing and Blending Level 1 in f64, straight colours in,
@@ -588,17 +571,9 @@ impl Evaluation<'_> {
         out
     }
 
-    /// The coverage of `polygons`, supersampled when `supersample`.
-    /// O(as for [`coverage`]).
-    fn cover(&self, polygons: &Polygons, supersample: bool) -> Vec<f64> {
-        coverage(
-            polygons,
-            self.x0,
-            self.y0,
-            self.width,
-            self.height,
-            supersample,
-        )
+    /// The coverage of `polygons`. O(as for [`coverage`]).
+    fn cover(&self, polygons: &Polygons) -> Vec<f64> {
+        coverage(polygons, self.x0, self.y0, self.width, self.height)
     }
 
     fn glyph_coverage(&mut self, glyph: u16, m: &Affine) -> Option<Vec<f64>> {
@@ -607,8 +582,7 @@ impl Evaluation<'_> {
         self.instance
             .polygons(glyph, t, &mut self.scratch, &mut polygons)
             .ok()?;
-        let (supersample, _) = Sweep::default().overlaps(&polygons, u64::MAX);
-        Some(self.cover(&polygons, supersample))
+        Some(self.cover(&polygons))
     }
 
     fn rectangle_coverage(&self, b: [f32; 4], m: &Affine) -> Vec<f64> {
@@ -621,7 +595,7 @@ impl Evaluation<'_> {
             points: points.to_vec(),
             ends: vec![4],
         };
-        self.cover(&polygons, false)
+        self.cover(&polygons)
     }
 
     fn scale(image: &mut Samples, coverage: &[f64]) {
@@ -1189,10 +1163,10 @@ const CAP_FONTS: [&str; 15] = [
 const CAP_SIZES: [f32; 4] = [20.0, 256.0, 1024.0, 4096.0];
 
 /// The margin every real colour glyph keeps under [`MAX_DECODE_WORK`], as
-/// each margin here the least measured, rounded down: the heaviest, glyph 1 of
+/// each margin here the least measured, rounded down: the heaviest, glyph 0 of
 /// HarfBuzz's BitcountInk.H.ttf at 4.096 px per em inside its design space,
-/// spends 1.073.471.
-const CAP_MARGIN: u64 = 15;
+/// spends 3.447.148.
+const CAP_MARGIN: u64 = 4;
 
 /// The sizes the fill check draws at, in pixels per em, 2.048 to 3.584
 /// among them as a fill's work grows with the size until its picture is
@@ -1201,12 +1175,21 @@ const CAP_MARGIN: u64 = 15;
 const FILL_SIZES: [f32; 10] = [
     8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 2048.0, 3072.0, 3584.0, 4096.0,
 ];
-const FILL_MARGIN: u64 = 14;
+const FILL_MARGIN: u64 = 23;
+
+/// Whether an instance of color-fonts' test fonts skews by 90° either way, whose
+/// tangent takes lines as far as coordinates reach, where each is cut into
+/// thousands. No real glyph does; it keeps within the limits, and no margin of
+/// them. O(a) for a axes.
+fn is_steep(location: &[(Tag, f32)]) -> bool {
+    let steep = |&(axis, value): &(Tag, f32)| axis == Tag::new(b"SKYA") && value.abs() == 90.0;
+    location.iter().any(steep)
+}
 
 /// The sizes the picture check draws at, in pixels per em, and the margin
 /// every real picture keeps under [`paint::max_work`] up to 1.024 px.
 const PICTURE_SIZES: [f32; 8] = [8.0, 16.0, 32.0, 64.0, 256.0, 1024.0, 2048.0, 4096.0];
-const PICTURE_MARGIN: u64 = 5;
+const PICTURE_MARGIN: u64 = 6;
 
 /// HarfBuzz's SVG-in-OpenType test fonts, under `target/data/`, whose
 /// glyphs the picture check draws too.
@@ -1270,7 +1253,8 @@ fn pictures(data: &Path) -> (Vec<String>, Pictures) {
                             };
                             let limit = paint::max_work(size);
                             let enforced = size <= 2048.0;
-                            let allowed = if size <= 1024.0 {
+                            let steep = is_steep(location);
+                            let allowed = if size <= 1024.0 && !steep {
                                 limit / PICTURE_MARGIN
                             } else {
                                 limit
@@ -1289,7 +1273,7 @@ fn pictures(data: &Path) -> (Vec<String>, Pictures) {
                                             number(limit)
                                         ),
                                     );
-                                    if candidate > own.heaviest[k] {
+                                    if candidate > own.heaviest[k] && !steep {
                                         own.heaviest[k] = candidate;
                                     }
                                     if enforced {
@@ -1419,10 +1403,12 @@ fn fills(data: &Path, report: &mut Report) -> (Vec<String>, Heaviest<{ FILL_SIZE
                                     number(limit)
                                 ),
                             );
-                            if candidate > heaviest[k] {
+                            let steep = is_steep(location);
+                            if candidate > heaviest[k] && !steep {
                                 heaviest[k] = candidate;
                             }
-                            own.check(if work <= limit / FILL_MARGIN {
+                            let margin = if steep { 1 } else { FILL_MARGIN };
+                            own.check(if work <= limit / margin {
                                 Ok(())
                             } else {
                                 Err(format!(

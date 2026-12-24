@@ -19,11 +19,11 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use super::Error;
 use super::element;
 use super::render::{Compiler, Extent, State, map_rect, user_sides};
 use super::style::Style;
 use super::units;
-use super::{Error, path};
 use crate::image::part::Part;
 use crate::image::{Encoded, Size};
 use crate::paint::{self, Affine, Extend, Image, ImagePaint, Op, invert, multiply};
@@ -209,17 +209,10 @@ impl Compiler<'_> {
         if !(rect[2] > rect[0] && rect[3] > rect[1]) {
             return Ok(None);
         }
-        let [x0, y0, x1, y1] = rect;
-        let outline = path::polyline([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], true);
-        let Some((mut shape, bounds)) = self.fill_shape(
-            &outline.commands,
-            &state.transform,
-            crate::raster::FillRule::NonZero,
-        )?
-        else {
+        let (shape, bounds) = self.rectangle(rect, &state.transform)?;
+        let Some(bounds) = bounds else {
             return Ok(None);
         };
-        shape.supersample = false;
         let placed = multiply(&state.transform, &fit);
         // The device pixels that show it, those that its edges only touch
         // too, whose centres lie up to a pixel outside.

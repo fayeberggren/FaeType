@@ -1,21 +1,19 @@
 //! The GPU executor's coverage kernels (`docs/design.md`, Rasterisation),
 //! as SPIR-V 1.5 compute modules for Vulkan, written with the kernel
-//! builder: accumulation, one invocation per line or walk, adding each
+//! builder: accumulation, one invocation per point or walk, adding each
 //! cell's area and cover with atomic integer adds, and resolution, one
 //! invocation per coverage row, writing four 8-bit values per word. Both read a
-//! [`RasterBatch`]'s words and the scratch, and give the CPU executor's
-//! integer results ([`super::accumulate`], [`super::resolve`]) value for
-//! value, so their coverage equals
-//! [`CpuRasterizer`](super::CpuRasterizer)'s bit for bit; integer addition
-//! is associative, so the order of the adds does not matter. A strip of
-//! [`crate::strips`] is a job like any other, its rows' sums starting from
-//! its gap winding.
+//! [`RasterBatch`]'s words and the scratch. Each piece of a line adds what the
+//! CPU's [cells](super::cells) take for it, so their coverage is the same bit
+//! for bit; integer addition is associative, so the order of the adds does not
+//! matter. A strip of [`crate::strips`] is a job like any other, its rows'
+//! sums starting from its gap winding.
 //!
 //! Each kernel's interface:
 //!
 //! | Part | Layout |
 //! |---|---|
-//! | Workgroup | [`WORKGROUP`] × 1 × 1 invocations; invocation x takes the line, walk, or row whose record starts at word `first` + x × `record` of the input, [`LINE_WORDS`], [`WALK_WORDS`], or [`ROW_WORDS`], and those from `count` on do nothing |
+//! | Workgroup | [`WORKGROUP`] × 1 × 1 invocations; invocation x takes the point, walk, or row whose record starts at word `first` + x × `record` of the input, [`POINT_WORDS`], [`WALK_WORDS`], or [`ROW_WORDS`], and those from `count` on do nothing. A point's draws the line to the next record's point, unless it is its polyline's [last](LAST) |
 //! | [`INPUT_BINDING`] | Read-only storage buffer of `u32`: the words [`RasterBatch::words`](super::RasterBatch::words) lays out |
 //! | [`SCRATCH_BINDING`] | Read-write storage buffer of `i32`, [`SCRATCH`](super::SCRATCH) bytes: a sequence's accumulation cells from word 0, then its coverage, four 8-bit values per word, rows padded to whole words |
 //! | Push constants | [`Push`], 20 bytes at offset 0 |
@@ -41,7 +39,7 @@
 use std::ops::Range;
 
 use super::{
-    FULL, JOB_WORDS, LINE_WORDS, ROW_WORDS, RasterBatch, Sequence, Tables, UNIT, WALK_WORDS,
+    FULL, JOB_WORDS, LAST, POINT_WORDS, ROW_WORDS, RasterBatch, Sequence, Tables, UNIT, WALK_WORDS,
 };
 use crate::shader::{self, Access, Bool, Buffer, Builder, I32, Shader, U32, Var, select};
 
@@ -65,18 +63,18 @@ pub const SCRATCH_BINDING: Binding = Binding { set: 0, binding: 1 };
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Push {
-    /// The word of the dispatch's first line, walk, or row record in the
+    /// The word of the dispatch's first point, walk, or row record in the
     /// input.
     pub first: u32,
-    /// How many lines, walks, or rows the dispatch takes.
+    /// How many points, walks, or rows the dispatch takes.
     pub count: u32,
     /// The word of the batch's first job record in the input.
     pub jobs: u32,
     /// The scratch word where the sequence's coverage starts, after its
     /// cells.
     pub coverage: u32,
-    /// The words of each of the dispatch's records: [`LINE_WORDS`] for a
-    /// batch's lines and [`WALK_WORDS`] for its walks, which the
+    /// The words of each of the dispatch's records: [`POINT_WORDS`] for a
+    /// batch's points and [`WALK_WORDS`] for its walks, which the
     /// accumulation tells apart by it, or [`ROW_WORDS`] for coverage rows.
     pub record: u32,
 }
@@ -109,7 +107,7 @@ impl Push {
 /// One of the coverage kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kernel {
-    /// One invocation per line or walk, adding to the sequence's cells.
+    /// One invocation per point or walk, adding to the sequence's cells.
     Accumulate,
     /// One invocation per coverage row, resolving the cells into coverage.
     Resolve,
@@ -140,7 +138,7 @@ pub struct Dispatch {
 }
 
 /// The dispatches of one kernel over a sequence's records, in order, each
-/// of at most [`MAX_GROUPS`] workgroups: the accumulation's over its lines,
+/// of at most [`MAX_GROUPS`] workgroups: the accumulation's over its points,
 /// then over its walks, and the resolution's over its rows. They need no
 /// dependency between them: the accumulation's adds are atomic, and the
 /// resolution's rows write disjoint words.
@@ -184,7 +182,7 @@ pub struct Plan {
     /// clears to 0 first, the sequence's cells; 0, and no clear, when it
     /// has none.
     pub clear: u64,
-    /// The accumulation kernel's dispatches, over the sequence's lines and
+    /// The accumulation kernel's dispatches, over the sequence's points and
     /// then its walks, after the clear.
     pub accumulate: Dispatches,
     /// The resolution kernel's dispatches, after every accumulation
@@ -209,7 +207,7 @@ pub fn plan(sequence: &Sequence, tables: Tables) -> Plan {
     Plan {
         clear: 4 * u64::from(sequence.cells),
         accumulate: Dispatches {
-            next: push(tables.lines, &sequence.lines, LINE_WORDS),
+            next: push(tables.points, &sequence.points, POINT_WORDS),
             then: push(tables.walks, &sequence.walks, WALK_WORDS),
         },
         resolve: Dispatches {
@@ -296,22 +294,25 @@ fn accumulate() -> Result<Shader, shader::Error> {
         let id = b.invocation_x();
         b.if_then(id.lt(count), |b| {
             let base = first + id * record;
-            // A walk's record holds where it starts and ends, and its tag;
-            // a line's, its ends as given and its job, walked from its top
-            // end to its bottom end. A line's reads stay within its
-            // record.
+            // A walk's record holds its ends, where it starts and stops, and
+            // its tag; a point's, the point and its tag, and its line, walked
+            // from its top end to its bottom end, goes on to the next
+            // record's point, or from a polyline's last point to itself. No
+            // read goes past the records.
             let clipped = record.eq(WALK_WORDS as u32);
-            let word = |k: u32| input.load(base + k).to_i32_bits();
-            let clip = |k: u32| input.load(select(clipped, base + k, base)).to_i32_bits();
-            let (x0, y0, x1, y1) = (word(0), word(1), word(2), word(3));
-            let packed = input.load(base + select(clipped, U32::lit(8), U32::lit(4)));
+            let word = |at: U32| input.load(at).to_i32_bits();
+            let clip = |k: u32| word(select(clipped, base + k, base));
+            let tag = input.load(base + select(clipped, U32::lit(8), U32::lit(2)));
+            let marked = (tag >> 31u32).eq(1u32);
+            let next = select(marked, base, base + POINT_WORDS as u32);
+            let to = select(clipped, base + 2u32, next);
+            let (x0, y0, x1, y1) = (word(base), word(base + 1u32), word(to), word(to + 1u32));
             let swap = !clipped & y1.lt(y0);
             let (xa, ya) = (select(swap, x1, x0), select(swap, y1, y0));
             let (xb, yb) = (select(swap, x0, x1), select(swap, y0, y1));
-            let job = select(clipped, packed & 0x7fff_ffffu32, packed);
-            let up = select(clipped, (packed >> 31u32).eq(1u32), swap);
+            let up = select(clipped, marked, swap);
             let dir = select(up, I32::lit(-1), I32::lit(1));
-            let job_base = jobs + job * JOB_WORDS as u32;
+            let job_base = jobs + (tag & !LAST) * JOB_WORDS as u32;
             let walk = WalkValues {
                 xa,
                 ya,
@@ -325,8 +326,8 @@ fn accumulate() -> Result<Shader, shader::Error> {
                 first_cell: input.load(job_base).to_i32_bits(),
                 stride: input.load(job_base + 1u32).to_i32_bits(),
             };
-            // A horizontal line, which a batch's lines may hold, adds
-            // nothing, and its dy of 0 divides nothing.
+            // A horizontal line, and a polyline's last point, adds nothing,
+            // and its dy of 0 divides nothing.
             b.if_then(walk.yb.gt(walk.ya), |b| walk_cells(b, &walk, &cells));
         });
     })
@@ -364,8 +365,19 @@ struct State {
     cs: Var<I32>,
 }
 
-/// Adds `walk`'s areas and covers to `cells`, as [`super::accumulate`]
-/// does.
+/// Adds `walk`'s signed areas and covers to `cells`. It is cut into pieces,
+/// one a cell, each from an edge of a row or a column, or the walk's start, to
+/// the next edge or the walk's end. The piece adds its cell the area
+///
+/// ⌊(4 dY W + r₁ − r₂ − r₃) / 8⌉, r₁ = ⌊4σW / |dx|⌉, r₂ = ⌊4 dY ρ / dy⌉,
+/// r₃ = ⌊⌊256σ / |dx|⌋ ⌊256ρ / dy⌋ / 16.384⌉,
+///
+/// for its whole rise dY, twice the distance W of its whole x positions from
+/// the cell's right edge, the difference σ of its y remainders over |dx|, and
+/// the sum ρ of its x remainders over dy; and the next cell the rest of its
+/// cover, the difference of its ends' y × 256, each rounded once. No line is
+/// longer than [`MAX_EXTENT`](super::MAX_EXTENT) either way, so no product
+/// passes 32 bits. O(c) invocation steps for c cells crossed.
 fn walk_cells(b: &mut Builder, walk: &WalkValues, cells: &Buffer<i32>) {
     let unit = I32::lit(UNIT);
     let dy = walk.yb - walk.ya;
@@ -378,7 +390,7 @@ fn walk_cells(b: &mut Builder, walk: &WalkValues, cells: &Buffer<i32>) {
     let step = select(right, I32::lit(1), select(left, I32::lit(-1), I32::lit(0)));
     let (start_x, start_r, start_y) = (walk.start_x, walk.start_r, walk.start_y);
     let row0 = start_y / unit;
-    let col0 = floor_div(start_x, unit).0;
+    let col0 = start_x / unit;
     let row_y0 = ((row0 + 1) * unit).min(walk.end);
     let (nx0, nr0) = advance(start_x, start_r, row_y0 - start_y, dx, dy);
     let col_x0 = select(right, (col0 + 1) * unit, col0 * unit);
@@ -437,11 +449,9 @@ fn walk_cells(b: &mut Builder, walk: &WalkValues, cells: &Buffer<i32>) {
         let r3 = round_div(s8 * r8, 16384);
         let area = round_div(rise * width * 4 + r1 - r2 - r3, 8);
         let cover = qfull - state.pfull.get();
-        // A cell left of the job adds to its first column, one right of it
-        // nowhere.
+        // A cell right of the job adds nowhere.
         let at = walk.first_cell + row * walk.stride;
         for (col, value) in [(col, area), (col + 1, cover - area)] {
-            let col = col.max(0);
             b.if_then(col.lt(walk.stride), |_| {
                 let _ = cells.atomic_add((at + col).to_u32_bits(), walk.dir * value);
             });
@@ -474,12 +484,9 @@ fn walk_cells(b: &mut Builder, walk: &WalkValues, cells: &Buffer<i32>) {
     });
 }
 
-/// The coverage of 16.16 winding `sum`, folded for even-odd, else at most
-/// one, as [`super::fill`] gives it.
-fn fill(sum: I32, even_odd: Bool) -> I32 {
-    let folded = sum.abs() & (2 * FULL - 1);
-    let even = select(folded.gt(FULL), 2 * FULL - folded, folded);
-    select(even_odd, even, sum.max(-FULL).min(FULL).abs())
+/// The coverage of 16.16 winding `sum`, at most one.
+fn fill(sum: I32) -> I32 {
+    sum.max(-FULL).min(FULL).abs()
 }
 
 /// The resolution kernel. O(1): the kernel is fixed.
@@ -500,47 +507,18 @@ fn resolve() -> Result<Shader, shader::Error> {
             let job_base = jobs + job * JOB_WORDS as u32;
             let word = |k: u32| input.load(job_base + k);
             let first_cell = word(0).to_i32_bits();
-            let stride = word(1).to_i32_bits();
-            let width = word(2).to_i32_bits();
-            let job_coverage = word(4).to_i32_bits();
-            let out_stride = word(5).to_i32_bits();
-            let flags = word(6);
-            let start = word(7).to_i32_bits() * FULL;
-            let even_odd = (flags & 1u32).eq(1u32);
-            let supersampled = (flags & 2u32).eq(2u32);
-            let sums = [0; 4].map(|_| b.var(start));
+            let width = word(1).to_i32_bits();
+            let job_coverage = word(2).to_i32_bits();
+            let sum = b.var(word(3).to_i32_bits() * FULL);
             let packed = b.var(U32::lit(0));
             let x = b.var(I32::lit(0));
-            let out_row = coverage.to_i32_bits() + job_coverage + y * out_stride;
+            let out_row = coverage.to_i32_bits() + job_coverage + y * ((width + 3) >> 2);
             b.loop_(|b| {
                 let column = x.get();
                 b.break_if(column.ge(width));
-                let total = b.var(I32::lit(0));
-                b.if_(
-                    supersampled,
-                    |_| {
-                        for (sub, sum) in sums.iter().enumerate() {
-                            let row = first_cell + (y * 4 + sub as i32) * stride + column * 4;
-                            for cell in 0..4 {
-                                let value = sum.get() + scratch.load((row + cell).to_u32_bits());
-                                sum.set(value);
-                                total.set(total.get() + fill(value, even_odd));
-                            }
-                        }
-                    },
-                    |_| {
-                        let cell = first_cell + y * stride + column;
-                        let value = sums[0].get() + scratch.load(cell.to_u32_bits());
-                        sums[0].set(value);
-                        total.set(fill(value, even_odd));
-                    },
-                );
-                let t = total.get();
-                let byte = select(
-                    supersampled,
-                    (t * 255 + (1 << 19)) >> 20,
-                    (t * 255 + (1 << 15)) >> 16,
-                );
+                let cell = first_cell + y * width + column;
+                sum.set(sum.get() + scratch.load(cell.to_u32_bits()));
+                let byte = (fill(sum.get()) * 255 + (FULL >> 1)) >> 16;
                 let shift = ((column & 3) * 8).to_u32_bits();
                 let word = packed.get() | (byte.to_u32_bits() << shift);
                 let last = (column & 3).eq(3) | (column + 1).ge(width);

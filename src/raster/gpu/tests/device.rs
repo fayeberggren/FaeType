@@ -1,5 +1,5 @@
-//! The coverage kernels on a real GPU, against [`CpuRasterizer`]'s cells
-//! and coverage bit for bit, as the interpreter tests compare them. The
+//! The coverage kernels on a real GPU, against the [reference](reference)'s
+//! cells and coverage bit for bit, as the interpreter tests compare them. The
 //! device tests never run in a plain `cargo test`: each is ignored, and
 //! runs, when asked for with `--ignored`, on the device whose DRM render
 //! node `FAETYPE_TEST_GPU` names, printing `not run` without it.
@@ -14,7 +14,7 @@
 //! interpreter runs the same modules on the same words and push constants
 //! and checks that every invocation ends within its step limit, without an
 //! access out of bounds, a race, or an operation Vulkan leaves undefined,
-//! and that its result matches the CPU's, so the kernels end on every
+//! and that its result matches the reference's, so the kernels end on every
 //! batch the device takes; the batch must also stay within
 //! [`MAX_INSTRUCTIONS`] and every dispatch within [`MAX_DEVICE_GROUPS`]
 //! workgroups. A submission that has not finished within the context's
@@ -74,24 +74,24 @@ fn device_1_runs_kernels_without_loops() {
 
 #[test]
 #[ignore = "runs on a real GPU: see docs/testing.md"]
-fn device_2_matches_the_cpu_on_one_small_batch() {
+fn device_2_matches_the_reference_on_one_small_batch() {
     let Some(gpu) = gpu("device small batch") else {
         return;
     };
     runs_kernels_without_loops(&gpu);
-    matches_the_cpu_on_one_small_batch(&Kernels::new(&gpu));
+    matches_the_reference_on_one_small_batch(&Kernels::new(&gpu));
 }
 
 #[test]
 #[ignore = "runs on a real GPU: see docs/testing.md"]
-fn device_3_matches_the_cpu_on_the_corpus() {
+fn device_3_matches_the_reference_on_the_corpus() {
     let Some(gpu) = gpu("device corpus") else {
         return;
     };
     runs_kernels_without_loops(&gpu);
     let kernels = Kernels::new(&gpu);
-    matches_the_cpu_on_one_small_batch(&kernels);
-    let mut check = |batch: &RasterBatch, seed| kernels.matches_the_cpu(batch, seed);
+    matches_the_reference_on_one_small_batch(&kernels);
+    let mut check = |batch: &RasterBatch, seed| kernels.matches_the_reference(batch, seed);
     let batch = shapes();
     check(&batch, SHAPES_SEED);
     eprintln!("device shapes: {} jobs", number(batch.jobs.len()));
@@ -279,22 +279,14 @@ fn the_echo_kernel_copies_words_and_push_constants() {
 
 /// Step 2: one small batch, a 16 px circle and the 8 px nested squares,
 /// one workgroup of each kernel.
-fn matches_the_cpu_on_one_small_batch(kernels: &Kernels) {
+fn matches_the_reference_on_one_small_batch(kernels: &Kernels) {
     let mut batch = RasterBatch::default();
-    let lines = circle(8.25, 7.7, 5.3, 24, true, 1);
-    batch.push(16, 16, FillRule::NonZero, false, 0, &lines, [0, 0]);
+    let circle = circle(8.25, 7.7, 5.3, 24, true);
+    push(&mut batch, &circle, [16, 16], 0);
     let outer = polygon(&[[0, 0], [2048, 0], [2048, 2048], [0, 2048]]);
     let inner = polygon(&[[512, 512], [1536, 512], [1536, 1536], [512, 1536]]);
-    batch.push(
-        8,
-        8,
-        FillRule::EvenOdd,
-        false,
-        0,
-        &[outer, inner].concat(),
-        [0, 0],
-    );
-    kernels.matches_the_cpu(&batch, 2);
+    push(&mut batch, &together(&[outer, inner]), [8, 8], 0);
+    kernels.matches_the_reference(&batch, 2);
     eprintln!("device small batch: {} jobs", number(batch.jobs.len()));
 }
 
@@ -320,19 +312,19 @@ impl<'a> Kernels<'a> {
         }
     }
 
-    /// Checks `batch` on the interpreter, as [`super::matches_the_cpu`]
-    /// does, and only then on the device, against the CPU's cells and
+    /// Checks `batch` on the interpreter, as [`super::matches_the_reference`]
+    /// does, and only then on the device, against the reference's cells and
     /// coverage, bit for bit; returns the instructions the interpreter
     /// ran. O(i + c + p) for i instructions interpreted, c cells crossed,
     /// and p pixels, besides the device's work.
-    fn matches_the_cpu(&self, batch: &RasterBatch, seed: u64) -> u64 {
-        let ran = super::matches_the_cpu(batch, seed);
+    fn matches_the_reference(&self, batch: &RasterBatch, seed: u64) -> u64 {
+        let ran = super::matches_the_reference(batch, seed);
         assert!(
             ran <= MAX_INSTRUCTIONS,
             "a batch of {ran} instructions passes {MAX_INSTRUCTIONS}"
         );
         let got = self.on_the_device(batch, &mut Random(seed));
-        same_coverage(batch, &got, &cpu_coverage(batch), "the device");
+        same_coverage(batch, &got, &expected_coverage(batch), "the device");
         ran
     }
 
@@ -342,7 +334,7 @@ impl<'a> Kernels<'a> {
     /// the words and of noise into the scratch, then per sequence its
     /// clear, each kernel's dispatches, and the copy-out of the words it
     /// takes, one submission per sequence, whose cells are checked
-    /// against the CPU's. O(w + p) for w words and p pixels, besides the
+    /// against the reference's. O(w + p) for w words and p pixels, besides the
     /// device's work.
     fn on_the_device(&self, batch: &RasterBatch, random: &mut Random) -> Vec<Vec<u8>> {
         let mut out = vec![Vec::new(); batch.jobs.len()];
@@ -386,7 +378,7 @@ impl<'a> Kernels<'a> {
                 copy_out(commands, buffers, used);
             });
             let scratch = buffers.download.read((used / 4) as usize);
-            accumulates_the_cpu_s_cells(batch, sequence, &scratch, "the device");
+            accumulates_the_reference_s_cells(batch, sequence, &scratch, "the device");
             copy_coverage(batch, sequence, &scratch, &mut out);
         }
         out

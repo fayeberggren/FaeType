@@ -13,7 +13,6 @@ use crate::atlas::{PAGE, Slot};
 use crate::bitmap::tests::{cbdt_face, format17, sbix_face, small, solid, strikes, variable};
 use crate::color::tests::{P, colr, cpal, face as color_face, face_of, svg_table};
 use crate::outline::glyf::tests::simple_glyph;
-use crate::raster::{CpuRasterizer, rasterize};
 use crate::tables::tests::Bytes;
 
 thread_local! {
@@ -66,8 +65,6 @@ struct Pages {
     /// The pages cleared since the frame began.
     cleared: Vec<usize>,
     scratch: Scratch,
-    lines: Vec<Line>,
-    cpu: CpuRasterizer,
 }
 
 impl Pages {
@@ -78,8 +75,6 @@ impl Pages {
             room,
             cleared: Vec::new(),
             scratch: Scratch::default(),
-            lines: Vec::new(),
-            cpu: CpuRasterizer::default(),
         }
     }
 
@@ -110,10 +105,7 @@ impl Pages {
         };
         let atlas = &mut self.atlas;
         let drawn = match atlas.glyph(instance, glyph, style, &mut self.scratch, &mut create) {
-            Drawn::Outline(outline) => {
-                self.lines.clear();
-                atlas.outline(&outline, &mut self.scratch, &mut self.lines, &mut create)
-            }
+            Drawn::Outline(outline) => atlas.outline(&outline, &mut self.scratch, &mut create),
             drawn => drawn,
         };
         for (index, kind) in added {
@@ -135,43 +127,15 @@ impl Pages {
                 self.write(slot, &pixels);
                 Some(self.read(slot))
             }
-            Drawn::Rasterise {
-                slot,
-                lines,
-                supersample,
-            } => {
-                let (width, height) = (slot.width, slot.height);
-                let mut out = vec![0; (width * height) as usize];
-                let lines = &self.lines[lines];
-                let rule = FillRule::NonZero;
-                let at = [0, 0];
-                let stride = width as usize;
-                self.cpu.fill(
-                    width,
-                    height,
-                    rule,
-                    supersample,
-                    0,
-                    lines,
-                    at,
-                    &mut out,
-                    stride,
-                );
-                self.write(slot, &out);
+            Drawn::Rasterise(slot) => {
+                let shown = coverage(&mut self.scratch);
+                assert_eq!((shown.width, shown.height), (slot.width, slot.height));
+                self.write(slot, &shown.texels);
                 Some(self.read(slot))
             }
             Drawn::Strips(raster) => {
-                let mut out = vec![0; (raster.width * raster.height) as usize];
-                let stride = raster.width as usize;
-                self.scratch.strips().draw(&mut self.cpu, &mut out, stride);
-                Some(Shown {
-                    kind: Kind::Coverage,
-                    origin: [raster.x, raster.y],
-                    width: raster.width,
-                    height: raster.height,
-                    texels: out,
-                    slot: None,
-                })
+                assert_eq!(raster, self.scratch.figure().raster());
+                Some(coverage(&mut self.scratch))
             }
             Drawn::Image(image) => Some(Shown {
                 kind: image.kind,
@@ -286,28 +250,33 @@ fn direct_color(instance: &FaceInstance, glyph: u16, style: &GlyphStyle) -> Opti
     }
 }
 
-/// The glyph's outline coverage drawn directly by the CPU executor.
+/// The coverage of `scratch`'s figure. O(as for [`Scratch::fill`]).
+fn coverage(scratch: &mut Scratch) -> Shown {
+    let Raster {
+        x,
+        y,
+        width,
+        height,
+    } = scratch.figure().raster();
+    let mut texels = vec![0; (width * height) as usize];
+    scratch.fill(&mut texels, width as usize);
+    Shown {
+        kind: Kind::Coverage,
+        origin: [x, y],
+        width,
+        height,
+        texels,
+        slot: None,
+    }
+}
+
+/// The glyph's outline coverage drawn directly.
 fn direct_outline(instance: &FaceInstance, glyph: u16, style: &GlyphStyle) -> Option<Shown> {
-    let mut lines = Vec::new();
     let size = style.size as f32 / 4.0;
     let offset = offset(style.phase);
     let scratch = &mut Scratch::default();
-    let drawn = instance.raster(glyph, size, offset, style.fit, scratch, &mut lines)?;
-    let raster = drawn.raster;
-    Some(Shown {
-        kind: Kind::Coverage,
-        origin: [raster.x, raster.y],
-        width: raster.width,
-        height: raster.height,
-        texels: rasterize(
-            raster.width,
-            raster.height,
-            FillRule::NonZero,
-            drawn.overlap,
-            &lines,
-        ),
-        slot: None,
-    })
+    instance.raster(glyph, size, offset, style.fit, scratch)?;
+    Some(coverage(scratch))
 }
 
 /// Draws each glyph of `glyphs` at each size and phase twice, a frame
@@ -962,6 +931,42 @@ fn ebdt_bitmaps_without_a_page_are_kept_as_images() {
     assert_eq!(atlas.images.len(), 0);
     atlas.begin_frame();
     assert!(matches!(draw(&mut atlas, false), Drawn::Entry(found) if found == slot));
+}
+
+/// An outline whose union takes too long is drawn here for the caller to
+/// upload, and larger than an entry kept as an image, found the next frame.
+#[test]
+fn an_outline_whose_union_takes_too_long_is_uploaded_or_kept_as_an_image() {
+    // 40 bars that lean right across 40 that lean left, 8,1 em wide.
+    let bars: Vec<Vec<(i16, i16, bool)>> = (0..80i16)
+        .map(|i| {
+            let low = 100 * (i / 2) + 4000 * (i % 2);
+            let high = low + 4000 - 8000 * (i % 2);
+            let places = [(low, 0), (high, 8000), (high + 50, 8000), (low + 50, 0)];
+            places.map(|(x, y)| (x, y, true)).to_vec()
+        })
+        .collect();
+    let face = face_of(&[Vec::new(), simple_glyph(&bars, true)], &[]);
+    let mut pages = Pages::new([1, 0]);
+    let [small, large] = [style(64, 0), style(160, 0)];
+    let direct = [&small, &large].map(|style| direct_outline(&face, 1, style).unwrap());
+    for frame in 0..2 {
+        pages.begin_frame();
+        let entry = pages.draw(&face, 1, &small).unwrap();
+        assert!(entry.slot.is_some());
+        assert_eq!(entry.pixels(), direct[0]);
+        assert!(frame > 0 || pages.scratch.figure().shape().is_large());
+        let image = pages.draw(&face, 1, &large).unwrap();
+        assert!(image.width > MAX_ENTRY);
+        assert_eq!(image, direct[1]);
+        assert!(frame > 0 || pages.scratch.figure().shape().is_large());
+        assert_eq!(pages.atlas.images.len(), 1);
+    }
+    let refuse = &mut |_, _| false;
+    let scratch = &mut Scratch::default();
+    let drawn = pages.atlas.glyph(&face, 1, &large, scratch, refuse);
+    assert!(matches!(drawn, Drawn::Image(_)));
+    assert!(scratch.figure().shape().polylines().points.is_empty());
 }
 
 /// An image past the budget alone still draws, each frame anew, and is

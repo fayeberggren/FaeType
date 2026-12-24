@@ -10,9 +10,7 @@ use faetype::flatten::{Polygons, flatten_within};
 use faetype::outline::cff::{CFF_STACK, CFF2_STACK, MAX_OPS, MAX_SUBR_DEPTH};
 use faetype::outline::glyf::{MAX_DEPTH, MAX_POINTS, MAX_VISITS};
 use faetype::outline::{Command, IDENTITY, MAX_WORK};
-use faetype::overlap::Sweep;
-use faetype::raster::{self, FillRule};
-use faetype::strips::{self, Tiling};
+use faetype::raster::{self, Figure, FillRule, Raster};
 use faetype::tables::Error;
 
 use crate::built::{self, Table};
@@ -146,26 +144,24 @@ fn draws(
     if let (Some(sampled), Some([x0, y0, x1, y1])) = (sampled, polygons.bounds()) {
         let [left, top] = [x0, y0].map(|least| least.div_euclid(unit));
         let [right, bottom] = [x1, y1].map(|most| -(-most).div_euclid(unit));
-        let (overlap, _) = Sweep::default().overlaps(&polygons, u64::MAX);
-        let factor = if overlap {
-            raster::SUPERSAMPLE as i32
-        } else {
-            1
+        let raster = Raster {
+            x: left,
+            y: top,
+            width: (right - left) as u32,
+            height: (bottom - top) as u32,
         };
-        let mut lines = Vec::new();
-        let most = raster::max_work(size);
-        let walked = polygons.lines_within([left * unit, top * unit], factor, &mut lines, most);
-        let (width, height) = ((right - left) as u32, (bottom - top) as u32);
+        let (mut figure, rule) = (Figure::default(), Some(FillRule::NonZero));
+        let (limits, ends) = (
+            [raster::max_work(size), face::max_fill(size)],
+            &polygons.ends,
+        );
+        let (filled, _) = figure.set(&polygons.points, ends, |p| p, raster, rule, limits);
         fills = sampled <= face::max_flattened(size)
-            && width.min(height) > 0
-            && walked.is_some_and(|walked| {
-                let (rule, tiling) = (FillRule::NonZero, &mut Tiling::default());
-                let filled = strips::fill_work(&lines, width, height, overlap, rule, tiling);
-                walked + filled <= face::max_fill(size)
-            });
+            && raster.width.min(raster.height) > 0
+            && filled.is_some();
     }
     // `.notdef`, which is empty, stands for a glyph past a limit.
-    let drawn = instance.raster(glyph, size, [0.0; 2], Mode::None, scratch, &mut Vec::new());
+    let drawn = instance.raster(glyph, size, [0.0; 2], Mode::None, scratch);
     if drawn.is_some() != fills {
         return Err(format!(
             "{drawn:?} at {size} px, where its fill keeps its limits: {fills}"

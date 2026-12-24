@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::fit::Mode;
-use faetype::raster::{self, FillRule, Line, Raster};
+use faetype::raster::Raster;
 use faetype::tables::Tag;
 
 use common::number;
@@ -64,26 +64,12 @@ fn open(path: &Path) -> Arc<Face> {
 }
 
 /// The coverage of `glyph`, and the pixels it takes.
-/// O(as for [`FaceInstance::raster`] and [`raster::rasterize`]).
-fn draw(
-    instance: &FaceInstance,
-    glyph: u16,
-    scratch: &mut Scratch,
-    lines: &mut Vec<Line>,
-) -> (Raster, Vec<u8>) {
-    lines.clear();
-    let drawn = instance.raster(glyph, SIZE, [0.0; 2], Mode::None, scratch, lines);
-    let Some(drawn) = drawn else {
-        let nothing = Raster {
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-        };
-        return (nothing, Vec::new());
-    };
-    let (area, rule) = (drawn.raster, FillRule::NonZero);
-    let pixels = raster::rasterize(area.width, area.height, rule, drawn.overlap, lines);
+/// O(as for [`FaceInstance::raster`] and [`Scratch::fill`]).
+fn draw(instance: &FaceInstance, glyph: u16, scratch: &mut Scratch) -> (Raster, Vec<u8>) {
+    let drawn = instance.raster(glyph, SIZE, [0.0; 2], Mode::None, scratch);
+    let area = drawn.unwrap_or_default();
+    let mut pixels = vec![0; area.width as usize * area.height as usize];
+    scratch.fill(&mut pixels, area.width as usize);
     (area, pixels)
 }
 
@@ -122,7 +108,7 @@ fn compare(
 ) -> (Vec<String>, usize, u8) {
     let varied = FaceInstance::new(variable, &[(Tag::new(b"wght"), weight)]);
     let fixed = FaceInstance::new(built, &[]);
-    let (mut scratch, mut lines) = (Scratch::default(), Vec::new());
+    let mut scratch = Scratch::default();
     let (mut failed, mut compared, mut most) = (Vec::new(), 0, 0);
     for character in '\0'..=char::MAX {
         let (Some(a), Some(b)) = (varied.glyph(character), fixed.glyph(character)) else {
@@ -133,7 +119,7 @@ fn compare(
         }
         compared += 1;
         let [here, there] = [(&varied, a), (&fixed, b)]
-            .map(|(instance, glyph)| draw(instance, glyph, &mut scratch, &mut lines));
+            .map(|(instance, glyph)| draw(instance, glyph, &mut scratch));
         let pixel = differ(&here, &there);
         most = most.max(pixel);
         let advance = varied.advance(a, &mut scratch) - fixed.advance(b, &mut scratch);

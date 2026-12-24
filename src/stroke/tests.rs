@@ -5,8 +5,7 @@ mod swept;
 use super::line::Node;
 use super::*;
 use crate::outline::IDENTITY;
-use crate::raster::{FillRule, rasterize};
-use crate::strips::Tiling;
+use crate::raster::{Figure, FillRule, Raster, cells::Rasterizer};
 use crate::test_memory::peak_while;
 use std::f64::consts::PI;
 use swept::swept;
@@ -72,6 +71,23 @@ fn outline(
         polygon
     };
     Some(ends.iter().map(polygon).collect())
+}
+
+/// The coverage of the pixels `path` takes. O(as for [`Path::figure`] and
+/// [`Figure::draw`]).
+fn coverage(path: &Path) -> Vec<u8> {
+    let Raster { width, height, .. } = path.raster(1.0);
+    let mut figure = Figure::default();
+    path.figure(
+        FillRule::NonZero,
+        1.0,
+        width.max(height) as f32,
+        &mut figure,
+    )
+    .expect("its fill keeps within the limit");
+    let mut out = vec![0; (width * height) as usize];
+    figure.draw(&mut Rasterizer::default(), &mut out, width as usize);
+    out
 }
 
 /// The outline of a stroke within [`TOLERANCE`], on the raster as it is.
@@ -311,11 +327,8 @@ fn covers_a_thick_pen_in_a_tight_hook() {
     assert_swept(&path, &style, &IDENTITY);
     let (path, _) = stroke(&path, &style, &IDENTITY, TOLERANCE);
     let raster = path.raster(1.0);
-    let mut lines = Vec::new();
-    assert!(path.lines(1.0, 48.0, true, &mut lines, &mut Tiling::default()));
-    let coverage = rasterize(raster.width, raster.height, FillRule::NonZero, true, &lines);
     let at = (13 - raster.y) * raster.width as i32 + 34 - raster.x;
-    assert_eq!(coverage[at as usize], 255);
+    assert_eq!(coverage(&path)[at as usize], 255);
 }
 
 #[test]
@@ -674,11 +687,7 @@ fn covers_a_straight_stroke_as_its_rectangle() {
         };
         let (path, _) = stroke(&polyline(&[a, b]), &stroked, &IDENTITY, 0.25);
         assert!(path.overlap());
-        let raster = path.raster(1.0);
-        let side = raster.width.max(raster.height) as f32;
-        let mut lines = Vec::new();
-        assert!(path.lines(1.0, side, true, &mut lines, &mut Tiling::default()));
-        let coverage = rasterize(raster.width, raster.height, FillRule::NonZero, true, &lines);
+        let (raster, coverage) = (path.raster(1.0), coverage(&path));
         // The exact rectangle, from the end points and the width.
         let (a, b) = (
             [f64::from(a[0]), f64::from(a[1])],

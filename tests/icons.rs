@@ -28,8 +28,7 @@ use std::process::ExitCode;
 
 use faetype::flatten;
 use faetype::outline::Command;
-use faetype::raster::{self, FillRule, Raster};
-use faetype::strips::Tiling;
+use faetype::raster::{self, Figure, FillRule, Raster, cells::Rasterizer};
 use faetype::stroke::{self, Cap, Join, StrokeStyle};
 use faetype::svg::{Limits, SvgDocument};
 
@@ -456,7 +455,7 @@ fn icon(path: &Path) -> Drawn {
             }
         }
     }
-    let (mut covered, mut tiling) = (Vec::new(), Tiling::default());
+    let (mut figure, mut cells) = (Figure::default(), Rasterizer::default());
     for [device, width, absolute] in strokes {
         let [device, width] = [device, width].map(|v| f64::from(v) / 48.0);
         let (scale, absolute) = (device / GRID, absolute != 0);
@@ -470,17 +469,24 @@ fn icon(path: &Path) -> Drawn {
         let transform = [scale as f32, 0.0, 0.0, scale as f32, 0.0, 0.0];
         let (outline, _) = stroke::stroke(&whole, &style, &transform, flatten::TOLERANCE);
         let raster = outline.raster(1.0);
-        covered.clear();
-        assert!(outline.lines(
-            1.0,
-            device as f32,
-            outline.overlap(),
-            &mut covered,
-            &mut tiling
-        ));
         let (rule, size) = (FillRule::NonZero, [raster.width, raster.height]);
-        let coverage = raster::rasterize(size[0], size[1], rule, outline.overlap(), &covered);
-        let filled = area::compare(&covered, size, rule, outline.overlap(), &coverage);
+        assert!(
+            outline
+                .figure(rule, 1.0, device as f32, &mut figure)
+                .is_some()
+        );
+        let mut coverage = vec![0; size[0] as usize * size[1] as usize];
+        figure.draw(&mut cells, &mut coverage, size[0] as usize);
+        let shape = figure.shape();
+        let polylines = shape.polylines().contours();
+        let covered = polylines.flat_map(|line| line.windows(2));
+        let covered: Vec<_> = covered.map(|ends| [ends[0], ends[1]]).collect();
+        let drawn = if shape.is_large() {
+            area::Drawn::Large
+        } else {
+            area::Drawn::Whole
+        };
+        let filled = area::compare(&covered, size, rule, drawn, &coverage);
         let differ = |filled: Vec<f64>| {
             let side = device as usize + 2 * MARGIN as usize;
             let area = swept(&lines(&whole, scale), width, side);

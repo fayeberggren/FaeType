@@ -363,7 +363,7 @@ impl Compiler<'_> {
     /// tile shows, draw all parts where they cover at most four times the
     /// parts' pixels. Past that the first part's do, unless they draw no
     /// other pixels ([`Compiler::cut`]) or the tile is so large that
-    /// polygons, which reach 2²² pixels, may not reach every part from its
+    /// polygons, which reach 2²¹ pixels, may not reach every part from its
     /// corner: then each part has its own. O(the children's compilation, and
     /// drawing for each part, at most four, or both for each, and the
     /// image's pixels).
@@ -374,7 +374,7 @@ impl Compiler<'_> {
         state: &State,
         [columns, rows]: [&Window; 2],
     ) -> Result<Image, Error> {
-        let near = columns.tile.max(rows.tile) <= f64::from(1 << 21);
+        let near = columns.tile.max(rows.tile) <= f64::from(1 << 20);
         let (width, height) = (columns.pixels as u32, rows.pixels as u32);
         let mut image = self.blank(width, height)?;
         let outer = self.drawn_bytes;

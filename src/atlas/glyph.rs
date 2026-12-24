@@ -13,14 +13,14 @@
 //! key. A colour glyph that falls back, to its coverage, `.notdef`, or
 //! nothing, and an outline that is refused or covers nothing are
 //! remembered by their coverage key, so neither is attempted again while
-//! the cache remembers it. What fits no entry, or no page this frame, is
-//! drawn without one: coverage as sparse strips each frame, pixels as an
-//! image of their own, kept beside the pages within their budget
-//! ([`super::images`]) and found there, before any rendering, by the same
-//! keys; a kept image found that fits an entry moves into one when an
-//! insertion gives it a slot.
+//! the cache remembers it. An outline that only the CPU draws
+//! ([`crate::raster::Shape::is_large`]) gives pixels, as a strike does.
+//! What fits no entry, or no page this frame, is drawn without one:
+//! coverage as sparse strips each frame, pixels as an image of their own,
+//! kept beside the pages within their budget ([`super::images`]) and found
+//! there, before any rendering, by the same keys; a kept image found that
+//! fits an entry moves into one when an insertion gives it a slot.
 
-use std::ops::Range;
 use std::sync::Arc;
 
 use super::{GlyphCache, Image, Key, Kind, MAX_ENTRY, Slot};
@@ -30,7 +30,7 @@ use crate::face::{Face, FaceInstance, Scratch};
 use crate::fit::Mode;
 use crate::lookup::Table;
 use crate::paint::Color;
-use crate::raster::{FillRule, Line, Raster};
+use crate::raster::Raster;
 
 #[cfg(test)]
 mod tests;
@@ -92,24 +92,21 @@ pub enum Drawn {
     /// in the shared cache by its key and inserts the hit, or has
     /// [`GlyphCache::outline`] draw it.
     Outline(Outline),
-    /// A new coverage entry, which the caller fills from `lines` of its
-    /// line buffer, relative to the slot's top-left pixel, as one job of
-    /// the slot's size under nonzero winding, supersampled when
-    /// `supersample` ([`crate::raster::RasterBatch::push`],
-    /// [`crate::raster::CpuRasterizer::fill`]).
-    Rasterise {
-        slot: Slot,
-        lines: Range<usize>,
-        supersample: bool,
-    },
+    /// A new coverage entry, which the caller fills with the scratch's
+    /// figure ([`Scratch::figure`]) before the scratch's next glyph: on the
+    /// CPU ([`Scratch::fill`]), or on the GPU as one job of the slot's size
+    /// ([`crate::raster::RasterBatch::push`]).
+    Rasterise(Slot),
     /// A new entry, which the caller fills with `pixels`: the slot's width
     /// × height texels of its page's kind, rows from the top, R8 coverage
-    /// of an `EBDT` bitmap or an RGBA8 picture in the atlas encoding.
+    /// of an `EBDT` bitmap or of an outline that only the CPU draws, or an
+    /// RGBA8 picture in the atlas encoding.
     Upload { slot: Slot, pixels: Vec<u8> },
     /// Coverage drawn this frame alone, larger than an entry or with no
-    /// room in the atlas: the strips and spans of `raster`, whose top-left
-    /// pixel lies at its x and y from the pen's whole pixel, which the
-    /// scratch holds ([`Scratch::strips`]) until its next glyph.
+    /// room in the atlas: the scratch's figure, as strips and spans
+    /// ([`crate::strips::Tiling::build`]) or on the CPU ([`Scratch::fill`]).
+    /// Its raster's top-left pixel lies at its x and y from the pen's whole
+    /// pixel.
     Strips(Raster),
     /// Pixels drawn as an image of their own, larger than an entry or
     /// with no room in the atlas: kept beside the pages when the image
@@ -318,8 +315,7 @@ impl GlyphCache {
     }
 
     /// The coverage of `key`, a [`Key::Glyph`]'s: its entry; its image kept
-    /// beside the pages, or else its bitmap, where an `EBDT` strike replaces
-    /// outlines; nothing when the cache remembers that it draws nothing; or
+    /// beside the pages; its bitmap, where an `EBDT` strike replaces outlines; nothing when the cache remembers that it draws nothing; or
     /// its outline, which the atlas lacks. O(as for [`GlyphCache::glyph`]).
     fn coverage(&mut self, key: Key, create: &mut dyn FnMut(usize, Kind) -> bool) -> Drawn {
         if let Some(slot) = self.find(&key) {
@@ -336,10 +332,10 @@ impl GlyphCache {
         else {
             unreachable!("coverage is a glyph's");
         };
+        if let Some(image) = self.find_image(&key) {
+            return self.kept(key, image, create);
+        }
         if *embedded {
-            if let Some(image) = self.find_image(&key) {
-                return self.kept(key, image, create);
-            }
             let ppem = (size / 4) as f32;
             if let Some(b) =
                 bitmap::coverage_glyph(instance.face(), *glyph, ppem, EmbeddedBitmap(true))
@@ -444,24 +440,25 @@ impl GlyphCache {
     }
 
     /// Draws `outline`'s coverage, which [`GlyphCache::glyph`] reported
-    /// missing: its lines appended to `lines`, relative to its raster's
-    /// top-left pixel ([`FaceInstance::raster`]), with its entry inserted
-    /// for the caller to fill from them ([`Drawn::Rasterise`]); or, past
-    /// [`MAX_ENTRY`] a side or with every coverage page full and used this
-    /// frame, its strips and spans in `scratch` ([`Drawn::Strips`]),
-    /// `lines` left as it was. One that covers no pixel draws nothing, and
-    /// one that is refused `.notdef`'s coverage under `.notdef`'s key, as
-    /// the entry or pixels the atlas has of it or drawn likewise, or nothing
+    /// missing: `scratch`'s figure becomes what fills it
+    /// ([`FaceInstance::raster`]), with its entry inserted for the caller to
+    /// fill with that ([`Drawn::Rasterise`]); or, past [`MAX_ENTRY`] a side
+    /// or with every coverage page full and used this frame, for the caller
+    /// to draw as strips ([`Drawn::Strips`]). An outline that only the CPU
+    /// draws ([`crate::raster::Shape::is_large`]) is drawn here, for the
+    /// caller to upload ([`Drawn::Upload`]), or as an image
+    /// ([`Drawn::Image`]). One that covers no pixel draws nothing, and one
+    /// that is refused `.notdef`'s coverage under `.notdef`'s key, as the
+    /// entry or pixels the atlas has of it or drawn likewise, or nothing
     /// when that is refused too; the cache remembers either, so that
     /// [`GlyphCache::glyph`] does not report that outline again. `create`
     /// adds pages, as for [`GlyphCache::insert`]. O(as for
-    /// [`FaceInstance::raster`] and an insertion, and for building strips
-    /// when no page has room).
+    /// [`FaceInstance::raster`] and an insertion, and [`Scratch::fill`] for
+    /// one that only the CPU draws).
     pub fn outline(
         &mut self,
         outline: &Outline,
         scratch: &mut Scratch,
-        lines: &mut Vec<Line>,
         create: &mut dyn FnMut(usize, Kind) -> bool,
     ) -> Drawn {
         let Key::Glyph {
@@ -475,14 +472,13 @@ impl GlyphCache {
         else {
             unreachable!("an outline holds a glyph key");
         };
-        let start = lines.len();
         let size = *size as f32 / 4.0;
         #[cfg(test)]
         tests::RASTERS.with(|rasters| rasters.set(rasters.get() + 1));
         let placed = instance.placed(size, offset(*phase), is_turned(*phase));
-        let drawn = instance.raster_lines(*glyph, size, placed, *fit, scratch, lines);
+        let drawn = instance.set_figure(*glyph, size, placed, *fit, scratch);
         let refused = drawn.is_err() && *glyph != 0;
-        let Ok(Some(drawn)) = drawn else {
+        let Ok(Some(raster)) = drawn else {
             self.remember(outline.0.clone(), refused.then_some(0));
             if !refused {
                 return Drawn::Nothing;
@@ -492,32 +488,34 @@ impl GlyphCache {
                 *glyph = 0;
             }
             return match self.coverage(notdef, create) {
-                Drawn::Outline(notdef) => self.outline(&notdef, scratch, lines, create),
+                Drawn::Outline(notdef) => self.outline(&notdef, scratch, create),
                 drawn => drawn,
             };
         };
-        let raster = drawn.raster;
-        if raster.width <= MAX_ENTRY && raster.height <= MAX_ENTRY {
-            let origin = [raster.x, raster.y];
-            let key = outline.0.clone();
-            let (width, height) = (raster.width, raster.height);
-            if let Some(slot) = self.insert(key, Kind::Coverage, width, height, origin, create) {
-                return Drawn::Rasterise {
-                    slot,
-                    lines: start..lines.len(),
-                    supersample: drawn.overlap,
-                };
-            }
-            let strips = scratch.strips_mut();
-            strips.build(
-                &lines[start..],
+        let Raster {
+            x,
+            y,
+            width,
+            height,
+        } = raster;
+        let (key, kind, origin) = (outline.0.clone(), Kind::Coverage, [x, y]);
+        if scratch.figure().shape().is_large() {
+            let mut pixels = vec![0; width as usize * height as usize];
+            scratch.fill(&mut pixels, width as usize);
+            let image = Image {
+                kind,
                 width,
                 height,
-                drawn.overlap,
-                FillRule::NonZero,
-            );
+                origin,
+                pixels,
+            };
+            return self.place(key, image, create);
         }
-        lines.truncate(start);
+        if width <= MAX_ENTRY && height <= MAX_ENTRY {
+            if let Some(slot) = self.insert(key, kind, width, height, origin, create) {
+                return Drawn::Rasterise(slot);
+            }
+        }
         Drawn::Strips(raster)
     }
 

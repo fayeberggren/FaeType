@@ -21,7 +21,6 @@ use super::*;
 use crate::atlas::{GlyphCache, Kind};
 use crate::face::{Face, FaceInstance, Scratch};
 use crate::fit::Mode;
-use crate::raster::{FillRule, rasterize};
 
 const FONT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fonts/ComicMono.ttf");
 
@@ -96,8 +95,8 @@ struct Private {
     coverage: Vec<u8>,
 }
 
-/// `key`'s glyph rasterised by the CPU executor, as the atlas fills it.
-/// O(as for [`FaceInstance::raster`] and [`rasterize`]).
+/// `key`'s glyph rasterised as the atlas fills it.
+/// O(as for [`FaceInstance::raster`] and [`Scratch::fill`]).
 fn private(key: &Key) -> Private {
     let Key::Glyph {
         instance,
@@ -111,29 +110,17 @@ fn private(key: &Key) -> Private {
         unreachable!("a glyph key")
     };
     let offset = [f32::from(phase & 3) / 4.0, f32::from(phase >> 2) / 4.0];
-    let mut lines = Vec::new();
-    let drawn = instance
-        .raster(
-            *glyph,
-            *size as f32 / 4.0,
-            offset,
-            *fit,
-            &mut Scratch::default(),
-            &mut lines,
-        )
+    let mut scratch = Scratch::default();
+    let raster = instance
+        .raster(*glyph, *size as f32 / 4.0, offset, *fit, &mut scratch)
         .expect("the glyph draws pixels");
-    let (raster, overlap) = (drawn.raster, drawn.overlap);
+    let mut coverage = vec![0; (raster.width * raster.height) as usize];
+    scratch.fill(&mut coverage, raster.width as usize);
     Private {
         width: raster.width,
         height: raster.height,
         origin: [raster.x, raster.y],
-        coverage: rasterize(
-            raster.width,
-            raster.height,
-            FillRule::NonZero,
-            overlap,
-            &lines,
-        ),
+        coverage,
     }
 }
 

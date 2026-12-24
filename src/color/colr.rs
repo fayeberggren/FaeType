@@ -30,8 +30,8 @@
 //! [`MAX_NODES`] paint tables, revisits included, compiles to at most
 //! [`MAX_COMPILED`] bytes of ops, outlines, and flattened points, and
 //! spends at most [`MAX_DECODE_WORK`] on variation deltas and on loading,
-//! transforming, flattening, and testing outlines for overlap, and no more
-//! than its picture may take at its size ([`paint::max_work`]), whose
+//! transforming, flattening, and uniting outlines, and no more than its
+//! picture may take at its size ([`paint::max_work`]), whose
 //! drawing then takes the rest; passing a limit abandons the glyph with an
 //! [`Error`], and it draws its monochrome outline.
 //!
@@ -52,6 +52,7 @@ use super::{ColorPicture, Error, Rendered, Style};
 use crate::face::{Face, FaceInstance, Scratch};
 use crate::flatten::{self, Polygons};
 use crate::outline::{self, Command, IDENTITY, Point};
+use crate::overlap::Union;
 use crate::paint::{
     self, Affine, Color, ColorLine, Extend, Group, Images, Interpolation, Linear, Mode, Op, Paint,
     Radial, Shape, Space, Stop, Sweep, apply, multiply,
@@ -75,17 +76,16 @@ pub const MAX_COMPILED: usize = 64 << 20;
 
 /// The most decoding work one glyph may spend: each distinct glyph's
 /// outline load, by its decoder work ([`Scratch::work`]) whether it
-/// succeeds or fails, and its overlap test, once, by its work
-/// ([`crate::overlap::Sweep::overlaps`]), each stopping once that passes
-/// what is left; on every visit the commands transformed and the points
-/// the flattening samples; and each varied field's delta, at the store's
+/// succeeds or fails, stopping once that passes what is left; on every
+/// visit the commands transformed, the points the flattening samples, and
+/// the union of contours that may overlap, by twice its work
+/// ([`crate::overlap`]); and each varied field's delta, at the store's
 /// most regions per delta set, charged before its paint table decodes,
 /// with four for every clip-box lookup. 2²⁴: the most any glyph of Noto
 /// Color Emoji's COLRv1 build, of googlefonts/color-fonts' noto,
 /// noto_flags, twemoji, and test fonts, or of HarfBuzz's subset of
-/// Bitcount Ink spends is 186.483 at 20 px per em, by glyph 3960 of Noto
-/// Color Emoji, and 1.073.471 at 4.096 px, a 15th of the cap, by glyph 1 of
-/// the subset. Below 64 px per em the picture's own limit
+/// Bitcount Ink spends is 380.760 at 20 px per em and 3.447.148 at 4.096 px,
+/// a fifth of the cap, both by the subset's. Below 64 px per em the picture's own limit
 /// ([`paint::max_work`]) is the smaller, and the picture's drawing shares
 /// it.
 pub const MAX_DECODE_WORK: u64 = 1 << 24;
@@ -191,7 +191,7 @@ impl Extent {
 /// variation data, v paint tables visited, d tables deep at most, s stops
 /// per colour line, k regions per delta, c outline commands transformed,
 /// n points sampled, o ops, and p pixels each covers, plus each distinct
-/// glyph's outline load and overlap test; the loads, the overlap tests,
+/// glyph's outline load and each visit's union; the loads, the unions,
 /// the deltas, c, and n stay within [`MAX_DECODE_WORK`] and the picture's
 /// limit ([`paint::max_work`]), which the drawing shares.
 pub fn render(
@@ -367,6 +367,7 @@ fn compile(
         },
         foreground: style.foreground,
         reads_foreground: false,
+        size: style.size,
         scratch,
         ops: Vec::new(),
         nodes: 0,
@@ -375,6 +376,7 @@ fn compile(
         outlines: HashMap::new(),
         commands: Vec::new(),
         polygons: Polygons::default(),
+        union: Union::default(),
         work: 0,
         limit: MAX_DECODE_WORK.min(paint::max_work(style.size)),
         delta_cost: match colr.store() {
@@ -409,6 +411,8 @@ struct Compiler<'a, 's> {
     foreground: Color,
     /// Whether a colour reference compiled so far took `foreground`.
     reads_foreground: bool,
+    /// The pixels per em it draws at.
+    size: f32,
     scratch: &'s mut Scratch,
     ops: Vec<Op>,
     nodes: u32,
@@ -419,10 +423,11 @@ struct Compiler<'a, 's> {
     /// the commands of them all.
     outlines: HashMap<u16, Option<Outline>>,
     commands: Vec<Command>,
-    /// Room to flatten an outline in.
+    /// Room to flatten an outline in, and to unite it.
     polygons: Polygons,
-    /// The decoding work spent: outline loads, transforms, and
-    /// flattening, and variation deltas.
+    union: Union,
+    /// The decoding work spent: outline loads, transforms, flattening, and
+    /// unions, and variation deltas.
     work: u64,
     /// The most decoding work the glyph may spend: [`MAX_DECODE_WORK`],
     /// or its picture's limit at its size when that is smaller.
@@ -438,8 +443,6 @@ struct Outline {
     commands: Range<usize>,
     /// The magnitudes its points' x and y reach.
     reach: Point,
-    /// The overlap decision, once its first drawn flattening has taken it.
-    overlap: Option<bool>,
 }
 
 /// The magnitudes the points of `commands` reach in x and in y. O(c) for c
@@ -475,6 +478,12 @@ impl Compiler<'_, '_> {
         } else {
             Ok(())
         }
+    }
+
+    /// The most points a shape may take of what is left of
+    /// [`MAX_COMPILED`]. O(1).
+    fn room(&self) -> usize {
+        MAX_COMPILED.saturating_sub(self.bytes) / size_of::<[i32; 2]>()
     }
 
     fn emit(&mut self, op: Op) -> Result<(), Error> {
@@ -781,15 +790,15 @@ impl Compiler<'_, '_> {
         })
     }
 
-    /// The outline of `glyph` under `transform` as a shape, and what it
-    /// covers; `None` when its outline fails. Each glyph's outline loads
-    /// once per compilation, in font units, and its overlap test runs on
-    /// its first flattening of positive area, each within what is left of
-    /// the glyph's decoding limit; every load's and overlap test's work,
-    /// every visit's commands transformed, and every point sampled count
-    /// against it, and the points sampled may not pass what is
-    /// left of [`MAX_COMPILED`] either. O(c + n) for c commands and n
-    /// points sampled, plus the first load and the first overlap test.
+    /// The outline of `glyph` under `transform` as a shape, the union of its
+    /// contours where they may overlap, and what it covers; `None` when its
+    /// outline fails. Each glyph's outline loads once per compilation, in
+    /// font units, within what is left of the glyph's decoding limit; every
+    /// load's work, and every visit's commands transformed, points sampled,
+    /// and union ([`paint::unite`]) count against it, and the points may not
+    /// pass what is left of [`MAX_COMPILED`] either. O(c + (n + x) log n) for
+    /// c commands, n points sampled, and x crossings that the union finds
+    /// within its limit, plus the first load.
     fn shape(&mut self, glyph: u16, transform: &Affine) -> Result<Option<(Shape, Extent)>, Error> {
         if !self.outlines.contains_key(&glyph) {
             let start = self.commands.len();
@@ -807,14 +816,13 @@ impl Compiler<'_, '_> {
             let outline = loaded.map(|_| Outline {
                 reach: reach(&self.commands[commands.clone()]),
                 commands,
-                overlap: None,
             });
             self.outlines.insert(glyph, outline);
         }
         let Some(kept) = &self.outlines[&glyph] else {
             return Ok(None);
         };
-        let (overlap, commands) = (kept.overlap, kept.commands.clone());
+        let commands = kept.commands.clone();
         let [x, y] = kept.reach;
         // Each visit transforms the commands and samples their flattening
         // anew.
@@ -833,7 +841,7 @@ impl Compiler<'_, '_> {
                 apply(transform, p.map(f64::from))
             }
         };
-        let room = MAX_COMPILED.saturating_sub(self.bytes) / size_of::<[i32; 2]>();
+        let room = self.room();
         let left = self.limit.saturating_sub(self.work);
         let limit = room.min(usize::try_from(left).unwrap_or(usize::MAX));
         self.polygons.clear();
@@ -846,9 +854,7 @@ impl Compiler<'_, '_> {
             }));
         };
         self.spend(sampled as u64)?;
-        let polygons = self.polygons.clone();
-        self.charge(size_of::<[i32; 2]>() * polygons.points.len() + 8 * polygons.ends.len())?;
-        let extent = match polygons.bounds() {
+        let extent = match self.polygons.bounds() {
             Some([x0, y0, x1, y1]) => {
                 let unit = f64::from(UNIT);
                 Extent::Rect([
@@ -860,28 +866,10 @@ impl Compiler<'_, '_> {
             }
             None => Extent::Empty,
         };
-        // The overlap test runs once per glyph, on its first flattening of
-        // positive area, within what is left, past which it abandons the
-        // glyph; one that covers nothing draws nothing.
-        let positive = matches!(extent, Extent::Rect([x0, y0, x1, y1]) if x1 > x0 && y1 > y0);
-        let supersample = match overlap {
-            _ if !positive => false,
-            Some(overlap) => overlap,
-            None => {
-                let left = self.limit.saturating_sub(self.work);
-                let (overlap, spent) = self.scratch.sweep.overlaps(&polygons, left);
-                self.spend(spent)?;
-                if let Some(Some(outline)) = self.outlines.get_mut(&glyph) {
-                    outline.overlap = Some(overlap);
-                }
-                overlap
-            }
-        };
-        let shape = Shape {
-            polygons,
-            rule: FillRule::NonZero,
-            supersample,
-        };
+        let mut shape = Shape::new(&self.polygons, FillRule::NonZero, room);
+        let work = paint::unite(&mut shape, &mut self.union, self.size, room);
+        self.spend(work)?;
+        self.charge(shape.bytes())?;
         Ok(Some((shape, extent)))
     }
 
@@ -892,7 +880,6 @@ impl Compiler<'_, '_> {
         let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|p| apply(transform, p));
         let mut polygons = Polygons::default();
         flatten::polygon(corners, &mut polygons);
-        self.charge(size_of::<[i32; 2]>() * polygons.points.len())?;
         let extent = match polygons.bounds() {
             Some([x0, y0, x1, y1]) if x1 > x0 && y1 > y0 => {
                 let unit = f64::from(UNIT);
@@ -905,11 +892,8 @@ impl Compiler<'_, '_> {
             }
             _ => Extent::Empty,
         };
-        let shape = Shape {
-            polygons,
-            rule: FillRule::NonZero,
-            supersample: false,
-        };
+        let shape = Shape::new(&polygons, FillRule::NonZero, self.room());
+        self.charge(shape.bytes())?;
         Ok((shape, extent))
     }
 }

@@ -10,8 +10,6 @@
 //! alone over pixels nothing has painted, has no layer: its content draws
 //! into the one below.
 
-use std::ops::Range;
-
 use super::canvas::{Canvas, Layer};
 use super::filter::Spans;
 use super::gradient::Shader;
@@ -20,7 +18,6 @@ use super::{
     BAND, Bounds, Error, Group, MAX_DEPTH, MEMORY, MaskKind, Mode, Op, Pixel, Shape, Space,
     Surface, WIDEST, image_memory, max_fill_work,
 };
-use crate::raster::{Line, SUPERSAMPLE, UNIT, line_work, push_line_within};
 
 /// The pixel operations that reading an op or a filter primitive once counts,
 /// a template choice: each then takes 8 to 89 instructions.
@@ -37,10 +34,10 @@ const TALLEST: usize = 1 << 20;
 #[derive(Debug)]
 pub(super) enum Step<'a> {
     /// Composites a paint onto the top layer over `region`, or the part of
-    /// it `coverage` covers.
+    /// it `shape` covers.
     Fill {
         region: Bounds,
-        coverage: Option<Coverage<'a>>,
+        shape: Option<&'a Shape>,
         shader: Shader,
     },
     /// Starts a layer over the pixels `window`, a group's content or its
@@ -66,20 +63,10 @@ pub(super) struct Composite<'a> {
     pub group: &'a Group,
     /// The pixels it may change that the layers below use.
     pub region: Bounds,
-    pub clip: Option<Coverage<'a>>,
+    pub clip: Option<&'a Shape>,
     pub mask: Option<MaskKind>,
     /// The pixels its filter's images hold.
     pub spans: Spans,
-}
-
-/// A shape's coverage, not yet rasterised.
-#[derive(Debug)]
-pub(super) struct Coverage<'a> {
-    pub shape: &'a Shape,
-    /// The pixels it is for, of those the shape may cover.
-    pub bounds: Bounds,
-    /// Its lines among the plan's.
-    pub lines: Range<usize>,
 }
 
 /// Rows of a picture ready to draw.
@@ -90,8 +77,6 @@ pub(super) struct Plan<'a> {
     /// others or images take turns.
     pub height: usize,
     pub steps: Vec<Step<'a>>,
-    /// The lines of its shapes ([`Coverage::lines`]).
-    pub lines: Vec<Line>,
     /// The bytes that its encoded images may take, decoded.
     pub room: u64,
 }
@@ -128,9 +113,8 @@ struct Open {
 impl<'a> Plan<'a> {
     /// The plan of drawing the rows `part` of `surface` by `ops`, charging
     /// `canvas` all that takes, with room for `encoded` bytes of its encoded
-    /// images: those that need more take turns. O(n + p + f + min(l, limit))
-    /// for n ops, their shapes' p points and l lines, their filters' f
-    /// primitives' inputs, and the limit of `canvas`.
+    /// images: those that need more take turns. O(n + p + f) for n ops, their
+    /// shapes' p points, and their filters' f primitives' inputs.
     pub fn new(
         ops: &'a [Op],
         surface: &Surface,
@@ -147,7 +131,6 @@ impl<'a> Plan<'a> {
                     BAND
                 },
                 steps: Vec::with_capacity(ops.len()),
-                lines: Vec::new(),
                 room: 0,
             },
             size: surface.size,
@@ -201,16 +184,16 @@ impl<'a> Planner<'a, '_> {
                         continue;
                     }
                     // Its coverage counts each pixel once already.
-                    let (coverage, counted) = match shape {
-                        Some(shape) => (Some(self.coverage(shape, region)?), 1),
-                        None => (None, 0),
-                    };
+                    let counted = u64::from(shape.is_some());
+                    if let Some(shape) = shape {
+                        self.cover(shape, region)?;
+                    }
                     self.canvas
                         .spend(worked(&region) * (shader.work() - counted))?;
                     self.canvas.top()?;
                     self.plan.steps.push(Step::Fill {
                         region,
-                        coverage,
+                        shape: shape.as_ref(),
                         shader,
                     });
                 }
@@ -223,7 +206,7 @@ impl<'a> Planner<'a, '_> {
                     if !open.joins {
                         self.layer(open.window, open.region)?;
                     }
-                    layers.push((Some((group, pixels)), open));
+                    layers.push((Some(group), open));
                 }
                 Op::Mask(kind) => {
                     if group.is_none() || top.mask.is_some() {
@@ -233,10 +216,10 @@ impl<'a> Planner<'a, '_> {
                     self.layer(top.region, top.region)?;
                 }
                 Op::Pop => {
-                    let Some((Some((group, clip)), open)) = layers.pop() else {
+                    let Some((Some(group), open)) = layers.pop() else {
                         return Err(Error::Unbalanced);
                     };
-                    self.close(group, clip, open)?;
+                    self.close(group, open)?;
                 }
             }
         }
@@ -260,10 +243,9 @@ impl<'a> Planner<'a, '_> {
         window.bands(self.plan.height).next().unwrap_or_default()
     }
 
-    /// Plans the composite of `group`, whose clip may cover `pixels`, or drops
-    /// its steps where it changes nothing used. O(p + l) for its clip's p
-    /// points and l lines.
-    fn close(&mut self, group: &'a Group, pixels: Bounds, open: Open) -> Result<(), Error> {
+    /// Plans the composite of `group`, or drops its steps where it changes
+    /// nothing used. O(p) for its clip's p points.
+    fn close(&mut self, group: &'a Group, open: Open) -> Result<(), Error> {
         if open.joins {
             return Ok(());
         }
@@ -275,10 +257,9 @@ impl<'a> Planner<'a, '_> {
             self.plan.steps.truncate(open.start);
             return Ok(());
         }
-        let clip = match &group.clip {
-            Some(clip) => Some(self.coverage(clip, pixels.intersect(&region))?),
-            None => None,
-        };
+        if let Some(clip) = &group.clip {
+            self.cover(clip, region)?;
+        }
         self.canvas.spend(worked(&region) * group.mode.work())?;
         if let Some(filter) = &group.filter {
             content = self
@@ -291,44 +272,27 @@ impl<'a> Planner<'a, '_> {
         self.plan.steps.push(Step::Composite(Box::new(Composite {
             group,
             region,
-            clip,
+            clip: group.clip.as_ref(),
             mask: open.mask,
             spans: open.spans,
         })));
         Ok(())
     }
 
-    /// The coverage of `shape` over `bounds`, at least one of the pixels it
-    /// may cover, its work charged: [`Error::Fill`] where that passes
-    /// [`max_fill_work`], else [`Error::Work`] past the picture's limit, for
-    /// either only the lines made until then charged. O(p + min(l, limit))
-    /// for its p points and l lines.
-    fn coverage(&mut self, shape: &'a Shape, bounds: Bounds) -> Result<Coverage<'a>, Error> {
-        if bounds.width() > WIDEST as usize || bounds.height() > TALLEST {
+    /// Charges what covering the pixels `region` with `shape` takes:
+    /// [`Error::Fill`] where that passes [`max_fill_work`], else
+    /// [`Error::Work`] past the picture's limit. O(p) for its p points.
+    fn cover(&mut self, shape: &Shape, region: Bounds) -> Result<(), Error> {
+        if region.width() > WIDEST as usize || region.height() > TALLEST {
             return Err(Error::Size);
         }
-        let left = self.canvas.left();
-        let most = max_fill_work(self.size);
-        let lines = &mut self.plan.lines;
-        let start = lines.len();
-        let work = coverage_work(shape, bounds, left.min(most), lines);
-        let made = (lines.len() - start) as u64;
-        let Some(work) = work else {
-            self.canvas.spent += made;
-            return Err(if most < left {
-                Error::Fill
-            } else {
-                Error::Work
-            });
-        };
-        // Each band after the first goes through all of them again.
-        let again = made * (bounds.height() / BAND) as u64;
-        self.canvas.spend(work + again)?;
-        Ok(Coverage {
-            shape,
-            bounds,
-            lines: start..self.plan.lines.len(),
-        })
+        let work = coverage_work(shape, region);
+        if work > max_fill_work(self.size) {
+            return Err(Error::Fill);
+        }
+        // Each band after the first goes through all of its points again.
+        let again = shape.polylines().points.len() * (region.height() / BAND);
+        self.canvas.spend(work + again as u64)
     }
 }
 
@@ -343,7 +307,7 @@ pub(super) fn reading(ops: &[Op]) -> u64 {
             Op::Push(group) => (group.clip.as_ref(), 0, group.filter.as_ref()),
             Op::Mask(_) | Op::Pop => (None, 0, None),
         };
-        let points = shape.map_or(0, |shape| shape.polygons.points.len());
+        let points = shape.map_or(0, |shape| shape.polylines().points.len());
         let (primitives, inputs) = filter.map_or((0, 0), |f| (f.primitives.len(), f.inputs()));
         READING * (1 + primitives as u64) + STOP * stops as u64 + (points + inputs) as u64
     };
@@ -351,82 +315,26 @@ pub(super) fn reading(ops: &[Op]) -> u64 {
 }
 
 /// The most fill work any fill or clip of `ops` takes within the pixels
-/// `area`, each as a layer over all of them draws it. O(Σ (p + l)) for each
-/// shape's p points and l lines.
+/// `area`, each as a layer over all of them draws it. O(n + p) for n ops and
+/// their shapes' p points.
 pub(super) fn fill_work(ops: &[Op], area: Bounds) -> u64 {
-    let mut most = 0;
-    let mut out = Vec::new();
-    for op in ops {
-        let (Op::Fill {
+    let work = |op: &Op| match op {
+        Op::Fill {
             shape: Some(shape), ..
         }
         | Op::Push(Group {
             clip: Some(shape), ..
-        })) = op
-        else {
-            continue;
-        };
-        let bounds = shape.pixels().intersect(&area);
-        if !bounds.is_empty() {
-            out.clear();
-            let work = coverage_work(shape, bounds, u64::MAX, &mut out);
-            most = most.max(work.unwrap_or(0));
-        }
-    }
-    most
-}
-
-/// Appends the [`lines`] of `shape` to `out` and counts the work its
-/// coverage of the pixels `bounds` takes: theirs, and one for each pixel of
-/// whole blocks; `None` once that passes `limit`. O(as for [`lines`]).
-fn coverage_work(shape: &Shape, bounds: Bounds, limit: u64, out: &mut Vec<Line>) -> Option<u64> {
-    let pixels = worked(&bounds);
-    let left = limit.checked_sub(pixels)?;
-    Some(pixels + lines(shape, bounds, left, out)?)
-}
-
-/// Appends the lines that cover what `shape` does of `bounds`, at least one of
-/// the pixels it may cover, to `out`, in raster units from their corner, and
-/// counts the [`line_work`] of each but horizontal ones, which cover nothing;
-/// `None` once that passes `limit`. O(p + min(l, limit)) for p points and l
-/// lines.
-pub(super) fn lines(shape: &Shape, bounds: Bounds, limit: u64, out: &mut Vec<Line>) -> Option<u64> {
-    let factor = if shape.supersample {
-        SUPERSAMPLE as i32
-    } else {
-        1
+        }) => coverage_work(shape, Bounds::of(shape.pixels()).intersect(&area)),
+        _ => 0,
     };
-    if bounds == shape.pixels() {
-        // No edge leaves the bounds.
-        let corner = [bounds.x0 * UNIT, bounds.y0 * UNIT];
-        let start = out.len();
-        if let Some(work) = shape.polygons.lines_within(corner, factor, out, limit) {
-            let level = out[start..].iter().filter(|line| line.y0 == line.y1);
-            return Some(work - level.map(line_work).sum::<u64>());
-        }
-        out.truncate(start);
-    }
-    let factor = i64::from(factor);
-    let unit = i64::from(UNIT) * factor;
-    let [left, top] = [bounds.x0, bounds.y0].map(|v| i64::from(v) * unit);
-    let sides = [bounds.width(), bounds.height()].map(|side| side as i64 * unit);
-    let at = |[x, y]: [i32; 2]| [i64::from(x) * factor - left, i64::from(y) * factor - top];
-    let mut work = 0;
-    for contour in shape.polygons.contours() {
-        let Some(&last) = contour.last() else {
-            continue;
-        };
-        let mut from = at(last);
-        for &point in contour {
-            let to = at(point);
-            work += push_line_within(out, from, to, sides);
-            if work > limit {
-                return None;
-            }
-            from = to;
-        }
-    }
-    Some(work)
+    ops.iter().map(work).max().unwrap_or(0)
+}
+
+/// The work of covering the pixels `region`, which `shape` may cover: one for
+/// each of whole blocks, and walking its lines there ([`Shape::walk`]). O(p)
+/// for its p points.
+fn coverage_work(shape: &Shape, region: Bounds) -> u64 {
+    worked(&region) + shape.walk(&region.raster())
 }
 
 /// A group while its ops are read.
@@ -544,7 +452,7 @@ pub(super) fn shapes(ops: &[Op]) -> Vec<Bounds> {
         }
         | Op::Push(Group {
             clip: Some(shape), ..
-        }) => shape.pixels(),
+        }) => Bounds::of(shape.pixels()),
         _ => Bounds::ALL,
     };
     ops.iter().map(pixels).collect()
