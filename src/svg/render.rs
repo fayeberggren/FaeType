@@ -608,10 +608,11 @@ impl<'a> Compiler<'a> {
 
     /// What `draw` gives, which draws an image beforehand with the pixels it is
     /// told to hold for each of the device's along an axis: one, and half as
-    /// many as the last time while the image passes the picture's memory or
-    /// [`paint::WIDEST`]. `None` for one that does at a 16th too, where it would
-    /// show as a smear: it is left out alone. O(as for `draw`, at most five
-    /// times).
+    /// many as the last time while the image passes [`paint::WIDEST`], or the
+    /// memory or the work left of the picture's. `None` for one that does at a
+    /// 16th too, where it would show as a smear: it is left out alone. Where
+    /// compiling takes the last of the work ([`Self::spend`]), it stops amid the
+    /// content, so the picture fails. O(as for `draw`, at most five times).
     pub fn fitted<T>(
         &mut self,
         mut draw: impl FnMut(&mut Self, f64) -> Result<Option<T>, Error>,
@@ -619,7 +620,9 @@ impl<'a> Compiler<'a> {
         let (mark, drawn_bytes) = (self.ops.len(), self.drawn_bytes);
         for scale in [1.0, 1.0 / 2.0, 1.0 / 4.0, 1.0 / 8.0, 1.0 / 16.0] {
             match draw(self, scale) {
-                Err(Error::Paint(paint::Error::Memory | paint::Error::Size)) => {
+                Err(Error::Paint(
+                    paint::Error::Memory | paint::Error::Size | paint::Error::Work,
+                )) if self.work <= paint::max_work(self.size) => {
                     self.ops.truncate(mark);
                     self.drawn_bytes = drawn_bytes;
                 }

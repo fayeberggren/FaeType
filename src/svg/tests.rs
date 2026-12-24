@@ -2203,6 +2203,25 @@ fn draws_turned_filtered_elements_that_do_not_fit_from_half_the_pixels() {
     assert!(whole != halved && apart(&whole, &halved) <= 1);
 }
 
+/// A turned element with a filter whose work would pass the picture's limit draws
+/// from fewer pixels too.
+#[test]
+fn draws_turned_filtered_elements_past_the_work_from_half_the_pixels() {
+    // The picture may take 1,98 × 10⁷ pixel operations. Each of 600 offsets takes
+    // five for each of 20.000 pixels.
+    let offsets = r#"<feOffset dx=".5"/><feOffset dx="-.5"/>"#.repeat(300);
+    let p = draw(
+        &doc(&format!(
+            r##"<filter id="f" x="-1" y="-1" width="3" height="3">{offsets}</filter>
+                <rect x="-50" y="-50" width="200" height="200" fill="#083"
+                  transform="rotate(45 50 50)" filter="url(#f)"/>"##
+        )),
+        100,
+        100,
+    );
+    assert_eq!(at(&p, 50, 50), [0, 136, 51, 254]);
+}
+
 /// A non-scaling stroke is as wide in the picture from an image of fewer pixels:
 /// where a user unit is a pixel, as wide as a scaling one.
 #[test]
@@ -2726,10 +2745,14 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
     let body = r##"<defs><path id="p" d="M0 0H100000" fill="none" stroke="black"
               stroke-dasharray="0 1"/></defs><use href="#p"/><use href="#p"/><use href="#p"/>"##;
     assert!(dotted > crate::paint::max_work(20.0));
-    assert_eq!(
-        compile(body, 20.0),
-        Err(Error::Paint(crate::paint::Error::Work))
+    let refused = Err(Error::Paint(crate::paint::Error::Work));
+    assert_eq!(compile(body, 20.0), refused);
+    // Fewer pixels for a turned element with a filter do not help there.
+    let turned = format!(
+        r##"<filter id="f"><feOffset/></filter><g transform="rotate(45)" filter="url(#f)">
+              <rect width="9" height="9"/>{body}</g>"##
     );
+    assert_eq!(compile(&turned, 20.0), refused);
     // A dash array is resolved and charged only for a stroked shape.
     let lengths = "1 ".repeat(4096);
     let rect = r#"<rect width="10" height="10"/>"#;

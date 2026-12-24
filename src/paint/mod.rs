@@ -525,10 +525,11 @@ pub fn execute(ops: &[Op], area: Raster, space: Space, size: f32) -> Result<Pict
 
 /// [`execute`] for a picture whose drawing has already taken `spent` of
 /// its [`max_work`] of `size` in pixel operations, as an SVG's
-/// compilation does, adding those it takes to `spent`, also when it
-/// fails; and whose encoded images decode into `images`. O(ops × covered
-/// pixels), and as for [`crate::image::Encoded::decode`] for each of those, at
-/// most once for each fill that draws it in each part of the picture.
+/// compilation does, adding those it takes to `spent`, or, when it fails,
+/// before it draws, those that reading `ops` took; and whose encoded images
+/// decode into `images`. O(ops × covered pixels), and as for
+/// [`crate::image::Encoded::decode`] for each of those, at most once for each
+/// fill that draws it in each part of the picture.
 pub fn execute_spent(
     ops: &[Op],
     area: Raster,
@@ -713,14 +714,14 @@ impl Surface {
         self.run(ops, spent, Some((&mut emit, images)))
     }
 
-    /// Runs `ops`, adding the pixel operations they take to `spent`, also
-    /// when it fails, and gives `output` each band of its pixels, top to
-    /// bottom, with the images it draws them from, or, without it, only
-    /// counts. Where the encoded images pass what they may take beside
-    /// [`MEMORY`], it counts first whether all of them fit, then whether they
-    /// do taking turns, and else leaves out those that have no room. O(as for
-    /// [`execute`]), or O(k (n + p + l + f)) to count k parts of n ops with p
-    /// points, l lines and filters of f inputs.
+    /// Runs `ops`, adding the pixel operations they take to `spent`, and gives
+    /// `output` each band of its pixels, top to bottom, with the images it draws
+    /// them from, or, without it, only counts. It fails before any of them
+    /// draws, and then adds those that reading them took. Where the encoded
+    /// images pass what they may take beside [`MEMORY`], it counts first whether
+    /// all of them fit, then whether they do taking turns, and else leaves out
+    /// those that have no room. O(as for [`execute`]), or O(k (n + p + l + f)) to
+    /// count k parts of n ops with p points, l lines and filters of f inputs.
     fn run(&self, ops: &[Op], spent: &mut u64, output: Option<Output>) -> Result<(), Error> {
         let mut canvas = Canvas {
             spent: *spent,
@@ -729,38 +730,53 @@ impl Surface {
         };
         let beside = image_memory(self.size).saturating_sub(self.images.drawn);
         let mut held = self.images.encoded;
+        let whole = vec![(self.area, MAX_HALVINGS)];
         for fewer in [self.images.largest.max(beside), beside] {
             let before = canvas.spent;
-            if held > fewer && self.parts(ops, held, &mut canvas, None) == Err(Error::Memory) {
+            if held > fewer
+                && self.parts(ops, held, whole.clone(), &mut canvas, None) == Err(Error::Memory)
+            {
                 held = fewer;
             }
             canvas.spent = before;
         }
-        let result = self.parts(ops, held, &mut canvas, output);
-        *spent = canvas.spent;
+        let result = self.parts(ops, held, whole, &mut canvas, output);
+        *spent = match result {
+            Ok(()) => canvas.spent,
+            Err(_) => *spent + canvas.read,
+        };
         result
     }
 
-    /// [`Self::run`] with room for `held` bytes of encoded images, over all of
-    /// its rows or, while [`MEMORY`] does not hold what drawing them takes, in
-    /// halves. Reading the ops counts each time ([`plan::reading`]).
+    /// [`Self::run`] with room for `held` bytes of encoded images, over the rows
+    /// `left`, the last first, or, while [`MEMORY`] does not hold what drawing
+    /// them takes, in halves, as often as each has left. All halves of the
+    /// whole count before the first draws, so that none does where one passes a
+    /// limit. Reading the ops counts each time ([`plan::reading`]).
     fn parts(
         &self,
         ops: &[Op],
         held: u64,
+        mut left: Vec<(Bounds, u32)>,
         canvas: &mut Canvas,
         mut output: Option<Output>,
     ) -> Result<(), Error> {
         let reading = plan::reading(ops);
-        let mut left = vec![(self.area, MAX_HALVINGS)];
         while let Some((part, halvings)) = left.pop() {
+            let whole = halvings == MAX_HALVINGS;
+            let reading = if whole { reading } else { 2 * reading };
             canvas.spend(reading)?;
+            canvas.read += reading;
             let before = canvas.spent;
             let plan = match Plan::new(ops, self, part, held, canvas) {
                 Err(Error::Memory) if halvings > 0 && part.height() > 1 => {
                     canvas.spent = before;
                     let [top, bottom] = part.halves();
                     left.extend([bottom, top].map(|half| (half, halvings - 1)));
+                    if whole && output.is_some() {
+                        self.parts(ops, held, left.clone(), canvas, None)?;
+                        canvas.spent = before;
+                    }
                     continue;
                 }
                 plan => plan?,

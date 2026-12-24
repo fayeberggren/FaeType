@@ -2306,8 +2306,7 @@ to a limit than the test data's:
 - **Pictures** of the test data's heaviest glyph, 2461 of color-fonts' noto
   builds, take 991 million pixel operations at 4.096 px. Of the 2.118 SVG files of
   a desktop none measured passes the limit at 2.048, 3.072, or 4.096 px, where the
-  heaviest keeps 1,2. One does between these, GIMP's colour triangle at 2.688 and
-  2.720 px, where a wide blur of its ring only just fits the memory in 64 parts.
+  heaviest keeps 1,2.
 - **Pictures not measured** do not fit the [layer memory](#limits-of-a-picture) in
   64 parts: no glyph's; of resvg's 1.779 documents none at 2.048 px, 4 at 3.072,
   and 16 at 4.096; and of the desktop's 2.118 none, 5, and 11. All of them have
@@ -2946,7 +2945,11 @@ would, bit for bit.
 - Each part reads all the operations and makes every line again. It resolves,
   shades, and composites only its own rows, and the rows that a blur reads
   around them.
-- Each part counts reading the operations, and so does each that is halved.
+- All parts are planned before the first draws, which counts all that each takes.
+  So a picture that passes a limit draws nothing, and takes only reading the
+  operations of it.
+- The whole counts reading the operations once, and each part twice, to plan it
+  and to draw it. So does each part that is halved.
 - A picture that does not fit in 64 parts is abandoned, such as one whose blur is
   so wide that the rows around a part take all of the memory. Embedded images
   that have no room beside the layers are left out before that.
@@ -2954,10 +2957,12 @@ would, bit for bit.
 **Pattern tiles and filtered images** draw before the picture, with as many
 pixels for a unit as it is long on the device. A filtered element that fills the
 picture and is turned by 45° shows √2 times the picture's sides, so a filtered
-image may have 8.192 pixels a side. One that passes that, or the memory, draws
-from half as many pixels along each axis, or else a quarter, an eighth, or a 16th
-of them, and so a little softer. A non-scaling stroke in it keeps its width in
-the picture's pixels. One that does not fit even then is left out alone.
+image may have 8.192 pixels a side. One that passes that, the memory, or the
+pixel operations that the picture has left, draws from half as many pixels along
+each axis, or else a quarter, an eighth, or a 16th of them, and so a little
+softer. A non-scaling stroke in it keeps its width in the picture's pixels. One
+that does not fit even then is left out alone. What the rest of the picture will
+take is not known yet, so it does not count.
 
 The number halves, although more pixels might fit, because a blur that only just
 fits draws in 64 parts, which each read the same rows around them again. The

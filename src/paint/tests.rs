@@ -1175,12 +1175,12 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
     assert!(walked(400) < max_fill_work(1024.0) && walked(400) > max_fill_work(16.0));
     assert_eq!(draw(zigzag(400), 1024.0), Ok(()));
     assert_eq!(draw(zigzag(400), 16.0), Err(Error::Fill));
-    // It takes what the picture took before it, and the lines made of it.
+    // Refused, it takes only reading it.
     let op = Op::Fill {
         shape: Some(zigzag(400)),
         paint: Paint::Solid([1.0; 4]),
     };
-    let before = plan::reading(std::slice::from_ref(&op)) + 1024 * 1024;
+    let read = plan::reading(std::slice::from_ref(&op));
     let mut spent = 0;
     let drawn = execute_spent(
         &[op],
@@ -1191,7 +1191,7 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
         &mut Images::default(),
     );
     assert_eq!(drawn, Err(Error::Fill));
-    assert!((before..before + 1600).contains(&spent), "{spent}");
+    assert_eq!(spent, read);
     // 50.000 lines, 1,6 × 10⁹, pass the limit at any size, as a clip too.
     for size in [2048.0, 4096.0, 1e6] {
         assert!(walked(50_000) > max_fill_work(size));
@@ -1804,8 +1804,7 @@ fn pictures_draw_into_straight_images_within_a_shared_budget() {
         &mut Images::default(),
     );
     assert_eq!(drawn.map(|_| ()), Err(Error::Work));
-    // A refused picture still adds what it took: reading it, its own block,
-    // and the fill's before an unbalanced pop.
+    // A refused picture still adds what it took, reading it.
     let mut spent = 0;
     let unbalanced = [ops[0].clone(), Op::Pop];
     let drawn = execute_spent(
@@ -1817,7 +1816,7 @@ fn pictures_draw_into_straight_images_within_a_shared_budget() {
         &mut Images::default(),
     );
     assert_eq!(drawn.map(|_| ()), Err(Error::Unbalanced));
-    assert_eq!(spent, plan::reading(&unbalanced) + 2 * 8);
+    assert_eq!(spent, plan::reading(&unbalanced));
 }
 
 #[test]
@@ -2508,14 +2507,23 @@ fn a_picture_whose_filters_pass_the_memory_draws_in_parts() {
     (tall.region, tall.primitives[0].subregion) = (region, region);
     let ops = [filtered(tall), alone[0].clone(), Op::Pop];
     assert_eq!(parts(&ops, area(8, 4096)), Ok(1));
-    // The whole counts what it read, and each half too.
+    // The whole counts what it read, and each half too, to count and to draw.
     let mut surface = Surface::new(&nested, square, Space::Srgb, SIZE);
     let mut halved = unlimited();
-    halved.spent = 3 * plan::reading(&nested);
+    halved.spent = 5 * plan::reading(&nested);
     for part in surface.area.halves() {
         Plan::new(&nested, &surface, part, 0, &mut halved).unwrap();
     }
     assert_eq!(spent, halved.spent);
+    // Where the second half passes the limit, the first does not draw either,
+    // and only reading them counts.
+    let mut taken = max_work(SIZE) - spent + 1;
+    let before = taken;
+    let mut drawn = 0;
+    let (mut emit, images) = (|_: &Plane<Block>| drawn += 1, &mut Images::default());
+    let refused = surface.run(&nested, &mut taken, Some((&mut emit, images)));
+    assert_eq!((refused, drawn), (Err(Error::Work), 0));
+    assert_eq!(taken, before + 5 * plan::reading(&nested));
     // Images too large in any part stop it.
     surface.images.drawn = image_memory(SIZE) + MEMORY + 1;
     assert_eq!(surface.run(&nested, &mut 0, None), Err(Error::Memory));
