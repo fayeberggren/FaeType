@@ -830,13 +830,17 @@ impl Surface {
     ) -> Result<(), Error> {
         let skip = self.area.x0.rem_euclid(LANES as i32) as usize;
         let mut emit = |band: &Plane<Block>| {
+            let mut above = None;
             for (y, out) in (band.window().y0..band.window().y1).zip(&mut rows) {
+                let row = band.row(y).values();
                 Kernel::chosen().run(Encode {
-                    row: band.row(y).values(),
+                    row,
+                    above,
                     skip,
                     form,
                     out,
                 });
+                above = Some((row, out));
             }
         };
         let mut first = Some(parts.first);

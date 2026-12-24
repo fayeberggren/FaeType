@@ -253,6 +253,7 @@ impl Conversion {
                     let mut out = [0; 4 * LANES];
                     Kernel::chosen().run(Encode {
                         row: &[block],
+                        above: None,
                         skip: 0,
                         form: Form::Linear,
                         out: &mut out,

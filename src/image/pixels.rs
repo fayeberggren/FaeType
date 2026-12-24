@@ -143,8 +143,8 @@ fn encoded([r, g, b, a]: Pixel, form: Form) -> [u8; 4] {
 }
 
 /// How near the middle between two bytes [`encoded`] decides a component in
-/// `form`: more than twice the most that [`steps`] errs, which of a straight one
-/// is what a multiplication rounds. O(1).
+/// `form`: more than twice the most that [`component`] errs before it rounds,
+/// which of a straight one is what a multiplication rounds. O(1).
 #[inline(always)]
 fn near(form: Form) -> f32 {
     match form {
@@ -153,25 +153,35 @@ fn near(form: Form) -> f32 {
     }
 }
 
-/// The colour of a premultiplied pixel in `form`, on 0 to 255, not yet
-/// rounded, each component within half of [`near`]. O(1).
+/// `v` clamped to 0 to `most`, NaN as 0. O(1).
 #[inline(always)]
-fn steps([r, g, b, a]: Pixel, form: Form) -> [f32; 3] {
-    let clamp = |v: f32, most: f32| {
-        let v = if v > 0.0 { v } else { 0.0 };
-        if v < most { v } else { most }
-    };
-    let a = fraction(a);
-    let color = |c: f32| {
-        255.0
+fn clamp(v: f32, most: f32) -> f32 {
+    let v = if v > 0.0 { v } else { 0.0 };
+    if v < most { v } else { most }
+}
+
+/// The bytes of a component of eight premultiplied pixels beside their alphas
+/// `a`, on 0 to 1, in `form`; and 1 for each [too near](near) the middle between
+/// two bytes. O(1).
+#[inline(always)]
+fn component(values: &[f32; LANES], a: &[f32; LANES], form: Form) -> ([u32; LANES], [u32; LANES]) {
+    // Adding 2²³ rounds to a whole number, which the low bits then hold.
+    const WHOLE: f32 = (1 << 23) as f32;
+    let (mut bytes, mut close) = ([0; LANES], [0; LANES]);
+    for i in 0..LANES {
+        let straight = clamp(values[i] / a[i], 1.0);
+        let step = 255.0
             * match form {
-                Form::Linear => encode(clamp(c, a)),
-                Form::Srgb => encode(decode(clamp(c / a, 1.0)) * a),
-                Form::Straight if a > 0.0 => clamp(c / a, 1.0),
+                Form::Linear => encode(clamp(values[i], a[i])),
+                Form::Srgb => encode(decode(straight) * a[i]),
+                Form::Straight if a[i] > 0.0 => straight,
                 Form::Straight | Form::Alpha => 0.0,
-            }
-    };
-    [color(r), color(g), color(b)]
+            };
+        let whole = step + WHOLE;
+        bytes[i] = whole.to_bits() & 255;
+        close[i] = u32::from((step - (whole - WHOLE)).abs() > 0.5 - near(form));
+    }
+    (bytes, close)
 }
 
 /// An alpha as its nearest 8-bit step, exactly, NaN as 0. The one alpha
@@ -183,11 +193,25 @@ fn alpha_step(a: f32) -> u32 {
     (255.0 * f64::from(fraction(a)) + WHOLE).to_bits() as u32 & 255
 }
 
+/// Whether two rows have the same bits. O(b) for b blocks, up to the first that
+/// differs.
+#[inline(always)]
+fn alike(a: &[Block], b: &[Block]) -> bool {
+    let mut at = 0;
+    while at < a.len().min(b.len()) && a[at].same(&b[at]) {
+        at += 1;
+    }
+    at == a.len() && at == b.len()
+}
+
 /// Writes a row's pixels in `form`, RGBA8 or the alpha alone, over all of
 /// `out`, NaN as 0, from the pixel `skip` of its first block on. O(w) for its
 /// w pixels.
 pub(crate) struct Encode<'a> {
     pub row: &'a [Block],
+    /// Another row of the same width, and what it gave in the same form: where
+    /// the two are the same, that is copied.
+    pub above: Option<(&'a [Block], &'a [u8])>,
     pub skip: usize,
     pub form: Form,
     pub out: &'a mut [u8],
@@ -196,6 +220,12 @@ pub(crate) struct Encode<'a> {
 impl Task for Encode<'_> {
     #[inline(always)]
     fn run(self) {
+        if let Some((above, bytes)) = self.above
+            && alike(above, self.row)
+        {
+            self.out.copy_from_slice(bytes);
+            return;
+        }
         match self.form {
             Form::Linear => self.row::<{ 4 * LANES }>(Form::Linear),
             Form::Srgb => self.row::<{ 4 * LANES }>(Form::Srgb),
@@ -238,22 +268,17 @@ impl Encode<'_> {
 }
 
 /// A block's pixels in `form`, each as the bytes of a number from its lowest on:
-/// their [`steps`] rounded and their [`alpha_step`]s, and [`encoded`] of a pixel
-/// with a colour component too near the middle between two bytes for that. O(1).
+/// each [`component`] and the [`alpha_step`]s, and [`encoded`] of a pixel with a
+/// colour component too near the middle between two bytes for that. O(1).
 #[inline(always)]
 fn rounded(block: &Block, form: Form) -> [u32; LANES] {
-    // Adding 2²³ rounds to a whole number, which the low bits then hold.
-    const WHOLE: f32 = (1 << 23) as f32;
-    let (mut out, mut close) = ([0; LANES], [0; LANES]);
-    for i in 0..LANES {
-        let pixel = block.get(i);
-        out[i] = alpha_step(pixel[3]) << 24;
-        for (c, step) in steps(pixel, form).into_iter().enumerate() {
-            let whole = step + WHOLE;
-            out[i] |= (whole.to_bits() & 255) << (8 * c);
-            close[i] |= u32::from((step - (whole - WHOLE)).abs() > 0.5 - near(form));
-        }
-    }
+    let [r, g, b, alpha] = &block.0;
+    let a = lanes(|i| fraction(alpha[i]));
+    let (r, near_r) = component(r, &a, form);
+    let (g, near_g) = component(g, &a, form);
+    let (b, near_b) = component(b, &a, form);
+    let mut out = lanes(|i| r[i] | g[i] << 8 | b[i] << 16 | alpha_step(alpha[i]) << 24);
+    let close = lanes(|i| near_r[i] | near_g[i] | near_b[i]);
     if close.iter().fold(0, |any, close| any | close) != 0 {
         for i in 0..LANES {
             if close[i] != 0 {
@@ -344,6 +369,7 @@ mod tests {
                     let mut out = vec![0; part.len() * form.bytes()];
                     kernel.run(Encode {
                         row: &row,
+                        above: None,
                         skip: part.start,
                         form,
                         out: &mut out,
@@ -355,6 +381,27 @@ mod tests {
                         assert_eq!(out, alone, "{level}, {form:?}: {pixel:?}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn encoding_copies_what_the_same_row_gave() {
+        let color = [0.1, 0.2, 0.3, 0.5];
+        let row = [Block::splat(color); 3];
+        let mut other = row;
+        other[2].set(7, [0.1, 0.2, 0.3_f32.next_up(), 0.5]);
+        for kernel in Kernel::supported() {
+            for (above, copies) in [(row, true), (other, false)] {
+                let mut out = [0; 4 * 3 * LANES];
+                kernel.run(Encode {
+                    row: &row,
+                    above: Some((&above, &[7; 4 * 3 * LANES])),
+                    skip: 0,
+                    form: Form::Straight,
+                    out: &mut out,
+                });
+                assert_eq!(out == [7; 4 * 3 * LANES], copies, "{}", kernel.name());
             }
         }
     }

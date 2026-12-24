@@ -3096,6 +3096,9 @@ draw coverage only.
 - A layer holds its pixels in blocks of eight neighbours, each component's eight
   values together, and a shape's coverage in the same eights. So the loops skip
   or work on eight pixels at once ([SIMD kernels](#simd-kernels)).
+- Encoding a pixel is the dearest step of a plain picture. So a block like the
+  one before it copies that one's result, in the finished picture and in a
+  filter's image, and a finished row like the one above it copies that row.
 - A picture rasterises once per key while it is kept: in an atlas entry, or
   past an entry's size as an image within the [atlas](#atlas)'s 64 MiB image
   budget. `GlyphCache::glyph` keeps those of glyphs. A caller keeps its own,
