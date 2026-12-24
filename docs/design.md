@@ -3871,7 +3871,9 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   ([Testing](testing.md#run-the-gpu-kernels-on-a-device)) record the same plans
   on a real GPU's compute-only queue, each batch only after the interpreter has
   run it to its end without an out-of-bounds access, and compare the same cells
-  and coverage bit for bit. The present kernels have not run on a device.
+  and coverage bit for bit. They pass with the present kernels on a Radeon RX
+  9070 XT and on a Ryzen 9 9950X3D's own graphics, both through Mesa 26.3.3's
+  RADV.
 
 ### Stroker
 
