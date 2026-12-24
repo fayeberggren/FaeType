@@ -145,7 +145,6 @@ fn locations(face: &Face) -> Vec<Vec<(Tag, f32)>> {
     let axes = face.axes();
     let mut out: Vec<Vec<(Tag, f32)>> = face
         .named_instances()
-        .iter()
         .map(|instance| {
             axes.iter()
                 .zip(&instance.coordinates)

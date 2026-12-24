@@ -185,9 +185,9 @@ mod tag {
 
 impl Face {
     /// Face `index` of the font file `data`: an sfnt, a collection, WOFF,
-    /// WOFF2, or a bare `CFF ` table. O(t log t + d + r + a × i + s) for t
-    /// tables, d bytes decoded, r `cmap` encoding records, a axes and i named
-    /// instances of `fvar`, and s bytes of `STAT`, plus the CFF DICTs read.
+    /// WOFF2, or a bare `CFF ` table. O(t log t + d + r + a + s) for t
+    /// tables, d bytes decoded, r `cmap` encoding records, a axes, and s bytes
+    /// of `STAT`, plus the CFF DICTs read.
     ///
     /// Fonts embedded in PDF files open too. A CFF font that lacks `head`,
     /// `hhea`, `hmtx`, or `maxp` is given what it lacks from its FontMatrix,
@@ -240,9 +240,9 @@ impl Face {
         }
     }
 
-    /// Reads and checks the tables. O(log t + r + a × i + s + c + f) for t
-    /// tables, r `cmap` encoding records, a axes and i named instances of
-    /// `fvar`, s bytes of `STAT`, and c DICT bytes and f fonts of a CFF table.
+    /// Reads and checks the tables. O(log t + r + a + s + c + f) for t tables,
+    /// r `cmap` encoding records, a axes, s bytes of `STAT`, and c DICT bytes
+    /// and f fonts of a CFF table.
     fn check(data: Bytes, directory: Directory) -> Result<Face> {
         let range = |tag: Tag| {
             directory.find(tag).map(|record| {
@@ -386,8 +386,11 @@ impl Face {
         &self.fvar.axes
     }
 
-    pub fn named_instances(&self) -> &[NamedInstance] {
-        &self.fvar.instances
+    /// The named instances, each read as it is asked for: O(log t) for t
+    /// tables, and O(a) for each instance of a axes.
+    pub fn named_instances(&self) -> impl Iterator<Item = NamedInstance> + '_ {
+        let table = self.font().table(tag::FVAR).unwrap_or_default();
+        self.fvar.instances(table)
     }
 
     fn bytes(&self, range: &Option<Range<usize>>) -> Option<&[u8]> {

@@ -33,9 +33,9 @@ pub fn inside(axes: &[Axis]) -> Vec<Vec<(Tag, f32)>> {
 pub fn extremes(face: &Face) -> Vec<Vec<(Tag, f32)>> {
     let axes = face.axes();
     let ends = |axis: &Axis| [vec![(axis.tag, axis.min)], vec![(axis.tag, axis.max)]];
-    let named = face.named_instances().iter().map(|instance| {
+    let named = face.named_instances().map(|instance| {
         let tags = axes.iter().map(|axis| axis.tag);
-        tags.zip(instance.coordinates.iter().copied()).collect()
+        tags.zip(instance.coordinates).collect()
     });
     axes.iter().flat_map(ends).chain(named).collect()
 }

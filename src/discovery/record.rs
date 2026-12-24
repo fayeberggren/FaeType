@@ -1095,10 +1095,8 @@ fn face(
         .table(b"post")?
         .and_then(|t| Post::parse(&t).ok())
         .map_or(0.0, |post| post.italic_angle);
-    let fvar = tables
-        .table(b"fvar")?
-        .and_then(|t| Fvar::parse(&t).ok())
-        .unwrap_or_default();
+    let variations = tables.table(b"fvar")?.unwrap_or_default();
+    let fvar = Fvar::parse(&variations).unwrap_or_default();
     let coverage = match tables.table(b"cmap")? {
         Some(table) => {
             let font_page = os2.map_or(0, |os2| os2.font_page);
@@ -1170,7 +1168,7 @@ fn face(
     }
     let family_names = records.push_bytes(&list);
     list.clear();
-    for instance in fvar.instances.iter().take(MAX_INSTANCES) {
+    for instance in fvar.instances(&variations).take(MAX_INSTANCES) {
         let at = |tag: &[u8; 4]| {
             fvar.axes
                 .iter()

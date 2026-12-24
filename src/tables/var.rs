@@ -12,7 +12,7 @@
 //! every other table. The segment maps' own result stays as it is, as
 //! HarfBuzz and FreeType leave it, where OpenType clamps it to [−1, 1].
 
-use super::{Reader, Result, TRUNCATED, Tag, from, u16_at, u32_at};
+use super::{Reader, Result, TRUNCATED, Tag, from, slice, u16_at, u32_at};
 
 /// One in 2.14.
 pub const ONE: i32 = 1 << 14;
@@ -65,14 +65,17 @@ pub struct NamedInstance {
     pub coordinates: Vec<f32>,
 }
 
+/// `fvar`: its axes, and where the records of its named instances lie.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Fvar {
     pub axes: Vec<Axis>,
-    pub instances: Vec<NamedInstance>,
+    instances_at: usize,
+    instance_count: u16,
+    instance_size: u16,
 }
 
 impl Fvar {
-    /// O(a × i) for a axes and i named instances.
+    /// O(a) for a axes.
     pub fn parse(data: &[u8]) -> Result<Fvar> {
         let mut reader = Reader::new(data);
         let _version = reader.u32()?;
@@ -80,9 +83,9 @@ impl Fvar {
         let _reserved = reader.u16()?;
         let axis_count = usize::from(reader.u16()?);
         let axis_size = usize::from(reader.u16()?);
-        let instance_count = usize::from(reader.u16()?);
-        let instance_size = usize::from(reader.u16()?);
-        if axis_size < 20 || instance_size < 4 + 4 * axis_count {
+        let (instance_count, instance_size) = (reader.u16()?, reader.u16()?);
+        let least = 4 + 4 * axis_count;
+        if axis_size < 20 || usize::from(instance_size) < least {
             return Err(super::Error::Malformed("fvar record sizes"));
         }
         let mut axes = Vec::with_capacity(axis_count.min(data.len() / 20));
@@ -102,26 +105,38 @@ impl Fvar {
             });
         }
         let instances_at = axes_at + axis_count * axis_size;
-        let mut instances = Vec::with_capacity(instance_count.min(data.len() / instance_size));
-        for index in 0..instance_count {
-            let mut record = Reader::at(data, instances_at + index * instance_size)?;
-            let name = record.u16()?;
-            let _flags = record.u16()?;
-            let coordinates = (0..axis_count)
-                .map(|_| record.fixed())
-                .collect::<Result<Vec<_>>>()?;
-            let postscript = if instance_size >= 6 + 4 * axis_count {
-                Some(record.u16()?)
-            } else {
-                None
-            };
-            instances.push(NamedInstance {
+        if let Some(last) = usize::from(instance_count).checked_sub(1) {
+            let size = usize::from(instance_size);
+            // What follows a PostScript name is not read.
+            slice(data, instances_at + last * size, size.min(least + 2))?;
+        }
+        Ok(Fvar {
+            axes,
+            instances_at,
+            instance_count,
+            instance_size,
+        })
+    }
+
+    /// The named instances in `data`, the table that [`Fvar::parse`] read,
+    /// each as it is asked for. O(a) for one of a axes.
+    pub fn instances<'a>(&self, data: &'a [u8]) -> impl Iterator<Item = NamedInstance> + use<'a> {
+        let (at, size) = (self.instances_at, usize::from(self.instance_size));
+        let axes = self.axes.len();
+        (0..usize::from(self.instance_count)).filter_map(move |index| {
+            let mut record = Reader::at(data, at + index * size).ok()?;
+            let name = record.u16().ok()?;
+            let _flags = record.u16().ok()?;
+            let coordinates = (0..axes)
+                .map(|_| record.fixed().ok())
+                .collect::<Option<_>>()?;
+            let postscript = (size >= 6 + 4 * axes).then(|| record.u16().ok()).flatten();
+            Some(NamedInstance {
                 name,
                 postscript,
                 coordinates,
-            });
-        }
-        Ok(Fvar { axes, instances })
+            })
+        })
     }
 }
 
@@ -996,8 +1011,20 @@ pub mod tests {
         assert_eq!(parsed.axes.len(), 1);
         assert_eq!(parsed.axes[0].tag, Tag::new(b"wght"));
         assert!(parsed.axes[0].hidden);
-        assert_eq!(parsed.instances[0].coordinates, [700.0]);
-        assert_eq!(parsed.instances[0].postscript, Some(300));
+        let bold = |postscript| NamedInstance {
+            name: 257,
+            postscript,
+            coordinates: vec![700.0],
+        };
+        assert!(parsed.instances(&fvar.0).eq([bold(Some(300))]));
+        let cut = &fvar.0[..fvar.len() - 1];
+        assert_eq!(Fvar::parse(cut), Err(TRUNCATED));
+        // Records without a PostScript name, whose size is the header's last
+        // field.
+        fvar.0[15] = 8;
+        fvar.0.truncate(fvar.len() - 2);
+        let parsed = Fvar::parse(&fvar.0).unwrap();
+        assert!(parsed.instances(&fvar.0).eq([bold(None)]));
     }
 
     #[test]
