@@ -1024,7 +1024,7 @@ fn hanging_space(c: char, properties: &Properties, at_level: bool) -> bool {
 }
 
 /// Whether `c` is a letter or a number. O(1).
-fn is_alphanumeric(c: char) -> bool {
+pub(super) fn is_alphanumeric(c: char) -> bool {
     use GeneralCategory::{Ll, Lm, Lo, Lt, Lu, Nd, Nl, No};
     let category = props::get(c).general_category;
     matches!(category, Lu | Ll | Lt | Lm | Lo | Nd | Nl | No)

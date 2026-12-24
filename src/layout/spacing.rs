@@ -8,10 +8,10 @@
 use std::ops::Range;
 
 use crate::shape::is_default_ignorable;
-use crate::unicode::props::{self, GeneralCategory, JoiningType, Script};
+use crate::unicode::props::{self, JoiningType, Script};
 
 use super::Style;
-use super::shaped::{BOX, length, on_grid};
+use super::shaped::{BOX, is_alphanumeric, length, on_grid};
 
 /// Half the letter spacing of `style` in pixels, on the grid ([`on_grid`]).
 /// O(1).
@@ -73,12 +73,8 @@ fn joined(mut own: impl Iterator<Item = char>, mut beside: impl Iterator<Item = 
 /// Whether `c` is a letter or number of a cursive script, or joins as one.
 /// O(1).
 fn joins(c: char) -> bool {
-    use GeneralCategory::{Ll, Lm, Lo, Lt, Lu, Nd, Nl, No};
     let properties = props::get(c);
-    let category = properties.general_category;
-    properties.joining_type != JoiningType::U
-        || is_cursive(properties.script)
-            && matches!(category, Ll | Lm | Lo | Lt | Lu | Nd | Nl | No)
+    properties.joining_type != JoiningType::U || is_cursive(properties.script) && is_alphanumeric(c)
 }
 
 /// Whether the letters of `script` join, so that no space goes between them:
