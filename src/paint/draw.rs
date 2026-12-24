@@ -159,7 +159,7 @@ impl Drawing<'_> {
     }
 
     /// Rasterises `coverage` over the rows of `region` into `cover`, at most
-    /// [`BAND`] at a time, which [`MAX_SIDE`](super::MAX_SIDE) pixels
+    /// [`BAND`] at a time, which [`WIDEST`](super::WIDEST) pixels
     /// supersampled fit the rasteriser's scratch in. O(n + l b + c + p) for
     /// its n points and l lines, b bands of rows, c cells crossed, and p
     /// pixels.

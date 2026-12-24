@@ -16,7 +16,7 @@
 //!
 //! A pattern's tile renders once per fill into an image at the device
 //! resolution of its transform's scale, at most 4.096 pixels a side, or at
-//! less where it does not fit the picture's memory, its content's
+//! less where it does not fit the picture's limits, its content's
 //! coordinate system's origin at the tile's corner, and repeats;
 //! along an axis on which the part of its tiles the picture shows takes
 //! fewer pixels, the image holds that part. The parts of several tiles it
