@@ -2136,11 +2136,27 @@ fn leaves_out_tiles_and_filtered_elements_past_the_memory() {
     let two = [tile("p", [100; 2], &content), tile("r", [100; 2], &content)].concat();
     let nested = format!("{inner}{two}");
     assert!(beside(&nested) == alone(&nested));
-    // A filtered element of more than 4.096 pixels a side.
+    // A filtered element of more than 8.192 pixels a side.
     let long = r##"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="100"
              height="9000"><feOffset/></filter><rect width="100" height="9000"
              transform="matrix(1 0 -1 .001 0 0)" filter="url(#f)"/>"##;
     assert!(alone(long) == nothing);
+}
+
+/// A turned element with a filter draws from an image along its own axes, which
+/// has more pixels a side than a picture may have.
+#[test]
+fn draws_turned_filtered_elements_from_images_longer_than_a_picture() {
+    // Across the longest picture, 4.097 pixels, and the same from the 4.000 that
+    // a shorter one shows.
+    let line = doc(
+        r##"<filter id="f" x="-.1" width="1.2" y="-1" height="3"><feOffset dx="3"/></filter>
+            <rect width="4200" height="6" transform="rotate(1.39)" filter="url(#f)"/>"##,
+    );
+    let [long, short] = [4096, 4000].map(|width| draw(&line, width, 100));
+    let rows = long.pixels.chunks(4 * 4096).map(|row| &row[..4 * 4000]);
+    assert!(rows.eq(short.pixels.chunks(4 * 4000)));
+    assert_eq!(at(&long, 2000, 51), [0, 0, 0, 255]);
 }
 
 /// Photographs of 12 and 50 megapixels draw side by side in the memory of

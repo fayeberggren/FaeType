@@ -575,7 +575,7 @@ impl<'a> Compiler<'a> {
     /// [`paint::Error::Memory`] past [`Self::drawn_bytes`]' limit. O(1) for its
     /// zeroed memory.
     pub fn blank(&mut self, width: u32, height: u32) -> Result<Image, Error> {
-        if width.max(height) > paint::MAX_SIDE {
+        if width.max(height) > paint::WIDEST {
             return Err(Error::Paint(paint::Error::Size));
         }
         let bytes = 4 * u64::from(width) * u64::from(height);
@@ -603,7 +603,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// An image `drawn` beforehand since [`Self::drawn_bytes`] was `before`,
-    /// `None` for one past the picture's memory or [`paint::MAX_SIDE`], which
+    /// `None` for one past the picture's memory or [`paint::WIDEST`], which
     /// is left out alone. O(1).
     pub fn fitting(
         &mut self,

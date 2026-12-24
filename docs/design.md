@@ -2310,8 +2310,9 @@ to a limit than the test data's:
 - **Pictures not measured** do not fit the [layer memory](#limits-of-a-picture) in
   64 parts: no glyph's; of resvg's 1.779 documents none at 2.048 px, 4 at 3.072,
   and 16 at 4.096; and of the desktop's 2.118 none, 5, and 11. All of them have
-  wide blurs. One more document of each loses an element at both sizes, turned by
-  about 45° and with a filter, whose own image is too large.
+  wide blurs. One more document of each loses an element, turned by about 45° and
+  with a filter, whose own image does not fit: resvg's at 4.096 px, and the
+  desktop's at 3.072 too.
 - **Images.** The largest found in a colour bitmap font, an 820 × 820 PNG of
   HarfBuzz's `sbix.ttf`, fits the limit of a draw's images 14 times. No real
   font's SVG glyph measured embeds an image. Fontself, a tool that makes bitmap
@@ -2916,7 +2917,7 @@ light does. sRGB-encoded values are those that image files and screens hold. A
 |---|---|
 | A glyph's picture | 4.096 × 4.096 pixels. Along an axis where the glyph paints more, those nearest the middle of its em square (`paint::picture_area`) |
 | Group depth | 64 |
-| One group layer | 4.096 × 4.096 pixels |
+| One group layer | 4.096 × 4.096 pixels, or 8.192 a side in an image drawn before the picture |
 | Memory of the layers and images alive at once | 64 MiB, past which the picture draws in parts, at most 64. It counts the group layers and a filter's images, at 16 bytes a pixel of premultiplied `f32` colour, so 2²² layer pixels, what blurs work in, and what the picture's [images](#embedded-images) take past 16 s² bytes, s as below, up to 256 MiB: what images that cover the picture once take, each drawn at just over half its size. It does not count the picture's own working surface, up to 256 MiB at 4.096 × 4.096 where a filter or images that take turns need all of its rows; nor a shape's coverage, a byte for each pixel of the rows drawn at once; nor the shapes' lines, 16 bytes each and about one for each flattened point, of which a picture compiles to at most 2²³. A pattern's tile or a filtered image, drawn before the picture, counts its layers beside the images drawn before the picture so far, its own among them, and of the surface it draws on what passes the s² pixels that the picture's own may take: only one exists at a time |
 | Pixel operations | 2²² + 2¹⁷ s + 2⁸ s², and at most 2³¹, which it reaches from 2.649 px (`paint::max_work`). s is a COLR or SVG glyph's pixels per em, or the longer side of a whole SVG document or of the area it draws in, whichever is longer, in whole pixels rounded up |
 | Each fill's or clip's coverage | The paint [fill-work limit](#fill-work) of the size it draws at, 2²⁰ + 2¹⁷ s + 64 s² units |
@@ -3351,7 +3352,7 @@ bytes).
 | 65.535 pixels a side of an SVG's image, the most that a JPEG's header can hold | The image is skipped, and the rest draws, as for one that fails to decode |
 | 4.096 pixels a side of a colour bitmap, as it decodes and once scaled | The image is skipped |
 | 3 × 2²⁵ units of reading and decoding work (below) for all the images that one glyph's draw tries (`image::MAX_WORK`). For those of a standalone SVG document, 2²⁹ units and 64 more for each byte of its image files (`image::document_work`) | An image that would pass it is skipped |
-| The [paint limit](#limits-of-a-picture) of 64 MiB, for an SVG picture's images, and 16 s² bytes beside it (`paint::image_memory`) | The images take turns (below). Pattern tiles and filtered images, which draw before the picture, cannot: one that brings them past 56 MiB and 16 s² bytes, or that passes 4.096 px a side, is left out alone |
+| The [paint limit](#limits-of-a-picture) of 64 MiB, for an SVG picture's images, and 16 s² bytes beside it (`paint::image_memory`) | The images take turns (below). Pattern tiles and filtered images, which draw before the picture, cannot: one that brings them past 56 MiB and 16 s² bytes, or that passes 8.192 px a side, is left out alone. One of a turned element shows up to √2 times the picture's sides |
 | 56 MiB and 16 s² bytes for one image (`paint::max_image`). Only a rotation, a skew, or a glyph several em wide can show so much of one | It decodes into averages of more pixels |
 | 48 blocks coded for every 64 padded pixels, over all scans of a JPEG. That is twice the most that any encoder measured codes ([Codecs](codecs.md)) | The JPEG fails before it decodes, and counts only its reading |
 

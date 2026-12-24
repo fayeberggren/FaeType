@@ -26,8 +26,8 @@
 //! picture is written in the atlas encoding ([`Picture`]).
 //!
 //! Limits: groups nest at most [`MAX_DEPTH`] deep; a picture is at most
-//! [`MAX_SIDE`] pixels a side, so every layer is too, but that a filter reads
-//! shapes up to twice as wide around it; and the layers alive at once and the
+//! [`MAX_SIDE`] pixels a side, and an image drawn for it, and the shapes a
+//! filter reads around either, [`WIDEST`]; and the layers alive at once and the
 //! images the ops draw total at most [`MEMORY`] and [`image_memory`] bytes,
 //! the picture's own surface not counted, nor as much of the surface of an
 //! image drawn for it ([`execute_image`]), in each of the at most 64 parts it
@@ -75,6 +75,14 @@ pub const MAX_DEPTH: usize = 64;
 
 /// The widest and tallest picture: the decoders' 4.096 pixels.
 pub const MAX_SIDE: u32 = crate::image::MAX_DIMENSION;
+
+/// The widest pixels a shape rasterises in: as wide as the 32 rows drawn at
+/// once, supersampled, fit the rasteriser's
+/// [`SCRATCH`](crate::raster::SCRATCH) in.
+/// Two things pass a picture's own: what a filter reads around it, and an image
+/// drawn for it ([`execute_image`]), of which it shows up to √2 times its side
+/// under a rotation.
+pub const WIDEST: u32 = 2 * MAX_SIDE;
 
 /// The device pixels of the picture of a glyph that paints within `[x0, y0,
 /// x1, y1]`, `None` when it paints none: all of them, or, along an axis where
@@ -595,7 +603,7 @@ fn execute_as(
     spent: &mut u64,
     images: &mut Images,
 ) -> Result<Vec<u8>, Error> {
-    let surface = Surface::new(ops, area, space, size)?;
+    let surface = Surface::new(ops, sized(area)?, space, size);
     let row = area.width as usize * form.bytes();
     let mut pixels = vec![0; row * area.height as usize];
     let rows = pixels.chunks_exact_mut(row.max(1));
@@ -605,7 +613,8 @@ fn execute_as(
 
 /// [`execute_spent`] in [`Space::Srgb`] into `rows`, each the bytes of one
 /// of the area's rows, top to bottom, in an [`Image`] that draws again as a
-/// paint, as an SVG pattern's tile does. It draws beside `drawn`, the bytes
+/// paint, as an SVG pattern's tile does. The area is at most [`WIDEST`] pixels a
+/// side, for the caller to check. It draws beside `drawn`, the bytes
 /// of all images alive that are drawn beforehand, that one's and those that
 /// `ops` draw among them; and before the picture's own surface exists, so the
 /// rows of its surface alive at once count against [`MEMORY`], but not the s²
@@ -620,7 +629,7 @@ pub fn execute_image<'a>(
     images: &mut Images,
     rows: impl Iterator<Item = &'a mut [u8]>,
 ) -> Result<(), Error> {
-    let mut surface = Surface::new(ops, area, Space::Srgb, size)?;
+    let mut surface = Surface::new(ops, area, Space::Srgb, size);
     surface.images.drawn = drawn;
     surface.uncounted = crate::raster::work_size(size).pow(2);
     surface.draw(ops, spent, images, Form::Straight, rows)
@@ -633,8 +642,16 @@ pub fn execute_image<'a>(
 /// part the picture draws in.
 pub fn work(ops: &[Op], area: Raster, space: Space, size: f32, spent: u64) -> Result<u64, Error> {
     let mut work = spent;
-    Surface::new(ops, area, space, size)?.run(ops, &mut work, None)?;
+    Surface::new(ops, sized(area)?, space, size).run(ops, &mut work, None)?;
     Ok(work)
+}
+
+/// `area` for a picture, or [`Error::Size`] past [`MAX_SIDE`] a side. O(1).
+fn sized(area: Raster) -> Result<Raster, Error> {
+    if area.width.max(area.height) > MAX_SIDE {
+        return Err(Error::Size);
+    }
+    Ok(area)
 }
 
 /// Where a picture's bands go, and what it decodes its images into.
@@ -660,19 +677,16 @@ impl Surface {
     /// One of `ops` over the device pixels `area`, drawn at `size` as for
     /// [`execute`], none of whose own pixels its memory counts. O(n log n)
     /// for n ops.
-    fn new(ops: &[Op], area: Raster, space: Space, size: f32) -> Result<Surface, Error> {
-        if area.width > MAX_SIDE || area.height > MAX_SIDE {
-            return Err(Error::Size);
-        }
+    fn new(ops: &[Op], area: Raster, space: Space, size: f32) -> Surface {
         let is_filtered = |op: &Op| matches!(op, Op::Push(group) if group.filter.is_some());
-        Ok(Surface {
+        Surface {
             area: Bounds::of(area),
             space,
             size,
             filtered: ops.iter().any(is_filtered),
             images: Bytes::of(ops),
             uncounted: u64::MAX,
-        })
+        }
     }
 
     /// Draws `ops` into `rows`, the pixels in `form` of each of its rows, top

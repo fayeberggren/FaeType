@@ -71,7 +71,7 @@ fn run(ops: &[Op], width: u32, height: u32, space: Space) -> Picture {
 
 /// The plan of drawing `ops` over all of `area`.
 fn plan(ops: &[Op], area: Raster, space: Space) -> Plan<'_> {
-    let surface = Surface::new(ops, area, space, SIZE).unwrap();
+    let surface = Surface::new(ops, area, space, SIZE);
     Plan::new(ops, &surface, surface.area, 0, &mut unlimited()).unwrap()
 }
 
@@ -1079,7 +1079,7 @@ fn limits_abandon_the_picture() {
         let mut ops = vec![whole()];
         ops.extend((0..10).flat_map(|_| [push(), content.clone()]));
         ops.extend((0..10).map(|_| Op::Pop));
-        let mut surface = Surface::new(&ops, area(4096, 4096), Space::Linear, SIZE)?;
+        let mut surface = Surface::new(&ops, area(4096, 4096), Space::Linear, SIZE);
         surface.images.drawn = image_memory(SIZE) + MEMORY - left;
         surface.run(&ops, &mut 0, None)
     };
@@ -1706,7 +1706,7 @@ fn images_past_the_memory_take_turns() {
     // What `ops` draw over 200 × 200 pixels where `left` bytes of the memory
     // are, with `images`, or with `work` for them; and the work these took.
     let draw = |ops: &[Op], left: u64, images: &mut Images| {
-        let mut surface = Surface::new(ops, area(200, 200), Space::Srgb, SIZE).unwrap();
+        let mut surface = Surface::new(ops, area(200, 200), Space::Srgb, SIZE);
         surface.images.drawn = image_memory(SIZE) + MEMORY - left;
         let mut pixels = vec![0; 200 * 200 * 4];
         let rows = pixels.chunks_exact_mut(200 * 4);
@@ -1987,7 +1987,7 @@ fn filter_ops(side: u32, kinds: Vec<filter::Kind>) -> [Op; 3] {
 /// in.
 fn parts(ops: &[Op], area: Raster) -> Result<usize, Error> {
     let mut count = 0;
-    let surface = Surface::new(ops, area, Space::Linear, SIZE)?;
+    let surface = Surface::new(ops, area, Space::Linear, SIZE);
     let (mut emit, images) = (|_: &Plane<Block>| count += 1, &mut Images::default());
     surface.run(ops, &mut 0, Some((&mut emit, images)))?;
     Ok(count)
@@ -2422,7 +2422,7 @@ fn a_filter_whose_images_are_cut_to_what_is_read_draws_as_a_whole_one() {
 /// The bits of the colour of `ops` over `area`, drawn in parts of `rows`
 /// rows.
 fn drawn_in(rows: usize, ops: &[Op], area: Raster, space: Space) -> Vec<u32> {
-    let surface = Surface::new(ops, area, space, SIZE).unwrap();
+    let surface = Surface::new(ops, area, space, SIZE);
     let mut bits = Vec::new();
     for part in surface.area.bands(rows) {
         let plan = Plan::new(ops, &surface, part, 0, &mut unlimited()).unwrap();
@@ -2509,7 +2509,7 @@ fn a_picture_whose_filters_pass_the_memory_draws_in_parts() {
     let ops = [filtered(tall), alone[0].clone(), Op::Pop];
     assert_eq!(parts(&ops, area(8, 4096)), Ok(1));
     // The whole counts what it read, and each half too.
-    let mut surface = Surface::new(&nested, square, Space::Srgb, SIZE).unwrap();
+    let mut surface = Surface::new(&nested, square, Space::Srgb, SIZE);
     let mut halved = unlimited();
     halved.spent = 3 * plan::reading(&nested);
     for part in surface.area.halves() {

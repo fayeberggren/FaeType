@@ -17,8 +17,8 @@ use super::filter::Spans;
 use super::gradient::Shader;
 use super::pixels::{Plane, worked};
 use super::{
-    BAND, Bounds, Error, Group, MAX_DEPTH, MAX_SIDE, MEMORY, MaskKind, Mode, Op, Pixel, Shape,
-    Space, Surface, image_memory, max_fill_work,
+    BAND, Bounds, Error, Group, MAX_DEPTH, MEMORY, MaskKind, Mode, Op, Pixel, Shape, Space,
+    Surface, WIDEST, image_memory, max_fill_work,
 };
 use crate::raster::{Line, SUPERSAMPLE, UNIT, line_work, push_line_within};
 
@@ -30,11 +30,7 @@ const READING: u64 = 32;
 /// to 592 of 60.000 stops out of order.
 const STOP: u64 = 8;
 
-/// The widest and the tallest pixels a shape rasterises in: as wide as
-/// [`BAND`] rows, supersampled, fit the rasteriser's
-/// [`SCRATCH`](crate::raster::SCRATCH) in, and as tall as its units count in an
-/// `i32`. Only what a filter reads around a picture passes a picture's own.
-const WIDEST: usize = 2 * MAX_SIDE as usize;
+/// The tallest pixels a shape rasterises in, as its units count in an `i32`.
 const TALLEST: usize = 1 << 20;
 
 /// One step of drawing a picture.
@@ -308,7 +304,7 @@ impl<'a> Planner<'a, '_> {
     /// either only the lines made until then charged. O(p + min(l, limit))
     /// for its p points and l lines.
     fn coverage(&mut self, shape: &'a Shape, bounds: Bounds) -> Result<Coverage<'a>, Error> {
-        if bounds.width() > WIDEST || bounds.height() > TALLEST {
+        if bounds.width() > WIDEST as usize || bounds.height() > TALLEST {
             return Err(Error::Size);
         }
         let left = self.canvas.left();
