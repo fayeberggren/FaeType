@@ -574,14 +574,31 @@ fn split_line(out: &mut Vec<Line>, a: [i32; 2], b: [i32; 2]) -> u64 {
 /// each piece of the line ([`push_line`]) that reaches into it, whole, and in
 /// place of a piece left of it, whose winding goes on into it, one along its
 /// side. Pieces above, below and right of it cover nothing, nor do horizontal
-/// ones. Returns their work, and 1 for each piece of a line of several. O(n)
-/// for n pieces.
-pub fn push_line_within(
+/// ones. Returns their work, and 1 for each time the line is halved to find
+/// them. O(1 + (1 + p) log n) for the p of its n pieces that reach into the
+/// raster.
+pub fn push_line_within(out: &mut Vec<Line>, a: [i64; 2], b: [i64; 2], sides: [i64; 2]) -> u64 {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let n = pieces(d);
+    let end = |i| match i {
+        0 => a,
+        i if i == n => b,
+        i => [0, 1].map(|axis| along(a[axis], d[axis], i, n)),
+    };
+    push_pieces(out, &end, 0..n, sides)
+}
+
+/// [`push_line_within`] of the `pieces` of a line, the first `i` of which end
+/// at `end(i)`: all at once where they lie on one side of the raster, which
+/// their outer ends tell, as they run one way along each axis, and else each
+/// half. O(1 + (1 + p) log n) for the p of n pieces that reach into the raster.
+fn push_pieces(
     out: &mut Vec<Line>,
-    a: [i64; 2],
-    b: [i64; 2],
-    [right, bottom]: [i64; 2],
+    end: &impl Fn(i64) -> [i64; 2],
+    pieces: Range<i64>,
+    sides: [i64; 2],
 ) -> u64 {
+    let ([a, b], [right, bottom]) = ([pieces.start, pieces.end].map(end), sides);
     let (top, low) = (a[1].min(b[1]), a[1].max(b[1]));
     if top == low || low <= 0 || top >= bottom || a[0].min(b[0]) >= right {
         return 0;
@@ -590,19 +607,12 @@ pub fn push_line_within(
         let [from, to] = [a, b].map(|[_, y]| [0, y.clamp(0, bottom) as i32]);
         return push_line(out, from, to);
     }
-    let d = [b[0] - a[0], b[1] - a[1]];
-    let pieces = pieces(d);
-    if pieces == 1 {
+    if pieces.end - pieces.start == 1 {
         return push_line(out, a.map(|v| v as i32), b.map(|v| v as i32));
     }
-    let mut from = a;
-    let mut work = 0;
-    for i in 1..=pieces {
-        let to = [0, 1].map(|axis| along(a[axis], d[axis], i, pieces));
-        work += 1 + push_line_within(out, from, to, [right, bottom]);
-        from = to;
-    }
-    work
+    let middle = pieces.start.midpoint(pieces.end);
+    1 + push_pieces(out, end, pieces.start..middle, sides)
+        + push_pieces(out, end, middle..pieces.end, sides)
 }
 
 /// A line as accumulation walks it within its job's rows: from its top
@@ -2858,6 +2868,27 @@ pub mod tests {
             let dx = i64::from(line.x1) - i64::from(line.x0);
             (0..=i64::from(MAX_EXTENT)).contains(&dx)
         }));
+    }
+
+    #[test]
+    fn takes_of_a_line_past_a_raster_only_what_reaches_it() {
+        let (side, far) = (64 * UNIT, 1 << 24);
+        let shallow = [[-far, 100], [far, side - 100]];
+        for [a, b] in [
+            shallow,
+            [shallow[1], shallow[0]],
+            shallow.map(|[x, y]| [y, x]),
+        ] {
+            let (mut all, mut within) = (Vec::new(), Vec::new());
+            push_line(&mut all, a, b);
+            let [from, to] = [a, b].map(|end| end.map(i64::from));
+            push_line_within(&mut within, from, to, [side.into(); 2]);
+            let drawn = |lines: &[Line]| rasterize(64, 64, FillRule::NonZero, false, lines);
+            assert!(drawn(&within) == drawn(&all) && drawn(&all).iter().any(|&v| v > 0));
+            // Of 128 pieces those that reach it, and those left of it in at
+            // most seven, one of each half.
+            assert!(all.len() == 128 && within.len() <= 9, "{}", within.len());
+        }
     }
 
     #[test]
