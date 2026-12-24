@@ -3400,8 +3400,13 @@ fn records_of(path: &Path) -> record::FileFaces {
 
 #[test]
 fn records_the_faces_of_a_woff2_collection_as_of_a_plain_one() {
-    let fonts = ["One", "Two", "Three"].map(|family| font(&spec(family, "abc")));
-    let plain = collection(&fonts);
+    let fonts = (1..=20).map(|weight| {
+        font(&Spec {
+            weight,
+            ..spec("Packed", "abc")
+        })
+    });
+    let plain = collection(&fonts.collect::<Vec<_>>());
     let packed = crate::container::to_woff2(&plain).unwrap();
     let root = TempDir::new("packed");
     let [plain, packed] = [("a.ttc", plain), ("a.woff2", packed)].map(|(name, data)| {
@@ -3409,7 +3414,7 @@ fn records_the_faces_of_a_woff2_collection_as_of_a_plain_one() {
         assert_eq!(read.failed, 0, "{name}");
         read.faces.iter().map(held).collect::<Vec<_>>()
     });
-    assert_eq!(plain.len(), 3);
+    assert_eq!(plain.len(), 20);
     assert_eq!(plain, packed);
 }
 

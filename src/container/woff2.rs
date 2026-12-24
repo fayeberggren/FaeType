@@ -281,8 +281,7 @@ impl Header {
     /// if [`Listed::rebuilds`] says so, a `glyf` past `limit` bytes not. With
     /// a transformed `glyf`, `head`'s `indexToLocFormat` is the offset size
     /// of the `loca` rebuilt, or else the one the transform states.
-    /// O(t × w + n) for t tables, w wanted, and n bytes of the tables rebuilt
-    /// and of a `head` that is changed.
+    /// O(t × w + n) for t tables, w wanted, and n bytes of the tables rebuilt.
     fn decode<'a>(
         &self,
         face: &Listed,
@@ -453,11 +452,15 @@ pub fn unpack(data: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Sets the `indexToLocFormat` of `head` to that of a `loca` whose offsets
-/// are `long` or short. O(1), or O(n) for a borrowed one of n bytes.
+/// are `long` or short. One that changes keeps only the 54 bytes that OpenType
+/// gives a `head`, so that a thousand faces can each have their own of a long
+/// one. O(1).
 fn set_offset_size(head: &mut Cow<[u8]>, long: bool) {
     let format = u16::from(long).to_be_bytes();
     if head.get(50..52).is_some_and(|old| *old != format) {
-        head.to_mut()[50..52].copy_from_slice(&format);
+        let mut own = head[..head.len().min(54)].to_vec();
+        own[50..52].copy_from_slice(&format);
+        *head = Cow::Owned(own);
     }
 }
 
@@ -1323,6 +1326,25 @@ mod tests {
             // Without glyf rebuilt, head and loca's length are as stated.
             assert_eq!(format(&[HEAD]), entries(stated != 0));
         }
+    }
+
+    #[test]
+    fn a_face_copies_only_what_opentype_defines_of_a_head() {
+        // The transform states two-byte offsets, and head four-byte ones.
+        let mut head = vec![0; 1 << 20];
+        head[51] = 1;
+        let glyf = contour_glyphs(0, &[(&[(300, 300, true)], 0)]);
+        let file = woff2(&[
+            (10, None, 0, glyf),
+            (11, None, 4, vec![]),
+            (1, None, 1 << 20, head),
+        ]);
+        let face = first_face(&file, &[HEAD]).unwrap();
+        let head = face.tables.iter().find(|table| table.tag == HEAD).unwrap();
+        assert_eq!(
+            (head.length, head.data.as_deref()),
+            (54, Some(&[0; 54][..]))
+        );
     }
 
     #[test]

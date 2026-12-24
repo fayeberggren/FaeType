@@ -7,9 +7,8 @@
 //! (`head`, `hhea`, `maxp`, `name`, `OS/2`, `post`'s angle, `fvar`, `cmap`,
 //! `COLR`'s version, and the script lists of `GSUB` and `GPOS`), each a
 //! positioned read checked against the file's length. WOFF and WOFF2 files
-//! are read whole and decoded once for all their faces, at most
-//! [`MAX_DECODED_FACES`], only those tables ([`container::tables`]). A file
-//! past [`MAX_FILE`] is not read, as
+//! are read whole and decoded once for all their faces, only those tables
+//! ([`container::tables`]). A file past [`MAX_FILE`] is not read, as
 //! [`Face::parse`](crate::face::Face::parse) could not be given it whole. A
 //! face without `head`, `hhea`, `hmtx`, or `maxp`, or whose `head`,
 //! `hhea`, `maxp`, long `hmtx` metrics, or `loca` length are malformed, is
@@ -52,9 +51,6 @@ pub const MAX_FILE: u64 = Limits::MAX_FONT;
 
 /// The most faces discovery records of one collection.
 pub const MAX_FACES: u32 = 1024;
-
-/// The most faces discovery decodes of one WOFF or WOFF2 file.
-pub const MAX_DECODED_FACES: u32 = 16;
 
 /// The most family names, named instances, and script tags of a record,
 /// and the longest name string in bytes; real fonts stay far below.
@@ -871,7 +867,7 @@ pub(crate) fn read_file(
         Format::Woff | Format::Woff2 => {
             let data = source.read(0, size as usize)?.ok_or(FileError::NotFont)?;
             let declared = container::faces(&data).unwrap_or(0);
-            let count = declared.min(MAX_DECODED_FACES);
+            let count = declared.min(MAX_FACES);
             out.failed += (declared - count) as usize;
             if declared == 0 {
                 out.failed += 1;
