@@ -5381,3 +5381,30 @@ fn starts_without_a_cache_it_can_write() {
     }
     fs::set_permissions(&cache, fs::Permissions::from_mode(0o755)).unwrap();
 }
+
+/// What a trusted program reads is the superuser's alone, whatever its
+/// environment says.
+#[test]
+fn system_options_read_nothing_of_the_user_s() {
+    let options = Options::system();
+    let environment = &options.environment;
+    let homes = [&environment.home, &environment.data_home];
+    assert!(
+        homes
+            .into_iter()
+            .chain([&environment.config_home])
+            .all(Option::is_none)
+    );
+    let directories = environment.font_directories();
+    let share = ["/usr/local/share/fonts", "/usr/share/fonts"];
+    assert_eq!(directories, share.map(PathBuf::from));
+    assert_eq!(options.cache, Some(PathBuf::from("/var/cache/faetype")));
+    // Its files have other names than those of the user's programs.
+    let key = |options: &Options| Store::new(options).unwrap().place(BASIS, b"").0;
+    let user = Options {
+        cache: options.cache.clone(),
+        environment: self::environment(Path::new("/home/user")),
+        ..options.clone()
+    };
+    assert_ne!(key(&options), key(&user));
+}

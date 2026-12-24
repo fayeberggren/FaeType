@@ -79,7 +79,10 @@ impl Basis {
     pub fn read(store: &Store) -> Option<Basis> {
         let stored = store.read(BASIS, b"").ok()??;
         let made = stored.meta.modified().ok()?;
-        if SystemTime::now().duration_since(made).ok()? > DAY {
+        let age = SystemTime::now().duration_since(made).ok()?;
+        // One of the superuser holds until a stamp changes: no one else can write
+        // it anew, for programs that can't.
+        if age > DAY && stored.meta.uid() != 0 {
             return None;
         }
         Basis::check(stored).ok()?

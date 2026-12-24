@@ -1703,6 +1703,14 @@ one it is made again when next asked for.
 - **At most 32 looks** are written by a collection. Past them, matching finds the
   one face that is asked for and makes no look, which costs several times as much.
 
+**Trusted programs.** A password prompt or a lock screen must not show what
+another program of its user put in place. It scans with `Options::system()`: the
+fonts of `/usr/local/share` and `/usr/share`, `/etc/fonts/fonts.conf` without what
+it includes from the home directory, and the cache in `/var/cache/faetype/`, all of
+which only the superuser writes. Where a program of the superuser scans with these
+options after fonts were installed, that cache serves every such start, and a
+day's end doesn't void its basis. Without it each looks at everything.
+
 ### Rescan
 
 A rescan walks the font directories recursively, as Fontconfig scans each

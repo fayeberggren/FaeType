@@ -209,6 +209,26 @@ impl Options {
             map_installed: true,
         }
     }
+
+    /// For a program that must not be misled by what another program of its user
+    /// writes, as one that asks for a password: only what the superuser made is
+    /// read, the fonts of `/usr/local/share` and `/usr/share`,
+    /// `/etc/fonts/fonts.conf` without what it includes from the home directory,
+    /// and the cache in `/var/cache/faetype/`. A program of the superuser that
+    /// scans with these options, as after a package brought a font, writes that
+    /// cache; without one, each start looks at everything.
+    pub fn system() -> Options {
+        let share = ["/usr/local/share", "/usr/share"];
+        Options {
+            environment: Environment {
+                data_dirs: share.map(PathBuf::from).to_vec(),
+                locale: Environment::from_process().locale,
+                ..Environment::default()
+            },
+            cache: Some(PathBuf::from("/var/cache/faetype")),
+            ..Options::new()
+        }
+    }
 }
 
 impl Default for Options {
