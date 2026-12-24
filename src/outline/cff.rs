@@ -215,13 +215,30 @@ impl CffSink for Width {
     }
 }
 
+/// [`width`] of each glyph of the CFF table `data`, read as `cff`, in order,
+/// all counting into `work`. O(as for [`width`]) a glyph.
+pub(crate) fn widths<'a>(
+    data: &'a [u8],
+    cff: &'a Cff,
+    work: &'a mut Work,
+) -> impl Iterator<Item = f32> {
+    let source = Source {
+        data,
+        cff,
+        store: None,
+        scalars: &[],
+    };
+    let mut scratch = Scratch::default();
+    (0..cff.charstrings.count as u16).map(move |glyph| width(&source, glyph, &mut scratch, work))
+}
+
 /// The advance of `glyph` of the CFF table `source`, in its charstring's
 /// units: the operand its first stack-clearing operator has beyond its own
 /// and nominalWidthX, or defaultWidthX when it has none, as when it fails
 /// before (Adobe TN 5177, section 3.1). Counts its work into `work`, as
 /// [`outline`] does. O(min(o, limit)) for the o operators and operands up to
 /// that one.
-pub(crate) fn width(source: &Source, glyph: u16, scratch: &mut Scratch, work: &mut Work) -> f32 {
+fn width(source: &Source, glyph: u16, scratch: &mut Scratch, work: &mut Work) -> f32 {
     let font = source.cff.font(source.data, glyph);
     let Ok(private) = font.and_then(|font| source.cff.private(source.data, font)) else {
         return 0.0;

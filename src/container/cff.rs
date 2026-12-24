@@ -6,7 +6,7 @@
 
 use crate::compress::Limits;
 use crate::geometry::{Affine, IDENTITY};
-use crate::outline::cff::{Scratch, Source, width};
+use crate::outline::cff::widths;
 use crate::outline::{MAX_WORK, Work};
 use crate::tables::cff::{Cff, Top};
 use crate::tables::metrics::Head;
@@ -174,18 +174,10 @@ fn font_units(mut matrices: Vec<Affine>) -> (u16, Vec<Affine>) {
 /// of 0, which nothing reads beside CFF outlines. O(g + min(o, limit)) for g
 /// glyphs, the o operators and operands up to their widths, and `work`'s limit.
 fn advances(data: &[u8], cff: &Cff, matrices: &[Affine], work: &mut Work) -> Vec<u8> {
-    let source = Source {
-        data,
-        cff,
-        store: None,
-        scalars: &[],
-    };
-    let mut scratch = Scratch::default();
     let mut out = Vec::with_capacity(4 * cff.charstrings.count as usize);
-    for glyph in 0..cff.charstrings.count as u16 {
-        let width = f64::from(width(&source, glyph, &mut scratch, work));
+    for (width, glyph) in widths(data, cff, work).zip(0..) {
         let matrix = matrices.get(cff.font(data, glyph).unwrap_or(0));
-        let advance = width * matrix.map_or(1.0, |matrix| matrix[0]);
+        let advance = f64::from(width) * matrix.map_or(1.0, |matrix| matrix[0]);
         out.extend((advance.round() as u16).to_be_bytes());
         out.extend([0, 0]);
     }
