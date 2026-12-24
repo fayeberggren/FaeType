@@ -32,6 +32,8 @@ pub struct Style {
     pub zones: Vec<Zone>,
     /// The standard stem height in font units.
     pub standard: Option<f32>,
+    /// How far past a zone an edge may lie to align to it: 1/40 em.
+    pub reach: f32,
 }
 
 /// The script of a glyph of no analysed one, past every index in
@@ -49,22 +51,33 @@ pub struct Globals {
     blues: Vec<Blues>,
 }
 
-/// A zone at a size: in font units, and its reference and overshoot
-/// fitted to whole pixels.
+/// A zone at a size. Its positions in font units run outward: up for a top
+/// zone, down for a bottom one.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ScaledZone {
-    pub top: bool,
-    pub reference: f32,
-    pub overshoot: f32,
-    pub fitted_reference: f32,
-    pub fitted_overshoot: f32,
+struct ScaledZone {
+    reference: f32,
+    overshoot: f32,
+    /// The least and the greatest position that a flat edge aligns from,
+    /// and a round one.
+    flat: [f32; 2],
+    round: [f32; 2],
+    /// The whole pixels that the reference and the overshoot go to.
+    fitted_reference: f32,
+    fitted_overshoot: f32,
 }
 
-/// A style at a size: its zones, and its standard stem height in pixels.
+/// A style at a size: its bottom and its top zones, and its standard stem
+/// height in pixels.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScaledStyle {
-    pub zones: Vec<ScaledZone>,
+    zones: [Vec<ScaledZone>; 2],
     pub standard: Option<f32>,
+}
+
+/// `y` along the outward direction of a top edge or zone, or a bottom one.
+/// O(1).
+fn outward(y: f32, top: bool) -> f32 {
+    if top { y } else { -y }
 }
 
 impl Style {
@@ -73,7 +86,8 @@ impl Style {
     /// the zone is under 3/4 pixel tall, else the zone's height rounded
     /// from it. O(z) for z zones.
     pub fn scaled(&self, scale: f32) -> ScaledStyle {
-        let zone = |zone: &Zone| {
+        let mut zones = [Vec::new(), Vec::new()];
+        for zone in &self.zones {
             let fitted_reference = round(zone.reference * scale);
             let height = (zone.overshoot - zone.reference) * scale;
             let fitted_overshoot = if height.abs() < 0.75 {
@@ -81,18 +95,63 @@ impl Style {
             } else {
                 fitted_reference + round(height)
             };
-            ScaledZone {
-                top: zone.top,
-                reference: zone.reference,
-                overshoot: zone.overshoot,
+            let [reference, overshoot] =
+                [zone.reference, zone.overshoot].map(|y| outward(y, zone.top));
+            // A zone measured from round extrema alone holds round edges on
+            // both sides of it.
+            let below = if overshoot == reference {
+                self.reach
+            } else {
+                0.0
+            };
+            zones[usize::from(zone.top)].push(ScaledZone {
+                reference,
+                overshoot,
+                flat: [
+                    reference - self.reach,
+                    overshoot.max(reference + self.reach),
+                ],
+                round: [reference - below, overshoot + self.reach],
                 fitted_reference,
                 fitted_overshoot,
-            }
-        };
+            });
+        }
         ScaledStyle {
-            zones: self.zones.iter().map(zone).collect(),
+            zones,
             standard: self.standard.map(|standard| standard * scale),
         }
+    }
+}
+
+impl ScaledStyle {
+    /// The whole pixel that the zones move a top or bottom edge at `y`
+    /// font units to, `round` or flat, by the zone whose reference is
+    /// nearest among those that hold it. O(z).
+    pub fn place(&self, y: f32, top: bool, round: bool) -> Option<f32> {
+        let (y, mut nearest, mut place) = (outward(y, top), f32::INFINITY, None);
+        for zone in &self.zones[usize::from(top)] {
+            let [from, to] = if round { zone.round } else { zone.flat };
+            let distance = (y - zone.reference).abs();
+            if from <= y && y <= to && distance < nearest {
+                nearest = distance;
+                place = Some(if round && y - zone.reference > zone.overshoot - y {
+                    zone.fitted_overshoot
+                } else {
+                    zone.fitted_reference
+                });
+            }
+        }
+        place
+    }
+
+    /// Whether `y` font units lies in reach of a zone. O(z).
+    pub fn reaches(&self, y: f32) -> bool {
+        [false, true].iter().any(|&top| {
+            let (y, zones) = (outward(y, top), &self.zones[usize::from(top)]);
+            zones
+                .iter()
+                .any(|zone| zone.flat[0] <= y && y <= zone.round[1])
+        })
     }
 }
 
@@ -210,6 +269,7 @@ impl Globals {
         static NONE: Style = Style {
             zones: Vec::new(),
             standard: None,
+            reach: 0.0,
         };
         script.map_or(&NONE, |script| {
             self.styles[script].get_or_init(|| measure(&SCRIPTS[script], self.units_per_em, load))
@@ -294,6 +354,7 @@ fn measure(
     let mut style = Style {
         zones: Vec::with_capacity(script.zones.len()),
         standard: median(&mut heights),
+        reach: units_per_em / 40.0,
     };
     let measured = script.zones.iter().zip(&mut extrema).filter_map(zone);
     style.zones.extend(measured);

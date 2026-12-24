@@ -811,42 +811,6 @@ fn edges(scratch: &mut Scratch, threshold: f32) {
     by_position(edges.iter().map(|edge| edge.pos), keys, sorted);
 }
 
-/// The fitted pixel of the zone of `style` that aligns `edge`, if any.
-/// O(z).
-fn blue(edge: &Edge, style: &ScaledStyle, reach: f32) -> Option<f32> {
-    let mut best: Option<(f32, f32)> = None;
-    for zone in &style.zones {
-        if zone.top != (edge.dir > 0) {
-            continue;
-        }
-        // Along the zone's outward direction: up for a top zone.
-        let sign = if zone.top { 1.0 } else { -1.0 };
-        let pos = sign * edge.pos;
-        let (reference, overshoot) = (sign * zone.reference, sign * zone.overshoot);
-        let holds = if edge.round {
-            // A zone measured from round extrema alone holds round edges
-            // on both sides of it.
-            let below = if overshoot == reference { reach } else { 0.0 };
-            reference - below <= pos && pos <= overshoot + reach
-        } else {
-            reference - reach <= pos && pos <= overshoot.max(reference + reach)
-        };
-        if !holds {
-            continue;
-        }
-        let distance = (pos - reference).abs();
-        if best.is_none_or(|(d, _)| distance < d) {
-            let target = if edge.round && pos - reference > overshoot - pos {
-                zone.fitted_overshoot
-            } else {
-                zone.fitted_reference
-            };
-            best = Some((distance, target));
-        }
-    }
-    best.map(|(_, target)| target)
-}
-
 /// Fits `points`, a glyph in font units of a face of `units_per_em`, at
 /// `scale` pixels per font unit against `style`'s zones and standard stem
 /// height, pushing the stems it places onto `stems`. O(p log p).
@@ -858,20 +822,13 @@ pub fn fit(
     scratch: &mut Scratch,
     stems: &mut Vec<[f32; 2]>,
 ) {
-    let reach = units_per_em / 40.0;
-    let zoned = |y: f32| {
-        style.zones.iter().any(|zone| {
-            let low = zone.reference.min(zone.overshoot) - reach;
-            let high = zone.reference.max(zone.overshoot) + reach;
-            (low..=high).contains(&y)
-        })
-    };
+    let zoned = |y: f32| style.reaches(y);
     analyse(points, units_per_em, LEVEL_PIXELS / scale, &zoned, scratch);
     let standard = style.standard;
     let threshold = (0.25 / scale).min(standard.map_or(f32::MAX, |s| s / scale / 4.0));
     edges(scratch, threshold);
     for edge in &mut scratch.edges {
-        edge.blue = blue(edge, style, reach);
+        edge.blue = style.place(edge.pos, edge.dir > 0, edge.round);
         edge.tip &= edge.blue.is_none();
         edge.fitted = edge.pos * scale;
     }
