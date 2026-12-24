@@ -275,7 +275,7 @@ impl<'a> Walk<'a> {
                 if first == after {
                     let ordered = rank >= last || rank == 0;
                     let mut composite = None;
-                    if ordered && composed && fate.second() && (last == 0 || last < rank) {
+                    if composed && fate.second() && (last == 0 || last < rank) {
                         let starter = self.starter(&mut starter, &mut start);
                         composite = compose(before(starter, rank), self.char(at));
                     }
@@ -308,9 +308,7 @@ impl<'a> Walk<'a> {
                 (start, written, end) = (at, self.edit.copy(at), next);
                 if fate.0 == data::HANGUL {
                     // Marks after them are put in order by themselves.
-                    next = self.syllables(at);
-                    (last, end) = (0, next);
-                    (start, written) = (next, self.edit.copy(next));
+                    (next, end) = (self.syllables(at), usize::MAX);
                     continue;
                 }
                 // Its parts are its form, unless what follows joins them.
@@ -446,17 +444,17 @@ fn compose_all(chars: &mut Vec<(u32, char)>) {
     // The last starter kept, and the rank of the last character kept: the
     // starter's 0, or that of a mark after it, which blocks composition with it
     // for a rank up to its own.
-    let (mut kept, mut starter, mut last) = (0, None, 0);
+    let (mut kept, mut starter, mut last) = (0, None::<usize>, 0);
     for read in 0..chars.len() {
         let (rank, c) = chars[read];
         if let Some(at) = starter.filter(|_| last == 0 || last < rank)
-            && let Some(composite) = compose(chars[at as usize].1, c)
+            && let Some(composite) = compose(chars[at].1, c)
         {
-            chars[at as usize].1 = composite;
+            chars[at].1 = composite;
             continue;
         }
         if rank == 0 {
-            starter = Some(kept as u32);
+            starter = Some(kept);
         }
         last = rank;
         chars[kept] = (rank, c);
