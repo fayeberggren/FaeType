@@ -150,6 +150,25 @@ fn runs_are_what_the_rules_give_one_after_another() {
 }
 
 #[test]
+fn a_separator_ends_what_is_open_before_it() {
+    for text in [
+        "(\u{5D0}\n)a",
+        "a(1\n\u{5D0})1",
+        "(\u{2067}a\n\u{2069})\u{5D0}",
+        "\u{202B}[a\u{2029}](a)",
+    ] {
+        for level in [Some(0), Some(1)] {
+            let parts = paragraphs(text).flat_map(|part| line_levels(&text[part], level));
+            assert_eq!(
+                line_levels(text, level),
+                parts.collect::<Vec<_>>(),
+                "{text:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn isolates_and_brackets_past_the_deepest_level_cost_no_more_than_their_own() {
     // Asking all the text behind each would take 10^10 steps.
     for part in [

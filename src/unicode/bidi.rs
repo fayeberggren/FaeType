@@ -694,6 +694,10 @@ fn pairs(
     while let Some((place, next)) = Place::read(text.as_bytes(), at) {
         let start = std::mem::replace(&mut at, next);
         let class = place.class().bidi();
+        if class == B {
+            // X8: it ends every sequence.
+            break;
+        }
         if isolates > 0 {
             match class {
                 LRI | RLI | FSI => isolates += 1,
