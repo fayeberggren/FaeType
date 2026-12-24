@@ -145,7 +145,7 @@ are `F`.
 | Nested lookups | 32 levels | The call does nothing, and the run goes on (N9) |
 | Syllable | 128 characters | It ends there, and the next one begins |
 | Bytes checked in `kern` or `morx` | 44 for each byte of the table and 10.000 more | `kern` does not count, and of `morx` no further subtable |
-| Subtables that a recipe takes in from `GSUB` or `GPOS` | 1 for every 8 bytes of the table and 500 more | A lookup past it does nothing |
+| Subtables that a recipe takes in from `GSUB` or `GPOS` | 1 for every 8 bytes of the table and 500 more, but 32.768 at most. No font is known to have more than 5.838 | A lookup past it does nothing |
 | Conditions asked of `FeatureVariations` | 1 for every 2 bytes of the table and 500 more | No record holds |
 
 The run's characters are those that the caller gave, without the context. At the

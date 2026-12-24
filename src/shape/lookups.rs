@@ -35,9 +35,11 @@ impl Checked {
 impl<'a> Layout<'a> {
     /// How many subtables are read in advance at most, so that lookups which share
     /// their bytes can't cost more than the table has: 1 for 8 bytes, as none is
-    /// smaller, and 500 more.
+    /// smaller, and 500 more. Of a large table 32.768, so that what is read of both
+    /// tables fits what a face may keep ([`super::run::BYTES`]) and isn't read again
+    /// at each run. No font is known to have more than 5.838.
     pub fn room(self) -> usize {
-        self.data.len() / 8 + 500
+        (self.data.len() / 8 + 500).min(1 << 15)
     }
 
     /// Where the lookup list stands, and the offsets in it.

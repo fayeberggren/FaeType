@@ -1818,6 +1818,29 @@ mod tests {
     }
 
     #[test]
+    fn a_recipe_takes_in_a_bounded_number_of_subtables() {
+        // Two lookups that share their bytes, `count` times one subtable, and one
+        // of a single subtable behind them.
+        let recipe = |count: u16| {
+            let systems: &Systems = &[(b"DFLT", b"dflt", None, &[0])];
+            let mut gsub = layout(systems, &[(b"liga", &[0, 1, 2])], &[], &[]);
+            gsub.truncate(gsub.len() - 2);
+            let subtable = [1, 6, 0, 1, 1, 1];
+            gsub.extend(numbers(&[3, 28, 28, 8, 1, 0, 1, 8]));
+            gsub.extend(numbers(&subtable));
+            gsub.extend(numbers(&[1, 0, count]));
+            gsub.extend(numbers(&vec![6 + 2 * count; count.into()]));
+            gsub.extend(numbers(&subtable));
+            gsub.resize(1 << 20, 0);
+            open(vec![(b"GSUB", gsub)]).latin("")
+        };
+        assert_eq!(recipe(16_383).entries.len(), 3);
+        let full = recipe(16_384);
+        assert_eq!((full.entries.len(), full.subtables.len()), (2, 32_768));
+        assert!(2 * full.bytes() < super::super::run::BYTES);
+    }
+
+    #[test]
     fn a_recipe_of_a_hostile_font_ends() {
         // 200 features that all have one table, of 2.100 lookups.
         let named: Vec<u16> = (0..2100).collect();

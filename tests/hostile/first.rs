@@ -65,7 +65,7 @@ fn lookups_that_share_their_bytes() {
     ];
     for (name, tables, lookup) in cases {
         let font = |lookups| font(&[tables(lookups, vec![lookup.clone(); lookups])]);
-        assert_eq!(bounded(name, [2_000, 4_000], "a", font), [A], "{name}");
+        assert_eq!(bounded(name, [250, 500], "a", font), [A], "{name}");
     }
 }
 
