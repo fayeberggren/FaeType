@@ -2507,10 +2507,10 @@ fn a_picture_whose_filters_pass_the_memory_draws_in_parts() {
     (tall.region, tall.primitives[0].subregion) = (region, region);
     let ops = [filtered(tall), alone[0].clone(), Op::Pop];
     assert_eq!(parts(&ops, area(8, 4096)), Ok(1));
-    // The whole counts what it read, and each half too, to count and to draw.
+    // The whole counts what it read, and each half too.
     let mut surface = Surface::new(&nested, square, Space::Srgb, SIZE);
     let mut halved = unlimited();
-    halved.spent = 5 * plan::reading(&nested);
+    halved.spent = 3 * plan::reading(&nested);
     for part in surface.area.halves() {
         Plan::new(&nested, &surface, part, 0, &mut halved).unwrap();
     }
@@ -2523,7 +2523,7 @@ fn a_picture_whose_filters_pass_the_memory_draws_in_parts() {
     let (mut emit, images) = (|_: &Plane<Block>| drawn += 1, &mut Images::default());
     let refused = surface.run(&nested, &mut taken, Some((&mut emit, images)));
     assert_eq!((refused, drawn), (Err(Error::Work), 0));
-    assert_eq!(taken, before + 5 * plan::reading(&nested));
+    assert_eq!(taken, before + 3 * plan::reading(&nested));
     // Images too large in any part stop it.
     surface.images.drawn = image_memory(SIZE) + MEMORY + 1;
     assert_eq!(surface.run(&nested, &mut 0, None), Err(Error::Memory));

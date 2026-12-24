@@ -717,84 +717,90 @@ impl Surface {
     /// Runs `ops`, adding the pixel operations they take to `spent`, and gives
     /// `output` each band of its pixels, top to bottom, with the images it draws
     /// them from, or, without it, only counts. It fails before any of them
-    /// draws, and then adds those that reading them took. Where the encoded
-    /// images pass what they may take beside [`MEMORY`], it counts first whether
-    /// all of them fit, then whether they do taking turns, and else leaves out
-    /// those that have no room. O(as for [`execute`]), or O(k (n + p + l + f)) to
-    /// count k parts of n ops with p points, l lines and filters of f inputs.
+    /// draws ([`Self::parts`]). Where the encoded images pass what they may take
+    /// beside [`MEMORY`], all of them are held if they fit, else they take
+    /// turns, and else those that have no room are left out. O(as for
+    /// [`execute`]), or O(k (n + p + l + f)) to count k parts of n ops with p
+    /// points, l lines and filters of f inputs.
     fn run(&self, ops: &[Op], spent: &mut u64, output: Option<Output>) -> Result<(), Error> {
+        let (before, encoded) = (*spent, self.images.encoded);
+        let beside = image_memory(self.size).saturating_sub(self.images.drawn);
+        let mut held = encoded;
+        let mut parts = self.parts(ops, held, spent);
+        for fewer in [self.images.largest.max(beside), beside] {
+            if held > fewer && matches!(parts, Err(Error::Memory)) {
+                (held, *spent) = (fewer, before);
+                parts = self.parts(ops, held, spent);
+            }
+        }
+        let (parts, first) = parts?;
+        let Some((emit, images)) = output else {
+            return Ok(());
+        };
+        let mut first = Some(first);
+        for part in parts {
+            let plan = match first.take() {
+                Some(plan) => plan,
+                None => {
+                    let mut counted = Canvas {
+                        limit: u64::MAX,
+                        ..Canvas::default()
+                    };
+                    Plan::new(ops, self, part, held, &mut counted)?
+                }
+            };
+            // Parts that decode the same images again share the work left by
+            // their rows, so that each draws the same ones.
+            let work = images.work.left();
+            let below = (self.area.y1 - part.y1) as u64;
+            let rows = below + part.height() as u64;
+            let turns = held < encoded;
+            let later = if turns { work * below / rows.max(1) } else { 0 };
+            images.work.reserve(later);
+            let drawn = draw(&plan, self.space, images, emit);
+            images.work.release(later);
+            drawn?;
+        }
+        Ok(())
+    }
+
+    /// The parts that `ops` draw in, top to bottom, with room for `held` bytes
+    /// of encoded images, and the first one's plan: all rows or, while
+    /// [`MEMORY`] does not hold what drawing them takes, halves of them. Adds to
+    /// `spent` the pixel operations of all, or, where one passes a limit, only
+    /// those of reading the ops for each planned ([`plan::reading`]). O(as for
+    /// [`Self::run`] to count).
+    fn parts<'a>(
+        &self,
+        ops: &'a [Op],
+        held: u64,
+        spent: &mut u64,
+    ) -> Result<(Vec<Bounds>, Plan<'a>), Error> {
+        let reading = plan::reading(ops);
         let mut canvas = Canvas {
             spent: *spent,
             limit: max_work(self.size),
             ..Canvas::default()
         };
-        let beside = image_memory(self.size).saturating_sub(self.images.drawn);
-        let mut held = self.images.encoded;
-        let whole = vec![(self.area, MAX_HALVINGS)];
-        for fewer in [self.images.largest.max(beside), beside] {
-            let before = canvas.spent;
-            if held > fewer
-                && self.parts(ops, held, whole.clone(), &mut canvas, None) == Err(Error::Memory)
-            {
-                held = fewer;
-            }
-            canvas.spent = before;
-        }
-        let result = self.parts(ops, held, whole, &mut canvas, output);
-        *spent = match result {
-            Ok(()) => canvas.spent,
-            Err(_) => *spent + canvas.read,
-        };
-        result
-    }
-
-    /// [`Self::run`] with room for `held` bytes of encoded images, over the rows
-    /// `left`, the last first, or, while [`MEMORY`] does not hold what drawing
-    /// them takes, in halves, as often as each has left. All halves of the
-    /// whole count before the first draws, so that none does where one passes a
-    /// limit. Reading the ops counts each time ([`plan::reading`]).
-    fn parts(
-        &self,
-        ops: &[Op],
-        held: u64,
-        mut left: Vec<(Bounds, u32)>,
-        canvas: &mut Canvas,
-        mut output: Option<Output>,
-    ) -> Result<(), Error> {
-        let reading = plan::reading(ops);
+        let (mut parts, mut first) = (Vec::new(), None);
+        let mut left = vec![(self.area, MAX_HALVINGS)];
         while let Some((part, halvings)) = left.pop() {
-            let whole = halvings == MAX_HALVINGS;
-            let reading = if whole { reading } else { 2 * reading };
             canvas.spend(reading)?;
-            canvas.read += reading;
+            *spent += reading;
             let before = canvas.spent;
-            let plan = match Plan::new(ops, self, part, held, canvas) {
+            match Plan::new(ops, self, part, held, &mut canvas) {
                 Err(Error::Memory) if halvings > 0 && part.height() > 1 => {
                     canvas.spent = before;
                     let [top, bottom] = part.halves();
                     left.extend([bottom, top].map(|half| (half, halvings - 1)));
-                    if whole && output.is_some() {
-                        self.parts(ops, held, left.clone(), canvas, None)?;
-                        canvas.spent = before;
-                    }
-                    continue;
                 }
-                plan => plan?,
-            };
-            if let Some((emit, images)) = &mut output {
-                // Parts that decode the same images again share the work left
-                // by their rows, so that each draws the same ones.
-                let work = images.work.left();
-                let below = (self.area.y1 - part.y1) as u64;
-                let rows = below + part.height() as u64;
-                let turns = held < self.images.encoded;
-                let later = if turns { work * below / rows.max(1) } else { 0 };
-                images.work.reserve(later);
-                let drawn = draw(&plan, self.space, images, emit);
-                images.work.release(later);
-                drawn?;
+                plan => {
+                    first.get_or_insert(plan?);
+                    parts.push(part);
+                }
             }
         }
-        Ok(())
+        *spent = canvas.spent;
+        Ok((parts, first.expect("a part at least")))
     }
 }

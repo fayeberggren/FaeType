@@ -2945,11 +2945,10 @@ would, bit for bit.
 - Each part reads all the operations and makes every line again. It resolves,
   shades, and composites only its own rows, and the rows that a blur reads
   around them.
+- Each part counts reading the operations, and so does each that is halved.
 - All parts are planned before the first draws, which counts all that each takes.
-  So a picture that passes a limit draws nothing, and takes only reading the
-  operations of it.
-- The whole counts reading the operations once, and each part twice, to plan it
-  and to draw it. So does each part that is halved.
+  So a picture that passes a limit draws nothing, and counts only reading the
+  operations for each part planned.
 - A picture that does not fit in 64 parts is abandoned, such as one whose blur is
   so wide that the rows around a part take all of the memory. Embedded images
   that have no room beside the layers are left out before that.

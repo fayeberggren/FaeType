@@ -17,8 +17,6 @@ pub(super) struct Canvas {
     /// ([`max_work`](super::max_work)).
     pub spent: u64,
     pub limit: u64,
-    /// Those of `spent` taken by reading the ops ([`reading`](super::plan::reading)).
-    pub read: u64,
     /// Whether planes hold values, to draw, or only count.
     pub draws: bool,
 }
