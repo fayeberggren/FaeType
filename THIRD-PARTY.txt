@@ -1,4 +1,4 @@
-FæType includes data and code from the projects below, each under its
+FæType includes data from the projects below, each under its
 notice.
 
 ================================================================================
