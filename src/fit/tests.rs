@@ -473,6 +473,42 @@ fn leaves_an_analysed_outline_that_is_not_finite_alone() {
 }
 
 #[test]
+fn leaves_an_outline_alone_at_a_scale_without_a_grid() {
+    let hints = Hints {
+        stems: vec![Stem {
+            horizontal: true,
+            position: 10.0,
+            width: 55.0,
+        }],
+        masks: Vec::new(),
+    };
+    let outline = rectangles(&[(0.0, 10.0, 300.0, 65.0)]);
+    let (blues, style, mut scratch) =
+        (Blues::default(), ScaledStyle::default(), Scratch::default());
+    for scale in [0.0, -0.01, f32::NAN, f32::INFINITY] {
+        // The stems of a fit before are gone too.
+        by_outline(&mut outline.clone(), 1000.0, &style, 0.016, &mut scratch);
+        assert_eq!(scratch.stems().len(), 1);
+        let (mut commands, mut kept) = (outline.clone(), hints.clone());
+        assert!(!by_hints(
+            &mut commands,
+            &mut kept,
+            &blues,
+            scale,
+            &mut scratch
+        ));
+        assert!(scratch.stems().is_empty());
+        by_outline(&mut commands, 1000.0, &style, scale, &mut scratch);
+        assert!(scratch.stems().is_empty());
+        assert_eq!(
+            (commands, kept),
+            (outline.clone(), hints.clone()),
+            "{scale}"
+        );
+    }
+}
+
+#[test]
 fn fits_stems_past_the_range_of_pixels_without_a_panic() {
     // The lower edge lies at −∞ pixels and the stem is ∞ wide, so the upper
     // edge's place is not a number.

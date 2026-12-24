@@ -107,11 +107,16 @@ impl Scratch {
     }
 }
 
+/// Whether there is a grid to fit to at `scale` pixels per font unit. O(1).
+fn fits_at(scale: f32) -> bool {
+    scale.is_finite() && scale > 0.0
+}
+
 /// Fits `commands`, a CFF or CFF2 glyph in font units, at `scale` pixels per
 /// font unit by its stem `hints`, against the alignment zones `blues` of its
 /// Private DICT, and rewrites those hints to their fitted positions. `false`,
-/// with nothing changed, where none is horizontal. Only y coordinates change.
-/// O(as for [`hinted::fit`]).
+/// with nothing changed, where none is horizontal or `scale` is not a finite
+/// one above 0. Only y coordinates change. O(as for [`hinted::fit`]).
 pub fn by_hints(
     commands: &mut [Command],
     hints: &mut Hints,
@@ -121,13 +126,14 @@ pub fn by_hints(
 ) -> bool {
     let Scratch { hinted, stems, .. } = scratch;
     stems.clear();
-    hinted::fit(commands, hints, blues, scale, hinted, stems)
+    fits_at(scale) && hinted::fit(commands, hints, blues, scale, hinted, stems)
 }
 
 /// Fits `commands`, an outline in font units of a face of `units_per_em`, at
 /// `scale` pixels per font unit by analysing it against `style`, its
 /// script's at that size. An outline that has a coordinate that is not finite
-/// stays as it is. Only y coordinates change. O(as for [`autofit::fit`]).
+/// stays as it is, as any does where `scale` is not a finite one above 0. Only
+/// y coordinates change. O(as for [`autofit::fit`]).
 pub fn by_outline(
     commands: &mut [Command],
     units_per_em: f32,
@@ -142,6 +148,9 @@ pub fn by_outline(
         ..
     } = scratch;
     stems.clear();
+    if !fits_at(scale) {
+        return;
+    }
     points.load(commands);
     if autofit::fit(points, units_per_em, style, scale, autofit, stems) {
         points.store(commands);

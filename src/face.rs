@@ -1514,7 +1514,7 @@ impl FaceInstance {
         }
         let (face, globals) = (&self.0.face, self.fit_globals());
         let scale = size / globals.units_per_em();
-        if out.len() == start || !(scale.is_finite() && scale > 0.0) {
+        if out.len() == start {
             scratch.fit.clear();
             return Ok(());
         }
