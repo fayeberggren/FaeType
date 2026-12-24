@@ -2815,6 +2815,10 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
     // A fill charges the points it samples and twice its union's work.
     let filled = work(r#"<path d="M0 0H10V10H0Z M2 2H8V8H2Z"/>"#);
     assert!((10..1000).contains(&filled), "{filled}");
+    // What a shape fills outside the picture takes no work beyond that: here
+    // 2.000 waves that reach 10⁴ px to the right.
+    let waves = work(&format!(r#"<path d="M0 0{}H0"/>"#, "l5 9V0".repeat(2000)));
+    assert!((4000..4100).contains(&waves), "{waves}");
 }
 
 /// `open` `depth` times around a rect, then `close` as often, after

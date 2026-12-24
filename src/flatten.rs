@@ -91,6 +91,67 @@ impl Polygons {
         }
         Some([least[0], least[1], !least[2], !least[3]])
     }
+
+    /// Moves what lies outside `[x0, y0, x1, y1]` to the nearest place on its
+    /// sides, each line first cut where it crosses one: as for the coordinate
+    /// limit (`limit`), the windings inside stay as they were. O(p) for p
+    /// points.
+    pub(crate) fn clamp(&mut self, sides: [i32; 4]) {
+        let [x0, y0, x1, y1] = sides;
+        // A bit for each side that a point lies beyond.
+        let beyond = |[x, y]: [i32; 2]| [x < x0, y < y0, x > x1, y > y1];
+        let bits = |point| (beyond(point).iter()).fold(0, |bits, &out| 2 * bits + u32::from(out));
+        let corners = self.bounds().map(|[x0, y0, x1, y1]| [[x0, y0], [x1, y1]]);
+        if corners.is_none_or(|corners| corners.map(bits) == [0; 2]) {
+            return;
+        }
+        let whole = std::mem::take(self);
+        let points = &mut self.points;
+        for contour in whole.contours() {
+            let start = points.len();
+            let mut from = contour.last().map_or([0; 2], |&last| last);
+            let mut was = bits(from);
+            for &to in contour {
+                let is = bits(to);
+                let mut cuts = [(0.0, to); 5];
+                let mut count = 0;
+                // A line beyond one side stays there.
+                if was | is != 0 && was & is == 0 {
+                    for (axis, side) in [0, 1, 0, 1].into_iter().zip(sides) {
+                        let [a, b] = [from, to].map(|p| f64::from(p[axis]) - f64::from(side));
+                        if a * b < 0.0 {
+                            let [c, d] = [from, to].map(|p| f64::from(p[1 - axis]));
+                            let along = a / (a - b);
+                            let mut at = [side; 2];
+                            at[1 - axis] = (c + along * (d - c)).round() as i32;
+                            cuts[count] = (along, at);
+                            count += 1;
+                        }
+                    }
+                    cuts[..count].sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                    cuts[count] = (1.0, to);
+                }
+                for &(_, [x, y]) in &cuts[..=count] {
+                    let point = [x.clamp(x0, x1), y.clamp(y0, y1)];
+                    // Of places along one side only the first and last count.
+                    if let [.., a, b] = points[start..]
+                        && (0..4).any(|i| [a, b, point].iter().all(|p| p[i % 2] == sides[i]))
+                    {
+                        points.pop();
+                    }
+                    if points[start..].last() != Some(&point) {
+                        points.push(point);
+                    }
+                }
+                (from, was) = (to, is);
+            }
+            if points.len() < start + 3 {
+                points.truncate(start);
+            } else {
+                self.ends.push(points.len());
+            }
+        }
+    }
 }
 
 /// Appends `commands`, in device pixels, to `out` as polygons. O(c + n)

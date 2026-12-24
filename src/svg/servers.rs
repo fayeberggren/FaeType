@@ -383,10 +383,12 @@ impl Compiler<'_> {
         let ([left, right], [top, bottom]) = (columns.of_tile(), rows.of_tile());
         if near && (right - left) * (bottom - top) <= 4.0 * columns.pixels * rows.pixels {
             shared = Some(
-                self.tile(node, opacity, state, [left, top, right, bottom])?
+                self.tile(node, opacity, state, [left, top, right, bottom], false)?
                     .0,
             );
         }
+        let several = [columns, rows].map(|w| w.tiles().nth(1).is_some());
+        let parted = near && several != [false; 2];
         for (y, [top, bottom]) in rows.tiles() {
             for (x, [left, right]) in columns.tiles() {
                 // Where the tile's corner lies as it draws, and the part.
@@ -402,7 +404,8 @@ impl Compiler<'_> {
                             transform: multiply(&[1.0, 0.0, 0.0, 1.0, cx, cy], &state.transform),
                             ..*state
                         };
-                        self.tile(node, opacity, &at, [x0, y0, x0 + width, y0 + height])?
+                        let area = [x0, y0, x0 + width, y0 + height];
+                        self.tile(node, opacity, &at, area, parted)?
                     }
                 };
                 let area = Raster {
@@ -420,7 +423,8 @@ impl Compiler<'_> {
     }
 
     /// The ops of the children of `node`, drawn at `opacity` under `state`
-    /// over the pixels `area`, and whether they draw no others
+    /// over the pixels `area`, and over other parts of the tile if `parted`
+    /// ([`Compiler::parted`]), and whether they draw no other pixels
     /// ([`Compiler::cut`]). O(the children's compilation).
     fn tile(
         &mut self,
@@ -428,6 +432,7 @@ impl Compiler<'_> {
         opacity: f32,
         state: &State,
         area: [f64; 4],
+        parted: bool,
     ) -> Result<(Vec<Op>, bool), Error> {
         let style = self.tree_style(node);
         let children = |c: &mut Self| {
@@ -445,7 +450,7 @@ impl Compiler<'_> {
             }
             Ok(())
         };
-        let outer = self.narrow(Some(area));
+        let outer = self.narrow(Some(area), parted);
         let (ops, ()) = self.separately(children)?;
         Ok((ops, self.widen(outer)))
     }

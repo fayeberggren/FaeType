@@ -327,6 +327,71 @@ mod tests {
     }
 
     #[test]
+    fn polygons_clamped_to_sides_keep_the_windings_inside() {
+        let mut next = stream();
+        let sides = [-700, -300, 500, 900];
+        let mut compared = 0;
+        for i in 0..600 {
+            let size = f64::from(1u32 << (9 + i % 21));
+            let mut whole = Polygons::default();
+            for contour in 0..1 + i % 3 {
+                let count = 3 + (i + contour) % 6;
+                let points = (0..count).map(|_| [size * next(), size * next()].map(|v| v as i32));
+                whole.points.extend(points);
+                whole.ends.push(whole.points.len());
+            }
+            let mut clamped = whole.clone();
+            clamped.clamp(sides);
+            for &[x, y] in &clamped.points {
+                assert!(sides[0] <= x && x <= sides[2] && sides[1] <= y && y <= sides[3]);
+            }
+            let windings = |polygons: &Polygons, q| {
+                let contours = polygons.contours();
+                contours.fold((0, f64::MAX), |(turns, nearest), contour| {
+                    let points: Vec<_> = contour.iter().map(|p| p.map(f64::from)).collect();
+                    let (more, near) = winding(&points, q);
+                    (turns + more, nearest.min(near))
+                })
+            };
+            for _ in 0..16 {
+                let q = [600.0 * next() - 100.0, 600.0 * next() + 300.0];
+                let (turns, nearest) = windings(&whole, q);
+                if nearest > 1.0 {
+                    assert_eq!(windings(&clamped, q).0, turns, "{whole:?} at {q:?}");
+                    compared += 1;
+                }
+            }
+        }
+        assert!(compared > 9000, "{compared}");
+    }
+
+    #[test]
+    fn a_clamped_polygon_keeps_no_more_of_what_lies_outside_than_it_needs() {
+        let clamped = |contours: &[&[[i32; 2]]]| {
+            let mut polygons = Polygons::default();
+            for contour in contours {
+                polygons.points.extend_from_slice(contour);
+                polygons.ends.push(polygons.points.len());
+            }
+            polygons.clamp([0, 0, 10, 10]);
+            polygons
+        };
+        // One within the sides stays as it is, and one beside them goes.
+        let within = [[0, 0], [10, 3], [4, 10]];
+        let beside: Vec<_> = (0..99).map(|i| [20 + i % 2, i]).collect();
+        let both = clamped(&[&within, &beside]);
+        assert_eq!((&both.points[..], &both.ends[..]), (&within[..], &[3][..]));
+        // Of one that wriggles up on the left and down on the right the sides
+        // are left.
+        let up = (-50..50).map(|i| [-20 - i % 2, i]);
+        let down = (-50..50).rev().map(|i| [20 + i % 2, i]);
+        let around: Vec<_> = up.chain(down).collect();
+        let around = clamped(&[&around]);
+        assert_eq!(around.bounds(), Some([0, 0, 10, 10]));
+        assert!(around.points.len() <= 6, "{around:?}");
+    }
+
+    #[test]
     fn curves_past_the_limit_keep_their_course_inside_it() {
         let mut next = stream();
         let mut compared = 0;

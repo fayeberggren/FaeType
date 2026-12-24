@@ -214,6 +214,9 @@ pub(super) struct Compiler<'a> {
     /// Whether an image the ops compiled now draw holds only what `area`
     /// shows of it, so that they draw no other pixels.
     pub cut: bool,
+    /// Whether the ops compiled now may draw more parts of a pattern's tile
+    /// than `area`, so that their shapes keep what lies outside it.
+    pub parted: bool,
     /// The size the picture draws at, whose fill-work and picture limits
     /// its pattern tiles and filtered images take too
     /// ([`paint::max_fill_work`], [`paint::max_work`]).
@@ -488,11 +491,12 @@ struct FilteredImage {
     outer: Outer,
 }
 
-/// [`Compiler::area`] and [`Compiler::cut`] outside content that draws into
-/// pixels of its own.
+/// [`Compiler::area`], [`Compiler::cut`], and [`Compiler::parted`] outside
+/// content that draws into pixels of its own.
 pub(super) struct Outer {
     area: Option<[f64; 4]>,
     cut: bool,
+    parted: bool,
 }
 
 /// A viewport's clip, opened around its children.
@@ -545,6 +549,7 @@ impl<'a> Compiler<'a> {
             work: 0,
             area,
             cut: false,
+            parted: false,
             size,
             styles: HashMap::with_hasher(seed),
             bboxes: HashMap::with_hasher(seed),
@@ -967,7 +972,7 @@ impl<'a> Compiler<'a> {
             return Err(Error::Limit("compiled size"));
         };
         self.spend(sampled as u64)?;
-        self.filled(&polygons, rule)
+        self.filled(polygons, rule)
     }
 
     /// The stroke of `commands`, in user space, under `state`; `None` when it
@@ -985,7 +990,7 @@ impl<'a> Compiler<'a> {
         let stroker = &mut self.stroker;
         let work = stroker.polygons(commands, style, m, scale, flatten::TOLERANCE, out);
         self.spend(work.saturating_mul(STROKE_UNIT))?;
-        self.filled(&polygons, FillRule::NonZero)
+        self.filled(polygons, FillRule::NonZero)
     }
 
     /// What `polygons` fill under `rule`, and the pixels they reach over;
@@ -993,14 +998,17 @@ impl<'a> Compiler<'a> {
     /// charged. O(as for [`Shape::unite`]).
     fn filled(
         &mut self,
-        polygons: &Polygons,
+        mut polygons: Polygons,
         rule: FillRule,
     ) -> Result<Option<(Shape, [f64; 4])>, Error> {
         let Some(extent) = polygons.bounds().and_then(|b| device_extent(&b)) else {
             return Ok(None);
         };
+        if let Some(area) = self.area.filter(|_| !self.parted) {
+            polygons.clamp(area.map(|v| (v * f64::from(UNIT)) as i32));
+        }
         let room = self.room();
-        let mut shape = Shape::new(polygons, rule, room);
+        let mut shape = Shape::new(&polygons, rule, room);
         let work = paint::unite(&mut shape, &mut self.union, self.size, room);
         self.spend(work)?;
         self.charge(shape.bytes())?;
@@ -1413,7 +1421,7 @@ impl<'a> Compiler<'a> {
         }
         Ok(Some(Filtering {
             filters,
-            outer: self.narrow(area),
+            outer: self.narrow(area, self.parted),
             image,
         }))
     }
@@ -1455,7 +1463,7 @@ impl<'a> Compiler<'a> {
             shown,
             ops: std::mem::take(&mut self.ops),
             drawn_bytes: self.drawn_bytes,
-            outer: self.narrow(Some(shown.map(f64::from))),
+            outer: self.narrow(Some(shown.map(f64::from)), false),
         })
     }
 
@@ -1496,12 +1504,13 @@ impl<'a> Compiler<'a> {
         Ok(extent)
     }
 
-    /// Begins content that draws into the pixels `area`, until
-    /// [`Self::widen`]. O(1).
-    pub fn narrow(&mut self, area: Option<[f64; 4]>) -> Outer {
+    /// Begins content that draws into the pixels `area`, and into more if
+    /// `parted` ([`Self::parted`]), until [`Self::widen`]. O(1).
+    pub fn narrow(&mut self, area: Option<[f64; 4]>, parted: bool) -> Outer {
         Outer {
             area: std::mem::replace(&mut self.area, area),
             cut: std::mem::take(&mut self.cut),
+            parted: std::mem::replace(&mut self.parted, parted),
         }
     }
 
@@ -1509,6 +1518,7 @@ impl<'a> Compiler<'a> {
     /// other pixels than its area's ([`Self::cut`]). O(1).
     pub fn widen(&mut self, outer: Outer) -> bool {
         self.area = outer.area;
+        self.parted = outer.parted;
         std::mem::replace(&mut self.cut, outer.cut)
     }
 

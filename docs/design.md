@@ -2618,7 +2618,11 @@ a figure.
 **Pictures** draw their fills and clips the same way. A COLR glyph's union is
 found again each time the picture uses the glyph. A rectangle, such as a clip
 box, draws from its own lines. Their unions have an eighth of the paint fill
-limit. Each unit counts for 2 [pixel operations](#limits-of-a-picture).
+limit. Each unit counts for 2 [pixel operations](#limits-of-a-picture). What an
+SVG fill or stroke has outside the pixels it draws into first moves to the
+nearest place on their sides (`Polygons::clamp`), so a small part of a large
+document takes no union of the rest. Only the shapes of a pattern's tile that
+draw several parts of it stay whole.
 
 ### SIMD kernels
 
