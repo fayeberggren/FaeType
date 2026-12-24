@@ -13,12 +13,18 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
+use super::shape::charge;
 use crate::container::Sfnt;
 use crate::tables::{Result, TRUNCATED, Tag, u16_at, u32_at};
 
 /// The most offsets and counts read of a table, several times those of the
 /// largest `GPOS` of real fonts.
 const MAX_STEPS: usize = 1 << 24;
+
+/// The offsets and counts read, and the bytes copied, that a unit of the
+/// decoders' work ([`crate::outline::Work`]) stands for, measured.
+const STEPS: u64 = 2;
+const COPIED: u64 = 64;
 
 /// Where `GDEF` has the offsets of its list of the points that anchors use,
 /// and of its list of ligature carets.
@@ -34,9 +40,10 @@ const APPLE: [(&[u8; 4], u16); 3] = [(b"bsln", 2), (b"lcar", 1), (b"opbd", 1)];
 /// format 1, which has the same fields before the point, in its place. The other
 /// tables that give a place by a point alone go. Of `GDEF` its lists of ligature
 /// carets and of the points that anchors use go, of which the latter gives no
-/// place, and of `kerx` its subtables that name points or tuples. O(b) for the b
-/// bytes of its tables.
-pub fn forget(face: &mut Sfnt) -> bool {
+/// place, and of `kerx` its subtables that name points or tuples. It takes from
+/// `work` for the offsets it follows. O(b + n) for the b bytes of its tables and
+/// the n offsets, at most [`MAX_STEPS`] a table.
+pub fn forget(face: &mut Sfnt, work: &mut u64) -> Result<bool> {
     let mut lost = false;
     for (tag, first) in APPLE {
         let tag = Tag::new(tag);
@@ -47,11 +54,12 @@ pub fn forget(face: &mut Sfnt) -> bool {
         }
     }
     let kerx = Tag::new(b"kerx");
-    if let Some(table) = face.tables.get(&kerx)
-        && let Ok(Some(rest)) = without_outlines(table)
-    {
-        face.tables.insert(kerx, rest.into());
-        lost = true;
+    if let Some(table) = face.tables.get(&kerx) {
+        charge(work, table.len() as u64 / COPIED)?;
+        if let Ok(Some(rest)) = without_outlines(table) {
+            face.tables.insert(kerx, rest.into());
+            lost = true;
+        }
     }
     let [gpos, gdef] = [Tag::new(b"GPOS"), Tag::new(b"GDEF")];
     if let Some(table) = face.tables.get_mut(&gdef)
@@ -73,7 +81,8 @@ pub fn forget(face: &mut Sfnt) -> bool {
             _ if tag == gdef => walk.carets(),
             _ => walk.coordinates(),
         };
-        let found = walk.found;
+        let (found, steps) = (walk.found, MAX_STEPS - walk.left);
+        charge(work, steps as u64 / STEPS)?;
         if found.is_empty() {
             continue;
         }
@@ -87,7 +96,7 @@ pub fn forget(face: &mut Sfnt) -> bool {
             }
         }
     }
-    lost
+    Ok(lost)
 }
 
 /// `kerx` without the subtables that name points or tuples of the outlines: of
@@ -277,7 +286,7 @@ mod tests {
             version: 0,
             tables: [(tag, Cow::Owned(table))].into(),
         };
-        let lost = forget(&mut face);
+        let lost = forget(&mut face, &mut { u64::MAX }).unwrap();
         (
             face.tables.remove(&tag).unwrap_or_default().into_owned(),
             lost,
@@ -312,6 +321,14 @@ mod tests {
     fn anchors_keep_their_places_without_their_points() {
         assert_eq!(forgotten(b"GPOS", gpos(2)), (gpos(1), false));
         assert_eq!(forgotten(b"GPOS", gpos(3)), (gpos(3), false));
+    }
+
+    #[test]
+    fn a_walk_takes_work_for_what_it_reads() {
+        let tables = [(Tag::new(b"GPOS"), Cow::Owned(gpos(2)))].into();
+        let (mut face, mut work) = (Sfnt { version: 0, tables }, 1000);
+        forget(&mut face, &mut work).unwrap();
+        assert!((950..990).contains(&work), "{work}");
     }
 
     #[test]

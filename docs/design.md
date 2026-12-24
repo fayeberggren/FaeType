@@ -657,12 +657,14 @@ one component, as TrueType stores those once: 952 of Bitcount's 1.044 glyphs and
 but still with the weight and the other axes. A font whose regions pass the
 65.535 bytes that `CFF2` has for them is refused.
 
-**Hostile fonts.** Reading, the overlap test, fitting curves, and drawing
-charstrings take from one budget for the whole file: 2³⁰ units of decoder work
-and 2⁸ for each of its bytes, 2³² at most. A unit is 40 to 100 instructions. Of
-the fonts tried, Handjet takes the most, 816 million units, 71 % of its budget.
-A glyph that cannot be read, or whose default outline does not fit the other
-kind, is blank and counted. The new file has the size limit of a decoded one.
+**Hostile fonts.** Reading, the overlap test, fitting curves, drawing
+charstrings, and finding the points that other tables name take from one budget
+for the whole file: 2³⁰ units of decoder work and 2⁸ for each of its bytes, 2³²
+at most. A unit is 40 to 100 instructions. Of the fonts tried, Handjet takes the
+most, 826 million units, 72 % of its budget. A glyph that cannot be read, or
+whose default outline does not fit the other kind, is blank and counted. The new
+file has the size limit of a decoded one, and so have the tables made for it
+together.
 
 ## Grid fitting
 

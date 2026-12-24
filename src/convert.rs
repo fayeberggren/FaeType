@@ -193,7 +193,7 @@ const MAX_TABLES: usize = 1 << 16;
 /// The work a conversion may spend on outlines, in units of the decoders'
 /// ([`crate::outline::Work`]), for any file and for each of its bytes, and at
 /// most. A variable font that repeats a few components takes more than its size
-/// says: Handjet 816 million for 0,3 MB, 71 % of its share. The most is
+/// says: Handjet 826 million for 0,3 MB, 72 % of its share. The most is
 /// ten times what a font of many glyphs takes, NotoSerifCJK-Bold with
 /// 450 million for 27 MB, so that a collection of its weights converts too.
 const WORK: [u64; 3] = [1 << 30, 1 << 8, 1 << 32];
@@ -286,7 +286,13 @@ pub fn convert(data: &[u8], to: Outlines) -> Result<Converted> {
     let mut converted = Vec::with_capacity(faces.len());
     for ((mut face, _), at) in faces.into_iter().zip(which) {
         if let Some(outlined) = &outlined[at] {
-            replace(&mut face, outlined, &mut losses)?;
+            replace(&mut face, outlined, &mut work, &mut losses)?;
+            let own = face.tables.values().filter_map(|table| match table {
+                Cow::Owned(table) => Some(table.len()),
+                Cow::Borrowed(_) => None,
+            });
+            made += own.sum::<usize>();
+            within(made)?;
         }
         converted.push(face);
     }
@@ -353,9 +359,14 @@ fn keep_drawn(face: &mut Sfnt) {
 }
 
 /// Gives `face` its new outlines, takes out what only the old ones had use
-/// for, and adds what that loses to `losses`. O(b) for the b bytes of the
-/// tables changed in part.
-fn replace<'a>(face: &mut Sfnt<'a>, outlined: &'a Outlined, losses: &mut Vec<Loss>) -> Result<()> {
+/// for, for which it takes from `work`, and adds what that loses to `losses`.
+/// O(as for [`named_points::forget`]).
+fn replace<'a>(
+    face: &mut Sfnt<'a>,
+    outlined: &'a Outlined,
+    work: &mut u64,
+    losses: &mut Vec<Loss>,
+) -> Result<()> {
     face.version = outlined.version;
     // A font with CFF outlines may hold them too, where nothing reads them.
     for tag in HINTS {
@@ -386,7 +397,7 @@ fn replace<'a>(face: &mut Sfnt<'a>, outlined: &'a Outlined, losses: &mut Vec<Los
     }
     let head = patched(head, &fields);
     face.tables.insert(HEAD, Cow::Owned(head));
-    if named_points::forget(face) {
+    if named_points::forget(face, work)? {
         lose(losses, Loss::Points);
     }
     if face.version == OPENTYPE && kerned_by_kern(face) {
