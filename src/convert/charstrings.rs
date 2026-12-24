@@ -547,55 +547,81 @@ impl Charstrings {
     }
 }
 
-/// The operators that draw a contour's `segments` in the fewest bytes, by
-/// their place in [`DRAWS`], each with its run. A segment's steps are 0
-/// where `still`, and take `costs` bytes, and two more go to the first of a
-/// run that is `varied`, for `blend` and its count. The fewest bytes up to a
-/// segment are those up to the start of a run that ends there, and the run's.
-/// O(s × o) for s segments and the o operands an operator takes at most, 48.
+/// A run of segments that one operator draws.
+#[derive(Clone, Copy)]
+struct Run {
+    /// Its place in [`DRAWS`].
+    draw: usize,
+    start: usize,
+    /// The bytes up to where it is.
+    cost: u32,
+    operands: usize,
+    varied: bool,
+}
+
+/// The operators that draw a contour's `segments`, by their place in
+/// [`DRAWS`], each with its run, in the fewest bytes but where one takes all
+/// the operands it can. A segment's steps are 0 where `still`, and take
+/// `costs` bytes, and two more go to the first of a run that is `varied`, for
+/// `blend` and its count. O(s) for s segments.
 fn plan(
     segments: &[Range<usize>],
     still: &[bool],
     varied: &[bool],
     costs: &[u32],
 ) -> Vec<(usize, Range<usize>)> {
-    // The bytes up to each segment, and the operator and start of the last
-    // run there.
-    let mut best = vec![(u32::MAX, 0, 0); segments.len() + 1];
-    best[0].0 = 0;
-    for start in 0..segments.len() {
-        for (number, (draw, _)) in DRAWS.iter().enumerate() {
-            let (mut cost, mut taken, mut blended) = (best[start].0 + 1, 0, false);
-            for (place, steps) in segments[start..].iter().enumerate() {
-                let Some((own, next)) = draw.operands(place, &still[steps.clone()]) else {
-                    break;
-                };
-                taken += own.len();
-                if taken > CFF_STACK {
-                    break;
-                }
-                for step in own.iter().map(|step| steps.start + step) {
-                    cost += costs[step];
-                    if varied[step] && !blended {
-                        (cost, blended) = (cost + 2, true);
-                    }
-                }
-                let end = &mut best[start + place + 1];
-                if next != Next::More && cost < end.0 {
-                    *end = (cost, number, start);
-                }
-                if next == Next::End {
-                    break;
-                }
+    // The best run up to each segment's end, and of each operator the one that
+    // may go on.
+    let mut best: Vec<Run> = Vec::with_capacity(segments.len());
+    let mut open = [None; DRAWS.len()];
+    for (at, steps) in segments.iter().enumerate() {
+        let before = best.last().map_or(0, |run| run.cost);
+        let mut end = None::<Run>;
+        let cost: u32 = costs[steps.clone()].iter().sum();
+        let varies = varied[steps.clone()].contains(&true);
+        for (draw, open) in open.iter_mut().enumerate() {
+            let with = |mut run: Run| {
+                let (own, next) = DRAWS[draw]
+                    .0
+                    .operands(at - run.start, &still[steps.clone()])?;
+                // Those left out are 0, of one byte each.
+                run.cost += cost - (steps.len() - own.len()) as u32;
+                run.cost += if varies && !run.varied { 2 } else { 0 };
+                run.varied |= varies;
+                run.operands += own.len();
+                (run.operands <= CFF_STACK).then_some((run, next))
+            };
+            let new = Run {
+                draw,
+                start: at,
+                cost: before + 1,
+                operands: 0,
+                varied: false,
+            };
+            let ahead = |run: &Run| run.cost <= new.cost + if run.varied { 2 } else { 0 };
+            let run = match *open {
+                Some(run) if ahead(&run) => with(run).or_else(|| with(new)),
+                Some(run) => with(new).or_else(|| with(run)),
+                None => with(new),
+            };
+            *open = run
+                .filter(|(_, next)| *next != Next::End)
+                .map(|(run, _)| run);
+            if let Some((run, next)) = run
+                && next != Next::More
+                && end.is_none_or(|end| run.cost < end.cost)
+            {
+                end = Some(run);
             }
         }
+        best.push(end.expect("an operator that takes any segment"));
     }
     let mut runs = Vec::new();
     let mut end = segments.len();
-    while end > 0 {
-        let (_, draw, start) = best[end];
-        runs.push((draw, start..end));
-        end = start;
+    while let Some(last) = end.checked_sub(1) {
+        let run = best[last];
+        runs.push((run.draw, run.start..end));
+        end = run.start;
     }
     runs.reverse();
     runs
