@@ -56,7 +56,8 @@ fn bytes(kind: Kind) -> usize {
 }
 
 /// The caller's side of an atlas: its pages' texels, of the rows that
-/// entries take, filled as each draw asks, the pages it may add of each kind, and what drawing takes.
+/// entries take, filled as each draw asks, the pages it may add of each
+/// kind, and what drawing takes.
 struct Pages {
     atlas: GlyphCache,
     texels: Vec<Vec<u8>>,

@@ -282,7 +282,8 @@ impl Key {
 
 /// Where an entry lies: its page, its pixels there without the gutter,
 /// and where those pixels start from the point the entry is drawn at, for
-/// a glyph its pen's whole pixel.
+/// a glyph its pen's whole pixel. An entry of 256 × 256 px has 2¹⁶ of them,
+/// so widen its sides before you multiply them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slot {
     pub page: u16,
@@ -650,10 +651,12 @@ impl GlyphCache {
     }
 
     /// How many rows of `page`, from the top, its entries and their gutters
-    /// take. Until the page is cleared, the number only grows, up to
+    /// take. Read it once your new entries have their slots, before you fill
+    /// them. Until the page is cleared, the number only grows, up to
     /// [`PAGE_HEIGHT`], and no entry moves. So you can make the page with few
-    /// rows and add empty ones below them once a new entry needs them, in a
-    /// texture twice as high, say, or make it whole at once.
+    /// rows and add empty ones below them, in a texture twice as high, say, or
+    /// make it whole at once. Every texel of an empty row is zero, as those of
+    /// a cleared page are: you fill an entry's pixels, never its gutter.
     pub fn rows(&self, page: usize) -> u32 {
         self.pages[page].top.into()
     }

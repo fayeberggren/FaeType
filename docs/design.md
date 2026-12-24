@@ -2723,17 +2723,17 @@ can use that in three ways:
 
 | The caller | What it does | What it holds |
 |---|---|---|
-| Keeps pages in its own memory | Before it fills an entry, it adds empty rows to the page, up to `rows` | The rows that entries take |
-| Keeps pages as textures | Before a frame's fills, it replaces a page that has too few rows by one twice as high, or more, and copies the old rows over | At most twice the rows that entries take, or 64 rows. All the copies of a page together are smaller than the page |
+| Keeps pages in its own memory | Once an entry has its slot, and before it fills it, it adds rows of zeros to the page, up to `rows` | The rows that entries take |
+| Keeps pages as textures | It makes a page with 64 rows. Once a frame's entries have their slots, and before it fills them, it replaces a page that has too few rows by one twice as high, or more, clears that to zeros, and copies the old rows over | At most twice the rows that entries take, or 64 rows. All the copies of a page together are smaller than the page |
 | Wants textures of one size, as for a texture array | It makes each page whole | 4 or 16 MiB a page |
 
 No entry moves in any of them, so slots and [leases](#atlas) stay as they are. A
 caller that replaces a page's texture keeps its rectangles' corners in texels,
 which don't change, rather than as fractions of the page's height. A page that
-is cleared starts again without rows, and the caller may give their memory back.
-Where the device has no memory for a higher texture, the caller starts over with
-a new `GlyphCache`, as after the device was lost, which holds only what is on the
-screen.
+is cleared starts again without rows: the caller gives their memory back, or
+sets it to zeros. Where the device has no memory for a higher texture, the caller
+starts over with a new `GlyphCache`, as after the device was lost, which holds
+only what is on the screen.
 
 A page is narrow and high because the shelf of a height class is often almost
 empty: in a page 2.048 px wide, the English text would take 152 KiB. Vulkan
