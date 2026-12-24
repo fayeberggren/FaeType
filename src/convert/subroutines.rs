@@ -10,6 +10,7 @@
 //! that save bytes become subroutines, and the others are written out.
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 
 use super::charstrings::{MAX_BYTES, number, size};
 
@@ -37,10 +38,15 @@ const CALLGSUBR: u8 = 29;
 /// The most rounds. Fonts take about ten.
 const ROUNDS: usize = 32;
 
-/// How deep the calls of a subroutine that saves bytes may go. Those that long
-/// charstrings are cut into add two at most, as one that has only calls has room
-/// for 2^29 bytes, for the 10 that there may be (TN 5177, appendix B).
+/// How deep the calls in a pair that is a subroutine may go. One that a long
+/// charstring is cut into may have one more, and a second one within it, as one
+/// that has only calls has room for 2^29 bytes: 10 for the 10 that there may be
+/// (TN 5177, appendix B).
 const DEPTH: u8 = 8;
+
+/// The same of a pair within what charstrings share, so that the whole of that can
+/// be a subroutine wherever it is, and isn't written out for each of them.
+const INNER: u8 = 6;
 
 /// The most bytes of a charstring and a subroutine, were each call [`CALL`]
 /// bytes. With up to four each, they keep to [`MAX_BYTES`].
@@ -65,7 +71,7 @@ struct Pair {
     parts: [u32; 2],
     /// How often they occur in the charstrings and in the other subroutines.
     uses: u32,
-    /// Its bytes, with each subroutine in it as a call.
+    /// Its bytes, with each subroutine in it as a call, or the most that fit here.
     bytes: u16,
     /// Whether it is a subroutine, and how deep the calls in it go.
     called: bool,
@@ -81,6 +87,11 @@ fn place(symbol: u32) -> Option<usize> {
 /// number below the font unit.
 struct Pairs {
     list: Vec<Pair>,
+    /// Where those end that repeat within what charstrings share, and after them those
+    /// that only join these to the wholes.
+    inner: [usize; 2],
+    /// The subroutine that long charstrings have for a pair that is none.
+    others: HashMap<u32, u32>,
     grid: u32,
 }
 
@@ -198,9 +209,8 @@ impl Pairs {
     }
 
     /// Has the pairs called that save bytes so, or the [`MANY`] or fewer that save
-    /// more than a bar, and the parts of each that would take more than [`LONG`]
-    /// bytes. O(s + p) for s symbols and p pairs, each time that the bar is put up
-    /// by its height.
+    /// more than a bar, but those of more than [`LONG`] bytes. O(s + p) for s symbols
+    /// and p pairs, each time that the bar is put up by its height.
     fn choose(&mut self, glyphs: &[Vec<u32>]) {
         // One takes an offset too, of two bytes or more, and CFF's last operator.
         let mut bar = 3;
@@ -210,22 +220,24 @@ impl Pairs {
             let mut many = 0;
             for at in 0..self.list.len() {
                 let parts = self.list[at].parts;
-                if self.bytes(&parts) > LONG {
-                    for part in parts.into_iter().filter_map(place) {
-                        self.list[part].called = true;
-                    }
-                }
                 let bytes = self.bytes(&parts);
                 let depths = parts.into_iter().filter_map(place).map(|part| {
                     let part = &self.list[part];
                     part.depth + u8::from(part.called)
                 });
                 let depth = depths.max().unwrap_or(0);
+                let most = match self.inner {
+                    [end, _] if at < end => INNER,
+                    [_, end] if at < end => 0,
+                    _ => DEPTH,
+                };
                 let pair = &mut self.list[at];
                 let [uses, own] = [pair.uses, bytes].map(u64::from);
-                let called = depth < DEPTH && uses * own > own + 3 * uses + bar;
-                (pair.bytes, pair.depth, pair.called) = (bytes as u16, depth, called);
-                many += usize::from(called);
+                let saves = uses * own > own + 3 * uses + bar;
+                pair.bytes = bytes.min(u16::MAX.into()) as u16;
+                pair.depth = depth;
+                pair.called = saves && depth < most && bytes <= LONG;
+                many += usize::from(pair.called);
             }
             if round >= 3 {
                 if many <= MANY {
@@ -257,15 +269,55 @@ impl Pairs {
         }
     }
 
+    /// `symbol` as a subroutine for the long charstrings: where it is a pair that is
+    /// none, another one like it, the same each time. Calls in others go no deeper so.
+    /// O(1).
+    fn called(&mut self, symbol: u32) -> u32 {
+        let Some(at) = place(symbol).filter(|&at| !self.list[at].called) else {
+            return symbol;
+        };
+        if let Some(&other) = self.others.get(&symbol) {
+            return other;
+        }
+        let Pair { parts, bytes, .. } = self.list[at];
+        let other = self.add(parts, 0, bytes.into());
+        self.list.last_mut().expect("the pair").called = true;
+        self.others.insert(symbol, other);
+        other
+    }
+
+    /// Appends `symbol`, or where it takes more than [`LONG`] bytes, the largest parts
+    /// of it that don't, as subroutines. O(p) for the p pairs in it that do.
+    fn open(&mut self, symbol: u32, out: &mut Vec<u32>) {
+        let long = |at: &usize| u32::from(self.list[*at].bytes) > LONG;
+        let Some(at) = place(symbol).filter(long) else {
+            return out.push(symbol);
+        };
+        for part in self.list[at].parts {
+            let start = out.len();
+            self.open(part, out);
+            if out.len() == start + 1 {
+                out[start] = self.called(part);
+            }
+        }
+    }
+
     /// Cuts the symbols of a charstring that takes more than [`LONG`] bytes into
-    /// subroutines. O(s) for s symbols.
+    /// subroutines. O(s + p) for s symbols and the p pairs in them that do too.
     fn cut(&mut self, symbols: &mut Vec<u32>) {
         if self.bytes(symbols) <= LONG {
             return;
         }
-        self.fold(symbols, LONG);
-        for at in symbols.iter().filter_map(|&symbol| place(symbol)) {
-            self.list[at].called = true;
+        let mut opened = Vec::new();
+        for &symbol in &*symbols {
+            self.open(symbol, &mut opened);
+        }
+        *symbols = opened;
+        if self.bytes(symbols) > LONG {
+            self.fold(symbols, LONG);
+            for symbol in symbols {
+                *symbol = self.called(*symbol);
+            }
         }
     }
 
@@ -299,6 +351,8 @@ pub fn write(
 ) -> [Objects; 2] {
     let mut pairs = Pairs {
         list: Vec::new(),
+        inner: [0; 2],
+        others: HashMap::new(),
         grid,
     };
     let count = glyphs.len();
@@ -309,13 +363,21 @@ pub fn write(
         glyphs.extend(shared);
     }
     pairs.join(&mut glyphs);
-    let whole = |mut symbols: Vec<u32>| {
-        symbols.iter_mut().for_each(|symbol| *symbol &= !ALONE);
-        pairs.fold(&mut symbols, u32::MAX);
-        symbols[0]
-    };
-    let shared: Vec<u32> = glyphs.drain(count..).map(whole).collect();
-    if !shared.is_empty() {
+    if glyphs.len() > count {
+        let shared = glyphs.split_off(count);
+        pairs.inner[0] = pairs.list.len();
+        let whole = |mut symbols: Vec<u32>| {
+            symbols.iter_mut().for_each(|symbol| *symbol &= !ALONE);
+            pairs.fold(&mut symbols, u32::MAX);
+            symbols[0]
+        };
+        let mut shared: Vec<u32> = shared.into_iter().map(whole).collect();
+        pairs.inner[1] = pairs.list.len();
+        // Subroutines from the start, so that what is within them counts once.
+        shared
+            .iter_mut()
+            .for_each(|symbol| *symbol = pairs.called(*symbol));
+        pairs.others.clear();
         for symbols in &mut glyphs {
             for at in 1..symbols.len() {
                 if let Some(place) = (symbols[at] & !ALONE).checked_sub(SHARED) {
@@ -383,8 +445,8 @@ mod tests {
     use super::*;
 
     /// The bytes of charstring `code` with each call replaced by the
-    /// subroutine's own, up to `depth` in each other.
-    fn flat(code: &[u8], subroutines: &[&[u8]], depth: u8, out: &mut Vec<u8>) {
+    /// subroutine's own, but its last if that is `end`, up to `depth` in each other.
+    fn flat(code: &[u8], subroutines: &[&[u8]], end: Option<u8>, depth: u8, out: &mut Vec<u8>) {
         let bias = match subroutines.len() {
             ..1240 => 107,
             1240..33_900 => 1131,
@@ -402,8 +464,8 @@ mod tests {
                 assert!(depth > 0, "calls too deep");
                 out.truncate(out.len() - last);
                 let own = subroutines[(value_of(&code[at - last..at]) + bias) as usize];
-                let own = own.strip_suffix(&[RETURN]).unwrap_or(own);
-                flat(own, subroutines, depth - 1, out);
+                let own = &own[..own.len() - usize::from(end.is_some())];
+                flat(own, subroutines, end, depth - 1, out);
             } else {
                 out.extend(&code[at..at + size]);
             }
@@ -429,25 +491,32 @@ mod tests {
             .collect()
     }
 
-    /// Writes `glyphs`, checks that they come back, and returns the bytes with
-    /// subroutines and without.
-    fn check(glyphs: &[Vec<u32>], cff2: bool) -> [usize; 2] {
+    /// Writes `glyphs` with what they have `shared` out, checks that they come back,
+    /// and returns the bytes with subroutines and without.
+    fn check(glyphs: &[Vec<u32>], shared: &[Vec<u32>], cff2: bool) -> [usize; 2] {
         let writer = Pairs {
             list: Vec::new(),
+            inner: [0; 2],
+            others: HashMap::new(),
             grid: 0,
         };
-        let made = write(glyphs.to_vec(), Vec::new(), 0, cff2);
+        let made = write(glyphs.to_vec(), shared.to_vec(), 0, cff2);
         let [charstrings, subroutines] = made.each_ref().map(all);
         assert_eq!(charstrings.len(), glyphs.len());
         let mut plain = 0;
         for (code, symbols) in charstrings.iter().zip(glyphs) {
             let (mut own, mut out) = (Vec::new(), Vec::new());
-            symbols
-                .iter()
-                .for_each(|&symbol| writer.put(&mut own, symbol, &[]));
+            for symbol in symbols.iter().map(|symbol| symbol & !ALONE) {
+                match symbol.checked_sub(SHARED) {
+                    Some(at) => (shared[at as usize].iter())
+                        .for_each(|&symbol| writer.put(&mut own, symbol, &[])),
+                    None => writer.put(&mut own, symbol, &[]),
+                }
+            }
             own.extend((!cff2).then_some(ENDCHAR));
             plain += own.len();
-            flat(code, &subroutines, 10, &mut out);
+            let end = (!cff2).then_some(RETURN);
+            flat(code, &subroutines, end, 10, &mut out);
             assert!(out == own, "another charstring");
         }
         let longest = charstrings
@@ -489,7 +558,7 @@ mod tests {
             })
             .collect();
         for cff2 in [false, true] {
-            let [made, plain] = check(&glyphs, cff2);
+            let [made, plain] = check(&glyphs, &[], cff2);
             assert!(5 * made < plain, "{made} of {plain}");
         }
     }
@@ -500,22 +569,44 @@ mod tests {
         let glyphs: Vec<Vec<u32>> = (0..120)
             .map(|glyph| (0..=glyph / 2).flat_map(|part| stretch(part, 10)).collect())
             .collect();
-        let [made, plain] = check(&glyphs, true);
+        let [made, plain] = check(&glyphs, &[], true);
         assert!(4 * made < plain, "{made} of {plain}");
+    }
+
+    #[test]
+    fn what_is_shared_is_written_once_however_deep_its_calls_go() {
+        // Of each of 32 rows, all that it begins with occurs by itself, so that each
+        // is a subroutine in the next, and many glyphs share what has the longest.
+        let row = |row: u32, length| (0..length).flat_map(move |at| stretch(32 * at + row, 2));
+        let mut glyphs: Vec<Vec<u32>> = (0..32 * 10)
+            .map(|at| (0..3).flat_map(|_| row(at % 32, at / 32 + 1)).collect())
+            .collect();
+        let shared: Vec<u32> = (0..500)
+            .flat_map(|at| row(at % 32, 10).chain([NUMBER + 2000 + at * 7]))
+            .collect();
+        let glyph = |by| vec![NUMBER + by, (OPERATOR + 22) | ALONE, SHARED | ALONE];
+        glyphs.extend((0..500).map(glyph));
+        for cff2 in [false, true] {
+            let [made, plain] = check(&glyphs, std::slice::from_ref(&shared), cff2);
+            assert!(500 * made < plain, "{made} of {plain}");
+        }
     }
 
     #[test]
     fn long_charstrings_are_cut() {
         let long: Vec<u32> = stretch(3, 150_000).collect();
         let twice = [&long[..], &long[40_000..]].concat();
-        let [made, plain] = check(&[long.clone(), twice, long, Vec::new()], false);
+        let [made, plain] = check(&[long.clone(), twice, long, Vec::new()], &[], false);
         assert!(3 * made < plain, "{made} of {plain}");
     }
 
     #[test]
     fn little_or_nothing_is_written_as_it_is() {
-        assert_eq!(check(&[], true), [0, 0]);
-        assert_eq!(check(&[Vec::new(), Vec::new()], false), [2, 2]);
-        assert_eq!(check(&[vec![NUMBER; 3], vec![NUMBER; 9]], true), [12, 12]);
+        assert_eq!(check(&[], &[], true), [0, 0]);
+        assert_eq!(check(&[Vec::new(), Vec::new()], &[], false), [2, 2]);
+        assert_eq!(
+            check(&[vec![NUMBER; 3], vec![NUMBER; 9]], &[], true),
+            [12, 12]
+        );
     }
 }
