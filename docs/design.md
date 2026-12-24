@@ -97,7 +97,7 @@ Each part is built, in the module named here.
 | Rasterisation, GPU | `raster::gpu`, `shader` | The batch format (`RasterBatch`), and the accumulation and resolve kernels as SPIR-V 1.5, the binary form of Vulkan shaders, with their bindings, push constants, and dispatches per sequence. They match the cells bit for bit in the SPIR-V interpreter of the tests. The present kernels have not run on a device |
 | Sparse strips | `strips` | Binning, strips, gap windings, and spans |
 | SIMD kernels | `simd` | The levels that the cells and the paint pipeline are compiled for, AVX2, SSE4.2, and NEON, and four small helpers chosen at compile time ([SIMD kernels](#simd-kernels)). Each matches its scalar form bit for bit, NEON on an Arm Cortex-A76 core of an RK3588S chip |
-| Atlas | `atlas` | `GlyphCache`: keys, packing, eviction, glyphs drawn in their face's order of preference (`glyph`, `outline`), and images kept beside the pages within a budget (`find_image`, `insert_image`) |
+| Atlas | `atlas` | `GlyphCache`: keys, packing, eviction, glyphs drawn in their face's order of preference (`glyph`, `outline`), lines drawn again from the slots they have (`mark`, `lease`, `renew`), and images kept beside the pages within a budget (`find_image`, `insert_image`) |
 | Shared cache | `shared` | `SharedCache`: strike files, their validation and mapping, lookup and insertion by atlas glyph key, publishing, the strike and directory limits, eviction |
 | Bitmap glyphs | `bitmap` | CBDT/CBLC, sbix, and EBDT/EBLC glyphs: strike choice, decoding, scaling, placement. The atlas draws colour bitmaps into RGBA8 pages and EBDT bitmaps into R8 pages |
 | COLR colour glyphs, paint pipeline | `color`, `paint` | COLRv1 and COLRv0 compiled to the paint pipeline's operations, the face's colour-format preference, and the CPU executor with every paint, composite mode, and limit |
@@ -2705,7 +2705,7 @@ the keys and slots. The caller owns the textures.
 | Pages | R8 pages for coverage and RGBA8 pages for colour, premultiplied (already multiplied by its opacity), 2.048 × 2.048 each |
 | Budget | At most 8 R8 pages and 4 RGBA8 pages (96 MiB). A new page is allocated only when every page is full |
 | Packing | In shelves, rows of entries of one height class (multiples of 4 px). Each entry has a 1 px empty gutter around it, so bilinear sampling under a rotation or skew never reads a neighbour. Each class of a page fills one shelf at a time, and an entry goes into the first page whose shelf of its class has room for it, or that has rows for a new one. O(p) for the p pages of its kind |
-| Eviction | At the budget, the least recently used page is cleared whole. Entries used in the frame being built are never evicted. After a frame that found every page used and no room, the next one clears the least recently used page as it starts. The page's entries are found no longer from then on, and each later insertion takes two such entries out of the lookup table. So clearing a page costs O(p), and the table never holds more entries than the pages have held at once. Of n that it holds when a page is cleared, that page's are gone n insertions later, and with them their keys' hold on faces and documents |
+| Eviction | At the budget, the least recently used page is cleared whole. Entries used in the frame being built, looked up or under a [renewed lease](#atlas), are never evicted. After a frame that found every page used and no room, the next one clears the least recently used page as it starts. The page's entries are found no longer from then on, and each later insertion takes two such entries out of the lookup table. So clearing a page costs O(p), and the table never holds more entries than the pages have held at once. Of n that it holds when a page is cleared, that page's are gone n insertions later, and with them their keys' hold on faces and documents |
 | Crowded lookup table | A key's hash picks a place in the lookup table, and the entry lies within 16 places from there. When entries crowd those places, the table forgets one. Its pixels stay until its page is cleared, and it is drawn again into a new slot |
 
 An entry too wide for its class's shelf leaves the end of that shelf empty,
@@ -2827,8 +2827,34 @@ uses the same sequence:
 | Copy into the page (transfer write) | This frame's sampling (fragment read), with the layout change back | Read after write |
 | A split sequence's resolve and copy (compute and transfer reads of the scratch buffer) | The next sequence's clear (transfer write) | Write after read |
 
-Callers hold atlas keys, not slots, and look up slots when they draw. So an
-evicted entry is rasterised again, never drawn stale.
+**What stays on the screen.** Most of what a frame shows, the last one showed
+too. A renderer keeps what it made of such a line's slots, its rectangles, and
+draws them again without a look-up for each letter:
+
+1. When it draws the line, it takes a `mark` before the first letter. After the
+   last, `lease` gives a `Lease` of all that was drawn since.
+2. In each later frame it asks `renew` first. While that says yes, the slots hold
+   what they held, and their pages stay through the frame. It draws the kept
+   rectangles, moved by whole pixels or in another colour as it likes.
+3. When a page of the line was cleared, `renew` says no. The renderer draws the
+   line anew, letter by letter, and takes a new lease.
+
+| Case | What happens |
+|---|---|
+| The size, the density, a phase, or a text colour that a colour glyph's picture reads changes | The rectangles are no longer right, though the slots are. The renderer throws them away itself. Nobody renews the old size's leases then, so its pages are the first to be cleared |
+| A letter is drawn as strips or as an image, or finds no room in the pages | `lease` gives none, and the line is drawn letter by letter in each frame |
+| Every page is full and used by leases that this frame renewed | They keep their pages. New letters draw without an entry, and the next frame clears a page as it starts, so that they have room from then on. The lines of that page are drawn anew once |
+| New letters would take a page of a line that is still shown | A frame renews all its leases before it draws what is new. Otherwise a new letter may clear the page, and `renew` then says no |
+| Several lines, or a whole window | One lease can cover any number. Marks nest, and what is drawn under a renewed lease counts for the lease around it |
+| Another `GlyphCache`, such as the one made after the graphics device was lost | It renews no lease of the first |
+| Several threads | A cache belongs to one at a time, and its leases are plain numbers that go with it |
+| The [shared cache](#shared-cache) | It is asked for new entries only, so a kept line does not touch it |
+
+A lease takes 16 bytes. Making one takes O(p) for the p pages, and renewing one
+O(p) for the pages that its slots lie in, mostly one.
+
+A caller that keeps no rectangles holds the keys and looks up the slots when it
+draws. Either way an evicted entry is drawn again, never stale.
 
 ## Colour glyphs
 
@@ -3716,6 +3742,8 @@ frame clears:
   order of preference, and `outline` draws the outline that it reports. Each
   says what the caller fills with the scratch's figure, uploads, or draws
   without an entry (`Drawn`). The caller batches the misses.
+- `mark`, `lease`, and `renew` let a caller draw a line again from the slots it
+  has, without a look-up for each letter.
 - `find_image` and `insert_image` keep images beside the pages by key, within a
   budget.
 
@@ -3841,6 +3869,7 @@ change little or none of its code (3, the re-break).
 | Paragraph re-break | A laid-out paragraph broken again at each of eight widths in turn, per grapheme cluster of the paragraph |
 | Keystroke | A letter put after each character in turn of the middle one of 200 Latin paragraphs, per grapheme cluster of that paragraph: its preparation, a shaping cache miss, and its lines |
 | Atlas hit | The finds of one drawn sentence, per glyph |
+| Line drawn again under its lease | The renewals of the leases of 48 lines, per line, whose slots lie in two pages |
 | CPU rasterisation | From glyph ID to coverage: the outline load, flattening, union of overlapping contours, clearing the image, and the [cells](#cells)' fill. A stroked icon counts from its centre line |
 | Sparse strips | From glyph ID to the words that the GPU reads: the outline load, flattening, strips, and batch |
 | GPU rasterisation, CPU-side work | A frame of one sentence's distinct glyphs, per glyph: their flattening and jobs, the batch's words, each sequence's dispatch plan with its push constants, and each job's copy region (`raster::gpu`) |
@@ -3865,6 +3894,7 @@ multiple of its ceiling at that CPU level:
 | Paragraph re-break, cached runs | 200 per cluster | — | within (0,6 ×) | within (0,6 ×) | within (0,7 ×) | within (0,7 ×) |
 | Typing a letter into a long Latin text | 2.500 per cluster of its paragraph | — | within (0,9 ×) | within (0,9 ×) | not measured | not measured |
 | Atlas hit (`GlyphCache::find`) | 120 per glyph | — | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) |
+| Line drawn again under its lease (`GlyphCache::renew`) | 60 per line | — | within (0,6 ×) | within (0,6 ×) | not measured | not measured |
 | Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0,5 ×) | within (0,5 ×) | within (0,4 ×) | within (0,4 ×) |
 | CPU rasterisation, 16 px Latin glyph, greyscale | 48.000 | 55.000 | within (0,7 ×) | within (0,6 ×) | not measured | not measured |
 | CPU rasterisation, 16 px glyph of contours that may overlap, greyscale | 110.000 | 140.000 | within (0,4 ×) | within (0,3 ×) | not measured | not measured |
@@ -4106,6 +4136,12 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   clear pages again and again, a key finds the slot last given for it until
   that slot's page is cleared and nothing from then on, and no two entries of a
   page overlap. The lookup table holds no more entries than the pages have held.
+- **Atlas, leases:** over thousands of draws of random lines that clear pages
+  again and again, `renew` says yes exactly until a page of one of the line's
+  slots is cleared, and no frame clears a page of a line that it renewed. Real
+  letters under a lease keep the pixels that they were drawn with, beside
+  letters of another density that fill their page. Images, strips, letters
+  without room, marks of an earlier frame, and other caches give no lease.
 - **Atlas, kept images:**
   - a 300 px picture renders once, counted by the renders, and later frames get
     the very image kept;

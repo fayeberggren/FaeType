@@ -18,10 +18,12 @@
 //! frame being built has not used is cleared whole. Its entries are found
 //! no longer from then on, and each later insertion removes two of them
 //! from the table, so clearing a page costs no frame a pass over them.
-//! Callers hold keys, not slots, so a dropped entry is filled again when
-//! next drawn, never drawn stale. On Linux, a glyph's entry can be filled
-//! from the shared cache (`crate::shared`), which takes the same key,
-//! unless its `EBDT` strike replaces outlines.
+//! A caller holds a key, whose entry is filled again when it was dropped,
+//! or what it made of the slots of a whole line under a [`Lease`], which
+//! lapses when one of their pages is cleared; so nothing is drawn stale. On
+//! Linux, a glyph's entry can be filled from the shared cache
+//! (`crate::shared`), which takes the same key, unless its `EBDT` strike
+//! replaces outlines.
 //!
 //! [`GlyphCache::glyph`] draws a glyph through the atlas in its face's
 //! order of preference, its colour presentation or its coverage, and
@@ -37,6 +39,7 @@ mod images;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::face::FaceInstance;
 use super::fit::Mode;
@@ -288,27 +291,64 @@ pub struct Slot {
 }
 
 /// An entry of the lookup table: its key's identity ([`Key::lookup`]),
-/// the key, its slot, and the page's [`Page::clears`] when it was placed
+/// the key, its slot, and the page's [`Page::cleared`] when it was placed
 /// there: once they differ, the page was cleared of it and it is no longer
 /// found.
 struct Entry {
     identity: [u64; 2],
     key: Key,
     slot: Slot,
-    clears: u64,
+    cleared: u64,
 }
 
 impl Entry {
-    /// Its slot, its page among `pages` marked used by `frame`; `None` once
-    /// the page was cleared of it. O(1).
+    /// Its slot, its page among `pages` marked used `now`; `None` once the
+    /// page was cleared of it. O(1).
     #[inline(always)]
-    fn used(&self, pages: &mut [Page], frame: u64) -> Option<Slot> {
+    fn used(&self, pages: &mut [Page], now: u64) -> Option<Slot> {
         let page = &mut pages[self.slot.page];
-        if page.clears != self.clears {
+        if page.cleared != self.cleared {
             return None;
         }
-        page.used = frame;
+        page.used = now;
         Some(self.slot)
+    }
+}
+
+/// Where in a frame a line, a button, or a window begins, of which
+/// [`GlyphCache::lease`] makes a [`Lease`].
+#[derive(Clone, Copy, Debug)]
+pub struct Mark {
+    cache: Id,
+    at: u64,
+}
+
+/// The right to draw again what was drawn between a [`Mark`] and
+/// [`GlyphCache::lease`] from the same slots, without looking its entries up:
+/// in each frame in which [`GlyphCache::renew`] says so. It is as good as the
+/// slots and no better: what else the caller's rectangles rest on, such as
+/// the size, the pens' subpixel phases, or a text colour that a colour
+/// glyph's picture reads, is the caller's to watch.
+#[derive(Clone, Copy, Debug)]
+pub struct Lease {
+    cache: Id,
+    /// The pages that hold the slots, a bit for each.
+    pages: u16,
+    /// When it was made: a page cleared later lost the slots.
+    at: u64,
+}
+
+const _: () = assert!(COVERAGE_PAGES + COLOR_PAGES <= u16::BITS as usize);
+
+/// Which cache of the process a mark or lease is of, so that one of another,
+/// such as the one before the graphics device was lost, gives no right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Id(u32);
+
+impl Default for Id {
+    fn default() -> Id {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        Id(NEXT.fetch_add(1, Ordering::Relaxed))
     }
 }
 
@@ -328,22 +368,23 @@ struct Page {
     shelves: [Shelf; CLASSES],
     /// The first row no shelf takes.
     top: u32,
-    /// The frame that last used one of its entries.
+    /// When one of its entries was last used, by [`GlyphCache`]'s count.
     used: u64,
-    /// How often it was cleared.
-    clears: u64,
+    /// When it was added or last cleared, by the same count, which differs
+    /// each time, as a page used in a frame is not cleared in it.
+    cleared: u64,
     /// The hash of each entry placed since it was last cleared.
     hashes: Vec<u64>,
 }
 
 impl Page {
-    fn new(kind: Kind, frame: u64, clears: u64) -> Page {
+    fn new(kind: Kind, now: u64) -> Page {
         Page {
             kind,
             shelves: [Shelf { y: 0, x: PAGE }; CLASSES],
             top: 0,
-            used: frame,
-            clears,
+            used: now,
+            cleared: now,
             hashes: Vec::new(),
         }
     }
@@ -374,6 +415,7 @@ impl Page {
 /// frame being built clears before it writes into them.
 #[derive(Debug, Default)]
 pub struct GlyphCache {
+    id: Id,
     pages: Vec<Page>,
     /// The entries, by their keys' hashes under `seed`, at most one of
     /// equal keys, with those of cleared pages that `stale` still names.
@@ -388,7 +430,13 @@ pub struct GlyphCache {
     /// under `seed`.
     images: images::Images,
     seed: Seed,
+    /// The frames begun and marks made so far, by which uses and clears are
+    /// timed.
+    now: u64,
+    /// When the frame being built began.
     frame: u64,
+    /// When something was last drawn that lies in no page.
+    outside: u64,
     /// By kind, whether the frame has found no room for an entry, though it
     /// cleared no page.
     full: [bool; 2],
@@ -408,7 +456,8 @@ impl GlyphCache {
     /// that leaves too little room, every second frame clears one. O(p) for
     /// the p pages.
     pub fn begin_frame(&mut self) {
-        self.frame += 1;
+        self.now += 1;
+        self.frame = self.now;
         self.cleared.clear();
         let full = std::mem::take(&mut self.full);
         for kind in [Kind::Coverage, Kind::Color] {
@@ -416,6 +465,93 @@ impl GlyphCache {
                 self.evict(kind);
             }
         }
+    }
+
+    /// Where something begins that is to be drawn again in later frames: a
+    /// line of text, or all of a window. Marks may nest. O(1).
+    ///
+    /// ```
+    /// use faetype::atlas::{GlyphCache, Key, Kind, Lease, Slot};
+    ///
+    /// /// A line of small pictures, with what your renderer makes of them.
+    /// struct Line {
+    ///     pictures: Vec<u64>,
+    ///     drawn: Vec<Slot>,
+    ///     lease: Option<Lease>,
+    /// }
+    ///
+    /// /// Fills `line.drawn` where it has to be made anew; whether it had to.
+    /// fn draw(cache: &mut GlyphCache, line: &mut Line) -> bool {
+    ///     if line.lease.is_some_and(|lease| cache.renew(lease)) {
+    ///         return false;
+    ///     }
+    ///     line.drawn.clear();
+    ///     let mark = cache.mark();
+    ///     for &id in &line.pictures {
+    ///         let key = Key::Picture(id);
+    ///         let slot = cache.find(&key).or_else(|| {
+    ///             // Here you also have the slot's pixels uploaded.
+    ///             cache.insert(key, Kind::Color, 16, 16, [0, 0], &mut |_, _| true)
+    ///         });
+    ///         line.drawn.extend(slot);
+    ///     }
+    ///     line.lease = cache.lease(mark);
+    ///     true
+    /// }
+    ///
+    /// let mut cache = GlyphCache::new();
+    /// let mut line = Line { pictures: vec![1, 2, 1], drawn: Vec::new(), lease: None };
+    /// cache.begin_frame();
+    /// assert!(draw(&mut cache, &mut line));
+    /// // The line moved or its colour changed, but its pictures did not.
+    /// cache.begin_frame();
+    /// assert!(!draw(&mut cache, &mut line));
+    /// ```
+    pub fn mark(&mut self) -> Mark {
+        self.now += 1;
+        Mark {
+            cache: self.id,
+            at: self.now,
+        }
+    }
+
+    /// The lease of all that was drawn since `mark`, of this frame: the
+    /// entries found and inserted, and what was drawn under leases renewed.
+    /// `None` when part of it lies in no page, as strips and images do, or
+    /// found no room in one: ask for that anew in each frame. What you draw
+    /// without this cache it does not cover. O(p) for the p pages.
+    pub fn lease(&self, mark: Mark) -> Option<Lease> {
+        let whole = mark.cache == self.id && mark.at > self.frame && self.outside < mark.at;
+        let pages = self.pages.iter().enumerate();
+        let used = pages.filter(|(_, page)| page.used >= mark.at);
+        whole.then(|| Lease {
+            cache: self.id,
+            pages: used.map(|(index, _)| 1 << index).sum(),
+            at: self.now,
+        })
+    }
+
+    /// Whether what `lease` covers still lies in its slots, whose pages this
+    /// frame then uses, so that it clears none of them. When it does not,
+    /// draw it anew, and make a new lease. Renew the leases of all that a
+    /// frame shows again before it draws what is new, which could otherwise
+    /// clear a page of theirs. O(p) for the p pages of the lease, mostly
+    /// one or two.
+    #[must_use]
+    pub fn renew(&mut self, lease: Lease) -> bool {
+        if lease.cache != self.id {
+            return false;
+        }
+        let mut pages = lease.pages;
+        while pages != 0 {
+            let page = &mut self.pages[pages.trailing_zeros() as usize];
+            if page.cleared > lease.at {
+                return false;
+            }
+            page.used = self.now;
+            pages &= pages - 1;
+        }
+        true
     }
 
     /// The pages the frame clears before it writes into them: those it
@@ -440,7 +576,7 @@ impl GlyphCache {
     pub fn find(&mut self, key: &Key) -> Option<Slot> {
         let (hash, identity) = key.lookup(&self.seed);
         match self.entries.find(hash, |entry| entry.identity == identity) {
-            Some(entry) => entry.used(&mut self.pages, self.frame),
+            Some(entry) => entry.used(&mut self.pages, self.now),
             None => self.find_equal(hash, key),
         }
     }
@@ -453,7 +589,7 @@ impl GlyphCache {
     #[inline(never)]
     fn find_equal(&mut self, hash: u64, key: &Key) -> Option<Slot> {
         let entry = self.entries.find(hash, |entry| entry.key == *key)?;
-        entry.used(&mut self.pages, self.frame)
+        entry.used(&mut self.pages, self.now)
     }
 
     /// The image kept beside the pages for `key`, marked used by this
@@ -464,7 +600,9 @@ impl GlyphCache {
     /// kept.
     pub fn find_image(&mut self, key: &Key) -> Option<Arc<Image>> {
         let (hash, _) = key.lookup(&self.seed);
-        self.images.find(hash, key, self.frame)
+        let image = self.images.find(hash, key, self.frame)?;
+        self.outside = self.now;
+        Some(image)
     }
 
     /// `image`, kept beside the pages as `key`'s and used by this frame, in
@@ -480,6 +618,7 @@ impl GlyphCache {
     /// keys as for [`GlyphCache::find_image`], d images dropped, and n
     /// kept.
     pub fn insert_image(&mut self, key: Key, image: Image) -> Arc<Image> {
+        self.outside = self.now;
         let (hash, _) = key.lookup(&self.seed);
         self.images.insert(hash, key, image, self.frame)
     }
@@ -509,7 +648,7 @@ impl GlyphCache {
         create: &mut dyn FnMut(usize, Kind) -> bool,
     ) -> Option<Slot> {
         debug_assert!(width <= MAX_ENTRY && height <= MAX_ENTRY);
-        let frame = self.frame;
+        let now = self.now;
         let placed = self
             .pages
             .iter_mut()
@@ -520,7 +659,7 @@ impl GlyphCache {
             let count = self.pages.iter().filter(|page| page.kind == kind).count();
             let mut index = self.pages.len();
             if count < kind.budget() && create(index, kind) {
-                self.pages.push(Page::new(kind, frame, 0));
+                self.pages.push(Page::new(kind, now));
                 self.cleared.push(index);
             } else {
                 index = self.evict(kind)?;
@@ -528,6 +667,7 @@ impl GlyphCache {
             Some((index, self.pages[index].allocate(width, height)?))
         });
         let Some((page, (x, y))) = placed else {
+            self.outside = now;
             self.full[kind as usize] = self.cleared.is_empty();
             return None;
         };
@@ -541,11 +681,11 @@ impl GlyphCache {
         };
         self.sweep();
         let (hash, identity) = key.lookup(&self.seed);
-        let clears = {
+        let cleared = {
             let page = &mut self.pages[page];
-            page.used = frame;
+            page.used = now;
             page.hashes.push(hash);
-            page.clears
+            page.cleared
         };
         let entry = Entry {
             identity: if identity == COMPARED {
@@ -555,7 +695,7 @@ impl GlyphCache {
             },
             key,
             slot,
-            clears,
+            cleared,
         };
         match self.entries.find_mut(hash, |held| held.key == entry.key) {
             Some(held) => *held = entry,
@@ -575,11 +715,11 @@ impl GlyphCache {
             .pages
             .iter()
             .enumerate()
-            .filter(|(_, page)| page.kind == kind && page.used != frame)
+            .filter(|(_, page)| page.kind == kind && page.used < frame)
             .min_by_key(|(_, page)| page.used)
             .map(|(index, _)| index)?;
         let page = &mut self.pages[index];
-        let cleared = std::mem::replace(page, Page::new(kind, frame, page.clears + 1));
+        let cleared = std::mem::replace(page, Page::new(kind, self.now));
         if !cleared.hashes.is_empty() {
             self.stale.push(cleared.hashes);
         }
@@ -605,8 +745,9 @@ impl GlyphCache {
                 // where the table dropped the entry or its key was inserted
                 // again.
                 let pages = &self.pages;
-                self.entries
-                    .remove(hash, |entry| entry.clears != pages[entry.slot.page].clears);
+                self.entries.remove(hash, |entry| {
+                    entry.cleared != pages[entry.slot.page].cleared
+                });
             }
             if hashes.is_empty() {
                 self.stale.pop();
@@ -891,7 +1032,7 @@ mod tests {
                     &mut |_, _| true,
                 );
                 let Some(slot) = slot else {
-                    assert!(cache.pages.iter().all(|page| page.used == cache.frame));
+                    assert!(cache.pages.iter().all(|page| page.used >= cache.frame));
                     refused += 1;
                     continue;
                 };
@@ -1176,8 +1317,99 @@ mod tests {
         assert!(cache.find(&key(other, FillRule::NonZero, 1.5)).is_none());
     }
 
-    /// Where what stays on the screen uses every page, a new entry waits a
-    /// frame for room. A frame that shows more than the pages hold clears one
+    /// Over thousands of draws of random lines that clear pages of both kinds
+    /// again and again, a line's lease is renewed until a page that one of its
+    /// slots lies in is cleared, and never after. No frame clears a page of a
+    /// line that it renewed or drew.
+    #[test]
+    fn a_lease_lasts_until_a_page_of_its_slots_is_cleared() {
+        struct Line {
+            ids: Vec<u64>,
+            slots: Vec<Slot>,
+            lease: Option<Lease>,
+        }
+        let mut state = 7u64;
+        let mut below = |n: u64| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            (state >> 33) % n
+        };
+        let mut cache = GlyphCache::new();
+        let mut lines: Vec<Line> = (0..600)
+            .map(|_| Line {
+                ids: (0..1 + below(12)).map(|_| below(4000)).collect(),
+                slots: Vec::new(),
+                lease: None,
+            })
+            .collect();
+        let (mut renewed, mut lapsed, mut refused, mut early) = (0, 0, 0, 0);
+        // The frame that last cleared each page.
+        let mut cleared = [0; COVERAGE_PAGES + COLOR_PAGES];
+        let mut drawn = vec![0; lines.len()];
+        for frame in 1..=3000 {
+            cache.begin_frame();
+            for &page in cache.cleared() {
+                cleared[page] = frame;
+                early += 1;
+            }
+            // The lines on the screen move slowly through the text.
+            let first = frame / 4 + below(8) as usize;
+            let shown: Vec<usize> = (first..first + 24).map(|k| k % lines.len()).collect();
+            let mut anew = Vec::new();
+            for &k in &shown {
+                let Some(lease) = lines[k].lease else {
+                    anew.push(k);
+                    continue;
+                };
+                let lost = lines[k]
+                    .slots
+                    .iter()
+                    .any(|slot| cleared[slot.page] > drawn[k]);
+                assert_eq!(cache.renew(lease), !lost);
+                if lost {
+                    lapsed += 1;
+                    anew.push(k);
+                } else {
+                    renewed += 1;
+                }
+            }
+            for &k in &anew {
+                let mark = cache.mark();
+                let mut whole = true;
+                lines[k].slots.clear();
+                for id in lines[k].ids.clone() {
+                    let kind = [Kind::Coverage, Kind::Color][usize::from(id % 3 == 0)];
+                    let sides = [128 + id as u32 % 129, 128 + id as u32 / 129 % 129];
+                    let slot = cache
+                        .find(&picture(id))
+                        .or_else(|| insert(&mut cache, picture(id), kind, sides[0], sides[1]));
+                    whole &= slot.is_some();
+                    lines[k].slots.extend(slot);
+                }
+                lines[k].lease = cache.lease(mark);
+                drawn[k] = frame;
+                assert_eq!(lines[k].lease.is_some(), whole);
+                refused += usize::from(!whole);
+            }
+            for &page in cache.cleared() {
+                cleared[page] = frame;
+            }
+            // Where a page was cleared, it was before a line of the frame used
+            // it.
+            for &k in &shown {
+                if let Some(lease) = lines[k].lease {
+                    assert!(cache.renew(lease));
+                    for (id, slot) in lines[k].ids.iter().zip(&lines[k].slots) {
+                        assert_eq!(cache.find(&picture(*id)), Some(*slot));
+                    }
+                }
+            }
+        }
+        assert!(renewed > 10_000 && lapsed > 100, "{renewed} {lapsed}");
+        assert!(refused > 10 && early > 10, "{refused} {early}");
+    }
+
+    /// Where lines that stay use every page, a letter without room waits a
+    /// frame for one. A frame that shows more than the pages hold clears one
     /// every second time.
     #[test]
     fn a_frame_without_room_makes_the_next_clear_a_page() {
@@ -1191,10 +1423,14 @@ mod tests {
         };
         cache.begin_frame();
         assert!((0..49).all(|id| draw(&mut cache, id).is_some()));
+        let mark = cache.mark();
+        draw(&mut cache, 7).unwrap();
+        let line = cache.lease(mark).unwrap();
         cache.begin_frame();
-        assert!(draw(&mut cache, 7).is_some() && draw(&mut cache, 50).is_none());
+        assert!(cache.renew(line) && draw(&mut cache, 50).is_none());
         cache.begin_frame();
         assert_eq!(cache.cleared(), [0]);
+        assert!(!cache.renew(line));
         assert!(draw(&mut cache, 7).is_some() && draw(&mut cache, 50).is_some());
         cache.begin_frame();
         assert!(cache.cleared().is_empty());
@@ -1204,5 +1440,56 @@ mod tests {
             !cache.cleared().is_empty()
         });
         assert_eq!(clears.count(), 5);
+    }
+
+    /// Nothing leases what lies in no page, what a frame before drew, or the
+    /// entries of another cache.
+    #[test]
+    fn a_lease_takes_entries_of_its_frame_and_cache() {
+        let mut cache = GlyphCache::new();
+        cache.begin_frame();
+        let early = cache.mark();
+        insert(&mut cache, picture(1), Kind::Color, 8, 8).unwrap();
+        let empty = cache.mark();
+        let lease = cache.lease(early).unwrap();
+        assert!(cache.renew(cache.lease(empty).unwrap()));
+        assert!(cache.renew(lease));
+        // An image kept beside the pages, new and found again; a mark after it
+        // is of what follows.
+        let image = Image {
+            kind: Kind::Color,
+            width: 300,
+            height: 1,
+            origin: [0, 0],
+            pixels: vec![0; 1200],
+        };
+        let mark = cache.mark();
+        cache.insert_image(picture(2), image);
+        assert!(cache.lease(mark).is_none());
+        let mark = cache.mark();
+        cache.find_image(&picture(3));
+        assert!(cache.lease(mark).is_some());
+        cache.find_image(&picture(2)).unwrap();
+        assert!(cache.lease(mark).is_none());
+        let mark = cache.mark();
+        cache.find(&picture(1)).unwrap();
+        assert!(cache.lease(mark).is_some());
+        // A frame later a window's lease covers the lines renewed in it.
+        cache.begin_frame();
+        assert!(cache.lease(mark).is_none());
+        let window = cache.mark();
+        assert!(cache.renew(lease));
+        let window = cache.lease(window).unwrap();
+        assert_eq!(window.pages, 1);
+        // The cache that takes this one's place has the same pages and more
+        // frames behind it, and none of the pixels.
+        let mut other = GlyphCache::new();
+        for _ in 0..3 {
+            other.begin_frame();
+        }
+        insert(&mut other, picture(1), Kind::Color, 8, 8).unwrap();
+        assert!(!other.renew(window));
+        assert!(other.lease(mark).is_none());
+        assert!(cache.renew(window));
     }
 }

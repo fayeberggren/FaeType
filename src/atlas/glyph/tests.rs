@@ -1041,3 +1041,77 @@ fn a_refused_outline_is_tried_once() {
         assert_eq!(tried(&mut pages, &face, glyph, &small), (None, tries));
     }
 }
+
+/// Lines of large letters in one page show the pixels that they were drawn
+/// with for as long as their leases are renewed. A change of the density takes
+/// their page from them once no frame shows them, and back at the first
+/// density they are drawn anew as they were. A line with a letter that has no
+/// room, or that is larger than an entry, has no lease.
+#[test]
+fn leased_letters_keep_their_pixels_until_their_page_is_cleared() {
+    type Drawn = (Vec<Shown>, Option<crate::atlas::Lease>);
+    let latin = FaceInstance::new(crate::test_fonts::bundled()[3].clone(), &[]);
+    let texts = ["Hamburg", "fonstiv", "QUICKLY", "brown.!"];
+    let draw = |pages: &mut Pages, size: u32, phase: u8| -> Vec<Drawn> {
+        let line = |text: &str| {
+            let mark = pages.atlas.mark();
+            let letters = text.chars().filter_map(|c| latin.glyph(c));
+            let shown = letters.filter_map(|glyph| pages.draw(&latin, glyph, &style(size, phase)));
+            (shown.collect(), pages.atlas.lease(mark))
+        };
+        texts.map(line).into()
+    };
+    let assert_kept = |pages: &mut Pages, lines: &[Drawn]| {
+        for (line, lease) in lines {
+            assert!(pages.atlas.renew(lease.unwrap()));
+            for shown in line {
+                assert_eq!(&pages.read(shown.slot.unwrap()), shown);
+            }
+        }
+    };
+    let mut pages = Pages::new([1, 0]);
+    pages.begin_frame();
+    let small = draw(&mut pages, 640, 0);
+    for _ in 0..3 {
+        pages.begin_frame();
+        assert_kept(&mut pages, &small);
+    }
+    // Beside those lines, letters of another density fill the page, until some
+    // have no room and are strips.
+    let full = (0..16).any(|phase| {
+        let large = draw(&mut pages, 900, phase);
+        for (line, lease) in &large {
+            assert_eq!(
+                lease.is_some(),
+                line.iter().all(|shown| shown.slot.is_some())
+            );
+        }
+        large.iter().any(|(_, lease)| lease.is_none())
+    });
+    assert!(full);
+    assert_kept(&mut pages, &small);
+    // Then a frame shows a new density alone.
+    pages.begin_frame();
+    let large = draw(&mut pages, 880, 0);
+    assert_eq!(pages.atlas.cleared(), [0]);
+    assert!(
+        small
+            .iter()
+            .all(|(_, lease)| !pages.atlas.renew(lease.unwrap()))
+    );
+    pages.begin_frame();
+    assert_kept(&mut pages, &large);
+    let again = draw(&mut pages, 640, 0);
+    assert_kept(&mut pages, &again);
+    for ((again, _), (line, _)) in again.iter().zip(&small) {
+        for (again, shown) in again.iter().zip(line) {
+            assert_eq!(again.clone_pixels(), shown.clone_pixels());
+        }
+    }
+    // Larger than an entry.
+    assert!(
+        draw(&mut pages, 1600, 0)
+            .iter()
+            .any(|(_, lease)| lease.is_none())
+    );
+}

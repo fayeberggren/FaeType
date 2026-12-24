@@ -518,6 +518,7 @@ impl GlyphCache {
                 return Drawn::Rasterise(slot);
             }
         }
+        self.outside = self.now;
         Drawn::Strips(raster)
     }
 

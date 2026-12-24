@@ -116,7 +116,7 @@ const WARM_START: Result<Measure, &str> = Err("discovery is built for Linux only
 #[cfg(not(target_os = "linux"))]
 const LABEL: Result<Measure, &str> = Err("discovery is built for Linux only");
 
-const ROWS: [Row; 27] = [
+const ROWS: [Row; 28] = [
     Row {
         key: "shape-latin",
         operation: "Shape, Latin with kerning and ligatures",
@@ -220,6 +220,14 @@ const ROWS: [Row; 27] = [
         ceiling: Some(120.0),
         fallback: None,
         measure: Ok(outlines::atlas_hit),
+    },
+    Row {
+        key: "atlas-kept",
+        operation: "Line drawn again under its lease (GlyphCache::renew)",
+        unit: "per line",
+        ceiling: Some(60.0),
+        fallback: None,
+        measure: Ok(outlines::atlas_kept),
     },
     Row {
         key: "shared-cache-hit",

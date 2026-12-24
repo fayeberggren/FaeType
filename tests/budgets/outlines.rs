@@ -292,6 +292,45 @@ pub fn atlas_hit(data: &Path, counter: &Counter) -> Result<Measured, String> {
     )))
 }
 
+/// Drawing [`KEPT_LINES`] lines again under their leases, per line: a frame of
+/// `GlyphCache::renew`s. Each line has a sentence's letters of [`LATIN`] in a
+/// coverage page and one picture in a colour page. O(f × l + g) for f frames, l
+/// lines, and g letters.
+pub fn atlas_kept(_: &Path, counter: &Counter) -> Result<Measured, String> {
+    const FRAMES: usize = 1000;
+    let mut recorder = Recorder::new(counter);
+    let mut cache = GlyphCache::new();
+    cache.begin_frame();
+    let mut leases = Vec::new();
+    for line in 0..KEPT_LINES {
+        let mark = cache.mark();
+        let letters = LATIN[line % LATIN.len()].chars().map(u64::from);
+        let letters = letters.map(|letter| (letter, Kind::Coverage));
+        for (id, kind) in letters.chain([(1 << 32, Kind::Color)]) {
+            let key = Key::Picture(id);
+            if cache.find(&key).is_none() {
+                cache
+                    .insert(key, kind, 12, 16, [0, -12], &mut |_, _| true)
+                    .ok_or("the atlas refused an entry")?;
+            }
+        }
+        leases.push(cache.lease(mark).ok_or("a line without a lease")?);
+    }
+    for _ in 0..FRAMES {
+        cache.begin_frame();
+        let renewed = recorder.part("renew", || leases.iter().all(|&lease| cache.renew(lease)));
+        assert!(renewed, "no page was cleared");
+        recorder.end(KEPT_LINES as f64);
+    }
+    Ok(recorder.finish(format!(
+        "{} frames of {KEPT_LINES} lines, each of letters in one page and a picture in another",
+        number(FRAMES)
+    )))
+}
+
+/// The lines of 16 px text that a window 1.000 px tall shows.
+const KEPT_LINES: usize = 48;
+
 /// The distinct keys of `frames`. O(k²) for k keys.
 fn cache_entries(frames: &[Vec<Key>]) -> usize {
     let mut distinct: Vec<&Key> = Vec::new();
