@@ -33,7 +33,6 @@ use faetype::discovery::{FontCollection, Options, Query};
 use faetype::face::Scratch;
 use faetype::fit::Mode;
 use faetype::layout::{Faces, Families, ParagraphLayout, ParagraphStyle, Style, StyleSpan};
-use faetype::raster::{FillRule, rasterize};
 use faetype::shape::ShapeCache;
 
 // Find the fonts. A later run reads what it found from "my-app"'s cache.
@@ -58,19 +57,18 @@ let layout = ParagraphLayout::new(&mut cache, text, &spans, &flow);
 // Draw each glyph where the layout places it.
 let (width, height) = (layout.width().ceil() as usize, layout.height().ceil() as usize);
 let mut image = vec![0u8; width * height];
-let (mut scratch, mut outline) = (Scratch::default(), Vec::new());
+let (mut scratch, mut coverage) = (Scratch::default(), Vec::new());
 for run in layout.lines().flat_map(|line| line.runs()) {
     for glyph in run.glyphs() {
         let (x, y) = (glyph.x.floor(), glyph.y.round());
         let phase = [glyph.x - x, 0.0];
-        outline.clear();
-        let drawn =
-            run.face.raster(glyph.id, run.size, phase, Mode::None, &mut scratch, &mut outline);
         // A space has no outline.
-        let Some(drawn) = drawn else { continue };
-        let (area, rule) = (drawn.raster, FillRule::NonZero);
-        let coverage = rasterize(area.width, area.height, rule, drawn.overlap, &outline);
-        for (at, covered) in coverage.into_iter().enumerate() {
+        let drawn = run.face.raster(glyph.id, run.size, phase, Mode::None, &mut scratch);
+        let Some(area) = drawn else { continue };
+        coverage.clear();
+        coverage.resize((area.width * area.height) as usize, 0);
+        scratch.fill(&mut coverage, area.width as usize);
+        for (at, &covered) in coverage.iter().enumerate() {
             let (row, column) = (at / area.width as usize, at % area.width as usize);
             let x = x as i32 + area.x + column as i32;
             let y = y as i32 + area.y + row as i32;
