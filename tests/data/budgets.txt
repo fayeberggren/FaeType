@@ -35,7 +35,7 @@ first-runs-arabic x86-64-v3 590284 over
 shape-cache-hit x86-64-v3 285
 outline-glyf x86-64-v3 1918
 outline-cff2 x86-64-v3 23171
-fit-light x86-64-v3 13665
+fit-light x86-64-v3 13667
 rebreak x86-64-v3 116
 keystroke x86-64-v3 2146
 atlas-hit x86-64-v3 101
@@ -62,7 +62,7 @@ first-runs-arabic x86-64-v2 602878 over
 shape-cache-hit x86-64-v2 286
 outline-glyf x86-64-v2 2135
 outline-cff2 x86-64-v2 24915
-fit-light x86-64-v2 14569
+fit-light x86-64-v2 14572
 rebreak x86-64-v2 116
 keystroke x86-64-v2 2184
 atlas-hit x86-64-v2 101

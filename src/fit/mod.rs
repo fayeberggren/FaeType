@@ -37,7 +37,7 @@ mod segments;
 #[cfg(test)]
 mod tests;
 
-pub use globals::{Globals, ScaledStyle, Style};
+pub use globals::{Globals, ScaledStyle, Scripts, Style};
 pub use points::{Point, Points};
 
 use super::outline::{Command, Hints};

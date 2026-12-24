@@ -119,6 +119,9 @@ pub struct Face {
     /// Its colour bitmap strikes by size, ordered on the first colour
     /// bitmap drawn.
     strikes: OnceLock<crate::bitmap::Strikes>,
+    /// Its glyphs' scripts, found on the first outline that grid fitting
+    /// analyses.
+    scripts: OnceLock<fit::Scripts>,
 }
 
 /// Where the tables outlines and metrics read lie in the face's bytes.
@@ -334,6 +337,7 @@ impl Face {
             svg: Default::default(),
             formats: OnceLock::new(),
             strikes: OnceLock::new(),
+            scripts: OnceLock::new(),
         })
     }
 
@@ -445,6 +449,23 @@ impl Face {
                 }
             }
         });
+    }
+
+    /// The scripts that grid fitting analyses its glyphs by, found on the
+    /// first call: each character `cmap` covers is looked up once, except in
+    /// a 3/0 subtable of the Symbol encoding, which has no Windows 3.1 font
+    /// page and whose dingbat faces' glyphs are of no script. O(s + c log s +
+    /// g) once for s segments or groups, the c codes they span, and g glyphs
+    /// ([`fit::Scripts::new`]).
+    pub fn fit_scripts(&self) -> &fit::Scripts {
+        self.scripts.get_or_init(|| {
+            fit::Scripts::new(self.glyph_count, |visit| {
+                let symbol = matches!(self.cmap.subtable, Some((_, _, cmap::Encoding::Symbol)));
+                if !symbol {
+                    self.characters(|c, glyph| visit(u32::from(c), glyph));
+                }
+            })
+        })
     }
 
     /// The names of the glyphs, `None` for a face without any: those of a
@@ -983,7 +1004,7 @@ impl FaceInstance {
             Outlines::Cff(cff) | Outlines::Cff2(cff) => cff.fonts.len(),
             _ => 0,
         };
-        size_of::<Instance>() + 4 * words + Globals::most_bytes(face.glyph_count, fonts)
+        size_of::<Instance>() + 4 * words + Globals::most_bytes(fonts)
     }
 
     /// The region scalars of `GDEF`'s variation store at the instance,
@@ -1389,12 +1410,8 @@ impl FaceInstance {
         drawn
     }
 
-    /// Grid fitting's metrics of the instance, set up on the first call:
-    /// each character `cmap` covers is looked up once, except in a 3/0
-    /// subtable of the Symbol encoding, which has no Windows 3.1 font page
-    /// and whose dingbat faces' glyphs are of no script. O(s + c log s + g)
-    /// once for s segments or groups, the c codes they span, and g glyphs
-    /// ([`Globals::new`]).
+    /// Grid fitting's metrics of the instance, set up on the first call.
+    /// O(b) once for the b bytes of its CFF Private DICTs' alignment zones.
     pub fn fit_globals(&self) -> &Globals {
         self.0.fit.get_or_init(|| {
             let face = &self.0.face;
@@ -1414,25 +1431,15 @@ impl FaceInstance {
                 }
                 _ => Vec::new(),
             };
-            Globals::new(
-                face.head.units_per_em,
-                face.glyph_count,
-                |visit| {
-                    let symbol = matches!(face.cmap.subtable, Some((_, _, cmap::Encoding::Symbol)));
-                    if !symbol {
-                        face.characters(|c, glyph| visit(u32::from(c), glyph));
-                    }
-                },
-                blues,
-            )
+            Globals::new(face.head.units_per_em, blues)
         })
     }
 
     /// Grid fitting's zones and standard stem height for `glyph`'s script,
     /// measured when a glyph of it first asks. A reference character past
     /// [`MAX_REFERENCE_WORK`] counts as one the face lacks. O(1) after
-    /// [`FaceInstance::fit_globals`], and once a script its reference
-    /// characters' loads ([`Globals::style`]).
+    /// [`FaceInstance::fit_globals`] and [`Face::fit_scripts`], and once a
+    /// script its reference characters' loads ([`Globals::style`]).
     pub fn fit_style(&self, glyph: u16) -> &fit::Style {
         self.fit_style_within(glyph, MAX_REFERENCE_WORK)
     }
@@ -1440,10 +1447,10 @@ impl FaceInstance {
     /// [`FaceInstance::fit_style`] with the reference characters loaded
     /// within `left` units of decoder work. O(as for it).
     fn fit_style_within(&self, glyph: u16, mut left: u64) -> &fit::Style {
-        let globals = self.fit_globals();
-        let mut scratch = Scratch::default();
-        globals.style(globals.script_of(glyph), &mut |c, commands| {
-            let Some(glyph) = self.0.face.glyph(c) else {
+        let (face, globals) = (&self.0.face, self.fit_globals());
+        let (scripts, mut scratch) = (face.fit_scripts(), Scratch::default());
+        globals.style(scripts, scripts.of(glyph), &mut |c, commands| {
+            let Some(glyph) = face.glyph(c) else {
                 return false;
             };
             let limit = left.min(MAX_WORK);
@@ -1457,8 +1464,9 @@ impl FaceInstance {
     /// does, grid-fitted under `mode` for `size` device pixels per em:
     /// only y coordinates move, each by at most a pixel at that size. O(p
     /// log s + s log s) for p points and s segments or stems beyond the load,
-    /// plus the instance's metrics on its first fitted glyph
-    /// ([`FaceInstance::fit_globals`]).
+    /// plus what fitting measures of the instance and its face on the first
+    /// fitted glyphs ([`FaceInstance::fit_globals`],
+    /// [`FaceInstance::fit_style`]).
     pub fn fitted_outline(
         &self,
         glyph: u16,
@@ -1502,7 +1510,7 @@ impl FaceInstance {
             globals,
             scale,
             || {
-                let (key, script) = (size.to_bits(), globals.script_of(glyph));
+                let (key, script) = (size.to_bits(), face.fit_scripts().of(glyph));
                 let cached = scaled.as_ref().is_some_and(|(of, size, last, _)| {
                     std::ptr::eq(of.as_ptr(), instance) && *size == key && *last == script
                 });

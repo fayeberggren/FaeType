@@ -1,11 +1,12 @@
-//! What fitting measures once per face instance: the script of each
-//! glyph; for each script, when a glyph of it first needs them, its blue
-//! zones and standard stem height from its reference characters
+//! What fitting measures once: per face, the script of each glyph; per
+//! instance of it, for each script, when a glyph of it first needs them, its
+//! blue zones and standard stem height from its reference characters
 //! (`scripts`), as the FreeType auto-hinter's global analysis measures them
 //! ("Blue Zones": the median flat and round extrema of a zone's characters
-//! give its reference and overshoot); and each CFF Private DICT's validated
+//! give its reference and overshoot), and each CFF Private DICT's validated
 //! alignment zones; and what it derives from those at a size.
 
+use std::cmp::Reverse;
 use std::sync::OnceLock;
 
 use super::super::outline::Command;
@@ -36,19 +37,26 @@ pub struct Style {
     pub reach: f32,
 }
 
-/// The script of a glyph of no analysed one, past every index in
-/// [`SCRIPTS`].
+/// The script of a glyph of no analysed one, past every place among a
+/// face's.
 const NO_SCRIPT: u8 = u8::MAX;
+
+/// The scripts that a face covers, for outline analysis.
+#[derive(Debug)]
+pub struct Scripts {
+    /// Their indices in [`SCRIPTS`].
+    covered: Vec<u8>,
+    /// Each glyph's script, by its place among those covered.
+    of_glyph: Vec<u8>,
+}
 
 /// A face instance's fitting metrics.
 #[derive(Debug, Default)]
 pub struct Globals {
     units_per_em: f32,
-    /// One for each of [`SCRIPTS`], measured when first asked for.
-    styles: Vec<OnceLock<Style>>,
-    /// Each glyph's index in them.
-    script_of_glyph: Vec<u8>,
     blues: Vec<Blues>,
+    /// One for each script that the face covers, once one is asked for.
+    styles: OnceLock<Vec<OnceLock<Style>>>,
 }
 
 /// A zone at a size. Its positions in font units run outward: up for a top
@@ -165,17 +173,80 @@ fn script_code(c: char) -> [u8; 4] {
 }
 
 /// The index in [`SCRIPTS`] of the script coded `code`. O(scripts).
-fn script_index(code: [u8; 4]) -> Option<usize> {
-    SCRIPTS
-        .iter()
-        .position(|script| script.codes.contains(&code))
+fn script_index(code: [u8; 4]) -> Option<u8> {
+    let mut scripts = (0..).zip(SCRIPTS);
+    let (index, _) = scripts.find(|(_, script)| script.codes.contains(&code))?;
+    Some(index)
+}
+
+impl Scripts {
+    /// The scripts of a face of `glyph_count` glyphs: `mappings` calls its
+    /// argument with characters and the glyphs the face's `cmap` maps them
+    /// to. A glyph takes the script of the first character of a listed
+    /// script `mappings` gives it, and a glyph of none the script most
+    /// glyphs take, of two the one listed first. O(n × c + g) for n mapped
+    /// characters, c ≤ 5 codes of each of the 54 scripts looked up where the
+    /// script changes, and g glyphs.
+    pub fn new(glyph_count: u16, mappings: impl FnOnce(&mut dyn FnMut(u32, u16))) -> Scripts {
+        let mut of_glyph = vec![NO_SCRIPT; usize::from(glyph_count)];
+        // Each script's index in the list, and how many glyphs take it.
+        let mut covered: Vec<(u8, u32)> = Vec::new();
+        let mut last: Option<([u8; 4], Option<usize>)> = None;
+        mappings(&mut |c, id| {
+            let Some(c) = char::from_u32(c) else {
+                return;
+            };
+            let Some(slot) = of_glyph.get_mut(usize::from(id)) else {
+                return;
+            };
+            if *slot != NO_SCRIPT {
+                return;
+            }
+            let code = script_code(c);
+            let place = match last {
+                Some((last_code, place)) if last_code == code => place,
+                _ => {
+                    let place = script_index(code).map(|script| {
+                        let known = covered.iter().position(|&(index, _)| index == script);
+                        known.unwrap_or_else(|| {
+                            covered.push((script, 0));
+                            covered.len() - 1
+                        })
+                    });
+                    last = Some((code, place));
+                    place
+                }
+            };
+            if let Some(place) = place {
+                *slot = place as u8;
+                covered[place].1 += 1;
+            }
+        });
+        let main = (covered.iter().enumerate())
+            .max_by_key(|&(_, &(script, glyphs))| (glyphs, Reverse(script)));
+        if let Some((main, _)) = main {
+            for script in of_glyph.iter_mut().filter(|s| **s == NO_SCRIPT) {
+                *script = main as u8;
+            }
+        }
+        Scripts {
+            covered: covered.into_iter().map(|(script, _)| script).collect(),
+            of_glyph,
+        }
+    }
+
+    /// The place of `glyph`'s script among those the face covers, `None` for
+    /// a glyph of none. O(1).
+    pub fn of(&self, glyph: u16) -> Option<usize> {
+        let script = *self.of_glyph.get(usize::from(glyph))?;
+        (script != NO_SCRIPT).then_some(usize::from(script))
+    }
 }
 
 impl Globals {
-    /// The most bytes the metrics of a face of `glyph_count` glyphs and
-    /// `fonts` CFF Private DICTs take: a byte for each glyph, and every
-    /// script's style and every DICT's zones. O(1).
-    pub fn most_bytes(glyph_count: u16, fonts: usize) -> usize {
+    /// The most bytes the metrics of a face with `fonts` CFF Private DICTs
+    /// take: every script's style and every DICT's zones. O(1).
+    pub fn most_bytes(fonts: usize) -> usize {
         const STYLES: usize = {
             let (mut zones, mut script) = (0, 0);
             while script < SCRIPTS.len() {
@@ -186,63 +257,16 @@ impl Globals {
         };
         const FONT: usize =
             size_of::<Blues>() + (MAX_BLUE_VALUES + MAX_OTHER_BLUES) / 2 * size_of::<blues::Zone>();
-        usize::from(glyph_count) + STYLES + fonts * FONT
+        STYLES + fonts * FONT
     }
 
-    /// The metrics of a face of `units_per_em` and `glyph_count` glyphs,
-    /// its scripts' not measured yet: `mappings` calls its argument with
-    /// characters and the glyphs the face's `cmap` maps them to, and `blues`
-    /// are its CFF Private DICTs' zones. A glyph takes the script of the
-    /// first character of a listed script `mappings` gives it, and a glyph
-    /// of none the script most glyphs take. O(n × c + g) for n mapped
-    /// characters, c ≤ 5 codes of each of the 54 scripts looked up where the
-    /// script changes, and g glyphs.
-    pub fn new(
-        units_per_em: u16,
-        glyph_count: u16,
-        mappings: impl FnOnce(&mut dyn FnMut(u32, u16)),
-        blues: Vec<Blues>,
-    ) -> Globals {
-        let mut script_of_glyph = vec![NO_SCRIPT; usize::from(glyph_count)];
-        let mut counts = vec![0u32; SCRIPTS.len()];
-        let mut last: Option<([u8; 4], Option<usize>)> = None;
-        mappings(&mut |c, id| {
-            let Some(c) = char::from_u32(c) else {
-                return;
-            };
-            let Some(slot) = script_of_glyph.get_mut(usize::from(id)) else {
-                return;
-            };
-            if *slot != NO_SCRIPT {
-                return;
-            }
-            let code = script_code(c);
-            let index = match last {
-                Some((last_code, index)) if last_code == code => index,
-                _ => {
-                    let index = script_index(code);
-                    last = Some((code, index));
-                    index
-                }
-            };
-            if let Some(index) = index {
-                *slot = index as u8;
-                counts[index] += 1;
-            }
-        });
-        if let Some(main) = (0..SCRIPTS.len())
-            .filter(|&index| counts[index] > 0)
-            .max_by_key(|&index| (counts[index], std::cmp::Reverse(index)))
-        {
-            for script in script_of_glyph.iter_mut().filter(|s| **s == NO_SCRIPT) {
-                *script = main as u8;
-            }
-        }
+    /// The metrics of a face of `units_per_em`, its scripts' not measured
+    /// yet: `blues` are its CFF Private DICTs' zones. O(1).
+    pub fn new(units_per_em: u16, blues: Vec<Blues>) -> Globals {
         Globals {
             units_per_em: f32::from(units_per_em),
-            styles: vec![OnceLock::new(); SCRIPTS.len()],
-            script_of_glyph,
             blues,
+            styles: OnceLock::new(),
         }
     }
 
@@ -250,19 +274,14 @@ impl Globals {
         self.units_per_em
     }
 
-    /// The index of `glyph`'s script among those fitting knows, `None` for
-    /// a glyph of none. O(1).
-    pub fn script_of(&self, glyph: u16) -> Option<usize> {
-        let script = *self.script_of_glyph.get(usize::from(glyph))?;
-        (script != NO_SCRIPT).then_some(usize::from(script))
-    }
-
-    /// The style of script `script`, no zones for `None`, measured on the
-    /// first call: `load` draws a character's glyph in font units at the
-    /// instance, `false` without one. O(1), and once a script O(Σ (l_r + p_r
-    /// log p_r)) for each reference character's load l_r and points p_r.
+    /// The style of the script at place `script` of the face's `scripts`,
+    /// no zones for `None`, measured on the first call: `load` draws a
+    /// character's glyph in font units at the instance, `false` without one.
+    /// O(1), and once a script O(Σ (l_r + p_r log p_r)) for each reference
+    /// character's load l_r and points p_r.
     pub fn style(
         &self,
+        scripts: &Scripts,
         script: Option<usize>,
         load: &mut dyn FnMut(char, &mut Vec<Command>) -> bool,
     ) -> &Style {
@@ -271,8 +290,11 @@ impl Globals {
             standard: None,
             reach: 0.0,
         };
-        script.map_or(&NONE, |script| {
-            self.styles[script].get_or_init(|| measure(&SCRIPTS[script], self.units_per_em, load))
+        script.map_or(&NONE, |place| {
+            let covered = &scripts.covered;
+            let styles = (self.styles).get_or_init(|| vec![OnceLock::new(); covered.len()]);
+            let script = &SCRIPTS[usize::from(covered[place])];
+            styles[place].get_or_init(|| measure(script, self.units_per_em, load))
         })
     }
 

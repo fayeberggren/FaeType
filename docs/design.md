@@ -730,10 +730,11 @@ With outline analysis:
 | Weak: control points and smooth on-curve points | In proportion between the nearest moved points of their contour, or with the nearer one when they lie outside both |
 
 The cost is O(p log s + s log s) per glyph for p points and s segments or stems.
-An instance measures a script when it first analyses an outline of it
-(`FaceInstance::fit_style`), loading each of the script's reference characters
-once. A `Scratch` keeps the zones and stem scaled for the instance, size, and
-script it last fitted.
+A face finds which script each glyph is of when an outline is first analysed
+(`Face::fit_scripts`). An instance measures a script when it first analyses an
+outline of it (`FaceInstance::fit_style`), loading each of the script's reference
+characters once. A `Scratch` keeps the zones and stem scaled for the instance,
+size, and script it last fitted.
 
 A script's reference characters load within 2²⁶ units of
 [decoder work](#outlines-and-variations) together (`MAX_REFERENCE_WORK`). One

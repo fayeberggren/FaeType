@@ -317,7 +317,7 @@ fn snaps_stems_and_zones_of_an_analysed_outline() {
 
 /// Globals of a face of 1.000 units per em with no characters.
 fn empty_globals(blues: Vec<Blues>) -> Globals {
-    Globals::new(1000, 1, |_| {}, blues)
+    Globals::new(1000, blues)
 }
 
 #[test]
@@ -391,7 +391,8 @@ fn widens_a_thin_stem_its_zone_and_the_grid_would_close() {
     // at 460 and the baseline at 0, and a bar from 450 to 470: at 20 ppem
     // its lower edge lies on pixel 9 and its upper edge in the x-height
     // zone, fitted to pixel 9 as well.
-    let globals = Globals::new(1000, 3, |visit| visit(u32::from('x'), 1), Vec::new());
+    let scripts = Scripts::new(3, |visit| visit(u32::from('x'), 1));
+    let globals = Globals::new(1000, Vec::new());
     let mut loads = 0;
     let mut load = |c, commands: &mut Vec<Command>| {
         commands.extend(rectangles(&[(0.0, 0.0, 500.0, 460.0)]));
@@ -399,10 +400,10 @@ fn widens_a_thin_stem_its_zone_and_the_grid_would_close() {
         c == 'x'
     };
     // Glyph 2, which no character maps to, takes the face's main script.
-    let latin = globals.script_of(2);
+    let latin = scripts.of(2);
     let scale = 0.02;
-    let style = globals.style(latin, &mut load).scaled(scale);
-    assert_eq!(globals.style(latin, &mut load).zones.len(), 2);
+    let style = globals.style(&scripts, latin, &mut load).scaled(scale);
+    assert_eq!(globals.style(&scripts, latin, &mut load).zones.len(), 2);
     // One load measures both zones, and the second call takes none.
     assert_eq!(loads, 1);
     let mut commands = rectangles(&[(0.0, 450.0, 400.0, 470.0)]);

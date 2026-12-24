@@ -873,11 +873,11 @@ fn locations(face: &Face) -> (Vec<Vec<(Tag, f32)>>, usize) {
 /// The most decoder work the reference characters of one of `instance`'s
 /// scripts take. O(g) for g glyphs, and those characters' loads.
 fn reference_work(instance: &FaceInstance, scratch: &mut Scratch) -> u64 {
-    let globals = instance.fit_globals();
+    let (globals, scripts) = (instance.fit_globals(), instance.face().fit_scripts());
     let mut most = 0;
     for glyph in 0..instance.face().glyph_count {
         let mut work = 0;
-        globals.style(globals.script_of(glyph), &mut |c, commands| {
+        globals.style(scripts, scripts.of(glyph), &mut |c, commands| {
             let Some(glyph) = instance.glyph(c) else {
                 return false;
             };
