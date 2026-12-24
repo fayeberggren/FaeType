@@ -356,7 +356,9 @@ mod tests {
                 conditional.push(c);
             }
         }
-        let plain: Vec<char> = "aiIjJzZ .'0é中\u{300}\u{307}\u{316}ß".chars().collect();
+        // U+100041 has the low bits of A.
+        let plain = "aiIjJzZ .'0é中\u{300}\u{307}\u{316}ß\u{100041}";
+        let plain: Vec<char> = plain.chars().collect();
         let mut state = 1u64;
         let mut random = |n: usize| {
             state = state.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
