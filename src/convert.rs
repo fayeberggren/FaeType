@@ -20,6 +20,7 @@
 
 mod cff;
 mod charstrings;
+mod composites;
 mod layers;
 mod named_points;
 mod quadratics;
@@ -41,8 +42,9 @@ use crate::tables::glyf::{self, Packed};
 use crate::tables::glyph_names::{self, MACINTOSH};
 use crate::tables::{Error, Result, Tag, layout, name, round, u16_at, u32_at, var};
 use charstrings::{Charstrings, Drawing};
+use composites::Composites;
 use shape::{Glyphs, charge};
-use truetype::{Contours, Variations};
+use truetype::{Contours, Moves, Variations};
 use variations::Store;
 
 /// A kind of outlines.
@@ -718,6 +720,7 @@ fn to_truetype(
     let mut most = [0; 2];
     let (mut blank, mut still, mut redrawn) = (0, 0, false);
     let mut packed = Packed::default();
+    let mut composites = Composites::default();
     for glyph in 0..count {
         let placement = glyphs.read(glyph)?;
         let overlap = glyphs.overlaps()?;
@@ -759,16 +762,21 @@ fn to_truetype(
             };
             vertical.push((vmtx.advance(glyph), bearing, length(y0, y1)));
         }
+        let limit = f32::from(i16::MAX);
+        let moves: Moves = (placement.moves.iter())
+            .map(|(region, by)| (*region, by.map(|by| round(by.clamp(-limit, limit)) as i32)))
+            .collect();
         if axes > 0 {
-            let limit = f32::from(i16::MAX);
-            let moves: Vec<(u16, [i32; 3])> = (placement.moves.iter())
-                .map(|(region, by)| (*region, by.map(|by| round(by.clamp(-limit, limit)) as i32)))
-                .collect();
-            variations.push(&contours, &moves, &mut spent);
+            let [count, _] = contours.counts();
+            variations.push(count, contours.varied(), &moves, &mut spent);
         }
+        composites.push(&contours, moves, overlap, &mut spent);
         glyphs.charge(spent)?;
         within(glyf.len() + variations.bytes())?;
     }
+    let mut spent = 0;
+    let parts = composites.write(&mut glyf, &mut offsets, &mut variations, &mut spent);
+    glyphs.charge(spent)?;
     lose(losses, Loss::Blank(blank));
     if redrawn {
         lose(losses, Loss::Curves);
@@ -794,12 +802,16 @@ fn to_truetype(
             add(table, second);
         }
     }
-    // No composites and no instructions, which would need one zone.
+    // Of composites as of others, and one zone, as without instructions.
     let mut maxp = vec![0, 1, 0, 0];
-    for value in [usize::from(count), most[0], most[1], 0, 0, 1] {
+    let [points, contours] = most;
+    for value in [usize::from(count), points, contours, points, contours, 1] {
         maxp.extend((value as u16).to_be_bytes());
     }
-    maxp.resize(32, 0);
+    maxp.resize(28, 0);
+    for value in [parts, 1.min(parts)] {
+        maxp.extend((value as u16).to_be_bytes());
+    }
     add(MAXP, maxp);
     // One range of every size: smoothing, in y as well, and no grid fitting.
     add(GASP, vec![0, 1, 0, 1, 0xff, 0xff, 0, 0x0a]);

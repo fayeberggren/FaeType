@@ -768,8 +768,9 @@ pub mod tests {
         contours
             .write(&mut glyf, false, &mut Packed::default())
             .unwrap();
-        variations.push(&contours, &[], &mut 0);
-        variations.push(&Contours::none(), &[], &mut 0);
+        for own in [&contours, &Contours::none()] {
+            variations.push(own.counts()[0], own.varied(), &[], &mut 0);
+        }
         let axis = [
             &b"\0\x01\0\0\0\x10\0\x02\0\x01\0\x14\0\0\0\x08"[..],
             b"wght\0\0\0\0\0\0\0\0\0\x01\0\0\0\0\x01\0",

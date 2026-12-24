@@ -66,14 +66,15 @@ const LANES: u64 = 0x0101_0101_0101_0101;
 /// [`REPEAT`] in each byte of a word.
 const REPEATS: u64 = REPEAT as u64 * LANES;
 
-const ARG_1_AND_2_ARE_WORDS: u16 = 0x0001;
-const ARGS_ARE_XY_VALUES: u16 = 0x0002;
+pub(crate) const ARG_1_AND_2_ARE_WORDS: u16 = 0x0001;
+pub(crate) const ARGS_ARE_XY_VALUES: u16 = 0x0002;
 const WE_HAVE_A_SCALE: u16 = 0x0008;
-const MORE_COMPONENTS: u16 = 0x0020;
+pub(crate) const MORE_COMPONENTS: u16 = 0x0020;
 const WE_HAVE_AN_X_AND_Y_SCALE: u16 = 0x0040;
 const WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080;
 const WE_HAVE_INSTRUCTIONS: u16 = 0x0100;
 const USE_MY_METRICS: u16 = 0x0200;
+pub(crate) const OVERLAP_COMPOUND: u16 = 0x0400;
 const SCALED_COMPONENT_OFFSET: u16 = 0x0800;
 const UNSCALED_COMPONENT_OFFSET: u16 = 0x1000;
 

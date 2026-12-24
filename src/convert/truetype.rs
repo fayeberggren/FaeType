@@ -189,6 +189,22 @@ impl Contours {
         Some(bounds.map(|value| value as i16))
     }
 
+    /// Whether each point lies on the curve. O(1).
+    pub fn on(&self) -> &[bool] {
+        &self.on
+    }
+
+    /// Where each contour ends. O(1).
+    pub fn ends(&self) -> &[usize] {
+        &self.ends
+    }
+
+    /// Each region with how far it moves the points. O(1).
+    pub fn varied(&self) -> impl Iterator<Item = (u16, &[[i32; 2]])> {
+        let layers = self.layers[1..].iter().map(|layer| &layer[..]);
+        self.regions.iter().copied().zip(layers)
+    }
+
     /// Its points and contours. O(1).
     pub fn counts(&self) -> [usize; 2] {
         [self.on.len(), self.ends.len()]
@@ -233,13 +249,25 @@ fn halfway(layers: &[Vec<[i32; 2]>], [a, p, b]: [usize; 3]) -> bool {
     })
 }
 
+/// How far each region moves a glyph's advance, vertical origin, and vertical
+/// advance.
+pub type Moves = Vec<(u16, [i32; 3])>;
+
+/// What a region does to a glyph: how far it moves each point, if any, and the
+/// metrics, as [`Moves`] have them.
+type Part<'a> = (Option<&'a [[i32; 2]]>, [i32; 3]);
+
+/// The tuple variations of a glyph, each its region and the bytes of its packed
+/// deltas, and these deltas.
+type Tuples<'a> = (&'a [(u16, u32)], &'a [u8]);
+
 /// `gvar` in the making.
 #[derive(Debug, Default)]
 pub struct Variations {
     /// The tuple variations of one glyph after another, each its region and
     /// the bytes of its packed deltas, and where those of each glyph end.
     tuples: Vec<(u16, u32)>,
-    glyphs: Vec<usize>,
+    ends: Vec<usize>,
     /// The packed deltas of all tuples, in order.
     deltas: Vec<u8>,
 }
@@ -250,29 +278,51 @@ impl Variations {
         self.deltas.len()
     }
 
-    /// Adds the next glyph, of `contours`, whose advance, vertical origin,
-    /// and vertical advance move by `moves` in each region. The work on these
-    /// joins `work`. O(r × (p + log r)) for p points and r regions.
-    pub fn push(&mut self, contours: &Contours, moves: &[(u16, [i32; 3])], work: &mut u64) {
-        let count = contours.on.len();
-        // For each region its layer of the contours, 0 for one without, and its
-        // part in the metrics.
-        let metrics = moves.iter().map(|&(region, by)| (region, (0, by)));
-        let mut regions: BTreeMap<u16, (usize, [i32; 3])> = metrics.collect();
-        for (&region, layer) in contours.regions.iter().zip(1..) {
-            regions.entry(region).or_default().0 = layer;
+    /// The tuples of each glyph.
+    pub fn glyphs(&self) -> impl Iterator<Item = Tuples<'_>> {
+        let (mut first, mut rest) = (0, &self.deltas[..]);
+        self.ends.iter().map(move |&end| {
+            let tuples = &self.tuples[first..end];
+            first = end;
+            let size = tuples.iter().map(|(_, size)| *size as usize).sum();
+            let (deltas, after) = rest.split_at(size);
+            rest = after;
+            (tuples, deltas)
+        })
+    }
+
+    /// Adds the next glyph, with these tuples. O(b) for their b bytes.
+    pub fn copy(&mut self, (tuples, deltas): Tuples) {
+        self.tuples.extend(tuples);
+        self.deltas.extend(deltas);
+        self.ends.push(self.tuples.len());
+    }
+
+    /// Adds the next glyph, of `count` points that `layers` move, each its region
+    /// and how far, and whose metrics move by `moves`. The work on these joins
+    /// `work`. O(r × (p + log r)) for p points and r regions.
+    pub fn push<'a>(
+        &mut self,
+        count: usize,
+        layers: impl Iterator<Item = (u16, &'a [[i32; 2]])>,
+        moves: &[(u16, [i32; 3])],
+        work: &mut u64,
+    ) {
+        let metrics = moves.iter().map(|&(region, by)| (region, (None, by)));
+        let mut regions: BTreeMap<u16, Part> = metrics.collect();
+        for (region, layer) in layers {
+            regions.entry(region).or_default().0 = Some(layer);
         }
-        // The outline's own have their points counted.
-        let others = regions.len() - contours.regions.len();
-        *work += TUPLE * regions.len() as u64 + (others * count) as u64;
         for (region, (layer, [advance, origin, height])) in regions {
+            // The outline's own have their points counted.
+            *work += TUPLE + if layer.is_none() { count as u64 } else { 0 };
             // The four phantom points follow the outline's.
             let phantoms = [[0, 0], [advance, 0], [0, origin], [0, origin - height]];
             let start = self.deltas.len();
             for axis in 0..2 {
                 let mut deltas: Vec<i32> = match layer {
-                    0 => vec![0; count],
-                    _ => contours.layers[layer].iter().map(|by| by[axis]).collect(),
+                    None => vec![0; count],
+                    Some(layer) => layer.iter().map(|by| by[axis]).collect(),
                 };
                 deltas.extend(phantoms.map(|by| by[axis]));
                 pack(&mut self.deltas, &deltas);
@@ -280,7 +330,7 @@ impl Variations {
             let size = self.deltas.len() - start;
             self.tuples.push((region, size as u32));
         }
-        self.glyphs.push(self.tuples.len());
+        self.ends.push(self.tuples.len());
     }
 
     /// The table, over `axes` axes, and how many glyphs it leaves without
@@ -330,13 +380,7 @@ impl Variations {
             .map(|region| (region, header(regions.get(region))))
             .collect();
         let (mut data, mut offsets, mut left_out) = (Vec::new(), vec![0], 0);
-        let (mut first, mut rest) = (0, &self.deltas[..]);
-        for &end in &self.glyphs {
-            let tuples = &self.tuples[first..end];
-            first = end;
-            let size = tuples.iter().map(|(_, size)| *size as usize).sum();
-            let (deltas, after) = rest.split_at(size);
-            rest = after;
+        for (tuples, deltas) in self.glyphs() {
             let own = tuples.iter().map(|(region, _)| 2 + headers[region].len());
             let start = 4 + own.sum::<usize>();
             let fits = start <= 0xffff
@@ -365,7 +409,7 @@ impl Variations {
         out.extend((axes as u16).to_be_bytes());
         out.extend((shared.len() as u16).to_be_bytes());
         out.extend((shared_at as u32).to_be_bytes());
-        out.extend((self.glyphs.len() as u16).to_be_bytes());
+        out.extend((self.ends.len() as u16).to_be_bytes());
         out.extend(u16::from(long).to_be_bytes());
         out.extend((data_at as u32).to_be_bytes());
         out.extend(offsets);
