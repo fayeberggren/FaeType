@@ -1,6 +1,7 @@
 //! Unit tests of segmentation, one module for each set of rules.
 
 use super::*;
+use crate::unicode::complex;
 
 mod grapheme {
     use crate::unicode::segment::*;
@@ -409,6 +410,13 @@ fn runs_are_skipped_as_if_read() {
             characters[(random >> 16) as usize % characters.len()]
         });
         let text: String = text.take(12).collect();
+
+        let flags = flags(&text, false);
+        let mut expected: Vec<usize> = complex::breaks(&text).collect();
+        expected.extend((1..flags.len()).filter(|&at| flags[at] & BREAK != 0));
+        expected.sort_unstable();
+        let found = line_breaks(&text, false).map(|found| found.offset);
+        assert_eq!(found.collect::<Vec<_>>(), expected, "{text:?}");
 
         let mut expected: Vec<usize> = WORDS
             .boundaries::<true>(&text)

@@ -3812,9 +3812,9 @@ selecting and moving by words, come from one reading of the text:
 
 The table is one for all four scripts: 2^18 rows of 4 weights of 4 bits, 512 KiB.
 There is no list of words, so an unknown word is judged by its spelling and its
-neighbours as a known one is. `segment::words` needs no heap for them: the
-annexes' automaton stops at a run, which is then read for its words, and goes on
-after it with the run's last character, all that the rules need of it.
+neighbours as a known one is. `segment::words` and `line_breaks` need no heap for
+them: the annexes' automaton stops at a run, which is then read for its words, and
+goes on after it with the run's last character, all that the rules need of it.
 
 `tools/ucd-gen/` learns the weights by logistic regression from sentences whose
 words people marked, from texts whose authors typed zero width spaces between

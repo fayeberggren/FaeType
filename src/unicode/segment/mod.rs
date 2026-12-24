@@ -274,10 +274,12 @@ pub fn sentences(text: &str) -> impl Iterator<Item = usize> {
     SENTENCES.boundaries::<true>(text).map(|found| found.offset)
 }
 
-/// The line break opportunities of `text`, those of [`flags`], after its
-/// start and up to its end. O(1); iterating is O(n) for n bytes.
+/// The line break opportunities of `text`, those of [`flags`] and of
+/// [`breaks`](super::complex::breaks), after its start and up to its end. O(bytes
+/// before the first run of that); iterating is O(n) for n bytes.
+#[inline]
 pub fn line_breaks(text: &str, chinese_or_japanese: bool) -> impl Iterator<Item = Break> {
-    lines(chinese_or_japanese).boundaries::<true>(text)
+    lines(chinese_or_japanese).with_words(text, Purpose::Lines)
 }
 
 /// What lies at each byte offset of `text`: a grapheme cluster boundary, a
