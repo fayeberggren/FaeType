@@ -508,6 +508,10 @@ impl Shapes {
     /// Drops the items from `items` on and the clusters from `clusters` on.
     /// O(1) for each dropped.
     pub fn truncate(&mut self, items: usize, clusters: usize) {
+        // Each item has a cluster.
+        if clusters >= self.count() {
+            return;
+        }
         self.items.truncate(items);
         // The first cluster dropped has the sums of those before it.
         self.clusters.truncate(clusters + 1);
