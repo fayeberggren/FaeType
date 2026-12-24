@@ -449,9 +449,10 @@ impl GlyphCache {
     }
 
     /// Starts a frame, whose uses protect their pages from eviction. After a
-    /// frame that used every page of a kind and lacked room, it clears the
-    /// least recently used of them first: what a screen shows takes far less
-    /// than the budget, so the pages hold mostly what it no longer does. A
+    /// frame that used every page of a kind and lacked room, it clears one of
+    /// them first: what a screen shows takes far less than the budget, so the
+    /// pages hold mostly what it no longer does. They take turns, so that a
+    /// letter that stays in each keeps none of them from being cleared. A
     /// frame that has just cleared a page asks for no other, so where even
     /// that leaves too little room, every second frame clears one. O(p) for
     /// the p pages.
@@ -462,7 +463,7 @@ impl GlyphCache {
         let full = std::mem::take(&mut self.full);
         for kind in [Kind::Coverage, Kind::Color] {
             if full[kind as usize] {
-                self.evict(kind);
+                self.evict(kind, |page| page.cleared);
             }
         }
     }
@@ -662,7 +663,7 @@ impl GlyphCache {
                 self.pages.push(Page::new(kind, now));
                 self.cleared.push(index);
             } else {
-                index = self.evict(kind)?;
+                index = self.evict(kind, |page| page.used)?;
             }
             Some((index, self.pages[index].allocate(width, height)?))
         });
@@ -706,17 +707,17 @@ impl GlyphCache {
         Some(slot)
     }
 
-    /// Clears the least recently used page of `kind` the frame has not
-    /// used and returns it. Its entries stay in the table, not found, until
-    /// [`GlyphCache::sweep`] removes them. O(p) for the p pages.
-    fn evict(&mut self, kind: Kind) -> Option<usize> {
+    /// Clears the page of `kind` whose `last` is the earliest among those the
+    /// frame has not used, and returns it. Its entries stay in the table, not
+    /// found, until [`GlyphCache::sweep`] removes them. O(p) for the p pages.
+    fn evict(&mut self, kind: Kind, last: fn(&Page) -> u64) -> Option<usize> {
         let frame = self.frame;
         let index = self
             .pages
             .iter()
             .enumerate()
             .filter(|(_, page)| page.kind == kind && page.used < frame)
-            .min_by_key(|(_, page)| page.used)
+            .min_by_key(|(_, page)| last(page))
             .map(|(index, _)| index)?;
         let page = &mut self.pages[index];
         let cleared = std::mem::replace(page, Page::new(kind, self.now));
@@ -934,7 +935,7 @@ mod tests {
         let again = insert(&mut cache, dropped.clone(), Kind::Coverage, 16, 16).unwrap();
         assert_eq!(again.page, 1);
         cache.begin_frame();
-        assert_eq!(cache.evict(Kind::Color), Some(0));
+        assert_eq!(cache.evict(Kind::Color, |page| page.used), Some(0));
         while !cache.stale.is_empty() {
             cache.sweep();
         }
@@ -1440,6 +1441,37 @@ mod tests {
             !cache.cleared().is_empty()
         });
         assert_eq!(clears.count(), 5);
+    }
+
+    /// Text that scrolls above a bar that stays, whose two letters lie in two
+    /// of the four pages, gets those pages too, though the bar is always asked
+    /// for last: the pages are cleared in turn, few times.
+    #[test]
+    fn frames_without_room_clear_the_pages_in_turn() {
+        let mut cache = GlyphCache::new();
+        let draw = |cache: &mut GlyphCache, id| {
+            insert(cache, picture(id), Kind::Color, 256, 256).is_some()
+        };
+        cache.begin_frame();
+        // 49 of them fill a page.
+        assert!((0..196).all(|id| draw(&mut cache, id)));
+        let mut clears = 0;
+        for frame in 0..1000 {
+            cache.begin_frame();
+            clears += cache.cleared().len();
+            let mut new: Vec<u64> = (1000 + frame..1140 + frame).collect();
+            new.retain(|&id| cache.find(&picture(id)).is_none());
+            cache.mark();
+            new.extend(
+                [98, 147]
+                    .iter()
+                    .filter(|&&id| cache.find(&picture(id)).is_none()),
+            );
+            for id in new {
+                draw(&mut cache, id);
+            }
+        }
+        assert!(clears < 30, "{clears}");
     }
 
     /// Nothing leases what lies in no page, what a frame before drew, or the
