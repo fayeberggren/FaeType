@@ -82,14 +82,17 @@ impl Figure {
         close(points, ends, at, &mut self.shape.polylines);
         // More points than this pass the walks' limit.
         let points = usize::try_from(walks / CROSSING).unwrap_or(usize::MAX);
-        if raster.width.max(raster.height) > (MAX_EXTENT / UNIT) as u32 {
-            cut(&mut self.shape.polylines, points);
-        }
         let fill = |shape: &Shape| {
             let [walked, resolved] = work(shape, &raster);
             Some(walked + resolved).filter(|&fill| walked <= walks && fill <= most)
         };
         let mut filled = fill(&self.shape);
+        // A piece of a line crosses hundreds of cells, so lines within the
+        // limit have few pieces.
+        if filled.is_some() && raster.width.max(raster.height) > (MAX_EXTENT / UNIT) as u32 {
+            cut(&mut self.shape.polylines, points);
+            filled = fill(&self.shape);
+        }
         let mut spent = 0;
         if let Some(rule) = overlap.filter(|_| filled.is_some()) {
             self.shape.rule = rule;
@@ -154,6 +157,8 @@ fn crossed(polygons: &Polygons, side: i32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::raster::MAX_RASTER;
+    use crate::test_memory::peak_while;
 
     /// A square of `side` px whose corner lies at `at` px.
     fn square(at: [i32; 2], side: i32) -> Vec<[i32; 2]> {
@@ -200,6 +205,23 @@ mod tests {
             assert_eq!(fill.is_some(), filled);
             assert_eq!(figure.shape.polylines.points.is_empty(), !filled);
         }
+    }
+
+    #[test]
+    fn refuses_lines_past_its_limit_before_it_cuts_them() {
+        // 3.000 lines as wide as a raster may be, of 1.024 pieces each.
+        let side = MAX_RASTER as i32 * UNIT;
+        let zigzag: Vec<[i32; 2]> = (0..3000).map(|i| [i % 2 * side, i]).collect();
+        let raster = Raster {
+            x: 0,
+            y: 0,
+            width: MAX_RASTER,
+            height: 12,
+        };
+        let limit = CROSSING * 3000 * 1024;
+        let (drawn, most) = peak_while(|| set(&[zigzag], raster, limit).1);
+        assert_eq!(drawn, [None, Some(0)]);
+        assert!(most < 1 << 20, "{most}");
     }
 
     #[test]
