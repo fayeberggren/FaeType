@@ -137,11 +137,11 @@ pub fn render(instance: &FaceInstance, glyph: u16, style: &Style) -> Result<Rend
 }
 
 /// The pixel operations drawing the SVG presentation of `glyph` in
-/// `style` takes, as [`render`] draws it, counted as the paint pipeline
-/// counts them without drawing ([`crate::paint::work`]): 0 when it draws
-/// nothing, `None` when the face has none, and the limit's [`Error`] when
-/// the compilation or the picture passes one. O(as for [`render`]'s
-/// compilation and for [`crate::paint::work`]).
+/// `style` takes, as [`render`] draws it, counted before it draws
+/// ([`crate::paint::prepare`]): 0 when it draws nothing, `None` when the face
+/// has none, and the limit's [`Error`] when the compilation or the picture
+/// passes one. O(as for [`render`]'s compilation and for
+/// [`crate::paint::prepare`]).
 pub fn picture_work(
     instance: &FaceInstance,
     glyph: u16,

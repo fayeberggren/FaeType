@@ -206,12 +206,10 @@ pub fn render(
     let Some(area) = picture_area(compiled.extent, style) else {
         return Ok(Rendered::Nothing);
     };
-    let ops = &compiled.ops;
-    let work = &mut compiled.picture_work(style);
-    let mut images = Images::default();
-    let picture = paint::execute_spent(ops, area, Space::Linear, style.size, work, &mut images)?;
+    let (ops, work) = (&compiled.ops, compiled.picture_work(style));
+    let picture = paint::prepare(ops, area, Space::Linear, style.size, work)?;
     Ok(Rendered::Picture(ColorPicture {
-        picture,
+        picture: picture.picture(Images::default())?,
         x: area.x,
         y: area.y,
         reads_foreground: compiled.reads_foreground,
@@ -230,11 +228,10 @@ fn picture_area(extent: Extent, style: &Style) -> Option<Raster> {
 }
 
 /// The pixel operations drawing the `COLR` presentation of `glyph` in
-/// `style` takes, as [`render`] compiles and draws it, counted as the
-/// paint pipeline counts them without drawing ([`paint::work`]): 0 when
-/// it draws nothing, `None` when the face has none, and the limit's
-/// [`Error`] when the compilation or the picture passes one. O(as for
-/// [`render`]'s compilation and for [`paint::work`]).
+/// `style` takes, as [`render`] compiles and draws it, counted before it draws
+/// ([`paint::prepare`]): 0 when it draws nothing, `None` when the face has none,
+/// and the limit's [`Error`] when the compilation or the picture passes one.
+/// O(as for [`render`]'s compilation and for [`paint::prepare`]).
 pub fn picture_work(
     instance: &FaceInstance,
     glyph: u16,
@@ -245,13 +242,11 @@ pub fn picture_work(
         return Ok(None);
     };
     Ok(Some(match picture_area(compiled.extent, style) {
-        Some(area) => paint::work(
-            &compiled.ops,
-            area,
-            Space::Linear,
-            style.size,
-            compiled.picture_work(style),
-        )?,
+        Some(area) => {
+            let work = compiled.picture_work(style);
+            let picture = paint::prepare(&compiled.ops, area, Space::Linear, style.size, work)?;
+            picture.work.spent
+        }
         None => 0,
     }))
 }

@@ -3114,9 +3114,9 @@ would, bit for bit.
   draws, shades, and composites only its own rows, and the rows that a blur
   reads around them.
 - Each part counts reading the operations, and so does each that is halved.
-- All parts are planned before the first draws, which counts all that each takes.
-  So a picture that passes a limit draws nothing, and counts only reading the
-  operations for each part planned.
+- All parts are planned before the first draws, which counts all that each takes,
+  and so are those of the images that draw before the picture. So a picture that
+  passes a limit draws nothing.
 - A picture that does not fit in 64 parts is abandoned, such as one whose blur is
   so wide that the rows around a part take all of the memory. Embedded images
   that have no room beside the layers are left out before that.
@@ -3124,20 +3124,21 @@ would, bit for bit.
 **Pattern tiles and filtered images** draw before the picture, with as many
 pixels for a unit as it is long on the device. A filtered element that fills the
 picture and is turned by 45° shows √2 times the picture's sides, so a filtered
-image may have 8.192 pixels a side. One that passes that, the memory, or the
-pixel operations that the picture has left, draws from half as many pixels along
-each axis, or else a quarter, an eighth, or a 16th of them, and so a little
-softer. A non-scaling stroke in it keeps its width in the picture's pixels. One
-that does not fit even then is left out alone.
+image may have 8.192 pixels a side. One that would pass that draws from half as
+many pixels along each axis, or else a quarter, an eighth, or a 16th of them, and
+so a little softer. A non-scaling stroke in it keeps its width in the picture's
+pixels. One that does not fit even then is left out alone.
 
-- To draw from fewer pixels, an image compiles its content again, and with it
-  the images in that. What those that did not fit took of the elements, the path
-  segments, and the pixel operations counts apart from the picture's, up to as
-  much again. Past that it counts in the picture's, and an image that does not
-  fit is left out at once.
-- What the rest of the picture will take is not known yet, so it does not count.
-  Where images take so many of the pixel operations that the rest passes the
-  limit, the picture draws nothing.
+- What the images and the rest of the picture take is known before any of them
+  draws. Where it passes the memory or the pixel operations, the picture compiles
+  again, up to four times, and no image may then have more than a quarter of the
+  pixels that the largest had. So the large ones shrink, and small ones stay
+  sharp.
+- What the compilations that failed took counts apart from the picture's, up to
+  as much again. Past that the picture draws nothing.
+- How much of an image shows is not known the first time that an SVG glyph
+  compiles, since what the glyph paints decides its pixels. It then has all of
+  its filter's region that anything paints.
 
 The number halves, although more pixels might fit, because a blur that only just
 fits draws in 64 parts, which each read the same rows around them again. The
@@ -3199,8 +3200,8 @@ an area of any size.
 Each region counts whole blocks of eight pixels along its rows, as they are
 drawn.
 
-**Compiling an SVG picture** charges the same limit beforehand, and the picture
-draws its pattern tiles and filtered images within it. Where parts of up to four
+**Compiling an SVG picture** charges the same limit beforehand, and its pattern
+tiles and filtered images draw within it. Where parts of up to four
 of a pattern's tiles show, each draws alone. Their content compiles once, or,
 where the tile has over four times the parts' pixels, for each part whose images
 hold only what it shows. Compiling
@@ -3554,7 +3555,7 @@ bytes).
 | 65.535 pixels a side of an SVG's image, the most that a JPEG's header can hold | The image is skipped, and the rest draws, as for one that fails to decode |
 | 4.096 pixels a side of a colour bitmap, as it decodes and once scaled | The image is skipped |
 | 3 × 2²⁵ units of reading and decoding work (below) for all the images that one glyph's draw tries (`image::MAX_WORK`). For those of a standalone SVG document, 2²⁹ units and 64 more for each byte of its image files (`image::document_work`) | An image that would pass it is skipped |
-| The [paint limit](#limits-of-a-picture) of 64 MiB, for an SVG picture's images, and 16 s² bytes beside it (`paint::image_memory`) | The images take turns (below). Pattern tiles and filtered images, which draw before the picture, cannot: one that brings them past 56 MiB and 16 s² bytes [draws from fewer pixels](#limits-of-a-picture) |
+| The [paint limit](#limits-of-a-picture) of 64 MiB, for an SVG picture's images, and 16 s² bytes beside it (`paint::image_memory`) | The images take turns (below). Pattern tiles and filtered images, which draw before the picture, cannot: where they pass 56 MiB and 16 s² bytes together, the largest [draw from fewer pixels](#limits-of-a-picture) |
 | 56 MiB and 16 s² bytes for one image (`paint::max_image`). Only a rotation, a skew, or a glyph several em wide can show so much of one | It decodes into averages of more pixels |
 | 48 blocks coded for every 64 padded pixels, over all scans of a JPEG. That is twice the most that any encoder measured codes ([Codecs](codecs.md)) | The JPEG fails before it decodes, and counts only its reading |
 

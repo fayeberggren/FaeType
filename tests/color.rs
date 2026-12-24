@@ -46,7 +46,7 @@
 //! SVG-in-OpenType test fonts ([`SVG_FONTS`]), drawn at each of
 //! [`PICTURE_SIZES`] px per em, must take at most [`paint::max_work`] of
 //! the size / [`PICTURE_MARGIN`] in all, compilation, surface, and
-//! drawing counted as drawing counts them ([`paint::work`]), up to
+//! drawing counted as drawing counts them ([`paint::prepare`]), up to
 //! 1.024 px, and at most that limit at 2.048 px; at 4.096 px, where the
 //! heaviest may pass it, they are printed only. A picture abandoned for its
 //! memory is counted apart, as unmeasured. It prints its own count and the

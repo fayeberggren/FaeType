@@ -123,7 +123,7 @@ impl<'a> Plan<'a> {
         let mut planner = Planner {
             plan: Plan {
                 part,
-                height: if surface.filtered || encoded < surface.images.encoded {
+                height: if surface.filtered || encoded < surface.encoded.all {
                     i32::MAX as usize
                 } else {
                     BAND
@@ -135,7 +135,7 @@ impl<'a> Plan<'a> {
             canvas,
         };
         // What images take past what they may beside [`MEMORY`] counts in it.
-        let (drawn, beside) = (surface.images.drawn, image_memory(surface.size));
+        let (drawn, beside) = (surface.drawn, image_memory(surface.size));
         let room = encoded.max(beside.saturating_sub(drawn));
         planner.canvas.live = drawn + room - beside;
         planner.canvas.peak = 0;

@@ -25,11 +25,10 @@
 //! and 262.144 path segments more than the document has drawn once `use`
 //! references expand, counting each element and segment, gradient stops and
 //! filter primitives among them, each time a reference draws it again, and as
-//! many measured for bounding boxes, each once for a viewport, and as many again
-//! for pattern tiles and filtered images that did not fit; references nested at
-//! most 32 deep, a reference closing a cycle drawing nothing; and at most 64 MiB of
-//! compiled ops, outlines, gradient stops, and filter primitives with their
-//! inputs, and as many of outlines in the document's path data and points,
+//! many measured for bounding boxes, each once for a viewport; references nested
+//! at most 32 deep, a reference closing a cycle drawing nothing; and at most
+//! 64 MiB of compiled ops, outlines, gradient stops, and filter primitives with
+//! their inputs, and as many of outlines in the document's path data and points,
 //! drawn or not. A document over a limit at parse is rejected, and a
 //! picture over one at render is abandoned with an [`Error`], drawing
 //! nothing, as are the paint pipeline's own limits. Parsing counts the
@@ -55,7 +54,8 @@ use std::fmt;
 
 pub use shapes::{Shape, Shapes};
 
-use crate::paint::{self, Affine, Picture, Space};
+use crate::image::{MAX_WORK, Work, document_work};
+use crate::paint::{self, Affine, Picture};
 use crate::raster::Raster;
 use element::Kind;
 use style::Context;
@@ -205,6 +205,16 @@ impl SvgDocument {
         [self.tree.nodes.len() as u64, self.tree.segments]
     }
 
+    /// Images that may take as much work to read and decode as one picture of it
+    /// may. O(n) for its n elements.
+    fn images(&self) -> paint::Images {
+        paint::Images::new(Work::new(if self.opentype {
+            MAX_WORK
+        } else {
+            document_work(self.tree.image_bytes())
+        }))
+    }
+
     /// The pixel operations that a picture of it drawn at `size` may take. O(1).
     fn work(&self, size: f32) -> paint::Work {
         let mut work = paint::Work::new(size);
@@ -261,62 +271,46 @@ impl SvgDocument {
     /// O(e + s + o × p + d) for e elements and s path segments drawn, o ops
     /// each covering p pixels, and the images' decoding work d.
     pub fn render(&self, transform: &Affine, area: Raster) -> Result<Picture, Error> {
-        let (mut compiled, size) = self.compile_document(transform, area)?;
-        Ok(paint::execute_spent(
-            &compiled.ops,
-            area,
-            Space::Srgb,
-            size,
-            &mut compiled.work,
-            &mut compiled.images,
-        )?)
+        self.draw(transform, area, |picture| picture.picture(self.images()))
     }
 
     /// The pixels of [`SvgDocument::render`]'s picture, or, where all that it
     /// paints has one colour, their coverage in a byte each, and that colour,
-    /// opaque ([`paint::execute_compact`]). O(as for `render`).
+    /// opaque (`Picture::compact`). O(as for `render`).
     pub(crate) fn compact(
         &self,
         transform: &Affine,
         area: Raster,
     ) -> Result<(Vec<u8>, Option<paint::Color>), Error> {
-        let (mut compiled, size) = self.compile_document(transform, area)?;
-        let (work, images) = (&mut compiled.work, &mut compiled.images);
-        let compact = paint::execute_compact(&compiled.ops, area, size, work, images)?;
-        Ok(compact)
+        self.draw(transform, area, |picture| picture.compact(self.images()))
     }
 
     /// The pixel operations [`SvgDocument::render`] takes drawing the
-    /// document, its compilation's among them, counted as the paint
-    /// pipeline counts them without drawing ([`paint::work`]), and the
-    /// limit's [`Error`] when the compilation or the picture passes one.
-    /// O(as for `render`'s compilation and for [`paint::work`]).
+    /// document, its compilation's among them, counted before it draws
+    /// ([`paint::prepare`]), and the limit's [`Error`] when the compilation or
+    /// the picture passes one. O(as for `render`'s compilation and for
+    /// [`paint::prepare`]).
     pub fn picture_work(&self, transform: &Affine, area: Raster) -> Result<u64, Error> {
-        let (compiled, size) = self.compile_document(transform, area)?;
-        Ok(paint::work(
-            &compiled.ops,
-            area,
-            Space::Srgb,
-            size,
-            compiled.work,
-        )?)
+        self.draw(transform, area, |picture| Ok(picture.work.spent))
     }
 
-    /// The document compiled as [`SvgDocument::render`] draws it into
-    /// `area`, and the size it draws at. O(as for `render`'s compilation).
-    fn compile_document(
+    /// What `draw` makes of the picture that [`SvgDocument::render`] draws into
+    /// `area`. O(as for [`render::draw`]).
+    fn draw<T>(
         &self,
         transform: &Affine,
         area: Raster,
-    ) -> Result<(render::Compiled, f32), Error> {
+        draw: impl FnOnce(paint::Prepared) -> Result<T, paint::Error>,
+    ) -> Result<T, Error> {
         let context = Context::document();
         let [width, height] = self.size();
         let [x0, y0, x1, y1] = render::map_rect([0.0, 0.0, width, height], transform);
         let whole = (x1 - x0).max(y1 - y0);
         let size = whole.max(f64::from(area.width.max(area.height))) as f32;
         let root = render::Root::Document(area);
-        let compiled = render::compile(self, &context, root, transform, size)?;
-        Ok((compiled, size))
+        let draw = |picture: paint::Prepared, _| draw(picture);
+        let drawn = render::draw(self, &context, root, transform, size, draw)?;
+        Ok(drawn.expect("a picture of the area"))
     }
 
     /// Whether the document has a drawable element for `glyph`, the one with
@@ -345,23 +339,18 @@ impl SvgDocument {
         foreground: paint::Color,
         transform: &Affine,
     ) -> Result<Option<(Picture, i32, i32, bool)>, Error> {
-        let Some((mut compiled, area, size, reads_foreground)) =
-            self.compile_element(glyph, em, palette, foreground, transform)?
-        else {
-            return Ok(None);
+        let draw = |picture: paint::Prepared, area: Raster| {
+            let (picture, [left, top]) = trimmed(&picture.picture(self.images())?);
+            Ok((picture, area.x + left as i32, area.y + top as i32))
         };
-        let (work, images) = (&mut compiled.work, &mut compiled.images);
-        let picture = paint::execute_spent(&compiled.ops, area, Space::Srgb, size, work, images)?;
-        let (picture, [left, top]) = trimmed(&picture);
-        let (x, y) = (area.x + left as i32, area.y + top as i32);
-        Ok(Some((picture, x, y, reads_foreground)))
+        let drawn = self.draw_element(glyph, em, palette, foreground, transform, draw)?;
+        Ok(drawn.map(|((picture, x, y), reads_foreground)| (picture, x, y, reads_foreground)))
     }
 
     /// The pixel operations [`SvgDocument::render_element`] takes drawing
-    /// the element, its compilation's among them, counted as the paint
-    /// pipeline counts them without drawing ([`paint::work`]), or `None`
-    /// when there is no such element or it draws nothing. O(as for
-    /// `render`'s compilation and for [`paint::work`]).
+    /// the element, its compilation's among them, counted before it draws
+    /// ([`paint::prepare`]), or `None` when there is no such element or it draws
+    /// nothing. O(as for `render`'s compilation and for [`paint::prepare`]).
     pub(crate) fn element_work(
         &self,
         glyph: u16,
@@ -370,32 +359,24 @@ impl SvgDocument {
         foreground: paint::Color,
         transform: &Affine,
     ) -> Result<Option<u64>, Error> {
-        let Some((compiled, area, size, _)) =
-            self.compile_element(glyph, em, palette, foreground, transform)?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(paint::work(
-            &compiled.ops,
-            area,
-            Space::Srgb,
-            size,
-            compiled.work,
-        )?))
+        let draw = |picture: paint::Prepared, _| Ok(picture.work.spent);
+        let drawn = self.draw_element(glyph, em, palette, foreground, transform, draw)?;
+        Ok(drawn.map(|(work, _)| work))
     }
 
-    /// The element compiled as [`SvgDocument::render_element`] draws it,
-    /// the device pixels it paints, the size it draws at, and whether a
-    /// `currentColor` resolved to the text colour; `None` when there is no
-    /// such element or it paints no pixel. O(as for `render`'s compilation).
-    fn compile_element(
+    /// What `draw` makes of the picture that [`SvgDocument::render_element`]
+    /// draws and the device pixels it paints, and whether a `currentColor`
+    /// resolved to the text colour; `None` when there is no such element or it
+    /// paints no pixel. O(as for [`render::draw`]).
+    fn draw_element<T>(
         &self,
         glyph: u16,
         em: f64,
         palette: Vec<Option<paint::Color>>,
         foreground: paint::Color,
         transform: &Affine,
-    ) -> Result<Option<(render::Compiled, Raster, f32, bool)>, Error> {
+        draw: impl FnOnce(paint::Prepared, Raster) -> Result<T, paint::Error>,
+    ) -> Result<Option<(T, bool)>, Error> {
         let Some(node) = self.tree.glyph(glyph) else {
             return Ok(None);
         };
@@ -412,12 +393,8 @@ impl SvgDocument {
             * (transform[2] * transform[2] + transform[3] * transform[3]).sqrt();
         let size = (em * em * s).sqrt() as f32;
         let root = render::Root::Element(node, em);
-        let compiled = render::compile(self, &context, root, transform, size)?;
-        let middle = paint::apply(transform, [em / 2.0, -em / 2.0]);
-        let area = compiled
-            .extent
-            .and_then(|painted| paint::picture_area(painted, middle));
-        Ok(area.map(|area| (compiled, area, size, context.reads_foreground.get())))
+        let drawn = render::draw(self, &context, root, transform, size, draw)?;
+        Ok(drawn.map(|drawn| (drawn, context.reads_foreground.get())))
     }
 }
 

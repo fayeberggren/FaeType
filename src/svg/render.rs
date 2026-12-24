@@ -41,12 +41,12 @@ use super::tree::{Id, Tree};
 use super::units::{self, Axis, Length};
 use super::{Error, Limits, MAX_COMPILED, MAX_NESTING, MAX_REFERENCES, Shapes, SvgDocument};
 use crate::flatten::{self, Polygons};
-use crate::image;
 use crate::lookup::Seed;
 use crate::outline::Command;
 use crate::overlap::Union;
 use crate::paint::{
-    self, Affine, Group, IDENTITY, Image, Images, MaskKind, Mode, Op, Shape, apply, multiply,
+    self, Affine, Drawing, Group, IDENTITY, Image, MaskKind, Mode, Op, Shape, Space, apply,
+    multiply,
 };
 use crate::raster::{FillRule, Raster, UNIT};
 use crate::stroke::{StrokeStyle, Strokes};
@@ -58,6 +58,12 @@ use crate::stroke::{StrokeStyle, Strokes};
 /// over lines, curves, dashes, joins, caps, folds, and strokes past a limit),
 /// so 1 to 28 a pixel operation, no more than others take.
 const STROKE_UNIT: u64 = 16;
+
+/// The pixels, for each of the device's along an axis, that an image drawn
+/// beforehand may hold: it takes the first at which it fits
+/// ([`Compiler::fits`]). One that does not at the last, where it would show as
+/// a smear, is left out alone.
+pub(super) const SCALES: [f64; 5] = [1.0, 1.0 / 2.0, 1.0 / 4.0, 1.0 / 8.0, 1.0 / 16.0];
 
 /// What a compilation starts from.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -78,8 +84,8 @@ pub(super) struct Compiled {
     pub extent: Extent,
     /// The work compiling it took ([`Compiler::work`]).
     pub work: paint::Work,
-    /// Its images decoded so far, for its drawing to go on with.
-    pub images: Images,
+    /// The pixels of the largest image that draws before it, 0 without one.
+    largest: f64,
 }
 
 /// Device pixels painted, `[x0, y0, x1, y1]`, `None` for none.
@@ -116,7 +122,7 @@ pub(super) struct State {
     /// The viewport's size in user units, which percentages refer to.
     pub viewport: [f64; 2],
     /// The device pixels along each axis for each of the picture's: one, or
-    /// fewer in an image drawn beforehand from fewer ([`Compiler::fitted`]).
+    /// fewer in an image drawn beforehand from fewer ([`Compiler::most`]).
     pub scale: [f64; 2],
 }
 
@@ -180,32 +186,25 @@ pub(super) struct Compiler<'a> {
     drawn: Room,
     /// What it may still measure for bounding boxes, in the same way.
     measured: Room,
-    /// What images that did not fit may still draw, and the work they took so
-    /// far, of as much of each as the picture may take ([`Self::fitted`]).
-    failed: Room,
-    failed_work: u64,
     /// The referenced elements being drawn, innermost last.
     pub refs: Vec<usize>,
     depth: usize,
     /// The part of itself that each image drew last, by element and
-    /// [`Part::factor`](image::part::Part::factor).
+    /// [`Part::factor`](crate::image::part::Part::factor).
     pub images: HashMap<(usize, [u32; 2]), Shown, Seed>,
-    /// Those decoded for pattern tiles and filtered images so far, within
-    /// [`image::MAX_WORK`] for a glyph and [`image::document_work`] for a
-    /// document.
-    decoded: Images,
-    /// The RGBA8 bytes of the filtered regions and pattern tiles drawn into
-    /// images of their own, but those only ops already drawn and gone held,
-    /// against [`paint::max_image`] of `size`.
-    pub drawn_bytes: u64,
+    /// The most pixels that an image of pattern tiles or filtered content may
+    /// hold: one of more draws from fewer for each of the device's
+    /// ([`SCALES`]).
+    most: f64,
+    /// Those of the largest that is drawn.
+    largest: f64,
     /// What it took so far of the picture's work: the points flattening
-    /// samples, the unions' work, the strokes' at [`STROKE_UNIT`] a unit, and
-    /// the pixel operations of pattern tiles and filtered images drawn
-    /// beforehand. Compiling may pass the limit, once, and then fails.
+    /// samples, the unions' work, and the strokes' at [`STROKE_UNIT`] a unit.
+    /// Compiling may pass the limit, once, and then fails.
     pub work: paint::Work,
     /// The pixels the content compiled now draws into: the picture's, its
     /// pattern image's, or those a filter around it reads; `None` for a
-    /// glyph's picture, whose pixels its content decides.
+    /// glyph's picture until its content has compiled once, which decides them.
     pub area: Option<[f64; 4]>,
     /// Whether an image the ops compiled now draw holds only what `area`
     /// shows of it, so that they draw no other pixels.
@@ -228,26 +227,77 @@ pub(super) struct Compiler<'a> {
     stroker: Strokes,
 }
 
-/// Compiles `document` from `root` under `transform`, for a picture drawn
-/// at `size` ([`paint::execute`]). O(e + s + w) expected for the e elements
-/// and s path segments it draws or measures, and the bytes and work w it
-/// charges ([`Compiler::charge`], [`Compiler::spend`]).
+/// What `draw` makes of the picture of `document` from `root` under
+/// `transform`, drawn at `size`, once all of it is known to be within the
+/// limits ([`paint::prepare`]), and of its pixels; `None` when it paints none.
+///
+/// Where it passes the memory, the pixel operations, or the sides that an image
+/// may have, the images it draws beforehand take fewer pixels: at most a
+/// quarter of those of the largest, so that these shrink and small ones stay
+/// as they are, up to four times over, as long as the compilations that failed
+/// took at most as much work as one picture may. O(as for [`compile`] and
+/// [`paint::prepare`], at most five times, and for `draw`).
+pub(super) fn draw<T>(
+    document: &SvgDocument,
+    context: &Context,
+    root: Root,
+    transform: &Affine,
+    size: f32,
+    draw: impl FnOnce(paint::Prepared, Raster) -> Result<T, paint::Error>,
+) -> Result<Option<T>, Error> {
+    let mut area = match root {
+        Root::Document(area) => Some(area),
+        Root::Element(..) => None,
+    };
+    let mut most = (paint::max_image(size) / 4) as f64;
+    let (mut attempts, mut failed) = (0, 0);
+    loop {
+        let compiled = compile(document, context, root, transform, size, area, most)?;
+        if let Root::Element(_, em) = root
+            && area.is_none()
+        {
+            let middle = apply(transform, [em / 2.0, -em / 2.0]);
+            let painted = compiled.extent;
+            area = painted.and_then(|painted| paint::picture_area(painted, middle));
+        }
+        let Some(area) = area else {
+            return Ok(None);
+        };
+        (attempts, failed) = (attempts + 1, failed + compiled.work.spent);
+        match paint::prepare(&compiled.ops, area, Space::Srgb, size, compiled.work) {
+            Err(paint::Error::Memory | paint::Error::Size | paint::Error::Work)
+                if compiled.largest > 0.0
+                    && attempts < SCALES.len()
+                    && failed <= compiled.work.limit =>
+            {
+                most = compiled.largest / 4.0;
+            }
+            prepared => return Ok(Some(draw(prepared?, area)?)),
+        }
+    }
+}
+
+/// Compiles `document` from `root` under `transform`, for a picture of the
+/// pixels `area`, when they are known, drawn at `size`, whose images drawn
+/// beforehand hold at most `most` pixels each. O(e + s + w) expected for the e
+/// elements and s path segments it draws or measures, and the bytes and work w
+/// it charges ([`Compiler::charge`], [`Compiler::spend`]).
 pub(super) fn compile(
     document: &SvgDocument,
     context: &Context,
     root: Root,
     transform: &Affine,
     size: f32,
+    area: Option<Raster>,
+    most: f64,
 ) -> Result<Compiled, Error> {
-    let area = match root {
-        Root::Document(area) => {
-            let (x, y) = (f64::from(area.x), f64::from(area.y));
-            let (width, height) = (f64::from(area.width), f64::from(area.height));
-            Some([x, y, x + width, y + height])
-        }
-        Root::Element(..) => None,
-    };
+    let area = area.map(|area| {
+        let (x, y) = (f64::from(area.x), f64::from(area.y));
+        let (width, height) = (f64::from(area.width), f64::from(area.height));
+        [x, y, x + width, y + height]
+    });
     let mut compiler = Compiler::new(document, context, area, size);
+    compiler.most = most;
     let (target, size) = match root {
         Root::Document(_) => (0, document.size()),
         Root::Element(target, em) => (target, [em, em]),
@@ -257,7 +307,7 @@ pub(super) fn compile(
         ops: compiler.ops,
         extent,
         work: compiler.work,
-        images: compiler.decoded,
+        largest: compiler.largest,
     })
 }
 
@@ -466,19 +516,23 @@ struct Filtering {
     image: Option<FilteredImage>,
 }
 
-/// An image filtered content draws into, its pixels along the axes of user
-/// space.
+/// An image filtered content draws into.
 struct FilteredImage {
+    place: Place,
+    /// The ops before it.
+    ops: Vec<Op>,
+    outer: Outer,
+}
+
+/// Where an image of filtered content lies, its pixels along the axes of user
+/// space.
+struct Place {
     /// From its pixels to the device's.
     placed: Affine,
     /// The outermost filter's region, and its pixels whose place the picture
     /// shows.
     region: [i32; 4],
     shown: [i32; 4],
-    /// The ops, and [`Compiler::drawn_bytes`], before it.
-    ops: Vec<Op>,
-    drawn_bytes: u64,
-    outer: Outer,
 }
 
 /// [`Compiler::area`], [`Compiler::cut`], and [`Compiler::parted`] outside
@@ -526,17 +580,11 @@ impl<'a> Compiler<'a> {
             bytes: 0,
             drawn: room,
             measured: room,
-            failed: room,
-            failed_work: 0,
             refs: Vec::new(),
             depth: 0,
             images: HashMap::with_hasher(seed),
-            decoded: Images::new(image::Work::new(if context.opentype {
-                image::MAX_WORK
-            } else {
-                image::document_work(document.tree.image_bytes())
-            })),
-            drawn_bytes: 0,
+            most: f64::INFINITY,
+            largest: 0.0,
             work: document.work(size),
             area,
             cut: false,
@@ -570,75 +618,15 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// A clear image to draw into, counted until its ops are gone, or
-    /// [`paint::Error::Memory`] past [`Self::drawn_bytes`]' limit. O(1) for its
-    /// zeroed memory.
-    pub fn blank(&mut self, width: u32, height: u32) -> Result<Image, Error> {
-        if width.max(height) > paint::WIDEST {
-            return Err(Error::Paint(paint::Error::Size));
+    /// Whether an image drawn beforehand may hold `width` × `height` pixels: at
+    /// most [`paint::WIDEST`] a side, and [`Self::most`] in all. One that may
+    /// not draws at the next of the [`SCALES`]. O(1).
+    pub fn fits(&mut self, width: f64, height: f64) -> bool {
+        let fits = width.max(height) <= f64::from(paint::WIDEST) && width * height <= self.most;
+        if fits {
+            self.largest = self.largest.max(width * height);
         }
-        let bytes = 4 * u64::from(width) * u64::from(height);
-        self.drawn_bytes += bytes;
-        if self.drawn_bytes > paint::max_image(self.size) {
-            return Err(Error::Paint(paint::Error::Memory));
-        }
-        let image = Image::new(width, height, vec![0; bytes as usize]);
-        image.ok_or(Error::Paint(paint::Error::Size))
-    }
-
-    /// Draws `ops` over `area` into `rows`, the bytes of its rows in an image
-    /// alive ([`paint::execute_image`]). O(ops × covered pixels).
-    pub fn draw_ahead<'p>(
-        &mut self,
-        ops: &[Op],
-        area: Raster,
-        rows: impl Iterator<Item = &'p mut [u8]>,
-    ) -> Result<(), Error> {
-        let (size, drawn) = (self.size, self.drawn_bytes);
-        let (work, images) = (&mut self.work, &mut self.decoded);
-        Ok(paint::execute_image(
-            ops, area, size, drawn, work, images, rows,
-        )?)
-    }
-
-    /// What `draw` gives, which draws an image beforehand with the pixels it is
-    /// told to hold for each of the device's along an axis: one, and half as
-    /// many as the last time while the image passes [`paint::WIDEST`], or the
-    /// memory or the work left of the picture's. `None` for one that does at a
-    /// 16th too, where it would show as a smear: it is left out alone. What one
-    /// that did not fit took of the picture's limits counts apart, up to as much
-    /// again ([`Self::failed`]). Past that it counts in them, and is not drawn
-    /// again, since images in one another multiply. Where compiling takes the
-    /// last of the work ([`Self::spend`]), it stops amid the content, so the
-    /// picture fails. O(as for `draw`, at most five times).
-    pub fn fitted<T>(
-        &mut self,
-        mut draw: impl FnMut(&mut Self, f64) -> Result<Option<T>, Error>,
-    ) -> Result<Option<T>, Error> {
-        let (mark, room, work) = (self.ops.len(), self.drawn, self.work);
-        let (bytes, drawn_bytes) = (self.bytes, self.drawn_bytes);
-        for scale in [1.0, 1.0 / 2.0, 1.0 / 4.0, 1.0 / 8.0, 1.0 / 16.0] {
-            match draw(self, scale) {
-                Err(Error::Paint(
-                    paint::Error::Memory | paint::Error::Size | paint::Error::Work,
-                )) if self.work.spent <= self.work.limit => {
-                    self.ops.truncate(mark);
-                    self.drawn_bytes = drawn_bytes;
-                    let elements = room.elements - self.drawn.elements;
-                    let segments = room.segments - self.drawn.segments;
-                    self.failed_work += self.work.spent - work.spent;
-                    if self.failed.elements(elements).is_err()
-                        || self.failed.segments(segments).is_err()
-                        || self.failed_work > self.work.limit
-                    {
-                        break;
-                    }
-                    (self.drawn, self.bytes, self.work) = (room, bytes, work);
-                }
-                drawn => return drawn,
-            }
-        }
-        Ok(None)
+        fits
     }
 
     pub fn emit(&mut self, op: Op) -> Result<(), Error> {
@@ -1235,30 +1223,26 @@ impl<'a> Compiler<'a> {
         style: &Style,
         state: &State,
         via_use: Option<UseSize>,
-        mut content: impl FnMut(&mut Self, &State) -> Result<Extent, Error>,
+        content: impl FnOnce(&mut Self, &State) -> Result<Extent, Error>,
     ) -> Result<Extent, Error> {
-        self.fitted(|c, scale| {
-            let effects = match c.effects(node, style, state, via_use, scale)? {
-                Effects::Plain => return content(c, state),
-                Effects::Hidden => return Ok(None),
-                Effects::Apply(effects) => effects,
-            };
-            let extent = content(c, &effects.state)?;
-            c.apply_effects(*effects, extent)
-        })
+        let effects = match self.effects(node, style, state, via_use)? {
+            Effects::Plain => return content(self, state),
+            Effects::Hidden => return Ok(None),
+            Effects::Apply(effects) => effects,
+        };
+        let extent = content(self, &effects.state)?;
+        self.apply_effects(*effects, extent)
     }
 
     /// The effects `style` asks of `node` drawn under `state`, at the size
     /// `via_use` when a `use` gives it one, its group's ops begun and its
-    /// filters opened when it has some, an image of theirs at `scale`
-    /// ([`Self::fitted`]). O(the resources it references).
+    /// filters opened when it has some. O(the resources it references).
     fn effects(
         &mut self,
         node: usize,
         style: &Style,
         state: &State,
         via_use: Option<UseSize>,
-        scale: f64,
     ) -> Result<Effects, Error> {
         let container = !matches!(self.tree.nodes[node].kind, Kind::Shape(_) | Kind::Image(_));
         let opacity = crate::paint::fraction(style.opacity);
@@ -1316,28 +1300,13 @@ impl<'a> Compiler<'a> {
             },
             None => None,
         };
-        // A filter works along the axes of user space. Where these do not
-        // lie along the device's, under a rotation or skew, the content draws
-        // into an image whose pixels lie along them, `scale` as many for a unit
-        // as the unit is long on the device, and that image then draws where the
-        // element stands: nowhere, where a unit has no length.
-        let m = state.transform;
-        let (sx, sy) = (m[0].hypot(m[1]) * scale, m[2].hypot(m[3]) * scale);
-        let complex = m[1] != 0.0 || m[2] != 0.0 || m[0] == 0.0 || m[3] == 0.0;
-        let mut filter_state = *state;
-        if complex {
-            let [px, py] = state.picture_lengths(&m);
-            filter_state.transform = [sx, 0.0, 0.0, sy, 0.0, 0.0];
-            filter_state.scale = [sx / px, sy / py];
-        }
-        let filters = match &style.filter {
-            Some(ids) => match self.filters(ids, bbox, &filter_state)? {
-                Filters::None => Vec::new(),
-                Filters::Hidden => return Ok(Effects::Hidden),
-                Filters::Apply(filters) => filters,
-            },
-            None => Vec::new(),
+        let (filters, inner, place) = match &style.filter {
+            Some(ids) => self.placed_filters(ids, bbox, state)?,
+            None => (Filters::None, *state, None),
         };
+        if matches!(filters, Filters::Hidden) {
+            return Ok(Effects::Hidden);
+        }
         let mark = self.ops.len();
         self.emit(Op::Pop)?;
         let nested = if matches!(clip, Clip::Ops(_)) && mask.is_some() {
@@ -1346,19 +1315,9 @@ impl<'a> Compiler<'a> {
         } else {
             None
         };
-        let (filtering, state) = if filters.is_empty() {
-            (None, *state)
-        } else {
-            // From the image's pixels to the place on the device where the
-            // element stands: the transform without the lengths of its units,
-            // which the image's pixels already have.
-            let placed = [m[0] / sx, m[1] / sx, m[2] / sy, m[3] / sy, m[4], m[5]];
-            let filtering = self.open_filters(filters, complex.then_some(placed))?;
-            if filtering.is_none() {
-                self.ops.truncate(mark);
-                return Ok(Effects::Hidden);
-            }
-            (filtering, filter_state)
+        let filtering = match filters {
+            Filters::Apply(filters) => Some(self.open_filters(filters, place)?),
+            _ => None,
         };
         Ok(Effects::Apply(Box::new(Applied {
             opacity,
@@ -1366,31 +1325,88 @@ impl<'a> Compiler<'a> {
             clip,
             mask,
             filtering,
-            state,
+            state: inner,
             mark,
             nested,
         })))
     }
 
-    /// Opens `filters` around content, the last outermost, in an image
-    /// placed by `placed` when that is set; `None` when the picture shows
-    /// none of it. O(f) for f filters.
+    /// The filters `ids` name, for an element of object bounding box `bbox`
+    /// under `state`, the state that what they filter draws under, and the place
+    /// of the image it draws into when it takes one. O(as for
+    /// [`Self::filters`], at most five times).
+    fn placed_filters(
+        &mut self,
+        ids: &[Id],
+        bbox: Option<[f64; 4]>,
+        state: &State,
+    ) -> Result<(Filters, State, Option<Place>), Error> {
+        let m = state.transform;
+        if m[1] == 0.0 && m[2] == 0.0 && m[0] != 0.0 && m[3] != 0.0 {
+            return Ok((self.filters(ids, bbox, state)?, *state, None));
+        }
+        // A filter works along the axes of user space. Where these do not lie
+        // along the device's, under a rotation or skew, the content draws into
+        // an image whose pixels lie along them, `scale` as many for a unit as
+        // the unit is long on the device, and that image then draws where the
+        // element stands: nowhere, where a unit has no length.
+        let [px, py] = state.picture_lengths(&m);
+        for scale in SCALES {
+            let (sx, sy) = (m[0].hypot(m[1]) * scale, m[2].hypot(m[3]) * scale);
+            let inner = State {
+                transform: [sx, 0.0, 0.0, sy, 0.0, 0.0],
+                scale: [sx / px, sy / py],
+                ..*state
+            };
+            let filters = self.filters(ids, bbox, &inner)?;
+            let region = match &filters {
+                Filters::Apply(filters) => filters[filters.len() - 1].region,
+                _ => return Ok((filters, *state, None)),
+            };
+            // From the image's pixels to the device's: the transform without the
+            // lengths of its units, which the image's pixels already have.
+            let placed = [m[0] / sx, m[1] / sx, m[2] / sy, m[3] / sy, m[4], m[5]];
+            // The pixels whose place the ops' own pixels show.
+            let shown = match (self.area, paint::invert(&placed)) {
+                (None, _) => region,
+                (Some(area), Some(inverse)) => sampled(map_rect(area, &inverse), region),
+                (Some(_), None) => break,
+            };
+            let [left, top, right, bottom] = shown.map(f64::from);
+            if !(right > left && bottom > top) {
+                break;
+            }
+            // How much of it shows is not known before a glyph's pixels are.
+            if self.area.is_none() {
+                self.largest = self.most;
+            } else if !self.fits(right - left, bottom - top) {
+                continue;
+            }
+            let place = Place {
+                placed,
+                region,
+                shown,
+            };
+            return Ok((filters, inner, Some(place)));
+        }
+        Ok((Filters::Hidden, *state, None))
+    }
+
+    /// Opens `filters` around content, the last outermost, in an image at
+    /// `place` when that is set. O(f) for f filters.
     fn open_filters(
         &mut self,
         filters: Vec<Arc<paint::Filter>>,
-        placed: Option<Affine>,
-    ) -> Result<Option<Filtering>, Error> {
-        let image = match placed {
-            Some(placed) => {
-                let region = filters[filters.len() - 1].region;
-                let image = self.open_image(region, placed);
-                if image.is_none() {
-                    return Ok(None);
-                }
-                image
+        place: Option<Place>,
+    ) -> Result<Filtering, Error> {
+        let image = place.map(|place| {
+            self.cut |= place.shown != place.region;
+            FilteredImage {
+                ops: std::mem::take(&mut self.ops),
+                outer: self.narrow(Some(place.shown.map(f64::from)), false),
+                place,
             }
-            None => None,
-        };
+        });
         let mut area = self.area;
         for filter in filters.iter().rev() {
             let source = match area {
@@ -1405,11 +1421,11 @@ impl<'a> Compiler<'a> {
                 filter: Some(filter.clone()),
             }))?;
         }
-        Ok(Some(Filtering {
+        Ok(Filtering {
             filters,
             outer: self.narrow(area, self.parted),
             image,
-        }))
+        })
     }
 
     /// Closes the filters of `filtering` around content painting `extent`,
@@ -1432,61 +1448,45 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// Begins an image of filtered content, the outermost filter's region
-    /// `region` in a space `placed` maps to device pixels; `None` when the
-    /// picture shows none of it. O(1).
-    fn open_image(&mut self, region: [i32; 4], placed: Affine) -> Option<FilteredImage> {
-        // The pixels whose place under `placed` the ops' own pixels show.
-        let shown = match (self.area, paint::invert(&placed)) {
-            (None, _) => region,
-            (Some(area), Some(inverse)) => sampled(map_rect(area, &inverse), region),
-            (Some(_), None) => return None,
-        };
-        self.cut |= shown != region;
-        (shown[2] > shown[0] && shown[3] > shown[1]).then(|| FilteredImage {
-            placed,
-            region,
-            shown,
-            ops: std::mem::take(&mut self.ops),
-            drawn_bytes: self.drawn_bytes,
-            outer: self.narrow(Some(shown.map(f64::from)), false),
-        })
-    }
-
-    /// Draws the ops since `image` began, painting `extent`, into an image
-    /// that then fills their place. O(the ops and the image's pixels).
+    /// Fills the place of `image` with it, drawn by the ops since it began, which
+    /// paint `extent`. O(1).
     fn close_image(&mut self, image: FilteredImage, extent: Extent) -> Result<Extent, Error> {
         self.widen(image.outer);
         let ops = std::mem::replace(&mut self.ops, image.ops);
-        let inner = self.drawn_bytes - image.drawn_bytes;
+        let Place {
+            placed,
+            region,
+            shown,
+        } = image.place;
         // Its pixels, whose sides lie alike whatever part of them shows.
-        let whole = extent.map_or([0; 4], |painted| sampled(painted, image.region));
-        let [left, top, right, bottom] = image.shown;
+        let whole = extent.map_or([0; 4], |painted| sampled(painted, region));
+        let [left, top, right, bottom] = shown;
         let [x0, x1] = [whole[0], whole[2]].map(|x| x.clamp(left, right));
         let [y0, y1] = [whole[1], whole[3]].map(|y| y.clamp(top, bottom));
-        let mut extent = None;
-        if x1 > x0 && y1 > y0 {
-            let area = Raster {
-                x: x0,
-                y: y0,
-                width: (i64::from(x1) - i64::from(x0)) as u32,
-                height: (i64::from(y1) - i64::from(y0)) as u32,
-            };
-            let mut pixels = self.blank(area.width, area.height)?;
-            self.draw_ahead(&ops, area, pixels.rows_mut([0, 0]))?;
-            let corner = [1.0, 0.0, 0.0, 1.0, f64::from(x0), f64::from(y0)];
-            let shape;
-            (shape, extent) = self.rectangle(whole.map(f64::from), &image.placed)?;
-            self.emit(Op::Fill {
-                shape: Some(shape),
-                paint: paint::Paint::Image(paint::ImagePaint {
-                    image: Arc::new(pixels),
-                    transform: multiply(&image.placed, &corner),
-                    extend: paint::Extend::Pad,
-                }),
-            })?;
+        if x1 <= x0 || y1 <= y0 {
+            return Ok(None);
         }
-        self.drawn_bytes -= inner;
+        let area = Raster {
+            x: x0,
+            y: y0,
+            width: (i64::from(x1) - i64::from(x0)) as u32,
+            height: (i64::from(y1) - i64::from(y0)) as u32,
+        };
+        let parts = vec![(area, [0; 2])];
+        let corner = [1.0, 0.0, 0.0, 1.0, f64::from(x0), f64::from(y0)];
+        let (shape, extent) = self.rectangle(whole.map(f64::from), &placed)?;
+        self.emit(Op::Fill {
+            shape: Some(shape),
+            paint: paint::Paint::Image(paint::ImagePaint {
+                image: Arc::new(Image::drawn(
+                    area.width,
+                    area.height,
+                    vec![Drawing { ops, parts }],
+                )),
+                transform: multiply(&placed, &corner),
+                extend: paint::Extend::Pad,
+            }),
+        })?;
         Ok(extent)
     }
 

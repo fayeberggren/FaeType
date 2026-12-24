@@ -2126,11 +2126,11 @@ fn memory_taken(side: u32) -> String {
     )
 }
 
-/// A pattern's tile or a filtered element whose image does not fit the
-/// picture's memory, beside those that ops still to draw hold, draws from
-/// fewer pixels, and is left out alone where next to nothing is left.
+/// Where the images of pattern tiles and filtered elements do not fit the
+/// picture's memory together, the largest draw from fewer pixels, and the rest
+/// as they do alone.
 #[test]
-fn draws_tiles_and_filtered_elements_past_the_memory_from_fewer_pixels() {
+fn images_past_the_memory_draw_the_largest_from_fewer_pixels() {
     let tile = |id: &str, side: u32, content: &str| {
         format!(
             r##"<pattern id="{id}" width="{side}" height="{side}" patternUnits="userSpaceOnUse"
@@ -2156,7 +2156,7 @@ fn draws_tiles_and_filtered_elements_past_the_memory_from_fewer_pixels() {
             .repeat(n)
     };
     assert!(beside(&filtered(4)) == alone(&filtered(4)));
-    assert!(beside(&filtered(5)) == alone(&filtered(4)));
+    assert!(beside(&filtered(5)) == alone(&filtered(5)));
     assert!(alone(&filtered(5)) != alone(&filtered(4)));
     // Two tiles of 40.000 bytes that each draw two others, which are gone once
     // it is drawn.
@@ -2185,10 +2185,10 @@ fn draws_turned_filtered_elements_from_images_longer_than_a_picture() {
 }
 
 /// A turned element with a filter draws from half as many pixels where they are
-/// more than 8.192 a side or its blur does not fit the memory, the filter's
-/// lengths with them.
+/// more than 8.192 a side, the filter's lengths with them, and one that a 16th
+/// of them do not hold either is left out alone.
 #[test]
-fn draws_turned_filtered_elements_that_do_not_fit_from_half_the_pixels() {
+fn draws_turned_filtered_elements_longer_than_an_image_from_fewer_pixels() {
     // Under the skew the picture shows all of either height, of which the
     // greater is past twice the longest picture's.
     let skewed = |height: u32| {
@@ -2202,70 +2202,47 @@ fn draws_turned_filtered_elements_that_do_not_fit_from_half_the_pixels() {
     let (whole, halved) = (skewed(8000), skewed(9000));
     assert_eq!(at(&whole, 50, 0), [0, 0, 0, 126]);
     assert!(apart(&whole, &halved) <= 1);
-    // A blur that reads all of an image of 990 pixels a side, 16 MB, where
-    // 12 MB are left.
-    let blurred = |before: &str| {
-        let svg = doc(&format!(
-            r##"{before}<filter id="f"><feGaussianBlur stdDeviation="160"/></filter>
-                <rect x="-145" y="-145" width="990" height="990" fill="#083"
-                  transform="rotate(45 350 350)" filter="url(#f)"/>"##
-        ));
-        draw(&svg, 700, 700)
-    };
-    let (whole, halved) = (blurred(""), blurred(&memory_taken(700)));
-    assert_eq!(at(&whole, 0, 0)[3], 128);
-    assert!(whole != halved && apart(&whole, &halved) <= 1);
-}
-
-/// A turned element with a filter whose work would pass the picture's limit draws
-/// from fewer pixels too.
-#[test]
-fn draws_turned_filtered_elements_past_the_work_from_half_the_pixels() {
-    // The picture may take 1,98 × 10⁷ pixel operations. Each of 600 offsets takes
-    // five for each of 20.000 pixels.
-    let offsets = r#"<feOffset dx=".5"/><feOffset dx="-.5"/>"#.repeat(300);
+    // The picture shows 1.000.000 pixels of the height.
     let p = draw(
-        &doc(&format!(
-            r##"<filter id="f" x="-1" y="-1" width="3" height="3">{offsets}</filter>
-                <rect x="-50" y="-50" width="200" height="200" fill="#083"
-                  transform="rotate(45 50 50)" filter="url(#f)"/>"##
-        )),
+        &doc(
+            r##"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="100"
+                  height="9000000"><feOffset/></filter>
+                <rect width="100" height="9000000" fill="#083"
+                  transform="matrix(1 0 -1 .0001 0 0)" filter="url(#f)"/>
+                <rect width="5" height="5" fill="red"/>"##,
+        ),
         100,
         100,
     );
-    assert_eq!(at(&p, 50, 50), [0, 136, 51, 254]);
+    assert_eq!([at(&p, 2, 2), at(&p, 50, 0)], [[255, 0, 0, 255], [0; 4]]);
 }
 
-/// What images that did not fit took leaves the picture's limits to the rest of
-/// it, whether they then fit or are left out.
+/// Turned elements with filters whose work passes the picture's limit, alone or
+/// together, all draw, from fewer pixels.
 #[test]
-fn images_that_do_not_fit_take_none_of_what_the_picture_may_draw() {
-    // Under the skew the picture shows 10.000 pixels of the height, or 1.000.000,
-    // which a 16th of them do not hold either.
-    let turned = |skew: &str, content: &str| {
-        format!(
-            r##"<g transform="matrix(1 0 -1 {skew} 0 0)" filter="url(#f)">
-                  <rect width="100" height="9000000" fill="#083"/>{content}</g>"##
-        )
+fn draws_turned_filtered_elements_past_the_work_from_fewer_pixels() {
+    // The picture may take 1,98 × 10⁷ pixel operations. Each offset takes five
+    // for each of 20.000 pixels.
+    let drawn = |offsets: usize, fills: &[&str]| {
+        let offsets = r#"<feOffset dx=".5"/><feOffset dx="-.5"/>"#.repeat(offsets / 2);
+        let rects: String = fills
+            .iter()
+            .map(|fill| {
+                format!(
+                    r##"<rect x="-50" y="-50" width="200" height="200" {fill}
+                          transform="rotate(45 50 50)" filter="url(#f)"/>"##
+                )
+            })
+            .collect();
+        let svg =
+            format!(r##"<filter id="f" x="-1" y="-1" width="3" height="3">{offsets}</filter>"##);
+        at(&draw(&doc(&(svg + &rects)), 100, 100), 50, 50)
     };
-    let picture = |instances: u64, content: &str| {
-        let limits = Limits {
-            instances,
-            ..Limits::DEFAULT
-        };
-        let svg = doc(&format!(
-            r##"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="100"
-                  height="9000000"><feOffset/></filter>{content}
-                <rect width="5" height="5" fill="red"/>"##
-        ));
-        draw_within(&limits, &svg, 100, 100).map(|p| [at(&p, 2, 2), at(&p, 50, 0)])
-    };
-    let red = [255, 0, 0, 255];
-    let halved = turned(".01", &"<g/>".repeat(60));
-    assert_eq!(picture(100, &halved), Ok([red, [0, 98, 34, 126]]));
-    // Each of ten in one another would draw the next five times.
-    let nested = (0..10).fold(String::new(), |inside, _| turned(".0001", &inside));
-    assert_eq!(picture(100, &nested), Ok([red, [0; 4]]));
+    assert_eq!(drawn(600, &[r##"fill="#083""##]), [0, 136, 51, 254]);
+    // The first alone would leave too little for the others.
+    let light = r##"fill="#fff" fill-opacity=".5""##;
+    let [r, g, b, a] = drawn(180, &[r##"fill="#083""##, light, light]);
+    assert!(a >= 254 && r.abs_diff(191) <= 1 && g.abs_diff(225) <= 1 && b.abs_diff(204) <= 1);
 }
 
 /// A non-scaling stroke is as wide in the picture from an image of fewer pixels:
@@ -2278,15 +2255,13 @@ fn non_scaling_strokes_keep_their_width_in_images_of_fewer_pixels() {
                   stroke-dasharray="28 6" vector-effect="{effect}"/>"##
         )
     };
-    // An image of 141 pixels a side, 80 kB, where 70 are left.
+    // An image of 141 pixels a side, whose offsets, of nothing, take 2,4 × 10⁷
+    // pixel operations, where the picture may take 2,0 × 10⁷.
     let filtered = |effect: &str| {
+        let offsets = "<feOffset/>".repeat(600);
         format!(
-            r##"{}<pattern id="p" width="150" height="150" patternUnits="userSpaceOnUse"
-                  patternTransform="matrix(1 0 -1 .001 0 0)"><g/></pattern>
-                <rect width="100" height="100" fill="url(#p)"/>
-                <filter id="f" x="-1" y="-1" width="3" height="3"><feOffset/></filter>
+            r##"<filter id="f" x="-1" y="-1" width="3" height="3">{offsets}</filter>
                 <g transform="rotate(45 50 50)" filter="url(#f)">{}</g>"##,
-            memory_taken(100),
             ring(effect)
         )
     };
@@ -2763,13 +2738,15 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
             opentype: false,
             reads_foreground: Default::default(),
         };
-        let root = render::Root::Document(Raster {
+        let area = Raster {
             x: 0,
             y: 0,
             width: 20,
             height: 20,
-        });
-        let compiled = render::compile(&document, &context, root, &crate::paint::IDENTITY, size);
+        };
+        let (root, identity) = (render::Root::Document(area), &crate::paint::IDENTITY);
+        let most = f64::INFINITY;
+        let compiled = render::compile(&document, &context, root, identity, size, Some(area), most);
         compiled.map(|compiled| compiled.work.spent)
     };
     // At 1.024 px the picture may take 406.847.488.

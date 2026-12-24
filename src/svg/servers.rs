@@ -30,15 +30,15 @@ use std::sync::Arc;
 
 use super::element::{Kind, Pattern};
 use super::path;
-use super::render::{Compiler, State, bbox_units, map_rect, region};
+use super::render::{Compiler, SCALES, State, bbox_units, map_rect, region};
 use super::style::Paint;
 use super::tree::Tree;
 use super::units::{self, Axis, Length};
 use super::{Error, MAX_REFERENCES};
 use crate::outline::Command;
 use crate::paint::{
-    self, Color, ColorLine, Extend, Group, IDENTITY, Image, ImagePaint, Interpolation, Linear,
-    MAX_SIDE, Mode, Op, Radial, Space, Stop, multiply,
+    self, Color, ColorLine, Drawing, Extend, Group, IDENTITY, Image, ImagePaint, Interpolation,
+    Linear, MAX_SIDE, Mode, Op, Radial, Space, Stop, multiply,
 };
 use crate::raster::Raster;
 
@@ -326,25 +326,27 @@ impl Compiler<'_> {
             None => state.viewport,
         };
         let [px, py] = state.picture_lengths(&m);
-        let drawn = self.fitted(|c, scale| {
+        let fitting = SCALES.into_iter().find_map(|scale| {
             let columns = Window::new(tw * sx * scale, shown.map(|s| s[0]));
             let rows = Window::new(th * sy * scale, shown.map(|s| s[1]));
-            let to_image = [columns.tile / tw, 0.0, 0.0, rows.tile / th, 0.0, 0.0];
-            let tile_state = State {
-                transform: multiply(&to_image, &content),
-                viewport,
-                scale: [
-                    sx / px * scale * columns.scale,
-                    sy / py * scale * rows.scale,
-                ],
-            };
-            let image = c.tiles(children_of, opacity, &tile_state, [&columns, &rows])?;
-            Ok(Some((image, columns, rows)))
-        })?;
-        self.leave();
-        let Some((image, columns, rows)) = drawn else {
+            let fits = self.fits(columns.pixels, rows.pixels);
+            fits.then_some((scale, columns, rows))
+        });
+        let Some((scale, columns, rows)) = fitting else {
+            self.leave();
             return Ok(Server::Nothing);
         };
+        let to_image = [columns.tile / tw, 0.0, 0.0, rows.tile / th, 0.0, 0.0];
+        let tile_state = State {
+            transform: multiply(&to_image, &content),
+            viewport,
+            scale: [
+                sx / px * scale * columns.scale,
+                sy / py * scale * rows.scale,
+            ],
+        };
+        let image = self.tiles(children_of, opacity, &tile_state, [&columns, &rows])?;
+        self.leave();
         self.cut |= columns.pixels < columns.tile || rows.pixels < rows.tile;
         let (sx, sy) = (tw / columns.tile, th / rows.tile);
         let x = tx + columns.before * tw + columns.start * sx;
@@ -358,15 +360,13 @@ impl Compiler<'_> {
 
     /// The image of a pattern's tiles within the windows `columns` and
     /// `rows`, each the children of `node` drawn at `opacity` under
-    /// `state` from its corner. It counts against the picture's memory
-    /// before any of them draws. The ops of a whole tile, or of what one
+    /// `state` from its corner. The ops of a whole tile, or of what one
     /// tile shows, draw all parts where they cover at most four times the
     /// parts' pixels. Past that the first part's do, unless they draw no
     /// other pixels ([`Compiler::cut`]) or the tile is so large that
     /// polygons, which reach 2²¹ pixels, may not reach every part from its
-    /// corner: then each part has its own. O(the children's compilation, and
-    /// drawing for each part, at most four, or both for each, and the
-    /// image's pixels).
+    /// corner: then each part has its own. O(the children's compilation, for
+    /// each of at most four parts).
     fn tiles(
         &mut self,
         node: usize,
@@ -375,17 +375,15 @@ impl Compiler<'_> {
         [columns, rows]: [&Window; 2],
     ) -> Result<Image, Error> {
         let near = columns.tile.max(rows.tile) <= f64::from(1 << 20);
-        let (width, height) = (columns.pixels as u32, rows.pixels as u32);
-        let mut image = self.blank(width, height)?;
-        let outer = self.drawn_bytes;
-        // The ops that draw every part, once compiled.
-        let mut shared = None;
         let ([left, right], [top, bottom]) = (columns.of_tile(), rows.of_tile());
-        if near && (right - left) * (bottom - top) <= 4.0 * columns.pixels * rows.pixels {
-            shared = Some(
-                self.tile(node, opacity, state, [left, top, right, bottom], false)?
-                    .0,
-            );
+        // Whether the last ops draw every part that follows.
+        let mut shared =
+            near && (right - left) * (bottom - top) <= 4.0 * columns.pixels * rows.pixels;
+        let mut drawings = Vec::new();
+        if shared {
+            let (ops, _) = self.tile(node, opacity, state, [left, top, right, bottom], false)?;
+            let parts = Vec::new();
+            drawings.push(Drawing { ops, parts });
         }
         let several = [columns, rows].map(|w| w.tiles().nth(1).is_some());
         let parted = near && several != [false; 2];
@@ -395,31 +393,29 @@ impl Compiler<'_> {
                 let [cx, cy] = if near { [0.0; 2] } else { [x, y] };
                 let [x0, y0] = [left - x + cx, top - y + cy];
                 let (width, height) = (right - left, bottom - top);
-                let (ops, cut) = match shared.take() {
-                    Some(ops) => (ops, false),
-                    None => {
-                        // The last part's ops are gone, and their images.
-                        self.drawn_bytes = outer;
-                        let at = State {
-                            transform: multiply(&[1.0, 0.0, 0.0, 1.0, cx, cy], &state.transform),
-                            ..*state
-                        };
-                        let area = [x0, y0, x0 + width, y0 + height];
-                        self.tile(node, opacity, &at, area, parted)?
-                    }
-                };
+                if !shared {
+                    let at = State {
+                        transform: multiply(&[1.0, 0.0, 0.0, 1.0, cx, cy], &state.transform),
+                        ..*state
+                    };
+                    let area = [x0, y0, x0 + width, y0 + height];
+                    let (ops, cut) = self.tile(node, opacity, &at, area, parted)?;
+                    let parts = Vec::new();
+                    drawings.push(Drawing { ops, parts });
+                    shared = near && !cut;
+                }
                 let area = Raster {
                     x: x0 as i32,
                     y: y0 as i32,
                     width: width as u32,
                     height: height as u32,
                 };
-                self.draw_ahead(&ops, area, image.rows_mut([left as usize, top as usize]))?;
-                shared = (near && !cut).then_some(ops);
+                let last = drawings.last_mut().expect("the ops of this part");
+                last.parts.push((area, [left, top].map(|v| v as u32)));
             }
         }
-        self.drawn_bytes = outer;
-        Ok(image)
+        let [width, height] = [columns, rows].map(|window| window.pixels as u32);
+        Ok(Image::drawn(width, height, drawings))
     }
 
     /// The ops of the children of `node`, drawn at `opacity` under `state`

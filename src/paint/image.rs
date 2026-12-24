@@ -1,12 +1,13 @@
-//! The images a picture draws: pixels drawn for it beforehand, or parts of
-//! encoded images, which decode once a fill draws them ([`Images`]).
+//! The images a picture draws: those that ops of their own draw before it, and
+//! parts of encoded images, which decode once a fill draws them ([`Images`]).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use super::{MEMORY, Op, Paint};
 use crate::image::part::Part;
 use crate::image::{Encoded, MAX_WORK, Size, Work};
+use crate::raster::Raster;
 
 /// The bytes of images a picture drawn at `size` may take beside
 /// [`MEMORY`]: 16 s² for s its [`crate::raster::work_size`], at most 256 MiB,
@@ -25,27 +26,37 @@ pub fn max_image(size: f32) -> u64 {
 
 /// An image to draw: straight sRGB-encoded RGBA8, as the decoders'
 /// [`Form::Straight`](crate::image::Form::Straight) writes it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Image {
     size: Size,
     source: Source,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Source {
-    Pixels(Vec<u8>),
+    Drawn(Vec<Drawing>),
     Encoded(Arc<Encoded>, Part),
 }
 
+/// Ops that draw into an image, compositing in sRGB-encoded values.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Drawing {
+    pub ops: Vec<Op>,
+    /// The device pixels they draw, each of these apart, and the image's column
+    /// and row that the first pixel of it goes to, so that all of it lies in the
+    /// image.
+    pub parts: Vec<(Raster, [u32; 2])>,
+}
+
 impl Image {
-    /// `None` unless `pixels` holds `width` × `height` RGBA8 pixels.
-    pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Option<Image> {
-        let size = Size { width, height };
-        let fits = pixels.len() as u64 == u64::from(width) * u64::from(height) * 4;
-        fits.then_some(Image {
-            size,
-            source: Source::Pixels(pixels),
-        })
+    /// An image that `drawings` draw, one after another, each of its parts in
+    /// place of what was there; clear where none draws. At most
+    /// [`WIDEST`](super::WIDEST) pixels a side. O(1).
+    pub fn drawn(width: u32, height: u32, drawings: Vec<Drawing>) -> Image {
+        Image {
+            size: Size { width, height },
+            source: Source::Drawn(drawings),
+        }
     }
 
     /// `part` of `encoded`, which draws nothing where that fails to decode.
@@ -61,30 +72,30 @@ impl Image {
         self.size
     }
 
-    fn bytes(&self) -> u64 {
+    pub(super) fn bytes(&self) -> u64 {
         self.size.bytes() as u64
     }
 
-    /// The bytes of each row from `top` down, from the pixel `left` on; none
-    /// of an encoded one's. O(1), and for each row.
-    pub(crate) fn rows_mut(&mut self, [left, top]: [usize; 2]) -> impl Iterator<Item = &mut [u8]> {
-        let pixels = match &mut self.source {
-            Source::Pixels(pixels) => &mut pixels[..],
-            Source::Encoded(..) => &mut [],
-        };
-        let rows = pixels.chunks_exact_mut(4 * self.size.width.max(1) as usize);
-        rows.skip(top).map(move |row| &mut row[4 * left..])
+    /// What draws it, none for an encoded one. O(1).
+    pub(super) fn drawings(&self) -> &[Drawing] {
+        match &self.source {
+            Source::Drawn(drawings) => drawings,
+            Source::Encoded(..) => &[],
+        }
     }
 }
 
-/// The encoded images decoded for a picture, each once a fill draws it, and
-/// held for the next that does until others need the room.
+/// The pixels of a picture's images: of those drawn beforehand until all that
+/// draws them has, and of the encoded ones, each decoded once a fill draws it
+/// and held for the next that does until others need the room.
 #[derive(Debug)]
 pub struct Images {
-    /// The reading and decoding work they may take.
+    /// Those of the drawn ones, by address.
+    pub(super) drawn: BTreeMap<*const Image, Vec<u8>>,
+    /// The reading and decoding work the encoded ones may take.
     pub work: Work,
-    /// Those tried, by address, which holding them reserves, with their
-    /// pixels, none for one that failed.
+    /// The encoded ones tried, by address, which holding them reserves, with
+    /// their pixels, none for one that failed.
     tried: BTreeMap<*const Image, (Arc<Image>, Option<Vec<u8>>)>,
     /// Those with pixels, the first decoded first, and their bytes.
     held: VecDeque<*const Image>,
@@ -102,6 +113,7 @@ impl Images {
     /// None yet, for a picture whose images may take `work`.
     pub fn new(work: Work) -> Images {
         Images {
+            drawn: BTreeMap::new(),
             work,
             tried: BTreeMap::new(),
             held: VecDeque::new(),
@@ -120,19 +132,18 @@ impl Images {
         }
     }
 
-    /// The pixels of `image`, `None` when it passes `room` bytes or fails to
-    /// decode, which it is tried once for. Before it decodes, others are
-    /// dropped until all held fit in `room` with it. O(log n) for n tried, and
-    /// as for [`Self::keep`] and [`Encoded::decode`] unless it is held.
-    pub(super) fn pixels<'a>(&'a mut self, image: &'a Arc<Image>, room: u64) -> Option<&'a [u8]> {
-        let (encoded, part) = match &image.source {
-            Source::Pixels(pixels) => return Some(pixels),
-            Source::Encoded(encoded, part) => (encoded, part),
+    /// The pixels of `image`, `None` for an encoded one that passes `room` bytes
+    /// or fails to decode, which it is tried once for. Before it decodes, others
+    /// are dropped until all held fit in `room` with it. O(log n) for n images,
+    /// and as for [`Self::keep`] and [`Encoded::decode`] unless it is held.
+    pub(super) fn pixels(&mut self, image: &Arc<Image>, room: u64) -> Option<&[u8]> {
+        let key = Arc::as_ptr(image);
+        let Source::Encoded(encoded, part) = &image.source else {
+            return self.drawn.get(&key).map(Vec::as_slice);
         };
         if image.bytes() > room {
             return None;
         }
-        let key = Arc::as_ptr(image);
         if !self.tried.contains_key(&key) {
             self.keep(room - image.bytes());
             let pixels = encoded.decode(part, &mut self.work);
@@ -146,40 +157,44 @@ impl Images {
     }
 }
 
-/// The bytes of the distinct images that ops draw.
+/// The distinct images that `ops` draw, in order. O(n log n) for n image
+/// paints.
+fn distinct(ops: &[Op]) -> impl Iterator<Item = &Arc<Image>> {
+    let mut seen = BTreeSet::new();
+    let image = |op| match op {
+        &Op::Fill {
+            paint: Paint::Image(ref paint),
+            ..
+        } => Some(&paint.image),
+        _ => None,
+    };
+    let images = ops.iter().filter_map(image);
+    images.filter(move |image| seen.insert(Arc::as_ptr(image)))
+}
+
+/// Those of them that are drawn beforehand. O(as for [`distinct`]).
+pub(super) fn drawn(ops: &[Op]) -> impl Iterator<Item = &Arc<Image>> {
+    distinct(ops).filter(|image| matches!(image.source, Source::Drawn(_)))
+}
+
+/// The bytes of the encoded images that ops draw, decoded: together, and of the
+/// largest.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Bytes {
-    /// Of those with pixels at hand.
-    pub drawn: u64,
-    /// Of the encoded ones, together and of the largest.
-    pub encoded: u64,
+    pub all: u64,
     pub largest: u64,
 }
 
 impl Bytes {
-    /// Those of `ops`. O(n log n) for n image paints.
-    pub fn of(ops: &[Op]) -> Bytes {
-        let image = |op| match op {
-            &Op::Fill {
-                paint: Paint::Image(ref paint),
-                ..
-            } => Some(&paint.image),
-            _ => None,
-        };
-        let mut images: Vec<&Arc<Image>> = ops.iter().filter_map(image).collect();
-        images.sort_by_key(|image| Arc::as_ptr(image));
-        images.dedup_by(|a, b| Arc::ptr_eq(a, b));
-        let mut all = Bytes::default();
-        for image in images {
-            let bytes = image.bytes();
-            match image.source {
-                Source::Pixels(_) => all.drawn += bytes,
-                Source::Encoded(..) => {
-                    all.encoded += bytes;
-                    all.largest = all.largest.max(bytes);
-                }
+    /// Those of `ops`. O(as for [`distinct`]).
+    pub fn encoded(ops: &[Op]) -> Bytes {
+        let mut bytes = Bytes::default();
+        for image in distinct(ops) {
+            if let Source::Encoded(..) = image.source {
+                bytes.all += image.bytes();
+                bytes.largest = bytes.largest.max(image.bytes());
             }
         }
-        all
+        bytes
     }
 }

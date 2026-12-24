@@ -70,6 +70,18 @@ fn run(ops: &[Op], width: u32, height: u32, space: Space) -> Picture {
     execute(ops, area(width, height), space, SIZE).expect("the picture renders")
 }
 
+/// The pixel operations taken of `work` once `ops` have drawn.
+fn work(ops: &[Op], area: Raster, space: Space, size: f32, work: Work) -> Result<u64, Error> {
+    prepare(ops, area, space, size, work).map(|picture| picture.work.spent)
+}
+
+/// An image of `width` × `height` straight RGBA8 `texels`.
+fn texture(width: u32, height: u32, texels: &[u8]) -> Arc<Image> {
+    let encoded = Encoded::new(png(width, height, texels), false).unwrap();
+    let part = Part::whole(encoded.size());
+    Arc::new(Image::encoded(Arc::new(encoded), part))
+}
+
 /// The plan of drawing `ops` over all of `area`.
 fn plan(ops: &[Op], area: Raster, space: Space) -> Plan<'_> {
     let surface = Surface::new(ops, area, space, SIZE);
@@ -1018,7 +1030,7 @@ fn images_sample_bilinearly_in_premultiplied_values() {
         [0, 0, 255, 255],
         [255, 255, 255, 0],
     ];
-    let image = Arc::new(Image::new(2, 2, texels.concat()).unwrap());
+    let image = texture(2, 2, &texels.concat());
     let paint = Paint::Image(ImagePaint {
         image,
         transform: [4.0, 0.0, 0.0, 4.0, 0.0, 0.0],
@@ -1079,8 +1091,8 @@ fn limits_abandon_the_picture() {
         ops.extend((0..10).flat_map(|_| [push(), content.clone()]));
         ops.extend((0..10).map(|_| Op::Pop));
         let mut surface = Surface::new(&ops, area(4096, 4096), Space::Linear, SIZE);
-        surface.images.drawn = image_memory(SIZE) + MEMORY - left;
-        surface.run(&ops, &mut Work::new(SIZE), None)
+        surface.drawn = image_memory(SIZE) + MEMORY - left;
+        surface.plan(&ops, &mut Work::new(SIZE)).map(|_| ())
     };
     assert_eq!(nested(whole(), 20 << 20), Ok(()));
     assert_eq!(nested(whole(), (20 << 20) - 1), Err(Error::Memory));
@@ -1097,7 +1109,7 @@ fn limits_abandon_the_picture() {
     }
     assert!(execute(&ops, area(1024, 1024), Space::Linear, SIZE).is_ok());
     // Images count too, each once, past what the size allows them beside.
-    let image = Arc::new(Image::new(4096, 4096, vec![0; 4096 * 4096 * 4]).unwrap());
+    let image = Arc::new(Image::drawn(4096, 4096, Vec::new()));
     let draw = || Op::Fill {
         shape: None,
         paint: Paint::Image(ImagePaint {
@@ -1162,23 +1174,6 @@ fn a_fill_whose_lines_pass_the_limit_abandons_the_picture() {
     assert!(walked(400) < max_work(1024.0) && walked(400) > max_work(16.0));
     assert_eq!(draw(zigzag(400), 1024.0), Ok(()));
     assert_eq!(draw(zigzag(400), 16.0), Err(Error::Work));
-    // Refused, it takes only reading it.
-    let op = Op::Fill {
-        shape: Some(zigzag(400)),
-        paint: Paint::Solid([1.0; 4]),
-    };
-    let read = plan::reading(std::slice::from_ref(&op));
-    let mut spent = Work::new(16.0);
-    let drawn = execute_spent(
-        &[op],
-        area(1024, 1024),
-        Space::Linear,
-        16.0,
-        &mut spent,
-        &mut Images::default(),
-    );
-    assert_eq!(drawn, Err(Error::Work));
-    assert_eq!(spent.spent, read);
     // 70.000 lines, 2,3 × 10⁹, pass the limit at any size, as a clip too.
     for size in [2048.0, 4096.0, 1e6] {
         assert!(walked(70_000) > max_work(size));
@@ -1284,7 +1279,7 @@ fn a_shape_resolves_only_the_rows_its_layer_holds() {
 fn each_paint_and_mode_counts_what_it_costs() {
     let solid = Paint::Solid([1.0; 4]);
     let image = Paint::Image(ImagePaint {
-        image: Arc::new(Image::new(1, 1, vec![255; 4]).unwrap()),
+        image: texture(1, 1, &[255; 4]),
         transform: IDENTITY,
         extend: Extend::Pad,
     });
@@ -1498,7 +1493,7 @@ fn a_layer_that_changes_nothing_draws_as_one_that_is_held() {
 fn images_repeat_and_reflect_past_their_edges() {
     // Texels red, green, blue, drawn one per pixel from x = 0.
     let texels = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
-    let image = Arc::new(Image::new(3, 1, texels.concat()).unwrap());
+    let image = texture(3, 1, &texels.concat());
     let row = |extend: Extend| {
         let paint = Paint::Image(ImagePaint {
             image: image.clone(),
@@ -1625,10 +1620,8 @@ fn images_past_the_memory_take_turns() {
             [r, g, b, 90]
         };
         let texels: Vec<u8> = (0..side * side).flat_map(texel).collect();
-        let encoded = Encoded::new(png(side, side, &texels), false).unwrap();
-        let part = Part::whole(encoded.size());
         fill(Paint::Image(ImagePaint {
-            image: Arc::new(Image::encoded(Arc::new(encoded), part)),
+            image: texture(side, side, &texels),
             transform: IDENTITY,
             extend: Extend::Pad,
         }))
@@ -1637,10 +1630,11 @@ fn images_past_the_memory_take_turns() {
     // are, with `images`, or with `work` for them; and the work these took.
     let draw = |ops: &[Op], left: u64, images: &mut Images| {
         let mut surface = Surface::new(ops, area(200, 200), Space::Srgb, SIZE);
-        surface.images.drawn = image_memory(SIZE) + MEMORY - left;
+        surface.drawn = image_memory(SIZE) + MEMORY - left;
+        let parts = surface.plan(ops, &mut Work::new(SIZE))?;
         let mut pixels = vec![0; 200 * 200 * 4];
         let rows = pixels.chunks_exact_mut(200 * 4);
-        let done = surface.draw(ops, &mut Work::new(SIZE), images, Form::Srgb, rows);
+        let done = surface.draw(ops, parts, images, Form::Srgb, rows);
         done.map(|()| (pixels, images.work.spent()))
     };
     let drawn = |ops: &[Op], left, work| draw(ops, left, &mut Images::new(image::Work::new(work)));
@@ -1688,7 +1682,8 @@ fn images_past_the_memory_take_turns() {
     }
 }
 
-/// The pixels that [`execute_image`] draws beside `drawn` bytes of images.
+/// The pixels that `ops` draw into an image, beside `drawn` bytes of those drawn
+/// beforehand.
 fn image(
     ops: &[Op],
     area: Raster,
@@ -1696,25 +1691,26 @@ fn image(
     drawn: u64,
     work: &mut Work,
 ) -> Result<Vec<u8>, Error> {
-    let pixels = vec![0; (area.width * area.height * 4) as usize];
-    let mut image = Image::new(area.width, area.height, pixels).unwrap();
-    let rows = image.rows_mut([0, 0]);
+    let parts = [(area, [0; 2])];
+    let planned = Planned::new(ops, &parts, Space::Srgb, size, Some(drawn), work)?;
+    let row = area.width as usize * 4;
+    let mut pixels = vec![0; row * area.height as usize];
     let images = &mut Images::default();
-    execute_image(ops, area, size, drawn, work, images, rows)?;
-    Ok(image.rows_mut([0, 0]).flatten().map(|v| *v).collect())
+    planned.draw(images, Form::Straight, &mut pixels, row)?;
+    Ok(pixels)
 }
 
 #[test]
-fn pictures_draw_into_straight_images_within_a_shared_budget() {
+fn ops_draw_into_straight_images_within_the_pictures_budget() {
     let ops = [fill(Paint::Solid([1.0, 0.5, 0.0, 0.5]))];
-    let mut work = Work::new(SIZE);
-    work.spend(10).unwrap();
-    let pixels = image(&ops, area(2, 1), SIZE, 8, &mut work).unwrap();
+    let mut spent = Work::new(SIZE);
+    spent.spend(10).unwrap();
+    let pixels = image(&ops, area(2, 1), SIZE, 8, &mut spent).unwrap();
     assert_eq!(pixels, [255, 128, 0, 128, 255, 128, 0, 128]);
     // The 10 spent, reading the fill, the 8 pixels of the block that holds
     // the image's own 2, and those of the fill's.
     let read = plan::reading(&ops);
-    assert_eq!(work.spent, 10 + read + 2 * 8);
+    assert_eq!(spent.spent, 10 + read + 2 * 8);
     // The rows of its surface alive count against the memory past the
     // picture's own, of 100 pixels for one 10 px large, beside the images
     // alive past what that size allows them.
@@ -1730,171 +1726,66 @@ fn pictures_draw_into_straight_images_within_a_shared_budget() {
     // Work already spent counts against the picture's limit.
     let mut spent = Work::new(SIZE);
     spent.spend(MAX_WORK - 1).unwrap();
-    let drawn = execute_spent(
-        &ops,
-        area(2, 1),
-        Space::Srgb,
-        SIZE,
-        &mut spent,
-        &mut Images::default(),
-    );
-    assert_eq!(drawn.map(|_| ()), Err(Error::Work));
-    // A refused picture still adds what it took, reading it.
-    let mut spent = Work::new(SIZE);
-    let unbalanced = [ops[0].clone(), Op::Pop];
-    let drawn = execute_spent(
-        &unbalanced,
-        area(2, 1),
-        Space::Srgb,
-        SIZE,
-        &mut spent,
-        &mut Images::default(),
-    );
-    assert_eq!(drawn.map(|_| ()), Err(Error::Unbalanced));
-    assert_eq!(spent.spent, plan::reading(&unbalanced));
+    let refused = work(&ops, area(2, 1), Space::Srgb, SIZE, spent);
+    assert_eq!(refused, Err(Error::Work));
 }
 
+/// The images that a picture draws beforehand, one inside another, one's parts
+/// by the same ops, are planned before any of them draws, each once.
 #[test]
-fn counting_takes_the_work_drawing_takes() {
-    let shape = |x0, y0, x1, y1, large| {
-        let mut shape = rectangle(x0, y0, x1, y1);
-        if large {
-            shape.enlarge(usize::MAX);
-        }
-        shape
+fn images_draw_before_the_picture_that_shows_them() {
+    let shown = |image: &Arc<Image>, x: f64| Op::Fill {
+        shape: Some(rectangle(x, 0.0, x + f64::from(image.size().width), 1.0)),
+        paint: Paint::Image(ImagePaint {
+            image: image.clone(),
+            transform: [1.0, 0.0, 0.0, 1.0, x, 0.0],
+            extend: Extend::Pad,
+        }),
     };
-    let group = |clip: Option<Shape>, filter: Option<Arc<Filter>>| {
-        Op::Push(Group {
-            opacity: 0.5,
-            mode: Mode::Multiply,
-            clip,
-            filter,
-        })
+    let solid = |x0, x1, color| Op::Fill {
+        shape: Some(rectangle(x0, 0.0, x1, 1.0)),
+        paint: Paint::Solid(color),
     };
-    let blur = |sigma: f64| {
-        Arc::new(Filter {
-            region: [2, 2, 40, 30],
-            primitives: vec![
-                filter::Primitive {
-                    kind: filter::Kind::Blur {
-                        input: filter::Input::Source,
-                        sigma: [sigma, sigma],
-                    },
-                    subregion: [0, 0, 64, 64],
-                    space: Space::Linear,
-                },
-                filter::Primitive {
-                    kind: filter::Kind::Merge {
-                        inputs: vec![filter::Input::Result(0), filter::Input::SourceAlpha],
-                    },
-                    subregion: [4, 4, 30, 30],
-                    space: Space::Srgb,
-                },
-            ],
-        })
+    let (red, blue) = ([1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]);
+    let ops = vec![solid(0.0, 1.0, red)];
+    let parts = vec![(area(2, 1), [0; 2])];
+    let inner_ops = ops.clone();
+    let inner = Arc::new(Image::drawn(2, 1, vec![Drawing { ops, parts }]));
+    // The pixels 1 and 0 of the inner image, and then blue ones.
+    let at = |x| Raster { x, ..area(1, 1) };
+    let ops = vec![shown(&inner, 0.0)];
+    let shared = Drawing {
+        ops,
+        parts: vec![(at(1), [0, 0]), (at(0), [1, 0])],
     };
-    // A primitive of each other kind.
-    let (input, input2) = (filter::Input::Source, filter::Input::Result(0));
-    let color = [0.9, 0.1, 0.3, 0.5];
-    let kinds = [
-        filter::Kind::Transparent,
-        filter::Kind::Flood { color },
-        filter::Kind::Pass { input },
-        filter::Kind::Offset {
-            input,
-            offset: [3.0, -2.25],
-        },
-        filter::Kind::ColorMatrix {
-            input,
-            matrix: [0.25; 20],
-        },
-        filter::Kind::Blend {
-            input,
-            input2,
-            mode: Mode::Screen,
-        },
-        filter::Kind::Composite {
-            input,
-            input2,
-            operator: filter::Operator::Arithmetic([0.5; 4]),
-        },
-        filter::Kind::DropShadow {
-            input,
-            sigma: [1.0, 4.0],
-            offset: [2.5, 2.0],
-            color,
-        },
-    ];
-    let others = Arc::new(Filter {
-        region: [2, 2, 40, 30],
-        primitives: kinds
-            .into_iter()
-            .map(|kind| filter::Primitive {
-                kind,
-                subregion: [4, 4, 30, 30],
-                space: Space::Linear,
-            })
-            .collect(),
-    });
-    let solid = |shape: Option<Shape>| Op::Fill {
-        shape,
-        paint: Paint::Solid([0.2, 0.4, 0.6, 0.8]),
-    };
-    let ops = vec![
-        solid(None),
-        solid(Some(shape(3.5, 4.25, 30.0, 20.5, false))),
-        group(None, Some(others)),
-        Op::Pop,
-        group(Some(shape(1.0, 1.0, 20.0, 25.0, true)), None),
-        solid(Some(shape(-5.0, 2.0, 70.0, 9.0, true))),
-        Op::Mask(MaskKind::Luminance),
-        solid(Some(shape(0.0, 0.0, 12.0, 12.0, false))),
-        Op::Pop,
-        group(Some(shape(6.0, 6.0, 26.0, 18.0, false)), Some(blur(3.0))),
-        solid(Some(shape(8.0, 8.0, 16.0, 16.0, true))),
-        group(None, Some(blur(0.5))),
-        solid(None),
-        Op::Pop,
-        Op::Pop,
-    ];
-    for space in [Space::Linear, Space::Srgb] {
-        for spent in [0, 1000] {
-            let mut drawn = Work::new(32.0);
-            drawn.spend(spent).unwrap();
-            let counted = work(&ops, area(48, 40), space, 32.0, drawn);
-            assert!(
-                execute_spent(
-                    &ops,
-                    area(48, 40),
-                    space,
-                    32.0,
-                    &mut drawn,
-                    &mut Images::default()
-                )
-                .is_ok()
-            );
-            assert_eq!(counted, Ok(drawn.spent));
-        }
-    }
-    // Counting stops at the limits drawing stops at.
-    let mut drawn = Work::new(32.0);
-    drawn.spend(drawn.limit - 2000).unwrap();
+    let ops = vec![solid(0.0, 9.0, blue)];
+    let parts = vec![(area(2, 1), [2, 0])];
+    let last = Drawing { ops, parts };
+    let outer = Arc::new(Image::drawn(4, 1, vec![shared.clone(), last.clone()]));
+    let ops = [shown(&outer, 0.0), shown(&outer, 4.0)];
+    let picture = run(&ops, 8, 1, Space::Srgb);
+    let [clear, red, blue] = [[0; 4], [255, 0, 0, 255], [0, 0, 255, 255]];
     assert_eq!(
-        work(&ops, area(48, 40), Space::Linear, 32.0, drawn),
-        Err(Error::Work)
+        picture.pixels,
+        [clear, red, blue, blue, clear, red, blue, blue].concat()
     );
-    assert_eq!(
-        execute_spent(
-            &ops,
-            area(48, 40),
-            Space::Linear,
-            32.0,
-            &mut drawn,
-            &mut Images::default()
-        )
-        .map(|_| ()),
-        Err(Error::Work)
-    );
+    let taken = |ops: &[Op], pixels| {
+        let work = &mut Work::new(SIZE);
+        let surface = Surface::new(ops, pixels, Space::Srgb, SIZE);
+        surface.plan(ops, work).unwrap();
+        work.spent
+    };
+    let all = taken(&inner_ops, area(2, 1))
+        + taken(&shared.ops, at(1))
+        + taken(&shared.ops, at(0))
+        + taken(&last.ops, area(2, 1))
+        + taken(&ops, area(8, 1));
+    let mut left = Work::new(SIZE);
+    left.spend(left.limit - all).unwrap();
+    let prepared = |work| prepare(&ops, area(8, 1), Space::Srgb, SIZE, work).map(|_| ());
+    assert_eq!(prepared(left), Ok(()));
+    left.spend(1).unwrap();
+    assert_eq!(prepared(left), Err(Error::Work));
 }
 
 /// A filter of `kinds` over the first `side` × `side` pixels, in linear
@@ -1925,11 +1816,9 @@ fn filter_ops(side: u32, kinds: Vec<filter::Kind>) -> [Op; 3] {
 /// How many parts a picture of `ops`, which have a filter, over `area` draws
 /// in.
 fn parts(ops: &[Op], area: Raster) -> Result<usize, Error> {
-    let mut count = 0;
     let surface = Surface::new(ops, area, Space::Linear, SIZE);
-    let (mut emit, images) = (|_: &Plane<Block>| count += 1, &mut Images::default());
-    surface.run(ops, &mut Work::new(SIZE), Some((&mut emit, images)))?;
-    Ok(count)
+    let parts = surface.plan(ops, &mut Work::new(SIZE))?;
+    Ok(parts.rows.len())
 }
 
 #[test]
@@ -2414,22 +2303,10 @@ fn a_picture_whose_filters_pass_the_memory_draws_in_parts() {
     assert_eq!(parts(&nested(4), square), Ok(1));
     let nested = nested(5);
     assert_eq!(parts(&nested, square), Ok(2));
-    let mut spent = Work::new(SIZE);
-    let picture = execute_spent(
-        &nested,
-        square,
-        Space::Srgb,
-        SIZE,
-        &mut spent,
-        &mut Images::default(),
-    )
-    .unwrap();
+    let prepared = prepare(&nested, square, Space::Srgb, SIZE, Work::new(SIZE)).unwrap();
+    let spent = prepared.work.spent;
+    let picture = prepared.picture(Images::default()).unwrap();
     assert!(picture == execute(&alone, square, Space::Srgb, SIZE).unwrap());
-    let spent = spent.spent;
-    assert_eq!(
-        work(&nested, square, Space::Srgb, SIZE, Work::new(SIZE)),
-        Ok(spent)
-    );
     let image = |ops, area, size| image(ops, area, size, 0, &mut Work::new(size)).unwrap();
     assert!(image(&nested, square, SIZE) == image(&alone, square, SIZE));
     // One whose filter reads more rows than a side may have fits.
@@ -2452,20 +2329,15 @@ fn a_picture_whose_filters_pass_the_memory_draws_in_parts() {
         Plan::new(&nested, &surface, part, 0, &mut halved).unwrap();
     }
     assert_eq!(spent, halved.work.spent);
-    // Where the second half passes the limit, the first does not draw either,
-    // and only reading them counts.
+    // Where the second half passes the limit, the first does not draw either.
     let mut taken = Work::new(SIZE);
     taken.spend(taken.limit - spent + 1).unwrap();
-    let before = taken.spent;
-    let mut drawn = 0;
-    let (mut emit, images) = (|_: &Plane<Block>| drawn += 1, &mut Images::default());
-    let refused = surface.run(&nested, &mut taken, Some((&mut emit, images)));
-    assert_eq!((refused, drawn), (Err(Error::Work), 0));
-    assert_eq!(taken.spent, before + 3 * plan::reading(&nested));
+    let refused = work(&nested, square, Space::Srgb, SIZE, taken);
+    assert_eq!(refused, Err(Error::Work));
     // Images too large in any part stop it.
-    surface.images.drawn = image_memory(SIZE) + MEMORY + 1;
-    let work = &mut Work::new(SIZE);
-    assert_eq!(surface.run(&nested, work, None), Err(Error::Memory));
+    surface.drawn = image_memory(SIZE) + MEMORY + 1;
+    let refused = surface.plan(&nested, &mut Work::new(SIZE));
+    assert_eq!(refused.map(|_| ()), Err(Error::Memory));
 }
 
 #[test]
