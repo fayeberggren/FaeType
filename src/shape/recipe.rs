@@ -609,6 +609,9 @@ impl Recipe {
             };
             recipe.enter(layout, &named, &wants);
         }
+        // The room for lookups and subtables that aren't there.
+        recipe.entries.shrink_to_fit();
+        recipe.subtables.shrink_to_fit();
         recipe
     }
 
@@ -1798,6 +1801,20 @@ mod tests {
         );
         let font = open(vec![(b"GSUB", simple(&[b"dnom"]))]);
         assert_eq!(show(&font, Script::Latin, "1\u{2044}2", "").0, "000");
+    }
+
+    #[test]
+    fn what_is_not_there_takes_no_room() {
+        // The second lookup names 3.000 subtables by null offsets.
+        let systems: &Systems = &[(b"DFLT", b"dflt", None, &[0])];
+        let mut gsub = layout(systems, &[(b"liga", &[0, 1])], &[1, 0], &[]);
+        gsub.truncate(gsub.len() - 2);
+        gsub.extend(numbers(&[3_000]));
+        gsub.extend([0; 6_000]);
+        let recipe = open(vec![(b"GSUB", gsub)]).latin("");
+        assert_eq!((recipe.entries.len(), recipe.subtables.len()), (1, 1));
+        assert_eq!(recipe.entries.capacity(), 1);
+        assert_eq!(recipe.subtables.capacity(), 1);
     }
 
     #[test]
