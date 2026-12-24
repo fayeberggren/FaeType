@@ -120,7 +120,8 @@ impl Question {
     /// What `run` asks with the caller's `features`. O(log scripts + log
     /// languages), with requests also O((requests + features of the font) × log
     /// requests), and O(characters) where a right-to-left script is asked for
-    /// left to right.
+    /// left to right. A request for what is on anyway also asks
+    /// [`Layout::may_have`].
     pub fn new(
         instance: &FaceInstance,
         checked: &Checked,
@@ -536,7 +537,8 @@ impl Recipe {
     /// The recipe for `question`. `part` is that of its shaper, or the Default
     /// one where `morx` serves the run. O(n log n) for the features asked for,
     /// those that the font has for the run, and the lookups that they name, of
-    /// which 65.535 are taken in.
+    /// which 65.535 are taken in, and O(their subtables), of which
+    /// [`Layout::room`] are.
     pub(super) fn new(
         instance: &FaceInstance,
         checked: &Checked,

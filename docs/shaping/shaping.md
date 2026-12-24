@@ -146,7 +146,7 @@ are `F`.
 | Syllable | 128 characters | It ends there, and the next one begins |
 | Bytes checked in `kern` or `morx` | 44 for each byte of the table and 10.000 more | `kern` does not count, and of `morx` no further subtable |
 | Subtables that a recipe takes in from `GSUB` or `GPOS` | 1 for every 8 bytes of the table and 500 more, but 32.768 at most. No font is known to have more than 5.838 | A lookup past it does nothing |
-| Conditions asked of `FeatureVariations` | 1 for every 2 bytes of the table and 500 more | No record holds |
+| Conditions asked of `FeatureVariations` | 1 for every 2 bytes of the table and 500 more | A record with more of them does not hold |
 
 The run's characters are those that the caller gave, without the context. At the
 limit of glyphs or work each glyph stays as the lookups so far left it, and
