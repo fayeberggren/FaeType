@@ -260,7 +260,7 @@ impl Component {
 
     /// Moves its points, those of `points` from `start` on, to their place
     /// after the composite's others, by `offset`, or, for a point-matched
-    /// one, so that its point args[1] lands on the composite's point args[0].
+    /// one, so that its point `args[1]` lands on the composite's point `args[0]`.
     /// The composite's `phantoms` follow its other points, and the component's
     /// own follow its points. A number past them matches nothing. It charges
     /// `work` for its points before it moves them, and again where two match.
