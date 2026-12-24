@@ -20,7 +20,7 @@ use super::{
 };
 
 /// The pixel operations that reading an op or a filter primitive once counts,
-/// a template choice: each then takes 8 to 89 instructions.
+/// a template choice: each then takes 7 to 116 instructions.
 const READING: u64 = 32;
 
 /// Those that preparing a stop of a gradient counts: 135 instructions, and up

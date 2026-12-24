@@ -88,8 +88,8 @@ impl Mode {
             .is_none_or(|fractions| fractions.b[0] == 1.0)
     }
 
-    /// The pixel operations a pixel it composites counts: 1 of an operator,
-    /// 25 instructions, and 2 of a blend mode, 145 to 240. O(1).
+    /// The pixel operations a pixel it composites counts: 1 of an operator, 2 to
+    /// 15 instructions, and 2 of a blend mode, 19 to 48. O(1).
     pub(super) fn work(self) -> u64 {
         if self.fractions().is_some() { 1 } else { 2 }
     }

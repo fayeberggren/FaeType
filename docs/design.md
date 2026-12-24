@@ -2350,23 +2350,23 @@ computed on the CPU:
 | A colour bitmap | 7,0 × 10⁹ | 7,0 × 10⁹ | 7,0 × 10⁹ |
 | An EBDT composite, of 239 bitmaps of 64 × 64 pixels. A strike has at most 255 px an em | 4,5 × 10⁷ | 4,5 × 10⁷ | – |
 
-**From about 2.650 px a hostile picture holds its caller for up to 24 seconds.**
+**From about 2.650 px a hostile picture holds its caller for up to 12 seconds.**
 It may take 2³¹ pixel operations there, and the dearest measured, of a radial
-gradient of 13 stops, take 11,1 ns each on one core of a Ryzen 9 9950X3D. The
-limit is no lower because a real picture takes 1,6 × 10⁹ at 2.900 px, which draw
-in 2,6 s. An SVG document may take 512 more for each element and path segment it
+gradient that reflects 13 stops, take 5,3 ns each on one core of a Ryzen 9
+9950X3D. The limit is no lower because a real picture takes 1,6 × 10⁹ at
+2.900 px. An SVG document may take 512 more for each element and path segment it
 has, of which a `rect` counts 10. One with as many as its limits hold, 6,8
-million in 8 MB, takes up to 3,5 × 10⁹ more, so 39 seconds, at any size.
+million in 8 MB, takes up to 3,5 × 10⁹ more, so 19 seconds, at any size.
 Lower `Limits::input` and `Limits::elements` lower that.
 
 | Size, px | A picture at its limit takes up to | Instructions |
 |---|---|---|
-| 20 | 0,08 s | 6,8 × 10⁸ |
-| 64 | 0,15 s | 1,3 × 10⁹ |
-| 256 | 0,6 s | 5,4 × 10⁹ |
-| 1.024 | 4,5 s | 4,0 × 10¹⁰ |
-| 2.048 | 15 s | 1,3 × 10¹¹ |
-| 2.649 and more | 24 s | 2,1 × 10¹¹ |
+| 20 | 0,04 s | 6,8 × 10⁸ |
+| 64 | 0,07 s | 1,3 × 10⁹ |
+| 256 | 0,3 s | 5,4 × 10⁹ |
+| 1.024 | 2,2 s | 4,0 × 10¹⁰ |
+| 2.048 | 7 s | 1,3 × 10¹¹ |
+| 2.649 and more | 12 s | 2,1 × 10¹¹ |
 
 Filters over a pixel or a few retire up to 1,7 times as many instructions, in
 less time. A picture that is refused costs what it took up to its limit, and
@@ -3235,7 +3235,8 @@ an area of any size.
   the pixels its layer holds;
 - each pixel across any other fill's or clip's bounds, in the rows its layer
   holds, once for both its coverage and its colour;
-- 2 more for each pixel that a sweep gradient colours, and 7 more for an image's;
+- 2 more for each pixel that a sweep gradient colours, and 7 more for that
+  of an image which is turned or skewed;
 - 1 more for each pixel of a gradient that repeats or reflects, and
   ⌊log₂ (n + 2) / 4⌋ more for its n stops, none for up to 13;
 - the pixels of a filter primitive's result, once and once more for each input,
@@ -3265,13 +3266,16 @@ CPU with AVX2:
 |---|---|
 | A 16th of a stroke's unit, with its outline written as polygons | 1 to 28. The heaviest strokes are of curves much tighter than the pen, up to the limit of vertices |
 | Half a union's unit | 40 to 75, or up to 175 where an outline crosses itself thousands of times |
-| Of a solid fill | 4 to 34, the most where it is one pixel in all |
-| Of a gradient | 7 to 99, the most of a radial one that reflects up to 13 stops within a few pixels |
-| Of an image | 35 to 91 |
-| Of a group | 6 to 38, or up to 67 under a blend mode, hue and saturation the heaviest |
-| Of a filter | 8 to 74, the most of two images mixed under hue, or up to 88 of a blur of one row, and, over one pixel, 129 of a blur and 168 of a drop shadow between pixels |
-| Of the picture's own | 8 to 43, the most of a translucent picture in sRGB-encoded values, or up to 230 of a colour all but midway between two bytes |
-| Of reading the operations | 8 to 92, the most for points whose lines the bounds leave out |
+| Of a solid fill | 3 to 6, or up to 34 over a row one pixel high |
+| Of a gradient | 16 to 81, the most of one that reflects up to 13 stops within a few pixels |
+| Of an image | 8 to 57, the most of one drawn smaller than it is, or up to 102 over a row one pixel high |
+| Of a group | 4 to 25, under a blend mode too |
+| Of a filter | 7 to 36, or up to 98 of a blur over a row one pixel high |
+| Of the picture's own | 4 to 29, the most of a translucent picture in sRGB-encoded values, or up to 430 of colours all but midway between two bytes |
+| Of reading the operations | 7 to 116, the most for points whose lines the bounds leave out |
+
+What preparing an operation takes is among these. So over a single pixel each of
+them takes more, 84 to 162, the most of a drop shadow between pixels.
 
 **A COLR glyph's decoding work** counts:
 

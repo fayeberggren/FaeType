@@ -462,10 +462,10 @@ impl Shader {
         })
     }
 
-    /// The pixel operations a pixel it shades counts: 1 of a solid colour, 7
-    /// instructions; 1 of a linear or radial gradient, 33 to 84, or 3 of a
-    /// sweep, about 220, and what finding its stops counts
-    /// ([`Ramp::work`]); 1 of an upright image, and 8 of another. O(1).
+    /// The pixel operations a pixel it shades counts: 1 of a solid colour, 2 to
+    /// 6 instructions; 1 of a linear or radial gradient, 14 to 45, or 3 of a
+    /// sweep, about 200, and what finding its stops counts ([`Ramp::work`]); 1
+    /// of an upright image, 17 to 57, and 8 of another, 90 to 140. O(1).
     pub(super) fn work(&self) -> u64 {
         match self {
             Shader::Solid(_) => 1,

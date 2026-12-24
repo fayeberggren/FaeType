@@ -126,7 +126,7 @@ pub const MAX_WORK: u64 = 1 << 31;
 
 /// The most pixel operations one picture drawn at `size` may take, counted
 /// before it draws, each at most about 100 instructions with AVX2, but for
-/// some of filters and of the picture's own surface:
+/// some over a few pixels in all and some of the picture's own surface:
 ///
 /// - reading its ops, 32 for each and more for what they hold;
 /// - for each pixel of its own surface, of a layer, of a fill without a shape,
@@ -135,8 +135,9 @@ pub const MAX_WORK: u64 = 1 << 31;
 /// - for each shape, 1 for each pixel of its bounds in such blocks, for both
 ///   its coverage and its colour, what its lines take ([`Shape::walk`]), and 1
 ///   for each of its points in each band after the first;
-/// - for each pixel painted, 2 more of a sweep gradient, 7 more of an image,
-///   and more of a gradient that repeats or has many stops;
+/// - for each pixel painted, 2 more of a sweep gradient, 7 more of an image
+///   that is turned or skewed, and more of a gradient that repeats or has many
+///   stops;
 /// - what its filters take ([`filter`]).
 ///
 /// 2²² + 2¹⁷ s + 2⁸ s² for s its [`crate::raster::work_size`], at most
