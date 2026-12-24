@@ -678,8 +678,8 @@ but still with the weight and the other axes. A font whose regions pass the
 **Hostile fonts.** Reading, finding unions, fitting curves, drawing
 charstrings, and finding the points that other tables name take from one budget
 for the whole file: 2³⁰ units of decoder work and 2⁸ for each of its bytes, 2³²
-at most. A unit is 40 to 100 instructions. Of the fonts tried, Handjet takes the
-most, 826 million units, 72 % of its budget. A glyph that cannot be read, or
+at most. A unit is 30 to 110 instructions. Of the fonts tried, Handjet takes the
+most, 554 million units, 48 % of its budget. A glyph that cannot be read, or
 whose default outline does not fit the other kind, is blank and counted. The new
 file has the size limit of a decoded one, and so have the tables made for it
 together.

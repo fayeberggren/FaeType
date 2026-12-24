@@ -5,7 +5,8 @@
 //! symbol wherever they occur, if they do more than once, and no less often than
 //! the pairs that overlap them. Copies of a stretch are joined alike but near
 //! their ends, and a round halves what repeats as often all along, so that in a
-//! few rounds they are one symbol each. Then the new symbols
+//! few rounds they are one symbol each. What is known to repeat, whole contours,
+//! is one symbol from the start, and its own are joined once. Then the new symbols
 //! that save bytes become subroutines, and the others are written out.
 
 use std::cmp::Reverse;
@@ -18,8 +19,16 @@ pub const NUMBER: u32 = 1 << 26;
 pub const OPERATOR: u32 = 1 << 27;
 const PAIR: u32 = 1 << 28;
 
-/// Added to a symbol that is with the next nowhere else, nor will be.
-const ALONE: u32 = 1 << 31;
+/// The symbol that stands for those that several charstrings share is this and
+/// their place among such.
+pub const SHARED: u32 = 1 << 29;
+
+/// Added to a symbol that is with the next nowhere else, nor will be, and to one
+/// of [`SHARED`] ones and the one before that.
+pub const ALONE: u32 = 1 << 31;
+
+/// Stands for no symbol.
+pub const NOTHING: u32 = u32::MAX;
 
 const RETURN: u8 = 11;
 const ENDCHAR: u8 = 14;
@@ -279,15 +288,44 @@ impl Pairs {
     }
 }
 
-/// The charstrings of the symbols of `glyphs`, and the global subroutines that
-/// they call, for CFF with the operator that ends each. O(s + c log c) for s
-/// symbols and c subroutines.
-pub fn write(mut glyphs: Vec<Vec<u32>>, grid: u32, cff2: bool) -> [Objects; 2] {
+/// The charstrings of the symbols of `glyphs`, and of those that they have
+/// `shared` out, and the global subroutines that they call, for CFF with the
+/// operator that ends each. O(s + c log c) for s symbols and c subroutines.
+pub fn write(
+    mut glyphs: Vec<Vec<u32>>,
+    shared: Vec<Vec<u32>>,
+    grid: u32,
+    cff2: bool,
+) -> [Objects; 2] {
     let mut pairs = Pairs {
         list: Vec::new(),
         grid,
     };
+    let count = glyphs.len();
+    if !shared.is_empty() {
+        glyphs
+            .iter_mut()
+            .for_each(|symbols| symbols.retain(|symbol| *symbol != NOTHING));
+        glyphs.extend(shared);
+    }
     pairs.join(&mut glyphs);
+    let whole = |mut symbols: Vec<u32>| {
+        symbols.iter_mut().for_each(|symbol| *symbol &= !ALONE);
+        pairs.fold(&mut symbols, u32::MAX);
+        symbols[0]
+    };
+    let shared: Vec<u32> = glyphs.drain(count..).map(whole).collect();
+    if !shared.is_empty() {
+        for symbols in &mut glyphs {
+            for at in 1..symbols.len() {
+                if let Some(place) = (symbols[at] & !ALONE).checked_sub(SHARED) {
+                    symbols[at] = shared[place as usize];
+                    symbols[at - 1] &= !ALONE;
+                }
+            }
+        }
+        pairs.join(&mut glyphs);
+    }
     glyphs
         .iter_mut()
         .flatten()
@@ -398,7 +436,7 @@ mod tests {
             list: Vec::new(),
             grid: 0,
         };
-        let made = write(glyphs.to_vec(), 0, cff2);
+        let made = write(glyphs.to_vec(), Vec::new(), 0, cff2);
         let [charstrings, subroutines] = made.each_ref().map(all);
         assert_eq!(charstrings.len(), glyphs.len());
         let mut plain = 0;

@@ -1,11 +1,14 @@
 //! Type 2 charstrings of outlines (Adobe TN 5177, and OpenType 1.9.1's
-//! CFF2 chapter): each contour in the operators that take the fewest bytes.
+//! CFF2 chapter): each contour in the operators that take the fewest bytes, or,
+//! where it comes again at another place, as it was.
 
+use std::array::from_fn;
+use std::collections::HashMap;
 use std::ops::Range;
 
 use super::cubics::Contour;
-use super::shape::{Shape, Verb};
-use super::subroutines::{self, NUMBER, OPERATOR, Objects};
+use super::shape::{Key, Shape, Verb};
+use super::subroutines::{self, ALONE, NOTHING, NUMBER, OPERATOR, Objects, SHARED};
 use crate::outline::cff::{CFF_STACK, CFF2_STACK};
 
 /// The bytes of a charstring's number `value`, in units of 2^−`grid`. O(1).
@@ -138,12 +141,35 @@ impl Draw {
     }
 }
 
+/// The most contours, times their layers, that are [`Known`] at once.
+const KNOWN: usize = 1 << 16;
+
+/// A contour of a charstring.
+#[derive(Debug)]
+struct Known {
+    symbols: Symbols,
+    bytes: u32,
+    /// Where [`Charstrings::ends`] has its own.
+    ends: u32,
+}
+
+/// Where the symbols of a contour are, without those of the way to its start: at
+/// a place of a glyph, and so many, or, where it came again, among
+/// [`Charstrings::shared`].
+#[derive(Clone, Copy, Debug)]
+enum Symbols {
+    Own { glyph: u32, start: u32, count: u32 },
+    Shared(u32),
+}
+
 /// The charstrings of a font's glyphs, one after another: on a grid, in the
 /// direction CFF fills, with lines and cubic curves alone.
 #[derive(Debug, Default)]
 pub struct Charstrings {
-    /// The symbols of each, as [`subroutines`] has them.
+    /// The symbols of each, as [`subroutines`] has them, and those of contours that
+    /// came again.
     glyphs: Vec<Vec<u32>>,
+    shared: Vec<Vec<u32>>,
     /// How many these are.
     count: usize,
     /// The symbols of the one in the making, and the bytes that it draws.
@@ -151,6 +177,11 @@ pub struct Charstrings {
     bytes: usize,
     /// The one drawn last, for its room.
     contour: Contour,
+    /// The contours so far, by their [`Shape::key`].
+    known: HashMap<Key, Known>,
+    /// Where each layer of these starts and ends, from the grid's place at or
+    /// before the first of its points.
+    ends: Vec<[[i32; 2]; 2]>,
     /// The bits of a number below the font unit, and how far a curve may lie from
     /// those that it takes the place of.
     grid: u32,
@@ -211,10 +242,17 @@ impl Charstrings {
             self.number(i32::from(vsindex) << self.grid);
             self.operator(VSINDEX);
         }
-        let redrawn = shape.map_or(Some(false), |shape| self.draw(shape, work))?;
-        self.count += self.symbols.len();
-        self.glyphs.push(self.symbols.as_slice().into());
-        Some(redrawn)
+        let redrawn = shape.map_or(Some(false), |shape| self.draw(shape, work));
+        if redrawn.is_some() {
+            self.count += self.symbols.len();
+            self.glyphs.push(self.symbols.as_slice().into());
+        } else {
+            let glyph = self.glyphs.len() as u32;
+            let own = |known: &Known| matches!(known.symbols, Symbols::Own { glyph: at, .. } if at == glyph);
+            *work += self.known.len() as u64;
+            self.known.retain(|_, known| !own(known));
+        }
+        redrawn
     }
 
     /// The bytes that the charstrings so far take here, with as many to find what
@@ -230,20 +268,58 @@ impl Charstrings {
         let mut redrawn = false;
         // Where each layer is.
         let mut last = vec![[0; 2]; shape.layers.len()];
+        let mut first = Vec::new();
         for (verbs, range) in shape.contours() {
             shape.read(range, &mut contour.points, work)?;
             *work += PLANNED + WRITTEN * contour.points.len() as u64;
-            shape.rise(&mut contour.points, work);
-            redrawn |= contour.draw(verbs, self.grid, self.tolerance, work);
-            let layers = shape.wholes(&contour.drawn, scale);
-            // A line that ends the contour goes, as this ends where it starts.
-            let line = usize::from(contour.verbs.ends_with(&[Verb::Line]));
-            let count = layers[0].len() - line;
-            let steps = self.steps(&layers, count, &last)?;
-            if !self.contour(&contour.verbs[..contour.verbs.len() - line], &steps, work) {
-                continue;
+            let key = shape.key(verbs, &contour.points, scale);
+            first.clear();
+            first.extend(contour.points.iter().map(|points| {
+                let place = |value: f64| (value * scale).floor() as i32;
+                points[0].map(place)
+            }));
+            if let Some(&Known { ends, .. }) = self.known.get(&key) {
+                let ends = self.ends[ends as usize..].iter().zip(&first);
+                let place = |(ends, first): (&[[i32; 2]; 2], &[i32; 2])| {
+                    (ends.map(|end| from_fn(|axis| first[axis] + end[axis]))).to_vec()
+                };
+                let ends: Vec<Vec<[i32; 2]>> = ends.map(place).collect();
+                self.start(&self.steps(&ends, 1, &last)?);
+                (last.iter_mut().zip(&ends)).for_each(|(last, ends)| *last = ends[1]);
+                self.repeat(key);
+            } else {
+                shape.rise(&mut contour.points, work);
+                redrawn |= contour.draw(verbs, self.grid, self.tolerance, work);
+                let layers = shape.wholes(&contour.drawn, scale);
+                // A line that ends the contour goes, as this ends where it starts.
+                let line = usize::from(contour.verbs.ends_with(&[Verb::Line]));
+                let count = layers[0].len() - line;
+                let steps = self.steps(&layers, count, &last)?;
+                let verbs = &contour.verbs[..contour.verbs.len() - line];
+                let Some((start, bytes)) = self.contour(verbs, &steps, work) else {
+                    continue;
+                };
+                (last.iter_mut().zip(&layers)).for_each(|(last, layer)| *last = layer[count - 1]);
+                if self.ends.len() + layers.len() > KNOWN {
+                    self.known.clear();
+                    self.ends.clear();
+                }
+                let ends = self.ends.len() as u32;
+                self.ends
+                    .extend(layers.iter().zip(&first).map(|(layer, first)| {
+                        [0, count - 1].map(|at| from_fn(|axis| layer[at][axis] - first[axis]))
+                    }));
+                let known = Known {
+                    symbols: Symbols::Own {
+                        glyph: self.glyphs.len() as u32,
+                        start: start as u32,
+                        count: (self.symbols.len() - start) as u32,
+                    },
+                    bytes: (self.bytes - bytes) as u32,
+                    ends,
+                };
+                self.known.insert(key, known);
             }
-            (last.iter_mut().zip(&layers)).for_each(|(last, layer)| *last = layer[count - 1]);
             if !shape.regions.is_empty() && self.bytes > MAX_DRAWN {
                 return None;
             }
@@ -292,11 +368,45 @@ impl Charstrings {
         self.operator(code);
     }
 
+    /// Appends the contour that `key` tells, after the way to its start. O(s) for
+    /// its s symbols the first time that it comes again, and then O(1).
+    fn repeat(&mut self, key: Key) {
+        let known = self.known.get_mut(&key).expect("a contour that is known");
+        let place = match known.symbols {
+            Symbols::Shared(place) => place,
+            Symbols::Own {
+                glyph,
+                start,
+                count,
+            } => {
+                let place = self.shared.len() as u32;
+                let glyph = self.glyphs.get_mut(glyph as usize);
+                let glyph = glyph.unwrap_or(&mut self.symbols);
+                let own = &mut glyph[start as usize - 1..][..count as usize + 1];
+                self.shared.push(own[1..].to_vec());
+                self.count += own.len();
+                own[0] |= ALONE;
+                own[1..].fill(NOTHING);
+                own[1] = (SHARED + place) | ALONE;
+                known.symbols = Symbols::Shared(place);
+                place
+            }
+        };
+        self.bytes += known.bytes as usize;
+        *self.symbols.last_mut().expect("the way to its start") |= ALONE;
+        self.symbols.push((SHARED + place) | ALONE);
+    }
+
     /// Appends the contour of `verbs` whose points lie `steps` from each other,
     /// unless all its segments have no length, which are left out. The answer is
-    /// whether there are others.
+    /// where the symbols after the way to its start begin, and the bytes there.
     /// O(as for [`Charstrings::push`]).
-    fn contour(&mut self, verbs: &[Verb], steps: &[Vec<i32>], work: &mut u64) -> bool {
+    fn contour(
+        &mut self,
+        verbs: &[Verb],
+        steps: &[Vec<i32>],
+        work: &mut u64,
+    ) -> Option<(usize, usize)> {
         // Whether each step varies, whether it is 0 whatever the location, and
         // its bytes with those of its deltas.
         let grid = self.grid;
@@ -319,7 +429,7 @@ impl Charstrings {
             }
         }
         if segments.is_empty() {
-            return false;
+            return None;
         }
         let mut costs: Vec<u32> = steps[0].iter().map(|step| size(*step, grid)).collect();
         for steps in &steps[1..] {
@@ -329,6 +439,7 @@ impl Charstrings {
         }
         *work += segments.len() as u64 * (PLANNED + WRITTEN * steps.len() as u64);
         self.start(steps);
+        let start = (self.symbols.len(), self.bytes);
         for (draw, run) in plan(&segments, &still, &varied, &costs) {
             let (draw, code) = DRAWS[draw];
             let mut list = Vec::with_capacity(OPERANDS);
@@ -340,7 +451,7 @@ impl Charstrings {
             self.blend(&list, steps, &varied);
             self.operator(code);
         }
-        true
+        Some(start)
     }
 
     /// Appends the `operands` of one operator, places in the layers of `steps`,
@@ -384,7 +495,8 @@ impl Charstrings {
     /// The charstrings, and the global subroutines they call. O(as for
     /// [`subroutines::write`]).
     pub fn finish(self, cff2: bool) -> [Objects; 2] {
-        subroutines::write(self.glyphs, self.grid, cff2)
+        drop((self.known, self.ends));
+        subroutines::write(self.glyphs, self.shared, self.grid, cff2)
     }
 }
 
@@ -606,7 +718,7 @@ mod tests {
         let mut charstrings = Charstrings::new(0, 0.5);
         let mut works = [0; 2];
         assert_eq!(charstrings.push(Some(&shape), None, 0, &mut works[0]), None);
-        assert_eq!(charstrings.bytes(), 0);
+        assert_eq!((charstrings.bytes(), charstrings.known.len()), (0, 0));
         shape.verbs.truncate(500);
         assert!(
             charstrings

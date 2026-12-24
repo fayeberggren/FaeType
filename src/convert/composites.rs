@@ -244,6 +244,7 @@ impl Composites {
 #[cfg(test)]
 mod tests {
     use super::super::shape::{Shape, Verb};
+    use super::super::truetype::Known;
     use super::*;
     use crate::outline::Point;
     use crate::tables::glyf::Packed;
@@ -284,7 +285,7 @@ mod tests {
                 shares: vec![Vec::new()],
                 ..Shape::default()
             };
-            let (contours, _) = Contours::new(&shape, 0.5, &mut 0).unwrap();
+            let (contours, _) = Contours::new(&shape, 0.5, &mut Known::default(), &mut 0).unwrap();
             contours
                 .write(&mut glyf, overlap, &mut Packed::default())
                 .unwrap();

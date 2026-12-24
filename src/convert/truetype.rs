@@ -5,7 +5,7 @@ use std::array::from_fn;
 use std::collections::{BTreeMap, HashMap};
 
 use super::quadratics::Fit;
-use super::shape::{Shape, Verb};
+use super::shape::{Key, Shape, Verb};
 use super::variations::{Region, Regions};
 use crate::tables::Result;
 use crate::tables::glyf::Packed;
@@ -22,6 +22,20 @@ const WORK: u64 = 10;
 
 /// The work of a tuple beside that on its points, measured.
 const TUPLE: u64 = 16;
+
+/// The most points in all layers that are [`Known`] at once.
+const KNOWN: usize = 1 << 16;
+
+/// Contours drawn before.
+#[derive(Debug, Default)]
+pub struct Known {
+    /// Where each has its points, by its [`Shape::key`], and how many.
+    places: HashMap<Key, (usize, usize)>,
+    /// First 1 for each point of a contour that lies on the curve and 0 for others,
+    /// then, for each layer, how far each lies from the first of the outline, rounded
+    /// down.
+    points: Vec<[i16; 2]>,
+}
 
 /// The contours of a simple glyph.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -48,10 +62,16 @@ impl Contours {
     /// The contours of `shape`, in the direction `glyf` fills, its cubic
     /// curves as quadratic ones within `tolerance`, at the default location
     /// and at each region's peak; and whether any had to be made anew. `None`
-    /// where they do not fit `glyf`. The fits'
+    /// where they do not fit `glyf`. Those that are `known`, with the same
+    /// tolerance, are taken from there, and the others join them. The fits'
     /// [`WORK`] and that of the layers join `work`. O(as for [`Fit::fit`] of each curve
     /// and [`Shape::rise`] of all points).
-    pub fn new(shape: &Shape, tolerance: f64, work: &mut u64) -> Option<(Contours, bool)> {
+    pub fn new(
+        shape: &Shape,
+        tolerance: f64,
+        known: &mut Known,
+        work: &mut u64,
+    ) -> Option<(Contours, bool)> {
         let mut contours = Contours {
             layers: vec![Vec::new(); shape.layers.len()],
             ..Contours::default()
@@ -60,9 +80,24 @@ impl Contours {
         let mut peaks = Vec::new();
         let mut layers: Vec<Vec<[f64; 2]>> = vec![Vec::new(); shape.layers.len()];
         let mut on = Vec::new();
-        let (mut curves, mut fit) = (Vec::new(), Fit::default());
+        let (mut curves, mut fit, mut first) = (Vec::new(), Fit::default(), Vec::new());
         for (verbs, range) in shape.contours() {
             shape.read(range, &mut peaks, work)?;
+            let key = shape.key(verbs, &peaks, 1.0);
+            first.clear();
+            let place = |points: &Vec<[f64; 2]>| points[0].map(|value| value.floor() as i32);
+            first.extend(peaks.iter().map(place));
+            if let Some(&(start, count)) = known.places.get(&key) {
+                let (on, layers) = known.points[start..].split_at(count);
+                contours.on.extend(on.iter().map(|on| on[0] != 0));
+                contours.ends.push(contours.on.len());
+                let layers = layers.chunks_exact(count).zip(&first);
+                for (own, (layer, first)) in contours.layers.iter_mut().zip(layers) {
+                    let place = |by: &[i16; 2]| from_fn(|axis| first[axis] + i32::from(by[axis]));
+                    own.extend(layer.iter().map(place));
+                }
+                continue;
+            }
             shape.rise(&mut peaks, work);
             layers.iter_mut().for_each(Vec::clear);
             on.clear();
@@ -91,9 +126,13 @@ impl Contours {
                 }
                 on.extend((1..kept).map(|_| false).chain([true]));
             }
+            let from = contours.on.len();
             contours.push(&shape.wholes(&layers, 1.0), &on);
             if contours.on.len() > MAX_POINTS {
                 return None;
+            }
+            if contours.on.len() > from {
+                contours.keep(from, &first, key, known);
             }
         }
         let moves = |layer: &Vec<[i32; 2]>| layer.iter().any(|by| *by != [0; 2]);
@@ -149,6 +188,38 @@ impl Contours {
             }
         }
         self.ends.push(self.on.len());
+    }
+
+    /// Has the points from `from` on, a contour whose layers `first` is near,
+    /// `known` by `key`, if they are not too many and none lies too far from there.
+    /// O(p × l) for p points in l layers.
+    fn keep(&self, from: usize, first: &[[i32; 2]], key: Key, known: &mut Known) {
+        let on = &self.on[from..];
+        let count = on.len() * (self.layers.len() + 1);
+        if known.points.len() + count > KNOWN {
+            known.places.clear();
+            known.points.clear();
+        }
+        if count > KNOWN {
+            return;
+        }
+        let start = known.points.len();
+        known.points.extend(on.iter().map(|on| [i16::from(*on), 0]));
+        let mut near = true;
+        for (layer, first) in self.layers.iter().zip(first) {
+            known.points.extend(layer[from..].iter().map(|point| {
+                from_fn(|axis| {
+                    let by = i16::try_from(point[axis] - first[axis]);
+                    near &= by.is_ok();
+                    by.unwrap_or_default()
+                })
+            }));
+        }
+        if near {
+            known.places.insert(key, (start, on.len()));
+        } else {
+            known.points.truncate(start);
+        }
     }
 
     /// The bounds of the points at the default location, `None` for a glyph
@@ -444,7 +515,9 @@ mod tests {
             layers,
             ..Shape::default()
         };
-        Contours::new(&shape, 0.5, &mut 0).unwrap().0
+        Contours::new(&shape, 0.5, &mut Known::default(), &mut 0)
+            .unwrap()
+            .0
     }
 
     #[test]
@@ -510,7 +583,7 @@ mod tests {
             layers: vec![vec![[0.0, 0.0], [40_000.0, 0.0]]],
             ..Shape::default()
         };
-        assert!(Contours::new(&far, 0.5, &mut 0).is_none());
+        assert!(Contours::new(&far, 0.5, &mut Known::default(), &mut 0).is_none());
     }
 
     #[test]

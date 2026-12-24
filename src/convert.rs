@@ -47,7 +47,7 @@ use crate::tables::{Error, Result, Tag, layout, name, round, u16_at, u32_at, var
 use charstrings::Charstrings;
 use composites::Composites;
 use shape::{Glyphs, charge};
-use truetype::{Contours, Moves, Variations};
+use truetype::{Contours, Known, Moves, Variations};
 use variations::Store;
 
 /// A kind of outlines.
@@ -204,9 +204,9 @@ const MAX_TABLES: usize = 1 << 16;
 /// The work a conversion may spend on outlines, in units of the decoders'
 /// ([`crate::outline::Work`]), for any file and for each of its bytes, and at
 /// most. A variable font that repeats a few components takes more than its size
-/// says: Handjet 826 million for 0,3 MB, 72 % of its share. The most is
-/// ten times what a font of many glyphs takes, NotoSerifCJK-Bold with
-/// 450 million for 27 MB, so that a collection of its weights converts too.
+/// says: Handjet 554 million for 0,3 MB, 48 % of its share. The most is
+/// 17 times what a font of many glyphs takes, NotoSerifCJK-Bold with
+/// 251 million for 27 MB, so that a collection of its weights converts too.
 const WORK: [u64; 3] = [1 << 30, 1 << 8, 1 << 32];
 
 const TRUETYPE: u32 = 0x0001_0000;
@@ -734,6 +734,7 @@ fn to_truetype(
     let (mut blank, mut still, mut redrawn) = (0, 0, false);
     let mut packed = Packed::default();
     let mut composites = Composites::default();
+    let mut known = Known::default();
     for glyph in 0..count {
         let placement = glyphs.read(glyph)?;
         let overlap = glyphs.overlaps()?;
@@ -741,7 +742,7 @@ fn to_truetype(
         // As in `to_cff`.
         let contours = loop {
             let contours = glyphs.shape.as_ref().and_then(|shape| {
-                let (contours, anew) = Contours::new(shape, tolerance, &mut spent)?;
+                let (contours, anew) = Contours::new(shape, tolerance, &mut known, &mut spent)?;
                 contours.write(&mut glyf, overlap, &mut packed).ok()?;
                 redrawn |= anew;
                 Some(contours)
@@ -787,6 +788,7 @@ fn to_truetype(
         glyphs.charge(spent)?;
         within(glyf.len() + variations.bytes())?;
     }
+    drop(known);
     let mut spent = 0;
     let parts = composites.write(&mut glyf, &mut offsets, &mut variations, &mut spent);
     glyphs.charge(spent)?;

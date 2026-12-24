@@ -73,6 +73,9 @@ impl Verb {
     }
 }
 
+/// What tells a contour from others: a hash, and how many layers it has.
+pub type Key = (u64, usize);
+
 /// An outline and its variations.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Shape {
@@ -126,8 +129,8 @@ impl Shape {
     }
 
     /// Has in `layers` the points at `range` of every layer. `None` where they vary,
-    /// and are more than [`VARIED`] in all layers. The work joins `work`. O(p × l) for
-    /// p points in l layers.
+    /// and are more than [`VARIED`] in all layers. The work, with that of
+    /// [`Shape::key`], joins `work`. O(p × l) for p points in l layers.
     pub fn read(
         &self,
         range: Range<usize>,
@@ -146,6 +149,31 @@ impl Shape {
             points.extend(own.map(|point| point.map(f64::from)));
         }
         Some(())
+    }
+
+    /// What tells the contour of `verbs` with the points in `layers`, as
+    /// [`Shape::read`] has them, from others, also of other shapes, but for how many
+    /// places it lies from them on a grid of `scale` to the unit: one of two that
+    /// have the same is drawn as the other. Two that differ have the same only in a
+    /// font made to that end. O(p × l) for p points in l layers.
+    pub fn key(&self, verbs: &[Verb], layers: &[Vec<[f64; 2]>], scale: f64) -> Key {
+        let mut key = 0u64;
+        let mut add = |value: u64| {
+            key = (key.rotate_left(29) ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        };
+        self.regions
+            .iter()
+            .for_each(|region| add(u64::from(*region) + 4));
+        verbs.iter().for_each(|verb| add(*verb as u64));
+        for points in layers {
+            let start = points[0];
+            let mut pair = |[x, y]: [f64; 2]| add(x.to_bits() ^ y.to_bits().rotate_left(32));
+            pair(start.map(|value| (value * scale).rem_euclid(1.0)));
+            for point in &points[1..] {
+                pair([point[0] - start[0], point[1] - start[1]]);
+            }
+        }
+        (key, layers.len())
     }
 
     /// Has the points in `layers`, as [`Shape::read`] has them, where they are at
@@ -690,7 +718,7 @@ impl<'a> Glyphs<'a> {
 
 #[cfg(test)]
 pub mod tests {
-    use super::super::truetype::{Contours, Variations};
+    use super::super::truetype::{Contours, Known, Variations};
     use super::super::variations;
     use super::*;
     use crate::tables::glyf::Packed;
@@ -800,7 +828,7 @@ pub mod tests {
             regions: ids,
             ..Shape::default()
         };
-        let (contours, _) = Contours::new(&shape, 0.5, &mut 0).unwrap();
+        let (contours, _) = Contours::new(&shape, 0.5, &mut Known::default(), &mut 0).unwrap();
         let (mut glyf, mut variations) = (Vec::new(), Variations::default());
         contours
             .write(&mut glyf, false, &mut Packed::default())
