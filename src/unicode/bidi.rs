@@ -724,12 +724,11 @@ struct Pair {
     embeds: bool,
 }
 
-/// The canonical equivalent of a bracket (BD16): U+2329 and U+232A are the only ones that
-/// have another. O(1).
-fn canonical(bracket: char) -> char {
-    match bracket {
+/// The canonical equivalent of an opening bracket (BD16): U+2329 is the only one that has
+/// another. O(1).
+fn canonical(opening: char) -> char {
+    match opening {
         '\u{2329}' => '\u{3008}',
-        '\u{232A}' => '\u{3009}',
         other => other,
     }
 }

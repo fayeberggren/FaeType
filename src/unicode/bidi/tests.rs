@@ -1,6 +1,7 @@
 //! Unit tests of the bidirectional algorithm.
 
 use super::*;
+use crate::unicode::normalize;
 
 fn class_of(c: char) -> BidiClass {
     Place::of(c).class().bidi()
@@ -293,6 +294,16 @@ fn brackets_pair_by_n0() {
     assert_eq!(paired, vec![2, 2, 2, 2, 1]);
     let unpaired = line_levels("a[b)\u{5D0}", Some(1));
     assert_eq!(unpaired, vec![2, 2, 2, 1, 1]);
+}
+
+#[test]
+fn an_opening_bracket_stands_for_its_canonical_equivalents() {
+    for c in '\0'..=char::MAX {
+        if Place::of(c).class().bracket() == BracketType::Open {
+            let mapping = normalize::decompose_once(c);
+            assert_eq!(canonical(c), mapping.map_or(c, |(to, _)| to), "{c:?}");
+        }
+    }
 }
 
 #[test]
