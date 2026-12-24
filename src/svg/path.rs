@@ -18,10 +18,10 @@
 use std::borrow::Cow;
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
-use super::Error;
 use super::element::Sides;
 use super::render::Room;
 use super::units::{Axis, Cursor, Length};
+use super::{Error, MAX_COMPILED};
 use crate::flatten;
 use crate::geometry::{Affine, largest_stretch};
 use crate::outline::Command;
@@ -140,7 +140,7 @@ impl Shape {
         // may have one inside a cubic, which at a sixteenth of a turn strays
         // from the arc by about as little as `f32` points round.
         let commands = match self {
-            Shape::Path(_) if !outline.arcs.is_empty() => &outline.cut(2),
+            Shape::Path(_) if !outline.arcs.is_empty() => &outline.cut(outline.finest().min(2)),
             _ => &outline.commands,
         };
         Ok(bounds(commands, |p| p))
@@ -188,17 +188,25 @@ impl Outline {
         (self.commands.len() + self.arcs.len() * ((1 << halvings) - 1)) as u64
     }
 
-    /// How often the cubics of its arcs halve to run at most
-    /// [`ARC_TOLERANCE`] longer under `transform`, or three times, to a
+    /// The most often that the cubics of its arcs may halve: three times, to a
     /// thirty-second of a turn each, where they are as close as `f32` points
-    /// come. O(1).
+    /// come, or as often as its commands then take at most [`MAX_COMPILED`]
+    /// bytes. O(1).
+    fn finest(&self) -> u32 {
+        let fits = |&h: &u32| self.segments(h) <= (MAX_COMPILED / size_of::<Command>()) as u64;
+        (1..=3).rev().find(fits).unwrap_or(0)
+    }
+
+    /// How often the cubics of its arcs halve to run at most
+    /// [`ARC_TOLERANCE`] longer under `transform`, at most [`Self::finest`].
+    /// O(1).
     fn halvings(&self, transform: &Affine) -> u32 {
         if self.arcs.is_empty() {
             return 0;
         }
         let mut excess = self.excess * largest_stretch(transform);
         let mut halvings = 0;
-        while excess > ARC_TOLERANCE && halvings < 3 {
+        while excess > ARC_TOLERANCE && halvings < self.finest() {
             excess /= 64.0;
             halvings += 1;
         }

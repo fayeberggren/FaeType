@@ -2217,6 +2217,20 @@ fn draws_turned_filtered_elements_longer_than_an_image_from_fewer_pixels() {
     assert_eq!([at(&p, 2, 2), at(&p, 50, 0)], [[255, 0, 0, 255], [0; 4]]);
 }
 
+/// The arcs of a long outline halve only as often as leaves its commands within
+/// the memory that a document's may take.
+#[test]
+fn halves_the_arcs_of_a_long_outline_within_its_memory() {
+    let arcs = 300_000;
+    let shape = path_shape(&format!("M0 0{}", "a1 1 0 0 1 1 1".repeat(arcs)));
+    let room = || render::Room::new(&Limits::DEFAULT, [0, 1 << 20]);
+    let zoomed = [1e9, 0.0, 0.0, 1e9, 0.0, 0.0];
+    let commands = shape.geometry([0.0; 2], &zoomed, &mut room()).unwrap();
+    // Three times would take 8 × 300.000 of 28 bytes, 67,2 MB.
+    assert_eq!(commands.len(), 1 + 4 * arcs);
+    assert!(size_of_val(&*commands) <= MAX_COMPILED);
+}
+
 /// A turned element with a filter draws as sharp from a region of which the
 /// picture shows more pixels than an image may hold as from a smaller one, where
 /// what it paints there holds few.
