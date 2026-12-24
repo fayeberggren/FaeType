@@ -124,6 +124,15 @@ pub(super) struct State {
     pub scale: [f64; 2],
 }
 
+impl State {
+    /// How many of the picture's pixels a unit along each axis of a space is
+    /// long, which `m` maps to device pixels. O(1).
+    pub fn picture_lengths(&self, m: &Affine) -> [f64; 2] {
+        let [kx, ky] = self.scale;
+        [(m[0] / kx).hypot(m[1] / ky), (m[2] / kx).hypot(m[3] / ky)]
+    }
+}
+
 /// The `width` and `height`, in user units, a `use` gives the `svg` or
 /// `symbol` it draws, each `None` when it leaves the target its own.
 type UseSize = [Option<f64>; 2];
@@ -1325,14 +1334,12 @@ impl<'a> Compiler<'a> {
         let m = state.transform;
         let (sx, sy) = (m[0].hypot(m[1]) * scale, m[2].hypot(m[3]) * scale);
         let complex = m[1] != 0.0 || m[2] != 0.0 || m[0] == 0.0 || m[3] == 0.0;
-        let filter_state = State {
-            transform: match complex {
-                true => [sx, 0.0, 0.0, sy, 0.0, 0.0],
-                false => m,
-            },
-            viewport: state.viewport,
-            scale: state.scale.map(|along| along * scale),
-        };
+        let mut filter_state = *state;
+        if complex {
+            let [px, py] = state.picture_lengths(&m);
+            filter_state.transform = [sx, 0.0, 0.0, sy, 0.0, 0.0];
+            filter_state.scale = [sx / px, sy / py];
+        }
         let filters = match &style.filter {
             Some(ids) => match self.filters(ids, bbox, &filter_state)? {
                 Filters::None => Vec::new(),

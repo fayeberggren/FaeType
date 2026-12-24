@@ -325,6 +325,7 @@ impl Compiler<'_> {
             Some(b) => [b[2], b[3]],
             None => state.viewport,
         };
+        let [px, py] = state.picture_lengths(&m);
         let drawn = self.fitted(|c, scale| {
             let columns = Window::new(tw * sx * scale, shown.map(|s| s[0]));
             let rows = Window::new(th * sy * scale, shown.map(|s| s[1]));
@@ -333,8 +334,8 @@ impl Compiler<'_> {
                 transform: multiply(&to_image, &content),
                 viewport,
                 scale: [
-                    state.scale[0] * scale * columns.scale,
-                    state.scale[1] * scale * rows.scale,
+                    sx / px * scale * columns.scale,
+                    sy / py * scale * rows.scale,
                 ],
             };
             let image = c.tiles(children_of, opacity, &tile_state, [&columns, &rows])?;

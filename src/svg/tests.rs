@@ -2277,16 +2277,19 @@ fn non_scaling_strokes_keep_their_width_in_images_of_fewer_pixels() {
         )
     };
     // A tile of twice as many pixels along one axis as an image of it may have,
-    // all of which the picture shows.
-    let tiled = |effect: &str| {
+    // all of which the picture shows, and an image along other axes in it.
+    let tiled = |effect: &str, group: &str| {
         format!(
             r##"<pattern id="p" width="8192" height="100" patternUnits="userSpaceOnUse"
-                  patternTransform="matrix(1 0 -1 .01 0 0)">{}</pattern>
+                  patternTransform="matrix(1 0 -1 .01 0 0)"><g {group}>{}</g></pattern>
+                <filter id="f" x="-1" y="-1" width="3" height="3"><feOffset/></filter>
                 <rect width="100" height="100" fill="url(#p)"/>"##,
             ring(effect)
         )
     };
-    let bodies: [&dyn Fn(&str) -> String; 2] = [&filtered, &tiled];
+    let turned = r#"transform="rotate(90 50 50)" filter="url(#f)""#;
+    let bodies: [&dyn Fn(&str) -> String; 3] =
+        [&filtered, &|e| tiled(e, ""), &|e| tiled(e, turned)];
     for body in bodies {
         let drawn = |effect| draw(&doc(&body(effect)), 100, 100);
         let (scaling, kept) = (drawn("none"), drawn("non-scaling-stroke"));
