@@ -45,9 +45,25 @@ ucd              file  fd9ff9eca411080085b41471bba79ae19d9db2e16924f9770b8509f1a
 # UTS #51's emoji test data for Unicode 18.0, for tests/layout.rs.
 emoji            file  8f3735cda1f92a779d78af67cf86066bb1f07143dc22f2ac29394d9bc57ab21a  https://www.unicode.org/Public/18.0.0/emoji/emoji-test.txt
 
-# ICU 79.1's dictionary sources for Thai, Lao, Khmer, and Burmese, and its
-# LICENSE, for tools/ucd-gen/.
-icu              git   ddc6b66926bfac6036144ca9902992a0d6d50af9                          https://github.com/unicode-org/icu  /LICENSE /icu4c/source/data/brkitr/dictionaries/
+# What tools/ucd-gen/ learns the words of Thai, Lao, Khmer, and Burmese from:
+# marked sentences, counted words and pairs of words, lists of words, and texts
+# whose authors typed zero width spaces between words. The archive of the Khmer
+# news stays packed.
+words            file  0d3f8f9958bbee6f9fcc9637fc41ca509ff0d42f1f204e7baaf633c1d2390f90  https://raw.githubusercontent.com/PyThaiNLP/wisesight-sentiment/c1d063649abc3a6870b5fd1aae26cd1c64bdde7b/word-tokenization/wisesight-1000-samples-tokenised.label  thai/wisesight-1000.txt
+words            file  8fd07ab3a7290af0a5d1f546df4f5468fa1911e4f67c5c2eae2aada2417c92aa  https://raw.githubusercontent.com/PyThaiNLP/wisesight-sentiment/c1d063649abc3a6870b5fd1aae26cd1c64bdde7b/word-tokenization/wisesight-160-samples-tokenised.label  thai/wisesight-160.txt
+words            file  2aa4b048eed6d49c97854e1bc4ccc102fbb0c3b2149c1d677623cfb8b7cd82d4  https://raw.githubusercontent.com/matbahasa/TALPCo/eb4746249830e2c0a8b192a464a74616da3e0453/tha/data_tha-token.txt  thai/talpco.txt
+words            file  e749a603d4d2df2a012180d093313cdfdc30cdf3af3eb537f592beffd52e509a  https://github.com/PyThaiNLP/pythainlp-corpus/releases/download/tnc-v2017/201705_2gram.txt  thai/pairs.txt
+words            file  554984d62e8735e2705bb30b06096d5710d0c9011e340ab717134e10d6dd0dda  https://raw.githubusercontent.com/PyThaiNLP/pythainlp/ed01f9add34139ed1852f1fa0c19bf4cb8d1762f/pythainlp/corpus/tnc_freq.txt  thai/counts.txt
+words            file  a10ab56493ba3e61f1a5992d167808972e36e6dd0166dd733166f121ea1fd015  https://raw.githubusercontent.com/wannaphong/thai-english-transliteration-dictionary/7ab92a5c346f025b31924931580b988d779cb37f/dict.tsv  thai/loans.txt
+words            file  3166abde40c0f44ab91c28f5ce96d7d1472cb7882e1c0bda0a72f8f69dba4274  https://raw.githubusercontent.com/unicode-org/icu/ddc6b66926bfac6036144ca9902992a0d6d50af9/icu4c/source/data/brkitr/dictionaries/thaidict.txt  thai/icu.txt
+words            file  add82083660baa939f2103f1dfde74f6de90ce48e7fb94965d55fc785121dc89  https://raw.githubusercontent.com/PyThaiNLP/pythainlp/ed01f9add34139ed1852f1fa0c19bf4cb8d1762f/pythainlp/corpus/ttc_freq.txt  thai/textbooks.txt
+words            file  857a34a05b8868b33c795dca5fb8c2cf8edfe6e0658315c0a5883334a16a9543  https://data.mendeley.com/public-files/datasets/5zwym7kwn8/files/4082c920-679d-42e2-aaea-d73f91650fde/file_downloaded  lao/hvu.txt
+words            file  4960cc66f9dcf80dd2ad52bba63045a5070b0d0825edbfbf0c29c045493a3e78  https://github.com/bltlab/mot/releases/download/v1.11/khm_khmer_voanews.tgz  khmer/khm_khmer_voanews
+words            file  8a1d57ef8c3f681ca091cae1773cadd86b75afefdbcfa0f0da5f67e84c6d9ad6  https://raw.githubusercontent.com/matbahasa/TALPCo/eb4746249830e2c0a8b192a464a74616da3e0453/myn/data_myn-token.txt  myanmar/talpco.txt
+words            file  bc9a5110aff6250252e252ba3206ff0084c4d281e438abdbb5e223377a0103c2  https://raw.githubusercontent.com/ye-kyaw-thu/myWord/cae7aa9d38c6283356dc2afc599c62416e8107d1/dict_ver1/bigram-word.txt.small.aa  myanmar/pairs.1.txt
+words            file  a48cd988f6d56fd173c3ff0b51144746c14df7ec2d424bf44614d5399b029bca  https://raw.githubusercontent.com/ye-kyaw-thu/myWord/cae7aa9d38c6283356dc2afc599c62416e8107d1/dict_ver1/bigram-word.txt.small.ab  myanmar/pairs.2.txt
+words            file  77ad184de0557eb0d8dfee060cdb4e9beefaa7e410ec6757da12a4ad9475fdd1  https://raw.githubusercontent.com/ye-kyaw-thu/myWord/cae7aa9d38c6283356dc2afc599c62416e8107d1/dict_ver1/bigram-word.txt.small.ac  myanmar/pairs.3.txt
+alt              file  05f7b31b517d4c4e074bb7fb57277758c0e3e15d1ad9cfc5727e9bce79b07bbd  https://www2.nict.go.jp/astrec-att/member/mutiyama/ALT/ALT-Parallel-Corpus-20191206.zip
 
 # Microsoft's list of invalid Indic clusters, and its Universal Shaping Engine
 # overrides of the Unicode 18 Indic categories, for tools/ucd-gen/.

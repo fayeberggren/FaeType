@@ -1,7 +1,7 @@
-//! Unicode: character properties, normalization, case, segmentation,
-//! dictionary line breaking, and bidi, from tables `tools/ucd-gen/`
-//! generates from the pinned Unicode Character Database and ICU's
-//! dictionary sources and commits in `tables/` (see `docs/design.md`,
+//! Unicode: character properties, normalization, case, segmentation, the
+//! words of scripts that write none apart, and bidi, from tables
+//! `tools/ucd-gen/` generates from the pinned Unicode Character Database and
+//! from marked texts and commits in `tables/` (see `docs/design.md`,
 //! Unicode).
 
 pub mod bidi;

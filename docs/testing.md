@@ -41,7 +41,8 @@ test data from `target/data/`. What each suite must establish is in
    `spirv-val not run: not installed`.
 
 To regenerate the committed tables of Unicode, the shaper's syllables, and the
-language tags from the fetched data, run `cargo run -p ucd-gen`. With `--check`,
+language tags from the fetched data, run
+`cargo run --release -p ucd-gen`. With `--check`,
 it writes nothing and fails when a committed table differs from what the data
 gives.
 
@@ -165,7 +166,7 @@ full reset leaves freed video memory uncleared until a reboot.
 | `tests/simd.rs` | The cells at each level that the CPU runs against the reference ([below](#simd-kernels)) | `harfbuzz`, `katex`, `color-fonts`, `noto-emoji`, `tests/fonts/` |
 | `tests/dispatch.rs` | That the paint pipeline's loops over pixels run AVX2 where the CPU has it, in release builds for a lower CPU level, by the instructions they retire | None |
 | `tests/budgets/` | Each row of design.md's [Budgets](design.md#budgets): its P99 of retired user-space instructions against its ceiling and its measured value in `tests/data/budgets.txt`, in release builds | `harfbuzz`, `katex`, `stix-two`, `lm-math`, `noto-emoji`, `color-fonts`, `source-han-sans` |
-| `tools/ucd-gen/tests/regenerate.rs` | Regenerating the tables gives the committed files byte for byte | `ucd`, `icu`, `ms-font-tools`, `languages` |
+| `tools/ucd-gen/tests/regenerate.rs` | Regenerating the tables gives the committed files byte for byte | `ucd`, `words`, `alt`, `ms-font-tools`, `languages` |
 | `ucd-gen` unit tests | The generator's parsers, trie, boundary rules, and syllables | None |
 
 ### Unit tests
@@ -569,7 +570,11 @@ To add test data, add a pinned line to `tools/fetch-data.lock` and rerun
 |---|---|---|---|
 | `ucd` | The Unicode Character Database 18.0.0 and its conformance files, `unicode.org/Public/18.0.0/ucd/` | Unicode License v3 | `tools/ucd-gen/`, `tests/unicode.rs`, `tests/layout.rs`, the unit tests of `src/shape/read.rs` and `src/shape/letter.rs` |
 | `emoji` | UTS #51 18.0's `emoji-test.txt`, `unicode.org/Public/18.0.0/emoji/` | Unicode License v3 | `tests/layout.rs` |
-| `icu` | ICU 79.1's dictionary sources for Thai, Lao, Khmer, and Burmese, unicode-org/icu `icu4c/source/data/brkitr/dictionaries/` | ICU's `LICENSE` | `tools/ucd-gen/` |
+| `words/thai/` | Wisesight's messages with their words marked, PyThaiNLP/wisesight-sentiment. The Thai National Corpus's counts of words and of pairs of words, and the Thai Textbook Corpus's counts of words, PyThaiNLP/pythainlp and pythainlp-corpus. TALPCo's Thai sentences, matbahasa/TALPCo. Loans from English, wannaphong/thai-english-transliteration-dictionary. ICU 79.1's list of Thai words, unicode-org/icu | CC0 1.0 for the marked messages and the counts, CC BY 4.0 for TALPCo and the loans, Unicode License v3 for ICU's list | `tools/ucd-gen/` |
+| `words/lao/` | HVULao_NLP 2, sentences with their words marked, Mendeley Data `5zwym7kwn8` | CC BY 4.0 | `tools/ucd-gen/` |
+| `words/khmer/` | Multilingual Open Text 1.11: Khmer news of the Voice of America, whose authors typed zero width spaces between words, bltlab/mot | Public domain, the collection CC BY 4.0 | `tools/ucd-gen/` |
+| `words/myanmar/` | TALPCo's Burmese sentences, and myWord's counts of pairs of words, ye-kyaw-thu/myWord | CC BY 4.0, MIT | `tools/ucd-gen/` |
+| `alt` | The ALT Parallel Corpus of 06/12/2019, whose Lao sentences have typed zero width spaces, `www2.nict.go.jp/astrec-att/member/mutiyama/ALT/` | CC BY 4.0 | `tools/ucd-gen/` |
 | `harfbuzz` | harfbuzz/harfbuzz at `ed51d202cfd0`: `test/api/fonts/` and `test/shape/data/` | MIT (`COPYING`); each font under its own licence | `tests/outlines.rs`, `tests/baselines.rs`, `tests/color.rs`, `tests/font_fuzz.rs`, `tests/bitmaps.rs`, `tests/shaping/`, `tests/fuzz/`, `tests/layout.rs`, `tests/fitting.rs`, `tests/math.rs`, `tests/svg.rs`, `src/raster/gpu/tests.rs`, `src/face.rs`'s unit tests, `src/discovery/tests.rs`, `tests/simd.rs`, `tests/raster.rs`, `tests/golden/`, `tests/budgets/`, `tests/convert.rs` |
 | `katex` | KaTeX 0.16.22's fonts, each in TTF, WOFF, and WOFF2, KaTeX/KaTeX `fonts/` | OFL 1.1 | `tests/outlines.rs`, `tests/font_fuzz.rs`, `tests/fitting.rs`, `src/raster/gpu/tests.rs`, `tests/simd.rs`, `tests/raster.rs`, `tests/accuracy.rs`, `tests/golden/`, `tests/budgets/`, `src/discovery/tests.rs`, `tests/convert.rs` |
 | `color-fonts` | googlefonts/color-fonts at `e830e042b0e9`: `fonts/test_glyphs-glyf_colr_1*.ttf`, the noto, noto_flags, and twemoji COLRv1 builds in glyf, CFF, and CFF2, `glyph_descriptions.md`, `config/test_glyphs-glyf_colr_1.py` | Apache 2.0 (`LICENSE`) | `tests/color.rs`, `tests/font_fuzz.rs`, `tests/outlines.rs`, `tests/simd.rs`, `tests/raster.rs`, `tests/accuracy.rs`, `tests/golden/`, `tests/budgets/`, `tests/convert.rs` |

@@ -201,7 +201,7 @@ fn rebreaks(
 }
 
 /// One `LineBreakTest.txt` case through layout. The breaks the file
-/// allows, with the dictionary's, at cluster boundaries are the usable
+/// allows, with those between words, at cluster boundaries are the usable
 /// ones, but those after a soft hyphen. Without a width, lines end exactly
 /// at the mandatory breaks and paragraph ends. At 1,5 times the widest
 /// stretch between usable breaks plus a pixel, every line ends at a usable
@@ -252,10 +252,7 @@ fn line_break_case(
         .copied()
         .filter(|&at| at > 0 && !css_affix(input, at))
         .collect();
-    let uax = segment::flags(input, false);
-    let mut flags = uax.clone();
-    complex::breaks(input, &mut flags);
-    allowed.extend((0..len).filter(|&at| flags[at] != uax[at]));
+    allowed.extend(complex::breaks(input));
     let mark = |c: char| {
         let p = props::get(c);
         match p.line_break {

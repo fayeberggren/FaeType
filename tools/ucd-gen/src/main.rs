@@ -1,26 +1,27 @@
 //! Regenerates the committed Unicode tables in `src/unicode/tables/` from
-//! the Unicode Character Database and ICU's dictionary sources, the
+//! the Unicode Character Database and from texts whose words are marked, the
 //! shaper's syllables and vowel signs in `src/shape/tables/` from the same
 //! database and Microsoft's font-tools, its language tags there from the
 //! registries of OpenType and IANA and from CLDR;
-//! `tools/fetch-data.sh ucd icu ms-font-tools languages` fetches them into
-//! `target/data/` (`docs/testing.md`, Test data).
+//! `tools/fetch-data.sh ucd words alt ms-font-tools languages` fetches them
+//! into `target/data/` (`docs/testing.md`, Test data).
 //!
-//! Usage: `cargo run -p ucd-gen [--check]`. With `--check` it writes
+//! Usage: `cargo run --release -p ucd-gen [--check]`. With `--check` it writes
 //! nothing and fails when a committed table differs from what the data
 //! gives, so the tables are known to come from the pinned data.
 
 mod automaton;
 mod case;
-mod dictionary;
 mod languages;
 mod normalize;
 mod props;
 mod segment;
 mod syllables;
+mod texts;
 mod trie;
 mod ucd;
 mod vowel_signs;
+mod words;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -39,7 +40,7 @@ fn version(ucd: &ucd::Ucd) -> Result<String, String> {
 }
 
 /// Every table file and its content. O(code points × properties + UCD files
-/// + dictionary sources).
+/// + n log n) for n bytes of marked texts.
 fn generate(root: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     let ucd = ucd::Ucd::open(&root.join("target/data/ucd"))?;
     let header = format!(
@@ -77,20 +78,8 @@ fn generate(root: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
         root.join("src/shape/tables/languages.rs"),
         languages::generate(&root.join("target/data/languages"))?.into_bytes(),
     ));
-    // ICU's dictionary sources, by the script whose runs they break.
-    let sources = root.join("target/data/icu/icu4c/source/data/brkitr/dictionaries");
-    for (source, script) in [
-        ("thaidict.txt", "thai"),
-        ("laodict.txt", "lao"),
-        ("khmerdict.txt", "khmer"),
-        ("burmesedict.txt", "myanmar"),
-    ] {
-        let words = dictionary::words(&read(sources.join(source))?);
-        files.push((
-            tables.join(format!("{script}.dict")),
-            dictionary::generate(&words)?,
-        ));
-    }
+    let texts = texts::read(&root.join("target/data"))?;
+    files.push((tables.join("words.bin"), words::table(&texts)));
     Ok(files)
 }
 
@@ -110,7 +99,7 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("ucd-gen: {error}");
             eprintln!(
-                "ucd-gen: tools/fetch-data.sh ucd icu ms-font-tools languages fetches the pinned data"
+                "ucd-gen: tools/fetch-data.sh ucd words alt ms-font-tools languages fetches the pinned data"
             );
             return ExitCode::FAILURE;
         }

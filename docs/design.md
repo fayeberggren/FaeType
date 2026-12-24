@@ -1270,8 +1270,8 @@ properties of U+FFFC:
 ### Step 3: break lines
 
 Lines break greedily at the opportunities of UAX #14, the places where a line
-may end, with dictionary breaks for Thai, Lao, Khmer, and Myanmar, whose words
-have no spaces between them. Advances come from the shaped runs.
+may end, and between the words of Thai, Lao, Khmer, and Myanmar, which have no
+spaces between them ([Unicode](#unicode)). Advances come from the shaped runs.
 
 | Case | What happens |
 |---|---|
@@ -3700,7 +3700,7 @@ every conformance file.
 | `normalize` | The normalisation forms NFC and NFD, and their compatibility versions NFKC and NFKD, which also replace variants such as full-width letters. Hangul is composed by rule (below) | O(n) |
 | `case` | Full case mapping and folding, with the special casing of Turkic languages and Lithuanian when a language is given | O(n) |
 | `segment` | Grapheme clusters (UAX #29, extended), words, and sentences, and line-break opportunities (UAX #14, tailored as below), by automata (below) | O(n) |
-| `complex` | Line breaking by dictionary for Thai, Lao, Khmer, and Myanmar (below) | O(n × 3) dictionary walks |
+| `complex` | The words of Thai, Lao, Khmer, and Myanmar text (below) | O(n) |
 | `bidi` | UAX #9: paragraph levels, isolates, bracket pairs, and line reordering (L1–L4), in one pass (below) | O(n) per paragraph. Bracket pairing keeps a 63-entry stack |
 
 **Properties.** Characters with the same values share a record of them:
@@ -3794,11 +3794,31 @@ those in it too, so none is read ahead twice. `line_runs` gives a line's runs af
 L1, and `visual_runs` puts them in visual order by the reversals of L2, one for
 each level.
 
-**Dictionaries.** Each language has a compressed tree of words (a trie) from
-the dictionary sources of ICU (International Components for Unicode). The
-longest match wins, with backtracking limited to 3 candidates. ICU's LICENSE is
-in `THIRD-PARTY.txt`, and its third-party notices cover the Lao and Burmese
-dictionaries.
+**Words without spaces.** Thai, Lao, Khmer, and Myanmar text writes its words
+without spaces, and the annexes leave it to the program to find them:
+
+1. The spelling cuts a run of letters into units, the places where a word can
+   start: a vowel stays with its consonant, a stacked or silenced letter with
+   the one before it, and the sign that repeats a word with that word.
+2. Each unit, alone, with the one before it, and with the two before it, names
+   a row of a table by a hash. The row holds four weights, which say how much
+   speaks for a word's start two units before, one before, at, and after the
+   unit.
+3. A word starts where the twelve weights of a place sum to more than the
+   script's bound. Lao has a lower bound for lines than for selecting words, since
+   its authors mark places for lines between the parts of a compound too.
+
+The table is one for all four scripts: 2^18 rows of 4 weights of 4 bits, 512 KiB.
+There is no list of words, so an unknown word is judged by its spelling and its
+neighbours as a known one is.
+
+`tools/ucd-gen/` learns the weights by logistic regression from sentences whose
+words people marked, from texts whose authors typed zero width spaces between
+words, and from text put together from counts of which word follows which
+([Test data](testing.md#test-data)). In that text, a Thai compound of common
+words is parted the more often the fewer lists of words hold it. The generator
+sums the weights as rounded for the table, so what it learns allows for the
+rounding and for rows that two hashes share.
 
 ## API
 

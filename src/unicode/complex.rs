@@ -1,199 +1,240 @@
-//! Line breaking by dictionary for Thai, Lao, Khmer, and Myanmar, whose
-//! words UAX #14 leaves unbroken (class SA): each script's words, from
-//! ICU's dictionary sources, as a minimal acyclic automaton that
-//! `tools/ucd-gen/` writes (`tables/<script>.dict`, whose layout its
-//! `dictionary.rs` states). A run takes the longest dictionary word that a
-//! further word follows, trying at most the 3 longest candidates, and text
-//! no word starts passes one grapheme cluster at a time until one does.
+//! The words of Thai, Lao, Khmer, and Myanmar text, which writes them without
+//! spaces, for line breaking, where UAX #14 leaves it to the program (class
+//! SA), and for selecting and moving by words.
+//!
+//! No list of words decides, but how much speaks for a word's start at each
+//! place where the spelling allows one ([`units`]). Each spelling unit, alone,
+//! with the one before it, and with the two before it, names three rows of a
+//! table, and a row holds four weights: for a start two units before, one
+//! before, at, and after the unit that completes it. A place thus sums twelve
+//! weights, and a word starts there if they come to more than a bound.
+//! `tools/ucd-gen/src/words.rs` learns the weights from marked texts.
 
-use std::ops::Range;
+mod units;
 
-use super::props::{self, LineBreak, Script};
-use super::segment::{BREAK, GRAPHEME, MARK};
+use units::{Rows, Script, Units};
 
-/// The most candidates tried at one position.
-const CANDIDATES: usize = 3;
+/// The rows of the scripts together, each a `u16` in little-endian order: four
+/// weights of 4 bits, each 7 more than its value, which is from -7 to 7. They
+/// weigh on, from the lowest bits, the place two units before, the one at, the
+/// one before, and the one after.
+static WEIGHTS: &[u8; 1 << 19] = include_bytes!("tables/words.bin");
 
-/// One script's word automaton: the numbers of its file, little-endian.
+/// How many bytes [`Run::find`] looks at together.
+const PIECE: usize = 64;
+
+/// The four weights of `row`, a byte each in the order of their places. O(1).
+fn weights(row: u32) -> u32 {
+    let at = (row >> 14) as usize * 2;
+    let row = u32::from(u16::from_le_bytes([WEIGHTS[at], WEIGHTS[at + 1]]));
+    (row | row << 12) & 0x0F0F_0F0F
+}
+
+/// What a run is split for.
 #[derive(Clone, Copy)]
-struct Dictionary {
-    alphabet: &'static [[u8; 4]],
-    edges: &'static [[u8; 4]],
+pub enum Purpose {
+    /// The places where a line may end. Where authors mark these themselves,
+    /// as in Lao, they do so between the parts of compounds too.
+    Lines,
+    /// The words that a reader selects.
+    Words,
 }
 
-impl Dictionary {
-    /// The dictionary for runs of `script`, if it has one.
-    fn of(script: Script) -> Option<Dictionary> {
-        let file: &[u8] = match script {
-            Script::Thai => include_bytes!("tables/thai.dict"),
-            Script::Lao => include_bytes!("tables/lao.dict"),
-            Script::Khmer => include_bytes!("tables/khmer.dict"),
-            Script::Myanmar => include_bytes!("tables/myanmar.dict"),
-            _ => return None,
-        };
-        let (&letters, numbers) = file.as_chunks().0.split_first()?;
-        let (alphabet, edges) = numbers.split_at(u32::from_le_bytes(letters) as usize);
-        Some(Dictionary { alphabet, edges })
-    }
-
-    /// The ends of the words that start where `range` of `text` does and end
-    /// in it, the shortest first. O(w × a) for words of at most w characters
-    /// over an alphabet of a.
-    fn words(self, text: &str, range: Range<usize>) -> impl Iterator<Item = usize> + '_ {
-        let start = range.start;
-        let mut list = 1;
-        let steps = text[range].char_indices().map_while(move |(offset, c)| {
-            if list == 0 {
-                return None;
-            }
-            let letter = |&letter: &[u8; 4]| u32::from_le_bytes(letter);
-            let symbol = self.alphabet.binary_search_by_key(&(c as u32), letter);
-            let symbol = symbol.ok()? as u32;
-            let mut edges = self.edges[list..]
-                .iter()
-                .map(|&edge| u32::from_le_bytes(edge));
-            let edge = edges.find(|edge| edge & 0xFF == symbol || edge >> 9 & 1 == 1)?;
-            list = (edge >> 10) as usize;
-            let end = (edge >> 8 & 1 == 1).then_some(start + offset + c.len_utf8());
-            (edge & 0xFF == symbol).then_some(end)
-        });
-        steps.flatten()
-    }
+/// The words of one run: letters of one of the scripts, with the marks on
+/// them. Iterating yields where each but the first starts.
+#[derive(Clone, Copy)]
+pub struct Run<'a> {
+    /// The whole UTF-8 text.
+    pub text: &'a [u8],
+    purpose: Purpose,
+    units: Units<'a>,
+    rows: Rows,
+    /// What the weights of a word's start, as the table holds them, sum to
+    /// more than.
+    bound: u32,
+    /// The sums of the last four places that a unit weighs on, a byte each,
+    /// the first of them lowest.
+    sums: u32,
+    /// Where the first two of those are, but for the one just decided.
+    places: [usize; 2],
+    /// Where the last word found starts, or the run ends once it has no more.
+    pub at: usize,
 }
 
-/// Adds to the [`flags`](super::segment::flags) of `text` a line break
-/// opportunity at every dictionary word boundary inside each run of Thai, Lao,
-/// Khmer, or Myanmar text with the marks on it, never at a run's ends, which
-/// UAX #14 decides, and never before a mark. O(n × 3) dictionary walks, each
-/// O(w × a) for words of at most w characters over an alphabet of a.
-pub fn breaks(text: &str, flags: &mut [u8]) {
-    let mut chars = text.char_indices().peekable();
-    while let Some((start, c)) = chars.next() {
-        let properties = props::get(c);
-        let dictionary = match properties.line_break {
-            LineBreak::SA if flags[start] & MARK == 0 => Dictionary::of(properties.script),
-            _ => None,
+impl<'a> Run<'a> {
+    /// The first run in `text`. O(bytes up to it); iterating is O(n) for its n
+    /// bytes.
+    pub fn first(text: &'a str, purpose: Purpose) -> Option<Run<'a>> {
+        Run::find(text.as_bytes(), 0, purpose)
+    }
+
+    /// The run after this one, which has no more words. O(bytes between).
+    pub fn following(&self) -> Option<Run<'a>> {
+        Run::find(self.text, self.at, self.purpose)
+    }
+
+    /// The first run from the byte `from` of the UTF-8 `text` on. O(bytes up to it).
+    fn find(text: &'a [u8], from: usize, purpose: Purpose) -> Option<Run<'a>> {
+        // Letters of the scripts start with the bytes E0 and E1, which most texts
+        // don't have. Whether a piece does is a few vector instructions.
+        let lead = |byte: u8| byte & 0xFE == 0xE0;
+        let pieces = (from..).step_by(PIECE).zip(text[from..].chunks(PIECE));
+        let (start, script) = pieces
+            .filter(|(_, piece)| piece.iter().fold(false, |any, &byte| any | lead(byte)))
+            .flat_map(|(at, piece)| (at..).zip(piece).filter(|&(_, &byte)| lead(byte)))
+            .find_map(|(at, _)| Some((at, Script::of(&text[at..])?)))?;
+        let bound = match (script, purpose) {
+            (Script::Thai, _) => 82,
+            (Script::Lao, Purpose::Lines) => 79,
+            (Script::Lao, Purpose::Words) => 84,
+            (Script::Khmer, _) => 82,
+            (Script::Myanmar, _) => 85,
         };
-        let Some(dictionary) = dictionary else {
-            continue;
-        };
-        let mut end = start + c.len_utf8();
-        let in_run = |&(at, next): &(usize, char)| {
-            let next = props::get(next);
-            flags[at] & MARK != 0
-                || next.line_break == LineBreak::SA && next.script == properties.script
-        };
-        while let Some((at, next)) = chars.next_if(in_run) {
-            end = at + next.len_utf8();
-        }
-        break_run(dictionary, text, start..end, flags);
+        Some(Run {
+            text,
+            purpose,
+            units: Units::new(text, start, script),
+            rows: Rows::new(script),
+            bound,
+            sums: 0,
+            places: [start; 2],
+            at: start,
+        })
     }
 }
 
-/// Breaks one run. O(r × 3 × w × a) for r bytes, words of at most w
-/// characters, and an alphabet of a.
-fn break_run(dictionary: Dictionary, text: &str, run: Range<usize>, flags: &mut [u8]) {
-    let mut position = run.start;
-    while position < run.end {
-        // The first cluster boundary at or after `offset` that is before no
-        // mark, or the run's end.
-        let settle = |mut offset: usize| {
-            while offset < run.end && flags[offset] & (GRAPHEME | MARK) != GRAPHEME {
-                offset += 1;
+impl Iterator for Run<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        while self.units.end() != Some(self.at) {
+            // Units of nothing follow the run and decide its last places.
+            let (place, key) = self.units.next().unwrap_or((self.units.place(), 0));
+            self.sums >>= 8;
+            for row in self.rows.next(key) {
+                self.sums += weights(row);
             }
-            offset
-        };
-        let followed =
-            |&end: &usize| end == run.end || dictionary.words(text, end..run.end).next().is_some();
-        let mut longest = [None; CANDIDATES];
-        for end in dictionary.words(text, position..run.end) {
-            longest.rotate_right(1);
-            longest[0] = Some(end);
-        }
-        let mut candidates = longest.iter().flatten().map(|&end| settle(end));
-        let word = candidates.clone().find(followed);
-        let word = word.or_else(|| candidates.next());
-        let next = word.unwrap_or_else(|| {
-            // No word starts here: pass clusters until one does.
-            let mut next = settle(position + 1);
-            while !followed(&next) {
-                next = settle(next + 1);
+            let [decided, next] = self.places;
+            self.places = [next, place];
+            if self.units.end() == Some(decided) {
+                self.at = decided;
+            } else if decided > self.at && self.sums & 0xFF > self.bound {
+                self.at = decided;
+                return Some(decided);
             }
-            next
-        });
-        if next < run.end {
-            flags[next] |= BREAK;
         }
-        position = next;
+        None
     }
+}
+
+/// The places between the words of each run in `text`, where a line may end,
+/// but not the runs' ends, which UAX #14 decides. O(bytes before the first run);
+/// iterating is O(n) for n bytes.
+pub fn breaks(text: &str) -> impl Iterator<Item = usize> {
+    let mut run = Run::first(text, Purpose::Lines);
+    std::iter::from_fn(move || {
+        loop {
+            let open = run.as_mut()?;
+            if let Some(at) = open.next() {
+                return Some(at);
+            }
+            run = open.following();
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::unicode::props::{self, GeneralCategory, LineBreak};
+    use crate::unicode::segment::{self, GRAPHEME, MARK};
 
     fn split(text: &str) -> Vec<&str> {
-        let mut flags = crate::unicode::segment::flags(text, false);
-        flags.iter_mut().for_each(|flag| *flag &= !BREAK);
-        breaks(text, &mut flags);
-        let mut pieces = Vec::new();
+        let mut ends: Vec<usize> = breaks(text).collect();
+        ends.push(text.len());
         let mut start = 0;
-        for offset in (0..text.len()).filter(|&at| flags[at] & BREAK != 0) {
-            pieces.push(&text[start..offset]);
-            start = offset;
+        let word = |end| &text[std::mem::replace(&mut start, end)..end];
+        ends.into_iter().map(word).collect()
+    }
+
+    #[test]
+    fn classes_are_those_of_the_unicode_character_database() {
+        let scripts = [
+            (Script::Thai, 0xE00..=0xE7F),
+            (Script::Lao, 0xE80..=0xEFF),
+            (Script::Khmer, 0x1780..=0x17FF),
+            (Script::Myanmar, 0x1000..=0x109F),
+        ];
+        for (script, block) in scripts {
+            for c in block.filter_map(char::from_u32) {
+                let text = c.to_string();
+                let class = script.class(text.as_bytes()).0;
+                let properties = props::get(c);
+                let mark = matches!(
+                    properties.general_category,
+                    GeneralCategory::Mn | GeneralCategory::Mc
+                );
+                let expected = match properties.line_break {
+                    LineBreak::SA if mark => units::MARK,
+                    LineBreak::SA => units::LETTER,
+                    _ => 0,
+                };
+                assert_eq!(class & (units::LETTER | units::MARK), expected, "{c:?}");
+                let starts = Run::first(&text, Purpose::Lines).is_some();
+                assert_eq!(starts, expected == units::LETTER, "{c:?}");
+            }
         }
-        pieces.push(&text[start..]);
-        pieces
-    }
-
-    fn is_word(script: Script, word: &str) -> bool {
-        let dictionary = Dictionary::of(script).unwrap();
-        let mut words = dictionary.words(word, 0..word.len());
-        words.any(|end| end == word.len())
     }
 
     #[test]
-    fn dictionaries_hold_their_words() {
-        assert!(is_word(Script::Thai, "กก"));
-        assert!(is_word(Script::Thai, "ภาษา"));
-        assert!(is_word(Script::Thai, "ไทย"));
-        assert!(!is_word(Script::Thai, "กกกกก"));
-        assert!(is_word(Script::Lao, "ພາສາ"));
-        assert!(is_word(Script::Khmer, "ភាសា"));
-        assert!(is_word(Script::Myanmar, "မြန်မာ"));
-        assert!(!is_word(Script::Thai, "abc"));
-    }
-
-    #[test]
-    fn runs_break_into_dictionary_words() {
+    fn runs_break_into_words() {
         assert_eq!(
             split("ภาษาไทยง่ายนิดเดียว"),
-            vec!["ภาษา", "ไทย", "ง่าย", "นิด", "เดียว"]
+            ["ภาษา", "ไทย", "ง่าย", "นิด", "เดียว"]
         );
-        assert_eq!(split("ฉันกินข้าวที่บ้าน"), vec!["ฉัน", "กิน", "ข้าว", "ที่", "บ้าน"]);
-        assert_eq!(split("ພາສາລາວ"), vec!["ພາສາ", "ລາວ"]);
-        assert_eq!(split("ភាសាខ្មែរងាយស្រួល"), vec!["ភាសាខ្មែរ", "ងាយស្រួល"]);
-        assert_eq!(split("မြန်မာစာ"), vec!["မြန်မာ", "စာ"]);
-        let pieces = split("ภาษาไทยง่ายนิดเดียว");
-        assert!(pieces.iter().all(|piece| is_word(Script::Thai, piece)));
+        assert_eq!(split("ฉันกินข้าวที่บ้าน"), ["ฉัน", "กิน", "ข้าว", "ที่", "บ้าน"]);
+        assert_eq!(split("ພາສາລາວ"), ["ພາສາ", "ລາວ"]);
+        assert_eq!(split("ភាសាខ្មែរ"), ["ភាសា", "ខ្មែរ"]);
+        assert_eq!(split("မြန်မာစာ"), ["မြန်မာ", "စာ"]);
     }
 
     #[test]
-    fn breaks_stay_inside_runs_and_off_marks() {
-        // Latin text and the edges of a run get no dictionary breaks.
+    fn breaks_stay_inside_runs() {
+        assert_eq!(split("hello ภาษาไทย world"), ["hello ภาษา", "ไทย world"]);
+        assert_eq!(split("ภาษาພາສາ"), ["ภาษาພາສາ"]);
+        assert_eq!(split("plain"), ["plain"]);
+        assert_eq!(split(""), [""]);
+        // Marks stay on their letters, and one on a Latin letter is no part
+        // of the run after it.
         assert_eq!(
-            split("hello ภาษาไทย world"),
-            vec!["hello ภาษา", "ไทย world"]
+            split("ภาษา\u{E48}\u{E48}ไทย"),
+            ["ภาษา\u{E48}\u{E48}", "ไทย"]
         );
-        assert_eq!(split("plain"), vec!["plain"]);
-        assert_eq!(split(""), vec![""]);
-        // A word not in the dictionary stays whole up to the next word,
-        // and no break falls before a mark.
-        let text = "ฟฟฟภาษา";
-        assert_eq!(split(text), vec!["ฟฟฟ", "ภาษา"]);
-        let marked = "ภาษา\u{E48}\u{E48}ไทย";
-        assert_eq!(split(marked), vec!["ภาษา\u{E48}\u{E48}", "ไทย"]);
-        // A mark on a Latin letter is no part of the run after it.
-        assert_eq!(split("ab\u{E31}ไทย"), vec!["ab\u{E31}ไทย"]);
+        assert_eq!(split("ab\u{E31}ไทย"), ["ab\u{E31}ไทย"]);
+        // The sign that repeats a word starts no line.
+        assert_eq!(split("ต่างๆ"), ["ต่างๆ"]);
+    }
+
+    /// Letters and marks in any order, joiners among them, break between
+    /// grapheme clusters only, and never before a mark.
+    #[test]
+    fn breaks_fall_between_clusters() {
+        let mut random = 1u32;
+        for block in [0xE00, 0xE80, 0x1000, 0x1040, 0x1780] {
+            let text = std::iter::repeat_with(|| {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let c = if random >> 28 == 0 { 0x200C } else { block };
+                char::from_u32(c + (random >> 16 & if c == block { 127 } else { 1 })).unwrap()
+            });
+            let text: String = text.take(20_000).collect();
+            let flags = segment::flags(&text, false);
+            for at in breaks(&text) {
+                assert_eq!(
+                    flags[at] & (GRAPHEME | MARK),
+                    GRAPHEME,
+                    "at {at} in {block:X}"
+                );
+            }
+        }
     }
 }

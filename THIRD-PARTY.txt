@@ -50,90 +50,73 @@ dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
 ================================================================================
-ICU, whose dictionary sources give the Thai, Lao, Khmer, and Burmese words
-Used for: the word automata in src/unicode/tables/*.dict
+Texts whose words are marked, and counts of words
+Used for: the weights in src/unicode/tables/words.bin, which
+tools/ucd-gen/src/words.rs learns from them. The texts are not in it
 ================================================================================
 
-The Thai and Khmer word lists, and ICU's versions of the Lao and Burmese ones:
+Under the Creative Commons Attribution 4.0 International licence
+(https://creativecommons.org/licenses/by/4.0/):
+
+TUFS Asian Language Parallel Corpus (TALPCo), its Thai and Burmese parts, by
+Hiroki Nomoto, Kenji Okano, Sunisa Wittayapanyanon, Junta Nomura, David
+Moeljadi, and Hideo Sawada (https://github.com/matbahasa/TALPCo)
+
+Thai-English transliteration dictionary, by Wannaphong Phatthiyaphaibun
+(https://github.com/wannaphong/thai-english-transliteration-dictionary)
+
+HVULao_NLP: A Word-Segmented Lao Corpus with Optional POS Tags, by Ha Nguyen,
+Thongphan Palongve, Cuong Nguyen-Quy, and Kien Le-Trung
+(https://data.mendeley.com/datasets/5zwym7kwn8)
+
+ALT Parallel Corpus, its Lao part, by the National Institute of Information
+and Communications Technology, Japan
+(https://www2.nict.go.jp/astrec-att/member/mutiyama/ALT/)
+
+Multilingual Open Text 1.11, its Khmer part, news of the Voice of America in
+the public domain, collected by Chester Palen-Michel, June Kim, and
+Constantine Lignos (https://github.com/bltlab/mot)
+
+Dedicated to the public domain under CC0 1.0
+(https://creativecommons.org/publicdomain/zero/1.0/legalcode):
+
+Wisesight's marked messages (https://github.com/PyThaiNLP/wisesight-sentiment)
+
+The Thai National Corpus's counts of words and of pairs of words, and the
+Thai Textbook Corpus's counts of words, as the PyThaiNLP project gives them
+(https://github.com/PyThaiNLP/pythainlp)
+
+Under the Unicode License V3, whose text is in the Unicode Character Database
+entry above:
+
+ICU's list of Thai words (https://github.com/unicode-org/icu)
 Copyright (C) 2016 and later: Unicode, Inc. and others.
 Copyright (c) 2006-2015 International Business Machines Corporation,
 Apple Inc., and others. All Rights Reserved.
-Under the Unicode License V3, whose text is in the Unicode Character
-Database entry above.
 
-Lao Word Break Dictionary Data (laodict.txt)
+Under the MIT License:
 
-# Copyright (C) 2016 and later: Unicode, Inc. and others.
-# License & terms of use: http://www.unicode.org/copyright.html
-# Copyright (c) 2015 International Business Machines Corporation
-# and others. All Rights Reserved.
-#
-# Project: https://github.com/rober42539/lao-dictionary
-# Dictionary: https://github.com/rober42539/lao-dictionary/laodict.txt
-# License: https://github.com/rober42539/lao-dictionary/LICENSE.txt
-#          (copied below)
-#
-#	This file is derived from the above dictionary version of Nov 22, 2020
-#  ----------------------------------------------------------------------
-#  Copyright (C) 2013 Brian Eugene Wilson, Robert Martin Campbell.
-#  All rights reserved.
-#
-#  Redistribution and use in source and binary forms, with or without
-#  modification, are permitted provided that the following conditions are met:
-#
-#  Redistributions of source code must retain the above copyright notice, this
-#  list of conditions and the following disclaimer. Redistributions in binary
-#  form must reproduce the above copyright notice, this list of conditions and
-#  the following disclaimer in the documentation and/or other materials
-#  provided with the distribution.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
-# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
-# COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT,
-# INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
-# (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-# SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+myWord's counts of pairs of Burmese words (https://github.com/ye-kyaw-thu/myWord)
 
-Burmese Word Break Dictionary Data (burmesedict.txt)
+Copyright (c) 2021 Ye Kyaw Thu
 
-#  Copyright (c) 2014 International Business Machines Corporation
-#  and others. All Rights Reserved.
-#
-#  This list is part of a project hosted at:
-#    github.com/kanyawtech/myanmar-karen-word-lists
-#
-#  --------------------------------------------------------------------------
-#  Copyright (c) 2013, LeRoy Benjamin Sharon
-#  All rights reserved.
-#
-#  Redistribution and use in source and binary forms, with or without
-#  modification, are permitted provided that the following conditions
-#  are met: Redistributions of source code must retain the above
-#  copyright notice, this list of conditions and the following
-#  disclaimer.  Redistributions in binary form must reproduce the
-#  above copyright notice, this list of conditions and the following
-#  disclaimer in the documentation and/or other materials provided
-#  with the distribution.
-#
-#    Neither the name Myanmar Karen Word Lists, nor the names of its
-#    contributors may be used to endorse or promote products derived
-#    from this software without specific prior written permission.
-#
-#  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND
-#  CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
-#  INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
-#  MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-#  DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS
-#  BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
-#  EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
-#  TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
-#  DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
-#  ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR
-#  TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF
-#  THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
-#  SUCH DAMAGE.
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ================================================================================
 google/brotli

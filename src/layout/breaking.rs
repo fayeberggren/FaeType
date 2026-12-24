@@ -1,6 +1,6 @@
 //! Line breaking (`docs/design.md`, Paragraph layout, step 3): greedy, at
-//! UAX #14 opportunities and the dictionary breaks of Thai, Lao, Khmer,
-//! and Myanmar, measuring the advances of shaped clusters. A line takes
+//! UAX #14 opportunities and between the words of Thai, Lao, Khmer, and
+//! Myanmar, measuring the advances of shaped clusters. A line takes
 //! the last opportunity whose content, without the white space that hangs
 //! at its end, fits the width; a mandatory break ends it. A line whose
 //! ends cut an item where the shaping marked a break unsafe, or inside a
@@ -32,13 +32,15 @@ use super::shaped::{
 use super::tabs::TabStops;
 
 /// The break flags of each byte offset of a paragraph's `text`, from 0 to
-/// its length: those of [`segment::flags`], with its dictionary breaks. A soft
+/// its length: those of [`segment::flags`], with those of [`complex::breaks`]. A soft
 /// hyphen, with the marks on it, gives none after it, as with CSS
 /// `hyphens: none`: a word that broke there would need the hyphen it stands
-/// for. O(n) plus [`complex::breaks`]' dictionary walks.
+/// for. O(n).
 pub(super) fn flags(text: &str, chinese_or_japanese: bool) -> Vec<u8> {
     let mut flags = segment::flags(text, chinese_or_japanese);
-    complex::breaks(text, &mut flags);
+    for at in complex::breaks(text) {
+        flags[at] |= BREAK;
+    }
     for (at, hyphen) in text.match_indices('\u{ad}') {
         let mut after = at + hyphen.len();
         while flags[after] & MARK != 0 || !text.is_char_boundary(after) {

@@ -267,7 +267,7 @@ fn glyphs_sit_on_their_lines_baselines() {
 }
 
 #[test]
-fn thai_breaks_between_dictionary_words() {
+fn thai_breaks_between_words() {
     let word = "\u{e2a}\u{e27}\u{e31}\u{e2a}\u{e14}\u{e35}";
     let text = format!("{word}\u{e04}\u{e23}\u{e31}\u{e1a}");
     let width = first(&mono(word, f32::INFINITY)).width / ADVANCE;

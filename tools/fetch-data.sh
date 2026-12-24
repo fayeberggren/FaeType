@@ -87,7 +87,8 @@ fetch_file() {
         *.tgz | *.tar.gz | *.zip) rm -rf "$dir" ;;
     esac
     mkdir -p "$(dirname "$file")"
-    curl -fsSL -o "$file.part" "$2"
+    # Mendeley Data refuses curl under its own name.
+    curl -fsSL -A fetch-data.sh -o "$file.part" "$2"
     actual=$(sha256 "$file.part")
     if [ "$actual" != "$3" ]; then
         rm -f "$file.part"
