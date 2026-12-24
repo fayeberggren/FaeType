@@ -47,7 +47,7 @@ impl Place {
                 (Place::at(plane, byte(1), byte(2)), at + 3)
             }
             _ => {
-                let plane = data::PLANES[(first & 3) << 6 | byte(1) & 63];
+                let plane = data::PLANES[(first & 7) << 6 | byte(1) & 63];
                 (Place::at(plane, byte(2), byte(3)), at + 4)
             }
         })
@@ -173,6 +173,15 @@ mod tests {
         assert_eq!(get('\u{4E00}').east_asian_width, EastAsianWidth::W);
         assert_eq!(get('\u{4E00}').vertical_orientation, VerticalOrientation::U);
         assert_eq!(get('a').vertical_orientation, VerticalOrientation::R);
+    }
+
+    #[test]
+    fn a_text_has_the_place_of_each_character() {
+        for c in '\0'..=char::MAX {
+            let text = format!("é{c}");
+            let found = Place::read(text.as_bytes(), 2);
+            assert_eq!(found, Some((Place::of(c), text.len())), "{c:?}");
+        }
     }
 
     #[test]
