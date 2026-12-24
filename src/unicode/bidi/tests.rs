@@ -235,6 +235,7 @@ fn an_isolate_is_read_ahead_with_those_in_it() {
     let mut ahead = Ahead {
         text: &text,
         isolates: HashMap::new(),
+        stack: Vec::new(),
     };
     assert_eq!(ahead.isolate(4), (None, text.len()));
     assert_eq!(ahead.isolates.len(), 200);

@@ -11,11 +11,12 @@
 //! their bases, so L3 needs no step; L4's mirrored glyphs come from
 //! [`props::mirror`] for characters at odd levels.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 
 use super::props::{self, BidiClass, BracketType, Class, Place};
-use super::{normalize, scan};
+use super::scan;
 use crate::simd::pairs::STEP;
 use BidiClass::*;
 
@@ -157,6 +158,7 @@ impl Paragraph {
             ahead: Ahead {
                 text,
                 isolates: HashMap::new(),
+                stack: Vec::new(),
             },
             level,
             explicit: Explicit::new(level),
@@ -255,6 +257,8 @@ struct Ahead<'a> {
     /// at the PDI that matches it (BD9), else with the paragraph; by where its content
     /// starts.
     isolates: HashMap<usize, (Option<BidiClass>, usize)>,
+    /// What [`pairs`] uses.
+    stack: Vec<(char, usize)>,
 }
 
 impl Ahead<'_> {
@@ -425,6 +429,14 @@ struct Status {
     isolate: bool,
 }
 
+impl Status {
+    /// The level and class of a character of `class` that lies in it. O(1).
+    #[inline(always)]
+    fn of(&self, class: BidiClass) -> (u8, BidiClass) {
+        (self.level, self.override_class.unwrap_or(class))
+    }
+}
+
 /// X1–X8, as far as the text has been read.
 #[derive(Clone)]
 struct Explicit {
@@ -463,18 +475,18 @@ impl Explicit {
         ahead: &mut Ahead,
         next: usize,
     ) -> Option<(u8, BidiClass)> {
-        match class {
-            L | R | AL | EN | ES | ET | AN | CS | NSM | S | WS | ON => Some(self.own(class)),
-            _ => self.take_format(class, ahead, next),
-        }
+        self.own(class)
+            .or_else(|| self.take_format(class, ahead, next))
     }
 
-    /// The level and class of a character of `class` that lies in the innermost one.
-    /// O(1).
+    /// The level and class of a character of `class` that starts and ends nothing. O(1).
     #[inline(always)]
-    fn own(&self, class: BidiClass) -> (u8, BidiClass) {
-        let status = &self.inner;
-        (status.level, status.override_class.unwrap_or(class))
+    fn own(&self, class: BidiClass) -> Option<(u8, BidiClass)> {
+        let plain = matches!(
+            class,
+            L | R | AL | EN | ES | ET | AN | CS | NSM | S | WS | ON
+        );
+        plain.then(|| self.inner.of(class))
     }
 
     /// [`Explicit::take`], for the classes that end or start one, and BN.
@@ -502,7 +514,7 @@ impl Explicit {
             B => *self = Explicit::new(self.around.first().unwrap_or(&self.inner).level),
             _ => {}
         }
-        let own = self.own(class);
+        let own = self.inner.of(class);
         let level = own.0;
         // What starts one lies outside it too.
         let (side, override_class) = match class {
@@ -556,8 +568,10 @@ struct Sequence {
     tail: Option<(usize, BidiClass)>,
     /// The runs of those that wait since before an isolate.
     open_runs: Vec<usize>,
-    /// The next bracket pairs, as [`pairs`] finds them, and up to where those are all.
-    pairs: std::vec::IntoIter<Pair>,
+    /// The bracket pairs [`pairs`] found last, how many of them it is behind, and up to
+    /// where those are all.
+    pairs: Vec<Pair>,
+    passed: usize,
     known: usize,
     /// The closing brackets whose opening ones N0 gave a direction, and that.
     closing: Vec<(usize, BidiClass)>,
@@ -574,7 +588,8 @@ impl Sequence {
             waiting: None,
             tail: None,
             open_runs: Vec::new(),
-            pairs: Default::default(),
+            pairs: Vec::new(),
+            passed: 0,
             known: 0,
             closing: Vec::new(),
         }
@@ -671,25 +686,22 @@ impl Sequence {
     /// [`pairs`].
     fn open(&mut self, ahead: &mut Ahead, at: usize, explicit: &Explicit, runs: &mut Runs) {
         if at >= self.known {
-            let (pairs, known) = pairs(ahead, at, explicit, self.strong);
-            (self.pairs, self.known) = (pairs.into_iter(), known);
+            (self.passed, self.known) =
+                (0, pairs(ahead, at, explicit, self.strong, &mut self.pairs));
         }
-        match self.pairs.next() {
-            Some(Pair {
-                close: Some(close),
-                embeds,
-                ..
-            }) => {
-                let side = match embeds {
-                    true => direction(self.level),
-                    false => self.before,
-                };
-                self.closing.push((close, side));
-                self.last = BN;
-                self.direct(side, at, runs);
-            }
-            _ => self.take(ON, at, runs),
-        }
+        let pair = self.pairs.get(self.passed);
+        let closed = pair.and_then(|pair| Some((pair.close?, pair.embeds)));
+        self.passed += 1;
+        let Some((close, embeds)) = closed else {
+            return self.take(ON, at, runs);
+        };
+        let side = match embeds {
+            true => direction(self.level),
+            false => self.before,
+        };
+        self.closing.push((close, side));
+        self.last = BN;
+        self.direct(side, at, runs);
     }
 
     /// Takes in the closing bracket at `at` (N0). O(1), as above.
@@ -712,22 +724,35 @@ struct Pair {
     embeds: bool,
 }
 
-/// The bracket pairs (BD16) from the opening bracket at `at`, where `explicit` holds and
-/// `strong` is the last L, R, or AL, to the one that closes it, else to the end of its
-/// isolating run sequence, by their opening brackets; and up to where those are all.
-/// O(bytes up to there) without those in isolates, which cost [`Ahead::isolate`], a
+/// The canonical equivalent of a bracket (BD16): U+2329 and U+232A are the only ones that
+/// have another. O(1).
+fn canonical(bracket: char) -> char {
+    match bracket {
+        '\u{2329}' => '\u{3008}',
+        '\u{232A}' => '\u{3009}',
+        other => other,
+    }
+}
+
+/// Finds the bracket `pairs` (BD16) from the opening bracket at `at`, where `explicit`
+/// holds and `strong` is the last L, R, or AL, to the one that closes it, else to the end
+/// of its isolating run sequence, by their opening brackets; gives up to where those are
+/// all. O(bytes up to there) without those in isolates, which cost [`Ahead::isolate`], a
 /// closing bracket searching the at most 63 open ones.
 fn pairs(
     ahead: &mut Ahead,
     mut at: usize,
     explicit: &Explicit,
     mut strong: BidiClass,
-) -> (Vec<Pair>, usize) {
-    let mut explicit = explicit.clone();
+    pairs: &mut Vec<Pair>,
+) -> usize {
+    let mut explicit = Cow::Borrowed(explicit);
     let level = explicit.inner.level;
-    let mut pairs: Vec<Pair> = Vec::new();
+    pairs.clear();
     // The brackets still open, each with its place in `pairs`.
-    let mut stack: Vec<(char, usize)> = Vec::new();
+    let mut stack = std::mem::take(&mut ahead.stack);
+    stack.clear();
+    let mut known = usize::MAX;
     // Where the last strong type is, and the last of the embedding direction.
     let (mut last_strong, mut last_embedding) = (0, 0);
     while let Some((place, next)) = Place::read(ahead.text.as_bytes(), at) {
@@ -738,7 +763,11 @@ fn pairs(
             break;
         }
         let outside = explicit.around.len();
-        let Some((own, class)) = explicit.take(class, ahead, next) else {
+        let taken = match explicit.own(class) {
+            Some(own) => Some(own),
+            None => explicit.to_mut().take_format(class, ahead, next),
+        };
+        let Some((own, class)) = taken else {
             continue;
         };
         if own != level {
@@ -756,14 +785,11 @@ fn pairs(
             EN if strong == L => L,
             EN | AN => R,
             ON => {
-                let c = ahead.text[start..].chars().next().unwrap_or_default();
-                // Canonically equivalent brackets pair: U+3008 and U+3009 with U+2329
-                // and U+232A, the only ones that decompose.
-                let key = |c| normalize::decompose_once(c).map_or(c, |(equivalent, _)| equivalent);
+                let bracket = || ahead.text[start..].chars().next().unwrap_or_default();
                 match place.class().bracket() {
                     BracketType::Open if stack.len() == BRACKET_STACK => break,
                     BracketType::Open => {
-                        stack.push((key(c), pairs.len()));
+                        stack.push((canonical(bracket()), pairs.len()));
                         pairs.push(Pair {
                             open: start,
                             close: None,
@@ -771,7 +797,7 @@ fn pairs(
                         });
                     }
                     BracketType::Close => {
-                        let opening = props::mirror(c).map(key);
+                        let opening = props::mirror(bracket()).map(canonical);
                         let depth = stack.iter().rposition(|&(open, _)| Some(open) == opening);
                         if let Some(depth) = depth {
                             let pair = &mut pairs[stack[depth].1];
@@ -779,7 +805,8 @@ fn pairs(
                             pair.embeds = last_embedding > pair.open;
                             stack.truncate(depth);
                             if depth == 0 {
-                                return (pairs, next);
+                                known = next;
+                                break;
                             }
                         }
                     }
@@ -794,7 +821,8 @@ fn pairs(
             last_embedding = start;
         }
     }
-    (pairs, usize::MAX)
+    ahead.stack = stack;
+    known
 }
 
 /// Reorders `items`, in logical order with the levels `level` gives, into
