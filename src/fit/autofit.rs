@@ -281,14 +281,13 @@ fn group(threshold: f32, scratch: &mut Scratch) {
         }
         segment.edge = open[side];
     }
-    // The edges lie in order of their first segments, and bottom ones start
-    // over `threshold` apart, so each moves past two others at most.
+    // The edges lie in order of their first segments, and a top one's position
+    // is its last segment's. That lies past the start of one bottom edge at
+    // most, as those of one direction start over `threshold` apart.
     let after = |a: &Edge, b: &Edge| a.pos > b.pos || a.pos == b.pos && a.top && !b.top;
-    for from in 1..sorted.len() {
-        let mut at = from;
-        while at > 0 && after(&edges[sorted[at - 1] as usize], &edges[sorted[at] as usize]) {
+    for at in 1..sorted.len() {
+        if after(&edges[sorted[at - 1] as usize], &edges[sorted[at] as usize]) {
             sorted.swap(at - 1, at);
-            at -= 1;
         }
     }
     // Each edge takes the links of its longest linked segment, the last
@@ -595,7 +594,44 @@ fn weak(points: &mut [Point], a: usize, b: usize, range: Range<usize>) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::outline::Command;
     use super::*;
+
+    /// The points of the rectangles `(x0, y0, x1, y1)`, drawn clockwise.
+    fn rectangles(rects: &[(f32, f32, f32, f32)]) -> Points {
+        let mut commands = Vec::new();
+        for &(x0, y0, x1, y1) in rects {
+            commands.extend([
+                Command::Move([x0, y0]),
+                Command::Line([x0, y1]),
+                Command::Line([x1, y1]),
+                Command::Line([x1, y0]),
+                Command::Close,
+            ]);
+        }
+        let mut points = Points::default();
+        points.load(&commands);
+        points
+    }
+
+    #[test]
+    fn orders_edges_by_their_outermost_segments() {
+        // Tops at 500 and 520 are one edge, at 520. It lies past the bottom
+        // edge at 510, which starts after it.
+        let points = rectangles(&[
+            (0.0, 300.0, 100.0, 500.0),
+            (200.0, 300.0, 300.0, 520.0),
+            (400.0, 510.0, 500.0, 800.0),
+        ]);
+        let mut scratch = Scratch::default();
+        assert!(scratch.segments.find(&points, 1.0, |_| false));
+        link(1000.0, 1.0, &mut scratch.segments.all, &mut scratch.order);
+        group(25.0, &mut scratch);
+        let edges = scratch.sorted.iter().map(|&at| scratch.edges[at as usize]);
+        let found: Vec<_> = edges.map(|edge| (edge.pos, edge.top)).collect();
+        let expected = [(300.0, false), (510.0, false), (520.0, true), (800.0, true)];
+        assert_eq!(found, expected);
+    }
 
     #[test]
     fn keys_order_positions_by_total_order() {

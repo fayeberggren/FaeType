@@ -195,8 +195,6 @@ fn runs(
     if first.first == lead && first.right == last.right {
         segments.remove(open);
         match segments[open..].last_mut() {
-            // A contour without a turn.
-            None if first.last == lead => {}
             Some(last) if last.last == lead => {
                 last.last = first.last;
                 (last.min, last.max) = (last.min.min(first.min), last.max.max(first.max));
