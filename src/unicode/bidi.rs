@@ -359,7 +359,6 @@ impl Resolver<'_> {
         for (_, sequence) in self.suspended.drain(..) {
             sequence.end(self.level, &mut self.runs);
         }
-        self.starts = None;
     }
 }
 
@@ -662,7 +661,6 @@ impl Sequence {
 
     /// An isolate's content starts, behind which it goes on. O(1).
     fn suspend(&mut self, runs: &mut Runs) {
-        self.tail = None;
         if let Some(from) = self.waiting.take() {
             runs.start_run(from, OPEN);
             self.open_runs.push(runs.ended.len());
