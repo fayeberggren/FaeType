@@ -51,8 +51,11 @@ pub(crate) use glyph::Formats;
 pub use glyph::{Drawn, GlyphStyle, Outline};
 pub use images::{IMAGE_BUDGET, IMAGE_OVERHEAD, Image};
 
-/// A page's side in pixels.
-pub const PAGE: u32 = 2048;
+/// A page's sides in pixels: as many rows as Vulkan promises an image, and
+/// so few columns that a shelf with few entries takes little.
+/// [`GlyphCache::rows`] says how many of the rows you need to hold.
+pub const PAGE_WIDTH: u32 = 1024;
+pub const PAGE_HEIGHT: u32 = 4096;
 
 /// The largest entry side: larger paths draw through sparse strips, and
 /// larger pictures from their own texture.
@@ -381,7 +384,10 @@ impl Page {
     fn new(kind: Kind, now: u64) -> Page {
         Page {
             kind,
-            shelves: [Shelf { y: 0, x: PAGE }; CLASSES],
+            shelves: [Shelf {
+                y: 0,
+                x: PAGE_WIDTH,
+            }; CLASSES],
             top: 0,
             used: now,
             cleared: now,
@@ -397,9 +403,9 @@ impl Page {
         let wide = width + 2 * GUTTER;
         let class = (height + 2 * GUTTER).div_ceil(CLASS);
         let shelf = &mut self.shelves[class as usize - 1];
-        if shelf.x + wide > PAGE {
+        if shelf.x + wide > PAGE_WIDTH {
             let tall = class * CLASS;
-            if self.top + tall > PAGE {
+            if self.top + tall > PAGE_HEIGHT {
                 return None;
             }
             *shelf = Shelf { y: self.top, x: 0 };
@@ -597,6 +603,15 @@ impl GlyphCache {
         self.pages.len()
     }
 
+    /// How many rows of `page`, from the top, its entries and their gutters
+    /// take. Until the page is cleared, the number only grows, up to
+    /// [`PAGE_HEIGHT`], and no entry moves. So you can make the page with few
+    /// rows and add empty ones below them once a new entry needs them, in a
+    /// texture twice as high, say, or make it whole at once.
+    pub fn rows(&self, page: usize) -> u32 {
+        self.pages[page].top
+    }
+
     /// The slot of `key`'s entry, its page marked used by this frame;
     /// `None` without one, or once its page was cleared of it. O(k) for
     /// comparing the key with each of the boundedly many entries of its
@@ -792,6 +807,10 @@ mod tests {
     use crate::unicode::props::Script;
     use std::collections::HashMap;
 
+    /// The entries of 256 px a side that a page holds: with their gutters
+    /// 258 × 260, 3 on each of 15 shelves.
+    const LARGE: u64 = 45;
+
     fn picture(id: u64) -> Key {
         Key::Picture(id)
     }
@@ -820,13 +839,21 @@ mod tests {
         let c = insert(&mut cache, picture(3), Kind::Color, 5, 11).unwrap();
         assert_eq!((c.x, c.y), (1, 13));
         // A shelf full to its last column starts another of its class.
-        for id in 10..17 {
+        for id in 10..13 {
             insert(&mut cache, picture(id), Kind::Color, MAX_ENTRY, 10).unwrap();
         }
-        let last = insert(&mut cache, picture(4), Kind::Color, PAGE - 1860 - 2, 10).unwrap();
-        assert_eq!((last.x, last.y), (1861, 1));
+        let last = insert(
+            &mut cache,
+            picture(4),
+            Kind::Color,
+            PAGE_WIDTH - 828 - 2,
+            10,
+        )
+        .unwrap();
+        assert_eq!((last.x, last.y), (829, 1));
         let next = insert(&mut cache, picture(5), Kind::Color, 1, 10).unwrap();
         assert_eq!((next.x, next.y), (1, 29));
+        assert_eq!(cache.rows(0), 40);
         assert_eq!(cache.find(&picture(2)), Some(b));
         assert_eq!(cache.cleared(), [0]);
     }
@@ -835,9 +862,7 @@ mod tests {
     fn adds_a_page_only_when_every_page_of_its_kind_is_full() {
         let mut cache = GlyphCache::new();
         cache.begin_frame();
-        // 256 px entries take 258 × 260 with their gutter: 7 per shelf, 7
-        // shelves per page.
-        for id in 0..49 {
+        for id in 0..LARGE {
             assert_eq!(
                 insert(&mut cache, picture(id), Kind::Color, 256, 256)
                     .unwrap()
@@ -848,7 +873,7 @@ mod tests {
         let coverage = insert(&mut cache, picture(99), Kind::Coverage, 4, 4).unwrap();
         assert_eq!(coverage.page, 1);
         assert_eq!(
-            insert(&mut cache, picture(49), Kind::Color, 256, 256)
+            insert(&mut cache, picture(LARGE), Kind::Color, 256, 256)
                 .unwrap()
                 .page,
             2
@@ -870,7 +895,7 @@ mod tests {
         // Four color pages, filled in frames 1 to 4.
         for frame in 0..4u64 {
             cache.begin_frame();
-            for id in 0..49 {
+            for id in 0..LARGE {
                 insert(&mut cache, picture(frame * 100 + id), Kind::Color, 256, 256).unwrap();
             }
         }
@@ -884,11 +909,11 @@ mod tests {
         assert_eq!((slot.page, slot.x, slot.y), (1, 1, 1));
         assert_eq!(cache.cleared(), [1]);
         assert!(cache.find(&picture(100)).is_none());
-        assert!(cache.find(&picture(148)).is_none());
+        assert!(cache.find(&picture(100 + LARGE - 1)).is_none());
         assert!(cache.find(&picture(300)).is_some());
         // Now frame 5 uses pages 0 to 3: a page-sized entry that fits none
         // of them finds nothing to evict.
-        for id in 0..48 {
+        for id in 1..LARGE {
             insert(&mut cache, picture(1000 + id), Kind::Color, 256, 256).unwrap();
         }
         assert!(insert(&mut cache, picture(2000), Kind::Color, 256, 256).is_none());
@@ -907,7 +932,7 @@ mod tests {
     fn evicts_when_the_device_refuses_a_new_page() {
         let mut cache = GlyphCache::new();
         cache.begin_frame();
-        for id in 0..49 {
+        for id in 0..LARGE {
             insert(&mut cache, picture(id), Kind::Coverage, 256, 256).unwrap();
         }
         // Within the budget, but the device refuses the page: the full
@@ -915,12 +940,12 @@ mod tests {
         let refuse = &mut |_, _| false;
         assert!(
             cache
-                .insert(picture(49), Kind::Coverage, 256, 256, [0, 0], refuse)
+                .insert(picture(LARGE), Kind::Coverage, 256, 256, [0, 0], refuse)
                 .is_none()
         );
         cache.begin_frame();
         let slot = cache
-            .insert(picture(49), Kind::Coverage, 256, 256, [0, 0], refuse)
+            .insert(picture(LARGE), Kind::Coverage, 256, 256, [0, 0], refuse)
             .unwrap();
         assert_eq!(slot.page, 0);
         assert!(cache.find(&picture(0)).is_none());
@@ -982,7 +1007,7 @@ mod tests {
     #[test]
     fn a_cleared_page_s_entries_are_not_found_and_leave_two_an_insertion() {
         let mut cache = GlyphCache::new();
-        // One page, of 64 × 64 entries of 30 px or 7 × 7 of 256 px.
+        // One page, of 32 × 128 entries of 30 px or LARGE of 256 px.
         let insert = |cache: &mut GlyphCache, id, side| {
             let one = &mut |page, _| page == 0;
             cache.insert(picture(id), Kind::Color, side, side, [0, 0], one)
@@ -1009,12 +1034,12 @@ mod tests {
         }
         assert!(cache.stale.is_empty());
         assert_eq!(cache.find(&picture(7)), Some(again));
-        // Cleared after every 49 large entries, the page still leaves none of
+        // Cleared after every LARGE entries of 256 px, the page still leaves none of
         // its small ones in the end.
         for id in 10_000..20_000 {
             cache.begin_frame();
             insert(&mut cache, id, 256).unwrap();
-            let most = if id < 14_096 { 4096 } else { 49 };
+            let most = if id < 14_096 { 4096 } else { LARGE as usize };
             assert!(cache.entries.len() <= most, "{id}");
         }
         assert!((5000..9095).all(|id| cache.find(&picture(id)).is_none()));
@@ -1033,14 +1058,14 @@ mod tests {
         };
         let mut cache = GlyphCache::new();
         let mut held: HashMap<u64, Slot> = HashMap::new();
-        // Whose each 2 × 2 px of each page are.
+        // Whose each 2 × 2 px of each page's rows are.
         let mut owners: Vec<Vec<u64>> = Vec::new();
         let (mut clears, mut lost, mut refused) = (0, 0, 0);
         for _ in 0..1500 {
             cache.begin_frame();
             for &page in cache.cleared() {
                 held.retain(|_, slot| slot.page != page);
-                owners[page].fill(u64::MAX);
+                owners[page].clear();
                 clears += 1;
             }
             for _ in 0..8 {
@@ -1068,12 +1093,14 @@ mod tests {
                 if let Some(&page) = cache.cleared().get(before) {
                     held.retain(|_, slot| slot.page != page);
                     owners.resize_with(cache.pages(), Vec::new);
-                    owners[page] = vec![u64::MAX; (PAGE * PAGE / 4) as usize];
+                    owners[page].clear();
                     clears += 1;
                 }
+                let rows = cache.rows(slot.page);
+                owners[slot.page].resize((PAGE_WIDTH * rows / 4) as usize, u64::MAX);
                 for y in (slot.y - 1..slot.y + slot.height + 1).step_by(2) {
                     for x in (slot.x - 1..slot.x + slot.width + 1).step_by(2) {
-                        let at = (y / 2 * PAGE / 2 + x / 2) as usize;
+                        let at = (y / 2 * PAGE_WIDTH / 2 + x / 2) as usize;
                         let owner = std::mem::replace(&mut owners[slot.page][at], id);
                         assert_eq!(owner, u64::MAX, "{id} overlaps");
                     }
@@ -1486,7 +1513,7 @@ mod tests {
     /// frame for one.
     #[test]
     fn a_frame_without_room_makes_the_next_clear_a_page() {
-        // 49 entries of 256 px fill the one page that the device gives.
+        // LARGE entries fill the one page that the device gives.
         let mut cache = GlyphCache::new();
         let draw = |cache: &mut GlyphCache, id: u64| {
             let mut create = |index, _| index == 0;
@@ -1495,7 +1522,7 @@ mod tests {
                 .or_else(|| cache.insert(picture(id), Kind::Color, 256, 256, [0, 0], &mut create))
         };
         cache.begin_frame();
-        assert!((0..49).all(|id| draw(&mut cache, id).is_some()));
+        assert!((0..LARGE).all(|id| draw(&mut cache, id).is_some()));
         let mark = cache.mark();
         draw(&mut cache, 7).unwrap();
         let line = cache.lease(mark).unwrap();
@@ -1512,7 +1539,7 @@ mod tests {
         assert!(cache.cleared().is_empty());
     }
 
-    /// 50 letters that stay where 49 have room are drawn anew nine times in
+    /// 46 letters that stay where 45 have room are drawn anew nine times in
     /// 1.000 frames. A list that scrolls after them, below a letter that stays,
     /// has room again in the frame after each one without. One of 60 letters
     /// clears the page in every second frame.
@@ -1535,14 +1562,14 @@ mod tests {
             }
             (new, without)
         };
-        let drawn = (0..1000).map(|_| frame(&mut (0..50)));
-        assert_eq!(drawn.map(|(new, _)| new).sum::<u32>(), 49 * 10);
+        let drawn = (0..1000).map(|_| frame(&mut (0..LARGE + 1)));
+        assert_eq!(drawn.map(|(new, _)| new).sum::<u32>(), LARGE as u32 * 10);
         let list = (100..1100).map(|first| frame(&mut (0..1).chain(first..first + 12)));
         let without: Vec<u32> = list.map(|(_, without)| without).collect();
         assert!(without.iter().sum::<u32>() > 10);
         assert!(without.windows(2).all(|pair| pair[0] == 0 || pair[1] == 0));
         let long = (2000..2100).map(|first| frame(&mut (first..first + 60)));
-        assert!(long.map(|(new, _)| new).sum::<u32>() <= 49 * 51);
+        assert!(long.map(|(new, _)| new).sum::<u32>() <= LARGE as u32 * 51);
     }
 
     /// A frame that lacks room for a letter asks for a page of the letter's
@@ -1555,14 +1582,14 @@ mod tests {
             cache.insert(picture(id), Kind::Coverage, 256, 256, [0, 0], &mut one)
         };
         cache.begin_frame();
-        assert!((0..49).all(|id| letter(&mut cache, id).is_some()));
+        assert!((0..LARGE).all(|id| letter(&mut cache, id).is_some()));
         cache.begin_frame();
         cache.find(&picture(0)).unwrap();
         insert(&mut cache, picture(100), Kind::Color, 16, 16).unwrap();
-        assert!(letter(&mut cache, 49).is_none());
+        assert!(letter(&mut cache, LARGE).is_none());
         cache.begin_frame();
         assert_eq!(cache.cleared(), [0]);
-        assert!(letter(&mut cache, 49).is_some());
+        assert!(letter(&mut cache, LARGE).is_some());
     }
 
     /// Text that scrolls above a bar that stays, whose two letters lie in two
@@ -1575,17 +1602,16 @@ mod tests {
             insert(cache, picture(id), Kind::Color, 256, 256).is_some()
         };
         cache.begin_frame();
-        // 49 of them fill a page.
-        assert!((0..196).all(|id| draw(&mut cache, id)));
+        assert!((0..4 * LARGE).all(|id| draw(&mut cache, id)));
         let mut clears = 0;
         for frame in 0..1000 {
             cache.begin_frame();
             clears += cache.cleared().len();
-            let mut new: Vec<u64> = (1000 + frame..1140 + frame).collect();
+            let mut new: Vec<u64> = (1000 + frame..1128 + frame).collect();
             new.retain(|&id| cache.find(&picture(id)).is_none());
             cache.mark();
             new.extend(
-                [98, 147]
+                [2 * LARGE, 3 * LARGE]
                     .iter()
                     .filter(|&&id| cache.find(&picture(id)).is_none()),
             );

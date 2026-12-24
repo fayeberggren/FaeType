@@ -2702,7 +2702,7 @@ the keys and slots. The caller owns the textures.
 
 | Part | Design |
 |---|---|
-| Pages | R8 pages for coverage and RGBA8 pages for colour, premultiplied (already multiplied by its opacity), 2.048 × 2.048 each |
+| Pages | R8 pages for coverage and RGBA8 pages for colour, premultiplied (already multiplied by its opacity), 1.024 × 4.096 each. The caller needs to hold only the rows that entries take ([below](#atlas)) |
 | Budget | At most 8 R8 pages and 4 RGBA8 pages (96 MiB). A new page is allocated only when every page is full |
 | Packing | In shelves, rows of entries of one height class (multiples of 4 px). Each entry has a 1 px empty gutter around it, so bilinear sampling under a rotation or skew never reads a neighbour. Each class of a page fills one shelf at a time, and an entry goes into the first page whose shelf of its class has room for it, or that has rows for a new one. O(p) for the p pages of its kind |
 | Eviction | At the budget, the least recently used page is cleared whole. Entries used in the frame being built, looked up or under a [renewed lease](#atlas), are never evicted. After a frame that found every page used and no room, the next one clears a page as it starts, the one that was cleared the longest ago, so that a letter that stays in each page keeps none of them full. Where that makes too little room, it waits for twice as many frames before each next clear, until a frame has room or lacks it for another number of entries. The page's entries are found no longer from then on, and each later insertion takes two such entries out of the lookup table. So clearing a page costs O(p), and the table never holds more entries than the pages have held at once. Of n that it holds when a page is cleared, that page's are gone n insertions later, and with them their keys' hold on faces and documents |
@@ -2710,10 +2710,34 @@ the keys and slots. The caller owns the textures.
 
 An entry too wide for its class's shelf leaves the end of that shelf empty,
 which costs little. Eight pages filled with Latin text at nine sizes from 11 to
-96 px and CJK at six from 13 to 48 px hold 0,7 % fewer glyphs than if every
-shelf were searched for room. Latin text at 13, 16, and 24 px fills 81 % of the
-rows it takes, 90 % with 3.000 CJK characters at 16 and 24 px beside it, and
-emoji at 20, 32, and 64 px fill 91 %.
+96 px and CJK at six from 13 to 48 px hold 1,3 % fewer glyphs than if every
+shelf were searched for room. ASCII at 13, 16, and 24 px in four phases fills
+68 % of the rows it takes, 90 % with 3.000 CJK characters at 16 and 24 px beside
+it, and emoji at 20, 32, and 64 px fill 93 %.
+
+**Rows.** A whole R8 page is 4 MiB and a whole RGBA8 page 16 MiB, but most
+programs show few letters: English text at 16 px takes 92 KiB, and twelve emoji
+of 20 px take 96 KiB. Shelves fill a page from the top, so all below the last one
+is empty, and `GlyphCache::rows` says how many rows the shelves take. A caller
+can use that in three ways:
+
+| The caller | What it does | What it holds |
+|---|---|---|
+| Keeps pages in its own memory | Before it fills an entry, it adds empty rows to the page, up to `rows` | The rows that entries take |
+| Keeps pages as textures | Before a frame's fills, it replaces a page that has too few rows by one twice as high, or more, and copies the old rows over | At most twice the rows that entries take, or 64 rows. All the copies of a page together are smaller than the page |
+| Wants textures of one size, as for a texture array | It makes each page whole | 4 or 16 MiB a page |
+
+No entry moves in any of them, so slots and [leases](#atlas) stay as they are. A
+caller that replaces a page's texture keeps its rectangles' corners in texels,
+which don't change, rather than as fractions of the page's height. A page that
+is cleared starts again without rows, and the caller may give their memory back.
+Where the device has no memory for a higher texture, the caller starts over with
+a new `GlyphCache`, as after the device was lost, which holds only what is on the
+screen.
+
+A page is narrow and high because the shelf of a height class is often almost
+empty: in a page 2.048 px wide, the English text would take 152 KiB. Vulkan
+promises images of 4.096 px a side, so a page is no higher.
 
 **Keys.** What an entry is found by:
 
@@ -3749,6 +3773,8 @@ frame clears:
   has, without a look-up for each letter.
 - `find_image` and `insert_image` keep images beside the pages by key, within a
   budget.
+- `rows` says how many rows of a page its entries take, so that a caller need
+  hold no more.
 
 ## Failure modes
 
@@ -4132,7 +4158,7 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   keeps its charges exact.
 - **Atlas, full pages:** with its pages full and used, a frame draws its last
   glyphs on their own and keeps every entry it drew, and the next frame clears a
-  page. 50 letters that stay where 49 have room are drawn anew nine times in
+  page. 46 letters that stay where 45 have room are drawn anew nine times in
   1.000 frames, and a list that scrolls after them has room again in the frame
   after each one without. Pages in which only a letter that stays is still shown
   are cleared in their turn too. A picture and an EBDT bitmap kept while the

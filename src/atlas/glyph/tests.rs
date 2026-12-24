@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::*;
-use crate::atlas::{PAGE, Slot};
+use crate::atlas::{PAGE_WIDTH, Slot};
 use crate::bitmap::tests::{cbdt_face, format17, sbix_face, small, solid, strikes, variable};
 use crate::color::tests::{P, colr, cpal, face as color_face, face_of, svg_table};
 use crate::outline::glyf::tests::simple_glyph;
@@ -55,8 +55,8 @@ fn bytes(kind: Kind) -> usize {
     }
 }
 
-/// The caller's side of an atlas: its pages' texels, filled as each draw
-/// asks, the pages it may add of each kind, and what drawing takes.
+/// The caller's side of an atlas: its pages' texels, of the rows that
+/// entries take, filled as each draw asks, the pages it may add of each kind, and what drawing takes.
 struct Pages {
     atlas: GlyphCache,
     texels: Vec<Vec<u8>>,
@@ -99,7 +99,7 @@ impl Pages {
             let fits = held[of] < room[of];
             if fits {
                 held[of] += 1;
-                added.push((index, kind));
+                added.push(index);
             }
             fits
         };
@@ -108,16 +108,19 @@ impl Pages {
             Drawn::Outline(outline) => atlas.outline(&outline, &mut self.scratch, &mut create),
             drawn => drawn,
         };
-        for (index, kind) in added {
+        for index in added {
             assert_eq!(index, self.texels.len());
-            self.texels
-                .push(vec![0; (PAGE * PAGE) as usize * bytes(kind)]);
+            self.texels.push(Vec::new());
         }
         for &page in self.atlas.cleared() {
             if !self.cleared.contains(&page) {
-                self.texels[page].fill(0);
+                self.texels[page].clear();
                 self.cleared.push(page);
             }
+        }
+        for (page, texels) in self.texels.iter_mut().enumerate() {
+            let row = PAGE_WIDTH as usize * bytes(self.atlas.kind(page));
+            texels.resize(self.atlas.rows(page) as usize * row, 0);
         }
         match drawn {
             Drawn::Nothing => None,
@@ -154,7 +157,7 @@ impl Pages {
         let row = slot.width as usize * size;
         assert_eq!(pixels.len(), row * slot.height as usize);
         for (y, line) in pixels.chunks(row).enumerate() {
-            let at = ((slot.y as usize + y) * PAGE as usize + slot.x as usize) * size;
+            let at = ((slot.y as usize + y) * PAGE_WIDTH as usize + slot.x as usize) * size;
             self.texels[slot.page][at..at + row].copy_from_slice(line);
         }
     }
@@ -166,7 +169,7 @@ impl Pages {
         let size = bytes(kind);
         let page = &self.texels[slot.page];
         let texel = |x: u32, y: u32| {
-            let at = (y as usize * PAGE as usize + x as usize) * size;
+            let at = (y as usize * PAGE_WIDTH as usize + x as usize) * size;
             &page[at..at + size]
         };
         let mut texels = Vec::new();
@@ -753,11 +756,11 @@ fn eviction_keeps_the_entries_the_frame_drew() {
         None
     });
     let (full, shown) = left_out.expect("a full page");
-    assert!(colour.len() >= 49 && shown.width <= MAX_ENTRY && shown.height <= MAX_ENTRY);
+    assert!(colour.len() >= 45 && shown.width <= MAX_ENTRY && shown.height <= MAX_ENTRY);
     assert_eq!(shown, direct_color(&face, 1, &full).unwrap());
     // Glyphs at 220 px fill the coverage page, then draw as strips.
     let mut coverage = Vec::new();
-    let keys = (0..4).flat_map(|phase| glyphs.iter().map(move |&glyph| (glyph, phase)));
+    let keys = (0..16).flat_map(|phase| glyphs.iter().map(move |&glyph| (glyph, phase)));
     let strips = keys.into_iter().find_map(|(glyph, phase)| {
         let style = style(880, phase);
         let shown = pages.draw(&latin, glyph, &style)?;
