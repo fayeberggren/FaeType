@@ -615,6 +615,16 @@ mod tests {
     }
 
     #[test]
+    fn links_a_stem_across_its_whole_width_before_a_nearer_corner() {
+        // Under the first bar's top lies its own bottom, 100 below, and the
+        // second's bottom, 80 below but over 5 units of its width alone.
+        let points = rectangles(&[(0.0, 0.0, 400.0, 100.0), (395.0, 20.0, 500.0, 50.0)]);
+        let mut heights = Vec::new();
+        stem_heights(&points, 1000.0, &mut Scratch::default(), &mut heights);
+        assert_eq!(heights, [100.0, 30.0]);
+    }
+
+    #[test]
     fn orders_edges_by_their_outermost_segments() {
         // Tops at 500 and 520 are one edge, at 520. It lies past the bottom
         // edge at 510, which starts after it.
@@ -631,6 +641,41 @@ mod tests {
         let found: Vec<_> = edges.map(|edge| (edge.pos, edge.top)).collect();
         let expected = [(300.0, false), (510.0, false), (520.0, true), (800.0, true)];
         assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn places_a_single_edge_in_proportion_between_its_neighbours() {
+        // At 16 ppem the bars' inner edges go from 1,6 to 2 and from 14,4 to
+        // 14. A top at 10,4 between them, with no stem, comes to 10,25.
+        let mut points = Points::default();
+        points.load(&[
+            Command::Move([0.0, 0.0]),
+            Command::Line([0.0, 100.0]),
+            Command::Line([400.0, 100.0]),
+            Command::Line([400.0, 0.0]),
+            Command::Close,
+            Command::Move([0.0, 900.0]),
+            Command::Line([0.0, 1000.0]),
+            Command::Line([400.0, 1000.0]),
+            Command::Line([400.0, 900.0]),
+            Command::Close,
+            Command::Move([650.0, 600.0]),
+            Command::Line([600.0, 650.0]),
+            Command::Line([700.0, 650.0]),
+            Command::Close,
+        ]);
+        let (style, scale) = (ScaledStyle::default(), 0.016);
+        let mut scratch = Scratch::default();
+        assert!(fit(
+            &mut points,
+            1000.0,
+            &style,
+            scale,
+            &mut scratch,
+            &mut Vec::new()
+        ));
+        let pixels = [1, 4, 9].map(|at| round(points.all[at].fitted * scale));
+        assert_eq!(pixels, [2.0, 14.0, 10.0]);
     }
 
     #[test]

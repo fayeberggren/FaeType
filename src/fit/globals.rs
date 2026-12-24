@@ -438,3 +438,54 @@ fn on_curve_extremum(points: &Points, sign: f32, units_per_em: f32) -> Option<(f
     let round = !all[previous(first, contour)].on && !all[next(last, contour)].on;
     Some((y, round))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn places_flat_and_round_edges_within_their_reach_of_a_zone() {
+        // At 0,1 pixels per unit the overshoots are two pixels tall.
+        let zone = |top, reference, overshoot| Zone {
+            top,
+            reference,
+            overshoot,
+        };
+        let style = Style {
+            zones: vec![zone(true, 500.0, 520.0), zone(false, 0.0, -20.0)],
+            standard: None,
+            reach: 25.0,
+        };
+        let scaled = style.scaled(0.1);
+        let cases = [
+            // Flat, from the reach short of the reference to the farther of
+            // the overshoot and the reach past the reference.
+            (474.0, false, None),
+            (475.0, false, Some(50.0)),
+            (525.0, false, Some(50.0)),
+            (526.0, false, None),
+            // Round, from the reference to the reach past the overshoot, and
+            // with the overshoot where that is nearer.
+            (499.0, true, None),
+            (510.0, true, Some(50.0)),
+            (511.0, true, Some(52.0)),
+            (545.0, true, Some(52.0)),
+            (546.0, true, None),
+        ];
+        for (y, round, pixel) in cases {
+            assert_eq!(scaled.place(y, true, round), pixel, "{y}, round {round}");
+            // The bottom zone is the top one's mirror image about 250.
+            let mirrored = pixel.map(|pixel| 50.0 - pixel);
+            assert_eq!(scaled.place(500.0 - y, false, round), mirrored);
+        }
+        // A bottom edge takes no top zone.
+        assert_eq!(scaled.place(500.0, false, false), None);
+        // A zone without an overshoot of its own takes round edges on both
+        // sides of it.
+        let level = Style {
+            zones: vec![zone(true, 500.0, 500.0)],
+            ..style
+        };
+        assert_eq!(level.scaled(0.1).place(475.0, true, true), Some(50.0));
+    }
+}
