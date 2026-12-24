@@ -967,13 +967,15 @@ So the first 5.000 characters of a run have twice what the dearest letters need,
 and the rest have what any font but Duployan's needs. In that one a run comes out
 whole up to 11.000 of the dearest letter, or 39.000 characters of running text.
 
-A hostile font can use all of it, at up to about 800 instructions a unit. The
-dearest one known, whose rules each look for another glyph past all the joiners,
-takes 52 × 10⁹ instructions for a line of 1.000 characters, for which HarfBuzz
-15.2.0 takes 154 × 10⁹. With four rules of 900 glyphs that fail at the last one it
-is 31 × 10⁹, and 69 × 10⁹ in HarfBuzz. A longer run takes 262 × 10⁹ in the dearest
-font for its first 5.000 characters and 1,8 × 10⁶ for each further one: 344 × 10⁹
-for 51.200. With 32 subtables of 32.000 rules that fail, those take 92 × 10⁹.
+A hostile font can use all of it, at up to about 1.000 instructions a unit. The
+dearest one known, whose rules call one another down to 8.000 subtables that begin
+at other glyphs, takes 66 × 10⁹ instructions for a line of 1.000 characters. One
+whose rules each look for another glyph past all the joiners takes 52 × 10⁹, and
+154 × 10⁹ in HarfBuzz 15.2.0. With four rules of 900 glyphs that fail at the last
+one it is 31 × 10⁹, and 69 × 10⁹ in HarfBuzz. A longer run takes 328 × 10⁹ in the
+dearest font for its first 5.000 characters and 2,2 × 10⁶ for each further one:
+430 × 10⁹ for 51.200. With 32 subtables of 32.000 rules that fail, those take
+92 × 10⁹.
 
 Three things take reads of outlines: the advances of a variable font without
 `HVAR`, or `VVAR` in a vertical run, the vertical origins of a font without

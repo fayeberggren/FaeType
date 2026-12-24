@@ -182,11 +182,16 @@ impl Subtable {
     /// coverage. `None` if it doesn't begin there. O(log glyphs), and O(1) for
     /// a glyph that isn't between its first and its last one.
     pub fn begins<'a>(&self, table: &'a [u8], glyph: u16) -> Option<(&'a [u8], u16)> {
-        if !(self.first..=self.last).contains(&glyph) {
+        if !self.spans(glyph) {
             return None;
         }
         let index = coverage(from(table, self.coverage as usize).ok()?, glyph)?;
         Some((from(table, self.at as usize).ok()?, index))
+    }
+
+    /// Whether `glyph` lies between the first glyph that it begins at and the last.
+    pub fn spans(&self, glyph: u16) -> bool {
+        (self.first..=self.last).contains(&glyph)
     }
 
     /// The glyphs that it begins at, and others: all between its first and its last

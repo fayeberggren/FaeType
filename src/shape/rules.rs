@@ -27,7 +27,13 @@ pub(super) fn try_at(
     let asked = subtables.take_while(|_| work.ask(1));
     let mut begun = asked.filter_map(|subtable| {
         let subtable = subtable.borrow();
-        let (data, index) = subtable.begins(data, glyph)?;
+        let begins = subtable.begins(data, glyph);
+        // No sieve spares a lookup that a rule calls the search of a coverage, so
+        // one that finds nothing is a question more.
+        if level > 0 && begins.is_none() && subtable.spans(glyph) {
+            work.ask(1);
+        }
+        let (data, index) = begins?;
         Some((subtable.kind, data, index))
     });
     match begun.next() {
@@ -156,6 +162,7 @@ fn call(job: &mut Job, records: &[u8], start: usize, level: u8) -> Place {
         };
         let before = job.row.len();
         if let Some(lookup) = job.layout().and_then(|layout| layout.lookup(lookup))
+            && lookup.len() > 0
             && let Some(open) = job.open(lookup.flags, lookup.mark_set)
         {
             // One that isn't there is a question like the others.
