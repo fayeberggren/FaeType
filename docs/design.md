@@ -1842,8 +1842,8 @@ The standard library has no memory mapping or inotify. So discovery and the
 - these calls, the ownership of the inotify descriptor, and a mapping's byte
   slice and its `Send` and `Sync`;
 - the [SIMD kernels](#simd-kernels)' and helpers' loads, stores, and calls;
-- the making of a normalised text's string from its bytes, which are whole
-  characters copied from other strings;
+- the making of a normalised or case-mapped text's string from its bytes, which
+  are whole characters;
 - the lookup hash's call to the SSE4.2 CRC32 instruction, and on AArch64 its
   NEON hash and the NEON comparison of a cached key's bytes.
 
