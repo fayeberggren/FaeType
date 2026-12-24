@@ -7,7 +7,7 @@ use super::around::{Around, Met, Name};
 use super::lookups::Near;
 use super::passed::Sought;
 use super::row::Row;
-use super::sets::{Miss, Stands, next};
+use super::sets::{Miss, Stands};
 use super::work::Work;
 use super::{Form, Job, Open, Place, Saw, View};
 use crate::tables::layout::class;
@@ -52,7 +52,7 @@ impl<'a> By<'a> {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Ligature,
     Context,
@@ -150,7 +150,7 @@ impl<'a> Rule<'a> {
     /// The number that it asks of the nearest glyph: behind its first one, or before
     /// that if it asks for none behind. `None` if it asks for no other glyph. O(1).
     #[inline(always)]
-    fn nearest(&self) -> Option<(Side, u16)> {
+    pub fn nearest(&self) -> Option<(Side, u16)> {
         let at = |side, at| Some((side, word(self.data, at)?));
         if self.takes > 1 {
             return at(Side::Input, self.input);
@@ -341,6 +341,8 @@ impl<'a> Rules<'a> {
             views: [&open.outside, &open.view, &open.outside],
             lines: &mut job.lines,
         };
+        let ends = &mut job.ends;
+        let works = [job.work, &job.learning];
         let (mut at, mut saw) = (0, Saw::First);
         while at < self.len() && around.work.ask(1) {
             let rule = self.get(at);
@@ -362,20 +364,23 @@ impl<'a> Rules<'a> {
                         distance: 0,
                         takes: rule.takes,
                         stands,
+                        same: &[],
                     };
-                    at = next(self, offsets, at, &miss, around.work);
+                    at = ends.next(self, offsets, at, &miss, works);
                     continue;
                 }
                 saw = Saw::More;
             }
-            match self.fits(&mut around, &rule, first, taken) {
+            let miss = match self.fits(&mut around, &rule, first, taken) {
                 // Asked last, as most rules don't fit.
                 Ok(places) if rule.is_whole() => return (Some((rule, places)), saw),
-                Err(Some(miss)) if let Some(offsets) = self.offsets => {
-                    at = next(self, offsets, at, &miss, around.work);
-                }
-                _ => {}
-            }
+                Ok(_) => None,
+                Err(miss) => miss,
+            };
+            at = match (miss, self.offsets) {
+                (Some(miss), Some(offsets)) => ends.next(self, offsets, at, &miss, works),
+                _ => ends.behind(at),
+            };
             taken.truncate(start);
         }
         (None, saw)
@@ -384,13 +389,13 @@ impl<'a> Rules<'a> {
     /// Compares `rule` with what stands around `first`, as
     /// [`Rules::first_fit`].
     #[inline(never)]
-    fn fits(
+    fn fits<'r>(
         &self,
         around: &mut Around,
-        rule: &Rule,
+        rule: &Rule<'r>,
         first: Place,
         taken: &mut Vec<Place>,
-    ) -> Result<RangeInclusive<Place>, Option<Miss>> {
+    ) -> Result<RangeInclusive<Place>, Option<Miss<'r>>> {
         let start = taken.len();
         taken.push(first);
         // Once a side may step over a glyph, the ones after it could begin elsewhere.
@@ -409,40 +414,40 @@ impl<'a> Rules<'a> {
     /// the nearest that fits, if only skippable ones stand between (S4, S5). All
     /// of them join those `taken`. As [`Rules::first_fit`] for one rule.
     #[inline(always)]
-    fn reach(
+    fn reach<'r>(
         &self,
         around: &mut Around,
-        rule: &Rule,
+        rule: &Rule<'r>,
         side: Side,
         from: Place,
         strays: &mut bool,
         mut taken: Option<&mut Vec<Place>>,
-    ) -> Result<Place, Option<Miss>> {
+    ) -> Result<Place, Option<Miss<'r>>> {
         let asked = rule.numbers(side);
         if asked.is_empty() {
             return Ok(from);
         }
         let by = self.by(side);
         let (row, work, view) = (around.row, around.work, around.views[side as usize]);
-        let (mut place, mut distance) = (from, 0);
+        let (mut place, mut distance, mut stray) = (from, 0, false);
         for number in numbers(asked) {
             match self.ask(around, side, by, from, distance, number) {
                 Answer::Fits(next, may_pass) => {
                     place = next;
-                    *strays |= may_pass;
+                    stray |= may_pass;
                 }
                 Answer::MayPass => {
-                    *strays = true;
+                    stray = true;
                     break;
                 }
                 Answer::Fails(stands) => {
                     work.ask(distance + 1);
-                    // Another rule could step over one that is nearer.
                     let miss = || Miss {
                         side,
                         distance,
                         takes: rule.takes,
                         stands,
+                        same: if stray { &asked[..2 * distance] } else { &[] },
                     };
                     return Err((!*strays).then(miss));
                 }
@@ -453,6 +458,7 @@ impl<'a> Rules<'a> {
             distance += 1;
         }
         work.ask(distance);
+        *strays |= stray;
         // One may be stepped over for another, so all from there on search.
         for number in numbers(asked).skip(distance) {
             work.ask(1);
@@ -731,6 +737,61 @@ pub(super) mod tests {
             );
         }
         assert!(fits > 200, "{fits}");
+    }
+
+    #[test]
+    fn a_long_set_finds_the_same_rule_whatever_the_run_has_met_before() {
+        let mut random = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut some = |fewest: u64, most: u64, of: &[u8]| -> String {
+            let mut below = |end: u64| {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                random % end
+            };
+            (0..fewest + below(most + 1 - fewest))
+                .map(|_| char::from(of[below(of.len() as u64) as usize]))
+                .collect()
+        };
+        let work = Work::of_run(1_000_000);
+        let (mut fits, mut searches) = (0, 0);
+        for round in 0..200 {
+            let flags = [0, flag::IGNORE_MARKS][round % 2];
+            let rules: Vec<[String; 3]> = (0..60)
+                .map(|number| {
+                    let long = if number % 5 == 4 { 32 } else { 0 };
+                    [
+                        some(0, 2, b"abm"),
+                        some(long, long + 2, b"aaaaaaaaaaab+"),
+                        some(0, 3, b"abm+"),
+                    ]
+                })
+                .collect();
+            let set = chains(&rules, &[]);
+            let text = some(100, 100, b"aaaaaaabbm+|");
+            at_work(&text, &work, |job| {
+                let input = input(job, flags);
+                let open = Open {
+                    data: &set,
+                    view: input,
+                    outside: input,
+                };
+                let listed = Rules::of(false, 6, &set, 0, 97).expect("rules");
+                for first in (0..job.row.len()).chain(0..job.row.len()) {
+                    job.lines.iter_mut().for_each(Line::forget);
+                    let (fit, _) = listed.first_fit(job, &open, &Near::default(), first);
+                    let fit = fit.map(|(_, places)| (places, std::mem::take(&mut job.taken)));
+                    let expected = first_by_steps(&job.row, &rules, first, flags);
+                    assert_eq!(fit, expected, "{rules:?} at {first} of {text}");
+                    fits += usize::from(fit.is_some());
+                    searches += 1;
+                }
+            });
+        }
+        assert!(
+            fits > 1000 && searches - fits > 1000,
+            "{fits} of {searches}"
+        );
     }
 
     /// Chained contexts of one rule each, whose sides ask for these of

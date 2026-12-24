@@ -78,6 +78,7 @@ use self::lookups::Near;
 use self::position::Links;
 use self::row::Row;
 use self::script::indic;
+use self::sets::Ends;
 use self::sieve::Sieve;
 use self::work::Work;
 use crate::face::{Advances, FaceInstance, Scratch};
@@ -751,6 +752,8 @@ struct Job<'a> {
     taken: Vec<Place>,
     /// What stands around the glyph of the try at work, for each side of a rule.
     lines: [Line; 3],
+    /// What is known of the searches through long sets of rules.
+    ends: Ends,
     /// The result: from the start of placing on, a glyph for each record, in
     /// the same order. Until [`position::settle`] a vertical run stands on a page
     /// turned a quarter, so that its line goes to the right.
@@ -800,6 +803,7 @@ impl<'a> Job<'a> {
             entry: 0,
             drawn: 1,
             taken: Vec::new(),
+            ends: Ends::default(),
             lines: Default::default(),
             placed: Vec::new(),
             links: Links::new(work),

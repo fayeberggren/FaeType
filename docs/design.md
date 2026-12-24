@@ -899,7 +899,11 @@ answer of a class table or a coverage about it.
 
 The rules of a set mostly fail at the same place, the nearest glyph beside the
 first one. So where one fails, those behind it that ask for another glyph there
-are passed over, for a comparison each (`sets.rs`).
+are passed over, for a comparison each (`compare.rs`). A set of eight rules or more
+keeps lists of the rules that each failure has left, so that the next failure
+looks at those alone, and the same letters go from list to list, a step for each
+failure (`sets.rs`). A list costs more than one search, so a set has them once as
+many of its rules have been passed over as there are in it.
 
 A subtable with one rule by coverage keeps which glyphs that rule rules out at the
 nearest place, 31 bits by the last bits of their numbers, once a try has failed
