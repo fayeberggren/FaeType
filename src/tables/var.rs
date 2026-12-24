@@ -833,6 +833,22 @@ pub mod tests {
     }
 
     #[test]
+    fn a_count_of_delta_sets_past_the_end_leaves_those_that_are_there() {
+        let regions = [vec![(0, 0x4000, 0x4000)], vec![(-0x4000, 0, 0x4000)]];
+        let made = store(1, &regions, &[vec![10, 1], vec![20, 2], vec![30, 3]], false);
+        // The regions first, so that the delta sets end the store: 9 by their count,
+        // of which two are there whole and half a third.
+        let (sets, regions) = made[12..made.len() - 1].split_at(6 + 2 * 2 + 3 * 2);
+        let mut out = Bytes::default();
+        out.u16(1).u32(12).u16(1).u32(12 + 1 + regions.len() as u32);
+        out.bytes(&made[12 + sets.len()..]).u16(9);
+        out.bytes(&sets[2..sets.len() - 1]);
+        let store = Store::new(&out.0).expect("a store");
+        let deltas = [0, 1, 2, 3, 8].map(|index| store.delta(index, &[1.0, 1.0]));
+        assert_eq!(deltas, [11.0, 22.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
     fn normalizes_user_values_against_the_axis() {
         let axis = Axis {
             tag: Tag::new(b"wght"),
