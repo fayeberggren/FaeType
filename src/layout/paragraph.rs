@@ -94,11 +94,14 @@ fn level_runs(text: &str, bidi: &bidi::Paragraph, flags: &[u8]) -> Vec<(usize, u
     }
     let mut runs: Vec<(usize, u8)> = Vec::new();
     for (mut end, level) in bidi.line_runs(text, 0..text.len()) {
+        if runs.last().is_some_and(|run| end <= run.0) {
+            // It lies in the last cluster, whose end is known.
+            continue;
+        }
         while flags[end] & GRAPHEME == 0 {
             end += 1;
         }
         match runs.last_mut() {
-            Some(run) if run.0 == end => {}
             Some(run) if run.1 == level => run.0 = end,
             _ => runs.push((end, level)),
         }
@@ -284,5 +287,21 @@ impl Paragraph {
             content: self.rows.iter().map(|row| row.content).fold(0.0, f32::max),
             tabs: self.reach.has_tabs(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cluster_of_many_levels_is_looked_over_once() {
+        // An Arabic and a Kaithi number sign, which join what follows: one cluster.
+        // Looking for its end from each of its runs would take 10^10 steps.
+        let text = "\u{600}\u{110BD}".repeat(100_000) + "a";
+        let bidi = bidi::Paragraph::new(&text, Some(0));
+        assert!(bidi.runs.len() >= 200_000);
+        let runs = level_runs(&text, &bidi, &breaking::flags(&text, false));
+        assert_eq!(runs, [(text.len(), 2)]);
     }
 }
