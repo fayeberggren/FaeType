@@ -8,6 +8,7 @@
 //! characters that a mapping changes are looked at (`scan`).
 
 use std::borrow::Cow;
+use std::iter;
 
 #[rustfmt::skip]
 #[path = "tables/case.rs"]
@@ -15,56 +16,48 @@ mod data;
 
 use data::{CONDITIONAL, Condition, MAPPINGS, SEQUENCES, SPECIAL, TURKIC_FOLDS};
 
-use super::scan::{Edit, Places, Scan, is_letter};
-use super::{has_language, props, segment};
+use super::props::{self, Place};
+use super::scan::{Edit, Found, Places, Scan, is_letter};
+use super::{has_language, segment};
 
 /// The full lowercase mapping of `text` (Unicode, R2), the text itself where no
 /// character changes. O(n).
 pub fn to_lowercase<'a>(text: &'a str, language: &str) -> Cow<'a, str> {
-    map(text, language, Kind::Lower)
+    map(text, language, Kind::Lower, &mut iter::empty())
 }
 
 /// The full uppercase mapping of `text` (Unicode, R1), the text itself where no
 /// character changes. O(n).
 pub fn to_uppercase<'a>(text: &'a str, language: &str) -> Cow<'a, str> {
-    map(text, language, Kind::Upper)
+    map(text, language, Kind::Upper, &mut iter::empty())
 }
 
 /// The full titlecase mapping of `text` (Unicode, R3): in each word of UAX
 /// #29, the first cased character to titlecase and the rest of the word to
 /// lowercase, the text itself where no character is cased. O(n).
 pub fn to_titlecase<'a>(text: &'a str, language: &str) -> Cow<'a, str> {
-    let language = own(language);
-    let mut words = segment::words(text);
-    let mut end = words.next().unwrap_or(0);
-    // A character before a word's first cased one has no lowercase mapping.
-    let mut titles = std::iter::from_fn(|| {
-        loop {
-            let start = end;
-            end = words.next()?;
-            let mut word = text[start..end].char_indices();
-            if let Some((at, _)) = word.find(|&(_, c)| props::get(c).cased) {
-                return Some((start + at, Kind::Title));
+    let mut next = 0;
+    let mut titles = segment::words(text).filter_map(|end| {
+        // A character before the first cased one has no lowercase mapping.
+        while next < end {
+            let at = next;
+            let place;
+            (place, next) = Place::read(text.as_bytes(), at)?;
+            if place.properties().cased {
+                next = end;
+                return Some(at);
             }
         }
+        None
     });
-    let places = Places::new(text, &data::PAIRS[Kind::Lower as usize]);
-    if language.is_empty() {
-        return map_marked(text, language, Kind::Lower, places, &mut titles);
-    }
-    let mut titles = titles.peekable();
-    let mut marks = text.bytes().enumerate().filter_map(|(at, byte)| {
-        let title = titles.next_if(|title| title.0 == at);
-        title.or(is_own(byte, b'A').then_some((at, Kind::Lower)))
-    });
-    map_marked(text, language, Kind::Lower, places, &mut marks)
+    map(text, language, Kind::Lower, &mut titles)
 }
 
 /// The full case folding of `text` (Unicode, R4), with the Turkic foldings
 /// of dotted and dotless I for Turkish and Azeri, the text itself where no
 /// character changes. O(n).
 pub fn fold<'a>(text: &'a str, language: &str) -> Cow<'a, str> {
-    map(text, language, Kind::Fold)
+    map(text, language, Kind::Fold, &mut iter::empty())
 }
 
 /// A mapping, by its place in [`MAPPINGS`].
@@ -114,21 +107,16 @@ fn holds(condition: Condition, text: &str, at: usize) -> bool {
     }
 }
 
-/// The value of `c` in the trie: its place in each of the [`MAPPINGS`], and
-/// [`CONDITIONAL`]. O(1).
-fn value(c: char) -> u16 {
-    data::set(0).value(c)
-}
-
-/// What `kind` makes of the character `c` of `value` at the byte `at` of `text`,
-/// in a language as [`own`] gives it: one of the [`MAPPINGS`]. O(1) but for
-/// [`holds`].
+/// What `kind` makes of the character `c` at the byte `at` of `text`, which has the
+/// `value` in [`data::set`], in a language as [`own`] gives it: one of the
+/// [`MAPPINGS`]. O(1) but for [`holds`].
 #[inline]
 fn mapping(text: &str, language: &str, kind: Kind, at: usize, c: u32, value: u16) -> i32 {
-    if value & CONDITIONAL != 0 {
+    // Letters of ASCII have mappings with a condition only in the languages of [`own`].
+    if value & CONDITIONAL != 0 && (c >= 0x80 || !language.is_empty()) {
         return conditional(text, language, kind, at, c, value & !CONDITIONAL);
     }
-    MAPPINGS[kind as usize][usize::from(value)]
+    MAPPINGS[kind as usize][usize::from(value & !CONDITIONAL)]
 }
 
 /// [`mapping`] of a character that [`SPECIAL`] or [`TURKIC_FOLDS`] has, whose
@@ -161,7 +149,7 @@ fn pair(bytes: &[u8], kind: Kind) -> Option<[u8; 2]> {
         return None;
     };
     let c = u32::from(first & 31) << 6 | u32::from(second & 63);
-    let value = value(char::from_u32(c)?);
+    let value = data::set(kind as usize).value(char::from_u32(c)?);
     // A conditional one is past them.
     let to = *MAPPINGS[kind as usize].get(usize::from(value))?;
     let c = c as i32 + (to >> 1);
@@ -169,9 +157,8 @@ fn pair(bytes: &[u8], kind: Kind) -> Option<[u8; 2]> {
     alike.then_some([0xC0 | (c >> 6) as u8, 0x80 | (c & 63) as u8])
 }
 
-/// Has `edit` change the character `c` of its text from the byte `at` to `end`,
-/// `to` being its [`mapping`], and the ASCII `letters` before it. O(bytes since
-/// the last change).
+/// Has `edit` change the character `c` of its text from the byte `at` to `end`, `to` being
+/// its [`mapping`], and the ASCII `letters` before it. O(bytes since the last change).
 #[inline(always)]
 fn change(edit: &mut Edit, letters: u8, [at, end]: [usize; 2], c: u32, to: i32) {
     edit.copy_cased(at, letters);
@@ -187,7 +174,7 @@ fn change(edit: &mut Edit, letters: u8, [at, end]: [usize; 2], c: u32, to: i32) 
 /// Has `edit` change the letters of two bytes of its `text` that become others of two,
 /// from the byte `at` to the first other character, and returns where it ends: in most
 /// alphabets they follow one another, with single spaces or signs between the words.
-/// Kept apart: within [`map_marked`] it costs Cyrillic text to uppercase 8 % more
+/// Kept apart: within [`map`] it costs Cyrillic text to uppercase 8 % more
 /// instructions. O(bytes).
 #[inline(never)]
 fn change_pairs(edit: &mut Edit, text: &[u8], mut at: usize, kind: Kind) -> usize {
@@ -215,29 +202,73 @@ fn own(language: &str) -> &'static str {
     own.unwrap_or("")
 }
 
-/// Whether a language with mappings of its own may map `byte`, one of the
-/// `letters` of ASCII that change, in its own way: i and j. O(1).
-fn is_own(byte: u8, letters: u8) -> bool {
-    byte.wrapping_sub(letters + 8) < 2
-}
-
-/// Maps each character of `text` by `kind`. O(n).
-fn map<'a>(text: &'a str, language: &str, kind: Kind) -> Cow<'a, str> {
-    let language = own(language);
-    let mut places = Places::new(text, &data::PAIRS[kind as usize]);
-    if language.is_empty() {
-        return match places.is_empty() {
-            true => map_ascii(text, kind),
-            false => map_marked(text, language, kind, places, &mut std::iter::empty()),
-        };
+/// Maps each character of `text` by `kind`, but those that start at the bytes `titles`, in
+/// order, to titlecase. O(n), plus `titles`.
+fn map<'a>(
+    text: &'a str,
+    language: &str,
+    kind: Kind,
+    titles: &mut dyn Iterator<Item = usize>,
+) -> Cow<'a, str> {
+    let (language, mut title) = (own(language), titles.next());
+    let (letters, bytes, set) = (kind.letters(), text.as_bytes(), kind as usize);
+    let mut places = Places::new(text, &data::PAIRS[set]);
+    if places.is_empty() && title.is_none() && language.is_empty() {
+        return map_ascii(text, kind);
     }
-    let mut from = 0;
-    let mut letters = std::iter::from_fn(|| {
-        let mut rest = text.as_bytes()[from..].iter();
-        from += rest.position(|&byte| is_own(byte, kind.letters()))? + 1;
-        Some((from - 1, kind))
-    });
-    map_marked(text, language, kind, places, &mut letters)
+    // The next character from a byte on that may become another than `kind` makes of it,
+    // and its kind: a title, or an I or J of ASCII, which the languages have mappings for.
+    let mut next = |at: usize| {
+        let end = title.unwrap_or(text.len());
+        let is_own = |&byte: &u8| byte.wrapping_sub(letters + 8) < 2;
+        if !language.is_empty()
+            && let Some(own) = bytes[at..end].iter().position(is_own)
+        {
+            return (at + own, kind);
+        }
+        title = titles.next();
+        (end, Kind::Title)
+    };
+    let mut scan = Scan::new(places, data::set(set));
+    // A language's own mappings may lengthen a text a little.
+    let spare = usize::from(!language.is_empty()) * (text.len() / 8 + 4);
+    let mut edit = Edit::new(text, spare);
+    let (mut at, mut mark) = (0, next(0));
+    loop {
+        let found = scan.follow(at);
+        let start = found.as_ref().map_or(text.len(), |found| found.start);
+        while mark.0 <= start
+            && let Some(c) = text[mark.0..].chars().next()
+        {
+            let (from, kind) = mark;
+            at = from + c.len_utf8();
+            let to = mapping(text, language, kind, from, c.into(), data::set(0).value(c));
+            if to != 0 || c.is_ascii() {
+                change(&mut edit, letters, [from, at], c.into(), to);
+            }
+            mark = next(at);
+        }
+        if at > start {
+            continue;
+        }
+        let Some(Found { c, end, value, .. }) = found else {
+            break;
+        };
+        at = end;
+        let to = mapping(text, language, kind, start, c, value);
+        if to != 0 {
+            change(&mut edit, letters, [start, at], c, to);
+            let rest = &bytes[..mark.0];
+            if rest.get(at).is_some_and(|&byte| byte >= 0xC2) {
+                at = change_pairs(&mut edit, rest, at, kind);
+            }
+        }
+    }
+    if !edit.changed() {
+        return map_ascii(text, kind);
+    }
+    edit.copy_cased(text.len(), letters);
+    edit.finish()
 }
 
 /// Maps the ASCII of `text` by `kind`. O(n).
@@ -253,69 +284,6 @@ fn map_ascii(text: &str, kind: Kind) -> Cow<'_, str> {
         Kind::Upper => text.to_ascii_uppercase(),
         _ => text.to_ascii_lowercase(),
     })
-}
-
-/// Maps each character of `text` by `kind`, but those that `marks` has, in order,
-/// by the kind that it gives them: titles, and the letters of ASCII that
-/// `language` maps in its [`own`] way. `places` are those of the characters that `kind`
-/// changes. O(n), plus `marks`.
-fn map_marked<'a>(
-    text: &'a str,
-    language: &str,
-    kind: Kind,
-    places: Places<'a>,
-    marks: &mut dyn Iterator<Item = (usize, Kind)>,
-) -> Cow<'a, str> {
-    let letters = kind.letters();
-    let mut scan = Scan::new(places, data::set(kind as usize));
-    // A language's own mappings may lengthen a text a little.
-    let spare = if language.is_empty() {
-        0
-    } else {
-        text.len() / 8 + 4
-    };
-    let mut edit = Edit::new(text, spare);
-    let mut mark = marks.next();
-    let mut at = 0;
-    'found: loop {
-        let found = scan.follow(at);
-        let start = found.as_ref().map_or(usize::MAX, |found| found.start);
-        while let Some((marked, kind)) = mark
-            && marked <= start
-        {
-            let c = text[marked..].chars().next().expect("a character");
-            at = marked + c.len_utf8();
-            let to = mapping(text, language, kind, marked, c.into(), value(c));
-            // What the copy makes of it.
-            let copied = match c.is_ascii() && is_letter(c as u8, letters) {
-                true => (i32::from(c as u8 ^ 0x20) - c as i32) << 1,
-                false => 0,
-            };
-            if to != copied {
-                change(&mut edit, letters, [marked, at], c.into(), to);
-            }
-            mark = marks.next();
-            if marked == start {
-                continue 'found;
-            }
-        }
-        let Some(character) = found else { break };
-        at = character.end;
-        let to = mapping(text, language, kind, start, character.c, character.value);
-        if to != 0 {
-            change(&mut edit, letters, [start, at], character.c, to);
-            let to = mark.map_or(text.len(), |(marked, _)| marked);
-            let rest = &text.as_bytes()[..to];
-            if rest.get(at).is_some_and(|&byte| byte >= 0xC2) {
-                at = change_pairs(&mut edit, rest, at, kind);
-            }
-        }
-    }
-    if !edit.changed() {
-        return map_ascii(text, kind);
-    }
-    edit.copy_cased(text.len(), letters);
-    edit.finish()
 }
 
 #[cfg(test)]
@@ -339,7 +307,14 @@ mod tests {
                 kind => kind,
             };
             titled |= kind == Kind::Title;
-            let to = mapping(text, own(language), kind, at, c.into(), value(c));
+            let to = mapping(
+                text,
+                own(language),
+                kind,
+                at,
+                c.into(),
+                data::set(0).value(c),
+            );
             if to & 1 == 0 {
                 out.extend(char::from_u32((c as i32 + (to >> 1)) as u32));
             } else {
@@ -371,7 +346,7 @@ mod tests {
     fn each_mapping_is_what_the_rules_give() {
         let (mut own, mut conditional) = (Vec::new(), Vec::new());
         for c in (0..=0x10_FFFF).filter_map(char::from_u32) {
-            let value = value(c);
+            let value = data::set(0).value(c);
             if value != 0 {
                 check(&format!("{c}"));
                 check(&format!("aΑ{c}\u{316}{c} z"));
