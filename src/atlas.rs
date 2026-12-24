@@ -600,6 +600,8 @@ impl GlyphCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fit::Reference;
+    use crate::unicode::props::Script;
 
     fn picture(id: u64) -> Key {
         Key::Picture(id)
@@ -896,7 +898,7 @@ mod tests {
 
     /// A glyph key whose instance equals the inserted key's without being
     /// shared with it, made anew from the same face, finds the entry; one
-    /// of another glyph, size, phase, or face does not.
+    /// of another glyph, size, phase, face, or fit does not.
     #[test]
     fn finds_a_glyph_by_an_equal_instance_not_shared() {
         let faces = crate::test_fonts::bundled();
@@ -929,12 +931,15 @@ mod tests {
             fit,
             embedded,
         };
-        assert!(
-            cache
-                .find(&refit(Mode::Light(crate::fit::Reference::LATIN), false))
-                .is_none()
-        );
+        let (greek, latin) = (Reference::of(Script::Greek, 'α'), Reference::LATIN);
+        let [greek, latin] = [greek, latin].map(|by| refit(Mode::Light(by), false));
+        assert!(cache.find(&latin).is_none());
         assert!(cache.find(&refit(Mode::None, true)).is_none());
+        // Each reference fits another picture.
+        let fitted = insert(&mut cache, latin.clone(), Kind::Coverage, 8, 8);
+        assert!(fitted.is_some() && fitted != slot);
+        assert_eq!(cache.find(&latin), fitted);
+        assert!(cache.find(&greek).is_none());
     }
 
     /// A colour glyph's key finds the entry of an equal one, its instance

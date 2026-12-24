@@ -336,6 +336,21 @@ fn spans_of_two_sizes_share_a_line_and_baseline() {
 }
 
 #[test]
+fn a_run_tells_the_script_of_its_text() {
+    let mono = faces()[0].clone();
+    let text = "ab 1, αβ 2 \u{e000}";
+    let span = StyleSpan {
+        range: 0..text.len(),
+        style: style(&[&mono], MONO),
+    };
+    let cache = &mut ShapeCache::new();
+    let layout = ParagraphLayout::new(cache, text, &[span], &ParagraphStyle::default());
+    let scripts: Vec<_> = first(&layout).runs().map(|run| run.script).collect();
+    // What all scripts use takes that of the letters before it.
+    assert_eq!(scripts, [Script::Latin, Script::Greek]);
+}
+
+#[test]
 fn a_cluster_of_thousands_of_glyphs_is_as_wide_as_they_are() {
     // Leading Hangul consonants are one grapheme cluster, however many.
     let text = "\u{1100}".repeat(10_000);

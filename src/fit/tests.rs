@@ -459,6 +459,27 @@ fn a_reference_is_that_of_the_text_but_for_characters_all_scripts_use() {
 }
 
 #[test]
+fn a_scratch_fits_by_each_reference_as_a_fresh_one_does() {
+    let faces = crate::test_fonts::bundled();
+    let instance = || FaceInstance::new(faces[0].clone(), &[]);
+    // The face has no Han, so its zones move the letter for Latin alone.
+    let references = [Reference::LATIN, Reference::of(Script::Han, '一')];
+    let fit = |instance: &FaceInstance, by, scratch: &mut FaceScratch| {
+        let (x, mut out) = (instance.glyph('x').unwrap(), Vec::new());
+        instance
+            .fitted_outline(x, 13.0, Mode::Light(by), scratch, &mut out)
+            .unwrap();
+        out
+    };
+    let alone = references.map(|by| fit(&instance(), by, &mut FaceScratch::default()));
+    assert_ne!(alone[0], alone[1]);
+    let (used, mut scratch) = (instance(), FaceScratch::default());
+    for _ in 0..2 {
+        assert_eq!(references.map(|by| fit(&used, by, &mut scratch)), alone);
+    }
+}
+
+#[test]
 fn digits_give_latins_zones_in_a_face_without_its_letters() {
     // Digits 700 units tall, the round ones 10 more.
     let globals = Globals::new(1000, Vec::new());
