@@ -220,11 +220,11 @@ harfbuzz/test/api/fonts/NotoColorEmoji.subset.multiple_size_tables.ttf 0 default
 harfbuzz/test/api/fonts/NotoColorEmoji.subset.ttf 0 default 6
  064a335e
 harfbuzz/test/api/fonts/NotoNastaliqUrdu-Regular.ttf 0 default 1133
- e0f0b302 3cd78f13 18b2d8fa 3d50a20b 0474ea1a 57472048 a301436a d2a76df5
+ e0f0b302 3cd78f13 18b2d8fa 3d50a20b 44ea2add 57472048 a301436a d2a76df5
  efb5fb4c c23b3d60 cffbf53c cf65517c 39611c1c 61b37661 35368315 d41e01f2
  31ed7eac c390396f 87b13a86 78d90cf6 ed2684c3 30f26967 f6edff4a f1f6e987
- b738e90b fd7d2d5e b62addc6 7b90f041 dd02f68e 8dc5c59a 2e7e5458 8fcbfbdd
- ef1826d5 2380cf1e ba3a8690 378b1a8f
+ b738e90b fd7d2d5e b62addc6 7b90f041 dd02f68e b6ac2415 2e7e5458 8fcbfbdd
+ ef1826d5 2380cf1e ebab8a2e 378b1a8f
 harfbuzz/test/api/fonts/NotoSans-Bold.ttf 0 default 4664
  93a21c31 9226cfbe 08316f2e 60089e5a 0b16d251 278f4d6c 01ca86a5 ee8405cd
  33a87a4d 66c37a54 83b0de7d 956b06b0 85eb4b8b ed5733d0 472d61bb 78a3fd5b
@@ -1039,7 +1039,7 @@ harfbuzz/test/shape/data/aots/fonts/classdef2_font3.otf 0 default 100
 harfbuzz/test/shape/data/aots/fonts/classdef2_font4.otf 0 default 100
  964a6bdd dbd29460 cae56b58 362c364d
 harfbuzz/test/shape/data/aots/fonts/cmap0_font1.otf 0 default 100
- 0a0b220a 5bcbd15e 3c983eba f48e81e9
+ 05ece36d 4e37372e d6ba958b d198cac2
 harfbuzz/test/shape/data/aots/fonts/cmap10_font1.otf 0 default 100
  05ece36d 4e37372e d6ba958b d198cac2
 harfbuzz/test/shape/data/aots/fonts/cmap10_font2.otf 0 default 100
@@ -1049,7 +1049,7 @@ harfbuzz/test/shape/data/aots/fonts/cmap12_font1.otf 0 default 100
 harfbuzz/test/shape/data/aots/fonts/cmap14_font1.otf 0 default 100
  05ece36d 4e37372e d6ba958b d198cac2
 harfbuzz/test/shape/data/aots/fonts/cmap2_font1.otf 0 default 100
- b731972e 00f0d214 d6ba958b d198cac2
+ 05ece36d 4e37372e d6ba958b d198cac2
 harfbuzz/test/shape/data/aots/fonts/cmap4_font1.otf 0 default 100
  05ece36d 4e37372e d6ba958b d198cac2
 harfbuzz/test/shape/data/aots/fonts/cmap4_font2.otf 0 default 100
@@ -1463,7 +1463,7 @@ harfbuzz/test/shape/data/in-house/fonts/120745604aba737bce5ef73212c04de117b9fba3
 harfbuzz/test/shape/data/in-house/fonts/152825a19abd4a3094a41c9e4b4de5e2577dd1df.ttf 0 default 41
  3c127d70 de7ae1b6
 harfbuzz/test/shape/data/in-house/fonts/15dfc433a135a658b9f4b1a861b5cdd9658ccbb9.ttf 0 default 51
- b820ee29 8e151683
+ a5da3d13 8e151683
 harfbuzz/test/shape/data/in-house/fonts/165281ca0c268390f24200a0e73d399ae750c735.ttf 0 default 23
  0cf8bf5e
 harfbuzz/test/shape/data/in-house/fonts/1735326da89f0818cd8c51a0600e9789812c0f94.ttf 0 default 3
@@ -1939,7 +1939,7 @@ harfbuzz/test/shape/data/in-house/fonts/NotoSerifHK-subset.ttf 0 greatest 4
 harfbuzz/test/shape/data/in-house/fonts/NotoSerifHK-subset.ttf 0 least 4
  814662f8
 harfbuzz/test/shape/data/in-house/fonts/SimpArabicTest.ttf 0 default 172
- 3e5fdc37 2a1b4335 4b4e2c13 f9bff3b7 0eb0afe5 a7d7a8ad
+ 6ae836b6 3ec7d0d8 4c58220e f9bff3b7 0eb0afe5 a7d7a8ad
 harfbuzz/test/shape/data/in-house/fonts/TRAK.ttf 0 default 10
  11b09274
 harfbuzz/test/shape/data/in-house/fonts/TTC.ttc 0 default 6
@@ -1947,7 +1947,7 @@ harfbuzz/test/shape/data/in-house/fonts/TTC.ttc 0 default 6
 harfbuzz/test/shape/data/in-house/fonts/TTC.ttc 1 default 6
  cc7f4193
 harfbuzz/test/shape/data/in-house/fonts/TradArabicTest.ttf 0 default 255
- 251d3af8 a913982b 16183fbf 2223adcd c6ec0220 a8cafcb4 07b12af9 89675023
+ 251d3af8 ed55160a 10987581 2223adcd c6ec0220 a8cafcb4 07b12af9 89675023
 harfbuzz/test/shape/data/in-house/fonts/a014549f766436cf55b2ceb40e462038938ee899.ttf 0 default 5
  4f96aab4
 harfbuzz/test/shape/data/in-house/fonts/a02a7f0ad42c2922cb37ad1358c9df4eb81f1bca.ttf 0 default 495
@@ -2006,7 +2006,7 @@ harfbuzz/test/shape/data/in-house/fonts/ab40c89624a6104e5d0a2308e448a989302f515b
 harfbuzz/test/shape/data/in-house/fonts/ad01ab2ea1cb1a4d3a2783e2675112ef11ae6404.ttf 0 default 3
  0d2b5ea8
 harfbuzz/test/shape/data/in-house/fonts/af3086380b743099c54a3b11b96766039ea62fcd.ttf 0 default 7
- 7eade799
+ 9888ee00
 harfbuzz/test/shape/data/in-house/fonts/af85624080af5627fb050f570d148a62f04fda74.ttf 0 default 15
  7a0a10c5
 harfbuzz/test/shape/data/in-house/fonts/arabic-fallback-missing-component.ttf 0 default 10
@@ -3125,10 +3125,10 @@ noto/fonts/NotoSans/hinted/ttf/NotoSans-Regular.ttf 0 default 3884
  3aae4a54 f3bbfcbd c8406a44 06417db4 9914a9be d5c2c716 c5b7f1b9 c5f332f8
  070f12c8 e8c5a294
 noto/fonts/NotoSansAdlam/hinted/ttf/NotoSansAdlam-Regular.ttf 0 default 360
- 04f9fbe3 41247931 6a85b790 b99d1837 d1c4f127 176fd557 9bcccbc9 dbb4e9be
- 1efecc30 8bf1a5b4 039ef69d 6daa410a
+ 04f9fbe3 41247931 6a85b790 b99d1837 0496c135 c693b492 2db22803 6cb9330b
+ 9e2fb6fa 5424e742 039ef69d 6daa410a
 noto/fonts/NotoSansAdlamUnjoined/hinted/ttf/NotoSansAdlamUnjoined-Regular.ttf 0 default 154
- 5495617b b7952103 c7120f80 2ac06a53 ba6e2ff9
+ 5495617b 21fa970c cbc9dc9f e5b0dad9 975179e4
 noto/fonts/NotoSansAnatolianHieroglyphs/hinted/ttf/NotoSansAnatolianHieroglyphs-Regular.ttf 0 default 589
  3524e6df 0c4bc68f ba71993c 85ca6d0f f9b754b9 c358ed7e cea3d747 40509545
  54decea9 7ccb5f35 ea1f11ac 48a32290 495cb6c8 f0de1703 d0cdbc50 58136cd6
@@ -3141,9 +3141,9 @@ noto/fonts/NotoSansArabic/hinted/ttf/NotoSansArabic-Regular.ttf 0 default 1399
  6ee73a80 1d49e16b f411045b 7d15e1ea 5eae2bee 2f457783 6fe7454b c1b3a508
  7c4d3d98 894d8ee4 cebd1630 bc7d1b0a
 noto/fonts/NotoSansArmenian/hinted/ttf/NotoSansArmenian-Regular.ttf 0 default 108
- 2e361f89 1f588f09 ee42aebc 2e9aeeda
+ 2e361f89 1f588f09 ee42aebc 61fe6218
 noto/fonts/NotoSansAvestan/hinted/ttf/NotoSansAvestan-Regular.ttf 0 default 76
- 2fa4b878 8909525d 2ffaa290
+ 2fa4b878 8909525d 29b90cf0
 noto/fonts/NotoSansBalinese/hinted/ttf/NotoSansBalinese-Regular.ttf 0 default 354
  6663ba90 cf876a48 151c2e73 73a566f6 7a271693 db576736 648e64c1 7352fce7
  3b4e8477 ce555ad4 6cdfbe20 59f375d8
@@ -3156,8 +3156,8 @@ noto/fonts/NotoSansBassaVah/hinted/ttf/NotoSansBassaVah-Regular.ttf 0 default 49
 noto/fonts/NotoSansBatak/hinted/ttf/NotoSansBatak-Regular.ttf 0 default 89
  89a059df 12268e93 0a1da3f6
 noto/fonts/NotoSansBengali/hinted/ttf/NotoSansBengali-Regular.ttf 0 default 418
- 4cedcaf4 8b500b7f 22e2ef29 b98415b3 5863def5 39a67b83 4d086396 a342f678
- 4b867a43 79f34cf6 8b23d64b 624bea6b 470579e7 24515dca
+ 4cedcaf4 8b500b7f 22e2ef29 1225b640 836036a2 39a67b83 4d086396 a342f678
+ 4b867a43 79f34cf6 8b23d64b 624bea6b 7fb167dd 24515dca
 noto/fonts/NotoSansBhaiksuki/hinted/ttf/NotoSansBhaiksuki-Regular.ttf 0 default 863
  c41a2589 63d1aa13 f1508465 b657c1f8 853fc608 8d8725f5 7af9ab74 bdec599f
  6b5bb73f 9ae5a4f9 c2427744 cc2d232b 8e7cc3f9 105be530 73e4e821 333aff6e
@@ -3169,7 +3169,7 @@ noto/fonts/NotoSansBrahmi/hinted/ttf/NotoSansBrahmi-Regular.ttf 0 default 271
 noto/fonts/NotoSansBuginese/hinted/ttf/NotoSansBuginese-Regular.ttf 0 default 41
  49e6df85 65f30ed5
 noto/fonts/NotoSansBuhid/hinted/ttf/NotoSansBuhid-Regular.ttf 0 default 44
- ac79be2c 1f79ea07
+ ac79be2c 8a139a3d
 noto/fonts/NotoSansCanadianAboriginal/hinted/ttf/NotoSansCanadianAboriginal-Regular.ttf 0 default 748
  209ee988 aa0d0b7f 3594fade e40af5e6 a6f6672c 02cf7362 ce720931 e2727791
  787c3b53 01dad3a3 90b55eeb 71d25919 ef34f8cf 0803330a 22a309fa 8b42e823
@@ -3179,7 +3179,7 @@ noto/fonts/NotoSansCarian/hinted/ttf/NotoSansCarian-Regular.ttf 0 default 54
 noto/fonts/NotoSansCaucasianAlbanian/hinted/ttf/NotoSansCaucasianAlbanian-Regular.ttf 0 default 172
  7700f0be 4fb081e4 ddf0d2aa 1719d8a5 ced8745c ae025abc
 noto/fonts/NotoSansChakma/hinted/ttf/NotoSansChakma-Regular.ttf 0 default 256
- de3e05d1 a2053e80 1065c2f1 d74bd9a4 c9661e86 6e774679 775603b2 254aa560
+ 1e41b910 a2053e80 1065c2f1 d74bd9a4 c9661e86 6e774679 775603b2 254aa560
 noto/fonts/NotoSansCham/hinted/ttf/NotoSansCham-Regular.ttf 0 default 130
  b2eb9320 f72cea1f acb21bbc 088029a7 1551fded
 noto/fonts/NotoSansCherokee/hinted/ttf/NotoSansCherokee-Regular.ttf 0 default 273
@@ -3188,7 +3188,7 @@ noto/fonts/NotoSansCherokee/hinted/ttf/NotoSansCherokee-Regular.ttf 0 default 27
 noto/fonts/NotoSansChorasmian/hinted/ttf/NotoSansChorasmian-Regular.ttf 0 default 125
  88700f75 4e306c96 d57ddde7 e61ed700
 noto/fonts/NotoSansCoptic/hinted/ttf/NotoSansCoptic-Regular.ttf 0 default 242
- 212709a7 67d228ef 13fa00b3 728d4cfa 3ca09c7c 391e083f d2a6a495 6f1b615f
+ d65eb75e 67d228ef 13fa00b3 728d4cfa 3ca09c7c 659aedec d2a6a495 bc68f850
 noto/fonts/NotoSansCuneiform/hinted/ttf/NotoSansCuneiform-Regular.ttf 0 default 1239
  a6367435 0fc9030d 686bfcaa 34a10642 e653a88b 264d1d7c 53888c1b ff15f83d
  079d5e9c d9fd81e9 3c6840ef d56e1bf8 36569f61 d0a69da3 2fb74436 c04d97c7
@@ -3254,7 +3254,7 @@ noto/fonts/NotoSansEgyptianHieroglyphs/hinted/ttf/NotoSansEgyptianHieroglyphs-Re
  6195a1d3 4b9dfd36 ee9b1bf2 bc126a2f 628119c1 300055c9 2bffd94b a116675a
  fa110ef5 69e9285c
 noto/fonts/NotoSansElbasan/hinted/ttf/NotoSansElbasan-Regular.ttf 0 default 80
- c6075835 38a6a4ba a1b0d001
+ e7ef4289 98c79dac a1b0d001
 noto/fonts/NotoSansElymaic/hinted/ttf/NotoSansElymaic-Regular.ttf 0 default 46
  76f2ea24 3f50b8f6
 noto/fonts/NotoSansEthiopic/hinted/ttf/NotoSansEthiopic-Regular.ttf 0 default 594
@@ -3262,18 +3262,18 @@ noto/fonts/NotoSansEthiopic/hinted/ttf/NotoSansEthiopic-Regular.ttf 0 default 59
  cb01549b 4dae4c2d 5f60b3f8 2e7dbff3 e2ade8f5 389b1f4c baa9a5a2 2237e0de
  bdd5502a e38fa092 8cb829d2
 noto/fonts/NotoSansGeorgian/hinted/ttf/NotoSansGeorgian-Regular.ttf 0 default 225
- 07a127b8 00acbcdb 3d2d8345 6f4d388a c9cecc50 2eb27d09 6533c1ca 1e1e1726
+ 07a127b8 00acbcdb 3d2d8345 6f4d388a c9cecc50 94fe6e03 6533c1ca 1e1e1726
 noto/fonts/NotoSansGlagolitic/hinted/ttf/NotoSansGlagolitic-Regular.ttf 0 default 149
  17fa49f6 4a0b4eaf 86c400a0 b25d1682 f0c7f7b4
 noto/fonts/NotoSansGothic/hinted/ttf/NotoSansGothic-Regular.ttf 0 default 41
  86fe9148 dc4cd462
 noto/fonts/NotoSansGrantha/hinted/ttf/NotoSansGrantha-Regular.ttf 0 default 479
- 96e97923 fb1fb85c 4ae10bb3 2f2864b3 2a062db7 4905c2b9 02daa592 15770be5
- f54a1fe7 9e34ab11 43882a8b b45f6cc7 8e916b0f 07ede6d4 6f5d496e
+ 1e75c727 4e234555 4ae10bb3 e9f1239a 851857e9 edb9cabf 874a89ea 484dfc4e
+ 50813cef 3b7fe670 52445c24 74341b82 e5b155ad cc3a23c7 6f5d496e
 noto/fonts/NotoSansGujarati/hinted/ttf/NotoSansGujarati-Regular.ttf 0 default 780
  e1b5351e b6044d94 b826c8a0 0d2c7e3c 58134c06 2c0b46a9 332a8e52 23064eff
  0130eaf7 62fea6f5 e2d39a23 b5965140 f6747145 d03e82b7 3ef59877 32121657
- 572c1728 74761a87 1fe08a6c f7700b8c 1160eb84 c233f9bc 4155df69 4654f422
+ 572c1728 74761a87 1fe08a6c f7700b8c 1160eb84 c233f9bc f8f0c541 4654f422
  3f17907f
 noto/fonts/NotoSansGunjalaGondi/hinted/ttf/NotoSansGunjalaGondi-Regular.ttf 0 default 254
  3876c563 8410f906 4e3811ad fd5be812 3527a390 af28f376 58293e9f 136470f6
@@ -3281,13 +3281,13 @@ noto/fonts/NotoSansGurmukhi/hinted/ttf/NotoSansGurmukhi-Regular.ttf 0 default 28
  b8cf6945 f765d501 a74e7150 5c2cf51d a6ce8d1a 96b75b4f d8553dcb 8e660e96
  641af6b4
 noto/fonts/NotoSansHanifiRohingya/hinted/ttf/NotoSansHanifiRohingya-Regular.ttf 0 default 179
- 2a254129 55012df9 226579d4 78f739a7 53d6bac2 e190b078
+ d131cc3d 55012df9 226579d4 78f739a7 53d6bac2 e190b078
 noto/fonts/NotoSansHanunoo/hinted/ttf/NotoSansHanunoo-Regular.ttf 0 default 48
  260556f4 e3a385af
 noto/fonts/NotoSansHatran/hinted/ttf/NotoSansHatran-Regular.ttf 0 default 32
  6f50cf03
 noto/fonts/NotoSansHebrew/hinted/ttf/NotoSansHebrew-Regular.ttf 0 default 151
- a4446e66 466479dc dbbae74f 543a0dd4 d16e2feb
+ a4446e66 466479dc dbbae74f 328b8c4f d16e2feb
 noto/fonts/NotoSansImperialAramaic/hinted/ttf/NotoSansImperialAramaic-Regular.ttf 0 default 36
  68a2a635 973e43b0
 noto/fonts/NotoSansIndicSiyaqNumbers/hinted/ttf/NotoSansIndicSiyaqNumbers-Regular.ttf 0 default 95
@@ -3309,20 +3309,20 @@ noto/fonts/NotoSansKannada/hinted/ttf/NotoSansKannada-Regular.ttf 0 default 657
 noto/fonts/NotoSansKawi/hinted/ttf/NotoSansKawi-Regular.ttf 0 default 158
  acd4bea6 1ec3a2f8 138667ae 4630d42f bbf8b793
 noto/fonts/NotoSansKayahLi/hinted/ttf/NotoSansKayahLi-Regular.ttf 0 default 60
- ad05ae2b 064bf4d4
+ d3d5fd7a 064bf4d4
 noto/fonts/NotoSansKharoshthi/hinted/ttf/NotoSansKharoshthi-Regular.ttf 0 default 155
  15210fa3 357d1642 4f93447a ba13c6fd a01f750a
 noto/fonts/NotoSansKhmer/hinted/ttf/NotoSansKhmer-Regular.ttf 0 default 363
- 578fc448 2bd4727c 76fa8bb6 5bd4c9e4 5351d911 35ea5680 74d4de03 5a178867
- 48721922 ad02a1f0 4ef2f0c7 de3aa93a
+ 01b1b32f 2bd4727c 76fa8bb6 5bd4c9e4 5351d911 35ea5680 74d4de03 5a178867
+ 48721922 ad02a1f0 4ef2f0c7 4e426a82
 noto/fonts/NotoSansKhojki/hinted/ttf/NotoSansKhojki-Regular.ttf 0 default 182
- e348b18e 89e56013 b6cb3df6 adb533da 4ef95982 9d0d55d4
+ 47d50b92 f41698b0 6e067a42 318d6924 8df7a64c 7914aff2
 noto/fonts/NotoSansKhudawadi/hinted/ttf/NotoSansKhudawadi-Regular.ttf 0 default 110
  cf273e31 b5b289db 47937342 11ac59c2
 noto/fonts/NotoSansLao/hinted/ttf/NotoSansLao-Regular.ttf 0 default 134
  987e2777 e0f6f00f 0d9ff578 830035f7 9c7f15ba
 noto/fonts/NotoSansLaoLooped/hinted/ttf/NotoSansLaoLooped-Regular.ttf 0 default 183
- acd6a606 5045e4a6 ae04b94a fd5fb288 2d141a01 8f765329
+ acd6a606 5045e4a6 ae04b94a fd5fb288 71e5f5dd 73380aac
 noto/fonts/NotoSansLepcha/hinted/ttf/NotoSansLepcha-Regular.ttf 0 default 137
  2486ca7a 2850fb95 5eda2657 6e6a737b 584b2488
 noto/fonts/NotoSansLimbu/hinted/ttf/NotoSansLimbu-Regular.ttf 0 default 79
@@ -3345,9 +3345,9 @@ noto/fonts/NotoSansMalayalam/hinted/ttf/NotoSansMalayalam-Regular.ttf 0 default 
  fc9909ab f1288ea3 fec0fe1d 7266015f 6b5a41de 8614e29c 9373f13c 2c26c6e7
  c3871b44 f70f4e16 89f05834 aca2b25d
 noto/fonts/NotoSansMandaic/hinted/ttf/NotoSansMandaic-Regular.ttf 0 default 135
- e60206f1 2fef890f c29ca6ee 57b27d5b eb51e219
+ c4874746 2fef890f c29ca6ee 0a3ed926 0294f3af
 noto/fonts/NotoSansManichaean/hinted/ttf/NotoSansManichaean-Regular.ttf 0 default 154
- 5550e586 5fa67d51 941f2fc1 1128c00b 6aa1ac88
+ 9458b4c2 6b94607c 335e614d 54a6d715 57eda03c
 noto/fonts/NotoSansMarchen/hinted/ttf/NotoSansMarchen-Regular.ttf 0 default 748
  7a58a139 9b59550f 98541e08 99ded7ab 4a713197 a290e064 0bb0208a a9d25806
  d77662f1 6379f943 966b33f1 439bb69a 8c613930 ac40693b 13b685cd f733e3a5
@@ -3394,7 +3394,7 @@ noto/fonts/NotoSansMongolian/hinted/ttf/NotoSansMongolian-Regular.ttf 0 default 
  7b4e650c d69def53 04d73153 ef3bcea7 ba910df2 03a494f0 7b4bbc0d e4cccf78
  bc746490 8ecf4744 86d674f0 bdaf1be1 5fd73bdf 4ca60c1b 591baba0 3c6c183c
  ee8ae0f0 f82d6b05 f5d1aa0a 75f5c1f2 f1e95004 45367fc0 59dda1c2 aa78df0b
- 225c2296 82279077 6d9814a1 028c1d6c 1e8264ac 65e5b5ac 8673d625 59a08fd1
+ 225c2296 82279077 6d9814a1 028c1d6c fc64fca7 65e5b5ac 8673d625 59a08fd1
  ffb15d4f f56862a5 cc5c71eb 160a342c d637ab5b 997a1382 2795fdff 8aeb2654
  c1acf9aa 8c54b76a b086fd79 eee6ccd3 255cf659 2022c71b 3538f66b cb7dbecc
  426ea5cb 2c6e25ba 50d7f4ff 6425d6ea f7bbeb0b 2034da86 d9f589e6 1d399dc5
@@ -3425,23 +3425,23 @@ noto/fonts/NotoSansMono/hinted/ttf/NotoSansMono-Regular.ttf 0 default 3923
 noto/fonts/NotoSansMro/hinted/ttf/NotoSansMro-Regular.ttf 0 default 48
  80017df5 14d8f703
 noto/fonts/NotoSansMultani/hinted/ttf/NotoSansMultani-Regular.ttf 0 default 53
- 9646b28e c294e2b4
+ 993de550 17f78e5e
 noto/fonts/NotoSansMyanmar/hinted/ttf/NotoSansMyanmar-Regular.ttf 0 default 620
  e49ed806 93034319 fb7490f3 821214db 727e7e34 2633ec47 4e210c62 45d48e9b
- 0a8ce806 20dcc5e0 d4d901d9 a768417d b8fccd4e 61f5a7ce e5288763 7c64928e
- d43b8e15 6235dc20 23f3a205 eaeb6960
+ 0a8ce806 20dcc5e0 d4d901d9 a768417d 9183e704 61f5a7ce e5288763 7c64928e
+ d43b8e15 6235dc20 23f3a205 36aa0b35
 noto/fonts/NotoSansNKo/hinted/ttf/NotoSansNKo-Regular.ttf 0 default 184
- f87e2e9f 9e898bc4 d452aa83 52c11e92 73ac80ab 3f8dc817
+ d0109146 9e898bc4 d452aa83 52c11e92 73ac80ab 33a9e3bf
 noto/fonts/NotoSansNKoUnjoined/hinted/ttf/NotoSansNKoUnjoined-Regular.ttf 0 default 85
- 3e82431d 6695d244 cc3742d6
+ 171cfa9e 6695d244 0bcd9235
 noto/fonts/NotoSansNabataean/hinted/ttf/NotoSansNabataean-Regular.ttf 0 default 45
  cc7f2be1 31103cdf
 noto/fonts/NotoSansNagMundari/hinted/ttf/NotoSansNagMundari-Regular.ttf 0 default 66
  b789f684 983882f5 27190dea
 noto/fonts/NotoSansNandinagari/hinted/ttf/NotoSansNandinagari-Regular.ttf 0 default 677
- 1b6babaf 0df193e1 def50088 85ffd2eb 89294d8c 8c4378a9 74b9cd27 68663371
- 597f4dc3 02c656ec 3ba0e115 7817b73c 792347c5 8f825de0 b9b12671 d6a57212
- 99439d43 c26e8275 f3fa668f e6d032ee f2dd35fb 905fdfd1
+ 1d071e84 f757875c 9a6f0275 ec0eed89 3d8b768d b16188a2 56e48853 50fd6c21
+ 5c53fa88 acb52fda 55c63f4c f581765d 06152bd2 ba1e653d 2fb725f4 66af13b1
+ 99439d43 2fe909de 9d38e7df e6d032ee f2dd35fb 41511c10
 noto/fonts/NotoSansNewTaiLue/hinted/ttf/NotoSansNewTaiLue-Regular.ttf 0 default 110
  b4d02927 cce9818e 785bf0c2 0218adf9
 noto/fonts/NotoSansNewa/hinted/ttf/NotoSansNewa-Regular.ttf 0 default 614
@@ -3477,7 +3477,7 @@ noto/fonts/NotoSansOriya/hinted/ttf/NotoSansOriya-Regular.ttf 0 default 627
  11e3f7ce 8964240e 34672121 08fa47b6 978f07b0 5bdd59ce 9628c380 e251615d
  9f1d797a 28eb6fcd ef986bc5 b94478b2
 noto/fonts/NotoSansOsage/hinted/ttf/NotoSansOsage-Regular.ttf 0 default 82
- 88327849 3b43600f 1964a647
+ e1570497 3b43600f 1964a647
 noto/fonts/NotoSansOsmanya/hinted/ttf/NotoSansOsmanya-Regular.ttf 0 default 45
  66943d69 71f1971b
 noto/fonts/NotoSansPahawhHmong/hinted/ttf/NotoSansPahawhHmong-Regular.ttf 0 default 135
@@ -3492,7 +3492,7 @@ noto/fonts/NotoSansPhagsPa/hinted/ttf/NotoSansPhagsPa-Regular.ttf 0 default 385
 noto/fonts/NotoSansPhoenician/hinted/ttf/NotoSansPhoenician-Regular.ttf 0 default 34
  f626b68c 110fd16e
 noto/fonts/NotoSansPsalterPahlavi/hinted/ttf/NotoSansPsalterPahlavi-Regular.ttf 0 default 98
- 7bbb7b42 7085b6a1 67f6325a dd0187bd
+ e0bb6682 bf7e68b5 55a4d65c 2684022f
 noto/fonts/NotoSansRejang/hinted/ttf/NotoSansRejang-Regular.ttf 0 default 46
  1cd7647c 7455c5ef
 noto/fonts/NotoSansRunic/hinted/ttf/NotoSansRunic-Regular.ttf 0 default 96
@@ -3661,19 +3661,19 @@ noto/fonts/NotoSansSinhala/hinted/ttf/NotoSansSinhala-Regular.ttf 0 default 371
  ddeef9e7 fef1e033 3dede3d3 fa6f3290 92bee289 e8f5c175 51a8e619 d125f2f0
  3f342bbc faf311f1 c6a37bf8 d7f2ae54
 noto/fonts/NotoSansSogdian/hinted/ttf/NotoSansSogdian-Regular.ttf 0 default 345
- 5ab3911f 5ab07bdd eee36d3d 96736e17 2d51a6e0 bfe10f89 3172c397 cc1261fd
- 419b1247 c2693a74 dff21440
+ a4007365 d7dbf06e 9a6c8d27 b9b0c021 673e1aac bfe10f89 cb6d3739 d351c350
+ 27c54da6 a1bc4168 dff21440
 noto/fonts/NotoSansSoraSompeng/hinted/ttf/NotoSansSoraSompeng-Regular.ttf 0 default 42
  77ea0cdb 81963a6a
 noto/fonts/NotoSansSoyombo/hinted/ttf/NotoSansSoyombo-Regular.ttf 0 default 323
  48b9d8cf aa5915c5 9ea1fb37 93d3db9b 58c85fce 87b91fd3 26e8b270 a547538f
  10066c14 7b4a48a3 57ea9173
 noto/fonts/NotoSansSundanese/hinted/ttf/NotoSansSundanese-Regular.ttf 0 default 89
- ee905bb3 2e7a0927 3b9d77d4
+ 34e3fe63 2e7a0927 3b9d77d4
 noto/fonts/NotoSansSunuwar/hinted/ttf/NotoSansSunuwar-Regular.ttf 0 default 85
  2603f647 0044d5d0 97e1b077
 noto/fonts/NotoSansSylotiNagri/hinted/ttf/NotoSansSylotiNagri-Regular.ttf 0 default 87
- 8bb03e0b 0fe02825 64d0a52e
+ 9c2fc326 017bbcbe f2190adc
 noto/fonts/NotoSansSymbols/hinted/ttf/NotoSansSymbols-Regular.ttf 0 default 846
  8beb8f76 f98414e0 a9f9cafc 1d776e48 3e7fe8dc 157bcd8f 1d344553 5a6a4413
  92cfff4a 1797a0bc 7369dcc2 5c61f09d dfa9dc98 80d0b303 7eabce3d 52572629
@@ -3692,13 +3692,13 @@ noto/fonts/NotoSansSymbols2/hinted/ttf/NotoSansSymbols2-Regular.ttf 0 default 26
  85e2a0ab d77eb7b8 3b6f20c0 574df3c7 177a50dc add9a73e c104e08d 85facca0
  b70d4e0c 28704c9e 44af6d25 9fd7b579
 noto/fonts/NotoSansSyriac/hinted/ttf/NotoSansSyriac-Regular.ttf 0 default 288
- def431d2 2c3bcd2a 8d934293 4db8c6e3 e27ec248 271b4056 326a89d1 4b2ec9a5
- e54c43ce
+ 9751b234 e6bb74c9 5eab4732 55ac84c5 6f2cd0c6 01786701 326a89d1 3cfd3508
+ 695d7b40
 noto/fonts/NotoSansSyriacEastern/hinted/ttf/NotoSansSyriacEastern-Regular.ttf 0 default 284
- 64d76276 e735fd7f 5cbab583 c77037d6 17ebd083 aa97f69f 87a6867d f9129940
+ 0ae9923a 5560ba17 613f02e3 e3f32e28 c75f5cc3 bbe05790 4aa8acc7 3d8dc4fb
  ccb87e38
 noto/fonts/NotoSansSyriacWestern/hinted/ttf/NotoSansSyriacWestern-Regular.ttf 0 default 315
- f3421f11 80b29645 08999830 7a1c6a3e deb1c0d0 8144bb27 752b7f7e becd7133
+ 7b154b25 75ebc110 ecb4a44a f7688d89 4a3789e1 57b01a5a 752b7f7e 0877b038
  813ff3e8 ba401649
 noto/fonts/NotoSansTagalog/hinted/ttf/NotoSansTagalog-Regular.ttf 0 default 35
  78d483b9 8de269e7
@@ -3712,7 +3712,7 @@ noto/fonts/NotoSansTaiTham/hinted/ttf/NotoSansTaiTham-Regular.ttf 0 default 824
  cb33ef25 dc98446b af7ca509 fcf21084 fa36a21c 8a7ee132 2eb0faa8 7420d92b
  dce5b54a 54fa3c09
 noto/fonts/NotoSansTaiViet/hinted/ttf/NotoSansTaiViet-Regular.ttf 0 default 81
- 6eda95c5 47041b33 3d65926e
+ 6eda95c5 47041b33 8f4674fc
 noto/fonts/NotoSansTakri/hinted/ttf/NotoSansTakri-Regular.ttf 0 default 97
  9dcedacf f6320d76 264ad8e7 1d567d9c
 noto/fonts/NotoSansTamil/hinted/ttf/NotoSansTamil-Regular.ttf 0 default 244
@@ -3731,9 +3731,9 @@ noto/fonts/NotoSansTest/hinted/ttf/NotoSansTest-Regular.ttf 0 default 4
 noto/fonts/NotoSansThaana/hinted/ttf/NotoSansThaana-Regular.ttf 0 default 108
  1f97deb9 f2e1fc61 909bdd72 0dd4572d
 noto/fonts/NotoSansThai/hinted/ttf/NotoSansThai-Regular.ttf 0 default 140
- 86a1db7b 9db987ce 52c0e778 428ebaf0 56a3b88a
+ d70a2faf 9db987ce 52c0e778 428ebaf0 56a3b88a
 noto/fonts/NotoSansThaiLooped/hinted/ttf/NotoSansThaiLooped-Regular.ttf 0 default 200
- 8d4d633e 50b8acb8 987e6173 8a0280df d18b95a7 44483eb7 2b4b85ea
+ 8d4d633e 50b8acb8 de3785c8 8a0280df bef4f39e 44483eb7 2b4b85ea
 noto/fonts/NotoSansTifinagh/hinted/ttf/NotoSansTifinagh-Regular.ttf 0 default 275
  a1d852cb 8285e41a 11a7c20e 2158a4ef 467a85cd 9237c183 43967f3f b5a86511
  6e2ce6b0
@@ -3811,7 +3811,7 @@ noto/fonts/NotoSerif/hinted/ttf/NotoSerif-Regular.ttf 0 default 3830
 noto/fonts/NotoSerifAhom/hinted/ttf/NotoSerifAhom-Regular.ttf 0 default 83
  4f431e6b 1fcaa46b 4e3034f2
 noto/fonts/NotoSerifArmenian/hinted/ttf/NotoSerifArmenian-Regular.ttf 0 default 108
- d91a8d1c 470c7a41 39839df2 cc386a4b
+ d91a8d1c 470c7a41 39839df2 be7125f5
 noto/fonts/NotoSerifBalinese/hinted/ttf/NotoSerifBalinese-Regular.ttf 0 default 223
  aa69b682 fe5b1008 d8709c2b 3fc15ef8 14adff88 6df72b7f 60c1b1bc
 noto/fonts/NotoSerifBengali/hinted/ttf/NotoSerifBengali-Regular.ttf 0 default 714
@@ -3848,13 +3848,13 @@ noto/fonts/NotoSerifDogra/hinted/ttf/NotoSerifDogra-Regular.ttf 0 default 143
  18abc665 f41dce97 a85b528a fff37086 254c5cd0
 noto/fonts/NotoSerifEthiopic/hinted/ttf/NotoSerifEthiopic-Regular.ttf 0 default 594
  2a3933ec a2807b8b 2afe28cb e305a3b1 9ab6d1d2 0199d0c6 ce51ee5b d1f3549b
- e4e8faf4 c2d67d58 02c2e3c0 d4a665f7 6f1b1d10 5d10a6c8 19e55ad1 369e7b07
+ e4e8faf4 c2d67d58 02c2e3c0 d4a665f7 6f1b1d10 5d10a6c8 c0044273 369e7b07
  d9515d13 002ac138 7567f8f1
 noto/fonts/NotoSerifGeorgian/hinted/ttf/NotoSerifGeorgian-Regular.ttf 0 default 225
- 061dc576 0b0ae195 d0421c55 b7ddd784 956de00b 479552b6 3b9b9229 9e98e248
+ 061dc576 0b0ae195 d0421c55 b7ddd784 956de00b c46ea415 3b9b9229 9e98e248
 noto/fonts/NotoSerifGrantha/hinted/ttf/NotoSerifGrantha-Regular.ttf 0 default 479
- 4e10c662 ceaa1e67 3de6b288 b3e08e60 dcfa695c 03abbefc b3c7229a 7fffcb9c
- 2746f028 b6366341 2ca64adb 76bc97fe 1c51e639 fd84d858 21fbbd4d
+ cf31b108 71ef7b69 3de6b288 39710abd dcfa695c 5ebd20ad f84f322e 82c7a410
+ 4fd71d31 a0e454a4 6c1e50c9 5f963a6d b90f57eb c74d3f24 eb8ec4bc
 noto/fonts/NotoSerifGujarati/hinted/ttf/NotoSerifGujarati-Regular.ttf 0 default 456
  a15ee4e0 846e0d19 e7f2ed78 e7e66011 a49bd483 8831f2a9 87de0076 aec654f0
  05048773 c5f37c65 fb6e695e 5cc7faa3 73683b34 4fd27942 56713ed1
@@ -3862,7 +3862,7 @@ noto/fonts/NotoSerifGurmukhi/hinted/ttf/NotoSerifGurmukhi-Regular.ttf 0 default 
  f4c5b8c5 8d7f3772 f1668053 742de606 06b0ce22 7c4485ff f8c86322 414c0322
  cc2acf87 0450eebb
 noto/fonts/NotoSerifHebrew/hinted/ttf/NotoSerifHebrew-Regular.ttf 0 default 153
- 019b1aa6 5034c7cd 88411160 63d596c8 17b50a75
+ bc3e189f 5034c7cd 88411160 63d596c8 17b50a75
 noto/fonts/NotoSerifHentaigana/hinted/ttf/NotoSerifHentaigana-Regular.ttf 0 default 470
  899477d0 9a325193 5924caa3 2fd34dc6 c8a03462 51e42b3e cc7c433d 3f873220
  5c5c5f13 c2f4ecb7 9ad93a16 310c9a28 4bb9649d 594ae7f2 fd1376d9
@@ -3922,20 +3922,20 @@ noto/fonts/NotoSerifKhojki/hinted/ttf/NotoSerifKhojki-Regular.ttf 0 default 397
  2457d9d9 3b853cac 650911af 5088f7d3 1697f386 c3d42704 d4ffcd08 e6d7e5d5
  dc2a0c09 b1c5ed56 63969fae db6eb577 acb45abe
 noto/fonts/NotoSerifLao/hinted/ttf/NotoSerifLao-Regular.ttf 0 default 135
- b0955b2d 9a1199a0 4e6410c3 03fe7779 7a99327d
+ 0befcb63 9a1199a0 4e6410c3 03fe7779 7a99327d
 noto/fonts/NotoSerifMakasar/hinted/ttf/NotoSerifMakasar-Regular.ttf 0 default 31
  5e081d7f
 noto/fonts/NotoSerifMalayalam/hinted/ttf/NotoSerifMalayalam-Regular.ttf 0 default 355
  f13ccaea 92dc01ad 640e670c 72d8d90a 719d5acf f46053d6 642b242d b8847da1
  59d1c652 5b2d6a6e 5bc94cf8 5c56babf
 noto/fonts/NotoSerifMyanmar/hinted/ttf/NotoSerifMyanmar-Regular.ttf 0 default 751
- de79f9fc 827764b8 83a3bec5 ec8052d4 14963dee a36e55c6 d7da4736 cea85de6
+ 149c1715 827764b8 83a3bec5 ec8052d4 14963dee a36e55c6 d7da4736 cea85de6
  efce699a c06c7525 3bd52911 0e6179d5 fe26c656 3964391f 98ab292c 9528e633
- f4cd66f6 1c7ccade 5041f684 0cb6eede 96fe90fd ac32afb1 9966257b de0fd5ab
+ f4cd66f6 1c7ccade 5041f684 0cb6eede 96fe90fd f5afb516 9966257b de0fd5ab
 noto/fonts/NotoSerifNPHmong/hinted/ttf/NotoSerifNPHmong-Regular.ttf 0 default 77
  b8b4f791 c1c230a3 da5457bf
 noto/fonts/NotoSerifOldUyghur/hinted/ttf/NotoSerifOldUyghur-Regular.ttf 0 default 132
- bf93cc5a b33e7ef8 6a67694e 97c00df7 ffadcffd
+ af598fba 7945d98c 5262e291 ad04a30e a7a160ac
 noto/fonts/NotoSerifOriya/hinted/ttf/NotoSerifOriya-Regular.ttf 0 default 690
  c9db52a6 c08d0e96 10c8e1d9 01f2ca9f 6cf7f5a1 3b2d5305 6b365046 59a39304
  e520f847 50953690 e5408142 8deb5def a08c6c07 6756ebc8 5a715730 e458ab7e
@@ -3984,7 +3984,7 @@ noto/fonts/NotoSerifTelugu/hinted/ttf/NotoSerifTelugu-Regular.ttf 0 default 743
 noto/fonts/NotoSerifTest/hinted/ttf/NotoSerifTest-Regular.ttf 0 default 3
  49649ab9
 noto/fonts/NotoSerifThai/hinted/ttf/NotoSerifThai-Regular.ttf 0 default 140
- f25ffba3 abd5394b 1cd5f68a 0bae7a0a 60726e10
+ f25ffba3 abd5394b cc617946 0bae7a0a 60726e10
 noto/fonts/NotoSerifTibetan/hinted/ttf/NotoSerifTibetan-Regular.ttf 0 default 1895
  8de2ebb9 c4cbc641 be7034c4 9a222400 e4f0995d d5cccd81 0371f5e4 fecc2e4e
  ca9f3950 9b70916f bfc21e8c 470c0f4c b1d53ce8 e0c7481e 241b09b7 11bcd3e4
@@ -4001,7 +4001,7 @@ noto/fonts/NotoSerifToto/hinted/ttf/NotoSerifToto-Regular.ttf 0 default 40
 noto/fonts/NotoSerifVithkuqi/hinted/ttf/NotoSerifVithkuqi-Regular.ttf 0 default 103
  c7dc5428 6aa9dbc9 077aa318 0d847e97
 noto/fonts/NotoSerifYezidi/hinted/ttf/NotoSerifYezidi-Regular.ttf 0 default 57
- 2565efde 6e53e869
+ 2565efde 4b6efe08
 noto/fonts/NotoTraditionalNushu/hinted/ttf/NotoTraditionalNushu-Regular.ttf 0 default 445
  b9415898 893a28d3 d94704ae 166aea2e ba0afbba f417c0b5 754c2659 b75be4c3
  0e41ff6c 8a34d1ab b03b2482 ec62a480 9dc3e82d 2819c6de

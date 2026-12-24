@@ -709,7 +709,8 @@ Outline analysis works in two stages:
   are those that the ttfautohint manual (1.8.4) lists for FreeType's
   autofitter, without its clusters and its subscript, superscript, and
   Khmer-symbol styles, plus FæType's own CJK set. In a face without Latin
-  letters, the digits measure Latin's zones.
+  letters, the digits measure Latin's zones, and in one without digits either,
+  the first of the other scripts that it has.
   Symbol faces, those whose best `cmap` subtable is 3/0 without a
   [font page](#cmap-characters-to-glyphs), have no reference characters.
 - **Per glyph:** it finds the outline's nearly horizontal stretches (segments),

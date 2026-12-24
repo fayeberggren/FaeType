@@ -8,7 +8,7 @@
 //! FreeType selects by code point ranges rather than script, are not
 //! listed. CJK, which that manual does not cover, has its own: the top
 //! and bottom of ideographs with horizontal strokes at their extremes. So do
-//! the digits of a face without Latin letters.
+//! the digits, for a face without Latin letters.
 
 use super::super::unicode::props::Script;
 
@@ -37,46 +37,15 @@ const fn zone(top: bool, flat_only: bool, characters: &'static str) -> Zone {
 }
 
 /// The places in [`REFERENCES`] of the characters that more than a script
-/// chooses: what [`Reference::of`](super::Reference::of) falls back to, and
-/// what it falls back to in a face without Latin letters.
-pub const KHUTSURI: u8 = 0;
-pub const DIGITS: u8 = 1;
-pub const LATIN: u8 = 2;
+/// chooses: what [`Reference::of`](super::Reference::of) falls back to. Those
+/// after it stand in for it, in their order, in a face without Latin letters.
+pub const LATIN: u8 = 0;
+pub const KHUTSURI: u8 = 2;
 
 /// The reference characters that a [`Reference`](super::Reference) holds the
 /// place of, as the file of a shared strike does: another order needs another
 /// `shared::strike::FORMAT`.
 pub const REFERENCES: &[Characters] = &[
-    // Georgian Khutsuri.
-    Characters {
-        scripts: &[],
-        standard: "ႶႱⴙ",
-        zones: &[
-            // Top of Asomtavruli letters.
-            zone(true, false, "ႱႧႹႼႤႥႳႺ"),
-            // Bottom of Asomtavruli letters.
-            zone(false, false, "ႤႥႧႨႦႱႪႫ"),
-            // Top of Nuskhuri letters.
-            zone(true, false, "ⴁⴗⴂⴄⴅⴇⴔⴖ"),
-            // Bottom of Nuskhuri letters.
-            zone(false, false, "ⴈⴌⴖⴎⴃⴆⴋⴢ"),
-            // Top of ascender Nuskhuri letters.
-            zone(true, false, "ⴐⴑⴓⴕⴙⴛⴡⴣ"),
-            // Bottom of Nuskhuri descender letters.
-            zone(false, false, "ⴄⴅⴔⴕⴁⴂⴘⴝ"),
-        ],
-    },
-    // Digits.
-    Characters {
-        scripts: &[],
-        standard: "0",
-        zones: &[
-            // Top of digits.
-            zone(true, false, "0123456789"),
-            // Bottom of digits.
-            zone(false, false, "0123456789"),
-        ],
-    },
     // Latin.
     Characters {
         scripts: &[],
@@ -94,6 +63,36 @@ pub const REFERENCES: &[Characters] = &[
             zone(false, false, "nrxzoesc"),
             // Bottom of descenders of small letters.
             zone(false, false, "pqgjy"),
+        ],
+    },
+    // Digits.
+    Characters {
+        scripts: &[],
+        standard: "0",
+        zones: &[
+            // Top of digits.
+            zone(true, false, "0123456789"),
+            // Bottom of digits.
+            zone(false, false, "0123456789"),
+        ],
+    },
+    // Georgian Khutsuri.
+    Characters {
+        scripts: &[],
+        standard: "ႶႱⴙ",
+        zones: &[
+            // Top of Asomtavruli letters.
+            zone(true, false, "ႱႧႹႼႤႥႳႺ"),
+            // Bottom of Asomtavruli letters.
+            zone(false, false, "ႤႥႧႨႦႱႪႫ"),
+            // Top of Nuskhuri letters.
+            zone(true, false, "ⴁⴗⴂⴄⴅⴇⴔⴖ"),
+            // Bottom of Nuskhuri letters.
+            zone(false, false, "ⴈⴌⴖⴎⴃⴆⴋⴢ"),
+            // Top of ascender Nuskhuri letters.
+            zone(true, false, "ⴐⴑⴓⴕⴙⴛⴡⴣ"),
+            // Bottom of Nuskhuri descender letters.
+            zone(false, false, "ⴄⴅⴔⴕⴁⴂⴘⴝ"),
         ],
     },
     // Adlam.

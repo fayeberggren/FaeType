@@ -13,7 +13,7 @@ use super::super::unicode::props::{self, Script};
 use super::autofit;
 use super::blues::{self, Blues};
 use super::points::{Points, next, previous};
-use super::scripts::{self, Characters, DIGITS, KHUTSURI, LATIN, REFERENCES};
+use super::scripts::{self, Characters, KHUTSURI, LATIN, REFERENCES};
 use super::{Scratch, round};
 
 /// A blue zone in font units: a top zone's overshoot lies at or above its
@@ -229,25 +229,37 @@ impl Globals {
     /// The style that `reference` gives, measured with `scratch` on the first
     /// call, and without zones where the face has none of its characters:
     /// `load` reads the points of a character's glyph in font units at the
-    /// instance, `false` without one. The digits stand in for Latin letters
-    /// that the face lacks. O(r) for r references measured, and once for each
-    /// O(Σ (l_c + p_c log p_c)) for its characters' loads l_c and points p_c.
+    /// instance, `false` without one. In a face without Latin letters, its
+    /// digits give Latin's zones, else the first other listed script that it
+    /// has, so that its punctuation, and a script without reference characters,
+    /// still stand on common heights. O(r) for r references measured, and once
+    /// for each O(Σ (l_c + p_c log p_c)) for its characters' loads l_c and
+    /// points p_c, and O(R) loads more for all R references in such a face.
     pub fn style(
         &self,
         reference: Reference,
         scratch: &mut Scratch,
         load: &mut dyn FnMut(char, &mut Points) -> bool,
     ) -> &Style {
-        let mut measured = |place: u8| {
-            let characters = &REFERENCES[usize::from(place)];
-            measure(characters, self.units_per_em, scratch, load)
-        };
         let mut styles = &self.styles;
         loop {
             let (of, style, rest) = &**styles.0.get_or_init(|| {
-                let mut style = measured(reference.0);
-                if reference == Reference::LATIN && style.zones.is_empty() {
-                    style = measured(DIGITS);
+                let characters = &REFERENCES[usize::from(reference.0)];
+                let mut style = measure(characters, self.units_per_em, scratch, load);
+                if reference == Reference::LATIN {
+                    for other in &REFERENCES[usize::from(LATIN) + 1..] {
+                        if !style.zones.is_empty() {
+                            break;
+                        }
+                        // The few characters of its stem tell whether the face
+                        // has the script.
+                        let mut stem = other.standard.chars();
+                        if stem.any(|c| load(c, &mut scratch.points)) {
+                            let other = measure(other, self.units_per_em, scratch, load);
+                            style.zones = other.zones;
+                            style.standard = style.standard.or(other.standard);
+                        }
+                    }
                 }
                 Box::new((reference, style, Styles::default()))
             });

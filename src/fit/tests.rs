@@ -480,23 +480,33 @@ fn a_scratch_fits_by_each_reference_as_a_fresh_one_does() {
 }
 
 #[test]
-fn digits_give_latins_zones_in_a_face_without_its_letters() {
-    // Digits 700 units tall, the round ones 10 more.
-    let globals = Globals::new(1000, Vec::new());
-    let mut load = |c: char, points: &mut Points| {
-        let high = if "1457".contains(c) { 700.0 } else { 710.0 };
-        points.load(&rectangles(&[(0.0, 0.0, 500.0, high)]));
-        c.is_ascii_digit()
+fn a_face_without_latin_letters_gives_latins_zones_by_what_it_has() {
+    // Digits 700 units tall, the round ones 10 more, and letters of 600.
+    let zones = |reference, covers: &dyn Fn(char) -> bool| {
+        let mut load = |c: char, points: &mut Points| {
+            let high = match c {
+                '1' | '4' | '5' | '7' => 700.0,
+                _ if c.is_ascii_digit() => 710.0,
+                _ => 600.0,
+            };
+            points.load(&rectangles(&[(0.0, 0.0, 500.0, high)]));
+            covers(c)
+        };
+        let globals = Globals::new(1000, Vec::new());
+        let style = globals.style(reference, &mut Scratch::default(), &mut load);
+        let zones = style.zones.iter().map(|zone| zone.reference);
+        (zones.collect::<Vec<_>>(), style.standard)
     };
-    let mut scratch = Scratch::default();
-    let mut zones = |reference| {
-        globals
-            .style(reference, &mut scratch, &mut load)
-            .zones
-            .len()
-    };
-    let cyrillic = Reference::of(Script::Cyrillic, 'а');
-    assert_eq!((zones(cyrillic), zones(Reference::LATIN)), (0, 2));
+    let [adlam, thai] = [(Script::Adlam, '𞤀'), (Script::Thai, 'ก')];
+    let [adlam, thai] = [adlam, thai].map(|(script, c)| Reference::of(script, c));
+    let letter = |c| matches!(c, '𞤀'..='𞥋');
+    let digits_too = |c: char| c.is_ascii_digit() || letter(c);
+    assert_eq!(zones(Reference::LATIN, &digits_too).0, [710.0, 0.0]);
+    assert_eq!(zones(Reference::LATIN, &letter), zones(adlam, &letter));
+    assert_eq!(zones(adlam, &letter).0, [600.0, 0.0, 600.0, 0.0]);
+    // Another script has none, nor has a face of pictures.
+    assert_eq!(zones(thai, &digits_too), (vec![], None));
+    assert_eq!(zones(Reference::LATIN, &|_| false), (vec![], None));
 }
 
 #[test]
