@@ -669,11 +669,15 @@ impl Face {
         Some((cff.as_deref()?, table))
     }
 
-    /// Whether what outlines it has can be read, which discovery asks before it
-    /// gives the face to anyone. O(as for [`Face::charstrings`]).
+    /// Whether some glyph of it can be read if it has outlines, which discovery
+    /// asks before it gives the face to anyone. O(as for [`Face::charstrings`] and
+    /// [`Cff::private`], of each font up to the first that can be read).
     #[cfg(target_os = "linux")]
     pub(crate) fn sound(&self) -> bool {
-        !matches!(self.outlines, Outlines::Cff { .. }) || self.charstrings().is_some()
+        let mut fonts = self.charstrings().into_iter().flat_map(|(cff, table)| {
+            (0..cff.fonts()).map(move |font| cff.private(table, font).is_ok())
+        });
+        !matches!(self.outlines, Outlines::Cff { .. }) || fonts.any(|read| read)
     }
 
     /// The item variation store of its CFF table, `None` without a valid one.

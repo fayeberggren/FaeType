@@ -14,6 +14,7 @@ use super::*;
 use crate::chain::Chain;
 use crate::face::{FaceInstance, Scratch};
 use crate::outline::Setting;
+use crate::outline::cff::tests::cff1;
 use crate::outline::glyf::tests as glyf;
 use crate::tables::Tag;
 use crate::tables::tests::{Bytes, sfnt};
@@ -135,8 +136,8 @@ struct Spec {
     instances: Vec<(u16, Vec<f32>)>,
     /// More name records.
     names: Vec<(u16, String)>,
-    /// A `CFF ` table that does not parse, so the face fails to load.
-    broken: bool,
+    /// A `CFF ` table that can't be read, so the face fails to load.
+    broken: Option<Vec<u8>>,
     /// `glyf`'s glyphs, `.notdef` first, one more than the characters, which
     /// bring an `fpgm`.
     glyphs: Vec<Vec<u8>>,
@@ -159,7 +160,7 @@ impl Default for Spec {
             axes: Vec::new(),
             instances: Vec::new(),
             names: Vec::new(),
-            broken: false,
+            broken: None,
             glyphs: Vec::new(),
         }
     }
@@ -293,8 +294,8 @@ fn font(spec: &Spec) -> Vec<u8> {
     if spec.morx {
         tables.push((b"morx", vec![0, 2, 0, 0, 0, 0, 0, 0]));
     }
-    if spec.broken {
-        tables.push((b"CFF ", vec![1, 0, 4, 4]));
+    if let Some(cff) = &spec.broken {
+        tables.push((b"CFF ", cff.clone()));
     }
     if !spec.glyphs.is_empty() {
         let (glyf, loca, _) = glyf::tables(&spec.glyphs);
@@ -3553,31 +3554,37 @@ fn an_installed_font_is_mapped_unless_the_options_say_no() {
 
 #[test]
 fn passes_over_faces_that_fail_to_load() {
-    let root = TempDir::new("broken");
-    let broken = Spec {
-        broken: true,
-        ..spec("Family", "ab")
-    };
-    let bold = Spec {
-        weight: 700,
-        ..spec("Family", "ab")
-    };
-    let collection = collection_of(
-        &root,
-        "",
-        &[("0.ttf", font(&broken)), ("1.ttf", font(&bold))],
-    );
-    // The regular face is recorded, since recording reads no outlines,
-    // but does not load.
-    assert_eq!(collection.faces().len(), 2);
-    assert!(collection.faces()[0].outlines);
-    let found = collection.match_face(&Query::family("Family")).unwrap();
-    assert_eq!(found.face, FaceId(1));
-    assert!(collection.face(FaceId(0)).is_none());
-    let fallback = collection
-        .fallback(&Query::family("Family"), "a", Script::Latin, "", false)
-        .unwrap();
-    assert_eq!(fallback.face, FaceId(1));
+    // One without charstrings, and one that ends before the Private DICT that all
+    // its glyphs need.
+    let mut cut = cff1(&[vec![], vec![], vec![]], &[], &[]);
+    cut.truncate(cut.len() - 8);
+    for (number, broken) in [vec![1, 0, 4, 4], cut].into_iter().enumerate() {
+        let root = TempDir::new(&format!("broken-{number}"));
+        let broken = Spec {
+            broken: Some(broken),
+            ..spec("Family", "ab")
+        };
+        let bold = Spec {
+            weight: 700,
+            ..spec("Family", "ab")
+        };
+        let collection = collection_of(
+            &root,
+            "",
+            &[("0.ttf", font(&broken)), ("1.ttf", font(&bold))],
+        );
+        // The regular face is recorded, since recording reads no outlines,
+        // but does not load.
+        assert_eq!(collection.faces().len(), 2);
+        assert!(collection.faces()[0].outlines);
+        let found = collection.match_face(&Query::family("Family")).unwrap();
+        assert_eq!(found.face, FaceId(1));
+        assert!(collection.face(FaceId(0)).is_none());
+        let fallback = collection
+            .fallback(&Query::family("Family"), "a", Script::Latin, "", false)
+            .unwrap();
+        assert_eq!(fallback.face, FaceId(1));
+    }
 }
 
 #[test]
