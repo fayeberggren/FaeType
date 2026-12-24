@@ -173,8 +173,8 @@ impl<'a> Reader<'a> {
             reader.doctype()?;
             reader.misc()?;
         }
-        match reader.bytes() {
-            [b'<', next, ..] if !matches!(next, b'!' | b'/') => Ok(reader),
+        match (reader.next(), reader.after()) {
+            (b'<', next) if !matches!(next, b'!' | b'/' | END) => Ok(reader),
             _ => Err(reader.error("expected the root element")),
         }
     }
@@ -188,8 +188,8 @@ impl<'a> Reader<'a> {
             return self.end();
         }
         loop {
-            match self.bytes() {
-                [b'<', b'/', ..] => {
+            match (self.next(), self.after()) {
+                (b'<', b'/') => {
                     self.pos += 2;
                     let name = self.open.pop().unwrap_or_default();
                     self.expect(name, "mismatched end tag")?;
@@ -197,7 +197,7 @@ impl<'a> Reader<'a> {
                     self.expect(">", "expected '>'")?;
                     return self.end();
                 }
-                [b'<', b'!' | b'?', ..] => {
+                (b'<', b'!' | b'?') => {
                     if self.eat("<![CDATA[") {
                         let text = self.until("]]>", "unterminated CDATA section")?;
                         return Ok(Event::Text(line_ends(text)));
@@ -205,12 +205,14 @@ impl<'a> Reader<'a> {
                         return Err(self.error("declaration inside an element"));
                     }
                 }
-                [b'<', ..] => {
+                (b'<', _) => {
                     self.pos += 1;
                     let name = self.start_tag()?;
                     return Ok(Event::Start(name, &self.attributes));
                 }
-                [] => return Err(self.error("unterminated element")),
+                _ if self.pos == self.input.len() => {
+                    return Err(self.error("unterminated element"));
+                }
                 _ => return Ok(Event::Text(self.character_data(b'<')?)),
             }
         }
@@ -239,6 +241,16 @@ impl<'a> Reader<'a> {
         &self.input.as_bytes()[self.pos..]
     }
 
+    /// The next byte, [`END`] past the last. O(1).
+    fn next(&self) -> u8 {
+        *self.input.as_bytes().get(self.pos).unwrap_or(&END)
+    }
+
+    /// The byte after the next one, [`END`] past the last. O(1).
+    fn after(&self) -> u8 {
+        *self.input.as_bytes().get(self.pos + 1).unwrap_or(&END)
+    }
+
     fn eat(&mut self, prefix: &str) -> bool {
         let found = self.bytes().starts_with(prefix.as_bytes());
         if found {
@@ -247,6 +259,7 @@ impl<'a> Reader<'a> {
         found
     }
 
+    #[inline(always)]
     fn expect(&mut self, prefix: &str, reason: &'static str) -> Result<(), Error> {
         if self.eat(prefix) {
             Ok(())
@@ -259,7 +272,7 @@ impl<'a> Reader<'a> {
     /// whitespace bytes.
     fn skip_space(&mut self) -> bool {
         let start = self.pos;
-        while let [b' ' | b'\t' | b'\n' | b'\r', ..] = self.bytes() {
+        while let b' ' | b'\t' | b'\n' | b'\r' = self.next() {
             self.pos += 1;
         }
         self.pos > start
@@ -277,16 +290,22 @@ impl<'a> Reader<'a> {
     /// Moves past the next `terminator` and returns the text before it, whose
     /// characters XML has to allow. O(t) for t bytes scanned.
     fn until(&mut self, terminator: &str, reason: &'static str) -> Result<&'a str, Error> {
-        let Some((text, _)) = self.input[self.pos..].split_once(terminator) else {
+        let rest = &self.input[self.pos..];
+        // Its first byte, which the search for a whole one costs more than.
+        let first = |&(at, _): &(usize, &str)| rest[at..].starts_with(terminator);
+        let mut found = rest.match_indices(char::from(terminator.as_bytes()[0]));
+        let Some((length, _)) = found.find(first) else {
             return Err(self.error(reason));
         };
+        let text = &rest[..length];
         check(text, self.pos)?;
-        self.pos += text.len() + terminator.len();
+        self.pos += length + terminator.len();
         Ok(text)
     }
 
     /// Reads a name: ASCII letters, `_`, `:`, or any character from U+00C0
     /// first, then also digits, `-`, `.`, and U+00B7. O(l) for l name bytes.
+    #[inline(always)]
     fn name(&mut self) -> Result<&'a str, Error> {
         let start = self.pos;
         self.pos += name_length(self.bytes());
@@ -298,11 +317,11 @@ impl<'a> Reader<'a> {
 
     /// Reads the quote that opens a literal. O(1).
     fn quote(&mut self) -> Result<u8, Error> {
-        let [quote @ (b'"' | b'\''), ..] = self.bytes() else {
+        let quote @ (b'"' | b'\'') = self.next() else {
             return Err(self.error("expected a quoted value"));
         };
         self.pos += 1;
-        Ok(*quote)
+        Ok(quote)
     }
 
     /// Reads a quoted literal and returns its contents. O(l) for l literal
@@ -449,12 +468,8 @@ impl<'a> Reader<'a> {
         self.attributes.clear();
         loop {
             let spaced = self.skip_space();
-            self.empty = self.eat("/");
-            if self.eat(">") {
+            if matches!(self.next(), b'>' | b'/') {
                 break;
-            }
-            if self.empty {
-                return Err(self.error("expected '>'"));
             }
             if !spaced {
                 return Err(self.error("expected whitespace before an attribute"));
@@ -465,12 +480,15 @@ impl<'a> Reader<'a> {
             self.skip_space();
             let quote = self.quote()?;
             let value = self.character_data(quote)?;
-            if self.bytes().first() != Some(&quote) {
-                return Err(self.error("unterminated quoted value"));
-            }
-            self.pos += 1;
+            self.expect(
+                if quote == b'"' { "\"" } else { "'" },
+                "unterminated quoted value",
+            )?;
             self.attributes.push(Attribute { name, value });
         }
+        self.empty = self.next() == b'/';
+        self.pos += usize::from(self.empty);
+        self.expect(">", "expected '>'")?;
         if repeats(&self.attributes) {
             return Err(self.error("duplicate attribute"));
         }
@@ -484,105 +502,147 @@ impl<'a> Reader<'a> {
     /// to the document's end, with references expanded and line ends as `\n`,
     /// or, in a value, whitespace as spaces. O(l + e) for l bytes and e bytes
     /// of entity expansion.
+    #[inline(always)]
     fn character_data(&mut self, end: u8) -> Result<Cow<'a, str>, Error> {
-        let attribute = end != b'<';
-        let start = self.pos;
-        let rest = self.bytes();
-        let plain = run(rest, if attribute { VALUE } else { TEXT });
-        if rest.get(plain) == Some(&end) {
-            self.pos += plain;
-            return Ok(Cow::Borrowed(&self.input[start..self.pos]));
+        let rest = &self.input[self.pos..];
+        let text = &rest[..plain(rest, end)];
+        self.pos += text.len();
+        if self.next() == end {
+            return Ok(Cow::Borrowed(text));
         }
-        let length = rest.iter().position(|&b| b == end);
-        self.pos += length.unwrap_or(rest.len());
-        let raw = &self.input[start..self.pos];
-        check(raw, start)?;
-        let mut out = String::with_capacity(raw.len());
-        self.expand(start, raw, &mut out, attribute, 0)?;
-        Ok(Cow::Owned(out))
+        self.changed(text, end).map(Cow::Owned)
     }
 
-    /// Appends `raw` to `out` as [`Self::character_data`] reads it. Inside
-    /// entity replacement text, where `depth` counts the expansions around
-    /// `raw`, `offset` is the outermost reference's, which errors there
-    /// report. O(l + e) for l bytes of `raw` and e bytes of entity expansion.
+    /// What [`Self::character_data`] gives where more than its start, `text`,
+    /// comes before the byte `end`. O(l + e) for l bytes and e bytes of entity
+    /// expansion.
+    #[cold]
+    fn changed(&mut self, text: &str, end: u8) -> Result<String, Error> {
+        let mut out = String::from(text);
+        let rest = &self.input[self.pos..];
+        self.pos += self.expand(rest, end, 0, self.pos, &mut out)?;
+        Ok(out)
+    }
+
+    /// Appends `text` to `out` as [`Self::character_data`] reads it, up to the
+    /// byte `end`, and gives the length read. Entity replacement text, where
+    /// `depth` counts the expansions around it, it reads whole. `offset` is
+    /// where `text` starts in the input, or in such a text the outermost
+    /// reference, which errors there report. O(l + e) for l bytes read and e
+    /// bytes of entity expansion.
     fn expand(
         &mut self,
-        offset: usize,
-        raw: &str,
-        out: &mut String,
-        attribute: bool,
+        text: &str,
+        end: u8,
         depth: usize,
-    ) -> Result<(), Error> {
-        let mut rest = raw;
-        while let Some(length) = rest.find(['&', '<']) {
-            let (text, special) = rest.split_at(length);
-            push_text(out, text, attribute, depth);
-            let offset = match depth {
-                0 => offset + raw.len() - special.len(),
-                _ => offset,
+        offset: usize,
+        out: &mut String,
+    ) -> Result<usize, Error> {
+        let mut rest = text;
+        loop {
+            let (plain, special) = rest.split_at(plain(rest, end));
+            out.push_str(plain);
+            let read = text.len() - special.len();
+            let error = |reason| Error {
+                offset: if depth == 0 { offset + read } else { offset },
+                reason,
             };
-            let error = |reason| Error { offset, reason };
-            if special.starts_with('<') {
-                return Err(error(match depth {
-                    0 => "'<' in an attribute value",
-                    _ => "markup in entity replacement text",
-                }));
-            }
-            let (reference, after) = reference(special).map_err(error)?;
-            rest = after;
-            let name = match reference {
-                Reference::Character(c) => {
-                    out.push(c);
-                    continue;
+            let Some(c) = special.chars().next() else {
+                return Ok(read);
+            };
+            rest = &special[c.len_utf8()..];
+            match c {
+                _ if depth == 0 && c == char::from(end) => return Ok(read),
+                '&' => {
+                    let (reference, after) = reference(special).map_err(error)?;
+                    rest = after;
+                    match reference {
+                        Reference::Character(c) => out.push(c),
+                        Reference::Entity(name) => {
+                            self.entity(name, end, depth, error("").offset, out)?;
+                        }
+                    }
                 }
-                Reference::Entity(name) => name,
-            };
-            if let Some(c) = predefined_entity(name) {
-                out.push(c);
-                continue;
+                '<' if depth == 0 => return Err(error("'<' in an attribute value")),
+                '<' => return Err(error("markup in entity replacement text")),
+                '\t' | '\n' | '\r' => {
+                    let ends_line = c == '\r' && depth == 0;
+                    if ends_line {
+                        rest = rest.strip_prefix('\n').unwrap_or(rest);
+                    }
+                    out.push(match c {
+                        _ if end != b'<' => ' ',
+                        _ if ends_line => '\n',
+                        _ => c,
+                    });
+                }
+                _ if !is_allowed(c) => return Err(error("character that XML forbids")),
+                _ => out.push(c),
             }
-            let text = match self.entities.get(name) {
-                Some(Some(text)) => text.clone(),
-                Some(None) => return Err(error("reference to an external entity")),
-                None => return Err(error("undeclared entity")),
-            };
-            if depth == MAX_ENTITY_DEPTH {
-                return Err(error("entity references nested too deeply"));
-            }
-            self.expanded += text.len();
-            if self.expanded > self.input.len() {
-                return Err(error("entity expansion larger than the input"));
-            }
-            self.expand(offset, &text, out, attribute, depth + 1)?;
         }
-        push_text(out, rest, attribute, depth);
+    }
+
+    /// Appends what a reference to the entity `name` at `offset`, inside
+    /// `depth` others, stands for in what ends with `end`. O(e) for e bytes of
+    /// entity expansion.
+    fn entity(
+        &mut self,
+        name: &str,
+        end: u8,
+        depth: usize,
+        offset: usize,
+        out: &mut String,
+    ) -> Result<(), Error> {
+        if let Some(c) = predefined_entity(name) {
+            out.push(c);
+            return Ok(());
+        }
+        let error = |reason| Error { offset, reason };
+        let text = match self.entities.get(name) {
+            Some(Some(text)) => text.clone(),
+            Some(None) => return Err(error("reference to an external entity")),
+            None => return Err(error("undeclared entity")),
+        };
+        if depth == MAX_ENTITY_DEPTH {
+            return Err(error("entity references nested too deeply"));
+        }
+        self.expanded += text.len();
+        if self.expanded > self.input.len() {
+            return Err(error("entity expansion larger than the input"));
+        }
+        self.expand(&text, end, depth + 1, offset, out)?;
         Ok(())
     }
 }
 
-/// Whether two of `attributes` have one name. O(b log a) for a of them and b
-/// bytes of names.
+/// The length of the start of `text` that stands as it is in what ends with
+/// `end`: text for `<`, else a value. O(n) for it.
+fn plain(text: &str, end: u8) -> usize {
+    match end {
+        b'<' => run::<TEXT>(text.as_bytes()),
+        _ => run::<VALUE>(text.as_bytes()),
+    }
+}
+
+/// Whether two of `attributes` have one name. O(a) for a of them where each name
+/// leaves a mark of its own, else O(b log a) for b bytes of names.
 fn repeats(attributes: &[Attribute]) -> bool {
+    let (mut marks, mut shared) = (0_u64, false);
+    for attribute in attributes {
+        let name = attribute.name.as_bytes();
+        let ends = name.first().zip(name.last());
+        let ends = ends.map_or(0, |(&a, &b)| 7 * u32::from(a) + u32::from(b));
+        let mark = 1 << ((ends + 11 * name.len() as u32) % 64);
+        shared |= marks & mark != 0;
+        marks |= mark;
+    }
+    if !shared {
+        return false;
+    }
     let mut names: Vec<&str> = attributes.iter().map(|a| a.name).collect();
     // By length first, which most names differ in.
     names.sort_unstable_by_key(|name| (name.len(), *name));
     names.windows(2).any(|pair| pair[0] == pair[1])
-}
-
-/// Appends `text`, which holds no reference, to `out`: outside entity
-/// replacement text, at `depth` 0, with line ends as `\n`, and in an
-/// `attribute`'s value whitespace as spaces. O(l) for l bytes.
-fn push_text(out: &mut String, text: &str, attribute: bool, depth: usize) {
-    let text = match depth {
-        0 => line_ends(text),
-        _ => Cow::Borrowed(text),
-    };
-    if attribute {
-        out.push_str(&text.replace(['\t', '\n', '\r'], " "));
-    } else {
-        out.push_str(&text);
-    }
 }
 
 /// `text` with each line end as `\n`. O(l) for l bytes.
@@ -649,14 +709,14 @@ fn reference(text: &str) -> Result<(Reference<'_>, &str), &'static str> {
 /// input, that XML forbids. O(l) for its l bytes.
 fn check(text: &str, offset: usize) -> Result<(), Error> {
     // Few texts hold a byte that one starts with.
-    let maybe = |b: u8| (b < b' ' && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0xef;
-    if text.bytes().fold(false, |any, b| any | maybe(b))
-        && let Some((at, _)) = text.char_indices().find(|&(_, c)| !is_allowed(c))
-    {
-        let (offset, reason) = (offset + at, "character that XML forbids");
-        return Err(Error { offset, reason });
+    let start = run::<ALLOWED>(text.as_bytes());
+    match text[start..].char_indices().find(|&(_, c)| !is_allowed(c)) {
+        Some((at, _)) => Err(Error {
+            offset: offset + start + at,
+            reason: "character that XML forbids",
+        }),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Whether a document may hold `c` (XML 1.0, 2.2, `Char`). O(1).
@@ -689,58 +749,90 @@ fn predefined_entity(name: &str) -> Option<char> {
     }
 }
 
-/// The classes of a byte in [`CLASSES`]: whether it may start a name, stand
-/// in one, or stay as it is in text or in a quoted value.
+/// What stands for the byte after a document's last: one that XML forbids.
+const END: u8 = 0;
+
+/// The first byte of U+FFFE and U+FFFF, which XML forbids, and of others.
+const NONCHARACTER: u8 = 0xef;
+
+/// The classes of a byte: whether it may start a name, stand in one, stay as it
+/// is in text or in a quoted value, or stand in a document.
 const START: u8 = 1;
 const NAME: u8 = 2;
 const TEXT: u8 = 4;
 const VALUE: u8 = 8;
+const ALLOWED: u8 = 16;
 
-/// The classes of each byte. U+0080 to U+00BF, whose first byte is 0xc2, may
-/// not stand in a name, but for U+00B7. Bytes that XML forbids have no class,
-/// nor has 0xef, the first of U+FFFE and U+FFFF, which it forbids.
+/// Whether `b` is of `class`. [`NONCHARACTER`] is of none, and U+0080 to
+/// U+00BF, whose first byte is 0xc2, may not stand in a name, but for U+00B7.
+/// O(1).
+#[inline(always)]
+const fn is(b: u8, class: u8) -> bool {
+    let letter = matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'_' | b':' | 0xc3..);
+    let digit = matches!(b, b'0'..=b'9' | b'-' | b'.' | 0x80..=0xc1);
+    let line = (b == b'\t') | (b == b'\n');
+    let markup = (b == b'&') | (b == b'<');
+    let quote = (b == b'"') | (b == b'\'');
+    let of = match class {
+        START => letter,
+        NAME => letter | digit,
+        TEXT => ((b >= b' ') | line) & !markup,
+        VALUE => (b >= b' ') & !markup & !quote,
+        _ => (b >= b' ') | line | (b == b'\r'),
+    };
+    of & (b != NONCHARACTER)
+}
+
+/// The classes of each byte.
 const CLASSES: [u8; 256] = {
     let mut classes = [0; 256];
     let mut b = 0;
     while b < 256 {
-        classes[b] = match b as u8 {
-            b'\t' | b'\n' | b'"' | b'\'' => TEXT,
-            ..b' ' | b'&' | b'<' | 0xef => 0,
-            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b':' | 0xc3.. => START | NAME | TEXT | VALUE,
-            b'0'..=b'9' | b'-' | b'.' | 0x80..=0xc1 => NAME | TEXT | VALUE,
-            _ => TEXT | VALUE,
-        };
+        let mut class = START;
+        while class <= ALLOWED {
+            classes[b] |= if is(b as u8, class) { class } else { 0 };
+            class <<= 1;
+        }
         b += 1;
     }
     classes
 };
 
-/// How many of the first of `bytes` are of `class`. O(n) for n of them.
-fn run(bytes: &[u8], class: u8) -> usize {
-    let end = bytes
-        .iter()
-        .position(|&b| CLASSES[usize::from(b)] & class == 0);
-    end.unwrap_or(bytes.len())
+/// How many of the first of `bytes` are of `CLASS`. Past each 32 of them it
+/// tries that many at once. O(n) for n of them.
+fn run<const CLASS: u8>(bytes: &[u8]) -> usize {
+    let mut length = 0;
+    while let Some(&b) = bytes.get(length)
+        && CLASSES[usize::from(b)] & CLASS != 0
+    {
+        length += 1;
+        if length % 32 == 0 {
+            let all = |block: &&[u8; 32]| block.iter().fold(true, |all, &b| all & is(b, CLASS));
+            let blocks = bytes[length..].as_chunks().0;
+            length += 32 * blocks.iter().take_while(all).count();
+        }
+    }
+    length
 }
 
 /// The length of the name at the start of `bytes`, a text's, 0 for none.
 /// O(l) for it.
+#[inline(always)]
 fn name_length(bytes: &[u8]) -> usize {
-    // The length of the character there if it may stand in a name, but its
-    // first byte alone does not tell.
-    let other = |at: usize| match bytes[at..] {
-        [0xc2, 0xb7, ..] if at > 0 => 2,
-        [0xef, 0xbf, 0xbe | 0xbf, ..] => 0,
-        [0xef, ..] => 3,
-        _ => 0,
-    };
-    let mut length = run(&bytes[..bytes.len().min(1)], START).max(other(0));
-    while length > 0 {
-        length += run(&bytes[length..], NAME);
-        match other(length) {
-            0 => break,
-            more => length += more,
-        }
+    let (mut length, mut class) = (0, START);
+    while let Some(&b) = bytes.get(length) {
+        length += if CLASSES[usize::from(b)] & class != 0 {
+            1
+        } else {
+            // A character whose first byte alone does not tell.
+            match bytes[length..] {
+                [0xc2, 0xb7, ..] if length > 0 => 2,
+                [0xef, 0xbf, 0xbe | 0xbf, ..] => break,
+                [0xef, ..] => 3,
+                _ => break,
+            }
+        };
+        class = NAME;
     }
     length
 }
