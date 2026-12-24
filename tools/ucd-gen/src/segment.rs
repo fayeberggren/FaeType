@@ -240,9 +240,9 @@ pub(super) const BREAK: u16 = {BREAK};
 /// It is a mandatory break.
 pub(super) const MANDATORY: u16 = {MANDATORY};
 /// What follows decides whether there is one.
-pub(super) const HOLD: u16 = {HOLD};
+pub const HOLD: u16 = {HOLD};
 /// There is one where `HOLD` was last answered.
-pub(super) const HELD: u16 = {HELD};
+pub const HELD: u16 = {HELD};
 /// The character is a mark on the one before it (LB9, WB4, SB5).
 pub(super) const MARK: u16 = {MARK};
 /// The bits of the answers, below the next state.
@@ -275,11 +275,18 @@ pub(super) const ANSWERS: u32 = {ANSWERS};
         columns.insert(field, kind_of.iter().map(class).collect());
         classes.push(cells(kinds.len()));
 
-        let (width, height) = (classes.len(), rows.len());
+        // The end's column is the last of a row, whose width is a power of two.
+        let (width, height) = (
+            classes.len().next_power_of_two().max(1 << ANSWERS),
+            rows.len(),
+        );
+        let end = classes.len() - 1;
+        classes.resize(width, vec![0; height]);
+        classes.swap(end, width - 1);
         writeln!(
             out,
             "/// A row for each state of the rules `{table}`, the first at the text's start,
-/// with a cell for each `{field}` and one for the text's end.
+/// with a cell for each column of `props`'s `{table}`, and the last for the text's end.
 pub(super) static {table}: [[u16; {width}]; {height}] = ["
         )
         .unwrap();
@@ -290,6 +297,11 @@ pub(super) static {table}: [[u16; {width}]; {height}] = ["
         }
         out.push_str("];\n\n");
     }
+    // In Chinese and Japanese text a line may break before U+301C WAVE DASH and
+    // U+30A0 KATAKANA-HIRAGANA DOUBLE HYPHEN, as before an ideograph.
+    let mut line = columns["line_class"].clone();
+    (line[0x301C], line[0x30A0]) = (line[0x4E00], line[0x4E00]);
+    columns.insert("line_class_cj", line);
     Ok(out)
 }
 

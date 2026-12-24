@@ -21,25 +21,32 @@ pub struct Trie {
     pub blocks: Vec<u16>,
 }
 
+/// Cuts `values` into blocks of `size` and stores equal ones once: where the
+/// copy of each starts, and the copies in the order they first appear.
+/// O(values).
+pub fn cut(values: &[u16], size: usize) -> (Vec<u16>, Vec<u16>) {
+    let mut seen: HashMap<&[u16], u16> = HashMap::new();
+    let mut copies = Vec::new();
+    let mut start = |block| {
+        *seen.entry(block).or_insert_with(|| {
+            copies.extend_from_slice(block);
+            u16::try_from(copies.len() - size).expect("fewer than 65.536 values")
+        })
+    };
+    let starts = values.chunks(size).map(&mut start).collect();
+    (starts, copies)
+}
+
 /// Builds a trie of one value per code point, in blocks of 1 << `bits`.
 /// O(code points).
 pub fn build(values: &[u16], bits: u32) -> Trie {
     assert_eq!(values.len(), CODE_POINTS);
-    let mut seen: HashMap<&[u16], u16> = HashMap::new();
-    let mut index = Vec::new();
-    let mut blocks = Vec::new();
     let last = values.iter().rposition(|&value| value != 0).unwrap_or(0);
-    for block in values.chunks(1 << bits).take((last >> bits) + 1) {
-        let next = seen.len() as u16;
-        let number = *seen.entry(block).or_insert_with(|| {
-            blocks.extend_from_slice(block);
-            next
-        });
-        index.push(number);
-    }
+    let used = ((last >> bits) + 1) << bits;
+    let (starts, blocks) = cut(&values[..used], 1 << bits);
     Trie {
         bits,
-        index,
+        index: starts.iter().map(|start| start >> bits).collect(),
         blocks,
     }
 }

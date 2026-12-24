@@ -1,6 +1,6 @@
-//! Character properties: one record per code point, found through a
-//! two-level trie of 256-entry blocks, deduplicated, over records that are
-//! themselves deduplicated (`docs/design.md`, Unicode).
+//! What each character is: its class, a byte that says all that segmentation asks,
+//! and its properties, a record that characters share. One trie of three stages
+//! leads to both (`docs/design.md`, Unicode).
 
 #[rustfmt::skip]
 #[path = "tables/props.rs"]
@@ -11,6 +11,7 @@ pub use data::{
     IndicPositionalCategory, IndicSyllabicCategory, JoiningGroup, JoiningType, LineBreak,
     Properties, Script, VerticalOrientation,
 };
+pub(super) use data::{GRAPHEME, LINE, LINE_CJ, SENTENCE, WORD};
 
 impl GeneralCategory {
     /// Whether it is Mn, Mc or Me.
@@ -19,11 +20,67 @@ impl GeneralCategory {
     }
 }
 
+/// Where the tables hold a character: one look for its class and its properties.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place(usize);
+
+impl Place {
+    /// The place of `c`. O(1).
+    pub fn of(c: char) -> Place {
+        let c = c as usize;
+        Place::at(data::PLANES[c >> 12], c >> 6, c)
+    }
+
+    /// The place of the character that starts at `at` in the UTF-8 `text`, and
+    /// where the next one starts; `None` at the text's end. O(1).
+    #[inline(always)]
+    pub(crate) fn read(text: &[u8], at: usize) -> Option<(Place, usize)> {
+        let lead = *text.get(at)?;
+        let byte = |after: usize| usize::from(text[at + after]);
+        let first = usize::from(lead);
+        Some(match lead {
+            ..0x80 => (Place(first), at + 1),
+            // Below U+1000, whose rows come first.
+            0x80..0xE0 => (Place::at(0, first & 0x1F, byte(1)), at + 2),
+            0xE0..0xF0 => {
+                let plane = data::PLANES[first & 0xF];
+                (Place::at(plane, byte(1), byte(2)), at + 3)
+            }
+            _ => {
+                let plane = data::PLANES[(first & 3) << 6 | byte(1) & 63];
+                (Place::at(plane, byte(2), byte(3)), at + 4)
+            }
+        })
+    }
+
+    /// The place that the low 6 bits of `row` and `last` have from `plane` on.
+    /// O(1).
+    #[inline(always)]
+    fn at(plane: u16, row: usize, last: usize) -> Place {
+        let row = data::ROWS[usize::from(plane) + (row & 63)];
+        Place(usize::from(row) + (last & 63))
+    }
+
+    /// O(1).
+    #[inline(always)]
+    pub fn class(self) -> Class {
+        Class(data::CLASS[self.0])
+    }
+
+    /// O(1).
+    pub fn properties(self) -> &'static Properties {
+        &data::RECORDS[usize::from(data::RECORD[self.0])]
+    }
+}
+
+/// A kind of character that the passes over a text tell apart: what each takes it
+/// for is a look in a table of 256 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Class(pub(super) u8);
+
 /// The properties of `c`. O(1).
 pub fn get(c: char) -> &'static Properties {
-    let c = c as u32;
-    let block = data::INDEX[(c >> 8) as usize] as usize;
-    &data::RECORDS[data::BLOCKS[block << 8 | (c & 0xFF) as usize] as usize]
+    Place::of(c).properties()
 }
 
 /// Script_Extensions: the scripts `c` is used with, which hold its Script

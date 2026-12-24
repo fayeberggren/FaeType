@@ -1,10 +1,13 @@
 //! `src/unicode/tables/props.rs`: every character property `src/unicode/props`
-//! serves, as one record per distinct combination of values and a two-level
-//! trie from code points to records.
+//! serves, as one record per distinct combination of values; a class, one byte,
+//! for each kind of character that the passes over a text tell apart; and a trie
+//! of three stages from code points to both.
 
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::iter::repeat_n;
 
+use crate::automaton::number;
 use crate::trie;
 use crate::ucd::{self, CODE_POINTS, Ucd};
 
@@ -186,26 +189,6 @@ const FIELDS: &[Field] = &[
     field("case_ignorable", Kind::Bool, "Case_Ignorable."),
     field("soft_dotted", Kind::Bool, "Soft_Dotted."),
     internal(
-        "grapheme_class",
-        Kind::Number("u8"),
-        "The class in `segment`'s table `GRAPHEME`.",
-    ),
-    internal(
-        "word_class",
-        Kind::Number("u8"),
-        "The class in `segment`'s table `WORD`.",
-    ),
-    internal(
-        "sentence_class",
-        Kind::Number("u8"),
-        "The class in `segment`'s table `SENTENCE`.",
-    ),
-    internal(
-        "line_class",
-        Kind::Number("u8"),
-        "The class in `segment`'s table `LINE`.",
-    ),
-    internal(
         "syllable_class",
         Kind::Number("u8"),
         "The class in the shaper's table `KINDS`.",
@@ -220,6 +203,17 @@ const FIELDS: &[Field] = &[
         Kind::Number("u16"),
         "The index of Script_Extensions in `SCRIPT_EXTENSIONS`.",
     ),
+];
+
+/// What the passes over a text take each class for: a table's name and the column of
+/// [`Columns`] that it has.
+const PASSES: [(&str, &str); 5] = [
+    ("GRAPHEME", "grapheme_class"),
+    ("WORD", "word_class"),
+    ("SENTENCE", "sentence_class"),
+    ("LINE", "line_class"),
+    // In Chinese and Japanese text.
+    ("LINE_CJ", "line_class_cj"),
 ];
 
 /// The variant names of an enum, in `PropertyValueAliases.txt` order, for
@@ -399,14 +393,19 @@ pub fn read_columns(ucd: &Ucd) -> Result<(Columns, Vec<Vec<u16>>), String> {
     Ok((columns, sets))
 }
 
-/// Generates `tables/props.rs` from a column per field and the
-/// Script_Extensions sets. O(code points × fields).
+/// Generates `tables/props.rs` from a column per field and pass and the
+/// Script_Extensions sets. O(code points × (fields + passes)).
 pub fn generate(
     ucd: &Ucd,
     header: &str,
     mut columns: Columns,
     sets: &[Vec<u16>],
 ) -> Result<String, String> {
+    let mut passes = Vec::new();
+    for (_, column) in PASSES {
+        let values = columns.get(column).cloned();
+        passes.push(values.ok_or_else(|| format!("no column {column}"))?);
+    }
     let mut field_columns: Vec<Vec<i64>> = Vec::new();
     for field in FIELDS {
         let column = columns
@@ -442,20 +441,13 @@ pub fn generate(
         }
     }
 
-    let mut records: Vec<Vec<i64>> = Vec::new();
-    let mut record_index: HashMap<Vec<i64>, u16> = HashMap::new();
-    let mut per_point = Vec::with_capacity(CODE_POINTS);
-    for point in 0..CODE_POINTS {
-        let record: Vec<i64> = field_columns.iter().map(|column| column[point]).collect();
-        let next = records.len();
-        if next > u16::MAX as usize {
-            return Err("more than 65.536 distinct property records".into());
-        }
-        let index = *record_index.entry(record.clone()).or_insert_with(|| {
-            records.push(record);
-            next as u16
-        });
-        per_point.push(index);
+    let at = |columns: &[Vec<i64>], point: usize| -> Vec<i64> {
+        columns.iter().map(|column| column[point]).collect()
+    };
+    let (record_of, records) = number((0..CODE_POINTS).map(|c| at(&field_columns, c)).collect());
+    let (class_of, classes) = number((0..CODE_POINTS).map(|c| at(&passes, c)).collect());
+    if classes.len() > 256 || records.len() > 1 << 16 {
+        return Err("more than 256 classes or 65.536 property records".into());
     }
 
     let mut out = String::from(header);
@@ -567,6 +559,47 @@ pub fn generate(
     writeln!(out, "/// The ISO 15924 code of each script, by variant.").unwrap();
     trie::array(&mut out, "SCRIPT_CODES", "[u8; 4]", &codes);
 
-    trie::build(&per_point, 8).write(&mut out, "the property records");
+    // The borders of both stages above the leaves are those of a character's
+    // bytes in UTF-8.
+    let (both_of, both) = number(record_of.into_iter().zip(class_of).collect());
+    let both_of: Vec<u16> = both_of.iter().map(|&at| at as u16).collect();
+    let (rows, leaves) = trie::cut(&both_of, 64);
+    let (planes, rows) = trie::cut(&rows, 64);
+    if (planes[0], &rows[..2]) != (0, &[0, 64]) {
+        return Err("ASCII does not come first in the trie".into());
+    }
+    let leaf = |of: fn(&(usize, usize)) -> usize| {
+        let values = leaves.iter().map(|&at| of(&both[usize::from(at)]));
+        values.collect::<Vec<usize>>()
+    };
+    writeln!(
+        out,
+        "/// Where the 64 `ROWS` of each 4.096 code points start."
+    )
+    .unwrap();
+    trie::array(&mut out, "PLANES", "u16", &planes);
+    writeln!(out, "/// Where the 64 places of each 64 code points start.").unwrap();
+    trie::array(&mut out, "ROWS", "u16", &rows);
+    writeln!(out, "/// The property record at each place.").unwrap();
+    trie::array(&mut out, "RECORD", "u16", &leaf(|both| both.0));
+    writeln!(out, "/// The class at each place.").unwrap();
+    trie::array(&mut out, "CLASS", "u8", &leaf(|both| both.1));
+
+    for (at, (table, _)) in PASSES.iter().enumerate() {
+        // Any byte has one, so that none needs a check.
+        let rest = repeat_n(&classes[0], 256 - classes.len());
+        let values = classes
+            .iter()
+            .chain(rest)
+            .map(|class| class[at].to_string());
+        writeln!(
+            out,
+            "/// The column of `segment`'s rules that each class has."
+        )
+        .unwrap();
+        writeln!(out, "pub(in crate::unicode) static {table}: [u8; 256] = [").unwrap();
+        trie::list(&mut out, values);
+        out.push_str("];\n\n");
+    }
     Ok(out)
 }

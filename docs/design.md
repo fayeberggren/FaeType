@@ -3524,14 +3524,14 @@ every conformance file.
 
 | Module | Content | Cost |
 |---|---|---|
-| `props` | The properties of a character (below) | O(1), by a two-level table of deduplicated 256-entry blocks |
+| `props` | The properties of a character, and its class for the passes over a text (below) | O(1) |
 | `normalize` | The normalisation forms NFC and NFD, and their compatibility versions NFKC and NFKD, which also replace variants such as full-width letters. Hangul is composed by rule (below) | O(n) |
 | `case` | Full case mapping and folding, with the special casing of Turkic languages and Lithuanian when a language is given | O(n) |
 | `segment` | Grapheme clusters (UAX #29, extended), words, and sentences, and line-break opportunities (UAX #14, tailored as below), by automata (below) | O(n) |
 | `complex` | Line breaking by dictionary for Thai, Lao, Khmer, and Myanmar (below) | O(n × 3) dictionary walks |
 | `bidi` | UAX #9: paragraph levels, isolates, bracket pairs, and line reordering (L1–L4) | O(n) per paragraph. Bracket pairing takes O(n) with a 63-entry stack |
 
-**Properties.**
+**Properties.** Characters with the same values share a record of them:
 
 - General category, script, and script extensions
 - Bidi class, `Bidi_Mirroring_Glyph`, and `Bidi_Paired_Bracket` with its type
@@ -3541,6 +3541,19 @@ every conformance file.
   vertical orientation
 - Indic syllabic and positional categories
 - Canonical combining class, and whether a character has case
+
+**Classes.** A class is a byte that says all that segmentation asks about a
+character. There are 164. What each kind of boundary takes them for is a table of
+256 bytes, the columns of its automaton.
+
+One trie of three stages leads to a character's `Place`, which gives its class and
+its record. The stages part the code points where UTF-8 does, so
+`Place::read` takes the bytes of a text as they are. The trie takes 109 KiB.
+
+A pass over a text of your own can read each character's place once and give its
+class to several rules at a time, as `segment::flags` does for grapheme clusters
+and lines: `Automaton::step` takes the cell of one kind of boundary from character
+to character.
 
 **Normalisation.** Most characters stay as they are in a form. Two kinds may
 not: those that the form replaces, and those that may join the one before them,
@@ -3564,12 +3577,12 @@ that does not change is returned as it is. The tables take 19 kB.
 
 **Boundary rules.** `tools/ucd-gen/src/segment.rs` holds the rules of UAX #14
 and UAX #29 in the annexes' own notation. The generator compiles each set to an
-automaton, a table with a row for each state and a column for each class, the
-characters that no rule of the set tells apart. A cell is the next state, whether
+automaton, a table with a row for each state and a column for the characters that
+no rule of the set tells apart. A cell is the next state, whether
 there is a boundary before the character, and whether it is a mark on the one
 before it. Where a rule also reads what follows a boundary, the cell of a later
-character decides it, so a text is read once, in order. The four tables take
-16 KiB.
+character decides it, so a text is read once, in order, and nothing is kept but
+the cell and the last place that waits. The four tables take 18 KiB.
 
 **Line-break tailoring.** The opportunities are those of CSS
 `line-break: normal`:
