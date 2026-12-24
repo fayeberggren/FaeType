@@ -4,10 +4,10 @@
 use std::ops::RangeInclusive;
 
 use super::around::{Around, Met, Name};
-use super::lookups::Near;
+use super::lookups::{Beside, Near};
 use super::passed::Sought;
 use super::row::Row;
-use super::sets::{Miss, Stands};
+use super::sets::{LONG, Miss, Stands};
 use super::work::Work;
 use super::{Form, Job, Open, Place, Saw, View};
 use crate::tables::layout::class;
@@ -315,24 +315,43 @@ impl<'a> Rules<'a> {
         form
     }
 
+    /// How far a try looks for which none of the rules fits, if what stands `beside` its
+    /// glyph, before it or not, tells that: of a few rules by glyph, or of the only one of
+    /// a subtable, which `near` then keeps. O(1), so what is paid for the subtable pays
+    /// for this too.
+    #[inline(always)]
+    pub fn rule_out(&self, near: &Near, beside: impl FnOnce(bool) -> Beside) -> Option<Saw> {
+        if self.offsets.is_none() {
+            near.learn(|| {
+                let (side, number) = self.get(0)?.nearest()?;
+                Some((side == Side::Backtrack, table(self.subtable, number)))
+            });
+            return near.rules_out(beside);
+        }
+        if self.len() >= LONG || !matches!(self.numbers, Numbers::Glyphs) {
+            return None;
+        }
+        let beside = beside(false);
+        let fails = |rule: Rule| match rule.nearest() {
+            None | Some((Side::Backtrack, _)) => false,
+            Some((_, number)) => beside.0 != number.into(),
+        };
+        let out =
+            beside != Beside::UNKNOWN && (0..self.len()).all(|at| self.get(at).is_none_or(fails));
+        out.then_some(Saw::Next)
+    }
+
     /// The first rule that fits around the glyph at `first`, for the lookup
     /// `open`, and the farthest thing asked for. The places of its input
     /// then stand at the end of [`Job::taken`], for the caller to take off. No
-    /// rule fits once the work is spent. If the subtable has one rule, `near` learns
-    /// what that asks of the nearest glyph.
+    /// rule fits once the work is spent.
     ///
     /// Where a rule fails, most of those behind it fail too, so that place is asked
     /// first: O(rules), and for those left O(numbers), what [`Name::fits`] and the
     /// searches cost that no rule of the try has asked for yet, and all searches where a
     /// glyph may be stepped over.
     #[inline(always)]
-    pub fn first_fit(
-        &self,
-        job: &mut Job,
-        open: &Open,
-        near: &Near,
-        first: Place,
-    ) -> (Option<Fit<'a>>, Saw) {
+    pub fn first_fit(&self, job: &mut Job, open: &Open, first: Place) -> (Option<Fit<'a>>, Saw) {
         let taken = &mut job.taken;
         let start = taken.len();
         let mut around = Around {
@@ -358,7 +377,6 @@ impl<'a> Rules<'a> {
                 saw = saw.max(if before { Saw::More } else { around.saw(side) });
                 if let Answer::Fails(stands) = answer {
                     let Some(offsets) = self.offsets else {
-                        near.learn(before, table(self.subtable, number));
                         break;
                     };
                     let miss = Miss {
@@ -716,7 +734,7 @@ pub(super) mod tests {
                         view: input,
                         outside: input,
                     };
-                    let (fit, saw) = listed.first_fit(job, &open, &Near::default(), first);
+                    let (fit, saw) = listed.first_fit(job, &open, first);
                     let fit = fit.map(|(_, places)| (places, std::mem::take(&mut job.taken)));
                     let expected = first_by_steps(&job.row, &rules, first, flags);
                     assert_eq!(fit, expected, "{rules:?} at {first} of {before}a{behind}");
@@ -781,7 +799,7 @@ pub(super) mod tests {
                 let listed = Rules::of(false, 6, &set, 0, 97).expect("rules");
                 for first in (0..job.row.len()).chain(0..job.row.len()) {
                     job.lines.iter_mut().for_each(Line::forget);
-                    let (fit, _) = listed.first_fit(job, &open, &Near::default(), first);
+                    let (fit, _) = listed.first_fit(job, &open, first);
                     let fit = fit.map(|(_, places)| (places, std::mem::take(&mut job.taken)));
                     let expected = first_by_steps(&job.row, &rules, first, flags);
                     assert_eq!(fit, expected, "{rules:?} at {first} of {text}");
@@ -811,7 +829,7 @@ pub(super) mod tests {
             for &(kind, set, first) in tries {
                 job.lines.iter_mut().for_each(Line::forget);
                 let rules = Rules::of(false, kind, set, 0, job.row[first].glyph).expect("rules");
-                let (fit, _) = rules.first_fit(job, &open, &Near::default(), first);
+                let (fit, _) = rules.first_fit(job, &open, first);
                 job.taken.clear();
                 found.push(fit.map(|fit| fit.1));
             }
@@ -952,8 +970,7 @@ pub(super) mod tests {
                             view: input,
                             outside: input,
                         };
-                        let near = Near::default();
-                        let (fit, saw) = rules.first_fit(job, &open, &near, first);
+                        let (fit, saw) = rules.first_fit(job, &open, first);
                         (fit.map(|fit| fit.1), saw, std::mem::take(&mut job.taken))
                     };
                     starts.iter().map(find).collect()
@@ -983,11 +1000,10 @@ pub(super) mod tests {
                 view: input,
                 outside: input,
             };
-            let near = Near::default();
             let costs = [0, 1].map(|at| {
                 let rules = Rules::of(false, 6, &data[starts[at]..], 0, 97).expect("rules");
                 let before = work.left();
-                assert!(rules.first_fit(job, &open, &near, 4).0.is_none());
+                assert!(rules.first_fit(job, &open, 4).0.is_none());
                 before - work.left()
             });
             // The rule, and its five numbers. Before that, a look at each glyph and

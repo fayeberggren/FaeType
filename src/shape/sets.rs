@@ -106,7 +106,7 @@ impl<'a> Test<'a> {
 
 /// The rules from which on a set is long, and those of the longest that [`Ends`] takes
 /// in.
-const LONG: usize = 8;
+pub(super) const LONG: usize = 8;
 const LONGEST: usize = 1 << 12;
 
 /// The places for what is kept at first and at most.

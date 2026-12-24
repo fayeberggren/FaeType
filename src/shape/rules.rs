@@ -88,34 +88,26 @@ fn try_these<'a, S: Borrow<Subtable>>(
     let mut tried = nothing(place);
     let places = job.entry >= job.recipe.placing;
     // S1, but for a lookup that a rule calls (S3).
-    if level == 0 && open.view.passes(&job.row[place]) {
+    if level == 0 && open.view.flags != 0 && open.view.passes(&job.row[place]) {
         return tried;
     }
     job.lines.iter_mut().for_each(Line::forget);
-    let (mut saw, mut beside) = (Saw::First, None);
-    // Whether the glyphs beside this one tell that a subtable's only rule doesn't fit.
-    let mut out = |job: &Job, its: &Subtable| {
-        let beside = || *beside.get_or_insert_with(|| job.row.beside_of(place, &open.view));
-        let looked = its.near.rules_out(beside);
-        if let Some(looked) = looked {
-            saw = saw.max(looked);
-            job.row.looked_beside(place, looked == Saw::Next);
-        }
-        looked.is_some()
+    let mut sides = [None; 2];
+    let mut beside = |job: &Job, before: bool| {
+        let side = &mut sides[usize::from(before)];
+        *side.get_or_insert_with(|| job.row.stands_beside(place, before, &open.view))
     };
-    let mut next = match out(job, first.0.borrow()) {
-        true => next_begun(job, open, others, &mut before, place, level, |its| {
-            out(job, its)
-        }),
-        false => Some(first),
-    };
+    let mut next = Some(first);
     while let Some((subtable, data, index)) = next
         && job.work.charge(1)
     {
         let (its, glyph) = (subtable.borrow(), job.row[place].glyph);
         // N8.
         let applies = level == 0 || its.kind != 8 || places;
-        let applied = match Rules::of(places, its.kind, data, index, glyph).filter(|_| applies) {
+        let rules = Rules::of(places, its.kind, data, index, glyph).filter(|_| applies);
+        let out = rules.and_then(|rules| rules.rule_out(&its.near, |before| beside(job, before)));
+        let applied = match rules {
+            Some(_) if let Some(looked) = out => Err(looked),
             Some(rules) => by_rule(job, open, rules, (its, index), place, level),
             None if places => position(job, &open.view, its.kind, data, index, place),
             None => substitute(job, its.kind, data, index, place),
@@ -128,11 +120,13 @@ fn try_these<'a, S: Borrow<Subtable>>(
             }
             Err(looked) => tried.saw = tried.saw.max(looked),
         }
+        let mut saw = tried.saw;
         next = next_begun(job, open, others, &mut before, place, level, |its| {
-            out(job, its)
+            let looked = its.near.rules_out(|before| beside(job, before));
+            looked.inspect(|&looked| saw = saw.max(looked)).is_some()
         });
+        tried.saw = saw;
     }
-    tried.saw = tried.saw.max(saw);
     tried.matched |= job.work.spent();
     tried
 }
@@ -160,7 +154,7 @@ fn by_rule(
     level: u8,
 ) -> Result<Tried, Saw> {
     let start = job.taken.len();
-    let (fit, saw) = rules.first_fit(job, open, &subtable.near, place);
+    let (fit, saw) = rules.first_fit(job, open, place);
     let Some((rule, places)) = fit.filter(|_| !job.work.spent()) else {
         job.taken.truncate(start);
         return Err(saw);
@@ -562,8 +556,10 @@ pub(super) mod tests {
                 for _ in 0..2 {
                     assert!(!try_at(job, &open, subtables.iter(), 1, 0).matched);
                 }
-                let beside = job.row.beside_of(1, &open.view);
-                assert_eq!(subtables[0].near.rules_out(|| beside), Some(expected_saw));
+                let ruled = subtables[0]
+                    .near
+                    .rules_out(|before| job.row.stands_beside(1, before, &open.view));
+                assert_eq!(ruled, Some(expected_saw));
                 // Now `Near` skips the subtable, and `Notes` still sees the look.
                 let notes = Notes::new(3);
                 notes.begin(job.row.point(1), false);

@@ -188,25 +188,16 @@ impl<'a> Row<'a> {
         }
     }
 
-    /// The bits of the glyphs beside `place`, for a lookup that sees the row as
-    /// `view`. O(1).
+    /// What stands beside `place`, `before` it or behind it, for a lookup that sees the
+    /// row as `view`. O(1), and O(log marks) for a mark.
     #[inline(never)]
-    pub fn beside_of(&self, place: Place, view: &View) -> Beside {
-        [place + 1, place.wrapping_sub(1)].map(|at| {
-            let sees = |its: &&Record| {
-                let inside = !view.inside || its.syllable == self[place].syllable;
-                its.hidden == 0 && inside && !view.passes(its)
-            };
-            let seen = (at < self.len()).then(|| &self[at]).filter(sees);
-            seen.map_or(u32::MAX, |its| 1 << (its.glyph & 31))
-        })
-    }
-
-    /// Notes that the try at work looked from `place` at the glyph beside it,
-    /// `behind` or before it, if the run is learnt from. O(1).
-    #[inline(always)]
-    pub fn looked_beside(&self, place: Place, behind: bool) {
-        let _ = self.beside(place, behind);
+    pub fn stands_beside(&self, place: Place, before: bool, view: &View) -> Beside {
+        let inside = self.inside(place, view);
+        match self.beside(place, !before).filter(|&at| inside(at)) {
+            None => Beside::NOTHING,
+            Some(at) if self[at].hidden != 0 || is_passed(&self[at], view, 0) => Beside::UNKNOWN,
+            Some(at) => Beside(self[at].glyph.into()),
+        }
     }
 
     /// The first glyph behind `from` that the flags don't pass over, if it lies

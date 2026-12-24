@@ -220,16 +220,22 @@ impl<'a> Lookup<'a> {
     }
 }
 
-/// What the only rule of a subtable asks of the nearest glyph on one side, as far
-/// as tries have shown it: which glyphs can't stand there, by the last 5 bits of
-/// their numbers but for 31, and in the highest bit whether it is the side before the
-/// first glyph. Up to [`Near::NOTHING`] it is how often the rule has failed there.
+/// What stands beside a place: the number of a glyph, or one of these two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Beside(pub u32);
+
+impl Beside {
+    /// The row or the syllable ends there.
+    pub const NOTHING: Beside = Beside(1 << 16);
+    /// Something that is passed over or may be stepped over.
+    pub const UNKNOWN: Beside = Beside(u32::MAX);
+}
+
+/// What the only rule of a subtable asks of the nearest glyph on one side, once a try
+/// has read that: which glyphs can't stand there, by the last 5 bits of their numbers
+/// but for 31, and in the highest bit whether it is the side before the first glyph.
 #[derive(Debug, Default)]
 pub(super) struct Near(AtomicU32);
-
-/// The bits of the glyphs that a lookup sees nearest to a place, behind it and
-/// before it, or all where that isn't the glyph beside it.
-pub(super) type Beside = [u32; 2];
 
 /// Starts over; a copy learns for itself, as its own tries come.
 #[cfg(test)]
@@ -241,42 +247,44 @@ impl Clone for Near {
 
 impl Near {
     /// Stands for a rule whose glyphs there are too many to tell anything.
-    const NOTHING: u32 = 2;
+    const NOTHING: u32 = 1;
     const BEFORE: u32 = 1 << 31;
 
-    /// Notes that the rule has failed as it asks for a glyph of `coverage`, `before`
-    /// its first one or behind it. O(1).
-    pub fn learn(&self, before: bool, coverage: &[u8]) {
-        let failed = self.0.load(Relaxed);
-        if failed >= Near::NOTHING {
-            return;
+    /// Reads what the rule asks for there, unless that is done: `before` its first glyph
+    /// or behind it a glyph of a coverage, if it asks for any. O(1).
+    #[inline(always)]
+    pub fn learn<'a>(&self, nearest: impl FnOnce() -> Option<(bool, &'a [u8])>) {
+        if self.0.load(Relaxed) == 0 {
+            let learnt = nearest().and_then(|(before, coverage)| {
+                let mut may = 0_u32;
+                let add = |first: u16, last: u16| {
+                    let others = u32::from(last - first).min(31);
+                    may |= (u32::MAX >> (31 - others)).rotate_left(first.into());
+                };
+                coverage_ranges(coverage, 24, add)?;
+                let side = if before { Near::BEFORE } else { 0 };
+                (may != u32::MAX).then_some(!may & !Near::BEFORE | side)
+            });
+            self.0
+                .store(learnt.unwrap_or(0).max(Near::NOTHING), Relaxed);
         }
-        let mut may = 0_u32;
-        let add = |first: u16, last: u16| {
-            let others = u32::from(last - first).min(31);
-            may |= (u32::MAX >> (31 - others)).rotate_left(first.into());
-        };
-        let learnt = match failed == 1 && coverage_ranges(coverage, 24, add).is_some() {
-            true if may == u32::MAX => 0,
-            true if before => !may | Near::BEFORE,
-            true => !may & !Near::BEFORE,
-            false => 0,
-        };
-        self.0.store(learnt.max(failed + 1), Relaxed);
     }
 
-    /// How far a rule has looked that does not fit, if one of those `beside` it
-    /// tells that. O(1).
+    /// How far a rule has looked that does not fit, if what stands `beside` its first
+    /// glyph, before it or not, tells that. O(1).
     #[inline(always)]
-    pub fn rules_out(&self, beside: impl FnOnce() -> Beside) -> Option<Saw> {
+    pub fn rules_out(&self, beside: impl FnOnce(bool) -> Beside) -> Option<Saw> {
         let near = self.0.load(Relaxed);
         if near <= Near::NOTHING {
             return None;
         }
         let before = near >= Near::BEFORE;
-        let may = !near | Near::BEFORE;
-        let fits = may & beside()[usize::from(before)] != 0;
-        (!fits).then_some(if before { Saw::More } else { Saw::Next })
+        let out = match beside(before) {
+            Beside::UNKNOWN => false,
+            Beside::NOTHING => true,
+            Beside(glyph) => (near & !Near::BEFORE) >> (glyph & 31) & 1 != 0,
+        };
+        out.then_some(if before { Saw::More } else { Saw::Next })
     }
 }
 

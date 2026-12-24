@@ -134,15 +134,18 @@ fn a_rule_is_not_ruled_out_by_a_glyph_that_it_asks_for() {
             let asked = 40..40 + many;
             let coverage = coverage2(&[(asked.start, asked.end - 1, 0)]);
             let near = Near::default();
-            near.learn(before, &coverage);
-            near.learn(before, &coverage);
+            near.learn(|| Some((before, &coverage)));
             let is_out = |glyph: u16| {
-                let mut beside = [u32::MAX; 2];
-                beside[usize::from(before)] = 1 << (glyph & 31);
-                near.rules_out(|| beside).is_some()
+                near.rules_out(|side| {
+                    assert_eq!(side, before);
+                    Beside(glyph.into())
+                })
+                .is_some()
             };
             assert!(!asked.clone().any(is_out));
             assert_eq!((0..40).any(is_out), tells);
+            assert_eq!(near.rules_out(|_| Beside::NOTHING).is_some(), tells);
+            assert!(near.rules_out(|_| Beside::UNKNOWN).is_none());
         }
     }
 }
