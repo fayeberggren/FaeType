@@ -257,8 +257,9 @@ impl Component {
     /// after the composite's others, by `offset`, or, for a point-matched
     /// one, so that its point args[1] lands on the composite's point args[0].
     /// The composite's `phantoms` follow its other points, and the component's
-    /// own follow its points. A number past them matches nothing. O(p) for its
-    /// p points.
+    /// own follow its points. A number past them matches nothing. It charges
+    /// `work` for its points before it moves them, and again where two match.
+    /// O(p) for its p points.
     #[inline(always)]
     pub fn place(
         &self,
@@ -267,7 +268,8 @@ impl Component {
         offset: Point,
         phantoms: [Point; 4],
         own_phantoms: [Point; 4],
-    ) {
+        work: &mut Work,
+    ) -> Result<()> {
         let [a, b, c, d] = self.matrix;
         let transform = |[x, y]: Point| [a * x + c * y, b * x + d * y];
         let scaled = self.flags & (SCALED_COMPONENT_OFFSET | UNSCALED_COMPONENT_OFFSET)
@@ -278,6 +280,7 @@ impl Component {
             [moved[0] + shift[0], moved[1] + shift[1]]
         };
         let (composite, own) = points.split_at_mut(start);
+        work.charge(own.len() as u64)?;
         if self.matrix == [1.0, 0.0, 0.0, 1.0] {
             for point in &mut *own {
                 *point = [point[0] + shift[0], point[1] + shift[1]];
@@ -298,6 +301,7 @@ impl Component {
             let target = numbered(composite, phantoms, self.args[0]);
             let point = numbered(own, own_phantoms.map(place), self.args[1]);
             if let (Some(target), Some(point)) = (target, point) {
+                work.charge(own.len() as u64)?;
                 let delta = [target[0] - point[0], target[1] - point[1]];
                 for point in own {
                     point[0] += delta[0];
@@ -305,6 +309,7 @@ impl Component {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -719,14 +724,14 @@ fn load_glyph(
         if component.gives_metrics() {
             phantoms = own_phantoms;
         }
-        // Placing the component moves each of its points, and matching a
-        // point moves them again.
-        let moved = (scratch.points.len() - start) as u64;
-        budget
-            .work
-            .charge(moved * if component.matched() { 2 } else { 1 })?;
-        let points = &mut scratch.points[base..];
-        component.place(points, start - base, offset, phantoms, own_phantoms);
+        component.place(
+            &mut scratch.points[base..],
+            start - base,
+            offset,
+            phantoms,
+            own_phantoms,
+            &mut budget.work,
+        )?;
         if scratch.points.len() > MAX_POINTS {
             return Err(Error::Limit("points of a glyph"));
         }
@@ -1468,12 +1473,15 @@ pub mod tests {
             decode_work(&[square.clone(), pair], 1).1,
             3 + 2 * RECORD + 2 * (1 + 4 + 4)
         );
-        // A point-matched component's points move twice.
-        let matched = composite(&[(0, xy, [0, 0], vec![]), (0, 0, [2, 0], vec![])]);
-        assert_eq!(
-            decode_work(&[square, matched], 1).1,
-            3 + 2 * RECORD + 2 * (1 + 4) + 4 + 2 * 4
-        );
+        // A point-matched component's points move twice, but once where it or
+        // the composite has no point of the number.
+        for (points, moves) in [([2, 0], 2), ([8, 0], 1), ([2, 8], 1)] {
+            let matched = composite(&[(0, xy, [0, 0], vec![]), (0, 0, points, vec![])]);
+            assert_eq!(
+                decode_work(&[square.clone(), matched], 1).1,
+                3 + 2 * RECORD + 2 * (1 + 4) + 4 + moves * 4
+            );
+        }
     }
 
     #[test]

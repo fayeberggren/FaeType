@@ -227,8 +227,7 @@ impl Glyf<'_, '_> {
                 phantoms.clone_from(&theirs);
             }
             let layers = &mut self.layers.points;
-            let moved = (layers[0].len() - start) * layers.len();
-            self.budget.work.charge(moved as u64 / POINTS + 1)?;
+            let mut moved = Work::new(u64::MAX);
             for (at, points) in layers.iter_mut().enumerate() {
                 component.place(
                     &mut points[base..],
@@ -236,8 +235,10 @@ impl Glyf<'_, '_> {
                     offsets.get(at).map_or([0.0; 2], |offsets| offsets[place]),
                     phantoms.get(at).copied().unwrap_or_default(),
                     theirs.get(at).copied().unwrap_or_default(),
-                );
+                    &mut moved,
+                )?;
             }
+            self.budget.work.charge(moved.spent / POINTS + 1)?;
             if layers[0].len() > glyf::MAX_POINTS {
                 return Err(Error::Limit("points of a glyph"));
             }
