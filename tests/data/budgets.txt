@@ -46,7 +46,7 @@ raster-cjk x86-64-v3 134471
 union x86-64-v3 56233
 stroke-icon x86-64-v3 82045
 strips x86-64-v3 152270
-gpu-cpu-side x86-64-v3 2711
+gpu-cpu-side x86-64-v3 2863
 paint-emoji x86-64-v3 5040847
 math-lookup x86-64-v3 162
 math-stretch x86-64-v3 1208
@@ -74,7 +74,7 @@ raster-cjk x86-64-v2 138080
 union x86-64-v2 55872
 stroke-icon x86-64-v2 87328
 strips x86-64-v2 159312
-gpu-cpu-side x86-64-v2 2975
+gpu-cpu-side x86-64-v2 3167
 paint-emoji x86-64-v2 5311049
 math-lookup x86-64-v2 181
 math-stretch x86-64-v2 1346

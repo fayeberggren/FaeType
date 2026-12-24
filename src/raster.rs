@@ -423,16 +423,16 @@ impl RasterBatch {
 
     /// Adds the job of filling `figure` into an image of its raster's size,
     /// in the last sequence or, when that would pass the scratch, a new one;
-    /// returns its index. `None`, nothing added, for a figure that is drawn
-    /// [four times as large](Shape::is_large), which only the CPU does. O(p)
-    /// for p points of its polylines.
+    /// returns its index. `None`, nothing added, for a figure that only the CPU
+    /// draws: one drawn [four times as large](Shape::is_large), or with points
+    /// outside its raster. O(p) for p points of its polylines.
     ///
     /// # Panics
     ///
     /// When the job alone passes the scratch.
     pub fn push(&mut self, figure: &Figure) -> Option<usize> {
         let (Raster { width, height, .. }, shape) = (figure.raster(), figure.shape());
-        (!shape.is_large()).then(|| self.push_polylines(width, height, 0, shape.polylines()))
+        (figure.suits_gpu()).then(|| self.push_polylines(width, height, 0, shape.polylines()))
     }
 
     /// [`RasterBatch::push`] of a strip of `tiling`, from the winding left of

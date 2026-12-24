@@ -2117,7 +2117,11 @@ This takes O(Σ cells crossed).
   last column adds nothing.
 
 The GPU executor runs one invocation per segment with atomic adds. Integer
-addition does not depend on order, so any order gives the same cells.
+addition does not depend on order, so any order gives the same cells. Its
+kernel relies on every point lying within the raster: then an invocation ends
+after as many steps as its segment crosses cells, and adds to no cell but the
+raster's. `RasterBatch::push` and `Tiling::build` check it, and leave any other
+figure to the CPU.
 
 ### Step 4: resolve
 

@@ -29,6 +29,19 @@ impl Figure {
         &self.shape
     }
 
+    /// Whether the GPU can draw it: it is not [large](Shape::is_large), and all
+    /// its points lie in its raster or on its sides. The kernels rely on that,
+    /// to end after as many steps as a line crosses cells and to add to no
+    /// cell but the raster's. O(p) for p points.
+    pub(crate) fn suits_gpu(&self) -> bool {
+        let Raster { width, height, .. } = self.raster;
+        let [right, bottom] = [width, height].map(|side| side as i32 * UNIT);
+        // The sign of each distance to a side is set where a point is past it.
+        let points = self.shape.polylines.points.iter();
+        let past = points.fold(0, |past, [x, y]| past | x | y | (right - x) | (bottom - y));
+        !self.shape.is_large() && past >= 0
+    }
+
     /// Draws the coverage of its raster to `out`, 0 before, rows `stride`
     /// bytes apart, by the [chosen](Kernel::chosen) kernel. O(as for
     /// [`Rasterizer::fill`]).
@@ -157,7 +170,8 @@ fn crossed(polygons: &Polygons, side: i32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raster::MAX_RASTER;
+    use crate::raster::{MAX_RASTER, RasterBatch};
+    use crate::strips::Tiling;
     use crate::test_memory::peak_while;
 
     /// A square of `side` px whose corner lies at `at` px.
@@ -204,6 +218,34 @@ mod tests {
             let (figure, [fill, _]) = set(&[square([-3, -3], 512)], raster(512), limit);
             assert_eq!(fill.is_some(), filled);
             assert_eq!(figure.shape.polylines.points.is_empty(), !filled);
+        }
+    }
+
+    #[test]
+    fn leaves_what_passes_its_raster_to_the_cpu() {
+        let raster = Raster {
+            x: -3,
+            y: 5,
+            width: 4,
+            height: 2,
+        };
+        let [left, top, right, bottom] = [-3, 5, 1, 7].map(|side| side * UNIT);
+        let inside = [[left, top], [right, top], [right, bottom], [left, bottom]];
+        for (corner, point, suits) in [
+            (0, inside[0], true),
+            (0, [left - 1, top], false),
+            (1, [right, top - 1], false),
+            (2, [right + 1, bottom], false),
+            (3, [left, bottom + 1], false),
+        ] {
+            let mut contour = inside.to_vec();
+            contour[corner] = point;
+            let (figure, [fill, _]) = set(&[contour], raster, u64::MAX);
+            assert!(fill.is_some());
+            let mut batch = RasterBatch::default();
+            assert_eq!(batch.push(&figure).is_some(), suits, "{point:?}");
+            assert_eq!(batch.is_empty(), !suits);
+            assert_eq!(Tiling::default().build(&figure), suits, "{point:?}");
         }
     }
 

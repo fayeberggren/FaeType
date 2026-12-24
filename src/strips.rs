@@ -264,14 +264,14 @@ impl Tiling {
     }
 
     /// Tiles what `figure` fills into strips and spans, and gives whether it
-    /// did: a figure that is drawn [four times as
-    /// large](crate::raster::Shape::is_large) has none, as only the CPU draws
-    /// it. O(p + h + s) for p points, h tile rows their lines cross, and s
-    /// strips and spans.
+    /// did: a figure that only the CPU draws
+    /// ([`RasterBatch::push`](crate::raster::RasterBatch::push)) has none.
+    /// O(p + h + s) for p points, h tile rows their lines cross, and s strips
+    /// and spans.
     #[must_use]
     pub fn build(&mut self, figure: &Figure) -> bool {
         self.clear();
-        if figure.shape().is_large() {
+        if !figure.suits_gpu() {
             return false;
         }
         let Raster { width, height, .. } = figure.raster();
