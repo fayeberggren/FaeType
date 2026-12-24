@@ -2,7 +2,7 @@
 //! glyphs, each at a place of its own, it is a composite of these, as an
 //! accented letter is of the letter and its accent.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use super::truetype::{Contours, Moves, Variations};
@@ -19,10 +19,11 @@ const CONTOUR: u64 = 64;
 /// What tells a glyph's contours from others'.
 #[derive(Debug)]
 struct Glyph {
-    /// What each contour is but for where it lies.
-    contours: Vec<u64>,
+    /// What each contour is but for where it lies, and how it lies from the one
+    /// before it.
+    contours: Vec<[u64; 2]>,
     /// Where each starts, then for each of `regions` how far it moves that.
-    starts: Vec<Vec<[i16; 2]>>,
+    starts: Vec<[i16; 2]>,
     regions: Vec<u16>,
     moves: Moves,
     overlap: bool,
@@ -40,32 +41,19 @@ fn hashed(value: impl Hash) -> u64 {
 
 impl Glyph {
     /// The default layer and each region's.
-    fn layers(&self) -> impl Iterator<Item = (Option<u16>, &Vec<[i16; 2]>)> {
+    fn layers(&self) -> impl Iterator<Item = (Option<u16>, &[[i16; 2]])> {
         let regions = self.regions.iter().copied().map(Some);
-        [None].into_iter().chain(regions).zip(&self.starts)
-    }
-
-    /// Where contour `at` starts, or how far `region` moves that. O(r) for r
-    /// regions.
-    fn start(&self, at: usize, region: Option<u16>) -> [i16; 2] {
-        let own = self.layers().find(|(own, _)| *own == region);
-        own.map_or([0; 2], |(_, starts)| starts[at])
+        let layers = self.starts.chunks(self.contours.len().max(1));
+        [None].into_iter().chain(regions).zip(layers)
     }
 
     /// What tells the contours from `from` on from others: the first alone, with
-    /// the next, and so on. O(r) each for r regions.
+    /// the next, and so on. O(1) each.
     fn runs(&self, from: usize) -> impl Iterator<Item = u64> {
         let mut hasher = DefaultHasher::new();
         (from..self.contours.len()).map(move |at| {
-            let step = |(region, starts): (Option<u16>, &Vec<[i16; 2]>)| match minus(
-                starts[at],
-                starts[at.max(from + 1) - 1],
-            ) {
-                [0, 0] => 0,
-                step => hashed((region, step)),
-            };
-            let steps = self.layers().map(step).fold(0, u64::wrapping_add);
-            (self.contours[at], steps).hash(&mut hasher);
+            let [own, step] = self.contours[at];
+            (own, if at > from { step } else { 0 }).hash(&mut hasher);
             hasher.finish()
         })
     }
@@ -79,41 +67,38 @@ impl Composites {
     /// Adds the next glyph, as [`Contours::write`] and [`Variations::push`] have
     /// it. The work joins `work`. O(p × l) for p points in l layers.
     pub fn push(&mut self, glyph: &Contours, moves: Moves, overlap: bool, work: &mut u64) {
-        *work += CONTOUR * glyph.ends().len() as u64;
-        let starts = [0].into_iter().chain(glyph.ends().iter().copied());
-        let ranges = || {
-            starts
-                .clone()
-                .zip(glyph.ends())
-                .map(|(start, end)| start..*end)
-        };
+        let count = glyph.ends().len();
+        *work += CONTOUR * count as u64;
+        let ends = glyph.ends().iter().copied();
+        let from: Vec<usize> = [0].into_iter().chain(ends).collect();
         let mut steps: Vec<[i32; 2]> = Vec::new();
-        let regions = glyph.regions.iter().copied().map(Some);
-        let layers = || [None].into_iter().chain(regions.clone()).zip(&glyph.layers);
-        let contour = |range: std::ops::Range<usize>| {
-            let mut all = hashed(&glyph.on()[range.clone()]);
-            for (region, points) in layers() {
-                let start = points[range.start];
+        let contour = |at: usize| {
+            let own = from[at]..from[at + 1];
+            let mut all = [hashed(&glyph.on()[own.clone()]), 0];
+            let regions = glyph.regions.iter().copied().map(Some);
+            for (region, points) in [None].into_iter().chain(regions).zip(&glyph.layers) {
+                let start = points[own.start];
                 steps.clear();
-                steps.extend(
-                    points[range.clone()]
-                        .iter()
-                        .map(|point| minus(*point, start)),
-                );
-                if steps.iter().any(|step| *step != [0; 2]) {
-                    all = all.wrapping_add(hashed((region, steps.as_flattened())));
+                steps.extend(points[own.clone()].iter().map(|point| minus(*point, start)));
+                let step = [minus(start, points[from[at.saturating_sub(1)]])];
+                for (all, steps) in all.iter_mut().zip([&steps[..], &step]) {
+                    if steps.iter().any(|step| *step != [0; 2]) {
+                        *all = all.wrapping_add(hashed((region, steps.as_flattened())));
+                    }
                 }
             }
             all
         };
-        let contours = ranges().map(contour).collect();
-        let first = |points: &Vec<[i32; 2]>| {
-            let starts = ranges().map(|range| points[range.start].map(|value| value as i16));
-            starts.collect()
+        let contours = (0..count).map(contour).collect();
+        let first = |points: &Vec<[i32; 2]>| -> Vec<[i16; 2]> {
+            let starts = from[..count].iter().map(|&at| points[at]);
+            starts
+                .map(|start| start.map(|value| value as i16))
+                .collect()
         };
         self.0.push(Glyph {
             contours,
-            starts: glyph.layers.iter().map(first).collect(),
+            starts: glyph.layers.iter().flat_map(first).collect(),
             regions: glyph.regions.clone(),
             moves,
             overlap,
@@ -133,7 +118,7 @@ impl Composites {
             let glyph = &self.0[at];
             let count = glyph.contours.len();
             // With all so near, those of two lie within 16 bits of each other.
-            let mut starts = glyph.starts.iter().flatten().flatten();
+            let mut starts = glyph.starts.iter().flatten();
             if !starts.all(|value| value.unsigned_abs() < 1 << 14) {
                 continue;
             }
@@ -160,8 +145,8 @@ impl Composites {
 
     /// Has the glyphs at `offsets` in `glyf`, with their `variations`, made of
     /// others where they can be, and returns the most that one is made of. The
-    /// work joins `work`. O(b) for the b bytes of both, and
-    /// O(as for [`Composites::parts`]).
+    /// work joins `work`. O(b) for the b bytes of both, O(p × r log r) for p parts
+    /// and the r regions that move them, and O(as for [`Composites::parts`]).
     pub fn write(
         self,
         glyf: &mut Vec<u8>,
@@ -186,12 +171,19 @@ impl Composites {
             } else {
                 // Its bounds stay.
                 let mut out = [&(-1i16).to_be_bytes(), &glyf[own.start + 2..][..8]].concat();
-                let place = |&(part, at): &(u16, usize), region| {
-                    minus(
-                        glyph.start(at, region),
-                        self.0[usize::from(part)].start(0, region),
-                    )
-                };
+                // How far each part goes from where its contours lie, and how far
+                // each region moves it.
+                let mut places: BTreeMap<Option<u16>, Vec<[i32; 2]>> = BTreeMap::new();
+                for (number, &(part, at)) in parts.iter().enumerate() {
+                    for (own, at, sign) in [(glyph, at, 1), (&self.0[usize::from(part)], 0, -1)] {
+                        for (region, starts) in own.layers() {
+                            let still = || vec![[0; 2]; parts.len()];
+                            let by = &mut places.entry(region).or_insert_with(still)[number];
+                            by[0] += sign * i32::from(starts[at][0]);
+                            by[1] += sign * i32::from(starts[at][1]);
+                        }
+                    }
+                }
                 for (number, part) in parts.iter().enumerate() {
                     let more = if number + 1 < parts.len() {
                         MORE_COMPONENTS
@@ -207,7 +199,7 @@ impl Composites {
                     let mut words = |words: &[u16]| {
                         out.extend(words.iter().flat_map(|word| word.to_be_bytes()))
                     };
-                    match place(part, None).map(|by| (by as u16, i8::try_from(by))) {
+                    match places[&None][number].map(|by| (by as u16, i8::try_from(by))) {
                         [(_, Ok(x)), (_, Ok(y))] => {
                             words(&[flags, part.0, u16::from_be_bytes([x as u8, y as u8])]);
                         }
@@ -217,20 +209,10 @@ impl Composites {
                 glyf[end..end + out.len()].copy_from_slice(&out);
                 end += out.len();
                 if simple.is_some() {
-                    let theirs = parts
+                    let layers = places
                         .iter()
-                        .flat_map(|(part, _)| &self.0[usize::from(*part)].regions);
-                    let regions: BTreeSet<u16> =
-                        glyph.regions.iter().chain(theirs).copied().collect();
-                    let layers: Vec<(u16, Vec<[i32; 2]>)> = (regions.into_iter())
-                        .map(|region| {
-                            (
-                                region,
-                                parts.iter().map(|part| place(part, Some(region))).collect(),
-                            )
-                        })
-                        .collect();
-                    let layers = layers.iter().map(|(region, places)| (*region, &places[..]));
+                        .filter_map(|(region, places)| Some(((*region)?, &places[..])))
+                        .filter(|(_, places)| places.iter().any(|by| *by != [0; 2]));
                     variations.push(parts.len(), layers, &glyph.moves, work);
                 }
             }
@@ -384,6 +366,8 @@ mod tests {
             (&[letter, higher], false),
             // One that does not vary is none of the glyph that does.
             (&[letter, (3, [0, 300], None)], false),
+            // The region moves these as it does their glyphs.
+            (&[letter, (3, [0, 300], accent.2)], false),
         ]);
         let parts = components(&glyphs[2]).unwrap();
         assert_eq!(parts, [(MORE_COMPONENTS, 0, [0, 0]), (0, 1, [0, 300])]);
@@ -391,8 +375,10 @@ mod tests {
         let mut expected = Variations::default();
         let by = [[0, 0], [11, 20]];
         expected.push(2, [(5, &by[..])].into_iter(), &[(5, [9, 0, 0])], &mut 0);
+        expected.push(2, [].into_iter(), &[(5, [9, 0, 0])], &mut 0);
         assert_eq!(variations.glyphs().nth(2), expected.glyphs().next());
-        assert_eq!(variations.glyphs().count(), 4);
+        assert_eq!(variations.glyphs().nth(4), expected.glyphs().nth(1));
+        assert_eq!(variations.glyphs().count(), 5);
     }
 
     #[test]
