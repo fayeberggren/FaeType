@@ -46,7 +46,7 @@ mod draw;
 pub mod filter;
 pub mod gradient;
 pub mod image;
-pub(crate) mod pixels;
+mod pixels;
 mod plan;
 #[cfg(test)]
 mod tests;
