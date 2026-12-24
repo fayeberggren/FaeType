@@ -3825,7 +3825,7 @@ multiple of its ceiling at that CPU level:
 | CPU rasterisation, 16 px glyph of a variable CJK font, greyscale | Its budget file only | — | No ceiling | No ceiling | Not measured | Not measured |
 | Union of contours, 16 px glyph, 120 segments, 3 contours | 84.000 | — | within (0,7 ×) | within (0,7 ×) | not measured | not measured |
 | Stroke and rasterise a 24 px centre-line icon | 190.000 | 200.000 | within (0,4 ×) | within (0,4 ×) | not measured | not measured |
-| Sparse-strip fill, 512 px glyph | 450.000 | 600.000 | within (0,3 ×) | within (0,3 ×) | not measured | not measured |
+| Sparse strips of a 512 px glyph: tiling and batching | 450.000 | 600.000 | within (0,3 ×) | within (0,3 ×) | not measured | not measured |
 | GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the union | 4.000 per glyph | — | within (0,7 ×) | within (0,7 ×) | not measured | not measured |
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling | No ceiling | No ceiling |
 | `MATH` constant or kern lookup | 200 | — | within (0,8 ×) | within (0,9 ×) | within (0,9 ×) | within (0,9 ×) |
