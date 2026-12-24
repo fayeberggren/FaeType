@@ -121,11 +121,18 @@ impl Shape {
     }
 
     /// Whether it covers all of `[x0, y0, x1, y1]`, in pixels, whole, and
-    /// none of its lines passes there. O(p) for p points.
+    /// none of its lines passes there. Where a [union](Shape::unite) leaves a
+    /// level edge out, its other lines tell that it ends there: those left of
+    /// the area then stop winding around it below that height. O(p) for p
+    /// points.
     pub fn surrounds(&self, [x0, y0, x1, y1]: [f64; 4]) -> bool {
         let unit = f64::from(self.scale() * UNIT);
-        let [x0, y0, x1, y1] = [x0 * unit, y0 * unit, x1 * unit, y1 * unit];
-        let mut winding = 0;
+        // All points lie at whole units, so the rows between two of them are
+        // alike, and the sums exact.
+        let [x0, x1] = [x0 * unit, x1 * unit];
+        let [y0, y1] = [(y0 * unit).floor(), (y1 * unit).ceil()];
+        // At the area's top, and over its height.
+        let (mut winding, mut cover) = (0, 0.0);
         for polyline in self.polylines.contours() {
             for ends in polyline.windows(2) {
                 let [[ax, ay], [bx, by]] = [ends[0], ends[1]].map(|p| p.map(f64::from));
@@ -136,8 +143,12 @@ impl Shape {
                 // Left of it, what passes the height of its top.
                 if left {
                     winding += i32::from(ay <= y0) - i32::from(by <= y0);
+                    cover += by.max(y0).min(y1) - ay.max(y0).min(y1);
                 }
             }
+        }
+        if cover != f64::from(winding) * (y1 - y0) {
+            return false;
         }
         match self.rule {
             FillRule::NonZero => winding != 0,
@@ -306,6 +317,21 @@ mod tests {
         assert!(!rectangles(&twice, EvenOdd).surrounds(area));
         let corner = [[0, 0, 9, 10], [7, 9, 9, 10]];
         assert!(!rectangles(&corner, EvenOdd).surrounds(area));
+        // Two that overlap, whose right sides fall. Their union leaves out the
+        // lower side of the first and the upper side of the second.
+        let mut united = rectangles(&[[10, 0, 0, 10], [15, 5, 5, 17]], NonZero);
+        united.unite(&mut Union::default(), u64::MAX, usize::MAX);
+        assert!(!united.is_large());
+        for (area, whole) in [
+            ([1.0, 2.0, 4.0, 10.0], true),
+            ([1.0, 8.0, 4.0, 12.0], false),
+            ([11.0, 5.0, 14.0, 9.0], true),
+            ([11.0, 3.0, 14.0, 9.0], false),
+            ([6.0, 0.1, 9.0, 16.2], true),
+            ([6.0, 0.1, 9.0, 17.2], false),
+        ] {
+            assert_eq!(united.surrounds(area), whole, "{area:?}");
+        }
     }
 
     #[test]
