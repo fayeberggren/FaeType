@@ -1578,9 +1578,12 @@ mod tests {
         // Version 0 with a subtable of format 0 for one pair.
         let kern = |coverage| numbers(&[0, 1, 0, 20, coverage, 1, 6, 0, 0, 1, 2, 50]);
         let (along, across) = (kern(1), kern(5));
-        // The subtable's length reaches past the table.
+        // The last subtable's length counts for nothing, also past the table (Q7).
+        let mut longer = across.clone();
+        longer[7] += 1;
+        // No version that there is.
         let mut faulty = across.clone();
-        faulty[7] += 1;
+        faulty[1] = 2;
         // They leave no switch for `kern`.
         let values = (1..=40).map(|value| format!("ss10[0:1]={value} "));
         let many = values.collect::<String>() + "kern=0 kern[0:1]=1";
@@ -1624,6 +1627,7 @@ mod tests {
             ),
             (Arabic, "", vec![(b"kern", across.clone())], "k"),
             (Latin, "kern=0", vec![(b"kern", across)], ""),
+            (Latin, "", vec![(b"kern", longer)], "k"),
             (Latin, "", vec![(b"kern", faulty)], "b"),
             (
                 Latin,
