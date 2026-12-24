@@ -579,17 +579,26 @@ pub fn generate(
     let (both_of, both) = number(record_of.into_iter().zip(class_of).collect());
     let both_of: Vec<u16> = both_of.iter().map(|&at| at as u16).collect();
     let (rows, leaves) = trie::cut(&both_of, 64);
-    let (planes, rows) = trie::cut(&rows, 64);
-    if (planes[0], &rows[..2]) != (0, &[0, 64]) {
+    if rows[..2] != [0, 64] {
         return Err("ASCII does not come first in the trie".into());
     }
+    // Those of up to three bytes find their row without a plane.
+    let (first, beyond) = rows.split_at(1 << 10);
+    let (planes, beyond) = trie::cut(beyond, 64);
+    let beyond_first = planes.iter().map(|plane| (1 << 10) + plane);
+    let planes: Vec<u16> = (0..16)
+        .map(|plane| plane << 6)
+        .chain(beyond_first)
+        .collect();
+    let rows = [first, &beyond].concat();
     let leaf = |of: fn(&(usize, usize)) -> usize| {
         let values = leaves.iter().map(|&at| of(&both[usize::from(at)]));
         values.collect::<Vec<usize>>()
     };
     writeln!(
         out,
-        "/// Where the 64 `ROWS` of each 4.096 code points start."
+        "/// Where the 64 `ROWS` of each 4.096 code points start, one after another up to
+/// U+FFFF."
     )
     .unwrap();
     trie::array(&mut out, "PLANES", "u16", &planes);

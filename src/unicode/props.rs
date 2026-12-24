@@ -28,7 +28,11 @@ impl Place {
     /// The place of `c`. O(1).
     pub fn of(c: char) -> Place {
         let c = c as usize;
-        Place::at(data::PLANES[c >> 12], c >> 6, c)
+        let row = match c {
+            ..0x1_0000 => c >> 6,
+            _ => usize::from(data::PLANES[c >> 12]) + (c >> 6 & 63),
+        };
+        Place::at(row, c)
     }
 
     /// The place of the character that starts at `at` in the UTF-8 `text`, and
@@ -40,25 +44,23 @@ impl Place {
         let first = usize::from(lead);
         Some(match lead {
             ..0x80 => (Place(first), at + 1),
-            // Below U+1000, whose rows come first.
-            0x80..0xE0 => (Place::at(0, first & 0x1F, byte(1)), at + 2),
+            0x80..0xE0 => (Place::at(first & 0x1F, byte(1)), at + 2),
             0xE0..0xF0 => {
-                let plane = data::PLANES[first & 0xF];
-                (Place::at(plane, byte(1), byte(2)), at + 3)
+                let row = (first & 0xF) << 6 | byte(1) & 63;
+                (Place::at(row, byte(2)), at + 3)
             }
             _ => {
                 let plane = data::PLANES[(first & 7) << 6 | byte(1) & 63];
-                (Place::at(plane, byte(2), byte(3)), at + 4)
+                let row = usize::from(plane) + (byte(2) & 63);
+                (Place::at(row, byte(3)), at + 4)
             }
         })
     }
 
-    /// The place that the low 6 bits of `row` and `last` have from `plane` on.
-    /// O(1).
+    /// The place in `row` that the low 6 bits of `last` have. O(1).
     #[inline(always)]
-    fn at(plane: u16, row: usize, last: usize) -> Place {
-        let row = data::ROWS[usize::from(plane) + (row & 63)];
-        Place(usize::from(row) + (last & 63))
+    fn at(row: usize, last: usize) -> Place {
+        Place(usize::from(data::ROWS[row]) + (last & 63))
     }
 
     /// O(1).

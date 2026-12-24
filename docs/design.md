@@ -3548,7 +3548,8 @@ a character. There are 247. What one of the passes takes each for is a table of
 
 One trie of three stages leads to a character's `Place`, which gives its class and
 its record. The stages part the code points where UTF-8 does, so
-`Place::read` takes the bytes of a text as they are. The trie takes 109 KiB.
+`Place::read` takes the bytes of a text as they are, and a character of up to three
+bytes skips the first stage. The trie takes 110 KiB.
 
 A pass over a text of your own can read each character's place once and give its
 class to several rules at a time, as `segment::flags` does for grapheme clusters
