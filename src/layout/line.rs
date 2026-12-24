@@ -16,7 +16,7 @@ use crate::unicode::props;
 use super::breaking::{Broken, Piece};
 use super::itemize::Presentation;
 use super::paragraph::Paragraph;
-use super::shaped::{Cluster, Item, Kind, Orientation, Shapes, on_grid, opens, pixels};
+use super::shaped::{Cluster, Item, Kind, Orientation, Shapes, Widens, on_grid, pixels};
 use super::spacing::Space;
 use super::{Align, InlineBox, ParagraphLayout, Style, WritingMode};
 
@@ -163,14 +163,18 @@ pub struct PlacedBox<'a> {
     pub style: &'a Style,
 }
 
-/// The justification of a segment: the space after each opportunity, and the
-/// clusters of its shaping that take it: from its first that shows to the
-/// line's last content cluster, or to the segment's last where that has no
-/// opportunity before the next segment, else to the end.
-#[derive(Clone, Debug, Default)]
+/// The justification of a segment that shows a cluster.
+#[derive(Clone, Debug)]
 struct Justify {
+    /// The space of each opportunity in pixels.
     each: f64,
+    /// Its clusters from the first that shows to the last content one that
+    /// does: the opportunities between these are its own.
     clusters: Range<usize>,
+    /// Whether it also has the space of one before all its clusters, and after
+    /// them, where it meets another segment ([`Context::fill`]). Only one that
+    /// runs right to left has any before them.
+    ends: [bool; 2],
 }
 
 /// A run of a line's clusters of one piece, bidi level, and style span.
@@ -181,7 +185,8 @@ pub(super) struct Segment {
     span: usize,
     /// Its left edge from the line's.
     x: f64,
-    justify: Justify,
+    /// None where justification widens nothing in it.
+    justify: Option<Justify>,
     /// The clusters of its shaping whose letter spacing before, and after,
     /// them is dropped, as a line has none at its ends.
     trim: [Option<usize>; 2],
@@ -249,17 +254,17 @@ impl<'a> Placed<'a> {
         &self.shapes.items[self.segment.piece.item]
     }
 
-    /// The justification opportunities of its clusters `range` that the
-    /// justification takes: those onto the next cluster of the shaping, and
-    /// its last cluster's onto the next segment. O(1).
-    fn opportunities(&self, range: Range<usize>) -> usize {
-        let taken = &self.segment.justify.clusters;
-        let (start, end) = (range.start.max(taken.start), range.end.min(taken.end));
-        if start >= end {
-            return 0;
-        }
-        let last = self.clusters().end - 1;
-        self.shapes.opportunities(start, end.min(last)) + usize::from(end > last)
+    /// The opportunities whose space `justify`, its justification, puts in its
+    /// clusters `range`, each with the cluster before it but for the one before
+    /// them all. O(1).
+    fn opportunities(&self, justify: &Justify, range: Range<usize>) -> usize {
+        let Range { start, end } = self.clusters();
+        let [before, after] = justify.ends;
+        let within = |k: usize| k.clamp(justify.clusters.start, justify.clusters.end);
+        self.shapes
+            .opportunities(within(range.start), within(range.end))
+            + usize::from(before && range.contains(&start))
+            + usize::from(after && range.contains(&(end - 1)))
     }
 
     /// The advance of its clusters `range` with their letter spacing. O(1).
@@ -277,9 +282,9 @@ impl<'a> Placed<'a> {
     /// justification space. O(1).
     fn advance(&self, range: Range<usize>) -> f64 {
         let own = self.own(range.clone());
-        match self.segment.justify.each {
-            0.0 => own,
-            each => own + each * self.opportunities(range) as f64,
+        match &self.segment.justify {
+            None => own,
+            Some(justify) => own + justify.each * self.opportunities(justify, range) as f64,
         }
     }
 
@@ -300,11 +305,15 @@ impl<'a> Placed<'a> {
     }
 
     /// Where the glyphs of cluster `k` start: past the letter spacing on its
-    /// left, and right to left past its justification space. O(1).
+    /// left, and right to left between its justification spaces. O(1).
     fn glyphs_left(&self, k: usize) -> f64 {
         let space = self.space(k);
         if self.rtl() {
-            self.edge(k) - self.own(k..k + 1) + f64::from(space.tail)
+            let before = match &self.segment.justify {
+                Some(justify) if justify.ends[0] && k == self.clusters().start => justify.each,
+                _ => 0.0,
+            };
+            self.edge(k) - before - self.own(k..k + 1) + f64::from(space.tail)
         } else {
             self.edge(k) + f64::from(space.lead)
         }
@@ -706,25 +715,25 @@ impl<'a> Context<'a> {
                 level,
                 span,
                 x: 0.0,
-                justify: Justify::default(),
+                justify: None,
                 trim: [None; 2],
             });
             k = end;
         }
     }
 
-    /// The last content cluster of the line `segments`, in logical order, by
-    /// its segment's index and its own; the advance of the white space and
+    /// Where the last content cluster starts of the line `segments`, in logical
+    /// order, as a byte offset; the advance of the white space and
     /// separators that hang after it; and where the separators start, the
     /// line's end being byte offset `end`. O(h) for the h clusters that hang.
-    fn content(&self, segments: &[Segment], end: usize) -> (Option<(usize, usize)>, f64, usize) {
+    fn content(&self, segments: &[Segment], end: usize) -> (Option<usize>, f64, usize) {
         let (mut hang, mut content_end, mut breaks) = (0.0, end, true);
-        for (s, segment) in segments.iter().enumerate().rev() {
+        for segment in segments.iter().rev() {
             let shapes = self.shapes(&segment.piece);
             for k in segment.piece.clusters.clone().rev() {
                 let cluster = &shapes.clusters[k];
                 if !cluster.kind.hangs() {
-                    return (Some((s, k)), hang, content_end);
+                    return (Some(cluster.range().start), hang, content_end);
                 }
                 hang += shapes.advance(k..k + 1);
                 breaks &= cluster.kind == Kind::Break;
@@ -736,31 +745,30 @@ impl<'a> Context<'a> {
         (None, hang, content_end)
     }
 
-    /// Drops the letter spacing at both ends of the line `segments`, in
-    /// logical order, as L2 orders them: before what shows first along its
-    /// paragraph's direction, and after what shows last up to `last`, its last
-    /// content cluster ([`Context::content`]), and before an ellipsis, whose
-    /// own space stands between them. O(s + h) for s segments and h clusters
-    /// at its ends that hang or are hidden.
-    fn trim(&self, segments: &mut [Segment], last: Option<(usize, usize)>) {
+    /// Drops the letter spacing at both ends of the line `segments`, in visual
+    /// order: before what shows first along its paragraph's direction, and after
+    /// what shows last there up to `last`, where its last content cluster starts
+    /// ([`Context::content`]), and before an ellipsis, whose own space stands
+    /// between them. O(s + h) for s segments and h clusters at its ends that hang
+    /// or are hidden.
+    fn trim(&self, segments: &mut [Segment], last: Option<usize>) {
         let level = self.paragraph.source.level;
         // Whether a segment runs against its paragraph's direction.
         let turned = |segment: &Segment| segment.level % 2 != level % 2;
-        let mut order: Vec<usize> = (0..segments.len()).collect();
-        bidi::reorder(&mut order, |&s| segments[s].level);
-        if level % 2 == 1 {
-            order.reverse();
-        }
-        let along = order.iter().flat_map(|&s| {
+        let count = segments.len();
+        let along = (0..count).flat_map(|at| {
+            let s = if level % 2 == 1 { count - 1 - at } else { at };
             let (Range { start, end }, turned) =
                 (segments[s].piece.clusters.clone(), turned(&segments[s]));
             (start..end).map(move |k| (s, if turned { start + end - 1 - k } else { k }))
         });
-        let kind = |(s, k): (usize, usize)| self.shapes(&segments[s].piece).clusters[k].kind;
-        let first = along.clone().find(|&at| kind(at) != Kind::Hidden);
-        let last = along
-            .rev()
-            .find(|&at| Some(at) <= last && !matches!(kind(at), Kind::Hidden | Kind::Ellipsis));
+        let cluster = |(s, k): (usize, usize)| &self.shapes(&segments[s].piece).clusters[k];
+        let first = along.clone().find(|&at| cluster(at).kind != Kind::Hidden);
+        let last = along.rev().find(|&at| {
+            let cluster = cluster(at);
+            Some(cluster.range().start) <= last
+                && !matches!(cluster.kind, Kind::Hidden | Kind::Ellipsis)
+        });
         for (side, found) in [first, last].into_iter().enumerate() {
             if let Some((s, k)) = found {
                 let side = side ^ usize::from(turned(&segments[s]));
@@ -769,50 +777,72 @@ impl<'a> Context<'a> {
         }
     }
 
-    /// Shares `room` pixels equally by the opportunities of the line
-    /// `segments`, in logical order, up to its last content cluster, cluster
-    /// `end` of the last segment, and past the last tab before that, so that
-    /// what follows the tab stays at its stop (CSS Text 3, 6.1). Hidden
-    /// clusters count as absent: the opportunity between two segments that
-    /// show others is after the last cluster of the first, whatever segments of
-    /// hidden ones lie between them. Whether there is an opportunity and any
-    /// room. O(s + h) for s segments and h hidden clusters that start one.
-    fn fill(&self, segments: &mut [Segment], end: usize, room: f64) -> bool {
-        let first = |piece: &Piece| &self.shapes(piece).clusters[piece.clusters.start];
-        let is_tab = |segment: &Segment| first(&segment.piece).kind == Kind::Tab;
-        let tab = segments.iter().rposition(is_tab);
-        let segments = &mut segments[tab.map_or(0, |tab| tab + 1)..];
-        let count = segments.len();
-        // The last segment so far that shows any cluster, and its last one.
-        let mut before: Option<(usize, &Cluster)> = None;
-        for s in 0..count {
-            let piece = &segments[s].piece;
-            let clusters = &self.shapes(piece).clusters;
-            let Range { start, end: next } = piece.clusters;
-            let last = if s + 1 == count { end } else { next - 1 };
-            let shown = (start..=last).find(|&k| clusters[k].kind != Kind::Hidden);
-            segments[s].justify.clusters = shown.unwrap_or(start)..last;
-            if let Some(shown) = shown {
-                if let Some((before, cluster)) = before
-                    && opens(cluster, &clusters[shown])
-                {
-                    segments[before].justify.clusters.end += 1;
-                }
-                before = Some((s, &clusters[last]));
-            }
-        }
-        let opportunities = |segment: &Segment| {
-            let clusters = segment.piece.clusters.clone();
-            self.placed(segment).opportunities(clusters)
+    /// Shares `room` pixels equally by the opportunities of the line `segments`,
+    /// in visual order, among what it shows up to its last content cluster, which
+    /// starts at byte offset `last`, and past the last tab, so that what follows
+    /// the tab stays at its stop (CSS Text 3, 6.1): those between two clusters of
+    /// a segment, and those between two segments that show side by side. There
+    /// too a word separator has one after it, so on its right only where it runs
+    /// left to right, and a block-script character has one on either side. The
+    /// space lies in the segment that ends there, as it does where one is cut in
+    /// two, or in the left one where both start there. Whether there is any
+    /// opportunity. O(s + h) for s segments and h clusters at their ends that
+    /// hang or are hidden.
+    fn fill(&self, segments: &mut [Segment], last: usize, room: f64) -> bool {
+        let first = |segment: &Segment| {
+            let cluster = &self.shapes(&segment.piece).clusters[segment.piece.clusters.start];
+            (cluster.range().start, cluster.kind)
         };
-        let count: usize = segments.iter().map(opportunities).sum();
-        let fills = count > 0 && room > 0.0;
-        if fills {
-            for segment in segments {
-                segment.justify.each = room / count as f64;
+        let tabs = segments.iter().map(first);
+        let tabs = tabs.filter(|&(start, kind)| kind == Kind::Tab && start < last);
+        let from = tabs.map(|(start, _)| start + 1).max().unwrap_or(0);
+        let mut count = 0;
+        // The right side of the segment before: the segment, whether it starts
+        // there (0) or ends (1), and what its cluster there widens.
+        let mut before: Option<(usize, usize, Widens)> = None;
+        for s in 0..segments.len() {
+            if first(&segments[s]).0 < from {
+                continue;
+            }
+            let shapes = self.shapes(&segments[s].piece);
+            let mut shown = segments[s].piece.clusters.clone().filter(|&k| {
+                let cluster = &shapes.clusters[k];
+                cluster.kind != Kind::Hidden && cluster.range().start <= last
+            });
+            let Some(start) = shown.next() else {
+                continue;
+            };
+            let end = shown.next_back().unwrap_or(start);
+            count += shapes.opportunities(start, end);
+            segments[s].justify = Some(Justify {
+                each: 0.0,
+                clusters: start..end,
+                ends: [false; 2],
+            });
+            let widens = [start, end].map(|k| shapes.clusters[k].widens);
+            let rtl = usize::from(segments[s].level % 2);
+            let [left, right] = [rtl, 1 - rtl].map(|side| (s, side, widens[side]));
+            let Some(before) = before.replace(right) else {
+                continue;
+            };
+            let sides = [before, left];
+            let mut takes = sides.map(|(_, side, widens)| side == 1 && widens == Widens::After);
+            if takes == [false; 2] && sides.iter().any(|side| side.2 == Widens::Around) {
+                // The right one where it alone ends there.
+                takes[usize::from(before.1 < left.1)] = true;
+            }
+            for ((s, side, _), takes) in sides.into_iter().zip(takes) {
+                count += usize::from(takes);
+                if let Some(justify) = &mut segments[s].justify {
+                    justify.ends[side] = takes;
+                }
             }
         }
-        fills
+        if count > 0 {
+            let justified = segments.iter_mut().filter_map(|its| its.justify.as_mut());
+            justified.for_each(|justify| justify.each = room / count as f64);
+        }
+        count > 0
     }
 }
 
@@ -820,17 +850,16 @@ impl<'a> Context<'a> {
 /// its pieces cut into segments of one style span and level, at the levels
 /// after L1 of their clusters' first characters, which the paragraph gives for
 /// itself as one line, the clusters that end the line holding only characters
-/// L1 resets there taking the paragraph's level; the letter spacing at its ends
-/// dropped; the segments reordered by L2, which, a segment's level being
-/// uniform, reverses the clusters of each odd one and keeps each cluster's
-/// glyphs in their shaped order, which is visual, so a run shaped right to left
-/// reads right to left and marks stay with their bases (L3); justified when the
-/// context asks, the space put after each opportunity's cluster on its logical
-/// end's side; its metrics the largest of its pieces' faces', moved by their
-/// items' baseline shifts. O(p + h + s × (log spans + log r + log c)) for p
-/// pieces, h clusters that hang at its end, s segments, r runs of one level,
-/// and c clusters, plus the bytes of the clusters that end the line where the
-/// paragraph's levels differ from its own.
+/// L1 resets there taking the paragraph's level; the segments reordered by L2,
+/// which, a segment's level being uniform, reverses the clusters of each odd one
+/// and keeps each cluster's glyphs in their shaped order, which is visual, so a
+/// run shaped right to left reads right to left and marks stay with their bases
+/// (L3); the letter spacing at its ends dropped; justified when the context asks;
+/// its metrics the largest of its pieces' faces', moved by their items' baseline
+/// shifts. O(p + h + s × (log spans + log r + log c)) for p pieces, h clusters
+/// that hang at its end, s segments, r runs of one level, and c clusters, plus
+/// the bytes of the clusters that end the line where the paragraph's levels
+/// differ from its own.
 pub(super) fn place(
     context: &Context,
     broken: Broken,
@@ -849,23 +878,23 @@ pub(super) fn place(
     }
     let segments = &mut segments[first_segment..];
     let (last, hang, content_end) = context.content(segments, broken.range.end);
+    // L2 at segment granularity.
+    bidi::reorder(segments, |segment| segment.level);
     if context.paragraph.source.spaced {
         context.trim(segments, last);
     }
     let indent = f64::from(broken.indent);
     let mut content = round_up(broken.room + indent).max(0.0);
-    if let (Some(width), Some((s, k))) = (context.justify, last) {
+    if let (Some(width), Some(last)) = (context.justify, last) {
         let advance = |segment: &Segment| {
             let clusters = segment.piece.clusters.clone();
             context.placed(segment).advance(clusters)
         };
         let room = f64::from(width) - indent - (segments.iter().map(advance).sum::<f64>() - hang);
-        if context.fill(&mut segments[..=s], k, room) {
+        if room > 0.0 && context.fill(segments, last, room) {
             content = width;
         }
     }
-    // L2 at segment granularity.
-    bidi::reorder(segments, |segment| segment.level);
     let mut x = 0.0f64;
     for segment in &mut *segments {
         segment.x = x;

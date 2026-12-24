@@ -1288,21 +1288,26 @@ fn soft_broken_lines_justify() {
     assert_eq!(lefts(&layout)[0], [-1.0, 0.0, 1.0, 2.5, 3.5, 4.5]);
 }
 
+/// `text` in Comic Mono, laid out by `how`, in two colours that meet at `cut`.
+fn coloured(text: &str, cut: usize, how: &ParagraphStyle) -> ParagraphLayout {
+    let [mono, ..] = faces();
+    let mut other = style(&[&mono], MONO);
+    other.color = [1.0; 4];
+    let styles = [(0..cut, style(&[&mono], MONO)), (cut..text.len(), other)];
+    let spans = styles.map(|(range, style)| StyleSpan { range, style });
+    ParagraphLayout::new(&mut ShapeCache::new(), text, &spans, how)
+}
+
 /// The places from left to right of the letters and spaces of `text`, justified
 /// in lines 4,5 advances wide, in two colours that meet at `cut`.
 fn justified_places(text: &str, cut: usize, direction: Direction) -> Vec<(f32, f32)> {
     let is_hidden = |c: char| is_default_ignorable(u32::from(c));
-    let [mono, ..] = faces();
     let flow = ParagraphStyle {
         direction: Some(direction),
         align: Align::Justify,
         ..wide(4.5 * ADVANCE)
     };
-    let mut other = style(&[&mono], MONO);
-    other.color = [1.0; 4];
-    let styles = [(0..cut, style(&[&mono], MONO)), (cut..text.len(), other)];
-    let spans = styles.map(|(range, style)| StyleSpan { range, style });
-    let layout = ParagraphLayout::new(&mut ShapeCache::new(), text, &spans, &flow);
+    let layout = coloured(text, cut, &flow);
     let shows = |glyph: &Glyph| !text[glyph.cluster..].starts_with(is_hidden);
     let glyphs = layout.lines().flat_map(|line| line.runs());
     let shown = glyphs.flat_map(|run| run.glyphs()).filter(shows);
@@ -1366,6 +1371,117 @@ fn justification_passes_over_hidden_characters_where_the_direction_changes() {
             for (cut, _) in text.char_indices() {
                 let found = justified_places(&text, cut, direction);
                 assert_eq!(found, plain, "{text:?} cut at {cut}");
+            }
+        }
+    }
+}
+
+/// How far justification moves each letter and ideograph of `line` from left to
+/// right, laid out by `how` in two colours that meet at `cut`, where a word that
+/// needs the next line leaves it `room`.
+fn moved(line: &str, cut: usize, room: f32, how: &ParagraphStyle) -> Vec<f32> {
+    let blank = |c: char| c.is_whitespace() || is_default_ignorable(u32::from(c));
+    let text = [line, " ", &"m".repeat(40)].concat();
+    let max_width = first(&coloured(line, 0, how)).content_width() + room;
+    let [plain, justified] = [Align::Left, Align::Justify].map(|align| {
+        let layout = coloured(
+            &text,
+            cut,
+            &ParagraphStyle {
+                max_width,
+                align,
+                ..*how
+            },
+        );
+        let laid = first(&layout);
+        assert_eq!(laid.range.end, line.len() + 1, "{line:?}");
+        // The clusters lie side by side, each around its glyphs.
+        let clusters: Vec<_> = laid.clusters().collect();
+        let mut pairs = clusters.windows(2);
+        assert!(pairs.all(|pair| (pair[0].right - pair[1].left).abs() < 1e-3));
+        let glyphs: Vec<Glyph> = laid.runs().flat_map(|run| run.glyphs()).collect();
+        let drawn = glyphs.iter().filter(|glyph| {
+            let after = line.get(glyph.cluster..).unwrap_or_default();
+            !after.is_empty() && !after.starts_with(blank)
+        });
+        let places = drawn.map(|glyph| {
+            let own = |its: &&line::Visual| its.range.start == glyph.cluster;
+            let own = clusters.iter().find(own).expect("its cluster");
+            assert!((own.left - 1e-3..own.right).contains(&glyph.x), "{line:?}");
+            glyph.x
+        });
+        places.collect::<Vec<f32>>()
+    });
+    justified.iter().zip(&plain).map(|(a, b)| a - b).collect()
+}
+
+#[test]
+fn justification_parts_neighbours_on_the_page() {
+    let (ltr, rtl) = (Direction::LeftToRight, Direction::RightToLeft);
+    // How many opportunities lie between each two letters or ideographs.
+    for (direction, line, opportunities) in [
+        // A word of the other direction beside ideographs.
+        (rtl, "\u{5d0}\u{4e00}\u{4e8c}\u{5d1}", &[1, 1, 1][..]),
+        (ltr, "\u{4e00}\u{5d0}\u{5d1}\u{4e8c}", &[1, 0, 1]),
+        // Three levels: a number in a Hebrew word, words and ideographs in an
+        // isolate.
+        (ltr, "\u{4e00}\u{5d0}12\u{5d1}\u{4e8c}", &[1, 0, 0, 0, 1]),
+        (
+            ltr,
+            "a \u{2067}\u{5d0} b\u{4e00}c \u{5d1}\u{2069} d",
+            &[1; 6],
+        ),
+        (
+            rtl,
+            "\u{5d0}\u{4e00}\u{2066}\u{4e8c}\u{4e09}\u{2069}\u{5d1}",
+            &[1; 4],
+        ),
+        // Ideographs overridden to run from right to left, between others.
+        (
+            ltr,
+            "\u{4e00}\u{202e}\u{4e8c}\u{4e09}\u{202c}\u{56db}",
+            &[1; 3],
+        ),
+        // Words between spaces.
+        (ltr, "a \u{5d0}\u{5d1} b", &[1, 0, 1]),
+        (ltr, "a \u{5d0}\u{5d1} 12 c", &[1, 0, 1, 0, 1]),
+        (
+            rtl,
+            "\u{5d0}\u{5d1} ab cd \u{5d2}\u{5d3}",
+            &[0, 1, 0, 1, 0, 1, 0],
+        ),
+        // On both sides of the first space, and between the second and the
+        // ideograph.
+        (ltr, "\u{4e00} \u{5d0} \u{4e8c}", &[2, 1]),
+        // One for each of two spaces that meet.
+        (ltr, "a \u{2067}\u{5d0} \u{2069}b c", &[2, 0, 1]),
+        (ltr, "a\u{2067} \u{5d0}\u{2069} b c", &[0, 2, 1]),
+        // None for a space with the end of the line after it.
+        (ltr, "\u{2067}\u{5d0}\u{5d1} \u{2069}cd e", &[0, 0, 0, 1]),
+        // What follows a tab stays at its stop, if anything does.
+        (ltr, "\u{4e00}\u{5d0}\t", &[1]),
+        (
+            ltr,
+            "\u{4e00}\t\u{5d0}\u{5d1}\u{4e8c}\u{4e09}",
+            &[0, 0, 1, 1],
+        ),
+    ] {
+        let count: u8 = opportunities.iter().sum();
+        let mut expected = vec![0.0];
+        for &its in opportunities {
+            expected.push(expected[expected.len() - 1] + f32::from(its) * ADVANCE);
+        }
+        let near = |(a, b): (&f32, &f32)| (a - b).abs() < 1e-3;
+        for writing_mode in [WritingMode::Horizontal, WritingMode::VerticalRl] {
+            let how = ParagraphStyle {
+                direction: Some(direction),
+                writing_mode,
+                ..wide(f32::INFINITY)
+            };
+            for (cut, _) in line.char_indices() {
+                let found = moved(line, cut, f32::from(count) * ADVANCE, &how);
+                let same = found.len() == expected.len() && found.iter().zip(&expected).all(near);
+                assert!(same, "{line:?} cut at {cut}: {found:?}, not {expected:?}");
             }
         }
     }
@@ -3098,6 +3214,10 @@ fn a_box_breaks_reorders_and_widens_as_unicode_and_css_say() {
     let layout = boxed("a \u{fffc} b cccc", low(2.0), &justified);
     assert_eq!(boxes(&layout), [vec![(2, 3.0, 2.0)], vec![]]);
     assert_eq!(lefts(&layout)[0][..4], [0.0, 1.0, 5.0, 7.0]);
+    // One overridden to run from right to left stands between them too.
+    let between = "\u{4e00}\u{202e}\u{fffc}\u{202c}\u{4e8c} cccccc";
+    let layout = boxed(between, low(2.0), &justified);
+    assert_eq!(boxes(&layout), [vec![(6, 3.0, 2.0)], vec![]]);
     // An ellipsis hides it whole.
     let limited = ParagraphStyle {
         max_lines: NonZeroUsize::new(1),

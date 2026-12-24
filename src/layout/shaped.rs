@@ -454,11 +454,11 @@ pub(super) struct Shapes {
 }
 
 /// Whether justification may widen the boundary between `cluster` and
-/// `next`, the cluster after it on its line: after a word separator, and
+/// `next`, the cluster after it: after a word separator, and
 /// on either side of a block-script character (CSS Text 3), but not inside
 /// a ligature, and of the boundaries around hidden clusters only the last.
 /// O(1).
-pub(super) fn opens(cluster: &Cluster, next: &Cluster) -> bool {
+fn opens(cluster: &Cluster, next: &Cluster) -> bool {
     let widens = cluster.widens != Widens::Nowhere || next.widens == Widens::Around;
     widens && !next.inner && next.kind != Kind::Hidden
 }

@@ -6,9 +6,11 @@ use std::ops::Range;
 
 use faetype::face::FaceInstance;
 use faetype::layout::{
-    Affinity, Align, Cursor, Glyph, ParagraphLayout, ParagraphStyle, Style, StyleSpan, WritingMode,
+    Affinity, Align, Cursor, Glyph, Line, ParagraphLayout, ParagraphStyle, Style, StyleSpan,
+    WritingMode,
 };
 use faetype::shape::{Direction, ShapeCache, is_default_ignorable};
+use faetype::unicode::props::{self, EastAsianWidth, Script};
 use faetype::unicode::segment;
 
 use crate::fonts::{Font, Fonts};
@@ -178,6 +180,11 @@ pub fn check(fonts: &Fonts, random: &mut Random) {
             .and_then(|()| boxes(&layout, &text, &spans))
             .unwrap_or_else(|why| panic!("{why}: {}", what()));
         points(random, &layout, &fresh, &text).unwrap_or_else(|why| panic!("{why}: {}", what()));
+        if flow.align == Align::Justify {
+            let align = Align::Left;
+            let plain = lay_out(&ParagraphStyle { align, ..flow }, &text, &spans);
+            shares(&layout, &plain, &text).unwrap_or_else(|why| panic!("{why}: {}", what()));
+        }
         // Every style by the one that it repaints.
         let mut plain = styled.clone();
         plain
@@ -308,6 +315,105 @@ fn points(
         let inside = Cursor { offset, affinity };
         if offset > before.offset && layout.caret(inside) != layout.caret(before) {
             return Err(format!("{inside:?} has another caret than {before:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// A cluster on its line: where its glyphs start, whether it holds a character
+/// of a block script, and whether it is another that separates words, which
+/// justification widens after, so on its left or on its right.
+struct Neighbour {
+    x: f32,
+    block: bool,
+    separates: [bool; 2],
+}
+
+/// What `line` of `text` draws from left to right, without what shaping hides
+/// and the white space at its end. None where something else shows that has no
+/// place of its own there: a tab, a box, the part of a ligature, what a font
+/// draws nothing for, or a U+202F at the end, which hangs at some levels alone.
+/// O(n).
+fn neighbours(line: &Line, text: &str) -> Option<Vec<Neighbour>> {
+    let hidden = |c: char| is_default_ignorable(c.into());
+    let hangs = |c: char| c.is_whitespace() && c != '\u{a0}' || hidden(c);
+    let content = text[line.range.clone()].trim_end_matches(hangs);
+    let end = line.range.start + content.len();
+    if line.boxes().next().is_some() || text[end..line.range.end].contains('\u{202f}') {
+        return None;
+    }
+    let mut drawn = Vec::new();
+    for run in line.runs() {
+        let glyphs: Vec<Glyph> = run.glyphs().collect();
+        for its in glyphs.chunk_by(|one, next| one.cluster == next.cluster) {
+            let at = its[0].cluster;
+            let cluster = &text[at..segment::next_grapheme_boundary(text, at)];
+            if at >= end || cluster.chars().all(hidden) {
+                continue;
+            }
+            let block = cluster.chars().any(is_block);
+            // CSS Text 3's word separators.
+            let separators = " \u{a0}\u{1361}\u{10100}\u{10101}\u{1039f}\u{1091f}";
+            let first = cluster.chars().find(|&c| !hidden(c));
+            let separates = !block && first.is_some_and(|c| separators.contains(c));
+            let rtl = run.level % 2 == 1;
+            drawn.push(Neighbour {
+                x: its[0].x,
+                block,
+                separates: [separates && rtl, separates && !rtl],
+            });
+        }
+    }
+    let graphemes = segment::graphemes(content).map(|at| &content[at..]);
+    let shown = graphemes.filter(|rest| {
+        let end = segment::next_grapheme_boundary(rest, 0);
+        !rest[..end].chars().all(hidden)
+    });
+    (shown.count() == drawn.len()).then_some(drawn)
+}
+
+/// Whether `c` is of CSS Text 3's block scripts, or wide. O(1).
+fn is_block(c: char) -> bool {
+    let its = props::get(c);
+    #[rustfmt::skip]
+    let scripts = [
+        Script::Bopomofo, Script::Han, Script::Hangul, Script::Hiragana, Script::Katakana,
+        Script::Yi,
+    ];
+    let widths = [EastAsianWidth::W, EastAsianWidth::F];
+    scripts.contains(&its.script) || widths.contains(&its.east_asian_width)
+}
+
+/// Checks that justification puts equal shares between neighbours on the page:
+/// that each two in a line of `layout`, justified, stand further apart than in
+/// `plain`, the same lines aligned left, by one share for each word separator
+/// with its end between them, or else by one if either is of a block script. Only
+/// in the lines that a soft break ends, of what [`neighbours`] finds. O(n).
+fn shares(layout: &ParagraphLayout, plain: &ParagraphLayout, text: &str) -> Result<(), String> {
+    for (line, plain) in layout.lines().zip(plain.lines()) {
+        if line.hard_break || layout.truncated() {
+            continue;
+        }
+        let (Some(ours), Some(theirs)) = (neighbours(&line, text), neighbours(&plain, text)) else {
+            continue;
+        };
+        let moved: Vec<f32> = ours.iter().zip(&theirs).map(|(a, b)| a.x - b.x).collect();
+        let gaps = moved.windows(2).map(|pair| pair[1] - pair[0]);
+        let opportunities = ours.windows(2).map(|pair| {
+            let ends = u8::from(pair[0].separates[1]) + u8::from(pair[1].separates[0]);
+            f32::from(ends.max(u8::from(pair[0].block || pair[1].block)))
+        });
+        let gaps: Vec<(f32, f32)> = gaps.zip(opportunities).collect();
+        let share = gaps.iter().find(|(_, count)| *count > 0.0);
+        let share = share.map_or(0.0, |(gap, count)| gap / count);
+        let slack = 4e-3 + 4e-6 * (line.x.abs() + line.width.abs());
+        for (at, (gap, count)) in gaps.iter().enumerate() {
+            if (gap - share * count).abs() > slack {
+                let range = &line.range;
+                return Err(format!(
+                    "{gap}, not {count} × {share}, after {at} of {range:?}"
+                ));
+            }
         }
     }
     Ok(())

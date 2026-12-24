@@ -1326,11 +1326,19 @@ several directions also has several spacings at its ends, by half the difference
 between these. Such a line can be that much wider than the width it was broken
 in, and its `Line::content_width` with it.
 
-**Alignment.** Alignment and justification apply next. Justification widens the
-opportunities that shaping chose per cluster: CSS Text 3's word separators, and
-the boundaries next to characters of block scripts (such as Han) or wide ones.
-Characters that shaping hides count as absent: two visible ones have one
-opportunity between them, whatever is hidden there. Line metrics are recorded.
+**Alignment.** Alignment and justification apply next. Justification widens a
+line by an equal share at each opportunity of CSS Text 3 (6.4): after a word
+separator, and on either side of a character of a block script (such as Han) or
+a wide one. Characters that shaping hides count as absent: two visible ones have
+one opportunity between them, whatever is hidden there. Line metrics are
+recorded.
+
+Like letter spacing in CSS, which is applied after bidi reordering (7.2), a
+share goes between two characters that stand side by side on the line. So a
+Hebrew word between two ideographs has one on each of its sides. A word
+separator has its share after it in its own direction, and where two separators
+meet with these sides, both have theirs there. The ends of the line take none,
+nor does the place beside the last tab.
 
 **Hanging white space.** The white space that ends a line hangs past its width,
 as CSS Text 3 hangs spaces, tabs, and other space separators there, where it is
@@ -4042,7 +4050,7 @@ No input may panic, and what comes of it has to be sound:
 | Input | What holds | Where |
 |---|---|---|
 | Texts of every script with bidi controls, joiners, variation selectors, lone marks, and emoji sequences, in whole and damaged fonts at random coordinates, with random features, ranges, and languages, in all four directions | Clusters are in order, begin at characters, and have one flag each. Shaping through a cache, with nothing or everything learnt, or without the text farther off than the context gives the same. A run cut where the flag allows it gives the same in two pieces, but for the exceptions that `src/shape/mod.rs` lists. No run takes more instructions or glyphs than [its limits](shaping/shaping.md#limits) | `tests/fuzz/` |
-| Paragraphs of such texts in styles of up to three fonts, some with letter spacing or an inline box, in horizontal and vertical lines at random widths, line limits, line heights, alignments, and indents, broken again and edited | Each equals a new layout of its text. Clusters partition the text, advances and boxes add up to the lines' widths, each box lies within its line's height, and only what [step 3](#step-3-break-lines) names overflows. A point in a cluster hits it, carets and hits agree, and paint moves nothing | `tests/fuzz/` |
+| Paragraphs of such texts in styles of up to three fonts, some with letter spacing or an inline box, in horizontal and vertical lines at random widths, line limits, line heights, alignments, and indents, broken again and edited | Each equals a new layout of its text. Clusters partition the text, advances and boxes add up to the lines' widths, each box lies within its line's height, and only what [step 3](#step-3-break-lines) names overflows. A point in a cluster hits it, carets and hits agree, and paint moves nothing. Justification parts neighbours on the page by equal shares, in lines without a tab, a box, or a ligature | `tests/fuzz/` |
 | Glyphs about each [limit of an outline](#outlines-and-variations), below and past it: trees of composites, with and without variations, and charstrings of nested subroutines and blends. Then the same fonts damaged | A glyph loads or fails as a count of its visits, points, levels, operands, operators, and work says, takes exactly that work, and draws only within the flattening and fill limits | `tests/fuzz/` |
 | Mutated fonts, WOFF and WOFF2 among them: outlines at random coordinates and modes, rasters, colour glyphs, bitmaps, `MATH`, `BASE`, and conversion to the other kind of outlines | [Testing](testing.md#font-fuzzing) lists it | `tests/font_fuzz.rs` |
 | Mutated images and compressed streams | [Codecs](codecs.md#tests) | `tests/codec_fuzz.rs` |
