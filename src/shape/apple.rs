@@ -6,6 +6,7 @@
 //! for one that runs backwards. So "before" is always at the lower place.
 
 use std::collections::VecDeque;
+use std::iter::successors;
 use std::mem::take;
 use std::ops::{Range, RangeInclusive};
 
@@ -94,9 +95,8 @@ struct Switch {
 
 #[derive(Debug)]
 enum When {
-    /// In a language (G1): where its tag stands in `ltag`, or nowhere for a
-    /// number past the list.
-    Speaks(Range<usize>),
+    /// In a language (G1): the number of its tag in `ltag`, from 1 on.
+    Speaks(u16),
     /// In a vertical run (G3).
     Vertical,
 }
@@ -118,44 +118,22 @@ struct Subtable {
 type Sieves = [Sieve; 2];
 
 impl Morx {
-    /// The font's `morx`, or `None` if it has none that counts (X1). O(bytes
-    /// that it checks), which have a limit (X15).
+    /// The font's `morx`, or `None` if it has none, with those of its chains that
+    /// are there (X1). O(bytes that it checks), which have a limit (X15).
     pub fn check(font: &Font) -> Option<Morx> {
         let table = |tag| font.table(Tag::new(tag));
         let data = table(b"morx")?;
         let glyphs = metrics::glyph_count(table(b"maxp")?).ok()?;
-        let tags = table(b"ltag").and_then(tags).unwrap_or_default();
         let work = Work::of_check(data.len());
-        let version = word(data, 0)?;
-        if version == 0 {
-            return None;
-        }
-        let mut chains = Vec::new();
-        let mut at = 8;
-        for _ in 0..long(data, 4)? {
-            let length = claimed(data, at, 4, 16)?;
-            let records = 12usize.checked_mul(long(data, at + 8)? as usize)?;
-            let records = data.get(at + 16..)?.get(..records)?;
-            let count = long(data, at + 12)?;
-            if !work.charge(16 + records.len()) {
-                return None;
-            }
-            let subtables = at + 16 + records.len();
-            let (subtables, end) = check_subtables(data, subtables, count, glyphs, &work)?;
-            if version >= 3 {
-                check_coverage(data, end, count, glyphs, &work)?;
-            }
-            chains.push(Chain {
-                flags: long(data, at)?,
-                records: records
-                    .chunks_exact(12)
-                    .filter_map(|record| switch(record, &tags))
-                    .collect(),
-                subtables,
-            });
-            at += length;
-        }
-        Some(Morx { chains, glyphs })
+        let count = long(data, 4).filter(|_| word(data, 0) != Some(0))?;
+        let chains = successors(Some(8), |&at| next(data, at, 4, 16));
+        Some(Morx {
+            chains: chains
+                .take(count as usize)
+                .filter_map(|at| Chain::check(data, at, glyphs, &work))
+                .collect(),
+            glyphs,
+        })
     }
 
     /// Runs the subtables over the row, for a language and the direction that
@@ -232,10 +210,28 @@ impl Morx {
 }
 
 impl Chain {
+    /// The chain at `at` with those of its subtables that can act, or `None` if
+    /// its feature records don't lie in the table (X9). O(bytes that it checks).
+    fn check(data: &[u8], at: usize, glyphs: u16, work: &Work) -> Option<Chain> {
+        let field = |number: usize| long(data, at + 4 * number);
+        let bytes = 12usize.checked_mul(field(2)? as usize)?;
+        let records = data.get(at + 16..)?.get(..bytes)?;
+        work.charge(16 + bytes).then_some(())?;
+        let subtables = successors(Some(at + 16 + bytes), |&at| next(data, at, 0, 12));
+        Some(Chain {
+            flags: field(0)?,
+            records: records.chunks_exact(12).filter_map(switch).collect(),
+            subtables: subtables
+                .take(field(3)? as usize)
+                .filter_map(|at| Subtable::check(data, at, glyphs, work))
+                .collect(),
+        })
+    }
+
     /// Its flags for a run of a language and direction (F7). O(records · tag).
     fn on(&self, ltag: &[u8], language: &str, shaped: Direction) -> u32 {
         let holds = |record: &&Switch| match &record.when {
-            When::Speaks(tag) => speaks(&ltag[tag.clone()], language),
+            When::Speaks(number) => speaks(tag(ltag, *number), language),
             When::Vertical => shaped.is_vertical(),
         };
         let holding = self.records.iter().filter(holds);
@@ -244,6 +240,33 @@ impl Chain {
 }
 
 impl Subtable {
+    /// The subtable at `at` if it can act and is there (X1, X4). O(bytes that it
+    /// checks).
+    fn check(data: &[u8], at: usize, glyphs: u16, work: &Work) -> Option<Subtable> {
+        let (coverage, flags) = (long(data, at + 4)?, long(data, at + 8)?);
+        let content = &data[at + 12..];
+        work.charge(12).then_some(())?;
+        let run = |kind| {
+            let (machine, sieves) = Machine::check(kind, content, glyphs, work)?;
+            Some((Some(machine), sieves))
+        };
+        let (machine, sieves) = match coverage & 0xFF {
+            0 => run(Kind::Rearrangement)?,
+            1 => run(Kind::Contextual)?,
+            2 => run(Kind::Ligature)?,
+            4 => (None, Values::read(content, glyphs)?.check(work, |_| !0)?),
+            5 => run(Kind::Insertion)?,
+            _ => return None,
+        };
+        Some(Subtable {
+            flags,
+            coverage,
+            at: at + 12,
+            sieves,
+            machine,
+        })
+    }
+
     /// Whether it acts on text of this direction (R1).
     fn serves(&self, shaped: Direction) -> bool {
         self.coverage & coverage::BOTH_AXES != 0
@@ -258,75 +281,18 @@ impl Subtable {
     }
 }
 
-/// The length that a chain or subtable at `at` claims in its field `field`, if
-/// it is at least `least` and lies in the table (X5).
-fn claimed(data: &[u8], at: usize, field: usize, least: usize) -> Option<usize> {
+/// Where the chain or subtable behind the one at `at` begins, by the length in
+/// its field `field`, if that is at least `least` and lies in the table (X5).
+fn next(data: &[u8], at: usize, field: usize, least: usize) -> Option<usize> {
     let length = long(data, at + field)? as usize;
-    (length >= least && length <= data.len() - at).then_some(length)
-}
-
-/// Those of the `count` subtables from `at` that can act (X4), and where the last
-/// one ends. O(bytes that it checks).
-fn check_subtables(
-    data: &[u8],
-    mut at: usize,
-    count: u32,
-    glyphs: u16,
-    work: &Work,
-) -> Option<(Vec<Subtable>, usize)> {
-    let mut subtables = Vec::new();
-    for _ in 0..count {
-        let length = claimed(data, at, 0, 12)?;
-        let (coverage, flags) = (long(data, at + 4)?, long(data, at + 8)?);
-        if !work.charge(12) {
-            return None;
-        }
-        let content = &data[at + 12..];
-        let run = |kind| {
-            let (machine, sieves) = Machine::check(kind, content, glyphs, work)?;
-            Some((Some(machine), sieves))
-        };
-        let found = match coverage & 0xFF {
-            0 => Some(run(Kind::Rearrangement)?),
-            1 => Some(run(Kind::Contextual)?),
-            2 => Some(run(Kind::Ligature)?),
-            4 => Some((None, Values::read(content, glyphs)?.check(work, |_| !0)?)),
-            5 => Some(run(Kind::Insertion)?),
-            _ => None,
-        };
-        if let Some((machine, sieves)) = found {
-            subtables.push(Subtable {
-                flags,
-                coverage,
-                at: at + 12,
-                sieves,
-                machine,
-            });
-        }
-        at += length;
-    }
-    Some((subtables, at))
-}
-
-/// Whether the arrays at `at` that say which glyphs a chain's `count` subtables
-/// cover lie in the table. Nothing reads them (X8). O(count).
-fn check_coverage(data: &[u8], at: usize, count: u32, glyphs: u16, work: &Work) -> Option<()> {
-    for number in 0..count as usize {
-        let offset = long(data, at + 4 * number)?;
-        if offset != 0 && offset != u32::MAX {
-            let array = data.get(at..)?.get(offset as usize..)?;
-            array.get(..usize::from(glyphs).div_ceil(8))?;
-        }
-        work.charge(4).then_some(())?;
-    }
-    Some(())
+    (length >= least && length <= data.len() - at).then_some(at + length)
 }
 
 /// The feature record `record` if it can hold: a language's, but not setting 0,
 /// which is none (G1), and that for vertical forms (G3).
-fn switch(record: &[u8], tags: &[Range<usize>]) -> Option<Switch> {
-    let when = match (word(record, 0)?, usize::from(word(record, 2)?)) {
-        (39, number @ 1..) => When::Speaks(tags.get(number - 1).cloned().unwrap_or_default()),
+fn switch(record: &[u8]) -> Option<Switch> {
+    let when = match (word(record, 0)?, word(record, 2)?) {
+        (39, number @ 1..) => When::Speaks(number),
         (4, 0) => When::Vertical,
         _ => return None,
     };
@@ -337,18 +303,20 @@ fn switch(record: &[u8], tags: &[Range<usize>]) -> Option<Switch> {
     })
 }
 
-/// Where the tags of `ltag` stand, or `None` if it doesn't count (X13). O(tags).
-fn tags(ltag: &[u8]) -> Option<Vec<Range<usize>>> {
-    if long(ltag, 0)? == 0 {
-        return None;
-    }
-    let tag = |number| {
-        let record = 12 + 4 * number as usize;
-        let start = usize::from(word(ltag, record)?);
-        let end = start + usize::from(word(ltag, record + 2)?);
-        (end <= ltag.len()).then_some(start..end)
+/// Tag `number` of `ltag`, from 1 on, or an empty one if the table has none that
+/// can be read (X13). O(1).
+fn tag(ltag: &[u8], number: u16) -> &[u8] {
+    let read = || {
+        let field = |field: usize| {
+            Some(usize::from(word(
+                ltag,
+                8 + 4 * usize::from(number) + field,
+            )?))
+        };
+        let counts = long(ltag, 0)? != 0 && u32::from(number) <= long(ltag, 8)?;
+        ltag.get(field(0)?..)?.get(..field(2)?).filter(|_| counts)
     };
-    (0..long(ltag, 8)?).map(tag).collect()
+    read().unwrap_or_default()
 }
 
 /// Whether a tag of `ltag` matches a run's language: they are equal, or the
@@ -613,7 +581,8 @@ impl<'a> Tables<'a> {
         })
     }
 
-    /// The substitution table of a number, if the list has it.
+    /// The substitution table of a number, if the list has one that can be read
+    /// (X3).
     fn substitution(&self, index: u16) -> Option<Values<'a>> {
         if index == NONE {
             return None;
@@ -626,8 +595,8 @@ impl<'a> Tables<'a> {
 
 impl Machine {
     /// The machine in `content` and the glyphs whose classes have a [`role`], if
-    /// all that it can name lies in the table (X2, X3). O(classes · states +
-    /// entries + bytes of the lookup tables).
+    /// its class table and all states and entries that it can name lie in the
+    /// table (X2). O(classes · states + entries + bytes of the class table).
     fn check(kind: Kind, content: &[u8], glyphs: u16, work: &Work) -> Option<(Machine, Sieves)> {
         work.charge(16).then_some(())?;
         let tables = Tables::read(kind, content, glyphs)?;
@@ -648,7 +617,7 @@ impl Machine {
             return None;
         }
         let row = 2 * machine.classes;
-        let (mut state, mut states, mut substitutions) = (0, 1, 0);
+        let (mut state, mut states) = (0, 1);
         while state < states {
             let cells = tables
                 .states
@@ -664,16 +633,9 @@ impl Machine {
                 work.charge(size).then_some(())?;
                 let entry = Entry::read(kind, bytes)?;
                 states = states.max(usize::from(entry.next) + 1);
-                for index in entry.indices.into_iter().filter(|&index| index != NONE) {
-                    substitutions = substitutions.max(index + 1);
-                }
                 machine.entries.push(entry);
             }
             state += 1;
-        }
-        for index in (0..substitutions).filter(|_| kind == Kind::Contextual) {
-            work.charge(4).then_some(())?;
-            tables.substitution(index)?.check(work, |_| 0)?;
         }
         machine.roles = machine.roles(tables.states, states);
         let role = |class: u16| machine.roles.get(usize::from(class)).copied().unwrap_or(0);
@@ -1233,10 +1195,10 @@ mod tests {
         sfnt(0x0001_0000, &tables)
     }
 
-    fn counts(morx: &[u8]) -> bool {
+    fn checked(morx: &[u8]) -> Option<Morx> {
         let data = font(morx, &[]);
         let directory = Directory::parse(&data, 0).unwrap();
-        Morx::check(&Font::new(&data, &directory)).is_some()
+        Morx::check(&Font::new(&data, &directory))
     }
 
     /// A row of the letters of `text`, each a cluster.
@@ -1276,9 +1238,13 @@ mod tests {
 
     /// What the subtables make of `text` in `shaped`, without what they delete.
     fn shape(parts: &[Part], text: &str, shaped: Direction) -> String {
+        shape_by(&morx(parts), text, shaped)
+    }
+
+    fn shape_by(morx: &[u8], text: &str, shaped: Direction) -> String {
         let work = Work::of_run(text.len());
         let mut row = row(text, &work);
-        substitute(&morx(parts), &mut row, shaped, &work);
+        substitute(morx, &mut row, shaped, &work);
         leave(&mut row, &mut Vec::new(), false);
         shown(&row)
     }
@@ -1985,12 +1951,14 @@ mod tests {
         ] {
             assert_eq!(speaks(tag.as_bytes(), language), holds, "{tag} {language}");
         }
-        let tags = |version, length| {
+        let tags = |version, [first, second]: [u16; 2]| {
             let mut ltag = Bytes::default();
             ltag.u32(version).u32(0).u32(2);
-            ltag.u16(20).u16(2).u16(22).u16(length).bytes(b"trno");
+            ltag.u16(20).u16(first).u16(22).u16(second);
+            ltag.bytes(b"trno");
             ltag.0
         };
+        let sound = tags(1, [2, 2]);
         // The first record is off, the second on, the third past the list, the
         // fourth is none, the fifth is no language's, and the last is on in a
         // vertical run (G3).
@@ -2010,12 +1978,13 @@ mod tests {
             morx.chains[0].on(ltag, language, shaped)
         };
         let on = |ltag: &[u8], language| on_in(LTR, ltag, language);
-        assert_eq!(on_in(DOWN, &tags(1, 2), "no-NO"), 0b110_0010);
-        assert_eq!(on(&tags(1, 2), "no-NO"), 0b10_0010);
-        assert_eq!(on(&tags(1, 2), "tr"), 0b10_0001);
-        assert_eq!(on(&tags(1, 2), ""), 0b10_0101);
-        // X13: a tag outside, or version 0, takes the whole table.
-        for ltag in [tags(1, 3), tags(0, 2)] {
+        assert_eq!(on_in(DOWN, &sound, "no-NO"), 0b110_0010);
+        assert_eq!(on(&sound, "no-NO"), 0b10_0010);
+        assert_eq!(on(&sound, "tr"), 0b10_0001);
+        assert_eq!(on(&sound, ""), 0b10_0101);
+        // X13: a tag outside is none, and the others count, but none of version 0.
+        assert_eq!(on(&tags(1, [5, 2]), "no"), 0b10_0010);
+        for ltag in [tags(1, [2, 3]), tags(0, [2, 2])] {
             assert_eq!(on(&ltag, "no"), 0b10_0001);
             assert_eq!(on(&ltag, ""), 0b10_0110);
         }
@@ -2036,40 +2005,57 @@ mod tests {
     }
 
     #[test]
-    fn one_bad_part_spoils_the_table() {
-        // X1.
-        let good = || mapping("a", "X");
-        let sound = |part: Part| counts(&morx(&[good(), part]));
+    fn a_bad_part_takes_nothing_beside_it() {
+        // X1: a part that is there takes `a`, and the one behind it always `b`.
+        let there = |part: Part| match &*shape(&[part, mapping("b", "Y")], "ab", LTR) {
+            "X0 Y1" => true,
+            "a0 Y1" => false,
+            other => panic!("{other}"),
+        };
         let pair = |states: &[&str], entries: &[[u16; 4]]| {
-            sound(contextual("ab", states, entries, &[("a", "X")]))
+            there(contextual("ab", states, entries, &[("a", "X")]))
         };
         let act = [0, 0, NONE, 0];
         assert!(pair(&["000010"; 2], &[PASS, act]));
         // X2: fewer classes than 4, an entry and a state outside.
         assert!(!pair(&["000"; 2], &[PASS, act]));
-        assert!(!pair(&["000090", "000010"], &[PASS, [0, 0, NONE, NONE]]));
-        assert!(!pair(&["000010"; 2], &[PASS, [999, 0, NONE, 0]]));
+        assert!(!pair(&["000019", "000010"], &[PASS, act]));
+        assert!(!pair(&["000012"; 2], &[PASS, act, [999, 0, NONE, NONE]]));
         // An entry and a state that nothing names, and a state between two that
         // are named.
-        assert!(pair(&["000010"; 2], &[PASS, act, [999, 0, 0x4000, 0]]));
+        assert!(pair(&["000010"; 2], &[PASS, act, [999, 0, NONE, NONE]]));
         assert!(pair(&["000010", "000090"], &[PASS, act]));
         let entries = [PASS, [2, 0, NONE, 0]];
         assert!(!pair(&["000010", "000090", "000000"], &entries));
-        // X3.
+        // X3: the table for the marked glyph lies outside, and has too few units.
+        assert!(pair(&["000010"; 2], &[PASS, [0, 0, 0x4000, 0]]));
         assert!(!pair(&["000010"; 2], &[PASS, [0, 0, NONE, 0x4000]]));
-        // X4: unknown types and formats do nothing.
-        assert!(sound((3, vec![0xFF; 4])) && sound((MAP, words([5]))));
-        assert!(!sound((MAP, words([6]))));
-        // X10: the lists of ligatures and insertions may lie outside, but an
-        // offset of 0 is none.
-        let entries = [[0; 4]];
-        for (kind, lists) in [(LIGATE, 3), (INSERT, 1)] {
-            let (kind, body) = machine(kind, "a", &["00000"], &entries, &vec![vec![]; lists]);
+        let tables = [words([6, 4, 0x7FFF, 0, 0, 0]), letters_to("a", "X")];
+        for (indices, takes) in [([0, 1], true), ([1, 0], true), ([NONE, 0], false)] {
+            let entries = [PASS, [0, 0, indices[0], indices[1]]];
+            let lists = [listed(0, &tables)];
+            let part = machine(REPLACE, "a", &["00001"; 2], &entries, &lists);
+            assert_eq!(there(part), takes, "{indices:?}");
+        }
+        // X4, X16: types and formats that are not defined, and a table cut short.
+        assert!(!there((3, vec![0xFF; 4])) && !there((MAP, words([5]))));
+        assert!(!there((MAP, words([6, 4, 0x7FFF, 0, 0, 0, 97, 88]))));
+    }
+
+    #[test]
+    fn a_list_at_offset_0_is_none() {
+        // X10, ML9, MI8: with one a subtable flags nothing, and with a list
+        // outside it acts, but in vain.
+        let ligature = pushes(&[('b', 0, 0), ('a', 1, LAST)], &[0, 0], "X");
+        let insertion = inserting(2 << 5, 0, NONE, "XY");
+        for ((kind, body), lists, sound) in [(ligature, 3, "X0"), (insertion, 1, "a0 b1! X1! Y1!")]
+        {
+            all_give(&[(kind, body.clone())], &[("ab", sound)]);
             for list in 0..lists {
-                for (byte, counted) in [(0x70, true), (0, false)] {
+                for (byte, expected) in [(0x70, "a0 b1!"), (0, "a0 b1")] {
                     let mut body = body.clone();
                     body[16 + 4 * list..20 + 4 * list].fill(byte);
-                    assert_eq!(sound((kind, body)), counted, "{kind} {list}");
+                    all_give(&[(kind, body)], &[("ab", expected)]);
                 }
             }
         }
@@ -2077,67 +2063,73 @@ mod tests {
 
     #[test]
     fn lengths_and_counts_of_a_table() {
-        let good = table(2, &[(1, &[], &[mapping("a", "X")])]);
-        // The bytes of 32-bit fields: the count of chains, the chain's length,
-        // records and subtables, and the subtable's length.
-        for (at, value, counted) in [
-            (4, 1, true),
-            // X5, X6: a length may be too short for the content, but not for
-            // the header, nor lead outside.
-            (12, 16, true),
-            (12, 15, false),
-            (12, good.len() as u32 - 7, false),
-            (24, 12, true),
-            (24, 11, false),
-            (24, good.len() as u32 - 23, false),
-            // X7, X9.
-            (4, 2, false),
-            (4, 0, true),
-            (4, u32::MAX, false),
-            (20, 2, false),
-            (20, 0, true),
-            (16, 1, false),
-            (16, u32::MAX, false),
+        let first = [mapping("a", "X"), mapping("b", "Y")];
+        let second = [mapping("c", "Z")];
+        let good = table(2, &[(1, &[], &first), (1, &[], &second)]);
+        let gives = |bytes: &[u8]| shape_by(bytes, "abc", LTR);
+        let long = good.len() as u32;
+        // The bytes of 32-bit fields: the count of chains, the first one's length,
+        // records and subtables, and its first subtable's length.
+        for (at, value, expected) in [
+            (4, 2, "X0 Y1 Z2"),
+            // X5: a length that is too short for a header, or leads outside, ends
+            // the chains or the subtables, but takes not even its own.
+            (12, 15, "X0 Y1 c2"),
+            (12, long - 8, "X0 Y1 c2"),
+            (12, long - 7, "X0 Y1 c2"),
+            (24, 11, "X0 b1 Z2"),
+            (24, long - 24, "X0 b1 Z2"),
+            (24, long - 23, "X0 b1 Z2"),
+            // X7: and so does the end of the table.
+            (4, 1, "X0 Y1 c2"),
+            (4, 0, "a0 b1 c2"),
+            (4, u32::MAX, "X0 Y1 Z2"),
+            (20, 1, "X0 b1 Z2"),
+            (20, 0, "a0 b1 Z2"),
+            (20, u32::MAX, "X0 Y1 Z2"),
+            // X9.
+            (16, 1, "a0 b1 Z2"),
+            (16, u32::MAX, "a0 b1 Z2"),
         ] {
             let mut bytes = good.clone();
             bytes[at..at + 4].copy_from_slice(&value.to_be_bytes());
-            assert_eq!(counts(&bytes), counted, "{value} at {at}");
+            assert_eq!(gives(&bytes), expected, "{value} at {at}");
         }
-        assert!(!counts(&[]) && !counts(&good[..good.len() - 1]));
-        // X8. The bits of 128 glyphs are 16 bytes.
-        for (version, offset, more, counted) in [
-            (0, None, 0, false),
-            (1, None, 0, true),
-            (3, None, 0, false),
-            (3, Some(0), 0, true),
-            (3, Some(u32::MAX), 0, true),
-            (3, Some(4), 16, true),
-            (3, Some(4), 15, false),
-        ] {
-            let mut bytes = good.clone();
+        assert_eq!(gives(&good[..good.len() - 1]), "X0 Y1 c2");
+        assert!(checked(&[]).is_none() && checked(&good[..7]).is_none());
+        // X6: the content of the last subtable begins behind its length.
+        let mut bytes = good.clone();
+        bytes[96..100].copy_from_slice(&12_u32.to_be_bytes());
+        assert_eq!(gives(&bytes), "X0 Y1 Z2");
+        // X8.
+        for (version, counts) in [(0, false), (1, true), (3, true)] {
             bytes[1] = version;
-            bytes.extend(offset.iter().flat_map(|offset: &u32| offset.to_be_bytes()));
-            bytes.extend(vec![0; more]);
-            assert_eq!(counts(&bytes), counted, "{version} {offset:?} {more}");
+            assert_eq!(checked(&bytes).is_some(), counts, "{version}");
         }
     }
 
     #[test]
     fn a_check_reads_no_more_than_its_limit() {
-        // X15: one table of 6.000 bytes, named twice and 1.000 times.
-        let values = singles(&"a".repeat(1_500), std::iter::repeat(0));
-        for (times, counted) in [(2, true), (1_000, false)] {
-            let mut tables = Bytes::default();
-            for _ in 0..times {
-                tables.u32(4 * times);
+        // X15: one class table of 6.000 bytes, which 2 and 1.000 subtables share.
+        let classes = singles(&"a".repeat(1_500), std::iter::repeat(4));
+        for (times, expected) in [(2, "X0 Y1"), (1_000, "X0 b1")] {
+            let mut parts = vec![machine(REARRANGE, "", &["00000"], &[[0; 4]], &[]); times];
+            let last = mapping("b", "Y");
+            let own = parts[0].1.len();
+            for (number, (_, body)) in parts.iter_mut().enumerate() {
+                // Behind itself, those that follow it and the last one.
+                let behind = (times - number - 1) * (12 + own) + 12 + last.1.len();
+                body[4..8].copy_from_slice(&((own + behind) as u32).to_be_bytes());
             }
-            tables.bytes(&values);
-            let entries = [PASS, [0, 0, NONE, times as u16 - 1]];
-            let part = machine(REPLACE, "a", &["00001"; 2], &entries, &[tables.0]);
-            assert_eq!(counts(&morx(&[part])), counted, "{times}");
+            parts.insert(0, mapping("a", "X"));
+            parts.push(last);
+            let mut table = morx(&parts);
+            table.extend(&classes);
+            assert_eq!(shape_by(&table, "ab", LTR), expected, "{times}");
         }
         // X14: any number of subtables.
-        assert!(counts(&morx(&vec![mapping("a", "X"); 70_000])));
+        let many = checked(&morx(&vec![mapping("a", "X"); 70_000])).unwrap();
+        assert_eq!(many.chains[0].subtables.len(), 70_000);
     }
 
     /// Subtables of all kinds that act all over a text of `ab`, each by itself.

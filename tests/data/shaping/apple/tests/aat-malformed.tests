@@ -1,50 +1,70 @@
-# [X1] one malformed subtable takes the whole table: a stays, though its subtable is good
+# [X1] a malformed subtable is not there, and the good one before it counts
 ../fonts/malformed-none.ttf;;U+0061,U+0062;[x1=0+690|x2=1+700]
-../fonts/malformed-classes.ttf;;U+0061,U+0062;[a=0+510|b=1+520]
-../fonts/malformed-entry.ttf;;U+0061,U+0062;[a=0+510|b=1+520]
-../fonts/malformed-state.ttf;;U+0061,U+0062;[a=0+510|b=1+520]
+# FæType's own: a bad subtable takes no other one along (X1)
+../fonts/malformed-classes.ttf;;U+0061,U+0062;[x1=0+690|b=1+520]
+# FæType's own: a bad subtable takes no other one along (X1)
+../fonts/malformed-entry.ttf;;U+0061,U+0062;[x1=0+690|b=1+520]
+# FæType's own: a bad subtable takes no other one along (X1)
+../fonts/malformed-state.ttf;;U+0061,U+0062;[x1=0+690|b=1+520]
 # [X2] an entry that no state names, and a state that no entry names, are not checked
 ../fonts/malformed-unused-state.ttf;;U+0061,U+0062;[x1=0+690|x2=1+700]
 ../fonts/malformed-unused.ttf;;U+0061,U+0062;[x1=0+690|x2=1+700]
-# [X3] a substitution table that an entry names and that lies outside takes the whole table
-../fonts/malformed-table.ttf;;U+0061,U+0062;[a=0+510|b=1+520]
+# [X3] a substitution table that lies outside replaces nothing
+# FæType's own: a bad subtable takes no other one along (X1)
+../fonts/malformed-table.ttf;;U+0061,U+0062;[x1=0+690|b=1+520]
 # [X4] an unknown subtable type or lookup format does nothing
 ../fonts/malformed-type.ttf;;U+0061,U+0062;[x1=0+690|x2=1+700]
 # [X16] lookup tables: a segment that ends before it starts, values of 5 bytes, units too short for their content
 ../fonts/malformed-segment.ttf;;U+0061,U+0062;[x1=0+690|x2=1+700]
-../fonts/malformed-segment-turned.ttf;;U+0061,U+0062;[a=0+510|b=1+520]
+# FæType's own: a bad subtable takes no other one along (X1)
+../fonts/malformed-segment-turned.ttf;;U+0061,U+0062;[x1=0+690|b=1+520]
 ../fonts/malformed-value-2.ttf;;U+0061,U+0062;[x1=0+690|b=1+520]
-../fonts/malformed-value-5.ttf;;U+0061,U+0062;[a=0+510|b=1+520]
-../fonts/malformed-unit.ttf;;U+0061,U+0062;[a=0+510|b=1+520]
+# FæType's own: a bad subtable takes no other one along (X1)
+../fonts/malformed-value-5.ttf;;U+0061,U+0062;[x1=0+690|b=1+520]
+# FæType's own: a bad subtable takes no other one along (X1)
+../fonts/malformed-unit.ttf;;U+0061,U+0062;[x1=0+690|b=1+520]
 ../fonts/malformed-unit-long.ttf;;U+0061,U+0062;[x1=0+690|x2=1+700]
-# [X5] lengths: a chain under 16, a subtable under 12, either past the end
-../fonts/malformed-chain-short.ttf;;U+0061;[a=0+510]
-../fonts/malformed-chain-long.ttf;;U+0061;[a=0+510]
-../fonts/malformed-subtable-short.ttf;;U+0061;[a=0+510]
-../fonts/malformed-subtable-long.ttf;;U+0061;[a=0+510]
+# [X5] lengths: a chain under 16, a subtable under 12, either past the end. They only say where the next one is
+# FæType's own: a length only leads to the next one (X5)
+../fonts/malformed-chain-short.ttf;;U+0061;[x1=0+690]
+# FæType's own: a length only leads to the next one (X5)
+../fonts/malformed-chain-long.ttf;;U+0061;[x1=0+690]
+# FæType's own: a length only leads to the next one (X5)
+../fonts/malformed-subtable-short.ttf;;U+0061;[x1=0+690]
+# FæType's own: a length only leads to the next one (X5)
+../fonts/malformed-subtable-long.ttf;;U+0061;[x1=0+690]
 # [X6] a subtable may hold more than its length says; the length only leads to the next one
 ../fonts/malformed-subtable-claim.ttf;;U+0061;[x1=0+690]
 # [X7] more subtables than the count, and a count past the end
-../fonts/malformed-count.ttf;;U+0061;[a=0+510]
-# [X8] version 1 is read as version 2, version 0 not at all; version 3 needs its glyph coverage tables, whose offset may be 0
+# FæType's own: those that are there count (X7)
+../fonts/malformed-count.ttf;;U+0061;[x1=0+690]
+# [X8] version 1 is read as version 2, version 0 not at all; nothing reads the glyph coverage tables of version 3
 ../fonts/malformed-version-0.ttf;;U+0061;[a=0+510]
 ../fonts/malformed-version-1.ttf;;U+0061;[x1=0+690]
-../fonts/malformed-version-3-none.ttf;;U+0061;[a=0+510]
-../fonts/malformed-version-3-bad.ttf;;U+0061;[a=0+510]
+# FæType's own: nothing reads the glyph coverage tables (X8)
+../fonts/malformed-version-3-none.ttf;;U+0061;[x1=0+690]
+# FæType's own: nothing reads the glyph coverage tables (X8)
+../fonts/malformed-version-3-bad.ttf;;U+0061;[x1=0+690]
 ../fonts/malformed-version-3.ttf;;U+0061;[x1=0+690]
 # [X9] a feature count past the end
 ../fonts/malformed-features.ttf;;U+0061;[a=0+510]
 # [X10] ligature and insertion lists are checked only when read, but their offsets may not be 0
-../fonts/malformed-ligature-1.ttf;;U+0061;[a=0+510]
-../fonts/malformed-ligature-2.ttf;;U+0061;[a=0+510]
-../fonts/malformed-ligature-3.ttf;;U+0061;[a=0+510]
+# FæType's own: a bad subtable takes no other one along (X1)
+../fonts/malformed-ligature-1.ttf;;U+0061;[x1=0+690]
+# FæType's own: a bad subtable takes no other one along (X1)
+../fonts/malformed-ligature-2.ttf;;U+0061;[x1=0+690]
+# FæType's own: a bad subtable takes no other one along (X1)
+../fonts/malformed-ligature-3.ttf;;U+0061;[x1=0+690]
 ../fonts/malformed-ligature-0.ttf;;U+0061;[x1=0+690]
-../fonts/malformed-insertion.ttf;;U+0061;[a=0+510]
+# FæType's own: a bad subtable takes no other one along (X1)
+../fonts/malformed-insertion.ttf;;U+0061;[x1=0+690]
 # [X14] 3.000 subtables
 # FæType's own: a table can have any number of subtables (X14)
 ../fonts/malformed-many.ttf;;U+0061;[x1=0+690]
-# [X15] a subtable whose list of substitution tables names one table of 6.000 bytes twice, and 1.000 times
+# [X3] a list of substitution tables that names one of 6.000 bytes twice, and 1.000 times: none is read before a glyph needs it
 ../fonts/malformed-checks-2.ttf;;U+0061;[x1=0+690]
-../fonts/malformed-checks-1000.ttf;;U+0061;[a=0+510]
-# [X1] a malformed subtable in the second chain takes the first chain along
-../fonts/malformed-chain-second.ttf;;U+0061,U+0062;[a=0+510|b=1+520]
+# FæType's own: no substitution table is read in advance (X3)
+../fonts/malformed-checks-1000.ttf;;U+0061;[x1=0+690]
+# [X1] nor does one in the second chain take the first chain along
+# FæType's own: a bad subtable takes no other one along (X1)
+../fonts/malformed-chain-second.ttf;;U+0061,U+0062;[x1=0+690|b=1+520]

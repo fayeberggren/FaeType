@@ -22,5 +22,6 @@
 ../fonts/contextual-delete.ttf;--show-flags;U+0061,U+0062;[b=0+520]
 ../fonts/contextual-delete.ttf;--show-flags;U+0063,U+0061,U+0062;[c=0+530|b=2+520#1]
 ../fonts/contextual-delete.ttf;--show-flags;U+0063,U+0061,U+0062,U+0064;[c=0+530|b=2+520#1|d=3+540]
-# [X3] a table number past the list takes the whole of morx, the good subtable after it too
-../fonts/contextual-range.ttf;;U+0061,U+0062;[a=0+510|b=1+520]
+# [X3] a table number past the list replaces nothing, and the good subtable after it counts
+# FæType's own: a table that is not there replaces nothing (X3)
+../fonts/contextual-range.ttf;;U+0061,U+0062;[x2=0+700|b=1+520]

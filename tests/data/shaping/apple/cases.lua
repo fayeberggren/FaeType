@@ -349,12 +349,12 @@ case("ab", FLAGS)
 case("cab", FLAGS)
 case("cabd", FLAGS)
 
-note "[X3] a table number past the list takes the whole of morx, the good subtable after it too"
+note "[X3] a table number past the list replaces nothing, and the good subtable after it counts"
 face("contextual-range", { morx = F.morx { contextual({
   n = 6, class = { a = 4, b = 5 }, states = { { 0, 0, 0, 0, 1, 0 }, { 0, 0, 0, 0, 1, 0 } },
   entries = { { 0, 0, NONE, NONE }, { 0, 0, NONE, 0x4000 } },
 }, { all }), plain { a = "x2" } } })
-case "ab"
+case("ab", "", "[x2=0+700|b=1+520]", "a table that is not there replaces nothing (X3)")
 
 ---------------------------------------------------------------- ligatures
 group "aat-ligature"

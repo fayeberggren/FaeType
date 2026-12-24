@@ -1001,7 +1001,7 @@ Nothing of `GSUB`, `GPOS` and `GDEF` is read or checked in advance: a recipe cos
 O(lookups + subtables) of those that its features name, and a run reads the
 rules, coverages and values that its glyphs lead it to. Each is judged there, by
 [one rule](shaping/shaping.md#what-is-not-there). `morx` and `kern` are checked
-whole before their first use. No lock is held while a run shapes.
+once before their first use. No lock is held while a run shapes.
 
 **What runs learn.** What an entry does at a glyph mostly depends on this glyph
 and the next one alone. So the runs of one recipe at the same coordinates share
@@ -3718,9 +3718,9 @@ What FæType does when it cannot draw something as asked:
 | Malformed font or required table | The face is rejected, and logged once per file |
 | A required table that a broken subset still leaves readable | It is read as follows. A `loca` too short for `maxp`'s glyphs: the face has as many as it holds. A `loca` that ends a glyph before its start or past `glyf`: the glyph's data goes on to the end of `glyf`. An `indexToLocFormat` other than 0 and 1: 1. An FDSelect that names a font past FDArray: the last. A glyph outside FDSelect's ranges: the nearest range's font. A byte that CFF reserves in a DICT: skipped |
 | A font that [needs its bytecode](#fonts-that-need-their-bytecode) | Discovery leaves it out. Opened by its path, it draws its strokes where its records place them |
-| Malformed optional table (`morx`, `kern`, colour, `MATH`, `BASE`, variations, vertical metrics) | The table is ignored for the face |
+| Malformed optional table (`kern`, colour, `MATH`, `BASE`, variations, vertical metrics) | The table is ignored for the face |
 | Malformed `CFF ` or `CFF2` in a font with every required table | Discovery passes over the face. Opened by its path, the face has no outlines, which is logged once. Where only the Private DICT of one font within the table can't be read, only that font's glyphs draw as `.notdef` |
-| Damage in `GSUB`, `GPOS` or `GDEF` | What can't be read whole [is not there](shaping/shaping.md#what-is-not-there), and nothing beside it changes |
+| Damage in `GSUB`, `GPOS`, `GDEF` or `morx` | What can't be read whole [is not there](shaping/shaping.md#what-is-not-there), and nothing beside it changes |
 | Stem hints dropped by validation | The glyph is fitted by outline analysis, or not fitted |
 | A run's [limit](shaping/shaping.md#limits) of glyphs or work reached | No further lookup applies, and each glyph stays as the lookups so far left it |
 | A character that no face has | `.notdef` of the primary face |

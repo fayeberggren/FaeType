@@ -360,37 +360,38 @@ See `morx`, "Glyph Insertion Subtable". The flags for "kashida-like" and
 
 ## 9. Malformed tables
 
-A table is checked once, as a whole, before its first use.
+A table is checked once, before its first use.
 
-- **X1** `H` If any check of `morx` or `ltag` fails, the whole table counts as
-  absent. One bad subtable takes all good ones with it, also those of other
-  chains.
-- **X2** `H` What is checked of a state table: its header, at least four
-  classes, the class table, and of the rows and entries those that can be named.
-  The rows go up to the highest state that an entry within reach names, the
-  entries up to the highest index in those rows. What lies above is not read.
-- **X3** `H` Contextual: the check also covers each substitution table up to the
-  highest index in those entries, though no index names it.
+- **X1** `F` [What can't be read whole counts as not
+  there](shaping.md#what-is-not-there), and nothing beside it changes: a chain
+  keeps its other subtables, and a table its other chains. In HarfBuzz one bad
+  subtable takes the whole table.
+- **X2** `H` A state table is there with its header, at least four classes, the
+  class table, and of the rows and entries those that can be named. The rows go
+  up to the highest state that an entry within reach names, the entries up to
+  the highest index in those rows. What lies above is not read.
+- **X3** `F` Contextual: a substitution table that is not there replaces
+  nothing, and the entry that names it does the rest that it asks for.
 - **X4** `H` A subtable type or lookup format that is not defined is no fault.
   The subtable does nothing. An undefined lookup format lists no glyph.
-- **X5** `H` Lengths must lie within the table and be at least 16 bytes for a
-  chain and 12 for a subtable.
+- **X5** `F` Behind a length that leads out of the table, or is below 16 bytes for
+  a chain and 12 for a subtable, no further one is found. The chain or subtable
+  that has the length counts.
 - **X6** `H` A subtable may reach past its length. The length only leads to the
   next one, and so does that of a chain.
-- **X7** `H` More subtables than the count says are ignored. A count that leads
-  past the end spoils the table.
-- **X8** `H` Version 0 is absent. Version 1 is read like 2. From version 3 on,
-  `morx` must have the glyph-coverage arrays that the page describes, and each
-  one named must lie in the table; offsets 0 and 0xFFFFFFFF name none. The
-  arrays are never used.
-- **X9** `H` The feature records must lie in the table.
+- **X7** `H` More subtables than the count says are ignored. `F` A count that
+  leads past the end takes in those that are there.
+- **X8** `H` Version 0 is absent. Version 1 is read like 2. `F` The
+  glyph-coverage arrays that `morx` has from version 3 on are not read.
+- **X9** `F` A chain whose feature records don't lie in the table is not there.
 - **X10** `H` The lists of a ligature or insertion subtable must have an offset
   other than 0. The lists themselves are only checked as they are read (ML9,
   MI8).
-- **X13** `H` `ltag` needs a version of 1 or more and tags within the table.
+- **X13** `H` `ltag` needs a version of 1 or more. `F` A tag that doesn't lie in
+  the table is one past the end of the list (G2).
 - **X14** `F` A table can have any number of subtables.
 - **X15** `F` The bytes that a check looks at have a [limit](shaping.md#limits),
-  as for `GSUB`. A table that needs more fails.
+  as for `kern`. The subtables past it are not there.
 - **X16** `H` In a lookup table: format 4 needs first ≤ last in each segment,
   format 10 a value size of 1 to 4 bytes, and the unit size must be large enough
   for its content.
