@@ -99,19 +99,17 @@ fn find_sse42(bytes: &[u8; WINDOW], set: &Pairs) -> u32 {
     if _mm_movemask_epi8(first) == 0 {
         return 0;
     }
-    let taken = |bytes, table: &[u8], high: u8| {
-        // 0x70 more has the highest bit unless the high bits are the table's.
-        let low = _mm_xor_si128(bytes, _mm_set1_epi8(high as i8));
-        _mm_shuffle_epi8(load(table), _mm_adds_epu8(low, _mm_set1_epi8(0x70)))
+    // What tables of 16 have for each byte, the first for those with the bits `high`.
+    let taken = |bytes, tables: &[u8], high: u8| {
+        let taken = tables.chunks_exact(16).enumerate().map(|(at, table)| {
+            // 0x70 more has the highest bit unless the high bits are the table's.
+            let low = _mm_xor_si128(bytes, _mm_set1_epi8((high + 16 * at as u8) as i8));
+            _mm_shuffle_epi8(load(table), _mm_adds_epu8(low, _mm_set1_epi8(0x70)))
+        });
+        taken
+            .reduce(|one, two| _mm_or_si128(one, two))
+            .expect("a table")
     };
-    let two = _mm_or_si128(
-        taken(first, &set[..16], 0xC0),
-        taken(first, &set[16..], 0xD0),
-    );
-    let more = _mm_or_si128(
-        taken(first, &set[32..], 0xE0),
-        taken(first, &set[48..], 0xF0),
-    );
     // The bit of the byte's bits 3 to 5.
     let bit = |bytes| {
         let place = _mm_and_si128(_mm_srli_epi16::<3>(bytes), _mm_set1_epi8(7));
@@ -119,8 +117,8 @@ fn find_sse42(bytes: &[u8; WINDOW], set: &Pairs) -> u32 {
     };
     let none = |of, bit| _mm_cmpeq_epi8(_mm_and_si128(of, bit), _mm_setzero_si128());
     let (second, third) = (load(&bytes[1..]), bit(load(&bytes[2..])));
-    let other = none(_mm_or_si128(two, more), bit(second));
-    let own = _mm_andnot_si128(other, none(taken(first, &set[64..], 0xE0), third));
+    let other = none(taken(first, &set[..64], 0xC0), bit(second));
+    let own = _mm_andnot_si128(other, none(taken(first, &set[64..80], 0xE0), third));
     let found = _mm_movemask_epi8(own) as u32;
     if found == 0 {
         return 0;
@@ -131,16 +129,9 @@ fn find_sse42(bytes: &[u8; WINDOW], set: &Pairs) -> u32 {
         return found;
     }
     // 0xA0 to 0xBF behind 0xE0, and 0x80 to 0xBF behind 0xE1, as 0x20 to 0x7F.
-    let low = _mm_and_si128(second, _mm_set1_epi8(63));
-    let place = _mm_or_si128(
-        low,
-        _mm_and_si128(_mm_slli_epi16::<6>(first), _mm_set1_epi8(64)),
-    );
-    let scripts = (0x20..0x80)
-        .step_by(16)
-        .fold(_mm_setzero_si128(), |scripts, high| {
-            _mm_or_si128(scripts, taken(place, &set[SCRIPTS + high..], high as u8))
-        });
+    let lead = _mm_and_si128(_mm_slli_epi16::<6>(first), _mm_set1_epi8(64));
+    let place = _mm_or_si128(_mm_and_si128(second, _mm_set1_epi8(63)), lead);
+    let scripts = taken(place, &set[SCRIPTS + 0x20..], 0x20);
     let other = _mm_and_si128(shared, none(scripts, third));
     found & !(_mm_movemask_epi8(other) as u32)
 }
