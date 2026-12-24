@@ -230,7 +230,8 @@ impl Paragraph {
     }
 
     /// The runs of one level in the bytes `line` of `text`, the paragraph, with their
-    /// levels, in visual order from left to right (L1, L2). O(line length).
+    /// levels, in visual order from left to right (L1, L2). O(line length), and
+    /// [`reorder`] of the runs.
     pub fn visual_runs(&self, text: &str, line: Range<usize>) -> Vec<(Range<usize>, u8)> {
         let mut start = line.start;
         let runs = self.line_runs(text, line).into_iter();
@@ -807,7 +808,9 @@ fn pairs(
 /// Reorders `items`, in logical order with the levels `level` gives, into visual order
 /// from left to right (L2): from the highest level down, each sequence at one or above is
 /// reversed. Runs of one level each, the units paragraph layout reorders, take it whole.
-/// O(items × levels), which are at most 126.
+/// O(items × the highest level), which is at most 126. Counting for each item those that
+/// come to stand left of it is O(items), but takes 2,5 to 6 times the instructions on a
+/// line that has levels 1 or 2, and pays only from about 7 levels on.
 pub fn reorder<T>(items: &mut [T], level: impl Fn(&T) -> u8) {
     let highest = items.iter().map(&level).max().unwrap_or(0);
     for least in (1..=highest).rev() {

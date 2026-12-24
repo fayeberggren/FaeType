@@ -863,10 +863,10 @@ impl<'a> Context<'a> {
 /// run shaped right to left reads right to left and marks stay with their bases
 /// (L3); the letter spacing at its ends dropped; justified when the context asks;
 /// its metrics the largest of its pieces' faces', moved by their items' baseline
-/// shifts. O(p + h + s × (log spans + log r + log c)) for p pieces, h clusters
-/// that hang at its end, s segments, r runs of one level, and c clusters, plus
-/// the bytes of the clusters that end the line where the paragraph's levels
-/// differ from its own.
+/// shifts. O(p + h + s × (l + log spans + log r + log c)) for p pieces, h clusters
+/// that hang at its end, s segments, the highest level l, r runs of one level, and
+/// c clusters, plus the bytes of the clusters that end the line where the
+/// paragraph's levels differ from its own.
 pub(super) fn place(
     context: &Context,
     broken: Broken,
