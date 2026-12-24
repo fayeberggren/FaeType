@@ -25,7 +25,8 @@
 //! and 262.144 path segments drawn once `use` references expand, counting
 //! each element and segment, gradient stops and filter primitives among
 //! them, each time a reference draws it again, and as many measured for
-//! bounding boxes, each once for a viewport; references nested at most 32
+//! bounding boxes, each once for a viewport, and as many again for pattern
+//! tiles and filtered images that did not fit; references nested at most 32
 //! deep, a reference closing a cycle drawing nothing; and at most 64 MiB of
 //! compiled ops, outlines, gradient stops, and filter primitives with their
 //! inputs, and as many of outlines in the document's path data and points,

@@ -2960,8 +2960,16 @@ image may have 8.192 pixels a side. One that passes that, the memory, or the
 pixel operations that the picture has left, draws from half as many pixels along
 each axis, or else a quarter, an eighth, or a 16th of them, and so a little
 softer. A non-scaling stroke in it keeps its width in the picture's pixels. One
-that does not fit even then is left out alone. What the rest of the picture will
-take is not known yet, so it does not count.
+that does not fit even then is left out alone.
+
+- To draw from fewer pixels, an image compiles its content again, and with it
+  the images in that. What those that did not fit took of the elements, the path
+  segments, and the pixel operations counts apart from the picture's, up to as
+  much again. Past that it counts in the picture's, and an image that does not
+  fit is left out at once.
+- What the rest of the picture will take is not known yet, so it does not count.
+  Where images take so many of the pixel operations that the rest passes the
+  limit, the picture draws nothing.
 
 The number halves, although more pixels might fit, because a blur that only just
 fits draws in 64 parts, which each read the same rows around them again. The

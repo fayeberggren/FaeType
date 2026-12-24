@@ -2222,6 +2222,38 @@ fn draws_turned_filtered_elements_past_the_work_from_half_the_pixels() {
     assert_eq!(at(&p, 50, 50), [0, 136, 51, 254]);
 }
 
+/// What images that did not fit took leaves the picture's limits to the rest of
+/// it, whether they then fit or are left out.
+#[test]
+fn images_that_do_not_fit_take_none_of_what_the_picture_may_draw() {
+    // Under the skew the picture shows 10.000 pixels of the height, or 1.000.000,
+    // which a 16th of them do not hold either.
+    let turned = |skew: &str, content: &str| {
+        format!(
+            r##"<g transform="matrix(1 0 -1 {skew} 0 0)" filter="url(#f)">
+                  <rect width="100" height="9000000" fill="#083"/>{content}</g>"##
+        )
+    };
+    let picture = |instances: u64, content: &str| {
+        let limits = Limits {
+            instances,
+            ..Limits::DEFAULT
+        };
+        let svg = doc(&format!(
+            r##"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="100"
+                  height="9000000"><feOffset/></filter>{content}
+                <rect width="5" height="5" fill="red"/>"##
+        ));
+        draw_within(&limits, &svg, 100, 100).map(|p| [at(&p, 2, 2), at(&p, 50, 0)])
+    };
+    let red = [255, 0, 0, 255];
+    let halved = turned(".01", &"<g/>".repeat(60));
+    assert_eq!(picture(100, &halved), Ok([red, [0, 98, 34, 126]]));
+    // Each of ten in one another would draw the next five times.
+    let nested = (0..10).fold(String::new(), |inside, _| turned(".0001", &inside));
+    assert_eq!(picture(100, &nested), Ok([red, [0; 4]]));
+}
+
 /// A non-scaling stroke is as wide in the picture from an image of fewer pixels:
 /// where a user unit is a pixel, as wide as a scaling one.
 #[test]

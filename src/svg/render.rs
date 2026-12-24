@@ -134,6 +134,7 @@ type BoxKey = (usize, [u64; 2], [Option<u64>; 2]);
 
 /// The elements and path segments a picture may still take, of
 /// [`Limits::instances`] and [`Limits::segments`].
+#[derive(Clone, Copy)]
 pub(super) struct Room {
     elements: u64,
     segments: u64,
@@ -174,6 +175,10 @@ pub(super) struct Compiler<'a> {
     drawn: Room,
     /// What it may still measure for bounding boxes, in the same way.
     measured: Room,
+    /// What images that did not fit may still draw, and the work they took so
+    /// far, of as much of each as the picture may take ([`Self::fitted`]).
+    failed: Room,
+    failed_work: u64,
     /// The referenced elements being drawn, innermost last.
     pub refs: Vec<usize>,
     depth: usize,
@@ -532,6 +537,8 @@ impl<'a> Compiler<'a> {
             bytes: 0,
             drawn: Room::new(&document.limits),
             measured: Room::new(&document.limits),
+            failed: Room::new(&document.limits),
+            failed_work: 0,
             refs: Vec::new(),
             depth: 0,
             images: HashMap::with_hasher(seed),
@@ -610,14 +617,18 @@ impl<'a> Compiler<'a> {
     /// told to hold for each of the device's along an axis: one, and half as
     /// many as the last time while the image passes [`paint::WIDEST`], or the
     /// memory or the work left of the picture's. `None` for one that does at a
-    /// 16th too, where it would show as a smear: it is left out alone. Where
-    /// compiling takes the last of the work ([`Self::spend`]), it stops amid the
-    /// content, so the picture fails. O(as for `draw`, at most five times).
+    /// 16th too, where it would show as a smear: it is left out alone. What one
+    /// that did not fit took of the picture's limits counts apart, up to as much
+    /// again ([`Self::failed`]). Past that it counts in them, and is not drawn
+    /// again, since images in one another multiply. Where compiling takes the
+    /// last of the work ([`Self::spend`]), it stops amid the content, so the
+    /// picture fails. O(as for `draw`, at most five times).
     pub fn fitted<T>(
         &mut self,
         mut draw: impl FnMut(&mut Self, f64) -> Result<Option<T>, Error>,
     ) -> Result<Option<T>, Error> {
-        let (mark, drawn_bytes) = (self.ops.len(), self.drawn_bytes);
+        let (mark, room, work) = (self.ops.len(), self.drawn, self.work);
+        let (bytes, drawn_bytes) = (self.bytes, self.drawn_bytes);
         for scale in [1.0, 1.0 / 2.0, 1.0 / 4.0, 1.0 / 8.0, 1.0 / 16.0] {
             match draw(self, scale) {
                 Err(Error::Paint(
@@ -625,6 +636,16 @@ impl<'a> Compiler<'a> {
                 )) if self.work <= paint::max_work(self.size) => {
                     self.ops.truncate(mark);
                     self.drawn_bytes = drawn_bytes;
+                    let elements = room.elements - self.drawn.elements;
+                    let segments = room.segments - self.drawn.segments;
+                    self.failed_work += self.work - work;
+                    if self.failed.elements(elements).is_err()
+                        || self.failed.segments(segments).is_err()
+                        || self.failed_work > paint::max_work(self.size)
+                    {
+                        break;
+                    }
+                    (self.drawn, self.bytes, self.work) = (room, bytes, work);
                 }
                 drawn => return drawn,
             }
