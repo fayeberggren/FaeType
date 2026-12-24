@@ -427,10 +427,11 @@ fn ends(c: char) -> u32 {
     }
 }
 
-/// What of the starter `c` stands before a mark of `rank` in canonical order.
-/// O(marks of `c`).
+/// What of the starter `c` stands before a mark of `rank` in canonical order:
+/// all of it when the rank is 0, that of another starter. O(marks of `c`).
 fn before(mut c: char, rank: u32) -> char {
-    while ends(c) > rank
+    while rank != 0
+        && ends(c) > rank
         && let Some((first, _)) = decompose_once(c)
     {
         c = first;
@@ -691,6 +692,9 @@ mod tests {
         // A mark that composes with others is in the form after a letter it
         // composes with not.
         assert!(is_normalized("q\u{301}", Form::Nfc));
+        // U+0DDA is U+0DD9 and a virama, which keeps U+0DCF from the U+0DD9 that
+        // it composes with.
+        assert!(is_normalized("\u{DDA}\u{DCF}", Form::Nfc));
         assert!(is_normalized("a\u{323}\u{307}", Form::Nfd));
         assert!(!is_normalized("a\u{307}\u{323}", Form::Nfd));
     }
