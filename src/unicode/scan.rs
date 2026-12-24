@@ -137,8 +137,9 @@ pub(super) fn is_letter(byte: u8, letters: u8) -> bool {
 /// What an operation makes of a text.
 pub(super) struct Edit<'a> {
     text: &'a str,
-    /// The result for the text's first bytes, and how many those are. It is
-    /// UTF-8, since whole characters are added and taken back.
+    /// The result for the text's first bytes, and how many those are: what they
+    /// become is added after [`Edit::pass`]. It is UTF-8, since whole characters
+    /// are added and taken back.
     out: Vec<u8>,
     copied: usize,
 }
@@ -157,8 +158,9 @@ impl<'a> Edit<'a> {
     /// O(bytes).
     #[inline]
     pub(super) fn copy(&mut self, to: usize) -> usize {
-        self.put(self.text, [self.copied, to]);
+        let from = self.copied;
         self.pass(to);
+        self.put(self.text, [from, to]);
         self.out.len()
     }
 
@@ -191,6 +193,12 @@ impl<'a> Edit<'a> {
         } else {
             self.out.extend_from_slice(&from[start..end]);
         }
+    }
+
+    /// Adds `chars`, any number for the bytes passed at once. O(characters).
+    pub(super) fn extend(&mut self, chars: impl Iterator<Item = char> + Clone) {
+        self.room(chars.clone().map(char::len_utf8).sum());
+        chars.for_each(|c| self.push(c));
     }
 
     /// Adds `c`. O(1).
@@ -226,25 +234,25 @@ impl<'a> Edit<'a> {
         }
     }
 
-    /// Makes room for `more` bytes and for the rest of the text at the rate the
-    /// result has grown so far, but at least by a fixed share of the result, unless
-    /// that is more than the rest can need: no character becomes more than 11 times
-    /// as long, as U+FDFA does in NFKC.
+    /// Makes room for `more` bytes, up to which the text has been passed, and for
+    /// the rest of the text at the rate the result has grown so far, but at least by
+    /// a fixed share of the result, unless that is more than the rest can need: no
+    /// character becomes more than 11 times as long, as U+FDFA does in NFKC.
     #[cold]
     fn grow(&mut self, more: usize) {
         let rest = self.text.len() - self.copied;
-        let room = if self.copied == 0 {
+        let room = if self.out.is_empty() {
             rest
         } else {
-            let rate = self.out.len() as f64 / self.copied as f64;
+            let rate = (self.out.len() + more) as f64 / self.copied as f64;
             (rest as f64 * rate * 1.0625) as usize
         };
         let share = (self.out.len() / 64).min(12 * rest);
-        self.out.reserve_exact(room.max(more).max(share));
+        self.out.reserve_exact(more + room.max(share));
     }
 
     /// Says that the result stands for the text up to the byte `to`, where a
-    /// character starts. O(1).
+    /// character starts, once what is added next is there. O(1).
     #[inline]
     pub(super) fn pass(&mut self, to: usize) {
         debug_assert!(self.text.is_char_boundary(to));

@@ -295,8 +295,8 @@ impl<'a> Walk<'a> {
                     {
                         self.edit.back(start, written);
                         written = self.edit.copy(start);
-                        self.edit.push(composite);
                         self.edit.pass(next);
+                        self.edit.push(composite);
                         starter = Some(composite);
                         continue;
                     }
@@ -315,8 +315,8 @@ impl<'a> Walk<'a> {
                 }
                 // Its parts are its form, unless what follows joins them.
                 if entry & data::DIFFERS == 0 && (!composed || entry & data::WHOLE != 0) {
-                    self.edit.put(data::PARTS, span(entry));
                     self.edit.pass(next);
+                    self.edit.put(data::PARTS, span(entry));
                     if composed {
                         starter = parts(entry).chars().next_back();
                     }
@@ -338,8 +338,8 @@ impl<'a> Walk<'a> {
             }
             self.edit.back(start, written);
             self.edit.copy(start);
-            self.parts.iter().for_each(|part| self.edit.push(part.1));
             self.edit.pass(next);
+            self.edit.extend(self.parts.iter().map(|part| part.1));
         }
         self.edit.changed()
     }
@@ -358,6 +358,8 @@ impl<'a> Walk<'a> {
             if index >= S_COUNT {
                 break;
             }
+            at += 3;
+            self.edit.pass(at);
             let [leading, vowel] = [index / N_COUNT, index % N_COUNT / T_COUNT].map(|n| n as u8);
             self.edit
                 .push_bytes([0xE1, 0x84, 0x80 + leading, 0xE1, 0x85, 0xA1 + vowel]);
@@ -366,9 +368,7 @@ impl<'a> Walk<'a> {
                 let of = 0x27 + trailing;
                 self.edit.push_bytes([0xE1, 0x86 + of / 64, 0x80 + of % 64]);
             }
-            at += 3;
         }
-        self.edit.pass(at);
         at
     }
 
@@ -389,7 +389,9 @@ impl<'a> Walk<'a> {
 
     /// Makes `parts` the form of the characters from `start` up to the next that
     /// joins none before it: decomposed, put in canonical order, and composed.
-    /// Returns where they end. O(m log k) for m characters.
+    /// Returns where they end. O(m log k) for m characters. Kept apart: within
+    /// [`Walk::run`] it costs every text 2 % more instructions.
+    #[inline(never)]
     fn rewrite(&mut self, start: usize) -> usize {
         self.parts.clear();
         let mut chars = self.text[start..].chars();
@@ -652,6 +654,27 @@ mod tests {
         assert_eq!(normalize(&text, Form::Nfd), ordered);
         let short = "a\u{301}\u{323}\u{300}\u{316}";
         assert_eq!(normalize(short, Form::Nfd), "a\u{323}\u{316}\u{301}\u{300}");
+    }
+
+    /// Also where one run is almost the whole text, or the first character grows
+    /// most.
+    #[test]
+    fn a_form_has_room_for_little_more_than_itself() {
+        for (first, rest) in [
+            ("a", "\u{344}"),
+            ("a", "\u{301}\u{323}"),
+            ("a", "\u{AC01}"),
+            ("a", "\u{FDFA}"),
+            ("\u{FDFA}", " plain"),
+        ] {
+            let text = first.to_owned() + &rest.repeat(10_000);
+            for form in FORMS {
+                if let Cow::Owned(form) = normalize(&text, form) {
+                    let (room, length) = (form.capacity(), form.len());
+                    assert!(room <= length + length / 8, "{room} for {length}");
+                }
+            }
+        }
     }
 
     #[test]

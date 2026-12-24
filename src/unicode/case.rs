@@ -177,13 +177,13 @@ fn change(edit: &mut Edit, letters: u8, [at, end]: [usize; 2], c: u32, to: i32) 
     if at != edit.copied() {
         edit.copy_cased(at, letters);
     }
+    edit.pass(end);
     if to & 1 == 0 {
         edit.push(char::from_u32((c as i32 + (to >> 1)) as u32).expect("a mapping to one"));
     } else {
         let start = (to >> 6) as usize;
         edit.put(SEQUENCES, [start, start + (to >> 1 & 31) as usize]);
     }
-    edit.pass(end);
 }
 
 /// The primary subtag of `language` if it has mappings of its own, else none.
@@ -267,16 +267,17 @@ fn map_marked<'a>(
             while mark.is_none_or(|(marked, _)| at < marked) {
                 let rest = &text.as_bytes()[at..];
                 if let Some(to) = pair(rest, kind) {
-                    edit.push_bytes(to);
                     at += 2;
+                    edit.pass(at);
+                    edit.push_bytes(to);
                 } else if let &[sign @ ..0x40, 0xC2..=0xFF, ..] = rest {
-                    edit.push_bytes([sign]);
                     at += 1;
+                    edit.pass(at);
+                    edit.push_bytes([sign]);
                 } else {
                     break;
                 }
             }
-            edit.pass(at);
         }
     }
     finish(edit, text, letters)
@@ -375,6 +376,17 @@ mod tests {
                 })
                 .collect();
             check(&text);
+        }
+    }
+
+    /// Also where one run is almost the whole text and its first character grows.
+    #[test]
+    fn a_mapping_has_room_for_little_more_than_itself() {
+        for (first, rest) in [("\u{587}", " \u{561}\u{575}\u{56C}"), ("\u{390}", " plain")] {
+            let text = first.to_owned() + &rest.repeat(10_000);
+            let upper = to_uppercase(&text, "").into_owned();
+            let (room, length) = (upper.capacity(), upper.len());
+            assert!(room <= length + length / 8, "{room} for {length}");
         }
     }
 
