@@ -10,9 +10,9 @@
 //! it, one between two edges keeps its proportion between them, and one
 //! past the outermost moves with it.
 
-use super::super::outline::{Hints, MAX_STEMS};
+use super::super::outline::{Command, Hints, MAX_STEMS};
 use super::blues::Blues;
-use super::points::Points;
+use super::points::ys;
 use super::{on_grid, place_from, place_stem, round, stem_width, within_a_pixel};
 
 /// One fitted stem edge: before and after fitting in pixels, and its
@@ -30,28 +30,29 @@ pub struct Scratch {
     active: Vec<(f32, f32)>,
 }
 
-/// Fits `points` by the horizontal stems of `hints` against `blues` at
+/// Fits `commands` by the horizontal stems of `hints` against `blues` at
 /// `scale` pixels per font unit, and rewrites those stems at their fitted
 /// positions, pushing each fitted stem's edges onto `stems`; `false`, with
 /// nothing changed, when the glyph has no horizontal stem among its first
 /// 96, the most a mask can name. O(h log h + m × h + p log h) for h ≤ 96
 /// stems, m masks, and p points.
 pub fn fit(
-    points: &mut Points,
+    commands: &mut [Command],
     hints: &mut Hints,
     blues: &Blues,
     scale: f32,
     scratch: &mut Scratch,
     stems: &mut Vec<[f32; 2]>,
 ) -> bool {
-    scratch.edges.clear();
-    for (index, stem) in hints.stems.iter().enumerate().take(MAX_STEMS) {
+    let Scratch { edges, active } = scratch;
+    edges.clear();
+    for (index, stem) in hints.stems.iter_mut().enumerate().take(MAX_STEMS) {
         if !stem.horizontal {
             continue;
         }
         let position = stem.position * scale;
         let mut edge = |original: f32, fitted: f32| {
-            scratch.edges.push(Edge {
+            edges.push(Edge {
                 original,
                 fitted,
                 stem: index,
@@ -73,6 +74,8 @@ pub fn fit(
                     .map_or(round(at), |target| within_a_pixel(target, at))
             };
             edge(at, fitted);
+            let fitted = fitted / scale;
+            stem.position = if top { fitted } else { fitted + 21.0 };
         } else if stem.width > 0.0 {
             let (low, high) = (position, position + stem.width * scale);
             let width = stem_width(high - low, None);
@@ -85,13 +88,12 @@ pub fn fit(
                     blues.place(edge / scale, top, scale)
                 }
             };
-            let (bottom, top) = (place(low, false), place(high, true));
-            let from_bottom = bottom.and_then(|bottom| {
+            let from_bottom = place(low, false).and_then(|bottom| {
                 let bottom = within_a_pixel(bottom, low);
                 Some((bottom, place_from(bottom, high, width, true)?))
             });
             let from_top = || {
-                let top = within_a_pixel(top?, high);
+                let top = within_a_pixel(place(high, true)?, high);
                 Some((place_from(top, low, width, false)?, top))
             };
             let (fitted_low, fitted_high) = from_bottom
@@ -99,59 +101,31 @@ pub fn fit(
                 .unwrap_or_else(|| place_stem(low, high, width));
             edge(low, fitted_low);
             edge(high, fitted_high);
+            let (low, high) = (fitted_low / scale, fitted_high / scale);
+            (stem.position, stem.width) = (low, high - low);
+            stems.push([low, high]);
         }
     }
-    if scratch.edges.is_empty() {
+    if edges.is_empty() {
         return false;
     }
-    // The stems at their fitted positions, and their edges as placed, from
-    // the edges in stem order, a stem's one or two together.
-    let mut at = 0;
-    while at < scratch.edges.len() {
-        let first = scratch.edges[at];
-        let stem = &mut hints.stems[first.stem];
-        match scratch
-            .edges
-            .get(at + 1)
-            .filter(|edge| edge.stem == first.stem)
-        {
-            Some(second) => {
-                let (low, high) = (first.fitted / scale, second.fitted / scale);
-                stem.position = low;
-                stem.width = high - low;
-                stems.push([low, high]);
-                at += 2;
-            }
-            None => {
-                let edge = first.fitted / scale;
-                stem.position = if stem.width == -21.0 {
-                    edge + 21.0
-                } else {
-                    edge
-                };
-                at += 1;
-            }
-        }
-    }
-    scratch
-        .edges
-        .sort_by(|a, b| a.original.total_cmp(&b.original));
+    edges.sort_by(|a, b| a.original.total_cmp(&b.original));
+    // Each mask holds from its command to the next one's, and before the
+    // first all stems are active.
     let all = [0xff; MAX_STEMS / 8];
-    let mut masks = hints.masks.iter().peekable();
-    let mut mask = &all;
-    let mut stale = true;
-    for point in 0..points.len() {
-        let command = points.command[point] as usize;
-        while let Some((_, next)) = masks.next_if(|(at, _)| *at <= command) {
-            mask = next;
-            stale = true;
+    let masks = std::iter::once(&all).chain(hints.masks.iter().map(|(_, mask)| mask));
+    let ends = hints.masks.iter().map(|(at, _)| *at);
+    let (mut rest, mut from) = (commands, 0);
+    for (mask, end) in masks.zip(ends.chain([usize::MAX])) {
+        let (part, after) = rest.split_at_mut(end.saturating_sub(from).min(rest.len()));
+        (rest, from) = (after, from + part.len());
+        if part.is_empty() {
+            continue;
         }
-        if stale {
-            active(&scratch.edges, mask, &mut scratch.active);
-            stale = false;
+        select(edges, mask, active);
+        for command in part {
+            ys(command, |y| *y = map(active, *y * scale) / scale);
         }
-        let y = points.y[point] * scale;
-        points.y[point] = map(&scratch.active, y) / scale;
     }
     true
 }
@@ -159,7 +133,7 @@ pub fn fit(
 /// Into `active`, the edges of the stems `mask` makes active, in order,
 /// as original and fitted positions, each fitted no lower than the one
 /// before and one per original position. O(h).
-fn active(edges: &[Edge], mask: &[u8; MAX_STEMS / 8], active: &mut Vec<(f32, f32)>) {
+fn select(edges: &[Edge], mask: &[u8; MAX_STEMS / 8], active: &mut Vec<(f32, f32)>) {
     active.clear();
     for edge in edges {
         if mask[edge.stem / 8] & (0x80 >> (edge.stem % 8)) == 0 {
@@ -174,8 +148,9 @@ fn active(edges: &[Edge], mask: &[u8; MAX_STEMS / 8], active: &mut Vec<(f32, f32
 }
 
 /// `y` through the piecewise-linear map of `edges`, sorted original
-/// positions with their fitted ones; unmoved without edges. O(log e).
-pub fn map(edges: &[(f32, f32)], y: f32) -> f32 {
+/// positions with their fitted ones; unmoved without edges, or when it is
+/// not a number. O(log e).
+pub fn map(mut edges: &[(f32, f32)], y: f32) -> f32 {
     let (Some(first), Some(last)) = (edges.first(), edges.last()) else {
         return y;
     };
@@ -185,7 +160,44 @@ pub fn map(edges: &[(f32, f32)], y: f32) -> f32 {
     if y >= last.0 {
         return y + last.1 - last.0;
     }
-    let above = edges.partition_point(|edge| edge.0 <= y);
+    // Looking at so few one after another takes fewer instructions than
+    // halving them.
+    while edges.len() > 8 {
+        let (low, high) = edges.split_at(edges.len() / 2);
+        edges = if high[0].0 > y {
+            &edges[..=low.len()]
+        } else {
+            high
+        };
+    }
+    let Some(above) = edges.iter().position(|edge| edge.0 > y) else {
+        return y;
+    };
     let (a, b) = (edges[above - 1], edges[above]);
     a.1 + (y - a.0) * (b.1 - a.1) / (b.0 - a.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_between_past_and_on_any_number_of_edges() {
+        // Edges at 0, 10, 20 …, each fitted one further up than the last.
+        for count in 1..40 {
+            let edges: Vec<(f32, f32)> = (0..count)
+                .map(|at| (10.0 * at as f32, 11.0 * at as f32))
+                .collect();
+            for &(original, fitted) in &edges {
+                assert_eq!(map(&edges, original), fitted, "{count} edges");
+            }
+            for pair in edges.windows(2) {
+                assert_eq!(map(&edges, pair[0].0 + 5.0), pair[0].1 + 5.5);
+            }
+            let (last, fitted) = edges[edges.len() - 1];
+            assert_eq!(map(&edges, -3.0), -3.0);
+            assert_eq!(map(&edges, last + 3.0), fitted + 3.0);
+        }
+        assert_eq!(map(&[], 5.0), 5.0);
+    }
 }

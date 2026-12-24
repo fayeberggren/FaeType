@@ -1,6 +1,5 @@
 //! An outline's points as fitting reads and moves them: coordinates,
-//! whether each lies on the curve, the command each comes from, and the
-//! contours they form.
+//! whether each lies on the curve, and the contours they form.
 
 use std::ops::Range;
 
@@ -12,8 +11,6 @@ pub struct Points {
     pub y: Vec<f32>,
     /// Whether each point lies on the curve, not a control point.
     pub on: Vec<bool>,
-    /// The index of the command each point comes from.
-    pub command: Vec<u32>,
     /// Each contour's points, in drawing order.
     pub contours: Vec<Range<usize>>,
 }
@@ -39,53 +36,41 @@ impl Points {
         self.y.resize(count, 0.0);
         self.on.clear();
         self.on.resize(count, false);
-        self.command.clear();
-        self.command.resize(count, 0);
         self.contours.clear();
-        let Points {
-            x,
-            y,
-            on,
-            command,
-            contours,
-        } = self;
-        // Each point's places in the four arrays, in order.
-        let mut places = x
-            .iter_mut()
-            .zip(y.iter_mut())
-            .zip(on.iter_mut())
-            .zip(command.iter_mut());
-        let mut put = |[px, py]: [f32; 2], curve: bool, index: usize| {
-            if let Some((((x, y), on), command)) = places.next() {
-                (*x, *y, *on, *command) = (px, py, curve, index as u32);
+        let Points { x, y, on, contours } = self;
+        // Each point's places in the three arrays, in order.
+        let mut places = x.iter_mut().zip(y.iter_mut()).zip(on.iter_mut());
+        let mut put = |[px, py]: [f32; 2], curve: bool| {
+            if let Some(((x, y), on)) = places.next() {
+                (*x, *y, *on) = (px, py, curve);
             }
         };
         // The open contour's first point, and the next point.
         let (mut start, mut at) = (None, 0);
-        for (index, command) in commands.iter().enumerate() {
+        for command in commands {
             match *command {
                 Command::Move(p) => {
                     finish(contours, &mut start, at);
                     start = Some(at);
-                    put(p, true, index);
+                    put(p, true);
                     at += 1;
                 }
                 Command::Line(p) => {
                     start.get_or_insert(at);
-                    put(p, true, index);
+                    put(p, true);
                     at += 1;
                 }
                 Command::Quad(c, p) => {
                     start.get_or_insert(at);
-                    put(c, false, index);
-                    put(p, true, index);
+                    put(c, false);
+                    put(p, true);
                     at += 2;
                 }
                 Command::Cubic(c0, c1, p) => {
                     start.get_or_insert(at);
-                    put(c0, false, index);
-                    put(c1, false, index);
-                    put(p, true, index);
+                    put(c0, false);
+                    put(c1, false);
+                    put(p, true);
                     at += 3;
                 }
                 Command::Close => finish(contours, &mut start, at),
@@ -97,26 +82,13 @@ impl Points {
     /// Writes the points' y coordinates back into the `commands` they were
     /// read from. O(n).
     pub fn store(&self, commands: &mut [Command]) {
-        let mut ys = self.y.iter();
-        let mut y = |point: &mut [f32; 2]| {
-            if let Some(&y) = ys.next() {
-                point[1] = y;
-            }
-        };
+        let mut fitted = self.y.iter();
         for command in commands {
-            match command {
-                Command::Move(p) | Command::Line(p) => y(p),
-                Command::Quad(c, p) => {
-                    y(c);
-                    y(p);
+            ys(command, |y| {
+                if let Some(&fitted) = fitted.next() {
+                    *y = fitted;
                 }
-                Command::Cubic(c0, c1, p) => {
-                    y(c0);
-                    y(c1);
-                    y(p);
-                }
-                Command::Close => {}
-            }
+            });
         }
     }
 
@@ -307,6 +279,25 @@ fn extremum(
         .then(|| (value, velocity.signum(), a.abs().max(b.abs())))
 }
 
+/// Calls `each` with the y coordinate of each of `command`'s points, in
+/// drawing order. O(1).
+#[inline(always)]
+pub fn ys(command: &mut Command, mut each: impl FnMut(&mut f32)) {
+    match command {
+        Command::Move(p) | Command::Line(p) => each(&mut p[1]),
+        Command::Quad(c, p) => {
+            each(&mut c[1]);
+            each(&mut p[1]);
+        }
+        Command::Cubic(c0, c1, p) => {
+            each(&mut c0[1]);
+            each(&mut c1[1]);
+            each(&mut p[1]);
+        }
+        Command::Close => {}
+    }
+}
+
 /// The point after `point` in `contour`, cyclically. O(1).
 pub fn next(point: usize, contour: &Range<usize>) -> usize {
     if point + 1 == contour.end {
@@ -336,7 +327,6 @@ mod tests {
             x: points.iter().map(|p| p.0).collect(),
             y: points.iter().map(|p| p.1).collect(),
             on: points.iter().map(|p| p.2).collect(),
-            command: vec![0; points.len()],
             contours: vec![all],
         }
     }

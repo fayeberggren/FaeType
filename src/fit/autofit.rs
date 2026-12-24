@@ -1202,7 +1202,6 @@ mod tests {
             x: xy.iter().map(|p| p.0).collect(),
             y: xy.iter().map(|p| p.1).collect(),
             on: vec![true; xy.len()],
-            command: (0..xy.len() as u32).collect(),
             contours: std::iter::once(0..xy.len()).collect(),
         };
         let mut scratch = Scratch::default();

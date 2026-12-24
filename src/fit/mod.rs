@@ -104,8 +104,8 @@ impl Scratch {
 /// unit: by `hints`, a CFF or CFF2 glyph's stem hints and the index of its
 /// Private DICT, when some are horizontal, which are then rewritten to
 /// their fitted positions, and else by outline analysis against `style`,
-/// its script's at that size, which is asked for only then; an outline with
-/// a coordinate that is not finite is left alone. Only y coordinates
+/// its script's at that size, which is asked for only then and leaves an
+/// outline with a coordinate that is not finite alone. Only y coordinates
 /// change. O(p log p) for p points, plus O(m × h) for m hint masks over
 /// h ≤ 96 stems.
 pub fn fit<'a>(
@@ -120,6 +120,12 @@ pub fn fit<'a>(
     if !(scale.is_finite() && scale > 0.0) {
         return;
     }
+    if let Some((hints, font)) = hints {
+        let (blues, hinted) = (globals.blues(font), &mut scratch.hinted);
+        if hinted::fit(commands, hints, blues, scale, hinted, &mut scratch.stems) {
+            return;
+        }
+    }
     scratch.points.load(commands);
     // A value is finite when its magnitude's bits lie below infinity's.
     let finite = |values: &[f32]| {
@@ -131,26 +137,14 @@ pub fn fit<'a>(
     if scratch.points.is_empty() || !finite(&scratch.points.x) || !finite(&scratch.points.y) {
         return;
     }
-    let hinted = hints.is_some_and(|(hints, font)| {
-        hinted::fit(
-            &mut scratch.points,
-            hints,
-            globals.blues(font),
-            scale,
-            &mut scratch.hinted,
-            &mut scratch.stems,
-        )
-    });
-    if !hinted {
-        autofit::fit(
-            &mut scratch.points,
-            globals.units_per_em(),
-            style(),
-            scale,
-            &mut scratch.autofit,
-            &mut scratch.stems,
-        );
-    }
+    autofit::fit(
+        &mut scratch.points,
+        globals.units_per_em(),
+        style(),
+        scale,
+        &mut scratch.autofit,
+        &mut scratch.stems,
+    );
     scratch.points.store(commands);
 }
 
