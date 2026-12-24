@@ -10,7 +10,7 @@ use faetype::flatten::{Polygons, flatten_within};
 use faetype::outline::cff::{CFF_STACK, CFF2_STACK, MAX_OPS, MAX_SUBR_DEPTH};
 use faetype::outline::glyf::{MAX_DEPTH, MAX_POINTS, MAX_VISITS};
 use faetype::outline::{Command, IDENTITY, MAX_WORK};
-use faetype::raster::{self, Figure, FillRule, Raster};
+use faetype::raster::{self, Raster};
 use faetype::tables::Error;
 
 use crate::built::{self, Table};
@@ -110,7 +110,7 @@ fn points(command: &Command) -> Vec<[f32; 2]> {
 
 /// Whether `glyph`, which loads, flattens and rasterises at a random size where
 /// it keeps to the limits of both, and only there: its outline's commands,
-/// flattened and filled apart, tell. O(limits).
+/// flattened and their fill counted apart, tell. O(limits).
 fn draws(
     random: &mut Random,
     instance: &FaceInstance,
@@ -140,7 +140,7 @@ fn draws(
     }
 
     let unit = raster::UNIT;
-    let mut fills = false;
+    let mut fits = Some(false);
     if let (Some(sampled), Some([x0, y0, x1, y1])) = (sampled, polygons.bounds()) {
         let [left, top] = [x0, y0].map(|least| least.div_euclid(unit));
         let [right, bottom] = [x1, y1].map(|most| -(-most).div_euclid(unit));
@@ -150,24 +150,61 @@ fn draws(
             width: (right - left) as u32,
             height: (bottom - top) as u32,
         };
-        let (mut figure, rule) = (Figure::default(), Some(FillRule::NonZero));
-        let (limits, ends) = (
-            [raster::max_work(size), face::max_fill(size)],
-            &polygons.ends,
-        );
-        let (filled, _) = figure.set(&polygons.points, ends, |p| p, raster, rule, limits);
-        fills = sampled <= face::max_flattened(size)
-            && raster.width.min(raster.height) > 0
-            && filled.is_some();
+        if sampled <= face::max_flattened(size) && raster.width.min(raster.height) > 0 {
+            fits = fills(&polygons, raster, size);
+        }
     }
     // `.notdef`, which is empty, stands for a glyph past a limit.
     let drawn = instance.raster(glyph, size, [0.0; 2], Mode::None, scratch);
-    if drawn.is_some() != fills {
+    if fits.is_some_and(|fits| fits != drawn.is_some()) {
         return Err(format!(
-            "{drawn:?} at {size} px, where its fill keeps its limits: {fills}"
+            "{drawn:?} at {size} px, where its fill keeps its limits: {fits:?}"
         ));
     }
     Ok(())
+}
+
+/// Whether filling `polygons` in `raster` keeps to the limits at `size` px,
+/// counted a line at a time as `docs/design.md` has it (Fill work). `None`
+/// where their union tells: when that is too dear they draw four times as
+/// large, for up to four times as much. O(p) for p points.
+fn fills(polygons: &Polygons, raster: Raster, size: f32) -> Option<bool> {
+    let (unit, corner) = (raster::UNIT, [raster.x, raster.y]);
+    let [x0, y0, x1, y1] = polygons.bounds()?;
+    // The longest a line stays whole.
+    let whole = 1024 * unit as u32;
+    let cut = x0.abs_diff(x1).max(y0.abs_diff(y1)) > whole;
+    let (mut walked, mut tiles) = (0, 0);
+    for contour in polygons.contours() {
+        // Its first point, and then the end of each line.
+        walked += 8;
+        tiles += 1;
+        let from = contour.iter().cycle().skip(contour.len() - 1);
+        for (from, to) in from.zip(contour) {
+            let mut long = 0;
+            for axis in 0..2 {
+                let ends = [from, to].map(|point| point[axis] - corner[axis] * unit);
+                let edges = |side| {
+                    let [a, b] = ends.map(|at| at.div_euclid(side));
+                    u64::from(a.abs_diff(b))
+                };
+                walked += 8 * edges(unit);
+                tiles += edges(16 * unit);
+                long = long.max(ends[0].abs_diff(ends[1]));
+            }
+            walked += 8 * if cut {
+                u64::from(long.div_ceil(whole))
+            } else {
+                1
+            };
+        }
+    }
+    let pixels = u64::from(raster.width) * u64::from(raster.height);
+    let keeps = |walks, fill| walks <= raster::max_work(size) && fill <= face::max_fill(size);
+    match keeps(walked, walked + pixels.min(264 * tiles)) {
+        true if !keeps(4 * walked, 4 * (walked + pixels)) => None,
+        keeps => Some(keeps),
+    }
 }
 
 /// The big-endian values of `bytes`, with a 0 behind them if they are odd.
