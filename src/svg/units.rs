@@ -50,47 +50,49 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    /// Reads digits onto the end of the whole number `value`, which wraps,
-    /// and gives how many. O(d) for d digits.
-    fn digits(&mut self, value: &mut i64) -> usize {
-        let start = self.pos;
-        while let Some(digit @ 0..=9) = self.peek().map(|b| b.wrapping_sub(b'0')) {
-            *value = value.wrapping_mul(10).wrapping_add(digit.into());
-            self.pos += 1;
+    /// Reads the digits from `at` on onto the end of the whole number `value`,
+    /// which wraps, and gives where they end. O(d) for d digits.
+    #[inline(always)]
+    fn digits(&self, mut at: usize, value: &mut i64) -> usize {
+        while let Some(&b) = self.bytes.get(at)
+            && b.wrapping_sub(b'0') <= 9
+        {
+            *value = value.wrapping_mul(10).wrapping_add((b - b'0').into());
+            at += 1;
         }
-        self.pos - start
+        at
     }
 
     /// Reads a number, `None` leaving the position when there is none.
     /// O(l) for l bytes.
+    #[inline(always)]
     pub fn number(&mut self) -> Option<f64> {
+        let byte = |at: usize| self.bytes.get(at).copied().unwrap_or_default();
+        let signed = |at: usize| at + usize::from(matches!(byte(at), b'+' | b'-'));
         let start = self.pos;
-        let negative = self.peek() == Some(b'-');
-        self.pos += usize::from(negative || self.peek() == Some(b'+'));
+        let first = signed(start);
         let mut value = 0;
-        let mut digits = self.digits(&mut value);
-        let mut fraction = 0;
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            fraction = self.digits(&mut value);
-            digits += fraction;
+        let mut end = self.digits(first, &mut value);
+        let (mut digits, mut places) = (end - first, 0);
+        if byte(end) == b'.' {
+            let point = end + 1;
+            end = self.digits(point, &mut value);
+            places = end - point;
+            digits += places;
         }
         if digits == 0 {
-            self.pos = start;
             return None;
         }
-        let end = self.pos;
-        if let Some(b'e' | b'E') = self.peek() {
-            self.pos += 1;
-            self.pos += usize::from(matches!(self.peek(), Some(b'+' | b'-')));
-            if self.digits(&mut value) == 0 {
-                self.pos = end;
-            }
+        self.pos = end;
+        if matches!(byte(end), b'e' | b'E') {
+            let exponent = signed(end + 1);
+            let past = self.digits(exponent, &mut value);
+            self.pos = if past > exponent { past } else { end };
         }
         if digits < POWERS.len() && self.pos == end {
             // The quotient of two whole numbers below 2⁵³ rounds once.
-            let value = value as f64 / POWERS[fraction];
-            return Some(if negative { -value } else { value });
+            let value = value as f64 / POWERS[places];
+            return Some(if byte(start) == b'-' { -value } else { value });
         }
         let text = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
         text.parse().ok().filter(|value: &f64| value.is_finite())

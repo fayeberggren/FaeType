@@ -263,7 +263,9 @@ fn halve(out: &mut Vec<Command>, [p, c0, c1, q]: [[f64; 2]; 4], t: f64, halvings
 #[derive(Default)]
 struct Writer {
     out: Outline,
-    /// Whether the last command closed a subpath.
+    /// The start of the last subpath.
+    start: [f64; 2],
+    /// Whether the last command closed it.
     closed: bool,
 }
 
@@ -280,33 +282,37 @@ fn point(p: [f64; 2]) -> [f32; 2] {
 impl Writer {
     fn move_to(&mut self, p: [f64; 2]) {
         self.out.commands.push(Command::Move(point(p)));
-        self.closed = false;
+        (self.start, self.closed) = (p, false);
     }
 
-    /// Reopens the subpath at `start` when the last command closed it.
-    fn reopen(&mut self, start: [f64; 2]) {
+    /// Adds a segment, which after a close starts a subpath where the closed
+    /// one started.
+    #[inline(always)]
+    fn draw(&mut self, segment: Command) {
         if self.closed {
-            self.move_to(start);
+            self.move_to(self.start);
         }
+        self.out.commands.push(segment);
     }
 
+    #[inline(always)]
     fn line(&mut self, p: [f64; 2]) {
-        self.out.commands.push(Command::Line(point(p)));
+        self.draw(Command::Line(point(p)));
     }
 
     fn quad(&mut self, c: [f64; 2], p: [f64; 2]) {
-        self.out.commands.push(Command::Quad(point(c), point(p)));
+        self.draw(Command::Quad(point(c), point(p)));
     }
 
     fn cubic(&mut self, c0: [f64; 2], c1: [f64; 2], p: [f64; 2]) {
-        self.out
-            .commands
-            .push(Command::Cubic(point(c0), point(c1), point(p)));
+        self.draw(Command::Cubic(point(c0), point(c1), point(p)));
     }
 
     fn close(&mut self) {
-        self.out.commands.push(Command::Close);
-        self.closed = true;
+        if !self.closed {
+            self.out.commands.push(Command::Close);
+            self.closed = true;
+        }
     }
 
     /// The elliptical arc from `from` to `to`, as cubics, after SVG 2's
@@ -399,11 +405,10 @@ impl Writer {
     /// The cubic of an arc of an ellipse of larger radius `radius` through
     /// `points`, with t = tan²(θ/4) for the angle θ it spans. O(1).
     fn arc_cubic(&mut self, [c0, c1, p]: [[f64; 2]; 3], t: f64, radius: f64) {
-        self.out
-            .arcs
-            .push((self.out.commands.len() as u32, t as f32));
-        self.out.excess += 4.0 / 27.0 * t.powi(3) / (1.0 + t).powi(2) * radius;
         self.cubic(c0, c1, p);
+        let index = self.out.commands.len() as u32 - 1;
+        self.out.arcs.push((index, t as f32));
+        self.out.excess += 4.0 / 27.0 * t.powi(3) / (1.0 + t).powi(2) * radius;
     }
 
     /// The quarter of an axis-aligned ellipse from `from` to `to`, whose
@@ -416,8 +421,8 @@ impl Writer {
     }
 }
 
-/// Reads one arc flag: `0` or `1`, which needs no separator after it.
-/// O(1).
+/// Reads one arc flag, `0` or `1`, which needs no separator after it, and one
+/// that follows. O(w) for w bytes of whitespace.
 fn flag(cursor: &mut Cursor) -> Option<bool> {
     let value = match cursor.peek()? {
         b'0' => false,
@@ -429,13 +434,21 @@ fn flag(cursor: &mut Cursor) -> Option<bool> {
     Some(value)
 }
 
-/// Reads two numbers. O(l).
-fn pair(cursor: &mut Cursor) -> Option<[f64; 2]> {
-    let x = cursor.number()?;
-    cursor.skip_comma();
-    let y = cursor.number()?;
-    cursor.skip_comma();
-    Some([x, y])
+/// Reads `N` numbers, each with a separator that follows it. O(l) for l bytes.
+#[inline(always)]
+fn numbers<const N: usize>(cursor: &mut Cursor) -> Option<[f64; N]> {
+    let mut values = [0.0; N];
+    for value in &mut values {
+        *value = cursor.number()?;
+        cursor.skip_comma();
+    }
+    Some(values)
+}
+
+/// Reads a point, given from `base`. O(l) for l bytes.
+fn point_from(cursor: &mut Cursor, base: [f64; 2]) -> Option<[f64; 2]> {
+    let [x, y] = numbers(cursor)?;
+    Some([base[0] + x, base[1] + y])
 }
 
 /// The commands of path data `d`, up to its first error or until they are
@@ -443,181 +456,123 @@ fn pair(cursor: &mut Cursor) -> Option<[f64; 2]> {
 pub(super) fn parse(d: &str, most: usize) -> Outline {
     let mut cursor = Cursor::new(d);
     let mut writer = Writer::default();
-    let mut current = [0.0, 0.0];
-    let mut start = [0.0, 0.0];
-    // The last control point of the previous segment if it was a cubic or
-    // a quadratic, for smooth curves.
-    let mut last_cubic: Option<[f64; 2]> = None;
-    let mut last_quad: Option<[f64; 2]> = None;
-    let mut command: Option<u8> = None;
+    // The letter that stands for the segments after it, for none after a close.
+    let mut letter = b'Z';
+    let mut at = [0.0; 2];
+    // What a smooth cubic and a smooth quadratic reflect about `at`: the last
+    // control point of the segment before if it was such a curve, else `at`.
+    let mut reflected = [at; 2];
     while writer.out.commands.len() <= most {
         cursor.skip_space();
-        let Some(byte) = cursor.peek() else {
-            break;
-        };
-        if byte.is_ascii_alphabetic() {
-            cursor.pos += 1;
-            cursor.skip_space();
-            command = Some(byte);
-        } else if command.is_none() || matches!(command, Some(b'Z' | b'z')) {
-            break;
-        }
-        let Some(c) = command else {
-            break;
-        };
-        if writer.out.commands.is_empty() && !matches!(c, b'M' | b'm') {
-            break;
-        }
-        let relative = c.is_ascii_lowercase();
-        let base = if relative { current } else { [0.0, 0.0] };
-        let pair = |cursor: &mut Cursor| pair(cursor).map(|[x, y]| [base[0] + x, base[1] + y]);
-        let single = |cursor: &mut Cursor| -> Option<f64> {
-            let v = cursor.number()?;
-            cursor.skip_comma();
-            Some(v)
-        };
-        let ok = match c.to_ascii_uppercase() {
-            b'M' => match pair(&mut cursor) {
-                Some(p) => {
-                    writer.move_to(p);
-                    current = p;
-                    start = p;
-                    // Later pairs are lines.
-                    command = Some(if relative { b'l' } else { b'L' });
-                    last_cubic = None;
-                    last_quad = None;
-                    true
-                }
-                None => false,
-            },
-            b'Z' => {
-                if !writer.closed {
-                    writer.close();
-                }
-                current = start;
-                last_cubic = None;
-                last_quad = None;
-                true
+        match cursor.peek() {
+            Some(byte) if byte.is_ascii_alphabetic() => {
+                cursor.pos += 1;
+                cursor.skip_space();
+                letter = byte;
             }
-            b'L' => match pair(&mut cursor) {
-                Some(p) => {
-                    writer.reopen(start);
-                    writer.line(p);
-                    current = p;
-                    last_cubic = None;
-                    last_quad = None;
-                    true
-                }
-                None => false,
-            },
-            b'H' => match single(&mut cursor) {
-                Some(x) => {
-                    let p = [x + if relative { current[0] } else { 0.0 }, current[1]];
-                    writer.reopen(start);
-                    writer.line(p);
-                    current = p;
-                    last_cubic = None;
-                    last_quad = None;
-                    true
-                }
-                None => false,
-            },
-            b'V' => match single(&mut cursor) {
-                Some(y) => {
-                    let p = [current[0], y + if relative { current[1] } else { 0.0 }];
-                    writer.reopen(start);
-                    writer.line(p);
-                    current = p;
-                    last_cubic = None;
-                    last_quad = None;
-                    true
-                }
-                None => false,
-            },
-            b'C' => match (pair(&mut cursor), pair(&mut cursor), pair(&mut cursor)) {
-                (Some(c0), Some(c1), Some(p)) => {
-                    writer.reopen(start);
-                    writer.cubic(c0, c1, p);
-                    current = p;
-                    last_cubic = Some(c1);
-                    last_quad = None;
-                    true
-                }
-                _ => false,
-            },
-            b'S' => match (pair(&mut cursor), pair(&mut cursor)) {
-                (Some(c1), Some(p)) => {
-                    let c0 = match last_cubic {
-                        Some(c) => [2.0 * current[0] - c[0], 2.0 * current[1] - c[1]],
-                        None => current,
-                    };
-                    writer.reopen(start);
-                    writer.cubic(c0, c1, p);
-                    current = p;
-                    last_cubic = Some(c1);
-                    last_quad = None;
-                    true
-                }
-                _ => false,
-            },
-            b'Q' => match (pair(&mut cursor), pair(&mut cursor)) {
-                (Some(q), Some(p)) => {
-                    writer.reopen(start);
-                    writer.quad(q, p);
-                    current = p;
-                    last_quad = Some(q);
-                    last_cubic = None;
-                    true
-                }
-                _ => false,
-            },
-            b'T' => match pair(&mut cursor) {
-                Some(p) => {
-                    let q = match last_quad {
-                        Some(q) => [2.0 * current[0] - q[0], 2.0 * current[1] - q[1]],
-                        None => current,
-                    };
-                    writer.reopen(start);
-                    writer.quad(q, p);
-                    current = p;
-                    last_quad = Some(q);
-                    last_cubic = None;
-                    true
-                }
-                None => false,
-            },
-            b'A' => {
-                let arc = (|| {
-                    let rx = single(&mut cursor)?;
-                    let ry = single(&mut cursor)?;
-                    let angle = single(&mut cursor)?;
-                    let large = flag(&mut cursor)?;
-                    let sweep = flag(&mut cursor)?;
-                    let p = pair(&mut cursor)?;
-                    Some((rx, ry, angle, large, sweep, p))
-                })();
-                match arc {
-                    Some((rx, ry, angle, large, sweep, p)) => {
-                        writer.reopen(start);
-                        writer.arc(current, rx, ry, angle, large, sweep, p);
-                        current = p;
-                        last_cubic = None;
-                        last_quad = None;
-                        true
-                    }
-                    None => false,
-                }
-            }
-            _ => false,
-        };
-        if !ok {
+            Some(_) if !matches!(letter, b'Z' | b'z') => {}
+            _ => break,
+        }
+        if writer.out.commands.is_empty() && !matches!(letter, b'M' | b'm') {
             break;
         }
-        if matches!(c, b'Z' | b'z') {
-            cursor.skip_space();
-        }
+        let base = if letter.is_ascii_lowercase() {
+            at
+        } else {
+            [0.0; 2]
+        };
+        let end = segment(&mut cursor, &mut writer, letter, base, at, &mut reflected);
+        let Some(end) = end else {
+            break;
+        };
+        at = end;
+        letter = match letter {
+            // Later pairs are lines.
+            b'M' => b'L',
+            b'm' => b'l',
+            _ => letter,
+        };
     }
     writer.out
+}
+
+/// Reads the parameters of the segment that `letter` stands for, given from
+/// `base`, writes it from the point `at`, and gives its end; `None` at an error.
+/// `reflected` are the control points that smooth curves reflect, of it and then
+/// of the next. O(l) for l bytes read.
+fn segment(
+    cursor: &mut Cursor,
+    writer: &mut Writer,
+    letter: u8,
+    base: [f64; 2],
+    at: [f64; 2],
+    reflected: &mut [[f64; 2]; 2],
+) -> Option<[f64; 2]> {
+    let [cubic, quad] = reflected.map(|c| [2.0 * at[0] - c[0], 2.0 * at[1] - c[1]]);
+    let mut point = || point_from(cursor, base);
+    let (mut last_cubic, mut last_quad) = (None, None);
+    let end = match letter.to_ascii_uppercase() {
+        b'M' => {
+            let p = point()?;
+            writer.move_to(p);
+            p
+        }
+        b'Z' => {
+            writer.close();
+            writer.start
+        }
+        b'L' => {
+            let p = point()?;
+            writer.line(p);
+            p
+        }
+        b'H' => {
+            let [x] = numbers(cursor)?;
+            let p = [base[0] + x, at[1]];
+            writer.line(p);
+            p
+        }
+        b'V' => {
+            let [y] = numbers(cursor)?;
+            let p = [at[0], base[1] + y];
+            writer.line(p);
+            p
+        }
+        b'C' => {
+            let (c0, c1, p) = (point()?, point()?, point()?);
+            writer.cubic(c0, c1, p);
+            last_cubic = Some(c1);
+            p
+        }
+        b'S' => {
+            let (c1, p) = (point()?, point()?);
+            writer.cubic(cubic, c1, p);
+            last_cubic = Some(c1);
+            p
+        }
+        b'Q' => {
+            let (c, p) = (point()?, point()?);
+            writer.quad(c, p);
+            last_quad = Some(c);
+            p
+        }
+        b'T' => {
+            let p = point()?;
+            writer.quad(quad, p);
+            last_quad = Some(quad);
+            p
+        }
+        b'A' => {
+            let [rx, ry, angle] = numbers(cursor)?;
+            let (large, sweep) = (flag(cursor)?, flag(cursor)?);
+            let p = point_from(cursor, base)?;
+            writer.arc(at, rx, ry, angle, large, sweep, p);
+            p
+        }
+        _ => return None,
+    };
+    *reflected = [last_cubic.unwrap_or(end), last_quad.unwrap_or(end)];
+    Some(end)
 }
 
 /// A rectangle with corner radii `rx` and `ry`, already clamped to half
@@ -698,7 +653,7 @@ pub(super) fn polyline(points: impl IntoIterator<Item = [f64; 2]>, closed: bool)
 pub(super) fn points(text: &str) -> impl Iterator<Item = [f64; 2]> {
     let mut cursor = Cursor::new(text);
     cursor.skip_space();
-    std::iter::from_fn(move || pair(&mut cursor))
+    std::iter::from_fn(move || numbers(&mut cursor))
 }
 
 /// The tight bounding box `[x0, y0, x1, y1]` of `commands` mapped by
