@@ -185,6 +185,28 @@ fn change(edit: &mut Edit, letters: u8, [at, end]: [usize; 2], c: u32, to: i32) 
     }
 }
 
+/// Has `edit` change the letters of two bytes of its `text` that become others of two,
+/// from the byte `at` to the first other character, and returns where it ends: in most
+/// alphabets they follow one another, with single spaces or signs between the words.
+/// Kept apart, since [`map_marked`] has too few registers for it. O(bytes).
+#[inline(never)]
+fn change_pairs(edit: &mut Edit, text: &[u8], mut at: usize, kind: Kind) -> usize {
+    loop {
+        let rest = &text[at..];
+        if let Some(to) = pair(rest, kind) {
+            at += 2;
+            edit.pass(at);
+            edit.push_bytes(to);
+        } else if let &[sign @ ..0x40, 0xC2..=0xFF, ..] = rest {
+            at += 1;
+            edit.pass(at);
+            edit.push_bytes([sign]);
+        } else {
+            return at;
+        }
+    }
+}
+
 /// The primary subtag of `language` if it has mappings of its own, else none.
 /// O(1).
 fn own(language: &str) -> &'static str {
@@ -290,21 +312,10 @@ fn map_marked<'a>(
         let to = mapping(text, language, kind, start, character.c, value);
         if to != 0 {
             change(&mut edit, letters, [start, at], character.c, to);
-            // Letters of two bytes that become others of two follow one another in
-            // most alphabets, with single spaces or signs between the words.
-            while mark.is_none_or(|(marked, _)| at < marked) {
-                let rest = &text.as_bytes()[at..];
-                if let Some(to) = pair(rest, kind) {
-                    at += 2;
-                    edit.pass(at);
-                    edit.push_bytes(to);
-                } else if let &[sign @ ..0x40, 0xC2..=0xFF, ..] = rest {
-                    at += 1;
-                    edit.pass(at);
-                    edit.push_bytes([sign]);
-                } else {
-                    break;
-                }
+            let to = mark.map_or(text.len(), |(marked, _)| marked);
+            let rest = &text.as_bytes()[..to];
+            if rest.get(at).is_some_and(|&byte| byte >= 0xC2) {
+                at = change_pairs(&mut edit, rest, at, kind);
             }
         }
     }
