@@ -538,8 +538,9 @@ impl Prepared<'_> {
     fn draw(self, form: Form, mut images: Images) -> Result<Picture, Error> {
         let Raster { width, height, .. } = self.area;
         let row = width as usize * form.bytes();
-        let mut pixels = vec![0; row * height as usize];
-        self.planned.draw(&mut images, form, &mut pixels, row)?;
+        let (mut pixels, bytes) = (Vec::new(), row * height as usize);
+        self.planned
+            .draw(&mut images, form, &mut pixels, bytes, row)?;
         Ok(Picture {
             width,
             height,
@@ -587,34 +588,44 @@ struct Planned<'a> {
 
 impl<'a> Planned<'a> {
     /// `ops` over the areas of `parts` ([`Drawing::parts`]), for a picture, or
-    /// for an image that draws before one, beside the `drawn` bytes of such
-    /// images alive then, its own among them. Those alive at once take at most
-    /// [`max_image`] bytes. O(as for [`prepare`]).
+    /// for an image that draws before one: beside the bytes `drawn` of such
+    /// images that are alive while its ops' own draw, and those that are too once
+    /// these have, its own unless an earlier drawing began it. Those alive at once
+    /// take at most [`max_image`] bytes. O(as for [`prepare`]).
     fn new(
         ops: &'a [Op],
         parts: &[(Raster, [u32; 2])],
         space: Space,
         size: f32,
-        drawn: Option<u64>,
+        drawn: Option<[u64; 2]>,
         work: &mut Work,
     ) -> Result<Planned<'a>, Error> {
-        let mut alive = drawn.unwrap_or(0);
+        let [mut alive, own] = drawn.unwrap_or_default();
         let mut images = Vec::new();
         for image in image::drawn(ops) {
             let Size { width, height } = image.size();
             if width.max(height) > WIDEST {
                 return Err(Error::Size);
             }
-            alive += image.bytes();
-            if alive > max_image(size) {
+            let bytes = image.bytes();
+            if alive + bytes > max_image(size) {
                 return Err(Error::Memory);
             }
-            let plan = |drawing: &'a Drawing| {
-                let Drawing { ops, parts } = drawing;
-                Planned::new(ops, parts, Space::Srgb, size, Some(alive), work)
-            };
-            let drawings = image.drawings().iter().map(plan);
-            images.push((image, drawings.collect::<Result<_, _>>()?));
+            let mut drawings = Vec::new();
+            for Drawing { ops, parts } in image.drawings() {
+                let drawn = match drawings.len() {
+                    0 => [alive, bytes],
+                    _ => [alive + bytes, 0],
+                };
+                let planned = Planned::new(ops, parts, Space::Srgb, size, Some(drawn), work);
+                drawings.push(planned?);
+            }
+            images.push((image, drawings));
+            alive += bytes;
+        }
+        alive += own;
+        if alive > max_image(size) {
+            return Err(Error::Memory);
         }
         // An image draws before the picture's own surface exists.
         let uncounted = match drawn {
@@ -636,13 +647,15 @@ impl<'a> Planned<'a> {
         })
     }
 
-    /// Draws the images, and then the ops into `pixels`, whose rows take `row`
-    /// bytes each in `form`. O(as for [`Prepared::picture`]).
+    /// Draws the images, and then the ops into the `bytes` of `pixels`, which
+    /// exist from then on, and whose rows take `row` each in `form`. O(as for
+    /// [`Prepared::picture`]).
     fn draw(
         self,
         images: &mut Images,
         form: Form,
-        pixels: &mut [u8],
+        pixels: &mut Vec<u8>,
+        bytes: usize,
         row: usize,
     ) -> Result<(), Error> {
         let mut drawn = Vec::new();
@@ -653,12 +666,17 @@ impl<'a> Planned<'a> {
             }
             let form = Form::Straight;
             let row = image.size().width as usize * form.bytes();
-            let mut pixels = vec![0; image.bytes() as usize];
+            let bytes = image.bytes() as usize;
+            // Clear without a drawing to begin it.
+            let mut pixels = vec![0; if drawings.is_empty() { bytes } else { 0 }];
             for planned in drawings {
-                planned.draw(images, form, &mut pixels, row)?;
+                planned.draw(images, form, &mut pixels, bytes, row)?;
             }
             images.drawn.insert(key, pixels);
             drawn.push(key);
+        }
+        if pixels.is_empty() {
+            *pixels = vec![0; bytes];
         }
         for (surface, parts, place) in self.surfaces {
             let [left, top] = place.map(|v| v as usize);

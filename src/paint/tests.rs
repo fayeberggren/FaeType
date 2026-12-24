@@ -10,6 +10,7 @@ use crate::flatten::Polygons;
 use crate::image::part::Part;
 use crate::image::{self, Encoded};
 use crate::raster::FillRule;
+use crate::test_memory::peak_while;
 
 /// sRGB decoding and encoding in `f64`.
 fn decode(v: f64) -> f64 {
@@ -1683,7 +1684,7 @@ fn images_past_the_memory_take_turns() {
 }
 
 /// The pixels that `ops` draw into an image, beside `drawn` bytes of those drawn
-/// beforehand.
+/// beforehand, its own among them.
 fn image(
     ops: &[Op],
     area: Raster,
@@ -1692,11 +1693,11 @@ fn image(
     work: &mut Work,
 ) -> Result<Vec<u8>, Error> {
     let parts = [(area, [0; 2])];
-    let planned = Planned::new(ops, &parts, Space::Srgb, size, Some(drawn), work)?;
+    let planned = Planned::new(ops, &parts, Space::Srgb, size, Some([drawn, 0]), work)?;
     let row = area.width as usize * 4;
-    let mut pixels = vec![0; row * area.height as usize];
+    let (mut pixels, bytes) = (Vec::new(), row * area.height as usize);
     let images = &mut Images::default();
-    planned.draw(images, Form::Straight, &mut pixels, row)?;
+    planned.draw(images, Form::Straight, &mut pixels, bytes, row)?;
     Ok(pixels)
 }
 
@@ -1786,6 +1787,42 @@ fn images_draw_before_the_picture_that_shows_them() {
     assert_eq!(prepared(left), Ok(()));
     left.spend(1).unwrap();
     assert_eq!(prepared(left), Err(Error::Work));
+}
+
+/// An image's pixels exist from when those that it shows have drawn until what
+/// shows it has, so that a chain of any length takes the memory of two.
+#[test]
+fn a_chain_of_images_takes_the_memory_of_two() {
+    let shown = |images: Vec<Arc<Image>>| -> Vec<Op> {
+        let paint = |image| {
+            fill(Paint::Image(ImagePaint {
+                image,
+                transform: IDENTITY,
+                extend: Extend::Pad,
+            }))
+        };
+        images.into_iter().map(paint).collect()
+    };
+    // Images of 20 MiB, of which the pictures of a pixel may hold 56 MiB, that
+    // draw their first pixel.
+    let image = |ops| {
+        let parts = vec![(area(1, 1), [0; 2])];
+        Arc::new(Image::drawn(2560, 2048, vec![Drawing { ops, parts }]))
+    };
+    let red = || image(vec![fill(Paint::Solid([1.0, 0.0, 0.0, 1.0]))]);
+    let draw = |ops: &[Op]| {
+        let prepared = prepare(ops, area(1, 1), Space::Srgb, 1.0, Work::new(1.0))?;
+        prepared.picture(Images::default())
+    };
+    let chain = shown(vec![
+        (0..4).fold(red(), |inner, _| image(shown(vec![inner]))),
+    ]);
+    let (picture, peak) = peak_while(|| draw(&chain));
+    assert_eq!(picture.unwrap().pixels, [255, 0, 0, 255]);
+    assert!(peak < 41 << 20, "{peak} bytes");
+    // Two inside one are alive beside it.
+    let pair = shown(vec![image(shown(vec![red(), red()]))]);
+    assert_eq!(draw(&pair), Err(Error::Memory));
 }
 
 /// A filter of `kinds` over the first `side` × `side` pixels, in linear
@@ -2329,9 +2366,9 @@ fn a_picture_whose_filters_pass_the_memory_draws_in_parts() {
         let work = &mut Work::new(4096.0);
         Planned::new(&ops, &parts, Space::Srgb, 4096.0, drawn, work).map(|_| ())
     };
-    assert_eq!(planned(20.0, Some(0)), Ok(()));
+    assert_eq!(planned(20.0, Some([0; 2])), Ok(()));
     assert_eq!(planned(60.0, None), Ok(()));
-    assert_eq!(planned(60.0, Some(0)), Err(Error::Memory));
+    assert_eq!(planned(60.0, Some([0; 2])), Err(Error::Memory));
     // One whose filter reads more rows than a side may have fits.
     let mut tall = square_filter(
         8,
