@@ -702,53 +702,51 @@ impl Surface {
     /// Runs `ops`, adding the pixel operations they take to `spent`, also
     /// when it fails, and gives `output` each band of its pixels, top to
     /// bottom, with the images it draws them from, or, without it, only
-    /// counts. O(as for [`execute`]), or O(k (n + p + l + f)) to count k parts
-    /// of n ops with p points, l lines and filters of f inputs.
+    /// counts. Where the encoded images pass what they may take beside
+    /// [`MEMORY`], it counts first whether all of them fit, then whether they
+    /// do taking turns, and else leaves out those that have no room. O(as for
+    /// [`execute`]), or O(k (n + p + l + f)) to count k parts of n ops with p
+    /// points, l lines and filters of f inputs.
     fn run(&self, ops: &[Op], spent: &mut u64, output: Option<Output>) -> Result<(), Error> {
         let mut canvas = Canvas {
             spent: *spent,
             limit: max_work(self.size),
             ..Canvas::default()
         };
-        let result = self.parts(ops, &mut canvas, output);
+        let beside = image_memory(self.size).saturating_sub(self.images.drawn);
+        let mut held = self.images.encoded;
+        for fewer in [self.images.largest.max(beside), beside] {
+            let before = canvas.spent;
+            if held > fewer && self.parts(ops, held, &mut canvas, None) == Err(Error::Memory) {
+                held = fewer;
+            }
+            canvas.spent = before;
+        }
+        let result = self.parts(ops, held, &mut canvas, output);
         *spent = canvas.spent;
         result
     }
 
-    /// [`Self::run`], over all of its rows or, while [`MEMORY`] does not
-    /// hold what drawing them takes, in halves. Where it does not hold all the
-    /// encoded images, they take turns first, each decoded once for a part, and
-    /// where the least part does not hold one, that one is left out. Reading
-    /// the ops counts each time ([`plan::reading`]).
+    /// [`Self::run`] with room for `held` bytes of encoded images, over all of
+    /// its rows or, while [`MEMORY`] does not hold what drawing them takes, in
+    /// halves. Reading the ops counts each time ([`plan::reading`]).
     fn parts(
         &self,
         ops: &[Op],
+        held: u64,
         canvas: &mut Canvas,
         mut output: Option<Output>,
     ) -> Result<(), Error> {
         let reading = plan::reading(ops);
-        let Bytes {
-            encoded, largest, ..
-        } = self.images;
-        // The parts to draw, how often each may halve, and the bytes of encoded
-        // images it has room for.
-        let mut left = vec![(self.area, MAX_HALVINGS, encoded)];
-        while let Some((part, halvings, held)) = left.pop() {
+        let mut left = vec![(self.area, MAX_HALVINGS)];
+        while let Some((part, halvings)) = left.pop() {
             canvas.spend(reading)?;
             let before = canvas.spent;
             let plan = match Plan::new(ops, self, part, held, canvas) {
-                Err(Error::Memory) => {
+                Err(Error::Memory) if halvings > 0 && part.height() > 1 => {
                     canvas.spent = before;
-                    if held > largest {
-                        left.push((part, halvings, largest));
-                    } else if halvings > 0 && part.height() > 1 {
-                        let [top, bottom] = part.halves();
-                        left.extend([bottom, top].map(|half| (half, halvings - 1, held)));
-                    } else if held > 0 {
-                        left.push((part, 0, 0));
-                    } else {
-                        return Err(Error::Memory);
-                    }
+                    let [top, bottom] = part.halves();
+                    left.extend([bottom, top].map(|half| (half, halvings - 1)));
                     continue;
                 }
                 plan => plan?,
@@ -759,7 +757,7 @@ impl Surface {
                 let work = images.work.left();
                 let below = (self.area.y1 - part.y1) as u64;
                 let rows = below + part.height() as u64;
-                let turns = held < encoded;
+                let turns = held < self.images.encoded;
                 let later = if turns { work * below / rows.max(1) } else { 0 };
                 images.work.reserve(later);
                 let drawn = draw(&plan, self.space, images, emit);

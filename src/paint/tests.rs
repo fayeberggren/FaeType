@@ -1730,6 +1730,11 @@ fn images_past_the_memory_take_turns() {
     };
     let (all, _) = drawn(&nest(&ops), 4 << 20, ANY).unwrap();
     assert_eq!(drawn(&nest(&ops), 1 << 20, 2 * once), Ok((all, 2 * once)));
+    // All twelve fit beside four layers of a part's 25 rows, but not of a band's
+    // 32: the parts then draw the images decoded once.
+    let deep = nest(&nest(&ops));
+    let (all, _) = drawn(&deep, 4 << 20, ANY).unwrap();
+    assert_eq!(drawn(&deep, 2_260_000, once), Ok((all, once)));
     // An image that half of the work has no room for draws in neither half.
     let (all, _) = drawn(&nest(&ops[..11]), 4 << 20, ANY).unwrap();
     let (fewer, _) = drawn(&nest(&ops), 1 << 20, 2 * once - 2).unwrap();

@@ -3269,11 +3269,12 @@ image's own size (`svg/image.rs`):
   16 s² bytes.
 - **Turns.** An image decodes when the first fill that shows it draws, and is
   held for the next. Where the memory does not hold all of them beside the
-  layers, the picture draws all of its rows at once, and the images decoded first
-  are dropped as the next needs their room (`paint::Images`). So each decodes
-  once, however many there are. Where the layers of all rows then pass the memory,
-  the picture draws in parts. Each part decodes its images again, within a share
-  of the decoding work as large as its share of the rows.
+  layers, not even with the picture drawn in parts, a part draws all of its rows
+  at once, and the images decoded first are dropped as the next needs their room
+  (`paint::Images`). So an image decodes again only for a fill after others that
+  took its room, and for the next part. Each part decodes within a share of the
+  decoding work as large as its share of the rows, so that all show the same
+  images.
 
 The decoders give an image's rows in order and hold a few at a time
 ([Codecs](codecs.md#images)). So a photograph of 50 megapixels drawn 400 pixels
