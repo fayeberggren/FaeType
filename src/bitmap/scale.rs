@@ -8,7 +8,7 @@
 //! [`Form::Texture`]: crate::image::Form::Texture
 
 use crate::image::color::decode_table;
-use crate::paint::pixels::{Block, Encode, Form, LANES};
+use crate::image::pixels::{Block, Encode, Form, LANES};
 use crate::simd::Kernel;
 
 /// `v` from 0 to 1 in steps of 1/65535, rounded to the nearest: a half is

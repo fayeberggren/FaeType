@@ -3,8 +3,15 @@
 
 use std::sync::OnceLock;
 
-use crate::paint::pixels::{Block, Encode, Form, LANES};
+use super::pixels::{Block, Encode, Form, LANES};
 use crate::simd::Kernel;
+
+/// `v` clamped to 0 to 1, NaN as 0. O(1).
+#[inline(always)]
+pub(crate) fn fraction(v: f32) -> f32 {
+    let v = if v > 0.0 { v } else { 0.0 };
+    if v < 1.0 { v } else { 1.0 }
+}
 
 /// The sRGB transfer function's decoding to linear light, on 0 to 1.
 pub fn srgb_decode(value: f64) -> f64 {

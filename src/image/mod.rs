@@ -13,6 +13,7 @@
 pub mod color;
 pub mod jpeg;
 pub mod part;
+pub(crate) mod pixels;
 pub mod png;
 
 use std::fmt;

@@ -62,8 +62,10 @@ pub use gradient::{
 pub use image::{Image, Images, image_memory, max_image};
 
 pub use crate::geometry::{Affine, IDENTITY, apply, invert, multiply};
+pub(crate) use crate::image::color::fraction;
 pub use crate::raster::Shape;
 
+use crate::image::pixels::Pixel;
 use crate::overlap::Union;
 use crate::raster::{Raster, UNION};
 use crate::simd::Kernel;
@@ -163,13 +165,6 @@ pub fn max_fill_work(size: f32) -> u64 {
 /// outline that crosses itself thousands of times. O(as there).
 pub(crate) fn unite(shape: &mut Shape, union: &mut Union, size: f32, most: usize) -> u64 {
     2 * shape.unite(union, max_fill_work(size) / 8 / UNION, most)
-}
-
-/// `v` clamped to 0 to 1, NaN as 0. O(1).
-#[inline(always)]
-pub(crate) fn fraction(v: f32) -> f32 {
-    let v = if v > 0.0 { v } else { 0.0 };
-    if v < 1.0 { v } else { 1.0 }
 }
 
 /// A straight (unpremultiplied) sRGB-encoded colour with alpha,
@@ -299,9 +294,6 @@ pub struct Picture {
     pub height: u32,
     pub pixels: Vec<u8>,
 }
-
-/// Premultiplied colour in the picture's space.
-type Pixel = [f32; 4];
 
 /// Device pixels from (`x0`, `y0`) to (`x1`, `y1`), half-open; empty when
 /// either side is not positive.
