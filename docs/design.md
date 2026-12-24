@@ -2844,7 +2844,8 @@ draws them again without a look-up for each letter:
 | The size, the density, a phase, or a text colour that a colour glyph's picture reads changes | The rectangles are no longer right, though the slots are. The renderer throws them away itself. Nobody renews the old size's leases then, so its pages are the first to be cleared |
 | A letter is drawn as strips or as an image, or finds no room in the pages | `lease` gives none, and the line is drawn letter by letter in each frame |
 | Every page is full and used by leases that this frame renewed | They keep their pages. New letters draw without an entry, and the next frame clears a page as it starts, so that they have room from then on. The lines of that page are drawn anew once |
-| New letters would take a page of a line that is still shown | A frame renews all its leases before it draws what is new. Otherwise a new letter may clear the page, and `renew` then says no |
+| New letters would take a page of a line that is still shown | A frame renews all its leases before it draws what is new. Otherwise a new letter may clear the page, and `renew` then says no, so the line is drawn anew, never wrong |
+| Windows that are redrawn each at its own time | Each redraw is a frame, which renews the leases of what that window shows. It may clear a page of another window's lines. That window learns it from `renew` at its own next redraw |
 | Several lines, or a whole window | One lease can cover any number. Marks nest, and what is drawn under a renewed lease counts for the lease around it |
 | Another `GlyphCache`, such as the one made after the graphics device was lost | It renews no lease of the first |
 | Several threads | A cache belongs to one at a time, and its leases are plain numbers that go with it |

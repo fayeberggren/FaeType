@@ -477,38 +477,45 @@ impl GlyphCache {
     /// use faetype::atlas::{GlyphCache, Key, Kind, Lease, Slot};
     ///
     /// /// A line of small pictures, with what your renderer makes of them.
+    /// #[derive(Default)]
     /// struct Line {
     ///     pictures: Vec<u64>,
     ///     drawn: Vec<Slot>,
     ///     lease: Option<Lease>,
     /// }
     ///
-    /// /// Fills `line.drawn` where it has to be made anew; whether it had to.
-    /// fn draw(cache: &mut GlyphCache, line: &mut Line) -> bool {
-    ///     if line.lease.is_some_and(|lease| cache.renew(lease)) {
-    ///         return false;
+    /// /// Fills `drawn` of the lines that have to be made anew; how many had to.
+    /// fn draw(cache: &mut GlyphCache, lines: &mut [Line]) -> usize {
+    ///     cache.begin_frame();
+    ///     // First what stays, so that nothing new takes a page of it.
+    ///     for line in &mut *lines {
+    ///         line.lease = line.lease.filter(|&lease| cache.renew(lease));
     ///     }
-    ///     line.drawn.clear();
-    ///     let mark = cache.mark();
-    ///     for &id in &line.pictures {
-    ///         let key = Key::Picture(id);
-    ///         let slot = cache.find(&key).or_else(|| {
-    ///             // Here you also have the slot's pixels uploaded.
-    ///             cache.insert(key, Kind::Color, 16, 16, [0, 0], &mut |_, _| true)
-    ///         });
-    ///         line.drawn.extend(slot);
+    ///     let mut anew = 0;
+    ///     for line in lines.iter_mut().filter(|line| line.lease.is_none()) {
+    ///         line.drawn.clear();
+    ///         let mark = cache.mark();
+    ///         for &id in &line.pictures {
+    ///             let key = Key::Picture(id);
+    ///             // Here you also have a new slot's pixels uploaded, and draw a
+    ///             // picture that got none by itself.
+    ///             let slot = cache.find(&key).or_else(|| {
+    ///                 cache.insert(key, Kind::Color, 16, 16, [0, 0], &mut |_, _| true)
+    ///             });
+    ///             line.drawn.extend(slot);
+    ///         }
+    ///         line.lease = cache.lease(mark);
+    ///         anew += 1;
     ///     }
-    ///     line.lease = cache.lease(mark);
-    ///     true
+    ///     anew
     /// }
     ///
+    /// let line = |pictures| Line { pictures, ..Line::default() };
+    /// let mut lines = [line(vec![1, 2, 1]), line(vec![2, 3])];
     /// let mut cache = GlyphCache::new();
-    /// let mut line = Line { pictures: vec![1, 2, 1], drawn: Vec::new(), lease: None };
-    /// cache.begin_frame();
-    /// assert!(draw(&mut cache, &mut line));
-    /// // The line moved or its colour changed, but its pictures did not.
-    /// cache.begin_frame();
-    /// assert!(!draw(&mut cache, &mut line));
+    /// assert_eq!(draw(&mut cache, &mut lines), 2);
+    /// // The lines moved or changed their colour, but their pictures did not.
+    /// assert_eq!(draw(&mut cache, &mut lines), 0);
     /// ```
     pub fn mark(&mut self) -> Mark {
         self.now += 1;
@@ -538,8 +545,9 @@ impl GlyphCache {
     /// frame then uses, so that it clears none of them. When it does not,
     /// draw it anew, and make a new lease. Renew the leases of all that a
     /// frame shows again before it draws what is new, which could otherwise
-    /// clear a page of theirs. O(p) for the p pages of the lease, mostly
-    /// one or two.
+    /// clear a page of theirs. Nothing is drawn wrong then, but what lay in
+    /// that page is drawn anew. O(p) for the p pages of the lease, mostly one
+    /// or two.
     #[must_use]
     pub fn renew(&mut self, lease: Lease) -> bool {
         if lease.cache != self.id {
