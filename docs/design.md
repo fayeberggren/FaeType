@@ -1338,7 +1338,10 @@ share goes between two characters that stand side by side on the line. So a
 Hebrew word between two ideographs has one on each of its sides. A word
 separator has its share after it in its own direction, and where two separators
 meet with these sides, both have theirs there. The ends of the line take none,
-nor does the place beside the last tab.
+nor does the place beside the last tab. So a word separator that reordering puts
+at an end of the line keeps its width, where CSS Text 3 (6.4.5) has every word
+separator widened: the text stays flush there, and a line whose only
+opportunity that would be is not justified.
 
 **Hanging white space.** The white space that ends a line hangs past its width,
 as CSS Text 3 hangs spaces, tabs, and other space separators there, where it is
