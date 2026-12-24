@@ -468,7 +468,7 @@ impl<T> Table<T> {
         at.wrapping_sub(hash as usize) & mask
     }
 
-    /// The bucket of the entry of `hash` that `eq` accepts: from its home
+    /// The entry of `hash` that `eq` accepts, and its bucket: from its home
     /// on, up to an empty bucket, which no entry lies past from its home,
     /// for at most [`PROBES`] buckets. A miss could stop sooner, at an entry
     /// nearer its home than the bucket is to the hash's, but that test would
@@ -476,13 +476,13 @@ impl<T> Table<T> {
     /// follow with a rasterisation or a shaping. O(PROBES) calls of `eq`,
     /// only on entries of `hash`.
     #[inline]
-    fn position(&self, hash: u64, mut eq: impl FnMut(&T) -> bool) -> Option<usize> {
+    fn position(&self, hash: u64, mut eq: impl FnMut(&T) -> bool) -> Option<(usize, &T)> {
         let mask = self.buckets.len().wrapping_sub(1);
         let mut at = hash as usize & mask;
         for _ in 0..PROBES {
             let (stored, value) = self.buckets.get(at)?.as_ref()?;
             if *stored == hash && eq(value) {
-                return Some(at);
+                return Some((at, value));
             }
             at = (at + 1) & mask;
         }
@@ -492,14 +492,13 @@ impl<T> Table<T> {
     /// The entry of `hash` that `eq` accepts. O(PROBES) calls of `eq`.
     #[inline]
     pub fn find(&self, hash: u64, eq: impl FnMut(&T) -> bool) -> Option<&T> {
-        let at = self.position(hash, eq)?;
-        self.buckets[at].as_ref().map(|(_, value)| value)
+        self.position(hash, eq).map(|(_, value)| value)
     }
 
     /// The entry of `hash` that `eq` accepts, to change. O(PROBES) calls of
     /// `eq`.
     pub fn find_mut(&mut self, hash: u64, eq: impl FnMut(&T) -> bool) -> Option<&mut T> {
-        let at = self.position(hash, eq)?;
+        let (at, _) = self.position(hash, eq)?;
         self.buckets[at].as_mut().map(|(_, value)| value)
     }
 
@@ -578,7 +577,7 @@ impl<T> Table<T> {
     /// meets an empty bucket before its entry. O(PROBES + c) for the c
     /// entries of its cluster after it.
     pub fn remove(&mut self, hash: u64, eq: impl FnMut(&T) -> bool) -> Option<T> {
-        let mut at = self.position(hash, eq)?;
+        let (mut at, _) = self.position(hash, eq)?;
         let mask = self.buckets.len() - 1;
         let (_, value) = self.buckets[at].take()?;
         loop {
