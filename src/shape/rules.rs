@@ -2,15 +2,14 @@
 //! that a context calls.
 
 use std::borrow::Borrow;
-use std::ops::Range;
 
 use super::around::Line;
 use super::compare::Rules;
 use super::lookups::Index;
 use super::position::position;
 use super::substitute::{ligate, replace, substitute};
-use super::work::LEVELS;
-use super::{Form, Job, Open, Place, Saw, Subtable, Tried};
+use super::work::{LEVELS, Work};
+use super::{Form, Job, Layout, Open, Place, Recipe, Saw, Subtable, Tried};
 
 /// Tries the `subtables` of the lookup `open` at the glyph at `place`, in order
 /// and until one applies. The walk calls it at level 0, and a rule one level below
@@ -240,31 +239,55 @@ fn call(job: &mut Job, records: &[u8], start: usize, level: u8) -> Place {
     end
 }
 
-/// Whether a ligature or a context that `entries` of `GSUB` lead to takes
-/// exactly `glyphs`, whatever it then does and whatever the flags are
-/// (`clusters-of-letters.md`, Forms that the font gives a letter). O(subtables ×
-/// log glyphs covered + rules for the first glyph).
-pub(super) fn has_form(job: &Job, entries: Range<u16>, glyphs: &[u16]) -> Form {
-    let mut form = Form::None;
-    let (Some(layout), Some((&first, others))) = (job.gsub, glyphs.split_first()) else {
-        return form;
-    };
-    for entry in &job.recipe.entries[entries.start.into()..entries.end.into()] {
-        let mut before = None;
-        for subtable in job.recipe.that_may_begin(entry, first, job.work) {
-            if form == Form::Alone || !job.work.ask(1) {
-                return form;
-            }
-            let Some((data, index)) = subtable.begins(layout.data, first, &mut before) else {
-                continue;
-            };
-            let kind = Some(subtable.kind).filter(|&kind| kind < 8);
-            if let Some(rules) = kind.and_then(|kind| Rules::of(false, kind, data, index, first)) {
-                form = form.max(rules.form(job.work, others));
-            }
+/// What tells which forms the font gives a letter.
+#[derive(Clone, Copy)]
+pub(super) struct Forms<'a> {
+    recipe: &'a Recipe,
+    gsub: Option<Layout<'a>>,
+    work: &'a Work,
+}
+
+impl<'a> Forms<'a> {
+    pub fn of(job: &Job<'a>) -> Forms<'a> {
+        Forms {
+            recipe: job.recipe,
+            gsub: job.gsub,
+            work: job.work,
         }
     }
-    form
+
+    /// Whether a ligature or a context that the entries of the feature `tag` lead to
+    /// takes exactly `glyphs`, whatever it then does and whatever the flags are
+    /// (`clusters-of-letters.md`, Forms that the font gives a letter). O(log settings +
+    /// subtables × log glyphs covered + rules for the first glyph).
+    pub fn has(&self, tag: &[u8; 4], glyphs: &[u16]) -> Form {
+        let mut form = Form::None;
+        let setting = self.recipe.setting(tag);
+        let (Some(setting), Some(layout), Some((&first, others))) =
+            (setting, self.gsub, glyphs.split_first())
+        else {
+            return form;
+        };
+        let entries = usize::from(setting.entries.start)..setting.entries.end.into();
+        for entry in &self.recipe.entries[entries] {
+            if !entry.sieve.may_hold(first) {
+                continue;
+            }
+            let mut before = None;
+            for subtable in self.recipe.that_may_begin(entry, first, self.work) {
+                if form == Form::Alone || !self.work.ask(1) {
+                    return form;
+                }
+                let Some((data, index)) = subtable.begins(layout.data, first, &mut before) else {
+                    continue;
+                };
+                let kind = Some(subtable.kind).filter(|&kind| kind < 8);
+                let rules = kind.and_then(|kind| Rules::of(false, kind, data, index, first));
+                form = form.max(rules.map_or(Form::None, |its| its.form(self.work, others)));
+            }
+        }
+        form
+    }
 }
 
 #[cfg(test)]
@@ -623,10 +646,11 @@ pub(super) mod tests {
             with(&[(kind, flags, &[("a", table)])], "", &work, |job| {
                 go_by(job, crate::shape::tests::recipe());
                 let taken = [&[97][..], &[97, 98], &[97, 98, 99]];
-                assert_eq!(taken.map(|glyphs| has_form(job, 0..1, glyphs)), forms);
-                assert_eq!(has_form(job, 0..1, &[98, 97]), Form::None);
-                assert_eq!(has_form(job, 0..0, &[97, 98]), Form::None);
-                assert_eq!(has_form(job, 0..1, &[]), Form::None);
+                let has = |tag, glyphs: &[u16]| Forms::of(job).has(tag, glyphs);
+                assert_eq!(taken.map(|glyphs| has(b"half", glyphs)), forms);
+                assert_eq!(has(b"half", &[98, 97]), Form::None);
+                assert_eq!(has(b"pref", &[97, 98]), Form::None);
+                assert_eq!(has(b"half", &[]), Form::None);
             });
         }
     }

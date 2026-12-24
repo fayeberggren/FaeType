@@ -8,8 +8,7 @@ use std::ops::Range;
 use super::common::{
     circles, crossed, inside, is_plain, last_first, shift, stage, switches, syllables,
 };
-use crate::shape::row::Row;
-use crate::shape::rules::has_form;
+use crate::shape::rules::Forms;
 use crate::shape::syllable::kinds;
 use crate::shape::syllable::tables::indic::kind::{
     CIRCLE, CONSONANT, HALANT, LATE_MATRA, LOOSE_SIGN, MATRA, MEDIAL, NUKTA, PLACEHOLDER, RA,
@@ -140,12 +139,12 @@ fn is_ligature(record: &Record) -> bool {
     record.is(history::FROM_LIGATURE) && !record.is(history::PIECE)
 }
 
-/// The glyphs of `places` that have `rank`, which stand together, or none at the
-/// end of `places`. O(places).
-fn of_rank(row: &Row, places: Range<Place>, rank: u8) -> Range<Place> {
-    let is = |place: &Place| row[*place].rank == rank;
-    let start = places.clone().find(is).unwrap_or(places.end);
-    start..start + (start..places.end).take_while(is).count()
+/// Those of `records` that have `rank`, which stand together, or none at their end.
+/// O(records).
+fn of_rank(records: &[Record], rank: u8) -> Range<usize> {
+    let is = |record: &&Record| record.rank == rank;
+    let start = records.iter().take_while(|its| !is(its)).count();
+    start..start + records[start..].iter().take_while(is).count()
 }
 
 /// What the rules of a syllable go by beside its glyphs, and the switches that
@@ -193,26 +192,23 @@ impl Model {
     }
 
     /// Whether a lookup of the feature `tag` takes exactly the glyphs of one of
-    /// `rows` (Forms that the font gives a letter). A [`has_form`] for each.
-    fn takes(&self, job: &Job, tag: &[u8; 4], rows: &[&[u16]]) -> bool {
+    /// `rows` (Forms that the font gives a letter). A [`Forms::has`] for each.
+    fn takes(&self, forms: &Forms, tag: &[u8; 4], rows: &[&[u16]]) -> bool {
         let least = if self.new && self.script != Script::Malayalam {
             Form::Alone
         } else {
             Form::Among
         };
-        job.recipe.setting(tag).is_some_and(|setting| {
-            let form = |glyphs: &&[u16]| has_form(job, setting.entries.clone(), glyphs);
-            rows.iter().any(|glyphs| form(glyphs) >= least)
-        })
+        rows.iter().any(|glyphs| forms.has(tag, glyphs) >= least)
     }
 
     /// The rank behind the base of a letter with this glyph, or that of the base
     /// for a full letter.
-    fn form(&self, job: &Job, glyph: u16) -> u8 {
+    fn form(&self, forms: &Forms, glyph: u16) -> u8 {
         let Some(virama) = self.virama else {
             return BASE;
         };
-        let takes = |tag| self.takes(job, tag, &[&[virama, glyph], &[glyph, virama]]);
+        let takes = |tag| self.takes(forms, tag, &[&[virama, glyph], &[glyph, virama]]);
         if takes(b"blwf") || takes(b"vatu") {
             BELOW
         } else if takes(b"pstf") || takes(b"pref") {
@@ -234,54 +230,54 @@ impl Model {
         self.pref.is_some_and(|switch| record.has_on(switch))
     }
 
-    /// How many glyphs at the start of `places` are the reph and the joiners
-    /// behind it. O(joiners), and a [`Model::takes`].
-    fn reph(&self, job: &Job, places: &Range<Place>) -> usize {
-        let has = |at: usize, kinds: &[u8]| is_plain(&job.row[places.start + at], kinds);
+    /// How many glyphs at the start of the syllable are the reph and the joiners behind
+    /// it. O(joiners), and a [`Model::takes`].
+    fn reph(&self, forms: &Forms, records: &[Record]) -> usize {
+        let has = |at: usize, kinds: &[u8]| is_plain(&records[at], kinds);
         let takes = |count: usize| {
-            let glyphs = [0, 1, 2].map(|at| job.row[places.start + at].glyph);
-            self.takes(job, b"rphf", &[&glyphs[..count]])
+            let glyphs = [0, 1, 2].map(|at: usize| records[at].glyph);
+            self.takes(forms, b"rphf", &[&glyphs[..count]])
         };
         let count = match self.script {
             Script::Malayalam => usize::from(has(0, &[REPHA])),
-            _ if places.len() < 3 => 0,
+            _ if records.len() < 3 => 0,
             Script::Telugu => 2 * usize::from(has(2, &[ZWJ]) && (takes(2) || takes(3))),
             _ => 2 * usize::from(!has(2, &JOINERS) && takes(2)),
         };
-        let joiners = (count..places.len()).take_while(|&at| count > 0 && has(at, &JOINERS));
+        let joiners = (count..records.len()).take_while(|&at| count > 0 && has(at, &JOINERS));
         count + joiners.count()
     }
 
-    /// The base among `places`, all behind the reph. The letters behind it get
-    /// the ranks of their forms. O(places), and a [`Model::form`] for each letter.
-    fn base(&self, job: &mut Job, places: Range<Place>) -> Option<Place> {
-        let first = places.clone().find(|&place| is_letter(&job.row[place]))?;
+    /// The base among `records`, from the glyph behind the `reph` on. The letters behind
+    /// it get the ranks of their forms. O(records), and a [`Model::form`] for each
+    /// letter.
+    fn base(&self, forms: &Forms, records: &mut [Record], reph: usize) -> Option<usize> {
+        let first = reph + records[reph..].iter().position(is_letter)?;
         let (mut base, mut below) = (None, false);
-        for place in (first..places.end).rev() {
-            let record = &job.row[place];
-            if is_letter(record) {
-                base = Some(place);
-                if place == first || record.kind == MEDIAL {
+        for at in (first..records.len()).rev() {
+            if is_letter(&records[at]) {
+                base = Some(at);
+                if at == first || records[at].kind == MEDIAL {
                     break;
                 }
-                let form = self.form(job, record.glyph);
+                let form = self.form(forms, records[at].glyph);
                 if form == BASE || form == POST && below {
                     break;
                 }
                 below |= form == BELOW;
-                job.row.set_rank(place, form);
-            } else if record.kind == ZWJ && job.row[place - 1].kind == HALANT {
+                records[at].rank = form;
+            } else if records[at].kind == ZWJ && records[at - 1].kind == HALANT {
                 break;
             }
         }
         base
     }
 
-    /// Gives the glyphs of `places` their ranks, with a reph at the start or not
-    /// and a base at `base`. Without one all count as before it. O(places), and a
-    /// [`Model::form`] for each letter behind the base that has no rank yet.
-    fn rank(&self, job: &mut Job, places: Range<Place>, reph: bool, base: Place) {
-        let most = if base < places.end {
+    /// Gives `records` their ranks, with a reph at the start or not and a base at
+    /// `base`. Without one all count as before it. O(records), and a [`Model::form`] for
+    /// each letter behind the base that has no rank yet.
+    fn rank(&self, forms: &Forms, records: &mut [Record], reph: bool, base: usize) {
+        let most = if base < records.len() {
             SIGNS
         } else {
             BEFORE_BASE
@@ -291,34 +287,29 @@ impl Model {
         let (mut last, mut lasting) = (START, LEFT);
         // Behind the last letter or matra from the base on.
         let mut open = base + 1;
-        for place in places.clone() {
-            let record = &job.row[place];
+        for at in 0..records.len() {
+            let record = &records[at];
             let kind = record.kind;
             let attached = matches!(kind, HALANT | NUKTA | ZWJ | ZWNJ | MEDIAL);
             let is_letter = is_letter(record);
             let rank = match record.rank {
                 _ if kind == HALANT && last == LEFT => lasting,
                 _ if attached => last,
-                _ if reph && place == places.start => REPH,
-                _ if place == base => BASE,
-                0 if place > base => self.form(job, record.glyph),
+                _ if reph && at == 0 => REPH,
+                _ if at == base => BASE,
+                0 if at > base => self.form(forms, record.glyph),
                 0 => BEFORE_BASE,
                 own => own.min(most),
             };
-            job.row.set_rank(place, rank);
-            if place > base && is_letter {
-                for between in open..place {
-                    job.row.set_rank(between, rank);
-                }
+            records[at].rank = rank;
+            if at > base && is_letter {
+                records[open..at].iter_mut().for_each(|its| its.rank = rank);
             }
-            if place > base && (is_letter || MATRAS.contains(&kind)) {
-                open = place + 1;
+            if at > base && (is_letter || MATRAS.contains(&kind)) {
+                open = at + 1;
             }
-            if kind == LATE_MATRA
-                && place > places.start
-                && matches!(job.row[place - 1].kind, SIGN | LOOSE_SIGN)
-            {
-                job.row.set_rank(place - 1, rank);
+            if kind == LATE_MATRA && at > 0 && matches!(records[at - 1].kind, SIGN | LOOSE_SIGN) {
+                records[at - 1].rank = rank;
             }
             if !attached && rank != SIGNS {
                 last = rank;
@@ -332,166 +323,182 @@ impl Model {
     /// The first arrangement of a syllable, and the switches of its glyphs.
     /// O(p log p) for p places, and O(p) times [`Model::form`].
     fn arrange(&self, job: &mut Job, places: Range<Place>) {
-        let (start, end) = (places.start, places.end);
-        let has = |at: usize, kind| is_plain(&job.row[start + at], &[kind]);
-        if self.script == Script::Kannada
-            && places.len() > 2
-            && has(0, RA)
-            && has(1, HALANT)
-            && has(2, ZWJ)
+        let (forms, row) = (Forms::of(job), &mut job.row);
+        let start = places.start;
+        let mut records = row.slice(places.clone());
+        if let [letter] = records
+            && is_letter(letter)
         {
-            job.row.rotate(start + 1..start + 3, 1);
+            // What reaches only some glyphs isn't on at a base.
+            letter.rank = BASE;
+            return;
         }
-        let reph = self.reph(job, &places);
-        let found = self.base(job, start + reph..end);
+        if self.script == Script::Kannada
+            && let [ra, halant, joiner, ..] = records
+            && is_plain(ra, &[RA])
+            && is_plain(halant, &[HALANT])
+            && is_plain(joiner, &[ZWJ])
+        {
+            row.rotate(start + 1..start + 3, 1);
+            records = row.slice(places.clone());
+        }
+        let reph = self.reph(&forms, records);
+        let found = self.base(&forms, records, reph);
         // The base of a reph alone is its first glyph.
-        let base = found.unwrap_or(if reph > 0 { start } else { end });
+        let base = found.unwrap_or(if reph > 0 { 0 } else { records.len() });
         let reph = if found.is_none() && reph < 3 { 0 } else { reph };
-        let halant = |place: &Place| job.row[*place].kind == HALANT;
+        let behind = records.get(base + 1..).unwrap_or_default();
+        let is_halant = |its: &Record| its.kind == HALANT;
         if !self.new
-            && let Some(first) = (base + 1..end).find(halant)
-            && let Some(last) = (first + 1..end).rfind(|&place| is_letter(&job.row[place]))
-            && !(self.script == Script::Kannada && (last + 1..end).any(|place| halant(&place)))
+            && let Some(first) = behind.iter().position(is_halant)
+            && let Some(last) = behind
+                .iter()
+                .rposition(is_letter)
+                .filter(|&last| last > first)
+            && !(self.script == Script::Kannada && behind[last + 1..].iter().any(is_halant))
         {
             // It joins what it crosses, and not what shares the last letter's
             // cluster behind that.
-            job.row.slide(first..last + 1, 1);
-            job.row.one_cluster(first..last + 1);
+            let crossed = start + base + 1 + first..start + base + 2 + last;
+            row.slide(crossed.clone(), 1);
+            row.one_cluster(crossed);
+            records = row.slice(places.clone());
         }
-        self.rank(job, places.clone(), reph > 0, base);
+        self.rank(&forms, records, reph > 0, base);
 
         let mut mixed = Vec::new();
-        if !places.clone().is_sorted_by_key(|place| job.row[place].rank) {
-            mixed = crossed(&job.row, places.clone());
-            job.row.arrange(places.clone());
+        if !records.is_sorted_by_key(|its| its.rank) {
+            mixed = crossed(row, places.clone());
+            row.arrange(places.clone());
         }
-        let left = of_rank(&job.row, places.clone(), LEFT);
-        let base = of_rank(&job.row, places.clone(), BASE).start;
+        let records = row.slice(places.clone());
+        let left = of_rank(records, LEFT);
+        let base = of_rank(records, BASE).start;
         if left.len() > 1 {
-            last_first(&mut job.row, left, |record| MATRAS.contains(&record.kind));
+            let left = start + left.start..start + left.end;
+            last_first(row, left, |record| MATRAS.contains(&record.kind));
         }
         if self.new {
             for stretch in mixed {
-                job.row.one_cluster(stretch.start.max(base)..stretch.end);
+                row.one_cluster(stretch.start.max(start + base)..stretch.end);
             }
         } else {
-            job.row.one_cluster(base..end);
+            row.one_cluster(start + base..places.end);
         }
-        self.switch(job, places, base);
+        self.switch(&forms, row.rewrite(places), base);
     }
 
     /// Switches the features on that reach only some glyphs of a syllable
-    /// (Glyphs that each Indic feature reaches). O(places), and a [`Model::takes`]
+    /// (Glyphs that each Indic feature reaches). O(records), and a [`Model::takes`]
     /// for each pair behind the base.
-    fn switch(&self, job: &mut Job, places: Range<Place>, base: Place) {
-        for place in places.clone() {
-            let on = match job.row[place].rank {
-                _ if place > base => self.behind,
-                _ if place == base => 0,
+    fn switch(&self, forms: &Forms, records: &mut [Record], base: usize) {
+        for (at, record) in records.iter_mut().enumerate() {
+            record.switches |= match record.rank {
+                _ if at > base => self.behind,
+                _ if at == base => 0,
                 REPH => self.before | self.rphf,
                 _ => self.before,
             };
-            job.row.switch(place, 0, on);
         }
         if !self.new && self.script == Script::Devanagari {
-            for place in places.start..base.saturating_sub(1) {
-                let has = |at, kind| place + at < places.end && job.row[place + at].kind == kind;
-                if has(0, RA) && has(1, HALANT) && !has(2, ZWJ) {
-                    job.row.switch(place, 0, self.blwf);
-                    job.row.switch(place + 1, 0, self.blwf);
+            for at in 0..base.saturating_sub(1) {
+                let has = |at: usize, kind| records.get(at).is_some_and(|its| its.kind == kind);
+                if has(at, RA) && has(at + 1, HALANT) && !has(at + 2, ZWJ) {
+                    records[at].switches |= self.blwf;
+                    records[at + 1].switches |= self.blwf;
                 }
             }
         }
         if let Some(pref) = self.pref {
-            let pair = (base + 2..places.end).find(|&place| {
-                let glyphs = [place - 1, place].map(|place| job.row[place].glyph);
-                self.takes(job, b"pref", &[&glyphs])
+            let pair = (base + 2..records.len()).find(|&at| {
+                let glyphs = [records[at - 1].glyph, records[at].glyph];
+                self.takes(forms, b"pref", &[&glyphs])
             });
-            if let Some(place) = pair {
-                job.row.switch(place - 1, 0, pref);
-                job.row.switch(place, 0, pref);
+            if let Some(at) = pair {
+                records[at - 1].switches |= pref;
+                records[at].switches |= pref;
             }
         }
         // A ZWNJ takes `half` from all before it, through the nearest letter.
         let mut taken = false;
-        for place in places.rev() {
+        for record in records.iter_mut().rev() {
             if taken {
-                job.row.switch(place, self.half, 0);
+                record.switches &= !self.half;
             }
-            taken &= !is_letter(&job.row[place]);
-            taken |= is_plain(&job.row[place], &[ZWNJ]);
+            taken &= !is_letter(record);
+            taken |= is_plain(record, &[ZWNJ]);
         }
     }
 
     /// The base after the basic features, or `None` if it is lost, and whether
-    /// glyphs of `pref` hold it that became no ligature. O(places).
-    fn base_again(&self, row: &Row, places: Range<Place>) -> (Option<Place>, bool) {
-        let end = places.end;
-        let Some(first) = places.clone().find(|&place| row[place].rank >= BASE) else {
+    /// glyphs of `pref` hold it that became no ligature. O(records).
+    fn base_again(&self, records: &[Record]) -> (Option<usize>, bool) {
+        let end = records.len();
+        let Some(first) = records.iter().position(|its| its.rank >= BASE) else {
             return (None, false);
         };
-        let given = (first + 1..end).find(|&place| self.has_pref(&row[place]));
-        let held = given.filter(|&given| !is_ligature(&row[given]));
+        let given = (first + 1..end).find(|&at| self.has_pref(&records[at]));
+        let held = given.filter(|&given| !is_ligature(&records[given]));
         let mut base = first;
         if let Some(held) = held {
-            let Some(place) = (held..end).find(|&place| !self.is_halant(&row[place])) else {
+            let Some(at) = (held..end).find(|&at| !self.is_halant(&records[at])) else {
                 return (None, true);
             };
-            base = place;
+            base = at;
         }
         // Malayalam goes on over letters below that took no form.
         let mut last = base;
-        if held.is_none() && row[first].rank != BASE && first > places.start {
+        if held.is_none() && records[first].rank != BASE && first > 0 {
             base = first - 1;
         }
-        let behind_joiners = |place| {
-            let is_joiner = |place: &Place| is_plain(&row[*place], &JOINERS);
-            place + (place..end).take_while(is_joiner).count()
+        let behind_joiners = |at| {
+            let is_joiner = |at: &usize| is_plain(&records[*at], &JOINERS);
+            at + (at..end).take_while(is_joiner).count()
         };
         if self.script == Script::Malayalam {
             loop {
                 let halant = behind_joiners(last + 1);
                 last = behind_joiners(halant + 1);
-                if last >= end || !self.is_halant(&row[halant]) {
+                if last >= end || !self.is_halant(&records[halant]) {
                     break;
                 }
-                if is_letter(&row[last]) && row[last].rank == BELOW {
+                if is_letter(&records[last]) && records[last].rank == BELOW {
                     base = last;
                 }
             }
         }
-        while base > places.start && (row[base].kind == NUKTA || self.is_halant(&row[base])) {
+        while base > 0 && (records[base].kind == NUKTA || self.is_halant(&records[base])) {
             base -= 1;
         }
         (Some(base), held.is_some())
     }
 
     /// Behind which glyph before `base` the left matras go that end before
-    /// `left` (Left matras). O(places).
-    fn seat_of_left(&self, row: &Row, left: Place, base: Place) -> Place {
+    /// `left` (Left matras). O(records).
+    fn seat_of_left(&self, records: &[Record], left: usize, base: usize) -> usize {
         if matches!(self.script, Script::Malayalam | Script::Tamil) {
             return base;
         }
-        for place in (left..base).rev() {
-            if self.is_halant(&row[place]) {
-                if is_plain(&row[place + 1], &[ZWJ]) {
+        for at in (left..base).rev() {
+            if self.is_halant(&records[at]) {
+                if is_plain(&records[at + 1], &[ZWJ]) {
                     continue;
                 }
-                return place + 1;
+                return at + 1;
             }
-            if is_plain(&row[place], &MATRAS) {
+            if is_plain(&records[at], &MATRAS) {
                 return left;
             }
         }
         left
     }
 
-    /// Before which glyph the reph goes (Reph, Final place). O(places).
-    fn seat_of_reph(&self, row: &Row, places: &Range<Place>, base: Option<Place>) -> Place {
-        let (behind, end) = (places.start + 1, places.end);
+    /// Before which glyph the reph goes (Reph, Final place). O(records).
+    fn seat_of_reph(&self, records: &[Record], base: Option<usize>) -> usize {
+        let end = records.len();
         let limit = base.unwrap_or(end);
-        if let Some(halant) = (behind..limit).find(|&place| self.is_halant(&row[place])) {
-            let joined = halant + 1 < limit && is_plain(&row[halant + 1], &[ZWJ]);
+        if let Some(halant) = (1..limit).find(|&at| self.is_halant(&records[at])) {
+            let joined = halant + 1 < limit && is_plain(&records[halant + 1], &[ZWJ]);
             return halant + 1 + usize::from(joined);
         }
         let below = match self.script {
@@ -500,61 +507,63 @@ impl Model {
             _ => 0,
         };
         if let Some(base) = base.filter(|_| below > 0) {
-            let places = (base + 1..end).take_while(|&place| row[place].rank < below);
-            return base + 1 + places.count();
+            let others = records[base + 1..].iter();
+            return base + 1 + others.take_while(|its| its.rank < below).count();
         }
-        let signs = (behind..end)
-            .rev()
-            .take_while(|&place| row[place].rank == SIGNS);
-        let seat = end - signs.count();
+        let signs = records[1..].iter().rev();
+        let seat = end - signs.take_while(|its| its.rank == SIGNS).count();
         let matras = limit + 1..seat.saturating_sub(1);
-        let halant = seat > behind
-            && self.is_halant(&row[seat - 1])
-            && matras
-                .into_iter()
-                .any(|place| is_plain(&row[place], &MATRAS));
+        let halant = seat > 1
+            && self.is_halant(&records[seat - 1])
+            && (matras.into_iter()).any(|at| is_plain(&records[at], &MATRAS));
         seat - usize::from(halant)
     }
 
     /// Before which glyph up to `base` a ligature of `pref` goes (Forms of Ra
-    /// that go before the base). O(places).
-    fn seat_of_pref(&self, row: &Row, start: Place, base: Place) -> Place {
+    /// that go before the base). O(records).
+    fn seat_of_pref(&self, records: &[Record], base: usize) -> usize {
         if matches!(self.script, Script::Malayalam | Script::Tamil) {
             return base;
         }
-        let stops = |&place: &Place| self.is_halant(&row[place]) || is_plain(&row[place], &MATRAS);
-        (start..base).rfind(stops).map_or(start, |place| {
-            let joined = place + 1 < base && is_plain(&row[place + 1], &[ZWJ]);
-            place + 1 + usize::from(joined && self.is_halant(&row[place]))
+        let stops = |its: &Record| self.is_halant(its) || is_plain(its, &MATRAS);
+        records[..base].iter().rposition(stops).map_or(0, |at| {
+            let joined = at + 1 < base && is_plain(&records[at + 1], &[ZWJ]);
+            at + 1 + usize::from(joined && self.is_halant(&records[at]))
         })
     }
 
     /// The second arrangement of a syllable. O(places).
     fn rearrange(&self, job: &mut Job, places: Range<Place>) {
         let (start, end) = (places.start, places.end);
-        let (mut base, held) = self.base_again(&job.row, places.clone());
+        let records = job.row.slice(places.clone());
+        // Nothing stands before the base, and nothing goes there.
+        if records[0].rank >= BASE && !records.iter().any(|its| self.has_pref(its)) {
+            return;
+        }
+        let (mut base, held) = self.base_again(records);
 
-        let main = base.unwrap_or(end - 1);
-        let left = of_rank(&job.row, start..main, LEFT);
+        let main = base.unwrap_or(records.len() - 1);
+        let left = of_rank(&records[..main], LEFT);
         if !left.is_empty() {
-            let seat = self.seat_of_left(&job.row, left.end, main);
-            job.row.slide(left.start..seat, left.len());
-            job.row.one_cluster(seat - left.len()..main + 1);
+            let seat = start + self.seat_of_left(records, left.end, main);
+            job.row.slide(start + left.start..seat, left.len());
+            job.row.one_cluster(seat - left.len()..start + main + 1);
         }
 
-        let first = &job.row[start];
-        if first.rank == REPH && is_ligature(first) != (first.kind == REPHA) {
-            let seat = self.seat_of_reph(&job.row, &places, base);
-            shift(&mut job.row, start..start + 1, seat);
+        let records = job.row.slice(places.clone());
+        if records[0].rank == REPH && is_ligature(&records[0]) != (records[0].kind == REPHA) {
+            let seat = self.seat_of_reph(records, base);
+            shift(&mut job.row, start..start + 1, start + seat);
             base = base.map(|base| base.saturating_sub(usize::from(base < seat)));
         }
 
+        let records = job.row.slice(places.clone());
         if let Some(base) = base.filter(|_| !held)
-            && let Some(given) = (base + 1..end).find(|&place| self.has_pref(&job.row[place]))
-            && is_ligature(&job.row[given])
+            && let Some(given) = (base + 1..records.len()).find(|&at| self.has_pref(&records[at]))
+            && is_ligature(&records[given])
         {
-            let seat = self.seat_of_pref(&job.row, start, base);
-            shift(&mut job.row, given..given + 1, seat);
+            let seat = start + self.seat_of_pref(records, base);
+            shift(&mut job.row, start + given..start + given + 1, seat);
         }
 
         // Without a base a glyph can stand before others that came first.
