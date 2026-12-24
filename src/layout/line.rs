@@ -163,18 +163,14 @@ pub struct PlacedBox<'a> {
     pub style: &'a Style,
 }
 
-/// The justification of a segment that shows a cluster.
-#[derive(Clone, Debug)]
+/// The justification of a segment: by default none.
+#[derive(Clone, Debug, Default)]
 struct Justify {
     /// The space of each opportunity in pixels.
     each: f64,
     /// Its clusters from the first that shows to the last content one that
     /// does: the opportunities between these are its own.
     clusters: Range<usize>,
-    /// Whether it also has the space of one before all its clusters, and after
-    /// them, where it meets another segment ([`Context::fill`]). Only one that
-    /// runs right to left has any before them.
-    ends: [bool; 2],
 }
 
 /// A run of a line's clusters of one piece, bidi level, and style span.
@@ -185,8 +181,11 @@ pub(super) struct Segment {
     span: usize,
     /// Its left edge from the line's.
     x: f64,
-    /// None where justification widens nothing in it.
-    justify: Option<Justify>,
+    justify: Justify,
+    /// Whether it also has the space of an opportunity before all its clusters,
+    /// and after them, where it meets another segment ([`Context::fill`]). Only
+    /// one that runs right to left has any before them.
+    ends: [bool; 2],
     /// The clusters of its shaping whose letter spacing before, and after,
     /// them is dropped, as a line has none at its ends.
     trim: [Option<usize>; 2],
@@ -254,13 +253,13 @@ impl<'a> Placed<'a> {
         &self.shapes.items[self.segment.piece.item]
     }
 
-    /// The opportunities whose space `justify`, its justification, puts in its
-    /// clusters `range`, each with the cluster before it but for the one before
-    /// them all. O(1).
-    fn opportunities(&self, justify: &Justify, range: Range<usize>) -> usize {
+    /// The opportunities whose space justification puts in its clusters `range`,
+    /// each with the cluster before it but for the one before them all. O(1).
+    fn opportunities(&self, range: Range<usize>) -> usize {
         let Range { start, end } = self.clusters();
-        let [before, after] = justify.ends;
-        let within = |k: usize| k.clamp(justify.clusters.start, justify.clusters.end);
+        let clusters = &self.segment.justify.clusters;
+        let [before, after] = self.segment.ends;
+        let within = |k: usize| k.clamp(clusters.start, clusters.end);
         self.shapes
             .opportunities(within(range.start), within(range.end))
             + usize::from(before && range.contains(&start))
@@ -282,9 +281,9 @@ impl<'a> Placed<'a> {
     /// justification space. O(1).
     fn advance(&self, range: Range<usize>) -> f64 {
         let own = self.own(range.clone());
-        match &self.segment.justify {
-            None => own,
-            Some(justify) => own + justify.each * self.opportunities(justify, range) as f64,
+        match self.segment.justify.each {
+            0.0 => own,
+            each => own + each * self.opportunities(range) as f64,
         }
     }
 
@@ -309,9 +308,11 @@ impl<'a> Placed<'a> {
     fn glyphs_left(&self, k: usize) -> f64 {
         let space = self.space(k);
         if self.rtl() {
-            let before = match &self.segment.justify {
-                Some(justify) if justify.ends[0] && k == self.clusters().start => justify.each,
-                _ => 0.0,
+            let Segment { justify, ends, .. } = self.segment;
+            let before = if ends[0] && k == self.clusters().start {
+                justify.each
+            } else {
+                0.0
             };
             self.edge(k) - before - self.own(k..k + 1) + f64::from(space.tail)
         } else {
@@ -715,7 +716,8 @@ impl<'a> Context<'a> {
                 level,
                 span,
                 x: 0.0,
-                justify: None,
+                justify: Justify::default(),
+                ends: [false; 2],
                 trim: [None; 2],
             });
             k = end;
@@ -814,11 +816,7 @@ impl<'a> Context<'a> {
             };
             let end = shown.next_back().unwrap_or(start);
             count += shapes.opportunities(start, end);
-            segments[s].justify = Some(Justify {
-                each: 0.0,
-                clusters: start..end,
-                ends: [false; 2],
-            });
+            segments[s].justify.clusters = start..end;
             let widens = [start, end].map(|k| shapes.clusters[k].widens);
             let rtl = usize::from(segments[s].level % 2);
             let [left, right] = [rtl, 1 - rtl].map(|side| (s, side, widens[side]));
@@ -833,14 +831,13 @@ impl<'a> Context<'a> {
             }
             for ((s, side, _), takes) in sides.into_iter().zip(takes) {
                 count += usize::from(takes);
-                if let Some(justify) = &mut segments[s].justify {
-                    justify.ends[side] = takes;
-                }
+                segments[s].ends[side] = takes;
             }
         }
         if count > 0 {
-            let justified = segments.iter_mut().filter_map(|its| its.justify.as_mut());
-            justified.for_each(|justify| justify.each = room / count as f64);
+            for segment in segments {
+                segment.justify.each = room / count as f64;
+            }
         }
         count > 0
     }
