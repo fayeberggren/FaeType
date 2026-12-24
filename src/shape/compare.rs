@@ -7,7 +7,7 @@ use super::around::{Around, Met, Name};
 use super::lookups::{Beside, Near};
 use super::passed::Sought;
 use super::row::Row;
-use super::sets::{LONG, Miss, Stands};
+use super::sets::{Miss, Stands};
 use super::work::Work;
 use super::{Form, Job, Open, Place, Saw, View};
 use crate::tables::layout::class;
@@ -166,6 +166,10 @@ impl<'a> Rule<'a> {
     }
 }
 
+/// The rules from which on a set is searched before each is asked what it needs beside its
+/// first glyph.
+const FEW: usize = 32;
+
 /// What the numbers of a subtable's rules are, as [`By`] says.
 #[derive(Clone, Copy, Debug)]
 enum Numbers {
@@ -317,7 +321,7 @@ impl<'a> Rules<'a> {
     }
 
     /// How far a try looks for which none of the rules fits, if what stands `beside` its
-    /// glyph, before it or not, tells that: of a few rules by glyph, or of the only one of
+    /// glyph, before it or not, tells that: of [`FEW`] rules by glyph, or of the only one of
     /// a subtable, which `near` then keeps. O(1), so what is paid for the subtable pays
     /// for this too.
     #[inline(always)]
@@ -329,7 +333,7 @@ impl<'a> Rules<'a> {
             });
             return near.rules_out(beside);
         }
-        if self.len() >= LONG || !matches!(self.numbers, Numbers::Glyphs) {
+        if self.len() >= FEW || !matches!(self.numbers, Numbers::Glyphs) {
             return None;
         }
         let beside = beside(false);
