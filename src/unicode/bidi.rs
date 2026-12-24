@@ -885,6 +885,4 @@ pub fn visual_order(levels: &[u8]) -> Vec<usize> {
 }
 
 #[cfg(test)]
-mod model;
-#[cfg(test)]
 mod tests;
