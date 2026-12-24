@@ -26,11 +26,11 @@ fn table<'a>(font: &Font<'a>) -> Option<Kern<'a>> {
 
 impl Checked {
     /// The table `kern` of the face's `font`, if it has one that counts (Q7).
-    /// It is checked when the first run asks, as most fonts kern in `GPOS`.
+    /// It is indexed when the first run asks, as most fonts kern in `GPOS`.
     /// O(subtables + pairs) once.
     pub(super) fn kern(&self, font: &Font) -> Option<&Kerning> {
-        let check = || {
-            let table = table(font).filter(Kern::is_sound)?;
+        let index = || {
+            let table = table(font)?;
             Some(Kerning {
                 firsts: table
                     .subtables()
@@ -39,7 +39,7 @@ impl Checked {
                 across: table.has_cross_stream(),
             })
         };
-        self.kern.get_or_init(check).as_ref()
+        self.kern.get_or_init(index).as_ref()
     }
 }
 
@@ -472,15 +472,16 @@ mod tests {
     }
 
     #[test]
-    fn a_table_with_a_fault_does_not_kern() {
-        let mut faulty = table(false, &[(HORIZONTAL, 0, plain()), (HORIZONTAL, 0, plain())]);
-        check(
-            &kerned(faulty.clone()),
-            &[("ab", "", "a=0+610|b=1@100,0+620#1")],
-        );
-        // The length of the first subtable.
-        faulty[7] = 20;
-        check(&kerned(faulty), &[("ab", "", "a=0+510|b=1+520")]);
+    fn a_subtable_with_a_fault_leaves_the_others() {
+        let mut faulty = plain();
+        // The number of its pairs.
+        faulty[1] = 200;
+        let list = [plain(), faulty.clone(), plain()].map(|rows| (HORIZONTAL, rows));
+        check(&font(&list), &[("ab", "", "a=0+610|b=1@100,0+620#1")]);
+        // One across the line doesn't count either: the mark has a place.
+        let list = [(HORIZONTAL, plain()), (ACROSS, faulty)];
+        let cases = [("a\u{301}b", "", "a=0+560|acute=0@-740,562+0|b=2@50,0+570#1")];
+        check(&font(&list), &cases);
     }
 
     #[test]

@@ -37,9 +37,23 @@
 ../fonts/kern-square-second.ttf;--show-flags;U+0061,U+0062;[a=0+540|b=1@30,0+550#1]
 ../fonts/kern-square-before.ttf;--show-flags;U+0061,U+0062;[a=0+510|b=1+520]
 ../fonts/kern-square-past.ttf;--show-flags;U+0061,U+0062;[a=0+510|b=1+520]
-# [Q7] the last subtable may be longer than it says, an earlier one may not
+# [Q7] the last subtable's data reach to the table's end, whatever its length says
 ../fonts/kern-length-last.ttf;--show-flags;U+0061,U+0062;[a=0+610|b=1@100,0+620#1]
-../fonts/kern-length-first.ttf;--show-flags;U+0061,U+0062;[a=0+510|b=1+520]
-# [Q7] no length may be less than the header's or pass the table's end: the table is refused
-../fonts/kern-length-none.ttf;--show-flags;U+0061,U+0062;[a=0+510|b=1+520]
-../fonts/kern-length-past.ttf;--show-flags;U+0061,U+0062;[a=0+510|b=1+520]
+# FæType's own: a bad subtable takes no other one along (Q7)
+../fonts/kern-length-none.ttf;--show-flags;U+0061,U+0062;[a=0+610|b=1@100,0+620#1]
+# FæType's own: a bad subtable takes no other one along (Q7)
+../fonts/kern-length-past.ttf;--show-flags;U+0061,U+0062;[a=0+610|b=1@100,0+620#1]
+# [Q7] an earlier one's length leads to the next one, or to none
+../fonts/kern-length-20.ttf;--show-flags;U+0061,U+0062;[a=0+510|b=1+520]
+../fonts/kern-length-0.ttf;--show-flags;U+0061,U+0062;[a=0+510|b=1+520]
+../fonts/kern-length-65520.ttf;--show-flags;U+0061,U+0062;[a=0+510|b=1+520]
+# [Q7] a subtable that does not hold its pairs or its classes is not there, and those beside it count
+# FæType's own: a bad subtable takes no other one along (Q7)
+../fonts/kern-few-pairs.ttf;--show-flags;U+0061,U+0062;[a=0+610|b=1@100,0+620#1]
+# FæType's own: a bad subtable takes no other one along (Q7)
+../fonts/kern-few-pairs-last.ttf;--show-flags;U+0061,U+0062;[a=0+560|b=1@50,0+570#1]
+# FæType's own: a bad subtable takes no other one along (Q7)
+../fonts/kern-few-classes.ttf;--show-flags;U+0061,U+0062;[a=0+610|b=1@100,0+620#1]
+# [Q7] a count past the end takes in the subtables that are there
+# FæType's own: a bad subtable takes no other one along (Q7)
+../fonts/kern-count.ttf;--show-flags;U+0061,U+0062;[a=0+610|b=1@100,0+620#1]

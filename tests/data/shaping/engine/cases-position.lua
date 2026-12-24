@@ -447,16 +447,28 @@ face("kern-square-before", { kern = F.kern { { format = 2, body = square(2, { 0 
 case "ab"
 face("kern-square-past", { kern = F.kern { { format = 2, body = square(300, { 0 }) } } })
 case "ab"
-note "[Q7] the last subtable may be longer than it says, an earlier one may not"
+note "[Q7] the last subtable's data reach to the table's end, whatever its length says"
 face("kern-length-last", { kern = F.kern { { rows = rows }, { rows = rows, length = 6 } } })
 case "ab"
-face("kern-length-first", { kern = F.kern { { rows = rows, length = 20 }, { rows = rows } } })
-case "ab"
-note "[Q7] no length may be less than the header's or pass the table's end: the table is refused"
-face("kern-length-none", { kern = F.kern { { rows = rows }, { rows = rows, length = 0 } } })
-case "ab"
-face("kern-length-past", { kern = F.kern { { rows = rows }, { rows = rows, length = 0xFFF0 } } })
-case "ab"
+local ONCE, TWICE = "[a=0+560|b=1@50,0+570#1]", "[a=0+610|b=1@100,0+620#1]"
+local function beside(name, subtables, own)
+  face(name, { kern = type(subtables) == "string" and subtables or F.kern(subtables) })
+  case("ab", nil, own, "a bad subtable takes no other one along (Q7)")
+end
+beside("kern-length-none", { { rows = rows }, { rows = rows, length = 0 } }, TWICE)
+beside("kern-length-past", { { rows = rows }, { rows = rows, length = 0xFFF0 } }, TWICE)
+note "[Q7] an earlier one's length leads to the next one, or to none"
+for _, length in ipairs { 20, 0, 0xFFF0 } do
+  face("kern-length-" .. length, { kern = F.kern { { rows = rows, length = length }, { rows = rows } } })
+  case "ab"
+end
+note "[Q7] a subtable that does not hold its pairs or its classes is not there, and those beside it count"
+local few = F.words { 200, 0, 0, 0, G.a, G.b, 1000 }
+beside("kern-few-pairs", { { rows = rows }, { body = few }, { rows = rows } }, TWICE)
+beside("kern-few-pairs-last", { { rows = rows }, { body = few } }, ONCE)
+beside("kern-few-classes", { { rows = rows }, { format = 2, body = square(30, { 0 }):sub(1, 14) }, { rows = rows } }, TWICE)
+note "[Q7] a count past the end takes in the subtables that are there"
+beside("kern-count", F.words { 0, 3 } .. F.kern({ { rows = rows }, { rows = rows } }):sub(5), TWICE)
 
 group "engine-variations"
 ------------------------------------------------------------------------

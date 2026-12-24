@@ -19,8 +19,6 @@ pub struct Subtable<'a> {
     /// The subtable from its header.
     data: &'a [u8],
     header: usize,
-    /// Whether its length holds the header and ends in the table.
-    fits: bool,
     /// The pairs of format 0, sorted by both glyphs, or `None` if the data
     /// don't hold them. Empty for another format.
     pairs: Option<&'a [Pair]>,
@@ -45,8 +43,8 @@ fn glyphs(&[a, b, c, d, ..]: &Pair) -> u32 {
 }
 
 impl<'a> Kern<'a> {
-    /// The table in `data`, whose subtables nobody has checked: of major
-    /// version 0 with a 16-bit count, or Apple's 1 with a 32-bit one. O(1).
+    /// The table in `data`: of major version 0 with a 16-bit count of subtables,
+    /// or Apple's 1 with a 32-bit one. O(1).
     pub fn open(data: &'a [u8]) -> Result<Kern<'a>> {
         let (apple, count) = match u16_at(data, 0)? {
             0 => (false, u32::from(u16_at(data, 2)?)),
@@ -56,43 +54,30 @@ impl<'a> Kern<'a> {
         Ok(Kern { data, apple, count })
     }
 
-    /// Whether each subtable's length holds its header and ends in the table,
-    /// and its data hold what its format reads. That is three times the
-    /// table's bytes at most. O(subtables).
-    pub fn is_sound(&self) -> bool {
-        self.subtables().filter(Subtable::is_sound).count() == self.count as usize
-    }
-
-    /// The subtables in order, ending at the first that doesn't fit. The last
-    /// one's data reach to the table's end whatever its length says, as more
-    /// than 64 KiB of pairs overflow that field. O(1) per subtable.
+    /// The subtables that are there, in order: those whose data hold what their
+    /// format reads. Where a length holds no header or passes the table's end
+    /// nothing leads to the next one, and the list ends. The last one's data reach
+    /// to the table's end whatever its length says, as more than 64 KiB of pairs
+    /// overflow that field. O(1) per subtable.
     pub fn subtables(&self) -> impl Iterator<Item = Subtable<'a>> + Clone + 'a {
         let Kern { data, apple, count } = *self;
         let mut at = if apple { 8 } else { 4 };
-        (1..=count).map_while(move |number| {
+        let subtables = (1..=count).map_while(move |number| {
             let rest = data.get(at..)?;
             let (header, length) = if apple {
                 (8, u32_at(rest, 0).ok()? as usize)
             } else {
                 (6, usize::from(u16_at(rest, 2).ok()?))
             };
-            let fits = (header..=rest.len()).contains(&length);
-            if number < count && !fits || rest.len() < header {
-                return None;
-            }
+            let end = if number < count { length } else { rest.len() };
+            let data = rest.get(..end).filter(|_| header <= end)?;
             at = at.saturating_add(length);
             // The flags and the format are a byte each, in either order.
             let [high, low] = u16_at(rest, 4).ok()?.to_be_bytes();
             let (flags, format) = if apple { (high, low) } else { (low, high) };
-            let data = if number < count {
-                &rest[..length]
-            } else {
-                rest
-            };
             Some(Subtable {
                 data,
                 header,
-                fits,
                 pairs: match format {
                     0 => pairs(&data[header..]),
                     _ => Some(&[]),
@@ -106,7 +91,8 @@ impl<'a> Kern<'a> {
                 cross_stream: flags & if apple { 0x40 } else { 0x04 } != 0,
                 variation: apple && flags & 0x20 != 0,
             })
-        })
+        });
+        subtables.filter(Subtable::is_whole)
     }
 
     /// Whether a subtable kerns across the line. O(subtables).
@@ -135,9 +121,9 @@ impl<'a> Subtable<'a> {
         i32::from(value.unwrap_or(0))
     }
 
-    /// Whether it fits, and its data hold what the format reads. O(1).
-    fn is_sound(&self) -> bool {
-        let holds = match self.format {
+    /// Whether its data hold what the format reads. O(1).
+    fn is_whole(&self) -> bool {
+        match self.format {
             0 => self.pairs.is_some(),
             2 => {
                 let array = u16_at(self.data, self.header + 6);
@@ -145,8 +131,7 @@ impl<'a> Subtable<'a> {
                     && [2, 4].iter().all(|&field| self.classes(field).is_ok())
             }
             _ => true,
-        };
-        self.fits && holds
+        }
     }
 
     /// For each glyph, the number of pairs whose left glyph is a lower one, up
@@ -267,12 +252,17 @@ pub(crate) mod tests {
         Kern::open(table).unwrap().subtables().next().unwrap()
     }
 
+    /// The value between glyphs 1 and 2 in each subtable that is there.
+    fn values(table: &[u8]) -> Vec<i32> {
+        let subtables = Kern::open(table).unwrap().subtables();
+        subtables.map(|its| its.kerning(&[], 1, 2)).collect()
+    }
+
     #[test]
     fn the_offsets_of_both_classes_lead_into_the_array() {
         let value = |left, right| {
             let table = table(false, &[(1, 2, classes(left, right))]);
             let subtable = subtable(&table);
-            assert!(subtable.is_sound());
             // A glyph that its class table doesn't list has no value.
             for (left, right) in [(0, 2), (1, 1), (1, 3), (2, 2)] {
                 assert_eq!(subtable.kerning(&[], left, right), 0);
@@ -287,50 +277,58 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_table_is_sound_if_its_subtables_hold_what_they_say() {
+    fn a_length_leads_to_the_next_subtable_and_the_last_ones_nowhere() {
         for (apple, header) in [(false, 6), (true, 8)] {
-            let ab = pairs(&[(1, 2, 50)]);
-            let good = table(apple, &[(1, 0, ab.clone()), (1, 0, ab.clone())]);
-            let (whole, end) = (header + ab.len(), good.len());
+            let one = |value| pairs(&[(1, 2, value)]);
+            let good = table(apple, &[(1, 0, one(50)), (1, 0, one(60))]);
+            let (whole, end) = (header + one(0).len(), good.len());
             // Where the lengths stand.
             let (first, second) = (header, header + whole);
-            let sound = |at: usize, length: usize, end: usize| {
+            let with = |at: usize, length: usize, end: usize| {
                 let mut table = good[..end].to_vec();
                 let bytes = (length as u32).to_be_bytes();
                 let bytes = if apple { &bytes[..] } else { &bytes[2..] };
                 table[at..at + bytes.len()].copy_from_slice(bytes);
-                Kern::open(&table).unwrap().is_sound()
+                values(&table)
             };
-            assert!(sound(first, whole, end) && sound(second, whole, end));
-            // The last one's data may pass its length, but not the table's end.
-            assert!(sound(second, header, end));
-            assert!(!sound(second, header - 1, end) && !sound(second, whole + 1, end));
-            assert!(!sound(second, header, end - 1));
-            // Those of an earlier one may not.
-            assert!(!sound(first, whole - 1, end) && !sound(first, header, end));
-            assert!(!sound(first, 0, end) && !sound(first, 0xffff, end));
+            assert_eq!(with(first, whole, end), [50, 60]);
+            for length in [0, header - 1, header, whole + 1, 0xffff] {
+                assert_eq!(with(second, length, end), [50, 60]);
+            }
+            // The last pair is cut off.
+            assert_eq!(with(second, whole, end - 1), [50]);
+            for length in [0, header - 1, 0xffff] {
+                assert_eq!(with(first, length, end), []);
+            }
+            // The first one's pair stands behind its end.
+            assert!(!with(first, header, end).contains(&50));
         }
-        // Fewer subtables than the count says.
-        let mut table = table(false, &[(1, 0, pairs(&[]))]);
-        assert!(Kern::open(&table).unwrap().is_sound());
-        table[3] = 2;
-        assert!(!Kern::open(&table).unwrap().is_sound());
+        // Fewer subtables than the count says, and more.
+        let mut table = table(false, &[(1, 0, pairs(&[(1, 2, 50)])), (1, 0, pairs(&[]))]);
+        for (count, there) in [(1, &[50][..]), (2, &[50, 0]), (3, &[50, 0])] {
+            table[3] = count;
+            assert_eq!(values(&table), there);
+        }
     }
 
     #[test]
-    fn a_subtable_of_classes_is_sound_if_its_class_tables_and_array_are_there() {
-        let sound = |field: usize, at: u16| {
+    fn a_subtable_that_is_not_whole_takes_no_other_one_along() {
+        let is_there = |field: usize, at: u16| {
             let mut body = classes(26, 0);
             body[field..field + 2].copy_from_slice(&at.to_be_bytes());
-            subtable(&table(false, &[(1, 2, body)])).is_sound()
+            let ends = [1, 2].map(|value| (1, 0, pairs(&[(1, 2, value)])));
+            let [first, last] = ends;
+            let values = values(&table(false, &[first, (1, 2, body), last]));
+            assert_eq!((values[0], values[values.len() - 1]), (1, 2));
+            values.len() == 3
         };
         // The class tables are named at 2 and 4, the array at 6.
-        assert!(sound(2, 14) && sound(4, 20) && sound(6, 30));
-        assert!(!sound(2, 28) && !sound(4, 28) && !sound(6, 31));
+        assert!(is_there(2, 14) && is_there(4, 20) && is_there(6, 30));
+        assert!(!is_there(2, 28) && !is_there(4, 28) && !is_there(6, 31));
         // The count of the left one.
-        assert!(sound(10, 6) && !sound(10, 7));
+        assert!(is_there(10, 6) && !is_there(10, 7));
         // Of a format that isn't read, nothing is asked.
-        assert!(subtable(&table(false, &[(1, 3, vec![])])).is_sound());
+        assert_eq!(values(&table(false, &[(1, 3, vec![])])), [0]);
     }
 
     #[test]
@@ -383,7 +381,6 @@ pub(crate) mod tests {
                         let Ok(kern) = Kern::open(&table[..end]) else {
                             continue;
                         };
-                        kern.is_sound();
                         for subtable in kern.subtables().take(9) {
                             let firsts = subtable.firsts();
                             for (left, right) in [(0, 0), (1, 2), (4, 0), (0xffff, 0xffff)] {

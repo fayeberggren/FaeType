@@ -100,8 +100,8 @@ The order matters, as each row works on what the rows above it left:
 ## What is not there
 
 OpenType says what a sound table is, and not what becomes of a broken one. `F`:
-one rule holds for `GSUB`, `GPOS`, `GDEF`, `morx` and all that is in them. *What
-can't be read whole counts as not there, and nothing beside it changes.*
+one rule holds for `GSUB`, `GPOS`, `GDEF`, `kern`, `morx` and all that is in them.
+*What can't be read whole counts as not there, and nothing beside it changes.*
 
 A part is whole if its header lies within the table, and so does all that its own
 counts say it has. What it leads to by an offset is a part of its own. So damage
@@ -130,9 +130,6 @@ A part that is not there mostly counts like one whose offset is null:
 | Marks with their anchors, a list of anchors, an anchor | It is null (A8) |
 | A device table | It adds nothing |
 
-[`kern`](engine.md#11-the-kern-table) (Q7) has a check of its own, and counts
-whole or not at all.
-
 ## Limits
 
 They bound what a hostile font can cost, and are wide enough for heavy
@@ -145,7 +142,7 @@ are `F`.
 | Glyphs of a run | 400 for each character and 10.000 more | The same |
 | Nested lookups | 32 levels | The call does nothing, and the run goes on (N9) |
 | Syllable | 128 characters | It ends there, and the next one begins |
-| Bytes checked in `kern`, or checked and kept of `morx` | 44 for each byte of the table and 10.000 more | `kern` does not count, and of `morx` no further subtable |
+| Bytes checked and kept of `morx` | 44 for each byte of the table and 10.000 more | No further subtable of it counts |
 | Subtables that a recipe takes in from `GSUB` or `GPOS` | 1 for every 8 bytes of the table and 500 more, but 32.768 at most. No font is known to have more than 5.838 | A lookup past it does nothing |
 | Conditions asked of `FeatureVariations` | 1 for every 2 bytes of the table and 500 more | A record with more of them does not hold |
 
@@ -203,9 +200,9 @@ Here HarfBuzz's output is not the reference. A comment that begins with
 | The amounts of the [limits](#limits), and what counts as work | FæType's own | They follow from what this shaper costs |
 | Glyphs at the limit (W4, and [section 10](apple.md#10-the-budget) of `apple.md`) | None is lost | Text must not vanish |
 | A run that spends its budget (W5) | It may differ by what was shaped before | What a face keeps saves work, and the budget counts work |
-| [Damage](#what-is-not-there) in `GSUB`, `GPOS`, `GDEF` (T1, T2, T4) or `morx` (X1) | What can't be read whole is not there, and all beside it counts | One bad offset must not take a font's joins and marks |
+| [Damage](#what-is-not-there) in `GSUB`, `GPOS`, `GDEF` (T1, T2, T4), `kern` (Q7) or `morx` (X1) | What can't be read whole is not there, and all beside it counts | One bad offset must not take a font's joins and marks |
 | A lookup whose subtables have several types (T1) | Each extension is of the type that it names itself | It says so |
-| Number of subtables in `kern` and `morx` (Q7, X14) | It has no limit | The bytes checked bound the time, and what `morx` keeps |
+| Number of subtables in `kern` and `morx` (Q7, X14) | It has no limit | The length of `kern` bounds them, and those of `morx` the bytes checked and kept |
 | Places of Thai and Lao marks, 0F39 and 0FC6 [without `GPOS`](run.md#fallback-positions-of-marks) | Thai and Lao marks go by their script and `Indic_Positional_Category`, the other two by their class | Unicode says where they stand. A list of single characters is no rule |
 | Bounds of colour glyphs and of some CFF outlines, for the same and for [vertical origins](vertical.md#advances-and-origins) | Those of the outline | One measure for every glyph |
 | [Vertical origins](vertical.md#advances-and-origins) of a CFF font with `vmtx` and without `VORG` | `vmtx`'s bearing gives them | OpenType's page on `vmtx` says so |

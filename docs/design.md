@@ -932,7 +932,7 @@ machine.
 - Whatever a font or a text can make repeat is charged. An uncharged loop is a
   fault, and `tests/hostile/` looks for them with fonts built for it.
 - What is asked before a run begins has limits of its own: the bytes that the
-  check of `morx` or `kern` reads, however often it comes to the same ones, and the
+  check of `morx` reads, however often it comes to the same ones, and the
   subtables that a recipe takes in.
 - When the work is spent, no other lookup begins. A script's steps still run, as
   each goes through the row a fixed number of times, but arrange no other
@@ -994,7 +994,7 @@ origin the ascender, so a run passes its limit by one outline at most.
 A face keeps what shaping prepares from its first run on, for all its instances
 and all threads:
 
-- where its tables stand, and `morx` or `kern` checked if they serve it;
+- where its tables stand, and `morx` checked or `kern` indexed if they serve it;
 - the last 16 requests with their recipes, which hold the place, the type and the
   two outermost glyphs of every subtable that they come to;
 - what the runs of each recipe have learnt.
@@ -1002,8 +1002,8 @@ and all threads:
 Nothing of `GSUB`, `GPOS` and `GDEF` is read or checked in advance: a recipe costs
 O(lookups + subtables) of those that its features name, and a run reads the
 rules, coverages and values that its glyphs lead it to. Each is judged there, by
-[one rule](shaping/shaping.md#what-is-not-there). `morx` and `kern` are checked
-once before their first use. No lock is held while a run shapes.
+[one rule](shaping/shaping.md#what-is-not-there). `morx` is checked and `kern`
+indexed once, before their first use. No lock is held while a run shapes.
 
 **What runs learn.** What an entry does at a glyph mostly depends on this glyph
 and the next one alone. So the runs of one recipe at the same coordinates share
@@ -3889,9 +3889,9 @@ What FæType does when it cannot draw something as asked:
 | Malformed font or required table | The face is rejected, and logged once per file |
 | A required table that a broken subset still leaves readable | It is read as follows. A `loca` too short for `maxp`'s glyphs: the face has as many as it holds. A `loca` that ends a glyph before its start or past `glyf`: the glyph's data goes on to the end of `glyf`. An `indexToLocFormat` other than 0 and 1: 1. An FDSelect that names a font past FDArray: the last. A glyph outside FDSelect's ranges: the nearest range's font. A byte that CFF reserves in a DICT: skipped |
 | A font that [needs its bytecode](#fonts-that-need-their-bytecode) | Discovery leaves it out. Opened by its path, it draws its strokes where its records place them |
-| Malformed optional table (`kern`, colour, `MATH`, `BASE`, variations, vertical metrics) | The table is ignored for the face |
+| Malformed optional table (colour, `MATH`, `BASE`, variations, vertical metrics) | The table is ignored for the face |
 | Malformed `CFF ` or `CFF2` in a font with every required table | Discovery passes over the face. Opened by its path, the face has no outlines, which is logged once. Where only the Private DICT of one font within the table can't be read, only that font's glyphs draw as `.notdef`, and discovery passes over the face if the table has no other font |
-| Damage in `GSUB`, `GPOS`, `GDEF` or `morx` | What can't be read whole [is not there](shaping/shaping.md#what-is-not-there), and nothing beside it changes |
+| Damage in `GSUB`, `GPOS`, `GDEF`, `kern` or `morx` | What can't be read whole [is not there](shaping/shaping.md#what-is-not-there), and nothing beside it changes |
 | Stem hints dropped by validation | The glyph is fitted by outline analysis, or not fitted |
 | A run's [limit](shaping/shaping.md#limits) of glyphs or work reached | No further lookup applies, and each glyph stays as the lookups so far left it |
 | A character that no face has | `.notdef` of the primary face |

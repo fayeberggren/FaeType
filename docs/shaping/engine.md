@@ -506,15 +506,17 @@ coverage lists, whatever its class. What it is put on is its *seat* here.
     start of the *subtable*, as Apple's page has it, not from that of the array,
     as OpenType's page does. An offset before the array or past the table gives 0.
     So does a glyph that neither class table lists.
-- **Q7** `H` **Checks.** The bytes checked are [limited](shaping.md#limits)
-  (`F`), the number of subtables is not. The major version is 0, with OpenType's
-  header, or 1, with Apple's; any other counts as no table. These reject the
-  whole table:
-  - a length below that of the subtable's header, or one that reaches past the
-    table, *also in the last subtable*;
-  - a subtable whose data reach past its length. In the last subtable they may,
-    as far as the table goes, since pairs of more than 64 KiB overflow the
-    field.
+- **Q7** `F` **Damage.** [What can't be read whole counts as not
+  there](shaping.md#what-is-not-there), and the other subtables count. In
+  HarfBuzz one bad subtable takes the whole table.
+  - The major version is 0, with OpenType's header, or 1, with Apple's; any
+    other counts as no table (`H`).
+  - A length leads to the next subtable. One below that of the header, or one that
+    reaches past the table, leads nowhere: neither this subtable nor one behind
+    it is there.
+  - The last subtable's length counts for nothing. Its data reach as far as the
+    table goes, since pairs of more than 64 KiB overflow the field.
+  - A number of subtables that is too high takes in those that are there.
 - **Q8** `spec, H` **Across the line** (`kern`, "coverage"; Apple's `kern`,
   "General table information"). A value moves glyphs up. `H`: it is the shift of
   the *second* glyph against the first, not against the baseline. Each glyph
