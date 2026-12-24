@@ -235,6 +235,23 @@ mod tests {
     }
 
     #[test]
+    fn a_glyph_meets_every_subtable_that_begins_at_it() {
+        // One for each of 64 glyphs in turn, which a sieve tells apart.
+        let glyphs: String = ('@'..='\u{7F}').collect();
+        let begins = |at: usize| (&glyphs[at..=at], delta(1));
+        let subtables: Vec<_> = (0..64).map(begins).collect();
+        with(&[(1, 0, &subtables)], "a", &Work::of_run(1), |job| {
+            go_by(job, recipe(&[0], &[]));
+            for glyph in 64..128 {
+                let left = job.work.left();
+                let met = (job.recipe).that_may_begin(&job.recipe.entries[0], glyph, job.work);
+                assert!(met.map(|its| its.first).eq([glyph]), "{glyph}");
+                assert_eq!(left - job.work.left(), 64 / 8);
+            }
+        });
+    }
+
+    #[test]
     fn a_run_is_cut_before_its_first_steps_and_the_ranges_stand_between_them() {
         fn every(job: &mut Job) {
             assert_eq!(job.row[2].syllable, 1);
