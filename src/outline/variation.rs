@@ -113,8 +113,9 @@ impl Deltas {
     /// exclusive indices `ends`. It charges `work` for the points, which IUP
     /// may infer, and the listed deltas before their part is done, and for
     /// their runs, which it counts as it unpacks them. O(r + d) for r runs of
-    /// d deltas where the tuple lists every point; else O(r + l + c + p) for
-    /// l listed points, c contours, and the p points of those that hold one.
+    /// d deltas where the tuple lists every point; else O(r + l log c + p)
+    /// for l listed points and the p points of those of the c contours that
+    /// hold one.
     #[inline(always)]
     pub fn apply(
         &mut self,
@@ -141,7 +142,7 @@ impl Deltas {
     /// `packed` holds, and those they imply (OpenType, `gvar`, Inferred deltas
     /// for un-referenced point numbers): the points of a gap between two
     /// listed points of a contour, where the last comes before the first, take
-    /// theirs from these. O(l + c + p) as for [`Deltas::apply`].
+    /// theirs from these. O(l log c + p) as for [`Deltas::apply`].
     #[inline(never)]
     fn infer(&mut self, tuple: &Tuple, original: &[Point], ends: &[usize]) -> Result<()> {
         let Deltas {
@@ -167,32 +168,24 @@ impl Deltas {
             total[0][listed.point] += listed.delta[0];
             total[1][listed.point] += listed.delta[1];
         }
-        let (mut start, mut rest) = (0, listed.iter().peekable());
-        for &end in ends {
-            let contour = start..end;
-            start = end;
-            let Some(first) = rest.next_if(|first| first.point < end) else {
-                continue;
+        let (mut contour, mut rest) = (0, listed.iter().peekable());
+        while let Some(first) = rest.next() {
+            let before = |&end: &usize| end <= first.point;
+            if ends.get(contour).is_some_and(before) {
+                contour += 1 + ends[contour + 1..].partition_point(before);
+            }
+            // Past the last contour come the phantom points.
+            let Some(&end) = ends.get(contour) else {
+                break;
             };
+            let start = contour.checked_sub(1).map_or(0, |before| ends[before]);
             let mut last = first;
             while let Some(next) = rest.next_if(|next| next.point < end) {
                 infer(original, &mut total, last.point + 1..next.point, last, next);
                 last = next;
             }
-            infer(
-                original,
-                &mut total,
-                last.point + 1..contour.end,
-                last,
-                first,
-            );
-            infer(
-                original,
-                &mut total,
-                contour.start..first.point,
-                last,
-                first,
-            );
+            infer(original, &mut total, last.point + 1..end, last, first);
+            infer(original, &mut total, start..first.point, last, first);
         }
         Ok(())
     }
