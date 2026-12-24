@@ -1754,7 +1754,7 @@ fn atlas_font(name: &str, instance: &FaceInstance, style: &GlyphStyle, direct: &
     let mut report = Report::default();
     let mut cache = GlyphCache::new();
     let mut scratch = Scratch::default();
-    let create = &mut |_, kind| kind == Kind::Color;
+    let hold = &mut |_, kind, _: u32| kind == Kind::Color;
     let mut entries = Vec::new();
     cache.begin_frame();
     for glyph in 0..instance.face().glyph_count {
@@ -1768,7 +1768,7 @@ fn atlas_font(name: &str, instance: &FaceInstance, style: &GlyphStyle, direct: &
         };
         let what = format!("{name} glyph {glyph}");
         report.check(
-            match cache.glyph(instance, glyph, style, &mut scratch, create) {
+            match cache.glyph(instance, glyph, style, &mut scratch, hold) {
                 Drawn::Upload { slot, pixels }
                     if pixels == expected.0 && slot.origin == expected.1 =>
                 {
@@ -1784,7 +1784,7 @@ fn atlas_font(name: &str, instance: &FaceInstance, style: &GlyphStyle, direct: &
     let glyphs: Vec<u16> = entries.iter().map(|&(glyph, _)| glyph).collect();
     for (glyph, slot) in entries {
         report.check(
-            match cache.glyph(instance, glyph, style, &mut scratch, create) {
+            match cache.glyph(instance, glyph, style, &mut scratch, hold) {
                 Drawn::Entry(found)
                     if found == slot && cache.kind(slot.page.into()) == Kind::Color =>
                 {
@@ -1827,7 +1827,7 @@ fn atlas_font(name: &str, instance: &FaceInstance, style: &GlyphStyle, direct: &
             continue;
         }
         report.check(
-            match cache.glyph(instance, glyph, &large_style, &mut scratch, create) {
+            match cache.glyph(instance, glyph, &large_style, &mut scratch, hold) {
                 Drawn::Image(image) if image.pixels == expected.0 && image.origin == expected.1 => {
                     kept.push((glyph, image));
                     Ok(())
@@ -1848,7 +1848,7 @@ fn atlas_font(name: &str, instance: &FaceInstance, style: &GlyphStyle, direct: &
     cache.begin_frame();
     for (glyph, image) in kept {
         report.check(
-            match cache.glyph(instance, glyph, &large_style, &mut scratch, create) {
+            match cache.glyph(instance, glyph, &large_style, &mut scratch, hold) {
                 Drawn::Image(again) if Arc::ptr_eq(&again, &image) => Ok(()),
                 _ => Err(format!("{name} glyph {glyph} at 300 px not kept")),
             },

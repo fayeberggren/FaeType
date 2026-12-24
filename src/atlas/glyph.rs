@@ -23,7 +23,7 @@
 
 use std::sync::Arc;
 
-use super::{GlyphCache, Image, Key, Kind, Slot};
+use super::{GlyphCache, Hold, Image, Key, Kind, Slot};
 use crate::bitmap::{self, EmbeddedBitmap};
 use crate::color::{self, Rendered};
 use crate::face::{Face, FaceInstance, Scratch};
@@ -248,10 +248,10 @@ impl GlyphCache {
     /// entry when it fits one and an insertion gives it a slot; a picture or
     /// bitmap drawn is inserted for the caller to upload
     /// ([`Drawn::Upload`]), or, past [`crate::atlas::MAX_ENTRY`] a side or
-    /// with every page of its kind full and used this frame, given as an image and
-    /// kept within the image budget ([`Drawn::Image`]); an outline the
-    /// atlas lacks is reported ([`Drawn::Outline`]). `create` adds pages,
-    /// as for [`GlyphCache::insert`]. O(k + log n) for comparing the keys
+    /// without room in a page of its kind, given as an image and kept within
+    /// the image budget ([`Drawn::Image`]); an outline the atlas lacks is
+    /// reported ([`Drawn::Outline`]). `hold` says whether you have a page's
+    /// memory, as for [`GlyphCache::insert`]. O(k + log n) for comparing the keys
     /// of up to nine lookups among the entries, the images, of which n are
     /// kept, and the fallbacks, plus O(p) for copying a kept image's p
     /// pixels that the caller still holds when it moves into an entry;
@@ -263,7 +263,7 @@ impl GlyphCache {
         glyph: u16,
         style: &GlyphStyle,
         scratch: &mut Scratch,
-        create: &mut dyn FnMut(usize, Kind) -> bool,
+        hold: &mut Hold<'_>,
     ) -> Drawn {
         let face = instance.face();
         let formats = face.formats();
@@ -295,14 +295,14 @@ impl GlyphCache {
         if formats.color {
             for key in [color(false), color(true)] {
                 if let Some(image) = self.find_image(&key) {
-                    return self.kept(key, image, create);
+                    return self.kept(key, image, hold);
                 }
             }
         }
         let drawn = match self.fallback(&own) {
             Some(fallback) => fallback,
             None if formats.color => {
-                match self.color_glyph(instance, glyph, style, &own, scratch, create) {
+                match self.color_glyph(instance, glyph, style, &own, scratch, hold) {
                     Ok(picture) => return picture,
                     Err(fallback) => fallback,
                 }
@@ -310,8 +310,8 @@ impl GlyphCache {
             None => Some(glyph),
         };
         match drawn {
-            Some(drawn) if drawn == glyph => self.coverage(own, create),
-            Some(drawn) => self.coverage(coverage(drawn), create),
+            Some(drawn) if drawn == glyph => self.coverage(own, hold),
+            Some(drawn) => self.coverage(coverage(drawn), hold),
             None => Drawn::Nothing,
         }
     }
@@ -319,7 +319,7 @@ impl GlyphCache {
     /// The coverage of `key`, a [`Key::Glyph`]'s: its entry; its image kept
     /// beside the pages; its bitmap, where an `EBDT` strike replaces outlines; nothing when the cache remembers that it draws nothing; or
     /// its outline, which the atlas lacks. O(as for [`GlyphCache::glyph`]).
-    fn coverage(&mut self, key: Key, create: &mut dyn FnMut(usize, Kind) -> bool) -> Drawn {
+    fn coverage(&mut self, key: Key, hold: &mut Hold<'_>) -> Drawn {
         if let Some(slot) = self.find(&key) {
             return Drawn::Entry(slot);
         }
@@ -335,7 +335,7 @@ impl GlyphCache {
             unreachable!("coverage is a glyph's");
         };
         if let Some(image) = self.find_image(&key) {
-            return self.kept(key, image, create);
+            return self.kept(key, image, hold);
         }
         if *embedded {
             let ppem = (size / 4) as f32;
@@ -350,7 +350,7 @@ impl GlyphCache {
                     pixels: b.coverage,
                 };
                 let image = turn(image, *phase);
-                return self.place(key, image, create);
+                return self.place(key, image, hold);
             }
         }
         match self.fallback(&key) {
@@ -371,7 +371,7 @@ impl GlyphCache {
         style: &GlyphStyle,
         own: &Key,
         scratch: &mut Scratch,
-        create: &mut dyn FnMut(usize, Kind) -> bool,
+        hold: &mut Hold<'_>,
     ) -> Result<Drawn, Option<u16>> {
         #[cfg(test)]
         tests::RENDERS.with(|renders| renders.set(renders.get() + 1));
@@ -393,7 +393,7 @@ impl GlyphCache {
                     pixels: p.picture.pixels,
                 };
                 let key = style.color_key(instance, glyph, p.reads_foreground);
-                return Ok(self.place(key, turn(image, phase), create));
+                return Ok(self.place(key, turn(image, phase), hold));
             }
             Ok(Rendered::Bitmap(b)) => {
                 let image = Image {
@@ -404,7 +404,7 @@ impl GlyphCache {
                     pixels: b.pixels,
                 };
                 let key = style.color_key(instance, glyph, false);
-                return Ok(self.place(key, turn(image, phase), create));
+                return Ok(self.place(key, turn(image, phase), hold));
             }
             Ok(Rendered::Nothing) => None,
             Ok(Rendered::Notdef) => Some(0),
@@ -454,15 +454,15 @@ impl GlyphCache {
     /// that is refused `.notdef`'s coverage under `.notdef`'s key, as the
     /// entry or pixels the atlas has of it or drawn likewise, or nothing
     /// when that is refused too; the cache remembers either, so that
-    /// [`GlyphCache::glyph`] does not report that outline again. `create`
-    /// adds pages, as for [`GlyphCache::insert`]. O(as for
+    /// [`GlyphCache::glyph`] does not report that outline again. `hold` says
+    /// whether you have a page's memory, as for [`GlyphCache::insert`]. O(as for
     /// [`FaceInstance::raster`] and an insertion, and [`Scratch::fill`] for
     /// one that only the CPU draws).
     pub fn outline(
         &mut self,
         outline: &Outline,
         scratch: &mut Scratch,
-        create: &mut dyn FnMut(usize, Kind) -> bool,
+        hold: &mut Hold<'_>,
     ) -> Drawn {
         let Key::Glyph {
             instance,
@@ -490,8 +490,8 @@ impl GlyphCache {
             if let Key::Glyph { glyph, .. } = &mut notdef {
                 *glyph = 0;
             }
-            return match self.coverage(notdef, create) {
-                Drawn::Outline(notdef) => self.outline(&notdef, scratch, create),
+            return match self.coverage(notdef, hold) {
+                Drawn::Outline(notdef) => self.outline(&notdef, scratch, hold),
                 drawn => drawn,
             };
         };
@@ -512,9 +512,9 @@ impl GlyphCache {
                 origin,
                 pixels,
             };
-            return self.place(key, image, create);
+            return self.place(key, image, hold);
         }
-        match self.insert(key, kind, width, height, origin, create) {
+        match self.insert(key, kind, width, height, origin, hold) {
             Some(slot) => Drawn::Rasterise(slot),
             None => Drawn::Strips(raster),
         }
@@ -522,18 +522,12 @@ impl GlyphCache {
 
     /// `image`, kept beside the pages as `key`'s and found there: moved
     /// into a new entry for the caller to upload when it fits one and an
-    /// insertion gives it a slot, which may add a page through `create` or
-    /// clear the least recently used page this frame has not used, else
-    /// drawn as it is. O(as for an insertion, plus k + log n for no longer
+    /// insertion gives it a slot, which may add a page or clear the least
+    /// recently used one this frame has not used, else drawn as it is. O(as for an insertion, plus k + log n for no longer
     /// keeping it among n images, and p for copying its p pixels when the
     /// caller still holds it).
-    fn kept(
-        &mut self,
-        key: Key,
-        image: Arc<Image>,
-        create: &mut dyn FnMut(usize, Kind) -> bool,
-    ) -> Drawn {
-        let Some(slot) = self.enter(&key, &image, create) else {
+    fn kept(&mut self, key: Key, image: Arc<Image>, hold: &mut Hold<'_>) -> Drawn {
+        let Some(slot) = self.enter(&key, &image, hold) else {
             return Drawn::Image(image);
         };
         let (hash, _) = key.lookup(&self.seed);
@@ -546,16 +540,11 @@ impl GlyphCache {
     /// upload, or past [`crate::atlas::MAX_ENTRY`] a side or with no page of
     /// room as it is, kept beside the pages within the image budget; nothing for no
     /// pixels. O(as for an insertion, or for keeping an image).
-    fn place(
-        &mut self,
-        key: Key,
-        image: Image,
-        create: &mut dyn FnMut(usize, Kind) -> bool,
-    ) -> Drawn {
+    fn place(&mut self, key: Key, image: Image, hold: &mut Hold<'_>) -> Drawn {
         if image.width == 0 || image.height == 0 {
             return Drawn::Nothing;
         }
-        match self.enter(&key, &image, create) {
+        match self.enter(&key, &image, hold) {
             Some(slot) => Drawn::Upload {
                 slot,
                 pixels: image.pixels,
@@ -566,12 +555,7 @@ impl GlyphCache {
 
     /// A slot for `image` as `key`'s entry, when it fits one and an
     /// insertion gives it a slot. O(as for an insertion).
-    fn enter(
-        &mut self,
-        key: &Key,
-        image: &Image,
-        create: &mut dyn FnMut(usize, Kind) -> bool,
-    ) -> Option<Slot> {
+    fn enter(&mut self, key: &Key, image: &Image, hold: &mut Hold<'_>) -> Option<Slot> {
         let &Image {
             kind,
             width,
@@ -579,6 +563,6 @@ impl GlyphCache {
             origin,
             ..
         } = image;
-        self.insert(key.clone(), kind, width, height, origin, create)
+        self.insert(key.clone(), kind, width, height, origin, hold)
     }
 }

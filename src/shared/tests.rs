@@ -1365,7 +1365,14 @@ fn trusted_process() {
             }
         };
         atlas
-            .insert(key, Kind::Coverage, width, height, origin, &mut |_, _| true)
+            .insert(
+                key,
+                Kind::Coverage,
+                width,
+                height,
+                origin,
+                &mut |_, _, _| true,
+            )
             .unwrap();
     }
 }

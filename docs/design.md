@@ -2703,7 +2703,7 @@ the keys and slots. The caller owns the textures.
 | Part | Design |
 |---|---|
 | Pages | R8 pages for coverage and RGBA8 pages for colour, premultiplied (already multiplied by its opacity), 1.024 × 4.096 each. The caller needs to hold only the rows that entries take ([below](#atlas)) |
-| Budget | At most 8 R8 pages and 4 RGBA8 pages (96 MiB). A new page is allocated only when every page is full |
+| Budget | At most 8 R8 pages and 4 RGBA8 pages (96 MiB). A new page is allocated only when every page is full, or gets no more rows |
 | Packing | In shelves, rows of entries of one height class (multiples of 4 px). Each entry has a 1 px empty gutter around it, so bilinear sampling under a rotation or skew never reads a neighbour. Each class of a page fills one shelf at a time, and an entry goes into the first page whose shelf of its class has room for it, or that has rows for a new one. O(p) for the p pages of its kind |
 | Eviction | At the budget, the least recently used page is cleared whole. Entries used in the frame being built, looked up or under a [renewed lease](#atlas), are never evicted. After a frame that found every page used and no room, the next one clears a page as it starts, the one that was cleared the longest ago, so that a letter that stays in each page keeps none of them full. Where that makes too little room, it waits for twice as many frames before each next clear, until a frame has room or lacks it for another number of entries. The page's entries are found no longer from then on, and each later insertion takes two such entries out of the lookup table. So clearing a page costs O(p), and the table never holds more entries than the pages have held at once. Of n that it holds when a page is cleared, that page's are gone n insertions later, and with them their keys' hold on faces and documents |
 | Crowded lookup table | A key's hash picks a place in the lookup table, and the entry lies within 16 places from there. When entries crowd those places, the table forgets one. Its pixels stay until its page is cleared, and it is drawn again into a new slot |
@@ -2718,22 +2718,25 @@ it, and emoji at 20, 32, and 64 px fill 93 %.
 **Rows.** A whole R8 page is 4 MiB and a whole RGBA8 page 16 MiB, but most
 programs show few letters: English text at 16 px takes 92 KiB, and twelve emoji
 of 20 px take 96 KiB. Shelves fill a page from the top, so all below the last one
-is empty, and `GlyphCache::rows` says how many rows the shelves take. A caller
-can use that in three ways:
+is empty. Before a new shelf takes rows, the insertion asks the caller whether
+the page holds them (`atlas::Hold`). A new page is the same question, with the
+next index. A caller can answer in three ways:
 
-| The caller | What it does | What it holds |
+| The caller | What it does when it is asked | What it holds |
 |---|---|---|
-| Keeps pages in its own memory | Once an entry has its slot, and before it fills it, it adds rows of zeros to the page, up to `rows` | The rows that entries take |
-| Keeps pages as textures | It makes a page with 64 rows. Once a frame's entries have their slots, and before it fills them, it replaces a page that has too few rows by one twice as high, or more, clears that to zeros, and copies the old rows over | At most twice the rows that entries take, or 64 rows. All the copies of a page together are smaller than the page |
-| Wants textures of one size, as for a texture array | It makes each page whole | 4 or 16 MiB a page |
+| Keeps pages in its own memory | It makes the page as long as asked, new rows zeros | The rows that entries take |
+| Keeps pages as textures | It makes a page with 64 rows or more. It replaces a page that has too few by one twice as high, or more, all zeros. Before the frame's fills it copies the old rows over | At most twice the rows that entries take, or 64 rows. All the copies of a page together are smaller than the page |
+| Has a texture array | It says yes for each page that is a layer | 4 or 16 MiB a layer |
 
 No entry moves in any of them, so slots and [leases](#atlas) stay as they are. A
 caller that replaces a page's texture keeps its rectangles' corners in texels,
 which don't change, rather than as fractions of the page's height. A page that
-is cleared starts again without rows: the caller gives their memory back, or
-sets it to zeros. Where the device has no memory for a higher texture, the caller
-starts over with a new `GlyphCache`, as after the device was lost, which holds
-only what is on the screen.
+is cleared starts again without rows. The caller sets those it holds to zeros.
+
+A caller without the memory says no. The entry then goes into a new page, or
+into the least recently used one, if that gets its rows. That one is cleared
+only then. Otherwise the entry is drawn by itself, as when every page is full,
+and the next frame clears a page for it.
 
 A page is narrow and high because the shelf of a height class is often almost
 empty: in a page 2.048 px wide, the English text would take 152 KiB. Vulkan
@@ -3765,16 +3768,15 @@ dictionaries.
 `GlyphCache` manages the entry keys, packing, eviction, and the pages that a
 frame clears:
 
-- `glyph(instance, glyph, style, scratch, create)` draws a glyph in its face's
+- `glyph(instance, glyph, style, scratch, hold)` draws a glyph in its face's
   order of preference, and `outline` draws the outline that it reports. Each
   says what the caller fills with the scratch's figure, uploads, or draws
-  without an entry (`Drawn`). The caller batches the misses.
+  without an entry (`Drawn`). The caller batches the misses. `hold` is asked
+  whether a page holds the [rows](#atlas) that a new entry needs.
 - `mark`, `lease`, and `renew` let a caller draw a line again from the slots it
   has, without a look-up for each letter.
 - `find_image` and `insert_image` keep images beside the pages by key, within a
   budget.
-- `rows` says how many rows of a page its entries take, so that a caller need
-  hold no more.
 
 ## Failure modes
 
@@ -4163,17 +4165,21 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   after each one without. Pages in which only a letter that stays is still shown
   are cleared in their turn too. A picture and an EBDT bitmap kept while the
   pages were full move into entries, without a render, once a page has room.
+- **Atlas, refused rows:** an outline whose page gets no more rows draws on its
+  own, while others go on into the rows there are, and lies in an entry in the
+  next frame. No page is cleared for an entry that wouldn't get its rows there.
 - **Atlas, cleared pages:** over thousands of insertions of random sizes that
   clear pages again and again, a key finds the slot last given for it until
   that slot's page is cleared and nothing from then on, and no two entries of a
   page overlap. The lookup table holds no more entries than the pages have held.
 - **Atlas, leases:** over 200.000 random steps on two caches, whose marks nest
-  and overlap and whose frames renew and draw in any order, `renew` says yes
-  exactly until a page of the lease is cleared. Every slot under it then holds
-  what was drawn there, and no frame clears a page that it used. Real letters
-  under a lease keep the pixels that they were drawn with, beside letters of
-  another density that fill their page. Images, strips, letters without room,
-  marks of an earlier frame, and other caches give no lease.
+  and overlap, whose frames renew and draw in any order, and whose pages get
+  another number of rows in each frame, `renew` says yes exactly until a page of
+  the lease is cleared. Every slot under it then holds what was drawn there, and
+  no frame clears a page that it used. Every slot lies in the rows that its page
+  got. Real letters under a lease keep the pixels that they were drawn with,
+  beside letters of another density that fill their page. Images, strips, letters
+  without room, marks of an earlier frame, and other caches give no lease.
 - **Atlas, kept images:**
   - a 300 px picture renders once, counted by the renders, and later frames get
     the very image kept;

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::*;
-use crate::atlas::{MAX_ENTRY, PAGE_WIDTH, Slot};
+use crate::atlas::{MAX_ENTRY, PAGE_HEIGHT, PAGE_WIDTH, Slot};
 use crate::bitmap::tests::{cbdt_face, format17, sbix_face, small, solid, strikes, variable};
 use crate::color::tests::{P, colr, cpal, face as color_face, face_of, svg_table};
 use crate::outline::glyf::tests::simple_glyph;
@@ -61,8 +61,10 @@ fn bytes(kind: Kind) -> usize {
 struct Pages {
     atlas: GlyphCache,
     texels: Vec<Vec<u8>>,
-    /// The pages of each kind the device makes before it refuses.
+    /// The pages of each kind the device makes before it refuses, and the
+    /// rows it gives each.
     room: [usize; 2],
+    rows: u32,
     /// The pages cleared since the frame began.
     cleared: Vec<usize>,
     scratch: Scratch,
@@ -74,6 +76,7 @@ impl Pages {
             atlas: GlyphCache::new(),
             texels: Vec::new(),
             room,
+            rows: PAGE_HEIGHT,
             cleared: Vec::new(),
             scratch: Scratch::default(),
         }
@@ -89,39 +92,38 @@ impl Pages {
     /// [`GlyphCache::glyph`] and [`GlyphCache::outline`], and the pixels
     /// it shows, plus a page's texels for each page added or cleared).
     fn draw(&mut self, instance: &FaceInstance, glyph: u16, style: &GlyphStyle) -> Option<Shown> {
-        let room = self.room;
+        let (room, most) = (self.room, self.rows);
         let mut held = [0; 2];
         for page in 0..self.atlas.pages() {
             held[usize::from(self.atlas.kind(page) == Kind::Color)] += 1;
         }
-        let mut added = Vec::new();
-        let mut create = |index: usize, kind: Kind| {
-            let of = usize::from(kind == Kind::Color);
-            let fits = held[of] < room[of];
-            if fits {
-                held[of] += 1;
-                added.push(index);
+        // Each page has the rows it was last asked for, and no more.
+        let pages = &mut self.texels;
+        let mut hold = |index: usize, kind: Kind, rows: u32| {
+            if rows > most {
+                return false;
             }
-            fits
+            if index == pages.len() {
+                let of = usize::from(kind == Kind::Color);
+                if held[of] == room[of] {
+                    return false;
+                }
+                held[of] += 1;
+                pages.push(Vec::new());
+            }
+            pages[index].resize((rows * PAGE_WIDTH) as usize * bytes(kind), 0);
+            true
         };
         let atlas = &mut self.atlas;
-        let drawn = match atlas.glyph(instance, glyph, style, &mut self.scratch, &mut create) {
-            Drawn::Outline(outline) => atlas.outline(&outline, &mut self.scratch, &mut create),
+        let drawn = match atlas.glyph(instance, glyph, style, &mut self.scratch, &mut hold) {
+            Drawn::Outline(outline) => atlas.outline(&outline, &mut self.scratch, &mut hold),
             drawn => drawn,
         };
-        for index in added {
-            assert_eq!(index, self.texels.len());
-            self.texels.push(Vec::new());
-        }
         for &page in self.atlas.cleared() {
             if !self.cleared.contains(&page) {
-                self.texels[page].clear();
+                self.texels[page].fill(0);
                 self.cleared.push(page);
             }
-        }
-        for (page, texels) in self.texels.iter_mut().enumerate() {
-            let row = PAGE_WIDTH as usize * bytes(self.atlas.kind(page));
-            texels.resize(self.atlas.rows(page) as usize * row, 0);
         }
         match drawn {
             Drawn::Nothing => None,
@@ -650,7 +652,7 @@ fn colour_glyphs_fall_back_as_the_design_says() {
     let mut scratch = Scratch::default();
     let found = pages
         .atlas
-        .glyph(&face, 1, &style(40, 0), &mut scratch, &mut |_, _| true);
+        .glyph(&face, 1, &style(40, 0), &mut scratch, &mut |_, _, _| true);
     assert!(matches!(found, Drawn::Entry(slot) if Some(slot) == outline.slot));
     // At 300 px its outline draws as strips, each time from what the cache
     // remembers: an attempt at the picture would remember it twice.
@@ -679,7 +681,7 @@ fn colour_glyphs_fall_back_as_the_design_says() {
     for _ in 0..2 {
         let drawn = pages
             .atlas
-            .glyph(&face, 2, &style(80, 0), &mut scratch, &mut |_, _| true);
+            .glyph(&face, 2, &style(80, 0), &mut scratch, &mut |_, _, _| true);
         let Drawn::Outline(outline) = drawn else {
             panic!("{drawn:?}");
         };
@@ -802,11 +804,33 @@ fn eviction_keeps_the_entries_the_frame_drew() {
     assert_eq!(moved.pixels(), direct_color(&face, 1, &full).unwrap());
     assert_eq!(renders(), before);
     assert_eq!(pages.atlas.images.len(), 0);
-    let refuse = &mut |_, _| false;
+    let refuse = &mut |page, _, _| page < 2;
     let drawn = pages
         .atlas
         .glyph(&face, 1, &colour[0].0, &mut Scratch::default(), refuse);
     assert!(matches!(drawn, Drawn::Upload { slot, .. } if slot.page == page));
+}
+
+/// An outline whose page can't have the rows for it draws as strips, while one
+/// that needs none goes on into the page. The next frame clears the page, and
+/// the outline lies in it.
+#[test]
+fn an_outline_without_rows_draws_as_strips_until_the_page_has_room() {
+    let latin = FaceInstance::new(crate::test_fonts::bundled()[3].clone(), &[]);
+    let [h, e] = ['H', 'E'].map(|c| latin.glyph(c).unwrap());
+    let [small, large] = [style(160, 0), style(200, 0)];
+    let direct = direct_outline(&latin, h, &large).unwrap();
+    let mut pages = Pages::new([1, 0]);
+    pages.rows = 64;
+    pages.begin_frame();
+    assert!(pages.draw(&latin, h, &small).unwrap().slot.is_some());
+    assert_eq!(pages.draw(&latin, h, &large).unwrap(), direct);
+    assert!(pages.draw(&latin, e, &small).unwrap().slot.is_some());
+    pages.begin_frame();
+    assert_eq!(pages.atlas.cleared(), [0]);
+    let entry = pages.draw(&latin, h, &large).unwrap();
+    assert!(entry.slot.is_some());
+    assert_eq!(entry.pixels(), direct);
 }
 
 /// The image `glyph` of `instance` draws as in `style` through `atlas`, and
@@ -824,7 +848,7 @@ fn image(
         glyph,
         style,
         &mut Scratch::default(),
-        &mut |_, _| true,
+        &mut |_, _, _| true,
     );
     let Drawn::Image(image) = drawn else {
         panic!("glyph {glyph} draws no image");
@@ -908,7 +932,9 @@ fn ebdt_bitmaps_without_a_page_are_kept_as_images() {
     let mut atlas = GlyphCache::new();
     let style = style(48, 0);
     let draw = |atlas: &mut GlyphCache, room: bool| {
-        atlas.glyph(&face, 2, &style, &mut Scratch::default(), &mut |_, _| room)
+        atlas.glyph(&face, 2, &style, &mut Scratch::default(), &mut |_, _, _| {
+            room
+        })
     };
     atlas.begin_frame();
     let Drawn::Image(first) = draw(&mut atlas, false) else {
@@ -969,7 +995,7 @@ fn an_outline_whose_union_takes_too_long_is_uploaded_or_kept_as_an_image() {
         assert!(frame > 0 || pages.scratch.figure().shape().is_large());
         assert_eq!(pages.atlas.images.len(), 1);
     }
-    let refuse = &mut |_, _| false;
+    let refuse = &mut |_, _, _| false;
     let scratch = &mut Scratch::default();
     let drawn = pages.atlas.glyph(&face, 1, &large, scratch, refuse);
     assert!(matches!(drawn, Drawn::Image(_)));

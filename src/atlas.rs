@@ -14,10 +14,11 @@
 //! of 4 px, left to right, with an empty pixel around each, so bilinear
 //! sampling under a rotation never reads a neighbor.
 //! A page of a kind is added only when no page of that kind has room, up
-//! to the kind's budget; past it, the least recently used page that the
-//! frame being built has not used is cleared whole. Its entries are found
-//! no longer from then on, and each later insertion removes two of them
-//! from the table, so clearing a page costs no frame a pass over them.
+//! to the kind's budget and the caller's memory ([`Hold`]); past it, the
+//! least recently used page that the frame being built has not used is
+//! cleared whole. Its entries are found no longer from then on, and each
+//! later insertion removes two of them from the table, so clearing a page
+//! costs no frame a pass over them.
 //! A caller holds a key, whose entry is filled again when it was dropped,
 //! or what it made of the slots of a whole line under a [`Lease`], which
 //! lapses when one of their pages is cleared; so nothing is drawn stale. On
@@ -53,7 +54,7 @@ pub use images::{IMAGE_BUDGET, IMAGE_OVERHEAD, Image};
 
 /// A page's sides in pixels: as many rows as Vulkan promises an image, and
 /// so few columns that a shelf with few entries takes little.
-/// [`GlyphCache::rows`] says how many of the rows you need to hold.
+/// An insertion asks through [`Hold`] for the rows that you need to hold.
 pub const PAGE_WIDTH: u32 = 1024;
 pub const PAGE_HEIGHT: u32 = 4096;
 
@@ -418,9 +419,8 @@ struct Page {
     /// When it was added or last cleared, by the same count, which differs
     /// each time, as a page used in a frame is not cleared in it.
     cleared: u64,
-    /// How many times it was cleared, each time of entries, as only a page
-    /// without room is: it wraps no sooner than all of them have left the
-    /// table ([`GlyphCache::sweep`]).
+    /// How many times it was cleared, each time of entries: it wraps no sooner
+    /// than all of them have left the table ([`GlyphCache::sweep`]).
     fills: u32,
     /// The hash of each entry placed since it was last cleared.
     hashes: Vec<u64>,
@@ -444,25 +444,46 @@ impl Page {
 
     /// The corner of room for `width` × `height` pixels with their gutter:
     /// on the shelf their class fills, else on a new one below the others,
-    /// which leaves the old one's end empty, less than the entry's width.
-    /// O(1).
-    fn allocate(&mut self, width: u32, height: u32) -> Option<[u16; 2]> {
+    /// which leaves the old one's end empty, less than the entry's width, if
+    /// `hold` has the rows down to its end. O(1).
+    fn allocate(
+        &mut self,
+        width: u32,
+        height: u32,
+        hold: impl FnOnce(u32) -> bool,
+    ) -> Option<[u16; 2]> {
         let wide = width + 2 * GUTTER;
         let class = (height + 2 * GUTTER).div_ceil(CLASS);
         let shelf = &mut self.shelves[class as usize - 1];
         if u32::from(shelf.x) + wide > PAGE_WIDTH {
-            let tall = class * CLASS;
-            if u32::from(self.top) + tall > PAGE_HEIGHT {
+            let rows = u32::from(self.top) + class * CLASS;
+            if rows > PAGE_HEIGHT || !hold(rows) {
                 return None;
             }
             *shelf = Shelf { y: self.top, x: 0 };
-            self.top += tall as u16;
+            self.top = rows as u16;
         }
         let corner = [shelf.x, shelf.y].map(|at| at + GUTTER as u16);
         shelf.x += wide as u16;
         Some(corner)
     }
 }
+
+/// How an insertion asks you for memory: whether the page of this index and
+/// kind holds this many rows from its top, for an entry that is placed there if
+/// you say yes. The page after the last ([`GlyphCache::pages`]) is a new one.
+///
+/// You may add the rows as you are asked, in a texture twice as high, say, or
+/// make a page of all [`PAGE_HEIGHT`] at once. Until the page is cleared, a
+/// question asks for more of its rows than you have said yes to, and no entry
+/// moves. Every texel of a new row is zero, as those of a cleared page are: you
+/// fill an entry's pixels, never its gutter. The insertion that asks may also
+/// clear the page, which [`GlyphCache::cleared`] says afterwards.
+///
+/// Say no where you have no memory for them, or no layer in a texture array.
+/// Another page then takes the entry, or none, and you draw it by itself. The
+/// next entry that needs the rows asks again.
+pub type Hold<'a> = dyn FnMut(usize, Kind, u32) -> bool + 'a;
 
 /// Atlas management: the entries, the pages they lie in, and the pages the
 /// frame being built clears before it writes into them.
@@ -532,8 +553,10 @@ impl GlyphCache {
             *before = without;
             if without > 0 {
                 *frames += 1;
-                if clears(*frames) {
-                    self.evict(kind, |page| page.cleared);
+                if clears(*frames)
+                    && let Some(index) = self.oldest(kind, |page| page.cleared)
+                {
+                    self.start(index, Page::new(kind, self.now));
                 }
             }
         }
@@ -569,7 +592,7 @@ impl GlyphCache {
     ///             // Here you also have a new slot's pixels uploaded, and draw a
     ///             // picture that got none by itself.
     ///             let slot = cache.find(&key).or_else(|| {
-    ///                 cache.insert(key, Kind::Color, 16, 16, [0, 0], &mut |_, _| true)
+    ///                 cache.insert(key, Kind::Color, 16, 16, [0, 0], &mut |_, _, _| true)
     ///             });
     ///             line.drawn.extend(slot);
     ///         }
@@ -650,17 +673,6 @@ impl GlyphCache {
         self.pages.len()
     }
 
-    /// How many rows of `page`, from the top, its entries and their gutters
-    /// take. Read it once your new entries have their slots, before you fill
-    /// them. Until the page is cleared, the number only grows, up to
-    /// [`PAGE_HEIGHT`], and no entry moves. So you can make the page with few
-    /// rows and add empty ones below them, in a texture twice as high, say, or
-    /// make it whole at once. Every texel of an empty row is zero, as those of
-    /// a cleared page are: you fill an entry's pixels, never its gutter.
-    pub fn rows(&self, page: usize) -> u32 {
-        self.pages[page].top.into()
-    }
-
     /// The slot of `key`'s entry, its page marked used by this frame;
     /// `None` without one, or once its page was cleared of it. O(k) for
     /// comparing the key with each of the boundedly many entries of its
@@ -718,15 +730,13 @@ impl GlyphCache {
 
     /// A slot of `width` × `height` pixels, at most [`MAX_ENTRY`] a side,
     /// starting `origin` pixels from where it is drawn, for `key`'s new
-    /// entry in a page of `kind`: in a page with room, else
-    /// in a page added through `create`, which makes the page's GPU side
-    /// and says whether it could, while the kind is within its budget, else
-    /// in the least recently used page of the kind the frame has not used,
-    /// cleared; `None` for larger sides, or when every page of the kind is
-    /// full and used by this frame. An entry of `key` already held is
-    /// replaced. An entry that
-    /// the lookup table drops for another of its home (`crate::lookup`) is
-    /// a miss from then on, its pixels unused until its page is cleared.
+    /// entry in a page of `kind`: in a page with room, else in a new page
+    /// while the kind is within its budget, else in the least recently used
+    /// page of the kind the frame has not used, cleared, each only if `hold`
+    /// has the rows that it takes; `None` for larger sides, or when none of
+    /// them has room. An entry of `key` already held is replaced. An entry
+    /// that the lookup table drops for another of its home (`crate::lookup`)
+    /// is a miss from then on, its pixels unused until its page is cleared.
     /// O(p + k) for the p pages, at most [`COVERAGE_PAGES`] and
     /// [`COLOR_PAGES`], and for comparing the key with each of the
     /// boundedly many entries of its hash, amortised over the doubling of
@@ -739,7 +749,7 @@ impl GlyphCache {
         width: u32,
         height: u32,
         origin: [i32; 2],
-        create: &mut dyn FnMut(usize, Kind) -> bool,
+        hold: &mut Hold<'_>,
     ) -> Option<Slot> {
         let now = self.now;
         if width.max(height) > MAX_ENTRY {
@@ -751,17 +761,23 @@ impl GlyphCache {
             .iter_mut()
             .enumerate()
             .filter(|(_, page)| page.kind == kind)
-            .find_map(|(index, page)| Some((index, page.allocate(width, height)?)));
+            .find_map(|(index, page)| {
+                let corner = page.allocate(width, height, |rows| hold(index, kind, rows))?;
+                Some((index, corner))
+            });
         let placed = placed.or_else(|| {
+            let mut page = Page::new(kind, now);
+            let mut place = |index| {
+                let corner = page.allocate(width, height, |rows| hold(index, kind, rows))?;
+                Some((index, corner))
+            };
             let count = self.pages.iter().filter(|page| page.kind == kind).count();
-            let mut index = self.pages.len();
-            if count < kind.budget() && create(index, kind) {
-                self.pages.push(Page::new(kind, now));
-                self.cleared.push(index);
-            } else {
-                index = self.evict(kind, |page| page.used)?;
-            }
-            Some((index, self.pages[index].allocate(width, height)?))
+            let new = (count < kind.budget()).then_some(self.pages.len());
+            let placed = new
+                .and_then(&mut place)
+                .or_else(|| place(self.oldest(kind, |page| page.used)?))?;
+            self.start(placed.0, page);
+            Some(placed)
         });
         let Some((page, [x, y])) = placed else {
             self.outside = now;
@@ -804,26 +820,27 @@ impl GlyphCache {
         Some(slot)
     }
 
-    /// Clears the page of `kind` whose `last` is the earliest among those the
-    /// frame has not used, and returns it. Its entries stay in the table, not
-    /// found, until [`GlyphCache::sweep`] removes them. O(p) for the p pages.
-    fn evict(&mut self, kind: Kind, last: fn(&Page) -> u64) -> Option<usize> {
-        let frame = self.frame;
-        let index = self
-            .pages
-            .iter()
-            .enumerate()
-            .filter(|(_, page)| page.kind == kind && page.used < frame)
-            .min_by_key(|(_, page)| last(page))
-            .map(|(index, _)| index)?;
-        let page = &mut self.pages[index];
-        self.stale.push(std::mem::take(&mut page.hashes));
-        *page = Page {
-            fills: page.fills.wrapping_add(1),
-            ..Page::new(kind, self.now)
-        };
-        self.cleared.push(index);
+    /// The page of `kind` whose `last` is the earliest among those that have
+    /// entries, none used by the frame. O(p) for the p pages.
+    fn oldest(&self, kind: Kind, last: fn(&Page) -> u64) -> Option<usize> {
+        let pages = self.pages.iter().enumerate().filter(|(_, page)| {
+            page.kind == kind && page.used < self.frame && !page.hashes.is_empty()
+        });
+        let (index, _) = pages.min_by_key(|(_, page)| last(page))?;
         Some(index)
+    }
+
+    /// Puts `page`, which the frame clears, after the last, or in place of page
+    /// `index`. The entries of that one stay in the table, not found, until
+    /// [`GlyphCache::sweep`] removes them. O(1), amortised.
+    fn start(&mut self, index: usize, mut page: Page) {
+        if let Some(old) = self.pages.get_mut(index) {
+            page.fills = old.fills.wrapping_add(1);
+            self.stale.push(std::mem::replace(old, page).hashes);
+        } else {
+            self.pages.push(page);
+        }
+        self.cleared.push(index);
     }
 
     /// Takes two hashes of cleared pages' entries, if any are left, and
@@ -878,7 +895,7 @@ mod tests {
         width: u32,
         height: u32,
     ) -> Option<Slot> {
-        cache.insert(key, kind, width, height, [0, 0], &mut |_, _| true)
+        cache.insert(key, kind, width, height, [0, 0], &mut |_, _, _| true)
     }
 
     #[test]
@@ -908,14 +925,14 @@ mod tests {
         assert_eq!((last.x, last.y), (829, 1));
         let next = insert(&mut cache, picture(5), Kind::Color, 1, 10).unwrap();
         assert_eq!((next.x, next.y), (1, 29));
-        assert_eq!(cache.rows(0), 40);
+        assert_eq!(cache.pages[0].top, 40);
         // So does one that would pass the last column by one.
         for id in 20..23 {
             insert(&mut cache, picture(id), Kind::Color, MAX_ENTRY, 20).unwrap();
         }
         let wide = PAGE_WIDTH - 774 - 1;
         let over = insert(&mut cache, picture(23), Kind::Color, wide, 20).unwrap();
-        assert_eq!((over.x, over.y, cache.rows(0)), (1, 65, 88));
+        assert_eq!((over.x, over.y, cache.pages[0].top), (1, 65, 88));
         assert_eq!(cache.find(&picture(2)), Some(b));
         assert_eq!(cache.cleared(), [0]);
     }
@@ -1016,7 +1033,7 @@ mod tests {
         }
         // Within the budget, but the device refuses the page: the full
         // page is used this frame, so nothing fits.
-        let refuse = &mut |_, _| false;
+        let refuse = &mut |page, _, _| page == 0;
         assert!(
             cache
                 .insert(picture(LARGE), Kind::Coverage, 256, 256, [0, 0], refuse)
@@ -1068,7 +1085,8 @@ mod tests {
         let again = insert(&mut cache, dropped.clone(), Kind::Coverage, 16, 16).unwrap();
         assert_eq!(again.page, 1);
         cache.begin_frame();
-        assert_eq!(cache.evict(Kind::Color, |page| page.used), Some(0));
+        assert_eq!(cache.oldest(Kind::Color, |page| page.used), Some(0));
+        cache.start(0, Page::new(Kind::Color, cache.now));
         while !cache.stale.is_empty() {
             cache.sweep();
         }
@@ -1160,7 +1178,7 @@ mod tests {
         let mut cache = GlyphCache::new();
         // One page, of 32 × 128 entries of 30 px or LARGE of 256 px.
         let insert = |cache: &mut GlyphCache, id, side| {
-            let one = &mut |page, _| page == 0;
+            let one = &mut |page, _, _| page == 0;
             cache.insert(picture(id), Kind::Color, side, side, [0, 0], one)
         };
         cache.begin_frame();
@@ -1216,7 +1234,7 @@ mod tests {
             cache.begin_frame();
             for &page in cache.cleared() {
                 held.retain(|_, slot| usize::from(slot.page) != page);
-                owners[page].clear();
+                owners[page].fill(u64::MAX);
                 clears += 1;
             }
             for _ in 0..8 {
@@ -1234,7 +1252,11 @@ mod tests {
                     sides[0],
                     sides[1],
                     [0, 0],
-                    &mut |_, _| true,
+                    &mut |page, _, rows| {
+                        owners.resize_with(owners.len().max(page + 1), Vec::new);
+                        owners[page].resize((PAGE_WIDTH * rows / 4) as usize, u64::MAX);
+                        true
+                    },
                 );
                 let Some(slot) = slot else {
                     assert!(cache.pages.iter().all(|page| page.used >= cache.frame));
@@ -1243,13 +1265,10 @@ mod tests {
                 };
                 if let Some(&page) = cache.cleared().get(before) {
                     held.retain(|_, slot| usize::from(slot.page) != page);
-                    owners.resize_with(cache.pages(), Vec::new);
-                    owners[page].clear();
+                    owners[page].fill(u64::MAX);
                     clears += 1;
                 }
-                let rows = cache.rows(slot.page.into());
                 let owners = &mut owners[usize::from(slot.page)];
-                owners.resize((PAGE_WIDTH * rows / 4) as usize, u64::MAX);
                 for y in (slot.y - 1..slot.y + slot.height + 1).step_by(2) {
                     for x in (slot.x - 1..slot.x + slot.width + 1).step_by(2) {
                         let at = usize::from(y / 2) * PAGE_WIDTH as usize / 2 + usize::from(x / 2);
@@ -1536,6 +1555,9 @@ mod tests {
         clears: [u32; COVERAGE_PAGES + COLOR_PAGES],
         /// How many of the pages that the frame clears it has cleared.
         wiped: usize,
+        /// The rows that each page was last given, and the most that one gets.
+        rows: [u32; COVERAGE_PAGES + COLOR_PAGES],
+        most: u32,
         /// What the frame drew: an entry's picture and slot, or `None` for what
         /// lies in no page.
         drawn: Vec<Option<(u64, Slot)>>,
@@ -1559,14 +1581,22 @@ mod tests {
 
         fn draw(&mut self, id: u64) {
             let kind = [Kind::Coverage, Kind::Color][usize::from(id.is_multiple_of(3))];
-            let pages = (0..self.cache.pages()).filter(|&page| self.cache.kind(page) == kind);
+            let count = self.cache.pages();
+            let pages = (0..count).filter(|&page| self.cache.kind(page) == kind);
             let room = pages.count() < 2;
             let slot = self.cache.find(&picture(id)).or_else(|| {
-                let slot = self
-                    .cache
-                    .insert(picture(id), kind, 256, 256, [0, 0], &mut |_, _| room);
+                let hold = &mut |page: usize, _, rows| {
+                    let yes = (page < count || room) && rows <= self.most;
+                    if yes {
+                        self.rows[page] = rows;
+                    }
+                    yes
+                };
+                let slot = (self.cache).insert(picture(id), kind, 256, 256, [0, 0], hold);
                 self.wipe();
                 let slot = slot?;
+                let end = u32::from(slot.y + slot.height) + GUTTER;
+                assert!(end <= self.rows[usize::from(slot.page)]);
                 let before = self.texels.insert([slot.page, slot.x, slot.y], id);
                 assert_eq!(before, None);
                 Some(slot)
@@ -1586,7 +1616,8 @@ mod tests {
     /// order over two caches: `lease` gives one exactly when all drawn since a
     /// mark of the frame has a slot, and `renew` says yes exactly until one of
     /// the lease's pages is cleared. Each slot under it then holds what was drawn
-    /// there, and no frame clears a page that it used.
+    /// there, and no frame clears a page that it used. In each frame pages may
+    /// grow to another number of rows, and slots lie in those they were given.
     #[test]
     fn a_lease_lasts_until_a_page_of_its_slots_is_cleared() {
         let mut state = 7u64;
@@ -1607,6 +1638,7 @@ mod tests {
                     one.frame += 1;
                     one.drawn.clear();
                     one.wiped = 0;
+                    one.most = below(PAGE_HEIGHT as usize) as u32;
                     one.wipe();
                 }
                 1 | 2 => {
@@ -1668,10 +1700,10 @@ mod tests {
         // LARGE entries fill the one page that the device gives.
         let mut cache = GlyphCache::new();
         let draw = |cache: &mut GlyphCache, id: u64| {
-            let mut create = |index, _| index == 0;
+            let mut one = |index, _, _| index == 0;
             cache
                 .find(&picture(id))
-                .or_else(|| cache.insert(picture(id), Kind::Color, 256, 256, [0, 0], &mut create))
+                .or_else(|| cache.insert(picture(id), Kind::Color, 256, 256, [0, 0], &mut one))
         };
         cache.begin_frame();
         assert!((0..LARGE).all(|id| draw(&mut cache, id).is_some()));
@@ -1705,7 +1737,7 @@ mod tests {
             let (mut new, mut without) = (0, 0);
             for id in ids {
                 if cache.find(&picture(id)).is_none() {
-                    let one = &mut |index, _| index == 0;
+                    let one = &mut |index, _, _| index == 0;
                     match cache.insert(picture(id), Kind::Color, 256, 256, [0, 0], one) {
                         Some(_) => new += 1,
                         None => without += 1,
@@ -1724,13 +1756,43 @@ mod tests {
         assert!(long.map(|(new, _)| new).sum::<u32>() <= LARGE as u32 * 51);
     }
 
+    /// Rows are asked for in the pages there are, in a new one, and in the one
+    /// used least recently, which is cleared only if it gets them. A page
+    /// without entries isn't cleared again.
+    #[test]
+    fn clears_no_page_that_gets_too_few_rows() {
+        let mut cache = GlyphCache::new();
+        let mut asked = Vec::new();
+        let mut draw = |cache: &mut GlyphCache, id, height| {
+            cache.begin_frame();
+            let hold = &mut |page, _, rows| {
+                asked.push((page, rows));
+                page == 0 && rows <= 100
+            };
+            let slot = cache.insert(picture(id), Kind::Color, 8, height, [0, 0], hold);
+            (slot.is_some(), cache.cleared().to_vec())
+        };
+        assert_eq!(draw(&mut cache, 1, 58), (true, vec![0]));
+        assert_eq!(draw(&mut cache, 2, 118), (false, vec![]));
+        assert!(cache.find(&picture(1)).is_some());
+        for _ in 0..3 {
+            assert_eq!(draw(&mut cache, 2, 118), (false, vec![0]));
+        }
+        assert_eq!(draw(&mut cache, 3, 98), (true, vec![0]));
+        let new = [(0, 120), (1, 120)];
+        let mut all = vec![(0, 60), (0, 180), (1, 120), (0, 120)];
+        all.extend([new, new, new].concat());
+        all.push((0, 100));
+        assert_eq!(asked, all);
+    }
+
     /// A frame that lacks room for a letter asks for a page of the letter's
     /// kind, though it adds one of the other.
     #[test]
     fn a_page_of_one_kind_makes_no_room_for_the_other() {
         let mut cache = GlyphCache::new();
         let letter = |cache: &mut GlyphCache, id: u64| {
-            let mut one = |index, _| index == 0;
+            let mut one = |index, _, _| index == 0;
             cache.insert(picture(id), Kind::Coverage, 256, 256, [0, 0], &mut one)
         };
         cache.begin_frame();

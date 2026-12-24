@@ -271,7 +271,7 @@ pub fn atlas_hit(data: &Path, counter: &Counter) -> Result<Measured, String> {
                         12,
                         16,
                         [0, -12],
-                        &mut |_, _| true,
+                        &mut |_, _, _| true,
                     )
                     .ok_or("the atlas refused an entry")?;
             }
@@ -310,7 +310,7 @@ pub fn atlas_kept(_: &Path, counter: &Counter) -> Result<Measured, String> {
             let key = Key::Picture(id);
             if cache.find(&key).is_none() {
                 cache
-                    .insert(key, kind, 12, 16, [0, -12], &mut |_, _| true)
+                    .insert(key, kind, 12, 16, [0, -12], &mut |_, _, _| true)
                     .ok_or("the atlas refused an entry")?;
             }
         }
