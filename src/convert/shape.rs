@@ -160,6 +160,9 @@ impl Shape {
         let mut key = 0u64;
         let mut add = |value: u64| {
             key = (key.rotate_left(29) ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            // Small numbers differ in high bits alone, and a product takes these no
+            // lower, where the next number could make up for them.
+            key ^= key >> 32;
         };
         self.regions
             .iter()
@@ -722,6 +725,7 @@ pub mod tests {
     use super::super::variations;
     use super::*;
     use crate::tables::glyf::Packed;
+    use std::collections::HashSet;
 
     #[test]
     fn each_peak_makes_good_what_the_others_left() {
@@ -754,6 +758,18 @@ pub mod tests {
             wholes,
             [[[10, -10]], [[1, 0]], [[1, -1]], [[0, 1]], [[0, 0]]]
         );
+    }
+
+    #[test]
+    fn contours_that_differ_in_two_numbers_have_other_keys() {
+        let verbs = [&[Verb::Move][..], &[Verb::Line; 7]].concat();
+        let mut keys = HashSet::new();
+        for [x, y] in (0..100).flat_map(|x| (0..100).map(move |y| [450 + x, 108 + y])) {
+            let points = [[0, 0], [74, 3], [296, 12], [666, 27], [484, 48]];
+            let points = points.into_iter().chain([[x, 75], [564, y], [126, 147]]);
+            let points = points.map(|point| point.map(f64::from)).collect();
+            assert!(keys.insert(Shape::default().key(&verbs, &[points], 1.0)));
+        }
     }
 
     #[test]
