@@ -3,7 +3,7 @@
 // lists them.
 
 /// The tags that `LANGUAGES` names.
-pub(super) static TAGS: [[u8; 4]; 460] = [
+pub(crate) static TAGS: [[u8; 4]; 460] = [
 *b"ABA ", *b"ABK ", *b"ACR ", *b"ACY ", *b"AFK ", *b"AFR ", *b"AGW ", *b"AKA ", *b"AKB ", *b"ALS ",
 *b"ALT ", *b"AMH ", *b"ARA ", *b"ARG ", *b"ARI ", *b"ARK ", *b"ASM ", *b"ATH ", *b"AVR ", *b"AYM ",
 *b"AZB ", *b"AZE ", *b"BAD ", *b"BAD0", *b"BAG ", *b"BAL ", *b"BAU ", *b"BBC ", *b"BBR ", *b"BCH ",
@@ -55,7 +55,7 @@ pub(super) static TAGS: [[u8; 4]; 460] = [
 /// The tags of a language as places in `TAGS`, the best first, sorted by its
 /// code. A place past the end stands for no tag. Here and below a name is a
 /// number, five bits for each letter and 27 for a hyphen.
-pub(super) static LANGUAGES: [(u16, u16); 1397] = [
+pub(crate) static LANGUAGES: [(u16, u16); 1397] = [
 (33, 5), (34, 1), (38, 4), (43, 7), (45, 11), (46, 13), (50, 12), (51, 16), (54, 18), (57, 19),
 (58, 21), (65, 49), (69, 30), (71, 33), (73, 37), (73, 74), (77, 43), (78, 31), (79, 411), (82, 46),
 (83, 45), (97, 59), (101, 63), (104, 62), (111, 73), (114, 75), (115, 79), (117, 78), (118, 70),
@@ -250,7 +250,7 @@ pub(super) static LANGUAGES: [(u16, u16); 1397] = [
 
 /// The tags that BCP 47 calls grandfathered, sorted, and the language that each
 /// counts as.
-pub(super) static GRANDFATHERED: [(u64, u16); 26] = [
+pub(crate) static GRANDFATHERED: [(u64, u16); 26] = [
 (10323369, 1449), (10324430, 2510), (10330155, 8235), (10334904, 386), (10339054, 17134),
 (10342447, 20527), (10342457, 20537), (10343029, 21109), (486377963, 450), (486390574, 462),
 (881702190, 840), (10583587055, 9), (338700207439, 470), (902857146165, 3502), (902857534817, 8235),

@@ -4,7 +4,6 @@
 //! one value.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt::Write;
 
 use crate::trie;
 use crate::ucd::{self, CODE_POINTS, Ucd};
@@ -26,7 +25,7 @@ const FLAGS: [(&str, &str); 5] = [
     ("SINGLE", "It maps to one character, which may map further."),
     (
         "WHOLE",
-        "Its characters are in NFC, none is a mark, and the last starts no composite\n/// unless it is the only one.",
+        "Its characters are in NFC, none is a mark, and the last starts no composite\nunless it is the only one.",
     ),
     (
         "JOINS",
@@ -59,6 +58,11 @@ fn compose(parts: &[u32], composites: &BTreeMap<u32, BTreeMap<u32, u32>>) -> Opt
     rest.iter().try_fold(*first, |whole, part| {
         composites.get(&whole)?.get(part).copied()
     })
+}
+
+/// Two characters as Rust source. O(1).
+fn pair(one: u32, other: u32) -> String {
+    format!("('\\u{{{one:X}}}', '\\u{{{other:X}}}')")
 }
 
 /// Generates `tables/normalize.rs`. O(code points + UnicodeData.txt +
@@ -174,7 +178,7 @@ pub fn generate(ucd: &Ucd, header: &str) -> Result<String, String> {
                     return Err(format!("U+{point:04X}'s mapping is not that of its NFD"));
                 }
                 if found.is_none() {
-                    firsts.push(format!("('\\u{{{point:X}}}', '\\u{{{:X}}}')", once[0]));
+                    firsts.push(pair(point, once[0]));
                 }
             }
             let whole = parts.iter().all(|&part| {
@@ -203,68 +207,56 @@ pub fn generate(ucd: &Ucd, header: &str) -> Result<String, String> {
         stay.push(canonical(point) && !excluded[point as usize]);
     }
 
-    let mut out = String::from(header);
-    for (name, value, doc) in [
-        (
-            "SECOND",
-            SECOND,
-            "In the value of a mark or other character without an entry, beside its\n/// rank: it is the second of a composite.",
-        ),
-        ("HANGUL", HANGUL, "The value of a Hangul syllable."),
-        (
-            "ENTRY",
-            ENTRIES,
-            "The value of the first entry's character.",
-        ),
-    ] {
-        writeln!(out, "/// {doc}\npub(super) const {name}: u16 = {value};").unwrap();
-    }
-    writeln!(out, "/// Where in an entry the bytes of its parts are counted, and the rank of the\n/// last of them stands.\npub(super) const LENGTH: u32 = {LENGTH};\npub(super) const TAIL: u32 = {TAIL};").unwrap();
-    for (bit, (name, doc)) in FLAGS.iter().enumerate() {
-        let flag = 1u32 << (TAIL + 6 + bit as u32);
-        writeln!(out, "/// {doc}\npub(super) const {name}: u32 = {flag:#X};").unwrap();
-    }
-    out.push_str(
-        "\n/// What the forms do with the characters that decompose or start a composite,\n\
-         /// those that start one first: where the characters it decomposes to start in\n\
-         /// `PARTS`, and `LENGTH`, `TAIL`, and the flags.\n",
+    let mut out = format!(
+        "{header}/// In the value of a mark or other character without an entry, beside its
+/// rank: it is the second of a composite.
+pub(super) const SECOND: u16 = {SECOND};
+/// The value of a Hangul syllable.
+pub(super) const HANGUL: u16 = {HANGUL};
+/// The value of the first entry's character.
+pub(super) const ENTRY: u16 = {ENTRIES};
+/// Where in an entry the bytes of its parts are counted, and the rank of the
+/// last of them stands.
+pub(super) const LENGTH: u32 = {LENGTH};
+pub(super) const TAIL: u32 = {TAIL};
+
+"
     );
-    let hexadecimal: Vec<String> = entries.iter().map(|entry| format!("{entry:#X}")).collect();
-    trie::array(&mut out, "ENTRIES", "u32", &hexadecimal);
-    out.push_str("/// The characters that others decompose to.\n");
-    writeln!(out, "pub(super) static PARTS: &str = \"\\").unwrap();
-    let escaped: Vec<String> = pool
-        .chars()
-        .map(|c| format!("\\u{{{:X}}}", c as u32))
-        .collect();
-    for line in escaped.chunks(12) {
-        writeln!(out, "{}\\", line.concat()).unwrap();
+    for (bit, (name, doc)) in (0..).zip(FLAGS) {
+        let flag = 1u32 << (TAIL + 6 + bit);
+        trie::item(
+            &mut out,
+            doc,
+            &format!("pub(super) const {name}: u32 = {flag:#X};"),
+        );
     }
-    out.push_str("\";\n\n");
+    let doc = "What the forms do with the characters that decompose or start a composite,\n\
+        those that start one first: where the characters it decomposes to start in\n\
+        `PARTS`, and `LENGTH`, `TAIL`, and the flags.";
+    trie::array(&mut out, doc, "ENTRIES", "u32", &entries);
+    let pool: Vec<char> = pool.chars().collect();
+    let pool = pool
+        .chunks(12)
+        .map(|line| String::from_iter(line).escape_unicode().to_string());
+    let pool = format!(
+        "pub static PARTS: &str = \"\\\n{}\";",
+        pool.collect::<Vec<_>>().join("\\\n")
+    );
+    trie::item(&mut out, "The characters that others decompose to.", &pool);
     let mut ends = vec![0];
     for pairs in composites.values() {
         ends.push(ends[ends.len() - 1] + pairs.len());
     }
-    out.push_str(
-        "/// Where the `COMPOSITES` of each of the first entries start, and the last end.\n",
-    );
-    trie::array(&mut out, "STARTS", "u16", &ends);
-    out.push_str(
-        "/// The second character and the composite of each pair, by the first\n\
-         /// character's entry, sorted.\n",
-    );
-    let pairs: Vec<String> = composites
-        .values()
-        .flatten()
-        .map(|(second, composite)| format!("('\\u{{{second:X}}}', '\\u{{{composite:X}}}')"))
-        .collect();
-    trie::array(&mut out, "COMPOSITES", "(char, char)", &pairs);
-
-    out.push_str(
-        "/// The first character of the mapping of those characters where that is no\n\
-         /// primary composite.\n",
-    );
-    trie::array(&mut out, "FIRSTS", "(char, char)", &firsts);
+    let doc = "Where the `COMPOSITES` of each of the first entries start, and the last end.";
+    trie::array(&mut out, doc, "STARTS", "u16", &ends);
+    let pair = |(&one, &other): (&u32, &u32)| pair(one, other);
+    let pairs: Vec<String> = composites.values().flatten().map(pair).collect();
+    let doc = "The second character and the composite of each pair, by the first\n\
+        character's entry, sorted.";
+    trie::array(&mut out, doc, "COMPOSITES", "(char, char)", &pairs);
+    let doc = "The first character of the mapping of those characters where that is no\n\
+        primary composite.";
+    trie::array(&mut out, doc, "FIRSTS", "(char, char)", &firsts);
 
     // The characters each form may change or join with those before them.
     let acts = |value: u16, composed: bool, compatibility: bool| match value {
@@ -281,13 +273,13 @@ pub fn generate(ucd: &Ucd, header: &str) -> Result<String, String> {
         }
         mark => composed || mark & (SECOND - 1) != 0,
     };
-    let trie = trie::build(&values, 6);
     let forms = [(true, false), (false, false), (true, true), (false, true)];
+    let trie = trie::build(&values, 6);
     let sets = forms.map(|(composed, compatibility)| {
         trie::set(&trie, &values, |value| acts(value, composed, compatibility))
     });
     let what = "For NFC, NFD, NFKC, and NFKD, the characters that the form changes or\n\
-        /// that may join the one before them";
+        that may join the one before them";
     trie::sets(&mut out, what, &sets);
     trie.write(&mut out, "what the forms do");
     Ok(out)

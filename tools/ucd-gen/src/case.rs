@@ -1,8 +1,7 @@
 //! `src/unicode/tables/case.rs`: full case mappings and folding, from
 //! `UnicodeData.txt`, `SpecialCasing.txt`, and `CaseFolding.txt`.
 
-use std::collections::{HashMap, HashSet};
-use std::fmt::Write;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::trie;
 use crate::ucd::{self, CODE_POINTS, Ucd};
@@ -18,19 +17,6 @@ type Case = [Option<Vec<u32>>; 4];
 const LOWER: usize = 0;
 const UPPER: usize = 1;
 const FOLD: usize = 2;
-
-/// The camel-case Rust name of a SpecialCasing condition. O(name).
-fn camel(name: &str) -> String {
-    name.split('_')
-        .map(|part| {
-            let mut chars = part.chars();
-            match chars.next() {
-                Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
-                None => String::new(),
-            }
-        })
-        .collect()
-}
 
 /// One conditional mapping of `SpecialCasing.txt`.
 struct Special {
@@ -79,7 +65,7 @@ pub fn generate(ucd: &Ucd, header: &str) -> Result<String, String> {
             if word.chars().all(|c| c.is_ascii_lowercase()) {
                 special.language = Some(word.to_string());
             } else {
-                special.condition = Some(camel(word));
+                special.condition = Some(word.replace('_', ""));
             }
         }
         specials.push(special);
@@ -92,7 +78,11 @@ pub fn generate(ucd: &Ucd, header: &str) -> Result<String, String> {
         let target = ucd::sequence(line.fields[1])?;
         match line.fields[0] {
             "C" | "F" => cases.entry(line.first).or_default()[FOLD] = Some(target),
-            "T" => turkic.push((line.first, target)),
+            "T" => {
+                let [from, to] = [line.first, target[0]].map(char::from_u32);
+                let pair = (from.zip(to)).filter(|_| target.len() == 1);
+                turkic.push(pair.ok_or("CaseFolding.txt: a T folding is not one character")?);
+            }
             "S" => {}
             status => return Err(format!("CaseFolding.txt: unknown status {status}")),
         }
@@ -128,7 +118,9 @@ pub fn generate(ucd: &Ucd, header: &str) -> Result<String, String> {
         }
     }
     let special_records: Vec<u16> = (specials.iter().map(|s| record(s.point, &s.case))).collect();
-    for point in (specials.iter().map(|special| special.point)).chain(turkic.iter().map(|t| t.0)) {
+    for point in
+        (specials.iter().map(|special| special.point)).chain(turkic.iter().map(|t| t.0.into()))
+    {
         values[point as usize] |= CONDITIONAL;
     }
     // The values of the characters that change by each mapping, in a language at
@@ -146,93 +138,58 @@ pub fn generate(ucd: &Ucd, header: &str) -> Result<String, String> {
         (points.map(|point| values[point as usize])).collect::<HashSet<u16>>()
     });
 
-    let mut conditions: Vec<String> = specials
-        .iter()
-        .filter_map(|s| s.condition.clone())
-        .collect();
-    conditions.sort();
-    conditions.dedup();
-
+    let conditions = specials.iter().filter_map(|s| s.condition.as_deref());
+    let conditions = Vec::from_iter(conditions.collect::<BTreeSet<_>>()).join(", ");
     let mut out = String::from(header);
-    out.push_str("/// The casing contexts of `SpecialCasing.txt` (Unicode, Table 3-17).\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub(super) enum Condition {\n");
-    for condition in &conditions {
-        writeln!(out, "    {condition},").unwrap();
-    }
-    out.push_str("}\n\n");
-    out.push_str(
-        "/// A conditional mapping of `SpecialCasing.txt`: `c` maps by the place `case` of\n\
-         /// `MAPPINGS`, which has no folding, where `condition` holds, in text of\n\
-         /// `language`, a BCP 47 primary subtag; `None` stands for any.\n\
-         pub(super) struct Special {\n    pub(super) c: char,\n    \
-         pub(super) language: Option<&'static str>,\n    \
-         pub(super) condition: Option<Condition>,\n    pub(super) case: u16,\n}\n\n",
-    );
-
-    writeln!(
-        out,
-        "/// The bit of a value that says that `SPECIAL` or `TURKIC_FOLDS` has the\n\
-         /// character; the others are its place in each of the `MAPPINGS`.\n\
-         pub(super) const CONDITIONAL: u16 = {CONDITIONAL:#X};\n\n\
-         /// What characters become, for each `Kind` in its order and each value: twice\n\
-         /// the way to another character, or an odd number whose bits from 6 on are the\n\
-         /// start of a sequence in `SEQUENCES` and whose bits 1 to 5 its length."
-    )
-    .unwrap();
+    let doc = "The casing contexts of `SpecialCasing.txt` (Unicode, Table 3-17).";
+    let condition = format!("#[derive(Clone, Copy)]\npub enum Condition {{ {conditions} }}");
+    trie::item(&mut out, doc, &condition);
+    let doc = "A conditional mapping of `SpecialCasing.txt`: `c` maps by the place `case` of\n\
+        `MAPPINGS`, which has no folding, where `condition` holds, in text of\n\
+        `language`, a BCP 47 primary subtag; `None` stands for any.";
+    let special = "pub struct Special {
+    pub c: char,
+    pub language: Option<&'static str>,
+    pub condition: Option<Condition>,
+    pub case: u16,
+}";
+    trie::item(&mut out, doc, special);
+    let doc = "The bit of a value that says that `SPECIAL` or `TURKIC_FOLDS` has the\n\
+        character; the others are its place in each of the `MAPPINGS`.";
+    let conditional = format!("pub const CONDITIONAL: u16 = {CONDITIONAL:#X};");
+    trie::item(&mut out, doc, &conditional);
     let mappings = [0, 1, 2, 3].map(|kind| {
         let of: Vec<i32> = records.iter().map(|record| record[kind]).collect();
         format!("{of:?}")
     });
+    let doc = "What characters become, for each `Kind` in its order and each value: twice\n\
+        the way to another character, or an odd number whose bits from 6 on are the\n\
+        start of a sequence in `SEQUENCES` and whose bits 1 to 5 its length.";
     let element = format!("[i32; {}]", records.len());
-    trie::array(&mut out, "MAPPINGS", &element, &mappings);
-    writeln!(
-        out,
-        "/// The sequences that characters become.\n\
-         pub(super) static SEQUENCES: &str = \"{}\";\n",
-        sequences.escape_unicode()
-    )
-    .unwrap();
+    trie::array(&mut out, doc, "MAPPINGS", &element, &mappings);
+    let sequences = sequences.escape_unicode();
+    let sequences = format!("pub static SEQUENCES: &str = \"{sequences}\";");
+    trie::item(
+        &mut out,
+        "The sequences that characters become.",
+        &sequences,
+    );
 
-    writeln!(out, "/// The conditional mappings, those of ASCII first.").unwrap();
-    writeln!(
-        out,
-        "pub(super) static SPECIAL: [Special; {}] = [",
-        specials.len()
-    )
-    .unwrap();
-    for (special, case) in specials.iter().zip(special_records) {
-        let condition = match &special.condition {
-            Some(condition) => format!("Some(Condition::{condition})"),
-            None => "None".into(),
-        };
-        writeln!(
-            out,
-            "    Special {{ c: '\\u{{{:X}}}', language: {:?}, condition: {condition}, case: {case} }},",
-            special.point, special.language
+    let specials = specials.iter().zip(special_records).map(|(special, case)| {
+        let c = char::from_u32(special.point).expect("a character");
+        let language = &special.language;
+        let condition = special.condition.as_ref();
+        let condition = condition.map_or("None".into(), |of| format!("Some(Condition::{of})"));
+        format!(
+            "Special {{ c: {c:?}, language: {language:?}, condition: {condition}, case: {case} }}"
         )
-        .unwrap();
-    }
-    out.push_str("];\n\n");
-
-    writeln!(
-        out,
-        "/// The Turkic foldings, status T of `CaseFolding.txt`."
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "pub(super) static TURKIC_FOLDS: [(char, char); {}] = [",
-        turkic.len()
-    )
-    .unwrap();
-    for (point, target) in &turkic {
-        let [target] = target.as_slice() else {
-            return Err(format!(
-                "CaseFolding.txt: U+{point:04X}'s T folding is not one code point"
-            ));
-        };
-        writeln!(out, "    ('\\u{{{point:X}}}', '\\u{{{target:X}}}'),").unwrap();
-    }
-    out.push_str("];\n\n");
+    });
+    let specials: Vec<String> = specials.collect();
+    let doc = "The conditional mappings, those of ASCII first.";
+    trie::array(&mut out, doc, "SPECIAL", "Special", &specials);
+    let doc = "The Turkic foldings, status T of `CaseFolding.txt`.";
+    let turkic: Vec<String> = turkic.iter().map(|pair| format!("{pair:?}")).collect();
+    trie::array(&mut out, doc, "TURKIC_FOLDS", "(char, char)", &turkic);
 
     let trie = trie::build(&values, 6);
     trie.write(&mut out, "the case mappings");
@@ -243,16 +200,4 @@ pub fn generate(ucd: &Ucd, header: &str) -> Result<String, String> {
         &sets,
     );
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn names_become_camel_case() {
-        assert_eq!(camel("Final_Sigma"), "FinalSigma");
-        assert_eq!(camel("After_I"), "AfterI");
-        assert_eq!(camel("Not_Before_Dot"), "NotBeforeDot");
-    }
 }

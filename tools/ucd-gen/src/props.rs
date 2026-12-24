@@ -3,206 +3,95 @@
 //! for each kind of character that the passes over a text tell apart; and a trie
 //! of three stages from code points to both.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
-use std::iter::repeat_n;
+use std::iter::repeat;
 
 use crate::automaton::number;
 use crate::trie;
 use crate::ucd::{self, CODE_POINTS, Ucd};
 
-/// How an enumerated property's Rust variants are named.
-#[derive(Clone, Copy)]
-enum Naming {
-    /// The short alias, as UAX #14 and UAX #9 write their rules (`AL`, `NSM`).
-    Short,
-    /// The long alias without underscores (`Regional_Indicator` →
-    /// `RegionalIndicator`).
-    Long,
-}
-
-/// An enumerated property and the Rust enum it becomes.
-struct Enumerated {
-    /// The property's short name in `PropertyValueAliases.txt`.
-    property: &'static str,
-    rust: &'static str,
-    naming: Naming,
-    doc: &'static str,
-}
-
-const ENUMS: &[Enumerated] = &[
-    Enumerated {
-        property: "gc",
-        rust: "GeneralCategory",
-        naming: Naming::Short,
-        doc: "General_Category.",
-    },
-    Enumerated {
-        property: "sc",
-        rust: "Script",
-        naming: Naming::Long,
-        doc: "Script, and the members of Script_Extensions.",
-    },
-    Enumerated {
-        property: "bc",
-        rust: "BidiClass",
-        naming: Naming::Short,
-        doc: "Bidi_Class (UAX #9).",
-    },
-    Enumerated {
-        property: "bpt",
-        rust: "BracketType",
-        naming: Naming::Long,
-        doc: "Bidi_Paired_Bracket_Type (UAX #9).",
-    },
-    Enumerated {
-        property: "jt",
-        rust: "JoiningType",
-        naming: Naming::Short,
-        doc: "Joining_Type, from `ArabicShaping.txt`.",
-    },
-    Enumerated {
-        property: "jg",
-        rust: "JoiningGroup",
-        naming: Naming::Long,
-        doc: "Joining_Group, from `ArabicShaping.txt`.",
-    },
-    Enumerated {
-        property: "lb",
-        rust: "LineBreak",
-        naming: Naming::Short,
-        doc: "Line_Break (UAX #14).",
-    },
-    Enumerated {
-        property: "GCB",
-        rust: "GraphemeBreak",
-        naming: Naming::Long,
-        doc: "Grapheme_Cluster_Break (UAX #29).",
-    },
-    Enumerated {
-        property: "ea",
-        rust: "EastAsianWidth",
-        naming: Naming::Short,
-        doc: "East_Asian_Width (UAX #11).",
-    },
-    Enumerated {
-        property: "InPC",
-        rust: "IndicPositionalCategory",
-        naming: Naming::Long,
-        doc: "Indic_Positional_Category.",
-    },
-    Enumerated {
-        property: "vo",
-        rust: "VerticalOrientation",
-        naming: Naming::Short,
-        doc: "Vertical_Orientation (UAX #50).",
-    },
-];
-
-/// What a record field holds.
-enum Kind {
-    /// A value of `ENUMS[n]`.
-    Enum(usize),
-    Bool,
-    /// A number of the named Rust type.
-    Number(&'static str),
-}
-
-struct Field {
-    name: &'static str,
-    kind: Kind,
-    /// Public, or visible only inside `src/unicode/`.
-    public: bool,
-    doc: &'static str,
-}
-
-const fn field(name: &'static str, kind: Kind, doc: &'static str) -> Field {
-    Field {
-        name,
-        kind,
-        public: true,
-        doc,
-    }
-}
-
-const fn internal(name: &'static str, kind: Kind, doc: &'static str) -> Field {
-    Field {
-        name,
-        kind,
-        public: false,
-        doc,
-    }
-}
-
-const FIELDS: &[Field] = &[
-    field("general_category", Kind::Enum(0), "General_Category."),
-    field("script", Kind::Enum(1), "Script."),
-    field("joining_type", Kind::Enum(4), "Joining_Type."),
-    field("joining_group", Kind::Enum(5), "Joining_Group."),
-    field("line_break", Kind::Enum(6), "Line_Break."),
-    field("grapheme_break", Kind::Enum(7), "Grapheme_Cluster_Break."),
-    field("east_asian_width", Kind::Enum(8), "East_Asian_Width."),
-    field(
-        "indic_positional_category",
-        Kind::Enum(9),
+/// The enumerated properties: the short name in `PropertyValueAliases.txt`, the Rust enum
+/// it becomes, and what that one says of itself. The variants of the first have the short
+/// alias, as UAX #14 and UAX #9 write their rules (`AL`, `NSM`), the others the long one
+/// without underscores (`Regional_Indicator` → `RegionalIndicator`).
+const ENUMS: [(&str, &str, &str); 11] = [
+    ("gc", "GeneralCategory", "General_Category."),
+    ("bc", "BidiClass", "Bidi_Class (UAX #9)."),
+    ("jt", "JoiningType", "Joining_Type."),
+    ("lb", "LineBreak", "Line_Break (UAX #14)."),
+    ("ea", "EastAsianWidth", "East_Asian_Width (UAX #11)."),
+    (
+        "vo",
+        "VerticalOrientation",
+        "Vertical_Orientation (UAX #50).",
+    ),
+    ("sc", "Script", "Script, and Script_Extensions' members."),
+    ("bpt", "BracketType", "Bidi_Paired_Bracket_Type (UAX #9)."),
+    ("jg", "JoiningGroup", "Joining_Group."),
+    ("GCB", "GraphemeBreak", "Grapheme_Cluster_Break (UAX #29)."),
+    (
+        "InPC",
+        "IndicPositionalCategory",
         "Indic_Positional_Category.",
     ),
-    field(
+];
+const SHORT: usize = 6;
+
+/// The fields of a record: the column of [`Columns`] that each has, its Rust type, and
+/// what it says of itself, or nothing where only `src/unicode` reads it.
+const FIELDS: [(&str, &str, &str); 22] = [
+    ("general_category", "GeneralCategory", "General_Category."),
+    ("script", "Script", "Script."),
+    ("joining_type", "JoiningType", "Joining_Type."),
+    ("joining_group", "JoiningGroup", "Joining_Group."),
+    ("line_break", "LineBreak", "Line_Break."),
+    ("grapheme_break", "GraphemeBreak", "Grapheme_Cluster_Break."),
+    ("east_asian_width", "EastAsianWidth", "East_Asian_Width."),
+    (
+        "indic_positional_category",
+        "IndicPositionalCategory",
+        "Indic_Positional_Category.",
+    ),
+    (
         "vertical_orientation",
-        Kind::Enum(10),
+        "VerticalOrientation",
         "Vertical_Orientation.",
     ),
-    field(
+    (
         "canonical_combining_class",
-        Kind::Number("u8"),
+        "u8",
         "Canonical_Combining_Class.",
     ),
-    field(
-        "default_ignorable",
-        Kind::Bool,
-        "Default_Ignorable_Code_Point.",
-    ),
-    field("emoji", Kind::Bool, "Emoji (UTS #51)."),
-    field("emoji_presentation", Kind::Bool, "Emoji_Presentation."),
-    field("emoji_modifier", Kind::Bool, "Emoji_Modifier."),
-    field("emoji_modifier_base", Kind::Bool, "Emoji_Modifier_Base."),
-    field(
-        "extended_pictographic",
-        Kind::Bool,
-        "Extended_Pictographic.",
-    ),
-    field("cased", Kind::Bool, "Cased."),
-    field("case_ignorable", Kind::Bool, "Case_Ignorable."),
-    field("soft_dotted", Kind::Bool, "Soft_Dotted."),
-    internal(
-        "syllable_class",
-        Kind::Number("u8"),
-        "The class in the shaper's table `KINDS`.",
-    ),
-    internal(
-        "mirror",
-        Kind::Number("i32"),
-        "Bidi_Mirroring_Glyph less the code point, 0 for none; for a bracket also Bidi_Paired_Bracket.",
-    ),
-    internal(
-        "script_extensions",
-        Kind::Number("u16"),
-        "The index of Script_Extensions in `SCRIPT_EXTENSIONS`.",
-    ),
+    ("default_ignorable", "bool", "Default_Ignorable_Code_Point."),
+    ("emoji", "bool", "Emoji (UTS #51)."),
+    ("emoji_presentation", "bool", "Emoji_Presentation."),
+    ("emoji_modifier", "bool", "Emoji_Modifier."),
+    ("emoji_modifier_base", "bool", "Emoji_Modifier_Base."),
+    ("extended_pictographic", "bool", "Extended_Pictographic."),
+    ("cased", "bool", "Cased."),
+    ("case_ignorable", "bool", "Case_Ignorable."),
+    ("soft_dotted", "bool", "Soft_Dotted."),
+    // The class in the shaper's table `KINDS`.
+    ("syllable_class", "u8", ""),
+    // Bidi_Mirroring_Glyph less the code point, 0 for none; for a bracket also
+    // Bidi_Paired_Bracket.
+    ("mirror", "i32", ""),
+    // The index of Script_Extensions in `SCRIPT_EXTENSIONS`.
+    ("script_extensions", "u16", ""),
 ];
 
 /// What the passes over a text take each class for: a table's name, the column of
-/// [`Columns`] that it has, and that one's place in [`ENUMS`]; without one it is a
-/// column of `segment`'s rules.
-const PASSES: [(&str, &str, Option<usize>); 7] = [
-    ("GRAPHEME", "grapheme_class", None),
-    ("WORD", "word_class", None),
-    ("SENTENCE", "sentence_class", None),
-    ("LINE", "line_class", None),
+/// [`Columns`] that it has, and its Rust type; `u8` for a column of `segment`'s rules.
+const PASSES: [(&str, &str, &str); 7] = [
+    ("GRAPHEME", "grapheme_class", "u8"),
+    ("WORD", "word_class", "u8"),
+    ("SENTENCE", "sentence_class", "u8"),
+    ("LINE", "line_class", "u8"),
     // In Chinese and Japanese text.
-    ("LINE_CJ", "line_class_cj", None),
-    ("BIDI", "bidi_class", Some(2)),
-    ("BRACKET", "bracket_type", Some(3)),
+    ("LINE_CJ", "line_class_cj", "u8"),
+    ("BIDI", "bidi_class", "BidiClass"),
+    ("BRACKET", "bracket_type", "BracketType"),
 ];
 
 /// The Bidi_Class values that can put a character of a paragraph at level 0 on a
@@ -212,40 +101,6 @@ const PASSES: [(&str, &str, Option<usize>); 7] = [
 const RAISING: [&str; 10] = [
     "R", "AL", "AN", "LRE", "RLE", "LRO", "RLO", "LRI", "RLI", "FSI",
 ];
-
-/// The variant names of an enum, in `PropertyValueAliases.txt` order, for
-/// the values that occur.
-struct Variants {
-    names: Vec<String>,
-    /// The variant of each `PropertyValueAliases.txt` value, if it occurs.
-    of_value: Vec<Option<u16>>,
-}
-
-/// The long alias without underscores, or the short one under
-/// `Naming::Short`. O(alias length).
-fn variant_name(aliases: &[String], naming: Naming) -> String {
-    match naming {
-        Naming::Short => aliases[0].clone(),
-        Naming::Long => aliases.get(1).unwrap_or(&aliases[0]).replace('_', ""),
-    }
-}
-
-/// Makes variants of the values that occur in `used`, a flag per
-/// `PropertyValueAliases.txt` value. O(values).
-fn variants(ucd: &Ucd, spec: &Enumerated, used: &[bool]) -> Result<Variants, String> {
-    let values = ucd.values(spec.property)?;
-    let mut names = Vec::new();
-    let mut of_value = Vec::new();
-    for (index, aliases) in values.names.iter().enumerate() {
-        if used[index] {
-            of_value.push(Some(names.len() as u16));
-            names.push(variant_name(aliases, spec.naming));
-        } else {
-            of_value.push(None);
-        }
-    }
-    Ok(Variants { names, of_value })
-}
 
 /// One column of values per field, keyed by field name.
 pub type Columns = HashMap<&'static str, Vec<i64>>;
@@ -394,171 +249,108 @@ pub fn read_columns(ucd: &Ucd) -> Result<(Columns, Vec<Vec<u16>>), String> {
 pub fn generate(
     ucd: &Ucd,
     header: &str,
-    mut columns: Columns,
+    columns: &Columns,
     sets: &[Vec<u16>],
 ) -> Result<String, String> {
-    let mut passes = Vec::new();
-    for (_, column, _) in PASSES {
-        let values = columns.get(column).cloned();
-        passes.push(values.ok_or_else(|| format!("no column {column}"))?);
-    }
-    let mut field_columns: Vec<Vec<i64>> = Vec::new();
-    for field in FIELDS {
-        let column = columns
-            .remove(field.name)
-            .ok_or_else(|| format!("no column for {}", field.name))?;
-        field_columns.push(column);
+    // The value of `ty` as Rust source.
+    let source = |ty: &str, value: i64| match ENUMS.iter().position(|of| of.1 == ty) {
+        None => value.to_string(),
+        Some(which) => {
+            let aliases = &ucd.aliases[ENUMS[which].0].names[value as usize];
+            aliases[usize::from(which >= SHORT && aliases.len() > 1)].replace('_', "")
+        }
+    };
+    let mut out = String::from(header);
+    let held = || {
+        FIELDS
+            .map(|of| (of.0, of.1))
+            .into_iter()
+            .chain(PASSES.map(|of| (of.1, of.2)))
+    };
+    let derived = "#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]";
+    let mut scripts = BTreeSet::from_iter(sets.iter().flatten().map(|&script| i64::from(script)));
+    for (_, ty, doc) in ENUMS {
+        // The values that occur, in the order of `PropertyValueAliases.txt`.
+        let of_type = held().filter(|of| of.1 == ty);
+        let mut used: BTreeSet<i64> = of_type.flat_map(|of| &columns[of.0]).copied().collect();
+        if ty == "Script" {
+            scripts.append(&mut used);
+            used = scripts.clone();
+        }
+        let names: Vec<String> = used.iter().map(|&value| source(ty, value)).collect();
+        let names = names.join(",\n    ");
+        let allowed = "#[allow(clippy::upper_case_acronyms)]";
+        let variants = format!("{allowed}\n{derived}\npub enum {ty} {{\n    {names},\n}}");
+        trie::item(&mut out, doc, &variants);
     }
 
-    // Each enum's variants are the values its fields and passes hold; Script's
-    // also those of the Script_Extensions sets.
-    let fields = FIELDS.iter().map(|field| match field.kind {
-        Kind::Enum(of) => Some(of),
-        _ => None,
-    });
-    let enums: Vec<_> = fields.chain(PASSES.iter().map(|pass| pass.2)).collect();
-    let mut variants_of = Vec::new();
-    for (which, spec) in ENUMS.iter().enumerate() {
-        let mut used = vec![false; ucd.values(spec.property)?.names.len()];
-        for (of, column) in enums.iter().zip(field_columns.iter().chain(&passes)) {
-            if *of == Some(which) {
-                for &value in column {
-                    used[value as usize] = true;
-                }
-            }
-        }
-        if spec.rust == "Script" {
-            for &script in sets.iter().flatten() {
-                used[script as usize] = true;
-            }
-        }
-        variants_of.push(variants(ucd, spec, &used)?);
+    let (mut fields, mut taken, mut given) = (String::new(), String::new(), String::new());
+    for (name, ty, doc) in FIELDS {
+        let (doc, seen) = match doc {
+            "" => (String::new(), "pub(in crate::unicode)"),
+            doc => (format!("    /// {doc}\n"), "pub"),
+        };
+        writeln!(fields, "{doc}    {seen} {name}: {ty},").unwrap();
+        let (kind, value) = match ty {
+            "bool" => ("expr", format!("${name} != 0")),
+            "u8" | "u16" | "i32" => ("expr", format!("${name}")),
+            _ => ("ident", format!("{ty}::${name}")),
+        };
+        write!(taken, "${name}:{kind}, ").unwrap();
+        writeln!(given, "            {name}: {value},").unwrap();
     }
-    for (field, column) in FIELDS.iter().zip(&mut field_columns) {
-        if let Kind::Enum(which) = field.kind {
-            for value in column.iter_mut() {
-                *value = variants_of[which].of_value[*value as usize].expect("used") as i64;
-            }
-        }
-    }
+    let record = format!("{derived}\npub struct Properties {{\n{fields}}}");
+    trie::item(&mut out, "A code point's properties.", &record);
+    let record = format!("({taken}) => {{\n        Properties {{\n{given}        }}\n    }};");
+    let record = format!("macro_rules! p {{\n    {record}\n}}");
+    trie::item(
+        &mut out,
+        "A record from its fields in declaration order.",
+        &record,
+    );
 
-    let at = |columns: &[Vec<i64>], point: usize| -> Vec<i64> {
+    let at = |columns: &[&Vec<i64>], point: usize| -> Vec<i64> {
         columns.iter().map(|column| column[point]).collect()
     };
-    let (record_of, records) = number((0..CODE_POINTS).map(|c| at(&field_columns, c)).collect());
-    let (class_of, classes) = number((0..CODE_POINTS).map(|c| at(&passes, c)).collect());
+    let (of_records, of_classes) = (
+        FIELDS.map(|of| &columns[of.0]),
+        PASSES.map(|of| &columns[of.1]),
+    );
+    let (record_of, records) = number((0..CODE_POINTS).map(|c| at(&of_records, c)).collect());
+    let (class_of, classes) = number((0..CODE_POINTS).map(|c| at(&of_classes, c)).collect());
     if classes.len() > 256 || records.len() > 1 << 16 {
         return Err("more than 256 classes or 65.536 property records".into());
     }
-
-    let mut out = String::from(header);
-    for (spec, variants) in ENUMS.iter().zip(&variants_of) {
-        writeln!(out, "/// {}", spec.doc).unwrap();
-        let acronym =
-            |name: &String| name.len() > 1 && name.chars().all(|c| c.is_ascii_uppercase());
-        if variants.names.iter().any(acronym) {
-            out.push_str("#[allow(clippy::upper_case_acronyms)]\n");
-        }
-        out.push_str("#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]\n");
-        writeln!(out, "pub enum {} {{", spec.rust).unwrap();
-        for name in &variants.names {
-            writeln!(out, "    {name},").unwrap();
-        }
-        out.push_str("}\n\n");
-    }
-
-    out.push_str("/// A code point's properties.\n");
-    out.push_str("#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub struct Properties {\n");
-    for field in FIELDS {
-        let visibility = if field.public {
-            "pub"
-        } else {
-            "pub(in crate::unicode)"
-        };
-        let ty = match field.kind {
-            Kind::Enum(which) => ENUMS[which].rust,
-            Kind::Bool => "bool",
-            Kind::Number(ty) => ty,
-        };
-        writeln!(out, "    /// {}", field.doc).unwrap();
-        writeln!(out, "    {visibility} {}: {ty},", field.name).unwrap();
-    }
-    out.push_str("}\n\n");
-
-    out.push_str("/// A record from its fields in declaration order.\nmacro_rules! p {\n    (");
-    let params: Vec<String> = FIELDS
-        .iter()
-        .enumerate()
-        .map(|(n, field)| match field.kind {
-            Kind::Enum(_) => format!("$f{n}:ident"),
-            Kind::Bool | Kind::Number(_) => format!("$f{n}:literal"),
-        })
-        .collect();
-    out.push_str(&params.join(", "));
-    out.push_str(") => {\n        Properties {\n");
-    for (n, field) in FIELDS.iter().enumerate() {
-        let value = match field.kind {
-            Kind::Enum(which) => format!("{}::$f{n}", ENUMS[which].rust),
-            Kind::Bool => format!("$f{n} != 0"),
-            Kind::Number(_) => format!("$f{n}"),
-        };
-        writeln!(out, "            {}: {value},", field.name).unwrap();
-    }
-    out.push_str("        }\n    };\n}\n\n");
-
-    writeln!(out, "/// The distinct records.").unwrap();
-    writeln!(
-        out,
-        "pub(super) static RECORDS: [Properties; {}] = [",
-        records.len()
-    )
-    .unwrap();
-    for record in &records {
-        let args: Vec<String> = FIELDS
+    let records = records.iter().map(|record| {
+        let fields = FIELDS
             .iter()
             .zip(record)
-            .map(|(field, &value)| match field.kind {
-                Kind::Enum(which) => variants_of[which].names[value as usize].clone(),
-                Kind::Bool | Kind::Number(_) => value.to_string(),
-            })
-            .collect();
-        writeln!(out, "    p!({}),", args.join(", ")).unwrap();
-    }
-    out.push_str("];\n\n");
-
-    let script_names = &variants_of[1];
-    writeln!(out, "/// The distinct Script_Extensions sets.").unwrap();
-    writeln!(
-        out,
-        "pub(super) static SCRIPT_EXTENSIONS: [&[Script]; {}] = [",
-        sets.len()
-    )
-    .unwrap();
-    for set in sets {
-        let names: Vec<String> = set
-            .iter()
-            .map(|&value| {
-                let variant = script_names.of_value[value as usize].expect("a used script");
-                format!("Script::{}", script_names.names[variant as usize])
-            })
-            .collect();
-        writeln!(out, "    &[{}],", names.join(", ")).unwrap();
-    }
-    out.push_str("];\n\n");
-
-    // The ISO 15924 code of each Script variant: its short alias.
-    let script_values = ucd.values("sc")?;
-    let mut codes = vec![String::new(); script_names.names.len()];
-    for (value, variant) in script_names.of_value.iter().enumerate() {
-        if let Some(variant) = variant {
-            codes[*variant as usize] = format!("*b{:?}", script_values.names[value][0]);
-        }
-    }
-    if let Some(code) = codes.iter().find(|code| code.len() != "*b\"Adlm\"".len()) {
-        return Err(format!("the script code {code} is not four letters"));
-    }
-    writeln!(out, "/// The ISO 15924 code of each script, by variant.").unwrap();
-    trie::array(&mut out, "SCRIPT_CODES", "[u8; 4]", &codes);
+            .map(|(of, &value)| source(of.1, value) + ", ");
+        format!("p!({})", fields.collect::<String>())
+    });
+    let records: Vec<String> = records.collect();
+    trie::array(
+        &mut out,
+        "The distinct records.",
+        "RECORDS",
+        "Properties",
+        &records,
+    );
+    let sets = sets.iter().map(|set| {
+        let script = |&script: &u16| format!("Script::{}, ", source("Script", script.into()));
+        format!("&[{}]", set.iter().map(script).collect::<String>())
+    });
+    let sets: Vec<String> = sets.collect();
+    let doc = "The distinct Script_Extensions sets.";
+    trie::array(&mut out, doc, "SCRIPT_EXTENSIONS", "&[Script]", &sets);
+    let code = |&script: &i64| &ucd.aliases["sc"].names[script as usize][0];
+    let codes: Vec<String> = scripts
+        .iter()
+        .map(|script| format!("*b{:?}", code(script)))
+        .collect();
+    // Its short alias is a code of four letters, or the array takes it for an error.
+    let doc = "The ISO 15924 code of each script, by variant.";
+    trie::array(&mut out, doc, "SCRIPT_CODES", "[u8; 4]", &codes);
 
     // The borders of both stages above the leaves are those of a character's
     // bytes in UTF-8.
@@ -577,67 +369,34 @@ pub fn generate(
         .chain(beyond_first)
         .collect();
     let rows = [first, &beyond].concat();
-    let leaf = |of: fn(&(usize, usize)) -> usize| {
-        let values = leaves.iter().map(|&at| of(&both[usize::from(at)]));
-        values.collect::<Vec<usize>>()
-    };
-    writeln!(
-        out,
-        "/// Where the 64 `ROWS` of each 4.096 code points start, one after another up to
-/// U+FFFF."
-    )
-    .unwrap();
-    trie::array(&mut out, "PLANES", "u16", &planes);
-    writeln!(out, "/// Where the 64 places of each 64 code points start.").unwrap();
-    trie::array(&mut out, "ROWS", "u16", &rows);
-    writeln!(out, "/// The property record at each place.").unwrap();
-    trie::array(&mut out, "RECORD", "u16", &leaf(|both| both.0));
-    writeln!(out, "/// The class at each place.").unwrap();
-    trie::array(&mut out, "CLASS", "u8", &leaf(|both| both.1));
-
-    for (at, &(table, _, of)) in PASSES.iter().enumerate() {
-        let value = |class: &Vec<i64>| match of {
-            Some(which) => {
-                let Variants { names, of_value } = &variants_of[which];
-                let variant = of_value[class[at] as usize].expect("used");
-                format!("{}::{}", ENUMS[which].rust, names[usize::from(variant)])
-            }
-            None => class[at].to_string(),
-        };
-        let (element, doc) = of.map_or(("u8", "The column of `segment`'s rules."), |which| {
-            (ENUMS[which].rust, ENUMS[which].doc)
-        });
+    let both = leaves.iter().map(|&at| both[usize::from(at)]);
+    let (record, class): (Vec<usize>, Vec<usize>) = both.unzip();
+    let doc = "Where the 64 `ROWS` of each 4.096 code points start, one after another up to\n\
+        U+FFFF.";
+    trie::array(&mut out, doc, "PLANES", "u16", &planes);
+    let doc = "Where the 64 places of each 64 code points start.";
+    trie::array(&mut out, doc, "ROWS", "u16", &rows);
+    trie::array(
+        &mut out,
+        "The property record at each place.",
+        "RECORD",
+        "u16",
+        &record,
+    );
+    trie::array(&mut out, "The class at each place.", "CLASS", "u8", &class);
+    for (at, (table, column, ty)) in PASSES.into_iter().enumerate() {
         // Any byte has one, so that none needs a check.
-        let rest = repeat_n(value(&classes[0]), 256 - classes.len());
-        writeln!(out, "/// What each class has: {doc}").unwrap();
-        writeln!(
-            out,
-            "pub(in crate::unicode) static {table}: [{element}; 256] = ["
-        )
-        .unwrap();
-        trie::list(&mut out, classes.iter().map(value).chain(rest));
-        out.push_str("];\n\n");
+        let classes = classes.iter().chain(repeat(&classes[0])).take(256);
+        let prefix = if ty == "u8" { "" } else { &format!("{ty}::") };
+        let values = classes.map(|class| format!("{prefix}{}", source(ty, class[at])));
+        let doc = format!("The {} of each class.", column.replace('_', " "));
+        trie::array(&mut out, &doc, table, ty, &values.collect::<Vec<_>>());
     }
 
-    let bidi = PASSES.iter().position(|pass| pass.0 == "BIDI");
-    let bidi = &passes[bidi.expect("a pass")];
-    let mut raising = Vec::new();
-    for name in RAISING {
-        let value = ucd.values("bc")?.find(name);
-        raising.push(value.ok_or_else(|| format!("no Bidi_Class {name}"))? as i64);
-    }
-    let holds = |c: u32| raising.contains(&bidi[c as usize]);
-    writeln!(
-        out,
-        "/// The first bytes, as `simd::pairs::Pairs` has them, of the characters that can
-/// put one of a paragraph at level 0 on a higher level (UAX #9)."
-    )
-    .unwrap();
-    let pairs = trie::hexadecimal(&trie::pairs(holds));
-    writeln!(
-        out,
-        "pub(in crate::unicode) static RAISING: [u8; 176] = {pairs};"
-    )
-    .unwrap();
+    let bidi = &columns["bidi_class"];
+    let holds = |c: u32| RAISING.contains(&&*source("BidiClass", bidi[c as usize]));
+    let doc = "The first bytes, as `simd::pairs::Pairs` has them, of the characters that can\n\
+        put one of a paragraph at level 0 on a higher level (UAX #9).";
+    trie::array(&mut out, doc, "RAISING", "u8", &trie::pairs(holds));
     Ok(out)
 }

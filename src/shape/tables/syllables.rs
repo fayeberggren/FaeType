@@ -456,7 +456,7 @@ ends: &[
 
 /// The kinds of each class of character: in `indic`, `khmer`, `myanmar` and
 /// `universal`, or 0 for one that is in no syllable but a *foreign* one.
-pub(super) static KINDS: [[u8; 4]; 128] = [
+pub(crate) static KINDS: [[u8; 4]; 128] = [
 [0, 0, 0, 41], [0, 0, 0, 0], [16, 13, 22, 40], [16, 13, 22, 7], [0, 0, 0, 42], [0, 0, 0, 35],
 [4, 0, 20, 26], [0, 0, 0, 36], [0, 0, 0, 7], [0, 0, 0, 18], [0, 0, 0, 6], [3, 0, 0, 18],
 [3, 0, 0, 20], [15, 0, 0, 7], [6, 0, 0, 7], [7, 0, 0, 7], [9, 0, 0, 14], [9, 0, 0, 16],

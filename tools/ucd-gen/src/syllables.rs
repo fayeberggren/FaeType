@@ -512,12 +512,10 @@ pub fn generate(
         out.push_str("],\n};\n}\n\n");
     }
     let (class_of, classes) = number(kinds_of);
-    out.push_str(
-        "/// The kinds of each class of character: in `indic`, `khmer`, `myanmar` and\n\
-         /// `universal`, or 0 for one that is in no syllable but a *foreign* one.\n",
-    );
     let classes: Vec<String> = classes.iter().map(|kinds| format!("{kinds:?}")).collect();
-    trie::array(&mut out, "KINDS", "[u8; 4]", &classes);
+    let doc = "The kinds of each class of character: in `indic`, `khmer`, `myanmar` and\n\
+        `universal`, or 0 for one that is in no syllable but a *foreign* one.";
+    trie::array(&mut out, doc, "KINDS", "[u8; 4]", &classes);
     let class_of = class_of.into_iter().map(|class| class as i64);
     columns.insert("syllable_class", class_of.collect());
     Ok(out)

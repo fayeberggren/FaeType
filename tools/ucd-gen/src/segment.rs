@@ -1,8 +1,6 @@
 //! `src/unicode/tables/segment.rs`: the automata of UAX #14's and UAX #29's
 //! rules, over the classes of characters that no rule tells apart.
 
-use std::fmt::Write;
-
 use crate::automaton::{ANSWERS, BREAK, HELD, HOLD, MANDATORY, MARK, Set, compile, names, number};
 use crate::props::Columns;
 use crate::trie;
@@ -293,16 +291,15 @@ pub(super) const END: u8 = {END};
         }
         classes.resize(WIDTH, vec![0; rows.len()]);
         classes.swap(end, WIDTH - 1);
-        writeln!(
-            out,
-            "/// The cell at the text's start for the rules `{table}`.
-pub(super) const {table}: u16 = {};",
-            table_cells.len()
-        )
-        .unwrap();
-        let start = table_cells.len() as u16;
+        let doc = format!("The cell at the text's start for the rules `{table}`.");
+        let start = table_cells.len();
+        trie::item(
+            &mut out,
+            &doc,
+            &format!("pub(super) const {table}: u16 = {start};"),
+        );
         for state in 0..rows.len() {
-            table_cells.extend(classes.iter().map(|class| start + class[state]));
+            table_cells.extend(classes.iter().map(|class| start as u16 + class[state]));
         }
     }
     if table_cells.len() > STATE + WIDTH {
@@ -310,13 +307,9 @@ pub(super) const {table}: u16 = {};",
     }
     // No column of any byte lies past the end.
     table_cells.resize(STATE + 256, 0);
-    writeln!(
-        out,
-        "\n/// A row for each state of each set of rules, with a cell for each column of the set in
-/// `props`, and the last for the text's end."
-    )
-    .unwrap();
-    trie::array(&mut out, "CELLS", "u16", &table_cells);
+    let doc = "A row for each state of each set of rules, with a cell for each column of the set\n\
+        in `props`, and the last for the text's end.";
+    trie::array(&mut out, doc, "CELLS", "u16", &table_cells);
     // In Chinese and Japanese text a line may break before U+301C WAVE DASH and
     // U+30A0 KATAKANA-HIRAGANA DOUBLE HYPHEN, as before an ideograph.
     let mut line = columns["line_class"].clone();

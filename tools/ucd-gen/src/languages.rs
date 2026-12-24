@@ -3,11 +3,10 @@
 //! language subtags, and CLDR's aliases of languages.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
-use crate::trie;
+use crate::trie::array;
 
 /// Tags that only a script or variant subtag asks for.
 const BY_SUBTAG: [&str; 5] = ["KGE", "PGR", "SYRE", "SYRJ", "SYRN"];
@@ -220,20 +219,16 @@ pub fn generate(data: &Path) -> Result<String, String> {
          // tags and IANA language subtags, and CLDR; do not edit. THIRD-PARTY.txt\n\
          // lists them.\n\n",
     );
-    writeln!(out, "/// The tags that `LANGUAGES` names.").unwrap();
     let padded: Vec<String> = tags.iter().map(|tag| format!("*b\"{tag:<4}\"")).collect();
-    trie::array(&mut out, "TAGS", "[u8; 4]", &padded);
-    out.push_str(
-        "/// The tags of a language as places in `TAGS`, the best first, sorted by its\n\
-         /// code. A place past the end stands for no tag. Here and below a name is a\n\
-         /// number, five bits for each letter and 27 for a hyphen.\n",
-    );
-    trie::array(&mut out, "LANGUAGES", "(u16, u16)", &rows);
-    out.push_str(
-        "/// The tags that BCP 47 calls grandfathered, sorted, and the language that each\n\
-         /// counts as.\n",
-    );
-    trie::array(&mut out, "GRANDFATHERED", "(u64, u16)", &grandfathered);
+    let doc = "The tags that `LANGUAGES` names.";
+    array(&mut out, doc, "TAGS", "[u8; 4]", &padded);
+    let doc = "The tags of a language as places in `TAGS`, the best first, sorted by its\n\
+        code. A place past the end stands for no tag. Here and below a name is a\n\
+        number, five bits for each letter and 27 for a hyphen.";
+    array(&mut out, doc, "LANGUAGES", "(u16, u16)", &rows);
+    let doc = "The tags that BCP 47 calls grandfathered, sorted, and the language that each\n\
+        counts as.";
+    array(&mut out, doc, "GRANDFATHERED", "(u64, u16)", &grandfathered);
     Ok(out)
 }
 

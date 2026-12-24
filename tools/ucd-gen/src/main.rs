@@ -52,7 +52,7 @@ fn generate(root: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     let segment = segment::generate(&ucd, &header, &mut columns)?;
     let additional = root.join("target/data/ms-font-tools");
     let syllables = syllables::generate(&ucd, &header, &mut columns, &extensions, &additional)?;
-    let props = props::generate(&ucd, &header, columns, &extensions)?;
+    let props = props::generate(&ucd, &header, &columns, &extensions)?;
     let normalize = normalize::generate(&ucd, &header)?;
     let case = case::generate(&ucd, &header)?;
     let mut files = vec![

@@ -4,7 +4,7 @@
 
 /// The sequences, sorted by their last two, which no two share. Before a
 /// pair stands a 0.
-pub(super) static SEQUENCES: [[char; 3]; 100] = [
+pub(crate) static SEQUENCES: [[char; 3]; 100] = [
 ['\u{0}', '\u{905}', '\u{93A}'], ['\u{0}', '\u{905}', '\u{93B}'], ['\u{0}', '\u{905}', '\u{93E}'],
 ['\u{0}', '\u{905}', '\u{945}'], ['\u{0}', '\u{905}', '\u{946}'], ['\u{0}', '\u{905}', '\u{949}'],
 ['\u{0}', '\u{905}', '\u{94A}'], ['\u{0}', '\u{905}', '\u{94B}'], ['\u{0}', '\u{905}', '\u{94C}'],

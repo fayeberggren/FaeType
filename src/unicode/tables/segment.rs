@@ -20,16 +20,19 @@ pub(super) const END: u8 = 63;
 
 /// The cell at the text's start for the rules `GRAPHEME`.
 pub(super) const GRAPHEME: u16 = 0;
+
 /// The cell at the text's start for the rules `WORD`.
 pub(super) const WORD: u16 = 896;
+
 /// The cell at the text's start for the rules `SENTENCE`.
 pub(super) const SENTENCE: u16 = 2560;
+
 /// The cell at the text's start for the rules `LINE`.
 pub(super) const LINE: u16 = 3328;
 
-/// A row for each state of each set of rules, with a cell for each column of the set in
-/// `props`, and the last for the text's end.
-pub(super) static CELLS: [u16; 16576] = [
+/// A row for each state of each set of rules, with a cell for each column of the set
+/// in `props`, and the last for the text's end.
+pub(crate) static CELLS: [u16; 16576] = [
 65, 65, 129, 193, 257, 193, 321, 193, 193, 385, 449, 513, 577, 385, 193, 193, 513, 577, 641, 0, 0,
 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65, 65, 129, 193, 257, 193, 321, 193, 193, 385, 449, 513, 577, 385,

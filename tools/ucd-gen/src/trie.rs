@@ -7,7 +7,7 @@
 //! block's copy, up to the last block that holds anything but 0.
 
 use std::collections::HashMap;
-use std::fmt::{Display, UpperHex, Write};
+use std::fmt::{Display, Write};
 
 use crate::ucd::CODE_POINTS;
 
@@ -71,18 +71,10 @@ impl Trie {
         } else {
             "u16"
         };
-        writeln!(
-            out,
-            "/// The block of each {block} code points, for {what}."
-        )
-        .unwrap();
-        array(out, "INDEX", index_type, &self.index);
-        writeln!(
-            out,
-            "/// The distinct blocks of {what}, {block} values each."
-        )
-        .unwrap();
-        array(out, "BLOCKS", "u16", &self.blocks);
+        let doc = format!("The block of each {block} code points, for {what}.");
+        array(out, &doc, "INDEX", index_type, &self.index);
+        let doc = format!("The distinct blocks of {what}, {block} values each.");
+        array(out, &doc, "BLOCKS", "u16", &self.blocks);
     }
 }
 
@@ -130,33 +122,32 @@ pub fn set(trie: &Trie, values: &[u16], holds: impl Fn(u16) -> bool) -> Set {
 
 /// Writes `sets` of `what` as `PAIRS` and `WORDS`, an array of each. O(sets).
 pub fn sets(out: &mut String, what: &str, sets: &[Set]) {
-    let bytes: Vec<String> = sets.iter().map(|set| hexadecimal(&set.pairs)).collect();
-    writeln!(out, "/// {what}: the first bytes in UTF-8.").unwrap();
-    array(out, "PAIRS", "[u8; 176]", &bytes);
-    let words: Vec<String> = sets.iter().map(|set| hexadecimal(&set.words)).collect();
-    writeln!(out, "/// {what}: a word for each of the `BLOCKS`.").unwrap();
+    let bytes: Vec<String> = sets.iter().map(|set| format!("{:?}", set.pairs)).collect();
+    let doc = format!("{what}: the first bytes in UTF-8.");
+    array(out, &doc, "PAIRS", "[u8; 176]", &bytes);
+    let words: Vec<String> = sets.iter().map(|set| format!("{:?}", set.words)).collect();
+    let doc = format!("{what}: a word for each of the `BLOCKS`.");
     let element = format!("[u64; {}]", sets[0].words.len());
-    array(out, "WORDS", &element, &words);
+    array(out, &doc, "WORDS", &element, &words);
 }
 
-/// An array of `values` as Rust source. O(values).
-pub fn hexadecimal<T: UpperHex>(values: &[T]) -> String {
-    let mut out = String::from("[\n");
-    list(&mut out, values.iter().map(|value| format!("{value:#X}")));
-    out + "]"
+/// Writes `item` with the lines of `doc` before it. O(length).
+pub fn item(out: &mut String, doc: &str, item: &str) {
+    for line in doc.lines() {
+        writeln!(out, "/// {line}").unwrap();
+    }
+    writeln!(out, "{item}\n").unwrap();
 }
 
-/// Writes `pub(super) static NAME: [TYPE; N]` with the values wrapped into
-/// lines. O(values).
-pub fn array<T: Display>(out: &mut String, name: &str, element: &str, values: &[T]) {
-    writeln!(
-        out,
-        "pub(super) static {name}: [{element}; {}] = [",
+/// Writes the array `name` of `values` with the values wrapped into lines.
+/// O(values).
+pub fn array<T: Display>(out: &mut String, doc: &str, name: &str, element: &str, values: &[T]) {
+    let mut array = format!(
+        "pub(crate) static {name}: [{element}; {}] = [\n",
         values.len()
-    )
-    .unwrap();
-    list(out, values.iter());
-    out.push_str("];\n\n");
+    );
+    list(&mut array, values.iter());
+    item(out, doc, &(array + "];"));
 }
 
 /// Writes comma-separated items wrapped at 100 columns. O(items).
