@@ -780,17 +780,17 @@ impl<'a> Context<'a> {
     }
 
     /// Shares `room` pixels equally by the opportunities of the line `segments`,
-    /// in visual order, among what it shows up to its last content cluster, which
-    /// starts at byte offset `last`, and past the last tab, so that what follows
-    /// the tab stays at its stop (CSS Text 3, 6.1): those between two clusters of
-    /// a segment, and those between two segments that show side by side. There
-    /// too a word separator has one after it, so on its right only where it runs
-    /// left to right, and a block-script character has one on either side. The
-    /// space lies in the segment that ends there, as it does where one is cut in
-    /// two, or in the left one where both start there. Whether there is any
-    /// opportunity. O(s + h) for s segments and h clusters at their ends that
-    /// hang or are hidden.
-    fn fill(&self, segments: &mut [Segment], last: usize, room: f64) -> bool {
+    /// in visual order, and places them anew: those among what it shows up to its
+    /// last content cluster, which starts at byte offset `last`, and past the last
+    /// tab, so that what follows the tab stays at its stop (CSS Text 3, 6.1). They
+    /// lie between two clusters of a segment, and between two segments that show
+    /// side by side. There too a word separator has one after it, so on its right
+    /// only where it runs left to right, and a block-script character has one on
+    /// either side. The space lies in the segment that ends there, as it does where
+    /// one is cut in two, or in the left one where both do or neither does. The
+    /// segments' advance then, or None where there is no opportunity. O(s + h) for
+    /// s segments and h clusters at their ends that hang or are hidden.
+    fn fill(&self, segments: &mut [Segment], last: usize, room: f64) -> Option<f64> {
         let first = |segment: &Segment| {
             let cluster = &self.shapes(&segment.piece).clusters[segment.piece.clusters.start];
             (cluster.range().start, cluster.kind)
@@ -834,12 +834,17 @@ impl<'a> Context<'a> {
                 segments[s].ends[side] = takes;
             }
         }
-        if count > 0 {
-            for segment in segments {
-                segment.justify.each = room / count as f64;
-            }
+        if count == 0 {
+            return None;
         }
-        count > 0
+        let mut x = 0.0f64;
+        for segment in segments {
+            segment.justify.each = room / count as f64;
+            segment.x = x;
+            let clusters = segment.piece.clusters.clone();
+            x += self.placed(segment).advance(clusters);
+        }
+        Some(x)
     }
 }
 
@@ -880,23 +885,21 @@ pub(super) fn place(
     if context.paragraph.source.spaced {
         context.trim(segments, last);
     }
-    let indent = f64::from(broken.indent);
-    let mut content = round_up(broken.room + indent).max(0.0);
-    if let (Some(width), Some(last)) = (context.justify, last) {
-        let advance = |segment: &Segment| {
-            let clusters = segment.piece.clusters.clone();
-            context.placed(segment).advance(clusters)
-        };
-        let room = f64::from(width) - indent - (segments.iter().map(advance).sum::<f64>() - hang);
-        if room > 0.0 && context.fill(segments, last, room) {
-            content = width;
-        }
-    }
     let mut x = 0.0f64;
     for segment in &mut *segments {
         segment.x = x;
         let clusters = segment.piece.clusters.clone();
-        x += context.placed(segment).advance(clusters);
+        x += context.placed(segment).own(clusters);
+    }
+    let indent = f64::from(broken.indent);
+    let mut content = round_up(broken.room + indent).max(0.0);
+    if let (Some(width), Some(last)) = (context.justify, last) {
+        let room = f64::from(width) - indent - (x - hang);
+        if room > 0.0
+            && let Some(filled) = context.fill(segments, last, room)
+        {
+            (x, content) = (filled, width);
+        }
     }
     // Without content all of it hangs, but for what its ends drop.
     let hang = last.map_or(x, |_| hang);
