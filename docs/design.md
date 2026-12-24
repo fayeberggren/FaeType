@@ -1386,9 +1386,9 @@ its parts are equal.
 Writing Modes 4, 4.2): halfway between the bottom and the top of the ideographic
 em box where `FaceInstance::baselines` gives both, else halfway between ascender
 and descender. An upright glyph is centred on it. The line's baseline is still
-where the dominant run's turned glyphs sit. An [inline box](#step-2-shape) has
-its own baseline on the central one of the dominant run, so one that reaches as
-far above it as below stands in the middle.
+the dominant run's, as far below the central one as that run's face has it. An
+[inline box](#step-2-shape) has its own baseline on the central one, so one that
+reaches as far above it as below stands in the middle.
 
 The turned text of a paragraph is centred by one height above its alphabetic
 baseline, per em: that at which its first turned word has the central baseline. A

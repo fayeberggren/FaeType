@@ -160,10 +160,7 @@ impl Paragraph {
             true => turned(&items, text, &source.spans),
             false => None,
         };
-        let mut frame = match (dominant, word) {
-            (Some(run), Some(word)) => Frame::vertical(&given, run.orientation, &metrics(word)),
-            _ => Frame::new(&given),
-        };
+        let mut frame = Frame::new(&given, word.map(&mut metrics).as_ref());
         // Of the style alone, not of the face that a fallback chose, so that
         // paragraphs of one style have one strut in every script, about the centre
         // of a vertical line.
@@ -257,7 +254,8 @@ impl Paragraph {
             let starts = last.is_none_or(|c| props::get(c).bidi_class == BidiClass::B);
             let indent = if starts { measure.indent } else { 0.0 };
             let after = self.after();
-            let metrics = after.on(&Frame::new(&after), self.source.lying()).metrics;
+            let frame = Frame::new(&after, None);
+            let metrics = after.on(&frame, self.source.lying()).metrics;
             let height = measure.line_height;
             let metrics = height.map_or(metrics, |height| about(metrics, height));
             rows.push(Row::empty((len, segments.len()), metrics, top, indent));

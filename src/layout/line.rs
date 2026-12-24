@@ -406,7 +406,7 @@ pub struct Line<'a> {
     /// line before it is below it.
     pub top: f32,
     /// Its baseline: `top` plus half the line gap plus `ascent`, where the
-    /// glyph origins of its paragraph's dominant run sit.
+    /// glyph origins of its paragraph's dominant run sit in horizontal text.
     pub baseline: f32,
     /// The largest ascent, descent, and line gap of its faces, in pixels,
     /// each ascent and descent from `baseline`, moved by its item's

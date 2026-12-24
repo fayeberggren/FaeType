@@ -140,45 +140,28 @@ pub(super) struct ScriptMetrics {
 pub(super) struct Frame {
     /// The paragraph's baseline table.
     pub baselines: Baselines,
-    /// The height of the central baseline of a vertical line in it.
+    /// The height of the central baseline of a vertical line in it
+    /// ([`ScriptMetrics::central`]).
     central: f32,
     /// How far above its alphabetic baseline text turned on that line has the
     /// central one, per em: one height for all of a paragraph's, so that words in
-    /// any faces lie level. Without a turned item, that of the text's own face
-    /// ([`ScriptMetrics::central`]).
-    turned: Option<f32>,
+    /// any faces lie level. In an `f64`, times its size it is the very height it
+    /// comes from. Without a turned item, that of the text's own face.
+    turned: Option<f64>,
     /// The ascent, descent, and line gap that text in the first faces of its
     /// styles has where the height of its lines is set.
     pub strut: Option<[f32; 3]>,
 }
 
 impl Frame {
-    /// The frame of a paragraph whose dominant run has `metrics`. O(1).
-    pub fn new(metrics: &ScriptMetrics) -> Frame {
+    /// The frame of a paragraph whose dominant run has `metrics`, and the
+    /// [`turned`] item of its vertical lines, if any, those of `word`. O(1).
+    pub fn new(metrics: &ScriptMetrics, word: Option<&ScriptMetrics>) -> Frame {
         Frame {
             baselines: metrics.baselines,
             central: metrics.central(),
-            turned: None,
+            turned: word.map(|word| f64::from(word.central()) / f64::from(word.size)),
             strut: None,
-        }
-    }
-
-    /// The frame of a paragraph in vertical lines whose dominant run has `metrics`
-    /// in `orientation`, and whose turned text lies as its [`turned`] item does,
-    /// centred with the metrics `word`. O(1).
-    pub fn vertical(
-        metrics: &ScriptMetrics,
-        orientation: Orientation,
-        word: &ScriptMetrics,
-    ) -> Frame {
-        let turned = word.central() / word.size;
-        Frame {
-            central: match orientation {
-                Orientation::Turned => turned * metrics.size,
-                Orientation::Level | Orientation::Upright => metrics.central(),
-            },
-            turned: Some(turned),
-            ..Frame::new(metrics)
         }
     }
 
@@ -268,10 +251,11 @@ impl ScriptMetrics {
                 (shift, shift)
             }
             Orientation::Turned => {
-                let central = frame.turned.map(|height| height * self.size);
-                let shift = frame.central - central.unwrap_or_else(|| self.central());
+                let own = self.central();
+                let level = |height| (height * f64::from(self.size)) as f32;
+                let shift = frame.central - frame.turned.map_or(own, level);
                 // It takes as much room on either side of its own central baseline.
-                (shift, shift + (self.central() - self.middle()))
+                (shift, shift + (own - self.middle()))
             }
             Orientation::Upright => (frame.central, frame.central - self.middle()),
         };
@@ -1171,7 +1155,7 @@ mod tests {
             span: 0,
             level,
             orientation: Orientation::Level,
-            setting: metrics.on(&Frame::new(&metrics), Orientation::Level),
+            setting: metrics.on(&Frame::new(&metrics, None), Orientation::Level),
             shaped: Shaped::default(),
         };
         let source = Source {
