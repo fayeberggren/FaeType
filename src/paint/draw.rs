@@ -5,7 +5,7 @@
 use super::blend::Mode;
 use super::canvas::{Canvas, Layer};
 use super::gradient::Shader;
-use super::pixels::{self, Block, Cover, LANES, Plane};
+use super::pixels::{self, Block, Cover, LANES, Plane, lanes};
 use super::plan::{Plan, Step};
 use super::{BAND, Bounds, Error, Images, MaskKind, Pixel, Shape, Space, fraction};
 use crate::raster::cells::Rasterizer;
@@ -151,7 +151,7 @@ impl Drawing<'_> {
             let row = self.cover.span_mut(y, &region);
             row.fill([255; LANES]);
             for (at, side) in [0, row.len() - 1].into_iter().zip(pixels::sides(&region)) {
-                row[at] = std::array::from_fn(|i| row[at][i] & side[i]);
+                row[at] = lanes(|i| row[at][i] & side[i]);
             }
         }
     }
@@ -173,11 +173,13 @@ impl Task for Fill<'_> {
     #[inline(always)]
     fn run(self) {
         let region = &self.region;
+        if let Shader::Image(texture) = self.shader {
+            return texture.fill(self.pixels, region, self.cover, self.plane);
+        }
         let first = pixels::blocks(region).start;
         for y in region.y0..region.y1 {
             let row = self.plane.span_mut(y, region);
-            let cover = self.cover.span(y, region);
-            self.shader.fill(row, cover, first, y, self.pixels);
+            self.shader.fill(row, self.cover.span(y, region), first, y);
         }
     }
 }
@@ -207,15 +209,23 @@ impl Task for Blend<'_> {
                 if *cover == [0; LANES] {
                     continue;
                 }
-                let mut effect = cover.map(|cover| f32::from(cover) / 255.0);
+                let source = content.get(at);
+                let over = self.mode == Mode::SourceOver;
+                if over && source.is_none_or(Block::is_clear) {
+                    continue;
+                }
+                let source = source.copied().unwrap_or_default();
+                let mut effect = lanes(|i| f32::from(cover[i]) / 255.0);
                 if let Some((kind, mask)) = &mask {
                     let mask = mask.block(at);
-                    for (i, effect) in effect.iter_mut().enumerate() {
-                        *effect *= kind.of(mask.get(i));
-                    }
+                    effect = lanes(|i| effect[i] * kind.of(mask.get(i)));
                 }
-                let source = content.block(at).map(|c| c.map(|v| v * self.opacity));
-                block.composite(self.mode, source, &effect);
+                if over {
+                    block.over(&source, &lanes(|i| effect[i] * self.opacity));
+                } else {
+                    let source = Block::of(|c| lanes(|i| source.0[c][i] * self.opacity));
+                    block.composite(self.mode, source, &effect);
+                }
             }
         }
     }

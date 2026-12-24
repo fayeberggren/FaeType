@@ -8,7 +8,7 @@
 use std::ops::Range;
 
 use super::{Bounds, blend, blend::Mode};
-pub(super) use crate::image::pixels::{Block, Encode, Form, LANES};
+pub(super) use crate::image::pixels::{Block, Encode, Form, LANES, lanes};
 use crate::simd::{Kernel, Task};
 
 /// The coverage of eight neighbouring pixels, of 255.
@@ -17,17 +17,22 @@ pub(super) type Cover = [u8; LANES];
 impl Block {
     /// Composites `source`, weighted by `cover`, source-over. O(1).
     #[inline(always)]
-    pub fn over(&mut self, source: &Block, cover: &Cover) {
-        for (i, &cover) in cover.iter().enumerate() {
-            let weight = f32::from(cover) / 255.0;
-            let [r, g, b, a] = source.get(i).map(|v| v * weight);
-            let [dr, dg, db, da] = self.get(i);
-            let keep = 1.0 - a;
-            self.set(
-                i,
-                [r + dr * keep, g + dg * keep, b + db * keep, a + da * keep],
-            );
+    pub fn cover(&mut self, source: &Block, cover: &Cover) {
+        self.over(source, &lanes(|i| f32::from(cover[i]) / 255.0));
+    }
+
+    /// Composites `source`, each pixel weighted by its own of `weights`,
+    /// source-over. O(1).
+    #[inline(always)]
+    pub fn over(&mut self, source: &Block, weights: &[f32; LANES]) {
+        // All of it, of opaque pixels.
+        if source.0[3] == [1.0; LANES] && *weights == [1.0; LANES] {
+            *self = *source;
+            return;
         }
+        let (from, to) = (&source.0, &self.0);
+        let left = lanes(|i| 1.0 - from[3][i] * weights[i]);
+        *self = Block::of(|c| lanes(|i| from[c][i] * weights[i] + to[c][i] * left[i]));
     }
 
     /// It composited onto `below` under `mode`. O(1).
@@ -43,12 +48,7 @@ impl Block {
     /// way from what it is to the result. O(1).
     #[inline(always)]
     pub fn composite(&mut self, mode: Mode, source: Block, effect: &[f32; LANES]) {
-        let result = source.onto(self, mode);
-        for (values, result) in self.0.iter_mut().zip(&result.0) {
-            for ((value, result), effect) in values.iter_mut().zip(result).zip(effect) {
-                *value += (result - *value) * effect;
-            }
-        }
+        *self = self.mix(&source.onto(self, mode), effect);
     }
 }
 
@@ -177,11 +177,17 @@ impl<'a, T: Copy + Default> Row<'a, T> {
         self.values
     }
 
+    /// The block `at`, if the plane has it. O(1).
+    #[inline(always)]
+    pub fn get(&self, at: i32) -> Option<&'a T> {
+        let index = at.wrapping_sub(self.window.x0.div_euclid(LANES as i32)) as u32 as usize;
+        self.values.get(index)
+    }
+
     /// The block `at`, zeros where the plane has none. O(1).
     #[inline(always)]
     pub fn block(&self, at: i32) -> T {
-        let index = at.wrapping_sub(self.window.x0.div_euclid(LANES as i32)) as u32 as usize;
-        self.values.get(index).copied().unwrap_or_default()
+        self.get(at).copied().unwrap_or_default()
     }
 }
 
@@ -193,11 +199,14 @@ impl Row<'_, Block> {
             x.div_euclid(LANES as i32),
             x.rem_euclid(LANES as i32) as usize,
         );
-        let (left, right) = (self.block(at), self.block(at + 1));
-        Block(std::array::from_fn(|c| {
-            let both = [left.0[c], right.0[c]];
-            std::array::from_fn(|i| both.as_flattened()[skip + i])
-        }))
+        let mut block = self.block(at);
+        if skip > 0 {
+            for (values, next) in block.0.iter_mut().zip(self.block(at + 1).0) {
+                let both = [*values, next];
+                *values = lanes(|i| both.as_flattened()[skip + i]);
+            }
+        }
+        block
     }
 }
 
@@ -229,7 +238,7 @@ impl<F: Fn(i32, Block) -> Block, R: Fn(i32) -> F> Task for Map<'_, R> {
             }
             for (at, side) in [0, row.len() - 1].into_iter().zip(sides) {
                 for values in &mut row[at].0 {
-                    *values = std::array::from_fn(|i| if side[i] == 0 { 0.0 } else { values[i] });
+                    *values = lanes(|i| if side[i] == 0 { 0.0 } else { values[i] });
                 }
             }
         }

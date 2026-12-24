@@ -48,6 +48,7 @@ mod pixels;
 mod plan;
 #[cfg(test)]
 mod tests;
+mod texture;
 
 use std::fmt;
 use std::sync::Arc;
