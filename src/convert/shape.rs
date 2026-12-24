@@ -8,7 +8,6 @@ use super::layers::{self, Contours, Layers, POINTS};
 use super::variations::{Regions, axis};
 use crate::container::Sfnt;
 use crate::flatten::{Polygons, flatten_within};
-use crate::outline::cff::{CFF_STACK, CFF2_STACK};
 use crate::outline::{Command, Point, Work, cff, glyf, limit};
 use crate::overlap::Sweep;
 use crate::paint::{Affine, apply};
@@ -18,10 +17,6 @@ use crate::tables::gvar::Gvar;
 use crate::tables::metrics::{Head, Header, Metrics, Vorg, glyph_count};
 use crate::tables::var::{self, Fvar, Store};
 use crate::tables::{Error, Result, Tag};
-
-/// The most regions of a glyph: those of a CFF2 `blend` beside the other
-/// operands of its operator.
-const MAX_REGIONS: usize = CFF2_STACK - 1 - CFF_STACK;
 
 /// The parts of a layer, as [`Grid::next`] adds them, that its points take
 /// themselves with all that is done to each, measured.
@@ -436,11 +431,10 @@ impl<'a> Glyphs<'a> {
     }
 
     /// Reads `glyph` into [`Glyphs::shape`], and returns where it is placed. An
-    /// outline with more regions than there is room for, or whose variations
-    /// [`Layers::still`] leaves out, comes at the default location alone, and
-    /// [`Glyphs::still`] counts it. O(w + p × l + r × (r × a + log r)) for w
-    /// units of the decoder's work, p points in l layers, and r regions of a
-    /// axes.
+    /// outline whose variations [`Layers::still`] leaves out comes at the default
+    /// location alone, and [`Glyphs::still`] counts it. O(w + p × l + r × (r × a +
+    /// log r)) for w units of the decoder's work, p points in l layers, and r
+    /// regions of a axes.
     pub fn read(&mut self, glyph: u16) -> Result<Placement> {
         self.shape = None;
         let mut placement = Placement {
@@ -546,11 +540,6 @@ impl<'a> Glyphs<'a> {
                 shape.layers.push(points);
                 shape.regions.push(region);
             }
-        }
-        if shape.regions.len() > MAX_REGIONS {
-            self.layers.still = true;
-            shape.layers.truncate(1);
-            shape.regions.clear();
         }
         self.still += usize::from(self.layers.still);
         self.order(&mut shape)?;
@@ -837,6 +826,25 @@ pub mod tests {
                 .unwrap();
             assert_eq!((shape.layers.len(), glyphs.still), (layers, still));
         }
+    }
+
+    #[test]
+    fn a_part_takes_work_in_every_layer() {
+        // The work of a composite that has glyph 0 so many times.
+        let spent = |count| {
+            let header = [&[0xff; 2][..], &[0; 8]].concat();
+            let part = [0, 0x22, 0, 0, 0, 0];
+            let mut other = [header, part.repeat(count)].concat();
+            let last = other.len() - part.len();
+            other[last + 1] = 2;
+            let face = moved(&[BY_ONE; 400], &other);
+            let mut work = u64::MAX;
+            let mut glyphs = Glyphs::new(&face, false, &mut work).unwrap();
+            glyphs.read(1).unwrap();
+            u64::MAX - work
+        };
+        let each = (spent(101) - spent(1)) / 100;
+        assert!((400..1000).contains(&each), "{each}");
     }
 
     #[test]

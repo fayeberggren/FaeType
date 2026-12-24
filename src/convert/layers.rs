@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use super::shape::Verb;
 use super::variations::{Region, Regions, axis};
-use crate::outline::cff::{self, CFF2_STACK};
+use crate::outline::cff::{self, CFF_STACK, CFF2_STACK};
 use crate::outline::glyf::{self, Budget, Component};
 use crate::outline::{CffSink, Hints, Point, Sink, Work};
 use crate::tables::glyf::glyph;
@@ -19,12 +19,23 @@ use crate::tables::gvar;
 use crate::tables::var::Store;
 use crate::tables::{Error, Result};
 
+/// The most regions of a glyph: those of a CFF2 `blend` beside the other
+/// operands of its operator.
+const MAX_REGIONS: usize = CFF2_STACK - 1 - CFF_STACK;
+
 /// The most points of a glyph over all its layers.
 const MAX_LAYERED: usize = 1 << 22;
 
 /// The points of a layer that a unit of the decoders' work ([`Work`]) stands
 /// for, measured.
 pub const POINTS: u64 = 8;
+
+/// The points that a layer itself takes as much work as, each time a component
+/// or an operator adds to it, however few points that has. Measured.
+const LAYER: u64 = 12;
+
+/// The work of a tuple beside that on its points and axes, measured.
+const TUPLE: u64 = 12;
 
 /// The layers of a glyph.
 #[derive(Debug, Default)]
@@ -40,8 +51,9 @@ pub struct Layers {
     kept: HashMap<u16, Kept>,
     held: usize,
     /// Whether the glyph came without its variations: where they cannot be
-    /// read, pass [`MAX_LAYERED`], or are no sum of its regions' parts, as
-    /// those of a blend of blends are not ([`Cff::branches`]).
+    /// read, pass [`MAX_REGIONS`] or [`MAX_LAYERED`], or are no sum of its
+    /// regions' parts, as those of a blend of blends are not
+    /// ([`Cff::branches`]).
     pub still: bool,
 }
 
@@ -98,10 +110,11 @@ impl Layers {
         }
     }
 
-    /// Whether `more` points in each layer have room, without which the
-    /// variations go. O(1).
+    /// Whether the layers so far have room, with `more` points in each, without
+    /// which the variations go. O(1), and O(r) for r regions that go.
     fn room(&mut self, more: usize) -> bool {
-        let fits = (self.points[0].len() + more) * self.points.len() <= MAX_LAYERED;
+        let fits = self.regions.len() <= MAX_REGIONS
+            && (self.points[0].len() + more) * self.points.len() <= MAX_LAYERED;
         if !fits {
             self.stop();
         }
@@ -238,7 +251,8 @@ impl Glyf<'_, '_> {
                     &mut moved,
                 )?;
             }
-            self.budget.work.charge(moved.spent / POINTS + 1)?;
+            let spent = moved.spent + LAYER * layers.len() as u64;
+            self.budget.work.charge(spent / POINTS + 1)?;
             if layers[0].len() > glyf::MAX_POINTS {
                 return Err(Error::Limit("points of a glyph"));
             }
@@ -251,8 +265,9 @@ impl Glyf<'_, '_> {
     /// O(l) for l layers.
     fn phantoms(&mut self) -> Vec<[Point; 4]> {
         let last = |points: &mut Vec<Point>| {
-            let last = points.split_off(points.len() - 4);
-            last.try_into().expect("four points")
+            let last = *points.last_chunk().expect("four points");
+            points.truncate(points.len() - 4);
+            last
         };
         self.layers.points.iter_mut().map(last).collect()
     }
@@ -333,7 +348,7 @@ impl Glyf<'_, '_> {
             let Some(tuple) = tuples.next(&mut apply_whole, work)? else {
                 return Ok(());
             };
-            work.charge(region.len().max(1) as u64)?;
+            work.charge(TUPLE + region.len() as u64)?;
             let at = self.layers.of(self.regions.id(region)?);
             if !self.layers.room(0) {
                 return Ok(());
@@ -373,7 +388,7 @@ pub struct Cff<'a> {
     blended: usize,
     /// How far the accent of a `seac` lies from its base glyph.
     offset: Point,
-    /// The operands taken in all layers.
+    /// What the layers took, in points.
     spent: u64,
 }
 
@@ -411,7 +426,8 @@ impl<'a> Cff<'a> {
     }
 
     /// Finds the layers of the regions of the item variation data `vsindex`.
-    /// O(r) for its r regions, and O(p) for the p points of each new layer.
+    /// O(r + l) for its r regions and l layers so far, and O(p) for the p points
+    /// of each new one.
     fn select(&mut self, vsindex: u16) {
         let regions = self
             .store
@@ -426,9 +442,12 @@ impl<'a> Cff<'a> {
             self.places.push(layer.unwrap_or(0));
         }
         self.data = Some(vsindex);
-        self.layers.fill();
-        let others = self.layers.points.len() - 1;
-        self.operands.resize_with(others, || vec![0.0; CFF2_STACK]);
+        if self.layers.room(0) {
+            self.layers.fill();
+            let others = self.layers.points.len() - 1;
+            self.operands.resize_with(others, || vec![0.0; CFF2_STACK]);
+            self.spent += LAYER * others as u64;
+        }
     }
 
     /// Whether the variations may choose what the operator `op` over `operands`
@@ -468,6 +487,8 @@ impl CffSink for Cff<'_> {
         // Deltas that vary themselves make no sum.
         if self.blended > place + count {
             self.layers.stop();
+        }
+        if self.layers.still {
             return;
         }
         self.blended = place + count;
@@ -482,27 +503,21 @@ impl CffSink for Cff<'_> {
     }
 
     fn operator(&mut self, op: [u8; 2], operands: &[f32]) {
-        let count = operands.len();
-        // The number of a subroutine alone leaves the stack.
-        let taken = match op[0] {
-            10 | 29 => count.saturating_sub(1)..count,
-            _ => 0..count,
-        };
         if self.branches(op, operands) {
             self.layers.stop();
         }
-        if !self.layers.room(count) {
+        // A call takes the number of its subroutine alone, which does not vary.
+        let count = operands.len();
+        if matches!(op, [10 | 29, _]) || !self.layers.room(count) {
             return;
         }
         let layers = self.layers.points[1..].iter_mut();
-        self.spent += (taken.len() * layers.len()) as u64;
+        self.spent += (count as u64 + LAYER) * layers.len() as u64;
         for (points, own) in layers.zip(&mut self.operands) {
-            if taken.start == 0 {
-                cff::draw_layer(op, operands, &own[..count], points);
-            }
-            own[taken.clone()].fill(0.0);
+            cff::draw_layer(op, operands, &own[..count], points);
+            own[..count].fill(0.0);
         }
-        self.blended = self.blended.min(taken.start);
+        self.blended = 0;
     }
 
     fn set_offset(&mut self, offset: Point) {
