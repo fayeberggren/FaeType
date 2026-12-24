@@ -392,6 +392,7 @@ impl Cff {
                 }
                 let mut privates = HashMap::new();
                 let mut unread = data.len();
+                cff.fonts.reserve_exact(fonts.count as usize);
                 for index in 0..fonts.count {
                     let mut font_private = Private::default();
                     let mut found = None;
@@ -420,10 +421,10 @@ impl Cff {
                 cff.fd_select = Some((at, format));
             }
         } else if let Some((size, at)) = private {
-            cff.fonts.push(parse_private(size, at)?);
+            cff.fonts = vec![parse_private(size, at)?];
         }
         if cff.fonts.is_empty() {
-            cff.fonts.push(Private::default());
+            cff.fonts = vec![Private::default()];
         }
         Ok(cff)
     }
