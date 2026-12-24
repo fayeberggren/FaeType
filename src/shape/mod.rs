@@ -601,11 +601,6 @@ struct Recipe {
     subtables: Vec<Subtable>,
     /// The number of `GPOS`'s first entry, behind all of `GSUB`'s.
     placing: u16,
-    /// The entries that stay inside a syllable, from the first one up to the
-    /// next that doesn't, which can run through one syllable after the other.
-    /// None if that shows: where an entry draws, and in a run shaped against its
-    /// script, as there a deletion reaches the glyph before (C2).
-    units: Range<u16>,
     /// Each step behind the first ones, before the entry of its number.
     steps: Vec<(u16, Step)>,
     choices: Vec<Choice>,
@@ -992,7 +987,6 @@ mod tests {
             entries: vec![entry(true, 0b10), entry(false, 0)],
             subtables: vec![],
             placing: 1,
-            units: 0..1,
             steps: vec![],
             choices: vec![],
             settings: vec![setting(b"half", 1, 1), setting(b"half", 2, 2)],

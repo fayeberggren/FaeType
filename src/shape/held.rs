@@ -6,15 +6,14 @@
 //! known leaves every entry on.
 
 use std::mem::take;
-use std::ops::Range;
 
 use super::ledger::{Ledger, Sets};
 use super::row::{ASK, Row};
 use super::{Entry, Job, Place, Recipe, Record, Saw, Tried, View, history};
 use crate::lookup::Seed;
 
-/// Stands for the next glyph in a pair whose first one the row or the syllable
-/// ends with.
+/// Stands for the next glyph in a pair whose first one the row ends with, or the
+/// syllable for an entry that stays inside it.
 const END: u16 = 65_534;
 
 /// Stands for a next glyph whose number says too little: one that may be stepped
@@ -48,6 +47,8 @@ struct Turns {
     whole: u64,
     /// Those on where one of these switches is.
     switched: Vec<(u32, u64)>,
+    /// Those that stay inside a syllable.
+    inside: u64,
 }
 
 /// What is known of a glyph before another one.
@@ -91,6 +92,7 @@ impl Held {
             let mut turns = Turns::default();
             for (number, entry) in entries.iter().enumerate() {
                 let bit = 1 << number;
+                turns.inside |= u64::from(entry.inside) << number;
                 let same = |its: &&mut (u32, u64)| its.0 == entry.switches;
                 match turns.switched.iter_mut().find(same) {
                     _ if entry.switches == 0 => turns.whole |= bit,
@@ -150,6 +152,7 @@ impl Held {
 
     /// The entries of `word` in a set that are on with these `switches`.
     /// O(different switches).
+    #[inline(always)]
     fn entries(&self, number: u16, word: usize, switches: u32) -> u64 {
         let set = self.sets.get(number);
         let turns = &self.turns[word];
@@ -195,7 +198,7 @@ impl Held {
     fn mark(&mut self, job: &mut Job, word: usize) -> u64 {
         job.row.stand_for(word);
         let mut all = 0;
-        for place in job.row.stretch() {
+        for place in 0..job.row.len() {
             let mut entries = job.row.mark_at(place);
             if entries == ASK {
                 let sum;
@@ -221,11 +224,25 @@ impl Held {
             return Some((0, 0));
         }
         let next = behind(&job.row, place);
-        let pair = match self.pair(record.glyph, next) {
-            Some(pair) => pair,
-            None => self.meet(job, &record, next)?,
-        };
-        Some((self.entries(pair.set, word, record.switches), pair.sum))
+        let pair = self.known(job, &record, next)?;
+        let entries = self.entries(pair.set, word, record.switches);
+        let inside = self.turns[word].inside;
+        if inside == 0 || next == END || !ends_syllable(&job.row, place) {
+            return Some((entries, pair.sum));
+        }
+        let own = self.known(job, &record, END)?;
+        let own = self.entries(own.set, word, record.switches);
+        Some((entries & !inside | own & inside, pair.sum))
+    }
+
+    /// What is known of the glyph of `record` before `next`. O(1), or O(as for
+    /// [`Held::meet`]) for a pair that wasn't met yet.
+    #[inline(always)]
+    fn known(&mut self, job: &mut Job, record: &Record, next: u16) -> Option<Pair> {
+        match self.pair(record.glyph, next) {
+            Some(pair) => Some(pair),
+            None => self.meet(job, record, next),
+        }
     }
 
     /// What is known of the glyph of `record` before `next`, which it wasn't met
@@ -280,13 +297,21 @@ impl Held {
     }
 }
 
+/// Whether the glyph at `place`, which isn't the row's last, is a syllable's
+/// last one and begins matches. What stays inside a syllable then sees an end
+/// behind it. O(1).
+fn ends_syllable(row: &Row, place: Place) -> bool {
+    row[place].hidden == 0 && row[place + 1].syllable != row[place].syllable
+}
+
 /// What stands behind the glyph at `place`, as pairs name it. O(1).
+#[inline(always)]
 fn behind(row: &Row, place: Place) -> u16 {
     // A pair can step over this one, which then begins none itself.
     if row[place].hidden != 0 {
         return UNSEEN;
     }
-    if place + 1 == row.stretch().end {
+    if place + 1 == row.len() {
         return END;
     }
     let next = &row[place + 1];
@@ -294,7 +319,7 @@ fn behind(row: &Row, place: Place) -> u16 {
     if unseen { UNSEEN } else { next.glyph }
 }
 
-/// Asks for the marks of the stretch that are to be asked for: those of the 64
+/// Asks for the marks of the row that are to be asked for: those of the 64
 /// entries of `word` that may act on a glyph. All marks together. O(glyphs), and
 /// uncharged: it is asked for once for every 64 entries, and again only behind a
 /// pass, which goes by as many.
@@ -342,14 +367,15 @@ pub(super) fn learn(job: &mut Job, view: &View, place: Place, tried: &Tried) {
     // Without classes of the font flags pass over a glyph for what the run did to
     // it.
     let varies = view.flags != 0 && !job.gdef.has_glyph_classes();
-    let next = behind(&job.row, place);
-    // At a next glyph that the entry can't take it sees an end.
-    let ends =
-        |next: &Record| !view.is_on(next) || entry.inside && next.syllable != record.syllable;
+    let mut next = behind(&job.row, place);
+    if entry.inside && next != END && ends_syllable(&job.row, place) {
+        next = END;
+    }
     if tried.matched && !adds
         || varies
         || next == UNSEEN
-        || next != END && ends(&job.row[place + 1])
+        // At a next glyph where the entry is off it sees an end.
+        || next != END && !view.is_on(&job.row[place + 1])
         || !job.learning.pass(held.turns.len() as u64)
     {
         return;
@@ -359,8 +385,8 @@ pub(super) fn learn(job: &mut Job, view: &View, place: Place, tried: &Tried) {
 
 /// Adds the sums of all pairs to the advances, and flags those that count (C5).
 /// O(glyphs).
-pub(super) fn add_sums(job: &mut Job, places: Range<Place>) {
-    for place in places {
+pub(super) fn add_sums(job: &mut Job) {
+    for place in 0..job.row.len() {
         let sum = job.row[place].sum;
         if sum != 0 {
             let glyph = &mut job.placed[place];

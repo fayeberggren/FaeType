@@ -476,13 +476,13 @@ pub(in crate::shape) fn varied(tables: Tables, weight: f32) -> FaceInstance {
     FaceInstance::new(font(tables).face().clone(), &[(Tag::new(b"wght"), weight)])
 }
 
-/// Puts the first glyph of each syllable of the stretch behind the others, and
+/// Puts the first glyph of each syllable behind the others, and
 /// a dotted circle before a syllable that then begins with a mark.
 fn rearrange(job: &mut Job) {
-    let mut start = job.row.stretch().start;
-    while start < job.row.stretch().end {
+    let mut start = 0;
+    while start < job.row.len() {
         let own = |place: &Place| job.row[*place].syllable == job.row[start].syllable;
-        let mut end = start + (start..job.row.stretch().end).take_while(own).count();
+        let mut end = start + (start..job.row.len()).take_while(own).count();
         job.row.rotate(start..end, 1);
         if job.row[start].is_mark() && job.row.insert_circle(start, start, glyph('b')) {
             end += 1;
@@ -493,7 +493,7 @@ fn rearrange(job: &mut Job) {
 
 /// Turns a switch on at every glyph `a` and off at others.
 fn switch(job: &mut Job) {
-    for place in job.row.stretch() {
+    for place in 0..job.row.len() {
         let on = job.row[place].glyph == glyph('a');
         job.row.switch(place, LAST, if on { LAST } else { 0 });
     }
@@ -510,9 +510,6 @@ fn with_syllables(make: &mut Maker, recipe: &mut Recipe) {
     for entry in &mut recipe.entries[first..end] {
         entry.inside = true;
         entry.switches |= make.one_of(&[0, LAST]);
-    }
-    if make.one_in(2) {
-        recipe.units = first as u16..end as u16;
     }
     for number in 0..=recipe.placing {
         if make.one_in(3) {

@@ -23,16 +23,15 @@ pub const fn stage(asks: &'static [Ask]) -> Stage {
     Stage { asks, then: None }
 }
 
-/// Hands each syllable of one of `types` that the row's stretch holds to `act`,
-/// which may put glyphs in and take them out, until the work is spent (W3).
+/// Hands each syllable of one of `types` to `act`, which may put glyphs in and take them out, until the work is spent (W3).
 /// O(glyphs).
 pub fn syllables(job: &mut Job, types: &[u8], mut act: impl FnMut(&mut Job, Range<Place>)) {
-    let mut start = job.row.stretch().start;
-    while start < job.row.stretch().end && !job.work.spent() {
+    let mut start = 0;
+    while start < job.row.len() && !job.work.spent() {
         let first = &job.row[start];
         let has_type = types.contains(&first.syllable_type);
         let own = |place: &Place| job.row[*place].syllable == first.syllable;
-        let end = start + (start..job.row.stretch().end).take_while(own).count();
+        let end = start + (start..job.row.len()).take_while(own).count();
         let behind = job.row.len() - end;
         job.work.pass((end - start) as u64);
         if has_type {
@@ -212,9 +211,6 @@ pub mod tests {
                 }
             });
             assert_eq!((seen, glyphs(job).as_str()), (vec![0..2, 5..7], "bbbbcf"));
-            // In a unit only its own.
-            job.row.narrow(4..6);
-            syllables(job, &[1, 2, 3], |_, places| assert_eq!(places, 4..5));
         });
     }
 

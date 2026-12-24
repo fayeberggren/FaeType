@@ -30,15 +30,12 @@ pub(super) struct Row<'a> {
     records: Vec<Record>,
     /// Beside each record a bit for each of 64 entries that may act on it.
     marks: Vec<u64>,
-    /// Which 64 entries of the recipe they stand for, if they do so in all of the
-    /// stretch.
+    /// Which 64 entries of the recipe they stand for.
     word: Option<usize>,
     /// Whether an edit has left an [`ASK`].
     changed: bool,
     gap: Place,
     room: usize,
-    /// Where `next` and `before` stop.
-    stretch: Range<Place>,
     /// Its glyphs, and some that edits have replaced, once [`Row::may_hold`] is
     /// asked.
     holds: Option<Sieve>,
@@ -79,7 +76,6 @@ impl<'a> Row<'a> {
             changed: false,
             gap: 0,
             room: 0,
-            stretch: 0..0,
             holds: None,
             ligatures: 0,
             passed: RefCell::default(),
@@ -110,33 +106,14 @@ impl<'a> Row<'a> {
     pub fn push(&mut self, record: Record) {
         self.records.push(record);
         self.marks.push(ASK);
-        self.stretch.end += 1;
         self.holds = None;
-    }
-
-    /// Shuts the lookups up in `places`, a unit. Until [`Row::widen`], edit
-    /// nothing outside.
-    pub fn narrow(&mut self, places: Range<Place>) {
-        self.holds = None;
-        self.stretch = places;
-        self.word = None;
-    }
-
-    pub fn widen(&mut self) {
-        self.narrow(0..self.len());
-    }
-
-    /// The places for the lookups to go through: all, or those left by
-    /// [`Row::narrow`]. Its end moves with each edit.
-    pub fn stretch(&self) -> Range<Place> {
-        self.stretch.clone()
     }
 
     /// Has the marks stand for the 64 entries of `word`: if they stood for others,
-    /// all glyphs of the stretch are to be asked. O(1), or O(glyphs) then.
+    /// all glyphs are to be asked. O(1), or O(glyphs) then.
     pub fn stand_for(&mut self, word: usize) {
         if self.word != Some(word) {
-            self.touch(self.stretch());
+            self.touch(0..self.len());
             self.word = Some(word);
         }
         self.changed = false;
@@ -159,18 +136,41 @@ impl<'a> Row<'a> {
         self.marks[self.at(place)]
     }
 
+    /// The first place from `from` on whose marks have one of `entries`, or the
+    /// end of the row. O(places passed over).
+    pub fn next_marked(&self, from: Place, entries: u64) -> Place {
+        let mut place = from;
+        while place < self.len() {
+            let end = if place < self.gap {
+                self.gap
+            } else {
+                self.marks.len()
+            };
+            let marks = &self.marks[self.at(place)..end];
+            let none =
+                |eight: &&[u64; 8]| eight.iter().fold(0, |all, its| all | its) & entries == 0;
+            let without = 8 * marks.as_chunks().0.iter().take_while(none).count();
+            let found = marks[without..].iter().position(|its| its & entries != 0);
+            if let Some(more) = found {
+                return place + without + more;
+            }
+            place += marks.len();
+        }
+        place
+    }
+
     /// Whether one of the glyphs there may be one of `glyphs`. O(1), but O(places)
-    /// for the first question about a stretch.
+    /// for the first question.
     #[inline(always)]
     pub fn may_hold(&mut self, glyphs: &Sieve) -> bool {
         if self.holds.is_none() {
-            let held = self.stretch().map(|place| self[place].glyph);
+            let held = (0..self.len()).map(|place| self[place].glyph);
             self.holds = Some(Sieve::of(held));
         }
         self.holds.is_some_and(|holds| holds.may_meet(glyphs))
     }
 
-    /// Has the stretch hold `glyph` too.
+    /// Has the row hold `glyph` too.
     fn hold(&mut self, glyph: u16) {
         if let Some(holds) = &mut self.holds {
             holds.add(glyph, true);
@@ -278,7 +278,7 @@ impl<'a> Row<'a> {
     }
 
     /// The first glyph `behind` `from`, or else before it, that doesn't `pass`,
-    /// if the stretch has one. The search has passed over all as far as `last`.
+    /// if the row has one. The search has passed over all as far as `last`.
     /// What passes has to follow from the glyph, the one before it, `view` and
     /// `sought`. Each look is charged. Searches of one kind look at each glyph
     /// once until an edit touches it, but for [`SHORT`] ones each:
@@ -326,11 +326,11 @@ impl<'a> Row<'a> {
                 let slot = self.at(last);
                 let ahead = match behind {
                     true if row.contains(&slot) => {
-                        last = self.glyphs_before(row.end).min(self.stretch.end) - 1;
+                        last = self.glyphs_before(row.end) - 1;
                         Some(row.end)
                     }
                     false if row.contains(&slot) => {
-                        last = self.glyphs_before(row.start).max(self.stretch.start);
+                        last = self.glyphs_before(row.start);
                         row.start.checked_sub(1)
                     }
                     // It had only free slots left.
@@ -357,14 +357,12 @@ impl<'a> Row<'a> {
         end
     }
 
-    /// The place `behind` `place`, or else before it, if the stretch has it.
+    /// The place `behind` `place`, or else before it, if the row has it.
     #[inline(always)]
     fn beside(&self, place: Place, behind: bool) -> Option<Place> {
         match behind {
-            true => Some(place + 1).filter(|&next| next < self.stretch.end),
-            false => place
-                .checked_sub(1)
-                .filter(|&next| next >= self.stretch.start),
+            true => Some(place + 1).filter(|&next| next < self.len()),
+            false => place.checked_sub(1),
         }
     }
 
@@ -374,8 +372,7 @@ impl<'a> Row<'a> {
         let direct = match seen {
             Seen::At { place, .. } => place == behind,
             Seen::End => {
-                behind >= self.stretch.end
-                    || view.inside && self[behind].syllable != self[from].syllable
+                behind >= self.len() || view.inside && self[behind].syllable != self[from].syllable
             }
         };
         if direct { Saw::Next } else { Saw::More }
@@ -875,7 +872,6 @@ impl<'a> Row<'a> {
         }
         self.gap += count;
         self.room -= count;
-        self.stretch.end += count;
         self.touch(place..place + count);
         true
     }
@@ -884,7 +880,6 @@ impl<'a> Row<'a> {
     fn close(&mut self, places: Range<Place>) {
         self.shift(places.start);
         self.room += places.len();
-        self.stretch.end -= places.len();
         self.touch(places.start..places.start);
     }
 
@@ -1004,6 +999,22 @@ mod tests {
         (row.gap, row.room) = (gap, room);
         (0..records.len()).for_each(|place| row.mark(place, place as u64, 0));
         row
+    }
+
+    #[test]
+    fn finds_the_next_glyph_with_a_mark_on_both_sides_of_the_gap() {
+        let (work, records) = (Work::of_run(40), records(&"a".repeat(40)));
+        for gap in [0, 3, 8, 21, 40] {
+            // The mark of each glyph is its place.
+            let row = with_gap(&records, gap, 5, &work);
+            for entries in [1, 1 << 3, 1 << 5, 1 << 6, 1 << 4 | 1 << 2] {
+                for from in 0..=40 {
+                    let marked = |place: &Place| *place as u64 & entries != 0;
+                    let next = (from..40).find(marked).unwrap_or(40);
+                    assert_eq!(row.next_marked(from, entries), next, "{gap} {from}");
+                }
+            }
+        }
     }
 
     /// Checks that `row`, made of `records` by [`with_gap`] and then edited, has
@@ -1212,7 +1223,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stretch_holds_its_glyphs_and_those_of_its_edits() {
+    fn a_row_holds_its_glyphs_and_those_of_its_edits() {
         let work = Work::of_run(99);
         let mut row = row("abc", &work);
         let held = |row: &mut Row| -> Vec<u16> {
@@ -1220,16 +1231,12 @@ mod tests {
             (0..256).filter(held).collect()
         };
         assert_eq!(held(&mut row), [97, 98, 99]);
-        row.narrow(1..2);
-        assert_eq!(held(&mut row), [98]);
         row.change(1, 1);
         assert!(row.split(1, [2, 3].into_iter()));
         assert!(row.insert(1, 1, [4].into_iter()));
         assert!(row.insert_circle(1, 1, 5));
         row.join(&[1, 2], 6, 0, Home::default());
-        assert_eq!(held(&mut row), [1, 2, 3, 4, 5, 6, 98]);
-        row.widen();
-        assert_eq!(held(&mut row), [2, 3, 6, 97, 99]);
+        assert_eq!(held(&mut row), [1, 2, 3, 4, 5, 6, 97, 98, 99]);
         row.push(Record {
             glyph: 98,
             ..row[0]
@@ -1260,15 +1267,11 @@ mod tests {
     }
 
     #[test]
-    fn what_searches_know_is_true_in_every_stretch_and_syllable() {
+    fn what_searches_know_is_true_in_every_syllable() {
         let work = Work::of_run(99);
         let mut row = row(&format!("a{}b", "+".repeat(40)), &work);
         let mut all = view(0, hidden::ZWJ);
         assert_eq!(row.nearest_behind(0, &all), at(41));
-        row.narrow(5..30);
-        assert_eq!(row.nearest_behind(6, &all), Seen::End);
-        assert_eq!(row.nearest_before(29, &all), Seen::End);
-        row.widen();
         row.set_syllable(0..20, 1, 0);
         row.set_syllable(20..42, 2, 0);
         all.inside = true;
@@ -1298,27 +1301,6 @@ mod tests {
             (row.before(1, &view), row.before(3, &view)),
             (at(0), Seen::End)
         );
-    }
-
-    #[test]
-    fn a_narrowed_row_ends_with_its_stretch() {
-        let work = Work::of_run(9);
-        let mut row = row("abcde", &work);
-        let all = view(0, 0);
-        row.narrow(1..4);
-        assert_eq!(
-            (row.next(3, &all), row.before(1, &all)),
-            (Seen::End, Seen::End)
-        );
-        assert_eq!((row.next(1, &all), row.before(3, &all)), (at(2), at(2)));
-        assert!(row.split(3, b"xyz".map(u16::from).into_iter()));
-        row.delete(2..3);
-        assert_eq!((row.stretch(), row.next(4, &all)), (1..5, Seen::End));
-        // C2 looks at the glyph before the unit.
-        row.delete(1..5);
-        assert_eq!((shown(&row).as_str(), row.stretch()), ("a0 e4", 1..1));
-        row.widen();
-        assert_eq!((row.stretch(), row.next(0, &all)), (0..2, at(1)));
     }
 
     /// `row` with the pieces that `numbers` names, `.` for what is none.
@@ -2027,7 +2009,6 @@ mod tests {
                         let mut row = with_gap(&records, gap, room, &work);
                         edit(&mut row);
                         expected.check(&row);
-                        assert_eq!(row.stretch(), 0..row.len());
                         left(&records, &row);
                     }
                 };
@@ -2225,18 +2206,10 @@ mod tests {
                             _ => {}
                         }
                         let view = *view;
-                        let mut stretch = 0..row.len();
-                        let narrow = random.below(2) == 0;
-                        if narrow {
-                            stretch = start - random.below(start + 1)..near.end;
-                            row.narrow(stretch.clone());
-                        }
+                        let end = row.len();
                         for from in near.clone() {
-                            let before = |skipped| {
-                                slow.seen(from, &view, (stretch.start..from).rev(), skipped)
-                            };
-                            let next =
-                                |skipped| slow.seen(from, &view, from + 1..stretch.end, skipped);
+                            let before = |skipped| slow.seen(from, &view, (0..from).rev(), skipped);
+                            let next = |skipped| slow.seen(from, &view, from + 1..end, skipped);
                             assert_eq!(row.before(from, &view), before(false));
                             assert_eq!(row.nearest_before(from, &view), before(true));
                             assert_eq!(row.next(from, &view), next(false));
@@ -2246,10 +2219,8 @@ mod tests {
                                 let found =
                                     row.asked_for(from, &view, behind, sought, |glyph| glyph == 3);
                                 let slow = match behind {
-                                    true => slow.asked_for(from, &view, from + 1..stretch.end),
-                                    false => {
-                                        slow.asked_for(from, &view, (stretch.start..from).rev())
-                                    }
+                                    true => slow.asked_for(from, &view, from + 1..end),
+                                    false => slow.asked_for(from, &view, (0..from).rev()),
                                 };
                                 assert_eq!(found, slow);
                             }
@@ -2260,12 +2231,9 @@ mod tests {
                                 .flat_map(|kind| covered.iter().map(move |covered| (kind, covered)))
                             {
                                 let covers = |glyph| coverage(covered, glyph).is_some();
-                                let seat = slow.seat(stretch.start..mark, &view, kind, covers);
+                                let seat = slow.seat(0..mark, &view, kind, covers);
                                 assert_eq!(row.seat(mark, &view, kind, covered), seat);
                             }
-                        }
-                        if narrow {
-                            row.widen();
                         }
                     }
                 }

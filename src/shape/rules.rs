@@ -180,7 +180,7 @@ fn call(job: &mut Job, records: &[u8], start: usize, level: u8) -> Place {
             end = place.max(end.saturating_sub(fewer));
             // The glyph may have been the last one of the row, or of the
             // syllable that the rule keeps to.
-            let (row, last) = (&job.row, job.row.stretch().end);
+            let (row, last) = (&job.row, job.row.len());
             let leaves = |later| later >= last || own.is_some_and(|own| row[later].syllable != own);
             taken.pop_if(|later| leaves(*later));
         } else {

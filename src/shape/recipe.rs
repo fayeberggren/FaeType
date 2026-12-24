@@ -581,7 +581,6 @@ impl Recipe {
             entries: Vec::new(),
             subtables: Vec::new(),
             placing: 0,
-            units: 0..0,
             steps: Vec::new(),
             choices: Vec::new(),
             settings,
@@ -609,13 +608,6 @@ impl Recipe {
                 positions: number == 1,
             };
             recipe.enter(layout, &named, &wants);
-        }
-        let mut entries = recipe.entries.iter();
-        let apart = question.requested == question.shaped
-            && recipe.choices.iter().all(|its| its.alternate.is_some());
-        if let Some(first) = entries.position(|entry| entry.inside && apart) {
-            let more = entries.take_while(|entry| entry.inside).count();
-            recipe.units = first as u16..(first + 1 + more) as u16;
         }
         recipe
     }
@@ -1122,27 +1114,19 @@ mod tests {
         // A script's stages: fractions, the direction and `rand` in the first.
         let recipe = font.recipe(&run(Script::Devanagari, "", LTR), "ss01=1", &SYLLABIC);
         assert_eq!(entries(&recipe), "4 6@1 7 9 | 2i 3i 1i@10 | 0 5 8 / 0 1@10");
-        assert_eq!((recipe.units, recipe.placing), (4..7, 10));
+        assert_eq!(recipe.placing, 10);
         assert_eq!(
             recipe.steps.iter().map(|step| step.0).collect::<Vec<_>>(),
             [4, 7]
         );
-        // No units against the script's direction, nor where an entry draws.
-        let against = font.recipe(&run(Script::Devanagari, "", RTL), "", &SYLLABIC);
-        assert_eq!((&against.entries[4].inside, against.units), (&true, 0..0));
         let systems: &Systems = &[(b"DFLT", b"dflt", None, &[0, 1])];
         let features: [(&[u8; 4], &[u16]); 2] = [(b"locl", &[0]), (b"rand", &[1])];
         let draws = open(vec![(b"GSUB", layout(systems, &features, &[1, 3], &[]))]);
-        for (asked, units) in [("", 0..0), ("rand=1", 1..2)] {
-            let recipe = draws.recipe(&run(Script::Devanagari, "", LTR), asked, &SYLLABIC);
-            assert_eq!(
-                (entries(&recipe).as_str(), recipe.units),
-                ("1 | 0i | /", units)
-            );
-        }
+        let recipe = draws.recipe(&run(Script::Devanagari, "", LTR), "", &SYLLABIC);
+        assert_eq!(entries(&recipe), "1 | 0i | /");
         // Without any table the steps remain.
         let recipe = open(vec![]).recipe(&run(Script::Devanagari, "", LTR), "", &SYLLABIC);
-        assert_eq!((entries(&recipe).as_str(), recipe.units), ("| | /", 0..0));
+        assert_eq!(entries(&recipe), "| | /");
     }
 
     #[test]

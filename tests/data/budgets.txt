@@ -27,10 +27,10 @@ groups armv8.2-a
 groups armv8-a
 
 shape-latin x86-64-v3 1436
-shape-devanagari x86-64-v3 5510
+shape-devanagari x86-64-v3 5255
 shape-arabic x86-64-v3 2521
 first-runs-latin x86-64-v3 578273
-first-runs-devanagari x86-64-v3 1471058 over
+first-runs-devanagari x86-64-v3 1436170 over
 first-runs-arabic x86-64-v3 539229 over
 shape-cache-hit x86-64-v3 285
 outline-glyf x86-64-v3 1918
@@ -55,10 +55,10 @@ discovery-warm x86-64-v3 1852659
 label-generic x86-64-v3 38406
 
 shape-latin x86-64-v2 1467
-shape-devanagari x86-64-v2 5593
+shape-devanagari x86-64-v2 5310
 shape-arabic x86-64-v2 2577
 first-runs-latin x86-64-v2 593428
-first-runs-devanagari x86-64-v2 1491656 over
+first-runs-devanagari x86-64-v2 1463729 over
 first-runs-arabic x86-64-v2 551882 over
 shape-cache-hit x86-64-v2 286
 outline-glyf x86-64-v2 2135

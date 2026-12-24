@@ -160,7 +160,6 @@ impl Reading {
                 entries: vec![],
                 subtables: vec![],
                 placing: 0,
-                units: 0..0,
                 steps: vec![],
                 choices: vec![],
                 settings: vec![],

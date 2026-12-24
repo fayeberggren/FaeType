@@ -5,11 +5,11 @@ use std::ops::Range;
 
 use super::held::{add_sums, learn, mark};
 use super::recipe::settle;
-use super::row::{ASK, Row};
+use super::row::ASK;
 use super::rules::try_at;
 use super::syllable::cut;
 use super::work::SYLLABLE;
-use super::{Entry, Job, Open, Place, Step};
+use super::{Entry, Job, Open, Place};
 
 /// All that happens between reading and placing: the cut into syllables, the
 /// steps and settings before every lookup, and the entries of `GSUB` with the
@@ -27,50 +27,19 @@ pub(super) fn substitutions(job: &mut Job) {
     settle(job);
     behind.iter().for_each(|step| step(job));
 
-    let (steps, units) = (&recipe.steps[..], &recipe.units);
-    if units.is_empty() {
-        return stages(job, 0..recipe.placing, steps);
-    }
-    let (ahead, steps) = steps.split_at(steps.partition_point(|step| step.0 < units.start));
-    let (within, rest) = steps.split_at(steps.partition_point(|step| step.0 <= units.end));
-    stages(job, 0..units.start, ahead);
     let mut start = 0;
-    while start < job.row.len() {
-        job.row.narrow(start..end_of_unit(&job.row, start));
-        stages(job, units.clone(), within);
-        start = job.row.stretch().end;
-    }
-    job.row.widen();
-    stages(job, units.end..recipe.placing, rest);
-}
-
-/// Where the unit that begins at `start` ends: a syllable, with those behind it
-/// that share a cluster with it. O(its glyphs).
-fn end_of_unit(row: &Row, start: Place) -> Place {
-    let begins = |place: &Place| {
-        let (before, place) = (place - 1, *place);
-        row[before].syllable != row[place].syllable && row.cluster(before) != row.cluster(place)
-    };
-    (start + 1..row.len()).find(begins).unwrap_or(row.len())
-}
-
-/// Walks through `entries` and takes each of `steps` before the entry of its
-/// number, the last ones behind them all.
-fn stages(job: &mut Job, entries: Range<u16>, steps: &[(u16, Step)]) {
-    let mut start = entries.start;
-    for &(end, step) in steps {
+    for &(end, step) in &recipe.steps {
         walk(job, start..end);
         step(job);
         start = end;
     }
-    walk(job, start..entries.end);
+    walk(job, start..recipe.placing);
 }
 
-/// Tries each of `entries` in turn at every glyph of the row's stretch where it
-/// may act: from the first to the last, but a reverse chain from the last to the
-/// first (S1). Once the work is spent, it does nothing (W3). O(entries), O(glyphs)
-/// for every 64 of them and for each that may act somewhere, and what it costs
-/// there.
+/// Tries each of `entries` in turn at every glyph of the row where it may act:
+/// from the first to the last, but a reverse chain from the last to the first
+/// (S1). Once the work is spent, it does nothing (W3). O(entries), O(glyphs) for
+/// every 64 of them and for each that may act somewhere, and what it costs there.
 pub(super) fn walk(job: &mut Job, entries: Range<u16>) {
     if job.held.is_none() {
         for number in entries {
@@ -86,7 +55,7 @@ pub(super) fn walk(job: &mut Job, entries: Range<u16>) {
         let mut left = u64::MAX << (start % 64) & u64::MAX >> (63 - (next - 1) % 64);
         let mut marked = mark(job, word as usize);
         if start == u32::from(job.recipe.placing) {
-            add_sums(job, job.row.stretch());
+            add_sums(job);
         }
         while marked & left != 0 {
             let number = (marked & left).trailing_zeros();
@@ -105,8 +74,8 @@ pub(super) fn walk(job: &mut Job, entries: Range<u16>) {
     }
 }
 
-/// Whether entry `number` may begin at one of the stretch's glyphs, by the sieves
-/// alone. O(1), but as [`Row::may_hold`].
+/// Whether entry `number` may begin at one of the row's glyphs, by the sieves
+/// alone. O(as for the row's `may_hold`).
 fn may_begin(job: &mut Job, number: u16) -> bool {
     let entry = &job.recipe.entries[usize::from(number)];
     let begins = job.row.may_hold(&entry.sieve);
@@ -125,27 +94,25 @@ fn pass(job: &mut Job, number: u16) {
     let Some(open) = job.open(entry.flags, entry.mark_set) else {
         return;
     };
-    if !job.work.pass(16 + job.row.stretch().len() as u64) {
+    if !job.work.pass(16 + job.row.len() as u64) {
         return;
     }
     let (bit, learns) = (1 << (number % 64), job.held.is_some());
     if entry.backwards {
-        for place in job.row.stretch().rev() {
+        for place in (0..job.row.len()).rev() {
             if job.row.mark_at(place) & bit != 0 {
                 go_on(job, entry, &open, place, learns);
             }
         }
     } else if learns {
-        let mut place = job.row.stretch().start;
-        while place < job.row.stretch().end {
-            place = match job.row.mark_at(place) & bit {
-                0 => place + 1,
-                _ => go_on(job, entry, &open, place, true),
-            };
+        let mut place = job.row.next_marked(0, bit);
+        while place < job.row.len() {
+            place = go_on(job, entry, &open, place, true);
+            place = job.row.next_marked(place, bit);
         }
     } else {
-        let mut place = job.row.stretch().start;
-        while place < job.row.stretch().end {
+        let mut place = 0;
+        while place < job.row.len() {
             place = go_on(job, entry, &open, place, false);
         }
     }
@@ -153,12 +120,13 @@ fn pass(job: &mut Job, number: u16) {
 }
 
 /// Tries `entry`, the one at work, whose lookup is `open`, at `place` if it may
-/// begin there, and has the box learn from that if it `learns`. Where its pass
-/// goes on.
+/// begin there, which marks that are known have asked already, and has the box
+/// learn from that if it `learns`. Where its pass goes on.
 #[inline(always)]
 fn go_on(job: &mut Job, entry: &Entry, open: &Open, place: Place, learns: bool) -> Place {
     let record = &job.row[place];
-    if !open.view.is_on(record) || !entry.sieve.may_hold(record.glyph) {
+    let marked = learns && job.row.mark_at(place) != ASK;
+    if !marked && !(open.view.is_on(record) && entry.sieve.may_hold(record.glyph)) {
         return place + 1;
     }
     let recipe = job.recipe;
@@ -172,31 +140,27 @@ fn go_on(job: &mut Job, entry: &Entry, open: &Open, place: Place, learns: bool) 
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
     use crate::shape::compare::tests::words;
-    use crate::shape::rules::tests::{Written, contexts, delta, go_by, with};
+    use crate::shape::held::Held;
+    use crate::shape::rules::tests::{Written, delta, go_by, with};
     use crate::shape::substitute::tests::{array, glyphs, ligatures, listing};
     use crate::shape::syllable::tables::khmer;
     use crate::shape::work::Work;
     use crate::shape::*;
 
     /// A recipe with an entry of `GSUB` for each lookup, on by these switches.
-    /// The first `inside` keep to syllables.
-    fn recipe(switches: &[u32], inside: u16, steps: &[(u16, Step)]) -> Recipe {
+    fn recipe(switches: &[u32], steps: &[(u16, Step)]) -> Recipe {
         let entries = (0..).zip(switches).map(|(lookup, &switches)| Entry {
             lookup,
             switches,
             input: hidden::ZWJ,
             around: hidden::ZWJ,
-            inside: lookup < inside,
             ..Entry::default()
         });
         Recipe {
             entries: entries.collect(),
             placing: switches.len() as u16,
-            units: 0..inside,
             steps: steps.to_vec(),
             ..crate::shape::tests::recipe()
         }
@@ -225,7 +189,7 @@ mod tests {
             (2, 1, "abbmc"),
         ] {
             with(&lookups, "aaamb", &work, |job| {
-                go_by(job, recipe(&[switches; 3], 0, &[]));
+                go_by(job, recipe(&[switches; 3], &[]));
                 (1..5).for_each(|place| job.row.switch(place, 0, 1));
                 walk(job, entry..entry + 1);
                 assert_eq!(glyphs(job), becomes);
@@ -236,7 +200,7 @@ mod tests {
         with(&lookups, "aaamb", &work, |job| {
             let own = Recipe {
                 placing: 0,
-                ..recipe(&[1], 0, &[])
+                ..recipe(&[1], &[])
             };
             go_by(job, own);
             (1..5).for_each(|place| job.row.switch(place, 0, 1));
@@ -247,53 +211,27 @@ mod tests {
         });
     }
 
-    /// Notes where the row's stretch lies and what its first glyph is.
+    /// Notes what the row's first glyph is.
     fn note(job: &mut Job) {
-        let places = job.row.stretch();
         job.placed.push(ShapedGlyph {
-            glyph: job.row[places.start].glyph,
-            x_advance: places.start as i32,
-            y_advance: places.end as i32,
+            glyph: job.row[0].glyph,
             ..ShapedGlyph::default()
         });
     }
 
     #[test]
-    fn steps_stand_before_the_entry_of_their_number_in_each_unit() {
+    fn steps_stand_before_the_entry_of_their_number() {
         let lookups: [Written; 2] = [(1, 0, &[("a", delta(1))]), (1, 0, &[("b", delta(1))])];
-        let steps: [(u16, Step); 3] = [(0, note), (1, note), (2, note)];
         let work = Work::of_run(9);
-        let units = [
-            ('a', 0, 1),
-            ('b', 0, 1),
-            ('a', 1, 3),
-            ('b', 1, 3),
-            ('b', 3, 4),
-            ('b', 3, 4),
-        ];
-        let whole = ('c', 0, 4);
-        for (inside, share, noted) in [
-            (1, false, [&units[..], &[whole]].concat()),
-            // Two syllables that share a cluster are one unit.
-            (
-                1,
-                true,
-                vec![('a', 0, 3), ('b', 0, 3), units[4], units[5], whole],
-            ),
-            (0, false, vec![('a', 0, 4), ('b', 0, 4), whole]),
-        ] {
-            with(&lookups, "a|ab|b", &work, |job| {
-                go_by(job, recipe(&[0; 2], inside, &steps));
-                if share {
-                    job.row.one_cluster(0..2);
-                }
-                substitutions(job);
-                let of =
-                    |its: &ShapedGlyph| (its.glyph as u8 as char, its.x_advance, its.y_advance);
-                assert_eq!(job.placed.iter().map(of).collect::<Vec<_>>(), noted);
-                assert_eq!((glyphs(job).as_str(), job.row.stretch()), ("cccc", 0..4));
-            });
-        }
+        with(&lookups, "aabb", &work, |job| {
+            go_by(job, recipe(&[0; 2], &[(0, note), (1, note), (2, note)]));
+            substitutions(job);
+            let noted: Vec<_> = job.placed.iter().map(|its| its.glyph as u8).collect();
+            assert_eq!(
+                (noted.as_slice(), glyphs(job).as_str()),
+                (&b"abc"[..], "cccc")
+            );
+        });
     }
 
     #[test]
@@ -316,7 +254,7 @@ mod tests {
         with(&[], "abab", &work, |job| {
             let own = Recipe {
                 part: &PART,
-                ..recipe(&[], 0, &[])
+                ..recipe(&[], &[])
             };
             go_by(job, own);
             // `half` has the switches 1 and 2.
@@ -352,14 +290,31 @@ mod tests {
     }
 
     #[test]
+    fn what_stays_in_a_syllable_is_settled_at_its_end() {
+        let lookups: [Written; 1] = [(4, 0, &[("a", ligatures(&[("b", b'x')]))])];
+        with(&lookups, "a|bab", &Work::of_run(9), |job| {
+            let mut own = recipe(&[0], &[]);
+            own.entries[0].inside = true;
+            go_by(job, own);
+            job.held = Some(Held::new(job.recipe, usize::MAX).into());
+            walk(job, 0..1);
+            assert_eq!(glyphs(job), "abx");
+            // Asked again, the first glyph has nothing to try, though it stands
+            // before the other one of the ligature.
+            job.row.switch(0, 0, 0);
+            assert_eq!(mark(job, 0), 0);
+        });
+    }
+
+    #[test]
     fn without_work_left_the_steps_still_run() {
         let lookups: [Written; 1] = [(1, 0, &[("a", delta(1))])];
         let work = Work::of_run(2);
         work.charge(usize::MAX);
         with(&lookups, "a|a", &work, |job| {
-            go_by(job, recipe(&[0], 1, &[(0, note), (1, note)]));
+            go_by(job, recipe(&[0], &[(0, note), (1, note)]));
             substitutions(job);
-            assert_eq!((glyphs(job).as_str(), job.placed.len()), ("aa", 4));
+            assert_eq!((glyphs(job).as_str(), job.placed.len()), ("aa", 2));
         });
         // A pass is work, also where the entry is off. One look at the row tells
         // that no glyph of it begins the lookup.
@@ -367,106 +322,12 @@ mod tests {
         for (text, cost) in [("a".repeat(999), 999 + 16), ("b".repeat(999), 1)] {
             let work = Work::of_run(0);
             with(&many, &text, &work, |job| {
-                go_by(job, recipe(&[1; 1000], 0, &[]));
+                go_by(job, recipe(&[1; 1000], &[]));
                 let before = work.left();
                 walk(job, 0..1000);
                 assert_eq!(before.saturating_sub(1000 * cost), work.left());
                 assert_eq!(glyphs(job), text);
             });
         }
-    }
-
-    /// Turns the glyphs of each syllable round by one place.
-    fn turn(job: &mut Job) {
-        let places = job.row.stretch();
-        let mut start = places.start;
-        while start < places.end {
-            let own = |place: &Place| job.row[*place].syllable == job.row[start].syllable;
-            let end = start + (start..places.end).take_while(own).count();
-            job.row.rotate(start..end, 1);
-            start = end;
-        }
-    }
-
-    /// A lookup that begins at one glyph, and can call any of `count`.
-    fn any_lookup(
-        below: &mut impl FnMut(usize) -> usize,
-        count: usize,
-    ) -> (u8, u16, [(&'static str, Vec<u8>); 1]) {
-        let sequence = [&[][..], &[98], &[97, 98], &[99, 109, 97]][below(4)];
-        let parts = ["a", "b", "c", "m", "bb", "ca"][below(6)];
-        let records = [2, count, 2, count].map(|end| below(end) as u16);
-        let (kind, subtable) = match below(5) {
-            0 => (1, delta(1 + below(2) as u16)),
-            1 => (2, listing(&[1, 0], &[array(sequence)])),
-            2 | 3 => (4, ligatures(&[(parts, b'a' + below(3) as u8)])),
-            _ => (5, contexts(&[(parts, &records)])),
-        };
-        let flags = [0, 0, flag::IGNORE_MARKS][below(3)];
-        (kind, flags, [(["a", "b", "c"][below(3)], subtable)])
-    }
-
-    #[test]
-    fn syllable_by_syllable_a_run_comes_out_as_entry_by_entry() {
-        let mut random = 0x9E37_79B9_7F4A_7C15_u64;
-        let mut below = |end: usize| {
-            random ^= random << 13;
-            random ^= random >> 7;
-            random ^= random << 17;
-            (random % end as u64) as usize
-        };
-        let mut compared = 0;
-        for _ in 0..20_000 {
-            let count = 1 + below(5);
-            let own: Vec<_> = (0..count).map(|_| any_lookup(&mut below, count)).collect();
-            let lookups: Vec<Written> = own.iter().map(|its| (its.0, its.1, &its.2[..])).collect();
-            let text: String = (0..1 + below(12))
-                .flat_map(|_| [["", "", "|"][below(3)], ["a", "b", "c", "m", "+"][below(5)]])
-                .collect();
-            let glyphs = text.replace('|', "").len();
-            let on: Vec<u32> = (0..glyphs).map(|_| below(4) as u32).collect();
-            let start = below(glyphs);
-            let joined = start..start + 1 + below(glyphs - start);
-            let switches: Vec<u32> = (0..count).map(|_| [0, 0, 1, 2][below(4)]).collect();
-            let turns = (0..=count as u16).filter(|_| below(4) == 0);
-            let steps: Vec<(u16, Step)> = turns.map(|number| (number, turn as Step)).collect();
-            let inside = 1 + below(count) as u16;
-
-            // Unless the work ends, which it does at another place.
-            let run = |units| {
-                let work = Work::of_run(0);
-                let (mut out, mut flags) = (Vec::new(), Vec::new());
-                with(&lookups, &text, &work, |job| {
-                    let own = Recipe {
-                        units,
-                        ..recipe(&switches, inside, &steps)
-                    };
-                    go_by(job, own);
-                    (0..glyphs).for_each(|place| job.row.switch(place, 0, on[place]));
-                    job.row.one_cluster(joined.clone());
-                    let mut start = 0;
-                    for syllable in records(job).chunk_by(|a, b| a.syllable == b.syllable) {
-                        job.row.flag(start..start + syllable.len());
-                        start += syllable.len();
-                    }
-                    substitutions(job);
-                    out = records(job);
-                    flags = job.row.flags();
-                });
-                // Which number a ligature has doesn't matter.
-                let mut numbers = HashMap::from([(0, 0)]);
-                for record in &mut out {
-                    let next = numbers.len() as u16;
-                    let number = numbers.entry(record.home.ligature).or_insert(next);
-                    record.home.ligature = *number;
-                }
-                (!work.spent()).then_some((out, flags))
-            };
-            if let (Some(whole), Some(units)) = (run(0..0), run(0..inside)) {
-                assert_eq!(whole, units, "{text} {lookups:?}");
-                compared += 1;
-            }
-        }
-        assert!(compared > 19_000, "{compared}");
     }
 }

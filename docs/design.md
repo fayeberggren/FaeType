@@ -871,21 +871,16 @@ than a try:
 - **Sieves.** A recipe keeps which glyphs each entry and each of its subtables
   begin at: 256 and 64 bits, by the last bits of the glyph's number, and the first
   and the last one of a subtable. Of a coverage that lists more than 64 glyphs or
-  ranges only the two ends are read. The row has a sieve of its own glyphs, those
-  of one syllable while the walk is in it, and an entry whose sieve shares no bit
-  with it is passed by in one step. A try goes through the sieves of the
-  subtables alone, and only where one has the glyph does it read of that subtable,
-  first the coverage and then the rest.
+  ranges only the two ends are read. The row has a sieve of its own glyphs, and an
+  entry whose sieve shares no bit with it is passed by in one step. A try goes
+  through the sieves of the subtables alone, and only where one has the glyph does
+  it read of that subtable, first the coverage and then the rest.
 
 A contextual lookup can hold a rule for each distance at which some glyph may
 stand, each in a subtable of its own, and Duployan's do. So a try finds the
 glyphs around its own once, for all rules of all subtables, each with the last
 answer of a class table or a coverage about it. A rule that asks what the one
 before it asked costs one comparison for each glyph.
-
-Entries whose matches stay inside syllables run syllable by syllable: all of
-them over the first one, then all over the next. The result is that of whole
-passes, since no match leaves its syllable.
 
 ### Scripts
 

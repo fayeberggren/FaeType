@@ -123,7 +123,7 @@ fn word_forms(job: &mut Job) {
 
 /// Before `rphf`. O(glyphs).
 fn forget(job: &mut Job) {
-    job.row.forget_replaced(job.row.stretch());
+    job.row.forget_replaced(0..job.row.len());
 }
 
 /// Behind `rphf`: the first glyph that it replaced is a repha. O(glyphs).
@@ -142,7 +142,7 @@ fn find_vowel(job: &mut Job) {
 /// `becomes`. O(glyphs).
 fn find(job: &mut Job, becomes: u8) {
     let replaced = |row: &Row, place: Place| row[place].is(history::REPLACED);
-    if !(job.row.stretch()).any(|place| replaced(&job.row, place)) {
+    if !(0..job.row.len()).any(|place| replaced(&job.row, place)) {
         return;
     }
     syllables(job, &ALL, |job, mut places| {
