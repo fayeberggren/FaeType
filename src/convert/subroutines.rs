@@ -54,9 +54,9 @@ const LONG: u32 = MAX_BYTES as u32 / 2;
 const CALL: u32 = 2;
 
 /// The most subroutines that save bytes. Those that long charstrings are cut into
-/// are four for each [`LONG`] bytes at most, and so 21.000 in the room of a font,
+/// are four for each [`LONG`] bytes at most, and so 32.768 in the room of a font,
 /// for the 65.535 that an INDEX holds.
-const MANY: usize = 40_000;
+const MANY: usize = 32_000;
 
 /// Objects of an INDEX, one after another, and where each ends.
 #[derive(Debug, Default)]
