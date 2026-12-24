@@ -2731,8 +2731,9 @@ pub mod tests {
             assert!(drawn.is_some());
             let under = |[a, b]: [[i32; 2]; 2]| f64::from(a[0] + b[0]) * f64::from(b[1] - a[1]);
             let polylines = scratch.figure().shape().polylines().contours();
-            let lines = polylines.flat_map(|line| line.array_windows());
-            let filled = lines.map(|&line| under(line)).sum::<f64>().abs() / 2.0;
+            let lines = polylines.flat_map(|line| line.windows(2));
+            let twice: f64 = lines.map(|line| under([line[0], line[1]])).sum();
+            let filled = twice.abs() / 2.0;
             // In raster units, of which a font unit has 12,8.
             let filled = filled / (12.8 * 12.8);
             assert!(

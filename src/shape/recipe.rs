@@ -627,9 +627,9 @@ impl Recipe {
             last_stage(self.part)
         };
         // The lists stay as long as the face, so they get their size at once.
-        let lookups = named.chunk_by(|one, next| one.1 == next.1);
-        self.entries.reserve_exact(lookups.clone().count());
-        let sizes = lookups.filter_map(|one| Some(layout.lookup(one[0].1)?.len()));
+        let lookups = || named.chunk_by(|one, next| one.1 == next.1);
+        self.entries.reserve_exact(lookups().count());
+        let sizes = lookups().filter_map(|one| Some(layout.lookup(one[0].1)?.len()));
         self.subtables.reserve_exact(sizes.sum::<usize>().min(room));
         for stage in 0..=last {
             let (now, later) = rest.split_at(rest.partition_point(|its| its.0 == stage));
