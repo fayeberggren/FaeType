@@ -196,6 +196,9 @@ mod tests {
         tables.push(vorg());
         let expected = [[900.0, 250.0, 880.0], [900.0, 250.0, 777.0]];
         assert_eq!(lines(&face(&glyphs(), tables), 400.0), expected);
+        // It needs no `vmtx` beside it.
+        let expected = [[1000.0, 250.0, 880.0], [1000.0, 250.0, 777.0]];
+        assert_eq!(lines(&face(&glyphs(), vec![vorg()]), 400.0), expected);
     }
 
     #[test]
