@@ -115,17 +115,17 @@ harfbuzz/test/api/fonts/Duployan-Regular.dist.otf 0 default 295
  3486e76a 84222325 84222325 84222325 84222325 84222325 84222325 84222325
  84222325 84222325
 harfbuzz/test/api/fonts/Estedad-VF.ttf 0 default 545
- 52651414 8ef77b39 cce95b12 5309db61 7d96b759 6f0acf34 5e455729 97e4d0c7
- 58fb0128 a114b163 0352f5a2 3fd337eb 6b284d93 c92b739c 82469425 3d5e3441
- 7ed938bb 6737b47e
+ 52651414 8ef77b39 f82dc0f8 1394d2ea 1e49eed4 59030e7a d46eb4cf 97e4d0c7
+ 58fb0128 a114b163 0352f5a2 3fd337eb 6b284d93 06986c6b 82469425 3d5e3441
+ fc925633 681a02d7
 harfbuzz/test/api/fonts/Estedad-VF.ttf 0 greatest 545
- 52651414 8ef77b39 cce95b12 78a62a93 7d96b759 6f0acf34 5e455729 d8974850
- 58fb0128 a114b163 bd735d20 10ea5bca 51641bdd 4dbf9c74 8e85ba72 a81e17b2
- b95bb371 6737b47e
+ 52651414 8ef77b39 f82dc0f8 966194f1 1e49eed4 59030e7a d46eb4cf d8974850
+ 58fb0128 a114b163 bd735d20 10ea5bca 51641bdd dc26efb1 8e85ba72 a81e17b2
+ 99d081ed 681a02d7
 harfbuzz/test/api/fonts/Estedad-VF.ttf 0 least 545
- 53df9ede 81062c70 475716d9 d85b4977 f40cb8d2 ade1c150 296661b1 f53999b0
- 61c4bb02 c7af7fe2 a6333097 32fa710d 08d838fc a0ded64a 8c828dcf 457edbb0
- b67dcfd8 ff7c4837
+ 53df9ede 81062c70 60bcca14 1edf2571 ac6dda28 7cd06183 27d784b9 f53999b0
+ 61c4bb02 c7af7fe2 a6333097 32fa710d 08d838fc 157dcae5 8c828dcf 457edbb0
+ 0eb2b121 ff9d4dc2
 harfbuzz/test/api/fonts/Inconsolata-Regular.ab.ttf 0 default 3
  3b8e92a6
 harfbuzz/test/api/fonts/Inconsolata-Regular.abc.ttf 0 default 4
@@ -137,17 +137,17 @@ harfbuzz/test/api/fonts/Inconsolata-Regular.ac.ttf 0 default 3
 harfbuzz/test/api/fonts/Inconsolata-Regular.ac.widerc.ttf 0 default 3
  82171a76
 harfbuzz/test/api/fonts/Mada-VF.ttf 0 default 529
- 357983c5 506dd9dc 8fbc984f 141bbd4a 60cd6ca8 c86de9be df61e331 05495593
- 45bd8184 7d107195 403fa845 5d05970d 4c8960e5 91acea80 32e6937a d51abc33
- ee134509
+ 357983c5 506dd9dc 738c5a4a 141bbd4a 60cd6ca8 c86de9be df61e331 979563a6
+ 94d38008 f74f0ef8 d598a20a 1639ee94 4c8960e5 91acea80 32e6937a d51abc33
+ 72d824d6
 harfbuzz/test/api/fonts/Mada-VF.ttf 0 greatest 529
- 7013a194 502ac0e0 25247b32 24ad5777 308d6048 8b91d3fa f411c157 386dc0d3
- fbfb85d0 81e19c07 87ccef35 2fe21f9c f45d9e4e 75ac2ddd 0cb46210 61f80eae
- d3c40c8b
+ 7013a194 502ac0e0 25247b32 24ad5777 308d6048 8b91d3fa f411c157 58b219de
+ 5bd3600f 47680774 4664f2d6 52075666 f45d9e4e 75ac2ddd 0cb46210 61f80eae
+ a98f42d4
 harfbuzz/test/api/fonts/Mada-VF.ttf 0 least 529
- 9248506d 7f6e5452 778ca301 1466855b 44691d92 a4a0e090 982a9212 f6e2c026
- facd2202 7bd995e9 ba067ec2 a15139c9 61f8c415 f6fccd0b 8decf9fb 16e1a4e0
- afdb972c
+ 9248506d 7f6e5452 80a9b30e 1466855b 44691d92 a4a0e090 982a9212 a711a32c
+ 8e5bf3dd 023bc0a5 cd2f30ec 8c887608 61f8c415 f6fccd0b 8decf9fb 16e1a4e0
+ 5fa15ce7
 harfbuzz/test/api/fonts/MathTestFontEmpty.otf 0 default 2
  e5568f5f
 harfbuzz/test/api/fonts/MathTestFontFull.otf 0 default 142
@@ -171,17 +171,17 @@ harfbuzz/test/api/fonts/Mplus1p-Regular.660E,6975,73E0,5EA6,8F38,6E05.ttf 0 defa
 harfbuzz/test/api/fonts/Mplus1p-Regular.660E.ttf 0 default 2
  4dc7123e
 harfbuzz/test/api/fonts/Mplus1p-Regular.ttf 0 default 8676
- c5e80e46 9f3c2fe8 f7a4f383 7ee4a9ef 2d880aaa a5a88083 5857440d d47651f1
+ 3c971273 dd988f7d 50498f87 f840730e eca4e333 a5a88083 5857440d d47651f1
  acdd6cc4 aa34f440 8c6f496f b301f7a4 46805a30 879785aa 2fddfaa7 235e6482
- f513707a 122c4357 5d6ff25d 8c402373 9363fa57 f259104d 32dc0e53 5a7b069d
- 606febb1 a3590890 5a1e795b a59c0fef a828e192 b65c7d35 27b0fa0a d350d801
- ee4cb112 fa42172b c1a852ca a947ebcc 14d885f6 bc78fcf4 c0c8b093 e020e7c9
+ f513707a 122c4357 5d6ff25d 08db5f9b 6af77e9c 120a23a1 32dc0e53 5a7b069d
+ 1141d50c a3590890 5a1e795b a59c0fef a828e192 b65c7d35 27b0fa0a d350d801
+ ee4cb112 fa42172b c1a852ca a947ebcc 14d885f6 bc78fcf4 c0c8b093 eb0ce224
  27cc4bb0 dfbbd53c ef8ef55e a5af2bad 96b2a6dd 714f08a1 65343eb5 94755736
  25196360 40e2fbce ce701736 2d2692b2 f2d59cb5 f8030057 19ab8750 f97daea7
- 3d0e2b0e bd80da0c 1b9c6aec 048fa66e c6f74354 997060a7 11736539 d5c8d39f
- 6ecd9140 7efc7ca6 bbc7af00 66330ae3 101eb99a 97f2f7c5 b56cb39a c471402e
- ea53644a c074f1ac 5b106ff3 0c308334 e2d55732 9b0f60e6 52a3dd73 c0b9c832
- c883aee3 0ae3ea2a 5d2737fe 43e3e967 b57673ba b4f7666d b8d36891 824f9e06
+ 34903ce7 81a5b5b8 4383e042 5a006324 49f13079 e8c9d719 225c6bd1 6cee25e6
+ ff93407f 33898f2c 2af1e001 2e7bf610 d62391a2 63a5913a b56cb39a c471402e
+ 651c2444 4599d0a1 56e43d02 36296c56 cab57afc 0d619a7c f4846896 c0b9c832
+ c883aee3 0ae3ea2a 5d2737fe 43e3e967 b57673ba b4f7666d 80d60b14 fa38cda8
  80c7d07c e6323ece 8a9849c4 66d60ead d9e56c5e 5e5b5260 71617cee 1dfe486d
  1791f69f 46350313 74d8bf4c df8093f3 3f75ed21 1cf90c3d 1cb8f565 a93991eb
  73228f26 8cd70a50 d3016ea9 712502c3 99554f5c 52031cba 1c350afd 8157973f
@@ -202,8 +202,8 @@ harfbuzz/test/api/fonts/Mplus1p-Regular.ttf 0 default 8676
  de1b15b9 48c5e21c f24b3542 e1fbc630 59f0234c 89aaecd0 86ca57c0 0ec1efdc
  cab1832e 9c115c86 c907565e 204ba982 c2f7300a 048e9298 e5a2cba0 639b18da
  663c81c5 518fdfbc 1e48f1f3 807f4408 705bf5ca 747d0313 2daddddd a1e05368
- 57290c58 77f8962c d9011753 83b1dae8 15e645d0 f71090d2 b17ca985 0192950d
- 303f39a7 4801eb70 490cc2c7 20d55861 69fe1bf0 9933f42f 80a42813 507fef45
+ 57290c58 77f8962c d9011753 83b1dae8 15e645d0 f71090d2 b72ab7fb b3193f3f
+ 45d6688a bd54d7a5 490cc2c7 3abacff7 db50b35b 9933f42f 80a42813 507fef45
  923e4f87 84c1ca91 f7df5ea4 ebe088e2 7ffabcd3 3d1a01d9 9dac4346 5d270c7c
 harfbuzz/test/api/fonts/NotoColorEmoji.subset.default.2049.ttf 0 default 2
  05d2e07b
@@ -220,11 +220,11 @@ harfbuzz/test/api/fonts/NotoColorEmoji.subset.multiple_size_tables.ttf 0 default
 harfbuzz/test/api/fonts/NotoColorEmoji.subset.ttf 0 default 6
  064a335e
 harfbuzz/test/api/fonts/NotoNastaliqUrdu-Regular.ttf 0 default 1133
- e0f0b302 3cd78f13 18b2d8fa 3d50a20b 44ea2add 57472048 a301436a d2a76df5
+ e0f0b302 3cd78f13 18b2d8fa 3d50a20b 0474ea1a 57472048 a301436a d2a76df5
  efb5fb4c c23b3d60 cffbf53c cf65517c 39611c1c 61b37661 35368315 d41e01f2
  31ed7eac c390396f 87b13a86 78d90cf6 ed2684c3 30f26967 f6edff4a f1f6e987
- b738e90b fd7d2d5e b62addc6 7b90f041 dd02f68e b6ac2415 2e7e5458 8fcbfbdd
- ef1826d5 2380cf1e ebab8a2e 378b1a8f
+ b738e90b fd7d2d5e b62addc6 7b90f041 dd02f68e 8dc5c59a 2e7e5458 8fcbfbdd
+ ef1826d5 2380cf1e ba3a8690 378b1a8f
 harfbuzz/test/api/fonts/NotoSans-Bold.ttf 0 default 4664
  93a21c31 9226cfbe 08316f2e 60089e5a 0b16d251 278f4d6c 01ca86a5 ee8405cd
  33a87a4d 66c37a54 83b0de7d 956b06b0 85eb4b8b ed5733d0 472d61bb 78a3fd5b
@@ -254,7 +254,7 @@ harfbuzz/test/api/fonts/OpenSans-Regular.ttf 0 default 938
  1328e524 c2f51cfd 4d4e9683 23050fcd 42d749cf 342783dd
 harfbuzz/test/api/fonts/Qahiri-Regular.ttf 0 default 547
  b5ffefdf d2057bf0 c5eb4b1d 8c73e28f 45a16ccb 997d8fb4 92034ef9 0e1df478
- 8d7b7b2a c10b9c8a 44671730 0b8fc2e5 bfa0cf8b a293b654 84222325 84222325
+ 8d7b7b2a c10b9c8a 44671730 d8a076b8 3aac8459 a293b654 84222325 84222325
  84222325 84222325
 harfbuzz/test/api/fonts/RanaKufi-Regular.subset.otf 0 default 7
  242244b7
@@ -1039,7 +1039,7 @@ harfbuzz/test/shape/data/aots/fonts/classdef2_font3.otf 0 default 100
 harfbuzz/test/shape/data/aots/fonts/classdef2_font4.otf 0 default 100
  964a6bdd dbd29460 cae56b58 362c364d
 harfbuzz/test/shape/data/aots/fonts/cmap0_font1.otf 0 default 100
- 05ece36d 4e37372e d6ba958b d198cac2
+ 0a0b220a 5bcbd15e 3c983eba f48e81e9
 harfbuzz/test/shape/data/aots/fonts/cmap10_font1.otf 0 default 100
  05ece36d 4e37372e d6ba958b d198cac2
 harfbuzz/test/shape/data/aots/fonts/cmap10_font2.otf 0 default 100
@@ -1049,7 +1049,7 @@ harfbuzz/test/shape/data/aots/fonts/cmap12_font1.otf 0 default 100
 harfbuzz/test/shape/data/aots/fonts/cmap14_font1.otf 0 default 100
  05ece36d 4e37372e d6ba958b d198cac2
 harfbuzz/test/shape/data/aots/fonts/cmap2_font1.otf 0 default 100
- 05ece36d 4e37372e d6ba958b d198cac2
+ b731972e 00f0d214 d6ba958b d198cac2
 harfbuzz/test/shape/data/aots/fonts/cmap4_font1.otf 0 default 100
  05ece36d 4e37372e d6ba958b d198cac2
 harfbuzz/test/shape/data/aots/fonts/cmap4_font2.otf 0 default 100
@@ -1067,15 +1067,15 @@ harfbuzz/test/shape/data/aots/fonts/cmap8_font1.otf 0 default 100
 harfbuzz/test/shape/data/aots/fonts/cmap_composition_font1.otf 0 default 100
  05ece36d 4e37372e d6ba958b d198cac2
 harfbuzz/test/shape/data/aots/fonts/cmap_subtableselection_font1.otf 0 default 100
- 05ece36d 4e37372e d6ba958b d198cac2
+ cd1302f2 4d8d17df aeeaf95d 482ed9c8
 harfbuzz/test/shape/data/aots/fonts/cmap_subtableselection_font2.otf 0 default 100
- 05ece36d 4e37372e d6ba958b d198cac2
+ 2642c71b 89a655fc b7f1203f 6f742bdd
 harfbuzz/test/shape/data/aots/fonts/cmap_subtableselection_font3.otf 0 default 100
- 05ece36d 4e37372e d6ba958b d198cac2
+ 2642c71b 2e68bc38 d0d80687 d41aa82e
 harfbuzz/test/shape/data/aots/fonts/cmap_subtableselection_font4.otf 0 default 100
- 05ece36d 4e37372e d6ba958b d198cac2
+ 4ada3ed1 89a655fc b7f1203f 6f742bdd
 harfbuzz/test/shape/data/aots/fonts/cmap_subtableselection_font5.otf 0 default 100
- 05ece36d 4e37372e d6ba958b d198cac2
+ 9dce927c 9b6a8443 1d223046 a0bb7f5c
 harfbuzz/test/shape/data/aots/fonts/gpos1_1_lookupflag_f1.otf 0 default 100
  964a6bdd dbd29460 cae56b58 362c364d
 harfbuzz/test/shape/data/aots/fonts/gpos1_1_simple_f1.otf 0 default 100
@@ -1459,11 +1459,11 @@ harfbuzz/test/shape/data/in-house/fonts/0b6cf55cec832d21a1c1b32936132b64c76778be
 harfbuzz/test/shape/data/in-house/fonts/11e07cf5fba370815e56d631b49376e132589174.ttf 0 default 5
  cab906b1
 harfbuzz/test/shape/data/in-house/fonts/120745604aba737bce5ef73212c04de117b9fba3.ttf 0 default 9
- e1a135e7
+ 4853eff8
 harfbuzz/test/shape/data/in-house/fonts/152825a19abd4a3094a41c9e4b4de5e2577dd1df.ttf 0 default 41
  3c127d70 de7ae1b6
 harfbuzz/test/shape/data/in-house/fonts/15dfc433a135a658b9f4b1a861b5cdd9658ccbb9.ttf 0 default 51
- a5da3d13 8e151683
+ b820ee29 8e151683
 harfbuzz/test/shape/data/in-house/fonts/165281ca0c268390f24200a0e73d399ae750c735.ttf 0 default 23
  0cf8bf5e
 harfbuzz/test/shape/data/in-house/fonts/1735326da89f0818cd8c51a0600e9789812c0f94.ttf 0 default 3
@@ -1481,7 +1481,7 @@ harfbuzz/test/shape/data/in-house/fonts/1a5face3fcbd929d228235c2f72bbd6f8eb37424
 harfbuzz/test/shape/data/in-house/fonts/1af868501dfcfd16184116b966f7fb2bd310623c.ttf 0 default 11
  94068e37
 harfbuzz/test/shape/data/in-house/fonts/1b66a1f4b076b734caa6397b3e57231af1feaafb.ttf 0 default 32
- 07e43e4f
+ b2e64585
 harfbuzz/test/shape/data/in-house/fonts/1bfb8aab9b49ef30e8deae3db271ca3dbc6208a1.ttf 0 default 4
  f353c028
 harfbuzz/test/shape/data/in-house/fonts/1c04a16f32a39c26c851b7fc014d2e8d298ba2b8.ttf 0 default 2
@@ -1499,7 +1499,7 @@ harfbuzz/test/shape/data/in-house/fonts/226bc2deab3846f1a682085f70c67d0421014144
 harfbuzz/test/shape/data/in-house/fonts/23406a60ab081c4fb15e1596ea1cd4f27ae8443e.ttf 0 default 9
  d604362c
 harfbuzz/test/shape/data/in-house/fonts/24a7a2dafb236a2fab08df1d42b2e90b7212465f.ttf 0 default 9
- e1a135e7
+ 4853eff8
 harfbuzz/test/shape/data/in-house/fonts/24b8d24d00ae86f49791b746da4c9d3f717a51a8.ttf 0 default 39
  7c25e5a9 6ba3463b
 harfbuzz/test/shape/data/in-house/fonts/2681c1c72d6484ed3410417f521b1b819b4e2392.ttf 0 default 5
@@ -1677,7 +1677,7 @@ harfbuzz/test/shape/data/in-house/fonts/49c9f7485c1392fa09a1b801bc2ffea79275f22e
 harfbuzz/test/shape/data/in-house/fonts/4afb0e8b9a86bb9bd73a1247de4e33fbe3c1fd93.ttf 0 default 15
  8dc34add
 harfbuzz/test/shape/data/in-house/fonts/4b2837c995a0251d2233839f303be4d202a9ce1a.ttf 0 default 9
- 55193e40
+ 9ceee157
 harfbuzz/test/shape/data/in-house/fonts/4cbbc461be066fccc611dcc634af6e8cb2705537.ttf 0 default 4
  8ecb5b7f
 harfbuzz/test/shape/data/in-house/fonts/4cce528e99f600ed9c25a2b69e32eb94a03b4ae8.ttf 0 default 6
@@ -1818,7 +1818,7 @@ harfbuzz/test/shape/data/in-house/fonts/7c24183f26d60df414578a0a9f5e79ab9d32a22b
 harfbuzz/test/shape/data/in-house/fonts/7d18685e1529e4ceaad5b6095dfab2f9789e5bce.ttf 0 default 11
  6cc842fe
 harfbuzz/test/shape/data/in-house/fonts/7d97f05a0c7c6ff532535fe8369e6517e0ba6a9c.ttf 0 default 9
- 55193e40
+ 9ceee157
 harfbuzz/test/shape/data/in-house/fonts/7e14e7883ed152baa158b80e207b66114c823a8b.ttf 0 default 3
  3e4361f8
 harfbuzz/test/shape/data/in-house/fonts/8099955657a54e9ee38a6ba1d6f950ce58e3cc25.ttf 0 default 3
@@ -1909,11 +1909,11 @@ harfbuzz/test/shape/data/in-house/fonts/HarfBust.ttf 0 default 99
 harfbuzz/test/shape/data/in-house/fonts/MORXTwentyeight.ttf 0 default 13
  b1832e1b
 harfbuzz/test/shape/data/in-house/fonts/NotoNastaliqUrdu-Regular.ttf 0 default 1138
- deb325b0 a8df99a5 6270a4db fc9a5740 2b175681 e6ca0954 ffe53871 805e3cd4
+ deb325b0 a8df99a5 6270a4db fc9a5740 f64206b7 a3f879cd be00609a 805e3cd4
  64f9268c 66bebf2c 0f589dd2 c60cb92b 187229e2 c81c04d7 3410e781 6b5f7287
  40e57af1 80d80448 55c6daa3 eb9640ad ca3900b0 8c498f45 26def24a 528a28cc
- cbb2afb1 73baec35 77ad7a43 9db14cd0 75396c41 efa1af88 bf1c087e ed3a4510
- 40a38aaf f08486d7 ab4118b3 2a5d2e32
+ cbb2afb1 73baec35 77ad7a43 9db14cd0 75396c41 52d06c32 bf1c087e ed3a4510
+ 40a38aaf 89c1b972 7b4c4eae 2a5d2e32
 harfbuzz/test/shape/data/in-house/fonts/NotoSans-VF.abc.ttf 0 default 4
  c3c57d92
 harfbuzz/test/shape/data/in-house/fonts/NotoSans-VF.abc.ttf 0 greatest 4
@@ -1939,7 +1939,7 @@ harfbuzz/test/shape/data/in-house/fonts/NotoSerifHK-subset.ttf 0 greatest 4
 harfbuzz/test/shape/data/in-house/fonts/NotoSerifHK-subset.ttf 0 least 4
  814662f8
 harfbuzz/test/shape/data/in-house/fonts/SimpArabicTest.ttf 0 default 172
- 6ae836b6 3ec7d0d8 4c58220e f9bff3b7 0eb0afe5 a7d7a8ad
+ 3e5fdc37 2a1b4335 4b4e2c13 f9bff3b7 0eb0afe5 a7d7a8ad
 harfbuzz/test/shape/data/in-house/fonts/TRAK.ttf 0 default 10
  11b09274
 harfbuzz/test/shape/data/in-house/fonts/TTC.ttc 0 default 6
@@ -1947,7 +1947,7 @@ harfbuzz/test/shape/data/in-house/fonts/TTC.ttc 0 default 6
 harfbuzz/test/shape/data/in-house/fonts/TTC.ttc 1 default 6
  cc7f4193
 harfbuzz/test/shape/data/in-house/fonts/TradArabicTest.ttf 0 default 255
- 251d3af8 ed55160a 10987581 2223adcd c6ec0220 a8cafcb4 07b12af9 89675023
+ 251d3af8 a913982b 16183fbf 2223adcd c6ec0220 a8cafcb4 07b12af9 89675023
 harfbuzz/test/shape/data/in-house/fonts/a014549f766436cf55b2ceb40e462038938ee899.ttf 0 default 5
  4f96aab4
 harfbuzz/test/shape/data/in-house/fonts/a02a7f0ad42c2922cb37ad1358c9df4eb81f1bca.ttf 0 default 495
@@ -2006,7 +2006,7 @@ harfbuzz/test/shape/data/in-house/fonts/ab40c89624a6104e5d0a2308e448a989302f515b
 harfbuzz/test/shape/data/in-house/fonts/ad01ab2ea1cb1a4d3a2783e2675112ef11ae6404.ttf 0 default 3
  0d2b5ea8
 harfbuzz/test/shape/data/in-house/fonts/af3086380b743099c54a3b11b96766039ea62fcd.ttf 0 default 7
- 9888ee00
+ 7eade799
 harfbuzz/test/shape/data/in-house/fonts/af85624080af5627fb050f570d148a62f04fda74.ttf 0 default 15
  7a0a10c5
 harfbuzz/test/shape/data/in-house/fonts/arabic-fallback-missing-component.ttf 0 default 10
@@ -2130,7 +2130,7 @@ harfbuzz/test/shape/data/in-house/fonts/e4bec42ad0191b05c8bb95c58045a9156714cd66
 harfbuzz/test/shape/data/in-house/fonts/e5ff44940364c2247abed50bdda30d2ef5aedfe4.ttf 0 default 11
  d199bd28
 harfbuzz/test/shape/data/in-house/fonts/e6185e88b04432fbf373594d5971686bb7dd698d.ttf 0 default 217
- d351dd95 f3d0b1e7 2b1979d7 3fac825d 625cdd20 2d069285 5c56e08f
+ e13b80d8 40ef94bf 82aaa4f0 3fac825d 625cdd20 2d069285 5c56e08f
 harfbuzz/test/shape/data/in-house/fonts/e671efb00d233d04699b796e0495015fa4e73335.ttf 0 default 5
  1091cc63
 harfbuzz/test/shape/data/in-house/fonts/e68a88939e0f06e34d2bc911f09b70890289c8fd.ttf 0 default 11
@@ -2480,10 +2480,10 @@ harfbuzz/test/shape/data/text-rendering-tests/fonts/NotoSansBalinese-Regular.ttf
  58815e7a 57de4201 5407a3a3 84685c07 48c11d0c 05bbc6e5
 harfbuzz/test/shape/data/text-rendering-tests/fonts/NotoSansKannada-Regular.ttf 0 default 451
  5623fe52 9011d0ab d6974c8a 91fee7f1 e18518d5 b9f152c8 647cffd9 5896a921
- b601009c 1a4fcac3 8366b37b bc028f7c 3647e84b d470207d 4d6a3d29
+ b601009c 1a4fcac3 8366b37b bc028f7c 93b83d35 d3cf4683 5c6cc3c7
 harfbuzz/test/shape/data/text-rendering-tests/fonts/NotoSerifKannada-Regular.ttf 0 default 439
- f3f3f789 a44f9bb8 344b8cca 980b0d6c 759d8346 5ad1a183 b1967f88 7480a1c2
- c2fd15ac 90bf671f da78f1d4 af1fa57d 514106c9 6fb6fbfd
+ f3f3f789 a44f9bb8 90c2a29c c8e43229 759d8346 5ad1a183 b1967f88 7480a1c2
+ c2fd15ac 90bf671f da78f1d4 af1fa57d b79f3f41 ba4224ec
 harfbuzz/test/shape/data/text-rendering-tests/fonts/Selawik-variable.ttf 0 default 384
  eb97c9d1 8830b9ce 3105509d 8dc0c5bf 654fbd19 360ce3fc 3f902b30 6c28d4f4
  5e01967a 808542f5 d3ad8fec 9abab144
@@ -2701,7 +2701,7 @@ harfbuzz/test/shape/data/text-rendering-tests/fonts/TestShapeAran.ttf 0 default 
 harfbuzz/test/shape/data/text-rendering-tests/fonts/TestShapeEthi.ttf 0 default 26
  5317dc5e
 harfbuzz/test/shape/data/text-rendering-tests/fonts/TestShapeKndaV3.ttf 0 default 451
- a206d8dc b249aa16 8a37a479 a9a146bc a168781d 56df39d8 d60bf0de 84bc4f52
+ 8526358b eb498b2f 8a37a479 a9a146bc 5491b7a8 56df39d8 d60bf0de 84bc4f52
  40951358 1f5eb54b eb0ee463 ce2d18f9 25743e3c 5ab8d99d 229878fa
 harfbuzz/test/shape/data/text-rendering-tests/fonts/TestShapeLana.ttf 0 default 428
  3db1af64 e0fdb59f 5c83ac1e ac1e8cb3 d2d1986c fad86237 45c43dbf 3dae494c
@@ -3065,25 +3065,25 @@ noto-emoji/fonts/NotoColorEmoji.ttf 0 default 4027
  61e768c1 9d3fbad2 3f3e8f79 1c8e8cd2 073f6b69 5ae2de77 be981f73 55ee6bc3
  5581dfeb 80aa0b9a 7975eab3 e923a47d 584ae098 b9b3d879
 noto/fonts/NotoFangsongKSSRotated/hinted/ttf/NotoFangsongKSSRotated-Regular.ttf 0 default 1917
- f33eb933 da633200 99f1c20a 22a2f0bd f525d25e 15032417 5bc78a97 b6795a6d
- 69c2008d d519f4bf 86251a21 4de22c34 d9ffb0b3 2aebd750 6e9c0cb1 c8c0a447
- 90b395b4 42afc354 ceedf71c 3d0b5b93 4f844b40 bb1e65e1 7009e978 9fa5aecc
- 77a52f34 c2ddd3ff 4eb6bd50 34f1f33e 3bd523cf 28e1047a 2296c836 41addb7a
- 53f1551c 5bb0f8d5 e657800d 9cc216cf 8ef50caa be9aa6d7 70c6752e b08bc955
- a5173aa2 d409d179 34d6e0e3 ee547a9b 0103d5e5 c12114b7 c010328b 729e71de
- 3d8e39f4 af8eac91 e681ec7a e2f2459e af619da5 05de0325 83d7d8b4 8177ea58
- db214011 869586ac f23c623f 38ee3a9e
+ a06057ae 4c58805e e5164701 9f52a475 336d7649 5af87f8e 4008aa21 18a33458
+ 94819c76 f5dac9b0 73f81803 7aa41150 1214db0f 15368758 f1407aa3 6496e175
+ 6219fddc aaeedb80 c8451e1d 9c725f87 5b86dc76 98b70cd5 4e3e262d 5088d2f7
+ 23cd2da8 b04917cb eb017f35 51528932 bb38fd6a a20ed74a f87821fa 76e69398
+ f9b3f945 3839702a e0339904 f11faa5e e65e25e6 6cd82db2 d14858e2 eeb8a7f9
+ 451e4d49 1f80dfb7 e5ba7051 d22c2901 361934b5 9d87619d 98829dad 6dbd0825
+ e922e13e 7e9feb15 59b5663b fbef7ddf 10cbc52a e966286d dd61eab2 1640cd6e
+ ae51ec62 2bcfcb37 36fe4e4a 47fa5af8
 noto/fonts/NotoFangsongKSSVertical/hinted/ttf/NotoFangsongKSSVertical-Regular.ttf 0 default 1917
- ae162b6b ef610479 e54968b0 b071e47e 7c767008 35218d52 0ac6fa5b b3a3ef92
- 73867129 6f5ba5bc f11c1aab 3449b435 f98cfc1a c0b7116d 7b0319a5 46423df2
- 017afc38 7e24b95f af7726bf 2bfa7f99 eef5989f fbc06a7d eb2e9de1 6342db35
- e7d57304 8039a57a 2bc76735 96ae2002 64ae254a 21e61ba8 2f6aa640 bf2c2eb0
- 84129b23 257fa945 9a4316c4 c799d5b0 083f607d 8bfee73d 1c6daabd b0eff3e9
- 08405ad2 9555ca50 52f88aad 1cd90fdb cb245f42 b3a6bc14 36d4efaf a364f440
- 3c0cc8ef 13b48f76 a20a7590 48111e6a 3da3aaf0 2a87732a af40afa1 81b9b5ad
- 9d67c79f c245cad9 08f1a7c7 83c84878
+ cd0b65b0 8c3462f5 2d260f61 899055da 92622a7c c5769396 13f67c29 7c29339f
+ fff88997 af7f12f2 2b7d3093 7d6ba94a 8d88290c 403511bc b2bd4691 91f30e80
+ 76769700 47c16022 d736ed89 f1484345 034c3cf3 ab3f68d8 8fb8e75b a79bbe42
+ 1f24f1ea 1228ba95 40cd57d4 bc768cbd ef435ffc a5c42247 9fb7fc30 fa90161c
+ 95486872 8eabf53c 6c36a9ea ff80974a 8624231e 81767b4b 13015055 ba74c8b2
+ 45dccd23 8ad6b769 b65824e0 eb1958f3 a4f73038 15ec46bd 6af38129 0225a5da
+ c587cbc3 1a7ad791 8e60b289 493c2487 b75da2c3 9625e8d8 11f6b632 2a0351c7
+ 77bab8ce ee2d3744 30ee36bb 3761205b
 noto/fonts/NotoKufiArabic/hinted/ttf/NotoKufiArabic-Regular.ttf 0 default 1388
- 4bc6fad0 fa66bb13 f60f8b7e f5608dbd 3a88b723 03fa9917 cf422745 38878ca9
+ 4bc6fad0 fa66bb13 f60f8b7e 83106432 d6a0bc28 0a960ae6 dc659cb7 5a3163aa
  4f8f62ec 29872549 76fd8388 4743a4df abe56bdf ef2fb3e4 3fa3c750 8c8369de
  71aedcb3 34d485c4 af547691 f53d982f 2e361269 bf712fb2 1f255d88 48cef50d
  a57ba7a7 110998e0 145a7b08 cddeb858 e1fc4e54 e4ab0c30 7ff96b19 38337a25
@@ -3094,7 +3094,7 @@ noto/fonts/NotoMusic/hinted/ttf/NotoMusic-Regular.ttf 0 default 582
  23925c4d f67f0377 7a29984c bc2c8ae5 b0e10e39 45c095cc bf2d48dc 67675f18
  f858b048 401178df 73b01664
 noto/fonts/NotoNaskhArabic/hinted/ttf/NotoNaskhArabic-Regular.ttf 0 default 1415
- 174e73c2 20efffc8 5ff9780f 5bcab1d3 75e995f6 d3c2323e 2cff4bd0 085e4a37
+ 174e73c2 20efffc8 5ff9780f e844b03b 75e995f6 0e74331a 2cff4bd0 6b7b35e1
  c5cffec1 44426c97 f7951dc9 2877d675 5cb6be67 f7522005 7f64c29e fe98123d
  6a4c1f39 e54f356b 11207eb6 33e4a7f3 8f57106f bea4210e 916d9b56 f54fe4a3
  e98a5963 7a39bc88 c57fd274 c64be563 a9f508f0 fa4e0ff8 caf19f4e 0218658f
@@ -3103,7 +3103,7 @@ noto/fonts/NotoNaskhArabic/hinted/ttf/NotoNaskhArabic-Regular.ttf 0 default 1415
 noto/fonts/NotoNastaliqUrdu/hinted/ttf/NotoNastaliqUrdu-Regular.ttf 0 default 977
  bf55a756 99e2956e bfd7812b c09482ae b7feab27 268ebbb7 98608d5f c81945cf
  9a2b9fb2 6817e7ae 5a370fa7 a2120260 3acdb6a8 1bab533d 271d1cf6 de3f7807
- da4623f0 b133f18c b16ee7b2 8ed51eca a4272311 b5db8077 4513cdba 007b0d83
+ da4623f0 b133f18c b16ee7b2 8ed51eca 9b660af2 6fa5f42e 752cefb2 5f2e3b42
  c69fbfad 627bc0e8 a5e8ffd1 6d7a9699 1567c3fe aebbf48d 62aa86f6
 noto/fonts/NotoRashiHebrew/hinted/ttf/NotoRashiHebrew-Regular.ttf 0 default 106
  4ebb2cdd 7437e413 8c1e75d7 190cc84e
@@ -3125,25 +3125,25 @@ noto/fonts/NotoSans/hinted/ttf/NotoSans-Regular.ttf 0 default 3884
  3aae4a54 f3bbfcbd c8406a44 06417db4 9914a9be d5c2c716 c5b7f1b9 c5f332f8
  070f12c8 e8c5a294
 noto/fonts/NotoSansAdlam/hinted/ttf/NotoSansAdlam-Regular.ttf 0 default 360
- 04f9fbe3 41247931 6a85b790 b99d1837 0496c135 c693b492 2db22803 6cb9330b
- 9e2fb6fa 5424e742 039ef69d 6daa410a
+ 04f9fbe3 41247931 6a85b790 b99d1837 d1c4f127 176fd557 9bcccbc9 dbb4e9be
+ 1efecc30 8bf1a5b4 039ef69d 6daa410a
 noto/fonts/NotoSansAdlamUnjoined/hinted/ttf/NotoSansAdlamUnjoined-Regular.ttf 0 default 154
- 5495617b 21fa970c cbc9dc9f e5b0dad9 975179e4
+ 5495617b b7952103 c7120f80 2ac06a53 ba6e2ff9
 noto/fonts/NotoSansAnatolianHieroglyphs/hinted/ttf/NotoSansAnatolianHieroglyphs-Regular.ttf 0 default 589
  3524e6df 0c4bc68f ba71993c 85ca6d0f f9b754b9 c358ed7e cea3d747 40509545
  54decea9 7ccb5f35 ea1f11ac 48a32290 495cb6c8 f0de1703 d0cdbc50 58136cd6
  11801cad f2cd9185 cf869fa7
 noto/fonts/NotoSansArabic/hinted/ttf/NotoSansArabic-Regular.ttf 0 default 1399
- 02e43fd5 f94bf8a6 d0c1143a 6721f9b0 7f941c2e a4178867 5ecc1ffd 9fb86f00
+ 02e43fd5 f94bf8a6 d0c1143a a9adc4b6 7f941c2e a9cbde74 fb563949 8709191a
  c123fbc6 8148caf0 c6466160 c648a759 7b301470 bb3350ff 182bf54d f744869a
  061559e3 ce62b702 26083e84 723a6039 43c075cb 8a710ba8 ff9c0c86 581b8008
  68cb834f a22deb30 ef857cad b8227ea3 19f94943 e96bf811 8222356d 6b21c7ac
  6ee73a80 1d49e16b f411045b 7d15e1ea 5eae2bee 2f457783 6fe7454b c1b3a508
  7c4d3d98 894d8ee4 cebd1630 bc7d1b0a
 noto/fonts/NotoSansArmenian/hinted/ttf/NotoSansArmenian-Regular.ttf 0 default 108
- 2e361f89 1f588f09 ee42aebc 61fe6218
+ 2e361f89 1f588f09 ee42aebc 2e9aeeda
 noto/fonts/NotoSansAvestan/hinted/ttf/NotoSansAvestan-Regular.ttf 0 default 76
- 2fa4b878 8909525d 29b90cf0
+ 2fa4b878 8909525d 2ffaa290
 noto/fonts/NotoSansBalinese/hinted/ttf/NotoSansBalinese-Regular.ttf 0 default 354
  6663ba90 cf876a48 151c2e73 73a566f6 7a271693 db576736 648e64c1 7352fce7
  3b4e8477 ce555ad4 6cdfbe20 59f375d8
@@ -3156,8 +3156,8 @@ noto/fonts/NotoSansBassaVah/hinted/ttf/NotoSansBassaVah-Regular.ttf 0 default 49
 noto/fonts/NotoSansBatak/hinted/ttf/NotoSansBatak-Regular.ttf 0 default 89
  89a059df 12268e93 0a1da3f6
 noto/fonts/NotoSansBengali/hinted/ttf/NotoSansBengali-Regular.ttf 0 default 418
- 4cedcaf4 8b500b7f 22e2ef29 1225b640 836036a2 39a67b83 4d086396 a342f678
- 4b867a43 79f34cf6 8b23d64b 624bea6b 7fb167dd 24515dca
+ 4cedcaf4 8b500b7f 22e2ef29 b98415b3 5863def5 39a67b83 4d086396 a342f678
+ 4b867a43 79f34cf6 8b23d64b 624bea6b 470579e7 24515dca
 noto/fonts/NotoSansBhaiksuki/hinted/ttf/NotoSansBhaiksuki-Regular.ttf 0 default 863
  c41a2589 63d1aa13 f1508465 b657c1f8 853fc608 8d8725f5 7af9ab74 bdec599f
  6b5bb73f 9ae5a4f9 c2427744 cc2d232b 8e7cc3f9 105be530 73e4e821 333aff6e
@@ -3169,7 +3169,7 @@ noto/fonts/NotoSansBrahmi/hinted/ttf/NotoSansBrahmi-Regular.ttf 0 default 271
 noto/fonts/NotoSansBuginese/hinted/ttf/NotoSansBuginese-Regular.ttf 0 default 41
  49e6df85 65f30ed5
 noto/fonts/NotoSansBuhid/hinted/ttf/NotoSansBuhid-Regular.ttf 0 default 44
- ac79be2c 8a139a3d
+ ac79be2c 1f79ea07
 noto/fonts/NotoSansCanadianAboriginal/hinted/ttf/NotoSansCanadianAboriginal-Regular.ttf 0 default 748
  209ee988 aa0d0b7f 3594fade e40af5e6 a6f6672c 02cf7362 ce720931 e2727791
  787c3b53 01dad3a3 90b55eeb 71d25919 ef34f8cf 0803330a 22a309fa 8b42e823
@@ -3179,7 +3179,7 @@ noto/fonts/NotoSansCarian/hinted/ttf/NotoSansCarian-Regular.ttf 0 default 54
 noto/fonts/NotoSansCaucasianAlbanian/hinted/ttf/NotoSansCaucasianAlbanian-Regular.ttf 0 default 172
  7700f0be 4fb081e4 ddf0d2aa 1719d8a5 ced8745c ae025abc
 noto/fonts/NotoSansChakma/hinted/ttf/NotoSansChakma-Regular.ttf 0 default 256
- 1e41b910 a2053e80 1065c2f1 d74bd9a4 c9661e86 6e774679 775603b2 254aa560
+ de3e05d1 a2053e80 1065c2f1 d74bd9a4 c9661e86 6e774679 775603b2 254aa560
 noto/fonts/NotoSansCham/hinted/ttf/NotoSansCham-Regular.ttf 0 default 130
  b2eb9320 f72cea1f acb21bbc 088029a7 1551fded
 noto/fonts/NotoSansCherokee/hinted/ttf/NotoSansCherokee-Regular.ttf 0 default 273
@@ -3188,7 +3188,7 @@ noto/fonts/NotoSansCherokee/hinted/ttf/NotoSansCherokee-Regular.ttf 0 default 27
 noto/fonts/NotoSansChorasmian/hinted/ttf/NotoSansChorasmian-Regular.ttf 0 default 125
  88700f75 4e306c96 d57ddde7 e61ed700
 noto/fonts/NotoSansCoptic/hinted/ttf/NotoSansCoptic-Regular.ttf 0 default 242
- d65eb75e 67d228ef 13fa00b3 728d4cfa 3ca09c7c 659aedec d2a6a495 bc68f850
+ 212709a7 67d228ef 13fa00b3 728d4cfa 3ca09c7c 391e083f d2a6a495 6f1b615f
 noto/fonts/NotoSansCuneiform/hinted/ttf/NotoSansCuneiform-Regular.ttf 0 default 1239
  a6367435 0fc9030d 686bfcaa 34a10642 e653a88b 264d1d7c 53888c1b ff15f83d
  079d5e9c d9fd81e9 3c6840ef d56e1bf8 36569f61 d0a69da3 2fb74436 c04d97c7
@@ -3202,44 +3202,44 @@ noto/fonts/NotoSansCyproMinoan/hinted/ttf/NotoSansCyproMinoan-Regular.ttf 0 defa
 noto/fonts/NotoSansDeseret/hinted/ttf/NotoSansDeseret-Regular.ttf 0 default 85
  c33cf374 734396b6 ba96af81
 noto/fonts/NotoSansDevanagari/hinted/ttf/NotoSansDevanagari-Regular.ttf 0 default 845
- f1f5e61d 3dc687e4 5c38972a 7603b1d7 0e75a83b d2b28684 184ecd2e 4962e0b6
+ f1f5e61d 3dc687e4 5c38972a 7603b1d7 c440a1fc c8e1d044 184ecd2e 4962e0b6
  f8e0de6e 878ddad4 66e34e1e 85a50256 745d8e9b 1cf26b02 76efeb54 dd36dae4
  80f9c15e d15b04ba 852e9580 a07cb72e e09af577 a902ff8f 2246cbdb 63fffded
- 36773bc9 6b69e930 d83d09c0
+ 3587b4a1 038b465e d83d09c0
 noto/fonts/NotoSansDuployan/hinted/ttf/NotoSansDuployan-Regular.ttf 0 default 10240
- 3957ce85 bf0d1294 d5f7a0bf 6ef3d3fd 6a64f4cb 910f3c5d 7c51be65 06aa141e
- 9f412db0 afcdef56 5568ea48 c12d15fe 1b303189 23416cd9 78085bd9 feed7223
- 8ac23d7e c607de31 50fafbe5 78ad0b02 ae8bbbdb 066e2645 f7084d07 2066187b
- 55619dad 50f0616f c2822027 fd662001 0151beea 0559a85a b13b1826 edd181e5
+ 9b14f8bd 9a4df1f0 d5f7a0bf 6ef3d3fd 6a64f4cb 3e572500 9cf0f0fb 06aa141e
+ 9f412db0 afcdef56 5568ea48 c12d15fe 1b303189 23416cd9 0251d3e1 feed7223
+ 8ac23d7e c607de31 50fafbe5 78ad0b02 ae8bbbdb aa2cc1dd bfb77b08 2066187b
+ 55619dad b4e16cd2 6ab1148f fd662001 0151beea 0559a85a b13b1826 df074ce4
  13927a7b 65a4865a aa774350 4d06fd07 716dd0b9 caeb5a8d 9aa14ad6 2b308d4b
- 9e162815 9cb00bde 8e35438e 6071b7aa b280c3e1 6f70423f 4af10721 2d0ee8d4
- 037760c2 70775164 07f4cdd9 23687ff3 1e66b8f7 5166e917 0916dc71 47c005ea
+ 9e162815 1aae4b13 8e35438e 6071b7aa b280c3e1 6f70423f 4af10721 2d0ee8d4
+ 037760c2 70775164 98364925 8abe1cac c0670d21 090f35e2 0916dc71 885792b5
  c25ebffd 2b15f78c 05a1dd97 993986b1 c7483b69 460f95c3 807d63ee 888305f2
- dd33cca4 2676f06e cf87e99f 9928a522 90458901 ef86d495 38f3190b 794ad701
- 91da89ef d270203c 4392a6c8 4de4e5ba 8cdae60e 78ad2174 1310f1d6 cabdc350
- 8dbbd8d8 ca348ed6 4d4f9244 56b7010b 061f9b1b 6cf4a443 2ae33a43 922d2951
+ dd33cca4 2676f06e cf87e99f 9928a522 90458901 c64a6980 1ef13734 794ad701
+ 7ed69960 2419b36a 4392a6c8 4de4e5ba 8cdae60e 78ad2174 1310f1d6 770780d5
+ 676eefd8 e260d750 4d4f9244 56b7010b 061f9b1b 40a59fa0 2ae33a43 922d2951
  d4672a27 ee5a4e98 1c673d8c 686f7d6f d7c56371 9390b861 5d4d49cb 6a0bd592
  d69e31b3 b3e2dc09 c250864d e875861e ea45d746 c04e65fa 20241ff2 457773f8
- 09013179 56cf1bde 91508ea9 b48cbd43 f1d7a4fc d3ce7826 5129f440 0b8f47c2
- 94cab9a2 2199ad7c 54df4057 47221a2e a0190b8b 1f1ae53d 5ed8677e 71168ab3
- 66cfa2de 32898c30 728a06b5 cac1be66 5378db78 a0b8cd55 4c0d68ca c1aa5981
- 0e2f16b6 72559c98 6b23a3e1 bbe95f3e ee470946 ace60d3d 93d034d7 f03e5888
- a01dfba8 802dd7b0 35a0fd95 f10f1c88 5c99cfd6 0ded8625 c7bcde0f 1e5107a0
+ 09013179 56cf1bde 91508ea9 7550a9ca f1d7a4fc d3ce7826 5129f440 0b8f47c2
+ 94cab9a2 2199ad7c 54df4057 36b69748 a0190b8b a7e2c16b 5ed8677e 71168ab3
+ 66cfa2de 32898c30 728a06b5 89a60504 9caf65a0 a0b8cd55 4c0d68ca 926897b8
+ 0e2f16b6 72559c98 6b23a3e1 bbe95f3e ee470946 ace60d3d 93d034d7 54d82390
+ a01dfba8 802dd7b0 35a0fd95 f10f1c88 5c99cfd6 8d8123b9 d18c9116 1e5107a0
  36129638 0eae1678 f8d4d160 408c7182 51dff4ea 5f1779b6 42ca880a 210064b1
- 3c74299f 60f9063b 6d515312 ce5f7e3c 6240333b 36d093c0 07ddb285 e8a89e30
+ 3c74299f a83f3bf7 6d515312 ce5f7e3c 6240333b 36d093c0 07ddb285 e8a89e30
  146eefa3 a9510595 68d78d81 ad41bf91 9dbb6358 70849cf2 a0f1601e 4424c569
  6818a428 fb954840 45f2968e 0f56fbdd fc3c9b21 cc3297f9 d3ff986e 99ffa305
  7dd8d238 49e2df6f 0db7547c 1db374f0 9a11ecdd 8cb04230 1fe0fce5 880dfc9c
- 6e4ea85d 45b7779a ba374d7c 6735acfc fc7f6098 455120af 0ba1f9fb 93195a1f
+ 6e4ea85d 45b7779a b8a130f9 6735acfc fc7f6098 455120af b6d7553b 93195a1f
  80875435 547eb2c7 58845a16 cc72cbc3 9161aaef 70535a7f 2060c1b1 64469602
- 4f702d02 57f27026 c744a61b e05bca1a b6c6d3a3 312491e4 f20ee48d da98bec7
- 2159a10d 4376f31e 87ddc31e 14149a29 b943bbde 5c046083 59568d9c 511f6bd9
+ 4f702d02 7047223c c744a61b e05bca1a b6c6d3a3 312491e4 c483ce15 d0b8262a
+ 2159a10d 4376f31e 87ddc31e 23160b06 3b92f19d 5c046083 59568d9c 511f6bd9
  f463b33a f5930636 84222325 84222325 84222325 84222325 84222325 84222325
  84222325 84222325 84222325 84222325 84222325 84222325 84222325 84222325
  84222325 84222325 84222325 84222325 84222325 84222325 84222325 84222325
- b88fa854 50b2320d 38a7b8c0 b4ee8e76 4bf8472f d848c6e4 5d20632a 610a145e
- 1642d42e e92427f9 8b07f37b 65c0e4b7 6fbd4b54 0949416f 84222325 84222325
- 84222325 84222325 84222325 4af4268b 84222325 84222325 84222325 84222325
+ b88fa854 2b1b2195 3938a2ca 71255aea 43eff6ea ebd4c6af 28308c9d 5e261a70
+ e9a5c8de a35d88b3 532a951d 37df35ef b6993997 5d968f69 84222325 84222325
+ 84222325 84222325 84222325 25177f47 84222325 84222325 84222325 84222325
  84222325 84222325 84222325 84222325 84222325 84222325 84222325 84222325
  84222325 84222325 84222325 84222325 84222325 84222325 84222325 84222325
  84222325 84222325 84222325 84222325 84222325 84222325 84222325 84222325
@@ -3254,7 +3254,7 @@ noto/fonts/NotoSansEgyptianHieroglyphs/hinted/ttf/NotoSansEgyptianHieroglyphs-Re
  6195a1d3 4b9dfd36 ee9b1bf2 bc126a2f 628119c1 300055c9 2bffd94b a116675a
  fa110ef5 69e9285c
 noto/fonts/NotoSansElbasan/hinted/ttf/NotoSansElbasan-Regular.ttf 0 default 80
- e7ef4289 98c79dac a1b0d001
+ c6075835 38a6a4ba a1b0d001
 noto/fonts/NotoSansElymaic/hinted/ttf/NotoSansElymaic-Regular.ttf 0 default 46
  76f2ea24 3f50b8f6
 noto/fonts/NotoSansEthiopic/hinted/ttf/NotoSansEthiopic-Regular.ttf 0 default 594
@@ -3262,36 +3262,36 @@ noto/fonts/NotoSansEthiopic/hinted/ttf/NotoSansEthiopic-Regular.ttf 0 default 59
  cb01549b 4dae4c2d 5f60b3f8 2e7dbff3 e2ade8f5 389b1f4c baa9a5a2 2237e0de
  bdd5502a e38fa092 8cb829d2
 noto/fonts/NotoSansGeorgian/hinted/ttf/NotoSansGeorgian-Regular.ttf 0 default 225
- 07a127b8 00acbcdb 3d2d8345 6f4d388a c9cecc50 c3490ff7 6533c1ca 1e1e1726
+ 07a127b8 00acbcdb 3d2d8345 6f4d388a c9cecc50 2eb27d09 6533c1ca 1e1e1726
 noto/fonts/NotoSansGlagolitic/hinted/ttf/NotoSansGlagolitic-Regular.ttf 0 default 149
  17fa49f6 4a0b4eaf 86c400a0 b25d1682 f0c7f7b4
 noto/fonts/NotoSansGothic/hinted/ttf/NotoSansGothic-Regular.ttf 0 default 41
  86fe9148 dc4cd462
 noto/fonts/NotoSansGrantha/hinted/ttf/NotoSansGrantha-Regular.ttf 0 default 479
- 1e75c727 4e234555 4ae10bb3 e9f1239a 851857e9 edb9cabf 874a89ea 484dfc4e
- 50813cef 3b7fe670 52445c24 74341b82 e5b155ad cc3a23c7 6f5d496e
+ 96e97923 fb1fb85c 4ae10bb3 2f2864b3 2a062db7 4905c2b9 02daa592 15770be5
+ f54a1fe7 9e34ab11 43882a8b b45f6cc7 8e916b0f 07ede6d4 6f5d496e
 noto/fonts/NotoSansGujarati/hinted/ttf/NotoSansGujarati-Regular.ttf 0 default 780
  e1b5351e b6044d94 b826c8a0 0d2c7e3c 58134c06 2c0b46a9 332a8e52 23064eff
  0130eaf7 62fea6f5 e2d39a23 b5965140 f6747145 d03e82b7 3ef59877 32121657
- 572c1728 74761a87 1fe08a6c f7700b8c 1160eb84 c233f9bc f8f0c541 4654f422
+ 572c1728 74761a87 1fe08a6c f7700b8c 1160eb84 c233f9bc 4155df69 4654f422
  3f17907f
 noto/fonts/NotoSansGunjalaGondi/hinted/ttf/NotoSansGunjalaGondi-Regular.ttf 0 default 254
  3876c563 8410f906 4e3811ad fd5be812 3527a390 af28f376 58293e9f 136470f6
 noto/fonts/NotoSansGurmukhi/hinted/ttf/NotoSansGurmukhi-Regular.ttf 0 default 282
- b8cf6945 f765d501 b363538b 5c2cf51d a6ce8d1a 96b75b4f 583c592d be56626a
- e97dae4c
+ b8cf6945 f765d501 a74e7150 5c2cf51d a6ce8d1a 96b75b4f d8553dcb 8e660e96
+ 641af6b4
 noto/fonts/NotoSansHanifiRohingya/hinted/ttf/NotoSansHanifiRohingya-Regular.ttf 0 default 179
- eff7423e 55012df9 226579d4 78f739a7 53d6bac2 e190b078
+ 2a254129 55012df9 226579d4 78f739a7 53d6bac2 e190b078
 noto/fonts/NotoSansHanunoo/hinted/ttf/NotoSansHanunoo-Regular.ttf 0 default 48
  260556f4 e3a385af
 noto/fonts/NotoSansHatran/hinted/ttf/NotoSansHatran-Regular.ttf 0 default 32
  6f50cf03
 noto/fonts/NotoSansHebrew/hinted/ttf/NotoSansHebrew-Regular.ttf 0 default 151
- a4446e66 466479dc dbbae74f 328b8c4f d16e2feb
+ a4446e66 466479dc dbbae74f 543a0dd4 d16e2feb
 noto/fonts/NotoSansImperialAramaic/hinted/ttf/NotoSansImperialAramaic-Regular.ttf 0 default 36
  68a2a635 973e43b0
 noto/fonts/NotoSansIndicSiyaqNumbers/hinted/ttf/NotoSansIndicSiyaqNumbers-Regular.ttf 0 default 95
- 5ea1a2fa bdc76344 015cef06
+ c51ce797 644a1ef6 015cef06
 noto/fonts/NotoSansInscriptionalPahlavi/hinted/ttf/NotoSansInscriptionalPahlavi-Regular.ttf 0 default 35
  4a186c01 952422c8
 noto/fonts/NotoSansInscriptionalParthian/hinted/ttf/NotoSansInscriptionalParthian-Regular.ttf 0 default 46
@@ -3305,24 +3305,24 @@ noto/fonts/NotoSansKaithi/hinted/ttf/NotoSansKaithi-Regular.ttf 0 default 327
 noto/fonts/NotoSansKannada/hinted/ttf/NotoSansKannada-Regular.ttf 0 default 657
  98ed1a15 52db3f3e 9bb77a9d c27d6dd2 0cdab51e 80555eb2 31f12233 227e755e
  2ee60dd7 c0d81558 d482e531 b130601c f94e3e56 a5af5ffc 0b793359 b8fe3236
- d4820ad8 bfd64abb 871ca862 a155a947 21117fb7
+ d4820ad8 da5643c6 6cdbd6c8 4bad8f2c 7edab5d2
 noto/fonts/NotoSansKawi/hinted/ttf/NotoSansKawi-Regular.ttf 0 default 158
  acd4bea6 1ec3a2f8 138667ae 4630d42f bbf8b793
 noto/fonts/NotoSansKayahLi/hinted/ttf/NotoSansKayahLi-Regular.ttf 0 default 60
- d3d5fd7a 064bf4d4
+ ad05ae2b 064bf4d4
 noto/fonts/NotoSansKharoshthi/hinted/ttf/NotoSansKharoshthi-Regular.ttf 0 default 155
  15210fa3 357d1642 4f93447a ba13c6fd a01f750a
 noto/fonts/NotoSansKhmer/hinted/ttf/NotoSansKhmer-Regular.ttf 0 default 363
- 01b1b32f 2bd4727c 76fa8bb6 5bd4c9e4 5351d911 35ea5680 74d4de03 5a178867
- 48721922 ad02a1f0 4ef2f0c7 4e426a82
+ 578fc448 2bd4727c 76fa8bb6 5bd4c9e4 5351d911 35ea5680 74d4de03 5a178867
+ 48721922 ad02a1f0 4ef2f0c7 de3aa93a
 noto/fonts/NotoSansKhojki/hinted/ttf/NotoSansKhojki-Regular.ttf 0 default 182
- 47d50b92 f41698b0 6e067a42 318d6924 8df7a64c 7914aff2
+ e348b18e 89e56013 b6cb3df6 adb533da 4ef95982 9d0d55d4
 noto/fonts/NotoSansKhudawadi/hinted/ttf/NotoSansKhudawadi-Regular.ttf 0 default 110
  cf273e31 b5b289db 47937342 11ac59c2
 noto/fonts/NotoSansLao/hinted/ttf/NotoSansLao-Regular.ttf 0 default 134
  987e2777 e0f6f00f 0d9ff578 830035f7 9c7f15ba
 noto/fonts/NotoSansLaoLooped/hinted/ttf/NotoSansLaoLooped-Regular.ttf 0 default 183
- acd6a606 5045e4a6 ae04b94a fd5fb288 71e5f5dd 73380aac
+ acd6a606 5045e4a6 ae04b94a fd5fb288 2d141a01 8f765329
 noto/fonts/NotoSansLepcha/hinted/ttf/NotoSansLepcha-Regular.ttf 0 default 137
  2486ca7a 2850fb95 5eda2657 6e6a737b 584b2488
 noto/fonts/NotoSansLimbu/hinted/ttf/NotoSansLimbu-Regular.ttf 0 default 79
@@ -3343,7 +3343,7 @@ noto/fonts/NotoSansMahajani/hinted/ttf/NotoSansMahajani-Regular.ttf 0 default 69
  a52cc1bd 56331586 731e8035
 noto/fonts/NotoSansMalayalam/hinted/ttf/NotoSansMalayalam-Regular.ttf 0 default 365
  fc9909ab f1288ea3 fec0fe1d 7266015f 6b5a41de 8614e29c 9373f13c 2c26c6e7
- 16c3adf3 a1606ad6 8101e622 aca2b25d
+ c3871b44 f70f4e16 89f05834 aca2b25d
 noto/fonts/NotoSansMandaic/hinted/ttf/NotoSansMandaic-Regular.ttf 0 default 135
  e60206f1 2fef890f c29ca6ee 57b27d5b eb51e219
 noto/fonts/NotoSansManichaean/hinted/ttf/NotoSansManichaean-Regular.ttf 0 default 154
@@ -3356,25 +3356,25 @@ noto/fonts/NotoSansMasaramGondi/hinted/ttf/NotoSansMasaramGondi-Regular.ttf 0 de
  726c46da 4e144b48 4581954e 87bdbe8d f5702e70 0ac39742
 noto/fonts/NotoSansMath/hinted/ttf/NotoSansMath-Regular.ttf 0 default 5014
  3115612d 338d9e10 d3277944 70c4646a 36a676fc 5384b176 be47db67 4273e9bb
- 197332b9 ab823f49 6e11c7f3 c399c182 6d0cdc99 d7e75f07 79ad21cd 57cb7703
- c2205542 ca53b576 820a3fa9 9df87bce 6208056e e9c0e27a 3802a651 7ca8c4ce
- 078c7158 2f0b52b1 b01948f5 bad439ab 724f4b11 285b2429 ea431ae4 cc6715d8
- bf401ac2 5a5454bc 2ec274cb f0f30b34 efca0732 86d03849 4f40c12f 513911dd
- 5b088e73 74eeaabc 629c18d9 fdd2fe72 97f41296 4f5d0808 e66f1540 4505587d
- 74c1e15d 44d104f3 0ac986ed 3296d687 c77d9021 d8713836 515d0196 db5ccad5
- 1494f277 0df54a10 3c6dcb98 487dc530 b7bb0afe 7550034b 2f8c8c69 49b72715
+ 119c018e ab823f49 25f3ea06 2d4c715b 6d0cdc99 1ad2fa1e babea61f f857b5d2
+ c2205542 ca53b576 820a3fa9 9df87bce 6208056e e9c0e27a 03d1f70e 5c1155dc
+ 6c2d4d6e 481b23e9 81b208eb 491d4bd0 73c8046d 285b2429 ea431ae4 cc6715d8
+ 0780c9fd c0695c01 25f7959d 7b414ea6 4af7c52b 2e7dbb54 4f40c12f 513911dd
+ 5b088e73 a534c9f3 bbd59804 0c4ba999 97f41296 6979243a 1dc765af 2bd3849b
+ 74c1e15d 6672b88d 0ac986ed ddb6447e 39d0d53f d8713836 515d0196 f3bfe6f7
+ 4eda76a0 db7025cc d4cdf031 71bc524a 3a732a9d 7550034b 2f8c8c69 49b72715
  9a08bbec b77f86de 5aecb5d0 b60c2d01 3507db93 0a187ea6 64b7ce3d 60398c1a
  749204c8 b9a047f4 621e7473 f268eeb8 0b48e073 8de89486 26a406c7 c8508f83
- 8c953384 602775e9 e5506159 c47dd071 703779b2 f47a545b 4e06ae94 92c7d733
- f2fd3996 ebeed2c1 a5d4e5ae 4a9046fb 6c7997db a47051ad a0ddbdf9 63dca3f1
- 39077a17 0d4ff697 a0c196cf 5629fab4 764edd23 4e125de1 aca8577a 31f697fe
- 7f2ca470 3cc429dc ea8dec4c 402c12f6 a5cce4b5 ede65481 bf6c3a7b 0b741009
- c23d0c3b 5c143e81 da8bc080 46f4d017 116dfc97 4040c5b0 d46abfca e911eaf7
- a4d1f8d7 f6a1ac00 cf78ed6c ee895c09 ab64be4e 6da89126 4a781a28 c2d4b876
- 44272138 a3c6bea3 718060de 23608c5a f712b260 869b6faf 9048988b 5ad801cd
- f2bebb74 4f56d9b6 2703dedf 16a7cccc 042ac851 143ca914 20179bab c729e3a1
- cc39960b 9e6a2868 5d5b78e9 0f987cc4 17edffa4 c8494710 594d8451 ab51348e
- 7c69da8b fb656841 1dc29325 fdbfb683 bd37a3dc
+ 8c953384 602775e9 e5506159 c47dd071 703779b2 482cd03e f0b49fbc 92c7d733
+ 7823aaf6 295119db 04bba948 4a9046fb 6c7997db a47051ad a0ddbdf9 63dca3f1
+ 39077a17 0d4ff697 a0c196cf d0b0d9ec 764edd23 62e02c80 201290fb 06117c71
+ f797f36a 147bf79c 4a0b44e8 1630073f a5bb8e84 a8993a80 1311340d 02fa2a7a
+ 87399dac 0ef1af7a cb936611 0ed38030 994386d6 f23819fe b36bf38b 3338c53c
+ 0776a86f 7a5d1ba8 cf26a0fa 83db7f9e b1a792f1 b3ed5014 c5e18271 13d3f7e9
+ 789e7370 a3c6bea3 718060de 23608c5a f712b260 869b6faf 9048988b 5ad801cd
+ dc0b04fd ac97a7bb 44c38aa3 eaa10a1b 147d67fa d4cf7235 9163416a 88d99cf8
+ 399804e3 6f70c993 8cdffe61 b1f2edd8 8a05ec13 d07232a0 594d8451 c0dc3a67
+ 7c69da8b fb656841 1dc29325 fdbfb683 7d520c13
 noto/fonts/NotoSansMayanNumerals/hinted/ttf/NotoSansMayanNumerals-Regular.ttf 0 default 25
  b06994d1
 noto/fonts/NotoSansMedefaidrin/hinted/ttf/NotoSansMedefaidrin-Regular.ttf 0 default 97
@@ -3394,7 +3394,7 @@ noto/fonts/NotoSansMongolian/hinted/ttf/NotoSansMongolian-Regular.ttf 0 default 
  7b4e650c d69def53 04d73153 ef3bcea7 ba910df2 03a494f0 7b4bbc0d e4cccf78
  bc746490 8ecf4744 86d674f0 bdaf1be1 5fd73bdf 4ca60c1b 591baba0 3c6c183c
  ee8ae0f0 f82d6b05 f5d1aa0a 75f5c1f2 f1e95004 45367fc0 59dda1c2 aa78df0b
- 225c2296 82279077 6d9814a1 028c1d6c fc64fca7 65e5b5ac 8673d625 59a08fd1
+ 225c2296 82279077 6d9814a1 028c1d6c 1e8264ac 65e5b5ac 8673d625 59a08fd1
  ffb15d4f f56862a5 cc5c71eb 160a342c d637ab5b 997a1382 2795fdff 8aeb2654
  c1acf9aa 8c54b76a b086fd79 eee6ccd3 255cf659 2022c71b 3538f66b cb7dbecc
  426ea5cb 2c6e25ba 50d7f4ff 6425d6ea f7bbeb0b 2034da86 d9f589e6 1d399dc5
@@ -3425,23 +3425,23 @@ noto/fonts/NotoSansMono/hinted/ttf/NotoSansMono-Regular.ttf 0 default 3923
 noto/fonts/NotoSansMro/hinted/ttf/NotoSansMro-Regular.ttf 0 default 48
  80017df5 14d8f703
 noto/fonts/NotoSansMultani/hinted/ttf/NotoSansMultani-Regular.ttf 0 default 53
- 993de550 17f78e5e
+ 9646b28e c294e2b4
 noto/fonts/NotoSansMyanmar/hinted/ttf/NotoSansMyanmar-Regular.ttf 0 default 620
  e49ed806 93034319 fb7490f3 821214db 727e7e34 2633ec47 4e210c62 45d48e9b
- 0a8ce806 20dcc5e0 d4d901d9 a768417d 9183e704 61f5a7ce e5288763 7c64928e
- d43b8e15 6235dc20 23f3a205 36aa0b35
+ 0a8ce806 20dcc5e0 d4d901d9 a768417d b8fccd4e 61f5a7ce e5288763 7c64928e
+ d43b8e15 6235dc20 23f3a205 eaeb6960
 noto/fonts/NotoSansNKo/hinted/ttf/NotoSansNKo-Regular.ttf 0 default 184
- d0109146 9e898bc4 d452aa83 52c11e92 73ac80ab 33a9e3bf
+ f87e2e9f 9e898bc4 d452aa83 52c11e92 73ac80ab 3f8dc817
 noto/fonts/NotoSansNKoUnjoined/hinted/ttf/NotoSansNKoUnjoined-Regular.ttf 0 default 85
- 171cfa9e 6695d244 0bcd9235
+ 3e82431d 6695d244 cc3742d6
 noto/fonts/NotoSansNabataean/hinted/ttf/NotoSansNabataean-Regular.ttf 0 default 45
  cc7f2be1 31103cdf
 noto/fonts/NotoSansNagMundari/hinted/ttf/NotoSansNagMundari-Regular.ttf 0 default 66
- d45792ec e060cfe3 27190dea
+ b789f684 983882f5 27190dea
 noto/fonts/NotoSansNandinagari/hinted/ttf/NotoSansNandinagari-Regular.ttf 0 default 677
- 1d071e84 f757875c 9a6f0275 ec0eed89 3d8b768d b16188a2 56e48853 50fd6c21
- 5c53fa88 acb52fda 55c63f4c f581765d 06152bd2 ba1e653d 2fb725f4 66af13b1
- 99439d43 2fe909de 9d38e7df e6d032ee f2dd35fb 41511c10
+ 1b6babaf 0df193e1 def50088 85ffd2eb 89294d8c 8c4378a9 74b9cd27 68663371
+ 597f4dc3 02c656ec 3ba0e115 7817b73c 792347c5 8f825de0 b9b12671 d6a57212
+ 99439d43 c26e8275 f3fa668f e6d032ee f2dd35fb 905fdfd1
 noto/fonts/NotoSansNewTaiLue/hinted/ttf/NotoSansNewTaiLue-Regular.ttf 0 default 110
  b4d02927 cce9818e 785bf0c2 0218adf9
 noto/fonts/NotoSansNewa/hinted/ttf/NotoSansNewa-Regular.ttf 0 default 614
@@ -3473,11 +3473,11 @@ noto/fonts/NotoSansOldSouthArabian/hinted/ttf/NotoSansOldSouthArabian-Regular.tt
 noto/fonts/NotoSansOldTurkic/hinted/ttf/NotoSansOldTurkic-Regular.ttf 0 default 80
  1d12c6bb 5061afbc 271160eb
 noto/fonts/NotoSansOriya/hinted/ttf/NotoSansOriya-Regular.ttf 0 default 627
- cb713133 d2f76397 768a91be 3c2ac3c4 f0b242aa b9a4c5d6 22f4a4bf 27295152
- 619f5d2a 8c4f51be 6c658ac5 c90db4b7 66a33bc7 f06d7cae d01a2e15 e251615d
- 9f1d797a a337d25f fb44e16a cbb7cf88
+ 17b382fc 65fbebb9 9de2397f ae40b0d7 4c517eaf ed476248 4d70ae57 0ce990dd
+ 11e3f7ce 8964240e 34672121 08fa47b6 978f07b0 5bdd59ce 9628c380 e251615d
+ 9f1d797a 28eb6fcd ef986bc5 b94478b2
 noto/fonts/NotoSansOsage/hinted/ttf/NotoSansOsage-Regular.ttf 0 default 82
- e1570497 3b43600f 1964a647
+ 88327849 3b43600f 1964a647
 noto/fonts/NotoSansOsmanya/hinted/ttf/NotoSansOsmanya-Regular.ttf 0 default 45
  66943d69 71f1971b
 noto/fonts/NotoSansPahawhHmong/hinted/ttf/NotoSansPahawhHmong-Regular.ttf 0 default 135
@@ -3658,8 +3658,8 @@ noto/fonts/NotoSansSignWriting/hinted/ttf/NotoSansSignWriting-Regular.ttf 0 defa
  2a2545d1 7d452385 44ea8b5c f65f2ce6 7375cce3 cb10b0a9 fb9735b3 812748c2
  a15fcefd 97aba5ce a90b8266 511728ad d2450079 451e8e0f d6413cd9 92933d67
 noto/fonts/NotoSansSinhala/hinted/ttf/NotoSansSinhala-Regular.ttf 0 default 371
- ddeef9e7 fef1e033 3dede3d3 fa6f3290 92bee289 e8f5c175 51a8e619 b131860a
- 3f342bbc 2ed713c6 c6a37bf8 d7f2ae54
+ ddeef9e7 fef1e033 3dede3d3 fa6f3290 92bee289 e8f5c175 51a8e619 d125f2f0
+ 3f342bbc faf311f1 c6a37bf8 d7f2ae54
 noto/fonts/NotoSansSogdian/hinted/ttf/NotoSansSogdian-Regular.ttf 0 default 345
  5ab3911f 5ab07bdd eee36d3d 96736e17 2d51a6e0 bfe10f89 3172c397 cc1261fd
  419b1247 c2693a74 dff21440
@@ -3669,54 +3669,54 @@ noto/fonts/NotoSansSoyombo/hinted/ttf/NotoSansSoyombo-Regular.ttf 0 default 323
  48b9d8cf aa5915c5 9ea1fb37 93d3db9b 58c85fce 87b91fd3 26e8b270 a547538f
  10066c14 7b4a48a3 57ea9173
 noto/fonts/NotoSansSundanese/hinted/ttf/NotoSansSundanese-Regular.ttf 0 default 89
- 34e3fe63 2e7a0927 3b9d77d4
+ ee905bb3 2e7a0927 3b9d77d4
 noto/fonts/NotoSansSunuwar/hinted/ttf/NotoSansSunuwar-Regular.ttf 0 default 85
  2603f647 0044d5d0 97e1b077
 noto/fonts/NotoSansSylotiNagri/hinted/ttf/NotoSansSylotiNagri-Regular.ttf 0 default 87
- 9c2fc326 017bbcbe f2190adc
+ 8bb03e0b 0fe02825 64d0a52e
 noto/fonts/NotoSansSymbols/hinted/ttf/NotoSansSymbols-Regular.ttf 0 default 846
  8beb8f76 f98414e0 a9f9cafc 1d776e48 3e7fe8dc 157bcd8f 1d344553 5a6a4413
  92cfff4a 1797a0bc 7369dcc2 5c61f09d dfa9dc98 80d0b303 7eabce3d 52572629
  ddbca04f f074e0a8 faa28761 71b858e5 d4e3b7cf 5fdad835 b17bf259 61f20b63
  269ca766 c2e8c036 ee926517
 noto/fonts/NotoSansSymbols2/hinted/ttf/NotoSansSymbols2-Regular.ttf 0 default 2660
- a1fe0477 38d33a45 35d80d0d 103fde16 073ac562 fb75560c a1267a79 2c1c6580
- d75e50c9 ce6c3885 7ee927d8 beacbbb3 426cb65c 6f480246 2c8a5a58 ddd41391
- f6a4d39c 32bd77b6 bb90df4b 0157b61d c449ef1a 34ce8c87 ea0ee40c 3393c794
- 82b0dc58 2610ff61 13d4cef6 48d17019 7d6c23f5 61835080 2ea404a1 b5a354f9
- 6a2227c3 7c7e425f 98ceb930 56d55857 229f2c27 1f62455a 6f770f25 1ce6242a
- b4217b55 97331688 2a8526d1 0434810c 9fa1ce33 1601d17f be4fdd19 c05032be
- b97a69eb 2a66645a 4c5bf26a 0023223f 3d4c7a07 f73bc2d1 1019a064 507dcbb0
- bdaa74ea 8755a03f f1ce398d 06d56906 9fbcc024 fde70dcb ac5f4fb9 6e6c8c27
- 2ed43487 db486c2a 976267dd 2b426a8c 138a2d58 5bbd0b3b 425b2346 685a076c
- f395e3ac 09adc1be 3b6f20c0 574df3c7 177a50dc 9fa58515 dec53d83 56ee46b3
- 594e5692 9ba0b822 f2536a0a 88c9cf98
+ f2c9bf16 0bf88338 2f52da3f f3aaf3bf 62a339cc c2034b2c 985e2ac8 7c560fb9
+ 22b080dd e75ac205 3f2bcf90 ba73bc1d 1287659f c6f4f827 d8bae2a1 22395b76
+ 8dd2f6ab 7c51d6ca d43db92f 96ed7128 ec28a51f 499613ed 8bc21871 2b0da21d
+ eb2814be 28ec5fc6 a80fae59 74aafbdc 497eef21 2cc0d0fa b5c8fd42 a4597b32
+ 702d585b 09f21943 f33d65b2 90fa4c0d 8376a406 d487aa26 3f3303f2 6fb004c9
+ f99fc77c 4e16513b 9e63fcff 51dfb5e6 cc9f54b5 5da15be4 3c8488b0 fd46b398
+ 6f08ec2e 2a66645a 8c6a4ec1 b9478f45 03052c72 ea503681 6d818c9d ba3f30f9
+ ccea5739 8755a03f 9d741537 06d56906 9fbcc024 7d73bab4 a06af213 5847a51a
+ f0b62339 e627a5c1 5908e443 157877f5 621fb416 7e9d720c 2b79b5b9 39186023
+ 85e2a0ab d77eb7b8 3b6f20c0 574df3c7 177a50dc add9a73e c104e08d 85facca0
+ b70d4e0c 28704c9e 44af6d25 9fd7b579
 noto/fonts/NotoSansSyriac/hinted/ttf/NotoSansSyriac-Regular.ttf 0 default 288
- 9751b234 e6bb74c9 5eab4732 55ac84c5 6f2cd0c6 01786701 326a89d1 3cfd3508
- 695d7b40
+ def431d2 2c3bcd2a 8d934293 4db8c6e3 e27ec248 271b4056 326a89d1 4b2ec9a5
+ e54c43ce
 noto/fonts/NotoSansSyriacEastern/hinted/ttf/NotoSansSyriacEastern-Regular.ttf 0 default 284
- 0ae9923a 5560ba17 613f02e3 e3f32e28 c75f5cc3 bbe05790 4aa8acc7 3d8dc4fb
+ 64d76276 e735fd7f 5cbab583 c77037d6 17ebd083 aa97f69f 87a6867d f9129940
  ccb87e38
 noto/fonts/NotoSansSyriacWestern/hinted/ttf/NotoSansSyriacWestern-Regular.ttf 0 default 315
- 7b154b25 75ebc110 ecb4a44a f7688d89 4a3789e1 57b01a5a 752b7f7e 0877b038
+ f3421f11 80b29645 08999830 7a1c6a3e deb1c0d0 8144bb27 752b7f7e becd7133
  813ff3e8 ba401649
 noto/fonts/NotoSansTagalog/hinted/ttf/NotoSansTagalog-Regular.ttf 0 default 35
  78d483b9 8de269e7
 noto/fonts/NotoSansTagbanwa/hinted/ttf/NotoSansTagbanwa-Regular.ttf 0 default 29
  74a4026e
 noto/fonts/NotoSansTaiLe/hinted/ttf/NotoSansTaiLe-Regular.ttf 0 default 71
- d769b70f 43cceb41 de443ee5
+ 29d57156 e673e68f 91bef45d
 noto/fonts/NotoSansTaiTham/hinted/ttf/NotoSansTaiTham-Regular.ttf 0 default 824
  abfa71cc 5970ad1b ecf7278b 04d843b1 60b9702b 7ddd83ce ca069f5a 5c81e28f
  9c307a51 b91e5c85 4c064ccc 7ed3e2a2 aa5251b5 84ec892c f8a47202 ce8ac714
  cb33ef25 dc98446b af7ca509 fcf21084 fa36a21c 8a7ee132 2eb0faa8 7420d92b
  dce5b54a 54fa3c09
 noto/fonts/NotoSansTaiViet/hinted/ttf/NotoSansTaiViet-Regular.ttf 0 default 81
- 6eda95c5 47041b33 8f4674fc
+ 6eda95c5 47041b33 3d65926e
 noto/fonts/NotoSansTakri/hinted/ttf/NotoSansTakri-Regular.ttf 0 default 97
  9dcedacf f6320d76 264ad8e7 1d567d9c
 noto/fonts/NotoSansTamil/hinted/ttf/NotoSansTamil-Regular.ttf 0 default 244
- 654888f6 99b2c300 c64704fd dc61bffb 8120196c 30445528 84c2744a bf3919e2
+ 654888f6 99b2c300 c64704fd dc61bffb 8120196c c9443b4f ee467d78 c9583a3c
 noto/fonts/NotoSansTamilSupplement/hinted/ttf/NotoSansTamilSupplement-Regular.ttf 0 default 54
  e8fd01d3 36cb7646
 noto/fonts/NotoSansTangsa/hinted/ttf/NotoSansTangsa-Regular.ttf 0 default 94
@@ -3724,16 +3724,16 @@ noto/fonts/NotoSansTangsa/hinted/ttf/NotoSansTangsa-Regular.ttf 0 default 94
 noto/fonts/NotoSansTelugu/hinted/ttf/NotoSansTelugu-Regular.ttf 0 default 961
  c23f4bd8 4e899616 04d6869a f461383a eb243320 1acad837 2463e235 36ad2cb0
  0bbb5241 14feff5c 8ee3ee3d 076542c1 1786b11b a945265c 04b1ab09 d22cd62e
- a2796002 7ba0aa4c e18e3c10 6fb5cc20 65e3b194 c9d4590e c5a39375 9f65422b
- cf0004e2 5aa72d5c 7a222421 3f3f3d84 c719f78b a0f22c93 5d811322
+ a2796002 7ba0aa4c e18e3c10 6fb5cc20 65e3b194 c9d4590e 78266fdd 45e527b6
+ 0f07e5dd 5aa72d5c 7a222421 3f3f3d84 c719f78b a0f22c93 5d811322
 noto/fonts/NotoSansTest/hinted/ttf/NotoSansTest-Regular.ttf 0 default 4
  68292158
 noto/fonts/NotoSansThaana/hinted/ttf/NotoSansThaana-Regular.ttf 0 default 108
- 1f97deb9 f2e1fc61 aea1e958 d4038897
+ 1f97deb9 f2e1fc61 909bdd72 0dd4572d
 noto/fonts/NotoSansThai/hinted/ttf/NotoSansThai-Regular.ttf 0 default 140
- d70a2faf 9db987ce 52c0e778 428ebaf0 56a3b88a
+ 86a1db7b 9db987ce 52c0e778 428ebaf0 56a3b88a
 noto/fonts/NotoSansThaiLooped/hinted/ttf/NotoSansThaiLooped-Regular.ttf 0 default 200
- 8d4d633e 50b8acb8 de3785c8 8a0280df bef4f39e 44483eb7 2b4b85ea
+ 8d4d633e 50b8acb8 987e6173 8a0280df d18b95a7 44483eb7 2b4b85ea
 noto/fonts/NotoSansTifinagh/hinted/ttf/NotoSansTifinagh-Regular.ttf 0 default 275
  a1d852cb 8285e41a 11a7c20e 2158a4ef 467a85cd 9237c183 43967f3f b5a86511
  6e2ce6b0
@@ -3779,7 +3779,7 @@ noto/fonts/NotoSansVai/hinted/ttf/NotoSansVai-Regular.ttf 0 default 305
  165d4192 6f0385a0 99093698 3e435236 a5a5ff62 a4365833 afc33672 ae5e0cc0
  64269ddf a5fcbbe0
 noto/fonts/NotoSansVithkuqi/hinted/ttf/NotoSansVithkuqi-Regular.ttf 0 default 103
- 2695e07a b9b5dae0 567e5c90 017cc680
+ ecf312ac 8ba1bddb 16a0e9fd ebf31c9b
 noto/fonts/NotoSansWancho/hinted/ttf/NotoSansWancho-Regular.ttf 0 default 95
  e9aa8992 9ad4d024 6bfd2826
 noto/fonts/NotoSansWarangCiti/hinted/ttf/NotoSansWarangCiti-Regular.ttf 0 default 181
@@ -3811,18 +3811,18 @@ noto/fonts/NotoSerif/hinted/ttf/NotoSerif-Regular.ttf 0 default 3830
 noto/fonts/NotoSerifAhom/hinted/ttf/NotoSerifAhom-Regular.ttf 0 default 83
  4f431e6b 1fcaa46b 4e3034f2
 noto/fonts/NotoSerifArmenian/hinted/ttf/NotoSerifArmenian-Regular.ttf 0 default 108
- d91a8d1c 470c7a41 39839df2 be7125f5
+ d91a8d1c 470c7a41 39839df2 cc386a4b
 noto/fonts/NotoSerifBalinese/hinted/ttf/NotoSerifBalinese-Regular.ttf 0 default 223
  aa69b682 fe5b1008 d8709c2b 3fc15ef8 14adff88 6df72b7f 60c1b1bc
 noto/fonts/NotoSerifBengali/hinted/ttf/NotoSerifBengali-Regular.ttf 0 default 714
- 1863d599 20527fab 4762656b 86f329cf f8928d9d 2b70c4c8 52e77cc2 ac57a418
+ 1863d599 20527fab 4762656b 5bf425fc f8928d9d 2b70c4c8 52e77cc2 ac57a418
  d3a46b89 0575bcd5 458f4ad3 e47e6f21 2a4a1c2d 82e3ade7 3420f336 001c2e53
- 1fd1d9c9 32d325f0 4188d81d 71d8abf4 af7d75ec f5c5459a 0c2473fb
+ 1fd1d9c9 32d325f0 4188d81d 71d8abf4 87066e49 50bb2a1c be396584
 noto/fonts/NotoSerifDevanagari/hinted/ttf/NotoSerifDevanagari-Regular.ttf 0 default 997
- 2c46b25e 6aa2c6aa 66621e9b 47b74681 9da0a3c0 88c58019 a273fa13 94608f56
+ 2c46b25e 6aa2c6aa 66621e9b 47b74681 c0d0a5ab b81c0c8d a273fa13 94608f56
  5d3128b7 2527e2dc 875463a6 cbaddbeb 9272318d a17e0b2a 90f09efb 8ab8b6db
- bab2374f af784686 8797ad0c 2e46a320 ec2bf9fd 9253c311 abf362a9 173c2109
- ced7c419 98d72abb 3d7c3d59 db813c55 84067237 e9d41c97 501e5d18 888eadab
+ bab2374f af784686 8797ad0c 2e46a320 ec2bf9fd 9253c311 abf362a9 b06c7f06
+ a2abab0e d821d392 3d7c3d59 db813c55 84067237 e9d41c97 501e5d18 888eadab
 noto/fonts/NotoSerifDisplay/hinted/ttf/NotoSerifDisplay-Regular.ttf 0 default 3692
  25c55285 ae5d48ff 5625bd76 e0ef5f49 b83d98c9 a7f4a8f2 1ddb6302 9b01d518
  9fe13065 817e6be5 746578c9 2c76db3e 783c6d6f 793912ab 4500f36d 340f6b78
@@ -3848,106 +3848,106 @@ noto/fonts/NotoSerifDogra/hinted/ttf/NotoSerifDogra-Regular.ttf 0 default 143
  18abc665 f41dce97 a85b528a fff37086 254c5cd0
 noto/fonts/NotoSerifEthiopic/hinted/ttf/NotoSerifEthiopic-Regular.ttf 0 default 594
  2a3933ec a2807b8b 2afe28cb e305a3b1 9ab6d1d2 0199d0c6 ce51ee5b d1f3549b
- e4e8faf4 c2d67d58 02c2e3c0 d4a665f7 6f1b1d10 5d10a6c8 c0044273 369e7b07
+ e4e8faf4 c2d67d58 02c2e3c0 d4a665f7 6f1b1d10 5d10a6c8 19e55ad1 369e7b07
  d9515d13 002ac138 7567f8f1
 noto/fonts/NotoSerifGeorgian/hinted/ttf/NotoSerifGeorgian-Regular.ttf 0 default 225
- 061dc576 0b0ae195 d0421c55 b7ddd784 956de00b c306e23f 3b9b9229 9e98e248
+ 061dc576 0b0ae195 d0421c55 b7ddd784 956de00b 479552b6 3b9b9229 9e98e248
 noto/fonts/NotoSerifGrantha/hinted/ttf/NotoSerifGrantha-Regular.ttf 0 default 479
- cf31b108 71ef7b69 3de6b288 39710abd dcfa695c 5ebd20ad f84f322e 82c7a410
- 4fd71d31 a0e454a4 6c1e50c9 5f963a6d b90f57eb c74d3f24 eb8ec4bc
+ 4e10c662 ceaa1e67 3de6b288 b3e08e60 dcfa695c 03abbefc b3c7229a 7fffcb9c
+ 2746f028 b6366341 2ca64adb 76bc97fe 1c51e639 fd84d858 21fbbd4d
 noto/fonts/NotoSerifGujarati/hinted/ttf/NotoSerifGujarati-Regular.ttf 0 default 456
  a15ee4e0 846e0d19 e7f2ed78 e7e66011 a49bd483 8831f2a9 87de0076 aec654f0
- 05048773 c5f37c65 505f3b6e 3cca5e3a b1913d8e 4fd27942 56713ed1
+ 05048773 c5f37c65 fb6e695e 5cc7faa3 73683b34 4fd27942 56713ed1
 noto/fonts/NotoSerifGurmukhi/hinted/ttf/NotoSerifGurmukhi-Regular.ttf 0 default 294
- f4c5b8c5 8d7f3772 9274ec29 742de606 06b0ce22 7c4485ff 0c305a4b 8ee51b6c
- 73b4eb8e fe74bee8
+ f4c5b8c5 8d7f3772 f1668053 742de606 06b0ce22 7c4485ff f8c86322 414c0322
+ cc2acf87 0450eebb
 noto/fonts/NotoSerifHebrew/hinted/ttf/NotoSerifHebrew-Regular.ttf 0 default 153
- bc3e189f 5034c7cd 88411160 63d596c8 17b50a75
+ 019b1aa6 5034c7cd 88411160 63d596c8 17b50a75
 noto/fonts/NotoSerifHentaigana/hinted/ttf/NotoSerifHentaigana-Regular.ttf 0 default 470
  899477d0 9a325193 5924caa3 2fd34dc6 c8a03462 51e42b3e cc7c433d 3f873220
  5c5c5f13 c2f4ecb7 9ad93a16 310c9a28 4bb9649d 594ae7f2 fd1376d9
 noto/fonts/NotoSerifKannada/hinted/ttf/NotoSerifKannada-Regular.ttf 0 default 419
  faa490e4 f2ce387d f6634fb0 876b5a83 52bed8ff 3d01b0df 63072283 0d3b8fa7
- c933dfad 0d2bf4db 72fcd081 c1abfee2 e1f33898 84222325
+ c933dfad 0d2bf4db 80d55bf2 adaf91b3 44161d65 84222325
 noto/fonts/NotoSerifKhitanSmallScript/hinted/ttf/NotoSerifKhitanSmallScript-Regular.ttf 0 default 11365
- 0fa74fb0 612254e4 0f89e92f 05fcad26 286464de 4eee5590 14bfe73d c98ae977
- b4523adc c6d08e2a 8f8099c7 d838a752 8e9e6361 f1dd16b2 a10d983f 528d88c3
- 2a9e7f69 b8e22932 12263b69 181998c4 459c05d0 cf433bc4 93ce5a47 4e246c70
- fb29a899 d4d8fe86 2cd3d140 3b86d48b e9e32877 71dc892b 7fc3923c 640f38bb
- c15f44a4 15968f7c 2db3bfb1 832c0ee7 e1babf03 b7eab876 5591ec2c 0be6e4b4
- 506ee001 a63621c7 540795df 1d4d6984 79ace898 356eca3c 00122276 d30f4e07
- eff7487d 1262c42e 7fa2a8f3 ea0964b4 eee12a80 5b7e60c4 84ff9a25 6dc85cf0
- 0031dd34 1a24172d e7484810 026a86ab 9feeed32 691752b1 1a92950f 0f23f294
- f9a8d3cb a50f815a 283f38b7 817824cd a6e70d74 8389a123 60790772 2136c491
- 043b0af8 71b70851 780778f1 095fbcb4 9b534683 e77a6ff0 19e95646 5c1789bf
- 9b89e76d 0b46b370 5c834146 288d2c22 7a100b4d e769ecda cd1d945e 3e6371a8
- ec8547a9 adafded9 c008f1a1 17e168d8 9929aaba f5b09c14 07d47c81 3c263da2
- 143d919e 02f9ae6d dfb504f9 f97bf99d 9ce5403d cbd1e6e2 9dc4a525 6b055c80
- 83b3312f 623664c1 39ad609e fde425a2 78f128d8 3cd30c5c b4056613 79be566a
- 4fc5f8aa f91b5bae 89a44f16 58f3ee33 e67d5eb1 756fb371 cf3b73ca dbc42c95
- 9728f4a7 f24c2429 1c2255da 0fe116a3 85e05a54 4b751f69 a5f9e47b 9fe7d0de
- a498f14d ba0ec7b0 a75bbfcf 620eea8b 6abf0605 241846ce 9bb4b3c0 b4c86fbd
- 1509b7c7 4dfce515 ad527b6d 0049ef69 8a6444f3 d7d96ace 76c0e611 bcd14724
- f5a755f0 fe0b9ba2 ebceef87 18df48ca 344eff2f a4b66816 89d37b4c 835fb104
- 9def85e2 da817585 d9e9b4f5 e6f4502e b941a513 f5a14248 bf21933f f30f78e3
- edad3309 7e34c05f 0d557d54 fd0075df 1a25855e 35314c02 37c39ede d2c89b1b
- e8a50969 bab6c94e 6951840b 85ee180c 5eb22d3a 78d8f109 e62ff9a5 aea6855d
- 2eb49951 23d76d73 c9964514 b361cf46 94afc3e7 a47c3e9b 36af12e6 f9867c25
- 880fa748 6a714002 55e24fc7 2063cbf6 d604054f d8992567 e67302d7 bf3c82ff
- dcfa37bb 33424d18 a792c33f 7b9c2980 7fe69afc 54d14e00 fcc79627 0ca15f84
- 07d30d15 18ec7236 7a50e0a4 b84ae1fa 8e196bbc a43d0a6d a7a284f0 641c62b3
- eec4ed78 de5d1109 e67db9f6 cd7e0ddc 0d0da0cc 4a654c1e 366d9114 ef386131
- 6012eac9 0bc0d5f0 e2ae4d26 57cdfb3d 55882a5e c5d2adb1 e1541bde e3a1ec1d
- d778af22 8f96c6d7 631abe8c fa942067 e9c8c67a 975aa83b c6d22347 9bb2028e
- 526f9619 22736742 89034449 5b112e9b e33361ac c5c10cb2 7e64508a 330bb31f
- 12154669 8be12752 d54ea38b 6a76c01a f64e3220 02ad823e a00ec65b 6b3c9695
- 6023c0a0 57d69fd2 be839786 aa2fec0a 2ebf9f97 214bc62c ecc09188 ed163c62
- 69a95fc9 95ade2c2 179b15f1 d4c4205e 50d91fcf 3e54f7a1 d5f54a11 082e7127
- 437c3a85 91db7aba a5068fdb 84ba5c9d 4fdd2a44 e8696c84 42f8973b 232f7651
- ced2168b ec723cab e1b815f9 d285a1cc e7e6be55 c4b272eb 04f08423 e00606f7
- 8366080c 7df63c95 7b1b6079 0f2f7a1d fed72987 fc1f590f c74cc20b 1e77719a
- 7cf96e56 aa1592f2 5eaa3fbf 07dd4da7 1af5da6f 20e9b399 f0632e60 7319d399
- 8a89f159 e1a3cbf6 5ca7465a c9561426 bcab154b 4a221478 3eea9a70 e7a8d76d
- fbac08c3 9dabd1ec 5092301b da39f3e7 aba75c97 b254d841 94aacc69 1080f7ae
- 2690ee74 732e2e41 e7b50443 7f7b4d24 c9331794 851493f2 5b7d903c be2a7c69
- 8e2c0ebd 9a9bcbbe 6e425ec2 989e28eb bd1da3bd a0fd3e14 332e30bd 3046e980
- abe1d84a bf98b2b6 55c87717 25a5097c 708f9a1c dd40c307 76590e80 599deeab
- ec873412 ce9ef14a 32d0df62 66f6a6e0 1ad4d2fb bc7cd177 d3b4bc6b cda8843b
- 8c1cd51e f84d9534 602569c3 50468eca 59b7f522 7d9a7251 947a71e4 96c24f59
- dc988d92 a4b365d5 c2c5cb7c 1a434a34
+ 428b97ee 602a0326 1d950734 8991340b 97dd1e93 5158e40c 5aec49c4 d5164c28
+ ddba346e 50910f67 36ec4aed 34ef928a 0c36b471 65fa0f0a 7932d8a1 a1ab2c9e
+ 805f9b78 2ac19a88 2c1e6b09 1c20b499 5a4febea 800dacec c012e35f 63b03465
+ 33974dc7 3ffd2bc8 e4d3f9a8 5245be28 8af1abbc eb0818fb dc366e2e dcf25a95
+ f17800b9 5399f882 b5338122 7dfafacd 27375b4b fae059ff 302d7e74 6c8a1e40
+ 024a0afa 79bd313f e6b9e909 f0768f33 4e2e5d6e 796dedd6 f3867eb7 9b792124
+ 6515d394 1f525e4e bd004861 b936744c a60780db 0c2f519d 3b37c08a 2e1b60aa
+ 64a2b036 7195f628 e4225334 920fae16 b9b1de55 47e0e633 4de7ca4c 617fde7f
+ 1b3c003b 29be23f9 8f81fed1 19c6e93d 259ec762 099ac0cf e3ba5b5d 989fe5b1
+ e8fc5d9e 0eb502d7 69d0f284 d6b6df3b 1d013e7c 6817bc86 bb0520db 02bb2e16
+ 0503cd86 a5cd10cd dbb99ecb b0df5bfb 7bffb4f3 57fd1fbf dfb61743 46483269
+ 9f940f32 e73bc5df ac229a26 e0b88bd5 02857cd6 5008d5ff 91dc9cf5 2f58f95e
+ 229358aa 9d0037a3 55b68fa3 0b39b560 e3491f74 005d2af3 69793452 62ecbc1f
+ e312f896 7aa89207 547166a7 419fab6a 3e7bdeb3 d246bd0e 4c01f33a f63ab3f7
+ 55c9d9cb aa71a372 e5761e3e 77c7a0e4 c5c2de25 7b13c011 283df081 8a6b565b
+ c225e9ea af53d7db d897fede 7542b180 739ed8ce aa313348 74d68b73 c3be06da
+ 75f091ee 8c5f9827 f86c3106 3a23287d ba9b4c92 ab135d37 dde7cc92 311a6413
+ 8cf38348 f29dd541 831798ae 61bdcf7f 587b207c 43c71a2b f93ad8d3 93793cdb
+ 9aeb58c3 06a611a9 107d958e 846557b5 3930d44a 106af876 af80d797 2af40dc2
+ 09551ac7 0f4cdcb6 edb6d0ae 24bf83cb 35ccd912 d6dd7d5d 77973fe3 b745264e
+ 170eff35 e0f6e214 6a87e34d 777b9186 c2225406 d297cd51 7ccfd886 bac27339
+ 90b366c6 f233c7b6 ad3936ba 14b76335 d7f82eea 6ab3f3fe f7788bc2 24f9e6b8
+ d3751097 6a4097cc 2174a386 4d303194 266ee581 69129917 fffff31d 4e62ee1b
+ d416df6a a6f189ca 3805e1af 53695ffd 574cd082 af812c51 43d17b29 62ac4564
+ b1040164 bf95015e 0224053f f1b4c705 c395ee98 e3a83159 d62da8bd 8f55cdc2
+ 23bb4594 24dc3e93 803edf1a cfa2a555 f33e589d f7d3528f f83dbced 5ba43366
+ 25300b71 22ec1984 42d484e3 7b9a2e43 ef952803 307bbb9c c70b5cb6 82e7147e
+ 75a0abd4 6ec8ca35 a5f1328b bdb3b8dd 6b72148f 412afdfc 5ef09e42 a8b6005c
+ 128f3fbf 75ac71e8 3223d0af 9206cb43 45c2d32a 895d0431 01d9b67f 723c6cc4
+ d4b4514e b808d1aa 76b96a5e 310653b3 d2e46c45 85d940f9 945735b1 b270d579
+ 25c404e1 fd4e1751 983ee086 135493aa 5a72c19e 0bc42d3d ee7dfa19 01c6ca04
+ 8575fcd5 89cb1e30 9393544d 6c3e00ad 92fa88ae 97492c5c 99ff5100 f84a8c6c
+ 4250ad83 baeea151 723e81b8 f1b73ee0 a94460e3 112c1a65 99c69e7e e66bab22
+ a485bc07 829c8ed2 21da940d 33eded5c 0395cc85 82048391 7f8f1e2f 7f458953
+ b3d9297c 0a9279a3 4a56598a cb7eecea 416145ac a15b360e a2e4f8af 1f12e864
+ 96bfb975 bd9eafbd 38efbc50 1dfb66d3 fcdcbc9b 38d49c5c f755049f 0728d701
+ 57291709 616bf902 d5f584a3 0092dfb8 4d5af48a c1ef0b3d 85e895a3 c6912be4
+ 24b07343 193ae87c 1a5b2b21 55dffed3 08b22ba5 626b791a e186e004 cab10d7f
+ 44c149ef a577efe4 5e0e5b5f 3809a80a fba4ffd4 c2a557b3 f1d0b648 e8a48866
+ e1430ee2 81a6fa72 4a1bde48 507192b5 26d468a5 2dd66405 c25e7640 0d1af2de
+ a976e792 6bfd74e5 b67c5fdb 517c44d3 d54194d5 6c57feec f1279962 b480b1c2
+ 9151ae96 6b35c886 358cafe0 9ff17457 7f9e2cb4 f14b65f8 3fc380b8 9e3fa20e
+ 4d4194f0 4a4e48e3 9f509163 3d97fe2a ac275636 d2922c98 9d6f6b9e fce70d01
+ be0251bc 43e9805f 72297ed9 405cca0d edef7ca1 7cd9b829 044a38c0 857c323d
+ 037762d8 264dfda2 42673994 727a4882
 noto/fonts/NotoSerifKhmer/hinted/ttf/NotoSerifKhmer-Regular.ttf 0 default 361
  6334880b 640a85df 250c9173 7a6cca40 a3f68b41 2880e7e4 c86ac61d 2d7105eb
  67267016 00d66af0 7feee55b 1d18dff6
 noto/fonts/NotoSerifKhojki/hinted/ttf/NotoSerifKhojki-Regular.ttf 0 default 397
- 56263922 544719d5 c4688368 67c8031d 84ea002a 5ba3ad7a d64cfba9 9af81d48
- e87f65d0 a1a8d131 5f82571f 8286bf27 fcef947b
+ 2457d9d9 3b853cac 650911af 5088f7d3 1697f386 c3d42704 d4ffcd08 e6d7e5d5
+ dc2a0c09 b1c5ed56 63969fae db6eb577 acb45abe
 noto/fonts/NotoSerifLao/hinted/ttf/NotoSerifLao-Regular.ttf 0 default 135
- 0befcb63 9a1199a0 4e6410c3 03fe7779 7a99327d
+ b0955b2d 9a1199a0 4e6410c3 03fe7779 7a99327d
 noto/fonts/NotoSerifMakasar/hinted/ttf/NotoSerifMakasar-Regular.ttf 0 default 31
  5e081d7f
 noto/fonts/NotoSerifMalayalam/hinted/ttf/NotoSerifMalayalam-Regular.ttf 0 default 355
- f13ccaea 92dc01ad 640e670c ea1b7eca 76ce6705 60365bae 642b242d b8847da1
+ f13ccaea 92dc01ad 640e670c 72d8d90a 719d5acf f46053d6 642b242d b8847da1
  59d1c652 5b2d6a6e 5bc94cf8 5c56babf
 noto/fonts/NotoSerifMyanmar/hinted/ttf/NotoSerifMyanmar-Regular.ttf 0 default 751
- 149c1715 827764b8 83a3bec5 ec8052d4 14963dee a36e55c6 d7da4736 cea85de6
+ de79f9fc 827764b8 83a3bec5 ec8052d4 14963dee a36e55c6 d7da4736 cea85de6
  efce699a c06c7525 3bd52911 0e6179d5 fe26c656 3964391f 98ab292c 9528e633
- f4cd66f6 1c7ccade 5041f684 0cb6eede 96fe90fd f5afb516 9966257b de0fd5ab
+ f4cd66f6 1c7ccade 5041f684 0cb6eede 96fe90fd ac32afb1 9966257b de0fd5ab
 noto/fonts/NotoSerifNPHmong/hinted/ttf/NotoSerifNPHmong-Regular.ttf 0 default 77
  b8b4f791 c1c230a3 da5457bf
 noto/fonts/NotoSerifOldUyghur/hinted/ttf/NotoSerifOldUyghur-Regular.ttf 0 default 132
  bf93cc5a b33e7ef8 6a67694e 97c00df7 ffadcffd
 noto/fonts/NotoSerifOriya/hinted/ttf/NotoSerifOriya-Regular.ttf 0 default 690
- 1a18043d 0438fb07 adc6de2b d54d3f4a 4cdeb017 144dbb3c 0fecce0a 4a868294
- 6238e762 95295971 bdc5bab3 7fc17bc6 5c73ba0f b4d87539 73646b37 1b85dec7
- 0b15ca6a 2fc1b11a 4cf856b1 2da373b7 120929ef a1bcbd95
+ c9db52a6 c08d0e96 10c8e1d9 01f2ca9f 6cf7f5a1 3b2d5305 6b365046 59a39304
+ e520f847 50953690 e5408142 8deb5def a08c6c07 6756ebc8 5a715730 e458ab7e
+ e142e78d e58ed6f6 a70f1a2c 2da373b7 120929ef 5c89a882
 noto/fonts/NotoSerifOttomanSiyaq/hinted/ttf/NotoSerifOttomanSiyaq-Regular.ttf 0 default 63
  daea87ac 84b2ab13
 noto/fonts/NotoSerifSinhala/hinted/ttf/NotoSerifSinhala-Regular.ttf 0 default 645
  6af70b7b f75ce822 4f57ee38 e116d355 91133b68 8b6afa5f 10ee8903 e176753e
  f20240ba 7560ebc7 28bea97a a775262b b041f319 4038b6ad d6b98460 c417c546
- 855f7edc 420ec9d6 fec096d3 c820870d 858f720b
+ 855f7edc 420ec9d6 1af8ca1f 1ed15cb0 858f720b
 noto/fonts/NotoSerifTamil/hinted/ttf/NotoSerifTamil-Regular.ttf 0 default 222
- 00f507de f5008e9f 6a0dd6a9 42b55df9 d0f88df1 eec9cfcf c67b6250
+ 1a40521e bd3e8253 6a0dd6a9 acf236ab d5ac730f 08be0c28 c7fe937b
 noto/fonts/NotoSerifTangut/hinted/ttf/NotoSerifTangut-Regular.ttf 0 default 6923
  ba72e8a7 77cee581 dbcd5b71 c81adacb 6319c8d3 1cf8e3a6 9bc00289 bb8470c2
  dc481822 90ccb4f6 309c61d6 94765e4a dbd8ea89 6da663d8 d6c4b9f5 f1a37c52
@@ -3980,11 +3980,11 @@ noto/fonts/NotoSerifTangut/hinted/ttf/NotoSerifTangut-Regular.ttf 0 default 6923
 noto/fonts/NotoSerifTelugu/hinted/ttf/NotoSerifTelugu-Regular.ttf 0 default 743
  19c49786 8c98a1ad 5a7dc87d a207c8e2 55cff94c 5814344d d1a3ff92 eee1a89a
  9575e3d9 8fd528e5 b0010bba d4b162f8 1ff9b45d 0474362f 75ed8de6 9c470bd4
- 646acfec a06c20c8 d8a44ae8 a14c20f0 c4c80466 8f7ba929 128ff0e0 67817754
+ 646acfec a06c20c8 d852865e c33b9f0a 7210c17e 8f7ba929 128ff0e0 67817754
 noto/fonts/NotoSerifTest/hinted/ttf/NotoSerifTest-Regular.ttf 0 default 3
  49649ab9
 noto/fonts/NotoSerifThai/hinted/ttf/NotoSerifThai-Regular.ttf 0 default 140
- f25ffba3 abd5394b cc617946 0bae7a0a 60726e10
+ f25ffba3 abd5394b 1cd5f68a 0bae7a0a 60726e10
 noto/fonts/NotoSerifTibetan/hinted/ttf/NotoSerifTibetan-Regular.ttf 0 default 1895
  8de2ebb9 c4cbc641 be7034c4 9a222400 e4f0995d d5cccd81 0371f5e4 fecc2e4e
  ca9f3950 9b70916f bfc21e8c 470c0f4c b1d53ce8 e0c7481e 241b09b7 11bcd3e4
@@ -3999,9 +3999,9 @@ noto/fonts/NotoSerifTodhri/hinted/ttf/NotoSerifTodhri-Regular.ttf 0 default 76
 noto/fonts/NotoSerifToto/hinted/ttf/NotoSerifToto-Regular.ttf 0 default 40
  207a32c9 c3be555d
 noto/fonts/NotoSerifVithkuqi/hinted/ttf/NotoSerifVithkuqi-Regular.ttf 0 default 103
- 90cd0dee fe42aed4 8338e05c b9d8dd53
+ c7dc5428 6aa9dbc9 077aa318 0d847e97
 noto/fonts/NotoSerifYezidi/hinted/ttf/NotoSerifYezidi-Regular.ttf 0 default 57
- 2565efde 4b6efe08
+ 2565efde 6e53e869
 noto/fonts/NotoTraditionalNushu/hinted/ttf/NotoTraditionalNushu-Regular.ttf 0 default 445
  b9415898 893a28d3 d94704ae 166aea2e ba0afbba f417c0b5 754c2659 b75be4c3
  0e41ff6c 8a34d1ab b03b2482 ec62a480 9dc3e82d 2819c6de

@@ -88,7 +88,7 @@ Each part is built, in the module named here.
 | Faces | `face` | `Face` and `FaceInstance`: metrics, coverage, outlines, `BASE` and baselines, and glyph rasters, grid-fitted, of contours that may overlap by their union |
 | Outlines | `outline` | `glyf` with composites, CFF, CFF2, variation instances, stem-hint collection |
 | Conversion | `convert` | `glyf` to CFF and CFF2, and either to `glyf`, variations included, with the tables that go with them |
-| Grid fitting | `fit` | The modes, stem hints with alignment zones, and outline analysis with per-face zones and stems, snapping, and interpolation |
+| Grid fitting | `fit` | The modes, stem hints with alignment zones, and outline analysis with the zones and stems of each script in a face, snapping, and interpolation |
 | Shaping | `shape` | Every rule of the [shaping documents](shaping/shaping.md), and the shaping cache |
 | Paragraph layout | `layout` | `ParagraphLayout`, `Style`, `StyleSpan`, and every step of [Paragraph layout](#paragraph-layout) |
 | Math table | `tables::math` | `MathTable` through `FaceInstance::math(size)`: constants, glyph information, kerning, constructions, `stretch` |
@@ -708,9 +708,10 @@ Outline analysis works in two stages:
   Arabic, Devanagari, CJK, and other scripts with such zones. The characters
   are those that the ttfautohint manual (1.8.4) lists for FreeType's
   autofitter, without its clusters and its subscript, superscript, and
-  Khmer-symbol styles, plus FæType's own CJK set.
+  Khmer-symbol styles, plus FæType's own CJK set. In a face without Latin
+  letters, the digits measure Latin's zones.
   Symbol faces, those whose best `cmap` subtable is 3/0 without a
-  [font page](#cmap-characters-to-glyphs), get no script zones.
+  [font page](#cmap-characters-to-glyphs), have no reference characters.
 - **Per glyph:** it finds the outline's nearly horizontal stretches (segments),
   links those on opposite sides of the ink into stems, and groups those at one
   height into edges.
@@ -733,11 +734,22 @@ With outline analysis:
 
 The cost is O(p log s + s log s) per glyph for p points and s segments or stems,
 and O(s) more for each `hintmask`, over 96 stems at most.
-A face finds which script each glyph is of when an outline is first analysed
-(`Face::fit_scripts`). An instance measures a script when it first analyses an
-outline of it (`FaceInstance::fit_style`), loading each of the script's reference
-characters once. A `Scratch` keeps the zones and stem scaled for the instance,
-size, and script it last fitted.
+
+Whoever draws a text says which reference characters fit a glyph, since the text
+tells its script and no search of the font does: `Mode::Light` holds them, and
+`Reference::of` gives them for the script of a run (`GlyphRun::script`) and the
+character that a glyph draws.
+
+| Character | Fitted by |
+|---|---|
+| A letter or mark, and a sign that only some scripts use, such as the Arabic comma or the danda | The characters of its text's script. Khutsuri, which Unicode counts as Georgian, has its own |
+| One that every script uses (its Script_Extensions are Common alone), such as a digit, a parenthesis, or a currency sign | Latin's, whatever script surrounds it, so that a number looks alike in every row of a list and the [atlas](#atlas) keeps it once |
+| One of a script without reference characters, or of a text of no script | Latin's |
+
+An instance measures a script when it first analyses an outline by its reference
+characters (`FaceInstance::fit_style`), loading each of them once. A `Scratch`
+keeps the zones and stem scaled for the instance, size, and reference it last
+fitted by.
 
 A script's reference characters load within 2²⁶ units of
 [decoder work](#outlines-and-variations) together (`MAX_REFERENCE_WORK`). One
@@ -1887,7 +1899,7 @@ There is one file per strike. Its key is:
   know its file;
 - a hash of the instance's normalised coordinates (FNV-1a with a fixed seed);
 - the size in 1/4 px;
-- the grid-fitting mode.
+- the grid-fitting mode, with the reference characters of light fitting.
 
 The file name is a 64-bit hash of that key with a fixed seed. The header
 repeats the full key, which a reader compares.
@@ -2688,7 +2700,7 @@ emoji at 20, 32, and 64 px fill 91 %.
 | Entry | Key |
 |---|---|
 | Every glyph | The face instance (the face and a hash of the normalised coordinates), the glyph ID, the size in 1/4 px, the subpixel phase, and whether the glyph is turned a quarter clockwise |
-| A coverage glyph, also | The grid-fitting mode, and whether the face's EBDT strike of exactly that size replaces outlines |
+| A coverage glyph, also | The grid-fitting mode, with the reference characters of light fitting, and whether the face's EBDT strike of exactly that size replaces outlines |
 | A colour glyph, also | The palette of the `CPAL` table and, when its picture reads it ([Colour glyphs](#colour-glyphs)), the text colour's bits |
 | A filled path | A hash of its segments, the fill rule, and the device scale |
 | A stroked path | A hash of its centre line's commands and its stroke style (`stroke::Stroked`), and the device scale |

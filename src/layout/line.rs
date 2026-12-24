@@ -11,7 +11,7 @@ use std::ops::Range;
 use crate::face::FaceInstance;
 use crate::tables::base::Baselines;
 use crate::unicode::bidi;
-use crate::unicode::props;
+use crate::unicode::props::{self, Script};
 
 use super::breaking::{Broken, Piece};
 use super::itemize::Presentation;
@@ -50,6 +50,10 @@ pub struct GlyphRun<'a> {
     pub size: f32,
     /// Emoji or text presentation (UTS #51), which chose the face.
     pub presentation: Presentation,
+    /// The script of its text, whose characters common to scripts take the
+    /// surrounding one: what [`Reference::of`](crate::fit::Reference::of)
+    /// asks to fit a glyph of it to the pixel grid.
+    pub script: Script,
     /// The style whose characters it draws, a glyph whose cluster spans
     /// several taking its first character's.
     pub style: &'a Style,
@@ -524,6 +528,7 @@ impl<'a> Line<'a> {
                 face,
                 size: pixels(&paragraph.source.spans[item.span].styled.style),
                 presentation: item.presentation,
+                script: item.script,
                 style: &paragraph.source.spans[placed.segment.span].styled.style,
                 level: placed.segment.level,
                 turned: item.orientation == Orientation::Turned,

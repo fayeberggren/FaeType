@@ -22,6 +22,8 @@
 //! A face whose file is absent prints "not run".
 
 mod common;
+#[path = "common/references.rs"]
+mod references;
 
 use std::borrow::Cow;
 use std::fs;
@@ -30,8 +32,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use faetype::face::{Face, FaceInstance, Scratch};
-use faetype::fit::{self, Mode, Point, Points};
+use faetype::fit::{self, Mode, Point, Points, Reference};
 use faetype::outline::{Command, IDENTITY};
+use faetype::unicode::props;
 
 use common::number;
 
@@ -119,18 +122,19 @@ fn zones(
         let Some(glyph) = instance.glyph(c) else {
             continue;
         };
+        let reference = Reference::of(props::get(c).script, c);
         plain.clear();
         out.clear();
         let loaded = instance.outline(glyph, IDENTITY, scratch, &mut plain);
         instance
-            .fitted_outline(glyph, size, Mode::Light, scratch, &mut out)
+            .fitted_outline(glyph, size, Mode::Light(reference), scratch, &mut out)
             .and(loaded)
             .map_err(|error| format!("{name} {c}: {error}"))?;
         let (Some((low, high)), Some((fitted_low, fitted_high))) = (bounds(&plain), bounds(&out))
         else {
             continue;
         };
-        let zones = &instance.fit_style(glyph).zones;
+        let zones = &instance.fit_style(reference).zones;
         let in_zone = |y: f32, top: bool| {
             zones.iter().any(|zone| {
                 let (a, b) = (
@@ -154,12 +158,14 @@ fn zones(
     Ok(())
 }
 
-/// Checks every glyph of `instance` at `ppem`; returns the analysed glyphs
+/// Checks every glyph of `instance`, fitted by its of `references`, at
+/// `ppem`; returns the analysed glyphs
 /// whose fitted outline moves when fitted again, and the analysed glyphs.
 /// O(g × p log p) for g glyphs of p points.
 fn every_glyph(
     name: &str,
     instance: &FaceInstance,
+    references: &[Reference],
     ppem: u32,
     scratch: &mut Scratch,
 ) -> Result<(usize, usize), String> {
@@ -169,7 +175,8 @@ fn every_glyph(
     let mut fit_scratch = fit::Scratch::default();
     let (mut plain, mut fitted, mut reloaded) = (Vec::new(), Vec::new(), Vec::new());
     let (mut moved, mut total) = (0, 0);
-    for glyph in 0..instance.face().glyph_count {
+    for (glyph, &reference) in (0..).zip(references) {
+        let light = Mode::Light(reference);
         let at = || format!("{name} glyph {glyph} at {ppem} ppem");
         plain.clear();
         if instance
@@ -180,13 +187,13 @@ fn every_glyph(
         }
         fitted.clear();
         instance
-            .fitted_outline(glyph, size, Mode::Light, scratch, &mut fitted)
+            .fitted_outline(glyph, size, light, scratch, &mut fitted)
             .map_err(|error| format!("{}: {error}", at()))?;
         let stems = scratch.fitted_stems().to_vec();
         let hints = scratch.hints().clone();
         reloaded.clear();
         instance
-            .fitted_outline(glyph, size, Mode::Light, scratch, &mut reloaded)
+            .fitted_outline(glyph, size, light, scratch, &mut reloaded)
             .map_err(|error| format!("{}: {error}", at()))?;
         if fitted != reloaded {
             return Err(format!("{} fits differently when loaded again", at()));
@@ -218,7 +225,7 @@ fn every_glyph(
         let blues = globals.blues(0);
         let hinted = fit::by_hints(&mut again, &mut hints, blues, scale, &mut fit_scratch);
         if !hinted {
-            let (units, style) = (globals.units_per_em(), instance.fit_style(glyph));
+            let (units, style) = (globals.units_per_em(), instance.fit_style(reference));
             let style = style.scaled(scale);
             fit::by_outline(&mut again, units, &style, scale, &mut fit_scratch);
         }
@@ -250,13 +257,14 @@ fn main() -> ExitCode {
                 continue;
             }
         };
+        let references = references::of_glyphs(&face);
         let instance = FaceInstance::new(face, &[]);
         // Its own, so a `glyf` face has no stem hints.
         let mut scratch = Scratch::default();
         let (mut moved, mut total) = (0, 0);
         for ppem in 9..=23 {
             report.check(zones(name, &instance, ppem, &mut scratch));
-            match every_glyph(name, &instance, ppem, &mut scratch) {
+            match every_glyph(name, &instance, &references, ppem, &mut scratch) {
                 Ok((m, t)) => {
                     moved += m;
                     total += t;

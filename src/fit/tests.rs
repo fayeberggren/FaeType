@@ -1,17 +1,21 @@
 use super::super::face::{FaceInstance, Scratch as FaceScratch};
 use super::super::outline::{Command, Hints, MAX_STEMS, Stem};
 use super::super::tables::cff::HintValues;
+use super::super::unicode::props::Script;
 use super::blues::{Blues, Zone};
+use super::scripts::{Characters, KHUTSURI, REFERENCES};
 use super::*;
 
 #[test]
 fn chooses_the_mode_by_scale_size_and_hintstyle() {
-    assert_eq!(mode(None, 16.0, 1.0), Mode::Light);
+    let light = Mode::Light(Reference::LATIN);
+    let mode = |style, ppem, scale| mode(style, ppem, scale, Reference::LATIN);
+    assert_eq!(mode(None, 16.0, 1.0), light);
     assert_eq!(mode(None, 24.0, 1.0), Mode::None);
     assert_eq!(mode(None, 12.0, 1.5), Mode::None);
     assert_eq!(mode(Some(HintStyle::None), 12.0, 1.0), Mode::None);
     for style in [HintStyle::Slight, HintStyle::Medium, HintStyle::Full] {
-        assert_eq!(mode(Some(style), 40.0, 1.25), Mode::Light);
+        assert_eq!(mode(Some(style), 40.0, 1.25), light);
         // At high density no hintstyle fits.
         assert_eq!(mode(Some(style), 12.0, 2.0), Mode::None);
     }
@@ -177,7 +181,13 @@ fn lands_the_baseline_and_x_height_on_whole_pixels() {
                 out.clear();
                 let glyph = instance.glyph(c).unwrap();
                 instance
-                    .fitted_outline(glyph, size, Mode::Light, &mut scratch, &mut out)
+                    .fitted_outline(
+                        glyph,
+                        size,
+                        Mode::Light(Reference::LATIN),
+                        &mut scratch,
+                        &mut out,
+                    )
                     .unwrap();
                 let (low, high) = bounds(&out);
                 assert!(
@@ -226,12 +236,24 @@ fn check_every_glyph(instance: &FaceInstance) {
                 continue;
             }
             instance
-                .fitted_outline(glyph, size, Mode::Light, &mut scratch, &mut fitted)
+                .fitted_outline(
+                    glyph,
+                    size,
+                    Mode::Light(Reference::LATIN),
+                    &mut scratch,
+                    &mut fitted,
+                )
                 .unwrap();
             assert_eq!(plain.len(), fitted.len());
             let mut reloaded = Vec::new();
             instance
-                .fitted_outline(glyph, size, Mode::Light, &mut scratch, &mut reloaded)
+                .fitted_outline(
+                    glyph,
+                    size,
+                    Mode::Light(Reference::LATIN),
+                    &mut scratch,
+                    &mut reloaded,
+                )
                 .unwrap();
             assert_eq!(
                 fitted, reloaded,
@@ -375,7 +397,6 @@ fn widens_a_thin_stem_its_zone_and_the_grid_would_close() {
     // at 460 and the baseline at 0, and a bar from 450 to 470: at 20 ppem
     // its lower edge lies on pixel 9 and its upper edge in the x-height
     // zone, fitted to pixel 9 as well.
-    let scripts = Scripts::new(3, |visit| visit(u32::from('x'), 1));
     let globals = Globals::new(1000, Vec::new());
     let mut loads = 0;
     let mut load = |c, points: &mut Points| {
@@ -383,11 +404,9 @@ fn widens_a_thin_stem_its_zone_and_the_grid_would_close() {
         loads += u32::from(c == 'x');
         c == 'x'
     };
-    // Glyph 2, which no character maps to, takes the face's main script.
-    let latin = scripts.of(2);
     let scale = 0.02;
     let mut scratch = Scratch::default();
-    let mut style = || globals.style(&scripts, latin, &mut scratch, &mut load);
+    let mut style = || globals.style(Reference::LATIN, &mut scratch, &mut load);
     let (style, zones) = (style().scaled(scale), style().zones.len());
     assert_eq!(zones, 2);
     // One load measures both zones, and the second call takes none.
@@ -397,6 +416,66 @@ fn widens_a_thin_stem_its_zone_and_the_grid_would_close() {
     let (low, high) = bounds(&commands);
     assert_eq!((low * scale, high * scale), (8.0, 9.0));
     assert_eq!(scratch.stems().len(), 1);
+}
+
+#[test]
+fn a_reference_is_that_of_the_text_but_for_characters_all_scripts_use() {
+    use Script::*;
+    let place = |script: Script| {
+        let of = |characters: &Characters| characters.scripts.contains(&script);
+        Reference(REFERENCES.iter().position(of).unwrap() as u8)
+    };
+    for (script, c, reference) in [
+        (Latin, 'a', Reference::LATIN),
+        (Cyrillic, 'а', place(Cyrillic)),
+        // The scripts of CJK share theirs.
+        (Hiragana, 'あ', place(Han)),
+        (Hangul, '한', place(Han)),
+        // Digits, punctuation, and signs that every script uses.
+        (Arabic, '2', Reference::LATIN),
+        (Han, '$', Reference::LATIN),
+        // A comma, a digit, a lengthening stroke, and a mark of the text's
+        // script or a few.
+        (Arabic, '\u{60c}', place(Arabic)),
+        (Arabic, '\u{662}', place(Arabic)),
+        (Arabic, '\u{640}', place(Arabic)),
+        (Hiragana, '\u{30fc}', place(Han)),
+        (Devanagari, '\u{964}', place(Devanagari)),
+        (Hebrew, '\u{5b8}', place(Hebrew)),
+        // Text without letters.
+        (Common, '\u{3001}', Reference::LATIN),
+        (Inherited, '\u{301}', Reference::LATIN),
+        (Unknown, '\u{e000}', Reference::LATIN),
+        // The two alphabets of Georgian.
+        (Georgian, 'ა', place(Georgian)),
+        (Georgian, '\u{10a0}', Reference(KHUTSURI)),
+        (Georgian, '\u{2d00}', Reference(KHUTSURI)),
+        (Georgian, '1', Reference::LATIN),
+        // A script without reference characters.
+        (Cuneiform, '\u{12000}', Reference::LATIN),
+    ] {
+        assert_eq!(Reference::of(script, c), reference, "{script:?} {c}");
+    }
+}
+
+#[test]
+fn digits_give_latins_zones_in_a_face_without_its_letters() {
+    // Digits 700 units tall, the round ones 10 more.
+    let globals = Globals::new(1000, Vec::new());
+    let mut load = |c: char, points: &mut Points| {
+        let high = if "1457".contains(c) { 700.0 } else { 710.0 };
+        points.load(&rectangles(&[(0.0, 0.0, 500.0, high)]));
+        c.is_ascii_digit()
+    };
+    let mut scratch = Scratch::default();
+    let mut zones = |reference| {
+        globals
+            .style(reference, &mut scratch, &mut load)
+            .zones
+            .len()
+    };
+    let cyrillic = Reference::of(Script::Cyrillic, 'а');
+    assert_eq!((zones(cyrillic), zones(Reference::LATIN)), (0, 2));
 }
 
 #[test]
@@ -599,13 +678,14 @@ fn fits_random_outlines_and_hints_within_a_pixel() {
             hints.masks.push((at, mask));
         }
         hints.masks.sort_by_key(|mask| mask.0);
-        let mut id = u16::MAX;
         let hinted = iteration % 2 == 0;
-        if !hinted {
-            id = random.below(u64::from(instance.face().glyph_count) + 2) as u16;
-        }
+        // Latin's zones, and those of a script without letters here.
+        let reference = match random.below(4) {
+            0 => Reference(random.below(REFERENCES.len() as u64) as u8),
+            _ => Reference::LATIN,
+        };
         if !(hinted && by_hints(&mut commands, &mut hints, &blues, scale, &mut scratch)) {
-            let style = instance.fit_style(id).scaled(scale);
+            let style = instance.fit_style(reference).scaled(scale);
             by_outline(&mut commands, units, &style, scale, &mut scratch);
         }
         for (a, b) in original.iter().zip(ys(&commands)) {

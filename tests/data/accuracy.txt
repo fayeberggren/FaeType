@@ -191,12 +191,12 @@ NotoSansDevanagari-Regular.ttf unfitted 24 2.676 11.122 16.684
 NotoSansDevanagari-Regular.ttf unfitted 48 3.003 12.351 20.616
 NotoSansDevanagari-Regular.ttf unfitted 96 3.272 13.698 17.853
 NotoSansDevanagari-Regular.ttf unfitted 288 3.610 15.086 20.326
-NotoSansDevanagari-Regular.ttf fitted 8 2.443 10.540 18.966
-NotoSansDevanagari-Regular.ttf fitted 12 2.627 10.099 18.663
+NotoSansDevanagari-Regular.ttf fitted 8 2.449 10.619 18.966
+NotoSansDevanagari-Regular.ttf fitted 12 2.630 10.099 18.663
 NotoSansDevanagari-Regular.ttf fitted 16 2.694 10.817 14.543
-NotoSansDevanagari-Regular.ttf fitted 24 2.842 11.202 17.008
-NotoSansDevanagari-Regular.ttf fitted 48 3.232 12.584 17.271
-NotoSansDevanagari-Regular.ttf fitted 96 3.396 13.802 18.245
+NotoSansDevanagari-Regular.ttf fitted 24 2.842 11.196 17.008
+NotoSansDevanagari-Regular.ttf fitted 48 3.235 12.603 17.271
+NotoSansDevanagari-Regular.ttf fitted 96 3.400 13.806 18.245
 NotoSansDevanagari-Regular.ttf fitted 288 3.593 15.098 19.877
 NotoSerifTibetan-Regular.ttf unfitted 8 2.053 9.398 17.420
 NotoSerifTibetan-Regular.ttf unfitted 12 2.352 10.033 13.958

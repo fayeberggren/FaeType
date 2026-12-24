@@ -587,7 +587,7 @@ fn keys_part_text_colours_sizes_phases_and_fitting_modes() {
     let a = latin.glyph('a').unwrap();
     let unfitted = pages.draw(&latin, a, &style(64, 0)).unwrap();
     let light = GlyphStyle {
-        fit: Mode::Light,
+        fit: Mode::Light(crate::fit::Reference::LATIN),
         ..style(64, 0)
     };
     let fitted = pages.draw(&latin, a, &light).unwrap();

@@ -14,7 +14,7 @@
 //! | 40 | Instance coordinate hash, u64 |
 //! | 48 | Face index, u32 |
 //! | 52 | Size in 1/4 px per em, u32 |
-//! | 56 | Grid-fitting mode, u8: 0 none, 1 light; then three zero bytes |
+//! | 56 | Grid-fitting mode, u8, as [`Mode::number`] gives it; then three zero bytes |
 //! | 60 | Entry count, u32 |
 //! | 64 | The entries, [`ENTRY`] bytes each: glyph ID u16, phase u8 (the atlas key's), a zero byte, width and height u16, origin x and y i32 (where the coverage starts from the pen's whole pixel), and the coverage's offset in the arena, u32 |
 //!
@@ -35,7 +35,7 @@ use crate::fit::Mode;
 
 /// The strike format, in the directory name and the header; a change to
 /// what a file holds increments it.
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
 
 const MAGIC: &[u8; 4] = b"FTst";
 
@@ -80,13 +80,6 @@ pub fn coordinates(coords: &[i32]) -> u64 {
         .fold(FNV_BASIS, |hash, coord| fnv(hash, &coord.to_le_bytes()))
 }
 
-fn mode_byte(mode: Mode) -> u8 {
-    match mode {
-        Mode::None => 0,
-        Mode::Light => 1,
-    }
-}
-
 impl Hash for StrikeKey {
     /// Every field folded into one word, which the map's hasher takes in
     /// one write rather than one per field, so a shared-cache hit's
@@ -100,7 +93,7 @@ impl Hash for StrikeKey {
             file.mtime as u64,
             self.coords,
             u64::from(file.index) << 32 | u64::from(self.size),
-            u64::from(mode_byte(self.fit)),
+            u64::from(self.fit.number()),
         ];
         let folded = words.iter().fold(0u64, |hash, &word| {
             (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95)
@@ -120,7 +113,7 @@ impl StrikeKey {
         out[32..40].copy_from_slice(&self.coords.to_le_bytes());
         out[40..44].copy_from_slice(&self.file.index.to_le_bytes());
         out[44..48].copy_from_slice(&self.size.to_le_bytes());
-        out[48] = mode_byte(self.fit);
+        out[48] = self.fit.number();
         out
     }
 

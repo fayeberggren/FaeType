@@ -31,6 +31,8 @@ mod common;
 #[path = "common/corpus.rs"]
 #[allow(dead_code)]
 mod corpus;
+#[path = "common/references.rs"]
+mod references;
 
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -41,7 +43,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use faetype::face::{Face, FaceInstance, Scratch};
-use faetype::fit::Mode;
+use faetype::fit::{Mode, Reference};
 use faetype::outline::Command;
 use faetype::raster::{self, FillRule, Raster, cells::Rasterizer};
 use faetype::svg::{Limits, SvgDocument};
@@ -312,12 +314,14 @@ impl Errors {
 struct Drawn {
     name: String,
     instance: FaceInstance,
+    /// What fits each of its glyphs.
+    references: Vec<Reference>,
 }
 
 impl Drawn {
-    /// The errors of its glyphs at `size` under `mode`. O(as for
+    /// The errors of its glyphs at `size`, `fitted` or not. O(as for
     /// [`FaceInstance::raster`] and [`Errors::add`]) a glyph.
-    fn errors(&self, size: f32, mode: Mode) -> Errors {
+    fn errors(&self, size: f32, fitted: bool) -> Errors {
         let (mut errors, mut scratch, mut commands) =
             (Errors::default(), Scratch::default(), Vec::new());
         let face = self.instance.face();
@@ -326,6 +330,10 @@ impl Drawn {
         for index in 0..GLYPHS.min(count) {
             let glyph = (index * count / GLYPHS.min(count)) as u16;
             let phase = PHASES[index % PHASES.len()];
+            let mode = match fitted {
+                true => Mode::Light(self.references[usize::from(glyph)]),
+                false => Mode::None,
+            };
             commands.clear();
             let outline =
                 self.instance
@@ -469,17 +477,20 @@ fn main() -> ExitCode {
             continue;
         };
         let face = Arc::new(Face::parse(bytes.into(), 0).unwrap());
+        let references = references::of_glyphs(&face);
         let axes = face.axes();
         let greatest: Vec<_> = axes.iter().map(|axis| (axis.tag, axis.max)).collect();
         if !greatest.is_empty() {
             faces.push(Drawn {
                 name: format!("{name} greatest"),
                 instance: FaceInstance::new(face.clone(), &greatest),
+                references: references.clone(),
             });
         }
         faces.push(Drawn {
             name: name.to_string(),
             instance: FaceInstance::new(face, &[]),
+            references,
         });
     }
     let lucide = data.join("lucide/icons");
@@ -500,13 +511,13 @@ fn main() -> ExitCode {
     type Draw<'a> = Box<dyn Fn() -> Errors + Sync + 'a>;
     let mut rows: Vec<(&str, &str, f32, Draw)> = Vec::new();
     for face in &faces {
-        for (kind, mode) in [("unfitted", Mode::None), ("fitted", Mode::Light)] {
+        for (kind, fitted) in [("unfitted", false), ("fitted", true)] {
             for size in SIZES {
                 rows.push((
                     &face.name,
                     kind,
                     size,
-                    Box::new(move || face.errors(size, mode)),
+                    Box::new(move || face.errors(size, fitted)),
                 ));
             }
         }

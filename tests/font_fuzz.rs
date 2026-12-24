@@ -42,7 +42,7 @@ use faetype::color::{self, Rendered, Style};
 use faetype::container::{self, Format};
 use faetype::convert::{Outlines, convert};
 use faetype::face::{Face, FaceInstance, Scratch};
-use faetype::fit::Mode;
+use faetype::fit::{Mode, Reference};
 use faetype::outline::{Command, IDENTITY};
 use faetype::raster::{Raster, UNIT};
 use faetype::tables::Tag;
@@ -488,11 +488,11 @@ fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
             }
             let _ = bitmap::coverage_glyph(&face, glyph, size, EmbeddedBitmap::default());
             let mode = if glyph % 2 == 0 {
-                Mode::Light
+                Mode::Light(Reference::LATIN)
             } else {
                 Mode::None
             };
-            if mode == Mode::Light {
+            if mode == Mode::Light(Reference::LATIN) {
                 fitted.clear();
                 let loaded = instance.fitted_outline(glyph, size, mode, &mut scratch, &mut fitted);
                 if loaded.is_ok() {

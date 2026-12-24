@@ -35,7 +35,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use faetype::face::{Face, FaceInstance, Scratch};
-use faetype::fit::Mode;
+use faetype::fit::{Mode, Reference};
 use faetype::flatten::{Polygons, flatten};
 use faetype::outline::Command;
 use faetype::overlap::Union;
@@ -217,7 +217,10 @@ fn glyphs(path: &Path, name: &str) -> Glyphs {
         };
         let face = Arc::new(face);
         let mut seen = HashSet::new();
-        let mut settings = vec![(Vec::new(), Mode::None), (Vec::new(), Mode::Light)];
+        let mut settings = vec![
+            (Vec::new(), Mode::None),
+            (Vec::new(), Mode::Light(Reference::LATIN)),
+        ];
         let varied = places::extremes(&face).into_iter();
         let varied = varied.chain(places::inside(face.axes()));
         settings.extend(varied.map(|location| (location, Mode::None)));

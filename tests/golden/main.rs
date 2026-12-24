@@ -36,6 +36,8 @@ mod compare;
 #[path = "../common/corpus.rs"]
 mod corpus;
 mod instructions;
+#[path = "../common/references.rs"]
+mod references;
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -46,7 +48,7 @@ use std::sync::Arc;
 
 use faetype::color::{self, Rendered, Style};
 use faetype::face::{Face, FaceInstance, Scratch};
-use faetype::fit::Mode;
+use faetype::fit::{Mode, Reference};
 
 use common::number;
 
@@ -101,17 +103,19 @@ impl Drawing {
 }
 
 /// Gives `draw` each drawing of `glyph` that covers a pixel, with its index:
-/// its size's in [`SIZES`] × 3 + its kind's in [`KINDS`]. O(as for
-/// [`FaceInstance::raster`], [`Scratch::fill`], and [`color::render`]).
+/// its size's in [`SIZES`] × 3 + its kind's in [`KINDS`], fitted by
+/// `reference`. O(as for [`FaceInstance::raster`], [`Scratch::fill`], and
+/// [`color::render`]).
 fn drawings(
     instance: &FaceInstance,
     glyph: u16,
+    reference: Reference,
     scratch: &mut Scratch,
     mut draw: impl FnMut(usize, Drawing),
 ) {
     for (index, (size, phase)) in SIZES.into_iter().enumerate() {
         let phase = [phase, 0.0];
-        for (kind, mode) in [Mode::None, Mode::Light].into_iter().enumerate() {
+        for (kind, mode) in [Mode::None, Mode::Light(reference)].into_iter().enumerate() {
             if let Some(area) = instance.raster(glyph, size, phase, mode, scratch) {
                 let (at, width) = ([area.x, area.y], area.width as usize);
                 let mut pixels = vec![0; width * area.height as usize];
@@ -160,6 +164,8 @@ struct Entry {
     /// or the repository.
     name: String,
     instance: FaceInstance,
+    /// What fits each glyph.
+    references: Arc<[Reference]>,
     /// The same without instructions, for a face that has any.
     bare: Option<FaceInstance>,
 }
@@ -196,15 +202,22 @@ impl Block<'_> {
                 *hash = (*hash ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
                 *hash ^= *hash >> 32;
             };
-            drawings(instance, glyph, &mut scratch, |index, drawing| {
-                mix(u64::from(glyph) << 8 | index as u64);
-                for ([x, y], pixel) in drawing.inked() {
-                    mix(u64::from(x as u32) << 32 | u64::from(y as u32));
-                    mix(pixel
-                        .iter()
-                        .fold(1, |all, &channel| all << 8 | u64::from(channel)));
-                }
-            });
+            let reference = self.entry.references[usize::from(glyph)];
+            drawings(
+                instance,
+                glyph,
+                reference,
+                &mut scratch,
+                |index, drawing| {
+                    mix(u64::from(glyph) << 8 | index as u64);
+                    for ([x, y], pixel) in drawing.inked() {
+                        mix(u64::from(x as u32) << 32 | u64::from(y as u32));
+                        mix(pixel
+                            .iter()
+                            .fold(1, |all, &channel| all << 8 | u64::from(channel)));
+                    }
+                },
+            );
         }
         hashes.into_iter().map(|hash| hash as u32).collect()
     }
@@ -241,9 +254,11 @@ fn entries(path: &Path, name: &str) -> Vec<Entry> {
             let greatest = axes.iter().map(|axis| (axis.tag, axis.max)).collect();
             locations.extend([("least", least), ("greatest", greatest)]);
         }
+        let references: Arc<[Reference]> = references::of_glyphs(&face).into();
         entries.extend(locations.into_iter().map(|(location, settings)| Entry {
             name: format!("{name} {index} {location}"),
             instance: FaceInstance::new(face.clone(), &settings),
+            references: references.clone(),
             bare: bare.clone().map(|face| FaceInstance::new(face, &settings)),
         }));
     }

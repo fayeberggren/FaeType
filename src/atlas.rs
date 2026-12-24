@@ -220,8 +220,8 @@ impl Key {
             } => (
                 instance.hash(),
                 1 << 62
-                    | u64::from(*embedded) << 60
-                    | (*fit as u64) << 56
+                    | u64::from(*embedded) << 61
+                    | u64::from(fit.number()) << 55
                     | u64::from(*phase) << 48
                     | u64::from(*size) << 16
                     | u64::from(*glyph),
@@ -929,7 +929,11 @@ mod tests {
             fit,
             embedded,
         };
-        assert!(cache.find(&refit(Mode::Light, false)).is_none());
+        assert!(
+            cache
+                .find(&refit(Mode::Light(crate::fit::Reference::LATIN), false))
+                .is_none()
+        );
         assert!(cache.find(&refit(Mode::None, true)).is_none());
     }
 

@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use super::container::{self, Format};
-use super::fit::{self, Globals, Mode, blues::Blues};
+use super::fit::{self, Globals, Mode, Reference, blues::Blues};
 use super::flatten::{self, Polygons};
 use super::outline::{
     self, Command, FlattenMap, Hints, IDENTITY, MAX_WORK, Pen, Point, Setting, Transform, Work,
@@ -117,9 +117,6 @@ pub struct Face {
     /// Its colour bitmap strikes by size, ordered on the first colour
     /// bitmap drawn.
     strikes: OnceLock<crate::bitmap::Strikes>,
-    /// Its glyphs' scripts, found on the first outline that grid fitting
-    /// analyses.
-    scripts: OnceLock<fit::Scripts>,
 }
 
 /// Where the tables outlines and metrics read lie in the face's bytes.
@@ -335,7 +332,6 @@ impl Face {
             svg: Default::default(),
             formats: OnceLock::new(),
             strikes: OnceLock::new(),
-            scripts: OnceLock::new(),
         })
     }
 
@@ -450,23 +446,6 @@ impl Face {
                 }
             }
         });
-    }
-
-    /// The scripts that grid fitting analyses its glyphs by, found on the
-    /// first call: each character `cmap` covers is looked up once, except in
-    /// a 3/0 subtable of the Symbol encoding, which has no Windows 3.1 font
-    /// page and whose dingbat faces' glyphs are of no script. O(s + c log s +
-    /// g) once for s segments or groups, the c codes they span, and g glyphs
-    /// ([`fit::Scripts::new`]).
-    pub fn fit_scripts(&self) -> &fit::Scripts {
-        self.scripts.get_or_init(|| {
-            fit::Scripts::new(self.glyph_count, |visit| {
-                let symbol = matches!(self.cmap.subtable, Some((_, _, cmap::Encoding::Symbol)));
-                if !symbol {
-                    self.characters(|c, glyph| visit(u32::from(c), glyph));
-                }
-            })
-        })
     }
 
     /// The names of the glyphs, `None` for a face without any: those of a
@@ -806,8 +785,8 @@ pub struct Scratch {
     polygons: Polygons,
     fit: fit::Scratch,
     /// The fitting metrics of the instance, size, in bits of device pixels
-    /// per em, and script last fitted with it.
-    scaled: Option<(Weak<Instance>, u32, Option<usize>, fit::ScaledStyle)>,
+    /// per em, and reference last fitted with it.
+    scaled: Option<(Weak<Instance>, u32, Reference, fit::ScaledStyle)>,
     /// The last outline load's decoder work.
     work: u64,
     figure: Figure,
@@ -1443,14 +1422,16 @@ impl FaceInstance {
         })
     }
 
-    /// Grid fitting's zones and standard stem height for `glyph`'s script,
-    /// measured when a glyph of it first asks. A reference character past
-    /// [`MAX_REFERENCE_WORK`] counts as one the face lacks. O(1) after
-    /// [`FaceInstance::fit_globals`] and [`Face::fit_scripts`], and once a
-    /// script its reference characters' loads ([`Globals::style`]).
-    pub fn fit_style(&self, glyph: u16) -> &fit::Style {
+    /// Grid fitting's zones and standard stem height by `reference`, measured
+    /// when first asked for. A reference character past
+    /// [`MAX_REFERENCE_WORK`] counts as one the face lacks, and so does each
+    /// of a face whose `cmap` is a 3/0 subtable of the Symbol encoding without
+    /// a Windows 3.1 font page, whose characters are pictures. O(1) after
+    /// [`FaceInstance::fit_globals`], and once for each reference its
+    /// characters' loads ([`Globals::style`]).
+    pub fn fit_style(&self, reference: Reference) -> &fit::Style {
         let (scratch, out) = (&mut Scratch::default(), &mut Vec::new());
-        self.fit_style_within(glyph, MAX_REFERENCE_WORK, scratch, out)
+        self.fit_style_within(reference, MAX_REFERENCE_WORK, scratch, out)
     }
 
     /// [`FaceInstance::fit_style`] with the reference characters loaded
@@ -1459,16 +1440,17 @@ impl FaceInstance {
     /// O(as for it).
     fn fit_style_within(
         &self,
-        glyph: u16,
+        reference: Reference,
         mut left: u64,
         scratch: &mut Scratch,
         out: &mut Vec<Command>,
     ) -> &fit::Style {
         let (face, globals, start) = (&self.0.face, self.fit_globals(), out.len());
-        let (scripts, work) = (face.fit_scripts(), scratch.work);
+        let pictures = matches!(face.cmap.subtable, Some((_, _, cmap::Encoding::Symbol)));
         let (hints, mut fit) = (take(&mut scratch.hints), take(&mut scratch.fit));
-        let style = globals.style(scripts, scripts.of(glyph), &mut fit, &mut |c, points| {
-            let Some(glyph) = face.glyph(c) else {
+        let work = scratch.work;
+        let style = globals.style(reference, &mut fit, &mut |c, points| {
+            let Some(glyph) = face.glyph(c).filter(|_| !pictures) else {
                 return false;
             };
             let limit = left.min(MAX_WORK);
@@ -1487,7 +1469,7 @@ impl FaceInstance {
     /// only y coordinates move, each by at most a pixel at that size. O(p
     /// log s + s log s) for p points and s segments or stems beyond the load,
     /// O(s) more for each `hintmask`, plus what fitting measures of the
-    /// instance and its face on the first fitted glyphs
+    /// instance for the first glyph fitted by each reference
     /// ([`FaceInstance::fit_globals`], [`FaceInstance::fit_style`]).
     pub fn fitted_outline(
         &self,
@@ -1499,9 +1481,9 @@ impl FaceInstance {
     ) -> Result<()> {
         let start = out.len();
         self.outline(glyph, IDENTITY, scratch, out)?;
-        if mode == Mode::None {
+        let Mode::Light(reference) = mode else {
             return Ok(());
-        }
+        };
         let (face, globals) = (&self.0.face, self.fit_globals());
         let scale = size / globals.units_per_em();
         if out.len() == start {
@@ -1531,15 +1513,14 @@ impl FaceInstance {
                 return Ok(());
             }
         }
-        let (key, script) = (size.to_bits(), face.fit_scripts().of(glyph));
-        let instance = Arc::as_ptr(&self.0);
+        let (key, instance) = (size.to_bits(), Arc::as_ptr(&self.0));
         let kept = scratch.scaled.as_ref().is_some_and(|(of, size, last, _)| {
-            std::ptr::eq(of.as_ptr(), instance) && *size == key && *last == script
+            std::ptr::eq(of.as_ptr(), instance) && *size == key && *last == reference
         });
         if !kept {
-            let style = self.fit_style_within(glyph, MAX_REFERENCE_WORK, scratch, out);
+            let style = self.fit_style_within(reference, MAX_REFERENCE_WORK, scratch, out);
             let style = style.scaled(scale);
-            scratch.scaled = Some((Arc::downgrade(&self.0), key, script, style));
+            scratch.scaled = Some((Arc::downgrade(&self.0), key, reference, style));
         }
         let (_, _, _, style) = scratch.scaled.as_ref().expect("set above");
         let (commands, units) = (&mut out[start..], globals.units_per_em());
@@ -2427,10 +2408,11 @@ pub mod tests {
         face.outline(1, IDENTITY, &mut scratch, &mut Vec::new())
             .unwrap();
         let load = scratch.work();
-        assert_eq!(face.fit_style(1).zones.len(), 6);
+        assert_eq!(face.fit_style(Reference::LATIN).zones.len(), 6);
         for (loads, zones) in [(17, 6), (16, 5), (13, 5), (12, 3), (11, 2), (2, 2), (1, 0)] {
             let face = FaceInstance::new(face.face().clone(), &[]);
-            let style = face.fit_style_within(1, loads * load, &mut scratch, &mut Vec::new());
+            let (latin, left) = (Reference::LATIN, loads * load);
+            let style = face.fit_style_within(latin, left, &mut scratch, &mut Vec::new());
             assert_eq!(style.zones.len(), zones, "{loads} loads");
         }
     }
@@ -2708,7 +2690,13 @@ pub mod tests {
             .unwrap();
         assert_eq!((unfitted.y, unfitted.height), (-11, 11));
         let fitted = face
-            .raster(1, 10.25, [0.0, 0.0], Mode::Light, &mut scratch)
+            .raster(
+                1,
+                10.25,
+                [0.0, 0.0],
+                Mode::Light(Reference::LATIN),
+                &mut scratch,
+            )
             .unwrap();
         assert_eq!((fitted.y, fitted.height), (-10, 10));
         let Polygons { points, .. } = scratch.figure().shape().polylines();
@@ -3161,11 +3149,11 @@ pub mod tests {
             .u16(1);
         let glyphs = [vec![14], of_h, asking];
         let face = instance(cff_font_with(&glyphs, vec![(b"cmap", cmap.0)]));
-        let mut scratch = Scratch::default();
+        let (light, mut scratch) = (Mode::Light(Reference::LATIN), Scratch::default());
         let mut fit = || {
             // Past what the reference characters reach.
             let mut out = vec![Command::Move([0.0, 900.0]), Command::Close];
-            face.fitted_outline(2, 16.0, Mode::Light, &mut scratch, &mut out)
+            face.fitted_outline(2, 16.0, light, &mut scratch, &mut out)
                 .unwrap();
             let stems = scratch.fitted_stems().to_vec();
             (out, scratch.hints().clone(), scratch.work(), stems)
@@ -3173,12 +3161,12 @@ pub mod tests {
         let first = fit();
         assert_eq!((first.1.stems.len(), first.1.masks[0].0), (1, 2));
         assert_eq!((first.3.len(), &first), (1, &fit()));
-        let zones = |face: &FaceInstance| face.fit_style(2).zones.clone();
+        let zones = |face: &FaceInstance| face.fit_style(Reference::LATIN).zones.clone();
         let alone = FaceInstance::new(face.face().clone(), &[]);
         assert_eq!(zones(&alone).len(), 2);
         assert_eq!(zones(&face), zones(&alone));
         // Glyph 0 draws nothing, and so has no stems.
-        face.fitted_outline(0, 16.0, Mode::Light, &mut scratch, &mut Vec::new())
+        face.fitted_outline(0, 16.0, light, &mut scratch, &mut Vec::new())
             .unwrap();
         assert!(scratch.fitted_stems().is_empty());
     }

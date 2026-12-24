@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 use super::*;
 use crate::atlas::MAX_ENTRY;
 use crate::face::{Face, FaceInstance, Scratch};
-use crate::fit::Mode;
+use crate::fit::{Mode, Reference};
 use crate::flatten::Polygons;
 use crate::raster::tests::{bowl, circle, figure, polygon, star, together};
 use crate::raster::{Figure, FillRule, Raster, Walk, reference};
@@ -640,7 +640,7 @@ fn glyphs(face: Arc<Face>, sizes: &[f32], every: u16, check: Check) -> usize {
             let mode = if index % 2 == 0 {
                 Mode::None
             } else {
-                Mode::Light
+                Mode::Light(Reference::LATIN)
             };
             let Some(raster) = instance.raster(glyph, size, phase, mode, &mut scratch) else {
                 continue;

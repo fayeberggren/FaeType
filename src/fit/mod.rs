@@ -13,8 +13,8 @@
 //!   `hintmask` makes active where they are drawn.
 //! - Any other glyph is analysed ([`autofit`]): segments and edges are
 //!   found on the outline and linked into stems, and fitted against the
-//!   blue zones and standard stem heights ([`globals`]) of the glyph's
-//!   script; strong points move with the edges and weak points
+//!   blue zones and standard stem heights ([`globals`]) of the script of
+//!   its text; strong points move with the edges and weak points
 //!   are interpolated.
 //!
 //! The method follows the published FreeType auto-hinter design (David
@@ -37,7 +37,7 @@ mod segments;
 #[cfg(test)]
 mod tests;
 
-pub use globals::{Globals, ScaledStyle, Scripts, Style};
+pub use globals::{Globals, Reference, ScaledStyle, Style};
 pub use points::{Point, Points};
 
 use super::outline::{Command, Hints};
@@ -49,8 +49,22 @@ pub enum Mode {
     /// Unfitted: the outline as designed, positioned at subpixel phases.
     #[default]
     None,
-    /// Vertical fitting only; horizontal subpixel positioning is kept.
-    Light,
+    /// Vertical fitting only; horizontal subpixel positioning is kept. A
+    /// glyph without stem hints is fitted by the heights and stems of the
+    /// reference.
+    Light(Reference),
+}
+
+impl Mode {
+    /// Its number, under 64: 0 for none, else 1 and the place of the
+    /// reference in `scripts::REFERENCES`. O(1).
+    pub(crate) fn number(self) -> u8 {
+        const { assert!(scripts::REFERENCES.len() < 63) };
+        match self {
+            Mode::None => 0,
+            Mode::Light(Reference(place)) => 1 + place,
+        }
+    }
 }
 
 /// Fontconfig's `hintstyle` (`hintnone`, `hintslight`, `hintmedium`,
@@ -72,15 +86,16 @@ pub const LARGE_PPEM: f32 = 24.0;
 /// The mode for text of `ppem` device pixels per em at `device_scale`
 /// device pixels per dp: none at a device scale of 1,5 or more, whatever
 /// `style` says; below it, `style` decides when set (`None` selects none,
-/// the others light), and otherwise light below 24 ppem. O(1).
-pub fn mode(style: Option<HintStyle>, ppem: f32, device_scale: f32) -> Mode {
+/// the others light), and otherwise light below 24 ppem. Light fitting is by
+/// `reference`. O(1).
+pub fn mode(style: Option<HintStyle>, ppem: f32, device_scale: f32, reference: Reference) -> Mode {
     if device_scale >= HIGH_DENSITY {
         return Mode::None;
     }
     match style {
         Some(HintStyle::None) => Mode::None,
-        Some(HintStyle::Slight | HintStyle::Medium | HintStyle::Full) => Mode::Light,
-        None if ppem < LARGE_PPEM => Mode::Light,
+        Some(HintStyle::Slight | HintStyle::Medium | HintStyle::Full) => Mode::Light(reference),
+        None if ppem < LARGE_PPEM => Mode::Light(reference),
         None => Mode::None,
     }
 }
@@ -131,9 +146,9 @@ pub fn by_hints(
 
 /// Fits `commands`, an outline in font units of a face of `units_per_em`, at
 /// `scale` pixels per font unit by analysing it against `style`, its
-/// script's at that size. An outline that has a coordinate that is not finite
-/// stays as it is, as any does where `scale` is not a finite one above 0. Only
-/// y coordinates change. O(as for [`autofit::fit`]).
+/// reference's at that size. An outline that has a coordinate that is not
+/// finite stays as it is, as any does where `scale` is not a finite one above
+/// 0. Only y coordinates change. O(as for [`autofit::fit`]).
 pub fn by_outline(
     commands: &mut [Command],
     units_per_em: f32,

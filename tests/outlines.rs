@@ -55,10 +55,13 @@ mod common;
 mod corpus;
 #[path = "common/places.rs"]
 mod places;
+#[path = "common/references.rs"]
+mod references;
 #[path = "common/winding.rs"]
 mod winding;
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -67,7 +70,7 @@ use std::sync::Arc;
 use faetype::face::{
     Face, FaceInstance, MAX_FLATTENED, MAX_REFERENCE_WORK, Scratch, max_flattened,
 };
-use faetype::fit::{self, Mode};
+use faetype::fit::{self, Mode, Reference};
 use faetype::flatten::{self, Polygons};
 use faetype::outline::{Command, IDENTITY, MAX_WORK};
 use faetype::overlap::Union;
@@ -764,15 +767,19 @@ fn locations(face: &Face) -> (Vec<Vec<(Tag, f32)>>, usize) {
     (locations, inside)
 }
 
-/// The most decoder work the reference characters of one of `instance`'s
-/// scripts take. O(g) for g glyphs, and those characters' loads.
-fn reference_work(instance: &FaceInstance, scratch: &mut Scratch) -> u64 {
-    let (globals, scripts) = (instance.fit_globals(), instance.face().fit_scripts());
+/// The most decoder work that the characters of one of `references` take in
+/// `instance`. O(r) for the r references, and those characters' loads.
+fn reference_work(
+    instance: &FaceInstance,
+    references: &HashSet<Reference>,
+    scratch: &mut Scratch,
+) -> u64 {
+    let globals = instance.fit_globals();
     let mut most = 0;
-    for glyph in 0..instance.face().glyph_count {
+    for &reference in references {
         let mut work = 0;
         let fit = &mut fit::Scratch::default();
-        globals.style(scripts, scripts.of(glyph), fit, &mut |c, points| {
+        globals.style(reference, fit, &mut |c, points| {
             let Some(glyph) = instance.glyph(c) else {
                 return false;
             };
@@ -807,18 +814,19 @@ fn check_limits(path: &Path, name: &str, report: &mut Report, peaks: &mut Peaks)
         let face = Arc::new(face);
         let scale = FLATTEN_SIZE / f32::from(face.units_per_em());
         let (locations, inside) = locations(&face);
+        let references = references::of_glyphs(&face).into_iter().collect();
         for (place, location) in locations.iter().enumerate() {
             let instance = FaceInstance::new(face.clone(), location);
-            let references = reference_work(&instance, &mut scratch);
+            let most = reference_work(&instance, &references, &mut scratch);
             let at = || format!("{name} face {index} at {location:?}");
-            peaks.references.take(references, at);
-            report.check(if references <= MAX_REFERENCE_WORK / REFERENCE_MARGIN {
+            peaks.references.take(most, at);
+            report.check(if most <= MAX_REFERENCE_WORK / REFERENCE_MARGIN {
                 Ok(())
             } else {
                 Err(format!(
                     "{}: {} units for a script's reference characters, within {} times the limit",
                     at(),
-                    number(references),
+                    number(most),
                     number(REFERENCE_MARGIN)
                 ))
             });
@@ -981,7 +989,13 @@ fn check_fill(
         ));
     }
     let slack = 1 + size as u32 / 64;
-    match instance.raster(glyph, size, [0.0, 0.0], Mode::Light, scratch) {
+    match instance.raster(
+        glyph,
+        size,
+        [0.0, 0.0],
+        Mode::Light(Reference::LATIN),
+        scratch,
+    ) {
         Some(raster)
             if raster.x.abs_diff(left) > slack
                 || (raster.x + raster.width as i32).abs_diff(left + width as i32) > slack =>

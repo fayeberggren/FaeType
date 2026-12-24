@@ -5,7 +5,7 @@ use std::path::Path;
 
 use faetype::atlas::{GlyphCache, Key, Kind};
 use faetype::face::{Face, FaceInstance, Scratch};
-use faetype::fit::Mode;
+use faetype::fit::{Mode, Reference};
 use faetype::outline::IDENTITY;
 use faetype::tables::{Tag, glyf, i16_at, metrics, u16_at};
 
@@ -205,7 +205,13 @@ pub fn fit_light(data: &Path, counter: &Counter) -> Result<Measured, String> {
         for glyph in glyphs(instance.face(), &LATIN) {
             let fitted = |scratch: &mut Scratch, commands: &mut Vec<_>| {
                 commands.clear();
-                instance.fitted_outline(glyph, 16.0, Mode::Light, scratch, commands)
+                instance.fitted_outline(
+                    glyph,
+                    16.0,
+                    Mode::Light(Reference::LATIN),
+                    scratch,
+                    commands,
+                )
             };
             fitted(&mut scratch, &mut commands).map_err(|error| format!("{path}: {error}"))?;
             for _ in 0..REPETITIONS {

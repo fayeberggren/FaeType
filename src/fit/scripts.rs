@@ -7,12 +7,15 @@
 //! left out; the subscript, superscript, and Khmer-symbol styles, which
 //! FreeType selects by code point ranges rather than script, are not
 //! listed. CJK, which that manual does not cover, has its own: the top
-//! and bottom of ideographs with horizontal strokes at their extremes.
+//! and bottom of ideographs with horizontal strokes at their extremes. So do
+//! the digits of a face without Latin letters.
 
-/// One script's reference characters.
-pub struct Script {
-    /// ISO 15924 codes of the Unicode scripts it covers.
-    pub codes: &'static [[u8; 4]],
+use super::super::unicode::props::Script;
+
+/// The reference characters of a script, or of several that share them.
+pub struct Characters {
+    /// The scripts, none for the first three of [`REFERENCES`].
+    pub scripts: &'static [Script],
     pub standard: &'static str,
     pub zones: &'static [Zone],
 }
@@ -33,10 +36,66 @@ const fn zone(top: bool, flat_only: bool, characters: &'static str) -> Zone {
     }
 }
 
-pub const SCRIPTS: &[Script] = &[
+/// The places in [`REFERENCES`] of the characters that more than a script
+/// chooses: what [`Reference::of`](super::Reference::of) falls back to, and
+/// what it falls back to in a face without Latin letters.
+pub const KHUTSURI: u8 = 0;
+pub const DIGITS: u8 = 1;
+pub const LATIN: u8 = 2;
+
+pub const REFERENCES: &[Characters] = &[
+    // Georgian Khutsuri.
+    Characters {
+        scripts: &[],
+        standard: "ႶႱⴙ",
+        zones: &[
+            // Top of Asomtavruli letters.
+            zone(true, false, "ႱႧႹႼႤႥႳႺ"),
+            // Bottom of Asomtavruli letters.
+            zone(false, false, "ႤႥႧႨႦႱႪႫ"),
+            // Top of Nuskhuri letters.
+            zone(true, false, "ⴁⴗⴂⴄⴅⴇⴔⴖ"),
+            // Bottom of Nuskhuri letters.
+            zone(false, false, "ⴈⴌⴖⴎⴃⴆⴋⴢ"),
+            // Top of ascender Nuskhuri letters.
+            zone(true, false, "ⴐⴑⴓⴕⴙⴛⴡⴣ"),
+            // Bottom of Nuskhuri descender letters.
+            zone(false, false, "ⴄⴅⴔⴕⴁⴂⴘⴝ"),
+        ],
+    },
+    // Digits.
+    Characters {
+        scripts: &[],
+        standard: "0",
+        zones: &[
+            // Top of digits.
+            zone(true, false, "0123456789"),
+            // Bottom of digits.
+            zone(false, false, "0123456789"),
+        ],
+    },
+    // Latin.
+    Characters {
+        scripts: &[],
+        standard: "oO0",
+        zones: &[
+            // Top of capital letters.
+            zone(true, false, "THEZOCQS"),
+            // Bottom of capital letters.
+            zone(false, false, "HEZLOCUS"),
+            // Top of ‘small f’ like letters.
+            zone(true, false, "fijkdbh"),
+            // Top of small letters.
+            zone(true, false, "uvxzoesc"),
+            // Bottom of small letters.
+            zone(false, false, "nrxzoesc"),
+            // Bottom of descenders of small letters.
+            zone(false, false, "pqgjy"),
+        ],
+    },
     // Adlam.
-    Script {
-        codes: &[*b"Adlm"],
+    Characters {
+        scripts: &[Script::Adlam],
         standard: "𞤌𞤮",
         zones: &[
             // Top of capital letters.
@@ -50,8 +109,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Arabic.
-    Script {
-        codes: &[*b"Arab"],
+    Characters {
+        scripts: &[Script::Arabic],
         standard: "ـلح",
         zones: &[
             // Top of letters with vertical stroke.
@@ -63,8 +122,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Armenian.
-    Script {
-        codes: &[*b"Armn"],
+    Characters {
+        scripts: &[Script::Armenian],
         standard: "օՕ",
         zones: &[
             // Top of capital letters.
@@ -82,8 +141,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Avestan.
-    Script {
-        codes: &[*b"Avst"],
+    Characters {
+        scripts: &[Script::Avestan],
         standard: "𐬚",
         zones: &[
             // Top of letters.
@@ -93,8 +152,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Bamum.
-    Script {
-        codes: &[*b"Bamu"],
+    Characters {
+        scripts: &[Script::Bamum],
         standard: "ꛁꛯ",
         zones: &[
             // Top of letters.
@@ -104,8 +163,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Bengali.
-    Script {
-        codes: &[*b"Beng"],
+    Characters {
+        scripts: &[Script::Bengali],
         standard: "০৪",
         zones: &[
             // Baseline (flat glyphs only).
@@ -119,8 +178,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Buhid.
-    Script {
-        codes: &[*b"Buhd"],
+    Characters {
+        scripts: &[Script::Buhid],
         standard: "ᝋᝏ",
         zones: &[
             // Top of letters.
@@ -134,8 +193,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Chakma.
-    Script {
-        codes: &[*b"Cakm"],
+    Characters {
+        scripts: &[Script::Chakma],
         standard: "𑄤𑄉𑄛",
         zones: &[
             // Top of letters.
@@ -145,8 +204,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Canadian Syllabics.
-    Script {
-        codes: &[*b"Cans"],
+    Characters {
+        scripts: &[Script::CanadianAboriginal],
         standard: "ᑌᓚ",
         zones: &[
             // Top of letters.
@@ -164,8 +223,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Carian.
-    Script {
-        codes: &[*b"Cari"],
+    Characters {
+        scripts: &[Script::Carian],
         standard: "𐊫𐋉",
         zones: &[
             // Top of letters.
@@ -175,8 +234,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Cherokee.
-    Script {
-        codes: &[*b"Cher"],
+    Characters {
+        scripts: &[Script::Cherokee],
         standard: "ᎤᏅꮕ",
         zones: &[
             // Top of capital letters.
@@ -194,8 +253,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Coptic.
-    Script {
-        codes: &[*b"Copt"],
+    Characters {
+        scripts: &[Script::Coptic],
         standard: "Ⲟⲟ",
         zones: &[
             // Top of capital letters.
@@ -209,8 +268,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Cypriot.
-    Script {
-        codes: &[*b"Cprt"],
+    Characters {
+        scripts: &[Script::Cypriot],
         standard: "𐠅𐠣",
         zones: &[
             // Top of letters.
@@ -224,8 +283,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Cyrillic.
-    Script {
-        codes: &[*b"Cyrl"],
+    Characters {
+        scripts: &[Script::Cyrillic],
         standard: "оО",
         zones: &[
             // Top of capital letters.
@@ -241,8 +300,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Devanagari.
-    Script {
-        codes: &[*b"Deva"],
+    Characters {
+        scripts: &[Script::Devanagari],
         standard: "ठवट",
         zones: &[
             // Top of ascenders.
@@ -258,8 +317,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Deseret.
-    Script {
-        codes: &[*b"Dsrt"],
+    Characters {
+        scripts: &[Script::Deseret],
         standard: "𐐄𐐬",
         zones: &[
             // Top of capital letters.
@@ -273,8 +332,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Ethiopian.
-    Script {
-        codes: &[*b"Ethi"],
+    Characters {
+        scripts: &[Script::Ethiopic],
         standard: "ዐ",
         zones: &[
             // Top of letters.
@@ -283,28 +342,9 @@ pub const SCRIPTS: &[Script] = &[
             zone(false, false, "ለሐበዘሀሪዐጨ"),
         ],
     },
-    // Georgian Khutsuri.
-    Script {
-        codes: &[*b"Geok"],
-        standard: "ႶႱⴙ",
-        zones: &[
-            // Top of Asomtavruli letters.
-            zone(true, false, "ႱႧႹႼႤႥႳႺ"),
-            // Bottom of Asomtavruli letters.
-            zone(false, false, "ႤႥႧႨႦႱႪႫ"),
-            // Top of Nuskhuri letters.
-            zone(true, false, "ⴁⴗⴂⴄⴅⴇⴔⴖ"),
-            // Bottom of Nuskhuri letters.
-            zone(false, false, "ⴈⴌⴖⴎⴃⴆⴋⴢ"),
-            // Top of ascender Nuskhuri letters.
-            zone(true, false, "ⴐⴑⴓⴕⴙⴛⴡⴣ"),
-            // Bottom of Nuskhuri descender letters.
-            zone(false, false, "ⴄⴅⴔⴕⴁⴂⴘⴝ"),
-        ],
-    },
     // Georgian Mkhedruli.
-    Script {
-        codes: &[*b"Geor"],
+    Characters {
+        scripts: &[Script::Georgian],
         standard: "იეაᲘ",
         zones: &[
             // Top of Mkhedruli letters.
@@ -322,8 +362,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Glagolitic.
-    Script {
-        codes: &[*b"Glag"],
+    Characters {
+        scripts: &[Script::Glagolitic],
         standard: "Ⱅⱅ",
         zones: &[
             // Top of capital letters.
@@ -337,8 +377,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Gothic.
-    Script {
-        codes: &[*b"Goth"],
+    Characters {
+        scripts: &[Script::Gothic],
         standard: "𐌴𐌾𐍃",
         zones: &[
             // Top of letters.
@@ -348,8 +388,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Greek.
-    Script {
-        codes: &[*b"Grek"],
+    Characters {
+        scripts: &[Script::Greek],
         standard: "οΟ",
         zones: &[
             // Top of capital letters.
@@ -367,8 +407,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Gujarati.
-    Script {
-        codes: &[*b"Gujr"],
+    Characters {
+        scripts: &[Script::Gujarati],
         standard: "ટ૦",
         zones: &[
             // Top of letters.
@@ -384,8 +424,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Gurmukhi.
-    Script {
-        codes: &[*b"Guru"],
+    Characters {
+        scripts: &[Script::Gurmukhi],
         standard: "ਠਰ੦",
         zones: &[
             // Top of ascenders.
@@ -401,8 +441,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Hebrew.
-    Script {
-        codes: &[*b"Hebr"],
+    Characters {
+        scripts: &[Script::Hebrew],
         standard: "ם",
         zones: &[
             // Top of letters.
@@ -414,8 +454,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Nyiakeng Puachue Hmong.
-    Script {
-        codes: &[*b"Hmnp"],
+    Characters {
+        scripts: &[Script::NyiakengPuachueHmong],
         standard: "𞄨",
         zones: &[
             // Top of letters.
@@ -425,8 +465,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Kayah Li.
-    Script {
-        codes: &[*b"Kali"],
+    Characters {
+        scripts: &[Script::KayahLi],
         standard: "ꤍ꤀",
         zones: &[
             // Top of letters.
@@ -440,8 +480,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Khmer.
-    Script {
-        codes: &[*b"Khmr"],
+    Characters {
+        scripts: &[Script::Khmer],
         standard: "០",
         zones: &[
             // Top of letters.
@@ -451,8 +491,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Kannada.
-    Script {
-        codes: &[*b"Knda"],
+    Characters {
+        scripts: &[Script::Kannada],
         standard: "೦ಬ",
         zones: &[
             // Top of letters.
@@ -462,8 +502,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Lao.
-    Script {
-        codes: &[*b"Laoo"],
+    Characters {
+        scripts: &[Script::Lao],
         standard: "໐",
         zones: &[
             // Top of letters.
@@ -478,28 +518,9 @@ pub const SCRIPTS: &[Script] = &[
             zone(false, false, "ງຊຖຽໆຯ"),
         ],
     },
-    // Latin.
-    Script {
-        codes: &[*b"Latn"],
-        standard: "oO0",
-        zones: &[
-            // Top of capital letters.
-            zone(true, false, "THEZOCQS"),
-            // Bottom of capital letters.
-            zone(false, false, "HEZLOCUS"),
-            // Top of ‘small f’ like letters.
-            zone(true, false, "fijkdbh"),
-            // Top of small letters.
-            zone(true, false, "uvxzoesc"),
-            // Bottom of small letters.
-            zone(false, false, "nrxzoesc"),
-            // Bottom of descenders of small letters.
-            zone(false, false, "pqgjy"),
-        ],
-    },
     // Lisu.
-    Script {
-        codes: &[*b"Lisu"],
+    Characters {
+        scripts: &[Script::Lisu],
         standard: "ꓳ",
         zones: &[
             // Top of letters.
@@ -509,8 +530,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Medefaidrin.
-    Script {
-        codes: &[*b"Medf"],
+    Characters {
+        scripts: &[Script::Medefaidrin],
         standard: "𖹡𖹛𖹯",
         zones: &[
             // Top of capital letters.
@@ -530,8 +551,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Malayalam.
-    Script {
-        codes: &[*b"Mlym"],
+    Characters {
+        scripts: &[Script::Malayalam],
         standard: "ഠറ",
         zones: &[
             // Top of letters.
@@ -541,8 +562,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Mongolian.
-    Script {
-        codes: &[*b"Mong"],
+    Characters {
+        scripts: &[Script::Mongolian],
         standard: "ᡂᠪ",
         zones: &[
             // Top of base stem.
@@ -552,8 +573,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Myanmar.
-    Script {
-        codes: &[*b"Mymr"],
+    Characters {
+        scripts: &[Script::Myanmar],
         standard: "ဝငဂ",
         zones: &[
             // Top of letters.
@@ -567,8 +588,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // N’Ko.
-    Script {
-        codes: &[*b"Nkoo"],
+    Characters {
+        scripts: &[Script::Nko],
         standard: "ߋ߀",
         zones: &[
             // Top of letters.
@@ -582,8 +603,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Ol Chiki.
-    Script {
-        codes: &[*b"Olck"],
+    Characters {
+        scripts: &[Script::OlChiki],
         standard: "ᱛ",
         zones: &[
             // Top of letters.
@@ -593,8 +614,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Old Turkic.
-    Script {
-        codes: &[*b"Orkh"],
+    Characters {
+        scripts: &[Script::OldTurkic],
         standard: "𐰗",
         zones: &[
             // Top of letters.
@@ -604,8 +625,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Osage.
-    Script {
-        codes: &[*b"Osge"],
+    Characters {
+        scripts: &[Script::Osage],
         standard: "𐓂𐓪",
         zones: &[
             // Top of capital letters.
@@ -625,8 +646,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Osmanya.
-    Script {
-        codes: &[*b"Osma"],
+    Characters {
+        scripts: &[Script::Osmanya],
         standard: "𐒆𐒠",
         zones: &[
             // Top of letters.
@@ -636,8 +657,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Hanifi Rohingya.
-    Script {
-        codes: &[*b"Rohg"],
+    Characters {
+        scripts: &[Script::HanifiRohingya],
         standard: "𐴰",
         zones: &[
             // Top of letters with vertical stroke.
@@ -649,8 +670,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Saurashtra.
-    Script {
-        codes: &[*b"Saur"],
+    Characters {
+        scripts: &[Script::Saurashtra],
         standard: "ꢝ꣐",
         zones: &[
             // Top of letters.
@@ -660,8 +681,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Shavian.
-    Script {
-        codes: &[*b"Shaw"],
+    Characters {
+        scripts: &[Script::Shavian],
         standard: "𐑴",
         zones: &[
             // Top of letters.
@@ -677,8 +698,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Sinhala.
-    Script {
-        codes: &[*b"Sinh"],
+    Characters {
+        scripts: &[Script::Sinhala],
         standard: "ට",
         zones: &[
             // Top of letters.
@@ -690,8 +711,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Sundanese.
-    Script {
-        codes: &[*b"Sund"],
+    Characters {
+        scripts: &[Script::Sundanese],
         standard: "᮰",
         zones: &[
             // Top of letters.
@@ -703,8 +724,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Tamil.
-    Script {
-        codes: &[*b"Taml"],
+    Characters {
+        scripts: &[Script::Tamil],
         standard: "௦",
         zones: &[
             // Top of letters.
@@ -714,8 +735,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Tai Viet.
-    Script {
-        codes: &[*b"Tavt"],
+    Characters {
+        scripts: &[Script::TaiViet],
         standard: "ꪒꪫ",
         zones: &[
             // Top of letters.
@@ -725,8 +746,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Telugu.
-    Script {
-        codes: &[*b"Telu"],
+    Characters {
+        scripts: &[Script::Telugu],
         standard: "౦౧",
         zones: &[
             // Top of letters.
@@ -736,8 +757,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Tifinagh.
-    Script {
-        codes: &[*b"Tfng"],
+    Characters {
+        scripts: &[Script::Tifinagh],
         standard: "ⵔ",
         zones: &[
             // Top of letters.
@@ -747,8 +768,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Thai.
-    Script {
-        codes: &[*b"Thai"],
+    Characters {
+        scripts: &[Script::Thai],
         standard: "าๅ๐",
         zones: &[
             // Top of letters.
@@ -768,8 +789,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Vai.
-    Script {
-        codes: &[*b"Vaii"],
+    Characters {
+        scripts: &[Script::Vai],
         standard: "ꘓꖜꖴ",
         zones: &[
             // Top of letters.
@@ -779,8 +800,8 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // Yezidi.
-    Script {
-        codes: &[*b"Yezi"],
+    Characters {
+        scripts: &[Script::Yezidi],
         standard: "𐺋𐺦",
         zones: &[
             // Top of letters.
@@ -794,8 +815,14 @@ pub const SCRIPTS: &[Script] = &[
         ],
     },
     // CJK ideographs, kana, bopomofo, and hangul.
-    Script {
-        codes: &[*b"Hani", *b"Hira", *b"Kana", *b"Bopo", *b"Hang"],
+    Characters {
+        scripts: &[
+            Script::Han,
+            Script::Hiragana,
+            Script::Katakana,
+            Script::Bopomofo,
+            Script::Hangul,
+        ],
         standard: "田",
         zones: &[
             // Top of ideographs.

@@ -190,7 +190,7 @@ fn advances(data: &[u8], cff: &Cff, matrices: &[Affine], work: &mut Work) -> Vec
 pub(crate) mod tests {
     use super::*;
     use crate::face::{Face, FaceInstance, Scratch};
-    use crate::fit::Mode;
+    use crate::fit::{Mode, Reference};
     use crate::flatten::Polygons;
     use crate::outline::cff::tests::{cff1_private, n};
     use crate::outline::{Command, IDENTITY};
@@ -396,8 +396,14 @@ pub(crate) mod tests {
         let [x0, y0, x1, y1] = polygons.bounds().unwrap();
         assert_eq!([x0, y0, x1, y1], [128, -1792, 384, 0]);
         let mut fitted = Vec::new();
-        face.fitted_outline(1, 20.0, Mode::Light, &mut scratch, &mut fitted)
-            .unwrap();
+        face.fitted_outline(
+            1,
+            20.0,
+            Mode::Light(Reference::LATIN),
+            &mut scratch,
+            &mut fitted,
+        )
+        .unwrap();
         assert!(fitted.contains(&Command::Move([50.0, 0.0])));
         // One that goes with its scale changes nothing, as rounded as
         // 1/2.048 is written.
@@ -424,8 +430,14 @@ pub(crate) mod tests {
             );
             [1, 2].map(|glyph| {
                 let (mut scratch, mut out) = (Scratch::default(), Vec::new());
-                face.fitted_outline(glyph, 13.0, Mode::Light, &mut scratch, &mut out)
-                    .unwrap();
+                face.fitted_outline(
+                    glyph,
+                    13.0,
+                    Mode::Light(Reference::LATIN),
+                    &mut scratch,
+                    &mut out,
+                )
+                .unwrap();
                 out
             })
         };

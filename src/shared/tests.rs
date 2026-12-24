@@ -20,7 +20,7 @@ use super::strike::{self, ENTRY, Entry, HEADER, StrikeKey, Written};
 use super::*;
 use crate::atlas::{GlyphCache, Kind};
 use crate::face::{Face, FaceInstance, Scratch};
-use crate::fit::Mode;
+use crate::fit::{Mode, Reference};
 
 const FONT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fonts/ComicMono.ttf");
 
@@ -168,7 +168,12 @@ fn round_keys(instance: &FaceInstance, seed: usize, round: usize) -> Vec<Key> {
     (0..40)
         .map(|j| {
             let glyph = glyphs[(seed * 11 + round * 17 + j) % glyphs.len()];
-            key(instance, glyph, ((seed + j) % 4) as u8, Mode::Light)
+            key(
+                instance,
+                glyph,
+                ((seed + j) % 4) as u8,
+                Mode::Light(Reference::LATIN),
+            )
         })
         .collect()
 }
@@ -263,7 +268,7 @@ fn eight_processes_publish_one_strike() {
     assert!(foreign > 0);
     // One whole file and no temporary is left.
     let (instance, file) = face();
-    let strike = strike_key(&instance, &file, Mode::Light);
+    let strike = strike_key(&instance, &file, Mode::Light(Reference::LATIN));
     let names: Vec<_> = fs::read_dir(dir.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
@@ -276,7 +281,12 @@ fn eight_processes_publish_one_strike() {
     assert_eq!(table.compact, bytes.len());
     // Every entry matches private rasterisation bit for bit.
     for entry in &table.entries {
-        let key = key(&instance, entry.glyph, entry.phase, Mode::Light);
+        let key = key(
+            &instance,
+            entry.glyph,
+            entry.phase,
+            Mode::Light(Reference::LATIN),
+        );
         let found = Private {
             width: entry.width,
             height: entry.height,
@@ -403,10 +413,10 @@ fn publishes_at_thirty_two_glyphs_at_most_once_per_interval_and_at_exit() {
     let (instance, file) = face();
     let keys: Vec<Key> = glyphs(&instance)
         .iter()
-        .flat_map(|&g| [0, 1].map(|phase| key(&instance, g, phase, Mode::Light)))
+        .flat_map(|&g| [0, 1].map(|phase| key(&instance, g, phase, Mode::Light(Reference::LATIN))))
         .take(PUBLISH_GLYPHS * 3 + 4)
         .collect();
-    let strike = strike_key(&instance, &file, Mode::Light);
+    let strike = strike_key(&instance, &file, Mode::Light(Reference::LATIN));
     let path = strike_path(dir.path(), &strike);
     let count = || {
         let bytes = fs::read(&path).unwrap();
@@ -463,7 +473,7 @@ fn closes_strikes_not_used_for_an_interval() {
         .iter()
         .map(|key| {
             let (_, glyph, phase) = split(&file, key).unwrap();
-            self::key(&instance, glyph, phase, Mode::Light)
+            self::key(&instance, glyph, phase, Mode::Light(Reference::LATIN))
         })
         .collect();
     let mut cache = SharedCache::open(dir.path()).unwrap();
@@ -638,7 +648,7 @@ fn a_publisher_counts_only_glyphs_the_freshest_file_lacks() {
     let (instance, file) = face();
     let keys: Vec<Key> = glyphs(&instance)[..60]
         .iter()
-        .map(|&g| key(&instance, g, 0, Mode::Light))
+        .map(|&g| key(&instance, g, 0, Mode::Light(Reference::LATIN)))
         .collect();
     let mut a = SharedCache::open(dir.path()).unwrap();
     a.begin_frame(Duration::ZERO);
@@ -657,7 +667,7 @@ fn a_publisher_counts_only_glyphs_the_freshest_file_lacks() {
     assert_eq!(b.publish(), 1);
     // Its file now holds 10 of the first process's 32: 22 are left, too few.
     assert_eq!(a.publish(), 0);
-    let strike = strike_key(&instance, &file, Mode::Light);
+    let strike = strike_key(&instance, &file, Mode::Light(Reference::LATIN));
     assert_eq!(a.strikes[&strike].inserted.len(), 22);
     assert!(a.find(&file, &keys[0]).unwrap().mapped());
 }
@@ -745,7 +755,7 @@ fn accepted(dir: &Path, key: &StrikeKey, file: &FaceFile, probe: &Key, bytes: &[
 fn ignores_truncated_oversized_wrong_key_and_malformed_strike_files() {
     let dir = TempDir::new("malformed");
     let (instance, file) = face();
-    let key = strike_key(&instance, &file, Mode::Light);
+    let key = strike_key(&instance, &file, Mode::Light(Reference::LATIN));
     let (bytes, keys) = valid_file(&instance, &key);
     let probe = &keys[3];
     let accept = |bytes: &[u8]| accepted(dir.path(), &key, &file, probe, bytes);
@@ -942,7 +952,7 @@ fn next(state: &mut u64) -> u64 {
 fn fuzzed_strike_files_are_ignored_or_read_within_bounds() {
     let dir = TempDir::new("fuzz");
     let (instance, file) = face();
-    let key = strike_key(&instance, &file, Mode::Light);
+    let key = strike_key(&instance, &file, Mode::Light(Reference::LATIN));
     let (bytes, keys) = valid_file(&instance, &key);
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
     let (mut refused, mut read) = (0, 0);
@@ -1108,7 +1118,7 @@ fn the_directory_limit_keeps_a_used_strike_over_an_unused_one_written_after_it()
         draw(
             &mut publisher,
             &file,
-            &key(&instance, glyph, 0, Mode::Light),
+            &key(&instance, glyph, 0, Mode::Light(Reference::LATIN)),
         );
     }
     assert_eq!(publisher.publish(), 1);

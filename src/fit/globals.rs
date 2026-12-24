@@ -1,20 +1,19 @@
-//! What fitting measures once: per face, the script of each glyph; per
-//! instance of it, for each script, when a glyph of it first needs them, its
-//! blue zones and standard stem height from its reference characters
-//! (`scripts`), as the FreeType auto-hinter's global analysis measures them
-//! ("Blue Zones": the median flat and round extrema of a zone's characters
-//! give its reference and overshoot), and each CFF Private DICT's validated
-//! alignment zones; and what it derives from those at a size.
+//! What fitting measures once for each instance of a face: for each script,
+//! when a glyph of its text first needs them, its blue zones and standard stem
+//! height from its reference characters (`scripts`), as the FreeType
+//! auto-hinter's global analysis measures them ("Blue Zones": the median flat
+//! and round extrema of a zone's characters give its reference and overshoot),
+//! and each CFF Private DICT's validated alignment zones; and what it derives
+//! from those at a size.
 
-use std::cmp::Reverse;
 use std::sync::OnceLock;
 
 use super::super::tables::cff::{MAX_BLUE_VALUES, MAX_OTHER_BLUES};
-use super::super::unicode::props;
+use super::super::unicode::props::{self, Script};
 use super::autofit;
 use super::blues::{self, Blues};
 use super::points::{Points, next, previous};
-use super::scripts::{self, SCRIPTS, Script};
+use super::scripts::{self, Characters, DIGITS, KHUTSURI, LATIN, REFERENCES};
 use super::{Scratch, round};
 
 /// A blue zone in font units: a top zone's overshoot lies at or above its
@@ -36,27 +35,40 @@ pub struct Style {
     pub reach: f32,
 }
 
-/// The script of a glyph of no analysed one, past every place among a
-/// face's.
-const NO_SCRIPT: u8 = u8::MAX;
+/// The characters whose heights and stems, measured in a face, fit a glyph
+/// that has no stem hints of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Reference(
+    /// Their place in [`REFERENCES`].
+    pub(super) u8,
+);
 
-/// The scripts that a face covers, for outline analysis.
-#[derive(Debug)]
-pub struct Scripts {
-    /// Their indices in [`SCRIPTS`].
-    covered: Vec<u8>,
-    /// Each glyph's script, by its place among those covered.
-    of_glyph: Vec<u8>,
-}
+/// Each script's place in [`REFERENCES`], by the script's number, and
+/// Latin's for one without.
+const PLACES: [u8; 256] = {
+    let (mut places, mut place) = ([LATIN; 256], 0);
+    while place < REFERENCES.len() {
+        let mut scripts = REFERENCES[place].scripts;
+        while let [script, rest @ ..] = scripts {
+            places[*script as usize] = place as u8;
+            scripts = rest;
+        }
+        place += 1;
+    }
+    places
+};
 
 /// A face instance's fitting metrics.
 #[derive(Debug, Default)]
 pub struct Globals {
     units_per_em: f32,
     blues: Vec<Blues>,
-    /// One for each script that the face covers, once one is asked for.
-    styles: OnceLock<Vec<OnceLock<Style>>>,
+    styles: Styles,
 }
+
+/// The styles measured so far: the first, and those after it.
+#[derive(Debug, Default)]
+struct Styles(OnceLock<Box<(Reference, Style, Styles)>>);
 
 /// A zone at a size. Its positions in font units run outward: up for a top
 /// zone, down for a bottom one.
@@ -162,83 +174,22 @@ impl ScaledStyle {
     }
 }
 
-/// The ISO 15924 code fitting reads `c`'s script as: its Script property,
-/// with Georgian's Asomtavruli and Nuskhuri as Khutsuri. O(1).
-fn script_code(c: char) -> [u8; 4] {
-    if matches!(u32::from(c), 0x10a0..=0x10cf | 0x2d00..=0x2d2f) {
-        return *b"Geok";
-    }
-    props::script_code(props::get(c).script)
-}
+impl Reference {
+    pub const LATIN: Reference = Reference(LATIN);
 
-/// The index in [`SCRIPTS`] of the script coded `code`. O(scripts).
-fn script_index(code: [u8; 4]) -> Option<u8> {
-    let mut scripts = (0..).zip(SCRIPTS);
-    let (index, _) = scripts.find(|(_, script)| script.codes.contains(&code))?;
-    Some(index)
-}
-
-impl Scripts {
-    /// The scripts of a face of `glyph_count` glyphs: `mappings` calls its
-    /// argument with characters and the glyphs the face's `cmap` maps them
-    /// to. A glyph takes the script of the first character of a listed
-    /// script `mappings` gives it, and a glyph of none the script most
-    /// glyphs take, of two the one listed first. O(n × c + g) for n mapped
-    /// characters, c ≤ 5 codes of each of the 54 scripts looked up where the
-    /// script changes, and g glyphs.
-    pub fn new(glyph_count: u16, mappings: impl FnOnce(&mut dyn FnMut(u32, u16))) -> Scripts {
-        let mut of_glyph = vec![NO_SCRIPT; usize::from(glyph_count)];
-        // Each script's index in the list, and how many glyphs take it.
-        let mut covered: Vec<(u8, u32)> = Vec::new();
-        let mut last: Option<([u8; 4], Option<usize>)> = None;
-        mappings(&mut |c, id| {
-            let Some(c) = char::from_u32(c) else {
-                return;
-            };
-            let Some(slot) = of_glyph.get_mut(usize::from(id)) else {
-                return;
-            };
-            if *slot != NO_SCRIPT {
-                return;
+    /// What fits a glyph of `c` in text of `script`: the script's own
+    /// characters; Khutsuri's for its letters, which Unicode counts as
+    /// Georgian; and Latin's for a script without any listed, for text of no
+    /// script, and for a character that every script uses, such as a digit or
+    /// a currency sign, which so looks alike beside each of them. O(1).
+    pub fn of(script: Script, c: char) -> Reference {
+        match (script, c, props::script_extensions(c)) {
+            (_, _, [Script::Common]) => Reference::LATIN,
+            (Script::Georgian, '\u{10a0}'..='\u{10cf}' | '\u{2d00}'..='\u{2d2f}', _) => {
+                Reference(KHUTSURI)
             }
-            let code = script_code(c);
-            let place = match last {
-                Some((last_code, place)) if last_code == code => place,
-                _ => {
-                    let place = script_index(code).map(|script| {
-                        let known = covered.iter().position(|&(index, _)| index == script);
-                        known.unwrap_or_else(|| {
-                            covered.push((script, 0));
-                            covered.len() - 1
-                        })
-                    });
-                    last = Some((code, place));
-                    place
-                }
-            };
-            if let Some(place) = place {
-                *slot = place as u8;
-                covered[place].1 += 1;
-            }
-        });
-        let main = (covered.iter().enumerate())
-            .max_by_key(|&(_, &(script, glyphs))| (glyphs, Reverse(script)));
-        if let Some((main, _)) = main {
-            for script in of_glyph.iter_mut().filter(|s| **s == NO_SCRIPT) {
-                *script = main as u8;
-            }
+            _ => Reference(PLACES[script as usize]),
         }
-        Scripts {
-            covered: covered.into_iter().map(|(script, _)| script).collect(),
-            of_glyph,
-        }
-    }
-
-    /// The place of `glyph`'s script among those the face covers, `None` for
-    /// a glyph of none. O(1).
-    pub fn of(&self, glyph: u16) -> Option<usize> {
-        let script = *self.of_glyph.get(usize::from(glyph))?;
-        (script != NO_SCRIPT).then_some(usize::from(script))
     }
 }
 
@@ -247,12 +198,12 @@ impl Globals {
     /// take: every script's style and every DICT's zones. O(1).
     pub fn most_bytes(fonts: usize) -> usize {
         const STYLES: usize = {
-            let (mut zones, mut script) = (0, 0);
-            while script < SCRIPTS.len() {
-                zones += SCRIPTS[script].zones.len();
-                script += 1;
+            let (mut zones, mut place) = (0, 0);
+            while place < REFERENCES.len() {
+                zones += REFERENCES[place].zones.len();
+                place += 1;
             }
-            SCRIPTS.len() * size_of::<OnceLock<Style>>() + zones * size_of::<Zone>()
+            REFERENCES.len() * size_of::<(Reference, Style, Styles)>() + zones * size_of::<Zone>()
         };
         const FONT: usize =
             size_of::<Blues>() + (MAX_BLUE_VALUES + MAX_OTHER_BLUES) / 2 * size_of::<blues::Zone>();
@@ -265,7 +216,7 @@ impl Globals {
         Globals {
             units_per_em: f32::from(units_per_em),
             blues,
-            styles: OnceLock::new(),
+            styles: Styles::default(),
         }
     }
 
@@ -273,30 +224,36 @@ impl Globals {
         self.units_per_em
     }
 
-    /// The style of the script at place `script` of the face's `scripts`,
-    /// no zones for `None`, measured with `scratch` on the first call: `load`
-    /// reads the points of a character's glyph in font units at the instance,
-    /// `false` without one.
-    /// O(1), and once a script O(Σ (l_r + p_r log p_r)) for each reference
-    /// character's load l_r and points p_r.
+    /// The style that `reference` gives, measured with `scratch` on the first
+    /// call, and without zones where the face has none of its characters:
+    /// `load` reads the points of a character's glyph in font units at the
+    /// instance, `false` without one. The digits stand in for Latin letters
+    /// that the face lacks. O(r) for r references measured, and once for each
+    /// O(Σ (l_c + p_c log p_c)) for its characters' loads l_c and points p_c.
     pub fn style(
         &self,
-        scripts: &Scripts,
-        script: Option<usize>,
+        reference: Reference,
         scratch: &mut Scratch,
         load: &mut dyn FnMut(char, &mut Points) -> bool,
     ) -> &Style {
-        static NONE: Style = Style {
-            zones: Vec::new(),
-            standard: None,
-            reach: 0.0,
+        let mut measured = |place: u8| {
+            let characters = &REFERENCES[usize::from(place)];
+            measure(characters, self.units_per_em, scratch, load)
         };
-        script.map_or(&NONE, |place| {
-            let covered = &scripts.covered;
-            let styles = (self.styles).get_or_init(|| vec![OnceLock::new(); covered.len()]);
-            let script = &SCRIPTS[usize::from(covered[place])];
-            styles[place].get_or_init(|| measure(script, self.units_per_em, scratch, load))
-        })
+        let mut styles = &self.styles;
+        loop {
+            let (of, style, rest) = &**styles.0.get_or_init(|| {
+                let mut style = measured(reference.0);
+                if reference == Reference::LATIN && style.zones.is_empty() {
+                    style = measured(DIGITS);
+                }
+                Box::new((reference, style, Styles::default()))
+            });
+            if *of == reference {
+                return style;
+            }
+            styles = rest;
+        }
     }
 
     /// The alignment zones of CFF Private DICT `font`, none past them.
@@ -318,33 +275,36 @@ fn median(values: &mut [f32]) -> Option<f32> {
     values.get(values.len() / 2).copied()
 }
 
-/// The zones and standard stem height of `script` in a face of
-/// `units_per_em`, each of its reference characters read once by `load`.
-/// O(Σ (l_r + p_r log p_r)) for each one's load l_r and points p_r.
+/// The zones and standard stem height that `characters` give in a face of
+/// `units_per_em`, each of them read once by `load`. O(Σ (l_c + p_c log p_c))
+/// for each one's load l_c and points p_c.
 fn measure(
-    script: &Script,
+    characters: &Characters,
     units_per_em: f32,
     scratch: &mut Scratch,
     load: &mut dyn FnMut(char, &mut Points) -> bool,
 ) -> Style {
-    let zones = script.zones.iter().flat_map(|zone| zone.characters.chars());
-    let mut characters: Vec<char> = script.standard.chars().chain(zones).collect();
-    characters.sort_unstable();
-    characters.dedup();
+    let Characters {
+        standard, zones, ..
+    } = characters;
+    let of_zones = zones.iter().flat_map(|zone| zone.characters.chars());
+    let mut all: Vec<char> = standard.chars().chain(of_zones).collect();
+    all.sort_unstable();
+    all.dedup();
     let Scratch {
         points, autofit, ..
     } = scratch;
     let mut heights = Vec::new();
     // Each zone's flat and round extrema.
-    let mut extrema = vec![(Vec::new(), Vec::new()); script.zones.len()];
-    for c in characters {
+    let mut extrema = vec![(Vec::new(), Vec::new()); zones.len()];
+    for c in all {
         if !load(c, points) || points.all.is_empty() {
             continue;
         }
-        if script.standard.contains(c) {
+        if standard.contains(c) {
             autofit::stem_heights(points, units_per_em, autofit, &mut heights);
         }
-        for (zone, (flats, rounds)) in script.zones.iter().zip(&mut extrema) {
+        for (zone, (flats, rounds)) in zones.iter().zip(&mut extrema) {
             for _ in zone.characters.matches(c) {
                 if let Some((y, round)) = extremum(points, zone.top, units_per_em) {
                     if round && !zone.flat_only {
@@ -372,11 +332,11 @@ fn measure(
         })
     };
     let mut style = Style {
-        zones: Vec::with_capacity(script.zones.len()),
+        zones: Vec::with_capacity(zones.len()),
         standard: median(&mut heights),
         reach: units_per_em / 40.0,
     };
-    let measured = script.zones.iter().zip(&mut extrema).filter_map(zone);
+    let measured = zones.iter().zip(&mut extrema).filter_map(zone);
     style.zones.extend(measured);
     style
 }
