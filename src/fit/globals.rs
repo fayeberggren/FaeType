@@ -269,15 +269,10 @@ impl Globals {
     }
 }
 
-/// The median of `values`, which it sorts. O(n log n).
-fn median(values: &mut [f32]) -> Option<f32> {
-    values.sort_by(f32::total_cmp);
-    values.get(values.len() / 2).copied()
-}
-
 /// The zones and standard stem height that `characters` give in a face of
-/// `units_per_em`, each of them read once by `load`. O(Σ (l_c + p_c log p_c))
-/// for each one's load l_c and points p_c.
+/// `units_per_em`, each of them read once by `load`: medians of what the
+/// characters measure. O(Σ (l_c + p_c log p_c)) for each one's load l_c and
+/// points p_c.
 fn measure(
     characters: &Characters,
     units_per_em: f32,
@@ -287,38 +282,46 @@ fn measure(
     let Characters {
         standard, zones, ..
     } = characters;
-    let of_zones = zones.iter().flat_map(|zone| zone.characters.chars());
-    let mut all: Vec<char> = standard.chars().chain(of_zones).collect();
-    all.sort_unstable();
-    all.dedup();
+    // Each use of a character: 0 for the standard stem, or a zone's number
+    // from 1 on.
+    let of_zone = |(at, zone): (u8, &'static scripts::Zone)| {
+        let characters = zone.characters.chars();
+        characters.map(move |c| (c, at))
+    };
+    let of_zones = (1..).zip(*zones).flat_map(of_zone);
+    let mut uses: Vec<(char, u8)> = standard.chars().map(|c| (c, 0)).collect();
+    uses.extend(of_zones);
+    uses.sort_unstable();
     let Scratch {
         points, autofit, ..
     } = scratch;
-    let mut heights = Vec::new();
-    // Each zone's flat and round extrema.
-    let mut extrema = vec![(Vec::new(), Vec::new()); zones.len()];
-    for c in all {
-        if !load(c, points) || points.all.is_empty() {
+    // The extrema: each one's zone, whether it is round, and its y.
+    let (mut heights, mut extrema) = (Vec::new(), Vec::with_capacity(uses.len()));
+    for uses in uses.chunk_by(|a, b| a.0 == b.0) {
+        if !load(uses[0].0, points) || points.all.is_empty() {
             continue;
         }
-        if standard.contains(c) {
-            autofit::stem_heights(points, units_per_em, autofit, &mut heights);
-        }
-        for (zone, (flats, rounds)) in zones.iter().zip(&mut extrema) {
-            for _ in zone.characters.matches(c) {
-                if let Some((y, round)) = extremum(points, zone.top, units_per_em) {
-                    if round && !zone.flat_only {
-                        rounds.push(y);
-                    } else if !round {
-                        flats.push(y);
-                    }
-                }
+        for &(_, at) in uses {
+            if at == 0 {
+                autofit::stem_heights(points, units_per_em, autofit, &mut heights);
+            } else if let Some((y, round)) =
+                extremum(points, zones[usize::from(at) - 1].top, units_per_em)
+            {
+                extrema.push((at, round, y));
             }
         }
     }
     heights.retain(|&height| height > 0.0);
-    let zone = |(zone, (flats, rounds)): (&scripts::Zone, &mut (Vec<f32>, Vec<f32>))| {
-        let (flat, round) = (median(flats), median(rounds));
+    heights.sort_unstable_by(f32::total_cmp);
+    extrema.sort_unstable_by(|a, b| a.2.total_cmp(&b.2));
+    let median = |at: u8, round: bool| {
+        let mut own = extrema.iter().filter(|e| (e.0, e.1) == (at, round));
+        let middle = own.clone().count() / 2;
+        own.nth(middle).map(|e| e.2)
+    };
+    let zone = |(at, zone): (u8, &scripts::Zone)| {
+        let flat = median(at, false);
+        let round = median(at, true).filter(|_| !zone.flat_only);
         let reference = flat.or(round)?;
         let overshoot = round.unwrap_or(reference);
         Some(Zone {
@@ -333,11 +336,10 @@ fn measure(
     };
     let mut style = Style {
         zones: Vec::with_capacity(zones.len()),
-        standard: median(&mut heights),
+        standard: heights.get(heights.len() / 2).copied(),
         reach: units_per_em / 40.0,
     };
-    let measured = zones.iter().zip(&mut extrema).filter_map(zone);
-    style.zones.extend(measured);
+    style.zones.extend((1..).zip(*zones).filter_map(zone));
     style
 }
 
@@ -346,7 +348,7 @@ fn measure(
 /// whose neighbours before and after are both control points. O(p).
 fn extremum(points: &Points, top: bool, units_per_em: f32) -> Option<(f32, bool)> {
     let sign = if top { 1.0 } else { -1.0 };
-    let on = on_curve_extremum(points, sign, units_per_em);
+    let on = on_curve_extremum(points, top, units_per_em);
     let mut inside: Option<f32> = None;
     points.extrema(|extremum| {
         if inside.is_none_or(|best| sign * extremum.y > sign * best) {
@@ -361,21 +363,13 @@ fn extremum(points: &Points, top: bool, units_per_em: f32) -> Option<(f32, bool)
     }
 }
 
-/// [`extremum`] among the on-curve points, `sign` 1 for the highest and −1
-/// for the lowest. O(p).
-fn on_curve_extremum(points: &Points, sign: f32, units_per_em: f32) -> Option<(f32, bool)> {
-    let all = &points.all;
-    let mut best: Option<(usize, usize)> = None;
-    for (contour_index, contour) in points.contours.iter().enumerate() {
-        for point in contour.clone() {
-            if all[point].on && best.is_none_or(|(_, b)| sign * all[point].y > sign * all[b].y) {
-                best = Some((contour_index, point));
-            }
-        }
-    }
-    let (contour_index, point) = best?;
-    let contour = &points.contours[contour_index];
-    let y = all[point].y;
+/// [`extremum`] among the on-curve points, at the first of those as far out.
+/// O(p).
+fn on_curve_extremum(points: &Points, top: bool, units_per_em: f32) -> Option<(f32, bool)> {
+    let (all, (low, high)) = (&points.all, points.y_bounds(&[])?);
+    let y = if top { high } else { low };
+    let point = all.iter().position(|point| point.on && point.y == y)?;
+    let contour = points.contours.iter().find(|of| of.contains(&point))?;
     let tolerance = units_per_em / 512.0;
     let at = |p: usize| all[p].on && (all[p].y - y).abs() <= tolerance;
     let (mut first, mut last) = (point, point);
