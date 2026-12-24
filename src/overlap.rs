@@ -1,440 +1,308 @@
-//! The overlap test (`docs/design.md`, Overlapping contours): whether
-//! an outline's flattened contours make accumulation count area twice, so
-//! its atlas entry must be supersampled.
+//! What closed polygons fill together, as lines that enclose it once
+//! (`docs/design.md`, Overlapping contours).
 //!
-//! Accumulation is exact when the winding number over the outline takes
-//! only 0 and one sign s. On the entry's own 24.8 polygons, with exact
-//! integer arithmetic, the test takes each contour's edges, from each point
-//! to the next and from the last back to the first, leaving out those of no
-//! length, and with them contours of a single place. The outline overlaps
-//! when
+//! Accumulation is exact where the winding number takes only 0 and one
+//! sign. The union makes that hold: it finds the winding on both sides of
+//! every line, keeps the lines with the filled side on one side alone, and
+//! cuts a line where that changes.
 //!
-//! - two edges share a point, crossing, touching, or lying on each other,
-//!   other than the one point where one ends and the next begins; or
-//! - without such a point, the windings just inside the contours, each then
-//!   a simple polygon apart from the others, are not all 0 or one sign s.
+//! **Chains.** A contour goes down and up in turn, so it falls into *chains*,
+//! runs of edges none of which goes the other way; a level edge goes with
+//! those before it. Chains start and end in twos, where the contour turns. A
+//! line sweeps down over the outline and holds the chains it crosses in
+//! order, each with the winding left of it (Bentley and Ottmann). Chains
+//! change places where they cross, and only neighbours cross next, so a
+//! chain is looked at against a new neighbour alone, as far down as the two
+//! go on.
 //!
-//! A horizontal line that sweeps over the outline from its least y to its
-//! greatest finds out (Shamos and Hoey). Left and right are as seen with y
-//! up.
+//! **Clean outlines.** Most outlines are their own union, which a simpler
+//! sweep tells for less (`Chains::are_clean`), so it comes first.
 //!
-//! **Chains.** The line meets points in order of y, then of x, so every
-//! edge climbs from its lower end to its upper one, a level one too. Each
-//! contour falls into chains, its runs of edges between a lowest and a
-//! highest point, and the line crosses a chain in one place at a time.
-//! While no two edges share a point, the order of the chains on the line
-//! changes only at the contours' extrema: at a lowest point two chains
-//! start, side by side, and at a highest two end. These alone are the
-//! sweep's events.
+//! **Strips.** Points have whole coordinates, so between two whole heights
+//! nothing begins or ends. In the strip below a height the chains are
+//! ordered by where they cross its middle, then by number. Everything
+//! happens at whole heights, and the windings left there follow from each
+//! other, so the result's lines add up to a whole winding in every row: a
+//! line that is cut moves by up to half a unit, but no row is left open.
 //!
-//! **Windings.** The winding is 0 left of every chain, and across each it
-//! changes by 1: up where the contour falls, down where it rises. So it
-//! stays 0 or one sign exactly when chains that fall and chains that rise
-//! alternate along the line, the leftmost always of the same kind. Chains
-//! of that kind are the *openers*, the others the closers. Two chains that
-//! start or end together are one of each.
+//! **Order.** Which of two edges lies left is the sign of a sum of
+//! products of whole numbers, never a comparison of rounded positions: edges
+//! on one line stay in the order of their numbers from strip to strip.
 //!
-//! **Shared points.** Up to the lowest point that two edges share, the
-//! chains on the line are in order, so of those that pass through that
-//! point from below, any two next to each other are neighbours. The sweep
-//! finds the point in one of three ways:
+//! **Level edges** bound no strip. The result has those within a chain, and
+//! of the others where the filled area ends some and some not: they add no
+//! area.
 //!
-//! - Neighbours are tested against each other from the event that makes
-//!   them neighbours to the one that parts them: each point of the one must
-//!   lie on its own side of the other's edge at that height, and points at
-//!   one place are shared. A chain's points are thus tested once for each
-//!   side of it. Two edges that fold back at a highest point are neighbours
-//!   that share points below it.
-//! - Two chains that start are placed by a search. It goes down a tree of
-//!   the openers, and then to the closer between the two openers it ends
-//!   between, comparing their lowest point with each. The two chains it
-//!   comes between are among those, and so is one that passes through it.
-//!   Two edges that fold back at a lowest point start in one direction,
-//!   which is tested first.
-//! - Two extrema at one place are events next to each other in order.
-//!
-//! Two chains that end together are neighbours, unless another came
-//! between them, which can leave only through a point shared with one.
-//!
-//! A shared point spoils the order above it, and events may come before the
-//! test that finds it. They cannot hide it, as each two neighbours are
-//! tested over all the time they were neighbours before they part. In any
-//! order the chains alternate, and every index the sweep follows stays
-//! within its chain.
-//!
-//! **The tree** is a relaxed AVL tree, which insertions balance and
-//! removals leave alone (Sen, Tarjan, and Kim, *Deletion Without
-//! Rebalancing in Binary Search Trees*, 2016,
-//! <https://doi.org/10.1145/2903142>). Each opener in it has a rank,
-//! greater than its children's, where a missing child's is −1. The greatest
-//! rank grows in insertions alone, and reaches r only once φʳ or more were
-//! made, φ = (1 + √5) / 2: so whatever order an outline asks for, after i
-//! insertions the tree is at most 1 + log_φ i openers high.
+//! **Lanes.** The chains in order are a list. A search goes along it from
+//! the left, and raises every so many chains it passes onto a lane above, on
+//! which later ones overtake; and as many of those onto the next. An outline
+//! of a letter has no lane.
 
-use super::flatten::Polygons;
+use crate::flatten::Polygons;
+use crate::raster::{FillRule, MAX_EXTENT};
+use chains::{Chains, NONE, Turn};
+use std::cmp::{Ordering, Reverse};
+use std::collections::BinaryHeap;
+
+mod chains;
+mod sweep;
+
+pub use sweep::Sweep;
 
 type P = [i32; 2];
 
-/// No chain: what lies beyond the outermost chains on the line, and where
-/// an opener lacks a child. The root is its left child.
-const NONE: u32 = 0;
+/// The pairs of edges that one look at two neighbours compares at most.
+/// Without it, a chain of many edges would be looked at to its end for each
+/// neighbour.
+const REACH: u64 = 32;
 
-/// The sides of a chain, as indices.
+/// The chains of the list or of a lane that a search passes for each that
+/// it raises.
+const SPAN: usize = 16;
+
+/// The work past which a [`Union`] gives its memory back, about 200 kB: ten
+/// times what a CJK letter takes.
+const KEPT: u64 = 1 << 12;
+
+/// What the union of an outline's contours is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Answer {
+    /// The outline itself: its windings are 0 and one of ±1. Where it is not
+    /// plain that they are, the answer may be lines all the same.
+    #[default]
+    Clean,
+    /// The lines of [`Union::outline`].
+    Lines,
+    /// Not found within the limit.
+    TooDear,
+}
+
 const LEFT: usize = 0;
 const RIGHT: usize = 1;
 
-/// The most points of an outline whose buffers stay with a [`Sweep`], about
-/// 140 kB: at 64 px, 3 glyphs in 10.000 have more, and a hostile one may
-/// have 2²¹.
-const KEPT: usize = 1 << 10;
+/// The neighbours on a lane of a chain that is not there.
+const OFF: [u32; 2] = [u32::MAX; 2];
 
-/// The point `[x, y]` as one number, which grows with y, then with x. O(1).
-#[inline(always)]
-fn key([x, y]: P) -> i64 {
-    i64::from(y) << 32 | i64::from(x as u32 ^ 1 << 31)
-}
-
-/// The cross product of `b − a` and `c − a`, of [`key`]s: positive when
-/// `c` lies to the left of the line from `a` to `b`. Exact for 24.8
-/// coordinates. O(1).
-#[inline(always)]
-fn side(a: i64, b: i64, c: i64) -> i64 {
-    // The difference of two keys is that of their x + 2³² that of their y,
-    // and the terms of 2³² cancel.
-    let rise = |p: i64| (p >> 32) - (a >> 32);
-    let term = |p: i64, q: i64| p.wrapping_sub(a).wrapping_mul(rise(q));
-    term(b, c).wrapping_sub(term(c, b))
-}
-
-/// Where the points from `at` on stop rising, or falling. O(r) for r of
-/// them.
-#[inline(always)]
-fn run<const RISING: bool>(points: &[i64], at: usize) -> usize {
-    let turns = |(a, b): (&i64, &i64)| if RISING { a > b } else { a < b };
-    let mut edges = points[at..].iter().zip(&points[at + 1..]);
-    let last = points.len() - 1 - at;
-    at + edges.position(turns).unwrap_or(last)
-}
-
-/// What to add to a point's index for the next one up `chain`. O(1).
-#[inline(always)]
-fn up(chain: u32) -> u32 {
-    (chain % 2 * 2).wrapping_sub(1)
-}
-
-/// A run of a contour's edges between a lowest point and a highest. Chains
-/// 2j and 2j + 1, from j = 1 on, are the two that start at one lowest
-/// point: the contour falls along the even one and rises along the odd one.
-/// Chain 0 is [`NONE`], and 1 is not used.
+/// A chain in the sweep.
 #[derive(Clone, Copy, Debug, Default)]
 struct Chain {
-    /// The chains beside it on the line.
+    /// The edge that the sweep is on, or one above it, its upper end first.
+    edge: [P; 2],
+    /// Among the points, its lower end, and the last of the chain.
+    at: u32,
+    last: u32,
     beside: [u32; 2],
-    /// The upper end of the edge up to which the neighbour on each side
-    /// has been tested.
-    tested: [u32; 2],
-    /// The upper end of the edge that a search last compared, or its
-    /// second place until one has.
-    found: u32,
-    /// Where it hangs in the tree while it is an opener on the line.
-    parent: u32,
-    child: [u32; 2],
-    /// Greater there than its children's, where a missing one's is −1.
-    rank: i32,
+    /// The winding left of it.
+    winding: i32,
+    /// The last chain right of it that it was looked at against, and the
+    /// height at which it is to be compared with that.
+    seen: u32,
+    due: i32,
+    /// The next of the chains touched, a ring through [`NONE`], or
+    /// [`UNTOUCHED`].
+    touched: u32,
+    /// Of what is not written yet, the first point but one, and instead of
+    /// the one above it a point of [`Union::cuts`], or 0.
+    rest: u32,
+    cut: u32,
+    /// What crossing it from left to right adds to the winding: 1 where the
+    /// contour falls, −1 where it rises.
+    step: i16,
+    /// What that adds to the winding of the result, or [`NEW`].
+    weight: i16,
 }
 
-/// An extremum of a contour, and the two chains that start or end there,
-/// in the order of the contour: the falling one first where they start, the
-/// rising one where they end.
-#[derive(Debug)]
-struct Event {
-    at: i64,
-    chains: [u32; 2],
-}
+const UNTOUCHED: u32 = u32::MAX;
 
-/// The overlap test, and the buffers it reuses.
+/// The weight of a chain that has none yet.
+const NEW: i16 = 2;
+
+/// No event, below all others.
+const LAST: u64 = u64::MAX;
+
+/// Finds unions, with the memory it reuses.
 #[derive(Debug, Default)]
-pub struct Sweep {
-    /// Each contour's points in turn as [`key`]s, from a highest one round
-    /// to it again.
-    points: Vec<i64>,
+pub struct Union {
+    /// The lines of the last [`Answer::Lines`]: polylines, open, whose signed
+    /// areas add up to what the polygons fill once. A point may repeat.
+    pub outline: Polygons,
+    /// The polygons' own.
+    whole: Chains,
+    /// The first is [`NONE`].
     chains: Vec<Chain>,
-    events: Vec<Event>,
-    /// The parity of the openers' numbers, once a chain has started.
-    outer: Option<u32>,
+    /// Where chains were cut. The first is none.
+    cuts: Vec<P>,
+    /// By [`key`]: chains that are due.
+    meetings: BinaryHeap<Reverse<u64>>,
+    /// The neighbours of each chain, lane above lane.
+    lanes: Vec<Vec<[u32; 2]>>,
+    /// Every chain whose winding does not follow from the one left of it.
+    loose: Vec<u32>,
+    /// Chains being put in order.
+    run: Vec<u32>,
     work: u64,
 }
 
-impl Sweep {
-    /// Whether the contours of `outline`, of fewer than 2³⁰ points, overlap,
-    /// true too once the test's work passes `limit`, where it stops; and
-    /// the work it took. A unit is a point or a contour, a quarter of an
-    /// extremum, an opener that a search compares, or a step that
-    /// balances the tree. O(n + k log k) for n points, k of them extrema of
-    /// their contours.
-    pub fn overlaps(&mut self, outline: &Polygons, limit: u64) -> (bool, u64) {
-        self.points.clear();
-        self.events.clear();
+/// A number that grows with the height `y`, then with `rest`. O(1).
+#[inline(always)]
+fn key(y: i32, rest: u32) -> u64 {
+    u64::from(y as u32 ^ 1 << 31) << 32 | u64::from(rest)
+}
+
+/// The height of a [`key`]. O(1).
+#[inline(always)]
+fn height(key: u64) -> i32 {
+    (key >> 32) as i32 ^ i32::MIN
+}
+
+impl Union {
+    /// What `polygons` fill under `rule`, each ending in its first point,
+    /// without a line longer than [`MAX_EXTENT`]
+    /// ([`cut`](crate::raster::cut)), of fewer than 2³⁰ points together;
+    /// and the work it took to find out, which stops soon after it passes
+    /// `limit`, and does not start where the points alone pass it. A unit is
+    /// a point, a chain that a search passes, a pair of edges that a look at
+    /// two neighbours compares, a chain put in order, or a winding changed.
+    ///
+    /// O((n + x) log n) for n points and x crossings of the lines through
+    /// them, k lines that cross at one place counting as k. O(n + x) memory,
+    /// and as much again for the chains of each lane, at most one for each
+    /// power of 16 up to n; given back after an outline that takes much more
+    /// of it than a letter.
+    pub fn lines(&mut self, polygons: &Polygons, rule: FillRule, limit: u64) -> (Answer, u64) {
+        if self.outline.points.capacity() as u64 > KEPT {
+            self.outline = Polygons::default();
+        }
+        self.outline.clear();
+        self.work = polygons.points.len() as u64;
+        if self.work > limit {
+            return (Answer::TooDear, 0);
+        }
+        self.whole.lay(polygons);
+        let answer = if self.whole.are_clean() {
+            Answer::Clean
+        } else if self.sweep(rule, limit) {
+            Answer::Lines
+        } else {
+            Answer::TooDear
+        };
+        let work = self.work;
+        if work > KEPT {
+            *self = Union {
+                outline: std::mem::take(&mut self.outline),
+                ..Union::default()
+            };
+        }
+        (answer, work)
+    }
+
+    /// Readies all chains to be swept. O(c) for c chains.
+    fn begin(&mut self) {
+        let points = &self.whole.points;
         self.chains.clear();
-        // `NONE`, and the one not used.
+        // Right of all others.
         self.chains.push(Chain {
-            rank: -1,
+            edge: [[i32::MAX; 2]; 2],
             ..Chain::default()
         });
-        self.chains.push(Chain::default());
-        self.outer = None;
-        for contour in outline.contours() {
-            self.lay(contour);
-        }
-        let mut events = std::mem::take(&mut self.events);
-        self.work = (outline.points.len() + outline.ends.len() + 4 * events.len()) as u64;
-        let overlap = self.sweep(&mut events, limit);
-        self.events = events;
-        let work = self.work;
-        if outline.points.len() > KEPT {
-            *self = Sweep::default();
-        }
-        (overlap, work)
-    }
-
-    /// Lays out `contour`'s chains and extrema. Points that repeat the one
-    /// before them stay inside a chain, or past its highest place, where no
-    /// test takes them for an edge. O(n) for n points.
-    fn lay(&mut self, contour: &[P]) {
-        let Some(&first) = contour.first() else {
-            return;
-        };
-        let base = self.points.len();
-        self.points.extend(contour.iter().map(|&point| key(point)));
-        self.points.push(key(first));
-        // Climb to a highest point, on from the first or else back from it.
-        let mut high = run::<true>(&self.points, base);
-        if self.points[high] == self.points[base] {
-            high = self.points.len() - 1;
-            while high > base && self.points[high - 1] >= self.points[high] {
-                high -= 1;
-            }
-        }
-        self.points.extend_from_within(base + 1..=high);
-        let points = &self.points[..];
-        let first = self.chains.len() as u32;
-        while high + 1 < points.len() {
-            let low = run::<false>(points, high);
-            if low + 1 == points.len() {
-                // All its points lie at one place.
-                return;
-            }
-            high = run::<true>(points, low);
-            let mut second = low - 1;
-            while points[second] == points[low] {
-                second -= 1;
-            }
-            let falling = self.chains.len() as u32;
-            let chain = |second| Chain {
-                tested: [second; 2],
-                found: second,
+        self.chains
+            .extend(self.whole.chains[1..].iter().map(|c| Chain {
+                edge: [points[c.top as usize], points[c.top as usize + 1]],
+                at: c.top + 1,
+                last: c.last,
+                touched: UNTOUCHED,
+                rest: c.top + 1,
+                step: c.step as i16,
+                weight: NEW,
                 ..Chain::default()
-            };
-            self.chains
-                .extend([chain(second as u32), chain(low as u32 + 1)]);
-            let next = if high + 1 < points.len() {
-                falling + 2
-            } else {
-                first
-            };
-            self.events.extend([
-                Event {
-                    at: points[low],
-                    chains: [falling, falling + 1],
-                },
-                Event {
-                    at: points[high],
-                    chains: [falling + 1, next],
-                },
-            ]);
-        }
+            }));
+        self.cuts.clear();
+        self.cuts.push([0; 2]);
+        self.meetings.clear();
+        self.lanes.clear();
+        self.loose.clear();
     }
 
-    /// Takes `events` in order: true once one shows an overlap or the work
-    /// passes `limit`. O(k log k) for k events, and O(1) amortised for each
-    /// point.
-    fn sweep(&mut self, events: &mut [Event], limit: u64) -> bool {
-        events.sort_unstable_by_key(|event| event.at);
-        let mut last = i64::MIN;
-        for event in events {
-            let overlap = if event.chains[0] % 2 == 0 {
-                self.start(event)
-            } else {
-                self.end(event)
-            };
-            if overlap || last == event.at || self.work > limit {
-                return true;
+    /// Takes the events from the top down, and what follows from them; false
+    /// past `limit`. O(as for [`Union::lines`]).
+    fn sweep(&mut self, rule: FillRule, limit: u64) -> bool {
+        self.begin();
+        let mut events = 0;
+        loop {
+            let mut event = self.event(events);
+            let meeting = self.meetings.peek().map_or(LAST, |meeting| meeting.0);
+            let first = event.min(meeting);
+            if first == LAST {
+                break;
             }
-            last = event.at;
+            if self.work > limit {
+                return false;
+            }
+            let y = height(first);
+            while event < key(y, (Turn::Start as u32) << 30) {
+                match self.whole.turn(event) {
+                    (_, Turn::On, [a, b]) => self.go_on(a, b),
+                    (.., [a, b]) => self.end(a, b),
+                }
+                events += 1;
+                event = self.event(events);
+            }
+            if height(meeting) == y {
+                self.meet(y);
+            }
+            if event != LAST && height(event) == y {
+                // Chains go in between others that are in order.
+                let mut chain = self.chains[NONE as usize].touched;
+                while chain != NONE {
+                    self.compare(chain, y);
+                    chain = self.chains[chain as usize].touched;
+                }
+                while event != LAST && height(event) == y {
+                    let (.., [a, b]) = self.whole.turn(event);
+                    self.start(a, b, y);
+                    events += 1;
+                    event = self.event(events);
+                }
+            }
+            if !self.loose.is_empty() {
+                self.settle(y);
+            }
+            loop {
+                let chain = self.chains[NONE as usize].touched;
+                if chain == NONE {
+                    break;
+                }
+                let c = &mut self.chains[chain as usize];
+                let after = std::mem::replace(&mut c.touched, UNTOUCHED);
+                let (old, new) = (c.weight, weight(rule, c.winding, c.step));
+                if old != new && old != NEW {
+                    self.split(chain, y);
+                }
+                self.chains[chain as usize].weight = new;
+                self.chains[NONE as usize].touched = after;
+                self.look(chain, y);
+            }
         }
-        false
+        for chain in 1..self.chains.len() as u32 {
+            self.write(chain, self.chains[chain as usize].last + 1, None);
+        }
+        true
     }
 
-    /// Starts the two chains of a lowest point: true when they start in one
-    /// direction, a chain passes through the point, the two chains around
-    /// it meet up to there, or the chains no longer alternate. O(log k)
-    /// amortised for k chains, and O(1) amortised for each edge it passes.
-    fn start(&mut self, event: &Event) -> bool {
-        let Event { at, chains } = *event;
-        let [falling, rising] =
-            chains.map(|chain| self.points[self.chains[chain as usize].found as usize]);
-        let turn = side(at, falling, rising);
-        if turn == 0 {
-            return true;
-        }
-        let pair = if turn > 0 {
-            [chains[1], chains[0]]
-        } else {
-            chains
-        };
-        let mut around = [NONE; 2];
-        let (mut parent, mut way) = (NONE, LEFT);
-        let mut node = self.chains[NONE as usize].child[LEFT];
-        while node != NONE {
-            let turn = self.turn(node, at);
-            if turn == 0 {
-                return true;
-            }
-            way = if turn > 0 { LEFT } else { RIGHT };
-            around[1 - way] = node;
-            (parent, node) = (node, self.chains[node as usize].child[way]);
-            self.work += 1;
-        }
-        let outer = *self.outer.get_or_insert(pair[LEFT] % 2);
-        let mut opens = outer;
-        if around[LEFT] != NONE {
-            // One closer lies between the two openers.
-            let closer = self.chains[around[LEFT] as usize].beside[RIGHT];
-            let turn = self.turn(closer, at);
-            if turn == 0 {
-                return true;
-            }
-            if turn > 0 {
-                around[RIGHT] = closer;
-                opens = 1 - outer;
-            } else {
-                around[LEFT] = closer;
-            }
-        }
-        if pair[LEFT] % 2 != opens || self.meet(around, at) {
-            return true;
-        }
-        // Their new neighbours start here.
-        for side in [LEFT, RIGHT] {
-            let chain = &mut self.chains[around[side] as usize];
-            chain.tested[1 - side] = chain.found;
-        }
-        self.link(around[LEFT], pair[LEFT]);
-        self.link(pair[LEFT], pair[RIGHT]);
-        self.link(pair[RIGHT], around[RIGHT]);
-        let opener = pair[usize::from(opens != outer)];
-        self.hang(parent, way, opener);
-        self.balance(opener);
-        false
-    }
-
-    /// The side of `chain`, one on the line, that the point `at` on the
-    /// line lies on: positive left of it, 0 on it. O(1) amortised for each
-    /// edge it passes.
+    /// The event number `at`, or none. O(1).
     #[inline(always)]
-    fn turn(&mut self, chain: u32, at: i64) -> i64 {
-        let (found, up) = (&mut self.chains[chain as usize].found, up(chain));
-        let mut high = *found;
-        while self.points[high as usize] < at {
-            high = high.wrapping_add(up);
-        }
-        *found = high;
-        let low = high.wrapping_sub(up);
-        side(self.points[low as usize], self.points[high as usize], at)
+    fn event(&self, at: usize) -> u64 {
+        self.whole.events.get(at).copied().unwrap_or(LAST)
     }
 
-    /// Ends the two chains of a highest point: true when they are not
-    /// neighbours, or one of them meets a neighbour up to there. O(1)
-    /// amortised for each edge it passes.
-    fn end(&mut self, event: &Event) -> bool {
-        let Event {
-            at,
-            chains: [one, other],
-        } = *event;
-        let beside = |chain: u32| self.chains[chain as usize].beside;
-        let pair = if beside(one)[RIGHT] == other {
-            [one, other]
-        } else if beside(one)[LEFT] == other {
-            [other, one]
-        } else {
-            return true;
-        };
-        let around = [beside(pair[LEFT])[LEFT], beside(pair[RIGHT])[RIGHT]];
-        let opener = if Some(one % 2) == self.outer {
-            one
-        } else {
-            other
-        };
-        let next = beside(beside(opener)[RIGHT])[RIGHT];
-        // The two may share the point they end in, and none before it.
-        if self.meet([around[LEFT], pair[LEFT]], at)
-            || self.meet(pair, at - 1)
-            || self.meet([pair[RIGHT], around[RIGHT]], at)
-        {
-            return true;
-        }
-        self.link(around[LEFT], around[RIGHT]);
-        self.remove(opener, next);
-        false
-    }
-
-    /// Whether `left` and `right`, neighbours or [`NONE`], share a point,
-    /// or have changed places, from where they were last tested up to the
-    /// first point of either at or above `until`. A point above `until`
-    /// where both have one is left to the next call. O(1) amortised for
-    /// each edge it passes.
+    /// Has a chain weighed at this height, and looked at against the one
+    /// right of it. O(1).
     #[inline(always)]
-    fn meet(&mut self, [left, right]: [u32; 2], until: i64) -> bool {
-        if left == NONE || right == NONE {
-            return false;
+    fn touch(&mut self, chain: u32) {
+        if self.chains[chain as usize].touched == UNTOUCHED {
+            let first = std::mem::replace(&mut self.chains[NONE as usize].touched, chain);
+            self.chains[chain as usize].touched = first;
         }
-        let points = &self.points[..];
-        // Of two neighbours one falls and one rises, so what goes up the
-        // one goes down the other.
-        let up = up(left);
-        let mut l = self.chains[left as usize].tested[RIGHT];
-        let mut r = self.chains[right as usize].tested[LEFT];
-        let (mut low_l, mut high_l) = (points[l.wrapping_sub(up) as usize], points[l as usize]);
-        let (mut low_r, mut high_r) = (points[r.wrapping_add(up) as usize], points[r as usize]);
-        // A point beside both ends of an edge needs no cross product.
-        let met = loop {
-            if high_l < high_r {
-                let least = (low_r as u32).min(high_r as u32);
-                if high_l as u32 >= least && side(low_r, high_r, high_l) <= 0 {
-                    break true;
-                }
-                if high_l >= until {
-                    break false;
-                }
-                l = l.wrapping_add(up);
-                (low_l, high_l) = (high_l, points[l as usize]);
-            } else if high_r < high_l {
-                let most = (low_l as u32).max(high_l as u32);
-                if high_r as u32 <= most && side(low_l, high_l, high_r) >= 0 {
-                    break true;
-                }
-                if high_r >= until {
-                    break false;
-                }
-                r = r.wrapping_sub(up);
-                (low_r, high_r) = (high_r, points[r as usize]);
-            } else {
-                break high_l <= until;
-            }
-        };
-        self.chains[left as usize].tested[RIGHT] = l;
-        self.chains[right as usize].tested[LEFT] = r;
-        met
     }
 
     /// Makes `left` and `right` neighbours. O(1).
@@ -444,828 +312,500 @@ impl Sweep {
         self.chains[right as usize].beside[LEFT] = left;
     }
 
-    /// Hangs the opener `child` on `side` of `parent`. O(1).
+    /// Takes `chain` out from between its neighbours, and gives them. O(1).
     #[inline(always)]
-    fn hang(&mut self, parent: u32, side: usize, child: u32) {
-        self.chains[parent as usize].child[side] = child;
-        self.chains[child as usize].parent = parent;
+    fn leave(&mut self, chain: u32) -> [u32; 2] {
+        let [left, right] = std::mem::take(&mut self.chains[chain as usize].beside);
+        self.link(left, right);
+        [left, right]
     }
 
-    /// The side of its parent that `opener` hangs on. O(1).
+    /// Has the chain `b` go on where `a` ends. O(1) amortised.
+    #[inline(never)]
+    fn go_on(&mut self, a: u32, b: u32) {
+        let Chain {
+            beside: [left, right],
+            winding,
+            ..
+        } = self.chains[a as usize];
+        self.link(left, b);
+        self.link(b, right);
+        self.chains[a as usize].beside = [NONE; 2];
+        self.chains[b as usize].winding = winding;
+        self.touch(left);
+        self.touch(b);
+        // `a` may have been loose.
+        self.loosen(b);
+        self.lower(a);
+    }
+
+    /// Takes out two chains that end at one point. O(1), amortised over the
+    /// searches that raised them.
+    #[inline(never)]
+    fn end(&mut self, a: u32, b: u32) {
+        // Where they are neighbours, the one's is the other until that goes.
+        let gaps = [self.leave(a), self.leave(b)];
+        for [left, right] in gaps {
+            if left != b {
+                self.touch(left);
+            }
+            self.loosen(right);
+        }
+        self.lower(a);
+        self.lower(b);
+    }
+
+    /// Puts in two chains that start at one point. As [`Union::find`].
+    #[inline(never)]
+    fn start(&mut self, mut a: u32, mut b: u32, y: i32) {
+        self.fall(a, y);
+        self.fall(b, y);
+        if !self.before(a, b, y) {
+            (a, b) = (b, a);
+        }
+        let left = self.find(a, y);
+        let right = self.chains[left as usize].beside[RIGHT];
+        // Most often nothing lies between the two.
+        if self.before(b, right, y) {
+            self.enter([a, b], left);
+        } else {
+            self.enter([a], left);
+            let left = self.find(b, y);
+            let after = self.enter([b], left);
+            self.loosen(right);
+            self.loosen(after);
+        }
+    }
+
+    /// Puts `chains` in right of `left`, and gives what then lies right of
+    /// them. O(c) for c chains.
     #[inline(always)]
-    fn way(&self, opener: u32) -> usize {
-        let parent = self.chains[opener as usize].parent;
-        usize::from(self.chains[parent as usize].child[RIGHT] == opener)
+    fn enter(&mut self, chains: impl IntoIterator<Item = u32>, left: u32) -> u32 {
+        self.touch(left);
+        let l = &self.chains[left as usize];
+        let right = l.beside[RIGHT];
+        let mut winding = l.winding.wrapping_add(l.step.into());
+        let mut last = left;
+        for chain in chains {
+            self.link(last, chain);
+            self.touch(chain);
+            let c = &mut self.chains[chain as usize];
+            c.winding = winding;
+            winding = winding.wrapping_add(c.step.into());
+            last = chain;
+        }
+        self.link(last, right);
+        right
     }
 
-    /// Takes `opener` out of the tree, before `next` on the line. When it
-    /// has two children, `next` lies below it, without a left child, and
-    /// takes its place. O(1).
-    fn remove(&mut self, opener: u32, next: u32) {
-        let (way, chain) = (self.way(opener), self.chains[opener as usize]);
-        let [left, right] = chain.child;
-        if left == NONE || right == NONE {
-            self.hang(chain.parent, way, left.max(right));
-            return;
+    /// The chain left of where `chain` belongs. O(log i) after i chains,
+    /// amortised over the chains and the crossings: what passes more on a
+    /// lane raises some.
+    #[inline(always)]
+    fn find(&mut self, chain: u32, y: i32) -> u32 {
+        let mut left = NONE;
+        for lane in (0..self.lanes.len()).rev() {
+            left = self.overtake(lane, chain, left, y);
         }
-        if next != right {
-            let below = self.chains[next as usize];
-            self.hang(below.parent, LEFT, below.child[RIGHT]);
-            self.hang(next, RIGHT, right);
-        }
-        self.hang(next, LEFT, left);
-        self.chains[next as usize].rank = chain.rank;
-        self.hang(chain.parent, way, next);
+        self.pass(None, chain, left, y)
     }
 
-    /// Balances the tree over `opener`, whose rank has just grown, perhaps
-    /// to its parent's. O(log i) after i insertions, O(1) amortised.
-    fn balance(&mut self, mut opener: u32) {
+    /// [`Union::pass`] on a lane.
+    #[cold]
+    #[inline(never)]
+    fn overtake(&mut self, lane: usize, chain: u32, left: u32, y: i32) -> u32 {
+        self.pass(Some(lane), chain, left, y)
+    }
+
+    /// The last chain from `left` on that comes before `chain`, on a lane or
+    /// in the list. O(p) for p chains that it passes.
+    #[inline(always)]
+    fn pass(&mut self, lane: Option<usize>, chain: u32, mut left: u32, y: i32) -> u32 {
+        let (mut raised, mut passed) = (left, 0);
         loop {
-            let Chain { parent, rank, .. } = self.chains[opener as usize];
-            if parent == NONE || self.chains[parent as usize].rank > rank {
-                return;
+            let right = match lane {
+                Some(lane) => self.lanes[lane][left as usize][RIGHT],
+                None => self.chains[left as usize].beside[RIGHT],
+            };
+            self.fall(right, y);
+            if self.before(chain, right, y) {
+                self.work += passed as u64;
+                return left;
             }
-            self.work += 1;
-            let way = self.way(opener);
-            let other = self.chains[parent as usize].child[1 - way];
-            if self.chains[other as usize].rank == rank - 1 {
-                self.chains[parent as usize].rank += 1;
-                opener = parent;
-                continue;
+            left = right;
+            passed += 1;
+            if passed % SPAN == 0 {
+                self.raise(lane.map_or(0, |lane| lane + 1), raised, left);
+                raised = left;
             }
-            self.chains[parent as usize].rank -= 1;
-            let inner = self.chains[opener as usize].child[1 - way];
-            if self.chains[inner as usize].rank == rank - 1 {
-                self.chains[inner as usize].rank += 1;
-                self.chains[opener as usize].rank -= 1;
-                self.rotate(inner);
-                self.rotate(inner);
-            } else {
-                self.rotate(opener);
-            }
-            return;
         }
     }
 
-    /// Turns `opener` and its parent over: the parent becomes its child,
-    /// and takes the child that lay between them. O(1).
-    fn rotate(&mut self, opener: u32) {
-        let (parent, way) = (self.chains[opener as usize].parent, self.way(opener));
-        let between = self.chains[opener as usize].child[1 - way];
-        self.hang(
-            self.chains[parent as usize].parent,
-            self.way(parent),
-            opener,
-        );
-        self.hang(parent, way, between);
-        self.hang(opener, 1 - way, parent);
+    /// Puts `chain` on a lane right of `left`. O(1), and O(n) for n chains
+    /// where the lane is new.
+    #[cold]
+    #[inline(never)]
+    fn raise(&mut self, lane: usize, left: u32, chain: u32) {
+        if self.lanes.len() == lane {
+            let mut lane = vec![OFF; self.chains.len()];
+            lane[NONE as usize] = [NONE; 2];
+            self.lanes.push(lane);
+        }
+        let lane = &mut self.lanes[lane];
+        let right = std::mem::replace(&mut lane[left as usize][RIGHT], chain);
+        lane[chain as usize] = [left, right];
+        lane[right as usize][LEFT] = chain;
     }
+
+    /// Takes `chain` off all lanes. O(l) for the l it is on.
+    #[inline(always)]
+    fn lower(&mut self, chain: u32) {
+        for lane in &mut self.lanes {
+            let [left, right] = std::mem::replace(&mut lane[chain as usize], OFF);
+            if [left, right] == OFF {
+                break;
+            }
+            lane[left as usize][RIGHT] = right;
+            lane[right as usize][LEFT] = left;
+        }
+    }
+
+    /// Goes on to the edge of `chain` below the height `y`. O(1) amortised
+    /// for each edge it passes.
+    #[inline(always)]
+    fn fall(&mut self, chain: u32, y: i32) {
+        let c = &mut self.chains[chain as usize];
+        while c.edge[1][1] <= y && c.at != c.last {
+            c.at += 1;
+            c.edge = [c.edge[1], self.whole.points[c.at as usize]];
+        }
+    }
+
+    /// Whether `a` comes before `b` in the strip below the height `y`, to
+    /// whose edges there both have gone on. O(1).
+    #[inline(always)]
+    fn before(&self, a: u32, b: u32, y: i32) -> bool {
+        let [p, q] = [a, b].map(|chain| &self.chains[chain as usize].edge);
+        apart(p, q) || leads(p, q, y, a < b)
+    }
+
+    /// [`Union::before`] as an order. O(1).
+    #[inline(always)]
+    fn order(&self, a: u32, b: u32, y: i32) -> Ordering {
+        if a == b {
+            Ordering::Equal
+        } else if self.before(a, b, y) {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        }
+    }
+
+    /// The winding left of `chain` that follows from the chain left of it,
+    /// if it has another. O(1).
+    #[inline(always)]
+    fn stray(&self, chain: u32) -> Option<i32> {
+        let c = &self.chains[chain as usize];
+        let left = &self.chains[c.beside[LEFT] as usize];
+        let follows = left.winding.wrapping_add(left.step.into());
+        // One that has ended has no neighbours. No other is alone: contours
+        // close, so they cross each strip an even number of times.
+        (chain != NONE && c.beside != [NONE; 2] && c.winding != follows).then_some(follows)
+    }
+
+    /// Notes `chain` if its winding does not follow from the one left of it.
+    /// O(1).
+    #[inline(always)]
+    fn loosen(&mut self, chain: u32) {
+        if self.stray(chain).is_some() {
+            self.loose.push(chain);
+        }
+    }
+
+    /// Makes the windings follow from each other again. O(k log k + m) for k
+    /// loose chains and m whose winding changes.
+    #[cold]
+    #[inline(never)]
+    fn settle(&mut self, y: i32) {
+        let mut loose = std::mem::take(&mut self.loose);
+        if loose.len() > 2 {
+            // From left to right no winding changes twice.
+            loose.retain(|&chain| self.stray(chain).is_some());
+            for &chain in &loose {
+                self.fall(chain, y);
+            }
+            loose.sort_unstable_by(|&a, &b| self.order(a, b, y));
+        }
+        for mut chain in loose.drain(..) {
+            while let Some(winding) = self.stray(chain) {
+                self.work += 1;
+                self.touch(chain);
+                let c = &mut self.chains[chain as usize];
+                c.winding = winding;
+                chain = c.beside[RIGHT];
+            }
+        }
+        self.loose = loose;
+    }
+
+    /// Puts the chains in order that are due at the height `y`. O(d log m)
+    /// for d of m, and as [`Union::sort`].
+    #[cold]
+    #[inline(never)]
+    fn meet(&mut self, y: i32) {
+        while let Some(&Reverse(meeting)) = self.meetings.peek()
+            && height(meeting) == y
+        {
+            self.meetings.pop();
+            let chain = meeting as u32;
+            if self.chains[chain as usize].due == y {
+                self.touch(chain);
+                self.compare(chain, y);
+            }
+        }
+    }
+
+    /// Puts `chain` and the one right of it in order, and all beside them
+    /// that are out of it. O(1), or as [`Union::sort`].
+    #[inline(always)]
+    fn compare(&mut self, chain: u32, y: i32) {
+        let right = self.chains[chain as usize].beside[RIGHT];
+        self.fall(chain, y);
+        self.fall(right, y);
+        if right != NONE && !self.before(chain, right, y) {
+            self.sort([chain, right], y);
+        }
+    }
+
+    /// Puts the chains at `ends`, neighbours that have changed places, in
+    /// order, and all beside them that are out of it. O(k log k) for k
+    /// chains, each of which crosses another there.
+    #[cold]
+    #[inline(never)]
+    fn sort(&mut self, mut ends: [u32; 2], y: i32) {
+        let mut run = std::mem::take(&mut self.run);
+        run.extend(ends);
+        // Which belong rightmost and leftmost.
+        let [mut last, mut first] = ends;
+        let [left, _] = loop {
+            let left = self.chains[ends[LEFT] as usize].beside[LEFT];
+            let right = self.chains[ends[RIGHT] as usize].beside[RIGHT];
+            self.fall(left, y);
+            self.fall(right, y);
+            if self.before(right, last, y) {
+                ends[RIGHT] = right;
+                first = if self.before(right, first, y) {
+                    right
+                } else {
+                    first
+                };
+                run.push(right);
+            } else if left != NONE && self.before(first, left, y) {
+                ends[LEFT] = left;
+                last = if self.before(last, left, y) {
+                    left
+                } else {
+                    last
+                };
+                run.push(left);
+            } else {
+                self.link(left, right);
+                break [left, right];
+            }
+        };
+        self.work += run.len() as u64;
+        run.sort_unstable_by(|&a, &b| self.order(a, b, y));
+        for &chain in &run {
+            self.lower(chain);
+        }
+        let right = self.enter(run.drain(..), left);
+        self.loosen(right);
+        self.run = run;
+    }
+
+    /// Finds the first height from `y` on below which `a` and the chain right
+    /// of it have changed places, or down to which it has looked. O(1).
+    #[inline(never)]
+    fn look(&mut self, a: u32, y: i32) {
+        let c = &mut self.chains[a as usize];
+        let b = c.beside[RIGHT];
+        if b == NONE || c.seen == b && c.due > y {
+            return;
+        }
+        (c.seen, c.due) = (b, i32::MAX);
+        self.fall(a, y);
+        self.fall(b, y);
+        let [p, q] = [a, b].map(|chain| &self.chains[chain as usize]);
+        // An edge of each: where it ends, and how far it reaches to the other.
+        // What touches on the side of its number does not cross.
+        let first = i32::from(a < b);
+        let ([p_top, mut p_end], [q_top, mut q_end]) = (p.edge, q.edge);
+        let points = &self.whole.points;
+        let edge = |at: u32| [points[at as usize - 1], points[at as usize]];
+        let (mut p_at, mut q_at) = (p.at, q.at);
+        let (mut most, mut least) = (p_top[0].max(p_end[0]), q_top[0].min(q_end[0]) + first);
+        let mut compared = 1;
+        let due = loop {
+            if most >= least {
+                if let Some(due) = meeting(&edge(p_at), &edge(q_at), a < b, y) {
+                    break due;
+                }
+            }
+            if compared == REACH {
+                break edge(p_at)[0][1].max(edge(q_at)[0][1]);
+            }
+            compared += 1;
+            if p_end[1] <= q_end[1] {
+                if p_at == p.last {
+                    self.work += compared;
+                    return;
+                }
+                p_at += 1;
+                let next = points[p_at as usize];
+                most = p_end[0].max(next[0]);
+                p_end = next;
+            } else {
+                if q_at == q.last {
+                    self.work += compared;
+                    return;
+                }
+                q_at += 1;
+                let next = points[q_at as usize];
+                least = q_end[0].min(next[0]) + first;
+                q_end = next;
+            }
+        };
+        self.work += compared;
+        self.chains[a as usize].due = due;
+        self.meetings.push(Reverse(key(due, a)));
+    }
+
+    /// Writes `chain` down to the height `y`, from which on it has another
+    /// weight. As [`Union::write`].
+    #[cold]
+    #[inline(never)]
+    fn split(&mut self, chain: u32, y: i32) {
+        self.fall(chain, y);
+        let Chain { edge, at, .. } = self.chains[chain as usize];
+        let mut cut = 0;
+        if edge[0][1] == y {
+            self.write(chain, at, None);
+        } else {
+            let point = [across(&edge, y), y];
+            self.write(chain, at, Some(point));
+            cut = self.cuts.len() as u32;
+            self.cuts.push(point);
+        }
+        let c = &mut self.chains[chain as usize];
+        (c.rest, c.cut) = (at, cut);
+    }
+
+    /// Writes what is left of `chain` to before the point `end`, and then
+    /// `cut`, if it has a weight. O(n) for n points.
+    #[inline(never)]
+    fn write(&mut self, chain: u32, end: u32, cut: Option<P>) {
+        let c = &self.chains[chain as usize];
+        if c.weight == 0 {
+            return;
+        }
+        let points = &self.whole.points;
+        let top = match c.cut {
+            0 => points[c.rest as usize - 1],
+            cut => self.cuts[cut as usize],
+        };
+        let part = &points[c.rest as usize..end as usize];
+        let out = &mut self.outline.points;
+        if c.weight > 0 {
+            out.push(top);
+            out.extend_from_slice(part);
+            out.extend(cut);
+        } else {
+            out.extend(cut);
+            out.extend(part.iter().rev());
+            out.push(top);
+        }
+        self.outline.ends.push(self.outline.points.len());
+    }
+}
+
+/// Whether all of `a` lies left of all of `b`. O(1).
+#[inline(always)]
+fn apart(a: &[P; 2], b: &[P; 2]) -> bool {
+    a[0][0].max(a[1][0]) < b[0][0].min(b[1][0])
+}
+
+/// Whether `a` lies left of `b`, neither having parts on both sides of an
+/// upright line through the other, but at most touches it. O(1).
+#[inline(always)]
+fn touches(a: &[P; 2], b: &[P; 2]) -> bool {
+    a[0][0].max(a[1][0]) == b[0][0].min(b[1][0]) && (a[0][0] != a[1][0] || b[0][0] != b[1][0])
+}
+
+/// Whether `a` lies left of `b` in the middle of the strip below the height
+/// `y`, or, if it is `first`, on it. O(1).
+#[inline(never)]
+fn leads(a: &[P; 2], b: &[P; 2], y: i32, first: bool) -> bool {
+    touches(a, b) || gap(a, b, y) >= i64::from(!first)
+}
+
+/// How far `b` lies right of `a` in the middle of the strip below the height
+/// `y`, times twice the product of their heights, or, where they are far
+/// apart, a number of the same sign. No term passes 2⁵⁸, as an edge is at
+/// most [`MAX_EXTENT`] long. O(1).
+#[inline(always)]
+fn gap(&[a, a_end]: &[P; 2], &[b, b_end]: &[P; 2], y: i32) -> i64 {
+    let d = |p: i32, q: i32| i64::from(p) - i64::from(q);
+    let away = d(b[0], a[0]);
+    if away.abs() > 4 * i64::from(MAX_EXTENT) {
+        return away;
+    }
+    let (width_a, high_a) = (d(a_end[0], a[0]), d(a_end[1], a[1]));
+    let (width_b, high_b) = (d(b_end[0], b[0]), d(b_end[1], b[1]));
+    2 * away * high_a * high_b + (2 * d(y, b[1]) + 1) * width_b * high_a
+        - (2 * d(y, a[1]) + 1) * width_a * high_b
+}
+
+/// The first height from `y` on below which `b`, right of `a` above, lies
+/// left of it, or on it unless `a` is `first`, while both go on. O(1).
+#[cold]
+#[inline(never)]
+fn meeting(a: &[P; 2], b: &[P; 2], first: bool, y: i32) -> Option<i32> {
+    let d = |p: i32, q: i32| i64::from(p) - i64::from(q);
+    let from = y.max(a[0][1]).max(b[0][1]);
+    let last = a[1][1].min(b[1][1]) - 1;
+    if from > last || touches(a, b) {
+        return None;
+    }
+    let gap = gap(a, b, from) - i64::from(!first);
+    if gap < 0 {
+        return Some(from);
+    }
+    // What the gap loses from one strip to the next.
+    let loss =
+        2 * (d(a[1][0], a[0][0]) * d(b[1][1], b[0][1]) - d(b[1][0], b[0][0]) * d(a[1][1], a[0][1]));
+    if loss <= 0 || gap >= loss * d(last, from) {
+        return None;
+    }
+    Some(from + (gap / loss) as i32 + 1)
+}
+
+/// The x of an edge at the height `y`, to the nearest unit. O(1).
+fn across([from, to]: &[P; 2], y: i32) -> i32 {
+    let d = |p: i32, q: i32| i64::from(p) - i64::from(q);
+    let high = d(to[1], from[1]);
+    from[0] + (2 * d(y, from[1]) * d(to[0], from[0]) + high).div_euclid(2 * high) as i32
+}
+
+/// What a line that adds `step` to the winding `left` of it adds to the
+/// winding of the result. O(1).
+#[inline(always)]
+fn weight(rule: FillRule, left: i32, step: i16) -> i16 {
+    let [left, right] = [left, left.wrapping_add(step.into())].map(|winding| match rule {
+        FillRule::NonZero => i16::from(winding != 0),
+        FillRule::EvenOdd => (winding & 1) as i16,
+    });
+    right - left
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A random number generator: xorshift.
-    struct Random(u64);
-
-    impl Random {
-        fn next(&mut self) -> u64 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            self.0
-        }
-
-        fn below(&mut self, bound: u64) -> i64 {
-            (self.next() % bound) as i64
-        }
-    }
-
-    thread_local! {
-        /// The sweep that a test's outlines share: what one leaves behind
-        /// must not reach the next.
-        static SWEEP: std::cell::RefCell<Sweep> = std::cell::RefCell::default();
-    }
-
-    /// [`Sweep::overlaps`] with the test's sweep. O(as for it).
-    fn overlaps_within(outline: &Polygons, limit: u64) -> (bool, u64) {
-        SWEEP.with_borrow_mut(|sweep| sweep.overlaps(outline, limit))
-    }
-
-    /// Whether `outline`'s contours overlap. O(as for [`Sweep::overlaps`]).
-    fn overlaps(outline: &Polygons) -> bool {
-        overlaps_within(outline, u64::MAX).0
-    }
-
-    fn polygons(contours: &[Vec<[i32; 2]>]) -> Polygons {
-        let mut out = Polygons::default();
-        for contour in contours {
-            out.points.extend(contour);
-            out.ends.push(out.points.len());
-        }
-        out
-    }
-
-    fn square(x: i32, y: i32, side: i32, clockwise: bool) -> Vec<[i32; 2]> {
-        let mut points = vec![[x, y], [x + side, y], [x + side, y + side], [x, y + side]];
-        if !clockwise {
-            points.reverse();
-        }
-        points
-    }
-
-    /// The points of a regular polygon of `n` corners about `centre`,
-    /// rounded to a grid of `step` units, every eighth moved up to two
-    /// steps by `random`. O(n).
-    fn wobbly(random: &mut Random, centre: [f64; 2], radius: f64, n: i64, step: i32) -> Vec<P> {
-        (0..n)
-            .map(|i| {
-                let angle = std::f64::consts::TAU * i as f64 / n as f64;
-                let wobble = if i % 8 == 0 {
-                    random.below(5) as f64 - 2.0
-                } else {
-                    0.0
-                };
-                let r = radius + wobble;
-                [
-                    (centre[0] + r * angle.cos()).round() as i32 * step,
-                    (centre[1] + r * angle.sin()).round() as i32 * step,
-                ]
-            })
-            .collect()
-    }
-
-    #[test]
-    fn passes_nested_contours_of_alternating_direction() {
-        // A square with a hole, and an island in the hole.
-        let ring = polygons(&[
-            square(0, 0, 100, true),
-            square(20, 20, 60, false),
-            square(40, 40, 20, true),
-        ]);
-        assert!(!overlaps(&ring));
-        // Two disjoint squares the same way.
-        assert!(!overlaps(&polygons(&[
-            square(0, 0, 10, true),
-            square(20, 0, 10, true)
-        ])));
-        // A straight run of collinear points.
-        assert!(!overlaps(&polygons(&[vec![
-            [0, 0],
-            [5, 0],
-            [10, 0],
-            [10, 10]
-        ]])));
-    }
-
-    #[test]
-    fn flags_crossings_touches_and_double_windings() {
-        // A bow tie crosses itself.
-        assert!(overlaps(&polygons(&[vec![
-            [0, 0],
-            [10, 10],
-            [10, 0],
-            [0, 10]
-        ]])));
-        // Two squares overlapping.
-        assert!(overlaps(&polygons(&[
-            square(0, 0, 10, true),
-            square(5, 5, 10, true)
-        ])));
-        // Two squares sharing an edge touch.
-        assert!(overlaps(&polygons(&[
-            square(0, 0, 10, true),
-            square(10, 0, 10, true)
-        ])));
-        // A square inside another, both the same way: winding 2.
-        assert!(overlaps(&polygons(&[
-            square(0, 0, 100, true),
-            square(20, 20, 60, true)
-        ])));
-        // Disjoint squares of opposite directions: windings 1 and −1.
-        assert!(overlaps(&polygons(&[
-            square(0, 0, 10, true),
-            square(20, 0, 10, false)
-        ])));
-        // A spike folding back along its own edge.
-        assert!(overlaps(&polygons(&[vec![
-            [0, 0],
-            [10, 0],
-            [5, 0],
-            [5, 5]
-        ]])));
-        // A two-point contour lies on itself.
-        assert!(overlaps(&polygons(&[vec![[0, 0], [10, 3]]])));
-        // One contour's last edge crosses the next one's first, the edges
-        // beside the gap between their points.
-        assert!(overlaps(&polygons(&[
-            vec![[0, 0], [10, 0], [10, 10], [0, 10]],
-            vec![[5, -5], [5, 5], [-5, 5], [-5, -5]],
-        ])));
-    }
-
-    #[test]
-    fn flags_a_corner_touch_wherever_it_comes_in_order() {
-        // Two squares that share only the highest point of one and the
-        // lowest of the other, over 0 to 200 squares, each two extrema.
-        let mut squares: Vec<_> = (0..200).map(|i| square(0, 20 * i, 10, true)).collect();
-        for below in (0..=squares.len()).rev() {
-            squares.truncate(below);
-            for [one, other] in [[true, true], [true, false], [false, true], [false, false]] {
-                let y = 20 * below as i32;
-                squares.extend([square(0, y, 10, one), square(10, y + 10, 10, other)]);
-                assert!(overlaps(&polygons(&squares)), "over {below} squares");
-                squares.truncate(below);
-            }
-        }
-    }
-
-    #[test]
-    fn signs_a_contour_round_the_whole_coordinate_range() {
-        // A square from −2³⁰ to 2³⁰, flattening's 24.8 limit: an island
-        // inside it the same way winds twice, and a hole does not.
-        let edge = 1 << 30;
-        for clockwise in [false, true] {
-            let corners = [[-edge, -edge], [edge, -edge], [edge, edge], [-edge, edge]];
-            let mut whole = corners.to_vec();
-            if clockwise {
-                whole.reverse();
-            }
-            for inner in [false, true] {
-                let outline = polygons(&[whole.clone(), square(-10, -10, 20, inner)]);
-                assert_eq!(overlaps(&outline), inner != clockwise);
-            }
-        }
-    }
-
-    #[test]
-    fn finds_a_fold_across_the_whole_coordinate_range() {
-        // A spike from one corner of the 24.8 range to the other and back,
-        // whose edges' directions' dot product is 2⁶³, in each order the
-        // contour may run.
-        let edge = 1 << 30;
-        for tail in [
-            [edge, -edge],
-            [-edge, edge],
-            [edge, edge - 1],
-            [-edge + 1, -edge],
-        ] {
-            let mut spike = vec![[-edge, -edge], [edge, edge], [-edge, -edge], tail];
-            for _ in 0..4 {
-                spike.rotate_left(1);
-                assert!(overlaps(&polygons(&[spike.clone()])));
-                let back: Vec<P> = spike.iter().rev().copied().collect();
-                assert!(overlaps(&polygons(&[back])));
-            }
-        }
-    }
-
-    /// The work a sweep of `outline`, with `extrema` lowest and highest
-    /// points, takes for its size alone, without its tree's. O(1).
-    fn flat_work(outline: &Polygons, extrema: usize) -> u64 {
-        (outline.points.len() + outline.ends.len() + 4 * extrema) as u64
-    }
-
-    #[test]
-    fn counts_each_part_of_its_work() {
-        // Squares one above the other: nothing else is open when one
-        // starts, so its search compares it with nothing.
-        let column: Vec<_> = (0..40).map(|i| square(0, 20 * i, 10, false)).collect();
-        let outline = polygons(&column);
-        let flat = flat_work(&outline, 80);
-        assert_eq!(flat, 40 * (4 + 1 + 4 * 2));
-        assert_eq!(overlaps_within(&outline, u64::MAX), (false, flat));
-        // Two squares side by side: the search for the second compares it
-        // with the first's opener, and one step balances the two.
-        let two = polygons(&[square(0, 0, 10, false), square(20, 0, 10, false)]);
-        let work = overlaps_within(&two, u64::MAX);
-        assert_eq!(work, (false, flat_work(&two, 4) + 1 + 1));
-    }
-
-    #[test]
-    fn the_tree_stays_level_wherever_contours_start() {
-        // 4.096 spikes that start one after the other, all of them open at
-        // once or 32 at a time: each at the right end of those there, at
-        // the left end, at either in turn, in the middle, and anywhere. A
-        // tree of 4.096 is at least 13 high, so a search and its balancing
-        // take little more than that.
-        const SPIKES: i32 = 4096;
-        let mut random = Random(0x1f83_d9ab_fb41_bd6b);
-        let mut anywhere: Vec<i32> = (0..SPIKES).collect();
-        for i in (1..anywhere.len()).rev() {
-            anywhere.swap(i, random.below(i as u64 + 1) as usize);
-        }
-        let turn = |i: i32| if i % 2 == 0 { i } else { -i };
-        for (height, most) in [(SPIKES, 16), (32, 9)] {
-            for (name, place) in [
-                ("right", &(|i| i) as &dyn Fn(i32) -> i32),
-                ("left", &|i| -i),
-                ("ends", &turn),
-                ("middle", &|i| turn(SPIKES - i)),
-                ("anywhere", &|i| anywhere[i as usize]),
-            ] {
-                let spike = |i| {
-                    let (x, top) = (4 * place(i), 4 * (i + height));
-                    vec![[x, 4 * i], [x + 2, top + 1], [x, top + 1]]
-                };
-                let outline = polygons(&(0..SPIKES).map(spike).collect::<Vec<_>>());
-                let (flagged, work) = overlaps_within(&outline, u64::MAX);
-                let each = (work - flat_work(&outline, 2 * SPIKES as usize)) / SPIKES as u64;
-                assert!(!flagged && each <= most, "{name}, {height} open: {each}");
-            }
-        }
-    }
-
-    #[test]
-    fn decides_large_outlines_exactly_in_nearly_linear_work() {
-        // 2.000 nested squares of alternating direction.
-        let nested: Vec<Vec<P>> = (0..2000)
-            .map(|i| square(-2 * i, -2 * i, 4 * i + 1, i % 2 == 0))
-            .collect();
-        // 7.000 triangles apart, side by side.
-        let apart: Vec<Vec<P>> = (0..7000)
-            .map(|i| vec![[20 * i, 0], [20 * i + 10, 0], [20 * i, 10]])
-            .collect();
-        // 5.000 holes in a square, 50 rows of 100.
-        let mut holes = vec![square(0, 0, 2100, true)];
-        for row in 0..50 {
-            for column in 0..100 {
-                let (x, y) = (20 + 20 * column, 20 + 40 * row);
-                holes.push(vec![[x, y], [x, y + 10], [x + 10, y]]);
-            }
-        }
-        // A comb of 5.000 teeth, whose sides are all open at once.
-        let mut comb: Vec<P> = (0..10_000)
-            .map(|k| [10 * k, if k % 2 == 0 { 0 } else { 1000 }])
-            .collect();
-        comb.extend([[99_990, -10], [0, -10]]);
-        for (contours, extrema) in [
-            (nested, 4000),
-            (apart, 14_000),
-            (holes, 10_002),
-            (vec![comb], 10_000),
-        ] {
-            let outline = polygons(&contours);
-            let (flagged, work) = overlaps_within(&outline, u64::MAX);
-            let most = flat_work(&outline, extrema) + 8 * extrema as u64;
-            assert!(!flagged && work <= most, "{work} of {most}");
-            // The last contour's third point moved onto its first, and
-            // the last contour turned round: each flaw is found.
-            let (last, others) = contours.split_last().unwrap();
-            let with = |last: Vec<P>| {
-                let mut contours = others.to_vec();
-                contours.push(last);
-                overlaps(&polygons(&contours))
-            };
-            let mut touching = last.clone();
-            touching[2] = touching[0];
-            assert!(with(touching));
-            let turned = with(last.iter().rev().copied().collect());
-            assert_eq!(turned, contours.len() > 1);
-        }
-    }
-
-    #[test]
-    fn a_sweep_frees_its_buffers_after_a_huge_outline() {
-        let mut sweep = Sweep::default();
-        for (points, kept) in [(KEPT, true), (KEPT + 1, false)] {
-            let zigzag = (0..points as i32 - 2).map(|k| [k, k % 2]);
-            let contour = zigzag.chain([[points as i32, -9], [-1, -9]]).collect();
-            assert!(!sweep.overlaps(&polygons(&[contour]), u64::MAX).0);
-            assert_eq!(sweep.points.capacity() > 0, kept);
-        }
-    }
-
-    #[test]
-    fn a_sweep_stops_once_its_work_passes_the_limit() {
-        // 100 squares in a row, whose sweep takes far more than their
-        // reading and the units their extrema take in advance.
-        let row: Vec<Vec<P>> = (0..100).map(|i| square(20 * i, 0, 10, true)).collect();
-        let outline = polygons(&row);
-        let (flagged, whole) = overlaps_within(&outline, u64::MAX);
-        assert!(!flagged && overlaps_within(&outline, whole) == (false, whole));
-        let (flagged, work) = overlaps_within(&outline, whole / 2);
-        assert!(flagged && work > whole / 2 && work < whole / 2 + whole / 8);
-    }
-
-    /// Each contour of `outline` with edges, its points that repeat the one
-    /// before them dropped. O(p) for p points.
-    fn rings(outline: &Polygons) -> Vec<Vec<P>> {
-        let ring = |points: &[P]| {
-            let n = points.len();
-            let kept = (0..n).filter(|&k| points[k] != points[(k + n - 1) % n]);
-            kept.map(|k| points[k]).collect::<Vec<P>>()
-        };
-        let rings = outline.contours().map(ring);
-        rings.filter(|ring| !ring.is_empty()).collect()
-    }
-
-    /// The side of the line from `a` to `b` that `c` lies on, as a sign: 1
-    /// on its left, 0 on it. O(1).
-    fn side(a: P, b: P, c: P) -> i32 {
-        let d = |p: P, q: P, k: usize| i128::from(p[k]) - i128::from(q[k]);
-        (d(b, a, 0) * d(c, a, 1) - d(b, a, 1) * d(c, a, 0)).signum() as i32
-    }
-
-    /// Whether `p` lies on the segment from `a` to `b`. O(1).
-    fn on(a: P, b: P, p: P) -> bool {
-        let d = |q: P, k: usize| i128::from(p[k]) - i128::from(q[k]);
-        side(a, b, p) == 0 && (0..2).all(|k| d(a, k) * d(b, k) <= 0)
-    }
-
-    /// Whether any two edges of `rings` cross or touch beyond a point that
-    /// consecutive ones share, by testing every pair. O(s²) for s edges.
-    fn crossed(rings: &[Vec<P>]) -> bool {
-        // Each edge's ends, its contour, its place there, and the contour's
-        // count.
-        let mut edges = Vec::new();
-        for (contour, ring) in rings.iter().enumerate() {
-            let n = ring.len();
-            edges.extend((0..n).map(|k| (ring[k], ring[(k + 1) % n], contour, k, n)));
-        }
-        let meet = |i: usize, j: usize| {
-            let ((a, b, contour, k, n), (c, d, other, l, _)) = (edges[i], edges[j]);
-            if contour == other && k + 1 == l {
-                return on(b, a, d) || on(b, d, a);
-            }
-            if contour == other && k == 0 && l + 1 == n {
-                return on(a, b, c) || on(a, c, b);
-            }
-            on(a, b, c)
-                || on(a, b, d)
-                || on(c, d, a)
-                || on(c, d, b)
-                || side(a, b, c) * side(a, b, d) < 0 && side(c, d, a) * side(c, d, b) < 0
-        };
-        (0..edges.len()).any(|i| (i + 1..edges.len()).any(|j| meet(i, j)))
-    }
-
-    /// Whether the windings just inside `rings`, simple and apart, take a
-    /// value other than 0 and one sign, each contour's first point tested
-    /// against every other by a ray to −y. O(c × s) for c contours of s
-    /// edges.
-    fn miswinds(rings: &[Vec<P>]) -> bool {
-        let edges = |ring: &'_ [P]| -> Vec<(P, P)> {
-            let next = ring.iter().cycle().skip(1);
-            ring.iter().copied().zip(next.copied()).collect()
-        };
-        let orientation = |ring: &[P]| {
-            let term = |(a, b): (P, P)| {
-                i128::from(a[0]) * i128::from(b[1]) - i128::from(b[0]) * i128::from(a[1])
-            };
-            edges(ring).into_iter().map(term).sum::<i128>().signum()
-        };
-        let encloses = |ring: &[P], v: P| {
-            let below = |(a, b): (P, P)| {
-                let (left, right) = if a[0] < b[0] { (a, b) } else { (b, a) };
-                left[0] <= v[0] && v[0] < right[0] && side(left, right, v) > 0
-            };
-            edges(ring).into_iter().filter(|&edge| below(edge)).count() % 2 == 1
-        };
-        let windings: Vec<i128> = (0..rings.len())
-            .map(|i| {
-                let around = (0..rings.len())
-                    .filter(|&j| j != i && encloses(&rings[j], rings[i][0]))
-                    .map(|j| orientation(&rings[j]));
-                orientation(&rings[i]) + around.sum::<i128>()
-            })
-            .collect();
-        let takes = |w: i128| windings.contains(&w);
-        windings.iter().any(|w| w.abs() > 1) || takes(1) && takes(-1)
-    }
-
-    /// The winding number at `p` by summing signed crossings of a ray to
-    /// +x, from the reference's point of view: the exact value wherever
-    /// `p` lies on no edge. O(s).
-    fn winding_at(outline: &Polygons, p: [f64; 2]) -> i64 {
-        let mut winding = 0;
-        for points in outline.contours() {
-            let n = points.len();
-            for i in 0..n {
-                let [x0, y0] = points[i].map(f64::from);
-                let [x1, y1] = points[(i + 1) % n].map(f64::from);
-                if (y0 > p[1]) != (y1 > p[1]) {
-                    let x = x0 + (p[1] - y0) * (x1 - x0) / (y1 - y0);
-                    if x > p[0] {
-                        winding += if y1 > y0 { 1 } else { -1 };
-                    }
-                }
-            }
-        }
-        winding
-    }
-
-    /// Checks that `outline` is flagged exactly when the reference flags it.
-    /// Whether two of its edges cross or touch, and the flag. O(s²) for s
-    /// edges.
-    fn check(outline: &Polygons) -> [bool; 2] {
-        let rings = rings(outline);
-        let crossed = crossed(&rings);
-        let expected = crossed || miswinds(&rings);
-        assert_eq!(overlaps(outline), expected, "{outline:?}");
-        [crossed, expected]
-    }
-
-    #[test]
-    fn agrees_with_the_reference_on_every_contour_of_up_to_five_points() {
-        // On a grid of 3 × 3 points, close together and across the whole
-        // 24.8 range: every fold, spike, repeat, and collinear run that so
-        // few points can make, contours of two and three points among them.
-        for step in [1, 1 << 30] {
-            for n in 0..=5 {
-                for code in 0..9i32.pow(n) {
-                    let point = |k| {
-                        let at = code / 9i32.pow(k) % 9;
-                        [(at % 3 - 1) * step, (at / 3 - 1) * step]
-                    };
-                    check(&polygons(&[(0..n).map(point).collect()]));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn agrees_with_the_reference_on_contours_at_the_coordinate_limit() {
-        // One to three contours of three to five points, whose coordinates
-        // are the 24.8 range's ends, the ones beside them, and those about
-        // 0: cross products of up to 2⁶², and others so near 0 that only
-        // exact arithmetic gives their sign.
-        let edge = 1 << 30;
-        let places = [-edge, 1 - edge, -1, 0, 1, edge - 1, edge];
-        let mut random = Random(0x3c6e_f372_fe94_f82b);
-        // Outlines that cross, that wind past one sign, and that are clean.
-        let mut seen = [0; 3];
-        for _ in 0..60_000 {
-            let contours: Vec<Vec<P>> = (0..1 + random.below(3))
-                .map(|_| {
-                    let n = 3 + random.below(3);
-                    let mut place = || places[random.below(7) as usize];
-                    (0..n).map(|_| [place(), place()]).collect()
-                })
-                .collect();
-            let [crossed, flagged] = check(&polygons(&contours));
-            seen[usize::from(!crossed) + usize::from(!flagged)] += 1;
-        }
-        assert!(seen.iter().all(|&n| n > 100), "{seen:?}");
-    }
-
-    /// Changes one place of `contours`, whose coordinates are even, that
-    /// `random` picks: nothing, a fold back to halfway along an edge, a
-    /// spike out and back, a repeated point and the first one again as the
-    /// last, a point halfway along an edge, or a point moved halfway along
-    /// an edge of the next contour. Half of the changed contours then start
-    /// beside that place, where their closing edge meets it. O(p) for p
-    /// points.
-    fn change(random: &mut Random, contours: &mut [Vec<P>]) {
-        let halfway = |a: P, b: P| [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
-        let place = random.below(contours.len() as u64) as usize;
-        let next = contours[(place + 1) % contours.len()].clone();
-        let contour = &mut contours[place];
-        let k = 1 + random.below(contour.len() as u64 - 1) as usize;
-        let [a, b] = [contour[k - 1], contour[k]];
-        match random.below(6) {
-            0 => {}
-            1 => contour.insert(k + 1, halfway(a, b)),
-            2 => {
-                let out = [b[0] + 2 * random.below(9) as i32 + 2, b[1]];
-                contour.splice(k + 1..k + 1, [out, b]);
-            }
-            3 => {
-                contour.insert(k, b);
-                contour.push(contour[0]);
-            }
-            4 => contour.insert(k, halfway(a, b)),
-            _ => {
-                let l = 1 + random.below(next.len() as u64 - 1) as usize;
-                contour[k] = halfway(next[l - 1], next[l]);
-            }
-        }
-        if random.below(2) == 0 {
-            let n = contour.len();
-            contour.rotate_left((k + random.below(4) as usize) % n);
-        }
-    }
-
-    #[test]
-    fn agrees_with_the_reference_on_outlines_of_every_size_glyphs_have() {
-        // One to four polygons about circles, one in another or anywhere,
-        // with one change, of 12 to 200 points together.
-        let mut random = Random(0xbb67_ae85_84ca_a73b);
-        let mut seen = [0; 2];
-        for case in 0..2400 {
-            let count = 1 + random.below(4);
-            let total = 12 + random.below(189);
-            let mut contours: Vec<Vec<P>> = (0..count)
-                .map(|index| {
-                    let n = total * (index + 1) / count - total * index / count;
-                    let (centre, radius) = if case % 2 == 0 {
-                        ([0.0; 2], 400.0 - 90.0 * index as f64)
-                    } else {
-                        let centre = [random.below(900) as f64, random.below(900) as f64];
-                        (centre, 100.0 + random.below(100) as f64)
-                    };
-                    let mut points = wobbly(&mut random, centre, radius, n, 2);
-                    if index % 2 == 1 || random.below(8) == 0 {
-                        points.reverse();
-                    }
-                    points
-                })
-                .collect();
-            change(&mut random, &mut contours);
-            let [_, flagged] = check(&polygons(&contours));
-            seen[usize::from(flagged)] += 1;
-        }
-        assert!(seen.iter().all(|&n| n > 500), "{seen:?}");
-    }
-
-    #[test]
-    fn agrees_with_the_reference_on_large_outlines() {
-        // Outlines of 300 to 600 points with one change: a page of rings,
-        // each with a hole in it; rings in rings; and a comb whose teeth
-        // end anywhere, all open at once.
-        let mut random = Random(0x510e_527f_ade6_82d1);
-        let mut seen = [[0; 2]; 3];
-        for case in 0..90 {
-            let mut contours: Vec<Vec<P>> = match case % 3 {
-                0 => (0..25)
-                    .flat_map(|k| {
-                        let centre = [f64::from(k % 5 * 70), f64::from(k / 5 * 70)];
-                        let ring = wobbly(&mut random, centre, 30.0, 12, 2);
-                        let mut hole = wobbly(&mut random, centre, 15.0, 8, 2);
-                        hole.reverse();
-                        [ring, hole]
-                    })
-                    .collect(),
-                1 => (0..30)
-                    .map(|k| {
-                        let radius = 400.0 - 12.0 * f64::from(k);
-                        let mut ring = wobbly(&mut random, [0.0; 2], radius, 16, 2);
-                        if k % 2 == 1 {
-                            ring.reverse();
-                        }
-                        ring
-                    })
-                    .collect(),
-                _ => {
-                    let mut comb: Vec<P> = (0..300)
-                        .map(|k| {
-                            let end = 2 * random.below(200) as i32;
-                            [4 * k, if k % 2 == 0 { end } else { 2000 - end }]
-                        })
-                        .collect();
-                    comb.extend([[1196, -10], [0, -10]]);
-                    vec![comb]
-                }
-            };
-            change(&mut random, &mut contours);
-            let [_, flagged] = check(&polygons(&contours));
-            seen[case % 3][usize::from(flagged)] += 1;
-        }
-        assert!(seen.iter().flatten().all(|&n| n > 5), "{seen:?}");
-    }
-
-    #[test]
-    fn finds_every_crossing_and_touch_on_a_coarse_grid() {
-        // Contours on a grid of 5 × 5 points, and some with long runs on
-        // one of 64 × 64: shared points, edges along edges, spikes, and
-        // collinear runs are common, as are edges that touch at turns.
-        let mut random = Random(0x2545_f491_4f6c_dd1d);
-        let (mut met, mut apart) = (0, 0);
-        for case in 0..60_000 {
-            let (side, step, longest) = if case % 4 == 0 {
-                (64, 16, 24)
-            } else {
-                (5, 64, 7)
-            };
-            let count = 1 + random.below(3) as usize;
-            let contours: Vec<Vec<[i32; 2]>> = (0..count)
-                .map(|_| {
-                    let n = 1 + random.below(longest) as usize;
-                    let mut points: Vec<[i32; 2]> = (0..n)
-                        .map(|_| {
-                            [
-                                random.below(side) as i32 * step - 100,
-                                random.below(side) as i32 * step - 70,
-                            ]
-                        })
-                        .collect();
-                    if random.below(2) == 0 {
-                        // Ordered by angle about a grid point: a star,
-                        // simple but for collinear and repeated points.
-                        let c = [
-                            random.below(side) as i32 * step - 100,
-                            random.below(side) as i32 * step - 70,
-                        ];
-                        points.sort_by(|p, q| {
-                            let angle =
-                                |p: &[i32; 2]| f64::from(p[1] - c[1]).atan2(f64::from(p[0] - c[0]));
-                            angle(p).total_cmp(&angle(q))
-                        });
-                    }
-                    points
-                })
-                .collect();
-            if check(&polygons(&contours))[0] {
-                met += 1;
-            } else {
-                apart += 1;
-            }
-        }
-        assert!(met > 20_000 && apart > 10_000, "{met} {apart}");
-    }
-
-    #[test]
-    fn finds_every_crossing_and_touch_of_long_runs() {
-        // Polygons of 20 to 80 points about a circle, rounded to a coarse
-        // grid, with every eighth point moved, one to three that often
-        // touch, cross, or nest.
-        let mut random = Random(0x6a09_e667_f3bc_c909);
-        let (mut met, mut apart) = (0, 0);
-        for _ in 0..3000 {
-            let count = 1 + random.below(3) as usize;
-            let contours: Vec<Vec<[i32; 2]>> = (0..count)
-                .map(|_| {
-                    let n = 20 + random.below(61);
-                    let centre = [random.below(40) as f64, random.below(40) as f64];
-                    let radius = 10.0 + random.below(30) as f64;
-                    wobbly(&mut random, centre, radius, n, 16)
-                })
-                .collect();
-            if check(&polygons(&contours))[0] {
-                met += 1;
-            } else {
-                apart += 1;
-            }
-        }
-        assert!(met > 500 && apart > 500, "{met} {apart}");
-    }
-
-    #[test]
-    fn agrees_with_brute_force_and_the_winding_on_random_contours() {
-        let mut random = Random(0x9e37_79b9_7f4a_7c15);
-        let (mut crossed, mut nested, mut clean) = (0, 0, 0);
-        for _ in 0..400 {
-            // One to four contours: small polygons on a coarse grid, which
-            // makes touching and collinear edges common, or regular
-            // polygons, which often nest.
-            let count = 1 + random.below(4) as usize;
-            let contours: Vec<Vec<[i32; 2]>> = (0..count)
-                .map(|_| {
-                    if random.below(2) == 0 {
-                        let n = 3 + random.below(4) as usize;
-                        (0..n)
-                            .map(|_| [random.below(12) as i32 * 64, random.below(12) as i32 * 64])
-                            .collect()
-                    } else {
-                        let (cx, cy) = (random.below(800) as f64, random.below(800) as f64);
-                        let radius = 40.0 + random.below(400) as f64;
-                        let n = 3 + random.below(9);
-                        let turn = if random.below(2) == 0 { 1.0 } else { -1.0 };
-                        (0..n)
-                            .map(|i| {
-                                let angle = turn * std::f64::consts::TAU * i as f64 / n as f64;
-                                [
-                                    (cx + radius * angle.cos()).round() as i32,
-                                    (cy + radius * angle.sin()).round() as i32,
-                                ]
-                            })
-                            .collect()
-                    }
-                })
-                .collect();
-            let outline = polygons(&contours);
-            let [crosses, flagged] = check(&outline);
-            if crosses {
-                crossed += 1;
-                assert!(flagged, "a crossing went unseen in {contours:?}");
-                continue;
-            }
-            // Without crossings, the flag says whether the windings take a
-            // value other than 0 and one sign, sampled off the edges.
-            let mut seen = std::collections::BTreeSet::new();
-            for y in 0..170 {
-                for x in 0..170 {
-                    let p = [
-                        x as f64 * 10.0 - 450.0 + 0.371,
-                        y as f64 * 10.0 - 450.0 + 0.533,
-                    ];
-                    seen.insert(winding_at(&outline, p));
-                }
-            }
-            seen.remove(&0);
-            let expected = seen.len() > 1 || seen.iter().any(|w| w.abs() > 1);
-            assert_eq!(flagged, expected, "windings {seen:?} in {contours:?}");
-            if flagged {
-                nested += 1;
-            } else {
-                clean += 1;
-            }
-        }
-        assert!(
-            crossed > 50 && nested > 10 && clean > 50,
-            "{crossed} {nested} {clean}"
-        );
-    }
-}
+mod tests;

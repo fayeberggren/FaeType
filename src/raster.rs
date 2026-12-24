@@ -28,6 +28,9 @@
 //! wrap, so a winding counts by its remainder modulo 65.536.
 
 pub mod gpu;
+mod shape;
+
+pub use shape::{Shape, close, cut};
 
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
@@ -168,7 +171,7 @@ struct PathData {
 
 /// The whole device pixels a path's coverage takes at a scale, relative to
 /// its origin at that scale.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Raster {
     pub x: i32,
     pub y: i32,
