@@ -417,8 +417,9 @@ struct Page {
     /// When it was added or last cleared, by the same count, which differs
     /// each time, as a page used in a frame is not cleared in it.
     cleared: u64,
-    /// How many times it was cleared of entries, which wraps no sooner than
-    /// each of them has left the table ([`GlyphCache::sweep`]).
+    /// How many times it was cleared, each time of entries, as only a page
+    /// without room is: it wraps no sooner than all of them have left the
+    /// table ([`GlyphCache::sweep`]).
     fills: u32,
     /// The hash of each entry placed since it was last cleared.
     hashes: Vec<u64>,
@@ -809,12 +810,11 @@ impl GlyphCache {
             .min_by_key(|(_, page)| last(page))
             .map(|(index, _)| index)?;
         let page = &mut self.pages[index];
-        let Page { fills, hashes, .. } = std::mem::replace(page, Page::new(kind, self.now));
-        page.fills = fills;
-        if !hashes.is_empty() {
-            page.fills = fills.wrapping_add(1);
-            self.stale.push(hashes);
-        }
+        self.stale.push(std::mem::take(&mut page.hashes));
+        *page = Page {
+            fills: page.fills.wrapping_add(1),
+            ..Page::new(kind, self.now)
+        };
         self.cleared.push(index);
         Some(index)
     }
