@@ -474,6 +474,38 @@ fn fits_contours_of_coincident_points_in_linear_time() {
     assert!(ys(&commands).iter().all(|y| y.is_finite()));
 }
 
+#[test]
+fn leaves_an_analysed_outline_that_is_not_finite_alone() {
+    let globals = empty_globals(Vec::new());
+    let style = ScaledStyle::default();
+    let mut scratch = Scratch::default();
+    let bits = |commands: &[Command]| -> Vec<[u32; 2]> {
+        let points = points(commands).all;
+        points
+            .iter()
+            .map(|p| [p.x, p.y].map(f32::to_bits))
+            .collect()
+    };
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for (at, axis) in (0..4).flat_map(|at| [(at, 0), (at, 1)]) {
+            let mut commands = rectangles(&[(0.0, 3.0, 400.0, 70.0)]);
+            if let Command::Move(p) | Command::Line(p) = &mut commands[at] {
+                p[axis] = value;
+            }
+            let before = bits(&commands);
+            fit(
+                &mut commands,
+                None,
+                &globals,
+                0.011,
+                || &style,
+                &mut scratch,
+            );
+            assert_eq!(bits(&commands), before, "{value} at {at}, axis {axis}");
+        }
+    }
+}
+
 /// A xorshift generator.
 struct Random(u64);
 

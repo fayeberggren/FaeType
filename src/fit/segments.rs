@@ -173,10 +173,10 @@ fn runs(
     // The contour's end goes on with its start, the last of the points at
     // the place of its first.
     let away = |b: &Point| (b.x, b.y) != (all[0].x, all[0].y);
-    let Some(after) = all.iter().position(away) else {
+    let Some(still) = all[1..].iter().position(away) else {
         return area;
     };
-    let (lead, b) = (start + after as u32 - 1, &all[after]);
+    let (lead, b) = (start + still as u32, &all[still + 1]);
     let (dx, dy) = (b.x - all[0].x, b.y - all[0].y);
     if rise * dy < 0.0 && dy.abs() * FLAT_SLOPE > dx.abs() {
         tips.push((index, lead));
