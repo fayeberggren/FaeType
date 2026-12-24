@@ -649,12 +649,7 @@ fn vary(
     let Some(gvar) = &source.gvar else {
         return Ok(());
     };
-    variation::gvar(gvar, glyph, coords, points, ends, deltas, &mut budget.work)?;
-    for (point, delta) in points.iter_mut().zip(&deltas.total) {
-        point[0] += delta[0];
-        point[1] += delta[1];
-    }
-    Ok(())
+    variation::gvar(gvar, glyph, coords, points, ends, deltas, &mut budget.work)
 }
 
 /// Appends `glyph`'s points, `depth` composites deep, to `scratch`, and

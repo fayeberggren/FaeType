@@ -357,15 +357,12 @@ impl Glyf<'_, '_> {
             self.layers.points[at].resize(count, [0.0; 2]);
             let (default, others) = self.layers.points.split_at_mut(1);
             let mut points = Work::new(u64::MAX);
-            let applied = self.scratch.deltas.tuple.apply(
-                &tuple,
-                &default[0][base..],
-                ends,
-                &mut others[at - 1][base..],
-                &mut points,
-            );
+            let (original, deltas) = (&default[0][base..], &mut self.scratch.deltas);
+            deltas.clear(original.len());
+            let applied = deltas.apply(&tuple, original, ends, &mut points);
             work.charge(points.spent / POINTS + 1)?;
             applied?;
+            deltas.add_to(&mut others[at - 1][base..]);
         }
     }
 }

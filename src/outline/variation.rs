@@ -14,7 +14,7 @@
 use std::ops::Range;
 
 use super::super::tables::Result;
-use super::super::tables::gvar::{Gvar, Tuple};
+use super::super::tables::gvar::{Gvar, STEP, Tuple};
 use super::super::tables::var::{Avar, Axis, to_2_14};
 use super::{Point, Setting, Work};
 
@@ -40,21 +40,16 @@ pub fn normalize(axes: &[Axis], avar: Option<&Avar>, settings: &[Setting]) -> Ve
     coords.into_iter().map(to_2_14).collect()
 }
 
-/// The buffers delta application reuses.
+/// How far a glyph's points move, summed over its tuples, and what summing
+/// reuses.
 #[derive(Debug, Default)]
 pub struct Deltas {
-    /// The summed delta of each point.
-    pub total: Vec<Point>,
-    pub tuple: TupleDeltas,
-}
-
-/// The buffers of a tuple's deltas.
-#[derive(Debug, Default)]
-pub struct TupleDeltas {
-    /// The unpacked deltas, before the tuple's scalar.
-    x: Vec<f32>,
-    y: Vec<f32>,
-    /// The points the tuple lists, ascending, each with its delta.
+    /// The x of each point's sum, then their y, each with room for a step
+    /// of [`Tuple::add`] after them.
+    total: Vec<f32>,
+    /// A tuple's scaled deltas for the points it lists, laid out as `total`.
+    packed: Vec<f32>,
+    /// Those points, ascending, each with its delta.
     listed: Vec<Listed>,
 }
 
@@ -70,72 +65,95 @@ struct Listed {
 /// stands for 56.
 const APPLIED: u64 = 8;
 
-/// Sums into `deltas.total` the `gvar` deltas of `glyph` at `coords` for
-/// its points `original`, phantom points last, whose contours end at the
-/// ascending exclusive indices `ends`, charging `work` as it goes: the
-/// shared point numbers and the axes of every tuple header, then for every
-/// tuple applied as [`TupleDeltas::apply`] does. It fails where a tuple
-/// applied is malformed, or once the count passes `work`'s limit; variations
-/// cut short before their tuples move nothing. O(min(m + t × (a + n + l),
-/// limit) + l) for m shared point numbers, t tuples, a axes, n points, and l
-/// listed deltas per tuple.
+/// Moves the points `points` of `glyph`, phantom points last, whose contours
+/// end at the ascending exclusive indices `ends`, by its `gvar` deltas at
+/// `coords`, charging `work` as it goes: the shared point numbers and the
+/// axes of every tuple header, then for every tuple applied as
+/// [`Deltas::apply`] does. It fails where a tuple applied is malformed, or
+/// once the count passes `work`'s limit; variations cut short before their
+/// tuples move nothing. O(min(m + n + t × a + w, limit)) for m shared point
+/// numbers, n points, t tuples of a axes, and the w that applying some takes.
 pub fn gvar(
     gvar: &Gvar,
     glyph: u16,
     coords: &[i32],
-    original: &[Point],
+    points: &mut [Point],
     ends: &[usize],
     deltas: &mut Deltas,
     work: &mut Work,
 ) -> Result<()> {
-    let Deltas { total, tuple } = deltas;
-    total.clear();
-    total.resize(original.len(), [0.0, 0.0]);
     let Some(mut tuples) = gvar.glyph(glyph, work)? else {
         return Ok(());
     };
     work.charge(tuples.len() as u64 * coords.len().max(1) as u64)?;
-    while let Some(next) = tuples.next(|region| region.scalar(coords), work)? {
-        tuple.apply(&next, original, ends, total, work)?;
+    deltas.clear(points.len());
+    while let Some(tuple) = tuples.next(|region| region.scalar(coords), work)? {
+        deltas.apply(&tuple, points, ends, work)?;
     }
+    deltas.add_to(points);
     Ok(())
 }
 
-impl TupleDeltas {
-    /// Adds to `total` how far `tuple` moves each of a glyph's points
+impl Deltas {
+    /// Sets the sums of `count` points to 0. O(n) for n points.
+    pub fn clear(&mut self, count: usize) {
+        zeros(&mut self.total, count);
+    }
+
+    /// Adds each point's sum to `points`. O(n) for n points.
+    pub fn add_to(&self, points: &mut [Point]) {
+        let (x, y) = self.total.split_at(self.total.len() / 2);
+        for (point, (x, y)) in points.iter_mut().zip(x.iter().zip(y)) {
+            add(point, [*x, *y]);
+        }
+    }
+
+    /// Adds to the sums how far `tuple` moves each of a glyph's points
     /// `original`, phantom points last, whose contours end at the ascending
     /// exclusive indices `ends`. It charges `work` for the points, which IUP
     /// may infer, and the listed deltas before their part is done, and for
-    /// their runs, which it counts as it unpacks them. O(n + l) for n points
-    /// and l listed deltas.
+    /// their runs, which it counts as it unpacks them. O(r + d) for r runs of
+    /// d deltas where the tuple lists every point; else O(r + l + c + p) for
+    /// l listed points, c contours, and the p points of those that hold one.
     #[inline(always)]
     pub fn apply(
         &mut self,
         tuple: &Tuple,
         original: &[Point],
         ends: &[usize],
-        total: &mut [Point],
         work: &mut Work,
     ) -> Result<()> {
-        let TupleDeltas { x, y, listed } = self;
         let count = original.len();
         let packed = tuple.points.listed(count);
         // The unit charged for each point number of its own stands for
         // its delta too.
         let own = if tuple.private { tuple.points.count } else { 0 };
         work.charge((count + packed - own) as u64)?;
-        tuple.deltas(packed, x, y, work)?;
-        let scalar = tuple.scalar;
-        let mut deltas = x.iter().zip(&*y).map(|(x, y)| [x * scalar, y * scalar]);
         if tuple.points.all() {
-            for (total, delta) in total.iter_mut().zip(deltas) {
-                add(total, delta);
-            }
-            return Ok(());
+            return tuple.add(count, axes(&mut self.total), work);
         }
+        zeros(&mut self.packed, packed);
+        tuple.add(packed, axes(&mut self.packed), work)?;
+        self.infer(tuple, original, ends)
+    }
+
+    /// Adds to the sums the deltas of the points that `tuple` lists, which
+    /// `packed` holds, and those they imply (OpenType, `gvar`, Inferred deltas
+    /// for un-referenced point numbers): the points of a gap between two
+    /// listed points of a contour, where the last comes before the first, take
+    /// theirs from these. O(l + c + p) as for [`Deltas::apply`].
+    #[inline(never)]
+    fn infer(&mut self, tuple: &Tuple, original: &[Point], ends: &[usize]) -> Result<()> {
+        let Deltas {
+            total,
+            packed,
+            listed,
+        } = self;
         listed.clear();
+        let (x, y) = packed.split_at(packed.len() / 2);
+        let mut deltas = x.iter().zip(y).map(|(&x, &y)| [x, y]);
         tuple.points.each(|point| {
-            let Some(delta) = deltas.next().filter(|_| point < count) else {
+            let Some(delta) = deltas.next().filter(|_| point < original.len()) else {
                 return;
             };
             // A point listed again takes the sum of its deltas.
@@ -144,18 +162,53 @@ impl TupleDeltas {
                 _ => listed.push(Listed { point, delta }),
             }
         })?;
+        let mut total = axes(total);
         for listed in &*listed {
-            add(&mut total[listed.point], listed.delta);
+            total[0][listed.point] += listed.delta[0];
+            total[1][listed.point] += listed.delta[1];
         }
-        let (mut start, mut rest) = (0, &listed[..]);
+        let (mut start, mut rest) = (0, listed.iter().peekable());
         for &end in ends {
-            let (contour, after) =
-                rest.split_at(rest.iter().take_while(|listed| listed.point < end).count());
-            infer(original, total, start..end, contour);
-            (start, rest) = (end, after);
+            let contour = start..end;
+            start = end;
+            let Some(first) = rest.next_if(|first| first.point < end) else {
+                continue;
+            };
+            let mut last = first;
+            while let Some(next) = rest.next_if(|next| next.point < end) {
+                infer(original, &mut total, last.point + 1..next.point, last, next);
+                last = next;
+            }
+            infer(
+                original,
+                &mut total,
+                last.point + 1..contour.end,
+                last,
+                first,
+            );
+            infer(
+                original,
+                &mut total,
+                contour.start..first.point,
+                last,
+                first,
+            );
         }
         Ok(())
     }
+}
+
+/// Fills `to` with zeros for the x and the y of `count` points and a step
+/// more. O(count).
+fn zeros(to: &mut Vec<f32>, count: usize) {
+    to.clear();
+    to.resize(2 * (count + STEP), 0.0);
+}
+
+/// The x and the y in `values`, which [`zeros`] filled.
+fn axes(values: &mut [f32]) -> [&mut [f32]; 2] {
+    let (x, y) = values.split_at_mut(values.len() / 2);
+    [x, y]
 }
 
 /// Moves `phantoms`, the phantom points of `glyph`, by its `gvar` deltas at
@@ -207,28 +260,28 @@ fn add(point: &mut Point, delta: Point) {
     point[1] += delta[1];
 }
 
-/// Adds to `total` the deltas of the points of `contour` that `listed`, its
-/// listed ones in ascending order, leaves out (OpenType, `gvar`, Inferred
-/// deltas for un-referenced point numbers): each gap's from the listed points
-/// at its two ends, where the last of the contour comes before the first.
-/// O(n) for the contour's n points.
-fn infer(original: &[Point], total: &mut [Point], contour: Range<usize>, listed: &[Listed]) {
-    let (Some(first), Some(mut before)) = (listed.first(), listed.last()) else {
+/// Adds to `total` the deltas of the points of `gap`, which those of the
+/// listed points `a` and `b` imply. O(n) for n points.
+#[inline(always)]
+fn infer(
+    original: &[Point],
+    total: &mut [&mut [f32]; 2],
+    gap: Range<usize>,
+    a: &Listed,
+    b: &Listed,
+) {
+    if gap.is_empty() {
         return;
-    };
-    let mut start = contour.start;
-    let gaps = listed.iter().map(|after| (after, after.point));
-    for (after, end) in gaps.chain([(first, contour.end)]) {
-        if start < end {
-            let [x, y] = [0, 1].map(|axis| {
-                let [a, b] = [before, after].map(|at| (original[at.point][axis], at.delta[axis]));
-                inferred(a, b)
-            });
-            for (total, point) in total[start..end].iter_mut().zip(&original[start..end]) {
-                add(total, [x(point[0]), y(point[1])]);
-            }
+    }
+    for (axis, total) in total.iter_mut().enumerate() {
+        let [a, b] = [a, b].map(|at| (original[at.point][axis], at.delta[axis]));
+        if a.1 == 0.0 && b.1 == 0.0 {
+            continue;
         }
-        (before, start) = (after, end + 1);
+        let delta = inferred(a, b);
+        for (total, point) in total[gap.clone()].iter_mut().zip(&original[gap.clone()]) {
+            *total += delta(point[axis]);
+        }
     }
 }
 
@@ -262,6 +315,13 @@ mod tests {
     /// A tuple of a test table: its peak, its packed points or `None` for
     /// all, and its x and y deltas.
     pub type Spec = (i16, Option<Vec<u8>>, Vec<i8>, Vec<i8>);
+
+    /// Each point's sum in `deltas`.
+    fn sums(deltas: &Deltas) -> Vec<Point> {
+        let mut points = vec![[0.0; 2]; deltas.total.len() / 2 - STEP];
+        deltas.add_to(&mut points);
+        points
+    }
 
     /// A `gvar` of one axis and one glyph of `tuples`. O(n).
     pub fn gvar_table(tuples: &[Spec]) -> Vec<u8> {
@@ -321,23 +381,50 @@ mod tests {
         let gvar = Gvar::new(&table, 1).unwrap();
         let mut deltas = Deltas::default();
         let mut work = Work::new(u64::MAX);
-        super::gvar(&gvar, 0, &[16384], &original, &[4], &mut deltas, &mut work).unwrap();
+        super::gvar(
+            &gvar,
+            0,
+            &[16384],
+            &mut original.clone(),
+            &[4],
+            &mut deltas,
+            &mut work,
+        )
+        .unwrap();
         // One header of one axis, and a tuple of 5 points listing 2, with a
         // run of deltas on each axis.
         assert_eq!(work.spent, 1 + 5 + 2 + 2);
-        assert_eq!(deltas.total[0], [10.0, 4.0]);
-        assert_eq!(deltas.total[1], [20.0, 4.0]);
-        assert_eq!(deltas.total[2], [30.0, 4.0]);
+        assert_eq!(sums(&deltas)[0], [10.0, 4.0]);
+        assert_eq!(sums(&deltas)[1], [20.0, 4.0]);
+        assert_eq!(sums(&deltas)[2], [30.0, 4.0]);
         // Beyond the larger x, point 3 takes that point's delta.
-        assert_eq!(deltas.total[3], [30.0, 4.0]);
+        assert_eq!(sums(&deltas)[3], [30.0, 4.0]);
         // Outside every contour, point 4 takes no inferred delta.
-        assert_eq!(deltas.total[4], [0.0, 0.0]);
+        assert_eq!(sums(&deltas)[4], [0.0, 0.0]);
         // Halfway along the axis, the tuple's scalar halves every delta.
-        super::gvar(&gvar, 0, &[8192], &original, &[4], &mut deltas, &mut work).unwrap();
-        assert_eq!(deltas.total[1], [10.0, 2.0]);
+        super::gvar(
+            &gvar,
+            0,
+            &[8192],
+            &mut original.clone(),
+            &[4],
+            &mut deltas,
+            &mut work,
+        )
+        .unwrap();
+        assert_eq!(sums(&deltas)[1], [10.0, 2.0]);
         // At the default or the other side, nothing moves.
-        super::gvar(&gvar, 0, &[-8192], &original, &[4], &mut deltas, &mut work).unwrap();
-        assert!(deltas.total.iter().all(|d| *d == [0.0, 0.0]));
+        super::gvar(
+            &gvar,
+            0,
+            &[-8192],
+            &mut original.clone(),
+            &[4],
+            &mut deltas,
+            &mut work,
+        )
+        .unwrap();
+        assert!(sums(&deltas).iter().all(|d| *d == [0.0, 0.0]));
         // A header read and no tuple applied.
         assert_eq!(work.spent, 2 * 10 + 1);
     }
@@ -352,8 +439,17 @@ mod tests {
         let gvar = Gvar::new(&table, 1).unwrap();
         let mut deltas = Deltas::default();
         let mut work = Work::new(u64::MAX);
-        super::gvar(&gvar, 0, &[16384], &original, &[3], &mut deltas, &mut work).unwrap();
-        assert_eq!(deltas.total, [[6.0, -5.0], [7.0, -5.0], [8.0, -4.0]]);
+        super::gvar(
+            &gvar,
+            0,
+            &[16384],
+            &mut original.clone(),
+            &[3],
+            &mut deltas,
+            &mut work,
+        )
+        .unwrap();
+        assert_eq!(sums(&deltas), [[6.0, -5.0], [7.0, -5.0], [8.0, -4.0]]);
     }
 
     #[test]
@@ -368,12 +464,21 @@ mod tests {
         let gvar = Gvar::new(&table, 1).unwrap();
         let (mut deltas, mut work) = (Deltas::default(), Work::new(u64::MAX));
         let ends = [2, 7];
-        super::gvar(&gvar, 0, &[16384], &original, &ends, &mut deltas, &mut work).unwrap();
+        super::gvar(
+            &gvar,
+            0,
+            &[16384],
+            &mut original.clone(),
+            &ends,
+            &mut deltas,
+            &mut work,
+        )
+        .unwrap();
         // The listed points share their y but not their y deltas, so the
         // points between them take none.
         let y = [0.0, 0.0, 0.0, 2.0, 0.0, 5.0, 0.0];
         let x = [0.0, 0.0, 10.0, 10.0, 15.0, 20.0, 20.0];
-        assert_eq!(deltas.total, [0, 1, 2, 3, 4, 5, 6].map(|i| [x[i], y[i]]));
+        assert_eq!(sums(&deltas), [0, 1, 2, 3, 4, 5, 6].map(|i| [x[i], y[i]]));
     }
 
     #[test]
@@ -384,8 +489,17 @@ mod tests {
         let table = gvar_table(&[(16384, Some(vec![2, 0x01, 0, 2]), vec![8, 0], vec![0, 0])]);
         let gvar = Gvar::new(&table, 1).unwrap();
         let (mut deltas, mut work) = (Deltas::default(), Work::new(u64::MAX));
-        super::gvar(&gvar, 0, &[16384], &original, &[4], &mut deltas, &mut work).unwrap();
-        assert_eq!(deltas.total, [8.0, 6.0, 0.0, 2.0].map(|x| [x, 0.0]));
+        super::gvar(
+            &gvar,
+            0,
+            &[16384],
+            &mut original.clone(),
+            &[4],
+            &mut deltas,
+            &mut work,
+        )
+        .unwrap();
+        assert_eq!(sums(&deltas), [8.0, 6.0, 0.0, 2.0].map(|x| [x, 0.0]));
     }
 
     #[test]
@@ -397,7 +511,15 @@ mod tests {
         let gvar = Gvar::new(&table, 1).unwrap();
         let (mut deltas, mut work) = (Deltas::default(), Work::new(u64::MAX));
         let original = [[0.0, 0.0]; 2];
-        let varied = super::gvar(&gvar, 0, &[16384], &original, &[2], &mut deltas, &mut work);
+        let varied = super::gvar(
+            &gvar,
+            0,
+            &[16384],
+            &mut original.clone(),
+            &[2],
+            &mut deltas,
+            &mut work,
+        );
         assert_eq!(varied, Err(TRUNCATED));
     }
 
@@ -430,10 +552,19 @@ mod tests {
         for coord in [one, 12_000, half, 1, 0, -one] {
             let coords = [i32::from(coord)];
             let mut work = Work::new(u64::MAX);
-            super::gvar(&gvar, 0, &coords, &original, &[3], &mut deltas, &mut work).unwrap();
+            super::gvar(
+                &gvar,
+                0,
+                &coords,
+                &mut original.clone(),
+                &[3],
+                &mut deltas,
+                &mut work,
+            )
+            .unwrap();
             let mut phantoms = [[0.0; 2]; 4];
             move_phantoms(&gvar, 0, &coords, 7, &mut phantoms, &mut work).unwrap();
-            assert_eq!(phantoms, deltas.total[3..], "at {coord}");
+            assert_eq!(phantoms, sums(&deltas)[3..], "at {coord}");
         }
         let mut phantoms = [[0.0; 2]; 4];
         let mut work = Work::new(u64::MAX);
@@ -477,8 +608,17 @@ mod tests {
         let mut deltas = Deltas::default();
         let original = [[0.0; 2]; 7];
         let mut whole = Work::new(u64::MAX);
-        super::gvar(&gvar, 0, &[16384], &original, &[3], &mut deltas, &mut whole).unwrap();
-        assert_eq!(deltas.total[3..], phantoms);
+        super::gvar(
+            &gvar,
+            0,
+            &[16384],
+            &mut original.clone(),
+            &[3],
+            &mut deltas,
+            &mut whole,
+        )
+        .unwrap();
+        assert_eq!(sums(&deltas)[3..], phantoms);
     }
 
     #[test]
@@ -502,8 +642,9 @@ mod tests {
             let read = |limit| {
                 let (mut deltas, mut work) = (Deltas::default(), Work::new(limit));
                 let coords = [16384];
-                super::gvar(&gvar, 0, &coords, &original, &[3], &mut deltas, &mut work)?;
-                let whole = (deltas.total, work.spent);
+                let mut moved = original.to_vec();
+                super::gvar(&gvar, 0, &coords, &mut moved, &[3], &mut deltas, &mut work)?;
+                let whole = (moved, work.spent);
                 let (mut phantoms, mut work) = ([[0.0; 2]; 4], Work::new(limit));
                 move_phantoms(&gvar, 0, &coords, 7, &mut phantoms, &mut work)?;
                 Ok((whole, (phantoms, work.spent)))
