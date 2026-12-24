@@ -1060,6 +1060,40 @@ mod tests {
     }
 
     #[test]
+    fn a_face_fails_alone_but_for_the_stream() {
+        let post = Tag::new(b"post");
+        let glyf = contour_glyphs(0, &[(&[(300, 300, true)], 0)]);
+        let end = 4 + glyf.len() + 4;
+        let file = woff2(&[
+            (7, None, 4, vec![1; 4]),
+            (10, None, 0, glyf),
+            (7, None, 4, vec![2; 4]),
+            (5, None, 4, vec![3; 4]),
+        ]);
+        // The second face lists a transformed `glyf` without its `loca`.
+        let mut file = collection(file, &[&[0], &[1, 2], &[2]]);
+        let posts = |file: &[u8], faces| -> Result<(Vec<Option<u8>>, usize)> {
+            let (mut stream, wanted) = (Vec::new(), [post]);
+            let faces = super::super::tables(file, faces, &wanted, &mut stream)?;
+            let first = |face: Decoded| face.tables[0].data.as_deref().unwrap()[0];
+            let first = faces.map(|face| face.ok().map(first)).collect();
+            Ok((first, stream.len()))
+        };
+        assert_eq!(posts(&file, 0..3), Ok((vec![Some(1), None, Some(2)], end)));
+        for (index, opens) in [(0, true), (1, false), (2, true), (3, false)] {
+            assert_eq!(super::super::open(&file, index).is_ok(), opens, "{index}");
+        }
+        // The stream runs as far as the faces asked for take it, and one that
+        // ends before that gives none of them.
+        assert_eq!(posts(&file, 0..1), Ok((vec![Some(1)], 4)));
+        let length = u32::from_be_bytes(file[20..24].try_into().unwrap()) - 12;
+        file[20..24].copy_from_slice(&length.to_be_bytes());
+        file.truncate(file.len() - 12);
+        assert_eq!(posts(&file, 0..1), Ok((vec![Some(1)], 4)));
+        assert!(posts(&file, 0..3).is_err());
+    }
+
+    #[test]
     fn unpacks_only_faces_that_agree_on_what_they_share() {
         let glyf = |format| contour_glyphs(format, &[(&[(300, 300, true)], 0)]);
         let file = woff2(&[
