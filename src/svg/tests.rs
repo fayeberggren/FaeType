@@ -3405,6 +3405,11 @@ fn a_picture_of_one_colour_is_its_coverage_and_that_colour() {
             Some([0.0, 0.0, 0.0, 1.0]),
         ),
         (format!(r#"{RED}{rect}/>"#), None),
+        // One that shows nowhere.
+        (
+            format!(r#"{RED}{rect} fill-opacity="0" stroke="lime" stroke-opacity="0"/>"#),
+            red,
+        ),
         // Outside the area, and too small to draw at this size.
         (format!(r#"{RED}<path d="M0 0h2v9"/>"#), None),
         (format!(r#"{RED}<path d="M9 9h.001v.001"/>"#), red),

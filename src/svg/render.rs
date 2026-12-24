@@ -1093,8 +1093,12 @@ impl<'a> Compiler<'a> {
             })?;
             return Ok(None);
         }
+        // Another text colour may show what a glyph leaves clear.
+        let glyph = self.context.opentype;
+        let shows =
+            |paint: &paint::Paint| glyph || !matches!(paint, paint::Paint::Solid([.., 0.0]));
         let mut extent = None;
-        if let Some(paint) = fill
+        if let Some(paint) = fill.filter(shows)
             && let Some((shape, bounds)) =
                 self.fill_shape(&commands, &state.transform, style.fill_rule)?
         {
@@ -1104,7 +1108,7 @@ impl<'a> Compiler<'a> {
             })?;
             extent = Some(bounds);
         }
-        if let Some((paint, stroke_style)) = stroke
+        if let Some((paint, stroke_style)) = stroke.filter(|(paint, _)| shows(paint))
             && let Some((shape, bounds)) = self.stroke_shape(&commands, &stroke_style, state)?
         {
             let op = Op::Fill {
