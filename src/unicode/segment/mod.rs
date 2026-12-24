@@ -89,7 +89,7 @@ struct Boundaries<'a, const WIDTH: usize> {
     /// The place looked at last, and the last held one.
     at: usize,
     held: usize,
-    /// The cell there, without a break once that is given.
+    /// The cell there, without [`HELD`] once the break at the held place is given.
     cell: u16,
 }
 
@@ -98,12 +98,13 @@ impl<const WIDTH: usize> Iterator for Boundaries<'_, WIDTH> {
 
     #[inline(always)]
     fn next(&mut self) -> Option<(usize, u16)> {
-        loop {
+        if self.cell & HELD != 0 {
+            self.cell -= HELD;
             if self.cell & data::BREAK != 0 {
-                let answers = self.cell;
-                self.cell -= data::BREAK;
-                return Some((self.at, answers));
+                return Some((self.at, self.cell));
             }
+        }
+        loop {
             self.at = self.next;
             let class = match Place::read(self.text, self.at) {
                 Some((place, next)) => {
@@ -117,14 +118,17 @@ impl<const WIDTH: usize> Iterator for Boundaries<'_, WIDTH> {
                 }
             };
             self.cell = self.automaton.step(self.cell, class);
-            if self.cell & (HOLD | HELD) != 0 {
-                let before = self.held;
-                if self.cell & HOLD != 0 {
-                    self.held = self.at;
-                }
-                if self.cell & HELD != 0 {
-                    return Some((before, 0));
-                }
+            match self.cell & (data::BREAK | HOLD | HELD) {
+                0 => continue,
+                data::BREAK => return Some((self.at, self.cell)),
+                _ => {}
+            }
+            let before = self.held;
+            if self.cell & HOLD != 0 {
+                self.held = self.at;
+            }
+            if self.cell & HELD != 0 {
+                return Some((before, 0));
             }
         }
     }
