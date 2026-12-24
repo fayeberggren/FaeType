@@ -159,6 +159,10 @@ const LINE: &str = "
     LB31   ÷
 ";
 
+/// The cells of a row, so that a cell with its answers cleared is the place of the
+/// next state's row.
+const WIDTH: usize = 1 << ANSWERS;
+
 /// Each table's name, the field of a character's class in it, the property
 /// that a plain name in its rules is a value of, and the rules.
 const AUTOMATA: [(&str, &str, &str, &str); 4] = [
@@ -236,17 +240,20 @@ fn check_named(
 pub fn generate(ucd: &Ucd, header: &str, columns: &mut Columns) -> Result<String, String> {
     let mut out = format!(
         "{header}/// There is a boundary before the character.
-pub(super) const BREAK: u16 = {BREAK};
-/// It is a mandatory break.
-pub(super) const MANDATORY: u16 = {MANDATORY};
-/// What follows decides whether there is one.
-pub const HOLD: u16 = {HOLD};
-/// There is one where `HOLD` was last answered.
-pub const HELD: u16 = {HELD};
-/// The character is a mark on the one before it (LB9, WB4, SB5).
-pub(super) const MARK: u16 = {MARK};
-/// The bits of the answers, below the next state.
-pub(super) const ANSWERS: u32 = {ANSWERS};
+pub const BREAK: u8 = {BREAK};
+/// It is a mandatory line break.
+pub const MANDATORY: u8 = {MANDATORY};
+/// What follows decides whether there is a boundary before the character.
+pub const HOLD: u8 = {HOLD};
+/// There is one where [`HOLD`] was answered last before this place, which may answer
+/// it again, since what follows allows one there.
+pub const HELD: u8 = {HELD};
+/// The character is a mark on the one before it, and no boundary parts them (LB9, WB4,
+/// SB5).
+pub const MARK: u8 = {MARK};
+/// How many cells a state has: one for each column, below the bits of the state, where
+/// a cell has its answers.
+pub(super) const WIDTH: usize = {WIDTH};
 
 "
     );
@@ -275,22 +282,22 @@ pub(super) const ANSWERS: u32 = {ANSWERS};
         columns.insert(field, kind_of.iter().map(class).collect());
         classes.push(cells(kinds.len()));
 
-        // The end's column is the last of a row, whose width is a power of two.
-        let (width, height) = (
-            classes.len().next_power_of_two().max(1 << ANSWERS),
-            rows.len(),
-        );
+        // The end's column is the last of a row.
         let end = classes.len() - 1;
-        classes.resize(width, vec![0; height]);
-        classes.swap(end, width - 1);
+        if end >= WIDTH {
+            return Err(format!("{table} has {end} columns"));
+        }
+        classes.resize(WIDTH, vec![0; rows.len()]);
+        classes.swap(end, WIDTH - 1);
         writeln!(
             out,
             "/// A row for each state of the rules `{table}`, the first at the text's start,
 /// with a cell for each column of `props`'s `{table}`, and the last for the text's end.
-pub(super) static {table}: [[u16; {width}]; {height}] = ["
+pub(super) static {table}: [[u16; WIDTH]; {}] = [",
+            rows.len()
         )
         .unwrap();
-        for state in 0..height {
+        for state in 0..rows.len() {
             out.push_str("[\n");
             trie::list(&mut out, classes.iter().map(|class| class[state]));
             out.push_str("],\n");

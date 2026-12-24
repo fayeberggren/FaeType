@@ -75,8 +75,9 @@ impl Place {
     }
 }
 
-/// A kind of character that the passes over a text tell apart, by its number: what a
-/// pass takes it for is a look in a table of 256 bytes, so any number is one.
+/// A kind of character that the passes over a text tell apart, by its number, which
+/// another version of Unicode gives to others: what a pass takes it for is a look in a
+/// table of 256 bytes, so any number is one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Class(pub u8);
 

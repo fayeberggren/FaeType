@@ -3595,10 +3595,11 @@ A pass over a text of your own can read each character's place once and give its
 class to several rules at a time, as `segment::flags` does for grapheme clusters
 and lines:
 
-- `Automaton::step` takes the cell of one kind of boundary from character to
-  character.
+- `Automaton::step` takes the `Cell` of one kind of boundary from character to
+  character, and `Cell::answers` says what lies before each.
 - `Class::bidi` and `Class::bracket` give what UAX #9 asks.
-- `Class` is its number, by which you can keep a table of your own.
+- `Class` is its number, by which you can keep a table of your own. The numbers
+  change with each version of Unicode, so make the table while the program runs.
 
 **Normalisation.** Most characters stay as they are in a form. Two kinds may
 not: those that the form replaces, and those that may join the one before them,
@@ -3627,7 +3628,7 @@ no rule of the set tells apart. A cell is the next state, whether
 there is a boundary before the character, and whether it is a mark on the one
 before it. Where a rule also reads what follows a boundary, the cell of a later
 character decides it, so a text is read once, in order, and nothing is kept but
-the cell and the last place that waits. The four tables take 18 KiB.
+the cell and the last place that waits. The four tables take 21 KiB.
 
 **Line-break tailoring.** The opportunities are those of CSS
 `line-break: normal`:

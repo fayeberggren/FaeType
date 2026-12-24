@@ -13,37 +13,41 @@ use super::props::{self, Class, Place};
 #[path = "../tables/segment.rs"]
 mod data;
 
-use data::ANSWERS;
-/// A break is where the automaton last answered `HOLD` before this cell, which may
-/// answer it again, since what follows allows one there.
-pub use data::HELD;
-/// What follows decides whether there is a break here.
-pub use data::HOLD;
+use data::WIDTH;
+pub use data::{BREAK, HELD, HOLD, MANDATORY, MARK};
+
+/// A grapheme cluster boundary, in [`flags`].
+pub const GRAPHEME: u8 = 4;
 
 /// The compiled rules of one kind of boundary: `rows` has one for each state, and
 /// `columns` each class's column.
 #[derive(Clone, Copy)]
-pub struct Automaton<const WIDTH: usize> {
+pub struct Automaton {
     rows: &'static [[u16; WIDTH]],
     columns: &'static [u8; 256],
 }
 
+/// What an automaton says of the place before a character, and its state behind that;
+/// by default those at the text's start.
+#[derive(Clone, Copy, Default)]
+pub struct Cell(u16);
+
 /// UAX #29's grapheme clusters, words, and sentences.
-pub const GRAPHEMES: Automaton<32> = Automaton {
+pub const GRAPHEMES: Automaton = Automaton {
     rows: &data::GRAPHEME,
     columns: &props::GRAPHEME,
 };
-pub const WORDS: Automaton<32> = Automaton {
+pub const WORDS: Automaton = Automaton {
     rows: &data::WORD,
     columns: &props::WORD,
 };
-pub const SENTENCES: Automaton<32> = Automaton {
+pub const SENTENCES: Automaton = Automaton {
     rows: &data::SENTENCE,
     columns: &props::SENTENCE,
 };
 
 /// The rules of [`flags`] for line breaks. O(1).
-pub fn lines(chinese_or_japanese: bool) -> Automaton<64> {
+pub fn lines(chinese_or_japanese: bool) -> Automaton {
     Automaton {
         rows: &data::LINE,
         columns: match chinese_or_japanese {
@@ -53,36 +57,40 @@ pub fn lines(chinese_or_japanese: bool) -> Automaton<64> {
     }
 }
 
-impl<const WIDTH: usize> Automaton<WIDTH> {
-    /// The cell after `cell`, 0 at the text's start, for a character of `class`, or
-    /// for the text's end: the answers for the place before it, [`BREAK`],
-    /// [`MANDATORY`], [`MARK`], [`HOLD`], and [`HELD`], and above them the state,
-    /// which is all of a cell that the next step reads. O(1).
+impl Cell {
+    /// [`BREAK`], [`MANDATORY`], [`HOLD`], [`HELD`], and [`MARK`]. O(1).
     #[inline(always)]
-    pub fn step(self, cell: u16, class: Option<Class>) -> u16 {
-        let row = usize::from(cell >> ANSWERS << ANSWERS) * (WIDTH >> ANSWERS);
+    pub fn answers(self) -> u8 {
+        self.0 as u8 & (WIDTH - 1) as u8
+    }
+}
+
+impl Automaton {
+    /// The cell behind `cell` for a character of `class`, or for the text's end. O(1).
+    #[inline(always)]
+    pub fn step(self, cell: Cell, class: Option<Class>) -> Cell {
+        let row = usize::from(cell.0) & !(WIDTH - 1);
         let column = class.map_or(WIDTH - 1, |class| {
             usize::from(self.columns[usize::from(class.0)])
         });
-        self.rows.as_flattened()[row + column]
+        Cell(self.rows.as_flattened()[row + column])
     }
 
-    /// The boundaries in `text`, with the answers there. O(1); iterating is O(n) for
-    /// n bytes.
-    fn boundaries(self, text: &str) -> Boundaries<'_, WIDTH> {
+    /// The boundaries in `text`. O(1); iterating is O(n) for n bytes.
+    fn boundaries(self, text: &str) -> Boundaries<'_> {
         Boundaries {
             automaton: self,
             text: text.as_bytes(),
             next: 0,
             at: 0,
             held: 0,
-            cell: 0,
+            cell: Cell::default(),
         }
     }
 }
 
-struct Boundaries<'a, const WIDTH: usize> {
-    automaton: Automaton<WIDTH>,
+struct Boundaries<'a> {
+    automaton: Automaton,
     text: &'a [u8],
     /// Where the next character starts, or past the text after its end.
     next: usize,
@@ -90,18 +98,29 @@ struct Boundaries<'a, const WIDTH: usize> {
     at: usize,
     held: usize,
     /// The cell there, without [`HELD`] once the break at the held place is given.
-    cell: u16,
+    cell: Cell,
 }
 
-impl<const WIDTH: usize> Iterator for Boundaries<'_, WIDTH> {
-    type Item = (usize, u16);
+impl Boundaries<'_> {
+    /// The boundary at the place looked at last. O(1).
+    #[inline(always)]
+    fn here(&self) -> Break {
+        Break {
+            offset: self.at,
+            mandatory: self.cell.answers() & MANDATORY != 0,
+        }
+    }
+}
+
+impl Iterator for Boundaries<'_> {
+    type Item = Break;
 
     #[inline(always)]
-    fn next(&mut self) -> Option<(usize, u16)> {
-        if self.cell & HELD != 0 {
-            self.cell -= HELD;
-            if self.cell & data::BREAK != 0 {
-                return Some((self.at, self.cell));
+    fn next(&mut self) -> Option<Break> {
+        if self.cell.answers() & HELD != 0 {
+            self.cell.0 -= u16::from(HELD);
+            if self.cell.answers() & BREAK != 0 {
+                return Some(self.here());
             }
         }
         loop {
@@ -118,25 +137,27 @@ impl<const WIDTH: usize> Iterator for Boundaries<'_, WIDTH> {
                 }
             };
             self.cell = self.automaton.step(self.cell, class);
-            match self.cell & (data::BREAK | HOLD | HELD) {
+            match self.cell.answers() & (BREAK | HOLD | HELD) {
                 0 => continue,
-                data::BREAK => return Some((self.at, self.cell)),
+                BREAK => return Some(self.here()),
                 _ => {}
             }
-            let before = self.held;
-            if self.cell & HOLD != 0 {
+            let offset = self.held;
+            if self.cell.answers() & HOLD != 0 {
                 self.held = self.at;
             }
-            if self.cell & HELD != 0 {
-                return Some((before, 0));
+            if self.cell.answers() & HELD != 0 {
+                return Some(Break {
+                    offset,
+                    mandatory: false,
+                });
             }
         }
     }
 }
 
-/// A line break opportunity before the character at `offset`, or at the
-/// end of the text; `mandatory` for one after a hard line break and at the
-/// end of the text.
+/// A boundary before the character at `offset`, or at the end of the text; `mandatory`
+/// for a line break after a hard one and at the end of the text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Break {
     pub offset: usize,
@@ -145,8 +166,8 @@ pub struct Break {
 
 /// The boundaries of `text`'s extended grapheme clusters (UAX #29, section
 /// 3.1.1). O(1); iterating is O(n) for n bytes.
-pub fn graphemes(text: &str) -> impl Iterator<Item = usize> + '_ {
-    GRAPHEMES.boundaries(text).map(|(offset, _)| offset)
+pub fn graphemes(text: &str) -> impl Iterator<Item = usize> {
+    GRAPHEMES.boundaries(text).map(|found| found.offset)
 }
 
 /// The end of the extended grapheme cluster that starts at `start`, which
@@ -160,34 +181,21 @@ pub fn next_grapheme_boundary(text: &str, start: usize) -> usize {
 
 /// The boundaries of `text`'s words (UAX #29, section 4.1.1). O(1);
 /// iterating is O(n) for n bytes.
-pub fn words(text: &str) -> impl Iterator<Item = usize> + '_ {
-    WORDS.boundaries(text).map(|(offset, _)| offset)
+pub fn words(text: &str) -> impl Iterator<Item = usize> {
+    WORDS.boundaries(text).map(|found| found.offset)
 }
 
 /// The boundaries of `text`'s sentences (UAX #29, section 5.1.1). O(1);
 /// iterating is O(n) for n bytes.
-pub fn sentences(text: &str) -> impl Iterator<Item = usize> + '_ {
-    SENTENCES.boundaries(text).map(|(offset, _)| offset)
+pub fn sentences(text: &str) -> impl Iterator<Item = usize> {
+    SENTENCES.boundaries(text).map(|found| found.offset)
 }
 
 /// The line break opportunities of `text`, those of [`flags`], after its
 /// start and up to its end. O(1); iterating is O(n) for n bytes.
-pub fn line_breaks(text: &str, chinese_or_japanese: bool) -> impl Iterator<Item = Break> + '_ {
-    let breaks = lines(chinese_or_japanese).boundaries(text);
-    breaks.map(|(offset, cell)| Break {
-        offset,
-        mandatory: cell & data::MANDATORY != 0,
-    })
+pub fn line_breaks(text: &str, chinese_or_japanese: bool) -> impl Iterator<Item = Break> {
+    lines(chinese_or_japanese).boundaries(text)
 }
-
-/// A line break opportunity, in [`flags`].
-pub const BREAK: u8 = data::BREAK as u8;
-/// A mandatory line break.
-pub const MANDATORY: u8 = data::MANDATORY as u8;
-/// A grapheme cluster boundary.
-pub const GRAPHEME: u8 = 4;
-/// A mark on the character before it (LB9); no line breaks between them.
-pub const MARK: u8 = data::MARK as u8;
 
 /// What lies at each byte offset of `text`: a grapheme cluster boundary, a
 /// line break opportunity, a mandatory one, a mark; at its length, the first
@@ -201,23 +209,24 @@ pub const MARK: u8 = data::MARK as u8;
 pub fn flags(text: &str, chinese_or_japanese: bool) -> Vec<u8> {
     let lines = lines(chinese_or_japanese);
     let mut flags = vec![0; text.len() + 1];
-    let (mut at, mut cluster, mut line, mut held) = (0, 0, 0, 0);
+    let (mut at, mut held) = (0, 0);
+    let (mut cluster, mut line) = (Cell::default(), Cell::default());
     while let Some((place, next)) = Place::read(text.as_bytes(), at) {
         cluster = GRAPHEMES.step(cluster, Some(place.class()));
         line = lines.step(line, Some(place.class()));
-        flags[at] = line as u8 & (BREAK | MANDATORY | MARK);
-        if cluster & data::BREAK != 0 {
+        flags[at] = line.answers() & (BREAK | MANDATORY | MARK);
+        if cluster.answers() & BREAK != 0 {
             flags[at] |= GRAPHEME;
         }
-        if line & HELD != 0 {
+        if line.answers() & HELD != 0 {
             flags[held] |= BREAK;
         }
-        if line & HOLD != 0 {
+        if line.answers() & HOLD != 0 {
             held = at;
         }
         at = next;
     }
-    if lines.step(line, None) & HELD != 0 {
+    if lines.step(line, None).answers() & HELD != 0 {
         flags[held] |= BREAK;
     }
     flags[at] = GRAPHEME | BREAK | MANDATORY;

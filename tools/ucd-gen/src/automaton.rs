@@ -21,13 +21,13 @@ pub const BREAK: u16 = 1;
 /// It is mandatory.
 pub const MANDATORY: u16 = 2;
 /// Whether there is one depends on what follows.
-pub const HOLD: u16 = 4;
+pub const HOLD: u16 = 8;
 /// There is one where [`HOLD`] was last answered.
-pub const HELD: u16 = 8;
+pub const HELD: u16 = 16;
 /// The character is a mark on the one before, which `X M* →` hides.
-pub const MARK: u16 = 16;
-/// The bits of the answers.
-pub const ANSWERS: u32 = 5;
+pub const MARK: u16 = 32;
+/// The bits of the answers, of which `segment::GRAPHEME` has the one between.
+pub const ANSWERS: u32 = 6;
 
 /// A set of symbols, a bit for each. The symbols are kinds of character,
 /// then the text's end and its start.
