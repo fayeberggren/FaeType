@@ -1542,6 +1542,8 @@ it where something changed.
 - **What is parsed** is the table directory, `COLR`, `OS/2`, `cmap`, `fvar`,
   `head`, `hhea`, `maxp`, `name`, `post`, and the script lists of `GSUB` and
   `GPOS`.
+- **What a file may cost:** its faces together read at most four times its size
+  and 16 MiB of these tables. A WOFF2 file is decoded once for all its faces.
 
 | Case | What the rescan does |
 |---|---|

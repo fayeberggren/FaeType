@@ -268,8 +268,8 @@ When you change pixels on purpose:
 - colour glyphs (COLR pictures and colour bitmaps), whether a face has colour,
   and EBDT bitmaps;
 - `MATH` tables with stretching, and `BASE` tables with baselines;
-- WOFF and WOFF2 faces decoded in part (`container::tables`), which must give
-  the whole face's tables and lengths;
+- the faces of WOFF and WOFF2 files decoded in part, all of a file together
+  (`container::tables`), which must give each whole face's tables and lengths;
 - WOFF and WOFF2 files written of one in eight of the fonts up to 16 KiB, which
   must unpack.
 

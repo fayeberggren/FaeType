@@ -74,7 +74,7 @@ fn by_offset(directory: &Directory) -> Vec<(usize, Record)> {
 /// The WOFF file `data` as an sfnt, its tables in the order that they have
 /// in the file. O(t log t + n) for t tables and n bytes of the sfnt.
 pub fn unpack(data: &[u8]) -> Result<Vec<u8>> {
-    let decoded = woff(data, &|_| true)?;
+    let decoded = woff(data, None)?;
     let tables = decoded.tables.into_iter();
     let face = Sfnt {
         version: decoded.flavor,

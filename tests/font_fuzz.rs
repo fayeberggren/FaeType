@@ -229,59 +229,69 @@ fn is_sfnt(flavor: u32) -> bool {
     Directory::parse(&empty, 0).is_ok()
 }
 
-/// Checks that face `index` of the WOFF or WOFF2 file `data`, when it
-/// decodes whole to an sfnt, decodes in part for each of [`PARTS`]: listing
-/// the whole face's tables, each but `glyf`,
+/// Checks that each of the first `faces` of the WOFF or WOFF2 file `data`
+/// that decodes whole to an sfnt decodes in part for each of [`PARTS`], all
+/// of them together: listing the whole face's tables, each but `glyf`,
 /// which a WOFF2 transform may rebuild at another length, at the whole
 /// face's length, and giving each table asked for as the whole face holds
 /// it and no other. The seeds' `glyf` tables stay well within a short
 /// `loca`'s reach, past which the whole face's `loca` takes longer offsets
 /// than a part lists, as its `head` then says. O(output bytes × parts).
-fn check_parts(data: &[u8], index: u32) -> Result<(), String> {
-    let Ok(whole) = container::open(data, index) else {
+fn check_parts(data: &[u8], faces: u32) -> Result<(), String> {
+    let opened = (0..faces).map(|index| container::open(data, index).ok());
+    let opened: Vec<_> = opened.collect();
+    if opened.iter().all(Option::is_none) {
         return Ok(());
-    };
-    let directory = match Directory::parse(&whole.data, whole.offset) {
-        Ok(directory) => directory,
-        // The decoded face starts with the flavor the file gives it, and is
-        // refused when mutation made that no sfnt's.
-        Err(_) if container::tables(data, index, &[]).is_ok_and(|face| !is_sfnt(face.flavor)) => {
-            return Ok(());
-        }
-        Err(error) => return Err(format!("face {index}'s decoded directory: {error:?}")),
-    };
-    let font = Font::new(&whole.data, &directory);
+    }
     for part in PARTS {
         let wanted: Vec<Tag> = part.iter().map(|tag| Tag::new(tag)).collect();
-        let decoded = container::tables(data, index, &wanted)
-            .map_err(|error| format!("face {index} decodes whole but not in part: {error:?}"))?
-            .tables;
-        let tags: Vec<Tag> = decoded.iter().map(|table| table.tag).collect();
-        let whole_tags: Vec<Tag> = directory.records().iter().map(|r| r.tag).collect();
-        if tags != whole_tags {
-            return Err(format!(
-                "face {index} lists {tags:?} in part, {whole_tags:?} whole"
-            ));
-        }
-        for table in &decoded {
-            let given = table.data.as_deref();
-            let asked = wanted.contains(&table.tag);
-            if (asked && given != font.table(table.tag)) || (!asked && given.is_some()) {
+        let mut stream = Vec::new();
+        let decoded = container::tables(data, 0..faces, &wanted, &mut stream)
+            .map_err(|error| format!("a face decodes whole but none in part: {error:?}"))?;
+        for ((index, decoded), whole) in decoded.enumerate().zip(&opened) {
+            let Some(whole) = whole else {
+                continue;
+            };
+            let decoded = decoded.map_err(|error| {
+                format!("face {index} decodes whole but not in part: {error:?}")
+            })?;
+            let directory = match Directory::parse(&whole.data, whole.offset) {
+                Ok(directory) => directory,
+                // The decoded face starts with the flavor the file gives it,
+                // and is refused when mutation made that no sfnt's.
+                Err(_) if !is_sfnt(decoded.flavor) => continue,
+                Err(error) => {
+                    return Err(format!("face {index}'s decoded directory: {error:?}"));
+                }
+            };
+            let font = Font::new(&whole.data, &directory);
+            let tags: Vec<Tag> = decoded.tables.iter().map(|table| table.tag).collect();
+            let whole_tags: Vec<Tag> = directory.records().iter().map(|r| r.tag).collect();
+            if tags != whole_tags {
                 return Err(format!(
-                    "face {index}'s {:?} decoded in part differs from the whole face's",
-                    table.tag
+                    "face {index} lists {tags:?} in part, {whole_tags:?} whole"
                 ));
             }
-            // A length is the whole face's, but a WOFF2 glyf not rebuilt
-            // keeps its origLength.
-            let length = directory.find(table.tag).map(|record| record.length);
-            if table.tag != Tag::new(b"glyf") && Some(table.length) != length {
-                return Err(format!(
-                    "face {index}'s {:?} is {} bytes in part, {} whole",
-                    table.tag,
-                    number(table.length),
-                    length.map_or_else(|| "absent".into(), number)
-                ));
+            for table in &decoded.tables {
+                let given = table.data.as_deref();
+                let asked = wanted.contains(&table.tag);
+                if (asked && given != font.table(table.tag)) || (!asked && given.is_some()) {
+                    return Err(format!(
+                        "face {index}'s {:?} decoded in part differs from the whole face's",
+                        table.tag
+                    ));
+                }
+                // A length is the whole face's, but a WOFF2 glyf not rebuilt
+                // keeps its origLength.
+                let length = directory.find(table.tag).map(|record| record.length);
+                if table.tag != Tag::new(b"glyf") && Some(table.length) != length {
+                    return Err(format!(
+                        "face {index}'s {:?} is {} bytes in part, {} whole",
+                        table.tag,
+                        number(table.length),
+                        length.map_or_else(|| "absent".into(), number)
+                    ));
+                }
             }
         }
     }
@@ -355,11 +365,10 @@ fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
         check_writers(data)?;
     }
     let faces = container::faces(data).unwrap_or(1).min(4);
-    let woff = matches!(container::format(data), Ok(Format::Woff | Format::Woff2));
+    if let Ok(Format::Woff | Format::Woff2) = container::format(data) {
+        check_parts(data, faces)?;
+    }
     for index in 0..faces {
-        if woff {
-            check_parts(data, index)?;
-        }
         let Ok(face) = Face::parse(Cow::Owned(data.to_vec()), index) else {
             continue;
         };

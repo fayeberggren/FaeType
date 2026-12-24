@@ -3388,12 +3388,56 @@ fn held(face: &FaceRecord) -> String {
     )
 }
 
+/// The records of the font file at `path`.
+fn records_of(path: &Path) -> record::FileFaces {
+    let size = fs::metadata(path).unwrap().len();
+    let mut records = record::Records::default();
+    let at = records.push_bytes(path.as_os_str().as_encoded_bytes());
+    let mut builder = record::Builder::default();
+    let read = record::read_file(path, size, 0, &mut records, at, &mut builder).unwrap();
+    read.share(Arc::new(records))
+}
+
+#[test]
+fn records_the_faces_of_a_woff2_collection_as_of_a_plain_one() {
+    let fonts = ["One", "Two", "Three"].map(|family| font(&spec(family, "abc")));
+    let plain = collection(&fonts);
+    let packed = crate::container::to_woff2(&plain).unwrap();
+    let root = TempDir::new("packed");
+    let [plain, packed] = [("a.ttc", plain), ("a.woff2", packed)].map(|(name, data)| {
+        let read = records_of(&root.write(name, data));
+        assert_eq!(read.failed, 0, "{name}");
+        read.faces.iter().map(held).collect::<Vec<_>>()
+    });
+    assert_eq!(plain.len(), 3);
+    assert_eq!(plain, packed);
+}
+
+/// The faces of a file that share a large table are read within one budget,
+/// four times the file's size and 16 MiB, also those of a WOFF2 file, whose
+/// size is the compressed one.
+#[test]
+fn reads_the_faces_of_a_file_within_one_budget() {
+    use crate::container::{Sfnt, to_woff2, write};
+    let font = font(&spec("Shared", "abc"));
+    let mut face = Sfnt::read(&font, 0).unwrap();
+    let mut post = face.tables[&Tag::new(b"post")].to_vec();
+    post.resize(3_000_000, 0);
+    face.tables.insert(Tag::new(b"post"), post.into());
+    let plain = write(&vec![face; 16]).unwrap();
+    let packed = to_woff2(&plain).unwrap();
+    let root = TempDir::new("budget");
+    for (name, data, recorded) in [("a.ttc", plain, 9), ("a.woff2", packed, 5)] {
+        let read = records_of(&root.write(name, data));
+        assert_eq!((read.faces.len(), read.failed), (recorded, 16 - recorded));
+    }
+}
+
 /// A WOFF or WOFF2 face's record, made from only the tables a record
 /// reads, is the record of the sfnt the whole file decodes to: KaTeX's
 /// builds of both, when fetched.
 #[test]
 fn records_woff_and_woff2_faces_as_their_whole_sfnts() {
-    use std::os::unix::ffi::OsStrExt;
     let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/data/katex/fonts");
     let Ok(entries) = fs::read_dir(&fonts) else {
         not_run("records of WOFF and WOFF2 faces", "katex/fonts");
@@ -3409,13 +3453,9 @@ fn records_woff_and_woff2_faces_as_their_whole_sfnts() {
     files.sort();
     assert!(files.len() >= 2);
     let records = |path: &Path| {
-        let size = fs::metadata(path).unwrap().len();
-        let mut records = record::Records::default();
-        let at = records.push_bytes(path.as_os_str().as_bytes());
-        let mut builder = record::Builder::default();
-        let read = record::read_file(path, size, 0, &mut records, at, &mut builder).unwrap();
+        let read = records_of(path);
         assert_eq!(read.failed, 0, "{}", path.display());
-        read.share(Arc::new(records)).faces
+        read.faces
     };
     let root = TempDir::new("whole");
     for file in &files {
@@ -3573,12 +3613,7 @@ fn bounds_names_and_rejects_short_loca() {
     tables.push((b"loca", vec![0; 2]));
     tables.sort_by_key(|(tag, _)| **tag);
     let data = sfnt(0x0001_0000, &tables);
-    let mut builder = record::Builder::default();
-    let path = root.write("loca.ttf", &data);
-    let mut records = record::Records::default();
-    let path_at = records.push_bytes(path.as_os_str().as_encoded_bytes());
-    let size = data.len() as u64;
-    let read = record::read_file(&path, size, 0, &mut records, path_at, &mut builder).unwrap();
+    let read = records_of(&root.write("loca.ttf", &data));
     assert_eq!((read.faces.len(), read.failed), (0, 1));
 }
 

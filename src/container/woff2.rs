@@ -16,7 +16,7 @@ use super::super::tables::glyf::{
     ON_CURVE, OVERLAP_SIMPLE, REPEAT, X_SAME_OR_POSITIVE, X_SHORT, Y_SAME_OR_POSITIVE, Y_SHORT,
 };
 use super::super::tables::{Error, Reader, Result, Tag, slice, u16_at};
-use super::{Decoded, Sfnt, Table, failed, write};
+use super::{Decoded, Sfnt, Table, failed, wants, write};
 use crate::compress::{Brotli, Limits};
 
 pub use encode::to_woff2;
@@ -188,31 +188,43 @@ pub fn faces(data: &[u8]) -> Result<u32> {
 /// The tables of a face.
 struct Listed {
     flavor: u32,
-    /// Sorted by tag, the first that the face lists of each.
-    entries: Vec<Entry>,
+    /// Their places in the directory, sorted by tag, the first that the face
+    /// lists of each.
+    tables: Vec<u16>,
     /// A transformed `glyf` and its `loca`.
     glyf: Option<(Entry, Entry)>,
     /// A transformed `hmtx` and its `hhea`.
     hmtx: Option<(Entry, Entry)>,
 }
 
+impl Listed {
+    /// Whether the tables `wanted` take a transformed `glyf` rebuilt: it, its
+    /// `loca`, and a transformed `hmtx`, whose side bearings it gives. O(w)
+    /// for w tables wanted.
+    fn rebuilds(&self, wanted: Option<&[Tag]>) -> bool {
+        let bearings = self.hmtx.is_some() && wants(wanted, HMTX);
+        self.glyf.is_some() && (bearings || wants(wanted, GLYF) || wants(wanted, LOCA))
+    }
+}
+
 impl Header {
+    /// The directory's entries of the tables of `face`.
+    fn entries<'a>(&'a self, face: &'a Listed) -> impl Iterator<Item = &'a Entry> {
+        let tables = face.tables.iter();
+        tables.map(|&index| &self.entries[usize::from(index)])
+    }
+
     /// The tables of face `index`, checked for those that a transform takes.
     /// O(t log t) for t tables.
     fn face(&self, index: usize) -> Result<Listed> {
-        let face = self.faces.get(index);
-        let (flavor, mut indices) = face
-            .cloned()
-            .ok_or(Error::Malformed("face index past the file"))?;
+        let (flavor, mut tables) = self.faces[index].clone();
         let tag = |index: u16| self.entries[usize::from(index)].tag;
         // A stable sort keeps the first listed of two tables with one tag first.
-        indices.sort_by_key(|&index| tag(index));
-        indices.dedup_by_key(|index| tag(*index));
-        let entries = indices.iter().map(|&i| self.entries[usize::from(i)]);
-        let entries: Vec<Entry> = entries.collect();
-        let find = |tag: Tag| {
-            let at = entries.binary_search_by_key(&tag, |entry| entry.tag);
-            at.ok().map(|at| entries[at])
+        tables.sort_by_key(|&index| tag(index));
+        tables.dedup_by_key(|index| tag(*index));
+        let find = |wanted: Tag| {
+            let at = tables.binary_search_by_key(&wanted, |&index| tag(index));
+            at.ok().map(|at| self.entries[usize::from(tables[at])])
         };
         // A table when it is transformed, with the other its rebuilding takes.
         let transformed = |tag, other, missing| match find(tag).filter(|table| table.transformed) {
@@ -229,7 +241,7 @@ impl Header {
         }
         Ok(Listed {
             flavor,
-            entries,
+            tables,
             glyf,
             hmtx,
         })
@@ -248,92 +260,115 @@ impl Header {
         }
         Ok(stream)
     }
+
+    /// Where in the decompressed stream the last table ends that is read for
+    /// the tables `wanted` of `face`: beside those the `hhea` of a transformed
+    /// `hmtx`, and a transformed `glyf` for `head` too, whose
+    /// `indexToLocFormat` it gives. O(t × w) for t tables and w wanted.
+    fn end(&self, face: &Listed, wanted: Option<&[Tag]>) -> usize {
+        let read = |entry: &&Entry| match entry.tag {
+            GLYF if face.glyf.is_some() => face.rebuilds(wanted) || wants(wanted, HEAD),
+            LOCA if face.glyf.is_some() => false,
+            HHEA if face.hmtx.is_some() && wants(wanted, HMTX) => true,
+            tag => wants(wanted, tag),
+        };
+        let ends = self.entries(face).filter(read);
+        ends.map(|entry| entry.range().end).max().unwrap_or(0)
+    }
+
+    /// The tables of `face` taken from the decompressed `stream`, only those
+    /// `wanted` with their data. A transformed `glyf` and `loca` are rebuilt
+    /// if [`Listed::rebuilds`] says so, a `glyf` past `limit` bytes not. With
+    /// a transformed `glyf`, `head`'s `indexToLocFormat` is the offset size
+    /// of the `loca` rebuilt, or else the one the transform states.
+    /// O(t × w + n) for t tables, w wanted, and n bytes of the tables rebuilt
+    /// and of a `head` that is changed.
+    fn decode<'a>(
+        &self,
+        face: &Listed,
+        wanted: Option<&[Tag]>,
+        stream: &'a [u8],
+        limit: u64,
+    ) -> Result<Decoded<'a>> {
+        let stored = |entry: &Entry| &stream[entry.range()];
+        let mut rebuilt = match face.glyf {
+            Some((glyf, loca)) if face.rebuilds(wanted) => {
+                Some(reconstruct_glyf(stored(&glyf), loca.original, limit)?)
+            }
+            _ => None,
+        };
+        // Whether loca's offsets take four bytes, for head.
+        let long = match (&rebuilt, face.glyf) {
+            (Some(rebuilt), _) => Some(rebuilt.long),
+            (None, Some((glyf, _))) if wants(wanted, HEAD) => Some(long_offsets(stored(&glyf))?),
+            _ => None,
+        };
+        let mut tables = Vec::with_capacity(face.tables.len());
+        for entry in self.entries(face) {
+            let tag = entry.tag;
+            let data = match (tag, &mut rebuilt, face.hmtx) {
+                (GLYF, Some(rebuilt), _) => Some(Cow::Owned(std::mem::take(&mut rebuilt.glyf))),
+                (LOCA, Some(rebuilt), _) => Some(Cow::Owned(std::mem::take(&mut rebuilt.loca))),
+                _ if !wants(wanted, tag) => None,
+                (HMTX, Some(rebuilt), Some((_, hhea))) => {
+                    let metrics = u16_at(stored(&hhea), 34)?;
+                    let (data, x_mins) = (stored(entry), &rebuilt.x_mins);
+                    let whole = reconstruct_hmtx(data, metrics, x_mins, entry.original)?;
+                    Some(Cow::Owned(whole))
+                }
+                _ => {
+                    let mut data = Cow::Borrowed(stored(entry));
+                    if let (HEAD, Some(long)) = (tag, long) {
+                        set_offset_size(&mut data, long);
+                    }
+                    Some(data)
+                }
+            };
+            let length = data
+                .as_ref()
+                .map_or(entry.original, |data| data.len() as u32);
+            let data = data.filter(|_| wants(wanted, tag));
+            tables.push(Table { tag, length, data });
+        }
+        Ok(Decoded {
+            flavor: face.flavor,
+            tables,
+        })
+    }
 }
 
-/// Face `index` of a WOFF2 file, the tables `wanted` holds decoded: the
-/// Brotli stream runs only as far as the last of them ends, or the last
-/// table read for them, unless every table of the file is wanted, and a
-/// transformed `glyf` and `loca` are rebuilt only when one of them is
-/// wanted or a transformed `hmtx` is, whose side bearings they give. With
-/// a transformed `glyf`, `head`'s `indexToLocFormat` is the offset size of
-/// the `loca` rebuilt, or else the one the transform states, so `head`
-/// runs the stream to that `glyf`'s end. A stream run to its declared end
-/// must end there, and one run part way must not. A collection's face may
-/// list one table 65.535 times, and only the first of each tag it lists is
-/// read, so no byte of the stream is copied twice. O(t log t + n) for t
-/// tables listed and n bytes of the stream and the rebuilt tables, calling
-/// `wanted` per table.
-pub fn decode(data: &[u8], index: u32, wanted: &dyn Fn(Tag) -> bool) -> Result<Decoded<'static>> {
+/// Those of the faces `faces` that a WOFF2 file has, each with only the
+/// tables `wanted` names decoded, all of them for `None`. The Brotli stream
+/// runs once, into `stream`, as far as the last table ends that a face takes,
+/// or to its end when every table of the file is wanted; one run to its
+/// declared end must end there, and one run part way must not. The faces
+/// borrow their tables from it, so one that many list takes no more than one
+/// of them. A face fails alone when its own tables do, and with all others
+/// when the stream does. O(f + t × w + t log t + n) for f faces that list t
+/// tables, w wanted, and n bytes of the stream, plus [`Header::decode`] for
+/// each face taken.
+pub fn decode<'a>(
+    data: &[u8],
+    faces: Range<u32>,
+    wanted: Option<&'a [Tag]>,
+    stream: &'a mut Vec<u8>,
+) -> Result<impl Iterator<Item = Result<Decoded<'a>>> + use<'a>> {
     let header = header(data)?;
-    let Listed {
-        flavor,
-        entries,
-        glyf,
-        hmtx,
-    } = header.face(index as usize)?;
-    let limits = Limits::font(data.len());
-    if header.total > limits.output {
+    let limit = Limits::font(data.len()).output;
+    if header.total > limit {
         return Err(Error::Limit("decoded font size"));
     }
-    let bearings = hmtx.is_some() && wanted(HMTX);
-    let rebuild = glyf.is_some() && (wanted(GLYF) || wanted(LOCA) || bearings);
-    // The tables read from the stream.
-    let read = |entry: &&Entry| match entry.tag {
-        GLYF if glyf.is_some() => rebuild || wanted(HEAD),
-        LOCA if glyf.is_some() => false,
-        HHEA if bearings => true,
-        tag => wanted(tag),
-    };
-    let ends = entries.iter().filter(read).map(|entry| entry.range().end);
-    let mut end = ends.max().unwrap_or(0);
-    // Every table of the file wanted, as for a whole face, runs the stream
-    // to its end, which must be its declared end.
-    if header.entries.iter().all(|entry| wanted(entry.tag)) {
-        end = header.total as usize;
-    }
-    let stream = header.run(data, end)?;
-    let stored = |entry: &Entry| &stream[entry.range()];
-    let mut rebuilt = match glyf {
-        Some((glyf, loca)) if rebuild => Some(reconstruct_glyf(
-            stored(&glyf),
-            loca.original,
-            limits.output,
-        )?),
-        _ => None,
-    };
-    // Whether loca's offsets take four bytes, for head.
-    let long = match (&rebuilt, glyf) {
-        (Some(rebuilt), _) => Some(rebuilt.long),
-        (None, Some((glyf, _))) if wanted(HEAD) => Some(long_offsets(stored(&glyf))?),
-        _ => None,
-    };
-    let mut tables = Vec::with_capacity(entries.len());
-    for entry in &entries {
-        let tag = entry.tag;
-        let data = match (tag, &mut rebuilt, hmtx) {
-            (GLYF, Some(rebuilt), _) => Some(std::mem::take(&mut rebuilt.glyf)),
-            (LOCA, Some(rebuilt), _) => Some(std::mem::take(&mut rebuilt.loca)),
-            _ if !wanted(tag) => None,
-            (HMTX, Some(rebuilt), Some((_, hhea))) => {
-                let metrics = u16_at(stored(&hhea), 34)?;
-                let (data, x_mins) = (stored(entry), &rebuilt.x_mins);
-                Some(reconstruct_hmtx(data, metrics, x_mins, entry.original)?)
-            }
-            _ => {
-                let mut data = stored(entry).to_vec();
-                if let (HEAD, Some(long), Some(format)) = (tag, long, data.get_mut(50..52)) {
-                    format.copy_from_slice(&u16::from(long).to_be_bytes());
-                }
-                Some(data)
-            }
-        };
-        let length = data
-            .as_ref()
-            .map_or(entry.original, |data| data.len() as u32);
-        let data = data.filter(|_| wanted(tag)).map(Cow::Owned);
-        tables.push(Table { tag, length, data });
-    }
-    Ok(Decoded { flavor, tables })
+    let faces = faces.start as usize..header.faces.len().min(faces.end as usize);
+    let faces: Vec<_> = faces.map(|index| header.face(index)).collect();
+    let whole = header.entries.iter().all(|entry| wants(wanted, entry.tag));
+    let ends = faces.iter().flatten().map(|face| match whole {
+        true => header.total as usize,
+        false => header.end(face, wanted),
+    });
+    *stream = header.run(data, ends.max().unwrap_or(0))?;
+    let stream = &**stream;
+    let faces = faces.into_iter();
+    Ok(faces.map(move |face| header.decode(&face?, wanted, stream, limit)))
 }
 
 /// The WOFF2 file `data` as an sfnt or, of several faces, a collection, in
@@ -386,7 +421,7 @@ pub fn unpack(data: &[u8]) -> Result<Vec<u8>> {
         if *paired != loca.index {
             return Err(UNPAIRED);
         }
-        if let Some(head) = face.entries.iter().find(|entry| entry.tag == HEAD) {
+        if let Some(head) = header.entries(face).find(|entry| entry.tag == HEAD) {
             let long = rebuilt.long;
             if *heads.entry(head.index).or_insert(long) != long {
                 return Err(Error::Malformed("WOFF2 head of unlike loca"));
@@ -405,7 +440,7 @@ pub fn unpack(data: &[u8]) -> Result<Vec<u8>> {
         }
     }
     let faces = listed.iter().map(|face| {
-        let tables = face.entries.iter().map(|entry| {
+        let tables = header.entries(face).map(|entry| {
             let table = &*tables[usize::from(entry.index)];
             (entry.tag, Cow::Borrowed(table))
         });
@@ -845,6 +880,7 @@ mod tests {
     use super::super::super::tables::tests::{Bytes, sfnt};
     use super::super::super::tables::{Directory, Font, glyf};
     use super::super::super::test_memory::peak_while;
+    use super::super::tests::first_face;
     use super::*;
 
     /// Appends the low `count` bits of `value`, least significant first.
@@ -971,7 +1007,7 @@ mod tests {
         (indices[0], indices[7]) = (1, 2);
         let file = collection(file, &[&indices]);
         let name = Tag::new(b"name");
-        let (face, peak) = peak_while(|| super::super::tables(&file, 0, &[HEAD, name]).unwrap());
+        let (face, peak) = peak_while(|| first_face(&file, &[HEAD, name]).unwrap());
         // The face's list, two bytes a table, as it grows and is sorted.
         assert!(peak < 512 << 10, "{peak} bytes");
         let held = face
@@ -982,6 +1018,42 @@ mod tests {
         let (whole, peak) = peak_while(|| super::super::open(&file, 0).unwrap());
         assert_eq!(whole.data.len(), 12 + 2 * 16 + 4 + (4 << 10));
         assert!(peak < 512 << 10, "{peak} bytes");
+    }
+
+    #[test]
+    fn faces_share_one_run_of_the_stream() {
+        let [name, post] = [Tag::new(b"name"), Tag::new(b"post")];
+        let faces = [1, 2, 3].map(|fill| Sfnt {
+            version: 0x0001_0000,
+            tables: [
+                (name, vec![fill; 8].into()),
+                (post, vec![7; 4 << 10].into()),
+            ]
+            .into(),
+        });
+        let file = to_woff2(&write(&faces).unwrap()).unwrap();
+        let (mut stream, wanted) = (Vec::new(), [name, post]);
+        // The file has no fourth face.
+        let decoded = super::super::tables(&file, 0..4, &wanted, &mut stream).unwrap();
+        let decoded: Vec<Decoded> = decoded.collect::<Result<_>>().unwrap();
+        assert_eq!(decoded.len(), 3);
+        let held = |face: &Decoded| -> Vec<(Tag, Vec<u8>)> {
+            let tables = face.tables.iter();
+            let held = tables.map(|table| (table.tag, table.data.as_deref().unwrap().to_vec()));
+            held.collect()
+        };
+        for (face, sfnt) in decoded.iter().zip(&faces) {
+            let whole = sfnt
+                .tables
+                .iter()
+                .map(|(&tag, table)| (tag, table.to_vec()));
+            assert!(whole.eq(held(face)));
+        }
+        // One place in memory holds the `post` of all.
+        let place = |face: &Decoded| face.tables[1].data.as_deref().unwrap().as_ptr();
+        assert!(decoded.iter().all(|face| place(face) == place(&decoded[0])));
+        assert!(super::super::open(&file, 3).is_err());
+        assert!(super::super::open(&file, u32::MAX).is_err());
     }
 
     #[test]
@@ -1241,7 +1313,7 @@ mod tests {
             let files = large_face(glyphs, stated, head);
             assert!(draw_alike(&files), "{glyphs} glyphs, {stated}, {head}");
             let format = |wanted: &[Tag]| {
-                let face = super::super::tables(&files[0], 0, wanted).unwrap();
+                let face = first_face(&files[0], wanted).unwrap();
                 let table = |tag| face.tables.iter().find(|table| table.tag == tag).unwrap();
                 let head = Head::parse(table(HEAD).data.as_deref().unwrap()).unwrap();
                 (head.long_loca, table(LOCA).length as usize)
@@ -1361,7 +1433,7 @@ mod tests {
                 .map(|t| (t.tag, t.length, t.data.is_some()))
                 .collect()
         };
-        let part = super::super::tables(&file, 0, &[HHEA]).unwrap();
+        let part = first_face(&file, &[HHEA]).unwrap();
         assert_eq!(
             listed(&part),
             [
@@ -1371,7 +1443,7 @@ mod tests {
                 (LOCA, 8, false)
             ]
         );
-        let part = super::super::tables(&file, 0, &[HMTX]).unwrap();
+        let part = first_face(&file, &[HMTX]).unwrap();
         assert_eq!(part.tables[2].data.as_deref(), font.table(HMTX));
         assert_eq!(part.tables[0].length as usize, glyf_data.len());
         // A glyf transform that fails to rebuild fails only the tables
@@ -1381,9 +1453,9 @@ mod tests {
         let bad = file_of(index_format);
         assert!(super::super::open(&bad, 0).is_err());
         for wanted in [GLYF, LOCA, HMTX] {
-            assert!(super::super::tables(&bad, 0, &[wanted]).is_err());
+            assert!(first_face(&bad, &[wanted]).is_err());
         }
-        assert!(super::super::tables(&bad, 0, &[HHEA]).is_ok());
+        assert!(first_face(&bad, &[HHEA]).is_ok());
     }
 
     #[test]
@@ -1394,8 +1466,8 @@ mod tests {
             (63, Some(b"ABCD"), 10, vec![5, 6, 7]),
         ]);
         assert!(super::super::open(&file, 0).is_err());
-        assert!(super::super::tables(&file, 0, &[Tag::new(b"ABCD")]).is_err());
-        let face = super::super::tables(&file, 0, &[Tag::new(b"head")]).unwrap();
+        assert!(first_face(&file, &[Tag::new(b"ABCD")]).is_err());
+        let face = first_face(&file, &[Tag::new(b"head")]).unwrap();
         assert_eq!(face.tables[1].data.as_deref(), Some(&[1u8, 2, 3, 4][..]));
         assert_eq!(
             (face.tables[0].tag, face.tables[0].length),
@@ -1407,7 +1479,7 @@ mod tests {
             (1, None, 4, vec![1, 2, 3, 4]),
             (63, Some(b"ABCD"), 3, vec![]),
         ]);
-        assert!(super::super::tables(&file, 0, &[Tag::new(b"head")]).is_err());
+        assert!(first_face(&file, &[Tag::new(b"head")]).is_err());
     }
 
     #[test]
