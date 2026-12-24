@@ -43,6 +43,8 @@ pub(super) struct Row<'a> {
     holds: Option<Sieve>,
     /// How many ligatures have a number.
     ligatures: u16,
+    /// A bit for each type of its syllables.
+    types: u16,
     /// An edit cuts out what it touches ([`Row::touch`]).
     passed: RefCell<Passed>,
     breaks: Breaks,
@@ -82,6 +84,7 @@ impl<'a> Row<'a> {
             room: 0,
             holds: None,
             ligatures: 0,
+            types: 0,
             passed: RefCell::default(),
             breaks: Breaks::default(),
             notes: None,
@@ -509,14 +512,33 @@ impl<'a> Row<'a> {
         self.record(place).rank = rank;
     }
 
-    /// Makes `places` a syllable of a number and a type, for the cut.
+    /// Makes `places` a syllable of a number and a type up to 15, for the cut.
     /// O(places).
     pub fn set_syllable(&mut self, places: Range<Place>, number: u8, syllable_type: u8) {
-        self.touch(places.clone());
-        for place in places {
-            let record = self.record(place);
+        self.types |= 1 << syllable_type;
+        for record in self.rewrite(places) {
             (record.syllable, record.syllable_type) = (number, syllable_type);
         }
+    }
+
+    /// The syllable that begins at `start`, and its type. O(its glyphs).
+    pub fn syllable_at(&self, start: Place) -> (Range<Place>, u8) {
+        let first = &self[start];
+        let others = |&place: &Place| self[place].syllable != first.syllable;
+        let end = (start + 1..self.len()).find(others).unwrap_or(self.len());
+        (start..end, first.syllable_type)
+    }
+
+    /// Whether a syllable was cut that has one of `types`. O(types).
+    pub fn has_types(&self, types: &[u8]) -> bool {
+        types.iter().any(|&its| self.types >> its & 1 != 0)
+    }
+
+    /// The records of `places` side by side, for a script to change what isn't the glyph.
+    /// O(places), and as for an edit.
+    pub fn rewrite(&mut self, places: Range<Place>) -> &mut [Record] {
+        self.touch(places.clone());
+        self.slice(places)
     }
 
     pub fn set_home(&mut self, place: Place, home: Home) {
@@ -533,8 +555,8 @@ impl<'a> Row<'a> {
     /// Takes [`history::REPLACED`] from `places`, so that a script can ask what
     /// the next lookups replace. O(places).
     pub fn forget_replaced(&mut self, places: Range<Place>) {
-        for place in places {
-            self.record(place).history &= !history::REPLACED;
+        for record in self.slice(places) {
+            record.history &= !history::REPLACED;
         }
     }
 
@@ -640,6 +662,9 @@ impl<'a> Row<'a> {
     /// glyphs whose cluster falls), but of those before `places` only the ones
     /// that haven't sunk yet.
     pub fn one_cluster(&mut self, places: Range<Place>) {
+        if places.len() < 2 {
+            return;
+        }
         self.edit(places.len());
         self.settle(places.start);
         let Some(lowest) = self.lowest(places.clone()) else {
@@ -1028,7 +1053,7 @@ impl<'a> Row<'a> {
     /// The records of `places` side by side. O(1), or O(places) if the gap lies
     /// among them, and O(those that settle).
     #[inline]
-    fn slice(&mut self, places: Range<Place>) -> &mut [Record] {
+    pub fn slice(&mut self, places: Range<Place>) -> &mut [Record] {
         self.settle(places.start);
         if places.start < self.gap && self.gap < places.end {
             self.shift(places.end);

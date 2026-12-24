@@ -24,18 +24,18 @@ pub const fn stage(asks: &'static [Ask]) -> Stage {
 }
 
 /// Hands each syllable of one of `types` to `act`, which may put glyphs in and
-/// take them out, until the work is spent (W3). O(glyphs).
+/// take them out, until the work is spent (W3). O(glyphs), or O(types) if none was cut.
 pub fn syllables(job: &mut Job, types: &[u8], mut act: impl FnMut(&mut Job, Range<Place>)) {
+    if !job.row.has_types(types) {
+        return;
+    }
     let mut start = 0;
     while start < job.row.len() && !job.work.spent() {
-        let first = &job.row[start];
-        let has_type = types.contains(&first.syllable_type);
-        let own = |place: &Place| job.row[*place].syllable == first.syllable;
-        let end = start + (start..job.row.len()).take_while(own).count();
-        let behind = job.row.len() - end;
-        job.work.pass((end - start) as u64);
-        if has_type {
-            act(job, start..end);
+        let (places, its) = job.row.syllable_at(start);
+        let behind = job.row.len() - places.end;
+        job.work.pass(places.len() as u64);
+        if types.contains(&its) {
+            act(job, places);
         }
         start = job.row.len() - behind;
     }

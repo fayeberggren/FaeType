@@ -312,14 +312,6 @@ mod history {
     pub const INERT: u8 = 1 << 6;
 }
 
-/// A syllable as it was cut.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Syllable {
-    start: Place,
-    end: Place,
-    syllable_type: u8,
-}
-
 /// The automaton of a script's syllables, a constant that `ucd-gen` makes.
 struct Automaton {
     /// How many kinds it tells apart.

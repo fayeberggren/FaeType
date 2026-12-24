@@ -7,7 +7,7 @@
 pub(super) mod tables;
 
 use super::row::Row;
-use super::{Automaton, Place, Syllable};
+use super::{Automaton, Record};
 use crate::unicode::props;
 
 /// What the Indic, the Khmer, the Myanmar and the Universal shaper take
@@ -18,94 +18,89 @@ pub(super) fn kinds(character: char) -> [u8; 4] {
 
 /// Cuts the row, `turned` round or not, into syllables of `limit` characters at
 /// most: at each place the longest one, and of equally long ones the first of the
-/// table. Numbers them in the row. O(glyphs), and O(glyphs × limit) where long
-/// starts of syllables come to nothing.
-pub(super) fn cut(
-    row: &mut Row,
-    automaton: &Automaton,
-    limit: usize,
-    turned: bool,
-) -> Vec<Syllable> {
-    let mut syllables = Vec::new();
-    let mut start = 0;
+/// table. Numbers them in the row, and says that a break within one is unsafe.
+/// O(glyphs), and O(glyphs × limit) where long starts of syllables come to nothing.
+pub(super) fn cut(row: &mut Row, automaton: &Automaton, limit: usize, turned: bool) {
+    let (mut start, mut number) = (0, 0_u8);
     while start < row.len() {
-        let limit = match turned && is_end(row, automaton, start) {
+        let left = &row.all()[start..];
+        let limit = match turned && is_end(left, automaton) {
             true => 0,
             false => limit,
         };
-        let (syllable, seen, state) = longest(row, automaton, start, limit);
-        if seen > syllable.end || limit > 0 && seen == start + limit {
-            row.looked(start, seen);
+        let ((count, syllable_type), seen, state) = longest(left, automaton, limit);
+        if seen > count || limit > 0 && seen == limit {
+            row.looked(start, start + seen);
         }
         let cluster = row.cluster(start);
         if let Some(notes) = &mut row.notes {
             notes.cuts.push((cluster, state));
         }
-        let number = syllables.len() as u8;
-        row.set_syllable(start..syllable.end, number, syllable.syllable_type);
-        start = syllable.end;
-        syllables.push(syllable);
+        let places = start..start + count;
+        row.set_syllable(places.clone(), number, syllable_type);
+        start = places.end;
+        row.flag(places);
+        number = number.wrapping_add(1);
     }
-    syllables
 }
 
-/// The longest syllable at `start`. A single character always is one. In a run
-/// that is turned round none goes past its cluster, as what stands behind that
-/// comes before it in the text. With it the farthest place that it was found by, and
-/// the state in front of that. O(limit).
-fn longest(row: &Row, automaton: &Automaton, start: Place, limit: usize) -> (Syllable, Place, u8) {
-    let mut syllable = Syllable {
-        start,
-        end: start + 1,
-        syllable_type: 0,
-    };
-    let (mut state, mut seen) = (0, start);
-    for place in start..row.len().min(start + limit) {
-        seen = seen.max(place + 1);
-        let kind = match (row[place].kind, automaton.unseen) {
-            (kind, Some([zwnj, cgj])) if kind == zwnj => {
-                let next = behind(row, place, cgj);
-                seen = seen.max(next);
-                if is_mark(row, place, next) { cgj } else { kind }
+/// How many of `records` the longest syllable at their start takes, and its type. A
+/// single character always is one. In a run that is turned round none goes past its
+/// cluster, as what stands behind that comes before it in the text. With it the
+/// farthest place that it was found by, and the state in front of that. O(limit).
+fn longest(records: &[Record], automaton: &Automaton, limit: usize) -> ((usize, u8), usize, u8) {
+    let (mut longest, mut state, mut seen) = ((1, 0), 0, 0);
+    for (at, record) in records.iter().take(limit).enumerate() {
+        seen = seen.max(at + 1);
+        let kind = match automaton.unseen {
+            Some([zwnj, cgj]) if record.kind == zwnj => {
+                let next = behind(&records[at..], cgj);
+                seen = seen.max(at + next);
+                if is_mark(&records[at..], next) {
+                    cgj
+                } else {
+                    zwnj
+                }
             }
-            (kind, _) => kind,
+            _ => record.kind,
         };
         let next = usize::from(automaton.next[state * automaton.kinds + usize::from(kind)]);
-        if next == 0 || row[place].cluster < row[start].cluster {
-            seen -= usize::from(seen == place + 1);
+        if next == 0 || record.cluster < records[0].cluster {
+            seen -= usize::from(seen == at + 1);
             break;
         }
         state = next;
         if automaton.ends[state] != 0 {
-            syllable.end = place + 1;
-            syllable.syllable_type = automaton.ends[state];
+            longest = (at + 1, automaton.ends[state]);
         }
     }
-    (syllable, seen, state as u8)
+    (longest, seen, state as u8)
 }
 
-/// The next character behind `place` that isn't of the kind `cgj`, or the row's
-/// end. O(characters of that kind).
-fn behind(row: &Row, place: Place, cgj: u8) -> Place {
-    let next = (place + 1..row.len()).find(|&next| row[next].kind != cgj);
-    next.unwrap_or(row.len())
+/// The next character behind the first of `records` that isn't of the kind `cgj`, or
+/// their end. O(characters of that kind).
+fn behind(records: &[Record], cgj: u8) -> usize {
+    (1..records.len())
+        .find(|&next| records[next].kind != cgj)
+        .unwrap_or(records.len())
 }
 
-/// Whether the row has a mark at `next` that goes with the character at `place`:
-/// in a run that is turned round it has to be of its cluster. O(1).
-fn is_mark(row: &Row, place: Place, next: Place) -> bool {
-    next < row.len()
-        && row[next].cluster >= row[place].cluster
-        && props::get(row[next].character).general_category.is_mark()
+/// Whether `records` has a mark at `next` that goes with its first character: in a run
+/// that is turned round it has to be of its cluster. O(1).
+fn is_mark(records: &[Record], next: usize) -> bool {
+    next < records.len()
+        && records[next].cluster >= records[0].cluster
+        && props::get(records[next].character)
+            .general_category
+            .is_mark()
 }
 
-/// Whether the character at `place` of a turned run is a ZWNJ before what it
-/// ends, which is no sign that lacks a base. O(CGJs behind it).
+/// Whether the first of `records` in a turned run is a ZWNJ before what it ends, which
+/// is no sign that lacks a base. O(CGJs behind it).
 #[cold]
-fn is_end(row: &Row, automaton: &Automaton, place: Place) -> bool {
-    let ends = |[zwnj, cgj]: [u8; 2]| {
-        row[place].kind == zwnj && !is_mark(row, place, behind(row, place, cgj))
-    };
+fn is_end(records: &[Record], automaton: &Automaton) -> bool {
+    let ends =
+        |[zwnj, cgj]: [u8; 2]| records[0].kind == zwnj && !is_mark(records, behind(records, cgj));
     automaton.unseen.is_some_and(ends)
 }
 
@@ -117,7 +112,6 @@ mod tests {
 
     use super::tables::{indic, khmer, myanmar, universal};
     use super::*;
-    use crate::shape::Record;
     use crate::shape::work::{SYLLABLE, Work};
     use crate::tables::layout::Gdef;
 
@@ -540,20 +534,22 @@ mod tests {
                 ..Record::default()
             });
         }
-        let syllables = cut(&mut row, automaton, limit, turned);
-        let mut start = 0;
-        for (number, syllable) in syllables.iter().enumerate() {
-            assert_eq!(syllable.start, start);
-            for place in start..syllable.end {
-                let written = (row[place].syllable, row[place].syllable_type);
-                assert_eq!(written, (number as u8, syllable.syllable_type));
-            }
-            start = syllable.end;
-        }
-        assert_eq!(start, characters.len());
-        let cuts = syllables.iter();
-        cuts.map(|syllable| (syllable.end, syllable.syllable_type))
-            .collect()
+        cut(&mut row, automaton, limit, turned);
+        ends(&mut row)
+    }
+
+    /// Behind which place each syllable of the row ends, and its type.
+    fn ends(row: &mut Row) -> Vec<(usize, u8)> {
+        let mut end = 0;
+        let syllables = row.all().chunk_by(|a, b| a.syllable == b.syllable);
+        let cuts = (0_usize..).zip(syllables).map(|(number, syllable)| {
+            end += syllable.len();
+            assert_eq!(syllable[0].syllable, number as u8);
+            let types: HashSet<_> = syllable.iter().map(|its| its.syllable_type).collect();
+            assert_eq!(types.len(), 1);
+            (end, syllable[0].syllable_type)
+        });
+        cuts.collect()
     }
 
     #[test]
@@ -590,7 +586,7 @@ mod tests {
     fn a_zwnj_asks_no_other_grapheme_of_a_turned_run_for_a_mark() {
         use universal::kind::{VABV, ZWNJ};
         use universal::syllable::{BROKEN, LETTER};
-        let ends = |clusters: [u32; 2]| {
+        let ends_of = |clusters: [u32; 2]| {
             let work = Work::of_run(2);
             let mut row = Row::new(Gdef::default(), &work);
             for (cluster, kind) in clusters.into_iter().zip([ZWNJ, VABV]) {
@@ -601,12 +597,11 @@ mod tests {
                     ..Record::default()
                 });
             }
-            let cuts = cut(&mut row, &universal::AUTOMATON, SYLLABLE, true);
-            let ends = cuts.iter().map(|its| (its.end, its.syllable_type));
-            ends.collect::<Vec<_>>()
+            cut(&mut row, &universal::AUTOMATON, SYLLABLE, true);
+            ends(&mut row)
         };
-        assert_eq!(ends([0, 0]), [(1, LETTER), (2, BROKEN)]);
-        assert_eq!(ends([1, 0]), [(1, 0), (2, BROKEN)]);
+        assert_eq!(ends_of([0, 0]), [(1, LETTER), (2, BROKEN)]);
+        assert_eq!(ends_of([1, 0]), [(1, 0), (2, BROKEN)]);
     }
 
     #[test]

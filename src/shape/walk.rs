@@ -19,9 +19,7 @@ pub(super) fn substitutions(job: &mut Job) {
     let recipe = job.recipe;
     if let Some(automaton) = recipe.part.automaton {
         let turned = job.turned();
-        for syllable in cut(&mut job.row, automaton, SYLLABLE, turned) {
-            job.row.flag(syllable.start..syllable.end);
-        }
+        cut(&mut job.row, automaton, SYLLABLE, turned);
     }
     changes(job, 0, |job| {
         let [before, behind] = recipe.part.first;
