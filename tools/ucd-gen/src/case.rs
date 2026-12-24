@@ -84,6 +84,8 @@ pub fn generate(ucd: &Ucd, header: &str) -> Result<String, String> {
         }
         specials.push(special);
     }
+    // Letters of ASCII are looked for most often.
+    specials.sort_by_key(|special| special.point >= 0x80);
 
     let mut turkic = Vec::new();
     for line in ucd::lines(&ucd.read("CaseFolding.txt")?)? {
@@ -190,11 +192,7 @@ pub fn generate(ucd: &Ucd, header: &str) -> Result<String, String> {
     )
     .unwrap();
 
-    writeln!(
-        out,
-        "/// The conditional mappings, in `SpecialCasing.txt` order."
-    )
-    .unwrap();
+    writeln!(out, "/// The conditional mappings, those of ASCII first.").unwrap();
     writeln!(
         out,
         "pub(super) static SPECIAL: [Special; {}] = [",

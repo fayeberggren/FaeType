@@ -148,14 +148,18 @@ pub(super) struct Edit<'a> {
     /// are added and taken back.
     out: Vec<u8>,
     copied: usize,
+    /// How many bytes more than the text's rest the result first makes room for.
+    spare: usize,
 }
 
 impl<'a> Edit<'a> {
-    pub(super) fn new(text: &'a str) -> Edit<'a> {
+    /// The result is likely at most `spare` bytes longer than `text`.
+    pub(super) fn new(text: &'a str, spare: usize) -> Edit<'a> {
         Edit {
             text,
             out: Vec::new(),
             copied: 0,
+            spare,
         }
     }
 
@@ -165,8 +169,10 @@ impl<'a> Edit<'a> {
     #[inline]
     pub(super) fn copy(&mut self, to: usize) -> usize {
         let from = self.copied;
-        self.pass(to);
-        self.put(self.text, [from, to]);
+        if from != to {
+            self.pass(to);
+            self.put(self.text, [from, to]);
+        }
         self.out.len()
     }
 
@@ -174,30 +180,40 @@ impl<'a> Edit<'a> {
     /// `letters` on. O(bytes).
     #[inline]
     pub(super) fn copy_cased(&mut self, to: usize, letters: u8) {
-        let from = self.out.len();
-        self.copy(to);
-        for byte in &mut self.out[from..] {
-            *byte ^= u8::from(is_letter(*byte, letters)) << 5;
+        let from = self.copied;
+        if from != to {
+            self.pass(to);
+            self.put_mapped(self.text, [from, to], |byte| {
+                byte ^ u8::from(is_letter(byte, letters)) << 5
+            });
         }
     }
 
     /// Adds the characters of `pool` from the byte `start` to `end`, where
     /// characters start. O(bytes).
     #[inline]
-    pub(super) fn put(&mut self, pool: &str, [start, end]: [usize; 2]) {
+    pub(super) fn put(&mut self, pool: &str, range: [usize; 2]) {
+        self.put_mapped(pool, range, |byte| byte);
+    }
+
+    /// [`Edit::put`], each byte as `map` has it, which changes ASCII to ASCII and
+    /// nothing else. O(bytes).
+    #[inline]
+    fn put_mapped(&mut self, pool: &str, [start, end]: [usize; 2], map: impl Fn(u8) -> u8) {
         debug_assert!(pool.get(start..end).is_some());
         let (from, length) = (pool.as_bytes(), end - start);
         self.room(length);
+        let before = self.out.len();
         // A few are cheapest as the first of a fixed number.
         if length <= 16
-            && self.out.capacity() - self.out.len() >= 16
+            && self.out.capacity() - before >= 16
             && let Some(sixteen) = from.get(start..).and_then(|from| from.first_chunk::<16>())
         {
-            let length = self.out.len() + length;
-            self.out.extend_from_slice(sixteen);
-            self.out.truncate(length);
+            self.out.extend_from_slice(&sixteen.map(map));
+            self.out.truncate(before + length);
         } else {
-            self.out.extend_from_slice(&from[start..end]);
+            self.out
+                .extend(from[start..end].iter().map(|&byte| map(byte)));
         }
     }
 
@@ -248,7 +264,7 @@ impl<'a> Edit<'a> {
     fn grow(&mut self, more: usize) {
         let rest = self.text.len() - self.copied;
         let room = if self.out.is_empty() {
-            rest
+            rest + self.spare
         } else {
             let rate = (self.out.len() + more) as f64 / self.copied as f64;
             (rest as f64 * rate * 1.0625) as usize
@@ -272,11 +288,6 @@ impl<'a> Edit<'a> {
             self.out.truncate(written);
             self.pass(start);
         }
-    }
-
-    /// How many of the text's first bytes the result stands for.
-    pub(super) fn copied(&self) -> usize {
-        self.copied
     }
 
     /// Whether the result is another than the text so far.

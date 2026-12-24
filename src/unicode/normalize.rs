@@ -236,7 +236,7 @@ impl<'a> Walk<'a> {
         Walk {
             text,
             form,
-            edit: scan::Edit::new(text),
+            edit: scan::Edit::new(text, 0),
             parts: Vec::new(),
         }
     }

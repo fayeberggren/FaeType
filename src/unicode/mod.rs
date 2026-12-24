@@ -17,10 +17,10 @@ pub mod segment;
 pub(crate) fn has_language(tag: &str, languages: &[&str]) -> bool {
     !tag.is_empty()
         && languages.iter().any(|language| {
-            let parts = tag.split_at_checked(language.len());
+            let parts = tag.as_bytes().split_at_checked(language.len());
             parts.is_some_and(|(primary, rest)| {
-                primary.eq_ignore_ascii_case(language)
-                    && matches!(rest.chars().next(), None | Some('-' | '_'))
+                primary.eq_ignore_ascii_case(language.as_bytes())
+                    && matches!(rest.first(), None | Some(b'-' | b'_'))
             })
         })
 }

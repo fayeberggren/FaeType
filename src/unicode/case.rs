@@ -174,9 +174,7 @@ fn pair(bytes: &[u8], kind: Kind) -> Option<[u8; 2]> {
 /// the last change).
 #[inline(always)]
 fn change(edit: &mut Edit, letters: u8, [at, end]: [usize; 2], c: u32, to: i32) {
-    if at != edit.copied() {
-        edit.copy_cased(at, letters);
-    }
+    edit.copy_cased(at, letters);
     edit.pass(end);
     if to & 1 == 0 {
         edit.push(char::from_u32((c as i32 + (to >> 1)) as u32).expect("a mapping to one"));
@@ -206,11 +204,13 @@ fn map<'a>(text: &'a str, language: &str, kind: Kind) -> Cow<'a, str> {
     if language.is_empty() {
         return map_marked(text, language, kind, &mut std::iter::empty());
     }
-    let letters = text
-        .bytes()
-        .enumerate()
-        .filter(|&(_, byte)| is_own(byte, kind.letters()));
-    map_marked(text, language, kind, &mut letters.map(|(at, _)| (at, kind)))
+    let mut from = 0;
+    let mut letters = std::iter::from_fn(|| {
+        let mut rest = text.as_bytes()[from..].iter();
+        from += rest.position(|&byte| is_own(byte, kind.letters()))? + 1;
+        Some((from - 1, kind))
+    });
+    map_marked(text, language, kind, &mut letters)
 }
 
 /// Maps each character of `text` by `kind`, but those that `marks` has, in order,
@@ -231,7 +231,13 @@ fn map_marked<'a>(
             words: &data::WORDS[kind as usize],
         },
     );
-    let mut edit = Edit::new(text);
+    // A language's own mappings may lengthen a text a little.
+    let spare = if language.is_empty() {
+        0
+    } else {
+        text.len() / 8 + 4
+    };
+    let mut edit = Edit::new(text, spare);
     let mut mark = marks.next();
     let mut at = 0;
     'found: loop {
