@@ -363,10 +363,10 @@ pub fn device_size(data: &[u8]) -> Option<usize> {
 }
 
 /// What a device table or a variation index table at the start of `data` adds,
-/// in font units, and how many regions were summed for it; fails on a read past
-/// the table. A hinting table's pixels turn into font units truncated towards
-/// 0; a size it does not cover, size 0, and a format OpenType does not define
-/// add 0. O(r) for the delta set's r regions.
+/// in font units, and how many regions were summed for it; fails if the table
+/// isn't there whole. A hinting table's pixels turn into font units truncated
+/// towards 0; a size it does not cover, size 0, and a format OpenType does not
+/// define add 0. O(r) for the delta set's r regions.
 pub fn device_delta(
     data: &[u8],
     ppem: u16,
@@ -374,6 +374,9 @@ pub fn device_delta(
     store: Option<&Store>,
     scalars: &[f32],
 ) -> Result<(f32, usize)> {
+    if device_size(data).is_none_or(|size| size > data.len()) {
+        return Err(TRUNCATED);
+    }
     let (first, last, format) = (u16_at(data, 0)?, u16_at(data, 2)?, u16_at(data, 4)?);
     match format {
         1..=3 if ppem != 0 && (first..=last).contains(&ppem) => {
@@ -896,7 +899,8 @@ pub mod tests {
         assert_eq!(device(&bits8, 10, 10, None, &[]), 127.0);
         assert_eq!(device(&bits8, 11, 11, None, &[]), -128.0);
         assert_eq!(device(&bits8, 12, 24, None, &[]), -2.0);
-        // Past the table's end, nothing.
+        // One that isn't there whole adds nothing, for no size.
+        assert_eq!(device(&bits8[..8], 10, 10, None, &[]), 0.0);
         assert_eq!(device(&bits8[..8], 12, 24, None, &[]), 0.0);
         // Sizes out of order and other formats have a header alone.
         for (sizes, format) in [

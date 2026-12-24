@@ -13,7 +13,7 @@ use super::vertical::{onto_line, turn_page};
 use super::work::Work;
 use super::{Direction, Home, Job, Place, Saw, ShapedGlyph, Shaper, Tried, UNKNOWN, View};
 use crate::face::{Advances, Scratch};
-use crate::tables::layout::{class, coverage, device_delta, device_size, flag};
+use crate::tables::layout::{class, coverage, device_delta, flag};
 use crate::tables::var::Store;
 use crate::tables::{self, partition_point, round};
 
@@ -483,14 +483,13 @@ fn device(job: &Job, parent: &[u8], at: usize) -> (Option<f32>, bool) {
     if !counts {
         return (None, sized);
     }
-    if device_size(table).is_none_or(|size| size > table.len()) {
-        return (None, sized);
-    }
     let store = job.gdef.store.and_then(|store| Store::new(store).ok());
     let em = job.instance.face().units_per_em();
     let scalars = job.instance.layout_scalars();
     let delta = device_delta(table, job.run.size, em, store.as_ref(), scalars);
-    let (delta, regions) = delta.unwrap_or_default();
+    let Ok((delta, regions)) = delta else {
+        return (None, sized);
+    };
     job.work.charge(1);
     job.work.pass(regions as u64);
     (Some(delta), sized)
