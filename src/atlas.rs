@@ -438,7 +438,7 @@ pub struct GlyphCache {
     /// When something was last drawn that lies in no page.
     outside: u64,
     /// By kind, whether the frame has found no room for an entry, though it
-    /// cleared no page.
+    /// cleared no page of that kind.
     full: [bool; 2],
     cleared: Vec<usize>,
 }
@@ -453,9 +453,9 @@ impl GlyphCache {
     /// them first: what a screen shows takes far less than the budget, so the
     /// pages hold mostly what it no longer does. They take turns, so that a
     /// letter that stays in each keeps none of them from being cleared. A
-    /// frame that has just cleared a page asks for no other, so where even
-    /// that leaves too little room, every second frame clears one. O(p) for
-    /// the p pages.
+    /// frame that has just cleared one of a kind asks for no other, so where
+    /// even that leaves too little room, every second frame clears one. O(p)
+    /// for the p pages.
     pub fn begin_frame(&mut self) {
         self.now += 1;
         self.frame = self.now;
@@ -669,7 +669,8 @@ impl GlyphCache {
         });
         let Some((page, (x, y))) = placed else {
             self.outside = now;
-            self.full[kind as usize] = self.cleared.is_empty();
+            let mut cleared = self.cleared.iter();
+            self.full[kind as usize] = !cleared.any(|&page| self.pages[page].kind == kind);
             return None;
         };
         let slot = Slot {
@@ -1441,6 +1442,26 @@ mod tests {
             !cache.cleared().is_empty()
         });
         assert_eq!(clears.count(), 5);
+    }
+
+    /// A frame that lacks room for a letter asks for a page of the letter's
+    /// kind, though it adds one of the other.
+    #[test]
+    fn a_page_of_one_kind_makes_no_room_for_the_other() {
+        let mut cache = GlyphCache::new();
+        let letter = |cache: &mut GlyphCache, id: u64| {
+            let mut one = |index, _| index == 0;
+            cache.insert(picture(id), Kind::Coverage, 256, 256, [0, 0], &mut one)
+        };
+        cache.begin_frame();
+        assert!((0..49).all(|id| letter(&mut cache, id).is_some()));
+        cache.begin_frame();
+        cache.find(&picture(0)).unwrap();
+        insert(&mut cache, picture(100), Kind::Color, 16, 16).unwrap();
+        assert!(letter(&mut cache, 49).is_none());
+        cache.begin_frame();
+        assert_eq!(cache.cleared(), [0]);
+        assert!(letter(&mut cache, 49).is_some());
     }
 
     /// Text that scrolls above a bar that stays, whose two letters lie in two
