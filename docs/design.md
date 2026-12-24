@@ -58,7 +58,7 @@ measures itself against.
 | [Tables](#tables) | Zero-copy, bounds-checked readers over font bytes | O(1) per field read |
 | [Outlines](#outlines-and-variations) | Font variations, and the three outline formats: TrueType's `glyf`, the Compact Font Format (CFF), and its variable version CFF2 | O(points) per glyph |
 | [Conversion](#conversion) | Making a font file with the other kind of outlines: TrueType's or CFF's | O(points × regions) per glyph |
-| [Grid fitting](#grid-fitting) | Fitting by CFF and CFF2 stem hints or by analysing the outline | O(points log points) per glyph |
+| [Grid fitting](#grid-fitting) | Fitting by CFF and CFF2 stem hints or by analysing the outline | O(points × log segments) per glyph |
 | [Shaping](#shaping) | OpenType Layout with its script shapers, and Apple's `morx` | O(characters × lookups that can begin at them) |
 | [Paragraph layout](#paragraph-layout) | Splitting text into runs, fallback, line breaking, reordering, alignment, hit-testing | Per step |
 | [Math table](#math-table) | OpenType `MATH` constants, glyph information, and stretchy constructions | Per accessor |
@@ -729,10 +729,11 @@ With outline analysis:
 | Strong: on-curve points elsewhere where the contour turns by more than about 4,8° | In proportion between the nearest edges below and above, or with the outermost edge when they lie past it |
 | Weak: control points and smooth on-curve points | In proportion between the nearest moved points of their contour, or with the nearer one when they lie outside both |
 
-The cost is O(points log points) per glyph. An instance measures a script when
-it first analyses an outline of it (`FaceInstance::fit_style`), loading each of
-the script's reference characters once. A `Scratch` keeps the zones and stem
-scaled for the instance, size, and script it last fitted.
+The cost is O(p log s + s log s) per glyph for p points and s segments or stems.
+An instance measures a script when it first analyses an outline of it
+(`FaceInstance::fit_style`), loading each of the script's reference characters
+once. A `Scratch` keeps the zones and stem scaled for the instance, size, and
+script it last fitted.
 
 A script's reference characters load within 2²⁶ units of
 [decoder work](#outlines-and-variations) together (`MAX_REFERENCE_WORK`). One
@@ -3747,7 +3748,7 @@ multiple of its ceiling at that CPU level:
 | Shaping cache hit | 300 per run + 1 per 8 bytes of text compared | — | within (0,95 ×) | within (0,95 ×) | not measured | not measured |
 | Outline load, `glyf`, 40 points | 3.000 | — | within (0,6 ×) | within (0,7 ×) | within (0,9 ×) | within (0,9 ×) |
 | Outline load, CFF2 with variations | 47.000 | — | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) |
-| Light grid fitting, 16 ppem | 20.000 per glyph | — | within (0,9 ×) | within (0,95 ×) | within (0,9 ×) | within (0,9 ×) |
+| Light grid fitting, 16 ppem | 20.000 per glyph | — | within (0,7 ×) | within (0,7 ×) | within (0,9 ×) | within (0,9 ×) |
 | Paragraph re-break, cached runs | 200 per cluster | — | within (0,6 ×) | within (0,6 ×) | within (0,7 ×) | within (0,7 ×) |
 | Typing a letter into a long Latin text | 2.500 per cluster of its paragraph | — | within (0,9 ×) | within (0,9 ×) | not measured | not measured |
 | Atlas hit (`GlyphCache::find`) | 120 per glyph | — | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) |

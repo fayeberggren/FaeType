@@ -33,11 +33,12 @@ pub mod globals;
 pub mod hinted;
 mod points;
 mod scripts;
+mod segments;
 #[cfg(test)]
 mod tests;
 
 pub use globals::{Globals, ScaledStyle, Style};
-pub use points::Points;
+pub use points::{Point, Points};
 
 use super::outline::{Command, Hints};
 
@@ -106,8 +107,7 @@ impl Scratch {
 /// their fitted positions, and else by outline analysis against `style`,
 /// its script's at that size, which is asked for only then and leaves an
 /// outline with a coordinate that is not finite alone. Only y coordinates
-/// change. O(p log p) for p points, plus O(m × h) for m hint masks over
-/// h ≤ 96 stems.
+/// change. O(as for [`hinted::fit`] and [`autofit::fit`]).
 pub fn fit<'a>(
     commands: &mut [Command],
     hints: Option<(&mut Hints, usize)>,
@@ -117,7 +117,7 @@ pub fn fit<'a>(
     scratch: &mut Scratch,
 ) {
     scratch.stems.clear();
-    if !(scale.is_finite() && scale > 0.0) {
+    if commands.is_empty() || !(scale.is_finite() && scale > 0.0) {
         return;
     }
     if let Some((hints, font)) = hints {
@@ -127,17 +127,7 @@ pub fn fit<'a>(
         }
     }
     scratch.points.load(commands);
-    // A value is finite when its magnitude's bits lie below infinity's.
-    let finite = |values: &[f32]| {
-        let most = values.iter().fold(0, |most: u32, value| {
-            most.max(value.to_bits() & 0x7fff_ffff)
-        });
-        most < f32::INFINITY.to_bits()
-    };
-    if scratch.points.is_empty() || !finite(&scratch.points.x) || !finite(&scratch.points.y) {
-        return;
-    }
-    autofit::fit(
+    let fitted = autofit::fit(
         &mut scratch.points,
         globals.units_per_em(),
         style(),
@@ -145,7 +135,9 @@ pub fn fit<'a>(
         &mut scratch.autofit,
         &mut scratch.stems,
     );
-    scratch.points.store(commands);
+    if fitted {
+        scratch.points.store(commands);
+    }
 }
 
 /// Rounds `value` to the nearest whole number, halves up, as pixel

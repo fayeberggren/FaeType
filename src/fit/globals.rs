@@ -13,7 +13,7 @@ use super::super::tables::cff::{MAX_BLUE_VALUES, MAX_OTHER_BLUES};
 use super::super::unicode::props;
 use super::autofit;
 use super::blues::{self, Blues};
-use super::points::{Points, curve_extrema, next, previous};
+use super::points::{Points, next, previous};
 use super::round;
 use super::scripts::{self, SCRIPTS, Script};
 
@@ -318,7 +318,7 @@ fn measure(
             continue;
         }
         points.load(&commands);
-        if points.is_empty() {
+        if points.all.is_empty() {
             continue;
         }
         if script.standard.contains(c) {
@@ -368,13 +368,11 @@ fn extremum(points: &Points, top: bool, units_per_em: f32) -> Option<(f32, bool)
     let sign = if top { 1.0 } else { -1.0 };
     let on = on_curve_extremum(points, sign, units_per_em);
     let mut inside: Option<f32> = None;
-    for contour in &points.contours {
-        curve_extrema(points, contour, |y, _, _, _, _| {
-            if inside.is_none_or(|best| sign * y > sign * best) {
-                inside = Some(y);
-            }
-        });
-    }
+    points.extrema(|extremum| {
+        if inside.is_none_or(|best| sign * extremum.y > sign * best) {
+            inside = Some(extremum.y);
+        }
+    });
     let tolerance = units_per_em / 512.0;
     match (on, inside) {
         (Some((y, _)), Some(curve)) if sign * (curve - y) > tolerance => Some((curve, true)),
@@ -386,21 +384,20 @@ fn extremum(points: &Points, top: bool, units_per_em: f32) -> Option<(f32, bool)
 /// [`extremum`] among the on-curve points, `sign` 1 for the highest and −1
 /// for the lowest. O(p).
 fn on_curve_extremum(points: &Points, sign: f32, units_per_em: f32) -> Option<(f32, bool)> {
+    let all = &points.all;
     let mut best: Option<(usize, usize)> = None;
     for (contour_index, contour) in points.contours.iter().enumerate() {
         for point in contour.clone() {
-            if points.on[point]
-                && best.is_none_or(|(_, b)| sign * points.y[point] > sign * points.y[b])
-            {
+            if all[point].on && best.is_none_or(|(_, b)| sign * all[point].y > sign * all[b].y) {
                 best = Some((contour_index, point));
             }
         }
     }
     let (contour_index, point) = best?;
     let contour = &points.contours[contour_index];
-    let y = points.y[point];
+    let y = all[point].y;
     let tolerance = units_per_em / 512.0;
-    let at = |p: usize| points.on[p] && (points.y[p] - y).abs() <= tolerance;
+    let at = |p: usize| all[p].on && (all[p].y - y).abs() <= tolerance;
     let (mut first, mut last) = (point, point);
     for _ in 1..contour.len() {
         let before = previous(first, contour);
@@ -416,6 +413,6 @@ fn on_curve_extremum(points: &Points, sign: f32, units_per_em: f32) -> Option<(f
         }
         last = after;
     }
-    let round = !points.on[previous(first, contour)] && !points.on[next(last, contour)];
+    let round = !all[previous(first, contour)].on && !all[next(last, contour)].on;
     Some((y, round))
 }

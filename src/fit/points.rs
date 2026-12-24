@@ -1,18 +1,47 @@
-//! An outline's points as fitting reads and moves them: coordinates,
-//! whether each lies on the curve, and the contours they form.
+//! An outline's points as fitting reads and moves them, and what one
+//! reading of its commands tells of them.
 
 use std::ops::Range;
 
 use super::super::outline::Command;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Point {
+    pub x: f32,
+    pub y: f32,
+    /// Its y after fitting, once `moved`.
+    pub fitted: f32,
+    /// Whether it lies on the curve, not a control point.
+    pub on: bool,
+    pub moved: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct Points {
-    pub x: Vec<f32>,
-    pub y: Vec<f32>,
-    /// Whether each point lies on the curve, not a control point.
-    pub on: Vec<bool>,
+    pub all: Vec<Point>,
     /// Each contour's points, in drawing order.
     pub contours: Vec<Range<usize>>,
+    /// The lowest and highest y of the on-curve points, the lowest above
+    /// the highest without any.
+    on: [f32; 2],
+    /// The curves with a control point above or below both ends, as the
+    /// index of their contour and of their last point.
+    turning: Vec<(u32, u32)>,
+}
+
+/// A y extremum inside a curve, beyond both its ends by more than
+/// [`DEPTH`].
+#[derive(Clone, Copy, Debug)]
+pub struct Extremum {
+    /// The index of the curve's contour, and of its first and last points.
+    pub contour: u32,
+    pub first: u32,
+    pub last: u32,
+    pub y: f32,
+    /// Whether the curve runs rightward there.
+    pub right: bool,
+    /// How far it lies beyond the curve's farther end.
+    pub depth: f32,
 }
 
 impl Points {
@@ -20,111 +49,158 @@ impl Points {
     /// at a drawing command outside a contour, and ends at `Close` or the
     /// next start. O(n) for n commands.
     pub fn load(&mut self, commands: &[Command]) {
-        // The points counted first, so each is written into its place.
-        let count = commands
-            .iter()
-            .map(|command| match command {
-                Command::Move(_) | Command::Line(_) => 1,
-                Command::Quad(..) => 2,
-                Command::Cubic(..) => 3,
-                Command::Close => 0,
-            })
-            .sum();
-        self.x.clear();
-        self.x.resize(count, 0.0);
-        self.y.clear();
-        self.y.resize(count, 0.0);
-        self.on.clear();
-        self.on.resize(count, false);
-        self.contours.clear();
-        let Points { x, y, on, contours } = self;
-        // Each point's places in the three arrays, in order.
-        let mut places = x.iter_mut().zip(y.iter_mut()).zip(on.iter_mut());
-        let mut put = |[px, py]: [f32; 2], curve: bool| {
-            if let Some(((x, y), on)) = places.next() {
-                (*x, *y, *on) = (px, py, curve);
-            }
+        let Points {
+            all,
+            contours,
+            on: bounds,
+            turning,
+        } = self;
+        all.clear();
+        contours.clear();
+        turning.clear();
+        let point = |[x, y]: [f32; 2], on: bool| Point {
+            x,
+            y,
+            on,
+            ..Point::default()
         };
-        // The open contour's first point, and the next point.
-        let (mut start, mut at) = (None, 0);
+        let (mut start, mut from) = (0, 0.0);
+        let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
         for command in commands {
-            match *command {
-                Command::Move(p) => {
-                    finish(contours, &mut start, at);
-                    start = Some(at);
-                    put(p, true);
-                    at += 1;
-                }
-                Command::Line(p) => {
-                    start.get_or_insert(at);
-                    put(p, true);
-                    at += 1;
-                }
+            // The end of the command's curve, and whether that turns back
+            // past an end of its, where a control point lies past it.
+            let past = |c: [f32; 2], end: [f32; 2]| (c[1] - from) * (end[1] - c[1]) < 0.0;
+            let (end, turns) = match *command {
+                Command::Line(p) => (p, false),
                 Command::Quad(c, p) => {
-                    start.get_or_insert(at);
-                    put(c, false);
-                    put(p, true);
-                    at += 2;
+                    all.push(point(c, false));
+                    (p, past(c, p))
                 }
                 Command::Cubic(c0, c1, p) => {
-                    start.get_or_insert(at);
-                    put(c0, false);
-                    put(c1, false);
-                    put(p, true);
-                    at += 3;
+                    all.extend_from_slice(&[point(c0, false), point(c1, false)]);
+                    (p, past(c0, p) || past(c1, p))
                 }
-                Command::Close => finish(contours, &mut start, at),
+                Command::Move(_) | Command::Close => {
+                    if all.len() > start {
+                        contours.push(start..all.len());
+                    }
+                    start = all.len();
+                    let Command::Move(p) = *command else {
+                        continue;
+                    };
+                    (p, false)
+                }
+            };
+            all.push(point(end, true));
+            from = end[1];
+            low = if from < low { from } else { low };
+            high = if from > high { from } else { high };
+            if turns {
+                turning.push((contours.len() as u32, all.len() as u32 - 1));
             }
         }
-        finish(contours, &mut start, at);
-    }
-
-    /// Writes the points' y coordinates back into the `commands` they were
-    /// read from. O(n).
-    pub fn store(&self, commands: &mut [Command]) {
-        let mut fitted = self.y.iter();
-        for command in commands {
-            ys(command, |y| {
-                if let Some(&fitted) = fitted.next() {
-                    *y = fitted;
-                }
-            });
+        if all.len() > start {
+            contours.push(start..all.len());
         }
+        *bounds = [low, high];
     }
 
-    pub fn len(&self) -> usize {
-        self.x.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.x.is_empty()
+    /// Writes the points' fitted y coordinates into the `commands` they
+    /// were read from. O(n).
+    #[inline(never)]
+    pub fn store(&self, commands: &mut [Command]) {
+        let mut points = self.all.as_slice();
+        for command in commands {
+            points = match (command, points) {
+                (Command::Move(p) | Command::Line(p), [a, rest @ ..]) => {
+                    p[1] = a.fitted;
+                    rest
+                }
+                (Command::Quad(c, p), [a, b, rest @ ..]) => {
+                    (c[1], p[1]) = (a.fitted, b.fitted);
+                    rest
+                }
+                (Command::Cubic(c0, c1, p), [a, b, c, rest @ ..]) => {
+                    (c0[1], c1[1], p[1]) = (a.fitted, b.fitted, c.fitted);
+                    rest
+                }
+                (_, points) => points,
+            };
+        }
     }
 
     /// The lowest and highest y of the outline the points draw: of its
-    /// on-curve points and its curves' extrema. O(n).
-    pub fn y_bounds(&self) -> Option<(f32, f32)> {
-        let mut bounds: Option<(f32, f32)> = None;
-        let mut grow = |y: f32| {
-            let (low, high) = bounds.get_or_insert((y, y));
-            *low = low.min(y);
-            *high = high.max(y);
-        };
-        for contour in &self.contours {
-            let (ys, on) = (&self.y[contour.clone()], &self.on[contour.clone()]);
-            for (&y, _) in ys.iter().zip(on).filter(|&(_, &on)| on) {
-                grow(y);
-            }
-            curve_extrema(self, contour, |y, _, _, _, _| grow(y));
-        }
-        bounds
+    /// on-curve points and its curves' `extrema`. O(e) for e extrema.
+    pub fn y_bounds(&self, extrema: &[Extremum]) -> Option<(f32, f32)> {
+        let [low, high] = self.on;
+        let (low, high) = extrema.iter().fold((low, high), |(low, high), extremum| {
+            (low.min(extremum.y), high.max(extremum.y))
+        });
+        (low <= high).then_some((low, high))
     }
-}
 
-/// Ends the contour from `start`, if any, at point `end`. O(1).
-fn finish(contours: &mut Vec<Range<usize>>, start: &mut Option<usize>, end: usize) {
-    if let Some(start) = start.take() {
-        if end > start {
-            contours.push(start..end);
+    /// Calls `each` with every y extremum strictly inside a curve that lies
+    /// beyond both its ends by more than `DEPTH`, in drawing order. O(c)
+    /// for c curves whose points' y do not run one way.
+    pub fn extrema(&self, mut each: impl FnMut(Extremum)) {
+        for &(contour, last) in &self.turning {
+            let start = self.contours[contour as usize].start as u32;
+            let quadratic = last >= start + 2 && self.all[last as usize - 2].on;
+            let first = last.wrapping_sub(if quadratic { 2 } else { 3 });
+            if !(start..last).contains(&first) {
+                // A curve drawn outside a contour starts nowhere.
+                continue;
+            }
+            let points = &self.all[first as usize..=last as usize];
+            // Where the curve's y velocity is zero: the roots of its
+            // derivative, NaN where there are none.
+            let mut roots = [f32::NAN; 2];
+            if quadratic {
+                let [y0, y1, y2] = [0, 1, 2].map(|at| points[at].y);
+                roots[0] = (y0 - y1) / (y0 - 2.0 * y1 + y2);
+            } else {
+                let [y0, y1, y2, y3] = [0, 1, 2, 3].map(|at| points[at].y);
+                // The roots of the derivative a t² + b t + c, over 3.
+                let a = -y0 + 3.0 * y1 - 3.0 * y2 + y3;
+                let b = 2.0 * (y0 - 2.0 * y1 + y2);
+                let c = y1 - y0;
+                if a.abs() <= f32::EPSILON * (b.abs() + c.abs()) {
+                    roots[0] = -c / b;
+                } else {
+                    let root = (b * b - 4.0 * a * c).sqrt();
+                    roots = [(-b - root) / (2.0 * a), (-b + root) / (2.0 * a)];
+                }
+            }
+            for t in roots.into_iter().filter(|&t| t > 0.0 && t < 1.0) {
+                let u = 1.0 - t;
+                let (y, velocity) = if quadratic {
+                    let [a, c, b] = [0, 1, 2].map(|at| points[at]);
+                    let y = u * u * a.y + 2.0 * u * t * c.y + t * t * b.y;
+                    (y, 2.0 * u * (c.x - a.x) + 2.0 * t * (b.x - c.x))
+                } else {
+                    let [a, c0, c1, b] = [0, 1, 2, 3].map(|at| points[at]);
+                    let y = u * u * u * a.y
+                        + 3.0 * u * u * t * c0.y
+                        + 3.0 * u * t * t * c1.y
+                        + t * t * t * b.y;
+                    let velocity = 3.0 * u * u * (c0.x - a.x)
+                        + 6.0 * u * t * (c1.x - c0.x)
+                        + 3.0 * t * t * (b.x - c1.x);
+                    (y, velocity)
+                };
+                let (from, to) = (y - points[0].y, y - self.all[last as usize].y);
+                let beyond = from.abs().min(to.abs()) > DEPTH && (from > 0.0) == (to > 0.0);
+                if beyond && velocity != 0.0 {
+                    each(Extremum {
+                        contour,
+                        first,
+                        last,
+                        y,
+                        right: velocity > 0.0,
+                        depth: from.abs().max(to.abs()),
+                    });
+                }
+            }
         }
     }
 }
@@ -132,152 +208,6 @@ fn finish(contours: &mut Vec<Range<usize>>, start: &mut Option<usize>, end: usiz
 /// How far in font units a curve's extremum must lie past its ends to
 /// count, beyond the rounding of points that lie level.
 pub const DEPTH: f32 = 1.0 / 64.0;
-
-/// Calls `each` with every y extremum strictly inside a curve of
-/// `contour`, a quadratic or cubic between two on-curve points, that lies
-/// beyond both its ends by more than [`DEPTH`]: its y, the sign of the
-/// curve's x velocity there, how far it lies beyond the farther end, and
-/// the curve's first and last points. O(n) for its n points.
-pub fn curve_extrema(
-    points: &Points,
-    contour: &Range<usize>,
-    mut each: impl FnMut(f32, f32, f32, usize, usize),
-) {
-    // The contour's own points, by their place in it.
-    let (xs, ys) = (&points.x[contour.clone()], &points.y[contour.clone()]);
-    let on = &points.on[contour.clone()];
-    let n = on.len();
-    let Some(start) = on.iter().position(|&on| on) else {
-        return;
-    };
-    // Most contours have none: quadratic ones with on-curve points at
-    // their extrema, which are checked for all their curves at once.
-    if n >= 3 && !possible_extremum(ys, on) {
-        return;
-    }
-    // The curve's first point, and the first two of its control points so
-    // far.
-    let mut from = start;
-    let (mut controls, mut count) = ([0; 2], 0);
-    // Each point after `start`, cyclically, through `start` again.
-    for k in start + 1..start + n + 1 {
-        let to = if k < n { k } else { k - n };
-        if !on[to] {
-            if count < 2 {
-                controls[count] = to;
-            }
-            count += 1;
-            continue;
-        }
-        if count == 1 || count == 2 {
-            // Where the curve's y velocity is zero: the roots of its
-            // derivative, NaN where there are none.
-            let mut roots = [f32::NAN; 2];
-            if count == 1 {
-                let (y0, y1, y2) = (ys[from], ys[controls[0]], ys[to]);
-                let denominator = y0 - 2.0 * y1 + y2;
-                if denominator != 0.0 {
-                    roots[0] = (y0 - y1) / denominator;
-                }
-            } else {
-                let (y0, y1, y2, y3) = (ys[from], ys[controls[0]], ys[controls[1]], ys[to]);
-                // The roots of the derivative a t² + b t + c, over 3.
-                let a = -y0 + 3.0 * y1 - 3.0 * y2 + y3;
-                let b = 2.0 * (y0 - 2.0 * y1 + y2);
-                let c = y1 - y0;
-                if a.abs() <= f32::EPSILON * (b.abs() + c.abs()) {
-                    if b != 0.0 {
-                        roots[0] = -c / b;
-                    }
-                } else {
-                    let discriminant = b * b - 4.0 * a * c;
-                    if discriminant >= 0.0 {
-                        let root = discriminant.sqrt();
-                        roots = [(-b - root) / (2.0 * a), (-b + root) / (2.0 * a)];
-                    }
-                }
-            }
-            for t in roots {
-                if t > 0.0 && t < 1.0 {
-                    let curve = (from, controls, count, to);
-                    if let Some((y, way, depth)) = extremum(xs, ys, curve, t) {
-                        each(y, way, depth, contour.start + from, contour.start + to);
-                    }
-                }
-            }
-        }
-        (from, count) = (to, 0);
-    }
-}
-
-/// Whether [`curve_extrema`] may find an extremum in a contour of `ys`
-/// and `on` of three points or more: `false` only when no two control
-/// points follow each other, so that each curve is a line or a quadratic
-/// between the on-curve points around its control point, and no such
-/// quadratic's root, computed as `curve_extrema` computes it, lies
-/// strictly between 0 and 1. Where `curve_extrema` finds no root, a zero
-/// denominator, the quotient is infinite or NaN and lies outside too. An
-/// on-curve point's root is computed too, and passed over. O(n) for its n
-/// points.
-fn possible_extremum(ys: &[f32], on: &[bool]) -> bool {
-    let n = on.len();
-    let mut paired = !on[n - 1] & !on[0];
-    for (&a, &b) in on.iter().zip(&on[1..]) {
-        paired |= !a & !b;
-    }
-    if paired {
-        return true;
-    }
-    // Whether the root of the quadratic from `y0` through control `y1` to
-    // `y2` lies inside it.
-    let inside = |y0: f32, y1: f32, y2: f32| {
-        let t = (y0 - y1) / (y0 - 2.0 * y1 + y2);
-        (t > 0.0) & (t < 1.0)
-    };
-    let mut any = !on[0] & inside(ys[n - 1], ys[0], ys[1]);
-    any |= !on[n - 1] & inside(ys[n - 2], ys[n - 1], ys[0]);
-    let between = ys.iter().zip(&ys[1..]).zip(&ys[2..]);
-    for (((&y0, &y1), &y2), &on) in between.zip(&on[1..]) {
-        any |= !on & inside(y0, y1, y2);
-    }
-    any
-}
-
-/// The y, the sign of the x velocity, and how far beyond the farther end
-/// of the point at `t` of a contour's quadratic (one control point) or
-/// cubic (two) `curve` of `xs` and `ys`, its first point, control points,
-/// their count, and its last point, when its y is finite, its x velocity
-/// is not zero, and it lies beyond both ends by more than [`DEPTH`]. O(1).
-#[cold]
-fn extremum(
-    xs: &[f32],
-    ys: &[f32],
-    (from, controls, count, to): (usize, [usize; 2], usize, usize),
-    t: f32,
-) -> Option<(f32, f32, f32)> {
-    let (x, y) = (|p: usize| xs[p], |p: usize| ys[p]);
-    let u = 1.0 - t;
-    let (value, velocity) = if count == 1 {
-        let c = controls[0];
-        let value = u * u * y(from) + 2.0 * u * t * y(c) + t * t * y(to);
-        let velocity = 2.0 * u * (x(c) - x(from)) + 2.0 * t * (x(to) - x(c));
-        (value, velocity)
-    } else {
-        let [c0, c1] = controls;
-        let value = u * u * u * y(from)
-            + 3.0 * u * u * t * y(c0)
-            + 3.0 * u * t * t * y(c1)
-            + t * t * t * y(to);
-        let velocity = 3.0 * u * u * (x(c0) - x(from))
-            + 6.0 * u * t * (x(c1) - x(c0))
-            + 3.0 * t * t * (x(to) - x(c1));
-        (value, velocity)
-    };
-    let (a, b) = (value - y(from), value - y(to));
-    let beyond = a.abs().min(b.abs()) > DEPTH && (a > 0.0) == (b > 0.0);
-    (value.is_finite() && velocity != 0.0 && beyond)
-        .then(|| (value, velocity.signum(), a.abs().max(b.abs())))
-}
 
 /// Calls `each` with the y coordinate of each of `command`'s points, in
 /// drawing order. O(1).
@@ -320,54 +250,42 @@ pub fn previous(point: usize, contour: &Range<usize>) -> usize {
 mod tests {
     use super::*;
 
-    /// One closed contour through `points`, each `(x, y, on)`.
-    fn contour(points: &[(f32, f32, bool)]) -> Points {
-        let all = 0..points.len();
-        Points {
-            x: points.iter().map(|p| p.0).collect(),
-            y: points.iter().map(|p| p.1).collect(),
-            on: points.iter().map(|p| p.2).collect(),
-            contours: vec![all],
-        }
-    }
-
-    /// The y of each extremum `curve_extrema` finds.
-    fn extrema(points: &Points) -> Vec<f32> {
-        let mut found = Vec::new();
-        curve_extrema(points, &points.contours[0], |y, _, _, _, _| found.push(y));
-        found
+    /// The y, direction, and depth of each extremum inside `curve`, drawn
+    /// from (0, 0).
+    fn extrema(curve: Command) -> Vec<(f32, bool, f32)> {
+        let mut points = Points::default();
+        points.load(&[Command::Move([0.0; 2]), curve, Command::Close]);
+        let mut extrema = Vec::new();
+        points.extrema(|extremum| extrema.push((extremum.y, extremum.right, extremum.depth)));
+        extrema
     }
 
     #[test]
-    fn passes_over_only_quadratic_contours_without_an_extremum() {
-        // A control point in line with its curve's ends, whose root's
-        // denominator is zero, and one between its curve's ends.
-        let flat = contour(&[
-            (0.0, 0.0, true),
-            (50.0, 50.0, false),
-            (100.0, 100.0, true),
-            (50.0, 120.0, false),
-            (0.0, 200.0, true),
-        ]);
-        assert!(!possible_extremum(&flat.y, &flat.on));
-        assert!(extrema(&flat).is_empty());
-        // A control point past both ends of its curve.
-        let round = contour(&[
-            (0.0, 0.0, true),
-            (50.0, 100.0, false),
-            (100.0, 0.0, true),
-            (50.0, -100.0, false),
-        ]);
-        assert!(possible_extremum(&round.y, &round.on));
-        assert_eq!(extrema(&round), [50.0, -50.0]);
-        // Two control points in a row: a cubic, walked whatever its roots.
-        let cubic = contour(&[
-            (0.0, 0.0, true),
-            (0.0, 10.0, false),
-            (100.0, 20.0, false),
-            (100.0, 30.0, true),
-        ]);
-        assert!(possible_extremum(&cubic.y, &cubic.on));
-        assert!(extrema(&cubic).is_empty());
+    fn finds_the_extrema_that_lie_past_both_ends_of_a_curve() {
+        use Command::{Cubic, Quad};
+        // A curve whose points climb has none, nor one whose control point
+        // lies level with an end.
+        assert_eq!(extrema(Quad([10.0, 30.0], [50.0, 100.0])), []);
+        assert_eq!(extrema(Quad([10.0, 0.0], [50.0, 100.0])), []);
+        assert_eq!(extrema(Cubic([0.0, 10.0], [0.0, 90.0], [50.0, 100.0])), []);
+        // An arch, and a bowl drawn leftward.
+        assert_eq!(
+            extrema(Quad([50.0, 100.0], [100.0, 0.0])),
+            [(50.0, true, 50.0)]
+        );
+        assert_eq!(
+            extrema(Quad([-50.0, -100.0], [-100.0, 0.0])),
+            [(-50.0, false, 50.0)]
+        );
+        // Level control points: the derivative has two roots, one inside.
+        assert_eq!(
+            extrema(Cubic([0.0, 100.0], [100.0, 100.0], [100.0, 0.0])),
+            [(75.0, true, 75.0)]
+        );
+        // A wave past both its ends, and one so shallow that it counts as
+        // level.
+        let wave = |height: f32| extrema(Cubic([0.0, height], [100.0, -height], [100.0, 0.0]));
+        assert_eq!(wave(100.0).len(), 2);
+        assert_eq!(wave(0.01), []);
     }
 }

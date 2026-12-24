@@ -30,7 +30,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use faetype::face::{Face, FaceInstance, Scratch};
-use faetype::fit::{self, Mode, Points};
+use faetype::fit::{self, Mode, Point, Points};
 use faetype::outline::{Command, IDENTITY};
 
 use common::number;
@@ -90,6 +90,14 @@ fn points(commands: &[Command]) -> Points {
     points
 }
 
+/// The lowest and highest y of the outline `commands` draw.
+fn bounds(commands: &[Command]) -> Option<(f32, f32)> {
+    let points = points(commands);
+    let mut extrema = Vec::new();
+    points.extrema(|extremum| extrema.push(extremum));
+    points.y_bounds(&extrema)
+}
+
 fn whole(value: f32) -> bool {
     (value - value.round()).abs() < 1e-3
 }
@@ -118,8 +126,7 @@ fn zones(
             .fitted_outline(glyph, size, Mode::Light, scratch, &mut out)
             .and(loaded)
             .map_err(|error| format!("{name} {c}: {error}"))?;
-        let (Some((low, high)), Some((fitted_low, fitted_high))) =
-            (points(&plain).y_bounds(), points(&out).y_bounds())
+        let (Some((low, high)), Some((fitted_low, fitted_high))) = (bounds(&plain), bounds(&out))
         else {
             continue;
         };
@@ -184,17 +191,17 @@ fn every_glyph(
         if fitted != reloaded {
             return Err(format!("{} fits differently when loaded again", at()));
         }
-        let (before, after) = (points(&plain), points(&fitted));
-        if before.x != after.x || before.y.len() != after.y.len() {
+        let (before, after) = (points(&plain).all, points(&fitted).all);
+        if !before.iter().map(|p| p.x).eq(after.iter().map(|p| p.x)) {
             return Err(format!("{} changed commands or x coordinates", at()));
         }
-        if let Some((a, b)) = before
-            .y
-            .iter()
-            .zip(&after.y)
-            .find(|(a, b)| ((*b - *a) * scale).abs() > 1.0 + 1e-3)
-        {
-            return Err(format!("{} moved {} to {}", at(), number(a), number(b)));
+        // Whether two outlines of these points move one by over `most` pixels.
+        let moves = |a: &[Point], b: &[Point], most: f32| {
+            let mut pairs = a.iter().zip(b);
+            pairs.any(|(a, b)| ((b.y - a.y) * scale).abs() > most)
+        };
+        if moves(&before, &after, 1.0 + 1e-3) {
+            return Err(format!("{} moved a point by over a pixel", at()));
         }
         if let Some([low, high]) = stems
             .iter()
@@ -218,12 +225,7 @@ fn every_glyph(
             || &style,
             &mut fit_scratch,
         );
-        let refit = points(&again);
-        let refits = after
-            .y
-            .iter()
-            .zip(&refit.y)
-            .any(|(a, b)| ((b - a) * scale).abs() >= 1e-3);
+        let refits = moves(&after, &points(&again).all, 1e-3);
         if hinted && refits {
             return Err(format!("{} moves when fitted again by its hints", at()));
         }

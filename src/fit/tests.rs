@@ -139,18 +139,24 @@ fn bundled() -> Vec<FaceInstance> {
         .collect()
 }
 
-/// The y coordinates of `commands`' points.
-fn ys(commands: &[Command]) -> Vec<f32> {
+/// The points of `commands`.
+fn points(commands: &[Command]) -> Points {
     let mut points = Points::default();
     points.load(commands);
-    points.y
+    points
+}
+
+/// The y coordinates of `commands`' points.
+fn ys(commands: &[Command]) -> Vec<f32> {
+    points(commands).all.iter().map(|point| point.y).collect()
 }
 
 /// The lowest and highest y of the outline `commands` draw.
 fn bounds(commands: &[Command]) -> (f32, f32) {
-    let mut points = Points::default();
-    points.load(commands);
-    points.y_bounds().unwrap()
+    let points = points(commands);
+    let mut extrema = Vec::new();
+    points.extrema(|extremum| extrema.push(extremum));
+    points.y_bounds(&extrema).unwrap()
 }
 
 fn whole(value: f32) -> bool {
@@ -231,15 +237,13 @@ fn check_every_glyph(instance: &FaceInstance) {
                 fitted, reloaded,
                 "glyph {glyph} fits differently when loaded again"
             );
-            let mut points = Points::default();
-            points.load(&plain);
-            let before = (points.x.clone(), points.y.clone());
-            points.load(&fitted);
-            assert_eq!(before.0, points.x, "glyph {glyph} moved horizontally");
-            for (a, b) in before.1.iter().zip(&points.y) {
+            for (a, b) in points(&plain).all.iter().zip(&points(&fitted).all) {
+                assert_eq!(a.x, b.x, "glyph {glyph} moved horizontally");
                 assert!(
-                    ((b - a) * scale).abs() <= 1.0 + 1e-3,
-                    "glyph {glyph} at {ppem} ppem moved {a} to {b}"
+                    ((b.y - a.y) * scale).abs() <= 1.0 + 1e-3,
+                    "glyph {glyph} at {ppem} ppem moved {} to {}",
+                    a.y,
+                    b.y
                 );
             }
             for &[low, high] in scratch.fitted_stems() {
