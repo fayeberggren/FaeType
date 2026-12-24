@@ -2,7 +2,7 @@
 //! count what it takes of its limits.
 
 use super::pixels::{Block, Plane};
-use super::{Bounds, Error, MEMORY};
+use super::{Bounds, Error, MEMORY, Work};
 
 /// The open layers, the picture's own first, and what the picture takes.
 #[derive(Debug, Default)]
@@ -13,10 +13,7 @@ pub(super) struct Canvas {
     pub live: u64,
     /// The most that was.
     pub peak: u64,
-    /// The pixel operations taken, and the most it may
-    /// ([`max_work`](super::max_work)).
-    pub spent: u64,
-    pub limit: u64,
+    pub work: Work,
     /// Whether planes hold values, to draw, or only count.
     pub draws: bool,
 }
@@ -29,18 +26,13 @@ pub(super) struct Layer {
 }
 
 impl Canvas {
-    /// The pixel operations it may still take.
-    pub fn left(&self) -> u64 {
-        self.limit.saturating_sub(self.spent)
-    }
-
-    /// Charges `operations`, or none where they pass the limit. O(1).
-    pub fn spend(&mut self, operations: u64) -> Result<(), Error> {
-        if operations > self.left() {
-            return Err(Error::Work);
+    /// One without layers whose work, counted before, has no limit. O(1).
+    pub fn unlimited() -> Canvas {
+        let limit = u64::MAX;
+        Canvas {
+            work: Work { spent: 0, limit },
+            ..Canvas::default()
         }
-        self.spent += operations;
-        Ok(())
     }
 
     /// Charges `bytes` against [`MEMORY`]. O(1).

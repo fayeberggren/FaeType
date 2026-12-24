@@ -8,7 +8,7 @@ use super::*;
 use crate::bitmap::tests::png;
 use crate::flatten::Polygons;
 use crate::image::part::Part;
-use crate::image::{Encoded, Work};
+use crate::image::{self, Encoded};
 use crate::raster::FillRule;
 
 /// sRGB decoding and encoding in `f64`.
@@ -73,14 +73,7 @@ fn run(ops: &[Op], width: u32, height: u32, space: Space) -> Picture {
 /// The plan of drawing `ops` over all of `area`.
 fn plan(ops: &[Op], area: Raster, space: Space) -> Plan<'_> {
     let surface = Surface::new(ops, area, space, SIZE);
-    Plan::new(ops, &surface, surface.area, 0, &mut unlimited()).unwrap()
-}
-
-fn unlimited() -> Canvas {
-    Canvas {
-        limit: u64::MAX,
-        ..Canvas::default()
-    }
+    Plan::new(ops, &surface, surface.area, 0, &mut Canvas::unlimited()).unwrap()
 }
 
 /// Asserts each pixel of `picture` lies within `tolerance` of one of the
@@ -1087,7 +1080,7 @@ fn limits_abandon_the_picture() {
         ops.extend((0..10).map(|_| Op::Pop));
         let mut surface = Surface::new(&ops, area(4096, 4096), Space::Linear, SIZE);
         surface.images.drawn = image_memory(SIZE) + MEMORY - left;
-        surface.run(&ops, &mut 0, None)
+        surface.run(&ops, &mut Work::new(SIZE), None)
     };
     assert_eq!(nested(whole(), 20 << 20), Ok(()));
     assert_eq!(nested(whole(), (20 << 20) - 1), Err(Error::Memory));
@@ -1175,7 +1168,7 @@ fn a_fill_whose_lines_pass_the_limit_abandons_the_picture() {
         paint: Paint::Solid([1.0; 4]),
     };
     let read = plan::reading(std::slice::from_ref(&op));
-    let mut spent = 0;
+    let mut spent = Work::new(16.0);
     let drawn = execute_spent(
         &[op],
         area(1024, 1024),
@@ -1185,7 +1178,7 @@ fn a_fill_whose_lines_pass_the_limit_abandons_the_picture() {
         &mut Images::default(),
     );
     assert_eq!(drawn, Err(Error::Work));
-    assert_eq!(spent, read);
+    assert_eq!(spent.spent, read);
     // 70.000 lines, 2,3 × 10⁹, pass the limit at any size, as a clip too.
     for size in [2048.0, 4096.0, 1e6] {
         assert!(walked(70_000) > max_work(size));
@@ -1213,7 +1206,7 @@ fn each_band_after_the_first_counts_a_shape_s_points_again() {
             shape: Some(shape(points.collect(), FillRule::NonZero, false)),
             paint: Paint::Solid([1.0; 4]),
         };
-        work(&[op], area(8, rows), Space::Linear, SIZE, 0).unwrap()
+        work(&[op], area(8, rows), Space::Linear, SIZE, Work::new(SIZE)).unwrap()
     };
     // Reading the shape counts each once, however many rows it covers.
     let each = |rows| (taken(2000, rows) - taken(0, rows)) / 2000;
@@ -1249,7 +1242,7 @@ fn long_thin_shapes_stay_far_within_the_picture_limit() {
         (diagonals(70, 512.0), 512),
     ] {
         let size = side as f32;
-        let taken = work(&ops, area(side, side), Space::Linear, size, 0).unwrap();
+        let taken = work(&ops, area(side, side), Space::Linear, size, Work::new(size)).unwrap();
         assert!(taken < max_work(size) / 4, "{side}: {taken}");
     }
 }
@@ -1282,7 +1275,7 @@ fn a_shape_resolves_only_the_rows_its_layer_holds() {
     // 2 rows of both layers cleared and covered, then composited.
     let read = plan::reading(&ops);
     assert_eq!(
-        work(&ops, area(64, 64), Space::Linear, SIZE, 0),
+        work(&ops, area(64, 64), Space::Linear, SIZE, Work::new(SIZE)),
         Ok(read + 64 * 64 + walk(&tall) + walk(&mask) + 5 * 2 * 64)
     );
 }
@@ -1322,7 +1315,9 @@ fn each_paint_and_mode_counts_what_it_costs() {
     });
     // Of 8 × 4 pixels, without reading them and the picture's own.
     let of = |ops: &[Op]| {
-        work(ops, area(8, 4), Space::Linear, SIZE, 0).unwrap() - 32 - plan::reading(ops)
+        work(ops, area(8, 4), Space::Linear, SIZE, Work::new(SIZE)).unwrap()
+            - 32
+            - plan::reading(ops)
     };
     for (paint, each) in [
         (solid.clone(), 1),
@@ -1361,7 +1356,10 @@ fn a_picture_without_pixels_is_empty() {
         let picture = execute(&ops, size, Space::Linear, SIZE).unwrap();
         assert_eq!((picture.width, picture.height), (width, height));
         assert!(picture.pixels.is_empty());
-        assert_eq!(image(&ops, size, SIZE, 0, &mut 0), Ok(Vec::new()));
+        assert_eq!(
+            image(&ops, size, SIZE, 0, &mut Work::new(SIZE)),
+            Ok(Vec::new())
+        );
     }
 }
 
@@ -1547,7 +1545,16 @@ fn the_picture_limit_scales_with_its_size() {
     assert_eq!(drawn(1538, 16.0), Ok(()));
     assert_eq!(drawn(1539, 16.0), Err(Error::Work));
     assert_eq!(drawn(1539, 1024.0), Ok(()));
-    let taken = |n| work(&fills(n), area(64, 64), Space::Srgb, 1024.0, 0).unwrap();
+    let taken = |n| {
+        work(
+            &fills(n),
+            area(64, 64),
+            Space::Srgb,
+            1024.0,
+            Work::new(1024.0),
+        )
+        .unwrap()
+    };
     assert!(taken(1538) <= max_work(16.0) && taken(1539) > max_work(16.0));
     // A picture whose own surface passes it draws nothing.
     assert_eq!(
@@ -1633,10 +1640,10 @@ fn images_past_the_memory_take_turns() {
         surface.images.drawn = image_memory(SIZE) + MEMORY - left;
         let mut pixels = vec![0; 200 * 200 * 4];
         let rows = pixels.chunks_exact_mut(200 * 4);
-        let done = surface.draw(ops, &mut 0, images, Form::Srgb, rows);
+        let done = surface.draw(ops, &mut Work::new(SIZE), images, Form::Srgb, rows);
         done.map(|()| (pixels, images.work.spent()))
     };
-    let drawn = |ops: &[Op], left, work| draw(ops, left, &mut Images::new(Work::new(work)));
+    let drawn = |ops: &[Op], left, work| draw(ops, left, &mut Images::new(image::Work::new(work)));
     // Twelve images of 160.000 bytes, the last drawn twice.
     let mut ops: Vec<Op> = (0..12).map(|seed| encoded(200, seed)).collect();
     ops.push(ops[11].clone());
@@ -1687,37 +1694,42 @@ fn image(
     area: Raster,
     size: f32,
     drawn: u64,
-    spent: &mut u64,
+    work: &mut Work,
 ) -> Result<Vec<u8>, Error> {
     let pixels = vec![0; (area.width * area.height * 4) as usize];
     let mut image = Image::new(area.width, area.height, pixels).unwrap();
     let rows = image.rows_mut([0, 0]);
     let images = &mut Images::default();
-    execute_image(ops, area, size, drawn, spent, images, rows)?;
+    execute_image(ops, area, size, drawn, work, images, rows)?;
     Ok(image.rows_mut([0, 0]).flatten().map(|v| *v).collect())
 }
 
 #[test]
 fn pictures_draw_into_straight_images_within_a_shared_budget() {
     let ops = [fill(Paint::Solid([1.0, 0.5, 0.0, 0.5]))];
-    let mut work = 10;
+    let mut work = Work::new(SIZE);
+    work.spend(10).unwrap();
     let pixels = image(&ops, area(2, 1), SIZE, 8, &mut work).unwrap();
     assert_eq!(pixels, [255, 128, 0, 128, 255, 128, 0, 128]);
     // The 10 spent, reading the fill, the 8 pixels of the block that holds
     // the image's own 2, and those of the fill's.
     let read = plan::reading(&ops);
-    assert_eq!(work, 10 + read + 2 * 8);
+    assert_eq!(work.spent, 10 + read + 2 * 8);
     // The rows of its surface alive count against the memory past the
     // picture's own, of 100 pixels for one 10 px large, beside the images
     // alive past what that size allows them.
     let most = MEMORY + image_memory(10.0);
-    let drawn = |width, images| image(&ops, area(width, 1), 10.0, images, &mut 0).map(|_| ());
+    let drawn = |width, images| {
+        let work = &mut Work::new(10.0);
+        image(&ops, area(width, 1), 10.0, images, work).map(|_| ())
+    };
     assert_eq!(drawn(100, most), Ok(()));
     assert_eq!(drawn(101, most - 16), Ok(()));
     assert_eq!(drawn(101, most - 15), Err(Error::Memory));
     assert_eq!(drawn(1, most + 1), Err(Error::Memory));
     // Work already spent counts against the picture's limit.
-    let mut spent = MAX_WORK - 1;
+    let mut spent = Work::new(SIZE);
+    spent.spend(MAX_WORK - 1).unwrap();
     let drawn = execute_spent(
         &ops,
         area(2, 1),
@@ -1728,7 +1740,7 @@ fn pictures_draw_into_straight_images_within_a_shared_budget() {
     );
     assert_eq!(drawn.map(|_| ()), Err(Error::Work));
     // A refused picture still adds what it took, reading it.
-    let mut spent = 0;
+    let mut spent = Work::new(SIZE);
     let unbalanced = [ops[0].clone(), Op::Pop];
     let drawn = execute_spent(
         &unbalanced,
@@ -1739,7 +1751,7 @@ fn pictures_draw_into_straight_images_within_a_shared_budget() {
         &mut Images::default(),
     );
     assert_eq!(drawn.map(|_| ()), Err(Error::Unbalanced));
-    assert_eq!(spent, plan::reading(&unbalanced));
+    assert_eq!(spent.spent, plan::reading(&unbalanced));
 }
 
 #[test]
@@ -1847,7 +1859,9 @@ fn counting_takes_the_work_drawing_takes() {
     ];
     for space in [Space::Linear, Space::Srgb] {
         for spent in [0, 1000] {
-            let mut drawn = spent;
+            let mut drawn = Work::new(32.0);
+            drawn.spend(spent).unwrap();
+            let counted = work(&ops, area(48, 40), space, 32.0, drawn);
             assert!(
                 execute_spent(
                     &ops,
@@ -1859,16 +1873,16 @@ fn counting_takes_the_work_drawing_takes() {
                 )
                 .is_ok()
             );
-            assert_eq!(work(&ops, area(48, 40), space, 32.0, spent), Ok(drawn));
+            assert_eq!(counted, Ok(drawn.spent));
         }
     }
     // Counting stops at the limits drawing stops at.
-    let spent = max_work(32.0) - 2000;
+    let mut drawn = Work::new(32.0);
+    drawn.spend(drawn.limit - 2000).unwrap();
     assert_eq!(
-        work(&ops, area(48, 40), Space::Linear, 32.0, spent),
+        work(&ops, area(48, 40), Space::Linear, 32.0, drawn),
         Err(Error::Work)
     );
-    let mut drawn = spent;
     assert_eq!(
         execute_spent(
             &ops,
@@ -1914,7 +1928,7 @@ fn parts(ops: &[Op], area: Raster) -> Result<usize, Error> {
     let mut count = 0;
     let surface = Surface::new(ops, area, Space::Linear, SIZE);
     let (mut emit, images) = (|_: &Plane<Block>| count += 1, &mut Images::default());
-    surface.run(ops, &mut 0, Some((&mut emit, images)))?;
+    surface.run(ops, &mut Work::new(SIZE), Some((&mut emit, images)))?;
     Ok(count)
 }
 
@@ -1972,7 +1986,7 @@ fn filters_charge_the_work_and_the_memory_they_take() {
     ];
     for (kinds, each) in cases {
         let ops = filter_ops(32, kinds.clone());
-        let work = work(&ops, area(32, 32), Space::Linear, SIZE, 0);
+        let work = work(&ops, area(32, 32), Space::Linear, SIZE, Work::new(SIZE));
         let read = plan::reading(&ops);
         assert_eq!(work, Ok(read + each * 32 * 32), "{kinds:?}");
     }
@@ -1991,7 +2005,7 @@ fn filters_charge_the_work_and_the_memory_they_take() {
             (shadow(input, sigma, [0.0; 2]), sums / 4),
         ] {
             let ops = filter_ops(32, vec![kind]);
-            let work = work(&ops, area(32, 32), Space::Linear, SIZE, 0);
+            let work = work(&ops, area(32, 32), Space::Linear, SIZE, Work::new(SIZE));
             let rest = plan::reading(&ops) + (4 + 2) * 32 * 32;
             assert_eq!(work, Ok(rest + sums), "{sigma:?}");
         }
@@ -2343,7 +2357,7 @@ fn drawn_in(rows: usize, ops: &[Op], area: Raster, space: Space) -> Vec<u32> {
     let surface = Surface::new(ops, area, space, SIZE);
     let mut bits = Vec::new();
     for part in surface.area.bands(rows) {
-        let plan = Plan::new(ops, &surface, part, 0, &mut unlimited()).unwrap();
+        let plan = Plan::new(ops, &surface, part, 0, &mut Canvas::unlimited()).unwrap();
         let mut emit = |band: &Plane<Block>| {
             for y in band.window().y0..band.window().y1 {
                 let row = band.row(y);
@@ -2400,7 +2414,7 @@ fn a_picture_whose_filters_pass_the_memory_draws_in_parts() {
     assert_eq!(parts(&nested(4), square), Ok(1));
     let nested = nested(5);
     assert_eq!(parts(&nested, square), Ok(2));
-    let mut spent = 0;
+    let mut spent = Work::new(SIZE);
     let picture = execute_spent(
         &nested,
         square,
@@ -2411,8 +2425,12 @@ fn a_picture_whose_filters_pass_the_memory_draws_in_parts() {
     )
     .unwrap();
     assert!(picture == execute(&alone, square, Space::Srgb, SIZE).unwrap());
-    assert_eq!(work(&nested, square, Space::Srgb, SIZE, 0), Ok(spent));
-    let image = |ops, area, size| image(ops, area, size, 0, &mut 0).unwrap();
+    let spent = spent.spent;
+    assert_eq!(
+        work(&nested, square, Space::Srgb, SIZE, Work::new(SIZE)),
+        Ok(spent)
+    );
+    let image = |ops, area, size| image(ops, area, size, 0, &mut Work::new(size)).unwrap();
     assert!(image(&nested, square, SIZE) == image(&alone, square, SIZE));
     // One whose filter reads more rows than a side may have fits.
     let mut tall = square_filter(
@@ -2428,24 +2446,26 @@ fn a_picture_whose_filters_pass_the_memory_draws_in_parts() {
     assert_eq!(parts(&ops, area(8, 4096)), Ok(1));
     // The whole counts what it read, and each half too.
     let mut surface = Surface::new(&nested, square, Space::Srgb, SIZE);
-    let mut halved = unlimited();
-    halved.spent = 3 * plan::reading(&nested);
+    let mut halved = Canvas::unlimited();
+    halved.work.spent = 3 * plan::reading(&nested);
     for part in surface.area.halves() {
         Plan::new(&nested, &surface, part, 0, &mut halved).unwrap();
     }
-    assert_eq!(spent, halved.spent);
+    assert_eq!(spent, halved.work.spent);
     // Where the second half passes the limit, the first does not draw either,
     // and only reading them counts.
-    let mut taken = max_work(SIZE) - spent + 1;
-    let before = taken;
+    let mut taken = Work::new(SIZE);
+    taken.spend(taken.limit - spent + 1).unwrap();
+    let before = taken.spent;
     let mut drawn = 0;
     let (mut emit, images) = (|_: &Plane<Block>| drawn += 1, &mut Images::default());
     let refused = surface.run(&nested, &mut taken, Some((&mut emit, images)));
     assert_eq!((refused, drawn), (Err(Error::Work), 0));
-    assert_eq!(taken, before + 3 * plan::reading(&nested));
+    assert_eq!(taken.spent, before + 3 * plan::reading(&nested));
     // Images too large in any part stop it.
     surface.images.drawn = image_memory(SIZE) + MEMORY + 1;
-    assert_eq!(surface.run(&nested, &mut 0, None), Err(Error::Memory));
+    let work = &mut Work::new(SIZE);
+    assert_eq!(surface.run(&nested, work, None), Err(Error::Memory));
 }
 
 #[test]
@@ -2593,7 +2613,7 @@ fn a_blur_of_any_deviation_draws_over_any_region() {
                             .iter_mut()
                             .for_each(|p| p.subregion = region);
                         let ops = filtered(filter, 8.0, 9.0);
-                        let spent = work(&ops, area(24, 24), Space::Srgb, 24.0, 0);
+                        let spent = work(&ops, area(24, 24), Space::Srgb, 24.0, Work::new(24.0));
                         assert!(
                             spent.is_ok(),
                             "{region:?}, {sigma:?}, {offset:?}: {spent:?}"
@@ -2640,7 +2660,7 @@ fn a_filter_over_every_device_pixel_passes_the_work_limit() {
     filter.region = all;
     filter.primitives.iter_mut().for_each(|p| p.subregion = all);
     let ops = filtered(filter, 8.0, 9.0);
-    let work = work(&ops, area(24, 24), Space::Srgb, 24.0, 0);
+    let work = work(&ops, area(24, 24), Space::Srgb, 24.0, Work::new(24.0));
     assert_eq!(work, Err(Error::Work));
 }
 
@@ -2663,5 +2683,14 @@ fn a_filtered_page_larger_than_its_picture_draws() {
         paint: Paint::Solid([1.0; 4]),
     };
     let ops = [Op::Push(group), page, Op::Pop];
-    assert!(work(&ops, area(1024, 1024), Space::Srgb, 1024.0, 0).is_ok());
+    assert!(
+        work(
+            &ops,
+            area(1024, 1024),
+            Space::Srgb,
+            1024.0,
+            Work::new(1024.0)
+        )
+        .is_ok()
+    );
 }

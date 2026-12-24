@@ -423,7 +423,7 @@ impl Canvas {
                     _ => 1,
                 };
                 let count = mix + inputs(&primitive.kind).len() as u64;
-                self.spend(worked(&target).saturating_mul(count))?;
+                self.work.spend(worked(&target).saturating_mul(count))?;
                 self.primitive(&mut images, index, target)?
             };
             let clamped = |[r, g, b, a]: Pixel| {
@@ -448,7 +448,7 @@ impl Canvas {
     /// Converts `image` into `space`. O(p) for its p pixels.
     fn convert(&mut self, image: &mut Image, space: Space) -> Result<(), Error> {
         if image.space != space {
-            self.spend(worked(&image.plane.window()))?;
+            self.work.spend(worked(&image.plane.window()))?;
             let from = std::mem::replace(&mut image.space, space);
             image
                 .plane
@@ -632,7 +632,7 @@ impl Canvas {
             let components = if reader.alpha { 3..4 } else { 0..4 };
             let ink = blur.around(target).intersect(&input.window());
             let pass = Pass::new(blur, components, ink, target);
-            self.spend(pass.operations())?;
+            self.work.spend(pass.operations())?;
             self.charge(pass.bytes())?;
             if self.draws {
                 pass.run(Kernel::chosen(), input, &mut result);

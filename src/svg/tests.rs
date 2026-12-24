@@ -334,7 +334,7 @@ fn boxes_reach_the_extremes_of_arcs_and_count_them_at_a_quarter_turn_a_cubic() {
                 segments,
                 ..Limits::DEFAULT
             };
-            shape.bounds([0.0; 2], &mut render::Room::new(&limits))
+            shape.bounds([0.0; 2], &mut render::Room::new(&limits, [0; 2]))
         };
         let b = bounds(segments).unwrap().unwrap();
         // Beside the rounding of points of up to 1.000 to f32.
@@ -349,7 +349,7 @@ fn boxes_reach_the_extremes_of_arcs_and_count_them_at_a_quarter_turn_a_cubic() {
 
 /// The outline of `shape` under `transform`.
 fn geometry(shape: &path::Shape, transform: &crate::paint::Affine) -> Vec<Command> {
-    let mut room = render::Room::new(&Limits::DEFAULT);
+    let mut room = render::Room::new(&Limits::DEFAULT, [0; 2]);
     let commands = shape.geometry([0.0; 2], transform, &mut room).unwrap();
     commands.into_owned()
 }
@@ -872,10 +872,10 @@ fn pattern_tiles_larger_than_the_picture_draw_at_their_scale() {
     // Tiles of a side in units at 100 pixels a unit, whose corners meet at
     // the picture's centre: a square at each tile's first corner, and one
     // at its last corner that lies half a unit past it. The document may
-    // draw as many path segments as its two rects, of 5 each, and a tile
-    // for each, of 8, hold.
+    // draw as many path segments as it has, those of its two rects, of 5 each,
+    // and of the tile, of 8, and 8 more: a tile for each.
     let limits = Limits {
-        segments: 2 * (5 + 8),
+        segments: 8,
         ..Limits::DEFAULT
     };
     let area = Raster {
@@ -1991,8 +1991,8 @@ fn draws_embedded_png_and_jpeg_pixels() {
 fn a_filter_s_inputs_count_each_time_it_compiles() {
     // 3.000 inputs, of 16 bytes each, for every element filtered by `f`:
     // 64 MiB hold those of 1.398, or those of 1.300 and 39.000 primitives
-    // of `g`, of 120 bytes each. Each input is an element too, of which 33
-    // times 3.000 may draw.
+    // of `g`, of 120 bytes each. Each input is an element too, of which the
+    // document's own may draw, and 100.000 more: 34 times 3.000.
     let nodes = "<feMergeNode/>".repeat(3000);
     let filtered = |limits: &Limits, elements: usize, primitives: usize| {
         let rect = |id| format!(r##"<rect width="1" height="1" filter="url(#{id})"/>"##);
@@ -2014,9 +2014,9 @@ fn a_filter_s_inputs_count_each_time_it_compiles() {
     assert_eq!(filtered(&uncounted, 1300, 1), Ok(()));
     assert_eq!(filtered(&uncounted, 1400, 1), over);
     assert_eq!(filtered(&uncounted, 1300, 45_000), over);
-    assert_eq!(filtered(&Limits::DEFAULT, 33, 1), Ok(()));
+    assert_eq!(filtered(&Limits::DEFAULT, 34, 1), Ok(()));
     let over = Err(Error::Limit("elements drawn"));
-    assert_eq!(filtered(&Limits::DEFAULT, 34, 1), over);
+    assert_eq!(filtered(&Limits::DEFAULT, 35, 1), over);
 }
 
 #[test]
@@ -2614,7 +2614,7 @@ fn rejects_documents_over_the_limits() {
 #[test]
 fn counts_the_children_that_draw_nothing_for_each_reference() {
     let limits = Limits {
-        instances: 1000,
+        instances: 900,
         ..Limits::DEFAULT
     };
     let rest = "<defs/>".repeat(10);
@@ -2682,16 +2682,18 @@ fn counts_what_it_measures_for_bounding_boxes() {
         };
         document.render(&crate::paint::IDENTITY, area).map(|_| ())
     };
-    // A use and the symbol it draws for each size, and the last's rects.
+    // A use and the symbol it draws for each size, and the last's rects: more
+    // than the document's own 27.
     let elements = Limits {
-        instances: 2 * (2 * 64 - 1) + 64,
+        instances: 2 * (2 * 64 - 1) + 64 - 27,
         ..Limits::DEFAULT
     };
     assert_eq!(measured(6, elements), Ok(()));
     assert_eq!(measured(7, elements), Err(Error::Limit("elements drawn")));
-    // Those of the last's rects, and of the masked one.
+    // Those of the last's rects, and of the masked one, more than the two
+    // rects' own.
     let segments = Limits {
-        segments: 5 * 64 + 5,
+        segments: 5 * 64 + 5 - 2 * 5,
         ..Limits::DEFAULT
     };
     assert_eq!(measured(6, segments), Ok(()));
@@ -2768,7 +2770,7 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
             height: 20,
         });
         let compiled = render::compile(&document, &context, root, &crate::paint::IDENTITY, size);
-        compiled.map(|compiled| compiled.work)
+        compiled.map(|compiled| compiled.work.spent)
     };
     // At 1.024 px the picture may take 406.847.488.
     let work = |body: &str| compile(body, 1024.0).unwrap();
@@ -3072,42 +3074,54 @@ fn unresolved_palette_variables_without_fallbacks_are_unset() {
 
 #[test]
 fn a_fill_past_the_limit_abandons_the_document() {
-    // A zigzag of n lines down 16 px, whose union takes too long, so drawn
-    // four times as large: each line crosses 64 rows, 520 units. 20.000 take
-    // 1,04 × 10⁷, past the limit of a picture drawn in 16 px, 6,4 × 10⁶, as a
-    // fill, as a clip, and stroked, a stroke's outline filled as a shape is,
-    // and within that of one drawn in 256 px; 2.000 fill the 16 px picture.
-    let zigzag = |n: usize| {
-        let mut d = String::from("M0 0");
-        for _ in 0..n / 2 {
-            d.push_str(" l0.0005 16 l0.0005 -16");
-        }
-        d
-    };
-    let document = |body: String| {
-        format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">{body}</svg>"#)
-    };
-    let fill = |n| document(format!(r#"<path fill-rule="evenodd" d="{}"/>"#, zigzag(n)));
-    let clip = |n| {
-        document(format!(
-            r#"<clipPath id="c"><path clip-rule="evenodd" d="{}"/></clipPath>
-               <rect width="16" height="16" clip-path="url(#c)"/>"#,
-            zigzag(n)
+    // A zigzag of 2.000 lines down 16 px, whose union takes too long, so drawn
+    // four times as large: each line crosses 64 rows, 520 units. Ten uses of it
+    // take 1,04 × 10⁷, past the limit of a picture drawn in 16 px, 6,4 × 10⁶,
+    // and what the document's own 2.000 segments add, as fills, as clips, and
+    // stroked, a stroke's outline filled as a shape is, and within that of one
+    // drawn in 256 px.
+    let lines = " l0.0005 16 l0.0005 -16".repeat(1000);
+    let drawn = |times: usize, attributes: &str, users: &str, rest: &str| {
+        let users = users.repeat(times);
+        doc(&format!(
+            r##"<defs><path id="p" fill-rule="evenodd" d="M0 0{lines}" {attributes}/>
+                  <clipPath id="c"><use href="#p" clip-rule="evenodd"/></clipPath></defs>
+                {users}{rest}"##
         ))
     };
-    let stroke = |n| {
-        document(format!(
-            r#"<path fill="none" stroke="black" stroke-width="0.01" d="{}"/>"#,
-            zigzag(n)
-        ))
-    };
-    let refused = Err(Error::Paint(crate::paint::Error::Work));
-    for svg in [fill(20_000), clip(20_000), stroke(20_000)] {
-        assert_eq!(try_draw(&svg, 16, 16).map(|_| ()), refused);
+    let used = r##"<use href="#p"/>"##;
+    let clipped = r##"<rect width="16" height="16" clip-path="url(#c)"/>"##;
+    let stroked = r#"fill="none" stroke="black" stroke-width="0.01""#;
+    for (attributes, users) in [("", used), ("", clipped), (stroked, used)] {
+        let svg = drawn(10, attributes, users, "");
+        assert_eq!(
+            try_draw(&svg, 16, 16).map(|_| ()),
+            Err(Error::Paint(crate::paint::Error::Work))
+        );
         assert_eq!(try_draw(&svg, 256, 256).map(|_| ()), Ok(()));
     }
-    assert_eq!(try_draw(&fill(2_000), 16, 16).map(|_| ()), Ok(()));
-    assert!(20_000 * 520 > crate::paint::max_work(16.0));
+    let once = drawn(1, "", used, "");
+    assert_eq!(try_draw(&once, 16, 16).map(|_| ()), Ok(()));
+}
+
+/// A document's own path segments never pass the limits, however small it draws,
+/// since what each takes there adds to them.
+#[test]
+fn a_map_of_many_points_draws_at_any_size() {
+    // 300.000 points around a circle, filled and stroked with round joins.
+    let points: String = (0..300_000)
+        .map(|i| {
+            let (y, x) = (f64::from(i) / 300_000.0 * std::f64::consts::TAU).sin_cos();
+            format!("{:.4} {:.4} ", 10.0 + 9.0 * x, 10.0 + 9.0 * y)
+        })
+        .collect();
+    let map = doc(&format!(
+        r#"<path d="M{points}z" fill="blue" stroke="red" stroke-width=".1"
+             stroke-linejoin="round"/>"#
+    ));
+    let p = draw(&map, 20, 20);
+    assert_eq!(at(&p, 10, 10), [0, 0, 255, 255]);
+    assert!(at(&p, 19, 10)[0] > 0);
 }
 
 /// The shapes of a document of `body` in a 20 × 20 viewport, at one pixel a

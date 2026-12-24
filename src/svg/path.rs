@@ -112,8 +112,8 @@ impl Shape {
     /// The commands of its outline in user space under a viewport of size
     /// `viewport`, empty when it draws nothing, its arcs' cubics as close to
     /// them as [`ARC_TOLERANCE`] asks under `transform`. `room` counts its
-    /// segments first. O(s) for s segments when it halves such cubics, else
-    /// O(1).
+    /// segments first, with its arcs in the fewest cubics. O(s) for s segments
+    /// when it halves such cubics, else O(1).
     pub fn geometry(
         &self,
         viewport: [f64; 2],
@@ -122,7 +122,7 @@ impl Shape {
     ) -> Result<Cow<'_, [Command]>, Error> {
         let outline = self.outline(viewport);
         let halvings = outline.halvings(transform);
-        room.segments(outline.segments(halvings))?;
+        room.segments(outline.segments(0))?;
         Ok(match outline {
             _ if halvings > 0 => Cow::Owned(outline.cut(halvings)),
             Cow::Borrowed(outline) => Cow::Borrowed(&outline.commands),

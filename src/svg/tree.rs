@@ -95,6 +95,8 @@ pub(super) struct Node {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Tree {
     pub nodes: Box<[Node]>,
+    /// The path segments of its shapes ([`Shape::segments`](super::path::Shape::segments)).
+    pub segments: u64,
     /// The element each [`Id`] names, if any.
     elements: Box<[Option<usize>]>,
     /// The elements that draw an SVG-in-OpenType document's glyphs, by glyph
@@ -124,7 +126,12 @@ impl Tree {
             }
             if builder.open.is_empty() {
                 let ids = builder.reader.ids;
+                let segments = |node: &Node| match &node.kind {
+                    Kind::Shape(shape) => shape.segments(),
+                    _ => 0,
+                };
                 return Ok(Tree {
+                    segments: builder.nodes.iter().map(segments).sum(),
                     nodes: builder.nodes.into(),
                     glyphs: if opentype {
                         ids.glyphs()

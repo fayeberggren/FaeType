@@ -150,7 +150,7 @@ impl<'a> Planner<'a, '_> {
     /// the canvas counts. O(as for [`Plan::new`]).
     fn read(&mut self, ops: &'a [Op], surface: &Surface) -> Result<(), Error> {
         let part = self.plan.part;
-        self.canvas.spend(worked(&part))?;
+        self.canvas.work.spend(worked(&part))?;
         let rows = self.rows(part);
         let counted = rows.area().saturating_sub(surface.uncounted);
         self.canvas.charge(counted * size_of::<Pixel>() as u64)?;
@@ -186,6 +186,7 @@ impl<'a> Planner<'a, '_> {
                         self.cover(shape, region)?;
                     }
                     self.canvas
+                        .work
                         .spend(worked(&region) * (shader.work() - counted))?;
                     self.canvas.top()?;
                     self.plan.steps.push(Step::Fill {
@@ -231,7 +232,7 @@ impl<'a> Planner<'a, '_> {
     fn layer(&mut self, window: Bounds, region: Bounds) -> Result<(), Error> {
         self.canvas.open(self.rows(window));
         self.plan.steps.push(Step::Layer { window, region });
-        self.canvas.spend(worked(&window))
+        self.canvas.work.spend(worked(&window))
     }
 
     /// The rows of `window` that a layer holds at once, if it starts with a
@@ -257,7 +258,9 @@ impl<'a> Planner<'a, '_> {
         if let Some(clip) = &group.clip {
             self.cover(clip, region)?;
         }
-        self.canvas.spend(worked(&region) * group.mode.work())?;
+        self.canvas
+            .work
+            .spend(worked(&region) * group.mode.work())?;
         if let Some(filter) = &group.filter {
             content = self
                 .canvas
@@ -286,6 +289,7 @@ impl<'a> Planner<'a, '_> {
         // after the first goes through all of the points again, those.
         let again = shape.polylines().points.len() * (region.height() / BAND);
         self.canvas
+            .work
             .spend(worked(&region) + shape.walk(&region.raster()) + again as u64)
     }
 }

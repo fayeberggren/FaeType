@@ -200,13 +200,14 @@ pub fn render(
     style: &Style,
     scratch: &mut Scratch,
 ) -> Result<Rendered, Error> {
-    let Some(mut compiled) = compile(instance, glyph, style, scratch)? else {
+    let Some(compiled) = compile(instance, glyph, style, scratch)? else {
         return Ok(Rendered::Absent);
     };
     let Some(area) = picture_area(compiled.extent, style) else {
         return Ok(Rendered::Nothing);
     };
-    let (ops, work) = (&compiled.ops, &mut compiled.work);
+    let ops = &compiled.ops;
+    let work = &mut compiled.picture_work(style);
     let mut images = Images::default();
     let picture = paint::execute_spent(ops, area, Space::Linear, style.size, work, &mut images)?;
     Ok(Rendered::Picture(ColorPicture {
@@ -249,7 +250,7 @@ pub fn picture_work(
             area,
             Space::Linear,
             style.size,
-            compiled.work,
+            compiled.picture_work(style),
         )?,
         None => 0,
     }))
@@ -299,6 +300,16 @@ struct Compiled {
     extent: Extent,
     reads_foreground: bool,
     work: u64,
+}
+
+impl Compiled {
+    /// The work of its picture in `style`, begun by compiling it. O(1).
+    fn picture_work(&self, style: &Style) -> paint::Work {
+        paint::Work {
+            spent: self.work,
+            ..paint::Work::new(style.size)
+        }
+    }
 }
 
 /// The paint graph of `glyph` compiled in `style`, `None` when the face

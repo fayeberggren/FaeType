@@ -76,9 +76,8 @@ pub(super) struct Compiled {
     pub ops: Vec<Op>,
     /// The device pixels it may paint, `[x0, y0, x1, y1]`.
     pub extent: Extent,
-    /// The work compiling it took of [`paint::max_work`]
-    /// ([`Compiler::work`]).
-    pub work: u64,
+    /// The work compiling it took ([`Compiler::work`]).
+    pub work: paint::Work,
     /// Its images decoded so far, for its drawing to go on with.
     pub images: Images,
 }
@@ -138,8 +137,8 @@ type UseSize = [Option<f64>; 2];
 /// its viewport's size and of the size a `use` gives it.
 type BoxKey = (usize, [u64; 2], [Option<u64>; 2]);
 
-/// The elements and path segments a picture may still take, of
-/// [`Limits::instances`] and [`Limits::segments`].
+/// The elements and path segments a picture may still take: those the document
+/// has, and [`Limits::instances`] and [`Limits::segments`] more.
 #[derive(Clone, Copy)]
 pub(super) struct Room {
     elements: u64,
@@ -147,10 +146,10 @@ pub(super) struct Room {
 }
 
 impl Room {
-    pub fn new(limits: &Limits) -> Room {
+    pub fn new(limits: &Limits, [elements, segments]: [u64; 2]) -> Room {
         Room {
-            elements: limits.instances,
-            segments: limits.segments,
+            elements: limits.instances.saturating_add(elements),
+            segments: limits.segments.saturating_add(segments),
         }
     }
 
@@ -199,11 +198,11 @@ pub(super) struct Compiler<'a> {
     /// images of their own, but those only ops already drawn and gone held,
     /// against [`paint::max_image`] of `size`.
     pub drawn_bytes: u64,
-    /// The work against [`paint::max_work`] of `size` spent so far: the
-    /// points flattening samples, the unions' work, the strokes' at
-    /// [`STROKE_UNIT`] a unit, and the pixel operations of pattern tiles
-    /// and filtered images drawn beforehand.
-    pub work: u64,
+    /// What it took so far of the picture's work: the points flattening
+    /// samples, the unions' work, the strokes' at [`STROKE_UNIT`] a unit, and
+    /// the pixel operations of pattern tiles and filtered images drawn
+    /// beforehand. Compiling may pass the limit, once, and then fails.
+    pub work: paint::Work,
     /// The pixels the content compiled now draws into: the picture's, its
     /// pattern image's, or those a filter around it reads; `None` for a
     /// glyph's picture, whose pixels its content decides.
@@ -262,10 +261,11 @@ pub(super) fn compile(
     })
 }
 
-/// Checks the elements and path segments drawing `tree` takes once `use`
-/// references expand against `limits`, a `use` on a cycle referencing
+/// Checks the elements and path segments drawing `document` takes once `use`
+/// references expand against its limits, a `use` on a cycle referencing
 /// nothing. O(n) for the n elements of the document, each counted once.
-pub(super) fn check_instances(tree: &Tree, limits: &Limits) -> Result<(), Error> {
+pub(super) fn check_instances(document: &SvgDocument) -> Result<(), Error> {
+    let tree = &document.tree;
     // What draws with `node`: its children, or what it references.
     let parts = |node: usize| {
         let kind = &tree.nodes[node].kind;
@@ -300,7 +300,7 @@ pub(super) fn check_instances(tree: &Tree, limits: &Limits) -> Result<(), Error>
         }
     }
     let [elements, segments] = costs[0].unwrap_or_default();
-    let mut room = Room::new(limits);
+    let mut room = Room::new(&document.limits, document.own());
     room.elements(elements)?;
     room.segments(segments)
 }
@@ -518,14 +518,15 @@ impl<'a> Compiler<'a> {
         size: f32,
     ) -> Compiler<'a> {
         let seed = Seed::new();
+        let room = Room::new(&document.limits, document.own());
         Compiler {
             tree: &document.tree,
             context,
             ops: Vec::new(),
             bytes: 0,
-            drawn: Room::new(&document.limits),
-            measured: Room::new(&document.limits),
-            failed: Room::new(&document.limits),
+            drawn: room,
+            measured: room,
+            failed: room,
             failed_work: 0,
             refs: Vec::new(),
             depth: 0,
@@ -536,7 +537,7 @@ impl<'a> Compiler<'a> {
                 image::document_work(document.tree.image_bytes())
             })),
             drawn_bytes: 0,
-            work: 0,
+            work: document.work(size),
             area,
             cut: false,
             parted: false,
@@ -559,11 +560,10 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// Charges `work` against [`paint::max_work`] of the size, shared
-    /// with the picture's own drawing.
+    /// Charges `work` against the picture's limit, shared with its drawing.
     pub(super) fn spend(&mut self, work: u64) -> Result<(), Error> {
-        self.work = self.work.saturating_add(work);
-        if self.work > paint::max_work(self.size) {
+        self.work.spent = self.work.spent.saturating_add(work);
+        if self.work.spent > self.work.limit {
             Err(Error::Paint(paint::Error::Work))
         } else {
             Ok(())
@@ -621,15 +621,15 @@ impl<'a> Compiler<'a> {
             match draw(self, scale) {
                 Err(Error::Paint(
                     paint::Error::Memory | paint::Error::Size | paint::Error::Work,
-                )) if self.work <= paint::max_work(self.size) => {
+                )) if self.work.spent <= self.work.limit => {
                     self.ops.truncate(mark);
                     self.drawn_bytes = drawn_bytes;
                     let elements = room.elements - self.drawn.elements;
                     let segments = room.segments - self.drawn.segments;
-                    self.failed_work += self.work - work;
+                    self.failed_work += self.work.spent - work.spent;
                     if self.failed.elements(elements).is_err()
                         || self.failed.segments(segments).is_err()
-                        || self.failed_work > paint::max_work(self.size)
+                        || self.failed_work > self.work.limit
                     {
                         break;
                     }

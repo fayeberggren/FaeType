@@ -22,21 +22,21 @@
 //!
 //! Limits ([`Limits`]): the input at most 256 MiB; at most 400.000 elements
 //! in the document and nested at most 256 deep; at most 100.000 elements
-//! and 262.144 path segments drawn once `use` references expand, counting
-//! each element and segment, gradient stops and filter primitives among
-//! them, each time a reference draws it again, and as many measured for
-//! bounding boxes, each once for a viewport, and as many again for pattern
-//! tiles and filtered images that did not fit; references nested at most 32
-//! deep, a reference closing a cycle drawing nothing; and at most 64 MiB of
+//! and 262.144 path segments more than the document has drawn once `use`
+//! references expand, counting each element and segment, gradient stops and
+//! filter primitives among them, each time a reference draws it again, and as
+//! many measured for bounding boxes, each once for a viewport, and as many again
+//! for pattern tiles and filtered images that did not fit; references nested at
+//! most 32 deep, a reference closing a cycle drawing nothing; and at most 64 MiB of
 //! compiled ops, outlines, gradient stops, and filter primitives with their
 //! inputs, and as many of outlines in the document's path data and points,
 //! drawn or not. A document over a limit at parse is rejected, and a
 //! picture over one at render is abandoned with an [`Error`], drawing
 //! nothing, as are the paint pipeline's own limits. Parsing counts the
 //! elements and segments that the root draws; an SVG-in-OpenType document's
-//! root is not drawn, so its glyphs' count only as they draw. Parsed or
-//! measured, an arc's cubics count as those of a quarter of a turn each, which
-//! a scale may cut finer where they draw (`path`).
+//! root is not drawn, so its glyphs' count only as they draw, each up to
+//! those 100.000 and 262.144. An arc counts as cubics of a quarter of a turn
+//! each, which a scale may cut finer where they draw (`path`).
 
 mod element;
 mod filter;
@@ -70,18 +70,18 @@ pub struct Limits {
     /// The most elements in the document. The most found in a real one, the
     /// largest of Noto Color Emoji's `SVG ` table, are 105.581.
     pub elements: usize,
-    /// The most elements drawn, each time a reference draws it, and the most
-    /// measured for bounding boxes.
+    /// How many more elements may be drawn than the document has, each time a
+    /// reference draws it, or measured for bounding boxes; of an
+    /// SVG-in-OpenType document, how many each glyph may draw.
     pub instances: u64,
-    /// The most path segments drawn, each time a reference draws it, and the
-    /// most measured for bounding boxes.
+    /// How many more path segments than the document has, counted likewise.
     pub segments: u64,
 }
 
 impl Limits {
     /// The design's limits: 256 MiB, which hold five photographs of 50
-    /// megapixels at 40 MB each, 400.000 elements, 100.000 drawn elements, and
-    /// 262.144 drawn path segments.
+    /// megapixels at 40 MB each, 400.000 elements, and by references 100.000
+    /// elements and 262.144 path segments.
     pub const DEFAULT: Limits = Limits {
         input: 256 << 20,
         elements: 400_000,
@@ -157,6 +157,13 @@ pub struct SvgDocument {
     opentype: bool,
 }
 
+/// The pixel operations a picture may take past [`paint::max_work`] for each
+/// element and each path segment that its document has: what one takes that covers
+/// next to nothing. A map's coasts take about 140 for each segment, and corners
+/// stroked 1 px wide with round joins, the heaviest measured, 333. A template
+/// choice.
+const OWN_WORK: u64 = 512;
+
 impl SvgDocument {
     /// Parses `bytes`, rejecting a document over `limits`. O(n + c +
     /// b log a) expected for n input bytes, b of them attribute names, at
@@ -177,14 +184,32 @@ impl SvgDocument {
         }
         let text = std::str::from_utf8(bytes).map_err(|_| Error::Encoding)?;
         let tree = Tree::read(text, limits.elements, opentype)?;
-        if !opentype {
-            render::check_instances(&tree, limits)?;
-        }
-        Ok(SvgDocument {
+        let document = SvgDocument {
             tree,
             limits: *limits,
             opentype,
-        })
+        };
+        if !opentype {
+            render::check_instances(&document)?;
+        }
+        Ok(document)
+    }
+
+    /// The elements and path segments it has, which its input paid for, so that
+    /// drawing each once is within any limit: none of an SVG-in-OpenType
+    /// document's, of which a glyph draws few. O(1).
+    fn own(&self) -> [u64; 2] {
+        if self.opentype {
+            return [0; 2];
+        }
+        [self.tree.nodes.len() as u64, self.tree.segments]
+    }
+
+    /// The pixel operations that a picture of it drawn at `size` may take. O(1).
+    fn work(&self, size: f32) -> paint::Work {
+        let mut work = paint::Work::new(size);
+        work.limit += OWN_WORK * self.own().iter().sum::<u64>();
+        work
     }
 
     /// The bytes the parsed document keeps, at most. O(n) for its n
@@ -223,7 +248,8 @@ impl SvgDocument {
     /// Draws the document into the device pixels `area`, its CSS pixels
     /// mapped to device pixels by `transform`, its compilation's work
     /// among it, within the picture limit of the size it draws at
-    /// ([`paint::max_work`]), and its images within the reading and
+    /// ([`paint::max_work`]) and what its elements and path segments add to
+    /// it, and its images within the reading and
     /// decoding work of one draw ([`crate::image::document_work`]).
     ///
     /// The size is the longer side of `area` or of the whole document under

@@ -2320,7 +2320,9 @@ computed on the CPU:
 It may take 2³¹ pixel operations there, and the dearest measured, of a radial
 gradient of 13 stops, take 11,1 ns each on one core of a Ryzen 9 9950X3D. The
 limit is no lower because a real picture takes 1,6 × 10⁹ at 2.900 px, which draw
-in 2,6 s.
+in 2,6 s. An SVG document may take 512 more for each element and path segment it
+has. One with as many as its limits hold, 2,8 million, takes up to 1,4 × 10⁹
+more, so 16 seconds, at any size.
 
 | Size, px | A picture at its limit takes up to | Instructions |
 |---|---|---|
@@ -2680,8 +2682,7 @@ drawing it four times as large takes instead. A unit of the union's work is a
 point, a chain that a search or a sort passes, a pair of segments that a look
 compares, or a winding changed. It retires 80 to 150 instructions, or up to 350
 in an outline of a few points and in one that crosses itself thousands of times.
-It counts as 96 units of fill work
-(`raster::UNION`). Few glyphs pass the limit:
+It counts as 96 units of fill work (`raster::UNION`). Few glyphs pass the limit:
 
 - 942 glyph rasters and 9.322 strokes of the test data's real fonts, over the
   sizes of [Margins of real fonts](#margins-of-real-fonts).
@@ -3087,7 +3088,7 @@ light does. sRGB-encoded values are those that image files and screens hold. A
 | Group depth | 64 |
 | One group layer | 4.096 × 4.096 pixels, or 8.192 a side in an image drawn before the picture |
 | Memory of the layers and images alive at once | 64 MiB, past which the picture draws in parts, at most 64. It counts the group layers and a filter's images, at 16 bytes a pixel of premultiplied `f32` colour, so 2²² layer pixels, what blurs work in, and what the picture's [images](#embedded-images) take past 16 s² bytes, s as below, up to 256 MiB: what images that cover the picture once take, each drawn at just over half its size. It does not count the picture's own working surface, up to 256 MiB at 4.096 × 4.096 where a filter or images that take turns need all of its rows; nor a shape's coverage, a byte for each pixel of the rows drawn at once; nor the shapes' points, 8 bytes each, of which a picture compiles to at most 2²³. A pattern's tile or a filtered image, drawn before the picture, counts its layers beside the images drawn before the picture so far, its own among them, and of the surface it draws on what passes the s² pixels that the picture's own may take: only one exists at a time |
-| Pixel operations | 2²² + 2¹⁷ s + 2⁸ s², and at most 2³¹, which it reaches from 2.649 px (`paint::max_work`). s is a COLR or SVG glyph's pixels per em, or the longer side of a whole SVG document or of the area it draws in, whichever is longer, in whole pixels rounded up |
+| Pixel operations | 2²² + 2¹⁷ s + 2⁸ s², and at most 2³¹, which it reaches from 2.649 px (`paint::max_work`). s is a COLR or SVG glyph's pixels per em, or the longer side of a whole SVG document or of the area it draws in, whichever is longer, in whole pixels rounded up. An SVG document may take 512 more for each element and path segment it has, whatever its size (`svg::OWN_WORK`): drawing one that covers next to nothing takes no more, so a map of half a million points draws as an icon too |
 | Compiled COLR glyph | 64 MiB of ops, outline commands, flattened points, and colour stops |
 | Decoding work of a COLR glyph | 2²⁴ units, and no more than its picture's limit, which its drawing then shares |
 
@@ -3482,11 +3483,11 @@ whole pixels over the sum of these values (`paint::blur`):
 | Limit | Value |
 |---|---|
 | Input | 256 MiB, or 32 MiB of an SVG-in-OpenType document, after gunzipping it. The largest found in a real font, Noto Color Emoji, takes 14,1 MB |
-| Elements | 400.000 in the document. The most found in a real one, the largest of Noto Color Emoji's `SVG ` table, are 105.581. Also 100.000 drawn after references expand: each element counts each time it is drawn or read for one that is, as gradient stops and filter primitives are, whether it draws anything or not. Bounding boxes measure at most as many again, each element once for a viewport |
+| Elements | 400.000 in the document. The most found in a real one, the largest of Noto Color Emoji's `SVG ` table, are 105.581. References may draw 100.000 more than the document has: each element counts each time it is drawn or read for one that is, as gradient stops and filter primitives are, whether it draws anything or not. Bounding boxes measure at most as many again, each element once for a viewport |
 | Path data | 64 MiB of outline commands, 28 bytes each and 8 more for an arc's cubic, for all the path data and points in the document, drawn or not |
 | Compiled picture | 64 MiB of ops, outlines, stops, and filter primitives with their inputs |
 | Nesting | 256, drawn within a 2 MiB thread's stack even unoptimised |
-| Path segments | 262.144 after `use` references expand, since nested `use` can multiply segments without bound under the element count, and as many measured for bounding boxes. Each command that a shape draws counts, its arcs' cubics as its transform cuts them. Parsing and measuring, which know no transform, count them at a quarter of a turn each, so 6 commands for a circle or ellipse, and 10 for a rounded rect, as which parsing counts any rect |
+| Path segments | 262.144 more than the document has, once references expand, since nested `use` can multiply segments without bound under the element count, and as many measured for bounding boxes. Each command that a shape draws counts, an arc's cubics at a quarter of a turn each: 6 commands for a circle or ellipse, and 10 for a rounded rect, as which parsing counts any rect |
 | Entities | Nested at most 8 deep, their expanded text at most the input size. The five predefined entities, character references, and the general entities that a document defines itself apply. Illustrator writes the last for its namespaces. External entities are never fetched |
 
 **One colour.** Most line icons come to a single colour. Such a picture is a
@@ -3537,7 +3538,8 @@ floats, and the renderer rounds its 64-bit ones only once:
 
 A standalone document over a limit is rejected at parse. A picture or a list of
 shapes over a limit is an error, never a part of one. An SVG-in-OpenType
-document's elements and path segments drawn count only as a glyph of it draws.
+document's elements and path segments drawn count only as a glyph of it draws,
+which may draw 100.000 and 262.144 however many the document has.
 
 ### Embedded images
 

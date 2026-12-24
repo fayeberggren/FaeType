@@ -42,9 +42,8 @@ pub(super) fn draw(
         space,
         canvas: Canvas {
             layers: vec![Layer::default()],
-            limit: u64::MAX,
             draws: true,
-            ..Canvas::default()
+            ..Canvas::unlimited()
         },
         rasterizer: Rasterizer::default(),
         cover: Plane::default(),
