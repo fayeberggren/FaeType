@@ -189,6 +189,12 @@ const HINTS: [Tag; 8] = [
     GASP,
 ];
 
+/// How far an outline may lie from the one it was, in em, before its points move
+/// to the font's grid: half of the unit that most fonts with cubic curves are
+/// drawn on, which rounding to that unit moves a point by as well. That is 0,1 px
+/// at 200 px per em, and 0,008 px at 16.
+const TOLERANCE: f64 = 0.5 / 1000.0;
+
 /// The most tables that the faces of a collection have together.
 const MAX_TABLES: usize = 1 << 16;
 
@@ -712,7 +718,7 @@ fn to_truetype(
     glyphs.matrices = matrices;
     let (count, axes) = (glyphs.count, glyphs.axes);
     // Half a unit where that is more, as rounding moves a point by as much.
-    let tolerance = (quadratics::TOLERANCE * f64::from(glyphs.units_per_em)).max(0.5);
+    let tolerance = (TOLERANCE * f64::from(glyphs.units_per_em)).max(0.5);
     let (mut glyf, mut offsets) = (Vec::new(), vec![0]);
     let mut variations = Variations::default();
     let [mut horizontal, mut vertical]: [Vec<Metric>; 2] = Default::default();

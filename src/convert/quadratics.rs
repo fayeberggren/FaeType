@@ -7,28 +7,23 @@
 //!
 //! The control points start as those of n equal steps of the cubic's
 //! parameter: (3 (c1 + c2) − p0 − p3) / 4 of each piece's own points, but for
-//! the two on the tangents. They are fixed sums of the cubic's points, so that
-//! they serve each region's part of a variable outline as they do the outline
-//! itself. An outline that does not vary has them moved to where the
-//! quadratics lie nearest to the cubic by least squares, which takes about a
-//! tenth fewer of them.
+//! the two on the tangents. From there they move to where the quadratics lie
+//! nearest to the cubic by least squares, which takes about a tenth fewer of
+//! them. A curve that varies has as many at each of its locations, where they
+//! move as often, and is compared halfway between these as well.
 
 use std::array::from_fn;
 
 type P = [f64; 2];
 
-/// How far a quadratic outline may lie from the cubic one, in em: half of
-/// the unit that most fonts with cubic curves are drawn on, which rounding to
-/// that unit moves a point by as well. That is 0,1 px at 200 px per em, and
-/// 0,008 px at 16.
-pub const TOLERANCE: f64 = 0.5 / 1000.0;
-
 /// How often the control points move. A third time takes away less than one
 /// in a hundred.
 const ROUNDS: usize = 2;
 
-/// The places of each quadratic that are compared with the cubic.
-const SAMPLES: u32 = 8;
+/// The places of each quadratic that are compared with the cubic. Between them it
+/// may lie a fiftieth of the tolerance farther, or a ninth where a curve of a few
+/// units turns back.
+const SAMPLES: u32 = 6;
 
 /// `a + (b − a) t`.
 fn mix(a: P, b: P, t: f64) -> P {
@@ -80,10 +75,10 @@ struct Place {
     /// The quadratic, and how far along it the place is, from 0 to 1.
     piece: usize,
     t: f64,
-    /// How far the place lies from one on the cubic near it.
+    /// How far the place lies from one on the cubic near it, and how fast the
+    /// cubic moves there.
     off: P,
-    /// Upright to the cubic there, and 1 long, or 0 where it has no direction.
-    normal: P,
+    speed: P,
 }
 
 /// [`SAMPLES`] places on each quadratic of `controls` against `curve`, each
@@ -112,13 +107,11 @@ fn places(curve: [P; 4], controls: &[P]) -> impl Iterator<Item = Place> {
             } else {
                 [near, speed]
             };
-            let length = speed[0].hypot(speed[1]);
-            let upright = [-speed[1], speed[0]].map(|part| part / length);
             Place {
                 piece,
                 t,
                 off: minus(place, near),
-                normal: if length > 0.0 { upright } else { [0.0; 2] },
+                speed,
             }
         })
     })
@@ -151,26 +144,32 @@ fn close(curve: [P; 4], controls: &[P], tolerance: f64) -> bool {
             let aside = (by[0] * tangent[1] - by[1] * tangent[0]).abs();
             dot(by, tangent) >= 0.0 && aside <= 2.0 * tolerance
         });
-    leaves && places(curve, controls).all(|place| place.off[0].hypot(place.off[1]) <= tolerance)
+    leaves
+        && places(curve, controls).all(|place| dot(place.off, place.off) <= tolerance * tolerance)
 }
 
 /// Moves `controls` to where the places of their quadratics lie nearest to
 /// `curve` by least squares, each place keeping where it is compared, and the
-/// first and the last control point keeping to the tangents. O(n): each place
-/// hangs on three control points, so that each unknown meets five others.
-fn settle(curve: [P; 4], controls: &mut [P]) {
+/// first and the last control point keeping to the tangents. `rows` and `sums`
+/// are its room. O(n): each place hangs on three control points, so that each
+/// unknown meets five others.
+fn settle(curve: [P; 4], controls: &mut [P], rows: &mut Vec<[f64; 6]>, sums: &mut Vec<f64>) {
     // Two unknowns for each control point, and for one before the first and
     // one after the last, which stay 0. A row has its own term and the five
     // after it.
     let count = 2 * (controls.len() + 2);
-    let mut rows = vec![[0.0; 6]; count + 5];
-    let mut sums = vec![0.0; count + 5];
-    let mut add = |first: usize, terms: &[f64], off: f64| {
-        for (at, term) in terms.iter().enumerate() {
-            for (after, other) in terms[at..].iter().enumerate() {
-                rows[first + at][after] += term * other;
+    rows.clear();
+    rows.resize(count + 5, [0.0; 6]);
+    sums.clear();
+    sums.resize(count + 5, 0.0);
+    let mut add = |first: usize, terms: [f64; 6], off: f64| {
+        let rows: &mut [_; 6] = rows[first..].first_chunk_mut().expect("rows past the last");
+        let sums: &mut [_; 6] = sums[first..].first_chunk_mut().expect("as many");
+        for at in 0..6 {
+            for after in at..6 {
+                rows[at][after - at] += terms[at] * terms[after];
             }
-            sums[first + at] -= term * off;
+            sums[at] -= terms[at] * off;
         }
     };
     for place in places(curve, controls) {
@@ -178,8 +177,12 @@ fn settle(curve: [P; 4], controls: &mut [P]) {
             piece,
             t,
             off,
-            normal,
+            speed,
         } = place;
+        // Upright to the cubic, and 1 long, or 0 where it has no direction.
+        let length = dot(speed, speed).sqrt();
+        let upright = [-speed[1], speed[0]].map(|part| part / length);
+        let normal = if length > 0.0 { upright } else { [0.0; 2] };
         // The shares of the control points before, at, and after the piece,
         // the first and the last without one beside them.
         let [before, after] = [(1.0 - t) * (1.0 - t) / 2.0, t * t / 2.0];
@@ -192,11 +195,11 @@ fn settle(curve: [P; 4], controls: &mut [P]) {
             }
         }
         let terms: [f64; 6] = from_fn(|at| shares[at / 2] * normal[at % 2]);
-        add(2 * piece, &terms, dot(off, normal));
+        add(2 * piece, terms, dot(off, normal));
     }
     let [first, last] = tangents(curve);
     for (at, [x, y]) in [(1, first), (controls.len(), last)] {
-        add(2 * at, &[-y * 1e4, x * 1e4], 0.0);
+        add(2 * at, [-y * 1e4, x * 1e4, 0.0, 0.0, 0.0, 0.0], 0.0);
     }
     for (at, row) in rows.iter_mut().enumerate() {
         // Along the curve, or past its ends, nothing else holds a point.
@@ -221,55 +224,128 @@ fn settle(curve: [P; 4], controls: &mut [P]) {
     }
 }
 
-/// The control points of the quadratics for each of `curves`, which are one
-/// cubic at several locations: as many for each, and the fewest that keep
-/// within `tolerance`. With e = p3 − 3 c2 + 3 c1 − p0 those of n equal steps
-/// lie within 0,22 |e| / n³ of the cubic, which bounds the search by halves. The
-/// control points that it tries, and those it moves, join `tried`. O(c × m
-/// log m) for c curves and that bound m.
-pub fn fit(curves: &[[P; 4]], tolerance: f64, tried: &mut usize) -> Vec<Vec<P>> {
-    let spread = curves.iter().map(|[p0, c1, c2, p3]| {
-        let [x, y]: P = from_fn(|axis| p3[axis] - p0[axis] + 3.0 * (c1[axis] - c2[axis]));
-        x.hypot(y)
-    });
-    let most = (0.22 * spread.fold(0.0, f64::max) / tolerance).cbrt();
-    let mut most = (most.ceil() as usize).max(2);
-    let steps = |n: usize| -> Vec<Vec<P>> {
-        let of = |curve: &[P; 4]| (0..n).map(|at| control(*curve, n, at)).collect();
-        curves.iter().map(of).collect()
-    };
-    let mut best = steps(most);
-    let mut least = 1;
-    while least < most {
-        let n = (least + most) / 2;
-        let mut controls = steps(n);
-        *tried += n * curves.len();
-        let keep = |controls: &[Vec<P>]| {
-            let mut each = curves.iter().zip(controls);
-            each.all(|(curve, controls)| close(*curve, controls, tolerance))
-        };
-        let mut close = keep(&controls);
-        if let ([curve], 2..) = (curves, n) {
-            for _ in 0..ROUNDS {
-                if !close {
-                    *tried += 2 * n;
-                    settle(*curve, &mut controls[0]);
-                    close = keep(&controls);
-                }
+/// The control points of `n` quadratics as equal steps of `curve` give them.
+fn steps(curve: [P; 4], n: usize) -> impl Iterator<Item = P> {
+    (0..n).map(move |at| control(curve, n, at))
+}
+
+/// Fits quadratics to cubics, one after another in the same room.
+#[derive(Debug, Default)]
+pub struct Fit {
+    /// The control points of those tried last, and of the best so far: as many for
+    /// each curve, one curve after another.
+    tried: Vec<P>,
+    best: Vec<P>,
+    /// The curves, that which was farthest off last first, as it tells soonest.
+    order: Vec<usize>,
+    /// How often the control points of each have moved, `None` where it has none.
+    moved: Vec<Option<usize>>,
+    rows: Vec<[f64; 6]>,
+    sums: Vec<f64>,
+}
+
+impl Fit {
+    /// The control points of the quadratics for each of `curves`, which are one
+    /// cubic at several locations, one curve after another: as many for each, and
+    /// the fewest that keep within `tolerance`. With e = p3 − 3 c2 + 3 c1 − p0 those
+    /// of n equal steps lie within 0,22 |e| / n³ of the cubic, which bounds the
+    /// search by halves. The control points that it compares, and those it moves,
+    /// join `work`. O(c × m log m) for c curves and that bound m.
+    pub fn fit(&mut self, curves: &[[P; 4]], tolerance: f64, work: &mut usize) -> &[P] {
+        let spread = curves.iter().map(|[p0, c1, c2, p3]| {
+            let [x, y]: P = from_fn(|axis| p3[axis] - p0[axis] + 3.0 * (c1[axis] - c2[axis]));
+            x.hypot(y)
+        });
+        let most = (0.22 * spread.fold(0.0, f64::max) / tolerance).cbrt();
+        let mut most = (most.ceil() as usize).max(2);
+        let mut least = 1;
+        self.best.clear();
+        self.order.clear();
+        self.order.extend(0..curves.len());
+        while least < most {
+            let n = (least + most) / 2;
+            if self.try_with(n, curves, tolerance, work) {
+                std::mem::swap(&mut self.tried, &mut self.best);
+                most = n;
+            } else {
+                least = n + 1;
             }
         }
-        if close {
-            (best, most) = (controls, n);
-        } else {
-            least = n + 1;
+        if self.best.is_empty() {
+            self.best
+                .extend(curves.iter().flat_map(|curve| steps(*curve, most)));
         }
+        &self.best
     }
-    best
+
+    /// Whether `n` quadratics keep within `tolerance` of each of `curves` once
+    /// all have moved as often, up to [`ROUNDS`] times. O(c × n) for c curves.
+    fn try_with(&mut self, n: usize, curves: &[[P; 4]], tolerance: f64, work: &mut usize) -> bool {
+        let count = curves.len();
+        self.tried.clear();
+        self.tried.resize(n * count, [0.0; 2]);
+        self.moved.clear();
+        self.moved.resize(count, None);
+        let (mut round, mut at) = (0, 0);
+        while at < 2 * count - 1 {
+            *work += n;
+            let near = if at < count {
+                let own = self.order[at];
+                let controls = &mut self.tried[n * own..][..n];
+                let moved = self.moved[own].unwrap_or_else(|| {
+                    controls
+                        .iter_mut()
+                        .zip(steps(curves[own], n))
+                        .for_each(|(at, by)| *at = by);
+                    0
+                });
+                for _ in moved..round {
+                    *work += n;
+                    settle(curves[own], controls, &mut self.rows, &mut self.sums);
+                }
+                self.moved[own] = Some(round);
+                close(curves[own], controls, tolerance)
+            } else {
+                // Between the outlines an interpolated one is as near only where the
+                // curves move alike, so halfway from the first to each is compared
+                // as well.
+                let other = at + 1 - count;
+                let [first, other] = [0, other].map(|at| (&curves[at], &self.tried[n * at..][..n]));
+                let controls = first.1.iter().zip(other.1);
+                let controls: Vec<P> = controls.map(|(a, b)| mix(*a, *b, 0.5)).collect();
+                close(
+                    from_fn(|at| mix(first.0[at], other.0[at], 0.5)),
+                    &controls,
+                    tolerance,
+                )
+            };
+            if near {
+                at += 1;
+                continue;
+            }
+            if n == 1 || round == ROUNDS {
+                return false;
+            }
+            if at < count {
+                self.order.swap(0, at);
+            }
+            (round, at) = (round + 1, 0);
+        }
+        true
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The control points for each of `curves`.
+    fn fit(curves: &[[P; 4]], tolerance: f64, work: &mut usize) -> Vec<Vec<P>> {
+        let mut fit = Fit::default();
+        let controls = fit.fit(curves, tolerance, work);
+        let each = controls.chunks_exact(controls.len() / curves.len());
+        each.map(<[P]>::to_vec).collect()
+    }
 
     /// The lines that a curve is cut into to measure distances from it.
     const DENSE: usize = 1000;
@@ -352,7 +428,7 @@ mod tests {
             for curves in [&[curve][..], &[curve; 2]] {
                 let controls = &fit(curves, 0.5, &mut 0)[0];
                 let off = farthest(curve, controls);
-                assert!(off < 0.505, "{curve:?} by {controls:?}: {off}");
+                assert!(off < 0.56, "{curve:?} by {controls:?}: {off}");
             }
         }
     }
@@ -385,15 +461,10 @@ mod tests {
         assert_eq!(fit(&[flat], 0.5, &mut 0)[0].len(), 1);
         let both = fit(&[flat, round], 0.5, &mut 0);
         assert_eq!(both[0].len(), both[1].len());
-        assert!(farthest(round, &both[1]) <= 0.505);
-        // The part that a region adds is cut as the whole is.
-        let part: [P; 4] = from_fn(|at| minus(round[at], flat[at]));
-        for (at, control) in both[0].iter().zip(&both[1]).enumerate() {
-            let [x, y] = minus(
-                minus(*control.1, *control.0),
-                super::control(part, both[0].len(), at),
-            );
-            assert!(x.hypot(y) < 1e-9);
-        }
+        assert!(farthest(round, &both[1]) <= 0.51);
+        // Nor does the curve halfway between them go farther.
+        let half = |(a, b): (&P, &P)| mix(*a, *b, 0.5);
+        let controls: Vec<P> = both[0].iter().zip(&both[1]).map(half).collect();
+        assert!(farthest(from_fn(|at| half((&flat[at], &round[at]))), &controls) <= 0.51);
     }
 }

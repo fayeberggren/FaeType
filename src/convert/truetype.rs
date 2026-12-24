@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::quadratics::fit;
+use super::quadratics::Fit;
 use super::shape::{Grid, Shape, Verb};
 use super::variations::{Region, Regions};
 use crate::outline::Point;
@@ -16,9 +16,9 @@ const MAX_POINTS: usize = 0xffff;
 const MAX_CONTOURS: usize = 0x7fff;
 const MAX_TUPLES: usize = 0xfff;
 
-/// What a control point that [`fit`] tries costs beside a unit of the decoders'
+/// What a control point that [`Fit::fit`] works on costs beside a unit of the decoders'
 /// work ([`crate::outline::Work`]), measured.
-const WORK: u64 = 24;
+const WORK: u64 = 10;
 
 /// The work of a tuple beside that on its points, measured.
 const TUPLE: u64 = 16;
@@ -49,7 +49,7 @@ impl Contours {
     /// curves as quadratic ones within `tolerance`, at the default location
     /// and where any one region applies whole; and whether any had to be made
     /// anew. `None` where they do not fit `glyf`. The fits' [`WORK`] and that of
-    /// the layers join `work`. O(as for [`fit`] of each curve and
+    /// the layers join `work`. O(as for [`Fit::fit`] of each curve and
     /// [`Grid::next`] of each layer).
     pub fn new(shape: &Shape, tolerance: f64, work: &mut u64) -> Option<(Contours, bool)> {
         let count = shape.layers.len();
@@ -59,6 +59,7 @@ impl Contours {
         let mut layers: Vec<Vec<[f64; 2]>> = vec![Vec::new(); count];
         let (mut on, mut ends) = (Vec::new(), Vec::new());
         let mut redrawn = false;
+        let mut fit = Fit::default();
         let mut at = 0;
         for contour in shape.verbs.chunk_by(|_, next| *next != Verb::Move) {
             let mut curves = vec![[[0.0; 2]; 4]; count];
@@ -80,20 +81,18 @@ impl Contours {
                             }
                         }
                     }
-                    let mut tried = 0;
-                    let mut controls = fit(&places, tolerance, &mut tried);
-                    *work += WORK * tried as u64;
-                    let (default, varied) = controls.split_at_mut(1);
-                    for (control, default) in varied
-                        .iter_mut()
-                        .flat_map(|own| own.iter_mut().zip(&default[0]))
+                    let mut spent = 0;
+                    let controls = fit.fit(&places, tolerance, &mut spent);
+                    *work += WORK * spent as u64;
+                    let length = controls.len() / count;
+                    redrawn |= length > 1;
+                    on.extend((0..length).map(|_| false));
+                    let (default, varied) = controls.split_at(length);
+                    layers[0].extend(default);
+                    for (layer, controls) in layers[1..].iter_mut().zip(varied.chunks_exact(length))
                     {
-                        *control = [control[0] - default[0], control[1] - default[1]];
-                    }
-                    redrawn |= default[0].len() > 1;
-                    on.extend(default[0].iter().map(|_| false));
-                    for (layer, controls) in layers.iter_mut().zip(controls) {
-                        layer.extend(controls);
+                        let pairs = controls.iter().zip(default);
+                        layer.extend(pairs.map(|(a, b)| [a[0] - b[0], a[1] - b[1]]));
                     }
                 }
                 // Its control point of a quadratic one, and its last point.
