@@ -273,8 +273,8 @@ const ROWS: [Row; 27] = [
         key: "strips",
         operation: "Sparse strips of a 512 px glyph: tiling and batching",
         unit: "",
-        ceiling: Some(450_000.0),
-        fallback: Some(600_000.0),
+        ceiling: Some(200_000.0),
+        fallback: None,
         measure: Ok(raster::strips),
     },
     Row {
