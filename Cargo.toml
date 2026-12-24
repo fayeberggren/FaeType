@@ -44,6 +44,10 @@ name = "raster"
 harness = false
 
 [[test]]
+name = "accuracy"
+harness = false
+
+[[test]]
 name = "golden"
 harness = false
 

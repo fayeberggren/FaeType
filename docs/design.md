@@ -3886,6 +3886,11 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   and names, lines of text in six scripts shape alike, the tables that say
   nothing about outlines keep their bytes, and no pixel at 16, 64, and 256 px
   changes by more than edges that move by a thousandth of an em change it.
+- **Accuracy:** letters unfitted and grid-fitted, the shapes of emoji pictures,
+  and icons filled and stroked, from 8 to 288 px, against the exact area that
+  their curves fill of each pixel. The mean, the 99th percentile, and the
+  largest error of each face and size stay at or below the recorded ones
+  ([Testing](testing.md#accuracy)).
 - **Golden coverage:** every glyph of a corpus at three sizes, unfitted,
   grid-fitted, and in colour, against recorded hashes of its pixels. The corpus
   is pinned by revision. It holds a font of every script that Noto covers,

@@ -144,6 +144,7 @@ full reset leaves freed video memory uncleared until a reboot.
 | `tests/codec_fuzz.rs` | Every codec on mutated input, from fixed seeds and for a fixed number of iterations each | The codec corpora |
 | `tests/outlines.rs` | Outlines, advances, and vertical origins against HarfBuzz, the union of overlapping contours against the windings, WOFF and WOFF2 against their TTF builds, and `CFF ` tables alone against their OTFs. The limits on real glyphs ([below](#real-fonts-against-the-limits)) | `harfbuzz`, `katex`, the derived `outlines`, `tests/fonts/`, `color-fonts`, `noto-emoji`, `stix-two`, `lm-math` |
 | `tests/raster.rs` | CPU coverage against the exact area that the same lines fill of each pixel ([below](#rasters-against-the-exact-area)) | `harfbuzz`, `katex`, `color-fonts`, `noto-emoji`, `noto`, `noto-cjk`, `tests/fonts/` |
+| `tests/accuracy.rs` | Letters and icons against the exact area that their curves fill of each pixel, no worse than the recorded errors ([below](#accuracy)) | `katex`, `lm-math`, `stix-two`, `source-sans`, `noto`, `noto-cjk`, `noto-emoji`, `color-fonts`, `lucide`, `tests/fonts/`, `tests/data/accuracy.txt` |
 | `tests/golden/` | The pixels of every glyph of a pinned corpus against recorded hashes, and fonts with their hinting instructions against the same fonts without them ([below](#golden-coverage)) | `harfbuzz`, `katex`, `stix-two`, `lm-math`, `noto`, `noto-cjk`, `source-sans`, `noto-emoji`, `color-fonts`, `tests/fonts/`, `tests/data/golden.txt` |
 | `tests/masters.rs` | The named instances of a variable font, in TrueType and CFF2 outlines, against the static fonts that its makers build | `source-sans` |
 | `tests/icons.rs` | The outline and raster of every Lucide icon's stroke, and the picture of each document, against the area that a round pen sweeps over | `lucide` |
@@ -229,6 +230,36 @@ each of its subcells that two lines cross. It compares:
 - those glyphs grid-fitted at the default location, against the lines that draw
   them.
 
+### Accuracy
+
+`tests/accuracy.rs` measures how near drawings come to their shapes. It computes
+the exact area that a shape's curves fill of each pixel, cut in `f64` into lines
+that stay within 1/4.096 px of them, overlapping contours as their union. So its
+errors, unlike those of `tests/raster.rs`, also hold what flattening, rounding,
+and supersampling cost. It draws, at 8, 12, 16, 24, 48, 96, and 288 px and four
+positions within a pixel:
+
+- 64 glyphs of each of 17 faces, unfitted against the outline, and grid-fitted
+  against the fitted outline. Source Sans is variable and also drawn at the
+  greatest value of its axes, and the glyphs of the two emoji fonts are the
+  shapes that their pictures consist of;
+- 64 of Lucide's icons, the curves of each as one path of an SVG document,
+  filled, and stroked with a round pen.
+
+`tests/data/accuracy.txt` holds a line for each face, kind of drawing, and size.
+Its three figures are errors in levels of 255, over the pixels that an edge
+crosses: the mean, the one that a hundredth of the pixels pass, and the largest.
+The nearest level to the exact area would give 0,25, 0,5, and 0,5.
+
+The suite fails when a figure is more than 0,001 above its recorded value, and
+names the lines whose figures are that far below. When you change pixels on
+purpose, record the errors anew, and say in the commit which lines got worse and
+why that is right:
+
+```sh
+cargo test --release --test accuracy -- record
+```
+
 ### Golden coverage
 
 `tests/golden/` draws every glyph of its corpus at 12, 17, and 40 px, at a
@@ -260,7 +291,15 @@ When you change pixels on purpose:
    At the end it counts the changed pixels by the size of their change. The
    drawings take about 900 MB in `target/golden/` while it runs.
 
-2. Record the new hashes, and commit the file with your change:
+2. See whether the pixels came nearer to their shapes or went further from them
+   ([above](#accuracy)). While no line of that table gets worse, the hashes may
+   be recorded anew:
+
+   ```sh
+   cargo test --release --test accuracy
+   ```
+
+3. Record the new hashes, and commit the file with your change:
 
    ```sh
    cargo test --release --test golden -- record
@@ -507,6 +546,7 @@ tests alone: its test fonts and their expected output are fetched.
 |---|---|---|
 | `tests/fonts/ComicMono.ttf`, `ComicMono-Bold.ttf` | Comic Mono, opened by unit tests and seeding `tests/font_fuzz.rs` and `tests/fuzz/` | MIT (`tests/fonts/ComicMono-LICENSE.txt`) |
 | `tests/fonts/ComicNeue-Regular.ttf`, `ComicNeue-Bold.ttf` | Comic Neue, the same | OFL 1.1 (`tests/fonts/ComicNeue-OFL.txt`) |
+| `tests/data/accuracy.txt` | [The errors](#accuracy) of FæType's own drawings | None needed: it holds no part of a font |
 | `tests/data/golden.txt` | Hashes of FæType's own drawings of the [golden corpus](#golden-coverage) | None needed: it holds no part of a font |
 | `tests/data/pngsuite-rgba.gz` | libpng 1.6.59's decoding of every PngSuite image it accepts, the PNG references of `tests/images.rs` | PngSuite's free-use notice |
 | `tests/data/languages.txt` | The OpenType language system tags of each language code, worked out from the sources of `languages` apart from `tools/ucd-gen/`, for `src/shape/tags.rs`'s unit test | As those sources (`THIRD-PARTY.txt`) |
@@ -532,20 +572,20 @@ To add test data, add a pinned line to `tools/fetch-data.lock` and rerun
 | `emoji` | UTS #51 18.0's `emoji-test.txt`, `unicode.org/Public/18.0.0/emoji/` | Unicode License v3 | `tests/layout.rs` |
 | `icu` | ICU 79.1's dictionary sources for Thai, Lao, Khmer, and Burmese, unicode-org/icu `icu4c/source/data/brkitr/dictionaries/` | ICU's `LICENSE` | `tools/ucd-gen/` |
 | `harfbuzz` | harfbuzz/harfbuzz at `ed51d202cfd0`: `test/api/fonts/` and `test/shape/data/` | MIT (`COPYING`); each font under its own licence | `tests/outlines.rs`, `tests/baselines.rs`, `tests/color.rs`, `tests/font_fuzz.rs`, `tests/bitmaps.rs`, `tests/shaping/`, `tests/fuzz/`, `tests/layout.rs`, `tests/fitting.rs`, `tests/math.rs`, `tests/svg.rs`, `src/raster/gpu/tests.rs`, `src/face.rs`'s unit tests, `src/discovery/tests.rs`, `tests/simd.rs`, `tests/raster.rs`, `tests/golden/`, `tests/budgets/`, `tests/convert.rs` |
-| `katex` | KaTeX 0.16.22's fonts, each in TTF, WOFF, and WOFF2, KaTeX/KaTeX `fonts/` | OFL 1.1 | `tests/outlines.rs`, `tests/font_fuzz.rs`, `tests/fitting.rs`, `src/raster/gpu/tests.rs`, `tests/simd.rs`, `tests/raster.rs`, `tests/golden/`, `tests/budgets/`, `src/discovery/tests.rs`, `tests/convert.rs` |
-| `color-fonts` | googlefonts/color-fonts at `e830e042b0e9`: `fonts/test_glyphs-glyf_colr_1*.ttf`, the noto, noto_flags, and twemoji COLRv1 builds in glyf, CFF, and CFF2, `glyph_descriptions.md`, `config/test_glyphs-glyf_colr_1.py` | Apache 2.0 (`LICENSE`) | `tests/color.rs`, `tests/font_fuzz.rs`, `tests/outlines.rs`, `tests/simd.rs`, `tests/raster.rs`, `tests/golden/`, `tests/budgets/`, `tests/convert.rs` |
-| `noto-emoji` | googlefonts/noto-emoji at v2.051 (`8998f5dd6834`): `fonts/Noto-COLRv1.ttf`, `fonts/NotoColorEmoji.ttf`, `fonts/LICENSE` | OFL 1.1 | `tests/color.rs`, `tests/outlines.rs`, `tests/fuzz/`, `tests/layout.rs`, `tests/simd.rs`, `tests/raster.rs`, `tests/golden/`, `tests/budgets/`, `tests/convert.rs` |
+| `katex` | KaTeX 0.16.22's fonts, each in TTF, WOFF, and WOFF2, KaTeX/KaTeX `fonts/` | OFL 1.1 | `tests/outlines.rs`, `tests/font_fuzz.rs`, `tests/fitting.rs`, `src/raster/gpu/tests.rs`, `tests/simd.rs`, `tests/raster.rs`, `tests/accuracy.rs`, `tests/golden/`, `tests/budgets/`, `src/discovery/tests.rs`, `tests/convert.rs` |
+| `color-fonts` | googlefonts/color-fonts at `e830e042b0e9`: `fonts/test_glyphs-glyf_colr_1*.ttf`, the noto, noto_flags, and twemoji COLRv1 builds in glyf, CFF, and CFF2, `glyph_descriptions.md`, `config/test_glyphs-glyf_colr_1.py` | Apache 2.0 (`LICENSE`) | `tests/color.rs`, `tests/font_fuzz.rs`, `tests/outlines.rs`, `tests/simd.rs`, `tests/raster.rs`, `tests/accuracy.rs`, `tests/golden/`, `tests/budgets/`, `tests/convert.rs` |
+| `noto-emoji` | googlefonts/noto-emoji at v2.051 (`8998f5dd6834`): `fonts/Noto-COLRv1.ttf`, `fonts/NotoColorEmoji.ttf`, `fonts/LICENSE` | OFL 1.1 | `tests/color.rs`, `tests/outlines.rs`, `tests/fuzz/`, `tests/layout.rs`, `tests/simd.rs`, `tests/raster.rs`, `tests/accuracy.rs`, `tests/golden/`, `tests/budgets/`, `tests/convert.rs` |
 | `resvg` | linebender/resvg 0.50.0: `crates/resvg/tests/tests/`, `resources/` | MIT or Apache-2.0 | `tests/svg.rs`, `tests/svg_fuzz.rs` |
-| `lucide` | lucide-icons/lucide 1.94.0: `icons/*.svg` | ISC, and MIT for the parts from Feather (`LICENSE`) | `tests/svg.rs`, `tests/icons.rs` |
+| `lucide` | lucide-icons/lucide 1.94.0: `icons/*.svg` | ISC, and MIT for the parts from Feather (`LICENSE`) | `tests/svg.rs`, `tests/icons.rs`, `tests/accuracy.rs` |
 | `ms-font-tools` | microsoft/font-tools at `27a31fa6e5ba`: `USE/IndicShapingInvalidCluster.txt`; at `9dcd14bcc9d9`: `USE/IndicSyllabicCategory-Additional.txt`, `USE/IndicPositionalCategory-Additional.txt` | MIT | `tools/ucd-gen/` |
 | `languages` | What the language tags come from: CLDR 49, unicode-org/cldr at `96e54b273d2d`: `common/supplemental/supplementalMetadata.xml`; IANA's language subtag registry of 30/11/2026 and OpenType 1.9.1's language system tags of 05/12/2024, both as the Internet Archive keeps them | Unicode License v3; CC0 1.0; Microsoft Learn's terms of use | `tools/ucd-gen/` |
 | `fonttools` | fontTools 4.68.0, fonttools/fonttools `Lib/` | MIT | `tools/bitmap-reference.py`, `tools/math-reference.py` |
-| `noto` | Noto at one revision, notofonts/notofonts.github.io at `fbe71b8489db`: `fonts/LICENSE`, and the 215 hinted Regular fonts, `fonts/*/hinted/ttf/*-Regular.ttf` but for the UI variants | OFL 1.1 (`fonts/LICENSE`) | `tests/raster.rs`, `tests/golden/` |
-| `noto-cjk` | Noto Sans KR, a CID-keyed CFF font with stem hints, notofonts/noto-cjk at `f8d157532fbf`: `Sans/SubsetOTF/KR/NotoSansKR-Regular.otf`, `Sans/LICENSE` | OFL 1.1 (`Sans/LICENSE`) | `tests/raster.rs`, `tests/golden/` |
-| `source-sans` | Source Sans 3, upright, adobe-fonts/source-sans at `6ff242b93a9b`: the variable font in CFF2 and TrueType outlines, `VF/SourceSans3VF-Upright.*`, and the static font of each named instance, `OTF/*.otf` and `TTF/*.ttf` | OFL 1.1 (`LICENSE.md`) | `tests/golden/`, `tests/masters.rs` |
+| `noto` | Noto at one revision, notofonts/notofonts.github.io at `fbe71b8489db`: `fonts/LICENSE`, and the 215 hinted Regular fonts, `fonts/*/hinted/ttf/*-Regular.ttf` but for the UI variants | OFL 1.1 (`fonts/LICENSE`) | `tests/raster.rs`, `tests/accuracy.rs`, `tests/golden/` |
+| `noto-cjk` | Noto Sans KR, a CID-keyed CFF font with stem hints, notofonts/noto-cjk at `f8d157532fbf`: `Sans/SubsetOTF/KR/NotoSansKR-Regular.otf`, `Sans/LICENSE` | OFL 1.1 (`Sans/LICENSE`) | `tests/raster.rs`, `tests/accuracy.rs`, `tests/golden/` |
+| `source-sans` | Source Sans 3, upright, adobe-fonts/source-sans at `6ff242b93a9b`: the variable font in CFF2 and TrueType outlines, `VF/SourceSans3VF-Upright.*`, and the static font of each named instance, `OTF/*.otf` and `TTF/*.ttf` | OFL 1.1 (`LICENSE.md`) | `tests/accuracy.rs`, `tests/golden/`, `tests/masters.rs` |
 | `source-han-sans` | Source Han Sans 2.005, adobe-fonts/source-han-sans at `a4f7cf94edfb`: `Variable/OTF/Subset/SourceHanSansJP-VF.otf`, `LICENSE.txt` | OFL 1.1 | `tests/budgets/` |
-| `stix-two` | STIX Two Math 2.13 b171, stipub/stixfonts at `744a22a4dd62`: `fonts/static_otf/STIXTwoMath-Regular.otf`, `OFL.txt` | OFL 1.1 | `tests/math.rs`, `tests/outlines.rs`, `tests/golden/`, `tests/budgets/`, `tests/convert.rs` |
-| `lm-math` | Latin Modern Math 1.959, GUST's `latinmodern-math-1959.zip`, unpacked | GUST Font License, an instance of LPPL 1.3c (`doc/GUST-FONT-LICENSE.txt`) | `tests/math.rs`, `tests/outlines.rs`, `tests/golden/`, `tests/budgets/`, `tests/convert.rs` |
+| `stix-two` | STIX Two Math 2.13 b171, stipub/stixfonts at `744a22a4dd62`: `fonts/static_otf/STIXTwoMath-Regular.otf`, `OFL.txt` | OFL 1.1 | `tests/math.rs`, `tests/outlines.rs`, `tests/accuracy.rs`, `tests/golden/`, `tests/budgets/`, `tests/convert.rs` |
+| `lm-math` | Latin Modern Math 1.959, GUST's `latinmodern-math-1959.zip`, unpacked | GUST Font License, an instance of LPPL 1.3c (`doc/GUST-FONT-LICENSE.txt`) | `tests/math.rs`, `tests/outlines.rs`, `tests/accuracy.rs`, `tests/golden/`, `tests/budgets/`, `tests/convert.rs` |
 | `pngsuite` | PngSuite, the full suite, `www.schaik.com/pngsuite/PngSuite-2017jul19.tgz`; it holds no `cICP` images | PngSuite's free-use notice | `tests/images.rs`, `tests/compression.rs`, `tests/codec_fuzz.rs` |
 | `brotli` | google/brotli `tests/testdata` | MIT | `tests/compression.rs`, `tests/codec_fuzz.rs` |
 | `libjpeg-turbo` | libjpeg-turbo `testimages/` | IJG and BSD-3-Clause | `tests/images.rs`, `tests/codec_fuzz.rs` |

@@ -44,14 +44,26 @@ fn left_of(x0: f64, x1: f64, height: f64, x: f64) -> f64 {
 
 /// The area that `lines`, closed contours in raster units, `factor` raster
 /// pixels a pixel, fill under `rule` of each pixel of a `width` × `height`
-/// image. It cuts the plane into bands at every row's edge, line's end, and
-/// crossing. Within one no lines cross, so each two neighbours bound a
-/// trapezoid. O(s log s + p + b × (k log k + c)) for s lines, p pairs of
-/// them at one height, and b bands that k lines and c columns cross.
+/// image. O(as for [`filled`]).
 pub fn exact(lines: &[Line], width: u32, height: u32, rule: FillRule, factor: u32) -> Vec<f64> {
     let scale = 1.0 / (f64::from(UNIT) * f64::from(factor));
-    let edge = |line: &Line| {
-        let [a, b] = line.map(|end| end.map(|value| f64::from(value) * scale));
+    let pixels = |line: &Line| line.map(|end| end.map(|value| f64::from(value) * scale));
+    filled(lines.iter().map(pixels), width, height, rule)
+}
+
+/// The area that `lines`, closed contours in pixels, fill under `rule` of
+/// each pixel of a `width` × `height` image. It cuts the plane into bands at
+/// every row's edge, line's end, and crossing. Within one no lines cross, so
+/// each two neighbours bound a trapezoid. O(s log s + p + b × (k log k + c))
+/// for s lines, p pairs of them at one height, and b bands that k lines and c
+/// columns cross.
+pub fn filled(
+    lines: impl Iterator<Item = [[f64; 2]; 2]>,
+    width: u32,
+    height: u32,
+    rule: FillRule,
+) -> Vec<f64> {
+    let edge = |[a, b]: [[f64; 2]; 2]| {
         let (top, bottom, winding) = if a[1] < b[1] { (a, b, 1) } else { (b, a, -1) };
         Edge {
             top,
@@ -59,7 +71,7 @@ pub fn exact(lines: &[Line], width: u32, height: u32, rule: FillRule, factor: u3
             winding,
         }
     };
-    let slanted = lines.iter().filter(|[a, b]| a[1] != b[1]);
+    let slanted = lines.filter(|[a, b]| a[1] != b[1]);
     let mut edges: Vec<Edge> = slanted.map(edge).collect();
     edges.sort_by(|a, b| a.top[1].total_cmp(&b.top[1]));
     let mut cuts: Vec<f64> = (0..=height).map(f64::from).collect();
