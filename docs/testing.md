@@ -120,6 +120,11 @@ Run them cut off from the desktop session, with `WAYLAND_DISPLAY`,
 `WAYLAND_SOCKET`, `DISPLAY`, and `XAUTHORITY` unset, so that neither the tests
 nor the driver can reach a display server.
 
+The limits count wall-clock time, so other work can make a test abort: the
+driver moves its thread from one CPU to the next as it compiles, also to CPUs
+that `taskset` rules out, and waits there for its turn. On a busy machine give
+the tests precedence, as `systemd-run --user --scope -p CPUWeight=10000` does.
+
 Check `journalctl -k` after each test. If it shows a new timeout, ring reset,
 GPU reset, page fault, or `MES` failure (the GPU's scheduling firmware), stop
 and reboot before you use the GPU for anything demanding. On Linux 7.3's amdgpu
