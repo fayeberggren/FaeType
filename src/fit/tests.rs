@@ -506,6 +506,30 @@ fn leaves_an_analysed_outline_that_is_not_finite_alone() {
     }
 }
 
+#[test]
+fn fits_stems_past_the_range_of_pixels_without_a_panic() {
+    // The lower edge lies at −∞ pixels and the stem is ∞ wide, so the upper
+    // edge's place is not a number.
+    let globals = empty_globals(Vec::new());
+    let mut commands = rectangles(&[(0.0, -100.0, 300.0, -40.0)]);
+    let mut hints = Hints {
+        stems: vec![Stem {
+            horizontal: true,
+            position: -100.0,
+            width: 60.0,
+        }],
+        masks: Vec::new(),
+    };
+    fit(
+        &mut commands,
+        Some((&mut hints, 0)),
+        &globals,
+        3e38,
+        || unreachable!("a hinted glyph needs no zones"),
+        &mut Scratch::default(),
+    );
+}
+
 /// A xorshift generator.
 struct Random(u64);
 

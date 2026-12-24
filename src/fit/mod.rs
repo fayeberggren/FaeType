@@ -153,9 +153,16 @@ fn on_grid(value: f32) -> bool {
 }
 
 /// The whole pixel nearest the whole pixel `target` within one pixel of
-/// `original`. O(1).
+/// `original`, or `target` where that is not a number. O(1).
 fn within_a_pixel(target: f32, original: f32) -> f32 {
-    target.clamp((original - 1.0).ceil(), (original + 1.0).floor())
+    let (low, high) = ((original - 1.0).ceil(), (original + 1.0).floor());
+    if target < low {
+        low
+    } else if target > high {
+        high
+    } else {
+        target
+    }
 }
 
 /// The fitted width in pixels of a stem `width` pixels wide: the standard
