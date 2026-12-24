@@ -20,6 +20,7 @@ mod line;
 mod sides;
 
 use super::flatten::{self, Polygons};
+use super::geometry::largest_stretch;
 use super::outline::{Command, Transform};
 use super::raster::Path;
 use dash::Dashes;
@@ -386,15 +387,6 @@ impl Strokes {
         dashes.restart();
         whole
     }
-}
-
-/// The transform's largest singular value: how far it stretches a unit
-/// vector at most. O(1).
-pub(crate) fn largest_stretch(t: &Map) -> f64 {
-    let [a, b, c, d, _, _] = *t;
-    let sum = a * a + b * b + c * c + d * d;
-    let det = a * d - b * c;
-    ((sum + (sum * sum - 4.0 * det * det).max(0.0).sqrt()) * 0.5).sqrt()
 }
 
 /// The points of `command`, the first so many of the three. O(1).

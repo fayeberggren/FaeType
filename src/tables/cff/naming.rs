@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 
 use super::super::{Error, Reader, Result};
 use super::{Cff, Index, entries, first, first_font, leading, offset, op};
-use crate::paint::{Affine, multiply};
+use crate::geometry::{Affine, multiply};
 use crate::tables::glyph_names::MAX_NAME;
 
 /// The glyph of each SID that Standard Encoding uses, 0 to 149, and 0 for

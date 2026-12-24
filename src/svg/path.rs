@@ -23,9 +23,8 @@ use super::element::Sides;
 use super::render::Room;
 use super::units::{Axis, Cursor, Length};
 use crate::flatten;
+use crate::geometry::{Affine, largest_stretch};
 use crate::outline::Command;
-use crate::paint::Affine;
-use crate::stroke::largest_stretch;
 
 /// A shape's geometry as its attributes give it.
 #[derive(Clone, Debug, PartialEq)]

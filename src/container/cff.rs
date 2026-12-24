@@ -5,9 +5,9 @@
 //! are then read as any other font's.
 
 use crate::compress::Limits;
+use crate::geometry::{Affine, IDENTITY};
 use crate::outline::cff::{Scratch, Source, width};
 use crate::outline::{MAX_WORK, Work};
-use crate::paint::{Affine, IDENTITY};
 use crate::tables::cff::{Cff, Top};
 use crate::tables::metrics::Head;
 use crate::tables::{Directory, Error, Font, Record, Result, Tag};

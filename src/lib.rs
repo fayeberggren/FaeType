@@ -17,6 +17,7 @@ pub mod discovery;
 pub mod face;
 pub mod fit;
 pub mod flatten;
+mod geometry;
 pub mod image;
 pub mod layout;
 mod log;
