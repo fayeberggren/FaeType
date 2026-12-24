@@ -2705,7 +2705,7 @@ the keys and slots. The caller owns the textures.
 | Pages | R8 pages for coverage and RGBA8 pages for colour, premultiplied (already multiplied by its opacity), 2.048 × 2.048 each |
 | Budget | At most 8 R8 pages and 4 RGBA8 pages (96 MiB). A new page is allocated only when every page is full |
 | Packing | In shelves, rows of entries of one height class (multiples of 4 px). Each entry has a 1 px empty gutter around it, so bilinear sampling under a rotation or skew never reads a neighbour. Each class of a page fills one shelf at a time, and an entry goes into the first page whose shelf of its class has room for it, or that has rows for a new one. O(p) for the p pages of its kind |
-| Eviction | At the budget, the least recently used page is cleared whole. Entries used in the frame being built are never evicted. The page's entries are found no longer from then on, and each later insertion takes two such entries out of the lookup table. So clearing a page costs O(p), and the table never holds more entries than the pages have held at once. Of n that it holds when a page is cleared, that page's are gone n insertions later, and with them their keys' hold on faces and documents |
+| Eviction | At the budget, the least recently used page is cleared whole. Entries used in the frame being built are never evicted. After a frame that found every page used and no room, the next one clears the least recently used page as it starts. The page's entries are found no longer from then on, and each later insertion takes two such entries out of the lookup table. So clearing a page costs O(p), and the table never holds more entries than the pages have held at once. Of n that it holds when a page is cleared, that page's are gone n insertions later, and with them their keys' hold on faces and documents |
 | Crowded lookup table | A key's hash picks a place in the lookup table, and the entry lies within 16 places from there. When entries crowd those places, the table forgets one. Its pixels stay until its page is cleared, and it is drawn again into a new slot |
 
 An entry too wide for its class's shelf leaves the end of that shelf empty,
@@ -3740,7 +3740,7 @@ What FæType does when it cannot draw something as asked:
 | A glyph whose raster passes 2²⁰ px a side | Nothing |
 | COLR or SVG over limits | Monochrome coverage: the outline, or the EBDT bitmap that replaces it at a strike's size. One log line names the glyph each time its picture is abandoned, which the [atlas](#atlas) then remembers |
 | Stroke past its limits (2¹⁹ vertices, 2²¹ points, 2²¹ steps along its dashes), or a stroke's or path's fill past 4 times the [fill-work limit](#fill-work) of the size it draws at | An empty outline |
-| Atlas full of glyphs used this frame | The remaining coverage glyphs draw through sparse strips each frame. The remaining colour glyphs and EBDT bitmaps draw as images kept beside the pages within their budget, and anew each frame only where the budget has no room for them |
+| Atlas full of glyphs used this frame | The remaining coverage glyphs draw through sparse strips each frame. The remaining colour glyphs and EBDT bitmaps draw as images kept beside the pages within their budget, and anew each frame only where the budget has no room for them. The next frame clears a page as it starts; where that is not enough, every second one does |
 | Corrupt index cache | Discarded and rebuilt |
 | Malformed or mismatched shared-cache strike | Ignored. The glyph is rasterised privately |
 | Standard error closed or broken, or its disk full | The log line is dropped |
@@ -4098,7 +4098,8 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   caller's SVG picture is found by its key. A table crowded by colliding keys
   keeps its charges exact.
 - **Atlas, full pages:** with its pages full and used, a frame draws its last
-  glyphs on their own and keeps every entry it drew, and the next frame evicts.
+  glyphs on their own and keeps every entry it drew, and the next frame clears a
+  page. Where a frame shows more than the pages hold, every second one does.
   A picture and an EBDT bitmap kept while the pages were full move into
   entries, without a render, once a page has room.
 - **Atlas, cleared pages:** over thousands of insertions of random sizes that

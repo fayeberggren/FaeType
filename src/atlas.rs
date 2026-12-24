@@ -389,6 +389,9 @@ pub struct GlyphCache {
     images: images::Images,
     seed: Seed,
     frame: u64,
+    /// By kind, whether the frame has found no room for an entry, though it
+    /// cleared no page.
+    full: [bool; 2],
     cleared: Vec<usize>,
 }
 
@@ -397,10 +400,22 @@ impl GlyphCache {
         GlyphCache::default()
     }
 
-    /// Starts a frame, whose uses protect their pages from eviction.
+    /// Starts a frame, whose uses protect their pages from eviction. After a
+    /// frame that used every page of a kind and lacked room, it clears the
+    /// least recently used of them first: what a screen shows takes far less
+    /// than the budget, so the pages hold mostly what it no longer does. A
+    /// frame that has just cleared a page asks for no other, so where even
+    /// that leaves too little room, every second frame clears one. O(p) for
+    /// the p pages.
     pub fn begin_frame(&mut self) {
         self.frame += 1;
         self.cleared.clear();
+        let full = std::mem::take(&mut self.full);
+        for kind in [Kind::Coverage, Kind::Color] {
+            if full[kind as usize] {
+                self.evict(kind);
+            }
+        }
     }
 
     /// The pages the frame clears before it writes into them: those it
@@ -512,7 +527,10 @@ impl GlyphCache {
             }
             Some((index, self.pages[index].allocate(width, height)?))
         });
-        let (page, (x, y)) = placed?;
+        let Some((page, (x, y))) = placed else {
+            self.full[kind as usize] = self.cleared.is_empty();
+            return None;
+        };
         let slot = Slot {
             page,
             x,
@@ -850,6 +868,11 @@ mod tests {
         let (mut clears, mut lost, mut refused) = (0, 0, 0);
         for _ in 0..1500 {
             cache.begin_frame();
+            for &page in cache.cleared() {
+                held.retain(|_, slot| slot.page != page);
+                owners[page].fill(u64::MAX);
+                clears += 1;
+            }
             for _ in 0..8 {
                 let id = below(3000);
                 if let Some(slot) = cache.find(&picture(id)) {
@@ -1151,5 +1174,35 @@ mod tests {
             false,
         );
         assert!(cache.find(&key(other, FillRule::NonZero, 1.5)).is_none());
+    }
+
+    /// Where what stays on the screen uses every page, a new entry waits a
+    /// frame for room. A frame that shows more than the pages hold clears one
+    /// every second time.
+    #[test]
+    fn a_frame_without_room_makes_the_next_clear_a_page() {
+        // 49 entries of 256 px fill the one page that the device gives.
+        let mut cache = GlyphCache::new();
+        let draw = |cache: &mut GlyphCache, id: u64| {
+            let mut create = |index, _| index == 0;
+            cache
+                .find(&picture(id))
+                .or_else(|| cache.insert(picture(id), Kind::Color, 256, 256, [0, 0], &mut create))
+        };
+        cache.begin_frame();
+        assert!((0..49).all(|id| draw(&mut cache, id).is_some()));
+        cache.begin_frame();
+        assert!(draw(&mut cache, 7).is_some() && draw(&mut cache, 50).is_none());
+        cache.begin_frame();
+        assert_eq!(cache.cleared(), [0]);
+        assert!(draw(&mut cache, 7).is_some() && draw(&mut cache, 50).is_some());
+        cache.begin_frame();
+        assert!(cache.cleared().is_empty());
+        let clears = (0..10).filter(|_| {
+            assert!(!(0..60).all(|id| draw(&mut cache, id).is_some()));
+            cache.begin_frame();
+            !cache.cleared().is_empty()
+        });
+        assert_eq!(clears.count(), 5);
     }
 }
