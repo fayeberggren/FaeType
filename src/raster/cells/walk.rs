@@ -10,9 +10,9 @@
 //!
 //! Distances are kept to the column edge ahead, in `f64`. What is rounded is
 //! a multiple of 2⁻¹⁸ or coarser, as no line is longer than
-//! [`MAX_EXTENT`](super::MAX_EXTENT), and `f64` errs by less than 2⁻³⁴, so
-//! distances that are all [`BIAS`] too long round every half up and lose no
-//! edge that a line ends on.
+//! [`MAX_EXTENT`](crate::raster::MAX_EXTENT), and `f64` errs by less than
+//! 2⁻³⁴, so distances that are all [`BIAS`] too long round every half up and
+//! lose no edge that a line ends on.
 
 use super::level::Level;
 use super::{NONE, ROWS, Window};
