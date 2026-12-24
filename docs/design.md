@@ -793,7 +793,7 @@ stands in the [module's documentation](../src/shape/mod.rs).
 | `walk.rs` | Where each lookup is tried, and in what order |
 | `held.rs`, `ledger.rs` | What runs [learn](#what-a-face-keeps) of the font for the next ones |
 | `sieve.rs` | The glyphs that a lookup can begin at, in a few bits |
-| `rules.rs`, `compare.rs`, `substitute.rs` | One lookup at one glyph |
+| `rules.rs`, `compare.rs`, `sets.rs`, `substitute.rs` | One lookup at one glyph |
 | `apple.rs` | [`morx`](shaping/apple.md) |
 | `vertical.rs` | The presentation forms of [vertical runs](shaping/vertical.md#presentation-forms) |
 | `position.rs`, `kern.rs`, `beside.rs` | Advances and offsets: by `GPOS`, by `kern`, and by outlines |
@@ -895,8 +895,11 @@ than a try:
 A contextual lookup can hold a rule for each distance at which some glyph may
 stand, each in a subtable of its own, and Duployan's do. So a try finds the
 glyphs around its own once, for all rules of all subtables, each with the last
-answer of a class table or a coverage about it. A rule that asks what the one
-before it asked costs one comparison for each glyph.
+answer of a class table or a coverage about it.
+
+The rules of a set mostly fail at the same place, the nearest glyph beside the
+first one. So where one fails, those behind it that ask for another glyph there
+are passed over, for a comparison each (`sets.rs`).
 
 ### Scripts
 

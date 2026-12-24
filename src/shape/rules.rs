@@ -7,9 +7,9 @@ use std::ops::Range;
 use super::around::Line;
 use super::compare::Rules;
 use super::position::position;
-use super::substitute::substitute;
+use super::substitute::{ligate, replace, substitute};
 use super::work::LEVELS;
-use super::{Form, Job, Open, Place, Saw, Subtable, Tried, View};
+use super::{Form, Job, Open, Place, Saw, Subtable, Tried};
 
 /// Tries the `subtables` of the lookup `open` at the glyph at `place`, in order
 /// and until one applies. The walk calls it at level 0, and a rule one level below
@@ -19,64 +19,91 @@ use super::{Form, Job, Open, Place, Saw, Subtable, Tried, View};
 pub(super) fn try_at(
     job: &mut Job,
     open: &Open,
-    subtables: impl Iterator<Item = impl Borrow<Subtable>>,
+    mut subtables: impl Iterator<Item = impl Borrow<Subtable>>,
     place: Place,
     level: u8,
 ) -> Tried {
-    let (work, data, glyph) = (job.work, open.data, job.row[place].glyph);
-    let asked = subtables.take_while(|_| work.ask(1));
-    let mut begun = asked.filter_map(|subtable| {
-        let subtable = subtable.borrow();
-        let begins = subtable.begins(data, glyph);
-        // No sieve spares a lookup that a rule calls the search of a coverage, so
-        // one that finds nothing is a question more.
-        if level > 0 && begins.is_none() && subtable.spans(glyph) {
-            work.ask(1);
-        }
-        let (data, index) = begins?;
-        Some((subtable.kind, data, index))
-    });
-    match begun.next() {
-        Some(first) => try_these(job, open, first, &mut begun, place, level),
+    match next_begun(job, open, &mut subtables, place, level) {
+        Some(first) => try_these(job, open, first, &mut subtables, place, level),
         None => Tried {
-            matched: work.spent(),
+            matched: job.work.spent(),
             ..nothing(place)
         },
     }
 }
 
-/// Goes on with [`try_at`] where subtables begin, `first` and then the `others`:
-/// of each the type, the bytes and the index of the glyph in its coverage. O(1)
+/// A subtable that begins at a glyph, its bytes, and the glyph's index in its
+/// coverage.
+type Begun<'a, S> = (S, &'a [u8], u16);
+
+/// The next of `subtables` that begins at the glyph at `place`. O(subtables × log
+/// glyphs).
+#[inline(always)]
+fn next_begun<'a, S: Borrow<Subtable>>(
+    job: &Job,
+    open: &Open<'a>,
+    subtables: &mut impl Iterator<Item = S>,
+    place: Place,
+    level: u8,
+) -> Option<Begun<'a, S>> {
+    let glyph = job.row[place].glyph;
+    while let Some(subtable) = subtables.next()
+        && job.work.ask(1)
+    {
+        let its = subtable.borrow();
+        let Some((data, index)) = its.begins(open.data, glyph) else {
+            // No sieve spares a lookup that a rule calls the search of a coverage, so
+            // one that finds nothing is a question more.
+            if level > 0 && its.spans(glyph) {
+                job.work.ask(1);
+            }
+            continue;
+        };
+        return Some((subtable, data, index));
+    }
+    None
+}
+
+/// Goes on with [`try_at`] where subtables begin, `first` and then `others`. O(1)
 /// for each, and what it costs to apply it.
 #[inline(never)]
-fn try_these<'a>(
+fn try_these<'a, S: Borrow<Subtable>>(
     job: &mut Job,
-    open: &Open,
-    first: (u8, &'a [u8], u16),
-    others: &mut impl Iterator<Item = (u8, &'a [u8], u16)>,
+    open: &Open<'a>,
+    first: Begun<'a, S>,
+    others: &mut impl Iterator<Item = S>,
     place: Place,
     level: u8,
 ) -> Tried {
     let mut tried = nothing(place);
+    let places = job.entry >= job.recipe.placing;
     // S1, but for a lookup that a rule calls (S3).
     if level == 0 && open.view.passes(&job.row[place]) {
         return tried;
     }
     job.lines.iter_mut().for_each(Line::forget);
-    let mut next = Some(first);
-    while let Some((kind, data, index)) = next
+    let (mut next, mut saw) = (Some(first), Saw::First);
+    while let Some((subtable, data, index)) = next
         && job.work.charge(1)
     {
-        match apply(job, &open.view, kind, data, index, place, level) {
+        let (its, glyph) = (subtable.borrow(), job.row[place].glyph);
+        // N8.
+        let applies = level == 0 || its.kind != 8 || places;
+        let applied = match Rules::of(places, its.kind, data, index, glyph).filter(|_| applies) {
+            Some(rules) => by_rule(job, open, rules, (its.kind, index), place, level),
+            None if places => position(job, &open.view, its.kind, data, index, place),
+            None => substitute(job, its.kind, data, index, place),
+        };
+        match applied {
             Ok(applied) => {
-                let saw = tried.saw.max(applied.saw);
-                tried = Tried { saw, ..applied };
+                tried = applied;
                 break;
             }
-            Err(saw) => tried.saw = tried.saw.max(saw),
+            Err(looked) => saw = saw.max(looked),
         }
-        next = others.next();
+        next = next_begun(job, open, others, place, level);
     }
+    tried.saw = tried.saw.max(saw);
     tried.matched |= job.work.spent();
     tried
 }
@@ -91,54 +118,40 @@ fn nothing(place: Place) -> Tried {
     }
 }
 
-/// Tries the subtable `data` of type `kind`, whose coverage has the glyph at
-/// `place` at `index`, for a lookup that sees its input as `view`. `Err` if the
-/// next one is to be asked. An adjustment by 0 is no match, but none is asked
-/// behind it (P3).
-fn apply(
+/// Uses the first of `rules` that fits at `place` (N1), those of a subtable of type `kind` whose
+/// coverage has the glyph at `index`. `Err` if the next one is to be asked. O(rules),
+/// and what those left and the lookups called cost.
+#[inline(always)]
+fn by_rule(
     job: &mut Job,
-    view: &View,
-    kind: u8,
-    data: &[u8],
-    index: u16,
+    open: &Open,
+    rules: Rules,
+    (kind, index): (u8, u16),
     place: Place,
     level: u8,
 ) -> Result<Tried, Saw> {
-    let tried = match (job.entry >= job.recipe.placing, kind) {
-        (false, 5 | 6) | (true, 7 | 8) => {
-            // The chained one is the even one in both tables.
-            let chained = kind.is_multiple_of(2);
-            let rules = Rules::context(data, chained, index, job.row[place].glyph);
-            context(job, view, rules, place, level)
-        }
-        // N8.
-        (false, 8) if level > 0 => nothing(place),
-        (false, _) => substitute(job, view, kind, data, index, place),
-        (true, _) => return position(job, view, kind, data, index, place),
-    };
-    if tried.matched {
-        Ok(tried)
-    } else {
-        Err(tried.saw)
-    }
-}
-
-/// Uses the first of `rules` that fits at `place` (N1). O(rules), and what
-/// those left and the lookups called cost.
-fn context(job: &mut Job, view: &View, rules: Rules, place: Place, level: u8) -> Tried {
     let start = job.taken.len();
-    let (fit, saw) = rules.first_fit(job, view, place);
-    let on = fit.filter(|_| !job.work.spent()).map(|(rule, places)| {
-        job.row.took(*places.start(), *places.end());
-        call(job, rule.then(), start, level)
-    });
+    let (fit, saw) = rules.first_fit(job, open, place);
+    let Some((rule, places)) = fit.filter(|_| !job.work.spent()) else {
+        job.taken.truncate(start);
+        return Err(saw);
+    };
+    let on = match kind {
+        4 => ligate(job, &rule, start),
+        8 if job.entry < job.recipe.placing => replace(job, &rule, index, place, places),
+        _ => {
+            job.row.took(*places.start(), *places.end());
+            Some(call(job, rule.then(), start, level))
+        }
+    };
     job.taken.truncate(start);
-    Tried {
-        matched: on.is_some(),
+    let tried = |on| Tried {
+        matched: true,
         saw,
-        on: on.unwrap_or(place + 1),
-        ..nothing(place)
-    }
+        on,
+        sum: 0,
+    };
+    on.map(tried).ok_or(saw)
 }
 
 /// Runs the lookups that `records` name, each at the glyph that has its position
@@ -215,12 +228,10 @@ pub(super) fn has_form(job: &Job, entries: Range<u16>, glyphs: &[u16]) -> Form {
             let Some((data, index)) = subtable.begins(layout.data, first) else {
                 continue;
             };
-            let rules = match subtable.kind {
-                4 => Rules::ligatures(data, index),
-                5 | 6 => Rules::context(data, subtable.kind == 6, index, first),
-                _ => continue,
-            };
-            form = form.max(rules.form(job.work, others));
+            let kind = Some(subtable.kind).filter(|&kind| kind < 8);
+            if let Some(rules) = kind.and_then(|kind| Rules::of(false, kind, data, index, first)) {
+                form = form.max(rules.form(job.work, others));
+            }
         }
     }
     form

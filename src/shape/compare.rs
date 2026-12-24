@@ -6,8 +6,9 @@ use std::ops::RangeInclusive;
 use super::around::{Around, Met, Name};
 use super::passed::Sought;
 use super::row::Row;
+use super::sets::{Miss, Stands, next};
 use super::work::Work;
-use super::{Form, Job, Place, Saw, View};
+use super::{Form, Job, Open, Place, Saw, View};
 use crate::tables::layout::class;
 use crate::tables::{from, slice, word};
 
@@ -51,7 +52,7 @@ impl<'a> By<'a> {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Kind {
+pub(super) enum Kind {
     Ligature,
     Context,
     Chained,
@@ -145,32 +146,54 @@ impl<'a> Rule<'a> {
         }
     }
 
-    /// What it asks of the glyph `distance` places behind its first one, or
-    /// before it if that is negative, as long as nothing is stepped over.
-    /// `None` if it asks nothing there. O(1).
+    /// The number that it asks of the nearest glyph: behind its first one, or before
+    /// that if it asks for none behind. `None` if it asks for no other glyph. O(1).
     #[inline(always)]
-    pub fn asks(&self, distance: isize) -> Option<(Side, u16)> {
-        let at = distance.unsigned_abs().checked_sub(1)?;
-        let more = self.more();
-        let (side, at) = match distance {
-            ..0 => (Side::Backtrack, at),
-            _ if at < more => return Some((Side::Input, word(self.data, self.input + 2 * at)?)),
-            _ => (Side::Lookahead, at - more),
+    fn nearest(&self) -> Option<(Side, u16)> {
+        let at = |side, at| Some((side, word(self.data, at)?));
+        if self.takes > 1 {
+            return at(Side::Input, self.input);
+        }
+        let before = match self.kind {
+            Kind::Chained => 0,
+            Kind::Reverse => 4,
+            Kind::Ligature | Kind::Context => return None,
         };
-        Some((side, number(self.numbers(side), at)?))
+        let sides = [(Side::Lookahead, self.input), (Side::Backtrack, before)];
+        let (side, counted) = sides.into_iter().find(|its| count(self.data, its.1) > 0)?;
+        at(side, counted + 2)
     }
+}
+
+/// What the numbers of a subtable's rules are, as [`By`] says.
+#[derive(Clone, Copy, Debug)]
+enum Numbers {
+    Glyphs,
+    Classes,
+    Coverages,
 }
 
 /// The rules that a subtable has for its first glyph, in the order in which
 /// they are tried.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Rules<'a> {
-    kind: Kind,
-    /// For each [`Side`].
-    by: [By<'a>; 3],
+    /// Whether they stand in `GPOS`.
+    pub places: bool,
+    pub kind: Kind,
+    numbers: Numbers,
+    subtable: &'a [u8],
     /// The set with its offsets of the rules, or the only rule.
-    data: &'a [u8],
+    pub data: &'a [u8],
     offsets: Option<&'a [u8]>,
+}
+
+/// What a glyph is to the number that a rule asks for there.
+enum Answer {
+    /// And whether it may be stepped over.
+    Fits(Place, bool),
+    /// Something else, but one that may be stepped over stands there or nearer.
+    MayPass,
+    Fails(Stands),
 }
 
 /// A rule that fits, and the glyphs from the farthest before to the farthest
@@ -178,57 +201,66 @@ pub(super) struct Rules<'a> {
 pub(super) type Fit<'a> = (Rule<'a>, RangeInclusive<Place>);
 
 impl<'a> Rules<'a> {
-    /// The ligatures of the subtable `data` for the glyph with `index` in its
-    /// coverage.
-    pub fn ligatures(data: &'a [u8], index: u16) -> Rules<'a> {
-        let set = listed(data, 4, index);
-        Rules::of_set(Kind::Ligature, set, [By::Glyph; 3])
-    }
-
-    /// The rules of the context `data`, a `chained` one or not, for `glyph`, which
-    /// has `index` in its coverage. O(log classes).
-    pub fn context(data: &'a [u8], chained: bool, index: u16, glyph: u16) -> Rules<'a> {
-        let kind = match chained {
-            true => Kind::Chained,
-            false => Kind::Context,
+    /// The rules of the subtable `data` of type `kind`, one of `GPOS` if it is of
+    /// those that place glyphs, for `glyph`, which has `index` in its coverage.
+    /// `None` for a type without rules. O(log classes).
+    #[inline(always)]
+    pub fn of(places: bool, kind: u8, data: &'a [u8], index: u16, glyph: u16) -> Option<Rules<'a>> {
+        let kind = match (places, kind) {
+            (false, 4) => Kind::Ligature,
+            (false, 5) | (true, 7) => Kind::Context,
+            (false, 6) | (true, 8) => Kind::Chained,
+            (false, 8) => Kind::Reverse,
+            _ => return None,
         };
-        let classes = |at| table(data, word(data, at).unwrap_or(0));
-        match (count(data, 0), chained) {
-            (1, _) => Rules::of_set(kind, listed(data, 4, index), [By::Glyph; 3]),
-            (2, false) => {
-                let set = listed(data, 6, class(classes(4), glyph));
-                Rules::of_set(kind, set, [By::Class(classes(4)); 3])
-            }
-            (2, true) => {
-                let set = listed(data, 10, class(classes(6), glyph));
-                let by = [4, 6, 8].map(|at| By::Class(classes(at)));
-                Rules::of_set(kind, set, by)
-            }
-            _ => Rules {
-                kind,
-                by: [By::Coverage(data); 3],
-                data: from(data, 2).unwrap_or(&[]),
-                offsets: None,
-            },
-        }
-    }
-
-    fn of_set(kind: Kind, set: &'a [u8], by: [By<'a>; 3]) -> Rules<'a> {
-        Rules {
+        let of_set = |numbers, set| Rules {
+            places,
             kind,
-            by,
+            numbers,
+            subtable: data,
             data: set,
             offsets: Some(array(set, 0)),
-        }
+        };
+        let of_class = |at| {
+            let classes = table(data, word(data, at).unwrap_or(0));
+            listed(
+                data,
+                at + 4 - 2 * usize::from(at == 4),
+                class(classes, glyph),
+            )
+        };
+        Some(match (kind, count(data, 0)) {
+            (Kind::Ligature, _) | (Kind::Context | Kind::Chained, 1) => {
+                of_set(Numbers::Glyphs, listed(data, 4, index))
+            }
+            (Kind::Context, 2) => of_set(Numbers::Classes, of_class(4)),
+            (Kind::Chained, 2) => of_set(Numbers::Classes, of_class(6)),
+            _ => Rules {
+                places,
+                kind,
+                numbers: Numbers::Coverages,
+                subtable: data,
+                data: match kind {
+                    Kind::Reverse => data,
+                    _ => from(data, 2).unwrap_or(&[]),
+                },
+                offsets: None,
+            },
+        })
     }
 
-    /// The one rule of the reverse chain `data`.
-    pub fn reverse(data: &'a [u8]) -> Rules<'a> {
-        Rules {
-            kind: Kind::Reverse,
-            by: [By::Coverage(data); 3],
-            data,
-            offsets: None,
+    /// What the numbers of `side` stand for. O(1).
+    fn by(&self, side: Side) -> By<'a> {
+        match (self.numbers, self.kind) {
+            (Numbers::Glyphs, _) => By::Glyph,
+            (Numbers::Coverages, _) => By::Coverage(self.subtable),
+            (Numbers::Classes, kind) => {
+                let at = match kind {
+                    Kind::Chained => 4 + 2 * side as usize,
+                    _ => 4,
+                };
+                By::Class(table(self.subtable, word(self.subtable, at).unwrap_or(0)))
+            }
         }
     }
 
@@ -256,7 +288,7 @@ impl<'a> Rules<'a> {
     /// Whether a rule has its first glyph and then exactly `others` as its input.
     /// O(rules + others × log glyphs of the tables asked).
     pub fn form(&self, work: &Work, others: &[u16]) -> Form {
-        let by = self.by[Side::Input as usize];
+        let by = self.by(Side::Input);
         let mut names: Vec<_> = others.iter().map(|&glyph| Name::new(glyph)).collect();
         let mut form = Form::None;
         for at in 0..self.len() {
@@ -282,24 +314,23 @@ impl<'a> Rules<'a> {
         form
     }
 
-    /// The first rule that fits around the glyph at `first`, for a lookup with
-    /// this `input`, and the farthest thing asked for. The places of its input
+    /// The first rule that fits around the glyph at `first`, for the lookup
+    /// `open`, and the farthest thing asked for. The places of its input
     /// then stand at the end of [`Job::taken`], for the caller to take off. No
     /// rule fits once the work is spent.
     ///
-    /// The nearest glyph behind ends most rules with one comparison: O(rules), and
-    /// for those left O(numbers), what [`Name::fits`] and the searches cost that
-    /// no rule of the try has asked for yet, and all searches where a glyph may be
-    /// stepped over.
-    pub fn first_fit(&self, job: &mut Job, input: &View, first: Place) -> (Option<Fit<'a>>, Saw) {
-        let outside = job.around(input);
-        let substitutes = job.entry < job.recipe.placing;
+    /// Where a rule fails, most of those behind it fail too, so that place is asked
+    /// first: O(rules), and for those left O(numbers), what [`Name::fits`] and the
+    /// searches cost that no rule of the try has asked for yet, and all searches where a
+    /// glyph may be stepped over.
+    #[inline(always)]
+    pub fn first_fit(&self, job: &mut Job, open: &Open, first: Place) -> (Option<Fit<'a>>, Saw) {
         let taken = &mut job.taken;
         let start = taken.len();
         let mut around = Around {
             row: &job.row,
             work: job.work,
-            views: [&outside, input, &outside],
+            views: [&open.outside, &open.view, &open.outside],
             lines: &mut job.lines,
         };
         let (mut at, mut saw) = (0, Saw::First);
@@ -309,130 +340,161 @@ impl<'a> Rules<'a> {
             let Some(rule) = rule else {
                 continue;
             };
-            if let Some((side, number)) = rule.asks(1) {
-                let (by, work) = (self.by[side as usize], around.work);
-                let (fits, name) = match around.met(side, first, 0) {
-                    Met::One(_, name, may_pass) => (
-                        name.fits(by, number, work) || may_pass,
-                        Some(name.number(by)),
-                    ),
-                    Met::Nothing => (false, None),
-                    Met::Off => (true, None),
-                };
-                saw = saw.max(around.saw(side));
-                if !fits {
-                    at = self.pass_over(at, side, name, work);
+            if let Some((side, number)) = rule.nearest() {
+                let answer = self.ask(&mut around, side, self.by(side), first, 0, number);
+                let before = side == Side::Backtrack;
+                saw = saw.max(if before { Saw::More } else { around.saw(side) });
+                if let Answer::Fails(stands) = answer {
+                    let Some(offsets) = self.offsets else {
+                        break;
+                    };
+                    let miss = Miss {
+                        side,
+                        distance: 0,
+                        takes: rule.takes,
+                        stands,
+                    };
+                    at = next(self, offsets, at, &miss, around.work);
                     continue;
                 }
                 saw = Saw::More;
-            } else if rule.asks(-1).is_some() {
-                saw = Saw::More;
             }
-            if let Some(places) = self.fits(&mut around, substitutes, &rule, first, taken) {
+            match self.fits(&mut around, &rule, first, taken) {
                 // Asked last, as most rules don't fit.
-                if rule.is_whole() {
-                    return (Some((rule, places)), saw);
+                Ok(places) if rule.is_whole() => return (Some((rule, places)), saw),
+                Err(Some(miss)) if let Some(offsets) = self.offsets => {
+                    at = next(self, offsets, at, &miss, around.work);
                 }
-                taken.truncate(start);
+                _ => {}
             }
+            taken.truncate(start);
         }
         (None, saw)
     }
 
-    /// The first rule from `at` on that doesn't ask for another nearest glyph on
-    /// `side` than the one with this `name`, if there is one. A loop of its own, as
-    /// most rules of a long list end here. O(rules passed over).
-    #[inline(never)]
-    fn pass_over(&self, mut at: usize, side: Side, name: Option<u16>, work: &Work) -> usize {
-        while at < self.len()
-            && let Some((asked, number)) = self.get(at).and_then(|rule| rule.asks(1))
-            && asked == side
-            && name != Some(number)
-            && work.ask(1)
-        {
-            at += 1;
-        }
-        at
-    }
-
     /// Compares `rule` with what stands around `first`, as
     /// [`Rules::first_fit`].
+    #[inline(never)]
     fn fits(
         &self,
         around: &mut Around,
-        substitutes: bool,
         rule: &Rule,
         first: Place,
         taken: &mut Vec<Place>,
-    ) -> Option<RangeInclusive<Place>> {
+    ) -> Result<RangeInclusive<Place>, Option<Miss>> {
         let start = taken.len();
         taken.push(first);
-        let mut skipped = None;
-        let (row, work, input) = (around.row, around.work, around.views[Side::Input as usize]);
-        let last = self.reach(around, rule, Side::Input, first, |place| {
-            taken.push(place);
-            let (home, other) = (row[first].home, row[place].home);
-            if home.is_home() {
-                // L3.
-                let skips = || substitutes && skips_ligature(row, first, input, work);
-                home == other || *skipped.get_or_insert_with(skips)
-            } else {
-                // L4.
-                !other.is_home() || home.ligature == other.ligature
-            }
-        });
-        let places = last.and_then(|last| {
-            let end = self.reach(around, rule, Side::Lookahead, last, |_| true)?;
-            let start = self.reach(around, rule, Side::Backtrack, first, |_| true)?;
-            Some(start..=end)
-        });
-        if places.is_none() {
-            taken.truncate(start);
+        // Once a side may step over a glyph, the ones after it could begin elsewhere.
+        let mut strays = false;
+        let last = self.reach(around, rule, Side::Input, first, &mut strays, Some(taken))?;
+        let end = self.reach(around, rule, Side::Lookahead, last, &mut strays, None)?;
+        let begin = self.reach(around, rule, Side::Backtrack, first, &mut strays, None)?;
+        let others = &taken[start + 1..];
+        match others.is_empty() || is_at_home(around, !self.places, first, others) {
+            true => Ok(begin..=end),
+            false => Err(None),
         }
-        places
     }
 
     /// The last glyph that a side of `rule` takes from `from` on, for each number
-    /// the nearest that fits, if only skippable ones stand between (S4, S5).
-    /// `None` if a number finds none or `take` refuses one. As
-    /// [`Rules::first_fit`] for one rule.
+    /// the nearest that fits, if only skippable ones stand between (S4, S5). All
+    /// of them join those `taken`. As [`Rules::first_fit`] for one rule.
+    #[inline(always)]
     fn reach(
         &self,
         around: &mut Around,
         rule: &Rule,
         side: Side,
         from: Place,
-        mut take: impl FnMut(Place) -> bool,
-    ) -> Option<Place> {
-        let by = self.by[side as usize];
+        strays: &mut bool,
+        mut taken: Option<&mut Vec<Place>>,
+    ) -> Result<Place, Option<Miss>> {
+        let asked = rule.numbers(side);
+        if asked.is_empty() {
+            return Ok(from);
+        }
+        let by = self.by(side);
         let (row, work, view) = (around.row, around.work, around.views[side as usize]);
-        let behind = side != Side::Backtrack;
-        let mut place = from;
-        // Whether a number has passed over a glyph that others take, so that all
-        // behind it search.
-        let mut strays = false;
-        for (distance, number) in numbers(rule.numbers(side)).enumerate() {
-            work.ask(1);
-            strays = strays
-                || match around.met(side, from, distance) {
-                    Met::One(next, name, may_pass) => {
-                        if name.fits(by, number, work) {
-                            place = Some(next).filter(|&next| take(next))?;
-                            continue;
-                        }
-                        may_pass
-                    }
-                    Met::Nothing => false,
-                    Met::Off => true,
-                };
-            if !strays {
-                return None;
+        let (mut place, mut distance) = (from, 0);
+        for number in numbers(asked) {
+            match self.ask(around, side, by, from, distance, number) {
+                Answer::Fits(next, may_pass) => {
+                    place = next;
+                    *strays |= may_pass;
+                }
+                Answer::MayPass => {
+                    *strays = true;
+                    break;
+                }
+                Answer::Fails(stands) => {
+                    work.ask(distance + 1);
+                    // Another rule could step over one that is nearer.
+                    let miss = || Miss {
+                        side,
+                        distance,
+                        takes: rule.takes,
+                        stands,
+                    };
+                    return Err((!*strays).then(miss));
+                }
             }
+            if let Some(taken) = &mut taken {
+                taken.push(place);
+            }
+            distance += 1;
+        }
+        work.ask(distance);
+        // One may be stepped over for another, so all from there on search.
+        for number in numbers(asked).skip(distance) {
+            work.ask(1);
+            let behind = side != Side::Backtrack;
             let fits = |glyph| Name::new(glyph).fits(by, number, work);
             let found = row.asked_for(place, view, behind, by.sought(number), fits);
-            place = found.filter(|&place| take(place))?;
+            place = found.ok_or(None)?;
+            if let Some(taken) = &mut taken {
+                taken.push(place);
+            }
         }
-        Some(place)
+        Ok(place)
+    }
+
+    /// Whether the glyph on `side` of `from` with `distance` others between fits
+    /// `number`, one of those `by` which the rules ask there. What [`Name::fits`]
+    /// costs.
+    #[inline(always)]
+    fn ask(
+        &self,
+        around: &mut Around,
+        side: Side,
+        by: By,
+        from: Place,
+        distance: usize,
+        number: u16,
+    ) -> Answer {
+        let work = around.work;
+        match around.met(side, from, distance) {
+            Met::One(place, name, may_pass) => match name.fits(by, number, work) {
+                true => Answer::Fits(place, may_pass),
+                false if may_pass => Answer::MayPass,
+                false => Answer::Fails(Stands(Some(name.number(by)))),
+            },
+            Met::Nothing => Answer::Fails(Stands(None)),
+            Met::Off => Answer::MayPass,
+        }
+    }
+}
+
+/// Whether a match may take the glyphs at `others` with the one at `first` (L3, L4).
+/// O(others), and as [`skips_ligature`].
+fn is_at_home(around: &Around, substitutes: bool, first: Place, others: &[Place]) -> bool {
+    let (row, home) = (around.row, around.row[first].home);
+    let mut homes = others.iter().map(|&place| row[place].home);
+    if home.is_home() {
+        let input = around.views[Side::Input as usize];
+        homes.all(|other| other == home)
+            || substitutes && skips_ligature(row, first, input, around.work)
+    } else {
+        homes.all(|other| !other.is_home() || home.ligature == other.ligature)
     }
 }
 
@@ -468,7 +530,7 @@ pub(super) fn array(data: &[u8], at: usize) -> &[u8] {
     part(data, at + 2, count(data, at))
 }
 
-fn count(data: &[u8], at: usize) -> usize {
+pub(super) fn count(data: &[u8], at: usize) -> usize {
     word(data, at).unwrap_or(0).into()
 }
 
@@ -563,22 +625,43 @@ pub(super) mod tests {
         Some(taken)
     }
 
+    /// What the first of `rules` that fits at `first` takes, and the input among that,
+    /// by [`slowly`].
+    fn first_by_steps(
+        row: &Row,
+        rules: &[[String; 3]],
+        first: Place,
+        flags: u16,
+    ) -> Option<(RangeInclusive<Place>, Vec<Place>)> {
+        rules.iter().find_map(|[backtrack, input, lookahead]| {
+            let mut taken = vec![first];
+            taken.extend(slowly(row, first, input, 1, flags)?);
+            let last = taken[taken.len() - 1];
+            let ahead = slowly(row, last, lookahead, 1, flags)?;
+            let back = slowly(row, first, backtrack, -1, flags)?;
+            let start = back.last().copied().unwrap_or(first);
+            Some((start..=ahead.last().copied().unwrap_or(last), taken))
+        })
+    }
+
     #[test]
-    fn a_rule_says_what_it_asks_at_each_distance() {
-        let set = chain("de", "bc", "fg", &[]);
-        let rule = Rules::context(&set, true, 0, 97).get(0).expect("a rule");
-        let asked = [
-            (Side::Backtrack, b'e'),
-            (Side::Backtrack, b'd'),
-            (Side::Input, b'b'),
-            (Side::Input, b'c'),
-            (Side::Lookahead, b'f'),
-            (Side::Lookahead, b'g'),
-        ];
-        for (distance, (side, glyph)) in [-2, -1, 1, 2, 3, 4].into_iter().zip(asked) {
-            assert_eq!(rule.asks(distance), Some((side, glyph.into())));
-        }
-        assert_eq!([-3, 0, 5].map(|distance| rule.asks(distance)), [None; 3]);
+    fn a_rule_says_what_it_asks_of_the_nearest_glyph() {
+        let rule = |backtrack: &str, input: &str, lookahead: &str| {
+            let set = chain(backtrack, input, lookahead, &[]);
+            Rules::of(false, 6, &set, 0, 97)
+                .expect("rules")
+                .get(0)
+                .expect("a rule")
+                .nearest()
+        };
+        // The input behind the first glyph, if there is any.
+        assert_eq!(rule("de", "bc", "fg"), Some((Side::Input, b'b'.into())));
+        // Else what follows it, if anything does.
+        assert_eq!(rule("de", "", "fg"), Some((Side::Lookahead, b'f'.into())));
+        // Else what stands before it, if anything does: its nearest first, as the font
+        // stores a backtrack.
+        assert_eq!(rule("de", "", ""), Some((Side::Backtrack, b'd'.into())));
+        assert_eq!(rule("", "", ""), None);
     }
 
     #[test]
@@ -609,19 +692,16 @@ pub(super) mod tests {
                 let first = before.bytes().filter(|&byte| byte != b'|').count();
                 let mut found = None;
                 at_work(&format!("{before}a{behind}"), &work, |job| {
-                    let listed = Rules::context(&set, true, 0, 97);
+                    let listed = Rules::of(false, 6, &set, 0, 97).expect("rules");
                     let input = input(job, flags);
-                    let (fit, saw) = listed.first_fit(job, &input, first);
+                    let open = Open {
+                        data: &set,
+                        view: input,
+                        outside: input,
+                    };
+                    let (fit, saw) = listed.first_fit(job, &open, first);
                     let fit = fit.map(|(_, places)| (places, std::mem::take(&mut job.taken)));
-                    let expected = rules.iter().find_map(|[backtrack, input, lookahead]| {
-                        let mut taken = vec![first];
-                        taken.extend(slowly(&job.row, first, input, 1, flags)?);
-                        let last = taken[taken.len() - 1];
-                        let ahead = slowly(&job.row, last, lookahead, 1, flags)?;
-                        let back = slowly(&job.row, first, backtrack, -1, flags)?;
-                        let start = back.last().copied().unwrap_or(first);
-                        Some((start..=ahead.last().copied().unwrap_or(last), taken))
-                    });
+                    let expected = first_by_steps(&job.row, &rules, first, flags);
                     assert_eq!(fit, expected, "{rules:?} at {first} of {before}a{behind}");
                     found = Some((fit.is_some(), saw));
                 });
@@ -707,8 +787,13 @@ pub(super) mod tests {
                         if forget {
                             job.lines.iter_mut().for_each(Line::forget);
                         }
-                        let rules = Rules::context(&data[start..], true, 0, 97);
-                        let (fit, saw) = rules.first_fit(job, &input, first);
+                        let rules = Rules::of(false, 6, &data[start..], 0, 97).expect("rules");
+                        let open = Open {
+                            data: &data,
+                            view: input,
+                            outside: input,
+                        };
+                        let (fit, saw) = rules.first_fit(job, &open, first);
                         (fit.map(|fit| fit.1), saw, std::mem::take(&mut job.taken))
                     };
                     starts.iter().map(find).collect()
@@ -733,10 +818,15 @@ pub(super) mod tests {
         let work = Work::of_run(1);
         at_work("ammmab", &work, |job| {
             let input = input(job, 0);
+            let open = Open {
+                data: &data,
+                view: input,
+                outside: input,
+            };
             let costs = [0, 1].map(|at| {
-                let rules = Rules::context(&data[starts[at]..], true, 0, 97);
+                let rules = Rules::of(false, 6, &data[starts[at]..], 0, 97).expect("rules");
                 let before = work.left();
-                assert!(rules.first_fit(job, &input, 4).0.is_none());
+                assert!(rules.first_fit(job, &open, 4).0.is_none());
                 before - work.left()
             });
             // The rule, and its five numbers. Before that, a look at each glyph and

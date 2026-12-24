@@ -1,40 +1,39 @@
 //! What a subtable of `GSUB` does to the glyph that it begins at, contexts
 //! apart.
 
-use super::compare::{Rules, array, listed, number, numbers, table};
+use std::ops::RangeInclusive;
+
+use super::compare::{Rule, array, listed, number, numbers, table};
 use super::row::Row;
 use super::work::Work;
-use super::{Home, Job, Place, Record, Saw, Tried, View, history};
+use super::{Home, Job, Place, Record, Saw, Tried, history};
 use crate::tables::layout::glyph_class;
 use crate::tables::word;
 
-/// Tries the subtable `data` of type `kind`, 1 to 4 or 8, at the glyph at
-/// `place`, which has `index` in the subtable's coverage. Its lookup sees its
-/// input as `view`. If the work ends in it, nothing has changed and it hasn't
-/// matched.
+/// Tries the subtable `data` of type `kind`, 1 to 3, at the glyph at `place`,
+/// which has `index` in the subtable's coverage. `Err` if the next one is to be
+/// asked. If the work ends in it, nothing has changed and it hasn't matched.
 pub(super) fn substitute(
     job: &mut Job,
-    view: &View,
     kind: u8,
     data: &[u8],
     index: u16,
     place: Place,
-) -> Tried {
+) -> Result<Tried, Saw> {
     let (on, saw) = match kind {
         1 => (single(job, data, index, place), Saw::First),
         2 => (multiple(job, data, index, place), Saw::First),
         // The value of a feature decides, or chance.
         3 => (alternate(job, data, index, place), Saw::More),
-        4 => ligature(job, view, data, index, place),
-        8 => reverse(job, view, data, index, place),
         _ => (None, Saw::First),
     };
-    Tried {
-        matched: on.is_some(),
+    let tried = |on| Tried {
+        matched: true,
         saw,
-        on: on.unwrap_or(place + 1),
+        on,
         sum: 0,
-    }
+    };
+    on.map(tried).ok_or(saw)
 }
 
 /// Type 1. As all of these, it gives the place where the pass goes on, or
@@ -82,24 +81,13 @@ fn alternate(job: &mut Job, data: &[u8], index: u16, place: Place) -> Option<Pla
     Some(place + 1)
 }
 
-/// Type 4 (R5, L1). O(ligatures + glyphs from the first part to the last).
-fn ligature(
-    job: &mut Job,
-    view: &View,
-    data: &[u8],
-    index: u16,
-    place: Place,
-) -> (Option<Place>, Saw) {
-    let start = job.taken.len();
-    let (fit, saw) = Rules::ligatures(data, index).first_fit(job, view, place);
-    let on = fit.filter(|_| !job.work.spent()).and_then(|(rule, _)| {
-        let glyph = word(rule.then(), 0)?;
-        let parts = &job.taken[start..];
-        join(&mut job.row, parts, glyph, job.work);
-        Some(parts.last()? + 2 - parts.len())
-    });
-    job.taken.truncate(start);
-    (on, saw)
+/// Type 4 (R5, L1), by a `rule` that fits. Its glyphs stand in [`Job::taken`] from
+/// `start` on. O(glyphs from the first part to the last).
+pub(super) fn ligate(job: &mut Job, rule: &Rule, start: usize) -> Option<Place> {
+    let glyph = word(rule.then(), 0)?;
+    let parts = &job.taken[start..];
+    join(&mut job.row, parts, glyph, job.work);
+    Some(parts.last()? + 2 - parts.len())
 }
 
 /// Makes the glyphs at `parts` one, and says to which letters those between and
@@ -164,31 +152,24 @@ fn letters_of(part: &Record, first: bool) -> usize {
     }
 }
 
-/// Type 8 (R6). O(coverages × log glyphs + glyphs stepped over).
-fn reverse(
+/// Type 8 (R6), by a `rule` that fits, which looked at these `places`. O(1).
+pub(super) fn replace(
     job: &mut Job,
-    view: &View,
-    data: &[u8],
+    rule: &Rule,
     index: u16,
     place: Place,
-) -> (Option<Place>, Saw) {
-    let start = job.taken.len();
-    let (fit, saw) = Rules::reverse(data).first_fit(job, view, place);
-    job.taken.truncate(start);
-    let on = fit
-        .filter(|_| !job.work.spent())
-        .and_then(|(rule, places)| {
-            let glyph = number(rule.then(), index.into())?;
-            job.row.took(*places.start(), *places.end());
-            job.row.change(place, glyph);
-            Some(place + 1)
-        });
-    (on, saw)
+    places: RangeInclusive<Place>,
+) -> Option<Place> {
+    let glyph = number(rule.then(), index.into())?;
+    job.row.took(*places.start(), *places.end());
+    job.row.change(place, glyph);
+    Some(place + 1)
 }
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::substitute;
+    use crate::shape::rules::{self, tests::with};
     use crate::shape::*;
     use crate::tables::tests::Bytes;
     use crate::test_fonts::bundled;
@@ -257,11 +238,12 @@ pub(super) mod tests {
         job.input(flags, 0)
     }
 
-    /// Tries a subtable at the glyph at `place`, the first one it covers.
-    fn tried(job: &mut Job, kind: u8, flags: u16, data: &[u8], place: Place) -> Tried {
-        let view = input(job, flags);
-        job.lines.iter_mut().for_each(Line::forget);
-        substitute(job, &view, kind, data, 0, place)
+    /// As [`rules::tests::try_first`], at `place`.
+    fn try_at_place(job: &mut Job, number: u16, place: Place) -> Tried {
+        let layout = job.layout().expect("a table");
+        let lookup = layout.lookup(number).expect("a lookup of the table");
+        let open = job.open(lookup.flags, lookup.mark_set).expect("a table");
+        rules::try_at(job, &open, lookup.subtables().flatten(), place, 0)
     }
 
     /// `numbers` behind their count.
@@ -334,8 +316,8 @@ pub(super) mod tests {
             ("ad", &set, 0, (true, Saw::More)),
             ("ax", &alone, 0, (true, Saw::First)),
         ] {
-            at_work(text, &work, |job| {
-                let tried = tried(job, 4, flags, set, 0);
+            with(&[(4, flags, &[("a", set.clone())])], text, &work, |job| {
+                let tried = try_at_place(job, 0, 0);
                 assert_eq!((tried.matched, tried.saw), expected, "{text}");
             });
         }
@@ -361,12 +343,17 @@ pub(super) mod tests {
             (4, set.clone(), "ambncd", "1mnd", 3),
             (4, set.clone(), "ambnd", "2mbnd", 1),
         ] {
-            at_work(text, &work, |job| {
-                let tried = tried(job, kind, flag::IGNORE_MARKS, &table, 0);
-                assert!(tried.matched);
-                assert_eq!((glyphs(job).as_str(), tried.on), (becomes, on), "{text}");
-                assert!(job.taken.is_empty());
-            });
+            with(
+                &[(kind, flag::IGNORE_MARKS, &[("a", table)])],
+                text,
+                &work,
+                |job| {
+                    let tried = try_at_place(job, 0, 0);
+                    assert!(tried.matched);
+                    assert_eq!((glyphs(job).as_str(), tried.on), (becomes, on), "{text}");
+                    assert!(job.taken.is_empty());
+                },
+            );
         }
     }
 
@@ -375,18 +362,23 @@ pub(super) mod tests {
         // L8.
         let work = Work::of_run(600);
         let set = ligatures(&[(&"a".repeat(299), b'1')]);
-        at_work(&"am".repeat(300), &work, |job| {
-            assert!(tried(job, 4, flag::IGNORE_MARKS, &set, 0).matched);
-            let home = |place: Place| job.row[place].home;
-            assert_eq!((home(0).letters, home(0).letter), (255, 0));
-            for place in 1..300 {
-                let expected = (home(0).ligature, place.min(255) as u8, 0);
-                let home = home(place);
-                assert_eq!((home.ligature, home.letter, home.letters), expected);
-            }
-            // The mark behind the last part has none.
-            assert_eq!((job.row.len(), home(300)), (301, Home::default()));
-        });
+        with(
+            &[(4, flag::IGNORE_MARKS, &[("a", set)])],
+            &"am".repeat(300),
+            &work,
+            |job| {
+                assert!(try_at_place(job, 0, 0).matched);
+                let home = |place: Place| job.row[place].home;
+                assert_eq!((home(0).letters, home(0).letter), (255, 0));
+                for place in 1..300 {
+                    let expected = (home(0).ligature, place.min(255) as u8, 0);
+                    let home = home(place);
+                    assert_eq!((home.ligature, home.letter, home.letters), expected);
+                }
+                // The mark behind the last part has none.
+                assert_eq!((job.row.len(), home(300)), (301, Home::default()));
+            },
+        );
     }
 
     #[test]
@@ -398,10 +390,11 @@ pub(super) mod tests {
             .collect();
         let set = ligatures(&rules);
         let work = Work::of_run(2);
-        at_work("a ", &work, |job| {
+        with(&[(4, 0, &[("a", set)])], "a ", &work, |job| {
             let before = work.left();
-            assert!(!tried(job, 4, 0, &set, 0).matched);
-            assert_eq!((before - work.left()) / 4, rules.len() as u64);
+            assert!(!try_at_place(job, 0, 0).matched);
+            // One question a ligature, and what it costs to begin the subtable at all.
+            assert_eq!((before - work.left()) / 4, rules.len() as u64 + 5);
         });
     }
 
@@ -411,19 +404,25 @@ pub(super) mod tests {
         let work = Work::of_run(9);
         let cost = |marks: usize| {
             let mut cost = 0;
-            at_work(&format!("ab{}", "m".repeat(marks)), &work, |job| {
-                let home = |letter, letters| Home {
-                    ligature: 1,
-                    letter,
-                    letters,
-                };
-                job.row.set_home(1, home(0, 2));
-                (0..marks).for_each(|mark| job.row.set_home(2 + mark, home(1, 0)));
-                let before = work.left();
-                assert!(tried(job, 4, flag::IGNORE_MARKS, &set, 0).matched);
-                assert_eq!(job.row[marks].home.letter, 2);
-                cost = (before - work.left()) / 4;
-            });
+            let text = format!("ab{}", "m".repeat(marks));
+            with(
+                &[(4, flag::IGNORE_MARKS, &[("a", set.clone())])],
+                &text,
+                &work,
+                |job| {
+                    let home = |letter, letters| Home {
+                        ligature: 1,
+                        letter,
+                        letters,
+                    };
+                    job.row.set_home(1, home(0, 2));
+                    (0..marks).for_each(|mark| job.row.set_home(2 + mark, home(1, 0)));
+                    let before = work.left();
+                    assert!(try_at_place(job, 0, 0).matched);
+                    assert_eq!(job.row[marks].home.letter, 2);
+                    cost = (before - work.left()) / 4;
+                },
+            );
             cost
         };
         assert_eq!(cost(1000) - cost(10), 990);
@@ -436,21 +435,26 @@ pub(super) mod tests {
         let cost = |marks: usize| {
             let work = Work::of_run(marks);
             let mut cost = 0;
-            at_work(&"m".repeat(marks), &work, |job| {
-                let home = Home {
-                    ligature: 1,
-                    letter: 1,
-                    letters: 0,
-                };
-                (0..marks).for_each(|mark| job.row.set_home(mark, home));
-                let before = work.left();
-                (0..marks / 2).for_each(|place| {
-                    assert!(tried(job, 4, 0, &set, place).matched);
-                });
-                assert_eq!(glyphs(job), "1".repeat(marks / 2));
-                assert!((0..marks / 2).all(|place| job.row[place].home == home));
-                cost = before - work.left();
-            });
+            with(
+                &[(4, 0, &[("m", set.clone())])],
+                &"m".repeat(marks),
+                &work,
+                |job| {
+                    let home = Home {
+                        ligature: 1,
+                        letter: 1,
+                        letters: 0,
+                    };
+                    (0..marks).for_each(|mark| job.row.set_home(mark, home));
+                    let before = work.left();
+                    (0..marks / 2).for_each(|place| {
+                        assert!(try_at_place(job, 0, place).matched);
+                    });
+                    assert_eq!(glyphs(job), "1".repeat(marks / 2));
+                    assert!((0..marks / 2).all(|place| job.row[place].home == home));
+                    cost = before - work.left();
+                },
+            );
             cost
         };
         assert!(cost(1000) < 11 * cost(100));
@@ -462,10 +466,10 @@ pub(super) mod tests {
         for left in 0..80 {
             let work = Work::of_run(2);
             work.pass(work.left() - left);
-            at_work("ab", &work, |job| {
-                let tried = tried(job, 4, 0, &set, 0);
-                assert_eq!(glyphs(job), if tried.matched { "1" } else { "ab" });
-                assert_eq!(tried.matched, left > 9);
+            with(&[(4, 0, &[("a", set.clone())])], "ab", &work, |job| {
+                // What the end of the work cuts off counts as a match too.
+                assert!(try_at_place(job, 0, 0).matched);
+                assert_eq!(glyphs(job), if left > 29 { "1" } else { "ab" });
             });
         }
     }
@@ -477,8 +481,8 @@ pub(super) mod tests {
         at_work(&"a".repeat(10_000), &work, |job| {
             let before = work.left();
             for place in 0..10_000 {
-                let tried = tried(job, 3, 0, &set, place);
-                assert!(tried.matched && tried.saw == Saw::More);
+                let tried = substitute(job, 3, &set, 0, place).expect("a match");
+                assert!(tried.saw == Saw::More);
                 // Each draw flags the whole run.
             }
             assert!((before - work.left()) / 16 < 30_000);

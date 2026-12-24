@@ -50,6 +50,7 @@ mod row;
 mod rules;
 mod run;
 mod script;
+mod sets;
 mod sieve;
 mod substitute;
 mod syllable;
@@ -470,13 +471,15 @@ struct Lookup<'a> {
     offsets: &'a [u8],
 }
 
-/// A subtable that begins at some glyphs. Offsets are from the table's start.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A subtable that begins at some glyphs.
+#[cfg_attr(test, derive(Clone))]
+#[derive(Debug)]
 struct Subtable {
-    /// Where it stands, for an extension the one that it leads to.
+    /// Where it stands from the table's start, for an extension the one that it
+    /// leads to.
     at: u32,
-    /// Where the coverage of the glyphs that it begins at stands.
-    coverage: u32,
+    /// Where the coverage of the glyphs that it begins at stands from there.
+    coverage: u16,
     /// The first of those and the last.
     first: u16,
     last: u16,
@@ -492,6 +495,8 @@ struct Open<'a> {
     data: &'a [u8],
     /// Its input.
     view: View<'a>,
+    /// What stands before and after that.
+    outside: View<'a>,
 }
 
 /// The shapers of `run.md`, Which shaper.
@@ -829,9 +834,11 @@ impl<'a> Job<'a> {
 
     /// A lookup of that table with these flags, under the entry at work.
     fn open(&self, flags: u16, mark_set: u16) -> Option<Open<'a>> {
+        let view = self.input(flags, mark_set);
         Some(Open {
             data: self.layout()?.data,
-            view: self.input(flags, mark_set),
+            outside: self.around(&view),
+            view,
         })
     }
 

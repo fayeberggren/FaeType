@@ -108,11 +108,10 @@ impl<'a> Layout<'a> {
         let data = from(self.data, at).ok()?;
         let (names, size) = extent(data, kind, self.positions)?;
         let offset = word(data, names).filter(|&offset| offset != 0 && size <= data.len())?;
-        let coverage = at + usize::from(offset);
-        let (first, last) = coverage_span(from(self.data, coverage).ok()?)?;
+        let (first, last) = coverage_span(from(data, offset.into()).ok()?)?;
         Some(Subtable {
             at: u32::try_from(at).ok()?,
-            coverage: u32::try_from(coverage).ok()?,
+            coverage: offset,
             first,
             last,
             glyphs: u64::MAX,
@@ -185,8 +184,9 @@ impl Subtable {
         if !self.spans(glyph) {
             return None;
         }
-        let index = coverage(from(table, self.coverage as usize).ok()?, glyph)?;
-        Some((from(table, self.at as usize).ok()?, index))
+        let data = from(table, self.at as usize).ok()?;
+        let index = coverage(from(data, self.coverage.into()).ok()?, glyph)?;
+        Some((data, index))
     }
 
     /// Whether `glyph` lies between the first glyph that it begins at and the last.
@@ -198,7 +198,8 @@ impl Subtable {
     /// one if its coverage lists more than 64. O(1).
     pub fn sieve(&self, table: &[u8]) -> Sieve {
         let mut sieve = Sieve::default();
-        let coverage = table.get(self.coverage as usize..).unwrap_or(&[]);
+        let at = self.at as usize + usize::from(self.coverage);
+        let coverage = table.get(at..).unwrap_or(&[]);
         if !coverage_ranges(coverage, 64, |first, last| sieve.add_range(first, last)) {
             sieve.add_range(self.first, self.last);
         }
