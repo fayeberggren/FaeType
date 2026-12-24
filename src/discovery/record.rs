@@ -780,7 +780,8 @@ impl Source {
 
 /// The tables a face record reads of a WOFF or WOFF2 face, which decodes only
 /// these; of the others it needs only whether they are present and their
-/// lengths.
+/// lengths. None takes a `glyf` rebuilt, which every face of a WOFF2 file would
+/// do anew and the file's budget does not count.
 const READ: [Tag; 11] = [
     Tag::new(b"COLR"),
     Tag::new(b"GPOS"),
