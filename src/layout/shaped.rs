@@ -122,6 +122,8 @@ pub(super) struct Setting {
 /// baselines without a face.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ScriptMetrics {
+    /// Pixels per em.
+    size: f32,
     /// Pixels per font unit.
     pub scale: f32,
     /// Its ascent, descent, and line gap in pixels, the gap not negative.
@@ -138,8 +140,13 @@ pub(super) struct ScriptMetrics {
 pub(super) struct Frame {
     /// The paragraph's baseline table.
     pub baselines: Baselines,
-    /// The height of the central baseline in it ([`ScriptMetrics::central`]).
+    /// The height of the central baseline of a vertical line in it.
     central: f32,
+    /// How far above its alphabetic baseline text turned on that line has the
+    /// central one, per em: one height for all of a paragraph's, so that words in
+    /// any faces lie level. Without a turned item, that of the text's own face
+    /// ([`ScriptMetrics::central`]).
+    turned: Option<f32>,
     /// The ascent, descent, and line gap that text in the first faces of its
     /// styles has where the height of its lines is set.
     pub strut: Option<[f32; 3]>,
@@ -151,7 +158,27 @@ impl Frame {
         Frame {
             baselines: metrics.baselines,
             central: metrics.central(),
+            turned: None,
             strut: None,
+        }
+    }
+
+    /// The frame of a paragraph in vertical lines whose dominant run has `metrics`
+    /// in `orientation`, and whose turned text lies as its [`turned`] item does,
+    /// centred with the metrics `word`. O(1).
+    pub fn vertical(
+        metrics: &ScriptMetrics,
+        orientation: Orientation,
+        word: &ScriptMetrics,
+    ) -> Frame {
+        let turned = word.central() / word.size;
+        Frame {
+            central: match orientation {
+                Orientation::Turned => turned * metrics.size,
+                Orientation::Level | Orientation::Upright => metrics.central(),
+            },
+            turned: Some(turned),
+            ..Frame::new(metrics)
         }
     }
 
@@ -195,6 +222,7 @@ impl ScriptMetrics {
             // CSS Inline 3 (3.2.2) floors it at zero.
             let line_gap = m.line_gap.max(0.0);
             ScriptMetrics {
+                size,
                 scale,
                 metrics: [m.ascender * scale, -m.descender * scale, line_gap * scale],
                 baselines: face.baselines(script, size),
@@ -225,8 +253,9 @@ impl ScriptMetrics {
     /// puts its baselines: so that its dominant baseline lies on the table's
     /// same baseline when both give it, else its alphabetic baseline on the
     /// table's. On a vertical line the central baselines meet (CSS Writing Modes
-    /// 4, 4.2): upright glyphs have their pen there, and it takes as much room on
-    /// either side. O(1).
+    /// 4, 4.2): upright glyphs have their pen there and take as much room on
+    /// either side, and turned text has it at the height that `frame` gives all of
+    /// the paragraph's. O(1).
     pub fn on(&self, frame: &Frame, orientation: Orientation) -> Setting {
         let (own, table) = (&self.baselines, &frame.baselines);
         // How far its glyphs move, and its ascent and descent.
@@ -238,10 +267,12 @@ impl ScriptMetrics {
                 };
                 (shift, shift)
             }
-            Orientation::Turned => (
-                frame.central - self.central(),
-                frame.central - self.middle(),
-            ),
+            Orientation::Turned => {
+                let central = frame.turned.map(|height| height * self.size);
+                let shift = frame.central - central.unwrap_or_else(|| self.central());
+                // It takes as much room on either side of its own central baseline.
+                (shift, shift + (self.central() - self.middle()))
+            }
             Orientation::Upright => (frame.central, frame.central - self.middle()),
         };
         let [ascent, descent, line_gap] = self.metrics;
@@ -309,6 +340,20 @@ pub(super) fn dominant(items: &[Item]) -> Option<&Item> {
     let mut with_face = items.iter().filter(|item| item.face.is_some());
     let own = with_face.clone().find(|item| is_own(item.script));
     own.or_else(|| with_face.next())
+}
+
+/// The item among the paragraph `text`'s `items`, in `spans`, that is centred on
+/// its vertical lines, and with which the other turned ones lie level: the first
+/// turned one with a letter or a number, so that a foreign word in Han text is
+/// centred whatever marks and spaces lie before it, else the first turned one.
+/// None without a turned item with a face and a size. O(n) for n characters.
+pub(super) fn turned<'a>(items: &'a [Item], text: &str, spans: &[Span]) -> Option<&'a Item> {
+    let sized = |item: &Item| pixels(&spans[item.span].styled.style) > 0.0;
+    let mut lying = items.iter().filter(|item| {
+        item.orientation == Orientation::Turned && item.face.is_some() && sized(item)
+    });
+    let word = |item: &&Item| text[item.range.clone()].chars().any(is_alphanumeric);
+    lying.clone().find(word).or_else(|| lying.next())
 }
 
 /// What a cluster's characters are, for line breaking.
@@ -992,6 +1037,13 @@ pub(super) fn is_space(c: char, properties: &Properties) -> bool {
 /// at the line's end. O(1).
 fn hanging_space(c: char, properties: &Properties, at_level: bool) -> bool {
     is_space(c, properties) && (at_level || bidi::resets_at_line_end(properties.bidi_class))
+}
+
+/// Whether `c` is a letter or a number. O(1).
+fn is_alphanumeric(c: char) -> bool {
+    use GeneralCategory::{Ll, Lm, Lo, Lt, Lu, Nd, Nl, No};
+    let category = props::get(c).general_category;
+    matches!(category, Lu | Ll | Lt | Lm | Lo | Nd | Nl | No)
 }
 
 /// Whether `c` separates words, which inter-word justification widens:

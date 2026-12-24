@@ -276,6 +276,91 @@ fn sizes_and_faces_share_the_central_baseline() {
     assert!((line.descent - (em(-metrics.descender) - up)).abs() < 1e-3);
 }
 
+/// How far below the centre of the first line of `layout`, on which its first
+/// glyph stands upright, 100 px of [`kana`], each turned glyph has its origin.
+/// O(glyphs).
+fn below_centre(layout: &ParagraphLayout) -> Vec<f32> {
+    let line = first(layout);
+    let glyphs = line.runs().flat_map(|run| {
+        let turned = run.turned;
+        run.glyphs().map(move |glyph| (turned, glyph.y))
+    });
+    let (turned, upright): (Vec<_>, Vec<_>) = glyphs.partition(|&(turned, _)| turned);
+    // It is 50 px wide.
+    let centre = upright[0].1 - 25.0;
+    turned.into_iter().map(|(_, y)| y - centre).collect()
+}
+
+#[test]
+fn turned_text_of_all_faces_is_level_and_its_first_word_centred() {
+    // `kana` has its middle 30 px above the baseline, and Comic Mono, which
+    // draws the b, elsewhere.
+    let [mono, ..] = faces();
+    let metrics = mono.metrics();
+    let middle = (metrics.ascender + metrics.descender) / 2.0 * 100.0 / 2048.0;
+    assert!((middle - 30.0).abs() > 1.0);
+    let how = long(WritingMode::VerticalRl, f32::INFINITY);
+    let near = |text: &str, face: &FaceInstance, expected: &[f32]| {
+        let layout = laid(text, &[face, &mono], &how);
+        let found = below_centre(&layout);
+        assert_eq!(found.len(), expected.len(), "{text}");
+        let mut pairs = found.iter().zip(expected);
+        assert!(
+            pairs.all(|(a, b)| (a - b).abs() < 1e-3),
+            "{text}: {found:?}, not {expected:?}"
+        );
+    };
+    let face = kana(true, &[]);
+    near("\u{3042}ab", &face, &[30.0, 30.0]);
+    near("\u{3042}ba", &face, &[middle, middle]);
+    // The bracket of a face without vertical forms is turned, but no word.
+    near("\u{3042}\u{300c}ba", &kana(false, &[]), &[middle; 3]);
+    near("\u{3042}\u{300c}", &kana(false, &[]), &[30.0]);
+}
+
+#[test]
+fn a_new_first_word_moves_the_turned_text_of_later_lines() {
+    let [mono, ..] = faces();
+    let face = kana(true, &[]);
+    let chain = [&face, &mono];
+    let how = long(WritingMode::VerticalRl, 200.0);
+    let mut layout = laid("\u{3042}\u{3042}\u{3042}b", &chain, &how);
+    // How far below the pen of the kana before it the b stands.
+    let last = |layout: &ParagraphLayout| {
+        let line = layout.lines().last().unwrap();
+        let glyphs: Vec<Glyph> = line.runs().flat_map(|run| run.glyphs()).collect();
+        glyphs[1].y - glyphs[0].y
+    };
+    let before = last(&layout);
+    let text = "a\u{3042}";
+    let spans = [StyleSpan {
+        range: 0..text.len(),
+        style: style(&chain, 100.0),
+    }];
+    let changed = layout.edit(&mut ShapeCache::new(), 0..0, text, &spans);
+    let whole = "a\u{3042}\u{3042}\u{3042}\u{3042}b";
+    assert!(layout == laid(whole, &chain, &how));
+    assert_eq!((changed, layout.line_count()), (0.0..layout.height(), 3));
+    assert!((last(&layout) - before).abs() > 1.0);
+}
+
+#[test]
+fn turned_text_keeps_a_middle_per_em() {
+    // 100 and 50 px of a face whose middle is 0,3 em up, and 50 px of Comic Mono.
+    let [mono, ..] = faces();
+    let face = kana(true, &[]);
+    let text = "\u{3042}aab";
+    let spans = [(0..4, 100.0), (4..6, 50.0)].map(|(range, size)| StyleSpan {
+        range,
+        style: style(&[&face, &mono], size),
+    });
+    let how = long(WritingMode::VerticalRl, f32::INFINITY);
+    let layout = ParagraphLayout::new(&mut ShapeCache::new(), text, &spans, &how);
+    let found = below_centre(&layout);
+    let mut pairs = found.iter().zip([30.0, 15.0, 15.0]);
+    assert!(pairs.all(|(a, b)| (a - b).abs() < 1e-3), "{found:?}");
+}
+
 #[test]
 fn a_line_of_small_text_is_as_high_as_that_text() {
     let face = kana(true, &[]);

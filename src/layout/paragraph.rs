@@ -13,7 +13,8 @@ use super::faces::Span;
 use super::itemize::Itemizer;
 use super::line::{self, Row, Segment};
 use super::shaped::{
-    BOX, Frame, Item, ScriptMetrics, Setting, Shapes, Source, dominant, is_break, length, on_grid,
+    BOX, Frame, Item, Orientation, ScriptMetrics, Setting, Shapes, Source, dominant, is_break,
+    length, on_grid, turned,
 };
 use super::tabs::TabStops;
 use super::tree::Extent;
@@ -154,13 +155,26 @@ impl Paragraph {
         };
         let mut metrics = |item: &Item| itemizer.metrics(item, &source.spans[item.span].styled);
         let dominant = dominant(&items);
-        let mut frame = Frame::new(&dominant.map_or_else(ScriptMetrics::default, &mut metrics));
+        let given = dominant.map_or_else(ScriptMetrics::default, &mut metrics);
+        let word = match source.vertical {
+            true => turned(&items, text, &source.spans),
+            false => None,
+        };
+        let mut frame = match (dominant, word) {
+            (Some(run), Some(word)) => Frame::vertical(&given, run.orientation, &metrics(word)),
+            _ => Frame::new(&given),
+        };
         // Of the style alone, not of the face that a fallback chose, so that
-        // paragraphs of one style have one strut in every script.
+        // paragraphs of one style have one strut in every script, about the centre
+        // of a vertical line.
         frame.strut = line_height.map(|height| {
             let text = dominant.map_or_else(Setting::default, |item| {
                 let first = ScriptMetrics::first(&source.spans[item.span].styled);
-                first.on(&frame, item.orientation)
+                let orientation = match source.vertical {
+                    true => Orientation::Upright,
+                    false => Orientation::Level,
+                };
+                first.on(&frame, orientation)
             });
             about(text.metrics, height)
         });

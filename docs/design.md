@@ -1390,10 +1390,31 @@ where the dominant run's turned glyphs sit. An [inline box](#step-2-shape) has
 its own baseline on the central one of the dominant run, so one that reaches as
 far above it as below stands in the middle.
 
-An item is as high as in a horizontal line, its ascender and descender together,
-and takes half of that on either side of the central baseline. So a line is as
-high as the highest of its items, whatever faces they mix, and a set
-[line height](#step-4-reorder-and-align) goes half on either side too. The `vhea`
+The turned text of a paragraph is centred by one height above its alphabetic
+baseline, per em: that at which its first turned word has the central baseline. A
+word is an item with a letter or a number, and without one the first turned item
+gives the height. So turned words of one size lie level whatever their faces, a
+lone foreign word stands in the middle of Han, and words of two sizes share their
+middle, as Han of two sizes does.
+
+- CSS (Writing Modes 4, 4.2, and Inline 3, 5.3) and Firefox centre the words of
+  each face by that face's own height. Beside Noto Sans, a word of Noto Naskh
+  Arabic then stands 0,17 em too high, one of Noto Serif Tibetan 0,33 em. FæType
+  departs from that because readers see an uneven line, and nothing tells them
+  that two fonts are the reason.
+- Chromium takes the height of the style's first face, and sets a lone Arabic
+  word 0,22 em to the left of the Noto Sans CJK before it.
+- No other baseline has a say in it: Devanagari does not hang from its `BASE`
+  baseline, nor do Han brackets that lie for want of a vertical form keep to their
+  own em box. A second rule for them would part them from the words beside them.
+- A paragraph whose first turned word is Arabic centres that one, so digits from
+  Noto Sans CJK then lie 0,16 em to the right of the middle.
+
+An item is as high as in a horizontal line, its ascender and descender together.
+An upright one, and the first turned word, take half of that on either side of the
+central baseline. Other turned text takes its room where its glyphs lie, as in a
+horizontal line, so it can make a line higher on one side. A set
+[line height](#step-4-reorder-and-align) goes half on either side. The `vhea`
 table's ascender and descender are not read: those of CJK fonts leave no gap
 between lines, and a line with a Latin word would stand farther from its
 neighbours than one without.
