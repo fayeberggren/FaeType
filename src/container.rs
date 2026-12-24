@@ -192,7 +192,8 @@ pub struct Table<'a> {
     /// else the `origLength` its directory gives: for WOFF2's transformed
     /// `glyf`, its length in the font before compression, which the rebuilt
     /// table may differ from (W3C WOFF2, 5.1), as may a `loca` rebuilt with
-    /// longer offsets.
+    /// longer offsets, and a `head` of more than 54 bytes that states another
+    /// offset size.
     pub length: u32,
     pub data: Option<Cow<'a, [u8]>>,
 }

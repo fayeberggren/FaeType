@@ -282,9 +282,11 @@ fn check_parts(data: &[u8], faces: u32) -> Result<(), String> {
                     ));
                 }
                 // A length is the whole face's, but a WOFF2 glyf not rebuilt
-                // keeps its origLength.
+                // keeps its origLength, as does a head not asked for, which the
+                // whole face may cut to 54 bytes.
                 let length = directory.find(table.tag).map(|record| record.length);
-                if table.tag != Tag::new(b"glyf") && Some(table.length) != length {
+                let kept = [b"glyf", b"head"].map(Tag::new).contains(&table.tag);
+                if !kept && Some(table.length) != length {
                     return Err(format!(
                         "face {index}'s {:?} is {} bytes in part, {} whole",
                         table.tag,
