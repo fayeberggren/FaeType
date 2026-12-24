@@ -2926,9 +2926,9 @@ which makes each of these cost what others do. On a CPU with AVX2:
 
 The most that any glyph of Noto Color Emoji's COLRv1 build, of
 googlefonts/color-fonts' noto, noto_flags, twemoji, and test fonts, or of
-HarfBuzz's subset of Bitcount Ink spends is 162.322 units at 20 px per em, by
-glyph 254 of the noto_flags CFF2 build, and 1.073.471 at 4.096 px, a 15th of the
-cap, by glyph 1 of the subset.
+HarfBuzz's subset of Bitcount Ink spends is 186.483 units at 20 px per em, by
+glyph 3960 of Noto Color Emoji, and 1.073.471 at 4.096 px, a 15th of the cap, by
+glyph 1 of the subset.
 
 ## Stroker
 
