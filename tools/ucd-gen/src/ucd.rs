@@ -59,29 +59,24 @@ fn line(text: &str) -> Result<Line<'_>, String> {
 
 /// The data lines of a file, without comments. O(file length).
 pub fn lines(text: &str) -> Result<Vec<Line<'_>>, String> {
-    let mut out = Vec::new();
-    for (number, raw) in text.lines().enumerate() {
-        let data = raw.split('#').next().unwrap_or("").trim();
-        if data.is_empty() {
-            continue;
-        }
-        out.push(line(data).map_err(|error| format!("line {}: {error}", number + 1))?);
-    }
-    Ok(out)
+    parse(text, |raw| raw.split('#').next())
 }
 
 /// The `# @missing:` lines of a file, in file order, so that a later, more
 /// specific default overrides an earlier one. O(file length).
 pub fn missing(text: &str) -> Result<Vec<Line<'_>>, String> {
-    let mut out = Vec::new();
-    for (number, raw) in text.lines().enumerate() {
-        let comment = raw.trim_start().strip_prefix('#').unwrap_or("");
-        let Some(rest) = comment.trim_start().strip_prefix("@missing:") else {
-            continue;
-        };
-        out.push(line(rest.trim()).map_err(|error| format!("line {}: {error}", number + 1))?);
-    }
-    Ok(out)
+    parse(text, |raw| {
+        let comment = raw.trim_start().strip_prefix('#')?;
+        comment.trim_start().strip_prefix("@missing:")
+    })
+}
+
+/// The lines of a file that have what `data` gives of them. O(file length).
+fn parse(text: &str, data: impl Fn(&str) -> Option<&str>) -> Result<Vec<Line<'_>>, String> {
+    let rows = text.lines().map(|raw| data(raw).unwrap_or("").trim());
+    let rows = (1..).zip(rows).filter(|(_, data)| !data.is_empty());
+    rows.map(|(number, data)| line(data).map_err(|error| format!("line {number}: {error}")))
+        .collect()
 }
 
 /// One record of `UnicodeData.txt`, with `First>`/`Last>` ranges expanded
