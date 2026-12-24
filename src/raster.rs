@@ -27,7 +27,10 @@
 //! 4 × 4 block of a supersampled job first. Cells and sums are 32 bits and
 //! wrap, so a winding counts by its remainder modulo 65.536.
 
+pub mod cells;
 pub mod gpu;
+#[cfg(test)]
+pub(crate) mod reference;
 mod shape;
 
 pub use shape::{Shape, close, cut};

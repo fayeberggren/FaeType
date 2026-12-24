@@ -307,4 +307,43 @@ mod tests {
         let corner = [[0, 0, 9, 10], [7, 9, 9, 10]];
         assert!(!rectangles(&corner, EvenOdd).surrounds(area));
     }
+
+    #[test]
+    fn unites_what_its_polygons_fill_under_either_rule() {
+        let area = Raster {
+            x: 0,
+            y: 0,
+            width: 9,
+            height: 7,
+        };
+        let sides = [[0, 0, 6, 5], [3, 2, 9, 7]];
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            let whole = rectangles(&sides, rule);
+            let mut united = whole.clone();
+            let work = united.unite(&mut Union::default(), u64::MAX, usize::MAX);
+            assert!(!united.is_large());
+            assert_eq!(united.rule, FillRule::NonZero);
+            let mut large = whole;
+            large.unite(&mut Union::default(), work - 1, usize::MAX);
+            assert!(large.is_large());
+            let covers = |x: i32, y: i32| {
+                let within = |s: &&[i32; 4]| s[0] <= x && x < s[2] && s[1] <= y && y < s[3];
+                let count = sides.iter().filter(within).count();
+                match rule {
+                    FillRule::NonZero => count > 0,
+                    FillRule::EvenOdd => count == 1,
+                }
+            };
+            let expected: Vec<u8> = (0..7)
+                .flat_map(|y| (0..9).map(move |x| (x, y)))
+                .map(|(x, y)| if covers(x, y) { 255 } else { 0 })
+                .collect();
+            for shape in [&united, &large] {
+                let mut out = vec![0; 9 * 7];
+                let kernel = crate::simd::Kernel::chosen();
+                crate::raster::cells::Rasterizer::default().fill(kernel, shape, &area, &mut out, 9);
+                assert_eq!(out, expected, "{rule:?}");
+            }
+        }
+    }
 }

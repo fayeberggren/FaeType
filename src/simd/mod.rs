@@ -54,8 +54,11 @@ pub(crate) trait Task {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Kernel(Level);
 
+/// A level of instructions that the CPU has. Only [`Kernel::supported`] and
+/// [`Kernel::chosen`] make one, after detecting them, so holding one proves
+/// they are present.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Level {
+pub(crate) enum Level {
     /// The references: [`raster::resolve`], and `raster::closed_lines`
     /// for lines.
     Scalar,
@@ -71,6 +74,11 @@ enum Level {
 }
 
 impl Kernel {
+    /// Its CPU level, whose instructions the CPU has. O(1).
+    pub(crate) fn level(self) -> Level {
+        self.0
+    }
+
     /// The kernels the CPU runs, the scalar reference first and the widest
     /// last. O(1).
     pub fn supported() -> Vec<Kernel> {
