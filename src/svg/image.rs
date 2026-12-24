@@ -160,10 +160,10 @@ fn part_shown(size: Size, placed: &Affine, shown: [f64; 4], most: u64) -> Option
 pub(super) type Shown = (Part, Arc<Image>);
 
 impl Compiler<'_> {
-    /// `part` of `encoded`, element `node`'s, or one that holds it. The one that the last use of it at
-    /// this reduction draws serves again where it holds this part. Where it
-    /// does not, this use takes the whole, for the next ones, unless that
-    /// passes [`paint::max_image`]. O(1) expected.
+    /// `part` of `encoded`, element `node`'s, or one that holds it. The one that
+    /// the last use of it at this reduction draws serves again where it holds
+    /// this part. Where it does not, this use takes the whole, for the next
+    /// ones, unless that passes [`paint::max_image`]. O(1) expected.
     fn part_of(&mut self, node: usize, encoded: &Arc<Encoded>, mut part: Part) -> Shown {
         let key = (node, part.factor);
         if let Some((held, image)) = self.images.get(&key) {
