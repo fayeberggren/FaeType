@@ -549,16 +549,17 @@ fn to_cff(
                 Some(drawing) if !drawing.regions.is_empty() => store.data(&drawing.regions)?,
                 _ => 0,
             };
-            let fits = charstrings.push(drawing.as_ref(), width, vsindex, &mut spent);
+            let fits = (drawing.is_some() || !glyphs.varies())
+                && charstrings.push(drawing.as_ref(), width, vsindex, &mut spent);
             glyphs.charge(spent)?;
             if fits {
                 blank += usize::from(drawing.is_none());
+                still += usize::from(held && drawing.is_some());
                 break;
             }
             glyphs.hold_an_axis()?;
             held = true;
         }
-        still += usize::from(held);
         within(charstrings.bytes())?;
         if variable || vertical {
             origins.push(placement.origin.map_or(0, |y| round(y) as i16));
@@ -709,15 +710,25 @@ fn to_truetype(
     for glyph in 0..count {
         let placement = glyphs.read(glyph)?;
         let overlap = glyphs.overlaps()?;
-        let mut spent = 0;
-        let contours = glyphs.shape.as_ref().and_then(|shape| {
-            let (contours, anew) = Contours::new(shape, tolerance, &mut spent)?;
-            contours.write(&mut glyf, overlap, &mut packed).ok()?;
-            redrawn |= anew;
-            Some(contours)
-        });
+        let (mut spent, mut held) = (0, false);
+        // As in `to_cff`.
+        let contours = loop {
+            let contours = glyphs.shape.as_ref().and_then(|shape| {
+                let (contours, anew) = Contours::new(shape, tolerance, &mut spent)?;
+                contours.write(&mut glyf, overlap, &mut packed).ok()?;
+                redrawn |= anew;
+                Some(contours)
+            });
+            if contours.is_some() || !glyphs.varies() {
+                break contours;
+            }
+            glyphs.charge(std::mem::take(&mut spent))?;
+            glyphs.hold_an_axis()?;
+            held = true;
+        };
         glyphs.charge(spent)?;
         blank += usize::from(contours.is_none());
+        still += usize::from(held && contours.is_some());
         let contours = contours.unwrap_or_else(Contours::none);
         offsets.push(glyf.len() as u32);
         let own = contours.bounds();
@@ -761,7 +772,7 @@ fn to_truetype(
     add(LOCA, loca);
     if axes > 0 {
         let (gvar, others) = variations.write(&glyphs.regions, axes);
-        still = glyphs.still + others;
+        still += glyphs.still + others;
         lose(losses, Loss::Still(still));
         add(GVAR, gvar);
     }
@@ -833,6 +844,7 @@ mod tests {
     use super::*;
     use crate::container::cff::tests::{MATRIX, boxes, cid_keyed, entry};
     use crate::face::{Face, FaceInstance, Scratch};
+    use crate::outline::cff::tests::{cff2, n};
     use crate::outline::glyf::tests::{composite, simple_glyph};
     use crate::outline::{Command, IDENTITY};
     use std::collections::BTreeSet;
@@ -1019,6 +1031,28 @@ mod tests {
         // Without axes, where the outlines vary for these glyphs alone.
         face.tables.insert(GVAR, Cow::Owned(vec![0; 4]));
         assert_eq!(converted(&face), (false, true));
+    }
+
+    #[test]
+    fn a_glyph_stays_where_its_variations_do_not_fit() {
+        // Points that the variations take 64.000 units from one another, which
+        // no charstring's number holds, and 60.000 from the origin, past what
+        // `glyf` does.
+        let cubic = shape::tests::moved(&[[[0.0; 2], [-32e3, 0.0], [32e3, 0.0]]], &[]);
+        let mut quadratic = cubic.clone();
+        for tag in [GLYF, LOCA, GVAR] {
+            quadratic.tables.remove(&tag);
+        }
+        let lines = [100, 0, 0, 100, 30_000, 0, 30_000, 0, 4].map(n).concat();
+        let code = [n(0), n(0), vec![21], lines, vec![16, 5]].concat();
+        let table = cff2(&[code, Vec::new()]);
+        quadratic.tables.insert(CFF2, table.into());
+        for (face, to) in [(cubic, Outlines::Cff), (quadratic, Outlines::TrueType)] {
+            let font = convert(&container::write(&[face]).unwrap(), to).unwrap();
+            let (blank, still) = (Loss::Blank(1), Loss::Still(1));
+            assert!(font.losses.contains(&still), "{to:?} {:?}", font.losses);
+            assert!(!font.losses.contains(&blank), "{to:?} {:?}", font.losses);
+        }
     }
 
     #[test]

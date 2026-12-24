@@ -23,8 +23,6 @@ pub struct Drawing {
     /// adds.
     steps: Vec<Vec<i32>>,
     pub regions: Vec<u16>,
-    /// Whether its variations pass [`MAX_DRAWN`], which left them out.
-    over: bool,
     /// The bits of a step below the font unit.
     grid: u32,
 }
@@ -82,9 +80,9 @@ fn raised(verbs: &[Verb], points: &[Point], scale: f64) -> Vec<[f64; 2]> {
 impl Drawing {
     /// The drawing of `shape` on a grid of 2^`grid` points to the font unit,
     /// `None` where a step passes the 16 bits a charstring's number has
-    /// before its fraction. The work on its layers joins `work`. O(p × (l + s))
-    /// for p points in the l layers that [`MAX_DRAWN`] has room for, and their s
-    /// shares.
+    /// before its fraction, or its variations pass [`MAX_DRAWN`]. The work on
+    /// its layers joins `work`. O(p × (l + s)) for p points in the l layers that
+    /// [`MAX_DRAWN`] has room for, and their s shares.
     pub fn new(shape: &Shape, grid: u32, work: &mut u64) -> Option<Drawing> {
         let scale = f64::from(1u32 << grid);
         let verbs = turned(&shape.verbs);
@@ -109,7 +107,7 @@ impl Drawing {
         let least = (0..shape.layers.len()).filter(first).count();
         let mut on_grid = Grid::new(shape);
         let mut layers: Vec<Vec<[i32; 2]>> = Vec::new();
-        let (mut regions, mut over) = (Vec::new(), false);
+        let mut regions = Vec::new();
         for layer in 0..shape.layers.len() {
             let points = raised(&shape.verbs, &shape.points(layer, shape.count()), scale);
             let Some(mut steps) = on_grid.next(points, work) else {
@@ -136,17 +134,13 @@ impl Drawing {
             }
             // Each of these takes a byte or more in every layer.
             if count * layers.len().max(least) > MAX_DRAWN {
-                over = true;
-                layers.truncate(1);
-                regions.clear();
-                break;
+                return None;
             }
         }
         let mut drawing = Drawing {
             verbs: Vec::new(),
             steps: vec![Vec::new(); layers.len()],
             regions,
-            over,
             grid,
         };
         drawing.keep(&verbs, &layers);
@@ -375,9 +369,6 @@ impl Charstrings {
         vsindex: u16,
         work: &mut u64,
     ) -> bool {
-        if drawing.is_some_and(|drawing| drawing.over) {
-            return false;
-        }
         let (start, contours) = (self.code.len(), self.contours.len());
         if let Some(Some(width)) = width {
             number(&mut self.code, width, 0);
@@ -803,8 +794,7 @@ mod tests {
             shape = varied(shape, by.collect(), region);
         }
         let mut work = 0;
-        let drawing = Drawing::new(&shape, 0, &mut work).unwrap();
-        assert!(!Charstrings::default().push(Some(&drawing), None, 0, &mut 0));
+        assert_eq!(Drawing::new(&shape, 0, &mut work), None);
         // Two layers, of which the second passes the limit.
         assert!(work < 3 * 1000 * 5, "{work}");
     }

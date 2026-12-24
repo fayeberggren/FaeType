@@ -558,6 +558,11 @@ impl<'a> Glyphs<'a> {
         Ok(placement)
     }
 
+    /// Whether the outline read last has variations. O(1).
+    pub fn varies(&self) -> bool {
+        (self.shape.as_ref()).is_some_and(|shape| !shape.regions.is_empty())
+    }
+
     /// Leaves out of the outline read last the regions that restrict the axis which
     /// most of them restrict, the last of several such axes, or all where none
     /// restricts any. So it is right wherever that axis is at its default, and
@@ -636,7 +641,7 @@ impl<'a> Glyphs<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::super::truetype::{Contours, Variations};
     use super::super::variations;
     use super::*;
@@ -719,23 +724,24 @@ mod tests {
         );
     }
 
-    /// A font of one glyph, which `regions` regions move, on one axis, and of
-    /// the glyph `other`.
-    fn moved(regions: u16, other: &[u8]) -> Sfnt<'static> {
+    /// A font of one glyph, a triangle that each of `parts` moves in a region of
+    /// its own, on one axis, and of the glyph `other`.
+    pub fn moved(parts: &[[Point; 3]], other: &[u8]) -> Sfnt<'static> {
         let data = include_bytes!("../../tests/fonts/ComicMono.ttf");
         let mut face = Sfnt::read(data, 0).unwrap();
         let mut list = Regions::default();
-        let ids = (1..=regions as i16).map(|peak| list.id([[0, peak, 0x4000]].into()).unwrap());
+        let ids = (1..=parts.len() as i16).map(|peak| list.id([[0, peak, 0x4000]].into()).unwrap());
         let ids: Vec<u16> = ids.collect();
-        let points = vec![[0.0, 0.0], [0.0, 50.0], [100.0, 50.0]];
-        let mut shape = Shape {
+        let points = [[0.0, 0.0], [0.0, 50.0], [100.0, 50.0]];
+        let shape = Shape {
             verbs: vec![Verb::Move, Verb::Line, Verb::Line],
-            layers: vec![vec![[1.0, 0.0]; 3]; ids.len() + 1],
+            layers: ([&points].into_iter().chain(parts))
+                .map(|layer| layer.to_vec())
+                .collect(),
             shares: vec![vec![]; ids.len()],
             regions: ids,
             ..Shape::default()
         };
-        shape.layers[0] = points;
         let (contours, _) = Contours::new(&shape, 0.5, &mut 0).unwrap();
         let (mut glyf, mut variations) = (Vec::new(), Variations::default());
         contours
@@ -765,6 +771,9 @@ mod tests {
         face
     }
 
+    /// A part that moves the whole glyph by one unit.
+    const BY_ONE: [Point; 3] = [[1.0, 0.0]; 3];
+
     #[test]
     fn a_composites_parts_vary_with_the_glyph_they_repeat() {
         // Bounds of 0, then glyph 0 at (10, 20), and again at half its size:
@@ -772,7 +781,7 @@ mod tests {
         let header = [&[0xff; 2][..], &[0; 8]].concat();
         let whole = [0, 0x22, 0, 0, 10, 20];
         let half = [0, 0x0a, 0, 0, 0, 0, 0x20, 0];
-        let face = moved(2, &[&header[..], &whole, &half].concat());
+        let face = moved(&[BY_ONE; 2], &[&header[..], &whole, &half].concat());
         let mut work = u64::MAX;
         let mut glyphs = Glyphs::new(&face, false, &mut work).unwrap();
         let [one, two] = [0, 1].map(|glyph| {
@@ -792,7 +801,7 @@ mod tests {
 
     #[test]
     fn an_axis_held_takes_its_regions_with_it() {
-        let (face, mut work) = (moved(1, &[]), u64::MAX);
+        let (face, mut work) = (moved(&[BY_ONE], &[]), u64::MAX);
         let mut glyphs = Glyphs::new(&face, false, &mut work).unwrap();
         glyphs.axes = 2;
         let (rest, up) = ([0; 3], [0, 1, 1]);
@@ -819,7 +828,7 @@ mod tests {
     #[test]
     fn a_glyph_of_more_regions_than_a_blend_takes_stays_still() {
         for (regions, layers, still) in [(464, 465, 0), (465, 1, 1)] {
-            let (face, mut work) = (moved(regions, &[]), u64::MAX);
+            let (face, mut work) = (moved(&vec![BY_ONE; regions], &[]), u64::MAX);
             let mut glyphs = Glyphs::new(&face, false, &mut work).unwrap();
             let shape = glyphs
                 .read(0)
@@ -832,7 +841,7 @@ mod tests {
 
     #[test]
     fn vertical_advances_vary_as_vvar_has_them() {
-        let mut face = moved(1, &[]);
+        let mut face = moved(&[BY_ONE], &[]);
         let (mut store, mut list) = (variations::Store::default(), Regions::default());
         let region = list.id([[0, 1, 0x4000]].into()).unwrap();
         let row = store.row(&[(region, 30)]).unwrap();
