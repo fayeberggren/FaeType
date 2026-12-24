@@ -19,10 +19,11 @@
 //!
 //! A record's size is bounded whatever the font says: at most
 //! [`MAX_NAMES`] family names and [`MAX_INSTANCES`] named instances, names
-//! of at most [`MAX_NAME_BYTES`], at most [`MAX_SCRIPTS`] script tags, and
-//! the reads of one file's faces together, from the file or from what it
-//! decodes to, at most four times its size plus 16 MiB, so a collection whose
-//! faces share one large table cannot make the scan read it a thousand times.
+//! of at most [`MAX_NAME_BYTES`], and at most [`MAX_SCRIPTS`] script tags. The
+//! faces of one file together read at most four times its size plus 16 MiB,
+//! from the file or from what it decodes to, a name again each time one is
+//! looked up. So neither faces that share a large table nor instances that
+//! share a long name can make the scan read it a thousand times.
 //!
 //! A record keeps its fixed-size fields itself and its strings, lists, and
 //! coverage in [`Records`] that the records of its font file share, or
@@ -754,8 +755,8 @@ struct Source {
 impl Source {
     /// Takes `length` bytes from the budget, an error past it, as every read
     /// after that is. O(1).
-    fn spend(&mut self, length: usize) -> io::Result<()> {
-        let budget = self.budget.and_then(|left| left.checked_sub(length as u64));
+    fn spend(&mut self, length: u64) -> io::Result<()> {
+        let budget = self.budget.and_then(|left| left.checked_sub(length));
         self.budget = budget;
         let spent = || io::Error::other("the file's read budget is spent");
         budget.map(drop).ok_or_else(spent)
@@ -770,7 +771,7 @@ impl Source {
         {
             return Ok(None);
         }
-        self.spend(length)?;
+        self.spend(length as u64)?;
         self.file.seek(SeekFrom::Start(offset))?;
         let mut out = vec![0; length];
         self.file.read_exact(&mut out)?;
@@ -985,7 +986,7 @@ impl Tables<'_> {
                 let Some(part) = start.and_then(|start| data.get(start..)?.get(..length)) else {
                     return Ok(None);
                 };
-                self.source.spend(length)?;
+                self.source.spend(length as u64)?;
                 Ok(Some(part.to_vec()))
             }
         }
@@ -1064,21 +1065,23 @@ fn face(
     let name_records = name_table
         .as_deref()
         .and_then(|table| Names::parse(table).ok());
-    let names = |id: u16| {
-        name_records
-            .as_ref()
-            .and_then(|records| records.name(id))
-            .filter(|name| name.len() <= MAX_NAME_BYTES)
+    let names = |source: &mut Source, id: u16| -> io::Result<Option<String>> {
+        let Some(records) = &name_records else {
+            return Ok(None);
+        };
+        source.spend(records.size(id))?;
+        let name = records.name(id);
+        Ok(name.filter(|name| name.len() <= MAX_NAME_BYTES))
     };
     let mut family_names = Vec::new();
     for id in [name::TYPOGRAPHIC_FAMILY, name::WWS_FAMILY, name::FAMILY] {
+        let Some(records) = &name_records else {
+            break;
+        };
+        tables.source.spend(records.size(id))?;
         // A record over twice the limit decodes to over the limit: UTF-16
         // takes at most 2 bytes per UTF-8 byte, Mac OS Roman 1.
-        let all = name_records
-            .as_ref()
-            .map(|records| records.all(id, MAX_NAMES, 2 * MAX_NAME_BYTES))
-            .unwrap_or_default();
-        for string in all {
+        for string in records.all(id, MAX_NAMES, 2 * MAX_NAME_BYTES) {
             if string.len() <= MAX_NAME_BYTES
                 && family_names.len() < MAX_NAMES
                 && !family_names.contains(&string)
@@ -1149,7 +1152,7 @@ fn face(
         name::WWS_SUBFAMILY,
     ];
     for (at, id) in names_at.iter_mut().zip(ids) {
-        if let Some(name) = names(id) {
+        if let Some(name) = names(tables.source, id)? {
             *at = records.push_str(&name);
         }
     }
@@ -1174,7 +1177,8 @@ fn face(
                 .position(|axis| axis.tag == Tag::new(tag))
                 .and_then(|axis| instance.coordinates.get(axis).copied())
         };
-        let name = names(instance.name).map_or(Str::NONE, |name| records.push_str(&name));
+        let name = names(tables.source, instance.name)?;
+        let name = name.map_or(Str::NONE, |name| records.push_str(&name));
         list.extend_from_slice(&name.start.to_le_bytes());
         list.extend_from_slice(&name.len.to_le_bytes());
         for value in [

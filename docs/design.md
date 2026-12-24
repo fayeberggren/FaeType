@@ -1543,7 +1543,8 @@ it where something changed.
   `head`, `hhea`, `maxp`, `name`, `post`, and the script lists of `GSUB` and
   `GPOS`.
 - **What a file may cost:** its faces together read at most four times its size
-  and 16 MiB of these tables. A WOFF2 file is decoded once for all its faces.
+  and 16 MiB of these tables, a name again each time one is looked up. A WOFF2
+  file is decoded once for all its faces.
 
 | Case | What the rescan does |
 |---|---|

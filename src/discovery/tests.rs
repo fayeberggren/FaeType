@@ -3424,6 +3424,14 @@ fn records_the_faces_of_a_woff2_collection_as_of_a_plain_one() {
 #[test]
 fn reads_the_faces_of_a_file_within_one_budget() {
     use crate::container::{Sfnt, to_woff2, write};
+    // Instances that share a name read it once each.
+    let named = font(&Spec {
+        axes: vec![(b"wght", 100.0, 400.0, 900.0)],
+        instances: vec![(300, vec![400.0]); 256],
+        names: vec![(300, "x".repeat(20_000))],
+        ..spec("Named", "abc")
+    });
+    let named = write(&vec![Sfnt::read(&named, 0).unwrap(); 16]).unwrap();
     let font = font(&spec("Shared", "abc"));
     let mut face = Sfnt::read(&font, 0).unwrap();
     let mut post = face.tables[&Tag::new(b"post")].to_vec();
@@ -3432,7 +3440,12 @@ fn reads_the_faces_of_a_file_within_one_budget() {
     let plain = write(&vec![face; 16]).unwrap();
     let packed = to_woff2(&plain).unwrap();
     let root = TempDir::new("budget");
-    for (name, data, recorded) in [("a.ttc", plain, 9), ("a.woff2", packed, 5)] {
+    let files = [
+        ("a.ttc", plain, 9),
+        ("a.woff2", packed, 5),
+        ("named.ttc", named, 1),
+    ];
+    for (name, data, recorded) in files {
         let read = records_of(&root.write(name, data));
         assert_eq!((read.faces.len(), read.failed), (recorded, 16 - recorded));
     }

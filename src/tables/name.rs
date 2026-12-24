@@ -200,6 +200,14 @@ impl<'a> Names<'a> {
         &self.records[start..start + length]
     }
 
+    /// The bytes of the readable records of name ID `id` and of their strings,
+    /// in the measure of which [`name`](Self::name) and [`all`](Self::all) read
+    /// them. O(log r + k) for k records of the ID.
+    pub fn size(&self, id: u16) -> u64 {
+        let records = self.of(id).iter();
+        records.map(|record| 12 + record.length as u64).sum()
+    }
+
     /// [`name`]'s string of `id`, `None` also when a record does not fit
     /// the table. O(log r + k + l) for k records of the ID and the
     /// string's l bytes.
