@@ -68,7 +68,7 @@ impl Automaton {
     #[inline(always)]
     pub fn step(self, cell: Cell, class: Option<Class>) -> Cell {
         let column = class.map_or(data::END, |class| self.columns[usize::from(class.0)]);
-        // `|` and not `+`: a place in one register, whichever the compiler has at hand.
+        // The row and the column share no bit. `+` costs one or two instructions more a character.
         Cell(data::CELLS[(cell.0 & data::STATE | u32::from(column)) as usize].into())
     }
 
