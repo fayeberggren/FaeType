@@ -877,6 +877,24 @@ pub mod tests {
     }
 
     #[test]
+    fn an_outline_too_long_to_unite_counts_as_overlapping() {
+        let (face, mut work) = (moved(&[], &[]), u64::MAX);
+        let mut glyphs = Glyphs::new(&face, false, &mut work).unwrap();
+        // The same arch so many times, of about 360 points once flattened.
+        let mut overlaps = |arches: usize| {
+            let arch = [[-16_000.0, 0.0], [0.0, 32_000.0], [16_000.0, 0.0]];
+            glyphs.shape = Some(Shape {
+                verbs: [Verb::Move, Verb::Quad].repeat(arches),
+                layers: vec![arch.repeat(arches)],
+                ..Shape::default()
+            });
+            glyphs.overlaps().unwrap()
+        };
+        assert_eq!([1, 2, 4000].map(&mut overlaps), [false, true, true]);
+        assert!(u64::MAX - work > MAX_FLAT as u64, "4.000 pass the limit");
+    }
+
+    #[test]
     fn vertical_advances_vary_as_vvar_has_them() {
         let mut face = moved(&[BY_ONE], &[]);
         let (mut store, mut list) = (variations::Store::default(), Regions::default());
