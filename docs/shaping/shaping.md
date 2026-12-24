@@ -144,7 +144,7 @@ are `F`.
 | Glyphs of a run | 400 for each character and 10.000 more | The same |
 | Nested lookups | 32 levels | The call does nothing, and the run goes on (N9) |
 | Syllable | 128 characters | It ends there, and the next one begins |
-| Bytes checked in `kern` or `morx` | 44 for each byte of the table and 10.000 more | `kern` does not count, and of `morx` no further subtable |
+| Bytes checked in `kern`, or checked and kept of `morx` | 44 for each byte of the table and 10.000 more | `kern` does not count, and of `morx` no further subtable |
 | Subtables that a recipe takes in from `GSUB` or `GPOS` | 1 for every 8 bytes of the table and 500 more, but 32.768 at most. No font is known to have more than 5.838 | A lookup past it does nothing |
 | Conditions asked of `FeatureVariations` | 1 for every 2 bytes of the table and 500 more | A record with more of them does not hold |
 
@@ -204,7 +204,7 @@ Here HarfBuzz's output is not the reference. A comment that begins with
 | A run that spends its budget (W5) | It may differ by what was shaped before | What a face keeps saves work, and the budget counts work |
 | [Damage](#what-is-not-there) in `GSUB`, `GPOS`, `GDEF` (T1, T2, T4) or `morx` (X1) | What can't be read whole is not there, and all beside it counts | One bad offset must not take a font's joins and marks |
 | A lookup whose subtables have several types (T1) | Each extension is of the type that it names itself | It says so |
-| Number of subtables in `kern` and `morx` (Q7, X14) | It has no limit | The bytes checked bound the time |
+| Number of subtables in `kern` and `morx` (Q7, X14) | It has no limit | The bytes checked bound the time, and what `morx` keeps |
 | Places of Thai and Lao marks, 0F39 and 0FC6 [without `GPOS`](run.md#fallback-positions-of-marks) | Thai and Lao marks go by their script and `Indic_Positional_Category`, the other two by their class | Unicode says where they stand. A list of single characters is no rule |
 | Bounds of colour glyphs and of some CFF outlines, for the same and for [vertical origins](vertical.md#advances-and-origins) | Those of the outline | One measure for every glyph |
 | [Vertical origins](vertical.md#advances-and-origins) of a CFF font with `vmtx` and without `VORG` | `vmtx`'s bearing gives them | OpenType's page on `vmtx` says so |

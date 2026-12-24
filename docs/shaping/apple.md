@@ -390,8 +390,8 @@ A table is checked once, before its first use.
 - **X13** `H` `ltag` needs a version of 1 or more. `F` A tag that doesn't lie in
   the table is one past the end of the list (G2).
 - **X14** `F` A table can have any number of subtables.
-- **X15** `F` The bytes that a check looks at have a [limit](shaping.md#limits),
-  as for `kern`. The subtables past it are not there.
+- **X15** `F` The bytes that a check looks at and keeps have a
+  [limit](shaping.md#limits). The subtables past it are not there.
 - **X16** `H` A lookup table of format 10 needs a value size of 1 to 4 bytes, and
   units must be large enough for their content. `F` A segment of format 4 with
   first > last, or with a value outside the table, lists no glyph.

@@ -119,7 +119,7 @@ type Sieves = [Sieve; 2];
 
 impl Morx {
     /// The font's `morx`, or `None` if it has none, with those of its chains that
-    /// are there (X1). O(bytes that it checks), which have a limit (X15).
+    /// are there (X1). O(bytes that it checks and keeps), which have a limit (X15).
     pub fn check(font: &Font) -> Option<Morx> {
         let table = |tag| font.table(Tag::new(tag));
         let data = table(b"morx")?;
@@ -241,11 +241,12 @@ impl Chain {
 
 impl Subtable {
     /// The subtable at `at` if it can act and is there (X1, X4). O(bytes that it
-    /// checks).
+    /// checks and keeps).
     fn check(data: &[u8], at: usize, glyphs: u16, work: &Work) -> Option<Subtable> {
         let (coverage, flags) = (long(data, at + 4)?, long(data, at + 8)?);
         let content = &data[at + 12..];
-        work.charge(12).then_some(())?;
+        // Chains can share it, and each keeps its own.
+        work.charge(size_of::<Subtable>()).then_some(())?;
         let run = |kind| {
             let (machine, sieves) = Machine::check(kind, content, glyphs, work)?;
             Some((Some(machine), sieves))
@@ -634,7 +635,7 @@ impl Machine {
             work.charge(row).then_some(())?;
             while machine.entries.len() <= usize::from(last?) {
                 let bytes = entries.get(machine.entries.len() * size..)?.get(..size)?;
-                work.charge(size).then_some(())?;
+                work.charge(size_of::<Entry>()).then_some(())?;
                 let entry = Entry::read(kind, bytes)?;
                 states = states.max(usize::from(entry.next) + 1);
                 machine.entries.push(entry);
@@ -2138,6 +2139,19 @@ mod tests {
             table.extend(&classes);
             assert_eq!(shape_by(&table, "ab", LTR), expected, "{times}");
         }
+        // Of 100 chains that share 1.300 subtables no more is kept either.
+        let mut shared = Bytes::default();
+        shared.u32(2 << 16).u32(100);
+        for _ in 0..1_300 {
+            shared.u32(4).u32(260).u32(0).u32(1_300).u32(20);
+        }
+        let limit = 44 * shared.0.len() + 10_000;
+        let tables = [(b"maxp", words([0, 0x5000, 1])), (b"morx", shared.0)];
+        let data = sfnt(0x0001_0000, &tables);
+        let directory = Directory::parse(&data, 0).unwrap();
+        let chains = Morx::check(&Font::new(&data, &directory)).unwrap().chains;
+        let kept: usize = chains.iter().map(|chain| chain.subtables.len()).sum();
+        assert!((1_300..=limit / size_of::<Subtable>()).contains(&kept));
         // X14: any number of subtables.
         let many = checked(&morx(&vec![mapping("a", "X"); 70_000])).unwrap();
         assert_eq!(many.chains[0].subtables.len(), 70_000);
