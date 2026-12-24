@@ -1,5 +1,5 @@
 //! The segments of an outline: maximal runs of successive points whose
-//! steps run horizontally within arctan(1/12), about 4,7°, one way, at
+//! steps run horizontally within arctan(1/12), about 4,8°, one way, at
 //! their outermost on-curve point on the side away from the ink. A segment
 //! is round when both its end points are control points.
 //!
@@ -54,7 +54,7 @@ pub struct Segment {
     pub round: bool,
     /// A pointed tip, which aligns only to a blue zone.
     pub tip: bool,
-    /// Its best opposite segment, and that one's score.
+    /// Its best opposite segment, and for a bottom one that one's score.
     pub best: u32,
     pub score: f32,
     pub edge: u32,
@@ -67,7 +67,8 @@ pub struct Scratch {
     extrema: Vec<Extremum>,
     /// The points that may be tips, with their contours' indices.
     tips: Vec<(u32, u32)>,
-    /// The last segment holding each point, where the outline has extrema.
+    /// The last run holding each point, with the curves that it took in,
+    /// where the outline has extrema.
     member: Vec<u32>,
 }
 

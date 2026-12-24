@@ -22,11 +22,11 @@ use crate::outline::Setting;
 use crate::unicode::normalize::{self, Form};
 use crate::unicode::props::Script;
 
-/// The bytes kept at most, by [`Kept::add`]'s count, which takes about 100
-/// KB for each weight of a desktop's `sans-serif`, most of it for grid
-/// fitting's byte for each glyph of a CJK face. An entry that would pass it
-/// drops all others, since a layout asks for few keys, and those come back
-/// at one resolution each.
+/// The bytes kept at most, by [`Kept::add`]'s count, which takes 30 to 60 KB
+/// for each weight of a desktop's `sans-serif`, most of it for the zones and
+/// stem heights that grid fitting may measure of each face. An entry that
+/// would pass it drops all others, since a layout asks for few keys, and those
+/// come back at one resolution each.
 pub(super) const LIMIT: usize = 1 << 20;
 
 /// The key of the entry of `query`, `settings`, and `kind`: all it depends

@@ -9,10 +9,11 @@ use super::super::outline::Command;
 pub struct Point {
     pub x: f32,
     pub y: f32,
-    /// Its y after fitting, once `moved`.
+    /// Its y after fitting.
     pub fitted: f32,
     /// Whether it lies on the curve, not a control point.
     pub on: bool,
+    /// Whether it moved with a segment that holds it.
     pub moved: bool,
 }
 
@@ -67,8 +68,8 @@ impl Points {
         let (mut start, mut from) = (0, 0.0);
         let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
         for command in commands {
-            // The end of the command's curve, and whether that turns back
-            // past an end of its, where a control point lies past it.
+            // Where the command ends, and whether it is a curve that may turn
+            // back along y: one with a control point above or below both ends.
             let past = |c: [f32; 2], end: [f32; 2]| (c[1] - from) * (end[1] - c[1]) < 0.0;
             let (end, turns) = match *command {
                 Command::Line(p) => (p, false),

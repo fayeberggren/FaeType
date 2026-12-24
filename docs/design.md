@@ -729,7 +729,8 @@ With outline analysis:
 | Strong: on-curve points elsewhere where the contour turns by more than about 4,8° | In proportion between the nearest edges below and above, or with the outermost edge when they lie past it |
 | Weak: control points and smooth on-curve points | In proportion between the nearest moved points of their contour, or with the nearer one when they lie outside both |
 
-The cost is O(p log s + s log s) per glyph for p points and s segments or stems.
+The cost is O(p log s + s log s) per glyph for p points and s segments or stems,
+and O(s) more for each `hintmask`, over 96 stems at most.
 A face finds which script each glyph is of when an outline is first analysed
 (`Face::fit_scripts`). An instance measures a script when it first analyses an
 outline of it (`FaceInstance::fit_style`), loading each of the script's reference

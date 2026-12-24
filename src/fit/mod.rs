@@ -105,9 +105,9 @@ impl Scratch {
 /// unit: by `hints`, a CFF or CFF2 glyph's stem hints and the index of its
 /// Private DICT, when some are horizontal, which are then rewritten to
 /// their fitted positions, and else by outline analysis against `style`,
-/// its script's at that size, which is asked for only then and leaves an
-/// outline with a coordinate that is not finite alone. Only y coordinates
-/// change. O(as for [`hinted::fit`] and [`autofit::fit`]).
+/// its script's at that size, which is asked for only then. Analysis leaves
+/// an outline alone that has a coordinate that is not finite. Only y
+/// coordinates change. O(as for [`hinted::fit`] and [`autofit::fit`]).
 pub fn fit<'a>(
     commands: &mut [Command],
     hints: Option<(&mut Hints, usize)>,

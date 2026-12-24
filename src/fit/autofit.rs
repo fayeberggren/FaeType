@@ -128,8 +128,8 @@ pub fn stem_heights(
 /// `scale` pixels per font unit against `style`'s zones and standard stem
 /// height, pushing the stems it places onto `stems`; `false`, with no point
 /// moved, when its area is not finite, as with a coordinate that is not.
-/// O(p log s + s log s + e × z) for p points, s segments, and e extrema of
-/// curves against z ≤ 7 zones.
+/// O(p log s + s log s + (s + e) × z) for p points, s segments, and e extrema
+/// of curves against z ≤ 7 zones.
 pub fn fit(
     points: &mut Points,
     units_per_em: f32,

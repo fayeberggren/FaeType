@@ -1464,9 +1464,9 @@ impl FaceInstance {
     /// does, grid-fitted under `mode` for `size` device pixels per em:
     /// only y coordinates move, each by at most a pixel at that size. O(p
     /// log s + s log s) for p points and s segments or stems beyond the load,
-    /// plus what fitting measures of the instance and its face on the first
-    /// fitted glyphs ([`FaceInstance::fit_globals`],
-    /// [`FaceInstance::fit_style`]).
+    /// O(s) more for each `hintmask`, plus what fitting measures of the
+    /// instance and its face on the first fitted glyphs
+    /// ([`FaceInstance::fit_globals`], [`FaceInstance::fit_style`]).
     pub fn fitted_outline(
         &self,
         glyph: u16,
