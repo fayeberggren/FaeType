@@ -1,7 +1,7 @@
 //! `glyf`, `loca`, and `gvar` of outlines (OpenType 1.9, the chapters of
 //! those names): simple glyphs without instructions, and their variations.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::quadratics::fit;
 use super::shape::{Grid, Shape, Verb};
@@ -19,6 +19,9 @@ const MAX_TUPLES: usize = 0xfff;
 /// What a control point found by [`fit`] costs beside a unit of the
 /// decoders' work ([`crate::outline::Work`]), measured.
 const WORK: u64 = 64;
+
+/// The work of a tuple beside that on its points, measured.
+const TUPLE: u64 = 16;
 
 /// The contours of a simple glyph.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -232,56 +235,66 @@ fn halfway(layers: &[Vec<[i32; 2]>], [a, p, b]: [usize; 3]) -> bool {
 /// `gvar` in the making.
 #[derive(Debug, Default)]
 pub struct Variations {
-    /// Each glyph's tuple variations: its regions, and their packed deltas.
-    glyphs: Vec<Vec<(u16, Vec<u8>)>>,
-    /// The bytes of the deltas.
-    pub bytes: usize,
+    /// The tuple variations of one glyph after another, each its region and
+    /// the bytes of its packed deltas, and where those of each glyph end.
+    tuples: Vec<(u16, u32)>,
+    glyphs: Vec<usize>,
+    /// The packed deltas of all tuples, in order.
+    deltas: Vec<u8>,
 }
 
 impl Variations {
+    /// The bytes of the deltas so far. O(1).
+    pub fn bytes(&self) -> usize {
+        self.deltas.len()
+    }
+
     /// Adds the next glyph, of `contours`, whose advance, vertical origin,
-    /// and vertical advance move by `moves` in each region. O(p × r) for p
-    /// points and r regions.
-    pub fn push(&mut self, contours: &Contours, moves: &[(u16, [i32; 3])]) {
+    /// and vertical advance move by `moves` in each region. The work on these
+    /// joins `work`. O(r × (p + log r)) for p points and r regions.
+    pub fn push(&mut self, contours: &Contours, moves: &[(u16, [i32; 3])], work: &mut u64) {
         let count = contours.on.len();
-        let regions = contours
-            .regions
-            .iter()
-            .chain(moves.iter().map(|(region, _)| region));
-        let mut regions: Vec<u16> = regions.copied().collect();
-        regions.sort_unstable();
-        regions.dedup();
-        let tuples = regions.into_iter().map(|region| {
-            let outline = contours.regions.iter().position(|&own| own == region);
-            let moved = moves.iter().find(|(own, _)| *own == region);
-            let [advance, origin, height] = moved.map_or([0; 3], |(_, by)| *by);
+        // For each region its layer of the contours, 0 for one without, and its
+        // part in the metrics.
+        let metrics = moves.iter().map(|&(region, by)| (region, (0, by)));
+        let mut regions: BTreeMap<u16, (usize, [i32; 3])> = metrics.collect();
+        for (&region, layer) in contours.regions.iter().zip(1..) {
+            regions.entry(region).or_default().0 = layer;
+        }
+        // The outline's own have their points counted.
+        let others = regions.len() - contours.regions.len();
+        *work += TUPLE * regions.len() as u64 + (others * count) as u64;
+        for (region, (layer, [advance, origin, height])) in regions {
             // The four phantom points follow the outline's.
             let phantoms = [[0, 0], [advance, 0], [0, origin], [0, origin - height]];
-            let mut packed = Vec::new();
+            let start = self.deltas.len();
             for axis in 0..2 {
-                let mut deltas: Vec<i32> = match outline {
-                    Some(at) => contours.layers[at + 1].iter().map(|by| by[axis]).collect(),
-                    None => vec![0; count],
+                let mut deltas: Vec<i32> = match layer {
+                    0 => vec![0; count],
+                    _ => contours.layers[layer].iter().map(|by| by[axis]).collect(),
                 };
                 deltas.extend(phantoms.map(|by| by[axis]));
-                pack(&mut packed, &deltas);
+                pack(&mut self.deltas, &deltas);
             }
-            (region, packed)
-        });
-        let tuples: Vec<(u16, Vec<u8>)> = tuples.collect();
-        self.bytes += tuples.iter().map(|(_, packed)| packed.len()).sum::<usize>();
-        self.glyphs.push(tuples);
+            let size = self.deltas.len() - start;
+            self.tuples.push((region, size as u32));
+        }
+        self.glyphs.push(self.tuples.len());
     }
 
     /// The table, over `axes` axes, and how many glyphs it leaves without
     /// their variations, whose deltas pass what its offsets reach. O(b) for
-    /// its b bytes, and O(r log r) for r regions.
+    /// its b bytes, and O(r × (a + log r)) for r regions of a axes.
     pub fn write(&self, regions: &Regions, axes: usize) -> (Vec<u8>, usize) {
+        let mut counts: BTreeMap<u16, usize> = BTreeMap::new();
+        for (region, _) in &self.tuples {
+            *counts.entry(*region).or_default() += 1;
+        }
         // The peaks that several tuples have go into the table once.
         let mut uses: HashMap<Vec<i16>, usize> = HashMap::new();
         let peak = |region: &Region| -> Vec<i16> { region.iter().map(|axis| axis[1]).collect() };
-        for (region, _) in self.glyphs.iter().flatten() {
-            *uses.entry(peak(regions.get(*region))).or_default() += 1;
+        for (region, count) in &counts {
+            *uses.entry(peak(regions.get(*region))).or_default() += count;
         }
         let mut shared: Vec<(usize, Vec<i16>)> = (uses.into_iter())
             .filter(|(_, uses)| *uses > 1)
@@ -294,40 +307,52 @@ impl Variations {
         let words = |out: &mut Vec<u8>, values: &mut dyn Iterator<Item = i16>| {
             out.extend(values.flat_map(i16::to_be_bytes));
         };
-        let (mut data, mut offsets, mut left_out) = (Vec::new(), vec![0], 0);
-        for tuples in &self.glyphs {
-            let mut headers = Vec::new();
-            for (region, packed) in tuples {
-                let region = regions.get(*region);
-                let peak = peak(region);
-                headers.extend((packed.len() as u16).to_be_bytes());
-                let implied = (region.iter()).all(|&[a, b, c]| a == b.min(0) && c == b.max(0));
-                let number = numbers.get(&peak[..]);
-                let index = number.map_or(EMBEDDED_PEAK, |number| *number)
-                    | if implied { 0 } else { INTERMEDIATE };
-                headers.extend(index.to_be_bytes());
-                if number.is_none() {
-                    words(&mut headers, &mut peak.into_iter());
-                }
-                if !implied {
-                    for end in [0, 2] {
-                        words(&mut headers, &mut region.iter().map(|axis| axis[end]));
-                    }
+        // What the header of a tuple says of its region.
+        let header = |region: &Region| {
+            let (peak, mut header) = (peak(region), Vec::new());
+            let implied = (region.iter()).all(|&[a, b, c]| a == b.min(0) && c == b.max(0));
+            let number = numbers.get(&peak[..]);
+            let index = number.map_or(EMBEDDED_PEAK, |number| *number)
+                | if implied { 0 } else { INTERMEDIATE };
+            header.extend(index.to_be_bytes());
+            if number.is_none() {
+                words(&mut header, &mut peak.into_iter());
+            }
+            if !implied {
+                for end in [0, 2] {
+                    words(&mut header, &mut region.iter().map(|axis| axis[end]));
                 }
             }
-            let start = 4 + headers.len();
+            header
+        };
+        let headers: BTreeMap<u16, Vec<u8>> = (counts.into_keys())
+            .map(|region| (region, header(regions.get(region))))
+            .collect();
+        let (mut data, mut offsets, mut left_out) = (Vec::new(), vec![0], 0);
+        let (mut first, mut rest) = (0, &self.deltas[..]);
+        for &end in &self.glyphs {
+            let tuples = &self.tuples[first..end];
+            first = end;
+            let size = tuples.iter().map(|(_, size)| *size as usize).sum();
+            let (deltas, after) = rest.split_at(size);
+            rest = after;
+            let own = tuples.iter().map(|(region, _)| 2 + headers[region].len());
+            let start = 4 + own.sum::<usize>();
             let fits = start <= 0xffff
                 && tuples.len() <= MAX_TUPLES
-                && tuples.iter().all(|(_, packed)| packed.len() <= 0xffff);
+                && tuples.iter().all(|(_, size)| *size <= 0xffff);
             if !fits {
                 left_out += 1;
             } else if !tuples.is_empty() {
                 // Every tuple shares the point numbers, 0 of them for all.
                 data.extend((tuples.len() as u16 | SHARED_POINTS).to_be_bytes());
                 data.extend((start as u16).to_be_bytes());
-                data.extend(headers);
+                for (region, size) in tuples {
+                    data.extend((*size as u16).to_be_bytes());
+                    data.extend(&headers[region]);
+                }
                 data.push(0);
-                data.extend(tuples.iter().flat_map(|(_, packed)| packed));
+                data.extend(deltas);
                 data.resize(data.len().next_multiple_of(2), 0);
             }
             offsets.push(data.len() as u32);
@@ -382,8 +407,10 @@ fn pack(out: &mut Vec<u8>, deltas: &[i32]) {
             1 => run,
             _ => 0x40 | run,
         });
-        for delta in &deltas[at..end] {
-            out.extend(&delta.to_be_bytes()[4 - own..]);
+        if own > 0 {
+            for delta in &deltas[at..end] {
+                out.extend(&delta.to_be_bytes()[4 - own..]);
+            }
         }
         at = end;
     }

@@ -726,7 +726,6 @@ fn to_truetype(
             glyphs.hold_an_axis()?;
             held = true;
         };
-        glyphs.charge(spent)?;
         blank += usize::from(contours.is_none());
         still += usize::from(held && contours.is_some());
         let contours = contours.unwrap_or_else(Contours::none);
@@ -754,9 +753,10 @@ fn to_truetype(
             let moves: Vec<(u16, [i32; 3])> = (placement.moves.iter())
                 .map(|(region, by)| (*region, by.map(|by| round(by.clamp(-limit, limit)) as i32)))
                 .collect();
-            variations.push(&contours, &moves);
+            variations.push(&contours, &moves, &mut spent);
         }
-        within(glyf.len() + variations.bytes)?;
+        glyphs.charge(spent)?;
+        within(glyf.len() + variations.bytes())?;
     }
     lose(losses, Loss::Blank(blank));
     if redrawn {

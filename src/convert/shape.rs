@@ -26,6 +26,9 @@ const PLACED: usize = 32;
 /// 3.000 to 6.000 instructions.
 const GLYPH: u64 = 128;
 
+/// The work of a region's part in the metrics of a glyph, measured.
+const MOVED: u64 = 16;
+
 /// The most units per em a font may have.
 const MAX_UNITS: u16 = 1 << 14;
 
@@ -197,13 +200,15 @@ pub struct Placement {
 
 impl Placement {
     /// Adds the `deltas` that a table's regions, which have the numbers
-    /// `regions`, give the metric at `place`. O(d × log d) for d deltas.
-    fn vary(&mut self, place: usize, deltas: Vec<(usize, f32)>, regions: &[Option<u16>]) {
-        for (region, delta) in deltas {
+    /// `regions`, give the metric at `place`, and returns how many there are.
+    /// O(d × log d) for d deltas.
+    fn vary(&mut self, place: usize, deltas: Vec<(usize, f32)>, regions: &[Option<u16>]) -> usize {
+        for &(region, delta) in &deltas {
             if let Some(Some(region)) = regions.get(region) {
                 self.moves.entry(*region).or_default()[place] += delta;
             }
         }
+        deltas.len()
     }
 }
 
@@ -443,6 +448,8 @@ impl<'a> Glyphs<'a> {
         };
         let mut work = Work::new(*self.work);
         let layers = &mut self.layers;
+        // The regions that have a part in the metrics, by each table that has it.
+        let mut moved = 0;
         let drawn = match &mut self.source {
             Source::Glyf { source, scratch } => {
                 let mut reader = layers::Glyf {
@@ -475,6 +482,7 @@ impl<'a> Glyphs<'a> {
                     };
                     (placement.moves).insert(region, [right[0] - left[0], top[1], height]);
                 }
+                moved += placement.moves.len();
                 contours
             }
             Source::Cff {
@@ -489,10 +497,10 @@ impl<'a> Glyphs<'a> {
                 let vorg = vorg.filter(|_| self.vmtx.is_some());
                 placement.origin = vorg.map(|vorg| vorg.origin(glyph).into());
                 if let Some((hvar, regions)) = hvar {
-                    placement.vary(0, hvar.deltas(glyph), regions);
+                    moved += placement.vary(0, hvar.deltas(glyph), regions);
                 }
                 if let Some((origins, regions)) = origins {
-                    placement.vary(1, origins.deltas(glyph), regions);
+                    moved += placement.vary(1, origins.deltas(glyph), regions);
                 }
                 let (store, regions) = match store {
                     Some((store, regions)) => (Some(*store), &regions[..]),
@@ -521,10 +529,10 @@ impl<'a> Glyphs<'a> {
             }
         };
         if let Some((vvar, regions)) = &self.vvar {
-            placement.vary(2, vvar.deltas(glyph), regions);
+            moved += placement.vary(2, vvar.deltas(glyph), regions);
         }
         placement.moves.retain(|_, by| *by != [0.0; 3]);
-        self.charge(GLYPH + work.spent)?;
+        self.charge(GLYPH + work.spent + MOVED * moved as u64)?;
         let Some(contours) = drawn else {
             return Ok(placement);
         };
@@ -736,8 +744,8 @@ pub mod tests {
         contours
             .write(&mut glyf, false, &mut Packed::default())
             .unwrap();
-        variations.push(&contours, &[]);
-        variations.push(&Contours::none(), &[]);
+        variations.push(&contours, &[], &mut 0);
+        variations.push(&Contours::none(), &[], &mut 0);
         let axis = [
             &b"\0\x01\0\0\0\x10\0\x02\0\x01\0\x14\0\0\0\x08"[..],
             b"wght\0\0\0\0\0\0\0\0\0\x01\0\0\0\0\x01\0",
