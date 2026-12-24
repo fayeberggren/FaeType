@@ -321,12 +321,17 @@ fn points(
 }
 
 /// A cluster on its line: where its glyphs start, whether it holds a character
-/// of a block script, and whether it is another that separates words, which
-/// justification widens after, so on its left or on its right.
+/// of a block script, whether it is another that separates words, which
+/// justification widens after, so on its left or on its right, whether it is of
+/// a clustered script, whether it goes on there with a syllable, and whether it
+/// runs from right to left.
 struct Neighbour {
     x: f32,
     block: bool,
     separates: [bool; 2],
+    clustered: bool,
+    goes_on: bool,
+    rtl: bool,
 }
 
 /// What `line` of `text` draws from left to right, without what shaping hides
@@ -339,7 +344,8 @@ fn neighbours(line: &Line, text: &str) -> Option<Vec<Neighbour>> {
     let hangs = |c: char| c.is_whitespace() && c != '\u{a0}' || hidden(c);
     let content = text[line.range.clone()].trim_end_matches(hangs);
     let end = line.range.start + content.len();
-    if line.boxes().next().is_some() || text[end..line.range.end].contains('\u{202f}') {
+    let tab = content.contains('\t');
+    if tab || line.boxes().next().is_some() || text[end..line.range.end].contains('\u{202f}') {
         return None;
     }
     let mut drawn = Vec::new();
@@ -357,10 +363,18 @@ fn neighbours(line: &Line, text: &str) -> Option<Vec<Neighbour>> {
             let first = cluster.chars().find(|&c| !hidden(c));
             let separates = !block && first.is_some_and(|c| separators.contains(c));
             let rtl = run.level % 2 == 1;
+            let clustered = !block && cluster.starts_with(is_clustered);
+            // A mark, or a Myanmar consonant that an asat closes or that stands
+            // on another.
+            let goes_on = cluster.starts_with(|c| props::get(c).general_category.is_mark())
+                || cluster.contains(['\u{1039}', '\u{103a}']);
             drawn.push(Neighbour {
                 x: its[0].x,
                 block,
                 separates: [separates && rtl, separates && !rtl],
+                clustered,
+                goes_on: clustered && goes_on,
+                rtl,
             });
         }
     }
@@ -384,11 +398,24 @@ fn is_block(c: char) -> bool {
     scripts.contains(&its.script) || widths.contains(&its.east_asian_width)
 }
 
+/// Whether `c` is of CSS Text 3's clustered scripts. O(1).
+fn is_clustered(c: char) -> bool {
+    #[rustfmt::skip]
+    let scripts = [
+        Script::Khmer, Script::Lao, Script::Myanmar, Script::NewTaiLue, Script::TaiLe,
+        Script::TaiTham, Script::TaiViet, Script::Thai,
+    ];
+    scripts.contains(&props::get(c).script)
+}
+
 /// Checks that justification puts equal shares between neighbours on the page:
 /// that each two in a line of `layout`, justified, stand further apart than in
 /// `plain`, the same lines aligned left, by one share for each word separator
-/// with its end between them, or else by one if either is of a block script. Only
-/// in the lines that a soft break ends, of what [`neighbours`] finds. O(n).
+/// with its end between them, or else by one if either is of a block script; or in
+/// a line with none of these, by one if either is of a clustered script and the
+/// second, as they run, does not go on with a syllable. A line with any of them is
+/// as wide as the layout. Only in the lines that a soft break ends, of what
+/// [`neighbours`] finds. O(n).
 fn shares(layout: &ParagraphLayout, plain: &ParagraphLayout, text: &str) -> Result<(), String> {
     for (line, plain) in layout.lines().zip(plain.lines()) {
         if line.hard_break || layout.truncated() {
@@ -403,6 +430,20 @@ fn shares(layout: &ParagraphLayout, plain: &ParagraphLayout, text: &str) -> Resu
             let ends = u8::from(pair[0].separates[1]) + u8::from(pair[1].separates[0]);
             f32::from(ends.max(u8::from(pair[0].block || pair[1].block)))
         });
+        let mut opportunities: Vec<f32> = opportunities.collect();
+        if opportunities.iter().all(|&count| count == 0.0) {
+            let loose = ours.windows(2).map(|pair| {
+                let second = &pair[usize::from(!(pair[0].rtl && pair[1].rtl))];
+                let clustered = pair[0].clustered || pair[1].clustered;
+                f32::from(u8::from(clustered && !second.goes_on))
+            });
+            opportunities = loose.collect();
+        }
+        let opens = opportunities.iter().any(|&count| count > 0.0);
+        if opens && line.content_width() < layout.width() - 1e-3 {
+            let (range, width) = (&line.range, line.content_width());
+            return Err(format!("{range:?} is {width} wide"));
+        }
         let gaps: Vec<(f32, f32)> = gaps.zip(opportunities).collect();
         let share = gaps.iter().find(|(_, count)| *count > 0.0);
         let share = share.map_or(0.0, |(gap, count)| gap / count);

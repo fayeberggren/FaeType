@@ -1380,6 +1380,21 @@ at an end of the line keeps its width, where CSS Text 3 (6.4.5) has every word
 separator widened: the text stays flush there, and a line whose only
 opportunity that would be is not justified.
 
+Khmer, Lao, Myanmar, New Tai Lue, Tai Le, Tai Tham, Tai Viet, and Thai are the
+clustered scripts of CSS Text 3 (Appendix D): their words have no visible
+separators between them, and spaces widen first. So a line without any of the
+opportunities above takes one on either side of each character of these scripts
+instead. A line with one widens there alone, however far, as the specification
+names no width that would be too far (6.4). No share goes into:
+
+- a grapheme cluster. So a Thai or Lao sara am stays whole, though letter spacing
+  parts it;
+- a ligature;
+- a syllable (1.4), where it is more than a grapheme cluster: before a vowel sign
+  or other mark, and in Myanmar before a consonant with an asat or with another
+  below it, which ends the syllable before it (Unicode Technical Note #11);
+- a run of digits or punctuation that belong to no script of their own.
+
 **Hanging white space.** The white space that ends a line hangs past its width,
 as CSS Text 3 hangs spaces, tabs, and other space separators there, where it is
 sure to end the line after reordering too:
@@ -4330,7 +4345,7 @@ No input may panic, and what comes of it has to be sound:
 | Input | What holds | Where |
 |---|---|---|
 | Texts of every script with bidi controls, joiners, variation selectors, lone marks, and emoji sequences, in whole and damaged fonts at random coordinates, with random features, ranges, and languages, in all four directions | Clusters are in order, begin at characters, and have one flag each. Shaping through a cache, with nothing or everything learnt, or without the text farther off than the context gives the same. A run cut where the flag allows it gives the same in two pieces, but for the exceptions that `src/shape/mod.rs` lists. No run takes more instructions or glyphs than [its limits](shaping/shaping.md#limits) | `tests/fuzz/` |
-| Paragraphs of such texts in styles of up to three fonts, some with letter spacing or an inline box, in horizontal and vertical lines at random widths, line limits, line heights, alignments, and indents, broken again and edited | Each equals a new layout of its text. Clusters partition the text, advances and boxes add up to the lines' widths, each box lies within its line's height, and only what [step 3](#step-3-break-lines) names overflows. A point in a cluster hits it, carets and hits agree, and paint moves nothing. Justification parts neighbours on the page by equal shares, in lines without a tab, a box, or a ligature | `tests/fuzz/` |
+| Paragraphs of such texts in styles of up to three fonts, some with letter spacing or an inline box, in horizontal and vertical lines at random widths, line limits, line heights, alignments, and indents, broken again and edited | Each equals a new layout of its text. Clusters partition the text, advances and boxes add up to the lines' widths, each box lies within its line's height, and only what [step 3](#step-3-break-lines) names overflows. A point in a cluster hits it, carets and hits agree, and paint moves nothing. Justification parts neighbours on the page by equal shares, as [step 4](#step-4-reorder-and-align) says, and fills the width, in lines without a tab, a box, or a ligature | `tests/fuzz/` |
 | Glyphs about each [limit of an outline](#outlines-and-variations), below and past it: trees of composites, with and without variations, and charstrings of nested subroutines and blends. Then the same fonts damaged | A glyph loads or fails as a count of its visits, points, levels, operands, operators, and work says, takes exactly that work, and draws only within the flattening and fill limits | `tests/fuzz/` |
 | Mutated fonts, WOFF and WOFF2 among them: outlines at random coordinates and modes, rasters, colour glyphs, bitmaps, `MATH`, `BASE`, and conversion to the other kind of outlines | [Testing](testing.md#font-fuzzing) lists it | `tests/font_fuzz.rs` |
 | Mutated images and compressed streams | [Codecs](codecs.md#tests) | `tests/codec_fuzz.rs` |
@@ -4355,6 +4370,7 @@ What once failed stays as a test of its own.
 | Script shapers | The Microsoft script-development specifications (<https://learn.microsoft.com/en-us/typography/script-development/>), and the output of HarfBuzz 15.2.0 where they leave a choice |
 | Outline limits | HarfBuzz at `ed51d202cfd0`: `src/hb-limits.hh`, `src/OT/glyf/Glyph.hh`, and `src/hb-cff-interp-cs-common.hh` |
 | Text | UAX #9, #14, #29, and UTS #51 |
+| Myanmar syllables | Unicode Technical Note #11 (<https://www.unicode.org/notes/tn11/>) |
 | Baseline alignment | CSS Inline Layout 3 (<https://www.w3.org/TR/css-inline-3/>) |
 | SVG | SVG 1.1, SVG 2 (<https://www.w3.org/TR/SVG2/>), and Filter Effects 1 (<https://www.w3.org/TR/filter-effects-1/>) |
 | Font configuration | Fontconfig user configuration (<https://www.freedesktop.org/software/fontconfig/fontconfig-user.html>) |

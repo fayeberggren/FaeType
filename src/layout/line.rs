@@ -16,7 +16,9 @@ use crate::unicode::props::{Place, Script};
 use super::breaking::{Broken, Piece};
 use super::itemize::Presentation;
 use super::paragraph::Paragraph;
-use super::shaped::{Cluster, Item, Kind, Orientation, Shapes, Widens, on_grid, pixels};
+use super::shaped::{
+    Cluster, Item, Kind, Orientation, Shapes, Widens, on_grid, opens_loosely, pixels,
+};
 use super::spacing::Space;
 use super::{Align, InlineBox, ParagraphLayout, Style, WritingMode};
 
@@ -190,6 +192,9 @@ pub(super) struct Segment {
     /// and after them, where it meets another segment ([`Context::fill`]). Only
     /// one that runs right to left has any before them.
     ends: [bool; 2],
+    /// Whether its opportunities are those of a line that has no other
+    /// ([`opens_loosely`]).
+    loose: bool,
     /// The clusters of its shaping whose letter spacing before, and after,
     /// them is dropped, as a line has none at its ends.
     trim: [Option<usize>; 2],
@@ -265,7 +270,7 @@ impl<'a> Placed<'a> {
         let [before, after] = self.segment.ends;
         let within = |k: usize| k.clamp(clusters.start, clusters.end);
         self.shapes
-            .opportunities(within(range.start), within(range.end))
+            .opportunities(within(range.start), within(range.end), self.segment.loose)
             + usize::from(before && range.contains(&start))
             + usize::from(after && range.contains(&(end - 1)))
     }
@@ -723,6 +728,7 @@ impl<'a> Context<'a> {
                 x: 0.0,
                 justify: Justify::default(),
                 ends: [false; 2],
+                loose: false,
                 trim: [None; 2],
             });
             k = end;
@@ -785,17 +791,37 @@ impl<'a> Context<'a> {
     }
 
     /// Shares `room` pixels equally by the opportunities of the line `segments`,
-    /// in visual order, and places them anew: those among what it shows up to its
-    /// last content cluster, which starts at byte offset `last`, and past the last
-    /// tab, so that what follows the tab stays at its stop (CSS Text 3, 6.1). They
-    /// lie between two clusters of a segment, and between two segments that show
-    /// side by side. There too a word separator has one after it, so on its right
-    /// only where it runs left to right, and a block-script character has one on
-    /// either side. The space lies in the segment that ends there, as it does where
-    /// one is cut in two, or in the left one where both do or neither does. The
+    /// in visual order, whose last content cluster starts at byte offset `last`,
+    /// and places them anew: by those of its spaces and block scripts, or where it
+    /// has none, by those of its clustered scripts ([`Context::open`]). The
     /// segments' advance then, or None where there is no opportunity. O(s + h) for
     /// s segments and h clusters at their ends that hang or are hidden.
     fn fill(&self, segments: &mut [Segment], last: usize, room: f64) -> Option<f64> {
+        let levels = &[false, true][..=usize::from(self.paragraph.shapes.loosens())];
+        let mut counts = levels.iter().map(|&loose| self.open(segments, last, loose));
+        let count = counts.find(|&count| count > 0)?;
+        let mut x = 0.0f64;
+        for segment in segments {
+            segment.justify.each = room / count as f64;
+            segment.x = x;
+            let clusters = segment.piece.clusters.clone();
+            x += self.placed(segment).advance(clusters);
+        }
+        Some(x)
+    }
+
+    /// Opens the opportunities of the line `segments`, in visual order, and counts
+    /// them: those among what it shows up to its last content cluster, which starts
+    /// at byte offset `last`, and past the last tab, so that what follows the tab
+    /// stays at its stop (CSS Text 3, 6.1). They lie between two clusters of a
+    /// segment, and between two segments that show side by side. There too a word
+    /// separator has one after it, so on its right only where it runs left to right,
+    /// and a block-script character has one on either side, or where the line has
+    /// none of these (`loose`), a character of a clustered script. The space lies in
+    /// the segment that ends there, as it does where one is cut in two, or in the
+    /// left one where both do or neither does. O(s + h) for s segments and h clusters
+    /// at their ends that hang or are hidden.
+    fn open(&self, segments: &mut [Segment], last: usize, loose: bool) -> usize {
         let first = |segment: &Segment| {
             let cluster = &self.shapes(&segment.piece).clusters[segment.piece.clusters.start];
             (cluster.range().start, cluster.kind)
@@ -820,8 +846,9 @@ impl<'a> Context<'a> {
                 continue;
             };
             let end = shown.next_back().unwrap_or(start);
-            count += shapes.opportunities(start, end);
+            count += shapes.opportunities(start, end, loose);
             segments[s].justify.clusters = start..end;
+            segments[s].loose = loose;
             let widens = [start, end].map(|k| shapes.clusters[k].widens);
             let rtl = usize::from(segments[s].level % 2);
             let [left, right] = [rtl, 1 - rtl].map(|side| (s, side, widens[side]));
@@ -830,26 +857,20 @@ impl<'a> Context<'a> {
             };
             let sides = [before, left];
             let mut takes = sides.map(|(_, side, widens)| side == 1 && widens == Widens::After);
-            if takes == [false; 2] && sides.iter().any(|side| side.2 == Widens::Around) {
+            if takes == [false; 2] {
                 // The right one where it alone ends there.
-                takes[usize::from(before.1 < left.1)] = true;
+                let ends = usize::from(before.1 < left.1);
+                takes[ends] = match loose {
+                    false => sides.iter().any(|side| side.2 == Widens::Around),
+                    true => opens_loosely(sides[ends].2, sides[1 - ends].2),
+                };
             }
             for ((s, side, _), takes) in sides.into_iter().zip(takes) {
                 count += usize::from(takes);
                 segments[s].ends[side] = takes;
             }
         }
-        if count == 0 {
-            return None;
-        }
-        let mut x = 0.0f64;
-        for segment in segments {
-            segment.justify.each = room / count as f64;
-            segment.x = x;
-            let clusters = segment.piece.clusters.clone();
-            x += self.placed(segment).advance(clusters);
-        }
-        Some(x)
+        count
     }
 }
 

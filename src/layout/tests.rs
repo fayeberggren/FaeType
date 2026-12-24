@@ -1421,7 +1421,10 @@ fn moved(line: &str, cut: usize, room: f32, how: &ParagraphStyle) -> Vec<f32> {
         let places = drawn.map(|glyph| {
             let own = |its: &&line::Visual| its.range.start == glyph.cluster;
             let own = clusters.iter().find(own).expect("its cluster");
-            assert!((own.left - 1e-3..own.right).contains(&glyph.x), "{line:?}");
+            // Of a syllable of two glyphs that shaping keeps whole, the first part
+            // has both, and ends where the second starts.
+            let within = own.left - 1e-3..own.right + 1e-3;
+            assert!(within.contains(&glyph.x), "{line:?}");
             glyph.x
         });
         places.collect::<Vec<f32>>()
@@ -1479,6 +1482,44 @@ fn justification_parts_neighbours_on_the_page() {
             "\u{4e00}\t\u{5d0}\u{5d1}\u{4e8c}\u{4e09}",
             &[0, 0, 1, 1],
         ),
+        // The clustered scripts: Thai, Lao, Khmer, New Tai Lue, Tai Le, Tai Tham,
+        // Tai Viet, and Myanmar.
+        (ltr, "\u{e01}\u{e02}\u{e32}\u{e04}", &[1; 3]),
+        (ltr, "\u{e81}\u{e82}\u{e84}", &[1; 2]),
+        (ltr, "\u{1780}\u{1781}\u{1782}", &[1; 2]),
+        (ltr, "\u{1980}\u{1981}\u{1982}", &[1; 2]),
+        (ltr, "\u{1950}\u{1951}\u{1952}", &[1; 2]),
+        (ltr, "\u{1a20}\u{1a21}\u{1a22}", &[1; 2]),
+        (ltr, "\u{aa80}\u{aa81}\u{aa82}", &[1; 2]),
+        (ltr, "\u{1000}\u{1001}\u{1002}", &[1; 2]),
+        // Beside other characters, those that hide none of their own, and between
+        // directions.
+        (ltr, "ab\u{e01}12\u{e02}", &[0, 1, 1, 0, 1]),
+        (ltr, "\u{e01}\u{200b}\u{e02}\u{2060}a", &[1; 2]),
+        (rtl, "\u{5d0}\u{5d1}\u{e01}\u{e02}\u{5d2}", &[1, 1, 1, 0]),
+        // None where a space or an ideograph has one, but past the last tab.
+        (ltr, "\u{e01}\u{e02} \u{e04}\u{e05}", &[0, 1, 0]),
+        (ltr, "\u{e01}\u{e02}\u{4e00}", &[0, 1]),
+        (ltr, "a \u{4e00}\t\u{e01}\u{e02}", &[0, 0, 1]),
+        // A mark, a stack, and what an asat closes stay in their syllable.
+        (ltr, "\u{e01}\u{e48}\u{e02}", &[0, 1]),
+        (ltr, "\u{1000}\u{1038}\u{1000}", &[0, 1]),
+        (
+            ltr,
+            "\u{1000}\u{102c}\u{1004}\u{103a}\u{1000}",
+            &[0, 0, 0, 1],
+        ),
+        (
+            ltr,
+            "\u{1019}\u{1014}\u{1039}\u{1010}\u{1000}",
+            &[0, 0, 0, 1],
+        ),
+        (
+            ltr,
+            "\u{1780}\u{1781}\u{17d2}\u{1782}\u{1783}",
+            &[1, 0, 0, 1],
+        ),
+        (ltr, "\u{1a20}\u{1a60}\u{1a36}\u{1a20}", &[0, 0, 1]),
     ] {
         let count: u8 = opportunities.iter().sum();
         let mut expected = vec![0.0];
@@ -1498,6 +1539,44 @@ fn justification_parts_neighbours_on_the_page() {
                 assert!(same, "{line:?} cut at {cut}: {found:?}, not {expected:?}");
             }
         }
+    }
+}
+
+#[test]
+fn justification_keeps_a_syllable_of_two_sizes_whole() {
+    let [mono, ..] = faces();
+    // A consonant, its vowel sign, the consonant that an asat closes it with, and
+    // the next syllable; then a word that needs the next line.
+    let line = "\u{1000}\u{102c}\u{1004}\u{103a}\u{1000}";
+    let text = [line, " ", &"m".repeat(40)].concat();
+    for cut in [3, 6] {
+        let spans = [(0..cut, MONO), (cut..text.len(), MONO / 2.0)].map(|(range, size)| {
+            let style = style(&[&mono], size);
+            StyleSpan { range, style }
+        });
+        let lay = |max_width, align| {
+            let how = ParagraphStyle {
+                max_width,
+                align,
+                ..ParagraphStyle::default()
+            };
+            ParagraphLayout::new(&mut ShapeCache::new(), &text, &spans, &how)
+        };
+        let width = 5.5 * ADVANCE;
+        let [plain, justified] = [Align::Left, Align::Justify].map(|align| {
+            let layout = lay(width, align);
+            let glyphs = first(&layout).runs().flat_map(|run| run.glyphs());
+            let places: Vec<f32> = glyphs.map(|glyph| glyph.x).collect();
+            (places, first(&layout).content_width())
+        });
+        let moved = justified.0.iter().zip(&plain.0).map(|(a, b)| a - b);
+        let room = width - plain.1;
+        let near = |(a, b): (f32, f32)| (a - b).abs() < 1e-3;
+        assert_eq!((plain.0.len(), justified.1), (6, width), "cut at {cut}");
+        assert!(
+            moved.zip([0.0, 0.0, 0.0, 0.0, room]).all(near),
+            "cut at {cut}"
+        );
     }
 }
 

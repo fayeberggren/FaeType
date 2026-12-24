@@ -372,9 +372,15 @@ impl Kind {
 }
 
 /// Where justification may widen a line at a cluster (CSS Text 3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Widens {
     Nowhere,
+    /// After it, in a line that has none of the last two: its first character is
+    /// of a clustered script and goes on with a syllable ([`widens_loosely`]).
+    LooselyAfter,
+    /// On either side, in such a line: its first character is another of a
+    /// clustered script.
+    LooselyAround,
     /// After it: its first character separates words.
     After,
     /// On either side: it holds a block-script character.
@@ -397,14 +403,15 @@ pub(super) struct Cluster {
     /// ([`opens`]).
     opportunities: u32,
     pub kind: Kind,
-    /// Of a hidden cluster, that of the cluster before it.
+    /// Of a hidden cluster, that of the cluster before it where that is
+    /// [`Widens::After`] or [`Widens::Around`].
     pub widens: Widens,
     /// A break before it would shape differently (HarfBuzz's
     /// `UNSAFE_TO_BREAK`); never at an item's start, where it is safe.
     pub unsafe_before: bool,
     /// It is a part of a ligature after the first that shows. The parts have
-    /// the kind and the justification classes of the whole, and no space goes
-    /// between them.
+    /// the kind and the justification class of the whole, or of its characters'
+    /// clustered script each its own, and no space goes between them.
     pub inner: bool,
 }
 
@@ -451,6 +458,10 @@ pub(super) struct Shapes {
     /// The letter spacing of the clusters, none in a paragraph without any: it
     /// is in the sums too.
     spaces: Vec<Space>,
+    /// For each cluster of an item of a clustered script, the boundaries of the
+    /// item up to it that [`opens_loosely`] opens; 0 for those of other items
+    /// before the last such one, and none after it.
+    loose: Vec<u32>,
 }
 
 /// Whether justification may widen the boundary between `cluster` and
@@ -459,8 +470,20 @@ pub(super) struct Shapes {
 /// a ligature, and of the boundaries around hidden clusters only the last.
 /// O(1).
 fn opens(cluster: &Cluster, next: &Cluster) -> bool {
-    let widens = cluster.widens != Widens::Nowhere || next.widens == Widens::Around;
+    let widens = cluster.widens >= Widens::After || next.widens == Widens::Around;
     widens && !next.inner && next.kind != Kind::Hidden
+}
+
+/// Whether justification may widen the boundary between two clusters that show,
+/// of the classes `before` and `next`, in a line where it may widen no other:
+/// on either side of a character of a clustered script (CSS Text 3), but not
+/// inside a syllable. O(1).
+pub(super) fn opens_loosely(before: Widens, next: Widens) -> bool {
+    match next {
+        Widens::LooselyAround => true,
+        Widens::LooselyAfter => false,
+        _ => matches!(before, Widens::LooselyAfter | Widens::LooselyAround),
+    }
 }
 
 impl Shapes {
@@ -471,6 +494,7 @@ impl Shapes {
             clusters: Vec::with_capacity(clusters + 1),
             backward: Vec::new(),
             spaces: Vec::new(),
+            loose: Vec::new(),
         };
         shapes.clusters.push(Cluster::blank(0..0, Kind::Break));
         shapes
@@ -489,6 +513,7 @@ impl Shapes {
         self.clusters.truncate(clusters + 1);
         while self.backward.pop_if(|&mut at| at >= clusters).is_some() {}
         self.spaces.truncate(clusters);
+        self.loose.truncate(clusters);
     }
 
     /// The advance of clusters `range` in pixels, their letter spacing with
@@ -498,9 +523,19 @@ impl Shapes {
     }
 
     /// The justification opportunities at the boundaries between clusters
-    /// `first` to `last`. O(1).
-    pub fn opportunities(&self, first: usize, last: usize) -> usize {
-        (self.clusters[last].opportunities - self.clusters[first].opportunities) as usize
+    /// `first` to `last` of one item: those of a line that has no other
+    /// (`loose`, [`opens_loosely`]), or the others ([`opens`]). O(1).
+    pub fn opportunities(&self, first: usize, last: usize, loose: bool) -> usize {
+        let up_to = |k: usize| match loose {
+            false => self.clusters[k].opportunities,
+            true => self.loose.get(k).copied().unwrap_or_default(),
+        };
+        (up_to(last) - up_to(first)) as usize
+    }
+
+    /// Whether it has an item of a clustered script. O(1).
+    pub fn loosens(&self) -> bool {
+        !self.loose.is_empty()
     }
 
     /// Whether its clusters have letter spacing. O(1).
@@ -624,6 +659,7 @@ impl Shapes {
                     start = at;
                 }
             }
+            self.loosen(source, &item, first);
             return self.push_item(item, first, None);
         };
         if &source.text[item.range.clone()] == "\t" {
@@ -652,8 +688,32 @@ impl Shapes {
             run = Arc::new(along_line(&run));
         }
         self.groups(source, &item, &run.glyphs);
+        self.loosen(source, &item, first);
         self.space_out(source, &item, first);
         self.push_item(item, first, Some(run));
+    }
+
+    /// Gives the clusters from `first` on, those of `item`, if it is of a
+    /// clustered script, the justification class of such a script where they have
+    /// no other, each part of a ligature its own, and counts the boundaries that
+    /// it opens. O(range), and O(1) for an item of another script.
+    fn loosen(&mut self, source: &Source, item: &Item, first: usize) {
+        if !is_clustered(item.script) {
+            return;
+        }
+        self.loose.resize(first, 0);
+        let (mut count, mut before) = (0, Widens::Nowhere);
+        let last = self.count();
+        for cluster in &mut self.clusters[first..last] {
+            if cluster.kind != Kind::Hidden {
+                if cluster.widens == Widens::Nowhere {
+                    cluster.widens = widens_loosely(&source.text[cluster.range()]);
+                }
+                count += u32::from(!cluster.inner && opens_loosely(before, cluster.widens));
+                before = cluster.widens;
+            }
+            self.loose.push(count);
+        }
     }
 
     /// Gives the clusters from `first` on, those of `item`, the letter spacing
@@ -1062,6 +1122,41 @@ fn is_block(properties: &Properties) -> bool {
         properties.east_asian_width,
         EastAsianWidth::W | EastAsianWidth::F
     )
+}
+
+/// Whether `script` is one of CSS Text 3's clustered scripts, whose words have no
+/// separators between them. O(1).
+fn is_clustered(script: Script) -> bool {
+    matches!(
+        script,
+        Script::Khmer
+            | Script::Lao
+            | Script::Myanmar
+            | Script::NewTaiLue
+            | Script::TaiLe
+            | Script::TaiTham
+            | Script::TaiViet
+            | Script::Thai
+    )
+}
+
+/// Where justification may widen a line with no other opportunity at the grapheme
+/// cluster `text`, in an item of a clustered script: nowhere, if its first character
+/// is of none. Not before it, where it goes on with the syllable before it: it starts
+/// with a mark or, in Myanmar, holds an asat or a stack, whose first consonant ends
+/// that syllable (Unicode Technical Note #11). O(text).
+fn widens_loosely(text: &str) -> Widens {
+    let mut characters = text.chars();
+    let first = characters.next().map(props::get);
+    let Some(first) = first.filter(|first| is_clustered(first.script)) else {
+        return Widens::Nowhere;
+    };
+    let goes_on = first.general_category.is_mark()
+        || characters.any(|c| matches!(c, '\u{1039}' | '\u{103A}'));
+    match goes_on {
+        true => Widens::LooselyAfter,
+        false => Widens::LooselyAround,
+    }
 }
 
 /// How far from the leading side of a ligature that advances `advance`
