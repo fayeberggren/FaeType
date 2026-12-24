@@ -203,7 +203,7 @@ impl Glyf<'_, '_> {
                 if depth >= glyf::MAX_DEPTH {
                     return Err(Error::Limit("composite depth"));
                 }
-                components = Component::list(data, &mut self.budget.work)?;
+                Component::list(data, &mut components, &mut self.budget.work)?;
                 self.layers.points[0].extend(components.iter().map(Component::offset));
             }
             Some(data) => {

@@ -99,16 +99,17 @@ pub struct Source<'a> {
 pub struct Scratch {
     /// The loaded glyph's points, and its contours' exclusive ends, the
     /// last of which counts the points. Decoding writes eight points at a
-    /// time, past the last one too.
+    /// time, past the last one too; the buffer keeps its length from load to
+    /// load, so it fills only as it grows.
     points: Vec<Point>,
     ends: Vec<usize>,
     /// Each loaded point's flag byte at its point's index, whose
     /// `ON_CURVE` bit drawing reads, then room for [`read_flags`] to write
-    /// past them; the buffer keeps its length from load to load, so it
-    /// fills only as it grows.
+    /// past them, as `points`.
     flags: Vec<u8>,
-    /// A composite's own points, its component offsets, or an empty
-    /// glyph's none, with its phantom points, before deltas.
+    /// The components of each composite on the path, and its own points: its
+    /// components' offsets, then its phantom points.
+    components: Vec<Component>,
     own: Vec<Point>,
     /// The exclusive contour ends of the glyph being varied, counted from
     /// its first point.
@@ -119,6 +120,11 @@ pub struct Scratch {
 }
 
 impl Scratch {
+    /// How many points are loaded. O(1).
+    fn count(&self) -> usize {
+        self.ends.last().copied().unwrap_or(0)
+    }
+
     /// Forgets the glyphs read, for [`Scratch::read`]. O(1).
     pub(crate) fn clear(&mut self) {
         self.ends.clear();
@@ -163,7 +169,7 @@ impl Scratch {
     /// Draws the contours of the glyphs read into `sink`, each point at its
     /// number on both axes. O(p) for p points.
     pub(crate) fn draw_numbers(&mut self, sink: &mut impl Sink) {
-        let count = self.ends.last().copied().unwrap_or(0);
+        let count = self.count();
         self.points.clear();
         self.points
             .extend((0..count).map(|number| [number as f32; 2]));
@@ -218,17 +224,16 @@ impl Component {
         })
     }
 
-    /// The records of the composite `data`, charging `work` for each before it
-    /// is read. O(c) for c records.
-    pub fn list(data: &glyf::Glyph, work: &mut Work) -> Result<Vec<Component>> {
-        let mut components = Vec::new();
+    /// Appends the records of the composite `data` to `to`, charging `work` for
+    /// each before it is read. O(c) for c records.
+    pub fn list(data: &glyf::Glyph, to: &mut Vec<Component>, work: &mut Work) -> Result<()> {
         let mut reader = Reader::new(data.body);
         loop {
             work.charge(RECORD)?;
             let component = Component::read(&mut reader)?;
-            components.push(component);
+            to.push(component);
             if component.flags & MORE_COMPONENTS == 0 {
-                return Ok(components);
+                return Ok(());
             }
         }
     }
@@ -355,7 +360,7 @@ pub fn outline(
             .mapping
             .kept_limit()
             .is_some_and(|limit| largest as f32 <= limit),
-        None => pen.mapping.keeps(&scratch.points),
+        None => pen.mapping.keeps(&scratch.points[..scratch.count()]),
     };
     if kept {
         draw_slots(pen, Keep, scratch);
@@ -434,12 +439,13 @@ fn load_complex(
     scratch: &mut Scratch,
     budget: &mut Budget,
 ) -> Result<()> {
-    scratch.points.clear();
+    scratch.components.clear();
+    scratch.own.clear();
     scratch.path.clear();
     let phantoms = load_glyph(source, glyph, coords, 0, scratch, budget)?;
-    let shift = -phantoms[0][0];
+    let (shift, count) = (-phantoms[0][0], scratch.count());
     if shift != 0.0 {
-        for point in &mut scratch.points {
+        for point in &mut scratch.points[..count] {
             point[0] += shift;
         }
     }
@@ -666,72 +672,62 @@ fn load_glyph(
 ) -> Result<[Point; 4]> {
     budget.visit()?;
     let data = glyf::glyph(source.glyf, &source.loca, glyph)?;
-    let Some(data) = data else {
-        scratch.own.clear();
-        scratch
-            .own
-            .extend(default_phantoms(source, glyph, 0.0, 0.0));
-        vary(
-            source,
-            glyph,
-            coords,
-            &mut scratch.own,
-            &[],
-            &mut scratch.deltas,
-            budget,
-        )?;
-        return Ok(phantom_points(&scratch.own));
-    };
-    let [x_min, _, _, y_max] = data.bounds.map(f32::from);
-    if data.contours >= 0 {
-        return simple(source, glyph, coords, &data, scratch, budget);
+    let components = scratch.components.len();
+    if let Some(data) = &data {
+        if data.contours >= 0 {
+            return simple(source, glyph, coords, data, scratch, budget);
+        }
+        if depth >= MAX_DEPTH {
+            return Err(Error::Limit("composite depth"));
+        }
+        Component::list(data, &mut scratch.components, &mut budget.work)?;
     }
-    if depth >= MAX_DEPTH {
-        return Err(Error::Limit("composite depth"));
-    }
-    // The components, then the composite's own points: each component's
-    // offset, then the phantom points, which the deltas move.
-    let components = Component::list(&data, &mut budget.work)?;
-    scratch.own.clear();
-    scratch.own.extend(components.iter().map(Component::offset));
-    scratch
-        .own
-        .extend(default_phantoms(source, glyph, x_min, y_max));
+    // The deltas move a composite's own points, or an empty glyph's phantom
+    // points alone.
+    let [x_min, _, _, y_max] = data.map_or([0; 4], |data| data.bounds).map(f32::from);
+    let own = scratch.own.len();
+    let offsets = scratch.components[components..].iter();
+    scratch.own.extend(offsets.map(Component::offset));
+    let phantoms = default_phantoms(source, glyph, x_min, y_max);
+    scratch.own.extend(phantoms);
     vary(
         source,
         glyph,
         coords,
-        &mut scratch.own,
+        &mut scratch.own[own..],
         &[],
         &mut scratch.deltas,
         budget,
     )?;
-    let offsets: Vec<Point> = scratch.own[..components.len()].to_vec();
     let mut phantoms = phantom_points(&scratch.own);
-    let base = scratch.points.len();
+    let base = scratch.count();
     scratch.path.push(glyph);
-    for (component, offset) in components.iter().zip(offsets) {
+    for place in 0..scratch.components.len() - components {
+        let component = scratch.components[components + place];
         if scratch.path.contains(&component.glyph) {
             continue;
         }
-        let start = scratch.points.len();
+        let start = scratch.count();
         let own_phantoms = load_glyph(source, component.glyph, coords, depth + 1, scratch, budget)?;
         if component.gives_metrics() {
             phantoms = own_phantoms;
         }
+        let count = scratch.count();
         component.place(
-            &mut scratch.points[base..],
+            &mut scratch.points[base..count],
             start - base,
-            offset,
+            scratch.own[own + place],
             phantoms,
             own_phantoms,
             &mut budget.work,
         )?;
-        if scratch.points.len() > MAX_POINTS {
+        if count > MAX_POINTS {
             return Err(Error::Limit("points of a glyph"));
         }
     }
     scratch.path.pop();
+    scratch.components.truncate(components);
+    scratch.own.truncate(own);
     Ok(phantoms)
 }
 
@@ -753,15 +749,18 @@ fn simple(
     scratch: &mut Scratch,
     budget: &mut Budget,
 ) -> Result<[Point; 4]> {
-    let (base, first) = (scratch.points.len(), scratch.ends.len());
+    let (base, first) = (scratch.count(), scratch.ends.len());
     read_simple(data, base, 0, scratch, budget)?;
-    let total = scratch.ends.last().copied().unwrap_or(0);
-    let points = &mut scratch.points;
-    points.truncate(total);
     let [x_min, _, _, y_max] = data.bounds.map(f32::from);
     let mut phantoms = default_phantoms(source, glyph, x_min, y_max);
     if source.gvar.is_some() {
-        points.extend(phantoms);
+        // The phantom points follow the glyph's own.
+        let end = scratch.count() + 4;
+        if scratch.points.len() < end {
+            scratch.points.resize(end, [0.0; 2]);
+        }
+        let points = &mut scratch.points[base..end];
+        points[end - base - 4..].copy_from_slice(&phantoms);
         let own_ends = scratch.ends[first..].iter().map(|&end| end - base);
         scratch.own_ends.clear();
         scratch.own_ends.extend(own_ends);
@@ -769,13 +768,12 @@ fn simple(
             source,
             glyph,
             coords,
-            &mut points[base..],
+            points,
             &scratch.own_ends,
             &mut scratch.deltas,
             budget,
         )?;
         phantoms = phantom_points(points);
-        points.truncate(total);
     }
     Ok(phantoms)
 }
