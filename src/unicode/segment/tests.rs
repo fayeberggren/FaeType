@@ -375,3 +375,52 @@ fn flags_hold_clusters_and_line_breaks() {
     assert_eq!(flags(" \u{301}", false)[1] & MARK, 0);
     assert_eq!(flags("a\u{e31}", false)[1] & MARK, MARK);
 }
+
+#[test]
+fn words_are_found_where_no_space_parts_them() {
+    let split = |text: &str| -> Vec<String> {
+        let ends: Vec<usize> = words(text).collect();
+        ends.windows(2)
+            .map(|word| text[word[0]..word[1]].to_owned())
+            .collect()
+    };
+    assert_eq!(
+        split("ภาษาไทย 5 abc"),
+        ["ภาษา", "ไทย", " ", "5", " ", "abc"]
+    );
+    // A run ends at its last letter: digits, letters of another script, and
+    // marks alone are words as ever.
+    assert_eq!(split("ภาษาພາສາลาว5"), ["ภาษา", "ພາສາ", "ลาว", "5"]);
+    assert_eq!(split("a\u{E31}ไทย"), ["a\u{E31}", "ไทย"]);
+    assert_eq!(split("ខ្មែរ។"), ["ខ្មែរ", "។"]);
+}
+
+/// The rules skip a run of letters whose words are found otherwise, but give what
+/// they do when they read it, whatever stands around it.
+#[test]
+fn runs_are_skipped_as_if_read() {
+    let characters: Vec<char> = "กขาัเ่ๆກາကာခမកា\u{200C}\u{200D}\u{200D}\u{301}\u{2060}\"«»'/-.,:%$()19aא\u{1B05}👩🇳 \n中あー"
+        .chars()
+        .collect();
+    let mut random = 1u32;
+    for _ in 0..20_000 {
+        let text = std::iter::repeat_with(|| {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            characters[(random >> 16) as usize % characters.len()]
+        });
+        let text: String = text.take(12).collect();
+
+        let mut expected: Vec<usize> = WORDS
+            .boundaries::<true>(&text)
+            .map(|found| found.offset)
+            .collect();
+        let mut next = Run::first(&text, Purpose::Words);
+        while let Some(mut run) = next {
+            let start = run.at;
+            let words: Vec<usize> = run.by_ref().collect();
+            expected.retain(|at| !(start + 1..run.at).contains(at) || words.contains(at));
+            next = run.following();
+        }
+        assert_eq!(words(&text).collect::<Vec<_>>(), expected, "{text:?}");
+    }
+}

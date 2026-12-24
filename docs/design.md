@@ -3795,7 +3795,9 @@ L1, and `visual_runs` puts them in visual order by the reversals of L2, one for
 each level.
 
 **Words without spaces.** Thai, Lao, Khmer, and Myanmar text writes its words
-without spaces, and the annexes leave it to the program to find them:
+without spaces, and the annexes leave it to the program to find them. The
+places where a line may end and the words that `segment::words` gives, for
+selecting and moving by words, come from one reading of the text:
 
 1. The spelling cuts a run of letters into units, the places where a word can
    start: a vowel stays with its consonant, a stacked or silenced letter with
@@ -3805,12 +3807,14 @@ without spaces, and the annexes leave it to the program to find them:
    speaks for a word's start two units before, one before, at, and after the
    unit.
 3. A word starts where the twelve weights of a place sum to more than the
-   script's bound. Lao has a lower bound for lines than for selecting words, since
-   its authors mark places for lines between the parts of a compound too.
+   script's bound. Lao has a lower bound for lines than for words, since its
+   authors mark places for lines between the parts of a compound too.
 
 The table is one for all four scripts: 2^18 rows of 4 weights of 4 bits, 512 KiB.
 There is no list of words, so an unknown word is judged by its spelling and its
-neighbours as a known one is.
+neighbours as a known one is. `segment::words` needs no heap for them: the
+annexes' automaton stops at a run, which is then read for its words, and goes on
+after it with the run's last character, all that the rules need of it.
 
 `tools/ucd-gen/` learns the weights by logistic regression from sentences whose
 words people marked, from texts whose authors typed zero width spaces between
