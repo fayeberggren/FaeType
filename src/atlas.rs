@@ -285,32 +285,73 @@ impl Key {
 /// a glyph its pen's whole pixel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slot {
-    pub page: usize,
-    pub x: u32,
-    pub y: u32,
-    pub width: u32,
-    pub height: u32,
+    pub page: u16,
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
     pub origin: [i32; 2],
 }
 
-/// An entry of the lookup table: its key's identity ([`Key::lookup`]),
-/// the key, its slot, and the page's [`Page::cleared`] when it was placed
-/// there: once they differ, the page was cleared of it and it is no longer
-/// found.
+/// What an entry holds of its key beside its identity.
+enum Shared {
+    /// What the key shares, so that no other's address is the same.
+    Path(Path),
+    Stroke(Stroked),
+    Instance(FaceInstance),
+    /// Nothing: a picture's identity is its whole key.
+    Picture,
+    /// A key that is compared whole.
+    Key(Box<Key>),
+}
+
+impl From<Key> for Shared {
+    fn from(key: Key) -> Shared {
+        match key {
+            Key::Path { path, .. } => Shared::Path(path),
+            Key::Stroke { stroke, .. } => Shared::Stroke(stroke),
+            Key::Glyph { instance, .. } => Shared::Instance(instance),
+            Key::Picture(_) => Shared::Picture,
+            Key::Color { .. } | Key::Svg { .. } => Shared::Key(Box::new(key)),
+        }
+    }
+}
+
+/// An entry of the lookup table: its key's identity ([`Key::lookup`]) and
+/// what else it holds of it, its slot, and the page's [`Page::fills`] when it
+/// was placed there: once they differ, the page was cleared of it and it is
+/// no longer found. It is small, 56 bytes, because the table has two to four
+/// buckets for each entry.
 struct Entry {
     identity: [u64; 2],
-    key: Key,
+    shared: Shared,
     slot: Slot,
-    cleared: u64,
+    fill: u32,
 }
 
 impl Entry {
+    /// Whether it is `key`'s, whose identity begins with `fields`: equal,
+    /// though it may share nothing with the key inserted. O(k) for comparing
+    /// a path's or a stroke's points or commands, a face instance's
+    /// coordinates, or a key that is compared whole, unless both share them.
+    fn is_of(&self, key: &Key, fields: u64) -> bool {
+        self.identity[0] == fields
+            && match (&self.shared, key) {
+                (Shared::Path(held), Key::Path { path, .. }) => held == path,
+                (Shared::Stroke(held), Key::Stroke { stroke, .. }) => held == stroke,
+                (Shared::Instance(held), Key::Glyph { instance, .. }) => held == instance,
+                (Shared::Picture, Key::Picture(id)) => self.identity[1] == *id,
+                (Shared::Key(held), key) => **held == *key,
+                _ => false,
+            }
+    }
+
     /// Its slot, its page among `pages` marked used `now`; `None` once the
     /// page was cleared of it. O(1).
     #[inline(always)]
     fn used(&self, pages: &mut [Page], now: u64) -> Option<Slot> {
-        let page = &mut pages[self.slot.page];
-        if page.cleared != self.cleared {
+        let page = &mut pages[usize::from(self.slot.page)];
+        if page.fills != self.fill {
             return None;
         }
         page.used = now;
@@ -358,9 +399,9 @@ impl Default for Id {
 /// A row of a page for entries of one height class, filled left to right.
 #[derive(Clone, Copy, Debug)]
 struct Shelf {
-    y: u32,
+    y: u16,
     /// The first free column.
-    x: u32,
+    x: u16,
 }
 
 #[derive(Debug)]
@@ -370,12 +411,15 @@ struct Page {
     /// has none yet.
     shelves: [Shelf; CLASSES],
     /// The first row no shelf takes.
-    top: u32,
+    top: u16,
     /// When one of its entries was last used, by [`GlyphCache`]'s count.
     used: u64,
     /// When it was added or last cleared, by the same count, which differs
     /// each time, as a page used in a frame is not cleared in it.
     cleared: u64,
+    /// How many times it was cleared of entries, which wraps no sooner than
+    /// each of them has left the table ([`GlyphCache::sweep`]).
+    fills: u32,
     /// The hash of each entry placed since it was last cleared.
     hashes: Vec<u64>,
 }
@@ -386,11 +430,12 @@ impl Page {
             kind,
             shelves: [Shelf {
                 y: 0,
-                x: PAGE_WIDTH,
+                x: PAGE_WIDTH as u16,
             }; CLASSES],
             top: 0,
             used: now,
             cleared: now,
+            fills: 0,
             hashes: Vec::new(),
         }
     }
@@ -399,21 +444,21 @@ impl Page {
     /// on the shelf their class fills, else on a new one below the others,
     /// which leaves the old one's end empty, less than the entry's width.
     /// O(1).
-    fn allocate(&mut self, width: u32, height: u32) -> Option<(u32, u32)> {
+    fn allocate(&mut self, width: u32, height: u32) -> Option<[u16; 2]> {
         let wide = width + 2 * GUTTER;
         let class = (height + 2 * GUTTER).div_ceil(CLASS);
         let shelf = &mut self.shelves[class as usize - 1];
-        if shelf.x + wide > PAGE_WIDTH {
+        if u32::from(shelf.x) + wide > PAGE_WIDTH {
             let tall = class * CLASS;
-            if self.top + tall > PAGE_HEIGHT {
+            if u32::from(self.top) + tall > PAGE_HEIGHT {
                 return None;
             }
             *shelf = Shelf { y: self.top, x: 0 };
-            self.top += tall;
+            self.top += tall as u16;
         }
-        let x = shelf.x;
-        shelf.x += wide;
-        Some((x + GUTTER, shelf.y + GUTTER))
+        let corner = [shelf.x, shelf.y].map(|at| at + GUTTER as u16);
+        shelf.x += wide as u16;
+        Some(corner)
     }
 }
 
@@ -609,7 +654,7 @@ impl GlyphCache {
     /// rows and add empty ones below them once a new entry needs them, in a
     /// texture twice as high, say, or make it whole at once.
     pub fn rows(&self, page: usize) -> u32 {
-        self.pages[page].top
+        self.pages[page].top.into()
     }
 
     /// The slot of `key`'s entry, its page marked used by this frame;
@@ -621,7 +666,7 @@ impl GlyphCache {
         let (hash, identity) = key.lookup(&self.seed);
         match self.entries.find(hash, |entry| entry.identity == identity) {
             Some(entry) => entry.used(&mut self.pages, self.now),
-            None => self.find_equal(hash, key),
+            None => self.find_equal(hash, key, identity[0]),
         }
     }
 
@@ -631,8 +676,8 @@ impl GlyphCache {
     /// boundedly many entries of its hash.
     #[cold]
     #[inline(never)]
-    fn find_equal(&mut self, hash: u64, key: &Key) -> Option<Slot> {
-        let entry = self.entries.find(hash, |entry| entry.key == *key)?;
+    fn find_equal(&mut self, hash: u64, key: &Key, fields: u64) -> Option<Slot> {
+        let entry = self.entries.find(hash, |entry| entry.is_of(key, fields))?;
         entry.used(&mut self.pages, self.now)
     }
 
@@ -710,38 +755,39 @@ impl GlyphCache {
             }
             Some((index, self.pages[index].allocate(width, height)?))
         });
-        let Some((page, (x, y))) = placed else {
+        let Some((page, [x, y])) = placed else {
             self.outside = now;
             self.without[kind as usize] += 1;
             return None;
         };
+        // A page's sides, and the pages, are far fewer than 2¹⁶.
         let slot = Slot {
-            page,
+            page: page as u16,
             x,
             y,
-            width,
-            height,
+            width: width as u16,
+            height: height as u16,
             origin,
         };
         self.sweep();
         let (hash, identity) = key.lookup(&self.seed);
-        let cleared = {
-            let page = &mut self.pages[page];
-            page.used = now;
-            page.hashes.push(hash);
-            page.cleared
-        };
+        let page = &mut self.pages[page];
+        page.used = now;
+        page.hashes.push(hash);
+        let held = self
+            .entries
+            .find_mut(hash, |held| held.is_of(&key, identity[0]));
         let entry = Entry {
             identity: if identity == COMPARED {
                 COMPARED_ENTRY
             } else {
                 identity
             },
-            key,
+            shared: key.into(),
             slot,
-            cleared,
+            fill: page.fills,
         };
-        match self.entries.find_mut(hash, |held| held.key == entry.key) {
+        match held {
             Some(held) => *held = entry,
             None => {
                 self.entries.insert(hash, entry);
@@ -763,9 +809,11 @@ impl GlyphCache {
             .min_by_key(|(_, page)| last(page))
             .map(|(index, _)| index)?;
         let page = &mut self.pages[index];
-        let cleared = std::mem::replace(page, Page::new(kind, self.now));
-        if !cleared.hashes.is_empty() {
-            self.stale.push(cleared.hashes);
+        let Page { fills, hashes, .. } = std::mem::replace(page, Page::new(kind, self.now));
+        page.fills = fills;
+        if !hashes.is_empty() {
+            page.fills = fills.wrapping_add(1);
+            self.stale.push(hashes);
         }
         self.cleared.push(index);
         Some(index)
@@ -790,7 +838,7 @@ impl GlyphCache {
                 // again.
                 let pages = &self.pages;
                 self.entries.remove(hash, |entry| {
-                    entry.cleared != pages[entry.slot.page].cleared
+                    entry.fill != pages[usize::from(entry.slot.page)].fills
                 });
             }
             if hashes.is_empty() {
@@ -1064,7 +1112,7 @@ mod tests {
         for _ in 0..1500 {
             cache.begin_frame();
             for &page in cache.cleared() {
-                held.retain(|_, slot| slot.page != page);
+                held.retain(|_, slot| usize::from(slot.page) != page);
                 owners[page].clear();
                 clears += 1;
             }
@@ -1091,17 +1139,18 @@ mod tests {
                     continue;
                 };
                 if let Some(&page) = cache.cleared().get(before) {
-                    held.retain(|_, slot| slot.page != page);
+                    held.retain(|_, slot| usize::from(slot.page) != page);
                     owners.resize_with(cache.pages(), Vec::new);
                     owners[page].clear();
                     clears += 1;
                 }
-                let rows = cache.rows(slot.page);
-                owners[slot.page].resize((PAGE_WIDTH * rows / 4) as usize, u64::MAX);
+                let rows = cache.rows(slot.page.into());
+                let owners = &mut owners[usize::from(slot.page)];
+                owners.resize((PAGE_WIDTH * rows / 4) as usize, u64::MAX);
                 for y in (slot.y - 1..slot.y + slot.height + 1).step_by(2) {
                     for x in (slot.x - 1..slot.x + slot.width + 1).step_by(2) {
-                        let at = (y / 2 * PAGE_WIDTH / 2 + x / 2) as usize;
-                        let owner = std::mem::replace(&mut owners[slot.page][at], id);
+                        let at = usize::from(y / 2) * PAGE_WIDTH as usize / 2 + usize::from(x / 2);
+                        let owner = std::mem::replace(&mut owners[at], id);
                         assert_eq!(owner, u64::MAX, "{id} overlaps");
                     }
                 }
@@ -1379,7 +1428,7 @@ mod tests {
         cache: GlyphCache,
         frame: u64,
         /// What lies at each corner of an entry, by page, column, and row.
-        texels: HashMap<[u32; 3], u64>,
+        texels: HashMap<[u16; 3], u64>,
         /// How often each page was cleared.
         clears: [u32; COVERAGE_PAGES + COLOR_PAGES],
         /// How many of the pages that the frame clears it has cleared.
@@ -1391,15 +1440,15 @@ mod tests {
 
     impl Modelled {
         fn holds(&self, &(id, slot): &(u64, Slot)) -> bool {
-            self.texels.get(&[slot.page as u32, slot.x, slot.y]) == Some(&id)
+            self.texels.get(&[slot.page, slot.x, slot.y]) == Some(&id)
         }
 
         /// Clears what the cache says, none of which this frame drew.
         fn wipe(&mut self) {
             for &page in &self.cache.cleared()[self.wiped..] {
                 let mut drawn = self.drawn.iter().flatten();
-                assert!(drawn.all(|(_, slot)| slot.page != page));
-                self.texels.retain(|at, _| at[0] != page as u32);
+                assert!(drawn.all(|(_, slot)| usize::from(slot.page) != page));
+                self.texels.retain(|at, _| usize::from(at[0]) != page);
                 self.clears[page] += 1;
             }
             self.wiped = self.cache.cleared().len();
@@ -1415,7 +1464,7 @@ mod tests {
                     .insert(picture(id), kind, 256, 256, [0, 0], &mut |_, _| room);
                 self.wipe();
                 let slot = slot?;
-                let before = self.texels.insert([slot.page as u32, slot.x, slot.y], id);
+                let before = self.texels.insert([slot.page, slot.x, slot.y], id);
                 assert_eq!(before, None);
                 Some(slot)
             });

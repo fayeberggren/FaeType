@@ -132,7 +132,10 @@ impl Pages {
             }
             Drawn::Rasterise(slot) => {
                 let shown = coverage(&mut self.scratch);
-                assert_eq!((shown.width, shown.height), (slot.width, slot.height));
+                assert_eq!(
+                    [shown.width, shown.height],
+                    [slot.width, slot.height].map(u32::from)
+                );
                 self.write(slot, &shown.texels);
                 Some(self.read(slot))
             }
@@ -153,22 +156,22 @@ impl Pages {
 
     /// Copies `pixels` into `slot`. O(slot texels).
     fn write(&mut self, slot: Slot, pixels: &[u8]) {
-        let size = bytes(self.atlas.kind(slot.page));
+        let size = bytes(self.atlas.kind(slot.page.into()));
         let row = slot.width as usize * size;
         assert_eq!(pixels.len(), row * slot.height as usize);
         for (y, line) in pixels.chunks(row).enumerate() {
             let at = ((slot.y as usize + y) * PAGE_WIDTH as usize + slot.x as usize) * size;
-            self.texels[slot.page][at..at + row].copy_from_slice(line);
+            self.texels[usize::from(slot.page)][at..at + row].copy_from_slice(line);
         }
     }
 
     /// The texels of `slot`, and the empty gutter around it. O(slot
     /// texels).
     fn read(&self, slot: Slot) -> Shown {
-        let kind = self.atlas.kind(slot.page);
+        let kind = self.atlas.kind(slot.page.into());
         let size = bytes(kind);
-        let page = &self.texels[slot.page];
-        let texel = |x: u32, y: u32| {
+        let page = &self.texels[usize::from(slot.page)];
+        let texel = |x: u16, y: u16| {
             let at = (y as usize * PAGE_WIDTH as usize + x as usize) * size;
             &page[at..at + size]
         };
@@ -191,8 +194,8 @@ impl Pages {
         Shown {
             kind,
             origin: slot.origin,
-            width: slot.width,
-            height: slot.height,
+            width: slot.width.into(),
+            height: slot.height.into(),
             texels,
             slot: Some(slot),
         }
@@ -788,7 +791,7 @@ fn eviction_keeps_the_entries_the_frame_drew() {
     let entry = pages.draw(&face, 1, &fresh).unwrap();
     let page = colour[0].1.slot.unwrap().page;
     assert_eq!(entry.slot.unwrap().page, page);
-    assert_eq!(pages.atlas.cleared(), [1 - page, page]);
+    assert_eq!(pages.atlas.cleared(), [1 - page, page].map(usize::from));
     assert_eq!(entry.pixels(), direct_color(&face, 1, &fresh).unwrap());
     // The picture the full page left out was kept beside it, and moves
     // into an entry now that the page has room, without another render.
@@ -927,8 +930,8 @@ fn ebdt_bitmaps_without_a_page_are_kept_as_images() {
         panic!("no new entry");
     };
     assert_eq!(
-        (slot.width, slot.height, slot.origin),
-        (first.width, first.height, first.origin)
+        ([slot.width, slot.height].map(u32::from), slot.origin),
+        ([first.width, first.height], first.origin)
     );
     assert_eq!(pixels, first.pixels);
     assert_eq!(atlas.images.len(), 0);

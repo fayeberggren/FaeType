@@ -344,11 +344,10 @@ fn cache_entries(frames: &[Vec<Key>]) -> usize {
 
 /// The caches the atlas row finds in, each with its own hash seed. A find
 /// costs more for each bucket its key lies past its home, so a frame's
-/// cost per glyph follows the seed. The P99 lies between 100 and 101:
-/// over 8.192 caches, 1,73 % of the samples lie above 100 and 0,56 %
-/// above 101 at `x86-64-v2`, shares whose standard deviations between
-/// runs, 0,075 and 0,033 points, put the P99's 1 % nine or more of them
-/// away. Over 128 caches, whose deviations the square root of the cache
-/// count makes about eight times as large, 7 of 119 runs at the two CPU
-/// levels gave 100 or 102.
+/// cost per glyph follows the seed. The P99 lies between 93 and 94: over
+/// 8.192 caches, 1,17 % of the samples lie above 93 and 0,40 % above 94 at
+/// `x86-64-v2`, shares whose standard deviations over eight runs, 0,07 and
+/// 0,04 points, put the P99's 1 % two or more of them away. Over 128
+/// caches, whose deviations the square root of the cache count makes eight
+/// times as large, it would move by an instruction between runs.
 const CACHES: usize = 8192;

@@ -38,7 +38,7 @@ outline-cff2 x86-64-v3 23171
 fit-light x86-64-v3 13667
 rebreak x86-64-v3 116
 keystroke x86-64-v3 2146
-atlas-hit x86-64-v3 101
+atlas-hit x86-64-v3 94
 atlas-kept x86-64-v3 38
 shared-cache-hit x86-64-v3 414
 raster-latin x86-64-v3 31922
@@ -67,7 +67,7 @@ outline-cff2 x86-64-v2 24915
 fit-light x86-64-v2 14572
 rebreak x86-64-v2 116
 keystroke x86-64-v2 2184
-atlas-hit x86-64-v2 101
+atlas-hit x86-64-v2 94
 atlas-kept x86-64-v2 36
 shared-cache-hit x86-64-v2 420
 raster-latin x86-64-v2 33800

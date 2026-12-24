@@ -1785,7 +1785,9 @@ fn atlas_font(name: &str, instance: &FaceInstance, style: &GlyphStyle, direct: &
     for (glyph, slot) in entries {
         report.check(
             match cache.glyph(instance, glyph, style, &mut scratch, create) {
-                Drawn::Entry(found) if found == slot && cache.kind(slot.page) == Kind::Color => {
+                Drawn::Entry(found)
+                    if found == slot && cache.kind(slot.page.into()) == Kind::Color =>
+                {
                     Ok(())
                 }
                 _ => Err(format!("{name} glyph {glyph} not found in its entry")),
