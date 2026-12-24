@@ -1209,6 +1209,26 @@ fn a_fill_whose_lines_pass_the_fill_limit_abandons_the_picture() {
 }
 
 #[test]
+fn each_band_after_the_first_counts_a_shape_s_points_again() {
+    // A bar 8 px wide and of all the rows, with `more` points along its top,
+    // where they add nothing to the rows and columns its lines cross.
+    let taken = |more: i32, rows: u32| {
+        let bottom = rows as i32 * 256;
+        let top = (0..=more).map(|i| [i, 0]);
+        let points = top.chain([[2048, 0], [2048, bottom], [0, bottom]]);
+        let op = Op::Fill {
+            shape: Some(shape(points.collect(), FillRule::NonZero, false)),
+            paint: Paint::Solid([1.0; 4]),
+        };
+        work(&[op], area(8, rows), Space::Linear, SIZE, 0).unwrap()
+    };
+    // Reading the shape counts each once, however many rows it covers.
+    let each = |rows| (taken(2000, rows) - taken(0, rows)) / 2000;
+    assert_eq!(each(BAND as u32 - 1), 1);
+    assert!((10..=11).contains(&each(10 * BAND as u32)));
+}
+
+#[test]
 fn long_thin_shapes_stay_far_within_the_picture_limit() {
     // A line 2 px high through `points`, drawn four times as large.
     let thin = |points: Vec<[f64; 2]>| {
