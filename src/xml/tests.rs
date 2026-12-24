@@ -250,6 +250,39 @@ fn rejects_malformed_documents() {
 }
 
 #[test]
+fn rejects_characters_that_xml_forbids_wherever_they_stand() {
+    let places = [
+        "<a>é #</a>",
+        "<a b='é #'/>",
+        "<a>&lt;é #</a>",
+        "<a><![CDATA[#]]></a>",
+        "<a><!--#--></a>",
+        "<a><?b #?></a>",
+        "<!DOCTYPE a [<!ENTITY b '#'>]><a/>",
+        "<!DOCTYPE a [<!ELEMENT b #>]><a/>",
+    ];
+    for place in places {
+        for forbidden in ["\0", "\u{1}", "\u{1f}", "\u{fffe}", "\u{ffff}"] {
+            let error = Error {
+                offset: place.find('#').unwrap(),
+                reason: "character that XML forbids",
+            };
+            assert_eq!(parse(&place.replace('#', forbidden)), Err(error));
+        }
+        for allowed in ["\t", "\u{7f}", "\u{80}", "\u{f000}", "\u{fffd}"] {
+            assert!(parse(&place.replace('#', allowed)).is_ok());
+        }
+    }
+    // Nor may a name hold them, but others that start with the same byte.
+    assert_eq!(parse("<ａ·ｂ/>").unwrap().name, "ａ·ｂ");
+    assert_eq!(reason("<\u{ffff}/>"), "expected a name");
+    assert_eq!(
+        reason("<a\u{fffe}/>"),
+        "expected whitespace before an attribute"
+    );
+}
+
+#[test]
 fn reports_the_offset_of_an_error() {
     assert_eq!(
         parse("<a>\n</b>"),

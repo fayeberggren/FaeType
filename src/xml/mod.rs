@@ -12,7 +12,9 @@
 //! size, so expansion cannot multiply the input. External entities are never
 //! fetched: a reference to one is an error. Comments, processing instructions,
 //! the XML declaration, and other markup declarations are skipped; names keep
-//! their namespace prefixes. Line ends in text become `\n`.
+//! their namespace prefixes. Line ends in text become `\n`. A character that
+//! XML forbids is an error wherever it stands, written as it is or as a
+//! reference.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -272,12 +274,13 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Moves past the next `terminator` and returns the text before it. O(t)
-    /// for t bytes scanned.
+    /// Moves past the next `terminator` and returns the text before it, whose
+    /// characters XML has to allow. O(t) for t bytes scanned.
     fn until(&mut self, terminator: &str, reason: &'static str) -> Result<&'a str, Error> {
         let Some((text, _)) = self.input[self.pos..].split_once(terminator) else {
             return Err(self.error(reason));
         };
+        check(text, self.pos)?;
         self.pos += text.len() + terminator.len();
         Ok(text)
     }
@@ -416,9 +419,11 @@ impl<'a> Reader<'a> {
     /// Skips an `<!ELEMENT`, `<!ATTLIST`, or `<!NOTATION` declaration,
     /// honoring quoted literals. O(d) for d declaration bytes.
     fn skip_declaration(&mut self) -> Result<(), Error> {
+        let start = self.pos;
         loop {
             match self.bytes() {
                 [b'>', ..] => {
+                    check(&self.input[start..self.pos], start)?;
                     self.pos += 1;
                     return Ok(());
                 }
@@ -491,6 +496,7 @@ impl<'a> Reader<'a> {
         let length = rest.iter().position(|&b| b == end);
         self.pos += length.unwrap_or(rest.len());
         let raw = &self.input[start..self.pos];
+        check(raw, start)?;
         let mut out = String::with_capacity(raw.len());
         self.expand(start, raw, &mut out, attribute, 0)?;
         Ok(Cow::Owned(out))
@@ -639,6 +645,25 @@ fn reference(text: &str) -> Result<(Reference<'_>, &str), &'static str> {
     Ok((reference, rest))
 }
 
+/// Fails at the first character of `text`, which lies `offset` bytes into the
+/// input, that XML forbids. O(l) for its l bytes.
+fn check(text: &str, offset: usize) -> Result<(), Error> {
+    // Few texts hold a byte that one starts with.
+    let maybe = |b: u8| (b < b' ' && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0xef;
+    if text.bytes().fold(false, |any, b| any | maybe(b))
+        && let Some((at, _)) = text.char_indices().find(|&(_, c)| !is_allowed(c))
+    {
+        let (offset, reason) = (offset + at, "character that XML forbids");
+        return Err(Error { offset, reason });
+    }
+    Ok(())
+}
+
+/// Whether a document may hold `c` (XML 1.0, 2.2, `Char`). O(1).
+fn is_allowed(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{fffd}' | '\u{10000}'..)
+}
+
 /// The character of a reference's digits after `&#`: decimal, or hexadecimal
 /// after `x`, if it is a character XML allows. O(l) for l digits.
 fn character_reference(code: &str) -> Option<char> {
@@ -650,8 +675,7 @@ fn character_reference(code: &str) -> Option<char> {
         return None;
     }
     let c = char::from_u32(u32::from_str_radix(digits, radix).ok()?)?;
-    let allowed = matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..);
-    allowed.then_some(c)
+    is_allowed(c).then_some(c)
 }
 
 fn predefined_entity(name: &str) -> Option<char> {
@@ -673,16 +697,17 @@ const TEXT: u8 = 4;
 const VALUE: u8 = 8;
 
 /// The classes of each byte. U+0080 to U+00BF, whose first byte is 0xc2, may
-/// not stand in a name, but for U+00B7.
+/// not stand in a name, but for U+00B7. Bytes that XML forbids have no class,
+/// nor has 0xef, the first of U+FFFE and U+FFFF, which it forbids.
 const CLASSES: [u8; 256] = {
     let mut classes = [0; 256];
     let mut b = 0;
     while b < 256 {
         classes[b] = match b as u8 {
+            b'\t' | b'\n' | b'"' | b'\'' => TEXT,
+            ..b' ' | b'&' | b'<' | 0xef => 0,
             b'a'..=b'z' | b'A'..=b'Z' | b'_' | b':' | 0xc3.. => START | NAME | TEXT | VALUE,
             b'0'..=b'9' | b'-' | b'.' | 0x80..=0xc1 => NAME | TEXT | VALUE,
-            b'\t' | b'\n' | b'"' | b'\'' => TEXT,
-            b'&' | b'<' | b'\r' => 0,
             _ => TEXT | VALUE,
         };
         b += 1;
@@ -701,13 +726,21 @@ fn run(bytes: &[u8], class: u8) -> usize {
 /// The length of the name at the start of `bytes`, a text's, 0 for none.
 /// O(l) for it.
 fn name_length(bytes: &[u8]) -> usize {
-    if run(&bytes[..bytes.len().min(1)], START) == 0 {
-        return 0;
-    }
-    let mut length = run(bytes, NAME);
-    while bytes[length..].starts_with("\u{b7}".as_bytes()) {
-        length += 2;
+    // The length of the character there if it may stand in a name, but its
+    // first byte alone does not tell.
+    let other = |at: usize| match bytes[at..] {
+        [0xc2, 0xb7, ..] if at > 0 => 2,
+        [0xef, 0xbf, 0xbe | 0xbf, ..] => 0,
+        [0xef, ..] => 3,
+        _ => 0,
+    };
+    let mut length = run(&bytes[..bytes.len().min(1)], START).max(other(0));
+    while length > 0 {
         length += run(&bytes[length..], NAME);
+        match other(length) {
+            0 => break,
+            more => length += more,
+        }
     }
     length
 }
