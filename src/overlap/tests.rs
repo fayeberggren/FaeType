@@ -178,6 +178,23 @@ fn fills_random_outlines_as_their_windings_do() {
 }
 
 #[test]
+fn orders_many_edges_that_lie_on_each_other() {
+    // Some 150 edges between 16 places. Of upright ones on each other none
+    // lies left of the rest, so only their numbers order them: a sort of so
+    // many panics where two are each before the other.
+    let (mut union, mut random) = (Union::default(), Random(0x9e37_79b9_7f4a_7c15));
+    for round in 0..60 {
+        let contours: Vec<Vec<P>> = (0..8)
+            .map(|_| {
+                let n = 1 + random.below(40);
+                places(&mut random, n, [4, 4], 1, [0, 0])
+            })
+            .collect();
+        check(&mut union, &contours, [NonZero, EvenOdd][round % 2]);
+    }
+}
+
+#[test]
 fn keeps_edges_on_one_line_in_order() {
     // Triangles whose long edges lie on one line, from points between each
     // other's: a position rounded in any strip would make them cross there.
