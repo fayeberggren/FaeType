@@ -87,7 +87,7 @@ impl Form {
 }
 
 /// A premultiplied pixel in `form`, NaN as 0: what [`Encode`] gives. O(1).
-pub(crate) fn encoded([r, g, b, a]: Pixel, form: Form) -> [u8; 4] {
+fn encoded([r, g, b, a]: Pixel, form: Form) -> [u8; 4] {
     let a = fraction(a);
     let color = |c: f32| {
         let straight = if a > 0.0 { fraction(c / a) } else { 0.0 };
