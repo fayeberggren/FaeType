@@ -2397,15 +2397,20 @@ pub mod tests {
         // capitals, the first in both zones of theirs, 'b' for the
         // ascenders, 'c' for both zones of small letters, and at the 17th
         // 'g' for the descenders.
-        let mut cmap = Bytes::default();
-        cmap.u16(0).u16(1).u16(3).u16(1).u32(12);
-        let count = u16::from(b'z' - b'0') + 1;
-        cmap.u16(6).u16(10 + 2 * count).u16(0);
-        cmap.u16(u16::from(b'0')).u16(count);
-        for _ in 0..count {
-            cmap.u16(1);
-        }
-        let face = instance(font_with(&[vec![], square()], vec![(b"cmap", cmap.0)]));
+        let face = |encoding| {
+            let mut cmap = Bytes::default();
+            cmap.u16(0).u16(1).u16(3).u16(encoding).u32(12);
+            let count = u16::from(b'z' - b'0') + 1;
+            cmap.u16(6).u16(10 + 2 * count).u16(0);
+            cmap.u16(u16::from(b'0')).u16(count);
+            for _ in 0..count {
+                cmap.u16(1);
+            }
+            instance(font_with(&[vec![], square()], vec![(b"cmap", cmap.0)]))
+        };
+        // The Symbol encoding's are pictures.
+        assert!(face(0).fit_style(Reference::LATIN).zones.is_empty());
+        let face = face(1);
         let mut scratch = Scratch::default();
         face.outline(1, IDENTITY, &mut scratch, &mut Vec::new())
             .unwrap();
