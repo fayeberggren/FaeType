@@ -11,6 +11,7 @@
 //! their bases, so L3 needs no step; L4's mirrored glyphs come from
 //! [`props::mirror`] for characters at odd levels.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use super::props::{self, BidiClass, BracketType, Class, Place};
@@ -122,17 +123,15 @@ fn direction(level: u8) -> BidiClass {
     if level.is_multiple_of(2) { L } else { R }
 }
 
-/// The level of the first strong character of `text`, or of the isolate in it whose
-/// content starts at the byte `isolate`, by P2 and P3: 1 for R or AL, else 0.
-/// O(bytes up to it).
-fn first_strong_level(text: &str, isolate: Option<usize>) -> u8 {
-    let (mut at, mut isolates) = (isolate.unwrap_or(0), 0);
+/// The level of the first strong character of `text` outside isolates, by P2 and P3:
+/// 1 for R or AL, else 0. O(bytes up to it).
+fn first_strong_level(text: &str) -> u8 {
+    let (mut at, mut isolates) = (0, 0);
     while let Some((place, next)) = Place::read(text.as_bytes(), at) {
         match place.class().bidi() {
             B => return 0,
             LRI | RLI | FSI => isolates += 1,
             PDI if isolates > 0 => isolates -= 1,
-            PDI if isolate.is_some() => return 0,
             L if isolates == 0 => return 0,
             R | AL if isolates == 0 => return 1,
             _ => {}
@@ -144,10 +143,7 @@ fn first_strong_level(text: &str, isolate: Option<usize>) -> u8 {
 
 impl Paragraph {
     /// Resolves `text` as one paragraph at `level` (0 or 1), or at the
-    /// level P2 and P3 find when `None`. O(n × d) for n bytes and isolates up to d
-    /// deep, d being [`MAX_DEPTH`] at most: the text is read again inside each
-    /// isolate for its first strong character and from an opening bracket on for its
-    /// pair.
+    /// level P2 and P3 find when `None`. O(n) for n bytes.
     pub fn new(text: &str, level: Option<u8>) -> Paragraph {
         if level != Some(1) && !raises(text) {
             return Paragraph {
@@ -156,9 +152,12 @@ impl Paragraph {
                 separators: Vec::new(),
             };
         }
-        let level = level.unwrap_or_else(|| first_strong_level(text, None));
+        let level = level.unwrap_or_else(|| first_strong_level(text));
         let mut resolver = Resolver {
-            text,
+            ahead: Ahead {
+                text,
+                isolates: HashMap::new(),
+            },
             level,
             explicit: Explicit::new(level),
             sequence: Sequence::new(level, direction(level)),
@@ -249,9 +248,49 @@ impl Paragraph {
     }
 }
 
-/// The pass over a paragraph at `level`, as far as it has read `text`.
-struct Resolver<'a> {
+/// A paragraph's text, and the isolates that have been read ahead of the pass over it.
+struct Ahead<'a> {
     text: &'a str,
+    /// The first strong character of each, outside those in it (P2), and where it ends:
+    /// at the PDI that matches it (BD9), else with the paragraph; by where its content
+    /// starts.
+    isolates: HashMap<usize, (Option<BidiClass>, usize)>,
+}
+
+impl Ahead<'_> {
+    /// The isolate whose content starts at `start`. O(1), but O(bytes in it) for the
+    /// outermost one that is asked for, which finds those in it too.
+    fn isolate(&mut self, start: usize) -> (Option<BidiClass>, usize) {
+        if let Some(&found) = self.isolates.get(&start) {
+            return found;
+        }
+        let (mut at, mut open) = (start, vec![(start, None)]);
+        while let Some((start, strong)) = open.last_mut()
+            && let Some((place, next)) = Place::read(self.text.as_bytes(), at)
+        {
+            match place.class().bidi() {
+                class @ (L | R | AL) => *strong = strong.or(Some(class)),
+                LRI | RLI | FSI => open.push((next, None)),
+                PDI => {
+                    self.isolates.insert(*start, (*strong, at));
+                    open.pop();
+                }
+                B => break,
+                _ => {}
+            }
+            at = next;
+        }
+        let rest = open
+            .into_iter()
+            .map(|(start, strong)| (start, (strong, at)));
+        self.isolates.extend(rest);
+        self.isolates[&start]
+    }
+}
+
+/// The pass over a paragraph at `level`, as far as it has read its text.
+struct Resolver<'a> {
+    ahead: Ahead<'a>,
     level: u8,
     explicit: Explicit,
     /// The isolating run sequence of the last character, and those that go on behind an
@@ -266,8 +305,8 @@ struct Resolver<'a> {
 
 impl Resolver<'_> {
     /// Takes in the character of `class` from the byte `at` to `next`. O(1), but for
-    /// an FSI as [`first_strong_level`], for a bracket as [`Sequence::open`], and for
-    /// the sequences and runs that wait, each ended once.
+    /// an FSI as [`Ahead::isolate`], for a bracket as [`Sequence::open`], and for the
+    /// sequences and runs that wait, each ended once.
     #[inline(never)]
     fn take(&mut self, class: Class, at: usize, next: usize) {
         let own = class.bidi();
@@ -279,7 +318,7 @@ impl Resolver<'_> {
             self.end_all();
         }
         let outside = self.explicit.around.len();
-        let Some((level, taken)) = self.explicit.take(own, self.text, next) else {
+        let Some((level, taken)) = self.explicit.take(own, &mut self.ahead, next) else {
             return;
         };
         let inside = self.explicit.around.len();
@@ -307,7 +346,7 @@ impl Resolver<'_> {
         let (sequence, runs) = (&mut self.sequence, &mut self.runs);
         match bracket {
             BracketType::None => sequence.take(taken, at, runs),
-            BracketType::Open => sequence.open(self.text, at, &self.explicit, runs),
+            BracketType::Open => sequence.open(&mut self.ahead, at, &self.explicit, runs),
             BracketType::Close => sequence.close(at, runs),
         }
     }
@@ -415,14 +454,19 @@ impl Explicit {
         }
     }
 
-    /// Takes in a character of `class`, behind which `text` goes on at `next`: its
+    /// Takes in a character of `class`, behind which the text goes on at `next`: its
     /// level and its class, an override's under one; `None` if X9 removes it. O(1),
-    /// but for an FSI as [`first_strong_level`].
+    /// but for an FSI as [`Ahead::isolate`].
     #[inline(always)]
-    fn take(&mut self, class: BidiClass, text: &str, next: usize) -> Option<(u8, BidiClass)> {
+    fn take(
+        &mut self,
+        class: BidiClass,
+        ahead: &mut Ahead,
+        next: usize,
+    ) -> Option<(u8, BidiClass)> {
         match class {
             L | R | AL | EN | ES | ET | AN | CS | NSM | S | WS | ON => Some(self.own(class)),
-            _ => self.take_format(class, text, next),
+            _ => self.take_format(class, ahead, next),
         }
     }
 
@@ -438,7 +482,7 @@ impl Explicit {
     fn take_format(
         &mut self,
         class: BidiClass,
-        text: &str,
+        ahead: &mut Ahead,
         next: usize,
     ) -> Option<(u8, BidiClass)> {
         // What ends an embedding or isolate lies outside it.
@@ -461,17 +505,16 @@ impl Explicit {
         }
         let own = self.own(class);
         let level = own.0;
-        let fits = level < MAX_DEPTH && self.deep_isolates == 0 && self.deep_embeddings == 0;
         // What starts one lies outside it too.
         let (side, override_class) = match class {
             LRE | LRI => (L, None),
             RLE | RLI => (R, None),
             LRO => (L, Some(L)),
             RLO => (R, Some(R)),
-            // Where neither side fits, neither is asked for: else each of many isolates
-            // in one another would read all the text behind it.
-            FSI if !fits => (R, None),
-            FSI => (direction(first_strong_level(text, Some(next))), None),
+            FSI => match ahead.isolate(next).0 {
+                Some(R | AL) => (R, None),
+                _ => (L, None),
+            },
             PDF | BN => return None,
             _ => return Some(own),
         };
@@ -481,7 +524,7 @@ impl Explicit {
             _ => (level + 2) & !1,
         };
         let isolate = matches!(class, LRI | RLI | FSI);
-        if fits && level <= MAX_DEPTH {
+        if level <= MAX_DEPTH && self.deep_isolates == 0 && self.deep_embeddings == 0 {
             self.around.push(self.inner);
             self.isolates += usize::from(isolate);
             self.inner = Status {
@@ -626,11 +669,11 @@ impl Sequence {
         }
     }
 
-    /// Takes in the opening bracket at `at` in `text` (N0), where `explicit` holds.
-    /// O(1), but for [`pairs`].
-    fn open(&mut self, text: &str, at: usize, explicit: &Explicit, runs: &mut Runs) {
+    /// Takes in the opening bracket at `at` (N0), where `explicit` holds. O(1), but for
+    /// [`pairs`].
+    fn open(&mut self, ahead: &mut Ahead, at: usize, explicit: &Explicit, runs: &mut Runs) {
         if at >= self.known {
-            let (pairs, known) = pairs(text, at, explicit, self.strong);
+            let (pairs, known) = pairs(ahead, at, explicit, self.strong);
             (self.pairs, self.known) = (pairs.into_iter(), known);
         }
         match self.pairs.next() {
@@ -671,13 +714,13 @@ struct Pair {
     embeds: bool,
 }
 
-/// The bracket pairs (BD16) from the opening bracket at `at` in `text`, where
-/// `explicit` holds and `strong` is the last L, R, or AL, to the one that closes it,
-/// else to the end of its isolating run sequence, by their opening brackets; and up to
-/// where those are all. O(bytes up to there), a closing bracket searching the at most
-/// 63 open ones.
+/// The bracket pairs (BD16) from the opening bracket at `at`, where `explicit` holds and
+/// `strong` is the last L, R, or AL, to the one that closes it, else to the end of its
+/// isolating run sequence, by their opening brackets; and up to where those are all.
+/// O(bytes up to there) without those in isolates, which cost [`Ahead::isolate`], a
+/// closing bracket searching the at most 63 open ones.
 fn pairs(
-    text: &str,
+    ahead: &mut Ahead,
     mut at: usize,
     explicit: &Explicit,
     mut strong: BidiClass,
@@ -689,33 +732,24 @@ fn pairs(
     let mut stack: Vec<(char, usize)> = Vec::new();
     // Where the last strong type is, and the last of the embedding direction.
     let (mut last_strong, mut last_embedding) = (0, 0);
-    // How deep in isolates of the sequence it is.
-    let mut isolates = 0;
-    while let Some((place, next)) = Place::read(text.as_bytes(), at) {
+    while let Some((place, next)) = Place::read(ahead.text.as_bytes(), at) {
         let start = std::mem::replace(&mut at, next);
         let class = place.class().bidi();
         if class == B {
             // X8: it ends every sequence.
             break;
         }
-        if isolates > 0 {
-            match class {
-                LRI | RLI | FSI => isolates += 1,
-                PDI => isolates -= 1,
-                _ => {}
-            }
-            if isolates > 0 {
-                continue;
-            }
-        }
         let outside = explicit.around.len();
-        let Some((own, class)) = explicit.take(class, text, next) else {
+        let Some((own, class)) = explicit.take(class, ahead, next) else {
             continue;
         };
         if own != level {
             break;
         }
-        isolates = usize::from(explicit.around.len() > outside);
+        if explicit.around.len() > outside {
+            // Behind an isolate that starts here the sequence goes on.
+            at = ahead.isolate(next).1;
+        }
         let side = match class {
             L | R | AL => {
                 strong = class;
@@ -724,7 +758,7 @@ fn pairs(
             EN if strong == L => L,
             EN | AN => R,
             ON => {
-                let c = text[start..].chars().next().unwrap_or_default();
+                let c = ahead.text[start..].chars().next().unwrap_or_default();
                 // Canonically equivalent brackets pair: U+3008 and U+3009 with U+2329
                 // and U+232A, the only ones that decompose.
                 let key = |c| normalize::decompose_once(c).map_or(c, |(equivalent, _)| equivalent);

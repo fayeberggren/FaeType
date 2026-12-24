@@ -189,6 +189,18 @@ fn isolates_and_brackets_past_the_deepest_level_cost_no_more_than_their_own() {
 }
 
 #[test]
+fn an_isolate_is_read_ahead_with_those_in_it() {
+    let text = "(\u{2068}".repeat(200) + "\u{5D0}\u{2069}!";
+    let mut ahead = Ahead {
+        text: &text,
+        isolates: HashMap::new(),
+    };
+    assert_eq!(ahead.isolate(4), (None, text.len()));
+    assert_eq!(ahead.isolates.len(), 200);
+    assert_eq!(ahead.isolate(800), (Some(R), 802));
+}
+
+#[test]
 fn weak_types() {
     // W2: AL EN → AL AN; W1: R NSM → R R.
     assert_eq!(levels(&[AL, EN], Some(0)).1, vec![1, 2]);

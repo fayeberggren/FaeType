@@ -3529,7 +3529,7 @@ every conformance file.
 | `case` | Full case mapping and folding, with the special casing of Turkic languages and Lithuanian when a language is given | O(n) |
 | `segment` | Grapheme clusters (UAX #29, extended), words, and sentences, and line-break opportunities (UAX #14, tailored as below), by automata (below) | O(n) |
 | `complex` | Line breaking by dictionary for Thai, Lao, Khmer, and Myanmar (below) | O(n × 3) dictionary walks |
-| `bidi` | UAX #9: paragraph levels, isolates, bracket pairs, and line reordering (L1–L4), in one pass (below) | O(n × d) per paragraph with isolates up to d deep, 125 at most. Bracket pairing keeps a 63-entry stack |
+| `bidi` | UAX #9: paragraph levels, isolates, bracket pairs, and line reordering (L1–L4), in one pass (below) | O(n) per paragraph. Bracket pairing keeps a 63-entry stack |
 
 **Properties.** Characters with the same values share a record of them:
 
@@ -3605,10 +3605,11 @@ not resolved.
 Else one pass resolves it. For each isolating run sequence it keeps what the text
 so far says to the rest: the last type, the last strong one, and where the
 characters start that wait for what follows. When it is known, they get their level
-at once. What follows is read ahead in two places: up to the first strong character
-of an isolate that takes its direction from it (FSI), and from an opening bracket to
-the one that closes it. `line_runs` gives a line's runs after L1, and `visual_runs`
-puts them in visual order.
+at once. What follows is read ahead in two places: from an opening bracket to the one
+that closes it, and to the end of an isolate that takes its direction from its first
+strong character (FSI) or lies between brackets. What an isolate holds is noted for
+those in it too, so none is read ahead twice. `line_runs` gives a line's runs after
+L1, and `visual_runs` puts them in visual order.
 
 **Dictionaries.** Each language has a compressed tree of words (a trie) from
 the dictionary sources of ICU (International Components for Unicode). The
