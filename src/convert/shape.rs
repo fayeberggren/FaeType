@@ -156,19 +156,21 @@ impl<'a> Grid<'a> {
         } else {
             &[]
         };
+        let shares = before.len();
         let before = before.iter().map(|&(place, share)| (place + 1, share));
         let default = (at > 0).then_some((0, 1.0));
+        let parted = |&(place, _): &(usize, f32)| !self.left[place].is_empty();
         // What those before leave at this one's peak.
         let mut due: Vec<Point> = vec![[0.0; 2]; places.len()];
         let mut parts = PLACED;
-        for (place, share) in before.chain(default) {
-            parts += usize::from(!self.left[place].is_empty());
+        for (place, share) in before.chain(default).filter(parted) {
+            parts += 1;
             let due = due.as_flattened_mut().iter_mut();
             for (due, left) in due.zip(self.left[place].as_flattened()) {
                 *due += left * share;
             }
         }
-        *work += (parts * places.len()) as u64 / POINTS;
+        *work += (parts * places.len() + 2 * shares) as u64 / POINTS;
         // Halves upward, as `tables::round` has them.
         let whole = |(place, due): (&[f64; 2], &Point)| {
             [0, 1].map(|axis| (place[axis] + f64::from(due[axis]) + 0.5).floor() as i32)
@@ -563,7 +565,8 @@ impl<'a> Glyphs<'a> {
         if self.order.regions != shape.regions {
             self.order = Order::new(&self.regions, &shape.regions);
             let count = shape.regions.len();
-            self.charge((count * count * self.axes) as u64 / POINTS)?;
+            // Measured, as `POINTS` is.
+            self.charge((count * count * (self.axes + 2)) as u64 / 2)?;
         }
         let Order { places, shares, .. } = &self.order;
         let take = |&at: &usize| std::mem::take(&mut shape.layers[at + 1]);
@@ -635,6 +638,21 @@ mod tests {
             None,
             "it moves nothing"
         );
+    }
+
+    #[test]
+    fn a_share_takes_work_where_nothing_is_left() {
+        let shape = Shape {
+            regions: vec![7, 8],
+            shares: vec![vec![], vec![(0, 1.0); 800]],
+            ..Shape::default()
+        };
+        let mut grid = Grid::new(&shape);
+        let mut work = 0;
+        for _ in 0..3 {
+            grid.next(vec![[1.0; 2]], &mut work);
+        }
+        assert!((200..300).contains(&work), "{work}");
     }
 
     #[test]
