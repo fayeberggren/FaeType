@@ -4154,8 +4154,8 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   pictures bit for bit, outlines within 2/255 of coverage.
 - **Atlas, keys:** keys tell apart the text colours that a picture reads,
   sizes, phases, palettes, fitting modes, and the embedded-bitmap setting. A
-  caller's SVG picture is found by its key. A table crowded by colliding keys
-  keeps its charges exact.
+  key finds no entry of another that shares its hash. A caller's SVG picture is
+  found by its key. A table crowded by colliding keys keeps its charges exact.
 - **Atlas, full pages:** with its pages full and used, a frame draws its last
   glyphs on their own and keeps every entry it drew, and the next frame clears a
   page. 46 letters that stay where 45 have room are drawn anew nine times in

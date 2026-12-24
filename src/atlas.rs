@@ -902,6 +902,13 @@ mod tests {
         let next = insert(&mut cache, picture(5), Kind::Color, 1, 10).unwrap();
         assert_eq!((next.x, next.y), (1, 29));
         assert_eq!(cache.rows(0), 40);
+        // So does one that would pass the last column by one.
+        for id in 20..23 {
+            insert(&mut cache, picture(id), Kind::Color, MAX_ENTRY, 20).unwrap();
+        }
+        let wide = PAGE_WIDTH - 774 - 1;
+        let over = insert(&mut cache, picture(23), Kind::Color, wide, 20).unwrap();
+        assert_eq!((over.x, over.y, cache.rows(0)), (1, 65, 88));
         assert_eq!(cache.find(&picture(2)), Some(b));
         assert_eq!(cache.cleared(), [0]);
     }
@@ -1043,6 +1050,78 @@ mod tests {
         }
         assert_eq!(cache.find(&dropped), Some(again));
         assert_eq!(cache.entries.len(), 1);
+    }
+
+    /// Keys that share a hash are told apart by all that an entry holds of its
+    /// key: the path, stroke, or face instance, the other fields, or the whole
+    /// key.
+    #[test]
+    fn a_key_finds_no_entry_of_another_with_its_hash() {
+        use crate::outline::Command;
+        use crate::stroke::StrokeStyle;
+        let misses = |seed, held: &Key, other: &Key| {
+            let mut cache = GlyphCache::new();
+            cache.seed = Seed::fixed(seed);
+            assert_eq!(held.lookup(&cache.seed).0, other.lookup(&cache.seed).0);
+            cache.begin_frame();
+            assert!(insert(&mut cache, held.clone(), Kind::Coverage, 8, 8).is_some());
+            assert!(cache.find(other).is_none(), "{other:?}");
+        };
+        // Each is made anew, so that none is found by a shared address.
+        let faces = crate::test_fonts::bundled();
+        let instance = |face: usize| FaceInstance::new(faces[face].clone(), &[]);
+        let path = |x| Path::new(&[vec![[0.0, 0.0], [x, 0.0], [x, 4.0]]], false);
+        let stroke = |x| {
+            let line = vec![Command::Move([0.0, 0.0]), Command::Quad([x, 0.0], [x, 4.0])];
+            Stroked::new(line, StrokeStyle::default())
+        };
+        let glyph = |face, size| Key::Glyph {
+            instance: instance(face),
+            glyph: 3,
+            size,
+            phase: 0,
+            fit: Mode::None,
+            embedded: false,
+        };
+        let filled = |x, scale| Key::Path {
+            path: path(x),
+            rule: FillRule::NonZero,
+            scale,
+        };
+        let stroked = |x, scale| Key::Stroke {
+            stroke: stroke(x),
+            scale,
+        };
+        // A hash is a product of the shared part's hash and the other fields,
+        // each xored with a word of the seed, which makes it 0 if it equals one.
+        for (own, [held, fields, shared]) in [
+            (
+                instance(0).hash(),
+                [glyph(0, 64), glyph(0, 68), glyph(1, 64)],
+            ),
+            (
+                path(4.0).hash(),
+                [filled(4.0, 1), filled(4.0, 2), filled(5.0, 1)],
+            ),
+            (
+                stroke(4.0).hash(),
+                [stroked(4.0, 1), stroked(4.0, 2), stroked(5.0, 1)],
+            ),
+        ] {
+            misses([own, 0], &held, &fields);
+            let (_, [same, _]) = held.lookup(&Seed::fixed([0, 0]));
+            misses([0, same], &held, &shared);
+        }
+        // A colour glyph's ends with its phase and glyph.
+        let color = |size| Key::Color {
+            instance: instance(0),
+            glyph: 3,
+            size,
+            phase: 0,
+            palette: 0,
+            foreground: None,
+        };
+        misses([0, 3], &color(64), &color(68));
     }
 
     /// A page cleared for a new entry gives none of its entries any more,
