@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use faetype::face::{Face, FaceInstance};
-use faetype::tables::{Directory, Tag, u16_at};
+use faetype::tables::{self, Directory, Tag, u16_at};
 use faetype::unicode::props::{self, Script};
 
 use crate::corpus::font_files;
@@ -130,15 +130,15 @@ impl Font {
         let directory = Directory::parse(&self.data, 0).ok()?;
         let mut data = self.data.clone();
         for _ in 0..1 + random.below(4) {
-            let Some(record) = directory.find(Tag::new(one(random, &TABLES))) else {
+            let font = tables::Font::new(&self.data, &directory);
+            let Some(place) = font.place(Tag::new(one(random, &TABLES))) else {
                 continue;
             };
-            let place = record.offset as usize;
             for _ in 0..1 + random.below(4) {
                 // Most of what governs a table stands near its start.
-                let length = record.length as usize;
+                let length = place.len();
                 let within = one(random, &[length, length.min(200)]);
-                let at = place + 2 * random.below(within / 2);
+                let at = place.start + 2 * random.below(within / 2);
                 let any = random.next() as u16;
                 let value = one(random, &[0, 1, 2, 0x7fff, 0x8000, 0xffff, any, any % 64]);
                 if let Some(field) = data.get_mut(at..at + 2) {

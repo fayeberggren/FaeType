@@ -26,7 +26,7 @@ impl<'a> Sfnt<'a> {
     /// t tables.
     pub fn read(data: &'a [u8], offset: usize) -> Result<Sfnt<'a>> {
         let directory = Directory::parse(data, offset)?;
-        let tables = directory.records().iter().map(|record| {
+        let tables = directory.records(data).into_iter().map(|record| {
             let table = slice(data, record.offset as usize, record.length as usize)?;
             Ok((record.tag, Cow::Borrowed(table)))
         });

@@ -328,7 +328,8 @@ fn check_parts(data: &[u8], faces: u32) -> Result<(), String> {
             };
             let font = Font::new(&whole.data, &directory);
             let tags: Vec<Tag> = decoded.tables.iter().map(|table| table.tag).collect();
-            let whole_tags: Vec<Tag> = directory.records().iter().map(|r| r.tag).collect();
+            let records = directory.records(&whole.data);
+            let whole_tags: Vec<Tag> = records.iter().map(|record| record.tag).collect();
             if tags != whole_tags {
                 return Err(format!(
                     "face {index} lists {tags:?} in part, {whole_tags:?} whole"
@@ -346,7 +347,7 @@ fn check_parts(data: &[u8], faces: u32) -> Result<(), String> {
                 // A length is the whole face's, but a WOFF2 glyf not rebuilt
                 // keeps its origLength, as does a head not asked for, which the
                 // whole face may cut to 54 bytes.
-                let length = directory.find(table.tag).map(|record| record.length);
+                let length = font.table(table.tag).map(|its| its.len() as u32);
                 let kept = [b"glyf", b"head"].map(Tag::new).contains(&table.tag);
                 if !kept && Some(table.length) != length {
                     return Err(format!(

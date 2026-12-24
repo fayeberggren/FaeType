@@ -20,16 +20,17 @@ pub fn to_woff(data: &[u8], index: u32) -> Result<Vec<u8>> {
     let opened = open(data, index)?;
     let directory = Directory::parse(&opened.data, opened.offset)?;
     let face = Sfnt::read(&opened.data, opened.offset)?;
-    let order = by_offset(&directory);
+    let order = by_offset(&directory, &opened.data);
     let tables = order
         .iter()
         .map(|(_, record)| (record.tag, &*face.tables[&record.tag]));
     let font = write_in_order(std::slice::from_ref(&face), tables)?;
     let directory = Directory::parse(&font, 0)?;
-    let count = directory.records().len();
+    let places = by_offset(&directory, &font);
+    let count = places.len();
     let mut records = vec![[0; RECORD]; count];
     let mut stored = Vec::new();
-    for (place, record) in by_offset(&directory) {
+    for (place, record) in places {
         let table = slice(&font, record.offset as usize, record.length as usize)?;
         let compressed = to_zlib(table);
         let shorter = if compressed.len() < table.len() {
@@ -63,10 +64,10 @@ pub fn to_woff(data: &[u8], index: u32) -> Result<Vec<u8>> {
     unpackable(out)
 }
 
-/// The records of `directory` as their tables lie in the file, each with its
-/// place in the directory. O(t log t) for t tables.
-fn by_offset(directory: &Directory) -> Vec<(usize, Record)> {
-    let mut records: Vec<_> = directory.records().iter().copied().enumerate().collect();
+/// The records of `directory` as their tables lie in the file `data`, each with
+/// its place in the order of their tags. O(t log t) for t tables.
+fn by_offset(directory: &Directory, data: &[u8]) -> Vec<(usize, Record)> {
+    let mut records: Vec<_> = directory.records(data).into_iter().enumerate().collect();
     records.sort_by_key(|(_, record)| record.offset);
     records
 }

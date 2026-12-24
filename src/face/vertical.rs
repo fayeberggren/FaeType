@@ -3,7 +3,7 @@
 
 use std::mem;
 
-use super::{Advances, FaceInstance, Outlines, Scratch, Vorg, round, var};
+use super::{Advances, FaceInstance, Outlines, Scratch, round, var};
 
 impl FaceInstance {
     /// How far a vertical line goes on below `glyph`, in font units: `vmtx`'s
@@ -28,7 +28,7 @@ impl FaceInstance {
         }
         let advance = if let Some(vvar) = face.vvar() {
             base + round(vvar.advance(glyph, self.vvar_scalars()))
-        } else if face.tables.gvar.is_none() {
+        } else if face.gvar().is_none() {
             base
         } else {
             match self.phantoms(glyph, scratch) {
@@ -47,7 +47,7 @@ impl FaceInstance {
         let face = &self.0.face;
         let across = self.advances();
         let vmtx = face.vmtx();
-        let by_font = vmtx.is_none() || face.vvar().is_some() || face.tables.gvar.is_none();
+        let by_font = vmtx.is_none() || face.vvar().is_some() || face.gvar().is_none();
         Advances {
             table: vmtx.unwrap_or(across.table),
             plain: across.plain && vmtx.is_some(),
@@ -86,9 +86,9 @@ impl FaceInstance {
     fn unclamped_top(&self, glyph: u16, load: bool, scratch: &mut Scratch) -> f32 {
         scratch.work = 0;
         let face = &self.0.face;
-        let vorg = face.bytes(&face.tables.vorg);
-        if let Some(vorg) = vorg.and_then(|table| Vorg::new(table).ok()) {
-            let vvar = face.bytes(&face.tables.vvar).filter(|_| self.varied());
+        if let Some(vorg) = face.vorg() {
+            let its = face.variations().filter(|_| self.varied());
+            let vvar = its.and_then(|its| face.bytes(&its.vvar));
             let delta = vvar.map(|vvar| var::origin_delta(vvar, glyph, self.vvar_scalars()));
             return f32::from(vorg.origin(glyph)) + round(delta.unwrap_or(0.0));
         }
@@ -125,11 +125,7 @@ impl FaceInstance {
     /// The region scalars of `VVAR`'s store at the instance, none without one.
     /// O(r × a) once.
     fn vvar_scalars(&self) -> &[f32] {
-        let scalars = |vvar: var::Metrics| vvar.store.scalars(&self.0.coords);
-        let vvar = self.0.face.vvar();
-        self.0
-            .vvar
-            .get_or_init(|| vvar.map(scalars).unwrap_or_default())
+        self.scalars(|its| &its.vvar, |face| Some(face.vvar()?.store))
     }
 }
 

@@ -1,14 +1,13 @@
 //! Zero-copy, bounds-checked readers over font bytes (`docs/design.md`,
 //! Tables).
 //!
-//! [`Font`] borrows a face's sfnt bytes and the [`Directory`] resolved from
-//! them once, and finds a table by binary search on its tag. Each table is a
-//! view over its bytes whose accessors check every offset against the
-//! table's length and return a [`Result`], so a malformed font fails at its
-//! first bad read; nothing here is `unsafe`. [`layout`] reads the common
-//! structures of `GSUB` and `GPOS` and `GDEF`; the other layout tables and
-//! the color and bitmap tables are found through [`Font::table`] by the
-//! parts that read them.
+//! [`Font`] borrows a face's sfnt bytes and finds a table by its tag in the
+//! [`Directory`] among them. Each table is a view over its bytes whose
+//! accessors check every offset against the table's length and return a
+//! [`Result`], so a malformed font fails at its first bad read; nothing here
+//! is `unsafe`. [`layout`] reads the common structures of `GSUB` and `GPOS`
+//! and `GDEF`; the other layout tables and the color and bitmap tables are
+//! found through [`Font::table`] by the parts that read them.
 
 pub mod base;
 pub mod cff;
@@ -249,16 +248,40 @@ pub struct Record {
     pub length: u32,
 }
 
-/// A face's table directory, resolved once: its records sorted by tag,
-/// those whose table lies outside the font's bytes dropped, so such a
-/// table reads as absent, and of two records with one tag the first kept.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+impl Record {
+    /// The one that a directory has as `bytes`, whose second word is a checksum.
+    fn read(bytes: &[u8; 16]) -> Record {
+        let word =
+            |at| u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+        Record {
+            tag: Tag([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            offset: word(8),
+            length: word(12),
+        }
+    }
+
+    /// Where the table lies, if that is within `size` bytes.
+    fn place(&self, size: usize) -> Option<Range<usize>> {
+        let end = u64::from(self.offset) + u64::from(self.length);
+        (end <= size as u64).then_some(self.offset as usize..end as usize)
+    }
+}
+
+/// A face's table directory, which is read where a table is asked for: where its
+/// records lie in the font's bytes. A table that lies outside those counts as not
+/// there, and of two with one tag the first counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Directory {
     /// The sfnt version: 0x00010000 or `true` for TrueType outlines,
     /// `OTTO` for CFF.
     pub version: u32,
-    records: Vec<Record>,
+    count: u16,
+    start: usize,
 }
+
+/// The records of a directory that are read, its first ones. No font measured has
+/// more than 28.
+pub const MAX_TABLES: u16 = 256;
 
 /// The sfnt versions a face may start with.
 const SFNT_VERSIONS: [u32; 3] = [
@@ -268,7 +291,7 @@ const SFNT_VERSIONS: [u32; 3] = [
 ];
 
 impl Directory {
-    /// The directory at `offset` of `data`. O(n log n) for n tables.
+    /// The directory at `offset` of `data`. O(1).
     pub fn parse(data: &[u8], offset: usize) -> Result<Directory> {
         let mut reader = Reader::at(data, offset)?;
         let version = reader.u32()?;
@@ -277,45 +300,32 @@ impl Directory {
         }
         let count = reader.u16()?;
         reader.skip(6)?;
-        let mut records = Vec::with_capacity(usize::from(count).min(reader.remaining() / 16));
-        for _ in 0..count {
-            let tag = reader.tag()?;
-            let _checksum = reader.u32()?;
-            let table = reader.u32()?;
-            let length = reader.u32()?;
-            if u64::from(table) + u64::from(length) <= data.len() as u64 {
-                records.push(Record {
-                    tag,
-                    offset: table,
-                    length,
-                });
-            }
-        }
+        let start = reader.offset();
+        reader.skip(16 * usize::from(count))?;
+        Ok(Directory {
+            version,
+            count: count.min(MAX_TABLES),
+            start,
+        })
+    }
+
+    /// The records in `data`, the bytes that it was read from.
+    fn listed<'a>(&self, data: &'a [u8]) -> &'a [[u8; 16]] {
+        let end = self.start + 16 * usize::from(self.count);
+        let records = data.get(self.start..end).unwrap_or(&[]);
+        records.as_chunks().0
+    }
+
+    /// Those that count in `data`, sorted by tag. O(n log n) for n tables.
+    pub fn records(&self, data: &[u8]) -> Vec<Record> {
+        let records = self.listed(data).iter().map(Record::read);
+        let mut records: Vec<_> = records
+            .filter(|record| record.place(data.len()).is_some())
+            .collect();
         // A stable sort keeps the first of two records with one tag first.
         records.sort_by_key(|record| record.tag);
         records.dedup_by_key(|record| record.tag);
-        Ok(Directory { version, records })
-    }
-
-    /// The record of `tag`. O(log n).
-    pub fn find(&self, tag: Tag) -> Option<Record> {
-        self.records
-            .binary_search_by_key(&tag, |record| record.tag)
-            .ok()
-            .map(|index| self.records[index])
-    }
-
-    pub fn records(&self) -> &[Record] {
-        &self.records
-    }
-
-    /// Lists `record`, whose table lies inside the font's bytes, in place of
-    /// any other of its tag. O(n).
-    pub(crate) fn set(&mut self, record: Record) {
-        match self.records.binary_search_by_key(&record.tag, |r| r.tag) {
-            Ok(index) => self.records[index] = record,
-            Err(index) => self.records.insert(index, record),
-        }
+        records
     }
 }
 
@@ -323,29 +333,43 @@ impl Directory {
 #[derive(Clone, Copy, Debug)]
 pub struct Font<'a> {
     data: &'a [u8],
-    directory: &'a Directory,
+    directory: Directory,
 }
 
 impl<'a> Font<'a> {
-    pub fn new(data: &'a [u8], directory: &'a Directory) -> Font<'a> {
-        Font { data, directory }
+    pub fn new(data: &'a [u8], directory: &Directory) -> Font<'a> {
+        Font {
+            data,
+            directory: *directory,
+        }
     }
 
     pub fn data(&self) -> &'a [u8] {
         self.data
     }
 
-    /// The bytes of table `tag`, `None` when the face has none. O(log n)
-    /// for n tables.
+    /// The bytes of table `tag`, `None` when the face has none. O(n) for n
+    /// tables, at most [`MAX_TABLES`].
     pub fn table(&self, tag: Tag) -> Option<&'a [u8]> {
         self.data.get(self.place(tag)?)
     }
 
-    /// Where those bytes lie in the font's. O(log n) for n tables.
+    /// Where those bytes lie in the font's. O(as for it).
     pub fn place(&self, tag: Tag) -> Option<Range<usize>> {
-        let record = self.directory.find(tag)?;
-        let start = record.offset as usize;
-        Some(start..start + record.length as usize)
+        let records = self.directory.listed(self.data).iter();
+        records
+            .filter(|record| record[..4] == tag.0)
+            .find_map(|record| Record::read(record).place(self.data.len()))
+    }
+
+    /// As [`Font::place`], where the table passes `check`.
+    pub(crate) fn valid(
+        &self,
+        tag: Tag,
+        check: impl FnOnce(&[u8]) -> bool,
+    ) -> Option<Range<usize>> {
+        let place = self.place(tag)?;
+        check(&self.data[place.clone()]).then_some(place)
     }
 }
 
@@ -449,7 +473,7 @@ pub mod tests {
         assert_eq!(font.table(Tag::new(b"head")), Some(&[4u8; 8][..]));
         assert_eq!(font.table(Tag::new(b"cmap")), Some(&[5u8][..]));
         assert_eq!(font.table(Tag::new(b"glyf")), None);
-        let tags: Vec<Tag> = directory.records().iter().map(|r| r.tag).collect();
+        let tags: Vec<Tag> = directory.records(&data).iter().map(|r| r.tag).collect();
         assert_eq!(
             tags,
             [Tag::new(b"cmap"), Tag::new(b"head"), Tag::new(b"maxp")]

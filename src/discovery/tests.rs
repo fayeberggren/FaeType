@@ -3322,7 +3322,7 @@ fn records_woff_faces_as_their_sfnt() {
         ..spec("Wrapped", "abc")
     });
     let directory = crate::tables::Directory::parse(&data, 0).unwrap();
-    let records = directory.records();
+    let records = directory.records(&data);
     let mut woff = Bytes::default();
     woff.tag(b"wOFF")
         .u32(0x0001_0000)
@@ -3332,7 +3332,7 @@ fn records_woff_faces_as_their_sfnt() {
         .u32(0);
     woff.u16(1).u16(0).u32(0).u32(0).u32(0).u32(0).u32(0);
     let mut offset = 44 + 20 * records.len();
-    for record in records {
+    for record in &records {
         woff.tag(&record.tag.0)
             .u32(offset as u32)
             .u32(record.length)
@@ -3340,7 +3340,7 @@ fn records_woff_faces_as_their_sfnt() {
             .u32(0);
         offset += record.length as usize;
     }
-    for record in records {
+    for record in &records {
         woff.bytes(&data[record.offset as usize..(record.offset + record.length) as usize]);
     }
     let root = TempDir::new("woff");
@@ -3617,8 +3617,8 @@ fn bounds_names_and_rejects_short_loca() {
     // recorded.
     let base = font(&spec("Loca", "ab"));
     let directory = crate::tables::Directory::parse(&base, 0).unwrap();
-    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = directory
-        .records()
+    let records = directory.records(&base);
+    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = records
         .iter()
         .map(|r| {
             (

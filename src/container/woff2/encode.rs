@@ -61,7 +61,7 @@ pub fn to_woff2(data: &[u8]) -> Result<Vec<u8>> {
     };
     for face in 0..count {
         let directory = Directory::parse(data, open(data, face)?.offset)?;
-        let mut records = directory.records().to_vec();
+        let mut records = directory.records(data);
         records.retain(|record| record.tag != DSIG);
         // Right after `glyf` comes its `loca` (section 5.5).
         records.sort_by_key(|record| match record.tag {

@@ -45,7 +45,7 @@ use crate::tables::glyf::Loca;
 use crate::tables::metrics::{self, Head, Header, Os2, Post};
 use crate::tables::name::{self, Names};
 use crate::tables::var::Fvar;
-use crate::tables::{Tag, cmap, u16_at, u32_at};
+use crate::tables::{MAX_TABLES, Tag, cmap, u16_at, u32_at};
 
 /// The largest font file discovery reads: as large as a decoded one.
 pub const MAX_FILE: u64 = Limits::MAX_FONT;
@@ -900,7 +900,7 @@ fn known_version(version: u32) -> bool {
 }
 
 /// A face's tables, sorted by tag, of two with one tag the first kept, as
-/// [`Directory::parse`](crate::tables::Directory::parse) resolves them.
+/// [`Font::table`](crate::tables::Font::table) finds them.
 enum List<'s> {
     /// Its directory's records, to be read in place, those outside the file
     /// dropped.
@@ -1007,8 +1007,9 @@ fn directory(source: &mut Source, offset: u64) -> Result<Option<List<'static>>, 
     let Some(directory) = source.read(offset + 12, 16 * count)? else {
         return Ok(None);
     };
+    let count = count.min(MAX_TABLES.into());
     let mut entries = Vec::with_capacity(count);
-    for entry in directory.chunks_exact(16) {
+    for entry in directory.chunks_exact(16).take(count) {
         let tag = Tag(entry[..4].try_into().expect("16 bytes"));
         let at = u64::from(u32_at(entry, 8).expect("16 bytes"));
         let length = u32_at(entry, 12).expect("16 bytes");

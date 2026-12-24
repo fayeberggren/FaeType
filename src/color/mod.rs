@@ -100,7 +100,7 @@ pub fn render(
 /// Whether `face` has colour glyphs, as paragraph layout orders faces by
 /// presentation (`docs/design.md`, Paragraph layout, step 1): a `COLR`
 /// table with its `CPAL`, an `SVG ` table, or colour bitmap strikes
-/// (`CBDT` with `CBLC`, or `sbix`), each that parses. O(log t + r) for t
+/// (`CBDT` with `CBLC`, or `sbix`), each that parses. O(t + r) for t
 /// tables and r `SVG ` records.
 pub fn has_color(face: &Face) -> bool {
     colr::has_table(face) || svg_table(face).is_some() || bitmap::has_color_strikes(face)
@@ -108,7 +108,7 @@ pub fn has_color(face: &Face) -> bool {
 
 /// Whether `glyph` of `face` has a colour presentation: a `COLR` base
 /// glyph of either version, an `SVG ` document record, or a record in a
-/// colour bitmap strike, whether or not its picture draws. O(log t + log
+/// colour bitmap strike, whether or not its picture draws. O(t + log
 /// b + r) for t tables, b `COLR` base glyphs, and r `SVG ` records, plus
 /// [`bitmap::has_color_record`]'s strike search.
 pub fn has_color_glyph(face: &Face, glyph: u16) -> bool {
@@ -117,7 +117,7 @@ pub fn has_color_glyph(face: &Face, glyph: u16) -> bool {
         || bitmap::has_color_record(face, glyph)
 }
 
-/// The face's `SVG ` table, when it parses. O(log t + r) for r records.
+/// The face's `SVG ` table, when it parses. O(t + r) for r records.
 fn svg_table(face: &Face) -> Option<Svg<'_>> {
     Svg::new(face.font().table(Tag::new(b"SVG "))?).ok()
 }

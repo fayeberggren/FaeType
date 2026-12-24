@@ -470,9 +470,11 @@ impl FontCollection {
                 let mut others = self.loaded[first..first + count].iter();
                 let held = others.find_map(|loaded| loaded.get()?.as_ref()?.shared());
                 let loaded = held.map_or_else(|| self.read(record), Ok);
-                match loaded.and_then(|bytes| {
-                    Face::parse_shared(bytes, record.index).map_err(|_| "does not parse")
-                }) {
+                let parse = |bytes| {
+                    let face = Face::parse_shared(bytes, record.index).ok();
+                    face.filter(Face::sound).ok_or("does not parse")
+                };
+                match loaded.and_then(parse) {
                     Ok(face) => Some(Arc::new(face)),
                     Err(reason) => {
                         crate::log::line(format_args!(

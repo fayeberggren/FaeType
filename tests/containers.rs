@@ -276,7 +276,7 @@ fn places(data: &[u8]) -> usize {
     for index in faces {
         let offset = container::open(data, index).unwrap().offset;
         let directory = Directory::parse(data, offset).unwrap();
-        places.extend(directory.records().iter().map(|r| (r.tag, r.offset)));
+        places.extend(directory.records(data).iter().map(|r| (r.tag, r.offset)));
     }
     places.sort();
     places.dedup();

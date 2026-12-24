@@ -12,6 +12,8 @@ use crate::tables::cff::{Cff, Top};
 use crate::tables::metrics::Head;
 use crate::tables::{Directory, Error, Font, Record, Result, Tag};
 
+use super::write;
+
 pub(super) const CFF: Tag = Tag::new(b"CFF ");
 const HEAD: Tag = Tag::new(b"head");
 const HHEA: Tag = Tag::new(b"hhea");
@@ -22,9 +24,8 @@ pub(super) const OTTO: u32 = u32::from_be_bytes(*b"OTTO");
 
 /// A font given the tables it lacked.
 pub(crate) struct Completed {
-    /// Its bytes, and after them the tables it was given.
+    /// Its bytes, and after them the tables it was given and a directory of all.
     pub data: Vec<u8>,
-    /// Where its tables lie in those.
     pub directory: Directory,
     /// What takes the charstrings of each font of its CFF table to font
     /// units, none where all are in font units.
@@ -43,19 +44,24 @@ pub(crate) fn complete(data: &[u8], directory: &Directory) -> Result<Option<Comp
     if data.len() as u64 > Limits::MAX_FONT {
         return Err(Error::Limit("completed font size"));
     }
-    let (mut data, mut directory) = (data.to_vec(), directory.clone());
+    let (mut data, mut records) = (data.to_vec(), directory.records(data));
     for (tag, table) in tables {
-        directory.set(Record {
+        records.retain(|record| record.tag != tag);
+        records.push(Record {
             tag,
             offset: data.len() as u32,
             length: table.len() as u32,
         });
         data.extend(table);
     }
+    let start = data.len();
+    let records = records.iter();
+    let records = records.map(|record| (record.tag, [0, record.offset, record.length]));
+    write::directory(&mut data, directory.version, records);
     data.shrink_to_fit();
     Ok(Some(Completed {
+        directory: Directory::parse(&data, start)?,
         data,
-        directory,
         matrices,
     }))
 }
@@ -194,6 +200,7 @@ pub(crate) mod tests {
     use crate::flatten::Polygons;
     use crate::outline::cff::tests::{cff1_private, n};
     use crate::outline::{Command, IDENTITY};
+    use crate::tables::MAX_TABLES;
     use crate::tables::cff::tests::{Parts, int};
     use crate::tables::tests::sfnt;
     use std::sync::Arc;
@@ -535,10 +542,10 @@ pub(crate) mod tests {
         data.extend(table);
         data.resize(start as usize + 2000, 0);
         let directory = Directory::parse(&data, 0).unwrap();
-        assert_eq!(directory.records().len(), 1001);
+        assert_eq!(directory.records(&data).len(), usize::from(MAX_TABLES));
         let completed = complete(&data, &directory).unwrap().unwrap();
-        assert!(completed.data.len() < data.len() + 200);
-        assert_eq!(completed.directory.records().len(), 1005);
+        let directory = 12 + 16 * (usize::from(MAX_TABLES) + 4);
+        assert!(completed.data.len() < data.len() + 200 + directory);
     }
 
     #[test]

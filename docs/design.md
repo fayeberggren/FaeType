@@ -127,11 +127,27 @@ FæType's capabilities fall into three levels:
 
 ## Tables
 
-`Directory::parse` reads a face's table directory once, and `Font<'a>` borrows
-it with the font bytes and finds a table in it by binary search. Each table
-type is a view whose accessors check offsets against the table's length and
-return `Result` or `Option`. A malformed font yields an error or `None` at its
-first bad read, never undefined behaviour. Parsing contains no `unsafe`.
+`Directory::parse` checks where a face's table directory lies, and `Font<'a>`
+finds a table by going through the directory's records in the font's own bytes.
+It reads the first 256 of them, and no font measured has more than 28. Of two
+records with one tag the first counts, and one whose table goes past the end of
+the font counts as not there. Each table type is a view whose accessors check
+offsets against the table's length and return `Result` or `Option`. A malformed
+font yields an error or `None` at its first bad read, never undefined behaviour.
+Parsing contains no `unsafe`.
+
+Opening a face reads only what every text needs: `head`, `maxp`, `hhea`, the
+lengths of `hmtx` and `loca`, and which subtables of `cmap` map characters. A face
+reads the rest when something first asks for it, and keeps the places and values
+that later uses need:
+
+| Read | When |
+|---|---|
+| `OS/2` | For the first metrics, or on opening where the best `cmap` subtable is a Symbol one, whose [font page](#cmap-characters-to-glyphs) it gives |
+| `vhea`, `vmtx`, `VORG` | For the first vertical text |
+| `fvar`, `avar`, and the variation tables | For the first instance with axis settings |
+| `CFF ` or `CFF2` | For the first outline |
+| `name`, `post`, `STAT`, `gasp` | Each time that you ask |
 
 | Group | Tables |
 |---|---|
@@ -3702,7 +3718,8 @@ What FæType does when it cannot draw something as asked:
 | Malformed font or required table | The face is rejected, and logged once per file |
 | A required table that a broken subset still leaves readable | It is read as follows. A `loca` too short for `maxp`'s glyphs: the face has as many as it holds. A `loca` that ends a glyph before its start or past `glyf`: the glyph's data goes on to the end of `glyf`. An `indexToLocFormat` other than 0 and 1: 1. An FDSelect that names a font past FDArray: the last. A glyph outside FDSelect's ranges: the nearest range's font. A byte that CFF reserves in a DICT: skipped |
 | A font that [needs its bytecode](#fonts-that-need-their-bytecode) | Discovery leaves it out. Opened by its path, it draws its strokes where its records place them |
-| Malformed optional table (`morx`, `kern`, colour, `MATH`, `BASE`) | The table is ignored for the face |
+| Malformed optional table (`morx`, `kern`, colour, `MATH`, `BASE`, variations, vertical metrics) | The table is ignored for the face |
+| Malformed `CFF ` or `CFF2` in a font with every required table | Discovery passes over the face. Opened by its path, the face has no outlines, which is logged once. |
 | Damage in `GSUB`, `GPOS` or `GDEF` | What can't be read whole [is not there](shaping/shaping.md#what-is-not-there), and nothing beside it changes |
 | Stem hints dropped by validation | The glyph is fitted by outline analysis, or not fitted |
 | A run's [limit](shaping/shaping.md#limits) of glyphs or work reached | No further lookup applies, and each glyph stays as the lookups so far left it |

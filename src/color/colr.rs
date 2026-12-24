@@ -286,13 +286,13 @@ fn tables(face: &Face) -> Option<(Colr<'_>, Cpal<'_>)> {
 }
 
 /// Whether the face has a `COLR` table that draws: one that parses, with
-/// its `CPAL`. O(log t) for t tables.
+/// its `CPAL`. O(t) for t tables.
 pub fn has_table(face: &Face) -> bool {
     tables(face).is_some()
 }
 
 /// Whether `glyph` has a `COLR` presentation: a version 1 base paint or
-/// version 0 layers, which [`render`] prefers in that order. O(log t +
+/// version 0 layers, which [`render`] prefers in that order. O(t +
 /// log b) for t tables and b base glyph records.
 pub fn has_glyph(face: &Face, glyph: u16) -> bool {
     tables(face)

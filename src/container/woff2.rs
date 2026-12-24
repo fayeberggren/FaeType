@@ -1232,7 +1232,8 @@ mod tests {
         assert!(draw_alike(&files));
         let face = super::super::open(&files[0], 0).unwrap();
         let directory = Directory::parse(&face.data, 0).unwrap();
-        let length = |tag| directory.find(tag).unwrap().length;
+        let font = Font::new(&face.data, &directory);
+        let length = |tag| font.table(tag).unwrap().len();
         assert_eq!((length(GLYF), length(LOCA)), (8 * 16_248, 2 * 9));
     }
 

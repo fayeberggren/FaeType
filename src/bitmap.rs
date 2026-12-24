@@ -165,7 +165,7 @@ pub fn color_glyph(face: &Face, glyph: u16, ppem: f32) -> Color {
 }
 
 /// Whether the face has colour strikes that parse: `CBDT` with `CBLC`, or
-/// `sbix`. O(log t) for t tables.
+/// `sbix`. O(t) for t tables.
 pub fn has_color_strikes(face: &Face) -> bool {
     let font = face.font();
     let cbdt = match (font.table(tag::CBLC), font.table(tag::CBDT)) {
@@ -222,7 +222,7 @@ fn glyf_header<'a>(font: &Font<'a>, face: &Face, glyph: u16) -> Option<Glyph<'a>
 }
 
 /// Whether `glyph` has an outline: contours in `glyf`, or any glyph of a
-/// CFF or CFF2 face, whose charstrings are not run here. O(log t) for t
+/// CFF or CFF2 face, whose charstrings are not run here. O(t) for t
 /// tables.
 fn has_outline(font: &Font, face: &Face, glyph: u16) -> bool {
     if font.table(tag::GLYF).is_some() {

@@ -50,15 +50,19 @@ use super::unicode::props::Script;
 mod vertical;
 
 /// How a face's glyphs are stored.
-#[derive(Clone, Debug, PartialEq)]
 enum Outlines {
     Glyf {
         glyf: Range<usize>,
         loca: Range<usize>,
         long_loca: bool,
     },
-    Cff(Cff),
-    Cff2(Cff),
+    /// In a table of `CFF ` or, for the `second` version, `CFF2`.
+    Cff {
+        table: Range<usize>,
+        second: bool,
+        /// Its structure, `None` for a malformed one, read for the first glyph.
+        read: OnceLock<Option<Box<Cff>>>,
+    },
     /// None: a bitmap-only face, whose glyphs draw nothing here.
     None,
 }
@@ -80,7 +84,8 @@ impl std::ops::Deref for Bytes {
     }
 }
 
-/// A parsed font face.
+/// An opened font face: what every text needs is read, and where each other
+/// table lies is found when something asks for it.
 pub struct Face {
     data: Bytes,
     directory: Directory,
@@ -91,16 +96,17 @@ pub struct Face {
     pub head: Head,
     pub glyph_count: u16,
     pub hhea: Header,
-    pub vhea: Option<Header>,
-    pub os2: Option<Os2>,
-    pub post: Option<Post>,
-    pub fvar: Fvar,
-    cmap: Choice,
+    cmap: Option<Range<usize>>,
+    /// The subtables of `cmap` that it maps characters by.
+    choice: Choice,
+    hmtx: Range<usize>,
     outlines: Outlines,
     /// What takes the charstrings of each font of a CFF table without a
     /// `head` to font units, none where all are in font units.
     matrices: Vec<Affine>,
-    tables: Ranges,
+    os2: OnceLock<Option<Box<Os2>>>,
+    vertical: OnceLock<Option<Box<Vertical>>>,
+    variations: OnceLock<Option<Box<Variations>>>,
     /// Whether an outline failure has been logged.
     logged: AtomicBool,
     /// What the shaper keeps for the face, from its first run on.
@@ -113,28 +119,28 @@ pub struct Face {
     svg: crate::color::svg::Documents,
     /// The forms its glyphs take besides outlines, found on the first
     /// glyph drawn through the atlas.
-    formats: OnceLock<crate::atlas::Formats>,
+    formats: OnceLock<Box<crate::atlas::Formats>>,
     /// Its colour bitmap strikes by size, ordered on the first colour
     /// bitmap drawn.
-    strikes: OnceLock<crate::bitmap::Strikes>,
+    strikes: OnceLock<Box<crate::bitmap::Strikes>>,
 }
 
-/// Where the tables outlines and metrics read lie in the face's bytes.
-#[derive(Clone, Debug, Default)]
-struct Ranges {
-    cmap: Option<Range<usize>>,
-    hmtx: Range<usize>,
-    vmtx: Option<Range<usize>>,
+/// Where the valid ones of a face's vertical tables lie.
+struct Vertical {
+    /// `vmtx`, and the long metrics that `vhea` gives it.
+    vmtx: Option<(Range<usize>, u16)>,
     vorg: Option<Range<usize>>,
-    cff: Option<Range<usize>>,
-    gvar: Option<Range<usize>>,
+}
+
+/// What a face with `fvar` has: its axes, and where the valid ones of the
+/// tables lie that vary by them.
+struct Variations {
+    fvar: Fvar,
     avar: Option<Range<usize>>,
+    gvar: Option<Range<usize>>,
     hvar: Option<Range<usize>>,
     vvar: Option<Range<usize>>,
     mvar: Option<Range<usize>>,
-    stat: Option<Range<usize>>,
-    name: Option<Range<usize>>,
-    gasp: Option<Range<usize>>,
 }
 
 impl fmt::Debug for Face {
@@ -178,11 +184,16 @@ mod tag {
     pub const BASE: Tag = Tag::new(b"BASE");
 }
 
+/// `OS/2` of `font`, `None` without a valid one. O(t) for t tables.
+fn os2(font: &Font) -> Option<Os2> {
+    Os2::parse(font.table(tag::OS2)?).ok()
+}
+
 impl Face {
     /// Face `index` of the font file `data`: an sfnt, a collection, WOFF,
-    /// WOFF2, or a bare `CFF ` table. O(t log t + d + r + a + s) for t
-    /// tables, d bytes decoded, r `cmap` encoding records, a axes, and s bytes
-    /// of `STAT`, plus the CFF DICTs read.
+    /// WOFF2, or a bare `CFF ` table. O(t + d + r) for t tables, d bytes
+    /// decoded, and r `cmap` encoding records. Tables that not every text needs
+    /// are checked on their first use, and a malformed one counts as not there.
     ///
     /// Fonts embedded in PDF files open too. A CFF font that lacks `head`,
     /// `hhea`, `hmtx`, or `maxp` is given what it lacks from its FontMatrix,
@@ -212,18 +223,29 @@ impl Face {
                 (data, offset)
             }
         };
+        let missing = Error::Malformed("a required table is missing");
         let mut directory = Directory::parse(&data, offset)?;
         let mut matrices = Vec::new();
-        if let Some(completed) = container::cff::complete(&data, &directory)? {
+        let mut places = Face::required(&Font::new(&data, &directory));
+        if places.is_none() {
+            let completed = container::cff::complete(&data, &directory)?.ok_or(missing)?;
             data = Bytes::Cow(Cow::Owned(completed.data));
             directory = completed.directory;
             matrices = completed.matrices;
+            places = Face::required(&Font::new(&data, &directory));
         }
-        let mut face = Face::check(data, directory)?;
-        face.matrices = matrices;
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        face.id = NEXT.fetch_add(1, Ordering::Relaxed);
-        Ok(face)
+        Face::read(data, directory, places.ok_or(missing)?, matrices)
+    }
+
+    /// Where `head`, `maxp`, `hhea`, and `hmtx` lie. O(t) for t tables.
+    fn required(font: &Font) -> Option<[Range<usize>; 4]> {
+        let place = |tag| font.place(tag);
+        Some([
+            place(tag::HEAD)?,
+            place(tag::MAXP)?,
+            place(tag::HHEA)?,
+            place(tag::HMTX)?,
+        ])
     }
 
     /// The bytes it was given to share, unless it was decoded from them. O(1).
@@ -235,96 +257,68 @@ impl Face {
         }
     }
 
-    /// Reads and checks the tables. O(log t + r + a + s + c + f) for t tables,
-    /// r `cmap` encoding records, a axes, s bytes of `STAT`, and c DICT bytes
-    /// and f fonts of a CFF table.
-    fn check(data: Bytes, directory: Directory) -> Result<Face> {
-        let range = |tag: Tag| {
-            directory.find(tag).map(|record| {
-                let start = record.offset as usize;
-                start..start + record.length as usize
-            })
-        };
-        let required = |tag: Tag| range(tag).ok_or(Error::Malformed("a required table is missing"));
-        let font = Font::new(&data, &directory);
-        let get = |tag: Tag| font.table(tag);
-        let head = Head::parse(&data[required(tag::HEAD)?])?;
-        let mut glyph_count = metrics::glyph_count(&data[required(tag::MAXP)?])?;
-        let hhea = Header::parse(&data[required(tag::HHEA)?])?;
-        let hmtx = required(tag::HMTX)?;
-        Metrics::new(&data[hmtx.clone()], hhea.metrics)?;
-        let optional = |tag: Tag, check: &dyn Fn(&[u8]) -> bool| {
-            range(tag).filter(|r| check(&data[r.clone()]))
-        };
-        let vhea = get(tag::VHEA).and_then(|table| Header::parse(table).ok());
-        let vmtx = match vhea {
-            Some(vhea) => optional(tag::VMTX, &|t| Metrics::new(t, vhea.metrics).is_ok()),
-            None => None,
-        };
-        let os2 = get(tag::OS2).and_then(|table| Os2::parse(table).ok());
-        let post = get(tag::POST).and_then(|table| Post::parse(table).ok());
-        let cmap_range = range(tag::CMAP);
-        let cmap = cmap_range
-            .clone()
-            .and_then(|r| cmap::choose(&data[r], os2.map_or(0, |os2| os2.font_page)).ok())
-            .unwrap_or_default();
-        let fvar = get(tag::FVAR)
-            .and_then(|table| Fvar::parse(table).ok())
-            .unwrap_or_default();
-        let axes = fvar.axes.len();
-        let mut tables = Ranges {
-            cmap: cmap_range,
-            hmtx,
-            vmtx,
-            vorg: optional(tag::VORG, &|t| Vorg::new(t).is_ok()),
-            name: range(tag::NAME),
-            gasp: range(tag::GASP),
-            stat: optional(tag::STAT, &|t| Stat::parse(t).is_ok()),
-            ..Ranges::default()
-        };
-        if axes > 0 {
-            tables.avar = optional(tag::AVAR, &|t| Avar::new(t, axes).is_ok());
-            tables.gvar = optional(tag::GVAR, &|t| Gvar::new(t, axes).is_ok());
-            tables.hvar = optional(tag::HVAR, &|t| var::Metrics::new(t).is_ok());
-            tables.vvar = optional(tag::VVAR, &|t| var::Metrics::new(t).is_ok());
-            tables.mvar = optional(tag::MVAR, &|t| Mvar::new(t).is_ok());
+    /// Reads and checks what every text needs, of which `places` are the
+    /// [required](Face::required) tables. O(t + r) for t tables and r `cmap`
+    /// encoding records.
+    fn read(
+        data: Bytes,
+        directory: Directory,
+        places: [Range<usize>; 4],
+        matrices: Vec<Affine>,
+    ) -> Result<Face> {
+        // Once: each reach through `Bytes` may call through `dyn AsRef`.
+        let bytes: &[u8] = &data;
+        let font = Font::new(bytes, &directory);
+        let [head, maxp, hhea, hmtx] = places;
+        let head = Head::parse(&bytes[head])?;
+        let mut glyph_count = metrics::glyph_count(&bytes[maxp])?;
+        let hhea = Header::parse(&bytes[hhea])?;
+        Metrics::new(&bytes[hmtx.clone()], hhea.metrics)?;
+        let cmap = font.place(tag::CMAP);
+        let choose = |page| cmap::choose(&bytes[cmap.clone()?], page).ok();
+        let mut choice = choose(0).unwrap_or_default();
+        // Only a face of symbols may have a font page.
+        if let Some((_, _, cmap::Encoding::Symbol)) = choice.subtable
+            && let Some(os2) = os2(&font).filter(|os2| os2.font_page != 0)
+        {
+            choice = choose(os2.font_page).unwrap_or_default();
         }
-        let outlines = if let (Some(glyf), Some(loca)) = (range(tag::GLYF), range(tag::LOCA)) {
+        let glyf = font.place(tag::GLYF).zip(font.place(tag::LOCA));
+        let cff = |tag| Some((font.place(tag)?, tag == tag::CFF2));
+        let outlines = if let Some((glyf, loca)) = glyf {
             // A subset may count glyphs that its `loca` has no place for.
             let room = Loca::room(loca.len(), head.long_loca);
             glyph_count = glyph_count.min(room.try_into().unwrap_or(u16::MAX));
-            Loca::new(&data[loca.clone()], head.long_loca, glyph_count)?;
+            Loca::new(&bytes[loca.clone()], head.long_loca, glyph_count)?;
             Outlines::Glyf {
                 glyf,
                 loca,
                 long_loca: head.long_loca,
             }
-        } else if let Some(cff) = range(tag::CFF2) {
-            let parsed = Cff::parse(&data[cff.clone()], true)?;
-            tables.cff = Some(cff);
-            Outlines::Cff2(parsed)
-        } else if let Some(cff) = range(tag::CFF) {
-            let parsed = Cff::parse(&data[cff.clone()], false)?;
-            tables.cff = Some(cff);
-            Outlines::Cff(parsed)
+        } else if let Some((table, second)) = cff(tag::CFF2).or_else(|| cff(tag::CFF)) {
+            Outlines::Cff {
+                table,
+                second,
+                read: OnceLock::new(),
+            }
         } else {
             Outlines::None
         };
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         Ok(Face {
-            data,
             directory,
-            id: 0,
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
             head,
             glyph_count,
             hhea,
-            vhea,
-            os2,
-            post,
-            fvar,
             cmap,
+            choice,
+            hmtx,
             outlines,
-            matrices: Vec::new(),
-            tables,
+            matrices,
+            os2: OnceLock::new(),
+            vertical: OnceLock::new(),
+            variations: OnceLock::new(),
             logged: AtomicBool::new(false),
             shaping: OnceLock::new(),
             math: OnceLock::new(),
@@ -332,6 +326,7 @@ impl Face {
             svg: Default::default(),
             formats: OnceLock::new(),
             strikes: OnceLock::new(),
+            data,
         })
     }
 
@@ -360,14 +355,15 @@ impl Face {
     /// The forms the face's glyphs take besides their outlines, found on
     /// the first call. O(as for [`crate::atlas::Formats`]'s reading) once.
     pub(crate) fn formats(&self) -> &crate::atlas::Formats {
-        self.formats.get_or_init(|| crate::atlas::Formats::of(self))
+        self.formats
+            .get_or_init(|| Box::new(crate::atlas::Formats::of(self)))
     }
 
     /// The face's colour bitmap strikes, ordered by size on the first
     /// call. O(s log s) once for s strikes.
     pub(crate) fn color_strikes(&self) -> &crate::bitmap::Strikes {
         self.strikes
-            .get_or_init(|| crate::bitmap::Strikes::of(self))
+            .get_or_init(|| Box::new(crate::bitmap::Strikes::of(self)))
     }
 
     /// Its number among the faces of the process, which its log lines
@@ -377,14 +373,15 @@ impl Face {
     }
 
     pub fn axes(&self) -> &[Axis] {
-        &self.fvar.axes
+        self.variations().map_or(&[], |its| &its.fvar.axes)
     }
 
-    /// The named instances, each read as it is asked for: O(log t) for t
+    /// The named instances, each read as it is asked for: O(t) for t
     /// tables, and O(a) for each instance of a axes.
     pub fn named_instances(&self) -> impl Iterator<Item = NamedInstance> + '_ {
         let table = self.font().table(tag::FVAR).unwrap_or_default();
-        self.fvar.instances(table)
+        let fvar = self.variations().map(|its| &its.fvar);
+        fvar.into_iter().flat_map(|fvar| fvar.instances(table))
     }
 
     fn bytes(&self, range: &Option<Range<usize>>) -> Option<&[u8]> {
@@ -394,32 +391,31 @@ impl Face {
     /// The glyph of `c`, `None` when the face does not cover it. O(log s)
     /// for s `cmap` segments.
     pub fn glyph(&self, c: char) -> Option<u16> {
-        let table = self.bytes(&self.tables.cmap)?;
-        cmap::glyph(table, &self.cmap, u32::from(c)).filter(|&glyph| glyph < self.glyph_count)
+        let table = self.bytes(&self.cmap)?;
+        cmap::glyph(table, &self.choice, u32::from(c)).filter(|&glyph| glyph < self.glyph_count)
     }
 
     /// The glyph `cmap` maps `c` to, also when it lies past `maxp`'s
     /// count, as shaping maps characters, like HarfBuzz; such a glyph
     /// draws `.notdef`. O(log s).
     pub fn cmap_glyph(&self, c: char) -> Option<u16> {
-        let table = self.bytes(&self.tables.cmap)?;
-        cmap::glyph(table, &self.cmap, u32::from(c))
+        let table = self.bytes(&self.cmap)?;
+        cmap::glyph(table, &self.choice, u32::from(c))
     }
 
     /// What `cmap` format 14 maps `c` followed by `selector` to. O(log v +
     /// log m).
     pub fn variant(&self, c: char, selector: char) -> Variant {
-        match self.bytes(&self.tables.cmap) {
-            Some(table) => cmap::variant(table, &self.cmap, u32::from(c), u32::from(selector)),
+        match self.bytes(&self.cmap) {
+            Some(table) => cmap::variant(table, &self.choice, u32::from(c), u32::from(selector)),
             None => Variant::NotFound,
         }
     }
 
-    /// The string of name ID `id`. O(r + l).
+    /// The string of name ID `id`. O(t + r + l) for t tables, r name records
+    /// and l characters.
     pub fn name(&self, id: u16) -> Option<String> {
-        name::name(self.bytes(&self.tables.name)?, id)
-            .ok()
-            .flatten()
+        name::name(self.font().table(tag::NAME)?, id).ok().flatten()
     }
 
     /// The `cmap` subtable of `platform` and `encoding`, read by its own
@@ -428,7 +424,7 @@ impl Face {
     /// for, as PDF does to find a TrueType font's glyphs. O(r) for r encoding
     /// records.
     pub fn cmap_subtable(&self, platform: u16, encoding: u16) -> Option<Subtable<'_>> {
-        let table = self.bytes(&self.tables.cmap)?;
+        let table = self.bytes(&self.cmap)?;
         Subtable::find(table, platform, encoding, self.glyph_count)
     }
 
@@ -436,10 +432,10 @@ impl Face {
     /// as [`Face::glyph`] gives it, in no order and some maybe twice. O(s +
     /// c log s) for s segments or groups of `cmap` and the c codes they span.
     pub fn characters(&self, mut visit: impl FnMut(char, u16)) {
-        let Some(table) = self.bytes(&self.tables.cmap) else {
+        let Some(table) = self.bytes(&self.cmap) else {
             return;
         };
-        cmap::coverage(table, &self.cmap, self.glyph_count, |first, last| {
+        cmap::coverage(table, &self.choice, self.glyph_count, |first, last| {
             for c in (first..=last).filter_map(char::from_u32) {
                 if let Some(glyph) = self.glyph(c) {
                     visit(c, glyph);
@@ -478,15 +474,15 @@ impl Face {
     /// The structure of `CFF ` and its bytes, `None` for a face without
     /// CFF outlines. O(1).
     fn cff(&self) -> Option<(&Cff, &[u8])> {
-        match &self.outlines {
-            Outlines::Cff(cff) => Some((cff, self.bytes(&self.tables.cff)?)),
+        match self.outlines {
+            Outlines::Cff { second: false, .. } => self.charstrings(),
             _ => None,
         }
     }
 
     /// `STAT`, when the face has a valid one. O(a + v).
     pub fn stat(&self) -> Option<Stat> {
-        Stat::parse(self.bytes(&self.tables.stat)?).ok()
+        Stat::parse(self.font().table(tag::STAT)?).ok()
     }
 
     /// Whether the face's glyphs make sense only once their bytecode has run,
@@ -509,9 +505,10 @@ impl Face {
     }
 
     /// `gasp`'s behavior at `ppem` pixels per em, 0 without the table.
-    /// O(r).
+    /// O(t + r) for t tables and r ranges.
     pub fn gasp(&self, ppem: u16) -> u16 {
-        self.bytes(&self.tables.gasp)
+        self.font()
+            .table(tag::GASP)
             .and_then(|table| metrics::gasp(table, ppem).ok())
             .unwrap_or(0)
     }
@@ -521,11 +518,8 @@ impl Face {
     /// bytes ([`math::check`]), O(1) after.
     fn math(&self) -> Option<&[u8]> {
         let range = self.math.get_or_init(|| {
-            let record = self.directory.find(tag::MATH)?;
-            let start = record.offset as usize;
-            let range = start..start + record.length as usize;
-            math::check(&self.data[range.clone()]).ok()?;
-            Some(range)
+            self.font()
+                .valid(tag::MATH, |table| math::check(table).is_ok())
         });
         self.bytes(range)
     }
@@ -535,11 +529,8 @@ impl Face {
     /// bytes ([`base::check`]), O(1) after.
     fn base(&self) -> Option<&[u8]> {
         let range = self.base.get_or_init(|| {
-            let record = self.directory.find(tag::BASE)?;
-            let start = record.offset as usize;
-            let range = start..start + record.length as usize;
-            base::check(&self.data[range.clone()]).ok()?;
-            Some(range)
+            self.font()
+                .valid(tag::BASE, |table| base::check(table).is_ok())
         });
         self.bytes(range)
     }
@@ -549,49 +540,147 @@ impl Face {
     /// name a Japanese, Chinese, or Korean code page (bits 17 to 21:
     /// 932, 936, 949, 950, and 1361). O(1).
     fn cjk(&self) -> bool {
-        self.os2
+        self.os2()
             .and_then(|os2| os2.code_pages)
             .is_some_and(|pages| pages & (0x1f << 17) != 0)
     }
 
-    /// `GDEF`, `None` without one that parses. O(1).
+    /// `GDEF`, `None` without one that parses. O(t) for t tables.
     pub(crate) fn gdef(&self) -> Option<Gdef<'_>> {
         Gdef::parse(self.font().table(tag::GDEF)?).ok()
     }
 
     /// The item variation store of `GDEF`, which the VariationIndex tables
     /// of the layout tables and `MATH` index, `None` without a valid one.
-    /// O(1).
+    /// O(as for [`Face::gdef`]).
     fn gdef_store(&self) -> Option<Store<'_>> {
         Store::new(self.gdef()?.store?).ok()
     }
 
     /// `hmtx`, checked when the face opened. O(1).
     fn hmtx(&self) -> Metrics<'_> {
-        Metrics::checked(&self.data[self.tables.hmtx.clone()], self.hhea.metrics)
+        Metrics::checked(&self.data[self.hmtx.clone()], self.hhea.metrics)
     }
 
-    /// `HVAR`, checked when the face opened, which keeps it only when it
-    /// passed. O(1).
+    /// What the face has for its axes, `None` without a valid `fvar`. O(t + a)
+    /// for t tables and a axes on the first call, then O(1).
+    fn variations(&self) -> Option<&Variations> {
+        let read = || {
+            let font = self.font();
+            let fvar = Fvar::parse(font.table(tag::FVAR)?).ok()?;
+            let axes = fvar.axes.len();
+            let metrics = |tag| font.valid(tag, |t| axes > 0 && var::Metrics::new(t).is_ok());
+            Some(Box::new(Variations {
+                avar: font.valid(tag::AVAR, |t| axes > 0 && Avar::new(t, axes).is_ok()),
+                gvar: font.valid(tag::GVAR, |t| axes > 0 && Gvar::new(t, axes).is_ok()),
+                hvar: metrics(tag::HVAR),
+                vvar: metrics(tag::VVAR),
+                mvar: font.valid(tag::MVAR, |t| axes > 0 && Mvar::new(t).is_ok()),
+                fvar,
+            }))
+        };
+        self.variations.get_or_init(read).as_deref()
+    }
+
+    /// `HVAR`, `None` without a valid one. O(1) after [`Face::variations`].
     fn hvar(&self) -> Option<var::Metrics<'_>> {
-        self.bytes(&self.tables.hvar).map(var::Metrics::checked)
+        let table = self.bytes(&self.variations()?.hvar);
+        table.map(var::Metrics::checked)
     }
 
-    /// `gvar`, `None` without a valid one. O(1).
+    /// `gvar`, as [`Face::hvar`].
     #[inline(always)]
     fn gvar(&self) -> Option<Gvar<'_>> {
-        Gvar::new(self.bytes(&self.tables.gvar)?, self.fvar.axes.len()).ok()
+        let its = self.variations()?;
+        Gvar::new(self.bytes(&its.gvar)?, its.fvar.axes.len()).ok()
     }
 
-    /// `vmtx`, as [`Face::hvar`]. O(1).
-    fn vmtx(&self) -> Option<Metrics<'_>> {
-        let table = self.bytes(&self.tables.vmtx)?;
-        Some(Metrics::checked(table, self.vhea?.metrics))
-    }
-
-    /// `VVAR`, as [`Face::hvar`]. O(1).
+    /// `VVAR`, as [`Face::hvar`].
     fn vvar(&self) -> Option<var::Metrics<'_>> {
-        self.bytes(&self.tables.vvar).map(var::Metrics::checked)
+        let table = self.bytes(&self.variations()?.vvar);
+        table.map(var::Metrics::checked)
+    }
+
+    /// `MVAR`, as [`Face::hvar`].
+    fn mvar(&self) -> Option<Mvar<'_>> {
+        Mvar::new(self.bytes(&self.variations()?.mvar)?).ok()
+    }
+
+    /// Where the vertical tables lie, `None` without any. O(t) for t tables on
+    /// the first call, then O(1).
+    fn vertical(&self) -> Option<&Vertical> {
+        let read = || {
+            let font = self.font();
+            let vhea = font.table(tag::VHEA);
+            let long = vhea.and_then(|table| Some(Header::parse(table).ok()?.metrics));
+            let vmtx = long.and_then(|long| {
+                let valid = |table: &[u8]| Metrics::new(table, long).is_ok();
+                Some((font.valid(tag::VMTX, valid)?, long))
+            });
+            let vorg = font.valid(tag::VORG, |table| Vorg::new(table).is_ok());
+            (vmtx.is_some() || vorg.is_some()).then(|| Box::new(Vertical { vmtx, vorg }))
+        };
+        self.vertical.get_or_init(read).as_deref()
+    }
+
+    /// `vmtx`, `None` without a valid one. O(1) after [`Face::vertical`].
+    fn vmtx(&self) -> Option<Metrics<'_>> {
+        let (place, long) = self.vertical()?.vmtx.clone()?;
+        Some(Metrics::checked(&self.data[place], long))
+    }
+
+    /// `VORG`, as [`Face::vmtx`].
+    fn vorg(&self) -> Option<Vorg<'_>> {
+        Vorg::new(self.bytes(&self.vertical()?.vorg)?).ok()
+    }
+
+    /// `OS/2`, `None` without a valid one. O(t) for t tables once, then O(1).
+    pub fn os2(&self) -> Option<&Os2> {
+        let read = || os2(&self.font()).map(Box::new);
+        self.os2.get_or_init(read).as_deref()
+    }
+
+    /// `post`, `None` without a valid one. O(t) for t tables.
+    pub fn post(&self) -> Option<Post> {
+        Post::parse(self.font().table(tag::POST)?).ok()
+    }
+
+    /// The structure of its CFF table of either version, and the table. A
+    /// malformed one is logged, and the face then has no outlines. O(as for
+    /// [`Cff::parse`]) on the first call, then O(1).
+    #[inline(always)]
+    fn charstrings(&self) -> Option<(&Cff, &[u8])> {
+        let Outlines::Cff {
+            table,
+            second,
+            read,
+        } = &self.outlines
+        else {
+            return None;
+        };
+        let table = &self.data[table.clone()];
+        let cff = read.get_or_init(|| match Cff::parse(table, *second) {
+            Ok(cff) => Some(Box::new(cff)),
+            Err(error) => {
+                crate::log::line(format_args!("face {} has no outlines: {error}", self.id));
+                None
+            }
+        });
+        Some((cff.as_deref()?, table))
+    }
+
+    /// Whether what outlines it has can be read, which discovery asks before it
+    /// gives the face to anyone. O(as for [`Face::charstrings`]).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn sound(&self) -> bool {
+        !matches!(self.outlines, Outlines::Cff { .. }) || self.charstrings().is_some()
+    }
+
+    /// The item variation store of its CFF table, `None` without a valid one.
+    /// O(1) after [`Face::charstrings`].
+    fn cff2_store(&self) -> Option<Store<'_>> {
+        let (cff, table) = self.charstrings()?;
+        Store::new(cff.variation_store(table)?).ok()
     }
 
     /// The matrix that takes `glyph`'s charstring to font units, `None` for
@@ -655,35 +744,40 @@ struct Instance {
     /// Its number, for the shaping cache's keys: counted up from 1 over the
     /// process, as its face's is.
     id: u64,
-    /// Normalized 2.14 coordinates, one per axis.
-    coords: Vec<i32>,
-    /// Whether any coordinate is off the default.
-    varied: bool,
     hash: u64,
-    /// Region scalars of `HVAR`, `MVAR`, and CFF2's stores, and those of
-    /// `gvar`'s shared tuples.
-    hvar: Vec<f32>,
-    mvar: Vec<f32>,
-    cff2: Vec<f32>,
-    gvar: Vec<f32>,
-    /// Region scalars of `GDEF`'s store, for the layout tables' and
-    /// `MATH`'s deltas, on first use.
-    layout: OnceLock<Vec<f32>>,
+    /// What it has away from the default location.
+    varied: Option<Box<Varied>>,
     /// The records of `GSUB`'s and `GPOS`'s feature variations that hold
     /// at the instance, on the first shaping call.
     variations: OnceLock<[Option<u32>; 2]>,
-    /// The deltas of the advances read, on the first one.
-    deltas: OnceLock<Deltas>,
-    /// Region scalars of `BASE`'s own store, on first use.
-    base: OnceLock<Vec<f32>>,
-    /// Region scalars of `VVAR`'s store, on first use.
-    vvar: OnceLock<Vec<f32>>,
     /// The height of a vertical line without `vmtx` and its ascender, on first
     /// use.
     line: OnceLock<[f32; 2]>,
     /// Grid fitting's per-face metrics, on the first fitted glyph.
     fit: OnceLock<Globals>,
 }
+
+/// A location other than the default one, and what the face's tables say there,
+/// each on its first use.
+#[derive(Default)]
+struct Varied {
+    /// Normalized 2.14 coordinates, one per axis.
+    coords: Vec<i32>,
+    /// The scalars of `gvar`'s shared tuples.
+    gvar: Scalars,
+    /// Region scalars of the stores of these tables, `GDEF`'s for the layout
+    /// tables and `MATH`.
+    hvar: Scalars,
+    mvar: Scalars,
+    cff2: Scalars,
+    gdef: Scalars,
+    base: Scalars,
+    vvar: Scalars,
+    /// The deltas of the advances read, on the first one.
+    deltas: OnceLock<Deltas>,
+}
+
+type Scalars = OnceLock<Vec<f32>>;
 
 /// The entries of [`Deltas`].
 const DELTAS: usize = 512;
@@ -906,42 +1000,26 @@ impl FaceInstance {
     /// defaults. O(a × s + r × a) for a axes, s settings, and r regions of
     /// the face's stores and `gvar`'s shared tuples.
     pub fn new(face: Arc<Face>, settings: &[Setting]) -> FaceInstance {
-        let avar = face
-            .bytes(&face.tables.avar)
-            .and_then(|t| Avar::new(t, face.fvar.axes.len()).ok());
-        let coords = variation::normalize(&face.fvar.axes, avar.as_ref(), settings);
-        let varied = coords.iter().any(|&coord| coord != 0);
-        let scalars = |store: Option<Store>| -> Vec<f32> {
-            match store {
-                Some(store) if varied => store.scalars(&coords),
-                _ => Vec::new(),
-            }
+        let place = || {
+            let its = face.variations()?;
+            let axes = &its.fvar.axes;
+            let avar = face.bytes(&its.avar);
+            let avar = avar.and_then(|table| Avar::new(table, axes.len()).ok());
+            let coords = variation::normalize(axes, avar.as_ref(), settings);
+            let varied = coords.iter().any(|&coord| coord != 0);
+            varied.then(|| {
+                Box::new(Varied {
+                    coords,
+                    ..Varied::default()
+                })
+            })
         };
-        let hvar = scalars(face.hvar().map(|m| m.store));
-        let mvar = scalars(
-            face.bytes(&face.tables.mvar)
-                .and_then(|t| Mvar::new(t).ok())
-                .map(|m| m.store),
-        );
-        let cff2 = match &face.outlines {
-            Outlines::Cff2(cff) => {
-                let table = face
-                    .bytes(&face.tables.cff)
-                    .expect("a CFF2 face has its table");
-                scalars(
-                    cff.variation_store(table)
-                        .and_then(|store| Store::new(store).ok()),
-                )
-            }
-            _ => Vec::new(),
-        };
-        let gvar = match face.gvar() {
-            Some(gvar) if varied => gvar.scalars(&coords),
-            _ => Vec::new(),
-        };
+        // Without a setting every axis is at its default.
+        let varied = if settings.is_empty() { None } else { place() };
+        let coords = varied.iter().flat_map(|its| &its.coords);
         // FNV-1a over the face's identity and the coordinates.
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        for word in std::iter::once(face.id).chain(coords.iter().map(|&c| c as u32 as u64)) {
+        for word in std::iter::once(face.id).chain(coords.map(|&c| c as u32 as u64)) {
             for byte in word.to_le_bytes() {
                 hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
             }
@@ -950,59 +1028,52 @@ impl FaceInstance {
         FaceInstance(Arc::new(Instance {
             face,
             id: NEXT.fetch_add(1, Ordering::Relaxed),
-            coords,
-            varied,
             hash,
-            hvar,
-            mvar,
-            cff2,
-            gvar,
-            layout: OnceLock::new(),
+            varied,
             variations: OnceLock::new(),
-            deltas: OnceLock::new(),
-            base: OnceLock::new(),
-            vvar: OnceLock::new(),
             line: OnceLock::new(),
             fit: OnceLock::new(),
         }))
+    }
+
+    /// The region scalars at the instance of the store that `find` finds, kept
+    /// where `kept` says; none at the default location. O(r × a) once for r
+    /// regions and a axes.
+    fn scalars<'a>(
+        &'a self,
+        kept: impl FnOnce(&Varied) -> &Scalars,
+        find: impl FnOnce(&'a Face) -> Option<Store<'a>>,
+    ) -> &'a [f32] {
+        let Some(varied) = &self.0.varied else {
+            return &[];
+        };
+        let scalars = || find(&self.0.face).map(|store| store.scalars(&varied.coords));
+        kept(varied).get_or_init(|| scalars().unwrap_or_default())
     }
 
     /// The most bytes its data ever holds, with all it fills on first use.
     /// O(1), after the face's `BASE` table is checked ([`Face::base`]).
     #[cfg(target_os = "linux")]
     pub(crate) fn most_bytes(&self) -> usize {
-        let Instance {
-            face,
-            coords,
-            hvar,
-            mvar,
-            cff2,
-            gvar,
-            ..
-        } = &*self.0;
-        let mut words = coords.len() + hvar.len() + mvar.len() + cff2.len() + gvar.len();
-        if self.varied() {
-            let base = face.base().and_then(base::variation_store);
-            let vvar = face.vvar().map(|vvar| vvar.store);
-            let stores = [face.gdef_store(), base, vvar].into_iter().flatten();
-            words += 2 * DELTAS + stores.map(|store| store.region_count()).sum::<usize>();
-        }
-        let fonts = match &face.outlines {
-            Outlines::Cff(cff) | Outlines::Cff2(cff) => cff.fonts.len(),
-            _ => 0,
+        let face = &self.0.face;
+        let fonts = face.charstrings().map_or(0, |(cff, _)| cff.fonts.len());
+        let own = size_of::<Instance>() + Globals::most_bytes(fonts);
+        let Some(varied) = &self.0.varied else {
+            return own;
         };
-        size_of::<Instance>() + 4 * words + Globals::most_bytes(fonts)
+        let base = face.base().and_then(base::variation_store);
+        let [hvar, vvar] = [face.hvar(), face.vvar()].map(|its| its.map(|its| its.store));
+        let mvar = face.mvar().map(|mvar| mvar.store);
+        let stores = [face.gdef_store(), base, hvar, vvar, mvar, face.cff2_store()];
+        let regions = stores.into_iter().flatten().map(|its| its.region_count());
+        let words = varied.coords.len() + regions.sum::<usize>() + self.tuples().len();
+        own + size_of::<Varied>() + 4 * words + 8 * DELTAS
     }
 
     /// The region scalars of `GDEF`'s variation store at the instance,
     /// empty at the default location or without one. O(r × a) once.
     pub fn layout_scalars(&self) -> &[f32] {
-        self.0
-            .layout
-            .get_or_init(|| match self.0.face.gdef_store() {
-                Some(store) if self.varied() => store.scalars(&self.0.coords),
-                _ => Vec::new(),
-            })
+        self.scalars(|its| &its.gdef, Face::gdef_store)
     }
 
     /// The records of `GSUB`'s and `GPOS`'s feature variations that hold at
@@ -1069,14 +1140,8 @@ impl FaceInstance {
     pub fn base(&self, size: f32) -> Option<BaseTable<'_>> {
         let face = &self.0.face;
         let data = face.base()?;
-        let scalars = self
-            .0
-            .base
-            .get_or_init(|| match base::variation_store(data) {
-                Some(store) if self.varied() => store.scalars(&self.0.coords),
-                _ => Vec::new(),
-            });
-        let store = match scalars.as_slice() {
+        let scalars = self.scalars(|its| &its.base, |_| base::variation_store(data));
+        let store = match scalars {
             [] => None,
             _ => base::variation_store(data),
         };
@@ -1111,7 +1176,7 @@ impl FaceInstance {
         });
         let default_script = axis.and_then(|axis| axis.script(base::DFLT));
         let scale = size / f32::from(face.head.units_per_em);
-        let em_box = face.os2.filter(|_| face.cjk()).and_then(|os2| {
+        let em_box = face.os2().filter(|_| face.cjk()).and_then(|os2| {
             let bottom = self.descender(os2.typo_descender?);
             let top = self.ascender(os2.typo_ascender?);
             Some((bottom * scale, top * scale))
@@ -1119,13 +1184,14 @@ impl FaceInstance {
         Baselines::new(own, default_script, dominant_baseline(script), size, em_box)
     }
 
-    /// The normalized 2.14 coordinates.
+    /// The normalized 2.14 coordinates, one per axis, and none at the default
+    /// location.
     pub fn coords(&self) -> &[i32] {
-        &self.0.coords
+        self.0.varied.as_ref().map_or(&[], |its| &its.coords)
     }
 
     fn varied(&self) -> bool {
-        self.0.varied
+        self.0.varied.is_some()
     }
 
     /// The glyph of `c`. O(log s).
@@ -1168,7 +1234,7 @@ impl FaceInstance {
             glyph_count: face.glyph_count,
             plain: !varied,
             vertical: false,
-            by_outlines: varied && hvar.is_none() && face.tables.gvar.is_some(),
+            by_outlines: varied && hvar.is_none() && face.gvar().is_some(),
             hvar,
         }
     }
@@ -1186,12 +1252,15 @@ impl FaceInstance {
     ) -> f32 {
         scratch.work = 0;
         let face = &self.0.face;
-        if hvar.is_none() && face.tables.gvar.is_none() {
+        let Some(varied) = &self.0.varied else {
+            return base;
+        };
+        if hvar.is_none() && face.gvar().is_none() {
             return base;
         }
-        let deltas = self.0.deltas.get_or_init(Deltas::default);
+        let deltas = varied.deltas.get_or_init(Deltas::default);
         let delta = deltas.get(glyph, || match hvar {
-            Some(hvar) => round(hvar.advance(glyph, &self.0.hvar)),
+            Some(hvar) => round(hvar.advance(glyph, self.hvar_scalars())),
             None => match self.phantoms(glyph, scratch) {
                 Some(Ok([left, right, ..])) => round(right[0] - left[0]) - base,
                 // Half an em, as in HarfBuzz.
@@ -1208,7 +1277,7 @@ impl FaceInstance {
     fn phantoms(&self, glyph: u16, scratch: &mut Scratch) -> Option<Result<[Point; 4]>> {
         let source = self.glyf_source()?;
         let mut work = Work::new(MAX_PHANTOM_WORK);
-        let coords = &self.0.coords;
+        let coords = self.coords();
         let phantoms = glyf::phantoms(&source, glyph, coords, &mut scratch.glyf, &mut work);
         scratch.work = work.spent;
         Some(phantoms)
@@ -1231,15 +1300,14 @@ impl FaceInstance {
         let face = &self.0.face;
         let vary = |value: i16, tag: &[u8; 4]| self.vary(value, tag);
         let hhea = (face.hhea.ascender, face.hhea.descender, face.hhea.line_gap);
-        let typo = face
-            .os2
-            .and_then(|os2| Some((os2.typo_ascender?, os2.typo_descender?, os2.typo_line_gap?)));
-        let windows = face
-            .os2
-            .and_then(|os2| Some((os2.win_ascent? as i16, os2.win_descent? as i16, 0)));
-        let prefers_typo = |os2: Os2| os2.selection & Os2::USE_TYPO_METRICS != 0;
+        let os2 = face.os2();
+        let typo =
+            os2.and_then(|os2| Some((os2.typo_ascender?, os2.typo_descender?, os2.typo_line_gap?)));
+        let windows =
+            os2.and_then(|os2| Some((os2.win_ascent? as i16, os2.win_descent? as i16, 0)));
+        let prefers_typo = |os2: &Os2| os2.selection & Os2::USE_TYPO_METRICS != 0;
         let chosen = typo
-            .filter(|_| face.os2.is_some_and(prefers_typo))
+            .filter(|_| os2.is_some_and(prefers_typo))
             .unwrap_or(hhea);
         let (ascender, descender, line_gap) = [Some(chosen), typo, windows]
             .into_iter()
@@ -1251,14 +1319,8 @@ impl FaceInstance {
             ascender: self.ascender(ascender),
             descender: self.descender(descender),
             line_gap: vary(line_gap, b"hlgp"),
-            x_height: face
-                .os2
-                .and_then(|os2| os2.x_height)
-                .map(|h| vary(h, b"xhgt")),
-            cap_height: face
-                .os2
-                .and_then(|os2| os2.cap_height)
-                .map(|h| vary(h, b"cpht")),
+            x_height: os2.and_then(|os2| os2.x_height).map(|h| vary(h, b"xhgt")),
+            cap_height: os2.and_then(|os2| os2.cap_height).map(|h| vary(h, b"cpht")),
         }
     }
 
@@ -1279,14 +1341,15 @@ impl FaceInstance {
     /// delta for `tag` at the instance and clamped to ±[`Self::limit`].
     /// O(log n + r) for n `MVAR` records and r regions.
     fn vary(&self, value: i16, tag: &[u8; 4]) -> f32 {
-        let face = &self.0.face;
-        let mvar = match self.varied() {
-            true => face
-                .bytes(&face.tables.mvar)
-                .and_then(|t| Mvar::new(t).ok()),
-            false => None,
+        let mvar = if self.varied() {
+            self.0.face.mvar()
+        } else {
+            None
         };
-        let delta = mvar.map_or(0.0, |mvar| mvar.delta(Tag::new(tag), &self.0.mvar));
+        let delta = mvar.map_or(0.0, |mvar| {
+            let scalars = self.scalars(|its| &its.mvar, |face| Some(face.mvar()?.store));
+            mvar.delta(Tag::new(tag), scalars)
+        });
         let limit = self.limit();
         (f32::from(value) + delta).clamp(-limit, limit)
     }
@@ -1305,22 +1368,52 @@ impl FaceInstance {
         // The face's bytes once: each reach through `Bytes` matches its
         // kind and may call through `dyn AsRef`.
         let data: &[u8] = &face.data;
-        let table = |range: &Option<Range<usize>>| range.clone().map(|range| &data[range]);
-        let vmtx = face
-            .vhea
-            .and_then(|vhea| Some(Metrics::checked(table(&face.tables.vmtx)?, vhea.metrics)));
         let gvar = if self.varied() {
-            face.gvar().map(|gvar| gvar.at(&self.0.gvar))
+            face.gvar().map(|gvar| gvar.at(self.tuples()))
         } else {
             None
         };
         Some(glyf::Source {
             glyf: &data[glyf.clone()],
             loca: Loca::checked(&data[loca.clone()], *long_loca, face.glyph_count),
-            hmtx: Metrics::checked(&data[face.tables.hmtx.clone()], face.hhea.metrics),
-            vmtx,
+            hmtx: Metrics::checked(&data[face.hmtx.clone()], face.hhea.metrics),
+            vmtx: face.vmtx(),
             vertical: (face.hhea.ascender, face.hhea.descender),
             gvar,
+        })
+    }
+
+    /// The scalars of `gvar`'s shared tuples at the instance. O(s × a) once for
+    /// s of them and a axes.
+    fn tuples(&self) -> &[f32] {
+        let Some(varied) = &self.0.varied else {
+            return &[];
+        };
+        let scalars = || Some(self.0.face.gvar()?.scalars(&varied.coords));
+        varied.gvar.get_or_init(|| scalars().unwrap_or_default())
+    }
+
+    /// The region scalars of `HVAR`'s store. O(as [`FaceInstance::scalars`]).
+    fn hvar_scalars(&self) -> &[f32] {
+        self.scalars(|its| &its.hvar, |face| Some(face.hvar()?.store))
+    }
+
+    /// Those of `CFF2`'s. O(as for them).
+    fn cff2_scalars(&self) -> &[f32] {
+        self.scalars(|its| &its.cff2, Face::cff2_store)
+    }
+
+    /// The charstrings, `None` in a face without a valid CFF table. O(1) after
+    /// the first call, which reads what they need.
+    fn cff_source(&self) -> Option<cff::Source<'_>> {
+        let (cff, data) = self.0.face.charstrings()?;
+        let store = cff.variation_store(data);
+        let store = store.and_then(|store| Store::new(store).ok());
+        Some(cff::Source {
+            data,
+            cff,
+            store,
+            scalars: store.map_or(&[], |_| self.cff2_scalars()),
         })
     }
 
@@ -1357,41 +1450,26 @@ impl FaceInstance {
         face.place(glyph, &mut transform);
         let mut pen = Pen::new(out, transform, face.head.units_per_em);
         let mut work = Work::new(limit);
-        let drawn = match &face.outlines {
-            Outlines::Glyf { .. } => {
-                let source = self.glyf_source().expect("glyf face has glyf tables");
-                glyf::outline(
-                    &source,
-                    glyph,
-                    &self.0.coords,
-                    &mut scratch.glyf,
-                    &mut pen,
-                    &mut work,
-                )
-            }
-            Outlines::Cff(cff) | Outlines::Cff2(cff) => {
-                let data = face
-                    .bytes(&face.tables.cff)
-                    .expect("a CFF face has its table");
-                let store = cff
-                    .variation_store(data)
-                    .and_then(|store| Store::new(store).ok());
-                let source = cff::Source {
-                    data,
-                    cff,
-                    store,
-                    scalars: &self.0.cff2,
-                };
-                cff::outline_into(
-                    &source,
-                    glyph,
-                    &mut scratch.hints,
-                    &mut scratch.cff,
-                    &mut pen,
-                    &mut work,
-                )
-            }
-            Outlines::None => Ok(()),
+        let drawn = if let Some(source) = self.glyf_source() {
+            glyf::outline(
+                &source,
+                glyph,
+                self.coords(),
+                &mut scratch.glyf,
+                &mut pen,
+                &mut work,
+            )
+        } else if let Some(source) = self.cff_source() {
+            cff::outline_into(
+                &source,
+                glyph,
+                &mut scratch.hints,
+                &mut scratch.cff,
+                &mut pen,
+                &mut work,
+            )
+        } else {
+            Ok(())
         };
         scratch.work = work.spent;
         drawn
@@ -1403,21 +1481,15 @@ impl FaceInstance {
         self.0.fit.get_or_init(|| {
             let face = &self.0.face;
             let limit = self.limit();
-            let blues = match &face.outlines {
-                Outlines::Cff(cff) | Outlines::Cff2(cff) => {
-                    let table = face
-                        .bytes(&face.tables.cff)
-                        .expect("a CFF face has its table");
-                    (0..cff.fonts.len())
-                        .map(|font| {
-                            cff.hint_values(table, font, &self.0.cff2)
-                                .map(|values| Blues::new(&values, limit))
-                                .unwrap_or_default()
-                        })
-                        .collect()
-                }
-                _ => Vec::new(),
-            };
+            let blues = face.charstrings().map(|(cff, table)| {
+                let blues = |font| {
+                    let values = cff.hint_values(table, font, self.cff2_scalars()).ok()?;
+                    Some(Blues::new(&values, limit))
+                };
+                let fonts = 0..cff.fonts.len();
+                fonts.map(|font| blues(font).unwrap_or_default()).collect()
+            });
+            let blues = blues.unwrap_or_default();
             Globals::new(face.head.units_per_em, blues)
         })
     }
@@ -1446,7 +1518,7 @@ impl FaceInstance {
         out: &mut Vec<Command>,
     ) -> &fit::Style {
         let (face, globals, start) = (&self.0.face, self.fit_globals(), out.len());
-        let pictures = matches!(face.cmap.subtable, Some((_, _, cmap::Encoding::Symbol)));
+        let pictures = matches!(face.choice.subtable, Some((_, _, cmap::Encoding::Symbol)));
         let (hints, mut fit) = (take(&mut scratch.hints), take(&mut scratch.fit));
         let work = scratch.work;
         let style = globals.style(reference, &mut fit, &mut |c, points| {
@@ -1493,12 +1565,9 @@ impl FaceInstance {
             return Ok(());
         }
         // Stem hints are in the units of their charstring.
-        if let Outlines::Cff(cff) | Outlines::Cff2(cff) = &face.outlines
-            && face.matrices.is_empty()
+        if face.matrices.is_empty()
+            && let Some((cff, table)) = face.charstrings()
         {
-            let table = face
-                .bytes(&face.tables.cff)
-                .expect("a CFF face has its table");
             let blues = globals.blues(cff.font(table, glyph).unwrap_or(0));
             let (commands, hints) = (&mut out[start..], &mut scratch.hints);
             // The masks count commands from the start of `out`, the fit from
@@ -1575,10 +1644,10 @@ impl FaceInstance {
     pub fn extents(&self, glyph: u16, scratch: &mut Scratch) -> Option<Extents> {
         scratch.work = 0;
         let face = &self.0.face;
-        if glyph >= face.glyph_count || matches!(face.outlines, Outlines::None) {
+        let glyf = matches!(face.outlines, Outlines::Glyf { .. });
+        if glyph >= face.glyph_count || !glyf && face.charstrings().is_none() {
             return None;
         }
-        let glyf = matches!(face.outlines, Outlines::Glyf { .. });
         if glyf && !self.varied() {
             let source = self.glyf_source()?;
             return match crate::tables::glyf::glyph(source.glyf, &source.loca, glyph).ok()? {
@@ -1723,45 +1792,30 @@ impl FaceInstance {
         }
         let (points, ends) = (polygons.points.len(), polygons.ends.len());
         let mut work = Work::new(MAX_WORK);
-        let (drawn, finished) = match &face.outlines {
-            Outlines::Glyf { .. } => {
-                let source = self.glyf_source().expect("glyf face has glyf tables");
-                glyf::outline_flatten(
-                    &source,
-                    glyph,
-                    &self.0.coords,
-                    &mut scratch.glyf,
-                    map,
-                    polygons,
-                    limit,
-                    &mut work,
-                )
-            }
-            Outlines::Cff(cff) | Outlines::Cff2(cff) => {
-                let data = face
-                    .bytes(&face.tables.cff)
-                    .expect("a CFF face has its table");
-                let store = cff
-                    .variation_store(data)
-                    .and_then(|store| Store::new(store).ok());
-                let source = cff::Source {
-                    data,
-                    cff,
-                    store,
-                    scalars: &self.0.cff2,
-                };
-                cff::outline_flatten(
-                    &source,
-                    glyph,
-                    &mut scratch.hints,
-                    &mut scratch.cff,
-                    map,
-                    polygons,
-                    limit,
-                    &mut work,
-                )
-            }
-            Outlines::None => (Ok(()), Some(0)),
+        let (drawn, finished) = if let Some(source) = self.glyf_source() {
+            glyf::outline_flatten(
+                &source,
+                glyph,
+                self.coords(),
+                &mut scratch.glyf,
+                map,
+                polygons,
+                limit,
+                &mut work,
+            )
+        } else if let Some(source) = self.cff_source() {
+            cff::outline_flatten(
+                &source,
+                glyph,
+                &mut scratch.hints,
+                &mut scratch.cff,
+                map,
+                polygons,
+                limit,
+                &mut work,
+            )
+        } else {
+            (Ok(()), Some(0))
         };
         scratch.work = work.spent;
         let drawn = drawn.and_then(|()| {
@@ -1904,7 +1958,7 @@ impl FaceInstance {
 impl PartialEq for FaceInstance {
     fn eq(&self, other: &FaceInstance) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
-            || (self.0.face.id == other.0.face.id && self.0.coords == other.0.coords)
+            || (self.0.face.id == other.0.face.id && self.coords() == other.coords())
     }
 }
 
@@ -1920,7 +1974,7 @@ impl fmt::Debug for FaceInstance {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FaceInstance")
             .field("face", &self.0.face.id)
-            .field("coords", &self.0.coords)
+            .field("coords", &self.coords())
             .finish()
     }
 }
@@ -2472,7 +2526,8 @@ pub mod tests {
         let advances = [16, 17, 18].map(|glyph| instance.advance(glyph, &mut scratch));
         assert_eq!(advances, [advance, advance, 500.0]);
         // Each is kept, so that the next call reads nothing.
-        let kept = instance.0.deltas.get().unwrap();
+        let varied = instance.0.varied.as_ref().unwrap();
+        let kept = varied.deltas.get().unwrap();
         for (glyph, given) in [16, 17, 18].into_iter().zip(advances) {
             assert_eq!(advance + kept.get(glyph, || unreachable!()), given);
         }
@@ -2722,7 +2777,7 @@ pub mod tests {
         );
         // unitsPerEm 15 rejects the face.
         let directory = Directory::parse(&data, 0).unwrap();
-        let head = directory.find(Tag::new(b"head")).unwrap().offset as usize;
+        let head = Font::new(&data, &directory).place(tag::HEAD).unwrap().start;
         data[head + 18..head + 20].copy_from_slice(&15u16.to_be_bytes());
         assert!(Face::parse(Cow::Owned(data), 0).is_err());
     }
@@ -2949,7 +3004,8 @@ pub mod tests {
         let data = font();
         let directory = Directory::parse(&data, 0).unwrap();
         let mut woff = Bytes::default();
-        let count = directory.records().len();
+        let records = directory.records(&data);
+        let count = records.len();
         woff.tag(b"wOFF")
             .u32(0x0001_0000)
             .u32(0)
@@ -2958,7 +3014,7 @@ pub mod tests {
             .u32(0);
         woff.u16(1).u16(0).u32(0).u32(0).u32(0).u32(0).u32(0);
         let mut offset = 44 + 20 * count;
-        for record in directory.records() {
+        for record in &records {
             woff.tag(&record.tag.0)
                 .u32(offset as u32)
                 .u32(record.length)
@@ -2966,7 +3022,7 @@ pub mod tests {
                 .u32(0);
             offset += record.length as usize;
         }
-        for record in directory.records() {
+        for record in &records {
             woff.bytes(&data[record.offset as usize..(record.offset + record.length) as usize]);
         }
         let from_woff = instance(woff.0);
