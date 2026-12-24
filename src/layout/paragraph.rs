@@ -87,17 +87,19 @@ impl Measure {
 /// The runs of one level of the grapheme clusters of `text`, the bidi
 /// paragraph `bidi` with the break `flags`, each by its end: a cluster has its
 /// first character's level, after L1 for the whole paragraph as one line.
-/// O(n) for its n characters.
+/// O(n) for its n bytes.
 fn level_runs(text: &str, bidi: &bidi::Paragraph, flags: &[u8]) -> Vec<(usize, u8)> {
-    if bidi.levels.iter().all(|&level| level == bidi.level) {
+    if bidi.runs.is_empty() {
         return vec![(text.len(), bidi.level)];
     }
     let mut runs: Vec<(usize, u8)> = Vec::new();
-    let levels = bidi.line_levels(0..bidi.levels.len());
-    for ((at, c), &level) in text.char_indices().zip(&levels) {
-        let end = at + c.len_utf8();
+    for (mut end, level) in bidi.line_runs(text, 0..text.len()) {
+        while flags[end] & GRAPHEME == 0 {
+            end += 1;
+        }
         match runs.last_mut() {
-            Some(run) if run.1 == level || flags[at] & GRAPHEME == 0 => run.0 = end,
+            Some(run) if run.0 == end => {}
+            Some(run) if run.1 == level => run.0 = end,
             _ => runs.push((end, level)),
         }
     }
@@ -144,7 +146,7 @@ impl Paragraph {
                 flags[at] |= GRAPHEME;
             }
         }
-        let items = itemizer.items(cache, text, &spans, &bidi.levels, &flags);
+        let items = itemizer.items(cache, text, &spans, &bidi, &flags);
         let source = Source {
             text: text.into(),
             spans,

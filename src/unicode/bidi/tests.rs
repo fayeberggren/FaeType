@@ -1,0 +1,284 @@
+//! Unit tests of the bidirectional algorithm.
+
+use super::model::Model;
+use super::*;
+
+/// A text of one character for each class.
+fn text_of(classes: &[BidiClass]) -> String {
+    let first = |&class: &BidiClass| {
+        ('\0'..).find(|&c| props::get(c).bidi_class == class && props::mirror(c).is_none())
+    };
+    classes.iter().filter_map(first).collect()
+}
+
+/// The level of each character that starts in the bytes `line` of `text`, which has
+/// `runs` there.
+fn spread(text: &str, line: Range<usize>, runs: &[(usize, u8)]) -> Vec<u8> {
+    let mut levels = Vec::new();
+    for &(end, level) in runs {
+        levels.resize(text[line.start..end].chars().count(), level);
+    }
+    levels
+}
+
+fn line_levels(text: &str, level: Option<u8>) -> Vec<u8> {
+    let runs = Paragraph::new(text, level).line_runs(text, 0..text.len());
+    spread(text, 0..text.len(), &runs)
+}
+
+fn levels(classes: &[BidiClass], level: Option<u8>) -> (u8, Vec<u8>) {
+    let text = text_of(classes);
+    (
+        Paragraph::new(&text, level).level,
+        line_levels(&text, level),
+    )
+}
+
+#[test]
+fn paragraph_level_follows_the_first_strong_character() {
+    assert_eq!(levels(&[ON, R, L], None).0, 1);
+    assert_eq!(levels(&[ON, AL], None).0, 1);
+    assert_eq!(levels(&[EN, L, R], None).0, 0);
+    assert_eq!(levels(&[ON], None).0, 0);
+    // P2 skips isolates.
+    assert_eq!(levels(&[RLI, R, PDI, L], None).0, 0);
+    assert_eq!(levels(&[R, L], Some(0)).0, 0);
+}
+
+#[test]
+fn only_some_classes_raise_a_level() {
+    let first = |c: char| Paragraph::new(&format!("a{c}1b"), Some(0)).runs;
+    for c in '\0'..=char::MAX {
+        let class = props::get(c).bidi_class;
+        let raising = matches!(class, R | AL | AN | LRE | RLE | LRO | RLO | LRI | RLI | FSI);
+        assert_eq!(
+            raises(&format!("one {c} two")),
+            raising,
+            "U+{:04X}",
+            c as u32
+        );
+        assert!(
+            !first(c).is_empty() || !matches!(class, R | AL | AN),
+            "U+{:04X}",
+            c as u32
+        );
+    }
+    // Every text of up to four other classes, by the rules one after another.
+    let flat = [L, EN, ES, ET, CS, NSM, BN, B, S, WS, ON, PDF, PDI].map(|class| text_of(&[class]));
+    let mut texts = vec![String::new()];
+    for from in [0, 1, 14, 183] {
+        let last = texts[from..].iter();
+        let longer: Vec<_> = last
+            .flat_map(|text| flat.iter().map(move |c| format!("{text}{c}")))
+            .collect();
+        texts.extend(longer);
+    }
+    assert_eq!(texts.len(), 30_941);
+    for text in texts {
+        let model = Model::new(&text, Some(0));
+        assert!(model.levels.iter().all(|&level| level == 0), "{text:?}");
+    }
+}
+
+/// Random numbers below what they are asked for, always the same.
+fn random() -> impl FnMut(usize) -> usize {
+    let mut state = 1u32;
+    move |below| {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        (state >> 16) as usize % below
+    }
+}
+
+#[test]
+fn runs_are_what_the_rules_give_one_after_another() {
+    let common = [
+        "a", "\u{5D0}", "\u{627}", "1", "\u{661}", "+", ",", "$", "\u{300}", "\u{AD}",
+    ];
+    let neutral = [
+        " ", "!", "\t", "(", ")", "[", "]", "\u{2329}", "\u{3009}", "\u{3008}", "\u{232A}",
+    ];
+    let explicit = [
+        "\u{202A}", "\u{202B}", "\u{202C}", "\u{202D}", "\u{202E}", "\u{2066}", "\u{2067}",
+        "\u{2068}", "\u{2069}", "\u{2069}",
+    ];
+    let all = [&common[..], &common, &neutral, &neutral, &explicit].concat();
+    let mut random = random();
+    for case in 0..60_000 {
+        // Few kinds of character at a time, and at times isolates past BD2's depth.
+        let kinds = 1 + random(all.len());
+        let kinds: Vec<&str> = (0..kinds).map(|_| all[random(all.len())]).collect();
+        let length = if case % 100 == 0 { 400 } else { random(25) };
+        let mut text: String = (0..length).map(|_| kinds[random(kinds.len())]).collect();
+        text.push_str(["", "", "\n", "\r\n"][random(4)]);
+        let level = [None, Some(0), Some(1)][random(3)];
+        let (paragraph, model) = (Paragraph::new(&text, level), Model::new(&text, level));
+        let flat = [(text.len(), model.level)];
+        let runs = if paragraph.runs.is_empty() {
+            &flat[..]
+        } else {
+            &paragraph.runs
+        };
+        let whole = 0..text.len();
+        assert_eq!(paragraph.level, model.level, "{text:?} {level:?}");
+        assert_eq!(
+            spread(&text, whole.clone(), runs),
+            model.levels,
+            "{text:?} {level:?}"
+        );
+        assert!(runs.is_sorted_by(|a, b| a.0 < b.0 && a.1 != b.1) || text.is_empty());
+        let places: Vec<usize> = text
+            .char_indices()
+            .map(|(at, _)| at)
+            .chain([text.len()])
+            .collect();
+        let first = random(places.len());
+        let last = first + random(places.len() - first);
+        let line = places[first]..places[last];
+        for (line, characters) in [(whole, 0..places.len() - 1), (line, first..last)] {
+            let found = spread(
+                &text,
+                line.clone(),
+                &paragraph.line_runs(&text, line.clone()),
+            );
+            assert_eq!(
+                found,
+                model.line_levels(characters),
+                "{line:?} of {text:?} {level:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn isolates_and_brackets_past_the_deepest_level_cost_no_more_than_their_own() {
+    // Asking all the text behind each would take 10^10 steps.
+    for part in [
+        "\u{2068}",
+        "\u{2068}(",
+        "\u{2066}\u{2068}",
+        "(",
+        "\u{202B}(\u{2068}",
+    ] {
+        let text = part.repeat(100_000);
+        let paragraph = Paragraph::new(&text, None);
+        assert_eq!(paragraph.level, 0, "{part:?}");
+        assert!(
+            paragraph.runs.len() <= usize::from(MAX_DEPTH) + 1,
+            "{part:?}"
+        );
+    }
+}
+
+#[test]
+fn weak_types() {
+    // W2: AL EN → AL AN; W1: R NSM → R R.
+    assert_eq!(levels(&[AL, EN], Some(0)).1, vec![1, 2]);
+    assert_eq!(levels(&[R, NSM], Some(0)).1, vec![1, 1]);
+    // W4: EN CS EN stays one number; W5: ET EN → EN EN.
+    assert_eq!(levels(&[R, EN, CS, EN], Some(0)).1, vec![1, 2, 2, 2]);
+    assert_eq!(levels(&[R, ET, EN], Some(0)).1, vec![1, 2, 2]);
+    // W7: EN after L is L.
+    assert_eq!(levels(&[L, EN], Some(1)).1, vec![2, 2]);
+}
+
+#[test]
+fn neutrals_and_trailing_whitespace() {
+    // N1: a neutral between R and R is R; N2: between L and R it takes
+    // the embedding direction.
+    assert_eq!(levels(&[R, ON, R], Some(0)).1, vec![1, 1, 1]);
+    assert_eq!(levels(&[L, ON, R], Some(0)).1, vec![0, 0, 1]);
+    // L1: trailing whitespace returns to the paragraph level.
+    assert_eq!(levels(&[R, WS], Some(0)).1, vec![1, 0]);
+    assert_eq!(levels(&[L, WS, S, L], Some(1)).1, vec![2, 1, 1, 2]);
+}
+
+#[test]
+fn explicit_embeddings_overrides_and_isolates() {
+    assert_eq!(levels(&[RLE, L, PDF], Some(0)).1[1], 2);
+    assert_eq!(levels(&[RLO, L, PDF], Some(0)).1[1], 1);
+    assert_eq!(levels(&[LRI, R, PDI, R], Some(1)).1, vec![1, 3, 1, 1]);
+    // FSI takes the direction of its first strong character.
+    assert_eq!(levels(&[FSI, R, PDI], Some(0)).1, vec![0, 1, 0]);
+    // Overflow: embeddings past level 125 are ignored.
+    let mut deep = vec![LRE; 70];
+    deep.push(L);
+    let resolved = levels(&deep, Some(0));
+    assert_eq!(*resolved.1.last().unwrap(), 124);
+}
+
+#[test]
+fn brackets_pair_by_n0() {
+    // From UAX #9's N0 examples: AB(CD[&ef]!)gh in an RTL paragraph.
+    let text = "\u{5D0}\u{5D1}(\u{5D2}\u{5D3}[&ef]!)gh";
+    assert_eq!(
+        line_levels(text, Some(1)),
+        vec![1, 1, 1, 1, 1, 1, 1, 2, 2, 1, 1, 1, 2, 2]
+    );
+    // Canonically equivalent brackets pair and take the L inside them;
+    // brackets that do not pair are neutrals between L and R.
+    let paired = line_levels("a\u{2329}b\u{3009}\u{5D0}", Some(1));
+    assert_eq!(paired, vec![2, 2, 2, 2, 1]);
+    let unpaired = line_levels("a[b)\u{5D0}", Some(1));
+    assert_eq!(unpaired, vec![2, 2, 2, 1, 1]);
+}
+
+#[test]
+fn reordering() {
+    assert_eq!(visual_order(&[0, 0, 1, 1, 0]), vec![0, 1, 3, 2, 4]);
+    assert_eq!(visual_order(&[1, 2, 2, 1]), vec![3, 1, 2, 0]);
+    let visual = |text: &str, level| Paragraph::new(text, level).visual_runs(text, 0..text.len());
+    let runs = visual("ab \u{5D0}\u{5D1} c", Some(0));
+    assert_eq!(runs, vec![(0..3, 0), (3..7, 1), (7..9, 0)]);
+    assert_eq!(visual("\u{5D0} ab", Some(1)), vec![(3..5, 2), (0..3, 1)]);
+}
+
+#[test]
+fn the_visual_order_is_what_the_reversals_of_l2_give() {
+    let mut random = random();
+    for _ in 0..5000 {
+        let (count, lowest, depth) = (random(12), random(4), 1 + random(6));
+        let levels: Vec<u8> = (0..count).map(|_| (lowest + random(depth)) as u8).collect();
+        // L2 as the rule states it.
+        let mut order: Vec<usize> = (0..levels.len()).collect();
+        for reversed in (1..=9).rev() {
+            for run in
+                order.chunk_by_mut(|&a, &b| (levels[a] >= reversed) == (levels[b] >= reversed))
+            {
+                if levels[run[0]] >= reversed {
+                    run.reverse();
+                }
+            }
+        }
+        assert_eq!(visual_order(&levels), order, "{levels:?}");
+        let mut items: Vec<(usize, u8)> = levels.iter().copied().enumerate().collect();
+        reorder(&mut items, |item| item.1);
+        assert!(items.iter().map(|item| item.0).eq(order), "{levels:?}");
+    }
+}
+
+#[test]
+fn paragraphs_split_after_separators() {
+    let text = "a\r\nb\u{2029}c";
+    let found: Vec<&str> = paragraphs(text).map(|range| &text[range]).collect();
+    assert_eq!(found, vec!["a\r\n", "b\u{2029}", "c"]);
+    assert_eq!(paragraphs("").count(), 0);
+}
+
+#[test]
+fn paragraphs_split_after_every_character_of_class_b() {
+    for c in '\0'..=char::MAX {
+        for text in [
+            format!("a{c}b"),
+            format!("{c}{}", "\u{2028}é".repeat(9)),
+            format!("{:32}{c}", "x"),
+        ] {
+            let mut separators = text
+                .char_indices()
+                .filter(|&(_, c)| props::get(c).bidi_class == B);
+            let end = separators
+                .next()
+                .map_or(text.len(), |(at, c)| at + c.len_utf8());
+            assert_eq!(paragraphs(&text).next(), Some(0..end), "{text:?}");
+        }
+    }
+}

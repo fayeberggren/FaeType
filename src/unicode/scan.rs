@@ -61,24 +61,7 @@ impl<'a, I: Copy + Into<usize>> Scan<'a, I> {
                     return Some(character);
                 }
             }
-            let mut rest = bytes.get(ahead.max(from)..)?;
-            while let Some(window) = rest.first_chunk() {
-                found = pairs::find(window, self.set.pairs);
-                if found != 0 {
-                    break;
-                }
-                rest = &rest[STEP..];
-            }
-            if found == 0 {
-                // The last bytes, fewer than a window.
-                if rest.is_ascii() {
-                    return None;
-                }
-                let mut window = [0; WINDOW];
-                window[..rest.len()].copy_from_slice(rest);
-                found = pairs::find(&window, self.set.pairs);
-            }
-            ahead = bytes.len() - rest.len() + STEP;
+            (ahead, found) = places(bytes, ahead.max(from), self.set.pairs)?;
         }
     }
 
@@ -127,6 +110,29 @@ impl<'a, I: Copy + Into<usize>> Scan<'a, I> {
             place: block << 6 | bit as usize,
         })
     }
+}
+
+/// The next [`STEP`] bytes of the UTF-8 `text` from `from` on where characters of
+/// `pairs` may start: the end of those bytes, and which they are, from the lowest bit
+/// on. `None` when there are no more. O(bytes up to there).
+#[inline]
+pub(super) fn places(text: &[u8], from: usize, pairs: &Pairs) -> Option<(usize, u32)> {
+    let mut rest = text.get(from..)?;
+    let mut found = 0;
+    while let Some(window) = rest.first_chunk() {
+        found = pairs::find(window, pairs);
+        if found != 0 {
+            break;
+        }
+        rest = &rest[STEP..];
+    }
+    if found == 0 && !rest.is_ascii() {
+        // The last bytes, fewer than a window.
+        let mut window = [0; WINDOW];
+        window[..rest.len()].copy_from_slice(rest);
+        found = pairs::find(&window, pairs);
+    }
+    (found != 0).then(|| (text.len() - rest.len() + STEP, found))
 }
 
 /// Whether `byte` is one of the 26 letters of ASCII from `letters` on. O(1).

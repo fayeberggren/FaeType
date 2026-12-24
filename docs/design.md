@@ -3529,12 +3529,12 @@ every conformance file.
 | `case` | Full case mapping and folding, with the special casing of Turkic languages and Lithuanian when a language is given | O(n) |
 | `segment` | Grapheme clusters (UAX #29, extended), words, and sentences, and line-break opportunities (UAX #14, tailored as below), by automata (below) | O(n) |
 | `complex` | Line breaking by dictionary for Thai, Lao, Khmer, and Myanmar (below) | O(n × 3) dictionary walks |
-| `bidi` | UAX #9: paragraph levels, isolates, bracket pairs, and line reordering (L1–L4) | O(n) per paragraph. Bracket pairing takes O(n) with a 63-entry stack |
+| `bidi` | UAX #9: paragraph levels, isolates, bracket pairs, and line reordering (L1–L4), in one pass (below) | O(n × d) per paragraph with isolates up to d deep, 125 at most. Bracket pairing keeps a 63-entry stack |
 
 **Properties.** Characters with the same values share a record of them:
 
 - General category, script, and script extensions
-- Bidi class, `Bidi_Mirroring_Glyph`, and `Bidi_Paired_Bracket` with its type
+- Bidi class and `Bidi_Mirroring_Glyph`, for a bracket also the one it pairs with
 - Joining type and group
 - The classes for line and grapheme breaks
 - `Default_Ignorable_Code_Point`, East Asian width, emoji properties, and
@@ -3542,9 +3542,9 @@ every conformance file.
 - Indic syllabic and positional categories
 - Canonical combining class, and whether a character has case
 
-**Classes.** A class is a byte that says all that segmentation asks about a
-character. There are 164. What each kind of boundary takes them for is a table of
-256 bytes, the columns of its automaton.
+**Classes.** A class is a byte that says all that segmentation and bidi ask about
+a character. There are 247. What one of the passes takes each for is a table of
+256 bytes: the column of its automaton, the bidi class, or the kind of bracket.
 
 One trie of three stages leads to a character's `Place`, which gives its class and
 its record. The stages part the code points where UTF-8 does, so
@@ -3552,8 +3552,12 @@ its record. The stages part the code points where UTF-8 does, so
 
 A pass over a text of your own can read each character's place once and give its
 class to several rules at a time, as `segment::flags` does for grapheme clusters
-and lines: `Automaton::step` takes the cell of one kind of boundary from character
-to character.
+and lines:
+
+- `Automaton::step` takes the cell of one kind of boundary from character to
+  character.
+- `Class::bidi` and `Class::bracket` give what UAX #9 asks.
+- `Class` is its number, by which you can keep a table of your own.
 
 **Normalisation.** Most characters stay as they are in a form. Two kinds may
 not: those that the form replaces, and those that may join the one before them,
@@ -3591,6 +3595,20 @@ the cell and the last place that waits. The four tables take 18 KiB.
 - No break falls before PO or after PR, the classes of signs such as % and $,
   when their East_Asian_Width is A, F, or W.
 - In Chinese or Japanese text a break may fall before U+301C and U+30A0.
+
+**Bidirectional text.** `bidi::Paragraph` holds the runs of one level, each by the
+byte where it ends, and none where all characters are at the paragraph's level. A
+paragraph at level 0 without characters written right to left, Arabic numbers, and
+explicit formatting is found by the same kind of set as in normalisation, and is
+not resolved.
+
+Else one pass resolves it. For each isolating run sequence it keeps what the text
+so far says to the rest: the last type, the last strong one, and where the
+characters start that wait for what follows. When it is known, they get their level
+at once. What follows is read ahead in two places: up to the first strong character
+of an isolate that takes its direction from it (FSI), and from an opening bracket to
+the one that closes it. `line_runs` gives a line's runs after L1, and `visual_runs`
+puts them in visual order.
 
 **Dictionaries.** Each language has a compressed tree of words (a trie) from
 the dictionary sources of ICU (International Components for Unicode). The

@@ -34,6 +34,7 @@ use crate::face::FaceInstance;
 use crate::lookup::Seed;
 use crate::shape::{ShapeCache, is_default_ignorable};
 use crate::tables::cmap::Variant;
+use crate::unicode::bidi;
 use crate::unicode::normalize::{self, Form};
 use crate::unicode::props::{self, GeneralCategory, GraphemeBreak, Script, VerticalOrientation};
 
@@ -319,10 +320,10 @@ impl<'a> Itemizer<'a> {
         *self.metrics.entry(key).or_insert_with(new)
     }
 
-    /// The items of the bidi paragraph `text` in `spans`, whose characters have
-    /// `levels` and which has the break `flags`: its grapheme clusters, each
-    /// whole at its first character's level and in its span, joined while they
-    /// keep one script, presentation, face, and on a vertical line
+    /// The items of the bidi paragraph `text` in `spans`, which has the levels of
+    /// `bidi` and the break `flags`: its grapheme clusters, each whole at its
+    /// first character's level and in its span, joined while they keep one
+    /// script, presentation, face, and on a vertical line
     /// [`orientation`] within a run of one level and of style spans that shape
     /// alike, between mandatory breaks, so no cluster holds one; and each tab
     /// alone, and each box, in its style's first face and the Common script. An
@@ -340,7 +341,7 @@ impl<'a> Itemizer<'a> {
         cache: &mut ShapeCache,
         text: &'a str,
         spans: &[Span],
-        levels: &[u8],
+        bidi: &bidi::Paragraph,
         flags: &[u8],
     ) -> Vec<Item> {
         let Itemizer {
@@ -363,13 +364,15 @@ impl<'a> Itemizer<'a> {
         // What is found for the clusters of the run's first span and a script.
         let mut key = (Arc::as_ptr(&styled.faces), script);
         let mut known = found.entry(key).or_default();
-        let mut chars = text.char_indices().zip(levels).peekable();
-        while let Some(((start, c), &level)) = chars.next() {
+        let mut levels = bidi.runs.iter().peekable();
+        let mut chars = text.char_indices().peekable();
+        while let Some((start, c)) = chars.next() {
+            while levels.next_if(|run| run.0 <= start).is_some() {}
+            let level = levels.peek().map_or(bidi.level, |run| run.1);
             script = own(c).unwrap_or(script);
             let cluster_script = script;
             let mut end = start + c.len_utf8();
-            while let Some(((at, c), _)) = chars.next_if(|((at, _), _)| flags[*at] & GRAPHEME == 0)
-            {
+            while let Some((at, c)) = chars.next_if(|&(at, _)| flags[at] & GRAPHEME == 0) {
                 script = own(c).unwrap_or(script);
                 end = at + c.len_utf8();
             }
@@ -469,12 +472,18 @@ mod tests {
     use crate::layout::tests::mapping;
     use crate::layout::{Faces, Style};
     use crate::test_fonts as text;
+    use crate::unicode::bidi::Paragraph;
 
     /// A span up to `end` in `faces`.
     fn span(end: usize, faces: &[&FaceInstance]) -> Span {
         let faces = faces.iter().map(|&face| face.clone()).collect();
         let styled = Styled::new(&Style::new(Faces::Chain(faces), 16.0), None);
         Span { end, styled }
+    }
+
+    /// The levels of a text whose characters are all at level 0, of any class.
+    fn level_0() -> Paragraph {
+        Paragraph::new("", Some(0))
     }
 
     /// The items of `text` at level 0, whose spans are `runs`, each a range
@@ -486,9 +495,9 @@ mod tests {
     ) -> Vec<(usize, Item, usize)> {
         let spans = runs.iter().map(|(range, faces)| span(range.end, faces));
         let spans: Vec<Span> = spans.collect();
-        let (levels, flags) = (vec![0; text.len()], flags(text, false));
+        let (bidi, flags) = (level_0(), flags(text, false));
         Itemizer::default()
-            .items(&mut ShapeCache::new(), text, &spans, &levels, &flags)
+            .items(&mut ShapeCache::new(), text, &spans, &bidi, &flags)
             .into_iter()
             .map(|item| {
                 let mut chain = runs[item.span].1.iter();
@@ -528,10 +537,10 @@ mod tests {
         let [mono, ..] = text::bundled();
         let mono = FaceInstance::new(mono, &[]);
         let found = |text: &str| -> Vec<(Range<usize>, bool)> {
-            let (levels, flags) = (vec![0; text.len()], flags(text, false));
+            let (bidi, flags) = (level_0(), flags(text, false));
             let spans = [span(text.len(), &[&mono])];
             let cache = &mut ShapeCache::new();
-            let items = Itemizer::new(true).items(cache, text, &spans, &levels, &flags);
+            let items = Itemizer::new(true).items(cache, text, &spans, &bidi, &flags);
             let items = items.into_iter();
             items
                 .map(|item| (item.range, item.orientation == Orientation::Upright))

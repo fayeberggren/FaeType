@@ -1110,16 +1110,15 @@ fn line_ends_take_their_levels_from_l1_for_the_line() {
         for direction in directions {
             let base = direction.map(|d| u8::from(d == Direction::RightToLeft));
             let bidi = Bidi::new(text, base);
-            let index = |at: usize| text[..at].chars().count();
             for step in 3..24 {
                 let layout = directed(text, step as f32 / 2.0, direction);
                 for line in layout.lines() {
-                    let first = index(line.range.start);
-                    let levels = bidi.line_levels(first..index(line.range.end));
+                    let levels = bidi.line_runs(text, line.range.clone());
                     for run in line.runs() {
                         for glyph in run.glyphs() {
-                            let want = levels[index(glyph.cluster) - first];
-                            assert_eq!(run.level, want, "{text:?} {direction:?} {step}");
+                            let want = levels.iter().find(|run| glyph.cluster < run.0);
+                            let level = want.map(|run| run.1);
+                            assert_eq!(Some(run.level), level, "{text:?} {direction:?} {step}");
                             checked += 1;
                         }
                     }

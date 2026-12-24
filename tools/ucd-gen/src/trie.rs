@@ -93,13 +93,13 @@ pub struct Set {
     words: Vec<u64>,
 }
 
-/// The set of the characters whose value `holds`, `values` being those of
-/// `trie`, whose blocks are of 64. O(code points).
-pub fn set(trie: &Trie, values: &[u16], holds: impl Fn(u16) -> bool) -> Set {
+/// The first bytes in UTF-8 of the characters past ASCII that a set `holds`, as
+/// `simd::pairs::Pairs` has them. O(code points).
+pub fn pairs(holds: impl Fn(u32) -> bool) -> [u8; 80] {
     let mut pairs = [0; 80];
     pairs[64..].fill(0xFF);
     for c in (0x80..CODE_POINTS as u32).filter_map(char::from_u32) {
-        if holds(values[c as usize]) {
+        if holds(c as u32) {
             let mut bytes = [0; 4];
             c.encode_utf8(&mut bytes);
             pairs[usize::from(bytes[0] - 0xC0)] |= 1 << (bytes[1] >> 3 & 7);
@@ -108,12 +108,18 @@ pub fn set(trie: &Trie, values: &[u16], holds: impl Fn(u16) -> bool) -> Set {
             }
         }
     }
+    pairs
+}
+
+/// The set of the characters whose value `holds`, `values` being those of
+/// `trie`, whose blocks are of 64. O(code points).
+pub fn set(trie: &Trie, values: &[u16], holds: impl Fn(u16) -> bool) -> Set {
     let word = |block: &[u16]| {
         let bits = block.iter().enumerate();
         bits.fold(0, |word, (at, &value)| word | u64::from(holds(value)) << at)
     };
     Set {
-        pairs,
+        pairs: pairs(|c| holds(values[c as usize])),
         words: trie.blocks.chunks(64).map(word).collect(),
     }
 }
@@ -130,7 +136,7 @@ pub fn sets(out: &mut String, what: &str, sets: &[Set]) {
 }
 
 /// An array of `values` as Rust source. O(values).
-fn hexadecimal<T: UpperHex>(values: &[T]) -> String {
+pub fn hexadecimal<T: UpperHex>(values: &[T]) -> String {
     let mut out = String::from("[\n");
     list(&mut out, values.iter().map(|value| format!("{value:#X}")));
     out + "]"

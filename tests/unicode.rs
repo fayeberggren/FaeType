@@ -7,13 +7,13 @@ mod common;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
 use std::process::ExitCode;
 use std::thread;
 
 use faetype::unicode::bidi::{self, Paragraph};
 use faetype::unicode::normalize::{self, Form};
-use faetype::unicode::props::BidiClass;
 use faetype::unicode::{case, props, segment};
 
 use common::number;
@@ -215,33 +215,32 @@ fn line_breaks(files: &[String]) -> Result<String, String> {
     ))
 }
 
-/// A bidi class by its short name. O(1).
-fn bidi_class(name: &str) -> Result<BidiClass, String> {
-    use BidiClass::*;
+/// A character of the bidi class `name`, no bracket. O(1).
+fn of_bidi_class(name: &str) -> Result<char, String> {
     Ok(match name {
-        "L" => L,
-        "R" => R,
-        "AL" => AL,
-        "EN" => EN,
-        "ES" => ES,
-        "ET" => ET,
-        "AN" => AN,
-        "CS" => CS,
-        "NSM" => NSM,
-        "BN" => BN,
-        "B" => B,
-        "S" => S,
-        "WS" => WS,
-        "ON" => ON,
-        "LRE" => LRE,
-        "LRO" => LRO,
-        "RLE" => RLE,
-        "RLO" => RLO,
-        "PDF" => PDF,
-        "LRI" => LRI,
-        "RLI" => RLI,
-        "FSI" => FSI,
-        "PDI" => PDI,
+        "L" => 'a',
+        "R" => '\u{5D0}',
+        "AL" => '\u{627}',
+        "EN" => '1',
+        "ES" => '+',
+        "ET" => '$',
+        "AN" => '\u{661}',
+        "CS" => ',',
+        "NSM" => '\u{300}',
+        "BN" => '\u{AD}',
+        "B" => '\u{2029}',
+        "S" => '\t',
+        "WS" => ' ',
+        "ON" => '!',
+        "LRE" => '\u{202A}',
+        "RLE" => '\u{202B}',
+        "PDF" => '\u{202C}',
+        "LRO" => '\u{202D}',
+        "RLO" => '\u{202E}',
+        "LRI" => '\u{2066}',
+        "RLI" => '\u{2067}',
+        "FSI" => '\u{2068}',
+        "PDI" => '\u{2069}',
         _ => return Err(format!("unknown bidi class {name}")),
     })
 }
@@ -259,11 +258,24 @@ fn expected_levels(text: &str) -> Result<Vec<Option<u8>>, String> {
         .collect()
 }
 
-/// Checks one paragraph against expected levels and the visual order of
+/// Checks `text`'s paragraph against expected levels and the visual order of
 /// the characters that keep a level, and that reordering is a permutation.
 /// O(n × levels).
-fn bidi_case(paragraph: &Paragraph, levels: &[Option<u8>], order: &[usize]) -> Result<(), String> {
-    let found = paragraph.line_levels(0..levels.len());
+fn bidi_case(
+    text: &str,
+    paragraph: &Paragraph,
+    levels: &[Option<u8>],
+    order: &[usize],
+) -> Result<(), String> {
+    // The characters that start in each run of bytes.
+    let characters = |run: Range<usize>| {
+        let first = text[..run.start].chars().count();
+        first..first + text[run].chars().count()
+    };
+    let mut found = Vec::new();
+    for (end, level) in paragraph.line_runs(text, 0..text.len()) {
+        found.resize(characters(0..end).end, level);
+    }
     let level_ok = levels
         .iter()
         .zip(&found)
@@ -284,13 +296,12 @@ fn bidi_case(paragraph: &Paragraph, levels: &[Option<u8>], order: &[usize]) -> R
     if kept != order {
         return Err(format!("order {kept:?}"));
     }
-    let runs = paragraph.visual_runs(0..levels.len());
+    let runs = paragraph.visual_runs(text, 0..text.len());
     let from_runs: Vec<usize> = runs
         .iter()
         .flat_map(|(run, level)| {
-            let run = run.clone();
             let reversed = level % 2 == 1;
-            let mut indices: Vec<usize> = run.collect();
+            let mut indices: Vec<usize> = characters(run.clone()).collect();
             if reversed {
                 indices.reverse();
             }
@@ -305,7 +316,8 @@ fn bidi_case(paragraph: &Paragraph, levels: &[Option<u8>], order: &[usize]) -> R
 }
 
 /// BidiTest.txt: each class sequence under each paragraph level its bitset
-/// names, auto, LTR, and RTL. O(file × levels).
+/// names, auto, LTR, and RTL, as a text of one character for each class.
+/// O(file × levels).
 fn bidi_classes(files: &[String]) -> Result<String, String> {
     let text = &files[0];
     let mut failures = Failures::default();
@@ -337,9 +349,9 @@ fn bidi_classes(files: &[String]) -> Result<String, String> {
         let (input, bitset) = data
             .split_once(';')
             .ok_or_else(|| format!("line {line_number}: no bitset"))?;
-        let classes: Vec<BidiClass> = input
+        let input: String = input
             .split_whitespace()
-            .map(bidi_class)
+            .map(of_bidi_class)
             .collect::<Result<_, _>>()?;
         let bitset: u8 = bitset
             .trim()
@@ -349,8 +361,8 @@ fn bidi_classes(files: &[String]) -> Result<String, String> {
             if bitset & bit == 0 {
                 continue;
             }
-            let paragraph = Paragraph::from_classes(&classes, level);
-            match bidi_case(&paragraph, &levels, &order) {
+            let paragraph = Paragraph::new(&input, level);
+            match bidi_case(&input, &paragraph, &levels, &order) {
                 Ok(()) => passed += 1,
                 Err(error) => failures.add(line_number, || format!("{data} at {level:?}: {error}")),
             }
@@ -385,7 +397,7 @@ fn bidi_characters(files: &[String]) -> Result<String, String> {
         let result = if paragraph.level.to_string() != paragraph_level.trim() {
             Err(format!("paragraph level {}", paragraph.level))
         } else {
-            bidi_case(&paragraph, &levels, &order)
+            bidi_case(&input, &paragraph, &levels, &order)
         };
         match result {
             Ok(()) => passed += 1,

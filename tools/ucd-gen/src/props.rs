@@ -144,7 +144,6 @@ const FIELDS: &[Field] = &[
     field("general_category", Kind::Enum(0), "General_Category."),
     field("script", Kind::Enum(1), "Script."),
     field("bidi_class", Kind::Enum(2), "Bidi_Class."),
-    field("bracket_type", Kind::Enum(3), "Bidi_Paired_Bracket_Type."),
     field("joining_type", Kind::Enum(4), "Joining_Type."),
     field("joining_group", Kind::Enum(5), "Joining_Group."),
     field("line_break", Kind::Enum(6), "Line_Break."),
@@ -205,15 +204,26 @@ const FIELDS: &[Field] = &[
     ),
 ];
 
-/// What the passes over a text take each class for: a table's name and the column of
-/// [`Columns`] that it has.
-const PASSES: [(&str, &str); 5] = [
-    ("GRAPHEME", "grapheme_class"),
-    ("WORD", "word_class"),
-    ("SENTENCE", "sentence_class"),
-    ("LINE", "line_class"),
+/// What the passes over a text take each class for: a table's name, the column of
+/// [`Columns`] that it has, and that one's place in [`ENUMS`]; without one it is a
+/// column of `segment`'s rules.
+const PASSES: [(&str, &str, Option<usize>); 7] = [
+    ("GRAPHEME", "grapheme_class", None),
+    ("WORD", "word_class", None),
+    ("SENTENCE", "sentence_class", None),
+    ("LINE", "line_class", None),
     // In Chinese and Japanese text.
-    ("LINE_CJ", "line_class_cj"),
+    ("LINE_CJ", "line_class_cj", None),
+    ("BIDI", "bidi_class", Some(2)),
+    ("BRACKET", "bracket_type", Some(3)),
+];
+
+/// The Bidi_Class values that can put a character of a paragraph at level 0 on a
+/// higher level: what is written right to left, Arabic numbers (I1), and what opens
+/// an embedding, override, or isolate (X2–X5c). Without them W7 makes every
+/// European number L, and all characters stay at level 0.
+const RAISING: [&str; 10] = [
+    "R", "AL", "AN", "LRE", "RLE", "LRO", "RLO", "LRI", "RLI", "FSI",
 ];
 
 /// The variant names of an enum, in `PropertyValueAliases.txt` order, for
@@ -402,7 +412,7 @@ pub fn generate(
     sets: &[Vec<u16>],
 ) -> Result<String, String> {
     let mut passes = Vec::new();
-    for (_, column) in PASSES {
+    for (_, column, _) in PASSES {
         let values = columns.get(column).cloned();
         passes.push(values.ok_or_else(|| format!("no column {column}"))?);
     }
@@ -414,13 +424,18 @@ pub fn generate(
         field_columns.push(column);
     }
 
-    // Each enum's variants are the values its fields hold; Script's also
-    // those of the Script_Extensions sets.
+    // Each enum's variants are the values its fields and passes hold; Script's
+    // also those of the Script_Extensions sets.
+    let fields = FIELDS.iter().map(|field| match field.kind {
+        Kind::Enum(of) => Some(of),
+        _ => None,
+    });
+    let enums: Vec<_> = fields.chain(PASSES.iter().map(|pass| pass.2)).collect();
     let mut variants_of = Vec::new();
     for (which, spec) in ENUMS.iter().enumerate() {
         let mut used = vec![false; ucd.values(spec.property)?.names.len()];
-        for (field, column) in FIELDS.iter().zip(&field_columns) {
-            if matches!(field.kind, Kind::Enum(of) if of == which) {
+        for (of, column) in enums.iter().zip(field_columns.iter().chain(&passes)) {
+            if *of == Some(which) {
                 for &value in column {
                     used[value as usize] = true;
                 }
@@ -585,21 +600,49 @@ pub fn generate(
     writeln!(out, "/// The class at each place.").unwrap();
     trie::array(&mut out, "CLASS", "u8", &leaf(|both| both.1));
 
-    for (at, (table, _)) in PASSES.iter().enumerate() {
+    for (at, &(table, _, of)) in PASSES.iter().enumerate() {
+        let value = |class: &Vec<i64>| match of {
+            Some(which) => {
+                let Variants { names, of_value } = &variants_of[which];
+                let variant = of_value[class[at] as usize].expect("used");
+                format!("{}::{}", ENUMS[which].rust, names[usize::from(variant)])
+            }
+            None => class[at].to_string(),
+        };
+        let (element, doc) = of.map_or(("u8", "The column of `segment`'s rules."), |which| {
+            (ENUMS[which].rust, ENUMS[which].doc)
+        });
         // Any byte has one, so that none needs a check.
-        let rest = repeat_n(&classes[0], 256 - classes.len());
-        let values = classes
-            .iter()
-            .chain(rest)
-            .map(|class| class[at].to_string());
+        let rest = repeat_n(value(&classes[0]), 256 - classes.len());
+        writeln!(out, "/// What each class has: {doc}").unwrap();
         writeln!(
             out,
-            "/// The column of `segment`'s rules that each class has."
+            "pub(in crate::unicode) static {table}: [{element}; 256] = ["
         )
         .unwrap();
-        writeln!(out, "pub(in crate::unicode) static {table}: [u8; 256] = [").unwrap();
-        trie::list(&mut out, values);
+        trie::list(&mut out, classes.iter().map(value).chain(rest));
         out.push_str("];\n\n");
     }
+
+    let bidi = PASSES.iter().position(|pass| pass.0 == "BIDI");
+    let bidi = &passes[bidi.expect("a pass")];
+    let mut raising = Vec::new();
+    for name in RAISING {
+        let value = ucd.values("bc")?.find(name);
+        raising.push(value.ok_or_else(|| format!("no Bidi_Class {name}"))? as i64);
+    }
+    let holds = |c: u32| raising.contains(&bidi[c as usize]);
+    writeln!(
+        out,
+        "/// The first bytes, as `simd::pairs::Pairs` has them, of the characters that can
+/// put one of a paragraph at level 0 on a higher level (UAX #9)."
+    )
+    .unwrap();
+    let pairs = trie::hexadecimal(&trie::pairs(holds));
+    writeln!(
+        out,
+        "pub(in crate::unicode) static RAISING: [u8; 80] = {pairs};"
+    )
+    .unwrap();
     Ok(out)
 }

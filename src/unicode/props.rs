@@ -1,6 +1,6 @@
-//! What each character is: its class, a byte that says all that segmentation asks,
-//! and its properties, a record that characters share. One trie of three stages
-//! leads to both (`docs/design.md`, Unicode).
+//! What each character is: its class, a byte that says all that segmentation and
+//! bidi ask, and its properties, a record that characters share. One trie of three
+//! stages leads to both (`docs/design.md`, Unicode).
 
 #[rustfmt::skip]
 #[path = "tables/props.rs"]
@@ -11,7 +11,7 @@ pub use data::{
     IndicPositionalCategory, IndicSyllabicCategory, JoiningGroup, JoiningType, LineBreak,
     Properties, Script, VerticalOrientation,
 };
-pub(super) use data::{GRAPHEME, LINE, LINE_CJ, SENTENCE, WORD};
+pub(super) use data::{GRAPHEME, LINE, LINE_CJ, RAISING, SENTENCE, WORD};
 
 impl GeneralCategory {
     /// Whether it is Mn, Mc or Me.
@@ -73,10 +73,24 @@ impl Place {
     }
 }
 
-/// A kind of character that the passes over a text tell apart: what each takes it
-/// for is a look in a table of 256 bytes.
+/// A kind of character that the passes over a text tell apart, by its number: what a
+/// pass takes it for is a look in a table of 256 bytes, so any number is one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Class(pub(super) u8);
+pub struct Class(pub u8);
+
+impl Class {
+    /// Bidi_Class. O(1).
+    #[inline(always)]
+    pub fn bidi(self) -> BidiClass {
+        data::BIDI[usize::from(self.0)]
+    }
+
+    /// Bidi_Paired_Bracket_Type. O(1).
+    #[inline(always)]
+    pub fn bracket(self) -> BracketType {
+        data::BRACKET[usize::from(self.0)]
+    }
+}
 
 /// The properties of `c`. O(1).
 pub fn get(c: char) -> &'static Properties {
@@ -102,21 +116,12 @@ pub(crate) fn syllable_class(c: char) -> u8 {
 }
 
 /// Bidi_Mirroring_Glyph: the character that mirrors `c`, if any (UAX #9,
-/// L4). O(1).
+/// L4); for a bracket also the one it pairs with (BD16), which the generator
+/// checks. O(1).
 pub fn mirror(c: char) -> Option<char> {
     match get(c).mirror {
         0 => None,
         delta => char::from_u32((c as i32 + delta) as u32),
-    }
-}
-
-/// Bidi_Paired_Bracket: the bracket that pairs with `c` when `c` is an
-/// opening or closing bracket (UAX #9, BD16), which the generator checks is
-/// always its mirror. O(1).
-pub fn paired_bracket(c: char) -> Option<char> {
-    match get(c).bracket_type {
-        BracketType::None => None,
-        BracketType::Open | BracketType::Close => mirror(c),
     }
 }
 
@@ -217,11 +222,10 @@ mod tests {
         assert_eq!(mirror('\u{2215}'), Some('\u{29F5}'));
         assert_eq!(mirror('a'), None);
         assert_eq!(mirror('\u{2211}'), None);
-        assert_eq!(paired_bracket('['), Some(']'));
-        assert_eq!(get('[').bracket_type, BracketType::Open);
-        assert_eq!(get(']').bracket_type, BracketType::Close);
-        assert_eq!(paired_bracket('\u{2329}'), Some('\u{232A}'));
-        assert_eq!(paired_bracket('<'), None);
-        assert_eq!(mirror('<'), Some('>'));
+        let bracket = |c| Place::of(c).class().bracket();
+        assert_eq!((mirror('['), bracket('[')), (Some(']'), BracketType::Open));
+        assert_eq!((mirror(']'), bracket(']')), (Some('['), BracketType::Close));
+        assert_eq!((mirror('<'), bracket('<')), (Some('>'), BracketType::None));
+        assert_eq!(mirror('\u{2329}'), Some('\u{232A}'));
     }
 }

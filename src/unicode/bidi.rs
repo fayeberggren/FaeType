@@ -3,14 +3,20 @@
 //! weak and neutral types with bracket pairs (W1–W7, N0–N2), implicit
 //! levels (I1, I2), and line reordering (L1, L2).
 //!
+//! One pass over the text gives its runs of one level. A `Sequence` is what
+//! the text so far says to the rest of its isolating run sequence: the last few
+//! types, and where the characters start whose level waits for what follows.
+//!
 //! Lines reorder as runs of one level, which keeps each run's marks after
 //! their bases, so L3 needs no step; L4's mirrored glyphs come from
 //! [`props::mirror`] for characters at odd levels.
 
 use std::ops::Range;
 
-use super::normalize;
-use super::props::{self, BidiClass, BracketType};
+use super::props::{self, BidiClass, BracketType, Class, Place};
+use super::{normalize, scan};
+use crate::simd::pairs::STEP;
+use BidiClass::*;
 
 /// The deepest embedding level (BD2).
 pub const MAX_DEPTH: u8 = 125;
@@ -21,31 +27,50 @@ const BRACKET_STACK: usize = 63;
 /// The byte ranges of `text`'s paragraphs (P1): each ends after a
 /// paragraph separator, CR LF counting as one. O(n).
 pub fn paragraphs(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
-    let separator = |c| props::get(c).bidi_class == BidiClass::B;
     let mut start = 0;
     std::iter::from_fn(move || {
-        let paragraph = text[start..].split_inclusive(separator).next()?;
-        let mut end = start + paragraph.len();
-        if paragraph.ends_with('\r') && text[end..].starts_with('\n') {
-            end += 1;
-        }
+        let rest = text
+            .as_bytes()
+            .get(start..)
+            .filter(|rest| !rest.is_empty())?;
+        let end = start + separator_end(rest);
         Some(std::mem::replace(&mut start, end)..end)
     })
 }
 
-/// A bracket's identity for BD16: its opening bracket's code point under
-/// canonical equivalence, so U+2329 pairs with U+3009 too.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Bracket {
-    None,
-    Open(char),
-    Close(char),
-}
-
-/// A bracket's canonical equivalent: U+3008 and U+3009 for U+2329 and
-/// U+232A, the only brackets that decompose. O(1).
-fn canonical(c: char) -> char {
-    normalize::decompose_once(c).map_or(c, |(equivalent, _)| equivalent)
+/// Where the first paragraph separator of the UTF-8 `text` ends, or the text.
+/// O(bytes up to there).
+fn separator_end(text: &[u8]) -> usize {
+    const WIDTH: usize = 32;
+    // The controls of ASCII but the tab, U+0085, and U+2029.
+    let may_start = |first: u8, second: u8, third: u8| {
+        (first < 0x20) & (first != b'\t')
+            | (first == 0xC2) & (second == 0x85)
+            | (first == 0xE2) & (second == 0x80) & (third == 0xA9)
+    };
+    let mut at = 0;
+    while at < text.len() {
+        let mut last = [0xFF; WIDTH + 2];
+        let window = text[at..].first_chunk().unwrap_or_else(|| {
+            last[..text.len() - at].copy_from_slice(&text[at..]);
+            &last
+        });
+        let places = || window.iter().zip(&window[1..]).zip(&window[2..]);
+        if places().fold(false, |any, ((&a, &b), &c)| any | may_start(a, b, c)) {
+            for (place, ((&first, &second), &third)) in places().enumerate() {
+                let length = match first {
+                    b'\r' if second == b'\n' => 2,
+                    b'\n' | b'\r' | 0x1C..=0x1E => 1,
+                    0xC2 if second == 0x85 => 2,
+                    0xE2 if may_start(first, second, third) => 3,
+                    _ => continue,
+                };
+                return at + place + length;
+            }
+        }
+        at += WIDTH;
+    }
+    text.len()
 }
 
 /// One paragraph's resolved levels.
@@ -53,23 +78,13 @@ fn canonical(c: char) -> char {
 pub struct Paragraph {
     /// The paragraph embedding level.
     pub level: u8,
-    /// Each character's level. A character X9 removes (an embedding,
-    /// override, pop, or BN) takes the level of the character before it,
-    /// or the paragraph level at the start.
-    pub levels: Vec<u8>,
-    /// Each character's original class, for L1.
-    classes: Vec<BidiClass>,
-}
-
-/// The strong direction a type counts as in N0 and N1 after the weak rules:
-/// R for numbers too. O(1).
-fn strong(class: BidiClass) -> Option<BidiClass> {
-    use BidiClass::*;
-    match class {
-        L => Some(L),
-        R | EN | AN => Some(R),
-        _ => None,
-    }
+    /// Its runs of characters of one level, each by the byte where it ends; none
+    /// where all characters are at the paragraph's. A character X9 removes (an
+    /// embedding, override, pop, or BN) has the level of the character before it,
+    /// or the paragraph's at the start.
+    pub runs: Vec<(usize, u8)>,
+    /// Where its segment and paragraph separators end, for L1, if it has runs.
+    separators: Vec<usize>,
 }
 
 /// Whether L1 resets a character of this class to the paragraph level at
@@ -77,53 +92,291 @@ fn strong(class: BidiClass) -> Option<BidiClass> {
 /// isolate formatters, the characters X9 removes (UAX #9, section 5.2),
 /// and segment and paragraph separators. O(1).
 pub fn resets_at_line_end(class: BidiClass) -> bool {
-    use BidiClass::*;
-    matches!(class, WS | FSI | LRI | RLI | PDI | S | B) || removed(class)
+    matches!(
+        class,
+        WS | FSI | LRI | RLI | PDI | S | B | RLE | LRE | RLO | LRO | PDF | BN
+    )
 }
 
-/// Whether X9 removes a character of this class.
-fn removed(class: BidiClass) -> bool {
-    use BidiClass::*;
-    matches!(class, RLE | LRE | RLO | LRO | PDF | BN)
-}
-
-/// Whether a character of this class can put one of a paragraph at level 0
-/// on a higher level: those written right to left, Arabic numbers (I1), and
-/// what opens an embedding, override, or isolate (X2–X5c). Without them W7
-/// makes every European number L, and all characters stay at level 0. O(1).
-fn raises(class: BidiClass) -> bool {
-    use BidiClass::*;
-    matches!(class, R | AL | AN | LRE | RLE | LRO | RLO) || isolate_initiator(class)
-}
-
-fn isolate_initiator(class: BidiClass) -> bool {
-    matches!(class, BidiClass::LRI | BidiClass::RLI | BidiClass::FSI)
-}
-
-/// The direction of a level: L when even, R when odd.
-fn direction(level: u8) -> BidiClass {
-    if level.is_multiple_of(2) {
-        BidiClass::L
-    } else {
-        BidiClass::R
+/// Whether a character of `text` can put one of a paragraph at level 0 on a higher
+/// level: one written right to left, an Arabic number (I1), or what opens an
+/// embedding, override, or isolate (X2–X5c). Without them W7 makes every European
+/// number L, and all characters stay at level 0. O(n).
+fn raises(text: &str) -> bool {
+    let text = text.as_bytes();
+    let mut from = 0;
+    while let Some((end, found)) = scan::places(text, from, &props::RAISING) {
+        let starts = (0..STEP).filter(|at| found >> at & 1 != 0);
+        let mut places = starts.filter_map(|at| Place::read(text, end - STEP + at));
+        let raises = |class| matches!(class, R | AL | AN | LRE | RLE | LRO | RLO | LRI | RLI | FSI);
+        if places.any(|(place, _)| raises(place.class().bidi())) {
+            return true;
+        }
+        from = end;
     }
+    false
 }
 
-/// The level of the first strong character of `classes[range]`, skipping
-/// isolates, by P2 and P3: 1 for R or AL, else 0. O(range length).
-fn first_strong_level(classes: &[BidiClass], range: Range<usize>, matching: &[usize]) -> u8 {
-    use BidiClass::*;
-    let mut index = range.start;
-    while index < range.end {
-        match classes[index] {
-            L => return 0,
-            R | AL => return 1,
-            LRI | RLI | FSI => index = matching[index],
+/// The direction of a level: L when even, R when odd. O(1).
+fn direction(level: u8) -> BidiClass {
+    if level.is_multiple_of(2) { L } else { R }
+}
+
+/// The level of the first strong character of `text`, or of the isolate in it whose
+/// content starts at the byte `isolate`, by P2 and P3: 1 for R or AL, else 0.
+/// O(bytes up to it).
+fn first_strong_level(text: &str, isolate: Option<usize>) -> u8 {
+    let (mut at, mut isolates) = (isolate.unwrap_or(0), 0);
+    while let Some((place, next)) = Place::read(text.as_bytes(), at) {
+        match place.class().bidi() {
+            B => return 0,
+            LRI | RLI | FSI => isolates += 1,
+            PDI if isolates > 0 => isolates -= 1,
+            PDI if isolate.is_some() => return 0,
+            L if isolates == 0 => return 0,
+            R | AL if isolates == 0 => return 1,
             _ => {}
         }
-        index += 1;
+        at = next;
     }
     0
+}
+
+impl Paragraph {
+    /// Resolves `text` as one paragraph at `level` (0 or 1), or at the
+    /// level P2 and P3 find when `None`. O(n × d) for n bytes and isolates up to d
+    /// deep, d being [`MAX_DEPTH`] at most: the text is read again inside each
+    /// isolate for its first strong character and from an opening bracket on for its
+    /// pair.
+    pub fn new(text: &str, level: Option<u8>) -> Paragraph {
+        if level != Some(1) && !raises(text) {
+            return Paragraph {
+                level: 0,
+                runs: Vec::new(),
+                separators: Vec::new(),
+            };
+        }
+        let level = level.unwrap_or_else(|| first_strong_level(text, None));
+        let mut resolver = Resolver {
+            text,
+            level,
+            explicit: Explicit::new(level),
+            sequence: Sequence::new(level, direction(level)),
+            suspended: Vec::new(),
+            starts: None,
+            runs: Runs::new(level),
+            separators: Vec::new(),
+        };
+        // The type of the character before, if one more of it changes nothing, and a
+        // space behind a letter: another letter of its type puts both at its level.
+        let (mut before, mut space) = (None, None);
+        let mut at = 0;
+        while let Some((place, next)) = Place::read(text.as_bytes(), at) {
+            let (class, own) = (place.class(), place.class().bidi());
+            if before == Some(own) {
+                space = None;
+            } else if own == WS && matches!(before, Some(L | R | AL)) {
+                space = space.or(Some((class, at, next)));
+            } else {
+                if let Some((class, at, next)) = space.take() {
+                    resolver.take(class, at, next);
+                }
+                resolver.take(class, at, next);
+                before =
+                    Some(own).filter(|own| matches!(own, L | R | AL | EN | AN | NSM | WS | BN));
+            }
+            at = next;
+        }
+        if let Some((class, at, next)) = space {
+            resolver.take(class, at, next);
+        }
+        resolver.end_all();
+        Paragraph {
+            level,
+            runs: resolver.runs.finish(text.len(), level),
+            separators: resolver.separators,
+        }
+    }
+
+    /// The runs of one level of the bytes `line` of `text`, the paragraph, each by
+    /// its end, after L1 resets separators and the whitespace before them and at the
+    /// line's end to the paragraph level. O(bytes of what is reset, and runs, in the
+    /// line, + log of those in the paragraph).
+    pub fn line_runs(&self, text: &str, line: Range<usize>) -> Vec<(usize, u8)> {
+        if self.runs.is_empty() {
+            let whole = (!line.is_empty()).then_some((line.end, self.level));
+            return whole.into_iter().collect();
+        }
+        let mut found: Vec<(usize, u8)> = Vec::new();
+        let mut put = |end: usize, level: u8| match found.last_mut() {
+            Some(run) if run.1 == level => run.0 = end,
+            _ => found.push((end, level)),
+        };
+        let first = |ends: &[usize]| ends.partition_point(|&end| end <= line.start);
+        let separators = &self.separators[first(&self.separators)..];
+        let separators = separators.iter().copied().take_while(|&end| end < line.end);
+        let mut at = line.start;
+        let after = self.runs.partition_point(|run| run.0 <= at);
+        let mut runs = self.runs[after..].iter().copied().peekable();
+        for end in separators.chain([line.end]) {
+            let resets = |c| resets_at_line_end(props::get(c).bidi_class);
+            let reset = at + text[at..end].trim_end_matches(resets).len();
+            while at < reset {
+                let (own, level) = runs.peek().copied().unwrap_or((reset, self.level));
+                at = own.min(reset);
+                put(at, level);
+                runs.next_if(|run| run.0 <= at);
+            }
+            if at < end {
+                put(end, self.level);
+                at = end;
+                while runs.next_if(|run| run.0 <= at).is_some() {}
+            }
+        }
+        found
+    }
+
+    /// The runs of one level in the bytes `line` of `text`, the paragraph, with their
+    /// levels, in visual order from left to right (L1, L2). O(line length).
+    pub fn visual_runs(&self, text: &str, line: Range<usize>) -> Vec<(Range<usize>, u8)> {
+        let mut start = line.start;
+        let runs = self.line_runs(text, line).into_iter();
+        let mut runs: Vec<_> = runs
+            .map(|(end, level)| (std::mem::replace(&mut start, end)..end, level))
+            .collect();
+        reorder(&mut runs, |run| run.1);
+        runs
+    }
+}
+
+/// The pass over a paragraph at `level`, as far as it has read `text`.
+struct Resolver<'a> {
+    text: &'a str,
+    level: u8,
+    explicit: Explicit,
+    /// The isolating run sequence of the last character, and those that go on behind an
+    /// isolate, each with the number of embeddings around it.
+    sequence: Sequence,
+    suspended: Vec<(usize, Sequence)>,
+    /// That number, if the last character starts an isolate.
+    starts: Option<usize>,
+    runs: Runs,
+    separators: Vec<usize>,
+}
+
+impl Resolver<'_> {
+    /// Takes in the character of `class` from the byte `at` to `next`. O(1), but for
+    /// an FSI as [`first_strong_level`], for a bracket as [`Sequence::open`], and for
+    /// the sequences and runs that wait, each ended once.
+    #[inline(never)]
+    fn take(&mut self, class: Class, at: usize, next: usize) {
+        let own = class.bidi();
+        if let S | B = own {
+            self.separators.push(next);
+        }
+        if own == B {
+            // X8: it ends them all.
+            self.end_all();
+        }
+        let outside = self.explicit.around.len();
+        let Some((level, taken)) = self.explicit.take(own, self.text, next) else {
+            return;
+        };
+        let inside = self.explicit.around.len();
+        // X10: a level's run ends the sequence, unless an isolate starts there, behind
+        // which the sequence goes on.
+        if own == PDI
+            && let Some((_, outer)) = self.suspended.pop_if(|outer| outer.0 == inside)
+        {
+            std::mem::replace(&mut self.sequence, outer).end(level, &mut self.runs);
+        } else if level != self.sequence.level {
+            let start = direction(level.max(self.sequence.level));
+            let mut outer = std::mem::replace(&mut self.sequence, Sequence::new(level, start));
+            if let Some(around) = self.starts {
+                outer.suspend(&mut self.runs);
+                self.suspended.push((around, outer));
+            } else {
+                outer.end(level, &mut self.runs);
+            }
+        }
+        self.starts = (inside > outside).then_some(outside);
+        let bracket = match taken {
+            ON => class.bracket(),
+            _ => BracketType::None,
+        };
+        let (sequence, runs) = (&mut self.sequence, &mut self.runs);
+        match bracket {
+            BracketType::None => sequence.take(taken, at, runs),
+            BracketType::Open => sequence.open(self.text, at, &self.explicit, runs),
+            BracketType::Close => sequence.close(at, runs),
+        }
+    }
+
+    /// The paragraph ends, and another may start. O(sequences that go on behind an isolate).
+    fn end_all(&mut self) {
+        let new = Sequence::new(self.level, direction(self.level));
+        let last = std::mem::replace(&mut self.sequence, new);
+        last.end(self.level, &mut self.runs);
+        for (_, sequence) in self.suspended.drain(..) {
+            sequence.end(self.level, &mut self.runs);
+        }
+        self.starts = None;
+    }
+}
+
+/// The runs of one level of a text's start, each by its end.
+struct Runs {
+    ended: Vec<(usize, u8)>,
+    /// Where the last one starts, and its level.
+    start: usize,
+    level: u8,
+}
+
+/// The level of a run whose sequence goes on behind an isolate, which decides it.
+const OPEN: u8 = u8::MAX;
+
+impl Runs {
+    fn new(level: u8) -> Runs {
+        Runs {
+            ended: Vec::new(),
+            start: 0,
+            level,
+        }
+    }
+
+    /// The characters from `at` on are at `level`. O(1).
+    #[inline]
+    fn mark(&mut self, at: usize, level: u8) {
+        if level != self.level {
+            self.start_run(at, level);
+        }
+    }
+
+    /// O(1).
+    fn start_run(&mut self, at: usize, level: u8) {
+        if at > self.start {
+            self.ended.push((at, self.level));
+        }
+        (self.start, self.level) = (at, level);
+    }
+
+    /// The runs of a text that ends at `end`, none where all are at `level`.
+    /// O(runs).
+    fn finish(mut self, end: usize, level: u8) -> Vec<(usize, u8)> {
+        if self.ended.is_empty() && self.level == level {
+            return self.ended;
+        }
+        self.start_run(end, level);
+        // Those that were open may be as the ones beside them.
+        self.ended.dedup_by(|next, run| {
+            let same = next.1 == run.1;
+            if same {
+                run.0 = next.0;
+            }
+            same
+        });
+        self.ended
+    }
 }
 
 /// An entry of the directional status stack (X1).
@@ -134,122 +387,378 @@ struct Status {
     isolate: bool,
 }
 
-impl Paragraph {
-    /// Resolves `text` as one paragraph at `level` (0 or 1), or at the
-    /// level P2 and P3 find when `None`. O(n).
-    pub fn new(text: &str, level: Option<u8>) -> Paragraph {
-        let mut classes = Vec::with_capacity(text.len());
-        classes.extend(text.chars().map(|c| props::get(c).bidi_class));
-        if level != Some(1) && !classes.iter().any(|&class| raises(class)) {
-            return Paragraph {
-                level: 0,
-                levels: vec![0; classes.len()],
-                classes,
-            };
+/// X1–X8, as far as the text has been read.
+#[derive(Clone)]
+struct Explicit {
+    /// The innermost embedding or isolate, or the paragraph, and those around it.
+    inner: Status,
+    around: Vec<Status>,
+    /// How many of them are isolates, and how many isolates and embeddings inside are
+    /// too deep to be among them.
+    isolates: usize,
+    deep_isolates: usize,
+    deep_embeddings: usize,
+}
+
+impl Explicit {
+    fn new(level: u8) -> Explicit {
+        Explicit {
+            inner: Status {
+                level,
+                override_class: None,
+                isolate: false,
+            },
+            around: Vec::new(),
+            isolates: 0,
+            deep_isolates: 0,
+            deep_embeddings: 0,
         }
-        let bracket = |c| match props::get(c).bracket_type {
-            BracketType::None => Bracket::None,
-            BracketType::Open => Bracket::Open(canonical(c)),
-            BracketType::Close => Bracket::Close(canonical(
-                props::paired_bracket(c).expect("a closing bracket's pair"),
-            )),
-        };
-        let brackets: Vec<Bracket> = text.chars().map(bracket).collect();
-        Paragraph::resolve(classes, &brackets, level)
     }
 
-    /// Resolves a paragraph given only its characters' classes, with no
-    /// brackets to pair, as `BidiTest.txt` states its cases. O(n).
-    pub fn from_classes(classes: &[BidiClass], level: Option<u8>) -> Paragraph {
-        Paragraph::resolve(classes.to_vec(), &vec![Bracket::None; classes.len()], level)
+    /// Takes in a character of `class`, behind which `text` goes on at `next`: its
+    /// level and its class, an override's under one; `None` if X9 removes it. O(1),
+    /// but for an FSI as [`first_strong_level`].
+    #[inline(always)]
+    fn take(&mut self, class: BidiClass, text: &str, next: usize) -> Option<(u8, BidiClass)> {
+        match class {
+            L | R | AL | EN | ES | ET | AN | CS | NSM | S | WS | ON => Some(self.own(class)),
+            _ => self.take_format(class, text, next),
+        }
     }
 
-    /// The rules up to I2. O(n).
-    fn resolve(original: Vec<BidiClass>, brackets: &[Bracket], level: Option<u8>) -> Paragraph {
-        let n = original.len();
-        // BD9: each isolate initiator's matching PDI and each PDI's matching
-        // initiator, or n.
-        let mut matching = vec![n; n];
-        let mut open = Vec::new();
-        for (index, &class) in original.iter().enumerate() {
-            if isolate_initiator(class) {
-                open.push(index);
-            } else if class == BidiClass::PDI {
-                if let Some(initiator) = open.pop() {
-                    matching[initiator] = index;
-                    matching[index] = initiator;
+    /// The level and class of a character of `class` that lies in the innermost one.
+    /// O(1).
+    #[inline(always)]
+    fn own(&self, class: BidiClass) -> (u8, BidiClass) {
+        let status = &self.inner;
+        (status.level, status.override_class.unwrap_or(class))
+    }
+
+    /// [`Explicit::take`], for the classes that end or start one, and BN.
+    fn take_format(
+        &mut self,
+        class: BidiClass,
+        text: &str,
+        next: usize,
+    ) -> Option<(u8, BidiClass)> {
+        // What ends an embedding or isolate lies outside it.
+        match class {
+            PDI if self.deep_isolates > 0 => self.deep_isolates -= 1,
+            PDI if self.isolates > 0 => {
+                (self.isolates, self.deep_embeddings) = (self.isolates - 1, 0);
+                while let Some(outer) = self.around.pop() {
+                    if std::mem::replace(&mut self.inner, outer).isolate {
+                        break;
+                    }
                 }
-            } else if class == BidiClass::B {
-                open.clear();
+            }
+            PDF if self.deep_isolates > 0 => {}
+            PDF if self.deep_embeddings > 0 => self.deep_embeddings -= 1,
+            PDF if !self.inner.isolate => self.inner = self.around.pop().unwrap_or(self.inner),
+            // X8: a paragraph separator ends them all.
+            B => *self = Explicit::new(self.around.first().unwrap_or(&self.inner).level),
+            _ => {}
+        }
+        let own = self.own(class);
+        let level = own.0;
+        let fits = level < MAX_DEPTH && self.deep_isolates == 0 && self.deep_embeddings == 0;
+        // What starts one lies outside it too.
+        let (side, override_class) = match class {
+            LRE | LRI => (L, None),
+            RLE | RLI => (R, None),
+            LRO => (L, Some(L)),
+            RLO => (R, Some(R)),
+            // Where neither side fits, neither is asked for: else each of many isolates
+            // in one another would read all the text behind it.
+            FSI if !fits => (R, None),
+            FSI => (direction(first_strong_level(text, Some(next))), None),
+            PDF | BN => return None,
+            _ => return Some(own),
+        };
+        // The least level above that is of its side.
+        let level = match side {
+            R => (level + 1) | 1,
+            _ => (level + 2) & !1,
+        };
+        let isolate = matches!(class, LRI | RLI | FSI);
+        if fits && level <= MAX_DEPTH {
+            self.around.push(self.inner);
+            self.isolates += usize::from(isolate);
+            self.inner = Status {
+                level,
+                override_class,
+                isolate,
+            };
+        } else if isolate {
+            self.deep_isolates += 1;
+        } else if self.deep_isolates == 0 {
+            self.deep_embeddings += 1;
+        }
+        isolate.then_some(own)
+    }
+}
+
+/// An isolating run sequence (BD13), as far as the text has been read.
+struct Sequence {
+    level: u8,
+    /// The last L, R, or AL, which numbers go by (W2, W7).
+    strong: BidiClass,
+    /// The type of the last character, which marks take (W1); BN for a bracket that N0
+    /// gave a direction, which they follow.
+    last: BidiClass,
+    /// The direction before the characters that wait (N1), and where those start.
+    before: BidiClass,
+    waiting: Option<usize>,
+    /// Where the last of them start that a number after them takes, and its type:
+    /// terminators (W5), or one separator behind a number (W4).
+    tail: Option<(usize, BidiClass)>,
+    /// The runs of those that wait since before an isolate.
+    open_runs: Vec<usize>,
+    /// The next bracket pairs, as [`pairs`] finds them, and up to where those are all.
+    pairs: std::vec::IntoIter<Pair>,
+    known: usize,
+    /// The closing brackets whose opening ones N0 gave a direction, and that.
+    closing: Vec<(usize, BidiClass)>,
+}
+
+impl Sequence {
+    /// One at `level` behind a character of the direction `start` (sos).
+    fn new(level: u8, start: BidiClass) -> Sequence {
+        Sequence {
+            level,
+            strong: start,
+            last: start,
+            before: start,
+            waiting: None,
+            tail: None,
+            open_runs: Vec::new(),
+            pairs: Default::default(),
+            known: 0,
+            closing: Vec::new(),
+        }
+    }
+
+    /// The level of a character of `direction` (I1, I2). O(1).
+    fn level_of(&self, side: BidiClass) -> u8 {
+        self.level + u8::from(direction(self.level) != side)
+    }
+
+    /// Takes in the character at `at`, of `class`, by W1–W7 and N1–I2. O(1), but for
+    /// the runs left open, each closed once.
+    #[inline]
+    fn take(&mut self, class: BidiClass, at: usize, runs: &mut Runs) {
+        let class = match class {
+            NSM => self.last,
+            EN if self.strong == AL => AN,
+            class => class,
+        };
+        let previous = std::mem::replace(&mut self.last, class);
+        match class {
+            BN => {}
+            L | R | AL => {
+                self.strong = class;
+                self.direct(if class == L { L } else { R }, at, runs);
+            }
+            EN | AN => {
+                let tail = self.tail.filter(|&(_, number)| number == class);
+                let from = tail.map_or(at, |(from, _)| from);
+                if class == EN && self.strong == L {
+                    self.direct(L, from, runs);
+                } else {
+                    self.settle(R, from, runs);
+                    runs.mark(from, (self.level + 2) & !1);
+                }
+            }
+            ET if matches!(previous, EN | ET) => {}
+            ET => self.wait(at, Some((at, EN))),
+            ES | CS if previous == EN => self.wait(at, Some((at, EN))),
+            CS if previous == AN => self.wait(at, Some((at, AN))),
+            _ => {
+                self.last = ON;
+                self.wait(at, None);
             }
         }
-        let paragraph_level =
-            level.unwrap_or_else(|| first_strong_level(&original, 0..n, &matching));
+    }
 
-        let (classes, embedding) = explicit(&original, &matching, paragraph_level);
-        let context = Context {
-            original: &original,
-            classes: &classes,
-            embedding: &embedding,
-            brackets,
-            matching: &matching,
-            paragraph_level,
+    /// The character at `at` waits for what follows, as a `tail` or as a neutral. O(1).
+    fn wait(&mut self, at: usize, tail: Option<(usize, BidiClass)>) {
+        self.waiting.get_or_insert(at);
+        self.tail = tail;
+    }
+
+    /// From `at` on there are characters of the direction `side`. O(1), as above.
+    #[inline]
+    fn direct(&mut self, side: BidiClass, at: usize, runs: &mut Runs) {
+        self.settle(side, at, runs);
+        runs.mark(at, self.level_of(side));
+    }
+
+    /// The neutrals that wait before `at`, where `side` follows, take it if it is
+    /// before them too, else the embedding direction (N1, N2). O(1), as above.
+    #[inline]
+    fn settle(&mut self, side: BidiClass, at: usize, runs: &mut Runs) {
+        let level = match self.before == side {
+            true => self.level_of(side),
+            false => self.level,
         };
-        let mut levels = embedding.clone();
-        // The embedding level of the last character X9 keeps.
-        let mut before = None;
-        let mut sequence = Vec::with_capacity(n);
-        for index in 0..n {
-            if removed(original[index]) {
-                let previous = index.checked_sub(1).map(|previous| levels[previous]);
-                levels[index] = previous.unwrap_or(paragraph_level);
+        if let Some(from) = self.waiting.take()
+            && from < at
+        {
+            runs.mark(from, level);
+        }
+        while let Some(run) = self.open_runs.pop() {
+            runs.ended[run].1 = level;
+        }
+        (self.before, self.tail) = (side, None);
+    }
+
+    /// It ends where `after` is the level of what follows (eos). O(1), as above.
+    fn end(mut self, after: u8, runs: &mut Runs) {
+        self.settle(direction(self.level.max(after)), usize::MAX, runs);
+    }
+
+    /// An isolate's content starts, behind which it goes on. O(1).
+    fn suspend(&mut self, runs: &mut Runs) {
+        self.tail = None;
+        if let Some(from) = self.waiting.take() {
+            runs.start_run(from, OPEN);
+            self.open_runs.push(runs.ended.len());
+        }
+    }
+
+    /// Takes in the opening bracket at `at` in `text` (N0), where `explicit` holds.
+    /// O(1), but for [`pairs`].
+    fn open(&mut self, text: &str, at: usize, explicit: &Explicit, runs: &mut Runs) {
+        if at >= self.known {
+            let (pairs, known) = pairs(text, at, explicit, self.strong);
+            (self.pairs, self.known) = (pairs.into_iter(), known);
+        }
+        match self.pairs.next() {
+            Some(Pair {
+                close: Some(close),
+                embeds,
+                ..
+            }) => {
+                let side = match embeds {
+                    true => direction(self.level),
+                    false => self.before,
+                };
+                self.closing.push((close, side));
+                self.last = BN;
+                self.direct(side, at, runs);
+            }
+            _ => self.take(ON, at, runs),
+        }
+    }
+
+    /// Takes in the closing bracket at `at` (N0). O(1), as above.
+    fn close(&mut self, at: usize, runs: &mut Runs) {
+        match self.closing.pop_if(|(close, _)| *close == at) {
+            Some((_, side)) => {
+                self.last = BN;
+                self.direct(side, at, runs);
+            }
+            None => self.take(ON, at, runs),
+        }
+    }
+}
+
+/// An opening bracket and the one that closes it, if a strong type lies between
+/// them, one of the embedding direction if it `embeds`.
+struct Pair {
+    open: usize,
+    close: Option<usize>,
+    embeds: bool,
+}
+
+/// The bracket pairs (BD16) from the opening bracket at `at` in `text`, where
+/// `explicit` holds and `strong` is the last L, R, or AL, to the one that closes it,
+/// else to the end of its isolating run sequence, by their opening brackets; and up to
+/// where those are all. O(bytes up to there), a closing bracket searching the at most
+/// 63 open ones.
+fn pairs(
+    text: &str,
+    mut at: usize,
+    explicit: &Explicit,
+    mut strong: BidiClass,
+) -> (Vec<Pair>, usize) {
+    let mut explicit = explicit.clone();
+    let level = explicit.inner.level;
+    let mut pairs: Vec<Pair> = Vec::new();
+    // The brackets still open, each with its place in `pairs`.
+    let mut stack: Vec<(char, usize)> = Vec::new();
+    // Where the last strong type is, and the last of the embedding direction.
+    let (mut last_strong, mut last_embedding) = (0, 0);
+    // How deep in isolates of the sequence it is.
+    let mut isolates = 0;
+    while let Some((place, next)) = Place::read(text.as_bytes(), at) {
+        let start = std::mem::replace(&mut at, next);
+        let class = place.class().bidi();
+        if isolates > 0 {
+            match class {
+                LRI | RLI | FSI => isolates += 1,
+                PDI => isolates -= 1,
+                _ => {}
+            }
+            if isolates > 0 {
                 continue;
             }
-            // X10: an isolating run sequence starts with each level run but
-            // those a PDI joins to its initiator's.
-            let joined = original[index] == BidiClass::PDI && matching[index] < n;
-            if before != Some(embedding[index]) && !joined {
-                let before = before.unwrap_or(paragraph_level);
-                resolve_sequence(&context, index, before, &mut sequence, &mut levels);
+        }
+        let outside = explicit.around.len();
+        let Some((own, class)) = explicit.take(class, text, next) else {
+            continue;
+        };
+        if own != level {
+            break;
+        }
+        isolates = usize::from(explicit.around.len() > outside);
+        let side = match class {
+            L | R | AL => {
+                strong = class;
+                if class == L { L } else { R }
             }
-            before = Some(embedding[index]);
-        }
-        Paragraph {
-            level: paragraph_level,
-            levels,
-            classes: original,
-        }
-    }
-
-    /// The levels of the characters in `line`, by character index, after
-    /// L1 resets separators and the whitespace before them and at the line's
-    /// end to the paragraph level. O(line length).
-    pub fn line_levels(&self, line: Range<usize>) -> Vec<u8> {
-        let mut levels = self.levels[line.clone()].to_vec();
-        // Whether all up to the next separator or the line's end reset.
-        let mut trailing = true;
-        for (level, &class) in levels.iter_mut().zip(&self.classes[line]).rev() {
-            let separator = matches!(class, BidiClass::S | BidiClass::B);
-            trailing = separator || trailing && resets_at_line_end(class);
-            if trailing {
-                *level = self.level;
+            EN if strong == L => L,
+            EN | AN => R,
+            ON => {
+                let c = text[start..].chars().next().unwrap_or_default();
+                // Canonically equivalent brackets pair: U+3008 and U+3009 with U+2329
+                // and U+232A, the only ones that decompose.
+                let key = |c| normalize::decompose_once(c).map_or(c, |(equivalent, _)| equivalent);
+                match place.class().bracket() {
+                    BracketType::Open if stack.len() == BRACKET_STACK => break,
+                    BracketType::Open => {
+                        stack.push((key(c), pairs.len()));
+                        pairs.push(Pair {
+                            open: start,
+                            close: None,
+                            embeds: false,
+                        });
+                    }
+                    BracketType::Close => {
+                        let opening = props::mirror(c).map(key);
+                        let depth = stack.iter().rposition(|&(open, _)| Some(open) == opening);
+                        if let Some(depth) = depth {
+                            let pair = &mut pairs[stack[depth].1];
+                            pair.close = (last_strong > pair.open).then_some(start);
+                            pair.embeds = last_embedding > pair.open;
+                            stack.truncate(depth);
+                            if depth == 0 {
+                                return (pairs, next);
+                            }
+                        }
+                    }
+                    BracketType::None => {}
+                }
+                continue;
             }
+            _ => continue,
+        };
+        last_strong = start;
+        if side == direction(level) {
+            last_embedding = start;
         }
-        levels
     }
-
-    /// The runs of one level in `line`, as character ranges with their
-    /// levels, in visual order from left to right (L1, L2). O(line length).
-    pub fn visual_runs(&self, line: Range<usize>) -> Vec<(Range<usize>, u8)> {
-        let mut start = line.start;
-        let mut runs = Vec::new();
-        for run in self.line_levels(line).chunk_by(|a, b| a == b) {
-            runs.push((start..start + run.len(), run[0]));
-            start += run.len();
-        }
-        reorder(&mut runs, |run| run.1);
-        runs
-    }
+    (pairs, usize::MAX)
 }
 
 /// Reorders `items`, in logical order with the levels `level` gives, into
@@ -339,452 +848,7 @@ pub fn visual_order(levels: &[u8]) -> Vec<usize> {
     Vec::new()
 }
 
-/// X1–X8: each character's class, an override's under one, and its level,
-/// both without meaning for the characters X9 removes. O(n).
-fn explicit(
-    original: &[BidiClass],
-    matching: &[usize],
-    paragraph_level: u8,
-) -> (Vec<BidiClass>, Vec<u8>) {
-    use BidiClass::*;
-    let n = original.len();
-    let (mut classes, mut levels) = (original.to_vec(), vec![paragraph_level; n]);
-    let paragraph = Status {
-        level: paragraph_level,
-        override_class: None,
-        isolate: false,
-    };
-    // The innermost embedding or isolate, or the paragraph, and those around
-    // it.
-    let (mut inner, mut around) = (paragraph, Vec::new());
-    let (mut overflow_isolates, mut overflow_embeddings) = (0usize, 0usize);
-    for (index, &class) in original.iter().enumerate() {
-        // What ends an embedding or isolate lies outside it.
-        match class {
-            PDI if overflow_isolates > 0 => overflow_isolates -= 1,
-            PDI if matching[index] < n => {
-                overflow_embeddings = 0;
-                let mut ended = false;
-                while !ended {
-                    ended = inner.isolate;
-                    inner = around.pop().expect("what is around the isolate");
-                }
-            }
-            PDF if overflow_isolates > 0 => {}
-            PDF if overflow_embeddings > 0 => overflow_embeddings -= 1,
-            PDF if !inner.isolate => inner = around.pop().unwrap_or(inner),
-            // X8: a paragraph separator ends them all.
-            B => {
-                (inner, overflow_isolates, overflow_embeddings) = (paragraph, 0, 0);
-                around.clear();
-            }
-            _ => {}
-        }
-        levels[index] = inner.level;
-        if let Some(class) = inner.override_class {
-            classes[index] = class;
-        }
-        // What starts one lies outside it too.
-        let (side, override_class) = match class {
-            LRE | LRI => (L, None),
-            RLE | RLI => (R, None),
-            LRO => (L, Some(L)),
-            RLO => (R, Some(R)),
-            FSI => {
-                let inside = index + 1..matching[index];
-                (
-                    direction(first_strong_level(original, inside, matching)),
-                    None,
-                )
-            }
-            _ => continue,
-        };
-        // The least level above that is of its side.
-        let level = match side {
-            R => (inner.level + 1) | 1,
-            _ => (inner.level + 2) & !1,
-        };
-        let isolate = isolate_initiator(class);
-        if level <= MAX_DEPTH && overflow_isolates == 0 && overflow_embeddings == 0 {
-            around.push(inner);
-            inner = Status {
-                level,
-                override_class,
-                isolate,
-            };
-        } else if isolate {
-            overflow_isolates += 1;
-        } else if overflow_isolates == 0 {
-            overflow_embeddings += 1;
-        }
-    }
-    (classes, levels)
-}
-
-/// What every isolating run sequence of a paragraph reads.
-struct Context<'a> {
-    /// The characters' classes before the X rules.
-    original: &'a [BidiClass],
-    /// The classes and levels X1–X8 give.
-    classes: &'a [BidiClass],
-    embedding: &'a [u8],
-    brackets: &'a [Bracket],
-    /// Each isolate initiator's matching PDI and each PDI's matching
-    /// initiator, or the paragraph's length.
-    matching: &'a [usize],
-    paragraph_level: u8,
-}
-
-/// X10–I2 for the isolating run sequence from `first` on, the level `before`
-/// it. O(length of the sequence and of the gaps X9 leaves after its
-/// characters).
-fn resolve_sequence(
-    context: &Context,
-    first: usize,
-    before: u8,
-    sequence: &mut Vec<usize>,
-    levels: &mut [u8],
-) {
-    use BidiClass::*;
-    let Context {
-        original,
-        classes,
-        embedding,
-        brackets,
-        matching,
-        paragraph_level,
-    } = *context;
-    let n = classes.len();
-    let level = embedding[first];
-    // BD13: it goes on with the next character of its level, else from an
-    // isolate initiator to its PDI. The level after it is the paragraph's at
-    // the end of the text and where no PDI matches.
-    sequence.clear();
-    sequence.push(first);
-    let mut last = first;
-    let after = loop {
-        let next = (last + 1..n).find(|&next| !removed(original[next]));
-        let initiator = isolate_initiator(original[last]);
-        last = match next {
-            Some(next) if embedding[next] == level => next,
-            _ if initiator && matching[last] < n => matching[last],
-            Some(next) if !initiator => break embedding[next],
-            _ => break paragraph_level,
-        };
-        sequence.push(last);
-    };
-    let (sos, eos) = (direction(level.max(before)), direction(level.max(after)));
-    let mut types: Vec<BidiClass> = sequence.iter().map(|&index| classes[index]).collect();
-
-    // W1: marks take the type before them, or ON after an isolate formatter.
-    // W2, W3: European numbers after Arabic letters are Arabic; AL is R.
-    let (mut previous, mut last_strong) = (sos, sos);
-    for class in &mut types {
-        if *class == NSM {
-            let formatter = isolate_initiator(previous) || previous == PDI;
-            *class = if formatter { ON } else { previous };
-        }
-        previous = *class;
-        match *class {
-            L | R => last_strong = *class,
-            AL => (last_strong, *class) = (AL, R),
-            EN if last_strong == AL => *class = AN,
-            _ => {}
-        }
-    }
-    // W4: one separator between numbers of a kind joins them.
-    for i in 1..types.len().saturating_sub(1) {
-        let (previous, next) = (types[i - 1], types[i + 1]);
-        types[i] = match (previous, types[i], next) {
-            (EN, ES | CS, EN) => EN,
-            (AN, CS, AN) => AN,
-            (_, class, _) => class,
-        };
-    }
-    // W5: terminators beside European numbers become them.
-    let terminator = |class| class == ET;
-    fill_between(&mut types, (sos, eos), terminator, |before, after| {
-        if before == EN || after == EN { EN } else { ET }
-    });
-    // W6, W7: remaining separators and terminators are neutral; European
-    // numbers after L are L.
-    let mut last_strong = sos;
-    for class in &mut types {
-        match *class {
-            ES | ET | CS => *class = ON,
-            L | R => last_strong = *class,
-            EN if last_strong == L => *class = L,
-            _ => {}
-        }
-    }
-
-    pair_brackets(sequence, &mut types, original, brackets, level, sos);
-
-    // N1, N2: neutrals between strong types of one direction take it, and
-    // others the embedding direction.
-    let neutral = |class| strong(class).is_none();
-    fill_between(&mut types, (sos, eos), neutral, |before, after| {
-        let before = strong(before);
-        let agree = before.filter(|_| before == strong(after));
-        agree.unwrap_or(direction(level))
-    });
-
-    // I1, I2.
-    for (&index, &class) in sequence.iter().zip(&types) {
-        levels[index] += match (level % 2, class) {
-            (0, R) => 1,
-            (0, AN | EN) => 2,
-            (1, L | EN | AN) => 1,
-            _ => 0,
-        };
-    }
-}
-
-/// Gives each longest stretch of `types` that are `inside` the type `fill`
-/// gives for the types before and after it, `ends` beside the first and the
-/// last. O(types).
-fn fill_between(
-    types: &mut [BidiClass],
-    ends: (BidiClass, BidiClass),
-    inside: impl Fn(BidiClass) -> bool,
-    fill: impl Fn(BidiClass, BidiClass) -> BidiClass,
-) {
-    let mut end = 0;
-    while let Some(skipped) = types[end..].iter().position(|&class| inside(class)) {
-        let start = end + skipped;
-        let stretch = types[start..].iter().take_while(|&&class| inside(class));
-        end = start + stretch.count();
-        let before = start.checked_sub(1).map_or(ends.0, |last| types[last]);
-        let after = types.get(end).copied().unwrap_or(ends.1);
-        types[start..end].fill(fill(before, after));
-    }
-}
-
-/// N0: pairs brackets (BD16) and resolves each pair in order of its
-/// opening bracket. O(length), a closing bracket searching the at most 63
-/// open ones.
-fn pair_brackets(
-    sequence: &[usize],
-    types: &mut [BidiClass],
-    original: &[BidiClass],
-    brackets: &[Bracket],
-    level: u8,
-    sos: BidiClass,
-) {
-    /// An opening bracket, by position, and what closes it.
-    struct Pair {
-        open: usize,
-        /// Its closing bracket, once found with a strong type between them.
-        close: Option<usize>,
-        /// Whether one between them is of the embedding direction.
-        embeds: bool,
-    }
-    let embedding = direction(level);
-    // In order of their opening brackets. Pairs nest, and N0 rewrites only a
-    // pair's brackets and the marks after them, so the inside of a pair is as
-    // W7 left it when the pair resolves.
-    let mut pairs: Vec<Pair> = Vec::new();
-    // The brackets still open, each with its place in `pairs`.
-    let mut stack: Vec<(char, usize)> = Vec::new();
-    // The last position of a strong type, and of one of the embedding
-    // direction.
-    let (mut last_strong, mut last_embedding) = (0, 0);
-    for (position, &index) in sequence.iter().enumerate() {
-        match strong(types[position]) {
-            Some(class) if class == embedding => {
-                (last_strong, last_embedding) = (position, position)
-            }
-            Some(_) => last_strong = position,
-            None => {}
-        }
-        if types[position] != BidiClass::ON {
-            continue;
-        }
-        match brackets[index] {
-            Bracket::Open(_) if stack.len() == BRACKET_STACK => break,
-            Bracket::Open(key) => {
-                stack.push((key, pairs.len()));
-                pairs.push(Pair {
-                    open: position,
-                    close: None,
-                    embeds: false,
-                });
-            }
-            Bracket::Close(key) => {
-                if let Some(depth) = stack.iter().rposition(|&(open, _)| open == key) {
-                    let pair = &mut pairs[stack[depth].1];
-                    pair.close = (last_strong > pair.open).then_some(position);
-                    pair.embeds = last_embedding > pair.open;
-                    stack.truncate(depth);
-                }
-            }
-            Bracket::None => {}
-        }
-    }
-
-    // The strong type before each opening bracket, found by one cursor:
-    // N0 rewrites only positions at or after the latest opening bracket.
-    let (mut before, mut cursor) = (sos, 0);
-    for pair in pairs {
-        let Some(close) = pair.close else { continue };
-        for &class in &types[cursor..pair.open] {
-            before = strong(class).unwrap_or(before);
-        }
-        cursor = pair.open;
-        let class = if pair.embeds { embedding } else { before };
-        for bracket in [pair.open, close] {
-            // Marks that followed the bracket before W1 follow its type.
-            let after = sequence[bracket + 1..].iter();
-            let marks = after.take_while(|&&index| original[index] == BidiClass::NSM);
-            let end = bracket + 1 + marks.count();
-            types[bracket..end].fill(class);
-        }
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use BidiClass::*;
-
-    fn levels(classes: &[BidiClass], level: Option<u8>) -> (u8, Vec<u8>) {
-        let paragraph = Paragraph::from_classes(classes, level);
-        let line = paragraph.line_levels(0..classes.len());
-        (paragraph.level, line)
-    }
-
-    #[test]
-    fn paragraph_level_follows_the_first_strong_character() {
-        assert_eq!(levels(&[ON, R, L], None).0, 1);
-        assert_eq!(levels(&[ON, AL], None).0, 1);
-        assert_eq!(levels(&[EN, L, R], None).0, 0);
-        assert_eq!(levels(&[ON], None).0, 0);
-        // P2 skips isolates.
-        assert_eq!(levels(&[RLI, R, PDI, L], None).0, 0);
-        assert_eq!(levels(&[R, L], Some(0)).0, 0);
-    }
-
-    #[test]
-    fn classes_that_raise_no_level_leave_every_character_at_0() {
-        let flat = [L, EN, ES, ET, CS, NSM, BN, B, S, WS, ON, PDF, PDI];
-        assert!(!flat.into_iter().any(raises));
-        // Every text of up to four such classes.
-        let mut texts: Vec<Vec<BidiClass>> = vec![Vec::new()];
-        for from in [0, 1, 14, 183] {
-            let last = texts[from..].iter();
-            let longer: Vec<_> = last
-                .flat_map(|text| flat.map(|class| [&text[..], &[class]].concat()))
-                .collect();
-            texts.extend(longer);
-        }
-        assert_eq!(texts.len(), 30_941);
-        for text in texts {
-            for level in [None, Some(0)] {
-                let paragraph = Paragraph::from_classes(&text, level);
-                assert_eq!(paragraph.level, 0, "{text:?}");
-                assert!(paragraph.levels.iter().all(|&level| level == 0), "{text:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn weak_types() {
-        // W2: AL EN → AL AN; W1: R NSM → R R.
-        assert_eq!(levels(&[AL, EN], Some(0)).1, vec![1, 2]);
-        assert_eq!(levels(&[R, NSM], Some(0)).1, vec![1, 1]);
-        // W4: EN CS EN stays one number; W5: ET EN → EN EN.
-        assert_eq!(levels(&[R, EN, CS, EN], Some(0)).1, vec![1, 2, 2, 2]);
-        assert_eq!(levels(&[R, ET, EN], Some(0)).1, vec![1, 2, 2]);
-        // W7: EN after L is L.
-        assert_eq!(levels(&[L, EN], Some(1)).1, vec![2, 2]);
-    }
-
-    #[test]
-    fn neutrals_and_trailing_whitespace() {
-        // N1: a neutral between R and R is R; N2: between L and R it takes
-        // the embedding direction.
-        assert_eq!(levels(&[R, ON, R], Some(0)).1, vec![1, 1, 1]);
-        assert_eq!(levels(&[L, ON, R], Some(0)).1, vec![0, 0, 1]);
-        // L1: trailing whitespace returns to the paragraph level.
-        assert_eq!(levels(&[R, WS], Some(0)).1, vec![1, 0]);
-        assert_eq!(levels(&[L, WS, S, L], Some(1)).1, vec![2, 1, 1, 2]);
-    }
-
-    #[test]
-    fn explicit_embeddings_overrides_and_isolates() {
-        assert_eq!(levels(&[RLE, L, PDF], Some(0)).1[1], 2);
-        assert_eq!(levels(&[RLO, L, PDF], Some(0)).1[1], 1);
-        assert_eq!(levels(&[LRI, R, PDI, R], Some(1)).1, vec![1, 3, 1, 1]);
-        // FSI takes the direction of its first strong character.
-        assert_eq!(levels(&[FSI, R, PDI], Some(0)).1, vec![0, 1, 0]);
-        // Overflow: embeddings past level 125 are ignored.
-        let mut deep = vec![LRE; 70];
-        deep.push(L);
-        let resolved = levels(&deep, Some(0));
-        assert_eq!(*resolved.1.last().unwrap(), 124);
-    }
-
-    #[test]
-    fn brackets_pair_by_n0() {
-        // From UAX #9's N0 examples: AB(CD[&ef]!)gh in an RTL paragraph.
-        let text = "\u{5D0}\u{5D1}(\u{5D2}\u{5D3}[&ef]!)gh";
-        let paragraph = Paragraph::new(text, Some(1));
-        assert_eq!(
-            paragraph.line_levels(0..text.chars().count()),
-            vec![1, 1, 1, 1, 1, 1, 1, 2, 2, 1, 1, 1, 2, 2]
-        );
-        // Canonically equivalent brackets pair and take the L inside them;
-        // brackets that do not pair are neutrals between L and R.
-        let paired = Paragraph::new("a\u{2329}b\u{3009}\u{5D0}", Some(1));
-        assert_eq!(paired.line_levels(0..5), vec![2, 2, 2, 2, 1]);
-        let unpaired = Paragraph::new("a[b)\u{5D0}", Some(1));
-        assert_eq!(unpaired.line_levels(0..5), vec![2, 2, 2, 1, 1]);
-    }
-
-    #[test]
-    fn reordering() {
-        assert_eq!(visual_order(&[0, 0, 1, 1, 0]), vec![0, 1, 3, 2, 4]);
-        assert_eq!(visual_order(&[1, 2, 2, 1]), vec![3, 1, 2, 0]);
-        let paragraph = Paragraph::new("ab \u{5D0}\u{5D1} c", Some(0));
-        let runs = paragraph.visual_runs(0..7);
-        assert_eq!(runs, vec![(0..3, 0), (3..5, 1), (5..7, 0)]);
-        let paragraph = Paragraph::new("\u{5D0} ab", Some(1));
-        assert_eq!(paragraph.visual_runs(0..4), vec![(2..4, 2), (0..2, 1)]);
-    }
-
-    #[test]
-    fn the_visual_order_is_what_the_reversals_of_l2_give() {
-        let mut state = 1u32;
-        let mut random = |n: u32| {
-            state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
-            (state >> 16) % n
-        };
-        for _ in 0..5000 {
-            let (count, lowest, depth) = (random(12), random(4), 1 + random(6));
-            let levels: Vec<u8> = (0..count).map(|_| (lowest + random(depth)) as u8).collect();
-            // L2 as the rule states it.
-            let mut order: Vec<usize> = (0..levels.len()).collect();
-            for reversed in (1..=9).rev() {
-                for run in
-                    order.chunk_by_mut(|&a, &b| (levels[a] >= reversed) == (levels[b] >= reversed))
-                {
-                    if levels[run[0]] >= reversed {
-                        run.reverse();
-                    }
-                }
-            }
-            assert_eq!(visual_order(&levels), order, "{levels:?}");
-            let mut items: Vec<(usize, u8)> = levels.iter().copied().enumerate().collect();
-            reorder(&mut items, |item| item.1);
-            assert!(items.iter().map(|item| item.0).eq(order), "{levels:?}");
-        }
-    }
-
-    #[test]
-    fn paragraphs_split_after_separators() {
-        let text = "a\r\nb\u{2029}c";
-        let found: Vec<&str> = paragraphs(text).map(|range| &text[range]).collect();
-        assert_eq!(found, vec!["a\r\n", "b\u{2029}", "c"]);
-        assert_eq!(paragraphs("").count(), 0);
-    }
-}
+mod model;
+#[cfg(test)]
+mod tests;
