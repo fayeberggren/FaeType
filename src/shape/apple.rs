@@ -390,14 +390,20 @@ impl<'a> Values<'a> {
     }
 
     /// The glyphs of a unit, where the value of the first one stands, and how far
-    /// from it that of the next.
+    /// from it that of the next, or `None` for a segment of format 4 that is not
+    /// there (X16). O(1).
     #[inline(always)]
     fn unit(&self, unit: usize) -> Option<(RangeInclusive<usize>, usize, usize)> {
         let at = self.start + unit * self.size;
         let field = |number: usize| Some(usize::from(word(self.table, at + 2 * number)?));
         Some(match self.format {
             2 => (field(1)?..=field(0)?, at + 4, 0),
-            4 => (field(1)?..=field(0)?, field(2)?, 2),
+            4 => {
+                let (last, first, at) = (field(0)?, field(1)?, field(2)?);
+                let bytes = 2 * (last + 1).checked_sub(first)?;
+                self.table.get(at..)?.get(..bytes)?;
+                (first..=last, at, 2)
+            }
             6 => (field(0)?..=field(0)?, at + 2, 0),
             _ => {
                 let glyph = usize::from(self.first) + unit;
@@ -406,18 +412,16 @@ impl<'a> Values<'a> {
         })
     }
 
-    /// The glyphs whose value has each of the first two of its `bits`, if all
-    /// that it holds lies in the table and each segment of format 4 is the right
-    /// way round (X16). O(units + glyphs of format 4).
+    /// The glyphs whose value has each of the first two of its `bits`, unless the
+    /// work is spent. O(units + glyphs of format 4).
     fn check(&self, work: &Work, bits: impl Fn(u16) -> u8) -> Option<Sieves> {
         let mut sieves = Sieves::default();
         work.charge(self.start + self.units * self.size)
             .then_some(())?;
         for unit in 0..self.units {
-            let (glyphs, at, step) = self.unit(unit)?;
-            if self.format == 4 && glyphs.is_empty() {
-                return None;
-            }
+            let Some((glyphs, at, step)) = self.unit(unit) else {
+                continue;
+            };
             // 256 glyphs of one value fill a sieve.
             let most = if step == 0 { 256 } else { usize::MAX };
             for (number, glyph) in glyphs.take(most).enumerate() {
@@ -1917,8 +1921,6 @@ mod tests {
         for table in [
             &[0, 10, 11][..],
             &[2, 4, 1, 0, 0, 0, 5, 50],
-            &[4, 6, 1, 0, 0, 0, 5, 6, 18, 50, 60],
-            &[4, 6, 1, 0, 0, 0, 6, 5, 18, 50],
             &[6, 2, 1, 0, 0, 0, 5, 50],
             &[6, 4, 2, 0, 0, 0, 5, 50],
             &[8, 5, 2, 50],
@@ -1930,6 +1932,15 @@ mod tests {
             let values = Values::read(&data, 3);
             let sound = values.and_then(|values| values.check(&Work::of_check(0), |_| 0));
             assert!(sound.is_none(), "{table:?}");
+        }
+        // X16: a segment that is turned, or has only one of its values, gives none.
+        // The one behind it counts, for a check as for a step.
+        for (last, first) in [(5, 6), (6, 5)] {
+            let data = words([4, 6, 2, 0, 0, 0, last, first, 24, 9, 9, 24, 90]);
+            let values = Values::read(&data, 128).unwrap();
+            let [sieve, _] = values.check(&Work::of_check(0), |_| 1).unwrap();
+            let given = [5, 6, 9].map(|glyph| (sieve.may_hold(glyph), values.get(glyph)));
+            assert_eq!(given, [(false, None), (false, None), (true, Some(90))]);
         }
     }
 
