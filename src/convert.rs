@@ -961,6 +961,21 @@ mod tests {
     }
 
     #[test]
+    fn a_way_to_a_point_alone_draws_nothing() {
+        // The matrix slants, so the outlines are drawn anew.
+        let mut parts = boxes(entry(&[0.001, 0.0, 0.0002, 0.001, 0.0, 0.0], MATRIX));
+        // rmoveto twice, a box by rlineto, rmoveto and endchar.
+        let away = [n(10), n(20), vec![21]].concat();
+        let lines = [[50, 0], [0, 50], [-50, 0]].as_flattened();
+        let lines: Vec<u8> = lines.iter().flat_map(|&by| n(by)).chain([5]).collect();
+        parts.charstrings[1] = [&away[..], &away, &lines, &away, &[14]].concat();
+        for to in [Outlines::TrueType, Outlines::Cff] {
+            let made = convert(&parts.write(), to).unwrap();
+            assert_eq!(boxes_of(&made.data)[1].2.len(), 4);
+        }
+    }
+
+    #[test]
     fn instructions_beside_cff_outlines_go() {
         let there = convert(REGULAR, Outlines::Cff).unwrap();
         let mut face = read(&there.data).remove(0);

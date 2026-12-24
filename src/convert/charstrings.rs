@@ -421,7 +421,7 @@ impl Charstrings {
         let still: Vec<bool> = all.map(|(step, varied)| *step == 0 && !varied).collect();
         let mut segments: Vec<Range<usize>> = Vec::with_capacity(verbs.len());
         let mut at = 2;
-        for verb in &verbs[1..] {
+        for verb in verbs.iter().skip(1) {
             let steps = at..at + 2 * verb.points();
             at = steps.end;
             if still[steps.clone()].contains(&false) {
