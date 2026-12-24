@@ -21,7 +21,6 @@
 mod cache;
 mod chains;
 mod config;
-pub(crate) mod map;
 mod matching;
 mod record;
 mod rules;
@@ -49,8 +48,20 @@ pub use scan::WalkStats;
 pub use watch::Watcher;
 
 use crate::face::Face;
+use crate::map::Mapping;
 use scan::Index;
 use watch::Watches;
+
+/// The directory whose fonts are mapped.
+const PACKAGE_MANAGED: &str = "/usr/share/";
+
+/// Whether the font at `path` may be mapped rather than read: it lies, its
+/// links followed, in a package-managed directory, on a target that maps
+/// files. O(path length) plus the kernel's work.
+fn package_managed(path: &Path) -> bool {
+    cfg!(target_pointer_width = "64")
+        && fs::canonicalize(path).is_ok_and(|real| real.starts_with(PACKAGE_MANAGED))
+}
 
 /// A face of a [`FontCollection`]: an index into [`FontCollection::faces`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -502,8 +513,8 @@ impl FontCollection {
         if !unchanged {
             return Err(CHANGED);
         }
-        let bytes: Shared = if self.options.map_installed && map::package_managed(path) {
-            Arc::new(map::Mapping::open(path).map_err(|_| CHANGED)?)
+        let bytes: Shared = if self.options.map_installed && package_managed(path) {
+            Arc::new(Mapping::open(path).map_err(|_| CHANGED)?)
         } else {
             Arc::new(fs::read(path).map_err(|_| CHANGED)?)
         };

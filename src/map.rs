@@ -1,11 +1,10 @@
 //! Read-only file mappings (`docs/design.md`, Discovery and Shared
 //! cache): faces in the font directories under `/usr/share`, which only the
 //! package manager writes, are mapped rather than read, unless
-//! [`Options::map_installed`](super::Options::map_installed) says no, so
-//! their pages stay shared with the page cache and every other process
-//! mapping them, and only the pages a face touches take memory; strike
-//! files of the [shared cache](crate::shared) are mapped shared, so every
-//! process that maps one holds its pages once.
+//! [`Options::map_installed`] says no, so their pages stay shared with the
+//! page cache and every other process mapping them, and only the pages a face
+//! touches take memory; strike files of the [shared cache](crate::shared) are
+//! mapped shared, so every process that maps one holds its pages once.
 //!
 //! The standard library has no memory mapping, so this module declares the
 //! C library's `mmap` and `munmap`. A read-only mapping of a file that is
@@ -16,6 +15,8 @@
 //! ones are mapped; strike files are mapped because sharing their pages is
 //! the shared cache's purpose, and their writers only rename them into
 //! place (`docs/design.md`, Shared cache, Trust).
+//!
+//! [`Options::map_installed`]: crate::discovery::Options::map_installed
 
 use std::ffi::{c_int, c_long, c_void};
 use std::fs::File;
@@ -40,9 +41,6 @@ unsafe extern "C" {
 const PROT_READ: c_int = 1;
 const MAP_SHARED: c_int = 1;
 const MAP_PRIVATE: c_int = 2;
-
-/// The directory whose fonts are mapped.
-const PACKAGE_MANAGED: &str = "/usr/share/";
 
 /// A whole file mapped read-only.
 pub struct Mapping {
@@ -136,14 +134,6 @@ impl Drop for Mapping {
     }
 }
 
-/// Whether the font at `path` may be mapped rather than read: it lies, its
-/// links followed, in a package-managed directory, on a target that maps
-/// files. O(path length) plus the kernel's work.
-pub fn package_managed(path: &Path) -> bool {
-    cfg!(target_pointer_width = "64")
-        && std::fs::canonicalize(path).is_ok_and(|real| real.starts_with(PACKAGE_MANAGED))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,7 +155,6 @@ mod tests {
         assert!(Mapping::open(&path).is_err());
         assert!(Mapping::shared(&File::open(&path).unwrap(), 0).is_err());
         assert!(Mapping::open(&dir.join("missing")).is_err());
-        assert!(!package_managed(&path));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

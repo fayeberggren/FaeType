@@ -3531,6 +3531,7 @@ fn an_installed_font_is_mapped_unless_the_options_say_no() {
         return eprintln!("not run: no font is installed under /usr/share/fonts");
     };
     let root = TempDir::new("installed");
+    assert!(!package_managed(root.path()));
     let link = root.path().join("share/fonts/link.ttf");
     fs::create_dir_all(link.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(&font, link).unwrap();

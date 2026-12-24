@@ -22,6 +22,8 @@ pub mod image;
 pub mod layout;
 mod log;
 mod lookup;
+#[cfg(target_os = "linux")]
+mod map;
 pub mod outline;
 pub mod overlap;
 pub mod paint;

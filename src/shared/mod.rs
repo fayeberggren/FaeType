@@ -49,8 +49,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use crate::atlas::Key;
-use crate::discovery::map::Mapping;
 use crate::lookup::Seed;
+use crate::map::Mapping;
 use strike::{ENTRY, Entry, HEADER, StrikeKey, Table, Written};
 pub use strike::{FORMAT, MAX_STRIKE};
 
