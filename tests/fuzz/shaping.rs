@@ -70,6 +70,12 @@ fn counted<T>(work: impl FnOnce() -> T) -> (u64, T) {
     })
 }
 
+/// The last boundary between characters of `text` at or before `end`. O(1).
+fn floor_boundary(text: &str, end: usize) -> usize {
+    let within = |at: &usize| text.is_char_boundary(*at);
+    (0..=end.min(text.len())).rev().find(within).unwrap_or(0)
+}
+
 /// A run of `text`: mostly of whole characters, in its first script, and in
 /// that script's direction, or a sixth against it, and a third vertical. O(text).
 fn any_run<'a>(random: &mut Random, fonts: &Fonts, text: &'a str) -> Run<'a> {
@@ -77,7 +83,7 @@ fn any_run<'a>(random: &mut Random, fonts: &Fonts, text: &'a str) -> Run<'a> {
     if random.below(2) == 0 {
         ends = ends.map(|_| random.below(text.len() + 2));
         if random.below(16) > 0 {
-            ends = ends.map(|end| text.floor_char_boundary(end));
+            ends = ends.map(|end| floor_boundary(text, end));
             ends.sort();
         }
     }
