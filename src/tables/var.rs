@@ -425,6 +425,13 @@ impl<'a> Store<'a> {
         deltas
     }
 
+    /// Where delta set data `outer` lies, `None` where its offset is null: it
+    /// has no regions and no deltas. O(1).
+    fn data_at(&self, outer: usize) -> Result<Option<usize>> {
+        let at = u32_at(self.data, 8 + 4 * outer)? as usize;
+        Ok((at != 0).then_some(at))
+    }
+
     /// Calls `each` with every region of the delta set `index` and its delta,
     /// and returns how many there are, or an error where the set does not fit
     /// or has more than `most`. O(r) for its r regions.
@@ -439,7 +446,9 @@ impl<'a> Store<'a> {
         if index == u32::MAX || outer >= self.datas {
             return Ok(0);
         }
-        let data_at = u32_at(self.data, 8 + 4 * outer)? as usize;
+        let Some(data_at) = self.data_at(outer)? else {
+            return Ok(0);
+        };
         let mut reader = Reader::at(self.data, data_at)?;
         let items = u32::from(reader.u16()?);
         let word_delta_count = reader.u16()?;
@@ -474,7 +483,7 @@ impl<'a> Store<'a> {
     pub fn max_regions(&self) -> usize {
         (0..self.datas)
             .filter_map(|outer| {
-                let at = u32_at(self.data, 8 + 4 * outer).ok()? as usize;
+                let at = self.data_at(outer).ok()??;
                 u16_at(self.data, at + 4).ok()
             })
             .map(usize::from)
@@ -488,7 +497,9 @@ impl<'a> Store<'a> {
         if usize::from(outer) >= self.datas {
             return Err(super::Error::Malformed("vsindex past the store"));
         }
-        let data_at = u32_at(self.data, 8 + 4 * usize::from(outer))? as usize;
+        let Some(data_at) = self.data_at(usize::from(outer))? else {
+            return Ok(&[]);
+        };
         let mut reader = Reader::at(self.data, data_at)?;
         reader.skip(4)?;
         let count = usize::from(reader.u16()?);
@@ -955,6 +966,20 @@ pub mod tests {
         assert_eq!(axis_scalar(-100, 50, 200, 7), 1.0);
         assert_eq!(axis_scalar(0, 50, 200, 200), 0.0);
         assert_eq!(axis_scalar(0, 50, 200, 125), 0.5);
+    }
+
+    #[test]
+    fn a_null_offset_names_no_deltas() {
+        let mut data = store(1, &[vec![(0, 0x4000, 0x4000)]], &[vec![40]], true);
+        let read = |data: &[u8]| {
+            let store = Store::new(data).unwrap();
+            let regions = store.data_regions(0).unwrap().len() / 2;
+            (store.delta(0, &[1.0]), store.max_regions(), regions)
+        };
+        assert_eq!(read(&data), (40.0, 1, 1));
+        // The store's own header, read as a data, has a delta.
+        data[8..12].fill(0);
+        assert_eq!(read(&data), (0.0, 0, 0));
     }
 
     #[test]
