@@ -89,15 +89,15 @@ impl Trie {
 /// A set of characters past ASCII, for `scan::Set`: the first bytes as
 /// `simd::pairs::Pairs` has them, and a word of bits for each block of 64 of a trie.
 pub struct Set {
-    pairs: [u8; 80],
+    pairs: [u8; 176],
     words: Vec<u64>,
 }
 
 /// The first bytes in UTF-8 of the characters past ASCII that a set `holds`, as
 /// `simd::pairs::Pairs` has them. O(code points).
-pub fn pairs(holds: impl Fn(u32) -> bool) -> [u8; 80] {
-    let mut pairs = [0; 80];
-    pairs[64..].fill(0xFF);
+pub fn pairs(holds: impl Fn(u32) -> bool) -> [u8; 176] {
+    let mut pairs = [0; 176];
+    pairs[64..80].fill(0xFF);
     for c in (0x80..CODE_POINTS as u32).filter_map(char::from_u32) {
         if holds(c as u32) {
             let mut bytes = [0; 4];
@@ -105,6 +105,10 @@ pub fn pairs(holds: impl Fn(u32) -> bool) -> [u8; 80] {
             pairs[usize::from(bytes[0] - 0xC0)] |= 1 << (bytes[1] >> 3 & 7);
             if let 0xE0..0xF0 = bytes[0] {
                 pairs[64 + usize::from(bytes[0] - 0xE0)] &= !(1 << (bytes[2] >> 3 & 7));
+            }
+            if let 0xE0 | 0xE1 = bytes[0] {
+                let script = usize::from(bytes[0] & 1) << 6 | usize::from(bytes[1] & 63);
+                pairs[48 + script] |= 1 << (bytes[2] >> 3 & 7);
             }
         }
     }
@@ -128,7 +132,7 @@ pub fn set(trie: &Trie, values: &[u16], holds: impl Fn(u16) -> bool) -> Set {
 pub fn sets(out: &mut String, what: &str, sets: &[Set]) {
     let bytes: Vec<String> = sets.iter().map(|set| hexadecimal(&set.pairs)).collect();
     writeln!(out, "/// {what}: the first bytes in UTF-8.").unwrap();
-    array(out, "PAIRS", "[u8; 80]", &bytes);
+    array(out, "PAIRS", "[u8; 176]", &bytes);
     let words: Vec<String> = sets.iter().map(|set| hexadecimal(&set.words)).collect();
     writeln!(out, "/// {what}: a word for each of the `BLOCKS`.").unwrap();
     let element = format!("[u64; {}]", sets[0].words.len());
@@ -218,6 +222,10 @@ mod tests {
         assert_eq!(of.words, [0, 0, 1 << 63, 0]);
         // U+00BF is C2 BF.
         assert_eq!((of.pairs[0x02], of.pairs[0x24]), (1 << 7, 0));
+        // U+0E3A is E0 B8 BA, and U+1039 is E1 80 B9.
+        let of = pairs(|c| matches!(c, 0xE3A | 0x1039));
+        assert_eq!((of[48 + 0x38], of[48 + 64]), (1 << 7, 1 << 7));
+        assert_eq!(of[80..].iter().filter(|&&bits| bits != 0).count(), 2);
     }
 
     #[test]

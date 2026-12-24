@@ -636,7 +636,7 @@ pub fn generate(
     let pairs = trie::hexadecimal(&trie::pairs(holds));
     writeln!(
         out,
-        "pub(in crate::unicode) static RAISING: [u8; 80] = {pairs};"
+        "pub(in crate::unicode) static RAISING: [u8; 176] = {pairs};"
     )
     .unwrap();
     Ok(out)

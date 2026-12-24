@@ -5,8 +5,14 @@
 /// A set of the first bytes of characters past ASCII: for each first byte from
 /// 0xC0 on, a bit for each value of the second's bits 3 to 5; then for each
 /// first byte of three, 0xE0 to 0xEF, a bit for each value of the third's bits 3
-/// to 5 that the set has not.
-pub(crate) type Pairs = [u8; 80];
+/// to 5 that the set has not; then, since the scripts of India and South-East Asia
+/// share the first bytes 0xE0 and 0xE1, for each second byte behind these, from 0xA0
+/// and from 0x80 on, a bit for each value of the third's bits 3 to 5.
+pub(crate) type Pairs = [u8; 176];
+
+/// Where the place in [`Pairs`] of a second byte's low 6 bits starts, plus 64 behind
+/// 0xE1.
+const SCRIPTS: usize = 48;
 
 /// The places [`find`] looks at, and the bytes it needs for them.
 pub(crate) const STEP: usize = 16;
@@ -65,7 +71,13 @@ fn find_scalar(bytes: &[u8; WINDOW], set: &Pairs) -> u32 {
             byte @ 0xE0..0xF0 => set[usize::from(byte - 0xE0) + 64],
             _ => 0,
         };
-        let holds = seconds >> (first[1] >> 3 & 7) & !(others >> (first[2] >> 3 & 7)) & 1;
+        let place = SCRIPTS + usize::from((first[0] & 1) << 6 | first[1] & 63);
+        let scripts = match first[0] {
+            0xE0 | 0xE1 if place >= SCRIPTS + 0x20 => set[place],
+            0xE0 => 0,
+            _ => 0xFF,
+        };
+        let holds = seconds >> (first[1] >> 3 & 7) & (scripts & !others) >> (first[2] >> 3 & 7) & 1;
         found | u32::from(holds) << at
     })
 }
@@ -87,22 +99,50 @@ fn find_sse42(bytes: &[u8; WINDOW], set: &Pairs) -> u32 {
     if _mm_movemask_epi8(first) == 0 {
         return 0;
     }
-    let taken = |table: &[u8], high: u8| {
+    let taken = |bytes, table: &[u8], high: u8| {
         // 0x70 more has the highest bit unless the high bits are the table's.
-        let low = _mm_xor_si128(first, _mm_set1_epi8(high as i8));
+        let low = _mm_xor_si128(bytes, _mm_set1_epi8(high as i8));
         _mm_shuffle_epi8(load(table), _mm_adds_epu8(low, _mm_set1_epi8(0x70)))
     };
-    let two = _mm_or_si128(taken(&set[..16], 0xC0), taken(&set[16..], 0xD0));
-    let more = _mm_or_si128(taken(&set[32..], 0xE0), taken(&set[48..], 0xF0));
+    let two = _mm_or_si128(
+        taken(first, &set[..16], 0xC0),
+        taken(first, &set[16..], 0xD0),
+    );
+    let more = _mm_or_si128(
+        taken(first, &set[32..], 0xE0),
+        taken(first, &set[48..], 0xF0),
+    );
     // The bit of the byte's bits 3 to 5.
     let bit = |bytes| {
         let place = _mm_and_si128(_mm_srli_epi16::<3>(bytes), _mm_set1_epi8(7));
         _mm_shuffle_epi8(_mm_set1_epi64x(0x8040_2010_0804_0201u64 as i64), place)
     };
     let none = |of, bit| _mm_cmpeq_epi8(_mm_and_si128(of, bit), _mm_setzero_si128());
-    let other = none(_mm_or_si128(two, more), bit(load(&bytes[1..])));
-    let third = none(taken(&set[64..], 0xE0), bit(load(&bytes[2..])));
-    _mm_movemask_epi8(_mm_andnot_si128(other, third)) as u32
+    let (second, third) = (load(&bytes[1..]), bit(load(&bytes[2..])));
+    let other = none(_mm_or_si128(two, more), bit(second));
+    let own = _mm_andnot_si128(other, none(taken(first, &set[64..], 0xE0), third));
+    let found = _mm_movemask_epi8(own) as u32;
+    if found == 0 {
+        return 0;
+    }
+    let even = _mm_and_si128(first, _mm_set1_epi8(!1));
+    let shared = _mm_cmpeq_epi8(even, _mm_set1_epi8(0xE0u8 as i8));
+    if _mm_testz_si128(own, shared) != 0 {
+        return found;
+    }
+    // 0xA0 to 0xBF behind 0xE0, and 0x80 to 0xBF behind 0xE1, as 0x20 to 0x7F.
+    let low = _mm_and_si128(second, _mm_set1_epi8(63));
+    let place = _mm_or_si128(
+        low,
+        _mm_and_si128(_mm_slli_epi16::<6>(first), _mm_set1_epi8(64)),
+    );
+    let scripts = (0x20..0x80)
+        .step_by(16)
+        .fold(_mm_setzero_si128(), |scripts, high| {
+            _mm_or_si128(scripts, taken(place, &set[SCRIPTS + high..], high as u8))
+        });
+    let other = _mm_and_si128(shared, none(scripts, third));
+    found & !(_mm_movemask_epi8(other) as u32)
 }
 
 /// [`find`] in NEON. O(1).
@@ -117,13 +157,15 @@ fn find_neon(bytes: &[u8; WINDOW], set: &Pairs) -> u32 {
     use std::arch::aarch64::*;
 
     const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-    // SAFETY: each load reads 16 bytes, or the table's 64, which the arrays
-    // hold from there.
-    let (table, others, bits) = unsafe {
+    // SAFETY: each load reads 16 bytes, or a table's 32 or 64, which the
+    // arrays hold from there.
+    let (table, others, low, high, bits) = unsafe {
         let set = set.as_ptr();
         (
             vld1q_u8_x4(set),
             vld1q_u8(set.add(64)),
+            vld1q_u8_x4(set.add(SCRIPTS + 0x20)),
+            vld1q_u8_x2(set.add(SCRIPTS + 0x60)),
             vld1q_u8(BITS.as_ptr()),
         )
     };
@@ -135,6 +177,14 @@ fn find_neon(bytes: &[u8; WINDOW], set: &Pairs) -> u32 {
     // The bit of the byte's bits 3 to 5.
     let bit = |bytes| vqtbl1q_u8(bits, vandq_u8(vshrq_n_u8::<3>(bytes), vdupq_n_u8(7)));
     let own = vbicq_u8(vtstq_u8(seconds, bit(second)), vtstq_u8(others, bit(third)));
+    // 0xA0 to 0xBF behind 0xE0, and 0x80 to 0xBF behind 0xE1, as 0x20 to 0x7F.
+    let shared = vceqq_u8(vandq_u8(first, vdupq_n_u8(!1)), vdupq_n_u8(0xE0));
+    let place = vsliq_n_u8::<6>(second, vandq_u8(first, vdupq_n_u8(1)));
+    let scripts = vorrq_u8(
+        vqtbl4q_u8(low, vsubq_u8(place, vdupq_n_u8(0x20))),
+        vqtbl2q_u8(high, vsubq_u8(place, vdupq_n_u8(0x60))),
+    );
+    let own = vbicq_u8(own, vbicq_u8(shared, vtstq_u8(scripts, bit(third))));
     let own = vandq_u8(own, bits);
     let low = u32::from(vaddv_u8(vget_low_u8(own)));
     low | u32::from(vaddv_u8(vget_high_u8(own))) << 8
@@ -172,8 +222,8 @@ mod tests {
         fn found(text: &str, set: &Pairs) -> u32 {
             find(text.as_bytes().first_chunk().unwrap(), set)
         }
-        let mut set = [0; 80];
-        set[..64].fill(0xFF);
+        let mut set = [0xFF; 176];
+        set[64..80].fill(0);
         assert_eq!(found("plain ASCII text..", &set), 0);
         assert_eq!(found("é中\u{1F600} plain text", &set), 0b10_0101);
         // é is C3 A9, 中 is E4 B8 AD.
@@ -181,5 +231,11 @@ mod tests {
         assert_eq!(found("é中\u{1F600} plain text", &set), 0b10_0100);
         set[64 + 4] = 1 << 5;
         assert_eq!(found("é中\u{1F600} plain text", &set), 0b10_0000);
+        // ก is E0 B8 81, and က is E1 80 80.
+        assert_eq!(found("กက plain ASCII text", &set), 0b1001);
+        set[SCRIPTS + 0x38] = !1;
+        assert_eq!(found("กက plain ASCII text", &set), 0b1000);
+        set[SCRIPTS + 64] = !1;
+        assert_eq!(found("กက plain ASCII text", &set), 0);
     }
 }

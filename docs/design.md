@@ -3608,7 +3608,9 @@ as marks do. For each form, the generator writes the set of these characters. A
 pass over the text visits only them (`scan::Scan`):
 
 1. `pairs::find` tells which of the next 16 bytes may start one, from bits 3 to
-   5 of the second byte and of the third.
+   5 of the second byte and of the third. The scripts of India and South-East Asia
+   share the first bytes E0 and E1, so for these it tells the groups of 8 characters
+   apart.
 2. A word of 64 bits for each block of 64 characters tells whether it is one.
 
 The result is made only once something changes, and the text between changes is
