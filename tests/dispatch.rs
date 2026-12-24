@@ -83,6 +83,7 @@ fn pictures() -> Vec<(&'static str, Space, Vec<Op>)> {
     let blur = |sigma| Kind::Blur { input, sigma };
     let encoded = vec![linear(Interpolation::SrgbPremultiplied)];
     let mask = vec![Op::Mask(MaskKind::Luminance), light()];
+    let hue = Op::Push(Group::new(Mode::Hue));
     vec![
         (
             "solid fills",
@@ -95,6 +96,11 @@ fn pictures() -> Vec<(&'static str, Space, Vec<Op>)> {
         ("encoding sRGB values", Space::Srgb, encoded),
         ("groups", Space::Linear, group(None, Vec::new())),
         ("masks", Space::Linear, group(None, mask)),
+        (
+            "blend modes",
+            Space::Linear,
+            vec![light(), hue, light(), Op::Pop],
+        ),
         ("filters", Space::Linear, filtered(vec![color_matrix; 4])),
         (
             "narrow blurs",

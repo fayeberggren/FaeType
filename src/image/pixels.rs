@@ -67,11 +67,12 @@ impl Block {
 
     /// What `f` gives of each pixel and `other`'s. O(1).
     #[inline(always)]
-    pub fn zip(mut self, other: &Block, f: impl Fn(Pixel, Pixel) -> Pixel) -> Block {
+    pub fn zip(&self, other: &Block, f: impl Fn(Pixel, Pixel) -> Pixel) -> Block {
+        let mut block = Block::default();
         for i in 0..LANES {
-            self.set(i, f(self.get(i), other.get(i)));
+            block.set(i, f(self.get(i), other.get(i)));
         }
-        self
+        block
     }
 
     /// Whether each value has the bits of `other`'s. O(1).
@@ -85,7 +86,9 @@ impl Block {
     #[inline(always)]
     pub fn is_clear(&self) -> bool {
         let [r, g, b, a] = &self.0;
-        lanes(|i| r[i].to_bits() | g[i].to_bits() | b[i].to_bits() | a[i].to_bits()) == [0; LANES]
+        [a, r, g, b]
+            .into_iter()
+            .all(|values| *values == [0.0; LANES])
     }
 
     /// Mixed with `other`, each pixel by the share it takes of `other`'s. O(1).

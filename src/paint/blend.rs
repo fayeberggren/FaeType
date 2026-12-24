@@ -8,6 +8,9 @@
 //! composites the mix with source-over (§ 10): co = cs × (1 − αb) +
 //! cb × (1 − αs) + αs × αb × B(Cb, Cs), αo = αs + αb − αs × αb.
 
+use super::fraction;
+use super::pixels::{Block, LANES, lanes};
+
 /// How a group's source composites onto its backdrop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Mode {
@@ -144,67 +147,104 @@ impl Fractions {
     }
 }
 
-/// Source `s` composited onto backdrop `d` under a blend `mode`, both
+/// The pixels `s` composited onto the backdrop `d` under a blend `mode`, both
 /// premultiplied. O(1).
-pub(super) fn composite(mode: Mode, s: [f32; 4], d: [f32; 4]) -> [f32; 4] {
-    let (sa, da) = (s[3], d[3]);
-    let unpremultiply = |c: [f32; 4]| -> [f32; 3] {
-        if c[3] > 0.0 {
-            [c[0] / c[3], c[1] / c[3], c[2] / c[3]].map(|v| v.clamp(0.0, 1.0))
-        } else {
-            [0.0; 3]
-        }
-    };
-    let (cs, cb) = (unpremultiply(s), unpremultiply(d));
-    let mixed = blend(mode, cb, cs).map(|v| v.clamp(0.0, 1.0));
-    let both = sa * da;
-    [
-        s[0] * (1.0 - da) + d[0] * (1.0 - sa) + both * mixed[0],
-        s[1] * (1.0 - da) + d[1] * (1.0 - sa) + both * mixed[1],
-        s[2] * (1.0 - da) + d[2] * (1.0 - sa) + both * mixed[2],
-        sa + da - both,
-    ]
+#[inline(always)]
+pub(super) fn composite(mode: Mode, s: &Block, d: &Block) -> Block {
+    let ([.., source], [.., backdrop]) = (&s.0, &d.0);
+    let mixed = mix(mode, straight(d), straight(s));
+    let both = lanes(|i| source[i] * backdrop[i]);
+    let [r, g, b] = each(|k, i| {
+        let (s, d) = (
+            s.0[k][i] * (1.0 - backdrop[i]),
+            d.0[k][i] * (1.0 - source[i]),
+        );
+        s + d + both[i] * fraction(mixed[k][i])
+    });
+    let alpha = lanes(|i| source[i] + backdrop[i] - both[i]);
+    Block([r, g, b, alpha])
 }
 
-/// The blend function B(Cb, Cs) of a blend mode on unpremultiplied
-/// colours. O(1).
-fn blend(mode: Mode, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
-    let separable = |f: fn(f32, f32) -> f32| std::array::from_fn(|i| f(cb[i], cs[i]));
+/// One number of each of eight pixels.
+type Eight = [f32; LANES];
+
+/// The blend function B(Cb, Cs) of `mode` on unpremultiplied colours. Only
+/// functions stand here, as compilers leave closures that large out of the
+/// kernels' code. O(1).
+#[inline(always)]
+fn mix(mode: Mode, b: [Eight; 3], s: [Eight; 3]) -> [Eight; 3] {
     match mode {
-        Mode::Multiply => separable(multiply),
-        Mode::Screen => separable(screen),
-        Mode::Overlay => separable(|b, s| hard_light(s, b)),
-        Mode::Darken => separable(f32::min),
-        Mode::Lighten => separable(f32::max),
-        Mode::ColorDodge => separable(color_dodge),
-        Mode::ColorBurn => separable(color_burn),
-        Mode::HardLight => separable(hard_light),
-        Mode::SoftLight => separable(soft_light),
-        Mode::Difference => separable(|b, s| (b - s).abs()),
-        Mode::Exclusion => separable(|b, s| b + s - 2.0 * b * s),
-        Mode::Hue => set_lum(set_sat(cs, sat(cb)), lum(cb)),
-        Mode::Saturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),
-        Mode::Color => set_lum(cs, lum(cb)),
-        Mode::Luminosity => set_lum(cb, lum(cs)),
+        Mode::Multiply => separable(b, s, multiply),
+        Mode::Screen => separable(b, s, screen),
+        Mode::Overlay => separable(s, b, hard_light),
+        Mode::Darken => separable(b, s, f32::min),
+        Mode::Lighten => separable(b, s, f32::max),
+        Mode::ColorDodge => separable(b, s, color_dodge),
+        Mode::ColorBurn => separable(b, s, color_burn),
+        Mode::HardLight => separable(b, s, hard_light),
+        Mode::SoftLight => separable(b, s, soft_light),
+        Mode::Difference => separable(b, s, difference),
+        Mode::Exclusion => separable(b, s, exclusion),
+        Mode::Hue => set_lum(set_sat(s, sat(&b)), lum(&b)),
+        Mode::Saturation => set_lum(set_sat(b, sat(&s)), lum(&b)),
+        Mode::Color => set_lum(s, lum(&b)),
+        Mode::Luminosity => set_lum(b, lum(&s)),
         // Normal: the source.
-        _ => cs,
+        _ => s,
     }
 }
 
+/// The unpremultiplied colours of `block`, black where it is transparent.
+/// O(1).
+#[inline(always)]
+fn straight(block: &Block) -> [Eight; 3] {
+    let (color, alpha) = (&block.0, &block.0[3]);
+    each(|k, i| {
+        let straight = fraction(color[k][i] / alpha[i]);
+        if alpha[i] > 0.0 { straight } else { 0.0 }
+    })
+}
+
+/// What `f` gives of each component of each pixel. Written out, as compilers
+/// call a closure that is used three times. O(1).
+#[inline(always)]
+fn each(f: impl Fn(usize, usize) -> f32) -> [Eight; 3] {
+    [lanes(|i| f(0, i)), lanes(|i| f(1, i)), lanes(|i| f(2, i))]
+}
+
+/// The blend function `f` on each component. O(1).
+#[inline(always)]
+fn separable(b: [Eight; 3], s: [Eight; 3], f: impl Fn(f32, f32) -> f32) -> [Eight; 3] {
+    each(|k, i| f(b[k][i], s[k][i]))
+}
+
+#[inline(always)]
 fn multiply(b: f32, s: f32) -> f32 {
     b * s
 }
 
+#[inline(always)]
 fn screen(b: f32, s: f32) -> f32 {
     b + s - b * s
 }
 
+#[inline(always)]
 fn hard_light(b: f32, s: f32) -> f32 {
     if s <= 0.5 {
         multiply(b, 2.0 * s)
     } else {
         screen(b, 2.0 * s - 1.0)
     }
+}
+
+#[inline(always)]
+fn difference(b: f32, s: f32) -> f32 {
+    (b - s).abs()
+}
+
+#[inline(always)]
+fn exclusion(b: f32, s: f32) -> f32 {
+    b + s - 2.0 * b * s
 }
 
 /// How far from black and white rounding may leave a backdrop that is: 2⁻²⁰.
@@ -214,6 +254,7 @@ fn hard_light(b: f32, s: f32) -> f32 {
 /// [`color_burn`] at the other.
 const ROUNDED: f32 = 1.0 / 1_048_576.0;
 
+#[inline(always)]
 fn color_dodge(b: f32, s: f32) -> f32 {
     if b <= ROUNDED {
         0.0
@@ -223,6 +264,7 @@ fn color_dodge(b: f32, s: f32) -> f32 {
     }
 }
 
+#[inline(always)]
 fn color_burn(b: f32, s: f32) -> f32 {
     if b >= 1.0 - ROUNDED {
         1.0
@@ -232,6 +274,7 @@ fn color_burn(b: f32, s: f32) -> f32 {
     }
 }
 
+#[inline(always)]
 fn soft_light(b: f32, s: f32) -> f32 {
     if s <= 0.5 {
         b - (1.0 - 2.0 * s) * b * (1.0 - b)
@@ -245,46 +288,55 @@ fn soft_light(b: f32, s: f32) -> f32 {
     }
 }
 
-fn lum(c: [f32; 3]) -> f32 {
-    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+#[inline(always)]
+fn lum(c: &[Eight; 3]) -> Eight {
+    lanes(|i| 0.3 * c[0][i] + 0.59 * c[1][i] + 0.11 * c[2][i])
+}
+
+#[inline(always)]
+fn least(c: &[Eight; 3]) -> Eight {
+    lanes(|i| c[0][i].min(c[1][i]).min(c[2][i]))
+}
+
+#[inline(always)]
+fn greatest(c: &[Eight; 3]) -> Eight {
+    lanes(|i| c[0][i].max(c[1][i]).max(c[2][i]))
+}
+
+#[inline(always)]
+fn sat(c: &[Eight; 3]) -> Eight {
+    let (least, greatest) = (least(c), greatest(c));
+    lanes(|i| greatest[i] - least[i])
 }
 
 /// ClipColor, each scaling skipped when rounding has left the extreme
 /// component at the luminance, where it would divide 0 by 0; the
 /// components are clamped afterwards.
-fn clip_color(c: [f32; 3]) -> [f32; 3] {
-    let l = lum(c);
-    let n = c[0].min(c[1]).min(c[2]);
-    let x = c[0].max(c[1]).max(c[2]);
-    let mut c = c;
-    if n < 0.0 && l > n {
-        c = c.map(|v| l + (v - l) * l / (l - n));
-    }
-    if x > 1.0 && x > l {
-        c = c.map(|v| l + (v - l) * (1.0 - l) / (x - l));
-    }
-    c
+#[inline(always)]
+fn clip_color(c: [Eight; 3]) -> [Eight; 3] {
+    let (l, n, x) = (lum(&c), least(&c), greatest(&c));
+    each(|k, i| {
+        let (v, l, n, x) = (c[k][i], l[i], n[i], x[i]);
+        let raised = l + (v - l) * l / (l - n);
+        let v = if (n < 0.0) & (l > n) { raised } else { v };
+        let lowered = l + (v - l) * (1.0 - l) / (x - l);
+        if (x > 1.0) & (x > l) { lowered } else { v }
+    })
 }
 
-fn set_lum(c: [f32; 3], l: f32) -> [f32; 3] {
-    let d = l - lum(c);
-    clip_color(c.map(|v| v + d))
-}
-
-fn sat(c: [f32; 3]) -> f32 {
-    c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+#[inline(always)]
+fn set_lum(c: [Eight; 3], l: Eight) -> [Eight; 3] {
+    let of = lum(&c);
+    clip_color(each(|k, i| c[k][i] + (l[i] - of[i])))
 }
 
 /// The colour with saturation `s`: its components from their least, 0, to
 /// their greatest, `s`. O(1).
-fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
-    let least = c[0].min(c[1]).min(c[2]);
-    let range = sat(c);
-    c.map(|v| {
-        if range > 0.0 {
-            (v - least) * s / range
-        } else {
-            0.0
-        }
+#[inline(always)]
+fn set_sat(c: [Eight; 3], s: Eight) -> [Eight; 3] {
+    let (least, range) = (least(&c), sat(&c));
+    each(|k, i| {
+        let scaled = (c[k][i] - least[i]) * s[i] / range[i];
+        if range[i] > 0.0 { scaled } else { 0.0 }
     })
 }

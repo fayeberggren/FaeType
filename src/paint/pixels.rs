@@ -46,7 +46,7 @@ impl Block {
     pub fn onto(self, below: &Block, mode: Mode) -> Block {
         match mode.fractions() {
             Some(fractions) => self.zip(below, |s, d| fractions.composite(s, d)),
-            None => self.zip(below, |s, d| blend::composite(mode, s, d)),
+            None => blend::composite(mode, &self, below),
         }
     }
 

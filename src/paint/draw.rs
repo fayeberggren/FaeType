@@ -181,6 +181,9 @@ impl Task for Fill<'_> {
     }
 }
 
+/// Eight transparent pixels.
+const CLEAR: Block = Block([[0.0; LANES]; 4]);
+
 /// Composites the pixels `region` of `content` onto `plane` under `mode`
 /// and `opacity`, limited by `cover` and the mask. O(p) for its p pixels.
 struct Blend<'a> {
@@ -223,17 +226,17 @@ impl Task for Blend<'_> {
                 if *cover == [0; LANES] {
                     continue;
                 }
-                let source = content.block(at);
+                let source = content.get(at).unwrap_or(&CLEAR);
                 if over && source.is_clear() {
                     continue;
                 }
                 let mut effect = pixels::weights(cover);
                 if let Some((kind, mask)) = &mask {
-                    let mask = mask.block(at);
+                    let mask = mask.get(at).unwrap_or(&CLEAR);
                     effect = lanes(|i| effect[i] * kind.of(mask.get(i)));
                 }
                 if over {
-                    block.over(&source, &lanes(|i| effect[i] * self.opacity));
+                    block.over(source, &lanes(|i| effect[i] * self.opacity));
                 } else {
                     let source = Block::of(|c| lanes(|i| source.0[c][i] * self.opacity));
                     block.composite(self.mode, source, &effect);
