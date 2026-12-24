@@ -6,6 +6,7 @@ use std::ops::Range;
 
 use super::around::Line;
 use super::compare::Rules;
+use super::lookups::Index;
 use super::position::position;
 use super::substitute::{ligate, replace, substitute};
 use super::work::LEVELS;
@@ -23,8 +24,11 @@ pub(super) fn try_at(
     place: Place,
     level: u8,
 ) -> Tried {
-    match next_begun(job, open, &mut subtables, place, level, |_| false) {
-        Some(first) => try_these(job, open, first, &mut subtables, place, level),
+    let mut before = None;
+    match next_begun(job, open, &mut subtables, &mut before, place, level, |_| {
+        false
+    }) {
+        Some(first) => try_these(job, open, first, &mut subtables, before, place, level),
         None => Tried {
             matched: job.work.spent(),
             ..nothing(place)
@@ -36,13 +40,14 @@ pub(super) fn try_at(
 /// coverage.
 type Begun<'a, S> = (S, &'a [u8], u16);
 
-/// The next of `subtables` that begins at the glyph at `place` and isn't `out`.
-/// O(subtables, and log glyphs for those left).
+/// The next of `subtables` that begins at the glyph at `place` and isn't `out`. The
+/// coverage asked `before` isn't asked again. O(subtables, and log glyphs for those left).
 #[inline(always)]
 fn next_begun<'a, S: Borrow<Subtable>>(
     job: &Job,
     open: &Open<'a>,
     subtables: &mut impl Iterator<Item = S>,
+    before: &mut Option<Index>,
     place: Place,
     level: u8,
     mut out: impl FnMut(&Subtable) -> bool,
@@ -55,7 +60,7 @@ fn next_begun<'a, S: Borrow<Subtable>>(
         if out(its) {
             continue;
         }
-        let Some((data, index)) = its.begins(open.data, glyph) else {
+        let Some((data, index)) = its.begins(open.data, glyph, before) else {
             // No sieve spares a lookup that a rule calls the search of a coverage, so
             // one that finds nothing is a question more.
             if level > 0 && its.spans(glyph) {
@@ -76,6 +81,7 @@ fn try_these<'a, S: Borrow<Subtable>>(
     open: &Open<'a>,
     first: Begun<'a, S>,
     others: &mut impl Iterator<Item = S>,
+    mut before: Option<Index>,
     place: Place,
     level: u8,
 ) -> Tried {
@@ -98,7 +104,9 @@ fn try_these<'a, S: Borrow<Subtable>>(
         looked.is_some()
     };
     let mut next = match out(job, first.0.borrow()) {
-        true => next_begun(job, open, others, place, level, |its| out(job, its)),
+        true => next_begun(job, open, others, &mut before, place, level, |its| {
+            out(job, its)
+        }),
         false => Some(first),
     };
     while let Some((subtable, data, index)) = next
@@ -120,7 +128,9 @@ fn try_these<'a, S: Borrow<Subtable>>(
             }
             Err(looked) => tried.saw = tried.saw.max(looked),
         }
-        next = next_begun(job, open, others, place, level, |its| out(job, its));
+        next = next_begun(job, open, others, &mut before, place, level, |its| {
+            out(job, its)
+        });
     }
     tried.saw = tried.saw.max(saw);
     tried.matched |= job.work.spent();
@@ -246,11 +256,12 @@ pub(super) fn has_form(job: &Job, entries: Range<u16>, glyphs: &[u16]) -> Form {
         return form;
     };
     for entry in &job.recipe.entries[entries.start.into()..entries.end.into()] {
+        let mut before = None;
         for subtable in job.recipe.that_may_begin(entry, first, job.work) {
             if form == Form::Alone || !job.work.ask(1) {
                 return form;
             }
-            let Some((data, index)) = subtable.begins(layout.data, first) else {
+            let Some((data, index)) = subtable.begins(layout.data, first, &mut before) else {
                 continue;
             };
             let kind = Some(subtable.kind).filter(|&kind| kind < 8);

@@ -280,17 +280,35 @@ impl Near {
     }
 }
 
+/// Where a coverage stands in its table, and the index of a glyph in it.
+pub(super) type Index = (usize, Option<u16>);
+
 impl Subtable {
-    /// Its bytes in `table` from its start on, and the index of `glyph` in its
-    /// coverage. `None` if it doesn't begin there. O(log glyphs), and O(1) for
-    /// a glyph that isn't between its first and its last one.
-    pub fn begins<'a>(&self, table: &'a [u8], glyph: u16) -> Option<(&'a [u8], u16)> {
+    /// Its bytes in `table` from its start on, and the index of `glyph` in its coverage.
+    /// `None` if it doesn't begin there. O(log glyphs), and O(1) for a glyph that isn't
+    /// between its first and its last one, or if the same coverage was asked for it
+    /// `before`.
+    #[inline(always)]
+    pub fn begins<'a>(
+        &self,
+        table: &'a [u8],
+        glyph: u16,
+        before: &mut Option<Index>,
+    ) -> Option<(&'a [u8], u16)> {
         if !self.spans(glyph) {
             return None;
         }
-        let data = from(table, self.at as usize).ok()?;
-        let index = coverage(from(data, self.coverage.into()).ok()?, glyph)?;
-        Some((data, index))
+        let data = table.get(self.at as usize..)?;
+        let covers = self.at as usize + usize::from(self.coverage);
+        let index = match before {
+            Some((at, index)) if *at == covers => *index,
+            _ => {
+                let index = coverage(table.get(covers..)?, glyph);
+                *before = Some((covers, index));
+                index
+            }
+        };
+        Some((data, index?))
     }
 
     /// Whether `glyph` lies between the first glyph that it begins at and the last.

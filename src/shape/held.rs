@@ -9,7 +9,7 @@ use std::mem::take;
 
 use super::ledger::{Ledger, Sets};
 use super::row::{ASK, Row};
-use super::{Entry, Job, Place, Recipe, Record, Saw, Tried, View, history};
+use super::{Entry, Job, Place, Recipe, Record, Saw, Subtable, Tried, View, history};
 use crate::lookup::Seed;
 
 /// Stands for the next glyph in a pair whose first one the row ends with, or the
@@ -345,10 +345,15 @@ fn begins_at(job: &Job, entry: &Entry, record: &Record) -> bool {
         // Its flags pass over a glyph by the class, which is always the same if
         // the font has classes.
         let passed_over = job.gdef.has_glyph_classes() && open.view.passes(record);
+        let mut before = None;
+        let mut begins = |its: &Subtable| {
+            let index = its.begins(open.data, record.glyph, &mut before);
+            job.learning.ask(1) && index.is_some()
+        };
         !passed_over
             && (job.recipe)
                 .that_may_begin(entry, record.glyph, &job.learning)
-                .any(|its| job.learning.ask(1) && its.begins(open.data, record.glyph).is_some())
+                .any(&mut begins)
     })
 }
 
