@@ -2,7 +2,8 @@
 //! deltas by region: item variation stores, `HVAR`, and `VVAR` (OpenType
 //! 1.9, "OpenType Font Variations Common Table Formats").
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
+use std::collections::hash_map::{Entry, HashMap};
 
 use crate::tables::var::axis_scalar;
 use crate::tables::{Error, Result};
@@ -31,13 +32,15 @@ pub struct Regions {
 impl Regions {
     /// The number of `region`. O(a) for a axes.
     pub fn id(&mut self, region: Region) -> Result<u16> {
-        if let Some(&id) = self.ids.get(&region) {
-            return Ok(id);
-        }
-        let id = u16::try_from(self.list.len()).map_err(|_| Error::Limit("variation regions"))?;
-        self.list.push(region.clone());
-        self.ids.insert(region, id);
-        Ok(id)
+        Ok(match self.ids.entry(region) {
+            Entry::Occupied(known) => *known.get(),
+            Entry::Vacant(new) => {
+                let id = u16::try_from(self.list.len());
+                let id = id.map_err(|_| Error::Limit("variation regions"))?;
+                self.list.push(new.key().clone());
+                *new.insert(id)
+            }
+        })
     }
 
     /// Region `id`. O(1).

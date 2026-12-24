@@ -29,6 +29,10 @@ const GLYPH: u64 = 128;
 /// The work of a region's part in the metrics of a glyph, measured.
 const MOVED: u64 = 16;
 
+/// The work of numbering a region, and of each of its axes, measured.
+const NUMBERED: u64 = 16;
+const AXIS: u64 = 4;
+
 /// The most units per em a font may have.
 const MAX_UNITS: u16 = 1 << 14;
 
@@ -312,18 +316,21 @@ enum Source<'a> {
 }
 
 /// `table` with the numbers in `regions` of those of its `store`, where one
-/// that restricts an axis past the font's `axes` applies nowhere. O(r × a) for r
-/// regions of a axes.
+/// that restricts an axis past the font's `axes` applies nowhere. It takes from
+/// `work`. O(r × a) for r regions of a axes.
 fn numbered<T>(
     table: Option<T>,
     store: impl Fn(&T) -> &Store,
     axes: usize,
     regions: &mut Regions,
+    work: &mut u64,
 ) -> Result<Option<Numbered<T>>> {
     let Some(table) = table else {
         return Ok(None);
     };
     let store = store(&table);
+    let count = store.region_count() as u64;
+    charge(work, count * (NUMBERED + AXIS * axes as u64))?;
     let number = |index| {
         let bytes = store.region(index).unwrap_or_default().as_chunks::<6>().0;
         let mut region: Vec<[i16; 3]> = (bytes.iter())
@@ -356,7 +363,10 @@ impl<'a> Glyphs<'a> {
             let vhea = Header::parse(vhea).ok()?;
             Metrics::new(vmtx, vhea.metrics).ok()
         });
-        let fvar = table(b"fvar").and_then(|fvar| Fvar::parse(fvar).ok());
+        let fvar = table(b"fvar");
+        // A unit for each byte, as it is read whole, its named instances too.
+        charge(work, fvar.map_or(0, |fvar| fvar.len() as u64))?;
+        let fvar = fvar.and_then(|fvar| Fvar::parse(fvar).ok());
         let axes = fvar.map_or(0, |fvar| fvar.axes.len());
         let varied = |tag| table(tag).filter(|_| axes > 0);
         let vvar = varied(b"VVAR").filter(|vvar| vmtx.is_some() && var::Metrics::new(vvar).is_ok());
@@ -374,10 +384,10 @@ impl<'a> Glyphs<'a> {
             Source::Cff {
                 data,
                 cff,
-                store: numbered(store, |store| store, axes, &mut regions)?,
+                store: numbered(store, |store| store, axes, &mut regions, work)?,
                 vorg: table(b"VORG").and_then(|vorg| Vorg::new(vorg).ok()),
-                hvar: numbered(hvar, |hvar| &hvar.store, axes, &mut regions)?,
-                origins: numbered(origins, |origins| &origins.store, axes, &mut regions)?,
+                hvar: numbered(hvar, |hvar| &hvar.store, axes, &mut regions, work)?,
+                origins: numbered(origins, |origins| &origins.store, axes, &mut regions, work)?,
                 scratch: Box::default(),
             }
         } else {
@@ -411,7 +421,7 @@ impl<'a> Glyphs<'a> {
             count,
             units_per_em: head.units_per_em,
             axes,
-            vvar: numbered(vvar, |vvar| &vvar.store, axes, &mut regions)?,
+            vvar: numbered(vvar, |vvar| &vvar.store, axes, &mut regions, work)?,
             regions,
             hmtx,
             vmtx,
