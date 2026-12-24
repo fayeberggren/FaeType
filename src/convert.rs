@@ -96,7 +96,8 @@ pub enum Loss {
     Overlaps(usize),
     /// So many glyphs that are blank, as they could not be read or do not fit.
     Blank(usize),
-    /// So many glyphs whose variations do not fit.
+    /// So many glyphs whose variations do not fit, all or those along some of
+    /// the axes.
     Still(usize),
 }
 
@@ -141,7 +142,7 @@ impl fmt::Display for Loss {
             }
             Loss::Still(count) => write!(
                 f,
-                "glyphs that no longer change with the weight or another axis: {count}"
+                "glyphs that no longer change along at least one axis, such as the weight: {count}"
             ),
         }
     }
@@ -192,10 +193,10 @@ const MAX_TABLES: usize = 1 << 16;
 /// The work a conversion may spend on outlines, in units of the decoders'
 /// ([`crate::outline::Work`]), for any file and for each of its bytes, and at
 /// most. A variable font that repeats a few components takes more than its size
-/// says: Handjet 390 million for 0,3 MB, two thirds of its share. The most is
-/// ten times what the heaviest font at hand takes, NotoSerifCJK-Bold with
+/// says: Handjet 816 million for 0,3 MB, 71 % of its share. The most is
+/// ten times what a font of many glyphs takes, NotoSerifCJK-Bold with
 /// 450 million for 27 MB, so that a collection of its weights converts too.
-const WORK: [u64; 3] = [1 << 29, 1 << 8, 1 << 32];
+const WORK: [u64; 3] = [1 << 30, 1 << 8, 1 << 32];
 
 const TRUETYPE: u32 = 0x0001_0000;
 const OPENTYPE: u32 = u32::from_be_bytes(*b"OTTO");
@@ -530,14 +531,6 @@ fn to_cff(
     let (mut blank, mut overlaps, mut still) = (0, 0, 0);
     for glyph in 0..count {
         let placement = glyphs.read(glyph)?;
-        let mut spent = 0;
-        let drawing =
-            (glyphs.shape.as_ref()).and_then(|shape| Drawing::new(shape, grid, &mut spent));
-        blank += usize::from(drawing.is_none());
-        let vsindex = match &drawing {
-            Some(drawing) if !drawing.regions.is_empty() => store.data(&drawing.regions)?,
-            _ => 0,
-        };
         let width = if variable {
             None
         } else {
@@ -547,8 +540,25 @@ fn to_cff(
             let more = i32::from(advance) - i32::from(nominal);
             Some((advance != default).then(|| more.clamp(i16::MIN.into(), i16::MAX.into())))
         };
-        still += usize::from(charstrings.push(drawing.as_ref(), width, vsindex, &mut spent));
-        glyphs.charge(spent)?;
+        // Of the variations that do not fit, those along one axis after another go.
+        let mut held = false;
+        loop {
+            let (shape, mut spent) = (glyphs.shape.as_ref(), 0);
+            let drawing = shape.and_then(|shape| Drawing::new(shape, grid, &mut spent));
+            let vsindex = match &drawing {
+                Some(drawing) if !drawing.regions.is_empty() => store.data(&drawing.regions)?,
+                _ => 0,
+            };
+            let fits = charstrings.push(drawing.as_ref(), width, vsindex, &mut spent);
+            glyphs.charge(spent)?;
+            if fits {
+                blank += usize::from(drawing.is_none());
+                break;
+            }
+            glyphs.hold_an_axis()?;
+            held = true;
+        }
+        still += usize::from(held);
         within(charstrings.bytes())?;
         if variable || vertical {
             origins.push(placement.origin.map_or(0, |y| round(y) as i16));

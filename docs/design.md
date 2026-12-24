@@ -647,16 +647,19 @@ subroutine or may turn a `flex1` from one axis to the other. One of more than 46
 regions passes the operands that `CFF2` can blend, and one with many points and
 regions can pass the 65.535 bytes that a contour or a region's deltas may have,
 or 196.605 for all contours, near the most that HarfBuzz draws of a CFF glyph.
-Each keeps its default outline alone, and the losses count it. The fonts this meets
-draw a letter with many copies of one component, as TrueType stores those once:
-952 of Bitcount's 1.044 glyphs and 1.575 of Handjet's 1.605 no longer vary. A font
-whose regions pass the 65.535 bytes that `CFF2` has for them is refused.
+Each keeps its default outline alone, and the losses count it. One with too many
+bytes first loses its variations along the axis that most of its regions
+restrict, then along the next, until it fits, and is right wherever these axes
+are at their defaults. The fonts this meets draw a letter with many copies of
+one component, as TrueType stores those once: 952 of Bitcount's 1.044 glyphs and
+1.575 of Handjet's 1.605 no longer vary with the shape of their dots (`ELSH`),
+but still with the weight and the other axes. A font whose regions pass the
+65.535 bytes that `CFF2` has for them is refused.
 
 **Hostile fonts.** Reading, the overlap test, fitting curves, and drawing
-charstrings take from one budget for the whole file: 2²⁹ units of decoder work
+charstrings take from one budget for the whole file: 2³⁰ units of decoder work
 and 2⁸ for each of its bytes, 2³² at most. A unit is 40 to 100 instructions. Of
-the fonts tried, Handjet takes the largest part of its budget, 64 %, and Noto
-Serif CJK the most units, 450 million.
+the fonts tried, Handjet takes the most, 816 million units, 71 % of its budget.
 A glyph that cannot be read, or that does not fit the other kind, is blank and
 counted. The new file has the size limit of a decoded one.
 

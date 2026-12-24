@@ -284,8 +284,8 @@ pub struct Glyphs<'a> {
     /// The work that may still be spent.
     work: &'a mut u64,
     layers: Layers,
-    /// The order of the last outline's regions.
-    order: Order,
+    /// The orders of the last two outlines' regions that differ, the later first.
+    orders: [Order; 2],
     polygons: Polygons,
     sweep: Sweep,
 }
@@ -423,7 +423,7 @@ impl<'a> Glyphs<'a> {
             matrices: &[],
             work,
             layers: Layers::default(),
-            order: Order::default(),
+            orders: Default::default(),
             polygons: Polygons::default(),
             sweep: Sweep::default(),
         })
@@ -558,17 +558,47 @@ impl<'a> Glyphs<'a> {
         Ok(placement)
     }
 
-    /// Puts the regions of `shape` in their [`Order`], that of the last outline
-    /// where it had the same, as most of a font's do. O(r + s) for r regions with
-    /// s shares, beside a new order.
+    /// Leaves out of the outline read last the regions that restrict the axis which
+    /// most of them restrict, the last of several such axes, or all where none
+    /// restricts any. So it is right wherever that axis is at its default, and
+    /// elsewhere as it is there. O(r × a) for r regions of a axes, beside a new
+    /// order.
+    pub fn hold_an_axis(&mut self) -> Result<()> {
+        let Some(mut shape) = self.shape.take() else {
+            return Ok(());
+        };
+        let restricts = |region: u16, axis: usize| self.regions.get(region)[axis][1] != 0;
+        let all = shape.regions.iter();
+        let count = |axis: &usize| all.clone().filter(|at| restricts(**at, *axis)).count();
+        let most = (0..self.axes)
+            .max_by_key(count)
+            .filter(|axis| count(axis) > 0);
+        let stays = |region| most.is_some_and(|axis| !restricts(region, axis));
+        let spent = shape.regions.len() * self.axes;
+        let layers = shape.regions.drain(..).zip(shape.layers.drain(1..));
+        let (regions, layers): (_, Vec<_>) = layers.filter(|(region, _)| stays(*region)).unzip();
+        shape.regions = regions;
+        shape.layers.extend(layers);
+        self.charge(spent as u64 / POINTS)?;
+        self.order(&mut shape)?;
+        self.shape = Some(shape);
+        Ok(())
+    }
+
+    /// Puts the regions of `shape` in their [`Order`], one of the last two where it
+    /// has the same, as most of a font's outlines do, whole or with an axis held.
+    /// O(r + s) for r regions with s shares, beside a new order.
     fn order(&mut self, shape: &mut Shape) -> Result<()> {
-        if self.order.regions != shape.regions {
-            self.order = Order::new(&self.regions, &shape.regions);
+        if self.orders[0].regions != shape.regions {
+            self.orders.swap(0, 1);
+        }
+        if self.orders[0].regions != shape.regions {
+            self.orders[0] = Order::new(&self.regions, &shape.regions);
             let count = shape.regions.len();
             // Measured, as `POINTS` is.
             self.charge((count * count * (self.axes + 2)) as u64 / 2)?;
         }
-        let Order { places, shares, .. } = &self.order;
+        let Order { places, shares, .. } = &self.orders[0];
         let take = |&at: &usize| std::mem::take(&mut shape.layers[at + 1]);
         let layers: Vec<Vec<Point>> = places.iter().map(take).collect();
         shape.layers.truncate(1);
@@ -757,6 +787,32 @@ mod tests {
             let mut parts: Vec<Point> = points.iter().map(|at| [at[0] + x, at[1] + y]).collect();
             parts.extend(points.iter().map(|at| at.map(|value| value / 2.0)));
             assert_eq!(two.points(layer, 2 * count), parts);
+        }
+    }
+
+    #[test]
+    fn an_axis_held_takes_its_regions_with_it() {
+        let (face, mut work) = (moved(1, &[]), u64::MAX);
+        let mut glyphs = Glyphs::new(&face, false, &mut work).unwrap();
+        glyphs.axes = 2;
+        let (rest, up) = ([0; 3], [0, 1, 1]);
+        let regions = [[up, rest], [rest, up], [up, up], [rest, rest]];
+        let regions = regions.map(|region| glyphs.regions.id(region.into()).unwrap());
+        glyphs.shape = Some(Shape {
+            layers: (0..5).map(|at| vec![[at as f32; 2]]).collect(),
+            regions: regions.to_vec(),
+            ..Shape::default()
+        });
+        // Two regions restrict each axis, so the second goes, then the first,
+        // and then the one that applies everywhere.
+        for stay in [&[3, 0][..], &[3], &[]] {
+            glyphs.hold_an_axis().unwrap();
+            let shape = glyphs.shape.as_ref().unwrap();
+            let own: Vec<u16> = stay.iter().map(|&at: &usize| regions[at]).collect();
+            assert_eq!(shape.regions, own);
+            let layers = shape.layers.iter().map(|points| points[0][0] as usize);
+            assert!(layers.eq([0].into_iter().chain(stay.iter().map(|at| at + 1))));
+            assert_eq!(shape.shares.len(), stay.len());
         }
     }
 

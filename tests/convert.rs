@@ -251,16 +251,10 @@ fn locations(face: &Face) -> Vec<Vec<(Tag, f32)>> {
     locations
 }
 
-/// Whether `glyph` draws the same in both faces, at `size` px per em.
-/// O(its outline's cost).
-fn same(faces: [&FaceInstance; 2], glyph: u16, size: f32, scratch: &mut Scratch) -> bool {
-    let [a, b] = faces.map(|face| draw(face, glyph, size, scratch));
-    a.is_some_and(|a| b.is_some_and(|b| a.polygons == b.polygons))
-}
-
 /// Compares the glyphs of `to` with those of `from`, of which `ways`
 /// conversions made it that left `blank` glyphs out and `still` without their
-/// variations: O(l × c) for l locations and the c cost of the glyphs drawn.
+/// variations, all or those along an axis: O(l × c) for l locations and the c
+/// cost of the glyphs drawn.
 fn compare(
     name: &str,
     [from, to]: [&Arc<Face>; 2],
@@ -269,7 +263,6 @@ fn compare(
     report: &mut Report,
 ) {
     let odd = EXCEPTIONS.iter().any(|(font, _)| name.contains(font));
-    let default = FaceInstance::new(Arc::clone(to), &[]);
     let mut stopped = BTreeSet::new();
     if from.glyph_count != to.glyph_count {
         let counts = [from, to].map(|face| number(face.glyph_count));
@@ -296,6 +289,16 @@ fn compare(
     let mut failures = 0;
     for (place, location) in locations.iter().enumerate() {
         let [a, b] = [from, to].map(|face| FaceInstance::new(Arc::clone(face), location));
+        // `from` where one axis, or each, is at its default.
+        let mut held: Vec<Vec<(Tag, f32)>> = vec![Vec::new()];
+        held.extend((0..location.len()).map(|axis| {
+            let mut location = location.clone();
+            location.remove(axis);
+            location
+        }));
+        let held = held.iter().filter(|_| still > 0);
+        let held = held.map(|location| FaceInstance::new(Arc::clone(from), location));
+        let held: Vec<FaceInstance> = held.collect();
         let [first, step] = if place == 0 {
             [0, 1]
         } else {
@@ -335,11 +338,12 @@ fn compare(
                 let Some(change) = change(&before, &after) else {
                     break;
                 };
-                if change > allowed(size, ways)
-                    && place > 0
-                    && still > 0
-                    && same([&default, &b], glyph, size, &mut scratch)
-                {
+                let as_held = |held: &FaceInstance| {
+                    let held = draw(held, glyph, size, &mut scratch);
+                    let change = held.and_then(|held| self::change(&held, &after));
+                    change.is_some_and(|change| change <= allowed(size, ways))
+                };
+                if change > allowed(size, ways) && held.iter().any(as_held) {
                     stopped.insert(glyph);
                     break;
                 }
@@ -383,7 +387,9 @@ fn compare(
     if stopped.len() > still {
         let glyphs = [stopped.len(), still].map(number);
         let [found, said] = glyphs;
-        (report.failed).push(format!("{name}: {found} glyphs no longer vary, not {said}"));
+        (report.failed).push(format!(
+            "{name}: {found} glyphs no longer vary as they did, not {said}"
+        ));
     }
 }
 

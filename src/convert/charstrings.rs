@@ -23,8 +23,8 @@ pub struct Drawing {
     /// adds.
     steps: Vec<Vec<i32>>,
     pub regions: Vec<u16>,
-    /// Whether it came without its variations, which pass [`MAX_DRAWN`].
-    still: bool,
+    /// Whether its variations pass [`MAX_DRAWN`], which left them out.
+    over: bool,
     /// The bits of a step below the font unit.
     grid: u32,
 }
@@ -109,7 +109,7 @@ impl Drawing {
         let least = (0..shape.layers.len()).filter(first).count();
         let mut on_grid = Grid::new(shape);
         let mut layers: Vec<Vec<[i32; 2]>> = Vec::new();
-        let (mut regions, mut still) = (Vec::new(), false);
+        let (mut regions, mut over) = (Vec::new(), false);
         for layer in 0..shape.layers.len() {
             let points = raised(&shape.verbs, &shape.points(layer, shape.count()), scale);
             let Some(mut steps) = on_grid.next(points, work) else {
@@ -136,7 +136,7 @@ impl Drawing {
             }
             // Each of these takes a byte or more in every layer.
             if count * layers.len().max(least) > MAX_DRAWN {
-                still = true;
+                over = true;
                 layers.truncate(1);
                 regions.clear();
                 break;
@@ -146,7 +146,7 @@ impl Drawing {
             verbs: Vec::new(),
             steps: vec![Vec::new(); layers.len()],
             regions,
-            still,
+            over,
             grid,
         };
         drawing.keep(&verbs, &layers);
@@ -363,9 +363,9 @@ impl Charstrings {
     /// Appends the charstring of `drawing`, or of nothing: for CFF where
     /// `width` is one, its difference from `nominalWidthX`, unless it is the
     /// default; for CFF2, which has no widths, where `width` is `None`, its
-    /// regions being those of the item variation data `vsindex`. One that
-    /// passes [`MAX_BYTES`] with its variations, its contours as subroutines,
-    /// or [`MAX_DRAWN`] with these, goes without them, and the answer is true.
+    /// regions being those of the item variation data `vsindex`. Appends
+    /// nothing, and the answer is false, where its variations have it pass
+    /// [`MAX_BYTES`], its contours as subroutines, or [`MAX_DRAWN`] with these.
     /// The work joins `work`. O(p × (o + r)) for p points, r regions, and the o
     /// operands an operator takes at most.
     pub fn push(
@@ -375,32 +375,32 @@ impl Charstrings {
         vsindex: u16,
         work: &mut u64,
     ) -> bool {
+        if drawing.is_some_and(|drawing| drawing.over) {
+            return false;
+        }
         let (start, contours) = (self.code.len(), self.contours.len());
         if let Some(Some(width)) = width {
             number(&mut self.code, width, 0);
         }
-        let mut still = false;
         if let Some(drawing) = drawing {
             if vsindex != 0 {
                 number(&mut self.code, vsindex.into(), 0);
                 self.code.push(VSINDEX);
             }
-            self.draw(drawing, &drawing.steps, work);
+            self.draw(drawing, work);
             let own = &self.contours[contours..];
             let called = own.iter().map(|own| own.len().saturating_sub(MAX_CALL));
             let drawn = self.code.len() - start;
             let fits = drawn <= MAX_DRAWN
                 && drawn - called.sum::<usize>() <= MAX_BYTES
                 && own.iter().all(|own| own.len() < MAX_BYTES);
-            let varies = drawing.steps.len() > 1;
-            still = drawing.still || varies && !fits;
-            if varies && !fits {
+            if !fits && !drawing.regions.is_empty() {
                 self.code.truncate(start);
                 self.contours.truncate(contours);
-                self.draw(drawing, &drawing.steps[..1], work);
+                return false;
             }
             // CFF's has another byte, the operator that ends it.
-            if self.code.len() - start >= MAX_BYTES {
+            if drawn >= MAX_BYTES {
                 self.long.extend_from_slice(&self.contours[contours..]);
             }
         }
@@ -408,7 +408,7 @@ impl Charstrings {
             self.code.push(ENDCHAR);
         }
         self.ends.push(self.code.len());
-        still
+        true
     }
 
     /// The bytes of the charstrings so far. O(1).
@@ -416,10 +416,9 @@ impl Charstrings {
         self.code.len()
     }
 
-    /// Appends the contours of `drawing` with these of its layers' `steps`.
-    /// O(as for [`Charstrings::push`]).
-    fn draw(&mut self, drawing: &Drawing, steps: &[Vec<i32>], work: &mut u64) {
-        let Drawing { verbs, grid, .. } = drawing;
+    /// Appends the contours of `drawing`. O(as for [`Charstrings::push`]).
+    fn draw(&mut self, drawing: &Drawing, work: &mut u64) {
+        let (verbs, steps, grid) = (&drawing.verbs, &drawing.steps, &drawing.grid);
         let out = &mut self.code;
         // Whether each step varies, whether it is 0 whatever the location, and
         // its bytes with those of its deltas.
@@ -776,7 +775,7 @@ mod tests {
     }
 
     #[test]
-    fn a_charstring_past_its_bytes_goes_without_its_variations() {
+    fn a_charstring_past_its_bytes_is_not_appended() {
         let points: Vec<Point> = (0..12_000)
             .map(|at| [(at % 90) as f32, (at / 90) as f32])
             .collect();
@@ -786,11 +785,11 @@ mod tests {
             .collect();
         let still = on_grid(&lines(&points), 0).unwrap();
         let varied = on_grid(&varied(lines(&points), by, 0), 0).unwrap();
-        let [mut one, mut other] = [Charstrings::default(), Charstrings::default()];
-        assert!(!one.push(Some(&still), None, 0, &mut 0));
-        assert!(other.push(Some(&varied), None, 0, &mut 0));
-        assert_eq!(one.code, other.code);
-        assert!(one.bytes() <= MAX_BYTES);
+        let mut charstrings = Charstrings::default();
+        assert!(!charstrings.push(Some(&varied), None, 0, &mut 0));
+        assert_eq!((charstrings.bytes(), charstrings.contours.len()), (0, 0));
+        assert!(charstrings.push(Some(&still), None, 0, &mut 0));
+        assert!((1..=MAX_BYTES).contains(&charstrings.bytes()));
     }
 
     #[test]
@@ -803,14 +802,9 @@ mod tests {
             let by = points.iter().map(|&[x, y]| [x * 9.0, y * 9.0]);
             shape = varied(shape, by.collect(), region);
         }
-        let still = on_grid(&lines(&points), 0).unwrap();
         let mut work = 0;
         let drawing = Drawing::new(&shape, 0, &mut work).unwrap();
-        assert!(drawing.still);
-        assert_eq!(
-            (drawing.steps, drawing.regions),
-            (still.steps, still.regions)
-        );
+        assert!(!Charstrings::default().push(Some(&drawing), None, 0, &mut 0));
         // Two layers, of which the second passes the limit.
         assert!(work < 3 * 1000 * 5, "{work}");
     }
@@ -862,7 +856,7 @@ mod tests {
             .collect();
         let drawing = on_grid(&varied(shape, by, 0), 0).unwrap();
         let mut charstrings = Charstrings::default();
-        assert!(!charstrings.push(Some(&drawing), None, 0, &mut 0));
+        assert!(charstrings.push(Some(&drawing), None, 0, &mut 0));
         let bytes = charstrings.bytes();
         assert!(bytes > MAX_BYTES);
         let [charstrings, subroutines] = charstrings.finish(true);
