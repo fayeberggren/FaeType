@@ -7,6 +7,7 @@
 //! over several grapheme clusters is parted into theirs at the carets that
 //! `GDEF` gives it, else equally. Offsets count from the paragraph's start.
 
+use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -388,8 +389,8 @@ pub(super) struct Cluster {
     /// Its characters, as byte offsets in the paragraph.
     start: u32,
     end: u32,
-    /// Its glyphs in its item's, which are in visual order; a ligature's
-    /// first part has them all.
+    /// Its glyphs in its item's, which are in visual order; the first part of
+    /// a ligature that shows has them all.
     first_glyph: u32,
     last_glyph: u32,
     /// The justification opportunities between the clusters up to it
@@ -401,9 +402,9 @@ pub(super) struct Cluster {
     /// A break before it would shape differently (HarfBuzz's
     /// `UNSAFE_TO_BREAK`); never at an item's start, where it is safe.
     pub unsafe_before: bool,
-    /// It is a part of a ligature after the first. The parts have the kind
-    /// and the justification classes of the whole, and no space goes between
-    /// them.
+    /// It is a part of a ligature after the first that shows. The parts have
+    /// the kind and the justification classes of the whole, and no space goes
+    /// between them.
     pub inner: bool,
 }
 
@@ -800,11 +801,11 @@ impl Shapes {
 
     /// Pushes `cluster`, of `glyphs` in `item` advancing `advance` pixels,
     /// parted into the grapheme clusters of `source` that it spans: the first
-    /// has the glyphs, and each its part of the advance, from the leading
-    /// side, by the carets of a ligature among them ([`by_carets`]), else
-    /// [`equally`]. A break before any part but the first is unsafe, as
-    /// it draws the characters as themselves. O(cluster) plus
-    /// [`ligature_carets`].
+    /// that shaping does not hide begins the ligature and has the glyphs, and
+    /// each has its part of the advance, from the leading side, by the carets of
+    /// a ligature among them ([`by_carets`]), else [`equally`]. A break before
+    /// any part but the first is unsafe, as it draws the characters as
+    /// themselves. O(cluster) plus [`ligature_carets`].
     fn parts(
         &mut self,
         source: &Source,
@@ -828,24 +829,29 @@ impl Shapes {
         let ends = carets
             .and_then(|carets| by_carets(&texts, &carets, advance))
             .unwrap_or_else(|| equally(&texts, advance));
+        let first = texts.iter().position(|text| !is_hidden(text)).unwrap_or(0);
         let mut before = 0.0;
         for (k, bound) in bounds.windows(2).enumerate() {
             let after = ends.get(k).map_or(advance, |&end| on_grid(end));
+            let (start, end) = (cluster.first_glyph, cluster.last_glyph);
+            let (first_glyph, last_glyph) = match k.cmp(&first) {
+                Ordering::Less => (start, start),
+                Ordering::Equal => (start, end),
+                Ordering::Greater => (end, end),
+            };
             let part = Cluster {
                 kind: match cluster.kind {
-                    // The first part has its glyph, which stays undrawn.
+                    // One of them has its glyph, which stays undrawn.
                     Kind::Break => Kind::Break,
                     _ if is_hidden(texts[k]) => Kind::Hidden,
                     kind => kind,
                 },
                 start: bound[0] as u32,
                 end: bound[1] as u32,
-                first_glyph: match k {
-                    0 => cluster.first_glyph,
-                    _ => cluster.last_glyph,
-                },
+                first_glyph,
+                last_glyph,
                 unsafe_before: k > 0 || cluster.unsafe_before,
-                inner: k > 0,
+                inner: k > first,
                 ..cluster
             };
             self.push(part, after - before);

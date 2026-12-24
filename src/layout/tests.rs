@@ -743,6 +743,37 @@ fn hidden_characters_take_no_part_of_a_ligature() {
     assert_eq!(texts(&narrow, "1/\u{ad}2"), ["1", "/\u{ad}", "2"]);
 }
 
+#[test]
+fn a_ligature_begins_at_its_first_character_that_shows() {
+    // One glyph, 5, for a mark that shaping hides and an ideograph, after
+    // another.
+    let face = ligature_face(&['\u{2069}', '\u{4e00}', '\u{4e8c}', 'b'], &[1, 3], None);
+    let text = "\u{4e00}\u{2069}\u{4e8c} bbbb";
+    let lay = |letter_spacing, align| {
+        let mut style = style(&[&face], 10.0);
+        style.letter_spacing = letter_spacing;
+        style.features = vec![Feature::new(b"liga", 1)];
+        let spans = [StyleSpan {
+            range: 0..text.len(),
+            style,
+        }];
+        let how = ParagraphStyle {
+            align,
+            ..wide(18.0)
+        };
+        ParagraphLayout::new(&mut ShapeCache::new(), text, &spans, &how)
+    };
+    // Letter spacing and justification go before it.
+    for (layout, at) in [
+        (lay(2.0, Align::Left), 7.0),
+        (lay(0.0, Align::Justify), 13.0),
+    ] {
+        let glyphs = first(&layout).runs().flat_map(|run| run.glyphs());
+        let glyphs: Vec<_> = glyphs.map(|its| (its.id, its.cluster, its.x)).collect();
+        assert_eq!(glyphs[..2], [(2, 0, 0.0), (5, 6, at)]);
+    }
+}
+
 /// The paragraph `text` at level 0, of a style without a face.
 fn faceless(text: &str) -> Paragraph {
     let spans = vec![Span {

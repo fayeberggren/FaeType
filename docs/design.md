@@ -1191,8 +1191,9 @@ falls on a grapheme boundary, and on any of them.
 A ligature's parts divide its advance at the carets that the `LigCaretList` of
 `GDEF` gives it. Without one they are equal, apart from characters that shaping
 hides, which take nothing. The carets of format 2 count as absent, since they
-are given as an outline point. The glyphs belong to the first part, no
-justification goes between the parts, and a break between them is unsafe.
+are given as an outline point. The glyphs belong to the first part that shows,
+where the ligature begins: no justification goes between it and the parts after
+it, and a break inside is unsafe.
 
 **Letter spacing.** A style's `letter_spacing` is a length in pixels, as its
 size is, and may be negative. It stands between characters as CSS Text 4 (8.2)
