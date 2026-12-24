@@ -146,7 +146,7 @@ that later uses need:
 | `OS/2` | For the first metrics, or on opening where the best `cmap` subtable is a Symbol one, whose [font page](#cmap-characters-to-glyphs) it gives |
 | `vhea`, `vmtx`, `VORG` | For the first vertical text |
 | `fvar`, `avar`, and the variation tables | For the first instance with axis settings |
-| `CFF ` or `CFF2` | For the first outline |
+| `CFF ` or `CFF2` | For the first outline: its header, its Top DICT, and the INDEXes that this names. Each font within it, of which a CID-keyed one has many, has its Private DICT read, up to 64 KiB, for the first glyph of that font |
 | `name`, `post`, `STAT`, `gasp` | Each time that you ask |
 
 | Group | Tables |
@@ -3719,7 +3719,7 @@ What FæType does when it cannot draw something as asked:
 | A required table that a broken subset still leaves readable | It is read as follows. A `loca` too short for `maxp`'s glyphs: the face has as many as it holds. A `loca` that ends a glyph before its start or past `glyf`: the glyph's data goes on to the end of `glyf`. An `indexToLocFormat` other than 0 and 1: 1. An FDSelect that names a font past FDArray: the last. A glyph outside FDSelect's ranges: the nearest range's font. A byte that CFF reserves in a DICT: skipped |
 | A font that [needs its bytecode](#fonts-that-need-their-bytecode) | Discovery leaves it out. Opened by its path, it draws its strokes where its records place them |
 | Malformed optional table (`morx`, `kern`, colour, `MATH`, `BASE`, variations, vertical metrics) | The table is ignored for the face |
-| Malformed `CFF ` or `CFF2` in a font with every required table | Discovery passes over the face. Opened by its path, the face has no outlines, which is logged once. |
+| Malformed `CFF ` or `CFF2` in a font with every required table | Discovery passes over the face. Opened by its path, the face has no outlines, which is logged once. Where only the Private DICT of one font within the table can't be read, only that font's glyphs draw as `.notdef` |
 | Damage in `GSUB`, `GPOS` or `GDEF` | What can't be read whole [is not there](shaping/shaping.md#what-is-not-there), and nothing beside it changes |
 | Stem hints dropped by validation | The glyph is fitted by outline analysis, or not fitted |
 | A run's [limit](shaping/shaping.md#limits) of glyphs or work reached | No further lookup applies, and each glyph stays as the lookups so far left it |

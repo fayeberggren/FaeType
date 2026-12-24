@@ -12,7 +12,7 @@
 use std::sync::OnceLock;
 
 use super::super::{Error, Reader, Result};
-use super::{Cff, Index, dict, first_font, offset, op};
+use super::{Cff, Index, entries, first, first_font, leading, offset, op};
 use crate::paint::{Affine, multiply};
 use crate::tables::glyph_names::MAX_NAME;
 
@@ -54,23 +54,21 @@ impl Top {
             strings,
             ..Top::default()
         };
-        dict(fields, None, |op, operands| {
-            let first = operands.first().copied().unwrap_or(0.0);
+        for (op, operands) in entries(fields) {
             match op {
-                op::ROS => top.collection = operands.first_chunk().copied(),
-                op::ENCODING => top.encoding = offset(first).unwrap_or_default(),
-                op::FONT_BBOX => top.bounds = operands.first_chunk().copied(),
-                op::FONT_MATRIX => top.matrix = operands.first_chunk().copied(),
-                op::FD_ARRAY => top.fd_array = Some(offset(first)?),
+                op::ROS => top.collection = leading(operands),
+                op::ENCODING => top.encoding = offset(first(operands)).unwrap_or_default(),
+                op::FONT_BBOX => top.bounds = leading(operands),
+                op::FONT_MATRIX => top.matrix = leading(operands),
+                op::FD_ARRAY => top.fd_array = Some(offset(first(operands))?),
                 _ => {}
             }
-            Ok(())
-        })?;
+        }
         Ok(top)
     }
 
-    /// The matrix from the charstrings of each of the table's fonts, one per
-    /// [`Cff::fonts`], to a text space of 1 em: a CID-keyed font's own and
+    /// The matrix from the charstrings of each of the table's fonts, one for
+    /// each, to a text space of 1 em: a CID-keyed font's own and
     /// then the Top DICT's, either alone where the other is not given, and
     /// 0,001 where neither is. O(d) for the d bytes of the Font DICTs.
     pub fn matrices(&self, data: &[u8]) -> Vec<Affine> {
@@ -81,15 +79,8 @@ impl Top {
         {
             own = (0..fonts.count)
                 .map(|font| {
-                    let mut matrix = None;
-                    // A malformed DICT gives what it holds up to there.
-                    let _ = dict(fonts.get(data, font).ok()?, None, |op, operands| {
-                        if op == op::FONT_MATRIX {
-                            matrix = operands.first_chunk().copied();
-                        }
-                        Ok(())
-                    });
-                    matrix
+                    let mut fields = entries(fonts.get(data, font).ok()?);
+                    leading(fields.find(|&(op, _)| op == op::FONT_MATRIX)?.1)
                 })
                 .collect();
         }

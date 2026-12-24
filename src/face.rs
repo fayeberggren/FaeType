@@ -1056,7 +1056,7 @@ impl FaceInstance {
     #[cfg(target_os = "linux")]
     pub(crate) fn most_bytes(&self) -> usize {
         let face = &self.0.face;
-        let fonts = face.charstrings().map_or(0, |(cff, _)| cff.fonts.len());
+        let fonts = face.charstrings().map_or(0, |(cff, _)| cff.fonts());
         let own = size_of::<Instance>() + Globals::most_bytes(fonts);
         let Some(varied) = &self.0.varied else {
             return own;
@@ -1486,7 +1486,7 @@ impl FaceInstance {
                     let values = cff.hint_values(table, font, self.cff2_scalars()).ok()?;
                     Some(Blues::new(&values, limit))
                 };
-                let fonts = 0..cff.fonts.len();
+                let fonts = 0..cff.fonts();
                 fonts.map(|font| blues(font).unwrap_or_default()).collect()
             });
             let blues = blues.unwrap_or_default();

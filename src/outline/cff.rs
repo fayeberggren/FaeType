@@ -222,10 +222,10 @@ impl CffSink for Width {
 /// [`outline`] does. O(min(o, limit)) for the o operators and operands up to
 /// that one.
 pub(crate) fn width(source: &Source, glyph: u16, scratch: &mut Scratch, work: &mut Work) -> f32 {
-    let Ok(font) = source.cff.font(source.data, glyph) else {
+    let font = source.cff.font(source.data, glyph);
+    let Ok(private) = font.and_then(|font| source.cff.private(source.data, font)) else {
         return 0.0;
     };
-    let private = &source.cff.fonts[font];
     let mut width = Width(None);
     let _ = interpret_into::<false, _>(
         source,
@@ -746,10 +746,11 @@ struct Machine<'a, S: CffSink> {
 
 impl<'a, S: CffSink> Machine<'a, S> {
     /// Takes the local subroutines and default `vsindex` of `glyph`'s font.
-    /// O(log r) for r FDSelect ranges, O(1) for single-font CFF.
+    /// O(log r) for r FDSelect ranges, O(1) for single-font CFF, and once a
+    /// font O(as for [`Cff::private`]).
     fn select(&mut self, glyph: u16) -> Result<()> {
-        let font = self.source.cff.font(self.source.data, glyph)?;
-        let private = self.source.cff.fonts[font];
+        let Source { data, cff, .. } = self.source;
+        let private = cff.private(data, cff.font(data, glyph)?)?;
         self.local = private.subrs;
         self.vsindex = private.vsindex;
         self.regions = None;
