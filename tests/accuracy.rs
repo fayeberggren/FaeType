@@ -84,7 +84,7 @@ const SIZES: [f32; 7] = [8.0, 12.0, 16.0, 24.0, 48.0, 96.0, 288.0];
 const PHASES: [[f32; 2]; 4] = [[0.0, 0.0], [0.25, 0.0], [0.5, 0.5], [0.75, 0.25]];
 
 /// The furthest that a line of an exact shape lies from its curve, in pixels:
-/// under a tenth of a level in any pixel.
+/// under a tenth of a level in a pixel for each curve through it.
 const CUT: f64 = 1.0 / 4096.0;
 
 /// How far a figure may pass its recorded value, whose last digit it is.

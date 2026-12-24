@@ -234,10 +234,11 @@ each of its subcells that two lines cross. It compares:
 
 `tests/accuracy.rs` measures how near drawings come to their shapes. It computes
 the exact area that a shape's curves fill of each pixel, cut in `f64` into lines
-that stay within 1/4.096 px of them, overlapping contours as their union. So its
-errors, unlike those of `tests/raster.rs`, also hold what flattening, rounding,
-and supersampling cost. It draws, at 8, 12, 16, 24, 48, 96, and 288 px and four
-positions within a pixel:
+that stay within 1/4.096 px of them, overlapping contours as their union. For
+each curve through a pixel, that area is off by under a tenth of a level. The
+suite's errors, unlike those of `tests/raster.rs`, also hold what flattening,
+rounding, and supersampling cost. It draws, at 8, 12, 16, 24, 48, 96, and 288 px
+and four positions within a pixel:
 
 - 64 glyphs of each of 17 faces, unfitted against the outline, and grid-fitted
   against the fitted outline. Source Sans is variable and also drawn at the
