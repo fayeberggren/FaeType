@@ -512,7 +512,9 @@ impl<'a> Gdef<'a> {
         let store = u32_at(data, 14).ok().filter(|&at| minor >= 3 && at != 0);
         Ok(Gdef {
             classes: part(4).filter(|classes| is_whole(classes)),
-            lig_carets: part(8),
+            lig_carets: part(8).filter(|list| {
+                word(list, 2).is_some_and(|count| 4 + 2 * usize::from(count) <= list.len())
+            }),
             mark_classes: part(10),
             mark_sets: part(12).filter(|sets| {
                 let size = |count| 4 + 4 * usize::from(count);
@@ -839,6 +841,16 @@ pub mod tests {
         let parsed = Gdef::parse(&gdef.0).unwrap();
         assert_eq!(parsed.lig_carets(9, 5, 0, 1000, &[]), None);
         assert_eq!(parsed.lig_carets(11, 5, 0, 1000, &[]), None);
+        // A list that counts more ligatures than it has room for, of which the
+        // first has a caret.
+        let mut gdef = Bytes::default();
+        gdef.u16(1).u16(0).u16(0).u16(0).u16(12).u16(0);
+        gdef.u16(6).u16(1).u16(12).u16(1).u16(1).u16(9);
+        gdef.u16(1).u16(4).u16(1).i16(100);
+        let carets = |gdef: &[u8]| Gdef::parse(gdef).unwrap().lig_carets(9, 1, 0, 1000, &[]);
+        assert_eq!(carets(&gdef.0), Some(vec![100.0]));
+        gdef.0[15] = 9;
+        assert_eq!(carets(&gdef.0), None);
         // A ligature without carets.
         let mut gdef = Bytes::default();
         gdef.u16(1).u16(0).u16(0).u16(0).u16(12).u16(0);
