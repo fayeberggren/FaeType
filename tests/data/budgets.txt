@@ -51,9 +51,11 @@ gpu-cpu-side x86-64-v3 2863
 paint-emoji x86-64-v3 5040847
 math-lookup x86-64-v3 162
 math-stretch x86-64-v3 1208
-discovery-cold x86-64-v3 76835
-discovery-warm x86-64-v3 1852659
-label-generic x86-64-v3 38406
+discovery-cold x86-64-v3 76742
+discovery-warm x86-64-v3 702101
+discovery-new x86-64-v3 2576636
+discovery-full x86-64-v3 2778835
+label-generic x86-64-v3 36821
 
 shape-latin x86-64-v2 1467
 shape-devanagari x86-64-v2 5310
@@ -80,9 +82,11 @@ gpu-cpu-side x86-64-v2 3167
 paint-emoji x86-64-v2 5311049
 math-lookup x86-64-v2 181
 math-stretch x86-64-v2 1346
-discovery-cold x86-64-v2 79658
-discovery-warm x86-64-v2 1942933
-label-generic x86-64-v2 38611
+discovery-cold x86-64-v2 79562
+discovery-warm x86-64-v2 705483
+discovery-new x86-64-v2 2664896
+discovery-full x86-64-v2 2850911
+label-generic x86-64-v2 37497
 
 outline-glyf armv8.2-a 2677
 outline-cff2 armv8.2-a 23512
@@ -93,7 +97,6 @@ shared-cache-hit armv8.2-a 385
 math-lookup armv8.2-a 170
 math-stretch armv8.2-a 1511
 discovery-cold armv8.2-a 99906
-discovery-warm armv8.2-a 1965609
 
 outline-glyf armv8-a 2677
 outline-cff2 armv8-a 23512
@@ -104,4 +107,3 @@ shared-cache-hit armv8-a 385
 math-lookup armv8-a 170
 math-stretch armv8-a 1511
 discovery-cold armv8-a 99906
-discovery-warm armv8-a 1965556

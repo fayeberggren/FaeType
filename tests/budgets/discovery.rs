@@ -1,5 +1,5 @@
 //! The discovery rows: a cold scan of a pinned set of the test data's font
-//! files, a warm start from the index cache it writes, and a label laid out
+//! files, the starts that the cache it writes leaves cheap, and a label laid out
 //! again in a generic family.
 //!
 //! The set is the font files `tests/data/budgets-fonts.txt` lists, all from
@@ -45,7 +45,7 @@ const ROOTS: [&str; 8] = [
 ];
 
 const COLD_SCANS: usize = 3;
-const WARM_STARTS: usize = 10;
+const STARTS: usize = 10;
 const LABELS: usize = 100;
 
 /// A menu's label, and the configuration it finds its faces by: the
@@ -55,6 +55,10 @@ const CONFIGURATION: &str = "<fontconfig><alias><family>sans-serif</family><pref
     <family>Noto Sans</family><family>Source Sans Pro</family>
     <family>KaTeX_SansSerif</family><family>STIX Two Math</family>
     </prefer></alias></fontconfig>";
+
+/// How long after a change to a directory a scan first trusts it: until then
+/// another change could leave the same time.
+const SETTLED: Duration = Duration::from_millis(2_100);
 
 /// The modification time of the tree's directories: long past, so the
 /// walk trusts it, and the same in every run.
@@ -149,41 +153,103 @@ pub fn cold_scan(data: &Path, counter: &Counter) -> Result<Measured, String> {
     Ok(recorder.finish(what(faces, COLD_SCANS, "scans")))
 }
 
-/// A scan whose index cache is valid and whose directories are unchanged,
-/// after a cold scan that writes the cache. O(1 + n) scans for n warm
-/// starts.
-pub fn warm_start(data: &Path, counter: &Counter) -> Result<Measured, String> {
-    let (options, _dirs) = options(data)?;
-    let faces = FontCollection::scan(options.clone()).faces().len();
+/// A start whose cache holds: finding the chain of [`LABEL`] in `sans-serif`,
+/// which an earlier start asked for. O(2 + n) scans for n starts.
+pub fn start(data: &Path, counter: &Counter) -> Result<Measured, String> {
+    starts(data, counter, CacheState::Held, |_, _| Ok(()))
+}
+
+/// The same at a size that no start asked for, for which the settings are read
+/// and the list of all faces. O(2 + n) scans for n starts.
+pub fn start_anew(data: &Path, counter: &Counter) -> Result<Measured, String> {
+    starts(data, counter, CacheState::Held, |_, query| {
+        query.size = Some(query.size.map_or(1.0, |size| size + 1.0));
+        Ok(())
+    })
+}
+
+/// The same where the cache doesn't tell what it rests on, as once a day or
+/// after a change: everything is looked at, and nothing is read. O(2 + n) scans
+/// for n starts.
+pub fn full_look(data: &Path, counter: &Counter) -> Result<Measured, String> {
+    starts(data, counter, CacheState::Loaded, |cache, _| {
+        let entries = fs::read_dir(cache).map_err(|error| error.to_string())?;
+        for path in entries.flatten().map(|entry| entry.path()) {
+            if path.extension().is_some_and(|kind| kind == "basis") {
+                fs::remove_file(path).map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// [`STARTS`] starts that find the chain of [`LABEL`], after one that writes the
+/// cache, having read every font, and one that finds the heap which that left in
+/// pieces, as no program does; before each, `prepare` gets the cache's directory
+/// and the query of the last. Each has to find the cache in `state`. O(2 + n)
+/// scans for n starts.
+fn starts(
+    data: &Path,
+    counter: &Counter,
+    state: CacheState,
+    prepare: impl Fn(&Path, &mut Query) -> Result<(), String>,
+) -> Result<Measured, String> {
+    let (options, dirs) = configured(data)?;
+    let chain = |collection: &FontCollection, query: &Query| {
+        let chain = collection.fallback_chain(query, Script::Latin, "en", false);
+        chain.iter().flatten().count()
+    };
+    let mut query = Query::family("sans-serif");
+    std::thread::sleep(SETTLED);
+    let first = FontCollection::scan(options.clone());
+    let (faces, wanted) = (first.faces().len(), chain(&first, &query));
     let mut recorder = Recorder::new(counter);
-    for _ in 0..WARM_STARTS {
+    for at in 0..=STARTS {
+        prepare(&dirs[1].0.join("index"), &mut query)?;
         let options = options.clone();
-        let collection = recorder.part("scan", move || FontCollection::scan(options));
+        let start = || {
+            let collection = FontCollection::scan(options);
+            let found = chain(&collection, &query);
+            (collection, found)
+        };
+        let (collection, found) = match at {
+            0 => start(),
+            _ => recorder.part("start", start),
+        };
         let report = collection.report();
-        if report.cache != CacheState::Loaded || report.walk.read > 0 || report.cache_written {
+        if report.cache != state || report.walk.read > 0 || found != wanted {
             return Err(format!(
-                "a warm start's cache was {:?}, read {} files",
+                "a start's cache was {:?}, it read {} files and found {found} of {wanted} faces",
                 report.cache,
                 number(report.walk.read)
             ));
         }
-        recorder.end(1.0);
+        if at > 0 {
+            recorder.end(1.0);
+        }
     }
-    Ok(recorder.finish(what(faces, WARM_STARTS, "starts")))
+    Ok(recorder.finish(what(faces, STARTS, "starts")))
+}
+
+/// [`options`] with [`CONFIGURATION`]. O(f) for the set's f files.
+fn configured(data: &Path) -> Result<(Options, [TempDir; 2]), String> {
+    let (options, dirs) = options(data)?;
+    let config = dirs[1].0.join("fonts.conf");
+    let written = fs::write(&config, CONFIGURATION);
+    written.map_err(|error| format!("writing {}: {error}", config.display()))?;
+    let options = Options {
+        config: Some(config),
+        ..options
+    };
+    Ok((options, dirs))
 }
 
 /// [`LABEL`] laid out in `sans-serif` at 16 px, as an interface draws its
 /// labels anew each frame, after a first layout, which finds the family's
 /// chain and shapes the text once, per label. O(n) layouts for n labels.
 pub fn label(data: &Path, counter: &Counter) -> Result<Measured, String> {
-    let (options, dirs) = options(data)?;
-    let config = dirs[1].0.join("fonts.conf");
-    let written = fs::write(&config, CONFIGURATION);
-    written.map_err(|error| format!("writing {}: {error}", config.display()))?;
-    let collection = FontCollection::scan(Options {
-        config: Some(config),
-        ..options
-    });
+    let (options, _dirs) = configured(data)?;
+    let collection = FontCollection::scan(options);
     let query = Query::family("sans-serif");
     let chain = collection.fallback_chain(&query, Script::Latin, "en", false);
     let faces = chain.iter().flatten().count();

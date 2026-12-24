@@ -53,7 +53,7 @@ measures itself against.
 
 | Part | Owns | Cost |
 |---|---|---|
-| [Discovery](#discovery) | Font directories, the Fontconfig configuration subset, the face index cache | O(directories + files) per rescan |
+| [Discovery](#discovery) | Font directories, the Fontconfig configuration subset, the cache of what was found | O(directories + files) per rescan |
 | [Containers](#containers) | The file formats fonts come in: single fonts, collections, and the compressed web formats | O(output bytes) |
 | [Tables](#tables) | Zero-copy, bounds-checked readers over font bytes | O(1) per field read |
 | [Outlines](#outlines-and-variations) | Font variations, and the three outline formats: TrueType's `glyf`, the Compact Font Format (CFF), and its variable version CFF2 | O(points) per glyph |
@@ -92,7 +92,7 @@ Each part is built, in the module named here.
 | Shaping | `shape` | Every rule of the [shaping documents](shaping/shaping.md), and the shaping cache |
 | Paragraph layout | `layout` | `ParagraphLayout`, `Style`, `StyleSpan`, and every step of [Paragraph layout](#paragraph-layout) |
 | Math table | `tables::math` | `MathTable` through `FaceInstance::math(size)`: constants, glyph information, kerning, constructions, `stretch` |
-| Discovery | `discovery` | `FontCollection`: directories, the Fontconfig subset, face records, the index cache, rescan, matching, fallback, inotify watching |
+| Discovery | `discovery` | `FontCollection`: directories, the Fontconfig subset, face records, the cache, rescan, matching, fallback, inotify watching |
 | Rasterisation, CPU | `flatten`, `raster`, `overlap` | Flattening, what fills a glyph or path (`raster::Figure`), from the union of overlapping contours (`overlap`), and the [cells](#cells) that draw it (`raster::cells`) |
 | Rasterisation, GPU | `raster::gpu`, `shader` | The batch format (`RasterBatch`), and the accumulation and resolve kernels as SPIR-V 1.5, the binary form of Vulkan shaders, with their bindings, push constants, and dispatches per sequence. They match the cells bit for bit in the SPIR-V interpreter of the tests. The present kernels have not run on a device |
 | Sparse strips | `strips` | Binning, strips, gap windings, and spans |
@@ -1651,16 +1651,57 @@ Only one with an `fpgm` that covers 一, as Chinese fonts do, is asked, by at mo
 64 glyphs spread evenly over it. One in a WOFF or WOFF2 file is not asked, as
 its glyphs would have to be decoded.
 
-### Index cache
+### Cache
 
-The face records are kept in a file between runs:
+What a program finds is kept for the next one, which then neither reads the
+configuration nor walks the font directories nor knows of every face. All
+programs of a user share one directory, `$XDG_CACHE_HOME/faetype/` (`~/.cache`
+where the variable is unset), or one that the caller gives. It holds three kinds
+of file, each named by the checksum of what it depends on:
 
-| Subject | Rule |
+| File | Holds | A start reads it |
+|---|---|---|
+| `….basis` | What the other two rest on: a stamp (size, mtime, status-change time) of every path that decided them, the checksum of the index file, and the faces that `<selectfont>` rejects | Always |
+| `….look`, one for each query | The faces that matching and the first three steps of [fallback](#fallback) give the query, for every script and language: where each lies, its axis values, how it is drawn, and what orders it | When it asks what a program asked before |
+| `….faces` | The index: the records of all faces | When it asks something new, or a character comes that no face of the look has |
+
+**Stamped** are each configuration file and directory, and each place where one
+was looked for and was not; each font directory and each one below it; each link
+in them; and each file outside `/usr/share`. In `/usr/share` only the package
+manager writes, by putting a new file in the place of the old, which its
+directory shows.
+
+A start reads the basis and compares every stamp, in O(directories + files
+outside `/usr/share`). If all are as they were, nothing else is looked at. If one
+is not, or the basis is missing, it [looks at everything](#rescan) and writes a
+new basis, and an index if that changed. A look names its basis, so with a new
+one it is made again when next asked for.
+
+| Case | What happens |
 |---|---|
-| Place | `faces-v<format>.bin` in `$XDG_CACHE_HOME/<app>/faetype/`, or in a directory the caller gives. The caller gives `<app>` too. `$XDG_CACHE_HOME` defaults to `~/.cache` |
-| Form | Little-endian. Records read their strings, lists, and coverage in place |
-| Reading | Bounds-checked as untrusted input, and read into memory rather than mapped. Any process of the user can write the file, and a mapped file that shrinks faults its reader |
-| Writing | To a new temporary file, which is then renamed. Before that, temporary files more than an hour old, whose writers ended before the rename, are removed from the directory. After it, the files of earlier formats (`faces-v1.bin` up to the one before the current) are removed from the directory |
+| A font is overwritten in place in `/usr/share` | A look compares the size and mtime of each file it names, and who reads the index those of all files. A program that needs neither notices within a day, since a basis older than that counts for nothing |
+| The clock was set back | A basis from the future counts for nothing |
+| Something changed within 2 s before the look, or during it, or could not be read | No basis is written, so the next start looks at everything again |
+| The status-change times are the constant of a package store's image | The stamp names the device and inode instead, and holds until the system restarts |
+| A path of the configuration depends on the directory the program runs in | No basis is written |
+| Two programs write at once | Each writes a file of its own and renames it, so there is always one whole file. The same question gives the same bytes |
+| The disk is full, the directory can't be written, or there is no home | The start looks at everything, or makes the look again, as if there were no cache |
+| A file is damaged, or made to mislead | Each has a checksum, and every value is checked besides, as any program of the user can write it. The worst it can do is name other fonts that the user may read |
+
+- **What decides a file's name** is all that the answer depends on: the format,
+  the paths of the environment, the configuration file, and for a look the whole
+  query. A look answers for every language, and discovery evaluates no test of
+  the program's name.
+- **Never kept** is the face for a character that no face of a look has, since it
+  would tell what somebody wrote. A look tells which families were asked for.
+- **Only regular files are opened**, here and wherever discovery reads a file, so
+  a device or a pipe in a font's place is neither touched nor waited for. The
+  files are read into memory rather than mapped, as a mapped file that shrinks
+  faults its reader.
+- **Cleaning:** a program that writes a basis removes the files that nothing has
+  written for a month, and what passes 1.024 files.
+- **At most 32 looks** are written by a collection. Past them, matching finds the
+  one face that is asked for and makes no look, which costs several times as much.
 
 ### Rescan
 
@@ -1717,19 +1758,21 @@ that cover something in the same page of 256 code points, which an index made
 on first use lists.
 
 **Kept chains.** Paragraph layout asks for the same faces for every text of a
-style, so the collection keeps what it found, as face instances:
+style, so the collection keeps what it found:
 
-| Kept | Found by |
-|---|---|
-| The faces of steps 1 to 3 for a kind of run | The style's families, weight, width, slope, size, and variations; the script tags that rank its faces (below); the row of a Chinese, Japanese, or Korean run; and whether it is shown as emoji |
-| The last step's face for a cluster | The style, the script tags, and the cluster |
+| Kept | Found by | At most |
+|---|---|---|
+| The look of a query | The style's families, weight, width, slope, and size | 64 |
+| The faces of steps 1 to 3 for a kind of run | The same and the variations; the script tags that rank its faces (below); the row of a Chinese, Japanese, or Korean run; and whether it is shown as emoji | 64 |
+| The last step's face for a cluster | The style, the script tags, and the cluster | 4.096 |
 
+- A face of a chain is opened when the first cluster comes to it, so a Latin text
+  never opens the Chinese fonts behind it.
 - Runs of scripts that need no complex shaper share a chain. Chains share the
   instances of the faces they have in common, so grid fitting measures each
   once.
-- They take at most 1 MiB (`chains::LIMIT`), counting the most each instance
-  comes to hold as text is laid out and drawn. An entry that would pass it
-  drops all others. Layouts keep the chains they hold.
+- An entry past the most drops all others of its sort. Layouts keep the chains
+  they hold.
 - A rescan makes a collection that has none yet.
 - Threads share them under one lock, held to look an entry up or add one, and
   not while one is found.
@@ -1798,14 +1841,16 @@ comes first, as in Fontconfig.
 
 | Step | FæType | Caller |
 |---|---|---|
-| Warm start | A `FontCollection` loads from a valid index cache within the warm-start budget | Opens the faces it embeds |
-| Scan | Without a valid index, a scan builds a new `FontCollection`. It blocks until done | Runs the scan on its own thread. Until it ends, runs that need a system face draw `.notdef`. Then the caller swaps in the new collection, and reshapes and repaints the affected paragraphs |
+| Start | Where the [cache](#cache) holds, `FontCollection::scan` returns within the start's budget, having opened no font | Opens the faces it embeds |
+| Scan | Where it does not, the scan looks at everything. It blocks until done | Runs the scan on its own thread. Until it ends, runs that need a system face draw `.notdef`. Then the caller swaps in the new collection, and reshapes and repaints the affected paragraphs |
 | Rescan | A `Watcher` scans, and watches what it finds (below). Its rescan looks only where something changed, and gives a new collection if anything did | Polls the watcher's file descriptor in its event loop. When the watcher reports a change, runs its rescan on its own thread, with the descriptor out of the loop meanwhile |
 
 The watcher uses inotify, the kernel's file-change notices, behind one file
 descriptor. A scan or rescan looks at nothing before a watch reports each later
-change of what it finds. So nothing that changes after it began is lost, and
-what it found holds until an event says otherwise:
+change of what it finds. A start from the cache looks at nothing and so watches
+nothing yet: the watcher's descriptor is readable at once and a rescan due, which
+does both while the program already draws. So nothing that changes after it began
+is lost, and what it found holds until an event says otherwise:
 
 - **Font directories** are watched for their entries. An event names the one that
   was added, removed, or changed. The next rescan looks at that entry, at all
@@ -1845,16 +1890,16 @@ The faces of one file share its bytes, mapped or read, across rescans too.
 | | Mapped, the default | Read |
 |---|---|---|
 | Memory | Only the pages that are used, shared by every process that maps the file and with the page cache | Every loaded file whole, in each process |
-| A Latin text in Noto Sans on a desktop | 1,8 MiB, shared | 30,5 MiB, private |
-| Text in ten scripts with an emoji there | 4 MiB, shared | 30,7 MiB, private |
+| A Latin text in Noto Sans on a desktop | 0,3 MiB, shared | 0,6 MiB, private |
+| Text in eleven scripts with an emoji there | 3,3 MiB, shared | 30,9 MiB, private |
 | A file replaced by a new one, as package managers do | The loaded face keeps the old one | The same |
 | A file written over in place, as `cp` onto it does | Its bytes change under the face, for which Rust promises nothing | The loaded face stays as it is |
 | A file that gets shorter in place | The next read of a page past its end kills the process with `SIGBUS` | The loaded face stays as it is |
 
-A Latin text costs almost as much to read as any other there, because the faces
-of a kept chain all load when the chain is made, and that desktop's Fontconfig
-aliases add Noto Sans CJK (18,6 MiB) and Noto Color Emoji (10,2 MiB) to each. A
-chain of Noto Sans alone costs 0,6 MiB to read.
+A face loads when the first character comes to it, so the Latin text there costs
+Noto Sans alone. Chinese brings Noto Sans CJK (18,6 MiB), and an emoji Noto Color
+Emoji (10,2 MiB). Only [a look](#cache) that is made anew loads each of its faces
+once, to see that it does, and lets go of those that no text uses.
 
 Map in a program that can be started again. Read where its end costs more than
 the memory, as in a compositor, which takes the session with it. A compositor
@@ -2051,8 +2096,9 @@ wrote a strike chose what its glyphs look like.
 ### Other memory
 
 Font files under `/usr/share` are already mapped read-only and shared through
-the page cache, unless the caller [has them read](#reading-font-files). The face
-index cache is read into memory, and shaping caches stay private.
+the page cache, unless the caller [has them read](#reading-font-files). The files
+of [discovery's cache](#cache) are read into memory, and shaping caches stay
+private.
 
 ## Rasterisation
 
@@ -3800,7 +3846,7 @@ What FæType does when it cannot draw something as asked:
 | COLR or SVG over limits | Monochrome coverage: the outline, or the EBDT bitmap that replaces it at a strike's size. One log line names the glyph each time its picture is abandoned, which the [atlas](#atlas) then remembers |
 | Stroke past its limits (2¹⁹ vertices, 2²¹ points, 2²¹ steps along its dashes), or a stroke's or path's fill past 4 times the [fill-work limit](#fill-work) of the size it draws at | An empty outline |
 | Atlas full of glyphs used this frame | The remaining coverage glyphs draw through sparse strips each frame. The remaining colour glyphs and EBDT bitmaps draw as images kept beside the pages within their budget, and anew each frame only where the budget has no room for them. The next frame clears a page as it starts; where that is not enough, frames do so ever more rarely until what is shown changes |
-| Corrupt index cache | Discarded and rebuilt |
+| Corrupt file in discovery's cache | Discarded and made again |
 | Malformed or mismatched shared-cache strike | Ignored. The glyph is rasterised privately |
 | Standard error closed or broken, or its disk full | The log line is dropped |
 
@@ -3905,7 +3951,9 @@ change little or none of its code (3, the re-break).
 | Sparse strips | From glyph ID to the words that the GPU reads: the outline load, flattening, strips, and batch |
 | GPU rasterisation, CPU-side work | A frame of one sentence's distinct glyphs, per glyph: their flattening and jobs, the batch's words, each sequence's dispatch plan with its push constants, and each job's copy region (`raster::gpu`) |
 | Cold discovery scan | A scan without an index cache, and writing it, per face recorded. It sees the 852 font files (842 faces) that `tests/data/budgets-fonts.txt` lists, through a tree of links to them alone. They are fetched at pinned commits, and none is derived |
-| Warm start | The same files with every file and directory unchanged |
+| Start that asks what an earlier one asked | A scan of the same files whose cache holds, and the faces that `sans-serif` tries, opened. As none of the files is under `/usr/share`, each is compared with its stamp |
+| Start that asks something new | The same at a size that no start asked for, for which the index and the configuration are read |
+| Start that looks at everything (index valid) | The first again without its basis, while every file and directory is unchanged |
 | Label in a generic family | A paragraph layout of "Open file" in `sans-serif`, whose alias names four of those files' families, after a first one, through one shaping cache |
 
 The Measured columns give each row's P99 in `tests/data/budgets.txt` as a
@@ -3938,7 +3986,9 @@ multiple of its ceiling at that CPU level:
 | `MATH` constant or kern lookup | 200 | — | within (0,8 ×) | within (0,9 ×) | within (0,9 ×) | within (0,9 ×) |
 | `stretch` to a 10-repetition assembly | 3.000 | — | within (0,4 ×) | within (0,4 ×) | within (0,5 ×) | within (0,5 ×) |
 | Cold discovery scan | 120.000 per face | — | within (0,7 ×) | within (0,7 ×) | within (0,8 ×) | within (0,8 ×) |
-| Warm start (index valid) | 2 × 10⁶ | — | within (0,9 ×) | within (0,97 ×) | within (0,98 ×) | within (0,98 ×) |
+| Start that asks what an earlier one asked | 750.000 | — | within (0,9 ×) | within (0,9 ×) | not measured | not measured |
+| Start that asks something new | 3 × 10⁶ | — | within (0,9 ×) | within (0,9 ×) | not measured | not measured |
+| Start that looks at everything (index valid) | 3 × 10⁶ | — | within (0,9 ×) | within (0,95 ×) | not measured | not measured |
 | Label in a generic family, 9 characters, laid out again | Its budget file only | — | No ceiling | No ceiling | Not measured | Not measured |
 
 ## Tests
@@ -4237,8 +4287,11 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
 - **Discovery:** synthetic Fontconfig trees (includes, aliases, `selectfont`,
   and `match` edits for patterns and fonts), rescans after added, changed, and
   removed files, changes after every look of a scan and of a rescan, on the way
-  to every font, and past the kernel's queue of events, and two processes that
-  write the index cache at once, which the rename keeps whole.
+  to every font, and past the kernel's queue of events. For the cache: the same
+  answers with it as without, every kind of change between two starts, a font
+  that changed though the basis holds, damaged files and ones made to mislead, a
+  full disk, no place to write, a clock set back, and two processes that write at
+  once.
 - **Shared cache:**
   - eight processes that publish the same strike at once leave a valid file,
     whose entries match private rasterisation bit for bit;
@@ -4268,7 +4321,7 @@ No input may panic, and what comes of it has to be sound:
 | Runs and rules in small fonts made at random | The same glyphs with and without what a face keeps | The unit tests of `src/shape/` |
 | Edits of paragraphs of mixed scripts, tabs, and separators | Each equals a new layout, and draws anew only what it says | `src/layout/tests.rs` |
 | Strokes with random paths and styles | They cover what a stroke's definition does | `src/stroke/tests.rs` |
-| The index cache, faces indexed from mutated fonts, and Fontconfig documents | A cache that differs is refused | `src/discovery/tests.rs` |
+| The cache's files, faces indexed from mutated fonts, and Fontconfig documents | A file of the cache that differs is refused | `src/discovery/tests.rs` |
 | Strike files | One that differs is ignored | `src/shared/tests.rs` |
 
 What once failed stays as a test of its own.

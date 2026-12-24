@@ -29,12 +29,12 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
-use super::Environment;
 use super::matching::Name;
 use super::rules::{
     Compare, Edit, FontPattern, FontProperty, Mode, Qual, Rule, Rules, Select, Step, Test,
     TestProperty, Value,
 };
+use super::{Environment, store};
 use crate::xml::{self, Element, Node};
 
 /// The deepest include below the root file.
@@ -85,6 +85,8 @@ pub struct Config {
     pub(crate) pattern_rules: Rules,
     pub(crate) font_rules: Rules,
     pub(crate) select: Select,
+    /// Whether a path in it is relative to the current directory.
+    pub(crate) relative: bool,
     pub diagnostics: Diagnostics,
 }
 
@@ -336,7 +338,7 @@ impl Loader<'_> {
         let file = fs::metadata(path).is_ok_and(|meta| meta.is_file());
         let mut bytes = Vec::new();
         let read = file.then(|| {
-            let file = fs::File::open(path)?;
+            let (file, _) = store::open_regular(path)?;
             file.take(MAX_FILE + 1).read_to_end(&mut bytes)
         });
         #[cfg(test)]
@@ -410,6 +412,7 @@ impl Loader<'_> {
         for base in bases {
             let text = base.to_string_lossy();
             if let Some(path) = expand_home(&text, environment.home.as_deref()) {
+                self.config.relative |= path.is_relative();
                 let path = absolute(&path);
                 if self.directories.insert(path.clone()) {
                     self.config.directories.push(path);
@@ -702,7 +705,10 @@ impl Loader<'_> {
                             continue;
                         };
                         let glob = match glob.starts_with("..") {
-                            true => absolute(&glob),
+                            true => {
+                                self.config.relative = true;
+                                absolute(&glob)
+                            }
                             false => clean(&glob),
                         };
                         let glob = glob.to_string_lossy().into_owned();

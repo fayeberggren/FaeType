@@ -56,26 +56,25 @@ unsafe extern "C" {
     fn inotify_rm_watch(fd: c_int, wd: c_int) -> c_int;
 }
 
-/// `IN_NONBLOCK` and `IN_CLOEXEC`: `O_NONBLOCK` and `O_CLOEXEC`, whose
-/// values these architectures share; elsewhere there is no watcher.
-#[cfg(any(
+/// `O_NONBLOCK`, whose value these architectures share.
+pub(super) const O_NONBLOCK: Option<c_int> = match cfg!(any(
     target_arch = "x86_64",
     target_arch = "x86",
     target_arch = "aarch64",
     target_arch = "arm",
     target_arch = "riscv64",
     target_arch = "loongarch64",
-))]
-pub(crate) const FLAGS: Option<c_int> = Some(0o4000 | 0o2_000_000);
-#[cfg(not(any(
-    target_arch = "x86_64",
-    target_arch = "x86",
-    target_arch = "aarch64",
-    target_arch = "arm",
-    target_arch = "riscv64",
-    target_arch = "loongarch64",
-)))]
-pub(crate) const FLAGS: Option<c_int> = None;
+)) {
+    true => Some(0o4000),
+    false => None,
+};
+
+/// `IN_NONBLOCK` and `IN_CLOEXEC`: [`O_NONBLOCK`] and `O_CLOEXEC`, which the
+/// same architectures share; elsewhere there is no watcher.
+pub(crate) const FLAGS: Option<c_int> = match O_NONBLOCK {
+    Some(flag) => Some(flag | 0o2_000_000),
+    None => None,
+};
 
 /// The inotify event bits discovery reads (`<sys/inotify.h>`).
 const IN_ATTRIB: u32 = 0x4;
@@ -150,9 +149,11 @@ pub(super) struct FontDirectory {
 }
 
 impl Watcher {
-    /// Scans as [`FontCollection::scan`] does, watching what the scan finds.
-    /// An error where the process gets no inotify descriptor. O(as for
-    /// [`FontCollection::scan`]).
+    /// Starts as [`FontCollection::scan`] does, watching what a scan finds. Where
+    /// the cache still holds, nothing is scanned, and so nothing watched yet:
+    /// then the descriptor is readable at once, and [`Watcher::read`] says that a
+    /// rescan is due, which watches and looks at everything. An error where the
+    /// process gets no inotify descriptor. O(as for [`FontCollection::scan`]).
     pub fn new(options: Options) -> io::Result<Watcher> {
         let Some(flags) = FLAGS else {
             return Err(io::Error::from(io::ErrorKind::Unsupported));
@@ -172,11 +173,14 @@ impl Watcher {
             by_watch: HashMap::new(),
             fonts: HashMap::new(),
             everything: true,
-            changed: false,
+            changed: true,
             unwatched: 0,
             old: Vec::new(),
         };
         let collection = Arc::new(FontCollection::scan_with(options, Some(&mut watches)));
+        if watches.changed {
+            watches.wake();
+        }
         Ok(Watcher {
             collection,
             watches,
@@ -267,6 +271,15 @@ impl Watches {
                     self.changed = true;
                 }
             }
+        }
+    }
+
+    /// Makes the descriptor readable: a watch that goes queues an event, which
+    /// tells of no directory. O(1).
+    fn wake(&mut self) {
+        match add(&self.inotify, Path::new("/")) {
+            Some(wd) => remove(&self.inotify, wd),
+            None => self.unwatched += 1,
         }
     }
 

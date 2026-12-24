@@ -1052,25 +1052,6 @@ impl FaceInstance {
         kept(varied).get_or_init(|| scalars().unwrap_or_default())
     }
 
-    /// The most bytes its data ever holds, with all it fills on first use.
-    /// O(1), after the face's `BASE` table is checked ([`Face::base`]).
-    #[cfg(target_os = "linux")]
-    pub(crate) fn most_bytes(&self) -> usize {
-        let face = &self.0.face;
-        let fonts = face.charstrings().map_or(0, |(cff, _)| cff.fonts());
-        let own = size_of::<Instance>() + Globals::most_bytes(fonts);
-        let Some(varied) = &self.0.varied else {
-            return own;
-        };
-        let base = face.base().and_then(base::variation_store);
-        let [hvar, vvar] = [face.hvar(), face.vvar()].map(|its| its.map(|its| its.store));
-        let mvar = face.mvar().map(|mvar| mvar.store);
-        let stores = [face.gdef_store(), base, hvar, vvar, mvar, face.cff2_store()];
-        let regions = stores.into_iter().flatten().map(|its| its.region_count());
-        let words = varied.coords.len() + regions.sum::<usize>() + self.tuples().len();
-        own + size_of::<Varied>() + 4 * words + 8 * DELTAS
-    }
-
     /// The region scalars of `GDEF`'s variation store at the instance,
     /// empty at the default location or without one. O(r × a) once.
     pub fn layout_scalars(&self) -> &[f32] {

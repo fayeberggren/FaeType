@@ -1,41 +1,26 @@
-//! The face index cache (`docs/design.md`, Discovery, Index cache):
-//! `faces-v<FORMAT>.bin` in the cache directory.
+//! The cached index (`docs/design.md`, Discovery, Cache): the file of
+//! [`FACES`](super::store::FACES) in the cache directory.
 //!
-//! The file is little-endian: the magic `FTfi`, the format, the payload's
-//! length and [`checksum`], then the payload: the walked directories with
-//! how many files each has and their entries' names in one run of bytes;
-//! the face records' [`Records`], their strings in one run of text and, in
-//! one run of data, the files' paths and then each face's lists and
-//! coverage in turn; the walked files, each with its path's length, its
-//! size, its times, its face count, and whether its read was refused; and
-//! each file's face records in turn, a fixed number of bytes each
+//! It holds the walked directories with how many files each has and their
+//! entries' names in one run of bytes; the face records' [`Records`], their
+//! strings in one run of text and, in one run of data, the files' paths and
+//! then each face's lists and coverage in turn; the walked files, each with its
+//! path's length, its size, its times, its face count, and whether its read was
+//! refused; and each file's face records in turn, a fixed number of bytes each
 //! ([`FACE`]). The data's parts are told by their lengths alone, so that no
-//! two faces can share one. Any process of the user can write it, so it is
-//! untrusted input: every count is checked against the bytes left and
-//! against the limit the scan keeps to (faces per file, names, instances,
-//! scripts, pages, and the index's totals) before anything is allocated,
-//! every place in the records is checked to lie within them, every value is
-//! validated as the scan that wrote it would have made it, and a file that
-//! fails any check is discarded and the index rebuilt. So the decoded index
-//! takes memory linear in the file's size.
+//! two faces can share one. It is untrusted input: every count is checked
+//! against the bytes left and against the limit the scan keeps to (faces per
+//! file, names, instances, scripts, pages, and the index's totals) before
+//! anything is allocated, every place in the records is checked to lie within
+//! them, every value is validated as the scan that wrote it would have made it,
+//! and a file that fails any check is discarded and the index rebuilt. So the
+//! decoded index takes memory linear in the file's size.
 //!
-//! The file is read whole into memory, not mapped: the records read their
-//! parts from its text and data in place, and a mapping of a file other
-//! processes write could fault if one truncated it. It is written to a new
-//! temporary file in the same directory, unique to the process, the
-//! write, and the time, and renamed over the old one, so a reader or a
-//! second writer sees one whole file or the other; then the files of
-//! earlier formats in the directory are removed. A writer that ends before
-//! the rename leaves its temporary file, which a later write removes
-//! ([`remove_abandoned`]).
+//! The records read their parts from its text and data in place.
 
-use std::fs;
-use std::io::{self, Read, Write};
+use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::record::{
     Axes, ColorFormats, Coverage, FIXED_MAX, FaceRecord, INSTANCE_ENTRY, ITALIC_RANGE, Interval,
@@ -43,28 +28,16 @@ use super::record::{
     Parts, Records, Span, Str, TAG_ENTRY, WEIGHT_RANGE, WIDTH_RANGE, name_entry,
 };
 use super::scan::{Directory, Entries, FileEntry, Index, Kind, MAX_INDEX_FACES, Totals};
+use super::store::{Corrupt, Reader, TRUNCATED, Writer, is_path};
 
 /// The most directory entries a cache file holds.
 pub const MAX_ENTRIES: usize = 1 << 18;
 
-/// Linux's `PATH_MAX`, with its NUL, and `NAME_MAX`.
-const MAX_PATH: usize = 4096;
+/// Linux's `NAME_MAX`.
 const MAX_NAME: usize = 255;
-
-/// The cache format, in the file name and the header; a change to what
-/// the file holds increments it.
-pub const FORMAT: u32 = 13;
-
-const MAGIC: &[u8; 4] = b"FTfi";
-
-/// The header: magic, format, payload length, payload checksum.
-const HEADER: usize = 4 + 4 + 8 + 8;
 
 /// The most directories or files reserved ahead of reading them.
 const RESERVE: usize = 1024;
-
-/// The largest cache file read: 256 MiB.
-const MAX_SIZE: u64 = 256 << 20;
 
 /// The bytes of a face record: its index; its six names' places in the
 /// text (start, then length, `u16::MAX` for none); its count of family
@@ -80,155 +53,14 @@ pub(crate) const FACE: usize = 4 + 6 * 6 + 2 + 4 * 8 + 3 + 2 + 2 + 4;
 /// read was refused, else 0.
 const FILE: usize = 4 + 8 + 8 + 8 + 4 + 1;
 
-/// The cache file's name.
-pub fn file_name() -> String {
-    format_file_name(FORMAT)
-}
-
-/// The name of the cache file of format `format`. O(1).
-fn format_file_name(format: u32) -> String {
-    format!("faces-v{format}.bin")
-}
-
-/// Why a cache file was discarded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Corrupt(pub &'static str);
-
-/// The index in the cache file of `dir`: `Ok(None)` when there is none,
-/// `Err` when it is unreadable or fails a check. O(n) for n bytes.
-pub(crate) fn load(dir: &Path) -> Result<Option<Index>, Corrupt> {
-    let path = dir.join(file_name());
-    let meta = match fs::metadata(&path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(Corrupt("unreadable")),
-    };
-    if !meta.is_file() {
-        return Err(Corrupt("not a file"));
-    }
-    // A file that grows after the check is read only past the limit; one
-    // of the size the check saw is read without growing the buffer.
-    let mut data = Vec::with_capacity(meta.len().min(MAX_SIZE) as usize + 1);
-    fs::File::open(&path)
-        .and_then(|file| file.take(MAX_SIZE + 1).read_to_end(&mut data))
-        .map_err(|_| Corrupt("unreadable"))?;
-    if data.len() as u64 > MAX_SIZE {
-        return Err(Corrupt("too large"));
-    }
-    decode(&data).map(Some)
-}
-
-/// The age past which a temporary file is one whose writer ended: a write
-/// takes seconds, and a writer that was suspended for longer finds its file
-/// gone when it renames it, and fails as on any other error.
-const ABANDONED: Duration = Duration::from_secs(3600);
-
-/// Writes `index` to the cache file of `dir`, creating the directory and
-/// first removing abandoned temporary files there ([`remove_abandoned`]),
-/// and then removes the cache files of earlier formats
-/// ([`remove_earlier_formats`]); an index past what [`load`] accepts is
-/// not written. O(n + e + FORMAT) for n bytes written and e entries of
-/// `dir`.
-pub(crate) fn store(dir: &Path, index: &Index) -> io::Result<()> {
-    let entries: usize = index.directories.iter().map(|d| d.entries.ends.len()).sum();
-    let data = encode(index);
-    if entries > MAX_ENTRIES || data.len() as u64 > MAX_SIZE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "the index is past the cache file's limits",
-        ));
-    }
-    fs::create_dir_all(dir)?;
-    remove_abandoned(dir);
-    static WRITES: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos());
-    let mut file = None;
-    // A name another process took, such as one of the same number in
-    // another PID namespace, is passed over for the next.
-    for _ in 0..16 {
-        let temporary = dir.join(format!(
-            ".{}.{}.{}.{nanos}.tmp",
-            file_name(),
-            std::process::id(),
-            WRITES.fetch_add(1, Ordering::Relaxed)
-        ));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-        {
-            Ok(opened) => {
-                file = Some((opened, temporary));
-                break;
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    let Some((mut file, temporary)) = file else {
-        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
-    };
-    let written = file.write_all(&data).and_then(|()| file.sync_all());
-    let renamed = written.and_then(|()| fs::rename(&temporary, dir.join(file_name())));
-    if renamed.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    renamed?;
-    remove_earlier_formats(dir);
-    Ok(())
-}
-
-/// Removes from `dir` the temporary files of a cache of any format, as
-/// [`store`] names them, whose modification time is more than
-/// [`ABANDONED`] from now, and nothing else. A file it fails to remove
-/// stays, for the next write to try again. O(e) for e entries of `dir`.
-fn remove_abandoned(dir: &Path) {
-    let now = SystemTime::now();
-    let abandoned = |entry: &fs::DirEntry| {
-        let modified = entry.metadata().and_then(|meta| meta.modified());
-        modified.is_ok_and(|modified| {
-            let age = now.duration_since(modified);
-            age.unwrap_or_else(|later| later.duration()) > ABANDONED
-        })
-    };
-    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        if is_temporary(entry.file_name().as_bytes()) && abandoned(&entry) {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
-}
-
-/// Whether `name` is one [`store`] gives a temporary file, of any format:
-/// `.faces-v<format>.bin.<process>.<write>.<time>.tmp`. O(name length).
-fn is_temporary(name: &[u8]) -> bool {
-    let is_number = |part: &&[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
-    let name = name.strip_prefix(b".faces-v");
-    let Some(name) = name.and_then(|name| name.strip_suffix(b".tmp")) else {
-        return false;
-    };
-    let parts: Vec<&[u8]> = name.split(|&byte| byte == b'.').collect();
-    matches!(parts[..], [format, b"bin", process, write, time]
-        if [format, process, write, time].iter().all(is_number))
-}
-
-/// Removes from `dir` the cache files of the formats before [`FORMAT`],
-/// from the first, 1, each named as [`file_name`] names this one, and
-/// nothing else: not the files of later formats, which a newer version of
-/// the application sharing the directory writes and would write again at
-/// every start. A file it fails to remove stays, for the next write to try
-/// again. O(FORMAT) removals.
-fn remove_earlier_formats(dir: &Path) {
-    for format in 1..FORMAT {
-        let _ = fs::remove_file(dir.join(format_file_name(format)));
-    }
-}
-
-/// The cache file's bytes of `index`: what its records hold, wherever it
+/// The body of the file of `index`: what its records hold, wherever it
 /// lies, copied into one text and one data, so equal indexes encode
-/// equally. O(n).
-pub(crate) fn encode(index: &Index) -> Vec<u8> {
+/// equally; an error for one past what [`decode`] accepts. O(n).
+pub(crate) fn encode(index: &Index) -> io::Result<Vec<u8>> {
+    let entries: usize = index.directories.iter().map(|d| d.entries.ends.len()).sum();
+    if entries > MAX_ENTRIES {
+        return Err(io::Error::from(io::ErrorKind::FileTooLarge));
+    }
     let mut payload = Writer::default();
     payload.u32(index.directories.len() as u32);
     for dir in &index.directories {
@@ -266,50 +98,7 @@ pub(crate) fn encode(index: &Index) -> Vec<u8> {
     payload.bytes(records.text.as_bytes());
     payload.bytes(&records.data);
     payload.0.extend_from_slice(&tables.0);
-    let payload = payload.0;
-    let mut out = Vec::with_capacity(HEADER + payload.len());
-    out.extend(MAGIC);
-    out.extend(FORMAT.to_le_bytes());
-    out.extend((payload.len() as u64).to_le_bytes());
-    out.extend(checksum(&payload).to_le_bytes());
-    out.extend(payload);
-    out
-}
-
-/// The payload's checksum: each 8-byte little-endian word, the last padded
-/// with zeros, is xored into the state, and the 128-bit product of that
-/// and an odd constant becomes the state, its high half xored onto its low
-/// half. The product's carries make how a changed word moves the state
-/// depend on the data, so no change of several words cancels out for
-/// every payload. It detects corruption, not a crafted file; the decoder
-/// checks every value either way. At four words a loop step it retires
-/// about four instructions per 8 bytes, at x86-64-v2 and at x86-64-v3.
-/// O(n) for n bytes.
-pub(crate) fn checksum(payload: &[u8]) -> u64 {
-    let step = |state: u64, word: u64| {
-        let product = u128::from(state ^ word) * 0x9e37_79b9_7f4a_7c15;
-        product as u64 ^ (product >> 64) as u64
-    };
-    let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("8 bytes"));
-    let mut state = 0x243f_6a88_85a3_08d3;
-    let mut blocks = payload.chunks_exact(32);
-    for block in &mut blocks {
-        state = step(state, word(&block[..8]));
-        state = step(state, word(&block[8..16]));
-        state = step(state, word(&block[16..24]));
-        state = step(state, word(&block[24..]));
-    }
-    let mut words = blocks.remainder().chunks_exact(8);
-    for chunk in &mut words {
-        state = step(state, word(chunk));
-    }
-    let rest = words.remainder();
-    if !rest.is_empty() {
-        let mut last = [0; 8];
-        last[..rest.len()].copy_from_slice(rest);
-        state = step(state, u64::from_le_bytes(last));
-    }
-    state
+    Ok(payload.0)
 }
 
 /// Writes `face`'s [`FACE`] bytes to `out`, its parts copied to `records`;
@@ -393,26 +182,7 @@ fn record(out: &mut Writer, records: &mut Records, face: &FaceRecord) {
 /// bytes: no two faces share a part, and each pair of a face's family names,
 /// at most [`MAX_NAMES`] of [`MAX_NAME_BYTES`], is compared.
 pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
-    let mut header = Reader { data, at: 0 };
-    if header.take(4)? != MAGIC {
-        return Err(Corrupt("not a cache file"));
-    }
-    if header.u32()? != FORMAT {
-        return Err(Corrupt("another format"));
-    }
-    let length = header.u64()?;
-    let sum = header.u64()?;
-    let payload = &data[HEADER..];
-    if payload.len() as u64 != length {
-        return Err(Corrupt("length"));
-    }
-    if checksum(payload) != sum {
-        return Err(Corrupt("checksum"));
-    }
-    let mut reader = Reader {
-        data: payload,
-        at: 0,
-    };
+    let mut reader = Reader::new(data);
     let mut index = Index::default();
     // A directory takes at least its path's length, two times, two counts, and
     // its names' length.
@@ -421,7 +191,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
     let mut entries_left = MAX_ENTRIES;
     let mut first_file = 0_u32;
     for _ in 0..count {
-        let path = reader.path()?;
+        let path = reader.path()?.to_owned();
         let mtime = reader.i64()?;
         let ctime = reader.i64()?;
         let files = reader.u32()?;
@@ -490,7 +260,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
             len: field(0),
         };
         let path = records.data.get(path_at.range()).unwrap_or_default();
-        if path.first() != Some(&b'/') || path.len() >= MAX_PATH {
+        if !is_path(path) {
             return Err(Corrupt("path"));
         }
         paths_end += path_at.len;
@@ -526,7 +296,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
         return Err(Corrupt("path"));
     }
     let count = faces as usize;
-    if count.saturating_mul(FACE) > reader.data.len() - reader.at {
+    if count.saturating_mul(FACE) > reader.left() {
         return Err(TRUNCATED);
     }
     index.faces.reserve_exact(count);
@@ -550,7 +320,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
             index.faces.push(face);
         }
     }
-    if reader.at != payload.len() || parts_end as usize != records.data.len() {
+    if reader.left() > 0 || parts_end as usize != records.data.len() {
         return Err(Corrupt("trailing bytes"));
     }
     Ok(index)
@@ -740,128 +510,4 @@ fn valid_name(records: &Records, at: Str) -> bool {
         && end <= text.len() as u64
         && boundary(at.start as usize)
         && boundary(end as usize)
-}
-
-/// Little-endian bytes, field by field.
-#[derive(Default)]
-struct Writer(Vec<u8>);
-
-impl Writer {
-    fn u8(&mut self, value: u8) {
-        self.0.push(value);
-    }
-
-    fn u16(&mut self, value: u16) {
-        self.0.extend(value.to_le_bytes());
-    }
-
-    fn u32(&mut self, value: u32) {
-        self.0.extend(value.to_le_bytes());
-    }
-
-    fn u64(&mut self, value: u64) {
-        self.0.extend(value.to_le_bytes());
-    }
-
-    fn i64(&mut self, value: i64) {
-        self.0.extend(value.to_le_bytes());
-    }
-
-    fn f32(&mut self, value: f32) {
-        self.0.extend(value.to_bits().to_le_bytes());
-    }
-
-    /// A length, then the bytes.
-    fn bytes(&mut self, bytes: &[u8]) {
-        self.u32(bytes.len() as u32);
-        self.0.extend(bytes);
-    }
-}
-
-/// A cursor over the payload whose reads check the length.
-struct Reader<'a> {
-    data: &'a [u8],
-    at: usize,
-}
-
-const TRUNCATED: Corrupt = Corrupt("truncated");
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, count: usize) -> Result<&'a [u8], Corrupt> {
-        let end = self.at.checked_add(count).ok_or(TRUNCATED)?;
-        let bytes = self.data.get(self.at..end).ok_or(TRUNCATED)?;
-        self.at = end;
-        Ok(bytes)
-    }
-
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], Corrupt> {
-        Ok(self.take(N)?.try_into().expect("N bytes"))
-    }
-
-    fn u32(&mut self) -> Result<u32, Corrupt> {
-        Ok(u32::from_le_bytes(self.array()?))
-    }
-
-    fn u64(&mut self) -> Result<u64, Corrupt> {
-        Ok(u64::from_le_bytes(self.array()?))
-    }
-
-    fn i64(&mut self) -> Result<i64, Corrupt> {
-        Ok(i64::from_le_bytes(self.array()?))
-    }
-
-    /// A count of items of at least `size` bytes each, at most `max` and
-    /// checked against the bytes left, so no count allocates more than the
-    /// file holds.
-    fn count(&mut self, size: usize, max: usize) -> Result<usize, Corrupt> {
-        let count = self.u32()? as usize;
-        if count > max {
-            return Err(Corrupt("count"));
-        }
-        if count.saturating_mul(size) > self.data.len() - self.at {
-            return Err(TRUNCATED);
-        }
-        Ok(count)
-    }
-
-    fn bytes(&mut self) -> Result<&'a [u8], Corrupt> {
-        let length = self.u32()? as usize;
-        self.take(length)
-    }
-
-    /// An absolute path within Linux's `PATH_MAX`.
-    fn path(&mut self) -> Result<PathBuf, Corrupt> {
-        let bytes = self.bytes()?;
-        if bytes.first() != Some(&b'/') || bytes.len() >= MAX_PATH || bytes.contains(&0) {
-            return Err(Corrupt("path"));
-        }
-        Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Both scans find a target at every place in every length to 300
-    /// bytes.
-    #[test]
-    fn scans_find_a_target_anywhere() {
-        for length in 0..300 {
-            let mut bytes = vec![b'a'; length];
-            assert!(!has_zero_byte(&bytes) && !holds_either(&bytes, [b'/', 0]));
-            for at in 0..length {
-                for target in [0, b'/'] {
-                    bytes[at] = target;
-                    assert_eq!(has_zero_byte(&bytes), target == 0, "{length} {at}");
-                    assert!(holds_either(&bytes, [b'/', 0]), "{length} {at}");
-                    assert!(!holds_either(&bytes, *b"bc"), "{length} {at}");
-                }
-                bytes[at] = b'a';
-            }
-            // A byte above every target is none.
-            bytes.fill(0xff);
-            assert!(!has_zero_byte(&bytes) && !holds_either(&bytes, [b'/', 0]));
-        }
-    }
 }

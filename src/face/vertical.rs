@@ -242,14 +242,6 @@ mod tests {
         let far = with(&[vec![0; 3], vec![32_767; 3], vec![-32_768; 3]], true);
         let expected = [[900.0, 250.0, -65_535.0], [65_535.0, 250.0, 65_535.0]];
         assert_eq!(lines(&far, 900.0), expected);
-        // An instance may come to hold a scalar for each region of the store.
-        #[cfg(target_os = "linux")]
-        {
-            let most = |face: &Arc<Face>| {
-                FaceInstance::new(face.clone(), &[(Tag::new(b"wght"), 900.0)]).most_bytes()
-            };
-            assert_eq!(most(&far), most(&moved) + 2 * size_of::<f32>());
-        }
     }
 
     #[test]

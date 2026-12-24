@@ -19,7 +19,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::chain::Chain;
+use crate::chain::{Chain, Late};
 use crate::color;
 #[cfg(target_os = "linux")]
 use crate::discovery::{FontCollection, Query};
@@ -163,8 +163,8 @@ impl Resolver {
         self.0.entry(key).or_insert_with(|| {
             let chain = match &style.faces {
                 Faces::Chain(chain) => {
-                    let first = chain.first().cloned();
-                    Arc::new(Chain::new(first, chain.clone(), Vec::new()))
+                    let faces = chain.iter().cloned().map(Late::from).collect();
+                    Arc::new(Chain::new(None, faces, Vec::new()))
                 }
                 #[cfg(target_os = "linux")]
                 Faces::Families(Families {
@@ -184,7 +184,7 @@ impl Resolver {
     /// which `style`'s chain does not cover; `None` for a chain style. O(as
     /// for [`FontCollection::beyond`]).
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-    pub fn beyond(&self, style: &Style, cluster: &str, script: Script) -> Option<FaceInstance> {
+    pub fn beyond(style: &Style, cluster: &str, script: Script) -> Option<FaceInstance> {
         match &style.faces {
             Faces::Chain(_) => None,
             #[cfg(target_os = "linux")]
@@ -202,11 +202,11 @@ impl Resolver {
     /// first face. O(chain) and [`Resolver::chain`].
     fn style_faces(&mut self, style: &Style) -> StyleFaces {
         let (chain, _) = self.chain(style, Script::Common, Presentation::Text);
-        let first = chain.first.clone();
-        let mut faces = chain.faces.iter();
+        let first = chain.first().cloned();
+        let mut faces = chain.faces.iter().filter_map(Late::get);
         let found = faces.find(|face| face.glyph('\u{2026}').is_some()).cloned();
         let ellipsis = found
-            .or_else(|| self.beyond(style, "\u{2026}", Script::Common))
+            .or_else(|| Resolver::beyond(style, "\u{2026}", Script::Common))
             .or_else(|| first.clone());
         StyleFaces { first, ellipsis }
     }

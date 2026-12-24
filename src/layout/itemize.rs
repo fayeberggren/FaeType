@@ -30,6 +30,7 @@ use std::cell::LazyCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::chain::Late;
 use crate::face::FaceInstance;
 use crate::lookup::Seed;
 use crate::shape::{ShapeCache, is_default_ignorable};
@@ -222,20 +223,26 @@ fn face_of(
     let (style, first) = (&styled.style, styled.faces.first.as_ref());
     let (chain, colour_glyphs) = resolver.chain(style, script, presentation);
     // Whether the cluster tries a face of the chain before the others.
-    let early = |index: usize, face: &FaceInstance| match order {
+    let early = |index: usize, late: &Late| match order {
         Order::Chain => true,
-        Order::Emoji => chain.colour[index],
+        Order::Emoji => late.colour,
+        Order::Text if !late.colour => true,
         // The style's first face keeps its glyphs.
-        Order::Text if !chain.colour[index] || Some(face) == first => true,
-        Order::Text => base_glyph(face, base, selector)
-            .is_none_or(|glyph| !colour_glyphs.has(index, face, glyph)),
+        Order::Text => late.get().is_none_or(|face| {
+            Some(face) == first
+                || base_glyph(face, base, selector)
+                    .is_none_or(|glyph| !colour_glyphs.has(index, face, glyph))
+        }),
     };
     let of_chain = |wanted: bool| {
         let faces = chain.faces.iter().enumerate();
         let group = faces.filter(move |&(index, face)| early(index, face) == wanted);
         group.map(|(_, face)| face)
     };
-    let ranked = || of_chain(true).chain(&chain.emoji).chain(of_chain(false));
+    let ranked = || {
+        let faces = of_chain(true).chain(&chain.emoji).chain(of_chain(false));
+        faces.filter_map(Late::get)
+    };
     let composed = normalize::normalize(cluster, Form::Nfc);
     // Most clusters have one form.
     let decomposed = LazyCell::new(|| {
@@ -248,10 +255,9 @@ fn face_of(
     if let Some(face) = whole {
         return (Some(face.clone()), presentation);
     }
-    let covering_base = ranked().find(|face| covers(face, base)).cloned();
-    let face = resolver
-        .beyond(style, cluster, script)
-        .or(covering_base)
+    let covering_base = || ranked().find(|face| covers(face, base)).cloned();
+    let face = Resolver::beyond(style, cluster, script)
+        .or_else(covering_base)
         .or_else(|| first.cloned());
     (face, presentation)
 }

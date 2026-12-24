@@ -253,6 +253,8 @@ pub struct WalkStats {
     /// refused is tried again once its size or status-change time changes,
     /// any other by the next walk.
     pub unreadable: usize,
+    /// Those of them that the next walk tries again.
+    pub retried: usize,
     /// Links to nothing.
     pub dangling: usize,
     /// Files and directories a `<selectfont>` glob rejects.
@@ -265,11 +267,17 @@ impl WalkStats {
         self.reused + self.read
     }
 
+    /// Counts an entry that the next walk tries again.
+    fn retry(&mut self) {
+        self.unreadable += 1;
+        self.retried += 1;
+    }
+
     /// Counts an entry whose stat gives `error`.
     fn count(&mut self, error: &io::Error) {
         match error.kind() {
             io::ErrorKind::NotFound => self.dangling += 1,
-            _ => self.unreadable += 1,
+            _ => self.retry(),
         }
     }
 }
@@ -302,7 +310,7 @@ pub(crate) fn ctime(meta: &fs::Metadata) -> i64 {
 /// Whether a status-change time is the constant that an image of a package
 /// store gives everything in it, and so says nothing of a change: at most
 /// one second after the epoch, Nix's constant; OSTree's is the epoch.
-fn is_constant(ctime: i64) -> bool {
+pub(super) fn is_constant(ctime: i64) -> bool {
     ctime <= 1_000_000_000
 }
 
@@ -531,7 +539,7 @@ impl Walk<'_> {
         let meta = match metadata(path) {
             Ok(meta) if meta.is_dir() => meta,
             Err(error) if error.kind() != ErrorKind::NotFound => {
-                self.stats.unreadable += 1;
+                self.stats.retry();
                 return None;
             }
             _ => return None,
@@ -548,7 +556,7 @@ impl Walk<'_> {
             return Some((id, None));
         }
         let Some(entries) = list(path) else {
-            self.stats.unreadable += 1;
+            self.stats.retry();
             return None;
         };
         if same.is_some_and(|same| same.entries == entries) {
@@ -651,7 +659,7 @@ impl Walk<'_> {
                 (Vec::new(), true)
             }
             Err(FileError::Io) => {
-                self.stats.unreadable += 1;
+                self.stats.retry();
                 return;
             }
         };

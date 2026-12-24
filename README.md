@@ -35,8 +35,9 @@ use faetype::fit::Mode;
 use faetype::layout::{Faces, Families, ParagraphLayout, ParagraphStyle, Style, StyleSpan};
 use faetype::shape::ShapeCache;
 
-// Find the fonts. A later run reads what it found from "my-app"'s cache.
-let fonts = Arc::new(FontCollection::scan(Options::new("my-app")));
+// Find the fonts. A later run, of any program of yours, reads what this one
+// found from `~/.cache/faetype`.
+let fonts = Arc::new(FontCollection::scan(Options::new()));
 
 // Give the text its style, which may change along it from span to span.
 let text = "FæType turns text into pixels: English, עברית, and العربية.";

@@ -8,7 +8,6 @@
 
 use std::sync::OnceLock;
 
-use super::super::tables::cff::{MAX_BLUE_VALUES, MAX_OTHER_BLUES};
 use super::super::unicode::props::{self, Script};
 use super::autofit;
 use super::blues::{self, Blues};
@@ -196,22 +195,6 @@ impl Reference {
 }
 
 impl Globals {
-    /// The most bytes the metrics of a face with `fonts` CFF Private DICTs
-    /// take: every script's style and every DICT's zones. O(1).
-    pub fn most_bytes(fonts: usize) -> usize {
-        const STYLES: usize = {
-            let (mut zones, mut place) = (0, 0);
-            while place < REFERENCES.len() {
-                zones += REFERENCES[place].zones.len();
-                place += 1;
-            }
-            REFERENCES.len() * size_of::<(Reference, Style, Styles)>() + zones * size_of::<Zone>()
-        };
-        const FONT: usize =
-            size_of::<Blues>() + (MAX_BLUE_VALUES + MAX_OTHER_BLUES) / 2 * size_of::<blues::Zone>();
-        STYLES + fonts * FONT
-    }
-
     /// The metrics of a face of `units_per_em`, its scripts' not measured
     /// yet: `blues` are its CFF Private DICTs' zones. O(1).
     pub fn new(units_per_em: u16, blues: Vec<Blues>) -> Globals {

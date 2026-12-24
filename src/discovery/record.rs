@@ -38,6 +38,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
 
+use super::store;
 use crate::compress::Limits;
 use crate::container::{self, Format};
 use crate::outline::glyf;
@@ -373,16 +374,6 @@ impl FaceRecord {
         Coverage {
             block: self.records.bytes(self.parts.coverage),
         }
-    }
-
-    /// What tells this record apart from every other the process holds:
-    /// its records, its file's path in them, and its face index. O(1).
-    pub(crate) fn identity(&self) -> (*const Records, u32, u32) {
-        (
-            Arc::as_ptr(&self.records),
-            self.parts.path.start,
-            self.index,
-        )
     }
 }
 
@@ -816,7 +807,7 @@ pub(crate) fn read_file(
     if size > MAX_FILE {
         return Err(FileError::TooLarge);
     }
-    let file = File::open(path)?;
+    let (file, _) = store::open_regular(path)?;
     let mut source = Source {
         file,
         length: size,

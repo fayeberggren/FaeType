@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
-use super::matching::Name;
 use super::rules::{self, Pattern, Rules};
+use super::store::{BASIS, FACES, checksum};
 use super::*;
 use crate::chain::Chain;
 use crate::face::{FaceInstance, Scratch};
@@ -105,6 +105,46 @@ fn options(root: &Path) -> Options {
         language: String::new(),
         map_installed: true,
     }
+}
+
+/// The cache's files that [`options`] inside `root` reads and writes.
+fn store(root: &TempDir) -> Store {
+    Store::new(&options(root.path())).unwrap()
+}
+
+/// While it lives, this thread's looks trust what was written just now, as if
+/// they came later, and so leave a basis.
+struct Trust;
+
+impl Trust {
+    fn new() -> Trust {
+        basis::tests::LATER.set(3600 * 1_000_000_000);
+        Trust
+    }
+}
+
+impl Drop for Trust {
+    fn drop(&mut self) {
+        basis::tests::LATER.set(basis::tests::NEVER);
+    }
+}
+
+/// The index in the cache of `root`.
+fn cached(root: &TempDir) -> Result<scan::Index, Corrupt> {
+    let stored = store(root).read(FACES, b"")?;
+    cache::decode(stored.ok_or(Corrupt("missing"))?.body())
+}
+
+/// Puts `index` into the cache of `root`.
+fn cache_index(root: &TempDir, index: &scan::Index) {
+    let body = cache::encode(index).unwrap();
+    store(root).write(FACES, b"", &body).unwrap();
+}
+
+/// What the cache makes of `index`.
+fn round_trip(index: &scan::Index) -> Result<scan::Index, Corrupt> {
+    let body = cache::encode(index).map_err(|_| Corrupt("not written"))?;
+    cache::decode(&body)
 }
 
 /// A Fontconfig document of `body`.
@@ -835,11 +875,11 @@ fn records_names_styles_scripts_colors_and_collections() {
     }]));
     // Both faces of the collection are filed under the typographic name,
     // the first also under its own.
-    assert_eq!(collection.family("fam"), [FaceId(0), FaceId(1)]);
-    assert_eq!(collection.family("FamBold Italic"), [FaceId(0)]);
+    assert_eq!(collection.family("fam"), [a, b]);
+    assert_eq!(collection.family("FamBold Italic"), [a]);
     // A face loads on demand, once.
-    let face = collection.face(FaceId(1)).unwrap();
-    assert!(Arc::ptr_eq(&face, &collection.face(FaceId(1)).unwrap()));
+    let face = collection.face(b).unwrap();
+    assert!(Arc::ptr_eq(&face, &collection.face(b).unwrap()));
     assert_eq!(face.glyph('b'), Some(2));
 }
 
@@ -876,8 +916,8 @@ fn coverage_agrees_with_the_faces_cmap() {
     let named: Vec<(&str, Vec<u8>)> = fonts.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
     let collection = collection_of(&root, "", &named);
     assert_eq!(collection.faces().len(), fonts.len());
-    for (id, record) in collection.faces().iter().enumerate() {
-        let face = collection.face(FaceId(id as u32)).unwrap();
+    for record in collection.faces() {
+        let face = collection.face(record).unwrap();
         for c in (0..0x30000).filter_map(char::from_u32) {
             assert_eq!(
                 record.coverage().contains(c),
@@ -902,7 +942,7 @@ fn walks_against_a_previous_index_as_from_nothing() {
         let (fresh, _) = indexed(&roots, &scan::Index::default(), Some(&accept));
         assert_eq!(index, fresh);
         // Every walk's index passes the cache decoder's checks.
-        assert!(cache::decode(&cache::encode(&index)).is_ok());
+        assert!(round_trip(&index).is_ok());
         (index, stats)
     };
     // Sets `relative`'s modification time `step` seconds after a time
@@ -1141,20 +1181,19 @@ fn walks_reordered_roots_from_their_stored_entries() {
 fn reads_again_from_the_cache_what_the_clock_has_not_passed() {
     let root = TempDir::new("clock");
     collection_of(&root, "", &[("a.ttf", font(&spec("Alpha", "abc")))]);
-    let path = root.path().join("cache").join(cache::file_name());
     let future = SystemTime::now() + Duration::from_secs(3600);
     let file = root.path().join("fonts/a.ttf");
     fs::File::open(&file).unwrap().set_modified(future).unwrap();
-    let mut index = cache::decode(&fs::read(&path).unwrap()).unwrap();
+    let mut index = cached(&root).unwrap();
     let meta = fs::metadata(&file).unwrap();
     index.files[0].mtime = scan::mtime(&meta);
     index.files[0].ctime = scan::ctime(&meta);
-    fs::write(&path, cache::encode(&index)).unwrap();
+    cache_index(&root, &index);
     let warm = FontCollection::scan(options(root.path()));
     assert_eq!(warm.report().cache, CacheState::Loaded);
     assert_eq!((warm.report().walk.read, warm.report().walk.reused), (1, 0));
     assert!(warm.report().cache_written);
-    let stored = cache::decode(&fs::read(&path).unwrap()).unwrap();
+    let stored = cached(&root).unwrap();
     assert_eq!(stored.files[0].mtime, scan::UNVERIFIED);
 }
 
@@ -1192,9 +1231,8 @@ fn passes_over_an_unreadable_file_until_it_changes() {
     assert_eq!((walk.read, walk.unreadable), (2, 1));
     assert!(cold.report().cache_written);
     assert!(cold.family("Beta").is_empty());
-    let path = root.path().join("cache").join(cache::file_name());
-    let stored = cache::decode(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(stored, cold.index);
+    let stored = cached(&root).unwrap();
+    assert_eq!(stored, cold.list().index);
     let locked = stored.files.iter().find(|entry| entry.path() == file);
     assert!(locked.is_some_and(|entry| entry.unreadable && entry.faces == 0));
     for _ in 0..2 {
@@ -1203,7 +1241,7 @@ fn passes_over_an_unreadable_file_until_it_changes() {
         let walk = warm.report().walk;
         assert_eq!((walk.read, walk.reused, walk.unreadable), (0, 2, 0));
         assert!(!warm.report().cache_written);
-        assert_eq!(warm.index, cold.index);
+        assert_eq!(warm.list().index, cold.list().index);
     }
     fs::set_permissions(&file, mode(0o644)).unwrap();
     let opened = FontCollection::scan(options(root.path()));
@@ -1244,9 +1282,9 @@ fn rescans_read_only_added_and_changed_files() {
     assert!(after.report().cache_written);
     assert!(after.family("Beta").is_empty());
     assert_eq!(after.faces().len(), 2);
-    let gamma = &after.faces()[after.family("Gamma")[0].0 as usize];
+    let gamma = after.family("Gamma")[0];
     assert!(gamma.coverage().contains('y'));
-    let alpha_record = &after.faces()[after.family("Alpha")[0].0 as usize];
+    let alpha_record = after.family("Alpha")[0];
     assert_eq!(alpha_record.coverage().len(), 6);
     let reloaded = after.face(after.family("Alpha")[0]).unwrap();
     assert!(!Arc::ptr_eq(&alpha, &reloaded));
@@ -1279,6 +1317,33 @@ fn rescans_read_only_added_and_changed_files() {
     assert_eq!(found.family("Delta").len(), 1);
 }
 
+/// Though the files of a list from the cache share their records, and a changed
+/// one has the size and time that it had.
+#[test]
+fn a_rescan_keeps_the_faces_of_unchanged_files_only() {
+    let root = TempDir::new("carried");
+    let names = ["Alpha", "Omega"];
+    let [alpha, omega] = names.map(|name| font(&spec(name, "abc")));
+    drop(collection_of(
+        &root,
+        "",
+        &[("a.ttf", alpha), ("o.ttf", omega)],
+    ));
+    let cached = FontCollection::scan(options(root.path()));
+    assert_eq!(cached.report().cache, CacheState::Loaded);
+    let faces = |of: &FontCollection| names.map(|name| of.face(of.family(name)[0]).unwrap());
+    let before = faces(&cached);
+    let path = root.path().join("fonts/a.ttf");
+    let meta = fs::metadata(&path).unwrap();
+    root.write("fonts/a.ttf", font(&spec("Alpha", "bcd")));
+    let file = fs::File::open(&path).unwrap();
+    file.set_modified(meta.modified().unwrap()).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), meta.len());
+    let after = faces(&cached.rescan().unwrap());
+    assert!(!Arc::ptr_eq(&before[0], &after[0]));
+    assert!(Arc::ptr_eq(&before[1], &after[1]));
+}
+
 /// Bit 63 of one word and bit 28 of the next, a change that leaves the
 /// state alone where each step multiplies and rotates, change the checksum.
 #[test]
@@ -1286,10 +1351,7 @@ fn checksums_two_changed_words_apart() {
     let bytes = |words: [u64; 2]| words.map(u64::to_le_bytes).concat();
     let words = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210];
     let changed = [words[0] ^ 1 << 63, words[1] ^ 1 << 28];
-    assert_ne!(
-        cache::checksum(&bytes(words)),
-        cache::checksum(&bytes(changed))
-    );
+    assert_ne!(checksum(&bytes(words)), checksum(&bytes(changed)));
 }
 
 #[test]
@@ -1303,7 +1365,7 @@ fn starts_from_a_valid_cache_and_rebuilds_a_corrupt_one() {
         ),
     ];
     let settled = collection_of(&root, "", &fonts);
-    let path = root.path().join("cache").join(cache::file_name());
+    let path = store(&root).place(FACES, b"").0;
     assert!(path.exists());
     let warm = FontCollection::scan(options(root.path()));
     assert_eq!(warm.report().cache, CacheState::Loaded);
@@ -1312,11 +1374,14 @@ fn starts_from_a_valid_cache_and_rebuilds_a_corrupt_one() {
     assert_eq!(warm.faces(), settled.faces());
     // The encoding round-trips.
     let data = fs::read(&path).unwrap();
-    let index = cache::decode(&data).unwrap();
-    assert_eq!(cache::encode(&index), data);
-    // Every truncation is rejected.
+    let body = store(&root).read(FACES, b"").unwrap().unwrap();
+    let body = body.body();
+    assert_eq!(cache::encode(&cache::decode(body).unwrap()).unwrap(), body);
+    // Every truncation is rejected, of the file and of what it holds.
     for length in 0..data.len() {
-        assert!(cache::decode(&data[..length]).is_err(), "length {length}");
+        assert!(store::check(&data[..length]).is_err(), "length {length}");
+        let end = body.len().min(length);
+        assert!(end == body.len() || cache::decode(&body[..end]).is_err());
     }
     // Flipped bytes fail the checksum or a check; with the checksum
     // recomputed, they reach the checks and still never panic.
@@ -1335,11 +1400,10 @@ fn starts_from_a_valid_cache_and_rebuilds_a_corrupt_one() {
             bad[at] ^= 1 << (random() % 8);
         }
         if bad != data {
-            assert!(cache::decode(&bad).is_err());
+            assert!(store::check(&bad).is_err());
         }
-        let checksum = cache::checksum(&bad[24..]);
-        bad[16..24].copy_from_slice(&checksum.to_le_bytes());
-        checked += usize::from(cache::decode(&bad) != Err(Corrupt("checksum")));
+        let bad = &bad[data.len() - body.len()..];
+        checked += usize::from(cache::decode(bad) != Err(Corrupt("checksum")));
     }
     assert_eq!(checked, 2000);
     // A corrupt file is discarded and rewritten.
@@ -1351,38 +1415,7 @@ fn starts_from_a_valid_cache_and_rebuilds_a_corrupt_one() {
     );
     assert!(rebuilt.report().cache_written);
     assert_eq!(rebuilt.faces().len(), 3);
-    assert!(cache::decode(&fs::read(&path).unwrap()).is_ok());
-}
-
-/// Writing the cache removes the cache files of the earlier formats in its
-/// directory, and nothing else there: not a later format's file, nor a
-/// name the cache never takes.
-#[test]
-fn writing_the_cache_removes_earlier_formats_files() {
-    let root = TempDir::new("formats");
-    let name = |format: u32| format!("faces-v{format}.bin");
-    let earlier: Vec<String> = (1..cache::FORMAT).map(name).collect();
-    assert!(!earlier.is_empty());
-    let others = [
-        name(cache::FORMAT + 1),
-        format!("faces-v0{}.bin", cache::FORMAT - 1),
-        format!("{}.bak", name(1)),
-        "faces-v.bin".into(),
-        "other.bin".into(),
-    ];
-    for file in earlier.iter().chain(&others) {
-        root.write(&format!("cache/{file}"), "old");
-    }
-    let fonts = [("a.ttf", font(&spec("Alpha", "a")))];
-    assert!(collection_of(&root, "", &fonts).report().cache_written);
-    let entries = fs::read_dir(root.path().join("cache")).unwrap();
-    let mut left: Vec<String> = entries
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    let mut expected: Vec<String> = others.into_iter().chain([cache::file_name()]).collect();
-    left.sort();
-    expected.sort();
-    assert_eq!(left, expected);
+    assert!(cached(&root).is_ok());
 }
 
 /// The writer process of `concurrent_cache_writers_leave_one_whole_file`:
@@ -1395,8 +1428,10 @@ fn cache_writer_process() {
     };
     let root = PathBuf::from(root);
     let collection = FontCollection::scan(options(&root));
+    let store = Store::new(&options(&root)).unwrap();
+    let body = cache::encode(&collection.list().index).unwrap();
     for _ in 0..50 {
-        cache::store(&root.join("cache"), &collection.index).unwrap();
+        store.write(FACES, b"", &body).unwrap();
     }
 }
 
@@ -1404,9 +1439,11 @@ fn cache_writer_process() {
 fn concurrent_cache_writers_leave_one_whole_file() {
     let root = TempDir::new("writers");
     collection_of(&root, "", &[("a.ttf", font(&spec("Alpha", "abc")))]);
-    let index = FontCollection::scan(options(root.path())).index.clone();
+    let index = FontCollection::scan(options(root.path()))
+        .list()
+        .index
+        .clone();
     let dir = root.path().join("cache");
-    let path = dir.join(cache::file_name());
     // Four processes and four threads write at once; every read meanwhile
     // finds one whole file.
     let mut children: Vec<std::process::Child> = (0..4)
@@ -1425,8 +1462,8 @@ fn concurrent_cache_writers_leave_one_whole_file() {
         for _ in 0..4 {
             scope.spawn(|| {
                 for _ in 0..20 {
-                    cache::store(&dir, &index).unwrap();
-                    assert_eq!(cache::decode(&fs::read(&path).unwrap()).unwrap(), index);
+                    cache_index(&root, &index);
+                    assert_eq!(cached(&root).unwrap(), index);
                 }
             });
         }
@@ -1435,7 +1472,7 @@ fn concurrent_cache_writers_leave_one_whole_file() {
         .iter_mut()
         .any(|child| child.try_wait().unwrap().is_none())
     {
-        assert_eq!(cache::decode(&fs::read(&path).unwrap()).unwrap(), index);
+        assert_eq!(cached(&root).unwrap(), index);
     }
     // Each child ran the writer test, not none.
     for child in children {
@@ -1443,7 +1480,7 @@ fn concurrent_cache_writers_leave_one_whole_file() {
         assert!(output.status.success());
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
     }
-    assert_eq!(cache::decode(&fs::read(&path).unwrap()).unwrap(), index);
+    assert_eq!(cached(&root).unwrap(), index);
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
 }
 
@@ -1451,13 +1488,16 @@ fn concurrent_cache_writers_leave_one_whole_file() {
 fn rejects_cache_files_past_the_scan_s_limits() {
     let root = TempDir::new("hostile");
     collection_of(&root, "", &[("a.ttf", font(&spec("Alpha", "abc")))]);
-    let index = FontCollection::scan(options(root.path())).index.clone();
-    assert!(cache::decode(&cache::encode(&index)).is_ok());
+    let index = FontCollection::scan(options(root.path()))
+        .list()
+        .index
+        .clone();
+    assert!(round_trip(&index).is_ok());
     // Each change keeps a valid checksum, as a hostile writer would.
     let rejected = |change: &dyn Fn(&mut scan::Index)| {
         let mut bad = index.clone();
         change(&mut bad);
-        cache::decode(&cache::encode(&bad)).is_err()
+        round_trip(&bad).is_err()
     };
     let entry = |i: &mut scan::Index, name: &str| {
         i.directories[0]
@@ -1511,7 +1551,7 @@ fn rejects_cache_files_past_the_scan_s_limits() {
         })
         .collect();
     counted.faces.clear();
-    let decoded = cache::decode(&cache::encode(&counted));
+    let decoded = round_trip(&counted);
     assert_eq!(decoded.err(), Some(Corrupt("count")));
     // Too many names, and a name past the limit.
     let edited = |edit: &dyn Fn(&mut record::Records, &mut record::Parts)| {
@@ -1547,22 +1587,22 @@ fn rejects_cache_files_past_the_scan_s_limits() {
 fn rejects_cache_names_that_split_characters() {
     let root = TempDir::new("split");
     collection_of(&root, "", &[("a.ttf", font(&spec("Ärger", "a")))]);
-    let index = FontCollection::scan(options(root.path())).index.clone();
-    let file = cache::encode(&index);
+    let index = FontCollection::scan(options(root.path()))
+        .list()
+        .index
+        .clone();
+    let file = cache::encode(&index).unwrap();
     let decoded = cache::decode(&file).unwrap();
     assert_eq!(decoded.faces[0].family(), Some("Ärger"));
     let start = decoded.faces[0].parts.names[0].start;
     let text = decoded.files[0].records.text.len() as u32;
     // The file with its face's subfamily at `start` for `len` bytes; the
-    // face record ends the file, and the checksum follows the magic, the
-    // format, and the payload's length.
+    // face record ends the file.
     let named = |start: u32, len: u16| {
         let mut file = file.clone();
         let at = file.len() - cache::FACE + 4 + 6;
         file[at..at + 4].copy_from_slice(&start.to_le_bytes());
         file[at + 4..at + 6].copy_from_slice(&len.to_le_bytes());
-        let sum = cache::checksum(&file[24..]);
-        file[16..24].copy_from_slice(&sum.to_le_bytes());
         cache::decode(&file).err()
     };
     assert_eq!(named(start, 2), None);
@@ -1589,14 +1629,14 @@ fn rejects_cache_files_holding_what_a_scan_never_writes() {
             ("sub/c.ttf", font(&spec("Gamma", "c"))),
         ],
     );
-    let index = collection.index.clone();
+    let index = collection.list().index.clone();
     assert_eq!((index.directories.len(), index.files.len()), (2, 3));
-    assert!(cache::decode(&cache::encode(&index)).is_ok());
+    assert!(round_trip(&index).is_ok());
     // Each change keeps a valid checksum, as a hostile writer would.
     let decoded = |change: &dyn Fn(&mut scan::Index)| {
         let mut bad = index.clone();
         change(&mut bad);
-        cache::decode(&cache::encode(&bad)).err()
+        round_trip(&bad).err()
     };
     let rejected = |change: &dyn Fn(&mut scan::Index)| decoded(change).is_some();
     // A NUL byte in an entry name.
@@ -1730,36 +1770,31 @@ fn rejects_cache_files_holding_what_a_scan_never_writes() {
     };
     let mut locked = index.clone();
     unreadable(&mut locked);
-    assert_eq!(cache::decode(&cache::encode(&locked)), Ok(locked.clone()));
+    assert_eq!(round_trip(&locked), Ok(locked.clone()));
     assert_eq!(
         decoded(&|i| i.files[2].unreadable = true),
         Some(Corrupt("unreadable file"))
     );
-    let mut file = cache::encode(&locked);
+    let mut file = cache::encode(&locked).unwrap();
     let at = file.len() - cache::FACE * locked.faces.len() - 1;
     assert_eq!(file[at], 1);
     file[at] = 2;
-    let sum = cache::checksum(&file[24..]);
-    file[16..24].copy_from_slice(&sum.to_le_bytes());
     assert_eq!(cache::decode(&file).err(), Some(Corrupt("unreadable file")));
     // A part of the last face of another length than its bytes in the data:
     // its family names, instances, scripts, and coverage, by the place of
     // its count or length in the record.
     for place in [40, 77, 79, 81] {
         for change in [1u8, 0xff] {
-            let mut file = cache::encode(&index);
+            let mut file = cache::encode(&index).unwrap();
             let at = file.len() - cache::FACE + place;
             file[at] = file[at].wrapping_add(change);
-            let sum = cache::checksum(&file[24..]);
-            file[16..24].copy_from_slice(&sum.to_le_bytes());
             assert!(cache::decode(&file).is_err(), "{place} {change}");
         }
     }
     // Such a file is discarded and rebuilt.
-    let path = root.path().join("cache").join(cache::file_name());
     let mut repeated = index.clone();
     repeated.faces[0] = twice;
-    fs::write(&path, cache::encode(&repeated)).unwrap();
+    cache_index(&root, &repeated);
     let rebuilt = FontCollection::scan(options(root.path()));
     assert_eq!(
         rebuilt.report().cache,
@@ -2054,10 +2089,8 @@ fn chosen(faces: &[Spec], query: Query) -> (String, f32, f32, Chosen, Vec<Settin
             ..query
         })
         .unwrap();
-    let record = &collection.faces()[found.face.0 as usize];
     (
-        record
-            .path()
+        (found.path)
             .file_name()
             .unwrap()
             .to_string_lossy()
@@ -2290,6 +2323,12 @@ fn matches_style_as_css_fonts_4() {
     assert_eq!(settings, [(Tag::new(b"ital"), 1.0)]);
 }
 
+/// The record of what `found` found in `collection`.
+fn record_of<'a>(collection: &'a FontCollection, found: &Match) -> &'a FaceRecord {
+    let is = |face: &&FaceRecord| face.path() == found.path && face.index == found.index;
+    collection.faces().iter().find(is).unwrap()
+}
+
 /// The family of the face `collection` falls back to for `cluster`: its
 /// typographic family, else its family.
 fn fallback_family(
@@ -2305,7 +2344,7 @@ fn fallback_family(
         ..Query::default()
     };
     let found = collection.fallback(&query, cluster, script, language, emoji)?;
-    collection.faces()[found.face.0 as usize]
+    record_of(collection, &found)
         .family_names()
         .next()
         .map(str::to_owned)
@@ -2422,7 +2461,7 @@ fn falls_back_by_chain_aliases_defaults_and_coverage() {
             .map(|step| {
                 step.iter()
                     .map(|m| {
-                        let face = &collection.faces()[m.face.0 as usize];
+                        let face = record_of(&collection, m);
                         face.family_names().next().unwrap().to_owned()
                     })
                     .collect()
@@ -2841,8 +2880,8 @@ fn falls_back_across_mixed_scripts_with_harfbuzz_fonts() {
     let collection = collection_of(&root, "", &named);
     assert_eq!(collection.faces().len(), names.len());
     let morx = collection.family("TestMORXTen");
-    assert!(collection.faces()[morx[0].0 as usize].morx_only);
-    let estedad = &collection.faces()[collection.family("Estedad")[0].0 as usize];
+    assert!(morx[0].morx_only);
+    let estedad = collection.family("Estedad")[0];
     assert_eq!(
         estedad.weight,
         Interval {
@@ -2950,24 +2989,25 @@ fn environment_follows_the_xdg_defaults() {
 #[test]
 fn scans_the_system_fonts() {
     let root = TempDir::new("system");
-    let mut options = Options::new("faetype-test");
+    let mut options = Options::new();
     options.cache = Some(root.path().join("cache"));
     let collection = FontCollection::scan(options.clone());
     let report = collection.report();
     assert_eq!(report.walk.files, report.walk.read + report.walk.reused);
-    for (id, face) in collection.faces().iter().enumerate() {
+    for face in collection.faces() {
         assert!(face.path().is_absolute());
         assert!(face.weight.min <= face.weight.max && face.width.min <= face.width.max);
         assert!(face.italic.is_some() || face.oblique.is_some());
         for name in face.family_names() {
-            assert!(collection.family(name).contains(&FaceId(id as u32)));
+            let family = collection.family(name);
+            assert!(family.iter().any(|of| std::ptr::eq(*of, face)));
         }
     }
     // A sample of faces loads, and agrees with its record's coverage.
     let step = (collection.faces().len() / 16).max(1);
     for id in (0..collection.faces().len()).step_by(step) {
         let record = &collection.faces()[id];
-        let Some(face) = collection.face(FaceId(id as u32)) else {
+        let Some(face) = collection.face(record) else {
             continue;
         };
         for c in (0..0x3000).filter_map(char::from_u32) {
@@ -2977,7 +3017,7 @@ fn scans_the_system_fonts() {
     let warm = FontCollection::scan(options);
     assert_eq!(warm.faces().len(), collection.faces().len());
     if let Some(found) = collection.match_face(&Query::family("sans-serif")) {
-        assert!((found.face.0 as usize) < collection.faces().len());
+        assert_eq!(record_of(&collection, &found).path(), found.path);
     }
     eprintln!(
         "system scan: {} faces in {} files, {} directories; config: {:?}",
@@ -3001,7 +3041,7 @@ fn lists_faces_by_coverage_page() {
         .map(|(name, font)| (name.as_str(), font.clone()))
         .collect();
     let collection = collection_of(&root, "", &fonts);
-    let records = collection.records();
+    let records = collection.faces();
     assert_eq!(records.len(), fonts.len());
     let pages = matching::Pages::new(records);
     let every: Vec<FaceId> = (0..records.len() as u32).map(FaceId).collect();
@@ -3082,19 +3122,18 @@ fn keeps_chains_by_what_they_depend_on() {
     // Alpha, then the variable face of the `sans-serif` alias, whose
     // instance the chains of one weight share.
     assert_eq!(latin.faces.len(), 2);
-    let shared = |other: &Chain| other.faces[1].address() == latin.faces[1].address();
-    assert_eq!(others[1].faces[0].address(), latin.faces[1].address());
+    let address = |chain: &Chain, at: usize| chain.faces[at].get().unwrap().address();
+    let shared = |other: &Chain| address(other, 1) == address(&latin, 1);
+    assert_eq!(address(&others[1], 0), address(&latin, 1));
     assert!(!shared(&others[2]) && shared(&others[3]) && !shared(&others[8]));
     // The faces and their order are the public chain's.
     for (script, language) in [(Script::Latin, ""), (Script::Han, "ja"), (Script::Han, "")] {
         let chain = kept(&query, script, language, false);
         let steps = collection.fallback_chain(&query, script, language, false);
-        let faces = steps.iter().flatten().map(|found| {
-            let face = collection.face(found.face).unwrap();
-            FaceInstance::new(face, &found.variations)
-        });
+        let faces = steps.iter().flatten();
+        let faces = faces.map(|found| FaceInstance::new(found.face.clone(), &found.variations));
         assert!(
-            faces.eq(chain.faces.iter().cloned()),
+            faces.eq(chain.faces.iter().map(|late| late.get().unwrap().clone())),
             "{script:?} {language}"
         );
     }
@@ -3102,13 +3141,12 @@ fn keeps_chains_by_what_they_depend_on() {
     // step's face, kept too.
     let beyond = |cluster: &str| collection.beyond(&query, &[], cluster, Script::Common);
     let family = |face: &FaceInstance| {
-        let found = |id: &u32| {
-            collection
-                .face(FaceId(*id))
-                .is_some_and(|f| Arc::ptr_eq(&f, face.face()))
+        let is = |record: &&FaceRecord| {
+            let own = collection.face(record);
+            own.is_some_and(|own| Arc::ptr_eq(&own, face.face()))
         };
-        let id = (0..collection.faces().len() as u32).find(found).unwrap();
-        collection.faces()[id as usize].family().unwrap().to_owned()
+        let record = collection.faces().iter().find(is).unwrap();
+        record.family().unwrap().to_owned()
     };
     let snowman = beyond("☃").unwrap();
     assert_eq!(family(&snowman), "Rare");
@@ -3119,41 +3157,35 @@ fn keeps_chains_by_what_they_depend_on() {
     assert_eq!(beyond("\u{10fffd}"), None);
 }
 
-/// The entries' bytes stay within the limit however many keys are asked
-/// for, and an entry dropped comes back the same.
+/// However many keys are asked for, a limited number of entries is kept, and one
+/// dropped comes back the same.
 #[test]
-fn keeps_chains_within_a_limit() {
+fn keeps_a_limited_number_of_chains() {
     let root = TempDir::new("limit");
     let collection = collection_of(&root, "", &[("0.ttf", font(&spec("Alpha", "a")))]);
-    let ask = |families: Vec<String>, size: f32| {
+    let ask = |size: f32| {
         let query = Query {
-            families,
             size: Some(size),
-            ..Query::default()
+            ..Query::family("Alpha")
         };
         collection.chain(&query, &[], Script::Latin, "", false)
     };
-    let alpha = vec!["Alpha".to_owned()];
-    let size = || collection.kept.lock().unwrap().size();
-    let first = ask(alpha.clone(), 0.0);
-    let (mut largest, mut drops) = (0, 0);
-    for i in 1..5_000 {
-        let before = size().0;
-        ask(alpha.clone(), i as f32);
-        let (entries, bytes) = size();
-        assert!(bytes <= chains::LIMIT);
-        largest = largest.max(entries);
-        drops += usize::from(entries <= before);
-    }
-    assert!(largest > 1_000 && drops > 0, "{largest} {drops}");
-    let again = ask(alpha, 0.0);
+    let first = ask(0.0);
+    let kept = || collection.kept.lock().unwrap().chains.len();
+    let counts: Vec<usize> = (1..3 * chains::CHAINS)
+        .map(|size| {
+            ask(size as f32);
+            kept()
+        })
+        .collect();
+    assert_eq!(counts.iter().max(), Some(&chains::CHAINS));
+    assert_eq!(counts.last(), Some(&chains::CHAINS));
+    let again = ask(0.0);
     assert!(!Arc::ptr_eq(&first, &again));
-    assert_eq!(first.faces, again.faces);
-    // An entry past the limit alone is given, not kept.
-    let before = size();
-    let long = vec!["Alpha".to_owned(), "x".repeat(chains::LIMIT)];
-    assert_eq!(ask(long, 0.0).faces, first.faces);
-    assert_eq!(size(), before);
+    assert_eq!(first.first(), again.first());
+    // Few of them went to the cache.
+    let files = fs::read_dir(root.path().join("cache")).unwrap().count();
+    assert!(files < chains::CHAINS, "{files}");
 }
 
 /// The heap a collection grows by stays within the limit as layout fills
@@ -3186,7 +3218,7 @@ fn keeps_the_heap_of_its_chains_within_the_limit() {
         };
         let chain = collection.chain(&query, &[], Script::Latin, "", false);
         assert_eq!(chain.faces.len(), 2);
-        for face in &chain.faces {
+        for face in chain.faces.iter().map(|late| late.get().unwrap()) {
             face.fit_style(crate::fit::Reference::LATIN);
             face.advance(1, &mut scratch);
             face.layout_scalars();
@@ -3196,10 +3228,7 @@ fn keeps_the_heap_of_its_chains_within_the_limit() {
     // What the faces and `scratch` keep of a first use is not the chains'.
     fill(400.0);
     let ((), peak) = peak_while(|| (0..200).for_each(|step| fill(401.0 + step as f32)));
-    // Beside the measuring of one instance.
-    assert!(peak < chains::LIMIT + (64 << 10), "{peak}");
-    let (entries, bytes) = collection.kept.lock().unwrap().size();
-    assert!(entries < 200 && bytes <= chains::LIMIT, "{entries} {bytes}");
+    assert!(peak < 1 << 20, "{peak}");
 }
 
 /// A xorshift generator for the fuzz tests.
@@ -3354,10 +3383,7 @@ fn records_woff_faces_as_their_sfnt() {
     let (woff, sfnt) = (&faces[at], &faces[1 - at]);
     assert_eq!(woff.family(), Some("Wrapped"));
     assert_eq!(held(woff), held(sfnt));
-    assert_eq!(
-        collection.face(FaceId(at as u32)).unwrap().glyph('c'),
-        Some(3)
-    );
+    assert_eq!(collection.face(woff).unwrap().glyph('c'), Some(3));
 }
 
 /// What `face`'s record holds but for its file's path, size, and time.
@@ -3540,7 +3566,11 @@ fn an_installed_font_is_mapped_unless_the_options_say_no() {
             map_installed,
             ..options_of(root.path().join("share"))
         });
-        let bytes = collection.face(FaceId(0)).unwrap().shared().unwrap();
+        let bytes = collection
+            .face(&collection.faces()[0])
+            .unwrap()
+            .shared()
+            .unwrap();
         let at = (*bytes).as_ref().as_ptr().addr();
         let maps = fs::read_to_string("/proc/self/maps").unwrap();
         let mapped = maps.lines().any(|line| {
@@ -3579,12 +3609,12 @@ fn passes_over_faces_that_fail_to_load() {
         assert_eq!(collection.faces().len(), 2);
         assert!(collection.faces()[0].outlines);
         let found = collection.match_face(&Query::family("Family")).unwrap();
-        assert_eq!(found.face, FaceId(1));
-        assert!(collection.face(FaceId(0)).is_none());
+        assert!(found.path.ends_with("1.ttf"));
+        assert!(collection.face(&collection.faces()[0]).is_none());
         let fallback = collection
             .fallback(&Query::family("Family"), "a", Script::Latin, "", false)
             .unwrap();
-        assert_eq!(fallback.face, FaceId(1));
+        assert!(fallback.path.ends_with("1.ttf"));
     }
 }
 
@@ -3619,8 +3649,8 @@ fn bounds_names_and_rejects_short_loca() {
     let root = TempDir::new("empty-name");
     let collection = collection_of(&root, "", &[("empty.ttf", font(&empty))]);
     assert!(collection.faces()[0].family_names().eq(["", "Named"]));
-    assert_eq!(collection.family(""), [FaceId(0)]);
-    assert_eq!(collection.family("named"), [FaceId(0)]);
+    assert_eq!(collection.family(""), [&collection.faces()[0]]);
+    assert_eq!(collection.family("named"), [&collection.faces()[0]]);
     // A `glyf` face whose `loca` is shorter than its glyphs is not
     // recorded.
     let base = font(&spec("Loca", "ab"));
@@ -3821,7 +3851,7 @@ fn walks_links_to_what_they_point_to_now() {
         let (again, stats) = indexed(&roots, &index, None);
         let (fresh, _) = indexed(&roots, &scan::Index::default(), None);
         assert_eq!(again, fresh);
-        assert!(cache::decode(&cache::encode(&again)).is_ok());
+        assert!(round_trip(&again).is_ok());
         let found: Vec<_> = again
             .faces
             .iter()
@@ -4065,29 +4095,31 @@ fn retries_a_font_whose_read_fails_without_writing_the_cache() {
     assert!(healed.report().cache_written);
 }
 
-/// Writing the cache removes the temporaries of writers that ended before
-/// renaming them, and leaves one a writer may still be at.
+/// Writing the cache removes, of any format, what nothing has written for a
+/// month, temporary files that a writer left included, and leaves what is not
+/// the cache's.
 #[test]
-fn writing_the_cache_removes_abandoned_temporaries() {
+fn writing_the_cache_removes_what_nothing_uses() {
     let root = TempDir::new("abandoned");
     let hours = |hours: u64| SystemTime::now() - Duration::from_secs(3600 * hours);
+    let month = 24 * 30;
     let old = [
-        ".faces-v1.bin.7.0.123.tmp",
-        ".faces-v15.bin.99999.0.123.tmp",
+        ("faetype-7-0-123.tmp", month + 1),
+        ("faetype-1-0123456789abcdef.look", month + 1),
+        ("faetype-15-0123456789abcdef.basis", month + 1),
     ];
     let kept = [
-        ".faces-v5.bin.99999.1.123.tmp",
-        ".faces-vector-notes.tmp",
-        ".faces-v.bin.7.0.123.tmp",
-        ".faces-v5.binary.tmp",
-        "faces-v5.bin.7.0.123.tmp",
-        ".other.tmp",
+        ("faetype-99999-1-123.tmp", month - 1),
+        ("faetype-5-0123456789abcdef.faces", month - 1),
+        ("faces-v13.bin", month + 1),
+        (".other.tmp", month + 1),
     ];
-    for name in old.iter().chain(&kept) {
+    for (name, age) in old.iter().chain(&kept) {
         let path = root.write(&format!("cache/{name}"), "x");
-        let time = if *name == kept[0] { hours(0) } else { hours(2) };
-        fs::File::open(path).unwrap().set_modified(time).unwrap();
+        let file = fs::File::open(path).unwrap();
+        file.set_modified(hours(*age)).unwrap();
     }
+    let _trust = Trust::new();
     let fonts = [("a.ttf", font(&spec("Alpha", "a")))];
     assert!(collection_of(&root, "", &fonts).report().cache_written);
     let mut left: Vec<_> = fs::read_dir(root.path().join("cache"))
@@ -4095,8 +4127,11 @@ fn writing_the_cache_removes_abandoned_temporaries() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     left.sort();
-    let mut expected = kept.map(String::from).to_vec();
-    expected.push(cache::file_name());
+    let mut expected = kept.map(|(name, _)| name.to_owned()).to_vec();
+    for kind in [FACES, BASIS] {
+        let path = store(&root).place(kind, b"").0;
+        expected.push(path.file_name().unwrap().to_str().unwrap().to_owned());
+    }
     expected.sort();
     assert_eq!(left, expected);
 }
@@ -4847,4 +4882,502 @@ fn change_at_random(root: &TempDir, random: &mut Random) {
             fs::set_permissions(dir.join(name), mode)
         }
     };
+}
+
+/// Fonts for the tests of the cache: a family of two weights, a variable face
+/// with colour, a script's own, and one that no chain has.
+fn cache_fonts() -> Vec<(&'static str, Vec<u8>)> {
+    let bold = Spec {
+        weight: 700,
+        selection: 0x20,
+        ..spec("Alpha", "ab")
+    };
+    let variable = Spec {
+        axes: vec![(b"wght", 100.0, 400.0, 900.0)],
+        colr: true,
+        ..spec("Vary", "a☂")
+    };
+    let arabic = Spec {
+        scripts: vec![b"arab", b"latn"],
+        ..spec("Arabic", "aب")
+    };
+    vec![
+        ("0.ttf", font(&spec("Alpha", "ab"))),
+        ("1.ttf", font(&bold)),
+        ("2.ttf", font(&variable)),
+        ("3.ttf", font(&arabic)),
+        ("sub/4.ttf", font(&spec("Noto Sans CJK JP", "a日"))),
+        ("sub/5.ttf", font(&spec("Rare", "☃"))),
+    ]
+}
+
+/// A configuration that adds the families of [`cache_fonts`] but Rare to every
+/// query, and has Alpha drawn with full hinting.
+const CACHE_CONF: &str = "<match><edit name=\"family\" mode=\"append_last\">
+    <string>sans-serif</string></edit></match><alias><family>sans-serif</family><prefer>
+    <family>Vary</family><family>Arabic</family><family>Noto Sans CJK JP</family>
+    </prefer></alias><match target=\"font\"><test name=\"family\"><string>Alpha</string></test>
+    <edit name=\"hintstyle\"><const>hintfull</const></edit></match>";
+
+/// Everything a program asks a collection for `query`, without what only the
+/// list can tell: matches, chains, and the faces of clusters.
+fn answers(collection: &FontCollection, query: &Query) -> Vec<String> {
+    let shown = |found: &Match| {
+        let name = found.path.file_name().unwrap();
+        let (weight, slope, rendering) = (found.weight, found.slope, found.rendering);
+        let variations = &found.variations;
+        format!("{name:?} {weight} {slope:?} {variations:?} {rendering:?}")
+    };
+    let mut out: Vec<String> = collection.match_face(query).iter().map(shown).collect();
+    for (script, language, emoji, cluster) in [
+        (Script::Latin, "", false, "a"),
+        (Script::Arabic, "ar", false, "ب"),
+        (Script::Han, "ja", false, "日"),
+        (Script::Han, "ko", false, "日"),
+        (Script::Han, "", false, "日"),
+        (Script::Common, "", true, "☂"),
+    ] {
+        let steps = collection.fallback_chain(query, script, language, emoji);
+        for step in &steps {
+            out.push(format!("{:?}", step.iter().map(shown).collect::<Vec<_>>()));
+        }
+        let found = collection.fallback(query, cluster, script, language, emoji);
+        out.push(shown(&found.unwrap()));
+        let chain = collection.chain(query, &[], script, language, emoji);
+        for late in chain.faces.iter().chain(&chain.emoji) {
+            out.push(format!("{} {}", late.colour, late.get().is_some()));
+        }
+    }
+    out
+}
+
+/// Whether `collection` has read or made the list of every face.
+fn listed(collection: &FontCollection) -> bool {
+    collection.list.get().is_some()
+}
+
+/// A start whose cache holds gives what a scan gives, and looks at no list until
+/// it is asked what no look tells.
+#[test]
+fn answers_from_the_cache_as_from_a_scan() {
+    let _trust = Trust::new();
+    let root = TempDir::new("looks");
+    let scanned = collection_of(&root, CACHE_CONF, &cache_fonts());
+    assert_eq!(scanned.report().cache, CacheState::Missing);
+    let queries = [
+        Query::family("Alpha"),
+        Query::family("sans-serif"),
+        Query {
+            weight: 650.0,
+            size: Some(9.0),
+            slope: Slope::Oblique(-10.0),
+            ..Query::family("Nothing")
+        },
+    ];
+    let expected = queries.each_ref().map(|query| answers(&scanned, query));
+    let start = || FontCollection::scan(options(root.path()));
+    let held = start();
+    assert_eq!(held.report().cache, CacheState::Held);
+    assert_eq!(held.report().walk, WalkStats::default());
+    assert_eq!(
+        queries.each_ref().map(|query| answers(&held, query)),
+        expected
+    );
+    assert!(!listed(&held));
+    // What no face of the chain covers, a query that is new, and the list itself
+    // need the list, which the cache has.
+    let snowman = held.beyond(&queries[0], &[], "☃", Script::Common).unwrap();
+    let rare = scanned
+        .beyond(&queries[0], &[], "☃", Script::Common)
+        .unwrap();
+    assert_eq!(snowman.glyph('☃'), rare.glyph('☃'));
+    assert!(listed(&held));
+    let new = Query::family("Vary");
+    assert_eq!(answers(&start(), &new), answers(&scanned, &new));
+    let held = start();
+    assert_eq!(held.faces(), scanned.faces());
+    assert_eq!(held.roots(), scanned.roots());
+    assert_eq!(held.config(), scanned.config());
+    // A rescan finds it as it was.
+    assert!(start().rescan().is_none());
+    // The cache tells nothing of the cluster that no chain covers.
+    for entry in fs::read_dir(root.path().join("cache")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().unwrap() == "look" {
+            let look = String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned();
+            assert!(!look.contains("5.ttf"));
+        }
+    }
+}
+
+/// Matching makes looks as long as the next start finds them, and past those
+/// chooses the same face without one.
+#[test]
+fn matches_the_same_with_a_look_and_without() {
+    let _trust = Trust::new();
+    let root = TempDir::new("matches");
+    let looking = collection_of(&root, CACHE_CONF, &cache_fonts());
+    let options = Options {
+        cache: None,
+        ..options(root.path())
+    };
+    let alone = FontCollection::scan(options);
+    let shown = |found: Match| {
+        let (weight, slope, rendering) = (found.weight, found.slope, found.rendering);
+        format!(
+            "{:?} {weight} {slope:?} {:?} {rendering:?}",
+            found.path, found.variations
+        )
+    };
+    let families = ["Alpha", "sans-serif", "Vary", "Nothing"];
+    for number in 0..chains::WRITTEN + 8 {
+        let query = Query {
+            weight: 100.0 + 20.0 * number as f32,
+            ..Query::family(families[number % families.len()])
+        };
+        let [found, expected] = [&looking, &alone].map(|own| own.match_face(&query).map(shown));
+        assert_eq!(found, expected, "{query:?}");
+    }
+    let files = fs::read_dir(root.path().join("cache")).unwrap().flatten();
+    let looks = files.filter(|file| file.path().extension().unwrap() == "look");
+    assert_eq!(looks.count(), chains::WRITTEN);
+}
+
+/// A watcher that starts from the cache watches nothing yet, and so has its
+/// caller, who waits for the descriptor, rescan at once.
+#[test]
+fn a_watcher_that_starts_from_the_cache_is_due_at_once() {
+    use std::io::Read;
+    use std::os::fd::AsFd;
+    let _trust = Trust::new();
+    let root = TempDir::new("due");
+    collection_of(&root, CACHE_CONF, &cache_fonts());
+    let mut watcher = Watcher::new(options(root.path())).unwrap();
+    assert_eq!(watcher.collection().report().cache, CacheState::Held);
+    let descriptor = watcher.as_fd().try_clone_to_owned().unwrap();
+    assert!(fs::File::from(descriptor).read(&mut [0; 64]).unwrap() > 0);
+    assert!(watcher.read().unwrap());
+    // Nothing changed since the cache was written, and now it is watched.
+    assert!(watcher.rescan().is_none());
+    assert!(!watcher.read().unwrap());
+    root.write("fonts/new.ttf", font(&spec("New", "n")));
+    assert!(watcher.read().unwrap());
+    assert_eq!(watcher.rescan().unwrap().family("New").len(), 1);
+}
+
+/// The time does not come into it, only that something is no more as it was:
+/// each change alone makes the next start look at everything, and find it.
+#[test]
+fn looks_again_when_anything_changed() {
+    type Change = fn(&TempDir);
+    /// Writes a font in place, its times but that of its status as they were.
+    fn overwrite(root: &TempDir, path: &str, spec: &Spec) {
+        let path = root.path().join(path);
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, font(spec)).unwrap();
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+    fn write_later(root: &TempDir, path: &str, body: &str) {
+        root.write(path, conf(body));
+    }
+    let changes: [(&str, Change); 12] = [
+        ("a font added", |root| {
+            root.write("fonts/9.ttf", font(&spec("New", "n")));
+        }),
+        ("a font added below", |root| {
+            root.write("fonts/sub/9.ttf", font(&spec("New", "n")));
+        }),
+        ("a font removed", |root| {
+            fs::remove_file(root.path().join("fonts/0.ttf")).unwrap();
+        }),
+        ("a font that a look uses overwritten", |root| {
+            overwrite(root, "fonts/0.ttf", &spec("Omega", "ab"));
+        }),
+        ("a font that no look uses overwritten", |root| {
+            overwrite(root, "fonts/sub/5.ttf", &spec("Raro", "☃"));
+        }),
+        ("a font behind a link overwritten", |root| {
+            overwrite(root, "elsewhere/l.ttf", &spec("Lonk", "l"));
+        }),
+        ("a link led elsewhere", |root| {
+            let link = root.path().join("fonts/l.ttf");
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink("0.ttf", &link).unwrap();
+        }),
+        ("the configuration written", |root| {
+            write_later(root, "etc/fonts.conf", "<dir>/nowhere</dir>");
+        }),
+        ("a file of the configuration written", |root| {
+            write_later(root, "etc/conf.d/10-a.conf", "<dir>/nowhere</dir>");
+        }),
+        ("a file added to the configuration", |root| {
+            write_later(root, "etc/conf.d/20-b.conf", "<dir>/nowhere</dir>");
+        }),
+        (
+            "a file made that the configuration was to include",
+            |root| {
+                write_later(root, "etc/local.conf", "<dir>/nowhere</dir>");
+            },
+        ),
+        ("a font directory made", |root| {
+            root.write("home/.fonts/9.ttf", font(&spec("New", "n")));
+        }),
+    ];
+    for (what, change) in changes {
+        let trust = Trust::new();
+        let root = TempDir::new("changes");
+        root.write("elsewhere/l.ttf", font(&spec("Link", "l")));
+        fs::create_dir(root.path().join("fonts")).unwrap();
+        let link = root.path().join("fonts/l.ttf");
+        std::os::unix::fs::symlink("../elsewhere/l.ttf", link).unwrap();
+        root.write("etc/conf.d/10-a.conf", conf(""));
+        let body = format!(
+            "{CACHE_CONF}<include>conf.d</include>
+             <include ignore_missing=\"yes\">local.conf</include>"
+        );
+        let first = collection_of(&root, &body, &cache_fonts());
+        let query = Query::family("Alpha");
+        first.match_face(&query).unwrap();
+        let start = || FontCollection::scan(options(root.path()));
+        let held = start();
+        assert_eq!(held.report().cache, CacheState::Held, "{what}");
+        // Past the clock's tick, which the status-change times go by.
+        std::thread::sleep(Duration::from_millis(20));
+        change(&root);
+        let changed = start();
+        assert_eq!(changed.report().cache, CacheState::Loaded, "{what}");
+        let _ = fs::remove_dir_all(root.path().join("cache"));
+        let anew = start();
+        assert_eq!(changed.faces(), anew.faces(), "{what}");
+        assert_eq!(changed.config(), anew.config(), "{what}");
+        let faces = |of: &FontCollection| of.match_face(&query).map(|found| found.path);
+        assert_eq!(faces(&changed), faces(&anew), "{what}");
+        // A collection that came from the cache sees it as well.
+        let rescanned = held.rescan().unwrap();
+        assert_eq!(rescanned.faces(), anew.faces(), "{what}");
+        drop(trust);
+    }
+}
+
+/// A font that is no more as the cache has it, which the basis did not tell, as
+/// one written over in place under `/usr/share`, is looked at anew; by who had
+/// read the list before, once it scans again.
+#[test]
+fn reads_a_font_anew_that_changed_behind_the_basis() {
+    let _trust = Trust::new();
+    let root = TempDir::new("behind");
+    let query = Query::family("Alpha");
+    collection_of(&root, CACHE_CONF, &cache_fonts()).match_face(&query);
+    let start = || FontCollection::scan(options(root.path()));
+    for (chars, listed_before) in [("abc", false), ("abcd", true)] {
+        age(&root.path().join("fonts"));
+        start().match_face(&query).unwrap();
+        let mut held = start();
+        assert_eq!(held.report().cache, CacheState::Held);
+        if listed_before {
+            assert_eq!(held.family("Alpha").len(), 2);
+        }
+        let looks = || {
+            let files = fs::read_dir(root.path().join("cache")).unwrap();
+            let files = files.map(|file| fs::read(file.unwrap().path()).unwrap());
+            files.collect::<Vec<_>>()
+        };
+        let before = looks();
+        root.write("fonts/0.ttf", font(&spec("Alpha", chars)));
+        if listed_before {
+            // Nor does the look without it go to the cache.
+            let found = held.match_face(&query).unwrap();
+            assert!(found.path.ends_with("1.ttf"));
+            assert_eq!(looks(), before);
+            held = held.rescan().unwrap();
+        }
+        let found = held.match_face(&query).unwrap();
+        assert!(found.path.ends_with("0.ttf"));
+        let last = chars.chars().last().unwrap();
+        assert_eq!(found.face.glyph(last), Some(chars.len() as u16));
+    }
+}
+
+/// A basis from the future, as after the clock went back, or more than a day old
+/// holds no more.
+#[test]
+fn trusts_a_basis_for_a_day() {
+    let _trust = Trust::new();
+    let root = TempDir::new("day");
+    collection_of(&root, CACHE_CONF, &cache_fonts());
+    let path = store(&root).place(BASIS, b"").0;
+    let now = SystemTime::now();
+    let hour = Duration::from_secs(3600);
+    let made = |time| {
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(time).unwrap();
+        FontCollection::scan(options(root.path()))
+    };
+    let state = |time| made(time).report().cache;
+    assert_eq!(state(now - 23 * hour), CacheState::Held);
+    for time in [now - 25 * hour, now + hour] {
+        assert_eq!(state(time), CacheState::Loaded);
+        // That start wrote it anew.
+        assert!(fs::metadata(&path).unwrap().modified().unwrap() >= now - hour);
+        let next = FontCollection::scan(options(root.path()));
+        assert_eq!(next.report().cache, CacheState::Held);
+    }
+}
+
+/// Without the certainty that a later change would show there is no basis, and
+/// every start looks.
+#[test]
+fn leaves_no_basis_that_could_hide_a_change() {
+    let root = TempDir::new("hidden");
+    let path = || store(&root).place(BASIS, b"").0;
+    // Written just now, by the clock.
+    basis::tests::LATER.set(0);
+    let scanned = collection_of(&root, "", &cache_fonts());
+    scanned.match_face(&Query::family("Alpha")).unwrap();
+    assert!(!path().exists());
+    let _trust = Trust::new();
+    let looks = |body: &str| {
+        root.write("etc/fonts.conf", conf(body));
+        FontCollection::scan(options(root.path()));
+        path().exists()
+    };
+    let dir = root.path().join("fonts");
+    assert!(looks(&format!("<dir>{}</dir>", dir.display())));
+    // A directory that depends on where the program runs.
+    fs::remove_file(path()).unwrap();
+    assert!(!looks("<dir>fonts</dir>"));
+}
+
+/// Damaged at random, with their checksums made right, the basis and a look are
+/// refused or give faces that load, and never panic; and what a look names is
+/// opened only where it is a regular file.
+#[test]
+fn a_hostile_cache_gives_no_worse_than_other_fonts() {
+    let _trust = Trust::new();
+    let root = TempDir::new("hostile-look");
+    let query = Query::family("Alpha");
+    let scanned = collection_of(&root, CACHE_CONF, &cache_fonts());
+    let expected = answers(&scanned, &query);
+    let start = || FontCollection::scan(options(root.path()));
+    let find = |kind: &str| {
+        let entries = fs::read_dir(root.path().join("cache")).unwrap();
+        let mut paths = entries.map(|entry| entry.unwrap().path());
+        paths
+            .find(|path| path.extension().unwrap() == kind)
+            .unwrap()
+    };
+    let mut random = Random(0x9e37_79b9_7f4a_7c15);
+    for kind in ["look", "basis"] {
+        let path = find(kind);
+        let good = fs::read(&path).unwrap();
+        for round in 0..400 {
+            let mut bad = good.clone();
+            if round % 8 == 0 {
+                bad.truncate(store::HEADER + random.below(good.len() - store::HEADER));
+            } else {
+                for _ in 0..1 + random.below(4) {
+                    let at = store::HEADER + random.below(good.len() - store::HEADER);
+                    bad[at] = [0, 1, 0x7f, 0xff, random.below(256) as u8][random.below(5)];
+                }
+            }
+            let (length, sum) = (bad.len() - store::HEADER, checksum(&bad[store::HEADER..]));
+            bad[8..16].copy_from_slice(&(length as u64).to_le_bytes());
+            bad[16..24].copy_from_slice(&sum.to_le_bytes());
+            fs::write(&path, &bad).unwrap();
+            let held = start();
+            for script in [Script::Latin, Script::Han, Script::Arabic] {
+                held.chain(&query, &[], script, "", false).first();
+            }
+            held.match_face(&query);
+            fs::write(&path, &good).unwrap();
+        }
+    }
+    assert_eq!(answers(&start(), &query), expected);
+    // In place of the font: a pipe, which would block, a device, and a directory.
+    let font = root.path().join("fonts/0.ttf");
+    let pipe = root.path().join("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    for other in [pipe.as_path(), Path::new("/dev/zero"), root.path()] {
+        assert!(store::open(other).is_err());
+        age(&root.path().join("fonts"));
+        start().match_face(&query).unwrap();
+        let held = start();
+        assert_eq!(held.report().cache, CacheState::Held);
+        let bytes = fs::read(&font).unwrap();
+        fs::remove_file(&font).unwrap();
+        std::os::unix::fs::symlink(other, &font).unwrap();
+        let found = held.match_face(&query).unwrap();
+        assert!(found.path.ends_with("1.ttf"));
+        fs::remove_file(&font).unwrap();
+        fs::write(&font, bytes).unwrap();
+        assert_eq!(answers(&start(), &query), expected);
+    }
+}
+
+/// A child of the test below, which scans the root that `FAETYPE_TEST_FULL`
+/// names and asks for a new query; without, it does nothing.
+#[test]
+fn full_disk_process() {
+    let Some(root) = std::env::var_os("FAETYPE_TEST_FULL") else {
+        return;
+    };
+    let _trust = Trust::new();
+    let collection = FontCollection::scan(options(Path::new(&root)));
+    let report = collection.report();
+    assert!(!report.cache_written && report.cache_error.is_some());
+    assert!(collection.match_face(&Query::family("Vary")).is_some());
+}
+
+/// Where nothing can be written, for want of space, of a home, or of permission,
+/// each start looks and finds the same, and no part of a file stays.
+#[test]
+fn starts_without_a_cache_it_can_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let _trust = Trust::new();
+    let root = TempDir::new("unwritten");
+    let scanned = collection_of(&root, CACHE_CONF, &cache_fonts());
+    let expected = answers(&scanned, &Query::family("Alpha"));
+    let cache = root.path().join("cache");
+    fs::remove_dir_all(&cache).unwrap();
+    // A write that fails past the first kilobyte, as on a full disk.
+    let output = std::process::Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 1; exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "discovery::tests::full_disk_process"])
+        .args(["--test-threads=1", "--quiet"])
+        .env("FAETYPE_TEST_FULL", root.path())
+        .output()
+        .unwrap();
+    let told = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && told.contains("1 passed"),
+        "{told}"
+    );
+    let left: Vec<_> = fs::read_dir(&cache).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o555)).unwrap();
+    let nowhere = Path::new("/proc/faetype");
+    for (cache, state) in [
+        (None, CacheState::Disabled),
+        (Some(nowhere), CacheState::Missing),
+        (Some(cache.as_path()), CacheState::Missing),
+    ] {
+        let options = Options {
+            cache: cache.map(Path::to_owned),
+            ..options(root.path())
+        };
+        let collection = FontCollection::scan(options);
+        let report = collection.report();
+        assert_eq!(report.cache, state);
+        assert_eq!(
+            report.cache_error.is_some(),
+            !report.cache_written && cache.is_some()
+        );
+        assert_eq!(answers(&collection, &Query::family("Alpha")), expected);
+    }
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o755)).unwrap();
 }

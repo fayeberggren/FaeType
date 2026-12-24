@@ -102,7 +102,11 @@ struct Row {
 #[cfg(target_os = "linux")]
 const COLD_SCAN: Result<Measure, &str> = Ok(discovery::cold_scan);
 #[cfg(target_os = "linux")]
-const WARM_START: Result<Measure, &str> = Ok(discovery::warm_start);
+const START: Result<Measure, &str> = Ok(discovery::start);
+#[cfg(target_os = "linux")]
+const START_ANEW: Result<Measure, &str> = Ok(discovery::start_anew);
+#[cfg(target_os = "linux")]
+const FULL_LOOK: Result<Measure, &str> = Ok(discovery::full_look);
 #[cfg(target_os = "linux")]
 const LABEL: Result<Measure, &str> = Ok(discovery::label);
 #[cfg(target_os = "linux")]
@@ -112,11 +116,15 @@ const SHARED_CACHE_HIT: Result<Measure, &str> = Err("the shared cache is built f
 #[cfg(not(target_os = "linux"))]
 const COLD_SCAN: Result<Measure, &str> = Err("discovery is built for Linux only");
 #[cfg(not(target_os = "linux"))]
-const WARM_START: Result<Measure, &str> = Err("discovery is built for Linux only");
+const START: Result<Measure, &str> = Err("discovery is built for Linux only");
+#[cfg(not(target_os = "linux"))]
+const START_ANEW: Result<Measure, &str> = Err("discovery is built for Linux only");
+#[cfg(not(target_os = "linux"))]
+const FULL_LOOK: Result<Measure, &str> = Err("discovery is built for Linux only");
 #[cfg(not(target_os = "linux"))]
 const LABEL: Result<Measure, &str> = Err("discovery is built for Linux only");
 
-const ROWS: [Row; 28] = [
+const ROWS: [Row; 30] = [
     Row {
         key: "shape-latin",
         operation: "Shape, Latin with kerning and ligatures",
@@ -327,11 +335,27 @@ const ROWS: [Row; 28] = [
     },
     Row {
         key: "discovery-warm",
-        operation: "Warm start (index valid)",
+        operation: "Start that asks what an earlier one asked",
         unit: "",
-        ceiling: Some(2e6),
+        ceiling: Some(750_000.0),
         fallback: None,
-        measure: WARM_START,
+        measure: START,
+    },
+    Row {
+        key: "discovery-new",
+        operation: "Start that asks something new",
+        unit: "",
+        ceiling: Some(3e6),
+        fallback: None,
+        measure: START_ANEW,
+    },
+    Row {
+        key: "discovery-full",
+        operation: "Start that looks at everything (index valid)",
+        unit: "",
+        ceiling: Some(3e6),
+        fallback: None,
+        measure: FULL_LOOK,
     },
     Row {
         key: "label-generic",

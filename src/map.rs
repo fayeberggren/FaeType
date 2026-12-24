@@ -22,7 +22,6 @@ use std::ffi::{c_int, c_long, c_void};
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::path::Path;
 
 unsafe extern "C" {
     fn mmap(
@@ -56,13 +55,12 @@ unsafe impl Send for Mapping {}
 unsafe impl Sync for Mapping {}
 
 impl Mapping {
-    /// The file at `path` mapped whole, read-only and private. An empty
+    /// `file`, open for reading, mapped whole, read-only and private. An empty
     /// file cannot be mapped and is an error. O(1) plus the kernel's work.
-    pub fn open(path: &Path) -> io::Result<Mapping> {
-        let file = File::open(path)?;
+    pub fn open(file: &File) -> io::Result<Mapping> {
         let length = usize::try_from(file.metadata()?.len())
             .map_err(|_| io::Error::from(io::ErrorKind::FileTooLarge))?;
-        Mapping::map(&file, length, MAP_PRIVATE)
+        Mapping::map(file, length, MAP_PRIVATE)
     }
 
     /// The first `length` bytes of `file`, open for reading, mapped
@@ -144,7 +142,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("bytes");
         std::fs::write(&path, b"mapped bytes").unwrap();
-        let mapping = Mapping::open(&path).unwrap();
+        let mapping = Mapping::open(&File::open(&path).unwrap()).unwrap();
         let shared = Mapping::shared(&File::open(&path).unwrap(), 6).unwrap();
         // Replacing the file leaves the mappings of the old one whole.
         std::fs::write(dir.join("new"), b"other").unwrap();
@@ -152,9 +150,8 @@ mod tests {
         assert_eq!(mapping.as_ref(), b"mapped bytes");
         assert_eq!(shared.as_ref(), b"mapped");
         std::fs::write(&path, b"").unwrap();
-        assert!(Mapping::open(&path).is_err());
+        assert!(Mapping::open(&File::open(&path).unwrap()).is_err());
         assert!(Mapping::shared(&File::open(&path).unwrap(), 0).is_err());
-        assert!(Mapping::open(&dir.join("missing")).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

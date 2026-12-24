@@ -1151,9 +1151,8 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
         )
     };
     let instance = |found: &Match, extra: &[(Tag, f32)]| {
-        let face = collection.face(found.face).expect("a matched face loads");
         let settings: Vec<(Tag, f32)> = found.variations.iter().chain(extra).copied().collect();
-        FaceInstance::new(face, &settings)
+        FaceInstance::new(found.face.clone(), &settings)
     };
     let mut failures = Vec::new();
     let mut count = 0;
@@ -1212,11 +1211,10 @@ fn family_styles(fonts: &Path) -> Option<Result<String, String>> {
     let estedad = instance(&found, &[]);
     count += 1;
     let runs: Vec<GlyphRun> = first(&layout).runs().collect();
-    let face = &collection.faces()[found.face.0 as usize];
-    let family = face.family_names().next().unwrap_or_default();
-    if runs.iter().any(|run| *run.face != estedad) || family != "Estedad" {
+    let file = &found.path;
+    if runs.iter().any(|run| *run.face != estedad) || !file.ends_with("Estedad-VF.ttf") {
         failures.push(format!(
-            "e with U+0301 in {runs:?}, not {family} {estedad:?}"
+            "e with U+0301 in {runs:?}, not {file:?} {estedad:?}"
         ));
     }
     // ⁉ with VS16 takes the `emoji` alias's colour face, Noto Color
