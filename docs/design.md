@@ -901,6 +901,11 @@ The rules of a set mostly fail at the same place, the nearest glyph beside the
 first one. So where one fails, those behind it that ask for another glyph there
 are passed over, for a comparison each (`sets.rs`).
 
+A subtable with one rule by coverage keeps which glyphs that rule rules out at the
+nearest place, 31 bits by the last bits of their numbers, once a try has failed
+for it twice. Then the glyph beside the first one tells that the rule doesn't fit
+before anything of the subtable is read (`lookups.rs`).
+
 ### Scripts
 
 What a script does is a constant, a `Part`, and all scripts share the walk. The
@@ -999,7 +1004,8 @@ and all threads:
 
 - where its tables stand, and `morx` checked or `kern` indexed if they serve it;
 - the last 16 requests with their recipes, which hold the place, the type and the
-  two outermost glyphs of every subtable that they come to;
+  two outermost glyphs of every subtable that they come to, and what the
+  [only rule](#the-walk) of one asks for once runs have met it;
 - what the runs of each recipe have learnt.
 
 Nothing of `GSUB`, `GPOS` and `GDEF` is read or checked in advance: a recipe costs

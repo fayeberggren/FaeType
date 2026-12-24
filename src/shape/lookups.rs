@@ -2,11 +2,13 @@
 //! rule names one. Nothing is read in advance, so a font costs what a run asks
 //! of it. What can't be read whole counts as not there (T2).
 
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
 use super::apple::Morx;
 use super::compare::{array, number};
 use super::position::width;
 use super::sieve::Sieve;
-use super::{Checked, Layout, Lookup, Subtable};
+use super::{Checked, Layout, Lookup, Saw, Subtable};
 use crate::tables::layout::{Table, coverage, coverage_ranges, coverage_span, flag};
 use crate::tables::{Font, Tag, from, long, slice, word};
 
@@ -116,6 +118,7 @@ impl<'a> Layout<'a> {
             last,
             glyphs: u64::MAX,
             kind: kind as u8,
+            near: Near::default(),
         })
     }
 }
@@ -173,6 +176,65 @@ impl<'a> Lookup<'a> {
             let offset = word(offset, 0).filter(|&offset| offset != 0)?;
             (self.layout).subtable(self.kind, self.at + usize::from(offset))
         })
+    }
+}
+
+/// What the only rule of a subtable asks of the nearest glyph on one side, as far
+/// as tries have shown it: which glyphs can't stand there, by the last 5 bits of
+/// their numbers but for 31, and in the highest bit whether it is the side before the
+/// first glyph. Up to [`Near::NOTHING`] it is how often the rule has failed there.
+#[derive(Debug, Default)]
+pub(super) struct Near(AtomicU32);
+
+/// The bits of the glyphs that a lookup sees nearest to a place, behind it and
+/// before it, or all where that isn't the glyph beside it.
+pub(super) type Beside = [u32; 2];
+
+/// Starts over; a copy learns for itself, as its own tries come.
+#[cfg(test)]
+impl Clone for Near {
+    fn clone(&self) -> Near {
+        Near::default()
+    }
+}
+
+impl Near {
+    /// Stands for a rule whose glyphs there are too many to tell anything.
+    const NOTHING: u32 = 2;
+    const BEFORE: u32 = 1 << 31;
+
+    /// Notes that the rule has failed as it asks for a glyph of `coverage`, `before`
+    /// its first one or behind it. O(1).
+    pub fn learn(&self, before: bool, coverage: &[u8]) {
+        let failed = self.0.load(Relaxed);
+        if failed >= Near::NOTHING {
+            return;
+        }
+        let mut may = 0_u32;
+        let add = |first: u16, last: u16| {
+            let others = u32::from(last - first).min(31);
+            may |= (u32::MAX >> (31 - others)).rotate_left(first.into());
+        };
+        let learnt = match failed == 1 && coverage_ranges(coverage, 24, add) {
+            true if before => !may | Near::BEFORE,
+            true => !may & !Near::BEFORE,
+            false => 0,
+        };
+        self.0.store(learnt.max(failed + 1), Relaxed);
+    }
+
+    /// How far a rule has looked that does not fit, if one of those `beside` it
+    /// tells that. O(1).
+    #[inline(always)]
+    pub fn rules_out(&self, beside: impl FnOnce() -> Beside) -> Option<Saw> {
+        let near = self.0.load(Relaxed);
+        if near <= Near::NOTHING {
+            return None;
+        }
+        let before = near >= Near::BEFORE;
+        let may = !near | Near::BEFORE;
+        let fits = may & beside()[usize::from(before)] != 0;
+        (!fits).then_some(if before { Saw::More } else { Saw::Next })
     }
 }
 

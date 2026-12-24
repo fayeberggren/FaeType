@@ -23,7 +23,7 @@ pub(super) fn try_at(
     place: Place,
     level: u8,
 ) -> Tried {
-    match next_begun(job, open, &mut subtables, place, level) {
+    match next_begun(job, open, &mut subtables, place, level, |_| false) {
         Some(first) => try_these(job, open, first, &mut subtables, place, level),
         None => Tried {
             matched: job.work.spent(),
@@ -36,8 +36,8 @@ pub(super) fn try_at(
 /// coverage.
 type Begun<'a, S> = (S, &'a [u8], u16);
 
-/// The next of `subtables` that begins at the glyph at `place`. O(subtables × log
-/// glyphs).
+/// The next of `subtables` that begins at the glyph at `place` and isn't `out`.
+/// O(subtables, and log glyphs for those left).
 #[inline(always)]
 fn next_begun<'a, S: Borrow<Subtable>>(
     job: &Job,
@@ -45,12 +45,16 @@ fn next_begun<'a, S: Borrow<Subtable>>(
     subtables: &mut impl Iterator<Item = S>,
     place: Place,
     level: u8,
+    mut out: impl FnMut(&Subtable) -> bool,
 ) -> Option<Begun<'a, S>> {
     let glyph = job.row[place].glyph;
     while let Some(subtable) = subtables.next()
         && job.work.ask(1)
     {
         let its = subtable.borrow();
+        if out(its) {
+            continue;
+        }
         let Some((data, index)) = its.begins(open.data, glyph) else {
             // No sieve spares a lookup that a rule calls the search of a coverage, so
             // one that finds nothing is a question more.
@@ -82,7 +86,17 @@ fn try_these<'a, S: Borrow<Subtable>>(
         return tried;
     }
     job.lines.iter_mut().for_each(Line::forget);
-    let (mut next, mut saw) = (Some(first), Saw::First);
+    let (mut saw, mut beside) = (Saw::First, None);
+    // Whether the glyphs beside this one tell that a subtable's only rule doesn't fit.
+    let mut out = |job: &Job, its: &Subtable| {
+        let beside = || *beside.get_or_insert_with(|| job.row.beside_of(place, &open.view));
+        let looked = its.near.rules_out(beside);
+        looked.inspect(|&looked| saw = saw.max(looked)).is_some()
+    };
+    let mut next = match out(job, first.0.borrow()) {
+        true => next_begun(job, open, others, place, level, |its| out(job, its)),
+        false => Some(first),
+    };
     while let Some((subtable, data, index)) = next
         && job.work.charge(1)
     {
@@ -90,18 +104,19 @@ fn try_these<'a, S: Borrow<Subtable>>(
         // N8.
         let applies = level == 0 || its.kind != 8 || places;
         let applied = match Rules::of(places, its.kind, data, index, glyph).filter(|_| applies) {
-            Some(rules) => by_rule(job, open, rules, (its.kind, index), place, level),
+            Some(rules) => by_rule(job, open, rules, (its, index), place, level),
             None if places => position(job, &open.view, its.kind, data, index, place),
             None => substitute(job, its.kind, data, index, place),
         };
         match applied {
             Ok(applied) => {
-                tried = applied;
+                let saw = tried.saw.max(applied.saw);
+                tried = Tried { saw, ..applied };
                 break;
             }
-            Err(looked) => saw = saw.max(looked),
+            Err(looked) => tried.saw = tried.saw.max(looked),
         }
-        next = next_begun(job, open, others, place, level);
+        next = next_begun(job, open, others, place, level, |its| out(job, its));
     }
     tried.saw = tried.saw.max(saw);
     tried.matched |= job.work.spent();
@@ -118,7 +133,7 @@ fn nothing(place: Place) -> Tried {
     }
 }
 
-/// Uses the first of `rules` that fits at `place` (N1), those of a subtable of type `kind` whose
+/// Uses the first of `rules` that fits at `place` (N1), those of a `subtable` whose
 /// coverage has the glyph at `index`. `Err` if the next one is to be asked. O(rules),
 /// and what those left and the lookups called cost.
 #[inline(always)]
@@ -126,17 +141,17 @@ fn by_rule(
     job: &mut Job,
     open: &Open,
     rules: Rules,
-    (kind, index): (u8, u16),
+    (subtable, index): (&Subtable, u16),
     place: Place,
     level: u8,
 ) -> Result<Tried, Saw> {
     let start = job.taken.len();
-    let (fit, saw) = rules.first_fit(job, open, place);
+    let (fit, saw) = rules.first_fit(job, open, &subtable.near, place);
     let Some((rule, places)) = fit.filter(|_| !job.work.spent()) else {
         job.taken.truncate(start);
         return Err(saw);
     };
-    let on = match kind {
+    let on = match subtable.kind {
         4 => ligate(job, &rule, start),
         8 if job.entry < job.recipe.placing => replace(job, &rule, index, place, places),
         _ => {
@@ -371,6 +386,38 @@ pub(super) mod tests {
                 assert_eq!(glyphs(job), becomes);
             });
         }
+    }
+
+    #[test]
+    fn a_lookup_passes_over_a_glyph_whatever_its_rules_have_learnt() {
+        // Two rules by coverage, that each fail at the nearest glyph where a rule calls
+        // the lookup.
+        let after = |glyph: u8| {
+            let rule = words(&[3, 1, 14, 1, 0, 0, 0]);
+            ("m", [rule, coverage1(&[glyph.into()])].concat())
+        };
+        let subtables = [after(b'b'), after(b'c')];
+        let lookups: [Written; 1] = [(6, flag::IGNORE_MARKS, &subtables)];
+        let work = Work::of_run(9);
+        with(&lookups, "am", &work, |job| {
+            let layout = job.layout().expect("a table");
+            let lookup = layout.lookup(0).expect("a lookup of the table");
+            let open = job.open(lookup.flags, lookup.mark_set).expect("a table");
+            let subtables: Vec<_> = lookup.subtables().flatten().collect();
+            let mut try_at = |level| {
+                let before = job.work.left();
+                let tried = try_at(job, &open, subtables.iter(), 1, level);
+                (tried.matched, tried.saw, before - job.work.left())
+            };
+            let untaught = try_at(0);
+            assert_eq!(untaught, (false, Saw::First, 4));
+            // The lookup sees the mark there (S3), and both rules learn.
+            let first = try_at(1);
+            assert_eq!((first.0, first.1), (false, Saw::More));
+            try_at(1);
+            assert!(try_at(1).2 < first.2);
+            assert_eq!(try_at(0), untaught);
+        });
     }
 
     #[test]

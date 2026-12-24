@@ -13,6 +13,7 @@ use std::mem::take;
 use std::ops::{Index, Range};
 
 use super::breaks::{Breaks, Unsafe};
+use super::lookups::Beside;
 use super::passed::{Kind, Passed, SHORT, Slot, Sought};
 use super::sieve::Sieve;
 use super::work::Work;
@@ -175,6 +176,20 @@ impl<'a> Row<'a> {
         if let Some(holds) = &mut self.holds {
             holds.add(glyph, true);
         }
+    }
+
+    /// The bits of the glyphs beside `place`, for a lookup that sees the row as
+    /// `view`. O(1).
+    #[inline(never)]
+    pub fn beside_of(&self, place: Place, view: &View) -> Beside {
+        [place + 1, place.wrapping_sub(1)].map(|at| {
+            let sees = |its: &&Record| {
+                let inside = !view.inside || its.syllable == self[place].syllable;
+                its.hidden == 0 && inside && !view.passes(its)
+            };
+            let seen = (at < self.len()).then(|| &self[at]).filter(sees);
+            seen.map_or(u32::MAX, |its| 1 << (its.glyph & 31))
+        })
     }
 
     /// The first glyph behind `from` that the flags don't pass over, if it lies

@@ -74,6 +74,7 @@ pub use self::tags::{native_direction, own_shaper, script_tags};
 use self::around::Line;
 use self::held::Held;
 use self::kern::Kerning;
+use self::lookups::Near;
 use self::position::Links;
 use self::row::Row;
 use self::script::indic;
@@ -487,6 +488,7 @@ struct Subtable {
     glyphs: u64,
     /// The type, for an extension the one that it names.
     kind: u8,
+    near: Near,
 }
 
 /// The lookup at work, as a pass or a rule that calls it sees it.
