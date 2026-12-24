@@ -224,9 +224,10 @@ fn settle(curve: [P; 4], controls: &mut [P]) {
 /// The control points of the quadratics for each of `curves`, which are one
 /// cubic at several locations: as many for each, and the fewest that keep
 /// within `tolerance`. With e = p3 − 3 c2 + 3 c1 − p0 those of n equal steps
-/// lie within 0,22 |e| / n³ of the cubic, which bounds the search by halves.
-/// O(c × n log n) for c curves and n quadratics.
-pub fn fit(curves: &[[P; 4]], tolerance: f64) -> Vec<Vec<P>> {
+/// lie within 0,22 |e| / n³ of the cubic, which bounds the search by halves. The
+/// control points that it tries, and those it moves, join `tried`. O(c × m
+/// log m) for c curves and that bound m.
+pub fn fit(curves: &[[P; 4]], tolerance: f64, tried: &mut usize) -> Vec<Vec<P>> {
     let spread = curves.iter().map(|[p0, c1, c2, p3]| {
         let [x, y]: P = from_fn(|axis| p3[axis] - p0[axis] + 3.0 * (c1[axis] - c2[axis]));
         x.hypot(y)
@@ -242,6 +243,7 @@ pub fn fit(curves: &[[P; 4]], tolerance: f64) -> Vec<Vec<P>> {
     while least < most {
         let n = (least + most) / 2;
         let mut controls = steps(n);
+        *tried += n * curves.len();
         let keep = |controls: &[Vec<P>]| {
             let mut each = curves.iter().zip(controls);
             each.all(|(curve, controls)| close(*curve, controls, tolerance))
@@ -250,6 +252,7 @@ pub fn fit(curves: &[[P; 4]], tolerance: f64) -> Vec<Vec<P>> {
         if let ([curve], 2..) = (curves, n) {
             for _ in 0..ROUNDS {
                 if !close {
+                    *tried += 2 * n;
                     settle(*curve, &mut controls[0]);
                     close = keep(&controls);
                 }
@@ -336,7 +339,7 @@ mod tests {
     fn a_quadratic_curve_comes_back() {
         let [p, q, r] = [[0.0, 0.0], [120.0, 700.0], [600.0, 450.0]];
         let raised = [p, mix(p, q, 2.0 / 3.0), mix(r, q, 2.0 / 3.0), r];
-        let back = fit(&[raised], 0.5);
+        let back = fit(&[raised], 0.5, &mut 0);
         assert_eq!(back[0].len(), 1);
         let [x, y] = minus(back[0][0], q);
         assert!(x.hypot(y) < 1e-9, "{back:?}");
@@ -347,7 +350,7 @@ mod tests {
         for curve in curves() {
             // Alone, and with itself, as one that varies.
             for curves in [&[curve][..], &[curve; 2]] {
-                let controls = &fit(curves, 0.5)[0];
+                let controls = &fit(curves, 0.5, &mut 0)[0];
                 let off = farthest(curve, controls);
                 assert!(off < 0.505, "{curve:?} by {controls:?}: {off}");
             }
@@ -357,11 +360,20 @@ mod tests {
     #[test]
     fn a_quarter_of_a_circle_takes_three() {
         let quarter = [[0.0, 0.0], [0.0, 276.0], [224.0, 500.0], [500.0, 500.0]];
-        let controls = &fit(&[quarter], 0.5)[0];
+        let controls = &fit(&[quarter], 0.5, &mut 0)[0];
         assert_eq!(controls.len(), 3);
         // Their ends keep its tangents.
         assert!(controls[0][0].abs() < 1e-3 && controls[0][1] > 0.0);
         assert!((controls[2][1] - 500.0).abs() < 1e-3 && controls[2][0] < 500.0);
+    }
+
+    #[test]
+    fn a_curve_counts_what_it_tries() {
+        // A line whose control points lie far past its ends.
+        let line = [[0.0, 0.0], [3e4, 0.0], [-3e4, 0.0], [100.0, 0.0]];
+        let mut tried = 0;
+        let controls = &fit(&[line], 0.5, &mut tried)[0];
+        assert!(tried > 5 * controls.len(), "{tried}, {}", controls.len());
     }
 
     #[test]
@@ -370,8 +382,8 @@ mod tests {
             [[0.0, 0.0], [100.0, 0.0], [200.0, 0.0], [300.0, 0.0]],
             [[0.0, 0.0], [0.0, 552.0], [448.0, 1000.0], [1000.0, 1000.0]],
         ];
-        assert_eq!(fit(&[flat], 0.5)[0].len(), 1);
-        let both = fit(&[flat, round], 0.5);
+        assert_eq!(fit(&[flat], 0.5, &mut 0)[0].len(), 1);
+        let both = fit(&[flat, round], 0.5, &mut 0);
         assert_eq!(both[0].len(), both[1].len());
         assert!(farthest(round, &both[1]) <= 0.505);
         // The part that a region adds is cut as the whole is.

@@ -16,9 +16,9 @@ const MAX_POINTS: usize = 0xffff;
 const MAX_CONTOURS: usize = 0x7fff;
 const MAX_TUPLES: usize = 0xfff;
 
-/// What a control point found by [`fit`] costs beside a unit of the
-/// decoders' work ([`crate::outline::Work`]), measured.
-const WORK: u64 = 64;
+/// What a control point that [`fit`] tries costs beside a unit of the decoders'
+/// work ([`crate::outline::Work`]), measured.
+const WORK: u64 = 24;
 
 /// The work of a tuple beside that on its points, measured.
 const TUPLE: u64 = 16;
@@ -80,8 +80,9 @@ impl Contours {
                             }
                         }
                     }
-                    let mut controls = fit(&places, tolerance);
-                    *work += WORK * (count * controls[0].len()) as u64;
+                    let mut tried = 0;
+                    let mut controls = fit(&places, tolerance, &mut tried);
+                    *work += WORK * tried as u64;
                     let (default, varied) = controls.split_at_mut(1);
                     for (control, default) in varied
                         .iter_mut()
