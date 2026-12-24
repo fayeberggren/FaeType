@@ -158,6 +158,53 @@ fn an_isolate_resolves_as_a_paragraph_and_is_a_neutral_to_what_is_around_it() {
 }
 
 #[test]
+fn past_the_deepest_level_nothing_starts_or_ends_an_embedding_or_isolate() {
+    let mut random = random();
+    let deepest = "\u{202B}\u{202A}".repeat(62) + "\u{202B}";
+    for _ in 0..20_000 {
+        // The same text with a soft hyphen for what X9 removes, and a neutral for an
+        // isolate's start and end.
+        let (mut text, mut plain) = (deepest.clone(), deepest.clone());
+        let (mut embeddings, mut isolates) = (0, 0);
+        for c in random_text(&mut random).chars() {
+            let own = usize::from(isolates == 0);
+            plain.push(match class_of(c) {
+                // It would end the deepest embedding.
+                PDF if own > embeddings => continue,
+                PDF => {
+                    embeddings -= own;
+                    '\u{AD}'
+                }
+                LRE | RLE | LRO | RLO => {
+                    embeddings += own;
+                    '\u{AD}'
+                }
+                LRI | RLI | FSI => {
+                    isolates += 1;
+                    '!'
+                }
+                PDI => {
+                    isolates -= 1 - own;
+                    '!'
+                }
+                _ => c,
+            });
+            text.push(c);
+        }
+        let ends = |isolate: &str, embedding: &str| {
+            isolate.repeat(isolates) + &embedding.repeat(embeddings) + "\u{202C}a1\u{5D0}"
+        };
+        text += &ends("\u{2069}", "\u{202C}");
+        plain += &ends("!", "\u{AD}");
+        assert_eq!(
+            resolved(&text, Some(0)),
+            resolved(&plain, Some(0)),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
 fn the_separators_and_ends_of_lines_are_at_the_paragraphs_level() {
     let mut random = random();
     for _ in 0..20_000 {
