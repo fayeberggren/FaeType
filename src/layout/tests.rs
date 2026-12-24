@@ -2524,7 +2524,7 @@ fn edits_give_the_layout_of_the_text_they_leave() {
             // A text that goes on to its end gives its empty span nothing to
             // style, so none, or another, gives the same layout.
             let last = text.chars().next_back();
-            if last.is_some_and(|c| !is_break(props::get(c))) {
+            if last.is_some_and(|c| !is_break(props::Place::of(c))) {
                 let last = spans.pop().expect("the empty span");
                 if random.below(2) == 0 {
                     spans.push(StyleSpan {

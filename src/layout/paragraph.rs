@@ -5,7 +5,7 @@
 //! while the text around it changes.
 
 use crate::shape::ShapeCache;
-use crate::unicode::props::{self, BidiClass};
+use crate::unicode::props::{BidiClass, Place};
 use crate::unicode::{bidi, has_language};
 
 use super::breaking::{self, Breaker, GRAPHEME, Reach};
@@ -253,10 +253,10 @@ impl Paragraph {
             first = next;
         }
         let last = self.source.text.chars().next_back();
-        let ended = last.is_none_or(|c| is_break(props::get(c)));
+        let ended = last.is_none_or(|c| is_break(Place::of(c)));
         if after == 0 && ended && !truncated && rows.len() < limit {
             // A line separator ends no paragraph, so starts none.
-            let starts = last.is_none_or(|c| props::get(c).bidi_class == BidiClass::B);
+            let starts = last.is_none_or(|c| Place::of(c).class().bidi() == BidiClass::B);
             let indent = if starts { measure.indent } else { 0.0 };
             let after = self.after();
             let frame = Frame::new(&after, None);

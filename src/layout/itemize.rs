@@ -36,7 +36,9 @@ use crate::shape::{ShapeCache, is_default_ignorable};
 use crate::tables::cmap::Variant;
 use crate::unicode::bidi;
 use crate::unicode::normalize::{self, Form};
-use crate::unicode::props::{self, GeneralCategory, GraphemeBreak, Script, VerticalOrientation};
+use crate::unicode::props::{
+    self, GeneralCategory, GraphemeBreak, Place, Script, VerticalOrientation,
+};
 
 use super::breaking::{GRAPHEME, MANDATORY};
 use super::faces::{Resolver, Span, StyleFaces, Styled};
@@ -83,11 +85,11 @@ pub(super) fn is_own(script: Script) -> bool {
 /// hides, a tab, or a separator) or is a space the face's U+0020 draws.
 /// O(log s).
 fn covers(face: &FaceInstance, c: char) -> bool {
-    let properties = props::get(c);
-    if is_default_ignorable(u32::from(c)) || c == '\t' || is_break(properties) {
+    let place = Place::of(c);
+    if is_default_ignorable(u32::from(c)) || c == '\t' || is_break(place) {
         return true;
     }
-    if properties.general_category == GeneralCategory::Zs && c != '\u{1680}' {
+    if place.properties().general_category == GeneralCategory::Zs && c != '\u{1680}' {
         return face.glyph(' ').is_some();
     }
     face.glyph(c).is_some()

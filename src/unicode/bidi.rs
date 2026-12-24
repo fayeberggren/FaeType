@@ -218,7 +218,7 @@ impl Paragraph {
         let after = self.runs.partition_point(|run| run.0 <= at);
         let mut runs = self.runs[after..].iter().copied().peekable();
         for end in separators.chain([line.end]) {
-            let resets = |c| resets_at_line_end(props::get(c).bidi_class);
+            let resets = |c| resets_at_line_end(Place::of(c).class().bidi());
             let reset = at + text[at..end].trim_end_matches(resets).len();
             while at < reset {
                 let (own, level) = runs.peek().copied().unwrap_or((reset, self.level));

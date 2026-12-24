@@ -34,7 +34,7 @@ use faetype::layout::{
 };
 use faetype::shape::{Direction, ShapeCache};
 use faetype::tables::base::Baseline;
-use faetype::unicode::props::{self, BidiClass, EastAsianWidth, GeneralCategory, LineBreak};
+use faetype::unicode::props::{self, BidiClass, EastAsianWidth, GeneralCategory, LineBreak, Place};
 use faetype::unicode::{bidi, complex, segment};
 
 use common::number;
@@ -411,7 +411,10 @@ fn bidi_case(
     let cluster_of = |at: usize| *starts.range(..=at).next_back().unwrap_or(&0);
     let removed = |c: char| {
         use BidiClass::*;
-        matches!(props::get(c).bidi_class, RLE | LRE | RLO | LRO | PDF | BN)
+        matches!(
+            Place::of(c).class().bidi(),
+            RLE | LRE | RLO | LRO | PDF | BN
+        )
     };
     let end_of = |start: usize| {
         starts

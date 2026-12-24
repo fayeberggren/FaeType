@@ -17,7 +17,7 @@ use crate::shape::{
 };
 use crate::unicode::bidi;
 use crate::unicode::props::{
-    self, BidiClass, EastAsianWidth, GeneralCategory, LineBreak, Properties, Script,
+    self, BidiClass, EastAsianWidth, GeneralCategory, LineBreak, Place, Properties, Script,
 };
 
 use super::breaking::GRAPHEME;
@@ -977,10 +977,11 @@ pub(super) fn is_hidden(text: &str) -> bool {
 fn classify(text: &str, at_level: bool) -> (Kind, Widens) {
     let (mut breaks, mut hangs, mut first, mut block) = (true, true, None, false);
     for c in text.chars() {
-        let properties = props::get(c);
+        let place = Place::of(c);
+        let properties = place.properties();
         let hides = properties.default_ignorable && is_default_ignorable(u32::from(c));
-        breaks &= hides || is_break(properties);
-        hangs &= hides || hanging_space(c, properties, at_level);
+        breaks &= hides || is_break(place);
+        hangs &= hides || hanging_space(c, place, at_level);
         first = first.or((!hides).then_some(c));
         block |= is_block(properties);
     }
@@ -1000,14 +1001,14 @@ fn classify(text: &str, at_level: bool) -> (Kind, Widens) {
     (kind, widens)
 }
 
-/// Whether a character of `properties` separates lines or paragraphs: a
+/// Whether the character at `place` separates lines or paragraphs: a
 /// mandatory break of UAX #14 (BK, CR, LF, NL) or a paragraph separator of
 /// UAX #9 (B). O(1).
-pub(super) fn is_break(properties: &Properties) -> bool {
+pub(super) fn is_break(place: Place) -> bool {
     matches!(
-        properties.line_break,
+        place.properties().line_break,
         LineBreak::BK | LineBreak::CR | LineBreak::LF | LineBreak::NL
-    ) || properties.bidi_class == BidiClass::B
+    ) || place.class().bidi() == BidiClass::B
 }
 
 /// Whether `c`, which has `properties`, is white space as CSS Text 3 (4.1.2)
@@ -1017,7 +1018,7 @@ pub(super) fn is_space(c: char, properties: &Properties) -> bool {
     c == '\t' || (properties.general_category == GeneralCategory::Zs && c != '\u{A0}')
 }
 
-/// Whether `c`, which has `properties`, in an item at its paragraph's
+/// Whether `c`, which is at `place`, in an item at its paragraph's
 /// embedding level (`at_level`) or not, is white space that hangs at the end
 /// of a line. CSS Text 3 hangs the white space ([`is_space`]) that ends a
 /// line after bidi reordering. L1 puts the classes it resets at the
@@ -1025,8 +1026,8 @@ pub(super) fn is_space(c: char, properties: &Properties) -> bool {
 /// class CS, keeps its item's level, which surely puts it there when that is
 /// the paragraph's. Above it, U+202F stays content, even where L2 leaves it
 /// at the line's end. O(1).
-fn hanging_space(c: char, properties: &Properties, at_level: bool) -> bool {
-    is_space(c, properties) && (at_level || bidi::resets_at_line_end(properties.bidi_class))
+fn hanging_space(c: char, place: Place, at_level: bool) -> bool {
+    is_space(c, place.properties()) && (at_level || bidi::resets_at_line_end(place.class().bidi()))
 }
 
 /// Whether `c` is a letter or a number. O(1).

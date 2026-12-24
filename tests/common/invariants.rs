@@ -6,16 +6,16 @@ use std::iter::once;
 use faetype::layout::{
     Affinity, Align, Cursor, InlineBox, Line, ParagraphLayout, ParagraphStyle, WritingMode,
 };
-use faetype::unicode::props::{self, BidiClass, LineBreak};
+use faetype::unicode::props::{BidiClass, LineBreak, Place};
 use faetype::unicode::segment;
 
 /// Whether `c` ends a line: a mandatory break or a paragraph separator.
 pub fn is_break(c: char) -> bool {
-    let p = props::get(c);
+    let place = Place::of(c);
     matches!(
-        p.line_break,
+        place.properties().line_break,
         LineBreak::BK | LineBreak::CR | LineBreak::LF | LineBreak::NL
-    ) || p.bidi_class == BidiClass::B
+    ) || place.class().bidi() == BidiClass::B
 }
 
 /// Checks `layout`, of `text` in lines as `flow` has them, with letter spacing of

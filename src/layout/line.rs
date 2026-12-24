@@ -11,7 +11,7 @@ use std::ops::Range;
 use crate::face::FaceInstance;
 use crate::tables::base::Baselines;
 use crate::unicode::bidi;
-use crate::unicode::props::{self, Script};
+use crate::unicode::props::{Place, Script};
 
 use super::breaking::{Broken, Piece};
 use super::itemize::Presentation;
@@ -670,7 +670,7 @@ impl<'a> Context<'a> {
         let clusters = |piece: &Piece| self.shapes(piece).clusters[piece.clusters.clone()].iter();
         let from_end = pieces.iter().rev().flat_map(|piece| clusters(piece).rev());
         let resets = |cluster: &&Cluster| {
-            let resets = |c| bidi::resets_at_line_end(props::get(c).bidi_class);
+            let resets = |c| bidi::resets_at_line_end(Place::of(c).class().bidi());
             cluster.kind == Kind::Ellipsis || source.text[cluster.range()].chars().all(resets)
         };
         let ending = from_end.take_while(|cluster| cluster.kind.hangs() || resets(cluster));

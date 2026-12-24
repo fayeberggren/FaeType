@@ -86,12 +86,6 @@ const ENUMS: &[Enumerated] = &[
         doc: "East_Asian_Width (UAX #11).",
     },
     Enumerated {
-        property: "InSC",
-        rust: "IndicSyllabicCategory",
-        naming: Naming::Long,
-        doc: "Indic_Syllabic_Category.",
-    },
-    Enumerated {
         property: "InPC",
         rust: "IndicPositionalCategory",
         naming: Naming::Long,
@@ -143,25 +137,19 @@ const fn internal(name: &'static str, kind: Kind, doc: &'static str) -> Field {
 const FIELDS: &[Field] = &[
     field("general_category", Kind::Enum(0), "General_Category."),
     field("script", Kind::Enum(1), "Script."),
-    field("bidi_class", Kind::Enum(2), "Bidi_Class."),
     field("joining_type", Kind::Enum(4), "Joining_Type."),
     field("joining_group", Kind::Enum(5), "Joining_Group."),
     field("line_break", Kind::Enum(6), "Line_Break."),
     field("grapheme_break", Kind::Enum(7), "Grapheme_Cluster_Break."),
     field("east_asian_width", Kind::Enum(8), "East_Asian_Width."),
     field(
-        "indic_syllabic_category",
-        Kind::Enum(9),
-        "Indic_Syllabic_Category.",
-    ),
-    field(
         "indic_positional_category",
-        Kind::Enum(10),
+        Kind::Enum(9),
         "Indic_Positional_Category.",
     ),
     field(
         "vertical_orientation",
-        Kind::Enum(11),
+        Kind::Enum(10),
         "Vertical_Orientation.",
     ),
     field(
@@ -178,7 +166,6 @@ const FIELDS: &[Field] = &[
     field("emoji_presentation", Kind::Bool, "Emoji_Presentation."),
     field("emoji_modifier", Kind::Bool, "Emoji_Modifier."),
     field("emoji_modifier_base", Kind::Bool, "Emoji_Modifier_Base."),
-    field("emoji_component", Kind::Bool, "Emoji_Component."),
     field(
         "extended_pictographic",
         Kind::Bool,
@@ -386,7 +373,6 @@ pub fn read_columns(ucd: &Ucd) -> Result<(Columns, Vec<Vec<u16>>), String> {
         ("emoji_presentation", emoji, "Emoji_Presentation"),
         ("emoji_modifier", emoji, "Emoji_Modifier"),
         ("emoji_modifier_base", emoji, "Emoji_Modifier_Base"),
-        ("emoji_component", emoji, "Emoji_Component"),
         ("extended_pictographic", emoji, "Extended_Pictographic"),
         ("cased", core, "Cased"),
         ("case_ignorable", core, "Case_Ignorable"),

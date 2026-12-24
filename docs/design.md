@@ -3574,12 +3574,12 @@ every conformance file.
 **Properties.** Characters with the same values share a record of them:
 
 - General category, script, and script extensions
-- Bidi class and `Bidi_Mirroring_Glyph`, for a bracket also the one it pairs with
+- `Bidi_Mirroring_Glyph`, for a bracket also the one it pairs with
 - Joining type and group
 - The classes for line and grapheme breaks
 - `Default_Ignorable_Code_Point`, East Asian width, emoji properties, and
   vertical orientation
-- Indic syllabic and positional categories
+- Indic positional category
 - Canonical combining class, and whether a character has case
 
 **Classes.** A class is a byte that says all that segmentation and bidi ask about

@@ -8,8 +8,8 @@ mod data;
 
 pub use data::{
     BidiClass, BracketType, EastAsianWidth, GeneralCategory, GraphemeBreak,
-    IndicPositionalCategory, IndicSyllabicCategory, JoiningGroup, JoiningType, LineBreak,
-    Properties, Script, VerticalOrientation,
+    IndicPositionalCategory, JoiningGroup, JoiningType, LineBreak, Properties, Script,
+    VerticalOrientation,
 };
 pub(super) use data::{GRAPHEME, LINE, LINE_CJ, RAISING, SENTENCE, WORD};
 
@@ -137,13 +137,11 @@ mod tests {
         let a = get('A');
         assert_eq!(a.general_category, GeneralCategory::Lu);
         assert_eq!(a.script, Script::Latin);
-        assert_eq!(a.bidi_class, BidiClass::L);
         assert_eq!(a.line_break, LineBreak::AL);
         assert_eq!(a.east_asian_width, EastAsianWidth::Na);
         assert!(a.cased && !a.case_ignorable);
 
         let alef = get('\u{627}');
-        assert_eq!(alef.bidi_class, BidiClass::AL);
         assert_eq!(alef.joining_type, JoiningType::R);
         assert_eq!(alef.joining_group, JoiningGroup::Alef);
         let beh = get('\u{628}');
@@ -152,10 +150,6 @@ mod tests {
 
         let virama = get('\u{94D}');
         assert_eq!(virama.canonical_combining_class, 9);
-        assert_eq!(
-            virama.indic_syllabic_category,
-            IndicSyllabicCategory::Virama
-        );
         assert_eq!(
             virama.indic_positional_category,
             IndicPositionalCategory::Bottom
@@ -195,8 +189,9 @@ mod tests {
         assert_eq!(unassigned.line_break, LineBreak::XX);
         // `@missing` ranges: unassigned Hebrew is R, unassigned CJK is W
         // and ID, and unassigned currency symbols are ET.
-        assert_eq!(get('\u{5FF}').bidi_class, BidiClass::R);
-        assert_eq!(get('\u{20CF}').bidi_class, BidiClass::ET);
+        let bidi = |c| Place::of(c).class().bidi();
+        assert_eq!(bidi('\u{5FF}'), BidiClass::R);
+        assert_eq!(bidi('\u{20CF}'), BidiClass::ET);
         assert_eq!(get('\u{3FFFD}').east_asian_width, EastAsianWidth::W);
         assert_eq!(get('\u{3FFFD}').line_break, LineBreak::ID);
         assert_eq!(get('\u{10FFFF}').general_category, GeneralCategory::Cn);
@@ -212,7 +207,7 @@ mod tests {
         assert!(grin.emoji && grin.emoji_presentation && grin.extended_pictographic);
         assert!(get('\u{1F3FB}').emoji_modifier);
         assert!(get('\u{1F44D}').emoji_modifier_base);
-        assert!(get('#').emoji_component && get('#').emoji && !get('#').emoji_presentation);
+        assert!(get('#').emoji && !get('#').emoji_presentation);
         assert!(get('\u{A9}').extended_pictographic && !get('\u{A9}').emoji_presentation);
         assert!(get('i').soft_dotted && !get('I').soft_dotted);
         assert!(get('\u{301}').case_ignorable && !get('\u{301}').cased);
