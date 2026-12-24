@@ -48,8 +48,8 @@ impl<'a, I: Copy + Into<usize>> Scan<'a, I> {
     /// Leaves out the characters before the byte `to`. O(1).
     #[inline]
     pub(super) fn pass(&mut self, to: usize) {
-        let before = (to + STEP).saturating_sub(self.ahead);
-        self.found &= u32::MAX.checked_shl(before as u32).unwrap_or(0);
+        let before = (to + STEP).saturating_sub(self.ahead).min(STEP);
+        self.found &= u32::MAX << before;
         self.ahead = self.ahead.max(to);
     }
 
@@ -310,5 +310,44 @@ impl<'a> Edit<'a> {
         debug_assert!(std::str::from_utf8(&self.out).is_ok());
         // SAFETY: whole characters were added and taken back.
         Cow::Owned(unsafe { String::from_utf8_unchecked(self.out) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Also what lies further behind than 32 bits count.
+    #[test]
+    fn a_scan_leaves_out_what_it_has_passed() {
+        static PAIRS: Pairs = {
+            let mut pairs = [0xFF; size_of::<Pairs>()];
+            let mut third = 64;
+            while third < 80 {
+                pairs[third] = 0;
+                third += 1;
+            }
+            pairs
+        };
+        let text = "é".repeat(20);
+        let far = [2, 6, 40].map(|by| (1u64 << 32 | by) as usize);
+        for to in (0..=48).step_by(2).chain(far) {
+            for before in 0..20 {
+                let set = Set {
+                    pairs: &PAIRS,
+                    index: &[0u8; 32],
+                    words: &[u64::MAX],
+                };
+                let mut scan = Scan::new(&text, set, (0, 0));
+                for _ in 0..before {
+                    scan.next();
+                }
+                scan.pass(to);
+                assert!(to < text.len() || scan.found == 0, "{to} bytes");
+                let found = std::iter::from_fn(|| scan.next()).map(|found| found.start);
+                let behind = (to.max(2 * before)..text.len()).step_by(2);
+                assert!(found.eq(behind), "{before} characters, then {to} bytes");
+            }
+        }
     }
 }
