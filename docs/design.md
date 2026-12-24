@@ -3091,7 +3091,8 @@ draw coverage only.
   then runs the steps over bands of 32 rows, or, where a filter reads other
   rows or [images take turns](#embedded-images), over all of them at once.
 - [Cells](#cells) draw each fill's or clip's coverage, for the pixels of its
-  layer alone, at most 32 rows at a time.
+  layer alone, at most 32 rows at a time. A shape around all of those pixels
+  needs none.
 - A layer holds its pixels in blocks of eight neighbours, each component's eight
   values together, and a shape's coverage in the same eights. So the loops skip
   or work on eight pixels at once ([SIMD kernels](#simd-kernels)).
@@ -3226,10 +3227,11 @@ an area of any size.
 - reading the operations: 32 for each operation and filter primitive, 8 for
   each gradient stop, and one for each point and filter input;
 - each pixel of the picture's own surface;
-- each pixel that a layer clears or composites, or that a fill without a shape
-  covers, twice for a composite under a blend mode;
-- each pixel across a fill's or clip's bounds, in the rows its layer holds, once
-  for both its coverage and its colour;
+- each pixel that a layer clears or composites, twice for a composite under a
+  blend mode, or that a fill covers without a shape, or with one around all of
+  the pixels its layer holds;
+- each pixel across any other fill's or clip's bounds, in the rows its layer
+  holds, once for both its coverage and its colour;
 - 2 more for each pixel that a sweep gradient colours, and 7 more for an image's;
 - 1 more for each pixel of a gradient that repeats or reflects, and
   ⌊log₂ (n + 2) / 4⌋ more for its n stops, none for up to 13;

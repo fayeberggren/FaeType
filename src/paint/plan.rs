@@ -181,17 +181,15 @@ impl<'a> Planner<'a, '_> {
                         continue;
                     }
                     // Its coverage counts each pixel once already.
+                    let shape = self.cover(shape.as_ref(), region)?;
                     let counted = u64::from(shape.is_some());
-                    if let Some(shape) = shape {
-                        self.cover(shape, region)?;
-                    }
                     self.canvas
                         .work
                         .spend(worked(&region) * (shader.work() - counted))?;
                     self.canvas.top()?;
                     self.plan.steps.push(Step::Fill {
                         region,
-                        shape: shape.as_ref(),
+                        shape,
                         shader,
                     });
                 }
@@ -255,9 +253,7 @@ impl<'a> Planner<'a, '_> {
             self.plan.steps.truncate(open.start);
             return Ok(());
         }
-        if let Some(clip) = &group.clip {
-            self.cover(clip, region)?;
-        }
+        let clip = self.cover(group.clip.as_ref(), region)?;
         self.canvas
             .work
             .spend(worked(&region) * group.mode.work())?;
@@ -272,16 +268,25 @@ impl<'a> Planner<'a, '_> {
         self.plan.steps.push(Step::Composite(Box::new(Composite {
             group,
             region,
-            clip: group.clip.as_ref(),
+            clip,
             mask: open.mask,
             spans: open.spans,
         })));
         Ok(())
     }
 
-    /// Charges what covering the pixels `region` with `shape` takes, or gives
-    /// [`Error::Work`] past the picture's limit. O(p) for its p points.
-    fn cover(&mut self, shape: &Shape, region: Bounds) -> Result<(), Error> {
+    /// What of `shape` the pixels `region` draw through, what covering them
+    /// with it takes charged, or [`Error::Work`] past the picture's limit: none
+    /// where it covers them all whole. O(p) for its p points.
+    fn cover(
+        &mut self,
+        shape: Option<&'a Shape>,
+        region: Bounds,
+    ) -> Result<Option<&'a Shape>, Error> {
+        let whole = region.edges().map(f64::from);
+        let Some(shape) = shape.filter(|shape| !shape.surrounds(whole)) else {
+            return Ok(None);
+        };
         if region.width() > WIDEST as usize || region.height() > TALLEST {
             return Err(Error::Size);
         }
@@ -290,7 +295,8 @@ impl<'a> Planner<'a, '_> {
         let again = shape.polylines().points.len() * (region.height() / BAND);
         self.canvas
             .work
-            .spend(worked(&region) + shape.walk(&region.raster()) + again as u64)
+            .spend(worked(&region) + shape.walk(&region.raster()) + again as u64)?;
+        Ok(Some(shape))
     }
 }
 

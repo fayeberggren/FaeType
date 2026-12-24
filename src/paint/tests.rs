@@ -1192,17 +1192,17 @@ fn a_fill_whose_lines_pass_the_limit_abandons_the_picture() {
 
 #[test]
 fn each_band_after_the_first_counts_a_shape_s_points_again() {
-    // A bar 8 px wide and of all the rows, with `more` points along its top,
-    // where they add nothing to the rows and columns its lines cross.
+    // A bar 15,5 px wide and of all the rows, with `more` points along its
+    // top, where they add nothing to the rows and columns its lines cross.
     let taken = |more: i32, rows: u32| {
         let bottom = rows as i32 * 256;
         let top = (0..=more).map(|i| [i, 0]);
-        let points = top.chain([[2048, 0], [2048, bottom], [0, bottom]]);
+        let points = top.chain([[3968, 0], [3968, bottom], [0, bottom]]);
         let op = Op::Fill {
             shape: Some(shape(points.collect(), FillRule::NonZero, false)),
             paint: Paint::Solid([1.0; 4]),
         };
-        work(&[op], area(8, rows), Space::Linear, SIZE, Work::new(SIZE)).unwrap()
+        work(&[op], area(16, rows), Space::Linear, SIZE, Work::new(SIZE)).unwrap()
     };
     // Reading the shape counts each once, however many rows it covers.
     let each = |rows| (taken(2000, rows) - taken(0, rows)) / 2000;
@@ -1247,8 +1247,8 @@ fn long_thin_shapes_stay_far_within_the_picture_limit() {
 fn a_shape_resolves_only_the_rows_its_layer_holds() {
     // A mask of 2 rows leaves a group's content 2 of its 64.
     let (tall, mask) = (
-        rectangle(0.0, 0.0, 64.0, 64.0),
-        rectangle(0.0, 10.0, 64.0, 12.0),
+        rectangle(0.0, 0.0, 63.5, 64.0),
+        rectangle(0.0, 10.0, 63.5, 12.0),
     );
     let solid = |shape: &Shape| Op::Fill {
         shape: Some(shape.clone()),
@@ -1332,7 +1332,7 @@ fn each_paint_and_mode_counts_what_it_costs() {
     }
     // A shape counts its lines and, once for its coverage and its colour, all
     // eight pixels of each block that holds some of it.
-    let bar = rectangle(0.0, 0.0, 1.0, 4.0);
+    let bar = rectangle(0.0, 0.0, 1.5, 4.0);
     let walk = bar.walk(&bar.pixels());
     for (paint, each) in [(solid.clone(), 1), (linear(2, Extend::Pad), 1), (turned, 8)] {
         let shaped = Op::Fill {
