@@ -10,9 +10,9 @@
 //! it against the collection's index. A [`Watcher`] reports when a font
 //! directory or the configuration changes, and rescans only where it did.
 //! Faces load on first use: those in the font directories under `/usr/share`
-//! mapped read-only (`map`), unless [`Options::map_installed`] says no, and
-//! every other one read whole into memory, so a file truncated in place cannot
-//! fault the process. The faces of one file share its bytes.
+//! mapped read-only (`crate::map`), unless [`Options::map_installed`] says no,
+//! and every other one read whole into memory, so a file truncated in place
+//! cannot fault the process. The faces of one file share its bytes.
 //!
 //! The directories, in order: `$XDG_DATA_HOME/fonts`, `~/.fonts`, each
 //! `$XDG_DATA_DIRS` entry's `fonts`, then every Fontconfig `<dir>`; a
