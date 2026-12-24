@@ -355,36 +355,18 @@ fn an_opening_bracket_stands_for_its_canonical_equivalents() {
 
 #[test]
 fn reordering() {
-    assert_eq!(visual_order(&[0, 0, 1, 1, 0]), vec![0, 1, 3, 2, 4]);
-    assert_eq!(visual_order(&[1, 2, 2, 1]), vec![3, 1, 2, 0]);
+    let order = |levels: &[u8]| {
+        let mut items: Vec<usize> = (0..levels.len()).collect();
+        reorder(&mut items, |&item| levels[item]);
+        items
+    };
+    assert_eq!(order(&[0, 0, 1, 1, 0]), [0, 1, 3, 2, 4]);
+    assert_eq!(order(&[1, 2, 2, 1]), [3, 1, 2, 0]);
+    assert_eq!(order(&[2, 2, 4, 3, 5, 5, 3]), [0, 1, 6, 5, 4, 3, 2]);
     let visual = |text: &str, level| Paragraph::new(text, level).visual_runs(text, 0..text.len());
     let runs = visual("ab \u{5D0}\u{5D1} c", Some(0));
     assert_eq!(runs, vec![(0..3, 0), (3..7, 1), (7..9, 0)]);
     assert_eq!(visual("\u{5D0} ab", Some(1)), vec![(3..5, 2), (0..3, 1)]);
-}
-
-#[test]
-fn the_visual_order_is_what_the_reversals_of_l2_give() {
-    let mut random = random();
-    for _ in 0..5000 {
-        let (count, lowest, depth) = (random(12), random(4), 1 + random(6));
-        let levels: Vec<u8> = (0..count).map(|_| (lowest + random(depth)) as u8).collect();
-        // L2 as the rule states it.
-        let mut order: Vec<usize> = (0..levels.len()).collect();
-        for reversed in (1..=9).rev() {
-            for run in
-                order.chunk_by_mut(|&a, &b| (levels[a] >= reversed) == (levels[b] >= reversed))
-            {
-                if levels[run[0]] >= reversed {
-                    run.reverse();
-                }
-            }
-        }
-        assert_eq!(visual_order(&levels), order, "{levels:?}");
-        let mut items: Vec<(usize, u8)> = levels.iter().copied().enumerate().collect();
-        reorder(&mut items, |item| item.1);
-        assert!(items.iter().map(|item| item.0).eq(order), "{levels:?}");
-    }
 }
 
 #[test]

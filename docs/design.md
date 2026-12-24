@@ -3685,7 +3685,8 @@ at once. What follows is read ahead in two places: from an opening bracket to th
 that closes it, and to the end of an isolate that takes its direction from its first
 strong character (FSI) or lies between brackets. What an isolate holds is noted for
 those in it too, so none is read ahead twice. `line_runs` gives a line's runs after
-L1, and `visual_runs` puts them in visual order.
+L1, and `visual_runs` puts them in visual order by the reversals of L2, one for
+each level.
 
 **Dictionaries.** Each language has a compressed tree of words (a trie) from
 the dictionary sources of ICU (International Components for Unicode). The

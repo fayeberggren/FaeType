@@ -283,7 +283,8 @@ fn bidi_case(
     if !level_ok {
         return Err(format!("levels {found:?}"));
     }
-    let visual = bidi::visual_order(&found);
+    let mut visual: Vec<usize> = (0..found.len()).collect();
+    bidi::reorder(&mut visual, |&index| found[index]);
     let mut seen = visual.clone();
     seen.sort_unstable();
     if seen != (0..levels.len()).collect::<Vec<_>>() {

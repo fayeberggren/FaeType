@@ -811,91 +811,20 @@ fn pairs(
     known
 }
 
-/// Reorders `items`, in logical order with the levels `level` gives, into
-/// visual order from left to right (L2), in place: the units paragraph
-/// layout reorders, runs of one level each, take L2 whole. O(items).
+/// Reorders `items`, in logical order with the levels `level` gives, into visual order
+/// from left to right (L2): from the highest level down, each sequence at one or above is
+/// reversed. Runs of one level each, the units paragraph layout reorders, take it whole.
+/// O(items × levels), which are at most 126.
 pub fn reorder<T>(items: &mut [T], level: impl Fn(&T) -> u8) {
-    let Some(first) = items.first().map(&level) else {
-        return;
-    };
-    if items.iter().all(|item| level(item) == first) {
-        if first % 2 == 1 {
-            items.reverse();
-        }
-        return;
-    }
-    let levels: Vec<u8> = items.iter().map(level).collect();
-    let mut order = visual_order(&levels);
-    // Each cycle of the order moves its items one place on, and each place
-    // that has its item names itself.
-    for start in 0..items.len() {
-        let mut at = start;
-        loop {
-            let from = std::mem::replace(&mut order[at], at);
-            if from == start {
-                break;
-            }
-            items.swap(at, from);
-            at = from;
-        }
-    }
-}
-
-/// The visual order of characters at `levels`, as indices from left to
-/// right (L2). O(n): a sequence at or above one level joins the one around
-/// it whole, on its left where that one's level is odd and on its right
-/// where it is even, which is what L2's reversals of it come to.
-pub fn visual_order(levels: &[u8]) -> Vec<usize> {
-    /// A sequence of characters at or above `level`, in visual order from
-    /// `first` to `last`.
-    struct Sequence {
-        level: u8,
-        first: usize,
-        last: usize,
-    }
-    /// Joins `inner`, which follows `outer`, to it. O(1).
-    fn join(outer: &mut Sequence, inner: &Sequence, next: &mut [usize]) {
-        if outer.level % 2 == 1 {
-            next[inner.last] = outer.first;
-            outer.first = inner.first;
-        } else {
-            next[outer.last] = inner.first;
-            outer.last = inner.last;
-        }
-    }
-    // The character right of each, and the sequences not yet ended, each
-    // inside the one before it, of a lower level.
-    let mut next = vec![usize::MAX; levels.len()];
-    let mut open: Vec<Sequence> = Vec::new();
-    for (index, &level) in levels.iter().enumerate() {
-        while let Some(inner) = open.pop_if(|inner| inner.level > level) {
-            match open.last_mut() {
-                Some(outer) if outer.level >= level => join(outer, &inner, &mut next),
-                // It starts a sequence of this level.
-                _ => open.push(Sequence { level, ..inner }),
-            }
-        }
-        let this = Sequence {
-            level,
-            first: index,
-            last: index,
-        };
-        match open.last_mut() {
-            Some(outer) if outer.level == level => join(outer, &this, &mut next),
-            _ => open.push(this),
-        }
-    }
-    while let Some(inner) = open.pop() {
-        match open.last_mut() {
-            Some(outer) => join(outer, &inner, &mut next),
-            None => {
-                let first = Some(inner.first);
-                let right = |&at: &usize| Some(next[at]).filter(|&at| at != usize::MAX);
-                return std::iter::successors(first, right).collect();
+    let highest = items.iter().map(&level).max().unwrap_or(0);
+    for least in (1..=highest).rev() {
+        let reverses = |item: &T| level(item) >= least;
+        for run in items.chunk_by_mut(|one, two| reverses(one) == reverses(two)) {
+            if reverses(&run[0]) {
+                run.reverse();
             }
         }
     }
-    Vec::new()
 }
 
 #[cfg(test)]
