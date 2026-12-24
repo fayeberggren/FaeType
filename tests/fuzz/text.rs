@@ -61,8 +61,12 @@ pub fn one<T: Clone>(random: &mut Random, things: &[T]) -> T {
 
 /// A text of up to `pieces` pieces: texts set in one of `fonts` by test data,
 /// letters of one of its scripts or of any other, and [`PIECES`]; then with a
-/// few of its characters left out, doubled, or exchanged. O(pieces).
+/// few of its characters left out, doubled, or exchanged. Of one piece at most
+/// where a font is endless, as such texts would take most of the suite's time.
+/// O(pieces).
 pub fn text(random: &mut Random, all: &Fonts, fonts: &[&Font], pieces: usize) -> String {
+    let endless = fonts.iter().any(|font| font.is_endless());
+    let pieces = if endless { pieces.min(1) } else { pieces };
     let mut text = Vec::new();
     for _ in 0..random.below(pieces + 1) {
         let font = one(random, fonts);

@@ -39,17 +39,18 @@ const TABLES: [&[u8; 4]; 16] = [
 
 /// Fonts, by the start of their names, for a rule that changes a glyph behind its
 /// input after it has deleted one, for a mark that begins a pair of the table
-/// `kern`, and for runs that spend their work, most in a machine of `morx` that
-/// stays forever.
-const UNCUT: [&str; 7] = [
+/// `kern`, and for runs that spend their work.
+const UNCUT: [&str; 5] = [
     "shrink-last",
     "kern-",
     "spent-",
     "state-loop",
     "kerx-attachment-overflow",
-    "TestMORXFourteen",
-    "TestMORXTwentyfour",
 ];
+
+/// Fonts with a machine of `morx` that stays forever, in which every run spends
+/// all the work there is for it.
+const ENDLESS: [&str; 2] = ["TestMORXFourteen", "TestMORXTwentyfour"];
 
 /// The largest font that is copied to be damaged, in bytes.
 const MAX_DAMAGED: usize = 1 << 20;
@@ -79,8 +80,17 @@ impl Font {
     /// Whether its runs can't be cut wherever a cluster has no flag, or not once it
     /// is damaged: then a machine of `morx` may stay forever.
     pub fn is_uncut(&self, whole: bool) -> bool {
+        self.machines && !whole || self.is_one_of(&UNCUT) || self.is_endless()
+    }
+
+    /// Whether every run in it spends all the work there is for it.
+    pub fn is_endless(&self) -> bool {
+        self.is_one_of(&ENDLESS)
+    }
+
+    fn is_one_of(&self, starts: &[&str]) -> bool {
         let name = self.path.file_name().unwrap_or_default().to_string_lossy();
-        self.machines && !whole || UNCUT.iter().any(|start| name.starts_with(start))
+        starts.iter().any(|start| name.starts_with(start))
     }
 
     /// Of `all` characters those that it has. O(all) the first time.
