@@ -3186,7 +3186,7 @@ fn keeps_the_heap_of_its_chains_within_the_limit() {
         let chain = collection.chain(&query, &[], Script::Latin, "", false);
         assert_eq!(chain.faces.len(), 2);
         for face in &chain.faces {
-            face.fit_globals();
+            face.fit_style(1);
             face.advance(1, &mut scratch);
             face.layout_scalars();
             face.base(16.0);
