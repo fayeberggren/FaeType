@@ -35,14 +35,15 @@ pub fn to_uppercase<'a>(text: &'a str, language: &str) -> Cow<'a, str> {
 /// lowercase, the text itself where no character is cased. O(n).
 pub fn to_titlecase<'a>(text: &'a str, language: &str) -> Cow<'a, str> {
     let language = own(language);
-    let mut words = segment::words(text).peekable();
+    let mut words = segment::words(text);
+    let mut end = words.next().unwrap_or(0);
     // A character before a word's first cased one has no lowercase mapping.
     let mut titles = std::iter::from_fn(|| {
         loop {
-            let start = words.next()?;
-            let word = &text[start..*words.peek()?];
-            let first = word.char_indices().find(|&(_, c)| props::get(c).cased);
-            if let Some((at, _)) = first {
+            let start = end;
+            end = words.next()?;
+            let mut word = text[start..end].char_indices();
+            if let Some((at, _)) = word.find(|&(_, c)| props::get(c).cased) {
                 return Some((start + at, Kind::Title));
             }
         }
