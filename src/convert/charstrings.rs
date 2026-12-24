@@ -375,10 +375,10 @@ impl Charstrings {
         vsindex: u16,
         work: &mut u64,
     ) -> bool {
+        let (start, contours) = (self.code.len(), self.contours.len());
         if let Some(Some(width)) = width {
             number(&mut self.code, width, 0);
         }
-        let (start, contours) = (self.code.len(), self.contours.len());
         let mut still = false;
         if let Some(drawing) = drawing {
             if vsindex != 0 {
@@ -399,7 +399,8 @@ impl Charstrings {
                 self.contours.truncate(contours);
                 self.draw(drawing, &drawing.steps[..1], work);
             }
-            if self.code.len() - start > MAX_BYTES {
+            // CFF's has another byte, the operator that ends it.
+            if self.code.len() - start >= MAX_BYTES {
                 self.long.extend_from_slice(&self.contours[contours..]);
             }
         }
@@ -868,6 +869,31 @@ mod tests {
         assert_eq!(subroutines.ends.len(), 3);
         assert!(charstrings.bytes.len() < 100);
         assert!(charstrings.bytes.len() + subroutines.bytes.len() >= bytes);
+    }
+
+    #[test]
+    fn the_width_and_the_end_of_a_charstring_count_among_its_bytes() {
+        let mut most = 0;
+        for more in 0..10 {
+            // Two contours of a byte or so a step, up to the bound and past it.
+            let mut shape = Shape {
+                layers: vec![Vec::new()],
+                ..Shape::default()
+            };
+            for count in [16_000, 16_583 + more] {
+                let points = (0..count).map(|at| [(at % 90) as f32, (at / 90) as f32]);
+                let own = lines(&points.collect::<Vec<Point>>());
+                shape.verbs.extend(own.verbs);
+                shape.layers[0].extend(&own.layers[0]);
+            }
+            let drawing = on_grid(&shape, 0).unwrap();
+            let mut charstrings = Charstrings::default();
+            charstrings.push(Some(&drawing), Some(Some(2000)), 0, &mut 0);
+            most = most.max(charstrings.bytes());
+            let [charstrings, _] = charstrings.finish(false);
+            assert!(charstrings.bytes.len() <= MAX_BYTES, "{more}");
+        }
+        assert!(most > MAX_BYTES);
     }
 
     /// The commands that glyph `glyph` of the `CFF ` table `data` draws.
