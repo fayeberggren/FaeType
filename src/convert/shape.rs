@@ -9,8 +9,9 @@ use super::variations::{Regions, axis};
 use crate::container::Sfnt;
 use crate::flatten::{Polygons, flatten_within};
 use crate::outline::{Command, Point, Work, cff, glyf, limit};
-use crate::overlap::Sweep;
+use crate::overlap::{Answer, Union};
 use crate::paint::{Affine, apply};
+use crate::raster::{self, FillRule};
 use crate::tables::cff::Cff;
 use crate::tables::glyf::Loca;
 use crate::tables::gvar::Gvar;
@@ -36,8 +37,12 @@ const AXIS: u64 = 4;
 /// The most units per em a font may have.
 const MAX_UNITS: u16 = 1 << 14;
 
-/// The most points an outline is flattened to for the overlap test.
+/// The most points an outline is flattened to for finding its union.
 const MAX_FLAT: usize = 1 << 20;
+
+/// What a unit of a union's work counts, of at most about 350 instructions
+/// ([`Union::lines`]).
+const UNITED: u64 = 8;
 
 /// What a contour is made of: the point it starts at, then its lines and
 /// curves, each from the last point. It closes with a line.
@@ -291,7 +296,7 @@ pub struct Glyphs<'a> {
     /// The orders of the last two outlines' regions that differ, the later first.
     orders: [Order; 2],
     polygons: Polygons,
-    sweep: Sweep,
+    union: Union,
 }
 
 /// A table with deltas by region, and the font's number for each region of its
@@ -435,7 +440,7 @@ impl<'a> Glyphs<'a> {
             layers: Layers::default(),
             orders: Default::default(),
             polygons: Polygons::default(),
-            sweep: Sweep::default(),
+            union: Union::default(),
         })
     }
 
@@ -621,9 +626,10 @@ impl<'a> Glyphs<'a> {
     }
 
     /// Whether contours of the glyph read last overlap, at the default location
-    /// or where any one region applies whole, by FæType's own test on it at a
-    /// font unit a pixel, for which one of more than [`MAX_FLAT`] points does.
-    /// O(as for [`Sweep::overlaps`]) for each layer.
+    /// or where any one region applies whole, as FæType unites it at a font
+    /// unit a pixel, for which one of more than [`MAX_FLAT`] points does. Those
+    /// that share an edge may count as overlapping. O(as for [`Union::lines`])
+    /// for each layer.
     pub fn overlaps(&mut self) -> Result<bool> {
         let Some(shape) = self.shape.take() else {
             return Ok(false);
@@ -632,12 +638,17 @@ impl<'a> Glyphs<'a> {
         for layer in 0..shape.layers.len() {
             self.polygons.clear();
             let flat = flatten_within(&shape.commands(layer), &mut self.polygons, MAX_FLAT);
-            let (found, work) = match flat {
-                Some(_) => self.sweep.overlaps(&self.polygons, u64::MAX),
-                None => (true, 0),
+            self.charge(flat.unwrap_or(MAX_FLAT) as u64)?;
+            let whole = raster::Shape::new(&self.polygons, FillRule::NonZero, usize::MAX);
+            let (answer, work) = match flat {
+                Some(_) => {
+                    let (rule, limit) = (FillRule::NonZero, *self.work / UNITED);
+                    self.union.lines(whole.polylines(), rule, limit)
+                }
+                None => (Answer::TooDear, 0),
             };
-            self.charge(work + flat.unwrap_or(MAX_FLAT) as u64)?;
-            if found {
+            self.charge(UNITED * work)?;
+            if answer != Answer::Clean {
                 overlap = true;
                 break;
             }
