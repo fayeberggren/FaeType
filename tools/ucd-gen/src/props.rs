@@ -100,12 +100,6 @@ const ENUMS: &[Enumerated] = &[
         naming: Naming::Short,
         doc: "Vertical_Orientation (UAX #50).",
     },
-    Enumerated {
-        property: "NFC_QC",
-        rust: "QuickCheck",
-        naming: Naming::Long,
-        doc: "A normalization form's quick check (UAX #15): NFC_QC, NFD_QC, NFKC_QC, or NFKD_QC.",
-    },
 ];
 
 /// What a record field holds.
@@ -173,10 +167,6 @@ const FIELDS: &[Field] = &[
         Kind::Number("u8"),
         "Canonical_Combining_Class.",
     ),
-    field("nfc_quick_check", Kind::Enum(12), "NFC_Quick_Check."),
-    field("nfd_quick_check", Kind::Enum(12), "NFD_Quick_Check."),
-    field("nfkc_quick_check", Kind::Enum(12), "NFKC_Quick_Check."),
-    field("nfkd_quick_check", Kind::Enum(12), "NFKD_Quick_Check."),
     field(
         "default_ignorable",
         Kind::Bool,
@@ -390,22 +380,6 @@ pub fn read_columns(ucd: &Ucd, case: &[u16]) -> Result<(Columns, Vec<Vec<u16>>),
     let core = "DerivedCoreProperties.txt";
     let conjunct = ucd.enumerated(core, "InCB", Some((0, "InCB")), 1)?;
     columns.insert("indic_conjunct_break", widen(conjunct));
-    let quick = [
-        ("nfc_quick_check", "NFC_QC"),
-        ("nfd_quick_check", "NFD_QC"),
-        ("nfkc_quick_check", "NFKC_QC"),
-        ("nfkd_quick_check", "NFKD_QC"),
-    ];
-    for (name, property) in quick {
-        // Every quick check is read as NFC_QC's values, which hold the others'.
-        let column = ucd.enumerated(
-            "DerivedNormalizationProps.txt",
-            "NFC_QC",
-            Some((0, property)),
-            1,
-        )?;
-        columns.insert(name, widen(column));
-    }
 
     let emoji = "emoji/emoji-data.txt";
     let flags = [

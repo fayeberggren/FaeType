@@ -9,7 +9,7 @@ mod data;
 pub use data::{
     BidiClass, BracketType, EastAsianWidth, GeneralCategory, GraphemeBreak,
     IndicPositionalCategory, IndicSyllabicCategory, JoiningGroup, JoiningType, LineBreak,
-    Properties, QuickCheck, Script, VerticalOrientation,
+    Properties, Script, VerticalOrientation,
 };
 
 impl GeneralCategory {
@@ -97,11 +97,6 @@ mod tests {
         );
 
         assert_eq!(get('\u{301}').canonical_combining_class, 230);
-        assert_eq!(get('\u{301}').nfc_quick_check, QuickCheck::Maybe);
-        assert_eq!(get('\u{340}').nfc_quick_check, QuickCheck::No);
-        assert_eq!(get('\u{E9}').nfd_quick_check, QuickCheck::No);
-        assert_eq!(get('\u{FB01}').nfkc_quick_check, QuickCheck::No);
-        assert_eq!(get('\u{FB01}').nfc_quick_check, QuickCheck::Yes);
 
         assert_eq!(
             get('\u{1F1E6}').grapheme_break,
