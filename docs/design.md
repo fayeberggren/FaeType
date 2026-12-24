@@ -2305,14 +2305,15 @@ to a limit than the test data's:
   a frame, count each of its pixels: at 4.096 px the heaviest takes 17.149.760.
 - **Pictures** of the test data's heaviest glyph, 2461 of color-fonts' noto
   builds, take 991 million pixel operations at 4.096 px. Of the 2.118 SVG files of
-  a desktop none measured passes the limit up to 4.096 px, where the heaviest
-  keeps 1,2.
+  a desktop none measured passes the limit at 2.048, 3.072, or 4.096 px, where the
+  heaviest keeps 1,2. One does between these, GIMP's colour triangle at 2.688 and
+  2.720 px, where a wide blur of its ring only just fits the memory in 64 parts.
 - **Pictures not measured** do not fit the [layer memory](#limits-of-a-picture) in
   64 parts: no glyph's; of resvg's 1.779 documents none at 2.048 px, 4 at 3.072,
   and 16 at 4.096; and of the desktop's 2.118 none, 5, and 11. All of them have
-  wide blurs. One more document of each loses an element, turned by about 45° and
-  with a filter, whose own image does not fit: resvg's at 4.096 px, and the
-  desktop's at 3.072 too.
+  wide blurs. One more document of each has an element, turned by about 45° and
+  blurred, that draws [from half as many pixels](#limits-of-a-picture) along each
+  axis: resvg's at 4.096 px, and GIMP's ring at 3.072 too.
 - **Images.** The largest found in a colour bitmap font, an 820 × 820 PNG of
   HarfBuzz's `sbix.ttf`, fits the limit of a draw's images 14 times. No real
   font's SVG glyph measured embeds an image. Fontself, a tool that makes bitmap
@@ -2950,6 +2951,21 @@ would, bit for bit.
   so wide that the rows around a part take all of the memory. Embedded images
   that have no room beside the layers are left out before that.
 
+**Pattern tiles and filtered images** draw before the picture, with as many
+pixels for a unit as it is long on the device. A filtered element that fills the
+picture and is turned by 45° shows √2 times the picture's sides, so a filtered
+image may have 8.192 pixels a side. One that passes that, or the memory, draws
+from half as many pixels along each axis, or else a quarter, an eighth, or a 16th
+of them, and so a little softer. One that does not fit even then is left out
+alone.
+
+The number halves, although more pixels might fit, because a blur that only just
+fits draws in 64 parts, which each read the same rows around them again. The
+ring of GIMP's colour triangle at 3.072 px takes 33,7 × 10⁹ instructions from
+0,8 of the pixels along each axis, and 7,5 × 10⁹ from half. The blur hides that
+these are fewer: at 2.048 px, where all of them fit, half of them give the same
+picture to one step of 8 bits.
+
 No COLR glyph's picture passes the memory, up to 4.096 px a side. Of resvg's
 1.779 documents these do, all with filters:
 
@@ -3250,8 +3266,9 @@ read as transparent.
   offset so near a whole number of pixels as that number, as rounding puts them
   there.
 - Under a rotation or skew, filters run in an image whose pixels lie along the
-  axes of user space, as many for a unit as the unit is long on the device. That
-  image then draws where the element stands.
+  axes of user space, as many for a unit as the unit is long on the device, or
+  [fewer where they do not fit](#limits-of-a-picture). That image then draws
+  where the element stands.
 
 **Blurs.** `feGaussianBlur` and the shadow of `feDropShadow` convolve
 premultiplied colours, along each axis on its own, with the Gaussian's values at
@@ -3352,7 +3369,7 @@ bytes).
 | 65.535 pixels a side of an SVG's image, the most that a JPEG's header can hold | The image is skipped, and the rest draws, as for one that fails to decode |
 | 4.096 pixels a side of a colour bitmap, as it decodes and once scaled | The image is skipped |
 | 3 × 2²⁵ units of reading and decoding work (below) for all the images that one glyph's draw tries (`image::MAX_WORK`). For those of a standalone SVG document, 2²⁹ units and 64 more for each byte of its image files (`image::document_work`) | An image that would pass it is skipped |
-| The [paint limit](#limits-of-a-picture) of 64 MiB, for an SVG picture's images, and 16 s² bytes beside it (`paint::image_memory`) | The images take turns (below). Pattern tiles and filtered images, which draw before the picture, cannot: one that brings them past 56 MiB and 16 s² bytes, or that passes 8.192 px a side, is left out alone. One of a turned element shows up to √2 times the picture's sides |
+| The [paint limit](#limits-of-a-picture) of 64 MiB, for an SVG picture's images, and 16 s² bytes beside it (`paint::image_memory`) | The images take turns (below). Pattern tiles and filtered images, which draw before the picture, cannot: one that brings them past 56 MiB and 16 s² bytes [draws from fewer pixels](#limits-of-a-picture) |
 | 56 MiB and 16 s² bytes for one image (`paint::max_image`). Only a rotation, a skew, or a glyph several em wide can show so much of one | It decodes into averages of more pixels |
 | 48 blocks coded for every 64 padded pixels, over all scans of a JPEG. That is twice the most that any encoder measured codes ([Codecs](codecs.md)) | The JPEG fails before it decodes, and counts only its reading |
 

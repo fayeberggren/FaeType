@@ -602,21 +602,27 @@ impl<'a> Compiler<'a> {
         )?)
     }
 
-    /// An image `drawn` beforehand since [`Self::drawn_bytes`] was `before`,
-    /// `None` for one past the picture's memory or [`paint::WIDEST`], which
-    /// is left out alone. O(1).
-    pub fn fitting(
+    /// What `draw` gives, which draws an image beforehand with the pixels it is
+    /// told to hold for each of the device's along an axis: one, and half as
+    /// many as the last time while the image passes the picture's memory or
+    /// [`paint::WIDEST`]. `None` for one that does at a 16th too, where it would
+    /// show as a smear: it is left out alone. O(as for `draw`, at most five
+    /// times).
+    pub fn fitted<T>(
         &mut self,
-        drawn: Result<Image, Error>,
-        before: u64,
-    ) -> Result<Option<Image>, Error> {
-        match drawn {
-            Err(Error::Paint(paint::Error::Memory | paint::Error::Size)) => {
-                self.drawn_bytes = before;
-                Ok(None)
+        mut draw: impl FnMut(&mut Self, f64) -> Result<Option<T>, Error>,
+    ) -> Result<Option<T>, Error> {
+        let (mark, drawn_bytes) = (self.ops.len(), self.drawn_bytes);
+        for scale in [1.0, 1.0 / 2.0, 1.0 / 4.0, 1.0 / 8.0, 1.0 / 16.0] {
+            match draw(self, scale) {
+                Err(Error::Paint(paint::Error::Memory | paint::Error::Size)) => {
+                    self.ops.truncate(mark);
+                    self.drawn_bytes = drawn_bytes;
+                }
+                drawn => return drawn,
             }
-            drawn => drawn.map(Some),
         }
+        Ok(None)
     }
 
     pub fn emit(&mut self, op: Op) -> Result<(), Error> {
@@ -1201,26 +1207,30 @@ impl<'a> Compiler<'a> {
         style: &Style,
         state: &State,
         via_use: Option<UseSize>,
-        content: impl FnOnce(&mut Self, &State) -> Result<Extent, Error>,
+        mut content: impl FnMut(&mut Self, &State) -> Result<Extent, Error>,
     ) -> Result<Extent, Error> {
-        let effects = match self.effects(node, style, state, via_use)? {
-            Effects::Plain => return content(self, state),
-            Effects::Hidden => return Ok(None),
-            Effects::Apply(effects) => effects,
-        };
-        let extent = content(self, &effects.state)?;
-        self.apply_effects(*effects, extent)
+        self.fitted(|c, scale| {
+            let effects = match c.effects(node, style, state, via_use, scale)? {
+                Effects::Plain => return content(c, state),
+                Effects::Hidden => return Ok(None),
+                Effects::Apply(effects) => effects,
+            };
+            let extent = content(c, &effects.state)?;
+            c.apply_effects(*effects, extent)
+        })
     }
 
     /// The effects `style` asks of `node` drawn under `state`, at the size
     /// `via_use` when a `use` gives it one, its group's ops begun and its
-    /// filters opened when it has some. O(the resources it references).
+    /// filters opened when it has some, an image of theirs at `scale`
+    /// ([`Self::fitted`]). O(the resources it references).
     fn effects(
         &mut self,
         node: usize,
         style: &Style,
         state: &State,
         via_use: Option<UseSize>,
+        scale: f64,
     ) -> Result<Effects, Error> {
         let container = !matches!(self.tree.nodes[node].kind, Kind::Shape(_) | Kind::Image(_));
         let opacity = crate::paint::fraction(style.opacity);
@@ -1280,11 +1290,11 @@ impl<'a> Compiler<'a> {
         };
         // A filter works along the axes of user space. Where these do not
         // lie along the device's, under a rotation or skew, the content draws
-        // into an image whose pixels lie along them, as many for a unit as
-        // the unit is long on the device, and that image then draws where the
+        // into an image whose pixels lie along them, `scale` as many for a unit
+        // as the unit is long on the device, and that image then draws where the
         // element stands: nowhere, where a unit has no length.
         let m = state.transform;
-        let (sx, sy) = (m[0].hypot(m[1]), m[2].hypot(m[3]));
+        let (sx, sy) = (m[0].hypot(m[1]) * scale, m[2].hypot(m[3]) * scale);
         let complex = m[1] != 0.0 || m[2] != 0.0 || m[0] == 0.0 || m[3] == 0.0;
         let filter_state = State {
             transform: match complex {
@@ -1417,8 +1427,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Draws the ops since `image` began, painting `extent`, into an image
-    /// that then fills their place, or nothing where it does not fit
-    /// ([`Self::fitting`]). O(the ops and the image's pixels).
+    /// that then fills their place. O(the ops and the image's pixels).
     fn close_image(&mut self, image: FilteredImage, extent: Extent) -> Result<Extent, Error> {
         self.widen(image.outer);
         let ops = std::mem::replace(&mut self.ops, image.ops);
@@ -1436,24 +1445,19 @@ impl<'a> Compiler<'a> {
                 width: (i64::from(x1) - i64::from(x0)) as u32,
                 height: (i64::from(y1) - i64::from(y0)) as u32,
             };
-            let before = self.drawn_bytes;
-            let drawn = self.blank(area.width, area.height).and_then(|mut pixels| {
-                self.draw_ahead(&ops, area, pixels.rows_mut([0, 0]))?;
-                Ok(pixels)
-            });
-            if let Some(pixels) = self.fitting(drawn, before)? {
-                let corner = [1.0, 0.0, 0.0, 1.0, f64::from(x0), f64::from(y0)];
-                let shape;
-                (shape, extent) = rectangle(whole.map(f64::from), &image.placed);
-                self.emit(Op::Fill {
-                    shape: Some(shape),
-                    paint: paint::Paint::Image(paint::ImagePaint {
-                        image: Arc::new(pixels),
-                        transform: multiply(&image.placed, &corner),
-                        extend: paint::Extend::Pad,
-                    }),
-                })?;
-            }
+            let mut pixels = self.blank(area.width, area.height)?;
+            self.draw_ahead(&ops, area, pixels.rows_mut([0, 0]))?;
+            let corner = [1.0, 0.0, 0.0, 1.0, f64::from(x0), f64::from(y0)];
+            let shape;
+            (shape, extent) = rectangle(whole.map(f64::from), &image.placed);
+            self.emit(Op::Fill {
+                shape: Some(shape),
+                paint: paint::Paint::Image(paint::ImagePaint {
+                    image: Arc::new(pixels),
+                    transform: multiply(&image.placed, &corner),
+                    extend: paint::Extend::Pad,
+                }),
+            })?;
         }
         self.drawn_bytes -= inner;
         Ok(extent)

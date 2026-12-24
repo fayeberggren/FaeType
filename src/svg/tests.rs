@@ -2094,16 +2094,32 @@ fn draws_photographs_one_over_another_in_the_memory_of_the_picture() {
     assert!((60 << 20..65 << 20).contains(&peak), "{peak}");
 }
 
-/// A pattern's tile or a filtered element whose image passes the picture's
-/// memory, beside those that ops still to draw hold, is left out alone.
+/// The most by which a component of a pixel differs between `a` and `b`.
+fn apart(a: &Picture, b: &Picture) -> u8 {
+    assert_eq!((a.width, a.height), (b.width, b.height));
+    let pairs = a.pixels.iter().zip(&b.pixels);
+    pairs.map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+}
+
+/// A rectangle that takes the memory that images may, but for 16 bytes for each
+/// pixel of a picture of `side` pixels a side.
+fn memory_taken(side: u32) -> String {
+    // Under the skew the picture shows a tile whole, of 56 MiB.
+    format!(
+        r##"<pattern id="large" width="4096" height="3584" patternUnits="userSpaceOnUse"
+              patternTransform="matrix(1 0 -1 .001 0 0)"><g/></pattern>
+            <rect width="{side}" height="{side}" fill="url(#large)"/>"##
+    )
+}
+
+/// A pattern's tile or a filtered element whose image does not fit the
+/// picture's memory, beside those that ops still to draw hold, draws from
+/// fewer pixels, and is left out alone where next to nothing is left.
 #[test]
-fn leaves_out_tiles_and_filtered_elements_past_the_memory() {
-    // Under the skew the picture shows a tile whole. One of 4.096 × 3.584
-    // pixels leaves the 160.000 bytes that images may take beside the memory
-    // at this size.
-    let tile = |id: &str, [width, height]: [u32; 2], content: &str| {
+fn draws_tiles_and_filtered_elements_past_the_memory_from_fewer_pixels() {
+    let tile = |id: &str, side: u32, content: &str| {
         format!(
-            r##"<pattern id="{id}" width="{width}" height="{height}" patternUnits="userSpaceOnUse"
+            r##"<pattern id="{id}" width="{side}" height="{side}" patternUnits="userSpaceOnUse"
                   patternTransform="matrix(1 0 -1 .001 0 0)">{content}</pattern>
                 <rect width="100" height="100" fill="url(#{id})"/>"##
         )
@@ -2112,13 +2128,13 @@ fn leaves_out_tiles_and_filtered_elements_past_the_memory() {
         let rest = r#"<rect width="5" height="5" fill="red"/>"#;
         draw(&doc(&format!("{drawn}{rest}")), 100, 100)
     };
-    let large = tile("large", [4096, 3584], "<g/>");
+    let large = memory_taken(100);
     let beside = |drawn: &str| alone(&format!("{large}{drawn}"));
     let nothing = alone("");
-    let path = r#"<path d="M0 0h199v199"/>"#;
-    let [fits, over] = [200, 201].map(|side| tile("p", [side; 2], path));
+    let fits = tile("p", 200, r#"<path d="M0 0h199v199"/>"#);
     assert!(beside(&fits) == alone(&fits) && alone(&fits) != nothing);
-    assert!(beside(&over) == nothing && alone(&over) != nothing);
+    let over = tile("p", 201, r#"<path d="M0 0h201v201H0"/>"#);
+    assert!(beside(&over) == alone(&over) && alone(&over) != nothing);
     let filtered = |n: usize| {
         r##"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="100"
              height="100"><feOffset/></filter><rect width="100" height="100" opacity=".5"
@@ -2133,14 +2149,9 @@ fn leaves_out_tiles_and_filtered_elements_past_the_memory() {
     let inner = r##"<pattern id="q" width="100" height="100" patternUnits="userSpaceOnUse">
         <path d="M0 0h9v9"/></pattern>"##;
     let content = r##"<rect width="100" height="100" fill="url(#q)"/>"##.repeat(2);
-    let two = [tile("p", [100; 2], &content), tile("r", [100; 2], &content)].concat();
+    let two = [tile("p", 100, &content), tile("r", 100, &content)].concat();
     let nested = format!("{inner}{two}");
     assert!(beside(&nested) == alone(&nested));
-    // A filtered element of more than 8.192 pixels a side.
-    let long = r##"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="100"
-             height="9000"><feOffset/></filter><rect width="100" height="9000"
-             transform="matrix(1 0 -1 .001 0 0)" filter="url(#f)"/>"##;
-    assert!(alone(long) == nothing);
 }
 
 /// A turned element with a filter draws from an image along its own axes, which
@@ -2157,6 +2168,39 @@ fn draws_turned_filtered_elements_from_images_longer_than_a_picture() {
     let rows = long.pixels.chunks(4 * 4096).map(|row| &row[..4 * 4000]);
     assert!(rows.eq(short.pixels.chunks(4 * 4000)));
     assert_eq!(at(&long, 2000, 51), [0, 0, 0, 255]);
+}
+
+/// A turned element with a filter draws from half as many pixels where they are
+/// more than 8.192 a side or its blur does not fit the memory, the filter's
+/// lengths with them.
+#[test]
+fn draws_turned_filtered_elements_that_do_not_fit_from_half_the_pixels() {
+    // Under the skew the picture shows all of either height, of which the
+    // greater is past twice the longest picture's.
+    let skewed = |height: u32| {
+        let svg = doc(&format!(
+            r##"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="100"
+                  height="{height}"><feOffset/></filter><rect width="100" height="{height}"
+                  transform="matrix(1 0 -1 .01 0 0)" filter="url(#f)"/>"##
+        ));
+        draw(&svg, 100, 100)
+    };
+    let (whole, halved) = (skewed(8000), skewed(9000));
+    assert_eq!(at(&whole, 50, 0), [0, 0, 0, 126]);
+    assert!(apart(&whole, &halved) <= 1);
+    // A blur that reads all of an image of 990 pixels a side, 16 MB, where
+    // 12 MB are left.
+    let blurred = |before: &str| {
+        let svg = doc(&format!(
+            r##"{before}<filter id="f"><feGaussianBlur stdDeviation="160"/></filter>
+                <rect x="-145" y="-145" width="990" height="990" fill="#083"
+                  transform="rotate(45 350 350)" filter="url(#f)"/>"##
+        ));
+        draw(&svg, 700, 700)
+    };
+    let (whole, halved) = (blurred(""), blurred(&memory_taken(700)));
+    assert_eq!(at(&whole, 0, 0)[3], 128);
+    assert!(whole != halved && apart(&whole, &halved) <= 1);
 }
 
 /// Photographs of 12 and 50 megapixels draw side by side in the memory of

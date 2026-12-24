@@ -15,8 +15,9 @@
 //! height paint nothing.
 //!
 //! A pattern's tile renders once per fill into an image at the device
-//! resolution of its transform's scale, at most 4.096 pixels a side, its
-//! content's coordinate system's origin at the tile's corner, and repeats;
+//! resolution of its transform's scale, at most 4.096 pixels a side, or at
+//! less where it does not fit the picture's memory, its content's
+//! coordinate system's origin at the tile's corner, and repeats;
 //! along an axis on which the part of its tiles the picture shows takes
 //! fewer pixels, the image holds that part. The parts of several tiles it
 //! may hold draw one by one, from the first one's compiled content unless
@@ -317,24 +318,26 @@ impl Compiler<'_> {
                 [(y0 - ty) / th, (y1 - ty) / th],
             ]
         });
-        let columns = Window::new(tw * sx, shown.map(|s| s[0]));
-        let rows = Window::new(th * sy, shown.map(|s| s[1]));
         if !self.enter(node)? {
             return Ok(Server::Nothing);
         }
-        let to_image = [columns.tile / tw, 0.0, 0.0, rows.tile / th, 0.0, 0.0];
         let viewport = match view_box {
             Some(b) => [b[2], b[3]],
             None => state.viewport,
         };
-        let tile_state = State {
-            transform: multiply(&to_image, &content),
-            viewport,
-        };
-        let before = self.drawn_bytes;
-        let image = self.tiles(children_of, opacity, &tile_state, [&columns, &rows]);
+        let drawn = self.fitted(|c, scale| {
+            let columns = Window::new(tw * sx * scale, shown.map(|s| s[0]));
+            let rows = Window::new(th * sy * scale, shown.map(|s| s[1]));
+            let to_image = [columns.tile / tw, 0.0, 0.0, rows.tile / th, 0.0, 0.0];
+            let tile_state = State {
+                transform: multiply(&to_image, &content),
+                viewport,
+            };
+            let image = c.tiles(children_of, opacity, &tile_state, [&columns, &rows])?;
+            Ok(Some((image, columns, rows)))
+        })?;
         self.leave();
-        let Some(image) = self.fitting(image, before)? else {
+        let Some((image, columns, rows)) = drawn else {
             return Ok(Server::Nothing);
         };
         self.cut |= columns.pixels < columns.tile || rows.pixels < rows.tile;
