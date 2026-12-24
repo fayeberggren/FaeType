@@ -107,8 +107,9 @@ impl Fvar {
         let instances_at = axes_at + axis_count * axis_size;
         if let Some(last) = usize::from(instance_count).checked_sub(1) {
             let size = usize::from(instance_size);
-            // What follows a PostScript name is not read.
-            slice(data, instances_at + last * size, size.min(least + 2))?;
+            // A record is read up to its PostScript name, if it has one.
+            let read = if size < least + 2 { least } else { least + 2 };
+            slice(data, instances_at + last * size, read)?;
         }
         Ok(Fvar {
             axes,
@@ -1023,6 +1024,10 @@ pub mod tests {
         // field.
         fvar.0[15] = 8;
         fvar.0.truncate(fvar.len() - 2);
+        let parsed = Fvar::parse(&fvar.0).unwrap();
+        assert!(parsed.instances(&fvar.0).eq([bold(None)]));
+        // One too small for a PostScript name need not be there whole.
+        fvar.0[15] = 9;
         let parsed = Fvar::parse(&fvar.0).unwrap();
         assert!(parsed.instances(&fvar.0).eq([bold(None)]));
     }
