@@ -89,7 +89,7 @@ impl FontFile {
         let bytes = held.or_else(|| self.read()).ok_or("unreadable or changed");
         let parse = |bytes| {
             let face = Face::parse_shared(bytes, index).ok();
-            face.filter(Face::sound).ok_or("does not parse")
+            face.filter(Face::can_draw).ok_or("does not parse")
         };
         let face = bytes.and_then(parse);
         let log = |reason: &&str| {

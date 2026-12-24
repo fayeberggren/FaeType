@@ -666,11 +666,15 @@ impl Face {
         Some((cff.as_deref()?, table))
     }
 
-    /// Whether some glyph of it can be read if it has outlines, which discovery
-    /// asks before it gives the face to anyone. O(as for [`Face::charstrings`] and
-    /// [`Cff::private`], of each font up to the first that can be read).
-    #[cfg(target_os = "linux")]
-    pub(crate) fn sound(&self) -> bool {
+    /// Whether it can draw: `false` if its outlines stand in a CFF table of which no
+    /// glyph can be read. [`Face::parse`] accepts such a face, as it leaves that table
+    /// to the first glyph, and the face then draws nothing. So ask this of a font that
+    /// someone else chose, such as a file that is dropped on your window, before you
+    /// use it. Discovery never gives you such a face.
+    ///
+    /// O(b) for the b bytes of the table's directories on the first call, and then
+    /// O(f) for the f fonts within the table up to the first that can be read.
+    pub fn can_draw(&self) -> bool {
         let mut fonts = self.charstrings().into_iter().flat_map(|(cff, table)| {
             (0..cff.fonts()).map(move |font| cff.private(table, font).is_ok())
         });
