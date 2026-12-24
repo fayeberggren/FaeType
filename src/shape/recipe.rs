@@ -352,10 +352,11 @@ fn last_stage(part: &Part) -> u16 {
     part.stages.len().max(1) as u16
 }
 
-/// All features that the run asks for or the font has for it, sorted by tag and
-/// each tag once. How one is asked for goes by the script, else by what every
-/// run asks for, else it is a feature that only the caller names. O(n log n).
-fn wants_of<'a>(question: &'a Question, part: &Part, listed: &[Listed]) -> Vec<Want<'a>> {
+/// The features that the font has `listed`, sorted by tag and each tag once, with what
+/// the run asks of them. That goes by the script, else by what every run asks for, else
+/// it is a feature that only the caller names. O(n log n) for those listed, and
+/// O(log n) for each tag that the run asks for.
+fn wants_of<'a>(question: &'a Question, part: &Part, mut listed: Vec<Listed>) -> Vec<Want<'a>> {
     use Joiners::{SteppedOver, ZwjSeen};
     use Reach::{Picked, Whole};
     let last = last_stage(part);
@@ -365,6 +366,32 @@ fn wants_of<'a>(question: &'a Question, part: &Part, listed: &[Listed]) -> Vec<W
         Direction::TopToBottom | Direction::BottomToTop => (&[], &[b"frac", b"numr", b"dnom"]),
     };
     let plain = ask(every_run(question.requested), Whole, SteppedOver);
+    // With `rclt` the stage of `calt` becomes the last one.
+    let rclt = listed.iter().any(|its| its.0.0 == *b"rclt" && !its.1);
+    let tag = |its: &Listed| if its.1 { REQUIRED } else { its.0 };
+    listed.sort_by_key(tag);
+    let mut wants: Vec<Want> = Vec::with_capacity(listed.len());
+    for its in &listed {
+        match wants.last_mut().filter(|want| want.tag == tag(its)) {
+            // Of a language system's features with one tag the first counts.
+            Some(want) => {
+                want.features = [0, 1].map(|table| want.features[table].or(its.2[table]));
+            }
+            None => wants.push(Want {
+                tag: tag(its),
+                stage: last,
+                value: 0,
+                ask: plain,
+                wish: None,
+                features: its.2,
+                settings: 0..0,
+            }),
+        }
+    }
+    let place = |wants: &[Want], tag| wants.binary_search_by_key(&tag, |want| want.tag);
+    // Most of what a run asks for no font has.
+    let bit = |tag: Tag| 1 << (u32::from_ne_bytes(tag.0).wrapping_mul(0x9E37_79B9) >> 26);
+    let has = wants.iter().fold(0_u64, |has, want| has | bit(want.tag));
     let every = [
         (0, 1, ask(&[b"rvrn", &REQUIRED.0], Whole, SteppedOver)),
         (1, 1, ask(whole, Whole, SteppedOver)),
@@ -373,45 +400,25 @@ fn wants_of<'a>(question: &'a Question, part: &Part, listed: &[Listed]) -> Vec<W
         (last, 1, plain),
         (last, 1, ask(&[b"mark", b"mkmk"], Whole, ZwjSeen)),
     ];
-    let mut wants = Vec::new();
-    let mut add = |tag, stage, value, ask, wish, features| {
-        wants.push(Want {
-            tag,
-            stage,
-            value,
-            ask,
-            wish,
-            features,
-            settings: 0..0,
-        });
-    };
     let stages = (1..).zip(part.stages);
     let script = stages.flat_map(|(stage, its)| its.asks.iter().map(move |&ask| (stage, 1, ask)));
-    for (stage, value, ask) in script.chain(every) {
-        for tag in ask.tags {
-            add(Tag::new(tag), stage, value, ask, None, [None; 2]);
+    for (stage, value, ask) in every.into_iter().chain(script) {
+        for tag in ask.tags.iter().map(|tag| Tag::new(tag)) {
+            if has & bit(tag) != 0
+                && let Ok(place) = place(&wants, tag)
+            {
+                let want = &mut wants[place];
+                (want.stage, want.value, want.ask) = (stage, value, ask);
+            }
         }
     }
     for wish in (1..).zip(&question.wishes) {
-        add(wish.1.tag, last, 0, plain, Some(wish), [None; 2]);
-    }
-    for &(tag, required, features) in listed {
-        let tag = if required { REQUIRED } else { tag };
-        add(tag, last, 0, plain, None, features);
-    }
-    // Of a language system's features with one tag the first counts.
-    wants.sort_by_key(|want| want.tag);
-    wants.dedup_by(|next, one| {
-        if next.tag == one.tag {
-            one.wish = one.wish.or(next.wish);
-            one.features = [0, 1].map(|table| one.features[table].or(next.features[table]));
+        if let Ok(place) = place(&wants, wish.1.tag) {
+            wants[place].wish = Some(wish);
         }
-        next.tag == one.tag
-    });
-    // With `rclt` the stage of `calt` becomes the last one.
-    let rclt = listed.iter().any(|its| its.0.0 == *b"rclt" && !its.1);
-    let calt = wants.iter().find(|want| rclt && want.tag.0 == *b"calt");
-    let calt = calt.map(|calt| calt.stage);
+    }
+    let calt = place(&wants, Tag::new(b"calt")).ok().filter(|_| rclt);
+    let calt = calt.map(|calt| wants[calt].stage);
     for want in &mut wants {
         if Some(want.stage) == calt {
             want.stage = last;
@@ -553,7 +560,7 @@ impl Recipe {
         let systems = [substitutes, places.filter(|_| gpos)];
         let [gsub, places] = tables(font);
         let tables = [gsub, places.filter(|_| gpos)];
-        let listed = listed_in(&tables, &systems, question.requested);
+        let mut listed = listed_in(&tables, &systems, question.requested);
 
         let falls_back = matches!(shaper, Default | Arabic | Hangul | Hebrew);
         let kerning = Tag::new(kerning(question.shaped));
@@ -564,11 +571,19 @@ impl Recipe {
             false => None,
         };
 
-        let mut wants = wants_of(question, part, &listed);
-        wants.retain(Want::is_on);
         // A required feature runs with those of its tag if they are on.
         let required = listed.iter().find(|its| its.1 && its.2[0].is_some());
         let tag = required.map(|its| its.0);
+        // How these are asked for counts, though the font may not have them.
+        let asked = [Some(REQUIRED), tag, Some(kerning), Some(Tag::new(b"calt"))];
+        listed.extend(
+            asked
+                .into_iter()
+                .flatten()
+                .map(|tag| (tag, false, [None; 2])),
+        );
+        let mut wants = wants_of(question, part, listed);
+        wants.retain(Want::is_on);
         let with = wants.iter().find(|want| Some(want.tag) == tag);
         wants[0].stage = with.map_or(0, |want| want.stage);
         wants.retain(|want| want.features != [None; 2] || kern.is_some() && want.tag == kerning);
