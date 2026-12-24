@@ -29,6 +29,7 @@
 //! axes of user space, and which then draws in its place.
 
 use std::collections::HashMap;
+use std::f64::consts::SQRT_2;
 use std::mem::size_of;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -1063,16 +1064,23 @@ impl<'a> Compiler<'a> {
         if commands.is_empty() {
             return Ok(None);
         }
-        let paint =
-            |c: &mut Self, paint, opacity| c.paint(paint, opacity, style.color, &commands, state);
-        let fill = paint(self, &style.fill, style.fill_opacity)?;
+        let paint = |c: &mut Self, paint, opacity, reach| {
+            c.paint(paint, opacity, style.color, &commands, reach, state)
+        };
+        let fill = paint(self, &style.fill, style.fill_opacity, 0.0)?;
         let mut stroke = None;
         // No stroke needs no stroke style.
         if !matches!(style.stroke, super::style::Paint::None)
             && let Some(stroke_style) = self.stroke_style(style, state.viewport)?
-            && let Some(paint) = paint(self, &style.stroke, style.stroke_opacity)?
         {
-            stroke = Some((paint, stroke_style));
+            // A corner's miter or a square end reaches the furthest.
+            let furthest = f64::from(stroke_style.miter_limit).max(SQRT_2) / 2.0;
+            let reach = match stroke_style.non_scaling {
+                true => f64::INFINITY,
+                false => f64::from(stroke_style.width) * furthest,
+            };
+            stroke = paint(self, &style.stroke, style.stroke_opacity, reach)?
+                .map(|paint| (paint, stroke_style));
         }
         if self.shapes.is_some() {
             let fill = fill.map(|paint| (paint, style.fill_rule));

@@ -80,15 +80,17 @@ fn first<T, V>(chain: &[(usize, &T)], read: impl Fn(&T) -> Option<V>) -> Option<
 
 impl Compiler<'_> {
     /// The paint `paint` resolves to, its alpha multiplied by `opacity`,
-    /// for a shape of outline `commands` whose `color` is `current`; `None`
-    /// for no paint. O(1) for a colour, and O(c) for the c commands' bounding
-    /// box and as for the gradient or the pattern for a server.
+    /// for a shape of outline `commands` whose `color` is `current`, painted
+    /// up to `reach` from it; `None` for no paint. O(1) for a colour, and O(c)
+    /// for the c commands' bounding box and as for the gradient or the pattern
+    /// for a server.
     pub fn paint(
         &mut self,
         paint: &Paint,
         opacity: f32,
         current: Color,
         commands: &[Command],
+        reach: f64,
         state: &State,
     ) -> Result<Option<paint::Paint>, Error> {
         let solid = |c: Color| {
@@ -104,7 +106,25 @@ impl Compiler<'_> {
                 let bbox = path::bounds(commands, |p| p);
                 let server = match target.map(|t| (t, &self.tree.nodes[t].kind)) {
                     Some((_, Kind::Pattern(_))) if self.leave_out("pattern") => Server::Nothing,
-                    Some((node, Kind::Pattern(_))) => self.pattern(node, opacity, bbox, state)?,
+                    Some((node, Kind::Pattern(_))) => {
+                        // Its tiles draw where the shape does alone.
+                        let area = self.area;
+                        self.area = bbox.map(|[x0, y0, x1, y1]| {
+                            let painted = [x0 - reach, y0 - reach, x1 + reach, y1 + reach];
+                            let [x0, y0, x1, y1] = map_rect(painted, &state.transform);
+                            let [left, top, right, bottom] =
+                                area.unwrap_or([f64::MIN, f64::MIN, f64::MAX, f64::MAX]);
+                            [
+                                x0.floor().max(left),
+                                y0.floor().max(top),
+                                x1.ceil().min(right),
+                                y1.ceil().min(bottom),
+                            ]
+                        });
+                        let server = self.pattern(node, opacity, bbox, state);
+                        self.area = area;
+                        server?
+                    }
                     Some((node, Kind::Gradient(_))) => self.gradient(node, opacity, bbox, state)?,
                     _ => Server::Unusable,
                 };
@@ -308,6 +328,12 @@ impl Compiler<'_> {
         let sx = m[0].hypot(m[1]);
         let sy = m[2].hypot(m[3]);
         if !((tw * sx).is_finite() && (th * sy).is_finite()) {
+            return Ok(Server::Nothing);
+        }
+        if let Some([x0, y0, x1, y1]) = self.area
+            && !(x0 < x1 && y0 < y1)
+        {
+            self.cut = true;
             return Ok(Server::Nothing);
         }
         // The tiles the picture shows, counted from this one's corner.
