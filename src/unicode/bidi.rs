@@ -11,7 +11,6 @@
 //! their bases, so L3 needs no step; L4's mirrored glyphs come from
 //! [`props::mirror`] for characters at odd levels.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -429,14 +428,6 @@ struct Status {
     isolate: bool,
 }
 
-impl Status {
-    /// The level and class of a character of `class` that lies in it. O(1).
-    #[inline(always)]
-    fn of(&self, class: BidiClass) -> (u8, BidiClass) {
-        (self.level, self.override_class.unwrap_or(class))
-    }
-}
-
 /// X1–X8, as far as the text has been read.
 #[derive(Clone)]
 struct Explicit {
@@ -475,18 +466,18 @@ impl Explicit {
         ahead: &mut Ahead,
         next: usize,
     ) -> Option<(u8, BidiClass)> {
-        self.own(class)
-            .or_else(|| self.take_format(class, ahead, next))
+        match class {
+            L | R | AL | EN | ES | ET | AN | CS | NSM | S | WS | ON => Some(self.own(class)),
+            _ => self.take_format(class, ahead, next),
+        }
     }
 
-    /// The level and class of a character of `class` that starts and ends nothing. O(1).
+    /// The level and class of a character of `class` that lies in the innermost one.
+    /// O(1).
     #[inline(always)]
-    fn own(&self, class: BidiClass) -> Option<(u8, BidiClass)> {
-        let plain = matches!(
-            class,
-            L | R | AL | EN | ES | ET | AN | CS | NSM | S | WS | ON
-        );
-        plain.then(|| self.inner.of(class))
+    fn own(&self, class: BidiClass) -> (u8, BidiClass) {
+        let status = &self.inner;
+        (status.level, status.override_class.unwrap_or(class))
     }
 
     /// [`Explicit::take`], for the classes that end or start one, and BN.
@@ -514,7 +505,7 @@ impl Explicit {
             B => *self = Explicit::new(self.around.first().unwrap_or(&self.inner).level),
             _ => {}
         }
-        let own = self.inner.of(class);
+        let own = self.own(class);
         let level = own.0;
         // What starts one lies outside it too.
         let (side, override_class) = match class {
@@ -745,7 +736,7 @@ fn pairs(
     mut strong: BidiClass,
     pairs: &mut Vec<Pair>,
 ) -> usize {
-    let mut explicit = Cow::Borrowed(explicit);
+    let mut explicit = explicit.clone();
     let level = explicit.inner.level;
     pairs.clear();
     // The brackets still open, each with its place in `pairs`.
@@ -762,11 +753,7 @@ fn pairs(
             break;
         }
         let outside = explicit.around.len();
-        let taken = match explicit.own(class) {
-            Some(own) => Some(own),
-            None => explicit.to_mut().take_format(class, ahead, next),
-        };
-        let Some((own, class)) = taken else {
+        let Some((own, class)) = explicit.take(class, ahead, next) else {
             continue;
         };
         if own != level {
