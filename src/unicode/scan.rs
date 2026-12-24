@@ -5,91 +5,110 @@ use std::borrow::Cow;
 
 use crate::simd::pairs::{self, Pairs, STEP, WINDOW};
 
-/// A set of characters past ASCII.
-pub(super) struct Set<I: 'static> {
-    /// The first bytes of the characters.
-    pub pairs: &'static Pairs,
-    /// The block of each 64 code points, and for each block a word with a bit
-    /// for each of the characters.
-    pub index: &'static [I],
-    pub words: &'static [u64],
+/// The places of a text where characters of [`Pairs`] may start.
+pub(super) struct Places<'a> {
+    text: &'a [u8],
+    pairs: &'static Pairs,
+    /// Which of the last [`STEP`] bytes looked at are such places, from the lowest bit
+    /// on, and where the first of those bytes is: [`STEP`] before the text at first.
+    found: u32,
+    from: isize,
 }
 
-/// A character found: its code point, where it starts and ends, and the place of
-/// the code point among those of the set's blocks.
+impl<'a> Places<'a> {
+    pub(super) fn new(text: &'a str, pairs: &'static Pairs) -> Places<'a> {
+        Places {
+            text: text.as_bytes(),
+            pairs,
+            found: 0,
+            from: -(STEP as isize),
+        }
+    }
+
+    /// Whether there are no more. O(bytes up to the next).
+    #[inline]
+    pub(super) fn is_empty(&mut self) -> bool {
+        if self.found == 0 {
+            let next = look(self.text, (self.from + STEP as isize) as usize, self.pairs);
+            (self.from, self.found) = next.unwrap_or((self.text.len() as isize, 0));
+        }
+        self.found == 0
+    }
+}
+
+impl Iterator for Places<'_> {
+    type Item = usize;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<usize> {
+        if self.is_empty() {
+            return None;
+        }
+        let place = self.from as usize + self.found.trailing_zeros() as usize;
+        self.found &= self.found - 1;
+        Some(place)
+    }
+}
+
+/// The next `from` and `found` of [`Places`] behind the byte `from` of the UTF-8 `text`,
+/// unless there are no more. O(bytes up to there).
+#[inline]
+fn look(text: &[u8], from: usize, pairs: &Pairs) -> Option<(isize, u32)> {
+    let mut rest = text.get(from..)?;
+    let mut found = 0;
+    while let Some(window) = rest.first_chunk() {
+        found = pairs::find(window, pairs);
+        if found != 0 {
+            break;
+        }
+        rest = &rest[STEP..];
+    }
+    if found == 0 && !rest.is_ascii() {
+        // The last bytes, fewer than a window.
+        let mut window = [0; WINDOW];
+        window[..rest.len()].copy_from_slice(rest);
+        found = pairs::find(&window, pairs);
+    }
+    (found != 0).then(|| ((text.len() - rest.len()) as isize, found))
+}
+
+/// The characters past ASCII that an operation may change, and a trie of a value for
+/// every character.
+#[derive(Clone, Copy)]
+pub(super) struct Set {
+    /// The block of each 64 code points, for each block a word with a bit for each of
+    /// those characters, and the values of its code points.
+    pub index: &'static [u16],
+    pub words: &'static [u64],
+    pub values: &'static [u16],
+}
+
+/// A character found: its code point, where it starts and ends, and its value.
 pub(super) struct Found {
     pub c: u32,
     pub start: usize,
     pub end: usize,
-    pub place: usize,
+    pub value: u16,
 }
 
 /// A pass over a text from one character of a set to the next.
-pub(super) struct Scan<'a, I: 'static> {
-    set: Set<I>,
-    text: &'a str,
-    /// The end of the bytes looked at, and which of the last [`STEP`] of
-    /// them may start a character of the set.
-    ahead: usize,
-    found: u32,
+pub(super) struct Scan<'a> {
+    set: Set,
+    places: Places<'a>,
 }
 
-impl<'a, I: Copy + Into<usize>> Scan<'a, I> {
-    /// One that starts with what [`places`] found, or with nothing.
-    pub(super) fn new(text: &'a str, set: Set<I>, (ahead, found): (usize, u32)) -> Scan<'a, I> {
-        Scan {
-            set,
-            text,
-            ahead,
-            found,
-        }
+impl Set {
+    /// The value of `c`. O(1).
+    pub(super) fn value(&self, c: char) -> u16 {
+        let c = c as usize;
+        let block = self.index.get(c >> 6);
+        block.map_or(0, |&block| self.values[usize::from(block) << 6 | c & 63])
     }
 
-    /// Leaves out the characters before the byte `to`. O(1).
+    /// The character past ASCII that starts at `start`, if it is in the set. O(1).
     #[inline]
-    pub(super) fn pass(&mut self, to: usize) {
-        let before = (to + STEP).saturating_sub(self.ahead).min(STEP);
-        self.found &= u32::MAX << before;
-        self.ahead = self.ahead.max(to);
-    }
-
-    /// The next character of the set. O(bytes up to it).
-    #[inline]
-    pub(super) fn next(&mut self) -> Option<Found> {
-        let bytes = self.text.as_bytes();
-        let (mut ahead, mut found) = (self.ahead, self.found);
-        loop {
-            while found != 0 {
-                let start = ahead + found.trailing_zeros() as usize - STEP;
-                found &= found - 1;
-                if let Some(character) = self.look(start) {
-                    (self.ahead, self.found) = (ahead, found);
-                    return Some(character);
-                }
-            }
-            (ahead, found) = places(bytes, ahead, self.set.pairs)?;
-        }
-    }
-
-    /// [`Scan::next`] from the byte `from` on, for a set whose characters often follow
-    /// one another.
-    #[inline]
-    pub(super) fn follow(&mut self, from: usize) -> Option<Found> {
-        let past_ascii = |&first: &u8| first >= 0xC0;
-        if self.text.as_bytes().get(from).is_some_and(past_ascii)
-            && let Some(character) = self.look(from)
-        {
-            return Some(character);
-        }
-        self.pass(from);
-        self.next()
-    }
-
-    /// The character past ASCII that starts at `start`, if it is in the set.
-    /// O(1).
-    #[inline]
-    fn look(&self, start: usize) -> Option<Found> {
-        let bytes = self.text.as_bytes().get(start..)?;
+    fn find(&self, text: &[u8], start: usize) -> Option<Found> {
+        let bytes = text.get(start..)?;
         let word = match bytes.first_chunk() {
             Some(four) => u32::from_le_bytes(*four),
             None => {
@@ -106,38 +125,56 @@ impl<'a, I: Copy + Into<usize>> Scan<'a, I> {
             _ => (word & 31, second, 2),
         };
         let c = block << 6 | bit;
-        let block: usize = (*self.set.index.get(block as usize)?).into();
-        let holds = self.set.words.get(block)? >> bit & 1 != 0;
-        holds.then_some(Found {
+        let block = usize::from(*self.index.get(block as usize)?);
+        let holds = self.words.get(block)? >> bit & 1 != 0;
+        holds.then(|| Found {
             c,
             start,
             end: start + length,
-            place: block << 6 | bit as usize,
+            value: self.values[block << 6 | bit as usize],
         })
     }
 }
 
-/// The next [`STEP`] bytes of the UTF-8 `text` from `from` on where characters of
-/// `pairs` may start: the end of those bytes, and which they are, from the lowest bit
-/// on. `None` when there are no more. O(bytes up to there).
-#[inline]
-pub(super) fn places(text: &[u8], from: usize, pairs: &Pairs) -> Option<(usize, u32)> {
-    let mut rest = text.get(from..)?;
-    let mut found = 0;
-    while let Some(window) = rest.first_chunk() {
-        found = pairs::find(window, pairs);
-        if found != 0 {
-            break;
+impl<'a> Scan<'a> {
+    /// One over the `places` where characters of `set` may start.
+    pub(super) fn new(places: Places<'a>, set: Set) -> Scan<'a> {
+        Scan { set, places }
+    }
+
+    /// Leaves out the characters before the byte `to`. O(1).
+    #[inline]
+    pub(super) fn pass(&mut self, to: usize) {
+        let places = &mut self.places;
+        let before = (to as isize - places.from).clamp(0, STEP as isize);
+        places.found &= u32::MAX << before;
+        places.from = places.from.max(to as isize - STEP as isize);
+    }
+
+    /// The next character of the set. O(bytes up to it).
+    #[inline(always)]
+    pub(super) fn next(&mut self) -> Option<Found> {
+        loop {
+            let at = self.places.next()?;
+            if let Some(found) = self.set.find(self.places.text, at) {
+                return Some(found);
+            }
         }
-        rest = &rest[STEP..];
     }
-    if found == 0 && !rest.is_ascii() {
-        // The last bytes, fewer than a window.
-        let mut window = [0; WINDOW];
-        window[..rest.len()].copy_from_slice(rest);
-        found = pairs::find(&window, pairs);
+
+    /// [`Scan::next`] from the byte `from` on, for a set whose characters often follow
+    /// one another.
+    #[inline]
+    pub(super) fn follow(&mut self, from: usize) -> Option<Found> {
+        let text = self.places.text;
+        if text.get(from).is_some_and(|&first| first >= 0xC0)
+            && let Some(found) = self.set.find(text, from)
+        {
+            return Some(found);
+        }
+        self.pass(from);
+        self.next()
     }
-    (found != 0).then(|| (text.len() - rest.len() + STEP, found))
 }
 
 /// Whether `byte` is one of the 26 letters of ASCII from `letters` on. O(1).
@@ -329,21 +366,21 @@ mod tests {
             }
             pairs
         };
+        let set = Set {
+            index: &[0; 32],
+            words: &[u64::MAX],
+            values: &[0; 64],
+        };
         let text = "é".repeat(20);
         let far = [2, 6, 40].map(|by| (1u64 << 32 | by) as usize);
         for to in (0..=48).step_by(2).chain(far) {
             for before in 0..20 {
-                let set = Set {
-                    pairs: &PAIRS,
-                    index: &[0u8; 32],
-                    words: &[u64::MAX],
-                };
-                let mut scan = Scan::new(&text, set, (0, 0));
+                let mut scan = Scan::new(Places::new(&text, &PAIRS), set);
                 for _ in 0..before {
                     scan.next();
                 }
                 scan.pass(to);
-                assert!(to < text.len() || scan.found == 0, "{to} bytes");
+                assert!(to < text.len() || scan.places.is_empty(), "{to} bytes");
                 let found = std::iter::from_fn(|| scan.next()).map(|found| found.start);
                 let behind = (to.max(2 * before)..text.len()).step_by(2);
                 assert!(found.eq(behind), "{before} characters, then {to} bytes");

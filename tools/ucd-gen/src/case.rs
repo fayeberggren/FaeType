@@ -191,13 +191,8 @@ pub fn generate(ucd: &Ucd, header: &str) -> Result<String, String> {
     let turkic: Vec<String> = turkic.iter().map(|pair| format!("{pair:?}")).collect();
     trie::array(&mut out, doc, "TURKIC_FOLDS", "(char, char)", &turkic);
 
-    let trie = trie::build(&values, 6);
-    trie.write(&mut out, "the case mappings");
-    let sets = changed.map(|changed| trie::set(&trie, &values, |value| changed.contains(&value)));
-    trie::sets(
-        &mut out,
-        "The characters that change in lowercase, uppercase, and case folding",
-        &sets,
-    );
+    let what = "The characters that change in lowercase, uppercase, and case folding.";
+    let sets = changed.map(|changed| move |value| changed.contains(&value));
+    trie::sets(&mut out, what, &values, sets);
     Ok(out)
 }

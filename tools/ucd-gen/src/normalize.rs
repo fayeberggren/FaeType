@@ -274,14 +274,12 @@ pub(super) const TAIL: u32 = {TAIL};
         mark => composed || mark & (SECOND - 1) != 0,
     };
     let forms = [(true, false), (false, false), (true, true), (false, true)];
-    let trie = trie::build(&values, 6);
-    let sets = forms.map(|(composed, compatibility)| {
-        trie::set(&trie, &values, |value| acts(value, composed, compatibility))
-    });
+    let acts = &acts;
+    let sets =
+        forms.map(|(composed, compatibility)| move |value| acts(value, composed, compatibility));
     let what = "For NFC, NFD, NFKC, and NFKD, the characters that the form changes or\n\
-        that may join the one before them";
-    trie::sets(&mut out, what, &sets);
-    trie.write(&mut out, "what the forms do");
+        that may join the one before them.";
+    trie::sets(&mut out, what, &values, sets);
     Ok(out)
 }
 

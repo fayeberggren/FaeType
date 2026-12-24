@@ -356,13 +356,13 @@ pub fn generate(
     // bytes in UTF-8.
     let (both_of, both) = number(record_of.into_iter().zip(class_of).collect());
     let both_of: Vec<u16> = both_of.iter().map(|&at| at as u16).collect();
-    let (rows, leaves) = trie::cut(&both_of, 64);
+    let (rows, leaves) = trie::cut(&both_of);
     if rows[..2] != [0, 64] {
         return Err("ASCII does not come first in the trie".into());
     }
     // Those of up to three bytes find their row without a plane.
     let (first, beyond) = rows.split_at(1 << 10);
-    let (planes, beyond) = trie::cut(beyond, 64);
+    let (planes, beyond) = trie::cut(beyond);
     let beyond_first = planes.iter().map(|plane| (1 << 10) + plane);
     let planes: Vec<u16> = (0..16)
         .map(|plane| plane << 6)

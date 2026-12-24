@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 
-use super::scan;
+use super::scan::{Edit, Places, Scan};
 
 #[rustfmt::skip]
 #[path = "tables/normalize.rs"]
@@ -58,11 +58,7 @@ const RANK: u32 = data::SECOND as u32 - 1;
 impl Fate {
     /// O(1).
     fn of(c: char) -> Fate {
-        let c = u32::from(c);
-        let Some(&block) = data::INDEX.get((c >> 6) as usize) else {
-            return Fate(0);
-        };
-        Fate(data::BLOCKS[usize::from(block) << 6 | (c & 63) as usize])
+        Fate(data::set(0).value(c))
     }
 
     /// Its entry, 0 when it has none: no parts, no flags. O(1).
@@ -206,16 +202,19 @@ pub fn compose(first: char, second: char) -> Option<char> {
 /// Whether `text` is in `form`: whether [`normalize`] returns it as it is. O(n)
 /// up to the first change.
 pub fn is_normalized(text: &str, form: Form) -> bool {
-    Walk::new(text, form).is_none_or(|mut walk| !walk.run(true))
+    let mut acts = Places::new(text, &data::PAIRS[form as usize]);
+    acts.is_empty() || !Walk::new(text, form).run(acts, true)
 }
 
 /// `text` in `form`, borrowed when it already is. O(n log k), k the most
 /// composites one starter has, a constant of the UCD.
 pub fn normalize(text: &str, form: Form) -> Cow<'_, str> {
-    let Some(mut walk) = Walk::new(text, form) else {
+    let mut acts = Places::new(text, &data::PAIRS[form as usize]);
+    if acts.is_empty() {
         return Cow::Borrowed(text);
-    };
-    walk.run(false);
+    }
+    let mut walk = Walk::new(text, form);
+    walk.run(acts, false);
     walk.edit.finish()
 }
 
@@ -224,39 +223,28 @@ pub fn normalize(text: &str, form: Form) -> Cow<'_, str> {
 struct Walk<'a> {
     text: &'a str,
     form: Form,
-    /// Where the first characters are that may act, as [`scan::places`] gives them.
-    first: (usize, u32),
     /// The form of the text's first bytes.
-    edit: scan::Edit<'a>,
+    edit: Edit<'a>,
     /// The last characters rewritten, each with its class's rank.
     parts: Vec<(u32, char)>,
 }
 
 impl<'a> Walk<'a> {
-    /// One over `text`, unless no character there may act. O(bytes up to one).
-    fn new(text: &'a str, form: Form) -> Option<Walk<'a>> {
-        if text.is_ascii() {
-            return None;
-        }
-        Some(Walk {
+    fn new(text: &'a str, form: Form) -> Walk<'a> {
+        Walk {
             text,
             form,
-            first: scan::places(text.as_bytes(), 0, &data::PAIRS[form as usize])?,
-            edit: scan::Edit::new(text, 0),
+            edit: Edit::new(text, 0),
             parts: Vec::new(),
-        })
+        }
     }
 
     /// Whether anything changes, the form of the text in `edit` but for what
-    /// follows the last change; or, to `check`, nothing but whether. O(n log k).
-    fn run(&mut self, check: bool) -> bool {
+    /// follows the last change, `acts` finding its characters; or, to `check`, nothing but
+    /// whether. O(n log k).
+    fn run(&mut self, acts: Places, check: bool) -> bool {
+        let mut acts = Scan::new(acts, data::set(self.form as usize));
         let (text, composed) = (self.text, self.form.composed());
-        let acts = scan::Set {
-            pairs: &data::PAIRS[self.form as usize],
-            index: &data::INDEX,
-            words: &data::WORDS[self.form as usize],
-        };
-        let mut acts = scan::Scan::new(text, acts, self.first);
         // The last starter that the form has, where the text has it, and where
         // its form does when it isn't there as it is; no starter stands for the one
         // before `start`.
@@ -266,7 +254,7 @@ impl<'a> Walk<'a> {
         let (mut last, mut end) = (0, usize::MAX);
         while let Some(found) = acts.next() {
             let (at, mut next) = (found.start, found.end);
-            let fate = Fate(data::BLOCKS[found.place]);
+            let fate = Fate(found.value);
             let entry = fate.entry();
             if fate.joins(entry) {
                 if at != end {
@@ -281,11 +269,15 @@ impl<'a> Walk<'a> {
                     let mut composite = None;
                     if composed && fate.second() && (last == 0 || last < rank) {
                         let starter = self.starter(&mut starter, &mut start);
-                        composite = compose(before(starter, rank), self.char(at));
+                        composite = compose(
+                            before(starter, rank),
+                            char::from_u32(found.c).unwrap_or_default(),
+                        );
                     }
                     if ordered && composite.is_none() {
                         if rank == 0 {
-                            (starter, start) = (Some(self.char(at)), at);
+                            (starter, start) =
+                                (Some(char::from_u32(found.c).unwrap_or_default()), at);
                         }
                         last = rank;
                         continue;
@@ -326,7 +318,7 @@ impl<'a> Walk<'a> {
                     last = tail(entry);
                     continue;
                 }
-                starter = Some(self.char(at));
+                starter = Some(char::from_u32(found.c).unwrap_or_default());
             }
             if composed {
                 self.starter(&mut starter, &mut start);
@@ -364,21 +356,16 @@ impl<'a> Walk<'a> {
             }
             at += 3;
             self.edit.pass(at);
-            let [leading, vowel] = [index / N_COUNT, index % N_COUNT / T_COUNT].map(|n| n as u8);
+            let (leading, rest) = ((index / N_COUNT) as u8, index % N_COUNT);
+            let [vowel, trailing] = [rest / T_COUNT, rest % T_COUNT].map(|n| n as u8);
             self.edit
                 .push_bytes([0xE1, 0x84, 0x80 + leading, 0xE1, 0x85, 0xA1 + vowel]);
-            let trailing = (index % T_COUNT) as u8;
             if trailing != 0 {
                 let of = 0x27 + trailing;
                 self.edit.push_bytes([0xE1, 0x86 + of / 64, 0x80 + of % 64]);
             }
         }
         at
-    }
-
-    /// The character of the text at the byte `at`. O(1).
-    fn char(&self, at: usize) -> char {
-        self.text[at..].chars().next().unwrap_or_default()
     }
 
     /// `starter`, or the character before `start`, if any, which it then is, and

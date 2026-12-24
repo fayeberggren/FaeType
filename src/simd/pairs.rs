@@ -96,15 +96,18 @@ fn find_sse42(bytes: &[u8; WINDOW], set: &Pairs) -> u32 {
         _mm_loadu_si128(bytes.as_ptr().cast())
     };
     let first = load(&bytes[..16]);
+    // Loaded before the check, so that a loop does it once.
+    let table = |from: usize| load(&set[from..][..16]);
+    let (seconds, others) = ([0, 16, 32, 48].map(table), table(64));
     if _mm_movemask_epi8(first) == 0 {
         return 0;
     }
     // What tables of 16 have for each byte, the first for those with the bits `high`.
-    let taken = |bytes, tables: &[u8], high: u8| {
-        let taken = tables.chunks_exact(16).enumerate().map(|(at, table)| {
+    let taken = |bytes, tables: &[__m128i], high: u8| {
+        let taken = tables.iter().enumerate().map(|(at, table)| {
             // 0x70 more has the highest bit unless the high bits are the table's.
             let low = _mm_xor_si128(bytes, _mm_set1_epi8((high + 16 * at as u8) as i8));
-            _mm_shuffle_epi8(load(table), _mm_adds_epu8(low, _mm_set1_epi8(0x70)))
+            _mm_shuffle_epi8(*table, _mm_adds_epu8(low, _mm_set1_epi8(0x70)))
         });
         taken
             .reduce(|one, two| _mm_or_si128(one, two))
@@ -117,8 +120,8 @@ fn find_sse42(bytes: &[u8; WINDOW], set: &Pairs) -> u32 {
     };
     let none = |of, bit| _mm_cmpeq_epi8(_mm_and_si128(of, bit), _mm_setzero_si128());
     let (second, third) = (load(&bytes[1..]), bit(load(&bytes[2..])));
-    let other = none(taken(first, &set[..64], 0xC0), bit(second));
-    let own = _mm_andnot_si128(other, none(taken(first, &set[64..80], 0xE0), third));
+    let other = none(taken(first, &seconds, 0xC0), bit(second));
+    let own = _mm_andnot_si128(other, none(taken(first, &[others], 0xE0), third));
     let found = _mm_movemask_epi8(own) as u32;
     if found == 0 {
         return 0;
@@ -131,7 +134,8 @@ fn find_sse42(bytes: &[u8; WINDOW], set: &Pairs) -> u32 {
     // 0xA0 to 0xBF behind 0xE0, and 0x80 to 0xBF behind 0xE1, as 0x20 to 0x7F.
     let lead = _mm_and_si128(_mm_slli_epi16::<6>(first), _mm_set1_epi8(64));
     let place = _mm_or_si128(_mm_and_si128(second, _mm_set1_epi8(63)), lead);
-    let scripts = taken(place, &set[SCRIPTS + 0x20..], 0x20);
+    let scripts = [0x20, 0x30, 0x40, 0x50, 0x60, 0x70].map(|from| table(SCRIPTS + from));
+    let scripts = taken(place, &scripts, 0x20);
     let other = _mm_and_si128(shared, none(scripts, third));
     found & !(_mm_movemask_epi8(other) as u32)
 }

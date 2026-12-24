@@ -3649,7 +3649,7 @@ take 97 kB.
 mapping changes, by the same kind of set. ASCII changes its case while the text
 between them is copied. Titlecase, and the languages with special casing, read
 every byte instead, since they map some letters of ASCII in their own way. A text
-that does not change is returned as it is. The tables take 19 kB.
+that does not change is returned as it is. The tables take 21 kB.
 
 **Boundary rules.** `tools/ucd-gen/src/segment.rs` holds the rules of UAX #14
 and UAX #29 in the annexes' own notation. The generator compiles each set to an

@@ -15,8 +15,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use super::props::{self, BidiClass, BracketType, Class, Place};
-use super::scan;
-use crate::simd::pairs::STEP;
+use super::scan::Places;
 use BidiClass::*;
 
 /// The deepest embedding level (BD2).
@@ -104,18 +103,12 @@ pub fn resets_at_line_end(class: BidiClass) -> bool {
 /// embedding, override, or isolate (X2–X5c). Without them W7 makes every European
 /// number L, and all characters stay at level 0. O(n).
 fn raises(text: &str) -> bool {
-    let text = text.as_bytes();
-    let mut from = 0;
-    while let Some((end, found)) = scan::places(text, from, &props::RAISING) {
-        let starts = (0..STEP).filter(|at| found >> at & 1 != 0);
-        let mut places = starts.filter_map(|at| Place::read(text, end - STEP + at));
-        let raises = |class| matches!(class, R | AL | AN | LRE | RLE | LRO | RLO | LRI | RLI | FSI);
-        if places.any(|(place, _)| raises(place.class().bidi())) {
-            return true;
-        }
-        from = end;
-    }
-    false
+    let places = Places::new(text, &props::RAISING);
+    let mut places = places.filter_map(|at| Place::read(text.as_bytes(), at));
+    places.any(|(place, _)| {
+        let class = place.class().bidi();
+        matches!(class, R | AL | AN | LRE | RLE | LRO | RLO | LRI | RLI | FSI)
+    })
 }
 
 /// The direction of a level: L when even, R when odd. O(1).
