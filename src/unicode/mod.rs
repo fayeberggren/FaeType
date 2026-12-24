@@ -9,6 +9,7 @@ pub mod case;
 pub mod complex;
 pub mod normalize;
 pub mod props;
+mod scan;
 pub mod segment;
 
 /// Whether the primary language subtag of `tag`, a BCP 47 tag or empty, is

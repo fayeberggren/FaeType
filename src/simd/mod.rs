@@ -26,6 +26,7 @@ mod aarch64;
     )
 ))]
 mod glyf;
+pub(crate) mod pairs;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 

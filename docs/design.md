@@ -96,7 +96,7 @@ Each part is built, in the module named here.
 | Rasterisation, CPU | `flatten`, `raster`, `overlap` | Flattening, the batch format (`RasterBatch`), the CPU executor (`CpuRasterizer`), the overlap test |
 | Rasterisation, GPU | `raster::gpu`, `shader` | The accumulation and resolve kernels as SPIR-V 1.5, the binary form of Vulkan shaders, with their bindings, push constants, and dispatches per sequence. They match the CPU executor bit for bit in the SPIR-V interpreter of the tests. The present kernels have not run on a device |
 | Sparse strips | `strips` | Binning, strips, gap windings, spans, and drawing them into a caller's buffer on the CPU (`Tiling::draw`) |
-| SIMD kernels | `simd` | The resolve and lines kernels in AVX2, SSE4.2, and NEON, and two small helpers chosen at compile time ([SIMD kernels](#simd-kernels)). Each matches its scalar reference bit for bit, NEON on an Arm Cortex-A76 core of an RK3588S chip |
+| SIMD kernels | `simd` | The resolve and lines kernels in AVX2, SSE4.2, and NEON, and the small helpers chosen at compile time ([SIMD kernels](#simd-kernels)). Each matches its scalar reference bit for bit, NEON on an Arm Cortex-A76 core of an RK3588S chip |
 | Atlas | `atlas` | `GlyphCache`: keys, packing, eviction, glyphs drawn in their face's order of preference (`glyph`, `outline`), and images kept beside the pages within a budget (`find_image`, `insert_image`) |
 | Shared cache | `shared` | `SharedCache`: strike files, their validation and mapping, lookup and insertion by atlas glyph key, publishing, the strike and directory limits, eviction |
 | Bitmap glyphs | `bitmap` | CBDT/CBLC, sbix, and EBDT/EBLC glyphs: strike choice, decoding, scaling, placement. The atlas draws colour bitmaps into RGBA8 pages and EBDT bitmaps into R8 pages |
@@ -1842,6 +1842,8 @@ The standard library has no memory mapping or inotify. So discovery and the
 - these calls, the ownership of the inotify descriptor, and a mapping's byte
   slice and its `Send` and `Sync`;
 - the [SIMD kernels](#simd-kernels)' and helpers' loads, stores, and calls;
+- the making of a normalised text's string from its bytes, which are whole
+  characters copied from other strings;
 - the lookup hash's call to the SSE4.2 CRC32 instruction, and on AArch64 its
   NEON hash and the NEON comparison of a cached key's bytes.
 
@@ -2540,7 +2542,7 @@ bit, and the resolve and lines kernels compute in integers throughout.
 | The CPU executor's resolve, row sums and conversion to coverage, with packing into the page format | AVX2, SSE4.2, NEON, scalar | Once per process, from the CPU's features |
 | Making a glyph's lines from its flattened points (`Polygons::lines_within`) | AVX2, SSE4.2, NEON, scalar | With the resolve |
 | The [paint pipeline](#paint-pipeline)'s loops over pixels (`Kernel::run`) | The same Rust, compiled for AVX2 and for the build's target features | With the resolve |
-| Flattening's coordinate rounding (`round_pack_f64x2`), decoding CFF and CFF2 one-byte operands (`cff_decode_1b_8`), and the points of simple `glyf` glyphs (`glyf_points`) | Small inline helpers, by the build's target features | At compile time |
+| Flattening's coordinate rounding (`round_pack_f64x2`), decoding CFF and CFF2 one-byte operands (`cff_decode_1b_8`), and the points of simple `glyf` glyphs (`glyf_points`), and finding the characters of a set in a text (`pairs::find`) | Small inline helpers, by the build's target features | At compile time |
 
 Accumulation writes to scattered cells and stays scalar. The spans of sparse
 strips are full coverage, written by the standard library's fill.
@@ -2626,6 +2628,7 @@ the lines and work bit-identical.
 | `round_pack_f64x2` | Rounds two `f64` coordinates in raster units (±2³⁰) to the nearest `i32`, ties to even, and packs them into a `u64` | SSE2 (`cvtpd2dq`) on x86-64, NEON (`fcvtns` and `xtn`) on little-endian AArch64, and the IEEE-754 shift by 2⁵² + 2⁵¹ elsewhere |
 | `cff_decode_1b_8` | Decodes up to 8 consecutive one-byte CFF and CFF2 integers (`32..=246` → `−107..=107`) into `f32` | AVX2 (8 at once), SSE4.2 (4 at once), NEON (8 at once, little-endian AArch64), and a scalar loop elsewhere |
 | `glyf_points` | Decodes the points of a simple `glyf` glyph from its flags and its two coordinate streams, with the largest magnitude among them, which tells whether the pen clamps any | AVX2 (8 points at once, both axes together), SSE4.2 and NEON (8 at once, an axis at a time, NEON on little-endian AArch64), and a scalar loop elsewhere |
+| `pairs::find` | Finds which of 16 bytes may start a character of a set, by the bits of its first bytes in UTF-8 that a table look-up takes | SSE4.2 (`pshufb`), NEON (`tbl`, little-endian AArch64), and a scalar loop elsewhere |
 
 **Exactness.** The kernels use the reference's 32-bit arithmetic, with the
 additions in another order, which does not change an integer sum. The sums wrap,
@@ -3522,7 +3525,7 @@ every conformance file.
 | Module | Content | Cost |
 |---|---|---|
 | `props` | The properties of a character (below) | O(1), by a two-level table of deduplicated 256-entry blocks |
-| `normalize` | The normalisation forms NFC and NFD, and their compatibility versions NFKC and NFKD, which also replace variants such as full-width letters. Hangul is composed by rule. A quick check passes text already in form | O(n) |
+| `normalize` | The normalisation forms NFC and NFD, and their compatibility versions NFKC and NFKD, which also replace variants such as full-width letters. Hangul is composed by rule (below) | O(n) |
 | `case` | Full case mapping and folding, with the special casing of Turkic languages and Lithuanian when a language is given | O(n) |
 | `segment` | Grapheme clusters (UAX #29, extended), words, and sentences, and line-break opportunities (UAX #14, tailored as below), by automata (below) | O(n) |
 | `complex` | Line breaking by dictionary for Thai, Lao, Khmer, and Myanmar (below) | O(n × 3) dictionary walks |
@@ -3538,6 +3541,20 @@ every conformance file.
   vertical orientation
 - Indic syllabic and positional categories
 - Canonical combining class and case mappings
+
+**Normalisation.** Most characters stay as they are in a form. Two kinds may
+not: those that the form replaces, and those that may join the one before them,
+as marks do. For each form, the generator writes the set of these characters. A
+pass over the text visits only them (`scan::Scan`):
+
+1. `pairs::find` tells which of the next 16 bytes may start one, from bits 3 to
+   5 of the second byte and of the third.
+2. A word of 64 bits for each block of 64 characters tells whether it is one.
+
+The result is made only once something changes, and the text between changes is
+copied as bytes (`scan::Edit`). A text already in the form is returned as it is,
+without memory of its own. `is_normalized` stops at the first change. The tables
+take 97 kB.
 
 **Boundary rules.** `tools/ucd-gen/src/segment.rs` holds the rules of UAX #14
 and UAX #29 in the annexes' own notation. The generator compiles each set to an

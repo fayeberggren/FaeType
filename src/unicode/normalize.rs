@@ -1,10 +1,12 @@
 //! Normalization forms NFC, NFD, NFKC, and NFKD (UAX #15), with Hangul
-//! syllables decomposed and composed algorithmically and a quick-check
-//! fast path that returns text already in the form untouched.
+//! syllables decomposed and composed algorithmically. Of a text only the
+//! characters that the form may change, or that may join the one before them,
+//! are looked at; what stays as it is is copied as bytes, and a text already in
+//! the form is returned as it is.
 
 use std::borrow::Cow;
 
-use super::props::{self, QuickCheck};
+use super::scan;
 
 #[rustfmt::skip]
 #[path = "tables/normalize.rs"]
@@ -27,17 +29,6 @@ impl Form {
     fn composed(self) -> bool {
         matches!(self, Form::Nfc | Form::Nfkc)
     }
-
-    /// `c`'s quick check for this form. O(1).
-    fn quick_check(self, c: char) -> QuickCheck {
-        let properties = props::get(c);
-        match self {
-            Form::Nfc => properties.nfc_quick_check,
-            Form::Nfd => properties.nfd_quick_check,
-            Form::Nfkc => properties.nfkc_quick_check,
-            Form::Nfkd => properties.nfkd_quick_check,
-        }
-    }
 }
 
 // Hangul syllables (Unicode, section 3.12).
@@ -51,67 +42,107 @@ const T_COUNT: u32 = 28;
 const N_COUNT: u32 = V_COUNT * T_COUNT;
 const S_COUNT: u32 = L_COUNT * N_COUNT;
 
-/// A code point of the generated tables, which hold only scalar values.
+/// The character of `value`, which the caller has made of another's.
 fn scalar(value: u32) -> char {
-    char::from_u32(value).expect("the tables hold scalar values")
+    char::from_u32(value).expect("a scalar value")
 }
 
-/// The pool entry of `c`.
-struct Entry {
-    canonical: &'static [u32],
-    compatibility: &'static [u32],
-    /// The canonical mapping of one step.
-    once: &'static [u32],
-    /// (second, composite) pairs, sorted by second.
-    composites: &'static [u32],
-}
+/// What the forms do with a character: nothing; or a mark's class, by its rank
+/// among the classes; or that it is a Hangul syllable; or its entry.
+#[derive(Clone, Copy)]
+struct Fate(u16);
 
-/// The pool entry of `c`: its decompositions and composites, each empty
-/// when it has none. O(1).
-fn entry(c: char) -> Entry {
-    let c = c as u32;
-    let block = data::INDEX[(c >> 8) as usize] as usize;
-    let offset = data::BLOCKS[block << 8 | (c & 0xFF) as usize] as usize;
-    let header = data::POOL[offset];
-    let canonical = (header & 0xFF) as usize;
-    let compatibility = (header >> 8 & 0xFF) as usize;
-    let once = (header >> 16 & 0x3) as usize;
-    let composites = (header >> 18) as usize;
-    let start = offset + 1;
-    let split = start + canonical;
-    let single = split + compatibility;
-    let pairs = single + once;
-    Entry {
-        canonical: &data::POOL[start..split],
-        compatibility: &data::POOL[split..single],
-        once: &data::POOL[single..pairs],
-        composites: &data::POOL[pairs..pairs + 2 * composites],
+/// The bits of a rank.
+const RANK: u32 = data::SECOND as u32 - 1;
+
+impl Fate {
+    /// O(1).
+    fn of(c: char) -> Fate {
+        let c = u32::from(c);
+        let Some(&block) = data::INDEX.get((c >> 6) as usize) else {
+            return Fate(0);
+        };
+        Fate(data::BLOCKS[usize::from(block) << 6 | (c & 63) as usize])
     }
+
+    /// Its entry, 0 when it has none: no parts, no flags. O(1).
+    fn entry(self) -> u32 {
+        let entry = self.0.checked_sub(data::ENTRY);
+        entry.map_or(0, |entry| data::ENTRIES[usize::from(entry)])
+    }
+
+    /// The rank of its class, 0 for a starter, of a character that doesn't
+    /// decompose. O(1).
+    fn rank(self) -> u32 {
+        if self.0 < data::HANGUL {
+            u32::from(self.0) & RANK
+        } else {
+            0
+        }
+    }
+
+    /// Whether it may be the second character of a composite. O(1).
+    fn second(self) -> bool {
+        self.0 & data::SECOND != 0 || self.0 >= data::ENTRY
+    }
+
+    /// Whether the character, or the first it decomposes to, may join the one
+    /// before it, by its place among marks or in a composite. O(1).
+    fn joins(self, entry: u32) -> bool {
+        self.0 != 0 && self.0 < data::HANGUL || entry & data::JOINS != 0
+    }
+}
+
+/// The rank of the class of the last part of a character of this entry. O(1).
+fn tail(entry: u32) -> u32 {
+    entry >> data::TAIL & RANK
+}
+
+/// The parts that a character of this entry decomposes to in full, empty when
+/// it doesn't. O(1).
+fn parts(entry: u32) -> &'static str {
+    let [start, end] = span(entry);
+    &data::PARTS[start..end]
+}
+
+/// Where those parts start and end in the bytes of [`data::PARTS`]. O(1).
+fn span(entry: u32) -> [usize; 2] {
+    let start = (entry & ((1 << data::LENGTH) - 1)) as usize;
+    let length = (entry >> data::LENGTH & ((1 << (data::TAIL - data::LENGTH)) - 1)) as usize;
+    [start, start + length]
+}
+
+/// The jamo of the Hangul syllable `c`, if it is one, the last `None` for one
+/// without a trailing consonant. O(1).
+fn jamo(c: char) -> Option<([char; 2], Option<char>)> {
+    let index = u32::from(c).wrapping_sub(S_BASE);
+    (index < S_COUNT).then(|| {
+        let open = [L_BASE + index / N_COUNT, V_BASE + index % N_COUNT / T_COUNT];
+        let trailing = index % T_COUNT;
+        (
+            open.map(scalar),
+            (trailing != 0).then(|| scalar(T_BASE + trailing)),
+        )
+    })
 }
 
 /// Emits the full decomposition of `c`, canonical or, when
 /// `compatibility`, compatibility, which is `c` itself when it has none.
 /// O(decomposition length).
 pub fn decompose(c: char, compatibility: bool, mut emit: impl FnMut(char)) {
-    let index = (c as u32).wrapping_sub(S_BASE);
-    if index < S_COUNT {
-        emit(scalar(L_BASE + index / N_COUNT));
-        emit(scalar(V_BASE + index % N_COUNT / T_COUNT));
-        if !index.is_multiple_of(T_COUNT) {
-            emit(scalar(T_BASE + index % T_COUNT));
-        }
-        return;
+    if let Some((open, trailing)) = jamo(c) {
+        return open.into_iter().chain(trailing).for_each(emit);
     }
-    let entry = entry(c);
-    let parts = if compatibility {
-        entry.compatibility
-    } else {
-        entry.canonical
-    };
-    if parts.is_empty() {
+    let entry = Fate::of(c).entry();
+    let parts = parts(entry);
+    if parts.is_empty() || !compatibility && entry & data::CANONICAL == 0 {
         emit(c);
+    } else if compatibility && entry & data::DIFFERS != 0 {
+        parts
+            .chars()
+            .for_each(|part| decompose(part, true, &mut emit as &mut dyn FnMut(char)));
     } else {
-        parts.iter().for_each(|&part| emit(scalar(part)));
+        parts.chars().for_each(emit);
     }
 }
 
@@ -121,169 +152,412 @@ pub fn decompose(c: char, compatibility: bool, mut emit: impl FnMut(char)) {
 /// LVT syllable splits into its leading part and its last jamo, as
 /// Unicode's algorithm composes them. O(1).
 pub fn decompose_once(c: char) -> Option<(char, Option<char>)> {
-    let index = (c as u32).wrapping_sub(S_BASE);
-    if index < S_COUNT {
-        let t = index % T_COUNT;
-        return Some(if t != 0 {
-            (scalar(c as u32 - t), Some(scalar(T_BASE + t)))
-        } else {
-            (
-                scalar(L_BASE + index / N_COUNT),
-                Some(scalar(V_BASE + index % N_COUNT / T_COUNT)),
-            )
+    let fate = Fate::of(c);
+    if fate.0 < data::HANGUL {
+        return None;
+    }
+    if let Some(([leading, vowel], trailing)) = jamo(c) {
+        return Some(match trailing {
+            Some(trailing) => (compose(leading, vowel)?, Some(trailing)),
+            None => (leading, Some(vowel)),
         });
     }
-    match entry(c).once {
-        [first] => Some((scalar(*first), None)),
-        [first, second] => Some((scalar(*first), Some(scalar(*second)))),
-        _ => None,
+    let entry = fate.entry();
+    if entry & data::CANONICAL == 0 {
+        return None;
     }
+    let mut parts = parts(entry).chars();
+    let last = if entry & data::SINGLE == 0 {
+        parts.next_back()
+    } else {
+        None
+    };
+    let first = parts.next()?;
+    let first = parts.try_fold(first, compose).or_else(|| {
+        let mut firsts = data::FIRSTS.iter();
+        firsts.find(|(of, _)| *of == c).map(|&(_, first)| first)
+    })?;
+    Some((first, last))
 }
 
 /// The primary composite of `first` and `second`, if any. O(log k) for the
 /// k composites `first` starts.
 pub fn compose(first: char, second: char) -> Option<char> {
-    let (first, second) = (first as u32, second as u32);
-    let l = first.wrapping_sub(L_BASE);
-    let v = second.wrapping_sub(V_BASE);
+    let (one, two) = (u32::from(first), u32::from(second));
+    let l = one.wrapping_sub(L_BASE);
+    let v = two.wrapping_sub(V_BASE);
     if l < L_COUNT && v < V_COUNT {
         return char::from_u32(S_BASE + (l * V_COUNT + v) * T_COUNT);
     }
-    let s = first.wrapping_sub(S_BASE);
-    let t = second.wrapping_sub(T_BASE);
+    let s = one.wrapping_sub(S_BASE);
+    let t = two.wrapping_sub(T_BASE);
     if s < S_COUNT && s % T_COUNT == 0 && t > 0 && t < T_COUNT {
-        return char::from_u32(first + t);
+        return char::from_u32(one + t);
     }
-    let pairs = entry(scalar(first)).composites;
-    let count = pairs.len() / 2;
-    let (mut low, mut high) = (0, count);
-    while low < high {
-        let middle = (low + high) / 2;
-        match pairs[2 * middle].cmp(&second) {
-            std::cmp::Ordering::Less => low = middle + 1,
-            std::cmp::Ordering::Greater => high = middle,
-            std::cmp::Ordering::Equal => return Some(scalar(pairs[2 * middle + 1])),
-        }
-    }
-    None
+    let entry = usize::from(Fate::of(first).0.checked_sub(data::ENTRY)?);
+    let [start, end] = *data::STARTS.get(entry..entry + 2)? else {
+        return None;
+    };
+    let pairs = &data::COMPOSITES[usize::from(start)..usize::from(end)];
+    let found = pairs.binary_search_by_key(&second, |pair| pair.0);
+    found.ok().map(|at| pairs[at].1)
 }
 
-/// Whether `text` is in `form` by its quick check: Yes, No, or Maybe when
-/// only a full normalization can tell. O(n).
-pub fn quick_check(text: &str, form: Form) -> QuickCheck {
-    let mut result = QuickCheck::Yes;
-    let mut last_class = 0;
-    for c in text.chars() {
-        let class = props::get(c).canonical_combining_class;
-        if class != 0 && last_class > class {
-            return QuickCheck::No;
-        }
-        match form.quick_check(c) {
-            QuickCheck::No => return QuickCheck::No,
-            QuickCheck::Maybe => result = QuickCheck::Maybe,
-            QuickCheck::Yes => {}
-        }
-        last_class = class;
-    }
-    result
+/// Whether `text` is in `form`: whether [`normalize`] returns it as it is. O(n)
+/// up to the first change.
+pub fn is_normalized(text: &str, form: Form) -> bool {
+    !Walk::new(text, form).run(true)
 }
 
-/// `text` in `form`, borrowed when the quick check finds it already is.
-/// O(n log k), k the most composites one starter has, a constant of the
-/// UCD.
+/// `text` in `form`, borrowed when it already is. O(n log k), k the most
+/// composites one starter has, a constant of the UCD.
 pub fn normalize(text: &str, form: Form) -> Cow<'_, str> {
-    // The text up to the last starter whose quick check is Yes before the
-    // first character that is not Yes or is out of order stays as it is:
-    // no later character can reorder or compose across that starter.
-    let (mut stable, mut last_class) = (0, 0);
-    let normalized = text.char_indices().all(|(at, c)| {
-        let class = props::get(c).canonical_combining_class;
-        let ordered = class == 0 || last_class <= class;
-        if !ordered || form.quick_check(c) != QuickCheck::Yes {
-            return false;
-        }
-        if class == 0 {
-            stable = at;
-        }
-        last_class = class;
-        true
-    });
-    if normalized {
+    if text.is_ascii() {
         return Cow::Borrowed(text);
     }
-    let mut chars: Vec<char> = Vec::with_capacity(text.len() - stable);
-    for c in text[stable..].chars() {
-        decompose(c, form.compatibility(), |part| chars.push(part));
-    }
-    reorder(&mut chars);
-    if form.composed() {
-        compose_all(&mut chars);
-    }
-    let mut out = String::with_capacity(text.len());
-    out.push_str(&text[..stable]);
-    out.extend(chars);
-    Cow::Owned(out)
+    let mut walk = Walk::new(text, form);
+    walk.run(false);
+    walk.edit.finish()
 }
 
-/// The most marks [`reorder`] sorts by comparing their classes; more are
-/// counted into them.
-const COMPARED: usize = 32;
+/// A pass over a text from one character to the next that its form changes or
+/// that may join the one before it.
+struct Walk<'a> {
+    text: &'a str,
+    form: Form,
+    /// The form of the text's first bytes.
+    edit: scan::Edit<'a>,
+    /// The last characters rewritten, each with its class's rank.
+    parts: Vec<(u32, char)>,
+}
 
-/// Puts the combining marks between starters in canonical order, stably by
-/// combining class. O(n).
-fn reorder(chars: &mut [char]) {
-    let class = |&c: &char| usize::from(props::get(c).canonical_combining_class);
-    for run in chars.split_mut(|c| class(c) == 0) {
-        if run.len() <= COMPARED {
-            run.sort_by_key(class);
-            continue;
-        }
-        let mut starts = [0; 257];
-        for c in &*run {
-            starts[class(c) + 1] += 1;
-        }
-        for index in 1..starts.len() {
-            starts[index] += starts[index - 1];
-        }
-        let marks = run.to_vec();
-        for c in &marks {
-            let slot = &mut starts[class(c)];
-            run[*slot] = *c;
-            *slot += 1;
+impl<'a> Walk<'a> {
+    fn new(text: &'a str, form: Form) -> Walk<'a> {
+        Walk {
+            text,
+            form,
+            edit: scan::Edit::new(text),
+            parts: Vec::new(),
         }
     }
+
+    /// Whether anything changes, the form of the text in `edit` but for what
+    /// follows the last change; or, to `check`, nothing but whether. O(n log k).
+    fn run(&mut self, check: bool) -> bool {
+        let (text, composed) = (self.text, self.form.composed());
+        let acts = scan::Set {
+            pairs: &data::PAIRS[self.form as usize],
+            index: &data::INDEX,
+            words: &data::WORDS[self.form as usize],
+        };
+        let mut acts = scan::Scan::new(text, acts);
+        // The last starter that the form has, where the text has it, and where
+        // its form does when it isn't there as it is; no starter stands for the one
+        // before `start`.
+        let (mut starter, mut start, mut written) = (None, 0, 0);
+        // The rank that the last character ends with, 0 for that starter, and
+        // where it ends.
+        let (mut last, mut end) = (0, usize::MAX);
+        let mut next = 0;
+        while let Some(found) = acts.next(next) {
+            let at = found.start;
+            next = found.end;
+            let fate = Fate(data::BLOCKS[found.place]);
+            let entry = fate.entry();
+            if fate.joins(entry) {
+                if at != end {
+                    // The one before it is a starter that the form keeps.
+                    (last, start, starter) = (0, at, None);
+                }
+                end = next;
+                let rank = fate.rank();
+                let [first, after] = span(entry);
+                if first == after {
+                    let ordered = rank >= last || rank == 0;
+                    let mut composite = None;
+                    if ordered && composed && fate.second() && (last == 0 || last < rank) {
+                        let starter = self.starter(&mut starter, &mut start);
+                        composite = compose(before(starter, rank), self.char(at));
+                    }
+                    if ordered && composite.is_none() {
+                        if rank == 0 {
+                            (starter, start) = (Some(self.char(at)), at);
+                        }
+                        last = rank;
+                        continue;
+                    }
+                    if check {
+                        return true;
+                    }
+                    if let Some(composite) = composite
+                        && last == 0
+                        && starter.is_some_and(|starter| rank >= ends(starter))
+                    {
+                        self.edit.back(start, written);
+                        written = self.edit.copy(start);
+                        self.edit.push(composite);
+                        self.edit.pass(next);
+                        starter = Some(composite);
+                        continue;
+                    }
+                }
+            } else {
+                if check {
+                    return true;
+                }
+                (start, written, end) = (at, self.edit.copy(at), next);
+                if fate.0 == data::HANGUL {
+                    // Marks after them are put in order by themselves.
+                    next = self.syllables(at);
+                    (last, end) = (0, next);
+                    (start, written) = (next, self.edit.copy(next));
+                    continue;
+                }
+                // Its parts are its form, unless what follows joins them.
+                if entry & data::DIFFERS == 0 && (!composed || entry & data::WHOLE != 0) {
+                    self.edit.put(data::PARTS, span(entry));
+                    self.edit.pass(next);
+                    if composed {
+                        starter = parts(entry).chars().next_back();
+                    }
+                    last = tail(entry);
+                    continue;
+                }
+                starter = Some(self.char(at));
+            }
+            if composed {
+                self.starter(&mut starter, &mut start);
+            }
+            next = self.rewrite(start);
+            let form = self.parts.iter().map(|part| part.1);
+            if form.eq(text[start..next].chars()) {
+                continue;
+            }
+            if check {
+                return true;
+            }
+            self.edit.back(start, written);
+            self.edit.copy(start);
+            self.parts.iter().for_each(|part| self.edit.push(part.1));
+            self.edit.pass(next);
+        }
+        self.edit.changed()
+    }
+
+    /// Decomposes the Hangul syllables that the text has one after the other from
+    /// the byte `at` on, and returns where they end. O(syllables).
+    fn syllables(&mut self, mut at: usize) -> usize {
+        // The last bytes of the first jamo of each kind: U+1100 is E1 84 80,
+        // U+1161 is E1 85 A1, and U+11A7 is E1 86 A7.
+        while let Some(&[first @ 0xE0..0xF0, second, third]) =
+            self.text.as_bytes()[at..].first_chunk()
+        {
+            let last = |byte: u8| u32::from(byte & 63);
+            let c = u32::from(first & 15) << 12 | last(second) << 6 | last(third);
+            let index = c.wrapping_sub(S_BASE);
+            if index >= S_COUNT {
+                break;
+            }
+            let [leading, vowel] = [index / N_COUNT, index % N_COUNT / T_COUNT].map(|n| n as u8);
+            self.edit
+                .push_bytes([0xE1, 0x84, 0x80 + leading, 0xE1, 0x85, 0xA1 + vowel]);
+            let trailing = (index % T_COUNT) as u8;
+            if trailing != 0 {
+                let of = 0x27 + trailing;
+                self.edit.push_bytes([0xE1, 0x86 + of / 64, 0x80 + of % 64]);
+            }
+            at += 3;
+        }
+        self.edit.pass(at);
+        at
+    }
+
+    /// The character of the text at the byte `at`. O(1).
+    fn char(&self, at: usize) -> char {
+        self.text[at..].chars().next().unwrap_or_default()
+    }
+
+    /// `starter`, or the character before `start`, if any, which it then is, and
+    /// `start` where it starts. O(1).
+    fn starter(&self, starter: &mut Option<char>, start: &mut usize) -> char {
+        *starter.get_or_insert_with(|| {
+            let before = self.text[..*start].chars().next_back();
+            *start -= before.map_or(0, char::len_utf8);
+            before.unwrap_or_default()
+        })
+    }
+
+    /// Makes `parts` the form of the characters from `start` up to the next that
+    /// joins none before it: decomposed, put in canonical order, and composed.
+    /// Returns where they end. O(m log k) for m characters.
+    fn rewrite(&mut self, start: usize) -> usize {
+        self.parts.clear();
+        let mut chars = self.text[start..].chars();
+        let mut c = chars.next();
+        let mut end = start;
+        while let Some(whole) = c {
+            decompose(whole, self.form.compatibility(), |part| {
+                self.parts.push((Fate::of(part).rank(), part));
+            });
+            end = self.text.len() - chars.as_str().len();
+            let joins = |fate: Fate| fate.joins(fate.entry());
+            c = chars.next().filter(|&c| joins(Fate::of(c)));
+        }
+        for marks in self.parts.split_mut(|part| part.0 == 0) {
+            // Of at most 56 classes, so linear in the marks.
+            marks.sort_by_key(|mark| mark.0);
+        }
+        if self.form.composed() {
+            compose_all(&mut self.parts);
+        }
+        end
+    }
+}
+
+/// The rank of the class that `c`, a starter or a composite, ends with when
+/// canonically decomposed. O(1).
+fn ends(c: char) -> u32 {
+    let entry = Fate::of(c).entry();
+    if entry & data::CANONICAL != 0 {
+        tail(entry)
+    } else {
+        0
+    }
+}
+
+/// What of the starter `c` stands before a mark of `rank` in canonical order.
+/// O(marks of `c`).
+fn before(mut c: char, rank: u32) -> char {
+    while ends(c) > rank
+        && let Some((first, _)) = decompose_once(c)
+    {
+        c = first;
+    }
+    c
 }
 
 /// The canonical composition algorithm (UAX #15, D117) over decomposed,
-/// ordered text, in place. O(n log k) for starters of at most k composites.
-fn compose_all(chars: &mut Vec<char>) {
-    let mut written = 0;
-    // The last starter written, and the combining class of the last character
-    // written: the starter's 0, or that of a mark after it, which blocks
-    // composition with it for a class up to its own.
-    let (mut starter, mut last_class) = (None, 0);
+/// ordered characters with their classes' ranks, in place. O(n log k) for
+/// starters of at most k composites.
+fn compose_all(chars: &mut Vec<(u32, char)>) {
+    // The last starter kept, and the rank of the last character kept: the
+    // starter's 0, or that of a mark after it, which blocks composition with it
+    // for a rank up to its own.
+    let (mut kept, mut starter, mut last) = (0, None, 0);
     for read in 0..chars.len() {
-        let c = chars[read];
-        let class = props::get(c).canonical_combining_class;
-        if let Some(at) = starter.filter(|_| last_class == 0 || last_class < class) {
-            if let Some(composite) = compose(chars[at], c) {
-                chars[at] = composite;
-                continue;
-            }
+        let (rank, c) = chars[read];
+        if let Some(at) = starter.filter(|_| last == 0 || last < rank)
+            && let Some(composite) = compose(chars[at as usize].1, c)
+        {
+            chars[at as usize].1 = composite;
+            continue;
         }
-        if class == 0 {
-            starter = Some(written);
+        if rank == 0 {
+            starter = Some(kept as u32);
         }
-        last_class = class;
-        chars[written] = c;
-        written += 1;
+        last = rank;
+        chars[kept] = (rank, c);
+        kept += 1;
     }
-    chars.truncate(written);
+    chars.truncate(kept);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::unicode::props;
+
+    const FORMS: [Form; 4] = [Form::Nfc, Form::Nfd, Form::Nfkc, Form::Nfkd];
+
+    /// UAX #15's algorithm as it states it, over the whole text: decomposed,
+    /// each pair of marks out of order exchanged, and each character composed
+    /// with the last starter unless blocked. O(n²).
+    fn model(text: &str, form: Form) -> String {
+        let class = |c: char| props::get(c).canonical_combining_class;
+        let mut chars = Vec::new();
+        for c in text.chars() {
+            decompose(c, form.compatibility(), |part| chars.push(part));
+        }
+        for end in 1..chars.len() {
+            for at in (0..end).rev() {
+                let (before, own) = (class(chars[at]), class(chars[at + 1]));
+                if own == 0 || before <= own {
+                    break;
+                }
+                chars.swap(at, at + 1);
+            }
+        }
+        let mut out: Vec<char> = Vec::new();
+        for c in chars {
+            let starter = out.iter().rposition(|&kept| class(kept) == 0);
+            let composite = starter.filter(|_| form.composed()).and_then(|at| {
+                let mut between = out[at + 1..].iter().map(|&kept| class(kept));
+                let blocked = between.any(|kept| kept >= class(c));
+                compose(out[at], c)
+                    .filter(|_| !blocked)
+                    .map(|whole| (at, whole))
+            });
+            match composite {
+                Some((at, whole)) => out[at] = whole,
+                None => out.push(c),
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    #[track_caller]
+    fn check(text: &str) {
+        for form in FORMS {
+            let (found, expected) = (normalize(text, form), model(text, form));
+            assert_eq!(found, expected, "{form:?} of {text:?}");
+            let same = matches!(found, Cow::Borrowed(_));
+            assert_eq!(same, expected == text, "{form:?} of {text:?} borrowed");
+            assert_eq!(is_normalized(text, form), same, "{form:?} of {text:?}");
+        }
+    }
+
+    #[test]
+    fn each_form_is_what_the_rules_give() {
+        let every: Vec<char> = ('\0'..=char::MAX).collect();
+        let acts = |c: &char| {
+            FORMS
+                .iter()
+                .any(|&form| model(&c.to_string(), form) != c.to_string())
+        };
+        let own: Vec<char> = every.iter().copied().filter(acts).collect();
+        let marks = |c: &char| props::get(*c).canonical_combining_class != 0;
+        let marks: Vec<char> = every.iter().copied().filter(marks).collect();
+        // The second characters of composites, and the first with them.
+        let pairs = data::COMPOSITES.iter();
+        let seconds: Vec<char> = pairs.flat_map(|pair| [pair.0, pair.1]).collect();
+        let jamo: Vec<char> = ('\u{1100}'..'\u{1200}')
+            .chain('\u{AC00}'..'\u{AC40}')
+            .collect();
+        let plain: Vec<char> = "ae σн 中ا\u{915}\u{1F600}".chars().collect();
+        let kept = every.iter().filter(|c| !acts(c));
+        check(&kept.collect::<String>());
+        for c in &own {
+            check(&c.to_string());
+            check(&format!("a{c}\u{323}\u{301}"));
+        }
+        let mut state = 1u32;
+        let mut random = |n: usize| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (state >> 16) as usize % n
+        };
+        for _ in 0..100_000 {
+            let text: String = (0..1 + random(9))
+                .map(|_| {
+                    let of = [&own, &marks, &seconds, &seconds, &jamo, &plain][random(6)];
+                    let c = of[random(of.len())];
+                    // Now and then after a stretch that each form keeps.
+                    let stretch = random(24).checked_sub(20).map_or(0, |of| 9 * of);
+                    format!("{}{c}", &"plain text of 1, 2 or 3 steps"[..stretch])
+                })
+                .collect();
+            check(&text);
+        }
+    }
 
     fn decomposed(c: char, compatibility: bool) -> String {
         let mut out = String::new();
@@ -389,10 +663,12 @@ mod tests {
         assert!(matches!(normalize("é", Form::Nfc), Cow::Borrowed(_)));
         assert!(matches!(normalize("é", Form::Nfd), Cow::Owned(_)));
         assert_eq!(normalize("abc e\u{301}", Form::Nfc), "abc é");
-        assert_eq!(quick_check("é", Form::Nfc), QuickCheck::Yes);
-        assert_eq!(quick_check("e\u{301}", Form::Nfc), QuickCheck::Maybe);
-        assert_eq!(quick_check("é", Form::Nfd), QuickCheck::No);
-        assert_eq!(quick_check("a\u{323}\u{307}", Form::Nfd), QuickCheck::Yes);
-        assert_eq!(quick_check("a\u{307}\u{323}", Form::Nfd), QuickCheck::No);
+        assert!(is_normalized("é", Form::Nfc) && !is_normalized("é", Form::Nfd));
+        assert!(!is_normalized("e\u{301}", Form::Nfc));
+        // A mark that composes with others is in the form after a letter it
+        // composes with not.
+        assert!(is_normalized("q\u{301}", Form::Nfc));
+        assert!(is_normalized("a\u{323}\u{307}", Form::Nfd));
+        assert!(!is_normalized("a\u{307}\u{323}", Form::Nfd));
     }
 }

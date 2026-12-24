@@ -600,6 +600,6 @@ pub fn generate(
     writeln!(out, "/// The ISO 15924 code of each script, by variant.").unwrap();
     trie::array(&mut out, "SCRIPT_CODES", "[u8; 4]", &codes);
 
-    trie::build(&per_point).write(&mut out, "the property records");
+    trie::build(&per_point, 8).write(&mut out, "the property records");
     Ok(out)
 }
