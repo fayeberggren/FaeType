@@ -188,7 +188,8 @@ fn change(edit: &mut Edit, letters: u8, [at, end]: [usize; 2], c: u32, to: i32) 
 /// Has `edit` change the letters of two bytes of its `text` that become others of two,
 /// from the byte `at` to the first other character, and returns where it ends: in most
 /// alphabets they follow one another, with single spaces or signs between the words.
-/// Kept apart, since [`map_marked`] has too few registers for it. O(bytes).
+/// Kept apart: within [`map_marked`] it costs Cyrillic text to uppercase 8 % more
+/// instructions. O(bytes).
 #[inline(never)]
 fn change_pairs(edit: &mut Edit, text: &[u8], mut at: usize, kind: Kind) -> usize {
     loop {
