@@ -28,7 +28,7 @@ pub struct Automaton {
 
 /// What an automaton says of the place before a character, and its state behind that.
 #[derive(Clone, Copy)]
-pub struct Cell(u16);
+pub struct Cell(u32);
 
 /// UAX #29's grapheme clusters, words, and sentences.
 pub const GRAPHEMES: Automaton = Automaton {
@@ -68,7 +68,8 @@ impl Automaton {
     #[inline(always)]
     pub fn step(self, cell: Cell, class: Option<Class>) -> Cell {
         let column = class.map_or(data::END, |class| self.columns[usize::from(class.0)]);
-        Cell(data::CELLS[usize::from(cell.0 & data::STATE) + usize::from(column)])
+        // `|` and not `+`: a place in one register, whichever the compiler has at hand.
+        Cell(data::CELLS[(cell.0 & data::STATE | u32::from(column)) as usize].into())
     }
 
     /// The boundaries in `text`, of which some are held if it `HOLDS`. O(1); iterating is
@@ -134,10 +135,11 @@ impl<const HOLDS: bool> Iterator for Boundaries<'_, HOLDS> {
             self.cell = self.automaton.step(self.cell, class);
             let answers = self.cell.answers();
             debug_assert!(HOLDS || answers & (HOLD | HELD) == 0);
-            match answers & (BREAK | HOLD | HELD) {
-                0 => continue,
-                only if !HOLDS || only == BREAK => return Some(self.here()),
-                _ => {}
+            if answers & (BREAK | HOLD | HELD) == 0 {
+                continue;
+            }
+            if !HOLDS || answers & (HOLD | HELD) == 0 {
+                return Some(self.here());
             }
             let offset = self.held;
             if answers & HOLD != 0 {

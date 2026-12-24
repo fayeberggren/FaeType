@@ -14,25 +14,25 @@ pub const HELD: u8 = 16;
 /// SB5).
 pub const MARK: u8 = 32;
 /// The bits of a cell that say where the row of its state starts.
-pub(super) const STATE: u16 = 16320;
+pub(super) const STATE: u32 = 16320;
 /// The column of the text's end.
 pub(super) const END: u8 = 63;
 
 /// The cell at the text's start for the rules `GRAPHEME`.
-pub(super) const GRAPHEME: u16 = 0;
+pub(super) const GRAPHEME: u32 = 0;
 
 /// The cell at the text's start for the rules `WORD`.
-pub(super) const WORD: u16 = 896;
+pub(super) const WORD: u32 = 896;
 
 /// The cell at the text's start for the rules `SENTENCE`.
-pub(super) const SENTENCE: u16 = 2560;
+pub(super) const SENTENCE: u32 = 2560;
 
 /// The cell at the text's start for the rules `LINE`.
-pub(super) const LINE: u16 = 3328;
+pub(super) const LINE: u32 = 3328;
 
 /// A row for each state of each set of rules, with a cell for each column of the set
 /// in `props`, and the last for the text's end.
-pub(crate) static CELLS: [u16; 16576] = [
+pub(crate) static CELLS: [u16; 16384] = [
 65, 65, 129, 193, 257, 193, 321, 193, 193, 385, 449, 513, 577, 385, 193, 193, 513, 577, 641, 0, 0,
 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65, 65, 129, 193, 257, 193, 321, 193, 193, 385, 449, 513, 577, 385,
@@ -835,11 +835,6 @@ pub(crate) static CELLS: [u16; 16576] = [
 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+0, 0, 0,
 ];
 

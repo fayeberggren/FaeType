@@ -252,7 +252,7 @@ pub const HELD: u8 = {HELD};
 /// SB5).
 pub const MARK: u8 = {MARK};
 /// The bits of a cell that say where the row of its state starts.
-pub(super) const STATE: u16 = {STATE};
+pub(super) const STATE: u32 = {STATE};
 /// The column of the text's end.
 pub(super) const END: u8 = {END};
 
@@ -296,7 +296,7 @@ pub(super) const END: u8 = {END};
         trie::item(
             &mut out,
             &doc,
-            &format!("pub(super) const {table}: u16 = {start};"),
+            &format!("pub(super) const {table}: u32 = {start};"),
         );
         for state in 0..rows.len() {
             table_cells.extend(classes.iter().map(|class| start as u16 + class[state]));
@@ -305,8 +305,7 @@ pub(super) const END: u8 = {END};
     if table_cells.len() > STATE + WIDTH {
         return Err(format!("{} states", table_cells.len() / WIDTH));
     }
-    // No column of any byte lies past the end.
-    table_cells.resize(STATE + 256, 0);
+    table_cells.resize(STATE + WIDTH, 0);
     let doc = "A row for each state of each set of rules, with a cell for each column of the set\n\
         in `props`, and the last for the text's end.";
     trie::array(&mut out, doc, "CELLS", "u16", &table_cells);
