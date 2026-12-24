@@ -1,12 +1,12 @@
 //! `glyf`, `loca`, and `gvar` of outlines (OpenType 1.9, the chapters of
 //! those names): simple glyphs without instructions, and their variations.
 
+use std::array::from_fn;
 use std::collections::{BTreeMap, HashMap};
 
 use super::quadratics::Fit;
-use super::shape::{Grid, Shape, Verb};
+use super::shape::{Shape, Verb};
 use super::variations::{Region, Regions};
-use crate::outline::Point;
 use crate::tables::Result;
 use crate::tables::glyf::Packed;
 
@@ -47,106 +47,80 @@ impl Contours {
 
     /// The contours of `shape`, in the direction `glyf` fills, its cubic
     /// curves as quadratic ones within `tolerance`, at the default location
-    /// and where any one region applies whole; and whether any had to be made
-    /// anew. `None` where they do not fit `glyf`. The fits' [`WORK`] and that of
-    /// the layers join `work`. O(as for [`Fit::fit`] of each curve and
-    /// [`Grid::next`] of each layer).
+    /// and at each region's peak; and whether any had to be made anew. `None`
+    /// where they do not fit `glyf`. The fits'
+    /// [`WORK`] and that of the layers join `work`. O(as for [`Fit::fit`] of each curve
+    /// and [`Shape::rise`] of all points).
     pub fn new(shape: &Shape, tolerance: f64, work: &mut u64) -> Option<(Contours, bool)> {
-        let count = shape.layers.len();
-        let points: Vec<_> = (0..count)
-            .map(|layer| shape.points(layer, shape.count()))
-            .collect();
-        let mut layers: Vec<Vec<[f64; 2]>> = vec![Vec::new(); count];
-        let (mut on, mut ends) = (Vec::new(), Vec::new());
+        let mut contours = Contours {
+            layers: vec![Vec::new(); shape.layers.len()],
+            ..Contours::default()
+        };
         let mut redrawn = false;
-        let mut fit = Fit::default();
-        let mut at = 0;
-        for contour in shape.verbs.chunk_by(|_, next| *next != Verb::Move) {
-            let mut curves = vec![[[0.0; 2]; 4]; count];
-            for verb in contour {
-                let range = at..at + verb.points();
-                at = range.end;
+        let mut peaks = Vec::new();
+        let mut layers: Vec<Vec<[f64; 2]>> = vec![Vec::new(); shape.layers.len()];
+        let mut on = Vec::new();
+        let (mut curves, mut fit) = (Vec::new(), Fit::default());
+        for (verbs, range) in shape.contours() {
+            shape.read(range, &mut peaks, work)?;
+            shape.rise(&mut peaks, work);
+            layers.iter_mut().for_each(Vec::clear);
+            on.clear();
+            let mut at = 0;
+            for verb in verbs {
+                let start = at;
+                at += verb.points();
                 if *verb == Verb::Cubic {
-                    for (curve, points) in curves.iter_mut().zip(&points) {
-                        for (to, point) in curve[1..].iter_mut().zip(&points[range.clone()]) {
-                            *to = point.map(f64::from);
-                        }
-                    }
-                    // Where a region applies, its part joins the outline.
-                    let mut places = curves.clone();
-                    for place in 1..count {
-                        for point in 0..4 {
-                            for axis in 0..2 {
-                                places[place][point][axis] += places[0][point][axis];
-                            }
-                        }
-                    }
+                    let curve = |points: &Vec<[f64; 2]>| from_fn(|by| points[start - 1 + by]);
+                    curves.clear();
+                    curves.extend(peaks.iter().map(curve));
                     let mut spent = 0;
-                    let controls = fit.fit(&places, tolerance, &mut spent);
+                    let controls = fit.fit(&curves, tolerance, &mut spent);
                     *work += WORK * spent as u64;
-                    let length = controls.len() / count;
-                    redrawn |= length > 1;
-                    on.extend((0..length).map(|_| false));
-                    let (default, varied) = controls.split_at(length);
-                    layers[0].extend(default);
-                    for (layer, controls) in layers[1..].iter_mut().zip(varied.chunks_exact(length))
-                    {
-                        let pairs = controls.iter().zip(default);
-                        layer.extend(pairs.map(|(a, b)| [a[0] - b[0], a[1] - b[1]]));
+                    let count = controls.len() / curves.len();
+                    redrawn |= count > 1;
+                    on.extend((0..count).map(|_| false));
+                    for (layer, controls) in layers.iter_mut().zip(controls.chunks_exact(count)) {
+                        layer.extend(controls);
                     }
                 }
                 // Its control point of a quadratic one, and its last point.
                 let kept = if *verb == Verb::Quad { 2 } else { 1 };
-                for (layer, points) in layers.iter_mut().zip(&points) {
-                    layer.extend(points[range.end - kept..range.end].iter().map(double));
+                for (layer, points) in layers.iter_mut().zip(&peaks) {
+                    layer.extend(&points[at - kept..at]);
                 }
                 on.extend((1..kept).map(|_| false).chain([true]));
-                for (curve, layer) in curves.iter_mut().zip(&layers) {
-                    curve[0] = layer[layer.len() - 1];
-                }
             }
-            ends.push(on.len());
-            // At most every other point is left out for the two beside it.
-            if on.len() > 2 * MAX_POINTS {
+            contours.push(&shape.wholes(&layers, 1.0), &on);
+            if contours.on.len() > MAX_POINTS {
                 return None;
             }
         }
-        let mut on_grid = Grid::new(shape);
-        let (mut whole_layers, mut regions) = (Vec::new(), Vec::new());
-        for (layer, points) in layers.into_iter().enumerate() {
-            if let Some(whole) = on_grid.next(points, work) {
-                whole_layers.push(whole);
-                regions.extend(layer.checked_sub(1).map(|at| shape.regions[at]));
-            }
-        }
-        let layers = whole_layers;
-        let mut contours = Contours {
-            layers: vec![Vec::new(); layers.len()],
-            regions,
-            ..Contours::default()
-        };
-        let mut start = 0;
-        for end in ends {
-            contours.push(&layers, &on, start..end);
-            start = end;
-        }
-        let fits = contours.on.len() <= MAX_POINTS
-            && contours.ends.len() <= MAX_CONTOURS
+        let moves = |layer: &Vec<[i32; 2]>| layer.iter().any(|by| *by != [0; 2]);
+        let own = shape.regions.iter().zip(&contours.layers[1..]);
+        contours.regions = own
+            .filter(|(_, layer)| moves(layer))
+            .map(|(id, _)| *id)
+            .collect();
+        let mut first = true;
+        contours
+            .layers
+            .retain(|layer| std::mem::take(&mut first) || moves(layer));
+        let fits = contours.ends.len() <= MAX_CONTOURS
             && contours.regions.len() <= MAX_TUPLES
             && (contours.layers.iter().flatten().flatten())
                 .all(|&value| i16::try_from(value).is_ok());
         fits.then_some((contours, redrawn))
     }
 
-    /// Appends the contour of `layers`' points at `range`, `on` the curve or
-    /// off it, turned round, without the points that change nothing: one that
-    /// lies where the one before it does, and one on the curve that the two
-    /// off it imply. O(p × l) for p points in l layers.
-    fn push(&mut self, layers: &[Vec<[i32; 2]>], on: &[bool], range: std::ops::Range<usize>) {
-        let start = range.start;
+    /// Appends the contour of `layers`' points, `on` the curve or off it, turned
+    /// round, without the points that change nothing: one that lies where the one
+    /// before it does, and one on the curve that the two off it imply. O(p × l) for
+    /// p points in l layers.
+    fn push(&mut self, layers: &[Vec<[i32; 2]>], on: &[bool]) {
         // From its first point round to that again, which goes unless it is
         // the only one.
-        let mut points: Vec<usize> = [start].into_iter().chain(range.rev()).collect();
+        let mut points: Vec<usize> = [0].into_iter().chain((0..on.len()).rev()).collect();
         let same = |a: usize, b: usize| layers.iter().all(|layer| layer[a] == layer[b]);
         points.dedup_by(|b, a| on[*a] && on[*b] && same(*a, *b));
         if points.len() > 1 && same(points[0], points[points.len() - 1]) {
@@ -226,10 +200,6 @@ impl Contours {
         glyf.resize(glyf.len().next_multiple_of(2), 0);
         Ok(())
     }
-}
-
-fn double(point: &Point) -> [f64; 2] {
-    point.map(f64::from)
 }
 
 /// Whether the point of a smooth curve between control points at `a` and `b`
@@ -463,6 +433,7 @@ fn pack(out: &mut Vec<u8>, deltas: &[i32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::outline::Point;
 
     /// The contours of `verbs` through `layers`, the regions numbered from 0.
     fn contours(verbs: &[Verb], layers: Vec<Vec<Point>>) -> Contours {

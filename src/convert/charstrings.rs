@@ -98,10 +98,8 @@ impl Drawing {
         // How many layers move the first point alone, and so take part.
         let mut on_grid = Grid::new(shape);
         let first = |layer: &usize| {
-            let point = shape.points(*layer, shape.count().min(1));
-            let place = point
-                .iter()
-                .map(|point| point.map(|value| f64::from(value) * scale));
+            let point = shape.points(*layer, 0..shape.count().min(1));
+            let place = point.map(|point| point.map(|value| f64::from(value) * scale));
             on_grid.next(place.collect(), work).is_some()
         };
         let least = (0..shape.layers.len()).filter(first).count();
@@ -109,7 +107,8 @@ impl Drawing {
         let mut layers: Vec<Vec<[i32; 2]>> = Vec::new();
         let mut regions = Vec::new();
         for layer in 0..shape.layers.len() {
-            let points = raised(&shape.verbs, &shape.points(layer, shape.count()), scale);
+            let points: Vec<Point> = shape.points(layer, 0..shape.count()).collect();
+            let points = raised(&shape.verbs, &points, scale);
             let Some(mut steps) = on_grid.next(points, work) else {
                 continue;
             };

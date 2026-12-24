@@ -3,6 +3,7 @@
 //! metrics.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use super::layers::{self, Contours, Layers, POINTS};
 use super::variations::{Regions, axis};
@@ -19,9 +20,20 @@ use crate::tables::metrics::{Head, Header, Metrics, Vorg, glyph_count};
 use crate::tables::var::{self, Fvar, Store};
 use crate::tables::{Error, Result, Tag};
 
+/// The most points that a contour which varies may have in all of its layers.
+const VARIED: usize = 1 << 20;
+
+/// The work in parts of a unit, as [`POINTS`] has them, measured: of a point in a
+/// layer, to read it and to place it, of a point in a share of another layer, and
+/// of such a share beside its points.
+const READ: usize = 10;
+const PLACED: usize = 16;
+const SHARED: usize = 1;
+const SHARE: usize = 4;
+
 /// The parts of a layer, as [`Grid::next`] adds them, that its points take
 /// themselves with all that is done to each, measured.
-const PLACED: usize = 32;
+const GRIDDED: usize = 32;
 
 /// The work of a glyph beside that on its outline, measured: an empty one takes
 /// 3.000 to 6.000 instructions.
@@ -83,20 +95,19 @@ pub struct Shape {
 }
 
 impl Shape {
-    /// The first `count` points of the verbs in `layer`, none farther from the
-    /// origin than a face's may lie. O(count).
-    pub fn points(&self, layer: usize, count: usize) -> Vec<Point> {
+    /// The points of the verbs at `range` in `layer`, none farther from the origin
+    /// than a face's may lie. O(p) for p points.
+    pub fn points(&self, layer: usize, range: Range<usize>) -> impl Iterator<Item = Point> {
         let points = &self.layers[layer];
         let limit = limit(MAX_UNITS);
-        let near = |point: Point| point.map(|value| value.clamp(-limit, limit));
-        if self.halves.is_empty() {
-            return points[..count].iter().copied().map(near).collect();
-        }
-        let halves = self.halves[..count].iter().map(|&[a, b]| {
-            let [a, b] = [a, b].map(|number| points[number as usize]);
-            near([(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5])
-        });
-        halves.collect()
+        let point = move |at: usize| match self.halves.get(at) {
+            None => points[at],
+            Some(halves) => {
+                let [a, b] = halves.map(|number| points[number as usize]);
+                [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]
+            }
+        };
+        range.map(move |at| point(at).map(|value| value.clamp(-limit, limit)))
     }
 
     /// The points of its verbs. O(1).
@@ -108,18 +119,102 @@ impl Shape {
         }
     }
 
+    /// Each of its contours, with the range of its points.
+    pub fn contours(&self) -> impl Iterator<Item = (&[Verb], Range<usize>)> {
+        let mut end = 0;
+        (self.verbs.chunk_by(|_, next| *next != Verb::Move)).map(move |verbs| {
+            let start = end;
+            end += verbs.iter().map(|verb| verb.points()).sum::<usize>();
+            (verbs, start..end)
+        })
+    }
+
+    /// Has in `layers` the points at `range` of every layer. `None` where they vary,
+    /// and are more than [`VARIED`] in all layers. The work joins `work`. O(p × l) for
+    /// p points in l layers.
+    pub fn read(
+        &self,
+        range: Range<usize>,
+        layers: &mut Vec<Vec<[f64; 2]>>,
+        work: &mut u64,
+    ) -> Option<()> {
+        let count = range.len() * self.layers.len();
+        if self.layers.len() > 1 && count > VARIED {
+            return None;
+        }
+        *work += (READ * count) as u64 / POINTS;
+        layers.resize_with(self.layers.len(), Vec::new);
+        for (layer, points) in layers.iter_mut().enumerate() {
+            let own = self.points(layer, range.clone());
+            points.clear();
+            points.extend(own.map(|point| point.map(f64::from)));
+        }
+        Some(())
+    }
+
+    /// Has the points in `layers`, as [`Shape::read`] has them, where they are at
+    /// the peak of each layer's region, where the default ones and its shares of
+    /// others apply too. The work, with that of [`Shape::wholes`], joins `work`.
+    /// O(p × (l + s)) for p points in l layers with s shares.
+    pub fn rise(&self, layers: &mut [Vec<[f64; 2]>], work: &mut u64) {
+        let count = layers[0].len();
+        let shares = self.shares.iter().map(Vec::len).sum::<usize>();
+        let places = count * (PLACED * layers.len() + SHARED * shares);
+        *work += (places + SHARE * shares) as u64 / POINTS;
+        for layer in (1..layers.len()).rev() {
+            let (before, own) = layers.split_at_mut(layer);
+            for (place, share) in self.before(layer) {
+                let before = before[place].as_flattened();
+                for (own, other) in own[0].as_flattened_mut().iter_mut().zip(before) {
+                    *own += other * share;
+                }
+            }
+        }
+    }
+
+    /// Points that lie at `peaks`, as [`Shape::rise`] has them, on a grid of
+    /// `scale` places to the unit: the default ones on the nearest, and each
+    /// region's part takes those at its peak, where the ones before it apply as far
+    /// as they do, to the nearest as well. So a point is off by half a place at each
+    /// peak, however many regions have a part there, and by no more between two.
+    /// O(p × (l + s)) as there.
+    pub fn wholes(&self, peaks: &[Vec<[f64; 2]>], scale: f64) -> Vec<Vec<[i32; 2]>> {
+        let mut wholes: Vec<Vec<[i32; 2]>> = Vec::with_capacity(peaks.len());
+        let mut left = Vec::new();
+        for (layer, peaks) in peaks.iter().enumerate() {
+            left.clear();
+            left.extend(peaks.iter().map(|point| point.map(|value| value * scale)));
+            for (place, share) in self.before(layer) {
+                let before = wholes[place].as_flattened();
+                for (left, other) in left.as_flattened_mut().iter_mut().zip(before) {
+                    *left -= f64::from(*other) * share;
+                }
+            }
+            // Halves upward, as `tables::round` has them.
+            let whole = |left: &[f64; 2]| left.map(|value| (value + 0.5).floor() as i32);
+            wholes.push(left.iter().map(whole).collect());
+        }
+        wholes
+    }
+
+    /// The layers before `layer` that apply at its region's peak, and how far, the
+    /// default one last.
+    fn before(&self, layer: usize) -> impl Iterator<Item = (usize, f64)> {
+        let shares = layer.checked_sub(1).map(|region| &self.shares[region]);
+        let default = shares.map(|_| (0, 1.0));
+        let shares = shares.into_iter().flatten();
+        let shares = shares.map(|&(place, share)| (place + 1, f64::from(share)));
+        shares.chain(default)
+    }
+
     /// Its outline at the default location, or, for a `layer` after that,
     /// where the layer's region alone applies, whole. O(p) for p points.
     fn commands(&self, layer: usize) -> Vec<Command> {
-        let [default, moved] = [0, layer].map(|layer| self.points(layer, self.count()));
-        let mut points = default.iter().zip(&moved);
+        let [mut default, mut moved] = [0, layer].map(|layer| self.points(layer, 0..self.count()));
         let mut next = || {
-            let (from, by) = points.next().expect("a point for each verb");
-            if layer == 0 {
-                *from
-            } else {
-                [from[0] + by[0], from[1] + by[1]]
-            }
+            let from = default.next().expect("a point for each verb");
+            let moves = (layer > 0).then(|| moved.next()).flatten();
+            moves.map_or(from, |by| [from[0] + by[0], from[1] + by[1]])
         };
         (self.verbs.iter())
             .map(|verb| match verb {
@@ -169,7 +264,7 @@ impl<'a> Grid<'a> {
         let parted = |&(place, _): &(usize, f32)| !self.left[place].is_empty();
         // What those before leave at this one's peak.
         let mut due: Vec<Point> = vec![[0.0; 2]; places.len()];
-        let mut parts = PLACED;
+        let mut parts = GRIDDED;
         for (place, share) in before.chain(default).filter(parted) {
             parts += 1;
             let due = due.as_flattened_mut().iter_mut();
@@ -671,6 +766,59 @@ pub mod tests {
     #[test]
     fn each_peak_makes_good_what_the_others_left() {
         // Each part is 0,4 units, which alone rounds to nothing; at the peak
+        // of the last but one, all three before it apply.
+        let layers = [[10.4, -10.4], [0.4, 0.4], [0.4, -0.4], [0.4; 2], [0.0; 2]];
+        let shape = Shape {
+            verbs: vec![Verb::Move],
+            layers: layers.map(|by| vec![by]).to_vec(),
+            regions: vec![7, 8, 9, 10],
+            shares: vec![vec![], vec![], vec![(0, 1.0), (1, 0.5)], vec![]],
+            ..Shape::default()
+        };
+        let mut peaks = Vec::new();
+        shape.read(0..1, &mut peaks, &mut 0).unwrap();
+        shape.rise(&mut peaks, &mut 0);
+        let expected = [
+            [10.4, -10.4],
+            [10.8, -10.0],
+            [10.8, -10.8],
+            [11.4, -9.8],
+            [10.4, -10.4],
+        ];
+        for (peak, [a, b]) in peaks.iter().zip(expected) {
+            let [x, y] = peak[0];
+            assert!((x - a).abs() < 1e-5 && (y - b).abs() < 1e-5, "{peaks:?}");
+        }
+        let wholes = shape.wholes(&peaks, 1.0);
+        assert_eq!(
+            wholes,
+            [[[10, -10]], [[1, 0]], [[1, -1]], [[0, 1]], [[0, 0]]]
+        );
+    }
+
+    #[test]
+    fn shares_take_work_and_what_varies_has_a_limit() {
+        let mut shape = Shape {
+            layers: vec![vec![[1.0; 2]; 9]; 3],
+            regions: vec![7, 8],
+            shares: vec![vec![], vec![(0, 1.0); 800]],
+            ..Shape::default()
+        };
+        let (mut peaks, mut work) = (Vec::new(), 0);
+        assert!(shape.read(0..1, &mut peaks, &mut work).is_some());
+        assert!(work < 10, "{work}");
+        shape.rise(&mut peaks, &mut work);
+        assert!((500..600).contains(&work), "{work}");
+        shape.layers = vec![vec![[1.0; 2]; VARIED / 2]; 3];
+        assert_eq!(shape.read(0..VARIED / 2, &mut peaks, &mut 0), None);
+        shape.layers.truncate(1);
+        shape.shares.clear();
+        assert!(shape.read(0..VARIED / 2, &mut peaks, &mut 0).is_some());
+    }
+
+    #[test]
+    fn a_grid_makes_good_what_the_others_left() {
+        // Each part is 0,4 units, which alone rounds to nothing; at the peak
         // of the last, all three before it apply.
         let shape = Shape {
             regions: vec![7, 8, 9],
@@ -813,11 +961,11 @@ pub mod tests {
         let count = one.count();
         assert_eq!((two.count(), two.regions.len()), (2 * count, 2));
         for layer in 0..3 {
-            let points = one.points(layer, count);
+            let points: Vec<Point> = one.points(layer, 0..count).collect();
             let [x, y] = if layer == 0 { [10.0, 20.0] } else { [0.0; 2] };
             let mut parts: Vec<Point> = points.iter().map(|at| [at[0] + x, at[1] + y]).collect();
             parts.extend(points.iter().map(|at| at.map(|value| value / 2.0)));
-            assert_eq!(two.points(layer, 2 * count), parts);
+            assert!(two.points(layer, 0..2 * count).eq(parts));
         }
     }
 
