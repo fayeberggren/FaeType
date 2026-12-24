@@ -2043,6 +2043,43 @@ fn a_filter_s_inputs_count_each_time_it_compiles() {
 }
 
 #[test]
+fn the_points_of_shapes_count_among_what_a_picture_compiles_to() {
+    // A saw of 4.000 points inside the picture, 32 kB each time it fills,
+    // beside 1.350 filters of 3.000 inputs, 16 bytes each, out of sight:
+    // these leave some 2 MB of the 64 MiB.
+    let saw: String = (0..4000)
+        .map(|i| format!("L{} {}", 0.1 + 0.01 * f64::from(i % 2), 5e-5 * f64::from(i)))
+        .collect();
+    let nodes = "<feMergeNode/>".repeat(3000);
+    let filtered = r##"<rect width="1" height="1" filter="url(#f)"/>"##.repeat(1350);
+    let limits = Limits {
+        instances: u64::MAX,
+        segments: u64::MAX,
+        ..Limits::DEFAULT
+    };
+    let area = Raster {
+        x: 0,
+        y: 0,
+        width: 20,
+        height: 20,
+    };
+    let drawn = |saws: usize| {
+        let svg = doc(&format!(
+            r##"<filter id="f" filterUnits="userSpaceOnUse" x="50" y="50" width="9" height="9">
+                  <feMerge>{nodes}</feMerge></filter>
+                <defs><path id="a" d="M0 0{saw}H0"/></defs>{filtered}{}"##,
+            r##"<use href="#a"/>"##.repeat(saws)
+        ));
+        let document = SvgDocument::parse(svg.as_bytes(), &limits).unwrap();
+        // A part of the document at 2.000 px, whose work limit is far off.
+        let picture = document.render(&[100.0, 0.0, 0.0, 100.0, 0.0, 0.0], area);
+        picture.map(|_| ())
+    };
+    assert_eq!(drawn(20), Ok(()));
+    assert_eq!(drawn(100), Err(Error::Limit("compiled size")));
+}
+
+#[test]
 fn decodes_images_larger_than_the_picture_within_its_memory() {
     // A 2.560 × 2.560 photo draws at 16 px, though its pixels outnumber
     // the pixel operations the picture may take at that size.
