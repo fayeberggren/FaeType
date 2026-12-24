@@ -3131,9 +3131,10 @@ pixels. One that does not fit even then is left out alone.
 
 - What the images and the rest of the picture take is known before any of them
   draws. Where it passes the memory or the pixel operations, the picture compiles
-  again, up to four times, and no image may then have more than a quarter of the
-  pixels that the largest had. So the large ones shrink, and small ones stay
-  sharp.
+  again, up to four times, and no image may then have more than a third of the
+  pixels that the largest had. So the largest draws from half as many pixels along
+  each axis, a quarter of them and those that rounding up adds, and small ones
+  stay sharp.
 - What the compilations that failed took counts apart from the picture's, up to
   as much again. Past that the picture draws nothing.
 - How much of an image shows is not known the first time that an SVG glyph

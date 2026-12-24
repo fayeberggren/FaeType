@@ -2223,7 +2223,7 @@ fn draws_turned_filtered_elements_longer_than_an_image_from_fewer_pixels() {
 fn draws_turned_filtered_elements_past_the_work_from_fewer_pixels() {
     // The picture may take 1,98 × 10⁷ pixel operations. Each offset takes five
     // for each of 20.000 pixels.
-    let drawn = |offsets: usize, fills: &[&str]| {
+    let document = |offsets: usize, fills: &[&str]| {
         let offsets = r#"<feOffset dx=".5"/><feOffset dx="-.5"/>"#.repeat(offsets / 2);
         let rects: String = fills
             .iter()
@@ -2236,12 +2236,28 @@ fn draws_turned_filtered_elements_past_the_work_from_fewer_pixels() {
             .collect();
         let svg =
             format!(r##"<filter id="f" x="-1" y="-1" width="3" height="3">{offsets}</filter>"##);
-        at(&draw(&doc(&(svg + &rects)), 100, 100), 50, 50)
+        doc(&(svg + &rects))
     };
-    assert_eq!(drawn(600, &[r##"fill="#083""##]), [0, 136, 51, 254]);
+    let drawn = |offsets, fills: &[&str]| at(&draw(&document(offsets, fills), 100, 100), 50, 50);
+    let green = r##"fill="#083""##;
+    assert_eq!(drawn(600, &[green]), [0, 136, 51, 254]);
+    // Where half of the pixels along each axis are few enough, it draws from
+    // those: a quarter would take less than 5 × 10⁶.
+    let svg = document(300, &[green]);
+    let area = Raster {
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 100,
+    };
+    let document = SvgDocument::parse(svg.as_bytes(), &Limits::DEFAULT).unwrap();
+    let work = document
+        .picture_work(&crate::paint::IDENTITY, area)
+        .unwrap();
+    assert!(work > 10_000_000, "{work}");
     // The first alone would leave too little for the others.
     let light = r##"fill="#fff" fill-opacity=".5""##;
-    let [r, g, b, a] = drawn(180, &[r##"fill="#083""##, light, light]);
+    let [r, g, b, a] = drawn(180, &[green, light, light]);
     assert!(a >= 254 && r.abs_diff(191) <= 1 && g.abs_diff(225) <= 1 && b.abs_diff(204) <= 1);
 }
 

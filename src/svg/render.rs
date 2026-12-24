@@ -232,11 +232,12 @@ pub(super) struct Compiler<'a> {
 /// limits ([`paint::prepare`]), and of its pixels; `None` when it paints none.
 ///
 /// Where it passes the memory, the pixel operations, or the sides that an image
-/// may have, the images it draws beforehand take fewer pixels: at most a
-/// quarter of those of the largest, so that these shrink and small ones stay
-/// as they are, up to four times over, as long as the compilations that failed
-/// took at most as much work as one picture may. O(as for [`compile`] and
-/// [`paint::prepare`], at most five times, and for `draw`).
+/// may have, the images it draws beforehand take fewer pixels: at most a third
+/// of those of the largest, which half of them along each axis are even where
+/// they round up, so that these shrink and small ones stay as they are, up to
+/// four times over, as long as the compilations that failed took at most as much
+/// work as one picture may. O(as for [`compile`] and [`paint::prepare`], at most
+/// five times, and for `draw`).
 pub(super) fn draw<T>(
     document: &SvgDocument,
     context: &Context,
@@ -270,7 +271,7 @@ pub(super) fn draw<T>(
                     && attempts < SCALES.len()
                     && failed <= compiled.work.limit =>
             {
-                most = compiled.largest / 4.0;
+                most = compiled.largest / 3.0;
             }
             prepared => return Ok(Some(draw(prepared?, area)?)),
         }
