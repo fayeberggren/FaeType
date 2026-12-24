@@ -14,6 +14,8 @@ pub(super) struct Canvas {
     /// The most that was.
     pub peak: u64,
     pub work: Work,
+    /// The most bytes that may live at once.
+    pub memory: u64,
     /// Whether planes hold values, to draw, or only count.
     pub draws: bool,
 }
@@ -26,20 +28,31 @@ pub(super) struct Layer {
 }
 
 impl Canvas {
-    /// One without layers whose work, counted before, has no limit. O(1).
-    pub fn unlimited() -> Canvas {
-        let limit = u64::MAX;
+    /// One without layers for a picture that may take `work` and [`MEMORY`].
+    /// O(1).
+    pub fn new(work: Work) -> Canvas {
         Canvas {
-            work: Work { spent: 0, limit },
+            work,
+            memory: MEMORY,
             ..Canvas::default()
         }
     }
 
-    /// Charges `bytes` against [`MEMORY`]. O(1).
+    /// One without layers and without limits. O(1).
+    pub fn unlimited() -> Canvas {
+        let limit = u64::MAX;
+        Canvas {
+            work: Work { spent: 0, limit },
+            memory: u64::MAX,
+            ..Canvas::default()
+        }
+    }
+
+    /// Charges `bytes` against the memory. O(1).
     pub fn charge(&mut self, bytes: u64) -> Result<(), Error> {
         self.live += bytes;
         self.peak = self.peak.max(self.live);
-        if self.live > MEMORY {
+        if self.live > self.memory {
             Err(Error::Memory)
         } else {
             Ok(())

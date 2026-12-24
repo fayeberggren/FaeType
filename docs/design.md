@@ -3140,12 +3140,15 @@ pixels. One that does not fit even then is left out alone.
   compiles, since what the glyph paints decides its pixels. It then has all of
   its filter's region that anything paints.
 
-The number halves, although more pixels might fit, because a blur that only just
-fits draws in 64 parts, which each read the same rows around them again. The
-ring of GIMP's colour triangle at 3.072 px takes 33,7 × 10⁹ instructions from
-0,8 of the pixels along each axis, and 7,5 × 10⁹ from half. The blur hides that
-these are fewer: at 2.048 px, where all of them fit, half of them give the same
-picture to one step of 8 bits.
+An image draws in parts too, which each read the rows around them again for its
+blurs. One that would so take more than three times the pixel operations it takes
+whole counts as one that does not fit, and the number halves although more pixels
+might fit. The ring of GIMP's colour triangle, an image, takes 2,6 times as many
+in 8 parts at 2.250 px, and 7,8 times in 30 parts at 2.656 px. The whole picture
+takes 16,6 × 10⁹ instructions at the first of these sizes, the most measured, and
+3,9 × 10⁹ at the second, where the ring draws from half as many pixels along each
+axis. The blur hides that these are fewer: at 2.048 px, where all of them fit,
+half of them give the same picture to one step of 8 bits.
 
 No COLR glyph's picture passes the memory, up to 4.096 px a side. Of resvg's
 1.779 documents these do, all with filters:

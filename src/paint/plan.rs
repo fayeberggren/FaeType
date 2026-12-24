@@ -140,7 +140,7 @@ impl<'a> Plan<'a> {
         planner.canvas.live = drawn + room - beside;
         planner.canvas.peak = 0;
         planner.read(ops, surface)?;
-        planner.plan.room = room + (MEMORY - planner.canvas.peak);
+        planner.plan.room = room + MEMORY.saturating_sub(planner.canvas.peak);
         Ok(planner.plan)
     }
 }

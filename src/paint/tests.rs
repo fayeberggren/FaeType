@@ -2309,6 +2309,29 @@ fn a_picture_whose_filters_pass_the_memory_draws_in_parts() {
     assert!(picture == execute(&alone, square, Space::Srgb, SIZE).unwrap());
     let image = |ops, area, size| image(ops, area, size, 0, &mut Work::new(size)).unwrap();
     assert!(image(&nested, square, SIZE) == image(&alone, square, SIZE));
+    // An image drawn beforehand does not where each part would read far more rows
+    // around it again than it draws, as a picture may.
+    let wide = |sigma| {
+        let kind = filter::Kind::Blur {
+            input,
+            sigma: [sigma; 2],
+        };
+        let shape = Some(rectangle(0.0, 0.0, 4096.0, 4096.0));
+        let paint = Paint::Solid([1.0; 4]);
+        [
+            filtered(square_filter(4096, vec![kind])),
+            Op::Fill { shape, paint },
+            Op::Pop,
+        ]
+    };
+    let planned = |sigma, drawn| {
+        let (ops, parts) = (wide(sigma), [(area(4096, 4096), [0; 2])]);
+        let work = &mut Work::new(4096.0);
+        Planned::new(&ops, &parts, Space::Srgb, 4096.0, drawn, work).map(|_| ())
+    };
+    assert_eq!(planned(20.0, Some(0)), Ok(()));
+    assert_eq!(planned(60.0, None), Ok(()));
+    assert_eq!(planned(60.0, Some(0)), Err(Error::Memory));
     // One whose filter reads more rows than a side may have fits.
     let mut tall = square_filter(
         8,

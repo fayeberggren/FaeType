@@ -453,6 +453,12 @@ const BAND: usize = 32;
 /// than a band at once. A template choice.
 const MAX_HALVINGS: u32 = 6;
 
+/// The most times as many pixel operations that an image drawn beforehand may
+/// take in parts as whole, since each part reads the rows around it that its
+/// filters do again. One that takes more passes the memory, so that it draws
+/// from fewer pixels.
+const MAX_REREADING: u64 = 3;
+
 /// Runs `ops` into a picture of the device pixels `area`, compositing in
 /// `space`, within [`max_work`] of `size` ([`prepare`]). O(as for that and for
 /// [`Prepared::picture`]).
@@ -717,7 +723,9 @@ impl Surface {
     /// Plans how `ops` draw on it, taking the pixel operations that takes from
     /// `work`. Where the encoded images pass what they may take beside
     /// [`MEMORY`], all of them are held if they fit, else they take turns, and
-    /// else those that have no room are left out. O(as for [`Self::parts`]).
+    /// else those that have no room are left out. An image drawn beforehand
+    /// takes at most [`MAX_REREADING`] times what it would whole. O(as for
+    /// [`Self::parts`]).
     fn plan<'a>(&self, ops: &'a [Op], work: &mut Work) -> Result<Parts<'a>, Error> {
         let before = *work;
         let beside = image_memory(self.size).saturating_sub(self.drawn);
@@ -729,7 +737,15 @@ impl Surface {
                 parts = self.parts(ops, held, work);
             }
         }
-        parts
+        let parts = parts?;
+        if parts.rows.len() > 1 && self.uncounted < u64::MAX {
+            let mut whole = Canvas::unlimited();
+            Plan::new(ops, self, self.area, held, &mut whole)?;
+            if work.spent - before.spent > MAX_REREADING * whole.work.spent {
+                return Err(Error::Memory);
+            }
+        }
+        Ok(parts)
     }
 
     /// The parts that `ops` draw on it in with room for `held` bytes of encoded
@@ -739,10 +755,7 @@ impl Surface {
     /// lines, and filters of f inputs.
     fn parts<'a>(&self, ops: &'a [Op], held: u64, work: &mut Work) -> Result<Parts<'a>, Error> {
         let reading = plan::reading(ops);
-        let mut canvas = Canvas {
-            work: *work,
-            ..Canvas::default()
-        };
+        let mut canvas = Canvas::new(*work);
         let (mut rows, mut first) = (Vec::new(), None);
         let mut left = vec![(self.area, MAX_HALVINGS)];
         while let Some((part, halvings)) = left.pop() {
