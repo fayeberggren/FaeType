@@ -597,6 +597,12 @@ impl Face {
         self.bytes(&self.tables.hvar).map(var::Metrics::checked)
     }
 
+    /// `gvar`, `None` without a valid one. O(1).
+    #[inline(always)]
+    fn gvar(&self) -> Option<Gvar<'_>> {
+        Gvar::new(self.bytes(&self.tables.gvar)?, self.fvar.axes.len()).ok()
+    }
+
     /// `vmtx`, as [`Face::hvar`]. O(1).
     fn vmtx(&self) -> Option<Metrics<'_>> {
         let table = self.bytes(&self.tables.vmtx)?;
@@ -674,10 +680,12 @@ struct Instance {
     /// Whether any coordinate is off the default.
     varied: bool,
     hash: u64,
-    /// Region scalars of `HVAR`, `MVAR`, and CFF2's stores.
+    /// Region scalars of `HVAR`, `MVAR`, and CFF2's stores, and those of
+    /// `gvar`'s shared tuples.
     hvar: Vec<f32>,
     mvar: Vec<f32>,
     cff2: Vec<f32>,
+    gvar: Vec<f32>,
     /// Region scalars of `GDEF`'s store, for the layout tables' and
     /// `MATH`'s deltas, on first use.
     layout: OnceLock<Vec<f32>>,
@@ -923,7 +931,7 @@ pub fn dominant_baseline(script: Script) -> Baseline {
 impl FaceInstance {
     /// `face` at the user coordinates `settings`, unset axes at their
     /// defaults. O(a × s + r × a) for a axes, s settings, and r regions of
-    /// the face's stores.
+    /// the face's stores and `gvar`'s shared tuples.
     pub fn new(face: Arc<Face>, settings: &[Setting]) -> FaceInstance {
         let avar = face
             .bytes(&face.tables.avar)
@@ -954,6 +962,10 @@ impl FaceInstance {
             }
             _ => Vec::new(),
         };
+        let gvar = match face.gvar() {
+            Some(gvar) if varied => gvar.scalars(&coords),
+            _ => Vec::new(),
+        };
         // FNV-1a over the face's identity and the coordinates.
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         for word in std::iter::once(face.id).chain(coords.iter().map(|&c| c as u32 as u64)) {
@@ -971,6 +983,7 @@ impl FaceInstance {
             hvar,
             mvar,
             cff2,
+            gvar,
             layout: OnceLock::new(),
             variations: OnceLock::new(),
             deltas: OnceLock::new(),
@@ -991,9 +1004,10 @@ impl FaceInstance {
             hvar,
             mvar,
             cff2,
+            gvar,
             ..
         } = &*self.0;
-        let mut words = coords.len() + hvar.len() + mvar.len() + cff2.len();
+        let mut words = coords.len() + hvar.len() + mvar.len() + cff2.len() + gvar.len();
         if self.varied() {
             let base = face.base().and_then(base::variation_store);
             let vvar = face.vvar().map(|vvar| vvar.store);
@@ -1323,7 +1337,7 @@ impl FaceInstance {
             .vhea
             .and_then(|vhea| Some(Metrics::checked(table(&face.tables.vmtx)?, vhea.metrics)));
         let gvar = if self.varied() {
-            table(&face.tables.gvar).and_then(|t| Gvar::new(t, face.fvar.axes.len()).ok())
+            face.gvar().map(|gvar| gvar.at(&self.0.gvar))
         } else {
             None
         };

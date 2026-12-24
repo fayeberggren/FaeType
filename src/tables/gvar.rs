@@ -65,6 +65,8 @@ pub struct Gvar<'a> {
     glyphs: u16,
     long: bool,
     array_at: usize,
+    /// The scalars of the first shared tuples at the instance.
+    scalars: &'a [f32],
 }
 
 impl<'a> Gvar<'a> {
@@ -90,7 +92,24 @@ impl<'a> Gvar<'a> {
             glyphs,
             long,
             array_at,
+            scalars: &[],
         })
+    }
+
+    /// The scalars of the shared tuples that a header can name at normalized
+    /// `coords`, one for each axis. O(t × a) for t tuples of a axes.
+    pub fn scalars(&self, coords: &[i32]) -> Vec<f32> {
+        let tuples = self.shared.chunks_exact((2 * self.axes).max(1));
+        let tuples = tuples.take(usize::from(TUPLE_INDEX_MASK) + 1);
+        tuples
+            .map(|peaks| Region { peaks, ends: None }.scalar(coords))
+            .collect()
+    }
+
+    /// The table at the instance where its shared tuples have the scalars
+    /// `scalars`, which [`Gvar::scalars`] gave.
+    pub fn at(self, scalars: &'a [f32]) -> Gvar<'a> {
+        Gvar { scalars, ..self }
     }
 
     /// The tuple variations of `glyph`, charging `work` for its shared
@@ -143,6 +162,7 @@ impl<'a> Gvar<'a> {
             shared,
             axes: self.axes,
             peaks: self.shared,
+            scalars: self.scalars,
         }))
     }
 }
@@ -161,7 +181,9 @@ pub struct Tuples<'a> {
     /// The points of each tuple without its own.
     pub shared: Points<'a>,
     axes: usize,
+    /// The peaks of the table's shared tuples, and the first ones' scalars.
     peaks: &'a [u8],
+    scalars: &'a [f32],
 }
 
 /// Where a list of points holds a glyph's four phantom points: the i-th at
@@ -465,12 +487,13 @@ impl<'a> Tuples<'a> {
         self.remaining == 0
     }
 
-    /// The next tuple, with the scalar that `scalar` gives its region, passing
-    /// over tuples whose scalar is 0; `None` after the last, or, as in
-    /// HarfBuzz, where the headers run past the glyph's data.
-    /// It charges `work` for the point numbers of the tuple's own. O(a) for
-    /// a axes per tuple header read, and O(r) for the r point runs of the
-    /// tuple returned.
+    /// The next tuple, with its scalar, that `scalar` gives its region where
+    /// [`Gvar::at`] was not given it, passing over tuples whose scalar is 0;
+    /// `None` after the last, or, as in HarfBuzz, where the headers run past
+    /// the glyph's data. It charges `work` for the point numbers of the
+    /// tuple's own. O(1) for each tuple header read, O(a) for a axes for one
+    /// whose scalar was not given, and O(r) for the r point runs of the tuple
+    /// returned.
     #[inline(always)]
     pub fn next(
         &mut self,
@@ -479,10 +502,19 @@ impl<'a> Tuples<'a> {
     ) -> Result<Option<Tuple<'a>>> {
         while self.remaining > 0 {
             self.remaining -= 1;
-            let Ok((size, index, region)) = self.header() else {
+            let Ok(header) = self.headers.u32() else {
                 break;
             };
-            let scalar = region.map_or(0.0, &mut scalar);
+            let (size, index) = ((header >> 16) as usize, header as u16);
+            // One with a region of its own lies past every shared one.
+            let shared = index & (EMBEDDED_PEAK_TUPLE | INTERMEDIATE_REGION | TUPLE_INDEX_MASK);
+            let scalar = match self.scalars.get(usize::from(shared)) {
+                Some(&scalar) => scalar,
+                None => match self.region(index) {
+                    Ok(region) => region.map_or(0.0, &mut scalar),
+                    Err(_) => break,
+                },
+            };
             let at = self.next;
             self.next = at + size;
             if scalar == 0.0 {
@@ -508,14 +540,12 @@ impl<'a> Tuples<'a> {
         Ok(None)
     }
 
-    /// Reads the next tuple's header: its data's size, its index with its
-    /// flags, and its region, `None` where the index names a shared tuple that
-    /// is not there. O(1).
+    /// Reads the region of the tuple whose header gives `index`, its index
+    /// with its flags, `None` where that names a shared tuple that is not
+    /// there. O(1).
     #[inline(always)]
-    fn header(&mut self) -> Result<(usize, u16, Option<Region<'a>>)> {
+    fn region(&mut self, index: u16) -> Result<Option<Region<'a>>> {
         let width = 2 * self.axes;
-        let header = self.headers.u32()?;
-        let (size, index) = ((header >> 16) as usize, header as u16);
         let peaks = if index & EMBEDDED_PEAK_TUPLE != 0 {
             Some(self.headers.bytes(width)?)
         } else {
@@ -527,7 +557,7 @@ impl<'a> Tuples<'a> {
         } else {
             None
         };
-        Ok((size, index, peaks.map(|peaks| Region { peaks, ends })))
+        Ok(peaks.map(|peaks| Region { peaks, ends }))
     }
 }
 

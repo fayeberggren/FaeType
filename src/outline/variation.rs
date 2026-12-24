@@ -496,6 +496,37 @@ mod tests {
     }
 
     #[test]
+    fn takes_the_scalars_of_shared_tuples_from_the_instance() {
+        // Each tuple moves the first of four points on x.
+        let mut glyph = Bytes::default();
+        glyph.u16(4).u16(24);
+        glyph.u16(6).u16(0).u16(6).u16(1);
+        // The region from 0,125 to 1 around the first shared tuple's peak,
+        // and a shared tuple that is not there.
+        glyph.u16(6).u16(0x4000).i16(0x0800).i16(0x4000);
+        glyph.u16(6).u16(2);
+        for x in [4, 8, 3, 100] {
+            glyph.bytes(&[0x03, x, 0, 0, 0, 0x83]);
+        }
+        let mut table = Bytes::default();
+        table.u16(1).u16(0).u16(1).u16(2).u32(24).u16(1).u16(0);
+        table.u32(28).u16(0).u16((glyph.len() / 2) as u16);
+        table.i16(0x2000).i16(0x4000).bytes(&glyph.0);
+        let (table, coords) = (Gvar::new(&table.0, 1).unwrap(), [0x1000]);
+        assert_eq!(table.scalars(&coords), [0.5, 0.25]);
+        for (scalars, moved) in [
+            (&[][..], 2.0 + 2.0 + 1.0),
+            (&[0.5, 0.25], 2.0 + 2.0 + 1.0),
+            (&[0.0, 1.0], 8.0 + 1.0),
+        ] {
+            let (mut points, mut work) = ([[0.0; 2]; 4], Work::new(u64::MAX));
+            let (table, mut deltas) = (table.at(scalars), Deltas::default());
+            gvar(&table, 0, &coords, &mut points, &[], &mut deltas, &mut work).unwrap();
+            assert_eq!(points, [[moved, 0.0], [0.0; 2], [0.0; 2], [0.0; 2]]);
+        }
+    }
+
+    #[test]
     fn rejects_a_tuple_whose_deltas_pass_its_end() {
         let table = gvar_table(&[
             (16384, None, vec![1, 2], vec![3]),

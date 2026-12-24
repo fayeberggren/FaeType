@@ -489,13 +489,15 @@ that a glyph's outline is the same at every load.
    table takes.
 
 Region scalars, the share of each delta that applies at the coordinates, are
-computed once per instance and cached. `gvar` deltas move points in O(points ×
-tuples), a tuple being one region's set of deltas. Points that a tuple does
-not list are moved by IUP (interpolation of untouched points): each takes its
-movement from its nearest listed neighbours along the contour. A tuple whose
-header runs past the glyph's data ends the glyph's tuples, and one that names a
-shared region that is not there moves nothing, as in HarfBuzz. Variations cut
-short in their own header or in their shared point numbers move nothing either.
+computed once per instance and cached, those of `gvar`'s shared tuples too. A
+region that a glyph's own tuple gives has its scalar computed at each load.
+`gvar` deltas move points in O(points × tuples), a tuple being one region's set
+of deltas. Points that a tuple does not list are moved by IUP (interpolation of
+untouched points): each takes its movement from its nearest listed neighbours
+along the contour. A tuple whose header runs past the glyph's data ends the
+glyph's tuples, and one that names a shared region that is not there moves
+nothing, as in HarfBuzz. Variations cut short in their own header or in their
+shared point numbers move nothing either.
 
 **Glyph metrics.** These come from the tables at the instance, rounded to whole
 units:
