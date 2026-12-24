@@ -31,10 +31,6 @@ const PLACED: usize = 16;
 const SHARED: usize = 1;
 const SHARE: usize = 4;
 
-/// The parts of a layer, as [`Grid::next`] adds them, that its points take
-/// themselves with all that is done to each, measured.
-const GRIDDED: usize = 32;
-
 /// The work of a glyph beside that on its outline, measured: an empty one takes
 /// 3.000 to 6.000 instructions.
 const GLYPH: u64 = 128;
@@ -97,7 +93,7 @@ pub struct Shape {
 impl Shape {
     /// The points of the verbs at `range` in `layer`, none farther from the origin
     /// than a face's may lie. O(p) for p points.
-    pub fn points(&self, layer: usize, range: Range<usize>) -> impl Iterator<Item = Point> {
+    fn points(&self, layer: usize, range: Range<usize>) -> impl Iterator<Item = Point> {
         let points = &self.layers[layer];
         let limit = limit(MAX_UNITS);
         let point = move |at: usize| match self.halves.get(at) {
@@ -111,7 +107,7 @@ impl Shape {
     }
 
     /// The points of its verbs. O(1).
-    pub fn count(&self) -> usize {
+    fn count(&self) -> usize {
         if self.halves.is_empty() {
             self.layers[0].len()
         } else {
@@ -224,70 +220,6 @@ impl Shape {
                 Verb::Cubic => Command::Cubic(next(), next(), next()),
             })
             .collect()
-    }
-}
-
-/// A shape's layers on whole numbers, one after another. The default outline
-/// is on the nearest, and each region's part takes the outline at the region's
-/// peak, where those before it apply as far as they do, to the nearest as
-/// well. So a point is off by half a unit at each peak, however many regions
-/// have a part there, and by no more between two.
-#[derive(Debug)]
-pub struct Grid<'a> {
-    shares: &'a [Vec<(usize, f32)>],
-    /// How far each layer so far is from its places, nothing for one that
-    /// lies on them.
-    left: Vec<Vec<Point>>,
-}
-
-impl<'a> Grid<'a> {
-    pub fn new(shape: &'a Shape) -> Grid<'a> {
-        Grid {
-            shares: &shape.shares,
-            left: Vec::with_capacity(shape.layers.len()),
-        }
-    }
-
-    /// The next layer, its points at `places`, on whole numbers; `None` for a
-    /// region's that moves nothing. The work joins `work`. O(p × (s + 1)) for p
-    /// points and the s regions before it that apply at its peak.
-    pub fn next(&mut self, places: Vec<[f64; 2]>, work: &mut u64) -> Option<Vec<[i32; 2]>> {
-        let at = self.left.len();
-        let before = if at > 0 {
-            &self.shares[at - 1][..]
-        } else {
-            &[]
-        };
-        let shares = before.len();
-        let before = before.iter().map(|&(place, share)| (place + 1, share));
-        let default = (at > 0).then_some((0, 1.0));
-        let parted = |&(place, _): &(usize, f32)| !self.left[place].is_empty();
-        // What those before leave at this one's peak.
-        let mut due: Vec<Point> = vec![[0.0; 2]; places.len()];
-        let mut parts = GRIDDED;
-        for (place, share) in before.chain(default).filter(parted) {
-            parts += 1;
-            let due = due.as_flattened_mut().iter_mut();
-            for (due, left) in due.zip(self.left[place].as_flattened()) {
-                *due += left * share;
-            }
-        }
-        *work += (parts * places.len() + 2 * shares) as u64 / POINTS;
-        // Halves upward, as `tables::round` has them.
-        let whole = |(place, due): (&[f64; 2], &Point)| {
-            [0, 1].map(|axis| (place[axis] + f64::from(due[axis]) + 0.5).floor() as i32)
-        };
-        let wholes: Vec<[i32; 2]> = places.iter().zip(&due).map(whole).collect();
-        let left = places
-            .iter()
-            .zip(&wholes)
-            .map(|(place, whole)| [0, 1].map(|axis| (place[axis] - f64::from(whole[axis])) as f32));
-        let mut left: Vec<Point> = left.collect();
-        if left.iter().all(|left| *left == [0.0; 2]) {
-            left.clear();
-        }
-        self.left.push(left);
-        (at == 0 || wholes.iter().any(|by| *by != [0; 2])).then_some(wholes)
     }
 }
 
@@ -814,49 +746,6 @@ pub mod tests {
         shape.layers.truncate(1);
         shape.shares.clear();
         assert!(shape.read(0..VARIED / 2, &mut peaks, &mut 0).is_some());
-    }
-
-    #[test]
-    fn a_grid_makes_good_what_the_others_left() {
-        // Each part is 0,4 units, which alone rounds to nothing; at the peak
-        // of the last, all three before it apply.
-        let shape = Shape {
-            regions: vec![7, 8, 9],
-            shares: vec![vec![], vec![], vec![(0, 1.0), (1, 0.5)], vec![]],
-            ..Shape::default()
-        };
-        let layers = vec![
-            vec![[10.4, -10.4]],
-            vec![[0.4, 0.4]],
-            vec![[0.4, -0.4]],
-            vec![[0.4; 2]],
-        ];
-        let mut grid = Grid::new(&shape);
-        let wholes = layers.into_iter().map(|layer| grid.next(layer, &mut 0));
-        let wholes: Vec<_> = wholes.map(Option::unwrap).collect();
-        // At the peaks the point is at (10,8; −10), (10,8; −10,8), and
-        // (11,4; −9,8).
-        assert_eq!(wholes, [[[10, -10]], [[1, 0]], [[1, -1]], [[0, 1]]]);
-        assert_eq!(
-            grid.next(vec![[0.0, 0.0]], &mut 0),
-            None,
-            "it moves nothing"
-        );
-    }
-
-    #[test]
-    fn a_share_takes_work_where_nothing_is_left() {
-        let shape = Shape {
-            regions: vec![7, 8],
-            shares: vec![vec![], vec![(0, 1.0); 800]],
-            ..Shape::default()
-        };
-        let mut grid = Grid::new(&shape);
-        let mut work = 0;
-        for _ in 0..3 {
-            grid.next(vec![[1.0; 2]], &mut work);
-        }
-        assert!((200..300).contains(&work), "{work}");
     }
 
     #[test]

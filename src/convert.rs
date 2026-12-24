@@ -21,10 +21,12 @@
 mod cff;
 mod charstrings;
 mod composites;
+mod cubics;
 mod layers;
 mod named_points;
 mod quadratics;
 mod shape;
+mod subroutines;
 mod truetype;
 mod variations;
 
@@ -41,7 +43,7 @@ use crate::tables::cff::Cff;
 use crate::tables::glyf::{self, Packed};
 use crate::tables::glyph_names::{self, MACINTOSH};
 use crate::tables::{Error, Result, Tag, layout, name, round, u16_at, u32_at, var};
-use charstrings::{Charstrings, Drawing};
+use charstrings::Charstrings;
 use composites::Composites;
 use shape::{Glyphs, charge};
 use truetype::{Contours, Moves, Variations};
@@ -541,9 +543,9 @@ fn to_cff(
     // A thousandth of an em or finer.
     let grid = (0..).find(|grid| u32::from(units) << grid >= 1000);
     let grid = grid.expect("a power of two that takes any number past 1.000");
+    let mut charstrings = Charstrings::new(grid);
     let hmtx = glyphs.hmtx;
     let widths = cff::widths((0..count).map(|glyph| hmtx.advance(glyph)));
-    let mut charstrings = Charstrings::default();
     let (mut store, mut metrics) = (Store::default(), [Store::default(), Store::default()]);
     let mut rows: [Vec<u32>; 3] = std::array::from_fn(|_| Vec::new());
     let mut origins = Vec::new();
@@ -562,23 +564,25 @@ fn to_cff(
         // Of the variations that do not fit, those along one axis after another go.
         let mut held = false;
         loop {
-            let (shape, mut spent) = (glyphs.shape.as_ref(), 0);
-            let drawing = shape.and_then(|shape| Drawing::new(shape, grid, &mut spent));
-            let vsindex = match &drawing {
-                Some(drawing) if !drawing.regions.is_empty() => store.data(&drawing.regions)?,
+            let shape = glyphs.shape.as_ref();
+            let vsindex = match shape {
+                Some(shape) if !shape.regions.is_empty() => store.data(&shape.regions)?,
                 _ => 0,
             };
-            let fits = (drawing.is_some() || !glyphs.varies())
-                && charstrings.push(drawing.as_ref(), width, vsindex, &mut spent);
+            let mut spent = 0;
+            let fits = charstrings.push(shape, width, vsindex, &mut spent);
             glyphs.charge(spent)?;
             if fits {
-                blank += usize::from(drawing.is_none());
-                still += usize::from(held && drawing.is_some());
                 break;
+            } else if glyphs.varies() {
+                glyphs.hold_an_axis()?;
+            } else {
+                glyphs.shape = None;
             }
-            glyphs.hold_an_axis()?;
             held = true;
         }
+        blank += usize::from(glyphs.shape.is_none());
+        still += usize::from(held && glyphs.shape.is_some());
         within(charstrings.bytes())?;
         if variable || vertical {
             origins.push(placement.origin.map_or(0, |y| round(y) as i16));

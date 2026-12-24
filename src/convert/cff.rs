@@ -4,7 +4,8 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use super::charstrings::{Charstrings, Objects, number};
+use super::charstrings::{Charstrings, number};
+use super::subroutines::Objects;
 use super::variations::{Regions, Store};
 use crate::tables::cff::{STANDARD_STRINGS, op};
 use crate::tables::{Error, Result};
@@ -334,7 +335,7 @@ mod tests {
 
     /// The table of `count` blank glyphs with `names`.
     fn blank(count: u16, names: Option<Vec<Cow<[u8]>>>) -> (Vec<u8>, bool) {
-        let mut charstrings = Charstrings::default();
+        let mut charstrings = Charstrings::new(0);
         for _ in 0..count {
             charstrings.push(None, Some(None), 0, &mut 0);
         }
