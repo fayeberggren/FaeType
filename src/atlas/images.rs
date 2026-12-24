@@ -16,6 +16,9 @@ use std::sync::Arc;
 
 use super::{Key, Kind};
 use crate::lookup::Table;
+use crate::paint::{Affine, Color};
+use crate::raster::Raster;
+use crate::svg::{Error, SvgDocument};
 
 /// The bytes the kept images may be charged: 64 MiB, the pixels of the
 /// largest image the paint pipeline makes (4.096 × 4.096 RGBA8), so that
@@ -48,6 +51,32 @@ impl Image {
     /// The bytes keeping it is charged. O(1).
     fn charge(&self) -> u64 {
         self.pixels.len() as u64 + IMAGE_OVERHEAD
+    }
+}
+
+impl SvgDocument {
+    /// [`SvgDocument::render`]'s picture in the form an atlas keeps in the
+    /// fewest bytes. Where all it paints has one colour, as in most line
+    /// icons, that is its coverage, and the colour, opaque, comes with it:
+    /// the coverage drawn in it, as a letter is in the text's, gives the
+    /// picture, and drawn in another colour the picture in that. Otherwise it
+    /// is the picture, and no colour. What draws outside `area` counts too,
+    /// but not what is too small to draw, so another size may give another
+    /// answer. `currentColor` is black where the document gives no `color`.
+    /// O(as for `render`).
+    pub fn image(&self, transform: &Affine, area: Raster) -> Result<(Image, Option<Color>), Error> {
+        let (pixels, color) = self.compact(transform, area)?;
+        let image = Image {
+            kind: match color {
+                Some(_) => Kind::Coverage,
+                None => Kind::Color,
+            },
+            width: area.width,
+            height: area.height,
+            origin: [area.x, area.y],
+            pixels,
+        };
+        Ok((image, color))
     }
 }
 

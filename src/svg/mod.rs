@@ -55,7 +55,6 @@ use std::fmt;
 
 pub use shapes::{Shape, Shapes};
 
-use crate::atlas::{self, Image};
 use crate::paint::{self, Affine, Picture, Space};
 use crate::raster::Raster;
 use element::Kind;
@@ -249,34 +248,18 @@ impl SvgDocument {
         )?)
     }
 
-    /// [`SvgDocument::render`]'s picture in the form an atlas keeps in the
-    /// fewest bytes. Where all it paints has one colour, as in most line
-    /// icons, that is its coverage, and the colour, opaque, comes with it:
-    /// the coverage drawn in it, as a letter is in the text's, gives the
-    /// picture, and drawn in another colour the picture in that. Otherwise it
-    /// is the picture, and no colour. What draws outside `area` counts too,
-    /// but not what is too small to draw, so another size may give another
-    /// answer. `currentColor` is black where the document gives no `color`.
-    /// O(as for `render`).
-    pub fn image(
+    /// The pixels of [`SvgDocument::render`]'s picture, or, where all that it
+    /// paints has one colour, their coverage in a byte each, and that colour,
+    /// opaque ([`paint::execute_compact`]). O(as for `render`).
+    pub(crate) fn compact(
         &self,
         transform: &Affine,
         area: Raster,
-    ) -> Result<(Image, Option<paint::Color>), Error> {
+    ) -> Result<(Vec<u8>, Option<paint::Color>), Error> {
         let (mut compiled, size) = self.compile_document(transform, area, false)?;
         let (work, images) = (&mut compiled.work, &mut compiled.images);
-        let (pixels, color) = paint::execute_compact(&compiled.ops, area, size, work, images)?;
-        let image = Image {
-            kind: match color {
-                Some(_) => atlas::Kind::Coverage,
-                None => atlas::Kind::Color,
-            },
-            width: area.width,
-            height: area.height,
-            origin: [area.x, area.y],
-            pixels,
-        };
-        Ok((image, color))
+        let compact = paint::execute_compact(&compiled.ops, area, size, work, images)?;
+        Ok(compact)
     }
 
     /// The most fill work any stroke of the document takes as
