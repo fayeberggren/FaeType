@@ -1564,6 +1564,16 @@ impl<'a> Compiler<'a> {
             self.ops.truncate(mark);
             return Ok(None);
         };
+        // A fill alone takes the opacity itself.
+        if mode == Mode::SourceOver
+            && matches!(clip, Clip::None)
+            && mask.is_none()
+            && let [_, Op::Fill { paint, .. }] = &mut self.ops[mark..]
+            && paint.fade(opacity)
+        {
+            self.ops.remove(mark);
+            return Ok(extent);
+        }
         let bounds_clip = |compiler: &mut Self, painted: [f64; 4]| {
             let r = [
                 painted[0].floor(),

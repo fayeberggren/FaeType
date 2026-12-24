@@ -1273,6 +1273,18 @@ fn composites_opacity_clips_and_masks() {
         20,
     );
     assert_eq!(at(&p, 5, 5)[3], 0);
+    // One shape's is that of its fill, or of its stops.
+    let faded = |fill: &str, opacity: &str| {
+        let stops =
+            r#"<linearGradient id="g"><stop stop-color="red"/><stop offset="1"/></linearGradient>"#;
+        let shape = format!(r#"{stops}<path d="M2 1l17 5-9 12z" fill="{fill}" {opacity}/>"#);
+        draw(&doc(&shape), 20, 20).pixels
+    };
+    for fill in ["#a51", "url(#g)"] {
+        let own = faded(fill, r#"fill-opacity=".4""#);
+        assert_eq!(faded(fill, r#"opacity=".4""#), own, "{fill}");
+        assert_ne!(faded(fill, ""), own, "{fill}");
+    }
     // Group opacity applies once to overlapping content.
     let p = draw(
         &doc(

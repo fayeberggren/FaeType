@@ -223,6 +223,23 @@ impl Paint {
             | Paint::Sweep(Sweep { line, .. }) => line.stops.len(),
         }
     }
+
+    /// Multiplies its alpha by `opacity`, unless it is an image, and gives
+    /// whether it did. O(s) for its s stops.
+    pub(crate) fn fade(&mut self, opacity: f32) -> bool {
+        match self {
+            Paint::Solid(color) => color[3] *= opacity,
+            Paint::Linear(Linear { line, .. })
+            | Paint::Radial(Radial { line, .. })
+            | Paint::Sweep(Sweep { line, .. }) => {
+                for stop in &mut line.stops {
+                    stop.color[3] *= opacity;
+                }
+            }
+            Paint::Image(_) => return false,
+        }
+        true
+    }
 }
 
 /// How a group composites onto the layer below.
