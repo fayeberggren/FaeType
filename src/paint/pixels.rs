@@ -14,22 +14,28 @@ use crate::simd::{Kernel, Task};
 /// The coverage of eight neighbouring pixels, of 255.
 pub(super) type Cover = [u8; LANES];
 
+/// The shares that coverage of 255 is. O(1).
+#[inline(always)]
+pub(super) fn weights(cover: &Cover) -> [f32; LANES] {
+    let cover = u64::from_le_bytes(*cover);
+    lanes(|i| (cover >> (8 * i) & 255) as u32 as i32 as f32 / 255.0)
+}
+
 impl Block {
     /// Composites `source`, weighted by `cover`, source-over. O(1).
     #[inline(always)]
     pub fn cover(&mut self, source: &Block, cover: &Cover) {
-        self.over(source, &lanes(|i| f32::from(cover[i]) / 255.0));
+        if *cover == [255; LANES] && source.0[3] == [1.0; LANES] {
+            *self = *source;
+        } else {
+            self.over(source, &weights(cover));
+        }
     }
 
     /// Composites `source`, each pixel weighted by its own of `weights`,
     /// source-over. O(1).
     #[inline(always)]
     pub fn over(&mut self, source: &Block, weights: &[f32; LANES]) {
-        // All of it, of opaque pixels.
-        if source.0[3] == [1.0; LANES] && *weights == [1.0; LANES] {
-            *self = *source;
-            return;
-        }
         let (from, to) = (&source.0, &self.0);
         let left = lanes(|i| 1.0 - from[3][i] * weights[i]);
         *self = Block::of(|c| lanes(|i| from[c][i] * weights[i] + to[c][i] * left[i]));

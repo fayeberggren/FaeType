@@ -172,14 +172,11 @@ struct Fill<'a> {
 impl Task for Fill<'_> {
     #[inline(always)]
     fn run(self) {
-        let region = &self.region;
-        if let Shader::Image(texture) = self.shader {
-            return texture.fill(self.pixels, region, self.cover, self.plane);
-        }
-        let first = pixels::blocks(region).start;
-        for y in region.y0..region.y1 {
-            let row = self.plane.span_mut(y, region);
-            self.shader.fill(row, self.cover.span(y, region), first, y);
+        match self.shader {
+            Shader::Image(texture) => {
+                texture.fill(self.pixels, &self.region, self.cover, self.plane);
+            }
+            shader => shader.fill(&self.region, self.cover, self.plane),
         }
     }
 }
@@ -199,23 +196,38 @@ struct Blend<'a> {
 impl Task for Blend<'_> {
     #[inline(always)]
     fn run(self) {
-        let region = &self.region;
-        let first = pixels::blocks(region).start;
+        let over = self.mode == Mode::SourceOver;
+        let mut region = self.region;
+        if over {
+            // Its transparent pixels past the content change nothing.
+            region = region.intersect(&self.content.window());
+            if region.is_empty() {
+                return;
+            }
+        }
+        let first = pixels::blocks(&region).start;
         for y in region.y0..region.y1 {
+            let row = self.plane.span_mut(y, &region).iter_mut();
+            let row = row.zip(self.cover.span(y, &region));
+            if over && self.mask.is_none() && self.opacity == 1.0 {
+                for ((block, cover), source) in row.zip(self.content.span(y, &region)) {
+                    if *cover != [0; LANES] && !source.is_clear() {
+                        block.cover(source, cover);
+                    }
+                }
+                continue;
+            }
             let content = self.content.row(y);
             let mask = self.mask.map(|(kind, mask)| (kind, mask.row(y)));
-            let row = (first..).zip(self.plane.span_mut(y, region));
-            for ((at, block), cover) in row.zip(self.cover.span(y, region)) {
+            for (at, (block, cover)) in (first..).zip(row) {
                 if *cover == [0; LANES] {
                     continue;
                 }
-                let source = content.get(at);
-                let over = self.mode == Mode::SourceOver;
-                if over && source.is_none_or(Block::is_clear) {
+                let source = content.block(at);
+                if over && source.is_clear() {
                     continue;
                 }
-                let source = source.copied().unwrap_or_default();
-                let mut effect = lanes(|i| f32::from(cover[i]) / 255.0);
+                let mut effect = pixels::weights(cover);
                 if let Some((kind, mask)) = &mask {
                     let mask = mask.block(at);
                     effect = lanes(|i| effect[i] * kind.of(mask.get(i)));

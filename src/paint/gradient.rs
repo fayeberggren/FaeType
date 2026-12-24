@@ -33,9 +33,9 @@
 use std::array::from_fn;
 use std::sync::Arc;
 
-use super::pixels::{Block, Cover, LANES, lanes};
+use super::pixels::{Block, Cover, LANES, Plane, blocks, lanes, weights};
 use super::texture::Texture;
-use super::{Affine, Color, Image, Paint, Pixel, Space, fraction, invert};
+use super::{Affine, Bounds, Color, Image, Paint, Pixel, Space, fraction, invert};
 use crate::image::color::{decode, encode};
 
 /// How a colour line extends past its stops.
@@ -180,6 +180,12 @@ struct Part {
 }
 
 impl Part {
+    /// Whether `t` lies in it. O(1).
+    #[inline(always)]
+    fn holds(&self, t: f64) -> bool {
+        (self.from <= t) & (t < self.to)
+    }
+
     /// How far `t` lies from its start to its end. O(1).
     #[inline(always)]
     fn share(&self, t: f64) -> f32 {
@@ -219,7 +225,14 @@ impl Ramp {
         } else {
             line.extend
         };
-        let color = |stop: &Stop| match line.interpolation {
+        // Opaque colours are the same in both sRGB forms.
+        let interpolation = match line.interpolation {
+            Interpolation::SrgbStraight if stops.iter().all(|stop| stop.color[3] >= 1.0) => {
+                Interpolation::SrgbPremultiplied
+            }
+            interpolation => interpolation,
+        };
+        let color = |stop: &Stop| match interpolation {
             Interpolation::LinearPremultiplied => premultiply(stop.color, Space::Linear),
             Interpolation::SrgbPremultiplied => premultiply(stop.color, Space::Srgb),
             Interpolation::SrgbStraight => stop.color.map(fraction),
@@ -241,7 +254,7 @@ impl Ramp {
         Some(Ramp {
             parts: parts.collect(),
             extend,
-            interpolation: line.interpolation,
+            interpolation,
             space,
         })
     }
@@ -253,31 +266,75 @@ impl Ramp {
         u64::from(self.extend != Extend::Pad) + u64::from((self.parts.len() + 1).ilog2() / 4)
     }
 
-    /// The offset `t` moved into the stops' interval, as a line that repeats
-    /// or reflects them has it. O(1).
-    fn within(&self, t: f64) -> f64 {
+    /// The offsets `t` moved into the stops' interval, as a line that repeats or
+    /// reflects them has it. O(1).
+    #[inline(always)]
+    fn within(&self, t: [f64; LANES]) -> [f64; LANES] {
         let (min, max) = (self.parts[0].to, self.parts[self.parts.len() - 1].from);
-        if min <= t && t <= max {
-            return t;
-        }
-        let f = (t - min) / (max - min);
-        match self.extend {
-            Extend::Reflect => {
-                let f = f.rem_euclid(2.0);
-                min + if f <= 1.0 { f } else { 2.0 - f } * (max - min)
-            }
+        let f = lanes(|i| (t[i] - min) / (max - min));
+        let f = if self.extend == Extend::Reflect {
+            let f = lanes(|i| f[i] - 2.0 * (f[i] / 2.0).floor());
+            lanes(|i| if f[i] <= 1.0 { f[i] } else { 2.0 - f[i] })
+        } else {
             // Above the interval each repetition takes (min, max], below it
             // [min, max).
-            _ if t > max => min + (f - f.ceil() + 1.0) * (max - min),
-            _ => min + (f - f.floor()) * (max - min),
-        }
+            let (above, below) = (
+                lanes(|i| f[i] - f[i].ceil() + 1.0),
+                lanes(|i| f[i] - f[i].floor()),
+            );
+            lanes(|i| if t[i] > max { above[i] } else { below[i] })
+        };
+        let moved = lanes(|i| min + f[i] * (max - min));
+        lanes(|i| {
+            if (min <= t[i]) & (t[i] <= max) {
+                t[i]
+            } else {
+                moved[i]
+            }
+        })
     }
 
     /// The last part from `t` or before it on, the first at a NaN. O(log s) for
     /// s stops.
-    fn at(&self, t: f64) -> usize {
+    fn at(&self, t: f64) -> &Part {
         let after = self.parts.partition_point(|part| part.from <= t);
-        after.saturating_sub(1)
+        &self.parts[after.saturating_sub(1)]
+    }
+
+    /// Composites the colours at `offsets` source-over onto `row`, whose blocks
+    /// start with block `first` of the row centred on `y`, weighted by `cover`.
+    /// O(w log s) for the row's w pixels and s stops.
+    #[inline(always)]
+    fn fill(&self, offsets: &impl Offsets, row: &mut [Block], cover: &[Cover], first: i32, y: f64) {
+        let mut near = &self.parts[0];
+        for (at, (block, cover)) in (first..).zip(row.iter_mut().zip(cover)) {
+            if *cover != [0; LANES] {
+                let left = f64::from(at) * LANES as f64;
+                let t = offsets.at(lanes(|i| left + CENTERS[i]), y);
+                block.cover(&self.block(t, &mut near), cover);
+            }
+        }
+    }
+
+    /// The colours in the interpolation's form at the offsets `t` that don't all lie
+    /// in one part, transparent at a NaN. O(k log s) for the k times that one
+    /// lies in another part than the one before, 8 at most, and s stops.
+    #[inline(always)]
+    fn parts(&self, t: &[f64; LANES]) -> Block {
+        let mut block = Block::default();
+        let mut part = &self.parts[0];
+        for (i, &t) in t.iter().enumerate() {
+            if t.is_nan() {
+                continue;
+            }
+            if !part.holds(t) {
+                part = self.at(t);
+            }
+            let share = part.share(t.clamp(f64::MIN, f64::MAX));
+            let color = |c: usize| part.color[c] + part.change[c] * share;
+            block.set(i, [color(0), color(1), color(2), color(3)]);
+        }
+        block
     }
 
     /// The premultiplied colours in the picture's space at the offsets `t`,
@@ -285,45 +342,35 @@ impl Ramp {
     /// then that of these. O(1) in the same part, else O(log s) for s stops, or
     /// O(log s) for each where they lie in different ones.
     #[inline(always)]
-    fn block(&self, t: [f64; LANES], near: &mut usize) -> Block {
+    fn block<'a>(&'a self, t: [f64; LANES], near: &mut &'a Part) -> Block {
         let t = if self.extend == Extend::Pad {
             t
         } else {
-            lanes(|i| self.within(t[i]))
+            self.within(t)
         };
-        let holds =
-            |part: &Part| lanes(|i| (part.from <= t[i]) & (t[i] < part.to)) == [true; LANES];
-        let mut whole = holds(&self.parts[*near]);
+        let holds = |part: &Part| lanes(|i| u64::from(part.holds(t[i]))) == [1; LANES];
+        let mut whole = holds(near);
         if !whole {
             *near = self.at(t[0]);
-            whole = holds(&self.parts[*near]);
+            whole = holds(near);
         }
-        let part = &self.parts[*near];
         let block = if whole {
-            let share = lanes(|i| part.share(t[i]));
-            Block::of(|c| lanes(|i| part.color[c] + part.change[c] * share[i]))
+            let share = lanes(|i| near.share(t[i]));
+            Block::of(|c| lanes(|i| near.color[c] + near.change[c] * share[i]))
         } else {
-            let mut block = Block::default();
-            for (i, t) in t.iter().enumerate().filter(|(_, t)| !t.is_nan()) {
-                let t = t.clamp(f64::MIN, f64::MAX);
-                let part = &self.parts[self.at(t)];
-                let f = part.share(t);
-                for (c, values) in block.0.iter_mut().enumerate() {
-                    values[i] = part.color[c] + part.change[c] * f;
-                }
-            }
-            block
+            self.parts(&t)
         };
         // From the interpolation's form.
         let space = self.space;
         match self.interpolation {
             Interpolation::LinearPremultiplied => convert(block, Space::Linear, space),
             Interpolation::SrgbPremultiplied => convert(block, Space::Srgb, space),
-            Interpolation::SrgbStraight => convert(
-                block.map(|c| premultiply(c, Space::Srgb)),
-                Space::Srgb,
-                space,
-            ),
+            Interpolation::SrgbStraight => {
+                let alpha = lanes(|i| fraction(block.0[3][i]));
+                let color = |c: usize| lanes(|i| fraction(block.0[c][i]) * alpha[i]);
+                let block = Block::of(|c| if c == 3 { alpha } else { color(c) });
+                convert(block, Space::Srgb, space)
+            }
         }
     }
 }
@@ -339,15 +386,9 @@ pub(super) enum Shader {
 /// Where on its colour line a gradient has the colour of a device point.
 #[derive(Clone, Debug)]
 pub(super) enum Offset {
-    /// a x + b y + c.
-    Linear([f64; 3]),
+    Linear(Line),
     Radial(Circles),
-    Sweep {
-        inverse: Affine,
-        center: [f64; 2],
-        start: f64,
-        end: f64,
-    },
+    Sweep(Turn),
 }
 
 impl Shader {
@@ -375,11 +416,11 @@ impl Shader {
                 let (u0, u1) = (d[0] / dd, d[1] / dd);
                 // p = inverse × (x, y): t is affine in x and y.
                 let [ia, ib, ic, id, ie, if_] = inverse;
-                let offset = Offset::Linear([
-                    ia * u0 + ib * u1,
-                    ic * u0 + id * u1,
-                    (ie - g.p0[0]) * u0 + (if_ - g.p0[1]) * u1,
-                ]);
+                let offset = Offset::Linear(Line {
+                    a: ia * u0 + ib * u1,
+                    b: ic * u0 + id * u1,
+                    c: (ie - g.p0[0]) * u0 + (if_ - g.p0[1]) * u1,
+                });
                 Shader::Gradient(Box::new((offset, ramp)))
             }
             Paint::Radial(g) => {
@@ -409,12 +450,12 @@ impl Shader {
                 if g.start == g.end && g.line.extend != Extend::Pad {
                     return None;
                 }
-                let offset = Offset::Sweep {
+                let offset = Offset::Sweep(Turn {
                     inverse: invert(&g.transform)?,
                     center: g.center,
                     start: g.start,
                     end: g.end,
-                };
+                });
                 Shader::Gradient(Box::new((offset, ramp)))
             }
             Paint::Image(paint) => Shader::Image(Box::new(Texture::new(paint, space)?)),
@@ -430,7 +471,7 @@ impl Shader {
             Shader::Solid(_) => 1,
             Shader::Gradient(gradient) => {
                 let (offset, ramp) = &**gradient;
-                let sweeps = matches!(offset, Offset::Sweep { .. });
+                let sweeps = matches!(offset, Offset::Sweep(_));
                 ramp.work() + if sweeps { 3 } else { 1 }
             }
             Shader::Image(texture) if texture.is_upright() => 1,
@@ -438,81 +479,126 @@ impl Shader {
         }
     }
 
-    /// Composites the paint, but an image, source-over onto `row`, whose blocks
-    /// start with block `first` of the device row `y`, weighted by `cover`.
-    /// O(w log s) for the row's w pixels and s stops.
+    /// Composites the paint, but an image, source-over onto the pixels `region`
+    /// of `plane`, weighted by `cover`. O(p log s) for the region's p pixels and
+    /// s stops.
     #[inline(always)]
-    pub(super) fn fill(&self, row: &mut [Block], cover: &[Cover], first: i32, y: i32) {
-        let y = f64::from(y) + 0.5;
-        let left = |i: usize| f64::from(first + i as i32) * LANES as f64 + 0.5;
-        let mut near = 0;
-        // The colours of all the row's blocks, where they are the same.
-        let same = match self {
-            Shader::Solid(color) => Block::splat(*color),
-            Shader::Gradient(gradient) => match &**gradient {
-                (offset @ Offset::Linear([0.0, ..]), ramp) => {
-                    ramp.block(offset.block(left(0), y), &mut near)
+    pub(super) fn fill(&self, region: &Bounds, cover: &Plane<Cover>, plane: &mut Plane<Block>) {
+        let first = blocks(region).start;
+        // The colours of a row, where all have the same.
+        let mut same = Vec::new();
+        if let Shader::Gradient(gradient) = self
+            && let (Offset::Linear(line @ Line { b: 0.0, .. }), ramp) = &**gradient
+        {
+            same.resize(blocks(region).len(), Block::default());
+            let whole = vec![[255; LANES]; same.len()];
+            ramp.fill(line, &mut same, &whole, first, 0.0);
+        }
+        for y in region.y0..region.y1 {
+            let (row, cover) = (plane.span_mut(y, region), cover.span(y, region));
+            if !same.is_empty() {
+                for ((block, color), cover) in row.iter_mut().zip(&same).zip(cover) {
+                    if *cover != [0; LANES] {
+                        block.cover(color, cover);
+                    }
                 }
-                (offset, ramp) => {
-                    for (i, (block, cover)) in row.iter_mut().zip(cover).enumerate() {
-                        if *cover != [0; LANES] {
-                            let colors = ramp.block(offset.block(left(i), y), &mut near);
-                            block.cover(&colors, cover);
+                continue;
+            }
+            let y = f64::from(y) + 0.5;
+            // The colours of all the row's blocks, where they are the same.
+            let level = match self {
+                Shader::Solid(color) => Block::splat(*color),
+                Shader::Gradient(gradient) => {
+                    let (offset, ramp) = &**gradient;
+                    match offset {
+                        Offset::Linear(Line { a: 0.0, b, c }) => {
+                            ramp.block([b * y + c; LANES], &mut &ramp.parts[0])
+                        }
+                        Offset::Linear(line) => {
+                            ramp.fill(line, row, cover, first, y);
+                            continue;
+                        }
+                        Offset::Radial(circles) => {
+                            ramp.fill(circles, row, cover, first, y);
+                            continue;
+                        }
+                        Offset::Sweep(turn) => {
+                            ramp.fill(turn, row, cover, first, y);
+                            continue;
                         }
                     }
-                    return;
                 }
-            },
-            Shader::Image(_) => return,
-        };
-        let opaque = same.0[3] == [1.0; LANES];
-        for (block, cover) in row.iter_mut().zip(cover) {
-            if opaque && *cover == [255; LANES] {
-                *block = same;
-            } else if *cover != [0; LANES] {
-                block.cover(&same, cover);
+                Shader::Image(_) => return,
+            };
+            let opaque = level.0[3] == [1.0; LANES];
+            for (block, cover) in row.iter_mut().zip(cover) {
+                if opaque && *cover == [255; LANES] {
+                    *block = level;
+                } else if *cover != [0; LANES] {
+                    block.over(&level, &weights(cover));
+                }
             }
         }
     }
 }
 
-impl Offset {
-    /// The offsets of the eight points from (`left`, `y`) on, a pixel apart,
-    /// NaN where the gradient has no colour. O(1).
+/// Where the centres of a block's pixels lie from its left side.
+const CENTERS: [f64; LANES] = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5];
+
+/// Where on its colour line a gradient has the colours of points.
+trait Offsets {
+    /// The offsets of the device points at `x` of the row `y`, NaN where the
+    /// gradient has no colour. O(1).
+    fn at(&self, x: [f64; LANES], y: f64) -> [f64; LANES];
+}
+
+/// A linear gradient's offsets: a x + b y + c.
+#[derive(Clone, Debug)]
+pub(super) struct Line {
+    a: f64,
+    b: f64,
+    c: f64,
+}
+
+impl Offsets for Line {
     #[inline(always)]
-    fn block(&self, left: f64, y: f64) -> [f64; LANES] {
-        #[inline(always)]
-        fn each(left: f64, at: impl Fn(f64) -> f64) -> [f64; LANES] {
-            lanes(|i| at(left + i as f64))
-        }
-        match self {
-            Offset::Linear([a, b, c]) => each(left, |x| a * x + b * y + c),
-            Offset::Radial(circles) => each(left, |x| circles.at(x, y)),
-            Offset::Sweep {
-                inverse,
-                center,
-                start,
-                end,
-            } => each(left, |x| {
-                let p = super::apply(inverse, [x, y]);
-                let mut angle = (p[1] - center[1]).atan2(p[0] - center[0]).to_degrees();
-                if angle < 0.0 {
-                    angle += 360.0;
-                }
-                if angle >= 360.0 {
-                    angle -= 360.0;
-                }
-                // Coincident angles pad: the first colour before them, the
-                // last from them on.
-                if start != end {
-                    (angle - start) / (end - start)
-                } else if angle < *start {
-                    f64::MIN
-                } else {
-                    f64::MAX
-                }
-            }),
-        }
+    fn at(&self, x: [f64; LANES], y: f64) -> [f64; LANES] {
+        lanes(|i| self.a * x[i] + self.b * y + self.c)
+    }
+}
+
+/// A sweep gradient's angles around its centre.
+#[derive(Clone, Debug)]
+pub(super) struct Turn {
+    inverse: Affine,
+    center: [f64; 2],
+    start: f64,
+    end: f64,
+}
+
+impl Offsets for Turn {
+    #[inline(always)]
+    fn at(&self, x: [f64; LANES], y: f64) -> [f64; LANES] {
+        lanes(|i| {
+            let p = super::apply(&self.inverse, [x[i], y]);
+            let mut angle = (p[1] - self.center[1]).atan2(p[0] - self.center[0]);
+            angle = angle.to_degrees();
+            if angle < 0.0 {
+                angle += 360.0;
+            }
+            if angle >= 360.0 {
+                angle -= 360.0;
+            }
+            // Coincident angles pad: the first colour before them, the last from
+            // them on.
+            if self.start != self.end {
+                (angle - self.start) / (self.end - self.start)
+            } else if angle < self.start {
+                f64::MIN
+            } else {
+                f64::MAX
+            }
+        })
     }
 }
 
@@ -527,36 +613,33 @@ pub(super) struct Circles {
     a: f64,
 }
 
-impl Circles {
-    /// The largest ω with r(ω) at least 0 whose circle passes through the
-    /// device point (`x`, `y`), NaN without one. O(1).
+impl Offsets for Circles {
+    /// The largest ω with r(ω) at least 0 whose circle passes through the point.
     #[inline(always)]
-    fn at(&self, x: f64, y: f64) -> f64 {
-        let p = super::apply(&self.inverse, [x, y]);
-        let pd = [p[0] - self.c0[0], p[1] - self.c0[1]];
+    fn at(&self, x: [f64; LANES], y: f64) -> [f64; LANES] {
+        let [xx, yx, xy, yy, dx, dy] = self.inverse;
+        let px = lanes(|i| xx * x[i] + xy * y + dx - self.c0[0]);
+        let py = lanes(|i| yx * x[i] + yy * y + dy - self.c0[1]);
         // |pd − ω cd| = r₀ + ω dr: a ω² − 2 b ω + c = 0.
-        let b = pd[0] * self.cd[0] + pd[1] * self.cd[1] + self.r0 * self.dr;
-        let c = pd[0] * pd[0] + pd[1] * pd[1] - self.r0 * self.r0;
+        let b = lanes(|i| px[i] * self.cd[0] + py[i] * self.cd[1] + self.r0 * self.dr);
+        let c = lanes(|i| px[i] * px[i] + py[i] * py[i] - self.r0 * self.r0);
         let radius = |w: f64| self.r0 + w * self.dr;
         if self.a == 0.0 {
-            // Infinite or NaN where b is 0, as no circle passes there.
-            let w = c / (2.0 * b);
-            return if radius(w) >= 0.0 && b != 0.0 {
-                w
-            } else {
-                f64::NAN
-            };
+            return lanes(|i| {
+                // Infinite or NaN where b is 0, as no circle passes there.
+                let w = c[i] / (2.0 * b[i]);
+                let passes = (radius(w) >= 0.0) & (b[i] != 0.0);
+                if passes { w } else { f64::NAN }
+            });
         }
-        // NaN, as both its solutions are, where none is real.
-        let root = (b * b - self.a * c).sqrt();
-        let (w1, w2) = ((b + root) / self.a, (b - root) / self.a);
-        let (high, low) = if w1 >= w2 { (w1, w2) } else { (w2, w1) };
-        if radius(high) >= 0.0 {
-            high
-        } else if radius(low) >= 0.0 {
-            low
-        } else {
-            f64::NAN
-        }
+        // NaN, as both its solutions are, where none is real. The larger one is
+        // that with a root of a's sign.
+        let sign = self.a.signum();
+        let root = lanes(|i| sign * (b[i] * b[i] - self.a * c[i]).sqrt());
+        let high = lanes(|i| (b[i] + root[i]) / self.a);
+        let low = lanes(|i| (b[i] - root[i]) / self.a);
+        let (first, second) = (lanes(|i| radius(high[i])), lanes(|i| radius(low[i])));
+        let low = lanes(|i| if second[i] >= 0.0 { low[i] } else { f64::NAN });
+        lanes(|i| if first[i] >= 0.0 { high[i] } else { low[i] })
     }
 }

@@ -124,19 +124,27 @@ fn encoded([r, g, b, a]: Pixel, form: Form) -> [u8; 4] {
         let (straight, a) = (f64::from(straight), f64::from(a));
         to_byte(match form {
             Form::Linear => srgb_encode(f64::from(fraction(c)).min(a)),
-            Form::Srgb => srgb_encode(srgb_decode(straight) * a),
-            Form::Straight | Form::Alpha => straight,
+            Form::Srgb if a < 1.0 => srgb_encode(srgb_decode(straight) * a),
+            // An opaque pixel's colour is the straight one.
+            Form::Srgb | Form::Straight | Form::Alpha => straight,
         })
     };
     [color(r), color(g), color(b), to_byte(f64::from(a))]
 }
 
-/// How near the middle between two bytes [`encoded`] decides: more than twice
-/// the most that [`steps`] errs.
-const NEAR: f32 = 1.0 / 2048.0;
+/// How near the middle between two bytes [`encoded`] decides a component in
+/// `form`: more than twice the most that [`steps`] errs, which of a straight one
+/// is what a multiplication rounds. O(1).
+#[inline(always)]
+fn near(form: Form) -> f32 {
+    match form {
+        Form::Straight => 1.0 / 32_768.0,
+        _ => 1.0 / 2048.0,
+    }
+}
 
 /// The colour of a premultiplied pixel in `form`, on 0 to 255, not yet
-/// rounded, each component within half of [`NEAR`]. O(1).
+/// rounded, each component within half of [`near`]. O(1).
 #[inline(always)]
 fn steps([r, g, b, a]: Pixel, form: Form) -> [f32; 3] {
     let clamp = |v: f32, most: f32| {
@@ -203,68 +211,67 @@ impl Encode<'_> {
             first.copy_from_slice(&bytes[..first.len()]);
             out = rest;
         }
-        let (whole, part) = out.as_chunks_mut::<N>();
-        let mut last: Option<(&Block, &[u8; N])> = None;
-        for (out, block) in whole.iter_mut().zip(&mut row) {
-            *out = match last {
-                Some((before, bytes)) if block.same(before) => *bytes,
-                _ => encode_block(block, form),
+        let (row, (whole, part)) = (row.as_slice(), out.as_chunks_mut::<N>());
+        let count = whole.len().min(row.len());
+        let (blocks, whole) = (&row[..count], &mut whole[..count]);
+        for i in 0..count {
+            whole[i] = if i > 0 && blocks[i].same(&blocks[i - 1]) {
+                whole[i - 1]
+            } else {
+                encode_block(&blocks[i], form)
             };
-            last = Some((block, out));
         }
-        if let Some(block) = row.next() {
+        if let Some(block) = row.get(count) {
             part.copy_from_slice(&encode_block::<N>(block, form)[..part.len()]);
         }
     }
 }
 
-/// The [`steps`] and the [`alpha_step`] of each of a block's pixels, rounded, as
-/// the bytes of a number from its lowest on, and 1 for one that has a colour
-/// component too near the middle between two bytes for that, else 0. O(1).
+/// A block's pixels in `form`, each as the bytes of a number from its lowest on:
+/// their [`steps`] rounded and their [`alpha_step`]s, and [`encoded`] of a pixel
+/// with a colour component too near the middle between two bytes for that. O(1).
 #[inline(always)]
-fn rounded(block: &Block, form: Form) -> [[u32; LANES]; 2] {
+fn rounded(block: &Block, form: Form) -> [u32; LANES] {
     // Adding 2²³ rounds to a whole number, which the low bits then hold.
     const WHOLE: f32 = (1 << 23) as f32;
-    let (mut out, mut near) = ([0; LANES], [0; LANES]);
+    let (mut out, mut close) = ([0; LANES], [0; LANES]);
     for i in 0..LANES {
         let pixel = block.get(i);
         out[i] = alpha_step(pixel[3]) << 24;
         for (c, step) in steps(pixel, form).into_iter().enumerate() {
             let whole = step + WHOLE;
             out[i] |= (whole.to_bits() & 255) << (8 * c);
-            near[i] |= u32::from((step - (whole - WHOLE)).abs() > 0.5 - NEAR);
+            close[i] |= u32::from((step - (whole - WHOLE)).abs() > 0.5 - near(form));
         }
     }
-    [out, near]
-}
-
-/// The `N` bytes of a block's pixels in `form`: their [`steps`] rounded and their
-/// [`alpha_step`]s, and [`encoded`] of a pixel with a colour component too near
-/// the middle between two bytes for that. O(1).
-#[inline(always)]
-fn encode_block<const N: usize>(block: &Block, form: Form) -> [u8; N] {
-    let mut bytes = [0; N];
-    if form == Form::Alpha {
-        for (byte, &a) in bytes.iter_mut().zip(&block.0[3]) {
-            *byte = alpha_step(a) as u8;
-        }
-        return bytes;
-    }
-    let [r, g, b, a] = block.0;
-    let [mut out, near] = if form != Form::Linear && a == [1.0; LANES] {
-        // Opaque pixels have the same colours in both forms.
-        rounded(&Block([r, g, b, [1.0; LANES]]), Form::Straight)
-    } else {
-        rounded(block, form)
-    };
-    if near.iter().fold(0, |any, near| any | near) != 0 {
+    if close != [0; LANES] {
         for i in 0..LANES {
-            if near[i] != 0 {
+            if close[i] != 0 {
                 out[i] = u32::from_le_bytes(encoded(block.get(i), form));
             }
         }
     }
-    for (bytes, pixel) in bytes.chunks_exact_mut(4).zip(out) {
+    out
+}
+
+/// The `N` bytes of a block's pixels in `form`. O(1).
+#[inline(always)]
+fn encode_block<const N: usize>(block: &Block, form: Form) -> [u8; N] {
+    let mut bytes = [0; N];
+    let [r, g, b, a] = block.0;
+    if form == Form::Alpha {
+        for (byte, a) in bytes.iter_mut().zip(a) {
+            *byte = alpha_step(a) as u8;
+        }
+        return bytes;
+    }
+    let pixels = if form != Form::Linear && a == [1.0; LANES] {
+        // The alphas as constants, which nothing divides by.
+        rounded(&Block([r, g, b, [1.0; LANES]]), Form::Straight)
+    } else {
+        rounded(block, form)
+    };
+    for (bytes, pixel) in bytes.chunks_exact_mut(4).zip(pixels) {
         bytes.copy_from_slice(&pixel.to_le_bytes());
     }
     bytes
