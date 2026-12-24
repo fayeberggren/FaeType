@@ -45,9 +45,6 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
 mod chains;
-mod sweep;
-
-pub use sweep::Sweep;
 
 type P = [i32; 2];
 
