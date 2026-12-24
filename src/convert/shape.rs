@@ -41,7 +41,7 @@ const MAX_UNITS: u16 = 1 << 14;
 const MAX_FLAT: usize = 1 << 20;
 
 /// What a unit of a union's work counts, of at most about 350 instructions
-/// ([`Union::lines`]).
+/// ([`Union::lines`]), beside the points alone, which count as one each.
 const UNITED: u64 = 8;
 
 /// What a contour is made of: the point it starts at, then its lines and
@@ -642,8 +642,11 @@ impl<'a> Glyphs<'a> {
             let whole = raster::Shape::new(&self.polygons, FillRule::NonZero, usize::MAX);
             let (answer, work) = match flat {
                 Some(_) => {
-                    let (rule, limit) = (FillRule::NonZero, *self.work / UNITED);
-                    self.union.lines(whole.polylines(), rule, limit)
+                    let polygons = whole.polylines();
+                    let points = polygons.points.len() as u64;
+                    let limit = points + *self.work / UNITED;
+                    let (answer, work) = self.union.lines(polygons, FillRule::NonZero, limit);
+                    (answer, work.saturating_sub(points))
                 }
                 None => (Answer::TooDear, 0),
             };
@@ -880,7 +883,8 @@ pub mod tests {
     fn an_outline_too_long_to_unite_counts_as_overlapping() {
         let (face, mut work) = (moved(&[], &[]), u64::MAX);
         let mut glyphs = Glyphs::new(&face, false, &mut work).unwrap();
-        // The same arch so many times, of about 360 points once flattened.
+        // Of the same arch so many times, of about 360 points once flattened, and
+        // the work.
         let mut overlaps = |arches: usize| {
             let arch = [[-16_000.0, 0.0], [0.0, 32_000.0], [16_000.0, 0.0]];
             glyphs.shape = Some(Shape {
@@ -888,10 +892,13 @@ pub mod tests {
                 layers: vec![arch.repeat(arches)],
                 ..Shape::default()
             });
-            glyphs.overlaps().unwrap()
+            let before = *glyphs.work;
+            (glyphs.overlaps().unwrap(), before - *glyphs.work)
         };
-        assert_eq!([1, 2, 4000].map(&mut overlaps), [false, true, true]);
-        assert!(u64::MAX - work > MAX_FLAT as u64, "4.000 pass the limit");
+        let [one, two, many] = [1, 2, 4000].map(&mut overlaps);
+        assert_eq!([one.0, two.0, many.0], [false, true, true]);
+        assert!(one.1 < 600, "a clean one takes its points: {}", one.1);
+        assert!(many.1 > MAX_FLAT as u64, "4.000 pass the limit");
     }
 
     #[test]
