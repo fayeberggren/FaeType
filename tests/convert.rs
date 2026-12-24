@@ -12,10 +12,10 @@
 //! [`places::INSIDE`] places inside the design space, at each axis's
 //! extremes, and at each named instance as many as [`COMPARED`] allows,
 //! spread over them. A glyph must keep its advance and a vertical origin that a
-//! table states, and its coverage, drawn at each of [`SIZES`] px per em, may change at no
-//! pixel by more than the distance its curves may move does, as [`allowed`]
-//! says. Lines of text in several scripts must shape alike, but for marks that
-//! a font without anchors has placed by the bounds of its outlines.
+//! table states, and its coverage, drawn at each of [`SIZES`] px per em, may
+//! change at no pixel by more than the distance its curves may move does, as
+//! [`allowed`] says. Lines of text in several scripts must shape alike, but for
+//! marks that a font without anchors has placed by the bounds of its outlines.
 //!
 //! It prints how many glyphs it compared, the greatest change of a pixel at
 //! each size, and what the conversions lost. A set whose data is absent

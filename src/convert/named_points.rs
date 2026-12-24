@@ -30,12 +30,12 @@ const CARETS: usize = 8;
 const APPLE: [(&[u8; 4], u16); 3] = [(b"bsln", 2), (b"lcar", 1), (b"opbd", 1)];
 
 /// Takes the points out of `face`'s tables, and says whether a place is lost
-/// with them, or kerning. Each anchor and coordinate of format 2 becomes one of format 1,
-/// which has the same fields before the point, in its place. The other tables
-/// that give a place by a point alone go, and of `GDEF` its lists of ligature
-/// carets and of the points that anchors use, which gives no place, and of
-/// `kerx` its subtables that name points or tuples. O(b) for the b bytes of its
-/// tables.
+/// with them, or kerning. Each anchor and coordinate of format 2 becomes one of
+/// format 1, which has the same fields before the point, in its place. The other
+/// tables that give a place by a point alone go. Of `GDEF` its lists of ligature
+/// carets and of the points that anchors use go, of which the latter gives no
+/// place, and of `kerx` its subtables that name points or tuples. O(b) for the b
+/// bytes of its tables.
 pub fn forget(face: &mut Sfnt) -> bool {
     let mut lost = false;
     for (tag, first) in APPLE {
