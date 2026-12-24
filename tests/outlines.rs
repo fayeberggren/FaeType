@@ -66,7 +66,7 @@ use std::sync::Arc;
 use faetype::face::{
     Face, FaceInstance, GlyphRaster, MAX_FLATTENED, MAX_REFERENCE_WORK, Scratch, max_flattened,
 };
-use faetype::fit::Mode;
+use faetype::fit::{self, Mode};
 use faetype::flatten::{self, Polygons};
 use faetype::outline::{Command, IDENTITY, MAX_WORK};
 use faetype::overlap::Sweep;
@@ -877,12 +877,15 @@ fn reference_work(instance: &FaceInstance, scratch: &mut Scratch) -> u64 {
     let mut most = 0;
     for glyph in 0..instance.face().glyph_count {
         let mut work = 0;
-        globals.style(scripts, scripts.of(glyph), &mut |c, commands| {
+        let fit = &mut fit::Scratch::default();
+        globals.style(scripts, scripts.of(glyph), fit, &mut |c, points| {
             let Some(glyph) = instance.glyph(c) else {
                 return false;
             };
-            let loaded = instance.outline(glyph, IDENTITY, scratch, commands);
+            let mut commands = Vec::new();
+            let loaded = instance.outline(glyph, IDENTITY, scratch, &mut commands);
             work += scratch.work();
+            points.load(&commands);
             loaded.is_ok()
         });
         most = most.max(work);

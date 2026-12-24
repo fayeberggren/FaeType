@@ -215,16 +215,13 @@ fn every_glyph(
         }
         let mut again = fitted.clone();
         let mut hints = hints;
-        let style = instance.fit_style(glyph).scaled(scale);
-        let hinted = hints.stems.iter().any(|stem| stem.horizontal);
-        fit::fit(
-            &mut again,
-            Some((&mut hints, 0)),
-            globals,
-            scale,
-            || &style,
-            &mut fit_scratch,
-        );
+        let blues = globals.blues(0);
+        let hinted = fit::by_hints(&mut again, &mut hints, blues, scale, &mut fit_scratch);
+        if !hinted {
+            let (units, style) = (globals.units_per_em(), instance.fit_style(glyph));
+            let style = style.scaled(scale);
+            fit::by_outline(&mut again, units, &style, scale, &mut fit_scratch);
+        }
         let refits = moves(&after, &points(&again).all, 1e-3);
         if hinted && refits {
             return Err(format!("{} moves when fitted again by its hints", at()));

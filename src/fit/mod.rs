@@ -41,6 +41,7 @@ pub use globals::{Globals, ScaledStyle, Scripts, Style};
 pub use points::{Point, Points};
 
 use super::outline::{Command, Hints};
+use blues::Blues;
 
 /// How a glyph is fitted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -99,44 +100,51 @@ impl Scratch {
     pub fn stems(&self) -> &[[f32; 2]] {
         &self.stems
     }
+
+    /// Forgets the stems, as for an outline that nothing fits. O(1).
+    pub fn clear(&mut self) {
+        self.stems.clear();
+    }
 }
 
-/// Fits `commands`, an outline in font units, at `scale` pixels per font
-/// unit: by `hints`, a CFF or CFF2 glyph's stem hints and the index of its
-/// Private DICT, when some are horizontal, which are then rewritten to
-/// their fitted positions, and else by outline analysis against `style`,
-/// its script's at that size, which is asked for only then. Analysis leaves
-/// an outline alone that has a coordinate that is not finite. Only y
-/// coordinates change. O(as for [`hinted::fit`] and [`autofit::fit`]).
-pub fn fit<'a>(
+/// Fits `commands`, a CFF or CFF2 glyph in font units, at `scale` pixels per
+/// font unit by its stem `hints`, against the alignment zones `blues` of its
+/// Private DICT, and rewrites those hints to their fitted positions. `false`,
+/// with nothing changed, where none is horizontal. Only y coordinates change.
+/// O(as for [`hinted::fit`]).
+pub fn by_hints(
     commands: &mut [Command],
-    hints: Option<(&mut Hints, usize)>,
-    globals: &Globals,
+    hints: &mut Hints,
+    blues: &Blues,
     scale: f32,
-    style: impl FnOnce() -> &'a ScaledStyle,
+    scratch: &mut Scratch,
+) -> bool {
+    let Scratch { hinted, stems, .. } = scratch;
+    stems.clear();
+    hinted::fit(commands, hints, blues, scale, hinted, stems)
+}
+
+/// Fits `commands`, an outline in font units of a face of `units_per_em`, at
+/// `scale` pixels per font unit by analysing it against `style`, its
+/// script's at that size. An outline that has a coordinate that is not finite
+/// stays as it is. Only y coordinates change. O(as for [`autofit::fit`]).
+pub fn by_outline(
+    commands: &mut [Command],
+    units_per_em: f32,
+    style: &ScaledStyle,
+    scale: f32,
     scratch: &mut Scratch,
 ) {
-    scratch.stems.clear();
-    if commands.is_empty() || !(scale.is_finite() && scale > 0.0) {
-        return;
-    }
-    if let Some((hints, font)) = hints {
-        let (blues, hinted) = (globals.blues(font), &mut scratch.hinted);
-        if hinted::fit(commands, hints, blues, scale, hinted, &mut scratch.stems) {
-            return;
-        }
-    }
-    scratch.points.load(commands);
-    let fitted = autofit::fit(
-        &mut scratch.points,
-        globals.units_per_em(),
-        style(),
-        scale,
-        &mut scratch.autofit,
-        &mut scratch.stems,
-    );
-    if fitted {
-        scratch.points.store(commands);
+    let Scratch {
+        points,
+        autofit,
+        stems,
+        ..
+    } = scratch;
+    stems.clear();
+    points.load(commands);
+    if autofit::fit(points, units_per_em, style, scale, autofit, stems) {
+        points.store(commands);
     }
 }
 

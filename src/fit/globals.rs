@@ -9,14 +9,13 @@
 use std::cmp::Reverse;
 use std::sync::OnceLock;
 
-use super::super::outline::Command;
 use super::super::tables::cff::{MAX_BLUE_VALUES, MAX_OTHER_BLUES};
 use super::super::unicode::props;
 use super::autofit;
 use super::blues::{self, Blues};
 use super::points::{Points, next, previous};
-use super::round;
 use super::scripts::{self, SCRIPTS, Script};
+use super::{Scratch, round};
 
 /// A blue zone in font units: a top zone's overshoot lies at or above its
 /// reference, a bottom zone's at or below.
@@ -275,15 +274,17 @@ impl Globals {
     }
 
     /// The style of the script at place `script` of the face's `scripts`,
-    /// no zones for `None`, measured on the first call: `load` draws a
-    /// character's glyph in font units at the instance, `false` without one.
+    /// no zones for `None`, measured with `scratch` on the first call: `load`
+    /// reads the points of a character's glyph in font units at the instance,
+    /// `false` without one.
     /// O(1), and once a script O(Σ (l_r + p_r log p_r)) for each reference
     /// character's load l_r and points p_r.
     pub fn style(
         &self,
         scripts: &Scripts,
         script: Option<usize>,
-        load: &mut dyn FnMut(char, &mut Vec<Command>) -> bool,
+        scratch: &mut Scratch,
+        load: &mut dyn FnMut(char, &mut Points) -> bool,
     ) -> &Style {
         static NONE: Style = Style {
             zones: Vec::new(),
@@ -294,7 +295,7 @@ impl Globals {
             let covered = &scripts.covered;
             let styles = (self.styles).get_or_init(|| vec![OnceLock::new(); covered.len()]);
             let script = &SCRIPTS[usize::from(covered[place])];
-            styles[place].get_or_init(|| measure(script, self.units_per_em, load))
+            styles[place].get_or_init(|| measure(script, self.units_per_em, scratch, load))
         })
     }
 
@@ -318,37 +319,34 @@ fn median(values: &mut [f32]) -> Option<f32> {
 }
 
 /// The zones and standard stem height of `script` in a face of
-/// `units_per_em`, each of its reference characters drawn once by `load`.
+/// `units_per_em`, each of its reference characters read once by `load`.
 /// O(Σ (l_r + p_r log p_r)) for each one's load l_r and points p_r.
 fn measure(
     script: &Script,
     units_per_em: f32,
-    load: &mut dyn FnMut(char, &mut Vec<Command>) -> bool,
+    scratch: &mut Scratch,
+    load: &mut dyn FnMut(char, &mut Points) -> bool,
 ) -> Style {
     let zones = script.zones.iter().flat_map(|zone| zone.characters.chars());
     let mut characters: Vec<char> = script.standard.chars().chain(zones).collect();
     characters.sort_unstable();
     characters.dedup();
-    let (mut commands, mut points) = (Vec::new(), Points::default());
-    let mut scratch = autofit::Scratch::default();
+    let Scratch {
+        points, autofit, ..
+    } = scratch;
     let mut heights = Vec::new();
     // Each zone's flat and round extrema.
     let mut extrema = vec![(Vec::new(), Vec::new()); script.zones.len()];
     for c in characters {
-        commands.clear();
-        if !load(c, &mut commands) {
-            continue;
-        }
-        points.load(&commands);
-        if points.all.is_empty() {
+        if !load(c, points) || points.all.is_empty() {
             continue;
         }
         if script.standard.contains(c) {
-            autofit::stem_heights(&points, units_per_em, &mut scratch, &mut heights);
+            autofit::stem_heights(points, units_per_em, autofit, &mut heights);
         }
         for (zone, (flats, rounds)) in script.zones.iter().zip(&mut extrema) {
             for _ in zone.characters.matches(c) {
-                if let Some((y, round)) = extremum(&points, zone.top, units_per_em) {
+                if let Some((y, round)) = extremum(points, zone.top, units_per_em) {
                     if round && !zone.flat_only {
                         rounds.push(y);
                     } else if !round {

@@ -19,6 +19,7 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::mem::take;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -1458,23 +1459,37 @@ impl FaceInstance {
     /// [`FaceInstance::fit_globals`] and [`Face::fit_scripts`], and once a
     /// script its reference characters' loads ([`Globals::style`]).
     pub fn fit_style(&self, glyph: u16) -> &fit::Style {
-        self.fit_style_within(glyph, MAX_REFERENCE_WORK)
+        let (scratch, out) = (&mut Scratch::default(), &mut Vec::new());
+        self.fit_style_within(glyph, MAX_REFERENCE_WORK, scratch, out)
     }
 
     /// [`FaceInstance::fit_style`] with the reference characters loaded
-    /// within `left` units of decoder work. O(as for it).
-    fn fit_style_within(&self, glyph: u16, mut left: u64) -> &fit::Style {
-        let (face, globals) = (&self.0.face, self.fit_globals());
-        let (scripts, mut scratch) = (face.fit_scripts(), Scratch::default());
-        globals.style(scripts, scripts.of(glyph), &mut |c, commands| {
+    /// within `left` units of decoder work, each at the end of `out` for as
+    /// long as it is read. What `scratch` tells of its last load stays.
+    /// O(as for it).
+    fn fit_style_within(
+        &self,
+        glyph: u16,
+        mut left: u64,
+        scratch: &mut Scratch,
+        out: &mut Vec<Command>,
+    ) -> &fit::Style {
+        let (face, globals, start) = (&self.0.face, self.fit_globals(), out.len());
+        let (scripts, work) = (face.fit_scripts(), scratch.work);
+        let (hints, mut fit) = (take(&mut scratch.hints), take(&mut scratch.fit));
+        let style = globals.style(scripts, scripts.of(glyph), &mut fit, &mut |c, points| {
             let Some(glyph) = face.glyph(c) else {
                 return false;
             };
             let limit = left.min(MAX_WORK);
-            let loaded = self.outline_within(glyph, IDENTITY, &mut scratch, commands, limit);
+            let loaded = self.outline_within(glyph, IDENTITY, scratch, out, limit);
             left = left.saturating_sub(scratch.work);
+            points.load(&out[start..]);
+            out.truncate(start);
             loaded.is_ok()
-        })
+        });
+        (scratch.hints, scratch.fit, scratch.work) = (hints, fit, work);
+        style
     }
 
     /// Draws `glyph` in font units into `out` as [`FaceInstance::outline`]
@@ -1497,51 +1512,48 @@ impl FaceInstance {
         if mode == Mode::None {
             return Ok(());
         }
-        let face = &self.0.face;
-        let globals = self.fit_globals();
-        let scale = size / f32::from(face.head.units_per_em);
-        let (instance, scaled) = (Arc::as_ptr(&self.0), &mut scratch.scaled);
-        let font = match &face.outlines {
-            // Stem hints are in the units of their charstring.
-            Outlines::Cff(cff) | Outlines::Cff2(cff) if face.matrices.is_empty() => {
-                let table = face
-                    .bytes(&face.tables.cff)
-                    .expect("a CFF face has its table");
-                Some(cff.font(table, glyph).unwrap_or(0))
-            }
-            _ => None,
-        };
-        // The masks count commands from the start of `out`, the fit from
-        // `start`.
-        let shift = |hints: &mut Hints, by: isize| {
-            for (at, _) in &mut hints.masks {
-                *at = at.saturating_add_signed(by);
-            }
-        };
-        if font.is_some() {
-            shift(&mut scratch.hints, -(start as isize));
+        let (face, globals) = (&self.0.face, self.fit_globals());
+        let scale = size / globals.units_per_em();
+        if out.len() == start || !(scale.is_finite() && scale > 0.0) {
+            scratch.fit.clear();
+            return Ok(());
         }
-        fit::fit(
-            &mut out[start..],
-            font.map(|font| (&mut scratch.hints, font)),
-            globals,
-            scale,
-            || {
-                let (key, script) = (size.to_bits(), face.fit_scripts().of(glyph));
-                let cached = scaled.as_ref().is_some_and(|(of, size, last, _)| {
-                    std::ptr::eq(of.as_ptr(), instance) && *size == key && *last == script
-                });
-                if !cached {
-                    let style = self.fit_style(glyph).scaled(scale);
-                    *scaled = Some((Arc::downgrade(&self.0), key, script, style));
+        // Stem hints are in the units of their charstring.
+        if let Outlines::Cff(cff) | Outlines::Cff2(cff) = &face.outlines
+            && face.matrices.is_empty()
+        {
+            let table = face
+                .bytes(&face.tables.cff)
+                .expect("a CFF face has its table");
+            let blues = globals.blues(cff.font(table, glyph).unwrap_or(0));
+            let (commands, hints) = (&mut out[start..], &mut scratch.hints);
+            // The masks count commands from the start of `out`, the fit from
+            // `start`.
+            let shift = |hints: &mut Hints, by: isize| {
+                for (at, _) in &mut hints.masks {
+                    *at = at.saturating_add_signed(by);
                 }
-                &scaled.as_ref().expect("set above").3
-            },
-            &mut scratch.fit,
-        );
-        if font.is_some() {
-            shift(&mut scratch.hints, start as isize);
+            };
+            shift(hints, -(start as isize));
+            let fitted = fit::by_hints(commands, hints, blues, scale, &mut scratch.fit);
+            shift(hints, start as isize);
+            if fitted {
+                return Ok(());
+            }
         }
+        let (key, script) = (size.to_bits(), face.fit_scripts().of(glyph));
+        let instance = Arc::as_ptr(&self.0);
+        let kept = scratch.scaled.as_ref().is_some_and(|(of, size, last, _)| {
+            std::ptr::eq(of.as_ptr(), instance) && *size == key && *last == script
+        });
+        if !kept {
+            let style = self.fit_style_within(glyph, MAX_REFERENCE_WORK, scratch, out);
+            let style = style.scaled(scale);
+            scratch.scaled = Some((Arc::downgrade(&self.0), key, script, style));
+        }
+        let (_, _, _, style) = scratch.scaled.as_ref().expect("set above");
+        let (commands, units) = (&mut out[start..], globals.units_per_em());
+        fit::by_outline(commands, units, style, scale, &mut scratch.fit);
         Ok(())
     }
 
@@ -1609,7 +1621,7 @@ impl FaceInstance {
                 }
             };
         }
-        let mut commands = std::mem::take(&mut scratch.commands);
+        let mut commands = take(&mut scratch.commands);
         commands.clear();
         let loaded = self
             .outline(glyph, IDENTITY, scratch, &mut commands)
@@ -1706,7 +1718,7 @@ impl FaceInstance {
                 return self.outline_flatten(glyph, map, limit, scratch, polygons);
             }
         }
-        let mut commands = std::mem::take(&mut scratch.commands);
+        let mut commands = take(&mut scratch.commands);
         commands.clear();
         let mut drawn = self.draw(glyph, size, mode, transform, scratch, &mut commands);
         let (points, ends) = (polygons.points.len(), polygons.ends.len());
@@ -1878,7 +1890,7 @@ impl FaceInstance {
     ) -> Result<Option<GlyphRaster>> {
         let start = lines.len();
         scratch.tiling.clear();
-        let mut polygons = std::mem::take(&mut scratch.polygons);
+        let mut polygons = take(&mut scratch.polygons);
         polygons.clear();
         let flattened = max_flattened(size);
         let drawn = self.fitted_polygons(
@@ -2464,7 +2476,7 @@ pub mod tests {
         assert_eq!(face.fit_style(1).zones.len(), 6);
         for (loads, zones) in [(17, 6), (16, 5), (13, 5), (12, 3), (11, 2), (2, 2), (1, 0)] {
             let face = FaceInstance::new(face.face().clone(), &[]);
-            let style = face.fit_style_within(1, loads * load);
+            let style = face.fit_style_within(1, loads * load, &mut scratch, &mut Vec::new());
             assert_eq!(style.zones.len(), zones, "{loads} loads");
         }
     }
