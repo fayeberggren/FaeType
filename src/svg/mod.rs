@@ -61,7 +61,9 @@ use element::Kind;
 use style::Context;
 use tree::Tree;
 
-/// The caps on what one document may cost.
+/// The caps on what one document may cost. The elements and path segments that
+/// `input` and `elements` let it have also each let its pictures take 512 pixel
+/// operations more, so fewer of them bound the time that a picture takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// The most input bytes, after an SVG-in-OpenType document is

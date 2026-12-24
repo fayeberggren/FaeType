@@ -2321,8 +2321,9 @@ It may take 2³¹ pixel operations there, and the dearest measured, of a radial
 gradient of 13 stops, take 11,1 ns each on one core of a Ryzen 9 9950X3D. The
 limit is no lower because a real picture takes 1,6 × 10⁹ at 2.900 px, which draw
 in 2,6 s. An SVG document may take 512 more for each element and path segment it
-has. One with as many as its limits hold, 2,8 million, takes up to 1,4 × 10⁹
-more, so 16 seconds, at any size.
+has, of which a `rect` counts 10. One with as many as its limits hold, 6,8
+million in 8 MB, takes up to 3,5 × 10⁹ more, so 39 seconds, at any size.
+Lower `Limits::input` and `Limits::elements` lower that.
 
 | Size, px | A picture at its limit takes up to | Instructions |
 |---|---|---|
