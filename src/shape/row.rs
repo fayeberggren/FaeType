@@ -114,6 +114,12 @@ impl<'a> Row<'a> {
         self.holds = None;
     }
 
+    /// Takes the records from `start` on out again, for reading.
+    pub fn take_back(&mut self, start: Place) -> impl Iterator<Item = Record> {
+        self.marks.truncate(start);
+        self.records.drain(start..)
+    }
+
     /// Has the marks stand for the 64 entries of `word`: if they stood for others,
     /// all glyphs are to be asked. O(1), or O(glyphs) then.
     pub fn stand_for(&mut self, word: usize) {

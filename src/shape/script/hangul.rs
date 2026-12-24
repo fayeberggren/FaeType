@@ -4,7 +4,7 @@
 
 use crate::shape::letter::{is_mark, is_selector};
 use crate::shape::position::advance;
-use crate::shape::read::{CIRCLE, circle};
+use crate::shape::read::CIRCLE;
 use crate::shape::recipe::{ask, plain};
 use crate::shape::{Job, Joiners, Part, Reach, Recipe, Record, Rewrite, Shaper, Stage};
 use crate::unicode::normalize::{compose, decompose_once};
@@ -159,10 +159,16 @@ fn rewrite(job: &mut Job, letter: &mut Vec<Record>) {
         let record = letter[at];
         if !is_tone(record.character) || owned && !leads && at == read || !has(CIRCLE) {
             letter.push(switched(recipe, record, false));
-        } else if is_narrow(record.character) {
-            letter.extend([circle(record), record]);
         } else {
-            letter.extend([record, circle(record)]);
+            let circle = Record {
+                character: CIRCLE,
+                hidden: 0,
+                ..record
+            };
+            letter.extend(match is_narrow(record.character) {
+                true => [circle, record],
+                false => [record, circle],
+            });
         }
     }
     letter.drain(..count);

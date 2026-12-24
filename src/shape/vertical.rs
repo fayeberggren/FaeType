@@ -2,7 +2,7 @@
 //! without the feature `vert`, and the way of the glyphs onto the line and off it.
 
 use super::position::advance;
-use super::{Direction, Job, Record, Run, ShapeCache, ShapedRun};
+use super::{Direction, Job, Run, ShapeCache, ShapedRun};
 use crate::face::FaceInstance;
 use crate::unicode::props::Script;
 
@@ -24,21 +24,10 @@ static FORMS: [(char, char); 33] = [
     ('\u{FF3F}', '\u{FE33}'), ('\u{FF5B}', '\u{FE37}'), ('\u{FF5D}', '\u{FE38}'),
 ];
 
-/// Puts the vertical form in place of each character that has one in the font,
-/// if the run is vertical and has no `vert`. O(characters), times the logs of
-/// the forms and of the font's ranges.
-pub(super) fn stand(job: &Job, characters: &mut [Record]) {
-    if !job.recipe.shaped.is_vertical() || job.recipe.setting(b"vert").is_some() {
-        return;
-    }
-    let face = job.instance.face();
-    for record in characters {
-        if let Ok(at) = FORMS.binary_search_by_key(&record.character, |its| its.0)
-            && face.cmap_glyph(FORMS[at].1).is_some()
-        {
-            record.character = FORMS[at].1;
-        }
-    }
+/// The vertical form of `character`, if it has one. O(log forms).
+pub(super) fn upright(character: char) -> Option<char> {
+    let at = FORMS.binary_search_by_key(&character, |its| its.0);
+    at.ok().map(|at| FORMS[at].1)
 }
 
 /// Moves each glyph from its origin onto the line, as

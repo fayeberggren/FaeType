@@ -2,7 +2,8 @@
 //! glyphs): the font's own forms with variation selectors, splitting, the order
 //! of marks, joining again, spaces that the font lacks, and what is hidden. A
 //! letter is a character with the marks behind it, and more where its script
-//! says so. Its records depend on nothing but its own.
+//! says so. Its records depend on nothing but its own. Most letters are what their
+//! characters are by themselves, and `read.rs` puts those together.
 
 use super::{Job, Recipe, Record, Shaper, Work, hidden, history, position};
 use crate::face::{Advances, Face, Scratch};
@@ -170,7 +171,14 @@ const ORDER: &[u8] = &[
     202, 214, 216, 218, 220, 222, 224, 226, 228, 230, 232, 233, 234, 240, LAST,
 ];
 
-fn rank(character: char) -> u8 {
+/// Whether a mark may leave its place among others that stand in order, or say what
+/// they are.
+pub(super) fn moves(mark: char) -> bool {
+    mark == CGJ || is_selector(mark) || MODIFIERS.contains(mark)
+}
+
+/// The number that `character` sorts by among marks, 0 if it isn't sorted. O(1).
+pub(super) fn rank(character: char) -> u8 {
     let class = match character {
         '\u{F39}' => FIRST_OF_TIBETAN,
         '\u{FC6}' | '\u{1A60}' => LAST,
@@ -191,18 +199,31 @@ impl<'a> Maker<'a> {
         }
     }
 
-    /// Makes a letter of `record` and nothing else, unless its character
-    /// doesn't stay as it is. O(log of the font's ranges).
+    /// Whether the font has `character`. O(log of its ranges).
+    pub fn has(&self, character: char) -> bool {
+        self.face.cmap_glyph(character).is_some()
+    }
+
+    /// Whether there is a character for `first` and a `mark` behind it. O(log of those
+    /// that `first` begins).
+    pub fn joins(&self, first: char, mark: char) -> bool {
+        (self.rules.join)(first, mark).is_some()
+    }
+
+    /// Gives `record`, which has a character, all else that this says. Whether that is
+    /// a letter by itself, and whether the character stays so beside others that stand
+    /// in order and don't join it. O(log of the font's ranges).
     #[inline(always)]
-    pub fn alone(&self, record: &mut Record, scratch: &mut Scratch) -> bool {
-        let whole = self.rules.whole[0] || (self.rules.split)(record.character).is_none();
-        match self.face.cmap_glyph(record.character) {
-            Some(glyph) if whole => record.glyph = glyph,
-            _ => return false,
-        }
+    pub fn alone(&self, record: &mut Record, scratch: &mut Scratch) -> [bool; 2] {
+        let character = record.character;
+        let Some(glyph) = self.face.cmap_glyph(character) else {
+            return [false; 2];
+        };
+        record.glyph = glyph;
         record.history |= history::AS_READ;
         self.finish(record, scratch);
-        true
+        let stays = (self.rules.split)(character).is_none();
+        self.rules.whole.map(|whole| whole || stays)
     }
 
     /// Gives a record with a character and a glyph the rest that these say.
@@ -230,7 +251,7 @@ impl<'a> Maker<'a> {
     pub fn make(&self, characters: &[Record], letter: &mut Vec<Record>, scratch: &mut Scratch) {
         letter.clear();
         if let [mut only] = *characters
-            && self.alone(&mut only, scratch)
+            && self.alone(&mut only, scratch)[0]
         {
             return letter.push(only);
         }

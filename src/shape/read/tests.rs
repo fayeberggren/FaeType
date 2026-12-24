@@ -277,14 +277,27 @@ impl Reading {
 const LATIN: &str = "20 61..63 E1 E2 E4 E7 1EA1 1EA5 1EAD 1E09 1FA 212B 300..304 308 316 323 327 338 344 \
                      34F 41 C5 25CC";
 
+/// What `reader` reads a text as, from its start.
+fn characters(reader: &mut Reader, scratch: &mut Scratch, text: &str) -> Vec<Character> {
+    (reader.cluster, reader.behind_zwj, reader.odd) = Default::default();
+    let characters = text.char_indices();
+    characters.map(|its| reader.read(its, scratch)).collect()
+}
+
 #[test]
 fn the_first_clusters_are_those_of_the_table() {
-    let recipe = Reading::new(Shaper::Default, "61").recipe;
+    Reading::new(Shaper::Default, "61").job("", |job| {
+        let mut reader = Reader::new(job);
+        first_clusters(|text| characters(&mut reader, job.scratch, text));
+    });
+}
+
+fn first_clusters(mut characters: impl FnMut(&str) -> Vec<Character>) {
     let listed = text("200D 1F3FB..1F3FF FF9E FF9F E0020..E007F");
     for character in (0..=0x10_FFFF).filter_map(char::from_u32) {
-        let joins = |before: &str| {
-            let text = format!("{before}{character}");
-            let read = characters(&text, &recipe).pop().expect("a character");
+        let mut joins = |before: &str| {
+            let read = characters(&format!("{before}{character}"));
+            let read = read.last().expect("a character");
             read.cluster as usize != before.len()
         };
         let properties = props::get(character);
@@ -294,12 +307,12 @@ fn the_first_clusters_are_those_of_the_table() {
         assert_eq!(joins("a\u{200D}"), pictograph, "{character:?}");
         assert!(!joins(""), "{character:?}");
     }
-    let clusters = |codes: &str| -> Vec<u32> {
+    let mut clusters = |codes: &str| -> Vec<u32> {
         let text = text(codes);
         let starts: Vec<u32> = text.char_indices().map(|(at, _)| at as u32).collect();
         let number =
-            |read: &Record| starts.binary_search(&read.cluster).expect("a character") as u32;
-        characters(&text, &recipe).iter().map(number).collect()
+            |its: &Character| starts.binary_search(&its.cluster).expect("a character") as u32;
+        characters(&text).iter().map(number).collect()
     };
     // Regional indicators in pairs, counted anew behind any other character.
     assert_eq!(clusters("1F1E6 1F1E7 1F1E8 1F1E9 1F1EA"), [0, 0, 2, 2, 4]);
@@ -633,7 +646,14 @@ fn a_record_has_the_rest_that_its_glyph_and_character_say() {
 #[test]
 fn hidden_characters_say_what_they_are_hidden_as() {
     let reading = Reading::new(Shaper::Default, "61");
-    for character in (0..=0x10_FFFF).filter_map(char::from_u32) {
+    let mut hides = Vec::new();
+    reading.job("", |job| {
+        let reader = Reader::new(job);
+        let characters = (0..=0x10_FFFF).filter_map(char::from_u32);
+        let hidden = |its| (its, reader.learn(its, job.scratch).record.hidden);
+        hides = characters.map(hidden).collect();
+    });
+    for (character, hidden) in hides {
         let expected = match character {
             '\u{200D}' => hidden::ZWJ,
             '\u{200C}' => hidden::ZWNJ,
@@ -642,8 +662,7 @@ fn hidden_characters_say_what_they_are_hidden_as() {
             _ if props::get(character).default_ignorable => hidden::OTHER,
             _ => 0,
         };
-        let read = characters(&character.to_string(), &reading.recipe);
-        assert_eq!(read[0].hidden, expected, "{character:?}");
+        assert_eq!(hidden, expected, "{character:?}");
     }
     let row = reading.row("a\u{200D}\u{200C}\u{E0041}\u{AD}\u{1160}");
     let hidden: Vec<u8> = row.iter().map(|record| record.hidden).collect();
@@ -777,11 +796,18 @@ fn a_run_shaped_against_its_script_turns_its_graphemes_round() {
 /// how these two join, and not how its own letter looks.
 #[test]
 fn a_joiner_goes_round_with_the_letters_that_it_stands_between() {
-    let recipe = Reading::new(Shaper::Default, "61").recipe;
+    let reading = Reading::new(Shaper::Default, "61");
     let turned = |script, codes: &str| {
-        let text = text(codes);
-        let turned = turn(&text, script, characters(&text, &recipe));
-        let codes = turned.iter().map(|record| u32::from(record.character));
+        let (text, mut read) = (text(codes), Vec::new());
+        reading.job(&text, |job| {
+            let mut reader = Reader::new(job);
+            let characters = text.char_indices();
+            read = characters
+                .map(|its| reader.read(its, job.scratch))
+                .collect();
+        });
+        let turned = turn(&text, script, read);
+        let codes = turned.iter().map(|its| u32::from(its.character));
         codes.map(|code| format!("{code:X}")).collect::<Vec<_>>()
     };
     #[rustfmt::skip]
