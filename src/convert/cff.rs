@@ -303,10 +303,11 @@ pub fn cff2(
 /// The `defaultWidthX` and `nominalWidthX` with which the widths of glyphs
 /// with these `advances` take the fewest bytes: the most frequent one, and
 /// that nearest to which, within the reach of one byte and of two, most of the
-/// others are. O(g + w) for g glyphs and the w = 65.536 widths.
-pub fn widths(advances: impl Iterator<Item = u16>) -> [u16; 2] {
+/// others are. O(g + w) for g glyphs, the widest w units wide.
+pub fn widths(advances: impl Iterator<Item = u16> + Clone) -> [u16; 2] {
+    let widest = usize::from(advances.clone().max().unwrap_or(0));
     // The glyphs narrower than each width.
-    let mut counts = vec![0u32; (1 << 16) + 1];
+    let mut counts = vec![0u32; widest + 2];
     for advance in advances {
         counts[usize::from(advance) + 1] += 1;
     }
@@ -320,7 +321,7 @@ pub fn widths(advances: impl Iterator<Item = u16>) -> [u16; 2] {
         let end = (nominal + reach + 1).min(counts.len() - 1);
         counts[end] - counts[nominal.saturating_sub(reach)]
     };
-    let nominal = (0..=usize::from(u16::MAX))
+    let nominal = (0..=widest)
         .rev()
         .max_by_key(|&nominal| within(nominal, 107) + within(nominal, 1131));
     [default as u16, nominal.unwrap_or(0) as u16]
