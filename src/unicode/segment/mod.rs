@@ -14,8 +14,8 @@ use super::props::{self, Class, Place};
 mod data;
 
 use data::ANSWERS;
-/// A break is where the automaton last answered `HOLD`, since what follows allows
-/// one there.
+/// A break is where the automaton last answered `HOLD` before this cell, which may
+/// answer it again, since what follows allows one there.
 pub use data::HELD;
 /// What follows decides whether there is a break here.
 pub use data::HOLD;
