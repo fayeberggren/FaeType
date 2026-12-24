@@ -1466,10 +1466,12 @@ impl FaceInstance {
 
     /// Draws `glyph` in font units into `out` as [`FaceInstance::outline`]
     /// does, grid-fitted under `mode` for `size` device pixels per em:
-    /// only y coordinates move, each by at most a pixel at that size. O(p
-    /// log s + s log s) for p points and s segments or stems beyond the load,
-    /// O(s) more for each `hintmask`, plus what fitting measures of the
-    /// instance for the first glyph fitted by each reference
+    /// only y coordinates move, each by at most a pixel at that size, and the
+    /// commands stay as many and what they are. The pen lies on the grid, so
+    /// that the outline at another phase is this one moved. O(p log s + s log
+    /// s) for p points and s segments or stems beyond the load, O(s) more for
+    /// each `hintmask`, plus what fitting measures of the instance for the
+    /// first glyph fitted by each reference
     /// ([`FaceInstance::fit_globals`], [`FaceInstance::fit_style`]).
     pub fn fitted_outline(
         &self,

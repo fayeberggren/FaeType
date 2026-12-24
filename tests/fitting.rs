@@ -27,6 +27,7 @@ mod references;
 
 use std::borrow::Cow;
 use std::fs;
+use std::mem::discriminant;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -199,7 +200,11 @@ fn every_glyph(
             return Err(format!("{} fits differently when loaded again", at()));
         }
         let (before, after) = (points(&plain).all, points(&fitted).all);
-        if !before.iter().map(|p| p.x).eq(after.iter().map(|p| p.x)) {
+        let kept = plain
+            .iter()
+            .map(discriminant)
+            .eq(fitted.iter().map(discriminant));
+        if !kept || !before.iter().map(|p| p.x).eq(after.iter().map(|p| p.x)) {
             return Err(format!("{} changed commands or x coordinates", at()));
         }
         // Whether two outlines of these points move one by over `most` pixels.
