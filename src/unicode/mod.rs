@@ -15,13 +15,14 @@ pub mod segment;
 /// Whether the primary language subtag of `tag`, a BCP 47 tag or empty, is
 /// one of `languages`. O(bytes of the languages).
 pub(crate) fn has_language(tag: &str, languages: &[&str]) -> bool {
-    languages.iter().any(|language| {
-        let parts = tag.split_at_checked(language.len());
-        parts.is_some_and(|(primary, rest)| {
-            primary.eq_ignore_ascii_case(language)
-                && matches!(rest.chars().next(), None | Some('-' | '_'))
+    !tag.is_empty()
+        && languages.iter().any(|language| {
+            let parts = tag.split_at_checked(language.len());
+            parts.is_some_and(|(primary, rest)| {
+                primary.eq_ignore_ascii_case(language)
+                    && matches!(rest.chars().next(), None | Some('-' | '_'))
+            })
         })
-    })
 }
 
 #[cfg(test)]
