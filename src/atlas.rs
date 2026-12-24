@@ -437,9 +437,11 @@ pub struct GlyphCache {
     frame: u64,
     /// When something was last drawn that lies in no page.
     outside: u64,
-    /// By kind, whether the frame has found no room for an entry, though it
-    /// cleared no page of that kind.
-    full: [bool; 2],
+    /// By kind, how many entries the frame has found no room for.
+    without: [u64; 2],
+    /// By kind, how many frames in a row, up to the last, lacked room for the
+    /// same number of entries, and that number.
+    lacked: [(u64, u64); 2],
     /// The pages that the frame clears before it writes into them.
     cleared: Vec<usize>,
 }
@@ -453,19 +455,33 @@ impl GlyphCache {
     /// frame that used every page of a kind and lacked room, it clears one of
     /// them first: what a screen shows takes far less than the budget, so the
     /// pages hold mostly what it no longer does. They take turns, so that a
-    /// letter that stays in each keeps none of them from being cleared. A
-    /// frame that has just cleared one of a kind asks for no other, so where
-    /// even that leaves too little room, every second frame clears one. O(p)
-    /// for the p pages.
+    /// letter that stays in each keeps none of them from being cleared. Where
+    /// that makes too little room, it waits for twice as many frames before
+    /// each next one, so that a still screen that needs more than the pages
+    /// hold is not drawn anew all the time. It starts anew once a frame had
+    /// room, or lacked it for another number of entries, as what is shown has
+    /// changed. O(p) for the p pages.
     pub fn begin_frame(&mut self) {
         self.now += 1;
         self.frame = self.now;
         let pages = &self.pages;
         self.cleared.retain(|&page| pages[page].hashes.is_empty());
-        let full = std::mem::take(&mut self.full);
+        // After the first frame without room, the third, the seventh, …
+        let clears = |frames: u64| (frames + 1).is_power_of_two();
         for kind in [Kind::Coverage, Kind::Color] {
-            if full[kind as usize] {
-                self.evict(kind, |page| page.cleared);
+            let without = std::mem::take(&mut self.without[kind as usize]);
+            let (frames, before) = &mut self.lacked[kind as usize];
+            // A frame that began with a clear may find another number though it
+            // shows the same.
+            if without == 0 || without != *before && !clears(*frames) {
+                *frames = 0;
+            }
+            *before = without;
+            if without > 0 {
+                *frames += 1;
+                if clears(*frames) {
+                    self.evict(kind, |page| page.cleared);
+                }
             }
         }
     }
@@ -681,8 +697,7 @@ impl GlyphCache {
         });
         let Some((page, (x, y))) = placed else {
             self.outside = now;
-            let mut cleared = self.cleared.iter();
-            self.full[kind as usize] = !cleared.any(|&page| self.pages[page].kind == kind);
+            self.without[kind as usize] += 1;
             return None;
         };
         let slot = Slot {
@@ -877,14 +892,14 @@ mod tests {
             insert(&mut cache, picture(1000 + id), Kind::Color, 256, 256).unwrap();
         }
         assert!(insert(&mut cache, picture(2000), Kind::Color, 256, 256).is_none());
-        // The next frame may evict again, the least recently used first.
+        // The next frame clears the page that was cleared the longest ago.
         cache.begin_frame();
-        cache.find(&picture(0)).unwrap();
+        assert_eq!(cache.cleared(), [0]);
         assert_eq!(
             insert(&mut cache, picture(2000), Kind::Color, 256, 256)
                 .unwrap()
                 .page,
-            1
+            0
         );
     }
 
@@ -1468,8 +1483,7 @@ mod tests {
     }
 
     /// Where lines that stay use every page, a letter without room waits a
-    /// frame for one. A frame that shows more than the pages hold clears one
-    /// every second time.
+    /// frame for one.
     #[test]
     fn a_frame_without_room_makes_the_next_clear_a_page() {
         // 49 entries of 256 px fill the one page that the device gives.
@@ -1496,12 +1510,39 @@ mod tests {
         assert!(draw(&mut cache, 7).is_some() && draw(&mut cache, 50).is_some());
         cache.begin_frame();
         assert!(cache.cleared().is_empty());
-        let clears = (0..10).filter(|_| {
-            assert!(!(0..60).all(|id| draw(&mut cache, id).is_some()));
+    }
+
+    /// 50 letters that stay where 49 have room are drawn anew nine times in
+    /// 1.000 frames. A list that scrolls after them, below a letter that stays,
+    /// has room again in the frame after each one without. One of 60 letters
+    /// clears the page in every second frame.
+    #[test]
+    fn a_page_is_cleared_ever_more_rarely_where_that_makes_no_room() {
+        let mut cache = GlyphCache::new();
+        // Each frame draws its letters, how many of them into new slots and how
+        // many without one.
+        let mut frame = |ids: &mut dyn Iterator<Item = u64>| {
             cache.begin_frame();
-            !cache.cleared().is_empty()
-        });
-        assert_eq!(clears.count(), 5);
+            let (mut new, mut without) = (0, 0);
+            for id in ids {
+                if cache.find(&picture(id)).is_none() {
+                    let one = &mut |index, _| index == 0;
+                    match cache.insert(picture(id), Kind::Color, 256, 256, [0, 0], one) {
+                        Some(_) => new += 1,
+                        None => without += 1,
+                    }
+                }
+            }
+            (new, without)
+        };
+        let drawn = (0..1000).map(|_| frame(&mut (0..50)));
+        assert_eq!(drawn.map(|(new, _)| new).sum::<u32>(), 49 * 10);
+        let list = (100..1100).map(|first| frame(&mut (0..1).chain(first..first + 12)));
+        let without: Vec<u32> = list.map(|(_, without)| without).collect();
+        assert!(without.iter().sum::<u32>() > 10);
+        assert!(without.windows(2).all(|pair| pair[0] == 0 || pair[1] == 0));
+        let long = (2000..2100).map(|first| frame(&mut (first..first + 60)));
+        assert!(long.map(|(new, _)| new).sum::<u32>() <= 49 * 51);
     }
 
     /// A frame that lacks room for a letter asks for a page of the letter's

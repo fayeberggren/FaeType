@@ -778,14 +778,14 @@ fn eviction_keeps_the_entries_the_frame_drew() {
         assert_eq!(pages.draw(&latin, *glyph, style).as_ref(), Some(shown));
     }
     assert_eq!(pages.atlas.cleared(), [0, 1]);
-    // The next frame evicts the colour page for a new entry, and the old
-    // ones are drawn anew.
+    // The next frame clears both pages, as neither kind had room, and the
+    // old entries are drawn anew.
     pages.begin_frame();
     let fresh = style(900, 0);
     let entry = pages.draw(&face, 1, &fresh).unwrap();
     let page = colour[0].1.slot.unwrap().page;
     assert_eq!(entry.slot.unwrap().page, page);
-    assert_eq!(pages.atlas.cleared(), [page]);
+    assert_eq!(pages.atlas.cleared(), [1 - page, page]);
     assert_eq!(entry.pixels(), direct_color(&face, 1, &fresh).unwrap());
     // The picture the full page left out was kept beside it, and moves
     // into an entry now that the page has room, without another render.
