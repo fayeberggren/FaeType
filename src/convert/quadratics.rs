@@ -53,7 +53,16 @@ fn control(curve: [P; 4], n: usize, at: usize) -> P {
     let first = mix(p0, c1, 1.5 / steps);
     let last = mix(p3, c2, 1.5 / steps);
     if n == 1 {
-        mix(first, last, 0.5)
+        let mid = mix(first, last, 0.5);
+        // A rounded handle near an end can take the midpoint past it.
+        let [start, end] = tangents(curve);
+        if dot(minus(mid, p0), start) < 0.0 {
+            p0
+        } else if dot(minus(mid, p3), end) < 0.0 {
+            p3
+        } else {
+            mid
+        }
     } else if at == 0 {
         first
     } else if at == n - 1 {
@@ -419,6 +428,16 @@ mod tests {
         assert_eq!(back[0].len(), 1);
         let [x, y] = minus(back[0][0], q);
         assert!(x.hypot(y) < 1e-9, "{back:?}");
+        // A rounded raised quadratic with a zero handle stays one quadratic.
+        let corner = [
+            [250.0, 1216.0],
+            [253.0, 1216.0],
+            [254.0, 1216.0],
+            [254.0, 1216.0],
+        ];
+        let back = fit(&[corner], 1.0, &mut 0);
+        assert_eq!(back[0].len(), 1);
+        assert!(farthest(corner, &back[0]) <= 1.0);
     }
 
     #[test]
