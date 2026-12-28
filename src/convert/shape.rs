@@ -898,7 +898,7 @@ pub mod tests {
             (b"hmtx", vec![0; face.tables[&Tag::new(b"hmtx")].len()]),
             (b"loca", crate::tables::glyf::loca(&offsets, false).0),
             (b"glyf", glyf),
-            (b"gvar", variations.write(&list, 1).0),
+            (b"gvar", variations.write(&list, 1, &mut [], &[])),
             (b"fvar", axis.concat()),
             (b"maxp", maxp),
         ] {

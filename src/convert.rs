@@ -558,6 +558,7 @@ fn to_cff(
     let mut origins = Vec::new();
     let (mut blank, mut overlaps, mut still, mut redrawn) = (0, 0, 0, false);
     for glyph in 0..count {
+        let before = glyphs.still;
         let placement = glyphs.read(glyph)?;
         let width = if variable {
             None
@@ -569,7 +570,7 @@ fn to_cff(
             Some((advance != default).then(|| more.clamp(i16::MIN.into(), i16::MAX.into())))
         };
         // Of the variations that do not fit, those along one axis after another go.
-        let mut held = false;
+        let mut held = glyphs.still > before;
         let anew = loop {
             let shape = glyphs.shape.as_ref();
             let vsindex = match shape {
@@ -608,7 +609,6 @@ fn to_cff(
         lose(losses, Loss::Hints);
     }
     lose(losses, Loss::Overlaps(overlaps));
-    still += glyphs.still;
     lose(losses, Loss::Still(still));
     let mut tables = [GLYF, LOCA, GVAR, VORG].map(|tag| (tag, None)).to_vec();
     let mut add = |tag, table| tables.push((tag, Some(table)));
@@ -737,14 +737,16 @@ fn to_truetype(
     let [mut horizontal, mut vertical]: [Vec<Metric>; 2] = Default::default();
     let mut bounds: Option<[i16; 4]> = None;
     let mut most = [0; 2];
-    let (mut blank, mut still, mut redrawn) = (0, 0, false);
+    let (mut blank, mut redrawn) = (0, false);
+    let mut still = vec![false; usize::from(count)];
     let mut packed = Packed::default();
     let mut composites = Composites::new(composites::ROOM);
     let mut known = Known::default();
     for glyph in 0..count {
+        let before = glyphs.still;
         let placement = glyphs.read(glyph)?;
         let overlap = glyphs.overlaps()?;
-        let (mut spent, mut held) = (0, false);
+        let (mut spent, mut held) = (0, glyphs.still > before);
         // As in `to_cff`.
         let contours = loop {
             let contours = glyphs.shape.as_ref().and_then(|shape| {
@@ -761,7 +763,7 @@ fn to_truetype(
             held = true;
         };
         blank += usize::from(contours.is_none());
-        still += usize::from(held && contours.is_some());
+        still[usize::from(glyph)] = held && contours.is_some();
         let contours = contours.unwrap_or_else(Contours::none);
         offsets.push(glyf.len() as u32);
         let own = contours.bounds();
@@ -796,7 +798,7 @@ fn to_truetype(
     }
     drop(known);
     let mut spent = 0;
-    let parts = composites.write(&mut glyf, &mut offsets, &mut variations, &mut spent);
+    let (parts, made_of) = composites.write(&mut glyf, &mut offsets, &mut variations, &mut spent);
     glyphs.charge(spent)?;
     lose(losses, Loss::Blank(blank));
     if redrawn {
@@ -810,12 +812,15 @@ fn to_truetype(
     let (loca, long) = glyf::loca(&offsets, false);
     add(GLYF, glyf);
     add(LOCA, loca);
-    if axes > 0 {
-        let (gvar, others) = variations.write(&glyphs.regions, axes);
-        still += glyphs.still + others;
-        lose(losses, Loss::Still(still));
+    let still = if axes > 0 {
+        let gvar = variations.write(&glyphs.regions, axes, &mut still, &made_of);
         add(GVAR, gvar);
-    }
+        let count = still.into_iter().filter(|&held| held).count();
+        lose(losses, Loss::Still(count));
+        count
+    } else {
+        0
+    };
     for (metrics, header, table) in [(horizontal, HHEA, HMTX), (vertical, VHEA, VMTX)] {
         if !metrics.is_empty() {
             let [first, second] = metrics_tables(&face.tables[&header], &metrics);

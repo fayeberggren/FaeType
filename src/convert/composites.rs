@@ -165,16 +165,17 @@ impl Composites {
     }
 
     /// Has the glyphs at `offsets` in `glyf`, with their `variations`, made of
-    /// others where they can be, and returns the most that one is made of. The
-    /// work joins `work`. O(b) for the b bytes of both, O(p × r log r) for p parts
-    /// and the r regions that move them, and O(as for [`Composites::parts`]).
+    /// others where they can be, and returns the most that one is made of and
+    /// the parts of each. The work joins `work`. O(b) for the b bytes of both,
+    /// O(p × r log r) for p parts and the r regions that move them, and O(as
+    /// for [`Composites::parts`]).
     pub fn write(
         self,
         glyf: &mut Vec<u8>,
         offsets: &mut [u32],
         variations: &mut Variations,
         work: &mut u64,
-    ) -> usize {
+    ) -> (usize, Vec<Vec<(u16, usize)>>) {
         let parts = self.parts(offsets);
         let old = std::mem::take(variations);
         let mut old = old.glyphs();
@@ -242,7 +243,8 @@ impl Composites {
             *offset = end as u32;
         }
         glyf.truncate(end);
-        parts.iter().map(Vec::len).max().unwrap_or(0)
+        let most = parts.iter().map(Vec::len).max().unwrap_or(0);
+        (most, parts)
     }
 }
 
@@ -304,7 +306,7 @@ mod tests {
             variations.push(contours.counts()[0], contours.varied(), &moves, &mut 0);
             composites.push(&contours, moves, overlap, &mut 0);
         }
-        let most = composites.write(&mut glyf, &mut offsets, &mut variations, &mut 0);
+        let (most, _) = composites.write(&mut glyf, &mut offsets, &mut variations, &mut 0);
         assert_eq!(offsets[glyphs.len()] as usize, glyf.len());
         let own = offsets
             .windows(2)

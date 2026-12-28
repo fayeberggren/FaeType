@@ -29,8 +29,9 @@ const KNOWN: usize = 1 << 16;
 /// Contours drawn before.
 #[derive(Debug, Default)]
 pub struct Known {
-    /// Where each has its points, by its [`Shape::key`], and how many.
-    places: HashMap<Key, (usize, usize)>,
+    /// Where each has its points, by its [`Shape::key`], how many, and whether
+    /// any curve was drawn anew.
+    places: HashMap<Key, (usize, usize, bool)>,
     /// First 1 for each point of a contour that lies on the curve and 0 for others,
     /// then, for each layer, how far each lies from the first of the outline, rounded
     /// down.
@@ -87,7 +88,7 @@ impl Contours {
             first.clear();
             let place = |points: &Vec<[f64; 2]>| points[0].map(|value| value.floor() as i32);
             first.extend(peaks.iter().map(place));
-            if let Some(&(start, count)) = known.places.get(&key) {
+            if let Some(&(start, count, anew)) = known.places.get(&key) {
                 let (on, layers) = known.points[start..].split_at(count);
                 contours.on.extend(on.iter().map(|on| on[0] != 0));
                 contours.ends.push(contours.on.len());
@@ -96,12 +97,13 @@ impl Contours {
                     let place = |by: &[i16; 2]| from_fn(|axis| first[axis] + i32::from(by[axis]));
                     own.extend(layer.iter().map(place));
                 }
+                redrawn |= anew;
                 continue;
             }
             shape.rise(&mut peaks, work);
             layers.iter_mut().for_each(Vec::clear);
             on.clear();
-            let mut at = 0;
+            let (mut at, mut anew) = (0, false);
             for verb in verbs {
                 let start = at;
                 at += verb.points();
@@ -113,7 +115,7 @@ impl Contours {
                     let controls = fit.fit(&curves, tolerance, &mut spent);
                     *work += WORK * spent as u64;
                     let count = controls.len() / curves.len();
-                    redrawn |= count > 1;
+                    anew |= count > 1;
                     on.extend((0..count).map(|_| false));
                     for (layer, controls) in layers.iter_mut().zip(controls.chunks_exact(count)) {
                         layer.extend(controls);
@@ -126,13 +128,14 @@ impl Contours {
                 }
                 on.extend((1..kept).map(|_| false).chain([true]));
             }
+            redrawn |= anew;
             let from = contours.on.len();
             contours.push(&shape.wholes(&layers, 1.0), &on);
             if contours.on.len() > MAX_POINTS {
                 return None;
             }
             if contours.on.len() > from {
-                contours.keep(from, &first, key, known);
+                contours.keep(from, &first, key, anew, known);
             }
         }
         let moves = |layer: &Vec<[i32; 2]>| layer.iter().any(|by| *by != [0; 2]);
@@ -193,7 +196,7 @@ impl Contours {
     /// Has the points from `from` on, a contour whose layers `first` is near,
     /// `known` by `key`, if they are not too many and none lies too far from there.
     /// O(p × l) for p points in l layers.
-    fn keep(&self, from: usize, first: &[[i32; 2]], key: Key, known: &mut Known) {
+    fn keep(&self, from: usize, first: &[[i32; 2]], key: Key, redrawn: bool, known: &mut Known) {
         let on = &self.on[from..];
         let count = on.len() * (self.layers.len() + 1);
         if known.points.len() + count > KNOWN {
@@ -216,7 +219,7 @@ impl Contours {
             }));
         }
         if near {
-            known.places.insert(key, (start, on.len()));
+            known.places.insert(key, (start, on.len(), redrawn));
         } else {
             known.points.truncate(start);
         }
@@ -373,10 +376,17 @@ impl Variations {
         self.ends.push(self.tuples.len());
     }
 
-    /// The table, over `axes` axes, and how many glyphs it leaves without
-    /// their variations, whose deltas pass what its offsets reach. O(b) for
-    /// its b bytes, and O(r × (a + log r)) for r regions of a axes.
-    pub fn write(&self, regions: &Regions, axes: usize) -> (Vec<u8>, usize) {
+    /// The table, over `axes` axes, marking in `still` every glyph whose own
+    /// variations pass what its offsets reach, and every composite whose `parts`
+    /// name one of them. O(b + p) for its b bytes and p composite parts, and
+    /// O(r × (a + log r)) for r regions of a axes.
+    pub fn write(
+        &self,
+        regions: &Regions,
+        axes: usize,
+        still: &mut [bool],
+        parts: &[Vec<(u16, usize)>],
+    ) -> Vec<u8> {
         let mut counts: BTreeMap<u16, usize> = BTreeMap::new();
         for (region, _) in &self.tuples {
             *counts.entry(*region).or_default() += 1;
@@ -419,15 +429,19 @@ impl Variations {
         let headers: BTreeMap<u16, Vec<u8>> = (counts.into_keys())
             .map(|region| (region, header(regions.get(region))))
             .collect();
-        let (mut data, mut offsets, mut left_out) = (Vec::new(), vec![0], 0);
-        for (tuples, deltas) in self.glyphs() {
+        let (mut data, mut offsets) = (Vec::new(), vec![0]);
+        let mut dropped = vec![false; self.ends.len()];
+        for (glyph, (tuples, deltas)) in self.glyphs().enumerate() {
             let own = tuples.iter().map(|(region, _)| 2 + headers[region].len());
             let start = 4 + own.sum::<usize>();
             let fits = start <= 0xffff
                 && tuples.len() <= MAX_TUPLES
                 && tuples.iter().all(|(_, size)| *size <= 0xffff);
             if !fits {
-                left_out += 1;
+                dropped[glyph] = true;
+                if let Some(held) = still.get_mut(glyph) {
+                    *held = true;
+                }
             } else if !tuples.is_empty() {
                 // Every tuple shares the point numbers, 0 of them for all.
                 data.extend((tuples.len() as u16 | SHARED_POINTS).to_be_bytes());
@@ -442,6 +456,13 @@ impl Variations {
             }
             offsets.push(data.len() as u32);
         }
+        for (glyph, own) in parts.iter().enumerate() {
+            if own.iter().any(|&(part, _)| dropped[usize::from(part)])
+                && let Some(held) = still.get_mut(glyph)
+            {
+                *held = true;
+            }
+        }
         let (offsets, long) = crate::tables::glyf::loca(&offsets, false);
         let shared_at = 20 + offsets.len();
         let data_at = shared_at + 2 * axes * shared.len();
@@ -455,7 +476,7 @@ impl Variations {
         out.extend(offsets);
         words(&mut out, &mut shared.into_iter().flat_map(|(_, peak)| peak));
         out.extend(data);
-        (out, left_out)
+        out
     }
 }
 
@@ -597,5 +618,41 @@ mod tests {
         assert_eq!(packed(&[1, 0, -2, 0, 0, 3]), [2, 1, 0, 254, 0x81, 0, 3]);
         assert_eq!(packed(&[300, 5, -300]), [0x42, 1, 44, 0, 5, 254, 212]);
         assert_eq!(packed(&[300, 5]), [0x40, 1, 44, 0, 5]);
+    }
+
+    #[test]
+    fn a_known_contour_from_a_failed_glyph_still_counts_as_redrawn() {
+        let curve = [[0.0, 0.0], [0.0, 276.0], [224.0, 500.0], [500.0, 500.0]];
+        let one = Shape {
+            verbs: vec![Verb::Move, Verb::Cubic],
+            layers: vec![curve.to_vec()],
+            ..Shape::default()
+        };
+        let failing = Shape {
+            verbs: vec![Verb::Move, Verb::Cubic, Verb::Move, Verb::Line],
+            layers: vec![[&curve[..], &[[0.0, 0.0], [40_000.0, 0.0]]].concat()],
+            ..Shape::default()
+        };
+        let mut known = Known::default();
+        assert!(Contours::new(&failing, 0.5, &mut known, &mut 0).is_none());
+        let (_, redrawn) = Contours::new(&one, 0.5, &mut known, &mut 0).unwrap();
+        assert!(redrawn);
+    }
+
+    #[test]
+    fn dropped_variations_mark_composites_that_use_the_glyph() {
+        let mut regions = Regions::default();
+        let region = regions.id([[0, 0x4000, 0x4000]].into()).unwrap();
+        let mut variations = Variations::default();
+        // Glyph 0 has too many delta bytes (> 65.535) for one tuple; glyph 1 is
+        // a composite made of glyph 0 whose own tuple fits.
+        let big: Vec<[i32; 2]> = (0..18_000).map(|at| [300 + at % 7, -300]).collect();
+        variations.push(big.len(), [(region, &big[..])].into_iter(), &[], &mut 0);
+        let small = [[1, 0]];
+        variations.push(1, [(region, &small[..])].into_iter(), &[], &mut 0);
+        let mut still = [false; 2];
+        let parts = [vec![], vec![(0, 0)]];
+        let _ = variations.write(&regions, 1, &mut still, &parts);
+        assert_eq!(still, [true, true]);
     }
 }

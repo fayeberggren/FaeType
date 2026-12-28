@@ -102,8 +102,12 @@ impl Layers {
     }
 
     /// Gives every layer as many points as the default one, new ones moved by
-    /// nothing. O(p) for p new points.
+    /// nothing, or leaves out the variations where they pass [`MAX_LAYERED`].
+    /// O(p) for p new points.
     fn fill(&mut self) {
+        if self.points.len() == 1 || !self.room(0) {
+            return;
+        }
         let count = self.points[0].len();
         for points in &mut self.points[1..] {
             points.resize(count, [0.0; 2]);
@@ -113,6 +117,9 @@ impl Layers {
     /// Whether the layers so far have room, with `more` points in each, without
     /// which the variations go. O(1), and O(r) for r regions that go.
     fn room(&mut self, more: usize) -> bool {
+        if self.regions.is_empty() {
+            return true;
+        }
         let fits = self.regions.len() <= MAX_REGIONS
             && (self.points[0].len() + more) * self.points.len() <= MAX_LAYERED;
         if !fits {

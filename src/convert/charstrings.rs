@@ -151,6 +151,8 @@ struct Known {
     bytes: u32,
     /// Where [`Charstrings::ends`] has its own.
     ends: u32,
+    /// Whether any curve took the place of several.
+    redrawn: bool,
 }
 
 /// Where the symbols of a contour are, without those of the way to its start: at
@@ -278,7 +280,12 @@ impl Charstrings {
                 let place = |value: f64| (value * scale).floor() as i32;
                 points[0].map(place)
             }));
-            if let Some(&Known { ends, .. }) = self.known.get(&key) {
+            if let Some(&Known {
+                ends,
+                redrawn: anew,
+                ..
+            }) = self.known.get(&key)
+            {
                 let ends = self.ends[ends as usize..].iter().zip(&first);
                 let place = |(ends, first): (&[[i32; 2]; 2], &[i32; 2])| {
                     (ends.map(|end| from_fn(|axis| first[axis] + end[axis]))).to_vec()
@@ -287,9 +294,11 @@ impl Charstrings {
                 self.start(&self.steps(&ends, 1, &last)?);
                 (last.iter_mut().zip(&ends)).for_each(|(last, ends)| *last = ends[1]);
                 self.repeat(key);
+                redrawn |= anew;
             } else {
                 shape.rise(&mut contour.points, work);
-                redrawn |= contour.draw(shape, verbs, self.grid, self.tolerance, work);
+                let anew = contour.draw(shape, verbs, self.grid, self.tolerance, work);
+                redrawn |= anew;
                 let layers = shape.wholes(&contour.drawn, scale);
                 // A line that ends the contour goes, as this ends where it starts.
                 let line = usize::from(contour.verbs.ends_with(&[Verb::Line]));
@@ -317,6 +326,7 @@ impl Charstrings {
                     },
                     bytes: (self.bytes - bytes) as u32,
                     ends,
+                    redrawn: anew,
                 };
                 self.known.insert(key, known);
             }
@@ -819,5 +829,35 @@ mod tests {
             let (alone, _) = super::super::cff::cff(alone, &fields);
             assert_eq!(drawn(&table, glyph), drawn(&alone, 0), "glyph {glyph}");
         }
+    }
+
+    #[test]
+    fn a_known_contour_from_a_failed_glyph_still_counts_as_redrawn() {
+        // Two smooth quadratics that join into one cubic, repeated in a glyph
+        // that then fails on a far point, and reused alone in the next glyph.
+        let curve = [
+            [0.0, 0.0],
+            [0.0, 100.0],
+            [50.0, 175.0],
+            [100.0, 250.0],
+            [200.0, 300.0],
+        ];
+        let verbs = [Verb::Move, Verb::Quad, Verb::Quad];
+        let one = Shape {
+            verbs: verbs.to_vec(),
+            layers: vec![curve.to_vec()],
+            ..Shape::default()
+        };
+        let mut failing = Shape {
+            verbs: [&verbs[..], &verbs, &[Verb::Move, Verb::Line]].concat(),
+            layers: vec![[&curve[..], &curve, &[[-20_000.0, 0.0], [20_000.0, 0.0]]].concat()],
+            ..Shape::default()
+        };
+        failing.layers[0][5..10]
+            .iter_mut()
+            .for_each(|point| point[0] += 10.0);
+        let mut charstrings = Charstrings::new(0, 0.5);
+        assert_eq!(charstrings.push(Some(&failing), None, 0, &mut 0), None);
+        assert_eq!(charstrings.push(Some(&one), None, 0, &mut 0), Some(true));
     }
 }
