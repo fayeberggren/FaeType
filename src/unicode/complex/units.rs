@@ -1,7 +1,7 @@
-//! The spelling units of Thai, Lao, Khmer, and Myanmar text, between which a
-//! word can start, and the rows of a table of weights that they name.
-//! `tools/ucd-gen/` compiles this file too: it counts for a table what the
-//! crate reads from it.
+//! The spelling units of Thai, Lao, Khmer, Myanmar, Chinese, and Japanese
+//! text, between which a word can start, and the rows of a table of weights
+//! that they name. `tools/ucd-gen/` compiles this file too: it counts for a
+//! table what the crate reads from it.
 
 use Script::*;
 
@@ -12,6 +12,8 @@ pub enum Script {
     Lao,
     Khmer,
     Myanmar,
+    /// Han, hiragana, and katakana, for word segmentation only.
+    HanKana,
 }
 
 /// What a character is and does, as flags. A letter, with which a cluster
@@ -112,35 +114,76 @@ const MYANMAR: [u8; 256] = classes(&[
 
 impl Script {
     /// The script of the letter that the UTF-8 text `bytes` starts with, if
-    /// it is one of these scripts' blocks. O(1).
-    pub fn of(bytes: &[u8]) -> Option<Script> {
+    /// it is one of these scripts' blocks. `han_kana` includes Han, hiragana,
+    /// and katakana. O(1).
+    pub fn of(bytes: &[u8], han_kana: bool) -> Option<Script> {
         let script = match *bytes {
             [0xE0, 0xB8 | 0xB9, _, ..] => Thai,
             [0xE0, 0xBA | 0xBB, _, ..] => Lao,
             [0xE1, 0x80..=0x82, _, ..] => Myanmar,
             [0xE1, 0x9E | 0x9F, _, ..] => Khmer,
+            [0xE3..=0xE9 | 0xEF | 0xF0, ..] if han_kana => HanKana,
             _ => return None,
         };
         (script.class(bytes).0 & LETTER != 0).then_some(script)
     }
 
-    /// The flags of the character that `bytes` starts with, 0 for one of
-    /// another block that joins no letters, and a number for it, never 0. O(1).
-    pub fn class(self, bytes: &[u8]) -> (u8, u8) {
+    /// The flags of the character that `bytes` starts with (0 for one of
+    /// another block that joins no letters), a non-zero number for it, and its
+    /// UTF-8 byte length. O(1).
+    pub fn class(self, bytes: &[u8]) -> (u8, u32, usize) {
+        if self == HanKana {
+            return match *bytes {
+                [a @ (0xE3..=0xE9 | 0xEF), b, c, ..] => {
+                    let cp = (u32::from(a & 0x0F) << 12)
+                        | (u32::from(b & 0x3F) << 6)
+                        | u32::from(c & 0x3F);
+                    match cp {
+                        0x3005
+                        | 0x3007
+                        | 0x3041..=0x3096
+                        | 0x309B..=0x309F
+                        | 0x30A1..=0x30FA
+                        | 0x30FC..=0x30FF
+                        | 0x31F0..=0x31FF
+                        | 0x3400..=0x4DBF
+                        | 0x4E00..=0x9FFF
+                        | 0xF900..=0xFAFF => (LETTER, cp, 3),
+                        0x3099..=0x309A | 0xFE00..=0xFE0F => (MARK, cp, 3),
+                        _ => (0, 0, 0),
+                    }
+                }
+                // CJK Unified Ideographs Extensions B–I (U+20000..=U+3FFFF).
+                [0xF0, b @ 0xA0..=0xBF, c, d, ..] => {
+                    let cp = (u32::from(b & 0x3F) << 12)
+                        | (u32::from(c & 0x3F) << 6)
+                        | u32::from(d & 0x3F);
+                    (LETTER, cp, 4)
+                }
+                // Ideographic Variation Selectors (U+E0100..=U+E01EF).
+                [0xF3, 0xA0, c @ 0x84..=0x87, d, ..] if c < 0x87 || d <= 0xAF => {
+                    let cp = 0xE0000 | (u32::from(c & 0x3F) << 6) | u32::from(d & 0x3F);
+                    (MARK, cp, 4)
+                }
+                [0xE2, 0x80, c @ (0x8C | 0x8D), ..] => (MARK | TONE, u32::from(c), 3),
+                _ => (0, 0, 0),
+            };
+        }
         let (first, second, classes) = match self {
             Thai => (0xE0, 0x2E, &THAI),
             Lao => (0xE0, 0x2E, &LAO),
             Khmer => (0xE1, 0x27, &KHMER),
             Myanmar => (0xE1, 0x20, &MYANMAR),
+            HanKana => unreachable!(),
         };
         match *bytes {
             [a, b, c, ..] if a == first && b >> 2 == second => {
                 let low = b << 6 | c & 0x3F;
-                (classes[usize::from(low)], !low)
+                (classes[usize::from(low)], u32::from(!low), 3)
             }
             // The zero width joiner and non-joiner.
-            [0xE2, 0x80, 0x8C | 0x8D, ..] => (MARK | TONE, 1),
-            _ => (0, 0),
+            [0xE2, 0x80, 0x8C | 0x8D, ..] => (MARK | TONE, 1, 3),
+            _ => (0, 0, 0),
         }
     }
 }
@@ -157,6 +200,12 @@ pub struct Units<'a> {
     /// starts, its characters' numbers, and how many bits those take, modulo
     /// 64; at the run's end, 0 for both.
     place: usize,
+    /// Byte offset right after the first letter of the run.
+    first_end: usize,
+    /// Byte offset of the last base letter read, and of the last mark on it
+    /// (or the base letter itself if it has none).
+    last_base: usize,
+    last_mark: usize,
     key: u64,
     bits: u32,
     /// Whether a unit can start with that cluster, and whether the next letter
@@ -169,11 +218,15 @@ impl<'a> Units<'a> {
     /// The units of the run that starts at `start` in the UTF-8 `text`, with a
     /// letter of `script`. O(length of the first cluster).
     pub fn new(text: &'a [u8], start: usize, script: Script) -> Units<'a> {
+        let first_end = start + script.class(&text[start..]).2;
         let mut units = Units {
             script,
             text,
             next: start,
             place: start,
+            first_end,
+            last_base: start,
+            last_mark: start,
             key: 0,
             bits: 0,
             starts: true,
@@ -188,6 +241,19 @@ impl<'a> Units<'a> {
         self.place
     }
 
+    /// Where the first letter of the run ends. O(1).
+    #[allow(dead_code)]
+    pub fn first_end(&self) -> usize {
+        self.first_end
+    }
+
+    /// The byte offsets of the last base letter of the run and its last mark
+    /// (equal when it has no trailing mark). O(1).
+    #[allow(dead_code)]
+    pub fn last_cluster(&self) -> (usize, usize) {
+        (self.last_base, self.last_mark)
+    }
+
     /// Where the run ends, once its last unit is read. O(1).
     pub fn end(&self) -> Option<usize> {
         (self.place == self.next).then_some(self.place)
@@ -196,21 +262,25 @@ impl<'a> Units<'a> {
     /// Reads a cluster. O(its length).
     fn read(&mut self) {
         self.place = self.next;
-        let (class, number) = self.script.class(&self.text[self.next..]);
+        let (class, number, len) = self.script.class(&self.text[self.next..]);
         if class & LETTER == 0 {
             (self.key, self.bits, self.starts) = (0, 0, true);
             return;
         }
+        self.last_base = self.place;
+        self.last_mark = self.place;
+        self.next += len;
         (self.key, self.bits) = (u64::from(number), 8);
         self.starts = !self.bound && class & JOINS == 0;
         self.bound = class & BINDS != 0;
         let mut bare = true;
         loop {
-            self.next += 3;
-            let (class, number) = self.script.class(&self.text[self.next..]);
+            let (class, number, len) = self.script.class(&self.text[self.next..]);
             if class & MARK == 0 {
                 return;
             }
+            self.last_mark = self.next;
+            self.next += len;
             self.key = self.key.rotate_left(8) ^ u64::from(number);
             self.bits = (self.bits + 8) & 63;
             self.starts &= class & KILLS == 0 && !(bare && class & KILLS_BARE != 0);

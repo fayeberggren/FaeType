@@ -415,13 +415,39 @@ fn words_are_found_where_no_space_parts_them() {
     assert_eq!(split("ภาษาພາສາลาว5"), ["ภาษา", "ພາສາ", "ลาว", "5"]);
     assert_eq!(split("a\u{E31}ไทย"), ["a\u{E31}", "ไทย"]);
     assert_eq!(split("ខ្មែរ។"), ["ខ្មែរ", "។"]);
+    // Chinese and Japanese words are split by learnt weights, while
+    // punctuation, spaces, Latin, and digits still break by UAX #29.
+    assert_eq!(
+        split("我喜欢自然语言处理。"),
+        ["我", "喜欢", "自然", "语言", "处理", "。"]
+    );
+    assert_eq!(
+        split("東京都に住んでいます。"),
+        ["東京", "都", "に", "住ん", "で", "い", "ます", "。"]
+    );
+    // Combining kana voiced marks and variation selectors stay attached to
+    // their base character, and 4-byte CJK Extension B characters work cleanly.
+    assert!(!words("か\u{3099}き").any(|at| at == 3));
+    assert!(!words("漢\u{E0100}字").any(|at| at == 3));
+    assert_eq!(
+        split("漢\u{E0100}字\u{20000}").concat(),
+        "漢\u{E0100}字\u{20000}"
+    );
+    // Line breaking does not suppress UAX #14 breaks inside Chinese/Japanese
+    // words.
+    assert_eq!(
+        line_breaks("東京都", true)
+            .map(|b| b.offset)
+            .collect::<Vec<_>>(),
+        vec![3, 6, 9]
+    );
 }
 
 /// The rules skip a run of letters whose words are found otherwise, but give what
 /// they do when they read it, whatever stands around it.
 #[test]
 fn runs_are_skipped_as_if_read() {
-    let characters: Vec<char> = "กขาัเ่ๆກາကာခမកា\u{200C}\u{200D}\u{200D}\u{301}\u{2060}\"«»'/-.,:%$()19aא\u{1B05}👩🇳 \n中あー"
+    let characters: Vec<char> = "กขาัเ่ๆກາကာခမកា\u{200C}\u{200D}\u{200D}\u{301}\u{2060}\"«»'/-.,:%$()19aא\u{1B05}👩🇳 \n中あー々カ\u{3099}\u{20000}_"
         .chars()
         .collect();
     let mut random = 1u32;
@@ -447,9 +473,11 @@ fn runs_are_skipped_as_if_read() {
         while let Some(mut run) = next {
             let start = run.at;
             let words: Vec<usize> = run.by_ref().collect();
-            expected.retain(|at| !(start + 1..run.at).contains(at) || words.contains(at));
+            expected.retain(|at| !(start + 1..run.at).contains(at));
+            expected.extend(words);
             next = run.following();
         }
+        expected.sort_unstable();
         assert_eq!(words(&text).collect::<Vec<_>>(), expected, "{text:?}");
     }
 }

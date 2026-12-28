@@ -51,16 +51,17 @@ authorization of the copyright holder.
 
 ================================================================================
 Texts whose words are marked, and counts of words
-Used for: the weights in src/unicode/tables/words.bin, which
-tools/ucd-gen/src/words.rs learns from them. The texts are not in it
+Used for: the weights in src/unicode/tables/words.bin and
+src/unicode/tables/words_cj.bin, which tools/ucd-gen/src/words.rs learns from
+them. The texts are not in the tables
 ================================================================================
 
 Under the Creative Commons Attribution 4.0 International licence
 (https://creativecommons.org/licenses/by/4.0/):
 
-TUFS Asian Language Parallel Corpus (TALPCo), its Thai and Burmese parts, by
-Hiroki Nomoto, Kenji Okano, Sunisa Wittayapanyanon, Junta Nomura, David
-Moeljadi, and Hideo Sawada (https://github.com/matbahasa/TALPCo)
+TUFS Asian Language Parallel Corpus (TALPCo), its Thai, Burmese, and Japanese
+parts, by Hiroki Nomoto, Kenji Okano, Sunisa Wittayapanyanon, Junta Nomura,
+David Moeljadi, and Hideo Sawada (https://github.com/matbahasa/TALPCo)
 
 Thai-English transliteration dictionary, by Wannaphong Phatthiyaphaibun
 (https://github.com/wannaphong/thai-english-transliteration-dictionary)
@@ -69,13 +70,13 @@ HVULao_NLP: A Word-Segmented Lao Corpus with Optional POS Tags, by Ha Nguyen,
 Thongphan Palongve, Cuong Nguyen-Quy, and Kien Le-Trung
 (https://data.mendeley.com/datasets/5zwym7kwn8)
 
-ALT Parallel Corpus, its Lao part, by the National Institute of Information
-and Communications Technology, Japan
+ALT Parallel Corpus, its Lao, Chinese, and Japanese parts, by the National
+Institute of Information and Communications Technology, Japan
 (https://www2.nict.go.jp/astrec-att/member/mutiyama/ALT/)
 
-Multilingual Open Text 1.11, its Khmer part, news of the Voice of America in
-the public domain, collected by Chester Palen-Michel, June Kim, and
-Constantine Lignos (https://github.com/bltlab/mot)
+Multilingual Open Text 1.11, its Khmer, Mandarin, and Cantonese parts, news of
+the Voice of America in the public domain, collected by Chester Palen-Michel,
+June Kim, and Constantine Lignos (https://github.com/bltlab/mot)
 
 Dedicated to the public domain under CC0 1.0
 (https://creativecommons.org/publicdomain/zero/1.0/legalcode):
@@ -87,12 +88,206 @@ Thai Textbook Corpus's counts of words, as the PyThaiNLP project gives them
 (https://github.com/PyThaiNLP/pythainlp)
 
 Under the Unicode License V3, whose text is in the Unicode Character Database
-entry above:
+entry above, and the notices below:
 
-ICU's list of Thai words (https://github.com/unicode-org/icu)
+ICU's lists of Thai words (thaidict.txt) and Chinese and Japanese words
+(cjdict.txt) (https://github.com/unicode-org/icu)
 Copyright (C) 2016 and later: Unicode, Inc. and others.
 Copyright (c) 2006-2015 International Business Machines Corporation,
 Apple Inc., and others. All Rights Reserved.
+Copyright (C) 2012-2015, Google Inc, International Business Machines
+Corporation and others. All Rights Reserved.
+
+Notices carried by ICU's cjdict.txt:
+
+The BSD License (Google Inc.):
+Copyright (C) 2006-2008, Google Inc.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+  Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+  Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+  Neither the name of Google Inc. nor the names of its contributors may be
+  used to endorse or promote products derived from this software without
+  specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+libtabe (Chinese):
+Copyright (c) 1999 TaBE Project.
+Copyright (c) 1999 Pai-Hsiang Hsiao.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+  . Redistributions of source code must retain the above copyright notice,
+    this list of conditions and the following disclaimer.
+  . Redistributions in binary form must reproduce the above copyright notice,
+    this list of conditions and the following disclaimer in the documentation
+    and/or other materials provided with the distribution.
+  . Neither the name of the TaBE Project nor the names of its contributors
+    may be used to endorse or promote products derived from this software
+    without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Copyright (c) 1999 Computer Systems and Communication Lab,
+                   Institute of Information Science, Academia Sinica.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+  . Redistributions of source code must retain the above copyright notice,
+    this list of conditions and the following disclaimer.
+  . Redistributions in binary form must reproduce the above copyright notice,
+    this list of conditions and the following disclaimer in the documentation
+    and/or other materials provided with the distribution.
+  . Neither the name of the Computer Systems and Communication Lab nor the
+    names of its contributors may be used to endorse or promote products
+    derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Copyright 1996 Chih-Hao Tsai @ Beckman Institute, University of Illinois
+c-tsai4@uiuc.edu  http://casper.beckman.uiuc.edu/~c-tsai4
+
+IPADIC (Japanese):
+Copyright 2000, 2001, 2002, 2003 Nara Institute of Science
+and Technology.  All Rights Reserved.
+
+Use, reproduction, and distribution of this software is permitted.
+Any copy of this software, whether in its original form or modified,
+must include both the above copyright notice and the following
+paragraphs.
+
+Nara Institute of Science and Technology (NAIST),
+the copyright holders, disclaims all warranties with regard to this
+software, including all implied warranties of merchantability and
+fitness, in no event shall NAIST be liable for
+any special, indirect or consequential damages or any damages
+whatsoever resulting from loss of use, data or profits, whether in an
+action of contract, negligence or other tortuous action, arising out
+of or in connection with the use or performance of this software.
+
+A large portion of the dictionary entries
+originate from ICOT Free Software.  The following conditions for ICOT
+Free Software applies to the current dictionary as well.
+
+Each User may also freely distribute the Program, whether in its
+original form or modified, to any third party or parties, PROVIDED
+that the provisions of Section 3 ("NO WARRANTY") will ALWAYS appear
+on, or be attached to, the Program, which is distributed substantially
+in the same form as set out herein and that such intended
+distribution, if actually made, will neither violate or otherwise
+contravene any of the laws and regulations of the countries having
+jurisdiction over the User or the intended distribution itself.
+
+NO WARRANTY
+
+The program was produced on an experimental basis in the course of the
+research and development conducted during the project and is provided
+to users as so produced on an experimental basis.  Accordingly, the
+program is provided without any warranty whatsoever, whether express,
+implied, statutory or otherwise.  The term "warranty" used herein
+includes, but is not limited to, any warranty of the quality,
+performance, merchantability and fitness for a particular purpose of
+the program and the nonexistence of any infringement or violation of
+any right of any third party.
+
+Each user of the program will agree and understand, and be deemed to
+have agreed and understood, that there is no warranty whatsoever for
+the program and, accordingly, the entire risk arising from or
+otherwise connected with the program is assumed by the user.
+
+Therefore, neither ICOT, the copyright holder, or any other
+organization that participated in or was otherwise related to the
+development of the program and their respective officials, directors,
+officers and other employees shall be held liable for any and all
+damages, including, without limitation, general, special, incidental
+and consequential damages, arising out of or otherwise in connection
+with the use or inability to use the program or any product, material
+or result produced or otherwise obtained by using the program,
+regardless of whether they have been advised of, or otherwise had
+knowledge of, the possibility of such damages at any time during the
+project or thereafter.  Each user will be deemed to have agreed to the
+foregoing by his or her commencement of use of the program.  The term
+"use" as used herein includes, but is not limited to, the use,
+modification, copying and distribution of the program and the
+production of secondary products from the program.
+
+In the case where the program, whether in its original form or
+modified, was distributed or delivered to or received by a user from
+any person, organization or entity other than ICOT, unless it makes or
+grants independently of ICOT any specific warranty to the user in
+writing, such person, organization or entity, will also be exempted
+from and not be held liable to the user for any such damages as noted
+above as far as the program is concerned.
+
+Under the 3-clause BSD License:
+
+KNB Corpus (Kyoto-University and NTT Blog Corpus, Version 1.0)
+(https://nlp.ist.i.kyoto-u.ac.jp/kuntt/)
+
+Copyright (c) 2009, 京都大学大学院情報学研究科黒橋研究室
+All rights reserved.
+
+ソースコード形式かバイナリ形式か、変更するかしないかを問わず、以下の条
+件を満たす場合に限り、再頒布および使用が許可されます。
+
+    * ソースコードを再頒布する場合、上記の著作権表示、本条件一覧、およ
+      び下記免責条項を含めること。
+    * バイナリ形式で再頒布する場合、頒布物に付属のドキュメント等の資料
+      に、上記の著作権表示、本条件一覧、および下記免責条項を含めること。
+    * 書面による特別の許可なしに、本ソフトウェアから派生した製品の宣伝
+      または販売促進に、京都大学大学院情報学研究科黒橋研究室の名前また
+      はコントリビューターの名前を使用してはならない。
+
+本ソフトウェアは、著作権者およびコントリビューターによって「現状のまま」
+提供されており、明示黙示を問わず、商業的な使用可能性、および特定の目的
+に対する適合性に関する暗黙の保証も含め、またそれに限定されない、いかな
+る保証もありません。著作権者もコントリビューターも、事由のいかんを問わ
+ず、損害発生の原因いかんを問わず、かつ責任の根拠が契約であるか厳格責任
+であるか（過失その他の）不法行為であるかを問わず、仮にそのような損害が
+発生する可能性を知らされていたとしても、本ソフトウェアの使用によって発
+生した（代替品または代用サービスの調達、使用の喪失、データの喪失、利益
+の喪失、業務の中断も含め、またそれに限定されない）直接損害、間接損害、
+偶発的な損害、特別損害、懲罰的損害、または結果損害について、一切責任を
+負わないものとします。
 
 Under the MIT License:
 

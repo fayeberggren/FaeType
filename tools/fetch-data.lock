@@ -45,10 +45,10 @@ ucd              file  fd9ff9eca411080085b41471bba79ae19d9db2e16924f9770b8509f1a
 # UTS #51's emoji test data for Unicode 18.0, for tests/layout.rs.
 emoji            file  8f3735cda1f92a779d78af67cf86066bb1f07143dc22f2ac29394d9bc57ab21a  https://www.unicode.org/Public/18.0.0/emoji/emoji-test.txt
 
-# What tools/ucd-gen/ learns the words of Thai, Lao, Khmer, and Burmese from:
-# marked sentences, counted words and pairs of words, lists of words, and texts
-# whose authors typed zero width spaces between words. The archive of the Khmer
-# news stays packed.
+# What tools/ucd-gen/ learns the words of Thai, Lao, Khmer, Burmese, Chinese,
+# and Japanese from: marked sentences, counted words and pairs of words, lists
+# of words, and texts whose authors typed zero width spaces between words. The
+# Multilingual Open Text and KNBC archives stay packed.
 words            file  0d3f8f9958bbee6f9fcc9637fc41ca509ff0d42f1f204e7baaf633c1d2390f90  https://raw.githubusercontent.com/PyThaiNLP/wisesight-sentiment/c1d063649abc3a6870b5fd1aae26cd1c64bdde7b/word-tokenization/wisesight-1000-samples-tokenised.label  thai/wisesight-1000.txt
 words            file  8fd07ab3a7290af0a5d1f546df4f5468fa1911e4f67c5c2eae2aada2417c92aa  https://raw.githubusercontent.com/PyThaiNLP/wisesight-sentiment/c1d063649abc3a6870b5fd1aae26cd1c64bdde7b/word-tokenization/wisesight-160-samples-tokenised.label  thai/wisesight-160.txt
 words            file  2aa4b048eed6d49c97854e1bc4ccc102fbb0c3b2149c1d677623cfb8b7cd82d4  https://raw.githubusercontent.com/matbahasa/TALPCo/eb4746249830e2c0a8b192a464a74616da3e0453/tha/data_tha-token.txt  thai/talpco.txt
@@ -63,6 +63,11 @@ words            file  8a1d57ef8c3f681ca091cae1773cadd86b75afefdbcfa0f0da5f67e84
 words            file  bc9a5110aff6250252e252ba3206ff0084c4d281e438abdbb5e223377a0103c2  https://raw.githubusercontent.com/ye-kyaw-thu/myWord/cae7aa9d38c6283356dc2afc599c62416e8107d1/dict_ver1/bigram-word.txt.small.aa  myanmar/pairs.1.txt
 words            file  a48cd988f6d56fd173c3ff0b51144746c14df7ec2d424bf44614d5399b029bca  https://raw.githubusercontent.com/ye-kyaw-thu/myWord/cae7aa9d38c6283356dc2afc599c62416e8107d1/dict_ver1/bigram-word.txt.small.ab  myanmar/pairs.2.txt
 words            file  77ad184de0557eb0d8dfee060cdb4e9beefaa7e410ec6757da12a4ad9475fdd1  https://raw.githubusercontent.com/ye-kyaw-thu/myWord/cae7aa9d38c6283356dc2afc599c62416e8107d1/dict_ver1/bigram-word.txt.small.ac  myanmar/pairs.3.txt
+words            file  e73fd72048981d0cc13e9dc436a7eaba07ffb6eff58c8a59dc75c1df746663a0  https://raw.githubusercontent.com/unicode-org/icu/ddc6b66926bfac6036144ca9902992a0d6d50af9/icu4c/source/data/brkitr/dictionaries/cjdict.txt  chinese/icu.txt
+words            file  c60b30efa873c022ea16956670b1a6f6f059ad1f9267a673cc785d6406c95f6d  https://github.com/bltlab/mot/releases/download/v1.11/cmn_voachinese.tgz  chinese/cmn_voachinese
+words            file  dffeb7e672319d23a322fb2d4b699e21d04ed3cfd5f00b3c5f323bbc00cc83ea  https://github.com/bltlab/mot/releases/download/v1.11/cmn_voacantonese.tgz  chinese/cmn_voacantonese
+words            file  4827cffe2d7b32b2fe506d1913f10412062c27033740e8221531960089c8eae3  https://raw.githubusercontent.com/matbahasa/TALPCo/eb4746249830e2c0a8b192a464a74616da3e0453/jpn/data_jpn-token.txt  japanese/talpco.txt
+words            file  2df066f321f57413dc94404a60273b84a85c67b55fc5d2c8a34926074c1b83a4  https://nlp.ist.i.kyoto-u.ac.jp/kuntt/KNBC_v1.0_090925_utf8.tar.bz2  japanese/knbc
 alt              file  05f7b31b517d4c4e074bb7fb57277758c0e3e15d1ad9cfc5727e9bce79b07bbd  https://www2.nict.go.jp/astrec-att/member/mutiyama/ALT/ALT-Parallel-Corpus-20191206.zip
 
 # Microsoft's list of invalid Indic clusters, and its Universal Shaping Engine

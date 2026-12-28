@@ -20,14 +20,6 @@ Open development problems, known limits, and performance gaps for FæType. Entri
 - **Check:** `RIVALS_ROUNDS=0 $RIVALS_DIR/run.sh`, then `luajit $RIVALS_DIR/bar.lua` on the new file in `results/` (its last line counts the rows behind)
 - **Found:** 21/12/2026
 
-### #323 — FæType: words in Chinese and Japanese can't be selected
-- **Severity:** 3/10 (Low)
-- **Where:** `src/unicode/segment/mod.rs` (`words`)
-- **Problem:** `words` follows UAX #29 alone for Chinese and Japanese, so a run of Han characters splits one by one and katakana stays whole, where ICU4C and ICU4X find words by dictionary. Thai, Lao, Khmer, and Myanmar are handled by learnt weights (`words.bin`).
-- **Fix:** add learnt weights for Chinese and Japanese (1 MiB table).
-- **Check:** `$RIVALS_DIR/groups/text/accuracy.sh "" 'gold'` (Chinese/Japanese word F1 below ICU4X = still true)
-- **Found:** 24/12/2026
-
 ### #332 — FæType: drawings with large blurs or shadows are refused above about 2.000 px, though resvg, Skia and librsvg draw them
 - **Severity:** 3/10 (Low — only at large sizes, but the whole picture is lost)
 - **Where:** `paint::MEMORY` (64 MiB of layers and images) and `paint::max_work`, neither of which `svg::Limits` can raise

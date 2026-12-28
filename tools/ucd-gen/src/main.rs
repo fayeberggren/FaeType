@@ -79,7 +79,12 @@ fn generate(root: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
         languages::generate(&root.join("target/data/languages"))?.into_bytes(),
     ));
     let texts = texts::read(&root.join("target/data"))?;
-    files.push((tables.join("words.bin"), words::table(&texts)));
+    files.push((tables.join("words.bin"), words::table(&texts, 18, false)));
+    let cj_texts = texts::read_cj(&root.join("target/data"))?;
+    files.push((
+        tables.join("words_cj.bin"),
+        words::table(&cj_texts, 19, true),
+    ));
     Ok(files)
 }
 

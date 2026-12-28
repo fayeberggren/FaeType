@@ -88,9 +88,10 @@ impl Automaton {
         }
     }
 
-    /// The same, but in runs of Thai, Lao, Khmer, and Myanmar letters the words
-    /// that [`complex`](super::complex) finds for `purpose`. O(bytes before the
-    /// first run); iterating is O(n) for n bytes.
+    /// The same, but in runs of scripts that write words without spaces
+    /// (Thai, Lao, Khmer, Myanmar, and for words Chinese and Japanese) the
+    /// words that [`complex`](super::complex) finds for `purpose`. O(bytes
+    /// before the first run); iterating is O(n) for n bytes.
     #[inline]
     fn with_words(self, text: &str, purpose: Purpose) -> WithWords<'_> {
         let found = WithWords {
@@ -173,8 +174,8 @@ impl<const HOLDS: bool> Iterator for Boundaries<'_, HOLDS> {
     }
 }
 
-/// The boundaries of an automaton outside runs of Thai, Lao, Khmer, and Myanmar
-/// letters, and in them the starts of their words.
+/// The boundaries of an automaton outside runs of scripts that write words
+/// without spaces, and in them the starts of their words.
 #[derive(Clone, Copy)]
 struct WithWords<'a> {
     /// The automaton, which stops after the next run's first letter.
@@ -185,10 +186,9 @@ struct WithWords<'a> {
 impl<'a> WithWords<'a> {
     /// Lets the automaton go on in the UTF-8 `text` up to the next `run`. O(1).
     fn before(mut self, text: &'a [u8], run: Option<Run<'a>>) -> Self {
-        // Its letters take 3 bytes each. A single one at the text's end has
-        // nothing inside.
-        self.run = run.filter(|run| run.at + 3 < text.len());
-        let stop = self.run.map_or(text.len(), |run| run.at + 3);
+        // A single letter at the text's end has nothing inside.
+        self.run = run.filter(|run| run.first_end() < text.len());
+        let stop = self.run.map_or(text.len(), |run| run.first_end());
         self.rules.text = &text[..stop];
         self
     }
@@ -200,10 +200,23 @@ impl<'a> WithWords<'a> {
         let word = run.next();
         self.run = Some(run);
         if word.is_none() {
-            // Only the last character of a run matters to what follows.
-            let last = Place::read(run.text, run.at - 3);
-            let last = last.map(|(place, _)| place.class());
-            self.rules.cell = self.rules.automaton.step(self.rules.cell, last);
+            // Only the last base letter of a run (if not already read as its
+            // first) and any trailing mark on it matter to what follows.
+            let (base, mark) = run.last_cluster();
+            let mut step = |at| {
+                if let Some((place, _)) = Place::read(run.text, at) {
+                    self.rules.cell = self
+                        .rules
+                        .automaton
+                        .step(self.rules.cell, Some(place.class()));
+                }
+            };
+            if base > run.start {
+                step(base);
+            }
+            if mark > base {
+                step(mark);
+            }
             self.rules.next = run.at;
             self = self.before(run.text, run.following());
         }
@@ -258,9 +271,9 @@ pub fn next_grapheme_boundary(text: &str, start: usize) -> usize {
 }
 
 /// The boundaries of `text`'s words (UAX #29, section 4.1.1), those inside a
-/// run of Thai, Lao, Khmer, or Myanmar letters only where
-/// [`complex`](super::complex) finds a word's start. O(bytes before the first such
-/// run); iterating is O(n) for n bytes.
+/// run of Thai, Lao, Khmer, Myanmar, Han, hiragana, or katakana letters only
+/// where [`complex`](super::complex) finds a word's start. O(bytes before the
+/// first such run); iterating is O(n) for n bytes.
 #[inline]
 pub fn words(text: &str) -> impl Iterator<Item = usize> {
     let words = WORDS.with_words(text, Purpose::Words);

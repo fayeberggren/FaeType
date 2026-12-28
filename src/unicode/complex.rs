@@ -1,6 +1,7 @@
-//! The words of Thai, Lao, Khmer, and Myanmar text, which writes them without
-//! spaces, for line breaking, where UAX #14 leaves it to the program (class
-//! SA), and for selecting and moving by words.
+//! The words of Thai, Lao, Khmer, Myanmar, Chinese, and Japanese text, which
+//! write them without spaces: Thai, Lao, Khmer, and Myanmar for line breaking
+//! (UAX #14 class SA) and word selection, and Chinese and Japanese for word
+//! selection (`segment::words`).
 //!
 //! No list of words decides, but how much speaks for a word's start at each
 //! place where the spelling allows one (`complex/units.rs`). Each spelling unit, alone,
@@ -14,29 +15,34 @@ mod units;
 
 use units::{Rows, Script, Units};
 
-/// The rows of the scripts together, each a `u16` in little-endian order: four
-/// weights of 4 bits, each 7 more than its value, which is from -7 to 7. They
-/// weigh on, from the lowest bits, the place two units before, the one at, the
-/// one before, and the one after.
+/// The rows of Thai, Lao, Khmer, and Myanmar together, each a `u16` in
+/// little-endian order: four weights of 4 bits, each 7 more than its value,
+/// which is from -7 to 7. They weigh on, from the lowest bits, the place two
+/// units before, the one at, the one before, and the one after.
 static WEIGHTS: &[u8; 1 << 19] = include_bytes!("tables/words.bin");
+
+/// The rows of Chinese and Japanese in the same format, 2^19 rows (1 MiB).
+static WEIGHTS_CJ: &[u8; 1 << 20] = include_bytes!("tables/words_cj.bin");
 
 /// How many bytes [`Run::find`] looks at together.
 const PIECE: usize = 64;
 
-/// The four weights of `row`, a byte each in the order of their places. O(1).
-fn weights(row: u32) -> u32 {
-    let at = (row >> 14) as usize * 2;
-    let row = u32::from(u16::from_le_bytes([WEIGHTS[at], WEIGHTS[at + 1]]));
+/// The four weights of `row` from `table` (of 2^(32 - `shift`) rows), a byte
+/// each in the order of their places. O(1).
+fn weights(table: &[u8], shift: u32, row: u32) -> u32 {
+    let at = (row >> shift) as usize * 2;
+    let row = u32::from(u16::from_le_bytes([table[at], table[at + 1]]));
     (row | row << 12) & 0x0F0F_0F0F
 }
 
 /// What a run is split for.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Purpose {
-    /// The places where a line may end. Where authors mark these themselves,
-    /// as in Lao, they do so between the parts of compounds too.
+    /// The places where a line may end (Thai, Lao, Khmer, and Myanmar only).
+    /// Where authors mark these themselves, as in Lao, they do so between the
+    /// parts of compounds too.
     Lines,
-    /// The words that a reader selects.
+    /// The words that a reader selects (includes Chinese and Japanese).
     Words,
 }
 
@@ -49,6 +55,8 @@ pub(super) struct Run<'a> {
     purpose: Purpose,
     units: Units<'a>,
     rows: Rows,
+    table: &'static [u8],
+    shift: u32,
     /// What the weights of a word's start, as the table holds them, sum to
     /// more than.
     bound: u32,
@@ -57,6 +65,8 @@ pub(super) struct Run<'a> {
     sums: u32,
     /// Where the first two of those are, but for the one just decided.
     places: [usize; 2],
+    /// Where the run started.
+    pub(super) start: usize,
     /// Where the last word found starts, or the run ends once it has no more.
     pub(super) at: usize,
 }
@@ -73,31 +83,54 @@ impl<'a> Run<'a> {
         Run::find(self.text, self.at, self.purpose)
     }
 
+    /// Where the first letter of the run ends. O(1).
+    pub(super) fn first_end(&self) -> usize {
+        self.units.first_end()
+    }
+
+    /// The byte offsets of the last base letter of the run and its last mark
+    /// (equal when it has no trailing mark). O(1).
+    pub(super) fn last_cluster(&self) -> (usize, usize) {
+        self.units.last_cluster()
+    }
+
     /// The first run from the byte `from` of the UTF-8 `text` on. O(bytes up to it).
     fn find(text: &'a [u8], from: usize, purpose: Purpose) -> Option<Run<'a>> {
-        // Letters of the scripts start with the bytes E0 and E1, which most texts
-        // don't have; each piece is tested as a whole before looking inside it.
-        let lead = |byte: u8| byte & 0xFE == 0xE0;
+        let han_kana = purpose == Purpose::Words;
+        // For lines, letters start with E0 or E1; for words, Han and kana
+        // add 3- and 4-byte lead bytes (>= E0), leaving ASCII and 2-byte UTF-8
+        // untouched. Each piece is tested as a whole before looking inside it.
+        let lead = |byte: u8| {
+            if han_kana {
+                byte >= 0xE0
+            } else {
+                byte & 0xFE == 0xE0
+            }
+        };
         let pieces = (from..).step_by(PIECE).zip(text[from..].chunks(PIECE));
         let (start, script) = pieces
             .filter(|(_, piece)| piece.iter().fold(false, |any, &byte| any | lead(byte)))
             .flat_map(|(at, piece)| (at..).zip(piece).filter(|&(_, &byte)| lead(byte)))
-            .find_map(|(at, _)| Some((at, Script::of(&text[at..])?)))?;
-        let bound = match (script, purpose) {
-            (Script::Thai, _) => 82,
-            (Script::Lao, Purpose::Lines) => 79,
-            (Script::Lao, Purpose::Words) => 84,
-            (Script::Khmer, _) => 82,
-            (Script::Myanmar, _) => 85,
+            .find_map(|(at, _)| Some((at, Script::of(&text[at..], han_kana)?)))?;
+        let (table, shift, bound) = match (script, purpose) {
+            (Script::Thai, _) => (WEIGHTS.as_slice(), 14, 82),
+            (Script::Lao, Purpose::Lines) => (WEIGHTS.as_slice(), 14, 79),
+            (Script::Lao, Purpose::Words) => (WEIGHTS.as_slice(), 14, 84),
+            (Script::Khmer, _) => (WEIGHTS.as_slice(), 14, 82),
+            (Script::Myanmar, _) => (WEIGHTS.as_slice(), 14, 85),
+            (Script::HanKana, _) => (WEIGHTS_CJ.as_slice(), 13, 81),
         };
         Some(Run {
             text,
             purpose,
             units: Units::new(text, start, script),
             rows: Rows::new(script),
+            table,
+            shift,
             bound,
             sums: 0,
             places: [start; 2],
+            start,
             at: start,
         })
     }
@@ -112,7 +145,7 @@ impl Iterator for Run<'_> {
             let (place, key) = self.units.next().unwrap_or((self.units.place(), 0));
             self.sums >>= 8;
             for row in self.rows.next(key) {
-                self.sums += weights(row);
+                self.sums += weights(self.table, self.shift, row);
             }
             let [decided, next] = self.places;
             self.places = [next, place];
@@ -244,6 +277,24 @@ mod tests {
                     "at {at} in {block:X}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn hostile_han_and_kana_runs_stay_linear_and_on_cluster_boundaries() {
+        for hostile in [
+            "漢".repeat(10_000),
+            format!("か{}", "\u{3099}".repeat(10_000)),
+            format!("漢{}", "\u{E0100}\u{FE00}".repeat(5_000)),
+            "\u{20000}".repeat(10_000),
+        ] {
+            let mut prev = 0;
+            for end in segment::words(&hostile) {
+                assert!(hostile.is_char_boundary(end));
+                assert!(end >= prev);
+                prev = end;
+            }
+            assert_eq!(prev, hostile.len());
         }
     }
 }

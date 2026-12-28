@@ -3832,14 +3832,19 @@ those in it too, so none is read ahead twice. `line_runs` gives a line's runs af
 L1, and `visual_runs` puts them in visual order by the reversals of L2, one for
 each level.
 
-**Words without spaces.** Thai, Lao, Khmer, and Myanmar text writes its words
-without spaces, and the annexes leave it to the program to find them. The
-places where a line may end and the words that `segment::words` gives, for
-selecting and moving by words, come from one reading of the text:
+**Words without spaces.** Thai, Lao, Khmer, Myanmar, Chinese, and Japanese
+text writes its words without spaces, and the annexes leave it to the program
+to find them. For Thai, Lao, Khmer, and Myanmar, both line break opportunities
+and word selection (`segment::words`) come from one reading of the text; for
+Chinese and Japanese, only `segment::words` uses learnt word starts while
+`line_breaks` follows UAX #14:
 
 1. The spelling cuts a run of letters into units, the places where a word can
-   start: a vowel stays with its consonant, a stacked or silenced letter with
-   the one before it, and the sign that repeats a word with that word.
+   start: in Thai, Lao, Khmer, and Myanmar a vowel stays with its consonant, a
+   stacked or silenced letter with the one before it, and the sign that repeats
+   a word with that word; in Chinese and Japanese each Han, hiragana, or
+   katakana character (with any combining mark or variation selector on it) is
+   one unit.
 2. Each unit, alone, with the one before it, and with the two before it, names
    a row of a table by a hash. The row holds four weights, which say how much
    speaks for a word's start two units before, one before, at, and after the
@@ -3848,19 +3853,25 @@ selecting and moving by words, come from one reading of the text:
    script's bound. Lao has a lower bound for lines than for words, since its
    authors mark places for lines between the parts of a compound too.
 
-The table is one for all four scripts: 2^18 rows of 4 weights of 4 bits, 512 KiB.
-There is no list of words, so an unknown word is judged by its spelling and its
-neighbours as a known one is. `segment::words` and `line_breaks` need no heap for
-them: the annexes' automaton stops at a run, which is then read for its words, and
-goes on after it with the run's last character, all that the rules need of it.
+Thai, Lao, Khmer, and Myanmar share one table (`words.bin`) of 2^18 rows of
+4 weights of 4 bits (512 KiB); Chinese and Japanese share a second table
+(`words_cj.bin`) of 2^19 rows in the same layout (1 MiB). There is no list of
+words at run time, so an unknown word is judged by its spelling and its
+neighbours as a known one is. `segment::words` and `line_breaks` need no heap
+for them: the annexes' automaton stops at a run, which is then read for its
+words, and goes on after it with the run's last base character and any trailing
+mark, all that the rules need of it.
 
 `tools/ucd-gen/` learns the weights by logistic regression from sentences whose
 words people marked, from texts whose authors typed zero width spaces between
-words, and from text put together from counts of which word follows which
-([Test data](testing.md#test-data)). In that text, a Thai compound of common
-words is parted the more often the fewer lists of words hold it. The generator
-sums the weights as rounded for the table, so what it learns allows for the
-rounding and for rows that two hashes share.
+words, from text put together from counts of which word follows which, and for
+Chinese and Japanese from Voice of America news and ALT parallel sentences
+labelled by ICU's `cjdict`, a weighted walk over its Han words, and the
+hand-marked KNBC and TALPCo Japanese corpora ([Test data](testing.md#test-data)).
+In the Thai text, a compound of common words is parted the more often the fewer
+lists of words hold it. The generator sums the weights as rounded for each
+table, so what it learns allows for the rounding and for rows that two hashes
+share.
 
 ## API
 
