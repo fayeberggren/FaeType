@@ -20,12 +20,12 @@ Open development problems, known limits, and performance gaps for FæType. Entri
 - **Check:** `RIVALS_ROUNDS=0 $RIVALS_DIR/run.sh`, then `luajit $RIVALS_DIR/bar.lua` on the new file in `results/` (its last line counts the rows behind)
 - **Found:** 21/12/2026
 
-### #323 — FæType: its word breaks for Thai, Khmer and Lao are less right than the best library's, and words in them, Burmese, Chinese and Japanese can't be selected
+### #323 — FæType: words in Chinese and Japanese can't be selected
 - **Severity:** 3/10 (Low)
-- **Where:** `src/unicode/complex.rs` (`breaks`), `src/unicode/segment/mod.rs` (`words`)
-- **Problem:** against texts whose words people marked, FæType's line breaks reach an F1 of 87,7 % in Thai (libthai 92,1), 85,1 in Khmer (ICU4C 86,4) and 78,3 in Lao (ICU4X's LSTM 80,2). `words` follows UAX #29 alone, so a run of these scripts, or of Chinese or Japanese, has no words inside, where ICU4C and ICU4X find them by dictionary. The release needs output at least as right as every rival's.
-- **Fix:** suggested: weigh words by how often they occur, which matching the longest word leaves out; offer dictionary words for selecting, with a Chinese and Japanese dictionary.
-- **Check:** `$RIVALS_DIR/groups/text/accuracy.sh "" 'gold'` (FæType's F1 below another's = still true)
+- **Where:** `src/unicode/segment/mod.rs` (`words`)
+- **Problem:** `words` follows UAX #29 alone for Chinese and Japanese, so a run of Han characters splits one by one and katakana stays whole, where ICU4C and ICU4X find words by dictionary. Thai, Lao, Khmer, and Myanmar are handled by learnt weights (`words.bin`).
+- **Fix:** add learnt weights for Chinese and Japanese (1 MiB table).
+- **Check:** `$RIVALS_DIR/groups/text/accuracy.sh "" 'gold'` (Chinese/Japanese word F1 below ICU4X = still true)
 - **Found:** 24/12/2026
 
 ### #332 — FæType: drawings with large blurs or shadows are refused above about 2.000 px, though resvg, Skia and librsvg draw them
@@ -38,7 +38,7 @@ Open development problems, known limits, and performance gaps for FæType. Entri
 
 ### #345 — FæType: with Adobe Blank installed, text in many scripts comes out invisible
 - **Severity:** 3/10 (Low — only where a font made of blank glyphs is installed, as with a package of all Google Fonts, but then whole texts vanish)
-- **Where:** `src/discovery/matching.rs`, `FontCollection::covering` (the last step of `fallback`)
+- **Where:** `src/discovery/matching.rs`, `List::covering` (the last step of `fallback`)
 - **Problem:** when none of the families of the font rules has a character, FæType takes the first font in the folders' order that covers it. Adobe Blank covers every character with an empty glyph. Among 4.000 fonts with all Google Fonts it was chosen for 7 of 61 test clusters: Thaana, Cherokee, Bopomofo, Runic, Egyptian hieroglyphs, cuneiform and Gothic, though a Noto font has each. Fontconfig, Pango and Skia choose the Noto font. The same step ignores the language: Simplified and Traditional Chinese and Korean Han characters got Kosugi, a Japanese font, though Noto Sans SC, TC, HK and KR were there (their Google versions, whose names lack "CJK").
 - **Fix:** suggested: pass over fonts whose glyphs for the characters are empty, as Adobe Blank's are, and rank the last step's fonts by whether they cover the run's language.
 - **Check:** `RIVALS_ROUNDS=0 $RIVALS_DIR/run.sh "" 'fonts-fallback-4000'`, whose `agree` line says how many answers differ (24 of 61 now)
@@ -52,31 +52,15 @@ Open development problems, known limits, and performance gaps for FæType. Entri
 - **Check:** `RIVALS_ROUNDS=0 $RIVALS_DIR/run.sh "" 'fonts-match-300'`, whose `agree` line for Fontconfig counts 5 differences now, this one among them
 - **Found:** 24/12/2026
 
-### #118 — FæType: curves take more points than they need, and three operations lie near their budget ceilings
+### #118 — FæType: curves take more points than they need, and two operations lie near their budget ceilings
 - **Severity:** 2/10 (Low)
-- **Where:** ``, `src/flatten.rs` (`Pieces::new`), `tests/data/budgets.txt`
+- **Where:** `src/flatten.rs` (`Pieces::new`), `tests/data/budgets.txt`
 - **Problem:** only speed; nothing is drawn wrongly.
   - `Pieces::new` cuts a curve into pieces of equal parameter step by its largest second difference, so a curve whose control points crowd at one end gets more points than its tolerance needs. The heaviest real glyph, 1.042 of noto_flags' CFF build, takes 65.101 points at 4.096 px (a 32nd of the limit).
-  - Three budget rows lie within 2 to 7 % of their ceilings: `discovery-warm` (up to 1.965.609 of 2.000.000), `math-lookup` (196 of 200 at x86-64-v2) and `shape-cache-hit` (290 of 300 on AArch64), so little can be added to them.
+  - Two budget rows lie within 2 to 7 % of their ceilings: `math-lookup` (196 of 200 at x86-64-v2) and `shape-cache-hit` (290 of 300 on AArch64), so little can be added to them.
 - **Fix:** suggested: spread a curve's points by its curvature, if that costs less than the points it saves; lower each row when its operation is next made faster.
-- **Check:** `grep -E '^(discovery-warm|math-lookup|shape-cache-hit) ' tests/data/budgets.txt`
+- **Check:** `grep -E '^(math-lookup|shape-cache-hit) ' tests/data/budgets.txt`
 - **Found:** 16/12/2026
-
-### #318 — FæType: justified Thai, Lao, Khmer and Myanmar text widens only at its spaces
-- **Severity:** 2/10 (Low — justified lines in those scripts, which put spaces between phrases, not words, so a line without one stays short)
-- **Where:** `src/layout/shaped.rs` (`classify`, `is_block`)
-- **Problem:** CSS Text 3 (6.4.5) requires an opportunity of justification beside each character of a clustered script too (Khmer, Lao, Myanmar, New Tai Lue, Tai Le, Tai Tham, Tai Viet, Thai and others), with room for "typographic traditions" that speak against it. `classify` gives one only to word separators, block scripts and wide characters, and `docs/design.md` does not name the difference. Found by reading, on 7f63d6c9 and on master.
-- **Fix:** suggested: at a lower priority than spaces, as the specification's notes on clustered scripts describe; or say in `docs/design.md` why not
-- **Check:** `grep -n "Script::Thai" src/layout/shaped.rs` (nothing found = still true)
-- **Found:** 24/12/2026
-
-### #320 — FæType: a detailed map is refused at small sizes, though every other library draws it
-- **Severity:** 2/10 (Low — only drawings of hundreds of thousands of points, and at a small size)
-- **Where:** `paint::max_work`, which `svg::Limits` can't raise
-- **Problem:** a drawing's pixel operations are limited by its size alone, 2²² + 2¹⁷ s + 2⁸ s², while flattening and filling cost by the points too. Wikimedia's blank map of the Philippines (11 MB, about 500.000 points in 18 paths) fails at 64 and 256 px with "picture over its pixel-operation limit" and draws from 512 px, with `Limits` raised for input, elements and segments. resvg, librsvg, Skia, Qt SVG, LunaSVG, GTK and ThorVG draw it at 256 px.
-- **Fix:** suggested: leave out points closer together than a fraction of a pixel before counting, or let `Limits` raise this limit too
-- **Check:** draw `$RIVALS_DIR/data/pictures/svg/map/philippines.svg` at 256 px with the runner of `$RIVALS_DIR/groups/pictures` (work `pictures-map-256`; it prints "faetype refuses" = still true)
-- **Found:** 24/12/2026
 
 ### #349 — FæType: a line of Thai or Lao can start with the sign that repeats the word before it
 - **Severity:** 2/10 (Low)
@@ -93,30 +77,6 @@ Open development problems, known limits, and performance gaps for FæType. Entri
 - **Fix:** suggested: raise the images' limit once decoding is cheaper. For Handjet nothing is planned.
 - **Check:** `git show master:docs/design.md | grep '165.000 px'` (true while it finds it)
 - **Found:** 22/12/2026
-
-### #308 — FæType: GIMP's colour triangle takes very long just below 2.669 px
-- **Severity:** 1/10 (Low — nobody shows this icon that large; one document of 3.915)
-- **Where:** `Surface::parts` in `src/paint/mod.rs`, up to 64 parts, for an image that `Compiler::fitted` in `src/svg/render.rs` draws beforehand
-- **Problem:** the blur of the icon's turned ring only just fits the memory at these sizes, in 64 parts that each read the blur's rows again. At 2.560 to 2.656 px it takes 58,6 to 63,0 × 10⁹ instructions, and at 2.668 px about 90 × 10⁹, against 13,6 × 10⁹ at 2.048 px and 6 × 10⁹ from 2.669 px, where the ring draws from fewer pixels.
-- **Fix:** suggested: keep a part's blurred rows for the next one, or halve the image also where it would draw in many parts
-- **Check:** count the instructions of drawing `gimp-color-triangle.svg` at 2.656 px with `faetype::svg` (over 20 × 10⁹ = still true)
-- **Found:** 23/12/2026
-
-### #313 — FæType: several large turned SVG elements with filters can leave the whole picture empty
-- **Severity:** 1/10 (Low — only a made-up document so far, none of 3.915 real ones)
-- **Where:** `Compiler::fitted` in `src/svg/render.rs`
-- **Problem:** images of turned filtered elements draw before the picture and may take nearly all of its pixel operations, since what the rest will take is not known then. Eight squares of 1,4 times the picture's side, each turned by about 45° with a blur and three offsets, fail with `Paint(Work)` at 4.096 px after about 20 s. One such element alone draws, and one that does not fit even from fewer pixels is left out alone.
-- **Fix:** suggested: where the picture passes the work limit after images drew beforehand, compile it once more with those starting from half the pixels
-- **Check:** `git grep -n 'so it does not count' master -- docs/design.md` (true while it finds it)
-- **Found:** 23/12/2026
-
-### #322 — FæType: its XML reader takes raw characters that XML forbids
-- **Severity:** 1/10 (Low — the document reads otherwise right)
-- **Where:** `Reader::character_data` in `src/xml/mod.rs`
-- **Problem:** U+0001, U+0002 and U+FFFF written as they are, in text or an attribute, are accepted. XML 1.0, 2.2 ("Char") makes that a fatal error, as roxmltree and libxml2 treat it, and `character_reference` in the same file refuses the same characters as `&#1;`. So one document gives different answers by how it writes them.
-- **Fix:** suggested: refuse them where text and values are scanned, or say in the module's documentation that they pass
-- **Check:** `printf '<svg><g>\x01</g></svg>'` given to `faetype::xml::parse` returns `Ok` = still true
-- **Found:** 24/12/2026
 
 ### #346 — FæType: a look for new fonts can report a change when nothing changed
 - **Severity:** 1/10 (Low — one needless reload, only within seconds of installing a font)
