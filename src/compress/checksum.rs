@@ -143,8 +143,8 @@ const BASE: u32 = 65521;
 #[inline]
 pub fn adler32(adler: u32, data: &[u8]) -> u32 {
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: the instructions it needs are there.
+    if crate::simd::Kernel::chosen().level() == crate::simd::Level::Avx2 {
+        // SAFETY: the kernel is chosen from what the CPU has.
         return unsafe { add_wide(adler, data) };
     }
     add_columns(adler, data)

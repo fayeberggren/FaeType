@@ -67,6 +67,10 @@ impl<'a> Input<'a> {
         if self.overrun() {
             return Err(ENDS_EARLY);
         }
+        let own = self.piece.get(self.at / 8..).unwrap_or_default();
+        if let Some(word) = own.first_chunk::<8>() {
+            return Ok(u64::from_le_bytes(*word));
+        }
         let ahead = *self.ahead.get_or_insert_with(|| {
             let pieces =
                 std::iter::successors((self.split)(self.rest), |(_, rest)| (self.split)(rest));
@@ -76,9 +80,8 @@ impl<'a> Input<'a> {
             }
             u64::from_le_bytes(word)
         });
-        let own = self.piece.get(self.at / 8..).unwrap_or_default();
-        let mut word = ahead.checked_shl(8 * own.len() as u32).unwrap_or(0);
-        for (i, &byte) in own.iter().enumerate().take(8) {
+        let mut word = ahead << (8 * own.len());
+        for (i, &byte) in own.iter().enumerate() {
             word |= u64::from(byte) << (8 * i);
         }
         Ok(word)

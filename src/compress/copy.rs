@@ -18,12 +18,12 @@ pub(super) fn copy_match(out: &mut [u8], at: usize, distance: usize, length: usi
     }
 }
 
-/// [`copy_match`] for the buffer that starts at `start`.
+/// [`copy_match`] for the buffer that starts at `start`. O(length).
 ///
 /// # Safety
 ///
-/// `distance` is at most `at`, and the buffer has [`BLOCK`] bytes after the
-/// match.
+/// `distance` is between 1 and `at`, and the buffer has [`BLOCK`] bytes after
+/// the match.
 #[inline(always)]
 pub(super) unsafe fn copy_quickly(start: *mut u8, at: usize, distance: usize, length: usize) {
     // SAFETY: the match starts at least `distance` after `start` and ends at
