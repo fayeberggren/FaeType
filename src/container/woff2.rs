@@ -15,7 +15,7 @@ use std::ops::Range;
 use super::super::tables::glyf::{self, Packed, push_header};
 use super::super::tables::{Error, Reader, Result, Tag, slice, u16_at};
 use super::{Decoded, Sfnt, Table, failed, wants, write};
-use crate::compress::{Brotli, Limits};
+use crate::compress::{Limits, from_brotli};
 
 pub use encode::to_woff2;
 
@@ -250,10 +250,10 @@ impl Header {
     fn run(&self, data: &[u8], end: usize) -> Result<Vec<u8>> {
         let (at, length) = self.stream;
         let mut stream = vec![0; end];
-        let progress = Brotli::new(Limits::font(data.len()))
-            .decompress(&data[at..at + length], &mut stream)
+        let work = Limits::font(data.len()).work;
+        let decoded = from_brotli(&data[at..at + length], &mut stream, work)
             .map_err(|error| failed(error, "WOFF2 stream"))?;
-        if progress.produced != end || progress.done != (end as u64 == self.total) {
+        if decoded != (end as u64 == self.total).then_some(end) {
             return Err(Error::Malformed("WOFF2 stream length"));
         }
         Ok(stream)
@@ -1503,7 +1503,7 @@ mod tests {
         let past = Err(Error::Limit("decoded font size"));
         let table = |length| open(&[(1, None, length, Vec::new())], &[]);
         let (limit, _) = table(16 << 20);
-        let cut = Err(Error::Malformed("WOFF2 stream length"));
+        let cut = Err(Error::Malformed("WOFF2 stream"));
         assert_eq!(table(limit), (limit, cut));
         assert_eq!(table(limit + 1), (limit, past));
         // A glyf transform of one empty glyph, and flags that no point takes.

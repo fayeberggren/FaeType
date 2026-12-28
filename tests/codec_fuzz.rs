@@ -5,8 +5,9 @@
 //! mutates one corpus file with a generator seeded by the iteration, half
 //! the PNG ones then repairing the chunk CRCs the mutations break, and
 //! checks that the decoder returns without panicking, produces no more
-//! than its limits allow, and, for the streaming decoders, gives the same
-//! result decoding the input whole and in pieces. A failure prints the
+//! than its limits allow, and gives the same result for a zlib or gzip
+//! stream whole and in pieces, and for a Brotli stream in room for all of
+//! its output and for a part. A failure prints the
 //! decoder and iteration, which reproduce its input. Both encoders write
 //! streams of mutated files that decode to these. A corpus that is absent
 //! prints "not run".
@@ -20,7 +21,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use faetype::compress::{Brotli, Error, Inflate, Limits, Progress, crc32, to_brotli, to_zlib};
+use faetype::compress::{Error, Inflate, crc32, from_brotli, to_brotli, to_zlib};
 use faetype::image::part::Part;
 use faetype::image::{self, Form, MAX_WORK, Size, Work, jpeg, png};
 
@@ -31,11 +32,7 @@ use random::Random;
 const ITERATIONS: u64 = 3000;
 
 /// The output any one stream may produce here.
-const LIMITS: Limits = Limits {
-    output: 1 << 20,
-    window: usize::MAX,
-    work: u64::MAX,
-};
+const MAX_OUTPUT: usize = 1 << 20;
 
 /// Corpus files larger than this are left out, to keep iterations quick.
 const MAX_SEED: u64 = 32 << 10;
@@ -70,39 +67,30 @@ fn mutate(input: &[u8], random: &mut Random) -> Vec<u8> {
     data
 }
 
-/// A streaming decoder's outcome: output produced and whether it ended,
-/// or the error.
+/// A stream's outcome: the output produced and whether it ended, or the error.
 type Outcome = Result<(Vec<u8>, bool), Error>;
 
-/// Decodes `input` fed in pieces chosen by `random`, or whole without one.
-/// O(input + output + calls).
-fn stream(
-    mut decompress: impl FnMut(&[u8], &mut [u8]) -> Result<Progress, Error>,
-    input: &[u8],
-    mut random: Option<&mut Random>,
-) -> Outcome {
-    let mut output = Vec::new();
-    let mut at = 0;
-    loop {
-        let (step, room) = match random.as_deref_mut() {
-            Some(random) => (1 + random.below(64), 1 + random.below(4096)),
-            None => (input.len(), 1 << 21),
-        };
-        let end = input.len().min(at + step);
-        let mut buffer = vec![0; room];
-        let progress = decompress(&input[at..end], &mut buffer)?;
-        output.extend_from_slice(&buffer[..progress.produced]);
-        at += progress.consumed;
-        if output.len() as u64 > LIMITS.output {
-            panic!("{} bytes past the output limit", number(output.len()));
+/// Decodes `input` into room for `room` bytes. O(input + room).
+fn brotli(input: &[u8], room: usize) -> Outcome {
+    let mut output = vec![0; room];
+    let length = from_brotli(input, &mut output, u64::MAX)?;
+    output.truncate(length.unwrap_or(room));
+    Ok((output, length.is_some()))
+}
+
+/// What decodes must start with what less room for it holds. O(input +
+/// output).
+fn check_brotli(input: &[u8], random: &mut Random) {
+    let whole = brotli(input, MAX_OUTPUT);
+    let room = whole.as_ref().map_or(MAX_OUTPUT, |(output, _)| output.len() + 1);
+    let part = brotli(input, random.below(room));
+    match (&whole, &part) {
+        (Ok((whole, ended)), Ok((part, all))) => {
+            assert!(whole.starts_with(part), "the part differs");
+            assert_eq!(*all, *ended && part.len() == whole.len());
         }
-        if progress.done || (progress.consumed == 0 && progress.produced == 0 && at == input.len())
-        {
-            return Ok((output, progress.done));
-        }
-        if progress.consumed == 0 && progress.produced == 0 {
-            panic!("no progress with input and output left");
-        }
+        (Err(_), _) => {}
+        (Ok(_), Err(error)) => panic!("only the part fails: {error}"),
     }
 }
 
@@ -195,8 +183,8 @@ fn inflate(new: New, input: &[u8], mut random: Option<&mut Random>) -> Outcome {
         pieces.push(piece);
         rest = after;
     }
-    let mut decoder = new(&pieces, LIMITS.work);
-    let mut output = vec![0; LIMITS.output as usize];
+    let mut decoder = new(&pieces, u64::MAX);
+    let mut output = vec![0; MAX_OUTPUT];
     let mut end = 0;
     while end < output.len() && !decoder.done() {
         let room = match random.as_deref_mut() {
@@ -211,26 +199,11 @@ fn inflate(new: New, input: &[u8], mut random: Option<&mut Random>) -> Outcome {
     Ok((output, decoder.done()))
 }
 
-/// The inflater must decode alike whole and in pieces. O(input + output +
-/// calls).
+/// The inflater must decode alike whole and in pieces: to the same, or to
+/// errors. O(input + output + calls).
 fn check_inflate(new: New, input: &[u8], random: &mut Random) {
-    check_alike(inflate(new, input, None), inflate(new, input, Some(random)));
-}
-
-/// A streaming decoder's `decompress`.
-type Decompress = Box<dyn FnMut(&[u8], &mut [u8]) -> Result<Progress, Error>>;
-
-/// A streaming decoder must decode alike whole and in pieces. O(input +
-/// output + calls).
-fn check_stream(input: &[u8], random: &mut Random, new: impl Fn() -> Decompress) {
-    check_alike(
-        stream(new(), input, None),
-        stream(new(), input, Some(random)),
-    );
-}
-
-/// Both outcomes are the same, or errors. O(output).
-fn check_alike(whole: Outcome, pieces: Outcome) {
+    let whole = inflate(new, input, None);
+    let pieces = inflate(new, input, Some(random));
     match (&whole, &pieces) {
         (Ok(a), Ok(b)) if a == b => {}
         (Err(_), Err(_)) => {}
@@ -299,10 +272,9 @@ const MAX_SOURCE: usize = 4 << 10;
 /// What the encoders write of `input` decodes to it. O(input).
 fn check_encoders(input: &[u8]) {
     let input = &input[..input.len().min(MAX_SOURCE)];
-    let mut brotli = Brotli::new(LIMITS);
     let decoded = [
         inflate(|p, w| Inflate::zlib(p, w), &to_zlib(input), None),
-        stream(|i, o| brotli.decompress(i, o), &to_brotli(input), None),
+        brotli(&to_brotli(input), MAX_OUTPUT),
     ];
     for decoded in decoded {
         let (output, done) = decoded.unwrap();
@@ -364,12 +336,7 @@ fn main() -> ExitCode {
     match brotli {
         Some(seeds) => {
             failures.extend(fuzz("encoders", &seeds, |input, _| check_encoders(input)));
-            failures.extend(fuzz("brotli", &seeds, |input, random| {
-                check_stream(input, random, || {
-                    let mut decoder = Brotli::new(LIMITS);
-                    Box::new(move |i, o| decoder.decompress(i, o))
-                })
-            }));
+            failures.extend(fuzz("brotli", &seeds, check_brotli));
             runs += 2;
         }
         None => not_run.push("target/data/brotli"),

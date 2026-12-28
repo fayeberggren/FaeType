@@ -25,11 +25,10 @@ use super::*;
 /// The input bytes of a meta-block.
 const META_BLOCK: usize = 1 << 20;
 
-/// The insert-and-copy symbols.
-const COMMANDS: usize = 64 * CELLS.len();
-
-/// The first insert-and-copy symbol that does not imply the last distance.
-const EXPLICIT: u16 = 128;
+/// The literal, insert-and-copy, and distance block categories.
+const LITERAL: usize = 0;
+const COMMAND: usize = 1;
+const DISTANCE: usize = 2;
 
 /// The context mode of the literals: the one for signed numbers (section
 /// 7.1). No other makes fonts smaller; text would shrink by 1 % with the one
@@ -55,7 +54,7 @@ pub fn to_brotli(data: &[u8]) -> Vec<u8> {
     }
     let window = window(bits);
     let mut matches = Matches::new(data, window);
-    let mut recent = FIRST_DISTANCES;
+    let mut recent = [4, 11, 15, 16];
     for start in (0..data.len()).step_by(META_BLOCK) {
         let range = start..data.len().min(start + META_BLOCK);
         matches.find(range.clone());
@@ -398,7 +397,7 @@ fn parse<const W: usize>(
             while codes > 0 {
                 let code = codes.trailing_zeros();
                 codes &= codes - 1;
-                let Some(distance) = short_distance(&way.recent, code) else {
+                let Ok(distance) = short_distance(&way.recent, code as usize) else {
                     continue;
                 };
                 let longest = common(&data[at - distance as usize..], here) as u32;
@@ -447,6 +446,14 @@ fn parse<const W: usize>(
     }
     chosen.reverse();
     chosen
+}
+
+/// The distance that the short code `code` < 16 stands for after the last four
+/// distances, the latest first. O(1).
+#[inline]
+fn short_distance(recent: &[u32; 4], code: usize) -> Result<u32, Error> {
+    let (from, more) = SHORT_CODES[code];
+    moved(recent[from], more)
 }
 
 /// Makes `distance` the last of the last four distances. O(1).
@@ -660,7 +667,7 @@ impl<'a> Plan<'a> {
             at += (command.insert + command.copy) as usize;
             let mut codes = 0..16;
             let code = codes.find(|&code| {
-                command.copy == 0 || short_distance(&recent, code) == Some(command.distance)
+                command.copy == 0 || short_distance(&recent, code as usize) == Ok(command.distance)
             });
             if code != Some(0) {
                 push(&mut recent, command.distance);
@@ -811,7 +818,7 @@ impl<'a> Plan<'a> {
 /// The context of the byte at `at` as a literal. O(1).
 fn context(data: &[u8], at: usize) -> usize {
     let before = |back| at.checked_sub(back).map_or(0, |at| data[at]);
-    literal_context(MODE, before(1), before(2))
+    literal_context(&CONTEXTS[usize::from(MODE)], before(1), before(2))
 }
 
 /// The context of the distance of a copy of `length` bytes (section 7.2).
@@ -1057,7 +1064,7 @@ fn length_symbols(lengths: &[u8]) -> Vec<(usize, u32)> {
 #[cfg(test)]
 mod tests {
     use super::super::super::matches::tests::{random, samples};
-    use super::super::super::{Brotli, Limits};
+    use super::super::super::{Limits, from_brotli};
     use super::*;
 
     #[test]
@@ -1065,10 +1072,9 @@ mod tests {
         for data in samples() {
             let stream = to_brotli(&data);
             let mut read = vec![0; data.len() + 1];
-            let progress = Brotli::new(Limits::font(stream.len())).decompress(&stream, &mut read);
-            let progress = progress.unwrap();
-            assert!(progress.done && progress.consumed == stream.len());
-            assert!(read[..progress.produced] == data, "{} bytes", data.len());
+            let length = from_brotli(&stream, &mut read, Limits::font(stream.len()).work);
+            assert_eq!(length, Ok(Some(data.len())));
+            assert!(read[..data.len()] == data, "{} bytes", data.len());
             assert!(stream.len() <= data.len() * 1005 / 1000 + 100);
         }
     }

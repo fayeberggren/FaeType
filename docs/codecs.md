@@ -9,8 +9,7 @@ decoder works within limits:
 
 - It writes into buffers that the caller provides, and never allocates output
   on its own. An image decoder holds a few rows beside that.
-- A `Limits` value caps what a stream may cost: its output, its work, and the
-  window memory that the Brotli decoder keeps between calls.
+- A `Limits` value caps what a stream may cost: its output and its work.
 - The image decoders cap dimensions and a JPEG's scans and the blocks they code,
   and count their work against a limit for all the images of one draw together
   ([Embedded images](design.md#embedded-images)).
@@ -23,7 +22,7 @@ with `LimitExceeded` instead of exhausting memory or time.
 | Codec | Used by | Decoder |
 |---|---|---|
 | DEFLATE (RFC 1951), zlib (RFC 1950), gzip (RFC 1952) | WOFF tables, PNG, gzip-compressed SVG-in-OpenType documents | Huffman codes decoded by tables of 11 bits for literals and lengths and 8 for distances, with further tables for longer codes. Up to five literals, or one and a match, for each 8 bytes of input read; matches copied 32 bytes at a time. The fixed codes' tables are made once a process |
-| Brotli (RFC 7932) | WOFF2 | Context modelling, the static dictionary with its transforms, and metablocks |
+| Brotli (RFC 7932) | WOFF2 | Every code by a table of 8 bits, with further tables for longer codes. One loop carries out whole commands, and leaves those with a block switch or at the output's end to a second one. Matches copied as DEFLATE's are |
 | CRC-32 | PNG chunks, gzip streams | 64 bytes at a time by carry-less multiplication where the CPU has it, else eight through tables (slice-by-8) |
 | SHA-256 | The colour bitmap tests, to compare a strike's images with their recorded hashes ([Testing](testing.md#suites)) | FIPS 180-4, tested with its published vectors |
 | Adler-32 | zlib streams | 64 bytes at a time with AVX2, else sums of 32 columns, reduced modulo 65.521 before they can overflow |
@@ -36,15 +35,16 @@ stream has ended, which `done()` tells. So a caller that knows the size decodes
 in one call, one that does not lets its buffer grow, and one that reads rows
 moves the last 32 KiB back to the front and goes on.
 
-`Brotli::decompress(input, output)` takes the stream in pieces of any size and
-returns a `Result<Progress, Error>`: the bytes consumed, the bytes produced, and
-whether the stream is complete. Both take O(input + output).
+`from_brotli(stream, out, work)` takes the whole stream and decodes it into `out`
+in one call. It returns how many bytes the stream holds, or `None` when `out` is
+full before the stream ends. Beside `out` it holds the tables of the codes of one
+metablock: 0,5 to 2,6 KiB for each, and 8 bytes for each context of each block
+type. Both decoders take O(input + output).
 
 | Limit | Value |
 |---|---|
 | WOFF and WOFF2 output (`Limits::font`) | 16 MiB and 64 bytes for each of the file's, all tables together, up to 256 MiB, above the largest system fonts' uncompressed size |
 | WOFF and WOFF2 work (`Limits::font`) | 2¹⁹ units and 4 for each of the file's bytes, all tables together |
-| Brotli window (`Limits::font`) | 16 MiB, RFC 7932's largest |
 | gzip output of an SVG-in-OpenType document (`Limits::SVG`) | 32 MiB, the [SVG](design.md#svg) input limit of such a document |
 | gzip work of such a document | 2²⁴ units, 16.384 blocks of Huffman codes ([Colour glyphs](design.md#colour-glyphs)) |
 | PNG inflate output | Exactly the filtered rows that the `IHDR` header implies. Each row is one filter byte and ⌈width × bits per pixel ÷ 8⌉ bytes, summed over Adam7's seven passes when interlaced, all but the last of which inflate twice. Of image data past them no more than 32 bytes are inflated |
@@ -57,10 +57,10 @@ bit.
 | Part | Units | Instructions at most |
 |---|---|---|
 | A DEFLATE block of Huffman codes, fixed or dynamic | 1.024 | 28.000 |
-| A Brotli prefix code | 64, and 1 for each symbol of its alphabet | 81 a unit, besides reading the lengths of its codes |
-| A value of a Brotli context map of more than one tree | 2 | 81 |
-| A Brotli command read from no bits | 4 | 300 |
-| A Brotli literal read from no bits, in a meta-block of several literal codes or block types | 1 | 98 |
+| A Brotli prefix code | 64, and 1 for each symbol of its alphabet | 70 a unit, with reading the lengths of its codes |
+| A value of a Brotli context map of more than one tree | 2 | 70 |
+| A Brotli command, for as many of a meta-block's commands and literals as are more than its bits | 4 | 135 |
+| Four Brotli literals, likewise | 1 | 84 |
 
 ### Encoders
 

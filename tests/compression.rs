@@ -2,8 +2,9 @@
 //! `tools/fetch-data.sh` writes into `target/data/`: the zlib streams of
 //! PngSuite's compression-level images, `gzip -1` to `-9` of the other
 //! fetched files, and google/brotli's `tests/testdata`. Each stream decodes
-//! whole, with its input cut into pieces, of one byte for streams up to
-//! 64 KiB, and with its output offered in pieces. The encoders compress
+//! whole; those of zlib and gzip with their input cut into pieces too, of one
+//! byte for streams up to 64 KiB, and their output offered in pieces, and those
+//! of Brotli into only a part of the output. The encoders compress
 //! those files again, to no more than `gzip -9` gives, and Brotli to less
 //! than zlib. A corpus that is absent prints "not run".
 
@@ -13,15 +14,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use faetype::compress::{Brotli, Error, Inflate, Limits, Progress, to_brotli, to_zlib};
+use faetype::compress::{Inflate, from_brotli, to_brotli, to_zlib};
 
 use common::number;
-
-const UNLIMITED: Limits = Limits {
-    output: u64::MAX,
-    window: usize::MAX,
-    work: u64::MAX,
-};
 
 /// Streams up to this size are also cut into single bytes.
 const BYTEWISE: usize = 64 << 10;
@@ -95,52 +90,16 @@ fn inflate(
     Ok(output)
 }
 
-/// Decodes `input` with a decoder that takes it by calls, as [`inflate`] does.
-fn decode(
-    mut decompress: impl FnMut(&[u8], &mut [u8]) -> Result<Progress, Error>,
-    input: &[u8],
-    capacity: usize,
-    feed: Feed,
-) -> Result<Vec<u8>, String> {
+/// Decodes `stream` into `capacity` bytes of output, and as far as only `room`
+/// of them go, which must give the same. O(input + output).
+fn brotli(stream: &[u8], capacity: usize, room: usize) -> Result<Vec<u8>, String> {
     let mut output = vec![0; capacity];
-    let (mut read, mut written) = (0, 0);
-    let mut random = Random(match feed {
-        Feed::Pieces(seed) => seed | 1,
-        _ => 1,
-    });
-    loop {
-        let (step, room) = match feed {
-            Feed::Whole => (input.len(), capacity),
-            Feed::Bytewise => (1, capacity),
-            Feed::Pieces(_) => (1 + random.below(4096), 1 + random.below(65536)),
-        };
-        let end_in = input.len().min(read + step);
-        let end_out = capacity.min(written + room);
-        let progress = decompress(&input[read..end_in], &mut output[written..end_out])
-            .map_err(|error| error.to_string())?;
-        read += progress.consumed;
-        written += progress.produced;
-        if progress.done {
-            if read != input.len() {
-                return Err(format!(
-                    "{} bytes after the end",
-                    number(input.len() - read)
-                ));
-            }
-            output.truncate(written);
-            return Ok(output);
-        }
-        if written < end_out && read < end_in {
-            return Err("stopped with input and output left".into());
-        }
-        if progress.consumed == 0 && progress.produced == 0 {
-            let reason = if read == input.len() {
-                "the stream ended unfinished"
-            } else {
-                "more output than expected"
-            };
-            return Err(reason.into());
-        }
+    let length = from_brotli(stream, &mut output, u64::MAX).map_err(|error| error.to_string())?;
+    output.truncate(length.ok_or("more output than expected")?);
+    let mut start = vec![0; room.min(output.len())];
+    match from_brotli(stream, &mut start, u64::MAX) {
+        Ok(_) if output.starts_with(&start) => Ok(output),
+        other => Err(format!("{other:?} in room for {}", number(room))),
     }
 }
 
@@ -280,23 +239,13 @@ fn brotli_streams(data: &Path, report: &mut Report) {
         };
         let expected = fs::read(dir.join(source)).unwrap();
         let stream = fs::read(&path).unwrap();
-        for feed in feeds(stream.len(), seed as u64) {
-            let mut decoder = Brotli::new(UNLIMITED);
-            let result = decode(
-                |i, o| decoder.decompress(i, o),
-                &stream,
-                expected.len() + 1,
-                feed,
-            )
-            .and_then(|output| {
-                if output == expected {
-                    Ok(())
-                } else {
-                    Err("output differs".into())
-                }
-            });
-            report.check(format!("{} {feed:?}", path.display()), result);
-        }
+        let room = Random(seed as u64 + 1).below(expected.len() + 1);
+        let decoded = brotli(&stream, expected.len() + 1, room);
+        let result = decoded.and_then(|output| match output == expected {
+            true => Ok(()),
+            false => Err("output differs".into()),
+        });
+        report.check(path.display(), result);
     }
 }
 
@@ -321,7 +270,6 @@ fn encoders(data: &Path, report: &mut Report) {
             continue;
         }
         let streams = [to_zlib(&source), to_brotli(&source)];
-        let mut brotli = Brotli::new(UNLIMITED);
         let capacity = source.len() + 1;
         let decoded = [
             inflate(
@@ -330,12 +278,7 @@ fn encoders(data: &Path, report: &mut Report) {
                 capacity,
                 Feed::Whole,
             ),
-            decode(
-                |i, o| brotli.decompress(i, o),
-                &streams[1],
-                capacity,
-                Feed::Whole,
-            ),
+            brotli(&streams[1], capacity, source.len() / 2),
         ];
         for (decoded, encoder) in decoded.into_iter().zip(["to_zlib", "to_brotli"]) {
             let same = decoded.and_then(|output| match output == source {

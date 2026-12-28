@@ -5,18 +5,17 @@
 //! [`to_zlib`] and [`to_brotli`] compress, for the font files that
 //! [`container`](crate::container) writes.
 //!
-//! [`Inflate`] and [`Brotli`] decode over caller-provided buffers and never
-//! allocate output. `Inflate` is given the whole stream and fills a buffer
-//! that keeps the output before it. Each [`Brotli::decompress`] call takes the
-//! next input bytes and the free output space, and reports in [`Progress`]
-//! what it consumed and produced. A [`Limits`] value caps what a stream may
-//! cost, so a decompression bomb ends with [`Error::LimitExceeded`] instead of
-//! exhausting memory. Every input is untrusted: malformed data ends with
-//! [`Error::Corrupt`].
+//! [`Inflate`] and [`from_brotli`] are given the whole stream and decode into
+//! a buffer that keeps the output before it, which matches copy from. They
+//! never allocate output. A limit on its length and on the work they take
+//! ([`Limits`]) keeps a decompression bomb from exhausting memory or time:
+//! past the latter they end with [`Error::LimitExceeded`]. Every input is
+//! untrusted: malformed data ends with [`Error::Corrupt`].
 
 mod bits;
 mod brotli;
 mod checksum;
+mod copy;
 mod deflate;
 mod entropy;
 mod huffman;
@@ -24,33 +23,20 @@ mod inflate;
 mod input;
 mod matches;
 pub mod sha256;
-mod window;
 
 use std::fmt;
 
-pub use brotli::{Brotli, to_brotli};
+pub use brotli::{from_brotli, to_brotli};
 pub use checksum::{adler32, crc32};
 pub use deflate::to_zlib;
 pub use inflate::{Inflate, WINDOW};
-
-/// What one `decompress` call did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Progress {
-    /// Input bytes used; the caller passes the rest again.
-    pub consumed: usize,
-    /// Output bytes produced, from the start of the output given; up to 14
-    /// after them may be written too.
-    pub produced: usize,
-    /// The stream ended; later calls produce nothing.
-    pub done: bool,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The stream breaks its format, for the stated reason.
     Corrupt(&'static str),
-    /// The stream would produce more output, keep a larger window, or take
-    /// more work than the limits allow.
+    /// The stream would produce more output or take more work than the limits
+    /// allow.
     LimitExceeded,
 }
 
@@ -70,19 +56,16 @@ impl std::error::Error for Error {}
 pub struct Limits {
     /// The most bytes the stream may produce in all.
     pub output: u64,
-    /// The most history, in bytes, [`Brotli`] may keep between calls for later
-    /// matches to reach.
-    pub window: usize,
     /// The most work a few of the stream's bits, or none, may ask for. A
-    /// unit retires at most about 98 instructions:
+    /// unit retires at most about 84 instructions:
     ///
     /// | Part | Units |
     /// |---|---|
     /// | A DEFLATE block of Huffman codes, fixed or dynamic | [`BLOCK_WORK`] |
     /// | A Brotli prefix code | 64, and 1 for each symbol of its alphabet |
     /// | A value of a context map of more than one tree | 2 |
-    /// | A command read from no bits | 4 |
-    /// | A literal read from no bits, of several codes or block types | 1 |
+    /// | A Brotli command, for as many as are read from no bits | 4 |
+    /// | Four Brotli literals, likewise | 1 |
     pub work: u64,
 }
 
@@ -96,12 +79,11 @@ impl Limits {
 
     /// The tables of a WOFF or WOFF2 file of `length` bytes together, more
     /// than four times what any real font measured takes: 16 MiB of output
-    /// and 64 bytes for each of the file's, up to [`Limits::MAX_FONT`]; 2¹⁹
-    /// units of work and 4 for each byte; and RFC 7932's largest window.
+    /// and 64 bytes for each of the file's, up to [`Limits::MAX_FONT`]; and
+    /// 2¹⁹ units of work and 4 for each byte.
     pub fn font(length: usize) -> Limits {
         Limits {
             output: Limits::MAX_FONT.min((16 << 20) + 64 * length as u64),
-            window: 16 << 20,
             work: (1 << 19) + 4 * length as u64,
         }
     }
@@ -111,7 +93,6 @@ impl Limits {
     /// default is one for each 16.383 literals and matches.
     pub const SVG: Limits = Limits {
         output: 32 << 20,
-        window: 32 << 10,
         work: (16 << 10) * BLOCK_WORK,
     };
 }

@@ -1,3 +1,5 @@
+use super::super::Limits;
+use super::super::input::ENDS_EARLY;
 use super::*;
 
 /// Parses hex. O(n).
@@ -8,48 +10,12 @@ fn hex(text: &str) -> Vec<u8> {
         .collect()
 }
 
-const UNLIMITED: Limits = Limits {
-    output: u64::MAX,
-    window: usize::MAX,
-    work: u64::MAX,
-};
-
-/// Decodes `input` in one call into room for `capacity` bytes. O(n).
-fn brotli(limits: Limits, input: &[u8], capacity: usize) -> Result<Vec<u8>, Error> {
+/// Decodes `input`, a whole stream, into room for `capacity` bytes. O(n).
+fn brotli(work: u64, input: &[u8], capacity: usize) -> Result<Vec<u8>, Error> {
     let mut output = vec![0; capacity];
-    let progress = Brotli::new(limits).decompress(input, &mut output)?;
-    assert!(progress.done, "the stream is complete: {progress:?}");
-    assert_eq!(progress.consumed, input.len());
-    output.truncate(progress.produced);
+    let length = from_brotli(input, &mut output, work)?;
+    output.truncate(length.expect("the stream ends"));
     Ok(output)
-}
-
-/// Decodes `input` fed `step` bytes per call, into output offered `room`
-/// bytes per call. O(n × calls).
-fn brotli_in_pieces(
-    limits: Limits,
-    input: &[u8],
-    step: usize,
-    room: usize,
-) -> Result<Vec<u8>, Error> {
-    let mut decoder = Brotli::new(limits);
-    let mut output = Vec::new();
-    let mut at = 0;
-    loop {
-        let end = input.len().min(at + step);
-        let mut buffer = vec![0; room];
-        let progress = decoder.decompress(&input[at..end], &mut buffer)?;
-        output.extend_from_slice(&buffer[..progress.produced]);
-        at += progress.consumed;
-        if progress.done {
-            assert_eq!(at, input.len(), "the whole stream is consumed");
-            return Ok(output);
-        }
-        if progress.produced < room {
-            assert_eq!(at, end, "a call short of output consumed all its input");
-            assert!(at < input.len(), "the stream ended unfinished");
-        }
-    }
 }
 
 /// The brotli 1.2.1 tool's output at quality 11 for `TEXT`: dictionary
@@ -62,9 +28,9 @@ const TEXT: &[u8] = b"The quick brown fox jumps over the lazy dog. This is the t
 
 #[test]
 fn decodes_streams_of_the_reference_encoder() {
-    assert_eq!(brotli(UNLIMITED, &hex("3f"), 16).unwrap(), b"");
+    assert_eq!(brotli(u64::MAX, &hex("3f"), 16).unwrap(), b"");
     assert_eq!(
-        brotli(UNLIMITED, &hex(DICTIONARY_WORDS), 256).unwrap(),
+        brotli(u64::MAX, &hex(DICTIONARY_WORDS), 256).unwrap(),
         TEXT
     );
     // Quality 2 with a 1 KiB window.
@@ -72,7 +38,7 @@ fn decodes_streams_of_the_reference_encoder() {
         "a1e802000054555555ffa72b1f4e763bd9e1a266c66aa266a622662aaaa6a6360007634124268901eeb469b067219e96",
         "d6134bb1ae88f6e168f976d8cb822ac415fe81cdf6099e8c6ea829131669dd074341172a1e286f0a97a4f409",
     ));
-    assert_eq!(brotli(UNLIMITED, &small_window, 256).unwrap(), TEXT);
+    assert_eq!(brotli(u64::MAX, &small_window, 256).unwrap(), TEXT);
     // Quality 5 with a 16 MiB window over 200 patterned bytes.
     let pattern: Vec<u8> = (0..200u32).map(|i| (i * 37 + i / 7) as u8).collect();
     let large_window = hex(concat!(
@@ -82,7 +48,7 @@ fn decodes_streams_of_the_reference_encoder() {
         "59abfe4092e54799ec3e80d32587da2c7ec11365c81a6cbf0153a6085aacff4193e6489aed3f81d42688db2d7fc21466",
         "c91b6db00254a7095badf03",
     ));
-    assert_eq!(brotli(UNLIMITED, &large_window, 256).unwrap(), pattern);
+    assert_eq!(brotli(u64::MAX, &large_window, 256).unwrap(), pattern);
     // Incompressible bytes go in an uncompressed meta-block.
     let random = hex(concat!(
         "cbfd03f04045cd8d5aaabff3394f3a7fdb29fb715089849af23c100d9cb7e3c2a914b2e460f892c29b61a3166140",
@@ -91,30 +57,35 @@ fn decodes_streams_of_the_reference_encoder() {
     let mut uncompressed = hex("21fc0004");
     uncompressed.extend_from_slice(&random);
     uncompressed.push(0x03);
-    assert_eq!(brotli(UNLIMITED, &uncompressed, 256).unwrap(), random);
+    assert_eq!(brotli(u64::MAX, &uncompressed, 256).unwrap(), random);
 }
 
 #[test]
-fn splits_input_and_output_at_every_byte() {
-    let stream = hex(DICTIONARY_WORDS);
-    for cut in 0..=stream.len() {
-        let mut decoder = Brotli::new(UNLIMITED);
-        let mut output = vec![0; 256];
-        let first = decoder.decompress(&stream[..cut], &mut output).unwrap();
-        assert_eq!(first.consumed, cut, "the first piece is consumed whole");
-        let second = decoder
-            .decompress(&stream[cut..], &mut output[first.produced..])
-            .unwrap();
-        assert!(second.done && second.consumed == stream.len() - cut);
-        assert_eq!(
-            output[..first.produced + second.produced],
-            *TEXT,
-            "cut at {cut}"
-        );
+fn fills_an_output_of_any_length() {
+    for (stream, text) in [
+        (hex(DICTIONARY_WORDS), TEXT.to_vec()),
+        // The tool's output for 1 MiB of zeros.
+        (hex("5fffff8f7f02201e0b0472ef1f00"), vec![0; 1 << 20]),
+    ] {
+        for room in (0..100).chain([text.len(), text.len() + 1]) {
+            let mut output = vec![1; room];
+            let length = from_brotli(&stream, &mut output, u64::MAX).unwrap();
+            assert_eq!(length, (room >= text.len()).then_some(text.len()));
+            let expected = &text[..room.min(text.len())];
+            assert!(output[..expected.len()] == *expected, "{room}");
+        }
     }
-    assert_eq!(brotli_in_pieces(UNLIMITED, &stream, 1, 256).unwrap(), TEXT);
-    assert_eq!(brotli_in_pieces(UNLIMITED, &stream, 256, 1).unwrap(), TEXT);
-    assert_eq!(brotli_in_pieces(UNLIMITED, &stream, 2, 3).unwrap(), TEXT);
+}
+
+#[test]
+fn rejects_a_stream_cut_off_anywhere() {
+    let stream = hex(DICTIONARY_WORDS);
+    for cut in 0..stream.len() {
+        let result = from_brotli(&stream[..cut], &mut [0; 256], u64::MAX);
+        assert!(result.is_err(), "cut off at {cut}: {result:?}");
+    }
+    let result = from_brotli(&[], &mut [0; 256], u64::MAX);
+    assert_eq!(result, Err(ENDS_EARLY));
 }
 
 /// Writes Brotli bits, least significant first.
@@ -179,20 +150,13 @@ fn decodes_single_symbol_codes_from_no_bits() {
     writer.bits(1, 2).bits(0, 2).bits(u32::from(b'x'), 8);
     writer.bits(1, 2).bits(0, 2).bits(8, 10);
     writer.bits(1, 2).bits(0, 2).bits(0, 6);
-    assert_eq!(brotli(UNLIMITED, &writer.bytes, 16).unwrap(), b"x");
+    assert_eq!(brotli(u64::MAX, &writer.bytes, 16).unwrap(), b"x");
 }
 
-/// Whether `stream` decodes to `expected` for `work` units and no less,
-/// whole and byte by byte.
+/// Whether `stream` decodes to `expected` for `work` units and no less. O(n).
 fn assert_work(stream: &[u8], expected: &[u8], work: u64) {
-    for step in [1, stream.len()] {
-        let run = |work| {
-            let limits = Limits { work, ..UNLIMITED };
-            brotli_in_pieces(limits, stream, step, 16)
-        };
-        assert_eq!(run(work).unwrap(), expected);
-        assert_eq!(run(work - 1), Err(Error::LimitExceeded));
-    }
+    assert_eq!(brotli(work, stream, 16).unwrap(), expected);
+    assert_eq!(brotli(work - 1, stream, 16), Err(Error::LimitExceeded));
 }
 
 /// The work of the codes of literals, of commands, and of distances.
@@ -221,16 +185,19 @@ fn limits_the_work_of_code_tables() {
     writer.bits(1, 2).bits(0, 2).bits(0, 6);
     let map = 2 * 64 + (64 + 2);
     // The command and its literal take no bits.
-    assert_work(&writer.bytes, b"y", CODES + (64 + 256) + map + 4 + 1);
+    assert_work(&writer.bytes, b"y", CODES + (64 + 256) + map + 4);
 }
 
 #[test]
-fn limits_the_work_of_commands_of_no_bits() {
+fn limits_the_work_of_symbols_of_no_bits() {
     // Of five literals and a copy of two from four back, two commands fill
     // twelve bytes, the second without its copy.
-    let stream = |commands: &[u32]| {
+    let stream = |literals: &[u8], commands: &[u32]| {
         let mut writer = block_header(12);
-        writer.bits(1, 2).bits(0, 2).bits(u32::from(b'x'), 8);
+        writer.bits(1, 2).bits(literals.len() as u32 - 1, 2);
+        for &literal in literals {
+            writer.bits(literal.into(), 8);
+        }
         writer.bits(1, 2).bits(commands.len() as u32 - 1, 2);
         for &command in commands {
             writer.bits(command, 10);
@@ -238,11 +205,16 @@ fn limits_the_work_of_commands_of_no_bits() {
         writer.bits(1, 2).bits(0, 2).bits(0, 6);
         writer
     };
-    let writer = stream(&[40]);
+    // Four literals count as one unit, a command as four.
+    let writer = stream(b"x", &[40]);
+    assert_work(&writer.bytes, &[b'x'; 12], CODES + 2 * 4 + 10 / 4);
+    // The bits that literals are read from pay for as many symbols, and those
+    // of commands too for the rest.
+    let mut writer = stream(b"xy", &[40]);
+    writer.bits(0, 10);
     assert_work(&writer.bytes, &[b'x'; 12], CODES + 2 * 4);
-    // Read from a bit each, the commands count nothing.
-    let mut writer = stream(&[40, 41]);
-    writer.bits(0, 2);
+    let mut writer = stream(b"xy", &[40, 41]);
+    writer.bits(0, 12);
     assert_work(&writer.bytes, &[b'x'; 12], CODES);
 }
 
@@ -258,54 +230,47 @@ fn a_fonts_limits_allow_a_repeated_literal_of_no_bits() {
     writer.bits(1, 2).bits(0, 2).bits(7 << 6 | 7 << 3, 10);
     writer.bits(1, 2).bits(0, 2).bits(0, 6);
     writer.bits(length - INSERT_BASE[23], 24);
-    let limits = Limits::font(writer.bytes.len());
-    let output = brotli(limits, &writer.bytes, length as usize).unwrap();
+    let work = Limits::font(writer.bytes.len()).work;
+    let output = brotli(work, &writer.bytes, length as usize).unwrap();
     assert!(output == vec![b'x'; length as usize]);
 }
 
 /// The code lengths of the prefix code over `alphabet` that `write` writes,
-/// read whole and byte by byte after 0 to 7 other bits, so that a pause
-/// falls on every bit; each must give the same and take the code's own bits,
-/// the stream's last. O(n) for n bits.
+/// read after 0 to 7 other bits, each of which must give the same and take
+/// the code's own bits. O(n) for n bits.
 fn prefix_code(alphabet: usize, write: impl Fn(&mut Writer)) -> Result<Vec<u8>, Error> {
-    let read = |skip: u32, step: usize| {
+    let read = |before: u32| {
+        const AFTER: u32 = 0b1010_0110;
         let mut writer = Writer::default();
-        write(writer.bits(0, skip));
-        let stream = &writer.bytes;
-        let (mut code, mut table) = (CodeReader::new(u64::MAX), Table::new());
-        let mut r = Reader::new(Bits::default(), &stream[..1]);
-        r.take(skip);
-        let (mut at, mut bits) = r.finish(false);
-        loop {
-            let end = stream.len().min(at + step);
-            let mut input = Input {
-                reader: Reader::new(bits, &stream[at..end]),
-                group: 0,
-            };
-            let done = match code.read(&mut input, alphabet, &mut table) {
-                Err(Stop::Failed(error)) => return Err(error),
-                read => read.is_ok(),
-            };
-            if done {
-                input.consume();
+        write(writer.bits(0, before));
+        writer.bits(AFTER, 8);
+        let stream = Stream::new(&writer.bytes);
+        let mut decoder = Decoder {
+            input: Reader::new(&stream)?,
+            work: u64::MAX,
+            window: 0,
+            recent: Recent::FIRST,
+            symbols: Symbols::new(),
+        };
+        decoder.input.take(before as usize)?;
+        let mut tables = Tables::new(3);
+        tables.used = 3;
+        let start = decoder.code(&mut tables, alphabet)?;
+        assert_eq!(start, 3, "it follows the tables there are");
+        assert_eq!(decoder.input.take(8), Ok(AFTER as usize), "bits taken");
+        let mut lengths = vec![0; alphabet];
+        for entry in &tables.entries[start..tables.used] {
+            if entry & LINK == 0 {
+                lengths[usize::from(entry >> 6)] = *entry as u8 & 15;
             }
-            let consumed;
-            (consumed, bits) = input.reader.finish(done);
-            at += consumed;
-            if done {
-                let left = Reader::new(bits, &[]).count() as usize;
-                assert_eq!(8 * at - left, writer.count, "bits taken");
-                return Ok(code.lengths);
-            }
-            assert!(at == end && end < stream.len(), "the code ends in time");
         }
+        Ok(lengths)
     };
-    let whole = read(0, 1 << 10);
-    for skip in 0..8 {
-        assert_eq!(read(skip, 1 << 10), whole, "after {skip} bits");
-        assert_eq!(read(skip, 1), whole, "after {skip} bits, byte by byte");
+    let first = read(0);
+    for before in 1..8 {
+        assert_eq!(read(before), first, "after {before} bits");
     }
-    whole
+    first
 }
 
 /// Section 3.5's code length code with the lengths 2 for symbol 1 and 3 for
@@ -314,21 +279,23 @@ fn prefix_code(alphabet: usize, write: impl Fn(&mut Writer)) -> Result<Vec<u8>, 
 const LENGTH_CODE: &str = "00 110 00 01 01 00 00 01 01 01 01";
 
 #[test]
-fn reads_prefix_codes_across_a_pause_at_any_bit() {
+fn reads_prefix_codes() {
     // Section 3.5's example, 7, 16 (+3), 16 (+2), is 22 lengths of 7, which
     // here end the code; before them, 17 (+0), 17 (+1) is 12 lengths of 0.
     let lengths = prefix_code(704, |writer| {
         let lengths = "111 000 111 100 00 010 010 011 100 101 110 11 110 01";
         writer.text(LENGTH_CODE).text(lengths);
     });
-    let expected = [&[0; 12][..], &[1, 3, 3, 4, 6], &[7; 22]].concat();
+    let mut expected = [&[0; 12][..], &[1, 3, 3, 4, 6], &[7; 22]].concat();
+    expected.resize(704, 0);
     assert_eq!(lengths, Ok(expected));
     // A 17 parts the runs of the codes 16 around it, which both repeat 4.
     let lengths = prefix_code(26, |writer| {
         let lengths = "011 110 00 111 000 110 00 00 100 110 00";
         writer.text(LENGTH_CODE).text(lengths);
     });
-    let expected = vec![4, 4, 4, 4, 0, 0, 0, 4, 4, 4, 1, 6, 6, 6, 6];
+    let mut expected = vec![4, 4, 4, 4, 0, 0, 0, 4, 4, 4, 1, 6, 6, 6, 6];
+    expected.resize(26, 0);
     assert_eq!(lengths, Ok(expected));
     // A code length code of 16 alone, its first three lengths left out: the
     // codes take no bits, and four of them repeat the initial 8 for 256.
@@ -398,23 +365,19 @@ fn skips_metadata() {
     writer.whole_bytes(b"abc");
     // The last meta-block, empty.
     writer.bits(1, 1).bits(1, 1);
-    assert_eq!(brotli(UNLIMITED, &writer.bytes, 16).unwrap(), b"");
-    assert_eq!(
-        brotli_in_pieces(UNLIMITED, &writer.bytes, 1, 16).unwrap(),
-        b""
-    );
+    assert_eq!(brotli(u64::MAX, &writer.bytes, 16).unwrap(), b"");
 }
 
 #[test]
 fn rejects_malformed_streams() {
-    let corrupt = |input: &[u8]| match brotli(UNLIMITED, input, 1024) {
+    let corrupt = |input: &[u8]| match brotli(u64::MAX, input, 1024) {
         Err(Error::Corrupt(reason)) => reason,
         other => panic!("{other:?}"),
     };
     // Window bits pattern 0010001.
     assert_eq!(corrupt(&[0x11]), "invalid window bits");
     // An empty last meta-block with a set padding bit.
-    assert_eq!(brotli(UNLIMITED, &[0x06], 16).unwrap(), b"");
+    assert_eq!(brotli(u64::MAX, &[0x06], 16).unwrap(), b"");
     assert_eq!(
         corrupt(&[0x0e]),
         "nonzero padding after the last meta-block"
@@ -457,34 +420,6 @@ fn rejects_malformed_streams() {
 }
 
 #[test]
-fn stops_a_bomb_at_the_output_limit() {
-    // The tool's output for 1 MiB of zeros.
-    let zeros = hex("5fffff8f7f02201e0b0472ef1f00");
-    assert_eq!(
-        brotli(UNLIMITED, &zeros, 1 << 20).unwrap(),
-        vec![0; 1 << 20]
-    );
-    let limits = Limits {
-        output: 1 << 16,
-        ..UNLIMITED
-    };
-    assert_eq!(brotli(limits, &zeros, 1 << 20), Err(Error::LimitExceeded));
-    // Streaming keeps a window, which this limit forbids past 1 KiB.
-    let limits = Limits {
-        window: 1024,
-        ..UNLIMITED
-    };
-    assert_eq!(
-        brotli_in_pieces(limits, &zeros, 64, 4096),
-        Err(Error::LimitExceeded)
-    );
-    assert_eq!(
-        brotli_in_pieces(UNLIMITED, &zeros, 3, 4096).unwrap(),
-        vec![0; 1 << 20]
-    );
-}
-
-#[test]
 fn reverses_the_move_to_front_transform() {
     // RFC 7932 section 7.3's function.
     let mut values = [0, 1, 1, 2, 0, 3];
@@ -494,10 +429,11 @@ fn reverses_the_move_to_front_transform() {
 
 #[test]
 fn computes_literal_contexts() {
-    assert_eq!(literal_context(0, 0xff, 0), 0x3f);
-    assert_eq!(literal_context(1, 0xff, 0), 0x3f);
+    let context = |mode: usize, p1, p2| literal_context(&CONTEXTS[mode], p1, p2);
+    assert_eq!(context(0, 0xff, 0), 0x3f);
+    assert_eq!(context(1, 0xff, 0), 0x3f);
     // UTF8: Lut0['e'] | Lut1[' '] and Signed: Lut2 of each byte.
-    assert_eq!(literal_context(2, b'e', b' '), 56);
-    assert_eq!(literal_context(2, b'e', b'T'), 58);
-    assert_eq!(literal_context(3, 0x80, 0x7f), 4 << 3 | 3);
+    assert_eq!(context(2, b'e', b' '), 56);
+    assert_eq!(context(2, b'e', b'T'), 58);
+    assert_eq!(context(3, 0x80, 0x7f), 4 << 3 | 3);
 }

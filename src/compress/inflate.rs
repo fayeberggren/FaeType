@@ -9,8 +9,9 @@
 use std::sync::OnceLock;
 
 use super::checksum::{adler32, crc32};
-use super::huffman::{Fill, Lists, SPECIAL, find};
-use super::input::Input;
+use super::copy::{BLOCK, copy_match, copy_quickly};
+use super::huffman::{Entry, Fill, Lists, room};
+use super::input::{ENDS_EARLY, Input};
 use super::{BLOCK_WORK, Error};
 
 #[cfg(test)]
@@ -45,19 +46,46 @@ pub(super) const CODE_LENGTH_ORDER: [usize; 19] = [
 ];
 
 /// gzip's header flags.
-const FHCRC: u32 = 2;
-const FEXTRA: u32 = 4;
-const FNAME: u32 = 8;
-const FCOMMENT: u32 = 16;
+const FHCRC: usize = 2;
+const FEXTRA: usize = 4;
+const FNAME: usize = 8;
+const FCOMMENT: usize = 16;
 
 /// The bits that index the roots of the tables ([`Lists::build`]).
 const LITERAL_ROOT: usize = 11;
 const DISTANCE_ROOT: usize = 8;
 
-/// The room of the tables: longer codes take up to 16 entries for each 5 of
-/// the 288 literal/length symbols, and 128 for each 8 of the 32 distances.
-const LITERAL_ENTRIES: usize = (1 << LITERAL_ROOT) + 1024;
-const DISTANCE_ENTRIES: usize = (1 << DISTANCE_ROOT) + 512;
+const LITERAL_ENTRIES: usize = room(288, LITERAL_ROOT);
+const DISTANCE_ENTRIES: usize = room(32, DISTANCE_ROOT);
+
+/// The bit of an entry that reads as no symbol with a value, its sign: a
+/// [`LINK`], [`END_OF_BLOCK`], or bits that no code has.
+const SPECIAL: u32 = 1 << 31;
+
+/// The bits of an entry that leads to the entries of longer codes: how many
+/// bits after the root's tell those apart, from bit 8, and where they start
+/// after the root's entries, from bit 16.
+const LINK: u32 = SPECIAL | 1 << 30;
+
+impl Entry for u32 {
+    const NONE: u32 = SPECIAL;
+
+    fn link(start: usize, width: usize) -> u32 {
+        LINK | (start << 16 | width << 8) as u32
+    }
+}
+
+/// The entry of the code `bits` start with, in a table with a root of `root`
+/// bits. O(1).
+#[inline(always)]
+fn find(table: &[u32], root: usize, bits: u64) -> u32 {
+    let entry = table[bits as usize & ((1 << root) - 1)];
+    if entry & LINK != LINK {
+        return entry;
+    }
+    let after = (bits >> root) as usize & ((1 << (entry >> 8 & 15)) - 1);
+    table[(1 << root) + (entry >> 16 & 0x3fff) as usize + after]
+}
 
 /// The entry of each literal/length and distance symbol: a literal's byte,
 /// or a base from bit 16 and its count of extra bits from bit 8, to which a
@@ -117,11 +145,15 @@ impl Tables {
     /// distance code may be empty. O(s + e) for s symbols and e entries,
     /// fewer than 2^12.
     fn fill(&mut self, literals: &Lists<304>, distances: &Lists<48>) -> Result<(), Error> {
-        let literals = literals.build(&mut self.literals, LITERAL_ROOT, |s| LITERALS[s]);
-        let distances = distances.build(&mut self.distances, DISTANCE_ROOT, |s| DISTANCES[s]);
+        let literals = literals.build(&mut self.literals, LITERAL_ROOT, |symbol, length| {
+            LITERALS[symbol] + length as u32 * 0x101
+        });
+        let distances = distances.build(&mut self.distances, DISTANCE_ROOT, |symbol, length| {
+            DISTANCES[symbol] + length as u32 * 0x101
+        });
         for fill in [literals, distances] {
             match fill {
-                Ok(Fill::Complete | Fill::Incomplete { max: 0 | 1 }) => {}
+                Ok((Fill::Complete | Fill::Incomplete { max: 0 | 1 }, _)) => {}
                 _ => return Err(Error::Corrupt("invalid literal/length or distance code")),
             }
         }
@@ -286,7 +318,7 @@ impl<'a> Inflate<'a> {
                 }
                 State::Copy { length, distance } => {
                     let now = length.min(out.len() - at);
-                    copy(out, at, distance, now);
+                    copy_match(out, at, distance, now);
                     at += now;
                     if now < length {
                         let length = length - now;
@@ -321,7 +353,7 @@ impl<'a> Inflate<'a> {
         match self.format {
             Format::Raw => Ok(()),
             Format::Zlib => {
-                let header = self.input.take(16);
+                let header = self.input.take(16)?;
                 let (method, flags) = (header & 0xff, header >> 8);
                 if method & 0x0f != 8 || method >> 4 > 7 || (method << 8 | flags) % 31 != 0 {
                     return Err(Error::Corrupt("invalid zlib header"));
@@ -339,27 +371,30 @@ impl<'a> Inflate<'a> {
     fn gzip_header(&mut self) -> Result<(), Error> {
         let mut start = self.input;
         let mut read = 10;
-        let fixed = self.input.take(32);
+        let fixed = self.input.take(32)?;
         let flags = fixed >> 24;
         if fixed & 0xff_ffff != 0x08_8b1f || flags & 0xe0 != 0 {
             return Err(Error::Corrupt("invalid gzip header"));
         }
         self.input.skip(48);
         if flags & FEXTRA != 0 {
-            let length = self.input.take(16) as usize;
+            let length = self.input.take(16)?;
             self.input.skip(8 * length);
             read += 2 + length;
         }
         for text in [FNAME, FCOMMENT] {
             let mut more = flags & text != 0;
             while more {
-                more = self.input.take(8) != 0;
+                more = self.input.take(8)? != 0;
                 read += 1;
             }
         }
         if flags & FHCRC != 0 {
-            let crc = (0..read).fold(0, |crc, _| crc32(crc, &[start.take(8) as u8]));
-            if self.input.take(16) != crc & 0xffff {
+            let mut crc = 0;
+            for _ in 0..read {
+                crc = crc32(crc, &[start.take(8)? as u8]);
+            }
+            if self.input.take(16)? != crc as usize & 0xffff {
                 return Err(Error::Corrupt("gzip header CRC mismatch"));
             }
         }
@@ -368,13 +403,13 @@ impl<'a> Inflate<'a> {
 
     /// Checks the output against what comes after the last block. O(1).
     fn trailer(&mut self) -> Result<(), Error> {
-        self.input.align();
+        self.input.align()?;
         let check = match self.format {
             Format::Raw => return Ok(()),
-            Format::Zlib => self.input.take(32).swap_bytes(),
-            Format::Gzip => self.input.take(32),
+            Format::Zlib => (self.input.take(32)? as u32).swap_bytes(),
+            Format::Gzip => self.input.take(32)? as u32,
         };
-        let sized = self.format == Format::Zlib || self.input.take(32) == self.total;
+        let sized = self.format == Format::Zlib || self.input.take(32)? == self.total as usize;
         if self.input.overrun() {
             return Err(ENDS_EARLY);
         }
@@ -390,12 +425,12 @@ impl<'a> Inflate<'a> {
     /// Reads a block's header, taking the work of its codes. O(as for
     /// [`Inflate::read_codes`]).
     fn block(&mut self) -> Result<(), Error> {
-        let header = self.input.take(3);
+        let header = self.input.take(3)?;
         self.last = header & 1 != 0;
         let kind = header >> 1;
         if kind == 0 {
-            self.input.align();
-            let lengths = self.input.take(32);
+            self.input.align()?;
+            let lengths = self.input.take(32)?;
             let (length, complement) = (lengths & 0xffff, lengths >> 16);
             if self.input.overrun() {
                 return Err(ENDS_EARLY);
@@ -403,7 +438,7 @@ impl<'a> Inflate<'a> {
             if length != !complement & 0xffff {
                 return Err(Error::Corrupt("stored block length mismatch"));
             }
-            self.state = State::Stored(length as usize);
+            self.state = State::Stored(length);
             return Ok(());
         }
         if kind == 3 {
@@ -425,7 +460,7 @@ impl<'a> Inflate<'a> {
         /// The bits of the longest code of a code length.
         const ROOT: usize = 7;
         let mut input = self.input;
-        let counts = input.take(14) as usize;
+        let counts = input.take(14)?;
         let literal_count = (counts & 0x1f) + 257;
         let total = literal_count + (counts >> 5 & 0x1f) + 1;
         if literal_count > 286 || total - literal_count > 30 {
@@ -433,7 +468,7 @@ impl<'a> Inflate<'a> {
         }
         let given = (counts >> 10) + 4;
         let mut lengths = [0; 19];
-        let mut bits = input.peek();
+        let mut bits = input.peek()?;
         for &symbol in &CODE_LENGTH_ORDER[..given] {
             lengths[symbol] = bits as usize & 7;
             bits >>= 3;
@@ -447,8 +482,8 @@ impl<'a> Inflate<'a> {
         }
         let mut table = [0; 1 << ROOT];
         if !matches!(
-            code.build(&mut table, ROOT, |s| (s as u32) << 16),
-            Ok(Fill::Complete)
+            code.build(&mut table, ROOT, |s, length| (s << 16 | length) as u32),
+            Ok((Fill::Complete, _))
         ) {
             return Err(Error::Corrupt("invalid code length code"));
         }
@@ -463,7 +498,7 @@ impl<'a> Inflate<'a> {
         };
         let (mut at, mut last) = (0, 0);
         while at < total {
-            let mut bits = input.peek();
+            let mut bits = input.peek()?;
             let mut used = 0;
             // A symbol takes at most 7 + 7 bits.
             while used <= 57 - 14 && at < total {
@@ -521,10 +556,7 @@ impl<'a> Inflate<'a> {
             }
             // A literal/length, a distance, and their extra bits take at most
             // 15 + 5 + 15 + 13 bits.
-            let bits = input.peek();
-            if input.overrun() {
-                return Err(ENDS_EARLY);
-            }
+            let bits = input.peek()?;
             let entry = find(&tables.literals, LITERAL_ROOT, bits);
             if entry & LITERAL != 0 {
                 if at == out.len() {
@@ -557,7 +589,7 @@ impl<'a> Inflate<'a> {
             if length > out.len() - at {
                 break State::Copy { length, distance };
             }
-            copy(out, at, distance, length);
+            copy_match(out, at, distance, length);
             at += length;
         };
         self.input = input;
@@ -565,11 +597,6 @@ impl<'a> Inflate<'a> {
         Ok(at)
     }
 }
-
-const ENDS_EARLY: Error = Error::Corrupt("the stream ends early");
-
-/// How many bytes [`quick`] copies at once.
-const BLOCK: usize = 32;
 
 /// Decodes literals and matches into `out` from `at` on, and returns where the
 /// output ends: before a symbol without a value, or whose code is longer than
@@ -650,83 +677,12 @@ fn quick(tables: &Tables, input: &mut Input, out: &mut [u8], mut at: usize) -> u
         let begin = at;
         at += length;
         left -= length;
-        // SAFETY: the match starts at least `distance` after the start of
-        // `out` and ends at least `BLOCK` before its end.
-        unsafe {
-            let (to, end) = (start.add(begin), start.add(at));
-            if distance < BLOCK {
-                repeat(end, distance, -(length as isize));
-            } else {
-                to.copy_from_nonoverlapping(to.sub(distance), BLOCK);
-                if length > BLOCK {
-                    copy_blocks(end, distance, BLOCK as isize - length as isize);
-                }
-            }
-        }
+        // SAFETY: `distance` is at most `begin`, and `BLOCK + left` bytes
+        // follow the match.
+        unsafe { copy_quickly(start, begin, distance, length) }
     }
     input.skip(place - from);
     at
-}
-
-/// Copies the bytes before `end`, from `at` on, which counts from there, from
-/// `distance` before them, in whole blocks. O(length).
-///
-/// # Safety
-///
-/// `at` is below 0, `distance` is at least [`BLOCK`], and the bytes from
-/// `distance` before `at` to [`BLOCK`] after `end` are of one buffer.
-#[inline(always)]
-unsafe fn copy_blocks(end: *mut u8, distance: usize, mut at: isize) {
-    // SAFETY: each block starts before `end`, so it ends less than `BLOCK`
-    // after it.
-    unsafe {
-        let from = end.sub(distance);
-        loop {
-            end.offset(at)
-                .copy_from_nonoverlapping(from.offset(at), BLOCK);
-            at += BLOCK as isize;
-            if at >= 0 {
-                break;
-            }
-        }
-    }
-}
-
-/// [`copy_blocks`] for a `distance` below [`BLOCK`], so of bytes that repeat:
-/// twice as far back lie the same ones. O(length).
-///
-/// # Safety
-///
-/// As for [`copy_blocks`], but for the least distance.
-#[inline(always)]
-unsafe fn repeat(end: *mut u8, mut distance: usize, mut at: isize) {
-    // SAFETY: as in `copy_blocks`; where `distance` doubles, `at` has come as
-    // far as it grows by, so it reaches back to the same byte.
-    unsafe {
-        while distance < BLOCK {
-            end.offset(at)
-                .copy_from(end.offset(at).sub(distance), BLOCK);
-            at += distance as isize;
-            distance *= 2;
-            if at >= 0 {
-                return;
-            }
-        }
-        copy_blocks(end, distance, at);
-    }
-}
-
-/// Copies `length` bytes to `at` from `distance` before it, at most `at`,
-/// where those already copied lie too. O(length).
-#[cold]
-fn copy(out: &mut [u8], mut at: usize, mut distance: usize, length: usize) {
-    let end = at + length;
-    while at < end {
-        let now = distance.min(end - at);
-        out.copy_within(at - distance..at - distance + now, at);
-        at += now;
-        distance *= 2;
-    }
 }
 
 /// The code lengths of RFC 1951 section 3.2.6's fixed literal/length and
