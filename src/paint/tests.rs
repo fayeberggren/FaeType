@@ -1839,6 +1839,51 @@ fn images_draw_before_the_picture_that_shows_them() {
     assert_eq!(prepared(left), Ok(()));
     left.spend(1).unwrap();
     assert_eq!(prepared(left), Err(Error::Work));
+    // A part drawn to the left of another leaves the right part's pixels as
+    // they were, even across identical rows where the left part copies the row
+    // above it.
+    let (red_f, green_f, blue_f) = (
+        [1.0, 0.0, 0.0, 1.0],
+        [0.0, 1.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0, 1.0],
+    );
+    let right = Drawing {
+        ops: vec![
+            Op::Fill {
+                shape: Some(rectangle(0.0, 0.0, 3.0, 1.0)),
+                paint: Paint::Solid(red_f),
+            },
+            Op::Fill {
+                shape: Some(rectangle(0.0, 1.0, 3.0, 2.0)),
+                paint: Paint::Solid(green_f),
+            },
+        ],
+        parts: vec![(area(3, 2), [3, 0])],
+    };
+    let left_part = Drawing {
+        ops: vec![fill(Paint::Solid(blue_f))],
+        parts: vec![(area(3, 2), [0, 0])],
+    };
+    let split = Arc::new(Image::drawn(6, 2, vec![right, left_part]));
+    let picture = run(
+        &[fill(Paint::Image(ImagePaint {
+            image: split,
+            transform: IDENTITY,
+            extend: Extend::Pad,
+        }))],
+        6,
+        2,
+        Space::Srgb,
+    );
+    let [red, green, blue] = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+    assert_eq!(
+        picture.pixels,
+        [
+            blue, blue, blue, red, red, red, //
+            blue, blue, blue, green, green, green,
+        ]
+        .concat()
+    );
 }
 
 /// An image's pixels exist from when those that it shows have drawn until what
