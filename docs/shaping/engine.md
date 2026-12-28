@@ -513,9 +513,11 @@ coverage lists, whatever its class. What it is put on is its *seat* here.
     other counts as no table (`H`).
   - A length leads to the next subtable. One below that of the header, or one that
     reaches past the table, leads nowhere: neither this subtable nor one behind
-    it is there.
+    it is there. But more than 64 KiB of pairs overflow the 16 bits of OpenType's
+    header: a length that they would leave there is read as theirs, if the table
+    holds them.
   - The last subtable's length counts for nothing. Its data reach as far as the
-    table goes, since pairs of more than 64 KiB overflow the field.
+    table goes.
   - A number of subtables that is too high takes in those that are there.
 - **Q8** `spec, H` **Across the line** (`kern`, "coverage"; Apple's `kern`,
   "General table information"). A value moves glyphs up. `H`: it is the shift of

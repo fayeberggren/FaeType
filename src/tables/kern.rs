@@ -56,9 +56,9 @@ impl<'a> Kern<'a> {
 
     /// The subtables that are there, in order: those whose data hold what their
     /// format reads. Where a length holds no header or passes the table's end
-    /// nothing leads to the next one, and the list ends. The last one's data reach
-    /// to the table's end whatever its length says, as more than 64 KiB of pairs
-    /// overflow that field. O(1) per subtable.
+    /// nothing leads to the next one, and the list ends. A 16-bit length that more than
+    /// 64 KiB of pairs overflow is read as theirs, and the last one's data reach to the
+    /// table's end whatever its length says. O(1) per subtable.
     pub fn subtables(&self) -> impl Iterator<Item = Subtable<'a>> + Clone + 'a {
         let Kern { data, apple, count } = *self;
         let mut at = if apple { 8 } else { 4 };
@@ -67,7 +67,11 @@ impl<'a> Kern<'a> {
             let (header, length) = if apple {
                 (8, u32_at(rest, 0).ok()? as usize)
             } else {
-                (6, usize::from(u16_at(rest, 2).ok()?))
+                let length = usize::from(u16_at(rest, 2).ok()?);
+                // More than 64 KiB of pairs overflow the field.
+                let whole = 14 + 6 * u16_at(rest, 6).map_or(0, usize::from);
+                let is_theirs = whole <= rest.len() && rest[4] == 0 && whole & 0xffff == length;
+                (6, if is_theirs { whole } else { length })
             };
             let end = if number < count { length } else { rest.len() };
             let data = rest.get(..end).filter(|_| header <= end)?;
@@ -302,6 +306,12 @@ pub(crate) mod tests {
             }
             // The first one's pair stands behind its end.
             assert!(!with(first, header, end).contains(&50));
+        }
+        // More pairs than a 16-bit length can say.
+        for count in [10_920, 10_921, 12_000] {
+            let all: Vec<_> = (0..count).map(|at| (at / 100, at % 100, 50)).collect();
+            let table = table(false, &[(1, 0, pairs(&all)), (1, 0, pairs(&[(1, 2, 60)]))]);
+            assert_eq!(values(&table), [50, 60]);
         }
         // Fewer subtables than the count says, and more.
         let mut table = table(false, &[(1, 0, pairs(&[(1, 2, 50)])), (1, 0, pairs(&[]))]);
