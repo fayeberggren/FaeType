@@ -28,7 +28,7 @@ use std::f64::consts::FRAC_1_SQRT_2;
 use std::ops::Range;
 
 use super::Bounds;
-use super::pixels::{Block, LANES, Plane, blocks};
+use super::pixels::{LANES, Plane, blocks};
 use crate::simd::{Kernel, Task};
 
 #[cfg(test)]
@@ -404,13 +404,13 @@ impl Pass {
     /// Sets the components of the target's pixels in `result` to those of
     /// `input` blurred, and leaves anything in these ones' blocks past the
     /// target's sides. O(p) for the p pixels read and written.
-    pub fn run(&self, kernel: Kernel, input: &Plane<Block>, result: &mut Plane<Block>) {
+    pub fn run(&self, kernel: Kernel, input: &Plane, result: &mut Plane) {
         kernel.run(Run(self, input, result));
     }
 }
 
 /// [`Pass::run`]'s loops.
-struct Run<'a>(&'a Pass, &'a Plane<Block>, &'a mut Plane<Block>);
+struct Run<'a>(&'a Pass, &'a Plane, &'a mut Plane);
 
 impl Task for Run<'_> {
     #[inline(always)]

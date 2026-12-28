@@ -33,10 +33,12 @@
 use std::array::from_fn;
 use std::sync::Arc;
 
-use super::pixels::{Block, CENTERS, Cover, LANES, Plane, blocks, lanes, weights};
+use super::pixels::{Block, CENTERS, LANES, lanes, weights};
 use super::texture::Texture;
-use super::{Affine, Bounds, Color, Image, Paint, Pixel, Space, fraction, invert};
+use super::tiles::{self, Brush, COLUMNS, Covers, Drawn, Pixels, Place, ROWS, Tile};
+use super::{Affine, Color, Image, Paint, Pixel, Space, fraction, invert};
 use crate::image::color::{decode, encode};
+use crate::simd::{Kernel, Task};
 
 /// How a colour line extends past its stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -174,22 +176,28 @@ pub(super) fn convert(block: Block, from: Space, to: Space) -> Block {
 struct Part {
     from: f64,
     to: f64,
+    /// The inverse of its length, 0 where it has one colour.
+    scale: f64,
     /// The colour at `from`, and what it changes by up to `to`.
     color: [f32; 4],
     change: [f32; 4],
 }
 
 impl Part {
-    /// Whether `t` lies in it. O(1).
+    /// Whether all of `t` lie in it. O(n) for n of them.
     #[inline(always)]
-    fn holds(&self, t: f64) -> bool {
-        (self.from <= t) & (t < self.to)
+    fn holds(&self, t: &[f64]) -> bool {
+        let mut out = 0;
+        for &t in t {
+            out |= u64::from(!((self.from <= t) & (t < self.to)));
+        }
+        out == 0
     }
 
     /// How far `t` lies from its start to its end. O(1).
     #[inline(always)]
     fn share(&self, t: f64) -> f32 {
-        ((t - self.from) / (self.to - self.from)) as f32
+        ((t - self.from) * self.scale) as f32
     }
 }
 
@@ -247,6 +255,11 @@ impl Ramp {
             Part {
                 from,
                 to: end.0,
+                scale: if start == end.1 {
+                    0.0
+                } else {
+                    1.0 / (end.0 - from)
+                },
                 color: start,
                 change: from_fn(|c| end.1[c] - start[c]),
             }
@@ -270,6 +283,9 @@ impl Ramp {
     /// reflects them has it. O(1).
     #[inline(always)]
     fn within(&self, t: [f64; LANES]) -> [f64; LANES] {
+        if self.extend == Extend::Pad {
+            return t;
+        }
         let (min, max) = (self.parts[0].to, self.parts[self.parts.len() - 1].from);
         let f = lanes(|i| (t[i] - min) / (max - min));
         let f = if self.extend == Extend::Reflect {
@@ -301,17 +317,56 @@ impl Ramp {
         &self.parts[after.saturating_sub(1)]
     }
 
-    /// Composites the colours at `offsets` source-over onto `row`, whose blocks
-    /// start with block `first` of the row centred on `y`, weighted by `cover`.
-    /// O(w log s) for the row's w pixels and s stops.
+    /// Computes the colours at `offsets` of the blocks of a tile that `covers` has some
+    /// of, in its first `rows` and `columns`. O(p + k log s) for their p pixels, s
+    /// stops, and k times that the offsets come to another part between two.
     #[inline(always)]
-    fn fill(&self, offsets: &impl Offsets, row: &mut [Block], cover: &[Cover], first: i32, y: f64) {
-        let mut near = &self.parts[0];
-        for (at, (block, cover)) in (first..).zip(row.iter_mut().zip(cover)) {
-            if *cover != [0; LANES] {
-                let left = f64::from(at) * LANES as f64;
-                let t = offsets.at(lanes(|i| left + CENTERS[i]), y);
-                block.cover(&self.block(t, &mut near), cover);
+    fn fill(
+        &self,
+        offsets: &impl Offsets,
+        [x, y]: Place,
+        covers: &Covers,
+        [rows, columns]: [usize; 2],
+        out: &mut Pixels,
+    ) {
+        let form = match self.interpolation {
+            Interpolation::LinearPremultiplied => Space::Linear,
+            _ => Space::Srgb,
+        };
+        const EIGHT: f64 = LANES as f64;
+        let left = f64::from(x) * EIGHT * COLUMNS as f64;
+        let top = f64::from(y) * ROWS as f64 + 0.5;
+        let mut part = &self.parts[0];
+        for r in 0..rows {
+            let y = top + r as f64;
+            for c in 0..columns {
+                let at = r * COLUMNS + c;
+                if covers[at] == [0; LANES] {
+                    continue;
+                }
+                let t = self.within(offsets.at(left + c as f64 * EIGHT, y));
+                if !part.holds(&t) {
+                    part = self.at(t[0]);
+                }
+                let mut block = if part.holds(&t) {
+                    let share = lanes(|i| part.share(t[i]));
+                    Block::of(|c| lanes(|i| part.color[c] + part.change[c] * share[i]))
+                } else {
+                    self.parts(&t)
+                };
+                // From the interpolation's form.
+                if self.interpolation == Interpolation::SrgbStraight {
+                    let straight = block.0;
+                    let alpha = lanes(|i| fraction(straight[3][i]));
+                    block = Block::of(|c| {
+                        let color = lanes(|i| fraction(straight[c][i]) * alpha[i]);
+                        if c < 3 { color } else { alpha }
+                    });
+                }
+                if form != self.space {
+                    block = convert(block, form, self.space);
+                }
+                out[at] = block;
             }
         }
     }
@@ -327,7 +382,7 @@ impl Ramp {
             if t.is_nan() {
                 continue;
             }
-            if !part.holds(t) {
+            if !part.holds(&[t]) {
                 part = self.at(t);
             }
             let share = part.share(t.clamp(f64::MIN, f64::MAX));
@@ -336,57 +391,30 @@ impl Ramp {
         }
         block
     }
-
-    /// The premultiplied colours in the picture's space at the offsets `t`,
-    /// transparent at a NaN. `near` is the part that the last ones lay in, and
-    /// then that of these. O(1) in the same part, else O(log s) for s stops, or
-    /// O(log s) for each where they lie in different ones.
-    #[inline(always)]
-    fn block<'a>(&'a self, t: [f64; LANES], near: &mut &'a Part) -> Block {
-        let t = if self.extend == Extend::Pad {
-            t
-        } else {
-            self.within(t)
-        };
-        let holds = |part: &Part| lanes(|i| u64::from(part.holds(t[i]))) == [1; LANES];
-        let mut whole = holds(near);
-        if !whole {
-            *near = self.at(t[0]);
-            whole = holds(near);
-        }
-        let block = if whole {
-            let share = lanes(|i| near.share(t[i]));
-            Block::of(|c| lanes(|i| near.color[c] + near.change[c] * share[i]))
-        } else {
-            self.parts(&t)
-        };
-        // From the interpolation's form.
-        let space = self.space;
-        match self.interpolation {
-            Interpolation::LinearPremultiplied => convert(block, Space::Linear, space),
-            Interpolation::SrgbPremultiplied => convert(block, Space::Srgb, space),
-            Interpolation::SrgbStraight => {
-                let alpha = lanes(|i| fraction(block.0[3][i]));
-                let color = |c: usize| lanes(|i| fraction(block.0[c][i]) * alpha[i]);
-                let block = Block::of(|c| if c == 3 { alpha } else { color(c) });
-                convert(block, Space::Srgb, space)
-            }
-        }
-    }
 }
 
 /// A paint prepared for one fill.
 #[derive(Clone, Debug)]
 pub(super) enum Shader {
     Solid(Pixel),
-    Gradient(Box<(Offset, Ramp)>),
+    Gradient(Box<Gradient>),
     Image(Box<Texture>),
+}
+
+/// A gradient prepared for one fill.
+#[derive(Clone, Debug)]
+pub(super) struct Gradient {
+    offset: Offset,
+    ramp: Ramp,
+    /// Whether every pixel is opaque.
+    opaque: bool,
 }
 
 /// Where on its colour line a gradient has the colour of a device point.
 #[derive(Clone, Debug)]
-pub(super) enum Offset {
+enum Offset {
     Linear(Line),
+    Nested(Nested),
     Radial(Circles),
     Sweep(Turn),
 }
@@ -421,7 +449,7 @@ impl Shader {
                     b: ic * u0 + id * u1,
                     c: (ie - g.p0[0]) * u0 + (if_ - g.p0[1]) * u1,
                 });
-                Shader::Gradient(Box::new((offset, ramp)))
+                Gradient::shader(offset, ramp)
             }
             Paint::Radial(g) => {
                 // r(ω) is then never positive, or both circles are one.
@@ -435,15 +463,20 @@ impl Shader {
                 // One circle touching the other from inside: the equation
                 // is linear.
                 let scale = cd[0] * cd[0] + cd[1] * cd[1] + dr * dr;
-                let offset = Offset::Radial(Circles {
+                let circles = Circles {
                     inverse: invert(&g.transform)?,
                     c0: g.c0,
                     r0: g.r0,
                     cd,
                     dr,
                     a: if a.abs() <= 1e-12 * scale { 0.0 } else { a },
-                });
-                Shader::Gradient(Box::new((offset, ramp)))
+                };
+                let offset = if circles.a < 0.0 {
+                    Offset::Nested(circles.nested())
+                } else {
+                    Offset::Radial(circles)
+                };
+                Gradient::shader(offset, ramp)
             }
             Paint::Sweep(g) => {
                 let ramp = Ramp::new(&g.line, space)?;
@@ -456,7 +489,7 @@ impl Shader {
                     start: g.start,
                     end: g.end,
                 });
-                Shader::Gradient(Box::new((offset, ramp)))
+                Gradient::shader(offset, ramp)
             }
             Paint::Image(paint) => Shader::Image(Box::new(Texture::new(paint, space)?)),
         })
@@ -470,83 +503,184 @@ impl Shader {
         match self {
             Shader::Solid(_) => 1,
             Shader::Gradient(gradient) => {
-                let (offset, ramp) = &**gradient;
-                let sweeps = matches!(offset, Offset::Sweep(_));
-                ramp.work() + if sweeps { 3 } else { 1 }
+                let sweeps = matches!(gradient.offset, Offset::Sweep(_));
+                gradient.ramp.work() + if sweeps { 3 } else { 1 }
             }
             Shader::Image(texture) if texture.is_upright() => 1,
             Shader::Image(_) => 8,
         }
     }
+}
 
-    /// Composites the paint, but an image, source-over onto the pixels `region`
-    /// of `plane`, weighted by `cover`. O(p log s) for the region's p pixels and
-    /// s stops.
-    #[inline(always)]
-    pub(super) fn fill(&self, region: &Bounds, cover: &Plane<Cover>, plane: &mut Plane<Block>) {
-        let first = blocks(region).start;
-        // The colours of a row, where all have the same.
-        let mut same = Vec::new();
-        if let Shader::Gradient(gradient) = self
-            && let (Offset::Linear(line @ Line { b: 0.0, .. }), ramp) = &**gradient
-        {
-            same.resize(blocks(region).len(), Block::default());
-            let whole = vec![[255; LANES]; same.len()];
-            ramp.fill(line, &mut same, &whole, first, 0.0);
+/// One colour over all pixels.
+pub(super) struct Solid {
+    color: Pixel,
+    eight: Block,
+    opaque: bool,
+}
+
+impl Solid {
+    pub fn new(color: Pixel) -> Solid {
+        Solid {
+            color,
+            eight: Block::splat(color),
+            opaque: color[3] == 1.0,
         }
-        for y in region.y0..region.y1 {
-            let (row, cover) = (plane.span_mut(y, region), cover.span(y, region));
-            if !same.is_empty() {
-                for ((block, color), cover) in row.iter_mut().zip(&same).zip(cover) {
-                    if *cover != [0; LANES] {
-                        block.cover(color, cover);
-                    }
-                }
-                continue;
+    }
+}
+
+impl<'a> Brush<'a> for Solid {
+    #[inline(always)]
+    fn tile(&mut self, _: Place, below: Option<Tile<'a>>) -> Drawn<'a> {
+        match below {
+            Some(below) if self.opaque || below.is_clear() => Drawn::Tile(Tile::One(self.color)),
+            Some(Tile::One(below)) => {
+                let mut below = Block::splat(below);
+                below.over(&self.eight, &[1.0; LANES]);
+                Drawn::Tile(Tile::One(below.get(0)))
             }
-            let y = f64::from(y) + 0.5;
-            // The colours of all the row's blocks, where they are the same.
-            let level = match self {
-                Shader::Solid(color) => Block::splat(*color),
-                Shader::Gradient(gradient) => {
-                    let (offset, ramp) = &**gradient;
-                    match offset {
-                        Offset::Linear(Line { a: 0.0, b, c }) => {
-                            ramp.block([b * y + c; LANES], &mut &ramp.parts[0])
-                        }
-                        Offset::Linear(line) => {
-                            ramp.fill(line, row, cover, first, y);
-                            continue;
-                        }
-                        Offset::Radial(circles) => {
-                            ramp.fill(circles, row, cover, first, y);
-                            continue;
-                        }
-                        Offset::Sweep(turn) => {
-                            ramp.fill(turn, row, cover, first, y);
-                            continue;
-                        }
-                    }
-                }
-                Shader::Image(_) => return,
-            };
-            let opaque = level.is_opaque();
-            for (block, cover) in row.iter_mut().zip(cover) {
-                if opaque && *cover == [255; LANES] {
-                    *block = level;
-                } else if *cover != [0; LANES] {
-                    block.over(&level, &weights(cover));
-                }
+            _ => Drawn::Pixels,
+        }
+    }
+
+    #[inline(always)]
+    fn pixels(&mut self, _: Place, covers: &Covers, onto: &mut Pixels) {
+        for (block, cover) in onto.iter_mut().zip(covers) {
+            if self.opaque && *cover == [255; LANES] {
+                *block = self.eight;
+            } else if *cover != [0; LANES] {
+                block.over(&self.eight, &weights(cover));
             }
         }
     }
 }
 
-/// Where on its colour line a gradient has the colours of points.
+/// A gradient's colours.
+pub(super) struct Shade<'a> {
+    gradient: &'a Gradient,
+    /// Those of the tile it draws on.
+    colors: Pixels,
+}
+
+impl<'a> Shade<'a> {
+    pub fn new(gradient: &'a Gradient) -> Shade<'a> {
+        Shade {
+            gradient,
+            colors: Pixels::default(),
+        }
+    }
+}
+
+impl<'a> Brush<'a> for Shade<'a> {
+    #[inline(always)]
+    fn tile(&mut self, _: Place, below: Option<Tile<'a>>) -> Drawn<'a> {
+        match below {
+            Some(below) if self.gradient.opaque || below.is_clear() => {
+                Drawn::Tile(Tile::Shade(self.gradient))
+            }
+            _ => Drawn::Pixels,
+        }
+    }
+
+    #[inline(always)]
+    fn pixels(&mut self, place: Place, covers: &Covers, onto: &mut Pixels) {
+        self.gradient.paint(place, covers, &mut self.colors);
+        tiles::cover(onto, &self.colors, covers);
+    }
+}
+
+impl Gradient {
+    /// O(s) for the s stops.
+    fn shader(offset: Offset, ramp: Ramp) -> Shader {
+        let clear = |part: &Part| part.color[3] < 1.0 || part.change[3] != 0.0;
+        // Circles that don't lie in one another leave points without a colour.
+        let some = matches!(offset, Offset::Radial(_));
+        let opaque = !some && !ramp.parts.iter().any(clear);
+        Shader::Gradient(Box::new(Gradient {
+            offset,
+            ramp,
+            opaque,
+        }))
+    }
+
+    /// Whether every pixel is opaque. O(1).
+    pub fn is_opaque(&self) -> bool {
+        self.opaque
+    }
+
+    /// Whether all rows are the same, and whether all columns are. O(1).
+    #[inline(always)]
+    pub fn repeats(&self) -> [bool; 2] {
+        match self.offset {
+            Offset::Linear(Line { a, b, .. }) => [b == 0.0, a == 0.0],
+            _ => [false; 2],
+        }
+    }
+
+    /// Computes the colours of the blocks of a tile that `covers` has some of, and maybe
+    /// of others. A call to a kernel's code, so that each loop that needs colours is not
+    /// compiled with all that gives them. O(log s) for s stops.
+    pub fn paint(&self, place: Place, covers: &Covers, out: &mut Pixels) {
+        Kernel::chosen().run(Colors {
+            gradient: self,
+            place,
+            covers,
+            out,
+        });
+    }
+}
+
+/// What [`Gradient::paint`] does.
+struct Colors<'a> {
+    gradient: &'a Gradient,
+    place: Place,
+    covers: &'a Covers,
+    out: &'a mut Pixels,
+}
+
+impl Task for Colors<'_> {
+    #[inline(always)]
+    fn run(self) {
+        let Gradient { offset, ramp, .. } = self.gradient;
+        let (place, out) = (self.place, self.out);
+        let [down, across] = self.gradient.repeats();
+        let own = [
+            if down { 1 } else { ROWS },
+            if across { 1 } else { COLUMNS },
+        ];
+        let mut covers = *self.covers;
+        if down {
+            // Once for the rows.
+            covers = tiles::WHOLE;
+        } else if across {
+            for row in covers.as_chunks_mut::<COLUMNS>().0 {
+                let any = row.iter().any(|cover| *cover != [0; LANES]);
+                row[0] = [u8::from(any); LANES];
+            }
+        }
+        match offset {
+            Offset::Linear(line) => ramp.fill(line, place, &covers, own, out),
+            Offset::Nested(circles) => ramp.fill(circles, place, &covers, own, out),
+            Offset::Radial(circles) => ramp.fill(circles, place, &covers, own, out),
+            Offset::Sweep(turn) => ramp.fill(turn, place, &covers, own, out),
+        }
+        let (own, others) = out.as_chunks_mut::<COLUMNS>().0.split_at_mut(own[0]);
+        if across {
+            for row in &mut *own {
+                *row = [row[0]; COLUMNS];
+            }
+        }
+        for row in others {
+            *row = own[0];
+        }
+    }
+}
+
+/// Where on its colour line a gradient has the colours of device points.
 trait Offsets {
-    /// The offsets of the device points at `x` of the row `y`, NaN where the
-    /// gradient has no colour. O(1).
-    fn at(&self, x: [f64; LANES], y: f64) -> [f64; LANES];
+    /// The offsets of the eight pixels' centres from the device x `left` on, whose y
+    /// is `y`, NaN where the gradient has no colour. O(1).
+    fn at(&self, left: f64, y: f64) -> [f64; LANES];
 }
 
 /// A linear gradient's offsets: a x + b y + c.
@@ -559,8 +693,9 @@ pub(super) struct Line {
 
 impl Offsets for Line {
     #[inline(always)]
-    fn at(&self, x: [f64; LANES], y: f64) -> [f64; LANES] {
-        lanes(|i| self.a * x[i] + self.b * y + self.c)
+    fn at(&self, left: f64, y: f64) -> [f64; LANES] {
+        let left = self.a * left + (self.b * y + self.c);
+        lanes(|i| left + self.a * CENTERS[i])
     }
 }
 
@@ -575,10 +710,11 @@ pub(super) struct Turn {
 
 impl Offsets for Turn {
     #[inline(always)]
-    fn at(&self, x: [f64; LANES], y: f64) -> [f64; LANES] {
+    fn at(&self, left: f64, y: f64) -> [f64; LANES] {
+        let turn = self;
         lanes(|i| {
-            let p = super::apply(&self.inverse, [x[i], y]);
-            let mut angle = (p[1] - self.center[1]).atan2(p[0] - self.center[0]);
+            let p = super::apply(&turn.inverse, [left + CENTERS[i], y]);
+            let mut angle = (p[1] - turn.center[1]).atan2(p[0] - turn.center[0]);
             angle = angle.to_degrees();
             if angle < 0.0 {
                 angle += 360.0;
@@ -588,9 +724,9 @@ impl Offsets for Turn {
             }
             // Coincident angles pad: the first colour before them, the last from
             // them on.
-            if self.start != self.end {
-                (angle - self.start) / (self.end - self.start)
-            } else if angle < self.start {
+            if turn.start != turn.end {
+                (angle - turn.start) / (turn.end - turn.start)
+            } else if angle < turn.start {
                 f64::MIN
             } else {
                 f64::MAX
@@ -610,18 +746,92 @@ pub(super) struct Circles {
     a: f64,
 }
 
-impl Offsets for Circles {
-    /// The largest ω with r(ω) at least 0 whose circle passes through the point.
-    #[inline(always)]
-    fn at(&self, x: [f64; LANES], y: f64) -> [f64; LANES] {
+/// Those of circles of which one lies in the other. Each point then lies on one
+/// circle with r(ω) of at least 0, and on one of the cone past the tip. In the
+/// row `y`, with u the way from the x `center`, ω is
+/// `middle` + `slope` u + `factor` √(`square` u² + `least`).
+#[derive(Clone, Debug)]
+pub(super) struct Nested {
+    /// These two at y 0, and what they change by for each row.
+    center: [f64; 2],
+    middle: [f64; 2],
+    slope: f64,
+    factor: f64,
+    square: f64,
+    /// `least` as `least[0]` + `least[1]` (y − `least[2]`)².
+    least: [f64; 3],
+}
+
+impl Circles {
+    /// The same of circles of which one lies in the other, for a below 0. O(1).
+    fn nested(&self) -> Nested {
         let [xx, yx, xy, yy, dx, dy] = self.inverse;
-        let px = lanes(|i| xx * x[i] + xy * y + dx - self.c0[0]);
-        let py = lanes(|i| yx * x[i] + yy * y + dy - self.c0[1]);
+        // Seen from c₀, the point of the row y and the column x is p = `at` + y `w` +
+        // x `v`, and |p − ω cd| = r₀ + ω dr has the solutions (b ± √d) ÷ a, d = b² −
+        // a (|p|² − r₀²). b is linear in p and d quadratic, in a row least at its
+        // centre, and there quadratic in y.
+        let at = [dx - self.c0[0], dy - self.c0[1]];
+        let (v, w, cd, a) = ([xx, yx], [xy, yy], self.cd, self.a);
+        let dot = |p: [f64; 2], q: [f64; 2]| p[0] * q[0] + p[1] * q[1];
+        let add = |p: [f64; 2], k: f64, q: [f64; 2]| [p[0] + k * q[0], p[1] + k * q[1]];
+        let slope = dot(v, cd);
+        let b = [dot(at, cd) + self.r0 * self.dr, dot(w, cd)];
+        let square = slope * slope - a * dot(v, v);
+        let center = [
+            (a * dot(at, v) - b[0] * slope) / square,
+            (a * dot(w, v) - b[1] * slope) / square,
+        ];
+        let b = add(b, slope, center);
+        let (at, w) = (add(at, center[0], v), add(w, center[1], v));
+        let curve = b[1] * b[1] - a * dot(w, w);
+        let top = (a * dot(at, w) - b[0] * b[1]) / curve;
+        let (p, d) = (add(at, top, w), b[0] + top * b[1]);
+        let least = d * d - a * (dot(p, p) - self.r0 * self.r0);
+        Nested {
+            center,
+            middle: b.map(|b| b / a),
+            slope: slope / a,
+            factor: -self.dr.signum() / a,
+            square,
+            least: [least.max(0.0), curve, top],
+        }
+    }
+}
+
+impl Offsets for Nested {
+    #[inline(always)]
+    fn at(&self, left: f64, y: f64) -> [f64; LANES] {
+        let left = left - (self.center[0] + self.center[1] * y);
+        let middle = self.middle[0] + self.middle[1] * y;
+        let [least, curve, top] = self.least;
+        let least = least + curve * ((y - top) * (y - top));
+        let u = lanes(|i| left + CENTERS[i]);
+        let root = lanes(|i| (self.square * (u[i] * u[i]) + least).sqrt());
+        lanes(|i| middle + self.slope * u[i] + self.factor * root[i])
+    }
+}
+
+impl Offsets for Circles {
+    /// The largest ω with r(ω) at least 0 whose circle passes through the point, for
+    /// circles that don't lie in one another.
+    #[inline(always)]
+    fn at(&self, left: f64, y: f64) -> [f64; LANES] {
+        let &Circles {
+            inverse: [xx, yx, xy, yy, dx, dy],
+            c0,
+            r0,
+            cd,
+            dr,
+            a,
+        } = self;
+        let x = lanes(|i| left + CENTERS[i]);
+        let px = lanes(|i| xx * x[i] + xy * y + dx - c0[0]);
+        let py = lanes(|i| yx * x[i] + yy * y + dy - c0[1]);
         // |pd − ω cd| = r₀ + ω dr: a ω² − 2 b ω + c = 0.
-        let b = lanes(|i| px[i] * self.cd[0] + py[i] * self.cd[1] + self.r0 * self.dr);
-        let c = lanes(|i| px[i] * px[i] + py[i] * py[i] - self.r0 * self.r0);
-        let radius = |w: f64| self.r0 + w * self.dr;
-        if self.a == 0.0 {
+        let b = lanes(|i| px[i] * cd[0] + py[i] * cd[1] + r0 * dr);
+        let c = lanes(|i| px[i] * px[i] + py[i] * py[i] - r0 * r0);
+        let radius = |w: f64| r0 + w * dr;
+        if a == 0.0 {
             return lanes(|i| {
                 // Infinite or NaN where b is 0, as no circle passes there.
                 let w = c[i] / (2.0 * b[i]);
@@ -629,12 +839,10 @@ impl Offsets for Circles {
                 if passes { w } else { f64::NAN }
             });
         }
-        // NaN, as both its solutions are, where none is real. The larger one is
-        // that with a root of a's sign.
-        let sign = self.a.signum();
-        let root = lanes(|i| sign * (b[i] * b[i] - self.a * c[i]).sqrt());
-        let high = lanes(|i| (b[i] + root[i]) / self.a);
-        let low = lanes(|i| (b[i] - root[i]) / self.a);
+        // NaN, as both its solutions are, where none is real.
+        let root = lanes(|i| (b[i] * b[i] - a * c[i]).sqrt());
+        let high = lanes(|i| (b[i] + root[i]) / a);
+        let low = lanes(|i| (b[i] - root[i]) / a);
         let (first, second) = (lanes(|i| radius(high[i])), lanes(|i| radius(low[i])));
         let low = lanes(|i| if second[i] >= 0.0 { low[i] } else { f64::NAN });
         lanes(|i| if first[i] >= 0.0 { high[i] } else { low[i] })

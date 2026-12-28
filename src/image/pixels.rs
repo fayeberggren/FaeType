@@ -78,8 +78,13 @@ impl Block {
     /// Whether each value has the bits of `other`'s. O(1).
     #[inline(always)]
     pub fn same(&self, other: &Block) -> bool {
-        let values = self.0.as_flattened().iter().zip(other.0.as_flattened());
-        values.fold(0, |all, (a, b)| all | (a.to_bits() ^ b.to_bits())) == 0
+        #[inline(always)]
+        fn same(values: &[[f32; LANES]], others: &[[f32; LANES]]) -> bool {
+            let values = values.as_flattened().iter().zip(others.as_flattened());
+            values.fold(0, |all, (a, b)| all | (a.to_bits() ^ b.to_bits())) == 0
+        }
+        // Most that differ do so in red.
+        same(&self.0[..1], &other.0[..1]) && same(&self.0[1..], &other.0[1..])
     }
 
     /// Whether every pixel is transparent, without a colour. O(1).
@@ -127,7 +132,7 @@ impl Form {
 }
 
 /// A premultiplied pixel in `form`, NaN as 0: what [`Encode`] gives. O(1).
-fn encoded([r, g, b, a]: Pixel, form: Form) -> [u8; 4] {
+pub(crate) fn encoded([r, g, b, a]: Pixel, form: Form) -> [u8; 4] {
     let a = fraction(a);
     let color = |c: f32| {
         let straight = if a > 0.0 { fraction(c / a) } else { 0.0 };
@@ -193,25 +198,11 @@ fn alpha_step(a: f32) -> u32 {
     (255.0 * f64::from(fraction(a)) + WHOLE).to_bits() as u32 & 255
 }
 
-/// Whether two rows have the same bits. O(b) for b blocks, up to the first that
-/// differs.
-#[inline(always)]
-fn alike(a: &[Block], b: &[Block]) -> bool {
-    let mut at = 0;
-    while at < a.len().min(b.len()) && a[at].same(&b[at]) {
-        at += 1;
-    }
-    at == a.len() && at == b.len()
-}
-
 /// Writes a row's pixels in `form`, RGBA8 or the alpha alone, over all of
 /// `out`, NaN as 0, from the pixel `skip` of its first block on. O(w) for its
 /// w pixels.
 pub(crate) struct Encode<'a> {
     pub row: &'a [Block],
-    /// Another row of the same width, and what it gave in the same form: where
-    /// the two are the same, that is copied.
-    pub above: Option<(&'a [Block], &'a [u8])>,
     pub skip: usize,
     pub form: Form,
     pub out: &'a mut [u8],
@@ -220,12 +211,6 @@ pub(crate) struct Encode<'a> {
 impl Task for Encode<'_> {
     #[inline(always)]
     fn run(self) {
-        if let Some((above, bytes)) = self.above
-            && alike(above, self.row)
-        {
-            self.out.copy_from_slice(bytes);
-            return;
-        }
         match self.form {
             Form::Linear => self.row::<{ 4 * LANES }>(Form::Linear),
             Form::Srgb => self.row::<{ 4 * LANES }>(Form::Srgb),
@@ -291,7 +276,7 @@ fn rounded(block: &Block, form: Form) -> [u32; LANES] {
 
 /// The `N` bytes of a block's pixels in `form`. O(1).
 #[inline(always)]
-fn encode_block<const N: usize>(block: &Block, form: Form) -> [u8; N] {
+pub(crate) fn encode_block<const N: usize>(block: &Block, form: Form) -> [u8; N] {
     let mut bytes = [0; N];
     let [r, g, b, a] = block.0;
     if form == Form::Alpha {
@@ -369,7 +354,6 @@ mod tests {
                     let mut out = vec![0; part.len() * form.bytes()];
                     kernel.run(Encode {
                         row: &row,
-                        above: None,
                         skip: part.start,
                         form,
                         out: &mut out,
@@ -381,27 +365,6 @@ mod tests {
                         assert_eq!(out, alone, "{level}, {form:?}: {pixel:?}");
                     }
                 }
-            }
-        }
-    }
-
-    #[test]
-    fn encoding_copies_what_the_same_row_gave() {
-        let color = [0.1, 0.2, 0.3, 0.5];
-        let row = [Block::splat(color); 3];
-        let mut other = row;
-        other[2].set(7, [0.1, 0.2, 0.3_f32.next_up(), 0.5]);
-        for kernel in Kernel::supported() {
-            for (above, copies) in [(row, true), (other, false)] {
-                let mut out = [0; 4 * 3 * LANES];
-                kernel.run(Encode {
-                    row: &row,
-                    above: Some((&above, &[7; 4 * 3 * LANES])),
-                    skip: 0,
-                    form: Form::Straight,
-                    out: &mut out,
-                });
-                assert_eq!(out == [7; 4 * 3 * LANES], copies, "{}", kernel.name());
             }
         }
     }

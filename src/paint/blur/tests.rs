@@ -17,7 +17,7 @@ fn bounds(edges: [i32; 4]) -> Bounds {
 }
 
 /// The pixels of `plane`, where each is, and its components.
-fn pixels(plane: &Plane<Block>, within: Bounds) -> Vec<([i32; 2], [f32; 4])> {
+fn pixels(plane: &Plane, within: Bounds) -> Vec<([i32; 2], [f32; 4])> {
     let rows = (within.y0..within.y1).flat_map(|y| (within.x0..within.x1).map(move |x| [x, y]));
     let lanes = LANES as i32;
     let pixel = |[x, y]: [i32; 2]| {
@@ -35,8 +35,8 @@ fn blurred(
     ink: Bounds,
     target: Bounds,
     picture: impl Fn(i32, i32) -> [f32; 4],
-) -> Plane<Block> {
-    let (mut input, mut result) = (Plane::<Block>::new(ink), Plane::<Block>::new(target));
+) -> Plane {
+    let (mut input, mut result) = (Plane::new(ink), Plane::new(target));
     for y in ink.y0..ink.y1 {
         for x in ink.x0..ink.x1 {
             let at = x.rem_euclid(LANES as i32) as usize;
@@ -131,7 +131,7 @@ fn a_blur_convolves_with_the_gaussian_of_each_axis() {
 #[test]
 fn a_blurred_pixel_has_the_same_bits_whatever_else_is_blurred() {
     let (ink, all) = (bounds([-40, -35, 61, 52]), bounds([-50, -41, 66, 57]));
-    let bits = |plane: &Plane<Block>, target: Bounds| -> Vec<[u32; 4]> {
+    let bits = |plane: &Plane, target: Bounds| -> Vec<[u32; 4]> {
         let colors = pixels(plane, target).into_iter();
         colors.map(|(_, color)| color.map(f32::to_bits)).collect()
     };
@@ -161,7 +161,7 @@ fn a_blurred_pixel_has_the_same_bits_whatever_else_is_blurred() {
 fn a_blur_works_in_the_memory_it_counts() {
     let (ink, target) = (bounds([0, 0, 120, 90]), bounds([-20, 10, 97, 130]));
     for sigma in [[0.7, 1.3], [1.5, 9.0], [2.0, 0.4], [30.0, 4.0], [1e9, 1e9]] {
-        let (input, mut result) = (Plane::<Block>::new(ink), Plane::<Block>::new(target));
+        let (input, mut result) = (Plane::new(ink), Plane::new(target));
         let pass = Pass::new(Blur::new(sigma), 0..4, ink, target);
         let ((), held) = peak_while(|| pass.run(Kernel::chosen(), &input, &mut result));
         let counted = pass.bytes();

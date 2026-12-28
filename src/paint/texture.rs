@@ -8,8 +8,9 @@
 
 use std::sync::Arc;
 
-use super::gradient::Extend;
-use super::pixels::{self, Block, CENTERS, Cover, LANES, Plane, lanes};
+use super::gradient::{Extend, Solid};
+use super::pixels::{self, Block, CENTERS, LANES, lanes};
+use super::tiles::{self, Brush, COLUMNS, Covers, Drawn, Pixels, Place, ROWS, Tile};
 use super::{Affine, Bounds, Image, ImagePaint, Space, invert};
 use crate::image::color::decode_table;
 
@@ -30,6 +31,28 @@ pub(super) struct Texture {
 struct Between {
     texels: [[usize; LANES]; 2],
     share: [f32; LANES],
+}
+
+impl Between {
+    /// The first and the last texel. O(1).
+    #[inline(always)]
+    fn ends(&self) -> [usize; 2] {
+        let texels = self.texels.as_flattened();
+        texels.iter().fold([usize::MAX, 0], |[first, last], &at| {
+            [first.min(at), last.max(at)]
+        })
+    }
+}
+
+/// What a block of pixels shows of each row of an upright image.
+#[derive(Clone, Copy, Debug)]
+struct Columns {
+    texels: Between,
+    ends: [usize; 2],
+    /// Whether the first ones are neighbours, and the second those after them.
+    run: bool,
+    /// Whether only the first ones show.
+    whole: bool,
 }
 
 /// Eight texels, their bytes from the lowest, transparent ones past the image's.
@@ -113,124 +136,271 @@ impl Texture {
     /// Eight texels premultiplied in the picture's space. O(1).
     #[inline(always)]
     fn colors(&self, texels: [u32; LANES]) -> Block {
-        let step = |c: usize, i: usize| texels[i] >> (8 * c) & 255;
-        let fraction = |c: usize| lanes(|i| step(c, i) as i32 as f32 / 255.0);
-        let alpha = fraction(3);
-        Block::of(|c| match self.decode {
-            _ if c == 3 => alpha,
-            Some(table) => lanes(|i| table[step(c, i) as usize & 255] * alpha[i]),
-            None => {
-                let color = fraction(c);
-                lanes(|i| color[i] * alpha[i])
-            }
-        })
+        let alpha = lanes(|i| (texels[i] >> 24) as i32 as f32 / 255.0);
+        let mut colors = Block([[0.0; LANES], [0.0; LANES], [0.0; LANES], alpha]);
+        for (c, color) in colors.0[..3].iter_mut().enumerate() {
+            let steps = lanes(|i| texels[i] >> (8 * c) & 255);
+            let values = match self.decode {
+                Some(table) => lanes(|i| table[steps[i] as usize & 255]),
+                None => lanes(|i| steps[i] as i32 as f32 / 255.0),
+            };
+            *color = lanes(|i| values[i] * alpha[i]);
+        }
+        colors
     }
 
-    /// Composites the image, of these `pixels`, onto the pixels `region` of
-    /// `plane`, source-over, weighted by `cover`. O(p) for the region's p
-    /// pixels.
+    /// Eight texels of a `row`, those at `columns`, mixed across. O(1).
     #[inline(always)]
-    pub fn fill(
-        &self,
-        pixels: &[u8],
-        region: &Bounds,
-        cover: &Plane<Cover>,
-        plane: &mut Plane<Block>,
-    ) {
-        let size = self.image.size();
+    fn mix(&self, row: &[[u8; 4]], columns: &Columns) -> Block {
+        let [first, second] = &columns.texels.texels;
+        // Neighbours, as most are, load at once.
+        let run = row
+            .get(first[0]..first[0] + LANES + 1)
+            .filter(|_| columns.run);
+        let block = self.colors(match run {
+            Some(run) => texels(run, |i| i),
+            None => texels(row, |i| first[i]),
+        });
+        if columns.whole {
+            return block;
+        }
+        let second = self.colors(match run {
+            Some(run) => texels(&run[1..], |i| i),
+            None => texels(row, |i| second[i]),
+        });
+        block.mix(&second, &columns.texels.share)
+    }
+
+    /// A brush of the image, of these `pixels`. O(1).
+    pub fn brush<'a, 'b>(&'a self, pixels: &'a [u8]) -> impl Brush<'b> + use<'a, 'b> {
+        Sample {
+            texture: self,
+            texels: pixels.as_chunks().0,
+            columns: Vec::new(),
+            first: 0,
+            rows: None,
+            colors: Pixels::default(),
+            solid: None,
+            flat: false,
+        }
+    }
+
+    /// The offsets of the pixels' centres of the block `at` along an axis of the
+    /// device. O(1).
+    #[inline(always)]
+    fn centers(at: i32) -> [f64; LANES] {
+        let first = f64::from(at) * LANES as f64;
+        lanes(|i| first + CENTERS[i])
+    }
+
+    /// What the block `at` of a row shows of an upright image. O(1).
+    #[inline(always)]
+    fn columns(&self, at: i32) -> Columns {
+        let [a, .., e, _] = self.inverse;
+        let x = Texture::centers(at);
+        let texels = self.between(lanes(|i| a * x[i] + e), self.image.size().width);
+        let [first, second] = &texels.texels;
+        let next = lanes(|i| first[0] + i);
+        Columns {
+            run: *first == next && *second == lanes(|i| next[i] + 1),
+            whole: texels.share == [0.0; LANES],
+            ends: texels.ends(),
+            texels,
+        }
+    }
+}
+
+/// An image as a brush.
+struct Sample<'a> {
+    texture: &'a Texture,
+    texels: &'a [[u8; 4]],
+    /// Of an upright image, what the blocks from `first` on show of each row.
+    columns: Vec<Columns>,
+    first: i32,
+    /// The rows of texels that those of a row of tiles show, their ends, and this one.
+    rows: Option<(i32, Between, [usize; 2])>,
+    /// The colours of the tile it draws on.
+    colors: Pixels,
+    /// The last texel that was all that a tile shows, as a brush, and whether it is of
+    /// this one.
+    solid: Option<([u8; 4], Solid)>,
+    flat: bool,
+}
+
+/// The most texels along an axis under a tile that are looked at for one colour.
+const LOOKED: usize = 64;
+
+impl Sample<'_> {
+    /// The rows of texels that those of the row `y` of tiles show of an upright image,
+    /// and their ends. O(1).
+    #[inline(always)]
+    fn rows(&mut self, y: i32) -> (Between, [usize; 2]) {
+        if let Some((row, rows, ends)) = self.rows
+            && row == y
+        {
+            return (rows, ends);
+        }
+        let (texture, down) = (self.texture, Texture::centers(y));
+        let [.., d, _, f] = texture.inverse;
+        let height = texture.image.size().height;
+        let rows = texture.between(lanes(|r| d * down[r] + f), height);
+        let ends = rows.ends();
+        self.rows = Some((y, rows, ends));
+        (rows, ends)
+    }
+
+    /// The texel that is all that a tile shows, as in most of a pattern, if one is seen
+    /// to be. O(1).
+    #[inline(always)]
+    fn flat(&mut self, [x, y]: Place) -> Option<[u8; 4]> {
+        if !self.texture.is_upright() {
+            return None;
+        }
+        let (_, [top, bottom]) = self.rows(y);
+        let [mut left, mut right] = [usize::MAX, 0];
+        for c in 0..COLUMNS as i32 {
+            let at = (x * COLUMNS as i32 + c - self.first) as usize;
+            if let Some(columns) = self.columns.get(at) {
+                left = left.min(columns.ends[0]);
+                right = right.max(columns.ends[1]);
+            }
+        }
+        let size = self.texture.image.size();
+        if size.width == 0
+            || size.height == 0
+            || right.wrapping_sub(left) > LOOKED
+            || bottom.wrapping_sub(top) > LOOKED
+        {
+            return None;
+        }
+        let width = size.width as usize;
+        let first = *self.texels.get(top * width + left)?;
+        for row in top..=bottom {
+            let row = self.texels.get(row * width + left..=row * width + right)?;
+            let differs = |all, texel: &[u8; 4]| {
+                all | (u32::from_ne_bytes(*texel) ^ u32::from_ne_bytes(first))
+            };
+            if row.iter().fold(0, differs) != 0 {
+                return None;
+            }
+        }
+        Some(first)
+    }
+
+    /// Computes the colours that the image has on the blocks of a tile that `covers`
+    /// has some of. O(1).
+    #[inline(always)]
+    fn paint(&mut self, [x, y]: Place, covers: &Covers) {
+        const { assert!(ROWS == LANES) };
+        let (texture, image) = (self.texture, self.texels);
+        let (size, [a, b, c, d, e, f]) = (texture.image.size(), texture.inverse);
         if size.width == 0 || size.height == 0 {
             return;
         }
-        let (width, image) = (size.width as usize, pixels.as_chunks().0);
-        let across = pixels::blocks(region);
-        // The centres of a block's pixels.
-        let centers = |at: i32| {
-            let left = f64::from(at) * LANES as f64;
-            lanes(|i| left + CENTERS[i])
-        };
-        let [a, b, c, d, e, f] = self.inverse;
-        if !self.is_upright() {
-            for y in region.y0..region.y1 {
-                let rows = plane
-                    .span_mut(y, region)
-                    .iter_mut()
-                    .zip(cover.span(y, region));
-                let y = f64::from(y) + 0.5;
-                for (at, (block, cover)) in across.clone().zip(rows) {
-                    if *cover == [0; LANES] {
-                        continue;
-                    }
-                    let left = centers(at);
-                    let x = lanes(|i| a * left[i] + c * y + e);
-                    let y = lanes(|i| b * left[i] + d * y + f);
-                    let x = self.between(x, size.width);
-                    let y = self.between(y, size.height);
-                    let corner = |i: usize, j: usize| {
-                        let (x, y) = (&x.texels[i], &y.texels[j]);
-                        texels(image, |k| y[k] * width + x[k])
-                    };
-                    let [a0, a1] = [self.colors(corner(0, 0)), self.colors(corner(1, 0))];
-                    let [b0, b1] = [self.colors(corner(0, 1)), self.colors(corner(1, 1))];
-                    let (above, below) = (a0.mix(&a1, &x.share), b0.mix(&b1, &x.share));
-                    block.cover(&above.mix(&below, &y.share), cover);
-                }
-            }
-            return;
-        }
-        // The columns each block shows, whether they are neighbours, and whether
-        // only the first of each two shows.
-        let columns: Vec<(Between, bool, bool)> = across
-            .map(|at| {
-                let x = centers(at);
-                let columns = self.between(lanes(|i| a * x[i] + e), size.width);
-                let [first, second] = &columns.texels;
-                let next = lanes(|i| first[0] + i);
-                let run = *first == next && *second == lanes(|i| next[i] + 1);
-                (columns, run, columns.share == [0.0; LANES])
-            })
-            .collect();
-        // The rows of texels above and below the device's, mixed across.
-        let mut rows = [0; 2].map(|_| (usize::MAX, vec![Block::default(); columns.len()]));
-        for y in region.y0..region.y1 {
-            let at = self.between([d * (f64::from(y) + 0.5) + f; LANES], size.height);
-            let (wanted, share) = ([at.texels[0][0], at.texels[1][0]], at.share);
-            if rows[1].0 == wanted[0] || rows[0].0 == wanted[1] {
-                rows.swap(0, 1);
-            }
-            for (i, ((held, blocks), wanted)) in rows.iter_mut().zip(wanted).enumerate() {
-                if *held == wanted || i == 1 && share[0] == 0.0 {
-                    continue;
-                }
-                *held = wanted;
-                let row = image
-                    .get(wanted * width..(wanted + 1) * width)
-                    .unwrap_or_default();
-                for (block, (columns, run, whole)) in blocks.iter_mut().zip(&columns) {
-                    let [first, second] = &columns.texels;
-                    let run = row.get(first[0]..first[0] + LANES + 1).filter(|_| *run);
-                    let side = |at: &[usize; LANES], skip: usize| match run {
-                        Some(run) => texels(&run[skip..skip + LANES], |i| i),
-                        None => texels(row, |i| at[i]),
-                    };
-                    *block = self.colors(side(first, 0));
-                    if !whole {
-                        *block = block.mix(&self.colors(side(second, 1)), &columns.share);
-                    }
-                }
-            }
-            let [(_, above), (_, below)] = &rows;
-            let blocks = plane.span_mut(y, region).iter_mut();
-            let blocks = blocks.zip(cover.span(y, region));
-            for ((block, cover), (above, below)) in blocks.zip(above.iter().zip(below)) {
+        let width = size.width as usize;
+        let down = Texture::centers(y);
+        let blocks = [0, 1].map(|c| x * COLUMNS as i32 + c);
+        if !texture.is_upright() {
+            let across = blocks.map(Texture::centers);
+            for (i, cover) in covers.iter().enumerate() {
                 if *cover == [0; LANES] {
                     continue;
                 }
-                if share[0] == 0.0 {
-                    block.cover(above, cover);
-                } else {
-                    block.cover(&above.mix(below, &share), cover);
+                let (left, y) = (&across[i % COLUMNS], down[i / COLUMNS]);
+                let across = lanes(|i| a * left[i] + c * y + e);
+                let down = lanes(|i| b * left[i] + d * y + f);
+                let x = texture.between(across, size.width);
+                let y = texture.between(down, size.height);
+                let corner = |i: usize, j: usize| {
+                    let (x, y) = (&x.texels[i], &y.texels[j]);
+                    texels(image, |k| y[k] * width + x[k])
+                };
+                let [a0, a1] = [texture.colors(corner(0, 0)), texture.colors(corner(1, 0))];
+                let [b0, b1] = [texture.colors(corner(0, 1)), texture.colors(corner(1, 1))];
+                let (above, below) = (a0.mix(&a1, &x.share), b0.mix(&b1, &x.share));
+                self.colors[i] = above.mix(&below, &y.share);
+            }
+            return;
+        }
+        let (rows, _) = self.rows(y);
+        for (c, at) in blocks.into_iter().enumerate() {
+            let Some(columns) = self.columns.get((at - self.first) as usize) else {
+                continue;
+            };
+            // The rows of texels above and below that of pixels, mixed across, and
+            // which these are.
+            let mut held = [(usize::MAX, Block::default()); 2];
+            let mut first = 0;
+            for r in 0..ROWS {
+                if covers[r * COLUMNS + c] == [0; LANES] {
+                    continue;
                 }
+                let wanted = [rows.texels[0][r], rows.texels[1][r]];
+                let share = rows.share[r];
+                if held[first ^ 1].0 == wanted[0] || held[first].0 == wanted[1] {
+                    first ^= 1;
+                }
+                for (i, wanted) in wanted.into_iter().enumerate() {
+                    let held = &mut held[first ^ i];
+                    if held.0 != wanted && (i == 0 || share != 0.0) {
+                        let row = image
+                            .get(wanted * width..(wanted + 1) * width)
+                            .unwrap_or_default();
+                        *held = (wanted, texture.mix(row, columns));
+                    }
+                }
+                let (above, below) = (&held[first].1, &held[first ^ 1].1);
+                self.colors[r * COLUMNS + c] = if share == 0.0 {
+                    *above
+                } else {
+                    above.mix(below, &[share; LANES])
+                };
             }
         }
+    }
+}
+
+impl<'a> Brush<'a> for Sample<'_> {
+    #[inline(always)]
+    fn start(&mut self, region: &Bounds) {
+        if self.texture.is_upright() {
+            let blocks = pixels::blocks(region);
+            self.first = blocks.start;
+            for at in blocks {
+                self.columns.push(self.texture.columns(at));
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn tile(&mut self, place: Place, below: Option<Tile<'a>>) -> Drawn<'a> {
+        let flat = self.flat(place);
+        self.flat = flat.is_some();
+        let Some(texel) = flat else {
+            return Drawn::Pixels;
+        };
+        if texel[3] == 0 {
+            return Drawn::Nothing;
+        }
+        match &mut self.solid {
+            Some((of, solid)) if *of == texel => solid.tile(place, below),
+            solid => {
+                let color = self.texture.colors([u32::from_le_bytes(texel); LANES]);
+                let (_, solid) = solid.insert((texel, Solid::new(color.get(0))));
+                solid.tile(place, below)
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn pixels(&mut self, place: Place, covers: &Covers, onto: &mut Pixels) {
+        if let Some((_, solid)) = &mut self.solid
+            && self.flat
+        {
+            solid.pixels(place, covers, onto);
+            return;
+        }
+        self.paint(place, covers);
+        tiles::cover(onto, &self.colors, covers);
     }
 }

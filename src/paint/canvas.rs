@@ -1,13 +1,14 @@
 //! A picture's layers while its steps run, whether to draw it or only to
 //! count what it takes of its limits.
 
-use super::pixels::{Block, Plane};
+use super::pixels::Plane;
+use super::tiles::Tiles;
 use super::{Bounds, Error, MEMORY, Work};
 
 /// The open layers, the picture's own first, and what the picture takes.
 #[derive(Debug, Default)]
-pub(super) struct Canvas {
-    pub layers: Vec<Layer>,
+pub(super) struct Canvas<'a> {
+    pub layers: Vec<Layer<'a>>,
     /// The bytes of the layers, a filter's images, and what the picture's
     /// images take of [`MEMORY`].
     pub live: u64,
@@ -22,15 +23,15 @@ pub(super) struct Canvas {
 
 /// A layer, whose pixels exist once something draws into it.
 #[derive(Debug, Default)]
-pub(super) struct Layer {
+pub(super) struct Layer<'a> {
     pub window: Bounds,
-    pub plane: Plane<Block>,
+    pub tiles: Tiles<'a>,
 }
 
-impl Canvas {
+impl<'a> Canvas<'a> {
     /// One without layers for a picture that may take `work` and [`MEMORY`].
     /// O(1).
-    pub fn new(work: Work) -> Canvas {
+    pub fn new(work: Work) -> Canvas<'a> {
         Canvas {
             work,
             memory: MEMORY,
@@ -39,7 +40,7 @@ impl Canvas {
     }
 
     /// One without layers and without limits. O(1).
-    pub fn unlimited() -> Canvas {
+    pub fn unlimited() -> Canvas<'a> {
         let limit = u64::MAX;
         Canvas {
             work: Work { spent: 0, limit },
@@ -66,8 +67,8 @@ impl Canvas {
 
     /// Transparent pixels over `window`, their bytes charged. O(p) for its p
     /// pixels, or O(1) to count.
-    pub fn plane(&mut self, window: Bounds) -> Result<Plane<Block>, Error> {
-        self.charge(Plane::<Block>::size(&window))?;
+    pub fn plane(&mut self, window: Bounds) -> Result<Plane, Error> {
+        self.charge(Plane::size(&window))?;
         Ok(if self.draws {
             Plane::new(window)
         } else {
@@ -79,23 +80,29 @@ impl Canvas {
     pub fn open(&mut self, window: Bounds) {
         self.layers.push(Layer {
             window,
-            plane: Plane::default(),
+            tiles: Tiles::default(),
         });
     }
 
     /// The pixels of the top layer, made when it has none yet. O(p) for its p
     /// pixels, or O(1) to count.
-    pub fn top(&mut self) -> Result<&mut Plane<Block>, Error> {
+    pub fn top(&mut self) -> Result<&mut Tiles<'a>, Error> {
         let top = self.layers.len() - 1;
-        let Layer { window, plane } = &self.layers[top];
-        if plane.window().is_empty() && !window.is_empty() {
-            self.layers[top].plane = self.plane(*window)?;
+        let Layer { window, tiles } = &self.layers[top];
+        if tiles.window().is_empty() && !window.is_empty() {
+            let window = *window;
+            self.charge(Plane::size(&window))?;
+            self.layers[top].tiles = if self.draws {
+                Tiles::new(window)
+            } else {
+                Tiles::counted(window)
+            };
         }
-        Ok(&mut self.layers[top].plane)
+        Ok(&mut self.layers[top].tiles)
     }
 
     /// Closes the top layer and gives its pixels. O(1).
-    pub fn close(&mut self) -> Plane<Block> {
-        self.layers.pop().expect("an open layer").plane
+    pub fn close(&mut self) -> Tiles<'a> {
+        self.layers.pop().expect("an open layer").tiles
     }
 }

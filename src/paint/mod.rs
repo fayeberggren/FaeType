@@ -49,6 +49,7 @@ mod plan;
 #[cfg(test)]
 mod tests;
 mod texture;
+mod tiles;
 
 use std::fmt;
 use std::sync::Arc;
@@ -68,12 +69,12 @@ use crate::image::Size;
 use crate::image::pixels::Pixel;
 use crate::overlap::Union;
 use crate::raster::{Raster, UNION};
-use crate::simd::Kernel;
 use canvas::Canvas;
 use draw::draw;
 use image::Bytes;
-use pixels::{Block, Encode, Form, LANES, Plane};
+use pixels::Form;
 use plan::Plan;
+use tiles::Tiles;
 
 /// The deepest groups nest.
 pub const MAX_DEPTH: usize = 64;
@@ -834,21 +835,7 @@ impl Surface {
         form: Form,
         mut rows: impl Iterator<Item = &'p mut [u8]>,
     ) -> Result<(), Error> {
-        let skip = self.area.x0.rem_euclid(LANES as i32) as usize;
-        let mut emit = |band: &Plane<Block>| {
-            let mut above = None;
-            for (y, out) in (band.window().y0..band.window().y1).zip(&mut rows) {
-                let row = band.row(y).values();
-                Kernel::chosen().run(Encode {
-                    row,
-                    above,
-                    skip,
-                    form,
-                    out,
-                });
-                above = Some((row, out));
-            }
-        };
+        let mut emit = |band: &mut Tiles| band.encode(form, &mut rows);
         let mut first = Some(parts.first);
         for part in parts.rows {
             let plan = match first.take() {

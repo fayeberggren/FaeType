@@ -11,6 +11,8 @@ use crate::image::part::Part;
 use crate::image::{self, Encoded};
 use crate::raster::FillRule;
 use crate::test_memory::peak_while;
+use pixels::{Block, LANES};
+use tiles::Tile;
 
 /// sRGB decoding and encoding in `f64`.
 fn decode(v: f64) -> f64 {
@@ -1495,6 +1497,123 @@ fn a_layer_that_changes_nothing_draws_as_one_that_is_held() {
 }
 
 #[test]
+fn tiles_of_one_colour_draw_as_their_pixels_do() {
+    let solid = |c: f32, a| Paint::Solid([c, 0.5, 1.0 - c, a]);
+    let gradient = |a| {
+        let stops = [(0.0, [1.0, 0.0, 0.2, a]), (1.0, [0.0, 0.3, 1.0, a])];
+        let line = ColorLine {
+            stops: stops.map(|(offset, color)| Stop { offset, color }).into(),
+            extend: Extend::Reflect,
+            interpolation: Interpolation::SrgbStraight,
+        };
+        Paint::Linear(Linear::two_point([5.0, 3.0], [61.0, 20.0], line, IDENTITY))
+    };
+    let within = |[x0, y0, x1, y1]: [f64; 4], paint| Op::Fill {
+        shape: Some(rectangle(x0, y0, x1, y1)),
+        paint,
+    };
+    // Grounds of a colour, and of a gradient, that end within a tile, and each
+    // kind of group over both and over nothing.
+    let grounds = [
+        within([0.0, 0.0, 40.0, 20.0], solid(0.2, 1.0)),
+        within([48.0, 0.0, 84.5, 24.0], gradient(1.0)),
+    ];
+    let group = |opacity, mode, mask: Option<MaskKind>| {
+        let mut ops = vec![
+            Op::Push(Group {
+                opacity,
+                ..Group::new(mode)
+            }),
+            within([3.0, 0.0, 70.0, 16.0], solid(0.9, 0.7)),
+            within([24.0, 8.0, 128.0, 24.0], gradient(0.6)),
+            within([32.0, 0.0, 64.0, 24.0], solid(0.4, 1.0)),
+        ];
+        if let Some(kind) = mask {
+            ops.extend([
+                Op::Mask(kind),
+                within([0.0, 0.0, 100.0, 17.0], solid(0.6, 0.5)),
+                within([48.0, 0.0, 128.0, 24.0], gradient(0.8)),
+            ]);
+        }
+        ops.push(Op::Pop);
+        ops
+    };
+    // Nothing, through half a pixel of each row of each tile. It changes no pixel, but
+    // a tile then holds its own.
+    let comb = {
+        let tooth = |x: i32| [[x, 0], [x, 27 * 256], [x + 128, 27 * 256], [x + 128, 0]];
+        let points = (0..8).flat_map(|x| tooth(x * 16 * 256)).collect();
+        Op::Fill {
+            shape: Some(shape(points, FillRule::NonZero, false)),
+            paint: solid(0.0, 0.0),
+        }
+    };
+    for ops in [
+        group(1.0, Mode::SourceOver, None),
+        group(0.5, Mode::SourceOver, None),
+        group(1.0, Mode::SourceOver, Some(MaskKind::Alpha)),
+        group(0.8, Mode::SourceOver, Some(MaskKind::Luminance)),
+        group(1.0, Mode::SourceIn, None),
+        group(0.6, Mode::Multiply, Some(MaskKind::Alpha)),
+    ] {
+        let ops = [&grounds[..], &ops].concat();
+        let whole = drawn_in(32, &ops, area(128, 27), Space::Srgb);
+        let held = ops.iter().flat_map(|op| match op {
+            Op::Pop => vec![op.clone()],
+            _ => vec![op.clone(), comb.clone()],
+        });
+        let held: Vec<Op> = held.collect();
+        let same = whole == drawn_in(32, &held, area(128, 27), Space::Srgb);
+        assert!(same, "{ops:?}, each pixel alone");
+        // A tile is of one colour too where the picture has a part of it alone.
+        for x in (0..125).step_by(5) {
+            let column = Raster {
+                x,
+                width: 5,
+                ..area(128, 27)
+            };
+            let from = 4 * x as usize;
+            let own = whole
+                .chunks_exact(4 * 128)
+                .flat_map(|row| &row[from..from + 20]);
+            let alone = drawn_in(32, &ops, column, Space::Srgb);
+            assert!(own.eq(&alone), "{ops:?}, from {x} on");
+        }
+    }
+    // A ground does leave tiles of one colour.
+    let ops = [fill(solid(0.2, 1.0))];
+    let plan = plan(&ops, area(128, 32), Space::Srgb);
+    let mut emit = |band: &mut Tiles| {
+        assert!(matches!(band.tile([7, 3]), Tile::One([0.2, 0.5, 0.8, 1.0])));
+    };
+    draw(&plan, Space::Srgb, &mut Images::default(), &mut emit).unwrap();
+}
+
+#[test]
+fn a_group_is_transparent_past_its_content() {
+    // Its layer ends within a tile, all it has of which the content covers, and its
+    // composite reaches further.
+    let white = Op::Fill {
+        shape: Some(rectangle(0.0, 0.0, 20.0, 11.0)),
+        paint: Paint::Solid([1.0; 4]),
+    };
+    for mode in [
+        Mode::Source,
+        Mode::SourceIn,
+        Mode::DestinationIn,
+        Mode::DestinationAtop,
+    ] {
+        let ground = fill(Paint::Solid([0.2, 0.5, 0.8, 1.0]));
+        let ops = [ground, Op::Push(Group::new(mode)), white.clone(), Op::Pop];
+        let picture = run(&ops, 40, 20, Space::Srgb);
+        for (i, pixel) in picture.pixels.chunks_exact(4).enumerate() {
+            let within = i % 40 < 20 && i / 40 < 11;
+            assert_eq!(pixel != [0; 4], within, "{mode:?}, pixel {i}");
+        }
+    }
+}
+
+#[test]
 fn images_repeat_and_reflect_past_their_edges() {
     // Texels red, green, blue, drawn one per pixel from x = 0.
     let texels = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
@@ -2381,9 +2500,10 @@ fn drawn_in(rows: usize, ops: &[Op], area: Raster, space: Space) -> Vec<u32> {
     let mut bits = Vec::new();
     for part in surface.area.bands(rows) {
         let plan = Plan::new(ops, &surface, part, 0, &mut Canvas::unlimited()).unwrap();
-        let mut emit = |band: &Plane<Block>| {
-            for y in band.window().y0..band.window().y1 {
-                let row = band.row(y);
+        let mut emit = |band: &mut Tiles| {
+            let plane = std::mem::take(band).plane();
+            for y in plane.window().y0..plane.window().y1 {
+                let row = plane.row(y);
                 let pixel = |x: i32| {
                     let block = row.from(x.div_euclid(LANES as i32), 0);
                     block.get(x.rem_euclid(LANES as i32) as usize)

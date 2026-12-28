@@ -128,7 +128,6 @@ impl Level<'_> {
             }
             Kernel::chosen().run(Encode {
                 row: &row,
-                above: None,
                 skip: 0,
                 form: Form::Linear,
                 out,

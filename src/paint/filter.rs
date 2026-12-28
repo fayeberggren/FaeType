@@ -38,6 +38,7 @@ use super::canvas::Canvas;
 use super::gradient::convert;
 use super::pixels::{Block, LANES, Plane, Row, blocks, lanes, sides, worked};
 use super::plan::painted;
+use super::tiles::Tiles;
 use super::{Bounds, Color, Error, Pixel, Space, fraction, premultiply};
 use crate::simd::{Kernel, Task};
 
@@ -287,7 +288,7 @@ impl Filter {
 /// Premultiplied colour, and the space it is in.
 #[derive(Clone, Debug)]
 struct Image {
-    plane: Plane<Block>,
+    plane: Plane,
     space: Space,
 }
 
@@ -304,7 +305,7 @@ struct Images<'a> {
 /// alpha, with black colour.
 #[derive(Clone, Copy, Debug)]
 struct Reader<'a> {
-    plane: Option<&'a Plane<Block>>,
+    plane: Option<&'a Plane>,
     alpha: bool,
 }
 
@@ -328,7 +329,7 @@ impl Reader<'_> {
 /// A row of a [`Reader`]'s image, from a pixel on.
 #[derive(Clone, Copy, Debug)]
 struct ReaderRow<'a> {
-    row: Row<'a, Block>,
+    row: Row<'a>,
     alpha: bool,
     /// The block that holds the pixel, and the pixels of it before that.
     first: i32,
@@ -433,6 +434,11 @@ impl Point<'_> {
             }
             Point::Clamp => {
                 for (_, block) in blocks {
+                    // Also for compilers to compute the eight pixels of a block at
+                    // once, and not one of each of several blocks.
+                    if block.is_clear() {
+                        continue;
+                    }
                     let of = block.0;
                     let alpha = lanes(|i| fraction(of[3][i]));
                     let color = |c: usize| lanes(|i| fraction(of[c][i]).min(alpha[i]));
@@ -446,7 +452,7 @@ impl Point<'_> {
 /// Does each of `points` in turn to every pixel of `plane`. O(p n) for its p
 /// pixels and n points.
 struct Points<'a> {
-    plane: &'a mut Plane<Block>,
+    plane: &'a mut Plane,
     points: &'a [Point<'a>],
 }
 
@@ -514,7 +520,7 @@ impl Images<'_> {
     }
 }
 
-impl Canvas {
+impl<'a> Canvas<'a> {
     /// Runs `filter` on `source`, the group's content in the
     /// picture's `space`, whose bytes are charged, and returns the filtered
     /// content, its bytes charged instead, each image over its pixels of
@@ -526,17 +532,15 @@ impl Canvas {
         &mut self,
         filter: &Filter,
         spans: &Spans,
-        source: Plane<Block>,
+        source: Tiles<'a>,
         space: Space,
-    ) -> Result<Plane<Block>, Error> {
-        let source = Image {
-            plane: source,
-            space,
-        };
+    ) -> Result<Tiles<'a>, Error> {
         if filter.primitives.is_empty() {
-            self.release(source.plane.bytes());
-            return Ok(Plane::default());
+            self.release(source.bytes());
+            return Ok(Tiles::default());
         }
+        let plane = source.plane();
+        let source = Image { plane, space };
         let mut images = Images::new(source, filter);
         for (index, primitive) in filter.primitives.iter().enumerate() {
             // Also for a result that is not used here, so that what else reads
@@ -580,7 +584,11 @@ impl Canvas {
         let last = images.held.pop().flatten();
         let mut image = last.expect("the last result, which no primitive frees");
         self.convert(&mut image, space)?;
-        Ok(image.plane)
+        Ok(if self.draws {
+            Tiles::of(&image.plane)
+        } else {
+            Tiles::counted(image.plane.window())
+        })
     }
 
     /// Converts `image` into `space`. O(p) for its p pixels.
@@ -613,7 +621,7 @@ impl Canvas {
         index: usize,
         input: Input,
         window: Bounds,
-    ) -> Result<Plane<Block>, Error> {
+    ) -> Result<Plane, Error> {
         let reads = inputs(&images.filter.primitives[index].kind);
         let times = reads.iter().filter(|read| read.image() == input.image());
         let mut freed = images.frees[index].iter();
@@ -629,7 +637,7 @@ impl Canvas {
 
     /// The colours of `reader` over `window`, their bytes charged. O(p)
     /// for its p pixels.
-    fn read(&mut self, reader: Reader, window: Bounds) -> Result<Plane<Block>, Error> {
+    fn read(&mut self, reader: Reader, window: Bounds) -> Result<Plane, Error> {
         let mut plane = self.plane(window)?;
         run(&mut plane, &[Point::Add(reader, [0, 0], 1.0)]);
         Ok(plane)
@@ -737,12 +745,7 @@ impl Canvas {
     /// `reader`'s pixels blurred by `sigma`, over those of `target` in its
     /// reach, their bytes charged. It leaves anything in the result's blocks
     /// past its sides. O(p) for the p pixels read and given.
-    fn blur(
-        &mut self,
-        reader: Reader,
-        sigma: [f64; 2],
-        target: Bounds,
-    ) -> Result<Plane<Block>, Error> {
+    fn blur(&mut self, reader: Reader, sigma: [f64; 2], target: Bounds) -> Result<Plane, Error> {
         let blur = Blur::new(sigma);
         if blur.is_none() {
             return self.read(reader, target);
@@ -769,7 +772,7 @@ impl Canvas {
 
 /// Does each of `points` in turn to every pixel of `plane`. O(p n) for its p
 /// pixels and n points.
-fn run(plane: &mut Plane<Block>, points: &[Point]) {
+fn run(plane: &mut Plane, points: &[Point]) {
     Kernel::chosen().run(Points { plane, points });
 }
 

@@ -8,7 +8,7 @@
 use std::ops::Range;
 
 use super::{Bounds, blend, blend::Mode};
-pub(super) use crate::image::pixels::{Block, Encode, Form, LANES, lanes};
+pub(super) use crate::image::pixels::{Block, Form, LANES, encode_block, encoded, lanes};
 
 /// The coverage of eight neighbouring pixels, of 255.
 pub(super) type Cover = [u8; LANES];
@@ -27,13 +27,26 @@ pub(super) fn weights(cover: &Cover) -> [f32; LANES] {
 pub(super) const CLEAR: Block = Block([[0.0; LANES]; 4]);
 
 impl Block {
+    /// Makes clear those whose cover is 0. O(1).
+    #[inline(always)]
+    pub fn keep(&mut self, cover: &Cover) {
+        for values in &mut self.0 {
+            *values = lanes(|i| if cover[i] == 0 { 0.0 } else { values[i] });
+        }
+    }
+
     /// Composites `source`, weighted by `cover`, source-over. O(1).
     #[inline(always)]
     pub fn cover(&mut self, source: &Block, cover: &Cover) {
-        if *cover == [255; LANES] && source.is_opaque() {
+        if *cover != [255; LANES] {
+            self.over(source, &weights(cover));
+        } else if source.is_opaque() {
             *self = *source;
         } else {
-            self.over(source, &weights(cover));
+            // As under weights of 1.
+            let (from, to) = (&source.0, &self.0);
+            let left = lanes(|i| 1.0 - from[3][i]);
+            *self = Block::of(|c| lanes(|i| from[c][i] + to[c][i] * left[i]));
         }
     }
 
@@ -63,38 +76,20 @@ impl Block {
     }
 }
 
-/// Eight pixels' values.
-pub(super) trait Values: Copy + Default {
-    /// Makes them zeros. O(1).
-    fn clear(&mut self);
-}
-
-impl Values for Block {
-    fn clear(&mut self) {
-        self.0.as_flattened_mut().fill(0.0);
-    }
-}
-
-impl Values for Cover {
-    fn clear(&mut self) {
-        self.fill(0);
-    }
-}
-
-/// Values in blocks of eight over a window of device pixels, such as a
-/// layer's colour or a shape's coverage, zero everywhere else.
+/// Pixels in blocks of eight over a window of device pixels, transparent
+/// everywhere else.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Plane<T> {
+pub(super) struct Plane {
     window: Bounds,
     /// The blocks that hold the window's rows, top to bottom.
-    values: Vec<T>,
+    values: Vec<Block>,
 }
 
-/// One row of a plane, or none of its values outside its window.
+/// One row of a plane, or none of its pixels outside its window.
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Row<'a, T> {
+pub(super) struct Row<'a> {
     window: Bounds,
-    values: &'a [T],
+    values: &'a [Block],
 }
 
 /// The blocks that hold the pixels from `x0` to `x1`. O(1).
@@ -123,33 +118,21 @@ pub(super) fn sides(bounds: &Bounds) -> [Cover; 2] {
     ]
 }
 
-impl<T: Values> Plane<T> {
-    /// Zeros over `window`. O(p) for its p pixels.
-    pub fn new(window: Bounds) -> Plane<T> {
-        let mut plane = Plane {
+impl Plane {
+    /// Transparent ones over `window`. O(p) for its p pixels.
+    pub fn new(window: Bounds) -> Plane {
+        Plane {
             window,
-            values: Vec::new(),
-        };
-        plane.reset(window);
-        plane
+            values: vec![CLEAR; blocks(&window).len() * window.height()],
+        }
     }
 
-    /// One over `window` that holds no values, which only count. O(1).
-    pub fn counted(window: Bounds) -> Plane<T> {
+    /// One over `window` that holds no pixels, which only count. O(1).
+    pub fn counted(window: Bounds) -> Plane {
         Plane {
             window,
             values: Vec::new(),
         }
-    }
-
-    /// Makes it zeros over `window`, in the memory it holds. O(p) for its p
-    /// pixels.
-    pub fn reset(&mut self, window: Bounds) {
-        self.window = window;
-        let count = blocks(&window).len() * window.height();
-        self.values.truncate(count);
-        self.values.iter_mut().for_each(T::clear);
-        self.values.resize(count, T::default());
     }
 
     pub fn window(&self) -> Bounds {
@@ -158,26 +141,22 @@ impl<T: Values> Plane<T> {
 
     /// The bytes of a plane over `window`. O(1).
     pub fn size(window: &Bounds) -> u64 {
-        worked(window) / LANES as u64 * size_of::<T>() as u64
+        worked(window) / LANES as u64 * size_of::<Block>() as u64
     }
 
-    /// The bytes its values take, or would.
+    /// The bytes its pixels take, or would.
     pub fn bytes(&self) -> u64 {
-        Plane::<T>::size(&self.window)
-    }
-
-    pub fn values_mut(&mut self) -> &mut [T] {
-        &mut self.values
+        Plane::size(&self.window)
     }
 
     /// Its rows and their ys, top to bottom. O(1), and for each.
-    pub fn rows_mut(&mut self) -> impl Iterator<Item = (i32, &mut [T])> {
+    pub fn rows_mut(&mut self) -> impl Iterator<Item = (i32, &mut [Block])> {
         let across = blocks(&self.window).len().max(1);
         (self.window.y0..).zip(self.values.chunks_exact_mut(across))
     }
 
     /// The row at `y`. O(1).
-    pub fn row(&self, y: i32) -> Row<'_, T> {
+    pub fn row(&self, y: i32) -> Row<'_> {
         let within = y >= self.window.y0 && y < self.window.y1;
         Row {
             window: self.window,
@@ -191,16 +170,17 @@ impl<T: Values> Plane<T> {
 
     /// The blocks of the row at `y` that hold the pixels from `within.x0`
     /// to `within.x1`, all in the window. O(1).
-    pub fn span(&self, y: i32, within: &Bounds) -> &[T] {
+    pub fn span(&self, y: i32, within: &Bounds) -> &[Block] {
         &self.values[self.range(y, within)]
     }
 
     /// [`Self::span`], to write. O(1).
-    pub fn span_mut(&mut self, y: i32, within: &Bounds) -> &mut [T] {
+    pub fn span_mut(&mut self, y: i32, within: &Bounds) -> &mut [Block] {
         let range = self.range(y, within);
         &mut self.values[range]
     }
 
+    #[inline(always)]
     fn range(&self, y: i32, within: &Bounds) -> Range<usize> {
         let (own, part) = (blocks(&self.window), blocks(within));
         let start = (y - self.window.y0) as usize * own.len();
@@ -208,20 +188,14 @@ impl<T: Values> Plane<T> {
     }
 }
 
-impl<'a, T: Values> Row<'a, T> {
-    pub fn values(&self) -> &'a [T] {
-        self.values
-    }
-
+impl Row<'_> {
     /// The block `at`, if the plane has it. O(1).
     #[inline(always)]
-    pub fn get(&self, at: i32) -> Option<&'a T> {
+    pub fn get(&self, at: i32) -> Option<&Block> {
         let index = at.wrapping_sub(self.window.x0.div_euclid(LANES as i32)) as u32 as usize;
         self.values.get(index)
     }
-}
 
-impl Row<'_, Block> {
     /// The eight pixels that start after `skip` of the block `at`, transparent
     /// outside the window. O(1).
     #[inline(always)]

@@ -13,7 +13,8 @@
 use super::canvas::{Canvas, Layer};
 use super::filter::Spans;
 use super::gradient::Shader;
-use super::pixels::{Plane, worked};
+use super::pixels::worked;
+use super::tiles::Tiles;
 use super::{
     BAND, Bounds, Error, Group, MAX_DEPTH, MEMORY, MaskKind, Mode, Op, Pixel, Shape, Space,
     Surface, WIDEST, image_memory,
@@ -86,7 +87,7 @@ struct Planner<'a, 'b> {
     plan: Plan<'a>,
     space: Space,
     /// Counts what the steps take, each layer as if it started with a band.
-    canvas: &'b mut Canvas,
+    canvas: &'b mut Canvas<'static>,
 }
 
 /// A layer whose ops are being planned: the picture's own, or a group's.
@@ -118,7 +119,7 @@ impl<'a> Plan<'a> {
         surface: &Surface,
         part: Bounds,
         encoded: u64,
-        canvas: &mut Canvas,
+        canvas: &mut Canvas<'static>,
     ) -> Result<Plan<'a>, Error> {
         let mut planner = Planner {
             plan: Plan {
@@ -156,7 +157,7 @@ impl<'a> Planner<'a, '_> {
         self.canvas.charge(counted * size_of::<Pixel>() as u64)?;
         self.canvas.layers = vec![Layer {
             window: rows,
-            plane: Plane::counted(rows),
+            tiles: Tiles::counted(rows),
         }];
         let shapes = shapes(ops);
         let extents = extents(ops, &shapes, surface.area);

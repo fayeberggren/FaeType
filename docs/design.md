@@ -3156,12 +3156,17 @@ draw coverage only.
 - [Cells](#cells) draw each fill's or clip's coverage, for the pixels of its
   layer alone, at most 32 rows at a time. A shape around all of those pixels
   needs none.
-- A layer holds its pixels in blocks of eight neighbours, each component's eight
+- A layer is cut into tiles of 16 × 8 pixels. One whose pixels all have one
+  colour is only this colour, and one that shows a gradient alone only names it. Where
+  a shape, a clip, and a mask cover all of such a tile, it changes in one step. Only
+  the others hold pixels. So flat areas take a step for each tile and no memory, and
+  a gradient's colours are computed only where they show.
+- A tile holds its pixels in blocks of eight neighbours, each component's eight
   values together, and a shape's coverage in the same eights. So the loops skip
   or work on eight pixels at once ([SIMD kernels](#simd-kernels)).
-- Encoding a pixel is the dearest step of a plain picture. So a block like the
-  one before it copies that one's result, in the finished picture and in a
-  filter's image, and a finished row like the one above it copies that row.
+- Encoding a pixel is the dearest step of a plain picture. So tiles of one colour in
+  a row are encoded once, as are the rows or columns of a gradient that has all of
+  them alike, and a block like the one above it or before it copies that one's result.
 - A picture rasterises once per key while it is kept: in an atlas entry, or
   past an entry's size as an image within the [atlas](#atlas)'s 64 MiB image
   budget. `GlyphCache::glyph` keeps those of glyphs. A caller keeps its own,
@@ -3204,8 +3209,9 @@ picture at its limit takes.
 **Layers.** A layer, and each image inside a filter, holds only the pixels that
 it paints and that the layers below use, and in a picture without filters only
 those of one band. It reads as transparent past them, so the picture is the one
-that layers over all of it would give. A layer takes its memory with the first
-operation that draws into it and frees it with its composite.
+that layers over all of it would give. A layer takes memory for a tile with the
+first operation that gives its pixels different colours, and frees it with its
+composite. The limit counts all of its pixels, whatever they hold.
 
 **Parts.** A picture whose layers would pass the memory draws in parts, one after
 another: its upper and lower half, each halved again while it does not fit. The
