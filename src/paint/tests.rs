@@ -1715,15 +1715,33 @@ fn ops_draw_into_straight_images_within_the_pictures_budget() {
     // The rows of its surface alive count against the memory past the
     // picture's own, of 100 pixels for one 10 px large, beside the images
     // alive past what that size allows them.
+    let mut work_10 = Work::new(10.0);
+    let parts = [(area(2, 1), [0; 2])];
+    let planned = Planned::new(&ops, &parts, Space::Srgb, 10.0, Some([0; 2]), &mut work_10);
+    assert_eq!(planned.unwrap().surfaces[0].0.uncounted, 100);
     let most = MEMORY + image_memory(10.0);
-    let drawn = |width, images| {
-        let work = &mut Work::new(10.0);
-        image(&ops, area(width, 1), 10.0, images, work).map(|_| ())
+    let surface_fits = |width, drawn| {
+        let surface = Surface {
+            drawn,
+            uncounted: 100,
+            ..Surface::new(&ops, area(width, 1), Space::Srgb, 10.0)
+        };
+        surface.plan(&ops, &mut Work::new(10.0)).map(|_| ())
     };
-    assert_eq!(drawn(100, most), Ok(()));
-    assert_eq!(drawn(101, most - 16), Ok(()));
-    assert_eq!(drawn(101, most - 15), Err(Error::Memory));
-    assert_eq!(drawn(1, most + 1), Err(Error::Memory));
+    assert_eq!(surface_fits(100, most), Ok(()));
+    assert_eq!(surface_fits(101, most - 16), Ok(()));
+    assert_eq!(surface_fits(101, most - 15), Err(Error::Memory));
+    assert_eq!(surface_fits(1, most + 1), Err(Error::Memory));
+    // Images drawn beforehand may take at most `max_image` together.
+    let cap = max_image(10.0);
+    assert_eq!(
+        image(&ops, area(1, 1), 10.0, cap, &mut Work::new(10.0)).map(|_| ()),
+        Ok(())
+    );
+    assert_eq!(
+        image(&ops, area(1, 1), 10.0, cap + 1, &mut Work::new(10.0)).map(|_| ()),
+        Err(Error::Memory)
+    );
     // Work already spent counts against the picture's limit.
     let mut spent = Work::new(SIZE);
     spent.spend(MAX_WORK - 1).unwrap();
