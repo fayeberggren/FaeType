@@ -28,12 +28,12 @@
 //!
 //! Nothing beyond Vulkan 1.2, which SPIR-V 1.5 needs, is required of the
 //! device: the kernels compute in 32-bit integers, and 32-bit atomic adds
-//! on storage buffers are core in compute kernels. They divide only
-//! non-negative values by positive ones, where truncating and flooring
-//! division agree: SPIR-V states no rounding for `OpSDiv`, and without the
-//! `maintenance8` feature Vulkan makes `OpSRem` of a negative operand
-//! poison. Division by a vertical line's zero width divides by 1 instead,
-//! and its results go unused, as SPIR-V leaves a division by zero
+//! on storage buffers are core in compute kernels. They divide only with
+//! unsigned `OpUDiv` and `OpUMod` on non-negative values by positive ones,
+//! never emitting `OpSDiv` or `OpSRem`: SPIR-V states no rounding for
+//! `OpSDiv`, and without the `maintenance8` feature Vulkan makes `OpSRem` of a
+//! negative operand poison. Division by a vertical line's zero width divides
+//! by 1 instead, and its results go unused, as SPIR-V leaves a division by zero
 //! undefined; a horizontal line adds nothing and is not walked.
 
 use std::ops::Range;
@@ -253,21 +253,36 @@ pub fn coverage(batch: &RasterBatch, index: usize) -> Option<Coverage> {
     })
 }
 
+/// ⌊`n` / `d`⌋ for `d` > 0, dividing only a non-negative value with `OpUDiv`.
+fn floor_div_q(n: I32, d: I32) -> I32 {
+    let negative = n.lt(0);
+    let m = select(negative, -1 - n, n);
+    let q = (m.to_u32_bits() / d.to_u32_bits()).to_i32_bits();
+    select(negative, -1 - q, q)
+}
+
 /// ⌊`n` / `d`⌋ and the remainder, in [0, `d`), for `d` > 0, dividing
-/// only a non-negative value: a negative `n` is −1 − m for m = −1 − `n` ≥
-/// 0, so its quotient is −1 − ⌊m / `d`⌋ and its remainder `d` − 1 − (m mod
-/// `d`).
+/// only a non-negative value with `OpUDiv` and `OpUMod`: a negative `n` is
+/// −1 − m for m = −1 − `n` ≥ 0, so its quotient is −1 − ⌊m / `d`⌋ and its
+/// remainder `d` − 1 − (m mod `d`).
 fn floor_div(n: I32, d: I32) -> (I32, I32) {
     let negative = n.lt(0);
     let m = select(negative, -1 - n, n);
-    let (q, r) = (m / d, m % d);
+    let (mu, du) = (m.to_u32_bits(), d.to_u32_bits());
+    let (q, r) = ((mu / du).to_i32_bits(), (mu % du).to_i32_bits());
     (select(negative, -1 - q, q), select(negative, d - 1 - r, r))
 }
 
 /// `n` / `d` rounded to nearest, halves up, for `d` > 0.
 fn round_div(n: I32, d: impl Into<I32>) -> I32 {
     let d = d.into();
-    floor_div(n * 2 + d, d * 2).0
+    floor_div_q(n * 2 + d, d * 2)
+}
+
+/// `n` / `d` rounded to nearest, halves up, for `n` ≥ 0 and `d` > 0, with
+/// `2n + d` fitting in `u32`.
+fn round_div_u(n: I32, d: I32) -> I32 {
+    ((n * 2 + d).to_u32_bits() / (d * 2).to_u32_bits()).to_i32_bits()
 }
 
 /// x + r / dy moved along a line of slope dx / dy by `rise`.
@@ -297,38 +312,53 @@ fn accumulate() -> Result<Shader, shader::Error> {
             // A walk's record holds its ends, where it starts and stops, and
             // its tag; a point's, the point and its tag, and its line, walked
             // from its top end to its bottom end, goes on to the next
-            // record's point, or from a polyline's last point to itself. No
-            // read goes past the records.
+            // record's point. A polyline's last point has no following line.
             let clipped = record.eq(WALK_WORDS as u32);
-            let word = |at: U32| input.load(at).to_i32_bits();
-            let clip = |k: u32| word(select(clipped, base + k, base));
             let tag = input.load(base + select(clipped, U32::lit(8), U32::lit(2)));
             let marked = (tag >> 31u32).eq(1u32);
-            let next = select(marked, base, base + POINT_WORDS as u32);
-            let to = select(clipped, base + 2u32, next);
-            let (x0, y0, x1, y1) = (word(base), word(base + 1u32), word(to), word(to + 1u32));
-            let swap = !clipped & y1.lt(y0);
-            let (xa, ya) = (select(swap, x1, x0), select(swap, y1, y0));
-            let (xb, yb) = (select(swap, x0, x1), select(swap, y0, y1));
-            let up = select(clipped, marked, swap);
-            let dir = select(up, I32::lit(-1), I32::lit(1));
-            let job_base = jobs + (tag & !LAST) * JOB_WORDS as u32;
-            let walk = WalkValues {
-                xa,
-                ya,
-                xb,
-                yb,
-                start_y: select(clipped, clip(4), ya),
-                start_x: select(clipped, clip(5), xa),
-                start_r: select(clipped, clip(6), I32::lit(0)),
-                end: select(clipped, clip(7), yb),
-                dir,
-                first_cell: input.load(job_base).to_i32_bits(),
-                stride: input.load(job_base + 1u32).to_i32_bits(),
-            };
-            // A horizontal line, and a polyline's last point, adds nothing,
-            // and its dy of 0 divides nothing.
-            b.if_then(walk.yb.gt(walk.ya), |b| walk_cells(b, &walk, &cells));
+            b.if_then(clipped | !marked, |b| {
+                let word = |at: U32| input.load(at).to_i32_bits();
+                let y0 = word(base + 1u32);
+                let to = select(clipped, base + 2u32, base + POINT_WORDS as u32);
+                let y1 = word(to + 1u32);
+                // A horizontal line adds nothing, and its dy of 0 divides
+                // nothing.
+                let active = select(clipped, y1.gt(y0), !y0.eq(y1));
+                b.if_then(active, |b| {
+                    let x0 = word(base);
+                    let x1 = word(to);
+                    let swap = !clipped & y1.lt(y0);
+                    let (xa, ya) = (select(swap, x1, x0), select(swap, y1, y0));
+                    let (xb, yb) = (select(swap, x0, x1), select(swap, y0, y1));
+                    let up = select(clipped, marked, swap);
+                    let dir = select(up, I32::lit(-1), I32::lit(1));
+                    let start_y = b.var(ya);
+                    let start_x = b.var(xa);
+                    let start_r = b.var(I32::lit(0));
+                    let end = b.var(yb);
+                    b.if_then(clipped, |_| {
+                        start_y.set(word(base + 4u32));
+                        start_x.set(word(base + 5u32));
+                        start_r.set(word(base + 6u32));
+                        end.set(word(base + 7u32));
+                    });
+                    let job_base = jobs + (tag & !LAST) * JOB_WORDS as u32;
+                    let walk = WalkValues {
+                        xa,
+                        ya,
+                        xb,
+                        yb,
+                        start_y: start_y.get(),
+                        start_x: start_x.get(),
+                        start_r: start_r.get(),
+                        end: end.get(),
+                        dir,
+                        first_cell: input.load(job_base).to_i32_bits(),
+                        stride: input.load(job_base + 1u32).to_i32_bits(),
+                    };
+                    walk_cells(b, &walk, &cells);
+                });
+            });
         });
     })
 }
@@ -389,16 +419,19 @@ fn walk_cells(b: &mut Builder, walk: &WalkValues, cells: &Buffer<i32>) {
     let left = dx.lt(0);
     let step = select(right, I32::lit(1), select(left, I32::lit(-1), I32::lit(0)));
     let (start_x, start_r, start_y) = (walk.start_x, walk.start_r, walk.start_y);
-    let row0 = start_y / unit;
-    let col0 = start_x / unit;
+    let row0 = start_y >> 8;
+    let col0 = start_x >> 8;
     let row_y0 = ((row0 + 1) * unit).min(walk.end);
     let (nx0, nr0) = advance(start_x, start_r, row_y0 - start_y, dx, dy);
     let col_x0 = select(right, (col0 + 1) * unit, col0 * unit);
+    // `num` is non-negative because `col0 = floor(start_x / 256)` and
+    // `0 <= start_r < dy`.
     let num = select(
         right,
         (col_x0 - start_x) * dy - start_r,
         (start_x - col_x0) * dy + start_r,
     );
+    let (num_u, div_u, dy_u) = (num.to_u32_bits(), divisor.to_u32_bits(), dy.to_u32_bits());
     let zero = I32::lit(0);
     let state = State {
         px: b.var(start_x),
@@ -412,11 +445,12 @@ fn walk_cells(b: &mut Builder, walk: &WalkValues, cells: &Buffer<i32>) {
         nx: b.var(nx0),
         nr: b.var(nr0),
         col_x: b.var(col_x0),
-        cy: b.var(select(has_x, start_y + num / divisor, zero)),
-        cs: b.var(select(has_x, num % divisor, zero)),
+        cy: b.var(select(has_x, start_y + (num_u / div_u).to_i32_bits(), zero)),
+        cs: b.var(select(has_x, (num_u % div_u).to_i32_bits(), zero)),
     };
-    let col_q = select(has_x, dy * unit / divisor, zero);
-    let col_r = select(has_x, dy * unit % divisor, zero);
+    let dy_unit_u = (dy * unit).to_u32_bits();
+    let col_q = select(has_x, (dy_unit_u / div_u).to_i32_bits(), zero);
+    let col_r = select(has_x, (dy_unit_u % div_u).to_i32_bits(), zero);
     b.loop_(|b| {
         let (px, pr, py, ps) = (
             state.px.get(),
@@ -435,7 +469,7 @@ fn walk_cells(b: &mut Builder, walk: &WalkValues, cells: &Buffer<i32>) {
         let qs = select(column, cs, zero);
         let qfull = select(
             column,
-            cy * unit + round_div(cs * unit, divisor),
+            cy * unit + round_div_u(cs * unit, divisor),
             row_y * unit,
         );
         let rise = qy - py;
@@ -443,16 +477,16 @@ fn walk_cells(b: &mut Builder, walk: &WalkValues, cells: &Buffer<i32>) {
         let snum = qs - ps;
         let rnum = pr + qr;
         let r1 = select(has_x, round_div(snum * width * 4, divisor), zero);
-        let s8 = select(has_x, floor_div(snum * unit, divisor).0, zero);
-        let r2 = round_div(rise * rnum * 4, dy);
-        let r8 = rnum * unit / dy;
-        let r3 = round_div(s8 * r8, 16384);
-        let area = round_div(rise * width * 4 + r1 - r2 - r3, 8);
+        let s8 = select(has_x, floor_div_q(snum * unit, divisor), zero);
+        let r2 = round_div_u(rise * rnum * 4, dy);
+        let r8 = ((rnum * unit).to_u32_bits() / dy_u).to_i32_bits();
+        let r3 = (s8 * r8 + 8192) >> 14;
+        let area = (rise * width * 4 + r1 - r2 - r3 + 4) >> 3;
         let cover = qfull - state.pfull.get();
-        // A cell right of the job adds nowhere.
+        // A cell right of the job adds nowhere; a zero value changes nothing.
         let at = walk.first_cell + row * walk.stride;
         for (col, value) in [(col, area), (col + 1, cover - area)] {
-            b.if_then(col.lt(walk.stride), |_| {
+            b.if_then(col.lt(walk.stride) & !value.eq(0), |_| {
                 let _ = cells.atomic_add((at + col).to_u32_bits(), walk.dir * value);
             });
         }
@@ -512,13 +546,14 @@ fn resolve() -> Result<Shader, shader::Error> {
             let sum = b.var(word(3).to_i32_bits() * FULL);
             let packed = b.var(U32::lit(0));
             let x = b.var(I32::lit(0));
+            let cell_row = first_cell + y * width;
             let out_row = coverage.to_i32_bits() + job_coverage + y * ((width + 3) >> 2);
             b.loop_(|b| {
                 let column = x.get();
                 b.break_if(column.ge(width));
-                let cell = first_cell + y * width + column;
-                sum.set(sum.get() + scratch.load(cell.to_u32_bits()));
-                let byte = (fill(sum.get()) * 255 + (FULL >> 1)) >> 16;
+                let next_sum = sum.get() + scratch.load((cell_row + column).to_u32_bits());
+                sum.set(next_sum);
+                let byte = (fill(next_sum) * 255 + (FULL >> 1)) >> 16;
                 let shift = ((column & 3) * 8).to_u32_bits();
                 let word = packed.get() | (byte.to_u32_bits() << shift);
                 let last = (column & 3).eq(3) | (column + 1).ge(width);
