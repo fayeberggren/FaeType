@@ -2277,15 +2277,23 @@ fn draws_turned_filtered_elements_past_the_work_from_fewer_pixels() {
     let drawn = |offsets, fills: &[&str]| at(&draw(&document(offsets, fills), 100, 100), 50, 50);
     let green = r##"fill="#083""##;
     assert_eq!(drawn(600, &[green]), [0, 136, 51, 254]);
-    // Where half of the pixels along each axis are few enough, it draws from
-    // those: a quarter would take less than 5 × 10⁶.
-    let svg = document(300, &[green]);
+    // Scales that do not fit do not count the filter's primitives again.
+    let tight = Limits {
+        instances: 0,
+        ..Limits::DEFAULT
+    };
     let area = Raster {
         x: 0,
         y: 0,
         width: 100,
         height: 100,
     };
+    let parsed = SvgDocument::parse(document(600, &[green]).as_bytes(), &tight).unwrap();
+    let picture = parsed.render(&crate::paint::IDENTITY, area).unwrap();
+    assert_eq!(at(&picture, 50, 50), [0, 136, 51, 254]);
+    // Where half of the pixels along each axis are few enough, it draws from
+    // those: a quarter would take less than 5 × 10⁶.
+    let svg = document(300, &[green]);
     let document = SvgDocument::parse(svg.as_bytes(), &Limits::DEFAULT).unwrap();
     let work = document
         .picture_work(&crate::paint::IDENTITY, area)

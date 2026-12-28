@@ -1369,6 +1369,7 @@ impl<'a> Compiler<'a> {
         // an image whose pixels lie along them, `scale` as many for a unit as
         // the unit is long on the device, and that image then draws where the
         // element stands: nowhere, where a unit has no length.
+        let (drawn, bytes) = (self.drawn, self.bytes);
         let [px, py] = state.picture_lengths(&m);
         for scale in SCALES {
             let (sx, sy) = (m[0].hypot(m[1]) * scale, m[2].hypot(m[3]) * scale);
@@ -1399,6 +1400,7 @@ impl<'a> Compiler<'a> {
             if self.area.is_none() {
                 self.largest = self.most;
             } else if !self.fits(scale, right - left, bottom - top) {
+                (self.drawn, self.bytes) = (drawn, bytes);
                 continue;
             }
             let place = Place {
