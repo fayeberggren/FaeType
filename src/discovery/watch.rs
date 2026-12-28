@@ -217,7 +217,10 @@ impl Watcher {
     }
 
     /// Scans again where events told of changes, keeping the faces loaded from
-    /// unchanged files; the new collection, or `None` when nothing changed. It
+    /// unchanged files; the new collection, or `None` when nothing changed. As
+    /// for [`FontCollection::rescan`], a directory or file modified within two
+    /// seconds before a scan, or after it, is checked again when looked at, so
+    /// a rescan can return a new collection even when nothing changed since. It
     /// blocks. Events that come meanwhile wait for the next [`Watcher::read`],
     /// so leave the descriptor out of your event loop until it returns.
     ///

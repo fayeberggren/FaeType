@@ -62,14 +62,6 @@ Open development problems, known limits, and performance gaps for FæType. Entri
 - **Check:** `git show master:docs/design.md | grep '165.000 px'` (true while it finds it)
 - **Found:** 22/12/2026
 
-### #346 — FæType: a look for new fonts can report a change when nothing changed
-- **Severity:** 1/10 (Low — one needless reload, only within seconds of installing a font)
-- **Where:** `src/discovery/mod.rs`, `FontCollection::rescan`
-- **Problem:** its documentation promises `None` when nothing changed. When a font file was written less than two seconds before the first scan, the next `rescan` gives a new collection although nothing changed since. This is on purpose (a later write in the same moment could not be told from the first), but only a comment in `src/discovery/scan.rs` says so.
-- **Fix:** suggested: say it in `rescan`'s documentation, or compare the file read again with what is known and give `None` when it is the same.
-- **Check:** `grep -n -B25 'pub fn rescan' src/discovery/*.rs | grep -i 'second'` (finds nothing while it is undocumented)
-- **Found:** 24/12/2026
-
 ### #350 — FæType: a converted variable font can lie a little farther from the original than its documentation promises
 - **Severity:** 1/10 (Low — about a thousandth of the letter size, which nobody can see; no letter is wrong)
 - **Where:** `src/convert/cubics.rs`, promise in `src/convert.rs`

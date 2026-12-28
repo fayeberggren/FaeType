@@ -1435,6 +1435,32 @@ fn rescans_read_only_added_and_changed_files() {
     assert_eq!(found.family("Delta").len(), 1);
 }
 
+#[test]
+fn rescan_rechecks_files_within_the_two_second_racy_window_until_settled() {
+    let root = TempDir::new("racy-window");
+    root.write(
+        "etc/fonts.conf",
+        conf(&format!(
+            "<dir>{}</dir>",
+            root.path().join("fonts").display()
+        )),
+    );
+    root.write("fonts/a.ttf", font(&spec("Alpha", "abc")));
+    // First scan immediately after writing: within the two-second racy window,
+    // so an immediate rescan re-reads the file and returns a new collection
+    // even though nothing changed.
+    let first = FontCollection::scan(options(root.path()));
+    let racy = first.rescan().unwrap();
+    assert_eq!(racy.report().walk.read, 1);
+    assert_eq!(racy.faces(), first.faces());
+    // Once the directory and file are older than two seconds, one rescan
+    // records their settled timestamps and the next returns `None`.
+    age(&root.path().join("fonts"));
+    let settled = racy.rescan().unwrap();
+    assert_eq!(settled.report().walk.read, 1);
+    assert!(settled.rescan().is_none());
+}
+
 /// Though the files of a list from the cache share their records, and a changed
 /// one has the size and time that it had.
 #[test]

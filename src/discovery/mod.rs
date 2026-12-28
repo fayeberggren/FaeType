@@ -346,9 +346,12 @@ impl FontCollection {
 
     /// Looks at everything again, reading only files added or changed since and
     /// keeping the faces already loaded from unchanged files; `None` when nothing
-    /// changed. O(d + f) stats for d directories and f files, plus reading the
-    /// configuration and new or changed files. A [`Watcher`] looks only where
-    /// something changed.
+    /// changed. A directory or file modified within two seconds before a scan,
+    /// or after it, is checked again on the next rescan because coarse
+    /// timestamps can hide a write in the same moment, so a rescan can return a
+    /// new collection even when nothing changed since. O(d + f) stats for d
+    /// directories and f files, plus reading the configuration and new or
+    /// changed files. A [`Watcher`] looks only where something changed.
     pub fn rescan(&self) -> Option<FontCollection> {
         self.rescan_with(None)
     }
