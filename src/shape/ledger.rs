@@ -119,42 +119,45 @@ impl Ledger {
     }
 }
 
-/// Sets of numbers, a bit each in words of 32, and all of one size: each
-/// different set once, by the order in which they came.
+/// Rows of words, such as sets of numbers with a bit for each: each different one
+/// once, by the order in which they came.
 ///
-/// A ledger has the number of a set by its hash. Of two sets with one hash only
-/// the first is kept.
+/// A ledger has the number of a row by its hash. Of two with one hash only the first
+/// is kept.
 #[derive(Debug)]
 pub(super) struct Sets {
     seed: Seed,
     numbers: Ledger,
-    /// How many words a set has.
-    size: usize,
+    /// Where each begins, and the last one ends.
+    starts: Vec<u32>,
     words: Vec<u32>,
 }
 
 impl Sets {
-    pub fn new(seed: Seed, size: usize) -> Sets {
+    pub fn new(seed: Seed) -> Sets {
         Sets {
             seed,
             numbers: Ledger::new(seed),
-            size,
+            starts: vec![0],
             words: Vec::new(),
         }
     }
 
     /// The bytes that it holds.
     pub fn bytes(&self) -> usize {
-        self.numbers.bytes() + size_of::<u32>() * self.words.capacity()
+        let words = self.starts.capacity() + self.words.capacity();
+        self.numbers.bytes() + size_of::<u32>() * words
     }
 
-    /// Set `number`. O(1).
+    /// Row `number`. O(1).
+    #[inline(always)]
     pub fn get(&self, number: u16) -> &[u32] {
-        &self.words[usize::from(number) * self.size..][..self.size]
+        let place = usize::from(number);
+        &self.words[self.starts[place] as usize..self.starts[place + 1] as usize]
     }
 
     /// Keeps `set`, unless it is there already; its number, or `None` if there
-    /// is no room for it. O(words of a set), as [`Ledger::put`] besides.
+    /// is no room for it. O(words of it), as [`Ledger::put`] besides.
     pub fn keep(&mut self, set: &[u32]) -> Option<u16> {
         let hash = self.hash(set);
         if let Some(number) = self.numbers.get(hash) {
@@ -164,11 +167,14 @@ impl Sets {
         if !self.numbers.put(hash, number.into()) {
             return None;
         }
+        make_room(&mut self.words, set.len());
         self.words.extend_from_slice(set);
+        make_room(&mut self.starts, 1);
+        self.starts.push(self.words.len() as u32);
         Some(number)
     }
 
-    /// The hash of `set`, never 0. O(words of a set).
+    /// The hash of `set`, never 0. O(words of it).
     fn hash(&self, set: &[u32]) -> u32 {
         let mut mix = self.seed.mix();
         for four in set.chunks(4) {
@@ -176,6 +182,14 @@ impl Sets {
             mix.pair(word(0) | word(1) << 32, word(2) | word(3) << 32);
         }
         (mix.finish() as u32).max(1)
+    }
+}
+
+/// Room for as many `more` in `list`, which grows by a quarter at least, so that little of
+/// what is kept stands empty. O(1) for each that is put in, over all of them.
+pub(super) fn make_room<T>(list: &mut Vec<T>, more: usize) {
+    if list.capacity() - list.len() < more {
+        list.reserve_exact(more.max(list.len() / 4));
     }
 }
 
@@ -329,7 +343,7 @@ mod tests {
 
     #[test]
     fn equal_sets_have_one_number() {
-        let mut sets = Sets::new(seed(5), 3);
+        let mut sets = Sets::new(seed(5));
         let set = |n: u16| [n % 200, 7, n % 3].map(u32::from);
         for n in 0..1200 {
             assert_eq!(sets.keep(&set(n)), Some(n % 600));
@@ -337,15 +351,15 @@ mod tests {
         }
         assert_eq!(sets.words.len(), 3 * 600);
         assert!(sets.bytes() >= size_of_val(sets.words.as_slice()) + sets.numbers.bytes());
-        // Without entries there is one set.
-        let mut empty = Sets::new(seed(5), 0);
-        assert_eq!((empty.keep(&[]), empty.keep(&[])), (Some(0), Some(0)));
-        assert_eq!(empty.get(0), []);
+        // Without entries there is one set, and others can be longer.
+        assert_eq!((sets.keep(&[]), sets.keep(&[])), (Some(600), Some(600)));
+        assert_eq!(sets.keep(&[8; 5]), Some(601));
+        assert_eq!((sets.get(600), sets.get(601)), (&[][..], &[8; 5][..]));
     }
 
     #[test]
     fn of_two_sets_with_one_hash_the_first_is_kept() {
-        let mut sets = Sets::new(colliding(), 2);
+        let mut sets = Sets::new(colliding());
         assert_eq!(sets.hash(&[1, 2]), sets.hash(&[3, 0]));
         assert_eq!(sets.keep(&[1, 2]), Some(0));
         assert_eq!(sets.keep(&[3, 0]), None);
@@ -354,7 +368,7 @@ mod tests {
 
     #[test]
     fn no_more_sets_are_kept_than_numbers_there_are() {
-        let mut sets = Sets::new(seed(6), 1);
+        let mut sets = Sets::new(seed(6));
         for n in 0..=65_535 {
             assert_eq!(sets.keep(&[n]), Some(n as u16));
         }

@@ -109,7 +109,7 @@ impl Held {
         let seed = Seed::new();
         let mut held = Held {
             pairs: Ledger::new(seed),
-            sets: Sets::new(seed, 2 * turns.len()),
+            sets: Sets::new(seed),
             idle: Vec::new(),
             fixed: size_of::<Held>()
                 + turns.len() * each

@@ -593,7 +593,7 @@ const NUMBERED: usize = 100;
 fn with_seed(recipe: &Recipe, seed: Seed) -> Box<Held> {
     let mut held = Held::new(recipe, usize::MAX);
     let words = 2 * held.turns.len();
-    (held.pairs, held.sets) = (Ledger::new(seed), Sets::new(seed, words));
+    (held.pairs, held.sets) = (Ledger::new(seed), Sets::new(seed));
     held.number(&vec![0; words]);
     held.into()
 }
