@@ -1145,10 +1145,10 @@ fn face(
             *at = records.push_str(&name);
         }
     }
-    let subfamily = records
-        .str(names_at[3])
-        .or_else(|| records.str(names_at[5]))
-        .or_else(|| records.str(names_at[1]));
+    let subfamily = [names_at[3], names_at[5], names_at[1]]
+        .into_iter()
+        .filter_map(|at| records.str(at))
+        .find(|name| !name.is_empty());
     let style = Style::new(os2.as_ref(), head.mac_style, italic_angle, subfamily, &fvar);
     let mut list = Vec::with_capacity(NAME_ENTRY * family_names.len());
     for name in &family_names {
@@ -1281,39 +1281,58 @@ struct Style {
     axes: Axes,
 }
 
-/// Whether a subfamily name describes an italic or oblique face, by its
-/// ASCII words, split at non-letters and camelCase boundaries. O(length).
+/// Whether a subfamily name describes an italic or oblique face, by its words,
+/// split at non-letters and ASCII camelCase boundaries. A word preceded by a
+/// negation (`non`, `not`, `no`, `un`) is skipped. O(length).
 fn style_name_slope(name: &str) -> (bool, bool) {
-    let bytes = name.as_bytes();
-    let (mut italic, mut oblique) = (false, false);
-    let mut start = 0;
-    while start < bytes.len() {
-        while start < bytes.len() && !bytes[start].is_ascii_alphabetic() {
-            start += 1;
+    let (mut italic, mut oblique, mut negated) = (false, false, false);
+    let mut chars = name.char_indices().peekable();
+    while let Some((start, first)) = chars.next() {
+        if !first.is_alphabetic() {
+            if !matches!(first, '-' | '_' | ' ') {
+                negated = false;
+            }
+            continue;
         }
-        let mut end = start;
-        while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
-            if end > start && bytes[end - 1].is_ascii_lowercase() && bytes[end].is_ascii_uppercase()
-            {
+        let mut prev = first;
+        let mut end = start + first.len_utf8();
+        while let Some(&(at, c)) = chars.peek() {
+            if !c.is_alphabetic() {
                 break;
             }
-            end += 1;
+            let next_lower = name[at + c.len_utf8()..]
+                .chars()
+                .next()
+                .is_some_and(|next| next.is_ascii_lowercase());
+            if c.is_ascii_uppercase() && (prev.is_ascii_lowercase() || next_lower) {
+                break;
+            }
+            chars.next();
+            prev = c;
+            end = at + c.len_utf8();
         }
-        if start < end {
-            let word = &name[start..end];
+        let word = &name[start..end];
+        if ["non", "not", "no", "un"]
+            .iter()
+            .any(|other| word.eq_ignore_ascii_case(other))
+        {
+            negated = true;
+            continue;
+        }
+        if !negated {
             if ["oblique", "slanted", "slant", "inclined", "incline"]
                 .iter()
                 .any(|other| word.eq_ignore_ascii_case(other))
             {
                 oblique = true;
-            } else if ["italic", "italics", "kursiv"]
+            } else if ["italic", "italics", "italique", "kursiv", "corsivo"]
                 .iter()
                 .any(|other| word.eq_ignore_ascii_case(other))
             {
                 italic = true;
             }
         }
-        start = end;
+        negated = false;
     }
     (italic, oblique)
 }

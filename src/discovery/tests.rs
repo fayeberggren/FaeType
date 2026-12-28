@@ -999,6 +999,55 @@ fn reads_italic_and_oblique_from_subfamily_name_when_os2_bits_are_regular() {
         .unwrap();
     assert!(found_italic.path.ends_with("0-italic.ttf"));
     assert_eq!(found_italic.slope, Chosen::Italic(1.0));
+
+    // Edge cases: negation prefixes stay upright, numbered styles stay italic,
+    // acronym camelCase splits, European italic words match, non-ASCII letters
+    // do not split words, and an empty name ID 17 falls back to name ID 2.
+    let edge_root = TempDir::new("style-name-slope-edges");
+    let upright = (Some(Interval::point(0.0)), Some(Interval::point(0.0)));
+    let is_italic = (Some(Interval::point(1.0)), None);
+    let is_oblique = (None, Some(Interval::point(14.0)));
+    let cases = [
+        ("NonItalic", None, upright),
+        ("Non-Italic", None, upright),
+        ("No Slant", None, upright),
+        ("Not Oblique", None, upright),
+        ("UnSlanted", None, upright),
+        ("Éitalic", None, upright),
+        ("No. 2 Italic", None, is_italic),
+        ("VFItalic", None, is_italic),
+        ("OTFOblique", None, is_oblique),
+        ("Gras Italique", None, is_italic),
+        ("Grassetto Corsivo", None, is_italic),
+        ("Italic", Some(""), is_italic),
+    ];
+    let files: Vec<(String, Vec<u8>)> = cases
+        .iter()
+        .enumerate()
+        .map(|(i, &(subfamily, typo, _))| {
+            let names = typo.map_or_else(Vec::new, |t| vec![(17, t.into())]);
+            let spec = Spec {
+                family: "Edge",
+                subfamily,
+                selection: 0x00c0,
+                names,
+                ..Spec::default()
+            };
+            (format!("{i:02}.ttf"), font(&spec))
+        })
+        .collect();
+    let refs: Vec<(&str, Vec<u8>)> = files
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.clone()))
+        .collect();
+    let edge_collection = collection_of(&edge_root, "", &refs);
+    for (face, &(subfamily, typo, expected)) in edge_collection.faces().iter().zip(&cases) {
+        assert_eq!(
+            (face.italic, face.oblique),
+            expected,
+            "subfamily={subfamily:?} typo={typo:?}"
+        );
+    }
 }
 
 /// The test fonts' coverage against what their faces map. O(0x30000 × log
