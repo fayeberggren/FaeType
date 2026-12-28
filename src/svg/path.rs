@@ -139,8 +139,9 @@ impl Shape {
         // The quarters of a basic shape end at its extremes. An arc of a path
         // may have one inside a cubic, which at a sixteenth of a turn strays
         // from the arc by about as little as `f32` points round.
+        let cut = outline.finest().min(2);
         let commands = match self {
-            Shape::Path(_) if !outline.arcs.is_empty() => &outline.cut(outline.finest().min(2)),
+            Shape::Path(_) if !outline.arcs.is_empty() && cut > 0 => &outline.cut(cut),
             _ => &outline.commands,
         };
         Ok(bounds(commands, |p| p))
@@ -204,9 +205,9 @@ impl Outline {
         if self.arcs.is_empty() {
             return 0;
         }
-        let mut excess = self.excess * largest_stretch(transform);
-        let mut halvings = 0;
-        while excess > ARC_TOLERANCE && halvings < self.finest() {
+        let (mut excess, mut halvings, finest) =
+            (self.excess * largest_stretch(transform), 0, self.finest());
+        while excess > ARC_TOLERANCE && halvings < finest {
             excess /= 64.0;
             halvings += 1;
         }
