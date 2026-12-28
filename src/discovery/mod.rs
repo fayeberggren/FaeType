@@ -225,8 +225,10 @@ impl Options {
                 locale: Environment::from_process().locale,
                 ..Environment::default()
             },
+            config: Some(PathBuf::from("/etc/fonts/fonts.conf")),
             cache: Some(PathBuf::from("/var/cache/faetype")),
-            ..Options::new()
+            language: String::new(),
+            map_installed: true,
         }
     }
 }
