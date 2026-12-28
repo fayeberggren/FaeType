@@ -876,18 +876,21 @@ impl Codes<'_> {
         let mut recent = *last;
         let mut input = *from;
         while turns > 0 {
-            if !input.load(39) {
+            // Up to 15 bits for a command, 12 for an insert up to PART, and 24
+            // for a copy; commands with more insert bits break before the copy.
+            if !input.load(51) {
                 break;
             }
             let command = symbol(&mut input, command_tree);
             let lengths = &LENGTHS[command];
-            // Only a command that inserts more than a block has left here may
-            // need more bits than are there.
             let insert = usize::from(lengths.insert) + input.low(lengths.insert_extra.into());
+            if insert > left {
+                break;
+            }
             let copy = usize::from(lengths.copy) + input.low(lengths.copy_extra.into());
             let begin = at + insert;
             let mut end = begin + copy;
-            if insert > left || end > room {
+            if end > room {
                 break;
             }
             if insert > 0 && read_literals(&mut input, modelled, &mut out[..begin], at) < begin {

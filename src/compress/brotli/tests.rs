@@ -434,3 +434,72 @@ fn computes_literal_contexts() {
     assert_eq!(context(2, b'e', b'T'), 58);
     assert_eq!(context(3, 0x80, 0x7f), 4 << 3 | 3);
 }
+
+#[test]
+fn decodes_a_51_bit_command_in_the_fast_loop() {
+    // Command 160 (4 literals, copy 2, explicit distance) has a 1-bit code (0),
+    // and command 687 (insert 2.114 + 12 bits, copy 2.118 + 24 bits, explicit
+    // distance) has a 15-bit code (all ones): 51 bits in all.
+    let cl_code = |symbol: usize| {
+        let rank = if symbol == 17 { 15u8 } else { symbol as u8 - 1 };
+        u32::from(rank.reverse_bits() >> 4)
+    };
+    for pad in 1..=64u32 {
+        let total = 6 * pad + 2114 + 2118 + 6 * 3000;
+        let mut writer = Writer::default();
+        // Window bits 16; not last, four nibbles of MLEN − 1, compressed.
+        writer
+            .bits(0, 1)
+            .bits(0, 1)
+            .bits(0, 2)
+            .bits(total - 1, 16)
+            .bits(0, 1);
+        writer.bits(0, 3).bits(0, 6).bits(0, 2).bits(0, 2);
+        // Literal code: single symbol 'a' (0 bits).
+        writer.bits(1, 2).bits(0, 2).bits(u32::from(b'a'), 8);
+        // Complex command code: code-length symbols 1..=15 and 17 each have
+        // length 4 (code 0b01 in the fixed table), 0 and 16 have length 0.
+        writer.bits(0, 2);
+        for &symbol in &CODE_LENGTH_ORDER {
+            writer.bits(if symbol == 0 || symbol == 16 { 0 } else { 1 }, 2);
+        }
+        // 160 zeros (17+1 -> 4, 17+2 -> 21, 17+5 -> 160), then lengths 1..=15
+        // for 160..=174 (command 160 is 4 literals, copy 2, explicit distance),
+        // then 512 zeros (17+6 -> 9, 17+6 -> 65, 17+5 -> 512), then length 15
+        // for command 687.
+        for extra in [1, 2, 5] {
+            writer.bits(cl_code(17), 4).bits(extra, 3);
+        }
+        for length in 1..=15 {
+            writer.bits(cl_code(length), 4);
+        }
+        for extra in [6, 6, 5] {
+            writer.bits(cl_code(17), 4).bits(extra, 3);
+        }
+        writer.bits(cl_code(15), 4);
+        // Distance code: single symbol 0 (last distance 4, 0 bits).
+        writer.bits(1, 2).bits(0, 2).bits(0, 6);
+        // `pad` 1-bit commands shift the bit buffer to every remaining count.
+        for _ in 0..pad {
+            writer.bits(0, 1);
+        }
+        // Command 687: 15-bit code, 12-bit insert extra (0), 24-bit copy extra (0).
+        writer.bits(0x7fff, 15).bits(0, 12).bits(0, 24);
+        // 3.000 more 1-bit commands to finish the meta-block.
+        for _ in 0..3000 {
+            writer.bits(0, 1);
+        }
+        // Trailing metadata of 32 bytes, then an empty last meta-block.
+        writer
+            .bits(0, 1)
+            .bits(3, 2)
+            .bits(0, 1)
+            .bits(1, 2)
+            .bits(31, 8);
+        writer.whole_bytes(&[0; 32]);
+        writer.bits(1, 1).bits(1, 1);
+        let decoded = brotli(u64::MAX, &writer.bytes, total as usize + 64).unwrap();
+        assert_eq!(decoded.len(), total as usize, "pad {pad}");
+        assert!(decoded.iter().all(|&b| b == b'a'), "pad {pad}");
+    }
+}
