@@ -304,6 +304,28 @@ const GREEN: [u8; 3] = [0, 255, 0];
 const BLUE: [u8; 3] = [0, 0, 255];
 
 #[test]
+fn a_face_can_draw_with_outlines_strikes_or_pictures() {
+    use crate::color::tests::{colr, cpal, svg_table};
+    let can = |outlines, tables| face(8, outlines, tables).can_draw();
+    assert!(can(true, vec![]));
+    // Without outlines, and with some that can't be read.
+    for outlines in [vec![], vec![(b"CFF ", vec![1, 0, 4, 4])]] {
+        let with = |more: Vec<_>| can(false, [outlines.clone(), more].concat());
+        assert!(!with(vec![]));
+        let strike = || vec![(20, 32, vec![variable(1, 17, vec![(1, vec![0; 9])])])];
+        let (cblc, cbdt) = strikes(3, strike());
+        assert!(!with(vec![(b"CBLC", cblc.clone())]));
+        assert!(with(vec![(b"CBLC", cblc), (b"CBDT", cbdt)]));
+        let (eblc, ebdt) = strikes(2, strike());
+        assert!(with(vec![(b"EBLC", eblc), (b"EBDT", ebdt)]));
+        assert!(with(vec![(b"SVG ", svg_table(&[(1, 1, b"<svg/>")]))]));
+        // It fills outlines.
+        let table = colr(&[], &[], &[], &[(1, 0, 1)], &[(2, 0)]);
+        assert!(!with(vec![(b"COLR", table), (b"CPAL", cpal())]));
+    }
+}
+
+#[test]
 fn chooses_the_nearest_strike_at_or_above_the_size_else_the_largest() {
     let small_red = solid(2, 2, RED);
     let large_green = solid(4, 4, GREEN);

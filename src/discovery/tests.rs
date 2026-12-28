@@ -336,6 +336,12 @@ fn font(spec: &Spec) -> Vec<u8> {
     }
     if let Some(cff) = &spec.broken {
         tables.push((b"CFF ", cff.clone()));
+    } else if spec.glyphs.is_empty() {
+        // A strike of 1 px, so that it has something to draw.
+        let mut strikes = vec![0; 56];
+        (strikes[1], strikes[7]) = (2, 1);
+        strikes[52..].fill(1);
+        tables.extend([(b"EBDT", vec![0, 2, 0, 0]), (b"EBLC", strikes)]);
     }
     if !spec.glyphs.is_empty() {
         let (glyf, loca, _) = glyf::tables(&spec.glyphs);

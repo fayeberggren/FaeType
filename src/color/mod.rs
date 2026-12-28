@@ -103,7 +103,13 @@ pub fn render(
 /// (`CBDT` with `CBLC`, or `sbix`), each that parses. O(t + r) for t
 /// tables and r `SVG ` records.
 pub fn has_color(face: &Face) -> bool {
-    colr::has_table(face) || svg_table(face).is_some() || bitmap::has_color_strikes(face)
+    colr::has_table(face) || has_pictures(face)
+}
+
+/// Whether `face` has colour glyphs that need no outlines, as [`has_color`] counts
+/// them: all but those of `COLR`, which fills outlines. O(t + r) likewise.
+pub fn has_pictures(face: &Face) -> bool {
+    svg_table(face).is_some() || bitmap::has_color_strikes(face)
 }
 
 /// Whether `glyph` of `face` has a colour presentation: a `COLR` base

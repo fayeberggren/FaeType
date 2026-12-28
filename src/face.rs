@@ -666,19 +666,26 @@ impl Face {
         Some((cff.as_deref()?, table))
     }
 
-    /// Whether it can draw: `false` if its outlines stand in a CFF table of which no
-    /// glyph can be read. [`Face::parse`] accepts such a face, as it leaves that table
-    /// to the first glyph, and the face then draws nothing. So ask this of a font that
-    /// someone else chose, such as a file that is dropped on your window, before you
-    /// use it. Discovery never gives you such a face.
+    /// Whether it has something to draw: outlines, the strikes of a bitmap font, or
+    /// colour pictures. [`Face::parse`] also accepts a face with none of them, and one
+    /// with a CFF table of which no glyph can be read, as it leaves that table to the
+    /// first glyph. Such a face draws nothing. So ask this of a font that someone else
+    /// chose, such as a file that is dropped on your window, before you use it.
+    /// Discovery never gives you such a face.
     ///
-    /// O(b) for the b bytes of the table's directories on the first call, and then
-    /// O(f) for the f fonts within the table up to the first that can be read.
+    /// O(1) with `glyf`. A CFF table takes O(b) for the b bytes of its directories on the
+    /// first call, and then O(f) for the f fonts within it up to the first that can be
+    /// read. Without outlines, O(t + r + s) for t tables, r `SVG ` records and s strikes.
     pub fn can_draw(&self) -> bool {
-        let mut fonts = self.charstrings().into_iter().flat_map(|(cff, table)| {
-            (0..cff.fonts()).map(move |font| cff.private(table, font).is_ok())
-        });
-        !matches!(self.outlines, Outlines::Cff { .. }) || fonts.any(|read| read)
+        let has_outlines = match &self.outlines {
+            Outlines::Glyf { .. } => true,
+            _ => self.charstrings().is_some_and(|(cff, table)| {
+                (0..cff.fonts()).any(|font| cff.private(table, font).is_ok())
+            }),
+        };
+        has_outlines
+            || crate::color::has_pictures(self)
+            || crate::bitmap::coverage_sizes(self).contains(&true)
     }
 
     /// The item variation store of its CFF table, `None` without a valid one.
