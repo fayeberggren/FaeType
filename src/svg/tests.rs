@@ -2322,7 +2322,7 @@ fn draws_turned_filtered_elements_past_the_work_from_fewer_pixels() {
 #[test]
 fn a_picture_past_the_work_never_lacks_its_turned_filtered_elements() {
     // The offsets take 2,00 × 10⁷ of the 2,04 × 10⁷ pixel operations that the
-    // picture may take, and each turned rect at least 1,2 × 10⁵.
+    // picture may take, and each turned rect at least 1,0 × 10⁵.
     let drawn = |turned: usize| {
         let offsets = "<feOffset/>".repeat(960);
         let turned = r##"<rect width="100" height="100" fill="red"
@@ -2335,8 +2335,8 @@ fn a_picture_past_the_work_never_lacks_its_turned_filtered_elements() {
         ));
         try_draw(&svg, 100, 100)
     };
-    assert_eq!(at(&drawn(2).unwrap(), 50, 50), [255, 0, 0, 255]);
-    let refused = drawn(3).map(|_| ());
+    assert_eq!(at(&drawn(3).unwrap(), 50, 50), [255, 0, 0, 255]);
+    let refused = drawn(4).map(|_| ());
     assert_eq!(refused, Err(Error::Paint(crate::paint::Error::Work)));
 }
 
