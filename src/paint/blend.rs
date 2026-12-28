@@ -168,9 +168,7 @@ pub(super) fn composite(mode: Mode, s: &Block, d: &Block) -> Block {
 /// One number of each of eight pixels.
 type Eight = [f32; LANES];
 
-/// The blend function B(Cb, Cs) of `mode` on unpremultiplied colours. Only
-/// functions stand here, as compilers leave closures that large out of the
-/// kernels' code. O(1).
+/// The blend function B(Cb, Cs) of `mode` on unpremultiplied colours. O(1).
 #[inline(always)]
 fn mix(mode: Mode, b: [Eight; 3], s: [Eight; 3]) -> [Eight; 3] {
     match mode {
@@ -205,8 +203,7 @@ fn straight(block: &Block) -> [Eight; 3] {
     })
 }
 
-/// What `f` gives of each component of each pixel. Written out, as compilers
-/// call a closure that is used three times. O(1).
+/// What `f` gives of each component of each pixel. O(1).
 #[inline(always)]
 fn each(f: impl Fn(usize, usize) -> f32) -> [Eight; 3] {
     [lanes(|i| f(0, i)), lanes(|i| f(1, i)), lanes(|i| f(2, i))]
