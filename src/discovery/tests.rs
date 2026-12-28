@@ -889,6 +889,118 @@ fn records_names_styles_scripts_colors_and_collections() {
     assert_eq!(face.glyph('b'), Some(2));
 }
 
+#[test]
+fn reads_italic_and_oblique_from_subfamily_name_when_os2_bits_are_regular() {
+    let root = TempDir::new("style-name-slope");
+    // Mirrors RedHatText-Italic.otf and RedHatText-LightItalic.otf:
+    // `fsSelection` sets REGULAR + USE_TYPO_METRICS (0x00C0), name ID 2 is
+    // "Regular", and only name ID 17 names the italic style.
+    let italic_regular_bits = Spec {
+        family: "Red Hat Text Italic",
+        subfamily: "Regular",
+        typographic: Some("Red Hat Text"),
+        weight: 400,
+        selection: 0x00c0,
+        italic_angle: -12,
+        names: vec![(17, "Italic".into())],
+        ..Spec::default()
+    };
+    let light_italic = Spec {
+        family: "Red Hat Text Light Italic",
+        subfamily: "Regular",
+        typographic: Some("Red Hat Text"),
+        weight: 300,
+        selection: 0x00c0,
+        italic_angle: -12,
+        names: vec![(17, "Light Italic".into())],
+        ..Spec::default()
+    };
+    let regular = Spec {
+        family: "Red Hat Text",
+        subfamily: "Regular",
+        typographic: Some("Red Hat Text"),
+        weight: 400,
+        selection: 0x00c0,
+        ..Spec::default()
+    };
+    let camel_oblique = Spec {
+        family: "Camel",
+        subfamily: "BoldOblique",
+        weight: 700,
+        selection: 0x00c0,
+        italic_angle: -10,
+        ..Spec::default()
+    };
+    // An upright script font with a non-zero `post` angle stays upright, and
+    // words containing "it" or "slant" as substrings do not match.
+    let slanted_regular = Spec {
+        family: "Script",
+        subfamily: "Regular",
+        selection: 0x00c0,
+        italic_angle: -15,
+        ..Spec::default()
+    };
+    let false_friends = Spec {
+        family: "Friends",
+        subfamily: "Light White Title Unslanted",
+        selection: 0x00c0,
+        ..Spec::default()
+    };
+    let collection = collection_of(
+        &root,
+        "",
+        &[
+            ("0-italic.ttf", font(&italic_regular_bits)),
+            ("1-light-italic.ttf", font(&light_italic)),
+            ("2-regular.ttf", font(&regular)),
+            ("3-oblique.ttf", font(&camel_oblique)),
+            ("4-script.ttf", font(&slanted_regular)),
+            ("5-friends.ttf", font(&false_friends)),
+        ],
+    );
+    let faces = collection.faces();
+    assert_eq!(
+        (faces[0].italic, faces[0].oblique),
+        (Some(Interval::point(1.0)), None)
+    );
+    assert_eq!(
+        (faces[1].italic, faces[1].oblique),
+        (Some(Interval::point(1.0)), None)
+    );
+    assert_eq!(
+        (faces[2].italic, faces[2].oblique),
+        (Some(Interval::point(0.0)), Some(Interval::point(0.0)))
+    );
+    assert_eq!(
+        (faces[3].italic, faces[3].oblique),
+        (None, Some(Interval::point(10.0)))
+    );
+    assert_eq!(
+        (faces[4].italic, faces[4].oblique),
+        (Some(Interval::point(0.0)), Some(Interval::point(0.0)))
+    );
+    assert_eq!(
+        (faces[5].italic, faces[5].oblique),
+        (Some(Interval::point(0.0)), Some(Interval::point(0.0)))
+    );
+    // Asking for upright weight 400 selects Regular even though Italic comes
+    // first in walk order.
+    let found = collection
+        .match_face(&Query::family("Red Hat Text"))
+        .unwrap();
+    assert!(found.path.ends_with("2-regular.ttf"));
+    assert_eq!(found.slope, Chosen::Oblique(0.0));
+    let found_italic = collection
+        .match_face(&Query {
+            families: vec!["Red Hat Text".into()],
+            slope: Slope::Italic,
+            ..Query::default()
+        })
+        .unwrap();
+    assert!(found_italic.path.ends_with("0-italic.ttf"));
+    assert_eq!(found_italic.slope, Chosen::Italic(1.0));
+}
+
 /// The test fonts' coverage against what their faces map. O(0x30000 × log
 /// s) per face.
 #[test]

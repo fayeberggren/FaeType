@@ -1668,7 +1668,8 @@ faces without opening them:
 - its path, its index in the file, and the file's size and modification time
   (mtime);
 - its family and subfamily (name IDs 1, 2, 16, 17, 21, 22);
-- its weight, width, and slope (`OS/2`, and `fvar`'s axes and named instances);
+- its weight, width, and slope (`OS/2`, `head`, the subfamily name when those
+  leave a face upright, and `fvar`'s axes and named instances);
 - its colour formats;
 - the OpenType script tags that its `GSUB` and `GPOS` list, and whether it has
   only Apple's `morx`;

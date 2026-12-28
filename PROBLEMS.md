@@ -44,14 +44,6 @@ Open development problems, known limits, and performance gaps for FæType. Entri
 - **Check:** `RIVALS_ROUNDS=0 $RIVALS_DIR/run.sh "" 'fonts-fallback-4000'`, whose `agree` line says how many answers differ (24 of 61 now)
 - **Found:** 24/12/2026
 
-### #347 — FæType: plain Red Hat Text comes out italic, as the fonts' style bits are wrong
-- **Severity:** 3/10 (Low — only fonts with this mistake in their data, but Arch's `redhat-fonts` has it)
-- **Where:** `src/discovery/record.rs`, `Style::new`
-- **Problem:** FæType reads whether a face is italic only from `fsSelection`, or from `macStyle` where a font has no `OS/2` table. `RedHatText-Italic.otf` and `RedHatText-LightItalic.otf` say "regular" there, and only their style name and an italic angle of −12° in `post` tell the truth. Asked for Red Hat Text upright at weight 400 among 300 of this machine's fonts, FæType gives `RedHatText-Italic.otf`, and at weight 100 `RedHatText-LightItalic.otf`. Fontconfig gives `RedHatText-Regular.otf` and the upright variable font.
-- **Fix:** suggested: count a face as italic too when its style name says so (name ID 17, else 2), as Fontconfig's answers show, or when `post`'s angle is not 0.
-- **Check:** `RIVALS_ROUNDS=0 $RIVALS_DIR/run.sh "" 'fonts-match-300'`, whose `agree` line for Fontconfig counts 5 differences now, this one among them
-- **Found:** 24/12/2026
-
 ### #118 — FæType: curves take more points than they need, and two operations lie near their budget ceilings
 - **Severity:** 2/10 (Low)
 - **Where:** `src/flatten.rs` (`Pieces::new`), `tests/data/budgets.txt`

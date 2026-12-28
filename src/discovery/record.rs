@@ -1130,7 +1130,6 @@ fn face(
     if tables.has(b"sbix") {
         color.0 |= ColorFormats::SBIX;
     }
-    let style = Style::new(os2.as_ref(), head.mac_style, italic_angle, &fvar);
     // The names, and each family name as the name of the same string.
     let mut names_at = [Str::NONE; 6];
     let ids = [
@@ -1146,6 +1145,11 @@ fn face(
             *at = records.push_str(&name);
         }
     }
+    let subfamily = records
+        .str(names_at[3])
+        .or_else(|| records.str(names_at[5]))
+        .or_else(|| records.str(names_at[1]));
+    let style = Style::new(os2.as_ref(), head.mac_style, italic_angle, subfamily, &fvar);
     let mut list = Vec::with_capacity(NAME_ENTRY * family_names.len());
     for name in &family_names {
         let same = names_at
@@ -1277,19 +1281,63 @@ struct Style {
     axes: Axes,
 }
 
+/// Whether a subfamily name describes an italic or oblique face, by its
+/// ASCII words, split at non-letters and camelCase boundaries. O(length).
+fn style_name_slope(name: &str) -> (bool, bool) {
+    let bytes = name.as_bytes();
+    let (mut italic, mut oblique) = (false, false);
+    let mut start = 0;
+    while start < bytes.len() {
+        while start < bytes.len() && !bytes[start].is_ascii_alphabetic() {
+            start += 1;
+        }
+        let mut end = start;
+        while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+            if end > start && bytes[end - 1].is_ascii_lowercase() && bytes[end].is_ascii_uppercase()
+            {
+                break;
+            }
+            end += 1;
+        }
+        if start < end {
+            let word = &name[start..end];
+            if ["oblique", "slanted", "slant", "inclined", "incline"]
+                .iter()
+                .any(|other| word.eq_ignore_ascii_case(other))
+            {
+                oblique = true;
+            } else if ["italic", "italics", "kursiv"]
+                .iter()
+                .any(|other| word.eq_ignore_ascii_case(other))
+            {
+                italic = true;
+            }
+        }
+        start = end;
+    }
+    (italic, oblique)
+}
+
 impl Style {
     /// From `OS/2`'s weight and width classes and `fsSelection`, else
-    /// `head`'s `macStyle`, then `fvar`'s `wght`, `wdth`, `slnt`, and
-    /// `ital` axes, whose ranges replace them. An oblique face (`OBLIQUE`
-    /// bit) leans by `post`'s negated italic angle, else 14°, CSS's
-    /// `oblique`. O(a) for a axes.
-    fn new(os2: Option<&Os2>, mac_style: u16, italic_angle: f32, fvar: &Fvar) -> Style {
+    /// `head`'s `macStyle`, then `subfamily` (name ID 17, else 22, else 2)
+    /// when both leave a face upright, then `fvar`'s `wght`, `wdth`, `slnt`,
+    /// and `ital` axes, whose ranges replace them. An oblique face leans by
+    /// `post`'s negated italic angle, else 14°, CSS's `oblique`. O(a + l)
+    /// for a axes and a subfamily name of l bytes.
+    fn new(
+        os2: Option<&Os2>,
+        mac_style: u16,
+        italic_angle: f32,
+        subfamily: Option<&str>,
+        fvar: &Fvar,
+    ) -> Style {
         let weight = os2
             .map(|os2| os2.weight)
             .filter(|&weight| WEIGHT_RANGE.contains(f32::from(weight)))
             .map_or(if mac_style & 1 != 0 { 700.0 } else { 400.0 }, f32::from);
         let width = os2.and_then(|os2| width_class(os2.width)).unwrap_or(100.0);
-        let (italic, oblique, bold) = match os2 {
+        let (mut italic, mut oblique, bold) = match os2 {
             Some(os2) => (
                 os2.selection & Os2::ITALIC != 0,
                 os2.selection & (1 << 9) != 0,
@@ -1297,6 +1345,14 @@ impl Style {
             ),
             None => (mac_style & 2 != 0, false, mac_style & 1 != 0),
         };
+        if !italic && !oblique {
+            italic = mac_style & 2 != 0;
+            if !italic {
+                if let Some(name) = subfamily {
+                    (italic, oblique) = style_name_slope(name);
+                }
+            }
+        }
         let angle = if italic_angle != 0.0 {
             OBLIQUE_RANGE.clamp(-italic_angle)
         } else {

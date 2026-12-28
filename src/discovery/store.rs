@@ -27,7 +27,7 @@ use super::{Environment, Options, config, watch};
 
 /// The format of the files, in their names and headers; a change to what one
 /// holds, or to what makes it, increments it.
-pub(super) const FORMAT: u32 = 14;
+pub(super) const FORMAT: u32 = 15;
 
 const MAGIC: &[u8; 4] = b"FTfi";
 
