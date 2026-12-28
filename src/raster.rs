@@ -536,7 +536,7 @@ impl RasterBatch {
             coverage: sequence.words,
             sequence: number,
         };
-        if width != 0 && height != 0 {
+        if bytes != 0 {
             self.rows += height;
             sequence.cells += width * height;
             sequence.words += job.out_stride() * height;
@@ -553,8 +553,8 @@ impl RasterBatch {
 /// The bytes of scratch a `width` × `height` job takes: its cells and padded
 /// coverage words, 4 bytes each, or `None` if that overflows `u64`. O(1).
 fn job_bytes(width: u32, height: u32) -> Option<u64> {
-    let words = u64::from(width).checked_add(u64::from(width.div_ceil(4)))?;
-    words.checked_mul(u64::from(height))?.checked_mul(4)
+    let words = u64::from(width) + u64::from(width.div_ceil(4));
+    (4 * words).checked_mul(u64::from(height))
 }
 
 /// Where a batch's tables start among the words the kernels read.

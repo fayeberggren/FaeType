@@ -28,8 +28,8 @@ mod device;
 mod vulkan;
 
 /// The most instructions the interpreter may run for a batch that a device
-/// takes too: nearly twice the corpus's heaviest batch, the two-sequence
-/// one's 143.311.380.
+/// takes too: over twice the corpus's heaviest batch, the two-sequence
+/// one's 132.425.897.
 const MAX_INSTRUCTIONS: u64 = 1 << 28;
 
 /// The most workgroups of one dispatch a device takes, 8.192 invocations: the
@@ -73,6 +73,17 @@ fn emits_coverage_kernels_that_spirv_val_accepts() {
     ] {
         let words = kernel.spirv();
         validates(name, &words);
+        // Neither kernel may emit `OpSDiv` (135) or `OpSRem` (138).
+        let mut at = 5;
+        while at < words.len() {
+            let word = words[at];
+            let opcode = word & 0xffff;
+            assert!(
+                opcode != 135 && opcode != 138,
+                "{name} emitted signed division/remainder opcode {opcode}"
+            );
+            at += (word >> 16) as usize;
+        }
         eprintln!("{name}: {} SPIR-V words", number(words.len()));
         assert_eq!(words, kernel.spirv());
     }

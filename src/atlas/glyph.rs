@@ -14,7 +14,8 @@
 //! nothing, and an outline that is refused or covers nothing are
 //! remembered by their coverage key, so neither is attempted again while
 //! the cache remembers it. An outline that only the CPU draws
-//! ([`crate::raster::Shape::is_large`]) gives pixels, as a strike does.
+//! ([`crate::raster::Shape::is_large`] or with points outside its raster)
+//! gives pixels, as a strike does.
 //! What fits no entry, or no page this frame, is drawn without one:
 //! coverage as sparse strips each frame, pixels as an image of their own,
 //! kept beside the pages within their budget ([`super::images`]) and found
