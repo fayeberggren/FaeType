@@ -3,7 +3,7 @@
 
 use std::mem;
 
-use super::{Advances, FaceInstance, Outlines, Scratch, round, var};
+use super::{Advances, FaceInstance, Scratch, round, var};
 
 impl FaceInstance {
     /// How far a vertical line goes on below `glyph`, in font units: `vmtx`'s
@@ -96,10 +96,12 @@ impl FaceInstance {
             return self.line()[1];
         }
         let vmtx = face.vmtx();
-        if vmtx.is_some() && matches!(face.outlines, Outlines::Glyf { .. }) {
-            return match self.phantoms(glyph, scratch) {
-                Some(Ok([_, _, top, _])) => round(top[1]),
-                _ => f32::from(face.head.units_per_em),
+        if vmtx.is_some()
+            && let Some(phantoms) = self.phantoms(glyph, scratch)
+        {
+            return match phantoms {
+                Ok([_, _, top, _]) => round(top[1]),
+                Err(_) => f32::from(face.head.units_per_em),
             };
         }
         let Some(ink) = self.extents(glyph, scratch) else {

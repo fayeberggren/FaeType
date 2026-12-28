@@ -12,9 +12,17 @@ pub mod cff;
 pub mod glyf;
 pub mod variation;
 
-use super::flatten::Flattener;
+use std::ops::Range;
+use std::sync::OnceLock;
+
+use super::flatten::{Flattener, Polygons};
 use super::raster::UNIT;
-use super::tables::{Error, Result, Tag};
+use super::tables::cff::{Cff, Cids, HintValues};
+use super::tables::glyf::Loca;
+use super::tables::gvar::Gvar;
+use super::tables::metrics::{Head, Header, Metrics};
+use super::tables::var::Store;
+use super::tables::{Error, Font, Result, Tag};
 
 /// The most decoder work one outline load may spend, as [`Work`] counts
 /// it: 3 × 2²¹, 1,94 times the 3.247.831 of the heaviest load found in
@@ -257,7 +265,7 @@ impl<'a> Pen<'a> {
 /// Destination for decoded outline commands (`glyf`, `CFF `, `CFF2`): either a
 /// [`Pen`] (or `glyf`'s pre-reserved command slots) recording [`Command`]s, or
 /// a [`FlattenPen`] streaming mapped points straight into
-/// [`Polygons`](super::flatten::Polygons).
+/// [`Polygons`].
 pub(crate) trait Sink {
     /// Midpoint of `(ax, ay)` and `(bx, by)` in font units; identity-kept
     /// command slots add `+ 0.0` to match [`Mapping::map`]'s canonical zero.
@@ -601,6 +609,410 @@ impl Hints {
 
 /// An axis tag and a user coordinate on it.
 pub type Setting = (Tag, f32);
+
+/// Buffers reused across `glyf`, CFF, and CFF2 outline loads.
+#[derive(Debug, Default)]
+pub(crate) struct Scratch {
+    glyf: glyf::Scratch,
+    cff: cff::Scratch,
+    pub(crate) hints: Hints,
+}
+
+/// Where an outline is read in a face's variation space, away from the
+/// default location: its normalised coordinates and the lazily computed
+/// region scalars of `gvar` and `CFF2`.
+#[derive(Default)]
+pub(crate) struct At {
+    pub(crate) coords: Vec<i32>,
+    gvar: OnceLock<Vec<f32>>,
+    cff2: OnceLock<Vec<f32>>,
+}
+
+impl At {
+    pub(crate) fn new(coords: Vec<i32>) -> At {
+        At {
+            coords,
+            ..Default::default()
+        }
+    }
+
+    /// Computes and caches `gvar`'s shared-tuple scalars. O(r × a) for r
+    /// shared tuples and a axes.
+    #[cold]
+    fn init_gvar(&self, gvar: Gvar<'_>) -> &[f32] {
+        self.gvar.get_or_init(|| gvar.scalars(&self.coords))
+    }
+
+    /// Computes and caches `CFF2`'s region scalars. O(r × a) for r regions
+    /// and a axes.
+    #[cold]
+    fn init_cff2(&self, store: Store<'_>) -> &[f32] {
+        self.cff2.get_or_init(|| store.scalars(&self.coords))
+    }
+}
+
+/// Parses and caches a face's CFF table on first use, logging a malformed one.
+/// O(as for [`Cff::parse`]).
+#[cold]
+fn parse_cff<'a>(
+    read: &'a OnceLock<Option<Box<Cff>>>,
+    table: &[u8],
+    second: bool,
+    id: u64,
+) -> &'a Option<Box<Cff>> {
+    read.get_or_init(|| match Cff::parse(table, second) {
+        Ok(cff) => Some(Box::new(cff)),
+        Err(error) => {
+            crate::log::line(format_args!("face {id} has no outlines: {error}"));
+            None
+        }
+    })
+}
+
+/// How a face's glyphs are stored: `glyf` with `loca`, `CFF `, `CFF2`, or
+/// none (a bitmap-only face, whose glyphs draw nothing here).
+pub(crate) struct Outlines {
+    units_per_em: u16,
+    kind: Kind,
+}
+
+struct Glyf {
+    glyf: Range<usize>,
+    loca: Range<usize>,
+    hmtx: Range<usize>,
+    long_loca: bool,
+    glyph_count: u16,
+    hhea_metrics: u16,
+    vertical: (i16, i16),
+}
+
+impl Glyf {
+    /// Checked `loca` table slice. O(1).
+    #[inline(always)]
+    fn loca<'a>(&self, data: &'a [u8]) -> Loca<'a> {
+        Loca::checked(&data[self.loca.clone()], self.long_loca, self.glyph_count)
+    }
+}
+
+enum Kind {
+    Glyf(Glyf),
+    /// In a table of `CFF ` or, for the `second` version, `CFF2`.
+    Cff {
+        table: Range<usize>,
+        id: u64,
+        second: bool,
+        /// Its structure, `None` for a malformed one, read for the first glyph.
+        read: OnceLock<Option<Box<Cff>>>,
+    },
+    None,
+}
+
+impl Outlines {
+    /// Finds `font`'s outline tables (`glyf` and `loca`, `CFF2`, or `CFF `),
+    /// clamping `*glyph_count` to what `loca` has room for and checking `loca`.
+    /// O(t + g) for t tables and g glyphs' `loca` entries.
+    pub(crate) fn open(
+        font: &Font,
+        id: u64,
+        head: &Head,
+        hhea: &Header,
+        hmtx: Range<usize>,
+        glyph_count: &mut u16,
+    ) -> Result<Outlines> {
+        let glyf = font
+            .place(Tag::new(b"glyf"))
+            .zip(font.place(Tag::new(b"loca")));
+        let cff = |tag, second| Some((font.place(Tag::new(tag))?, second));
+        let kind = if let Some((glyf, loca)) = glyf {
+            // A subset may count glyphs that its `loca` has no place for.
+            let room = Loca::room(loca.len(), head.long_loca);
+            *glyph_count = (*glyph_count).min(room.try_into().unwrap_or(u16::MAX));
+            Loca::new(&font.data()[loca.clone()], head.long_loca, *glyph_count)?;
+            Kind::Glyf(Glyf {
+                glyf,
+                loca,
+                hmtx,
+                long_loca: head.long_loca,
+                glyph_count: *glyph_count,
+                hhea_metrics: hhea.metrics,
+                vertical: (hhea.ascender, hhea.descender),
+            })
+        } else if let Some((table, second)) = cff(b"CFF2", true).or_else(|| cff(b"CFF ", false)) {
+            Kind::Cff {
+                table,
+                id,
+                second,
+                read: OnceLock::new(),
+            }
+        } else {
+            Kind::None
+        };
+        Ok(Outlines {
+            units_per_em: head.units_per_em,
+            kind,
+        })
+    }
+
+    /// Whether the outlines are stored in `glyf`. O(1).
+    pub(crate) fn is_glyf(&self) -> bool {
+        matches!(self.kind, Kind::Glyf(_))
+    }
+
+    /// The structure of its CFF table of either version, and the table. A
+    /// malformed one is logged once and yields `None`. O(as for [`Cff::parse`])
+    /// on the first call, then O(1).
+    #[inline(always)]
+    fn charstrings<'a>(&'a self, data: &'a [u8]) -> Option<(&'a Cff, &'a [u8])> {
+        let Kind::Cff {
+            table,
+            id,
+            second,
+            read,
+        } = &self.kind
+        else {
+            return None;
+        };
+        let table = &data[table.clone()];
+        let cff = match read.get() {
+            Some(cff) => cff,
+            None => parse_cff(read, table, *second, *id),
+        };
+        Some((cff.as_deref()?, table))
+    }
+
+    /// The structure of `CFF ` (not `CFF2`) and its bytes. O(1) after the
+    /// first call.
+    fn cff<'a>(&'a self, data: &'a [u8]) -> Option<(&'a Cff, &'a [u8])> {
+        match self.kind {
+            Kind::Cff { second: false, .. } => self.charstrings(data),
+            _ => None,
+        }
+    }
+
+    /// Builds a `glyf` source from the face's tables and lazily computed `gvar`
+    /// scalars. O(r × a) once when varied for r shared tuples and a axes, else O(1).
+    #[inline(always)]
+    fn glyf_source<'a>(
+        &self,
+        data: &'a [u8],
+        at: Option<&'a At>,
+        vmtx: impl FnOnce(&'a [u8]) -> Option<Metrics<'a>>,
+        gvar: impl FnOnce(&'a [u8]) -> Option<Gvar<'a>>,
+    ) -> Option<glyf::Source<'a>> {
+        let Kind::Glyf(g) = &self.kind else {
+            return None;
+        };
+        Some(glyf::Source {
+            glyf: &data[g.glyf.clone()],
+            loca: g.loca(data),
+            hmtx: Metrics::checked(&data[g.hmtx.clone()], g.hhea_metrics),
+            vmtx: vmtx(data),
+            vertical: g.vertical,
+            gvar: at.and_then(|at| {
+                let table = gvar(data)?;
+                let scalars = match at.gvar.get() {
+                    Some(scalars) => scalars,
+                    None => at.init_gvar(table),
+                };
+                Some(table.at(scalars))
+            }),
+        })
+    }
+
+    /// The charstrings source and lazily computed `CFF2` region scalars.
+    /// O(r × a) once when varied for r regions and a axes, else O(1) after
+    /// the first parse.
+    #[inline(always)]
+    fn cff_source<'a>(&'a self, data: &'a [u8], at: Option<&'a At>) -> Option<cff::Source<'a>> {
+        let (cff, data) = self.charstrings(data)?;
+        let store = cff
+            .variation_store(data)
+            .and_then(|store| Store::new(store).ok());
+        let scalars = match (store, at) {
+            (Some(store), Some(at)) => match at.cff2.get() {
+                Some(scalars) => scalars,
+                None => at.init_cff2(store),
+            },
+            _ => &[],
+        };
+        Some(cff::Source {
+            data,
+            cff,
+            store,
+            scalars,
+        })
+    }
+
+    /// Whether the face has readable outlines of any format, without checking
+    /// its CFF Private DICTs. O(1) after the first CFF parse.
+    pub(crate) fn present(&self, data: &[u8]) -> bool {
+        self.is_glyf() || self.charstrings(data).is_some()
+    }
+
+    /// Whether the face has drawable outlines: any `glyf` table, or a CFF
+    /// table with at least one readable font Private DICT. O(1) with `glyf`,
+    /// else O(b + f) on the first call for b bytes of directories and f fonts.
+    pub(crate) fn can_draw(&self, data: &[u8]) -> bool {
+        self.is_glyf()
+            || self.charstrings(data).is_some_and(|(cff, table)| {
+                (0..cff.fonts()).any(|font| cff.private(table, font).is_ok())
+            })
+    }
+
+    /// The glyph names of a name-keyed `CFF ` font's charset, `None` for any
+    /// other face. O(g + b) for g glyphs and names of b bytes together.
+    pub(crate) fn glyph_names<'a>(&'a self, data: &'a [u8]) -> Option<Vec<&'a [u8]>> {
+        self.cff(data).and_then(|(c, t)| c.glyph_names(t))
+    }
+
+    /// The built-in encoding of a name-keyed `CFF ` font, `None` for any
+    /// other face. O(g) for g glyphs.
+    pub(crate) fn encoding(&self, data: &[u8]) -> Option<[u16; 256]> {
+        self.cff(data).and_then(|(c, t)| c.encoding(t))
+    }
+
+    /// The glyphs of a CID-keyed `CFF ` font by CID, `None` for any other
+    /// face. O(g + m) for g glyphs and the largest CID, m.
+    pub(crate) fn cids(&self, data: &[u8]) -> Option<Cids> {
+        self.cff(data).and_then(|(c, t)| c.cids(t))
+    }
+
+    /// The CFF font index of `glyph`, restricted to `CFF ` (not `CFF2`) when
+    /// `cff1` is set. O(log r) for r FDSelect ranges.
+    pub(crate) fn font(&self, data: &[u8], glyph: u16, cff1: bool) -> Option<usize> {
+        let (cff, table) = if cff1 {
+            self.cff(data)
+        } else {
+            self.charstrings(data)
+        }?;
+        Some(cff.font(table, glyph).unwrap_or(0))
+    }
+
+    /// Whether a `glyf` face's glyphs make sense only once their bytecode has
+    /// run. O(g + c) for g glyphs of c component records.
+    pub(crate) fn needs_bytecode(&self, data: &[u8]) -> bool {
+        let Kind::Glyf(g) = &self.kind else {
+            return false;
+        };
+        let (glyf, loca) = (&data[g.glyf.clone()], g.loca(data));
+        glyf::face_needs_bytecode(self.units_per_em, glyf, &loca, g.glyph_count)
+    }
+
+    /// For a `glyf` glyph, `Some(result)` with its header bounds (`None` for
+    /// an empty glyph, `Err` for a malformed one); `None` for any other
+    /// format. O(1).
+    pub(crate) fn header_bounds(
+        &self,
+        data: &[u8],
+        glyph: u16,
+    ) -> Option<Result<Option<[i16; 4]>>> {
+        let Kind::Glyf(g) = &self.kind else {
+            return None;
+        };
+        let (glyf, loca) = (&data[g.glyf.clone()], g.loca(data));
+        Some(super::tables::glyf::glyph(glyf, &loca, glyph).map(|h| h.map(|h| h.bounds)))
+    }
+
+    /// Calls `build` with each font's CFF alignment-zone values at `at`, in
+    /// font order; empty without a valid CFF table. O(b) for b bytes of
+    /// Private DICTs.
+    pub(crate) fn hint_values<T>(
+        &self,
+        data: &[u8],
+        at: Option<&At>,
+        mut build: impl FnMut(Option<&HintValues>) -> T,
+    ) -> Vec<T> {
+        let Some(s) = self.cff_source(data, at) else {
+            return Vec::new();
+        };
+        let one = |font| build(s.cff.hint_values(s.data, font, s.scalars).ok().as_ref());
+        (0..s.cff.fonts()).map(one).collect()
+    }
+
+    /// The phantom points of `glyph` at `at`: its left, right, top, and
+    /// bottom, read within `work`'s limit; `None` without `glyf`.
+    /// O(as for [`glyf::phantoms`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn phantoms<'a>(
+        &self,
+        data: &'a [u8],
+        at: Option<&'a At>,
+        vmtx: impl FnOnce(&'a [u8]) -> Option<Metrics<'a>>,
+        gvar: impl FnOnce(&'a [u8]) -> Option<Gvar<'a>>,
+        glyph: u16,
+        scratch: &mut Scratch,
+        work: &mut Work,
+    ) -> Option<Result<[Point; 4]>> {
+        let source = self.glyf_source(data, at, vmtx, gvar)?;
+        let coords = at.map_or(&[][..], |at| &at.coords);
+        Some(glyf::phantoms(
+            &source,
+            glyph,
+            coords,
+            &mut scratch.glyf,
+            work,
+        ))
+    }
+
+    /// Draws `glyph` under `transform` into `out`, its CFF stem hints into
+    /// `scratch.hints`, within `work`'s limit. O(min(w, limit)) for w work units.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commands<'a>(
+        &'a self,
+        data: &'a [u8],
+        at: Option<&'a At>,
+        vmtx: impl FnOnce(&'a [u8]) -> Option<Metrics<'a>>,
+        gvar: impl FnOnce(&'a [u8]) -> Option<Gvar<'a>>,
+        glyph: u16,
+        transform: Transform,
+        scratch: &mut Scratch,
+        work: &mut Work,
+        out: &mut Vec<Command>,
+    ) -> Result<()> {
+        let mut pen = Pen::new(out, transform, self.units_per_em);
+        if let Some(source) = self.glyf_source(data, at, vmtx, gvar) {
+            let coords = at.map_or(&[][..], |at| &at.coords);
+            glyf::outline(&source, glyph, coords, &mut scratch.glyf, &mut pen, work)
+        } else if let Some(source) = self.cff_source(data, at) {
+            let (hints, cff) = (&mut scratch.hints, &mut scratch.cff);
+            cff::outline_into(&source, glyph, hints, cff, &mut pen, work)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Streams `glyph`'s unfitted outline under `map` directly into `polygons`
+    /// within `work`'s limit and `limit` flattened points, collecting its CFF
+    /// stem hints into `scratch.hints`. O(p + min(s, limit)) for p outline
+    /// points and s points sampled.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn flatten<'a>(
+        &'a self,
+        data: &'a [u8],
+        at: Option<&'a At>,
+        vmtx: impl FnOnce(&'a [u8]) -> Option<Metrics<'a>>,
+        gvar: impl FnOnce(&'a [u8]) -> Option<Gvar<'a>>,
+        glyph: u16,
+        map: FlattenMap,
+        scratch: &mut Scratch,
+        work: &mut Work,
+        polygons: &mut Polygons,
+        limit: usize,
+    ) -> (Result<()>, Option<usize>) {
+        if let Some(source) = self.glyf_source(data, at, vmtx, gvar) {
+            let coords = at.map_or(&[][..], |at| &at.coords);
+            let glyf = &mut scratch.glyf;
+            glyf::outline_flatten(&source, glyph, coords, glyf, map, polygons, limit, work)
+        } else if let Some(source) = self.cff_source(data, at) {
+            let (hints, cff) = (&mut scratch.hints, &mut scratch.cff);
+            cff::outline_flatten(&source, glyph, hints, cff, map, polygons, limit, work)
+        } else {
+            (Ok(()), Some(0))
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
