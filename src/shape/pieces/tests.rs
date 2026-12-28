@@ -1,7 +1,10 @@
 //! Random small fonts, shaped from pieces and by all lookups.
 
 use super::*;
+use crate::face::Face;
+use crate::outline::glyf;
 use crate::shape::boxes::glyph;
+use crate::shape::compare::tests::words;
 use crate::shape::held::tests::{Maker, run};
 use crate::shape::lookups::tests::{Part, join, table};
 use crate::shape::read::read;
@@ -9,6 +12,9 @@ use crate::shape::run::{BYTES, Learnt, close, lookups};
 use crate::shape::*;
 use crate::tables::kern::tests::{pairs, table as kern_table};
 use crate::tables::layout::tests::coverage1;
+use crate::tables::tests::{Bytes, sfnt};
+use std::borrow::Cow;
+use std::sync::Arc;
 
 /// The glyphs of `run` put together from pieces, which may come to `most` bytes, if they
 /// can be, and what all lookups give.
@@ -155,4 +161,168 @@ fn pieces_give_what_the_lookups_do() {
     let count: usize = (first..first + fonts).map(compare).sum();
     let all = fonts as usize * TEXTS;
     assert!(count > all / 3, "{count} of {all} are from pieces");
+}
+
+/// A minimal font with glyph `1 + i` for `chars[i]` and extra `tables`.
+fn font_of(chars: &[char], mut extra: Vec<(&'static [u8; 4], Vec<u8>)>) -> FaceInstance {
+    let mut hmtx = Bytes::default();
+    hmtx.u16(500).i16(0);
+    let mut glyphs = vec![vec![]];
+    let mut groups: Vec<[u32; 3]> = vec![];
+    for (at, &ch) in chars.iter().enumerate() {
+        hmtx.u16(500).i16(0);
+        let contour = [(0, 0), (500, 0), (0, 500)]
+            .map(|(x, y)| (x, y, true))
+            .to_vec();
+        glyphs.push(glyf::tests::simple_glyph(&[contour], false));
+        groups.push([ch.into(), ch.into(), 1 + at as u32]);
+    }
+    let count = glyphs.len() as u16;
+    let (glyf, loca, _) = glyf::tests::tables(&glyphs);
+    groups.sort();
+    let mut cmap = Bytes::default();
+    cmap.u16(0).u16(1).u16(3).u16(10).u32(12);
+    cmap.u16(12).u16(0).u32(16 + 12 * u32::from(count - 1));
+    cmap.u32(0).u32(u32::from(count - 1));
+    for n in groups.into_iter().flatten() {
+        cmap.u32(n);
+    }
+    let mut head = Bytes::default();
+    head.u32(0x0001_0000).bytes(&[0; 8]).u32(0x5f0f_3cf5);
+    head.u16(0).u16(1000).bytes(&[0; 34]);
+    let mut hhea = Bytes::default();
+    hhea.u32(0x0001_0000).bytes(&[0; 30]).u16(count);
+    let mut maxp = Bytes::default();
+    maxp.u32(0x0000_5000).u16(count);
+    extra.extend([
+        (b"cmap", cmap.0),
+        (b"glyf", glyf),
+        (b"head", head.0),
+        (b"hhea", hhea.0),
+        (b"hmtx", hmtx.0),
+        (b"loca", loca),
+        (b"maxp", maxp.0),
+    ]);
+    extra.sort();
+    let face = Face::parse(Cow::Owned(sfnt(0x0001_0000, &extra)), 0).unwrap();
+    FaceInstance::new(Arc::new(face), &[])
+}
+
+/// In a non-joining USE script with `init`/`fina`, a syllable containing a ZWNJ
+/// ends its word while an otherwise identical syllable without one joins the next.
+#[test]
+fn use_word_forms_match_lookups() {
+    let chars = [
+        ' ', '\u{200C}', '\u{A98F}', '\u{A9BA}', '\u{A9B6}', 'a', 'b',
+    ];
+    let ka = 3u16;
+    let single = |delta: u16| table![1, 0, 1, table![1, coverage1(&[ka]), delta]];
+    let features = table![2, b"init", table![0, 1, 0], b"fina", table![0, 1, 1]];
+    let script = table![1, b"java", table![table![0, 0xFFFF, 2, 0, 1], 0]];
+    let gsub = table![1, 0, script, features, table![2, single(3), single(4)]];
+    let font = font_of(&chars, vec![(b"GSUB", gsub)]);
+    let mut learnt = Learnt::default();
+    let p1 = "\u{A98F}\u{200C}\u{A9BA}\u{A9B6}";
+    let p2 = "\u{A98F}\u{A9BA}\u{A9B6}";
+    let q = "\u{A98F}\u{A9BA}";
+    for text in [format!("{p1}{q}"), format!("{p2} "), format!("{p2}{q}")] {
+        let r = Run {
+            script: Script::Javanese,
+            ..run(&text, 0, Direction::LeftToRight)
+        };
+        let (own, all) = both(&font, &r, &[], BYTES, &mut learnt);
+        assert!(own.is_none_or(|own| own == all), "{text:?}");
+    }
+}
+
+/// A syllable truncated at the 128-glyph limit must not share its right side with
+/// a shorter syllable ending in the same automaton state.
+#[test]
+fn a_syllable_at_the_limit_does_not_part_shorter_ones() {
+    let chars = [' ', '\u{915}', '\u{916}', '\u{94D}', '\u{93F}', 'x'];
+    let [ka, halant, below] = [2u16, 4, 6];
+    // `blwf` gives `ka` a below-base form so `base` stays at 0 and `arrange`
+    // merges the whole syllable to cluster 0 in old Indic (`deva`).
+    let lig_set = table![1, table![below, 2, ka]];
+    let blwf = table![4, 0, 1, table![1, coverage1(&[halant]), 1, lig_set]];
+    let features = table![1, b"blwf", table![0, 1, 0]];
+    let script = table![1, b"deva", table![table![0, 0xFFFF, 1, 0], 0]];
+    let gsub = table![1, 0, script, features, table![1, blwf]];
+    let font = font_of(&chars, vec![(b"GSUB", gsub)]);
+    let mut learnt = Learnt::default();
+    // 128 glyphs: hits `SYLLABLE` limit at the trailing halant.
+    let p = "\u{915}\u{94D}".repeat(64);
+    let q = "\u{916}\u{94D}\u{915}\u{94D}";
+    let x = "\u{915}\u{93F}";
+    for text in [format!("{p}{x}"), format!("{q} "), format!("{q}{x}")] {
+        let r = Run {
+            script: Script::Devanagari,
+            ..run(&text, 0, Direction::LeftToRight)
+        };
+        let (own, all) = both(&font, &r, &[], BYTES, &mut learnt);
+        assert!(own.is_none_or(|own| own == all), "{text:?}");
+    }
+}
+
+/// A lesson that starts at a mark must not store a dotted-circle piece under that
+/// mark's letter number.
+#[test]
+fn a_lesson_starting_at_a_mark_does_not_keep_a_dotted_circle() {
+    let chars = ['a', '\u{301}', '\u{25CC}'];
+    let font = font_of(&chars, vec![]);
+    let text = "\u{301}a";
+    let run = run(text, 0, Direction::LeftToRight);
+    let work = Work::of_run(text.chars().count());
+    let mut learnt = Learnt::default();
+    learnt.pieces = Some(Pieces::new(BYTES).into());
+    (font.face().shaping()).with_job(&font, &run, &[], &work, |job| {
+        let asked = Asked {
+            instance: &font,
+            run: &run,
+            checked: job.checked,
+            recipe: job.recipe,
+        };
+        let whole = 0..text.len();
+        assert!(lesson::learn(
+            &asked,
+            std::slice::from_ref(&whole),
+            &work,
+            &mut learnt
+        ));
+    });
+    let pieces = learnt.pieces.as_ref().unwrap();
+    let mark = pieces.letters.get(u32::from('\u{301}')) & !SHUT;
+    let letter = pieces.letters.get(u32::from('a')) & !SHUT;
+    assert!(!pieces.list[usize::from(mark)].is_known());
+    assert!(pieces.list[usize::from(letter)].is_known());
+}
+
+/// Two shut letters that a later backtrack context joins must stop acting as shut
+/// so subsequent runs put the joined piece together without falling back.
+#[test]
+fn shut_letters_that_later_join_are_found_as_pieces() {
+    let [a, b, c] = ['a', 'b', 'c'].map(glyph);
+    let sub = table![1, 0, 1, table![1, coverage1(&[c]), 1]];
+    // Chained context format 1 at `c`: backtrack `[b, a]`, input `[c]`, calls lookup 1.
+    let rule = words(&[2, b, a, 1, 0, 1, 0, 1]);
+    let set = table![1, rule];
+    let ctx = table![6, 0, 1, table![1, coverage1(&[c]), 1, set]];
+    let feature = table![1, b"ccmp", table![0, 1, 0]];
+    let script = table![1, b"DFLT", table![table![0, 0xFFFF, 1, 0], 0]];
+    let gsub = table![1, 0, script, feature, table![2, ctx, sub]];
+    let mut tables = boxes::tables(&[]);
+    tables.push((b"GSUB", gsub));
+    let font = boxes::font(tables);
+    let mut learnt = Learnt::default();
+    for text in ["xay", "xby", "abc", "abc"] {
+        let (own, all) = both(
+            &font,
+            &run(text, 0, Direction::LeftToRight),
+            &[],
+            BYTES,
+            &mut learnt,
+        );
+        assert_eq!(own, Some(all), "{text:?}");
+    }
+    assert!(learnt.quiet > 0, "second abc should reuse learnt piece");
 }

@@ -110,6 +110,9 @@ fn word_forms(job: &mut Job) {
     let mut before = None;
     syllables(job, &of_words, |job, places| {
         let row = &mut job.row;
+        // Whether a syllable ends a word hangs on any ZWNJ inside it and on the
+        // next syllable's type, which pieces don't note.
+        row.notes.iter().for_each(|notes| notes.strays.set(true));
         // A ZWNJ ends the word.
         let ends = places.end == row.len()
             || !of_words.contains(&row[places.end].syllable_type)

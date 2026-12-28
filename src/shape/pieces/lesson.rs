@@ -166,10 +166,14 @@ impl Lesson {
         numbers.push(EDGE);
 
         let row = &job.row;
+        let forms = has_forms(job.recipe, job.run);
         let [breaks, joins] = [row.breaks(), &notes.joins].map(|its| its.clone().end());
         let [mut apart, mut sits] = [(); 2].map(|()| vec![false; count + 1]);
         let [first, last] = notes.ends;
-        (apart[0], apart[count]) = (!first, !last);
+        let begins = keys
+            .first()
+            .is_some_and(|&key| begins_well(character_of(key, forms)));
+        (apart[0], apart[count]) = (!first && begins, !last);
         sits[count] = (row.len().checked_sub(1)).is_some_and(|last| job.links.sits(last));
         // A piece begins only where a glyph does.
         let mut letter = 1;
@@ -191,7 +195,6 @@ impl Lesson {
             let letter = starts.partition_point(|&start| start < next);
             apart[letter] &= !(sits[letter] && row.cluster(place) < next);
         }
-        let forms = has_forms(job.recipe, job.run);
         Some(Lesson {
             keys,
             numbers,
@@ -298,7 +301,9 @@ impl Lesson {
             if self.apart[letter] {
                 parts.push(part(letter, number));
             } else if last.number != 0 {
-                last.number = pieces.joined(last.number, number)?;
+                let key =
+                    (last.number == self.numbers[last.letter]).then(|| self.keys[last.letter]);
+                last.number = pieces.joined(last.number, key, number)?;
             }
         }
         Some(parts)
@@ -360,8 +365,7 @@ impl Lesson {
 
     /// The character of a letter. O(1).
     fn character(&self, letter: usize) -> char {
-        let key = self.keys[letter];
-        char::from_u32(if self.forms { key >> 4 } else { key }).unwrap_or('\0')
+        character_of(self.keys[letter], self.forms)
     }
 
     /// The side at the break before `letter` of the piece of these `bytes`, its `last`
@@ -405,4 +409,9 @@ impl Lesson {
         let words = words.iter().map(|&word| u32::from_le_bytes(word));
         Some(once(reach).chain(words).collect())
     }
+}
+
+/// The character of a letter key, formed or plain. O(1).
+fn character_of(key: u32, forms: bool) -> char {
+    char::from_u32(if forms { key >> 4 } else { key }).unwrap_or('\0')
 }

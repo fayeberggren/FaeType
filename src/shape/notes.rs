@@ -80,7 +80,7 @@ struct Across {
 }
 
 impl Notes {
-    /// For a run of `bytes`.
+    /// For a run of `bytes`. O(bytes).
     pub fn new(bytes: usize) -> Notes {
         let breaks = || Breaks::of(bytes + 2);
         Notes {
@@ -258,7 +258,7 @@ impl Notes {
 
     /// Appends to `side` what the first `count` glyphs of the piece of these `bytes`
     /// were from entry to entry, or its `last` ones: each time that one changed, what
-    /// differs in it. O(kept rows × (log glyphs + count)).
+    /// differs in it. O(kept rows × (log glyphs + count²)).
     pub fn stood(&self, bytes: Range<u32>, last: bool, count: usize, side: &mut Vec<u8>) {
         let mut before: &[Record] = &[];
         for (entry, row) in &self.stood {
@@ -270,7 +270,9 @@ impl Notes {
                 false => &row[from..to.min(from + count)],
             };
             let stays = |(new, old): (&Record, &Record)| {
-                new.advance == 0 && new.cluster == old.cluster && shown(new) == shown(old)
+                new.advance == 0
+                    && new.cluster == old.cluster
+                    && shown(new, glyphs) == shown(old, before)
             };
             if glyphs.len() != before.len() || !glyphs.iter().zip(before).all(stays) {
                 write(side, u32::from(*entry));
@@ -279,8 +281,8 @@ impl Notes {
                     write(side, glyph.advance as u32);
                     let old = before
                         .get(place)
-                        .map_or([0; 5], |old| told(old, bytes.start));
-                    let new = told(glyph, bytes.start);
+                        .map_or([0; 5], |old| told(old, before, bytes.start));
+                    let new = told(glyph, glyphs, bytes.start);
                     let changes = [0, 1, 2, 3, 4].map(|word| new[word] ^ old[word]);
                     let which = |bits, change: &u32| bits << 1 | u32::from(*change != 0);
                     write(side, changes.iter().fold(0, which));
@@ -332,25 +334,29 @@ pub(super) fn write(bytes: &mut Vec<u8>, mut number: u32) {
 }
 
 /// The cluster of a glyph from the byte `start` on, and what is [`shown`] of it.
-fn told(record: &Record, start: u32) -> [u32; 5] {
-    let [a, b, c, d] = shown(record);
+fn told(record: &Record, glyphs: &[Record], start: u32) -> [u32; 5] {
+    let [a, b, c, d] = shown(record, glyphs);
     [record.cluster - start, a, b, c, d]
 }
 
-/// All that a rule can ask of a glyph of another syllable.
-fn shown(record: &Record) -> [u32; 4] {
+/// All that a rule can ask of a glyph of another syllable. Ligature numbers are
+/// normalised within `glyphs` so distinct ligatures stay distinct while run-wide
+/// numbers don't show. O(glyphs).
+fn shown(record: &Record, glyphs: &[Record]) -> [u32; 4] {
     let bytes = |bytes: [u8; 4]| u32::from_le_bytes(bytes);
     let home = record.home;
+    let ligature = match home.ligature {
+        0 => 0,
+        id => {
+            let first = glyphs.iter().position(|other| other.home.ligature == id);
+            (first.unwrap_or(0) + 1).min(usize::from(u8::MAX)) as u8
+        }
+    };
     [
         u32::from(record.glyph) | bytes([0, 0, record.class, record.attachment]),
         record.switches,
         u32::from(record.character) | bytes([0, 0, 0, record.hidden]),
-        bytes([
-            u8::from(home.ligature != 0),
-            home.letter,
-            home.letters,
-            record.history,
-        ]),
+        bytes([ligature, home.letter, home.letters, record.history]),
     ]
 }
 
@@ -367,5 +373,30 @@ mod tests {
         notes.look_at(1, 2);
         assert!(notes.strays.get());
         assert_eq!((notes.sums.len(), notes.looks.len()), (ROOM, 0));
+    }
+
+    #[test]
+    fn stood_tells_distinct_ligatures_apart_without_run_numbers() {
+        let rec = |ligature| Record {
+            home: super::super::Home {
+                ligature,
+                letter: 1,
+                letters: 0,
+            },
+            ..Record::default()
+        };
+        let mut same_1 = Notes::new(2);
+        same_1.stood.push((0, vec![rec(1), rec(1)]));
+        let mut same_5 = Notes::new(2);
+        same_5.stood.push((0, vec![rec(5), rec(5)]));
+        let mut diff = Notes::new(2);
+        diff.stood.push((0, vec![rec(5), rec(6)]));
+        let encode = |notes: &Notes| {
+            let mut out = Vec::new();
+            notes.stood(0..1, false, 2, &mut out);
+            out
+        };
+        assert_eq!(encode(&same_1), encode(&same_5));
+        assert_ne!(encode(&same_5), encode(&diff));
     }
 }

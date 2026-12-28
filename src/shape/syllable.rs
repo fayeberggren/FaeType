@@ -34,7 +34,7 @@ pub(super) fn cut(
             false => limit,
         };
         let (syllable, seen, state) = longest(row, automaton, start, limit);
-        if seen > syllable.end {
+        if seen > syllable.end || limit > 0 && seen == start + limit {
             row.looked(start, seen);
         }
         let cluster = row.cluster(start);

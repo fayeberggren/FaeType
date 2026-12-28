@@ -291,17 +291,32 @@ impl Link {
     }
 }
 
+/// Flags on a [`Piece`].
+const KNOWN: u8 = 1;
+const LEADS: u8 = 1 << 1;
+const JOINS: u8 = 1 << 2;
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Piece {
     /// Where its glyphs stand in [`Pieces::glyphs`], in the order of the text.
     start: u32,
     count: u16,
-    /// Whether it has been seen as a piece, and not only as the start of one.
-    known: bool,
-    /// Whether [`Pieces::links`] has it by its number with what stands behind it.
-    leads: bool,
+    /// Bits of [`KNOWN`], [`LEADS`] and [`JOINS`].
+    flags: u8,
     /// The numbers of its first and its last side, or 0.
     sides: [Number; 2],
+}
+
+impl Piece {
+    /// Whether it has been seen as a piece, and not only as the start of one.
+    fn is_known(self) -> bool {
+        self.flags & KNOWN != 0
+    }
+
+    /// Whether [`Pieces::links`] has it by its number with what stands behind it.
+    fn leads(self) -> bool {
+        self.flags & LEADS != 0
+    }
 }
 
 /// The number of each letter, by its key, in blocks of 16 keys.
@@ -509,7 +524,7 @@ impl Pieces {
     pub fn new(most: usize) -> Pieces {
         let seed = Seed::new();
         let edge = Piece {
-            known: true,
+            flags: KNOWN,
             sides: [EDGE | SHUT; 2],
             ..Piece::default()
         };
@@ -598,16 +613,31 @@ impl Pieces {
         }
     }
 
-    /// As [`Pieces::known_to_join`], but they do by now. `None` if there is no room.
-    fn joined(&mut self, first: Number, second: Number) -> Option<Number> {
+    /// As [`Pieces::known_to_join`], but they do by now. `letter` is the key of `first`
+    /// if it is a single letter, so its [`SHUT`] bit is cleared if set. `None` if there
+    /// is no room. O(1).
+    fn joined(&mut self, first: Number, letter: Option<u32>, second: Number) -> Option<Number> {
         let known = self.known_to_join(first, second);
-        if known != 0 {
-            return Some(known);
+        let number = match known {
+            0 => {
+                let number = self.new_piece()?;
+                let link = Link::Joined(number).value();
+                if !self.links.put(key(first, second), link) {
+                    return None;
+                }
+                number
+            }
+            known => known,
+        };
+        let piece = &mut self.list[usize::from(first & !SHUT)];
+        piece.flags |= LEADS | JOINS;
+        piece.sides[1] &= !SHUT;
+        if first & SHUT != 0
+            && let Some(letter) = letter
+        {
+            self.letters.put(letter, first & !SHUT);
         }
-        let number = self.new_piece()?;
-        self.list[usize::from(first & !SHUT)].leads = true;
-        let link = Link::Joined(number).value();
-        (self.links.put(key(first, second), link)).then_some(number)
+        Some(number)
     }
 
     /// Gives the piece `number` the side `at`, first or last, that `side` tells, unless
@@ -620,12 +650,12 @@ impl Pieces {
         shut: bool,
         side: Option<impl FnOnce() -> Option<Vec<u32>>>,
     ) {
-        let its = &mut self.list[usize::from(number & !SHUT)].sides[at];
-        if *its & !SHUT != 0 {
+        let piece = &mut self.list[usize::from(number & !SHUT)];
+        if piece.sides[at] & !SHUT != 0 {
             return;
         }
-        if shut {
-            *its = SHUT;
+        if shut && (at == 0 || piece.flags & JOINS == 0) {
+            piece.sides[at] = SHUT;
         }
         let told = side.and_then(|side| side());
         if let Some(told) = told.filter(|_| !self.is_full())
@@ -661,7 +691,9 @@ impl Pieces {
             side != 0 && saw[place] <= self.reach(side)
         };
         let own = letters || !shows(0) || !shows(1);
-        self.list[usize::from(pieces[0] & !SHUT)].leads |= own;
+        if own {
+            self.list[usize::from(pieces[0] & !SHUT)].flags |= LEADS;
+        }
         let key = match own {
             true => key(pieces[0], pieces[1]),
             false => SIDES | key(sides[0], sides[1]),
@@ -686,7 +718,7 @@ impl Pieces {
             let own = glyphs.iter().position(|glyph| glyph.cluster >= end);
             let own = glyphs.split_off(..own.unwrap_or(glyphs.len()))?;
             let number = usize::from(part.number & !SHUT);
-            if self.list[number].known || number == 0 {
+            if self.list[number].is_known() || number == 0 {
                 continue;
             }
             if own.len() > MOST || self.is_full() {
@@ -699,7 +731,7 @@ impl Pieces {
             for glyph in own {
                 self.glyphs.push(Packed::new(glyph, part.start, down)?);
             }
-            piece.known = true;
+            piece.flags |= KNOWN;
         }
         Some(())
     }
@@ -784,7 +816,7 @@ impl<'a> Steps<'a> {
         let (behind, number, ahead) = loop {
             let (behind, number) = self.letter();
             // Most pieces of more letters are known by their sides alone.
-            let leads = !grown || pieces.list[usize::from(own)].leads;
+            let leads = !grown || pieces.list[usize::from(own)].leads();
             let ahead = leads.then(|| pieces.link(own, number)).flatten();
             if let Some(Link::Joined(joined)) = ahead {
                 (own, grown) = (joined, true);
@@ -824,7 +856,7 @@ impl<'a> Steps<'a> {
         }
         loop {
             let step = self.next();
-            let known = step.piece.known;
+            let known = step.piece.is_known();
             let Some(Link::Apart { flag, sum }) = step.link.filter(|_| known) else {
                 return Err(Stop::Unknown { known });
             };
@@ -889,7 +921,7 @@ impl<'a> Steps<'a> {
             } else {
                 is_alone(first, step.own)
             };
-            if !(step.piece.known && enough) {
+            if !(step.piece.is_known() && enough) {
                 let from = if is_alone(step.own, first) {
                     step.at
                 } else {
@@ -899,10 +931,14 @@ impl<'a> Steps<'a> {
                     Some(last) if last.end >= from => last.end = step.end,
                     _ => {
                         parts.push(from..step.end);
-                        own = if step.piece.known { before } else { step.at }..step.end;
+                        own = if step.piece.is_known() {
+                            before
+                        } else {
+                            step.at
+                        }..step.end;
                     }
                 }
-                if !step.piece.known {
+                if !step.piece.is_known() {
                     own.end = step.end;
                 }
                 bytes += step.end - step.at;
@@ -913,7 +949,7 @@ impl<'a> Steps<'a> {
             if step.end == self.end || left == 0 || bytes > LESSON {
                 return parts;
             }
-            (before, first, known) = (step.at, step.own, step.piece.known);
+            (before, first, known) = (step.at, step.own, step.piece.is_known());
         }
     }
 }

@@ -1075,9 +1075,9 @@ and none in the other looks back, as with most ideographs.
 - **Some runs are left to the lookups:** with `morx`; with a table `kern` that moves
   glyphs across the line; turned round; with a feature on a part of the text, or a
   drawn alternate; that begin with a mark; and Indic ones that begin inside a word. So
-  is one with something new beside a fraction slash or a stretching mark, one with a
-  piece of more than 400 glyphs, and one where 128 characters around a place don't
-  show how far a rule looks.
+  is one with something new beside a fraction slash, a stretching mark, or a Universal
+  word form, one with a piece of more than 400 glyphs, and one where 128 characters
+  around a place don't show how far a rule looks.
 - **Lessons take from the run's [work](#work-and-its-limits)**, a sixteenth at most,
   and one notes 3,2 MB at most. A run that would need more goes through the lookups.
 - **Once there is no more room,** the run at work goes through the lookups, and the next
