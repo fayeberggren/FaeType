@@ -478,7 +478,7 @@ fn opens(cluster: &Cluster, next: &Cluster) -> bool {
 /// of the classes `before` and `next`, in a line where it may widen no other:
 /// on either side of a character of a clustered script (CSS Text 3), but not
 /// inside a syllable. O(1).
-pub(super) fn opens_loosely(before: Widens, next: Widens) -> bool {
+fn opens_loosely(before: Widens, next: Widens) -> bool {
     match next {
         Widens::LooselyAround => true,
         Widens::LooselyAfter => false,
@@ -700,7 +700,7 @@ impl Shapes {
     /// Gives the clusters from `first` on, those of `item`, if it is of a
     /// clustered script, the justification class of such a script where they have
     /// no other, each part of a ligature its own, and counts the boundaries that
-    /// it opens. O(range), and O(1) for an item of another script.
+    /// it opens. O(range), amortised, and O(1) for an item of another script.
     fn loosen(&mut self, source: &Source, item: &Item, first: usize) {
         if !is_clustered(item.script) {
             return;

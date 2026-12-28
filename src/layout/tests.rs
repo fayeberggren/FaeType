@@ -1520,6 +1520,16 @@ fn justification_parts_neighbours_on_the_page() {
             &[1, 0, 0, 1],
         ),
         (ltr, "\u{1a20}\u{1a60}\u{1a36}\u{1a20}", &[0, 0, 1]),
+        // Across direction boundaries: a syllable coda widens after itself even
+        // where both segments end at the boundary, and never before itself.
+        (ltr, "a\u{202e}\u{1000}\u{1004}\u{103a}\u{202c}", &[1, 0, 0]),
+        (
+            ltr,
+            "\u{1000}\u{1004}\u{103a}\u{202e}\u{1000}\u{1004}\u{103a}\u{202c}",
+            &[0, 0, 1, 0, 0],
+        ),
+        (ltr, "\u{202e}\u{1004}\u{103a}\u{202c}a\u{1000}", &[0, 0, 1]),
+        (ltr, "\u{202e}a\u{1000}\u{202c}\u{1004}\u{103a}", &[1, 0, 0]),
     ] {
         let count: u8 = opportunities.iter().sum();
         let mut expected = vec![0.0];

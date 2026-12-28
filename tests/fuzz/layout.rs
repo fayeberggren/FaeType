@@ -412,9 +412,9 @@ fn is_clustered(c: char) -> bool {
 /// that each two in a line of `layout`, justified, stand further apart than in
 /// `plain`, the same lines aligned left, by one share for each word separator
 /// with its end between them, or else by one if either is of a block script; or in
-/// a line with none of these, by one if either is of a clustered script and the
-/// second, as they run, does not go on with a syllable. A line with any of them is
-/// as wide as the layout. Only in the lines that a soft break ends, of what
+/// a line with none of these, by one if either is of a clustered script and
+/// neither starts there with what goes on with a syllable. A line with any of them
+/// is as wide as the layout. Only in the lines that a soft break ends, of what
 /// [`neighbours`] finds. O(n).
 fn shares(layout: &ParagraphLayout, plain: &ParagraphLayout, text: &str) -> Result<(), String> {
     for (line, plain) in layout.lines().zip(plain.lines()) {
@@ -433,9 +433,10 @@ fn shares(layout: &ParagraphLayout, plain: &ParagraphLayout, text: &str) -> Resu
         let mut opportunities: Vec<f32> = opportunities.collect();
         if opportunities.iter().all(|&count| count == 0.0) {
             let loose = ours.windows(2).map(|pair| {
-                let second = &pair[usize::from(!(pair[0].rtl && pair[1].rtl))];
                 let clustered = pair[0].clustered || pair[1].clustered;
-                f32::from(u8::from(clustered && !second.goes_on))
+                let continues =
+                    (pair[0].rtl && pair[0].goes_on) || (!pair[1].rtl && pair[1].goes_on);
+                f32::from(u8::from(clustered && !continues))
             });
             opportunities = loose.collect();
         }

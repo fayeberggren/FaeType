@@ -16,9 +16,7 @@ use crate::unicode::props::{Place, Script};
 use super::breaking::{Broken, Piece};
 use super::itemize::Presentation;
 use super::paragraph::Paragraph;
-use super::shaped::{
-    Cluster, Item, Kind, Orientation, Shapes, Widens, on_grid, opens_loosely, pixels,
-};
+use super::shaped::{Cluster, Item, Kind, Orientation, Shapes, Widens, on_grid, pixels};
 use super::spacing::Space;
 use super::{Align, InlineBox, ParagraphLayout, Style, WritingMode};
 
@@ -193,7 +191,7 @@ pub(super) struct Segment {
     /// one that runs right to left has any before them.
     ends: [bool; 2],
     /// Whether its opportunities are those of a line that has no other
-    /// ([`opens_loosely`]).
+    /// ([`Shapes::opportunities`]).
     loose: bool,
     /// The clusters of its shaping whose letter spacing before, and after,
     /// them is dropped, as a line has none at its ends.
@@ -862,7 +860,12 @@ impl<'a> Context<'a> {
                 let ends = usize::from(before.1 < left.1);
                 takes[ends] = match loose {
                     false => sides.iter().any(|side| side.2 == Widens::Around),
-                    true => opens_loosely(sides[ends].2, sides[1 - ends].2),
+                    true => {
+                        let clustered =
+                            |&(_, _, w)| matches!(w, Widens::LooselyAfter | Widens::LooselyAround);
+                        let continues = |&(_, side, w)| side == 0 && w == Widens::LooselyAfter;
+                        sides.iter().any(clustered) && !sides.iter().any(continues)
+                    }
                 };
             }
             for ((s, side, _), takes) in sides.into_iter().zip(takes) {
