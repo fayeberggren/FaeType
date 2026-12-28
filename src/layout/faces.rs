@@ -180,11 +180,16 @@ impl Resolver {
         })
     }
 
-    /// The face discovery's last fallback step gives `cluster`, of `script`,
-    /// which `style`'s chain does not cover; `None` for a chain style. O(as
-    /// for [`FontCollection::beyond`]).
+    /// The face discovery's last fallback step gives `cluster`, of `script`
+    /// in `presentation`, which `style`'s chain does not cover; `None` for a
+    /// chain style. O(as for [`FontCollection::beyond`]).
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-    pub fn beyond(style: &Style, cluster: &str, script: Script) -> Option<FaceInstance> {
+    pub fn beyond(
+        style: &Style,
+        cluster: &str,
+        script: Script,
+        presentation: Presentation,
+    ) -> Option<FaceInstance> {
         match &style.faces {
             Faces::Chain(_) => None,
             #[cfg(target_os = "linux")]
@@ -192,7 +197,14 @@ impl Resolver {
                 collection,
                 query,
                 variations,
-            }) => collection.beyond(query, variations, cluster, script),
+            }) => collection.beyond(
+                query,
+                variations,
+                cluster,
+                script,
+                &style.language,
+                presentation == Presentation::Emoji,
+            ),
         }
     }
 
@@ -206,7 +218,7 @@ impl Resolver {
         let mut faces = chain.faces.iter().filter_map(Late::get);
         let found = faces.find(|face| face.glyph('\u{2026}').is_some()).cloned();
         let ellipsis = found
-            .or_else(|| Resolver::beyond(style, "\u{2026}", Script::Common))
+            .or_else(|| Resolver::beyond(style, "\u{2026}", Script::Common, Presentation::Text))
             .or_else(|| first.clone());
         StyleFaces { first, ellipsis }
     }

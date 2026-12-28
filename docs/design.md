@@ -1788,7 +1788,11 @@ A run's faces are tried in four steps, per script and language:
 1. The caller's chain.
 2. The families that the aliases add.
 3. The Linux default of the table below.
-4. Any face that covers the cluster.
+4. Any face that covers the cluster. For a CJK run, faces that cover the run's
+   region's representative orthography rank ahead of others. For clusters with
+   visible characters, faces whose glyphs for them draw nothing (empty outlines
+   and no colour or bitmap glyph, such as Adobe Blank) are passed over while any
+   drawing face covers the cluster.
 
 Testing coverage takes O(1) per code point. The last step tests only the faces
 that cover something in the same page of 256 code points, which an index made
@@ -1801,7 +1805,7 @@ style, so the collection keeps what it found:
 |---|---|---|
 | The look of a query | The style's families, weight, width, slope, and size | 64 |
 | The faces of steps 1 to 3 for a kind of run | The same and the variations; the script tags that rank its faces (below); the row of a Chinese, Japanese, or Korean run; and whether it is shown as emoji | 64 |
-| The last step's face for a cluster | The style, the script tags, and the cluster | 4.096 |
+| The last step's face for a cluster | The style, the script tags, the CJK row and emoji presentation, and the cluster | 4.096 |
 
 - A face of a chain is opened when the first cluster comes to it, so a Latin text
   never opens the Chinese fonts behind it.
@@ -1827,11 +1831,11 @@ Thai and Lao, and the scripts of the Universal Shaping Engine):
 
 | Run | Default face |
 |---|---|
-| Simplified Chinese (`zh-Hans`, also `zh-Hans-HK` and `zh-Hans-TW`, `zh-CN`, `zh-SG`) | Noto Sans CJK SC |
-| Traditional Chinese (`zh-Hant`, `zh-TW`), and Bopomofo | Noto Sans CJK TC |
-| Hong Kong Chinese (`zh-HK`, `zh-MO`, `zh-Hant-HK`, `yue`) | Noto Sans CJK HK |
-| Japanese, and Kana | Noto Sans CJK JP |
-| Korean, and Hangul | Noto Sans CJK KR |
+| Simplified Chinese (`zh-Hans`, also `zh-Hans-HK` and `zh-Hans-TW`, `zh-CN`, `zh-SG`) | Noto Sans CJK SC, Noto Sans SC |
+| Traditional Chinese (`zh-Hant`, `zh-TW`), and Bopomofo | Noto Sans CJK TC, Noto Sans TC |
+| Hong Kong Chinese (`zh-HK`, `zh-MO`, `zh-Hant-HK`, `yue`) | Noto Sans CJK HK, Noto Sans HK |
+| Japanese, and Kana | Noto Sans CJK JP, Noto Sans JP |
+| Korean, and Hangul | Noto Sans CJK KR, Noto Sans KR |
 | Emoji presentation | The `emoji` alias, then Noto Color Emoji |
 | Any other script | The `sans-serif` alias |
 

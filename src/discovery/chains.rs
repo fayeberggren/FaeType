@@ -201,18 +201,21 @@ impl FontCollection {
     }
 
     /// The face that [`FontCollection::fallback`]'s last step gives
-    /// `cluster` of a run of `script`, in its NFC form, else in its NFD
-    /// form, as layout takes a face that covers either; `None` when no face
-    /// covers it. O(k) expected for a key of k bytes, and the first time as
-    /// for [`List::covering`](super::list::List::covering).
+    /// `cluster` of a run of `script` in `language` (a BCP 47 tag, empty when
+    /// unknown), shown with emoji presentation when `emoji`, in its NFC form,
+    /// else in its NFD form, as layout takes a face that covers either; `None`
+    /// when no face covers it. O(k) expected for a key of k bytes, and the
+    /// first time as for [`List::covering`](super::list::List::covering).
     pub(crate) fn beyond(
         &self,
         query: &Query,
         variations: &[Setting],
         cluster: &str,
         script: Script,
+        language: &str,
+        emoji: bool,
     ) -> Option<FaceInstance> {
-        let kind = RunKind::ranking(script);
+        let kind = self.run_kind(script, language, emoji);
         let key = key_of(query, variations, &kind, cluster);
         self.keep(
             |kept| &mut kept.clusters,

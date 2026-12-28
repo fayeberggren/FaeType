@@ -2929,6 +2929,154 @@ fn cjk_runs_take_their_own_region_first_in_each_alias_style() {
     );
 }
 
+#[test]
+fn last_step_skips_blank_glyph_faces_when_a_drawing_face_exists() {
+    let root = TempDir::new("blank-fallback");
+    let square = [(0, 0), (0, 100), (100, 100), (100, 0)].map(|(x, y)| (x, y, true));
+    let drawn = glyf::simple_glyph(&[square.to_vec()], false);
+    // Adobe Blank puts a 1-point contour at (0, 0) with bbox (0, 0, 0, 0).
+    let point = glyf::simple_glyph(&[vec![(0, 0, true)]], false);
+    let empty: Vec<u8> = Vec::new();
+    // Chars covered: ' ' (space), 'ހ' (Thaana), '𐌰' (Gothic), '𓀀' (only in blank).
+    let blank_point = font(&Spec {
+        glyphs: vec![
+            drawn.clone(),
+            point.clone(),
+            point.clone(),
+            point.clone(),
+            point,
+        ],
+        ..spec("Adobe Blank", " ހ𐌰𓀀")
+    });
+    let blank_empty = font(&Spec {
+        glyphs: vec![drawn.clone(), empty.clone(), empty],
+        ..spec("Empty Glyf", "ހ𐌰")
+    });
+    let real_thaana = font(&Spec {
+        glyphs: vec![drawn.clone(), drawn.clone()],
+        ..spec("Noto Sans Thaana", "ހ")
+    });
+    let real_gothic = font(&Spec {
+        glyphs: vec![drawn.clone(), drawn],
+        ..spec("Noto Sans Gothic", "𐌰")
+    });
+    let collection = collection_of(
+        &root,
+        "",
+        &[
+            ("0-blank.ttf", blank_point),
+            ("1-empty.ttf", blank_empty),
+            ("2-thaana.ttf", real_thaana),
+            ("3-gothic.ttf", real_gothic),
+        ],
+    );
+    let pick =
+        |cluster: &str, script| fallback_family(&collection, &[], cluster, script, "", false);
+    assert_eq!(
+        pick("ހ", Script::Thaana).as_deref(),
+        Some("Noto Sans Thaana")
+    );
+    assert_eq!(
+        pick("𐌰", Script::Gothic).as_deref(),
+        Some("Noto Sans Gothic")
+    );
+    // When only a blank face covers the character, it still serves as last resort.
+    assert_eq!(
+        pick("𓀀", Script::EgyptianHieroglyphs).as_deref(),
+        Some("Adobe Blank")
+    );
+    // A space character expects no ink, so the first covering face stays.
+    assert_eq!(pick(" ", Script::Common).as_deref(), Some("Adobe Blank"));
+}
+
+#[test]
+fn last_step_and_defaults_prefer_matching_cjk_language() {
+    // Step 3 Linux defaults pick Google Fonts subsets (`Noto Sans SC/TC/HK/JP/KR`)
+    // even when a Japanese font sits earlier in directory walk order.
+    let google_root = TempDir::new("cjk-google-defaults");
+    let google = collection_of(
+        &google_root,
+        "",
+        &[
+            ("0-kosugi.ttf", font(&spec("Kosugi", "一中日あ"))),
+            ("1-hk.ttf", font(&spec("Noto Sans HK", "一中日"))),
+            ("2-jp.ttf", font(&spec("Noto Sans JP", "一中日あ"))),
+            ("3-kr.ttf", font(&spec("Noto Sans KR", "一中日한"))),
+            ("4-sc.ttf", font(&spec("Noto Sans SC", "一中日"))),
+            ("5-tc.ttf", font(&spec("Noto Sans TC", "一中日ㄅ"))),
+        ],
+    );
+    for (script, lang, expected) in [
+        (Script::Han, "zh-CN", "Noto Sans SC"),
+        (Script::Han, "zh-TW", "Noto Sans TC"),
+        (Script::Han, "zh-HK", "Noto Sans HK"),
+        (Script::Han, "yue", "Noto Sans HK"),
+        (Script::Han, "ja", "Noto Sans JP"),
+        (Script::Han, "ko", "Noto Sans KR"),
+        (Script::Bopomofo, "", "Noto Sans TC"),
+    ] {
+        let cluster = if script == Script::Bopomofo {
+            "ㄅ"
+        } else {
+            "中"
+        };
+        assert_eq!(
+            fallback_family(&google, &[], cluster, script, lang, false).as_deref(),
+            Some(expected),
+            "{script:?} {lang}"
+        );
+    }
+
+    // Step 4 (`List::covering`) and `FontCollection::beyond` rank non-Noto CJK
+    // faces by regional orthography coverage rather than taking an earlier
+    // Japanese font for Chinese or Korean Han runs.
+    let covering_root = TempDir::new("cjk-covering-lang");
+    let collection = collection_of(
+        &covering_root,
+        "",
+        &[
+            ("0-jp.ttf", font(&spec("Kosugi", "中あいんアイ込働"))),
+            ("1-sc.ttf", font(&spec("SimFont", "中这们为时说产进还"))),
+            ("2-tc.ttf", font(&spec("TradFont", "中說產嗎呢吧啊這為"))),
+            ("3-hk.ttf", font(&spec("HongKongFont", "中嘅咗喺啲嘢邨"))),
+            ("4-kr.ttf", font(&spec("KorFont", "中가나다한글"))),
+        ],
+    );
+    let query = Query::default();
+    let family_of = |face: &FaceInstance| {
+        collection
+            .faces()
+            .iter()
+            .find(|r| {
+                collection
+                    .face(r)
+                    .is_some_and(|f| Arc::ptr_eq(&f, face.face()))
+            })
+            .unwrap()
+            .family()
+            .unwrap()
+            .to_owned()
+    };
+    for (lang, expected) in [
+        ("zh-CN", "SimFont"),
+        ("zh-TW", "TradFont"),
+        ("zh-HK", "HongKongFont"),
+        ("yue", "HongKongFont"),
+        ("ja", "Kosugi"),
+        ("ko", "KorFont"),
+    ] {
+        assert_eq!(
+            fallback_family(&collection, &[], "中", Script::Han, lang, false).as_deref(),
+            Some(expected),
+            "fallback {lang}"
+        );
+        let beyond = collection
+            .beyond(&query, &[], "中", Script::Han, lang, false)
+            .unwrap();
+        assert_eq!(family_of(&beyond), expected, "beyond {lang}");
+    }
+}
+
 /// A watcher of the `fonts` in `root`, which it writes, and of the
 /// configuration that names them, with `body`.
 fn watcher_of(root: &TempDir, body: &str, fonts: &[(&str, Vec<u8>)]) -> Watcher {
@@ -3257,7 +3405,7 @@ fn keeps_chains_by_what_they_depend_on() {
     }
     // A cluster outside the chain, precomposed or not, takes the last
     // step's face, kept too.
-    let beyond = |cluster: &str| collection.beyond(&query, &[], cluster, Script::Common);
+    let beyond = |cluster: &str| collection.beyond(&query, &[], cluster, Script::Common, "", false);
     let family = |face: &FaceInstance| {
         let is = |record: &&FaceRecord| {
             let own = collection.face(record);
@@ -5104,9 +5252,11 @@ fn answers_from_the_cache_as_from_a_scan() {
     assert!(!listed(&held));
     // What no face of the chain covers, a query that is new, and the list itself
     // need the list, which the cache has.
-    let snowman = held.beyond(&queries[0], &[], "☃", Script::Common).unwrap();
+    let snowman = held
+        .beyond(&queries[0], &[], "☃", Script::Common, "", false)
+        .unwrap();
     let rare = scanned
-        .beyond(&queries[0], &[], "☃", Script::Common)
+        .beyond(&queries[0], &[], "☃", Script::Common, "", false)
         .unwrap();
     assert_eq!(snowman.glyph('☃'), rare.glyph('☃'));
     assert!(listed(&held));

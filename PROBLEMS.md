@@ -36,14 +36,6 @@ Open development problems, known limits, and performance gaps for FæType. Entri
 - **Check:** `RIVALS_ROUNDS=0 $RIVALS_DIR/run.sh "" 'pictures-art-4096 '` (prints "faetype refuses" while it is true)
 - **Found:** 24/12/2026
 
-### #345 — FæType: with Adobe Blank installed, text in many scripts comes out invisible
-- **Severity:** 3/10 (Low — only where a font made of blank glyphs is installed, as with a package of all Google Fonts, but then whole texts vanish)
-- **Where:** `src/discovery/matching.rs`, `List::covering` (the last step of `fallback`)
-- **Problem:** when none of the families of the font rules has a character, FæType takes the first font in the folders' order that covers it. Adobe Blank covers every character with an empty glyph. Among 4.000 fonts with all Google Fonts it was chosen for 7 of 61 test clusters: Thaana, Cherokee, Bopomofo, Runic, Egyptian hieroglyphs, cuneiform and Gothic, though a Noto font has each. Fontconfig, Pango and Skia choose the Noto font. The same step ignores the language: Simplified and Traditional Chinese and Korean Han characters got Kosugi, a Japanese font, though Noto Sans SC, TC, HK and KR were there (their Google versions, whose names lack "CJK").
-- **Fix:** suggested: pass over fonts whose glyphs for the characters are empty, as Adobe Blank's are, and rank the last step's fonts by whether they cover the run's language.
-- **Check:** `RIVALS_ROUNDS=0 $RIVALS_DIR/run.sh "" 'fonts-fallback-4000'`, whose `agree` line says how many answers differ (24 of 61 now)
-- **Found:** 24/12/2026
-
 ### #118 — FæType: curves take more points than they need, and two operations lie near their budget ceilings
 - **Severity:** 2/10 (Low)
 - **Where:** `src/flatten.rs` (`Pieces::new`), `tests/data/budgets.txt`

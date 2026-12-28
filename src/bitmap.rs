@@ -177,6 +177,29 @@ pub fn has_color_strikes(face: &Face) -> bool {
         .is_some_and(|data| Sbix::parse(data, face.glyph_count).is_ok())
 }
 
+/// Whether an `EBLC`/`CBLC`-indexed bitmap table holds a record for `glyph`.
+/// O(s × (log r + log n)) for s strikes, r index records per strike, and n
+/// glyphs of the largest index subtable searched.
+fn has_eblc_record(font: &Font, loc: Tag, data: Tag, glyph: u16) -> bool {
+    let (Some(eblc), Some(ebdt)) = (font.table(loc), font.table(data)) else {
+        return false;
+    };
+    let (Ok(eblc), Ok(_)) = (Eblc::parse(eblc), Ebdt::parse(ebdt)) else {
+        return false;
+    };
+    (0..eblc.strike_count()).any(|index| {
+        eblc.strike(index)
+            .is_ok_and(|strike| matches!(eblc.locate(&strike, glyph), Ok(Some(_))))
+    })
+}
+
+/// Whether an `EBDT`/`EBLC` strike of the face holds a record for `glyph`.
+/// O(s × (log r + log n)) for s strikes, r index records per strike, and n
+/// glyphs of the largest index subtable searched.
+pub(crate) fn has_coverage_record(face: &Face, glyph: u16) -> bool {
+    glyph < face.glyph_count && has_eblc_record(&face.font(), tag::EBLC, tag::EBDT, glyph)
+}
+
 /// Whether a colour strike of the face, `CBDT` or `sbix`, holds a record
 /// for `glyph`, whether or not it decodes. O(s × (log r + log n)) for s
 /// strikes, r index records per `CBLC` strike, and n glyphs of the
@@ -186,16 +209,8 @@ pub fn has_color_record(face: &Face, glyph: u16) -> bool {
         return false;
     }
     let font = face.font();
-    if let (Some(cblc), Some(cbdt)) = (font.table(tag::CBLC), font.table(tag::CBDT)) {
-        if let (Ok(cblc), Ok(_)) = (Eblc::parse(cblc), Ebdt::parse(cbdt)) {
-            let found = (0..cblc.strike_count()).any(|index| {
-                cblc.strike(index)
-                    .is_ok_and(|strike| matches!(cblc.locate(&strike, glyph), Ok(Some(_))))
-            });
-            if found {
-                return true;
-            }
-        }
+    if has_eblc_record(&font, tag::CBLC, tag::CBDT, glyph) {
+        return true;
     }
     let Some(Ok(sbix)) = font
         .table(tag::SBIX)

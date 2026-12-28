@@ -39,11 +39,12 @@ use super::config::Config;
 use super::files::{self, Files};
 use super::list::List;
 use super::look::{Look, MATCHED, Pick, SORTS, STEPS};
-use super::record::{Axes, FaceRecord, Interval};
+use super::record::{Axes, Coverage, FaceRecord, Interval};
 use super::rules::{self, Pattern};
 use super::{FaceId, FontCollection};
+use crate::bitmap;
 use crate::color;
-use crate::face::Face;
+use crate::face::{Face, FaceInstance, Scratch};
 use crate::lookup::Seed;
 use crate::outline::Setting;
 use crate::shape::{is_default_ignorable, own_shaper, script_tags};
@@ -668,15 +669,6 @@ pub(super) struct RunKind {
 }
 
 impl RunKind {
-    /// What decides the last step's face for a run of `script`. O(1).
-    pub fn ranking(script: Script) -> RunKind {
-        RunKind {
-            tags: ranking_tags(script),
-            row: None,
-            emoji: false,
-        }
-    }
-
     /// The sort of text it is of a [`Look`]: any, emoji, or a row's, one the
     /// fallback of a Han run and then each region's where it was chosen. O(1).
     fn sort(&self) -> usize {
@@ -953,7 +945,12 @@ fn steps(
     };
     let mut emoji = alias("emoji");
     emoji.push(Name::new("Noto Color Emoji"));
-    let default = |region| [Name::new(&format!("Noto Sans CJK {region}"))];
+    let default = |region| {
+        [
+            Name::new(&format!("Noto Sans CJK {region}")),
+            Name::new(&format!("Noto Sans {region}")),
+        ]
+    };
     let (first, second) = (places(&given), places(&added));
     let mut lists = Vec::with_capacity(SORTS * STEPS + 1);
     // Only a row the script or a language chose reorders the aliases; Simplified
@@ -1105,11 +1102,15 @@ impl List {
     /// The face of fallback's last step for `cluster` of a run of `kind`:
     /// among the faces that load, from `files`, the best ranked first face that
     /// covers it, its family narrowed by `query`'s style among its covering
-    /// faces; `None` when no face covers it. O(p × n + g) for the p faces that
-    /// cover a code point of the page of the cluster's first character that
-    /// needs a glyph, its n characters, and the family's g faces, again for each
-    /// face that fails to load, plus [`Pages::new`] the first time, and as for
-    /// `rendering`.
+    /// faces; `None` when no face covers it. Ranks by layout-table support for
+    /// complex scripts, then by CJK region orthography coverage for a CJK row.
+    /// For clusters with visible characters, faces whose glyphs for them draw
+    /// nothing are passed over while any drawing face covers the cluster.
+    /// O(p × n + g) for the p faces that cover a code point of the page of the
+    /// cluster's first character that needs a glyph, its n characters, and the
+    /// family's g faces, again for each face that fails to load or draws
+    /// nothing, plus [`Pages::new`] the first time, outline/bitmap checks for
+    /// candidates tried, and as for `rendering`.
     pub(super) fn covering(
         &self,
         files: &Files,
@@ -1120,7 +1121,10 @@ impl List {
     ) -> Option<Pick> {
         let faces = self.pages().get(cluster.chars().find_map(needed));
         let tags = kind.tags.as_deref();
+        let region = kind.row.map(|row| row.region);
+        let visible = cluster.chars().filter_map(needed).any(expects_ink);
         let mut failed: Vec<FaceId> = Vec::new();
+        let mut blank: Option<Pick> = None;
         loop {
             let fits = |id: &FaceId| {
                 let coverage = self.record(*id).coverage();
@@ -1128,22 +1132,82 @@ impl List {
             };
             let rank = |id: &FaceId| {
                 let face = self.record(*id);
-                rank(face.morx_only, |tag| face.has_script(tag), tags)
+                let script = rank(face.morx_only, |tag| face.has_script(tag), tags);
+                let language = u8::from(region.is_some_and(|r| !covers_region(face.coverage(), r)));
+                (script, language)
             };
-            let first = faces.iter().copied().filter(fits).min_by_key(rank)?;
+            let Some(first) = faces.iter().copied().filter(fits).min_by_key(rank) else {
+                return blank;
+            };
             let family = match self.record(first).family_names().next() {
                 Some(name) => self.families().get(self.records(), &Name::new(name)),
                 None => &[first],
             };
             let faces = family.iter().copied().filter(fits);
-            let selected = select(faces.map(|id| (id, self.record(id))), query)?;
-            let pick = self.pick(files, selected, &rendering);
-            if pick.is_some() {
-                return pick;
+            let Some(selected) = select(faces.map(|id| (id, self.record(id))), query) else {
+                return blank;
+            };
+            if let Some(pick) = self.pick(files, selected, &rendering) {
+                if !visible
+                    || pick
+                        .file
+                        .face(pick.index)
+                        .is_some_and(|face| face_draws(face, cluster))
+                {
+                    return Some(pick);
+                }
+                blank.get_or_insert(pick);
             }
             failed.push(selected.0);
         }
     }
+}
+
+/// Whether `coverage` holds the representative orthography characters of a CJK
+/// `region`: Simplified Chinese, Traditional Chinese, Hong Kong Chinese,
+/// Japanese, or Korean. O(1).
+fn covers_region(coverage: Coverage<'_>, region: &str) -> bool {
+    let sample: &[char] = match region {
+        "SC" => &['这', '们', '为', '时', '说', '产', '进', '还'],
+        "TC" => &['說', '產', '嗎', '呢', '吧', '啊', '這', '為'],
+        "HK" => &['嘅', '咗', '喺', '啲', '嘢', '邨'],
+        "JP" => &['あ', 'い', 'ん', 'ア', 'イ', '込', '働'],
+        "KR" => &['가', '나', '다', '한', '글'],
+        _ => return false,
+    };
+    sample.iter().all(|&c| coverage.contains(c))
+}
+
+/// Whether a glyph for `c`, after [`needed`], is expected to draw something
+/// rather than be intentionally blank, as spaces and controls are. O(1).
+fn expects_ink(c: char) -> bool {
+    c != ' '
+        && !matches!(
+            props::get(c).general_category,
+            GeneralCategory::Cc | GeneralCategory::Cf | GeneralCategory::Zl | GeneralCategory::Zp
+        )
+}
+
+/// Whether `face` draws something for every visible character of `cluster`:
+/// a colour glyph, an `EBDT` bitmap record, or an outline with non-zero
+/// extents. O(n × e) for n characters and their outline extents `e`.
+fn face_draws(face: Arc<Face>, cluster: &str) -> bool {
+    let instance = FaceInstance::new(face, &[]);
+    let mut scratch = Scratch::default();
+    cluster
+        .chars()
+        .filter_map(needed)
+        .filter(|&c| expects_ink(c))
+        .all(|c| {
+            let Some(glyph) = instance.face().glyph(c) else {
+                return false;
+            };
+            color::has_color_glyph(instance.face(), glyph)
+                || bitmap::has_coverage_record(instance.face(), glyph)
+                || instance
+                    .extents(glyph, &mut scratch)
+                    .is_some_and(|extents| extents.width != 0 || extents.height != 0)
+        })
 }
 
 impl Pick {
@@ -1204,11 +1268,14 @@ impl FontCollection {
     /// of that style, before it when it is another region's and after it
     /// when it is the run's own; then the Linux default: for emoji the
     /// `emoji` alias's families and Noto Color Emoji, for a CJK run Noto
-    /// Sans CJK of its row (Kana Japanese, Hangul Korean, Bopomofo
-    /// Traditional Chinese, Han by `language`, else the caller's interface
-    /// language, else the locale's, else Simplified Chinese), and otherwise
-    /// the `sans-serif` alias's families; then any face, the best ranked
-    /// covering face's family narrowed by style among its covering faces.
+    /// Sans CJK and Noto Sans of its row (Kana Japanese, Hangul Korean,
+    /// Bopomofo Traditional Chinese, Han by `language`, else the caller's
+    /// interface language, else the locale's, else Simplified Chinese), and
+    /// otherwise the `sans-serif` alias's families; then any face, the best
+    /// ranked covering face's family narrowed by style among its covering
+    /// faces, ranking by layout-table support for complex scripts, then by CJK
+    /// region coverage for a CJK run, and passing over faces whose glyphs for
+    /// visible characters draw nothing while any drawing face covers it.
     /// Within each step the faces rank as the module describes. `None` when
     /// no face covers it. One that fails to load is passed over. O(as for
     /// `FontCollection::look`), a face load for each face tried, and n
@@ -1269,9 +1336,9 @@ impl FontCollection {
         let options = &self.options;
         let languages = [language, &options.language, &options.environment.locale];
         RunKind {
+            tags: ranking_tags(script),
             row: cjk_row(script, languages).filter(|_| !emoji),
             emoji,
-            ..RunKind::ranking(script)
         }
     }
 }

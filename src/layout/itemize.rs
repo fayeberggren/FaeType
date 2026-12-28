@@ -256,7 +256,7 @@ fn face_of(
         return (Some(face.clone()), presentation);
     }
     let covering_base = || ranked().find(|face| covers(face, base)).cloned();
-    let face = Resolver::beyond(style, cluster, script)
+    let face = Resolver::beyond(style, cluster, script, presentation)
         .or_else(covering_base)
         .or_else(|| first.cloned());
     (face, presentation)
