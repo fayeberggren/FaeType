@@ -109,7 +109,7 @@ impl<'a> Test<'a> {
 const LONG: usize = 8;
 const LONGEST: usize = 1 << 12;
 
-/// The places for searches at first and at most.
+/// The places for what is kept at first and at most.
 const FIRST: usize = 64;
 const MOST: usize = 1 << 12;
 
@@ -144,27 +144,28 @@ pub(super) struct Ends {
     /// What each rule asks of the nearest glyph on the side on which the first one of its
     /// set asks for that, or [`ANY`].
     nearest: Vec<u16>,
-    /// What a search was at, the name of the miss, and the list that it came to, each at
-    /// its [`Ends::place`]. The latest one there stays.
+    /// What a search was at, the name of the miss, and the list that it came to, or the
+    /// address of a set, its name, and its place in `sets`. Each stands at its
+    /// [`Ends::place`], where the latest one stays.
     known: Vec<[u32; 3]>,
     /// How many of those there have been.
-    searches: usize,
+    kept: usize,
     /// The lists: rules by their places in their set, and [`END`] behind the last one.
     left: Vec<u16>,
-    /// What the search at work is at: the place of its set in `sets`, or behind
-    /// [`LISTS`] that of its list in `left`.
-    at: u32,
-    /// Its set, and the rule that it is at, if it is remembered so far.
-    now: Option<((usize, Kind), usize)>,
+    /// The place in `sets` of the latest one that a search began in.
+    set: usize,
+    /// What the search at work is at if it is remembered so far: that place, or behind
+    /// [`LISTS`] the one of its rule in `left`.
+    at: Option<u32>,
 }
 
 /// Behind the place of any set.
 const LISTS: u32 = 1 << 31;
 
 impl Ends {
-    /// Forgets which search was at work, before a set is searched.
+    /// Forgets which search was at work, before a set is searched. O(1).
     pub fn start(&mut self) {
-        self.now = None;
+        self.at = None;
     }
 
     /// The first of `rules`, whose offsets in their set are `offsets`, from `at` on that
@@ -204,16 +205,13 @@ impl Ends {
         if long && at == 1 {
             self.begin(rules, set, learning);
         }
-        if long
-            && self.now == Some((set, at - 1))
+        if let (Some(from), Some(name)) = (self.at, miss.name())
+            && long
             && self.left.len() < FULL
-            && let Some(name) = miss.name()
         {
-            let next = self.search(rules, offsets, (miss, name), &test, learning);
-            self.now = Some((set, next));
-            return next;
+            return self.search(rules, offsets, from, (miss, name), &test, learning);
         }
-        self.now = None;
+        self.at = None;
         let mut next = at;
         while let Some(offset) = number(offsets, next)
             && test.rules_out(table(rules.data, offset))
@@ -221,7 +219,7 @@ impl Ends {
             next += 1;
         }
         work.ask((next - at) * test.questions());
-        if let Some(its) = self.sets.get_mut(self.at as usize)
+        if let Some(its) = self.sets.get_mut(self.set)
             && its.is == set
         {
             its.passed += next - at;
@@ -233,40 +231,41 @@ impl Ends {
     /// somewhere. O(1).
     #[inline(always)]
     pub fn behind(&mut self, at: usize) -> usize {
-        match self.now {
-            // All but the first of the rules that are left.
-            Some((set, rule)) if rule == at - 1 && self.at >= LISTS => {
-                self.at += 1;
-                let next = self.left[(self.at - LISTS) as usize].into();
-                self.now = Some((set, next));
-                next
-            }
-            _ => {
-                self.now = None;
-                at
-            }
-        }
+        // All but the first of the rules that are left.
+        self.at = self.at.filter(|&its| its >= LISTS);
+        self.at.as_mut().map_or(at, |its| {
+            *its += 1;
+            self.left[(*its - LISTS) as usize].into()
+        })
     }
 
     /// Begins a search at the first of `rules`, which is remembered if its `set` is taken
-    /// in. O(sets), and O(rules) when it is.
+    /// in. O(1), and O(rules) when it is.
     fn begin(&mut self, rules: &Rules, set: (usize, Kind), learning: &Work) {
         let listed = self.left.len().max(16 * self.sets.len());
         if listed.max(self.nearest.len()) >= FULL {
             *self = Ends::default();
         }
-        let place = self.sets.iter().position(|its| its.is == set);
-        learning.pass(place.unwrap_or(self.sets.len()) as u64);
-        let place = place.unwrap_or_else(|| {
-            self.sets.push(Set {
-                is: set,
-                passed: 0,
-                first: None,
+        // A miss has a name above any of these (at least 1 << 30).
+        let (low, high) = (set.0 as u32, (set.0 as u64 >> 32) as u32);
+        let name = ((high << 3) & ((1 << 29) - 1)) | (set.1 as u32 + 1);
+        let place = self
+            .known(low, name)
+            .filter(|&place| {
+                self.sets
+                    .get(place as usize)
+                    .is_some_and(|its| its.is == set)
+            })
+            .unwrap_or_else(|| {
+                self.sets.push(Set {
+                    is: set,
+                    passed: 0,
+                    first: None,
+                });
+                self.keep([low, name, self.sets.len() as u32 - 1])
             });
-            self.sets.len() - 1
-        });
-        self.at = place as u32;
-        let its = &mut self.sets[place];
+        self.set = place as usize;
+        let its = &mut self.sets[self.set];
         if its.first.is_none() && its.passed >= rules.len() {
             its.first = Some(self.nearest.len());
             let side = side_of(rules);
@@ -279,31 +278,29 @@ impl Ends {
             }));
             learning.ask(rules.len());
         }
-        self.now = its.first.map(|_| (set, 0));
+        self.at = its.first.map(|_| place);
     }
 
-    /// As [`Ends::next`] in a set that is taken in.
+    /// As [`Ends::next`] in a set that is taken in. O(rules left), or O(1) if the search
+    /// is known.
     fn search(
         &mut self,
         rules: &Rules,
         offsets: &[u8],
+        from: u32,
         (miss, name): (&Miss, u32),
         test: &Test,
         learning: &Work,
     ) -> usize {
-        if self.known.is_empty() {
-            self.known.resize(FIRST, [0; 3]);
-        }
-        let place = self.place(self.at, name);
-        if self.known[place][..2] != [self.at, name] {
+        let list = self.known(from, name).unwrap_or_else(|| {
             let start = self.left.len();
             let out = |rule: u16| {
                 let offset = number(offsets, rule.into()).unwrap_or(0);
                 test.rules_out(table(rules.data, offset))
             };
             let mut asked = 0;
-            if self.at < LISTS {
-                let first = self.sets[self.at as usize].first.unwrap_or(0);
+            if from < LISTS {
+                let first = self.sets[from as usize].first.unwrap_or(0);
                 let all = &self.nearest[first..first + rules.len()];
                 let sure = miss.same.is_empty();
                 let is_nearest = miss.distance == 0 && Some(miss.side) == side_of(rules);
@@ -329,7 +326,7 @@ impl Ends {
                 learning.pass(all.len() as u64);
             } else {
                 // Behind the rule that has failed.
-                let mut place = (self.at - LISTS) as usize + 1;
+                let mut place = (from - LISTS) as usize + 1;
                 while self.left[place] != END {
                     if !out(self.left[place]) {
                         self.left.push(self.left[place]);
@@ -339,33 +336,41 @@ impl Ends {
             }
             self.left.push(END);
             learning.ask(asked * test.questions());
-            self.known[place] = [self.at, name, LISTS + start as u32];
-            self.at = LISTS + start as u32;
-            self.searches += 1;
-            if 4 * self.searches > 3 * self.known.len() && self.known.len() < MOST {
-                self.grow();
-            }
-        } else {
-            self.at = self.known[place][2];
-        }
-        self.left[(self.at - LISTS) as usize].into()
+            self.keep([from, name, LISTS + start as u32])
+        });
+        self.at = Some(list);
+        self.left[(list - LISTS) as usize].into()
     }
 
-    /// Where a search with `name` from `at` is kept. O(1).
+    /// Where what is kept for `name` from `at` stands. O(1).
     fn place(&self, at: u32, name: u32) -> usize {
         let key = u64::from(at) << 32 | u64::from(name);
-        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & (self.known.len() - 1)
+        let last = self.known.len().wrapping_sub(1);
+        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & last
     }
 
-    /// Doubles the places for searches. O(places).
-    fn grow(&mut self) {
-        let new = vec![[0; 3]; 2 * self.known.len()];
-        let old = replace(&mut self.known, new);
-        // A search has a name above 0.
-        for its in old.into_iter().filter(|its| its[1] > 0) {
-            let place = self.place(its[0], its[1]);
-            self.known[place] = its;
+    /// What is kept for `name` from `at`. O(1).
+    fn known(&self, at: u32, name: u32) -> Option<u32> {
+        let its = self.known.get(self.place(at, name))?;
+        (its[..2] == [at, name]).then_some(its[2])
+    }
+
+    /// Keeps `new`, and gives its last number. O(1), and O(places) where they double.
+    fn keep(&mut self, new: [u32; 3]) -> u32 {
+        if 4 * self.kept >= 3 * self.known.len() && self.known.len() < MOST {
+            let more = vec![[0; 3]; (2 * self.known.len()).max(FIRST)];
+            // Each has a name above 0.
+            for its in replace(&mut self.known, more) {
+                if its[1] > 0 {
+                    let place = self.place(its[0], its[1]);
+                    self.known[place] = its;
+                }
+            }
         }
+        let place = self.place(new[0], new[1]);
+        self.known[place] = new;
+        self.kept += 1;
+        new[2]
     }
 }
 
