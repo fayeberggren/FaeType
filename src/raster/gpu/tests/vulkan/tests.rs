@@ -9,7 +9,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::types::*;
-use super::{Gpu, Watchdog, icd};
+use super::{
+    Gpu, Validation, ValidationState, Watchdog, icd, parse_thread_count, validation_callback,
+};
 
 #[test]
 fn structure_layouts_match_vulkan_core_h() {
@@ -570,4 +572,130 @@ fn open_cpu_reports_missing_lavapipe_without_touching_hardware() {
         assert!(error.contains("vulkan-swrast"), "{error}");
         assert!(error.contains("lvp_icd"), "{error}");
     }
+}
+
+#[test]
+fn validation_callback_handles_messages_nulls_and_poisoned_mutex() {
+    let validation = Validation::new();
+    let user_data = validation.state.cast();
+    let empty_data = DebugUtilsMessengerCallbackDataEXT {
+        s_type: 0,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_message_id_name: std::ptr::null(),
+        message_id_number: 0,
+        p_message: std::ptr::null(),
+        queue_label_count: 0,
+        p_queue_labels: std::ptr::null(),
+        cmd_buf_label_count: 0,
+        p_cmd_buf_labels: std::ptr::null(),
+        object_count: 0,
+        p_objects: std::ptr::null(),
+    };
+    let warning = DebugUtilsMessengerCallbackDataEXT {
+        p_message: c"harmless warning".as_ptr(),
+        ..empty_data
+    };
+    let non_utf8 = b"bad \xff utf8\0";
+    let error = DebugUtilsMessengerCallbackDataEXT {
+        p_message: non_utf8.as_ptr().cast(),
+        ..empty_data
+    };
+
+    // SAFETY: every pointer passed here is either null (which the callback
+    // handles) or points to a live stack/owned value for the call's duration.
+    unsafe {
+        assert_eq!(
+            validation_callback(
+                DEBUG_UTILS_MESSAGE_SEVERITY_WARNING,
+                DEBUG_UTILS_MESSAGE_TYPE_VALIDATION,
+                &warning,
+                user_data,
+            ),
+            FALSE
+        );
+        assert_eq!(
+            validation_callback(
+                DEBUG_UTILS_MESSAGE_SEVERITY_ERROR,
+                DEBUG_UTILS_MESSAGE_TYPE_VALIDATION,
+                &error,
+                user_data,
+            ),
+            FALSE
+        );
+        assert_eq!(
+            validation_callback(
+                DEBUG_UTILS_MESSAGE_SEVERITY_ERROR,
+                DEBUG_UTILS_MESSAGE_TYPE_VALIDATION,
+                &empty_data,
+                user_data,
+            ),
+            FALSE
+        );
+        assert_eq!(
+            validation_callback(
+                DEBUG_UTILS_MESSAGE_SEVERITY_ERROR,
+                DEBUG_UTILS_MESSAGE_TYPE_GENERAL,
+                std::ptr::null(),
+                user_data,
+            ),
+            FALSE
+        );
+        assert_eq!(
+            validation_callback(
+                DEBUG_UTILS_MESSAGE_SEVERITY_ERROR,
+                DEBUG_UTILS_MESSAGE_TYPE_GENERAL,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            ),
+            FALSE
+        );
+    }
+
+    assert_eq!(
+        validation.take_errors(),
+        vec![
+            "bad \u{fffd} utf8".to_string(),
+            "<null message>".to_string(),
+            "<null callback data>".to_string(),
+        ]
+    );
+
+    // Poison `ValidationState::errors` and verify the callback and
+    // `take_errors` both recover without panicking.
+    let state_ptr = validation.state;
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `state_ptr` is owned by `validation` for this test.
+        let state: &ValidationState = unsafe { &*state_ptr };
+        let _guard = state.errors.lock().unwrap();
+        panic!("poison mutex");
+    }));
+    let after_poison = DebugUtilsMessengerCallbackDataEXT {
+        p_message: c"after poison".as_ptr(),
+        ..empty_data
+    };
+    // SAFETY: `after_poison` and `user_data` are live for this call.
+    unsafe {
+        assert_eq!(
+            validation_callback(
+                DEBUG_UTILS_MESSAGE_SEVERITY_ERROR,
+                DEBUG_UTILS_MESSAGE_TYPE_VALIDATION,
+                &after_poison,
+                user_data,
+            ),
+            FALSE
+        );
+    }
+    assert_eq!(validation.take_errors(), vec!["after poison".to_string()]);
+}
+
+#[test]
+fn parses_proc_status_thread_count() {
+    assert_eq!(
+        parse_thread_count("Name:\tfaetype\nThreads:\t2\nSigQ:\t0/123\n"),
+        Some(2)
+    );
+    assert_eq!(parse_thread_count("Threads: 1\n"), Some(1));
+    assert_eq!(parse_thread_count("Name:\tfaetype\n"), None);
+    assert_eq!(parse_thread_count("Threads:\tabc\n"), None);
 }

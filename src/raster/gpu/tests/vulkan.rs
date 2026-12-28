@@ -90,9 +90,89 @@ const VALIDATION_LAYER: &CStr = c"VK_LAYER_KHRONOS_validation";
 /// The debug-utils instance extension, enabled only in validated CPU mode.
 const DEBUG_UTILS: &CStr = c"VK_EXT_debug_utils";
 
+/// Loader variables that can add hardware ICDs, filter drivers, or
+/// re-enable implicit layers even when `VK_DRIVER_FILES` and
+/// `VK_LOADER_LAYERS_DISABLE` are set.
+const CONFLICTING_LOADER_VARS: [&str; 7] = [
+    "VK_ADD_DRIVER_FILES",
+    "VK_ICD_FILENAMES",
+    "VK_LOADER_DRIVERS_DISABLE",
+    "VK_LOADER_DRIVERS_SELECT",
+    "VK_LOADER_LAYERS_ALLOW",
+    "VK_LOADER_LAYERS_ENABLE",
+    "VK_INSTANCE_LAYERS",
+];
+
+/// Parses the `Threads:` field of Linux `/proc/self/status`. O(n) for n
+/// bytes.
+fn parse_thread_count(status: &str) -> Option<usize> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Threads:"))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Restricts the Khronos Vulkan loader environment to `manifests` with
+/// implicit layers disabled, at most once per process, before
+/// `libvulkan.so.1` or a watchdog thread starts.
+fn configure_loader_env(manifests: &[PathBuf]) -> Result<(), String> {
+    static LOADER_ENV: OnceLock<Result<(), String>> = OnceLock::new();
+    LOADER_ENV
+        .get_or_init(|| {
+            let driver_files = std::env::join_paths(manifests)
+                .map_err(|error| format!("joining CPU ICD paths: {error}"))?;
+            let already_locked_down = std::env::var_os("VK_DRIVER_FILES").as_deref()
+                == Some(driver_files.as_os_str())
+                && std::env::var_os("VK_LOADER_LAYERS_DISABLE").as_deref()
+                    == Some(std::ffi::OsStr::new("~implicit~"))
+                && std::env::var_os("NODEVICE_SELECT").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+                && CONFLICTING_LOADER_VARS
+                    .iter()
+                    .all(|name| std::env::var_os(name).is_none());
+            if already_locked_down {
+                return Ok(());
+            }
+            let status = std::fs::read_to_string("/proc/self/status").map_err(|error| {
+                format!("reading /proc/self/status before configuring libvulkan.so.1: {error}")
+            })?;
+            let threads =
+                parse_thread_count(&status).ok_or("missing Threads count in /proc/self/status")?;
+            if threads > 2 {
+                return Err(format!(
+                    "FAETYPE_TEST_GPU_VALIDATE=1 requires --test-threads=1 so the Vulkan \
+                     loader environment can be configured without concurrent test threads \
+                     (found {threads} threads)"
+                ));
+            }
+            // SAFETY: runs at most once before `open_cpu` spawns its
+            // watchdog thread and while at most two threads exist (the
+            // test harness's main thread waiting on this test, and this
+            // test thread itself), so no other thread reads the process
+            // environment concurrently.
+            unsafe {
+                std::env::set_var("VK_DRIVER_FILES", &driver_files);
+                std::env::set_var("VK_LOADER_LAYERS_DISABLE", "~implicit~");
+                std::env::set_var("NODEVICE_SELECT", "1");
+                for name in CONFLICTING_LOADER_VARS {
+                    std::env::remove_var(name);
+                }
+            }
+            Ok(())
+        })
+        .clone()
+}
+
 struct ValidationState {
     errors: Mutex<Vec<String>>,
 }
+
+const _: () = {
+    const fn assert_sync<T: Sync>() {}
+    assert_sync::<ValidationState>();
+};
 
 /// A `VK_EXT_debug_utils` messenger and the error list its callback fills.
 struct Validation {
@@ -186,35 +266,38 @@ unsafe extern "system" fn validation_callback(
     data: *const DebugUtilsMessengerCallbackDataEXT,
     user_data: *mut c_void,
 ) -> Bool32 {
-    let is_error = severity & DEBUG_UTILS_MESSAGE_SEVERITY_ERROR != 0;
-    let level = if is_error { "error" } else { "warning" };
-    let message = if data.is_null() {
-        "<null callback data>".to_string()
-    } else {
-        // SAFETY: Vulkan passes a valid callback data structure for the
-        // duration of the call.
-        let data = unsafe { &*data };
-        if data.p_message.is_null() {
-            "<null message>".to_string()
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let is_error = severity & DEBUG_UTILS_MESSAGE_SEVERITY_ERROR != 0;
+        let level = if is_error { "error" } else { "warning" };
+        let message = if data.is_null() {
+            "<null callback data>".to_string()
         } else {
-            // SAFETY: `p_message` is a NUL-terminated string for the
+            // SAFETY: Vulkan passes a valid callback data structure for the
             // duration of the call.
-            unsafe { CStr::from_ptr(data.p_message) }
-                .to_string_lossy()
-                .into_owned()
+            let data = unsafe { &*data };
+            if data.p_message.is_null() {
+                "<null message>".to_string()
+            } else {
+                // SAFETY: `p_message` is a NUL-terminated string for the
+                // duration of the call.
+                unsafe { CStr::from_ptr(data.p_message) }
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        };
+        let _ = writeln!(std::io::stderr(), "vulkan validation {level}: {message}");
+        if is_error && !user_data.is_null() {
+            // SAFETY: `user_data` is the `ValidationState` pointer created by
+            // `Box::into_raw` and kept alive past `vkDestroyInstance`;
+            // `ValidationState` is `Sync`, so concurrent callbacks are sound.
+            let state = unsafe { &*user_data.cast::<ValidationState>() };
+            state
+                .errors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(message);
         }
-    };
-    let _ = writeln!(std::io::stderr(), "vulkan validation {level}: {message}");
-    if is_error && !user_data.is_null() {
-        // SAFETY: `user_data` is the `ValidationState` pointer created by
-        // `Box::into_raw` and kept alive past `vkDestroyInstance`.
-        let state = unsafe { &*user_data.cast::<ValidationState>() };
-        state
-            .errors
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(message);
-    }
+    }));
     FALSE
 }
 
@@ -342,9 +425,11 @@ impl Gpu {
     /// `lavapipe`) device without touching any hardware GPU or DRM render
     /// node. Requires `robustBufferAccess`, `synchronization2`, and any
     /// queue family with `VK_QUEUE_COMPUTE_BIT`, and uses
-    /// [`CPU_FENCE_TIMEOUT`]. When `validate` is true, loads
-    /// `libvulkan.so.1` restricted to `lvp_icd*.json` with implicit layers
-    /// disabled and enables `VK_LAYER_KHRONOS_validation`.
+    /// [`CPU_FENCE_TIMEOUT`]. When `validate` is true, restricts
+    /// `VK_DRIVER_FILES` to `lvp_icd*.json`, disables implicit layers and
+    /// conflicting loader overrides (requiring `--test-threads=1` when the
+    /// process environment is not already locked down), loads
+    /// `libvulkan.so.1`, and enables `VK_LAYER_KHRONOS_validation`.
     pub fn open_cpu(validate: bool) -> Result<Gpu, String> {
         let manifests = icd::cpu_manifests();
         if manifests.is_empty() {
@@ -356,24 +441,7 @@ impl Gpu {
             );
         }
         if validate {
-            static LOADER_ENV: OnceLock<Result<(), String>> = OnceLock::new();
-            LOADER_ENV
-                .get_or_init(|| {
-                    let driver_files = std::env::join_paths(&manifests)
-                        .map_err(|error| format!("joining CPU ICD paths: {error}"))?;
-                    // SAFETY: runs at most once before this path spawns its
-                    // watchdog thread, and device tests run with
-                    // `--test-threads=1`. Restricting `VK_DRIVER_FILES` and
-                    // disabling implicit layers keeps `libvulkan.so.1` from
-                    // loading any hardware ICD or desktop layer.
-                    unsafe {
-                        std::env::set_var("VK_DRIVER_FILES", &driver_files);
-                        std::env::set_var("VK_LOADER_LAYERS_DISABLE", "~implicit~");
-                        std::env::set_var("NODEVICE_SELECT", "1");
-                    }
-                    Ok(())
-                })
-                .clone()?;
+            configure_loader_env(&manifests)?;
         }
         let watchdog = Watchdog::start();
         watchdog.guard("opening the device", CALL_LIMIT, || {
@@ -498,8 +566,22 @@ impl Gpu {
         };
         // On failure the partly made context drops, destroying what it
         // holds.
-        gpu.shared_objects(device.1)
-            .map_err(|error| format!("{}: {error}", gpu.name))?;
+        if let Err(error) = gpu.shared_objects(device.1) {
+            let validation_errors = gpu
+                .validation
+                .as_ref()
+                .map(Validation::take_errors)
+                .unwrap_or_default();
+            return if validation_errors.is_empty() {
+                Err(format!("{}: {error}", gpu.name))
+            } else {
+                Err(format!(
+                    "{}: {error}; Vulkan validation error(s):\n{}",
+                    gpu.name,
+                    validation_errors.join("\n")
+                ))
+            };
+        }
         gpu.check_validation()?;
         Ok(gpu)
     }

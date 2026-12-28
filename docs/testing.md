@@ -124,8 +124,11 @@ The tests need:
     `VK_KHR_global_priority`, or compute-only family is required);
   - with `FAETYPE_TEST_GPU_VALIDATE=1`, `libvulkan.so.1` and
     `VK_LAYER_KHRONOS_validation`. The tests restrict `VK_DRIVER_FILES` to the
-    `lvp_icd*.json` manifests and disable implicit layers (`~implicit~` and
-    `NODEVICE_SELECT=1`) before loading `libvulkan.so.1`, enable
+    `lvp_icd*.json` manifests, clear conflicting loader overrides
+    (`VK_ADD_DRIVER_FILES`, `VK_ICD_FILENAMES`, driver and layer overrides),
+    and disable implicit layers (`~implicit~` and `NODEVICE_SELECT=1`) before
+    loading `libvulkan.so.1` (requiring `--test-threads=1` or a single
+    `--exact` test when the environment is not already locked down), enable
     `VK_EXT_debug_utils`, print validation warnings and errors to standard
     error, and fail the test on any validation error.
 

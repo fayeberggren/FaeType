@@ -619,8 +619,9 @@ macro_rules! structure_types {
         impl Default for $name {
             fn default() -> $name {
                 // SAFETY: every field is an integer, a raw pointer, a
-                // handle, or an array or structure of them, for all of
-                // which all-zero bytes are a valid value.
+                // handle, a nullable function pointer (`Option<fn>`), or an
+                // array or structure of them, for all of which all-zero
+                // bytes are a valid value.
                 let mut value: $name = unsafe { std::mem::zeroed() };
                 value.s_type = $value;
                 value

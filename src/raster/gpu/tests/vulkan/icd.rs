@@ -5,7 +5,9 @@
 //! with `dlopen`, and the loader–driver interface negotiated
 //! (`vk_icdNegotiateLoaderICDInterfaceVersion`) before
 //! `vk_icdGetInstanceProcAddr` is called, as the Khronos loader–driver
-//! interface (`LoaderDriverInterface.md`) requires.
+//! interface (`LoaderDriverInterface.md`) requires. In validated CPU mode
+//! alone, [`load_loader`] opens `libvulkan.so.1` after the caller restricts
+//! the loader to `lvp_icd*.json` manifests and disables implicit layers.
 //!
 //! The standard library has no dynamic loading, so this module declares
 //! the C library's `dlopen`, `dlsym`, and `dlerror`.
