@@ -3012,16 +3012,19 @@ fn last_step_skips_blank_glyph_faces_when_a_drawing_face_exists() {
     // Adobe Blank puts a 1-point contour at (0, 0) with bbox (0, 0, 0, 0).
     let point = glyf::simple_glyph(&[vec![(0, 0, true)]], false);
     let empty: Vec<u8> = Vec::new();
-    // Chars covered: ' ' (space), 'ހ' (Thaana), '𐌰' (Gothic), '𓀀' (only in blank).
+    // Chars covered: ' ' (space), 'ހ' (Thaana), '𐌰' (Gothic), '𓀀' (only in
+    // blank), U+3164 (Hangul filler), and U+2800 (Braille blank).
     let blank_point = font(&Spec {
         glyphs: vec![
             drawn.clone(),
             point.clone(),
             point.clone(),
             point.clone(),
-            point,
+            point.clone(),
+            point.clone(),
+            point.clone(),
         ],
-        ..spec("Adobe Blank", " ހ𐌰𓀀")
+        ..spec("Adobe Blank", " ހ𐌰𓀀\u{3164}\u{2800}")
     });
     let blank_empty = font(&Spec {
         glyphs: vec![drawn.clone(), empty.clone(), empty],
@@ -3032,8 +3035,8 @@ fn last_step_skips_blank_glyph_faces_when_a_drawing_face_exists() {
         ..spec("Noto Sans Thaana", "ހ")
     });
     let real_gothic = font(&Spec {
-        glyphs: vec![drawn.clone(), drawn],
-        ..spec("Noto Sans Gothic", "𐌰")
+        glyphs: vec![drawn.clone(), drawn.clone(), drawn.clone(), drawn.clone()],
+        ..spec("Noto Sans Gothic", "𐌰\u{3164}\u{2800}")
     });
     let collection = collection_of(
         &root,
@@ -3051,8 +3054,13 @@ fn last_step_skips_blank_glyph_faces_when_a_drawing_face_exists() {
         pick("ހ", Script::Thaana).as_deref(),
         Some("Noto Sans Thaana")
     );
+    // Visible character paired with a variation selector or ZWJ still skips blank.
     assert_eq!(
-        pick("𐌰", Script::Gothic).as_deref(),
+        pick("ހ\u{fe0f}", Script::Thaana).as_deref(),
+        Some("Noto Sans Thaana")
+    );
+    assert_eq!(
+        pick("𐌰\u{200d}", Script::Gothic).as_deref(),
         Some("Noto Sans Gothic")
     );
     // When only a blank face covers the character, it still serves as last resort.
@@ -3060,8 +3068,51 @@ fn last_step_skips_blank_glyph_faces_when_a_drawing_face_exists() {
         pick("𓀀", Script::EgyptianHieroglyphs).as_deref(),
         Some("Adobe Blank")
     );
-    // A space character expects no ink, so the first covering face stays.
-    assert_eq!(pick(" ", Script::Common).as_deref(), Some("Adobe Blank"));
+    // Spaces, default-ignorable format chars, Hangul fillers, and Braille blank
+    // expect no ink, so the first covering face stays.
+    for (cluster, script) in [
+        (" ", Script::Common),
+        ("\u{200d}", Script::Common),
+        ("\u{00ad}", Script::Common),
+        ("\u{3164}", Script::Hangul),
+        ("\u{2800}", Script::Braille),
+    ] {
+        assert_eq!(
+            pick(cluster, script).as_deref(),
+            Some("Adobe Blank"),
+            "{cluster:?}"
+        );
+    }
+
+    // Blank-face skipping is bounded so a directory of many blank fonts does
+    // not open thousands of files per cluster.
+    let many_root = TempDir::new("blank-fallback-cap");
+    let mut many_files: Vec<(String, Vec<u8>)> = (0..35)
+        .map(|i| {
+            let data = font(&Spec {
+                glyphs: vec![drawn.clone(), point.clone()],
+                names: vec![(16, format!("Blank {i:02}"))],
+                ..spec("Blank", "ހ")
+            });
+            (format!("{i:02}-blank.ttf"), data)
+        })
+        .collect();
+    many_files.push((
+        "99-real.ttf".into(),
+        font(&Spec {
+            glyphs: vec![drawn.clone(), drawn],
+            ..spec("Real Thaana", "ހ")
+        }),
+    ));
+    let many_refs: Vec<(&str, Vec<u8>)> = many_files
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.clone()))
+        .collect();
+    let many = collection_of(&many_root, "", &many_refs);
+    assert_eq!(
+        fallback_family(&many, &[], "ހ", Script::Thaana, "", false).as_deref(),
+        Some("Blank 00")
+    );
 }
 
 #[test]
@@ -3150,6 +3201,22 @@ fn last_step_and_defaults_prefer_matching_cjk_language() {
             .unwrap();
         assert_eq!(family_of(&beyond), expected, "beyond {lang}");
     }
+
+    // Without an HK-specific font, Hong Kong runs prefer Traditional Chinese
+    // ahead of an earlier Japanese font.
+    let hk_root = TempDir::new("cjk-covering-hk-tc");
+    let hk_collection = collection_of(
+        &hk_root,
+        "",
+        &[
+            ("0-jp.ttf", font(&spec("Kosugi", "中あいんアイ込働"))),
+            ("1-tc.ttf", font(&spec("TradFont", "中說產嗎呢吧啊這為"))),
+        ],
+    );
+    assert_eq!(
+        fallback_family(&hk_collection, &[], "中", Script::Han, "zh-HK", false).as_deref(),
+        Some("TradFont")
+    );
 }
 
 /// A watcher of the `fonts` in `root`, which it writes, and of the

@@ -1103,14 +1103,17 @@ impl List {
     /// among the faces that load, from `files`, the best ranked first face that
     /// covers it, its family narrowed by `query`'s style among its covering
     /// faces; `None` when no face covers it. Ranks by layout-table support for
-    /// complex scripts, then by CJK region orthography coverage for a CJK row.
-    /// For clusters with visible characters, faces whose glyphs for them draw
-    /// nothing are passed over while any drawing face covers the cluster.
-    /// O(p × n + g) for the p faces that cover a code point of the page of the
-    /// cluster's first character that needs a glyph, its n characters, and the
-    /// family's g faces, again for each face that fails to load or draws
-    /// nothing, plus [`Pages::new`] the first time, outline/bitmap checks for
-    /// candidates tried, and as for `rendering`.
+    /// complex scripts, then by CJK region orthography coverage for a CJK row
+    /// (with Hong Kong preferring Traditional Chinese over other regions). For
+    /// clusters with visible characters, at most [`MAX_BLANK_TRIED`] faces
+    /// whose glyphs for them draw nothing are passed over while any drawing
+    /// face covers the cluster, keeping the first blank face as a last resort.
+    /// O(p × n + g) expected for the p faces that cover a code point of the
+    /// page of the cluster's first character that needs a glyph, its n
+    /// characters, and the family's g faces, again for each face that fails to
+    /// load or draws nothing (at most [`MAX_BLANK_TRIED`] blank faces), plus
+    /// [`Pages::new`] the first time, [`face_draws`] for candidates tried, and
+    /// as for `rendering`.
     pub(super) fn covering(
         &self,
         files: &Files,
@@ -1123,17 +1126,20 @@ impl List {
         let tags = kind.tags.as_deref();
         let region = kind.row.map(|row| row.region);
         let visible = cluster.chars().filter_map(needed).any(expects_ink);
-        let mut failed: Vec<FaceId> = Vec::new();
+        let mut failed: HashSet<FaceId, Seed> = HashSet::default();
         let mut blank: Option<Pick> = None;
+        let mut blank_tried = 0usize;
         loop {
             let fits = |id: &FaceId| {
-                let coverage = self.record(*id).coverage();
-                covers(|c| coverage.contains(c), cluster) && !failed.contains(id)
+                !failed.contains(id) && {
+                    let coverage = self.record(*id).coverage();
+                    covers(|c| coverage.contains(c), cluster)
+                }
             };
             let rank = |id: &FaceId| {
                 let face = self.record(*id);
                 let script = rank(face.morx_only, |tag| face.has_script(tag), tags);
-                let language = u8::from(region.is_some_and(|r| !covers_region(face.coverage(), r)));
+                let language = region.map_or(0, |r| region_rank(face.coverage(), r));
                 (script, language)
             };
             let Some(first) = faces.iter().copied().filter(fits).min_by_key(rank) else {
@@ -1148,18 +1154,47 @@ impl List {
                 return blank;
             };
             if let Some(pick) = self.pick(files, selected, &rendering) {
-                if !visible
+                let draws = !visible
                     || pick
                         .file
                         .face(pick.index)
-                        .is_some_and(|face| face_draws(face, cluster))
-                {
+                        .is_some_and(|face| face_draws(face, cluster));
+                if draws {
+                    if let Some(skipped) = blank {
+                        skipped.file.rest();
+                    }
                     return Some(pick);
                 }
-                blank.get_or_insert(pick);
+                blank_tried += 1;
+                if blank.is_none() {
+                    blank = Some(pick);
+                } else {
+                    pick.file.rest();
+                }
+                if blank_tried >= MAX_BLANK_TRIED {
+                    return blank;
+                }
             }
-            failed.push(selected.0);
+            failed.insert(selected.0);
         }
+    }
+}
+
+/// The most blank-glyph faces [`List::covering`] opens and passes over before
+/// returning the first blank face as a last resort, bounding fallback work in
+/// directories of blank fonts.
+const MAX_BLANK_TRIED: usize = 32;
+
+/// How well `coverage` fits a CJK `region`, lower first: 0 when it covers the
+/// region's representative orthography, 1 for a Hong Kong run when it covers
+/// Traditional Chinese, and 2 otherwise. O(1).
+fn region_rank(coverage: Coverage<'_>, region: &str) -> u8 {
+    if covers_region(coverage, region) {
+        0
+    } else if region == "HK" && covers_region(coverage, "TC") {
+        1
+    } else {
+        2
     }
 }
 
@@ -1179,18 +1214,23 @@ fn covers_region(coverage: Coverage<'_>, region: &str) -> bool {
 }
 
 /// Whether a glyph for `c`, after [`needed`], is expected to draw something
-/// rather than be intentionally blank, as spaces and controls are. O(1).
+/// rather than be intentionally blank, as spaces, controls, Hangul fillers,
+/// and Braille blank are. O(1).
 fn expects_ink(c: char) -> bool {
-    c != ' '
+    let props = props::get(c);
+    !matches!(c, ' ' | '\u{2800}')
+        && !props.default_ignorable
         && !matches!(
-            props::get(c).general_category,
+            props.general_category,
             GeneralCategory::Cc | GeneralCategory::Cf | GeneralCategory::Zl | GeneralCategory::Zp
         )
 }
 
 /// Whether `face` draws something for every visible character of `cluster`:
 /// a colour glyph, an `EBDT` bitmap record, or an outline with non-zero
-/// extents. O(n × e) for n characters and their outline extents `e`.
+/// extents. O(n) times [`Face::glyph`], [`color::has_color_glyph`],
+/// [`bitmap::has_coverage_record`], and [`FaceInstance::extents`] for n
+/// characters.
 fn face_draws(face: Arc<Face>, cluster: &str) -> bool {
     let instance = FaceInstance::new(face, &[]);
     let mut scratch = Scratch::default();
@@ -1274,8 +1314,9 @@ impl FontCollection {
     /// otherwise the `sans-serif` alias's families; then any face, the best
     /// ranked covering face's family narrowed by style among its covering
     /// faces, ranking by layout-table support for complex scripts, then by CJK
-    /// region coverage for a CJK run, and passing over faces whose glyphs for
-    /// visible characters draw nothing while any drawing face covers it.
+    /// region coverage for a CJK run (Hong Kong preferring Traditional Chinese
+    /// ahead of other regions), and passing over at most 32 faces whose glyphs
+    /// for visible characters draw nothing while any drawing face covers it.
     /// Within each step the faces rank as the module describes. `None` when
     /// no face covers it. One that fails to load is passed over. O(as for
     /// `FontCollection::look`), a face load for each face tried, and n

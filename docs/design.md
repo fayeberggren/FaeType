@@ -1789,10 +1789,11 @@ A run's faces are tried in four steps, per script and language:
 2. The families that the aliases add.
 3. The Linux default of the table below.
 4. Any face that covers the cluster. For a CJK run, faces that cover the run's
-   region's representative orthography rank ahead of others. For clusters with
-   visible characters, faces whose glyphs for them draw nothing (empty outlines
-   and no colour or bitmap glyph, such as Adobe Blank) are passed over while any
-   drawing face covers the cluster.
+   region's representative orthography rank ahead of others (Hong Kong prefers
+   Traditional Chinese ahead of other regions). For clusters with visible
+   characters, at most 32 faces whose glyphs for them draw nothing (empty
+   outlines and no colour or bitmap glyph, such as Adobe Blank) are passed over
+   while any drawing face covers the cluster.
 
 Testing coverage takes O(1) per code point. The last step tests only the faces
 that cover something in the same page of 256 code points, which an index made
