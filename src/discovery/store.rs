@@ -97,10 +97,7 @@ impl Store {
         } = &options.environment;
         let mut key = Writer::default();
         let own = [&options.config, home, data_home, config_home].map(Option::as_deref);
-        let paths = own
-            .into_iter()
-            .chain(data_dirs.iter().map(|dir| Some(&**dir)));
-        for path in paths {
+        let add = |key: &mut Writer, path: Option<&Path>| {
             let path = path.map(|path| match path.is_relative() {
                 true => Cow::Owned(config::absolute(path)),
                 false => Cow::Borrowed(path),
@@ -108,7 +105,10 @@ impl Store {
             // No path is empty.
             let path = path.as_deref().unwrap_or(Path::new(""));
             key.bytes(path.as_os_str().as_bytes());
-        }
+        };
+        own.into_iter().for_each(|path| add(&mut key, path));
+        key.u32(data_dirs.len() as u32);
+        data_dirs.iter().for_each(|dir| add(&mut key, Some(dir)));
         Some(Store { dir, key })
     }
 
@@ -178,13 +178,17 @@ impl Store {
 
     /// Removes from the directory each file of a store that nothing wrote for
     /// [`UNUSED`], counted from now either way, and what is past the first
-    /// [`MOST`]; not the index of this one, which is given the present time. A
-    /// file it fails to remove stays, for the next time. O(e) for e entries.
+    /// [`MOST`]; not the index or basis of this one, whose index is given the
+    /// present time. A file it fails to remove stays, for the next time. O(e)
+    /// for e entries.
     pub fn clean(&self) {
         let now = SystemTime::now();
         let index = self.place(FACES, b"").0;
-        let index = OpenOptions::new().write(true).open(index);
-        let _ = index.and_then(|index| index.set_modified(now));
+        let basis = self.place(BASIS, b"").0;
+        if let Ok((file, _)) = open_writable(&index) {
+            let _ = file.set_modified(now);
+        }
+        let keep = [&index, &basis].map(|path| path.file_name());
         let entries = fs::read_dir(&self.dir).into_iter().flatten().flatten();
         let own = entries.filter(|entry| {
             let name = entry.file_name();
@@ -192,18 +196,31 @@ impl Store {
         });
         let mut left = 0;
         for entry in own {
+            let own_file = keep.contains(&Some(entry.file_name().as_os_str()));
             let modified = entry.metadata().and_then(|meta| meta.modified());
             let old = modified.is_ok_and(|modified| {
                 let age = now.duration_since(modified);
                 age.unwrap_or_else(|later| later.duration()) > UNUSED
             });
-            if old || left == MOST {
+            if !own_file && (old || left >= MOST) {
                 let _ = fs::remove_file(entry.path());
             } else {
                 left += 1;
             }
         }
     }
+}
+
+/// The file at `path`, links followed, open for writing without truncating, if
+/// it is a regular file.
+fn open_writable(path: &Path) -> io::Result<(File, Metadata)> {
+    regular(fs::metadata(path)?)?;
+    let file = OpenOptions::new()
+        .write(true)
+        .custom_flags(watch::O_NONBLOCK.unwrap_or(0))
+        .open(path)?;
+    let meta = regular(file.metadata()?)?;
+    Ok((file, meta))
 }
 
 /// The file at `path`, links followed, open for reading, with what a stat of it

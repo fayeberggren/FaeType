@@ -1035,8 +1035,10 @@ impl List {
             }
             match self.pick(files, selected, &rendering) {
                 Some(pick) => {
+                    let place = u16::try_from(found.picks.len()).ok()?;
                     found.picks.push(pick);
                     found.faces.push(selected);
+                    return Some(place);
                 }
                 None => {
                     let face = self.record(selected.0);
@@ -1081,7 +1083,10 @@ impl List {
         };
         let mut places = |families: &[Name]| families.iter().filter_map(&mut place).collect();
         let mut lists = steps(config, query, &pattern, &mut places);
-        lists.push(places(&pattern.family));
+        let mut matched = places(&pattern.family);
+        let mut seen = HashSet::new();
+        matched.retain(|&place| seen.insert(place));
+        lists.push(matched);
         // Most of them no text comes to.
         found.picks.iter().for_each(|pick| pick.file.rest());
         for steps in lists.chunks_exact_mut(STEPS) {

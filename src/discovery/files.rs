@@ -9,7 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use super::record::FaceRecord;
+use super::record::{FaceRecord, MAX_FILE};
 use super::{package_managed, scan, store};
 use crate::face::{Face, FaceInstance};
 use crate::lookup::Seed;
@@ -57,16 +57,21 @@ impl FontFile {
     /// The file's bytes, mapped if it lies under `/usr/share` and may be, and
     /// read whole otherwise. O(file bytes) when read.
     fn read(&self) -> Option<Shared> {
+        if self.size > MAX_FILE {
+            return None;
+        }
         let (file, meta) = store::open(&self.path).ok()?;
+        if !is(&meta, self.size, self.mtime) {
+            return None;
+        }
         let bytes: Shared = if self.map && package_managed(&self.path) {
             Arc::new(map::Mapping::open(&file).ok()?)
         } else {
-            let mut bytes = Vec::with_capacity(meta.len().min(self.size) as usize + 1);
+            let mut bytes = Vec::with_capacity(self.size as usize + 1);
             file.take(self.size + 1).read_to_end(&mut bytes).ok()?;
             Arc::new(bytes)
         };
-        let whole = is(&meta, self.size, self.mtime) && (*bytes).as_ref().len() as u64 == self.size;
-        whole.then_some(bytes)
+        ((*bytes).as_ref().len() as u64 == self.size).then_some(bytes)
     }
 
     /// What `take` takes of the face `index`, parsed on first use from the
@@ -181,8 +186,11 @@ impl Files {
         let before: HashSet<_, Seed> = before.map(|file| Arc::as_ptr(&file.records)).collect();
         let same = new.files.iter().filter(opened);
         let same = same.filter(|file| before.contains(&Arc::as_ptr(&file.records)));
-        let same = same.filter_map(|file| files.get_key_value(file.path().as_os_str().as_bytes()));
-        let same = same.map(|(path, file)| (path.clone(), file.clone()));
+        let same = same.filter_map(|file| {
+            let (path, kept) = files.get_key_value(file.path().as_os_str().as_bytes())?;
+            ((kept.size, kept.mtime) == (file.size, file.mtime))
+                .then(|| (path.clone(), kept.clone()))
+        });
         Files {
             map: self.map,
             files: Mutex::new(same.collect()),

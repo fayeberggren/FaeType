@@ -5408,3 +5408,124 @@ fn system_options_read_nothing_of_the_user_s() {
     };
     assert_ne!(key(&options), key(&user));
 }
+
+/// Crafted looks, bases, and indexes with oversized files, invalid flags,
+/// unsorted lists, or trailing bytes are rejected; cleaning never blocks on a
+/// pipe and keeps the store's own index and basis past the file cap.
+#[test]
+fn rejects_crafted_look_basis_and_clean_edge_cases() {
+    use std::os::unix::ffi::OsStrExt;
+    let _trust = Trust::new();
+    let root = TempDir::new("crafted-cache");
+    let scanned = collection_of(&root, CACHE_CONF, &cache_fonts());
+    let font_path = root.path().join("fonts/0.ttf");
+    let meta = fs::metadata(&font_path).unwrap();
+    let files = Files::new(false);
+    let build_look = |size: u64, axes: u8, scripts: &[[u8; 4]], list_len: usize, extra: &[u8]| {
+        let mut out = store::Writer::default();
+        out.u64(42);
+        out.u32(1);
+        out.bytes(font_path.as_os_str().as_bytes());
+        out.u64(size);
+        out.i64(scan::mtime(&meta));
+        out.u32(0);
+        for value in [400.0_f32, 100.0, 0.0] {
+            out.f32(value);
+        }
+        out.u8(0);
+        out.u8(axes);
+        out.u8(0);
+        out.u8(0);
+        out.u32(scripts.len() as u32);
+        scripts.iter().for_each(|tag| out.0.extend_from_slice(tag));
+        for at in 0..=look::MATCHED {
+            let count = if at == 0 { list_len } else { 0 };
+            out.u32(count as u32);
+            (0..count).for_each(|_| out.u16(0));
+        }
+        out.0.extend_from_slice(extra);
+        look::Look::read(&out.0, 42, &files)
+    };
+    assert!(build_look(meta.len(), 0, &[*b"arab", *b"latn"], 1, b"").is_ok());
+    assert_eq!(
+        build_look(meta.len(), 0, &[*b"arab"], 1, b"x").err(),
+        Some(Corrupt("trailing bytes"))
+    );
+    assert_eq!(
+        build_look(MAX_FILE + 1, 0, &[], 1, b"").err(),
+        Some(Corrupt("size"))
+    );
+    assert_eq!(
+        build_look(meta.len(), 0x80, &[], 1, b"").err(),
+        Some(Corrupt("pick"))
+    );
+    for bad in [[*b"latn", *b"arab"], [*b"latn", *b"latn"]] {
+        assert_eq!(
+            build_look(meta.len(), 0, &bad, 1, b"").err(),
+            Some(Corrupt("scripts"))
+        );
+    }
+    assert_eq!(
+        build_look(meta.len(), 0, &[], 5000, b"").err(),
+        Some(Corrupt("count"))
+    );
+
+    // An index with faces in a file past `MAX_FILE` is rejected.
+    let index = &scanned.list().index;
+    let mut encoded = cache::encode(index).unwrap();
+    // Locate the first file entry's size (right after directories, text, data,
+    // file count, and the first file's 4-byte path length).
+    let mut reader = store::Reader::new(&encoded);
+    let dirs = reader.u32().unwrap();
+    for _ in 0..dirs {
+        let _ = reader.bytes().unwrap();
+        let _ = (reader.i64().unwrap(), reader.i64().unwrap());
+        let _ = reader.u32().unwrap();
+        let entries = reader.u32().unwrap() as usize;
+        let _ = reader.bytes().unwrap();
+        let _ = reader.take(3 * entries).unwrap();
+    }
+    let _ = (reader.bytes().unwrap(), reader.bytes().unwrap());
+    let _ = (reader.u32().unwrap(), reader.u32().unwrap());
+    let size_at = encoded.len() - reader.left();
+    encoded[size_at..size_at + 8].copy_from_slice(&(MAX_FILE + 1).to_le_bytes());
+    assert_eq!(cache::decode(&encoded).err(), Some(Corrupt("size")));
+
+    // A basis whose rejected face list is unsorted or out of range is rejected.
+    let store = store(&root);
+    for rejected in [&[2_u32, 1][..], &[1, 1], &[scan::MAX_INDEX_FACES as u32]] {
+        let mut body = store::Writer::default();
+        body.u64(0);
+        body.u32(rejected.len() as u32);
+        rejected.iter().for_each(|&face| body.u32(face));
+        store.write(BASIS, b"", &body.0).unwrap();
+        assert!(Basis::read(&store).is_none(), "{rejected:?}");
+    }
+
+    // `Store::clean` keeps its own index and basis past the file cap and does
+    // not block when a pipe stands in place of its index.
+    let clean_dir = TempDir::new("clean-cap");
+    let clean_store = Store::new(&Options {
+        cache: Some(clean_dir.path().to_owned()),
+        ..options(root.path())
+    })
+    .unwrap();
+    let index_path = clean_store.place(FACES, b"").0;
+    let basis_path = clean_store.place(BASIS, b"").0;
+    clean_store.write(FACES, b"", b"i").unwrap();
+    clean_store.write(BASIS, b"", b"b").unwrap();
+    for n in 0..1100 {
+        fs::write(clean_dir.path().join(format!("faetype-old-{n}.look")), b"").unwrap();
+    }
+    clean_store.clean();
+    assert!(index_path.exists());
+    assert!(basis_path.exists());
+    let remaining = fs::read_dir(clean_dir.path()).unwrap().count();
+    assert!(remaining <= 1026, "left {remaining}");
+    fs::remove_file(&index_path).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&index_path)
+        .status();
+    assert!(made.unwrap().success());
+    clean_store.clean();
+}

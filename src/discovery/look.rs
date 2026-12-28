@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use super::files::{self, Files, FontFile};
 use super::matching::{Chosen, HintStyle, Rendering};
-use super::record::{Axes, MAX_FACES, MAX_SCRIPTS};
+use super::record::{Axes, MAX_FACES, MAX_FILE, MAX_SCRIPTS};
 use super::store::{Corrupt, Reader, Writer};
 use crate::tables::Tag;
 
@@ -93,11 +93,30 @@ impl Pick {
         let finite = weight.is_finite() && width.is_finite() && slope.is_finite();
         let hint_style = HINT_STYLES.get(usize::from(hint));
         let embedded_bitmap = BITMAPS.get(usize::from(bitmap));
-        let (Some(&hint_style), Some(&embedded_bitmap), 0..=7, true, 0..MAX_FACES) =
-            (hint_style, embedded_bitmap, flags, finite, index)
-        else {
+        let valid_axes = axes & !(Axes::WGHT | Axes::WDTH | Axes::SLNT | Axes::ITAL) == 0;
+        let (Some(&hint_style), Some(&embedded_bitmap), 0..=7, true, true, 0..MAX_FACES) = (
+            hint_style,
+            embedded_bitmap,
+            flags,
+            valid_axes,
+            finite,
+            index,
+        ) else {
             return Err(Corrupt("pick"));
         };
+        if size > MAX_FILE {
+            return Err(Corrupt("size"));
+        }
+        let mut tags = Vec::with_capacity(scripts.len());
+        let mut previous = None;
+        for &raw in scripts {
+            let tag = Tag(raw);
+            if previous >= Some(tag) {
+                return Err(Corrupt("scripts"));
+            }
+            previous = Some(tag);
+            tags.push(tag);
+        }
         if !files::holds(path, size, mtime) {
             return Err(Corrupt("of a font that changed"));
         }
@@ -117,7 +136,7 @@ impl Pick {
             },
             colour: flags & 2 != 0,
             morx_only: flags & 4 != 0,
-            scripts: scripts.iter().map(|&tag| Tag(tag)).collect(),
+            scripts: tags,
         })
     }
 }
@@ -146,6 +165,12 @@ impl Look {
     /// Its file's bytes, for the basis of the checksum `basis`; `None` for one
     /// that is outdated, or past what [`Look::read`] takes. O(its bytes).
     pub fn body(&self, basis: u64) -> Option<Vec<u8>> {
+        if self.outdated
+            || self.picks.len() > MAX_PICKS
+            || self.lists.iter().any(|list| list.len() > MAX_PICKS)
+        {
+            return None;
+        }
         let mut out = Writer::default();
         out.u64(basis);
         out.u32(self.picks.len() as u32);
@@ -154,7 +179,7 @@ impl Look {
             out.u32(list.len() as u32);
             list.iter().for_each(|&place| out.u16(place));
         }
-        (!self.outdated && self.picks.len() <= MAX_PICKS).then_some(out.0)
+        Some(out.0)
     }
 
     /// The look in a file's `body`, its font files from `files`; an error, too,
@@ -169,13 +194,16 @@ impl Look {
         let picks = (0..count).map(|_| Pick::read(&mut reader, files));
         let picks: Vec<Pick> = picks.collect::<Result<_, _>>()?;
         let mut list = || {
-            let count = reader.count(2, usize::MAX)?;
+            let count = reader.count(2, MAX_PICKS)?;
             let places = reader.take(2 * count)?.as_chunks().0.iter();
             let places: Vec<u16> = places.map(|&place| u16::from_le_bytes(place)).collect();
             let inside = places.iter().all(|&place| usize::from(place) < picks.len());
             inside.then_some(places).ok_or(Corrupt("place"))
         };
         let lists = (0..=MATCHED).map(|_| list()).collect::<Result<_, _>>()?;
+        if reader.left() > 0 {
+            return Err(Corrupt("trailing bytes"));
+        }
         Ok(Look {
             picks,
             lists,

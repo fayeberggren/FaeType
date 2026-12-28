@@ -98,12 +98,22 @@ impl Basis {
         self.stored.body()
     }
 
-    /// The basis in `stored`, `None` where a stamp doesn't hold.
+    /// The basis in `stored`, `None` where a stamp doesn't hold. O(b) for its b
+    /// bytes, plus a stat of each path.
     fn check(stored: Stored) -> Result<Option<Basis>, Corrupt> {
         let mut reader = Reader::new(stored.body());
         let index = reader.u64()?;
         let count = reader.count(4, scan::MAX_INDEX_FACES)?;
-        let rejected = (0..count).map(|_| reader.u32()).collect::<Result<_, _>>()?;
+        let mut rejected = Vec::with_capacity(count);
+        let mut previous = None;
+        for _ in 0..count {
+            let face = reader.u32()?;
+            if face as usize >= scan::MAX_INDEX_FACES || previous >= Some(face) {
+                return Err(Corrupt("rejected"));
+            }
+            previous = Some(face);
+            rejected.push(face);
+        }
         while reader.left() > 0 {
             let path = reader.path()?;
             if stamp(path) != Some([reader.i64()?, reader.i64()?, reader.i64()?]) {
@@ -141,24 +151,30 @@ pub(super) fn body(
     body.u64(sum);
     body.u32(rejected.len() as u32);
     rejected.iter().for_each(|&face| body.u32(face));
-    let mut add = |path: &Path| -> Option<()> {
-        let stamp = stamp(path).filter(|stamp| stamp[1].max(stamp[2]) <= trusted)?;
+    let mut add = |path: &Path, present: bool| -> Option<()> {
+        let stamp = stamp(path)
+            .filter(|stamp| (!present || stamp[0] >= 0) && stamp[1].max(stamp[2]) <= trusted)?;
         body.bytes(path.as_os_str().as_bytes());
         stamp.iter().for_each(|&word| body.i64(word));
         Some(())
     };
     // Each once: a root that is there is among the index's directories too.
-    let directories = index.directories.iter().map(|directory| &directory.path);
-    let paths = looked.iter().chain(directories);
-    let mut paths: Vec<_> = paths.map(|path| path.as_os_str()).collect();
-    paths.sort_unstable();
-    paths.dedup();
-    paths.into_iter().try_for_each(|path| add(path.as_ref()))?;
+    let looked = looked.iter().map(|path| (path.as_os_str(), false));
+    let directories = index
+        .directories
+        .iter()
+        .map(|directory| (directory.path.as_os_str(), true));
+    let mut paths: Vec<_> = looked.chain(directories).collect();
+    paths.sort_unstable_by(|a, b| a.0.cmp(b.0).then(b.1.cmp(&a.1)));
+    paths.dedup_by(|a, b| a.0 == b.0);
+    paths
+        .into_iter()
+        .try_for_each(|(path, present)| add(path.as_ref(), present))?;
     for directory in &index.directories {
         let managed = package_managed(&directory.path);
         for (name, kind) in directory.entries.iter() {
             if kind == Entry::Link || kind == Entry::File && !managed {
-                add(&directory.path.join(name))?;
+                add(&directory.path.join(name), false)?;
             }
         }
     }

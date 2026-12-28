@@ -24,8 +24,8 @@ use std::sync::Arc;
 
 use super::record::{
     Axes, ColorFormats, Coverage, FIXED_MAX, FaceRecord, INSTANCE_ENTRY, ITALIC_RANGE, Interval,
-    MAX_FACES, MAX_INSTANCES, MAX_NAME_BYTES, MAX_NAMES, MAX_SCRIPTS, NAME_ENTRY, OBLIQUE_RANGE,
-    Parts, Records, Span, Str, TAG_ENTRY, WEIGHT_RANGE, WIDTH_RANGE, name_entry,
+    MAX_FACES, MAX_FILE, MAX_INSTANCES, MAX_NAME_BYTES, MAX_NAMES, MAX_SCRIPTS, NAME_ENTRY,
+    OBLIQUE_RANGE, Parts, Records, Span, Str, TAG_ENTRY, WEIGHT_RANGE, WIDTH_RANGE, name_entry,
 };
 use super::scan::{Directory, Entries, FileEntry, Index, Kind, MAX_INDEX_FACES, Totals};
 use super::store::{Corrupt, Reader, TRUNCATED, Writer, is_path};
@@ -270,6 +270,9 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
         let count = field(28);
         if count > MAX_FACES {
             return Err(Corrupt("count"));
+        }
+        if count > 0 && size > MAX_FILE {
+            return Err(Corrupt("size"));
         }
         // An unreadable file has no faces.
         let unreadable = match file[32] {
