@@ -8,13 +8,19 @@
 //! font cannot hold is left out, and [`Converted::losses`] says so.
 //!
 //! - **To CFF**, quadratic curves that follow each other become one cubic one
-//!   where that lies within half a thousandth of an em of them, and any other is
-//!   a cubic one exactly. A font with `fvar` gets `CFF2`, any other `CFF `.
-//! - **To TrueType**, a cubic curve becomes quadratic ones that lie as near to
-//!   it, or within half a font unit where that is more.
+//!   where, with its points on the grid, it stays within half a thousandth of
+//!   an em of them (or 0,707 of a grid step where that is more, so within
+//!   0,707/1.000 em in all) under one time map for every peak; any other
+//!   quadratic curve becomes a cubic one exactly. A font with `fvar` gets
+//!   `CFF2`, any other `CFF `.
+//! - **To TrueType**, a cubic curve becomes quadratic ones that lie within half
+//!   a thousandth of an em of it, or within half a font unit where that is more.
 //!
 //! Then their points move to the nearest font unit, or, in CFF, to a finer grid
-//! in a font of fewer than 1.000 units per em.
+//! in a font of fewer than 1.000 units per em. That bound holds at every peak
+//! and wherever regions combine without negative shares; at a corner of several
+//! axes that has no region of its own, shares are negative and rounding errors
+//! can add up further.
 //!
 //! Neither keeps instructions or stem hints: those of the one say nothing to
 //! the other.

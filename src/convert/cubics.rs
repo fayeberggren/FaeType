@@ -11,19 +11,25 @@
 use std::array::from_fn;
 
 use super::charstrings::size;
-use super::shape::Verb;
+use super::shape::{Shape, Verb};
 
 type Place = [f64; 2];
 
 /// The most quadratic curves that become one.
 const MOST: usize = 16;
 
-/// The places compared on each quadratic curve, evenly in time, its middle and its
-/// end among them. At four, curves that swing out between them pass.
-const SAMPLES: usize = 6;
+/// The places sampled on each quadratic curve for least squares: its middle and
+/// its end.
+const SAMPLES: usize = 2;
 
-/// The work of comparing one, in units of [`crate::outline::Work`], measured.
-const COMPARED: u64 = 2;
+/// The pieces each quadratic curve is split into when bounding the distance.
+const PARTS: usize = 2;
+
+/// How often the cubic difference polynomial may be halved to tighten its hull.
+const DEPTH: u8 = 2;
+
+/// The work of comparing one piece, in units of [`crate::outline::Work`], measured.
+const COMPARED: u64 = 6;
 
 fn minus(a: Place, b: Place) -> Place {
     from_fn(|axis| a[axis] - b[axis])
@@ -62,6 +68,10 @@ pub struct Contour {
     /// Places on quadratic curves that join smoothly, at each peak, with the
     /// direction there, of length 1.
     samples: Vec<Vec<[Place; 2]>>,
+    /// Scratch room for testing a fitted cubic across all layers.
+    curves: Vec<[Place; 4]>,
+    deltas: Vec<[[i32; 2]; 4]>,
+    last: Vec<[Place; 3]>,
     pub verbs: Vec<Verb>,
     pub drawn: Vec<Vec<Place>>,
 }
@@ -83,35 +93,9 @@ fn curve([start, first, last, end]: [Place; 4], handles: [f64; 2]) -> [Place; 4]
     ]
 }
 
-/// Whether the cubic curve of the points passes the `samples` in their order,
-/// each within `tolerance`, close to `times`. O(s) for s samples.
-fn is_near(
-    [a, b, c, d]: [Place; 4],
-    samples: impl Iterator<Item = [Place; 2]>,
-    times: impl Iterator<Item = f64>,
-    tolerance: f64,
-) -> bool {
-    // Where it is at a time, and how it moves there.
-    let at = |time| {
-        let (ab, bc, cd) = (mix(a, b, time), mix(b, c, time), mix(c, d, time));
-        let (from, to) = (mix(ab, bc, time), mix(bc, cd, time));
-        (mix(from, to, time), minus(to, from).map(|by| 3.0 * by))
-    };
-    let mut last = 0.0;
-    times.zip(samples).all(|(time, [place, along])| {
-        let (near, speed) = at(time);
-        let nearest = time + dot(minus(place, near), speed) / dot(speed, speed);
-        let off = minus(place, at(nearest).0);
-        let in_order = last < nearest && nearest < 1.0 && dot(speed, along) > 0.0;
-        last = nearest;
-        in_order && dot(off, off) <= tolerance * tolerance
-    })
-}
-
 /// The handles for [`curve`] that take it nearest to the samples of `runs`,
-/// each its ends and its samples, sideways, at `times`, of which the middle and
-/// the end of each quadratic curve are enough: about `usual`, which is where they
-/// are for a cubic curve cut up. O(s) for s samples.
+/// each its ends and its samples, sideways, at `times`: about `usual`, which is
+/// where they are for a cubic curve cut up. O(s) for s samples.
 fn handles<'a>(
     runs: impl Iterator<Item = ([Place; 4], &'a [[Place; 2]])>,
     times: impl Iterator<Item = f64> + Clone,
@@ -119,9 +103,7 @@ fn handles<'a>(
 ) -> [f64; 2] {
     let ([mut xx, mut xy, mut yy], [mut xz, mut yz]) = ([0.0; 3], [0.0; 2]);
     for ([start, first, last, end], samples) in runs {
-        let samples = times.clone().zip(samples);
-        let samples = samples.skip(SAMPLES / 2 - 1).step_by(SAMPLES / 2);
-        for (time, &[place, along]) in samples {
+        for (time, &[place, along]) in times.clone().zip(samples) {
             let left = 1.0 - time;
             let x = 3.0 * left * left * time * cross(minus(first, start), along);
             let y = 3.0 * left * time * time * cross(minus(last, end), along);
@@ -141,16 +123,45 @@ fn handles<'a>(
     ]
 }
 
-/// The curve or the place and direction halfway between two. O(1).
-fn halfway<const N: usize>(a: [Place; N], b: [Place; N]) -> [Place; N] {
-    from_fn(|at| mix(a[at], b[at], 0.5))
+/// The place and speed of cubic curve `p` at `time`. O(1).
+fn cubic_at([a, b, c, d]: [Place; 4], time: f64) -> (Place, Place) {
+    let (ab, bc, cd) = (mix(a, b, time), mix(b, c, time), mix(c, d, time));
+    let (from, to) = (mix(ab, bc, time), mix(bc, cd, time));
+    (mix(from, to, time), minus(to, from).map(|by| 3.0 * by))
+}
+
+/// The place and speed of quadratic curve `p` at `time`. O(1).
+fn quad_at([a, b, c]: [Place; 3], time: f64) -> (Place, Place) {
+    let (from, to) = (mix(a, b, time), mix(b, c, time));
+    (mix(from, to, time), minus(to, from).map(|by| 2.0 * by))
+}
+
+/// Whether the cubic Bézier curve `d` stays within squared distance `limit_sq`
+/// of the origin everywhere on `[0, 1]`, given its ends already do, checked by
+/// its convex hull after up to `depth` midpoint subdivisions. O(2^`depth`).
+fn within_bound(d: [Place; 4], limit_sq: f64, depth: u8) -> bool {
+    if dot(d[1], d[1]) <= limit_sq && dot(d[2], d[2]) <= limit_sq {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    let m01 = mix(d[0], d[1], 0.5);
+    let m12 = mix(d[1], d[2], 0.5);
+    let m23 = mix(d[2], d[3], 0.5);
+    let l2 = mix(m01, m12, 0.5);
+    let r1 = mix(m12, m23, 0.5);
+    let mid = mix(l2, r1, 0.5);
+    dot(mid, mid) <= limit_sq
+        && within_bound([d[0], m01, l2, mid], limit_sq, depth - 1)
+        && within_bound([mid, r1, m23, d[3]], limit_sq, depth - 1)
 }
 
 impl Contour {
     /// How long the quadratic curve from point `to` takes as a multiple of that
     /// from point `from`, which it follows, where they join smoothly at each peak,
-    /// neither turns back there, and not at an extreme of the default outline, where
-    /// a point is of use; otherwise 0. O(l) for l layers.
+    /// and not at or closest to an extreme of the default outline, where a point
+    /// is of use; otherwise 0. O(l) for l layers.
     fn ratio(&self, from: usize, to: usize) -> f64 {
         let mut lengths = [0.0; 2];
         for (layer, points) in self.points.iter().enumerate() {
@@ -158,10 +169,7 @@ impl Contour {
             // Whether the curve is level on either side, however little it slants on
             // the other.
             let level = (0..2).any(|axis| steps[1][axis] * steps[2][axis] <= 0.0);
-            // One that turns by a right angle or more may swing out between the
-            // places compared.
-            let back = steps.windows(2).any(|pair| dot(pair[0], pair[1]) <= 0.0);
-            if level && layer == 0 || back {
+            if level && layer == 0 || dot(steps[1], steps[2]) <= 0.0 {
                 return 0.0;
             }
             lengths = from_fn(|at| lengths[at] + dot(steps[1 + at], steps[1 + at]).sqrt());
@@ -196,15 +204,15 @@ impl Contour {
     /// to the unit, and its handles. The work joins `work`. O(l × m log m) for l
     /// layers and m = [`MOST`] curves.
     fn longest(
-        &self,
+        &mut self,
+        shape: &Shape,
         [first, end]: [usize; 2],
         sampled: usize,
         scale: f64,
         tolerance: f64,
         work: &mut u64,
     ) -> (usize, [f64; 2]) {
-        let segments = &self.segments[first..end.min(first + MOST)];
-        let most = segments.len();
+        let most = (end - first).min(MOST);
         // One alone is a cubic curve with its control points at two thirds.
         let mut best = (1, [2.0 / 3.0; 2]);
         // When each curve starts, and when it is at its samples, the first of them
@@ -212,44 +220,128 @@ impl Contour {
         let mut starts = [0.0; MOST + 1];
         let mut times = [0.0; SAMPLES * MOST];
         let mut step = 1.0;
-        for (at, segment) in segments.iter().enumerate() {
+        for (at, segment) in self.segments[first..first + most].iter().enumerate() {
             step *= if at > 0 { segment.ratio } else { 1.0 };
             starts[at + 1] = starts[at] + step;
             for (part, time) in times[SAMPLES * at..][..SAMPLES].iter_mut().enumerate() {
                 *time = starts[at] + step * (part + 1) as f64 / SAMPLES as f64;
             }
         }
-        let round = |place: Place| place.map(|value| (value * scale + 0.5).floor() / scale);
-        let mut fit = |length: usize| {
+        let limit_sq = (tolerance * tolerance).max(0.5 / (scale * scale)) * (1.0 + 1e-12);
+        let layers = self.points.len();
+        let mut fit = |length: usize| -> Option<[f64; 2]> {
             let whole = starts[length];
-            // The end is no sample: it is on the curve, but for the grid.
             let count = SAMPLES * length - 1;
-            let times = times[..count].iter().map(|time| time / whole);
-            let layers = self.points.len();
-            let ends = |layer: usize| ends(&self.points[layer], segments[0].from, length);
-            let samples = |layer: usize| &self.samples[layer][SAMPLES * sampled..][..count];
-            *work += COMPARED * (count * (2 * layers - 1)) as u64;
+            let times_iter = times[..count].iter().map(|time| time / whole);
+            let seg0_from = self.segments[first].from;
+            *work += COMPARED * (PARTS * length * layers) as u64;
             let usual = [starts[1], whole - starts[length - 1]].map(|own| whole / own / 1.5);
-            let runs = (0..layers).map(|layer| (ends(layer), samples(layer)));
-            let handles = handles(runs, times.clone(), usual);
-            let drawn = |layer| curve(ends(layer), handles).map(round);
-            let near = |layer: usize| {
-                let samples = samples(layer).iter().copied();
-                is_near(drawn(layer), samples, times.clone(), tolerance)
-            };
-            // Between the outlines the curves may lie farther apart, where they are at
-            // the same places at other times, so halfway from the first to each is
-            // compared as well.
-            let between = |layer: usize| {
-                let samples = samples(0).iter().zip(samples(layer));
-                let samples = samples.map(|(from, to)| halfway(*from, *to));
-                let curve = halfway(drawn(0), drawn(layer));
-                is_near(curve, samples, times.clone(), tolerance)
-            };
-            let near = handles.iter().all(|&by| by > 0.0)
-                && (0..layers).all(near)
-                && (1..layers).all(between);
-            near.then_some(handles)
+            let runs = (0..layers).map(|layer| {
+                (
+                    ends(&self.points[layer], seg0_from, length),
+                    &self.samples[layer][SAMPLES * sampled..][..count],
+                )
+            });
+            let handles = handles(runs, times_iter, usual);
+            if !handles.iter().all(|&by| by > 0.0 && by.is_finite()) {
+                return None;
+            }
+            self.curves.clear();
+            for layer in 0..layers {
+                self.curves
+                    .push(curve(ends(&self.points[layer], seg0_from, length), handles));
+            }
+            shape.round_peaks(&mut self.curves, scale, &mut self.deltas);
+            let fits = |d: Place| dot(d, d) <= limit_sq;
+            self.last.clear();
+            for layer in 0..layers {
+                let p = &self.points[layer][seg0_from..];
+                let (c0, c0s) = cubic_at(self.curves[layer], 0.0);
+                let (q0, q0s) = quad_at([p[0], p[1], p[2]], 0.0);
+                let d0 = minus(c0, q0);
+                if !fits(d0) {
+                    return None;
+                }
+                self.last.push([d0, c0s, q0s]);
+            }
+            let h = 1.0 / PARTS as f64;
+            let mut before = 0.0;
+            for at in 0..length {
+                let seg_from = self.segments[first + at].from;
+                if at > 0 {
+                    for layer in 0..layers {
+                        let p = &self.points[layer][seg_from..];
+                        self.last[layer][2] = quad_at([p[0], p[1], p[2]], 0.0).1;
+                    }
+                }
+                let start = starts[at] / whole;
+                let span = (starts[at + 1] - starts[at]) / whole;
+                for part in 1..=PARTS {
+                    let t = part as f64 * h;
+                    let time = if at + 1 == length && part == PARTS {
+                        1.0
+                    } else {
+                        let mut u = start + span * t;
+                        let (mut along, mut speeds) = (0.0, 0.0);
+                        for layer in 0..layers {
+                            let p = &self.points[layer][seg_from..];
+                            let (q, _) = quad_at([p[0], p[1], p[2]], t);
+                            let (c, cs) = cubic_at(self.curves[layer], u);
+                            along += dot(minus(q, c), cs);
+                            speeds += dot(cs, cs);
+                        }
+                        if speeds > 0.0 {
+                            u += along / speeds;
+                        }
+                        if layers > 1 && u > before && u < 1.0 {
+                            let (mut lo, mut hi) = (before - u, 1.0 - u);
+                            for layer in 0..layers {
+                                let p = &self.points[layer][seg_from..];
+                                let (q, _) = quad_at([p[0], p[1], p[2]], t);
+                                let (c, cs) = cubic_at(self.curves[layer], u);
+                                let r = minus(c, q);
+                                let a = dot(cs, cs);
+                                let b = dot(r, cs);
+                                let w = (b * b - a * (dot(r, r) - limit_sq)).sqrt();
+                                if !w.is_finite() {
+                                    return None;
+                                }
+                                if a > 0.0 {
+                                    lo = lo.max((-b - w) / a);
+                                    hi = hi.min((-b + w) / a);
+                                }
+                            }
+                            if lo > hi {
+                                return None;
+                            }
+                            u += 0.5 * (lo + hi);
+                        }
+                        u
+                    };
+                    if !(time > before && time <= 1.0) {
+                        return None;
+                    }
+                    let by = time - before;
+                    for layer in 0..layers {
+                        let p = &self.points[layer][seg_from..];
+                        let (q1, q1s) = quad_at([p[0], p[1], p[2]], t);
+                        let (c1, c1s) = cubic_at(self.curves[layer], time);
+                        let [d0, c0s, q0s] = self.last[layer];
+                        let d3 = minus(c1, q1);
+                        if !fits(d3) {
+                            return None;
+                        }
+                        let d1 = from_fn(|x| d0[x] + (c0s[x] * by - q0s[x] * h) / 3.0);
+                        let d2 = from_fn(|x| d3[x] - (c1s[x] * by - q1s[x] * h) / 3.0);
+                        if !within_bound([d0, d1, d2, d3], limit_sq, DEPTH) {
+                            return None;
+                        }
+                        self.last[layer] = [d3, c1s, q1s];
+                    }
+                    before = time;
+                }
+            }
+            Some(handles)
         };
         let (mut length, mut past) = (most, most + 1);
         while length > best.0 {
@@ -269,7 +361,14 @@ impl Contour {
     /// the most bytes, or else at a corner or an extreme. The answer is whether any
     /// took the place of several. The work joins `work`. O(p × l) for p points in l
     /// layers, which end up in the order of this.
-    pub fn draw(&mut self, verbs: &[Verb], grid: u32, tolerance: f64, work: &mut u64) -> bool {
+    pub fn draw(
+        &mut self,
+        shape: &Shape,
+        verbs: &[Verb],
+        grid: u32,
+        tolerance: f64,
+        work: &mut u64,
+    ) -> bool {
         self.verbs.clear();
         self.drawn.resize_with(self.points.len(), Vec::new);
         self.drawn.iter_mut().for_each(Vec::clear);
@@ -346,7 +445,8 @@ impl Contour {
                 self.sample(from, end - start);
             }
             while at < end {
-                let (length, handles) = self.longest([at, end], at - start, scale, tolerance, work);
+                let (length, handles) =
+                    self.longest(shape, [at, end], at - start, scale, tolerance, work);
                 self.verbs.push(Verb::Cubic);
                 for (points, drawn) in self.points.iter().zip(&mut self.drawn) {
                     let curve = curve(ends(points, self.segments[at].from, length), handles);
@@ -409,7 +509,7 @@ mod tests {
         let (verbs, range) = shape.contours().next().unwrap();
         shape.read(range, &mut contour.points, &mut 0).unwrap();
         shape.rise(&mut contour.points, &mut 0);
-        let redrawn = contour.draw(verbs, 0, 0.5, &mut 0);
+        let redrawn = contour.draw(shape, verbs, 0, 0.5, &mut 0);
         (contour, redrawn)
     }
 
@@ -501,6 +601,57 @@ mod tests {
         for part in [0.0, 0.25, 0.5, 0.75, 1.0] {
             let off = off(unlike.each_ref().map(|points| &points[..]), part);
             assert!(off < 0.72, "{off} at {part}");
+        }
+        // Two non-default peaks whose curves take opposite shares of the whole:
+        // halfway between them must stay within the bound as well.
+        let mid: Vec<Point> = unlike[0]
+            .iter()
+            .zip(&unlike[1])
+            .map(|(a, b)| [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])])
+            .collect();
+        let deltas = |peak: &[Point]| -> Vec<Point> {
+            mid.iter()
+                .zip(peak)
+                .map(|(from, to)| [to[0] - from[0], to[1] - from[1]])
+                .collect()
+        };
+        let three = vec![mid.clone(), deltas(&unlike[0]), deltas(&unlike[1])];
+        let (made, _) = draw(&shape(&vec![Verb::Quad; unlike[0].len() / 2], three));
+        let own = [0, 1].map(|at| {
+            unlike[at]
+                .iter()
+                .map(|p| p.map(f64::from))
+                .collect::<Vec<Place>>()
+        });
+        let drawn = [1, 2].map(|at| {
+            made.drawn[at]
+                .iter()
+                .map(|p| p.map(f64::round))
+                .collect::<Vec<Place>>()
+        });
+        let between = |a: &[Place], b: &[Place], part: f64| -> Vec<Place> {
+            a.iter().zip(b).map(|(a, b)| mix(*a, *b, part)).collect()
+        };
+        let curves = made
+            .verbs
+            .iter()
+            .filter(|verb| **verb == Verb::Cubic)
+            .count();
+        for part in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let own = along(&between(&own[0], &own[1], part), 2, usize::MAX);
+            let drawn = along(&between(&drawn[0], &drawn[1], part), 3, curves);
+            let far = |from: &[Place], to: &[Place]| {
+                from.iter()
+                    .map(|p| {
+                        to.iter()
+                            .map(|q| dot(minus(*p, *q), minus(*p, *q)))
+                            .fold(f64::MAX, f64::min)
+                    })
+                    .fold(0.0, f64::max)
+                    .sqrt()
+            };
+            let off = far(&own, &drawn).max(far(&drawn, &own));
+            assert!(off < 0.72, "{off} between peaks at {part}");
         }
     }
 

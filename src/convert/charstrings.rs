@@ -289,7 +289,7 @@ impl Charstrings {
                 self.repeat(key);
             } else {
                 shape.rise(&mut contour.points, work);
-                redrawn |= contour.draw(verbs, self.grid, self.tolerance, work);
+                redrawn |= contour.draw(shape, verbs, self.grid, self.tolerance, work);
                 let layers = shape.wholes(&contour.drawn, scale);
                 // A line that ends the contour goes, as this ends where it starts.
                 let line = usize::from(contour.verbs.ends_with(&[Verb::Line]));

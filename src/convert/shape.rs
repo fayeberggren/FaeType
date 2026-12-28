@@ -203,8 +203,8 @@ impl Shape {
     /// `scale` places to the unit: the default ones on the nearest, and each
     /// region's part takes those at its peak, where the ones before it apply as far
     /// as they do, to the nearest as well. So a point is off by half a place at each
-    /// peak, however many regions have a part there, and by no more between two.
-    /// O(p × (l + s)) as there.
+    /// peak, however many regions have a part there, and by no more wherever the
+    /// regions combine without negative shares. O(p × (l + s)) as there.
     pub fn wholes(&self, peaks: &[Vec<[f64; 2]>], scale: f64) -> Vec<Vec<[i32; 2]>> {
         let mut wholes: Vec<Vec<[i32; 2]>> = Vec::with_capacity(peaks.len());
         let mut left = Vec::new();
@@ -222,6 +222,39 @@ impl Shape {
             wholes.push(left.iter().map(whole).collect());
         }
         wholes
+    }
+
+    /// Moves `peaks` of one curve on to the grid of `scale` places to the unit
+    /// as [`Shape::wholes`] does, using `deltas` as room. O(l + s) for l layers
+    /// with s shares.
+    pub fn round_peaks<const N: usize>(
+        &self,
+        peaks: &mut [[[f64; 2]; N]],
+        scale: f64,
+        deltas: &mut Vec<[[i32; 2]; N]>,
+    ) {
+        deltas.clear();
+        for (layer, peak) in peaks.iter_mut().enumerate() {
+            let mut left = peak.map(|point| point.map(|value| value * scale));
+            let mut base = [[0.0; 2]; N];
+            for (place, share) in self.before(layer) {
+                let before = &deltas[place];
+                for ((left, base), other) in left.iter_mut().zip(&mut base).zip(before) {
+                    for axis in 0..2 {
+                        let part = f64::from(other[axis]) * share;
+                        left[axis] -= part;
+                        base[axis] += part;
+                    }
+                }
+            }
+            let own = left.map(|point| point.map(|value| (value + 0.5).floor() as i32));
+            for ((peak, base), own) in peak.iter_mut().zip(base).zip(own) {
+                for axis in 0..2 {
+                    peak[axis] = (base[axis] + f64::from(own[axis])) / scale;
+                }
+            }
+            deltas.push(own);
+        }
     }
 
     /// The layers before `layer` that apply at its region's peak, and how far, the
