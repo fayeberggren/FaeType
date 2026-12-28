@@ -51,11 +51,11 @@ gpu-cpu-side x86-64-v3 2863
 paint-emoji x86-64-v3 5040847
 math-lookup x86-64-v3 162
 math-stretch x86-64-v3 1208
-discovery-cold x86-64-v3 76742
+discovery-cold x86-64-v3 45630
 discovery-warm x86-64-v3 702101
 discovery-new x86-64-v3 2576636
 discovery-full x86-64-v3 2778835
-label-generic x86-64-v3 36821
+label-generic x86-64-v3 37324
 
 shape-latin x86-64-v2 1494
 shape-devanagari x86-64-v2 5169
@@ -82,11 +82,11 @@ gpu-cpu-side x86-64-v2 3167
 paint-emoji x86-64-v2 5311049
 math-lookup x86-64-v2 181
 math-stretch x86-64-v2 1346
-discovery-cold x86-64-v2 79562
+discovery-cold x86-64-v2 47488
 discovery-warm x86-64-v2 705483
 discovery-new x86-64-v2 2664896
 discovery-full x86-64-v2 2850911
-label-generic x86-64-v2 37497
+label-generic x86-64-v2 38059
 
 outline-glyf armv8.2-a 2677
 outline-cff2 armv8.2-a 23512
