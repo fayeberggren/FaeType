@@ -1515,6 +1515,36 @@ fn images_repeat_and_reflect_past_their_edges() {
     assert_eq!(row(Extend::Repeat), [0, 1, 2, 0, 1, 2, 0, 1, 2]);
     assert_eq!(row(Extend::Reflect), [0, 1, 2, 2, 1, 0, 0, 1, 2]);
     assert_eq!(row(Extend::Pad), [0, 1, 2, 2, 2, 2, 2, 2, 2]);
+    // Extreme and degenerate coordinates stay in bounds without overflowing or
+    // introducing NaN pixels, both upright and turned.
+    for transform in [
+        [1.0, 0.0, 0.0, 1.0, -1e17, -1e17],
+        [1e-200, 0.0, 0.0, 1e-200, 0.0, 0.0],
+        [1e-200, 1e-200, -1e-200, 1e-200, 0.0, 0.0],
+        [0.0, 1.0, -1.0, 0.0, -1e17, 1e17],
+    ] {
+        for extend in [Extend::Pad, Extend::Repeat, Extend::Reflect] {
+            let paint = Paint::Image(ImagePaint {
+                image: image.clone(),
+                transform,
+                extend,
+            });
+            let picture = run(&[fill(paint)], 16, 4, Space::Srgb);
+            assert_eq!(picture.pixels.len(), 16 * 4 * 4);
+        }
+    }
+    let empty = Arc::new(Image::drawn(0, 0, Vec::new()));
+    let picture = run(
+        &[fill(Paint::Image(ImagePaint {
+            image: empty,
+            transform: IDENTITY,
+            extend: Extend::Repeat,
+        }))],
+        8,
+        2,
+        Space::Srgb,
+    );
+    assert!(picture.pixels.iter().all(|&b| b == 0));
 }
 
 #[test]

@@ -67,11 +67,23 @@ impl Texture {
         let period = f64::from(2 * n);
         let at = lanes(|i| at[i] - 0.5);
         let at = if self.extend == Extend::Pad {
-            lanes(|i| at[i].clamp(-1.0, f64::from(n)))
+            lanes(|i| {
+                if at[i] > -1.0 {
+                    at[i].min(f64::from(n))
+                } else {
+                    -1.0
+                }
+            })
         } else {
             // Whole periods moved.
             let at = lanes(|i| at[i] - (at[i] / period).floor() * period);
-            lanes(|i| if at[i] < period { at[i] } else { 0.0 })
+            lanes(|i| {
+                if (0.0 <= at[i]) & (at[i] < period) {
+                    at[i]
+                } else {
+                    0.0
+                }
+            })
         };
         let floor = lanes(|i| at[i].floor());
         // Adding 1,5 × 2⁵² leaves a whole number in the low bits.
@@ -126,6 +138,9 @@ impl Texture {
         plane: &mut Plane<Block>,
     ) {
         let size = self.image.size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
         let (width, image) = (size.width as usize, pixels.as_chunks().0);
         let across = pixels::blocks(region);
         // The centres of a block's pixels.
@@ -187,7 +202,9 @@ impl Texture {
                     continue;
                 }
                 *held = wanted;
-                let row = image.get(wanted * width..).unwrap_or_default();
+                let row = image
+                    .get(wanted * width..(wanted + 1) * width)
+                    .unwrap_or_default();
                 for (block, (columns, run, whole)) in blocks.iter_mut().zip(&columns) {
                     let [first, second] = &columns.texels;
                     let run = row.get(first[0]..first[0] + LANES + 1).filter(|_| *run);
