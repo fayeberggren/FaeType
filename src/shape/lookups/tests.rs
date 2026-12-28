@@ -127,6 +127,27 @@ fn formats() -> Vec<(bool, u16, Vec<u8>)> {
 }
 
 #[test]
+fn a_rule_is_not_ruled_out_by_a_glyph_that_it_asks_for() {
+    // How many glyphs beside each other it asks for, and whether that tells anything.
+    for (many, tells) in [(1, true), (17, true), (31, true), (32, false), (90, false)] {
+        for before in [false, true] {
+            let asked = 40..40 + many;
+            let coverage = coverage2(&[(asked.start, asked.end - 1, 0)]);
+            let near = Near::default();
+            near.learn(before, &coverage);
+            near.learn(before, &coverage);
+            let is_out = |glyph: u16| {
+                let mut beside = [u32::MAX; 2];
+                beside[usize::from(before)] = 1 << (glyph & 31);
+                near.rules_out(|| beside).is_some()
+            };
+            assert!(!asked.clone().any(is_out));
+            assert_eq!((0..40).any(is_out), tells);
+        }
+    }
+}
+
+#[test]
 fn a_subtable_is_there_if_all_of_it_is() {
     for (positions, kind, subtable) in formats() {
         let extended = table![1, kind, Part::Far(subtable.clone())];
