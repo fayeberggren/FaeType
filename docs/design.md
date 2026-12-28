@@ -3151,8 +3151,8 @@ draw coverage only.
 
 - It first plans the picture from the operations: the pixels that each step
   works on, and what it takes ([Limits of a picture](#limits-of-a-picture)). It
-  then runs the steps over bands of 32 rows, or, where a filter reads other
-  rows or [images take turns](#embedded-images), over all of them at once.
+  then runs the steps over bands of 32 rows, or over all of them at once where
+  [images take turns](#embedded-images) or the bands would take too much memory.
 - [Cells](#cells) draw each fill's or clip's coverage, for the pixels of its
   layer alone, at most 32 rows at a time. A shape around all of those pixels
   needs none.
@@ -3195,7 +3195,7 @@ light does. sRGB-encoded values are those that image files and screens hold. A
 | A glyph's picture | 4.096 × 4.096 pixels. Along an axis where the glyph paints more, those nearest the middle of its em square (`paint::picture_area`) |
 | Group depth | 64 |
 | One group layer | 4.096 × 4.096 pixels, or 8.192 a side in an image drawn before the picture |
-| Memory of the layers and images alive at once | 64 MiB, past which the picture draws in parts, at most 64. It counts the group layers and a filter's images, at 16 bytes a pixel of premultiplied `f32` colour, so 2²² layer pixels, what blurs work in, and what the picture's [images](#embedded-images) take past 16 s² bytes, s as below, up to 256 MiB: what images that cover the picture once take, each drawn at just over half its size. It does not count the picture's own working surface, up to 256 MiB at 4.096 × 4.096 where a filter or images that take turns need all of its rows; nor a shape's coverage, a byte for each pixel of the rows drawn at once; nor the shapes' points, 8 bytes each, of which a picture compiles to at most 2²³. A pattern's tile or a filtered image, drawn before the picture, counts its layers beside the images drawn before the picture that something still shows, its own among them, and of the surface it draws on what passes the s² pixels that the picture's own may take: only one exists at a time |
+| Memory of the layers and images alive at once | 64 MiB, past which the picture draws in parts, at most 64. It counts the rows that are drawn at once of the group layers, 32 or all, at 16 bytes a pixel of premultiplied `f32` colour, so 2²² layer pixels; the rows that filters hold and what their blurs work in; and what the picture's [images](#embedded-images) take past 16 s² bytes, s as below, up to 256 MiB: what images that cover the picture once take, each drawn at just over half its size. It does not count the picture's own working surface, up to 2 MiB, or 256 MiB at 4.096 × 4.096 where all rows are drawn at once; nor a shape's coverage, a byte for each pixel of the rows drawn at once; nor the shapes' points, 8 bytes each, of which a picture compiles to at most 2²³. A pattern's tile or a filtered image, drawn before the picture, counts its layers beside the images drawn before the picture that something still shows, its own among them, and of the surface it draws on what passes the s² pixels that the picture's own may take: only one exists at a time |
 | Pixel operations | 2²² + 2¹⁷ s + 2⁸ s², and at most 2³¹, which it reaches from 2.649 px (`paint::max_work`). s is a COLR or SVG glyph's pixels per em, or the longer side of a whole SVG document or of the area it draws in, whichever is longer, in whole pixels rounded up. An SVG document may take 512 more for each element and path segment it has, whatever its size (`svg::OWN_WORK`): drawing one that covers next to nothing takes no more, so a map of half a million points draws as an icon too |
 | Compiled COLR glyph | 64 MiB of ops, outline commands, flattened points, and colour stops |
 | Decoding work of a COLR glyph | 2²⁴ units, and no more than its picture's limit, which its drawing then shares |
@@ -3206,12 +3206,30 @@ outline, an SVG draws nothing, and one log line names it.
 stay under these limits, and [What one draw costs](#what-one-draw-costs) what a
 picture at its limit takes.
 
-**Layers.** A layer, and each image inside a filter, holds only the pixels that
-it paints and that the layers below use, and in a picture without filters only
-those of one band. It reads as transparent past them, so the picture is the one
-that layers over all of it would give. A layer takes memory for a tile with the
+**Layers.** A layer holds only the pixels that it paints and that the layers below
+use, of the rows drawn at once. It reads as transparent past them, so the picture is
+the one that layers over all of it would give. A layer takes memory for a tile with the
 first operation that gives its pixels different colours, and frees it with its
 composite. The limit counts all of its pixels, whatever they hold.
+
+**Filters.** The images of a filter are made together, from top to bottom and at
+most 32 rows at a time. Each is ahead of what reads it by the rows that this needs
+below its own, and holds a row only while something still reads it; an image read
+only in the step that made it returns its tiles to a spare list for the next node:
+
+| Read by | Rows of the image held beside those being made |
+|---|---|
+| A primitive that works on each pixel alone | None |
+| A blur | None. It gives each row to its samples once, and holds up to 32 / d + 30 rows of samples, for the d pixels from one to the next |
+| Something that moves it, and something that does not | As many as it moves by |
+| A blur, and something that reads the image too, such as a shadow and what lies over it | Up to 2 (6,2 σ + 1), those that the blur reaches |
+
+So a filter takes memory for its width and its reach, not for its height. What it
+reads of its group is drawn in the same way, a band of rows whenever the filter needs
+one, or all rows at once where the group's own layers and filters then take less.
+All filters that reach one band of the picture are at work in it together. Where they
+pass the memory, the picture draws all of its rows at once, and one filter after
+another, if that takes less.
 
 **Parts.** A picture whose layers would pass the memory draws in parts, one after
 another: its upper and lower half, each halved again while it does not fit. The
@@ -3226,8 +3244,8 @@ would, bit for bit.
 - All parts are planned before the first draws, which counts all that each takes,
   and so are those of the images that draw before the picture. So a picture that
   passes a limit draws nothing.
-- A picture that does not fit in 64 parts is abandoned, such as one whose blur is
-  so wide that the rows around a part take all of the memory. Embedded images
+- A picture that does not fit in 64 parts is abandoned, such as one with shadows so
+  wide that the rows held for them take all of the memory. Embedded images
   that have no room beside the layers are left out before that.
 
 **Pattern tiles and filtered images** draw before the picture, with as many

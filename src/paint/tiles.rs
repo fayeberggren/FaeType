@@ -10,9 +10,7 @@
 use std::ops::Range;
 
 use super::gradient::Gradient;
-use super::pixels::{
-    Block, CLEAR, Cover, Form, LANES, Plane, blocks, encode_block, encoded, sides,
-};
+use super::pixels::{Block, CLEAR, Cover, Form, LANES, encode_block, encoded, worked};
 use super::{Bounds, Pixel};
 use crate::simd::{Kernel, Task};
 
@@ -48,11 +46,14 @@ pub(super) enum Tile<'a> {
 }
 
 /// A layer's pixels over a window of device pixels, transparent everywhere
-/// else, though a tile may hold any there.
+/// else, though a tile may hold any there. It may hold only some rows of tiles at a
+/// time, from top to bottom ([`Self::flow`]).
 #[derive(Debug, Default)]
 pub(super) struct Tiles<'a> {
     window: Bounds,
-    /// Those that the window reaches into, row by row.
+    /// The rows of tiles it holds.
+    down: Range<i32>,
+    /// Those of the rows that the window reaches into, row by row.
     tiles: Vec<Tile<'a>>,
     /// The pixels of those that hold their own, of which the first `used` are some
     /// tile's, but those that `free` lists.
@@ -257,18 +258,11 @@ impl Coverage {
 
 impl<'a> Tiles<'a> {
     /// Transparent pixels over `window`. O(t) for its t tiles.
+    #[cfg(test)]
     pub fn new(window: Bounds) -> Tiles<'a> {
         let mut tiles = Tiles::default();
         tiles.reset(window);
         tiles
-    }
-
-    /// One over `window` that holds no tiles, which only counts. O(1).
-    pub fn counted(window: Bounds) -> Tiles<'a> {
-        Tiles {
-            window,
-            ..Tiles::default()
-        }
     }
 
     /// Makes it transparent over `window`, in the memory it holds. O(t) for its t
@@ -278,55 +272,70 @@ impl<'a> Tiles<'a> {
         self.window = window;
         self.tiles.clear();
         (self.tiles).resize(across.len() * down.len(), Tile::CLEAR);
+        self.down = down;
         self.free.clear();
         self.used = 0;
     }
 
-    /// The pixels of `plane`. O(p) for its p pixels.
-    pub fn of(plane: &Plane) -> Tiles<'a> {
-        let mut tiles = Tiles::new(plane.window());
-        Kernel::chosen().run(Take {
-            tiles: &mut tiles,
-            plane,
-        });
-        tiles
+    /// Makes it transparent over `window`, with none of its rows held yet, in the memory
+    /// it holds. O(1).
+    pub fn begin(&mut self, window: Bounds) {
+        let [_, down] = places(&window);
+        self.resume(window, down.start);
     }
 
-    /// Its pixels in rows. O(p) for its p pixels, and as for [`Gradient::paint`].
-    pub fn plane(mut self) -> Plane {
-        // One that only counts has none.
-        if self.tiles.is_empty() {
-            return Plane::counted(self.window);
+    /// Makes it transparent over `window`, continuing from tile row `end` with none held
+    /// yet, in the memory it holds. O(1).
+    pub fn resume(&mut self, window: Bounds, end: i32) {
+        self.reset(Bounds::EMPTY);
+        (self.window, self.down) = (window, end..end);
+    }
+
+    /// The first row of tiles past those it has held. O(1).
+    pub fn down_end(&self) -> i32 {
+        self.down.end
+    }
+
+    /// Lets the rows of tiles before `start` go, and holds those that the window has
+    /// down to the row of pixels `end` from now on, the new ones transparent; the new
+    /// ones. O(t) for the t tiles it held and holds.
+    pub fn flow(&mut self, start: i32, end: i32) -> Range<i32> {
+        let [across, down] = places(&self.window);
+        let held = self.down.clone();
+        let end = end.div_euclid(ROWS as i32) + i32::from(end.rem_euclid(ROWS as i32) > 0);
+        self.down = start.clamp(held.start, held.end)..end.min(down.end).max(held.end);
+        let gone = (self.down.start - held.start) as usize * across.len();
+        for tile in self.tiles.drain(..gone) {
+            if let Tile::Held(slot) = tile {
+                self.free.push(slot);
+            }
         }
-        let mut plane = Plane::new(self.window);
-        Kernel::chosen().run(Give {
-            tiles: &mut self,
-            plane: &mut plane,
-        });
-        plane
+        let count = self.down.len() * across.len();
+        self.tiles.resize(count, Tile::CLEAR);
+        held.end..self.down.end
     }
 
     pub fn window(&self) -> Bounds {
         self.window
     }
 
-    /// The most bytes its pixels take, or would. O(1).
-    pub fn bytes(&self) -> u64 {
-        Plane::size(&self.window)
+    /// The bytes that the pixels of `window` take, in whole blocks. O(1).
+    pub fn bytes(window: &Bounds) -> u64 {
+        worked(window).saturating_mul(size_of::<Pixel>() as u64)
     }
 
-    /// Where `tiles` holds the one at a place, which the window reaches into. O(1).
+    /// Where `tiles` holds the one at a place, one that it holds. O(1).
     #[inline(always)]
     fn index(&self, [x, y]: Place) -> usize {
-        let [across, down] = places(&self.window);
-        (y - down.start) as usize * across.len() + (x - across.start) as usize
+        let [across, _] = places(&self.window);
+        (y - self.down.start) as usize * across.len() + (x - across.start) as usize
     }
 
-    /// What is known of a tile, which is transparent outside the window. O(1).
+    /// What is known of a tile, transparent where it holds none. O(1).
     #[inline(always)]
     pub fn tile(&self, [x, y]: Place) -> Tile<'a> {
-        let [across, down] = places(&self.window);
-        if across.contains(&x) && down.contains(&y) {
+        let [across, _] = places(&self.window);
+        if across.contains(&x) && self.down.contains(&y) {
             self.tiles[self.index([x, y])]
         } else {
             Tile::CLEAR
@@ -342,7 +351,7 @@ impl<'a> Tiles<'a> {
         self.tiles[at] = tile;
     }
 
-    /// The pixels of a tile that the window reaches into, held from now on. O(1), and
+    /// The pixels of a tile that it holds, its own from now on. O(1), and
     /// as for [`Gradient::paint`].
     #[inline(always)]
     pub fn hold(&mut self, place: Place) -> &mut Pixels {
@@ -395,10 +404,124 @@ impl<'a> Tiles<'a> {
         self.hold(place)
     }
 
-    /// Makes what its tiles hold outside the window transparent. O(t) for its t tiles,
-    /// and as for [`Self::hold`] for those that the window has a part of.
-    pub fn crop(&mut self) {
-        Kernel::chosen().run(Crop(self));
+    /// Has the tiles in `rows` hold nothing outside the window, and none be a
+    /// gradient's, so that others can [`Self::look`] at them. O(t) for their number t,
+    /// and as for [`Self::hold`] for those that change.
+    pub fn settle(&mut self, rows: Range<i32>) {
+        Kernel::chosen().run(Settle { tiles: self, rows });
+    }
+
+    /// The pixels of a tile, all as the one block or each in its own. The tile is
+    /// settled ([`Self::settle`]). O(1).
+    #[inline(always)]
+    pub fn look<'r>(&'r self, place: Place, one: &'r mut Block) -> &'r [Block] {
+        match self.tile(place) {
+            Tile::Held(slot) => &self.held[slot as usize],
+            Tile::One(pixel) => {
+                *one = Block::splat(pixel);
+                std::slice::from_ref(one)
+            }
+            Tile::Shade(_) => unreachable!("a settled tile"),
+        }
+    }
+
+    /// Makes the first blocks of `own` a tile of its pixels moved by `by`, one where all
+    /// are like it; how many. Those it reads are settled. O(1).
+    #[inline(always)]
+    pub fn moved(&self, [x, y]: Place, by: [i32; 2], own: &mut Pixels) -> usize {
+        let first = |place: i32, side: i32, by: i32| {
+            let first = i64::from(place) * i64::from(side) - i64::from(by);
+            let side = i64::from(side);
+            (
+                first.div_euclid(side) as i32,
+                first.rem_euclid(side) as usize,
+            )
+        };
+        let ((x, right), (y, below)) = (first(x, ACROSS, by[0]), first(y, ROWS as i32, by[1]));
+        // Those of the two rows of two tiles that it reaches into.
+        let (wide, tall) = (usize::from(right > 0), usize::from(below > 0));
+        let mut ones = [CLEAR; 4];
+        let [a, b, c, d] = &mut ones;
+        let mut tiles: [&[Block]; 4] = [&[]; 4];
+        tiles[0] = self.look([x, y], a);
+        tiles[1] = if wide > 0 {
+            self.look([x + 1, y], b)
+        } else {
+            tiles[0]
+        };
+        tiles[2] = if tall > 0 {
+            self.look([x, y + 1], c)
+        } else {
+            tiles[0]
+        };
+        tiles[3] = match (wide, tall) {
+            (0, _) => tiles[2],
+            (_, 0) => tiles[1],
+            _ => self.look([x + 1, y + 1], d),
+        };
+        let mut alike = true;
+        for tile in &tiles {
+            alike &= tile.len() == 1 && tile[0].same(&tiles[0][0]);
+        }
+        if alike {
+            own[0] = tiles[0][0];
+            return 1;
+        }
+        let (shift, skip) = (right / LANES, right % LANES);
+        for (r, own) in own.as_chunks_mut::<COLUMNS>().0.iter_mut().enumerate() {
+            let row = below + r;
+            let pair = &tiles[row / ROWS * 2..][..2];
+            // The row of both tiles.
+            let mut blocks = [&CLEAR; 2 * COLUMNS];
+            for (i, block) in blocks.iter_mut().enumerate() {
+                let tile = pair[i / COLUMNS];
+                let at = row % ROWS * COLUMNS + i % COLUMNS;
+                *block = &tile[at & (tile.len() - 1)];
+            }
+            let from = &blocks[shift..];
+            if skip == 0 {
+                own[0] = *from[0];
+                own[1] = *from[1];
+            } else {
+                for (c, own) in own.iter_mut().enumerate() {
+                    *own = Block::of(|component| {
+                        join(&from[c].0[component], &from[c + 1].0[component], skip)
+                    });
+                }
+            }
+        }
+        own.len()
+    }
+
+    /// Has a tile that it holds be the first `count` blocks of `own`, one that all are
+    /// like, or each its own, but for what lies outside the window. O(1).
+    #[inline(always)]
+    pub fn put(&mut self, place: Place, own: &mut Pixels, count: usize) {
+        let at = self.index(place);
+        if count == 1 && own[0].is_clear() {
+            return self.set(at, Tile::CLEAR);
+        }
+        if !holds(&self.window, place) {
+            if count == 1 {
+                *own = [own[0]; BLOCKS];
+            }
+            let mut covers = WHOLE;
+            within(&self.window, place, &mut covers);
+            for (block, cover) in own.iter_mut().zip(&covers) {
+                block.keep(cover);
+            }
+        } else if count == 1 {
+            return self.set(at, Tile::One(own[0].get(0)));
+        }
+        let mut clear = 0;
+        while clear < BLOCKS && own[clear].is_clear() {
+            clear += 1;
+        }
+        if clear == BLOCKS {
+            self.set(at, Tile::CLEAR);
+        } else {
+            *self.own(at) = *own;
+        }
     }
 
     /// Has `brush` draw on what `coverage` covers of its region, which lies in the
@@ -437,9 +560,8 @@ impl<'a> Tiles<'a> {
 
     /// Writes its rows, top to bottom, to `rows` in `form`. O(p) for its p pixels.
     pub fn encode<'r>(&self, form: Form, rows: &mut impl Iterator<Item = &'r mut [u8]>) {
-        let [_, down] = places(&self.window);
         let mut above: &[u8] = &[];
-        for y in down {
+        for y in self.down.clone() {
             let own = self.rows(y);
             let mut out: [&mut [u8]; ROWS] = Default::default();
             for (out, _) in out.iter_mut().zip(own.clone()) {
@@ -612,115 +734,47 @@ fn level(out: &mut [u8], pixel: [u8; 4], form: Form) {
     }
 }
 
-/// Makes `tiles`, transparent over the window of `plane`, its pixels. O(p) for
-/// its p pixels.
-struct Take<'r, 'a> {
-    tiles: &'r mut Tiles<'a>,
-    plane: &'r Plane,
-}
-
-impl Task for Take<'_, '_> {
-    #[inline(always)]
-    fn run(self) {
-        let window = self.tiles.window;
-        let [across, down] = places(&window);
-        // The blocks of the first tile that the window does not reach into.
-        let skip = (blocks(&window).start - across.start * COLUMNS as i32) as usize;
-        for y in down {
-            let mut rows: [&[Block]; ROWS] = Default::default();
-            for y in self.tiles.rows(y) {
-                rows[y.rem_euclid(ROWS as i32) as usize] = self.plane.span(y, &window);
-            }
-            let first = self.tiles.index([across.start, y]);
-            for at in 0..across.len() {
-                let block = |i: usize| {
-                    let at = (at * COLUMNS + i % COLUMNS).wrapping_sub(skip);
-                    rows[i / COLUMNS].get(at).unwrap_or(&CLEAR)
-                };
-                let one = Block::splat(block(0).get(0));
-                let mut same = 0;
-                while same < BLOCKS && block(same).same(&one) {
-                    same += 1;
-                }
-                if same == BLOCKS {
-                    self.tiles.tiles[first + at] = Tile::One(one.get(0));
-                    continue;
-                }
-                let pixels = self.tiles.own(first + at).as_chunks_mut::<COLUMNS>().0;
-                let start = (at * COLUMNS).wrapping_sub(skip);
-                for (r, own) in pixels.iter_mut().enumerate() {
-                    match rows[r].get(start..start.wrapping_add(COLUMNS)) {
-                        Some(row) => own.copy_from_slice(row),
-                        None => *own = std::array::from_fn(|c| *block(r * COLUMNS + c)),
-                    }
-                }
-            }
-        }
+/// The eight values from `skip` of `a` into `b` (1 to 7). O(1).
+#[inline(always)]
+fn join(a: &[f32; LANES], b: &[f32; LANES], skip: usize) -> [f32; LANES] {
+    match skip {
+        1 => [a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0]],
+        2 => [a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1]],
+        3 => [a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2]],
+        4 => [a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3]],
+        5 => [a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4]],
+        6 => [a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5]],
+        7 => [a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6]],
+        _ => *a,
     }
 }
 
-/// Writes the pixels of `tiles` to `plane`, transparent over the same window.
-/// O(p) for its p pixels, and as for [`Gradient::paint`].
-struct Give<'r, 'a> {
+/// What [`Tiles::settle`] does.
+struct Settle<'r, 'a> {
     tiles: &'r mut Tiles<'a>,
-    plane: &'r mut Plane,
+    rows: Range<i32>,
 }
 
-impl Task for Give<'_, '_> {
+impl Task for Settle<'_, '_> {
     #[inline(always)]
     fn run(self) {
-        let window = self.tiles.window;
-        let [across, down] = places(&window);
-        let skip = (blocks(&window).start - across.start * COLUMNS as i32) as usize;
-        let sides = sides(&window);
-        let mut one = CLEAR;
-        for (y, x) in down.flat_map(|y| across.clone().map(move |x| (y, x))) {
-            if self.tiles.tile([x, y]).is_clear() {
-                continue;
-            }
-            let rows = self.tiles.rows(y);
-            let pixels = self.tiles.read([x, y], &mut one);
-            let start = ((x - across.start) as usize * COLUMNS).wrapping_sub(skip);
-            for y in rows {
-                let row = self.plane.span_mut(y, &window);
-                let r = y.rem_euclid(ROWS as i32) as usize;
-                let own = |c: usize| pixels[(r * COLUMNS + c) & (pixels.len() - 1)];
-                if let Some(row) = row.get_mut(start..start.wrapping_add(COLUMNS)) {
-                    row.copy_from_slice(&[own(0), own(1)]);
-                    continue;
-                }
-                for c in 0..COLUMNS {
-                    if let Some(block) = row.get_mut(start.wrapping_add(c)) {
-                        *block = own(c);
-                    }
-                }
-            }
-        }
-        // A tile may hold anything outside the window, a plane nothing.
-        for (_, row) in self.plane.rows_mut() {
-            row[0].keep(&sides[0]);
-            row[row.len() - 1].keep(&sides[1]);
-        }
-    }
-}
-
-/// What [`Tiles::crop`] does.
-struct Crop<'r, 'a>(&'r mut Tiles<'a>);
-
-impl Task for Crop<'_, '_> {
-    #[inline(always)]
-    fn run(self) {
-        let window = self.0.window;
-        let [across, down] = places(&window);
+        let tiles = self.tiles;
+        let window = tiles.window;
+        let [across, _] = places(&window);
         let mut covers = WHOLE;
-        for y in down {
+        for y in self.rows {
             for x in across.clone() {
-                if holds(&window, [x, y]) || self.0.tile([x, y]).is_clear() {
+                let (place, tile) = ([x, y], tiles.tile([x, y]));
+                if tile.is_clear() {
                     continue;
                 }
-                within(&window, [x, y], &mut covers);
-                for (block, cover) in self.0.hold([x, y]).iter_mut().zip(&covers) {
-                    block.keep(cover);
+                if !holds(&window, place) {
+                    within(&window, place, &mut covers);
+                    for (block, cover) in tiles.hold(place).iter_mut().zip(&covers) {
+                        block.keep(cover);
+                    }
+                } else if matches!(tile, Tile::Shade(_)) {
+                    tiles.hold(place);
                 }
             }
         }

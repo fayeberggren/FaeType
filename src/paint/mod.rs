@@ -20,9 +20,9 @@
 //! linear light for COLR, whose composites and blends compute in linear
 //! light, or sRGB-encoded values for SVG, whose groups composite in them.
 //! A layer holds only the pixels its content may paint and the layers
-//! below use, from the first op that draws into it until its composite,
-//! and reads as transparent past them; the picture is the one layers over
-//! all of it would give. Paints are sampled at pixel centres. The finished
+//! below use, of the rows drawn at once, from the first op that draws into
+//! it until its composite, and reads as transparent past them; the picture
+//! is the one layers over all of it would give. Paints are sampled at pixel centres. The finished
 //! picture is written in the atlas encoding ([`Picture`]).
 //!
 //! Limits: groups nest at most [`MAX_DEPTH`] deep; a picture is at most
@@ -39,7 +39,6 @@
 
 pub mod blend;
 mod blur;
-mod canvas;
 mod draw;
 pub mod filter;
 pub mod gradient;
@@ -69,7 +68,6 @@ use crate::image::Size;
 use crate::image::pixels::Pixel;
 use crate::overlap::Union;
 use crate::raster::{Raster, UNION};
-use canvas::Canvas;
 use draw::draw;
 use image::Bytes;
 use pixels::Form;
@@ -114,7 +112,7 @@ pub(crate) fn picture_area([x0, y0, x1, y1]: [f64; 4], middle: [f64; 2]) -> Opti
     })
 }
 
-/// The bytes the live layers, a filter's images among them, and the decoded
+/// The bytes the live layers, the rows that filters hold, and the decoded
 /// images of one picture may take while a part of it draws: 64 MiB, a template
 /// choice. It leaves out what the shapes take: the coverage of one, a byte a
 /// pixel of the rows drawn at once, and their points.
@@ -174,6 +172,12 @@ impl Work {
     /// None yet of the [`max_work`] of a picture drawn at `size`. O(1).
     pub fn new(size: f32) -> Work {
         let limit = max_work(size);
+        Work { spent: 0, limit }
+    }
+
+    /// None yet, and no limit. O(1).
+    fn unlimited() -> Work {
+        let limit = u64::MAX;
         Work { spent: 0, limit }
     }
 
@@ -417,16 +421,23 @@ impl Bounds {
         [top, bottom]
     }
 
-    /// Its rows in bands of at most `rows`. O(1), and for each band.
-    fn bands(self, rows: usize) -> impl Iterator<Item = Bounds> {
-        let bottom = move |y0: i32| self.y1.min(y0.saturating_add(rows as i32));
-        (self.y0..self.y1)
-            .step_by(rows.max(1))
-            .map(move |y0| Bounds {
-                y0,
-                y1: bottom(y0),
-                ..self
-            })
+    /// Its rows in bands that end [`BAND`] after the last row of tiles before them, or
+    /// all of them if `whole`. O(1), and for each band.
+    fn bands(self, whole: bool) -> impl Iterator<Item = Bounds> {
+        let side = tiles::ROWS as i32;
+        let end = move |y0: i32| {
+            let end = (y0.div_euclid(side) * side).saturating_add(BAND as i32);
+            if whole { self.y1 } else { self.y1.min(end) }
+        };
+        let band = move |y0: i32| Bounds {
+            y0,
+            y1: end(y0),
+            ..self
+        };
+        let first = (!self.is_empty()).then(|| band(self.y0));
+        std::iter::successors(first, move |last| {
+            (last.y1 < self.y1).then(|| band(last.y1))
+        })
     }
 
     fn intersect(&self, other: &Bounds) -> Bounds {
@@ -464,7 +475,8 @@ impl Bounds {
     }
 }
 
-/// The most rows drawn at once, but where a filter reads others.
+/// The most rows that a [`plan::Scene`] draws at once in bands, a multiple of a row of
+/// tiles'.
 const BAND: usize = 32;
 
 /// The most times a picture is halved to draw it in parts that [`MEMORY`]
@@ -723,9 +735,6 @@ struct Surface {
     space: Space,
     /// The size they draw at.
     size: f32,
-    /// Whether they draw a filter, which reads other rows than those it
-    /// gives.
-    filtered: bool,
     /// The bytes of the images drawn beforehand that are alive while they draw.
     drawn: u64,
     /// The bytes of the encoded images they draw.
@@ -751,12 +760,10 @@ impl Surface {
     /// A picture's of the device pixels `area`, drawn by `ops` at `size` beside
     /// no image drawn beforehand. O(n log n) for n ops.
     fn new(ops: &[Op], area: Raster, space: Space, size: f32) -> Surface {
-        let is_filtered = |op: &Op| matches!(op, Op::Push(group) if group.filter.is_some());
         Surface {
             area: Bounds::of(area),
             space,
             size,
-            filtered: ops.iter().any(is_filtered),
             drawn: 0,
             encoded: Bytes::encoded(ops),
             uncounted: u64::MAX,
@@ -782,9 +789,9 @@ impl Surface {
         }
         let parts = parts?;
         if parts.rows.len() > 1 && self.uncounted < u64::MAX {
-            let mut whole = Canvas::unlimited();
+            let mut whole = Work::unlimited();
             Plan::new(ops, self, self.area, held, &mut whole)?;
-            let whole = plan::reading(ops).saturating_add(whole.work.spent);
+            let whole = plan::reading(ops).saturating_add(whole.spent);
             if work.spent - before.spent > MAX_REREADING.saturating_mul(whole) {
                 return Err(Error::Memory);
             }
@@ -799,25 +806,23 @@ impl Surface {
     /// lines, and filters of f inputs.
     fn parts<'a>(&self, ops: &'a [Op], held: u64, work: &mut Work) -> Result<Parts<'a>, Error> {
         let reading = plan::reading(ops);
-        let mut canvas = Canvas::new(*work);
         let (mut rows, mut first) = (Vec::new(), None);
         let mut left = vec![(self.area, MAX_HALVINGS)];
         while let Some((part, halvings)) = left.pop() {
-            canvas.work.spend(reading)?;
-            let before = canvas.work;
-            match Plan::new(ops, self, part, held, &mut canvas) {
-                Err(Error::Memory) if halvings > 0 && part.height() > 1 => {
-                    canvas.work = before;
-                    let [top, bottom] = part.halves();
-                    left.extend([bottom, top].map(|half| (half, halvings - 1)));
-                }
-                plan => {
-                    first.get_or_insert(plan?);
-                    rows.push(part);
-                }
+            work.spend(reading)?;
+            let before = *work;
+            let plan = Plan::new(ops, self, part, held, work)?;
+            if plan.bytes <= MEMORY {
+                first.get_or_insert(plan);
+                rows.push(part);
+            } else if halvings > 0 && part.height() > 1 {
+                *work = before;
+                let [top, bottom] = part.halves();
+                left.extend([bottom, top].map(|half| (half, halvings - 1)));
+            } else {
+                return Err(Error::Memory);
             }
         }
-        *work = canvas.work;
         Ok(Parts {
             rows,
             first: first.expect("a part at least"),
@@ -835,12 +840,12 @@ impl Surface {
         form: Form,
         mut rows: impl Iterator<Item = &'p mut [u8]>,
     ) -> Result<(), Error> {
-        let mut emit = |band: &mut Tiles| band.encode(form, &mut rows);
+        let mut emit = |band: &Tiles| band.encode(form, &mut rows);
         let mut first = Some(parts.first);
         for part in parts.rows {
             let plan = match first.take() {
                 Some(plan) => plan,
-                None => Plan::new(ops, self, part, parts.held, &mut Canvas::unlimited())?,
+                None => Plan::new(ops, self, part, parts.held, &mut Work::unlimited())?,
             };
             // Parts that decode the same images again share the work left by
             // their rows, so that each draws the same ones.
@@ -850,7 +855,7 @@ impl Surface {
             let turns = parts.held < self.encoded.all;
             let later = if turns { work * below / rows.max(1) } else { 0 };
             images.work.reserve(later);
-            let drawn = draw(&plan, self.space, images, &mut emit);
+            let drawn = draw(&plan, images, &mut emit);
             images.work.release(later);
             drawn?;
         }

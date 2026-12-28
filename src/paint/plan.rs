@@ -5,19 +5,18 @@
 //! than transparent and the layers below it, down to the picture, use it.
 //! It reads as transparent past them, and since every step but a filter
 //! works on each pixel alone, those it holds come out as they would in a
-//! layer over the whole picture. What a filter reads around a pixel is in
-//! its [`Spans`]. A group that composites as its content would without it,
-//! alone over pixels nothing has painted, has no layer: its content draws
-//! into the one below.
+//! layer over the whole picture. A group that composites as its content would
+//! without it, alone over pixels nothing has painted, has no layer: its content
+//! draws into the one below. What a filter reads has none either: the steps that
+//! draw it are a [`Scene`] of their own, whose rows the filter asks for as it goes.
 
-use super::canvas::{Canvas, Layer};
-use super::filter::Spans;
+use super::filter::Flow;
 use super::gradient::Shader;
 use super::pixels::worked;
 use super::tiles::Tiles;
 use super::{
     BAND, Bounds, Error, Group, MAX_DEPTH, MEMORY, MaskKind, Mode, Op, Pixel, Shape, Space,
-    Surface, WIDEST, image_memory,
+    Surface, WIDEST, Work, image_memory,
 };
 
 /// The pixel operations that reading an op or a filter primitive once counts,
@@ -66,33 +65,75 @@ pub(super) struct Composite<'a> {
     pub region: Bounds,
     pub clip: Option<&'a Shape>,
     pub mask: Option<MaskKind>,
-    /// The pixels its filter's images hold.
-    pub spans: Spans,
+    /// What gives its content, where that is no layer of its own.
+    pub filtered: Option<Filtered<'a>>,
+}
+
+/// A group's content through its filter.
+#[derive(Debug)]
+pub(super) struct Filtered<'a> {
+    pub flow: Flow<'a>,
+    /// What draws the image that the filter reads.
+    pub content: Scene<'a>,
+    /// Its place among those of the scene.
+    pub at: usize,
+}
+
+/// Steps that draw on a surface of their own: a picture's, or the image that a filter
+/// reads.
+#[derive(Debug)]
+pub(super) struct Scene<'a> {
+    /// Its pixels.
+    pub window: Bounds,
+    /// Whether it draws all of its rows at once, one filter after another, or a band of
+    /// them at a time, with all filters that reach it at work.
+    pub whole: bool,
+    pub steps: Vec<Step<'a>>,
+    /// How many of its groups have a filter's result.
+    pub filters: usize,
 }
 
 /// Rows of a picture ready to draw.
 #[derive(Debug)]
 pub(super) struct Plan<'a> {
-    pub part: Bounds,
-    /// The rows it draws at once: [`BAND`], but all where a filter reads
-    /// others or images take turns.
-    pub height: usize,
-    pub steps: Vec<Step<'a>>,
-    /// The bytes that its encoded images may take, decoded.
+    pub scene: Scene<'a>,
+    /// The bytes that count in [`MEMORY`] while it draws.
+    pub bytes: u64,
+    /// Those that its encoded images may take, decoded.
     pub room: u64,
 }
 
 /// A plan being made.
 struct Planner<'a, 'b> {
-    plan: Plan<'a>,
     space: Space,
-    /// Counts what the steps take, each layer as if it started with a band.
-    canvas: &'b mut Canvas<'static>,
+    work: &'b mut Work,
+    /// Whether encoded images take turns, so that all rows draw at once.
+    turns: bool,
+    /// The picture's own, and those of the groups around the next op that have filters.
+    scenes: Vec<Draft<'a>>,
+}
+
+/// Bytes that a scene drawn in bands takes, and one drawn whole.
+type Bytes = [u64; 2];
+
+/// A [`Scene`] being planned.
+struct Draft<'a> {
+    window: Bounds,
+    steps: Vec<Step<'a>>,
+    /// The windows of its open layers, and whether something has drawn in each, which
+    /// then has its pixels.
+    layers: Vec<(Bounds, bool)>,
+    /// What the layers take, and the most that they have, with a filter where it draws
+    /// whole.
+    live: Bytes,
+    peak: Bytes,
+    /// The rows that each group with a filter composites, and what the filter takes.
+    filters: Vec<(Bounds, u64)>,
 }
 
 /// A layer whose ops are being planned: the picture's own, or a group's.
 #[derive(Default)]
-struct Open {
+struct Open<'a> {
     /// Its first step.
     start: usize,
     /// What the clips of its group and those around it leave of the picture,
@@ -102,7 +143,10 @@ struct Open {
     window: Bounds,
     /// The pixels its composite may change and the layers below use.
     region: Bounds,
-    spans: Spans,
+    /// What the filter of its group does, until its content is planned; then with that,
+    /// and the bytes that both take.
+    flow: Option<Flow<'a>>,
+    filtered: Option<(Filtered<'a>, u64)>,
     /// Its mask's kind, once its ops draw its mask.
     mask: Option<MaskKind>,
     /// Whether its content draws into the layer below.
@@ -110,55 +154,145 @@ struct Open {
 }
 
 impl<'a> Plan<'a> {
-    /// The plan of drawing the rows `part` of `surface` by `ops`, charging
-    /// `canvas` all that takes, with room for `encoded` bytes of its encoded
-    /// images: those that need more take turns. O(n + p + f) for n ops, their
-    /// shapes' p points, and their filters' f primitives' inputs.
+    /// The plan of drawing the rows `part` of `surface` by `ops`, whose pixel
+    /// operations it takes from `work`, with room for `encoded` bytes of its encoded
+    /// images: those that need more take turns. It draws in bands where those fit
+    /// [`MEMORY`], or need no more than all rows at once. O(n + p + f + b) for n ops,
+    /// their shapes' p points, their filters' f primitives' inputs, and the b bands of
+    /// the scenes that have filters in them.
     pub fn new(
         ops: &'a [Op],
         surface: &Surface,
         part: Bounds,
         encoded: u64,
-        canvas: &mut Canvas<'static>,
+        work: &mut Work,
     ) -> Result<Plan<'a>, Error> {
         let mut planner = Planner {
-            plan: Plan {
-                part,
-                height: if surface.filtered || encoded < surface.encoded.all {
-                    i32::MAX as usize
-                } else {
-                    BAND
-                },
-                steps: Vec::with_capacity(ops.len()),
-                room: 0,
-            },
             space: surface.space,
-            canvas,
+            work,
+            turns: encoded < surface.encoded.all,
+            scenes: vec![Draft::new(part, ops.len())],
         };
+        planner.read(ops, surface)?;
+        let turns = planner.turns;
+        let draft = planner.scenes.pop().expect("the picture's own");
         // What images take past what they may beside [`MEMORY`] counts in it.
         let (drawn, beside) = (surface.drawn, image_memory(surface.size));
         let room = encoded.max(beside.saturating_sub(drawn));
-        planner.canvas.live = drawn + room - beside;
-        planner.canvas.peak = 0;
-        planner.read(ops, surface)?;
-        planner.plan.room = room + MEMORY.saturating_sub(planner.canvas.peak);
-        Ok(planner.plan)
+        let own = [false, true].map(|whole| {
+            let counted = rows(part, whole).area().saturating_sub(surface.uncounted);
+            counted * size_of::<Pixel>() as u64 + drawn + room - beside
+        });
+        let (scene, bytes) = draft.scene(own, |[bands, whole]| turns || bands > MEMORY.max(whole));
+        Ok(Plan {
+            scene,
+            bytes,
+            room: room + MEMORY.saturating_sub(bytes),
+        })
+    }
+}
+
+/// The rows of `window` that a layer of a scene holds at once, if it starts with a
+/// band. O(1).
+fn rows(window: Bounds, whole: bool) -> Bounds {
+    let most = if whole { i32::MAX } else { BAND as i32 };
+    Bounds {
+        y1: window.y1.min(window.y0.saturating_add(most)),
+        ..window
+    }
+}
+
+impl<'a> Draft<'a> {
+    /// One of `window` without steps, with room for `steps`. O(1).
+    fn new(window: Bounds, steps: usize) -> Draft<'a> {
+        Draft {
+            window,
+            steps: Vec::with_capacity(steps),
+            layers: Vec::new(),
+            live: [0; 2],
+            peak: [0; 2],
+            filters: Vec::new(),
+        }
+    }
+
+    /// Counts the top layer's pixels as something draws in it, but its own surface's.
+    /// O(1).
+    fn draws(&mut self) {
+        if let Some((window, drawn)) = self.layers.last_mut()
+            && !std::mem::replace(drawn, true)
+        {
+            for (i, whole) in [false, true].into_iter().enumerate() {
+                self.live[i] = self.live[i].saturating_add(Tiles::bytes(&rows(*window, whole)));
+                self.peak[i] = self.peak[i].max(self.live[i]);
+            }
+        }
+    }
+
+    /// Closes the top layer. O(1).
+    fn close(&mut self) {
+        if let Some((window, true)) = self.layers.pop() {
+            for (i, whole) in [false, true].into_iter().enumerate() {
+                self.live[i] = self.live[i].saturating_sub(Tiles::bytes(&rows(window, whole)));
+            }
+        }
+    }
+
+    /// The scene, whose surface takes `own`, drawn whole where `whole` says so of what
+    /// it takes; and what it takes then. O(f + b) for the f filters in it, and its b
+    /// bands if there are any.
+    fn scene(self, own: Bytes, whole: impl Fn(Bytes) -> bool) -> (Scene<'a>, u64) {
+        let [bands, all] = self.peak;
+        let bytes = [
+            own[0].saturating_add(bands).saturating_add(self.together()),
+            own[1].saturating_add(all),
+        ];
+        let whole = whole(bytes);
+        let scene = Scene {
+            window: self.window,
+            whole,
+            steps: self.steps,
+            filters: self.filters.len(),
+        };
+        (scene, bytes[usize::from(whole)])
+    }
+
+    /// The most bytes that the filters at work in one band take. O(f + b) for f filters
+    /// and b bands.
+    fn together(&self) -> u64 {
+        if self.filters.len() < 2 {
+            return self.filters.iter().map(|(_, bytes)| bytes).sum();
+        }
+        // What starts with each band, and what has ended before it. Bands may lie
+        // otherwise than from the first row on, so each reaches one further.
+        let mut changes = vec![[0_u64; 2]; self.window.height().div_ceil(BAND) + 1];
+        let last = changes.len() - 1;
+        let band = |y: i32| (y - self.window.y0).max(0) as usize / BAND;
+        for (rows, bytes) in &self.filters {
+            let start = band(rows.y0);
+            let end = (band(rows.y1 - 1) + 2).min(last);
+            changes[start][0] = changes[start][0].saturating_add(*bytes);
+            changes[end][1] = changes[end][1].saturating_add(*bytes);
+        }
+        let (mut most, mut sum) = (0_u64, 0_u64);
+        for [starts, ended] in changes {
+            sum = sum.saturating_add(starts);
+            most = most.max(sum);
+            sum = sum.saturating_sub(ended);
+        }
+        most
     }
 }
 
 impl<'a> Planner<'a, '_> {
-    /// Adds the steps that draw `ops` on `surface`, beside the images that
-    /// the canvas counts. O(as for [`Plan::new`]).
+    /// The scene that the next step belongs to. O(1).
+    fn scene(&mut self) -> &mut Draft<'a> {
+        self.scenes.last_mut().expect("the picture's own")
+    }
+
+    /// Adds the steps that draw `ops` on `surface`. O(as for [`Plan::new`]).
     fn read(&mut self, ops: &'a [Op], surface: &Surface) -> Result<(), Error> {
-        let part = self.plan.part;
-        self.canvas.work.spend(worked(&part))?;
-        let rows = self.rows(part);
-        let counted = rows.area().saturating_sub(surface.uncounted);
-        self.canvas.charge(counted * size_of::<Pixel>() as u64)?;
-        self.canvas.layers = vec![Layer {
-            window: rows,
-            tiles: Tiles::counted(rows),
-        }];
+        let part = self.scene().window;
+        self.work.spend(worked(&part))?;
         let shapes = shapes(ops);
         let extents = extents(ops, &shapes, surface.area);
         let mut groups = extents.iter();
@@ -184,11 +318,9 @@ impl<'a> Planner<'a, '_> {
                     // Its coverage counts each pixel once already.
                     let shape = self.cover(shape.as_ref(), region)?;
                     let counted = u64::from(shape.is_some());
-                    self.canvas
-                        .work
-                        .spend(worked(&region) * (shader.work() - counted))?;
-                    self.canvas.top()?;
-                    self.plan.steps.push(Step::Fill {
+                    (self.work).spend(worked(&region) * (shader.work() - counted))?;
+                    self.scene().draws();
+                    self.scene().steps.push(Step::Fill {
                         region,
                         shape,
                         shader,
@@ -199,8 +331,12 @@ impl<'a> Planner<'a, '_> {
                         return Err(Error::Depth);
                     }
                     let extent = groups.next().ok_or(Error::Unbalanced)?;
-                    let open = extent.open(top, self.plan.steps.len());
-                    if !open.joins {
+                    let (open, taken) = extent.open(top, self.scene().steps.len(), self.space);
+                    self.work.spend(taken)?;
+                    if open.flow.is_some() {
+                        self.work.spend(worked(&open.window))?;
+                        self.scenes.push(Draft::new(open.window, 1));
+                    } else if !open.joins {
                         self.layer(open.window, open.region)?;
                     }
                     layers.push((Some(group), open));
@@ -209,6 +345,7 @@ impl<'a> Planner<'a, '_> {
                     if group.is_none() || top.mask.is_some() {
                         return Err(Error::Unbalanced);
                     }
+                    self.finish(top);
                     (top.mask, top.window) = (Some(*kind), top.region);
                     self.layer(top.region, top.region)?;
                 }
@@ -229,50 +366,62 @@ impl<'a> Planner<'a, '_> {
 
     /// Plans a layer over `window`, whose composite works on `region`. O(1).
     fn layer(&mut self, window: Bounds, region: Bounds) -> Result<(), Error> {
-        self.canvas.open(self.rows(window));
-        self.plan.steps.push(Step::Layer { window, region });
-        self.canvas.work.spend(worked(&window))
+        let scene = self.scene();
+        scene.layers.push((window, false));
+        scene.steps.push(Step::Layer { window, region });
+        self.work.spend(worked(&window))
     }
 
-    /// The rows of `window` that a layer holds at once, if it starts with a
-    /// band. O(1).
-    fn rows(&self, window: Bounds) -> Bounds {
-        window.bands(self.plan.height).next().unwrap_or_default()
+    /// Ends the scene that draws the content of `open` for its filter, if it has one,
+    /// which draws all its rows at once where that takes less. O(as for
+    /// [`Draft::scene`]).
+    fn finish(&mut self, open: &mut Open<'a>) {
+        let Some(flow) = open.flow.take() else {
+            return;
+        };
+        let draft = self.scenes.pop().expect("the content's");
+        let own = [false, true].map(|whole| flow.bytes(whole));
+        let turns = self.turns;
+        let (content, bytes) = draft.scene(own, |[bands, whole]| turns || whole < bands);
+        let at = self.scene().filters.len();
+        open.filtered = Some((Filtered { flow, content, at }, bytes));
     }
 
     /// Plans the composite of `group`, or drops its steps where it changes
-    /// nothing used. O(p) for its clip's p points.
-    fn close(&mut self, group: &'a Group, open: Open) -> Result<(), Error> {
+    /// nothing used. O(p) for its clip's p points, and as for [`Draft::scene`].
+    fn close(&mut self, group: &'a Group, mut open: Open<'a>) -> Result<(), Error> {
         if open.joins {
             return Ok(());
         }
-        let mask = open.mask.map(|_| self.canvas.close());
-        let mut content = self.canvas.close();
+        self.finish(&mut open);
         let region = open.region;
+        let scene = self.scene();
+        if let Some((_, bytes)) = &open.filtered {
+            scene.filters.push((region, *bytes));
+            scene.peak[1] = scene.peak[1].max(scene.live[1].saturating_add(*bytes));
+        } else {
+            scene.close();
+        }
+        if open.mask.is_some() {
+            scene.close();
+        }
         // Its layers then hold no pixels either.
         if region.is_empty() {
-            self.plan.steps.truncate(open.start);
+            scene.steps.truncate(open.start);
             return Ok(());
         }
         let clip = self.cover(group.clip.as_ref(), region)?;
-        self.canvas
-            .work
-            .spend(worked(&region) * group.mode.work())?;
-        if let Some(filter) = &group.filter {
-            content = self
-                .canvas
-                .run_filter(filter, &open.spans, content, self.space)?;
-        }
-        self.canvas.top()?;
-        self.canvas
-            .release(content.bytes() + mask.map_or(0, |mask| mask.bytes()));
-        self.plan.steps.push(Step::Composite(Box::new(Composite {
+        (self.work).spend(worked(&region).saturating_mul(group.mode.work()))?;
+        let composite = Composite {
             group,
             region,
             clip,
             mask: open.mask,
-            spans: open.spans,
-        })));
+            filtered: open.filtered.map(|(filtered, _)| filtered),
+        };
+        let scene = self.scene();
+        scene.draws();
+        scene.steps.push(Step::Composite(Box::new(composite)));
         Ok(())
     }
 
@@ -294,9 +443,8 @@ impl<'a> Planner<'a, '_> {
         // Each pixel of whole blocks, the lines' walks, and, as each band
         // after the first goes through all of the points again, those.
         let again = shape.polylines().points.len() * (region.height() / BAND);
-        self.canvas
-            .work
-            .spend(worked(&region) + shape.walk(&region.raster()) + again as u64)?;
+        let walk = shape.walk(&region.raster());
+        self.work.spend(worked(&region) + walk + again as u64)?;
         Ok(Some(shape))
     }
 }
@@ -332,10 +480,11 @@ struct Extent<'a> {
     backdrop: Bounds,
 }
 
-impl Extent<'_> {
-    /// Its layer, opened at the step `start` in the layer `below`. O(p + i)
-    /// for its filter's p primitives and their i inputs.
-    fn open(&self, below: &Open, start: usize) -> Open {
+impl<'a> Extent<'a> {
+    /// Its layer, opened at the step `start` in the layer `below` of a picture in
+    /// `space`, and the pixel operations that its filter takes. O(p + i) for its
+    /// filter's p primitives and their i inputs.
+    fn open(&self, below: &Open, start: usize, space: Space) -> (Open<'a>, u64) {
         let mode = self.group.mode;
         let clipped = |bounds: Bounds| bounds.intersect(&self.clip);
         // Where its result composites, and the pixels its shapes rasterise in
@@ -364,13 +513,16 @@ impl Extent<'_> {
             Some(backdrop) => region.intersect(&backdrop),
             None => region,
         };
-        let (window, spans) = match &self.group.filter {
-            Some(filter) => {
-                let spans = filter.spans(ink, read);
-                (spans.source, spans)
+        let (mut window, mut flow, mut taken) = (ink.intersect(&read), None, 0);
+        if let Some(filter) = &self.group.filter {
+            window = Bounds::EMPTY;
+            if !region.is_empty() {
+                (flow, taken) = Flow::new(filter, &filter.spans(ink, read), space);
             }
-            None => (ink.intersect(&read), Spans::default()),
-        };
+            if let Some(flow) = &flow {
+                window = flow.source();
+            }
+        }
         let clip = self.group.clip.as_ref();
         let joins = mode == Mode::SourceOver
             && self.group.opacity >= 1.0
@@ -378,15 +530,16 @@ impl Extent<'_> {
             && self.mask.is_none()
             && clip.is_none_or(|clip| clip.surrounds(window.edges().map(f64::from)))
             && window.intersect(&self.backdrop).is_empty();
-        Open {
+        let open = Open {
             start,
             frame,
             window,
             region,
-            spans,
-            mask: None,
+            flow,
             joins,
-        }
+            ..Open::default()
+        };
+        (open, taken)
     }
 }
 

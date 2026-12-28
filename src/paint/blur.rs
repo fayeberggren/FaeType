@@ -27,8 +27,9 @@ use std::array::from_fn;
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::ops::Range;
 
-use super::Bounds;
-use super::pixels::{LANES, Plane, blocks};
+use super::pixels::{Block, CLEAR, LANES, blocks, lanes};
+use super::tiles::{COLUMNS, Pixels, ROWS, Tiles, places};
+use super::{BAND, Bounds, Pixel};
 use crate::simd::{Kernel, Task};
 
 #[cfg(test)]
@@ -49,13 +50,15 @@ const WIDEST: f64 = (1 << 24) as f64;
 /// The samples a sum takes at a time.
 const TAPS: usize = 9;
 
-/// Eight neighbouring values of a row, aligned as a [`Block`]'s are. A build
-/// for x86-64-v2 moves eight unaligned ones as two fours, in the AVX2 kernel
-/// too, and a wide blur of 128² px or more then takes 1,6 to 1,9 times the
+/// Eight neighbouring values of a row, aligned as a [`Block`]'s are. Without
+/// 32-byte alignment, a wide blur of 128² px or more takes 1,6 to 1,9 times the
 /// instructions.
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(align(32))]
 struct Lane([f32; LANES]);
+
+/// Eight rows of eight values, or eight columns.
+type Cell = [Lane; LANES];
 
 /// Pixels or samples along an axis.
 type Span = Range<i64>;
@@ -139,11 +142,20 @@ impl Axis {
         self.first(pixels.start)..self.first(pixels.end - 1) + (self.rounds * TAPS) as i64
     }
 
-    /// The links of `pixels`. O(n) for its n pixels.
-    fn links(&self, pixels: &Span) -> Links {
+    /// The first row past those that the rows before `row` depend on. O(1).
+    fn needs(&self, row: i64) -> i64 {
+        if self.is_narrow() {
+            self.first(row - 1) + (self.rounds * TAPS) as i64
+        } else {
+            row + i64::from(self.reach())
+        }
+    }
+
+    /// The Gaussian at the samples around one of them. O(1).
+    fn bell(&self) -> Bell {
         let taps = self.rounds * TAPS;
         let middle = (taps / 2) as i32;
-        let bell: [f64; 2 * TAPS] = from_fn(|tap| {
+        Bell(from_fn(|tap| {
             let away = f64::from(tap as i32 - middle) / self.deviation;
             let within = tap < taps && away.abs() < END;
             if within {
@@ -151,156 +163,252 @@ impl Axis {
             } else {
                 0.0
             }
+        }))
+    }
+
+    /// The link of `pixel`, from the axis' own `bell`. O(1).
+    fn link(&self, Bell(bell): &Bell, pixel: i64) -> Link {
+        let middle = (self.rounds * TAPS / 2) as i32;
+        let first = self.first(pixel);
+        let past = pixel as f64 / self.spacing - (first + i64::from(middle)) as f64;
+        // Moving a Gaussian multiplies it by the powers of a ratio, and by
+        // a factor that dividing by the sum takes out.
+        let ratio = (past / (self.deviation * self.deviation)).exp();
+        let mut power = ratio.powi(-middle);
+        let weights = bell.map(|weight| {
+            let weight = weight * power;
+            power *= ratio;
+            weight
         });
-        let link = |pixel: i64| {
-            let first = self.first(pixel);
-            let past = pixel as f64 / self.spacing - (first + i64::from(middle)) as f64;
-            // Moving a Gaussian multiplies it by the powers of a ratio, and by
-            // a factor that dividing by the sum takes out.
-            let ratio = (past / (self.deviation * self.deviation)).exp();
-            let mut power = ratio.powi(-middle);
-            let weights = bell.map(|weight| {
-                let weight = weight * power;
-                power *= ratio;
-                weight
-            });
-            let sum: f64 = weights.iter().sum();
-            let weight = |tap: usize| (weights[tap] / sum) as f32;
-            Link {
-                first,
-                weights: from_fn(|round| from_fn(|tap| weight(round * TAPS + tap))),
-            }
-        };
-        Links {
-            start: pixels.start,
-            each: pixels.clone().map(link).collect(),
+        let sum: f64 = weights.iter().sum();
+        let weight = |tap: usize| (weights[tap] / sum) as f32;
+        Link {
+            first,
+            weights: from_fn(|round| from_fn(|tap| weight(round * TAPS + tap))),
         }
     }
 }
 
+/// The weights of an axis' samples around one at a pixel, before they add up to 1.
+#[derive(Clone, Copy, Debug)]
+struct Bell([f64; 2 * TAPS]);
+
 /// The links of the pixels from `start` on.
+#[derive(Debug)]
 struct Links {
     start: i64,
     each: Vec<Link>,
 }
 
 impl Links {
-    /// `pixels`, all among them, each with its link. O(1), and for each.
-    fn of(&self, pixels: &Span) -> impl Iterator<Item = (i64, &Link)> {
-        let skip = (pixels.start - self.start) as usize;
-        pixels.clone().zip(&self.each[skip..])
+    /// Those of `pixels` along `axis`, or of the first alone where they are narrow. O(n)
+    /// for its n pixels.
+    fn new(axis: &Axis, mut pixels: Span) -> Links {
+        let bell = axis.bell();
+        if axis.is_narrow() {
+            pixels.end = pixels.start + 1;
+        }
+        Links {
+            start: pixels.start,
+            each: pixels.map(|pixel| axis.link(&bell, pixel)).collect(),
+        }
+    }
+
+    /// Those of the eight pixels from `pixel` on, by the samples from `start` on, their
+    /// weights `scale` times. O(1).
+    #[inline(always)]
+    fn eight(&self, pixel: i64, start: i64, scale: f32) -> [Wide; LANES] {
+        let mut eight = [Wide::NONE; LANES];
+        let each = &self.each[(pixel - self.start) as usize..][..LANES];
+        for (wide, link) in eight.iter_mut().zip(each) {
+            *wide = link.wide(start, scale);
+        }
+        eight
     }
 }
 
-/// Values over rows and columns of pixels or of samples.
+/// A link with its samples counted from the first of a column, and each weight for eight
+/// values.
+#[derive(Clone, Copy)]
+struct Wide {
+    first: i64,
+    weights: [[Lane; TAPS]; 2],
+}
+
+impl Wide {
+    const NONE: Wide = Wide {
+        first: 0,
+        weights: [[Lane([0.0; LANES]); TAPS]; 2],
+    };
+}
+
+impl Link {
+    /// It by the samples from `start` on, its weights `scale` times. O(1).
+    #[inline(always)]
+    fn wide(&self, start: i64, scale: f32) -> Wide {
+        let mut wide = Wide::NONE;
+        wide.first = self.first - start;
+        for (wide, weights) in wide.weights.iter_mut().zip(&self.weights) {
+            for (wide, weight) in wide.iter_mut().zip(weights) {
+                *wide = Lane([weight * scale; LANES]);
+            }
+        }
+        wide
+    }
+}
+
+/// Rows of values in columns of eight, each column's rows one after another. Rows go at
+/// the top and come at the bottom.
+#[derive(Debug)]
 struct Sheet {
     rows: Span,
-    columns: Span,
-    /// The eights of a row, which hold its columns from the first on.
-    width: usize,
-    /// The rows, zeros after them up to a multiple of eight.
+    /// The rows that a column has room for, seven more than it holds: so eight can
+    /// always be written at once.
+    height: usize,
     values: Vec<Lane>,
 }
 
 impl Sheet {
-    /// One of no rows, in memory for `lanes` eights.
-    fn new(lanes: usize) -> Sheet {
+    /// The rows that one takes room for, to hold `rows`. O(1).
+    fn height(rows: usize) -> usize {
+        rows + LANES - 1
+    }
+
+    /// One of no rows before `first`, of `columns`, with room for `rows`. O(n) for its n
+    /// values.
+    fn new(first: i64, columns: usize, rows: usize) -> Sheet {
+        let height = Sheet::height(rows);
         Sheet {
-            rows: 0..0,
-            columns: 0..0,
-            width: 0,
-            values: Vec::with_capacity(lanes),
+            rows: first..first,
+            height,
+            values: vec![Lane::default(); columns * height],
         }
     }
 
-    /// The eights of one of `rows` and `columns`. O(1).
-    fn lanes(rows: usize, columns: usize) -> usize {
-        rows.next_multiple_of(LANES) * columns.div_ceil(LANES)
-    }
-
-    /// Makes it zeros over `rows` and `columns`. O(n) for n values.
+    /// Lets the rows before `start` go, and has those before `end` that it had not
+    /// come as zeros. O(n) for the n values it had and has.
     #[inline(always)]
-    fn reset(&mut self, rows: &Span, columns: &Span) {
-        let lanes = Sheet::lanes(length(rows), length(columns));
-        (self.rows, self.columns) = (rows.clone(), columns.clone());
-        self.width = length(columns).div_ceil(LANES);
-        self.values.clear();
-        self.values.resize(lanes, Lane::default());
-    }
-
-    /// The rows from `row` on. O(1).
-    #[inline(always)]
-    fn from(&self, row: i64) -> impl Iterator<Item = &[Lane]> {
-        let start = (row - self.rows.start) as usize * self.width;
-        self.values[start..].chunks_exact(self.width)
-    }
-
-    /// The row at `row`. O(1).
-    #[inline(always)]
-    fn row_mut(&mut self, row: i64) -> &mut [Lane] {
-        let start = (row - self.rows.start) as usize * self.width;
-        &mut self.values[start..start + self.width]
-    }
-
-    /// Adds `line`, a whole row's values, `scale` times to the rows of
-    /// `link`. O(n) for its n values.
-    #[inline(always)]
-    fn give(&mut self, line: &[Lane], link: &Link, scale: f32) {
-        let width = line.len();
-        let start = (link.first - self.rows.start) as usize * width;
-        let mut rows = self.values[start..start + TAPS * width].chunks_exact_mut(width);
-        let mut rows: [&mut [Lane]; TAPS] =
-            from_fn(|_| &mut rows.next().expect("a row to each tap")[..width]);
-        let weights = link.weights[0].map(|weight| [weight * scale; LANES]);
-        for (at, Lane(from)) in line.iter().copied().enumerate() {
-            for (row, weights) in rows.iter_mut().zip(&weights) {
-                let to = row[at].0;
-                row[at].0 = from_fn(|i| to[i] + weights[i] * from[i]);
-            }
+    fn slide(&mut self, start: i64, end: i64) {
+        let had = length(&self.rows);
+        let start = start.max(self.rows.start);
+        let gone = had.min((start - self.rows.start) as usize);
+        self.rows = start..end.max(self.rows.end).max(start);
+        let has = length(&self.rows);
+        for column in self.values.chunks_exact_mut(self.height) {
+            column.copy_within(gone..had, 0);
+            column[had - gone..has].fill(Lane::default());
         }
     }
 
-    /// Makes it `from`, whose rows become its columns. O(n) for the n values.
+    /// The rows of a column. O(1).
     #[inline(always)]
-    fn turn(&mut self, from: &Sheet) {
-        self.reset(&from.columns, &from.rows);
-        for (at, group) in from.values.chunks_exact(from.width * LANES).enumerate() {
-            let to = self.values.chunks_exact_mut(self.width * LANES);
-            for (column, to) in to.enumerate() {
-                let mut to = to.chunks_exact_mut(self.width).map(|row| &mut row[at]);
-                let to: [&mut Lane; LANES] = from_fn(|_| to.next().expect("eight rows"));
-                for i in 0..LANES {
-                    let from = &group[i * from.width + column].0;
-                    for j in 0..LANES {
-                        to[j].0[i] = from[j];
-                    }
-                }
-            }
-        }
+    fn column(&self, at: usize) -> &[Lane] {
+        &self.values[at * self.height..][..self.height]
+    }
+
+    /// [`Self::column`], to write. O(1).
+    #[inline(always)]
+    fn column_mut(&mut self, at: usize) -> &mut [Lane] {
+        &mut self.values[at * self.height..][..self.height]
     }
 }
 
-/// Makes `line` the sum of as many `rows`, of what `eight` gives of each eight,
-/// as there are `weights`, each by its own. O(n t) for its n values and t
-/// weights.
+/// The columns of `cell` as rows. O(1).
 #[inline(always)]
-fn take<'a, T: 'a>(
-    mut rows: impl Iterator<Item = &'a [T]>,
-    eight: impl Fn(&T) -> [f32; LANES],
-    weights: &[[f32; TAPS]],
-    line: &mut [Lane],
-) {
-    let width = line.len();
-    for (round, weights) in weights.iter().enumerate() {
-        let rows: [&[T]; TAPS] = from_fn(|_| &rows.next().expect("a row to each tap")[..width]);
-        let weights = weights.map(|weight| [weight; LANES]);
-        for (at, to) in line.iter_mut().enumerate() {
-            let mut sum = if round == 0 { [0.0; LANES] } else { to.0 };
-            for (row, weights) in rows.iter().zip(&weights) {
-                let from = eight(&row[at]);
-                sum = from_fn(|i| sum[i] + weights[i] * from[i]);
+fn turned(cell: &Cell) -> Cell {
+    let mut cell = *cell;
+    for i in [0, 2, 4, 6] {
+        let (a, b) = (cell[i].0, cell[i + 1].0);
+        cell[i].0 = [a[0], b[0], a[1], b[1], a[4], b[4], a[5], b[5]];
+        cell[i + 1].0 = [a[2], b[2], a[3], b[3], a[6], b[6], a[7], b[7]];
+    }
+    let from = cell;
+    for i in [0, 4] {
+        for j in [0, 1] {
+            let (a, b) = (from[i + j].0, from[i + j + 2].0);
+            cell[i + 2 * j].0 = [a[0], a[1], b[0], b[1], a[4], a[5], b[4], b[5]];
+            cell[i + 2 * j + 1].0 = [a[2], a[3], b[2], b[3], a[6], a[7], b[6], b[7]];
+        }
+    }
+    let from = cell;
+    for i in 0..4 {
+        let (a, b) = (from[i].0, from[i + 4].0);
+        cell[i].0 = [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]];
+        cell[i + 4].0 = [a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7]];
+    }
+    cell
+}
+
+impl Axis {
+    /// Gives the values `own` of `cell` along the axis to the samples of `column`, by
+    /// their `links`. O(1).
+    #[inline(always)]
+    fn give(&self, cell: &Cell, own: Range<usize>, links: &[Wide; LANES], column: &mut [Lane]) {
+        if self.is_narrow() {
+            // The middle one is the value itself.
+            let skip = links[own.start].first + (self.rounds * TAPS / 2) as i64;
+            for (to, from) in column[skip as usize..].iter_mut().zip(&cell[own]) {
+                *to = *from;
             }
-            to.0 = sum;
+            return;
+        }
+        let (cell, links) = (&cell[own.clone()], &links[own]);
+        let mut at = 0;
+        while at < cell.len() {
+            // Those given to the same samples.
+            let first = links[at].first;
+            let Some(samples) = column[first as usize..].first_chunk_mut::<TAPS>() else {
+                return;
+            };
+            let mut sums = *samples;
+            while at < cell.len() && links[at].first == first {
+                for tap in 0..TAPS {
+                    let (sum, weight) = (sums[tap].0, &links[at].weights[0][tap].0);
+                    sums[tap].0 = lanes(|i| sum[i] + weight[i] * cell[at].0[i]);
+                }
+                at += 1;
+            }
+            *samples = sums;
+        }
+    }
+
+    /// Takes the values `own` of `cell` along the axis from the samples of `column`, by
+    /// their `links`. O(1).
+    #[inline(always)]
+    fn take(&self, column: &[Lane], links: &[Wide; LANES], own: Range<usize>, cell: &mut Cell) {
+        if self.is_narrow() {
+            // All have the same weights.
+            let first = links[own.start].first as usize;
+            for round in 0..self.rounds {
+                let weights = links[own.start].weights[round];
+                let samples = column[first + round * TAPS..].windows(TAPS);
+                for (to, samples) in cell[own.clone()].iter_mut().zip(samples) {
+                    let mut sum = if round == 0 { [0.0; LANES] } else { to.0 };
+                    for tap in 0..TAPS {
+                        sum = lanes(|i| sum[i] + weights[tap].0[i] * samples[tap].0[i]);
+                    }
+                    to.0 = sum;
+                }
+            }
+            return;
+        }
+        let (cell, links) = (&mut cell[own.clone()], &links[own]);
+        let mut at = 0;
+        while at < cell.len() {
+            let first = links[at].first;
+            let Some(samples) = column[first as usize..].first_chunk::<TAPS>() else {
+                return;
+            };
+            let samples = *samples;
+            while at < cell.len() && links[at].first == first {
+                let mut sum = [0.0; LANES];
+                for tap in 0..TAPS {
+                    let weight = &links[at].weights[0][tap].0;
+                    sum = lanes(|i| sum[i] + weight[i] * samples[tap].0[i]);
+                }
+                cell[at].0 = sum;
+                at += 1;
+            }
         }
     }
 }
@@ -337,6 +445,7 @@ impl Blur {
 
 /// A blur of some components of some pixels, and what it takes of a picture's
 /// limits.
+#[derive(Clone, Debug)]
 pub(super) struct Pass {
     axes: [Axis; 2],
     components: Range<usize>,
@@ -378,120 +487,386 @@ impl Pass {
         let [x, y] = self.axes.map(|axis| axis.rounds as u64);
         let count = |spans: &[Span; 2]| spans.each_ref().map(|span| length(span) as u64);
         let (from, to, samples) = (count(&self.from), count(&self.to), count(&self.samples));
-        let across = samples[1] * (from[0] + to[0]) * x;
-        let down = (from[0] * from[1] + to[0] * to[1]) * y;
-        (across + down) * self.components.len() as u64 / 4
+        let across = samples[1]
+            .saturating_mul(from[0].saturating_add(to[0]))
+            .saturating_mul(x);
+        let down = from[0]
+            .saturating_mul(from[1])
+            .saturating_add(to[0].saturating_mul(to[1]))
+            .saturating_mul(y);
+        across
+            .saturating_add(down)
+            .saturating_mul(self.components.len() as u64)
+            / 4
     }
 
-    /// The eights of its longest line, of at most three, and of its largest
-    /// [`Sheet`]. O(1).
-    fn lanes(&self) -> [usize; 2] {
-        let widths = [&self.from, &self.to, &self.samples].map(|spans| length(&spans[0]));
-        let width = widths.into_iter().fold(0, usize::max);
-        let sheet = Sheet::lanes(length(&self.samples[1]), width);
-        [width.div_ceil(LANES), sheet]
+    /// How many rows past one of the result it reads for it. O(1).
+    pub fn past(&self) -> i32 {
+        self.axes[1].needs(0) as i32
     }
 
-    /// The bytes it works in. O(1).
+    /// The eights of a row read and of one written. O(1).
+    fn widths(&self) -> [usize; 2] {
+        [&self.from, &self.to].map(|spans| length(&spans[0]) / LANES)
+    }
+
+    /// The most rows of samples that still take from the rows read, and that rows are
+    /// still taken from, at most [`BAND`] at a time. O(1).
+    fn rows(&self) -> [usize; 2] {
+        let y = &self.axes[1];
+        let (band, all) = ((BAND as f64 / y.spacing).ceil() as usize, &self.samples[1]);
+        // Before the first row is written, as many as both ends of its reach hold.
+        [band + 3 * TAPS + 3, band + y.rounds * TAPS + 1].map(|rows| rows.min(length(all)))
+    }
+
+    /// The most bytes it works in. O(1).
     pub fn bytes(&self) -> u64 {
-        let [line, sheet] = self.lanes();
-        let sheets = if self.axes[0].is_narrow() { 1 } else { 2 };
-        let lanes = (3 * line + sheets * sheet) * size_of::<Lane>();
-        let links = |axis: usize| length(&union(&self.from[axis], &self.to[axis]));
-        (lanes + (links(0) + links(1)) * size_of::<Link>()) as u64
+        let ([from, to], [given, taken]) = (self.widths(), self.rows());
+        let components = self.components.len() as u64;
+        let sheets = (Sheet::height(given) as u64)
+            .saturating_mul(from as u64)
+            .saturating_add((Sheet::height(taken) as u64).saturating_mul(to as u64))
+            .saturating_mul(components)
+            .saturating_mul(size_of::<Lane>() as u64);
+        let (along, links) = if self.axes[0].is_narrow() {
+            (
+                (length(&self.samples[0]) as u64).saturating_mul(size_of::<f32>() as u64),
+                1_u64,
+            )
+        } else {
+            let eights = given.min(taken).div_ceil(LANES) as u64;
+            let lanes = eights
+                .saturating_mul(length(&self.samples[0]) as u64)
+                .saturating_mul(components);
+            (
+                lanes.saturating_mul(size_of::<Lane>() as u64),
+                length(&self.columns()) as u64,
+            )
+        };
+        sheets
+            .saturating_add(along)
+            .saturating_add(links.saturating_mul(size_of::<Link>() as u64))
     }
 
-    /// Sets the components of the target's pixels in `result` to those of
-    /// `input` blurred, and leaves anything in these ones' blocks past the
-    /// target's sides. O(p) for the p pixels read and written.
-    pub fn run(&self, kernel: Kernel, input: &Plane, result: &mut Plane) {
-        kernel.run(Run(self, input, result));
+    /// The columns it reads and writes. O(1).
+    fn columns(&self) -> Span {
+        union(&self.from[0], &self.to[0])
     }
 }
 
-/// [`Pass::run`]'s loops.
-struct Run<'a>(&'a Pass, &'a Plane, &'a mut Plane);
+/// What becomes of the pixels of a blur.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum After {
+    /// Nothing.
+    #[cfg(test)]
+    Keep,
+    /// Alphas are clamped to 0 to 1, and colours to 0 to the alpha.
+    Clamp,
+    /// Each is the part of this colour that its alpha is.
+    Tint(Pixel),
+}
 
-impl Task for Run<'_> {
+/// A [`Pass`] whose rows come and go: what they were given to, and what the next
+/// ones are taken from.
+#[derive(Debug)]
+pub(super) struct Blurring {
+    pass: Pass,
+    after: After,
+    columns: Links,
+    down: Bell,
+    /// The first row not read yet, the first not written, and the first sample down
+    /// the columns that is not blurred along its row yet.
+    read: i64,
+    written: i64,
+    ready: i64,
+    /// The samples from `ready` on, which rows are given to, each component's column
+    /// after another's; and which eights across have been given anything.
+    given: Sheet,
+    held: Range<usize>,
+    /// Those that are blurred along their rows, and that rows are taken from.
+    blurred: Sheet,
+    /// The samples along eight rows at a time, while these are blurred.
+    along: Vec<Lane>,
+}
+
+impl Blurring {
+    /// `pass` before its first row. O(n) for the n values it works in.
+    pub fn new(pass: Pass, after: After) -> Blurring {
+        let [x, y] = &pass.axes;
+        let ([_, from], [_, to]) = (&pass.from, &pass.to);
+        let ready = if y.is_narrow() {
+            from.start
+        } else {
+            y.first(from.start)
+        };
+        let [own, other] = pass.widths().map(|width| width * pass.components.len());
+        let [given, taken] = pass.rows();
+        Blurring {
+            columns: Links::new(x, pass.columns()),
+            down: y.bell(),
+            read: from.start,
+            written: to.start,
+            ready,
+            given: Sheet::new(ready, own, given),
+            held: Range {
+                start: usize::MAX,
+                end: 0,
+            },
+            blurred: Sheet::new(y.first(to.start), other, taken),
+            along: Vec::new(),
+            after,
+            pass,
+        }
+    }
+
+    /// Writes to `result` the rows before `to` that it has not written yet, all of its
+    /// next tiles' but at its ends, from the rows of `image` that these depend on. O(p)
+    /// for the p pixels read and written.
+    pub fn run<'a>(&mut self, kernel: Kernel, image: &Tiles<'a>, result: &mut Tiles<'a>, to: i32) {
+        kernel.run(Rows {
+            blur: self,
+            image,
+            result,
+            to: i64::from(to),
+        });
+    }
+
+    /// The first row of the result that it reads more for; no row once it has read all.
+    /// O(1).
+    pub fn next(&self) -> i32 {
+        let more = self.read < self.pass.from[1].end;
+        if more {
+            self.read as i32 - self.pass.past()
+        } else {
+            i32::MAX
+        }
+    }
+
+    /// The links of the rows `own` of a tile whose first is `top`, or of the first of
+    /// them alone where they are narrow, by the samples from `start` on, their weights
+    /// `scale` times. O(1).
+    #[inline(always)]
+    fn links(&self, top: i64, own: &Range<usize>, start: i64, scale: f32) -> [Wide; LANES] {
+        let mut links = [Wide::NONE; LANES];
+        let one = self.pass.axes[1].is_narrow();
+        let end = if one { own.start + 1 } else { own.end };
+        for (r, link) in links.iter_mut().enumerate().take(end).skip(own.start) {
+            *link = (self.pass.axes[1].link(&self.down, top + r as i64)).wide(start, scale);
+        }
+        links
+    }
+
+    /// Reads the rows of `image` before `to`, giving them to their samples. O(p) for the
+    /// p pixels.
+    #[inline(always)]
+    fn read(&mut self, image: &Tiles, to: i64) {
+        if self.read >= to {
+            return;
+        }
+        let (y, [width, _]) = (self.pass.axes[1], self.pass.widths());
+        let end = if y.is_narrow() {
+            to
+        } else {
+            y.first(to - 1) + TAPS as i64
+        };
+        self.given.slide(self.ready, end);
+        let components = self.pass.components.clone();
+        let first = blocks(&self.pass.ink).start;
+        let [across, _] = places(&self.pass.ink);
+        while self.read < to {
+            let (rows, top, own) = tile_rows(self.read..to);
+            self.read = rows.end;
+            let links = self.links(top, &own, self.given.rows.start, y.scale());
+            for x in across.clone() {
+                let mut one = CLEAR;
+                let pixels = image.look([x, (top / ROWS as i64) as i32], &mut one);
+                if pixels.len() == 1 && pixels[0].is_clear() {
+                    continue;
+                }
+                for c in 0..COLUMNS {
+                    let at = (x * COLUMNS as i32 + c as i32 - first) as usize;
+                    if at >= width {
+                        continue;
+                    }
+                    self.held = self.held.start.min(at)..self.held.end.max(at + 1);
+                    for (k, component) in components.clone().enumerate() {
+                        let mut cell = Cell::default();
+                        for (r, lane) in cell.iter_mut().enumerate() {
+                            let block: &Block = &pixels[(r * COLUMNS + c) & (pixels.len() - 1)];
+                            lane.0 = block.0[component];
+                        }
+                        let column = self.given.column_mut(at * components.len() + k);
+                        y.give(&cell, own.clone(), &links, column);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Blurs the samples in `rows` along themselves by a narrow axis, each row alone, as
+    /// all of its pixels have the same weights. O(n) for their n values.
+    #[inline(always)]
+    fn along_each(&mut self, rows: Span) {
+        let (x, samples) = (self.pass.axes[0], self.pass.samples[0].clone());
+        let (count, [_, other]) = (self.pass.components.len(), self.pass.widths());
+        let from = (rows.start - self.given.rows.start) as usize;
+        let to = (rows.start - self.blurred.rows.start) as usize;
+        let own = (self.pass.from[0].start - samples.start) as usize;
+        let first = (x.first(self.pass.to[0].start) - samples.start) as usize;
+        let all = self.columns.each[0].weights;
+        let mut line = vec![0.0; length(&samples)];
+        for k in 0..count {
+            for row in 0..length(&rows) {
+                for at in self.held.clone() {
+                    let Lane(values) = self.given.column(at * count + k)[from + row];
+                    line[own + at * LANES..][..LANES].copy_from_slice(&values);
+                }
+                for (round, weights) in all[..x.rounds].iter().enumerate() {
+                    let weights = *weights;
+                    let samples = line[first + round * TAPS..].windows(TAPS + LANES - 1);
+                    for (at, samples) in (0..other).zip(samples.step_by(LANES)) {
+                        let Lane(to) = &mut self.blurred.column_mut(at * count + k)[to + row];
+                        let mut sum = if round == 0 { [0.0; LANES] } else { *to };
+                        for tap in 0..TAPS {
+                            sum = lanes(|i| sum[i] + weights[tap] * samples[tap + i]);
+                        }
+                        *to = sum;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Blurs the samples in `rows` along themselves by a wide axis, eight rows at a time.
+    /// O(n) for their n values.
+    #[inline(always)]
+    fn along(&mut self, rows: Span) {
+        let (x, samples) = (self.pass.axes[0], self.pass.samples[0].clone());
+        let (count, line) = (self.pass.components.len(), length(&samples));
+        let [_, other] = self.pass.widths();
+        let from = (rows.start - self.given.rows.start) as usize;
+        let to = (rows.start - self.blurred.rows.start) as usize;
+        let (rows, side) = (length(&rows), LANES as i64);
+        let eights = rows.div_ceil(LANES);
+        self.along.clear();
+        (self.along).resize(eights * count * line, Lane::default());
+        for at in self.held.clone() {
+            let first = self.pass.from[0].start + at as i64 * side;
+            let links = self.columns.eight(first, samples.start, x.scale());
+            for (i, line) in self.along.chunks_exact_mut(line).enumerate() {
+                let (group, k) = (i / count, i % count);
+                let column = &self.given.column(at * count + k)[from + group * LANES..];
+                let mut cell = Cell::default();
+                let own = (rows - group * LANES).min(LANES);
+                for (to, from) in cell[..own].iter_mut().zip(column) {
+                    *to = *from;
+                }
+                x.give(&turned(&cell), 0..LANES, &links, line);
+            }
+        }
+        for at in 0..other {
+            let first = self.pass.to[0].start + at as i64 * side;
+            let links = self.columns.eight(first, samples.start, 1.0);
+            for (i, line) in self.along.chunks_exact(line).enumerate() {
+                let (group, k) = (i / count, i % count);
+                let mut cell = Cell::default();
+                x.take(line, &links, 0..LANES, &mut cell);
+                let column = &mut self.blurred.column_mut(at * count + k)[to + group * LANES..];
+                if let Some(own) = column.first_chunk_mut() {
+                    *own = turned(&cell);
+                }
+            }
+        }
+    }
+
+    /// Writes the rows before `to` to `result`. O(p) for the p pixels.
+    #[inline(always)]
+    fn write(&mut self, result: &mut Tiles, to: i64) {
+        let (y, [_, width]) = (self.pass.axes[1], self.pass.widths());
+        let components = self.pass.components.clone();
+        let first = blocks(&self.pass.target).start;
+        let [across, _] = places(&self.pass.target);
+        while self.written < to {
+            let (rows, top, own) = tile_rows(self.written..to);
+            self.written = rows.end;
+            let links = self.links(top, &own, self.blurred.rows.start, 1.0);
+            // The components it doesn't blur stay zeros.
+            let mut cells = [Cell::default(); 4];
+            for x in across.clone() {
+                let mut pixels: Pixels = [CLEAR; COLUMNS * ROWS];
+                for c in 0..COLUMNS {
+                    let at = (x * COLUMNS as i32 + c as i32 - first) as usize;
+                    if at >= width {
+                        continue;
+                    }
+                    for (k, component) in components.clone().enumerate() {
+                        let column = self.blurred.column(at * components.len() + k);
+                        y.take(column, &links, own.clone(), &mut cells[component]);
+                    }
+                    for r in own.clone() {
+                        let block = Block::of(|component| cells[component][r].0);
+                        if block.is_clear() {
+                            continue;
+                        }
+                        pixels[r * COLUMNS + c] = match &self.after {
+                            #[cfg(test)]
+                            After::Keep => block,
+                            After::Clamp => block.clamped(),
+                            After::Tint(color) => block.tinted(color),
+                        };
+                    }
+                }
+                let place = [x, (top / ROWS as i64) as i32];
+                result.put(place, &mut pixels, COLUMNS * ROWS);
+            }
+        }
+    }
+}
+
+/// Those of `rows` that the first one's row of tiles has, that tile's first row, and
+/// which of its own they are. O(1).
+#[inline(always)]
+fn tile_rows(rows: Span) -> (Span, i64, Range<usize>) {
+    let top = rows.start.div_euclid(ROWS as i64) * ROWS as i64;
+    let end = rows.end.min(top + ROWS as i64);
+    let own = (rows.start - top) as usize..(end - top) as usize;
+    (rows.start..end, top, own)
+}
+
+/// [`Blurring::run`]'s loops.
+struct Rows<'r, 'a> {
+    blur: &'r mut Blurring,
+    image: &'r Tiles<'a>,
+    result: &'r mut Tiles<'a>,
+    to: i64,
+}
+
+impl Task for Rows<'_, '_> {
     #[inline(always)]
     fn run(self) {
-        let Run(pass, input, result) = self;
-        let ([x, y], [from_x, from_y]) = (&pass.axes, &pass.from);
-        let ([to_x, to_y], [samples_x, samples_y]) = (&pass.to, &pass.samples);
-        let links_x = x.links(&union(from_x, to_x));
-        let links_y = y.links(&union(from_y, to_y));
-        let [_, lanes] = pass.lanes();
-        let mut sheet = Sheet::new(lanes);
-        let mut turned = Sheet::new(if x.is_narrow() { 0 } else { lanes });
-        // A row's narrow sums take its place.
-        let columns = if x.is_narrow() {
-            &union(from_x, to_x)
-        } else {
-            from_x
-        };
-        let skip = (from_x.start - columns.start) as usize / LANES;
-        let line = |columns: &Span| vec![Lane::default(); length(columns).div_ceil(LANES)];
-        let (mut read, mut taken) = (line(columns), line(to_x));
-        for component in pass.components.clone() {
-            // The rows, or the samples down the columns that they are given to.
-            sheet.reset(samples_y, columns);
-            for (row, link) in links_y.of(from_y) {
-                let line = if y.is_narrow() {
-                    sheet.row_mut(row)
+        let blur = self.blur;
+        let (y, end) = (blur.pass.axes[1], blur.pass.to[1].end);
+        loop {
+            // At most a band, for which there is room.
+            let to = (self.to).min(tile_rows(blur.written..i64::MAX).1 + BAND as i64);
+            blur.read(self.image, blur.pass.from[1].end.min(y.needs(to)));
+            let to = to.min(end);
+            if to <= blur.written {
+                return;
+            }
+            // The samples that the rows are taken from: zeros where nothing was given.
+            let samples = y.samples(&(blur.written..to));
+            blur.blurred.slide(samples.start, samples.end);
+            let rows = blur.ready.max(samples.start)..samples.end.min(blur.given.rows.end);
+            if !rows.is_empty() {
+                if blur.pass.axes[0].is_narrow() {
+                    blur.along_each(rows);
                 } else {
-                    &mut read[..]
-                };
-                let pixels = input.span(row as i32, &pass.ink);
-                for (to, from) in line[skip..].iter_mut().zip(pixels) {
-                    to.0 = from.0[component];
-                }
-                if !y.is_narrow() {
-                    sheet.give(&read, link, y.scale());
+                    blur.along(rows);
                 }
             }
-            // These blurred along themselves, from the target's first column on.
-            if x.is_narrow() {
-                let (_, link) = links_x.of(to_x).next().expect("a column");
-                let [first, own] =
-                    [link.first, columns.start].map(|at| (at - samples_x.start) as usize);
-                // A row between zeros, up to its samples' sides.
-                let mut flat = vec![0.0; length(samples_x)];
-                for row in samples_y.clone() {
-                    let row = sheet.row_mut(row);
-                    for (to, from) in flat[own..].as_chunks_mut().0.iter_mut().zip(&*row) {
-                        *to = from.0;
-                    }
-                    let moved = (0..).map(|tap| flat[first + tap..].as_chunks::<LANES>().0);
-                    take(moved, |eight| *eight, &link.weights[..x.rounds], &mut taken);
-                    row[..taken.len()].copy_from_slice(&taken);
-                }
-            } else {
-                turned.turn(&sheet);
-                sheet.reset(samples_x, samples_y);
-                for (row, link) in links_x.of(from_x) {
-                    sheet.give(turned.row_mut(row), link, x.scale());
-                }
-                turned.reset(to_x, samples_y);
-                for (row, link) in links_x.of(to_x) {
-                    let rows = sheet.from(link.first);
-                    take(
-                        rows,
-                        |lane| lane.0,
-                        &link.weights[..x.rounds],
-                        turned.row_mut(row),
-                    );
-                }
-                sheet.turn(&turned);
-            }
-            // The rows of the result, taken from them.
-            for (row, link) in links_y.of(to_y) {
-                let rows = sheet.from(link.first);
-                take(rows, |lane| lane.0, &link.weights[..y.rounds], &mut taken);
-                let to = result.span_mut(row as i32, &pass.target);
-                for (to, from) in to.iter_mut().zip(&taken) {
-                    to.0[component] = from.0;
-                }
-            }
+            blur.ready = blur.ready.max(samples.end);
+            blur.write(self.result, to);
         }
     }
 }

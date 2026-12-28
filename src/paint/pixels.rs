@@ -7,7 +7,7 @@
 
 use std::ops::Range;
 
-use super::{Bounds, blend, blend::Mode};
+use super::{Bounds, Pixel, blend, blend::Mode, fraction};
 pub(super) use crate::image::pixels::{Block, Form, LANES, encode_block, encoded, lanes};
 
 /// The coverage of eight neighbouring pixels, of 255.
@@ -27,12 +27,34 @@ pub(super) fn weights(cover: &Cover) -> [f32; LANES] {
 pub(super) const CLEAR: Block = Block([[0.0; LANES]; 4]);
 
 impl Block {
-    /// Makes clear those whose cover is 0. O(1).
+    /// Makes clear those whose cover is 0, that of the others being 255. O(1).
     #[inline(always)]
     pub fn keep(&mut self, cover: &Cover) {
-        for values in &mut self.0 {
-            *values = lanes(|i| if cover[i] == 0 { 0.0 } else { values[i] });
+        // From one number, as [`weights`].
+        let cover = u64::from_le_bytes(*cover);
+        if cover == u64::MAX {
+            return;
         }
+        let kept = lanes(|i| (cover >> (8 * i) & 255) as u32 * 0x0101_0101);
+        for values in &mut self.0 {
+            *values = lanes(|i| f32::from_bits(values[i].to_bits() & kept[i]));
+        }
+    }
+
+    /// Its alphas clamped to 0 to 1, and its colours to 0 to the alpha. O(1).
+    #[inline(always)]
+    pub fn clamped(&self) -> Block {
+        let of = &self.0;
+        let alpha = lanes(|i| fraction(of[3][i]));
+        let color = |c: usize| lanes(|i| fraction(of[c][i]).min(alpha[i]));
+        Block([color(0), color(1), color(2), alpha])
+    }
+
+    /// The part of `color` that each alpha is. O(1).
+    #[inline(always)]
+    pub fn tinted(&self, color: &Pixel) -> Block {
+        let alpha = &self.0[3];
+        Block::of(|c| lanes(|i| color[c] * fraction(alpha[i])))
     }
 
     /// Composites `source`, weighted by `cover`, source-over. O(1).
@@ -76,22 +98,6 @@ impl Block {
     }
 }
 
-/// Pixels in blocks of eight over a window of device pixels, transparent
-/// everywhere else.
-#[derive(Clone, Debug, Default)]
-pub(super) struct Plane {
-    window: Bounds,
-    /// The blocks that hold the window's rows, top to bottom.
-    values: Vec<Block>,
-}
-
-/// One row of a plane, or none of its pixels outside its window.
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Row<'a> {
-    window: Bounds,
-    values: &'a [Block],
-}
-
 /// The blocks that hold the pixels from `x0` to `x1`. O(1).
 pub(super) fn blocks(bounds: &Bounds) -> Range<i32> {
     let lanes = LANES as i32;
@@ -102,112 +108,6 @@ pub(super) fn blocks(bounds: &Bounds) -> Range<i32> {
 /// The pixels of the blocks that hold those of `bounds`, which a loop over
 /// them works on. O(1).
 pub(super) fn worked(bounds: &Bounds) -> u64 {
-    (blocks(bounds).len() * LANES) as u64 * bounds.height() as u64
-}
-
-/// Which pixels of the first and the last of [`blocks`] lie right of
-/// `bounds`' left side and left of its right one: 255 for each, 0 for the
-/// others. O(1).
-pub(super) fn sides(bounds: &Bounds) -> [Cover; 2] {
-    let lanes = LANES as i32;
-    let (first, past) = (bounds.x0.rem_euclid(lanes), (-bounds.x1).rem_euclid(lanes));
-    let within = |within: bool| if within { 255 } else { 0 };
-    [
-        std::array::from_fn(|i| within(i as i32 >= first)),
-        std::array::from_fn(|i| within((i as i32) < lanes - past)),
-    ]
-}
-
-impl Plane {
-    /// Transparent ones over `window`. O(p) for its p pixels.
-    pub fn new(window: Bounds) -> Plane {
-        Plane {
-            window,
-            values: vec![CLEAR; blocks(&window).len() * window.height()],
-        }
-    }
-
-    /// One over `window` that holds no pixels, which only count. O(1).
-    pub fn counted(window: Bounds) -> Plane {
-        Plane {
-            window,
-            values: Vec::new(),
-        }
-    }
-
-    pub fn window(&self) -> Bounds {
-        self.window
-    }
-
-    /// The bytes of a plane over `window`. O(1).
-    pub fn size(window: &Bounds) -> u64 {
-        worked(window) / LANES as u64 * size_of::<Block>() as u64
-    }
-
-    /// The bytes its pixels take, or would.
-    pub fn bytes(&self) -> u64 {
-        Plane::size(&self.window)
-    }
-
-    /// Its rows and their ys, top to bottom. O(1), and for each.
-    pub fn rows_mut(&mut self) -> impl Iterator<Item = (i32, &mut [Block])> {
-        let across = blocks(&self.window).len().max(1);
-        (self.window.y0..).zip(self.values.chunks_exact_mut(across))
-    }
-
-    /// The row at `y`. O(1).
-    pub fn row(&self, y: i32) -> Row<'_> {
-        let within = y >= self.window.y0 && y < self.window.y1;
-        Row {
-            window: self.window,
-            values: if within {
-                &self.values[self.range(y, &self.window)]
-            } else {
-                &[]
-            },
-        }
-    }
-
-    /// The blocks of the row at `y` that hold the pixels from `within.x0`
-    /// to `within.x1`, all in the window. O(1).
-    pub fn span(&self, y: i32, within: &Bounds) -> &[Block] {
-        &self.values[self.range(y, within)]
-    }
-
-    /// [`Self::span`], to write. O(1).
-    pub fn span_mut(&mut self, y: i32, within: &Bounds) -> &mut [Block] {
-        let range = self.range(y, within);
-        &mut self.values[range]
-    }
-
-    #[inline(always)]
-    fn range(&self, y: i32, within: &Bounds) -> Range<usize> {
-        let (own, part) = (blocks(&self.window), blocks(within));
-        let start = (y - self.window.y0) as usize * own.len();
-        start + (part.start - own.start) as usize..start + (part.end - own.start) as usize
-    }
-}
-
-impl Row<'_> {
-    /// The block `at`, if the plane has it. O(1).
-    #[inline(always)]
-    pub fn get(&self, at: i32) -> Option<&Block> {
-        let index = at.wrapping_sub(self.window.x0.div_euclid(LANES as i32)) as u32 as usize;
-        self.values.get(index)
-    }
-
-    /// The eight pixels that start after `skip` of the block `at`, transparent
-    /// outside the window. O(1).
-    #[inline(always)]
-    pub fn from(&self, at: i32, skip: usize) -> Block {
-        let block = self.get(at).unwrap_or(&CLEAR);
-        if skip == 0 {
-            return *block;
-        }
-        let next = self.get(at + 1).unwrap_or(&CLEAR);
-        Block::of(|c| {
-            let both = [block.0[c], next.0[c]];
-            lanes(|i| both.as_flattened()[skip + i])
-        })
-    }
+    ((blocks(bounds).len() as u64).saturating_mul(LANES as u64))
+        .saturating_mul(bounds.height() as u64)
 }

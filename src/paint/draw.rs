@@ -1,140 +1,247 @@
 //! Drawing a [`Plan`]: its steps run over one band of its part's rows at a
-//! time, so its layers hold a band's pixels at most, but over all of them at
-//! once where a filter reads others or its images take turns.
+//! time, so its layers hold a band's pixels at most, or over all of them at
+//! once where it says so. A filter asks for its group's content in turn, whose
+//! steps draw the rows that it needs next.
 
 use super::blend::Mode;
-use super::canvas::{Canvas, Layer};
+use super::filter::Running;
 use super::gradient::{Shade, Shader, Solid};
 use super::pixels::{Block, CLEAR, LANES, lanes, weights};
-use super::plan::{Plan, Step};
-use super::tiles::{Brush, Coverage, Covers, Drawn, Pixels, Place, Tile, Tiles};
-use super::{BAND, Bounds, Error, Images, MaskKind, Pixel, Shape, Space, fraction};
+use super::plan::{Composite, Plan, Scene, Step};
+use super::tiles::{Brush, Coverage, Covers, Drawn, Pixels, Place, Tile, Tiles, places};
+use super::{BAND, Bounds, Error, Images, MaskKind, Pixel, Shape, fraction};
 use crate::raster::cells::Rasterizer;
 use crate::simd::Kernel;
 
 /// What the steps of a plan draw with.
-struct Drawing<'a> {
-    space: Space,
-    /// Over the band's rows; without a limit, as the plan counted it.
-    canvas: Canvas<'a>,
+struct Drawing<'a, 'i> {
     rasterizer: Rasterizer,
     /// The coverage of the shape rasterised last.
     cover: Coverage,
-    images: &'a mut Images,
+    images: &'i mut Images,
     /// The bytes that encoded images may take, decoded.
     room: u64,
+    /// Closed layers, for others to open in their memory.
+    spare: Vec<Tiles<'a>>,
+}
+
+/// A scene while its rows are drawn from top to bottom.
+struct Rows<'a> {
+    scene: &'a Scene<'a>,
+    /// Where the first of its bands ends ([`Bounds::bands`]).
+    top: i32,
+    /// The steps that start in each of the bands, as lists in their order: each band's
+    /// first, and the one after each.
+    first: Vec<usize>,
+    next: Vec<usize>,
+    /// How many of the bands have started.
+    started: usize,
+    /// The steps that reach the rows drawn last, in their order.
+    reaching: Vec<usize>,
+    /// The filters at work.
+    filters: Vec<Option<Box<Filtering<'a>>>>,
+}
+
+/// A filter at work, and what draws the image that it reads.
+struct Filtering<'a> {
+    images: Running<'a>,
+    content: Rows<'a>,
+}
+
+/// A layer, whose pixels exist once something draws into it.
+struct Layer<'a> {
+    window: Bounds,
+    tiles: Tiles<'a>,
 }
 
 /// Takes a band of a picture's pixels.
-pub(super) type Emit<'a> = dyn FnMut(&mut Tiles) + 'a;
+pub(super) type Emit<'a> = dyn FnMut(&Tiles) + 'a;
 
-/// Draws `plan` in `space`, its encoded images decoded into `images`, and
-/// gives `emit` each of its bands, top to bottom. O(n + b) for its n steps and
-/// b bands, and for each band O(s + covered pixels × s) for the s steps that
-/// reach it, and what decoding the images takes ([`Images::pixels`]).
-pub(super) fn draw(
-    plan: &Plan,
-    space: Space,
-    images: &mut Images,
-    emit: &mut Emit,
-) -> Result<(), Error> {
+/// Draws `plan`, its encoded images decoded into `images`, and gives `emit` each
+/// of its bands, top to bottom. O(n + b) for its n steps and b bands, and for each
+/// band O(s + covered pixels × s) for the s steps that reach it, and what its
+/// filters ([`Running::run`]) and decoding the images ([`Images::pixels`]) take.
+pub(super) fn draw(plan: &Plan, images: &mut Images, emit: &mut Emit) -> Result<(), Error> {
     images.keep(plan.room);
     let mut drawing = Drawing {
-        space,
-        canvas: Canvas {
-            layers: vec![Layer::default()],
-            draws: true,
-            ..Canvas::unlimited()
-        },
         rasterizer: Rasterizer::default(),
         cover: Coverage::default(),
         images,
         room: plan.room,
+        spare: Vec::new(),
     };
-    let (part, steps) = (plan.part, &plan.steps);
-    // The steps that start with each band, as lists in their order: each
-    // band's first, and the one after each.
-    let mut first = vec![usize::MAX; part.height().div_ceil(plan.height)];
-    let mut next = vec![usize::MAX; steps.len()];
-    for (at, step) in steps.iter().enumerate().rev() {
-        let above = (step.region().y0 - part.y0).max(0) as usize;
-        next[at] = std::mem::replace(&mut first[above / plan.height], at);
-    }
-    let mut reaching: Vec<usize> = Vec::new();
-    for (band, mut at) in part.bands(plan.height).zip(first) {
-        reaching.retain(|&at| steps[at].region().y1 > band.y0);
-        while at != usize::MAX {
-            reaching.push(at);
-            at = next[at];
-        }
-        // Merges the two, each in order.
-        reaching.sort();
-        drawing.canvas.layers[0].tiles.reset(band);
-        // A filter also reads pixels past the picture's.
-        let whole = plan.height > BAND;
-        let reach = if whole { Bounds::ALL } else { band };
-        for &at in &reaching {
-            drawing.step(&steps[at], reach)?;
-        }
-        emit(&mut drawing.canvas.layers[0].tiles);
+    let mut rows = Rows::new(&plan.scene);
+    let mut surface = Tiles::default();
+    for band in plan.scene.window.bands(plan.scene.whole) {
+        surface.reset(band);
+        drawing.draw(&mut rows, band, &mut surface)?;
+        emit(&surface);
     }
     Ok(())
 }
 
-impl<'a> Drawing<'a> {
-    /// Runs `step` over the rows of `band`. O(p log s) for the p pixels it
-    /// covers and s gradient stops, plus its coverage and its filter.
-    fn step(&mut self, step: &'a Step, band: Bounds) -> Result<(), Error> {
-        match step {
-            Step::Fill {
-                region,
-                shape,
-                shader,
-            } => {
-                self.cover(*shape, region.intersect(&band));
-                let pixels = match shader {
-                    Shader::Image(texture) => self.images.pixels(&texture.image, self.room),
-                    _ => Some(&[][..]),
-                };
-                let Some(pixels) = pixels else {
-                    return Ok(());
-                };
-                let onto = self.canvas.top()?;
-                match shader {
-                    Shader::Solid(color) => onto.draw(Solid::new(*color), &self.cover),
-                    Shader::Gradient(gradient) => onto.draw(Shade::new(gradient), &self.cover),
-                    Shader::Image(texture) => onto.draw(texture.brush(pixels), &self.cover),
-                }
+impl<'a> Rows<'a> {
+    /// Those of `scene` before the first. O(n + b) for its n steps and b bands.
+    fn new(scene: &'a Scene<'a>) -> Rows<'a> {
+        let window = scene.window;
+        let mut rows = Rows {
+            scene,
+            top: window.bands(scene.whole).next().map_or(0, |band| band.y1),
+            first: Vec::new(),
+            next: vec![usize::MAX; scene.steps.len()],
+            started: 0,
+            reaching: Vec::new(),
+            filters: (0..scene.filters).map(|_| None).collect(),
+        };
+        rows.first = vec![usize::MAX; rows.band(window.y1 - 1) + 1];
+        for (at, step) in scene.steps.iter().enumerate().rev() {
+            let band = rows.band(step.region().y0);
+            rows.next[at] = std::mem::replace(&mut rows.first[band], at);
+        }
+        rows
+    }
+
+    /// The band that holds row `y`. O(1).
+    fn band(&self, y: i32) -> usize {
+        if y < self.top {
+            0
+        } else {
+            (y - self.top) as usize / BAND + 1
+        }
+    }
+
+    /// Has `reaching` be the steps that may reach the rows of `band`, which are past
+    /// those it was given before. O(s) for the s steps that reach these or the last
+    /// ones, and for each band that starts.
+    fn reach(&mut self, band: Bounds) {
+        let steps = &self.scene.steps;
+        (self.reaching).retain(|&at| steps[at].region().y1 > band.y0);
+        while self.started <= self.band(band.y1 - 1) {
+            let mut at = self.first[self.started];
+            while at != usize::MAX {
+                self.reaching.push(at);
+                at = self.next[at];
             }
-            Step::Layer { window, .. } => self.canvas.open(window.intersect(&band)),
-            Step::Composite(composite) => {
-                let mut mask = composite.mask.map(|kind| (kind, self.canvas.close()));
-                let mut content = self.canvas.close();
-                if let Some(filter) = &composite.group.filter {
-                    content =
-                        self.canvas
-                            .run_filter(filter, &composite.spans, content, self.space)?;
+            self.started += 1;
+        }
+        // Merges the lists, each in order.
+        self.reaching.sort();
+    }
+}
+
+impl<'a> Drawing<'a, '_> {
+    /// Draws the rows of `band` on `surface`, the next ones of `rows`. O(as for
+    /// [`draw`]).
+    fn draw(
+        &mut self,
+        rows: &mut Rows<'a>,
+        band: Bounds,
+        surface: &mut Tiles<'a>,
+    ) -> Result<(), Error> {
+        rows.reach(band);
+        let scene = rows.scene;
+        let mut layers: Vec<Layer> = Vec::new();
+        for &at in &rows.reaching {
+            match &scene.steps[at] {
+                Step::Fill {
+                    region,
+                    shape,
+                    shader,
+                } => {
+                    self.cover(*shape, region.intersect(&band));
+                    let pixels = match shader {
+                        Shader::Image(texture) => self.images.pixels(&texture.image, self.room),
+                        _ => Some(&[][..]),
+                    };
+                    let Some(pixels) = pixels else {
+                        continue;
+                    };
+                    let onto = top(&mut layers, surface);
+                    match shader {
+                        Shader::Solid(color) => onto.draw(Solid::new(*color), &self.cover),
+                        Shader::Gradient(gradient) => onto.draw(Shade::new(gradient), &self.cover),
+                        Shader::Image(texture) => onto.draw(texture.brush(pixels), &self.cover),
+                    }
                 }
-                let mut region = composite.region.intersect(&band);
-                if composite.group.mode == Mode::SourceOver {
-                    // Nothing past the content changes nothing.
-                    region = region.intersect(&content.window());
-                } else if region != region.intersect(&content.window()) {
-                    content.crop();
+                Step::Layer { window, .. } => layers.push(Layer {
+                    window: window.intersect(&band),
+                    tiles: self.spare.pop().unwrap_or_default(),
+                }),
+                Step::Composite(composite) => {
+                    let mut close = || layers.pop().expect("an open layer").tiles;
+                    let mut mask = composite.mask.map(|kind| (kind, close()));
+                    let mut region = composite.region.intersect(&band);
+                    if let Some(filtered) = &composite.filtered {
+                        if composite.group.mode == Mode::SourceOver {
+                            region = region.intersect(&filtered.flow.window());
+                        }
+                        let filter = rows.filters[filtered.at].get_or_insert_with(|| {
+                            Box::new(Filtering {
+                                images: Running::new(&filtered.flow),
+                                content: Rows::new(&filtered.content),
+                            })
+                        });
+                        let Filtering { images, content } = &mut **filter;
+                        let whole = filtered.content.whole;
+                        // Its images hold few rows at a time.
+                        for part in region.bands(false) {
+                            let draw =
+                                |image: &mut Tiles<'a>, part| self.draw(content, part, image);
+                            let result =
+                                images.run(&filtered.flow, part.y0..part.y1, whole, draw)?;
+                            let onto = top(&mut layers, surface);
+                            self.blend(composite, result, mask.as_mut(), part, onto);
+                        }
+                        if composite.region.y1 <= band.y1 {
+                            rows.filters[filtered.at] = None;
+                        }
+                    } else {
+                        let mut content = close();
+                        let window = content.window();
+                        if composite.group.mode == Mode::SourceOver {
+                            // Nothing past the content changes nothing.
+                            region = region.intersect(&window);
+                        } else if region != region.intersect(&window) {
+                            let [_, down] = places(&window);
+                            content.settle(down);
+                        }
+                        let onto = top(&mut layers, surface);
+                        self.blend(composite, &mut content, mask.as_mut(), region, onto);
+                        self.free(content);
+                    }
+                    if let Some((_, mask)) = mask {
+                        self.free(mask);
+                    }
                 }
-                self.cover(composite.clip, region);
-                let blend = Blend {
-                    mode: composite.group.mode,
-                    opacity: fraction(composite.group.opacity),
-                    content: &mut content,
-                    mask: mask.as_mut().map(|(kind, mask)| (*kind, mask)),
-                };
-                self.canvas.top()?.draw(blend, &self.cover);
-                let mask = mask.map_or(0, |(_, mask)| mask.bytes());
-                self.canvas.release(content.bytes() + mask);
             }
         }
         Ok(())
+    }
+
+    /// Composites the pixels `region` of `content`, that of a group, and its `mask`
+    /// onto the layer below. O(p) for its p pixels, and as for [`Self::cover`].
+    fn blend(
+        &mut self,
+        composite: &Composite,
+        content: &mut Tiles<'a>,
+        mask: Option<&mut (MaskKind, Tiles<'a>)>,
+        region: Bounds,
+        onto: &mut Tiles<'a>,
+    ) {
+        self.cover(composite.clip, region);
+        let blend = Blend {
+            mode: composite.group.mode,
+            opacity: fraction(composite.group.opacity),
+            content,
+            mask: mask.map(|(kind, mask)| (*kind, mask)),
+        };
+        onto.draw(blend, &self.cover);
+    }
+
+    /// Keeps the memory of `tiles` for another layer. O(1).
+    fn free(&mut self, mut tiles: Tiles<'a>) {
+        tiles.reset(Bounds::EMPTY);
+        self.spare.push(tiles);
     }
 
     /// Makes `cover` hold what `shape` covers of the pixels `region`, or all
@@ -152,6 +259,18 @@ impl<'a> Drawing<'a> {
             (self.rasterizer).fill(kernel, shape, &region.raster(), out, stride);
         }
     }
+}
+
+/// The top one of `layers`, or `surface` without any, its pixels made when it has none
+/// yet. O(t) for its t tiles.
+fn top<'r, 'a>(layers: &'r mut [Layer<'a>], surface: &'r mut Tiles<'a>) -> &'r mut Tiles<'a> {
+    let Some(Layer { window, tiles }) = layers.last_mut() else {
+        return surface;
+    };
+    if tiles.window() != *window {
+        tiles.reset(*window);
+    }
+    tiles
 }
 
 /// What composites a group's content under its mode, opacity, and mask.
@@ -205,10 +324,10 @@ impl<'b> Brush<'b> for Blend<'_, 'b> {
         let mut color = [CLEAR; 2];
         let (color, white) = color.split_at_mut(1);
         let content = self.content.read(place, &mut color[0]);
-        let mask = match &mut self.mask {
-            Some((kind, mask)) => Some((*kind, mask.read(place, &mut white[0]))),
-            None => None,
-        };
+        let mask = self
+            .mask
+            .as_mut()
+            .map(|(kind, mask)| (*kind, mask.read(place, &mut white[0])));
         if over && mask.is_none() && self.opacity == 1.0 {
             for i in 0..covers.len() {
                 let source = &content[i & (content.len() - 1)];

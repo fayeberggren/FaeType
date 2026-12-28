@@ -88,7 +88,9 @@ fn pictures() -> Vec<(&'static str, Space, Vec<Op>)> {
         (
             "solid fills",
             Space::Linear,
-            (0..8).map(|_| glass()).collect(),
+            std::iter::once(light())
+                .chain((0..8).map(|_| glass()))
+                .collect(),
         ),
         ("linear gradients", Space::Linear, vec![light(), light()]),
         ("radial gradients", Space::Linear, vec![fill(radial)]),
