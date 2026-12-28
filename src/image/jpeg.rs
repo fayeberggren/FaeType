@@ -26,8 +26,9 @@
 //! progressive, however many rows and scans it has.
 //!
 //! Averages of 2, 4, or 8 pixels along both axes come from the transform,
-//! which gives the averages of a block's samples: of each component alone,
-//! and with the padding of the blocks at the image's right and bottom edges.
+//! which gives the averages of each component's blocks on their own, and for
+//! blocks cut by the image's right or bottom edge averages only their samples
+//! within the image.
 
 mod color;
 mod entropy;

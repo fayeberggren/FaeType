@@ -417,7 +417,6 @@ pub(super) fn decode_block(
     prediction: &mut i32,
     block: &mut Block,
 ) -> Result<(), Error> {
-    // Worked on in place, the reader would be stored after each number.
     let mut bits = *reader;
     let (_, difference) = dc.decode(&mut bits)?;
     *prediction = prediction.wrapping_add(difference);

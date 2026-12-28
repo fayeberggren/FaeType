@@ -142,7 +142,9 @@ fn chunk(data: &[u8], at: usize) -> Result<Option<Chunk<'_>>, Error> {
         return Err(Error::Corrupt("chunk length too large"));
     }
     let kind: [u8; 4] = field(at + 4)?.try_into().unwrap();
-    let end = at + 8 + length as usize;
+    let end = (at + 8)
+        .checked_add(length as usize)
+        .ok_or(Error::Corrupt("truncated chunk"))?;
     let body = data
         .get(at + 8..end)
         .ok_or(Error::Corrupt("truncated chunk"))?;

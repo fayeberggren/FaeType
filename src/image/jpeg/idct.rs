@@ -173,7 +173,6 @@ impl Job for Transform<'_> {
     #[inline(always)]
     fn run<W: Wide>(self, wide: W) {
         let (quant, stride) = (self.quant, self.stride);
-        // The common sizes are constants, to which the code for each folds.
         match self.size {
             [8, 8] => self.each(
                 #[inline(always)]
@@ -250,7 +249,11 @@ fn average(coefficient: i16, factor: u16) -> u8 {
 /// Writes the first `size` of each row and of the rows, `stride` apart. O(1).
 #[inline(always)]
 fn write(rows: [[u8; 8]; 8], [across, down]: [usize; 2], out: &mut [u8], stride: usize) {
-    assert!(across <= 8 && out.len() >= stride.saturating_mul(down - 1).saturating_add(across));
+    assert!(
+        across <= 8
+            && down >= 1
+            && out.len() >= stride.saturating_mul(down - 1).saturating_add(across)
+    );
     for (y, row) in rows[..down].iter().enumerate() {
         // SAFETY: `row` holds 8 bytes and `y` is less than `down`, so as asserted
         // `out` has `across` bytes from `y × stride` on too, and is not `rows`.

@@ -124,8 +124,9 @@ own pixels, or averages of blocks of them, a whole number of pixels along each
 axis; and all of those, or a rectangle of them. PNG (and JPEG reductions other
 than 2, 4, or 8 along both axes) takes exact averages of premultiplied colour
 in sRGB-encoded values; JPEG averages of 2, 4, or 8 pixels along both axes come
-from the transform, averaging each component on its own with block padding at
-the right and bottom edges. The decoders produce the image's rows from the top
+from the transform, averaging each component on its own and averaging blocks
+cut by the right or bottom edge over their real samples alone. The decoders
+produce the image's rows from the top
 down and keep none, so the memory of an image is that of the part, whatever the
 image's own size:
 
@@ -168,7 +169,7 @@ scan starts, and then reads all of them side by side, a row of MCUs at a time.
 | Components | One (greyscale), three, or four |
 | Sampling | Factors from 1 to 4 whose ratios to the largest are whole numbers, which covers 4:4:4, 4:2:2, 4:2:0, 4:4:0, and 4:1:1. Fractional ratios fail |
 | Upsampling | As `djpeg` does by default: a triangle filter for 2:1 ratios, and replication for the others |
-| Reduction | Averages of 2, 4, or 8 pixels along both axes come from the transform, per component, with block padding at the right and bottom edges |
+| Reduction | Averages of 2, 4, or 8 pixels along both axes come from the transform, per component, averaging edge blocks over their real samples alone |
 
 Arithmetic coding, the lossless and hierarchical processes, and 12-bit
 precision fail the image, which then draws nothing. A progressive image whose
