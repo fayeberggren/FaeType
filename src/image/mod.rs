@@ -72,7 +72,7 @@ pub fn document_work(bytes: usize) -> u64 {
 /// | A byte of JPEG data ([`read_work`]) | 4 | 5 to 190, in marker segments; about 320 as the bits of dense coefficients |
 /// | A byte of a PNG's filtered rows | 2 | 58 to 65 by the Paeth filter, and up to 97 more to inflate as a literal |
 /// | A pixel of a PNG | 2 | 15 to 110, and 95 more to convert through a `cHRM` matrix |
-/// | A PNG's deflate block of Huffman codes | 1.024 | 160 to 45.000 |
+/// | A PNG's deflate block of Huffman codes | 1.024 | 160 to 28.000 |
 /// | A PNG's conversion by `gAMA` or `cHRM` | 1.024 | 68.000 for its tables, and 25.000 more for a palette |
 /// | A pixel of a JPEG, padded to whole MCUs | 2 | 3 to 25 |
 /// | A block a JPEG's scans code | 24 | 170 to 280, and its bits |

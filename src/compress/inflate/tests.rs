@@ -9,47 +9,40 @@ fn hex(text: &str) -> Vec<u8> {
         .collect()
 }
 
-const UNLIMITED: Limits = Limits {
-    output: u64::MAX,
-    window: usize::MAX,
-    work: u64::MAX,
-};
-
 /// Decodes `input` in one call into room for `capacity` bytes. O(n).
-fn inflate(mut decoder: Inflate, input: &[u8], capacity: usize) -> Result<Vec<u8>, Error> {
+fn inflate(format: Format, input: &[u8], capacity: usize) -> Result<Vec<u8>, Error> {
     let mut output = vec![0; capacity];
-    let progress = decoder.decompress(input, &mut output)?;
-    assert!(progress.done, "the stream is complete: {progress:?}");
-    assert_eq!(progress.consumed, input.len());
-    output.truncate(progress.produced);
+    let pieces = [input];
+    let mut decoder = Inflate::new(format, &pieces, u64::MAX);
+    let end = decoder.decompress(&mut output, 0)?;
+    assert!(decoder.done(), "the stream is complete");
+    output.truncate(end);
     Ok(output)
 }
 
-/// Decodes `input` fed `step` bytes per call, into output offered
-/// `room` bytes per call. O(n × calls).
+/// Decodes `input` cut into pieces of `step` bytes, with `room` bytes more
+/// for its output each call. O(n + output × calls).
 fn inflate_in_pieces(
-    mut decoder: Inflate,
+    format: Format,
     input: &[u8],
     step: usize,
     room: usize,
 ) -> Result<Vec<u8>, Error> {
+    let pieces: Vec<&[u8]> = input.chunks(step).collect();
+    let mut decoder = Inflate::new(format, &pieces, u64::MAX);
     let mut output = Vec::new();
-    let mut at = 0;
-    loop {
-        let end = input.len().min(at + step);
-        let mut buffer = vec![0; room];
-        let progress = decoder.decompress(&input[at..end], &mut buffer)?;
-        output.extend_from_slice(&buffer[..progress.produced]);
-        at += progress.consumed;
-        if progress.done {
-            assert_eq!(at, input.len(), "the whole stream is consumed");
-            return Ok(output);
-        }
-        if progress.produced < room {
-            assert_eq!(at, end, "a call short of output consumed all its input");
-            assert!(at < input.len(), "the stream ended unfinished");
-        }
+    let mut end = 0;
+    while !decoder.done() {
+        assert_eq!(
+            end,
+            output.len(),
+            "a call fills its output or ends the stream"
+        );
+        output.resize(end + room, 0);
+        end = decoder.decompress(&mut output, end)?;
     }
+    output.truncate(end);
+    Ok(output)
 }
 
 /// Writes DEFLATE bits, least significant first.
@@ -125,12 +118,12 @@ impl Writer {
 fn decodes_stored_fixed_and_dynamic_zlib_streams() {
     let stored = hex("7801011600e9ff73746f7265642c206e6f7420636f6d7072657373656460a80884");
     assert_eq!(
-        inflate(Inflate::zlib(UNLIMITED), &stored, 64).unwrap(),
+        inflate(Format::Zlib, &stored, 64).unwrap(),
         b"stored, not compressed"
     );
     let fixed = hex("4b4c4a4e44450a159555300c00");
     assert_eq!(
-        inflate(Inflate::raw(UNLIMITED), &fixed, 64).unwrap(),
+        inflate(Format::Raw, &fixed, 64).unwrap(),
         b"abcabcabcabcabcabc xyz xyz xyz"
     );
     // Python's zlib at level 9: one dynamic block.
@@ -148,10 +141,7 @@ fn decodes_stored_fixed_and_dynamic_zlib_streams() {
             .into_bytes()
         })
         .collect();
-    assert_eq!(
-        inflate(Inflate::zlib(UNLIMITED), &dynamic, 1024).unwrap(),
-        text
-    );
+    assert_eq!(inflate(Format::Zlib, &dynamic, 1024).unwrap(), text);
 }
 
 #[test]
@@ -161,34 +151,47 @@ fn splits_input_and_output_at_every_byte() {
         "a72b18289464e6a61673e580f41a92a6d71059af11697a4d90f51a93a6d70859af09057a4d2970b3190561654e411c5950",
         "60af2505fe3534a020a00d0dc9d30c00b7e7fb7c",
     ));
-    let whole = inflate(Inflate::zlib(UNLIMITED), &dynamic, 1024).unwrap();
-    // Cut once at every byte, with ample output.
+    let whole = inflate(Format::Zlib, &dynamic, 1024).unwrap();
+    // Cut once at every byte, in the input and in the output, an empty piece
+    // between.
     for cut in 0..=dynamic.len() {
-        let mut decoder = Inflate::zlib(UNLIMITED);
+        let pieces = [&dynamic[..cut], &[], &dynamic[cut..]];
+        let mut decoder = Inflate::zlib(&pieces, u64::MAX);
         let mut output = vec![0; 1024];
-        let first = decoder.decompress(&dynamic[..cut], &mut output).unwrap();
-        assert_eq!(first.consumed, cut, "the first piece is consumed whole");
-        let second = decoder
-            .decompress(&dynamic[cut..], &mut output[first.produced..])
-            .unwrap();
-        assert!(second.done && second.consumed == dynamic.len() - cut);
-        assert_eq!(
-            output[..first.produced + second.produced],
-            whole[..],
-            "cut at {cut}"
-        );
+        let end = decoder.decompress(&mut output, 0).unwrap();
+        assert!(decoder.done());
+        assert_eq!(output[..end], whole[..], "input cut at {cut}");
+    }
+    for cut in 0..=whole.len() {
+        let pieces = [&dynamic[..]];
+        let mut decoder = Inflate::zlib(&pieces, u64::MAX);
+        let mut output = vec![0; whole.len()];
+        assert_eq!(decoder.decompress(&mut output[..cut], 0), Ok(cut));
+        assert_eq!(decoder.decompress(&mut output, cut), Ok(whole.len()));
+        assert!(decoder.done());
+        assert_eq!(output, whole, "output cut at {cut}");
+    }
+    // Cut off anywhere after its header, the stream ends early.
+    for cut in 2..dynamic.len() {
+        for room in [whole.len(), 1024] {
+            assert_eq!(
+                inflate(Format::Zlib, &dynamic[..cut], room),
+                Err(Error::Corrupt("the stream ends early")),
+                "cut off at {cut}"
+            );
+        }
     }
     // One byte of input, then one byte of output, per call.
     assert_eq!(
-        inflate_in_pieces(Inflate::zlib(UNLIMITED), &dynamic, 1, 1024).unwrap(),
+        inflate_in_pieces(Format::Zlib, &dynamic, 1, 1024).unwrap(),
         whole
     );
     assert_eq!(
-        inflate_in_pieces(Inflate::zlib(UNLIMITED), &dynamic, 1024, 1).unwrap(),
+        inflate_in_pieces(Format::Zlib, &dynamic, 1024, 1).unwrap(),
         whole
     );
     assert_eq!(
-        inflate_in_pieces(Inflate::zlib(UNLIMITED), &dynamic, 3, 7).unwrap(),
+        inflate_in_pieces(Format::Zlib, &dynamic, 3, 7).unwrap(),
         whole
     );
 }
@@ -223,13 +226,10 @@ fn copies_matches_from_earlier_calls_up_to_32_kib_back() {
         expected.push(expected[expected.len() - 1]);
     }
     let input = writer.bytes.clone();
-    assert_eq!(
-        inflate(Inflate::raw(UNLIMITED), &input, 40000).unwrap(),
-        expected
-    );
+    assert_eq!(inflate(Format::Raw, &input, 40000).unwrap(), expected);
     for room in [1, 1000, 32768, 32769] {
         assert_eq!(
-            inflate_in_pieces(Inflate::raw(UNLIMITED), &input, 5000, room).unwrap(),
+            inflate_in_pieces(Format::Raw, &input, 5000, room).unwrap(),
             expected,
             "{room}"
         );
@@ -244,7 +244,7 @@ fn reads_every_optional_gzip_header_field() {
         0x1f,
         0x8b,
         8,
-        FEXTRA | FNAME | FCOMMENT | FHCRC,
+        (FEXTRA | FNAME | FCOMMENT | FHCRC) as u8,
         1,
         2,
         3,
@@ -260,38 +260,32 @@ fn reads_every_optional_gzip_header_field() {
     stream.extend_from_slice(&deflate);
     stream.extend_from_slice(&crc32(0, content).to_le_bytes());
     stream.extend_from_slice(&(content.len() as u32).to_le_bytes());
+    assert_eq!(inflate(Format::Gzip, &stream, 64).unwrap(), content);
     assert_eq!(
-        inflate(Inflate::gzip(UNLIMITED), &stream, 64).unwrap(),
-        content
-    );
-    assert_eq!(
-        inflate_in_pieces(Inflate::gzip(UNLIMITED), &stream, 1, 64).unwrap(),
+        inflate_in_pieces(Format::Gzip, &stream, 1, 64).unwrap(),
         content
     );
     // Python's gzip module writes no optional field.
     let plain = hex("1f8b08000000000002ffcb48cdc9c95748afca2ce00200397c63560b000000");
-    assert_eq!(
-        inflate(Inflate::gzip(UNLIMITED), &plain, 64).unwrap(),
-        b"hello gzip\n"
-    );
+    assert_eq!(inflate(Format::Gzip, &plain, 64).unwrap(), b"hello gzip\n");
 
     let mut wrong_header = stream.clone();
     wrong_header[25] ^= 1;
     assert_eq!(
-        inflate(Inflate::gzip(UNLIMITED), &wrong_header, 64),
+        inflate(Format::Gzip, &wrong_header, 64),
         Err(Error::Corrupt("gzip header CRC mismatch"))
     );
     let mut wrong_size = plain.clone();
     *wrong_size.last_mut().unwrap() = 1;
     assert_eq!(
-        inflate(Inflate::gzip(UNLIMITED), &wrong_size, 64),
+        inflate(Format::Gzip, &wrong_size, 64),
         Err(Error::Corrupt("gzip size mismatch"))
     );
     let mut wrong_crc = plain.clone();
     let at = wrong_crc.len() - 8;
     wrong_crc[at] ^= 1;
     assert_eq!(
-        inflate(Inflate::gzip(UNLIMITED), &wrong_crc, 64),
+        inflate(Format::Gzip, &wrong_crc, 64),
         Err(Error::Corrupt("checksum mismatch"))
     );
 }
@@ -338,22 +332,19 @@ fn accepts_a_distance_code_of_one_1_bit_length_as_zlib_does() {
     let mut writer = dynamic_block([1, 2, 2]);
     // a, then length 3 at distance 1, then the end of the block.
     writer.code(0, 1).code(3, 2).code(0, 1).code(2, 2);
-    assert_eq!(
-        inflate(Inflate::raw(UNLIMITED), &writer.bytes, 16).unwrap(),
-        b"aaaa"
-    );
+    assert_eq!(inflate(Format::Raw, &writer.bytes, 16).unwrap(), b"aaaa");
     // The unused distance code is invalid.
     let mut writer = dynamic_block([1, 2, 2]);
     writer.code(0, 1).code(3, 2).code(1, 1).code(2, 2);
     assert_eq!(
-        inflate(Inflate::raw(UNLIMITED), &writer.bytes, 16),
+        inflate(Format::Raw, &writer.bytes, 16),
         Err(Error::Corrupt("invalid distance code"))
     );
 }
 
 #[test]
 fn rejects_malformed_streams() {
-    let corrupt = |input: &[u8]| match inflate(Inflate::raw(UNLIMITED), input, 1024) {
+    let corrupt = |input: &[u8]| match inflate(Format::Raw, input, 1024) {
         Err(Error::Corrupt(reason)) => reason,
         other => panic!("{other:?}"),
     };
@@ -371,7 +362,7 @@ fn rejects_malformed_streams() {
     assert_eq!(corrupt(&writer.bytes), "distance too far back");
     let mut writer = Writer::default();
     writer.bits(1, 1).bits(1, 2).fixed(286);
-    assert_eq!(corrupt(&writer.bytes), "invalid length code");
+    assert_eq!(corrupt(&writer.bytes), "invalid literal/length code");
     let mut writer = Writer::default();
     writer
         .bits(1, 1)
@@ -414,7 +405,7 @@ fn rejects_malformed_streams() {
         .bits(0, 9);
     assert_eq!(corrupt(&writer.bytes), "invalid code length code");
 
-    let zlib = |input: &[u8]| inflate(Inflate::zlib(UNLIMITED), input, 64);
+    let zlib = |input: &[u8]| inflate(Format::Zlib, input, 64);
     assert_eq!(
         zlib(&[0x78, 0x9d]),
         Err(Error::Corrupt("invalid zlib header"))
@@ -429,7 +420,7 @@ fn rejects_malformed_streams() {
 }
 
 #[test]
-fn stops_a_bomb_at_the_output_limit() {
+fn a_buffer_stops_a_bomb() {
     // 0 then matches of 258 at distance 1: 13 bits for every 258 bytes.
     let mut writer = Writer::default();
     writer.bits(1, 1).bits(1, 2).fixed(0);
@@ -437,72 +428,65 @@ fn stops_a_bomb_at_the_output_limit() {
         writer.fixed_match(258, 1);
     }
     writer.fixed(256);
-    let limits = Limits {
-        output: 1 << 16,
-        ..UNLIMITED
-    };
-    assert_eq!(
-        inflate(Inflate::raw(limits), &writer.bytes, 1 << 20),
-        Err(Error::LimitExceeded)
-    );
-    // The output the limit allows decodes.
-    let limits = Limits {
-        output: 4096 * 258 + 1,
-        ..UNLIMITED
-    };
-    assert_eq!(
-        inflate(Inflate::raw(limits), &writer.bytes, 1 << 21)
-            .unwrap()
-            .len(),
-        4096 * 258 + 1
-    );
-    // Streaming keeps a window, which this limit forbids past 1 KiB.
-    let limits = Limits {
-        window: 1024,
-        ..UNLIMITED
-    };
-    assert_eq!(
-        inflate_in_pieces(Inflate::raw(limits), &writer.bytes, 1 << 20, 4096),
-        Err(Error::LimitExceeded)
-    );
-    // After an error every call returns it.
-    let mut decoder = Inflate::raw(Limits {
-        output: 10,
-        ..UNLIMITED
-    });
-    let mut output = vec![0; 1 << 20];
-    assert_eq!(
-        decoder.decompress(&writer.bytes, &mut output),
-        Err(Error::LimitExceeded)
-    );
-    assert_eq!(
-        decoder.decompress(&writer.bytes, &mut output),
-        Err(Error::LimitExceeded)
-    );
+    let pieces = [&writer.bytes[..]];
+    let mut decoder = Inflate::raw(&pieces, u64::MAX);
+    let mut output = vec![1; 1 << 21];
+    assert_eq!(decoder.decompress(&mut output[..1 << 16], 0), Ok(1 << 16));
+    assert!(!decoder.done());
+    assert_eq!(output[(1 << 16) - 1..][..2], [0, 1]);
+    // The rest of the match it stopped in, and all others.
+    let whole = 4096 * 258 + 1;
+    assert_eq!(decoder.decompress(&mut output, 1 << 16), Ok(whole));
+    assert!(decoder.done());
+    assert!(output[..whole].iter().all(|&byte| byte == 0));
 }
 
 #[test]
-fn reports_progress_when_output_fills_exactly_at_the_end() {
+fn copies_every_length_from_every_near_distance() {
+    // 80 literals, then a match of each length at each distance, up to the
+    // buffer's end and with room after it.
+    let start: Vec<u8> = (0..80).collect();
+    for distance in 1..=80 {
+        for length in (3..=100).chain([257, 258]) {
+            let mut writer = Writer::default();
+            writer.bits(1, 1).bits(1, 2);
+            for &byte in &start {
+                writer.fixed(byte.into());
+            }
+            writer.fixed_match(length, distance).fixed(256);
+            let mut expected = start.clone();
+            for _ in 0..length {
+                expected.push(expected[expected.len() - distance as usize]);
+            }
+            for room in [0, 40, 400] {
+                let decoded = inflate(Format::Raw, &writer.bytes, expected.len() + room);
+                assert_eq!(decoded.unwrap(), expected, "{length} from {distance}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_error_stays() {
+    let pieces: [&[u8]; 1] = [&[0b111]];
+    let mut decoder = Inflate::raw(&pieces, u64::MAX);
+    for _ in 0..2 {
+        assert_eq!(
+            decoder.decompress(&mut [0; 4], 0),
+            Err(Error::Corrupt("invalid block type"))
+        );
+    }
+}
+
+#[test]
+fn ends_the_stream_when_output_fills_exactly_at_the_end() {
     let stored = hex("7801011600e9ff73746f7265642c206e6f7420636f6d7072657373656460a80884");
-    let mut decoder = Inflate::zlib(UNLIMITED);
+    let pieces = [&stored[..]];
+    let mut decoder = Inflate::zlib(&pieces, u64::MAX);
     let mut output = [0; 22];
-    let progress = decoder.decompress(&stored, &mut output).unwrap();
-    assert_eq!(
-        progress,
-        Progress {
-            consumed: stored.len(),
-            produced: 22,
-            done: true
-        }
-    );
-    assert_eq!(
-        decoder.decompress(&[], &mut []).unwrap(),
-        Progress {
-            consumed: 0,
-            produced: 0,
-            done: true
-        }
-    );
+    assert_eq!(decoder.decompress(&mut output, 0), Ok(22));
+    assert!(decoder.done());
+    assert_eq!(decoder.decompress(&mut output, 22), Ok(22));
 }
 
 #[test]
@@ -515,13 +499,11 @@ fn limits_the_work_of_huffman_coded_blocks() {
         writer.bits(0, 1).bits(1, 2).fixed(byte).fixed(256);
     }
     writer.bits(1, 3).whole_bytes(&[0, 0, 0xff, 0xff]);
+    let pieces = [&writer.bytes[..]];
     let run = |work| {
-        let mut decoder = Inflate::raw(Limits { work, ..UNLIMITED });
-        let result = decoder.decompress(&writer.bytes, &mut [0; 4]);
-        (
-            result.map(|progress| progress.produced),
-            decoder.work_left(),
-        )
+        let mut decoder = Inflate::raw(&pieces, work);
+        let result = decoder.decompress(&mut [0; 4], 0);
+        (result, decoder.work_left())
     };
     assert_eq!(run(2 * BLOCK_WORK + 1), (Ok(2), 1));
     let short = 2 * BLOCK_WORK - 1;

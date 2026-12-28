@@ -2,8 +2,8 @@
 //! `tools/fetch-data.sh` writes into `target/data/`: the zlib streams of
 //! PngSuite's compression-level images, `gzip -1` to `-9` of the other
 //! fetched files, and google/brotli's `tests/testdata`. Each stream decodes
-//! whole, with its input cut into pieces, one byte at a time for streams up
-//! to 64 KiB, and with its output offered in pieces. The encoders compress
+//! whole, with its input cut into pieces, of one byte for streams up to
+//! 64 KiB, and with its output offered in pieces. The encoders compress
 //! those files again, to no more than `gzip -9` gives, and Brotli to less
 //! than zlib. A corpus that is absent prints "not run".
 
@@ -23,7 +23,7 @@ const UNLIMITED: Limits = Limits {
     work: u64::MAX,
 };
 
-/// Streams up to this size are also fed one byte per call.
+/// Streams up to this size are also cut into single bytes.
 const BYTEWISE: usize = 64 << 10;
 
 /// A xorshift generator for the piece sizes, seeded per stream.
@@ -39,7 +39,7 @@ impl Random {
     }
 }
 
-/// How a stream is fed: input and output piece sizes per call.
+/// How a stream is fed: its pieces of input and the output offered per call.
 #[derive(Clone, Copy, Debug)]
 enum Feed {
     Whole,
@@ -47,8 +47,55 @@ enum Feed {
     Pieces(u64),
 }
 
-/// Decodes `input` fed as `feed` says, with `capacity` bytes of output in
-/// all. O(input + output + calls).
+/// Decodes `input`, a stream that `new` makes a decoder of, fed as `feed`
+/// says, with `capacity` bytes of output in all. O(input + output + calls).
+fn inflate(
+    new: for<'a> fn(&'a [&'a [u8]], u64) -> Inflate<'a>,
+    input: &[u8],
+    capacity: usize,
+    feed: Feed,
+) -> Result<Vec<u8>, String> {
+    let mut random = Random(match feed {
+        Feed::Pieces(seed) => seed | 1,
+        _ => 1,
+    });
+    let mut pieces = Vec::new();
+    let mut rest = input;
+    while !rest.is_empty() {
+        let length = match feed {
+            Feed::Whole => rest.len(),
+            Feed::Bytewise => 1,
+            Feed::Pieces(_) => random.below(4096).min(rest.len()),
+        };
+        let (piece, after) = rest.split_at(length);
+        pieces.push(piece);
+        rest = after;
+    }
+    let mut decoder = new(&pieces, u64::MAX);
+    let mut output = vec![0; capacity];
+    let mut written = 0;
+    while !decoder.done() {
+        if written == capacity {
+            return Err("more output than expected".into());
+        }
+        let room = match feed {
+            Feed::Whole => capacity,
+            Feed::Bytewise => 1,
+            Feed::Pieces(_) => 1 + random.below(65536),
+        };
+        let end = capacity.min(written + room);
+        written = decoder
+            .decompress(&mut output[..end], written)
+            .map_err(|error| error.to_string())?;
+        if written < end && !decoder.done() {
+            return Err("stopped with output left".into());
+        }
+    }
+    output.truncate(written);
+    Ok(output)
+}
+
+/// Decodes `input` with a decoder that takes it by calls, as [`inflate`] does.
 fn decode(
     mut decompress: impl FnMut(&[u8], &mut [u8]) -> Result<Progress, Error>,
     input: &[u8],
@@ -167,9 +214,8 @@ fn zlib_streams(data: &Path, report: &mut Report) {
     for level in ["z00n2c08", "z03n2c08", "z06n2c08", "z09n2c08"] {
         let stream = image_data(&fs::read(dir.join(format!("{level}.png"))).unwrap());
         for (index, feed) in feeds(stream.len(), 7).into_iter().enumerate() {
-            let mut decoder = Inflate::zlib(UNLIMITED);
             let result =
-                decode(|i, o| decoder.decompress(i, o), &stream, 3104, feed).and_then(|rows| {
+                inflate(|p, w| Inflate::zlib(p, w), &stream, 3104, feed).and_then(|rows| {
                     if rows.len() != 3104 {
                         return Err(format!("{} bytes", number(rows.len())));
                     }
@@ -188,8 +234,7 @@ fn zlib_streams(data: &Path, report: &mut Report) {
 }
 
 /// `gzip -1` to `-9` of the fetched files, each against its source. O(n)
-/// for n bytes of streams and sources, with up to 64 KiB per stream fed a
-/// byte per call.
+/// for n bytes of streams and sources.
 fn gzip_streams(data: &Path, report: &mut Report) {
     let dir = data.join("gzip");
     if !dir.join(".done").is_file() {
@@ -204,19 +249,15 @@ fn gzip_streams(data: &Path, report: &mut Report) {
         let expected = fs::read(&source).unwrap();
         let stream = fs::read(&path).unwrap();
         for feed in feeds(stream.len(), seed as u64) {
-            let mut decoder = Inflate::gzip(UNLIMITED);
-            let result = decode(
-                |i, o| decoder.decompress(i, o),
+            let decoded = inflate(
+                |p, w| Inflate::gzip(p, w),
                 &stream,
                 expected.len() + 1,
                 feed,
-            )
-            .and_then(|output| {
-                if output == expected {
-                    Ok(())
-                } else {
-                    Err("output differs".into())
-                }
+            );
+            let result = decoded.and_then(|output| match output == expected {
+                true => Ok(()),
+                false => Err("output differs".into()),
             });
             report.check(format!("{} {feed:?}", path.display()), result);
         }
@@ -280,17 +321,17 @@ fn encoders(data: &Path, report: &mut Report) {
             continue;
         }
         let streams = [to_zlib(&source), to_brotli(&source)];
-        let mut decoders = (Inflate::zlib(UNLIMITED), Brotli::new(UNLIMITED));
+        let mut brotli = Brotli::new(UNLIMITED);
         let capacity = source.len() + 1;
         let decoded = [
-            decode(
-                |i, o| decoders.0.decompress(i, o),
+            inflate(
+                |p, w| Inflate::zlib(p, w),
                 &streams[0],
                 capacity,
                 Feed::Whole,
             ),
             decode(
-                |i, o| decoders.1.decompress(i, o),
+                |i, o| brotli.decompress(i, o),
                 &streams[1],
                 capacity,
                 Feed::Whole,

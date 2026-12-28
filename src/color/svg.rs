@@ -92,21 +92,22 @@ fn parse(data: &[u8]) -> Option<SvgDocument> {
 /// One gzip member within [`Inflation::SVG`]. O(n + m) for n bytes of input
 /// and m of output.
 fn gunzip(data: &[u8]) -> Option<Vec<u8>> {
-    let mut inflate = Inflate::gzip(Inflation::SVG);
-    let mut out = Vec::new();
-    let mut buffer = vec![0; 64 << 10];
-    let mut at = 0;
-    loop {
-        let progress = inflate.decompress(&data[at..], &mut buffer).ok()?;
-        out.extend_from_slice(&buffer[..progress.produced]);
-        at += progress.consumed;
-        if progress.done {
-            return Some(out);
-        }
-        if progress.consumed == 0 && progress.produced == 0 {
+    let pieces = [data];
+    let mut inflate = Inflate::gzip(&pieces, Inflation::SVG.work);
+    let most = Inflation::SVG.output as usize;
+    // The member ends with its content's length.
+    let length = u32::from_le_bytes(*data.last_chunk()?) as usize;
+    let mut out = vec![0; length.clamp(1, most)];
+    let mut end = inflate.decompress(&mut out, 0).ok()?;
+    while !inflate.done() {
+        if out.len() == most {
             return None;
         }
+        out.resize((2 * out.len()).min(most), 0);
+        end = inflate.decompress(&mut out, end).ok()?;
     }
+    out.truncate(end);
+    Some(out)
 }
 
 /// Draws the SVG presentation of `glyph` of `instance` in `style`:

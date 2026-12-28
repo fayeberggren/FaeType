@@ -39,9 +39,19 @@ const fn crc_tables() -> [[u32; 256]; 8] {
     tables
 }
 
-/// Continues the CRC-32 `crc` over `data`; 0 starts one. Eight bytes per
-/// step by slice-by-8. O(n) for n bytes.
+/// Continues the CRC-32 `crc` over `data`; 0 starts one. O(n) for n bytes.
+#[inline]
 pub fn crc32(crc: u32, data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if data.len() >= 64 && std::arch::is_x86_feature_detected!("pclmulqdq") {
+        // SAFETY: the instructions it needs are there.
+        return unsafe { fold(crc, data) };
+    }
+    look_up(crc, data)
+}
+
+/// [`crc32`] by tables, eight bytes a step. O(n) for n bytes.
+fn look_up(crc: u32, data: &[u8]) -> u32 {
     let mut crc = !crc;
     let mut chunks = data.chunks_exact(8);
     for chunk in &mut chunks {
@@ -62,25 +72,173 @@ pub fn crc32(crc: u32, data: &[u8]) -> u32 {
     !crc
 }
 
+/// x^n modulo the polynomial, in the upper half of 64 bits, the highest power
+/// lowest. O(n).
+#[cfg(target_arch = "x86_64")]
+const fn power(n: u32) -> i64 {
+    let mut value = 1 << 31;
+    let mut i = 0;
+    while i < n {
+        value = if value & 1 != 0 {
+            POLYNOMIAL ^ (value >> 1)
+        } else {
+            value >> 1
+        };
+        i += 1;
+    }
+    ((value as u64) << 32) as i64
+}
+
+/// [`crc32`] of at least 64 bytes by carry-less multiplication: a CRC is a
+/// remainder, so each 16 bytes may be replaced by their halves times powers
+/// of x with the same remainders, added to bytes further on (V. Gopal et
+/// al., "Fast CRC Computation for Generic Polynomials Using PCLMULQDQ
+/// Instruction", Intel, 2009). O(n) for n bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "pclmulqdq")]
+fn fold(crc: u32, data: &[u8]) -> u32 {
+    use std::arch::x86_64::*;
+    let lanes = |step: &[u8; 64]| {
+        [0, 16, 32, 48].map(|at| {
+            let half = |at: usize| i64::from_le_bytes(step[at..at + 8].try_into().unwrap());
+            _mm_set_epi64x(half(at + 8), half(at))
+        })
+    };
+    let move_on = |lane, by, onto| {
+        let low = _mm_clmulepi64_si128::<0x00>(lane, by);
+        let high = _mm_clmulepi64_si128::<0x11>(lane, by);
+        _mm_xor_si128(_mm_xor_si128(low, high), onto)
+    };
+    let (steps, rest) = data.as_chunks::<64>();
+    let mut sums = lanes(&steps[0]);
+    sums[0] = _mm_xor_si128(sums[0], _mm_cvtsi32_si128(!crc as i32));
+    // The low half lies 64 bits further from the end than the high one, and
+    // reversed bits make a product one power lower.
+    let by_64 = _mm_set_epi64x(const { power(511) }, const { power(575) });
+    for step in &steps[1..] {
+        for (sum, lane) in sums.iter_mut().zip(lanes(step)) {
+            *sum = move_on(*sum, by_64, lane);
+        }
+    }
+    let by_16 = _mm_set_epi64x(const { power(127) }, const { power(191) });
+    let sum = sums
+        .into_iter()
+        .reduce(|sum, lane| move_on(sum, by_16, lane));
+    let sum = sum.expect("four lanes");
+    let mut bytes = [0; 16];
+    for (bytes, half) in bytes
+        .chunks_exact_mut(8)
+        .zip([sum, _mm_unpackhi_epi64(sum, sum)])
+    {
+        bytes.copy_from_slice(&_mm_cvtsi128_si64(half).to_le_bytes());
+    }
+    look_up(look_up(!0, &bytes), rest)
+}
+
 /// Adler-32's modulus, the largest prime below 2^16.
 const BASE: u32 = 65521;
 
-/// The most bytes whose sums cannot overflow 32 bits before reduction:
-/// the largest n with 255 n (n + 1) / 2 + (n + 1)(BASE − 1) < 2^32.
-const MAX_RUN: usize = 5552;
-
 /// Continues the Adler-32 `adler` over `data`; 1 starts one. O(n) for n
 /// bytes.
+#[inline]
 pub fn adler32(adler: u32, data: &[u8]) -> u32 {
-    let mut a = adler & 0xffff;
-    let mut b = adler >> 16;
-    for run in data.chunks(MAX_RUN) {
-        for &byte in run {
-            a += u32::from(byte);
-            b += a;
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the instructions it needs are there.
+        return unsafe { add_wide(adler, data) };
+    }
+    add_columns(adler, data)
+}
+
+/// Continues the two sums over a few bytes, one by one. O(n) for n bytes.
+fn add_bytes((mut a, mut b): (u32, u32), data: &[u8]) -> (u32, u32) {
+    for &byte in data {
+        a += u32::from(byte);
+        b += a;
+    }
+    (a % BASE, b % BASE)
+}
+
+/// [`adler32`] by rows of 32 bytes: a column's sum counts for its place in
+/// the row, and the sum of a column's sums for the row. O(n) for n bytes.
+fn add_columns(adler: u32, data: &[u8]) -> u32 {
+    const WIDTH: usize = 32;
+    // Of 22 rows, a column's second sum is at most 64.515.
+    const RUN: usize = 22 * WIDTH;
+    let (mut a, mut b) = (adler & 0xffff, adler >> 16);
+    for run in data.chunks(RUN) {
+        let (rows, rest) = run.as_chunks::<WIDTH>();
+        let (mut sums, mut twice) = ([0u16; WIDTH], [0u16; WIDTH]);
+        for row in rows {
+            for i in 0..WIDTH {
+                sums[i] += u16::from(row[i]);
+                twice[i] += sums[i];
+            }
         }
-        a %= BASE;
-        b %= BASE;
+        b += (WIDTH * rows.len()) as u32 * a;
+        for i in 0..WIDTH {
+            a += u32::from(sums[i]);
+            b += WIDTH as u32 * u32::from(twice[i]) - i as u32 * u32::from(sums[i]);
+        }
+        (a, b) = add_bytes((a, b), rest);
+    }
+    b << 16 | a
+}
+
+/// [`adler32`] by steps of 64 bytes. O(n) for n bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn add_wide(adler: u32, data: &[u8]) -> u32 {
+    use std::arch::x86_64::*;
+    // How many times the second sum counts each of 32 bytes.
+    const COUNTS: [u8; 32] = {
+        let mut counts = [0; 32];
+        let mut i = 0;
+        while i < 32 {
+            counts[i] = 32 - i as u8;
+            i += 1;
+        }
+        counts
+    };
+    // SAFETY: it reads a whole array.
+    let load = |bytes: &[u8; 32]| unsafe { _mm256_loadu_si256(bytes.as_ptr().cast()) };
+    let add = |sums| {
+        let halves = _mm_add_epi32(
+            _mm256_castsi256_si128(sums),
+            _mm256_extracti128_si256::<1>(sums),
+        );
+        let pairs = _mm_add_epi32(halves, _mm_shuffle_epi32::<0x4e>(halves));
+        _mm_cvtsi128_si32(_mm_add_epi32(pairs, _mm_shuffle_epi32::<0xb1>(pairs))) as u32
+    };
+    let zero = _mm256_setzero_si256();
+    let counts = load(&COUNTS);
+    let (mut a, mut b) = (adler & 0xffff, adler >> 16);
+    // The second sum of 86 steps stays below 2³², 255 × 5.504 × 5.505 ÷ 2 +
+    // 5.505 × 65.520 at most.
+    for run in data.chunks(86 * 64) {
+        let (steps, rest) = run.as_chunks::<32>();
+        let (steps, odd) = steps.as_chunks::<2>();
+        // The sums of the bytes, of those before each step, of each step's
+        // first half, and of the bytes by their counts.
+        let (mut sums, mut before, mut first, mut counted) = (zero, zero, zero, zero);
+        for step in steps {
+            let [one, two] = [load(&step[0]), load(&step[1])];
+            before = _mm256_add_epi32(before, sums);
+            let sum = _mm256_sad_epu8(one, zero);
+            first = _mm256_add_epi32(first, sum);
+            sums = _mm256_add_epi32(_mm256_add_epi32(sums, sum), _mm256_sad_epu8(two, zero));
+            // At most 2 × 255 × (32 + 31), within 16 bits.
+            let pairs = _mm256_add_epi16(
+                _mm256_maddubs_epi16(one, counts),
+                _mm256_maddubs_epi16(two, counts),
+            );
+            counted = _mm256_add_epi32(counted, _mm256_madd_epi16(pairs, _mm256_set1_epi16(1)));
+        }
+        b += 64 * steps.len() as u32 * a;
+        b += 64 * add(before) + 32 * add(first) + add(counted);
+        a += add(sums);
+        (a, b) = add_bytes((a, b), odd.as_flattened());
+        (a, b) = add_bytes((a, b), rest);
     }
     b << 16 | a
 }
@@ -112,15 +270,23 @@ mod tests {
         assert_eq!(crc32(0, b"123456789"), 0xcbf4_3926);
         assert_eq!(crc32(0, b""), 0);
         let data: Vec<u8> = (0..1000u32).map(|i| (i * 7 + i / 13) as u8).collect();
-        for len in [0, 1, 7, 8, 9, 15, 16, 17, 999, 1000] {
-            assert_eq!(
-                crc32(0, &data[..len]),
-                bitwise_crc32(&data[..len]),
-                "{len} bytes"
-            );
+        for len in [0, 1, 7, 8, 9, 63, 64, 65, 127, 128, 200, 999, 1000] {
+            let expected = bitwise_crc32(&data[..len]);
+            assert_eq!(crc32(0, &data[..len]), expected, "{len} bytes");
+            assert_eq!(look_up(0, &data[..len]), expected, "{len} bytes");
         }
         // Continuing over a split equals one pass.
         assert_eq!(crc32(crc32(0, &data[..333]), &data[333..]), crc32(0, &data));
+    }
+
+    /// RFC 1950's sums. O(n) for n bytes.
+    fn defined_adler32(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1, 0);
+        for &byte in data {
+            a = (a + u32::from(byte)) % BASE;
+            b = (b + a) % BASE;
+        }
+        b << 16 | a
     }
 
     #[test]
@@ -128,16 +294,32 @@ mod tests {
         // The usual worked example, from Wikipedia.
         assert_eq!(adler32(1, b"Wikipedia"), 0x11e6_0398);
         // All 0xff bytes make the sums grow fastest.
-        let data = vec![0xff; 3 * MAX_RUN + 17];
-        let (mut a, mut b) = (1u64, 0u64);
-        for &byte in &data {
-            a = (a + u64::from(byte)) % u64::from(BASE);
-            b = (b + a) % u64::from(BASE);
+        let full = vec![0xff; 3 * 5552 + 17];
+        let mixed: Vec<u8> = (0..1000u32).map(|i| (i * 7 + i / 13) as u8).collect();
+        for data in [&full, &mixed] {
+            for len in [
+                0,
+                1,
+                31,
+                32,
+                63,
+                64,
+                65,
+                97,
+                704,
+                737,
+                999,
+                5504,
+                5505,
+                data.len(),
+            ] {
+                let data = &data[..len.min(data.len())];
+                let expected = defined_adler32(data);
+                assert_eq!(adler32(1, data), expected, "{len} bytes");
+                assert_eq!(add_columns(1, data), expected, "{len} bytes");
+            }
+            let (one, two) = data.split_at(100);
+            assert_eq!(adler32(adler32(1, one), two), adler32(1, data));
         }
-        assert_eq!(adler32(1, &data), (b << 16 | a) as u32);
-        assert_eq!(
-            adler32(adler32(1, &data[..100]), &data[100..]),
-            adler32(1, &data)
-        );
     }
 }

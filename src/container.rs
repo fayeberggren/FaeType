@@ -319,12 +319,13 @@ fn woff<'a>(data: &'a [u8], wanted: Option<&[Tag]>) -> Result<Decoded<'a>> {
             Some(Cow::Borrowed(stored))
         } else {
             let mut out = vec![0; original as usize];
-            let mut inflate = Inflate::zlib(limits);
-            let progress = inflate
-                .decompress(stored, &mut out)
+            let pieces = [stored];
+            let mut inflate = Inflate::zlib(&pieces, limits.work);
+            let end = inflate
+                .decompress(&mut out, 0)
                 .map_err(|error| failed(error, "WOFF table stream"))?;
             limits.work = inflate.work_left();
-            if !progress.done || progress.produced != out.len() {
+            if !inflate.done() || end != out.len() {
                 return Err(Error::Malformed("WOFF table length"));
             }
             Some(Cow::Owned(out))

@@ -9,8 +9,8 @@ decoder works within limits:
 
 - It writes into buffers that the caller provides, and never allocates output
   on its own. An image decoder holds a few rows beside that.
-- A `Limits` value caps a stream's total output, and the window memory kept
-  between calls.
+- A `Limits` value caps what a stream may cost: its output, its work, and the
+  window memory that the Brotli decoder keeps between calls.
 - The image decoders cap dimensions and a JPEG's scans and the blocks they code,
   and count their work against a limit for all the images of one draw together
   ([Embedded images](design.md#embedded-images)).
@@ -22,15 +22,23 @@ with `LimitExceeded` instead of exhausting memory or time.
 
 | Codec | Used by | Decoder |
 |---|---|---|
-| DEFLATE (RFC 1951), zlib (RFC 1950), gzip (RFC 1952) | WOFF tables, PNG, gzip-compressed SVG-in-OpenType documents | Huffman codes decoded by a 10-bit primary table and secondary tables; an 8-byte bit buffer refilled without branches; matches copied with a fast path for overlapping ones |
+| DEFLATE (RFC 1951), zlib (RFC 1950), gzip (RFC 1952) | WOFF tables, PNG, gzip-compressed SVG-in-OpenType documents | Huffman codes decoded by tables of 11 bits for literals and lengths and 8 for distances, with further tables for longer codes. Up to five literals, or one and a match, for each 8 bytes of input read; matches copied 32 bytes at a time. The fixed codes' tables are made once a process |
 | Brotli (RFC 7932) | WOFF2 | Context modelling, the static dictionary with its transforms, and metablocks |
-| CRC-32 | PNG chunks, gzip streams | Eight bytes at a time through tables (slice-by-8) |
+| CRC-32 | PNG chunks, gzip streams | 64 bytes at a time by carry-less multiplication where the CPU has it, else eight through tables (slice-by-8) |
 | SHA-256 | The colour bitmap tests, to compare a strike's images with their recorded hashes ([Testing](testing.md#suites)) | FIPS 180-4, tested with its published vectors |
-| Adler-32 | zlib streams | Running sums, reduced modulo 65.521 every 5.552 bytes, the most that cannot overflow 32 bits |
+| Adler-32 | zlib streams | 64 bytes at a time with AVX2, else sums of 32 columns, reduced modulo 65.521 before they can overflow |
 
-Each stream decoder's `decompress(input, output)` returns a
-`Result<Progress, Error>`: the bytes consumed, the bytes produced, and whether
-the stream is complete. It takes O(input + output).
+`Inflate` is made with the whole stream, in one piece or several that follow
+each other, as a PNG's chunks. Its `decompress(out, at)` writes behind the
+output that it made before, which `out` holds up to `at`, at least the last
+32 KiB of it. It returns where the output now ends, once `out` is full or the
+stream has ended, which `done()` tells. So a caller that knows the size decodes
+in one call, one that does not lets its buffer grow, and one that reads rows
+moves the last 32 KiB back to the front and goes on.
+
+`Brotli::decompress(input, output)` takes the stream in pieces of any size and
+returns a `Result<Progress, Error>`: the bytes consumed, the bytes produced, and
+whether the stream is complete. Both take O(input + output).
 
 | Limit | Value |
 |---|---|
@@ -39,7 +47,7 @@ the stream is complete. It takes O(input + output).
 | Brotli window (`Limits::font`) | 16 MiB, RFC 7932's largest |
 | gzip output of an SVG-in-OpenType document (`Limits::SVG`) | 32 MiB, the [SVG](design.md#svg) input limit of such a document |
 | gzip work of such a document | 2²⁴ units, 16.384 blocks of Huffman codes ([Colour glyphs](design.md#colour-glyphs)) |
-| PNG inflate output | Exactly the filtered rows that the `IHDR` header implies. Each row is one filter byte and ⌈width × bits per pixel ÷ 8⌉ bytes, summed over Adam7's seven passes when interlaced, all but the last of which inflate twice. Image data past them is not inflated |
+| PNG inflate output | Exactly the filtered rows that the `IHDR` header implies. Each row is one filter byte and ⌈width × bits per pixel ÷ 8⌉ bytes, summed over Adam7's seven passes when interlaced, all but the last of which inflate twice. Of image data past them no more than 32 bytes are inflated |
 | PNG inflate work | What is left of the work of the image's draw ([Embedded images](design.md#embedded-images)) |
 
 Work is what a few bits of a stream, or none, can ask for: code tables for a
@@ -48,7 +56,7 @@ bit.
 
 | Part | Units | Instructions at most |
 |---|---|---|
-| A DEFLATE block of Huffman codes, fixed or dynamic | 1.024 | 45.000 |
+| A DEFLATE block of Huffman codes, fixed or dynamic | 1.024 | 28.000 |
 | A Brotli prefix code | 64, and 1 for each symbol of its alphabet | 81 a unit, besides reading the lengths of its codes |
 | A value of a Brotli context map of more than one tree | 2 | 81 |
 | A Brotli command read from no bits | 4 | 300 |
@@ -120,7 +128,7 @@ part, whatever the image's own size:
 
 | Decoder | Holds beside the part |
 |---|---|
-| PNG | 64 KiB of filtered rows, or two rows where those take more, and as much for each pass of an interlaced image, with a 32 KiB window each |
+| PNG | Up to 64 KiB of filtered rows, or 32 KiB and one row where that takes more, and two rows beside them. Of an interlaced image as much for each pass |
 | JPEG | The coefficients of one row of MCUs, and the samples of two. An image 8.160 pixels wide of three components takes 0,8 MB, sampled 4:4:4 or 4:2:0. The most, of 65.535 pixels across in four components sampled 4 × 4, is 35 MB |
 
 ### PNG
@@ -213,7 +221,8 @@ from. The images and streams of other projects serve as data only.
 - **DEFLATE, zlib, gzip, and Brotli:** the zlib streams of PngSuite's
   compression-level images, `gzip` output at every level, and the google/brotli
   `tests/testdata` corpus, since the RFCs carry no test vectors. Streams are
-  also split at every byte boundary, and bombs must stop at the limit.
+  also split at every byte boundary, and bombs must stop at the limit or where
+  their buffer ends.
 - **Encoders:** what they write of the same files decodes to these and takes no
   more than `gzip -9`. The [container suite](testing.md#font-files) compresses
   every test font.

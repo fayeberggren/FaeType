@@ -3019,7 +3019,7 @@ every COLRv1 mode; and variable paints.
   and ids, and forgets them all when the next would pass that. A document that
   takes more by itself is ignored, as one that fails to parse is.
 - A compressed document may take 16.384 deflate blocks of Huffman codes, whose
-  tables take up to 45.000 instructions to build however little a block holds.
+  tables take up to 28.000 instructions to build however little a block holds.
 - The glyph's element draws as a `use` in the root's coordinate system, with an
   unclipped viewport of one em square.
 - `var(--colorN)` takes the entries of `CPAL`, the font's palettes, and
@@ -3671,7 +3671,7 @@ work is done, whether the image then decodes or not:
 | Each byte of its data | 1 for a PNG, 4 for a JPEG |
 | Once its header passes, each pixel, a JPEG's padded pixels | 2 |
 | Each byte of a PNG's filtered rows, the pixels as PNG prepares them for compression, and of an interlaced one's all but the last pass's again | 2 |
-| Each deflate block of a PNG with Huffman codes, whose tables take up to 45.000 instructions to build however little it holds | 1.024 |
+| Each deflate block of a PNG with Huffman codes, whose tables take up to 28.000 instructions to build however little it holds | 1.024 |
 | Setting up a PNG's conversion by `gAMA` or `cHRM`, whose tables take 68.000 instructions, and 25.000 more for a palette | 1.024 |
 | Each block that each of a JPEG's scans codes, counted from its markers | 24 |
 

@@ -5,13 +5,14 @@
 //! [`to_zlib`] and [`to_brotli`] compress, for the font files that
 //! [`container`](crate::container) writes.
 //!
-//! [`Inflate`] and [`Brotli`] decode over caller-provided buffers: each
-//! `decompress(input, output)` call takes the next input bytes and the free
-//! output space, never allocates output, and reports in [`Progress`] what
-//! it consumed and produced. A [`Limits`] value caps the total output and
-//! the history window kept between calls, so a decompression bomb ends
-//! with [`Error::LimitExceeded`] instead of exhausting memory. Every input
-//! is untrusted: malformed data ends with [`Error::Corrupt`].
+//! [`Inflate`] and [`Brotli`] decode over caller-provided buffers and never
+//! allocate output. `Inflate` is given the whole stream and fills a buffer
+//! that keeps the output before it. Each [`Brotli::decompress`] call takes the
+//! next input bytes and the free output space, and reports in [`Progress`]
+//! what it consumed and produced. A [`Limits`] value caps what a stream may
+//! cost, so a decompression bomb ends with [`Error::LimitExceeded`] instead of
+//! exhausting memory. Every input is untrusted: malformed data ends with
+//! [`Error::Corrupt`].
 
 mod bits;
 mod brotli;
@@ -20,6 +21,7 @@ mod deflate;
 mod entropy;
 mod huffman;
 mod inflate;
+mod input;
 mod matches;
 pub mod sha256;
 mod window;
@@ -29,7 +31,7 @@ use std::fmt;
 pub use brotli::{Brotli, to_brotli};
 pub use checksum::{adler32, crc32};
 pub use deflate::to_zlib;
-pub use inflate::Inflate;
+pub use inflate::{Inflate, WINDOW};
 
 /// What one `decompress` call did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,8 +70,8 @@ impl std::error::Error for Error {}
 pub struct Limits {
     /// The most bytes the stream may produce in all.
     pub output: u64,
-    /// The most history, in bytes, the decoder may keep between calls for
-    /// later matches to reach.
+    /// The most history, in bytes, [`Brotli`] may keep between calls for later
+    /// matches to reach.
     pub window: usize,
     /// The most work a few of the stream's bits, or none, may ask for. A
     /// unit retires at most about 98 instructions:

@@ -12,7 +12,7 @@
 use super::color::{Conversion, chromaticity_matrix, to_texture};
 use super::part::{Part, Rows};
 use super::{Error, Form, Size, Work, check_size};
-use crate::compress::{self, Inflate, Limits, crc32};
+use crate::compress::{self, Inflate, crc32};
 
 #[cfg(test)]
 mod tests;
@@ -197,8 +197,9 @@ const CONVERSION_WORK: u64 = 1 << 10;
 /// what it takes beyond [`read_work`](super::read_work): its filtered bytes
 /// and pixels before it inflates them, the deflate blocks it then reads, no
 /// more than `work` has left for, and its color conversion's tables. It
-/// holds 64 KiB of rows, or two where those take more, and of an interlaced
-/// image as much for each pass. O(compressed bytes + pixels).
+/// holds up to 64 KiB of filtered rows, or 32 KiB and one where that takes
+/// more, and two rows beside them, and of an interlaced image as much for each
+/// pass. O(compressed bytes + pixels).
 pub fn decode(
     data: &[u8],
     part: &Part,
@@ -298,15 +299,16 @@ pub fn decode(
     let conversion = color_conversion(&metadata, work)?;
     let palette = palette(&header, &metadata, conversion.as_ref());
     let transparency = transparency(&header, &metadata);
-    let mut streams = vec![Stream::new(&image_data)];
-    for (i, pass) in before.iter().enumerate() {
+    let bytes = passes.iter().map(filtered).sum();
+    let mut streams = vec![Stream::new(&image_data, bytes, row_bytes(header.width))];
+    for (i, &(.., width, height)) in before.iter().enumerate() {
         let mut next = streams[i].clone();
-        next.skip(filtered(pass), work)?;
+        for _ in 0..height {
+            next.next(row_bytes(width), work)?;
+        }
         streams.push(next);
     }
-    let reader = |(&(.., width, height), stream): (&Pass, _)| {
-        PassRows::new(stream, row_bytes(width), height)
-    };
+    let reader = |(&(.., width, _), stream): (&Pass, _)| PassRows::new(stream, row_bytes(width));
     let mut readers: Vec<PassRows> = passes.iter().zip(streams).map(reader).collect();
     let mut rows = Rows::new(*part, header.height, output);
     let mut row = vec![0; header.width * 4];
@@ -343,100 +345,85 @@ pub fn decode(
 /// The image data, inflated as it is asked for.
 #[derive(Clone)]
 struct Stream<'a> {
-    inflate: Inflate,
-    /// The data left, by chunks, the first from `at` on.
-    chunks: &'a [&'a [u8]],
+    inflate: Inflate<'a>,
+    /// The last bytes inflated, up to `end`, those from `at` on not yet read.
+    window: Vec<u8>,
     at: usize,
+    end: usize,
+    /// How many of the image's bytes are not yet inflated.
+    left: usize,
 }
 
 impl<'a> Stream<'a> {
-    /// All the data in `chunks`. O(1).
-    fn new(chunks: &'a [&'a [u8]]) -> Stream<'a> {
-        let limits = Limits {
-            // The header bounds it.
-            output: u64::MAX,
-            window: 32 << 10,
-            work: 0,
-        };
+    /// The first `bytes` of the data in `chunks`, in rows of at most `row`
+    /// bytes. O(1) for its zeroed memory.
+    fn new(chunks: &'a [&'a [u8]], bytes: usize, row: usize) -> Stream<'a> {
         Stream {
-            inflate: Inflate::zlib(limits),
-            chunks,
+            inflate: Inflate::zlib(chunks, 0),
+            window: vec![0; bytes.min(compress::WINDOW + row.max(HELD)) + SPARE],
             at: 0,
+            end: 0,
+            left: bytes,
         }
     }
 
-    /// Passes by the next `bytes`. O(as for [`Self::fill`]).
-    fn skip(&mut self, mut bytes: usize, work: &mut Work) -> Result<(), Error> {
-        let mut passed = vec![0; bytes.min(HELD)];
-        while bytes > 0 {
-            let next = bytes.min(HELD);
-            self.fill(&mut passed[..next], work)?;
-            bytes -= next;
+    /// The next `n` bytes, at most a row. O(as for [`Self::fill`]).
+    fn next(&mut self, n: usize, work: &mut Work) -> Result<&[u8], Error> {
+        if self.end - self.at < n {
+            self.fill(work)?;
         }
+        let bytes = self.window[..self.end].get(self.at..self.at + n);
+        self.at += n;
+        bytes.ok_or(Error::Corrupt("image data ends early"))
+    }
+
+    /// Inflates into the room after the bytes that matches may still copy,
+    /// charging `work` for the Huffman-coded blocks begun, no more than it has
+    /// left for. Data left after the last bytes is surplus, as a crop that
+    /// rewrites the header alone leaves it, which libpng ignores too.
+    /// O(compressed bytes + bytes made + 32 KiB).
+    fn fill(&mut self, work: &mut Work) -> Result<(), Error> {
+        let kept = self.at.min(self.end.saturating_sub(compress::WINDOW));
+        self.window.copy_within(kept..self.end, 0);
+        (self.at, self.end) = (self.at - kept, self.end - kept);
+        self.inflate.allow_work(work.left());
+        let room = self.window.len().min(self.end + self.left + SPARE);
+        let end = self.inflate.decompress(&mut self.window[..room], self.end);
+        work.charge(work.left() - self.inflate.work_left())?;
+        let end = end.map_err(|error| match error {
+            compress::Error::Corrupt(_) => Error::Corrupt("corrupt image data"),
+            compress::Error::LimitExceeded => Error::LimitExceeded,
+        })?;
+        self.left = self.left.saturating_sub(end - self.end);
+        self.end = end;
         Ok(())
-    }
-
-    /// Inflates the next bytes into all of `output`, charging `work` for the
-    /// Huffman-coded blocks begun, no more than it has left for. Data left
-    /// after the last bytes is surplus, as a crop that rewrites the header
-    /// alone leaves it, which libpng ignores too; a stream cut off before
-    /// its end leaves none. O(compressed bytes + output).
-    fn fill(&mut self, output: &mut [u8], work: &mut Work) -> Result<(), Error> {
-        let mut filled = 0;
-        while let Some((chunk, rest)) = self.chunks.split_first() {
-            self.inflate.allow_work(work.left());
-            let (input, output) = (&chunk[self.at..], &mut output[filled..]);
-            let progress = self.inflate.decompress(input, output);
-            work.charge(work.left() - self.inflate.work_left())?;
-            let progress = progress.map_err(|error| match error {
-                compress::Error::Corrupt(_) => Error::Corrupt("corrupt image data"),
-                compress::Error::LimitExceeded => Error::LimitExceeded,
-            })?;
-            let full = progress.produced == output.len();
-            if full && (progress.done || progress.consumed < input.len()) {
-                self.at += progress.consumed;
-                return Ok(());
-            }
-            if progress.done {
-                break;
-            }
-            filled += progress.produced;
-            (self.chunks, self.at) = (rest, 0);
-        }
-        Err(Error::Corrupt("image data ends early"))
     }
 }
 
-/// The bytes of rows a pass inflates at a time, or one row where that takes
-/// more.
-const HELD: usize = 64 << 10;
+/// The bytes inflated at a time, or one row where that takes more.
+const HELD: usize = 32 << 10;
+
+/// Room for bytes past the image's, with which its last inflate faster.
+const SPARE: usize = 32;
 
 /// The rows of one pass. Each pass of an interlaced image reads the image
 /// data by itself, so that the image's rows come in order, each put together
 /// from the passes that hold a part of it.
 struct PassRows<'a> {
     stream: Stream<'a>,
-    /// The bytes of a row, its filter type first, and those of the pass not
-    /// yet inflated.
-    row: usize,
-    left: usize,
-    /// The row before the next one, unfiltered, at `previous`, zeros above
-    /// the first, and after it the rows inflated.
-    buffer: Vec<u8>,
-    previous: usize,
+    /// The last row given, zeros before the first, and room for the next.
+    previous: Vec<u8>,
+    row: Vec<u8>,
 }
 
 impl<'a> PassRows<'a> {
-    /// The `height` rows of `row` bytes that `stream` gives next. O(1) for
-    /// its zeroed memory.
-    fn new(stream: Stream<'a>, row: usize, height: usize) -> PassRows<'a> {
-        let held = (HELD / row).clamp(1, height);
+    /// The rows of `row` bytes that `stream` gives next. O(1) for its zeroed
+    /// memory.
+    fn new(stream: Stream<'a>, row: usize) -> PassRows<'a> {
         PassRows {
             stream,
-            row,
-            left: row * height,
-            buffer: vec![0; (1 + held) * row],
-            previous: held * row,
+            previous: vec![0; row - 1],
+            row: vec![0; row - 1],
         }
     }
 
@@ -444,19 +431,11 @@ impl<'a> PassRows<'a> {
     /// `distance` is [`Header::filter_distance`]. O(as for
     /// [`Stream::fill`]).
     fn next(&mut self, distance: usize, work: &mut Work) -> Result<&[u8], Error> {
-        if self.previous + self.row == self.buffer.len() {
-            self.buffer.copy_within(self.previous.., 0);
-            self.previous = 0;
-            self.buffer.truncate(self.row + self.left);
-            let rows = &mut self.buffer[self.row..];
-            self.left -= rows.len();
-            self.stream.fill(rows, work)?;
-        }
-        let (previous, rows) = self.buffer[self.previous..].split_at_mut(self.row);
-        let (filter, row) = rows[..self.row].split_first_mut().unwrap();
-        unfilter(*filter, row, &previous[1..], distance)?;
-        self.previous += self.row;
-        Ok(row)
+        let filtered = self.stream.next(1 + self.row.len(), work)?;
+        std::mem::swap(&mut self.previous, &mut self.row);
+        self.row.copy_from_slice(&filtered[1..]);
+        unfilter(filtered[0], &mut self.row, &self.previous, distance)?;
+        Ok(&self.row)
     }
 }
 

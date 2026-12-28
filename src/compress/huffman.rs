@@ -19,7 +19,7 @@ const MAX_SYMBOLS: usize = 704;
 /// Ends a list of symbols.
 const END: u16 = u16::MAX;
 
-const LINK: u32 = 1 << 24;
+const SECONDARY: u32 = 1 << 24;
 const INVALID: u32 = 1 << 25;
 
 #[derive(Clone)]
@@ -103,7 +103,7 @@ impl Table {
                             depth += 1;
                         }
                         self.entries[at & ((1 << root) - 1)] =
-                            LINK | (depth - root) << 16 | start as u32;
+                            SECONDARY | (depth - root) << 16 | start as u32;
                     }
                     at = start + index;
                 }
@@ -136,7 +136,7 @@ impl Table {
     #[inline]
     fn lookup(&self, bits: u64) -> (Option<u16>, u32) {
         let mut entry = self.entries[(bits as u32 & ((1 << self.root) - 1)) as usize];
-        if entry & LINK != 0 {
+        if entry & SECONDARY != 0 {
             let width = entry >> 16 & 0x1f;
             let index = (bits >> self.root) as u32 & ((1 << width) - 1);
             entry = self.entries[((entry & 0xffff) + index) as usize];
@@ -160,6 +160,160 @@ impl Table {
         let (symbol, length) = self.lookup(reader.peek(at));
         (at + length <= reader.count()).then_some((symbol, length))
     }
+}
+
+/// The symbols of a code by its lengths, those of a length in ascending
+/// order: `N` is 16 more than the symbols there may be.
+pub(super) struct Lists<const N: usize> {
+    /// The symbol after each one of the same length, and from `N − 16` on the
+    /// first of each length; [`END`] for a symbol without a code.
+    next: [u16; N],
+    /// The last symbol of each length, or its place in `next` without one.
+    last: [u16; MAX_LENGTH + 1],
+}
+
+/// The bit of a table entry that reads as no symbol with a value, its sign:
+/// a [`LINK`], bits that no code has, or what the format marks with it.
+pub(super) const SPECIAL: u32 = 1 << 31;
+
+/// The bits of an entry that leads to the entries of longer codes: how many
+/// bits after the root's tell those apart, from bit 8, and where they start,
+/// from bit 16.
+const LINK: u32 = SPECIAL | 1 << 30;
+
+/// The numbers below 2¹¹ with their bits in reverse.
+static REVERSED: [u16; 1 << 11] = {
+    let mut reversed = [0; 1 << 11];
+    let mut i = 0;
+    while i < reversed.len() {
+        reversed[i] = (i as u16).reverse_bits() >> 5;
+        i += 1;
+    }
+    reversed
+};
+
+impl<const N: usize> Lists<N> {
+    pub(super) fn new() -> Self {
+        Lists {
+            next: [END; N],
+            last: std::array::from_fn(|length| (N - 16 + length) as u16),
+        }
+    }
+
+    /// Adds `symbol`, above those there of the same `length`, 1 to 15. O(1).
+    #[inline(always)]
+    pub(super) fn push(&mut self, symbol: usize, length: usize) {
+        let last = std::mem::replace(&mut self.last[length & 15], symbol as u16);
+        self.next[usize::from(last)] = symbol as u16;
+    }
+
+    /// Whether `symbol` has a code. O(1).
+    pub(super) fn has(&self, symbol: u16) -> bool {
+        self.next[usize::from(symbol)] != END || self.last.contains(&symbol)
+    }
+
+    /// Fills `table` for [`find`] with a root of `root` bits, 4 to 11. Codes
+    /// are RFC 1951's (3.2.2): in the order of their lengths, and of their
+    /// symbols within a length, each the one before it plus one, with zeros
+    /// appended to reach its length. An entry is `entry` of its symbol, plus
+    /// its code's length in the lowest byte and again in the second. The
+    /// entries for longer codes follow the 2^`root` of the root, up to
+    /// 2^(15 − `root`) for each 16 − `root` symbols; the table has room for
+    /// them. Bits that no code has find [`SPECIAL`], unless the code is
+    /// incomplete with codes longer than the root.
+    ///
+    /// The root starts as two entries and doubles for each further bit of its
+    /// index: a copy of itself answers for that bit set, which no shorter
+    /// code reads. So each code is written once. O(s + e) for s symbols and e
+    /// entries.
+    #[inline(always)]
+    pub(super) fn build(
+        &self,
+        table: &mut [u32],
+        root: usize,
+        entry: impl Fn(usize) -> u32,
+    ) -> Result<Fill, Oversubscribed> {
+        // The next code with zeros up to 15 bits, and what no code reaches.
+        let mut code = 0;
+        const FULL: usize = 1 << MAX_LENGTH;
+        let mut max = 0;
+        let mut size = 1;
+        table[0] = SPECIAL;
+        for length in 1..=root {
+            if code > 0 {
+                table.copy_within(..size, size);
+            } else {
+                table[size..2 * size].fill(SPECIAL);
+            }
+            size *= 2;
+            for symbol in self.symbols(length) {
+                let at = REVERSED[code >> 4 & 0x7ff];
+                table[usize::from(at)] = entry(symbol) + length as u32 * 0x101;
+                code += FULL >> length;
+                max = length;
+            }
+            if code > FULL {
+                return Err(Oversubscribed);
+            }
+        }
+        // The entries being filled for the codes that share their first bits,
+        // and how many bits tell them apart.
+        let (mut start, mut end, mut width) = (0, size, 0);
+        for length in root + 1..=MAX_LENGTH {
+            for symbol in self.symbols(length) {
+                if code >= FULL {
+                    return Err(Oversubscribed);
+                }
+                let after = (code & ((FULL >> root) - 1)) << (root - 4);
+                if after == 0 {
+                    (start, end, width) = (end, end + 1, 0);
+                }
+                if width < length - root {
+                    while width < length - root {
+                        table.copy_within(start..end, end);
+                        end += end - start;
+                        width += 1;
+                    }
+                    let first = usize::from(REVERSED[code >> 4]) & (size - 1);
+                    table[first] = LINK | (start << 16 | width << 8) as u32;
+                }
+                let at = start + usize::from(REVERSED[after]);
+                table[at] = entry(symbol) + length as u32 * 0x101;
+                code += FULL >> length;
+                max = length;
+            }
+        }
+        Ok(if code == FULL {
+            Fill::Complete
+        } else {
+            Fill::Incomplete { max: max as u32 }
+        })
+    }
+
+    /// The symbols of `length`, ascending. O(1), and O(1) for each.
+    #[inline(always)]
+    fn symbols(&self, length: usize) -> impl Iterator<Item = usize> {
+        let last = self.last[length & 15];
+        let mut at = (N - 16 + length) as u16;
+        std::iter::from_fn(move || {
+            (at != last).then(|| {
+                at = self.next[usize::from(at)];
+                at.into()
+            })
+        })
+    }
+}
+
+/// The entry of the code `bits` start with, in a table that [`Lists::build`]
+/// filled with a root of `root` bits. O(1).
+#[inline(always)]
+pub(super) fn find(table: &[u32], root: usize, bits: u64) -> u32 {
+    let entry = table[bits as usize & ((1 << root) - 1)];
+    if entry & LINK != LINK {
+        return entry;
+    }
+    let after = (bits >> root) as u32 & ((1 << (entry >> 8 & 15)) - 1);
+    table[((entry >> 16 & 0x3fff) + after) as usize]
 }
 
 /// Lengths of at most `limit` bits for the codes of symbols that occur

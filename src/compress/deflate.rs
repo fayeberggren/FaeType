@@ -310,10 +310,11 @@ mod tests {
         for data in samples() {
             let stream = to_zlib(&data);
             let mut read = vec![0; data.len() + 1];
-            let progress = Inflate::zlib(Limits::font(stream.len())).decompress(&stream, &mut read);
-            let progress = progress.unwrap();
-            assert!(progress.done && progress.consumed == stream.len());
-            assert!(read[..progress.produced] == data, "{} bytes", data.len());
+            let pieces = [&stream[..]];
+            let mut inflate = Inflate::zlib(&pieces, Limits::font(stream.len()).work);
+            let end = inflate.decompress(&mut read, 0).unwrap();
+            assert!(inflate.done());
+            assert!(read[..end] == data, "{} bytes", data.len());
             assert!(stream.len() <= data.len() * 1005 / 1000 + 50);
         }
     }

@@ -178,14 +178,59 @@ fn fuzz(name: &str, seeds: &[Vec<u8>], check: impl Fn(&[u8], &mut Random)) -> Ve
     failures
 }
 
+/// [`Inflate::zlib`] or [`Inflate::gzip`].
+type New = for<'a> fn(&'a [&'a [u8]], u64) -> Inflate<'a>;
+
+/// Inflates `input` cut into pieces chosen by `random`, or whole without one,
+/// up to the output limit. O(input + output + calls).
+fn inflate(new: New, input: &[u8], mut random: Option<&mut Random>) -> Outcome {
+    let mut pieces = Vec::new();
+    let mut rest = input;
+    while !rest.is_empty() {
+        let length = match random.as_deref_mut() {
+            Some(random) => random.below(64).min(rest.len()),
+            None => rest.len(),
+        };
+        let (piece, after) = rest.split_at(length);
+        pieces.push(piece);
+        rest = after;
+    }
+    let mut decoder = new(&pieces, LIMITS.work);
+    let mut output = vec![0; LIMITS.output as usize];
+    let mut end = 0;
+    while end < output.len() && !decoder.done() {
+        let room = match random.as_deref_mut() {
+            Some(random) => 1 + random.below(4096),
+            None => output.len(),
+        };
+        let room = output.len().min(end + room);
+        end = decoder.decompress(&mut output[..room], end)?;
+        assert!(end == room || decoder.done(), "output left");
+    }
+    output.truncate(end);
+    Ok((output, decoder.done()))
+}
+
+/// The inflater must decode alike whole and in pieces. O(input + output +
+/// calls).
+fn check_inflate(new: New, input: &[u8], random: &mut Random) {
+    check_alike(inflate(new, input, None), inflate(new, input, Some(random)));
+}
+
 /// A streaming decoder's `decompress`.
 type Decompress = Box<dyn FnMut(&[u8], &mut [u8]) -> Result<Progress, Error>>;
 
 /// A streaming decoder must decode alike whole and in pieces. O(input +
 /// output + calls).
 fn check_stream(input: &[u8], random: &mut Random, new: impl Fn() -> Decompress) {
-    let whole = stream(new(), input, None);
-    let pieces = stream(new(), input, Some(random));
+    check_alike(
+        stream(new(), input, None),
+        stream(new(), input, Some(random)),
+    );
+}
+
+/// Both outcomes are the same, or errors. O(output).
+fn check_alike(whole: Outcome, pieces: Outcome) {
     match (&whole, &pieces) {
         (Ok(a), Ok(b)) if a == b => {}
         (Err(_), Err(_)) => {}
@@ -254,16 +299,13 @@ const MAX_SOURCE: usize = 4 << 10;
 /// What the encoders write of `input` decodes to it. O(input).
 fn check_encoders(input: &[u8]) {
     let input = &input[..input.len().min(MAX_SOURCE)];
-    let (mut zlib, mut brotli) = (Inflate::zlib(LIMITS), Brotli::new(LIMITS));
-    let decoders: [(Decompress, Vec<u8>); 2] = [
-        (Box::new(move |i, o| zlib.decompress(i, o)), to_zlib(input)),
-        (
-            Box::new(move |i, o| brotli.decompress(i, o)),
-            to_brotli(input),
-        ),
+    let mut brotli = Brotli::new(LIMITS);
+    let decoded = [
+        inflate(|p, w| Inflate::zlib(p, w), &to_zlib(input), None),
+        stream(|i, o| brotli.decompress(i, o), &to_brotli(input), None),
     ];
-    for (decompress, written) in decoders {
-        let (output, done) = stream(decompress, &written, None).unwrap();
+    for decoded in decoded {
+        let (output, done) = decoded.unwrap();
         assert!(done && output == input);
     }
 }
@@ -285,10 +327,7 @@ fn main() -> ExitCode {
     match gzip {
         Some(seeds) if !seeds.is_empty() => {
             failures.extend(fuzz("gzip", &seeds, |input, random| {
-                check_stream(input, random, || {
-                    let mut decoder = Inflate::gzip(LIMITS);
-                    Box::new(move |i, o| decoder.decompress(i, o))
-                })
+                check_inflate(|p, w| Inflate::gzip(p, w), input, random)
             }));
             runs += 1;
         }
@@ -305,10 +344,7 @@ fn main() -> ExitCode {
                 .filter(|s| !s.is_empty())
                 .collect();
             failures.extend(fuzz("zlib", &streams, |input, random| {
-                check_stream(input, random, || {
-                    let mut decoder = Inflate::zlib(LIMITS);
-                    Box::new(move |i, o| decoder.decompress(i, o))
-                })
+                check_inflate(|p, w| Inflate::zlib(p, w), input, random)
             }));
             // Half the iterations repair the CRCs their mutations break.
             failures.extend(fuzz("png", &seeds, |input, random| {
