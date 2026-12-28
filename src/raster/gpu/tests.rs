@@ -17,10 +17,10 @@ use crate::face::{Face, FaceInstance, Scratch};
 use crate::fit::{Mode, Reference};
 use crate::flatten::Polygons;
 use crate::raster::tests::{bowl, circle, figure, polygon, star, together};
-use crate::raster::{Figure, FillRule, Raster, Walk, reference};
+use crate::raster::{Figure, FillRule, MAX_EXTENT, Raster, Walk, cells, reference};
 use crate::shader::interpret::{Module, Random};
 use crate::shader::tests::validates;
-use crate::strips::Tiling;
+use crate::strips::{TILE, Tiling};
 use crate::test_common::number;
 use crate::test_data::not_run;
 
@@ -73,6 +73,7 @@ fn emits_coverage_kernels_that_spirv_val_accepts() {
     ] {
         let words = kernel.spirv();
         validates(name, &words);
+        eprintln!("{name}: {} SPIR-V words", number(words.len()));
         assert_eq!(words, kernel.spirv());
     }
 }
@@ -272,6 +273,17 @@ fn modules() -> &'static [Module; 2] {
 /// the instructions run. O(i + w) for i instructions run and w scratch
 /// words per dispatch.
 fn on_the_gpu(batch: &RasterBatch, random: &mut Random) -> (Vec<Vec<u8>>, u64) {
+    dispatch_on_gpu(batch, random, true)
+}
+
+/// Runs `batch` through the SPIR-V interpreter, enforcing
+/// [`MAX_DEVICE_GROUPS`] when `limit_groups` is true. O(i + w) for i
+/// instructions run and w scratch words per dispatch.
+fn dispatch_on_gpu(
+    batch: &RasterBatch,
+    random: &mut Random,
+    limit_groups: bool,
+) -> (Vec<Vec<u8>>, u64) {
     let [accumulate, resolve] = modules();
     let mut input = Vec::new();
     let tables = batch.words(&mut input);
@@ -287,7 +299,7 @@ fn on_the_gpu(batch: &RasterBatch, random: &mut Random) -> (Vec<Vec<u8>>, u64) {
         ] {
             for dispatch in dispatches {
                 assert!(
-                    dispatch.groups <= MAX_DEVICE_GROUPS,
+                    !limit_groups || dispatch.groups <= MAX_DEVICE_GROUPS,
                     "a dispatch of {} workgroups passes {MAX_DEVICE_GROUPS}",
                     dispatch.groups
                 );
@@ -497,8 +509,17 @@ fn shapes() -> RasterBatch {
 
 #[test]
 fn matches_the_reference_on_strips_from_their_gap_windings() {
-    let jobs = strips(&mut matches_the_reference);
-    eprintln!("gpu strips: {} jobs", number(jobs));
+    let mut ran = 0;
+    let jobs = strips(&mut |batch, seed| {
+        let n = matches_the_reference(batch, seed);
+        ran += n;
+        n
+    });
+    eprintln!(
+        "gpu strips: {} jobs, {} instructions",
+        number(jobs),
+        number(ran)
+    );
 }
 
 /// Calls `check` on a batch of a ring, a bowl, and the union of a star and two
@@ -671,10 +692,20 @@ fn matches_the_reference_on_the_bundled_faces_glyphs() {
 /// and 26,5 px, and prints the jobs after `label`. O(g × p) for g glyphs
 /// of p pixels each, besides `check`.
 fn bundled_glyphs(label: &str, check: Check) {
+    let mut ran = 0;
     for face in crate::test_fonts::bundled() {
-        let jobs = glyphs(face, &[11.0, 26.5], 1, &mut *check);
+        let jobs = glyphs(face, &[11.0, 26.5], 1, &mut |batch, seed| {
+            let n = check(batch, seed);
+            ran += n;
+            n
+        });
         assert!(jobs > 100);
-        eprintln!("{label} bundled glyphs: {} jobs", number(jobs));
+        eprintln!(
+            "{label} bundled glyphs: {} jobs, {} instructions",
+            number(jobs),
+            number(ran)
+        );
+        ran = 0;
     }
 }
 
@@ -706,12 +737,534 @@ fn test_data_glyphs(label: &str, check: Check) {
             continue;
         };
         let face = Arc::new(Face::parse(bytes.into(), 0).expect("the font parses"));
-        let jobs = glyphs(face.clone(), &[18.0, 41.0], every, &mut *check);
-        let strips = glyphs(face, &[300.0], every * 16, &mut *check);
+        let mut ran = 0;
+        let mut counted = |batch: &RasterBatch, seed: u64| {
+            let n = check(batch, seed);
+            ran += n;
+            n
+        };
+        let jobs = glyphs(face.clone(), &[18.0, 41.0], every, &mut counted);
+        let strips = glyphs(face, &[300.0], every * 16, &mut counted);
         eprintln!(
-            "{label} glyphs: {path}: {} jobs, {} at 300 px",
+            "{label} glyphs: {path}: {} jobs, {} at 300 px, {} instructions",
             number(jobs),
-            number(strips)
+            number(strips),
+            number(ran)
         );
     }
+}
+
+/// The CPU coverage of `figure`, rows `width` bytes apart. O(as for
+/// [`Figure::draw`]).
+fn figure_drawn(figure: &Figure) -> Vec<u8> {
+    let Raster { width, height, .. } = figure.raster();
+    let mut out = vec![0; (width * height) as usize];
+    figure.draw(&mut cells::Rasterizer::default(), &mut out, width as usize);
+    out
+}
+
+/// Puts together the `width` × `height` image of `tiling` from its solid
+/// `spans` and the GPU coverage of its strips, starting at `jobs[first]`.
+/// O(w × h + s) for `width` × `height` pixels and s strips and spans.
+fn strips_image(
+    tiling: &Tiling,
+    [width, height]: [u32; 2],
+    jobs: &[Vec<u8>],
+    first: usize,
+) -> Vec<u8> {
+    let (w, h, tile) = (width as usize, height as usize, TILE as usize);
+    let mut out = vec![0; w * h];
+    for span in &tiling.spans {
+        let y0 = span.row as usize * tile;
+        let x0 = span.column as usize * tile;
+        let y1 = (y0 + tile).min(h);
+        let x1 = (x0 + span.tiles as usize * tile).min(w);
+        for row in y0..y1 {
+            out[row * w + x0..row * w + x1].fill(255);
+        }
+    }
+    for (i, strip) in tiling.strips.iter().enumerate() {
+        let job_w = strip.tiles as usize * tile;
+        let pixels = &jobs[first + i];
+        let y0 = strip.row as usize * tile;
+        let x0 = strip.column as usize * tile;
+        let rows = tile.min(h.saturating_sub(y0));
+        let cols = job_w.min(w.saturating_sub(x0));
+        for row in 0..rows {
+            let src = row * job_w;
+            let dst = (y0 + row) * w + x0;
+            out[dst..dst + cols].copy_from_slice(&pixels[src..src + cols]);
+        }
+    }
+    out
+}
+
+/// A `Path` built from integer-unit `contours`. O(p) for p points.
+fn path_from_units(contours: &Polygons) -> crate::raster::Path {
+    let contours: Vec<Vec<[f32; 2]>> = contours
+        .contours()
+        .map(|c| {
+            c.iter()
+                .map(|&[x, y]| [x as f32 / UNIT as f32, y as f32 / UNIT as f32])
+                .collect()
+        })
+        .collect();
+    crate::raster::Path::new(&contours, false)
+}
+
+#[test]
+fn matches_the_reference_with_points_and_walks_in_one_sequence() {
+    let mut batch = RasterBatch::default();
+    let mut tiling = Tiling::default();
+    let mut united = Figure::default();
+    let c = figure(&circle(20.0, 20.0, 14.5, 48, true), [40, 40]);
+    batch.push(&c).expect("suits gpu");
+    let disk = circle(80.0, 80.0, 72.0, 96, true);
+    assert!(tiling.build(&figure(&disk, [160, 160])));
+    assert!(tiling.strips.iter().any(|s| s.winding != 0));
+    for strip in &tiling.strips {
+        batch.push_strip(&tiling, strip);
+    }
+    unite(&mut united, &star(24.0, 24.5, 22.0), [48, 48]);
+    batch.push(&united).expect("suits gpu");
+    assert_eq!(batch.sequences.len(), 1);
+    assert!(!batch.points.is_empty() && !batch.walks.is_empty());
+    let ran = matches_the_reference(&batch, 17);
+    eprintln!(
+        "gpu mixed sequence: {} jobs, {} instructions",
+        number(batch.jobs.len()),
+        number(ran)
+    );
+}
+
+#[test]
+fn matches_cpu_figure_draw_end_to_end() {
+    let mut ran = 0;
+    let mut jobs = 0;
+    let check_batch = |batch: &RasterBatch,
+                       direct_jobs: &[(usize, Vec<u8>)],
+                       strip_expected: &[(Tiling, [u32; 2], usize, Vec<u8>)],
+                       seed: u64| {
+        if batch.is_empty() {
+            return 0;
+        }
+        let (got, n) = on_the_gpu(batch, &mut Random(seed));
+        assert!(n <= MAX_INSTRUCTIONS);
+        same_coverage(batch, &got, &expected_coverage(batch), "the kernels");
+        for (job, expected) in direct_jobs {
+            assert_eq!(
+                &got[*job], expected,
+                "direct job {job} differs from Figure::draw"
+            );
+        }
+        for (t, size, first, expected) in strip_expected {
+            let image = strips_image(t, *size, &got, *first);
+            assert_eq!(
+                &image, expected,
+                "strip image from job {first} differs from Figure::draw"
+            );
+        }
+        n
+    };
+
+    let mut batch = RasterBatch::default();
+    let mut direct_expected = Vec::new();
+    let mut strip_expected = Vec::new();
+
+    // Direct atlas-sized figures (including a united overlapping pair and star).
+    let mut united_star = Figure::default();
+    unite(&mut united_star, &star(24.0, 24.5, 22.0), [48, 48]);
+    let mut united_pair = Figure::default();
+    let pair = together(&[
+        circle(18.0, 20.0, 14.0, 48, true),
+        circle(30.0, 20.3, 14.0, 48, true),
+    ]);
+    unite(&mut united_pair, &pair, [48, 48]);
+    let direct_figures = [
+        figure(&circle(16.25, 15.7, 12.4, 48, true), [32, 32]),
+        figure(&bowl(30.0, 10.0, 12.0, 25.5, 48), [60, 40]),
+        figure(&polygon(&[[0, 0], [768, 256], [768, 0]]), [3, 1]),
+        united_star,
+        united_pair,
+    ];
+    for fig in &direct_figures {
+        let index = batch.push(fig).expect("suits gpu");
+        direct_expected.push((index, figure_drawn(fig)));
+    }
+
+    // Strip-sized figures reconstructed with `Tiling::spans`.
+    let ring = together(&[
+        circle(150.0, 140.0, 130.0, 180, true),
+        circle(150.0, 140.0, 100.5, 140, false),
+    ]);
+    let mut united_cross = Figure::default();
+    let crossing = together(&[
+        star(120.0, 120.0, 105.0),
+        circle(90.0, 140.0, 65.5, 96, true),
+    ]);
+    unite(&mut united_cross, &crossing, [240, 240]);
+    for fig in [
+        figure(&ring, [300, 280]),
+        figure(&bowl(120.0, 20.0, 45.0, 110.5, 120), [240, 140]),
+        united_cross,
+    ] {
+        let mut t = Tiling::default();
+        assert!(t.build(&fig));
+        let first = batch.jobs.len();
+        for strip in &t.strips {
+            batch.push_strip(&t, strip);
+        }
+        let Raster { width, height, .. } = fig.raster();
+        strip_expected.push((t, [width, height], first, figure_drawn(&fig)));
+    }
+    jobs += batch.jobs.len();
+    ran += check_batch(&batch, &direct_expected, &strip_expected, 31);
+
+    // Sample bundled glyphs at both atlas size (18 px) and strip size (300 px),
+    // flushing regularly so every dispatch stays within `MAX_DEVICE_GROUPS`.
+    let mut scratch = Scratch::default();
+    for (face_i, face) in crate::test_fonts::bundled().into_iter().enumerate() {
+        let instance = FaceInstance::new(face.clone(), &[]);
+        batch.clear();
+        direct_expected.clear();
+        strip_expected.clear();
+        for glyph in (0..face.glyph_count).step_by(7) {
+            let phase = [f32::from(glyph % 4) / 4.0, f32::from(glyph % 3) / 4.0];
+            let Some(raster) = instance.raster(glyph, 18.0, phase, Mode::None, &mut scratch) else {
+                continue;
+            };
+            if raster.width <= MAX_ENTRY && raster.height <= MAX_ENTRY {
+                if let Some(index) = batch.push(scratch.figure()) {
+                    direct_expected.push((index, figure_drawn(scratch.figure())));
+                }
+            }
+        }
+        jobs += batch.jobs.len();
+        ran += check_batch(
+            &batch,
+            &direct_expected,
+            &strip_expected,
+            100 + face_i as u64,
+        );
+
+        batch.clear();
+        direct_expected.clear();
+        strip_expected.clear();
+        for glyph in (0..face.glyph_count).step_by(29) {
+            let Some(raster) = instance.raster(glyph, 300.0, [0.25, 0.0], Mode::None, &mut scratch)
+            else {
+                continue;
+            };
+            let mut t = Tiling::default();
+            if t.build(scratch.figure()) {
+                let first = batch.jobs.len();
+                for strip in &t.strips {
+                    batch.push_strip(&t, strip);
+                }
+                strip_expected.push((
+                    t,
+                    [raster.width, raster.height],
+                    first,
+                    figure_drawn(scratch.figure()),
+                ));
+            }
+            if batch.jobs.len() >= 64 {
+                jobs += batch.jobs.len();
+                ran += check_batch(&batch, &direct_expected, &strip_expected, 200 + jobs as u64);
+                batch.clear();
+                strip_expected.clear();
+            }
+        }
+        jobs += batch.jobs.len();
+        ran += check_batch(
+            &batch,
+            &direct_expected,
+            &strip_expected,
+            300 + face_i as u64,
+        );
+    }
+    eprintln!(
+        "gpu end-to-end cpu==gpu: {} jobs, {} instructions",
+        number(jobs),
+        number(ran)
+    );
+}
+
+#[test]
+fn matches_cpu_and_reference_for_even_odd_paths() {
+    let square = |from: i32, to: i32| {
+        polygon(&[[from, from], [to, from], [to, to], [from, to]].map(|p| p.map(|v| v * UNIT)))
+    };
+    let mut batch = RasterBatch::default();
+    let mut fig = Figure::default();
+    let mut direct = Vec::new();
+    let mut stripped = Vec::new();
+
+    // Small EvenOdd paths via `push`.
+    let small = [
+        (together(&[square(0, 16), square(4, 12)]), 16.0),
+        (star(24.0, 24.5, 22.0), 48.0),
+        (
+            together(&[
+                circle(18.0, 20.0, 14.0, 48, true),
+                circle(30.0, 20.3, 14.0, 48, true),
+            ]),
+            48.0,
+        ),
+    ];
+    for (polygons, size) in small {
+        let path = path_from_units(&polygons);
+        assert!(
+            path.figure(FillRule::EvenOdd, 1.0, size, &mut fig)
+                .is_some()
+        );
+        assert!(!fig.shape().is_large());
+        let index = batch.push(&fig).expect("suits gpu");
+        direct.push((index, figure_drawn(&fig)));
+    }
+
+    // Large EvenOdd paths via `push_strip` + `Tiling::spans`.
+    let large = [
+        (together(&[square(0, 240), square(60, 180)]), 240.0),
+        (
+            together(&[
+                star(140.0, 140.0, 125.0),
+                circle(140.0, 140.0, 80.5, 120, true),
+            ]),
+            280.0,
+        ),
+    ];
+    for (polygons, size) in large {
+        let path = path_from_units(&polygons);
+        assert!(
+            path.figure(FillRule::EvenOdd, 1.0, size, &mut fig)
+                .is_some()
+        );
+        assert!(!fig.shape().is_large());
+        let mut t = Tiling::default();
+        assert!(t.build(&fig));
+        let first = batch.jobs.len();
+        for strip in &t.strips {
+            batch.push_strip(&t, strip);
+        }
+        let Raster { width, height, .. } = fig.raster();
+        stripped.push((t, [width, height], first, figure_drawn(&fig)));
+    }
+
+    let (got, ran) = on_the_gpu(&batch, &mut Random(37));
+    assert!(ran <= MAX_INSTRUCTIONS);
+    same_coverage(&batch, &got, &expected_coverage(&batch), "the kernels");
+    for (job, expected) in direct {
+        assert_eq!(
+            got[job], expected,
+            "even-odd job {job} differs from Figure::draw"
+        );
+    }
+    for (t, size, first, expected) in stripped {
+        let image = strips_image(&t, size, &got, first);
+        assert_eq!(
+            image, expected,
+            "even-odd strip from job {first} differs from Figure::draw"
+        );
+    }
+    eprintln!(
+        "gpu even-odd: {} jobs, {} instructions",
+        number(batch.jobs.len()),
+        number(ran)
+    );
+}
+
+#[test]
+fn matches_the_reference_on_edge_and_stress_cases() {
+    // 1. Zero-point jobs with non-zero winding (no accumulate dispatches).
+    let mut solid = RasterBatch::default();
+    let empty = Polygons::default();
+    let windings = [1, -1, -2, 3, 1 << 15, -(1 << 15)];
+    for winding in windings {
+        push(&mut solid, &empty, [7, 3], winding);
+    }
+    let mut words = Vec::new();
+    let tables = solid.words(&mut words);
+    let solid_plan = plan(&solid.sequences[0], tables);
+    assert_eq!(solid_plan.accumulate.count(), 0);
+    let (solid_got, mut ran) = on_the_gpu(&solid, &mut Random(41));
+    same_coverage(
+        &solid,
+        &solid_got,
+        &expected_coverage(&solid),
+        "the kernels",
+    );
+    for (i, &winding) in windings.iter().enumerate() {
+        let byte = ((reference::fill(winding.wrapping_mul(FULL), FillRule::NonZero) * 255
+            + FULL / 2)
+            / FULL) as u8;
+        assert_eq!(solid_got[i], vec![byte; 21], "solid winding {winding}");
+    }
+
+    // 2. Zero-width and zero-height jobs alongside normal jobs.
+    let mut mixed_empty = RasterBatch::default();
+    push(&mut mixed_empty, &empty, [0, 0], 0);
+    push(&mut mixed_empty, &empty, [0, 5], 2);
+    push(&mut mixed_empty, &empty, [5, 0], -1);
+    push(
+        &mut mixed_empty,
+        &circle(10.0, 10.0, 8.25, 32, true),
+        [20, 20],
+        0,
+    );
+    push(&mut mixed_empty, &empty, [0, 3], 0);
+    push(&mut mixed_empty, &empty, [12, 0], 0);
+    push(
+        &mut mixed_empty,
+        &bowl(15.0, 5.0, 4.0, 12.5, 24),
+        [30, 20],
+        0,
+    );
+    assert_eq!(mixed_empty.jobs.len(), 7);
+    for idx in [0, 1, 2, 4, 5] {
+        assert_eq!(coverage(&mixed_empty, idx), None);
+    }
+    for idx in [3, 6] {
+        assert!(coverage(&mixed_empty, idx).is_some());
+    }
+    ran += matches_the_reference(&mixed_empty, 43);
+
+    // 3. Narrow widths 1..=5 px (all four resolve byte-packing lanes).
+    let mut narrow = RasterBatch::default();
+    let mut narrow_expected = Vec::new();
+    for width in 1..=5u32 {
+        let w = width as i32 * UNIT;
+        let h = 7 * UNIT;
+        let tri = polygon(&[[0, 0], [w, h], [0, h]]);
+        let fig = figure(&tri, [width, 7]);
+        let idx = narrow.push(&fig).expect("suits gpu");
+        narrow_expected.push((idx, figure_drawn(&fig)));
+        push(&mut narrow, &tri, [width, 7], 1);
+    }
+    let (narrow_got, n) = on_the_gpu(&narrow, &mut Random(47));
+    ran += n;
+    same_coverage(
+        &narrow,
+        &narrow_got,
+        &expected_coverage(&narrow),
+        "the kernels",
+    );
+    for (idx, expected) in narrow_expected {
+        assert_eq!(
+            narrow_got[idx], expected,
+            "narrow job {idx} differs from Figure::draw"
+        );
+    }
+
+    // 4. Exact-edge and exact-corner lines in all four directions plus diagonals.
+    let mut edges = RasterBatch::default();
+    let mut edges_expected = Vec::new();
+    let (w, h) = (6 * UNIT, 5 * UNIT);
+    let mut edge_shapes = vec![
+        polygon(&[[0, 0], [w, 0], [w, h], [0, h]]),
+        polygon(&[[0, 0], [0, h], [w, h], [w, 0]]),
+        polygon(&[[0, 0], [w, h], [w, 0]]),
+        polygon(&[[w, h], [0, 0], [0, h]]),
+        polygon(&[[w, 0], [0, h], [0, 0]]),
+        polygon(&[[0, h], [w, 0], [w, h]]),
+    ];
+    let (sw, sh) = (4 * UNIT, 4 * UNIT);
+    edge_shapes.push(polygon(&[[0, 0], [sw, 0], [sw, sh], [0, sh]]));
+    edge_shapes.push(polygon(&[[sw, sh], [0, sh], [0, 0], [sw, 0]]));
+    for (i, poly) in edge_shapes.into_iter().enumerate() {
+        let size = if i < 6 { [6, 5] } else { [4, 4] };
+        let fig = figure(&poly, size);
+        let idx = edges.push(&fig).expect("suits gpu");
+        edges_expected.push((idx, figure_drawn(&fig)));
+    }
+    let (edges_got, n) = on_the_gpu(&edges, &mut Random(53));
+    ran += n;
+    same_coverage(
+        &edges,
+        &edges_got,
+        &expected_coverage(&edges),
+        "the kernels",
+    );
+    for (idx, expected) in edges_expected {
+        assert_eq!(
+            edges_got[idx], expected,
+            "exact-edge job {idx} differs from Figure::draw"
+        );
+    }
+
+    // 5. Leftward and steepest/shallowest MAX_EXTENT lines.
+    let mut extremes = RasterBatch::default();
+    let mut extremes_expected = Vec::new();
+    let extreme_cases = [
+        (
+            [1024, 1],
+            polygon(&[[MAX_EXTENT, 0], [0, UNIT], [MAX_EXTENT, UNIT]]),
+        ),
+        ([1024, 1], polygon(&[[MAX_EXTENT, UNIT], [0, 0], [0, UNIT]])),
+        (
+            [1024, 1],
+            polygon(&[[0, 0], [MAX_EXTENT, 1], [MAX_EXTENT, 0]]),
+        ),
+        ([1024, 1], polygon(&[[MAX_EXTENT, 0], [0, 1], [0, 0]])),
+        (
+            [1, 1024],
+            polygon(&[[0, 0], [1, MAX_EXTENT], [0, MAX_EXTENT]]),
+        ),
+        (
+            [1, 1024],
+            polygon(&[[1, 0], [0, MAX_EXTENT], [1, MAX_EXTENT]]),
+        ),
+    ];
+    for (size, poly) in extreme_cases {
+        let fig = figure(&poly, size);
+        let idx = extremes.push(&fig).expect("suits gpu");
+        extremes_expected.push((idx, figure_drawn(&fig)));
+    }
+    let (extremes_got, n) = on_the_gpu(&extremes, &mut Random(59));
+    ran += n;
+    same_coverage(
+        &extremes,
+        &extremes_got,
+        &expected_coverage(&extremes),
+        "the kernels",
+    );
+    for (idx, expected) in extremes_expected {
+        assert_eq!(
+            extremes_got[idx], expected,
+            "extreme job {idx} differs from Figure::draw"
+        );
+    }
+    eprintln!("gpu edge and stress: {} instructions", number(ran));
+}
+
+#[test]
+fn matches_cpu_and_reference_on_tall_wraparound_job() {
+    // At row 32.768, y * UNIT = 32.768 * 256 * 256 = 2³¹, so `pfull` and
+    // `qfull` wrap modulo 2³² in i32. Resolve needs 625 workgroups (> 128),
+    // so this runs through the interpreter only.
+    const HEIGHT: u32 = 40_000;
+    assert!(RasterBatch::fits(1, HEIGHT));
+    assert!(RasterBatch::fits(2, HEIGHT));
+    let mut batch = RasterBatch::default();
+    let full_height = HEIGHT as i32 * UNIT;
+    let tall_diag = figure(
+        &polygon(&[[0, 0], [UNIT, full_height], [UNIT, 0]]),
+        [1, HEIGHT],
+    );
+    let wrap_row = 32_767 * UNIT;
+    let wrap_end = 32_769 * UNIT;
+    let col_wrap = figure(
+        &polygon(&[[100, wrap_row], [400, wrap_end], [2 * UNIT, wrap_row]]),
+        [2, HEIGHT],
+    );
+    let j0 = batch.push(&tall_diag).expect("suits gpu");
+    let j1 = batch.push(&col_wrap).expect("suits gpu");
+    let (got, ran) = dispatch_on_gpu(&batch, &mut Random(23), false);
+    same_coverage(&batch, &got, &expected_coverage(&batch), "the kernels");
+    assert_eq!(got[j0], figure_drawn(&tall_diag));
+    assert_eq!(got[j1], figure_drawn(&col_wrap));
+    eprintln!(
+        "gpu tall wraparound (interpreter only): {} instructions",
+        number(ran)
+    );
 }
