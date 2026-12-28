@@ -3462,3 +3462,25 @@ fn a_picture_of_one_colour_is_its_coverage_and_that_colour() {
         assert_eq!(image.pixels, pixels, "{body}");
     }
 }
+
+#[test]
+fn non_scaling_pattern_stroke_keeps_its_tiles() {
+    let svg = doc(r#"<defs>
+        <pattern id="p" width="4" height="4" patternUnits="userSpaceOnUse">
+            <rect width="4" height="4" fill="red"/>
+        </pattern>
+    </defs>
+    <g id="glyph1" transform="scale(4)">
+        <line x1="1" y1="2" x2="4" y2="2" stroke="url(#p)" stroke-width="6"
+              vector-effect="non-scaling-stroke"/>
+    </g>"#);
+    let picture = draw(&svg, 20, 20);
+    assert_eq!(at(&picture, 10, 8), [255, 0, 0, 255]);
+    // With no prior area (as for a glyph), non-scaling stroke keeps area None.
+    let document = SvgDocument::parse_as(svg.as_bytes(), &Limits::DEFAULT, true).unwrap();
+    let (glyph, ..) = document
+        .render_element(1, 20.0, Vec::new(), [0.0; 4], &crate::paint::IDENTITY)
+        .unwrap()
+        .unwrap();
+    assert!(glyph.pixels.chunks_exact(4).any(|p| p == [255, 0, 0, 255]));
+}

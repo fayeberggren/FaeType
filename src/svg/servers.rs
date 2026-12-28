@@ -109,18 +109,22 @@ impl Compiler<'_> {
                     Some((node, Kind::Pattern(_))) => {
                         // Its tiles draw where the shape does alone.
                         let area = self.area;
-                        self.area = bbox.map(|[x0, y0, x1, y1]| {
+                        if reach.is_finite()
+                            && let Some([x0, y0, x1, y1]) = bbox
+                        {
                             let painted = [x0 - reach, y0 - reach, x1 + reach, y1 + reach];
                             let [x0, y0, x1, y1] = map_rect(painted, &state.transform);
-                            let [left, top, right, bottom] =
-                                area.unwrap_or([f64::MIN, f64::MIN, f64::MAX, f64::MAX]);
-                            [
-                                x0.floor().max(left),
-                                y0.floor().max(top),
-                                x1.ceil().min(right),
-                                y1.ceil().min(bottom),
-                            ]
-                        });
+                            if [x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+                                let [left, top, right, bottom] =
+                                    area.unwrap_or([f64::MIN, f64::MIN, f64::MAX, f64::MAX]);
+                                self.area = Some([
+                                    x0.floor().max(left),
+                                    y0.floor().max(top),
+                                    x1.ceil().min(right),
+                                    y1.ceil().min(bottom),
+                                ]);
+                            }
+                        }
                         let server = self.pattern(node, opacity, bbox, state);
                         self.area = area;
                         server?
