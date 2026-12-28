@@ -77,8 +77,9 @@ const SENTENCE: &str = "
 ";
 
 /// UAX #14, section 6, with LB1 as the names AL, CM, and NS, LB10 as AL and
-/// EastAsian, and the rules of CSS Text 3's `line-break: normal`. A name is a
-/// Line_Break value.
+/// EastAsian, the rules of CSS Text 3's `line-break: normal`, and no break
+/// between a Thai or Lao letter and its repetition sign across spaces. A name
+/// is a Line_Break value.
 const LINE: &str = "
     CM     = (lb=CM | [lb=SA & gc=Mn] | [lb=SA & gc=Mc])
     AL     = (lb=AL | lb=AI | lb=SG | lb=XX | lb=SA | CM | ZWJ)
@@ -109,6 +110,7 @@ const LINE: &str = "
     LB15d  × IS
     LB16   (CL | CP) SP* × NS
     LB17   B2 SP* × B2
+    REPEAT ([sc=Thai & lb=SA - CM] | [sc=Lao & lb=SA - CM]) SP* × ('ๆ' | 'ໆ')
     LB18   SP ÷
     LB19   × [QU - gc=Pi]
     LB19   [QU - gc=Pf] ×
@@ -268,11 +270,14 @@ pub(super) const END: u8 = {END};
             column(columns, property)?,
             &names,
         )?;
-        let mut keys = vec![0 as Set; CODE_POINTS];
+        let mut keys = vec![Set::default(); CODE_POINTS];
         for (bit, name) in names.iter().enumerate() {
             let members = members(ucd, columns, property, name)?;
+            let flag = Set::bit(bit);
             for (key, member) in keys.iter_mut().zip(members) {
-                *key |= Set::from(member) << bit;
+                if member {
+                    key.insert(flag);
+                }
             }
         }
         let (kind_of, kinds) = number(keys);

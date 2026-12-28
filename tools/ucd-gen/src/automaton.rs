@@ -29,9 +29,59 @@ pub const MARK: u16 = 32;
 /// The bits of the answers, of which `segment::GRAPHEME` has the one between.
 pub const ANSWERS: u32 = 6;
 
-/// A set of symbols, a bit for each. The symbols are kinds of character,
-/// then the text's end and its start.
-pub type Set = u128;
+/// A set of up to 256 symbols, a bit for each. The symbols are kinds of
+/// character, then the text's end and its start.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Set(pub [u128; 2]);
+
+impl Set {
+    pub const BITS: usize = 256;
+
+    /// The singleton set `{bit}`. O(1).
+    pub fn bit(bit: usize) -> Set {
+        let mut words = [0; 2];
+        words[bit / 128] = 1u128 << (bit % 128);
+        Set(words)
+    }
+
+    /// Every symbol below `count`. O(1).
+    pub fn below(count: usize) -> Set {
+        let lo = if count >= 128 {
+            u128::MAX
+        } else {
+            (1 << count) - 1
+        };
+        let hi = match count.saturating_sub(128) {
+            0 => 0,
+            128 => u128::MAX,
+            n => (1 << n) - 1,
+        };
+        Set([lo, hi])
+    }
+
+    /// Whether `self` holds `bit`. O(1).
+    pub fn contains(self, bit: usize) -> bool {
+        self.0[bit / 128] >> (bit % 128) & 1 != 0
+    }
+
+    /// Whether `self` and `other` share a symbol. O(1).
+    pub fn meets(self, other: Set) -> bool {
+        (self.0[0] & other.0[0]) | (self.0[1] & other.0[1]) != 0
+    }
+
+    /// Adds every symbol of `other`. O(1).
+    pub fn insert(&mut self, other: Set) {
+        self.0[0] |= other.0[0];
+        self.0[1] |= other.0[1];
+    }
+
+    /// Keeps only the symbols in `other` (or outside it when `without`). O(1).
+    pub fn intersect(&mut self, other: Set, without: bool) {
+        let mask = |word: u128| if without { !word } else { word };
+        self.0[0] &= mask(other.0[0]);
+        self.0[1] &= mask(other.0[1]);
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Item {
@@ -86,7 +136,7 @@ pub fn names(rules: &str) -> Result<Vec<&str>, String> {
             names.push(token);
         }
     }
-    if names.len() > Set::BITS as usize {
+    if names.len() > Set::BITS {
         return Err(format!("{} names", names.len()));
     }
     Ok(names)
@@ -161,7 +211,7 @@ impl Parser<'_, '_> {
         while self.tokens.next_if_eq(&"|").is_some() {
             let way = self.sequence()?;
             match (ways.last_mut().map(|last| &mut last[..]), &way[..]) {
-                (Some([Item::One(set)]), [Item::One(other)]) => *set |= other,
+                (Some([Item::One(set)]), [Item::One(other)]) => set.insert(*other),
                 _ => ways.push(way),
             }
         }
@@ -180,7 +230,7 @@ impl Parser<'_, '_> {
                 "&" => without = false,
                 name => {
                     let named = self.set(name)?;
-                    set &= if without { !named } else { named };
+                    set.intersect(named, without);
                 }
             }
         }
@@ -216,7 +266,7 @@ pub fn follow(sequence: &[Item], symbol: Set, ways: &mut BTreeSet<Sequence>) {
     };
     let (parts, then) = match first {
         Item::One(set) => {
-            if set & symbol != 0 {
+            if set.meets(symbol) {
                 ways.insert(rest.to_vec());
             }
             return;
@@ -261,7 +311,7 @@ impl Rules {
     fn parse<'a>(text: &'a str, mut names: Names<'a>, end: Set) -> Result<Rules, String> {
         let mut parsed = Rules {
             rules: Vec::new(),
-            marks: (usize::MAX, 0),
+            marks: (usize::MAX, Set::default()),
             end,
         };
         for (name, tokens) in lines(text) {
@@ -330,7 +380,7 @@ impl Rules {
         let (at, marks) = self.marks;
         let ended = state.before.iter().filter(|(_, side)| done(side));
         let mut ended: BTreeSet<usize> = ended.map(|&(rule, _)| rule).collect();
-        let unseen = symbol & marks != 0 && ended.contains(&at);
+        let unseen = symbol.meets(marks) && ended.contains(&at);
         if !unseen {
             ended.remove(&at);
         }
@@ -390,24 +440,32 @@ impl Rules {
 /// states before equal ones are merged and k kinds.
 pub fn compile(rules: &str, kinds: &[Set]) -> Result<Vec<Vec<u16>>, String> {
     let symbols = kinds.len();
-    if symbols + 2 > Set::BITS as usize {
+    if symbols + 2 > Set::BITS {
         return Err(format!("{symbols} kinds of character"));
     }
     let mut sets = Names::new();
     for (bit, name) in names(rules)?.into_iter().enumerate() {
-        let of = kinds.iter().enumerate();
-        let set = of.map(|(kind, names)| (names >> bit & 1) << kind).sum();
+        let mut set = Set::default();
+        for (kind, names) in kinds.iter().enumerate() {
+            if names.contains(bit) {
+                set.insert(Set::bit(kind));
+            }
+        }
         sets.insert(name, vec![Item::One(set)]);
     }
-    let end = 1 << symbols;
-    let ends = [("Any", end - 1), ("eot", end), ("sot", end << 1)];
+    let end = Set::bit(symbols);
+    let ends = [
+        ("Any", Set::below(symbols)),
+        ("eot", end),
+        ("sot", Set::bit(symbols + 1)),
+    ];
     sets.extend(ends.map(|(name, set)| (name, vec![Item::One(set)])));
     let rules = Rules::parse(rules, sets, end)?;
     let mut start = State::default();
     start.before.extend(rules.sides());
-    let (start, _) = rules.step(&start, end << 1)?;
+    let (start, _) = rules.step(&start, Set::bit(symbols + 1))?;
     least(start, symbols, |state, symbol| {
-        rules.step(state, 1 << symbol)
+        rules.step(state, Set::bit(symbol))
     })
 }
 
@@ -485,7 +543,7 @@ mod tests {
     fn boundaries(rules: &str, text: &str) -> Result<Vec<usize>, String> {
         let names = names(rules)?;
         let bit = |kind| names.iter().position(|&name| name == kind);
-        let kinds = ["A", "B", "C", "M"].map(|kind| bit(kind).map_or(0, |bit| 1 << bit));
+        let kinds = ["A", "B", "C", "M"].map(|kind| bit(kind).map_or(Set::default(), Set::bit));
         let rows = compile(rules, &kinds)?;
         let symbols = text.chars().map(|c| "ABCM".find(c).unwrap());
         let (mut state, mut held, mut found) = (0, 0, Vec::new());
@@ -566,10 +624,10 @@ mod tests {
 
     #[test]
     fn the_start_and_the_end_have_a_bit_beside_the_kinds() {
-        let rows = compile("1 sot ÷ Any", &[0; 126]).unwrap();
+        let rows = compile("1 sot ÷ Any", &[Set::default(); 254]).unwrap();
         assert_eq!(rows[0][0] & BREAK, BREAK);
-        assert!(compile("1 sot ÷ Any", &[0; 127]).is_err());
-        let names: String = (0..129).map(|name| format!("N{name} ")).collect();
-        assert!(compile(&format!("1 {names} ×"), &[0]).is_err());
+        assert!(compile("1 sot ÷ Any", &[Set::default(); 255]).is_err());
+        let names: String = (0..257).map(|name| format!("N{name} ")).collect();
+        assert!(compile(&format!("1 {names} ×"), &[Set::default()]).is_err());
     }
 }

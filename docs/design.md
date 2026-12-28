@@ -3803,16 +3803,18 @@ character decides it, so a text is read once, in order, and nothing is kept but
 the cell and the last place that waits.
 
 The automata share one table of 32 KiB, with room for 256 states, of which they have
-168. So a cell gives the place of the next row as it is, and no step needs a check that
+171. So a cell gives the place of the next row as it is, and no step needs a check that
 it lies in the table.
 
 **Line-break tailoring.** The opportunities are those of CSS
-`line-break: normal`:
+`line-break: normal`, with one rule for Thai and Lao repetition signs:
 
 - Class CJ (small kana) breaks as class NS, which allows no break before it.
 - No break falls before PO or after PR, the classes of signs such as % and $,
   when their East_Asian_Width is A, F, or W.
 - In Chinese or Japanese text a break may fall before U+301C and U+30A0.
+- No break falls across spaces between a Thai or Lao letter and U+0E46 or U+0EC6
+  (W3C Thai layout gap, issue 45).
 
 **Bidirectional text.** `bidi::Paragraph` holds the runs of one level, each by the
 byte where it ends, and none where all characters are at the paragraph's level. A

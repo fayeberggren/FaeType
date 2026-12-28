@@ -362,6 +362,27 @@ mod line {
             pieces(&["\u{3042}\u{3041}"])
         );
     }
+
+    #[test]
+    fn thai_and_lao_repetition_signs_stay_with_their_word_across_spaces() {
+        // Thai maiyamok (U+0E46) and Lao ko la (U+0EC6) after a letter and
+        // spaces do not start a line, including after combining marks or
+        // another repetition sign.
+        assert_eq!(split("ต่าง ๆ", false), pieces(&["ต่าง ๆ"]));
+        assert_eq!(split("ต่าง  ๆ", false), pieces(&["ต่าง  ๆ"]));
+        assert_eq!(split("ที่ ๆ", false), pieces(&["ที่ ๆ"]));
+        assert_eq!(split("ต่าง ๆ ๆ", false), pieces(&["ต่าง ๆ ๆ"]));
+        assert_eq!(split("ต่าง ๆ ค่ะ", false), pieces(&["ต่าง ๆ ", "ค่ะ"]));
+        assert_eq!(split("ต่า\u{200B} ๆ", false), pieces(&["ต่า\u{200B} ", "ๆ"]));
+        assert_eq!(split("ຕ່າງ ໆ", false), pieces(&["ຕ່າງ ໆ"]));
+        assert_eq!(split("ຕ່າງ  ໆ", false), pieces(&["ຕ່າງ  ໆ"]));
+        assert_eq!(split("ທີ່ ໆ", false), pieces(&["ທີ່ ໆ"]));
+        // Without a Thai or Lao letter before the space, a break still falls.
+        assert_eq!(split("a ๆ", false), pieces(&["a ", "ๆ"]));
+        assert_eq!(split(" ๆ", false), pieces(&[" ", "ๆ"]));
+        assert_eq!(split("๑ ๆ", false), pieces(&["๑ ", "ๆ"]));
+        assert_eq!(split("a ໆ", false), pieces(&["a ", "ໆ"]));
+    }
 }
 
 #[test]

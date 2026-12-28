@@ -288,8 +288,9 @@ pub fn line_breaks(text: &str, chinese_or_japanese: bool) -> impl Iterator<Item 
 /// (PO) or after a prefix (PR) of East_Asian_Width A, F, or W, which only
 /// `loose` allows; and where the text's writing system is
 /// `chinese_or_japanese`, U+301C WAVE DASH and U+30A0 KATAKANA-HIRAGANA DOUBLE
-/// HYPHEN are as ideographs, so a line may break before them. O(n) for n
-/// bytes.
+/// HYPHEN are as ideographs, so a line may break before them. In addition, no
+/// line breaks across spaces between a Thai or Lao letter and U+0E46 or U+0EC6.
+/// O(n) for n bytes.
 pub fn flags(text: &str, chinese_or_japanese: bool) -> Vec<u8> {
     let lines = lines(chinese_or_japanese);
     let mut flags = vec![0; text.len() + 1];

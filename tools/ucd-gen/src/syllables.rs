@@ -18,7 +18,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::automaton::{
-    ANSWERS, Item, Names, Open, done, follow, least, lines, names, number, sequence,
+    ANSWERS, Item, Names, Open, Set, done, follow, least, lines, names, number, sequence,
 };
 use crate::props::Columns;
 use crate::segment::column;
@@ -352,11 +352,11 @@ struct Automaton<'a> {
 fn compile<'a>(syllables: &'a str, kinds: &[&'a str]) -> Result<Automaton<'a>, String> {
     let symbols = kinds.len() + 1;
     let set = |set| vec![Item::One(set)];
-    let mut names = Names::from([("Any", set((1 << symbols) - 1))]);
+    let mut names = Names::from([("Any", set(Set::below(symbols)))]);
     names.extend(
         (1..)
             .zip(kinds)
-            .map(|(number, &kind)| (kind, set(1 << number))),
+            .map(|(number, &kind)| (kind, set(Set::bit(number)))),
     );
     let (mut start, mut types, mut type_of) = (Open::new(), Vec::new(), Vec::new());
     for (name, tokens) in lines(syllables) {
@@ -386,7 +386,7 @@ fn compile<'a>(syllables: &'a str, kinds: &[&'a str]) -> Result<Automaton<'a>, S
         let mut next = Open::new();
         for (line, rest) in state {
             let mut ways = BTreeSet::new();
-            follow(rest, 1 << symbol, &mut ways);
+            follow(rest, Set::bit(symbol), &mut ways);
             next.extend(ways.into_iter().map(|way| (*line, way)));
         }
         Ok((next, 0))

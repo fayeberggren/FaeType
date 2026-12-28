@@ -46,14 +46,6 @@ Open development problems, known limits, and performance gaps for FæType. Entri
 - **Check:** `grep -E '^(math-lookup|shape-cache-hit) ' tests/data/budgets.txt`
 - **Found:** 16/12/2026
 
-### #349 — FæType: a line of Thai or Lao can start with the sign that repeats the word before it
-- **Severity:** 2/10 (Low)
-- **Where:** `src/unicode/segment/mod.rs` (`line_breaks`, `flags`), rules in `tools/ucd-gen/src/segment.rs`
-- **Problem:** `ๆ` and `ໆ` repeat the word before them and are often written after a space, as in `ต่าง ๆ`. UAX #14 allows a line to end at that space, so the sign can start the next line, which W3C's notes on Thai layout (w3.org/TR/thai-gap, issue 45) say it should not.
-- **Fix:** suggested: no break between a space and U+0E46 or U+0EC6 when a letter of the script stands before the space, as a tailoring beside those of CSS `line-break: normal`.
-- **Check:** in a paragraph of `ต่าง ๆ` as wide as `ต่าง`, whether `ๆ` starts the second line
-- **Found:** 24/12/2026
-
 ### #188 — FæType: glyph images larger than any real one, and four glyphs at enormous sizes, pass the limits against hostile fonts
 - **Severity:** 1/10 (Low — no font found is affected at a size anyone draws at)
 - **Where:** `src/image/mod.rs` (`MAX_WORK`, 3 × 2²⁵ units), `src/face.rs` (`max_fill`)

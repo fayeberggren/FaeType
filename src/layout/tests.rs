@@ -278,6 +278,20 @@ fn thai_breaks_between_words() {
 }
 
 #[test]
+fn thai_and_lao_repetition_signs_do_not_start_a_line() {
+    for (before, repeated) in [("ก ", "ต่าง ๆ"), ("ກ ", "ຕ່າງ ໆ")] {
+        let text = format!("{before}{repeated}");
+        // Wide enough for the first word and the repeated word without its
+        // repetition sign, so breaking at the space before the sign would
+        // put the sign at the start of line 2.
+        let prefix = &text[..text.len() - 4];
+        let width = first(&mono(prefix, f32::INFINITY)).width / ADVANCE;
+        let lines = texts(&mono(&text, width + 0.1), &text);
+        assert_eq!(lines, [before, repeated], "{text:?}");
+    }
+}
+
+#[test]
 fn clusters_fall_back_through_the_chain() {
     let [mono, _, neue, _] = faces();
     let text = "caf\u{e9} ok";
