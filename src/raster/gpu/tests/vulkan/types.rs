@@ -13,6 +13,7 @@ pub type Flags64 = u64;
 pub type ResultCode = i32;
 pub type StructureType = i32;
 
+pub const FALSE: Bool32 = 0;
 pub const TRUE: Bool32 = 1;
 
 /// `VK_MAKE_API_VERSION(0, major, minor, 0)`.
@@ -55,6 +56,7 @@ macro_rules! non_dispatchable {
 non_dispatchable!(
     Buffer,
     CommandPool,
+    DebugUtilsMessengerEXT,
     DescriptorPool,
     DescriptorSet,
     DescriptorSetLayout,
@@ -77,12 +79,23 @@ pub const MEMORY_PROPERTY_HOST_VISIBLE: Flags = 0x2;
 pub const MEMORY_PROPERTY_HOST_COHERENT: Flags = 0x4;
 pub const MEMORY_PROPERTY_HOST_CACHED: Flags = 0x8;
 
+// VkPhysicalDeviceType
+pub const PHYSICAL_DEVICE_TYPE_CPU: i32 = 4;
+
 // VkQueueFlagBits
 pub const QUEUE_GRAPHICS: Flags = 0x1;
 pub const QUEUE_COMPUTE: Flags = 0x2;
 
 // VkQueueGlobalPriority
 pub const QUEUE_GLOBAL_PRIORITY_LOW: i32 = 128;
+
+// VkDebugUtilsMessageSeverityFlagBitsEXT
+pub const DEBUG_UTILS_MESSAGE_SEVERITY_WARNING: Flags = 0x100;
+pub const DEBUG_UTILS_MESSAGE_SEVERITY_ERROR: Flags = 0x1000;
+
+// VkDebugUtilsMessageTypeFlagBitsEXT
+pub const DEBUG_UTILS_MESSAGE_TYPE_GENERAL: Flags = 0x1;
+pub const DEBUG_UTILS_MESSAGE_TYPE_VALIDATION: Flags = 0x2;
 
 // VkBufferUsageFlagBits
 pub const BUFFER_USAGE_TRANSFER_SRC: Flags = 0x1;
@@ -177,6 +190,42 @@ pub struct PhysicalDeviceProperties {
     pub limits: [u64; 63],
     /// `VkPhysicalDeviceSparseProperties`: five `VkBool32`s.
     pub sparse_properties: [Bool32; 5],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DebugUtilsMessengerCallbackDataEXT {
+    pub s_type: StructureType,
+    pub p_next: *const c_void,
+    pub flags: Flags,
+    pub p_message_id_name: *const c_char,
+    pub message_id_number: i32,
+    pub p_message: *const c_char,
+    pub queue_label_count: u32,
+    pub p_queue_labels: *const c_void,
+    pub cmd_buf_label_count: u32,
+    pub p_cmd_buf_labels: *const c_void,
+    pub object_count: u32,
+    pub p_objects: *const c_void,
+}
+
+pub type DebugUtilsMessengerCallbackEXT = unsafe extern "system" fn(
+    Flags,
+    Flags,
+    *const DebugUtilsMessengerCallbackDataEXT,
+    *mut c_void,
+) -> Bool32;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DebugUtilsMessengerCreateInfoEXT {
+    pub s_type: StructureType,
+    pub p_next: *const c_void,
+    pub flags: Flags,
+    pub message_severity: Flags,
+    pub message_type: Flags,
+    pub pfn_user_callback: Option<DebugUtilsMessengerCallbackEXT>,
+    pub p_user_data: *mut c_void,
 }
 
 #[repr(C)]
@@ -602,6 +651,7 @@ structure_types! {
     PhysicalDeviceFeatures2 = 1_000_059_000,
     PhysicalDeviceProperties2 = 1_000_059_001,
     QueueFamilyProperties2 = 1_000_059_005,
+    DebugUtilsMessengerCreateInfoEXT = 1_000_128_004,
     DeviceQueueGlobalPriorityCreateInfo = 1_000_174_000,
     MemoryBarrier2 = 1_000_314_000,
     DependencyInfo = 1_000_314_003,

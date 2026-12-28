@@ -67,18 +67,31 @@ own program (`harness = false`):
 
 ## Run the GPU kernels on a device
 
-Three ignored unit tests run the GPU executor's kernels on a real GPU and
-compare their cells and coverage with the reference's, the same arithmetic in
-plain code (`src/raster/reference.rs`), bit for bit.
-`cargo test` skips them. To run them, name the GPU's render node, its device
-file for work without a display:
+Three ignored unit tests run the GPU executor's kernels on a real GPU (or on
+software Vulkan) and compare their cells and coverage with the reference's, the
+same arithmetic in plain code (`src/raster/reference.rs`), bit for bit.
+`cargo test` skips them. To run them on a hardware GPU, name the GPU's render
+node, its device file for work without a display:
 
 ```sh
 FAETYPE_TEST_GPU=/dev/dri/renderD128 cargo test --release --lib raster::gpu::tests::device -- --ignored --test-threads=1
 ```
 
-`/sys/class/drm/renderD*/device` links each node to its PCI device. Without
-`FAETYPE_TEST_GPU`, each test prints a line ending in
+`/sys/class/drm/renderD*/device` links each node to its PCI device. To run them
+on software Vulkan (`lavapipe`, without touching any hardware GPU):
+
+```sh
+FAETYPE_TEST_GPU=cpu cargo test --release --lib raster::gpu::tests::device -- --ignored --test-threads=1
+```
+
+Add `FAETYPE_TEST_GPU_VALIDATE=1` with `FAETYPE_TEST_GPU=cpu` to enable
+`VK_LAYER_KHRONOS_validation` and fail on any validation error:
+
+```sh
+FAETYPE_TEST_GPU=cpu FAETYPE_TEST_GPU_VALIDATE=1 cargo test --release --lib raster::gpu::tests::device -- --ignored --test-threads=1
+```
+
+Without `FAETYPE_TEST_GPU`, each test prints a line ending in
 `not run: FAETYPE_TEST_GPU names no render node` and passes.
 
 | Test | Runs |
@@ -93,12 +106,28 @@ appending `--exact raster::gpu::tests::device::<test>`.
 The tests need:
 
 - `spirv-val`, which must accept every module they submit;
-- the Vulkan driver's manifest in `/etc/vulkan/icd.d`,
-  `/usr/local/share/vulkan/icd.d`, or `/usr/share/vulkan/icd.d`. They load the
-  driver straight from it, without the Khronos loader or any layer;
-- a device with Vulkan 1.3, `VK_EXT_physical_device_drm`,
-  `VK_KHR_global_priority`, `robustBufferAccess`, `synchronization2`, and a
-  queue family with compute and without graphics that takes `LOW` priority.
+- on a DRM render node:
+  - the Vulkan driver's manifest in `/etc/vulkan/icd.d`,
+    `/usr/local/share/vulkan/icd.d`, or `/usr/share/vulkan/icd.d`. The tests
+    load the driver straight from it, without the Khronos loader or any layer
+    (and refuse `FAETYPE_TEST_GPU_VALIDATE=1`);
+  - a device with Vulkan 1.3, `VK_EXT_physical_device_drm`,
+    `VK_KHR_global_priority`, `robustBufferAccess`, `synchronization2`, and a
+    queue family with compute and without graphics that takes `LOW` priority;
+- with `FAETYPE_TEST_GPU=cpu`:
+  - a Mesa `lavapipe` manifest (`lvp_icd*.json`, from `vulkan-swrast`) in the
+    same system directories. If none is installed, the tests fail naming
+    `vulkan-swrast` and `lvp_icd` and never fall back to a hardware GPU;
+  - a `VK_PHYSICAL_DEVICE_TYPE_CPU` device with Vulkan 1.3,
+    `robustBufferAccess`, `synchronization2`, and any queue family with
+    `VK_QUEUE_COMPUTE_BIT` (no DRM render node, `VK_EXT_physical_device_drm`,
+    `VK_KHR_global_priority`, or compute-only family is required);
+  - with `FAETYPE_TEST_GPU_VALIDATE=1`, `libvulkan.so.1` and
+    `VK_LAYER_KHRONOS_validation`. The tests restrict `VK_DRIVER_FILES` to the
+    `lvp_icd*.json` manifests and disable implicit layers (`~implicit~` and
+    `NODEVICE_SELECT=1`) before loading `libvulkan.so.1`, enable
+    `VK_EXT_debug_utils`, print validation warnings and errors to standard
+    error, and fail the test on any validation error.
 
 They bound what they can do to the GPU and the desktop on it:
 
@@ -108,15 +137,15 @@ They bound what they can do to the GPU and the desktop on it:
   leaves undefined, and matches the CPU. A batch above 2²⁸ interpreted
   instructions, or a dispatch above 128 workgroups, fails the test before
   it reaches the device.
-- Work goes to one queue of the compute-only family, never to the graphics
-  queue a compositor renders on. Its `LOW` priority only orders its jobs
-  after others still waiting for the hardware.
-- A submission that has not finished 500 ms after it started, a failed
-  submission, or a lost device aborts the process, and a watchdog thread
-  aborts it when any call into the driver outlives its limit. Nothing in
-  the process can stop a hung job on the GPU: the kernel driver's job
-  timeout resets the queue, 2 s on amdgpu, per queue where the firmware
-  supports it.
+- On a DRM render node, work goes to one queue of the compute-only family,
+  never to the graphics queue a compositor renders on. Its `LOW` priority only
+  orders its jobs after others still waiting for the hardware.
+- A submission that has not finished 500 ms after it started on hardware (or
+  60 s on software Vulkan), a failed submission, or a lost device aborts the
+  process, and a watchdog thread aborts it when any call into the driver
+  outlives its limit. Nothing in the process can stop a hung job on the GPU:
+  the kernel driver's job timeout resets the queue, 2 s on amdgpu, per queue
+  where the firmware supports it.
 
 Run them cut off from the desktop session, with `WAYLAND_DISPLAY`,
 `WAYLAND_SOCKET`, `DISPLAY`, and `XAUTHORITY` unset, so that neither the tests

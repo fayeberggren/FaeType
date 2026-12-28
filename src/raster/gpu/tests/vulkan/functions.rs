@@ -12,6 +12,14 @@ pub type VoidFunction = unsafe extern "system" fn();
 pub type GetInstanceProcAddr =
     unsafe extern "system" fn(Instance, *const c_char) -> Option<VoidFunction>;
 type GetDeviceProcAddr = unsafe extern "system" fn(Device, *const c_char) -> Option<VoidFunction>;
+pub type CreateDebugUtilsMessengerEXT = unsafe extern "system" fn(
+    Instance,
+    *const DebugUtilsMessengerCreateInfoEXT,
+    *const c_void,
+    *mut DebugUtilsMessengerEXT,
+) -> ResultCode;
+pub type DestroyDebugUtilsMessengerEXT =
+    unsafe extern "system" fn(Instance, DebugUtilsMessengerEXT, *const c_void);
 
 /// A command the driver does not provide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,8 +76,9 @@ impl Entry {
     /// # Safety
     ///
     /// `get_instance_proc_addr` must be a negotiated driver's
-    /// `vk_icdGetInstanceProcAddr`, and its library must stay loaded while
-    /// the table and everything looked up through it are used.
+    /// `vk_icdGetInstanceProcAddr` (or the loader's `vkGetInstanceProcAddr`
+    /// in validated CPU mode), and its library must stay loaded while the
+    /// table and everything looked up through it are used.
     pub unsafe fn load(
         get_instance_proc_addr: GetInstanceProcAddr,
     ) -> Result<Entry, MissingCommand> {
@@ -144,6 +153,30 @@ impl InstanceFunctions {
             create_device: c"vkCreateDevice",
             get_device_proc_addr: c"vkGetDeviceProcAddr",
         }))
+    }
+
+    /// Looks the `VK_EXT_debug_utils` messenger commands up on `instance`.
+    ///
+    /// # Safety
+    ///
+    /// `entry` must be loaded as [`Entry::load`] requires, and `instance`
+    /// one it created with `VK_EXT_debug_utils` enabled.
+    pub unsafe fn load_debug_utils(
+        entry: &Entry,
+        instance: Instance,
+    ) -> Result<(CreateDebugUtilsMessengerEXT, DestroyDebugUtilsMessengerEXT), MissingCommand> {
+        let get = |name: &'static CStr| {
+            // SAFETY: the loader resolves the instance's extension commands
+            // by name.
+            unsafe { (entry.get_instance_proc_addr)(instance, name.as_ptr()) }
+        };
+        // SAFETY: each type matches the command's Vulkan signature.
+        let create = unsafe { cast(get(c"vkCreateDebugUtilsMessengerEXT")) }
+            .ok_or(MissingCommand(c"vkCreateDebugUtilsMessengerEXT"))?;
+        // SAFETY: as above.
+        let destroy = unsafe { cast(get(c"vkDestroyDebugUtilsMessengerEXT")) }
+            .ok_or(MissingCommand(c"vkDestroyDebugUtilsMessengerEXT"))?;
+        Ok((create, destroy))
     }
 }
 

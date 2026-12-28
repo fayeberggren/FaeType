@@ -67,6 +67,49 @@ pub fn manifests() -> Vec<PathBuf> {
     found
 }
 
+/// Whether `path` names a Mesa lavapipe software-driver manifest
+/// (`lvp_icd*.json`). O(n) for the name's n bytes.
+fn is_cpu_manifest(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("lvp_icd") && name.ends_with(".json"))
+}
+
+/// The software-driver manifests (`lvp_icd*.json`) of the search
+/// directories, in byte order of their names. O(m log m) for m files.
+pub fn cpu_manifests() -> Vec<PathBuf> {
+    manifests()
+        .into_iter()
+        .filter(|path| is_cpu_manifest(path))
+        .collect()
+}
+
+/// Loads the Khronos loader (`libvulkan.so.1`) for validated CPU mode.
+/// Callers must restrict `VK_DRIVER_FILES` to software manifests and
+/// disable implicit layers before calling this.
+pub fn load_loader() -> Result<Driver, String> {
+    // SAFETY: `libvulkan.so.1` is the system Vulkan loader, loaded only in
+    // `FAETYPE_TEST_GPU=cpu` validation mode with `VK_DRIVER_FILES`
+    // restricted to software ICDs.
+    let handle = unsafe { dlopen(c"libvulkan.so.1".as_ptr(), RTLD_NOW) };
+    if handle.is_null() {
+        return Err(format!("dlopen libvulkan.so.1: {}", last_error()));
+    }
+    // SAFETY: `handle` is a library dlopen returned, never closed.
+    let get_instance_proc_addr = unsafe { dlsym(handle, c"vkGetInstanceProcAddr".as_ptr()) };
+    if get_instance_proc_addr.is_null() {
+        return Err("libvulkan.so.1 exports no vkGetInstanceProcAddr".into());
+    }
+    Ok(Driver {
+        manifest: PathBuf::from("libvulkan.so.1"),
+        // SAFETY: the loader exports `vkGetInstanceProcAddr` with this
+        // signature, and the library stays loaded.
+        get_instance_proc_addr: unsafe {
+            std::mem::transmute::<*mut c_void, GetInstanceProcAddr>(get_instance_proc_addr)
+        },
+    })
+}
+
 /// Loads the driver `manifest` names and negotiates its interface.
 /// O(n) for the manifest's n bytes, besides the driver's own work.
 pub fn load(manifest: &Path) -> Result<Driver, String> {
@@ -404,4 +447,23 @@ fn reads_a_manifest_s_library_path() {
         Json::parse(r#"["\u00e6\ud83d\ude00\n"]"#),
         Ok(Json::Array(vec![Json::String("æ😀\n".into())]))
     );
+}
+
+#[test]
+fn selects_only_lavapipe_manifests() {
+    for path in [
+        "/usr/share/vulkan/icd.d/lvp_icd.json",
+        "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
+        "/etc/vulkan/icd.d/lvp_icd.aarch64.json",
+    ] {
+        assert!(is_cpu_manifest(Path::new(path)), "{path}");
+    }
+    for path in [
+        "/usr/share/vulkan/icd.d/radeon_icd.json",
+        "/usr/share/vulkan/icd.d/intel_icd.x86_64.json",
+        "/usr/share/vulkan/icd.d/nvidia_icd.json",
+        "/usr/share/vulkan/icd.d/lvp_icd.txt",
+    ] {
+        assert!(!is_cpu_manifest(Path::new(path)), "{path}");
+    }
 }

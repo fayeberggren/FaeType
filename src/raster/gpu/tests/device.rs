@@ -1,8 +1,14 @@
-//! The coverage kernels on a real GPU, against the [reference](reference)'s
-//! cells and coverage bit for bit, as the interpreter tests compare them. The
-//! device tests never run in a plain `cargo test`: each is ignored, and
-//! runs, when asked for with `--ignored`, on the device whose DRM render
-//! node `FAETYPE_TEST_GPU` names, printing `not run` without it.
+//! The coverage kernels on a Vulkan device, against the
+//! [reference](reference)'s cells and coverage bit for bit, as the
+//! interpreter tests compare them. The device tests never run in a plain
+//! `cargo test`: each is ignored, and runs, when asked for with
+//! `--ignored`, on the device whose DRM render node `FAETYPE_TEST_GPU`
+//! names, or on software Vulkan (`lavapipe` / `VK_PHYSICAL_DEVICE_TYPE_CPU`)
+//! when `FAETYPE_TEST_GPU=cpu`, printing `not run` without it. Setting
+//! `FAETYPE_TEST_GPU_VALIDATE=1` with `FAETYPE_TEST_GPU=cpu` loads
+//! `libvulkan.so.1` restricted to `lvp_icd*.json` with
+//! `VK_LAYER_KHRONOS_validation` enabled and fails on any validation error;
+//! it is refused on the hardware render-node path.
 //!
 //! Each test runs the steps before its own first, on the same device, so
 //! a device never meets a batch before the kernels without loops have run
@@ -40,14 +46,37 @@ use crate::test_common::number;
 /// The kernels' storage-buffer accesses, reads and atomic adds.
 const STORAGE: u64 = ACCESS_2_SHADER_STORAGE_READ | ACCESS_2_SHADER_STORAGE_WRITE;
 
-/// The context on the device `FAETYPE_TEST_GPU` names; `None`, printing
-/// that `test` did not run, without it.
+/// Parses `FAETYPE_TEST_GPU_VALIDATE`: unset or `0` disables validation,
+/// `1` enables it, and anything else panics.
+fn validation_requested() -> bool {
+    match std::env::var_os("FAETYPE_TEST_GPU_VALIDATE") {
+        None => false,
+        Some(value) if value == "0" => false,
+        Some(value) if value == "1" => true,
+        Some(value) => panic!(
+            "FAETYPE_TEST_GPU_VALIDATE must be 0 or 1, not {:?}",
+            value.to_string_lossy()
+        ),
+    }
+}
+
+/// The context on the device `FAETYPE_TEST_GPU` names (a DRM render node,
+/// or `cpu` for software Vulkan); `None`, printing that `test` did not run,
+/// without it.
 fn gpu(test: &str) -> Option<Gpu> {
-    let Some(node) = std::env::var_os("FAETYPE_TEST_GPU") else {
+    let Some(target) = std::env::var_os("FAETYPE_TEST_GPU") else {
         eprintln!("{test}: not run: FAETYPE_TEST_GPU names no render node");
         return None;
     };
-    let gpu = Gpu::open(Path::new(&node)).unwrap_or_else(|error| panic!("{error}"));
+    let validate = validation_requested();
+    let gpu = if target == "cpu" {
+        Gpu::open_cpu(validate)
+    } else if validate {
+        panic!("FAETYPE_TEST_GPU_VALIDATE=1 is only supported with FAETYPE_TEST_GPU=cpu");
+    } else {
+        Gpu::open(Path::new(&target))
+    }
+    .unwrap_or_else(|error| panic!("{error}"));
     eprintln!("{test}: on {}", gpu.name);
     Some(gpu)
 }

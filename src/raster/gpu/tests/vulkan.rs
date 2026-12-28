@@ -8,19 +8,29 @@
 //! It bounds what a test can do to the GPU and to the desktop that shares
 //! it:
 //!
-//! - It opens only the device whose DRM render node the caller names, and
-//!   submits only to a compute-only queue family, never to the graphics
-//!   queue a compositor renders on. Its queue's `LOW` global priority only
-//!   orders its jobs after others still waiting to reach the hardware.
+//! - On a DRM render node ([`Gpu::open`]), it loads the driver directly
+//!   without the Khronos loader or any layer, opens only the device whose
+//!   render node the caller names, and submits only to a compute-only queue
+//!   family, never to the graphics queue a compositor renders on. Its
+//!   queue's `LOW` global priority only orders its jobs after others still
+//!   waiting to reach the hardware.
+//! - On software Vulkan ([`Gpu::open_cpu`]), it loads only Mesa lavapipe
+//!   manifests (`lvp_icd*.json`) and accepts only a
+//!   `VK_PHYSICAL_DEVICE_TYPE_CPU` device, never falling back to a hardware
+//!   GPU. Only in CPU mode with validation requested does it load
+//!   `libvulkan.so.1` (with `VK_DRIVER_FILES` restricted to those software
+//!   manifests and implicit layers disabled) and enable
+//!   `VK_LAYER_KHRONOS_validation`.
 //! - It enables `robustBufferAccess`, so a storage-buffer access out of
 //!   bounds touches no memory but the bound buffer's.
 //! - It binds the input and scratch buffers for each submission, borrowed
 //!   until it has finished, and checks every fill and copy against its
 //!   buffers' sizes, which robustness does not cover.
 //! - It aborts the process when a submission fails, the device is lost, or
-//!   a submission has not finished [`FENCE_TIMEOUT`] after it started,
-//!   well before amdgpu's 2 s job timeout, and a [`Watchdog`] aborts it
-//!   when any call into the driver outlives its limit, so a hung
+//!   a submission has not finished its fence timeout after it started
+//!   ([`FENCE_TIMEOUT`] on hardware, well before amdgpu's 2 s job timeout;
+//!   [`CPU_FENCE_TIMEOUT`] on software Vulkan), and a [`Watchdog`] aborts
+//!   it when any call into the driver outlives its limit, so a hung
 //!   submission never leaves the process waiting or submitting more.
 
 mod functions;
@@ -30,11 +40,13 @@ mod types;
 mod watchdog;
 
 use std::ffi::{CStr, c_char, c_void};
+use std::io::Write;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use functions::{DeviceFunctions, Entry, InstanceFunctions};
+use functions::{DestroyDebugUtilsMessengerEXT, DeviceFunctions, Entry, InstanceFunctions};
 use types::*;
 pub use types::{
     ACCESS_2_HOST_READ, ACCESS_2_SHADER_STORAGE_READ, ACCESS_2_SHADER_STORAGE_WRITE,
@@ -54,7 +66,11 @@ use super::super::{INPUT_BINDING, PUSH_BYTES, SCRATCH_BINDING};
 /// kernel reset, whose fence also signals, and whose wait also succeeds.
 pub const FENCE_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// How much longer than [`FENCE_TIMEOUT`] the watchdog lets the wait
+/// How long a software Vulkan (`lavapipe`) submission may take before the
+/// process aborts: the corpus's largest batch executes on the CPU.
+pub const CPU_FENCE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How much longer than the fence timeout the watchdog lets the wait
 /// itself take.
 const WAIT_MARGIN: Duration = Duration::from_millis(500);
 
@@ -68,12 +84,173 @@ const GLOBAL_PRIORITY: &CStr = c"VK_KHR_global_priority";
 /// The extension that gives a device's DRM nodes.
 const PHYSICAL_DEVICE_DRM: &CStr = c"VK_EXT_physical_device_drm";
 
+/// The Khronos validation layer, enabled only in validated CPU mode.
+const VALIDATION_LAYER: &CStr = c"VK_LAYER_KHRONOS_validation";
+
+/// The debug-utils instance extension, enabled only in validated CPU mode.
+const DEBUG_UTILS: &CStr = c"VK_EXT_debug_utils";
+
+struct ValidationState {
+    errors: Mutex<Vec<String>>,
+}
+
+/// A `VK_EXT_debug_utils` messenger and the error list its callback fills.
+struct Validation {
+    messenger: DebugUtilsMessengerEXT,
+    destroy_messenger: Option<DestroyDebugUtilsMessengerEXT>,
+    /// Owned raw pointer created with `Box::into_raw` so its address stays
+    /// fixed when `Validation` moves; reclaimed in `Drop` after the
+    /// messenger and instance have been destroyed.
+    state: *mut ValidationState,
+}
+
+impl Validation {
+    fn new() -> Validation {
+        Validation {
+            messenger: DebugUtilsMessengerEXT::NULL,
+            destroy_messenger: None,
+            state: Box::into_raw(Box::new(ValidationState {
+                errors: Mutex::new(Vec::new()),
+            })),
+        }
+    }
+
+    fn create_info(&self) -> DebugUtilsMessengerCreateInfoEXT {
+        DebugUtilsMessengerCreateInfoEXT {
+            message_severity: DEBUG_UTILS_MESSAGE_SEVERITY_WARNING
+                | DEBUG_UTILS_MESSAGE_SEVERITY_ERROR,
+            message_type: DEBUG_UTILS_MESSAGE_TYPE_GENERAL | DEBUG_UTILS_MESSAGE_TYPE_VALIDATION,
+            pfn_user_callback: Some(validation_callback),
+            p_user_data: self.state.cast(),
+            ..Default::default()
+        }
+    }
+
+    fn attach(&mut self, entry: &Entry, instance: Instance) -> Result<(), String> {
+        // SAFETY: `instance` was created with `VK_EXT_debug_utils` enabled
+        // through `entry`.
+        let (create, destroy) = unsafe { InstanceFunctions::load_debug_utils(entry, instance) }
+            .map_err(|missing| missing.to_string())?;
+        let info = self.create_info();
+        let mut messenger = DebugUtilsMessengerEXT::NULL;
+        // SAFETY: `info` and `self.state` outlive the call; `self.state`
+        // stays valid until after `destroy_messenger` and
+        // `destroy_instance` run.
+        check("vkCreateDebugUtilsMessengerEXT", unsafe {
+            create(instance, &info, std::ptr::null(), &mut messenger)
+        })?;
+        self.messenger = messenger;
+        self.destroy_messenger = Some(destroy);
+        Ok(())
+    }
+
+    /// Destroys the debug messenger if one was created.
+    ///
+    /// # Safety
+    ///
+    /// `instance` must be the instance the messenger was created on, and
+    /// the messenger must not be destroyed twice.
+    unsafe fn destroy_messenger(&mut self, instance: Instance) {
+        if let Some(destroy) = self.destroy_messenger.take() {
+            // SAFETY: caller guarantees `instance` matches and the handle
+            // is destroyed once.
+            unsafe { destroy(instance, self.messenger, std::ptr::null()) };
+            self.messenger = DebugUtilsMessengerEXT::NULL;
+        }
+    }
+
+    fn take_errors(&self) -> Vec<String> {
+        // SAFETY: `self.state` came from `Box::into_raw` and is reclaimed
+        // only in `Drop`.
+        let state = unsafe { &*self.state };
+        let mut errors = state.errors.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *errors)
+    }
+}
+
+impl Drop for Validation {
+    fn drop(&mut self) {
+        debug_assert!(self.destroy_messenger.is_none());
+        // SAFETY: `self.state` came from `Box::into_raw`, and both the
+        // messenger and instance have been destroyed before `Validation`
+        // drops.
+        unsafe { drop(Box::from_raw(self.state)) };
+    }
+}
+
+/// Prints every validation warning and error to stderr, and records errors
+/// so the test fails.
+unsafe extern "system" fn validation_callback(
+    severity: Flags,
+    _message_types: Flags,
+    data: *const DebugUtilsMessengerCallbackDataEXT,
+    user_data: *mut c_void,
+) -> Bool32 {
+    let is_error = severity & DEBUG_UTILS_MESSAGE_SEVERITY_ERROR != 0;
+    let level = if is_error { "error" } else { "warning" };
+    let message = if data.is_null() {
+        "<null callback data>".to_string()
+    } else {
+        // SAFETY: Vulkan passes a valid callback data structure for the
+        // duration of the call.
+        let data = unsafe { &*data };
+        if data.p_message.is_null() {
+            "<null message>".to_string()
+        } else {
+            // SAFETY: `p_message` is a NUL-terminated string for the
+            // duration of the call.
+            unsafe { CStr::from_ptr(data.p_message) }
+                .to_string_lossy()
+                .into_owned()
+        }
+    };
+    let _ = writeln!(std::io::stderr(), "vulkan validation {level}: {message}");
+    if is_error && !user_data.is_null() {
+        // SAFETY: `user_data` is the `ValidationState` pointer created by
+        // `Box::into_raw` and kept alive past `vkDestroyInstance`.
+        let state = unsafe { &*user_data.cast::<ValidationState>() };
+        state
+            .errors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(message);
+    }
+    FALSE
+}
+
+/// Destroys `validation`'s messenger (if any) and then `instance`, before
+/// `validation` drops and reclaims its callback state.
+///
+/// # Safety
+///
+/// `instance` must have no child objects left other than `validation`'s
+/// messenger.
+unsafe fn destroy_instance_and_validation(
+    functions: &InstanceFunctions,
+    instance: Instance,
+    validation: Option<Validation>,
+) {
+    if let Some(mut validation) = validation {
+        // SAFETY: caller guarantees `instance` has no remaining child
+        // objects other than this messenger.
+        unsafe { validation.destroy_messenger(instance) };
+        // SAFETY: the messenger has just been destroyed.
+        unsafe { (functions.destroy_instance)(instance, std::ptr::null()) };
+        drop(validation);
+    } else {
+        // SAFETY: the instance has no child objects left.
+        unsafe { (functions.destroy_instance)(instance, std::ptr::null()) };
+    }
+}
+
 /// A device, its compute queue, and the coverage kernels' layout. Every
 /// handle that is not null is destroyed when it drops.
 pub struct Gpu {
     watchdog: Watchdog,
     instance: Instance,
     instance_functions: InstanceFunctions,
+    validation: Option<Validation>,
+    fence_timeout: Duration,
     device: Device,
     functions: DeviceFunctions,
     queue: Queue,
@@ -123,10 +300,11 @@ fn device_numbers(node: &Path) -> Result<(i64, i64), String> {
     Ok((major as i64, minor as i64))
 }
 
-/// An instance of one driver and its physical device at the render node.
+/// An instance of one driver and its physical device.
 struct Found {
     instance: Instance,
     functions: InstanceFunctions,
+    validation: Option<Validation>,
     physical: PhysicalDevice,
     properties: PhysicalDeviceProperties,
     manifest: PathBuf,
@@ -145,7 +323,9 @@ impl Gpu {
             let mut reasons = Vec::new();
             for manifest in icd::manifests() {
                 match find(&manifest, major, minor) {
-                    Ok(Some(found)) => return Gpu::create(found, watchdog.clone()),
+                    Ok(Some(found)) => {
+                        return Gpu::create(found, watchdog.clone(), false, FENCE_TIMEOUT);
+                    }
                     Ok(None) => reasons.push(format!("{}: not the node's", manifest.display())),
                     Err(error) => reasons.push(format!("{}: {error}", manifest.display())),
                 }
@@ -158,33 +338,122 @@ impl Gpu {
         })
     }
 
+    /// Opens a software Vulkan (`VK_PHYSICAL_DEVICE_TYPE_CPU`, e.g. Mesa
+    /// `lavapipe`) device without touching any hardware GPU or DRM render
+    /// node. Requires `robustBufferAccess`, `synchronization2`, and any
+    /// queue family with `VK_QUEUE_COMPUTE_BIT`, and uses
+    /// [`CPU_FENCE_TIMEOUT`]. When `validate` is true, loads
+    /// `libvulkan.so.1` restricted to `lvp_icd*.json` with implicit layers
+    /// disabled and enables `VK_LAYER_KHRONOS_validation`.
+    pub fn open_cpu(validate: bool) -> Result<Gpu, String> {
+        let manifests = icd::cpu_manifests();
+        if manifests.is_empty() {
+            return Err(
+                "no CPU Vulkan ICD (lvp_icd*.json) found in /etc/vulkan/icd.d, \
+                 /usr/local/share/vulkan/icd.d, or /usr/share/vulkan/icd.d; \
+                 install vulkan-swrast to run with FAETYPE_TEST_GPU=cpu"
+                    .into(),
+            );
+        }
+        if validate {
+            static LOADER_ENV: OnceLock<Result<(), String>> = OnceLock::new();
+            LOADER_ENV
+                .get_or_init(|| {
+                    let driver_files = std::env::join_paths(&manifests)
+                        .map_err(|error| format!("joining CPU ICD paths: {error}"))?;
+                    // SAFETY: runs at most once before this path spawns its
+                    // watchdog thread, and device tests run with
+                    // `--test-threads=1`. Restricting `VK_DRIVER_FILES` and
+                    // disabling implicit layers keeps `libvulkan.so.1` from
+                    // loading any hardware ICD or desktop layer.
+                    unsafe {
+                        std::env::set_var("VK_DRIVER_FILES", &driver_files);
+                        std::env::set_var("VK_LOADER_LAYERS_DISABLE", "~implicit~");
+                        std::env::set_var("NODEVICE_SELECT", "1");
+                    }
+                    Ok(())
+                })
+                .clone()?;
+        }
+        let watchdog = Watchdog::start();
+        watchdog.guard("opening the device", CALL_LIMIT, || {
+            if validate {
+                let driver = icd::load_loader()?;
+                match find_cpu(driver, true)? {
+                    Some(found) => Gpu::create(found, watchdog.clone(), true, CPU_FENCE_TIMEOUT),
+                    None => Err(
+                        "no VK_PHYSICAL_DEVICE_TYPE_CPU device enumerated through libvulkan.so.1 \
+                         with lvp_icd*.json; install vulkan-swrast to run with FAETYPE_TEST_GPU=cpu"
+                            .into(),
+                    ),
+                }
+            } else {
+                let mut reasons = Vec::new();
+                for manifest in manifests {
+                    let driver = match icd::load(&manifest) {
+                        Ok(driver) => driver,
+                        Err(error) => {
+                            reasons.push(format!("{}: {error}", manifest.display()));
+                            continue;
+                        }
+                    };
+                    match find_cpu(driver, false) {
+                        Ok(Some(found)) => {
+                            return Gpu::create(found, watchdog.clone(), true, CPU_FENCE_TIMEOUT);
+                        }
+                        Ok(None) => reasons.push(format!(
+                            "{}: no VK_PHYSICAL_DEVICE_TYPE_CPU device",
+                            manifest.display()
+                        )),
+                        Err(error) => reasons.push(format!("{}: {error}", manifest.display())),
+                    }
+                }
+                Err(format!(
+                    "no CPU Vulkan device found via lvp_icd*.json (install vulkan-swrast): {}",
+                    reasons.join("; ")
+                ))
+            }
+        })
+    }
+
     /// Creates the device on `found`'s physical device and the objects
     /// every submission shares, taking `found`'s instance either way.
-    fn create(found: Found, watchdog: Watchdog) -> Result<Gpu, String> {
+    fn create(
+        found: Found,
+        watchdog: Watchdog,
+        cpu: bool,
+        fence_timeout: Duration,
+    ) -> Result<Gpu, String> {
         let Found {
             instance,
             functions: instance_functions,
+            validation,
             physical,
             properties,
             manifest,
         } = found;
-        let destroy_instance = || {
-            // SAFETY: the instance has no child objects left.
-            unsafe { (instance_functions.destroy_instance)(instance, std::ptr::null()) }
-        };
         let version = properties.driver_version;
+        let validated = if validation.is_some() {
+            ", validated"
+        } else {
+            ""
+        };
         let name = format!(
-            "{}, driver version {}.{}.{}, through {}",
+            "{}, driver version {}.{}.{}, through {}{validated}",
             name_of(&properties.device_name),
             version >> 22,
             (version >> 12) & 0x3ff,
             version & 0xfff,
             manifest.display()
         );
-        let device = match device(&instance_functions, physical, &properties) {
+        let device = match device(&instance_functions, physical, &properties, cpu) {
             Ok(device) => device,
             Err(error) => {
-                destroy_instance();
+                // SAFETY: the instance has no child objects left other
+                // than `validation`'s messenger.
+                unsafe {
+                    destroy_instance_and_validation(&instance_functions, instance, validation)
+                };
                 return Err(format!("{name}: {error}"));
             }
         };
@@ -192,9 +461,13 @@ impl Gpu {
         // instance.
         let functions = match unsafe { DeviceFunctions::load(&instance_functions, device.0) } {
             Ok(functions) => functions,
-            // The device leaks: without the driver's vkDestroyDevice it
-            // cannot be destroyed, and the process ends with the test.
-            Err(missing) => return Err(format!("{name}: {missing}")),
+            // The device (and instance/validation state) leaks: without the
+            // driver's vkDestroyDevice it cannot be destroyed, and the
+            // process ends with the test.
+            Err(missing) => {
+                std::mem::forget(validation);
+                return Err(format!("{name}: {missing}"));
+            }
         };
         let mut memory = PhysicalDeviceMemoryProperties::default();
         // SAFETY: a valid out pointer.
@@ -208,6 +481,8 @@ impl Gpu {
             watchdog,
             instance,
             instance_functions,
+            validation,
+            fence_timeout,
             device: device.0,
             functions,
             queue,
@@ -225,7 +500,26 @@ impl Gpu {
         // holds.
         gpu.shared_objects(device.1)
             .map_err(|error| format!("{}: {error}", gpu.name))?;
+        gpu.check_validation()?;
         Ok(gpu)
+    }
+
+    /// Fails when the validation layer has recorded any error since the
+    /// last check.
+    fn check_validation(&self) -> Result<(), String> {
+        let Some(validation) = &self.validation else {
+            return Ok(());
+        };
+        let errors = validation.take_errors();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{}: Vulkan validation error(s):\n{}",
+                self.name,
+                errors.join("\n")
+            ))
+        }
     }
 
     /// Creates the descriptor set layout, pipeline layout, descriptor set,
@@ -319,49 +613,53 @@ impl Gpu {
     /// A compute pipeline of the SPIR-V module `words`, whose entry point
     /// is `main`.
     pub fn pipeline(&self, words: &[u32]) -> Result<ComputePipeline<'_>, String> {
-        self.watchdog.guard("creating a pipeline", CALL_LIMIT, || {
-            let (device, f) = (self.device, &self.functions);
-            let info = ShaderModuleCreateInfo {
-                code_size: 4 * words.len(),
-                code: words.as_ptr(),
-                ..Default::default()
-            };
-            let mut module = ShaderModule::NULL;
-            // SAFETY: the words outlive the call.
-            check("vkCreateShaderModule", unsafe {
-                (f.create_shader_module)(device, &info, std::ptr::null(), &mut module)
-            })?;
-            let info = ComputePipelineCreateInfo {
-                stage: PipelineShaderStageCreateInfo {
-                    stage: SHADER_STAGE_COMPUTE,
-                    module,
-                    name: c"main".as_ptr(),
+        let pipeline: Result<_, String> =
+            self.watchdog.guard("creating a pipeline", CALL_LIMIT, || {
+                let (device, f) = (self.device, &self.functions);
+                let info = ShaderModuleCreateInfo {
+                    code_size: 4 * words.len(),
+                    code: words.as_ptr(),
                     ..Default::default()
-                },
-                layout: self.layout,
-                base_pipeline_index: -1,
-                ..Default::default()
-            };
-            let mut pipeline = Pipeline::NULL;
-            // SAFETY: as above; the module may go once the pipeline exists.
-            let result = unsafe {
-                (f.create_compute_pipelines)(
-                    device,
-                    PipelineCache::NULL,
-                    1,
-                    &info,
-                    std::ptr::null(),
-                    &mut pipeline,
-                )
-            };
-            // SAFETY: no pipeline creation uses the module any more.
-            unsafe { (f.destroy_shader_module)(device, module, std::ptr::null()) };
-            check("vkCreateComputePipelines", result)?;
-            Ok(ComputePipeline {
-                gpu: self,
-                handle: pipeline,
-            })
-        })
+                };
+                let mut module = ShaderModule::NULL;
+                // SAFETY: the words outlive the call.
+                check("vkCreateShaderModule", unsafe {
+                    (f.create_shader_module)(device, &info, std::ptr::null(), &mut module)
+                })?;
+                let info = ComputePipelineCreateInfo {
+                    stage: PipelineShaderStageCreateInfo {
+                        stage: SHADER_STAGE_COMPUTE,
+                        module,
+                        name: c"main".as_ptr(),
+                        ..Default::default()
+                    },
+                    layout: self.layout,
+                    base_pipeline_index: -1,
+                    ..Default::default()
+                };
+                let mut pipeline = Pipeline::NULL;
+                // SAFETY: as above; the module may go once the pipeline exists.
+                let result = unsafe {
+                    (f.create_compute_pipelines)(
+                        device,
+                        PipelineCache::NULL,
+                        1,
+                        &info,
+                        std::ptr::null(),
+                        &mut pipeline,
+                    )
+                };
+                // SAFETY: no pipeline creation uses the module any more.
+                unsafe { (f.destroy_shader_module)(device, module, std::ptr::null()) };
+                check("vkCreateComputePipelines", result)?;
+                Ok(ComputePipeline {
+                    gpu: self,
+                    handle: pipeline,
+                })
+            });
+        let pipeline = pipeline?;
+        self.check_validation()?;
+        Ok(pipeline)
     }
 
     /// A buffer of `bytes` for `usage` in memory of a type with every
@@ -376,65 +674,71 @@ impl Gpu {
         wanted: Flags,
         preferred: Flags,
     ) -> Result<GpuBuffer<'_>, String> {
-        self.watchdog.guard("creating a buffer", CALL_LIMIT, || {
-            let (device, f) = (self.device, &self.functions);
-            let info = BufferCreateInfo {
-                size: bytes,
-                usage,
-                sharing_mode: SHARING_MODE_EXCLUSIVE,
-                ..Default::default()
-            };
-            let mut buffer = GpuBuffer {
-                gpu: self,
-                buffer: Buffer::NULL,
-                memory: DeviceMemory::NULL,
-                mapped: std::ptr::null_mut(),
-                bytes,
-            };
-            // SAFETY: `info` outlives the call.
-            check("vkCreateBuffer", unsafe {
-                (f.create_buffer)(device, &info, std::ptr::null(), &mut buffer.buffer)
-            })?;
-            let mut requirements = MemoryRequirements::default();
-            // SAFETY: the buffer is this device's.
-            unsafe { (f.get_buffer_memory_requirements)(device, buffer.buffer, &mut requirements) };
-            let types = &self.memory.memory_types[..self.memory.memory_type_count as usize];
-            let fits = |index: usize, flags: Flags| {
-                requirements.memory_type_bits & (1 << index) != 0
-                    && types[index].property_flags & flags == flags
-            };
-            let index = (0..types.len())
-                .find(|&index| fits(index, wanted | preferred))
-                .or_else(|| (0..types.len()).find(|&index| fits(index, wanted)))
-                .ok_or_else(|| format!("no memory type has the flags {wanted:#x}"))?;
-            let info = MemoryAllocateInfo {
-                allocation_size: requirements.size,
-                memory_type_index: index as u32,
-                ..Default::default()
-            };
-            // SAFETY: as above.
-            check("vkAllocateMemory", unsafe {
-                (f.allocate_memory)(device, &info, std::ptr::null(), &mut buffer.memory)
-            })?;
-            // SAFETY: the memory is of a type the buffer takes, unbound,
-            // and as large as the buffer requires.
-            check("vkBindBufferMemory", unsafe {
-                (f.bind_buffer_memory)(device, buffer.buffer, buffer.memory, 0)
-            })?;
-            if wanted & MEMORY_PROPERTY_HOST_VISIBLE != 0 {
-                assert!(
-                    wanted & MEMORY_PROPERTY_HOST_COHERENT != 0,
-                    "a host-visible buffer is host-coherent"
-                );
-                let mut mapped = std::ptr::null_mut();
-                // SAFETY: host-visible memory, mapped once, whole.
-                check("vkMapMemory", unsafe {
-                    (f.map_memory)(device, buffer.memory, 0, !0, 0, &mut mapped)
+        let buffer: Result<_, String> =
+            self.watchdog.guard("creating a buffer", CALL_LIMIT, || {
+                let (device, f) = (self.device, &self.functions);
+                let info = BufferCreateInfo {
+                    size: bytes,
+                    usage,
+                    sharing_mode: SHARING_MODE_EXCLUSIVE,
+                    ..Default::default()
+                };
+                let mut buffer = GpuBuffer {
+                    gpu: self,
+                    buffer: Buffer::NULL,
+                    memory: DeviceMemory::NULL,
+                    mapped: std::ptr::null_mut(),
+                    bytes,
+                };
+                // SAFETY: `info` outlives the call.
+                check("vkCreateBuffer", unsafe {
+                    (f.create_buffer)(device, &info, std::ptr::null(), &mut buffer.buffer)
                 })?;
-                buffer.mapped = mapped.cast();
-            }
-            Ok(buffer)
-        })
+                let mut requirements = MemoryRequirements::default();
+                // SAFETY: the buffer is this device's.
+                unsafe {
+                    (f.get_buffer_memory_requirements)(device, buffer.buffer, &mut requirements)
+                };
+                let types = &self.memory.memory_types[..self.memory.memory_type_count as usize];
+                let fits = |index: usize, flags: Flags| {
+                    requirements.memory_type_bits & (1 << index) != 0
+                        && types[index].property_flags & flags == flags
+                };
+                let index = (0..types.len())
+                    .find(|&index| fits(index, wanted | preferred))
+                    .or_else(|| (0..types.len()).find(|&index| fits(index, wanted)))
+                    .ok_or_else(|| format!("no memory type has the flags {wanted:#x}"))?;
+                let info = MemoryAllocateInfo {
+                    allocation_size: requirements.size,
+                    memory_type_index: index as u32,
+                    ..Default::default()
+                };
+                // SAFETY: as above.
+                check("vkAllocateMemory", unsafe {
+                    (f.allocate_memory)(device, &info, std::ptr::null(), &mut buffer.memory)
+                })?;
+                // SAFETY: the memory is of a type the buffer takes, unbound,
+                // and as large as the buffer requires.
+                check("vkBindBufferMemory", unsafe {
+                    (f.bind_buffer_memory)(device, buffer.buffer, buffer.memory, 0)
+                })?;
+                if wanted & MEMORY_PROPERTY_HOST_VISIBLE != 0 {
+                    assert!(
+                        wanted & MEMORY_PROPERTY_HOST_COHERENT != 0,
+                        "a host-visible buffer is host-coherent"
+                    );
+                    let mut mapped = std::ptr::null_mut();
+                    // SAFETY: host-visible memory, mapped once, whole.
+                    check("vkMapMemory", unsafe {
+                        (f.map_memory)(device, buffer.memory, 0, !0, 0, &mut mapped)
+                    })?;
+                    buffer.mapped = mapped.cast();
+                }
+                Ok(buffer)
+            });
+        let buffer = buffer?;
+        self.check_validation()?;
+        Ok(buffer)
     }
 
     /// Points the descriptor set at the whole of `input` and `scratch`,
@@ -442,7 +746,7 @@ impl Gpu {
     /// the set bound, submits them, and waits for them, so both buffers
     /// stay borrowed until the device has finished with them; aborts the
     /// process when the submission fails, the device is lost, or the
-    /// submission has not finished [`FENCE_TIMEOUT`] after it started.
+    /// submission has not finished its fence timeout after it started.
     pub fn submit(
         &self,
         input: &GpuBuffer,
@@ -521,7 +825,8 @@ impl Gpu {
             command_buffer_infos: &buffer,
             ..Default::default()
         };
-        let deadline = Instant::now() + FENCE_TIMEOUT;
+        let fence_timeout = self.fence_timeout;
+        let deadline = Instant::now() + fence_timeout;
         let submitted = self.watchdog.guard("vkQueueSubmit2", CALL_LIMIT, || {
             // SAFETY: the buffer is executable, the fence unsignalled, and
             // the queue used by this thread alone.
@@ -538,19 +843,26 @@ impl Gpu {
             .as_nanos() as u64;
         let waited = self
             .watchdog
-            .guard("vkWaitForFences", FENCE_TIMEOUT + WAIT_MARGIN, || {
+            .guard("vkWaitForFences", fence_timeout + WAIT_MARGIN, || {
                 // SAFETY: the fence is this device's.
                 unsafe { (f.wait_for_fences)(device, 1, &self.fence, TRUE, timeout) }
             });
         match waited {
-            SUCCESS if Instant::now() > deadline => watchdog::abort(&format!(
-                "{}: a submission finished, but later than {FENCE_TIMEOUT:?} after it \
-                 started, so the kernel may have reset it",
-                self.name
-            )),
+            SUCCESS if Instant::now() > deadline => {
+                let note = if fence_timeout == FENCE_TIMEOUT {
+                    ", so the kernel may have reset it"
+                } else {
+                    ""
+                };
+                watchdog::abort(&format!(
+                    "{}: a submission finished, but later than {fence_timeout:?} after it \
+                     started{note}",
+                    self.name
+                ))
+            }
             SUCCESS => {}
             TIMEOUT => watchdog::abort(&format!(
-                "{}: a submission did not finish within {FENCE_TIMEOUT:?}",
+                "{}: a submission did not finish within {fence_timeout:?}",
                 self.name
             )),
             ERROR_DEVICE_LOST => watchdog::abort(&format!("{}: the device was lost", self.name)),
@@ -564,7 +876,8 @@ impl Gpu {
             check("vkResetFences", unsafe {
                 (f.reset_fences)(device, 1, &self.fence)
             })
-        })
+        })?;
+        self.check_validation()
     }
 }
 
@@ -583,9 +896,23 @@ impl Drop for Gpu {
                 (f.destroy_pipeline_layout)(device, self.layout, std::ptr::null());
                 (f.destroy_descriptor_set_layout)(device, self.set_layout, std::ptr::null());
                 (f.destroy_device)(device, std::ptr::null());
+                if let Some(validation) = &mut self.validation {
+                    validation.destroy_messenger(self.instance);
+                }
                 (self.instance_functions.destroy_instance)(self.instance, std::ptr::null());
             }
         });
+        if let Some(validation) = self.validation.take() {
+            let errors = validation.take_errors();
+            drop(validation);
+            if !errors.is_empty() && !std::thread::panicking() {
+                panic!(
+                    "{}: Vulkan validation error(s) during cleanup:\n{}",
+                    self.name,
+                    errors.join("\n")
+                );
+            }
+        }
     }
 }
 
@@ -640,6 +967,7 @@ fn find(manifest: &Path, major: i64, minor: i64) -> Result<Option<Found>, String
         Ok(Some((physical, properties))) => Ok(Some(Found {
             instance,
             functions,
+            validation: None,
             physical,
             properties,
             manifest: driver.manifest,
@@ -647,6 +975,95 @@ fn find(manifest: &Path, major: i64, minor: i64) -> Result<Option<Found>, String
         other => {
             // SAFETY: the instance has no child objects.
             unsafe { (functions.destroy_instance)(instance, std::ptr::null()) };
+            other.map(|_| None)
+        }
+    }
+}
+
+/// The first `VK_PHYSICAL_DEVICE_TYPE_CPU` physical device that `driver`
+/// enumerates, with its instance and optional validation messenger; `None`,
+/// the instance destroyed, when it enumerates none. O(d) for d devices,
+/// besides the driver's work.
+fn find_cpu(driver: icd::Driver, validate: bool) -> Result<Option<Found>, String> {
+    // SAFETY: the driver (or loader in validated CPU mode) stays loaded
+    // for the process lifetime.
+    let entry = unsafe { Entry::load(driver.get_instance_proc_addr) }
+        .map_err(|missing| missing.to_string())?;
+    let application = ApplicationInfo {
+        application_name: c"faetype device tests".as_ptr(),
+        api_version: API_VERSION_1_3,
+        ..Default::default()
+    };
+    let mut validation = validate.then(Validation::new);
+    let messenger_info = validation.as_ref().map(Validation::create_info);
+    let layers = [VALIDATION_LAYER.as_ptr()];
+    let extensions = [DEBUG_UTILS.as_ptr()];
+    let info = InstanceCreateInfo {
+        p_next: messenger_info
+            .as_ref()
+            .map_or(std::ptr::null(), |info| std::ptr::from_ref(info).cast()),
+        application_info: &application,
+        enabled_layer_count: if validate { layers.len() as u32 } else { 0 },
+        enabled_layer_names: if validate {
+            layers.as_ptr()
+        } else {
+            std::ptr::null()
+        },
+        enabled_extension_count: if validate { extensions.len() as u32 } else { 0 },
+        enabled_extension_names: if validate {
+            extensions.as_ptr()
+        } else {
+            std::ptr::null()
+        },
+        ..Default::default()
+    };
+    let mut instance = Instance::NULL;
+    // SAFETY: `info`, `messenger_info`, and the callback state they point
+    // to outlive the call.
+    check("vkCreateInstance", unsafe {
+        (entry.create_instance)(&info, std::ptr::null(), &mut instance)
+    })?;
+    // SAFETY: the instance was created with API version 1.3. A driver
+    // that lacks a command leaks the instance and validation state, as it
+    // lacks a way to destroy the instance.
+    let functions = match unsafe { InstanceFunctions::load(&entry, instance) } {
+        Ok(functions) => functions,
+        Err(missing) => {
+            std::mem::forget(validation);
+            return Err(missing.to_string());
+        }
+    };
+    if let Some(validation) = &mut validation {
+        if let Err(error) = validation.attach(&entry, instance) {
+            // SAFETY: the instance has no child objects left.
+            unsafe { (functions.destroy_instance)(instance, std::ptr::null()) };
+            return Err(error);
+        }
+    }
+    let found = (|| {
+        for physical in physical_devices(&functions, instance)? {
+            let mut properties = PhysicalDeviceProperties2::default();
+            // SAFETY: `properties` outlives the call.
+            unsafe { (functions.get_physical_device_properties2)(physical, &mut properties) };
+            if properties.properties.device_type == PHYSICAL_DEVICE_TYPE_CPU {
+                return Ok(Some((physical, properties.properties)));
+            }
+        }
+        Ok(None)
+    })();
+    match found {
+        Ok(Some((physical, properties))) => Ok(Some(Found {
+            instance,
+            functions,
+            validation,
+            physical,
+            properties,
+            manifest: driver.manifest,
+        })),
+        other => {
+            // SAFETY: the instance has no child objects other than
+            // `validation`'s messenger.
+            unsafe { destroy_instance_and_validation(&functions, instance, validation) };
             other.map(|_| None)
         }
     }
@@ -752,23 +1169,61 @@ fn compute_family(functions: &InstanceFunctions, physical: PhysicalDevice) -> Op
         .map(|index| index as u32)
 }
 
-/// Creates the device on `physical`, with one queue of a compute-only
-/// family at `LOW` global priority, `robustBufferAccess`, and
-/// `synchronization2`; returns it and the family. O(e + f) for e
-/// extensions and f queue families, besides the driver's work.
+/// The index of any family of `physical` with compute queues (used in CPU
+/// mode, where lavapipe exposes a single universal queue family). O(f) for
+/// f families.
+fn compute_family_any(functions: &InstanceFunctions, physical: PhysicalDevice) -> Option<u32> {
+    let mut count = 0;
+    // SAFETY: a null array asks for the count.
+    unsafe {
+        (functions.get_physical_device_queue_family_properties2)(
+            physical,
+            &mut count,
+            std::ptr::null_mut(),
+        )
+    };
+    let mut families = vec![QueueFamilyProperties2::default(); count as usize];
+    // SAFETY: the array holds `count` structures, all outliving the call.
+    unsafe {
+        (functions.get_physical_device_queue_family_properties2)(
+            physical,
+            &mut count,
+            families.as_mut_ptr(),
+        )
+    };
+    (0..(count as usize).min(families.len()))
+        .find(|&index| {
+            let family = families[index].queue_family_properties;
+            family.queue_flags & QUEUE_COMPUTE != 0 && family.queue_count > 0
+        })
+        .map(|index| index as u32)
+}
+
+/// Creates the device on `physical`, with `robustBufferAccess` and
+/// `synchronization2`; returns it and the chosen queue family. On hardware
+/// (`!cpu`), requires `VK_KHR_global_priority` and a compute-only family
+/// that takes `LOW` global priority. On CPU (`cpu`), accepts any compute
+/// queue family and enables no device extension. O(e + f) for e extensions
+/// and f queue families, besides the driver's work.
 fn device(
     functions: &InstanceFunctions,
     physical: PhysicalDevice,
     properties: &PhysicalDeviceProperties,
+    cpu: bool,
 ) -> Result<(Device, u32), String> {
     if properties.api_version < API_VERSION_1_3 {
         return Err("the device is below Vulkan 1.3".into());
     }
-    if !has_extension(functions, physical, GLOBAL_PRIORITY)? {
-        return Err("the device lacks VK_KHR_global_priority".into());
-    }
-    let family = compute_family(functions, physical)
-        .ok_or("the device has no compute-only queue family that takes LOW global priority")?;
+    let family = if cpu {
+        compute_family_any(functions, physical)
+            .ok_or("the device has no queue family with compute support")?
+    } else {
+        if !has_extension(functions, physical, GLOBAL_PRIORITY)? {
+            return Err("the device lacks VK_KHR_global_priority".into());
+        }
+        compute_family(functions, physical)
+            .ok_or("the device has no compute-only queue family that takes LOW global priority")?
+    };
     let mut synchronization2 = PhysicalDeviceSynchronization2Features::default();
     let mut features = PhysicalDeviceFeatures2 {
         p_next: (&raw mut synchronization2).cast(),
@@ -795,7 +1250,11 @@ fn device(
     };
     let priority = 0.0f32;
     let queue = DeviceQueueCreateInfo {
-        p_next: (&raw const low).cast(),
+        p_next: if cpu {
+            std::ptr::null()
+        } else {
+            (&raw const low).cast()
+        },
         queue_family_index: family,
         queue_count: 1,
         queue_priorities: &priority,
@@ -806,8 +1265,12 @@ fn device(
         p_next: (&raw const enabled).cast(),
         queue_create_info_count: 1,
         queue_create_infos: &queue,
-        enabled_extension_count: extensions.len() as u32,
-        enabled_extension_names: extensions.as_ptr(),
+        enabled_extension_count: if cpu { 0 } else { extensions.len() as u32 },
+        enabled_extension_names: if cpu {
+            std::ptr::null()
+        } else {
+            extensions.as_ptr()
+        },
         ..Default::default()
     };
     let mut device = Device::NULL;

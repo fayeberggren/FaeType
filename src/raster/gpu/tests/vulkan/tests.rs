@@ -8,8 +8,8 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use super::Watchdog;
 use super::types::*;
+use super::{Gpu, Watchdog, icd};
 
 #[test]
 fn structure_layouts_match_vulkan_core_h() {
@@ -47,6 +47,57 @@ fn structure_layouts_match_vulkan_core_h() {
     assert_eq!(offset_of!(PhysicalDeviceProperties, device_name), 20);
     assert_eq!(offset_of!(PhysicalDeviceProperties, limits), 296);
     assert_eq!(offset_of!(PhysicalDeviceProperties, sparse_properties), 800);
+    assert_eq!(
+        (
+            size_of::<DebugUtilsMessengerCreateInfoEXT>(),
+            align_of::<DebugUtilsMessengerCreateInfoEXT>()
+        ),
+        (48, 8)
+    );
+    assert_eq!(offset_of!(DebugUtilsMessengerCreateInfoEXT, flags), 16);
+    assert_eq!(
+        offset_of!(DebugUtilsMessengerCreateInfoEXT, message_severity),
+        20
+    );
+    assert_eq!(
+        offset_of!(DebugUtilsMessengerCreateInfoEXT, message_type),
+        24
+    );
+    assert_eq!(
+        offset_of!(DebugUtilsMessengerCreateInfoEXT, pfn_user_callback),
+        32
+    );
+    assert_eq!(
+        offset_of!(DebugUtilsMessengerCreateInfoEXT, p_user_data),
+        40
+    );
+    assert_eq!(
+        (
+            size_of::<DebugUtilsMessengerCallbackDataEXT>(),
+            align_of::<DebugUtilsMessengerCallbackDataEXT>()
+        ),
+        (96, 8)
+    );
+    assert_eq!(
+        offset_of!(DebugUtilsMessengerCallbackDataEXT, p_message_id_name),
+        24
+    );
+    assert_eq!(
+        offset_of!(DebugUtilsMessengerCallbackDataEXT, message_id_number),
+        32
+    );
+    assert_eq!(
+        offset_of!(DebugUtilsMessengerCallbackDataEXT, p_message),
+        40
+    );
+    assert_eq!(
+        offset_of!(DebugUtilsMessengerCallbackDataEXT, object_count),
+        80
+    );
+    assert_eq!(
+        offset_of!(DebugUtilsMessengerCallbackDataEXT, p_objects),
+        88
+    );
     assert_eq!(
         (
             size_of::<PhysicalDeviceProperties2>(),
@@ -386,6 +437,16 @@ fn structure_layouts_match_vulkan_core_h() {
 #[test]
 fn enumerants_match_vulkan_core_h() {
     assert_eq!((SUCCESS, TIMEOUT, ERROR_DEVICE_LOST), (0, 2, -4));
+    assert_eq!((FALSE, TRUE, PHYSICAL_DEVICE_TYPE_CPU), (0, 1, 4));
+    assert_eq!(
+        (
+            DEBUG_UTILS_MESSAGE_SEVERITY_WARNING,
+            DEBUG_UTILS_MESSAGE_SEVERITY_ERROR,
+            DEBUG_UTILS_MESSAGE_TYPE_GENERAL,
+            DEBUG_UTILS_MESSAGE_TYPE_VALIDATION,
+        ),
+        (0x100, 0x1000, 0x1, 0x2)
+    );
     assert_eq!(QUEUE_GLOBAL_PRIORITY_LOW, 128);
     assert_eq!(
         [
@@ -413,6 +474,7 @@ fn enumerants_match_vulkan_core_h() {
         [
             PhysicalDeviceFeatures2::default().s_type,
             QueueFamilyProperties2::default().s_type,
+            DebugUtilsMessengerCreateInfoEXT::default().s_type,
             DeviceQueueGlobalPriorityCreateInfo::default().s_type,
             QueueFamilyGlobalPriorityProperties::default().s_type,
             MemoryBarrier2::default().s_type,
@@ -425,6 +487,7 @@ fn enumerants_match_vulkan_core_h() {
         [
             1_000_059_000,
             1_000_059_005,
+            1_000_128_004,
             1_000_174_000,
             1_000_388_001,
             1_000_314_000,
@@ -492,4 +555,19 @@ fn the_watchdog_aborts_a_call_past_its_deadline() {
         "{stderr}"
     );
     assert!(!stderr.contains("past the deadline"), "{stderr}");
+}
+
+#[test]
+fn open_cpu_reports_missing_lavapipe_without_touching_hardware() {
+    if !icd::cpu_manifests().is_empty() {
+        return;
+    }
+    for validate in [false, true] {
+        let error = match Gpu::open_cpu(validate) {
+            Ok(gpu) => panic!("unexpected CPU device opened: {}", gpu.name),
+            Err(error) => error,
+        };
+        assert!(error.contains("vulkan-swrast"), "{error}");
+        assert!(error.contains("lvp_icd"), "{error}");
+    }
 }
