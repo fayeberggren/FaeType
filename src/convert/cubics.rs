@@ -174,7 +174,8 @@ impl Contour {
                     || near(steps[1][axis], steps[0][axis])
                     || near(steps[2][axis], steps[3][axis])
             });
-            if level && layer == 0 || dot(steps[1], steps[2]) <= 0.0 {
+            let along = dot(steps[1], steps[2]);
+            if level && layer == 0 || !along.is_finite() || along <= 0.0 {
                 return 0.0;
             }
             lengths = from_fn(|at| lengths[at] + dot(steps[1 + at], steps[1 + at]).sqrt());
@@ -206,8 +207,8 @@ impl Contour {
     /// How many of the segments from `first` to `end`, quadratic curves that join
     /// smoothly, of which `sampled` more come before them in the samples, one cubic
     /// curve follows within `tolerance` with its points on a grid of `scale` places
-    /// to the unit, and its handles. The work joins `work`. O(l × m log m) for l
-    /// layers and m = [`MOST`] curves.
+    /// to the unit, and its handles. The work joins `work`. O((l × m + s) log m)
+    /// for l layers with s shares and m = [`MOST`] curves.
     fn longest(
         &mut self,
         shape: &Shape,
@@ -364,8 +365,8 @@ impl Contour {
     /// points on a grid of 2^`grid` to the unit. It is turned round, ends where it
     /// starts, and starts where charstrings are shortest: after the line that takes
     /// the most bytes, or else at a corner or an extreme. The answer is whether any
-    /// took the place of several. The work joins `work`. O(p × l) for p points in l
-    /// layers, which end up in the order of this.
+    /// took the place of several. The work joins `work`. O(p × (l + s)) for p
+    /// points in l layers with s shares, which end up in the order of this.
     pub fn draw(
         &mut self,
         shape: &Shape,

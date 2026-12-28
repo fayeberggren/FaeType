@@ -318,13 +318,16 @@ impl Glyf<'_, '_> {
         self.scratch.again(base, &kept.flags, &kept.ends);
         self.layers.points[0].extend(&kept.points);
         for (region, by) in &kept.moved {
-            if !self.layers.still {
-                let layer = self.layers.of(*region);
-                let points = &mut self.layers.points[layer];
-                points.resize(base, [0.0; 2]);
-                points.extend(by);
-                self.layers.room(0);
+            if self.layers.still {
+                break;
             }
+            let layer = self.layers.of(*region);
+            if !self.layers.room(0) {
+                break;
+            }
+            let points = &mut self.layers.points[layer];
+            points.resize(base, [0.0; 2]);
+            points.extend(by);
         }
         self.layers.fill();
         self.layers.kept.insert(number, kept);
