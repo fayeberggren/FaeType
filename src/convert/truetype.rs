@@ -89,6 +89,9 @@ impl Contours {
             let place = |points: &Vec<[f64; 2]>| points[0].map(|value| value.floor() as i32);
             first.extend(peaks.iter().map(place));
             if let Some(&(start, count, anew)) = known.places.get(&key) {
+                if contours.on.len() + count > MAX_POINTS {
+                    return None;
+                }
                 let (on, layers) = known.points[start..].split_at(count);
                 contours.on.extend(on.iter().map(|on| on[0] != 0));
                 contours.ends.push(contours.on.len());
@@ -457,7 +460,9 @@ impl Variations {
             offsets.push(data.len() as u32);
         }
         for (glyph, own) in parts.iter().enumerate() {
-            if own.iter().any(|&(part, _)| dropped[usize::from(part)])
+            if own
+                .iter()
+                .any(|&(part, _)| dropped.get(usize::from(part)).copied().unwrap_or(false))
                 && let Some(held) = still.get_mut(glyph)
             {
                 *held = true;
@@ -637,6 +642,25 @@ mod tests {
         assert!(Contours::new(&failing, 0.5, &mut known, &mut 0).is_none());
         let (_, redrawn) = Contours::new(&one, 0.5, &mut known, &mut 0).unwrap();
         assert!(redrawn);
+    }
+
+    #[test]
+    fn repeated_known_contours_still_obey_max_points() {
+        let mut points = Vec::new();
+        let mut verbs = vec![Verb::Move];
+        for at in 0..100 {
+            points.push([at as f32, (at % 2) as f32 * 10.0]);
+            if at > 0 {
+                verbs.push(Verb::Line);
+            }
+        }
+        let repeat = MAX_POINTS / points.len() + 2;
+        let shape = Shape {
+            verbs: verbs.repeat(repeat),
+            layers: vec![points.repeat(repeat)],
+            ..Shape::default()
+        };
+        assert!(Contours::new(&shape, 0.5, &mut Known::default(), &mut 0).is_none());
     }
 
     #[test]
