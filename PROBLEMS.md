@@ -62,14 +62,6 @@ Open development problems, known limits, and performance gaps for FæType. Entri
 - **Check:** `git show master:docs/design.md | grep '165.000 px'` (true while it finds it)
 - **Found:** 22/12/2026
 
-### #350 — FæType: a converted variable font can lie a little farther from the original than its documentation promises
-- **Severity:** 1/10 (Low — about a thousandth of the letter size, which nobody can see; no letter is wrong)
-- **Where:** `src/convert/cubics.rs`, promise in `src/convert.rs`
-- **Problem:** curves converted from TrueType to CFF2 are promised to stay within 0,707/1.000 em. Between a font's masters SN Pro has a glyph at 1,17, and other real fonts reach 0,74, because joined curves are compared halfway from the default to each peak only. A few points close to an extreme are still lost (Alumni Sans Collegiate One SC, glyphs 786 and 787), `Loss::Curves` and `Loss::Still` can count too little, and Decovar grows from 296.868 to 506.408 bytes when it is converted there and back a second time.
-- **Fix:** suggested: one bound proven for the whole design space, or the comparison with neighbouring regions too. In work on `t3/convert-near`.
-- **Check:** `git log --oneline -5 master -- src/convert/cubics.rs` (no commit about the distance between masters = still true)
-- **Found:** 24/12/2026
-
 ## Upstream reference quirks
 
 ### #285 — FreeType: one code of Expert Encoding leads to the wrong glyph
