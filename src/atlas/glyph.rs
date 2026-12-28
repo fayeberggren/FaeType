@@ -448,7 +448,8 @@ impl GlyphCache {
     /// [`crate::atlas::MAX_ENTRY`] a side or with every coverage page full and
     /// used this frame, for the caller
     /// to draw as strips ([`Drawn::Strips`]). An outline that only the CPU
-    /// draws ([`crate::raster::Shape::is_large`]) is drawn here, for the
+    /// draws ([`crate::raster::Shape::is_large`] or with points outside its
+    /// raster) is drawn here, for the
     /// caller to upload ([`Drawn::Upload`]), or as an image
     /// ([`Drawn::Image`]). One that covers no pixel draws nothing, and one
     /// that is refused `.notdef`'s coverage under `.notdef`'s key, as the
@@ -502,7 +503,7 @@ impl GlyphCache {
             height,
         } = raster;
         let (key, kind, origin) = (outline.0.clone(), Kind::Coverage, [x, y]);
-        if scratch.figure().shape().is_large() {
+        if !scratch.figure().suits_gpu() {
             let mut pixels = vec![0; width as usize * height as usize];
             scratch.fill(&mut pixels, width as usize);
             let image = Image {

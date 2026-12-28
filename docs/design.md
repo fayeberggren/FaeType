@@ -2491,7 +2491,8 @@ the pages.
 
 `RasterBatch` holds a frame's jobs, their points and walks, and the sequences
 they are split into, each within the scratch. `RasterBatch::push` adds what
-fills a glyph or a path, and `RasterBatch::push_strip` a strip.
+fills a glyph or a path, `RasterBatch::push_strip` a strip, and
+`RasterBatch::fits` says whether a single job of a given size fits the scratch.
 `RasterBatch::words` lays them out as the kernels read them, with each coverage
 row's job and row:
 

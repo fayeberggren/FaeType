@@ -421,6 +421,13 @@ impl RasterBatch {
         self.jobs.is_empty()
     }
 
+    /// Whether a single `width` × `height` job fits in [`SCRATCH`]: its
+    /// accumulation cells and padded coverage words together, 4 bytes each.
+    /// O(1).
+    pub fn fits(width: u32, height: u32) -> bool {
+        job_bytes(width, height).is_some_and(|bytes| bytes <= SCRATCH)
+    }
+
     /// Adds the job of filling `figure` into an image of its raster's size,
     /// in the last sequence or, when that would pass the scratch, a new one;
     /// returns its index. `None`, nothing added, for a figure that only the CPU
@@ -429,7 +436,8 @@ impl RasterBatch {
     ///
     /// # Panics
     ///
-    /// When the job alone passes the scratch.
+    /// When the job alone passes the scratch ([`RasterBatch::fits`]), or the
+    /// batch already holds [`LAST`] jobs.
     pub fn push(&mut self, figure: &Figure) -> Option<usize> {
         let (Raster { width, height, .. }, shape) = (figure.raster(), figure.shape());
         (figure.suits_gpu()).then(|| self.push_polylines(width, height, 0, shape.polylines()))
@@ -440,15 +448,36 @@ impl RasterBatch {
     ///
     /// # Panics
     ///
-    /// As there, which takes more than 13.107 tiles.
+    /// As there, which takes more than 13.107 tiles, or if the strip's width
+    /// overflows `u32`.
     pub fn push_strip(&mut self, tiling: &Tiling, strip: &Strip) -> usize {
-        let walks = &tiling.walks[strip.walks.start as usize..strip.walks.end as usize];
+        let width = strip
+            .tiles
+            .checked_mul(TILE)
+            .expect("a strip's width overflows u32");
+        let bytes = self.check_job(width, TILE);
         let index = self.jobs.len() as u32;
-        self.walks.extend(walks.iter().map(|walk| Walk {
-            tag: walk.tag | index,
-            ..*walk
-        }));
-        self.push_job(strip.tiles * TILE, TILE, strip.winding)
+        if width != 0 {
+            let walks = &tiling.walks[strip.walks.start as usize..strip.walks.end as usize];
+            self.walks.extend(walks.iter().map(|walk| Walk {
+                tag: walk.tag | index,
+                ..*walk
+            }));
+        }
+        self.push_job(width, TILE, strip.winding, bytes)
+    }
+
+    /// Checks that a `width` × `height` job fits the scratch and its tag fits
+    /// below [`LAST`], returning the scratch bytes it takes. O(1).
+    fn check_job(&self, width: u32, height: u32) -> u64 {
+        let Some(bytes) = job_bytes(width, height).filter(|&bytes| bytes <= SCRATCH) else {
+            panic!("a {width} × {height} job passes the scratch");
+        };
+        assert!(
+            self.jobs.len() < LAST as usize,
+            "a batch holds at most {LAST} jobs"
+        );
+        bytes
     }
 
     /// Adds the job of `polylines` that lie within its image. O(p) for p
@@ -460,32 +489,31 @@ impl RasterBatch {
         winding: i32,
         polylines: &Polygons,
     ) -> usize {
+        let bytes = self.check_job(width, height);
         let index = self.jobs.len() as u32;
-        for polyline in polylines.contours() {
-            let points = polyline.iter().map(|&[x, y]| [x as u32, y as u32, index]);
-            self.points.extend(points);
-            if let Some([.., tag]) = self.points.last_mut() {
-                *tag |= LAST;
+        if width != 0 && height != 0 {
+            self.points.reserve(polylines.points.len());
+            for polyline in polylines.contours() {
+                let points = polyline.iter().map(|&[x, y]| [x as u32, y as u32, index]);
+                self.points.extend(points);
+                if let Some([.., tag]) = self.points.last_mut() {
+                    *tag |= LAST;
+                }
             }
         }
-        self.push_job(width, height, winding)
+        self.push_job(width, height, winding, bytes)
     }
 
-    /// Adds the job of the points and walks after the last job's. O(1).
-    fn push_job(&mut self, width: u32, height: u32, winding: i32) -> usize {
+    /// Adds the job of the points and walks after the last job's, taking
+    /// `bytes` of scratch. O(1).
+    fn push_job(&mut self, width: u32, height: u32, winding: i32, bytes: u64) -> usize {
         let index = self.jobs.len() as u32;
         let [points, walks] = [self.points.len(), self.walks.len()].map(|len| len as u32);
         let (first_point, first_walk) =
             (self.jobs.last()).map_or((0, 0), |job| (job.points.end, job.walks.end));
         let words = |cells: u32, words: u32| 4 * (u64::from(cells) + u64::from(words));
-        let pixels = u64::from(width) * u64::from(height);
-        let taken = pixels + u64::from(width.div_ceil(4)) * u64::from(height);
-        assert!(
-            4 * taken <= SCRATCH,
-            "a {width} × {height} job passes the scratch"
-        );
         let fits = (self.sequences.last())
-            .is_some_and(|sequence| words(sequence.cells, sequence.words) + 4 * taken <= SCRATCH);
+            .is_some_and(|sequence| words(sequence.cells, sequence.words) + bytes <= SCRATCH);
         if !fits {
             self.sequences.push(Sequence {
                 jobs: index..index,
@@ -508,9 +536,11 @@ impl RasterBatch {
             coverage: sequence.words,
             sequence: number,
         };
-        self.rows += height;
-        sequence.cells += width * height;
-        sequence.words += job.out_stride() * height;
+        if width != 0 && height != 0 {
+            self.rows += height;
+            sequence.cells += width * height;
+            sequence.words += job.out_stride() * height;
+        }
         sequence.jobs.end = index + 1;
         sequence.points.end = points;
         sequence.walks.end = walks;
@@ -518,6 +548,13 @@ impl RasterBatch {
         self.jobs.push(job);
         index as usize
     }
+}
+
+/// The bytes of scratch a `width` × `height` job takes: its cells and padded
+/// coverage words, 4 bytes each, or `None` if that overflows `u64`. O(1).
+fn job_bytes(width: u32, height: u32) -> Option<u64> {
+    let words = u64::from(width).checked_add(u64::from(width.div_ceil(4)))?;
+    words.checked_mul(u64::from(height))?.checked_mul(4)
 }
 
 /// Where a batch's tables start among the words the kernels read.
@@ -541,14 +578,16 @@ impl RasterBatch {
         let walks = points + self.points.len() * POINT_WORDS;
         out.reserve(walks + self.walks.len() * WALK_WORDS - jobs);
         for job in &self.jobs {
-            out.extend(job.words());
+            out.extend_from_slice(&job.words());
         }
         for (index, job) in (0..).zip(&self.jobs) {
-            out.extend((0..job.height).flat_map(|row| [index, row]));
+            if job.width != 0 {
+                out.extend((0..job.height).flat_map(|row| [index, row]));
+            }
         }
-        out.extend(self.points.as_flattened());
+        out.extend_from_slice(self.points.as_flattened());
         for walk in &self.walks {
-            out.extend(walk.words());
+            out.extend_from_slice(&walk.words());
         }
         let [jobs, rows, points, walks] = [jobs, rows, points, walks].map(|at| at as u32);
         Tables {
@@ -1010,5 +1049,104 @@ pub mod tests {
         assert_eq!(work, Some(walked + tiles));
         assert_eq!(path.figure(FillRule::NonZero, 1.0, 1.0, &mut figure), None);
         assert!(figure.shape().polylines().points.is_empty());
+    }
+
+    #[test]
+    fn checks_whether_a_job_fits_the_scratch_without_overflowing() {
+        assert!(RasterBatch::fits(0, 0));
+        assert!(RasterBatch::fits(0, u32::MAX));
+        assert!(RasterBatch::fits(u32::MAX, 0));
+        assert!(!RasterBatch::fits(u32::MAX, u32::MAX));
+        // 16 MiB = 4.194.304 words.
+        assert!(RasterBatch::fits(1, 2_097_152));
+        assert!(!RasterBatch::fits(1, 2_097_153));
+        assert!(RasterBatch::fits(3_355_443, 1));
+        assert!(!RasterBatch::fits(3_355_444, 1));
+        assert!(RasterBatch::fits(4096, 819));
+        assert!(!RasterBatch::fits(4096, 820));
+    }
+
+    #[test]
+    fn skips_points_walks_and_rows_for_empty_jobs() {
+        let mut batch = RasterBatch::default();
+        let line = polygon(&[[0, 0], [0, 0]]);
+        assert_eq!(batch.push_polylines(0, 4, 2, &line), 0);
+        assert_eq!(batch.push_polylines(4, 0, -1, &line), 1);
+        let mut tiling = Tiling::default();
+        let square = figure(&polygon(&[[0, 0], [256, 0], [256, 256], [0, 256]]), [1, 1]);
+        assert!(tiling.build(&square));
+        let empty_strip = Strip {
+            row: 0,
+            column: 0,
+            tiles: 0,
+            winding: 3,
+            walks: tiling.strips[0].walks.clone(),
+        };
+        assert_eq!(batch.push_strip(&tiling, &empty_strip), 2);
+        assert_eq!(batch.jobs.len(), 3);
+        assert!(batch.points.is_empty());
+        assert!(batch.walks.is_empty());
+        assert_eq!(batch.rows, 0);
+        for index in 0..3 {
+            assert_eq!(gpu::coverage(&batch, index), None);
+        }
+        let mut out = Vec::new();
+        let tables = batch.words(&mut out);
+        assert_eq!(tables.rows - tables.jobs, (3 * JOB_WORDS) as u32);
+        assert_eq!(tables.points, tables.rows);
+        assert_eq!(tables.walks, tables.points);
+        assert_eq!(out.len(), tables.walks as usize);
+    }
+
+    #[test]
+    fn leaves_the_batch_unchanged_when_an_oversized_job_panics() {
+        let mut batch = RasterBatch::default();
+        let square = figure(&polygon(&[[0, 0], [256, 0], [256, 256], [0, 256]]), [1, 1]);
+        assert_eq!(batch.push(&square), Some(0));
+        let before = (
+            batch.jobs.len(),
+            batch.points.len(),
+            batch.walks.len(),
+            batch.sequences.len(),
+            batch.rows,
+        );
+        let oversized = polygon(&[[0, 0], [256, 256], [0, 256]]);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            batch.push_polylines(4096, 820, 0, &oversized);
+        }));
+        assert!(result.is_err());
+        assert_eq!(
+            (
+                batch.jobs.len(),
+                batch.points.len(),
+                batch.walks.len(),
+                batch.sequences.len(),
+                batch.rows,
+            ),
+            before
+        );
+        let mut tiling = Tiling::default();
+        assert!(tiling.build(&square));
+        let huge_strip = Strip {
+            row: 0,
+            column: 0,
+            tiles: 13_108,
+            winding: 0,
+            walks: tiling.strips[0].walks.clone(),
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            batch.push_strip(&tiling, &huge_strip);
+        }));
+        assert!(result.is_err());
+        assert_eq!(
+            (
+                batch.jobs.len(),
+                batch.points.len(),
+                batch.walks.len(),
+                batch.sequences.len(),
+                batch.rows,
+            ),
+            before
+        );
     }
 }
