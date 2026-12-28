@@ -91,7 +91,11 @@ fn try_these<'a, S: Borrow<Subtable>>(
     let mut out = |job: &Job, its: &Subtable| {
         let beside = || *beside.get_or_insert_with(|| job.row.beside_of(place, &open.view));
         let looked = its.near.rules_out(beside);
-        looked.inspect(|&looked| saw = saw.max(looked)).is_some()
+        if let Some(looked) = looked {
+            saw = saw.max(looked);
+            job.row.looked_beside(place, looked == Saw::Next);
+        }
+        looked.is_some()
     };
     let mut next = match out(job, first.0.borrow()) {
         true => next_begun(job, open, others, place, level, |its| out(job, its)),
@@ -178,6 +182,7 @@ fn call(job: &mut Job, records: &[u8], start: usize, level: u8) -> Place {
     let inside = job.recipe.entries[usize::from(job.entry)].inside;
     let first = job.taken.get(start).filter(|_| inside);
     let own = first.map(|&first| job.row[first].syllable);
+    let begins = job.taken.get(start).map_or(0, |&at| job.row.cluster(at));
     for record in records.chunks_exact(4) {
         // N9.
         if level == LEVELS || !job.work.ask(1) {
@@ -213,6 +218,11 @@ fn call(job: &mut Job, records: &[u8], start: usize, level: u8) -> Place {
             taken.drain(behind..taken.len().min(behind + fewer));
             taken[behind..].iter_mut().for_each(|later| *later -= fewer);
             end = place.max(end.saturating_sub(fewer));
+            if own.is_none()
+                && let Some(&last) = taken.last()
+            {
+                job.row.moves_up(begins, last);
+            }
             // The glyph may have been the last one of the row, or of the
             // syllable that the rule keeps to.
             let (row, last) = (&job.row, job.row.len());
@@ -256,6 +266,7 @@ pub(super) fn has_form(job: &Job, entries: Range<u16>, glyphs: &[u16]) -> Form {
 pub(super) mod tests {
     use super::*;
     use crate::shape::compare::tests::{chain, words};
+    use crate::shape::notes::Notes;
     use crate::shape::substitute::tests::{array, glyphs, listing, with_tables};
     use crate::shape::*;
     use crate::tables::layout::tests::coverage1;
@@ -374,6 +385,51 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_position_names_the_next_glyph_once_its_own_is_gone() {
+        let lookups: [Written; 3] = [
+            (5, 0, &[("a", contexts(&[("", &[0, 1, 0, 2])]))]),
+            (2, 0, &[("a", listing(&[1, 0], &[array(&[])]))]),
+            (1, 0, &[("b", delta(1))]),
+        ];
+        let try_at_1 = |job: &mut Job| {
+            let layout = job.layout().expect("a table");
+            let lookup = layout.lookup(0).expect("a lookup");
+            let open = job.open(lookup.flags, lookup.mark_set).expect("a table");
+            try_at(job, &open, lookup.subtables().flatten(), 1, 0)
+        };
+        let across = |job: &mut Job| {
+            let mut own = job.recipe.clone();
+            own.entries[0].inside = false;
+            go_by(job, own);
+        };
+        with(&lookups, "xab", &Work::of_run(3), |job| {
+            across(job);
+            job.row.notes = Some(Notes::new(3).into());
+            assert!(try_at_1(job).matched);
+            assert_eq!(glyphs(job), "xc");
+            // So `a` and `b` come out together.
+            let notes = job.row.notes.take().expect("the notes");
+            assert!(notes.joins.end().before(2));
+        });
+        with(&lookups, "xa", &Work::of_run(2), |job| {
+            across(job);
+            job.row.reserve(2, 2);
+            job.row.notes = Some(Notes::new(2).into());
+            assert!(try_at_1(job).matched);
+            let notes = job.row.notes.take().expect("the notes");
+            assert_eq!(notes.looks, [[2, 2, 3]]);
+        });
+        // One that stays inside its syllable stops at the syllable's end.
+        with(&lookups, "xa|b", &Work::of_run(3), |job| {
+            job.row.notes = Some(Notes::new(3).into());
+            assert!(try_at_1(job).matched);
+            assert_eq!(glyphs(job), "xb");
+            let notes = job.row.notes.take().expect("the notes");
+            assert!(!notes.joins.end().before(2) && notes.looks.is_empty());
+        });
+    }
+
+    #[test]
     fn flags_leave_the_first_glyph_alone_in_a_lookup_that_a_rule_calls() {
         let lookups: [Written; 2] = [
             (1, flag::IGNORE_MARKS, &[("am", delta(1))]),
@@ -473,6 +529,42 @@ pub(super) mod tests {
                 assert_eq!(glyphs(job), "abc");
             });
         }
+    }
+
+    #[test]
+    fn a_rule_ruled_out_by_its_neighbour_still_notes_the_look() {
+        // Format-3 chained contexts: one asks for `z` behind `a`, one before `a`.
+        let mut ahead = words(&[3, 0, 1, 0, 1, 14, 0]);
+        ahead.extend(coverage1(&[b'z'.into()]));
+        let mut before = words(&[3, 1, 14, 1, 0, 0, 0]);
+        before.extend(coverage1(&[b'z'.into()]));
+        let lookups: [Written; 2] = [(6, 0, &[("a", ahead)]), (6, 0, &[("a", before)])];
+        with(&lookups, "cac", &Work::of_run(9), |job| {
+            for (lookup, expected_saw, break_at, expected_own) in
+                [(0, Saw::Next, 2, [1, 0]), (1, Saw::More, 1, [0, 1])]
+            {
+                let layout = job.layout().expect("a table");
+                let lkp = layout.lookup(lookup).expect("a lookup");
+                let open = job.open(lkp.flags, lkp.mark_set).expect("a table");
+                let subtables: Vec<_> = lkp.subtables().flatten().collect();
+                // Two failures teach `Near` what can't stand beside `a`.
+                for _ in 0..2 {
+                    assert!(!try_at(job, &open, subtables.iter(), 1, 0).matched);
+                }
+                let beside = job.row.beside_of(1, &open.view);
+                assert_eq!(subtables[0].near.rules_out(|| beside), Some(expected_saw));
+                // Now `Near` skips the subtable, and `Notes` still sees the look.
+                let notes = Notes::new(3);
+                notes.begin(job.row.point(1), false);
+                job.row.notes = Some(notes.into());
+                let tried = try_at(job, &open, subtables.iter(), 1, 0);
+                assert!(!tried.matched && tried.saw == expected_saw);
+                let mut notes = *job.row.notes.take().expect("the notes");
+                assert!(notes.has_looked());
+                notes.end(false);
+                assert_eq!(notes.across(break_at)[0], expected_own);
+            }
+        });
     }
 
     #[test]

@@ -4,12 +4,13 @@
 use std::ops::Range;
 
 use super::held::{add_sums, learn, mark};
+use super::notes::stand;
 use super::recipe::settle;
 use super::row::ASK;
 use super::rules::try_at;
 use super::syllable::cut;
 use super::work::SYLLABLE;
-use super::{Entry, Job, Open, Place};
+use super::{Entry, Job, Open, Place, Tried};
 
 /// All that happens between reading and placing: the cut into syllables, the
 /// steps and settings before every lookup, and the entries of `GSUB` with the
@@ -22,18 +23,32 @@ pub(super) fn substitutions(job: &mut Job) {
             job.row.flag(syllable.start..syllable.end);
         }
     }
-    let [before, behind] = recipe.part.first;
-    before.iter().for_each(|step| step(job));
-    settle(job);
-    behind.iter().for_each(|step| step(job));
+    changes(job, 0, |job| {
+        let [before, behind] = recipe.part.first;
+        before.iter().for_each(|step| step(job));
+        settle(job);
+        behind.iter().for_each(|step| step(job));
+    });
 
     let mut start = 0;
     for &(end, step) in &recipe.steps {
         walk(job, start..end);
-        step(job);
+        changes(job, end, step);
         start = end;
     }
     walk(job, start..recipe.placing);
+}
+
+/// Takes a `step` before entry `end`, and notes that it changes the glyphs, if the run
+/// is learnt from. O(entries) then, but for the step.
+fn changes(job: &mut Job, end: u16, step: impl FnOnce(&mut Job)) {
+    if job.row.notes.is_some() {
+        stand(job, job.recipe.across(end));
+    }
+    step(job);
+    if let Some(notes) = &mut job.row.notes {
+        notes.changed = true;
+    }
 }
 
 /// Tries each of `entries` in turn at every glyph of the row where it may act:
@@ -97,6 +112,15 @@ fn pass(job: &mut Job, number: u16) {
     if !job.work.pass(16 + job.row.len() as u64) {
         return;
     }
+    if job.row.notes.is_some() {
+        // What stays inside a syllable is nothing to the others before an entry may look
+        // across.
+        let from = match entry.inside {
+            true => job.recipe.across(number + 1),
+            false => number + 1,
+        };
+        stand(job, from);
+    }
     let (bit, learns) = (1 << (number % 64), job.held.is_some());
     if entry.backwards {
         for place in (0..job.row.len()).rev() {
@@ -117,6 +141,9 @@ fn pass(job: &mut Job, number: u16) {
         }
     }
     job.row.forget_passed();
+    if job.row.notes.is_some() && !entry.inside {
+        stand(job, 0);
+    }
 }
 
 /// Tries `entry`, the one at work, whose lookup is `open`, at `place` if it may
@@ -129,13 +156,43 @@ fn go_on(job: &mut Job, entry: &Entry, open: &Open, place: Place, learns: bool) 
     if !marked && !(open.view.is_on(record) && entry.sieve.may_hold(record.glyph)) {
         return place + 1;
     }
+    if let Some(notes) = &job.row.notes {
+        notes.begin(job.row.point(place), entry.inside);
+    }
+    let count = job.row.len();
     let recipe = job.recipe;
     let subtables = recipe.that_may_begin(entry, record.glyph, job.work);
     let tried = try_at(job, open, subtables, place, 0);
+    let notes = job.row.notes.as_ref();
+    if notes.is_some_and(|notes| tried.matched || notes.has_looked()) {
+        note(job, entry, place, count, &tried);
+    }
     if learns {
         learn(job, &open.view, place, &tried);
     }
     if tried.matched { tried.on } else { place + 1 }
+}
+
+/// Notes what `tried`, a try of `entry` at `place` of a row of `count` glyphs, shows of
+/// the rules, in a run that is learnt from: how far it looked, and that no try begins at
+/// the others of the glyphs that it took. O(1).
+#[inline(never)]
+fn note(job: &mut Job, entry: &Entry, place: Place, count: usize, tried: &Tried) {
+    if tried.matched && tried.on > place + 1 {
+        let ends = [place, tried.on - 1].map(|place| job.row.cluster(place));
+        job.row.bind(ends[0], ends[1]);
+    }
+    let substitutes = job.entry < job.recipe.placing;
+    let made = tried.on.saturating_sub(place);
+    let taken = (made + count).saturating_sub(job.row.len());
+    let several = tried.matched && (made, taken) != (1, 1) && !entry.inside;
+    if let Some(notes) = &mut job.row.notes {
+        if several {
+            notes.take(made, taken);
+        }
+        notes.end(tried.matched);
+        notes.changed |= tried.matched && substitutes || several;
+    }
 }
 
 #[cfg(test)]

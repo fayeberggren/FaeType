@@ -791,6 +791,7 @@ stands in the [module's documentation](../src/shape/mod.rs).
 | `row.rs`, `breaks.rs` | The run's glyphs, and every change to them; where the text can't be cut |
 | `syllable.rs`, `script/` | What single scripts do |
 | `walk.rs` | Where each lookup is tried, and in what order |
+| `pieces.rs`, `notes.rs` | Text that is [put together](#text-shaped-before) from what earlier runs had, and what a run shows of how far its rules reach |
 | `held.rs`, `ledger.rs` | What runs [learn](#what-a-face-keeps) of the font for the next ones |
 | `sieve.rs` | The glyphs that a lookup can begin at, in a few bits |
 | `rules.rs`, `compare.rs`, `sets.rs`, `substitute.rs` | One lookup at one glyph |
@@ -1018,9 +1019,74 @@ rules, coverages and values that its glyphs lead it to. Each is judged there, by
 [one rule](shaping/shaping.md#what-is-not-there). `morx` is checked and `kern`
 indexed once, before their first use. No lock is held while a run shapes.
 
-**What runs learn.** What an entry does at a glyph mostly depends on this glyph
-and the next one alone. So the runs of one recipe at the same coordinates share
-a *box* (`held.rs`), which has
+The runs of one recipe at the same coordinates share what they have learnt: the
+[pieces](#text-shaped-before) of the text shaped so far, and a
+[box](#what-a-glyph-does) with what the rules do. If a rule asks for the size, they
+share it with runs of that size alone. A run takes all this along and brings it back,
+so threads never wait for each other. One that finds it gone starts anew. The first
+run of a request has nothing, unless its text has 64.000 bytes or more: learning makes
+a short run a third dearer, and many a face shapes one short text and no more.
+
+**Its size is bounded.** The recipes of a face and what their runs have learnt take
+2 MiB at most while no run is at work. Past that what was longest unused leaves.
+Pieces and boxes of 1 MiB learn nothing more, and a recipe keeps those of at most 16
+different coordinates and sizes.
+
+#### Text shaped before
+
+Text is made of few things. So a run that comes after others looks nearly all of its
+text up (`pieces.rs`), at 200 to 400 instructions a glyph in most scripts.
+
+A run falls into *pieces*, whose glyphs come out the same whatever stands beside
+them. A piece is one *letter*, a character with the form that its neighbours give
+it, or the letters that a rule, a cluster or a syllable has joined. Kept is
+
+| For | |
+|---|---|
+| A letter | The number of its piece |
+| A piece | Its glyphs, 10 bytes each, and the numbers of its first and its last *side* |
+| A side | What rules see from beyond that end: the letters there, and the glyphs nearest to it as they were from entry to entry, with those that one try took or made together. They are as many as the piece's own tries had looked at before one looked across |
+| A piece and the next letter | That they join, and to which piece |
+| Two letters, or two sides | That they stay apart, with what the pair adds to the first one's advance, and whether a break between them is unsafe |
+
+Nothing is kept of two letters side by side if no try in the one looks at the next
+and none in the other looks back, as with most ideographs.
+
+- **What isn't known is learnt in a lesson.** The unknown places of about 512 bytes,
+  each with the piece before it and the one behind it, are put one behind the other
+  and shaped as one text. It goes the way of every run, but notes how far each try
+  looks, what each change joins, and what each pair adds. From that it falls into
+  pieces. What a text shows of its pieces holds wherever they stand, so a text made up
+  for that teaches as well as a real one. If a rule takes in more than the pieces
+  beside a place, the place is learnt by itself, with 8 to 128 characters around it.
+  The first lesson goes without a box, as that costs more to fill than it gives back
+  for a short text, and once runs need no lessons the box is let go.
+- **It never changes a result.** Take a run whose pieces and pairs are all known, and
+  go through its tries in their order. If all before one have done to each piece what
+  they did in the lesson that it was learnt from, this one sees what it saw then,
+  and does the same: a try that looks farther than the piece beside its own has
+  joined the pieces between. A pair is known by its sides only if no try across the
+  break looked past them. For what can look across from a piece begins at glyphs that
+  its side shows, and sees the same there. At the end of the run a piece comes out as
+  beside any that it stays apart from, since no rule asks for nothing. Only the table
+  `kern` does from right to left, where a mark begins a pair at the end alone. There the
+  end is looked up like a piece. `pieces/tests.rs` compares runs that are put together
+  with runs through the lookups, on random fonts.
+- **Some runs are left to the lookups:** with `morx`; with a table `kern` that moves
+  glyphs across the line; turned round; with a feature on a part of the text, or a
+  drawn alternate; that begin with a mark; and Indic ones that begin inside a word. So
+  is one with something new beside a fraction slash or a stretching mark, one with a
+  piece of more than 400 glyphs, and one where 128 characters around a place don't
+  show how far a rule looks.
+- **Lessons take from the run's [work](#work-and-its-limits)**, a sixteenth at most,
+  and one notes 3,2 MB at most. A run that would need more goes through the lookups.
+- **Once there is no more room,** the run at work goes through the lookups, and the next
+  one starts again from nothing.
+
+#### What a glyph does
+
+What an entry does at a glyph mostly depends on this glyph and the next one alone. So
+for the lookups the box has (`held.rs`)
 
 | For | |
 |---|---|
@@ -1033,18 +1099,10 @@ a *box* (`held.rs`), which has
   with a box in any state with runs without one, on random fonts.
 - **Sets of entries are kept once.** Many glyphs share one, so a glyph or a pair
   takes 8 bytes: its key, the number of its set, and its sum.
-- **The first run of a request has none.** Learning makes a short run a fifth
-  dearer, and many a face shapes one short text and no more.
-- **A run takes the box along** and brings it back, so threads never wait for
-  each other. One that finds it gone starts another.
 - **What a run learns counts apart**, up to a sixteenth of its
   [work](#work-and-its-limits). So with a box no run spends more than without.
   As it may spend less, a hostile font's text can depend at the limit on what was
   shaped before, but a real font's never does.
-- **Its size is bounded.** The recipes and boxes of a face take 2 MiB at most
-  while no run is at work. Past that the boxes and requests that were longest
-  unused leave. A box of 2 MiB learns nothing more, and a recipe keeps at most 16
-  boxes.
 
 ### Shaping cache
 

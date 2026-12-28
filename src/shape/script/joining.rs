@@ -12,8 +12,10 @@ use crate::shape::read::{before, behind};
 use crate::shape::recipe::{ask, plain};
 use crate::shape::row::Row;
 use crate::shape::script::common::stage;
+use crate::shape::work::Work;
 use crate::shape::{
-    Ask, CONTEXT, Direction, Home, Job, Part, Place, Record, ShapedGlyph, Shaper, Stage, history,
+    Ask, CONTEXT, Direction, Home, Job, Part, Place, Record, Run, ShapedGlyph, Shaper, Stage,
+    history,
 };
 use crate::unicode::props::GeneralCategory::{Lm, Lo, Nd, Nl, No, Sc, Sk, Sm, So};
 use crate::unicode::props::{JoiningGroup, JoiningType, Properties, Script, get};
@@ -133,7 +135,7 @@ pub(in crate::shape) fn forms(job: &mut Job) {
         }
     }
     waiting.meet(last, end, row, &switches, selectors);
-    row.flag(waiting.start..end);
+    row.flag_letters(waiting.start..end);
     // Past a context's length of marks, a line that is cut before the first letter
     // doesn't see the one before the run.
     let marks = (0..end)
@@ -142,6 +144,7 @@ pub(in crate::shape) fn forms(job: &mut Job) {
     let joins = first.joining_type != JoiningType::U;
     if joins && (1..end).contains(&marks) && marks + passed >= CONTEXT {
         row.flag(0..marks + 1);
+        row.notes.iter().for_each(|notes| notes.strays.set(true));
     }
     if job.turned() {
         flag_pairs(&mut job.row);
@@ -202,9 +205,13 @@ impl Waiting {
         }
         if !joins || self.forms[0] == self.forms[1] {
             if self.place > self.start {
-                row.flag(self.start..self.place + 1);
+                row.flag_letters(self.start..self.place + 1);
             }
             self.start = at;
+        } else if at > self.place + 1 && row.cluster(at - 1) != row.cluster(self.place) {
+            // What stands between them doesn't show that they join.
+            let ends = [self.place, at - 1].map(|place| row.cluster(place));
+            row.bind(ends[0], ends[1]);
         }
         self.forms = forms_behind(self.letter, next);
         (self.letter, self.place) = (next, at);
@@ -231,6 +238,56 @@ fn nearest(context: impl Iterator<Item = char>) -> (usize, &'static Properties) 
     let mut letters = context.map(get).enumerate();
     let found = letters.find(|(_, letter)| letter.joining_type != JoiningType::T);
     found.unwrap_or((0, get('\0')))
+}
+
+/// The letters of a run from the byte `at` on, each with its key: from the highest
+/// bit on the character, whether it joins the next letter, so that a cut between
+/// them is unsafe, and its form. Two letters with one key differ in nothing that [`forms`] does.
+pub(in crate::shape) struct Letters<'a> {
+    run: &'a Run<'a>,
+    at: usize,
+    before: &'static Properties,
+}
+
+impl<'a> Letters<'a> {
+    /// By `work`: O(characters before `at` that joining passes over).
+    pub fn new(run: &'a Run<'a>, at: usize, work: &Work) -> Letters<'a> {
+        let text = &run.text[run.range.start..][..at];
+        let mut own = text.chars().rev().inspect(|_| _ = work.pass(1)).map(get);
+        let found = own.find(|letter| letter.joining_type != JoiningType::T);
+        Letters {
+            run,
+            at,
+            before: found.unwrap_or_else(|| nearest(before(run)).1),
+        }
+    }
+}
+
+impl Iterator for Letters<'_> {
+    type Item = (usize, u32);
+
+    /// O(characters behind it that joining passes over), which is done once for
+    /// each letter.
+    #[inline]
+    fn next(&mut self) -> Option<(usize, u32)> {
+        let mut rest = self.run.text[self.run.range.clone()][self.at..].chars();
+        let character = rest.next()?;
+        let at = self.at;
+        self.at += character.len_utf8();
+        let letter = get(character);
+        if letter.joining_type == JoiningType::T {
+            return Some((at, u32::from(character) << 4 | LetterForm::None as u32));
+        }
+        let next = rest
+            .map(get)
+            .find(|next| next.joining_type != JoiningType::T);
+        let joins = joins_back(next.unwrap_or_else(|| nearest(behind(self.run)).1));
+        let forms = forms_behind(self.before, letter);
+        self.before = letter;
+        let form = forms[usize::from(joins)] as u32;
+        let on = u32::from(joins && forms[0] != forms[1]);
+        Some((at, u32::from(character) << 4 | on << 3 | form))
+    }
 }
 
 /// The forms of `letter` behind `before`: without a letter behind it that joins
@@ -291,6 +348,11 @@ fn tell_pieces(job: &mut Job) {
             };
             let kind = if repeated { REPEATED } else { ONCE };
             job.row.set_kind(place, kind, 0);
+            // How far it stretches hangs on all that it is laid over.
+            job.row
+                .notes
+                .iter()
+                .for_each(|notes| notes.strays.set(true));
         }
         before = home;
     }

@@ -8,6 +8,7 @@ use super::apple::leave;
 use super::beside::beside;
 use super::held::Held;
 use super::kern::kern;
+use super::pieces::{Pieces, put_together};
 use super::position::{place, settle};
 use super::read::read;
 use super::recipe::{DEFAULT, HEBREW, Question, records, shaped};
@@ -39,7 +40,9 @@ pub struct ShapedRun {
 /// begin at them), but for what the rules of the font cost, which
 /// the run's budget bounds (`engine.md`, 13).
 pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> ShapedRun {
-    shape_by(instance, run, features, from_text_to_page)
+    shape_by(instance, run, |work| {
+        (instance.face().shaping()).shape(instance, run, features, work)
+    })
 }
 
 /// As [`shape`], but keeping at most `most` bytes of what the run learns of the
@@ -51,29 +54,30 @@ pub fn shape_holding(
     run: &Run,
     features: &[Feature],
 ) -> ShapedRun {
-    shape_by(instance, run, features, |job| {
-        let held = job.held.replace(Held::new(job.recipe, most).into());
-        let glyphs = from_text_to_page(job);
-        job.held = held;
-        glyphs
+    shape_by(instance, run, |work| {
+        (instance.face().shaping()).with_job(instance, run, features, work, |job| {
+            let held = job.held.replace(Held::new(job.recipe, most).into());
+            let glyphs = from_text_to_page(job);
+            job.held = held;
+            glyphs
+        })
     })
 }
 
+/// Has `shape` give the glyphs of `run`, if it has characters, by the work that it
+/// may do.
 fn shape_by(
     instance: &FaceInstance,
     run: &Run,
-    features: &[Feature],
-    shape: impl FnOnce(&mut Job) -> Vec<ShapedGlyph>,
+    shape: impl FnOnce(&Work) -> Vec<ShapedGlyph>,
 ) -> ShapedRun {
-    let face = instance.face();
-    let characters = run.text.get(run.range.clone()).unwrap_or("").chars();
-    let work = Work::of_run(characters.clone().count());
+    let text = run.text.get(run.range.clone()).unwrap_or("");
     ShapedRun {
-        glyphs: match characters.as_str() {
+        glyphs: match text {
             "" => Vec::new(),
-            _ => (face.shaping()).with_job(instance, run, features, &work, shape),
+            _ => shape(&Work::of_run(text.chars().count())),
         },
-        units_per_em: face.units_per_em(),
+        units_per_em: instance.face().units_per_em(),
     }
 }
 
@@ -85,6 +89,15 @@ fn from_text_to_page(job: &mut Job) -> Vec<ShapedGlyph> {
 
 /// Changes the glyphs and places them. O(glyphs) but for the lookups.
 pub(super) fn lookups(job: &mut Job) {
+    tables(job);
+    settle(job);
+    if job.recipe.beside {
+        beside(job);
+    }
+}
+
+/// All that the tables of the font do to a run. O(glyphs) but for the lookups.
+pub(super) fn tables(job: &mut Job) {
     let recipe = job.recipe;
     // With `morx` this only settles the caller's ranges, as `kern` has some.
     substitutions(job);
@@ -104,10 +117,6 @@ pub(super) fn lookups(job: &mut Job) {
         // In the order of the page.
         let backwards = recipe.shaped == Direction::RightToLeft;
         leave(&mut job.row, &mut job.placed, backwards);
-    }
-    settle(job);
-    if recipe.beside {
-        beside(job);
     }
 }
 
@@ -203,12 +212,82 @@ struct Boxes {
 
 struct AtRest {
     coords: Box<[i32]>,
-    /// What runs with these coordinates hold. The first of them holds nothing, as
-    /// many a face shapes one short text and no more.
-    held: Option<Box<Held>>,
+    /// Of runs with these coordinates.
+    learnt: Learnt,
     /// Of both.
     bytes: usize,
 }
+
+/// What runs find out for the next ones: nothing before the second of them, or a
+/// [`LONG`] one.
+#[derive(Default)]
+pub(super) struct Learnt {
+    /// The text shaped so far.
+    pub pieces: Option<Box<Pieces>>,
+    /// What the rules do to it.
+    pub held: Option<Box<Held>>,
+    /// The size that all this is for, if a rule has asked for one.
+    size: Option<u16>,
+    /// How many runs in a row needed no lesson.
+    pub quiet: u8,
+}
+
+impl Learnt {
+    /// Has a box for `recipe` from now on.
+    pub fn hold(&mut self, recipe: &Recipe) {
+        let new = || Held::new(recipe, BYTES / 2).into();
+        self.held.get_or_insert_with(new);
+    }
+
+    fn bytes(&self) -> usize {
+        let pieces = self.pieces.as_deref().map_or(0, Pieces::bytes);
+        pieces + self.held.as_deref().map_or(0, Held::bytes)
+    }
+}
+
+/// What a run asks of its face.
+#[derive(Clone, Copy)]
+pub(super) struct Asked<'a> {
+    pub instance: &'a FaceInstance,
+    pub run: &'a Run<'a>,
+    pub checked: &'a Checked,
+    pub recipe: &'a Recipe,
+}
+
+impl Asked<'_> {
+    /// Calls `then` with a job for the run, which has the box of what is `learnt` along:
+    /// always one, if there are pieces.
+    pub fn with_job<T>(
+        &self,
+        features: &[Feature],
+        work: &Work,
+        learnt: &mut Learnt,
+        then: impl FnOnce(&mut Job) -> T,
+    ) -> T {
+        let Asked {
+            instance,
+            run,
+            checked,
+            recipe,
+        } = *self;
+        let mut scratch = Scratch::default();
+        let mut job = Job::new(instance, run, features, checked, recipe, work, &mut scratch);
+        if learnt.pieces.is_some() {
+            learnt.hold(recipe);
+        }
+        job.held = learnt.held.take();
+        let result = then(&mut job);
+        learnt.held = job.held.take();
+        if job.sized.get() {
+            learnt.size = Some(run.size);
+        }
+        result
+    }
+}
+
+/// The bytes of a first run that holds what it learns. Shorter ones hold
+/// nothing, as many a face shapes one short text and no more.
+const LONG: usize = 64_000;
 
 /// The bytes of all recipes of a face and what their runs hold, but for what runs
 /// at work add to that.
@@ -220,28 +299,33 @@ fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Answer {
-    /// What a run with `coords` has at hand.
-    fn take(&self, coords: &[i32]) -> AtRest {
+    /// What a run with `coords` and this `size` has at hand, a `long` one always
+    /// something. O(boxes at rest).
+    fn take(&self, coords: &[i32], size: u16, long: bool) -> AtRest {
         let mut boxes = lock(&self.boxes);
-        let same = |its: &AtRest| *its.coords == *coords;
-        let Some(place) = boxes.at_rest.iter().rposition(same) else {
-            return AtRest {
+        let same =
+            |its: &AtRest| *its.coords == *coords && its.learnt.size.is_none_or(|its| its == size);
+        let place = boxes.at_rest.iter().rposition(same);
+        let mut its = match place {
+            Some(place) => boxes.at_rest.remove(place),
+            None => AtRest {
                 coords: coords.into(),
-                held: None,
+                learnt: Learnt::default(),
                 bytes: 0,
-            };
+            },
         };
-        let mut its = boxes.at_rest.remove(place);
         boxes.out += its.bytes;
-        let new = || Held::new(&self.recipe, BYTES).into();
-        its.held.get_or_insert_with(new);
+        if place.is_some() || long {
+            let new = || Pieces::new(BYTES / 2).into();
+            its.learnt.pieces.get_or_insert_with(new);
+        }
         its
     }
 
     /// Puts back what a run has taken. Whether there is more of it now.
     fn put(&self, mut its: AtRest) -> bool {
         let before = its.bytes;
-        its.bytes = size_of_val(&*its.coords) + its.held.as_deref().map_or(0, Held::bytes);
+        its.bytes = size_of_val(&*its.coords) + its.learnt.bytes();
         let more = before == 0 || its.bytes > before;
         let mut boxes = lock(&self.boxes);
         boxes.out -= before;
@@ -276,6 +360,26 @@ impl Kept {
         }
     }
 
+    /// The glyphs of `run`, whose text has characters: put together from what is
+    /// learnt of its text, or else from the lookups.
+    fn shape(
+        &self,
+        instance: &FaceInstance,
+        run: &Run,
+        features: &[Feature],
+        work: &Work,
+    ) -> Vec<ShapedGlyph> {
+        let learning = work.share();
+        let share = learning.left();
+        self.with_learnt(instance, run, features, |asked, learnt| {
+            put_together(asked, features, &learning, learnt).unwrap_or_else(|| {
+                // What went into learning is part of the run's work.
+                work.pass(share - learning.left());
+                asked.with_job(features, work, learnt, from_text_to_page)
+            })
+        })
+    }
+
     /// Calls `then` with a job for `run`, whose text has characters.
     pub(super) fn with_job<T>(
         &self,
@@ -285,21 +389,29 @@ impl Kept {
         work: &Work,
         then: impl FnOnce(&mut Job) -> T,
     ) -> T {
+        self.with_learnt(instance, run, features, |asked, learnt| {
+            asked.with_job(features, work, learnt, then)
+        })
+    }
+
+    /// Calls `then` with the recipe for `run` and what its runs have learnt.
+    fn with_learnt<T>(
+        &self,
+        instance: &FaceInstance,
+        run: &Run,
+        features: &[Feature],
+        then: impl FnOnce(&Asked, &mut Learnt) -> T,
+    ) -> T {
         let answer = self.answer(instance, run, features);
-        let mut scratch = Scratch::default();
-        let mut job = Job::new(
+        let asked = Asked {
             instance,
             run,
-            features,
-            &self.checked,
-            &answer.recipe,
-            work,
-            &mut scratch,
-        );
-        let mut its = answer.take(instance.coords());
-        job.held = its.held.take();
-        let result = then(&mut job);
-        its.held = job.held;
+            checked: &self.checked,
+            recipe: &answer.recipe,
+        };
+        let long = run.range.len() >= LONG;
+        let mut its = answer.take(instance.coords(), run.size, long);
+        let result = then(&asked, &mut its.learnt);
         if answer.put(its) {
             self.let_go();
         }
@@ -393,7 +505,7 @@ mod tests {
     use super::*;
     use crate::face::Face;
     use crate::shader::interpret::Random;
-    use crate::shape::Run;
+    use crate::shape::{Run, native_direction};
     use crate::tables::Tag;
     use crate::test_fonts::bundled;
 
@@ -442,12 +554,13 @@ mod tests {
         let kept = Kept::new(&font.face().font());
         let answer = kept.answer(&font, &run("a"), &[]);
         for coordinate in 0..=REQUESTS as i32 {
-            let first = answer.take(&[coordinate]);
-            assert!(first.held.is_none());
+            let first = answer.take(&[coordinate], 16, false);
+            assert!(first.learnt.pieces.is_none());
             answer.put(first);
         }
-        assert!(answer.take(&[0]).held.is_none());
-        assert!(answer.take(&[REQUESTS as i32]).held.is_some());
+        assert!(answer.take(&[0], 16, false).learnt.pieces.is_none());
+        let latest = answer.take(&[REQUESTS as i32], 16, false);
+        assert!(latest.learnt.pieces.is_some());
     }
 
     #[test]
@@ -474,7 +587,7 @@ mod tests {
     const POOL: &str = "aabbccddefghijklmnopqrstuvwxyzABC0123456789 /\u{2044}(\u{301}\u{302}\
         \u{323}\u{34F}\u{200C}\u{200D}\u{200E}\u{2028}\u{FE0F}\u{5D0}\u{5D1}\u{5B7}\u{5BC}\u{628}\
         \u{627}\u{64E}\u{654}\u{E01}\u{E33}\u{E38}\u{915}\u{94D}\u{93F}\u{1100}\u{1161}\u{AC00}\
-        \u{1780}\u{17D2}\u{1000}\u{A98F}\u{10900}\u{10901}\u{1F468}";
+        \u{1780}\u{17D2}\u{1000}\u{A98F}\u{10900}\u{10901}\u{1F468}\u{70F}\u{710}\u{712}";
 
     /// Where the table `tag` lies in the font `data`.
     fn place_of(data: &[u8], tag: &[u8; 4]) -> Option<Range<usize>> {
@@ -542,6 +655,61 @@ mod tests {
         }
     }
 
+    /// All texts of up to five out of three letters, first the short ones and first the
+    /// long ones, in fonts where a letter does something else beside others.
+    #[test]
+    fn short_texts_hold_beside_each_other() {
+        let mut wrongs = Vec::new();
+        for (font, script, letters) in [
+            // A mark begins a pair only at an end of the run.
+            ("engine/fonts/kern-plain.ttf", Script::Latin, "mzb"),
+            (
+                "engine/fonts/kern-leftwards.ttf",
+                Script::Phoenician,
+                "\u{10900}\u{10904}\u{10901}",
+            ),
+            // A mark is laid over the word behind it.
+            (
+                "letters/fonts/stretch-50-100-50.ttf",
+                Script::Syriac,
+                "\u{70F}\u{712} ",
+            ),
+            // What a rule names moves up as another glyph goes.
+            ("engine/fonts/shrink-last.ttf", Script::Latin, "abc"),
+        ] {
+            let mut texts = vec![String::new()];
+            let mut from = 0;
+            for _ in 0..5 {
+                let to = texts.len();
+                for text in from..to {
+                    for letter in letters.chars() {
+                        texts.push(format!("{}{letter}", texts[text]));
+                    }
+                }
+                from = to;
+            }
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let data = fs::read(path.join("tests/data/shaping").join(font)).unwrap();
+            let face = Arc::new(Face::parse(Cow::Owned(data), 0).unwrap());
+            for _ in 0..2 {
+                let instance = FaceInstance::new(face.clone(), &[]);
+                let is_wrong = |text: &&String| {
+                    let run = Run {
+                        script,
+                        direction: native_direction(script).unwrap(),
+                        ..run(text)
+                    };
+                    let all = shape_holding(0, &instance, &run, &[]);
+                    shape(&instance, &run, &[]).glyphs != all.glyphs
+                };
+                let wrong = texts.iter().filter(is_wrong);
+                wrongs.extend(wrong.map(|text| format!("{font} {text}")));
+                texts.reverse();
+            }
+        }
+        assert!(wrongs.is_empty(), "{wrongs:?}");
+    }
+
     #[test]
     fn any_font_and_any_text_give_a_sound_run() {
         let mut random = Random(0x9E37_79B9_7F4A_7C15);
@@ -587,10 +755,16 @@ mod tests {
                 let features = [0; 3].map(|_| any_feature(&mut random));
                 let features = &features[..random.below(4) as usize];
                 let glyphs = shape(&instance, &run, features).glyphs;
-                // The next run has what this one learns.
-                for _ in 0..2 {
+                // The next runs have what those before them learn.
+                let ranges = [(); 2].map(|()| any_run(&mut random, &text).range);
+                for range in [run.range.clone()].into_iter().chain(ranges) {
+                    let run = Run {
+                        range,
+                        ..run.clone()
+                    };
                     let again = shape(&instance, &run, features).glyphs;
-                    assert_eq!(again, glyphs, "{path:?} {run:?}");
+                    let all = shape_holding(0, &instance, &run, features).glyphs;
+                    assert_eq!(again, all, "{path:?} {run:?}");
                 }
                 let sound = |glyph: &ShapedGlyph| {
                     let at = run.range.start + glyph.cluster as usize;

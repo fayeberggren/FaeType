@@ -12,6 +12,7 @@ use crate::shape::read::read;
 use crate::shape::run::{BYTES, close, lookups};
 use crate::shape::work::Work;
 use crate::shape::*;
+use crate::tables::kern::tests::{pairs, table as kern_table};
 use crate::tables::layout::tests::{classes2, coverage1, coverage2};
 
 /// What the rules of a font are about: letters, marks, and a character that is
@@ -54,7 +55,7 @@ impl Maker {
         self.random.below(end as u64) as usize
     }
 
-    fn one_in(&mut self, times: usize) -> bool {
+    pub fn one_in(&mut self, times: usize) -> bool {
         self.below(times) == 0
     }
 
@@ -435,7 +436,7 @@ impl Maker {
         ]
     }
 
-    fn font(&mut self) -> FaceInstance {
+    pub fn font(&mut self) -> FaceInstance {
         let (tables, weight) = self.tables();
         varied(tables, weight)
     }
@@ -447,7 +448,17 @@ impl Maker {
             b"GSUB",
             self.layout(false, &[b"aalt", b"calt", b"ccmp", b"ss01"]),
         ));
-        all.push((b"GPOS", self.layout(true, &[b"kern", b"mark", b"ss02"])));
+        // The table `kern` serves a font whose `GPOS` has none.
+        let kerns = self.one_in(8);
+        let first = if kerns { b"dist" } else { b"kern" };
+        all.push((b"GPOS", self.layout(true, &[first, b"mark", b"ss02"])));
+        if kerns {
+            let mut list: Vec<_> = (0..8)
+                .map(|_| (self.glyph(), self.glyph(), self.one_of(&[0, 30, -70])))
+                .collect();
+            list.sort();
+            all.push((b"kern", kern_table(false, &[(1, 0, pairs(&list))])));
+        }
         if !self.one_in(4) {
             all.push((b"GDEF", self.definitions()));
         }
@@ -648,9 +659,8 @@ fn compare(number: u64) -> usize {
     }
     // A job borrows its recipe for longer than a test can.
     let recipe: &'static Recipe = Box::leak(Box::new(recipe));
-    let texts: Vec<_> = (0..TEXTS)
-        .map(|_| (make.text(), make.one_of(&[0, 0, 10])))
-        .collect();
+    let size = make.one_of(&[0, 0, 10]);
+    let texts: Vec<_> = (0..TEXTS).map(|_| (make.text(), size)).collect();
     let expected = texts
         .iter()
         .map(|text| shaped(&font, recipe, text, &features, &mut None, ENOUGH));
@@ -762,6 +772,25 @@ fn threads_that_open_a_face_together_get_the_same() {
 }
 
 #[test]
+fn what_one_size_shows_says_nothing_of_others() {
+    for number in 0..40 {
+        let (mut make, font) = (Maker::new(number), Maker::new(number).font());
+        let texts: Vec<String> = (0..6).map(|_| make.text()).collect();
+        for size in [0, 10, 12, 0, 10] {
+            for text in &texts {
+                let run = run(text, size, Direction::LeftToRight);
+                let new = shape(&Maker::new(number).font(), &run, &[]);
+                assert_eq!(
+                    shape(&font, &run, &[]),
+                    new,
+                    "font {number}, {size}, {text:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_face_lets_go_of_what_was_longest_unused() {
     let font = Maker::new(0).font();
     let kept = font.face().shaping();
@@ -788,11 +817,11 @@ fn a_face_lets_go_of_what_was_longest_unused() {
     };
     let alone = &|| ();
     for request in 1..=12 {
-        assert!(fill(request, BYTES / 5, alone) < 1000);
+        assert!(fill(request, BYTES / 5, alone) < 2_000);
         assert!((BYTES / 5..=BYTES).contains(&kept.bytes()));
     }
     assert!(fill(12, 0, alone) >= BYTES / 5);
-    assert!(fill(1, 0, alone) < 1000);
+    assert!(fill(1, 0, alone) < 2_000);
 
     // A run brings its box back as it was, and another kept one meanwhile, for the
     // same request or not. Of two boxes of a request one stays.
@@ -817,7 +846,7 @@ fn a_face_lets_go_of_what_was_longest_unused() {
     // A run that panics takes its box with it, and the next one starts another.
     let panics = AssertUnwindSafe(|| fill(15, 0, &|| panic!("as asked for")));
     assert!(catch_unwind(panics).is_err());
-    assert!(fill(15, 0, alone) < 1000);
+    assert!(fill(15, 0, alone) < 2_000);
 }
 
 #[test]

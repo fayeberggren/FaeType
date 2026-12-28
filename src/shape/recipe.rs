@@ -75,7 +75,7 @@ const REQUIRED: Tag = Tag([0; 4]);
 /// The value of `rand` if the caller gives none: each glyph draws.
 const DRAWN: u32 = u32::MAX;
 
-const FRACTION_SLASH: char = '\u{2044}';
+pub(super) const FRACTION_SLASH: char = '\u{2044}';
 
 /// What a run asks of its font. Runs that ask the same share a recipe.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -643,6 +643,13 @@ impl Recipe {
                 self.steps.push((self.entries.len() as u16, then));
             }
         }
+    }
+
+    /// The first entry from `number` on that may look out of a syllable, or how many
+    /// there are if none does. O(entries).
+    pub(super) fn across(&self, number: u16) -> u16 {
+        let entries = &self.entries[usize::from(number)..];
+        number + entries.iter().take_while(|entry| entry.inside).count() as u16
     }
 
     /// The entry of lookup `number` as far as `layout` tells, whose subtables join

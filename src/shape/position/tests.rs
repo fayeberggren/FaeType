@@ -80,34 +80,48 @@ fn a_try_reports_what_it_saw_and_added() {
     use Saw::{First, More, Next};
     let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/shaping/engine/");
     // The first lookup of the feature at the first glyph; ' ' is a ZWNJ.
-    for (file, feature, size, text, tried) in [
-        ("adjust", "ss03", 0, "a", (true, First, 1, 60)),
+    for (file, feature, size, text, tried, sized) in [
+        ("adjust", "ss03", 0, "a", (true, First, 1, 60), false),
         // It moves the glyph too.
-        ("adjust", "ss01", 0, "a", (true, First, 1, 0)),
+        ("adjust", "ss01", 0, "a", (true, First, 1, 0), false),
         // No value for the glyph, and no coverage.
-        ("adjust", "ss05", 0, "b", (false, First, 1, 0)),
-        ("adjust", "ss05", 0, "z", (false, First, 1, 0)),
-        // A device table that asks for a size says nothing for others, be it
-        // that none is given.
-        ("adjust", "ss02", 0, "a", (true, More, 1, 0)),
-        ("adjust", "ss02", 10, "a", (true, More, 1, 0)),
-        ("adjust", "ss02", 40, "a", (true, More, 1, 0)),
-        ("device-from-0", "ss01", 0, "a", (false, More, 1, 0)),
-        ("device-from-0", "ss01", 3, "a", (true, More, 1, 0)),
-        ("device-from-0", "ss02", 0, "ab", (false, More, 1, 0)),
-        ("device-from-0", "ss02", 3, "ab", (true, More, 1, 0)),
+        ("adjust", "ss05", 0, "b", (false, First, 1, 0), false),
+        ("adjust", "ss05", 0, "z", (false, First, 1, 0), false),
+        // A device table marks the job as asking for a size, so that what the
+        // run learns is kept for that size alone.
+        ("adjust", "ss02", 0, "a", (true, First, 1, 100), true),
+        ("adjust", "ss02", 10, "a", (true, First, 1, 200), true),
+        ("adjust", "ss02", 40, "a", (true, First, 1, 100), true),
+        ("device-from-0", "ss01", 0, "a", (false, First, 1, 0), true),
+        ("device-from-0", "ss01", 3, "a", (true, First, 1, 333), true),
+        ("device-from-0", "ss02", 0, "ab", (false, Next, 1, 0), true),
+        ("device-from-0", "ss02", 3, "ab", (true, Next, 1, 333), true),
         // One of variations holds for all sizes.
-        ("round-advance", "calt", 9, "a", (true, First, 1, 1)),
-        ("pair-stop", "ss01", 0, "ac", (true, Next, 1, 60)),
-        ("pair-stop", "ss01", 0, "ab", (false, Next, 1, 0)),
-        ("pair-stop", "ss01", 0, "az", (false, Next, 1, 0)),
-        ("pair-stop", "ss01", 0, "a", (false, Next, 1, 0)),
-        ("pair-stop", "ss01", 0, "z", (false, First, 1, 0)),
+        ("round-advance", "calt", 9, "a", (true, First, 1, 1), false),
+        ("pair-stop", "ss01", 0, "ac", (true, Next, 1, 60), false),
+        ("pair-stop", "ss01", 0, "ab", (false, Next, 1, 0), false),
+        ("pair-stop", "ss01", 0, "az", (false, Next, 1, 0), false),
+        ("pair-stop", "ss01", 0, "a", (false, Next, 1, 0), false),
+        ("pair-stop", "ss01", 0, "z", (false, First, 1, 0), false),
         // Nothing begins a pair that was stepped over.
-        ("pair-hidden-first", "ss01", 0, "a b", (true, More, 2, 0)),
-        ("pair-hidden-first", "ss01", 0, "a ", (false, More, 1, 0)),
+        (
+            "pair-hidden-first",
+            "ss01",
+            0,
+            "a b",
+            (true, More, 2, 0),
+            false,
+        ),
+        (
+            "pair-hidden-first",
+            "ss01",
+            0,
+            "a ",
+            (false, More, 1, 0),
+            false,
+        ),
         // With a second value.
-        ("pair-second", "ss02", 0, "aa", (true, Next, 2, 0)),
+        ("pair-second", "ss02", 0, "aa", (true, Next, 2, 0), false),
     ] {
         let data = fs::read(format!("{folder}fonts/{file}.ttf")).expect("the font of a case");
         let instance = instance(data, 0.5);
@@ -118,15 +132,19 @@ fn a_try_reports_what_it_saw_and_added() {
         };
         let features = [Feature::new(feature.as_bytes().try_into().unwrap(), 1)];
         let (kept, work) = (instance.face().shaping(), Work::of_run(2));
-        let found = kept.with_job(&instance, &run, &features, &work, |job| {
+        let (found, asked_size) = kept.with_job(&instance, &run, &features, &work, |job| {
             read(job);
             place(job);
             job.entry = job.recipe.placing;
             let lookup = job.recipe.entries[usize::from(job.entry)].lookup;
-            try_first(job, lookup)
+            (try_first(job, lookup), job.sized.get())
         });
         let found = (found.matched, found.saw, found.on, found.sum);
-        assert_eq!(found, tried, "{file} {feature} {size} {text:?}");
+        assert_eq!(
+            (found, asked_size),
+            (tried, sized),
+            "{file} {feature} {size} {text:?}"
+        );
     }
 }
 
@@ -403,6 +421,28 @@ fn long_words_follow_each_link_a_few_times() {
         run(60, true);
         let (short, long) = (run(1_000, false), run(50_000, false));
         assert!(long <= 51 * short && short <= 8_000, "{short}, {long}");
+    }
+}
+
+#[test]
+fn an_anchor_that_moves_along_one_axis_asks_for_no_size() {
+    let face = font(tables(&[]));
+    // Behind the anchor a table of variations, and at 16 one for the size 9.
+    for (offsets, sized) in [
+        ([0; 2], false),
+        ([10, 0], false),
+        ([0, 10], false),
+        ([0, 16], true),
+    ] {
+        let [x, y] = offsets;
+        let parent = [2, 3, 5, 7, x, y, 0, 0, 0x8000, 9, 9, 1, 0].map(u16::to_be_bytes);
+        let (run, work) = (run("a", Direction::LeftToRight), Work::of_run(1));
+        face.face()
+            .shaping()
+            .with_job(&face, &run, &[], &work, |job| {
+                assert_eq!(anchor(job, &parent.concat(), 0), Some([5.0, 7.0]));
+                assert_eq!(job.sized.get(), sized, "{offsets:?}");
+            });
     }
 }
 

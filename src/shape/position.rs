@@ -186,17 +186,24 @@ fn pair(
         true => Value::read(job, parent, fields[1], behind).ok_or(saw)?,
         false => Value::default(),
     };
-    if both || first.counts {
-        job.row.took(place, second + usize::from(both));
-    }
-    job.adjust(place, &first);
-    job.adjust(second, &other);
-    let (saw, sum) = first.seen(saw);
+    let ((saw, sum), counts) = (first.seen(saw), both || first.counts);
     let (saw, _) = other.seen(saw);
+    if !both && sum != 0 {
+        job.add_sum(place, sum);
+    } else {
+        if counts {
+            job.row.took(place, second + usize::from(both));
+        } else if second > place + 1 {
+            let ends = [place, second].map(|place| job.row.cluster(place));
+            job.row.bind(ends[0], ends[1]);
+        }
+        job.adjust(place, &first);
+        job.adjust(second, &other);
+    }
     Ok(Tried {
         // Where a glyph was stepped over the pass goes on behind it, so that
         // it begins no pair.
-        matched: both || first.counts || second > place + 1,
+        matched: counts || second > place + 1,
         saw,
         on: second + usize::from(both),
         sum: if both { 0 } else { sum },
@@ -402,8 +409,6 @@ struct Value {
     added: [i32; 3],
     /// Whether it isn't 0 to the rule of what is flagged (C5).
     counts: bool,
-    /// Whether it has a device table that asks for a size.
-    sized: bool,
 }
 
 impl Value {
@@ -445,12 +450,11 @@ impl Value {
         for (field, (place, sign)) in to.into_iter().enumerate() {
             if fields >> field & 0x10 != 0 {
                 if sign != 0 && word(parent, at)? != 0 {
-                    let (delta, sized) = device(job, parent, at);
+                    let delta = device(job, parent, at);
                     let more = sign.wrapping_mul(whole(delta.unwrap_or(0.0)));
                     value.added[place] = value.added[place].wrapping_add(more);
                     // To C5 one that counts isn't 0, whatever it adds.
                     value.counts |= delta.is_some();
-                    value.sized |= sized;
                 }
                 at += 2;
             }
@@ -459,40 +463,38 @@ impl Value {
     }
 
     /// What a try that added this has seen, if `saw` is its farthest glyph, and
-    /// its [`Tried::sum`]. What it does for one size says nothing of others.
+    /// its [`Tried::sum`].
     fn seen(&self, saw: Saw) -> (Saw, i16) {
-        match (self.sized, saw, self.added) {
-            (true, ..) | (_, Saw::More, _) => (Saw::More, 0),
-            (.., [0, 0, advance]) => (saw, i16::try_from(advance).unwrap_or(0)),
+        match (saw, self.added) {
+            (Saw::First | Saw::Next, [0, 0, advance]) => (saw, i16::try_from(advance).unwrap_or(0)),
             _ => (saw, 0),
         }
     }
 }
 
 /// What the device or variation index table adds in this run that the offset at
-/// `at` of `parent` leads to, `None` if tables of its kind don't count (P2),
-/// and whether it asks for a size. One that isn't there whole doesn't count either
-/// (T2). O(axes + regions of its delta).
-fn device(job: &Job, parent: &[u8], at: usize) -> (Option<f32>, bool) {
+/// `at` of `parent` leads to, `None` if tables of its kind don't count (P2). One that
+/// isn't there whole doesn't count either (T2). O(axes + regions of its delta).
+fn device(job: &Job, parent: &[u8], at: usize) -> Option<f32> {
     let table = linked(parent, at);
-    let sized = word(table, 4) != Some(0x8000);
-    let counts = match sized {
-        true => job.run.size != 0,
-        false => job.instance.coords().iter().any(|&coord| coord != 0),
+    let counts = match word(table, 4) {
+        Some(0x8000) => job.instance.coords().iter().any(|&coord| coord != 0),
+        _ => {
+            job.sized.set(true);
+            job.run.size != 0
+        }
     };
     if !counts {
-        return (None, sized);
+        return None;
     }
     let store = job.gdef.store.and_then(|store| Store::new(store).ok());
     let em = job.instance.face().units_per_em();
     let scalars = job.instance.layout_scalars();
     let delta = device_delta(table, job.run.size, em, store.as_ref(), scalars);
-    let Ok((delta, regions)) = delta else {
-        return (None, sized);
-    };
+    let (delta, regions) = delta.ok()?;
     job.work.charge(1);
     job.work.pass(regions as u64);
-    (Some(delta), sized)
+    Some(delta)
 }
 
 /// A distance in x and y, as one along the line and one across it.
@@ -515,17 +517,40 @@ fn anchor(job: &Job, parent: &[u8], at: usize) -> Option<[f32; 2]> {
         _ => return Some([0.0; 2]),
     };
     let point = [word(anchor, 2)?, word(anchor, 4)?].map(|number| f32::from(number as i16));
+    // One that moves along one axis has no table for the other.
+    let moved = |at| match word(anchor, at) {
+        Some(0) => 0.0,
+        _ => device(job, anchor, at).unwrap_or(0.0),
+    };
     match size {
         _ if anchor.len() < size => None,
-        10 => Some([
-            point[0] + device(job, anchor, 6).0.unwrap_or(0.0),
-            point[1] + device(job, anchor, 8).0.unwrap_or(0.0),
-        ]),
+        10 => Some([point[0] + moved(6), point[1] + moved(8)]),
         _ => Some(point),
     }
 }
 
 impl Job<'_> {
+    /// Adds `sum` to the advance of the glyph at `place` for the one behind it, and
+    /// flags them (C5). A run that is learnt from notes it instead, unless the
+    /// advance can still change by more than a sum.
+    pub(super) fn add_sum(&mut self, place: Place, sum: i16) {
+        let record = &self.row[place];
+        let stays = !record.is_mark() && record.hidden == 0 && self.keeps_sums();
+        if let Some(notes) = self.row.notes.as_mut().filter(|_| stays) {
+            notes.add(place, sum);
+            return;
+        }
+        let glyph = &mut self.placed[place];
+        glyph.x_advance = glyph.x_advance.wrapping_add(sum.into());
+        self.row.took(place, place + 1);
+    }
+
+    /// Whether nothing replaces an advance that sums went into (P4, P6).
+    pub(super) fn keeps_sums(&self) -> bool {
+        let joins = || self.gpos.is_some_and(|gpos| gpos.may_have(3));
+        !self.checked.joins.get_or_init(joins)
+    }
+
     /// Adds `value` to the glyph at `place`.
     fn adjust(&mut self, place: Place, value: &Value) {
         let [x, y, advance] = value.added;
@@ -643,6 +668,11 @@ impl<'a> Links<'a> {
         placed[mark].y_offset = from[1].wrapping_add(there);
         self.list[mark].on = On::Sits(seat);
         self.moved(mark);
+    }
+
+    /// Whether the glyph at `place` follows another one along the line.
+    pub fn sits(&self, place: Place) -> bool {
+        (self.list.get(place)).is_some_and(|link| matches!(link.on, On::Sits(_)))
     }
 
     /// Notes that the glyph at `place` has another offset across the line.

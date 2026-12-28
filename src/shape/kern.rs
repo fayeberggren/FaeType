@@ -124,6 +124,9 @@ pub(super) fn kern(job: &mut Job) {
         shaped,
         switches: settings.fold(0, |switches, setting| switches | setting.switch),
     };
+    if job.row.notes.is_some() {
+        note(job);
+    }
     let subtables = (table.subtables().zip(&kerning.firsts))
         .filter(|(subtable, _)| subtable.horizontal != shaped.is_vertical() && !subtable.variation);
     for (subtable, firsts) in subtables.clone() {
@@ -136,6 +139,38 @@ pub(super) fn kern(job: &mut Job) {
             .filter(|(subtable, _)| subtable.cross_stream)
             .collect();
         kern_across(job, &line, &across);
+    }
+}
+
+/// Notes that the glyphs of a pair look at each other, and that what stands between
+/// them decides which these are ([`Line::begins_anew`]), in a run that is learnt
+/// from. O(glyphs).
+fn note(job: &mut Job) {
+    let leftwards = job.recipe.shaped == Direction::RightToLeft;
+    let row = &mut job.row;
+    let left = match leftwards {
+        true => row.all().last(),
+        false => row.all().first(),
+    };
+    if left.is_some_and(is_stepped_over)
+        && let Some(notes) = &mut row.notes
+    {
+        // Only at the left end a mark begins a pair.
+        notes.ends[usize::from(leftwards)] = true;
+    }
+    // Where the last such glyph stands, and its cluster as looks count.
+    let (mut before, mut from) = (None, 0);
+    for place in 0..=row.len() {
+        if place < row.len() && is_stepped_over(&row[place]) {
+            continue;
+        }
+        let to = row.look(place);
+        if place > before.map_or(0, |before| before + 1) {
+            row.looked_at(from, to);
+        } else if let Some(notes) = &mut row.notes {
+            notes.cross(from, to, [1; 2]);
+        }
+        (before, from) = (Some(place), to);
     }
 }
 

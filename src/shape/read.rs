@@ -171,7 +171,7 @@ pub(super) fn circle(record: Record) -> Record {
 /// in a run that is turned round. O(characters).
 fn part_vowel_signs(characters: &[Record], row: &mut Row) -> Vec<Record> {
     // Flags the sequence that is open from its first place on, if one is.
-    let mut close = |open: Option<usize>, parted: &[Record]| {
+    let close = |open: Option<usize>, parted: &[Record], row: &mut Row| {
         if let Some(start) = open {
             row.forbid(parted[start].cluster, parted[parted.len() - 1].cluster);
         }
@@ -188,12 +188,23 @@ fn part_vowel_signs(characters: &[Record], row: &mut Row) -> Vec<Record> {
             .is_some_and(|last| record.cluster < last.cluster)
         {
             before = ['\0'; 2];
-            close(open.take(), &parted);
+            close(open.take(), &parted, row);
         }
         if record.hidden == 0 {
-            close(open.take(), &parted);
-            if let Some(first) = imitated(before, record.character) {
-                open = Some(places[first]);
+            close(open.take(), &parted, row);
+            let first = imitated(before[1], record.character);
+            // Mostly the last two are beside it, and it needs only the nearer one.
+            let farther = places[1] + 1 < parted.len() || first.is_some_and(|its| its != '\0');
+            if farther && before[1] != '\0' {
+                row.looked_at(parted[places[0]].cluster + 1, record.cluster + 1);
+            }
+            let place = match first {
+                Some('\0') => Some(places[1]),
+                Some(first) if first == before[0] => Some(places[0]),
+                _ => None,
+            };
+            if place.is_some() {
+                open = place;
                 before = ['\0'; 2];
                 parted.push(circle(record));
             } else {
@@ -203,19 +214,16 @@ fn part_vowel_signs(characters: &[Record], row: &mut Row) -> Vec<Record> {
         }
         parted.push(record);
     }
-    close(open, &parted);
+    close(open, &parted, row);
     parted
 }
 
-/// Which of the two characters before `last`, 0 where one is missing, begins a
-/// sequence with it that looks like another letter. O(log sequences).
-fn imitated(before: [char; 2], last: char) -> Option<usize> {
+/// What has to stand before `second`, 0 for anything, to make a sequence with it and
+/// `last` that looks like another letter, if there is one. O(log sequences).
+fn imitated(second: char, last: char) -> Option<char> {
     let ends = |&[_, second, last]: &[char; 3]| [second, last];
-    let found = SEQUENCES.binary_search_by_key(&[before[1], last], ends);
-    match SEQUENCES[found.ok()?][0] {
-        '\0' => Some(1),
-        first => (first == before[0]).then_some(0),
-    }
+    let found = SEQUENCES.binary_search_by_key(&[second, last], ends);
+    Some(SEQUENCES[found.ok()?][0])
 }
 
 /// Mirrors the characters whose mirrored ones the font has, and leaves the
@@ -269,6 +277,7 @@ fn put(
     letter.clear();
     letter.extend_from_slice(characters);
     let behind = characters[characters.len() - 1].cluster;
+    job.row.bind(characters[0].cluster, behind);
     for record in &mut *letter {
         if record.cluster == fell.0 {
             record.cluster = record.cluster.min(fell.1);

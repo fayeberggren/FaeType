@@ -12,6 +12,14 @@ pub(super) struct Breaks {
 }
 
 impl Breaks {
+    /// For a run of `bytes`.
+    pub fn of(bytes: usize) -> Breaks {
+        Breaks {
+            ends: Vec::new(),
+            bytes,
+        }
+    }
+
     /// Says that a break behind the lower of the two clusters is unsafe, as far as
     /// one before the higher. O(1), as the clusters are bytes of the run and each
     /// is made room for once.
@@ -21,6 +29,15 @@ impl Breaks {
             self.ends.resize(self.bytes.max(end as usize), 0);
         }
         self.ends[low] = self.ends[low].max(end);
+    }
+
+    /// Says all that `other` does too. O(clusters).
+    pub fn add(&mut self, other: &Breaks) {
+        for (cluster, &end) in (0..).zip(&other.ends) {
+            if end != 0 {
+                self.forbid(cluster, end - 1);
+            }
+        }
     }
 
     /// Ends it, with all said. O(clusters).

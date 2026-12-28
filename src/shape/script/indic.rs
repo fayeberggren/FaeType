@@ -570,11 +570,20 @@ impl Model {
                 _ => Some(job.row[start - 1].character),
             };
             let inside = before.is_some_and(goes_on);
-            if !inside {
+            if !inside && self.init != 0 {
                 job.row.switch(start, 0, self.init);
+                let own = job.row.cluster(start);
+                match start {
+                    0 => job
+                        .row
+                        .notes
+                        .iter_mut()
+                        .for_each(|notes| notes.ends[0] = true),
+                    _ => job.row.bind(job.row.cluster(start - 1), own),
+                }
             }
             if start > 0 && (inside || alone.is_some_and(goes_on)) {
-                job.row.flag(start - 1..start + 1);
+                job.row.flag_letters(start - 1..start + 1);
             }
         }
     }
@@ -597,7 +606,7 @@ fn beside(job: &Job, start: Place) -> Option<char> {
 }
 
 /// Whether a word goes on behind `character`.
-fn goes_on(character: char) -> bool {
+pub(in crate::shape) fn goes_on(character: char) -> bool {
     use GeneralCategory::{Cf, Ll, Lm, Lo, Lt, Lu};
     let category = get(character).general_category;
     category.is_mark() || matches!(category, Lu | Ll | Lt | Lm | Lo | Cf)

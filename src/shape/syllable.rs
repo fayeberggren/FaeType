@@ -33,7 +33,14 @@ pub(super) fn cut(
             true => 0,
             false => limit,
         };
-        let syllable = longest(row, automaton, start, limit);
+        let (syllable, seen, state) = longest(row, automaton, start, limit);
+        if seen > syllable.end {
+            row.looked(start, seen);
+        }
+        let cluster = row.cluster(start);
+        if let Some(notes) = &mut row.notes {
+            notes.cuts.push((cluster, state));
+        }
         let number = syllables.len() as u8;
         row.set_syllable(start..syllable.end, number, syllable.syllable_type);
         start = syllable.end;
@@ -44,47 +51,61 @@ pub(super) fn cut(
 
 /// The longest syllable at `start`. A single character always is one. In a run
 /// that is turned round none goes past its cluster, as what stands behind that
-/// comes before it in the text. O(limit).
-fn longest(row: &Row, automaton: &Automaton, start: Place, limit: usize) -> Syllable {
+/// comes before it in the text. With it the farthest place that it was found by, and
+/// the state in front of that. O(limit).
+fn longest(row: &Row, automaton: &Automaton, start: Place, limit: usize) -> (Syllable, Place, u8) {
     let mut syllable = Syllable {
         start,
         end: start + 1,
         syllable_type: 0,
     };
-    let mut state = 0;
+    let (mut state, mut seen) = (0, start);
     for place in start..row.len().min(start + limit) {
+        seen = seen.max(place + 1);
         let kind = match (row[place].kind, automaton.unseen) {
-            (kind, Some([zwnj, cgj])) if kind == zwnj && is_before_mark(row, place, cgj) => cgj,
+            (kind, Some([zwnj, cgj])) if kind == zwnj => {
+                let next = behind(row, place, cgj);
+                seen = seen.max(next);
+                if is_mark(row, place, next) { cgj } else { kind }
+            }
             (kind, _) => kind,
         };
-        state = usize::from(automaton.next[state * automaton.kinds + usize::from(kind)]);
-        if state == 0 || row[place].cluster < row[start].cluster {
+        let next = usize::from(automaton.next[state * automaton.kinds + usize::from(kind)]);
+        if next == 0 || row[place].cluster < row[start].cluster {
+            seen -= usize::from(seen == place + 1);
             break;
         }
+        state = next;
         if automaton.ends[state] != 0 {
             syllable.end = place + 1;
             syllable.syllable_type = automaton.ends[state];
         }
     }
-    syllable
+    (syllable, seen, state as u8)
 }
 
-/// Whether the next character behind `place` that isn't of the kind `cgj` is a
-/// mark, and in a run that is turned round of its cluster. O(characters of that
-/// kind).
-fn is_before_mark(row: &Row, place: Place, cgj: u8) -> bool {
+/// The next character behind `place` that isn't of the kind `cgj`, or the row's
+/// end. O(characters of that kind).
+fn behind(row: &Row, place: Place, cgj: u8) -> Place {
     let next = (place + 1..row.len()).find(|&next| row[next].kind != cgj);
-    next.is_some_and(|next| {
-        row[next].cluster >= row[place].cluster
-            && props::get(row[next].character).general_category.is_mark()
-    })
+    next.unwrap_or(row.len())
+}
+
+/// Whether the row has a mark at `next` that goes with the character at `place`:
+/// in a run that is turned round it has to be of its cluster. O(1).
+fn is_mark(row: &Row, place: Place, next: Place) -> bool {
+    next < row.len()
+        && row[next].cluster >= row[place].cluster
+        && props::get(row[next].character).general_category.is_mark()
 }
 
 /// Whether the character at `place` of a turned run is a ZWNJ before what it
 /// ends, which is no sign that lacks a base. O(CGJs behind it).
 #[cold]
 fn is_end(row: &Row, automaton: &Automaton, place: Place) -> bool {
-    let ends = |[zwnj, cgj]: [u8; 2]| row[place].kind == zwnj && !is_before_mark(row, place, cgj);
+    let ends = |[zwnj, cgj]: [u8; 2]| {
+        row[place].kind == zwnj && !is_mark(row, place, behind(row, place, cgj))
+    };
     automaton.unseen.is_some_and(ends)
 }
 

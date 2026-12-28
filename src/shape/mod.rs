@@ -42,7 +42,9 @@ mod kern;
 mod ledger;
 mod letter;
 mod lookups;
+mod notes;
 mod passed;
+mod pieces;
 mod position;
 mod read;
 mod recipe;
@@ -62,6 +64,7 @@ mod work;
 #[cfg(test)]
 mod boxes;
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -768,6 +771,8 @@ struct Job<'a> {
     /// What the box may do, apart from `work`: with one no run spends more than
     /// without.
     learning: Work,
+    /// Whether a rule has asked for the run's size.
+    sized: Cell<bool>,
 }
 
 impl<'a> Job<'a> {
@@ -810,6 +815,7 @@ impl<'a> Job<'a> {
             scratch,
             held: None,
             learning: work.share(),
+            sized: Cell::new(false),
         }
     }
 

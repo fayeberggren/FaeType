@@ -20,7 +20,8 @@ const END: u16 = 65_534;
 /// over, an inserted circle, and the glyphs of these two numbers.
 const UNSEEN: u16 = 65_535;
 
-/// What the runs of one recipe keep, all with the same coordinates.
+/// What the runs of one recipe keep, all with the same coordinates, and of the same size
+/// if a rule asks for one.
 #[derive(Debug)]
 pub(super) struct Held {
     /// For a glyph and the next one the number of a set, and the sum that those
@@ -225,6 +226,10 @@ impl Held {
         }
         let next = behind(&job.row, place);
         let pair = self.known(job, &record, next)?;
+        // The tries that are left out would have looked there.
+        if job.row.notes.is_some() && !self.is_idle(record.glyph) {
+            job.row.looks_behind(place);
+        }
         let entries = self.entries(pair.set, word, record.switches);
         let inside = self.turns[word].inside;
         if inside == 0 || next == END || !ends_syllable(&job.row, place) {
@@ -355,15 +360,14 @@ pub(super) fn learn(job: &mut Job, view: &View, place: Place, tried: &Tried) {
         return;
     }
     let record = job.row[place];
+    let keeps_sums = job.keeps_sums();
     let Some(held) = &mut job.held else {
         return;
     };
     let entry = &job.recipe.entries[usize::from(job.entry)];
     // A lookup takes nothing from the pairs behind it only if it is plain, and
     // a join would replace the advance (P4, P6).
-    let gpos = job.gpos;
-    let joins = || gpos.is_some_and(|gpos| gpos.may_have(3));
-    let adds = entry.plain && entry.switches == 0 && !job.checked.joins.get_or_init(joins);
+    let adds = entry.plain && entry.switches == 0 && keeps_sums;
     // Without classes of the font flags pass over a glyph for what the run did to
     // it.
     let varies = view.flags != 0 && !job.gdef.has_glyph_classes();
@@ -389,9 +393,7 @@ pub(super) fn add_sums(job: &mut Job) {
     for place in 0..job.row.len() {
         let sum = job.row[place].sum;
         if sum != 0 {
-            let glyph = &mut job.placed[place];
-            glyph.x_advance = glyph.x_advance.wrapping_add(sum.into());
-            job.row.took(place, place + 1);
+            job.add_sum(place, sum);
         }
     }
 }

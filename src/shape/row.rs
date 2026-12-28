@@ -14,6 +14,7 @@ use std::ops::{Index, Range};
 
 use super::breaks::{Breaks, Unsafe};
 use super::lookups::Beside;
+use super::notes::{Notes, Point};
 use super::passed::{Kind, Passed, SHORT, Slot, Sought};
 use super::sieve::Sieve;
 use super::work::Work;
@@ -45,6 +46,8 @@ pub(super) struct Row<'a> {
     /// An edit cuts out what it touches ([`Row::touch`]).
     passed: RefCell<Passed>,
     breaks: Breaks,
+    /// What the run shows of its rules, if it is learnt from.
+    pub notes: Option<Box<Notes>>,
     sunk: Sunk,
     /// Gives a replaced glyph its classes (G4).
     gdef: Gdef<'a>,
@@ -81,6 +84,7 @@ impl<'a> Row<'a> {
             ligatures: 0,
             passed: RefCell::default(),
             breaks: Breaks::default(),
+            notes: None,
             sunk: Sunk::default(),
             gdef,
             work,
@@ -190,6 +194,13 @@ impl<'a> Row<'a> {
             let seen = (at < self.len()).then(|| &self[at]).filter(sees);
             seen.map_or(u32::MAX, |its| 1 << (its.glyph & 31))
         })
+    }
+
+    /// Notes that the try at work looked from `place` at the glyph beside it,
+    /// `behind` or before it, if the run is learnt from. O(1).
+    #[inline(always)]
+    pub fn looked_beside(&self, place: Place, behind: bool) {
+        let _ = self.beside(place, behind);
     }
 
     /// The first glyph behind `from` that the flags don't pass over, if it lies
@@ -372,12 +383,59 @@ impl<'a> Row<'a> {
         end
     }
 
-    /// The place `behind` `place`, or else before it, if the row has it.
+    /// The place `behind` `place`, or else before it, if the row has it. Every search
+    /// goes through here.
     #[inline(always)]
     fn beside(&self, place: Place, behind: bool) -> Option<Place> {
-        match behind {
+        let next = match behind {
             true => Some(place + 1).filter(|&next| next < self.len()),
             false => place.checked_sub(1),
+        };
+        if self.notes.is_some() {
+            self.note(place, next, behind);
+        }
+        next
+    }
+
+    /// Notes that the try at work looked from `from` at the glyph at `next`, or at the
+    /// end of the row, `behind` or before it. For one that stays inside a syllable the
+    /// end of that is no look: it is there whatever comes next.
+    #[inline(never)]
+    fn note(&self, from: Place, next: Option<Place>, behind: bool) {
+        let Some(notes) = &self.notes else { return };
+        let ends = || next.is_none_or(|next| self[next].syllable != self[from].syllable);
+        if notes.stays_inside() && ends() {
+            return;
+        }
+        let to = match next {
+            Some(place) => self.point(place),
+            None if behind => self.point(self.len()),
+            None => [0; 2],
+        };
+        notes.look(self.point(from), to);
+    }
+
+    /// Notes that a rule which began at the cluster `own` may act on the glyph at `place`,
+    /// or found the end of the row there, though it took none so far, as others have left.
+    /// O(bytes between them).
+    pub fn moves_up(&mut self, own: u32, place: Place) {
+        if place < self.len() {
+            self.bind(own, self.cluster(place));
+        } else {
+            self.looked_at(own + 1, self.look(place));
+        }
+    }
+
+    /// The place and the cluster of a glyph, as [`Notes`] count them. O(1).
+    pub fn point(&self, place: Place) -> Point {
+        [place as u32 + 1, self.look(place)]
+    }
+
+    /// The cluster at `place`, or behind the run, as [`Notes`] count them. O(1).
+    pub fn look(&self, place: Place) -> u32 {
+        match place < self.len() {
+            true => self.cluster(place) + 1,
+            false => self.breaks.bytes as u32 + 1,
         }
     }
 
@@ -487,6 +545,10 @@ impl<'a> Row<'a> {
     /// `to`, or the last one if the row ends before (C5). Call it before the
     /// rule's first edit.
     pub fn took(&mut self, from: Place, to: Place) {
+        // What comes there in another run is flagged, though nothing looks at it.
+        if to >= self.len() {
+            self.looked(from, to);
+        }
         self.flag(from..self.len().min(to + 1));
     }
 
@@ -501,6 +563,58 @@ impl<'a> Row<'a> {
     /// unsafe. O(1).
     pub fn forbid(&mut self, one: u32, other: u32) {
         self.breaks.forbid(one, other);
+    }
+
+    /// As [`Row::flag`], but for what the letters on both sides decide between
+    /// them, whatever rule comes. O(1).
+    pub fn flag_letters(&mut self, places: Range<Place>) {
+        if places.len() > 1 {
+            let ends = [places.start, places.end - 1].map(|place| self.cluster(place));
+            let notes = self.notes.as_deref_mut().map(|notes| &mut notes.flags);
+            let breaks = notes.unwrap_or(&mut self.breaks);
+            breaks.forbid(ends[0], ends[1]);
+        }
+    }
+
+    /// Flags what `flags` does too. O(clusters).
+    pub fn flag_all(&mut self, flags: &Breaks) {
+        self.breaks.add(flags);
+    }
+
+    pub fn breaks(&self) -> &Breaks {
+        &self.breaks
+    }
+
+    /// Notes that what became of the glyph at `place` was decided by those as far
+    /// as `last`, if the run is learnt from. O(1).
+    pub fn looked(&mut self, place: Place, last: Place) {
+        let [from, to] = [place, last].map(|place| self.look(place));
+        self.looked_at(from, to);
+    }
+
+    /// As [`Row::looked`], from one cluster to another, both counted from 1.
+    pub fn looked_at(&mut self, from: u32, to: u32) {
+        if let Some(notes) = &mut self.notes {
+            notes.look_at(from, to);
+        }
+    }
+
+    /// Notes that the glyph at `place` looks at the next one, if the run is learnt
+    /// from. O(1).
+    #[inline(never)]
+    pub fn looks_behind(&mut self, place: Place) {
+        let [own, next] = [place, place + 1].map(|place| self.look(place));
+        if let Some(notes) = &mut self.notes {
+            notes.cross(own, next, [1, 0]);
+        }
+    }
+
+    /// Notes that the glyphs between two clusters come out together, if the run
+    /// is learnt from. O(1).
+    pub fn bind(&mut self, one: u32, other: u32) {
+        if let Some(notes) = &mut self.notes {
+            notes.joins.forbid(one, other);
+        }
     }
 
     /// Where a break is unsafe. O(clusters).
@@ -703,6 +817,7 @@ impl<'a> Row<'a> {
             let lowest = self.lowest(places.clone()).unwrap_or(u32::MAX);
             let to = self.sharing_behind(places.end, lowest);
             self.lower(places.end..to, lowest);
+            self.notes.iter_mut().for_each(|notes| notes.ends[0] = true);
         }
         self.close(places);
     }
