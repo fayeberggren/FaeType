@@ -92,11 +92,18 @@ fn parse(data: &[u8]) -> Option<SvgDocument> {
 /// One gzip member within [`Inflation::SVG`]. O(n + m) for n bytes of input
 /// and m of output.
 fn gunzip(data: &[u8]) -> Option<Vec<u8>> {
+    // Minimum valid gzip member: 10-byte header, 2-byte empty block, 8-byte trailer.
+    if data.len() < 20 {
+        return None;
+    }
     let mut inflate = Inflate::gzip(data, Inflation::SVG.work);
     let most = Inflation::SVG.output as usize;
-    // The member ends with its content's length.
+    // The member ends with its content's length; bound the first allocation by
+    // DEFLATE's maximum expansion (1.032:1) so a tiny corrupt member cannot
+    // ask for the full 32 MiB before failing.
+    let bound = (data.len() - 18).saturating_mul(1032).min(most);
     let length = u32::from_le_bytes(*data.last_chunk()?) as usize;
-    let mut out = vec![0; length.clamp(1, most)];
+    let mut out = vec![0; length.clamp(1, bound)];
     let mut end = inflate.decompress(&mut out, 0).ok()?;
     while !inflate.done() {
         if out.len() == most {
@@ -231,4 +238,19 @@ fn palette(table: Option<&[u8]>, palette: u16) -> Vec<Option<Color>> {
                 .map(|bytes| bytes.map(|v| f32::from(v) / 255.0))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gunzip;
+
+    #[test]
+    fn gunzip_bounds_initial_allocation_of_corrupt_member() {
+        let mut corrupt = [0u8; 20];
+        corrupt[..3].copy_from_slice(&[0x1f, 0x8b, 0x08]);
+        corrupt[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        let (result, peak) = crate::test_memory::peak_while(|| gunzip(&corrupt));
+        assert!(result.is_none());
+        assert!(peak < 64 << 10, "allocated {peak} bytes for 20-byte input");
+    }
 }
