@@ -166,9 +166,14 @@ impl Contour {
         let mut lengths = [0.0; 2];
         for (layer, points) in self.points.iter().enumerate() {
             let steps = [from, from + 1, to, to + 1].map(|at| minus(points[at + 1], points[at]));
-            // Whether the curve is level on either side, however little it slants on
-            // the other.
-            let level = (0..2).any(|axis| steps[1][axis] * steps[2][axis] <= 0.0);
+            // At an extreme on either side, or the joint closer to one inside
+            // either curve.
+            let near = |a: f64, b: f64| a * b <= 0.0 && a.abs() <= b.abs();
+            let level = (0..2).any(|axis| {
+                steps[1][axis] * steps[2][axis] <= 0.0
+                    || near(steps[1][axis], steps[0][axis])
+                    || near(steps[2][axis], steps[3][axis])
+            });
             if level && layer == 0 || dot(steps[1], steps[2]) <= 0.0 {
                 return 0.0;
             }
@@ -702,8 +707,9 @@ mod tests {
                 .filter(|verb| **verb == Verb::Cubic)
                 .count()
         };
-        // An arch over an extreme, one a unit off level after it, a corner, a wave
-        // of two sharp turns, and a point that others share.
+        // An arch over an extreme, one a unit off level after it, one whose
+        // extreme lies inside a curve near the joint, a corner, a wave of two
+        // sharp turns, and a point that others share.
         assert_eq!(
             count(&[
                 [0.0, 0.0],
@@ -721,6 +727,16 @@ mod tests {
                 [0.0, 50.0],
                 [1.0, 20.0],
                 [20.0, 0.0]
+            ]),
+            2
+        );
+        assert_eq!(
+            count(&[
+                [219.5, 350.5],
+                [207.0, 369.0],
+                [205.0, 391.0],
+                [204.0, 411.0],
+                [210.5, 436.0]
             ]),
             2
         );
