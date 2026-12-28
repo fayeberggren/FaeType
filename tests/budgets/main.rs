@@ -53,13 +53,12 @@ use samples::Measured;
 
 /// How far a P99 may pass its budget-file value, the highest of several
 /// runs, or [`FLOOR`] where that is more. Of the rows of a thousand
-/// instructions or more, in 14 runs of one build at `x86-64-v2` and 15 at
-/// `x86-64-v3`, the label in a generic family varied by 2,2 %; shaping by
-/// 1,6 %, all of it from the random seeds of the tables a face learns in; and
-/// every other row by 0,8 % at most. Across builds of master from e066213 to
-/// fbdd9b3 where its commits changed little or none of the measured code, a row
-/// varied by at most 0,44 %, with the allocator's state, which earlier work in
-/// the process sets.
+/// instructions or more, the label in a generic family varied by 2,2 %;
+/// shaping by up to 2,4 % across 60 fresh faces, all of it from the random
+/// seeds of the tables a face learns in; and every other row by 0,8 % at
+/// most. Across builds that changed little or none of the measured code, a
+/// row varied by at most 0,44 %, with the allocator's state, which earlier
+/// work in the process sets.
 const TOLERANCE: f64 = 0.02;
 
 /// The least a P99 may pass its budget-file value by, in instructions of

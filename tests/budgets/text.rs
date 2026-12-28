@@ -78,6 +78,11 @@ const MATH_FACES: [&str; 2] = [
 
 const REPETITIONS: usize = 10;
 
+/// Fresh faces for [`shaping`], each with its own random hash seed for what a
+/// face learns, so that a single seed does not swing the P99 past the budget
+/// tolerance.
+const SHAPING_FACES: usize = 60;
+
 /// The pixel size text is shaped and math laid out at.
 const SIZE: u16 = 16;
 
@@ -134,33 +139,34 @@ fn instances(data: &Path, text: &Text) -> Result<Vec<FaceInstance>, String> {
 
 /// Shaping each sentence of `text` as one run in each of its faces, per
 /// glyph shaped, after the two runs from which on the face keeps all that it
-/// learns of the sentence ([`first_runs`] counts them). A sentence that maps
-/// a character to `.notdef` is an error: the face does not cover the text.
-/// O(f × s × r) shapings for f faces, s sentences, and r repetitions.
+/// learns of the sentence ([`first_runs`] counts them), in each of
+/// [`SHAPING_FACES`] fresh faces so that the hash seeds of what a face learns
+/// average out. A sentence that maps a character to `.notdef` is an error:
+/// the face does not cover the text. O(f × s × r) shapings for f faces,
+/// s sentences, and r fresh faces.
 fn shaping(data: &Path, counter: &Counter, text: &Text) -> Result<Measured, String> {
     let mut recorder = Recorder::new(counter);
-    let instances = instances(data, text)?;
-    for instance in &instances {
-        for sentence in text.sentences {
-            let run = run(sentence, 0..sentence.len(), text);
-            for _ in 0..2 {
-                let shaped = shape::shape(instance, &run, &[]);
-                if shaped.glyphs.iter().any(|glyph| glyph.glyph == 0) {
-                    return Err(format!(
-                        "a face of {:?} lacks a glyph of {sentence:?}",
-                        text.faces
-                    ));
+    for _ in 0..SHAPING_FACES {
+        for instance in instances(data, text)? {
+            for sentence in text.sentences {
+                let run = run(sentence, 0..sentence.len(), text);
+                for _ in 0..2 {
+                    let shaped = shape::shape(&instance, &run, &[]);
+                    if shaped.glyphs.iter().any(|glyph| glyph.glyph == 0) {
+                        return Err(format!(
+                            "a face of {:?} lacks a glyph of {sentence:?}",
+                            text.faces
+                        ));
+                    }
                 }
-            }
-            for _ in 0..REPETITIONS {
-                let shaped = recorder.part("shape", || shape::shape(instance, &run, &[]));
+                let shaped = recorder.part("shape", || shape::shape(&instance, &run, &[]));
                 recorder.end(shaped.glyphs.len() as f64);
             }
         }
     }
     let sentences = text.sentences.len();
     Ok(recorder.finish(format!(
-        "{sentences} sentences as runs in {}, {REPETITIONS} times each",
+        "{sentences} sentences as runs in {}, {SHAPING_FACES} fresh faces each",
         text.faces.join(", ")
     )))
 }

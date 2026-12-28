@@ -4094,10 +4094,10 @@ the CPU model, which neither the file nor a run records.
 
 The file holds the highest of a row's runs, so 2 % is well over what a row of a
 thousand instructions or more moves past it. Between runs of one build the label
-in a generic family moves by 2,2 %, shaping by 1,6 %, as the tables of what a
-face has learnt take random seeds, and any other row by 0,8 % at most. 5
-instructions are over the most that a smaller row moves between builds that
-change little or none of its code (3, the re-break).
+in a generic family moves by 2,2 %, shaping by up to 2,4 % across 60 fresh faces,
+as the tables of what a face has learnt take random seeds, and any other row by
+0,8 % at most. 5 instructions are over the most that a smaller row moves between
+builds that change little or none of its code (3, the re-break).
 
 **What the rows count beyond their names:**
 
@@ -4125,17 +4125,17 @@ multiple of its ceiling at that CPU level:
 
 | Operation | Ceiling | `x86-64-v2`, `armv8-a` | Measured, `x86-64-v3` | Measured, `x86-64-v2` | Measured, `armv8.2-a` | Measured, `armv8-a` |
 |---|---|---|---|---|---|---|
-| Shape, Latin with kerning and ligatures | 1.500 per glyph | — | within (0,96 ×) | within (0,98 ×) | not measured | not measured |
-| Shape, Devanagari or Arabic | 6.000 per glyph | — | Devanagari within (0,9 ×); Arabic within (0,4 ×) | Devanagari within (0,9 ×); Arabic within (0,4 ×) | not measured | not measured |
-| Shape, a face's first two runs, Latin | 680.000 per sentence | — | within (0,9 ×) | within (0,9 ×) | not measured | not measured |
-| Shape, a face's first two runs, Devanagari | 1.330.000 per sentence | — | over (1,1 ×) | over (1,1 ×) | not measured | not measured |
-| Shape, a face's first two runs, Arabic | 370.000 per sentence | — | over (1,5 ×) | over (1,5 ×) | not measured | not measured |
+| Shape, Latin with kerning and ligatures | 1.500 per glyph | — | within (0,2 ×) | within (0,2 ×) | not measured | not measured |
+| Shape, Devanagari or Arabic | 6.000 per glyph | — | Devanagari within (0,06 ×); Arabic within (0,06 ×) | Devanagari within (0,06 ×); Arabic within (0,06 ×) | not measured | not measured |
+| Shape, a face's first two runs, Latin | 680.000 per sentence | — | within (0,94 ×) | within (0,96 ×) | not measured | not measured |
+| Shape, a face's first two runs, Devanagari | 1.330.000 per sentence | — | over (1,2 ×) | over (1,2 ×) | not measured | not measured |
+| Shape, a face's first two runs, Arabic | 370.000 per sentence | — | over (1,9 ×) | over (1,9 ×) | not measured | not measured |
 | Shaping cache hit | 300 per run + 1 per 8 bytes of text compared | — | within (0,95 ×) | within (0,95 ×) | not measured | not measured |
 | Outline load, `glyf`, 40 points | 3.000 | — | within (0,6 ×) | within (0,7 ×) | within (0,9 ×) | within (0,9 ×) |
 | Outline load, CFF2 with variations | 47.000 | — | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) |
 | Light grid fitting, 16 ppem | 20.000 per glyph | — | within (0,7 ×) | within (0,7 ×) | within (0,9 ×) | within (0,9 ×) |
 | Paragraph re-break, cached runs | 200 per cluster | — | within (0,6 ×) | within (0,6 ×) | within (0,7 ×) | within (0,7 ×) |
-| Typing a letter into a long Latin text | 2.500 per cluster of its paragraph | — | within (0,9 ×) | within (0,9 ×) | not measured | not measured |
+| Typing a letter into a long Latin text | 2.500 per cluster of its paragraph | — | within (0,5 ×) | within (0,5 ×) | not measured | not measured |
 | Atlas hit (`GlyphCache::find`) | 120 per glyph | — | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) |
 | Line drawn again under its lease (`GlyphCache::renew`) | 60 per line | — | within (0,6 ×) | within (0,6 ×) | not measured | not measured |
 | Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0,5 ×) | within (0,5 ×) | within (0,4 ×) | within (0,4 ×) |
