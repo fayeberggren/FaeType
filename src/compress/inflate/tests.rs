@@ -12,12 +12,26 @@ fn hex(text: &str) -> Vec<u8> {
 /// Decodes `input` in one call into room for `capacity` bytes. O(n).
 fn inflate(format: Format, input: &[u8], capacity: usize) -> Result<Vec<u8>, Error> {
     let mut output = vec![0; capacity];
-    let pieces = [input];
-    let mut decoder = Inflate::new(format, &pieces, u64::MAX);
+    let mut decoder = Inflate::new(format, input, u64::MAX);
     let end = decoder.decompress(&mut output, 0)?;
     assert!(decoder.done(), "the stream is complete");
     output.truncate(end);
     Ok(output)
+}
+
+/// What [`split`] takes `pieces` off. O(n) for their n bytes.
+fn held(pieces: &[&[u8]]) -> Vec<u8> {
+    let held = pieces.iter().flat_map(|piece| {
+        let length = (piece.len() as u32).to_le_bytes();
+        length.into_iter().chain(piece.iter().copied())
+    });
+    held.collect()
+}
+
+/// Takes a piece off the start of `held`: its length in four bytes, then it.
+fn split(held: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (length, rest) = held.split_first_chunk()?;
+    Some(rest.split_at(u32::from_le_bytes(*length) as usize))
 }
 
 /// Decodes `input` cut into pieces of `step` bytes, with `room` bytes more
@@ -28,8 +42,8 @@ fn inflate_in_pieces(
     step: usize,
     room: usize,
 ) -> Result<Vec<u8>, Error> {
-    let pieces: Vec<&[u8]> = input.chunks(step).collect();
-    let mut decoder = Inflate::new(format, &pieces, u64::MAX);
+    let held = held(&input.chunks(step).collect::<Vec<_>>());
+    let mut decoder = Inflate::new(format, &[], u64::MAX).in_pieces(&held, split);
     let mut output = Vec::new();
     let mut end = 0;
     while !decoder.done() {
@@ -155,16 +169,15 @@ fn splits_input_and_output_at_every_byte() {
     // Cut once at every byte, in the input and in the output, an empty piece
     // between.
     for cut in 0..=dynamic.len() {
-        let pieces = [&dynamic[..cut], &[], &dynamic[cut..]];
-        let mut decoder = Inflate::zlib(&pieces, u64::MAX);
+        let held = held(&[&dynamic[..cut], &[], &dynamic[cut..]]);
+        let mut decoder = Inflate::zlib(&[], u64::MAX).in_pieces(&held, split);
         let mut output = vec![0; 1024];
         let end = decoder.decompress(&mut output, 0).unwrap();
         assert!(decoder.done());
         assert_eq!(output[..end], whole[..], "input cut at {cut}");
     }
     for cut in 0..=whole.len() {
-        let pieces = [&dynamic[..]];
-        let mut decoder = Inflate::zlib(&pieces, u64::MAX);
+        let mut decoder = Inflate::zlib(&dynamic, u64::MAX);
         let mut output = vec![0; whole.len()];
         assert_eq!(decoder.decompress(&mut output[..cut], 0), Ok(cut));
         assert_eq!(decoder.decompress(&mut output, cut), Ok(whole.len()));
@@ -428,8 +441,7 @@ fn a_buffer_stops_a_bomb() {
         writer.fixed_match(258, 1);
     }
     writer.fixed(256);
-    let pieces = [&writer.bytes[..]];
-    let mut decoder = Inflate::raw(&pieces, u64::MAX);
+    let mut decoder = Inflate::raw(&writer.bytes, u64::MAX);
     let mut output = vec![1; 1 << 21];
     assert_eq!(decoder.decompress(&mut output[..1 << 16], 0), Ok(1 << 16));
     assert!(!decoder.done());
@@ -468,8 +480,7 @@ fn copies_every_length_from_every_near_distance() {
 
 #[test]
 fn an_error_stays() {
-    let pieces: [&[u8]; 1] = [&[0b111]];
-    let mut decoder = Inflate::raw(&pieces, u64::MAX);
+    let mut decoder = Inflate::raw(&[0b111], u64::MAX);
     for _ in 0..2 {
         assert_eq!(
             decoder.decompress(&mut [0; 4], 0),
@@ -481,8 +492,7 @@ fn an_error_stays() {
 #[test]
 fn ends_the_stream_when_output_fills_exactly_at_the_end() {
     let stored = hex("7801011600e9ff73746f7265642c206e6f7420636f6d7072657373656460a80884");
-    let pieces = [&stored[..]];
-    let mut decoder = Inflate::zlib(&pieces, u64::MAX);
+    let mut decoder = Inflate::zlib(&stored, u64::MAX);
     let mut output = [0; 22];
     assert_eq!(decoder.decompress(&mut output, 0), Ok(22));
     assert!(decoder.done());
@@ -499,9 +509,8 @@ fn limits_the_work_of_huffman_coded_blocks() {
         writer.bits(0, 1).bits(1, 2).fixed(byte).fixed(256);
     }
     writer.bits(1, 3).whole_bytes(&[0, 0, 0xff, 0xff]);
-    let pieces = [&writer.bytes[..]];
     let run = |work| {
-        let mut decoder = Inflate::raw(&pieces, work);
+        let mut decoder = Inflate::raw(&writer.bytes, work);
         let result = decoder.decompress(&mut [0; 4], 0);
         (result, decoder.work_left())
     };

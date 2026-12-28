@@ -29,10 +29,7 @@ const TEXT: &[u8] = b"The quick brown fox jumps over the lazy dog. This is the t
 #[test]
 fn decodes_streams_of_the_reference_encoder() {
     assert_eq!(brotli(u64::MAX, &hex("3f"), 16).unwrap(), b"");
-    assert_eq!(
-        brotli(u64::MAX, &hex(DICTIONARY_WORDS), 256).unwrap(),
-        TEXT
-    );
+    assert_eq!(brotli(u64::MAX, &hex(DICTIONARY_WORDS), 256).unwrap(), TEXT);
     // Quality 2 with a 1 KiB window.
     let small_window = hex(concat!(
         "a1e802000054555555ffa72b1f4e763bd9e1a266c66aa266a622662aaaa6a6360007634124268901eeb469b067219e96",

@@ -47,7 +47,7 @@ type. Both decoders take O(input + output).
 | WOFF and WOFF2 work (`Limits::font`) | 2¹⁹ units and 4 for each of the file's bytes, all tables together |
 | gzip output of an SVG-in-OpenType document (`Limits::SVG`) | 32 MiB, the [SVG](design.md#svg) input limit of such a document |
 | gzip work of such a document | 2²⁴ units, 16.384 blocks of Huffman codes ([Colour glyphs](design.md#colour-glyphs)) |
-| PNG inflate output | Exactly the filtered rows that the `IHDR` header implies. Each row is one filter byte and ⌈width × bits per pixel ÷ 8⌉ bytes, summed over Adam7's seven passes when interlaced, all but the last of which inflate twice. Of image data past them no more than 32 bytes are inflated |
+| PNG inflate output | Exactly the filtered rows that the `IHDR` header implies. Each row is one filter byte and ⌈width × bits per pixel ÷ 8⌉ bytes, summed over Adam7's seven passes when interlaced, all but the last of which inflate twice when the image is averaged. Of image data past them no more than 32 bytes are inflated |
 | PNG inflate work | What is left of the work of the image's draw ([Embedded images](design.md#embedded-images)) |
 
 Work is what a few bits of a stream, or none, can ask for: code tables for a
@@ -128,7 +128,7 @@ part, whatever the image's own size:
 
 | Decoder | Holds beside the part |
 |---|---|
-| PNG | Up to 64 KiB of filtered rows, or 32 KiB and one row where that takes more, and two rows beside them. Of an interlaced image as much for each pass |
+| PNG | The last 32 KiB of image data inflated, and room for 12 to 32 KiB more, or for two rows where these take more. Beside them up to six rows of pixels, and five more where the part is averaged. An interlaced image that is averaged takes as much for each pass |
 | JPEG | The coefficients of one row of MCUs, and the samples of two. An image 8.160 pixels wide of three components takes 0,8 MB, sampled 4:4:4 or 4:2:0. The most, of 65.535 pixels across in four components sampled 4 × 4, is 35 MB |
 
 ### PNG
@@ -137,10 +137,10 @@ PNG serves the CBDT/CBLC and sbix glyph strikes and SVG `data:image/png` images.
 
 - All colour types and bit depths, Adam7 interlacing, and `tRNS` transparency
   decode. An animated PNG gives its static `IDAT` image.
-- Interlaced images decode their passes side by side, so that rows come in
-  order. The image data inflates up to the last pass once to find where each
-  starts, and then each pass inflates its own rows from there, about one and a
-  half times what other images inflate.
+- Interlaced images decode pass after pass into the part. Averages take whole
+  rows in order, so their passes decode side by side: the image data inflates up
+  to the last pass once to find where each starts, and then each pass inflates
+  its own rows from there, about one and a half times what other images inflate.
 - The colour space comes from the first of these chunks that the image has, as
   PNG's third edition ranks them:
   1. `cICP`, when it names sRGB exactly: BT.709 primaries, the sRGB transfer,

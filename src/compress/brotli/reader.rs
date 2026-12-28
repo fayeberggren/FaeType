@@ -79,7 +79,11 @@ impl<'a> Reader<'a> {
     /// unless well more were read already than there are. O(1).
     #[inline(always)]
     pub(super) fn need(&mut self, n: usize) -> Result<(), Error> {
-        if self.bits >> n == 0 { self.fill() } else { Ok(()) }
+        if self.bits >> n == 0 {
+            self.fill()
+        } else {
+            Ok(())
+        }
     }
 
     /// [`Reader::need`] for 56 bits. O(1).

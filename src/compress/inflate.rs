@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use super::checksum::{adler32, crc32};
 use super::copy::{BLOCK, copy_match, copy_quickly};
 use super::huffman::{Entry, Fill, Lists, room};
-use super::input::{ENDS_EARLY, Input};
+use super::input::{ENDS_EARLY, Input, Split};
 use super::{BLOCK_WORK, Error};
 
 #[cfg(test)]
@@ -206,8 +206,13 @@ enum State {
     Failed(Error),
 }
 
+/// The [`Split`] of a stream in one piece. O(1).
+fn whole(stream: &[u8]) -> Option<(&[u8], &[u8])> {
+    (!stream.is_empty()).then_some((stream, &[]))
+}
+
 /// A decoder of a DEFLATE, zlib, or gzip stream, which it is given whole, in
-/// pieces that follow each other. A gzip decoder reads one member.
+/// one piece or several. A gzip decoder reads one member.
 #[derive(Clone)]
 pub struct Inflate<'a> {
     format: Format,
@@ -228,26 +233,33 @@ pub struct Inflate<'a> {
 impl<'a> Inflate<'a> {
     /// A decoder of raw DEFLATE data, which may take `work` as
     /// [`Limits::work`](super::Limits::work) counts it.
-    pub fn raw(pieces: &'a [&'a [u8]], work: u64) -> Self {
-        Self::new(Format::Raw, pieces, work)
+    pub fn raw(stream: &'a [u8], work: u64) -> Self {
+        Self::new(Format::Raw, stream, work)
     }
 
     /// A decoder of a zlib stream, as WOFF tables and PNG image data are.
-    pub fn zlib(pieces: &'a [&'a [u8]], work: u64) -> Self {
-        Self::new(Format::Zlib, pieces, work)
+    pub fn zlib(stream: &'a [u8], work: u64) -> Self {
+        Self::new(Format::Zlib, stream, work)
     }
 
     /// A decoder of one gzip member, as compressed SVG documents are.
-    pub fn gzip(pieces: &'a [&'a [u8]], work: u64) -> Self {
-        Self::new(Format::Gzip, pieces, work)
+    pub fn gzip(stream: &'a [u8], work: u64) -> Self {
+        Self::new(Format::Gzip, stream, work)
+    }
+
+    /// A decoder of the stream whose pieces `split` takes off `data`, as the
+    /// chunks of a PNG hold its image data. O(1).
+    pub fn in_pieces(mut self, data: &'a [u8], split: Split<'a>) -> Self {
+        self.input = Input::new(data, split);
+        self
     }
 
     #[inline]
-    fn new(format: Format, pieces: &'a [&'a [u8]], work: u64) -> Self {
+    fn new(format: Format, stream: &'a [u8], work: u64) -> Self {
         Inflate {
             format,
             state: State::Header,
-            input: Input::new(pieces),
+            input: Input::new(stream, whole),
             work,
             check: if format == Format::Zlib { 1 } else { 0 },
             total: 0,

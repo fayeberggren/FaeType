@@ -12,9 +12,9 @@ pub use encode::to_brotli;
 #[cfg(test)]
 mod tests;
 
+use super::Error;
 use super::copy::{BLOCK, copy_match, copy_quickly};
 use super::huffman::{Entry, Fill, Lists, MAX_LENGTH, room};
-use super::Error;
 use reader::{Reader, Stream};
 
 /// Section 3.5: the order code length code lengths come in.
@@ -674,7 +674,10 @@ fn bases(postfix: usize, direct: usize) -> [(u32, u32); 1 << 10] {
         let extra = 1 + (code >> (postfix + 1));
         let offset = ((2 + (code >> postfix & 1)) << extra) - 4;
         let low = code % (1 << postfix);
-        *base = (((offset << postfix) + low + direct + 1) as u32, extra as u32);
+        *base = (
+            ((offset << postfix) + low + direct + 1) as u32,
+            extra as u32,
+        );
     }
     bases
 }
@@ -752,10 +755,7 @@ fn complex_code(
     let mut used = (0..).zip(lengths).filter(|&(_, length)| length > 0);
     if let (Some((only, _)), None) = (used.next(), used.next()) {
         table[..ROOT].fill(entry(only, 0));
-    } else if !matches!(
-        code.build(&mut table, BITS, entry),
-        Ok((Fill::Complete, _))
-    ) {
+    } else if !matches!(code.build(&mut table, BITS, entry), Ok((Fill::Complete, _))) {
         return Err(Error::Corrupt("code length code does not fill its space"));
     }
 
@@ -864,7 +864,9 @@ impl Codes<'_> {
         out: &mut [u8],
         mut at: usize,
     ) -> usize {
-        let Some(room) = out.len().checked_sub(BLOCK) else { return at };
+        let Some(room) = out.len().checked_sub(BLOCK) else {
+            return at;
+        };
         let modelled = self.modelled(literals);
         let distance_trees = &self.distances[distances.current];
         let command_tree = self.commands[commands.current];
@@ -913,7 +915,9 @@ impl Codes<'_> {
             let distance = distance as usize;
             if distance > begin || distance > self.window {
                 let id = distance - begin.min(self.window) - 1;
-                let Ok(after) = write_word(out, begin, out.len(), copy, id) else { break };
+                let Ok(after) = write_word(out, begin, out.len(), copy, id) else {
+                    break;
+                };
                 end = after;
             } else {
                 if code > 0 {

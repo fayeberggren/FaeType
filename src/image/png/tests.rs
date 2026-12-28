@@ -104,20 +104,26 @@ fn empty_blocks(blocks: usize) -> Vec<u8> {
 
 #[test]
 fn charges_rows_pixels_huffman_coded_blocks_and_conversions() {
-    let spent = |file: &[u8], limit| {
+    let of = |file: &[u8], factor, limit| {
         let mut work = Work::new(limit);
-        let part = Part::whole(size(file).unwrap());
+        let part = Part::reduced(size(file).unwrap(), factor);
         let result = decode(file, &part, Form::Straight, &mut work, &mut [0; 256]);
         (result.map(|_| ()), work.spent())
     };
+    let spent = |file: &[u8], limit| of(file, [1, 1], limit);
     // 5 × 5 pixels of 16-bit grey: 5 rows of 11 bytes, and interlaced, by
     // Adam7's passes of 1, 1, 2, 2 × 1, 3, 3 × 2, and 2 × 5 pixels, 61, of
-    // which it passes over all but the last pass's 22 first.
+    // which it passes over all but the last pass's 22 first to draw it
+    // smaller.
     let rows = [0; 256];
     let plain = png(5, 5, 16, 0, 0, &[], &rows[..55]);
     assert_eq!(spent(&plain, MAX_WORK), (Ok(()), 2 * 55 + 2 * 25));
     let laced = png(5, 5, 16, 0, 1, &[], &rows[..61]);
-    assert_eq!(spent(&laced, MAX_WORK), (Ok(()), 2 * (61 + 39) + 2 * 25));
+    assert_eq!(spent(&laced, MAX_WORK), (Ok(()), 2 * 61 + 2 * 25));
+    assert_eq!(
+        of(&laced, [2, 1], MAX_WORK),
+        (Ok(()), 2 * (61 + 39) + 2 * 25)
+    );
     // Refused for them, it inflates nothing.
     assert_eq!(spent(&plain, 159), (Err(Error::LimitExceeded), 0));
     // Each of 2 × 100 empty blocks counts, and the block that would pass
@@ -138,55 +144,6 @@ fn charges_rows_pixels_huffman_coded_blocks_and_conversions() {
     assert_eq!(spent(&linear, own + CONVERSION_WORK - 1), refused);
     let srgb = png(1, 1, 8, 0, 0, &[gamma, (b"sRGB", &[0])], &rows[..2]);
     assert_eq!(spent(&srgb, MAX_WORK), (Ok(()), own));
-}
-
-#[test]
-fn predicts_by_paeth() {
-    // The estimate a + b − c is nearest c, then b, then a.
-    assert_eq!(paeth(10, 20, 15), 15);
-    assert_eq!(paeth(10, 20, 5), 20);
-    assert_eq!(paeth(10, 20, 30), 10);
-    // A tie between left and above, and one with upper left, prefers left.
-    assert_eq!(paeth(10, 10, 0), 10);
-    assert_eq!(paeth(10, 10, 10), 10);
-}
-
-#[test]
-fn undoes_each_filter() {
-    let previous = [10, 20, 30, 40, 50, 60];
-    let row = [1, 2, 3, 4, 5, 6];
-    let unfiltered = |filter: u8, previous: &[u8]| {
-        let mut row = row;
-        unfilter(filter, &mut row, previous, 3).unwrap();
-        row
-    };
-    let first = [0; 6];
-    assert_eq!(unfiltered(0, &previous), [1, 2, 3, 4, 5, 6]);
-    assert_eq!(unfiltered(1, &previous), [1, 2, 3, 5, 7, 9]);
-    assert_eq!(unfiltered(2, &previous), [11, 22, 33, 44, 55, 66]);
-    assert_eq!(unfiltered(2, &first), [1, 2, 3, 4, 5, 6]);
-    // Average: (left + above) / 2, with left of the first pixel 0.
-    assert_eq!(
-        unfiltered(3, &previous),
-        [
-            6,
-            12,
-            18,
-            4 + (6 + 40) / 2,
-            5 + (12 + 50) / 2,
-            6 + (18 + 60) / 2
-        ]
-    );
-    // Paeth on the first row predicts from the left only.
-    assert_eq!(unfiltered(4, &first), [1, 2, 3, 5, 7, 9]);
-    let mut row = [1, 2, 3, 4, 5, 6];
-    unfilter(4, &mut row, &previous, 3).unwrap();
-    assert_eq!(row[..3], [11, 22, 33]);
-    assert_eq!(row[3], 4u8.wrapping_add(paeth(11, 40, 10)));
-    assert_eq!(
-        unfilter(5, &mut [0], &[0], 1),
-        Err(Error::Corrupt("invalid filter type"))
-    );
 }
 
 #[test]

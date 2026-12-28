@@ -12,6 +12,7 @@
 
 pub mod color;
 pub mod jpeg;
+mod lanes;
 pub mod part;
 pub(crate) mod pixels;
 pub mod png;

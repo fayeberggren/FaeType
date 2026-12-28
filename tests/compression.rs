@@ -42,10 +42,16 @@ enum Feed {
     Pieces(u64),
 }
 
+/// Takes a piece off the start of `held`: its length in four bytes, then it.
+fn split(held: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (length, rest) = held.split_first_chunk()?;
+    Some(rest.split_at(u32::from_le_bytes(*length) as usize))
+}
+
 /// Decodes `input`, a stream that `new` makes a decoder of, fed as `feed`
 /// says, with `capacity` bytes of output in all. O(input + output + calls).
 fn inflate(
-    new: for<'a> fn(&'a [&'a [u8]], u64) -> Inflate<'a>,
+    new: for<'a> fn(&'a [u8], u64) -> Inflate<'a>,
     input: &[u8],
     capacity: usize,
     feed: Feed,
@@ -63,10 +69,11 @@ fn inflate(
             Feed::Pieces(_) => random.below(4096).min(rest.len()),
         };
         let (piece, after) = rest.split_at(length);
-        pieces.push(piece);
+        pieces.extend((length as u32).to_le_bytes());
+        pieces.extend(piece);
         rest = after;
     }
-    let mut decoder = new(&pieces, u64::MAX);
+    let mut decoder = new(&[], u64::MAX).in_pieces(&pieces, split);
     let mut output = vec![0; capacity];
     let mut written = 0;
     while !decoder.done() {

@@ -92,8 +92,7 @@ fn parse(data: &[u8]) -> Option<SvgDocument> {
 /// One gzip member within [`Inflation::SVG`]. O(n + m) for n bytes of input
 /// and m of output.
 fn gunzip(data: &[u8]) -> Option<Vec<u8>> {
-    let pieces = [data];
-    let mut inflate = Inflate::gzip(&pieces, Inflation::SVG.work);
+    let mut inflate = Inflate::gzip(data, Inflation::SVG.work);
     let most = Inflation::SVG.output as usize;
     // The member ends with its content's length.
     let length = u32::from_le_bytes(*data.last_chunk()?) as usize;

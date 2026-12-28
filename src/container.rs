@@ -319,8 +319,7 @@ fn woff<'a>(data: &'a [u8], wanted: Option<&[Tag]>) -> Result<Decoded<'a>> {
             Some(Cow::Borrowed(stored))
         } else {
             let mut out = vec![0; original as usize];
-            let pieces = [stored];
-            let mut inflate = Inflate::zlib(&pieces, limits.work);
+            let mut inflate = Inflate::zlib(stored, limits.work);
             let end = inflate
                 .decompress(&mut out, 0)
                 .map_err(|error| failed(error, "WOFF table stream"))?;

@@ -30,6 +30,7 @@ pub use brotli::{from_brotli, to_brotli};
 pub use checksum::{adler32, crc32};
 pub use deflate::to_zlib;
 pub use inflate::{Inflate, WINDOW};
+pub use input::Split;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

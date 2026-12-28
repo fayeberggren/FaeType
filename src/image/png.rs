@@ -13,7 +13,9 @@ use super::color::{Conversion, chromaticity_matrix, to_texture};
 use super::part::{Part, Rows};
 use super::{Error, Form, Size, Work, check_size};
 use crate::compress::{self, Inflate, crc32};
+use filter::{Layout, PAST, Pixel, undo};
 
+mod filter;
 #[cfg(test)]
 mod tests;
 
@@ -32,7 +34,13 @@ const ADAM7: [(usize, usize, usize, usize); 7] = [
 
 /// A pass: its first column and row, column and row steps, and size in
 /// pixels.
-type Pass = (usize, usize, usize, usize, usize, usize);
+#[derive(Clone, Copy)]
+struct Pass {
+    from: [usize; 2],
+    step: [usize; 2],
+    width: usize,
+    height: usize,
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Header {
@@ -59,31 +67,49 @@ impl Header {
         (width * self.channels() * self.depth as usize).div_ceil(8)
     }
 
-    /// The distance back to the corresponding byte of the previous pixel,
-    /// at least 1, which the filters use.
-    fn filter_distance(&self) -> usize {
-        (self.channels() * self.depth as usize / 8).max(1)
+    /// Where the raw pixels of a row of `width` pixels lie, the first of
+    /// those that each makes. A byte that several share makes one.
+    fn layout(&self, width: usize) -> Layout {
+        let bytes = self.row_bytes(width);
+        Layout {
+            row: 1 + bytes,
+            first: 1,
+            step: self.row_bytes(1),
+            width: if self.depth < 8 { bytes } else { width },
+            stride: width,
+        }
     }
 
     /// Its passes, one of the whole image when not interlaced. O(1).
     fn passes(&self) -> Vec<Pass> {
-        if !self.interlaced {
-            return vec![(0, 0, 1, 1, self.width, self.height)];
-        }
-        ADAM7
+        let passes = if self.interlaced {
+            &ADAM7[..]
+        } else {
+            &[(0, 0, 1, 1)]
+        };
+        let passes = passes
             .iter()
-            .map(|&(x, y, dx, dy)| {
-                (
-                    x,
-                    y,
-                    dx,
-                    dy,
-                    (self.width + dx - 1 - x) / dx,
-                    (self.height + dy - 1 - y) / dy,
-                )
-            })
-            .filter(|pass| self.width > pass.0 && self.height > pass.1)
-            .collect()
+            .filter(|pass| self.width > pass.0 && self.height > pass.1);
+        let pass = |&(x, y, across, down): &(usize, usize, usize, usize)| Pass {
+            from: [x, y],
+            step: [across, down],
+            width: (self.width - x).div_ceil(across),
+            height: (self.height - y).div_ceil(down),
+        };
+        passes.map(pass).collect()
+    }
+}
+
+impl Pass {
+    /// Copies its `row` to its places in `line`, which has the image's row from
+    /// column `left` on. O(width).
+    fn place(&self, row: &[Pixel], line: &mut [Pixel], left: usize) {
+        let ([x, _], [step, _]) = (self.from, self.step);
+        let before = left.saturating_sub(x).div_ceil(step);
+        let places = line.iter_mut().skip(x + before * step - left).step_by(step);
+        for (place, pixel) in places.zip(row.iter().skip(before)) {
+            *place = *pixel;
+        }
     }
 }
 
@@ -175,6 +201,22 @@ pub fn size(data: &[u8]) -> Result<Size, Error> {
     })
 }
 
+/// The data of the next `IDAT` chunk of `chunks`, which start with one and hold
+/// no critical one that is invalid, and the chunks after it. O(bytes).
+fn image_data(mut chunks: &[u8]) -> Option<(&[u8], &[u8])> {
+    loop {
+        let next = chunk(chunks, 0).ok()??;
+        let rest = &chunks[next.next..];
+        if &next.kind == b"IDAT" {
+            return Some((next.body, rest));
+        }
+        if next.valid() {
+            return None;
+        }
+        chunks = rest;
+    }
+}
+
 /// What the chunks before the image data say about its color.
 #[derive(Default)]
 struct Metadata<'a> {
@@ -197,9 +239,10 @@ const CONVERSION_WORK: u64 = 1 << 10;
 /// what it takes beyond [`read_work`](super::read_work): its filtered bytes
 /// and pixels before it inflates them, the deflate blocks it then reads, no
 /// more than `work` has left for, and its color conversion's tables. It
-/// holds up to 64 KiB of filtered rows, or 32 KiB and one where that takes
-/// more, and two rows beside them, and of an interlaced image as much for each
-/// pass. O(compressed bytes + pixels).
+/// holds up to 64 KiB of filtered rows, or 32 KiB and two where these take
+/// more, and up to six rows of pixels, and five more for averages: as much for
+/// each pass of an interlaced image that is averaged.
+/// O(compressed bytes + pixels).
 pub fn decode(
     data: &[u8],
     part: &Part,
@@ -214,7 +257,8 @@ pub fn decode(
     };
 
     let mut metadata = Metadata::default();
-    let mut image_data: Vec<&[u8]> = Vec::new();
+    // The chunks from the first of the image data on.
+    let mut data_chunks: Option<&[u8]> = None;
     // Past the signature and IHDR.
     let mut at = 8 + 12 + 13;
     loop {
@@ -222,11 +266,11 @@ pub fn decode(
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
             // A chunk cut off after the image data cannot change it.
-            Err(_) if !image_data.is_empty() => break,
+            Err(_) if data_chunks.is_some() => break,
             Err(error) => return Err(error),
         };
         let Chunk { kind, body, .. } = chunk;
-        at = chunk.next;
+        let start = std::mem::replace(&mut at, chunk.next);
         let critical = kind[0].is_ascii_uppercase();
         if !chunk.valid() {
             if critical {
@@ -235,10 +279,10 @@ pub fn decode(
             continue;
         }
         if &kind == b"IDAT" {
-            image_data.push(body);
+            data_chunks.get_or_insert(&data[start..]);
             continue;
         }
-        if !image_data.is_empty() {
+        if data_chunks.is_some() {
             // The image data has ended; later chunks cannot change it.
             break;
         }
@@ -280,64 +324,73 @@ pub fn decode(
             _ => {}
         }
     }
-    if image_data.is_empty() {
-        return Err(Error::Corrupt("no image data"));
-    }
+    let data_chunks = data_chunks.ok_or(Error::Corrupt("no image data"))?;
     if header.color_type == 3 && metadata.palette.is_none() {
         return Err(Error::Corrupt("no palette"));
     }
 
-    // Every pass but the last inflates twice: to find where the next starts,
-    // and to give its rows.
     let passes = header.passes();
-    let row_bytes = |width| 1 + header.row_bytes(width);
-    let filtered = |&(.., width, height): &Pass| height * row_bytes(width);
-    let (last, before) = passes.split_last().expect("an image has a pass");
-    let inflated = filtered(last) + 2 * before.iter().map(filtered).sum::<usize>();
+    let filtered = |pass: &Pass| pass.height * header.layout(pass.width).row;
+    let bytes: usize = passes.iter().map(filtered).sum();
+    let reduced = part.factor != [1, 1];
+    // Averages take an interlaced image's rows in order, so its passes at once.
+    // All but the last then inflate twice, to find where the next starts too.
+    let twice = if reduced { passes.len() - 1 } else { 0 };
+    let again: usize = passes[..twice].iter().map(filtered).sum();
     let pixels = header.width * header.height;
-    work.charge(FILTERED_WORK * inflated as u64 + PIXEL_WORK * pixels as u64)?;
-    let conversion = color_conversion(&metadata, work)?;
-    let palette = palette(&header, &metadata, conversion.as_ref());
-    let transparency = transparency(&header, &metadata);
-    let bytes = passes.iter().map(filtered).sum();
-    let mut streams = vec![Stream::new(&image_data, bytes, row_bytes(header.width))];
-    for (i, &(.., width, height)) in before.iter().enumerate() {
-        let mut next = streams[i].clone();
-        for _ in 0..height {
-            next.next(row_bytes(width), work)?;
-        }
-        streams.push(next);
-    }
-    let reader = |(&(.., width, _), stream): (&Pass, _)| PassRows::new(stream, row_bytes(width));
-    let mut readers: Vec<PassRows> = passes.iter().zip(streams).map(reader).collect();
-    let mut rows = Rows::new(*part, header.height, output);
-    let mut row = vec![0; header.width * 4];
-    let mut own = vec![0; header.width * 4];
-    for y in 0..header.height {
-        for (&(x0, y0, dx, dy, width, _), reader) in passes.iter().zip(&mut readers) {
-            if y % dy != y0 {
+    work.charge(FILTERED_WORK * (bytes + again) as u64 + PIXEL_WORK * pixels as u64)?;
+    let colors = Colors::new(&header, &metadata, work)?;
+    let mut stream = Stream::new(data_chunks, bytes, header.layout(header.width));
+    let output = output[..part.size.bytes()].as_chunks_mut::<4>().0;
+    if !reduced {
+        let [left, top] = part.from.map(|from| from as usize);
+        let whole = *part == Part::whole(size);
+        for pass in &passes {
+            let mut rows = PassRows::new(&header, pass, &mut stream);
+            if whole && pass.step[0] == 1 {
+                let stride = pass.step[1] * header.width;
+                rows.write(&colors, output, pass.from[1] * header.width, stride, work)?;
                 continue;
             }
-            let filtered = reader.next(header.filter_distance(), work)?;
-            let pixels = if dx == 1 { &mut row } else { &mut own };
-            let pixels = &mut pixels[..width * 4];
-            expand(&header, filtered, pixels, &palette, transparency);
-            if let Some(conversion) = &conversion {
-                if header.color_type != 3 {
-                    conversion.apply(pixels, header.color_type & 2 == 0);
-                }
-            }
-            if dx != 1 {
-                let places = row.chunks_exact_mut(4).skip(x0).step_by(dx);
-                for (place, pixel) in places.zip(own.chunks_exact(4)) {
-                    place.copy_from_slice(pixel);
+            for y in (pass.from[1]..).step_by(pass.step[1]).take(pass.height) {
+                let row = rows.next(&colors, work)?;
+                let lines = output.chunks_exact_mut(part.size.width as usize);
+                if let Some(line) = y.checked_sub(top).and_then(|y| lines.into_iter().nth(y)) {
+                    pass.place(row, line, left);
                 }
             }
         }
-        rows.push(&row);
+    } else {
+        let mut streams = vec![stream];
+        for pass in &passes[..passes.len() - 1] {
+            let mut next = streams[streams.len() - 1].clone();
+            let mut left = pass.height;
+            while left > 0 {
+                left -= next.rows(header.layout(pass.width).row, left, work)?.0;
+            }
+            streams.push(next);
+        }
+        let readers = passes.iter().zip(&mut streams);
+        let mut readers: Vec<PassRows> = readers
+            .map(|(pass, stream)| PassRows::new(&header, pass, stream))
+            .collect();
+        let mut rows = Rows::new(*part, size, output.as_flattened_mut());
+        let mut line = vec![[0; 4]; header.width];
+        for y in 0..header.height {
+            if let [reader] = &mut readers[..] {
+                rows.push(reader.next(&colors, work)?.as_flattened());
+                continue;
+            }
+            for (pass, reader) in passes.iter().zip(&mut readers) {
+                if y % pass.step[1] == pass.from[1] {
+                    pass.place(reader.next(&colors, work)?, &mut line, 0);
+                }
+            }
+            rows.push(line.as_flattened());
+        }
     }
     if form == Form::Texture {
-        to_texture(&mut output[..part.size.bytes()]);
+        to_texture(output.as_flattened_mut());
     }
     Ok(size)
 }
@@ -346,7 +399,8 @@ pub fn decode(
 #[derive(Clone)]
 struct Stream<'a> {
     inflate: Inflate<'a>,
-    /// The last bytes inflated, up to `end`, those from `at` on not yet read.
+    /// The last bytes inflated, up to `end`, those from `at` on not yet given,
+    /// and room for those that [`undo`] may read past them.
     window: Vec<u8>,
     at: usize,
     end: usize,
@@ -355,26 +409,36 @@ struct Stream<'a> {
 }
 
 impl<'a> Stream<'a> {
-    /// The first `bytes` of the data in `chunks`, in rows of at most `row`
-    /// bytes. O(1) for its zeroed memory.
-    fn new(chunks: &'a [&'a [u8]], bytes: usize, row: usize) -> Stream<'a> {
+    /// The first `bytes` of the [`image_data`] of `chunks`, in rows of at most
+    /// those of `layout`. O(1) for its zeroed memory.
+    fn new(chunks: &'a [u8], bytes: usize, layout: Layout) -> Stream<'a> {
+        let rows = |rows| rows * layout.row;
+        let held = rows(if layout.step > 4 { 2 } else { 4 })
+            .clamp(LEAST_HELD, MOST_HELD)
+            .max(rows(2));
         Stream {
-            inflate: Inflate::zlib(chunks, 0),
-            window: vec![0; bytes.min(compress::WINDOW + row.max(HELD)) + SPARE],
+            inflate: Inflate::zlib(&[], 0).in_pieces(chunks, image_data),
+            window: vec![0; bytes.min(compress::WINDOW + held) + SPARE + PAST],
             at: 0,
             end: 0,
             left: bytes,
         }
     }
 
-    /// The next `n` bytes, at most a row. O(as for [`Self::fill`]).
-    fn next(&mut self, n: usize, work: &mut Work) -> Result<&[u8], Error> {
-        if self.end - self.at < n {
+    /// The next rows of `row` bytes, 1 to `most`: how many, and their bytes
+    /// with [`PAST`] more. O(as for [`Self::fill`]).
+    fn rows(&mut self, row: usize, most: usize, work: &mut Work) -> Result<(usize, &[u8]), Error> {
+        // Filters are undone fastest in four rows at once.
+        if (self.end - self.at) / row < most.min(4) && self.left > 0 {
             self.fill(work)?;
         }
-        let bytes = self.window[..self.end].get(self.at..self.at + n);
-        self.at += n;
-        bytes.ok_or(Error::Corrupt("image data ends early"))
+        let rows = most.min((self.end - self.at) / row);
+        if rows == 0 {
+            return Err(Error::Corrupt("image data ends early"));
+        }
+        let start = self.at;
+        self.at += rows * row;
+        Ok((rows, &self.window[start..self.at + PAST]))
     }
 
     /// Inflates into the room after the bytes that matches may still copy,
@@ -387,7 +451,7 @@ impl<'a> Stream<'a> {
         self.window.copy_within(kept..self.end, 0);
         (self.at, self.end) = (self.at - kept, self.end - kept);
         self.inflate.allow_work(work.left());
-        let room = self.window.len().min(self.end + self.left + SPARE);
+        let room = (self.window.len() - PAST).min(self.end + self.left + SPARE);
         let end = self.inflate.decompress(&mut self.window[..room], self.end);
         work.charge(work.left() - self.inflate.work_left())?;
         let end = end.map_err(|error| match error {
@@ -400,42 +464,274 @@ impl<'a> Stream<'a> {
     }
 }
 
-/// The bytes inflated at a time, or one row where that takes more.
-const HELD: usize = 32 << 10;
+/// The least and the most bytes inflated at a time, but for two rows that take
+/// more.
+const LEAST_HELD: usize = 12 << 10;
+const MOST_HELD: usize = 32 << 10;
 
 /// Room for bytes past the image's, with which its last inflate faster.
 const SPARE: usize = 32;
 
-/// The rows of one pass. Each pass of an interlaced image reads the image
-/// data by itself, so that the image's rows come in order, each put together
-/// from the passes that hold a part of it.
-struct PassRows<'a> {
-    stream: Stream<'a>,
-    /// The last row given, zeros before the first, and room for the next.
-    previous: Vec<u8>,
-    row: Vec<u8>,
+/// The rows of a pass.
+struct PassRows<'s, 'a> {
+    stream: &'s mut Stream<'a>,
+    layout: Layout,
+    /// The rows not yet undone.
+    left: usize,
+    /// Where a pixel makes two raw ones, the second ones of the row undone
+    /// before the last ones, zeros at first, and of up to two rows after it.
+    second: Vec<Pixel>,
+    /// Of the rows undone last for [`Self::next`] the one before, raw, then
+    /// `held` of them, of which `given` were given.
+    rows: Vec<Pixel>,
+    held: usize,
+    given: usize,
 }
 
-impl<'a> PassRows<'a> {
-    /// The rows of `row` bytes that `stream` gives next. O(1) for its zeroed
+impl<'s, 'a> PassRows<'s, 'a> {
+    /// The rows of `pass`, which `stream` gives next. O(1) for its zeroed
     /// memory.
-    fn new(stream: Stream<'a>, row: usize) -> PassRows<'a> {
+    fn new(header: &Header, pass: &Pass, stream: &'s mut Stream<'a>) -> PassRows<'s, 'a> {
+        let layout = header.layout(pass.width);
+        let second = if layout.step > 4 { 3 * layout.width } else { 0 };
         PassRows {
             stream,
-            previous: vec![0; row - 1],
-            row: vec![0; row - 1],
+            layout,
+            left: pass.height,
+            second: vec![[0; 4]; second],
+            rows: Vec::new(),
+            held: 0,
+            given: 0,
         }
     }
 
-    /// The pass's next row, unfiltered, without its filter type;
-    /// `distance` is [`Header::filter_distance`]. O(as for
-    /// [`Stream::fill`]).
-    fn next(&mut self, distance: usize, work: &mut Work) -> Result<&[u8], Error> {
-        let filtered = self.stream.next(1 + self.row.len(), work)?;
-        std::mem::swap(&mut self.previous, &mut self.row);
-        self.row.copy_from_slice(&filtered[1..]);
-        unfilter(filtered[0], &mut self.row, &self.previous, distance)?;
-        Ok(&self.row)
+    /// Writes them all to `output`, the first from `at` on and each `stride`
+    /// after the one before. O(as for [`Stream::fill`]).
+    fn write(
+        &mut self,
+        colors: &Colors,
+        output: &mut [Pixel],
+        mut at: usize,
+        stride: usize,
+        work: &mut Work,
+    ) -> Result<(), Error> {
+        // The last row undone stays raw until the next ones are.
+        let mut raw = 0;
+        while self.left > 0 {
+            let rows = self.undo(output, at, stride, work)?;
+            let lines = output[at - raw * stride..].chunks_mut(stride);
+            self.finish(colors, lines.take(raw + rows - 1), 1 - raw);
+            self.keep_second(rows);
+            at += rows * stride;
+            raw = 1;
+        }
+        self.finish(colors, output[at - stride..].chunks_mut(stride), 0);
+        Ok(())
+    }
+
+    /// The next row. O(as for [`Stream::fill`]).
+    fn next(&mut self, colors: &Colors, work: &mut Work) -> Result<&[Pixel], Error> {
+        let width = self.layout.stride;
+        if self.given == self.held {
+            let mut rows = std::mem::take(&mut self.rows);
+            if rows.is_empty() {
+                let four = width <= 1 << 10 && self.second.is_empty();
+                let most = if four { 4 } else { 2 };
+                rows = vec![[0; 4]; (1 + most.min(self.left)) * width];
+            }
+            let undone = self.undo(&mut rows, width, width, work)?;
+            rows.copy_within(undone * width..(undone + 1) * width, 0);
+            self.finish(colors, rows[width..].chunks_mut(width).take(undone), 1);
+            self.keep_second(undone);
+            (self.rows, self.held, self.given) = (rows, undone, 0);
+        }
+        self.given += 1;
+        Ok(&self.rows[self.given * width..][..width])
+    }
+
+    /// Undoes as many of the next rows as are inflated and fit into `out`, the
+    /// first from `at` on and each `stride` after the one before, which it
+    /// needs raw, and returns how many. O(as for [`Stream::fill`]).
+    fn undo(
+        &mut self,
+        out: &mut [Pixel],
+        at: usize,
+        stride: usize,
+        work: &mut Work,
+    ) -> Result<usize, Error> {
+        let layout = Layout {
+            stride,
+            ..self.layout
+        };
+        let width = layout.width;
+        let held = self.second.len() / 3;
+        let (above_second, second) = self.second.split_at_mut(held);
+        let mut most = self.left.min((out.len() - at).div_ceil(stride));
+        if !second.is_empty() {
+            most = most.min(2);
+        }
+        let (rows, filtered) = self.stream.rows(layout.row, most, work)?;
+        self.left -= rows;
+        let (before, out) = out.split_at_mut(at);
+        let above = at.checked_sub(stride).map(|at| &before[at..]);
+        undo(filtered, layout, above.unwrap_or_default(), out, rows)?;
+        if !second.is_empty() {
+            let layout = Layout {
+                first: layout.first + layout.step - 4,
+                stride: width,
+                ..layout
+            };
+            undo(filtered, layout, above_second, second, rows)?;
+        }
+        Ok(rows)
+    }
+
+    /// Finishes the rows that `lines` start with, whose second raw pixels are in
+    /// `second` from the row `from` on. O(pixels).
+    fn finish<'l>(
+        &self,
+        colors: &Colors,
+        lines: impl Iterator<Item = &'l mut [Pixel]>,
+        from: usize,
+    ) {
+        for (i, line) in lines.enumerate() {
+            let second = self.second.get((from + i) * self.layout.width..);
+            let line = &mut line[..self.layout.stride];
+            colors.finish(line, second.unwrap_or_default());
+        }
+    }
+
+    /// Keeps the second raw pixels of the last of `rows` rows undone for the
+    /// next. O(width).
+    fn keep_second(&mut self, rows: usize) {
+        if !self.second.is_empty() {
+            let width = self.layout.width;
+            self.second.copy_within(rows * width..(rows + 1) * width, 0);
+        }
+    }
+}
+
+/// What turns raw pixels into straight RGBA8 ones.
+struct Colors {
+    color_type: u8,
+    depth: u8,
+    /// The pixel for each sample of at most 8 bits, of a grey or a palette
+    /// image, converted.
+    table: [Pixel; 256],
+    /// The conversion that others need.
+    conversion: Option<Conversion>,
+    /// The transparent sample, or three with the first lowest, each in
+    /// `depth` bits. Past any for none.
+    key: u64,
+}
+
+impl Colors {
+    /// Those of an image, charging `work` for the tables of a conversion.
+    /// O(1).
+    fn new(header: &Header, metadata: &Metadata, work: &mut Work) -> Result<Colors, Error> {
+        let mut conversion = color_conversion(metadata, work)?;
+        let key = transparent(header, metadata);
+        let mut table = [[0; 4]; 256];
+        if matches!(header.color_type, 0 | 3) {
+            table = if header.color_type == 3 {
+                palette(metadata)
+            } else {
+                grays(header.depth, key)
+            };
+            if let Some(conversion) = conversion.take() {
+                conversion.apply(table.as_flattened_mut(), header.color_type == 0);
+            }
+        }
+        Ok(Colors {
+            color_type: header.color_type,
+            depth: header.depth,
+            table,
+            conversion,
+            key,
+        })
+    }
+
+    /// Turns the raw pixels that `line` starts with, and the `second` ones of
+    /// pixels that make two, into those of the row that `line` is. O(width).
+    fn finish(&self, line: &mut [Pixel], second: &[Pixel]) {
+        let sample = |high: u8, low: u8| u16::from_be_bytes([high, low]);
+        let scaled = |high: u8, low: u8| scale_16(sample(high, low));
+        match (self.color_type, self.depth) {
+            (0 | 3, 1) => self.unpack::<8>(line),
+            (0 | 3, 2) => self.unpack::<4>(line),
+            (0 | 3, 4) => self.unpack::<2>(line),
+            (0 | 3, 8) => {
+                for pixel in line.iter_mut() {
+                    *pixel = self.table[usize::from(pixel[0])];
+                }
+            }
+            (0, _) => {
+                for pixel in line.iter_mut() {
+                    let sample = sample(pixel[0], pixel[1]);
+                    *pixel = self.table[usize::from(scale_16(sample))];
+                    if u64::from(sample) == self.key {
+                        pixel[3] = 0;
+                    }
+                }
+            }
+            (2, 8) => {
+                for pixel in line.iter_mut() {
+                    let color = u32::from_le_bytes(*pixel) & 0xff_ffff;
+                    let alpha = if color == self.key as u32 { 0 } else { 255 };
+                    *pixel = (color | alpha << 24).to_le_bytes();
+                }
+            }
+            (2, _) => {
+                for (pixel, second) in line.iter_mut().zip(second) {
+                    let samples = [
+                        [pixel[0], pixel[1]],
+                        [pixel[2], pixel[3]],
+                        [second[2], second[3]],
+                    ];
+                    let [r, g, b] = samples.map(u16::from_be_bytes);
+                    let key = u64::from(r) | u64::from(g) << 16 | u64::from(b) << 32;
+                    let alpha = if key == self.key { 0 } else { 255 };
+                    *pixel = [scale_16(r), scale_16(g), scale_16(b), alpha];
+                }
+            }
+            (4, 8) => {
+                for pixel in line.iter_mut() {
+                    let [gray, alpha, ..] = *pixel;
+                    *pixel = [gray, gray, gray, alpha];
+                }
+            }
+            (4, _) => {
+                for pixel in line.iter_mut() {
+                    let [a, b, c, d] = *pixel;
+                    let gray = scaled(a, b);
+                    *pixel = [gray, gray, gray, scaled(c, d)];
+                }
+            }
+            (_, 8) => {}
+            _ => {
+                for (pixel, &[e, f, g, h]) in line.iter_mut().zip(second) {
+                    let [a, b, c, d] = *pixel;
+                    *pixel = [scaled(a, b), scaled(c, d), scaled(e, f), scaled(g, h)];
+                }
+            }
+        }
+        if let Some(conversion) = &self.conversion {
+            conversion.apply(line.as_flattened_mut(), self.color_type & 2 == 0);
+        }
+    }
+
+    /// The pixels of samples that `COUNT` share a byte of, the first in its
+    /// highest bits, from the last on: none is written over a byte still to
+    /// come. O(pixels).
+    fn unpack<const COUNT: usize>(&self, line: &mut [Pixel]) {
+        let depth = 8 / COUNT;
+        for i in (0..line.len().div_ceil(COUNT)).rev() {
+            let byte = usize::from(line[i][0]);
+            let end = line.len().min((i + 1) * COUNT);
+            for (j, pixel) in line[i * COUNT..end].iter_mut().enumerate() {
+                *pixel = self.table[byte >> (8 - depth * (j + 1)) & ((1 << depth) - 1)];
+            }
+        }
     }
 }
 
@@ -455,58 +751,53 @@ fn color_conversion(metadata: &Metadata, work: &mut Work) -> Result<Option<Conve
     Ok(Some(Conversion::new(metadata.gamma, matrix)))
 }
 
-/// The palette as converted RGBA8, its alpha from `tRNS`, for palette
-/// images; entries past the palette are opaque black, as libpng's
-/// zero-filled palette makes them. O(256).
-fn palette(header: &Header, metadata: &Metadata, conversion: Option<&Conversion>) -> Vec<u8> {
-    if header.color_type != 3 {
-        return Vec::new();
+/// The palette, its alpha from `tRNS`; entries past the palette are opaque
+/// black, as libpng's zero-filled palette makes them. O(256).
+fn palette(metadata: &Metadata) -> [Pixel; 256] {
+    let mut entries = [[0, 0, 0, 255]; 256];
+    let colors = metadata.palette.unwrap_or_default().as_chunks::<3>().0;
+    for (entry, color) in entries.iter_mut().zip(colors) {
+        entry[..3].copy_from_slice(color);
     }
-    let mut entries = vec![0; 256 * 4];
-    let colors = metadata.palette.unwrap_or_default();
-    let alphas = metadata
-        .transparency
-        .filter(|alphas| alphas.len() <= colors.len() / 3)
-        .unwrap_or_default();
-    for (index, entry) in entries.chunks_exact_mut(4).enumerate() {
-        if let Some(rgb) = colors.get(3 * index..3 * index + 3) {
-            entry[..3].copy_from_slice(rgb);
+    let alphas = metadata.transparency.unwrap_or_default();
+    if alphas.len() <= colors.len() {
+        for (entry, alpha) in entries.iter_mut().zip(alphas) {
+            entry[3] = *alpha;
         }
-        entry[3] = alphas.get(index).copied().unwrap_or(255);
-    }
-    if let Some(conversion) = conversion {
-        conversion.apply(&mut entries, false);
     }
     entries
 }
 
-/// A `tRNS` chunk's transparent sample of a gray or truecolor image.
-#[derive(Clone, Copy)]
-enum Transparent {
-    None,
-    Gray(u16),
-    Rgb([u16; 3]),
+/// The pixels of the gray samples of `depth` bits, of those of 16 rounded to 8,
+/// the one of `key` transparent. O(256).
+fn grays(depth: u8, key: u64) -> [Pixel; 256] {
+    let most = (1 << depth.min(8)) - 1;
+    std::array::from_fn(|sample| {
+        let gray = (sample.min(most) * 255 / most) as u8;
+        let transparent = depth <= 8 && sample as u64 == key;
+        [gray, gray, gray, if transparent { 0 } else { 255 }]
+    })
 }
 
-/// The transparent sample, from a `tRNS` chunk of the length the color
-/// type gives it; palette alpha is the palette's.
-fn transparency(header: &Header, metadata: &Metadata) -> Transparent {
+/// The transparent sample of a gray image or the three of a truecolor one, as
+/// [`Colors`] holds them, from a `tRNS` chunk of the length that the color type
+/// gives it; palette alpha is the palette's. O(1).
+fn transparent(header: &Header, metadata: &Metadata) -> u64 {
+    let samples = match header.color_type {
+        0 => 1,
+        2 => 3,
+        _ => 0,
+    };
+    let bytes = metadata.transparency.unwrap_or_default();
+    if samples == 0 || bytes.len() != 2 * samples {
+        return u64::MAX;
+    }
     // Below 16 bits, decoders mask the sample to the bit depth, as the
     // PNG specification requires and libpng does.
-    let mask = if header.depth < 16 {
-        (1u16 << header.depth) - 1
-    } else {
-        u16::MAX
-    };
-    let sample =
-        |bytes: &[u8], i: usize| u16::from_be_bytes([bytes[2 * i], bytes[2 * i + 1]]) & mask;
-    match (header.color_type, metadata.transparency) {
-        (0, Some(bytes)) if bytes.len() == 2 => Transparent::Gray(sample(bytes, 0)),
-        (2, Some(bytes)) if bytes.len() == 6 => {
-            Transparent::Rgb([0, 1, 2].map(|i| sample(bytes, i)))
-        }
-        _ => Transparent::None,
-    }
+    let mask = (1 << header.depth) - 1;
+    bytes.as_chunks().0.iter().rev().fold(0, |key, &sample| {
+        key << header.depth | u64::from(u16::from_be_bytes(sample)) & mask
+    })
 }
 
 /// A 16-bit sample rounded to 8 bits as libpng's `png_set_scale_16` does:
@@ -514,162 +805,4 @@ fn transparency(header: &Header, metadata: &Metadata) -> Transparent {
 #[inline]
 fn scale_16(sample: u16) -> u8 {
     ((u32::from(sample) + 128) / 257) as u8
-}
-
-/// Expands one unfiltered row into straight RGBA8 pixels. O(width).
-fn expand(
-    header: &Header,
-    row: &[u8],
-    pixels: &mut [u8],
-    palette: &[u8],
-    transparent: Transparent,
-) {
-    let opaque_unless = |transparent: bool| if transparent { 0 } else { 255 };
-    let sample16 = |i: usize| u16::from_be_bytes([row[2 * i], row[2 * i + 1]]);
-    let pixels = pixels.chunks_exact_mut(4).enumerate();
-    match (header.color_type, header.depth) {
-        (0 | 3, 1 | 2 | 4) => {
-            let depth = header.depth as usize;
-            let per_byte = 8 / depth;
-            let mask = (1u16 << depth) - 1;
-            for (x, pixel) in pixels {
-                let shift = 8 - depth * (x % per_byte + 1);
-                let sample = u16::from(row[x / per_byte] >> shift) & mask;
-                if header.color_type == 3 {
-                    pixel.copy_from_slice(&palette[4 * sample as usize..4 * sample as usize + 4]);
-                } else {
-                    let value = (sample * (255 / mask)) as u8;
-                    let alpha =
-                        opaque_unless(matches!(transparent, Transparent::Gray(t) if t == sample));
-                    pixel.copy_from_slice(&[value, value, value, alpha]);
-                }
-            }
-        }
-        (3, _) => {
-            for (x, pixel) in pixels {
-                let index = row[x] as usize;
-                pixel.copy_from_slice(&palette[4 * index..4 * index + 4]);
-            }
-        }
-        (0, 8) => {
-            for (x, pixel) in pixels {
-                let value = row[x];
-                let alpha = opaque_unless(
-                    matches!(transparent, Transparent::Gray(t) if t == u16::from(value)),
-                );
-                pixel.copy_from_slice(&[value, value, value, alpha]);
-            }
-        }
-        (0, _) => {
-            for (x, pixel) in pixels {
-                let sample = sample16(x);
-                let value = scale_16(sample);
-                let alpha =
-                    opaque_unless(matches!(transparent, Transparent::Gray(t) if t == sample));
-                pixel.copy_from_slice(&[value, value, value, alpha]);
-            }
-        }
-        (2, 8) => {
-            for (x, pixel) in pixels {
-                let rgb = &row[3 * x..3 * x + 3];
-                let key = [0, 1, 2].map(|i| u16::from(rgb[i]));
-                let alpha = opaque_unless(matches!(transparent, Transparent::Rgb(t) if t == key));
-                pixel.copy_from_slice(&[rgb[0], rgb[1], rgb[2], alpha]);
-            }
-        }
-        (2, _) => {
-            for (x, pixel) in pixels {
-                let key = [0, 1, 2].map(|i| sample16(3 * x + i));
-                let alpha = opaque_unless(matches!(transparent, Transparent::Rgb(t) if t == key));
-                pixel.copy_from_slice(&[
-                    scale_16(key[0]),
-                    scale_16(key[1]),
-                    scale_16(key[2]),
-                    alpha,
-                ]);
-            }
-        }
-        (4, 8) => {
-            for (x, pixel) in pixels {
-                let (value, alpha) = (row[2 * x], row[2 * x + 1]);
-                pixel.copy_from_slice(&[value, value, value, alpha]);
-            }
-        }
-        (4, _) => {
-            for (x, pixel) in pixels {
-                let value = scale_16(sample16(2 * x));
-                pixel.copy_from_slice(&[value, value, value, scale_16(sample16(2 * x + 1))]);
-            }
-        }
-        (_, 8) => {
-            for (x, pixel) in pixels {
-                pixel.copy_from_slice(&row[4 * x..4 * x + 4]);
-            }
-        }
-        _ => {
-            for (x, pixel) in pixels {
-                for (i, channel) in pixel.iter_mut().enumerate() {
-                    *channel = scale_16(sample16(4 * x + i));
-                }
-            }
-        }
-    }
-}
-
-/// Undoes a row's filter in place, given the previous row of its pass, zeros
-/// before the first, and the byte distance to the previous pixel. O(row
-/// bytes).
-fn unfilter(filter: u8, row: &mut [u8], previous: &[u8], distance: usize) -> Result<(), Error> {
-    match filter {
-        0 => {}
-        1 => {
-            for i in distance..row.len() {
-                row[i] = row[i].wrapping_add(row[i - distance]);
-            }
-        }
-        2 => {
-            for (byte, &above) in row.iter_mut().zip(previous) {
-                *byte = byte.wrapping_add(above);
-            }
-        }
-        3 => {
-            for i in 0..row.len() {
-                let left = if i >= distance { row[i - distance] } else { 0 };
-                row[i] =
-                    row[i].wrapping_add(((u16::from(left) + u16::from(previous[i])) / 2) as u8);
-            }
-        }
-        4 => {
-            for i in 0..row.len() {
-                let (left, upper_left) = if i >= distance {
-                    (row[i - distance], previous[i - distance])
-                } else {
-                    (0, 0)
-                };
-                row[i] = row[i].wrapping_add(paeth(left, previous[i], upper_left));
-            }
-        }
-        _ => return Err(Error::Corrupt("invalid filter type")),
-    }
-    Ok(())
-}
-
-/// The Paeth predictor: whichever of left, above, and upper left is
-/// nearest their gradient estimate, preferring them in that order.
-#[inline]
-fn paeth(left: u8, above: u8, upper_left: u8) -> u8 {
-    let (a, b, c) = (i16::from(left), i16::from(above), i16::from(upper_left));
-    let estimate = a + b - c;
-    let (pa, pb, pc) = (
-        (estimate - a).abs(),
-        (estimate - b).abs(),
-        (estimate - c).abs(),
-    );
-    if pa <= pb && pa <= pc {
-        left
-    } else if pb <= pc {
-        above
-    } else {
-        upper_left
-    }
 }

@@ -4,22 +4,33 @@ use super::Error;
 
 pub(super) const ENDS_EARLY: Error = Error::Corrupt("the stream ends early");
 
+/// Takes the next piece of a stream off the start of what holds it, and gives
+/// that piece and what follows it, `None` past the last. O(1).
+pub type Split<'a> = fn(&'a [u8]) -> Option<(&'a [u8], &'a [u8])>;
+
 /// The bits left of a stream given whole, in pieces that follow each other,
 /// as the chunks of a PNG hold its image data.
 #[derive(Clone, Copy)]
 pub(super) struct Input<'a> {
     piece: &'a [u8],
-    rest: &'a [&'a [u8]],
+    /// What holds the pieces after it.
+    rest: &'a [u8],
+    split: Split<'a>,
+    /// The first 8 bytes of those, zeros after the last, once they are needed.
+    ahead: Option<u64>,
     /// How many bits of `piece` are read, or of it and those after it when it
     /// has fewer: past the stream's end where that comes early.
     at: usize,
 }
 
 impl<'a> Input<'a> {
-    pub(super) fn new(pieces: &'a [&'a [u8]]) -> Self {
+    /// The stream whose pieces `split` takes off `data`.
+    pub(super) fn new(data: &'a [u8], split: Split<'a>) -> Self {
         Input {
             piece: &[],
-            rest: pieces,
+            rest: data,
+            split,
+            ahead: None,
             at: 0,
         }
     }
@@ -40,28 +51,37 @@ impl<'a> Input<'a> {
     /// pieces passed.
     fn move_on(&mut self) {
         while let Some(at) = self.at.checked_sub(8 * self.piece.len()) {
-            let Some((next, rest)) = self.rest.split_first() else {
+            let Some((next, rest)) = (self.split)(self.rest) else {
                 break;
             };
             (self.piece, self.rest, self.at) = (next, rest, at);
+            self.ahead = None;
         }
     }
 
-    /// The 8 bytes from the next bit's on, where `piece` has fewer. O(p) for p
-    /// pieces that end among them.
+    /// The 8 bytes from the next bit's on, where `piece` has fewer. O(1), and
+    /// once for each piece O(p) for p pieces that end among those after it.
     #[cold]
     #[inline(never)]
     fn gather(&mut self) -> Result<u64, Error> {
         if self.overrun() {
             return Err(ENDS_EARLY);
         }
-        let mut word = [0; 8];
+        let ahead = *self.ahead.get_or_insert_with(|| {
+            let pieces =
+                std::iter::successors((self.split)(self.rest), |(_, rest)| (self.split)(rest));
+            let mut word = [0; 8];
+            for (to, from) in word.iter_mut().zip(pieces.flat_map(|(piece, _)| piece)) {
+                *to = *from;
+            }
+            u64::from_le_bytes(word)
+        });
         let own = self.piece.get(self.at / 8..).unwrap_or_default();
-        let bytes = [own].into_iter().chain(self.rest.iter().copied());
-        for (to, from) in word.iter_mut().zip(bytes.flatten()) {
-            *to = *from;
+        let mut word = ahead.checked_shl(8 * own.len() as u32).unwrap_or(0);
+        for (i, &byte) in own.iter().enumerate().take(8) {
+            word |= u64::from(byte) << (8 * i);
         }
-        Ok(u64::from_le_bytes(word))
+        Ok(word)
     }
 
     /// Passes over the next `n` bits. O(1).

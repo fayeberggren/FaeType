@@ -310,8 +310,7 @@ mod tests {
         for data in samples() {
             let stream = to_zlib(&data);
             let mut read = vec![0; data.len() + 1];
-            let pieces = [&stream[..]];
-            let mut inflate = Inflate::zlib(&pieces, Limits::font(stream.len()).work);
+            let mut inflate = Inflate::zlib(&stream, Limits::font(stream.len()).work);
             let end = inflate.decompress(&mut read, 0).unwrap();
             assert!(inflate.done());
             assert!(read[..end] == data, "{} bytes", data.len());

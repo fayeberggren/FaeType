@@ -1966,7 +1966,10 @@ The standard library has no memory mapping or inotify. So discovery and the
 - the [cells](#cells)' calls by CPU level, vector loads and stores, additions to
   a row's cells, and writes of runs;
 - the lookup hash's call to the SSE4.2 CRC32 instruction, and on AArch64 its
-  NEON hash and the NEON comparison of a cached key's bytes.
+  NEON hash and the NEON comparison of a cached key's bytes;
+- the decompressors' reads and writes of several bytes at once, within bounds
+  that they check once for a run of symbols;
+- the vectors of the checksums and of PNG's filters.
 
 Each block has its safety comment. Parsing stays safe.
 
@@ -3670,7 +3673,7 @@ work is done, whether the image then decodes or not:
 | Each image tried, and each time it decodes again | 256 |
 | Each byte of its data | 1 for a PNG, 4 for a JPEG |
 | Once its header passes, each pixel, a JPEG's padded pixels | 2 |
-| Each byte of a PNG's filtered rows, the pixels as PNG prepares them for compression, and of an interlaced one's all but the last pass's again | 2 |
+| Each byte of a PNG's filtered rows, the pixels as PNG prepares them for compression, and of an interlaced one that is averaged all but the last pass's again | 2 |
 | Each deflate block of a PNG with Huffman codes, whose tables take up to 28.000 instructions to build however little it holds | 1.024 |
 | Setting up a PNG's conversion by `gAMA` or `cHRM`, whose tables take 68.000 instructions, and 25.000 more for a palette | 1.024 |
 | Each block that each of a JPEG's scans codes, counted from its markers | 24 |

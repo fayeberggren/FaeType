@@ -82,7 +82,9 @@ fn brotli(input: &[u8], room: usize) -> Outcome {
 /// output).
 fn check_brotli(input: &[u8], random: &mut Random) {
     let whole = brotli(input, MAX_OUTPUT);
-    let room = whole.as_ref().map_or(MAX_OUTPUT, |(output, _)| output.len() + 1);
+    let room = whole
+        .as_ref()
+        .map_or(MAX_OUTPUT, |(output, _)| output.len() + 1);
     let part = brotli(input, random.below(room));
     match (&whole, &part) {
         (Ok((whole, ended)), Ok((part, all))) => {
@@ -167,7 +169,13 @@ fn fuzz(name: &str, seeds: &[Vec<u8>], check: impl Fn(&[u8], &mut Random)) -> Ve
 }
 
 /// [`Inflate::zlib`] or [`Inflate::gzip`].
-type New = for<'a> fn(&'a [&'a [u8]], u64) -> Inflate<'a>;
+type New = for<'a> fn(&'a [u8], u64) -> Inflate<'a>;
+
+/// Takes a piece off the start of `held`: its length in four bytes, then it.
+fn split(held: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (length, rest) = held.split_first_chunk()?;
+    Some(rest.split_at(u32::from_le_bytes(*length) as usize))
+}
 
 /// Inflates `input` cut into pieces chosen by `random`, or whole without one,
 /// up to the output limit. O(input + output + calls).
@@ -180,10 +188,11 @@ fn inflate(new: New, input: &[u8], mut random: Option<&mut Random>) -> Outcome {
             None => rest.len(),
         };
         let (piece, after) = rest.split_at(length);
-        pieces.push(piece);
+        pieces.extend((length as u32).to_le_bytes());
+        pieces.extend(piece);
         rest = after;
     }
-    let mut decoder = new(&pieces, u64::MAX);
+    let mut decoder = new(&[], u64::MAX).in_pieces(&pieces, split);
     let mut output = vec![0; MAX_OUTPUT];
     let mut end = 0;
     while end < output.len() && !decoder.done() {
