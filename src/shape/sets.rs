@@ -162,12 +162,34 @@ pub(super) struct Ends {
 const LISTS: u32 = 1 << 31;
 
 impl Ends {
+    /// Forgets which search was at work, before a set is searched.
+    pub fn start(&mut self) {
+        self.now = None;
+    }
+
     /// The first of `rules`, whose offsets in their set are `offsets`, from `at` on that
     /// `miss` doesn't rule out, nor one of those before it in a search that is
     /// remembered, or a number past them. The rule before `at` has failed there.
     /// O(rules left before), or O(1) if the search is known.
-    #[inline(never)]
+    #[inline(always)]
     pub fn next(
+        &mut self,
+        rules: &Rules,
+        offsets: &[u8],
+        at: usize,
+        miss: &Miss,
+        works: [&Work; 2],
+    ) -> usize {
+        // Most sets have one rule.
+        match 2 * at < offsets.len() {
+            true => self.pass_over(rules, offsets, at, miss, works),
+            false => at,
+        }
+    }
+
+    /// As [`Ends::next`], where there is a rule at `at`.
+    #[inline(never)]
+    fn pass_over(
         &mut self,
         rules: &Rules,
         offsets: &[u8],
@@ -244,7 +266,6 @@ impl Ends {
             self.sets.len() - 1
         });
         self.at = place as u32;
-        self.now = None;
         let its = &mut self.sets[place];
         if its.first.is_none() && its.passed >= rules.len() {
             its.first = Some(self.nearest.len());

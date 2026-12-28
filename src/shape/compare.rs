@@ -342,12 +342,14 @@ impl<'a> Rules<'a> {
             lines: &mut job.lines,
         };
         let ends = &mut job.ends;
+        ends.start();
         let works = [job.work, &job.learning];
         let (mut at, mut saw) = (0, Saw::First);
         while at < self.len() && around.work.ask(1) {
             let rule = self.get(at);
             at += 1;
             let Some(rule) = rule else {
+                at = ends.behind(at);
                 continue;
             };
             if let Some((side, number)) = rule.nearest() {
@@ -792,6 +794,93 @@ pub(super) mod tests {
             fits > 1000 && searches - fits > 1000,
             "{fits} of {searches}"
         );
+    }
+
+    /// Where the first rule that fits stands at each of `tries`, which one run makes
+    /// one after the other: the type of the lookup, a subtable with one set for its
+    /// first glyph, and the place of this glyph.
+    fn in_turn(text: &str, tries: &[(u8, &[u8], Place)]) -> Vec<Option<RangeInclusive<Place>>> {
+        let mut found = Vec::new();
+        at_work(text, &Work::of_run(9), |job| {
+            let input = input(job, 0);
+            let open = Open {
+                data: &[],
+                view: input,
+                outside: input,
+            };
+            for &(kind, set, first) in tries {
+                job.lines.iter_mut().for_each(Line::forget);
+                let rules = Rules::of(false, kind, set, 0, job.row[first].glyph).expect("rules");
+                let (fit, _) = rules.first_fit(job, &open, &Near::default(), first);
+                job.taken.clear();
+                found.push(fit.map(|fit| fit.1));
+            }
+        });
+        found
+    }
+
+    #[test]
+    fn a_search_leaves_nothing_to_that_of_another_set() {
+        let ligatures = |rules: &[[u16; 3]]| {
+            let rules: Vec<_> = rules.iter().map(|rule| words(rule)).collect();
+            listing(&[1, 0], &[listing(&[], &rules)])
+        };
+        let [b, c, d, e] = b"bcde".map(u16::from);
+        let mut long = vec![[1, 2, b]; 9];
+        long.extend([[1, 2, c], [1, 2, d]]);
+        // Nine that count no glyph never match, and the next one fails behind a joiner
+        // that it may step over.
+        let mut other = vec![[1, 0, 0]; 9];
+        other.extend([[1, 2, d], [1, 2, e]]);
+        // A short set whose first rule counts no glyph either.
+        let short = vec![[1, 0, 0], [1, 2, d], [1, 2, e]];
+        // A long set whose own list passes through an empty rule and a truncated one.
+        let mut mixed = vec![[1, 2, b]; 9];
+        mixed.extend([[1, 0, 0], [1, 3, c], [1, 2, c]]);
+        let (long, other, short, mixed) = (
+            ligatures(&long),
+            ligatures(&other),
+            ligatures(&short),
+            ligatures(&mixed),
+        );
+        // Four until the long set has its lists.
+        let mut tries = vec![(4, &long[..], 0); 4];
+        tries.push((4, &other, 2));
+        tries.push((4, &long, 0));
+        tries.push((4, &short, 2));
+        // Four until `mixed` has its lists, then it reaches its last rule past the
+        // empty and truncated ones.
+        tries.extend([(4, &mixed[..], 0); 5]);
+        let found = in_turn("aca+e", &tries);
+        assert_eq!(
+            found,
+            [
+                vec![Some(0..=1); 4],
+                vec![Some(2..=4), Some(0..=1), Some(2..=4)],
+                vec![Some(0..=1); 5],
+            ]
+            .concat()
+        );
+    }
+
+    #[test]
+    fn a_search_past_a_joiner_leaves_more_than_one_past_its_like() {
+        // Classes: a and the joiner are 1, and b, c and d are 2, 3 and 4.
+        let ranges = [(b'+', 1), (b'a', 1), (b'b', 2), (b'c', 3), (b'd', 4)];
+        let ranges = ranges.map(|(glyph, class)| [glyph.into(), glyph.into(), class]);
+        let classes = words(&[&[2, 5], ranges.as_flattened()].concat());
+        // Nine ask for 1 and 2 behind an a, and the last one for 3 and 4.
+        let mut rules = vec![words(&[3, 0, 1, 2]); 9];
+        rules.push(words(&[3, 0, 3, 4]));
+        let set = listing(&[], &rules);
+        let mut table = words(&[2, 0, 12 + set.len() as u16, 2, 0, 12]);
+        table.extend([set, classes].concat());
+        // Where an a and a joiner stand before a c, the first nine fail alike. The last
+        // one may step over the joiner.
+        let mut tries = vec![(5, &table[..], 0); 4];
+        tries.push((5, &table, 3));
+        let found = in_turn("aaca+cd", &tries);
+        assert_eq!(found, [vec![None; 4], vec![Some(3..=6)]].concat());
     }
 
     /// Chained contexts of one rule each, whose sides ask for these of
