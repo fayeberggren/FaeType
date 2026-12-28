@@ -3,7 +3,7 @@
 //! SA), and for selecting and moving by words.
 //!
 //! No list of words decides, but how much speaks for a word's start at each
-//! place where the spelling allows one ([`units`]). Each spelling unit, alone,
+//! place where the spelling allows one (`complex/units.rs`). Each spelling unit, alone,
 //! with the one before it, and with the two before it, names three rows of a
 //! table, and a row holds four weights: for a start two units before, one
 //! before, at, and after the unit that completes it. A place thus sums twelve
@@ -32,7 +32,7 @@ fn weights(row: u32) -> u32 {
 
 /// What a run is split for.
 #[derive(Clone, Copy)]
-pub enum Purpose {
+pub(super) enum Purpose {
     /// The places where a line may end. Where authors mark these themselves,
     /// as in Lao, they do so between the parts of compounds too.
     Lines,
@@ -43,9 +43,9 @@ pub enum Purpose {
 /// The words of one run: letters of one of the scripts, with the marks on
 /// them. Iterating yields where each but the first starts.
 #[derive(Clone, Copy)]
-pub struct Run<'a> {
+pub(super) struct Run<'a> {
     /// The whole UTF-8 text.
-    pub text: &'a [u8],
+    pub(super) text: &'a [u8],
     purpose: Purpose,
     units: Units<'a>,
     rows: Rows,
@@ -58,25 +58,25 @@ pub struct Run<'a> {
     /// Where the first two of those are, but for the one just decided.
     places: [usize; 2],
     /// Where the last word found starts, or the run ends once it has no more.
-    pub at: usize,
+    pub(super) at: usize,
 }
 
 impl<'a> Run<'a> {
     /// The first run in `text`. O(bytes up to it); iterating is O(n) for its n
     /// bytes.
-    pub fn first(text: &'a str, purpose: Purpose) -> Option<Run<'a>> {
+    pub(super) fn first(text: &'a str, purpose: Purpose) -> Option<Run<'a>> {
         Run::find(text.as_bytes(), 0, purpose)
     }
 
     /// The run after this one, which has no more words. O(bytes between).
-    pub fn following(&self) -> Option<Run<'a>> {
+    pub(super) fn following(&self) -> Option<Run<'a>> {
         Run::find(self.text, self.at, self.purpose)
     }
 
     /// The first run from the byte `from` of the UTF-8 `text` on. O(bytes up to it).
     fn find(text: &'a [u8], from: usize, purpose: Purpose) -> Option<Run<'a>> {
         // Letters of the scripts start with the bytes E0 and E1, which most texts
-        // don't have. Whether a piece does is a few vector instructions.
+        // don't have; each piece is tested as a whole before looking inside it.
         let lead = |byte: u8| byte & 0xFE == 0xE0;
         let pieces = (from..).step_by(PIECE).zip(text[from..].chunks(PIECE));
         let (start, script) = pieces
@@ -213,6 +213,15 @@ mod tests {
         assert_eq!(split("ab\u{E31}ไทย"), ["ab\u{E31}ไทย"]);
         // The sign that repeats a word starts no line.
         assert_eq!(split("ต่างๆ"), ["ต่างๆ"]);
+        // Degenerate runs of binding vowels, repeat signs, or stacked marks
+        // stay one unit and never panic or break inside.
+        for degenerate in [
+            "เ".repeat(10_000),
+            "ๆ".repeat(10_000),
+            format!("ก{}", "\u{E48}\u{200D}\u{200C}".repeat(10_000)),
+        ] {
+            assert_eq!(breaks(&degenerate).count(), 0);
+        }
     }
 
     /// Letters and marks in any order, joiners among them, break between

@@ -194,8 +194,7 @@ impl<'a> WithWords<'a> {
     }
 
     /// The next word's start in the run; when it has no more, the automaton goes on
-    /// after it. The state goes in and out as a copy, so that the compiler keeps
-    /// it in registers elsewhere. O(bytes read).
+    /// after it. O(bytes read).
     #[inline(never)]
     fn inside(mut self, mut run: Run<'a>) -> (Self, Option<usize>) {
         let word = run.next();
