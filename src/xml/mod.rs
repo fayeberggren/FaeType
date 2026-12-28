@@ -632,7 +632,7 @@ fn repeats(attributes: &[Attribute]) -> bool {
         let name = attribute.name.as_bytes();
         let ends = name.first().zip(name.last());
         let ends = ends.map_or(0, |(&a, &b)| 7 * u32::from(a) + u32::from(b));
-        let mark = 1 << ((ends + 11 * name.len() as u32) % 64);
+        let mark = 1 << (ends.wrapping_add((name.len() as u32).wrapping_mul(11)) % 64);
         shared |= marks & mark != 0;
         marks |= mark;
     }
