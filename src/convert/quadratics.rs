@@ -141,17 +141,27 @@ fn tangents([p0, c1, c2, p3]: [P; 4]) -> [P; 2] {
 /// and leave its ends as it does: forward, and with the control point there no
 /// farther than twice the tolerance from the tangent. O(n).
 fn close(curve: [P; 4], controls: &[P], tolerance: f64) -> bool {
+    let last = controls.len() - 1;
     let ends = [
-        (curve[0], controls[0]),
-        (curve[3], controls[controls.len() - 1]),
+        (
+            curve[0],
+            controls[0],
+            controls.get(1).copied().unwrap_or(curve[3]),
+        ),
+        (
+            curve[3],
+            controls[last],
+            last.checked_sub(1).map_or(curve[0], |at| controls[at]),
+        ),
     ];
     let leaves = ends
         .iter()
         .zip(tangents(curve))
-        .all(|(&(end, control), tangent)| {
+        .all(|(&(end, control, next), tangent)| {
             let by = minus(control, end);
             let aside = (by[0] * tangent[1] - by[1] * tangent[0]).abs();
-            dot(by, tangent) >= 0.0 && aside <= 2.0 * tolerance
+            let forward = if by == [0.0; 2] { minus(next, end) } else { by };
+            dot(forward, tangent) >= 0.0 && aside <= 2.0 * tolerance
         });
     leaves
         && places(curve, controls).all(|place| dot(place.off, place.off) <= tolerance * tolerance)
@@ -438,6 +448,10 @@ mod tests {
         let back = fit(&[corner], 1.0, &mut 0);
         assert_eq!(back[0].len(), 1);
         assert!(farthest(corner, &back[0]) <= 1.0);
+        // A cubic whose handle leaves backwards must not clamp onto the end.
+        let back_handle = [[0.0, 0.0], [-6.0, 0.0], [40.0, 0.0], [96.0, 0.0]];
+        let fitted = fit(&[back_handle], 0.5, &mut 0);
+        assert!(fitted[0].len() > 1, "{fitted:?}");
     }
 
     #[test]
