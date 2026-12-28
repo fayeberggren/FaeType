@@ -1,4 +1,4 @@
-use super::entropy::{BitReader, Table, decode_ac_refine, decode_block};
+use super::entropy::{BitReader, Table, decode_ac_refine, decode_block, extended};
 use super::*;
 use crate::image::MAX_WORK;
 
@@ -128,18 +128,26 @@ const LIGHT: &str = "1011110";
 
 #[test]
 fn builds_and_decodes_huffman_codes() {
-    // Two 2-bit codes (00 → 5, 01 → 6), one 3-bit (100 → 7), and one
-    // 12-bit code past the lookahead: 101 followed by nine zeros → 8.
+    // Two 2-bit codes (00 → 5 and no number, 01 → 6 and one of 2 bits), one
+    // 3-bit (100 → 7 and 8 bits, past the lookahead with them), and one 12-bit
+    // code past it alone: 101 followed by nine zeros → 8 and 1 bit.
     let mut counts = [0u8; 16];
     counts[1] = 2;
     counts[2] = 1;
     counts[11] = 1;
-    let table = Table::new(&counts, &[5, 6, 7, 8], false).unwrap();
-    // 00 01 100 101000000000 then 1s.
-    let data = [0b0001_1001, 0b0100_0000, 0b0000_1111, 0xff, 0x00];
+    let table = Table::new(&counts, &[0x50, 0x62, 0x78, 0x81], false).unwrap();
+    // 00, 01 10, 100 10000001, 101000000000 0, then 1s.
+    let data = [
+        0b0001_1010,
+        0b0100_0000,
+        0b1101_0000,
+        0b0000_0011,
+        0xff,
+        0x00,
+    ];
     let mut reader = BitReader::new(&data, 0);
-    let symbols: Vec<u8> = (0..4).map(|_| table.decode(&mut reader).unwrap()).collect();
-    assert_eq!(symbols, [5, 6, 7, 8]);
+    let symbols: Vec<_> = (0..4).map(|_| table.decode(&mut reader).unwrap()).collect();
+    assert_eq!(symbols, [(6, 0), (7, 2), (8, 129), (9, -1)]);
     reader.check().unwrap();
     // Counts that overflow a length or make an all-ones code, and DC
     // symbols past 15, are rejected.
@@ -162,7 +170,7 @@ fn unstuffs_bytes_and_stops_at_markers() {
     let data = [0xff, 0x00, 0x81, 0xff, 0xd9];
     let mut reader = BitReader::new(&data, 0);
     assert_eq!(reader.bits(8), 0xff);
-    assert_eq!(reader.signed(8), 0x81);
+    assert_eq!(reader.bits(8), 0x81);
     reader.check().unwrap();
     assert_eq!(reader.bits(4), 0);
     assert!(reader.check().is_err());
@@ -175,12 +183,8 @@ fn unstuffs_bytes_and_stops_at_markers() {
 #[test]
 fn extends_signed_values() {
     // T.81 F.2.2.1: size 3 codes −7 to −4 and 4 to 7.
-    let data = [0b0001_0011, 0b1000_0000, 0xff, 0xd9];
-    let mut reader = BitReader::new(&data, 0);
-    assert_eq!(reader.signed(3), -7);
-    assert_eq!(reader.signed(3), 4);
-    assert_eq!(reader.signed(3), 7);
-    assert_eq!(reader.signed(0), 0);
+    let numbers = [0, 3, 4, 7].map(|bits| extended(bits, 3));
+    assert_eq!(numbers, [-7, -4, 4, 7]);
 }
 
 #[test]
@@ -196,25 +200,11 @@ fn decodes_a_sequential_block() {
     let data = [0b0100_0001, 0b0000_0000, 0xff, 0xd9];
     let mut reader = BitReader::new(&data, 0);
     let mut prediction = 5;
-    let mut block = Block::default();
+    let mut block = EMPTY;
     decode_block(&mut reader, &dc, &ac, &mut prediction, &mut block).unwrap();
     assert_eq!(prediction, 7);
     assert_eq!(block.coefficients[..2], [7, -1]);
-    assert_eq!(block.nonzero, 0b11);
-}
-
-#[test]
-fn converts_color_as_djpeg() {
-    // Gray stays gray, then full red.
-    assert_eq!(ycc_to_rgb(128, 128, 128), [128, 128, 128]);
-    assert_eq!(ycc_to_rgb(76, 85, 255), [254, 0, 0]);
-    assert_eq!(ycc_to_rgb(0, 0, 0), [0, 135, 0]);
-    // C·K / 255, rounded.
-    assert_eq!(scaled(255, 255), 255);
-    assert_eq!(scaled(128, 255), 128);
-    assert_eq!(scaled(128, 128), 64);
-    assert_eq!(scaled(1, 127), 0);
-    assert_eq!(scaled(1, 128), 1);
+    assert_eq!(block.last(), 1);
 }
 
 #[test]
@@ -428,8 +418,7 @@ fn decodes_a_large_progressive_image_in_the_memory_of_its_rows() {
     let (pixels, peak) =
         crate::test_memory::peak_while(|| decoded_part(&file, &part, &mut work).unwrap());
     // 31 is 159 of each component.
-    let [r, g, b] = ycc_to_rgb(159, 159, 159);
-    assert!(pixels.chunks(4).all(|pixel| pixel == [r, g, b, 255]));
+    assert!(pixels.chunks(4).all(|pixel| pixel == [202, 126, 214, 255]));
     let rows = 4000 * 8 * 3 * (2 * 9 / 8 + 2);
     assert!(peak < part.size.bytes() + 2 * rows, "{peak}");
 }
@@ -445,14 +434,21 @@ fn refines_malformed_bands_as_djpeg() {
         high: 1,
         low: 0,
     };
-    let mut block = Block::default();
+    let mut block = EMPTY;
     block.set(1, 3);
     block.set(2, -2);
     // A 1 after 5 zeros, more than the band has left, then a correction bit
     // for each coefficient: the 3 has its low bit already, so stays, and the
     // 1 lands past the band.
     let mut reader = BitReader::new(&[0b0111_1111], 0);
-    decode_ac_refine(&mut reader, &ac, band, &mut 0, &mut block).unwrap();
+    decode_ac_refine(
+        &mut reader,
+        &ac,
+        band,
+        &mut 0,
+        std::slice::from_mut(&mut block),
+    )
+    .unwrap();
     let first = [0, 1, 2, 3, 4, 5, 6, 7].map(|k| block.coefficients[usize::from(ZIGZAG[k])]);
     assert_eq!(first, [0, 3, -3, 0, 0, 0, 1, 0]);
     assert_eq!(block.nonzero, 0b100_0110);

@@ -120,16 +120,19 @@ of work, and the paint pipeline adds a memory cap per picture
 fails its own decode only. Decoding takes O(compressed bytes + pixels).
 
 **Parts.** The caller picks what it gets of an image (`image::part::Part`): its
-own pixels, or the exact averages of blocks of them, a whole number of pixels
-along each axis; and all of those, or a rectangle of them. Averages are of
-premultiplied colour in sRGB-encoded values. The decoders produce the image's
-rows from the top down and keep none, so the memory of an image is that of the
-part, whatever the image's own size:
+own pixels, or averages of blocks of them, a whole number of pixels along each
+axis; and all of those, or a rectangle of them. PNG (and JPEG reductions other
+than 2, 4, or 8 along both axes) takes exact averages of premultiplied colour
+in sRGB-encoded values; JPEG averages of 2, 4, or 8 pixels along both axes come
+from the transform, averaging each component on its own with block padding at
+the right and bottom edges. The decoders produce the image's rows from the top
+down and keep none, so the memory of an image is that of the part, whatever the
+image's own size:
 
 | Decoder | Holds beside the part |
 |---|---|
 | PNG | The last 32 KiB of image data inflated, and room for 12 to 32 KiB more, or for two rows where these take more. Beside them up to six rows of pixels, and five more where the part is averaged. An interlaced image that is averaged takes as much for each pass |
-| JPEG | The coefficients of one row of MCUs, and the samples of two. An image 8.160 pixels wide of three components takes 0,8 MB, sampled 4:4:4 or 4:2:0. The most, of 65.535 pixels across in four components sampled 4 × 4, is 35 MB |
+| JPEG | The samples of one row of MCUs (with one row above when vertically filtered), and the coefficients of one when the image is progressive. An image 8.160 pixels wide of three components takes 0,2 MB sequential and 0,6 MB progressive, sampled 4:4:4 or 4:2:0. The most, of 65.535 pixels across in four components sampled 4 × 4, is 8,4 MB sequential and 26 MB progressive |
 
 ### PNG
 
@@ -165,6 +168,7 @@ scan starts, and then reads all of them side by side, a row of MCUs at a time.
 | Components | One (greyscale), three, or four |
 | Sampling | Factors from 1 to 4 whose ratios to the largest are whole numbers, which covers 4:4:4, 4:2:2, 4:2:0, 4:4:0, and 4:1:1. Fractional ratios fail |
 | Upsampling | As `djpeg` does by default: a triangle filter for 2:1 ratios, and replication for the others |
+| Reduction | Averages of 2, 4, or 8 pixels along both axes come from the transform, per component, with block padding at the right and bottom edges |
 
 Arithmetic coding, the lossless and hierarchical processes, and 12-bit
 precision fail the image, which then draws nothing. A progressive image whose
@@ -207,11 +211,11 @@ GraphicsMagick, and libvips encode progressively:
 
 `jpeg::decode` counts the blocks and the padded pixels from the markers before
 it decodes, charges the image's work for them (`image::Work`), and refuses an
-image past a limit there. A 1.704 × 1.704 sequential image of 4 components,
-whose first scan codes one of them and whose others then code every block 12
-times, takes 337 instructions a pixel with one coefficient beside the mean of
-each block and 3.582 with all 63, against 32 to 266 for the test data's baseline
-images of 64 × 64 pixels and more.
+image past a limit there. A 512 × 512 sequential image of 4 components, whose
+first scan codes one of them and whose others then code every block 12 times,
+takes 188 instructions a pixel with a lone DC coefficient in each block, 413
+with one AC coefficient beside it, and 1.520 with all 63, against 7 to 76 for
+512 × 512 baseline images.
 
 ## Tests
 

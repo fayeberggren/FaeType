@@ -22,9 +22,14 @@
 //!
 //! An image decodes a row of MCUs at a time, from the top down, each of its
 //! scans read as far as that row by a reader of its own. So it holds the
-//! coefficients of one row of MCUs and the samples of two, however many
-//! rows and scans it has.
+//! samples of one row of MCUs, and the coefficients of one when it is
+//! progressive, however many rows and scans it has.
+//!
+//! Averages of 2, 4, or 8 pixels along both axes come from the transform,
+//! which gives the averages of a block's samples: of each component alone,
+//! and with the padding of the blocks at the image's right and bottom edges.
 
+mod color;
 mod entropy;
 mod idct;
 mod upsample;
@@ -32,10 +37,13 @@ mod upsample;
 #[cfg(test)]
 mod tests;
 
+use std::ops::Range;
 use std::rc::Rc;
 
-use entropy::{Band, BitReader, Block, DEFAULT_AC, DEFAULT_DC, Table, ZIGZAG};
-use upsample::{Plane, upsample_row};
+use color::ColorSpace;
+use entropy::{Band, BitReader, Block, DEFAULT_AC, DEFAULT_DC, EMPTY, Table, ZIGZAG};
+use idct::{Grid, average_edges, idct};
+use upsample::{AFTER, Line, Plane, STEP};
 
 use super::part::{Part, Rows};
 use super::{Error, Form, Size, Work, check_size};
@@ -51,17 +59,22 @@ const MAX_SCANS: usize = 500;
 const MAX_BLOCKS_PER_64_PIXELS: u64 = 48;
 
 /// The [`Work`] of each pixel, padded to whole MCUs, and of each block a
-/// scan codes. Of the blocks measured, a sequential scan's, decoded and
-/// transformed, retires 278 instructions with the 2 bits of a lone DC
-/// coefficient to 5.285 with the 127 of all 64, and a progressive
-/// refinement scan's 168 to 1.311. With the bits that code it, which
+/// scan codes. Of the blocks measured (at x86-64-v2), a sequential scan's,
+/// decoded and transformed, retires 251 instructions with the 2 bits of a
+/// lone DC coefficient to 2.026 with the 127 of all 64, and a progressive
+/// refinement scan's 90 to 2.083. With the bits that code it, which
 /// [`read_work`](super::read_work) counts at 4 units a byte, none takes
-/// more than about 60 instructions a unit: 5.285 over 24 + 4 × 127/8.
+/// more than about 23 instructions a unit: 2.026 over 24 + 4 × 127/8, or
+/// 2.083 over 24 + 4 × 65/8.
 const PIXEL_WORK: u64 = 2;
 const BLOCK_WORK: u64 = 24;
 
 /// The most blocks one MCU of an interleaved scan may hold (T.81, B.2.3).
 const MAX_MCU_BLOCKS: usize = 10;
+
+/// How many blocks of a sequential scan decode before they become samples: as
+/// many whole MCUs as fit.
+const HELD: usize = 64;
 
 struct Component {
     id: u8,
@@ -70,17 +83,22 @@ struct Component {
     quant: usize,
     /// Blocks across, padded to whole MCUs.
     blocks_wide: usize,
-    /// Blocks a non-interleaved scan covers.
-    coded_wide: usize,
-    coded_high: usize,
-    /// Real samples across and down.
+    /// Real samples across and down, before any averaging.
+    extent: [usize; 2],
+    /// The samples across and down that each block gives: 8, or fewer averages
+    /// of them.
+    size: [usize; 2],
+    /// Real samples across and down, or averages of them.
     width: usize,
     height: usize,
-    /// The blocks of the row of MCUs that decodes, `blocks_wide` per row.
+    /// The blocks of a progressive image's row of MCUs that decodes,
+    /// `blocks_wide` per row.
     blocks: Vec<Block>,
-    /// The samples of two rows of MCUs, that one and the one above it, the
-    /// even one first, `8 × blocks_wide` per row.
+    /// The samples of the row of MCUs that decodes, `size[0] × blocks_wide` per
+    /// row and a byte before and after them, with the last `above` rows of the MCUs
+    /// above before them, and [`AFTER`] more.
     samples: Vec<u8>,
+    above: usize,
     /// The quantization table, in rows, as it was at the component's first
     /// scan.
     quant_table: Option<[u16; 64]>,
@@ -95,19 +113,8 @@ struct Frame {
     max_vertical: usize,
     mcus_wide: usize,
     mcus_high: usize,
-}
-
-/// The color the components hold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ColorSpace {
-    Gray,
-    YCbCr,
-    Rgb,
-    /// CMYK stored inverted, as Adobe writes it, or not.
-    Cmyk {
-        inverted: bool,
-    },
-    Ycck,
+    /// How many pixels along each axis the transform averages.
+    averaged: usize,
 }
 
 /// A segment's body: its length field counts itself.
@@ -162,11 +169,44 @@ impl Frame {
         }
     }
 
-    /// Its pixels padded to whole MCUs. O(1).
+    /// Its pixels padded to whole MCUs, before [`Frame::reduce`]. O(1).
     fn padded(&self) -> u64 {
         let wide = self.mcus_wide * 8 * self.max_horizontal;
         let high = self.mcus_high * 8 * self.max_vertical;
         wide as u64 * high as u64
+    }
+
+    /// How many of its pixels each of a component's samples covers, across and
+    /// down. O(1).
+    fn ratio(&self, component: &Component) -> [usize; 2] {
+        let [across, down] = component.size;
+        [
+            8 * self.max_horizontal / (self.averaged * across * component.horizontal),
+            8 * self.max_vertical / (self.averaged * down * component.vertical),
+        ]
+    }
+
+    /// Lets the transform average as many of the `factor` pixels along each
+    /// axis as it can: its size becomes that of the averages. O(components).
+    fn reduce(&mut self, factor: [u32; 2]) {
+        let ratios: Vec<_> = self.components.iter().map(|c| self.ratio(c)).collect();
+        let by = [8usize, 4, 2].into_iter().find(|&by| {
+            let whole = |&ratio: &usize| by.is_multiple_of(ratio) || ratio.is_multiple_of(by);
+            factor
+                .iter()
+                .all(|&factor| (factor as usize).is_multiple_of(by))
+                && ratios.as_flattened().iter().all(whole)
+        });
+        let Some(by) = by else {
+            return;
+        };
+        for (component, ratios) in self.components.iter_mut().zip(ratios) {
+            component.size = ratios.map(|ratio| 8 * ratio.min(by) / by);
+            component.width = (component.width * component.size[0]).div_ceil(8);
+            component.height = (component.height * component.size[1]).div_ceil(8);
+        }
+        (self.width, self.height) = (self.width.div_ceil(by), self.height.div_ceil(by));
+        self.averaged = by;
     }
 }
 
@@ -210,12 +250,13 @@ fn parse_frame(marker: u8, body: &[u8]) -> Result<Frame, Error> {
             vertical,
             quant: usize::from(fields[2]),
             blocks_wide: 0,
-            coded_wide: 0,
-            coded_high: 0,
+            extent: [0; 2],
+            size: [8; 2],
             width: 0,
             height: 0,
             blocks: Vec::new(),
             samples: Vec::new(),
+            above: 0,
             quant_table: None,
         });
     }
@@ -233,8 +274,7 @@ fn parse_frame(marker: u8, body: &[u8]) -> Result<Frame, Error> {
         component.blocks_wide = mcus_wide * component.horizontal;
         component.width = (width * component.horizontal).div_ceil(max_horizontal);
         component.height = (height * component.vertical).div_ceil(max_vertical);
-        component.coded_wide = component.width.div_ceil(8);
-        component.coded_high = component.height.div_ceil(8);
+        component.extent = [component.width, component.height];
     }
     Ok(Frame {
         width,
@@ -245,6 +285,7 @@ fn parse_frame(marker: u8, body: &[u8]) -> Result<Frame, Error> {
         max_vertical,
         mcus_wide,
         mcus_high,
+        averaged: 1,
     })
 }
 
@@ -273,38 +314,75 @@ pub fn decode(
     output: &mut [u8],
 ) -> Result<Size, Error> {
     let (mut frame, color, mut scans) = read(data)?;
+    let size = frame.size();
     let coded: u64 = scans.iter().map(|scan| scan.blocks(&frame)).sum();
     work.charge(PIXEL_WORK * frame.padded() + BLOCK_WORK * coded)?;
+    frame.reduce(part.factor);
+    // A filter between rows takes the last row of an MCU's pixels from the next
+    // MCU's samples too.
+    let filtered = frame
+        .components
+        .iter()
+        .any(|component| frame.ratio(component)[1] == 2);
+    let above = usize::from(filtered);
     for component in &mut frame.components {
         let blocks = component.blocks_wide * component.vertical;
-        component.blocks = vec![Block::default(); blocks];
-        component.samples = vec![0; 2 * 64 * blocks];
+        if frame.progressive {
+            component.blocks = vec![EMPTY; blocks];
+        }
+        // What no scan gives is as if all coefficients were 0.
+        component.above = above;
+        let samples = component.stride() * (above + component.rows());
+        component.samples = vec![128; samples + AFTER];
     }
-    let mut rows = Rows::new(*part, frame.height, output);
-    let mut converter = Converter::new(&frame, color);
+    let part = Part {
+        factor: part.factor.map(|factor| factor / frame.averaged as u32),
+        ..*part
+    };
+    let ratios: [_; 4] = std::array::from_fn(|c| frame.components.get(c).map(|c| frame.ratio(c)));
+    let mut held = [EMPTY; HELD];
+    let mut rooms = [[0; STEP]; 4];
+    let mut rows = Rows::new(part, frame.size(), output);
     let mut y = 0;
     for row in 0..frame.mcus_high {
         for component in &mut frame.components {
-            component.blocks.fill(Block::default());
+            let (stride, rows) = (component.stride(), component.rows());
+            component
+                .samples
+                .copy_within(stride * rows..stride * (rows + above), 0);
+            component.blocks.fill(EMPTY);
         }
         for scan in &mut scans {
-            scan.decode_row(&mut frame, row)?;
+            scan.decode_row(&mut frame, row, &mut held)?;
         }
         for component in &mut frame.components {
             component.transform(row);
+            component.repeat_edges();
         }
-        // The last row of pixels may take samples from the next MCUs.
         let end = if row + 1 == frame.mcus_high {
             frame.height
         } else {
-            (row + 1) * 8 * frame.max_vertical - 1
+            (row + 1) * 8 * frame.max_vertical / frame.averaged - above
         };
+        let planes: [_; 4] = std::array::from_fn(|c| {
+            let component = frame.components.get(c)?;
+            Some(Plane {
+                samples: &component.samples,
+                stride: component.stride(),
+                above,
+                first: row * component.rows(),
+                width: component.width,
+                height: component.height,
+            })
+        });
         for y in y..end {
-            rows.push(converter.row(&frame, y));
+            let lines =
+                std::array::from_fn(|c| Some(Line::new(planes[c].as_ref()?, ratios[c]?, y)));
+            rows.add(|pixels| convert(&lines, color, &mut rooms, pixels));
         }
         y = end;
     }
-    Ok(frame.size())
+    Ok(size)
 }
 
 /// Reads all the markers of an image: its frame, the color it holds, and its
@@ -433,7 +511,7 @@ fn define_quantization_tables(tables: &mut Tables, mut body: &[u8]) -> Result<()
             return Err(Error::Corrupt("invalid DQT"));
         }
         let mut table = [0; 64];
-        for (k, &at) in ZIGZAG.iter().enumerate() {
+        for (k, &at) in ZIGZAG[..64].iter().enumerate() {
             table[usize::from(at)] = if width == 1 {
                 u16::from(body[1 + k])
             } else {
@@ -452,8 +530,8 @@ struct Scan<'a> {
     band: Band,
     restart_interval: usize,
     reader: BitReader<'a>,
-    /// The MCUs decoded.
-    mcus: usize,
+    /// The MCUs before the next restart marker.
+    until_restart: usize,
     /// The blocks left of a run that codes nothing for its band.
     end_run: u32,
     next_restart: u8,
@@ -463,6 +541,8 @@ struct Scan<'a> {
 /// scan's coding needs.
 struct Member {
     index: usize,
+    /// Its blocks in an MCU, across and down.
+    blocks: [usize; 2],
     dc: Option<Rc<Table>>,
     ac: Option<Rc<Table>>,
     prediction: i32,
@@ -550,14 +630,19 @@ fn parse_scan<'a>(
             Some(table) => Ok(Some(Rc::clone(table))),
             None => Err(Error::Corrupt("missing Huffman table")),
         };
+        let component = &mut frame.components[index];
         members.push(Member {
             index,
+            // An MCU of a component alone is one block.
+            blocks: match count {
+                1 => [1, 1],
+                _ => [component.horizontal, component.vertical],
+            },
             dc: table(needs_dc, &tables.dc[dc])?,
             ac: table(needs_ac, &tables.ac[ac])?,
             prediction: 0,
         });
         // A component keeps the quantization table of its first scan.
-        let component = &mut frame.components[index];
         if component.quant_table.is_none() {
             component.quant_table = Some(
                 tables.quant[component.quant]
@@ -565,12 +650,17 @@ fn parse_scan<'a>(
             );
         }
     }
+    // Without an interval, more MCUs than any image has.
+    let restart_interval = match tables.restart_interval {
+        0 => usize::MAX,
+        interval => interval,
+    };
     Ok(Scan {
         members,
         band,
-        restart_interval: tables.restart_interval,
+        restart_interval,
         reader,
-        mcus: 0,
+        until_restart: restart_interval,
         end_run: 0,
         next_restart: 0,
     })
@@ -582,7 +672,7 @@ impl Scan<'_> {
     fn blocks(&self, frame: &Frame) -> u64 {
         let component = |member: &Member| &frame.components[member.index];
         let blocks = if let [only] = &self.members[..] {
-            component(only).coded_wide * component(only).coded_high
+            component(only).coded().iter().product()
         } else {
             let members = self.members.iter().map(component);
             let per_mcu: usize = members.map(|c| c.horizontal * c.vertical).sum();
@@ -591,77 +681,202 @@ impl Scan<'_> {
         blocks as u64
     }
 
-    /// Decodes what it codes of the frame's row `row` of MCUs into the
-    /// components' blocks, having decoded the rows above. O(blocks × band).
-    fn decode_row(&mut self, frame: &mut Frame, row: usize) -> Result<(), Error> {
-        // An MCU of a component alone is one block.
-        let alone = self.members.len() == 1;
-        let (wide, high) = if alone {
-            let component = &frame.components[self.members[0].index];
-            let left = component.coded_high - row * component.vertical;
-            (component.coded_wide, component.vertical.min(left))
+    /// Decodes what it codes of the frame's row `row` of MCUs, having decoded
+    /// the rows above: into the components' samples, or their blocks when the
+    /// frame is progressive. `held` is [`EMPTY`] before and after.
+    /// O(blocks × band).
+    fn decode_row(
+        &mut self,
+        frame: &mut Frame,
+        row: usize,
+        held: &mut [Block; HELD],
+    ) -> Result<(), Error> {
+        let (wide, high) = if let [only] = &self.members[..] {
+            let component = &frame.components[only.index];
+            let [wide, high] = component.coded();
+            (
+                wide,
+                component.vertical.min(high - row * component.vertical),
+            )
         } else {
             (frame.mcus_wide, 1)
         };
-        let reader = &mut self.reader;
-        for (mcu_y, mcu_x) in (0..high).flat_map(|y| (0..wide).map(move |x| (y, x))) {
-            let interval = self.restart_interval;
-            if interval > 0 && self.mcus > 0 && self.mcus.is_multiple_of(interval) {
-                if reader.next_marker() != Some(0xd0 + self.next_restart) {
-                    return Err(Error::Corrupt("missing restart marker"));
-                }
-                self.next_restart = (self.next_restart + 1) % 8;
-                self.end_run = 0;
-                for member in &mut self.members {
-                    member.prediction = 0;
+        if frame.progressive {
+            for y in 0..high {
+                let mut x = 0;
+                while x < wide {
+                    x += self.refine(frame, x..wide, y)?;
                 }
             }
-            self.mcus += 1;
-            for member in &mut self.members {
+            return Ok(());
+        }
+        let per_mcu: usize = self.members.iter().map(Member::blocks_per_mcu).sum();
+        let mcus = HELD / per_mcu;
+        for (y, x) in (0..high).flat_map(|y| (0..wide).step_by(mcus).map(move |x| (y, x))) {
+            let mcus = mcus.min(wide - x);
+            let blocks = &mut held[..mcus * per_mcu];
+            self.read(blocks, per_mcu)?;
+            let mut first = 0;
+            for member in &self.members {
+                let [across, down] = member.blocks;
                 let component = &mut frame.components[member.index];
-                let (dc, ac) = (member.dc.as_deref(), member.ac.as_deref());
-                let (across, down) = if alone {
-                    (1, 1)
-                } else {
-                    (component.horizontal, component.vertical)
+                let grid = Grid {
+                    every: per_mcu,
+                    first,
+                    across,
+                    down,
+                    from: [x * across, row * component.vertical + y * down],
                 };
-                for (v, h) in (0..down).flat_map(|v| (0..across).map(move |h| (v, h))) {
-                    let (x, y) = (mcu_x * across + h, mcu_y * down + v);
-                    let block = &mut component.blocks[y * component.blocks_wide + x];
-                    let (band, prediction) = (self.band, &mut member.prediction);
-                    if !frame.progressive {
-                        // A further scan of the component replaces it.
-                        *block = Block::default();
-                        entropy::decode_block(reader, dc.unwrap(), ac.unwrap(), prediction, block)?;
-                    } else if band.start == 0 {
-                        entropy::decode_dc(reader, dc, band, prediction, block)?;
-                    } else if band.high == 0 {
-                        let end_run = &mut self.end_run;
-                        entropy::decode_ac_first(reader, ac.unwrap(), band, end_run, block)?;
-                    } else {
-                        let end_run = &mut self.end_run;
-                        entropy::decode_ac_refine(reader, ac.unwrap(), band, end_run, block)?;
+                // Samples of a scan before make way.
+                component.write(blocks, grid);
+                first += across * down;
+            }
+            blocks.fill(EMPTY);
+        }
+        Ok(())
+    }
+
+    /// Decodes whole MCUs of a sequential scan, each of `per_mcu` blocks, into
+    /// `blocks`, [`EMPTY`] before. O(blocks).
+    #[inline(never)]
+    fn read(&mut self, mut blocks: &mut [Block], per_mcu: usize) -> Result<(), Error> {
+        while !blocks.is_empty() {
+            let mcus = self.start(blocks.len() / per_mcu)?;
+            let (now, rest) = blocks.split_at_mut(mcus * per_mcu);
+            blocks = rest;
+            let mut reader = self.reader;
+            for blocks in now.chunks_exact_mut(per_mcu) {
+                let mut blocks = blocks.iter_mut();
+                for member in &mut self.members {
+                    let (Some(dc), Some(ac)) = (&member.dc, &member.ac) else {
+                        continue;
+                    };
+                    for block in blocks.by_ref().take(member.blocks_per_mcu()) {
+                        entropy::decode_block(&mut reader, dc, ac, &mut member.prediction, block)?;
                     }
                 }
             }
             reader.check()?;
+            self.reader = reader;
         }
         Ok(())
+    }
+
+    /// Decodes what a progressive scan codes of the first MCUs of `mcus`, those of
+    /// the row `y` of them in the row of MCUs that decodes, and returns how many.
+    /// O(blocks × band).
+    fn refine(&mut self, frame: &mut Frame, mcus: Range<usize>, y: usize) -> Result<usize, Error> {
+        let count = self.start(mcus.len())?;
+        let mut reader = self.reader;
+        for x in mcus.start..mcus.start + count {
+            for member in &mut self.members {
+                let component = &mut frame.components[member.index];
+                if let Some(ac) = &member.ac {
+                    // The scan codes one block of each MCU.
+                    let blocks = &mut component.blocks[y * component.blocks_wide + x..][..count];
+                    let decode = match self.band.high {
+                        0 => entropy::decode_ac_first,
+                        _ => entropy::decode_ac_refine,
+                    };
+                    decode(&mut self.reader, ac, self.band, &mut self.end_run, blocks)?;
+                    self.reader.check()?;
+                    return Ok(count);
+                }
+                let (dc, [across, down]) = (member.dc.as_deref(), member.blocks);
+                for y in y * down..(y + 1) * down {
+                    let blocks = &mut component.blocks[y * component.blocks_wide + x * across..];
+                    for block in &mut blocks[..across] {
+                        let (prediction, dc_value) =
+                            (&mut member.prediction, &mut block.coefficients[0]);
+                        entropy::decode_dc(&mut reader, dc, self.band.low, prediction, dc_value)?;
+                    }
+                }
+            }
+        }
+        reader.check()?;
+        self.reader = reader;
+        Ok(count)
+    }
+
+    /// Reads the restart marker that is due, if one is, and returns how many MCUs
+    /// follow before the next, at most `most`, counting them. O(1), or
+    /// O(skipped bytes) at a marker.
+    fn start(&mut self, most: usize) -> Result<usize, Error> {
+        if self.until_restart == 0 {
+            if self.reader.next_marker() != Some(0xd0 + self.next_restart) {
+                return Err(Error::Corrupt("missing restart marker"));
+            }
+            self.next_restart = (self.next_restart + 1) % 8;
+            self.until_restart = self.restart_interval;
+            self.end_run = 0;
+            for member in &mut self.members {
+                member.prediction = 0;
+            }
+        }
+        let count = most.min(self.until_restart);
+        self.until_restart -= count;
+        Ok(count)
+    }
+}
+
+impl Member {
+    /// Its blocks in an MCU. O(1).
+    fn blocks_per_mcu(&self) -> usize {
+        self.blocks[0] * self.blocks[1]
     }
 }
 
 impl Component {
-    /// Transforms the blocks of the row `row` of MCUs into samples, those of
-    /// a component no scan names into 128. O(blocks).
+    /// How far its rows of samples start from each other. O(1).
+    fn stride(&self) -> usize {
+        self.size[0] * self.blocks_wide + 2
+    }
+
+    /// The rows of samples that a row of MCUs has. O(1).
+    fn rows(&self) -> usize {
+        self.size[1] * self.vertical
+    }
+
+    /// Its blocks across and down that hold real samples, all that a scan of it
+    /// alone codes. O(1).
+    fn coded(&self) -> [usize; 2] {
+        self.extent.map(|samples| samples.div_ceil(8))
+    }
+
+    /// Transforms the blocks that `grid` names into samples. O(blocks).
+    fn write(&mut self, blocks: &[Block], grid: Grid) {
+        let (stride, [across, down], [x, y]) = (self.stride(), self.size, grid.from);
+        let Some(quant) = &self.quant_table else {
+            return;
+        };
+        let first = (self.above + y % self.vertical * down) * stride + 1 + x * across;
+        let samples = &mut self.samples[first..];
+        idct(blocks, grid, quant, self.size, samples, stride);
+        if self.size != [8, 8] {
+            average_edges(blocks, grid, quant, self.size, self.extent, samples, stride);
+        }
+    }
+
+    /// [`Component::write`] of its own blocks, those of the row `row` of MCUs.
+    /// O(blocks).
     fn transform(&mut self, row: usize) {
-        let quant = self.quant_table.unwrap_or([0; 64]);
-        let stride = 8 * self.blocks_wide;
-        let first = row % 2 * self.vertical;
-        for (y, blocks) in self.blocks.chunks_exact(self.blocks_wide).enumerate() {
-            for (x, block) in blocks.iter().enumerate() {
-                let samples = &mut self.samples[8 * ((first + y) * stride + x)..];
-                idct::idct(block, &quant, samples, stride);
-            }
+        let blocks = std::mem::take(&mut self.blocks);
+        let grid = Grid {
+            every: self.blocks_wide * self.vertical,
+            first: 0,
+            across: self.blocks_wide,
+            down: self.vertical,
+            from: [0, row * self.vertical],
+        };
+        self.write(&blocks, grid);
+        self.blocks = blocks;
+    }
+
+    /// Repeats the first and the last sample of each row beside them. O(rows).
+    fn repeat_edges(&mut self) {
+        let (stride, rows, width) = (self.stride(), self.above + self.rows(), self.width);
+        for row in self.samples.chunks_exact_mut(stride).take(rows) {
+            (row[0], row[width + 1]) = (row[1], row[width]);
         }
     }
 }
@@ -682,95 +897,24 @@ fn color_space(frame: &Frame, tables: &Tables) -> ColorSpace {
     }
 }
 
-/// YCbCr to RGB (JFIF 1.02), its factors rounded to 16 fractional bits,
-/// each sum rounding halves up.
-#[inline]
-fn ycc_to_rgb(y: u8, cb: u8, cr: u8) -> [u8; 3] {
-    let (cb, cr) = (i32::from(cb) - 128, i32::from(cr) - 128);
-    [91_881 * cr, -22_554 * cb - 46_802 * cr, 116_130 * cb]
-        .map(|offset| (i32::from(y) + ((offset + (1 << 15)) >> 16)).clamp(0, 255) as u8)
-}
-
-/// A product of two samples over 255, rounded.
-#[inline]
-fn scaled(a: u8, b: u8) -> u8 {
-    ((u32::from(a) * u32::from(b) + 127) / 255) as u8
-}
-
-/// Writes a row of opaque pixels, each what `rgb` makes of its samples in
-/// the `N` rows of `samples`. O(pixels × N).
-fn write_row<const N: usize>(
-    samples: &[Vec<u8>],
+/// Writes a row of the image to `pixels`, RGBA8: each of its components
+/// upsampled into `rooms` and their color converted, [`STEP`] pixels at a
+/// time. O(pixels × components).
+fn convert(
+    components: &[Option<Line>; 4],
+    space: ColorSpace,
+    rooms: &mut [[u8; STEP]; 4],
     pixels: &mut [u8],
-    rgb: impl Fn([u8; N]) -> [u8; 3],
 ) {
-    let samples: [&[u8]; N] = std::array::from_fn(|c| &samples[c][..pixels.len() / 4]);
-    for (x, pixel) in pixels.chunks_exact_mut(4).enumerate() {
-        let [r, g, b] = rgb(samples.map(|row| row[x]));
-        pixel.copy_from_slice(&[r, g, b, 255]);
-    }
-}
-
-/// Makes rows of pixels from the components' samples.
-struct Converter {
-    color: ColorSpace,
-    /// Each component's row at the image's resolution, as wide as its
-    /// samples make it.
-    upsampled: Vec<Vec<u8>>,
-    sums: Vec<u16>,
-    pixels: Vec<u8>,
-}
-
-impl Converter {
-    fn new(frame: &Frame, color: ColorSpace) -> Converter {
-        let upsampled = |component: &Component| {
-            let ratio = frame.max_horizontal / component.horizontal;
-            vec![0; component.width * ratio]
-        };
-        Converter {
-            color,
-            upsampled: frame.components.iter().map(upsampled).collect(),
-            sums: Vec::new(),
-            pixels: vec![0; 4 * frame.width],
+    for (step, pixels) in pixels.chunks_mut(4 * STEP).enumerate() {
+        let mut samples = [&[0; STEP][..]; 4];
+        for ((samples, room), line) in samples
+            .iter_mut()
+            .zip(rooms.iter_mut())
+            .zip(components.iter().flatten())
+        {
+            *samples = line.pixels(step * STEP, pixels.len() / 4, room);
         }
-    }
-
-    /// Row `y` of the image, RGBA8: its components upsampled and their
-    /// color converted. O(pixels × components).
-    fn row(&mut self, frame: &Frame, y: usize) -> &[u8] {
-        for (out, component) in self.upsampled.iter_mut().zip(&frame.components) {
-            let plane = Plane {
-                samples: &component.samples,
-                stride: 8 * component.blocks_wide,
-                width: component.width,
-                height: component.height,
-            };
-            let horizontal = frame.max_horizontal / component.horizontal;
-            let vertical = frame.max_vertical / component.vertical;
-            upsample_row(&plane, horizontal, vertical, y, &mut self.sums, out);
-        }
-        let (rows, pixels) = (&self.upsampled, &mut self.pixels);
-        match self.color {
-            ColorSpace::Gray => write_row(rows, pixels, |[y]| [y; 3]),
-            ColorSpace::Rgb => write_row(rows, pixels, |rgb| rgb),
-            ColorSpace::YCbCr => {
-                write_row(rows, pixels, |[y, cb, cr]| ycc_to_rgb(y, cb, cr));
-            }
-            ColorSpace::Cmyk { inverted: true } => {
-                write_row(rows, pixels, |[c, m, y, k]| {
-                    [c, m, y].map(|ink| scaled(ink, k))
-                });
-            }
-            ColorSpace::Cmyk { inverted: false } => {
-                write_row(rows, pixels, |[c, m, y, k]| {
-                    [c, m, y].map(|ink| scaled(255 - ink, 255 - k))
-                });
-            }
-            // YCC holds the inks inverted, and K is stored so.
-            ColorSpace::Ycck => write_row(rows, pixels, |[y, cb, cr, k]| {
-                ycc_to_rgb(y, cb, cr).map(|light| scaled(255 - light, k))
-            }),
-        }
-        pixels
+        color::convert(space, samples, pixels);
     }
 }

@@ -1969,7 +1969,9 @@ The standard library has no memory mapping or inotify. So discovery and the
   NEON hash and the NEON comparison of a cached key's bytes;
 - the decompressors' reads and writes of several bytes at once, within bounds
   that they check once for a run of symbols;
-- the vectors of the checksums and of PNG's filters.
+- the vectors of the checksums and of the image codecs' `lanes` (PNG's filters,
+  JPEG's IDCT and colour conversion), and `idct::write`'s row copy within
+  asserted bounds.
 
 Each block has its safety comment. Parsing stays safe.
 
@@ -3625,11 +3627,12 @@ of whole MCUs.
 image's own size (`svg/image.rs`):
 
 - **Reduction.** Where a device pixel holds r of the image's pixels along one of
-  its axes, the image decodes into the exact averages of ⌊(r + 1) / 1,5⌋ of them
-  along it, premultiplied and in sRGB-encoded values, as the bilinear filter
-  that then samples them weighs them. So an image drawn at more than half its
-  size gives its own pixels, and a smaller one at most two along an axis for
-  each device pixel.
+  its axes, the image decodes into averages of ⌊(r + 1) / 1,5⌋ of them along
+  it: exact averages of premultiplied sRGB-encoded pixels for PNG (as the
+  bilinear filter that then samples them weighs them), and transform averages
+  per component for JPEG when both axes reduce by 2, 4, or 8. So an image drawn
+  at more than half its size gives its own pixels, and a smaller one at most
+  two along an axis for each device pixel.
 - **Part.** Only the pixels that show decode into memory: those inside the
   picture's area, the image's viewport, and a pattern's or filter's part. The
   decoder reads the others and drops them.
@@ -3681,16 +3684,17 @@ work is done, whether the image then decodes or not:
 Scaling a colour bitmap counts nothing. Its 4.096 pixels a side bound it, before
 and after, and a draw scales one at most.
 
-A unit retires at most about 72 instructions in the inputs measured, but in PNGs
-of a few pixels across:
+A unit retires at most about 61 instructions in the inputs measured (at
+x86-64-v2), but up to 84 in PNGs one pixel wide:
 
 | Input measured | Instructions a unit |
 |---|---|
-| A PNG of one-bit literals whose `cHRM` primaries convert through a matrix | 72 |
-| A PNG of one pixel whose palette a `cHRM` matrix converts | 67 |
-| A sequential JPEG of 4 components, each coded 12 times | 12 to 53 |
-| PNG deflate blocks that hold only their tables | 41 |
-| An 8-bit RGB PNG one pixel wide, whose rows each cost more than their pixel | 107 |
+| A 512 × 512 PNG of one-bit literals whose `cHRM` primaries convert through a matrix | 20 |
+| A PNG of one pixel with `gAMA` conversion (or a palette through a `cHRM` matrix) | 56 (42) |
+| A sequential JPEG of 4 components, each coded 12 times | 9 to 23 |
+| A JPEG 1 to 8 pixels wide (512 × 512: up to 11,4) | up to 61 |
+| PNG deflate blocks that hold only their tables (8,25 MB: 1,16 × 10⁹ instructions) | 20 |
+| An 8-bit RGB PNG one pixel wide, whose rows each cost more than their pixel | 84 |
 
 None of these units count as a picture's pixel operations.
 
@@ -3714,8 +3718,8 @@ or an 8-bit PNG of up to 53, once.
 A document costs what its images take and what its picture does, each up to its
 own limit ([Limits of a picture](#limits-of-a-picture)). The dearest images
 measured are those of one PNG, a pixel wide and 60.000 high, drawn at 1.100
-sizes: a document of 140 kB takes 5,7 × 10¹⁰ instructions. Each byte of image
-data allows up to 6.800 more, so a document of 256 MiB up to 1,4 × 10¹². A
+sizes: a document of 140 kB takes 4,6 × 10¹⁰ instructions. Each byte of image
+data allows up to 5.400 more, so a document of 256 MiB up to 1,1 × 10¹². A
 program that draws documents it does not trust can lower that with
 `svg::Limits::input`.
 

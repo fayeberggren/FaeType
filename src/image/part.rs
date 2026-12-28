@@ -7,8 +7,9 @@ use super::Size;
 
 /// The part of an image to decode. Reduced by `factor`, the image has a
 /// pixel for every `factor[0]` × `factor[1]` of its own, fewer at its right
-/// and bottom edges, each their exact average; the part holds `size` of
-/// those from `from` on.
+/// and bottom edges, each their exact average (or, for JPEG at 2, 4, or 8
+/// along both axes, the transform's per-component average); the part holds
+/// `size` of those from `from` on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Part {
     pub factor: [u32; 2],
@@ -49,9 +50,11 @@ impl Part {
 /// Writes a part of an image from the image's rows.
 pub(super) struct Rows<'a> {
     part: Part,
-    /// The image's rows, and how many it has given.
-    height: usize,
+    /// The image's size, and how many of its rows it has given.
+    size: Size,
     given: usize,
+    /// Room for one of those that [`Rows::add`] takes.
+    row: Vec<u8>,
     /// For each of the part's columns, the sums of red, green, and blue,
     /// each times alpha, and of alpha, over the rows that its next row
     /// averages.
@@ -60,16 +63,44 @@ pub(super) struct Rows<'a> {
 }
 
 impl<'a> Rows<'a> {
-    /// The rows of an image of `height` rows, whose `part` goes into
-    /// `output`, at least its [`Size::bytes`] long.
-    pub fn new(part: Part, height: usize, output: &'a mut [u8]) -> Rows<'a> {
+    /// The rows of an image of `size`, whose `part` goes into `output`, at
+    /// least its [`Size::bytes`] long. O(1) for its zeroed memory.
+    pub fn new(part: Part, size: Size, output: &'a mut [u8]) -> Rows<'a> {
+        let averaged = part.factor != [1, 1];
         Rows {
             part,
-            height,
+            size,
             given: 0,
-            sums: vec![[0; 4]; part.size.width as usize],
+            row: Vec::new(),
+            sums: vec![
+                [0; 4];
+                if averaged {
+                    part.size.width as usize
+                } else {
+                    0
+                }
+            ],
             output: &mut output[..part.size.bytes()],
         }
+    }
+
+    /// Takes the image's next row, straight RGBA8, which `write` writes to all of
+    /// what it is given, unless the part has none of it. O(w) for its w pixels.
+    pub fn add(&mut self, write: impl FnOnce(&mut [u8])) {
+        let bytes = 4 * self.size.width as usize;
+        if self.part == Part::whole(self.size) {
+            write(&mut self.output[self.given * bytes..][..bytes]);
+            self.given += 1;
+            return;
+        }
+        let mut row = std::mem::take(&mut self.row);
+        row.resize(bytes, 0);
+        let [_, top] = self.part.from;
+        if self.given / self.part.factor[1] as usize >= top as usize {
+            write(&mut row);
+        }
+        self.push(&row);
+        self.row = row;
     }
 
     /// Takes the image's next row, straight RGBA8. Averages are of
@@ -80,7 +111,7 @@ impl<'a> Rows<'a> {
         let [left, top] = self.part.from.map(|from| from as usize);
         let y = self.given;
         self.given += 1;
-        let stride = 4 * self.sums.len();
+        let stride = 4 * self.part.size.width as usize;
         let out = (y / down).checked_sub(top).map(|y| y * stride);
         let Some(out) = out.and_then(|at| self.output.get_mut(at..at + stride)) else {
             return;
@@ -98,7 +129,7 @@ impl<'a> Rows<'a> {
                 }
             }
         }
-        if !(y + 1).is_multiple_of(down) && y + 1 != self.height {
+        if !(y + 1).is_multiple_of(down) && y + 1 != self.size.height as usize {
             return;
         }
         let rows = y % down + 1;
@@ -133,7 +164,11 @@ mod tests {
     /// `part` of `pixels`, an image `width` pixels wide. O(pixels).
     fn taken(pixels: &[u8], width: usize, part: Part) -> Vec<u8> {
         let mut output = vec![7; part.size.bytes()];
-        let mut rows = Rows::new(part, pixels.len() / (4 * width), &mut output);
+        let size = Size {
+            width: width as u32,
+            height: (pixels.len() / (4 * width)) as u32,
+        };
+        let mut rows = Rows::new(part, size, &mut output);
         pixels.chunks(4 * width).for_each(|row| rows.push(row));
         output
     }
@@ -231,7 +266,11 @@ mod tests {
             [side, side],
         );
         let mut output = [0; 4];
-        let mut rows = Rows::new(part, side as usize, &mut output);
+        let size = Size {
+            width: side,
+            height: side,
+        };
+        let mut rows = Rows::new(part, size, &mut output);
         rows.push(&row);
         let most = rows.sums[0].map(|sum| sum.checked_mul(u64::from(side)));
         assert!(most.iter().all(Option::is_some), "{most:?}");

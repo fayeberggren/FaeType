@@ -5,57 +5,94 @@
 use super::super::Error;
 
 /// Where each position of the zigzag sequence (T.81, figure A.6) lies in a
-/// block's rows.
-#[rustfmt::skip]
-pub(super) const ZIGZAG: [u8; 64] = [
-    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
-    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
-    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
-    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
-];
+/// block's rows. Those past the block's end, as far as 255 places from a place
+/// in it, count as the last.
+pub(super) const ZIGZAG: [u8; 64 + 255] = {
+    #[rustfmt::skip]
+    let places = [
+        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+        12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+        35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    ];
+    let mut all = [63; 64 + 255];
+    let mut k = 0;
+    while k < places.len() {
+        all[k] = places[k];
+        k += 1;
+    }
+    all
+};
 
 /// A block's quantized coefficients, in rows.
-#[derive(Clone)]
+pub(super) type Coefficients = [i16; 64];
+
+/// A block as scans have coded it so far.
+#[derive(Clone, Copy)]
 pub(super) struct Block {
-    pub(super) coefficients: [i16; 64],
-    /// Bit k is set while the coefficient at place k of the zigzag sequence
-    /// is not 0.
+    pub(super) coefficients: Coefficients,
+    /// Bit k is set while the coefficient at place k > 0 of the zigzag sequence
+    /// is not 0; from [`decode_block`], only the last place's is.
     pub(super) nonzero: u64,
 }
 
-impl Default for Block {
-    fn default() -> Self {
-        Block {
-            coefficients: [0; 64],
-            nonzero: 0,
-        }
-    }
-}
+/// A block that no scan has coded.
+pub(super) const EMPTY: Block = Block {
+    coefficients: [0; 64],
+    nonzero: 0,
+};
 
 impl Block {
     /// Sets the coefficient at place `k` of the zigzag sequence, the last one
-    /// for a run past the block's end.
-    #[inline]
+    /// for a run past the block's end. O(1).
+    #[inline(always)]
     pub(super) fn set(&mut self, k: usize, value: i16) {
         let k = k.min(63);
-        self.coefficients[usize::from(ZIGZAG[k])] = value;
-        self.nonzero = self.nonzero & !(1 << k) | u64::from(value != 0) << k;
+        self.coefficients[usize::from(ZIGZAG[k] & 63)] = value;
+        self.nonzero |= 1 << k;
+        if value == 0 {
+            self.nonzero ^= 1 << k;
+        }
+    }
+
+    /// The last place of the zigzag sequence with a coefficient that is not 0,
+    /// or 0. O(1).
+    #[inline(always)]
+    pub(super) fn last(&self) -> usize {
+        63 - (self.nonzero | 1).leading_zeros() as usize
     }
 }
 
-/// Codes up to this many bits decode by one lookup.
+/// Codes decode by one look-up of this many bits, and the numbers after them
+/// too when both fit.
 const LOOKAHEAD: u32 = 9;
 
-/// A Huffman table (annex C) built for decoding.
+/// A Huffman table (annex C) built for decoding, whose symbols are a run and
+/// the size of a number.
 pub(super) struct Table {
-    /// Indexed by the next 9 bits: the symbol and code length, length 0
-    /// for codes that are longer.
-    lookup: [(u8, u8); 1 << LOOKAHEAD],
+    /// What the next [`LOOKAHEAD`] bits start with: in bits 16 to 31 the number,
+    /// in bits 8 to 15 one more than its run, and in bits 0 to 7 the length of it
+    /// and its code. Where the number has no bits, or does not fit, it is 0, and
+    /// bits 8 to 15 hold the symbol and bits 0 to 7 the code's length. 0 for a
+    /// longer code.
+    lookup: [u32; 1 << LOOKAHEAD],
     /// For each length from 1 to 16, the largest code of that length, or
     /// −1, and the offset from a code to its symbol's index.
     max_code: [i32; 17],
     offset: [i32; 17],
     symbols: [u8; 256],
+}
+
+/// The number that `size` ≤ 15 bits give, as T.81's EXTEND makes it signed.
+/// O(1).
+#[inline(always)]
+pub(super) fn extended(bits: u32, size: u32) -> i32 {
+    let below = if bits >> (size - 1) == 0 {
+        (1 << size) - 1
+    } else {
+        0
+    };
+    bits as i32 - below
 }
 
 impl Table {
@@ -72,7 +109,7 @@ impl Table {
             return Err(Error::Corrupt("invalid Huffman table"));
         }
         let mut table = Table {
-            lookup: [(0, 0); 1 << LOOKAHEAD],
+            lookup: [0; 1 << LOOKAHEAD],
             max_code: [-1; 17],
             offset: [0; 17],
             symbols: [0; 256],
@@ -80,60 +117,115 @@ impl Table {
         table.symbols[..symbols.len()].copy_from_slice(symbols);
         let mut code = 0i32;
         let mut index = 0;
+        // The entries filled: codes come in the order of their first bits.
+        let mut filled = 0;
         for length in 1..=16 {
             let count = counts[length - 1] as i32;
             if count > 0 {
                 table.offset[length] = index - code;
                 code += count;
-                index += count;
                 table.max_code[length] = code - 1;
                 // No code may be all ones.
                 if code >= 1 << length {
                     return Err(Error::Corrupt("invalid Huffman table"));
                 }
                 if length as u32 <= LOOKAHEAD {
-                    for c in code - count..code {
-                        let symbol = symbols[(c + table.offset[length]) as usize];
-                        let shift = LOOKAHEAD - length as u32;
-                        for fill in 0..1 << shift {
-                            table.lookup[((c as usize) << shift) | fill] = (symbol, length as u8);
-                        }
+                    for &symbol in &symbols[index as usize..][..count as usize] {
+                        let after = &mut table.lookup[filled..][..1 << (LOOKAHEAD - length as u32)];
+                        fill(after, symbol, length as u32);
+                        filled += after.len();
                     }
                 }
+                index += count;
             }
             code <<= 1;
         }
         Ok(table)
     }
 
-    /// Decodes a symbol. O(1), or O(16) for codes over 9 bits.
-    #[inline]
-    pub(super) fn decode(&self, reader: &mut BitReader) -> Result<u8, Error> {
-        reader.fill(16);
-        let (symbol, length) = self.lookup[reader.peek(LOOKAHEAD) as usize];
-        if length > 0 {
-            reader.consume(u32::from(length));
-            return Ok(symbol);
+    /// The entry, as in `lookup`, of the code of more than [`LOOKAHEAD`] bits
+    /// that `word` starts with, 0 when none does. O(16).
+    #[inline(never)]
+    fn longer(&self, word: u64) -> u32 {
+        for length in LOOKAHEAD as usize + 1..=16 {
+            let code = (word >> (64 - length)) as i32;
+            if code <= self.max_code[length] {
+                let symbol = self.symbols[(code + self.offset[length]) as usize];
+                return unresolved(symbol, length as u32);
+            }
         }
-        self.decode_long(reader)
+        0
     }
 
-    /// Decodes a symbol whose code is longer than the lookup's bits. O(16).
-    #[inline(never)]
-    fn decode_long(&self, reader: &mut BitReader) -> Result<u8, Error> {
-        let mut code = reader.peek(LOOKAHEAD) as i32;
-        let mut length = LOOKAHEAD as usize;
-        loop {
-            length += 1;
-            if length > 16 {
+    /// Decodes a symbol: one more than its run, and the number after it, 0 where
+    /// that has no bits. Leaves at least 1 bit available. O(1), or O(16) for codes
+    /// over 9 bits.
+    #[inline(always)]
+    pub(super) fn decode(&self, reader: &mut BitReader) -> Result<(u8, i32), Error> {
+        let entry = self.start(reader);
+        let (places, number) = resolved(entry);
+        if number == 0 {
+            return self.finish(entry, reader);
+        }
+        Ok((places, number))
+    }
+
+    /// The entry of `lookup` for the next bits, passing over the length it holds.
+    /// O(1).
+    #[inline(always)]
+    fn start(&self, reader: &mut BitReader) -> u32 {
+        reader.need();
+        let entry = self.lookup[(reader.word >> (64 - LOOKAHEAD)) as usize];
+        reader.consume(entry & 0xff);
+        entry
+    }
+
+    /// What [`Table::decode`] gives where [`Table::start`] gave an `entry` without
+    /// a number. O(16).
+    #[inline(always)]
+    fn finish(&self, mut entry: u32, reader: &mut BitReader) -> Result<(u8, i32), Error> {
+        if entry == 0 {
+            entry = self.longer(reader.word);
+            if entry == 0 {
                 return Err(Error::Corrupt("invalid Huffman code"));
             }
-            code = code << 1 | (reader.peek(length as u32) & 1) as i32;
-            if code <= self.max_code[length] {
-                reader.consume(length as u32);
-                return Ok(self.symbols[(code + self.offset[length]) as usize]);
-            }
+            reader.consume(entry & 0xff);
         }
+        let (run, size) = ((entry >> 12) as u8, entry >> 8 & 15);
+        let mut number = 0;
+        if size != 0 {
+            number = extended((reader.word >> (64 - size)) as u32, size);
+            reader.consume(size);
+        }
+        Ok((run + 1, number))
+    }
+}
+
+/// The places that an entry of [`Table::lookup`] passes and the number at the last
+/// of them, or 0 where it holds the symbol instead. O(1).
+#[inline(always)]
+fn resolved(entry: u32) -> (u8, i32) {
+    ((entry >> 8) as u8, entry as i32 >> 16)
+}
+
+/// The entry, as in [`Table::lookup`], of `symbol`, whose code has `length`
+/// bits, without its number. O(1).
+fn unresolved(symbol: u8, length: u32) -> u32 {
+    u32::from(symbol) << 8 | length
+}
+
+/// Fills the `entries` of [`Table::lookup`] that start with `symbol`'s code of
+/// `length` bits. O(entries).
+fn fill(entries: &mut [u32], symbol: u8, length: u32) {
+    let (run, size) = (u32::from(symbol >> 4), u32::from(symbol & 15));
+    if size == 0 || length + size > LOOKAHEAD {
+        entries.fill(unresolved(symbol, length));
+        return;
+    }
+    let numbers = entries.chunks_exact_mut(1 << (LOOKAHEAD - length - size));
+    for (bits, entries) in numbers.enumerate() {
+        let number = extended(bits as u32, size) as u32;
+        entries.fill(number << 16 | (run + 1) << 8 | (length + size));
     }
 }
 
@@ -183,16 +275,26 @@ pub(super) const DEFAULT_AC: [([u8; 16], &[u8]); 2] = [
 /// Reads an entropy-coded segment most significant bit first, undoing
 /// byte stuffing. At a marker it supplies zero bits and counts them, so a
 /// read past the segment's data shows as an overrun.
+#[derive(Clone, Copy)]
 pub(super) struct BitReader<'a> {
     data: &'a [u8],
     pos: usize,
-    /// Bits, the next at bit 63.
-    buffer: u64,
+    /// Bits, the next at bit 63, `count` of them.
+    word: u64,
     count: u32,
     /// Zero bits supplied after the segment's end, the last `padding` of
-    /// the buffer's bits.
+    /// those.
     padding: u32,
-    at_marker: bool,
+}
+
+/// Bit 7 of each byte.
+const HIGH_BITS: u64 = u64::from_ne_bytes([0x80; 8]);
+
+/// Whether a byte of `word` is 0xff. O(1).
+#[inline(always)]
+fn holds_ff(word: u64) -> bool {
+    // Bit 7 of a byte that adding 1 clears, or of one after it.
+    word & !word.wrapping_add(HIGH_BITS >> 7) & HIGH_BITS != 0
 }
 
 impl<'a> BitReader<'a> {
@@ -200,10 +302,9 @@ impl<'a> BitReader<'a> {
         BitReader {
             data,
             pos,
-            buffer: 0,
+            word: 0,
             count: 0,
             padding: 0,
-            at_marker: false,
         }
     }
 
@@ -213,73 +314,60 @@ impl<'a> BitReader<'a> {
         self.pos
     }
 
-    /// Makes at least `n` ≤ 16 bits available. O(1).
-    #[inline]
-    fn fill(&mut self, n: u32) {
-        if self.count < n {
-            self.refill();
+    /// Makes at least 32 bits available. O(1).
+    #[inline(always)]
+    fn need(&mut self) {
+        if self.count < 32 {
+            if let Some(next) = self.data.get(self.pos..self.pos.wrapping_add(8))
+                && let next = u64::from_be_bytes(next.try_into().unwrap())
+                && !holds_ff(next)
+            {
+                self.word |= next >> self.count;
+                self.pos += (63 - self.count as usize) / 8;
+                // Whole bytes more, 56 to 63 in all.
+                self.count |= 56;
+            } else {
+                *self = self.crawled();
+            }
         }
     }
 
-    /// Fills the buffer to at least 57 bits. O(1).
+    /// The reader with at least 57 bits, read byte by byte. O(1).
     #[inline(never)]
-    fn refill(&mut self) {
+    fn crawled(mut self) -> Self {
         while self.count <= 56 {
             let mut byte = 0;
-            if !self.at_marker {
-                match self.data.get(self.pos) {
-                    Some(0xff) if self.data.get(self.pos + 1) == Some(&0) => {
-                        byte = 0xff;
-                        self.pos += 2;
-                    }
-                    Some(0xff) | None => self.at_marker = true,
-                    Some(&b) => {
-                        byte = b;
-                        self.pos += 1;
-                    }
+            match self.data.get(self.pos..).unwrap_or_default() {
+                [0xff, 0, ..] => {
+                    byte = 0xff;
+                    self.pos += 2;
+                }
+                [0xff, ..] | [] => self.padding += 8,
+                [next, ..] => {
+                    byte = *next;
+                    self.pos += 1;
                 }
             }
-            if self.at_marker {
-                self.padding += 8;
-            }
-            self.buffer |= u64::from(byte) << (56 - self.count);
+            self.word |= u64::from(byte) << (56 - self.count);
             self.count += 8;
         }
+        self
     }
 
-    /// The next `n` ≤ 16 bits, which are available, without consuming them.
-    #[inline]
-    fn peek(&self, n: u32) -> u32 {
-        (self.buffer >> (64 - n)) as u32
-    }
-
-    #[inline]
+    /// Passes over the next `n` bits, which are available. O(1).
+    #[inline(always)]
     fn consume(&mut self, n: u32) {
-        self.buffer <<= n;
+        self.word <<= n;
         self.count -= n;
     }
 
-    /// Reads `n` ≤ 16 bits.
-    #[inline]
+    /// Reads `n` ≤ 16 bits. O(1).
+    #[inline(always)]
     pub(super) fn bits(&mut self, n: u32) -> u32 {
-        if n == 0 {
-            return 0;
-        }
-        self.fill(n);
-        let value = self.peek(n);
+        self.need();
+        let value = (self.word >> 32) as u32;
         self.consume(n);
-        value
-    }
-
-    /// Reads `n` bits as T.81's EXTEND makes them a signed value.
-    #[inline]
-    pub(super) fn signed(&mut self, n: u32) -> i32 {
-        let value = self.bits(n) as i32;
-        if n > 0 && value < 1 << (n - 1) {
-            value - (1 << n) + 1
-        } else {
-            value
-        }
+        (u64::from(value) >> (32 - n)) as u32
     }
 
     /// Fails when reads have gone past the segment's data into the zero
@@ -296,8 +384,14 @@ impl<'a> BitReader<'a> {
     /// stray bytes before it, and returns its code, or `None` at the end of
     /// the data. O(skipped bytes).
     pub(super) fn next_marker(&mut self) -> Option<u8> {
-        (self.buffer, self.count, self.padding, self.at_marker) = (0, 0, 0, false);
+        (self.word, self.count, self.padding) = (0, 0, 0);
         loop {
+            // Eight bytes at a time while they hold no marker's first.
+            while let Some(&bytes) = self.data.get(self.pos..)?.first_chunk()
+                && !holds_ff(u64::from_ne_bytes(bytes))
+            {
+                self.pos += 8;
+            }
             while *self.data.get(self.pos)? != 0xff {
                 self.pos += 1;
             }
@@ -313,8 +407,9 @@ impl<'a> BitReader<'a> {
     }
 }
 
-/// Decodes a sequential block's coefficients into `block`, all 0 before,
-/// updating the DC prediction. O(64).
+/// Decodes a sequential `block`, [`EMPTY`] before, updating the DC prediction.
+/// O(64).
+#[inline(always)]
 pub(super) fn decode_block(
     reader: &mut BitReader,
     dc: &Table,
@@ -322,24 +417,27 @@ pub(super) fn decode_block(
     prediction: &mut i32,
     block: &mut Block,
 ) -> Result<(), Error> {
-    let size = dc.decode(reader)?;
-    *prediction = prediction.wrapping_add(reader.signed(u32::from(size)));
-    block.set(0, *prediction as i16);
-    let mut k = 1;
-    while k < 64 {
-        let symbol = ac.decode(reader)?;
-        let (run, size) = (usize::from(symbol >> 4), u32::from(symbol & 15));
-        if size == 0 {
-            if run != 15 {
+    // Worked on in place, the reader would be stored after each number.
+    let mut bits = *reader;
+    let (_, difference) = dc.decode(&mut bits)?;
+    *prediction = prediction.wrapping_add(difference);
+    block.coefficients[0] = *prediction as i16;
+    let mut last = 0;
+    while last < 63 {
+        let entry = ac.start(&mut bits);
+        let (mut places, mut number) = resolved(entry);
+        if number == 0 {
+            (places, number) = ac.finish(entry, &mut bits)?;
+            if number == 0 && places != 16 {
                 break;
             }
-            k += 16;
-            continue;
         }
-        k += run;
-        block.set(k, reader.signed(size) as i16);
-        k += 1;
+        // At the end of a run of zeros stands one more.
+        last += usize::from(places);
+        block.coefficients[usize::from(ZIGZAG[last] & 63)] = number as i16;
     }
+    *reader = bits;
+    block.nonzero = 1 << last.min(63);
     Ok(())
 }
 
@@ -352,119 +450,150 @@ pub(super) struct Band {
     pub(super) low: u32,
 }
 
-/// Decodes a progressive DC scan's contribution to a block: the first
-/// scan's value, or a refinement's next bit. O(1).
+/// Decodes what a progressive DC scan codes of a block's first coefficient: the
+/// value whose lowest bit is bit `low`, or with no table, bit `low` alone. O(1).
+#[inline(always)]
 pub(super) fn decode_dc(
     reader: &mut BitReader,
     dc: Option<&Table>,
-    band: Band,
+    low: u32,
     prediction: &mut i32,
-    block: &mut Block,
+    coefficient: &mut i16,
 ) -> Result<(), Error> {
-    match dc {
-        Some(dc) => {
-            let size = dc.decode(reader)?;
-            // djpeg rejects a prediction that overflows 32 bits.
-            let difference = reader.signed(u32::from(size));
-            *prediction = prediction
-                .checked_add(difference)
-                .ok_or(Error::Corrupt("DC coefficient overflow"))?;
-            block.set(0, (*prediction << band.low) as i16);
-        }
-        None => {
-            let bit = (reader.bits(1) << band.low) as i16;
-            block.set(0, block.coefficients[0] | bit);
-        }
+    if let Some(dc) = dc {
+        let (_, difference) = dc.decode(reader)?;
+        // djpeg rejects a prediction that overflows 32 bits.
+        *prediction = prediction
+            .checked_add(difference)
+            .ok_or(Error::Corrupt("DC coefficient overflow"))?;
+        *coefficient = (*prediction << low) as i16;
+    } else {
+        *coefficient |= (reader.bits(1) << low) as i16;
     }
     Ok(())
 }
 
-/// The length of the end-of-band run a symbol of size 0 starts, `run` its
-/// high 4 bits, this block's band included: 2^run and `run` more bits
-/// (T.81, table G.1). O(1).
-#[inline]
-fn end_of_bands(reader: &mut BitReader, run: usize) -> u32 {
-    (1 << run) + reader.bits(run as u32)
+/// The length of the end-of-band run that a symbol without a number starts,
+/// `places` one more than its high 4 bits r, this block's band included: 2^r and r
+/// more bits (T.81, table G.1). O(1).
+#[inline(always)]
+fn end_of_bands(reader: &mut BitReader, places: u8) -> u32 {
+    let run = u32::from(places) - 1;
+    (1 << run) + reader.bits(run)
 }
 
-/// Decodes a progressive AC first scan's band of a block (T.81, G.1.2.2), or
-/// counts down an end-of-band run. O(c) for the c coefficients it codes.
+/// Decodes a progressive AC first scan's band of `blocks` (T.81, G.1.2.2), the
+/// first `end_run` of which it codes nothing of, and leaves how many follow of
+/// which that is so. O(b + c) for the b blocks and the c coefficients it codes.
 pub(super) fn decode_ac_first(
     reader: &mut BitReader,
     ac: &Table,
     band: Band,
     end_run: &mut u32,
-    block: &mut Block,
+    blocks: &mut [Block],
 ) -> Result<(), Error> {
-    let mut k = band.start;
-    while *end_run == 0 && k <= band.end {
-        let symbol = ac.decode(reader)?;
-        let (run, size) = (usize::from(symbol >> 4), u32::from(symbol & 15));
-        k += run;
-        if size != 0 {
-            block.set(k, (reader.signed(size) << band.low) as i16);
-        } else if run != 15 {
-            *end_run = end_of_bands(reader, run);
+    let mut bits = *reader;
+    let mut next = *end_run as usize;
+    while let Some(block) = blocks.get_mut(next) {
+        next += 1;
+        // The last place of the band that is known.
+        let mut last = band.start - 1;
+        while last < band.end {
+            let entry = ac.start(&mut bits);
+            let (mut places, mut number) = resolved(entry);
+            if number == 0 {
+                (places, number) = ac.finish(entry, &mut bits)?;
+                if number == 0 && places != 16 {
+                    next += end_of_bands(&mut bits, places) as usize - 1;
+                    break;
+                }
+            }
+            last += usize::from(places);
+            if number != 0 {
+                block.set(last, (number << band.low) as i16);
+            }
         }
-        k += 1;
     }
-    *end_run = end_run.saturating_sub(1);
+    *end_run = (next - blocks.len()) as u32;
+    *reader = bits;
     Ok(())
 }
 
-/// Decodes a progressive AC refinement scan's band of a block (T.81,
-/// G.1.2.3): a correction bit for each coefficient that is not 0, and new
-/// ones of magnitude 1 at the low bit. O(c) for the c coefficients it codes
-/// or corrects.
+/// Reads the bit below the known ones, `unit`, of each coefficient whose place in
+/// the zigzag sequence is set in `places`, none of them 0. O(`places` set).
+#[inline(always)]
+fn correct(coefficients: &mut Coefficients, mut places: u64, unit: i16, reader: &mut BitReader) {
+    while places != 0 {
+        let k = places.trailing_zeros() as usize;
+        places &= places - 1;
+        reader.need();
+        let bit = reader.word >> 63;
+        reader.consume(1);
+        if bit == 1 {
+            let coefficient = &mut coefficients[usize::from(ZIGZAG[k] & 63)];
+            // As djpeg, a scan that codes the bit again changes nothing.
+            if *coefficient & unit == 0 {
+                let away = if *coefficient < 0 { -unit } else { unit };
+                *coefficient = coefficient.wrapping_add(away);
+            }
+        }
+    }
+}
+
+/// Decodes a progressive AC refinement scan's band of `blocks` (T.81, G.1.2.3):
+/// a correction bit for each coefficient that is not 0, and new ones of magnitude
+/// 1 at the low bit, none in the first `end_run` blocks; and leaves how many follow
+/// without new ones. O(b + c) for the b blocks and the c coefficients it codes or
+/// corrects.
 pub(super) fn decode_ac_refine(
     reader: &mut BitReader,
     ac: &Table,
     band: Band,
     end_run: &mut u32,
-    block: &mut Block,
+    blocks: &mut [Block],
 ) -> Result<(), Error> {
     let unit = 1i16 << band.low;
-    // The band's coefficients not yet passed.
-    let mut left = u64::MAX >> (63 - band.end) & u64::MAX << band.start;
-    while left != 0 {
-        // The new coefficient's place, none for the end of the band, and its
-        // value, none for a run of 16 zeros.
-        let (mut place, mut value) = (0, 0);
-        if *end_run == 0 {
-            let symbol = ac.decode(reader)?;
-            let (run, size) = (usize::from(symbol >> 4), symbol & 15);
-            if size == 0 && run != 15 {
-                *end_run = end_of_bands(reader, run);
-            } else {
-                if size != 0 {
-                    value = if reader.bits(1) == 1 { unit } else { -unit };
-                }
-                place = left & !block.nonzero;
-                for _ in 0..run {
-                    place &= place.wrapping_sub(1);
-                }
-                place &= place.wrapping_neg();
-            }
-        }
-        // Those before the place, or all when it lies past the band.
-        let passed = left & place.wrapping_sub(1);
-        let mut corrected = passed & block.nonzero;
-        while corrected != 0 {
-            let k = corrected.trailing_zeros() as usize;
-            corrected &= corrected - 1;
-            if reader.bits(1) == 1 {
-                let coefficient = &mut block.coefficients[usize::from(ZIGZAG[k])];
-                // As djpeg, a scan that codes the bit again changes nothing.
-                if *coefficient & unit == 0 {
-                    *coefficient = coefficient.wrapping_add(unit * coefficient.signum());
+    // Where a coefficient past the band lands.
+    let past = (band.end + 1).min(63);
+    let mut bits = *reader;
+    let mut without = *end_run;
+    for block in blocks {
+        // The band's coefficients not yet passed.
+        let mut left = u64::MAX >> (63 - band.end) & u64::MAX << band.start;
+        while without == 0 && left != 0 {
+            let entry = ac.start(&mut bits);
+            let (mut places, mut number) = resolved(entry);
+            if number == 0 {
+                (places, number) = ac.finish(entry, &mut bits)?;
+                if number == 0 && places != 16 {
+                    without = end_of_bands(&mut bits, places);
+                    break;
                 }
             }
+            // The first of these is the new coefficient's place, or the last of
+            // the 16 zeros'; none is left when it lies past the band.
+            let mut zeros = left & !block.nonzero;
+            for _ in 1..places {
+                zeros &= zeros.wrapping_sub(1);
+            }
+            let passed = zeros ^ zeros.wrapping_sub(1);
+            let corrected = left & passed & block.nonzero;
+            correct(&mut block.coefficients, corrected, unit, &mut bits);
+            left &= !passed;
+            if number != 0 {
+                let k = past.min(zeros.trailing_zeros() as usize);
+                let value = if number < 0 { -unit } else { unit };
+                block.coefficients[usize::from(ZIGZAG[k] & 63)] = value;
+                block.nonzero |= 1 << k;
+            }
         }
-        if value != 0 {
-            block.set((place.trailing_zeros() as usize).min(band.end + 1), value);
+        if without > 0 {
+            let corrected = left & block.nonzero;
+            correct(&mut block.coefficients, corrected, unit, &mut bits);
+            without -= 1;
         }
-        left &= !passed & !place;
     }
-    *end_run = end_run.saturating_sub(1);
+    *end_run = without;
+    *reader = bits;
     Ok(())
 }

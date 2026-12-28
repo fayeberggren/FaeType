@@ -44,11 +44,11 @@ impl Size {
 
 /// The most work the images of one glyph's draw, those a bitmap glyph
 /// tries or an SVG glyph embeds, may take together: 3 × 2²⁵ units, at most
-/// about 7,3 × 10⁹ instructions but in PNGs of a few pixels across. An 8-bit
-/// PNG with alpha of 3.840 × 2.160 pixels fits up to about 1,9 bytes a
-/// pixel, and a JPEG of 4.096 × 4.096 up to 0,7; every 8-bit 1.000 × 1.000
-/// PNG, the largest Fontself asks of a bitmap SVG font's glyphs, takes at
-/// most a sixth of it.
+/// about 6,1 × 10⁹ instructions (up to 8,5 × 10⁹ in a PNG one pixel wide).
+/// An 8-bit PNG with alpha of 3.840 × 2.160 pixels fits up to about 1,9
+/// bytes a pixel, and a JPEG of 4.096 × 4.096 up to 0,7; every 8-bit
+/// 1.000 × 1.000 PNG, the largest Fontself asks of a bitmap SVG font's
+/// glyphs, takes at most a sixth of it.
 pub const MAX_WORK: u64 = 3 << 25;
 
 /// [`MAX_WORK`] for a standalone SVG document's draw, whose image files take
@@ -62,21 +62,21 @@ pub fn document_work(bytes: usize) -> u64 {
 }
 
 /// The work of reading and decoding images, counted before it is done, and
-/// kept within a limit. Of every image measured a unit retires at most
-/// about 72 instructions, whatever the image's format, content, and size,
-/// but up to 107 of a PNG one pixel wide:
+/// kept within a limit. Of every image measured (at x86-64-v2) a unit
+/// retires at most about 61 instructions, whatever the image's format,
+/// content, and size, but up to 84 of a PNG one pixel wide:
 ///
 /// | Part | Units | Instructions |
 /// |---|---|---|
 /// | An image tried | 256 | |
 /// | A byte of PNG data ([`read_work`]) | 1 | 10 to 26 |
-/// | A byte of JPEG data ([`read_work`]) | 4 | 5 to 190, in marker segments; about 320 as the bits of dense coefficients |
-/// | A byte of a PNG's filtered rows | 2 | 58 to 65 by the Paeth filter, and up to 97 more to inflate as a literal |
+/// | A byte of JPEG data ([`read_work`]) | 4 | 5 to 190, in marker segments; about 130 as the bits of dense coefficients |
+/// | A byte of a PNG's filtered rows | 2 | up to 35 to unfilter and inflate |
 /// | A pixel of a PNG | 2 | 15 to 110, and 95 more to convert through a `cHRM` matrix |
 /// | A PNG's deflate block of Huffman codes | 1.024 | 160 to 28.000 |
 /// | A PNG's conversion by `gAMA` or `cHRM` | 1.024 | 68.000 for its tables, and 25.000 more for a palette |
 /// | A pixel of a JPEG, padded to whole MCUs | 2 | 3 to 25 |
-/// | A block a JPEG's scans code | 24 | 170 to 280, and its bits |
+/// | A block a JPEG's scans code | 24 | 90 to 251, and its bits |
 #[derive(Clone, Copy, Debug)]
 pub struct Work {
     spent: u64,
