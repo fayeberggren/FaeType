@@ -759,7 +759,8 @@ impl Surface {
         if parts.rows.len() > 1 && self.uncounted < u64::MAX {
             let mut whole = Canvas::unlimited();
             Plan::new(ops, self, self.area, held, &mut whole)?;
-            if work.spent - before.spent > MAX_REREADING * whole.work.spent {
+            let whole = plan::reading(ops).saturating_add(whole.work.spent);
+            if work.spent - before.spent > MAX_REREADING.saturating_mul(whole) {
                 return Err(Error::Memory);
             }
         }

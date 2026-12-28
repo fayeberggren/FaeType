@@ -2387,6 +2387,33 @@ fn a_picture_whose_filters_pass_the_memory_draws_in_parts() {
     assert_eq!(planned(20.0, Some([0; 2])), Ok(()));
     assert_eq!(planned(60.0, None), Ok(()));
     assert_eq!(planned(60.0, Some([0; 2])), Err(Error::Memory));
+    // Reading its ops counts in the whole work too, so one that splits in two
+    // without rereading rows fits.
+    let mut many = vec![filtered(square_filter(
+        2,
+        vec![filter::Kind::Offset {
+            input,
+            offset: [0.0; 2],
+        }],
+    ))];
+    many.extend((0..10).map(|_| Op::Fill {
+        shape: Some(rectangle(10.0, 10.0, 11.0, 11.0)),
+        paint: Paint::Solid([1.0; 4]),
+    }));
+    many.push(Op::Fill {
+        shape: Some(rectangle(0.0, 0.0, 1.0, 2.0)),
+        paint: Paint::Solid([1.0; 4]),
+    });
+    many.push(Op::Pop);
+    let surface = Surface {
+        drawn: MEMORY + image_memory(1.0) - 256,
+        uncounted: 1,
+        ..Surface::new(&many, area(1, 2), Space::Srgb, 1.0)
+    };
+    assert_eq!(
+        surface.plan(&many, &mut Work::new(1.0)).unwrap().rows.len(),
+        2
+    );
     // One whose filter reads more rows than a side may have fits.
     let mut tall = square_filter(
         8,
