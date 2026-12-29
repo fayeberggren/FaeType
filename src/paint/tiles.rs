@@ -141,9 +141,9 @@ pub(super) fn places(bounds: &Bounds) -> [Range<i32>; 2] {
 /// Whether all pixels of a tile lie in `bounds`. O(1).
 #[inline(always)]
 fn holds(bounds: &Bounds, [x, y]: Place) -> bool {
-    let (left, top) = (x * ACROSS, y * ROWS as i32);
-    let across = bounds.x0 <= left && bounds.x1 - left >= ACROSS;
-    across && bounds.y0 <= top && bounds.y1 - top >= ROWS as i32
+    let (left, top) = (i64::from(x) * i64::from(ACROSS), i64::from(y) * ROWS as i64);
+    let across = i64::from(bounds.x0) <= left && i64::from(bounds.x1) - left >= i64::from(ACROSS);
+    across && i64::from(bounds.y0) <= top && i64::from(bounds.y1) - top >= ROWS as i64
 }
 
 /// Has `covers` be 255 for each pixel of a tile that lies in `bounds`, 0 for the
@@ -534,6 +534,7 @@ impl<'a> Tiles<'a> {
         });
     }
 
+    /// O(p) for the region's p pixels.
     #[inline(always)]
     fn run(&mut self, brush: &mut impl Brush<'a>, coverage: &Coverage) {
         let [across, down] = places(&coverage.region);
@@ -612,6 +613,7 @@ impl Task for Strip<'_, '_, '_> {
 
 impl Strip<'_, '_, '_> {
     /// The loop, compiled for each form alone, of which a block takes `N` bytes.
+    /// O(p) for the row's p pixels.
     #[inline(always)]
     fn encode<const N: usize>(self, form: Form) {
         let (tiles, window) = (self.tiles, self.tiles.window);
@@ -620,6 +622,10 @@ impl Strip<'_, '_, '_> {
         let top = (rows.start - self.y * ROWS as i32) as usize;
         let out = &mut self.out[..rows.len()];
         let row = &tiles.tiles[tiles.index([across.start, self.y])..][..across.len()];
+        fn slice(row: &mut [u8], part: Range<usize>) -> &mut [u8] {
+            let len = row.len();
+            &mut row[part.start.min(len)..part.end.min(len)]
+        }
         let mut painted = [CLEAR; BLOCKS];
         let mut at = 0;
         while at < row.len() {
@@ -632,7 +638,8 @@ impl Strip<'_, '_, '_> {
             // The bytes of its pixels, and which these are of its own.
             let left = (x * ACROSS).max(window.x0);
             let right = (x + (at - first) as i32).saturating_mul(ACROSS);
-            let part = [left, right.min(window.x1)].map(|x| (x - window.x0) as usize * N / LANES);
+            let part = [left, right.min(window.x1)]
+                .map(|x| (i64::from(x) - i64::from(window.x0)) as usize * N / LANES);
             let part = part[0]..part[1];
             let skip = (left - x * ACROSS) as usize * N / LANES;
             let above = tiles.tile([x, self.y - 1]);
@@ -645,13 +652,14 @@ impl Strip<'_, '_, '_> {
                 Tile::One(pixel) => {
                     let pixel = encoded(pixel, form);
                     for out in out.iter_mut() {
-                        level(&mut out[part.clone()], pixel, form);
+                        level(slice(out, part.clone()), pixel, form);
                     }
                     continue;
                 }
                 Tile::Held(slot) => {
                     if let Tile::Held(above) = above
                         && full
+                        && self.above.len() >= part.end
                     {
                         let above = &tiles.held[above as usize];
                         bytes
@@ -664,11 +672,14 @@ impl Strip<'_, '_, '_> {
                 Tile::Shade(gradient) => {
                     let [down, across] = gradient.repeats();
                     if down
+                        && !across
                         && let Tile::Shade(above) = above
                         && std::ptr::eq(gradient, above)
+                        && self.above.len() >= part.end
                     {
                         for out in out.iter_mut() {
-                            out[part.clone()].copy_from_slice(&self.above[part.clone()]);
+                            let out = slice(out, part.clone());
+                            out.copy_from_slice(&self.above[part.start..part.start + out.len()]);
                         }
                         continue;
                     }
@@ -676,7 +687,7 @@ impl Strip<'_, '_, '_> {
                     if across {
                         for (r, out) in out.iter_mut().enumerate() {
                             let pixel = encoded(painted[(top + r) * COLUMNS].get(0), form);
-                            level(&mut out[part.clone()], pixel, form);
+                            level(slice(out, part.clone()), pixel, form);
                         }
                         continue;
                     }
@@ -702,13 +713,16 @@ impl Strip<'_, '_, '_> {
                     }
                     last = Some(blocks);
                 }
-                let out = &mut out[part.clone()];
-                if full {
+                let out = slice(out, part.clone());
+                if full && out.len() == COLUMNS * N {
                     out.as_chunks_mut::<N>().0.copy_from_slice(&bytes);
                     continue;
                 }
                 for c in columns.clone() {
                     let from = (c * N).max(skip)..(c * N + N).min(skip + out.len());
+                    if from.start >= from.end {
+                        continue;
+                    }
                     let out = &mut out[from.start - skip..from.end - skip];
                     // Whole blocks without a call.
                     if let Ok(out) = <&mut [u8; N]>::try_from(&mut *out) {

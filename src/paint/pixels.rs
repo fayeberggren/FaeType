@@ -2,8 +2,8 @@
 //!
 //! A row's pixels are held in blocks of eight ([`Block`]) that start at the
 //! device x that are multiples of eight, and coverage in the same eights, so
-//! one comparison skips eight that nothing covers. A [`Plane`] holds the blocks
-//! over a window of device pixels.
+//! one comparison skips eight that nothing covers. A [`Tiles`](super::tiles::Tiles)
+//! layer holds tiles of blocks over a window of device pixels.
 
 use std::ops::Range;
 
@@ -100,6 +100,9 @@ impl Block {
 
 /// The blocks that hold the pixels from `x0` to `x1`. O(1).
 pub(super) fn blocks(bounds: &Bounds) -> Range<i32> {
+    if bounds.is_empty() {
+        return 0..0;
+    }
     let lanes = LANES as i32;
     let more = i32::from(bounds.x1.rem_euclid(lanes) != 0);
     bounds.x0.div_euclid(lanes)..bounds.x1.div_euclid(lanes) + more

@@ -365,12 +365,14 @@ impl Bounds {
 
     /// The device pixels of `area`. O(1).
     fn of(area: Raster) -> Bounds {
-        Bounds {
-            x0: area.x,
-            y0: area.y,
-            x1: area.x.saturating_add(area.width as i32),
-            y1: area.y.saturating_add(area.height as i32),
-        }
+        Bounds::new([
+            area.x,
+            area.y,
+            area.x
+                .saturating_add(area.width.min(i32::MAX as u32) as i32),
+            area.y
+                .saturating_add(area.height.min(i32::MAX as u32) as i32),
+        ])
     }
 
     /// Its pixels as a raster. O(1).
@@ -665,6 +667,9 @@ impl<'a> Planned<'a> {
             None => u64::MAX,
         };
         let plan = |&(area, place): &(Raster, _)| {
+            if area.width.max(area.height) > WIDEST {
+                return Err(Error::Size);
+            }
             let surface = Surface {
                 drawn: alive,
                 uncounted,
