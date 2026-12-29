@@ -39,15 +39,19 @@ static TAIL_MASK: [i16; 32] = {
 /// [`MAX_PIXELS`]. O(1).
 #[inline(always)]
 pub(super) fn fits([left, top, right, bottom]: [i32; 4]) -> bool {
+    if right <= left || bottom <= top {
+        return false;
+    }
     let w = right.wrapping_sub(left) as u32 as usize;
     let h = bottom.wrapping_sub(top) as u32 as usize;
-    w > 0 && h > 0 && w.saturating_mul(h) <= MAX_PIXELS
+    w.saturating_mul(h) <= MAX_PIXELS
 }
 
 /// Draws a small unmarked `NonZero` shape whose `view == shape.bounds` into
 /// tightly packed `out` (`width == stride`), returning whether 16-bit sums are
 /// guaranteed sufficient (`most <= SURE * ONE`). Bit-identical to
 /// `Drawer::view` + `Avx2::light::<false, false>`.
+/// O(p + r + w × h) for p pieces, r rows and columns they pass, and w × h pixels.
 ///
 /// # Safety
 ///

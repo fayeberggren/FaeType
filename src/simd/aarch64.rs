@@ -1,6 +1,7 @@
 //! The helpers' forms for AArch64, in NEON.
 
 use std::arch::aarch64::*;
+use std::mem::MaybeUninit;
 
 use super::glyf;
 
@@ -67,7 +68,7 @@ pub(super) fn glyf_points_neon(
     bytes: &[u8],
     at: u32,
     start: i32,
-    points: &mut [[f32; 2]],
+    points: &mut [MaybeUninit<[f32; 2]>],
 ) -> (u32, u32) {
     let mut x_size = 0;
     for flags in flags.chunks_exact(16) {

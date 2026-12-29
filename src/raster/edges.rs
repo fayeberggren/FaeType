@@ -360,13 +360,24 @@ impl Drawer {
                             )
                         };
                         if !sure {
-                            // SAFETY: as above.
+                            // SAFETY: `kernel.level() == Level::Avx2` proves AVX2 support.
                             let l = unsafe { lanes::Avx2::new() };
                             let height = (view[3] - view[1]) as usize;
-                            self.deep.clear();
-                            self.deep
-                                .begin(l, &shape.place(l), [view[1], view[3]], height, 0);
-                            self.redo(l, shape, view, &mut out[first..], stride);
+                            l.apart(
+                                #[inline(always)]
+                                || {
+                                    self.marks.clear([0; 4]);
+                                    self.deep.clear();
+                                    self.deep.begin(
+                                        l,
+                                        &shape.place(l),
+                                        [view[1], view[3]],
+                                        height,
+                                        0,
+                                    );
+                                    self.redo(l, shape, view, &mut out[first..], stride);
+                                },
+                            );
                         }
                         continue;
                     }

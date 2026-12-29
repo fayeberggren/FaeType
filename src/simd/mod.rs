@@ -26,6 +26,7 @@ pub(crate) mod pairs;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
+use std::mem::MaybeUninit;
 use std::sync::OnceLock;
 
 /// The kernel [`Kernel::chosen`] gives: the widest the CPU runs, set on
@@ -230,7 +231,7 @@ fn glyf_points_scalar(
     bytes: &[u8],
     at: u32,
     start: i32,
-    points: &mut [[f32; 2]],
+    points: &mut [MaybeUninit<[f32; 2]>],
 ) -> (u32, u32) {
     // A point's delta on the axis whose bits its flag, shifted right, holds
     // in bits 0 and 3, and the bytes it takes.
@@ -247,13 +248,15 @@ fn glyf_points_scalar(
     let mut at = [at, at + x_size];
     let (mut sums, mut largest) = ([start, 0i32], 0);
     for (point, flag) in points.iter_mut().zip(flags) {
-        for axis in 0..2 {
+        let mut out = [0.0f32; 2];
+        for (axis, coord) in out.iter_mut().enumerate() {
             let (delta, size) = delta(flag >> (1 + axis), at[axis]);
             at[axis] += size;
             sums[axis] = sums[axis].wrapping_add(delta);
             largest = largest.max(sums[axis].unsigned_abs());
-            point[axis] = sums[axis] as f32;
+            *coord = sums[axis] as f32;
         }
+        point.write(out);
     }
     (at[1], largest)
 }
@@ -267,15 +270,15 @@ fn glyf_points_scalar(
 ///
 /// `flags` holds a multiple of [`GLYF_FLAGS`], and `points` a multiple of
 /// [`GLYF_POINTS`] no larger; the flags past the glyph's own mark a delta of
-/// 0 on both axes. Chosen at compile time for the build target's instruction
-/// set. O(f) for f flags.
+/// 0 on both axes. Every element of `points` is initialised on return.
+/// Chosen at compile time for the build target's instruction set. O(f) for f flags.
 #[inline(always)]
 pub(crate) fn glyf_points(
     flags: &[u8],
     bytes: &[u8],
     at: u32,
     start: i32,
-    points: &mut [[f32; 2]],
+    points: &mut [MaybeUninit<[f32; 2]>],
 ) -> (u32, u32) {
     // SAFETY: the build enables the instructions of the form it chose.
     #[allow(unused_unsafe)]

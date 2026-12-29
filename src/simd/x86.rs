@@ -1,6 +1,8 @@
 //! The helpers' forms for x86-64: SSE2, SSE4.2, and AVX2.
 
 use std::arch::x86_64::*;
+#[cfg(any(test, target_feature = "sse4.2"))]
+use std::mem::MaybeUninit;
 
 #[cfg(any(test, target_feature = "sse4.2"))]
 use super::glyf;
@@ -84,7 +86,7 @@ pub(super) fn glyf_points_avx2(
     bytes: &[u8],
     at: u32,
     start: i32,
-    points: &mut [[f32; 2]],
+    points: &mut [MaybeUninit<[f32; 2]>],
 ) -> (u32, u32) {
     let look_up = |by_kind: &[u8; 16], kinds: __m256i| {
         _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(table(by_kind)), kinds)
@@ -194,7 +196,7 @@ pub(super) fn glyf_points_sse42(
     bytes: &[u8],
     at: u32,
     start: i32,
-    points: &mut [[f32; 2]],
+    points: &mut [MaybeUninit<[f32; 2]>],
 ) -> (u32, u32) {
     // The x deltas' sizes, added up into 2 lanes.
     let mut sizes = _mm_setzero_si128();

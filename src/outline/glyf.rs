@@ -502,25 +502,19 @@ fn try_outline_trace_stack(
     let trace_room = count + 8;
     let left = i32::from(data.bounds[0]) - i32::from(source.hmtx.bearing(glyph));
     let mut raw_points = [MaybeUninit::<Point>::uninit(); STACK_POINTS + simd::GLYF_POINTS];
-    let (end, largest) = {
-        // SAFETY: `0..room_pts` lies inside `raw_points` and is fully written by `simd::glyf_points`.
-        let pts = unsafe {
-            std::slice::from_raw_parts_mut(raw_points.as_mut_ptr().cast::<Point>(), room_pts)
-        };
-        simd::glyf_points(&flags[..room_flags], data.tail, at, -left, pts)
-    };
+    let (end, largest) = simd::glyf_points(
+        &flags[..room_flags],
+        data.tail,
+        at,
+        -left,
+        &mut raw_points[..room_pts],
+    );
     if end as usize > body.len() {
         return Err(TRUNCATED);
     }
-    // SAFETY: `room_pts..trace_room` lies inside `raw_points`, and `[0.0; 2]` is all-zero bytes.
-    unsafe {
-        std::ptr::write_bytes(
-            raw_points.as_mut_ptr().add(room_pts),
-            0,
-            trace_room - room_pts,
-        );
-    }
-    // SAFETY: `0..room_pts` written by `glyf_points` and `room_pts..trace_room` zeroed above.
+    raw_points[room_pts..trace_room].fill(MaybeUninit::new([0.0; 2]));
+    // SAFETY: `0..room_pts` was fully initialised by `simd::glyf_points` and
+    // `room_pts..trace_room` was filled with `[0.0; 2]` above.
     let points = unsafe {
         std::slice::from_raw_parts_mut(raw_points.as_mut_ptr().cast::<Point>(), trace_room)
     };
@@ -529,8 +523,8 @@ fn try_outline_trace_stack(
         .is_some_and(|limit| largest as f32 <= limit);
     if !kept {
         trace_clamped_slice(
-            &points[..count],
-            &flags[..count],
+            &mut points[..count],
+            &mut flags[..count],
             &ends[..contours],
             mapping,
             trace,
@@ -553,9 +547,10 @@ fn trace_clamped(
     trace: &mut Trace,
     number: bool,
 ) -> Result<()> {
+    let count = scratch.count();
     trace_clamped_slice(
-        &scratch.points[..scratch.count()],
-        &scratch.flags[..scratch.count()],
+        &mut scratch.points[..count],
+        &mut scratch.flags[..count],
         &scratch.ends,
         mapping,
         trace,
@@ -569,8 +564,8 @@ fn trace_clamped(
 #[cold]
 #[inline(never)]
 fn trace_clamped_slice(
-    points: &[Point],
-    flags: &[u8],
+    points: &mut [Point],
+    flags: &mut [u8],
     ends: &[usize],
     mapping: &Mapping,
     trace: &mut Trace,
@@ -613,7 +608,12 @@ fn trace_clamped_slice(
     };
     let mut start = 0;
     for &end in ends {
-        draw_contour(&points[start..end], &flags[start..end], &mut clamped);
+        let contour_pts = &mut points[start..end];
+        let contour_flags = &mut flags[start..end];
+        if contour_flags[0] & ON_CURVE == 0 {
+            start_on_curve(contour_pts, contour_flags);
+        }
+        draw_contour(contour_pts, contour_flags, &mut clamped);
         start = end;
     }
     if number {
@@ -1049,7 +1049,15 @@ fn read_simple(
         scratch.points.resize(room, [0.0, 0.0]);
     }
     let points = &mut scratch.points[base..room];
-    let (end, largest) = simd::glyf_points(flags, data.tail, at, start, points);
+    // SAFETY: `MaybeUninit<Point>` is `#[repr(transparent)]` over `Point`, and
+    // `simd::glyf_points` fully initialises every element before returning.
+    let points_uninit = unsafe {
+        std::slice::from_raw_parts_mut(
+            points.as_mut_ptr().cast::<MaybeUninit<Point>>(),
+            points.len(),
+        )
+    };
+    let (end, largest) = simd::glyf_points(flags, data.tail, at, start, points_uninit);
     if end as usize > body.len() {
         return Err(TRUNCATED);
     }
@@ -1084,6 +1092,7 @@ fn read_flags(bytes: &[u8], at: u32, base: usize, count: usize, flags: &mut Vec<
 /// O(f) for f flags.
 #[inline(always)]
 fn read_flags_slice(bytes: &[u8], mut at: u32, count: usize, flags: &mut [MaybeUninit<u8>]) -> u32 {
+    assert!(flags.len() >= count + simd::GLYF_FLAGS);
     let (count, mut filled) = (count as u32, 0);
     while filled < count {
         // Eight flags at once, kept up to the first that repeats: the
@@ -1105,14 +1114,8 @@ fn read_flags_slice(bytes: &[u8], mut at: u32, count: usize, flags: &mut [MaybeU
             filled = end.min(count);
         }
     }
-    // SAFETY: `count..count + GLYF_FLAGS` lies inside `flags`.
-    unsafe {
-        std::ptr::write_bytes(
-            flags.as_mut_ptr().add(count as usize),
-            SAME,
-            simd::GLYF_FLAGS,
-        );
-    }
+    let count_usize = count as usize;
+    flags[count_usize..count_usize + simd::GLYF_FLAGS].fill(MaybeUninit::new(SAME));
     // Literal flags past the last are not the glyph's.
     at - (filled - count)
 }
@@ -2359,5 +2362,71 @@ pub mod tests {
             Err(TRUNCATED)
         );
         assert_eq!(work.spent, 4);
+    }
+
+    #[test]
+    fn clamped_outline_trace_rotates_off_curve_start_like_outline() {
+        // With xMin = 32_767 and lsb = -32_768, left = 65_535, so x sums start
+        // at -65_535 and P0 (off-curve) lands at (-85_535, 0), past ±limit (65_535),
+        // exercising `trace_clamped_slice` with an off-curve first point.
+        let mut glyph = Bytes::default();
+        glyph
+            .i16(1)
+            .i16(32_767)
+            .i16(0)
+            .i16(32_767)
+            .i16(100)
+            .u16(2) // contour end: 3 points
+            .u16(0) // instructions length
+            .bytes(&[
+                Y_SAME_OR_POSITIVE,            // P0: off-curve, dx = -20_000 -> -85_535, dy = 0
+                ON_CURVE,                      // P1: on-curve, dx = +20_000 -> -65_535, dy = +100
+                ON_CURVE | X_SAME_OR_POSITIVE, // P2: on-curve, dx = 0, dy = -100
+            ])
+            .i16(-20_000)
+            .i16(20_000)
+            .i16(100)
+            .i16(-100);
+        let (glyf, loca, _) = tables(&[glyph.0]);
+        let mut hmtx = Bytes::default();
+        hmtx.u16(1000).i16(-32_768);
+        let source = Source {
+            glyf: &glyf,
+            loca: Loca::new(&loca, false, 1).unwrap(),
+            hmtx: Metrics::new(&hmtx.0, 1).unwrap(),
+            vmtx: None,
+            vertical: (800, -200),
+            gvar: None,
+        };
+
+        let mut cmds = Vec::new();
+        let mut pen = Pen::new(&mut cmds, IDENTITY, 1000);
+        outline(
+            &source,
+            0,
+            &[],
+            &mut Scratch::default(),
+            &mut pen,
+            &mut Work::new(MAX_WORK),
+        )
+        .unwrap();
+        let mut expected = Trace::default();
+        expected.set(cmds.iter().copied());
+
+        for number in [true, false] {
+            let mut got = Trace::default();
+            outline_trace(
+                &source,
+                0,
+                &[],
+                1000,
+                &mut Scratch::default(),
+                &mut got,
+                &mut Work::new(MAX_WORK),
+                number,
+            )
+            .unwrap();
+            assert_eq!(got.eights(), expected.eights(), "number = {number}");
+        }
     }
 }

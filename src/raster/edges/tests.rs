@@ -2,6 +2,7 @@
 
 use super::gpu::tests::{cut, figure};
 use super::*;
+use crate::outline::Command;
 use crate::shader::interpret::Random;
 
 /// The numbers of a figure's curves and its pieces, as a level makes them.
@@ -75,4 +76,60 @@ fn every_level_draws_the_same_bits() {
             }
         }
     }
+}
+
+#[test]
+fn small_deep_fallback_clears_stale_marks() {
+    let square = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        [
+            Command::Move([x0, y0]),
+            Command::Line([x1, y0]),
+            Command::Line([x1, y1]),
+            Command::Line([x0, y1]),
+            Command::Close,
+        ]
+    };
+    let to: Transform = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut trace = Trace::default();
+
+    // First draw an overlapping/marked shape covering [0, 0, 40, 40] so `drawer.marks`
+    // retains stale state from a larger marked view.
+    let mut marked_cmds = Vec::new();
+    marked_cmds.extend_from_slice(&square(0.0, 0.0, 40.0, 40.0));
+    marked_cmds.extend_from_slice(&square(10.0, 10.0, 30.0, 30.0));
+    trace.set(marked_cmds.iter().copied());
+    let mut marked_shape = Shape::default();
+    marked_shape.set(&mut trace, &to, FillRule::NonZero, usize::MAX);
+    let marked_area = marked_shape.pixels();
+    let mut reused = Drawer::default();
+    let mut scratch_out = vec![0u8; (marked_area.width * marked_area.height) as usize];
+    reused.fill(
+        Kernel::chosen(),
+        &marked_shape,
+        &marked_area,
+        &mut scratch_out,
+        marked_area.width as usize,
+    );
+
+    // Next draw an unmarked NonZero shape on [0, 0, 10, 10] with 9 stacked squares
+    // so `most > SURE * ONE` triggers `small::draw_avx2`'s `!sure` fallback to `redo`.
+    let mut stacked_cmds = Vec::new();
+    for _ in 0..9 {
+        stacked_cmds.extend_from_slice(&square(0.0, 0.0, 10.0, 10.0));
+    }
+    trace.contours(stacked_cmds.iter().copied());
+    let mut stacked_shape = Shape::default();
+    stacked_shape.set(&mut trace, &to, FillRule::NonZero, usize::MAX);
+    let area = stacked_shape.pixels();
+    assert_eq!((area.width, area.height), (10, 10));
+
+    let mut got = vec![0u8; 100];
+    reused.fill(Kernel::chosen(), &stacked_shape, &area, &mut got, 10);
+
+    let mut fresh = Drawer::default();
+    let mut expected = vec![0u8; 100];
+    fresh.fill(Kernel::chosen(), &stacked_shape, &area, &mut expected, 10);
+
+    assert_eq!(got, expected);
+    assert!(got.iter().all(|&px| px == 255));
 }

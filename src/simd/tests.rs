@@ -104,7 +104,7 @@ fn cff_decode_1b_8_matches_scalar_reference() {
 /// anywhere.
 #[test]
 fn glyf_points_matches_scalar_reference() {
-    type Form = fn(&[u8], &[u8], u32, i32, &mut [[f32; 2]]) -> (u32, u32);
+    type Form = fn(&[u8], &[u8], u32, i32, &mut [MaybeUninit<[f32; 2]>]) -> (u32, u32);
     #[allow(unused_mut)]
     let mut forms: Vec<(&str, Form)> = vec![("the build's", |flags, bytes, at, start, points| {
         glyf_points(flags, bytes, at, start, points)
@@ -123,8 +123,12 @@ fn glyf_points_matches_scalar_reference() {
             Level::Scalar => {}
         }
     }
-    let bits = |points: &[[f32; 2]]| -> Vec<[u32; 2]> {
-        points.iter().map(|point| point.map(f32::to_bits)).collect()
+    let bits = |points: &[MaybeUninit<[f32; 2]>]| -> Vec<[u32; 2]> {
+        // SAFETY: `glyf_points` initialises every element of `points`.
+        points
+            .iter()
+            .map(|point| unsafe { point.assume_init() }.map(f32::to_bits))
+            .collect()
     };
     let mut random = Random(0x4528_21e6_38d0_1377);
     for count in 1..=70usize {
@@ -142,10 +146,10 @@ fn glyf_points_matches_scalar_reference() {
                 .collect();
             let start = [0, -300, 70_000, i32::MAX][random.below(4) as usize];
             let room = count.next_multiple_of(GLYF_POINTS);
-            let mut expected = vec![[f32::NAN; 2]; room];
+            let mut expected = vec![MaybeUninit::new([f32::NAN; 2]); room];
             let read = glyf_points_scalar(&flags, &bytes, at, start, &mut expected);
             for (name, form) in &forms {
-                let mut points = vec![[f32::NAN; 2]; room];
+                let mut points = vec![MaybeUninit::new([f32::NAN; 2]); room];
                 let got = form(&flags, &bytes, at, start, &mut points);
                 let case = || format!("{name}: {flags:?} {bytes:?} at {at}, from {start}");
                 assert_eq!(got, read, "{}", case());
