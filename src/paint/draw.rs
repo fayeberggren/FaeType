@@ -9,7 +9,7 @@ use super::gradient::{Shade, Shader, Solid};
 use super::pixels::{Block, CLEAR, LANES, lanes, weights};
 use super::plan::{Composite, Plan, Scene, Step};
 use super::tiles::{Brush, Coverage, Covers, Drawn, Pixels, Place, Tile, Tiles, places};
-use super::{BAND, Bounds, Error, Images, MaskKind, Pixel, Shape, fraction};
+use super::{Bounds, Error, Images, MaskKind, Pixel, Shape, fraction};
 use crate::raster::cells::Rasterizer;
 use crate::simd::Kernel;
 
@@ -28,14 +28,10 @@ struct Drawing<'a, 'i> {
 /// A scene while its rows are drawn from top to bottom.
 struct Rows<'a> {
     scene: &'a Scene<'a>,
-    /// Where the first of its bands ends ([`Bounds::bands`]).
-    top: i32,
-    /// The steps that start in each of the bands, as lists in their order: each band's
-    /// first, and the one after each.
-    first: Vec<usize>,
-    next: Vec<usize>,
-    /// How many of the bands have started.
-    started: usize,
+    /// The steps in order of their first row.
+    order: Vec<usize>,
+    /// The first of `order` that has not started yet.
+    cursor: usize,
     /// The steps that reach the rows drawn last, in their order.
     reaching: Vec<usize>,
     /// The filters at work.
@@ -58,8 +54,8 @@ struct Layer<'a> {
 pub(super) type Emit<'a> = dyn FnMut(&Tiles) + 'a;
 
 /// Draws `plan`, its encoded images decoded into `images`, and gives `emit` each
-/// of its bands, top to bottom. O(n + b) for its n steps and b bands, and for each
-/// band O(s + covered pixels × s) for the s steps that reach it, and what its
+/// of its bands, top to bottom. O(n log n) for its n steps, and for each band
+/// O(s log s + covered pixels × s) for the s steps that reach it, and what its
 /// filters ([`Running::run`]) and decoding the images ([`Images::pixels`]) take.
 pub(super) fn draw(plan: &Plan, images: &mut Images, emit: &mut Emit) -> Result<(), Error> {
     images.keep(plan.room);
@@ -81,51 +77,37 @@ pub(super) fn draw(plan: &Plan, images: &mut Images, emit: &mut Emit) -> Result<
 }
 
 impl<'a> Rows<'a> {
-    /// Those of `scene` before the first. O(n + b) for its n steps and b bands.
+    /// Those of `scene` before the first. O(n log n) for its n steps.
     fn new(scene: &'a Scene<'a>) -> Rows<'a> {
-        let window = scene.window;
-        let mut rows = Rows {
+        let mut order: Vec<usize> = (0..scene.steps.len()).collect();
+        order.sort_by_key(|&at| scene.steps[at].region().y0);
+        Rows {
             scene,
-            top: window.bands(scene.whole).next().map_or(0, |band| band.y1),
-            first: Vec::new(),
-            next: vec![usize::MAX; scene.steps.len()],
-            started: 0,
+            order,
+            cursor: 0,
             reaching: Vec::new(),
             filters: (0..scene.filters).map(|_| None).collect(),
-        };
-        rows.first = vec![usize::MAX; rows.band(window.y1 - 1) + 1];
-        for (at, step) in scene.steps.iter().enumerate().rev() {
-            let band = rows.band(step.region().y0);
-            rows.next[at] = std::mem::replace(&mut rows.first[band], at);
-        }
-        rows
-    }
-
-    /// The band that holds row `y`. O(1).
-    fn band(&self, y: i32) -> usize {
-        if y < self.top {
-            0
-        } else {
-            (y - self.top) as usize / BAND + 1
         }
     }
 
     /// Has `reaching` be the steps that may reach the rows of `band`, which are past
-    /// those it was given before. O(s) for the s steps that reach these or the last
-    /// ones, and for each band that starts.
+    /// those it was given before. O(s log s) for the s steps that reach these or the
+    /// last ones.
     fn reach(&mut self, band: Bounds) {
         let steps = &self.scene.steps;
         (self.reaching).retain(|&at| steps[at].region().y1 > band.y0);
-        while self.started <= self.band(band.y1 - 1) {
-            let mut at = self.first[self.started];
-            while at != usize::MAX {
+        let had = self.reaching.len();
+        while self.cursor < self.order.len() && steps[self.order[self.cursor]].region().y0 < band.y1
+        {
+            let at = self.order[self.cursor];
+            self.cursor += 1;
+            if steps[at].region().y1 > band.y0 {
                 self.reaching.push(at);
-                at = self.next[at];
             }
-            self.started += 1;
         }
-        // Merges the lists, each in order.
-        self.reaching.sort();
+        if self.reaching.len() > had {
+            self.reaching.sort_unstable();
+        }
     }
 }
 

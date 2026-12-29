@@ -157,9 +157,8 @@ impl<'a> Plan<'a> {
     /// The plan of drawing the rows `part` of `surface` by `ops`, whose pixel
     /// operations it takes from `work`, with room for `encoded` bytes of its encoded
     /// images: those that need more take turns. It draws in bands where those fit
-    /// [`MEMORY`], or need no more than all rows at once. O(n + p + f + b) for n ops,
-    /// their shapes' p points, their filters' f primitives' inputs, and the b bands of
-    /// the scenes that have filters in them.
+    /// [`MEMORY`], or need no more than all rows at once. O(n + p + f log f) for n ops,
+    /// their shapes' p points, and their filters' f primitives and inputs.
     pub fn new(
         ops: &'a [Op],
         surface: &Surface,
@@ -238,8 +237,7 @@ impl<'a> Draft<'a> {
     }
 
     /// The scene, whose surface takes `own`, drawn whole where `whole` says so of what
-    /// it takes; and what it takes then. O(f + b) for the f filters in it, and its b
-    /// bands if there are any.
+    /// it takes; and what it takes then. O(f log f) for the f filters in it.
     fn scene(self, own: Bytes, whole: impl Fn(Bytes) -> bool) -> (Scene<'a>, u64) {
         let [bands, all] = self.peak;
         let bytes = [
@@ -256,28 +254,34 @@ impl<'a> Draft<'a> {
         (scene, bytes[usize::from(whole)])
     }
 
-    /// The most bytes that the filters at work in one band take. O(f + b) for f filters
-    /// and b bands.
+    /// The most bytes that the filters at work in one band take. O(f log f) for f
+    /// filters.
     fn together(&self) -> u64 {
         if self.filters.len() < 2 {
             return self.filters.iter().map(|(_, bytes)| bytes).sum();
         }
         // What starts with each band, and what has ended before it. Bands may lie
         // otherwise than from the first row on, so each reaches one further.
-        let mut changes = vec![[0_u64; 2]; self.window.height().div_ceil(BAND) + 1];
-        let last = changes.len() - 1;
-        let band = |y: i32| (y - self.window.y0).max(0) as usize / BAND;
+        let y0 = i64::from(self.window.y0);
+        let band = |y: i32| (i64::from(y) - y0).max(0) / BAND as i64;
+        let mut events = Vec::with_capacity(self.filters.len() * 2);
         for (rows, bytes) in &self.filters {
-            let start = band(rows.y0);
-            let end = (band(rows.y1 - 1) + 2).min(last);
-            changes[start][0] = changes[start][0].saturating_add(*bytes);
-            changes[end][1] = changes[end][1].saturating_add(*bytes);
+            if rows.is_empty() {
+                continue;
+            }
+            events.push((band(rows.y0), true, *bytes));
+            events.push((band(rows.y1 - 1) + 2, false, *bytes));
         }
+        // At one band, endings drop before starts count.
+        events.sort_unstable_by_key(|&(at, starts, _)| (at, starts));
         let (mut most, mut sum) = (0_u64, 0_u64);
-        for [starts, ended] in changes {
-            sum = sum.saturating_add(starts);
-            most = most.max(sum);
-            sum = sum.saturating_sub(ended);
+        for (_, starts, bytes) in events {
+            if starts {
+                sum = sum.saturating_add(bytes);
+                most = most.max(sum);
+            } else {
+                sum = sum.saturating_sub(bytes);
+            }
         }
         most
     }
