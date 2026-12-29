@@ -201,12 +201,17 @@ impl<'a> Row<'a> {
     /// row as `view`. O(1), and O(log marks) for a mark.
     #[inline(never)]
     pub fn stands_beside(&self, place: Place, before: bool, view: &View) -> Beside {
-        let inside = self.inside(place, view);
-        match self.beside(place, !before).filter(|&at| inside(at)) {
-            None => Beside::NOTHING,
-            Some(at) if self[at].hidden != 0 || is_passed(&self[at], view, 0) => Beside::UNKNOWN,
-            Some(at) => Beside(self[at].glyph.into()),
+        let Some(at) = self.beside(place, !before) else {
+            return Beside::NOTHING;
+        };
+        let record = &self[at];
+        if view.inside && record.syllable != self[place].syllable {
+            return Beside::NOTHING;
         }
+        if record.hidden != 0 || is_passed(record, view, 0) {
+            return Beside::UNKNOWN;
+        }
+        Beside(record.glyph.into())
     }
 
     /// The first glyph behind `from` that the flags don't pass over, if it lies

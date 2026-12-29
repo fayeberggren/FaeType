@@ -660,7 +660,9 @@ impl Recipe {
         work: &Work,
     ) -> impl Iterator<Item = &Subtable> {
         let subtables = self.subtables_of(entry);
-        work.pass(subtables.len() as u64 / 8);
+        if subtables.len() >= 8 {
+            work.pass(subtables.len() as u64 / 8);
+        }
         let bit = 1 << (glyph & 63);
         subtables.iter().filter(move |its| its.glyphs & bit != 0)
     }

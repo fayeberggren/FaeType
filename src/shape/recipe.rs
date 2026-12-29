@@ -540,9 +540,15 @@ fn lookups_of(
             }
         };
         let stage = if number == 0 { want.stage } else { 0 };
-        for lookup in feature.iter().flat_map(|its| its.lookups()).take(room) {
-            room -= 1;
-            named.push(named_key(stage, lookup, place));
+        if let Some(feature) = feature {
+            let before = named.len();
+            named.extend(
+                feature
+                    .lookups()
+                    .take(room)
+                    .map(|lookup| named_key(stage, lookup, place)),
+            );
+            room -= named.len() - before;
         }
     }
     named.sort_unstable();
