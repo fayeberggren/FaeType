@@ -10,9 +10,9 @@ use super::super::super::tables::glyf::{
     Y_SAME_OR_POSITIVE, Y_SHORT, glyph,
 };
 use super::super::super::tables::{Directory, Error, Reader, Result, Tag, slice, u16_at};
-use super::super::{Format, faces, format, open, unpack, unpackable};
-use super::{GLYF, HEAD, HHEA, HMTX, KNOWN, LOCA, components, reconstruct_glyf};
-use crate::compress::{Limits, to_brotli};
+use super::super::{Format, faces, format, open, unpack};
+use super::{GLYF, HEAD, HHEA, HMTX, KNOWN, LOCA, components};
+use crate::compress::{Limits, to_brotli_with_work};
 
 const DSIG: Tag = Tag::new(b"DSIG");
 
@@ -46,7 +46,7 @@ impl Table<'_> {
 /// data of a WOFF or WOFF2 file are left out too. A font past
 /// [`Limits::MAX_FONT`] is rejected, as is one that shrinks so far that
 /// [`Limits::font`] refuses the file. O(n) for n bytes of the font, by
-/// [`to_brotli`]'s work for each.
+/// [`crate::compress::to_brotli`]'s work for each.
 pub fn to_woff2(data: &[u8]) -> Result<Vec<u8>> {
     let data = &*unpack(data)?;
     let mut tables: Vec<Table> = Vec::new();
@@ -99,14 +99,19 @@ pub fn to_woff2(data: &[u8]) -> Result<Vec<u8>> {
             return Err(Error::Limit("font file size"));
         }
     }
-    transform(&mut tables, &listed);
+    let glyf_limits = transform(&mut tables, &listed);
     let mut stream = Vec::new();
+    let mut rebuilt_hmtx = 0u64;
     for table in &tables {
         stream.extend(&*table.stored);
+        if table.tag == HMTX && table.transformed {
+            rebuilt_hmtx += u64::from(table.length);
+        }
         size -= (table.original.len() as u64).next_multiple_of(4);
         size += u64::from(table.length).next_multiple_of(4);
     }
-    let stream = to_brotli(&stream);
+    let stream_uncompressed = stream.len() as u64;
+    let (stream, brotli_work) = to_brotli_with_work(&stream);
 
     let flavor = match listed[..] {
         [(version, _)] if !collection => version.to_be_bytes(),
@@ -157,14 +162,28 @@ pub fn to_woff2(data: &[u8]) -> Result<Vec<u8>> {
     out.resize(out.len().next_multiple_of(4), 0);
     let length = out.len() as u32;
     out[8..12].copy_from_slice(&length.to_be_bytes());
-    unpackable(out)
+    let limits = Limits::font(out.len());
+    if brotli_work > limits.work || stream_uncompressed + rebuilt_hmtx > limits.output {
+        return Err(Error::Limit("what readers decode of so small a file"));
+    }
+    let mut left = limits.output;
+    for (bound, rebuilt_2) in glyf_limits {
+        if bound > left {
+            return Err(Error::Limit("what readers decode of so small a file"));
+        }
+        left -= rebuilt_2;
+    }
+    Ok(out)
 }
 
 /// Transforms the `glyf` and `loca` of the faces `listed`, and the `hmtx` of
 /// a font of one face, those that a transform would change kept as they are,
-/// and marks each `head`. O(n) for n bytes of these tables.
-fn transform(tables: &mut [Table], listed: &[(u32, Vec<u16>)]) {
+/// and marks each `head`. Returns `(bound, rebuilt_2_len)` for each
+/// transformed `glyf` for [`Limits::font`] checking. O(n) for n bytes of these
+/// tables.
+fn transform(tables: &mut [Table], listed: &[(u32, Vec<u16>)]) -> Vec<(u64, u64)> {
     let mut seen = HashSet::new();
+    let mut glyf_limits = Vec::new();
     for (_, indices) in listed {
         let find = |tag| {
             let mut indices = indices.iter().map(|&index| usize::from(index));
@@ -192,6 +211,7 @@ fn transform(tables: &mut [Table], listed: &[(u32, Vec<u16>)]) {
             tables[head].stored.to_mut()[51] = 1;
             tables[loca].length *= 2;
         }
+        glyf_limits.push((rebuilt.bound, rebuilt.rebuilt_2_len));
         tables[glyf].length = rebuilt.length;
         tables[glyf].transform(streams);
         tables[loca].transform(Vec::new());
@@ -210,6 +230,7 @@ fn transform(tables: &mut [Table], listed: &[(u32, Vec<u16>)]) {
             table.stored.to_mut()[16] |= 1 << (11 - 8);
         }
     }
+    glyf_limits
 }
 
 /// Appends a UIntBase128. O(1).
@@ -250,6 +271,10 @@ struct Streams {
 /// each glyph on four bytes.
 struct Aligned {
     length: u32,
+    /// Total 2-byte-aligned rebuilt `glyf` length (matching `reconstruct_glyf`).
+    rebuilt_2_len: u64,
+    /// Upper bound checked by `reconstruct_glyf` against [`Limits::font`].
+    bound: u64,
     /// Whether its offsets take four bytes. The transform must say so: these
     /// decoders cut off offsets that do not fit in two.
     long: bool,
@@ -269,11 +294,15 @@ fn transform_glyf(glyf: &[u8], loca: &[u8], long: bool) -> Result<(Vec<u8>, Alig
     if !loca.len().is_multiple_of(size) {
         return Err(COUNT);
     }
-    let loca_length = loca.len() as u32;
     let loca = Loca::new(loca, long, glyphs)?;
     let mut streams = Streams::default();
     let mut box_bitmap = vec![0; 4 * count.div_ceil(32)];
     let mut overlap = vec![0; count.div_ceil(8)];
+    let mut x_minima = Vec::with_capacity(count);
+    let mut scratch_flags = Vec::new();
+    let mut scratch_deltas = Vec::new();
+    let mut rebuilt_2_len = 0u64;
+    let mut rebuilt_4_len = 0usize;
     let mut end = 0;
     for index in 0..glyphs {
         let range = loca.range(index)?;
@@ -286,6 +315,8 @@ fn transform_glyf(glyf: &[u8], loca: &[u8], long: bool) -> Result<(Vec<u8>, Alig
         }
         let (byte, bit) = (usize::from(index / 8), 0x80 >> (index % 8));
         let mut contours = 0;
+        let mut glyph_len = 0usize;
+        let mut x_min = 0i16;
         if let Some(glyph) = glyph(glyf, &loca, index)? {
             // Any negative count is a composite's.
             contours = glyph.contours.max(-1);
@@ -296,14 +327,23 @@ fn transform_glyf(glyf: &[u8], loca: &[u8], long: bool) -> Result<(Vec<u8>, Alig
                 }
                 0 => Some([0; 4]),
                 1.. => {
-                    let (computed, overlaps) = transform_simple(&mut streams, body, contours)?;
+                    let (computed, overlaps, packed_len) = transform_simple(
+                        &mut streams,
+                        body,
+                        contours,
+                        &mut scratch_flags,
+                        &mut scratch_deltas,
+                    )?;
                     if overlaps {
                         overlap[byte] |= bit;
                     }
+                    glyph_len = packed_len;
+                    x_min = glyph.bounds[0];
                     computed
                 }
                 _ => {
-                    transform_composite(&mut streams, body)?;
+                    glyph_len = transform_composite(&mut streams, body)?;
+                    x_min = glyph.bounds[0];
                     None
                 }
             };
@@ -314,53 +354,75 @@ fn transform_glyf(glyf: &[u8], loca: &[u8], long: bool) -> Result<(Vec<u8>, Alig
             }
         }
         streams.contours.extend(contours.to_be_bytes());
+        x_minima.push(x_min);
+        rebuilt_2_len += glyph_len.next_multiple_of(2) as u64;
+        rebuilt_4_len += glyph_len.next_multiple_of(4);
+    }
+    let bound = 13 * count as u64
+        + 2 * streams.points.len() as u64
+        + streams.instructions.len() as u64
+        + 5 * streams.flags.len() as u64
+        + streams.composites.len() as u64;
+    if bound > Limits::MAX_FONT || rebuilt_2_len > bound {
+        return Err(Error::Limit("decoded font size"));
     }
     let overlaps = overlap.iter().any(|&byte| byte != 0);
-    let boxes = [box_bitmap, streams.boxes].concat();
-    let streams = [
-        streams.contours,
-        streams.points,
-        streams.flags,
-        streams.glyphs,
-        streams.composites,
-        boxes,
-        streams.instructions,
-    ];
-    let mut out = Vec::new();
-    for field in [0, overlaps.into(), glyphs, long.into()] {
+    let boxes_len = box_bitmap.len() + streams.boxes.len();
+    let long = long || rebuilt_4_len > SHORT_LOCA;
+    let total_stream_bytes = streams.contours.len()
+        + streams.points.len()
+        + streams.flags.len()
+        + streams.glyphs.len()
+        + streams.composites.len()
+        + boxes_len
+        + streams.instructions.len()
+        + if overlaps { overlap.len() } else { 0 };
+    let mut out = Vec::with_capacity(8 + 28 + total_stream_bytes);
+    for field in [0u16, overlaps.into(), glyphs, long.into()] {
         out.extend(field.to_be_bytes());
     }
-    for stream in &streams {
-        out.extend((stream.len() as u32).to_be_bytes());
+    for stream_len in [
+        streams.contours.len(),
+        streams.points.len(),
+        streams.flags.len(),
+        streams.glyphs.len(),
+        streams.composites.len(),
+        boxes_len,
+        streams.instructions.len(),
+    ] {
+        out.extend((stream_len as u32).to_be_bytes());
     }
-    out.extend(streams.concat());
+    out.extend(&streams.contours);
+    out.extend(&streams.points);
+    out.extend(&streams.flags);
+    out.extend(&streams.glyphs);
+    out.extend(&streams.composites);
+    out.extend(&box_bitmap);
+    out.extend(&streams.boxes);
+    out.extend(&streams.instructions);
     if overlaps {
-        out.extend(overlap);
+        out.extend(&overlap);
     }
-    let rebuilt = reconstruct_glyf(&out, loca_length, Limits::MAX_FONT, glyf.len(), true)?;
-    let offsets = Loca::new(&rebuilt.loca, rebuilt.long, glyphs)?;
-    let mut length = 0;
-    for index in 0..glyphs {
-        length += offsets.range(index)?.len().next_multiple_of(4);
-    }
-    let long = long || length > SHORT_LOCA;
-    out[7] = long.into();
     let aligned = Aligned {
-        length: length as u32,
+        length: rebuilt_4_len as u32,
+        rebuilt_2_len,
+        bound,
         long,
-        x_minima: rebuilt.x_mins,
+        x_minima,
     };
     Ok((out, aligned))
 }
 
 /// Adds a simple glyph of `contours` contours, which `reader` holds from
-/// their ends on, and returns the box of its points, if 16 bits hold it, and
-/// whether its overlap flag is set. O(p) for p points.
+/// their ends on, and returns `(computed_box, overlaps, rebuilt_glyph_len)`.
+/// O(p) for p points.
 fn transform_simple(
     streams: &mut Streams,
     mut reader: Reader,
     contours: i16,
-) -> Result<(Option<[i16; 4]>, bool)> {
+    flags: &mut Vec<u8>,
+    deltas: &mut Vec<[i32; 2]>,
+) -> Result<(Option<[i16; 4]>, bool, usize)> {
     let mut total = 0;
     for _ in 0..contours {
         let end = reader.u16()?.checked_add(1);
@@ -372,7 +434,7 @@ fn transform_simple(
     let total = usize::from(total);
     let instructions = reader.u16()?;
     let program = reader.bytes(instructions.into())?;
-    let mut flags = Vec::with_capacity(total);
+    flags.clear();
     while flags.len() < total {
         let flag = reader.u8()?;
         if flag & RESERVED != 0 {
@@ -385,10 +447,11 @@ fn transform_simple(
     if flags.len() > total {
         return Err(Error::Malformed("flags past the points"));
     }
-    let mut deltas = vec![[0; 2]; total];
+    deltas.clear();
+    deltas.resize(total, [0; 2]);
     let axes = [(X_SHORT, X_SAME_OR_POSITIVE), (Y_SHORT, Y_SAME_OR_POSITIVE)];
     for (axis, (short, same)) in axes.into_iter().enumerate() {
-        for (delta, flag) in deltas.iter_mut().zip(&flags) {
+        for (delta, &flag) in deltas.iter_mut().zip(flags.iter()) {
             delta[axis] = match (flag & short != 0, flag & same != 0) {
                 (true, true) => i32::from(reader.u8()?),
                 (true, false) => -i32::from(reader.u8()?),
@@ -397,9 +460,19 @@ fn transform_simple(
             };
         }
     }
+    let overlaps = flags.first().is_some_and(|flag| flag & OVERLAP_SIMPLE != 0);
     let mut at = [0; 2];
     let mut bounds = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
-    for (delta, flag) in deltas.into_iter().zip(&flags) {
+    let mut packed_flags_len = 0usize;
+    let mut packed_xy_len = 0usize;
+    let mut run_flag = 0u8;
+    let mut run_len = 0usize;
+    let flush_run = |run_len: usize| -> usize {
+        let full = run_len / 256;
+        let rem = run_len % 256;
+        full * 2 + if rem > 2 { 2 } else { rem }
+    };
+    for (idx, (&delta, &flag)) in deltas.iter().zip(flags.iter()).enumerate() {
         let on = flag & ON_CURVE != 0;
         push_triplet(&mut streams.flags, &mut streams.glyphs, delta, on);
         for axis in 0..2 {
@@ -407,30 +480,79 @@ fn transform_simple(
             bounds[axis] = bounds[axis].min(at[axis]);
             bounds[2 + axis] = bounds[2 + axis].max(at[axis]);
         }
+        let (x_bits, x_len) = match delta[0] {
+            0 => (X_SAME_OR_POSITIVE, 0),
+            -255..=255 => (
+                if delta[0] > 0 {
+                    X_SHORT | X_SAME_OR_POSITIVE
+                } else {
+                    X_SHORT
+                },
+                1,
+            ),
+            _ => (0, 2),
+        };
+        let (y_bits, y_len) = match delta[1] {
+            0 => (Y_SAME_OR_POSITIVE, 0),
+            -255..=255 => (
+                if delta[1] > 0 {
+                    Y_SHORT | Y_SAME_OR_POSITIVE
+                } else {
+                    Y_SHORT
+                },
+                1,
+            ),
+            _ => (0, 2),
+        };
+        packed_xy_len += x_len + y_len;
+        let mut pflag = (if on { ON_CURVE } else { 0 }) | x_bits | y_bits;
+        if idx == 0 && overlaps {
+            pflag |= OVERLAP_SIMPLE;
+        }
+        if run_len == 0 {
+            run_flag = pflag;
+            run_len = 1;
+        } else if pflag == run_flag {
+            run_len += 1;
+        } else {
+            packed_flags_len += flush_run(run_len);
+            run_flag = pflag;
+            run_len = 1;
+        }
+    }
+    if run_len > 0 {
+        packed_flags_len += flush_run(run_len);
     }
     push_u255(&mut streams.glyphs, instructions);
     streams.instructions.extend(program);
-    let overlaps = flags.first().is_some_and(|flag| flag & OVERLAP_SIMPLE != 0);
+    let rebuilt_len = 10
+        + 2 * (contours as usize)
+        + 2
+        + usize::from(instructions)
+        + packed_flags_len
+        + packed_xy_len;
     let bounds = bounds.map(|bound| i16::try_from(bound).ok());
     let bounds = match bounds {
         [Some(a), Some(b), Some(c), Some(d)] => Some([a, b, c, d]),
         _ => None,
     };
-    Ok((bounds, overlaps))
+    Ok((bounds, overlaps, rebuilt_len))
 }
 
-/// Adds a composite glyph, which `reader` holds from its components on.
-/// O(n) for n bytes.
-fn transform_composite(streams: &mut Streams, mut reader: Reader) -> Result<()> {
+/// Adds a composite glyph, which `reader` holds from its components on, and
+/// returns its rebuilt byte length. O(n) for n bytes.
+fn transform_composite(streams: &mut Streams, mut reader: Reader) -> Result<usize> {
     let (length, instructed) = components(reader)?;
     streams.composites.extend(reader.bytes(length)?);
+    let mut rebuilt = 10 + length;
     if instructed {
         let instructions = reader.u16()?;
         push_u255(&mut streams.glyphs, instructions);
         let program = reader.bytes(instructions.into())?;
         streams.instructions.extend(program);
+        rebuilt += 2 + usize::from(instructions);
     }
-    Ok(())
+    Ok(rebuilt)
 }
 
 /// Appends a point that lies `delta` from the last to `flags` and `glyphs`,

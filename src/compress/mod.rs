@@ -21,11 +21,13 @@ mod entropy;
 mod huffman;
 mod inflate;
 mod input;
+#[cfg(test)]
 mod matches;
 pub mod sha256;
 
 use std::fmt;
 
+pub(crate) use brotli::to_brotli_with_work;
 pub use brotli::{from_brotli, to_brotli};
 pub use checksum::{adler32, crc32};
 pub(crate) use deflate::Deflate;

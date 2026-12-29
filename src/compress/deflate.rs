@@ -165,6 +165,7 @@ fn dist_sym(dist: usize) -> usize {
 /// `at + 4` must be within the backing allocation of `ptr`.
 #[inline(always)]
 unsafe fn read_u32_unchecked(ptr: *const u8, at: usize) -> u32 {
+    // SAFETY: caller guarantees `at + 4` lies within `ptr`'s allocation.
     unsafe { ptr.add(at).cast::<u32>().read_unaligned().to_le() }
 }
 
@@ -174,6 +175,7 @@ unsafe fn read_u32_unchecked(ptr: *const u8, at: usize) -> u32 {
 /// `at + 2` must be within the backing allocation of `ptr`.
 #[inline(always)]
 unsafe fn read_u16_unchecked(ptr: *const u8, at: usize) -> u16 {
+    // SAFETY: caller guarantees `at + 2` lies within `ptr`'s allocation.
     unsafe { ptr.add(at).cast::<u16>().read_unaligned().to_le() }
 }
 
@@ -185,7 +187,9 @@ unsafe fn read_u16_unchecked(ptr: *const u8, at: usize) -> u16 {
 unsafe fn common_unchecked(a: *const u8, b: *const u8, max_len: usize) -> usize {
     let mut len = 0usize;
     while len + 8 <= max_len {
+        // SAFETY: `len + 8 <= max_len`, so both 8-byte reads lie in bounds.
         let va = unsafe { a.add(len).cast::<u64>().read_unaligned().to_le() };
+        // SAFETY: `len + 8 <= max_len`, so `b.add(len)` is valid for 8 bytes.
         let vb = unsafe { b.add(len).cast::<u64>().read_unaligned().to_le() };
         let diff = va ^ vb;
         if diff != 0 {
@@ -193,6 +197,7 @@ unsafe fn common_unchecked(a: *const u8, b: *const u8, max_len: usize) -> usize 
         }
         len += 8;
     }
+    // SAFETY: `len < max_len`, so both byte reads lie in bounds.
     while len < max_len && unsafe { *a.add(len) == *b.add(len) } {
         len += 1;
     }
@@ -253,7 +258,7 @@ impl Deflate {
     }
 
     /// Compresses `data` as a zlib stream directly onto `out`, returning the
-    /// number of Huffman-coded DEFLATE blocks emitted (for [`Limits::work`]).
+    /// number of Huffman-coded DEFLATE blocks emitted (for [`super::Limits::work`]).
     /// O(n) for n bytes.
     pub(crate) fn compress_zlib_into(&mut self, data: &[u8], out: &mut Vec<u8>) -> u64 {
         let mut bw = BitWriter::new(out);
@@ -538,6 +543,7 @@ impl Deflate {
             let h3 = hash3(cur4, hash3_shift);
             // SAFETY: `hash3` masks into `self.head3.len()`.
             let prev3 = unsafe { *self.head3.get_unchecked(h3) };
+            // SAFETY: `hash3` masks into `self.head3.len()`.
             unsafe { *self.head3.get_unchecked_mut(h3) = epoch_at };
             if prev3 >= base {
                 let d3 = (epoch_at - prev3) as usize;
@@ -556,6 +562,7 @@ impl Deflate {
         let h4 = hash4(cur4, hash4_shift);
         // SAFETY: `hash4` masks into `self.head4.len()`.
         let prev_epoch = unsafe { *self.head4.get_unchecked(h4) };
+        // SAFETY: `hash4` masks into `self.head4.len()`.
         unsafe { *self.head4.get_unchecked_mut(h4) = epoch_at };
         let first_delta = epoch_at.wrapping_sub(prev_epoch) as usize;
         // SAFETY: `at & win_mask < self.prev4.len()`.
@@ -584,6 +591,7 @@ impl Deflate {
             let cand = at - dist;
             // SAFETY: `cand < at` and `cand + max_len <= data.len()`.
             if unsafe { read_u32_unchecked(ptr, cand) } == cur4 {
+                // SAFETY: `cand + max_len <= data.len()` and `at + max_len <= data.len()`.
                 let len = 4 + unsafe {
                     common_unchecked(ptr.add(cand + 4), ptr.add(at + 4), max_len - 4)
                 };
@@ -593,6 +601,7 @@ impl Deflate {
                     if best_len >= NICE_LEN || best_len == max_len {
                         return (best_len, best_dist);
                     }
+                    // SAFETY: `cand & win_mask < self.prev4.len()`.
                     let step = unsafe { usize::from(*prev4.add(cand & win_mask)) };
                     if step == 0 || dist + step > max_dist {
                         return (best_len, best_dist);
@@ -605,6 +614,7 @@ impl Deflate {
                     break;
                 }
             }
+            // SAFETY: `cand & win_mask < self.prev4.len()`.
             let step = unsafe { usize::from(*prev4.add(cand & win_mask)) };
             if step == 0 || dist + step > max_dist {
                 return (best_len, best_dist);
@@ -632,8 +642,10 @@ impl Deflate {
             let cand = at - dist;
             // SAFETY: `cand + check_off + 2 <= cand + max_len <= data.len()`.
             if unsafe { read_u16_unchecked(ptr, cand + check_off) } == check_u16
+                // SAFETY: `cand + 4 <= cand + max_len <= data.len()`.
                 && unsafe { read_u32_unchecked(ptr, cand) } == cur4
             {
+                // SAFETY: `cand + max_len <= data.len()` and `at + max_len <= data.len()`.
                 let len = 4 + unsafe {
                     common_unchecked(ptr.add(cand + 4), ptr.add(at + 4), max_len - 4)
                 };
@@ -646,12 +658,14 @@ impl Deflate {
                         break;
                     }
                     check_off = best_len - 1;
+                    // SAFETY: `at + check_off + 2 <= at + max_len <= data.len()`.
                     check_u16 = unsafe { read_u16_unchecked(ptr, at + check_off) };
                     if best_len >= 16 && remaining > 4 {
                         remaining = 4;
                     }
                 }
             }
+            // SAFETY: `cand & win_mask < self.prev4.len()`.
             let step = unsafe { usize::from(*prev4.add(cand & win_mask)) };
             if step == 0 || dist + step > max_dist {
                 break;
@@ -896,8 +910,9 @@ fn emit_block(
         } else {
             let length = ((tok >> 16) & 0xff) as usize + 3;
             let dist = (tok & 0x7fff) as usize + 1;
-            // SAFETY: `length <= 258` and `END + 1 + lsym < lit_packed.len()`.
+            // SAFETY: `length <= 258` lies within `LENGTH_SYM`.
             let lsym = unsafe { usize::from(*LENGTH_SYM.get_unchecked(length)) };
+            // SAFETY: `END + 1 + lsym < lit_packed.len()`.
             let lp = unsafe { *lit_packed.get_unchecked(END + 1 + lsym) };
             let lbits = lp >> 16;
             let lextra = (length - usize::from(LENGTH_BASE[lsym])) as u64;
@@ -945,6 +960,7 @@ fn emit_block(
     // SAFETY: `dst` stayed within `bw.bytes.as_ptr()..bw.bytes.as_ptr().add(cap)`.
     let new_len = unsafe { dst.offset_from(bw.bytes.as_ptr()) as usize };
     debug_assert!(new_len <= bw.bytes.capacity());
+    // SAFETY: every byte up to `new_len` was written above and `new_len <= capacity`.
     unsafe { bw.bytes.set_len(new_len) };
     bw.buffer = buf;
     bw.count = bits;

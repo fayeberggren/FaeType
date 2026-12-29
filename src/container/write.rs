@@ -95,8 +95,9 @@ fn checksum_avx2(table: &[u8]) -> u32 {
     let mut s0 = _mm256_setzero_si256();
     let mut s1 = _mm256_setzero_si256();
     for [a, b] in pairs {
-        // SAFETY: each element is a `[u8; 32]`.
+        // SAFETY: `a` and `b` are `[u8; 32]`.
         let va = unsafe { _mm256_loadu_si256(a.as_ptr().cast()) };
+        // SAFETY: `b` is a `[u8; 32]`.
         let vb = unsafe { _mm256_loadu_si256(b.as_ptr().cast()) };
         s0 = _mm256_add_epi32(s0, _mm256_shuffle_epi8(va, bswap));
         s1 = _mm256_add_epi32(s1, _mm256_shuffle_epi8(vb, bswap));
@@ -168,8 +169,9 @@ pub(super) fn write_in_order<'a>(
     // Each table's checksum and offset, by its place in memory (which finds
     // those a collection's faces share without reading them) and by
     // `(tag, len, checksum)` to avoid hashing every byte.
+    type ContentMap<'a> = HashMap<(Tag, usize, u32), Vec<(&'a [u8], u32)>>;
     let mut places: HashMap<(Tag, *const [u8]), [u32; 2]> = HashMap::new();
-    let mut contents: HashMap<(Tag, usize, u32), Vec<(&'a [u8], u32)>> = HashMap::new();
+    let mut contents: ContentMap<'a> = HashMap::new();
     for (tag, table) in tables {
         places.entry((tag, &raw const *table)).or_insert_with(|| {
             read += table.len();

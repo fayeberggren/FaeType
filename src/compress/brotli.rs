@@ -9,6 +9,7 @@ mod dictionary;
 mod encode;
 mod reader;
 pub use encode::to_brotli;
+pub(crate) use encode::to_brotli_with_work;
 #[cfg(test)]
 mod tests;
 

@@ -6,7 +6,8 @@
 //! each entry of the root whose codes are longer, a table indexed by the bits
 //! after those. What the entries hold is up to each decoder ([`Entry`]).
 
-use super::bits::Writer;
+#[cfg(test)]
+use super::bits::BitWriter;
 
 /// The longest code either format allows.
 pub(super) const MAX_LENGTH: usize = 15;
@@ -187,56 +188,6 @@ impl<const N: usize> Lists<N> {
     }
 }
 
-/// Lengths of at most `limit` bits for the codes of symbols that occur
-/// `counts` times, 0 for those that do not, such that all symbols together
-/// take the fewest bits: the package-merge algorithm (L. Larmore and
-/// D. Hirschberg, "A fast algorithm for optimal length-limited Huffman
-/// codes", 1990). A single symbol gets the length 1. `limit` bits must
-/// tell the symbols that occur apart. O(s log s + s × limit) for s symbols.
-pub(super) fn code_lengths(counts: &[u32], limit: usize) -> Vec<u8> {
-    let mut lengths = vec![0; counts.len()];
-    let mut symbols: Vec<usize> = (0..counts.len()).filter(|&s| counts[s] > 0).collect();
-    symbols.sort_by_key(|&symbol| counts[symbol]);
-    if let [only] = symbols[..] {
-        lengths[only] = 1;
-        return lengths;
-    }
-    debug_assert!(symbols.len() <= 1 << limit);
-    // The items of each length, lightest first, as whether each is a symbol:
-    // the symbols merged with the pairs of the length after it.
-    let mut levels: Vec<Vec<bool>> = Vec::with_capacity(limit);
-    let mut pairs: Vec<u64> = Vec::new();
-    for _ in 0..limit {
-        let mut weights = Vec::with_capacity(symbols.len() + pairs.len());
-        let mut level = Vec::with_capacity(symbols.len() + pairs.len());
-        let mut leaves = symbols.iter().map(|&s| u64::from(counts[s])).peekable();
-        let mut packages = pairs.iter().copied().peekable();
-        loop {
-            let leaf = match (leaves.peek(), packages.peek()) {
-                (Some(leaf), Some(package)) => leaf <= package,
-                (Some(_), None) => true,
-                (None, Some(_)) => false,
-                (None, None) => break,
-            };
-            level.push(leaf);
-            weights.extend(if leaf { leaves.next() } else { packages.next() });
-        }
-        pairs = weights.chunks_exact(2).map(|w| w[0] + w[1]).collect();
-        levels.push(level);
-    }
-    // The 2 s − 2 lightest items of length 1; each pair among them takes two
-    // items of the next length, and each symbol among them one bit more.
-    let mut taken = (2 * symbols.len()).saturating_sub(2);
-    for level in levels.iter().rev() {
-        let leaves = level[..taken].iter().filter(|&&leaf| leaf).count();
-        for &symbol in &symbols[..leaves] {
-            lengths[symbol] += 1;
-        }
-        taken = 2 * (taken - leaves);
-    }
-    lengths
-}
-
 /// Largest alphabet supported by [`fast_code_lengths`]: Brotli's 704 commands.
 pub(super) const MAX_ALPHABET: usize = 704;
 
@@ -312,8 +263,8 @@ pub(super) fn fast_code_lengths(counts: &[u32], limit: usize, out: &mut [u8]) {
         // Restore exact Kraft sum == 1 << limit after clamping depths > limit.
         let full = 1u64 << limit;
         let mut kraft = 0u64;
-        for d in 1..=limit {
-            kraft += u64::from(bl_count[d]) << (limit - d);
+        for (d, &count) in bl_count.iter().enumerate().take(limit + 1).skip(1) {
+            kraft += u64::from(count) << (limit - d);
         }
         while kraft > full {
             let mut d = limit - 1;
@@ -337,9 +288,8 @@ pub(super) fn fast_code_lengths(counts: &[u32], limit: usize, out: &mut [u8]) {
     }
     // Assign shorter lengths to higher-frequency symbols.
     let mut idx = n;
-    for len in 1..=limit {
-        let count = bl_count[len] as usize;
-        for _ in 0..count {
+    for (len, &count) in bl_count.iter().enumerate().take(limit + 1).skip(1) {
+        for _ in 0..count as usize {
             idx -= 1;
             out[usize::from(leaves[idx].1)] = len as u8;
         }
@@ -369,30 +319,6 @@ pub(super) fn canonical_codes(lengths: &[u8], codes: &mut [u16]) {
         } else {
             *out = 0;
         }
-    }
-}
-
-/// A prefix code to write with: each symbol's code, its most significant
-/// bit lowest, and length.
-#[derive(Debug)]
-pub(super) struct Code {
-    pub(super) lengths: Vec<u8>,
-    codes: Vec<u16>,
-}
-
-impl Code {
-    /// The code of these lengths, RFC 1951's canonical one ([`Lists::build`]).
-    /// O(s) for s symbols.
-    pub(super) fn new(lengths: Vec<u8>) -> Self {
-        let mut codes = vec![0; lengths.len()];
-        canonical_codes(&lengths, &mut codes);
-        Code { lengths, codes }
-    }
-
-    /// Writes `symbol`. O(1).
-    #[inline]
-    pub(super) fn write(&self, out: &mut Writer, symbol: usize) {
-        out.bits(self.codes[symbol].into(), self.lengths[symbol].into());
     }
 }
 
@@ -512,14 +438,17 @@ mod tests {
                 let at = next(symbols);
                 lengths[at] = 0;
             }
-            let code = Code::new(lengths.clone());
+            let mut codes = vec![0u16; lengths.len()];
+            canonical_codes(&lengths, &mut codes);
             for root in 4..=11 {
                 let (fill, table) = table(&lengths, root).unwrap();
                 assert_eq!(fill == Fill::Complete, left_out == 0);
                 for (symbol, &length) in lengths.iter().enumerate().filter(|(_, l)| **l > 0) {
-                    let mut out = Writer::default();
-                    code.write(&mut out, symbol);
-                    let bits = out.align().iter().rev();
+                    let mut bytes = Vec::new();
+                    let mut out = BitWriter::new(&mut bytes);
+                    out.bits(codes[symbol].into(), length.into());
+                    out.align();
+                    let bits = bytes.iter().rev();
                     let bits = bits.fold(0, |bits, &byte| bits << 8 | u64::from(byte));
                     for after in [0, u64::MAX] {
                         let bits = bits | after << length;
@@ -582,8 +511,10 @@ mod tests {
             [5, 5, 5, 5, 1000],
         ] {
             for limit in 3..=5 {
-                let lengths = code_lengths(&counts, limit);
+                let mut lengths = vec![0u8; counts.len()];
+                fast_code_lengths(&counts, limit, &mut lengths);
                 let expected = fewest(&counts, limit, &mut Vec::new());
+                assert!(lengths.iter().all(|&l| usize::from(l) <= limit));
                 assert_eq!(bits(&counts, &lengths), expected, "{counts:?} {limit}");
                 assert_eq!(table(&lengths, 5).unwrap().0, Fill::Complete);
             }
@@ -593,15 +524,9 @@ mod tests {
         for i in 1..18 {
             counts.push(counts[i] + counts[i + 1]);
         }
-        let lengths = code_lengths(&counts, 15);
-        assert_eq!(lengths.iter().max(), Some(&15));
-        assert_eq!(table(&lengths, 10).unwrap().0, Fill::Complete);
-        assert_eq!(code_lengths(&[0, 0, 9], 15), [0, 0, 1]);
-        assert_eq!(code_lengths(&[0, 0], 15), [0, 0]);
-        // `fast_code_lengths` produces complete, valid codes within `limit`.
         let mut fast = vec![0u8; counts.len()];
         fast_code_lengths(&counts, 15, &mut fast);
-        assert!(fast.iter().all(|&l| l <= 15));
+        assert_eq!(fast.iter().max(), Some(&15));
         assert_eq!(table(&fast, 10).unwrap().0, Fill::Complete);
         let mut single = [0u8; 3];
         fast_code_lengths(&[0, 0, 9], 15, &mut single);

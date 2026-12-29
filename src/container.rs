@@ -167,16 +167,6 @@ pub fn unpack(data: &[u8]) -> Result<Cow<'_, [u8]>> {
     })
 }
 
-/// The WOFF or WOFF2 file `file` that an encoder made, once it unpacks: a font
-/// that shrank so far that [`Limits::font`] refuses the file is an error.
-/// O(n) for n bytes of the font.
-fn unpackable(file: Vec<u8>) -> Result<Vec<u8>> {
-    match unpack(&file).map(drop) {
-        Err(Error::Limit(_)) => Err(Error::Limit("what readers decode of so small a file")),
-        unpacked => unpacked.map(|()| file),
-    }
-}
-
 /// A table of a decoded WOFF or WOFF2 face: its tag, its length, and its
 /// data when it was decoded.
 #[derive(Debug)]
