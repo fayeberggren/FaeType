@@ -47,6 +47,11 @@ pub(super) fn fits([left, top, right, bottom]: [i32; 4]) -> bool {
     w.saturating_mul(h) <= MAX_PIXELS
 }
 
+/// 32-byte aligned stack buffer for [`draw_avx2`] so zeroing and
+/// [`resolve_16`] never split 64-byte cache lines.
+#[repr(align(32))]
+struct AlignedCells([MaybeUninit<i16>; STACK_CELLS]);
+
 /// Draws a small unmarked `NonZero` shape whose `view == shape.bounds` into
 /// tightly packed `out` (`width == stride`), returning whether 16-bit sums are
 /// guaranteed sufficient (`most <= SURE * ONE`). Bit-identical to
@@ -70,9 +75,10 @@ pub(super) unsafe fn draw_avx2(
     let pixels = width * height;
     let clear = (pixels + PAST).next_multiple_of(16);
 
-    let mut raw = [MaybeUninit::<i16>::uninit(); STACK_CELLS];
-    let ptr = raw.as_mut_ptr().cast::<i16>();
-    // SAFETY: `clear <= STACK_CELLS` because `pixels <= MAX_PIXELS`.
+    let mut raw = AlignedCells([MaybeUninit::<i16>::uninit(); STACK_CELLS]);
+    let ptr = raw.0.as_mut_ptr().cast::<i16>();
+    // SAFETY: `raw` is 32-byte aligned and `clear` is a multiple of 16 `i16`s
+    // (32 bytes) with `clear <= STACK_CELLS`.
     unsafe { std::ptr::write_bytes(ptr, 0, clear) };
     // SAFETY: `0..clear` was just zero-initialized.
     let image = unsafe { std::slice::from_raw_parts_mut(ptr, clear) };
@@ -177,9 +183,14 @@ unsafe fn resolve_16(src: *const i16, pixels: usize, dst: *mut u8) -> u16 {
                     .write_unaligned(tmp.as_ptr().add(i).cast::<u32>().read_unaligned());
                 i += 4;
             }
-            while i < rem {
+            if rem - i >= 2 {
+                out.add(i)
+                    .cast::<u16>()
+                    .write_unaligned(tmp.as_ptr().add(i).cast::<u16>().read_unaligned());
+                i += 2;
+            }
+            if i < rem {
                 *out.add(i) = tmp[i];
-                i += 1;
             }
         }
     }

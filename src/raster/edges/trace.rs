@@ -30,6 +30,7 @@ pub(super) fn empty_for<T>(list: &mut Vec<T>, count: usize) {
 /// memory of the curves that they are made of ([`super::form::Form`]). Those of a
 /// curve, a cubic, are the x and the y of its start, its two control points, and
 /// its end.
+#[repr(align(32))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Eight(pub [[f32; 8]; 8]);
 
