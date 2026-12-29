@@ -534,11 +534,14 @@ impl Job<'_> {
     /// flags them (C5). A run that is learnt from notes it instead, unless the
     /// advance can still change by more than a sum.
     pub(super) fn add_sum(&mut self, place: Place, sum: i16) {
-        let record = &self.row[place];
-        let stays = !record.is_mark() && record.hidden == 0 && self.keeps_sums();
-        if let Some(notes) = self.row.notes.as_mut().filter(|_| stays) {
-            notes.add(place, sum);
-            return;
+        if self.row.notes.is_some() {
+            let record = &self.row[place];
+            if !record.is_mark() && record.hidden == 0 && self.keeps_sums() {
+                if let Some(notes) = &mut self.row.notes {
+                    notes.add(place, sum);
+                }
+                return;
+            }
         }
         let glyph = &mut self.placed[place];
         glyph.x_advance = glyph.x_advance.wrapping_add(sum.into());

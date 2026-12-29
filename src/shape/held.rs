@@ -365,14 +365,13 @@ pub(super) fn learn(job: &mut Job, view: &View, place: Place, tried: &Tried) {
         return;
     }
     let record = job.row[place];
-    let keeps_sums = job.keeps_sums();
-    let Some(held) = &mut job.held else {
-        return;
-    };
     let entry = &job.recipe.entries[usize::from(job.entry)];
     // A lookup takes nothing from the pairs behind it only if it is plain, and
     // a join would replace the advance (P4, P6).
-    let adds = entry.plain && entry.switches == 0 && keeps_sums;
+    let adds = tried.matched && entry.plain && entry.switches == 0 && job.keeps_sums();
+    let Some(held) = &mut job.held else {
+        return;
+    };
     // Without classes of the font flags pass over a glyph for what the run did to
     // it.
     let varies = view.flags != 0 && !job.gdef.has_glyph_classes();
