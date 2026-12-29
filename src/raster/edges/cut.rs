@@ -1,7 +1,7 @@
 //! Takes a figure to the pixels of a picture, of which it may reach far past, and
 //! leaves of it what the picture needs.
 
-use super::form::{Form, extent};
+use super::form::{Form, MAX_RAW, extent};
 use super::lanes::Lanes;
 use super::parts::ALL;
 use super::trace::{Pen, Point, Trace};
@@ -91,7 +91,11 @@ impl Shape {
         });
         let spans = [[x[0], x[1]], [y[0], y[1]]];
         // What is no number is neither near nor beside it.
-        if x[2] <= EXACT && y[2] <= EXACT && around.holds(spans) {
+        if from.iter().all(|v| v.abs() <= f64::from(MAX_RAW))
+            && x[2] <= EXACT
+            && y[2] <= EXACT
+            && around.holds(spans)
+        {
             trace.contours(commands.iter().copied());
             if find {
                 trace.find();
@@ -185,7 +189,10 @@ pub(crate) fn fits_direct(from: [f64; 4], to: &[f64; 6], area: [f64; 4]) -> bool
     };
     let (x, y) = (span(0), span(1));
     let spans = [[x[0], x[1]], [y[0], y[1]]];
-    x[2] <= EXACT && y[2] <= EXACT && around.holds(spans)
+    from.iter().all(|v| v.abs() <= f64::from(MAX_RAW))
+        && x[2] <= EXACT
+        && y[2] <= EXACT
+        && around.holds(spans)
 }
 
 /// Between what x and what y something lies.
@@ -491,5 +498,18 @@ mod tests {
             Around { area: AREA }.draw(&commands, &AS_IT_IS, &mut trace);
             assert!(trace.eights().len() < 64, "{far}: {}", trace.eights().len());
         }
+    }
+
+    #[test]
+    fn huge_raw_coordinates_with_tiny_scale_do_not_panic() {
+        let commands = [
+            Command::Move([-1.8e38, 0.0]),
+            Command::Cubic([0.0, 0.0], [0.0, 0.0], [1.8e38, 0.0]),
+            Command::Close,
+        ];
+        drawn(&commands, Some(&[1e-35, 0.0, 0.0, 1e-35, 0.0, 0.0]));
+        let (mut trace, mut form) = (Trace::default(), Form::default());
+        trace.set(commands.iter().copied());
+        assert!(!form.make(&mut trace, &[1e-35, 0.0, 0.0, 1e-35, 0.0, 0.0], usize::MAX));
     }
 }

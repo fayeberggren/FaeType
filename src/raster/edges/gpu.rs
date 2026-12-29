@@ -261,9 +261,9 @@ pub struct RasterBatch {
 /// Eight pieces as the kernels read them. O(1).
 #[inline(always)]
 pub(super) fn block<L: Lanes>(l: L, placed: &Placed<L>) -> Block {
-    let [a, b, c, d, e, f, g, h] = map(placed.p, |v| v.array().map(|word| word as u32));
+    let [a, b, c, d, e, f, g, h] = map(placed.p, |v| map(v.array(), |word| word as u32));
     let own = placed.part.up::<3>() | placed.notes.0 & l.wholes(LEVEL);
-    [a, b, c, d, e, f, g, h, own.array().map(|word| word as u32)]
+    [a, b, c, d, e, f, g, h, map(own.array(), |word| word as u32)]
 }
 
 /// The most pixels of a box, in as many of its columns and rows, that those pieces of a

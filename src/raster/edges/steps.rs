@@ -443,7 +443,7 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
         l.eval_from_ends([from, to], [a, m, b], sag, one - (lower + lower))
     }
 
-    /// Draws eight waiting steps, each of its own piece.
+    /// Draws eight waiting steps, each of its own piece. O(1).
     #[inline(always)]
     fn batch<const FLAT: bool>(
         &self,
@@ -461,7 +461,7 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
         self.emit::<FLAT, false>(p, line, s, page, marks, parts);
     }
 
-    /// Emits eight evaluated steps into `page` and (when `MARK`) `marks`.
+    /// Emits eight evaluated steps into `page` and (when `MARK`) `marks`. O(1).
     #[inline(always)]
     fn emit<const FLAT: bool, const CONTIGUOUS: bool>(
         &self,
@@ -508,9 +508,10 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
         let mut two = s.flat();
         let passes = s.over.above(zero).signs();
         if CONTIGUOUS && !straddles && row.equal(l.wholes(row.array()[0])).signs() == 255 {
-            let base = places.array()[0] as u32 as usize;
+            let raw_base = places.array()[0];
+            let base = raw_base as usize;
             let w = (page.view[2] - page.view[0]) as usize;
-            if base + 9 <= page.image.len() {
+            if raw_base >= 0 && base <= page.image.len().saturating_sub(9) {
                 if passes != 0 {
                     let mut second = s.flat_second();
                     two = [two[0] - second[0], two[1] - second[1]];
@@ -522,7 +523,7 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
                         let at = [(next + one).array(), column.array()];
                         page.change(at, [a.array(), b.array(), [0; 8]], third);
                     }
-                    if base + w + 9 <= page.image.len() {
+                    if w <= page.image.len().saturating_sub(9) - base {
                         l.change_row(page.image, base + w, second);
                     } else {
                         l.change_some(page.image, places + self.width, second, passes);
@@ -736,11 +737,16 @@ fn upright(
         return;
     }
     let share = (column + 1) * ONE - x;
-    let [first, next] = [column, column + 1].map(|v| (v.min(right) - left) as usize);
+    let first = (column.min(right) - left) as usize;
+    let next = ((column + 1).min(right) - left) as usize;
     let changes = |long: i32| {
         let begun = (share * long + ONE / 2) >> 10;
-        let both = [begun, long - begun];
-        both.map(|v| if turned { -v } else { v } as i16)
+        let other = long - begun;
+        if turned {
+            [(-begun) as i16, (-other) as i16]
+        } else {
+            [begun as i16, other as i16]
+        }
     };
     let (row, last) = (from >> 10, (to - 1) >> 10);
     let place = (row - top) * (right - left);

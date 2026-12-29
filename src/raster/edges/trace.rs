@@ -3,7 +3,7 @@
 
 use super::at_level;
 use super::form::{Extent, Halves, Pack};
-use super::lanes::{Floats, Lanes, VertFloats};
+use super::lanes::{self, Floats, Lanes, VertFloats, Vertical};
 use super::parts::{Boxes, Parts};
 use crate::outline::{CffSink, Command, Sink};
 use crate::simd::Kernel;
@@ -45,6 +45,8 @@ pub struct Trace {
     pub(super) parts: Parts,
     /// How far they reach, if that is known.
     pub(super) extent: Option<Extent>,
+    /// Largest magnitude of any raw point before quadratic elevation.
+    raw_max: f32,
     /// The last curves, up to 32 that aren't in `eights` yet:
     /// `[ax, ay, bx, by, cx, cy, ex, ey]` with a share s, for control points
     /// a + s (b − a) and e − s (e − c).
@@ -63,21 +65,30 @@ pub struct Trace {
 
 impl Eight {
     #[inline(always)]
-    fn of<L: Lanes>(l: L, rows: &[[f32; 8]; 8], shares: &[f32; 8]) -> Eight {
-        let [ax, ay, bx, by, cx, cy, ex, ey] = l.columns(rows.each_ref());
+    fn of<L: Lanes>(
+        l: L,
+        rows: &[[f32; 8]; 8],
+        shares: &[f32; 8],
+        abs_mask: L::F,
+    ) -> (Eight, L::F) {
+        let [ax, ay, bx, by, cx, cy, ex, ey] = l.columns(lanes::make(|i| &rows[i]));
         let share = l.load(shares);
         let b = [ax + share * (bx - ax), ay + share * (by - ay)];
         let c = [ex - share * (ex - cx), ey - share * (ey - cy)];
-        Eight([
-            ax.array(),
-            ay.array(),
-            b[0].array(),
-            b[1].array(),
-            c[0].array(),
-            c[1].array(),
-            ex.array(),
-            ey.array(),
-        ])
+        let mag = (bx & abs_mask).max(by & abs_mask);
+        (
+            Eight([
+                ax.array(),
+                ay.array(),
+                b[0].array(),
+                b[1].array(),
+                c[0].array(),
+                c[1].array(),
+                ex.array(),
+                ey.array(),
+            ]),
+            mag,
+        )
     }
 
     /// The points of its curves.
@@ -173,6 +184,8 @@ impl Trace {
         } = self;
         let mut pack = Pack::new(&mut halves.pack);
         let (half, third) = (l.all(0.5), l.all(1.0 / 3.0));
+        let abs_mask = l.all(f32::from_bits(0x7fff_ffff));
+        let mut max_raw = l.all(0.0);
         let (mut first, mut start, mut commands) = (0, 0, 0);
         for &end in ends {
             if end > first {
@@ -208,6 +221,13 @@ impl Trace {
                     ((f1 & 0x0101_0101_0101_0101).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8;
                 let some = 0xff >> 8_usize.saturating_sub(end - at);
                 commands += (some & (!on | then)).count_ones() as usize;
+                let mag = (own[0] & abs_mask).max(own[1] & abs_mask);
+                let mag = if some == 0xff {
+                    mag
+                } else {
+                    l.all(0.0).or(mag, l.same(l.lanes(some)))
+                };
+                max_raw = max_raw.max(mag);
                 let (on_own, on_after) = (l.same(l.lanes(on)), l.same(l.lanes(then)));
                 let share = (third + third).or(third, on_own);
                 let ex = ((own[0] + after[0]) * half).or(after[0], on_after);
@@ -235,10 +255,12 @@ impl Trace {
         }
         // The last eight is filled with curves of no extent.
         pack.rest_at_start(l, eights);
+        self.raw_max = max_raw.array().into_iter().fold(self.raw_max, f32::max);
         (start, commands)
     }
 
     /// Finds how far its contours' curves reach and which may lie over one another.
+    /// O(c + n²) for c curves and n contours, up to 64 of them (or O(c) past that).
     #[inline(always)]
     pub(super) fn number<L: Lanes>(&mut self, l: L, cubics: bool) {
         if let Some(extent) = self.extent {
@@ -289,9 +311,14 @@ impl Trace {
         let rows = self.rows[..count].as_chunks().0.iter();
         let waiting = rows.zip(self.shares[..count].as_chunks().0);
         at_level!(Kernel::chosen(), l => {
+            let abs_mask = l.all(f32::from_bits(0x7fff_ffff));
+            let mut max_raw = l.all(0.0);
             for (rows, shares) in waiting {
-                self.eights.push(Eight::of(l, rows, shares));
+                let (eight, mag) = Eight::of(l, rows, shares, abs_mask);
+                self.eights.push(eight);
+                max_raw = max_raw.max(mag);
             }
+            self.raw_max = max_raw.array().into_iter().fold(self.raw_max, f32::max);
         });
     }
 
@@ -308,6 +335,7 @@ impl Trace {
         self.contours.clear();
         self.parts.clear();
         self.extent = None;
+        self.raw_max = 0.0;
         self.count = 0;
         self.commands = 0;
         self.has_cubic = false;
@@ -355,6 +383,12 @@ impl Trace {
     /// each. O(1).
     pub fn work(&self) -> u32 {
         self.parts.work
+    }
+
+    /// Control-point bounds in font units if non-empty and all raw and elevated
+    /// coordinates are finite and within `limit`. O(1).
+    pub(crate) fn bounds_within(&self, limit: f32) -> Option<[f64; 4]> {
+        bounds_within(self.extent, self.raw_max, limit)
     }
 
     /// Whether its curves' parts have numbers.
@@ -488,6 +522,21 @@ impl CffSink for Pen<'_> {
     }
 }
 
+/// Returns `extent` bounds when finite and both elevated control points and
+/// raw pre-elevation points lie within `±limit`. O(1).
+fn bounds_within(extent: Option<Extent>, raw_max: f32, limit: f32) -> Option<[f64; 4]> {
+    let extent = extent.filter(|e| e.whole)?;
+    if !raw_max.is_finite() || raw_max > limit {
+        return None;
+    }
+    let all = extent.all();
+    if all.iter().all(|v| v.abs() <= limit) {
+        Some(all.map(f64::from))
+    } else {
+        None
+    }
+}
+
 /// A traced, numbered outline saved in a [`TraceArena`] for reuse across
 /// transforms without re-decoding or re-numbering.
 #[derive(Clone, Debug)]
@@ -496,20 +545,15 @@ pub(crate) struct SavedTrace {
     numbers: Range<usize>,
     boxes: Range<usize>,
     extent: Option<Extent>,
+    raw_max: f32,
     pub(crate) commands: usize,
 }
 
 impl SavedTrace {
-    /// Control-point bounds in font units if non-empty and all coordinates are
-    /// finite and within `limit`. O(1).
+    /// Control-point bounds in font units if non-empty and all raw and elevated
+    /// coordinates are finite and within `limit`. O(1).
     pub(crate) fn bounds_within(&self, limit: f32) -> Option<[f64; 4]> {
-        let extent = self.extent.filter(|e| e.whole)?;
-        let all = extent.all();
-        if all.iter().all(|v| v.abs() <= limit) {
-            Some(all.map(f64::from))
-        } else {
-            None
-        }
+        bounds_within(self.extent, self.raw_max, limit)
     }
 }
 
@@ -538,6 +582,7 @@ impl TraceArena {
             numbers: n0..self.numbers.len(),
             boxes: b0..self.boxes.len(),
             extent: trace.extent,
+            raw_max: trace.raw_max,
             commands: trace.commands,
         }
     }
@@ -550,6 +595,7 @@ impl TraceArena {
             .eights
             .extend_from_slice(&self.eights[saved.eights.clone()]);
         trace.extent = saved.extent;
+        trace.raw_max = saved.raw_max;
         trace.parts.numbers.clear();
         trace.parts.boxes.clear();
         if !saved.numbers.is_empty() {
@@ -638,5 +684,36 @@ mod tests {
             }
             assert_eq!(trace.parts.numbers, one_by_one.parts.numbers);
         }
+    }
+
+    #[test]
+    fn bounds_within_catches_out_of_limit_quadratic_off_curve_point() {
+        let mut points = vec![
+            [65_535.0, 0.0],
+            [-70_000.0, 0.0],
+            [65_535.0, 0.0],
+            [0.0; 2],
+            [0.0; 2],
+            [0.0; 2],
+            [0.0; 2],
+            [0.0; 2],
+            [0.0; 2],
+            [0.0; 2],
+            [0.0; 2],
+        ];
+        let mut flags = vec![1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut trace = Trace::default();
+        trace.quads(&mut points, &mut flags, &[3]);
+        assert!(trace.bounds_within(65_535.0).is_none());
+        let mut arena = TraceArena::default();
+        let saved = arena.save(&trace);
+        assert!(saved.bounds_within(65_535.0).is_none());
+
+        let mut pen_trace = Trace::default();
+        let mut pen = pen_trace.pen();
+        pen.move_to(65_535.0, 0.0);
+        pen.quad_to(-70_000.0, 0.0, 65_535.0, 0.0);
+        pen.finish();
+        assert!(pen_trace.bounds_within(65_535.0).is_none());
     }
 }

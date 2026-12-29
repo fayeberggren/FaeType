@@ -236,7 +236,7 @@ impl Parts {
             || {
                 // The runs' boxes in eights, and their numbers.
                 let one = l.wholes(1);
-                let mut boxes = [Boxes(NOWHERE.map(|v| [v; 8])); RUNS / 8];
+                let mut boxes = [Boxes(lanes::map(NOWHERE, |v| [v; 8])); RUNS / 8];
                 let mut numbers = [0; RUNS];
                 let (mut count, mut last) = (0, 0);
                 for (i, &number) in self.numbers.iter().enumerate() {
@@ -259,22 +259,29 @@ impl Parts {
                     }
                 }
                 // A box turned: each of its ends is one of either side's.
-                let [xx, xy, yx, yy] = ways.map(|way| l.all(way));
+                let [xx, xy, yx, yy] = lanes::map(ways, |way| l.all(way));
                 let end =
                     |way: L::F, a: L::F, b: L::F| ((way * a).min(way * b), (way * a).max(way * b));
                 for Boxes(sides) in &mut boxes[..count.div_ceil(8)] {
-                    let [left, top, right, bottom] = sides.each_ref().map(|v| l.load(v));
+                    let [left, top, right, bottom] = lanes::make(|k| l.load(&sides[k]));
                     let ((x0, x1), (x2, x3)) = (end(xx, left, right), end(yx, top, bottom));
                     let ((y0, y1), (y2, y3)) = (end(xy, left, right), end(yy, top, bottom));
-                    *sides = [x0 + x2, y0 + y2, x1 + x3, y1 + y3].map(|v| v.array());
+                    *sides = [
+                        (x0 + x2).array(),
+                        (y0 + y2).array(),
+                        (x1 + x3).array(),
+                        (y1 + y3).array(),
+                    ];
                 }
-                let [mut left, mut top, mut right, mut bottom] = NOWHERE.map(|v| l.all(v));
+                let [mut left, mut top, mut right, mut bottom] = lanes::map(NOWHERE, |v| l.all(v));
                 let margin = l.all(margin);
                 for i in 0..count {
-                    let own = boxes[i / 8].0.each_ref().map(|v| l.all(v[i % 8]));
+                    let src = &boxes[i / 8].0;
+                    let lane = i % 8;
+                    let own: [_; 4] = lanes::make(|k| l.all(src[k][lane]));
                     let number = l.wholes(numbers[i]);
                     for (others, numbers) in boxes[..=i / 8].iter().zip(numbers.as_chunks().0) {
-                        let [x0, y0, x1, y1] = others.0.each_ref().map(|v| l.load(v));
+                        let [x0, y0, x1, y1] = lanes::make(|k| l.load(&others.0[k]));
                         let (x0, y0) = (x0.max(own[0]), y0.max(own[1]));
                         let (x1, y1) = (x1.min(own[2]), y1.min(own[3]));
                         let other = l.load_wholes(numbers);
@@ -392,7 +399,8 @@ impl Parts {
         extent
     }
 
-    /// [`Parts::number`] of `n` curves with their boxes.
+    /// [`Parts::number`] of `n` curves with their boxes. O(n²) for n curves, or
+    /// O(n) for more than [`CURVES`] curves or [`CONTOURS`] contours.
     #[inline(always)]
     fn sort<L: Lanes>(&mut self, l: L, curves: Curves, n: usize, within: [f32; 4], cubics: bool) {
         let contours = curves.contours;
@@ -885,12 +893,18 @@ fn goes_on_overlapping(a: &Cubic, b: &Cubic) -> bool {
     // The ways that a comes and b goes; a[3] == b[0] == at has height 0.
     let at = b[0];
     let parts_along = |up: Point| {
+        if up == [0.0; 2] {
+            return false;
+        }
         let h = |p: Point| {
             let [x, y] = minus(p, at);
             x * up[0] + y * up[1]
         };
         let [a0, a1, a2] = [h(a[0]), h(a[1]), h(a[2])];
         let [b1, b2, b3] = [h(b[1]), h(b[2]), h(b[3])];
+        if ![a0, a1, a2, b1, b2, b3].into_iter().all(f32::is_finite) {
+            return false;
+        }
         let (amin, amax) = (a0.min(a1).min(a2).min(0.0), a0.max(a1).max(a2).max(0.0));
         let (bmin, bmax) = (b1.min(b2).min(b3).min(0.0), b1.max(b2).max(b3).max(0.0));
         amax <= 0.0 && bmin >= 0.0 || bmax <= 0.0 && amin >= 0.0
@@ -945,4 +959,19 @@ fn passes(at: Point, cubic: &Cubic, rounds: u32) -> i32 {
         .iter()
         .map(|half| passes(at, half, rounds - 1))
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn goes_on_overlapping_is_conservative_on_non_finite_projections() {
+        // fast_a = [1e20, 1e20] and from + to = [sqrt(2), sqrt(2)]; a[0] = [3e38, -3e38]
+        // yields (+inf) + (-inf) = NaN in both projections, while the other control points
+        // appear cleanly separated. Dropping NaN in min/max would falsely return true.
+        let a = [[3e38, -3e38], [-1e20, -1e20], [-1e20, -1e20], [0.0, 0.0]];
+        let b = [[0.0, 0.0], [1e20, 1e20], [1e20, 1e20], [1e20, 1e20]];
+        assert!(!goes_on_overlapping(&a, &b));
+    }
 }

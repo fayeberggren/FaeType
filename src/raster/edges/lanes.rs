@@ -69,7 +69,11 @@ pub trait Lanes: Vertical<F: Floats<I = Self::I>, I: Ints> {
         let even = self.load_wholes(&[0, 2, 4, 6, 0, 2, 4, 6]);
         let upper = self.same(self.lanes(0xf0));
         let (p, q) = (self.load(lo), self.load(hi));
-        [even, even + self.wholes(1)].map(|lanes| p.pick(lanes).or(q.pick(lanes), upper))
+        let odd = even + self.wholes(1);
+        [
+            p.pick(even).or(q.pick(even), upper),
+            p.pick(odd).or(q.pick(odd), upper),
+        ]
     }
     /// Prepares a lane permutation from `lanes` (values 0..8) for repeated picks.
     fn perm(self, lanes: Self::I) -> Self::Perm;
@@ -80,7 +84,7 @@ pub trait Lanes: Vertical<F: Floats<I = Self::I>, I: Ints> {
     /// Names the lanes that `some` has a bit for, from the first, and then any.
     #[inline(always)]
     fn first(self, some: u32) -> Self::I {
-        self.load_wholes(&FIRST[some as usize % 256].map(i32::from))
+        self.load_wholes(&map(FIRST[some as usize % 256], i32::from))
     }
     /// Eight rows as columns.
     fn columns(self, rows: [&[f32; 8]; 8]) -> [Self::F; 8];
@@ -110,7 +114,7 @@ pub trait Lanes: Vertical<F: Floats<I = Self::I>, I: Ints> {
     /// Four times eight numbers, from 0 to 255, as bytes.
     #[inline(always)]
     fn narrow(self, of: [Self::I; 4]) -> [[u8; 8]; 4] {
-        of.map(|v| v.array().map(|v| v as u8))
+        map(of, |v| map(v.array(), |v| v as u8))
     }
     /// For four `rows` of as many bytes, of which the first `n` come again right after
     /// them, gives `found` a place, a distance from 2 to n / 2, and a bit for each of

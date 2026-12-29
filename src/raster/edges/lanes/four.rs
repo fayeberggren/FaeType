@@ -547,24 +547,28 @@ impl Lanes for Four {
     #[inline(always)]
     fn columns(self, rows: [&[f32; 8]; 8]) -> [F; 8] {
         // SAFETY: as above, of rows that are there.
-        unsafe { columns_of(rows.map(|row| row.as_ptr().cast())) }
+        unsafe { columns_of(map(rows, |row| row.as_ptr().cast())) }
     }
     #[inline(always)]
     fn whole_columns(self, rows: [&[i32; 8]; 8]) -> [I; 8] {
         // SAFETY: as above.
-        unsafe { columns_of(rows.map(|row| row.as_ptr())) }.map(F::bits)
+        map(
+            unsafe { columns_of(map(rows, |row| row.as_ptr())) },
+            F::bits,
+        )
     }
     #[inline(always)]
     fn rows(self, columns: [F; 8]) -> [[f32; 8]; 8] {
         // SAFETY: as above; the columns are eight rows of 32 bytes of any value.
         unsafe {
-            let rows = columns_of(columns.each_ref().map(|v| std::ptr::from_ref(v).cast()));
+            let ptrs = make(|i| std::ptr::from_ref(&columns[i]).cast());
+            let rows = columns_of(ptrs);
             std::mem::transmute(rows)
         }
     }
     #[inline(always)]
     fn whole_rows(self, columns: [I; 8]) -> [[i32; 8]; 8] {
-        let rows = self.rows(columns.map(|v| self.same(v)));
+        let rows = self.rows(map(columns, |v| self.same(v)));
         // SAFETY: both are 32 bits of any value.
         unsafe { std::mem::transmute(rows) }
     }

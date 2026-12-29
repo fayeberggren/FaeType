@@ -99,7 +99,7 @@ struct Ends<L: Lanes> {
 impl<L: Lanes> Placed<L> {
     /// The numbers of one. O(1).
     pub fn piece(&self, i: usize) -> Piece {
-        self.p.map(|v| v.array()[i])
+        lanes::map(self.p, |v| v.array()[i])
     }
 
     /// A bit for each that may reach into rows, from one up to another; for which its

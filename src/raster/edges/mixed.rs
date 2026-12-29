@@ -131,6 +131,7 @@ impl Marks {
     /// Forgets all touches, to mark the pixels of a `view`. O(p) for p of them.
     pub fn clear(&mut self, view: [i32; 4]) {
         let [width, height] = [0, 1].map(|i| (view[2 + i] - view[i]) as usize);
+        debug_assert!(width * height <= PIXELS);
         empty_for(&mut self.seen, width * height);
         self.seen.resize(width * height, 0);
         (self.view, self.width) = (view, width as u32);
@@ -403,6 +404,9 @@ impl Marks {
         sums: &[i16],
         out: &mut [u8],
     ) -> bool {
+        if self.mixed.is_empty() {
+            return true;
+        }
         l.apart(
             #[inline(always)]
             || {
@@ -459,6 +463,9 @@ impl Marks {
         out: &mut [u8],
         stride: usize,
     ) {
+        if self.mixed.is_empty() {
+            return;
+        }
         let (place, width) = (self.places(view), (view[2] - view[0]) as usize);
         for mixed in &self.mixed {
             let place = place(mixed.pixel);

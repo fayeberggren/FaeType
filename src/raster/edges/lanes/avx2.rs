@@ -428,24 +428,26 @@ impl Lanes for Avx2 {
     #[inline(always)]
     fn columns(self, rows: [&[f32; 8]; 8]) -> [F; 8] {
         // SAFETY: as above, of rows that are there.
-        unsafe { columns_of(rows.map(|row| row.as_ptr())).map(F) }
+        unsafe { map(columns_of(map(rows, |row| row.as_ptr())), F) }
     }
     #[inline(always)]
     fn whole_columns(self, rows: [&[i32; 8]; 8]) -> [I; 8] {
         // SAFETY: as above; both are 32 bits of any value.
         unsafe {
-            columns_of(rows.map(|row| row.as_ptr().cast())).map(|v| I(_mm256_castps_si256(v)))
+            map(columns_of(map(rows, |row| row.as_ptr().cast())), |v| {
+                I(_mm256_castps_si256(v))
+            })
         }
     }
     #[inline(always)]
     fn rows(self, columns: [F; 8]) -> [[f32; 8]; 8] {
         // SAFETY: as above; a vector and a row are 32 bytes of any value.
-        unsafe { std::mem::transmute(rows_of(columns.map(|v| v.0))) }
+        unsafe { std::mem::transmute(rows_of(map(columns, |v| v.0))) }
     }
     #[inline(always)]
     fn whole_rows(self, columns: [I; 8]) -> [[i32; 8]; 8] {
         // SAFETY: as above.
-        unsafe { std::mem::transmute(rows_of(columns.map(|v| _mm256_castsi256_ps(v.0)))) }
+        unsafe { std::mem::transmute(rows_of(map(columns, |v| _mm256_castsi256_ps(v.0)))) }
     }
     #[inline(always)]
     fn first(self, some: u32) -> I {
@@ -591,8 +593,8 @@ impl Lanes for Avx2 {
             let pixels = &OWN[HALF - rest.len()..][..HALF];
             // SAFETY: as above; all are 32 bytes of any value.
             unsafe {
-                let [sums, own] =
-                    [image.as_ptr(), pixels.as_ptr()].map(|v| _mm256_loadu_si256(v.cast()));
+                let sums = _mm256_loadu_si256(image.as_ptr().cast());
+                let own = _mm256_loadu_si256(pixels.as_ptr().cast());
                 _mm256_storeu_si256(image.as_mut_ptr().cast(), _mm256_and_si256(sums, own));
                 half::<EVEN_ODD, KEEP>(&mut last, image, &mut out);
                 // Inline 1..15-byte copy avoids a library memcpy call and AVX state transition.

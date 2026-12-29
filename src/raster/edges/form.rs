@@ -13,6 +13,11 @@ use super::trace::{Eight, Trace, room_for};
 use crate::outline::Transform;
 use crate::simd::Kernel;
 
+/// How far a raw outline coordinate may lie from the origin before `Form::set`
+/// defers to 64-bit far-curve cutting, keeping `f32` differences and chord
+/// lengths finite without overflow.
+pub(super) const MAX_RAW: f32 = 1e35;
+
 /// How often a curve is halved. Each time takes the error to a sixteenth, so a
 /// few are all; what would need more becomes its chord, halved on until it is no
 /// longer than [`LONG`], which takes at most 14 times more within ±[`FAR`].
@@ -81,6 +86,7 @@ type Cubic<F> = [F; 8];
 
 /// How far `to` scales an outline at most along an axis, and what it does to it
 /// but for that scale and its place: no number of it is farther from 0 than 1.
+/// O(1).
 pub fn scale_of(to: &Transform) -> (f32, [f32; 4]) {
     let ways = [to[0], to[1], to[2], to[3]];
     let scale = ways
@@ -223,6 +229,9 @@ impl Form {
         at_level!(Kernel::chosen(), l => self.set(l, trace, to, most))
     }
 
+    /// Builds the form from `trace` under `to`, rejecting outlines that exceed
+    /// `most` eights, [`MAX_RAW`], or [`FAR`]. O(c + p) for c curves and p
+    /// pieces.
     #[inline(always)]
     pub(super) fn set<L: Lanes>(
         &mut self,
@@ -246,8 +255,13 @@ impl Form {
             Some(extent) if ways[1] == 0.0 && ways[2] == 0.0 => extent.scaled(ways[0], ways[3]),
             _ => extent(l, eights, ways),
         };
-        let outermost = extent.outermost() * scale;
-        if !outermost.is_finite() || outermost > FAR {
+        let raw_outermost = extent.outermost();
+        let outermost = raw_outermost * scale;
+        if !raw_outermost.is_finite()
+            || raw_outermost > MAX_RAW
+            || !outermost.is_finite()
+            || outermost > FAR
+        {
             eights.clear();
             return false;
         }
@@ -337,6 +351,10 @@ impl Form {
             let c_last = l.pick_f(last, to);
             let rest = [l.pick_f(times + l.all(1.0), to), l.pick_f(l.same(part), to)];
             let n_split = split.count_ones() as usize;
+            if count + n_split + 8 > halves[0].len() {
+                eights.drain(..curves);
+                return false;
+            }
             for half in l.eval_halve(&c_curve, c_last, &within, n_split as u8) {
                 for (i, column) in halves.iter_mut().enumerate() {
                     let v = if i < 8 { half[i] } else { rest[i - 8] };

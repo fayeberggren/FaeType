@@ -114,7 +114,8 @@ impl Bands {
             }
             // Those that began above were drawn before, unless nothing was.
             let [low, _] = placed.heights;
-            let [border, end] = [top, bottom].map(|row| l.wholes(row * super::ONE));
+            let border = l.wholes(top * super::ONE);
+            let end = l.wholes(bottom * super::ONE);
             let before = if self.band > 0 {
                 border.above(low).signs() as u8
             } else {

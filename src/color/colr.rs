@@ -429,17 +429,23 @@ impl Outlines {
         }
     }
 
-    /// Records a loaded glyph's cached outline. O(1) amortised.
+    /// Records a loaded glyph's cached outline, updating in place if present.
+    /// O(1) amortised.
     fn insert(&mut self, glyph: u16, outline: Option<CachedOutline>) {
         match self {
-            Outlines::Small(entries) if entries.len() < 32 => entries.push((glyph, outline)),
             Outlines::Small(entries) => {
-                let mut map = HashMap::with_capacity(entries.len() * 2);
-                for (g, r) in entries.drain(..) {
-                    map.insert(g, r);
+                if let Some((_, slot)) = entries.iter_mut().find(|(g, _)| *g == glyph) {
+                    *slot = outline;
+                } else if entries.len() < 32 {
+                    entries.push((glyph, outline));
+                } else {
+                    let mut map = HashMap::with_capacity(entries.len() * 2);
+                    for (g, r) in entries.drain(..) {
+                        map.insert(g, r);
+                    }
+                    map.insert(glyph, outline);
+                    *self = Outlines::Map(map);
                 }
-                map.insert(glyph, outline);
-                *self = Outlines::Map(map);
             }
             Outlines::Map(map) => {
                 map.insert(glyph, outline);
@@ -851,10 +857,13 @@ impl Compiler<'_, '_> {
                         .ok();
                     self.spend(self.scratch.work())?;
                     if loaded.is_some() {
-                        let saved = self.arena.save(self.tracer.trace_mut());
-                        let within_limit = saved.eights.is_empty()
-                            || saved.bounds_within(self.coord_limit).is_some();
+                        let within_limit = {
+                            let trace = self.tracer.trace_mut();
+                            trace.eights().is_empty()
+                                || trace.bounds_within(self.coord_limit).is_some()
+                        };
                         if within_limit {
+                            let saved = self.arena.save(self.tracer.trace_mut());
                             self.charge(size_of::<Command>() * saved.commands)?;
                             let entry = Some(CachedOutline::Traced(saved));
                             self.outlines.insert(glyph, entry.clone());
@@ -862,19 +871,30 @@ impl Compiler<'_, '_> {
                             entry
                         } else {
                             // Out-of-limit coordinates need Pen clamping via outline_within.
+                            let left = self.limit.saturating_sub(self.work).min(outline::MAX_WORK);
                             let start = self.commands.len();
-                            let _ = self.instance.outline_within(
-                                glyph,
-                                IDENTITY,
-                                self.scratch,
-                                &mut self.commands,
-                                left,
-                            );
-                            let commands = start..self.commands.len();
-                            self.charge(size_of::<Command>() * commands.len())?;
-                            let entry = Some(CachedOutline::Commands(commands));
-                            self.outlines.insert(glyph, entry.clone());
-                            entry
+                            let fallback = self
+                                .instance
+                                .outline_within(
+                                    glyph,
+                                    IDENTITY,
+                                    self.scratch,
+                                    &mut self.commands,
+                                    left,
+                                )
+                                .ok();
+                            self.spend(self.scratch.work())?;
+                            if fallback.is_none() {
+                                self.commands.truncate(start);
+                                self.outlines.insert(glyph, None);
+                                None
+                            } else {
+                                let commands = start..self.commands.len();
+                                self.charge(size_of::<Command>() * commands.len())?;
+                                let entry = Some(CachedOutline::Commands(commands));
+                                self.outlines.insert(glyph, entry.clone());
+                                entry
+                            }
                         }
                     } else {
                         self.outlines.insert(glyph, None);
@@ -916,22 +936,24 @@ impl Compiler<'_, '_> {
                         .fill_traced(transform, FillRule::NonZero, within);
                     return self.traced(traced).map(Some);
                 }
-                // Extreme or non-finite transform: fall back to 64-bit far-curve cutting.
+                // Extreme or non-finite transform: fall back to 64-bit far-curve cutting
+                // and cache the decoded commands so repeated DAG visits reuse them.
+                let left = self.limit.saturating_sub(self.work).min(outline::MAX_WORK);
                 let start = self.commands.len();
                 let loaded = self
                     .instance
-                    .outline_within(
-                        glyph,
-                        IDENTITY,
-                        self.scratch,
-                        &mut self.commands,
-                        outline::MAX_WORK,
-                    )
+                    .outline_within(glyph, IDENTITY, self.scratch, &mut self.commands, left)
                     .ok();
-                let range = start..self.commands.len();
+                self.spend(self.scratch.work())?;
                 if loaded.is_none() {
+                    self.commands.truncate(start);
+                    self.outlines.insert(glyph, None);
                     return Ok(None);
                 }
+                let range = start..self.commands.len();
+                self.charge(size_of::<Command>() * range.len())?;
+                self.outlines
+                    .insert(glyph, Some(CachedOutline::Commands(range.clone())));
                 let traced = self
                     .tracer
                     .fill(&self.commands[range], transform, FillRule::NonZero, within)
@@ -956,5 +978,83 @@ impl Compiler<'_, '_> {
         let within = self.within();
         let traced = (self.tracer).rectangle(clip.map(f64::from), transform, within);
         self.traced(traced)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{P, colr, cpal, face};
+    use super::*;
+
+    #[test]
+    fn extreme_transform_dag_caches_commands_and_respects_work_limit() {
+        let glyph_fill =
+            |glyph: u16, palette: u16| P::Glyph(glyph, Box::new(P::Solid(palette, 1 << 14)));
+        let leaf = P::Translate(5000, 0, Box::new(glyph_fill(1, 0)));
+        let mut layers = vec![(leaf, 2)];
+        for i in 0..11 {
+            layers.push((P::Layers(2 * i, 2), 2));
+        }
+        let table = colr(&[(1, P::Layers(22, 2))], &layers, &[], &[], &[]);
+        let instance = face(&[(b"COLR", table), (b"CPAL", cpal())]);
+        let style = Style {
+            size: 64.0,
+            phase: [0.0, 0.0],
+            palette: 0,
+            foreground: [0.0, 0.0, 0.0, 1.0],
+        };
+        let mut scratch = Scratch::default();
+        let compiled = compile(&instance, 1, &style, &mut scratch)
+            .unwrap()
+            .expect("DAG glyph compiles");
+        assert!(compiled.work <= MAX_DECODE_WORK);
+
+        let colr_table = Colr::new(instance.face().font().table(COLR).unwrap()).unwrap();
+        let cpal_table = Cpal::new(instance.face().font().table(CPAL).unwrap()).unwrap();
+        let mut compiler = Compiler {
+            instance: &instance,
+            colr: colr_table,
+            cpal: cpal_table,
+            scalars: Vec::new(),
+            palette: 0,
+            foreground: style.foreground,
+            reads_foreground: false,
+            scratch: &mut scratch,
+            ops: Vec::new(),
+            nodes: 0,
+            bytes: 0,
+            path: [0; MAX_DEPTH],
+            path_len: 0,
+            outlines: Outlines::Small(Vec::new()),
+            arena: TraceArena::default(),
+            commands: Vec::new(),
+            coord_limit: (u32::from(instance.face().units_per_em()) * 16).max(65_535) as f32,
+            tracer: Tracer::default(),
+            work: 0,
+            limit: MAX_DECODE_WORK,
+            delta_cost: 0,
+        };
+        let extreme = [1.0, 0.0, 0.0, 1.0, 5000.0, 0.0];
+        compiler.shape(1, &extreme).unwrap();
+        assert!(
+            matches!(
+                compiler.outlines.get(1),
+                Some(Some(CachedOutline::Commands(_)))
+            ),
+            "extreme transform fallback must replace cached Traced entry with Commands"
+        );
+        let commands_len = compiler.commands.len();
+        let work_after_first = compiler.work;
+        compiler.shape(1, &extreme).unwrap();
+        assert_eq!(
+            compiler.commands.len(),
+            commands_len,
+            "second visit must reuse cached commands without re-decoding"
+        );
+        assert_eq!(
+            compiler.work - work_after_first,
+            commands_len as u64 * CURVE,
+            "second visit charges only per-visit command work, not decoder work"
+        );
     }
 }
