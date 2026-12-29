@@ -737,7 +737,9 @@ impl<'a> Planned<'a> {
             let [left, top] = place.map(|v| v as usize);
             let start = left.saturating_mul(form.bytes());
             let end = start.saturating_add(surface.area.width().saturating_mul(form.bytes()));
-            let rows = pixels.chunks_exact_mut(row.max(1)).skip(top);
+            let pitch = row.max(1);
+            let skip = top.saturating_mul(pitch).min(pixels.len());
+            let rows = pixels[skip..].chunks_exact_mut(pitch);
             let rows = rows.map(|row| {
                 let len = row.len();
                 &mut row[start.min(len)..end.min(len)]

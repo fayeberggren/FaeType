@@ -92,6 +92,14 @@ pub(super) trait Brush<'a> {
 
     /// Draws on the pixels of a tile, limited by `covers`. O(1).
     fn pixels(&mut self, place: Place, covers: &Covers, onto: &mut Pixels);
+
+    /// Draws on a previously transparent tile, overwriting every block of
+    /// `onto` without reading prior transparent contents. O(1).
+    #[inline(always)]
+    fn pixels_over_clear(&mut self, place: Place, covers: &Covers, onto: &mut Pixels) {
+        *onto = [CLEAR; BLOCKS];
+        self.pixels(place, covers, onto);
+    }
 }
 
 /// Composites a tile of `colors` source-over, weighted by `covers`. O(1).
@@ -249,9 +257,6 @@ impl Coverage {
             if all == u64::MAX {
                 return [true; 2];
             }
-        }
-        if *covers == WHOLE {
-            return [true; 2];
         }
         if holds(window, place) {
             return [true, false];
@@ -603,7 +608,14 @@ impl<'a> Tiles<'a> {
                 match brush.tile(place, below) {
                     Drawn::Nothing => {}
                     Drawn::Tile(tile) => self.set(at, tile),
-                    Drawn::Pixels => brush.pixels(place, &covers, self.hold(place)),
+                    Drawn::Pixels => {
+                        if self.tiles[at].is_clear() {
+                            let onto = self.own(at);
+                            brush.pixels_over_clear(place, &covers, onto);
+                        } else {
+                            brush.pixels(place, &covers, self.hold(place));
+                        }
+                    }
                 }
             }
         }
@@ -728,9 +740,7 @@ fn encode_strip<const N: usize>(
                     && above.len() >= part.end
                 {
                     let above_px = &tiles.held[above_slot as usize];
-                    bytes
-                        .as_flattened_mut()
-                        .copy_from_slice(&above[part.clone()]);
+                    copy_small(bytes.as_flattened_mut(), &above[part.clone()]);
                     last = Some(&above_px[BLOCKS - COLUMNS..]);
                 }
                 (&tiles.held[slot as usize], false)
@@ -753,7 +763,7 @@ fn encode_strip<const N: usize>(
                     painted_buf.push([CLEAR; BLOCKS]);
                 }
                 let painted = &mut painted_buf[0];
-                gradient.paint([x, y], &WHOLE, painted);
+                gradient.paint_inline([x, y], &WHOLE, painted);
                 if across {
                     for (r, out) in out.iter_mut().enumerate() {
                         let pixel = encoded(painted[(top + r) * COLUMNS].get(0), form);
@@ -798,9 +808,56 @@ fn encode_strip<const N: usize>(
                 if let Ok(out) = <&mut [u8; N]>::try_from(&mut *out) {
                     *out = bytes[c];
                 } else {
-                    out.copy_from_slice(&bytes.as_flattened()[from]);
+                    copy_small(out, &bytes.as_flattened()[from]);
                 }
             }
+        }
+    }
+}
+
+/// Copies a small byte slice (`<= 64` bytes) inline without calling glibc
+/// `memcpy`, avoiding `vzeroupper` transitions inside SIMD loops. O(n).
+#[inline(always)]
+fn copy_small(dst: &mut [u8], src: &[u8]) {
+    let mut rem = src.len();
+    debug_assert_eq!(dst.len(), rem);
+    let (mut d, mut s) = (dst.as_mut_ptr(), src.as_ptr());
+    // SAFETY: `dst` and `src` are valid non-overlapping slices of length `rem`;
+    // unaligned reads/writes stay within `0..rem`.
+    unsafe {
+        while rem >= 16 {
+            d.cast::<u64>()
+                .write_unaligned(s.cast::<u64>().read_unaligned());
+            d.add(8)
+                .cast::<u64>()
+                .write_unaligned(s.add(8).cast::<u64>().read_unaligned());
+            d = d.add(16);
+            s = s.add(16);
+            rem -= 16;
+        }
+        if rem >= 8 {
+            d.cast::<u64>()
+                .write_unaligned(s.cast::<u64>().read_unaligned());
+            d = d.add(8);
+            s = s.add(8);
+            rem -= 8;
+        }
+        if rem >= 4 {
+            d.cast::<u32>()
+                .write_unaligned(s.cast::<u32>().read_unaligned());
+            d = d.add(4);
+            s = s.add(4);
+            rem -= 4;
+        }
+        if rem >= 2 {
+            d.cast::<u16>()
+                .write_unaligned(s.cast::<u16>().read_unaligned());
+            d = d.add(2);
+            s = s.add(2);
+            rem -= 2;
+        }
+        if rem >= 1 {
+            *d = *s;
         }
     }
 }

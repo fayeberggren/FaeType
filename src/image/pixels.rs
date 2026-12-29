@@ -40,8 +40,14 @@ impl Block {
     }
 
     /// Eight pixels of `color`. O(1).
+    #[inline(always)]
     pub fn splat(color: Pixel) -> Block {
-        Block(color.map(|c| [c; LANES]))
+        Block([
+            [color[0]; LANES],
+            [color[1]; LANES],
+            [color[2]; LANES],
+            [color[3]; LANES],
+        ])
     }
 
     #[inline(always)]
@@ -252,6 +258,18 @@ impl Encode<'_> {
     }
 }
 
+/// Resolves pixels whose fast polynomial approximation landed near a half-step
+/// boundary using exact `f64` sRGB encoding. O(1).
+#[cold]
+#[inline(never)]
+fn resolve_close(block: &Block, form: Form, close: &[u32; LANES], out: &mut [u32; LANES]) {
+    for i in 0..LANES {
+        if close[i] != 0 {
+            out[i] = u32::from_le_bytes(encoded(block.get(i), form));
+        }
+    }
+}
+
 /// A block's pixels in `form`, each as the bytes of a number from its lowest on:
 /// each [`component`] and the [`alpha_step`]s, and [`encoded`] of a pixel with a
 /// colour component too near the middle between two bytes for that. O(1).
@@ -265,11 +283,7 @@ fn rounded(block: &Block, form: Form) -> [u32; LANES] {
     let mut out = lanes(|i| r[i] | g[i] << 8 | b[i] << 16 | alpha_step(alpha[i]) << 24);
     let close = lanes(|i| near_r[i] | near_g[i] | near_b[i]);
     if close.iter().fold(0, |any, close| any | close) != 0 {
-        for i in 0..LANES {
-            if close[i] != 0 {
-                out[i] = u32::from_le_bytes(encoded(block.get(i), form));
-            }
-        }
+        resolve_close(block, form, &close, &mut out);
     }
     out
 }

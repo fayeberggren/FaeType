@@ -562,6 +562,22 @@ impl<'a> Brush<'a> for Solid {
             }
         }
     }
+
+    #[inline(always)]
+    fn pixels_over_clear(&mut self, _: Place, covers: &Covers, onto: &mut Pixels) {
+        let from = &self.eight.0;
+        for (block, cover) in onto.iter_mut().zip(covers) {
+            let bits = u64::from_ne_bytes(*cover);
+            if bits == 0 {
+                *block = super::pixels::CLEAR;
+            } else if bits == u64::MAX {
+                *block = self.eight;
+            } else {
+                let w = weights(cover);
+                *block = Block::of(|c| lanes(|i| from[c][i] * w[i]));
+            }
+        }
+    }
 }
 
 /// A gradient's colours.
@@ -590,8 +606,25 @@ impl<'a> Brush<'a> for Shade<'a, '_> {
 
     #[inline(always)]
     fn pixels(&mut self, place: Place, covers: &Covers, onto: &mut Pixels) {
-        self.gradient.paint(place, covers, self.colors);
+        self.gradient.paint_inline(place, covers, self.colors);
         tiles::cover(onto, self.colors, covers);
+    }
+
+    #[inline(always)]
+    fn pixels_over_clear(&mut self, place: Place, covers: &Covers, onto: &mut Pixels) {
+        self.gradient.paint_inline(place, covers, self.colors);
+        for ((dst, color), cover) in onto.iter_mut().zip(self.colors.iter()).zip(covers) {
+            let bits = u64::from_ne_bytes(*cover);
+            if bits == 0 {
+                *dst = super::pixels::CLEAR;
+            } else if bits == u64::MAX {
+                *dst = *color;
+            } else {
+                let w = weights(cover);
+                let from = &color.0;
+                *dst = Block::of(|c| lanes(|i| from[c][i] * w[i]));
+            }
+        }
     }
 }
 
@@ -624,8 +657,47 @@ impl Gradient {
     }
 
     /// Computes the colours of the blocks of a tile that `covers` has some of, and maybe
-    /// of others. A call to a kernel's code, so that each loop that needs colours is not
-    /// compiled with all that gives them. O(log s) for s stops.
+    /// of others, directly inside an active SIMD kernel. O(log s) for s stops.
+    #[inline(always)]
+    pub fn paint_inline(&self, place: Place, covers: &Covers, out: &mut Pixels) {
+        let Gradient { offset, ramp, .. } = self;
+        let [down, across] = self.repeats();
+        let own = [
+            if down { 1 } else { ROWS },
+            if across { 1 } else { COLUMNS },
+        ];
+        let mut local = *covers;
+        if down {
+            // Once for the rows.
+            local = tiles::WHOLE;
+        } else if across {
+            for row in local.as_chunks_mut::<COLUMNS>().0 {
+                let any = row.iter().any(|cover| *cover != [0; LANES]);
+                row[0] = [u8::from(any); LANES];
+            }
+        }
+        match offset {
+            Offset::Linear(line) => ramp.fill(line, place, &local, own, out),
+            Offset::Nested(circles) => ramp.fill(circles, place, &local, own, out),
+            Offset::Radial(circles) => ramp.fill(circles, place, &local, own, out),
+            Offset::Sweep(turn) => ramp.fill(turn, place, &local, own, out),
+        }
+        let (own, others) = out.as_chunks_mut::<COLUMNS>().0.split_at_mut(own[0]);
+        if across {
+            for row in &mut *own {
+                *row = [row[0]; COLUMNS];
+            }
+        }
+        for row in others {
+            *row = own[0];
+        }
+    }
+
+    /// Out-of-line SIMD entry for callers outside a gradient brush (such as
+    /// `Tiles::hold` when materialising a `Tile::Shade`), avoiding duplicating
+    /// gradient math into solid/blend brushes. O(log s) for s stops.
+    #[cold]
+    #[inline(never)]
     pub fn paint(&self, place: Place, covers: &Covers, out: &mut Pixels) {
         Kernel::chosen().run(Colors {
             gradient: self,
@@ -647,38 +719,7 @@ struct Colors<'a> {
 impl Task for Colors<'_> {
     #[inline(always)]
     fn run(self) {
-        let Gradient { offset, ramp, .. } = self.gradient;
-        let (place, out) = (self.place, self.out);
-        let [down, across] = self.gradient.repeats();
-        let own = [
-            if down { 1 } else { ROWS },
-            if across { 1 } else { COLUMNS },
-        ];
-        let mut covers = *self.covers;
-        if down {
-            // Once for the rows.
-            covers = tiles::WHOLE;
-        } else if across {
-            for row in covers.as_chunks_mut::<COLUMNS>().0 {
-                let any = row.iter().any(|cover| *cover != [0; LANES]);
-                row[0] = [u8::from(any); LANES];
-            }
-        }
-        match offset {
-            Offset::Linear(line) => ramp.fill(line, place, &covers, own, out),
-            Offset::Nested(circles) => ramp.fill(circles, place, &covers, own, out),
-            Offset::Radial(circles) => ramp.fill(circles, place, &covers, own, out),
-            Offset::Sweep(turn) => ramp.fill(turn, place, &covers, own, out),
-        }
-        let (own, others) = out.as_chunks_mut::<COLUMNS>().0.split_at_mut(own[0]);
-        if across {
-            for row in &mut *own {
-                *row = [row[0]; COLUMNS];
-            }
-        }
-        for row in others {
-            *row = own[0];
-        }
+        self.gradient.paint_inline(self.place, self.covers, self.out);
     }
 }
 
