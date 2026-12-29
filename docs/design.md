@@ -4060,8 +4060,7 @@ measured, shaping Devanagari and Arabic apart. That makes 27 measurements per
 CPU level on x86-64. On AArch64 these have none: shaping and its cache, a
 keystroke, a Latin, an overlapping, and a CJK glyph, the union, the stroked
 icon, the sparse-strip fill, the GPU's CPU-side work, the emoji, and the label in
-a generic family. Each is within its ceiling, but for a face's first two runs,
-which are over it in Devanagari and Arabic.
+a generic family. Each is within its ceiling, but for a face's first two runs in Arabic.
 
 **CPU levels.** A CPU level is the set of instructions that a build may use:
 
@@ -4155,9 +4154,9 @@ multiple of its ceiling at that CPU level:
 |---|---|---|---|---|---|---|
 | Shape, Latin with kerning and ligatures | 1.500 per glyph | — | within (0,2 ×) | within (0,2 ×) | not measured | not measured |
 | Shape, Devanagari or Arabic | 6.000 per glyph | — | Devanagari within (0,06 ×); Arabic within (0,06 ×) | Devanagari within (0,06 ×); Arabic within (0,06 ×) | not measured | not measured |
-| Shape, a face's first two runs, Latin | 680.000 per sentence | — | within (0,94 ×) | within (0,96 ×) | not measured | not measured |
-| Shape, a face's first two runs, Devanagari | 1.330.000 per sentence | — | over (1,2 ×) | over (1,2 ×) | not measured | not measured |
-| Shape, a face's first two runs, Arabic | 370.000 per sentence | — | over (1,9 ×) | over (1,9 ×) | not measured | not measured |
+| Shape, a face's first two runs, Latin | 680.000 per sentence | — | within (0,8 ×) | within (0,8 ×) | not measured | not measured |
+| Shape, a face's first two runs, Devanagari | 1.330.000 per sentence | — | within (0,92 ×) | within (0,93 ×) | not measured | not measured |
+| Shape, a face's first two runs, Arabic | 370.000 per sentence | — | over (1,6 ×) | over (1,7 ×) | not measured | not measured |
 | Shaping cache hit | 300 per run + 1 per 8 bytes of text compared | — | within (0,95 ×) | within (0,95 ×) | not measured | not measured |
 | Outline load, `glyf`, 40 points | 3.000 | — | within (0,6 ×) | within (0,7 ×) | within (0,9 ×) | within (0,9 ×) |
 | Outline load, CFF2 with variations | 47.000 | — | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) |
