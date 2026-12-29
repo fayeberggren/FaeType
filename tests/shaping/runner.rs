@@ -34,6 +34,7 @@ use faetype::shape::{
     Direction, Feature, Run, ShapedRun, is_default_ignorable, native_direction, shape,
 };
 use faetype::tables::Tag;
+use faetype::tables::cmap::Variant;
 use faetype::unicode::props::{self, Script};
 
 use super::common::number;
@@ -434,6 +435,34 @@ fn without_extents(glyphs: &str) -> String {
         .collect()
 }
 
+/// Whether `input` holds a default-ignorable code point that `face`'s `cmap`
+/// format 14 does not consume as a variation selector. O(input × log ranges).
+fn has_unconsumed_ignorable(face: &Face, input: &[u32]) -> bool {
+    let mut prev = None;
+    for &u in input {
+        let Some(c) = char::from_u32(u) else {
+            prev = None;
+            continue;
+        };
+        if is_default_ignorable(u) {
+            let selector = matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}');
+            let consumed = selector
+                && prev.is_some_and(|base| match face.variant(base, c) {
+                    Variant::Glyph(g) => g != 0,
+                    Variant::Default => face.cmap_glyph(base).is_some(),
+                    Variant::NotFound => false,
+                });
+            if !consumed {
+                return true;
+            }
+            prev = None;
+            continue;
+        }
+        prev = Some(c);
+    }
+    false
+}
+
 /// Runs one test line, with [`super::check`] if it is `checked`. O(the line's
 /// shaping).
 fn run_line(fonts: &mut Fonts, dir: &Path, line: &str, checked: bool) -> Outcome {
@@ -604,7 +633,7 @@ fn run_line(fonts: &mut Fonts, dir: &Path, line: &str, checked: bool) -> Outcome
                 .into(),
         );
     }
-    if options.remove_default_ignorables && input.iter().any(|&u| is_default_ignorable(u)) {
+    if options.remove_default_ignorables && has_unconsumed_ignorable(&face, &input) {
         return Outcome::Skip("--remove-default-ignorables, a HarfBuzz output option".into());
     }
 
