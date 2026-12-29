@@ -102,6 +102,40 @@ pub struct Face {
     /// Its colour bitmap strikes by size, ordered on the first colour
     /// bitmap drawn.
     strikes: OnceLock<Box<crate::bitmap::Strikes>>,
+    /// Per-glyph 1-bit certificate that the unfitted default-location outline
+    /// has no self-crossings or overlapping contours (allocated lazily).
+    clean: OnceLock<CleanBits>,
+}
+
+/// Lock-free 1-bit-per-glyph cache of verified clean-contour certificates
+/// (monotonic `0 -> 1` writes only). Never populated from untrusted font flags.
+struct CleanBits(Box<[AtomicU64]>);
+
+impl CleanBits {
+    /// Allocates a cleared bitset for `glyph_count` glyphs. O(g) for g glyphs.
+    fn new(glyph_count: u16) -> Self {
+        let words = usize::from(glyph_count).div_ceil(64);
+        CleanBits((0..words).map(|_| AtomicU64::new(0)).collect())
+    }
+
+    /// Whether `glyph` is certified clean. O(1).
+    #[inline(always)]
+    fn get(&self, glyph: u16) -> bool {
+        let idx = usize::from(glyph) >> 6;
+        let bit = 1u64 << (glyph & 63);
+        self.0
+            .get(idx)
+            .is_some_and(|word| word.load(Ordering::Relaxed) & bit != 0)
+    }
+
+    /// Records `glyph` as certified clean. O(1).
+    #[inline(always)]
+    fn set(&self, glyph: u16) {
+        let idx = usize::from(glyph) >> 6;
+        if let Some(word) = self.0.get(idx) {
+            word.fetch_or(1u64 << (glyph & 63), Ordering::Relaxed);
+        }
+    }
 }
 
 /// Where the valid ones of a face's vertical tables lie.
@@ -283,6 +317,7 @@ impl Face {
             svg: Default::default(),
             formats: OnceLock::new(),
             strikes: OnceLock::new(),
+            clean: OnceLock::new(),
             data,
         })
     }
@@ -701,6 +736,8 @@ struct Varied {
     vvar: Scalars,
     /// The deltas of the advances read, on the first one.
     deltas: OnceLock<Deltas>,
+    /// Per-glyph 1-bit clean-contour certificates at these coordinates.
+    clean: OnceLock<CleanBits>,
 }
 
 type Scalars = OnceLock<Vec<f32>>;
@@ -1665,14 +1702,17 @@ impl FaceInstance {
     }
 
     /// Traces `glyph`'s unfitted outline in the units of its glyph data, within
-    /// [`MAX_WORK`]. O(p) for p outline points.
+    /// [`MAX_WORK`], reusing the instance's 1-bit clean-contour certificate
+    /// when present and recording it once verified clean. O(p) for p outline points.
     fn trace(&self, glyph: u16, scratch: &mut Scratch) -> Result<()> {
         let face = &self.0.face;
         scratch.work = 0;
-        let trace = scratch.figure.trace();
         if glyph >= face.glyph_count {
             return Err(Error::Malformed("glyph past maxp's count"));
         }
+        let bits = self.clean_bits();
+        let certified = bits.get(glyph);
+        let trace = scratch.figure.trace();
         let mut work = Work::new(MAX_WORK);
         let drawn = face.outlines.trace(
             &face.data,
@@ -1683,9 +1723,27 @@ impl FaceInstance {
             &mut scratch.outline,
             &mut work,
             trace,
+            !certified,
         );
         scratch.work = work.spent;
+        if drawn.is_ok() && !certified && !trace.numbered() {
+            bits.set(glyph);
+        }
         drawn
+    }
+
+    /// The 1-bit clean-contour certificate set for this instance's
+    /// coordinates. O(1) after first allocation.
+    #[inline(always)]
+    fn clean_bits(&self) -> &CleanBits {
+        let slot = match &self.0.varied {
+            Some(varied) => &varied.clean,
+            None => &self.0.face.clean,
+        };
+        match slot.get() {
+            Some(bits) => bits,
+            None => slot.get_or_init(|| CleanBits::new(self.0.face.glyph_count)),
+        }
     }
 
     /// Whether this face carries custom per-subfont CFF matrices (bare CFF
@@ -1719,6 +1777,7 @@ impl FaceInstance {
             &mut scratch.outline,
             &mut work,
             trace,
+            true,
         );
         scratch.work = work.spent;
         drawn

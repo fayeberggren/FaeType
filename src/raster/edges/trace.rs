@@ -155,13 +155,29 @@ impl Trace {
     /// # Panics
     ///
     /// When there aren't eight more points and flags after the last.
+    #[cfg(test)]
     pub(crate) fn quads(&mut self, points: &mut [Point], flags: &mut [u8], ends: &[usize]) {
+        self.quads_with(points, flags, ends, true);
+    }
+
+    /// [`Trace::quads`], skipping overlap numbering when `number` is false
+    /// because the caller holds a clean-contour certificate for this outline.
+    /// O(p + n²) when numbering, else O(p), for p points and n contours.
+    pub(crate) fn quads_with(
+        &mut self,
+        points: &mut [Point],
+        flags: &mut [u8],
+        ends: &[usize],
+        number: bool,
+    ) {
         self.begin();
         at_level!(Kernel::chosen(), l => {
             let (count, commands) = self.add_quads(l, points, flags, ends);
             self.count = count;
             self.commands = commands;
-            self.number(l, false);
+            if number {
+                self.number(l, false);
+            }
         });
     }
 
@@ -441,6 +457,12 @@ impl<'a> Pen<'a> {
     /// of them.
     pub(crate) fn finish(self) {
         self.end().find();
+    }
+
+    /// Fills the last eight with curves of no extent without overlap numbering.
+    /// O(1).
+    pub(crate) fn finish_unnumbered(self) {
+        self.end();
     }
 
     #[inline(always)]

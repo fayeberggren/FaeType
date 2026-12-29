@@ -383,6 +383,7 @@ pub(crate) fn outline_trace(
     scratch: &mut Scratch,
     trace: &mut Trace,
     work: &mut Work,
+    number: bool,
 ) -> Result<()> {
     let mut budget = Budget::new(*work);
     let loaded = load(source, glyph, coords, scratch, &mut budget);
@@ -395,7 +396,7 @@ pub(crate) fn outline_trace(
         None => mapping.keeps(&scratch.points[..scratch.count()]),
     };
     if !kept {
-        return trace_clamped(scratch, &mapping, trace);
+        return trace_clamped(scratch, &mapping, trace, number);
     }
     let room = scratch.count() + 8;
     let Scratch {
@@ -410,16 +411,21 @@ pub(crate) fn outline_trace(
     if flags.len() < room {
         flags.resize(room, 0);
     }
-    trace.quads(points, flags, ends);
+    trace.quads_with(points, flags, ends, number);
     Ok(())
 }
 
 /// Emits `scratch`'s contours into `trace` through `mapping`'s clamping rules,
 /// matching [`outline`] when coordinates exceed `±limit` or contain `-0.0`/`NaN`.
-/// O(p + n²) for p points and n contours, up to 64 of them.
+/// O(p + n²) when numbering, else O(p), for p points and n contours, up to 64 of them.
 #[cold]
 #[inline(never)]
-fn trace_clamped(scratch: &mut Scratch, mapping: &Mapping, trace: &mut Trace) -> Result<()> {
+fn trace_clamped(
+    scratch: &mut Scratch,
+    mapping: &Mapping,
+    trace: &mut Trace,
+    number: bool,
+) -> Result<()> {
     struct Clamped<'a, S: Sink> {
         sink: &'a mut S,
         mapping: &'a Mapping,
@@ -458,7 +464,11 @@ fn trace_clamped(scratch: &mut Scratch, mapping: &Mapping, trace: &mut Trace) ->
             mapping,
         },
     );
-    pen.finish();
+    if number {
+        pen.finish();
+    } else {
+        pen.finish_unnumbered();
+    }
     Ok(())
 }
 

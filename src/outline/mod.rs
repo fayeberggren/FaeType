@@ -757,8 +757,8 @@ impl Outlines {
     }
 
     /// Streams `glyph`'s unfitted outline directly into `trace` within `work`'s
-    /// limit, collecting its CFF stem hints into `scratch.hints`. O(min(w, limit))
-    /// for w work units.
+    /// limit, collecting its CFF stem hints into `scratch.hints`. Skips overlap
+    /// numbering when `number` is false. O(min(w, limit)) for w work units.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn trace<'a>(
@@ -771,6 +771,7 @@ impl Outlines {
         scratch: &mut Scratch,
         work: &mut Work,
         trace: &mut Trace,
+        number: bool,
     ) -> Result<()> {
         if let Some(source) = self.glyf_source(data, at, vmtx, gvar) {
             let coords = at.map_or(&[][..], |at| &at.coords);
@@ -782,6 +783,7 @@ impl Outlines {
                 &mut scratch.glyf,
                 trace,
                 work,
+                number,
             )
         } else if let Some(source) = self.cff_source(data, at) {
             let (hints, cff) = (&mut scratch.hints, &mut scratch.cff);
@@ -789,7 +791,13 @@ impl Outlines {
                 pen: trace.pen(),
                 mapping: Mapping::new(IDENTITY, self.units_per_em),
             };
-            cff::outline_with(&source, glyph, hints, cff, &mut pen, work).map(|()| pen.pen.finish())
+            cff::outline_with(&source, glyph, hints, cff, &mut pen, work).map(|()| {
+                if number {
+                    pen.pen.finish();
+                } else {
+                    pen.pen.finish_unnumbered();
+                }
+            })
         } else {
             trace.begin();
             Ok(())
