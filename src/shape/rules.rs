@@ -106,11 +106,11 @@ fn try_these<'a, S: Borrow<Subtable>>(
         let applies = level == 0 || its.kind != 8 || places;
         let rules = Rules::of(places, its.kind, data, index, glyph).filter(|_| applies);
         let out = rules.and_then(|rules| rules.rule_out(&its.near, |before| beside(job, before)));
-        let applied = match rules {
-            Some(_) if let Some(looked) = out => Err(looked),
-            Some(rules) => by_rule(job, open, rules, (its, index), place, level),
-            None if places => position(job, &open.view, its.kind, data, index, place),
-            None => substitute(job, its.kind, data, index, place),
+        let applied = match (rules, out) {
+            (Some(_), Some(looked)) => Err(looked),
+            (Some(rules), None) => by_rule(job, open, rules, (its, index), place, level),
+            (None, _) if places => position(job, &open.view, its.kind, data, index, place),
+            (None, _) => substitute(job, its.kind, data, index, place),
         };
         match applied {
             Ok(applied) => {
@@ -274,7 +274,7 @@ impl<'a> Forms<'a> {
         self.has_in(setting.entries.clone(), glyphs, Form::Alone)
     }
 
-    /// As [`Forms::has`], over `entries` directly and stopping once `least` is met.
+    /// Whether `entries` has a rule for `glyphs`, stopping once `least` is met.
     /// O(entries + subtables × log glyphs covered + rules for the first glyph).
     pub fn has_in(&self, entries: Range<u16>, glyphs: &[u16], least: Form) -> Form {
         let mut form = Form::None;

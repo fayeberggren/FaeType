@@ -759,7 +759,7 @@ impl Recipe {
         Some(entry)
     }
 
-    /// As [`Recipe::read_in`], using `list` directly and also telling whether any
+    /// Reads lookup `number` from `list`, and also tells whether any
     /// subtable may pick alternates when `check_picks` is true. O(subtables).
     fn read_in_list(
         &mut self,

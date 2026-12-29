@@ -26,7 +26,7 @@ groups x86-64-v2 avx512bw avx512f avx512vl ermsb
 groups armv8.2-a
 groups armv8-a
 
-shape-latin x86-64-v3 304
+shape-latin x86-64-v3 312
 shape-devanagari x86-64-v3 360
 shape-arabic x86-64-v3 371
 first-runs-latin x86-64-v3 559437
