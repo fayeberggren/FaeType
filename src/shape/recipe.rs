@@ -369,7 +369,9 @@ fn wants_of<'a>(question: &'a Question, part: &Part, mut listed: Vec<Listed>) ->
     };
     let plain = ask(every_run(question.requested), Whole, SteppedOver);
     // With `rclt` the stage of `calt` becomes the last one.
-    let rclt = listed.iter().any(|its| its.0.0 == *b"rclt" && !its.1);
+    let rclt = listed
+        .iter()
+        .any(|its| its.0.0 == *b"rclt" && !its.1 && its.2 != [None; 2]);
     let tag = |its: &Listed| if its.1 { REQUIRED } else { its.0 };
     listed.sort_by_key(tag);
     let mut wants: Vec<Want> = Vec::with_capacity(listed.len());
@@ -1614,6 +1616,15 @@ mod tests {
         // Even if the font has no `calt`.
         let font = open(vec![(b"GSUB", simple(&[b"rlig"])), (b"GPOS", empty)]);
         assert_eq!(entries(&font.recipe(&arabic, "", &JOINING)), "| 0 /");
+        // A required feature tagged `rclt` alone does not move `calt` to the last stage.
+        let required_rclt = layout(
+            &[(b"DFLT", b"dflt", Some(2), &[0, 1])],
+            &[(b"calt", &[0]), (b"rlig", &[1]), (b"rclt", &[2])],
+            &[1, 1, 1],
+            &[],
+        );
+        let font = open(vec![(b"GSUB", required_rclt)]);
+        assert_eq!(entries(&font.recipe(&arabic, "", &JOINING)), "0 1 | 2 /");
     }
 
     #[test]
