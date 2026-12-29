@@ -452,7 +452,7 @@ impl FontCollection {
     }
 
     pub fn config(&self) -> &Arc<Config> {
-        self.list().config(&self.options)
+        self.list().config(&self.options, self.store.as_ref())
     }
 
     pub fn report(&self) -> &ScanReport {

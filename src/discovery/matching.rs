@@ -509,6 +509,12 @@ impl Name {
             hash: key_hash(&key_source(text)),
         }
     }
+
+    /// Creates a [`Name`] from an already-interned `Arc<str>` and its
+    /// [`name_hash`]. O(1).
+    pub fn from_arc(text: Arc<str>, hash: u64) -> Name {
+        Name { text, hash }
+    }
 }
 
 impl PartialEq for Name {

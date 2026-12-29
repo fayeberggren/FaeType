@@ -27,7 +27,7 @@ use super::{Environment, Options, config, watch};
 
 /// The format of the files, in their names and headers; a change to what one
 /// holds, or to what makes it, increments it.
-pub(super) const FORMAT: u32 = 16;
+pub(super) const FORMAT: u32 = 17;
 
 const MAGIC: &[u8; 4] = b"FTfi";
 
@@ -53,10 +53,12 @@ const MOST: usize = 1024;
 pub struct Corrupt(pub &'static str);
 
 /// What a file holds, as its name ends: the index of every face
-/// ([`super::cache`]), what it and the looks rest on ([`super::basis`]), and the
-/// faces of one query ([`super::look`]).
+/// ([`super::cache`]), what it and the looks rest on ([`super::basis`]), the
+/// parsed configuration ([`super::config`]), and the faces of one query
+/// ([`super::look`]).
 pub(super) const FACES: &str = "faces";
 pub(super) const BASIS: &str = "basis";
+pub(super) const CONFIG: &str = "config";
 pub(super) const LOOK: &str = "look";
 
 /// A cache directory, for the programs of one environment.
@@ -185,10 +187,13 @@ impl Store {
         let now = SystemTime::now();
         let index = self.place(FACES, b"").0;
         let basis = self.place(BASIS, b"").0;
-        if let Ok((file, _)) = open_writable(&index) {
-            let _ = file.set_modified(now);
+        let config = self.place(CONFIG, b"").0;
+        for path in [&index, &config] {
+            if let Ok((file, _)) = open_writable(path) {
+                let _ = file.set_modified(now);
+            }
         }
-        let keep = [&index, &basis].map(|path| path.file_name());
+        let keep = [&index, &basis, &config].map(|path| path.file_name());
         let entries = fs::read_dir(&self.dir).into_iter().flatten().flatten();
         let own = entries.filter(|entry| {
             let name = entry.file_name();
@@ -352,6 +357,10 @@ impl Writer {
         self.0.extend(value.to_bits().to_le_bytes());
     }
 
+    pub fn f64(&mut self, value: f64) {
+        self.0.extend(value.to_bits().to_le_bytes());
+    }
+
     /// A length, then the bytes.
     pub fn bytes(&mut self, bytes: &[u8]) {
         self.u32(bytes.len() as u32);
@@ -388,6 +397,10 @@ impl<'a> Reader<'a> {
         Ok(self.take(N)?.try_into().expect("N bytes"))
     }
 
+    pub fn u8(&mut self) -> Result<u8, Corrupt> {
+        Ok(self.array::<1>()?[0])
+    }
+
     pub fn u32(&mut self) -> Result<u32, Corrupt> {
         Ok(u32::from_le_bytes(self.array()?))
     }
@@ -402,6 +415,10 @@ impl<'a> Reader<'a> {
 
     pub fn f32(&mut self) -> Result<f32, Corrupt> {
         Ok(f32::from_bits(self.u32()?))
+    }
+
+    pub fn f64(&mut self) -> Result<f64, Corrupt> {
+        Ok(f64::from_bits(self.u64()?))
     }
 
     /// A count of items of at least `size` bytes each, at most `max` and

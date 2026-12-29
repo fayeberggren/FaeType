@@ -36,24 +36,22 @@ pub(super) const DAY: Duration = Duration::from_secs(24 * 3600);
 
 /// What a stat of a path tells: its size, and its modification and status-change
 /// times.
-type Stamp = [i64; 3];
+pub(super) type Stamp = [i64; 3];
 
-/// The stamp of `path`, links followed; `None` where it can't be told. The
-/// status-change time of what an image of a package store holds is a constant:
-/// there its device and inode take that time's place, which name it as long as
-/// the system runs. O(path length).
-fn stamp(path: &Path) -> Option<Stamp> {
+/// Effective trust cutoff for `trusted` (shifted in tests by [`tests::LATER`]).
+/// O(1).
+pub(super) fn effective_trusted(trusted: i64) -> i64 {
+    #[cfg(test)]
+    let trusted = trusted + tests::LATER.get();
+    trusted
+}
+
+/// The stamp of `meta`. O(1).
+pub(super) fn stamp_meta(meta: &fs::Metadata) -> Option<Stamp> {
     /// A name for the system's present run, which a restart changes.
     static RUN: LazyLock<Option<Vec<u8>>> =
         LazyLock::new(|| fs::read("/proc/sys/kernel/random/boot_id").ok());
-    let meta = match fs::metadata(path) {
-        Ok(meta) => meta,
-        Err(error) => {
-            let nothing = matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory);
-            return nothing.then_some([-1, 0, 0]);
-        }
-    };
-    let mut changed = scan::ctime(&meta);
+    let mut changed = scan::ctime(meta);
     if scan::is_constant(changed) {
         let mut name = Writer(RUN.clone()?);
         name.u64(meta.dev());
@@ -61,7 +59,22 @@ fn stamp(path: &Path) -> Option<Stamp> {
         // Before every time of a change.
         changed = store::checksum(&name.0) as i64 | i64::MIN;
     }
-    Some([meta.len() as i64, scan::mtime(&meta), changed])
+    Some([meta.len() as i64, scan::mtime(meta), changed])
+}
+
+/// The stamp of `path`, links followed; `None` where it can't be told. The
+/// status-change time of what an image of a package store holds is a constant:
+/// there its device and inode take that time's place, which name it as long as
+/// the system runs. O(path length).
+pub(super) fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(error) => {
+            let nothing = matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory);
+            return nothing.then_some([-1, 0, 0]);
+        }
+    };
+    stamp_meta(&meta)
 }
 
 /// A basis whose stamps all held when it was read.
@@ -69,6 +82,8 @@ pub(super) struct Basis {
     stored: Stored,
     /// The checksum of the file of its index.
     pub index: u64,
+    /// The checksum of the cached configuration file, or 0 when none.
+    pub config: u64,
     /// The index's faces `<selectfont>` rejects, in ascending order.
     pub rejected: Vec<u32>,
 }
@@ -103,6 +118,7 @@ impl Basis {
     fn check(stored: Stored) -> Result<Option<Basis>, Corrupt> {
         let mut reader = Reader::new(stored.body());
         let index = reader.u64()?;
+        let config = reader.u64()?;
         let count = reader.count(4, scan::MAX_INDEX_FACES)?;
         let mut rejected = Vec::with_capacity(count);
         let mut previous = None;
@@ -122,59 +138,79 @@ impl Basis {
         }
         Ok(Some(Basis {
             index,
+            config,
             rejected,
             stored,
         }))
     }
 }
 
-/// The body of the basis file of `index`, in the file of the checksum `sum`, of
-/// whose faces `rejected` are left out, for a look that came to `looked`, the
-/// paths of the configuration and the font directories, and trusts times to
-/// `trusted`. `None` where a later change could go unseen. O(b + d log d) for the
-/// b bytes of the paths stamped, d of them directories and configuration, plus a
-/// stat of each.
+/// The body of the basis file of `index`, in the file of the checksum `sum`,
+/// with optional cached config checksum `config_sum`, of whose faces `rejected`
+/// are left out, for a look that came to `looked` (the paths of the
+/// configuration, optionally pre-stamped in `known_stamps`, and the font
+/// directories), and trusts times to `trusted`. `None` where a later change
+/// could go unseen. O(b + d log d) for the b bytes of the paths stamped, d of
+/// them directories and configuration, plus a stat of each not in
+/// `known_stamps`.
 pub(super) fn body(
     index: &Index,
     sum: u64,
+    config_sum: u64,
     rejected: &[u32],
     looked: &[PathBuf],
+    known_stamps: &[(PathBuf, Stamp)],
     trusted: i64,
 ) -> Option<Vec<u8>> {
-    #[cfg(test)]
-    let trusted = trusted + tests::LATER.get();
+    let trusted = effective_trusted(trusted);
     let mut files = index.files.iter();
     if files.any(|file| file.mtime == scan::UNVERIFIED) {
         return None;
     }
     let mut body = Writer::default();
     body.u64(sum);
+    body.u64(config_sum);
     body.u32(rejected.len() as u32);
     rejected.iter().for_each(|&face| body.u32(face));
-    let mut add = |path: &Path, present: bool| -> Option<()> {
-        let stamp = stamp(path)
-            .filter(|stamp| (!present || stamp[0] >= 0) && stamp[1].max(stamp[2]) <= trusted)?;
+    let mut add_stamp = |path: &Path, stamp: Stamp, present: bool| -> Option<()> {
+        if (present && stamp[0] < 0) || stamp[1].max(stamp[2]) > trusted {
+            return None;
+        }
         body.bytes(path.as_os_str().as_bytes());
         stamp.iter().for_each(|&word| body.i64(word));
         Some(())
     };
     // Each once: a root that is there is among the index's directories too.
-    let looked = looked.iter().map(|path| (path.as_os_str(), false));
+    // Known stamps come from the configuration scan that just ran.
+    let known = known_stamps
+        .iter()
+        .map(|(path, s)| (path.as_os_str(), false, Some(*s)));
+    let looked = looked.iter().map(|path| (path.as_os_str(), false, None));
     let directories = index
         .directories
         .iter()
-        .map(|directory| (directory.path.as_os_str(), true));
-    let mut paths: Vec<_> = looked.chain(directories).collect();
-    paths.sort_unstable_by(|a, b| a.0.cmp(b.0).then(b.1.cmp(&a.1)));
+        .map(|directory| (directory.path.as_os_str(), true, None));
+    let mut paths: Vec<_> = known.chain(looked).chain(directories).collect();
+    paths.sort_unstable_by(|a, b| {
+        a.0.cmp(b.0)
+            .then(b.1.cmp(&a.1))
+            .then(b.2.is_some().cmp(&a.2.is_some()))
+    });
     paths.dedup_by(|a, b| a.0 == b.0);
-    paths
-        .into_iter()
-        .try_for_each(|(path, present)| add(path.as_ref(), present))?;
+    for (path, present, known) in paths {
+        let s = match known {
+            Some(s) => s,
+            None => stamp(path.as_ref())?,
+        };
+        add_stamp(path.as_ref(), s, present)?;
+    }
     for directory in &index.directories {
         let managed = package_managed(&directory.path);
         for (name, kind) in directory.entries.iter() {
             if kind == Entry::Link || kind == Entry::File && !managed {
-                add(&directory.path.join(name), false)?;
+                let path = directory.path.join(name);
+                let s = stamp(&path)?;
+                add_stamp(&path, s, false)?;
             }
         }
     }

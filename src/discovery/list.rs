@@ -25,6 +25,8 @@ pub(super) struct List {
     pub sum: Option<u64>,
     /// The checksum of the basis file that tells whether it still holds.
     pub basis: Option<u64>,
+    /// The checksum of the cached configuration file tied to `basis`, or 0.
+    pub basis_config: u64,
     /// The index's faces that are kept, when any is rejected; else all are.
     selected: Option<Vec<FaceRecord>>,
     config: OnceLock<Arc<Config>>,
@@ -47,6 +49,7 @@ impl List {
             index,
             sum: None,
             basis: None,
+            basis_config: 0,
             selected,
             config: OnceLock::new(),
             families: OnceLock::new(),
@@ -62,6 +65,7 @@ impl List {
         Some(List {
             sum: Some(stored.sum),
             basis: Some(basis.sum()),
+            basis_config: basis.config,
             ..List::new(index, &basis.rejected)
         })
     }
@@ -78,10 +82,16 @@ impl List {
         self.selected.as_deref().unwrap_or(&self.index.faces)
     }
 
-    /// The configuration; for a list from the cache, read on first use. O(as
-    /// for [`Config::load`]) once.
-    pub fn config(&self, options: &Options) -> &Arc<Config> {
+    /// The configuration; for a list from the cache, read from the cached
+    /// configuration tied to its basis when present, else parsed on first use.
+    /// O(b) for cached config bytes, else O(as for [`Config::load`]) once.
+    pub fn config(&self, options: &Options, store: Option<&Store>) -> &Arc<Config> {
         self.config.get_or_init(|| {
+            if let Some(cached) =
+                store.and_then(|store| Config::read_held(store, self.basis_config))
+            {
+                return cached;
+            }
             let load = |root: &PathBuf| Arc::new(Config::load(root, &options.environment));
             options.config.as_ref().map(load).unwrap_or_default()
         })
@@ -170,22 +180,23 @@ pub(super) fn look(
 ) -> Option<(List, ScanReport)> {
     let began = SystemTime::now().duration_since(UNIX_EPOCH);
     let began = began.map_or(0, |now| i64::try_from(now.as_nanos()).unwrap_or(i64::MAX));
+    let trusted = began - scan::RACY;
     if let Some(watches) = &mut watches {
         watches.begin();
     }
     let told = watches.as_ref().is_some_and(|watches| !watches.everything);
-    let mut looked = Vec::new();
-    let config = match (&before.rests, &options.config) {
-        (Rests::Config(config), _) if told => Arc::clone(config),
-        (_, None) => Arc::default(),
+    let (config, config_stamps, config_sum) = match (&before.rests, &options.config) {
+        (Rests::Config(config), _) if told => (Arc::clone(config), Vec::new(), 0),
+        (_, None) => (Arc::default(), Vec::new(), 0),
         (_, Some(root)) => {
-            let mut look = |path: &Path| {
-                looked.push(path.to_owned());
-                if let Some(watches) = &mut watches {
-                    watches.configuration(path);
-                }
-            };
-            Arc::new(Config::load_with(root, &options.environment, &mut look))
+            let (config, stamps, sum) = Config::load_cached(
+                root,
+                &options.environment,
+                store,
+                trusted,
+                watches.as_deref_mut(),
+            );
+            (config, stamps, sum.unwrap_or(0))
         }
     };
     let roots = roots(options, &config);
@@ -212,10 +223,18 @@ pub(super) fn look(
         cache_error: None,
         rejected_faces: rejected.len(),
     };
-    looked.extend(roots);
     let basis = |sum| {
-        let trusted = began - scan::RACY;
-        whole.then(|| basis::body(&index, sum, &rejected, &looked, trusted))?
+        whole.then(|| {
+            basis::body(
+                &index,
+                sum,
+                config_sum,
+                &rejected,
+                &roots,
+                &config_stamps,
+                trusted,
+            )
+        })?
     };
     let mut new = sum.and_then(basis);
     let stands = !changed

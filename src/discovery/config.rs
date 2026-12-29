@@ -24,24 +24,43 @@
 //! [`Diagnostics`], as is every other element by name. Path text is
 //! trimmed of surrounding white space; other text is kept as written.
 
-use std::collections::{BTreeMap, HashSet};
-use std::fs;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, Metadata};
 use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
-use super::matching::Name;
+use super::basis::{self, Stamp};
+use super::matching::{self, Name};
 use super::rules::{
     Compare, Edit, FontPattern, FontProperty, Mode, Qual, Rule, Rules, Select, Step, Test,
     TestProperty, Value,
 };
-use super::{Environment, store};
-use crate::xml::{self, Element, Node};
+use super::store::{CONFIG, Corrupt, Reader as BinReader, Store, Writer};
+use super::watch::Watches;
+use super::{Environment, scan, store};
+use crate::lookup::Seed;
+use crate::xml::{self, Attribute, Event, Reader as XmlReader};
 
 /// The deepest include below the root file.
 pub const MAX_DEPTH: usize = 16;
 
 /// The largest configuration file read: 4 MiB.
 const MAX_FILE: u64 = 4 << 20;
+
+/// Bounds on untrusted cached configuration files.
+const MAX_STAMPS: usize = 1 << 14;
+const MAX_STRINGS: usize = 1 << 16;
+const MAX_DIRS: usize = 1 << 12;
+const MAX_RULES: usize = 1 << 14;
+const MAX_STEPS: usize = 256;
+const MAX_VALUES: usize = 1024;
+const MAX_GLOBS: usize = 1 << 12;
+const MAX_PATTERNS: usize = 1 << 12;
+const MAX_PATELTS: usize = 256;
+const MAX_OTHER: usize = 1 << 12;
 
 /// What reading the configuration skipped and why.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -90,6 +109,26 @@ pub struct Config {
     pub diagnostics: Diagnostics,
 }
 
+/// Exact-string interner so repeated family names across Fontconfig rules
+/// share one `Arc<str>` allocation.
+#[derive(Default)]
+struct Interner {
+    map: HashMap<Arc<str>, u64, Seed>,
+}
+
+impl Interner {
+    /// Interns `text` as a [`Name`]. O(length) expected.
+    fn name(&mut self, text: &str) -> Name {
+        if let Some((arc, &hash)) = self.map.get_key_value(text) {
+            return Name::from_arc(Arc::clone(arc), hash);
+        }
+        let arc: Arc<str> = text.into();
+        let hash = matching::name_hash(text);
+        self.map.insert(Arc::clone(&arc), hash);
+        Name::from_arc(arc, hash)
+    }
+}
+
 impl Config {
     /// The configuration of the root file `root` and its include tree.
     /// O(b) for the b bytes of the files read.
@@ -104,6 +143,17 @@ impl Config {
         environment: &Environment,
         watch: &mut dyn FnMut(&Path),
     ) -> Config {
+        Config::load_stamped(root, environment, watch).0
+    }
+
+    /// [`Config::load_with`], also returning the stamp of every touched path
+    /// (for reuse in basis construction and configuration caching).
+    /// O(b) for the b bytes of the files read.
+    pub(super) fn load_stamped(
+        root: &Path,
+        environment: &Environment,
+        watch: &mut dyn FnMut(&Path),
+    ) -> (Config, Vec<(PathBuf, Stamp)>) {
         let root = absolute(root);
         let mut loader = Loader {
             environment,
@@ -111,14 +161,20 @@ impl Config {
             config_dir: root.parent().map(Path::to_owned).unwrap_or_default(),
             read: HashSet::new(),
             directories: HashSet::new(),
+            intern: Interner::default(),
+            buf: Vec::new(),
+            text: String::new(),
+            stamps: Vec::new(),
             config: Config::default(),
         };
-        if loader.exists(&root) {
-            loader.file(&root, 0);
+        if let Some(meta) = loader.stat(&root) {
+            loader.file(&root, meta, 0);
         } else {
             loader.config.diagnostics.missing += 1;
         }
-        loader.config
+        loader.config.pattern_rules.compact();
+        loader.config.font_rules.compact();
+        (loader.config, loader.stamps)
     }
 
     /// The configuration of one document's text, includes not followed,
@@ -130,11 +186,97 @@ impl Config {
             config_dir: file.parent().map(Path::to_owned).unwrap_or_default(),
             read: HashSet::new(),
             directories: HashSet::new(),
+            intern: Interner::default(),
+            buf: Vec::new(),
+            text: String::new(),
+            stamps: Vec::new(),
             config: Config::default(),
         };
         loader.document(text, file, MAX_DEPTH);
+        loader.config.pattern_rules.compact();
+        loader.config.font_rules.compact();
         loader.config
     }
+
+    /// Loads the configuration from `store` when its cached stamps still hold
+    /// and are settled before `trusted`, else parses `root` from disk and
+    /// writes the cache when settled. Returns the configuration, its path
+    /// stamps, and the cache checksum if written or reused.
+    /// O(s) stats on hit for s config paths, else O(b) for b XML bytes.
+    pub(super) fn load_cached(
+        root: &Path,
+        environment: &Environment,
+        store: Option<&Store>,
+        trusted: i64,
+        mut watches: Option<&mut Watches>,
+    ) -> (Arc<Config>, Vec<(PathBuf, Stamp)>, Option<u64>) {
+        let effective = basis::effective_trusted(trusted);
+        if let Some(store) = store
+            && let Ok(Some(stored)) = store.read(CONFIG, b"")
+            && let Ok((config, stamps)) = decode_cached(stored.body())
+        {
+            let mut valid = !stamps.is_empty();
+            for (path, saved) in &stamps {
+                if let Some(watches) = &mut watches {
+                    watches.configuration(path);
+                }
+                if saved[1].max(saved[2]) > effective
+                    || (saved[0] >= 0 && scan::is_constant(saved[2]))
+                    || basis::stamp(path) != Some(*saved)
+                {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid {
+                return (Arc::new(config), stamps, Some(stored.sum));
+            }
+        }
+        let mut watch = |path: &Path| {
+            if let Some(watches) = &mut watches {
+                watches.configuration(path);
+            }
+        };
+        let (config, mut stamps) = Config::load_stamped(root, environment, &mut watch);
+        dedup_stamps(&mut stamps);
+        let cacheable = config.diagnostics.unreadable == 0
+            && !config.relative
+            && !stamps.is_empty()
+            && stamps.iter().all(|(_, s)| {
+                s[1].max(s[2]) <= effective && (s[0] < 0 || !scan::is_constant(s[2]))
+            });
+        let sum = if cacheable {
+            store.and_then(|store| {
+                let body = encode_cached(&config, &stamps);
+                store.write(CONFIG, b"", &body).ok()
+            })
+        } else {
+            None
+        };
+        (Arc::new(config), stamps, sum)
+    }
+
+    /// Reads the cached configuration whose file checksum matches `expected`
+    /// (already validated by a holding [`Basis`](super::basis::Basis)).
+    /// O(b) for b cached bytes.
+    pub(super) fn read_held(store: &Store, expected: u64) -> Option<Arc<Config>> {
+        if expected == 0 {
+            return None;
+        }
+        let stored = store.read(CONFIG, b"").ok()??;
+        if stored.sum != expected {
+            return None;
+        }
+        let (config, _) = decode_cached(stored.body()).ok()?;
+        Some(Arc::new(config))
+    }
+}
+
+/// Deduplicates `stamps` by path, keeping the first occurrence. O(s log s).
+fn dedup_stamps(stamps: &mut Vec<(PathBuf, Stamp)>) {
+    let mut seen: HashSet<PathBuf, Seed> =
+        HashSet::with_capacity_and_hasher(stamps.len(), Seed::default());
+    stamps.retain(|(path, _)| seen.insert(path.clone()));
 }
 
 /// `path` made absolute against the current directory, and [`clean`].
@@ -174,18 +316,6 @@ fn expand_home(text: &str, home: Option<&Path>) -> Option<PathBuf> {
         }
         None => Some(PathBuf::from(text)),
     }
-}
-
-/// An element's text: its text children joined. O(length).
-fn text(element: &Element) -> String {
-    element
-        .children
-        .iter()
-        .filter_map(|node| match node {
-            Node::Text(text) => Some(&**text),
-            Node::Element(_) => None,
-        })
-        .collect()
 }
 
 /// The boolean that `text` writes, `true` or `false` in `fonts-conf(5)`, by
@@ -241,44 +371,699 @@ fn constant(name: &str) -> Option<f64> {
     })
 }
 
-/// A value element, `None` for another expression. O(length).
-fn value(element: &Element) -> Option<Value> {
-    let content = text(element);
-    match element.name {
-        "string" => Some(Value::String(Name::new(&content))),
-        "int" | "double" => content.trim().parse().ok().map(Value::Number),
-        "bool" => boolean(&content).map(Value::Bool),
-        "const" => constant(content.trim()).map(Value::Number),
-        _ => None,
-    }
-}
-
-/// The `<range>` of two numbers, the lower first; `None` for another.
-/// O(length).
-fn range(element: &Element) -> Option<Value> {
-    let mut ends = element.elements().map(value);
-    match (ends.next()??, ends.next()??, ends.next()) {
-        (Value::Number(low), Value::Number(high), None) if low <= high => {
-            Some(Value::Range(low, high))
-        }
-        _ => None,
-    }
-}
-
-/// What `read` finds in each of `values`, `None` when one is no value or
-/// not of its type. O(values).
-fn typed<T>(
-    values: impl Iterator<Item = Option<Value>>,
-    read: impl Fn(Value) -> Option<T>,
-) -> Option<Vec<T>> {
-    values.map(|value| value.and_then(&read)).collect()
-}
-
 /// Which rules a `<match>` joins.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Target {
     Pattern,
     Font,
+}
+
+/// A parsed top-level directive buffered until its XML document finishes
+/// well-formed, so a malformed document counts for nothing.
+enum DocItem {
+    Dir {
+        prefix: DirPrefix,
+        content: String,
+    },
+    Include {
+        xdg: bool,
+        ignore_missing: bool,
+        content: String,
+    },
+    PatternRule(Rule),
+    FontRule(Rule),
+    Glob {
+        accept: bool,
+        content: String,
+    },
+    Pattern {
+        accept: bool,
+        pattern: FontPattern,
+    },
+    Other(String),
+}
+
+#[derive(Clone, Copy)]
+enum DirPrefix {
+    Default,
+    Xdg,
+    Relative,
+}
+
+#[derive(Default)]
+struct DocDelta {
+    items: Vec<DocItem>,
+    skipped_matches: usize,
+    skipped_edits: usize,
+    invalid: usize,
+    skipped_selectors: usize,
+}
+
+/// Advances `reader` past the matching `Event::End` of the current open
+/// element. O(bytes skipped).
+fn skip_element(reader: &mut XmlReader<'_>) -> Result<(), xml::Error> {
+    let mut depth = 1usize;
+    while depth > 0 {
+        match reader.event()? {
+            Event::Start(..) => depth += 1,
+            Event::End => depth -= 1,
+            Event::Text(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Reads direct text children of the current open element into `out`, skipping
+/// any nested child elements (matching `Element::children` text concatenation).
+/// O(bytes read).
+fn read_text(reader: &mut XmlReader<'_>, out: &mut String) -> Result<(), xml::Error> {
+    out.clear();
+    let mut depth = 0usize;
+    loop {
+        match reader.event()? {
+            Event::Start(..) => depth += 1,
+            Event::End => {
+                if depth == 0 {
+                    return Ok(());
+                }
+                depth -= 1;
+            }
+            Event::Text(text) => {
+                if depth == 0 {
+                    out.push_str(&text);
+                }
+            }
+        }
+    }
+}
+
+/// Parses a value element whose start tag `name` was just consumed. O(bytes).
+fn parse_value(
+    reader: &mut XmlReader<'_>,
+    name: &str,
+    intern: &mut Interner,
+    text: &mut String,
+) -> Result<Option<Value>, xml::Error> {
+    match name {
+        "string" => {
+            read_text(reader, text)?;
+            Ok(Some(Value::String(intern.name(text))))
+        }
+        "int" | "double" => {
+            read_text(reader, text)?;
+            Ok(text.trim().parse().ok().map(Value::Number))
+        }
+        "bool" => {
+            read_text(reader, text)?;
+            Ok(boolean(text).map(Value::Bool))
+        }
+        "const" => {
+            read_text(reader, text)?;
+            Ok(constant(text.trim()).map(Value::Number))
+        }
+        _ => {
+            skip_element(reader)?;
+            Ok(None)
+        }
+    }
+}
+
+/// Parses a `<range>` element whose start tag was just consumed. O(bytes).
+fn parse_range(
+    reader: &mut XmlReader<'_>,
+    intern: &mut Interner,
+    text: &mut String,
+) -> Result<Option<Value>, xml::Error> {
+    let mut count = 0usize;
+    let mut ends = [None, None];
+    let mut bad = false;
+    loop {
+        match reader.event()? {
+            Event::Start(child, _) => {
+                let v = parse_value(reader, child, intern, text)?;
+                if count < 2 {
+                    ends[count] = v;
+                } else {
+                    bad = true;
+                }
+                count += 1;
+            }
+            Event::End => break,
+            Event::Text(_) => {}
+        }
+    }
+    if bad || count != 2 {
+        return Ok(None);
+    }
+    Ok(match (ends[0].take(), ends[1].take()) {
+        (Some(Value::Number(low)), Some(Value::Number(high))) if low <= high => {
+            Some(Value::Range(low, high))
+        }
+        _ => None,
+    })
+}
+
+/// A parsed test: kept, dropped as Fontconfig drops it, or one discovery
+/// does not evaluate, which skips its whole rule.
+enum Parsed<T> {
+    Kept(T),
+    Dropped,
+    Unsupported,
+}
+
+/// Parsed header of a `<test>` element, extracted before advancing `reader`.
+enum TestHead {
+    Keep {
+        request: bool,
+        qual: Qual,
+        property: TestProperty,
+        compare: Compare,
+        ignore_blanks: bool,
+    },
+    Drop,
+    Unsupported,
+}
+
+/// Decodes `<test>` attributes before advancing `reader`. O(attributes).
+fn test_head(attrs: &[Attribute<'_>], target: Target) -> TestHead {
+    let attr = |name: &str| xml::attribute(attrs, name);
+    let request = match (attr("target"), target) {
+        (None | Some("default"), _) | (Some("pattern"), Target::Pattern) => false,
+        (Some("pattern"), Target::Font) => true,
+        (Some("font"), Target::Font) => false,
+        (Some("font" | "scan"), _) => return TestHead::Unsupported,
+        (Some(_), _) => return TestHead::Drop,
+    };
+    let qual = match attr("qual") {
+        None | Some("any") => Qual::Any,
+        Some("all") => Qual::All,
+        Some("first") => Qual::First,
+        Some("not_first") => Qual::NotFirst,
+        Some(_) => return TestHead::Drop,
+    };
+    let property = match attr("name") {
+        Some("family") => TestProperty::Family,
+        Some("weight") => TestProperty::Weight,
+        Some("size") => TestProperty::Size,
+        Some(_) => return TestHead::Unsupported,
+        None => return TestHead::Drop,
+    };
+    let compare = match attr("compare") {
+        None | Some("eq") => Compare::Eq,
+        Some("not_eq") => Compare::NotEq,
+        Some("less") => Compare::Less,
+        Some("less_eq") => Compare::LessEq,
+        Some("more") => Compare::More,
+        Some("more_eq") => Compare::MoreEq,
+        Some("contains") => Compare::Contains,
+        Some("not_contains") => Compare::NotContains,
+        Some(_) => return TestHead::Drop,
+    };
+    let ignore_blanks = attr("ignore-blanks").and_then(boolean).unwrap_or(false);
+    TestHead::Keep {
+        request,
+        qual,
+        property,
+        compare,
+        ignore_blanks,
+    }
+}
+
+/// Parses a `<test>` element's children given its decoded `head`. O(its bytes).
+fn parse_test(
+    reader: &mut XmlReader<'_>,
+    head: TestHead,
+    intern: &mut Interner,
+    text: &mut String,
+) -> Result<Parsed<Test>, xml::Error> {
+    let TestHead::Keep {
+        request,
+        qual,
+        property,
+        compare,
+        ignore_blanks,
+    } = head
+    else {
+        skip_element(reader)?;
+        return Ok(match head {
+            TestHead::Drop => Parsed::Dropped,
+            _ => Parsed::Unsupported,
+        });
+    };
+    let mut values = Vec::new();
+    let mut unsupported = false;
+    loop {
+        match reader.event()? {
+            Event::Start(child, _) => {
+                if unsupported {
+                    skip_element(reader)?;
+                } else {
+                    match parse_value(reader, child, intern, text)? {
+                        Some(v) => values.push(v),
+                        None => unsupported = true,
+                    }
+                }
+            }
+            Event::End => break,
+            Event::Text(_) => {}
+        }
+    }
+    if unsupported {
+        return Ok(Parsed::Unsupported);
+    }
+    if values.is_empty() {
+        return Ok(Parsed::Dropped);
+    }
+    Ok(Parsed::Kept(Test {
+        request,
+        qual,
+        property,
+        compare,
+        ignore_blanks,
+        values,
+    }))
+}
+
+/// Parsed header of an `<edit>` element, extracted before advancing `reader`.
+enum EditHead {
+    Keep { kind: u8, mode: Mode },
+    Invalid,
+    Skipped,
+}
+
+/// Decodes `<edit>` attributes before advancing `reader`. O(attributes).
+fn edit_head(attrs: &[Attribute<'_>], target: Target) -> EditHead {
+    let attr = |name: &str| xml::attribute(attrs, name);
+    let Some(property) = attr("name") else {
+        return EditHead::Invalid;
+    };
+    let kind = match (property, target) {
+        ("family", Target::Pattern) => 0u8,
+        ("hintstyle", _) => 1,
+        ("embeddedbitmap", _) => 2,
+        _ => return EditHead::Skipped,
+    };
+    let mode = match attr("mode") {
+        None | Some("assign") => Mode::Assign,
+        Some("assign_replace") => Mode::AssignReplace,
+        Some("prepend") => Mode::Prepend,
+        Some("prepend_first") => Mode::PrependFirst,
+        Some("append") => Mode::Append,
+        Some("append_last") => Mode::AppendLast,
+        Some("delete") => Mode::Delete,
+        Some("delete_all") => Mode::DeleteAll,
+        Some(_) => return EditHead::Invalid,
+    };
+    EditHead::Keep { kind, mode }
+}
+
+/// Parses an `<edit>` element's children given its decoded `head`. O(its bytes).
+fn parse_edit(
+    reader: &mut XmlReader<'_>,
+    head: EditHead,
+    intern: &mut Interner,
+    text: &mut String,
+    delta: &mut DocDelta,
+) -> Result<Option<Edit>, xml::Error> {
+    let EditHead::Keep { kind, mode } = head else {
+        skip_element(reader)?;
+        match head {
+            EditHead::Invalid => delta.invalid += 1,
+            _ => delta.skipped_edits += 1,
+        }
+        return Ok(None);
+    };
+    let deletes = matches!(mode, Mode::Delete | Mode::DeleteAll);
+    if deletes {
+        skip_element(reader)?;
+        return Ok(Some(match kind {
+            0 => Edit::Family(mode, Vec::new()),
+            1 => Edit::HintStyle(mode, Vec::new()),
+            _ => Edit::EmbeddedBitmap(mode, Vec::new()),
+        }));
+    }
+    let mut names = Vec::new();
+    let mut styles = Vec::new();
+    let mut bools = Vec::new();
+    let mut ok = true;
+    loop {
+        match reader.event()? {
+            Event::Start(child, _) => {
+                if !ok {
+                    skip_element(reader)?;
+                    continue;
+                }
+                match (kind, parse_value(reader, child, intern, text)?) {
+                    (0, Some(Value::String(name))) => names.push(name),
+                    (1, Some(Value::Number(style))) => styles.push(style),
+                    (2, Some(Value::Bool(b))) => bools.push(b),
+                    _ => ok = false,
+                }
+            }
+            Event::End => break,
+            Event::Text(_) => {}
+        }
+    }
+    if !ok {
+        delta.skipped_edits += 1;
+        return Ok(None);
+    }
+    Ok(Some(match kind {
+        0 => Edit::Family(mode, names),
+        1 => Edit::HintStyle(mode, styles),
+        _ => Edit::EmbeddedBitmap(mode, bools),
+    }))
+}
+
+/// Parses an `<alias>` element whose start tag was just consumed. O(its bytes).
+fn parse_alias(
+    reader: &mut XmlReader<'_>,
+    intern: &mut Interner,
+    text: &mut String,
+    delta: &mut DocDelta,
+) -> Result<(), xml::Error> {
+    let mut tests = Vec::new();
+    let mut families = Vec::new();
+    let mut kinds: [Option<Step>; 3] = [None, None, None];
+    loop {
+        let (mode, kind) = match reader.event()? {
+            Event::End => break,
+            Event::Text(_) => continue,
+            Event::Start("family", _) => {
+                read_text(reader, text)?;
+                families.push(Value::String(intern.name(text)));
+                continue;
+            }
+            Event::Start("test", attrs) => {
+                let head = test_head(attrs, Target::Pattern);
+                match parse_test(reader, head, intern, text)? {
+                    Parsed::Kept(test) => tests.push(Step::Test(test)),
+                    Parsed::Dropped => delta.invalid += 1,
+                    Parsed::Unsupported => {
+                        delta.skipped_matches += 1;
+                        skip_element(reader)?;
+                        return Ok(());
+                    }
+                }
+                continue;
+            }
+            Event::Start("prefer", _) => (Mode::Prepend, 0),
+            Event::Start("accept", _) => (Mode::Append, 1),
+            Event::Start("default", _) => (Mode::AppendLast, 2),
+            Event::Start(other, _) => {
+                let other = other.to_owned();
+                skip_element(reader)?;
+                delta.items.push(DocItem::Other(other));
+                continue;
+            }
+        };
+        let mut names = Vec::new();
+        loop {
+            match reader.event()? {
+                Event::Start("family", _) => {
+                    read_text(reader, text)?;
+                    if kinds[kind].is_none() {
+                        names.push(intern.name(text));
+                    }
+                }
+                Event::Start(..) => skip_element(reader)?,
+                Event::End => break,
+                Event::Text(_) => {}
+            }
+        }
+        if !names.is_empty() && kinds[kind].is_none() {
+            kinds[kind] = Some(Step::Edit(Edit::Family(mode, names)));
+        }
+    }
+    let edits: Vec<Step> = kinds.into_iter().flatten().collect();
+    if families.is_empty() {
+        delta.invalid += 1;
+        return Ok(());
+    }
+    if edits.is_empty() {
+        return Ok(());
+    }
+    tests.push(Step::Test(Test {
+        request: false,
+        qual: Qual::Any,
+        property: TestProperty::Family,
+        compare: Compare::Eq,
+        ignore_blanks: true,
+        values: families,
+    }));
+    tests.extend(edits);
+    delta
+        .items
+        .push(DocItem::PatternRule(Rule { steps: tests }));
+    Ok(())
+}
+
+/// Decoded `<match target="...">`.
+enum MatchTarget {
+    Keep(Target),
+    Scan,
+    Invalid,
+}
+
+/// Parses a `<match>` element whose start tag was just consumed. O(its bytes).
+fn parse_match(
+    reader: &mut XmlReader<'_>,
+    target: MatchTarget,
+    intern: &mut Interner,
+    text: &mut String,
+    delta: &mut DocDelta,
+) -> Result<(), xml::Error> {
+    let target = match target {
+        MatchTarget::Keep(target) => target,
+        MatchTarget::Scan => {
+            delta.skipped_matches += 1;
+            skip_element(reader)?;
+            return Ok(());
+        }
+        MatchTarget::Invalid => {
+            delta.invalid += 1;
+            skip_element(reader)?;
+            return Ok(());
+        }
+    };
+    let mut steps = Vec::new();
+    let mut has_edit = false;
+    loop {
+        match reader.event()? {
+            Event::End => break,
+            Event::Text(_) => {}
+            Event::Start("test", attrs) => {
+                let head = test_head(attrs, target);
+                match parse_test(reader, head, intern, text)? {
+                    Parsed::Kept(test) => steps.push(Step::Test(test)),
+                    Parsed::Dropped => delta.invalid += 1,
+                    Parsed::Unsupported => {
+                        delta.skipped_matches += 1;
+                        skip_element(reader)?;
+                        return Ok(());
+                    }
+                }
+            }
+            Event::Start("edit", attrs) => {
+                let head = edit_head(attrs, target);
+                if let Some(edit) = parse_edit(reader, head, intern, text, delta)? {
+                    has_edit = true;
+                    steps.push(Step::Edit(edit));
+                }
+            }
+            Event::Start(other, _) => {
+                let other = other.to_owned();
+                skip_element(reader)?;
+                delta.items.push(DocItem::Other(other));
+            }
+        }
+    }
+    if has_edit {
+        let rule = Rule { steps };
+        delta.items.push(match target {
+            Target::Pattern => DocItem::PatternRule(rule),
+            Target::Font => DocItem::FontRule(rule),
+        });
+    }
+    Ok(())
+}
+
+/// Parses a `<selectfont>` element whose start tag was just consumed.
+/// O(its bytes).
+fn parse_selectfont(
+    reader: &mut XmlReader<'_>,
+    intern: &mut Interner,
+    text: &mut String,
+    delta: &mut DocDelta,
+) -> Result<(), xml::Error> {
+    loop {
+        let accept = match reader.event()? {
+            Event::End => break,
+            Event::Text(_) => continue,
+            Event::Start("acceptfont", _) => true,
+            Event::Start("rejectfont", _) => false,
+            Event::Start(..) => {
+                skip_element(reader)?;
+                delta.skipped_selectors += 1;
+                continue;
+            }
+        };
+        loop {
+            match reader.event()? {
+                Event::End => break,
+                Event::Text(_) => {}
+                Event::Start("glob", _) => {
+                    read_text(reader, text)?;
+                    delta.items.push(DocItem::Glob {
+                        accept,
+                        content: text.trim().to_owned(),
+                    });
+                }
+                Event::Start("pattern", _) => {
+                    let pattern = parse_pattern(reader, intern, text, delta)?;
+                    delta.items.push(DocItem::Pattern { accept, pattern });
+                }
+                Event::Start(..) => {
+                    skip_element(reader)?;
+                    delta.skipped_selectors += 1;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses a `<pattern>` of `<patelt>`s whose start tag was just consumed.
+/// O(its bytes).
+fn parse_pattern(
+    reader: &mut XmlReader<'_>,
+    intern: &mut Interner,
+    text: &mut String,
+    delta: &mut DocDelta,
+) -> Result<FontPattern, xml::Error> {
+    let mut pattern = FontPattern::default();
+    loop {
+        match reader.event()? {
+            Event::End => break,
+            Event::Text(_) => {}
+            Event::Start("patelt", attrs) => {
+                let property = match xml::attribute(attrs, "name") {
+                    Some("family") => FontProperty::Family,
+                    Some("style") => FontProperty::Style,
+                    Some("weight") => FontProperty::Weight,
+                    Some("width") => FontProperty::Width,
+                    Some("slant") => FontProperty::Slant,
+                    Some("color") => FontProperty::Color,
+                    Some("variable") => FontProperty::Variable,
+                    Some("scalable") => FontProperty::Scalable,
+                    Some("outline") => FontProperty::Outline,
+                    _ => FontProperty::Unknown,
+                };
+                let mut values = Vec::new();
+                let mut unread = false;
+                loop {
+                    match reader.event()? {
+                        Event::End => break,
+                        Event::Text(_) => {}
+                        Event::Start("const", _) => {
+                            if let Some(v) = parse_value(reader, "const", intern, text)? {
+                                values.push(v);
+                            }
+                        }
+                        Event::Start("range", _) => match parse_range(reader, intern, text)? {
+                            Some(v) => values.push(v),
+                            None => {
+                                unread = true;
+                                values.push(Value::Unread);
+                            }
+                        },
+                        Event::Start(
+                            name @ ("string" | "int" | "double" | "bool" | "charset" | "langset"),
+                            _,
+                        ) => match parse_value(reader, name, intern, text)? {
+                            Some(v) => values.push(v),
+                            None => {
+                                unread = true;
+                                values.push(Value::Unread);
+                            }
+                        },
+                        Event::Start(..) => skip_element(reader)?,
+                    }
+                }
+                if property == FontProperty::Unknown || unread {
+                    delta.skipped_selectors += 1;
+                }
+                pattern.elements.push((property, values));
+            }
+            Event::Start(..) => skip_element(reader)?,
+        }
+    }
+    Ok(pattern)
+}
+
+/// Streams a single Fontconfig XML document into `DocDelta`. O(its bytes).
+fn parse_document(
+    text: &str,
+    intern: &mut Interner,
+    scratch: &mut String,
+) -> Result<Option<DocDelta>, xml::Error> {
+    let mut reader = XmlReader::new(text, usize::MAX)?;
+    match reader.event()? {
+        Event::Start("fontconfig", _) => {}
+        _ => return Ok(None),
+    }
+    let mut delta = DocDelta::default();
+    loop {
+        match reader.event()? {
+            Event::End => return Ok(Some(delta)),
+            Event::Text(_) => {}
+            Event::Start("dir", attrs) => {
+                let prefix = match xml::attribute(attrs, "prefix") {
+                    Some("xdg") => DirPrefix::Xdg,
+                    Some("relative") => DirPrefix::Relative,
+                    _ => DirPrefix::Default,
+                };
+                read_text(&mut reader, scratch)?;
+                let content = scratch.trim();
+                if !content.is_empty() {
+                    delta.items.push(DocItem::Dir {
+                        prefix,
+                        content: content.to_owned(),
+                    });
+                }
+            }
+            Event::Start("include", attrs) => {
+                let xdg = xml::attribute(attrs, "prefix") == Some("xdg");
+                let ignore_missing = xml::attribute(attrs, "ignore_missing")
+                    .and_then(boolean)
+                    .unwrap_or(false);
+                read_text(&mut reader, scratch)?;
+                delta.items.push(DocItem::Include {
+                    xdg,
+                    ignore_missing,
+                    content: scratch.trim().to_owned(),
+                });
+            }
+            Event::Start("alias", _) => parse_alias(&mut reader, intern, scratch, &mut delta)?,
+            Event::Start("match", attrs) => {
+                let target = match xml::attribute(attrs, "target") {
+                    None | Some("pattern") => MatchTarget::Keep(Target::Pattern),
+                    Some("font") => MatchTarget::Keep(Target::Font),
+                    Some("scan") => MatchTarget::Scan,
+                    Some(_) => MatchTarget::Invalid,
+                };
+                parse_match(&mut reader, target, intern, scratch, &mut delta)?
+            }
+            Event::Start("selectfont", _) => {
+                parse_selectfont(&mut reader, intern, scratch, &mut delta)?
+            }
+            Event::Start(other, _) => {
+                let other = other.to_owned();
+                skip_element(&mut reader)?;
+                delta.items.push(DocItem::Other(other));
+            }
+        }
+    }
 }
 
 struct Loader<'a> {
@@ -287,30 +1072,54 @@ struct Loader<'a> {
     watch: &'a mut dyn FnMut(&Path),
     /// Where relative includes are found.
     config_dir: PathBuf,
-    /// The canonical paths of the files and directories read.
-    read: HashSet<PathBuf>,
+    /// `(dev, ino)` of the files and directories read, avoiding `canonicalize`.
+    read: HashSet<(u64, u64)>,
     /// The `<dir>` directories so far.
     directories: HashSet<PathBuf>,
+    /// Exact-string interner for family names.
+    intern: Interner,
+    /// Reusable file-reading byte buffer.
+    buf: Vec<u8>,
+    /// Reusable element-text buffer.
+    text: String,
+    /// Stamps of every path looked at (present or missing).
+    stamps: Vec<(PathBuf, Stamp)>,
     config: Config,
 }
 
 impl Loader<'_> {
-    /// Whether there is a file or directory at `path`, from now on watched.
-    fn exists(&mut self, path: &Path) -> bool {
+    /// Watches `path`, stats it, and records its stamp (or missing stamp).
+    /// O(path length).
+    fn stat(&mut self, path: &Path) -> Option<Metadata> {
         (self.watch)(path);
-        fs::metadata(path).is_ok()
+        match fs::metadata(path) {
+            Ok(meta) => {
+                if let Some(s) = basis::stamp_meta(&meta) {
+                    self.stamps.push((path.to_owned(), s));
+                }
+                Some(meta)
+            }
+            Err(error) => {
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) {
+                    self.stamps.push((path.to_owned(), [-1, 0, 0]));
+                }
+                None
+            }
+        }
     }
 
-    /// Reads the file or directory at `path`, `depth` includes below the
-    /// root. O(its bytes and those of its includes), and O(e log e) for a
-    /// directory of e entries.
-    fn file(&mut self, path: &Path, depth: usize) {
-        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-        if !self.read.insert(canonical) {
+    /// Reads the file or directory at `path` (whose metadata is `meta`),
+    /// `depth` includes below the root. O(its bytes and those of its includes),
+    /// and O(e log e) for a directory of e entries.
+    fn file(&mut self, path: &Path, meta: Metadata, depth: usize) {
+        if !self.read.insert((meta.dev(), meta.ino())) {
             self.config.diagnostics.repeated += 1;
             return;
         }
-        if path.is_dir() {
+        if meta.is_dir() {
             let entries = fs::read_dir(path).and_then(Iterator::collect::<io::Result<Vec<_>>>);
             let Ok(entries) = entries else {
                 self.config.diagnostics.unreadable += 1;
@@ -328,86 +1137,133 @@ impl Loader<'_> {
                 .collect();
             files.sort();
             for file in files {
-                (self.watch)(&file);
-                self.file(&file, depth);
+                match self.stat(&file) {
+                    Some(child_meta) => self.file(&file, child_meta, depth),
+                    None => self.config.diagnostics.malformed += 1,
+                }
             }
+            return;
+        }
+        if !meta.is_file() {
+            #[cfg(test)]
+            super::watch::tests::looked(path);
+            self.config.diagnostics.malformed += 1;
             return;
         }
         // Only a regular file, so a FIFO or device cannot block or feed
         // the read without end, and never past the limit.
-        let file = fs::metadata(path).is_ok_and(|meta| meta.is_file());
-        let mut bytes = Vec::new();
-        let read = file.then(|| {
+        self.buf.clear();
+        let read = (|| -> io::Result<()> {
             let (file, _) = store::open_regular(path)?;
-            file.take(MAX_FILE + 1).read_to_end(&mut bytes)
-        });
+            file.take(MAX_FILE + 1).read_to_end(&mut self.buf)?;
+            Ok(())
+        })();
         #[cfg(test)]
         super::watch::tests::looked(path);
-        if let Some(Err(_)) = read {
+        if read.is_err() {
             self.config.diagnostics.unreadable += 1;
             return;
         }
+        if self.buf.len() as u64 > MAX_FILE {
+            self.config.diagnostics.malformed += 1;
+            return;
+        }
+        // Temporarily take `buf` so recursive `<include>`s can reuse `self.buf`.
+        let bytes = std::mem::take(&mut self.buf);
         match String::from_utf8(bytes) {
-            Ok(text) if file && text.len() as u64 <= MAX_FILE => self.document(&text, path, depth),
-            _ => self.config.diagnostics.malformed += 1,
+            Ok(text) => {
+                self.document(&text, path, depth);
+                let mut recycled = text.into_bytes();
+                recycled.clear();
+                if recycled.capacity() > self.buf.capacity() {
+                    self.buf = recycled;
+                }
+            }
+            Err(err) => {
+                let mut recycled = err.into_bytes();
+                recycled.clear();
+                self.buf = recycled;
+                self.config.diagnostics.malformed += 1;
+            }
         }
     }
 
-    /// Reads one document's elements. O(its bytes and its includes').
+    /// Reads one document's elements, committing only if well-formed.
+    /// O(its bytes and its includes').
     fn document(&mut self, text: &str, path: &Path, depth: usize) {
-        let root = match xml::parse(text) {
-            Ok(root) if root.name == "fontconfig" => root,
+        let delta = match parse_document(text, &mut self.intern, &mut self.text) {
+            Ok(Some(delta)) => delta,
             _ => {
                 self.config.diagnostics.malformed += 1;
                 return;
             }
         };
-        self.config.diagnostics.files += 1;
-        for element in root.elements() {
-            match element.name {
-                "dir" => self.dir(element, path),
-                "include" => self.include(element, depth),
-                "alias" => self.alias(element),
-                "match" => self.matching(element),
-                "selectfont" => self.selectfont(element),
-                other => self.other(other),
+        let d = &mut self.config.diagnostics;
+        d.files += 1;
+        d.skipped_matches += delta.skipped_matches;
+        d.skipped_edits += delta.skipped_edits;
+        d.invalid += delta.invalid;
+        d.skipped_selectors += delta.skipped_selectors;
+        for item in delta.items {
+            match item {
+                DocItem::Dir { prefix, content } => self.dir(prefix, &content, path),
+                DocItem::Include {
+                    xdg,
+                    ignore_missing,
+                    content,
+                } => self.include(xdg, ignore_missing, &content, depth),
+                DocItem::PatternRule(rule) => self.config.pattern_rules.push(rule),
+                DocItem::FontRule(rule) => self.config.font_rules.push(rule),
+                DocItem::Glob { accept, content } => {
+                    let Some(glob) = expand_home(&content, self.environment.home.as_deref()) else {
+                        continue;
+                    };
+                    let glob = match glob.starts_with("..") {
+                        true => {
+                            self.config.relative = true;
+                            absolute(&glob)
+                        }
+                        false => clean(&glob),
+                    };
+                    let glob = glob.to_string_lossy().into_owned();
+                    let select = &mut self.config.select;
+                    match accept {
+                        true => select.accept_globs.push(glob),
+                        false => select.reject_globs.push(glob),
+                    }
+                }
+                DocItem::Pattern { accept, pattern } => {
+                    let select = &mut self.config.select;
+                    match accept {
+                        true => select.accept_patterns.push(pattern),
+                        false => select.reject_patterns.push(pattern),
+                    }
+                }
+                DocItem::Other(name) => {
+                    *self.config.diagnostics.other.entry(name).or_default() += 1;
+                }
             }
         }
-    }
-
-    /// Counts element `name` among the others. O(log k) for k names.
-    fn other(&mut self, name: &str) {
-        *self
-            .config
-            .diagnostics
-            .other
-            .entry(name.to_owned())
-            .or_default() += 1;
     }
 
     /// `<dir>`: one directory, or for `prefix="xdg"` one under each data
     /// directory, `$XDG_DATA_HOME` first, each added once. O(length × data
     /// directories).
-    fn dir(&mut self, element: &Element, file: &Path) {
-        let content = text(element);
-        let content = content.trim();
-        if content.is_empty() {
-            return;
-        }
+    fn dir(&mut self, prefix: DirPrefix, content: &str, file: &Path) {
         let environment = self.environment;
-        let bases: Vec<PathBuf> = match element.attribute("prefix") {
-            Some("xdg") => match &environment.data_home {
+        let bases: Vec<PathBuf> = match prefix {
+            DirPrefix::Xdg => match &environment.data_home {
                 Some(home) => std::iter::once(home)
                     .chain(&environment.data_dirs)
                     .map(|base| base.join(content))
                     .collect(),
                 None => return,
             },
-            Some("relative") => {
+            DirPrefix::Relative => {
                 let real = fs::canonicalize(file).unwrap_or_else(|_| file.to_owned());
                 vec![real.parent().unwrap_or(Path::new("/")).join(content)]
             }
-            _ => vec![PathBuf::from(content)],
+            DirPrefix::Default => vec![PathBuf::from(content)],
         };
         for base in bases {
             let text = base.to_string_lossy();
@@ -422,14 +1278,8 @@ impl Loader<'_> {
     }
 
     /// `<include>`: a file or directory, `depth` the includer's.
-    fn include(&mut self, element: &Element, depth: usize) {
-        let content = text(element);
-        let content = content.trim();
-        let ignore_missing = element
-            .attribute("ignore_missing")
-            .and_then(boolean)
-            .unwrap_or(false);
-        let named = if element.attribute("prefix") == Some("xdg") {
+    fn include(&mut self, xdg: bool, ignore_missing: bool, content: &str, depth: usize) {
+        let named = if xdg {
             match &self.environment.config_home {
                 Some(home) => Some(home.join(content)),
                 // Fontconfig ignores the element without a home.
@@ -440,9 +1290,11 @@ impl Loader<'_> {
         } else {
             Some(self.config_dir.join(content))
         };
-        let named = named.filter(|path| !content.is_empty() && self.exists(path));
+        let found = named
+            .filter(|_| !content.is_empty())
+            .and_then(|path| self.stat(&path).map(|meta| (path, meta)));
         let diagnostics = &mut self.config.diagnostics;
-        let Some(path) = named else {
+        let Some((path, meta)) = found else {
             if ignore_missing {
                 diagnostics.missing_ignored += 1;
             } else {
@@ -454,328 +1306,462 @@ impl Loader<'_> {
             diagnostics.too_deep += 1;
             return;
         }
-        self.file(&path, depth + 1);
-    }
-
-    /// `<alias>`: a test of its families, then `prepend` of `<prefer>`,
-    /// `append` of `<accept>`, and `append_last` of `<default>`, in that
-    /// order and the first non-empty one of each kind, as Fontconfig takes
-    /// them. O(children).
-    fn alias(&mut self, element: &Element) {
-        let mut tests = Vec::new();
-        let mut families = Vec::new();
-        // The `<prefer>`, `<accept>`, and `<default>` edits.
-        let mut kinds: [Option<Step>; 3] = [None, None, None];
-        for child in element.elements() {
-            let (mode, kind) = match child.name {
-                "family" => {
-                    families.push(Value::String(Name::new(&text(child))));
-                    continue;
-                }
-                "test" => {
-                    match self.test(child, Target::Pattern) {
-                        Parsed::Kept(test) => tests.push(Step::Test(test)),
-                        Parsed::Dropped => {}
-                        Parsed::Unsupported => {
-                            self.config.diagnostics.skipped_matches += 1;
-                            return;
-                        }
-                    }
-                    continue;
-                }
-                "prefer" => (Mode::Prepend, 0),
-                "accept" => (Mode::Append, 1),
-                "default" => (Mode::AppendLast, 2),
-                other => {
-                    self.other(other);
-                    continue;
-                }
-            };
-            let names: Vec<Name> = child
-                .elements()
-                .filter(|family| family.name == "family")
-                .map(|family| Name::new(&text(family)))
-                .collect();
-            if !names.is_empty() && kinds[kind].is_none() {
-                kinds[kind] = Some(Step::Edit(Edit::Family(mode, names)));
-            }
-        }
-        let edits: Vec<Step> = kinds.into_iter().flatten().collect();
-        if families.is_empty() {
-            self.config.diagnostics.invalid += 1;
-            return;
-        }
-        if edits.is_empty() {
-            return;
-        }
-        tests.push(Step::Test(Test {
-            request: false,
-            qual: Qual::Any,
-            property: TestProperty::Family,
-            compare: Compare::Eq,
-            ignore_blanks: true,
-            values: families,
-        }));
-        tests.extend(edits);
-        self.config.pattern_rules.push(Rule { steps: tests });
-    }
-
-    /// `<match>`: its tests and edits in order, or nothing when a test is
-    /// one discovery does not evaluate. O(its elements' bytes).
-    fn matching(&mut self, element: &Element) {
-        let target = match element.attribute("target") {
-            None | Some("pattern") => Target::Pattern,
-            Some("font") => Target::Font,
-            Some("scan") => {
-                self.config.diagnostics.skipped_matches += 1;
-                return;
-            }
-            Some(_) => {
-                self.config.diagnostics.invalid += 1;
-                return;
-            }
-        };
-        let mut steps = Vec::new();
-        for child in element.elements() {
-            match child.name {
-                "test" => match self.test(child, target) {
-                    Parsed::Kept(test) => steps.push(Step::Test(test)),
-                    Parsed::Dropped => {}
-                    Parsed::Unsupported => {
-                        self.config.diagnostics.skipped_matches += 1;
-                        return;
-                    }
-                },
-                "edit" => {
-                    if let Some(edit) = self.edit(child, target) {
-                        steps.push(Step::Edit(edit));
-                    }
-                }
-                other => self.other(other),
-            }
-        }
-        if steps.iter().any(|step| matches!(step, Step::Edit(_))) {
-            let rules = match target {
-                Target::Pattern => &mut self.config.pattern_rules,
-                Target::Font => &mut self.config.font_rules,
-            };
-            rules.push(Rule { steps });
-        }
-    }
-
-    /// A `<test>`. O(its values' bytes).
-    fn test(&mut self, element: &Element, target: Target) -> Parsed<Test> {
-        let request = match (element.attribute("target"), target) {
-            (None | Some("default"), _) | (Some("pattern"), Target::Pattern) => false,
-            (Some("pattern"), Target::Font) => true,
-            (Some("font"), Target::Font) => false,
-            (Some("font" | "scan"), _) => return Parsed::Unsupported,
-            (Some(_), _) => return self.dropped(),
-        };
-        let qual = match element.attribute("qual") {
-            None | Some("any") => Qual::Any,
-            Some("all") => Qual::All,
-            Some("first") => Qual::First,
-            Some("not_first") => Qual::NotFirst,
-            Some(_) => return self.dropped(),
-        };
-        let property = match element.attribute("name") {
-            Some("family") => TestProperty::Family,
-            Some("weight") => TestProperty::Weight,
-            Some("size") => TestProperty::Size,
-            Some(_) => return Parsed::Unsupported,
-            None => return self.dropped(),
-        };
-        let compare = match element.attribute("compare") {
-            None | Some("eq") => Compare::Eq,
-            Some("not_eq") => Compare::NotEq,
-            Some("less") => Compare::Less,
-            Some("less_eq") => Compare::LessEq,
-            Some("more") => Compare::More,
-            Some("more_eq") => Compare::MoreEq,
-            Some("contains") => Compare::Contains,
-            Some("not_contains") => Compare::NotContains,
-            Some(_) => return self.dropped(),
-        };
-        let ignore_blanks = element
-            .attribute("ignore-blanks")
-            .and_then(boolean)
-            .unwrap_or(false);
-        let mut values = Vec::new();
-        for child in element.elements() {
-            match value(child) {
-                Some(value) => values.push(value),
-                None => return Parsed::Unsupported,
-            }
-        }
-        if values.is_empty() {
-            return self.dropped();
-        }
-        Parsed::Kept(Test {
-            request,
-            qual,
-            property,
-            compare,
-            ignore_blanks,
-            values,
-        })
-    }
-
-    fn dropped<T>(&mut self) -> Parsed<T> {
-        self.config.diagnostics.invalid += 1;
-        Parsed::Dropped
-    }
-
-    /// An `<edit>`, `None` when dropped. O(its values' bytes).
-    fn edit(&mut self, element: &Element, target: Target) -> Option<Edit> {
-        let diagnostics = &mut self.config.diagnostics;
-        let Some(property) = element.attribute("name") else {
-            diagnostics.invalid += 1;
-            return None;
-        };
-        let written = matches!(
-            (property, target),
-            ("family", Target::Pattern) | ("hintstyle" | "embeddedbitmap", _)
-        );
-        if !written {
-            diagnostics.skipped_edits += 1;
-            return None;
-        }
-        let mode = match element.attribute("mode") {
-            None | Some("assign") => Mode::Assign,
-            Some("assign_replace") => Mode::AssignReplace,
-            Some("prepend") => Mode::Prepend,
-            Some("prepend_first") => Mode::PrependFirst,
-            Some("append") => Mode::Append,
-            Some("append_last") => Mode::AppendLast,
-            Some("delete") => Mode::Delete,
-            Some("delete_all") => Mode::DeleteAll,
-            Some(_) => {
-                diagnostics.invalid += 1;
-                return None;
-            }
-        };
-        let deletes = matches!(mode, Mode::Delete | Mode::DeleteAll);
-        let values = element.elements().filter(|_| !deletes).map(value);
-        let edit = match property {
-            "family" => typed(values, |value| match value {
-                Value::String(name) => Some(name),
-                _ => None,
-            })
-            .map(|names| Edit::Family(mode, names)),
-            "hintstyle" => typed(values, |value| match value {
-                Value::Number(style) => Some(style),
-                _ => None,
-            })
-            .map(|styles| Edit::HintStyle(mode, styles)),
-            _ => typed(values, |value| match value {
-                Value::Bool(value) => Some(value),
-                _ => None,
-            })
-            .map(|values| Edit::EmbeddedBitmap(mode, values)),
-        };
-        diagnostics.skipped_edits += usize::from(edit.is_none());
-        edit
-    }
-
-    /// `<selectfont>`: its `<acceptfont>` and `<rejectfont>` globs and
-    /// patterns. O(its elements' bytes).
-    fn selectfont(&mut self, element: &Element) {
-        for list in element.elements() {
-            let accept = match list.name {
-                "acceptfont" => true,
-                "rejectfont" => false,
-                _ => {
-                    self.config.diagnostics.skipped_selectors += 1;
-                    continue;
-                }
-            };
-            for selector in list.elements() {
-                match selector.name {
-                    "glob" => {
-                        // As Fontconfig takes it: `~` expanded, then
-                        // cleaned. A path matches a glob whole, so
-                        // `*.pcf.gz` matches in every directory, and only
-                        // a glob that starts with `..` is relative to the
-                        // current one.
-                        let content = text(selector);
-                        let Some(glob) =
-                            expand_home(content.trim(), self.environment.home.as_deref())
-                        else {
-                            continue;
-                        };
-                        let glob = match glob.starts_with("..") {
-                            true => {
-                                self.config.relative = true;
-                                absolute(&glob)
-                            }
-                            false => clean(&glob),
-                        };
-                        let glob = glob.to_string_lossy().into_owned();
-                        let select = &mut self.config.select;
-                        match accept {
-                            true => select.accept_globs.push(glob),
-                            false => select.reject_globs.push(glob),
-                        }
-                    }
-                    "pattern" => {
-                        let pattern = self.pattern(selector);
-                        let select = &mut self.config.select;
-                        match accept {
-                            true => select.accept_patterns.push(pattern),
-                            false => select.reject_patterns.push(pattern),
-                        }
-                    }
-                    _ => self.config.diagnostics.skipped_selectors += 1,
-                }
-            }
-        }
-    }
-
-    /// A `<pattern>` of `<patelt>`s. O(its elements' bytes).
-    fn pattern(&mut self, element: &Element) -> FontPattern {
-        let mut pattern = FontPattern::default();
-        for patelt in element.elements().filter(|e| e.name == "patelt") {
-            let property = match patelt.attribute("name") {
-                Some("family") => FontProperty::Family,
-                Some("style") => FontProperty::Style,
-                Some("weight") => FontProperty::Weight,
-                Some("width") => FontProperty::Width,
-                Some("slant") => FontProperty::Slant,
-                Some("color") => FontProperty::Color,
-                Some("variable") => FontProperty::Variable,
-                Some("scalable") => FontProperty::Scalable,
-                Some("outline") => FontProperty::Outline,
-                _ => FontProperty::Unknown,
-            };
-            // As in Fontconfig, an unknown constant and an element that is no
-            // value add none, and an element without values takes every face.
-            let values: Vec<Value> = (patelt.elements())
-                .filter_map(|element| {
-                    let read = match element.name {
-                        "const" => return value(element),
-                        "range" => range(element),
-                        "string" | "int" | "double" | "bool" | "charset" | "langset" => {
-                            value(element)
-                        }
-                        _ => return None,
-                    };
-                    Some(read.unwrap_or(Value::Unread))
-                })
-                .collect();
-            if property == FontProperty::Unknown || values.contains(&Value::Unread) {
-                self.config.diagnostics.skipped_selectors += 1;
-            }
-            pattern.elements.push((property, values));
-        }
-        pattern
+        self.file(&path, meta, depth + 1);
     }
 }
 
-/// A parsed test: kept, dropped as Fontconfig drops it, or one discovery
-/// does not evaluate, which skips its whole rule.
-enum Parsed<T> {
-    Kept(T),
-    Dropped,
-    Unsupported,
+/// String table builder for compact binary configuration encoding.
+#[derive(Default)]
+struct StringTable<'a> {
+    map: HashMap<&'a str, u32, Seed>,
+    list: Vec<&'a str>,
+}
+
+impl<'a> StringTable<'a> {
+    /// Returns the deduplicated index of `s`. O(length) expected.
+    fn intern(&mut self, s: &'a str) -> u32 {
+        if let Some(&id) = self.map.get(s) {
+            return id;
+        }
+        let id = self.list.len() as u32;
+        self.map.insert(s, id);
+        self.list.push(s);
+        id
+    }
+}
+
+/// Encodes `config` and its `stamps` into a compact binary payload. O(size).
+fn encode_cached<'a>(config: &'a Config, stamps: &[(PathBuf, Stamp)]) -> Vec<u8> {
+    let mut strings = StringTable::default();
+    let mut body = Writer::default();
+
+    let encode_value = |out: &mut Writer, strings: &mut StringTable<'a>, v: &'a Value| match v {
+        Value::String(name) => {
+            out.u8(0);
+            out.u32(strings.intern(&name.text));
+        }
+        Value::Number(n) => {
+            out.u8(1);
+            out.f64(*n);
+        }
+        Value::Bool(b) => {
+            out.u8(2);
+            out.u8(u8::from(*b));
+        }
+        Value::Range(lo, hi) => {
+            out.u8(3);
+            out.f64(*lo);
+            out.f64(*hi);
+        }
+        Value::Unread => out.u8(4),
+    };
+
+    let encode_mode = |mode: Mode| match mode {
+        Mode::Assign => 0u8,
+        Mode::AssignReplace => 1,
+        Mode::Prepend => 2,
+        Mode::PrependFirst => 3,
+        Mode::Append => 4,
+        Mode::AppendLast => 5,
+        Mode::Delete => 6,
+        Mode::DeleteAll => 7,
+    };
+
+    let encode_rules = |out: &mut Writer, strings: &mut StringTable<'a>, rules: &'a Rules| {
+        let slice = rules.slice();
+        out.u32(slice.len() as u32);
+        for rule in slice {
+            out.u32(rule.steps.len() as u32);
+            for step in &rule.steps {
+                match step {
+                    Step::Test(t) => {
+                        out.u8(0);
+                        out.u8(u8::from(t.request) | (u8::from(t.ignore_blanks) << 1));
+                        out.u8(match t.qual {
+                            Qual::Any => 0,
+                            Qual::All => 1,
+                            Qual::First => 2,
+                            Qual::NotFirst => 3,
+                        });
+                        out.u8(match t.property {
+                            TestProperty::Family => 0,
+                            TestProperty::Weight => 1,
+                            TestProperty::Size => 2,
+                        });
+                        out.u8(match t.compare {
+                            Compare::Eq => 0,
+                            Compare::NotEq => 1,
+                            Compare::Less => 2,
+                            Compare::LessEq => 3,
+                            Compare::More => 4,
+                            Compare::MoreEq => 5,
+                            Compare::Contains => 6,
+                            Compare::NotContains => 7,
+                        });
+                        out.u32(t.values.len() as u32);
+                        for v in &t.values {
+                            encode_value(out, strings, v);
+                        }
+                    }
+                    Step::Edit(Edit::Family(mode, names)) => {
+                        out.u8(1);
+                        out.u8(encode_mode(*mode));
+                        out.u32(names.len() as u32);
+                        for name in names {
+                            out.u32(strings.intern(&name.text));
+                        }
+                    }
+                    Step::Edit(Edit::HintStyle(mode, values)) => {
+                        out.u8(2);
+                        out.u8(encode_mode(*mode));
+                        out.u32(values.len() as u32);
+                        for &v in values {
+                            out.f64(v);
+                        }
+                    }
+                    Step::Edit(Edit::EmbeddedBitmap(mode, values)) => {
+                        out.u8(3);
+                        out.u8(encode_mode(*mode));
+                        out.u32(values.len() as u32);
+                        for &b in values {
+                            out.u8(u8::from(b));
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    // Directories.
+    body.u32(config.directories.len() as u32);
+    for dir in &config.directories {
+        body.bytes(dir.as_os_str().as_bytes());
+    }
+    // Pattern and font rules.
+    encode_rules(&mut body, &mut strings, &config.pattern_rules);
+    encode_rules(&mut body, &mut strings, &config.font_rules);
+    // Selectfont globs and patterns.
+    for globs in [&config.select.accept_globs, &config.select.reject_globs] {
+        body.u32(globs.len() as u32);
+        for g in globs {
+            body.bytes(g.as_bytes());
+        }
+    }
+    for patterns in [
+        &config.select.accept_patterns,
+        &config.select.reject_patterns,
+    ] {
+        body.u32(patterns.len() as u32);
+        for pat in patterns {
+            body.u32(pat.elements.len() as u32);
+            for (prop, vals) in &pat.elements {
+                body.u8(match prop {
+                    FontProperty::Family => 0,
+                    FontProperty::Style => 1,
+                    FontProperty::Weight => 2,
+                    FontProperty::Width => 3,
+                    FontProperty::Slant => 4,
+                    FontProperty::Color => 5,
+                    FontProperty::Variable => 6,
+                    FontProperty::Outline => 7,
+                    FontProperty::Scalable => 8,
+                    FontProperty::Unknown => 9,
+                });
+                body.u32(vals.len() as u32);
+                for v in vals {
+                    encode_value(&mut body, &mut strings, v);
+                }
+            }
+        }
+    }
+    body.u8(u8::from(config.relative));
+    let d = &config.diagnostics;
+    for count in [
+        d.files,
+        d.missing,
+        d.missing_ignored,
+        d.unreadable,
+        d.malformed,
+        d.too_deep,
+        d.repeated,
+        d.skipped_matches,
+        d.skipped_edits,
+        d.invalid,
+        d.skipped_selectors,
+    ] {
+        body.u32(count as u32);
+    }
+    body.u32(d.other.len() as u32);
+    for (name, &count) in &d.other {
+        body.u32(strings.intern(name));
+        body.u32(count as u32);
+    }
+
+    // Prefix with stamps and the deduplicated string table so decoding is one pass.
+    let mut out = Writer(Vec::with_capacity(
+        body.0.len() + stamps.len() * 64 + strings.list.len() * 24,
+    ));
+    out.u32(stamps.len() as u32);
+    for (path, s) in stamps {
+        out.bytes(path.as_os_str().as_bytes());
+        for &word in s {
+            out.i64(word);
+        }
+    }
+    out.u32(strings.list.len() as u32);
+    for s in &strings.list {
+        out.bytes(s.as_bytes());
+    }
+    out.0.extend_from_slice(&body.0);
+    out.0
+}
+
+/// Decodes an untrusted cached configuration file, validating every count,
+/// enum, path, float, string index, and trailing byte. O(bytes).
+fn decode_cached(data: &[u8]) -> Result<(Config, Vec<(PathBuf, Stamp)>), Corrupt> {
+    let mut r = BinReader::new(data);
+    let stamp_count = r.count(4 + 24, MAX_STAMPS)?;
+    let mut stamps = Vec::with_capacity(stamp_count);
+    for _ in 0..stamp_count {
+        let path = r.path()?.to_owned();
+        let s = [r.i64()?, r.i64()?, r.i64()?];
+        stamps.push((path, s));
+    }
+    let str_count = r.count(4, MAX_STRINGS)?;
+    let mut names = Vec::with_capacity(str_count);
+    for _ in 0..str_count {
+        let bytes = r.bytes()?;
+        let s = std::str::from_utf8(bytes).map_err(|_| Corrupt("config string"))?;
+        names.push(Name::new(s));
+    }
+    let get_name = |r: &mut BinReader<'_>| -> Result<Name, Corrupt> {
+        let idx = r.u32()? as usize;
+        names.get(idx).cloned().ok_or(Corrupt("string index"))
+    };
+    let decode_value = |r: &mut BinReader<'_>| -> Result<Value, Corrupt> {
+        match r.u8()? {
+            0 => Ok(Value::String(get_name(r)?)),
+            1 => {
+                let n = r.f64()?;
+                n.is_finite()
+                    .then_some(Value::Number(n))
+                    .ok_or(Corrupt("number"))
+            }
+            2 => match r.u8()? {
+                0 => Ok(Value::Bool(false)),
+                1 => Ok(Value::Bool(true)),
+                _ => Err(Corrupt("bool")),
+            },
+            3 => {
+                let (lo, hi) = (r.f64()?, r.f64()?);
+                (lo.is_finite() && hi.is_finite() && lo <= hi)
+                    .then_some(Value::Range(lo, hi))
+                    .ok_or(Corrupt("range"))
+            }
+            4 => Ok(Value::Unread),
+            _ => Err(Corrupt("value")),
+        }
+    };
+    let decode_mode = |byte: u8| -> Result<Mode, Corrupt> {
+        Ok(match byte {
+            0 => Mode::Assign,
+            1 => Mode::AssignReplace,
+            2 => Mode::Prepend,
+            3 => Mode::PrependFirst,
+            4 => Mode::Append,
+            5 => Mode::AppendLast,
+            6 => Mode::Delete,
+            7 => Mode::DeleteAll,
+            _ => return Err(Corrupt("mode")),
+        })
+    };
+    let decode_rules = |r: &mut BinReader<'_>| -> Result<Rules, Corrupt> {
+        let rule_count = r.count(4, MAX_RULES)?;
+        let mut rules = Rules::default();
+        for _ in 0..rule_count {
+            let step_count = r.count(2, MAX_STEPS)?;
+            let mut steps = Vec::with_capacity(step_count);
+            for _ in 0..step_count {
+                match r.u8()? {
+                    0 => {
+                        let flags = r.u8()?;
+                        if flags > 3 {
+                            return Err(Corrupt("test flags"));
+                        }
+                        let qual = match r.u8()? {
+                            0 => Qual::Any,
+                            1 => Qual::All,
+                            2 => Qual::First,
+                            3 => Qual::NotFirst,
+                            _ => return Err(Corrupt("qual")),
+                        };
+                        let property = match r.u8()? {
+                            0 => TestProperty::Family,
+                            1 => TestProperty::Weight,
+                            2 => TestProperty::Size,
+                            _ => return Err(Corrupt("property")),
+                        };
+                        let compare = match r.u8()? {
+                            0 => Compare::Eq,
+                            1 => Compare::NotEq,
+                            2 => Compare::Less,
+                            3 => Compare::LessEq,
+                            4 => Compare::More,
+                            5 => Compare::MoreEq,
+                            6 => Compare::Contains,
+                            7 => Compare::NotContains,
+                            _ => return Err(Corrupt("compare")),
+                        };
+                        let v_count = r.count(1, MAX_VALUES)?;
+                        let mut values = Vec::with_capacity(v_count);
+                        for _ in 0..v_count {
+                            values.push(decode_value(r)?);
+                        }
+                        steps.push(Step::Test(Test {
+                            request: flags & 1 != 0,
+                            ignore_blanks: flags & 2 != 0,
+                            qual,
+                            property,
+                            compare,
+                            values,
+                        }));
+                    }
+                    1 => {
+                        let mode = decode_mode(r.u8()?)?;
+                        let n_count = r.count(4, MAX_VALUES)?;
+                        let mut list = Vec::with_capacity(n_count);
+                        for _ in 0..n_count {
+                            list.push(get_name(r)?);
+                        }
+                        steps.push(Step::Edit(Edit::Family(mode, list)));
+                    }
+                    2 => {
+                        let mode = decode_mode(r.u8()?)?;
+                        let v_count = r.count(8, MAX_VALUES)?;
+                        let mut list = Vec::with_capacity(v_count);
+                        for _ in 0..v_count {
+                            let v = r.f64()?;
+                            if !v.is_finite() {
+                                return Err(Corrupt("hintstyle"));
+                            }
+                            list.push(v);
+                        }
+                        steps.push(Step::Edit(Edit::HintStyle(mode, list)));
+                    }
+                    3 => {
+                        let mode = decode_mode(r.u8()?)?;
+                        let v_count = r.count(1, MAX_VALUES)?;
+                        let mut list = Vec::with_capacity(v_count);
+                        for _ in 0..v_count {
+                            list.push(match r.u8()? {
+                                0 => false,
+                                1 => true,
+                                _ => return Err(Corrupt("bitmap")),
+                            });
+                        }
+                        steps.push(Step::Edit(Edit::EmbeddedBitmap(mode, list)));
+                    }
+                    _ => return Err(Corrupt("step")),
+                }
+            }
+            rules.push(Rule { steps });
+        }
+        rules.compact();
+        Ok(rules)
+    };
+
+    let dir_count = r.count(4, MAX_DIRS)?;
+    let mut directories = Vec::with_capacity(dir_count);
+    for _ in 0..dir_count {
+        directories.push(r.path()?.to_owned());
+    }
+    let pattern_rules = decode_rules(&mut r)?;
+    let font_rules = decode_rules(&mut r)?;
+
+    let decode_globs = |r: &mut BinReader<'_>| -> Result<Vec<String>, Corrupt> {
+        let count = r.count(4, MAX_GLOBS)?;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let s = std::str::from_utf8(r.bytes()?).map_err(|_| Corrupt("glob"))?;
+            out.push(s.to_owned());
+        }
+        Ok(out)
+    };
+    let decode_patterns = |r: &mut BinReader<'_>| -> Result<Vec<FontPattern>, Corrupt> {
+        let count = r.count(4, MAX_PATTERNS)?;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let e_count = r.count(5, MAX_PATELTS)?;
+            let mut elements = Vec::with_capacity(e_count);
+            for _ in 0..e_count {
+                let property = match r.u8()? {
+                    0 => FontProperty::Family,
+                    1 => FontProperty::Style,
+                    2 => FontProperty::Weight,
+                    3 => FontProperty::Width,
+                    4 => FontProperty::Slant,
+                    5 => FontProperty::Color,
+                    6 => FontProperty::Variable,
+                    7 => FontProperty::Outline,
+                    8 => FontProperty::Scalable,
+                    9 => FontProperty::Unknown,
+                    _ => return Err(Corrupt("font property")),
+                };
+                let v_count = r.count(1, MAX_VALUES)?;
+                let mut values = Vec::with_capacity(v_count);
+                for _ in 0..v_count {
+                    values.push(decode_value(r)?);
+                }
+                elements.push((property, values));
+            }
+            out.push(FontPattern { elements });
+        }
+        Ok(out)
+    };
+
+    let select = Select {
+        accept_globs: decode_globs(&mut r)?,
+        reject_globs: decode_globs(&mut r)?,
+        accept_patterns: decode_patterns(&mut r)?,
+        reject_patterns: decode_patterns(&mut r)?,
+    };
+    let relative = match r.u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(Corrupt("relative")),
+    };
+    let mut diagnostics = Diagnostics {
+        files: r.u32()? as usize,
+        missing: r.u32()? as usize,
+        missing_ignored: r.u32()? as usize,
+        unreadable: r.u32()? as usize,
+        malformed: r.u32()? as usize,
+        too_deep: r.u32()? as usize,
+        repeated: r.u32()? as usize,
+        skipped_matches: r.u32()? as usize,
+        skipped_edits: r.u32()? as usize,
+        invalid: r.u32()? as usize,
+        skipped_selectors: r.u32()? as usize,
+        other: BTreeMap::new(),
+    };
+    let other_count = r.count(8, MAX_OTHER)?;
+    for _ in 0..other_count {
+        let name = get_name(&mut r)?;
+        let count = r.u32()? as usize;
+        diagnostics.other.insert(name.text.to_string(), count);
+    }
+    if r.left() > 0 {
+        return Err(Corrupt("trailing bytes"));
+    }
+    Ok((
+        Config {
+            directories,
+            pattern_rules,
+            font_rules,
+            select,
+            relative,
+            diagnostics,
+        },
+        stamps,
+    ))
 }

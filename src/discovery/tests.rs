@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use super::rules::{self, Pattern, Rules};
-use super::store::{BASIS, FACES, checksum};
+use super::store::{BASIS, CONFIG, FACES, checksum};
 use super::*;
 use crate::chain::Chain;
 use crate::face::{FaceInstance, Scratch};
@@ -4536,7 +4536,7 @@ fn writing_the_cache_removes_what_nothing_uses() {
         .collect();
     left.sort();
     let mut expected = kept.map(|(name, _)| name.to_owned()).to_vec();
-    for kind in [FACES, BASIS] {
+    for kind in [FACES, BASIS, CONFIG] {
         let path = store(&root).place(kind, b"").0;
         expected.push(path.file_name().unwrap().to_str().unwrap().to_owned());
     }
@@ -5680,7 +5680,7 @@ fn a_hostile_cache_gives_no_worse_than_other_fonts() {
             .unwrap()
     };
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
-    for kind in ["look", "basis"] {
+    for kind in ["look", "basis", "config"] {
         let path = find(kind);
         let good = fs::read(&path).unwrap();
         for round in 0..400 {
@@ -5905,6 +5905,7 @@ fn rejects_crafted_look_basis_and_clean_edge_cases() {
     let store = store(&root);
     for rejected in [&[2_u32, 1][..], &[1, 1], &[scan::MAX_INDEX_FACES as u32]] {
         let mut body = store::Writer::default();
+        body.u64(0);
         body.u64(0);
         body.u32(rejected.len() as u32);
         rejected.iter().for_each(|&face| body.u32(face));

@@ -304,9 +304,9 @@ pub(crate) struct Rules {
     rules: Vec<Rule>,
     /// By a name, the rules that do nothing to a pattern without it, or
     /// without one of several such names, by number.
-    by_family: HashMap<Name, Vec<usize>, Seed>,
+    by_family: HashMap<Name, Vec<u32>, Seed>,
     /// The other rules.
-    always: Vec<usize>,
+    always: Vec<u32>,
     /// Whether any rule edits `hintstyle` or `embeddedbitmap`.
     rendering_edits: bool,
     /// Whether any rule has a test reading the request pattern.
@@ -318,7 +318,7 @@ pub(crate) struct Rules {
 impl Rules {
     /// Adds `rule` after the others. O(its steps and values) expected.
     pub fn push(&mut self, rule: Rule) {
-        let number = self.rules.len();
+        let number = self.rules.len() as u32;
         for step in &rule.steps {
             match step {
                 Step::Test(test) => {
@@ -349,6 +349,22 @@ impl Rules {
             None => self.always.push(number),
         }
         self.rules.push(rule);
+    }
+
+    /// The rules in document order. O(1).
+    pub fn slice(&self) -> &[Rule] {
+        &self.rules
+    }
+
+    /// Releases excess capacity after loading. O(r + f) for r rules and f
+    /// indexed family names.
+    pub fn compact(&mut self) {
+        self.rules.shrink_to_fit();
+        self.always.shrink_to_fit();
+        self.by_family.shrink_to_fit();
+        for list in self.by_family.values_mut() {
+            list.shrink_to_fit();
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -406,6 +422,7 @@ impl Rules {
         let mut any = false;
         let present = pattern.family.iter().flat_map(needing);
         for &rule in self.always.iter().chain(present) {
+            let rule = rule as usize;
             due[rule / 64] |= 1 << (rule % 64);
             any = true;
         }
@@ -419,7 +436,8 @@ impl Rules {
                 let rule = &self.rules[number];
                 if rule.run(pattern, request) {
                     let added = rule.added().flat_map(needing);
-                    for &later in added.filter(|&&later| later > number) {
+                    for &later in added.filter(|&&later| later as usize > number) {
+                        let later = later as usize;
                         due[later / 64] |= 1 << (later % 64);
                     }
                 }
