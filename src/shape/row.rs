@@ -106,27 +106,33 @@ impl<'a> Row<'a> {
     /// Makes room for `count` records of a run of `bytes`, for reading.
     pub fn reserve(&mut self, count: usize, bytes: usize) {
         self.records.reserve(count);
-        self.marks.reserve(count);
         self.breaks.bytes = bytes;
     }
 
     /// Puts `record` at the end, for reading.
     pub fn push(&mut self, record: Record) {
         self.records.push(record);
-        self.marks.push(ASK);
+        if !self.marks.is_empty() {
+            self.marks.push(ASK);
+        }
         self.holds = None;
     }
 
     /// Takes the records from `start` on out again, for reading.
     pub fn take_back(&mut self, start: Place) -> impl Iterator<Item = Record> {
-        self.marks.truncate(start);
+        if !self.marks.is_empty() {
+            self.marks.truncate(start);
+        }
         self.records.drain(start..)
     }
 
     /// Has the marks stand for the 64 entries of `word`: if they stood for others,
     /// all glyphs are to be asked. O(1), or O(glyphs) then.
     pub fn stand_for(&mut self, word: usize) {
-        if self.word != Some(word) {
+        if self.marks.is_empty() {
+            self.marks.resize(self.records.len(), ASK);
+            self.word = Some(word);
+        } else if self.word != Some(word) {
             self.touch(0..self.len());
             self.word = Some(word);
         }
@@ -147,7 +153,7 @@ impl<'a> Row<'a> {
     }
 
     pub fn mark_at(&self, place: Place) -> u64 {
-        self.marks[self.at(place)]
+        self.marks.get(self.at(place)).copied().unwrap_or(ASK)
     }
 
     /// The first place from `from` on whose marks have one of `entries`, or the
@@ -959,9 +965,11 @@ impl<'a> Row<'a> {
         if !self.passed.get_mut().is_empty() {
             self.cut(self.at(places.start)..self.at(places.end) + 1);
         }
-        for place in places.start.saturating_sub(1)..places.end {
-            let at = self.at(place);
-            self.marks[at] = ASK;
+        if !self.marks.is_empty() {
+            for place in places.start.saturating_sub(1)..places.end {
+                let at = self.at(place);
+                self.marks[at] = ASK;
+            }
         }
         self.changed = true;
     }
@@ -1016,8 +1024,10 @@ impl<'a> Row<'a> {
             let more = (count - self.room).max(rest.len() / 2);
             self.records.resize(rest.end + more, Record::default());
             self.records.copy_within(rest.clone(), rest.start + more);
-            self.marks.resize(rest.end + more, ASK);
-            self.marks.copy_within(rest.clone(), rest.start + more);
+            if !self.marks.is_empty() {
+                self.marks.resize(rest.end + more, ASK);
+                self.marks.copy_within(rest.clone(), rest.start + more);
+            }
             self.work.pass(rest.len() as u64);
             self.passed.get_mut().clear();
             self.room += more;
@@ -1045,7 +1055,9 @@ impl<'a> Row<'a> {
             self.work.pass(from.len() as u64);
             self.cut(to..to + from.len());
             self.records.copy_within(from.clone(), to);
-            self.marks.copy_within(from, to);
+            if !self.marks.is_empty() {
+                self.marks.copy_within(from, to);
+            }
         }
         self.gap = place;
     }

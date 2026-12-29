@@ -122,7 +122,7 @@ fn pass(job: &mut Job, number: u16) {
     let (bit, learns) = (1 << (number % 64), job.held.is_some());
     if entry.backwards {
         for place in (0..job.row.len()).rev() {
-            if job.row.mark_at(place) & bit != 0 {
+            if !learns || job.row.mark_at(place) & bit != 0 {
                 go_on(job, entry, &open, place, learns);
             }
         }
