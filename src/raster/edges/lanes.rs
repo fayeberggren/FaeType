@@ -6,7 +6,7 @@ use super::ONE;
 use super::cells::Bits;
 use super::form::{halve, piece};
 use super::pieces::numbers;
-use super::step::{Number, Step, step};
+use super::step::{Number, Step, step_with};
 use super::steps::{PAST, bits};
 use std::mem::MaybeUninit;
 use std::ops::{Add, BitAnd, BitOr, BitXor, Div, Mul, Sub};
@@ -163,9 +163,9 @@ pub trait Lanes: Vertical<F: Floats<I = Self::I>, I: Ints> {
         }
     }
 
-    /// Evaluates `step` for eight lanes; [`Four`] runs 4-lane passes (skipping
-    /// the upper half when `some & 0xf0 == 0`) so 16-register CPUs avoid spilling.
-    /// O(1).
+    /// Evaluates `step` for eight lanes with a fast zero-crossing skip; [`Four`]
+    /// runs 4-lane passes (skipping the upper half when `some & 0xf0 == 0`) so
+    /// 16-register CPUs avoid spilling. Bit-identical to [`step`]. O(1).
     #[inline(always)]
     fn eval_step(
         self,
@@ -174,7 +174,19 @@ pub trait Lanes: Vertical<F: Floats<I = Self::I>, I: Ints> {
         bounds: [Self::I; 2],
         _some: u8,
     ) -> Step<Self::I> {
-        step(p, line, bounds)
+        let zero = self.wholes(0);
+        step_with(
+            p,
+            line,
+            bounds,
+            #[inline(always)]
+            |low, high, next, bend| {
+                if (high[0].max(high[1]) - next).above(zero).signs() == 0 {
+                    return zero;
+                }
+                Step::past_of(low, high, next, bend)
+            },
+        )
     }
 
     /// Evaluates `Step::from_ends` with a fast zero-crossing skip for eight lanes;
@@ -188,7 +200,7 @@ pub trait Lanes: Vertical<F: Floats<I = Self::I>, I: Ints> {
         sag: Self::I,
         sign: Self::I,
     ) -> Step<Self::I> {
-        let (zero, one) = (self.wholes(0), self.wholes(1));
+        let zero = self.wholes(0);
         Step::from_ends(
             ends,
             across,
@@ -199,13 +211,7 @@ pub trait Lanes: Vertical<F: Floats<I = Self::I>, I: Ints> {
                 if (high[0].max(high[1]) - next).above(zero).signs() == 0 {
                     return zero;
                 }
-                let over0 = (high[0] - next).max(zero);
-                let wide0 = (high[0] - low[0]).max(one);
-                let sum0 = (over0 + (low[0] - next).max(zero) - bend).max(zero);
-                let over1 = (high[1] - next).max(zero);
-                let wide1 = (high[1] - low[1]).max(one);
-                let sum1 = (over1 + (low[1] - next).max(zero) - bend).max(zero);
-                (over0.min(wide0) * sum0).over(wide0) + (over1.min(wide1) * sum1).over(wide1)
+                Step::past_of(low, high, next, bend)
             },
         )
     }

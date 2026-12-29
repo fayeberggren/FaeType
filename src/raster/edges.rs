@@ -161,6 +161,50 @@ impl Figure {
     }
 }
 
+/// Copies `n` bytes from `src` to `dst` inline without calling glibc `memcpy`,
+/// preventing `vzeroupper` transitions inside SIMD kernels. O(n).
+#[inline(always)]
+fn copy_inline(dst: &mut [u8], src: &[u8]) {
+    let n = src.len();
+    debug_assert!(dst.len() >= n);
+    let (mut d, mut s) = (dst.as_mut_ptr(), src.as_ptr());
+    let mut rem = n;
+    // SAFETY: `rem` tracks remaining bytes within `dst[..n]` and `src[..n]`;
+    // unaligned `u64`/`u32`/`u16`/`u8` copies are valid for any alignment and
+    // slices do not overlap.
+    unsafe {
+        while rem >= 16 {
+            d.cast::<u64>().write_unaligned(s.cast::<u64>().read_unaligned());
+            d.add(8)
+                .cast::<u64>()
+                .write_unaligned(s.add(8).cast::<u64>().read_unaligned());
+            d = d.add(16);
+            s = s.add(16);
+            rem -= 16;
+        }
+        if rem >= 8 {
+            d.cast::<u64>().write_unaligned(s.cast::<u64>().read_unaligned());
+            d = d.add(8);
+            s = s.add(8);
+            rem -= 8;
+        }
+        if rem >= 4 {
+            d.cast::<u32>().write_unaligned(s.cast::<u32>().read_unaligned());
+            d = d.add(4);
+            s = s.add(4);
+            rem -= 4;
+        }
+        if rem >= 2 {
+            d.cast::<u16>().write_unaligned(s.cast::<u16>().read_unaligned());
+            d = d.add(2);
+            s = s.add(2);
+            rem -= 2;
+        }
+        if rem >= 1 {
+            *d = *s;
+        }
+    }
+}
 /// The changes that are held at a time, and those of a shape whose pixels are
 /// marked: a shape is drawn in bands of as many rows, but of [`LEAST`] at least.
 const WINDOW: usize = 8192;
@@ -485,30 +529,35 @@ impl Drawer {
         if mark {
             self.marks.find();
         }
-        let mut light = if width == stride {
-            Vec::new()
-        } else {
-            let mut buf = std::mem::take(&mut self.rows);
-            buf.resize(buf.len().max(pixels), 0);
-            buf
-        };
-        let target = if width == stride {
+        let target: &mut [u8] = if width == stride {
             &mut out[..pixels]
         } else {
-            &mut light[..pixels]
-        };
-        sure &= self.finish::<L, MARK>(l, view, shape.rule, mark, target);
-        if width != stride {
-            for (out, row) in out
-                .chunks_mut(stride)
-                .zip(light[..pixels].chunks_exact(width))
-            {
-                out[..width].copy_from_slice(row);
+            if self.rows.len() < pixels {
+                self.rows.resize(pixels, 0);
             }
-            self.rows = light;
+            &mut self.rows[..pixels]
+        };
+        sure &= Self::finish::<L, MARK>(
+            l,
+            &mut self.marks,
+            &mut self.image[..runs],
+            view,
+            shape.rule,
+            mark,
+            target,
+        );
+        if width != stride {
+            for (dst, row) in out.chunks_mut(stride).zip(self.rows[..pixels].chunks_exact(width)) {
+                copy_inline(dst, row);
+            }
         }
-        // All sums, or else what changed past the last pixel.
-        self.image[if mark { 0 } else { runs - 1 }..runs].fill([0; RUN]);
+        // `light` clears all chunks it consumes when `!mark`; only the trailing
+        // chunk touched past the last pixel needs clearing.
+        if mark {
+            self.image[..runs].fill([0; RUN]);
+        } else {
+            self.image[runs - 1] = [0; RUN];
+        }
         if !sure && !mark {
             self.marks.clear([0; 4]);
         }
@@ -553,28 +602,30 @@ impl Drawer {
     /// another, and tells whether 16 bits are sure to hold their sums.
     #[inline(always)]
     fn finish<L: Lanes, const MARK: bool>(
-        &mut self,
         l: L,
+        marks: &mut Marks,
+        image: &mut [[i16; RUN]],
         view: [i32; 4],
         rule: FillRule,
         mark: bool,
         out: &mut [u8],
     ) -> bool {
         if rule == FillRule::EvenOdd {
-            return self.light_even_odd::<L, MARK>(l, view, mark, out);
+            return Self::light_even_odd::<L, MARK>(l, marks, image, view, mark, out);
         }
         if !MARK || !mark {
-            self.light::<L, false, false>(l, view, out)
+            Self::light::<L, false, false>(l, marks, image, view, out)
         } else {
-            self.light::<L, false, true>(l, view, out)
+            Self::light::<L, false, true>(l, marks, image, view, out)
         }
     }
 
     #[cold]
     #[inline(never)]
     fn light_even_odd<L: Lanes, const MARK: bool>(
-        &mut self,
         l: L,
+        marks: &mut Marks,
+        image: &mut [[i16; RUN]],
         view: [i32; 4],
         mark: bool,
         out: &mut [u8],
@@ -583,9 +634,9 @@ impl Drawer {
             #[inline(always)]
             || {
                 if !MARK || !mark {
-                    self.light::<L, true, false>(l, view, out)
+                    Self::light::<L, true, false>(l, marks, image, view, out)
                 } else {
-                    self.light::<L, true, true>(l, view, out)
+                    Self::light::<L, true, true>(l, marks, image, view, out)
                 }
             },
         )
@@ -593,16 +644,17 @@ impl Drawer {
 
     #[inline(always)]
     fn light<L: Lanes, const EVEN_ODD: bool, const MARK: bool>(
-        &mut self,
         l: L,
+        marks: &mut Marks,
+        image: &mut [[i16; RUN]],
         view: [i32; 4],
         out: &mut [u8],
     ) -> bool {
-        let most = l.light::<EVEN_ODD, MARK>(&mut self.image, out);
+        let most = l.light::<EVEN_ODD, MARK>(image, out);
         let mut sure = i32::from(most) <= SURE * ONE;
         if MARK {
-            let sums = self.image.as_flattened();
-            sure &= self.marks.settle::<L, EVEN_ODD>(l, view, sums, out);
+            let sums = image.as_flattened();
+            sure &= marks.settle::<L, EVEN_ODD>(l, view, sums, out);
         }
         sure
     }

@@ -665,7 +665,20 @@ impl Lanes for Four {
         #[inline(never)]
         unsafe fn half<const H: usize>(p: &[I; 8], line: HalfI, bounds: [HalfI; 2]) -> Step<HalfI> {
             let ph = make(|k| HalfI(p[k].0[H]));
-            step(&ph, line, bounds)
+            let zero = HalfI(v::all(0));
+            step_with(
+                &ph,
+                line,
+                bounds,
+                #[inline(always)]
+                |low, high, next, bend| {
+                    // SAFETY: only constructed inside a `Four` kernel.
+                    if unsafe { v::signs((high[0].max(high[1]) - next).above(zero).0) } == 0 {
+                        return zero;
+                    }
+                    Step::past_of(low, high, next, bend)
+                },
+            )
         }
         // SAFETY: `self` proves that the CPU has the level.
         unsafe {

@@ -260,14 +260,15 @@ unsafe fn rows_of([a, b, c, d, e, f, g, h]: [__m256; 8]) -> [__m256; 8] {
     }
 }
 
-/// The sums of changes from the first to each, over `before`, and the last
-/// one in every lane.
+/// Local 16-lane prefix sums of `v` starting from 0 and the broadcast sum of
+/// all 16 lanes, independent of the incoming carry so consecutive chunks chain
+/// in one cycle.
 ///
 /// # Safety
 ///
 /// The CPU has AVX2.
 #[inline(always)]
-unsafe fn sum_of(v: __m256i, before: __m256i) -> (__m256i, __m256i) {
+unsafe fn prefix_of(v: __m256i) -> (__m256i, __m256i) {
     // SAFETY: the caller's.
     unsafe {
         let last = _mm256_set1_epi16(0x0f0e);
@@ -277,37 +278,33 @@ unsafe fn sum_of(v: __m256i, before: __m256i) -> (__m256i, __m256i) {
         // The lower half's last to all of the upper half.
         let low = _mm256_permute2x128_si256::<0x08>(v, v);
         let v = _mm256_add_epi16(v, _mm256_shuffle_epi8(low, last));
-        let v = _mm256_add_epi16(v, before);
         let high = _mm256_permute4x64_epi64::<0xff>(v);
         (v, _mm256_shuffle_epi8(high, last))
     }
 }
 
-/// [`Lanes::light`] of 16 pixels, from the `last` sum before them, the light of that,
-/// and the greatest magnitudes so far on.
+/// Branchless [`Lanes::light`] of 16 already-loaded changes, updating the
+/// running sum, greatest magnitude, and (when `UPDATE_LIGHT`) cached solid
+/// light vector. Eliminates per-chunk `testz` branch mispredictions on dense
+/// edge crossings.
 ///
 /// # Safety
 ///
 /// The CPU has AVX2.
 #[inline(always)]
-unsafe fn half<const EVEN_ODD: bool, const KEEP: bool>(
+unsafe fn half_loaded<const EVEN_ODD: bool, const KEEP: bool, const UPDATE_LIGHT: bool>(
     [sum, light, most]: &mut [__m256i; 3],
+    changes: __m256i,
     image: &mut [i16; HALF],
     out: &mut [u8; HALF],
 ) {
     let (image, out) = (image.as_mut_ptr().cast(), out.as_mut_ptr().cast());
     // SAFETY: the caller's; that is a vector of changes and half a one of light.
     unsafe {
-        let changes = _mm256_loadu_si256(image);
-        if _mm256_testz_si256(changes, changes) != 0 {
-            if KEEP {
-                _mm256_storeu_si256(image, *sum);
-            }
-            _mm_storeu_si128(out, _mm256_castsi256_si128(*light));
-            return;
-        }
-        let sums;
-        (sums, *sum) = sum_of(changes, *sum);
+        let (local, total) = prefix_of(changes);
+        let before = *sum;
+        let sums = _mm256_add_epi16(local, before);
+        *sum = _mm256_add_epi16(before, total);
         let left = if KEEP { sums } else { _mm256_setzero_si256() };
         _mm256_storeu_si256(image, left);
         // [`shade`], 255 for all that is more.
@@ -323,35 +320,96 @@ unsafe fn half<const EVEN_ODD: bool, const KEEP: bool>(
         let some = _mm256_mulhrs_epi16(sums, _mm256_set1_epi16(255 * 32));
         let some = _mm256_permute4x64_epi64::<0b10_10_10_00>(_mm256_packus_epi16(some, some));
         _mm_storeu_si128(out, _mm256_castsi256_si128(some));
-        *light = _mm256_shuffle_epi8(some, _mm256_set1_epi8(15));
+        if UPDATE_LIGHT {
+            *light = _mm256_shuffle_epi8(some, _mm256_set1_epi8(15));
+        }
     }
 }
 
-/// [`half`] of four times as many: most often nothing changes in them.
+/// Branchless [`Lanes::light`] of 32 already-loaded changes (two 16-pixel
+/// halves), packing all 32 output bytes in one `vpackuswb` + 32-byte store.
 ///
 /// # Safety
 ///
 /// The CPU has AVX2.
 #[inline(always)]
-unsafe fn four_halves<const EVEN_ODD: bool, const KEEP: bool>(
-    last: &mut [__m256i; 3],
-    images: &mut [[i16; HALF]; 4],
-    outs: &mut [[u8; HALF]; 4],
+unsafe fn pair_loaded<const EVEN_ODD: bool, const KEEP: bool, const UPDATE_LIGHT: bool>(
+    [sum, light, most]: &mut [__m256i; 3],
+    a: __m256i,
+    b: __m256i,
+    img_a: &mut [i16; HALF],
+    img_b: &mut [i16; HALF],
+    out_ptr: *mut __m256i,
 ) {
-    // SAFETY: the caller's; they are four vectors of changes and two of light.
+    // SAFETY: the caller's; two vectors of changes and one 32-byte vector of light.
     unsafe {
-        let load = |i: usize| _mm256_loadu_si256(images[i].as_ptr().cast());
-        let [a, b, c, d] = [load(0), load(1), load(2), load(3)];
-        let all = _mm256_or_si256(_mm256_or_si256(a, b), _mm256_or_si256(c, d));
+        let (local_a, tot_a) = prefix_of(a);
+        let (local_b, tot_b) = prefix_of(b);
+        let before = *sum;
+        let sums_a = _mm256_add_epi16(local_a, before);
+        let mid = _mm256_add_epi16(before, tot_a);
+        let sums_b = _mm256_add_epi16(local_b, mid);
+        *sum = _mm256_add_epi16(mid, tot_b);
+        if KEEP {
+            _mm256_storeu_si256(img_a.as_mut_ptr().cast(), sums_a);
+            _mm256_storeu_si256(img_b.as_mut_ptr().cast(), sums_b);
+        } else {
+            let zero = _mm256_setzero_si256();
+            _mm256_storeu_si256(img_a.as_mut_ptr().cast(), zero);
+            _mm256_storeu_si256(img_b.as_mut_ptr().cast(), zero);
+        }
+        let scale = _mm256_set1_epi16(255 * 32);
+        let (sa, sb) = if EVEN_ODD {
+            let two = _mm256_set1_epi16(2 * ONE as i16);
+            let mask = _mm256_set1_epi16(2 * ONE as i16 - 1);
+            let pa = _mm256_and_si256(sums_a, mask);
+            let pb = _mm256_and_si256(sums_b, mask);
+            (
+                _mm256_min_epi16(pa, _mm256_sub_epi16(two, pa)),
+                _mm256_min_epi16(pb, _mm256_sub_epi16(two, pb)),
+            )
+        } else {
+            let aa = _mm256_abs_epi16(sums_a);
+            let ab = _mm256_abs_epi16(sums_b);
+            *most = _mm256_max_epu16(*most, _mm256_max_epu16(aa, ab));
+            (aa, ab)
+        };
+        let ba = _mm256_mulhrs_epi16(sa, scale);
+        let bb = _mm256_mulhrs_epi16(sb, scale);
+        let packed = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packus_epi16(ba, bb));
+        _mm256_storeu_si256(out_ptr, packed);
+        if UPDATE_LIGHT {
+            let hi = _mm256_permute2x128_si256::<0x11>(packed, packed);
+            *light = _mm256_shuffle_epi8(hi, _mm256_set1_epi8(15));
+        }
+    }
+}
+
+/// [`pair_loaded`] of 32 pixels: skips 32 unchanged pixels at once, and
+/// resolves active blocks branchlessly 32 pixels at a time from the already-loaded
+/// vectors.
+///
+/// # Safety
+///
+/// The CPU has AVX2.
+#[inline(always)]
+unsafe fn two_halves<const EVEN_ODD: bool, const KEEP: bool>(
+    last: &mut [__m256i; 3],
+    images: &mut [[i16; HALF]; 2],
+    outs: &mut [[u8; HALF]; 2],
+) {
+    // SAFETY: the caller's; they are two vectors of changes and one of light.
+    unsafe {
+        let a = _mm256_loadu_si256(images[0].as_ptr().cast());
+        let b = _mm256_loadu_si256(images[1].as_ptr().cast());
+        let all = _mm256_or_si256(a, b);
+        let out = outs.as_mut_ptr().cast::<__m256i>();
         if !KEEP && _mm256_testz_si256(all, all) != 0 {
-            let out = outs.as_mut_ptr().cast::<__m256i>();
             _mm256_storeu_si256(out, last[1]);
-            _mm256_storeu_si256(out.add(1), last[1]);
             return;
         }
-        for (image, out) in images.iter_mut().zip(outs) {
-            half::<EVEN_ODD, KEEP>(last, image, out);
-        }
+        let [i0, i1] = images;
+        pair_loaded::<EVEN_ODD, KEEP, true>(last, a, b, i0, i1, out);
     }
 }
 
@@ -585,15 +643,18 @@ impl Lanes for Avx2 {
             .as_chunks_mut()
             .0
             .split_at_mut(out.len());
-        let (fours, some) = whole.as_chunks_mut();
-        let (out_fours, out) = out.as_chunks_mut();
-        for (image, out) in fours.iter_mut().zip(out_fours) {
+        let (pairs, some) = whole.as_chunks_mut();
+        let (out_pairs, out) = out.as_chunks_mut();
+        for (image, out) in pairs.iter_mut().zip(out_pairs) {
             // SAFETY: as above.
-            unsafe { four_halves::<EVEN_ODD, KEEP>(&mut last, image, out) };
+            unsafe { two_halves::<EVEN_ODD, KEEP>(&mut last, image, out) };
         }
         for (image, out) in some.iter_mut().zip(out) {
             // SAFETY: as above.
-            unsafe { half::<EVEN_ODD, KEEP>(&mut last, image, out) };
+            unsafe {
+                let changes = _mm256_loadu_si256(image.as_ptr().cast());
+                half_loaded::<EVEN_ODD, KEEP, false>(&mut last, changes, image, out);
+            }
         }
         if let ([image, ..], false) = (more, rest.is_empty()) {
             let mut out = [0; HALF];
@@ -603,8 +664,8 @@ impl Lanes for Avx2 {
             unsafe {
                 let sums = _mm256_loadu_si256(image.as_ptr().cast());
                 let own = _mm256_loadu_si256(pixels.as_ptr().cast());
-                _mm256_storeu_si256(image.as_mut_ptr().cast(), _mm256_and_si256(sums, own));
-                half::<EVEN_ODD, KEEP>(&mut last, image, &mut out);
+                let masked = _mm256_and_si256(sums, own);
+                half_loaded::<EVEN_ODD, KEEP, false>(&mut last, masked, image, &mut out);
                 // Inline 1..15-byte copy avoids a library memcpy call and AVX state transition.
                 let n = rest.len();
                 let (dst, src) = (rest.as_mut_ptr(), out.as_ptr());
@@ -620,9 +681,14 @@ impl Lanes for Avx2 {
                         .write_unaligned(src.add(i).cast::<u32>().read_unaligned());
                     i += 4;
                 }
-                while i < n {
+                if n - i >= 2 {
+                    dst.add(i)
+                        .cast::<u16>()
+                        .write_unaligned(src.add(i).cast::<u16>().read_unaligned());
+                    i += 2;
+                }
+                if i < n {
                     *dst.add(i) = *src.add(i);
-                    i += 1;
                 }
             }
         }

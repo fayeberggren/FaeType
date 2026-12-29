@@ -72,7 +72,20 @@ pub fn place<N: Number>(p: &[N; 8], line: N) -> N {
 /// What a piece does in the row or column `line`, within the least and the most
 /// of its figure's box across. O(1).
 #[inline(always)]
-pub fn step<N: Number>(p: &[N; 8], line: N, [least, most]: [N; 2]) -> Step<N> {
+pub fn step<N: Number>(p: &[N; 8], line: N, bounds: [N; 2]) -> Step<N> {
+    step_with(p, line, bounds, Step::past_of)
+}
+
+/// Like [`step`], computing `past` via `make_past` so CPU levels can skip
+/// division when no lane crosses the next pixel border, bit-identical to
+/// [`step`]. O(1).
+#[inline(always)]
+pub(super) fn step_with<N: Number>(
+    p: &[N; 8],
+    line: N,
+    [least, most]: [N; 2],
+    make_past: impl FnOnce([N; 2], [N; 2], N, N) -> N,
+) -> Step<N> {
     let (one, whole) = (line.all(1), line.all(ONE));
     let border = line.up::<10>();
     let next = border + whole;
@@ -100,7 +113,7 @@ pub fn step<N: Number>(p: &[N; 8], line: N, [least, most]: [N; 2]) -> Step<N> {
     let mean = a + b - sag;
     let m = (mean + mean - sag + line.all(2)).down::<2>();
     let m = m.max(least).min(most);
-    Step::of([from, to], [a, m, b], sag, one - (lower + lower))
+    Step::from_ends([from, to], [a, m, b], sag, one - (lower + lower), make_past)
 }
 
 /// What settling keeps of a step, in two numbers: everything else follows from them.
@@ -179,28 +192,25 @@ impl<N: Number> Step<N> {
         }
     }
 
+    /// Four times the mean of what lies past `next`. O(1).
+    #[inline(always)]
+    pub(super) fn past_of(low: [N; 2], high: [N; 2], next: N, bend: N) -> N {
+        let (zero, one) = (next.all(0), next.all(1));
+        // The products stay under 2²⁴, as no half goes farther than two pixels
+        // across.
+        let over0 = (high[0] - next).max(zero);
+        let wide0 = (high[0] - low[0]).max(one);
+        let sum0 = (over0 + (low[0] - next).max(zero) - bend).max(zero);
+        let over1 = (high[1] - next).max(zero);
+        let wide1 = (high[1] - low[1]).max(one);
+        let sum1 = (over1 + (low[1] - next).max(zero) - bend).max(zero);
+        (over0.min(wide0) * sum0).over(wide0) + (over1.min(wide1) * sum1).over(wide1)
+    }
+
     /// That which goes so far along its line, and there across it. O(1).
     #[inline(always)]
     fn of([from, to]: [N; 2], [a, m, b]: [N; 3], sag: N, sign: N) -> Self {
-        Self::from_ends(
-            [from, to],
-            [a, m, b],
-            sag,
-            sign,
-            #[inline(always)]
-            |low, high, next, bend| {
-                let (zero, one) = (a.all(0), a.all(1));
-                // The products stay under 2²⁴, as no half goes farther than two pixels
-                // across.
-                let over0 = (high[0] - next).max(zero);
-                let wide0 = (high[0] - low[0]).max(one);
-                let sum0 = (over0 + (low[0] - next).max(zero) - bend).max(zero);
-                let over1 = (high[1] - next).max(zero);
-                let wide1 = (high[1] - low[1]).max(one);
-                let sum1 = (over1 + (low[1] - next).max(zero) - bend).max(zero);
-                (over0.min(wide0) * sum0).over(wide0) + (over1.min(wide1) * sum1).over(wide1)
-            },
-        )
+        Self::from_ends([from, to], [a, m, b], sag, sign, Self::past_of)
     }
 
     /// What tells of it. O(1).
