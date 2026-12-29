@@ -57,7 +57,7 @@ fn next_begun<'a, S: Borrow<Subtable>>(
         && job.work.ask(1)
     {
         let its = subtable.borrow();
-        if out(its) {
+        if !its.spans(glyph) || out(its) {
             continue;
         }
         let Some((data, index)) = its.begins(open.data, glyph, before) else {

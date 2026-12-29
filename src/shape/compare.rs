@@ -305,8 +305,10 @@ impl<'a> Rules<'a> {
             heap.extend(others.iter().map(|&glyph| Name::new(glyph)));
             &mut heap[..]
         };
+        let limit = usize::try_from(work.left().saturating_sub(1) / 4).unwrap_or(usize::MAX);
+        let end = self.len().min(limit);
         let (mut form, mut at) = (Form::None, 0);
-        while form < least && at < self.len() {
+        while form < least && at < end {
             let rule = self.get(at).filter(|rule| rule.more() == names.len());
             at += 1;
             let mut fits = |rule: &Rule| {
@@ -326,7 +328,7 @@ impl<'a> Rules<'a> {
                 });
             }
         }
-        work.ask(at);
+        work.ask(at + usize::from(form < least && at == limit && at < self.len()));
         form
     }
 
@@ -343,7 +345,15 @@ impl<'a> Rules<'a> {
             });
             return near.rules_out(beside);
         }
+        if self.len() == 0 {
+            return Some(Saw::First);
+        }
         if self.len() >= FEW || !matches!(self.numbers, Numbers::Glyphs) {
+            return None;
+        }
+        if let Some(first) = self.get(0)
+            && matches!(first.nearest(), None | Some((Side::Backtrack, _)))
+        {
             return None;
         }
         let beside = beside(false);
@@ -1025,5 +1035,52 @@ pub(super) mod tests {
             // a question to each coverage too.
             assert_eq!(costs, [4 + 5 + 4 * 5 + 4 * 5, 4 + 4 * 5]);
         });
+    }
+
+    #[test]
+    fn form_stops_when_work_is_spent() {
+        // 400 non-matching ligatures followed by one that matches `a` + `b`.
+        let mut set = vec![0u8; 2 + 401 * 2];
+        set[0..2].copy_from_slice(&401u16.to_be_bytes());
+        let miss = set.len() as u16;
+        set.extend(words(&[120, 2, 99]));
+        let hit = set.len() as u16;
+        set.extend(words(&[120, 2, 98]));
+        for at in 0..400 {
+            set[2 + 2 * at..4 + 2 * at].copy_from_slice(&miss.to_be_bytes());
+        }
+        set[2 + 800..4 + 800].copy_from_slice(&hit.to_be_bytes());
+        let subtable = listing(&[1, 0], &[set]);
+        let rules = Rules::of(false, 4, &subtable, 0, 97).expect("rules");
+        let work = Work::of_run(0);
+        // Leave room for 10 questions (40 sixteenths + 1): the match at 400 is out of reach.
+        work.pass(work.left() - 41);
+        assert_eq!(rules.form(&work, &[98], Form::Alone), Form::None);
+        assert!(work.spent());
+        // With room for all 401 rules, the match is found.
+        let plenty = Work::of_run(1);
+        assert_eq!(rules.form(&plenty, &[98], Form::Alone), Form::Alone);
+        assert!(!plenty.spent());
+    }
+
+    #[test]
+    fn rule_out_does_not_look_beside_for_empty_or_backtrack_only_sets() {
+        let empty = listing(&[1, 0], &[words(&[0])]);
+        let rules = Rules::of(false, 4, &empty, 0, 97).expect("empty set");
+        let mut looked = false;
+        let out = rules.rule_out(&Near::default(), |_| {
+            looked = true;
+            Beside(98)
+        });
+        assert_eq!((out, looked), (Some(Saw::First), false));
+
+        // Chained context format 1 with one backtrack-only rule.
+        let back = chain("b", "", "", &[]);
+        let rules = Rules::of(false, 6, &back, 0, 97).expect("backtrack rule");
+        let out = rules.rule_out(&Near::default(), |_| {
+            looked = true;
+            Beside(99)
+        });
+        assert_eq!((out, looked), (None, false));
     }
 }
