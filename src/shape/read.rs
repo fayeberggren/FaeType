@@ -387,7 +387,7 @@ impl<'a> Reader<'a> {
             } else {
                 0
             };
-            (self.order, self.sorted) = (0, 0);
+            (self.seat, self.order, self.sorted) = ('\0', 0, 0);
         } else {
             if job.row.notes.is_some() && self.start < job.row.len() {
                 job.row.bind(job.row[self.start].cluster, next.cluster);

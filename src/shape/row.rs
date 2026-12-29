@@ -118,7 +118,7 @@ impl<'a> Row<'a> {
         self.holds = None;
     }
 
-    /// Takes the records from `start` on out again, for reading.
+    /// Takes the records from `start` on out again, for reading. O(taken).
     pub fn take_back(&mut self, start: Place) -> impl Iterator<Item = Record> {
         if !self.marks.is_empty() {
             self.marks.truncate(start);

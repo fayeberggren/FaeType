@@ -900,8 +900,8 @@ glyphs around its own once, for all rules of all subtables, each with the last
 answer of a class table or a coverage about it.
 
 The rules of a set mostly fail at the same place, the nearest glyph beside the
-first one. Before scanning a set of up to 32 rules by glyph, a try checks whether
-what stands beside the first glyph rules every rule out (`rules.rs`). Where a rule
+first one. Before scanning a set of fewer than 32 rules by glyph, a try checks
+whether what stands beside the first glyph rules every rule out (`compare.rs`). Where a rule
 fails, those behind it that ask for another glyph there are passed over, for a
 comparison each (`compare.rs`). A set of eight rules or more keeps lists of the
 rules that each failure has left, so that the next failure looks at those alone,
