@@ -13,8 +13,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
 use super::look::{Look, MATCHED, Pick};
-use super::matching::{Rendering, RunKind};
-use super::store::{LOOK, Writer};
+use super::matching::{Match, Rendering, RunKind};
+use super::store::{LOOK, checksum};
 use super::{FontCollection, Query, Slope};
 use crate::chain::{Chain, Late};
 use crate::face::FaceInstance;
@@ -28,6 +28,7 @@ use crate::unicode::props::Script;
 /// chain of a desktop's `sans-serif` takes 4 KB, and as much for each of its
 /// faces that text has come to; a cluster's entry takes 200 bytes.
 pub(super) const CHAINS: usize = 64;
+const MATCHES: usize = 256;
 const CLUSTERS: usize = 4096;
 
 /// The most looks a collection writes to the cache, so that a style that moves,
@@ -35,20 +36,234 @@ const CLUSTERS: usize = 4096;
 /// none: a look costs several times what a match does.
 pub(super) const WRITTEN: usize = 32;
 
-type Map<T> = HashMap<Vec<u8>, T, Seed>;
+type Map<T> = HashMap<Box<[u8]>, T, Seed>;
+
+/// Mixes `word` into a 64-bit hash state. O(1).
+#[inline]
+fn mix(state: u64, word: u64) -> u64 {
+    let product = u128::from(state ^ word) * 0x9e37_79b9_7f4a_7c15;
+    product as u64 ^ (product >> 64) as u64
+}
+
+/// Hashes `bytes` into `state`. O(bytes).
+#[inline]
+fn mix_bytes(mut state: u64, bytes: &[u8]) -> u64 {
+    state = mix(state, bytes.len() as u64);
+    if bytes.is_empty() {
+        return state;
+    }
+    mix(state, checksum(bytes))
+}
+
+/// Bitwise equality of two `Query` values, matching [`query_key`]. O(families).
+#[inline]
+fn query_eq(a: &Query, b: &Query) -> bool {
+    let slope = |s: Slope| match s {
+        Slope::Normal => (0u8, 0u32),
+        Slope::Italic => (1u8, 0u32),
+        Slope::Oblique(angle) => (2u8, angle.to_bits()),
+    };
+    a.weight.to_bits() == b.weight.to_bits()
+        && a.width.to_bits() == b.width.to_bits()
+        && slope(a.slope) == slope(b.slope)
+        && a.size.map(f32::to_bits) == b.size.map(f32::to_bits)
+        && a.families == b.families
+}
+
+/// Fast 64-bit hash of `query` without allocating or serializing. O(families).
+#[inline]
+fn hash_query(query: &Query) -> u64 {
+    let (slope, angle) = match query.slope {
+        Slope::Normal => (0u64, 0u32),
+        Slope::Italic => (1u64, 0u32),
+        Slope::Oblique(a) => (2u64, a.to_bits()),
+    };
+    let head = slope
+        | (u64::from(query.size.is_some()) << 8)
+        | (u64::from(query.families.len() as u32) << 16);
+    let w = u64::from(query.weight.to_bits()) | (u64::from(query.width.to_bits()) << 32);
+    let s = u64::from(angle) | (u64::from(query.size.unwrap_or(0.0).to_bits()) << 32);
+    let mut state = mix(mix(mix(0x243f_6a88_85a3_08d3, head), w), s);
+    for family in &query.families {
+        state = mix_bytes(state, family.as_bytes());
+    }
+    state
+}
+
+/// Owned key for a cached [`FontCollection::fallback`] result.
+struct FallbackKey {
+    query: Query,
+    script: Script,
+    emoji: bool,
+    language: Box<str>,
+    cluster: Box<str>,
+}
+
+/// Small open-addressed table keyed by a precomputed 64-bit hash with exact
+/// equality verification, cleared when it reaches its entry limit. Avoids
+/// serializing keys or allocating on cache hits.
+struct DirectCache<K, V> {
+    /// Power-of-two slots; `None` is empty.
+    slots: Vec<Option<(u64, K, V)>>,
+    len: usize,
+}
+
+impl<K, V> Default for DirectCache<K, V> {
+    fn default() -> DirectCache<K, V> {
+        DirectCache {
+            slots: Vec::new(),
+            len: 0,
+        }
+    }
+}
+
+impl<K, V: Clone> DirectCache<K, V> {
+    /// Looks up an entry matching `hash` and `matches`. O(1) expected.
+    #[inline]
+    fn get(&self, hash: u64, mut matches: impl FnMut(&K) -> bool) -> Option<V> {
+        let mask = self.slots.len().checked_sub(1)?;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            match &self.slots[idx] {
+                None => return None,
+                Some((h, k, v)) if *h == hash && matches(k) => return Some(v.clone()),
+                Some(_) => idx = (idx + 1) & mask,
+            }
+        }
+    }
+
+    /// Inserts `(hash, key, value)`, clearing when `len >= most`, and returns
+    /// the stored value (preferring an existing equal entry). O(1) amortised.
+    fn insert(
+        &mut self,
+        most: usize,
+        hash: u64,
+        key: K,
+        value: V,
+        mut matches: impl FnMut(&K) -> bool,
+    ) -> V {
+        if self.len >= most {
+            for slot in &mut self.slots {
+                *slot = None;
+            }
+            self.len = 0;
+        }
+        // Keep load factor <= 0.5 for short probe chains.
+        if (self.len + 1) * 2 > self.slots.len() {
+            let cap = (self.slots.len() * 2).max(16);
+            let mut next: Vec<Option<(u64, K, V)>> = (0..cap).map(|_| None).collect();
+            let mask = cap - 1;
+            for entry in self.slots.drain(..).flatten() {
+                let mut idx = (entry.0 as usize) & mask;
+                while next[idx].is_some() {
+                    idx = (idx + 1) & mask;
+                }
+                next[idx] = Some(entry);
+            }
+            self.slots = next;
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            match &self.slots[idx] {
+                None => {
+                    self.slots[idx] = Some((hash, key, value.clone()));
+                    self.len += 1;
+                    return value;
+                }
+                Some((h, k, v)) if *h == hash && matches(k) => return v.clone(),
+                Some(_) => idx = (idx + 1) & mask,
+            }
+        }
+    }
+}
+
+/// A byte key built on the stack for typical queries, spilling to the heap only
+/// past 256 bytes, so cache hits allocate nothing.
+pub(super) struct StackKey {
+    inline: [u8; 256],
+    len: usize,
+    heap: Vec<u8>,
+}
+
+impl StackKey {
+    #[inline]
+    pub fn new() -> StackKey {
+        StackKey {
+            inline: [0; 256],
+            len: 0,
+            heap: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn extend(&mut self, bytes: &[u8]) {
+        if !self.heap.is_empty() {
+            self.heap.extend_from_slice(bytes);
+        } else if self.len + bytes.len() <= self.inline.len() {
+            self.inline[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+        } else {
+            self.heap.reserve((self.len + bytes.len()).max(512));
+            self.heap.extend_from_slice(&self.inline[..self.len]);
+            self.heap.extend_from_slice(bytes);
+        }
+    }
+
+    #[inline]
+    pub fn u8(&mut self, value: u8) {
+        self.extend(&[value]);
+    }
+
+    #[inline]
+    pub fn u32(&mut self, value: u32) {
+        self.extend(&value.to_le_bytes());
+    }
+
+    #[inline]
+    pub fn f32(&mut self, value: f32) {
+        self.extend(&value.to_bits().to_le_bytes());
+    }
+
+    #[inline]
+    pub fn bytes(&mut self, bytes: &[u8]) {
+        self.u32(bytes.len() as u32);
+        self.extend(bytes);
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        if self.heap.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            self.heap.as_slice()
+        }
+    }
+
+    #[inline]
+    fn into_boxed(self) -> Box<[u8]> {
+        if self.heap.is_empty() {
+            self.inline[..self.len].into()
+        } else {
+            self.heap.into_boxed_slice()
+        }
+    }
+}
 
 /// The entries.
 #[derive(Default)]
 pub(super) struct Kept {
     looks: Map<Arc<Look>>,
+    matches: DirectCache<Query, Option<Match>>,
     pub chains: Map<Arc<Chain>>,
     clusters: Map<Option<FaceInstance>>,
+    fallbacks: DirectCache<FallbackKey, Option<Match>>,
 }
 
 /// The key of `query`: all of it, each part behind its length, so that keys
 /// differ where a part does. O(k) for a key of k bytes.
-fn key(query: &Query) -> Writer {
-    let mut key = Writer(Vec::with_capacity(256));
+pub(super) fn query_key(query: &Query) -> StackKey {
+    let mut key = StackKey::new();
     let (slope, angle) = match query.slope {
         Slope::Normal => (0, 0.0),
         Slope::Italic => (1, 0.0),
@@ -68,16 +283,16 @@ fn key(query: &Query) -> Writer {
 
 /// The key of a chain, or of a cluster's face, of `query`, `settings`, and
 /// `kind`: all it depends on besides the collection. O(k) for a key of k bytes.
-fn key_of(query: &Query, settings: &[Setting], kind: &RunKind, cluster: &str) -> Vec<u8> {
-    let mut key = key(query);
+fn key_of(query: &Query, settings: &[Setting], kind: &RunKind, cluster: &str) -> StackKey {
+    let mut key = query_key(query);
     key.u32(settings.len() as u32);
     for (tag, value) in settings {
-        key.0.extend_from_slice(&tag.0);
+        key.extend(&tag.0);
         key.f32(*value);
     }
-    key.bytes(&kind.bytes());
+    kind.write_key(&mut key);
     key.bytes(cluster.as_bytes());
-    key.0
+    key
 }
 
 impl Pick {
@@ -97,20 +312,82 @@ impl FontCollection {
         &self,
         map: impl Fn(&mut Kept) -> &mut Map<T>,
         most: usize,
-        key: Vec<u8>,
+        key: StackKey,
         resolve: impl FnOnce(&[u8]) -> T,
     ) -> T {
         let kept = || self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(known) = map(&mut kept()).get(&key) {
+        if let Some(known) = map(&mut kept()).get(key.as_slice()) {
             return known.clone();
         }
-        let resolved = resolve(&key);
+        let resolved = resolve(key.as_slice());
         let mut kept = kept();
         let map = map(&mut kept);
         if map.len() >= most {
             map.clear();
         }
-        map.entry(key).or_insert(resolved).clone()
+        map.entry(key.into_boxed()).or_insert(resolved).clone()
+    }
+
+    /// Cached [`FontCollection::match_face`]: hashes `query` directly with zero
+    /// buffer serialization or heap allocation on hit, else calls `resolve`
+    /// with the encoded query key. O(families) expected on hit, plus `resolve`
+    /// on miss.
+    pub(super) fn match_cached(
+        &self,
+        query: &Query,
+        resolve: impl FnOnce(&[u8]) -> Option<Match>,
+    ) -> Option<Match> {
+        let hash = hash_query(query);
+        let kept = || self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = kept().matches.get(hash, |k| query_eq(k, query)) {
+            return known;
+        }
+        let encoded = query_key(query);
+        let resolved = resolve(encoded.as_slice());
+        kept()
+            .matches
+            .insert(MATCHES, hash, query.clone(), resolved, |k| {
+                query_eq(k, query)
+            })
+    }
+
+    /// Cached [`FontCollection::fallback`]: hashes arguments directly with zero
+    /// buffer serialization or heap allocation on hit, else calls `resolve`.
+    /// O(families + language + cluster) expected on hit, plus `resolve` on miss.
+    pub(super) fn fallback_cached(
+        &self,
+        query: &Query,
+        cluster: &str,
+        script: Script,
+        language: &str,
+        emoji: bool,
+        resolve: impl FnOnce() -> Option<Match>,
+    ) -> Option<Match> {
+        let tag = u64::from(script as u16) | (u64::from(emoji) << 16);
+        let hash = mix_bytes(
+            mix_bytes(mix(hash_query(query), tag), language.as_bytes()),
+            cluster.as_bytes(),
+        );
+        let eq = |k: &FallbackKey| {
+            k.script == script
+                && k.emoji == emoji
+                && &*k.cluster == cluster
+                && &*k.language == language
+                && query_eq(&k.query, query)
+        };
+        let kept = || self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = kept().fallbacks.get(hash, eq) {
+            return known;
+        }
+        let resolved = resolve();
+        let key = FallbackKey {
+            query: query.clone(),
+            script,
+            emoji,
+            language: language.into(),
+            cluster: cluster.into(),
+        };
+        kept().fallbacks.insert(CLUSTERS, hash, key, resolved, eq)
     }
 
     /// The look of `query`: kept, else from the cache, else made of the list and
@@ -120,7 +397,7 @@ impl FontCollection {
         self.keep(
             |kept| &mut kept.looks,
             CHAINS,
-            key(query).0,
+            query_key(query),
             |key| {
                 let stored = || {
                     let (basis, store) = (self.basis()?, self.store.as_ref()?);
@@ -137,16 +414,31 @@ impl FontCollection {
         )
     }
 
-    /// The look of `query` as [`FontCollection::look`] gives it, unless it would
-    /// have to be made and no next start would find it.
-    pub(super) fn look_to_keep(&self, query: &Query) -> Option<Arc<Look>> {
-        let written = self.written.load(Ordering::Relaxed);
-        let mut wanted = written < WRITTEN && self.basis().is_some();
-        if !wanted {
+    /// The look of `query` (encoded as `key`) for [`FontCollection::match_face`]:
+    /// from memory, else from the disk cache, else built and written while
+    /// [`WRITTEN`] has not been reached (without keeping unused fallback lists
+    /// in memory when only matching was asked). O(k) expected on hit, else O(b)
+    /// or O(as for [`List::look`](super::list::List::look)).
+    pub(super) fn look_for_match(&self, query: &Query, key: &[u8]) -> Option<Arc<Look>> {
+        {
             let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-            wanted = kept.looks.contains_key(&key(query).0);
+            if let Some(known) = kept.looks.get(key) {
+                return Some(known.clone());
+            }
         }
-        wanted.then(|| self.look(query))
+        let basis = self.basis()?;
+        if let Some(store) = self.store.as_ref()
+            && let Ok(Some(stored)) = store.read(LOOK, key)
+            && let Ok(look) = Look::read(stored.body(), basis, &self.files)
+        {
+            return Some(Arc::new(look));
+        }
+        if self.written.load(Ordering::Relaxed) >= WRITTEN {
+            return None;
+        }
+        let look = self.list().look(self.config(), &self.files, query);
+        let _ = self.write(key, &look);
+        Some(Arc::new(look))
     }
 
     /// Writes `look`, of the query of `key`, to the cache, unless [`WRITTEN`]

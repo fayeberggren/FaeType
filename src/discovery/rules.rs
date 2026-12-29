@@ -307,12 +307,32 @@ pub(crate) struct Rules {
     by_family: HashMap<Name, Vec<usize>, Seed>,
     /// The other rules.
     always: Vec<usize>,
+    /// Whether any rule edits `hintstyle` or `embeddedbitmap`.
+    rendering_edits: bool,
+    /// Whether any rule has a test reading the request pattern.
+    reads_request: bool,
+    /// Whether any rule tests `family` on the target pattern.
+    reads_family: bool,
 }
 
 impl Rules {
     /// Adds `rule` after the others. O(its steps and values) expected.
     pub fn push(&mut self, rule: Rule) {
         let number = self.rules.len();
+        for step in &rule.steps {
+            match step {
+                Step::Test(test) => {
+                    self.reads_request |= test.request;
+                    if test.property == TestProperty::Family && !test.request {
+                        self.reads_family = true;
+                    }
+                }
+                Step::Edit(Edit::HintStyle(..) | Edit::EmbeddedBitmap(..)) => {
+                    self.rendering_edits = true;
+                }
+                Step::Edit(Edit::Family(..)) => {}
+            }
+        }
         let mut tests = rule.steps.iter().map_while(|step| match step {
             Step::Test(test) => Some(test),
             Step::Edit(_) => None,
@@ -329,6 +349,22 @@ impl Rules {
             None => self.always.push(number),
         }
         self.rules.push(rule);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    pub fn has_rendering_edits(&self) -> bool {
+        self.rendering_edits
+    }
+
+    pub fn reads_request(&self) -> bool {
+        self.reads_request
+    }
+
+    pub fn reads_family(&self) -> bool {
+        self.reads_family
     }
 
     /// The number of rules.
@@ -354,12 +390,27 @@ impl Rules {
     /// expected for r rules, v families the pattern ever holds, and c rules
     /// that are due, each with tests and edits of cost t ([`Rule::run`]).
     pub fn apply(&self, pattern: &mut Pattern, request: Option<&Pattern>) {
+        if self.rules.is_empty() {
+            return;
+        }
+        let words = self.rules.len().div_ceil(64);
+        let mut stack = [0u64; 16];
+        let mut heap = Vec::new();
+        let due: &mut [u64] = if words <= stack.len() {
+            &mut stack[..words]
+        } else {
+            heap.resize(words, 0);
+            &mut heap
+        };
         let needing = |name: &Name| self.by_family.get(name).into_iter().flatten();
-        // A bit for each rule that is due.
-        let mut due = vec![0u64; self.rules.len().div_ceil(64)];
+        let mut any = false;
         let present = pattern.family.iter().flat_map(needing);
         for &rule in self.always.iter().chain(present) {
             due[rule / 64] |= 1 << (rule % 64);
+            any = true;
+        }
+        if !any {
+            return;
         }
         for word in 0..due.len() {
             while due[word] != 0 {

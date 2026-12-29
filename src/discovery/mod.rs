@@ -48,6 +48,7 @@ use chains::Kept;
 pub use config::{Config, Diagnostics, MAX_DEPTH};
 use files::Files;
 use list::{Before, List, Rests};
+#[cfg(test)]
 use matching::Name;
 pub use matching::{Chosen, HintStyle, Match, Query, Rendering, Slope};
 pub use record::{
@@ -436,7 +437,9 @@ impl FontCollection {
     /// sharing `name`'s hash, and names of l bytes.
     pub fn family(&self, name: &str) -> Vec<&FaceRecord> {
         let list = self.list();
-        let faces = list.families().get(list.records(), &Name::new(name));
+        let faces = list
+            .families()
+            .get_str(list.records(), name, matching::name_hash(name));
         faces
             .iter()
             .map(|&FaceId(id)| &list.records()[id as usize])

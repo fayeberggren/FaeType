@@ -35,6 +35,7 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::chains::StackKey;
 use super::config::Config;
 use super::files::{self, Files};
 use super::list::List;
@@ -185,22 +186,17 @@ impl Step {
     }
 }
 
-/// The first value of `intervals` that `steps` reach. O(s × i) for s steps
-/// and i intervals.
-fn search(intervals: &[Interval], steps: &[Step]) -> Option<f32> {
-    for step in steps {
-        let reached = intervals
-            .iter()
-            .filter_map(|&interval| step.first(interval));
-        let best = match step.ascending {
-            true => reached.min_by(f32::total_cmp),
-            false => reached.max_by(f32::total_cmp),
-        };
-        if best.is_some() {
-            return best;
-        }
+/// Updates `best` with `candidate` according to `ascending`. O(1).
+#[inline]
+fn better(best: &mut Option<f32>, candidate: f32, ascending: bool) {
+    let take = match *best {
+        None => true,
+        Some(prev) if ascending => candidate.total_cmp(&prev).is_lt(),
+        Some(prev) => candidate.total_cmp(&prev).is_gt(),
+    };
+    if take {
+        *best = Some(candidate);
     }
-    None
 }
 
 /// The width search for `desired` (§ 5.2, `font-width`). O(1).
@@ -218,24 +214,37 @@ fn width_steps(desired: f32) -> [Step; 2] {
     }
 }
 
-/// The weight search for `desired` (§ 5.2, `font-weight`). O(1).
-fn weight_steps(desired: f32) -> Vec<Step> {
+/// The weight search for `desired` (§ 5.2, `font-weight`), returning the active
+/// steps and their count without heap allocation. O(1).
+fn weight_steps(desired: f32) -> ([Step; 3], usize) {
+    let dummy = step(0.0, 0.0, false, false, true);
     if (400.0..=500.0).contains(&desired) {
-        vec![
-            step(desired, 500.0, false, false, true),
-            step(-INFINITY, desired, false, true, false),
-            step(500.0, INFINITY, true, false, true),
-        ]
+        (
+            [
+                step(desired, 500.0, false, false, true),
+                step(-INFINITY, desired, false, true, false),
+                step(500.0, INFINITY, true, false, true),
+            ],
+            3,
+        )
     } else if desired < 400.0 {
-        vec![
-            step(-INFINITY, desired, false, false, false),
-            step(desired, INFINITY, true, false, true),
-        ]
+        (
+            [
+                step(-INFINITY, desired, false, false, false),
+                step(desired, INFINITY, true, false, true),
+                dummy,
+            ],
+            2,
+        )
     } else {
-        vec![
-            step(desired, INFINITY, false, false, true),
-            step(-INFINITY, desired, false, true, false),
-        ]
+        (
+            [
+                step(desired, INFINITY, false, false, true),
+                step(-INFINITY, desired, false, true, false),
+                dummy,
+            ],
+            2,
+        )
     }
 }
 
@@ -247,44 +256,62 @@ enum Kind {
 }
 
 /// The style search for `slope` (§ 5.2, `font-style`), for a
-/// non-negative oblique angle; a negative one is mirrored by the caller.
-/// O(1).
-fn style_steps(slope: Slope) -> Vec<(Kind, Step)> {
+/// non-negative oblique angle, returning steps on the stack without heap
+/// allocation; a negative one is mirrored by the caller. O(1).
+fn style_steps(slope: Slope) -> ([(Kind, Step); 7], usize) {
     use Kind::{Italic as I, Oblique as O};
+    let dummy = (I, step(0.0, 0.0, false, false, true));
     match slope {
-        Slope::Italic => vec![
-            (I, step(1.0, INFINITY, false, false, true)),
-            (I, step(0.0, 1.0, true, true, false)),
-            (O, step(11.0, INFINITY, false, false, true)),
-            (O, step(0.0, 11.0, true, true, false)),
-            (I, step(-INFINITY, 0.0, false, false, false)),
-            (O, step(-INFINITY, 0.0, false, false, false)),
-        ],
-        Slope::Oblique(angle) if angle >= 11.0 => vec![
-            (O, step(angle, INFINITY, false, false, true)),
-            (O, step(0.0, angle, true, true, false)),
-            (I, step(1.0, INFINITY, false, false, true)),
-            (I, step(0.0, 1.0, true, true, false)),
-            (O, step(-INFINITY, 0.0, false, false, false)),
-            (I, step(-INFINITY, 0.0, false, false, false)),
-        ],
+        Slope::Italic => (
+            [
+                (I, step(1.0, INFINITY, false, false, true)),
+                (I, step(0.0, 1.0, true, true, false)),
+                (O, step(11.0, INFINITY, false, false, true)),
+                (O, step(0.0, 11.0, true, true, false)),
+                (I, step(-INFINITY, 0.0, false, false, false)),
+                (O, step(-INFINITY, 0.0, false, false, false)),
+                dummy,
+            ],
+            6,
+        ),
+        Slope::Oblique(angle) if angle >= 11.0 => (
+            [
+                (O, step(angle, INFINITY, false, false, true)),
+                (O, step(0.0, angle, true, true, false)),
+                (I, step(1.0, INFINITY, false, false, true)),
+                (I, step(0.0, 1.0, true, true, false)),
+                (O, step(-INFINITY, 0.0, false, false, false)),
+                (I, step(-INFINITY, 0.0, false, false, false)),
+                dummy,
+            ],
+            6,
+        ),
         // The italic step "less than 1 … followed by above 1" leaves out 1
         // itself, an italic face's value; it is taken with the first part.
-        Slope::Oblique(angle) => vec![
-            (O, step(angle, angle, false, false, true)),
-            (O, step(0.0, angle, true, true, false)),
-            (O, step(angle, INFINITY, true, false, true)),
-            (I, step(0.0, 1.0, true, false, false)),
-            (I, step(1.0, INFINITY, true, false, true)),
-            (O, step(-INFINITY, 0.0, false, false, false)),
-            (I, step(-INFINITY, 0.0, false, false, false)),
-        ],
-        Slope::Normal => vec![
-            (O, step(0.0, INFINITY, false, false, true)),
-            (I, step(0.0, INFINITY, false, false, true)),
-            (O, step(-INFINITY, 0.0, false, true, false)),
-            (I, step(-INFINITY, 0.0, false, true, false)),
-        ],
+        Slope::Oblique(angle) => (
+            [
+                (O, step(angle, angle, false, false, true)),
+                (O, step(0.0, angle, true, true, false)),
+                (O, step(angle, INFINITY, true, false, true)),
+                (I, step(0.0, 1.0, true, false, false)),
+                (I, step(1.0, INFINITY, true, false, true)),
+                (O, step(-INFINITY, 0.0, false, false, false)),
+                (I, step(-INFINITY, 0.0, false, false, false)),
+            ],
+            7,
+        ),
+        Slope::Normal => (
+            [
+                (O, step(0.0, INFINITY, false, false, true)),
+                (I, step(0.0, INFINITY, false, false, true)),
+                (O, step(-INFINITY, 0.0, false, true, false)),
+                (I, step(-INFINITY, 0.0, false, true, false)),
+                dummy,
+                dummy,
+                dummy,
+            ],
+            4,
+        ),
     }
 }
 
@@ -296,62 +323,113 @@ fn mirror(interval: Interval) -> Interval {
     }
 }
 
-/// The slope value the style search finds among `faces`. O(f) for f
-/// faces.
-fn style_search(faces: &[(FaceId, &FaceRecord)], slope: Slope) -> Option<Chosen> {
-    let mirrored = matches!(slope, Slope::Oblique(angle) if angle < 0.0);
-    let slope = match slope {
-        Slope::Oblique(angle) => Slope::Oblique(angle.abs()),
-        other => other,
-    };
-    let italics: Vec<Interval> = faces.iter().filter_map(|(_, f)| f.italic).collect();
-    let obliques: Vec<Interval> = faces
-        .iter()
-        .filter_map(|(_, f)| f.oblique)
-        .map(|o| if mirrored { mirror(o) } else { o })
-        .collect();
-    for (kind, step) in style_steps(slope) {
-        match kind {
-            Kind::Italic => {
-                if let Some(value) = search(&italics, &[step]) {
-                    return Some(Chosen::Italic(value));
-                }
-            }
-            Kind::Oblique => {
-                if let Some(value) = search(&obliques, &[step]) {
-                    return Some(Chosen::Oblique(if mirrored { -value } else { value }));
-                }
-            }
-        }
-    }
-    None
-}
-
 /// A face style matching selected, with the weight, width, and slope it
 /// chose.
 pub(super) type Selected = (FaceId, f32, f32, Chosen);
 
 /// The face CSS style matching selects among `faces`, given in collection
-/// order, and the values chosen. O(f) for f faces.
+/// order, and the values chosen, without heap allocation for families of up
+/// to 32 faces. O(f) for f faces.
 pub(crate) fn select<'a>(
     faces: impl Iterator<Item = (FaceId, &'a FaceRecord)>,
     query: &Query,
 ) -> Option<Selected> {
-    let mut set: Vec<(FaceId, &FaceRecord)> = faces.collect();
-    let widths: Vec<Interval> = set.iter().map(|(_, f)| f.width).collect();
-    let width = search(&widths, &width_steps(query.width))?;
-    set.retain(|(_, f)| f.width.contains(width));
-    let slope = style_search(&set, query.slope)?;
-    set.retain(|(_, f)| match slope {
+    let mut stack: [Option<(FaceId, &'a FaceRecord)>; 32] = [None; 32];
+    let mut len = 0usize;
+    let mut heap: Vec<(FaceId, &'a FaceRecord)> = Vec::new();
+    for item in faces {
+        if heap.is_empty() && len < stack.len() {
+            stack[len] = Some(item);
+            len += 1;
+        } else {
+            if heap.is_empty() {
+                heap.reserve(stack.len() * 2);
+                heap.extend(stack.iter().flatten().copied());
+            }
+            heap.push(item);
+        }
+    }
+    if len == 0 && heap.is_empty() {
+        return None;
+    }
+    let iter = || {
+        let from_stack = if heap.is_empty() { &stack[..len] } else { &[] };
+        from_stack
+            .iter()
+            .flatten()
+            .copied()
+            .chain(heap.iter().copied())
+    };
+    // 1. Width search in a single pass.
+    let w_steps = width_steps(query.width);
+    let mut w_best = [None; 2];
+    for (_, f) in iter() {
+        for (i, step) in w_steps.iter().enumerate() {
+            if let Some(v) = step.first(f.width) {
+                better(&mut w_best[i], v, step.ascending);
+            }
+        }
+    }
+    let width = w_best[0].or(w_best[1])?;
+    // 2. Style search in a single pass over width-matching faces.
+    let mirrored = matches!(query.slope, Slope::Oblique(angle) if angle < 0.0);
+    let abs_slope = match query.slope {
+        Slope::Oblique(angle) => Slope::Oblique(angle.abs()),
+        other => other,
+    };
+    let (s_steps, s_len) = style_steps(abs_slope);
+    let mut s_best = [None; 7];
+    for (_, f) in iter() {
+        if !f.width.contains(width) {
+            continue;
+        }
+        let ob = f.oblique.map(|o| if mirrored { mirror(o) } else { o });
+        for (i, &(kind, step)) in s_steps[..s_len].iter().enumerate() {
+            let interval = match kind {
+                Kind::Italic => f.italic,
+                Kind::Oblique => ob,
+            };
+            if let Some(v) = interval.and_then(|iv| step.first(iv)) {
+                better(&mut s_best[i], v, step.ascending);
+            }
+        }
+    }
+    let slope = (0..s_len).find_map(|i| {
+        let value = s_best[i]?;
+        Some(match s_steps[i].0 {
+            Kind::Italic => Chosen::Italic(value),
+            Kind::Oblique => Chosen::Oblique(if mirrored { -value } else { value }),
+        })
+    })?;
+    let slope_matches = |f: &FaceRecord| match slope {
         Chosen::Italic(value) => f.italic.is_some_and(|i| i.contains(value)),
         Chosen::Oblique(value) => f.oblique.is_some_and(|o| o.contains(value)),
-    });
-    let weights: Vec<Interval> = set.iter().map(|(_, f)| f.weight).collect();
-    let weight = search(&weights, &weight_steps(query.weight))?;
-    set.retain(|(_, f)| f.weight.contains(weight));
+    };
+    // 3. Weight search in a single pass over width+slope-matching faces.
+    let (wt_steps, wt_len) = weight_steps(query.weight);
+    let mut wt_best = [None; 3];
+    for (_, f) in iter() {
+        if f.width.contains(width) && slope_matches(f) {
+            for (i, step) in wt_steps[..wt_len].iter().enumerate() {
+                if let Some(v) = step.first(f.weight) {
+                    better(&mut wt_best[i], v, step.ascending);
+                }
+            }
+        }
+    }
+    let weight = wt_best[..wt_len].iter().copied().flatten().next()?;
+    // 4. Tie-break by bold bit agreements, else first in collection order.
     let bold = query.weight >= 600.0;
-    let &(face, _) = set.iter().find(|(_, f)| f.bold == bold).or(set.first())?;
-    Some((face, weight, width, slope))
+    let mut first = None;
+    for (id, f) in iter() {
+        if f.width.contains(width) && slope_matches(f) && f.weight.contains(weight) {
+            if f.bold == bold {
+                return Some((id, weight, width, slope));
+            }
+            first = first.or(Some(id));
+        }
+    }
+    Some((first?, weight, width, slope))
 }
 
 /// The key the family index files `name` under: case-folded without
@@ -407,6 +485,11 @@ fn key_hash(source: &[u8]) -> u64 {
         }
     }
     hash
+}
+
+/// The [`key_hash`] of `name`. O(length).
+pub(crate) fn name_hash(name: &str) -> u64 {
+    key_hash(&key_source(name))
 }
 
 /// A family name as rules and queries name one: names are equal when their
@@ -550,10 +633,19 @@ impl Families {
     /// filed, k of them sharing the key's hash, and names of l bytes, as
     /// only those compare their keys.
     pub fn get(&self, records: &[FaceRecord], name: &Name) -> &[FaceId] {
-        let source = key_source(&name.text);
-        let start = self.names.partition_point(|&(filed, ..)| filed < name.hash);
-        let sharing = self.names[start..].partition_point(|&(filed, ..)| filed == name.hash);
+        self.get_str(records, &name.text, name.hash)
+    }
+
+    /// [`Families::get`] for a raw `&str` and its [`name_hash`], avoiding
+    /// heap allocation. O(l + log n + l log k).
+    pub fn get_str(&self, records: &[FaceRecord], text: &str, hash: u64) -> &[FaceId] {
+        let start = self.names.partition_point(|&(filed, ..)| filed < hash);
+        let sharing = self.names[start..].partition_point(|&(filed, ..)| filed == hash);
+        if sharing == 0 {
+            return &[];
+        }
         let sharing = &self.names[start..start + sharing];
+        let source = key_source(text);
         let order = |&(_, face, number): &(u64, u32, u32)| {
             let mut names = records[face as usize].family_names();
             let filed = key_source(names.nth(number as usize).unwrap_or_default());
@@ -627,19 +719,60 @@ impl Pages {
     }
 }
 
+/// Inline storage for the up to 3 OpenType script tags a complex shaper ranks
+/// by, avoiding heap allocation on every run.
+#[derive(Clone, Copy, Default)]
+struct SmallTags {
+    tags: [Tag; 4],
+    len: u8,
+}
+
+impl SmallTags {
+    const EMPTY: SmallTags = SmallTags {
+        tags: [Tag([0; 4]); 4],
+        len: 0,
+    };
+
+    #[inline]
+    fn as_slice(&self) -> Option<&[Tag]> {
+        (self.len > 0).then_some(&self.tags[..usize::from(self.len)])
+    }
+}
+
 /// The script tags fallback ranks faces by for a run of `script`: for a
 /// script that needs a complex shaper, whose `GSUB` and `GPOS` must know
 /// it, those of its tags under which a font gets that shaper, as
-/// [`own_shaper`] judges them (so not Myanmar's `mymr`); `None` for a
+/// [`own_shaper`] judges them (so not Myanmar's `mymr`); empty for a
 /// script the default or Hangul shaper serves, where coverage alone
 /// decides, as CSS Fonts 4 § 5.2 asks for shaping data only "if required
 /// by the containing script". O(1).
-fn ranking_tags(script: Script) -> Option<Vec<Tag>> {
-    let tags: Vec<Tag> = script_tags(script)
-        .into_iter()
-        .filter(|&tag| own_shaper(script, Some(tag)))
-        .collect();
-    (!tags.is_empty()).then_some(tags)
+fn ranking_tags(script: Script) -> SmallTags {
+    // Common non-complex scripts never take a complex shaper; skip the Vec
+    // allocation in `script_tags`.
+    if matches!(
+        script,
+        Script::Latin
+            | Script::Greek
+            | Script::Cyrillic
+            | Script::Han
+            | Script::Hiragana
+            | Script::Katakana
+            | Script::Hangul
+            | Script::Bopomofo
+            | Script::Common
+            | Script::Inherited
+            | Script::Unknown
+    ) {
+        return SmallTags::EMPTY;
+    }
+    let mut out = SmallTags::EMPTY;
+    for tag in script_tags(script) {
+        if own_shaper(script, Some(tag)) && usize::from(out.len) < out.tags.len() {
+            out.tags[usize::from(out.len)] = tag;
+            out.len += 1;
+        }
+    }
+    out
 }
 
 /// A face's rank within a fallback step, lower first: with `tags`, its
@@ -661,7 +794,7 @@ fn rank(morx_only: bool, has: impl Fn(Tag) -> bool, tags: Option<&[Tag]>) -> u8 
 /// What of a run decides the faces fallback tries for it.
 pub(super) struct RunKind {
     /// The script tags its faces rank by ([`ranking_tags`]).
-    tags: Option<Vec<Tag>>,
+    tags: SmallTags,
     /// A CJK run's row, `None` when shown as emoji.
     row: Option<Row>,
     /// Whether it is shown with emoji presentation.
@@ -687,21 +820,24 @@ impl RunKind {
     /// O(p × (t log s + log p)) for p faces, t tags, and s scripts.
     pub fn ranked<'a>(&self, look: &'a Look, step: usize) -> Vec<&'a Pick> {
         let mut picks: Vec<&Pick> = look.list(self.sort() * STEPS + step).collect();
-        let tags = self.tags.as_deref();
-        let has = |pick: &Pick, tag| pick.scripts.binary_search(&tag).is_ok();
-        picks.sort_by_key(|pick| rank(pick.morx_only, |tag| has(pick, tag), tags));
+        if let Some(tags) = self.tags.as_slice() {
+            let has = |pick: &Pick, tag| look.pick_scripts(pick).binary_search(&tag).is_ok();
+            picks.sort_by_key(|pick| rank(pick.morx_only, |tag| has(pick, tag), Some(tags)));
+        }
         picks
     }
 
-    /// Bytes that no other kind has: whether it is shown as emoji and its
-    /// row chosen, the row's region of two letters, if any, and its tags,
-    /// of four. O(tags).
-    pub fn bytes(&self) -> Vec<u8> {
+    /// Appends bytes that no other kind has to `key`, length-prefixed. O(tags).
+    pub fn write_key(&self, key: &mut StackKey) {
         let (region, chosen) = self.row.map_or(("", false), |row| (row.region, row.chosen));
-        let mut bytes = vec![self.emoji.into(), chosen.into()];
-        bytes.extend_from_slice(region.as_bytes());
-        bytes.extend(self.tags.iter().flatten().flat_map(|tag| tag.0));
-        bytes
+        let len = 2 + region.len() + 4 * usize::from(self.tags.len);
+        key.u32(len as u32);
+        key.u8(self.emoji.into());
+        key.u8(chosen.into());
+        key.extend(region.as_bytes());
+        for tag in &self.tags.tags[..usize::from(self.tags.len)] {
+            key.extend(&tag.0);
+        }
     }
 }
 
@@ -900,15 +1036,28 @@ fn edited(config: &Config, families: Vec<Name>, query: &Query) -> Pattern {
 /// How the font rules of `config` have `face` drawn at `weight` for a query
 /// whose pattern is `pattern`. O(as for [`rules::Rules::apply`]).
 fn rendering(config: &Config, pattern: &Pattern, face: &FaceRecord, weight: f32) -> Rendering {
+    if config.font_rules.is_empty() {
+        return rendering_of(&pattern.hint_style, &pattern.embedded_bitmap);
+    }
+    let family = if config.font_rules.reads_family() {
+        face.family_names().map(Name::new).collect()
+    } else {
+        Vec::new()
+    };
     let mut font = Pattern {
-        family: face.family_names().map(Name::new).collect(),
+        family,
         weight: Some(rules::fontconfig_weight(weight)),
         size: pattern.size,
         hint_style: pattern.hint_style.clone(),
         embedded_bitmap: pattern.embedded_bitmap.clone(),
     };
     config.font_rules.apply(&mut font, Some(pattern));
-    let hint_style = font.hint_style.first().and_then(|&style| match style {
+    rendering_of(&font.hint_style, &font.embedded_bitmap)
+}
+
+/// Extracts [`Rendering`] from a pattern's hintstyle and embeddedbitmap lists. O(1).
+fn rendering_of(hint_style: &[f64], embedded_bitmap: &[bool]) -> Rendering {
+    let hint_style = hint_style.first().and_then(|&style| match style {
         0.0 => Some(HintStyle::None),
         1.0 => Some(HintStyle::Slight),
         2.0 => Some(HintStyle::Medium),
@@ -917,9 +1066,18 @@ fn rendering(config: &Config, pattern: &Pattern, face: &FaceRecord, weight: f32)
     });
     Rendering {
         hint_style,
-        embedded_bitmap: font.embedded_bitmap.first().copied(),
+        embedded_bitmap: embedded_bitmap.first().copied(),
     }
 }
+
+/// The default CJK family pairs for each region in [`REGIONS`].
+const REGION_DEFAULTS: [[&str; 2]; 5] = [
+    ["Noto Sans CJK SC", "Noto Sans SC"],
+    ["Noto Sans CJK TC", "Noto Sans TC"],
+    ["Noto Sans CJK HK", "Noto Sans HK"],
+    ["Noto Sans CJK JP", "Noto Sans JP"],
+    ["Noto Sans CJK KR", "Noto Sans KR"],
+];
 
 /// What `places` gives of the families that each step of fallback before the last
 /// tries, for one sort of text after another ([`RunKind::sort`]): the query's,
@@ -945,23 +1103,29 @@ fn steps(
     };
     let mut emoji = alias("emoji");
     emoji.push(Name::new("Noto Color Emoji"));
-    let default = |region| {
-        [
-            Name::new(&format!("Noto Sans CJK {region}")),
-            Name::new(&format!("Noto Sans {region}")),
-        ]
-    };
+    let default_names = |idx: usize| REGION_DEFAULTS[idx].map(Name::new);
     let (first, second) = (places(&given), places(&added));
     let mut lists = Vec::with_capacity(SORTS * STEPS + 1);
     // Only a row the script or a language chose reorders the aliases; Simplified
     // Chinese for an untagged Han run waits for the defaults step, so the aliases'
     // own order, as Fontconfig keeps it, comes first.
-    for defaults in [&text[..], &emoji, &default("SC")] {
+    let sc_default = default_names(0);
+    for defaults in [&text[..], &emoji, &sc_default[..]] {
         lists.extend([first.clone(), second.clone(), places(defaults)]);
     }
-    for region in REGIONS {
-        let led = places(&lead_with_region(added.clone(), region));
-        lists.extend([first.clone(), led, places(&default(region))]);
+    let has_noto_cjk = added.iter().any(|family| noto_cjk(&family.text).is_some());
+    for (idx, &region) in REGIONS.iter().enumerate() {
+        let led = if has_noto_cjk {
+            places(&lead_with_region(added.clone(), region))
+        } else {
+            second.clone()
+        };
+        let defaults = if idx == 0 {
+            lists[2 * STEPS + 2].clone()
+        } else {
+            places(&default_names(idx))
+        };
+        lists.extend([first.clone(), led, defaults]);
     }
     lists
 }
@@ -970,6 +1134,8 @@ fn steps(
 #[derive(Default)]
 struct Found {
     picks: Vec<Pick>,
+    /// Flat script tags for all picks in `picks`.
+    scripts: Vec<Tag>,
     /// Of each pick, what the style selected.
     faces: Vec<Selected>,
     /// The faces that don't load.
@@ -987,11 +1153,20 @@ impl List {
         files: &Files,
         selected: Selected,
         rendering: impl Fn(&FaceRecord, f32) -> Rendering,
+        all_scripts: Option<&mut Vec<Tag>>,
     ) -> Option<Pick> {
         let (id, weight, width, slope) = selected;
         let record = self.record(id);
         let file = files.of(record);
         let face = file.face(record.index)?;
+        let scripts = match all_scripts {
+            Some(buf) => {
+                let start = buf.len() as u32;
+                buf.extend(record.scripts());
+                (start, (buf.len() - start as usize) as u16)
+            }
+            None => (0, 0),
+        };
         Some(Pick {
             file,
             index: record.index,
@@ -1002,7 +1177,7 @@ impl List {
             rendering: rendering(record, weight),
             colour: color::has_color(&face),
             morx_only: record.morx_only,
-            scripts: record.scripts().collect(),
+            scripts,
         })
     }
 
@@ -1030,7 +1205,7 @@ impl List {
             if let Some(known) = found.faces.iter().position(|face| *face == selected) {
                 return Some(known as u16);
             }
-            match self.pick(files, selected, &rendering) {
+            match self.pick(files, selected, &rendering, Some(&mut found.scripts)) {
                 Some(pick) => {
                     let place = u16::try_from(found.picks.len()).ok()?;
                     found.picks.push(pick);
@@ -1046,15 +1221,43 @@ impl List {
         }
     }
 
-    /// The first face of [`List::look`]'s last list, alone. O(r + f × (l + log n +
-    /// g)) expected, as there.
-    pub(super) fn matched(&self, config: &Config, files: &Files, query: &Query) -> Option<Pick> {
+    /// The first face of [`List::look`]'s last list, returned directly as a
+    /// [`Match`] without building a [`Pick`] or checking colour/script tables.
+    /// O(r + f × (l + log n + g)) expected, as there.
+    pub(super) fn match_one(&self, config: &Config, files: &Files, query: &Query) -> Option<Match> {
         let pattern = edited(config, query.names(), query);
-        let rendering = |face: &_, weight| rendering(config, &pattern, face, weight);
-        let mut found = Found::default();
-        let mut families = pattern.family.iter();
-        families.find_map(|family| self.choose(files, query, rendering, family, &mut found))?;
-        found.picks.pop()
+        let mut failed: Vec<FaceId> = Vec::new();
+        for family in &pattern.family {
+            let own = self.families().get(self.records(), family);
+            if own.is_empty() {
+                continue;
+            }
+            loop {
+                let candidates = own
+                    .iter()
+                    .filter(|id| !failed.contains(id))
+                    .map(|&id| (id, self.record(id)));
+                let Some((id, weight, width, slope)) = select(candidates, query) else {
+                    break;
+                };
+                let record = self.record(id);
+                let file = files.of(record);
+                if let Some(face) = file.face(record.index) {
+                    return Some(Match {
+                        face,
+                        path: file.path.clone(),
+                        index: record.index,
+                        weight,
+                        width,
+                        slope,
+                        variations: axis_variations(record.axes, weight, width, slope),
+                        rendering: rendering(config, &pattern, record, weight),
+                    });
+                }
+                failed.push(id);
+            }
+        }
+        None
     }
 
     /// The look of `query` under `config`: the face its style selects in each
@@ -1092,9 +1295,18 @@ impl List {
                 step.retain(|&place| seen.insert(found.faces[usize::from(place)].0));
             }
         }
+        let total: usize = lists.iter().map(Vec::len).sum();
+        let mut entries = Vec::with_capacity(total);
+        let mut offsets = [0u32; MATCHED + 2];
+        for (at, list) in lists.iter().enumerate() {
+            entries.extend_from_slice(list);
+            offsets[at + 1] = entries.len() as u32;
+        }
         Look {
             picks: found.picks,
-            lists,
+            scripts: found.scripts,
+            entries,
+            offsets,
             outdated: found.outdated,
         }
     }
@@ -1120,18 +1332,21 @@ impl List {
         query: &Query,
         cluster: &str,
         kind: &RunKind,
-        rendering: impl Fn(&FaceRecord, f32) -> Rendering,
+        mut rendering: impl FnMut(&FaceRecord, f32) -> Rendering,
     ) -> Option<Pick> {
         let faces = self.pages().get(cluster.chars().find_map(needed));
-        let tags = kind.tags.as_deref();
+        if faces.is_empty() {
+            return None;
+        }
+        let tags = kind.tags.as_slice();
         let region = kind.row.map(|row| row.region);
         let visible = cluster.chars().filter_map(needed).any(expects_ink);
-        let mut failed: HashSet<FaceId, Seed> = HashSet::default();
+        let mut failed: Option<HashSet<FaceId, Seed>> = None;
         let mut blank: Option<Pick> = None;
         let mut blank_tried = 0usize;
         loop {
             let fits = |id: &FaceId| {
-                !failed.contains(id) && {
+                failed.as_ref().is_none_or(|failed| !failed.contains(id)) && {
                     let coverage = self.record(*id).coverage();
                     covers(|c| coverage.contains(c), cluster)
                 }
@@ -1146,36 +1361,61 @@ impl List {
                 return blank;
             };
             let family = match self.record(first).family_names().next() {
-                Some(name) => self.families().get(self.records(), &Name::new(name)),
+                Some(name) => self
+                    .families()
+                    .get_str(self.records(), name, name_hash(name)),
                 None => &[first],
             };
             let faces = family.iter().copied().filter(fits);
             let Some(selected) = select(faces.map(|id| (id, self.record(id))), query) else {
                 return blank;
             };
-            if let Some(pick) = self.pick(files, selected, &rendering) {
-                let draws = !visible
-                    || pick
-                        .file
-                        .face(pick.index)
-                        .is_some_and(|face| face_draws(face, cluster));
+            let (id, weight, width, slope) = selected;
+            let record = self.record(id);
+            let file = files.of(record);
+            if let Some(face) = file.face(record.index) {
+                let draws = !visible || face_draws(Arc::clone(&face), cluster);
                 if draws {
                     if let Some(skipped) = blank {
                         skipped.file.rest();
                     }
-                    return Some(pick);
+                    return Some(Pick {
+                        file,
+                        index: record.index,
+                        weight,
+                        width,
+                        slope,
+                        axes: record.axes,
+                        rendering: rendering(record, weight),
+                        colour: color::has_color(&face),
+                        morx_only: record.morx_only,
+                        scripts: (0, 0),
+                    });
                 }
                 blank_tried += 1;
                 if blank.is_none() {
-                    blank = Some(pick);
+                    blank = Some(Pick {
+                        file,
+                        index: record.index,
+                        weight,
+                        width,
+                        slope,
+                        axes: record.axes,
+                        rendering: rendering(record, weight),
+                        colour: color::has_color(&face),
+                        morx_only: record.morx_only,
+                        scripts: (0, 0),
+                    });
                 } else {
-                    pick.file.rest();
+                    file.rest();
                 }
                 if blank_tried >= MAX_BLANK_TRIED {
                     return blank;
                 }
             }
-            failed.insert(selected.0);
+            failed
+                .get_or_insert_with(HashSet::default)
+                .insert(selected.0);
         }
     }
 }
@@ -1250,28 +1490,35 @@ fn face_draws(face: Arc<Face>, cluster: &str) -> bool {
         })
 }
 
+/// The axis values that set a face with `axes` to the chosen style. O(1).
+fn axis_variations(axes: Axes, weight: f32, width: f32, slope: Chosen) -> Vec<Setting> {
+    if axes.0 == 0 {
+        return Vec::new();
+    }
+    let (slant, italic) = match slope {
+        Chosen::Oblique(angle) => (-angle, 0.0),
+        Chosen::Italic(value) => (0.0, value),
+    };
+    let values = [
+        (Axes::WGHT, b"wght", weight),
+        (Axes::WDTH, b"wdth", width),
+        (Axes::SLNT, b"slnt", slant),
+        (Axes::ITAL, b"ital", italic),
+    ];
+    let own = values.iter().filter(|(axis, ..)| axes.has(*axis));
+    own.map(|&(_, tag, value)| (Tag::new(tag), value)).collect()
+}
+
 impl Pick {
     /// The axis values that set its face to the chosen style. O(1).
     pub fn variations(&self) -> Vec<Setting> {
-        let (slant, italic) = match self.slope {
-            Chosen::Oblique(angle) => (-angle, 0.0),
-            Chosen::Italic(value) => (0.0, value),
-        };
-        let values = [
-            (Axes::WGHT, b"wght", self.weight),
-            (Axes::WDTH, b"wdth", self.width),
-            (Axes::SLNT, b"slnt", slant),
-            (Axes::ITAL, b"ital", italic),
-        ];
-        let own = values.iter().filter(|(axis, ..)| self.axes.has(*axis));
-        own.map(|&(_, tag, value)| (Tag::new(tag), value)).collect()
+        axis_variations(self.axes, self.weight, self.width, self.slope)
     }
 
-    /// The match of it, `None` when its face does not load. O(path length), and a
-    /// face load.
-    fn found(&self) -> Option<Match> {
-        Some(Match {
-            face: self.file.face(self.index)?,
+    /// The match of it from an already-opened `face`. O(path length).
+    fn found_with_face(&self, face: Arc<Face>) -> Match {
+        Match {
+            face,
             path: self.file.path.clone(),
             index: self.index,
             weight: self.weight,
@@ -1279,23 +1526,27 @@ impl Pick {
             slope: self.slope,
             variations: self.variations(),
             rendering: self.rendering,
-        })
+        }
+    }
+
+    /// The match of it, `None` when its face does not load. O(path length), and a
+    /// face load.
+    fn found(&self) -> Option<Match> {
+        Some(self.found_with_face(self.file.face(self.index)?))
     }
 }
 
 impl FontCollection {
     /// The face for `query`: its families after the pattern rules, the
     /// first with faces narrowed by style; `None` when no family has
-    /// faces. One that fails to load is passed over. O(as for
-    /// `FontCollection::look`), and a face load.
+    /// faces. One that fails to load is passed over. O(k) expected on a
+    /// cached query of k bytes, else O(as for `FontCollection::look` or
+    /// `List::match_one`), and a face load.
     pub fn match_face(&self, query: &Query) -> Option<Match> {
-        match self.look_to_keep(query) {
+        self.match_cached(query, |key| match self.look_for_match(query, key) {
             Some(look) => look.list(MATCHED).find_map(Pick::found),
-            None => {
-                let list = self.list();
-                list.matched(self.config(), &self.files, query)?.found()
-            }
-        }
+            None => self.list().match_one(self.config(), &self.files, query),
+        })
     }
 
     /// The face for `cluster`, a grapheme cluster of a run of `script` in
@@ -1318,10 +1569,11 @@ impl FontCollection {
     /// ahead of other regions), and passing over at most 32 faces whose glyphs
     /// for visible characters draw nothing while any drawing face covers it.
     /// Within each step the faces rank as the module describes. `None` when
-    /// no face covers it. One that fails to load is passed over. O(as for
-    /// `FontCollection::look`), a face load for each face tried, and n
-    /// lookups in each for n characters; and when the last step runs, O(as for
-    /// `List::covering`) and the font rules.
+    /// no face covers it. One that fails to load is passed over. O(k) expected
+    /// on a cached call of k bytes, else O(as for `FontCollection::look`), a
+    /// face load for each face tried, and n lookups in each for n characters;
+    /// and when the last step runs, O(as for `List::covering`) and the font
+    /// rules.
     pub fn fallback(
         &self,
         query: &Query,
@@ -1330,16 +1582,43 @@ impl FontCollection {
         language: &str,
         emoji: bool,
     ) -> Option<Match> {
-        let kind = self.run_kind(script, language, emoji);
-        let look = self.look(query);
-        let picks = (0..STEPS).flat_map(|step| kind.ranked(&look, step));
-        let covers = |found: &Match| covers(|c| found.face.glyph(c).is_some(), cluster);
-        picks.filter_map(Pick::found).find(covers).or_else(|| {
-            let config = self.config();
-            let pattern = edited(config, query.names(), query);
-            let rendering = |face: &_, weight| rendering(config, &pattern, face, weight);
+        self.fallback_cached(query, cluster, script, language, emoji, || {
+            let kind = self.run_kind(script, language, emoji);
+            let look = self.look(query);
+            let sort = kind.sort();
+            for step in 0..STEPS {
+                let mut check = |pick: &Pick| -> Option<Match> {
+                    let face = pick.file.face(pick.index)?;
+                    covers(|c| face.glyph(c).is_some(), cluster).then(|| pick.found_with_face(face))
+                };
+                if kind.tags.as_slice().is_none() {
+                    if let Some(found) = look.list(sort * STEPS + step).find_map(&mut check) {
+                        return Some(found);
+                    }
+                } else if let Some(found) =
+                    kind.ranked(&look, step).into_iter().find_map(&mut check)
+                {
+                    return Some(found);
+                }
+            }
             let list = self.list();
-            let pick = list.covering(&self.files, query, cluster, &kind, rendering)?;
+            let mut pattern: Option<Pattern> = None;
+            let pick = list.covering(&self.files, query, cluster, &kind, |face, weight| {
+                let config = self.config();
+                if config.font_rules.is_empty() && !config.pattern_rules.has_rendering_edits() {
+                    return Rendering::default();
+                }
+                if !config.pattern_rules.has_rendering_edits() && !config.font_rules.reads_request()
+                {
+                    let empty = Pattern {
+                        size: query.size.map(f64::from),
+                        ..Pattern::default()
+                    };
+                    return rendering(config, &empty, face, weight);
+                }
+                let pat = pattern.get_or_insert_with(|| edited(config, query.names(), query));
+                rendering(config, pat, face, weight)
+            })?;
             pick.found()
         })
     }
@@ -1420,8 +1699,11 @@ mod tests {
 
     #[test]
     fn ranks_by_layout_tables_for_complex_shapers_only() {
-        let tags =
-            |script| ranking_tags(script).map(|tags| tags.iter().map(|t| t.0).collect::<Vec<_>>());
+        let tags = |script| {
+            ranking_tags(script)
+                .as_slice()
+                .map(|tags| tags.iter().map(|t| t.0).collect::<Vec<_>>())
+        };
         let some = |tags: &[&[u8; 4]]| Some(tags.iter().map(|t| **t).collect::<Vec<_>>());
         assert_eq!(tags(Script::Arabic), some(&[b"arab"]));
         assert_eq!(tags(Script::Syriac), some(&[b"syrc"]));
