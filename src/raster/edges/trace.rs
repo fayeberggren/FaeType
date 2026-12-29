@@ -3,9 +3,9 @@
 
 use super::at_level;
 use super::form::{Extent, Halves, Pack};
-use super::lanes::{self, Floats, Lanes, VertFloats, Vertical};
+use super::lanes::{self, Floats, Lanes, VertFloats};
 use super::parts::{Boxes, Parts};
-use crate::outline::{CffSink, Command, Sink};
+use crate::outline::{Command, Sink};
 use crate::simd::Kernel;
 use std::ops::Range;
 
@@ -34,10 +34,10 @@ pub(super) fn empty_for<T>(list: &mut Vec<T>, count: usize) {
 pub struct Eight(pub [[f32; 8]; 8]);
 
 /// The curves that wait to be turned into columns together.
-const WAITING: usize = 32;
+const WAITING: usize = 64;
 
 /// The curves of a figure, contour after contour, in the units they came in.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Trace {
     pub(super) eights: Vec<Eight>,
     /// Which curves are a contour's, where they came as contours: some of each.
@@ -61,6 +61,24 @@ pub struct Trace {
     has_cubic: bool,
     /// What making a form of it reuses.
     pub(super) halves: Halves,
+}
+
+impl Default for Trace {
+    fn default() -> Self {
+        Trace {
+            eights: Vec::new(),
+            contours: Vec::new(),
+            parts: Parts::default(),
+            extent: None,
+            raw_max: 0.0,
+            rows: [[0.0; 8]; WAITING],
+            shares: [0.0; WAITING],
+            count: 0,
+            commands: 0,
+            has_cubic: false,
+            halves: Halves::default(),
+        }
+    }
 }
 
 impl Eight {
@@ -132,18 +150,20 @@ impl Trace {
         pen.end();
     }
 
-    /// Finds how far its contours' curves reach and which may lie over one another.
-    /// O(c + n²) for c curves and n contours, up to 64 of them.
-    pub(super) fn find(&mut self) {
-        let cubics = self.has_cubic;
-        at_level!(Kernel::chosen(), l => self.number(l, cubics));
-    }
-
     /// Makes it the contours of `commands`, each closed. O(c + n²) for c
     /// commands and n contours, up to 64 of them.
     pub fn set(&mut self, commands: impl IntoIterator<Item = Command>) {
-        self.contours(commands);
-        self.find();
+        let mut pen = self.pen();
+        for command in commands {
+            match command {
+                Command::Move([x, y]) => pen.move_to(x, y),
+                Command::Line([x, y]) => pen.line_to(x, y),
+                Command::Quad([bx, by], [x, y]) => pen.quad_to(bx, by, x, y),
+                Command::Cubic([bx, by], [cx, cy], [x, y]) => pen.cubic_to(bx, by, cx, cy, x, y),
+                Command::Close => pen.close(),
+            }
+        }
+        pen.finish();
     }
 
     /// Makes it the closed contours of points, each of which ends before a number in
@@ -295,7 +315,6 @@ impl Trace {
             trace: self,
             start: [0.0; 2],
             at: [0.0; 2],
-            offset: [0.0; 2],
             commands: 0,
             open: false,
         }
@@ -313,25 +332,33 @@ impl Trace {
         }
     }
 
-    /// Adds the first `count` curves that wait, eights of them. O(1).
+    /// Turns the first `count` waiting curves into column-major `Eight`s at
+    /// SIMD level `l`. O(count).
+    #[inline(always)]
+    fn turn_in<L: Lanes>(&mut self, l: L, count: usize) {
+        if count == 0 {
+            return;
+        }
+        room_for(&mut self.eights, count / 8);
+        let abs_mask = l.all(f32::from_bits(0x7fff_ffff));
+        let mut max_raw = l.all(0.0);
+        let rows = self.rows[..count].as_chunks().0;
+        let shares = self.shares[..count].as_chunks().0;
+        for (rows, shares) in rows.iter().zip(shares) {
+            let (eight, mag) = Eight::of(l, rows, shares, abs_mask);
+            self.eights.push(eight);
+            max_raw = max_raw.max(mag);
+        }
+        self.raw_max = max_raw.array().into_iter().fold(self.raw_max, f32::max);
+    }
+
+    /// Adds the first `count` curves that wait, eights of them. O(count).
     #[inline(never)]
     fn turn(&mut self, count: usize) {
         if count == 0 {
             return;
         }
-        room_for(&mut self.eights, count / 8);
-        let rows = self.rows[..count].as_chunks().0.iter();
-        let waiting = rows.zip(self.shares[..count].as_chunks().0);
-        at_level!(Kernel::chosen(), l => {
-            let abs_mask = l.all(f32::from_bits(0x7fff_ffff));
-            let mut max_raw = l.all(0.0);
-            for (rows, shares) in waiting {
-                let (eight, mag) = Eight::of(l, rows, shares, abs_mask);
-                self.eights.push(eight);
-                max_raw = max_raw.max(mag);
-            }
-            self.raw_max = max_raw.array().into_iter().fold(self.raw_max, f32::max);
-        });
+        at_level!(Kernel::chosen(), l => self.turn_in(l, count));
     }
 
     /// Heap bytes currently held by its reusable buffers. O(1).
@@ -420,8 +447,6 @@ pub(crate) struct Pen<'a> {
     /// Where the contour started, and where the pen is.
     start: Point,
     at: Point,
-    /// What is added to every point.
-    offset: Point,
     /// How many commands came, as a [`crate::outline::Pen`] counts them, and whether
     /// a contour waits for its end.
     commands: usize,
@@ -429,9 +454,10 @@ pub(crate) struct Pen<'a> {
 }
 
 impl<'a> Pen<'a> {
-    /// Fills the last eight with curves of no extent, without finding which may
-    /// lie over one another. O(1).
-    pub(super) fn end(mut self) -> &'a mut Trace {
+    /// Closes the open contour and pads the final partial eight in `rows`
+    /// without dispatching SIMD yet, returning the pending curve count. O(1).
+    #[inline(always)]
+    fn close_and_pad(mut self) -> (&'a mut Trace, usize) {
         self.close();
         let trace = self.trace;
         trace.contours.pop_if(|last| last.start == last.end);
@@ -442,17 +468,30 @@ impl<'a> Pen<'a> {
                 trace.put([pad; 4], 0.0);
             }
         }
-        trace.turn(trace.count % WAITING);
+        let pending = trace.count % WAITING;
         trace.count = n;
         trace.commands = self.commands;
+        (trace, pending)
+    }
+
+    /// Fills the last eight with curves of no extent, without finding which may
+    /// lie over one another. O(1).
+    pub(super) fn end(self) -> &'a mut Trace {
+        let (trace, pending) = self.close_and_pad();
+        trace.turn(pending);
         trace
     }
 
     /// Fills the last eight with curves of no extent, and finds which curves may
-    /// lie over one another. O(c + n²) for c curves and n contours, up to 64
-    /// of them.
+    /// lie over one another in a single SIMD level dispatch. O(c + n²) for c
+    /// curves and n contours, up to 64 of them.
     pub(crate) fn finish(self) {
-        self.end().find();
+        let (trace, pending) = self.close_and_pad();
+        let cubics = trace.has_cubic;
+        at_level!(Kernel::chosen(), l => {
+            trace.turn_in(l, pending);
+            trace.number(l, cubics);
+        });
     }
 
     /// Fills the last eight with curves of no extent without overlap numbering.
@@ -461,9 +500,10 @@ impl<'a> Pen<'a> {
         self.end();
     }
 
+    /// How many commands have been emitted into this pen. O(1).
     #[inline(always)]
-    fn moved(&self, x: f32, y: f32) -> Point {
-        [x + self.offset[0], y + self.offset[1]]
+    pub(crate) fn len(&self) -> usize {
+        self.commands
     }
 }
 
@@ -480,7 +520,7 @@ impl Sink for Pen<'_> {
         {
             self.trace.contours.push(count..count);
         }
-        self.start = self.moved(x, y);
+        self.start = [x, y];
         self.at = self.start;
         self.commands += 1;
         self.open = true;
@@ -488,7 +528,7 @@ impl Sink for Pen<'_> {
 
     #[inline(always)]
     fn line_to(&mut self, x: f32, y: f32) {
-        let to = self.moved(x, y);
+        let to = [x, y];
         if to != self.at {
             self.trace.put([self.at, to, self.at, to], 1.0 / 3.0);
             self.at = to;
@@ -498,7 +538,7 @@ impl Sink for Pen<'_> {
 
     #[inline(always)]
     fn quad_to(&mut self, bx: f32, by: f32, x: f32, y: f32) {
-        let (b, to) = (self.moved(bx, by), self.moved(x, y));
+        let (b, to) = ([bx, by], [x, y]);
         self.trace.put([self.at, b, b, to], 2.0 / 3.0);
         self.at = to;
         self.commands += 1;
@@ -506,7 +546,7 @@ impl Sink for Pen<'_> {
 
     #[inline(always)]
     fn cubic_to(&mut self, bx: f32, by: f32, cx: f32, cy: f32, x: f32, y: f32) {
-        let (b, c, to) = (self.moved(bx, by), self.moved(cx, cy), self.moved(x, y));
+        let (b, c, to) = ([bx, by], [cx, cy], [x, y]);
         self.trace.has_cubic = true;
         self.trace.put([self.at, b, c, to], 1.0);
         self.at = to;
@@ -525,18 +565,6 @@ impl Sink for Pen<'_> {
         }
         self.commands += usize::from(self.open);
         self.open = false;
-    }
-}
-
-impl CffSink for Pen<'_> {
-    #[inline(always)]
-    fn set_offset(&mut self, offset: Point) {
-        self.offset = offset;
-    }
-
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.commands
     }
 }
 

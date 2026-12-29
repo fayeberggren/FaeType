@@ -787,10 +787,7 @@ impl Outlines {
             )
         } else if let Some(source) = self.cff_source(data, at) {
             let (hints, cff) = (&mut scratch.hints, &mut scratch.cff);
-            let mut pen = ClampedTrace {
-                pen: trace.pen(),
-                mapping: Mapping::new(IDENTITY, self.units_per_em),
-            };
+            let mut pen = ClampedTrace::new(trace.pen(), self.units_per_em);
             cff::outline_with(&source, glyph, hints, cff, &mut pen, work).map(|()| {
                 if number {
                     pen.pen.finish();
@@ -805,36 +802,97 @@ impl Outlines {
     }
 }
 
-/// Wraps a [`crate::raster::edges::trace::Pen`] with [`Mapping`]'s clamping and
-/// offset rules so `Outlines::trace` matches `Outlines::commands` for CFF/CFF2.
+/// Wraps a [`crate::raster::edges::trace::Pen`] with [`Mapping`]'s identity
+/// clamping and `seac` offset rules so `Outlines::trace` matches
+/// `Outlines::commands` for CFF/CFF2 using a single-branch magnitude check.
 struct ClampedTrace<'a> {
     pen: crate::raster::edges::trace::Pen<'a>,
-    mapping: Mapping,
+    limit: f32,
+    limit_bits: u32,
+    offset: Point,
+    has_offset: bool,
+}
+
+impl<'a> ClampedTrace<'a> {
+    #[inline(always)]
+    fn new(pen: crate::raster::edges::trace::Pen<'a>, units_per_em: u16) -> Self {
+        let limit = limit(units_per_em);
+        ClampedTrace {
+            pen,
+            limit,
+            limit_bits: limit.to_bits(),
+            offset: [0.0, 0.0],
+            has_offset: false,
+        }
+    }
+
+    /// Clamps `v` with offset to ±`limit`, mapping NaN and −0.0 to +0.0. O(1).
+    #[cold]
+    #[inline(never)]
+    fn clamp_slow(&self, v: f32, off: f32) -> f32 {
+        let v = v + off;
+        let limit = self.limit;
+        let v = if v < -limit { -limit } else { v };
+        let v = if v > limit { limit } else { v };
+        (if v.is_nan() { 0.0 } else { v }) + 0.0
+    }
+
+    #[inline(always)]
+    fn map_point(&self, x: f32, y: f32) -> Point {
+        let max_bits = (x.to_bits() & 0x7fff_ffff).max(y.to_bits() & 0x7fff_ffff);
+        if !self.has_offset && max_bits <= self.limit_bits {
+            [x + 0.0, y + 0.0]
+        } else {
+            [
+                self.clamp_slow(x, self.offset[0]),
+                self.clamp_slow(y, self.offset[1]),
+            ]
+        }
+    }
 }
 
 impl Sink for ClampedTrace<'_> {
     #[inline(always)]
     fn move_to(&mut self, x: f32, y: f32) {
-        let [x, y] = self.mapping.map([x, y]);
+        let [x, y] = self.map_point(x, y);
         self.pen.move_to(x, y);
     }
     #[inline(always)]
     fn line_to(&mut self, x: f32, y: f32) {
-        let [x, y] = self.mapping.map([x, y]);
+        let [x, y] = self.map_point(x, y);
         self.pen.line_to(x, y);
     }
     #[inline(always)]
     fn quad_to(&mut self, bx: f32, by: f32, x: f32, y: f32) {
-        let [bx, by] = self.mapping.map([bx, by]);
-        let [x, y] = self.mapping.map([x, y]);
-        self.pen.quad_to(bx, by, x, y);
+        let max_bits = (bx.to_bits() & 0x7fff_ffff)
+            .max(by.to_bits() & 0x7fff_ffff)
+            .max(x.to_bits() & 0x7fff_ffff)
+            .max(y.to_bits() & 0x7fff_ffff);
+        if !self.has_offset && max_bits <= self.limit_bits {
+            self.pen.quad_to(bx + 0.0, by + 0.0, x + 0.0, y + 0.0);
+        } else {
+            let [bx, by] = self.map_point(bx, by);
+            let [x, y] = self.map_point(x, y);
+            self.pen.quad_to(bx, by, x, y);
+        }
     }
     #[inline(always)]
     fn cubic_to(&mut self, bx: f32, by: f32, cx: f32, cy: f32, x: f32, y: f32) {
-        let [bx, by] = self.mapping.map([bx, by]);
-        let [cx, cy] = self.mapping.map([cx, cy]);
-        let [x, y] = self.mapping.map([x, y]);
-        self.pen.cubic_to(bx, by, cx, cy, x, y);
+        let max_bits = (bx.to_bits() & 0x7fff_ffff)
+            .max(by.to_bits() & 0x7fff_ffff)
+            .max(cx.to_bits() & 0x7fff_ffff)
+            .max(cy.to_bits() & 0x7fff_ffff)
+            .max(x.to_bits() & 0x7fff_ffff)
+            .max(y.to_bits() & 0x7fff_ffff);
+        if !self.has_offset && max_bits <= self.limit_bits {
+            self.pen
+                .cubic_to(bx + 0.0, by + 0.0, cx + 0.0, cy + 0.0, x + 0.0, y + 0.0);
+        } else {
+            let [bx, by] = self.map_point(bx, by);
+            let [cx, cy] = self.map_point(cx, cy);
+            let [x, y] = self.map_point(x, y);
+            self.pen.cubic_to(bx, by, cx, cy, x, y);
+        }
     }
     #[inline(always)]
     fn close(&mut self) {
@@ -845,7 +903,8 @@ impl Sink for ClampedTrace<'_> {
 impl CffSink for ClampedTrace<'_> {
     #[inline(always)]
     fn set_offset(&mut self, offset: Point) {
-        self.mapping.offset = offset;
+        self.offset = offset;
+        self.has_offset = offset != [0.0, 0.0];
     }
     #[inline(always)]
     fn len(&self) -> usize {

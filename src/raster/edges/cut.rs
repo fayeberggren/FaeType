@@ -96,9 +96,10 @@ impl Shape {
             && y[2] <= EXACT
             && around.holds(spans)
         {
-            trace.contours(commands.iter().copied());
             if find {
-                trace.find();
+                trace.set(commands.iter().copied());
+            } else {
+                trace.contours(commands.iter().copied());
             }
             return self.set(trace, &to.map(|v| v as f32), rule, bytes / Form::EIGHT);
         }

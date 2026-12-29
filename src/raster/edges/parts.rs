@@ -768,12 +768,27 @@ impl Parts {
             }
         }
         // The greater ones first: what a contour lies in comes before it.
+        // Inline insertion sort up to 16 contours stays inside the SIMD kernel
+        // without an out-of-line sort call and vzeroupper transition.
         let order = &mut order[..count];
-        if count == 2 {
-            if sizes[order[1]].abs() > sizes[order[0]].abs() {
-                order.swap(0, 1);
+        if count <= 16 {
+            for i in 1..count {
+                let key = order[i];
+                let key_bits = sizes[key].abs().to_bits();
+                let mut j = i;
+                while j > 0 {
+                    let prev = order[j - 1];
+                    let prev_bits = sizes[prev].abs().to_bits();
+                    if key_bits > prev_bits || (key_bits == prev_bits && key < prev) {
+                        order[j] = prev;
+                        j -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                order[j] = key;
             }
-        } else if count > 2 {
+        } else {
             order.sort_unstable_by(|&a, &b| {
                 sizes[b].abs().total_cmp(&sizes[a].abs()).then(a.cmp(&b))
             });
