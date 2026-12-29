@@ -486,8 +486,25 @@ fn settings_of(wants: &[Want]) -> (Vec<Setting>, u32) {
     (settings, start)
 }
 
-/// A stage, a lookup, and the place of a feature that names it among the wants.
-type Named = (u16, u16, u32);
+/// A stage (top 16 bits), a lookup (next 16 bits), and the place of a feature that
+/// names it among the wants (bottom 32 bits).
+type Named = u64;
+
+fn named_key(stage: u16, lookup: u16, place: u32) -> Named {
+    u64::from(stage) << 48 | u64::from(lookup) << 32 | u64::from(place)
+}
+
+fn named_stage(named: Named) -> u16 {
+    (named >> 48) as u16
+}
+
+fn named_lookup(named: Named) -> u16 {
+    (named >> 32) as u16
+}
+
+fn named_place(named: Named) -> usize {
+    named as u32 as usize
+}
 
 /// The lookups that `wants` name in table `number`, whose `record` of the
 /// feature variations holds, in the order in which they run, `room` at most.
@@ -513,15 +530,19 @@ fn lookups_of(
         let Some(feature) = want.features[number] else {
             continue;
         };
-        let other = replaced.partition_point(|its| its.0 < feature);
-        let feature = match replaced.get(other) {
-            Some(&(number, other)) if number == feature => other,
-            _ => table.feature(feature).ok(),
+        let feature = if replaced.is_empty() {
+            table.feature(feature).ok()
+        } else {
+            let other = replaced.partition_point(|its| its.0 < feature);
+            match replaced.get(other) {
+                Some(&(number, other)) if number == feature => other,
+                _ => table.feature(feature).ok(),
+            }
         };
         let stage = if number == 0 { want.stage } else { 0 };
         for lookup in feature.iter().flat_map(|its| its.lookups()).take(room) {
             room -= 1;
-            named.push((stage, lookup, place));
+            named.push(named_key(stage, lookup, place));
         }
     }
     named.sort_unstable();
@@ -641,9 +662,9 @@ impl Recipe {
                 continue;
             };
             let mut count = 0_usize;
-            for one in named[number].chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            for one in named[number].chunk_by(|a, b| a >> 32 == b >> 32) {
                 entries += 1;
-                count += layouts[number].length_in(list, one[0].1);
+                count += layouts[number].length_in(list, named_lookup(one[0]));
             }
             subtables += count.min(layouts[number].room());
         }
@@ -685,11 +706,9 @@ impl Recipe {
         let mut room = layout.room();
         let has_turns =
             !layout.positions && wants.first().is_some_and(|want| want.turn().is_some());
-        let mut lookups = named
-            .chunk_by(|one, next| (one.0, one.1) == (next.0, next.1))
-            .peekable();
+        let mut lookups = named.chunk_by(|a, b| a >> 32 == b >> 32).peekable();
         for stage in 0..=last {
-            while let Some(one) = lookups.next_if(|one| one[0].0 == stage) {
+            while let Some(one) = lookups.next_if(|one| named_stage(one[0]) == stage) {
                 if self.entries.len() == usize::from(u16::MAX) {
                     break;
                 }
@@ -780,7 +799,7 @@ impl Recipe {
         room: &mut usize,
     ) {
         let Some((mut entry, picks)) =
-            self.read_in_list(layout, list, one[0].1, has_turns, room)
+            self.read_in_list(layout, list, named_lookup(one[0]), has_turns, room)
         else {
             return;
         };
@@ -790,8 +809,8 @@ impl Recipe {
         let (mut everywhere, mut picked) = (false, !picks);
         // The feature of the smallest tag decides, a required one before all.
         let (mut decides, mut inside) = (None, false);
-        for &(_, _, place) in one {
-            let want = &wants[place as usize];
+        for &named in one {
+            let want = &wants[named_place(named)];
             let pass = pass(want.ask.joiners, positions);
             (input, around) = (input & pass[0], around & pass[1]);
             if decides.is_none_or(|tag| want.tag < tag) {
