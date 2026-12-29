@@ -118,7 +118,7 @@ fn direction(level: u8) -> BidiClass {
 
 /// The level of the first strong character of `text` outside isolates, by P2 and P3:
 /// 1 for R or AL, else 0. O(bytes up to it).
-fn first_strong_level(text: &str) -> u8 {
+pub(crate) fn first_strong_level(text: &str) -> u8 {
     let (mut at, mut isolates) = (0, 0);
     while let Some((place, next)) = Place::read(text.as_bytes(), at) {
         match place.class().bidi() {

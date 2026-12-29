@@ -28,27 +28,27 @@ pub struct Automaton {
 }
 
 /// What an automaton says of the place before a character, and its state behind that.
-#[derive(Clone, Copy)]
-pub struct Cell(u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cell(u16);
 
 /// UAX #29's grapheme clusters, words, and sentences.
 pub const GRAPHEMES: Automaton = Automaton {
-    start: Cell(data::GRAPHEME),
+    start: Cell(data::GRAPHEME as u16),
     columns: &props::GRAPHEME,
 };
 pub const WORDS: Automaton = Automaton {
-    start: Cell(data::WORD),
+    start: Cell(data::WORD as u16),
     columns: &props::WORD,
 };
 pub const SENTENCES: Automaton = Automaton {
-    start: Cell(data::SENTENCE),
+    start: Cell(data::SENTENCE as u16),
     columns: &props::SENTENCE,
 };
 
 /// The rules of [`flags`] for line breaks. O(1).
 pub fn lines(chinese_or_japanese: bool) -> Automaton {
     Automaton {
-        start: Cell(data::LINE),
+        start: Cell(data::LINE as u16),
         columns: match chinese_or_japanese {
             true => &props::LINE_CJ,
             false => &props::LINE,
@@ -60,7 +60,7 @@ impl Cell {
     /// [`BREAK`], [`MANDATORY`], [`HOLD`], [`HELD`], and [`MARK`]. O(1).
     #[inline(always)]
     pub fn answers(self) -> u8 {
-        (self.0 & !data::STATE) as u8
+        (self.0 & !(data::STATE as u16)) as u8
     }
 }
 
@@ -70,7 +70,7 @@ impl Automaton {
     pub fn step(self, cell: Cell, class: Option<Class>) -> Cell {
         let column = class.map_or(data::END, |class| self.columns[usize::from(class.0)]);
         // The row and the column share no bit. `+` costs one or two instructions more a character.
-        Cell(data::CELLS[(cell.0 & data::STATE | u32::from(column)) as usize].into())
+        Cell(data::CELLS[usize::from(cell.0 & data::STATE as u16 | u16::from(column))])
     }
 
     /// The boundaries in `text`, of which some are held if it `HOLDS`. O(1); iterating is
