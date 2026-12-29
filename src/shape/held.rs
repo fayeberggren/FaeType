@@ -9,7 +9,7 @@ use std::mem::take;
 
 use super::ledger::{Ledger, Sets};
 use super::row::{ASK, Row};
-use super::{Entry, Job, Place, Recipe, Record, Saw, Subtable, Tried, View, history};
+use super::{Entry, Job, Place, Recipe, Record, Saw, Tried, View, history};
 use crate::lookup::Seed;
 
 /// Stands for the next glyph in a pair whose first one the row ends with, or the
@@ -279,6 +279,9 @@ impl Held {
         set.clear();
         set.resize(2 * entries.len().div_ceil(64), 0);
         for (number, entry) in (0..).zip(entries) {
+            if job.learning.spent() {
+                break;
+            }
             if entry.sieve.may_hold(record.glyph) {
                 job.entry = number;
                 let on = u32::from(begins_at(job, entry, record));
@@ -346,14 +349,11 @@ fn begins_at(job: &Job, entry: &Entry, record: &Record) -> bool {
         // the font has classes.
         let passed_over = job.gdef.has_glyph_classes() && open.view.passes(record);
         let mut before = None;
-        let mut begins = |its: &Subtable| {
-            let index = its.begins(open.data, record.glyph, &mut before);
-            job.learning.ask(1) && index.is_some()
-        };
         !passed_over
             && (job.recipe)
                 .that_may_begin(entry, record.glyph, &job.learning)
-                .any(&mut begins)
+                .take_while(|_| job.learning.ask(1))
+                .any(|its| its.begins(open.data, record.glyph, &mut before).is_some())
     })
 }
 

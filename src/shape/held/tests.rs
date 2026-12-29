@@ -862,3 +862,25 @@ fn a_box_counts_what_it_has_from_the_start() {
     // For each 64 entries, 32 kinds of switches with a word of bits each.
     assert!(Held::new(&recipe, BYTES).bytes() > 100 * 32 * 12);
 }
+
+#[test]
+fn beginning_stops_when_learning_work_is_spent() {
+    let font = Maker::new(1).font();
+    let kept = font.face().shaping();
+    let work = Work::of_run(1);
+    let run = run("a", 0, Direction::LeftToRight);
+    kept.with_job(&font, &run, &[], &work, |job| {
+        let mut held = Held::new(job.recipe, BYTES);
+        // Leave enough learning work for the entry pass, then spend it during subtables.
+        let entries = job.recipe.entries.len() as u64;
+        if job.learning.left() > entries + 5 {
+            job.learning.pass(job.learning.left() - entries - 5);
+        }
+        let record = Record {
+            glyph: 1,
+            ..Record::default()
+        };
+        assert!(held.beginning(job, &record).is_none());
+        assert!(job.learning.spent());
+    });
+}
