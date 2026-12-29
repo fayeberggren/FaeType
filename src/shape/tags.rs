@@ -119,7 +119,7 @@ pub fn native_direction(script: Script) -> Option<Direction> {
 /// Whether a run holds decimal digits or regional indicators and no letter. A
 /// right-to-left script asked for left to right is then shaped as asked.
 /// O(characters).
-pub(super) fn digits_without_letters(run: &str) -> bool {
+pub(crate) fn digits_without_letters(run: &str) -> bool {
     use GeneralCategory::*;
     let mut digits = false;
     for character in run.chars() {

@@ -154,13 +154,24 @@ fn go_on(job: &mut Job, entry: &Entry, open: &Open, place: Place, learns: bool) 
     if !marked && !(open.view.is_on(record) && entry.sieve.may_hold(record.glyph)) {
         return place + 1;
     }
+    let glyph = record.glyph;
     if let Some(notes) = &job.row.notes {
         notes.begin(job.row.point(place), entry.inside);
     }
+    if job.row.unit_notes.is_some() {
+        let own = job.row.cluster(place);
+        job.row
+            .unit_notes
+            .iter_mut()
+            .for_each(|notes| notes.begin(own));
+    }
     let count = job.row.len();
     let recipe = job.recipe;
-    let subtables = recipe.that_may_begin(entry, record.glyph, job.work);
+    let subtables = recipe.that_may_begin(entry, glyph, job.work);
     let tried = try_at(job, open, subtables, place, 0);
+    if let Some(notes) = &mut job.row.unit_notes {
+        notes.end(tried.matched, entry.pair, entry.switches == 0);
+    }
     let notes = job.row.notes.as_ref();
     if notes.is_some_and(|notes| tried.matched || notes.has_looked()) {
         note(job, entry, place, count, &tried);

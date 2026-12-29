@@ -224,7 +224,11 @@ impl Held {
         if self.is_idle(record.glyph) {
             return Some((0, 0));
         }
-        let next = behind(&job.row, place);
+        let next = if job.row.ends_unit(place) {
+            UNSEEN
+        } else {
+            behind(&job.row, place)
+        };
         let pair = self.known(job, &record, next)?;
         // The tries that are left out would have looked there.
         if job.row.notes.is_some() && !self.is_idle(record.glyph) {
@@ -232,7 +236,7 @@ impl Held {
         }
         let entries = self.entries(pair.set, word, record.switches);
         let inside = self.turns[word].inside;
-        if inside == 0 || next == END || !ends_syllable(&job.row, place) {
+        if inside == 0 || place + 1 == job.row.len() || !ends_syllable(&job.row, place) {
             return Some((entries, pair.sum));
         }
         let own = self.known(job, &record, END)?;

@@ -17,6 +17,7 @@ use super::lookups::Beside;
 use super::notes::{Notes, Point};
 use super::passed::{Kind, Passed, SHORT, Slot, Sought};
 use super::sieve::Sieve;
+use super::unit_notes::{Notes as UnitNotes, Tail};
 use super::work::Work;
 use super::{Home, Place, Record, Saw, Seen, UNKNOWN, View, hidden, history};
 use crate::tables::layout::{Gdef, coverage, flag, glyph_class};
@@ -50,6 +51,8 @@ pub(super) struct Row<'a> {
     breaks: Breaks,
     /// What the run shows of its rules, if it is learnt from.
     pub notes: Option<Box<Notes>>,
+    /// What a run shaped by units shows of its edges ([`super::shape_units`]).
+    pub unit_notes: Option<Box<UnitNotes>>,
     sunk: Sunk,
     /// Gives a replaced glyph its classes (G4).
     gdef: Gdef<'a>,
@@ -88,6 +91,7 @@ impl<'a> Row<'a> {
             passed: RefCell::default(),
             breaks: Breaks::default(),
             notes: None,
+            unit_notes: None,
             sunk: Sunk::default(),
             gdef,
             work,
@@ -202,11 +206,17 @@ impl<'a> Row<'a> {
     #[inline(never)]
     pub fn stands_beside(&self, place: Place, before: bool, view: &View) -> Beside {
         let Some(at) = self.beside(place, !before) else {
+            if self.unit_notes.is_some() && !view.inside {
+                self.look_unit(None, !before);
+            }
             return Beside::NOTHING;
         };
         let record = &self[at];
         if view.inside && record.syllable != self[place].syllable {
             return Beside::NOTHING;
+        }
+        if self.unit_notes.is_some() {
+            self.look_unit(Some(at), !before);
         }
         if record.hidden != 0 || is_passed(record, view, 0) {
             return Beside::UNKNOWN;
@@ -256,6 +266,9 @@ impl<'a> Row<'a> {
         {
             first = self.first_behind(from, last, view, behind, sought, skipped);
         }
+        if self.unit_notes.is_some() && !(view.inside && !first.is_some_and(&inside)) {
+            self.look_unit(first, behind);
+        }
         first
             .filter(|&place| inside(place))
             .map_or(Seen::End, |place| Seen::At {
@@ -304,7 +317,80 @@ impl<'a> Row<'a> {
                     !found && view.may_pass(record)
                 })
         });
+        if self.unit_notes.is_some() && !(view.inside && !first.is_some_and(&inside)) {
+            self.look_unit(first, behind);
+        }
         first.filter(|_| found)
+    }
+
+    /// Notes for [`UnitNotes`] that the try at work has looked as far as `place`, or the end of the row. O(1).
+    #[cold]
+    #[inline(never)]
+    fn look_unit(&self, place: Option<Place>, behind: bool) {
+        let Some(notes) = &self.unit_notes else {
+            return;
+        };
+        let cluster = place.map(|place| self.cluster(place));
+        match behind {
+            true => notes.look_ahead(cluster, self.cluster(place.unwrap_or(self.len()) - 1)),
+            false => notes.look_back(cluster),
+        }
+    }
+
+    /// Notes for [`UnitNotes`] that the glyphs at two places hang together (`last == len` means
+    /// the end of the run). O(units between them).
+    pub fn bind_unit(&mut self, first: Place, last: Place) {
+        if self.unit_notes.is_none() {
+            return;
+        }
+        let first = self.cluster(first);
+        let last = (last < self.len()).then(|| self.cluster(last));
+        if let Some(notes) = self.unit_notes.as_mut() {
+            let unit = notes.unit(last);
+            if notes.unit(Some(first)) < unit {
+                notes.join(first + 1, unit);
+            }
+        }
+    }
+
+    /// Whether `place` is the last glyph of its unit while [`UnitNotes`] are recorded. O(1).
+    #[inline(always)]
+    pub fn ends_unit(&self, place: Place) -> bool {
+        let Some(notes) = &self.unit_notes else {
+            return false;
+        };
+        let behind = (place + 1 < self.len()).then(|| self.cluster(place + 1));
+        notes.unit(Some(self.cluster(place))) != notes.unit(behind)
+    }
+
+    /// Notes for [`UnitNotes`] that `sums` are added between `place` and `next`, if they are of
+    /// two units. O(1), or O(units between them) if separated across units.
+    #[inline(always)]
+    pub fn pair_unit(&mut self, place: Place, next: Place, sums: [i32; 2]) {
+        if self.unit_notes.is_some() {
+            self.note_pair_unit(place, next, sums);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_pair_unit(&mut self, place: Place, next: Place, sums: [i32; 2]) {
+        let behind = (next < self.len()).then(|| self.cluster(next));
+        let own = self.cluster(place);
+        let last = own == self.cluster(next - 1);
+        let notes = self.unit_notes.as_mut().expect("some");
+        let unit = notes.unit(Some(own));
+        let next_unit = notes.unit(behind);
+        if next_unit != unit {
+            if next_unit > unit + 1 {
+                notes.join(own + 1, next_unit);
+            } else {
+                notes.pair(unit, if last { Tail::Cluster } else { Tail::All }, sums);
+                if sums != [0; 2] && place + 1 != next {
+                    notes.join(own + 1, next_unit);
+                }
+            }
+        }
     }
 
     /// Whether a place is in the syllable of `from`, if the view asks for that.
@@ -484,6 +570,9 @@ impl<'a> Row<'a> {
             is_passed(record, &view, view.pass)
                 || view.is_on(record) && self.goes_past(place, to_ligature, covered)
         });
+        if self.unit_notes.is_some() {
+            self.look_unit(seat, false);
+        }
         seat.filter(|&seat| view.is_on(&self[seat]))
     }
 
@@ -837,6 +926,9 @@ impl<'a> Row<'a> {
         self.edit(places.len());
         self.settle(places.start.saturating_sub(1));
         if places.start > 0 {
+            if let Some(notes) = &self.unit_notes {
+                notes.look_back(Some(self.cluster(places.start - 1)));
+            }
             let mut cluster = self[places.start - 1].cluster;
             for place in places.clone() {
                 let gone = self[place].cluster;
@@ -851,6 +943,15 @@ impl<'a> Row<'a> {
             let to = self.sharing_behind(places.end, lowest);
             self.lower(places.end..to, lowest);
             self.notes.iter_mut().for_each(|notes| notes.ends[0] = true);
+            if let Some(notes) = &self.unit_notes {
+                notes.look_back(None);
+            }
+        } else if !places.is_empty()
+            && let Some(notes) = &self.unit_notes
+        {
+            // Deleting the whole start of a run hands its cluster to whatever follows it.
+            notes.look_back(None);
+            notes.look_ahead(None, self.cluster(places.end - 1));
         }
         self.close(places);
     }

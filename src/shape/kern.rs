@@ -182,6 +182,24 @@ fn kern_along(job: &mut Job, line: &Line, subtable: &Subtable, firsts: &[u16]) {
         let value = subtable.kerning(firsts, left, right);
         (value != 0).then_some(value)
     };
+    if job.row.unit_notes.is_some() {
+        let mut last = None;
+        for place in 0..=job.row.len() {
+            let stepped = place < job.row.len() && is_stepped_over(&job.row[place]);
+            if place == job.row.len() || !stepped || place == 0 {
+                let may = |last: &Place| {
+                    line.shaped == Direction::RightToLeft || begins(job.row[*last].glyph)
+                };
+                if let Some(last) = last.replace(place).filter(may) {
+                    if is_stepped_over(&job.row[last]) {
+                        job.row.bind_unit(last, place.min(job.row.len() - 1));
+                    } else {
+                        job.row.pair_unit(last, place, [0; 2]);
+                    }
+                }
+            }
+        }
+    }
     let mut from = 0;
     while let Some((steps, value)) = line.next_pair(job.row.all(), from, begins, find) {
         from = steps[0] + 1;
@@ -194,6 +212,14 @@ fn kern_along(job: &mut Job, line: &Line, subtable: &Subtable, firsts: &[u16]) {
         placed.x_advance = placed.x_advance.wrapping_add(value - half);
         placed.x_offset = placed.x_offset.wrapping_add(value - half);
         job.row.took(left.min(right), left.max(right));
+        if is_stepped_over(&job.row[left]) || is_stepped_over(&job.row[right]) {
+            job.row.bind_unit(left.min(right), left.max(right));
+        } else {
+            match left < right {
+                true => job.row.pair_unit(left, right, [half, value - half]),
+                false => job.row.pair_unit(right, left, [value - half, half]),
+            }
+        }
     }
 }
 

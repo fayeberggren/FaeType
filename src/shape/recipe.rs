@@ -774,12 +774,16 @@ impl Recipe {
         let first = self.subtables.len();
         let mut sieve = Sieve::default();
         let mut plain = layout.positions && matches!(lookup.kind, 2 | 9);
+        let mut pair = plain;
         let mut picks = false;
         for offset in numbers(lookup.offsets) {
             let before = self.subtables[first..].last();
             if let Some(subtable) = lookup.subtable_into(offset, before, 64, &mut sieve) {
                 if plain {
                     plain = subtable.kind == 2 && !subtable.has_second(layout.data);
+                }
+                if pair {
+                    pair = subtable.kind == 2;
                 }
                 if check_picks {
                     picks |= matches!(subtable.kind, 3 | 5 | 6);
@@ -795,6 +799,7 @@ impl Recipe {
                 mark_set: lookup.mark_set,
                 backwards: first_sub.kind == 8 && !layout.positions,
                 plain,
+                pair,
                 subtables: first as u32..self.subtables.len() as u32,
                 sieve,
                 ..Entry::default()

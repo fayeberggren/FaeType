@@ -88,7 +88,7 @@ enum LetterForm {
 
 /// Whether the letters of `script` join: those of the Arabic shaper's scripts, and
 /// of some of the Universal shaper's.
-pub(in crate::shape) fn joins(script: Script) -> bool {
+pub(crate) fn joins(script: Script) -> bool {
     use Script::*;
     matches!(
         script,

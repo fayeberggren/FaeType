@@ -122,6 +122,9 @@ fn try_these<'a, S: Borrow<Subtable>>(
         }
         let mut saw = tried.saw;
         next = next_begun(job, open, others, &mut before, place, level, |its| {
+            if job.row.unit_notes.is_some() {
+                return false;
+            }
             let looked = its.near.rules_out(|before| beside(job, before));
             looked.inspect(|&looked| saw = saw.max(looked)).is_some()
         });

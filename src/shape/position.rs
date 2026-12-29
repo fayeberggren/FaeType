@@ -197,6 +197,9 @@ fn pair(
             let ends = [place, second].map(|place| job.row.cluster(place));
             job.row.bind(ends[0], ends[1]);
         }
+        if let Some(shift) = first.shift(job.recipe.shaped).filter(|_| !both) {
+            job.row.pair_unit(place, second, [shift, 0]);
+        }
         job.adjust(place, &first);
         job.adjust(second, &other);
     }
@@ -462,6 +465,17 @@ impl Value {
         Some(value)
     }
 
+    /// How much farther on the line all that follows its glyph stands by it, if that is all it does. O(1).
+    fn shift(&self, shaped: Direction) -> Option<i32> {
+        let [x, y, advance] = self.added;
+        let own = if shaped == Direction::RightToLeft {
+            advance
+        } else {
+            0
+        };
+        (x == own && y == 0).then_some(advance)
+    }
+
     /// What a try that added this has seen, if `saw` is its farthest glyph, and
     /// its [`Tried::sum`].
     fn seen(&self, saw: Saw) -> (Saw, i16) {
@@ -546,6 +560,12 @@ impl Job<'_> {
         let glyph = &mut self.placed[place];
         glyph.x_advance = glyph.x_advance.wrapping_add(sum.into());
         self.row.took(place, place + 1);
+        if self.row.unit_notes.is_some() {
+            match self.recipe.shaped {
+                Direction::RightToLeft => self.row.bind_unit(place, place + 1),
+                _ => self.row.pair_unit(place, place + 1, [sum.into(), 0]),
+            }
+        }
     }
 
     /// Whether nothing replaces an advance that sums went into (P4, P6).

@@ -62,6 +62,58 @@ const GAP: usize = 24;
 /// The work of a lesson beside what its text costs, in sixteenths of a unit.
 const ROUND: u64 = 400;
 
+/// Fast read-only assembly of `asked` from already-known `pieces`. Returns `None` if any piece
+/// is missing, full, or cannot use pieces. Caller must ensure the recipe is piece-eligible and
+/// `run.direction == recipe.shaped` and all features are unranged. O(characters + glyphs).
+pub(super) fn put_together_read(
+    asked: &Asked,
+    learning: &Work,
+    pieces: &Pieces,
+) -> Option<Vec<ShapedGlyph>> {
+    let run = asked.run;
+    let text = &run.text[run.range.clone()];
+    if !text.starts_with(begins_well)
+        || (asked.recipe.part.shaper == Shaper::Indic && before(run).next().is_some_and(goes_on))
+    {
+        return None;
+    }
+    let cap = if text.is_ascii() {
+        text.len()
+    } else {
+        (text.len() / 2 + 1).max(4)
+    };
+    let mut glyphs = Vec::with_capacity(cap);
+    let mut walk = Walk::START;
+    let mut doubt = None;
+    let steps = Steps::new(asked, pieces, &walk, learning);
+    let down = asked.recipe.shaped.is_vertical();
+    steps.put(down, &mut walk, &mut glyphs, &mut doubt).ok()?;
+    if glyphs.first().is_some_and(|first| first.cluster != 0) {
+        return None;
+    }
+    if asked.recipe.shaped == Direction::RightToLeft {
+        glyphs.reverse();
+    }
+    Some(glyphs)
+}
+
+/// Whether `recipe` itself permits piece assembly (independent of run text or features). O(choices).
+pub(super) fn recipe_pieceable(
+    checked: &super::Checked,
+    instance: &crate::face::FaceInstance,
+    recipe: &Recipe,
+) -> bool {
+    !recipe.morx
+        && !(recipe.kern
+            && checked
+                .kern(&instance.face().font())
+                .is_some_and(|k| k.across))
+        && recipe
+            .choices
+            .iter()
+            .all(|choice| choice.alternate.is_some())
+}
+
 /// The glyphs of the run that is asked for, put together from the pieces of text
 /// that are held. Those that aren't are learnt from lessons first, by the work that
 /// `learning` has. `None` if nothing is held yet, or the run is none for that.
@@ -584,7 +636,7 @@ impl Pieces {
     }
 
     /// Whether no more may be kept.
-    fn is_full(&self) -> bool {
+    pub(super) fn is_full(&self) -> bool {
         self.bytes() >= self.most || self.list.len() >= usize::from(SHUT)
     }
 
@@ -844,6 +896,7 @@ impl<'a> Steps<'a> {
     /// Puts the glyphs of the pieces behind `out`, in the order of the text, and takes
     /// `walk` along. The run may go `down` the page. `doubt` becomes the point in front
     /// of the last piece that may still turn out to go on. O(letters + glyphs).
+    #[inline(always)]
     fn put(
         mut self,
         down: bool,

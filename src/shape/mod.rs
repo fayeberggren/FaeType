@@ -57,6 +57,7 @@ mod sieve;
 mod substitute;
 mod syllable;
 mod tags;
+mod unit_notes;
 mod vertical;
 mod walk;
 mod work;
@@ -70,9 +71,12 @@ use std::sync::OnceLock;
 
 pub use self::cache::{BUDGET, ShapeCache};
 pub use self::read::is_default_ignorable;
-pub(crate) use self::run::Kept;
+pub(crate) use self::run::{Kept, shape_direct, shape_units};
 pub use self::run::{ShapedRun, shape, shape_holding};
+pub(crate) use self::script::joining::joins;
+pub(crate) use self::tags::digits_without_letters;
 pub use self::tags::{native_direction, own_shaper, script_tags};
+pub(crate) use self::unit_notes::{Edge, Tail};
 
 use self::around::Line;
 use self::held::Held;
@@ -704,6 +708,8 @@ struct Entry {
     backwards: bool,
     /// Whether all it does is to adjust the first glyphs of pairs.
     plain: bool,
+    /// Whether all its subtables are GPOS pair positioning (type 2).
+    pair: bool,
     /// It is on where one of these is, or everywhere if this is 0.
     switches: u32,
     /// The bits of [`hidden`] that it steps over in its input.

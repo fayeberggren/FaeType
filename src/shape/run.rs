@@ -2,13 +2,14 @@
 //! what a face keeps for the next one.
 
 use std::mem::take;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::apple::leave;
 use super::beside::beside;
 use super::held::Held;
 use super::kern::kern;
-use super::pieces::{Pieces, put_together};
+use super::pieces::{Pieces, put_together, put_together_read, recipe_pieceable};
 use super::position::{place, settle};
 use super::read::read;
 use super::recipe::{DEFAULT, HEBREW, Question, records, shaped};
@@ -19,6 +20,7 @@ use super::script::khmer::KHMER;
 use super::script::myanmar::MYANMAR;
 use super::script::thai::THAI;
 use super::script::universal::UNIVERSAL;
+use super::unit_notes::{Edge, Notes as UnitNotes};
 use super::walk::{substitutions, walk};
 use super::work::Work;
 use super::{Checked, Direction, Feature, Job, Part, Recipe, Run, ShapedGlyph, Shaper};
@@ -40,9 +42,29 @@ pub struct ShapedRun {
 /// begin at them), but for what the rules of the font cost, which
 /// the run's budget bounds (`engine.md`, 13).
 pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> ShapedRun {
-    shape_by(instance, run, |work| {
-        (instance.face().shaping()).shape(instance, run, features, work)
-    })
+    let text = run.text.get(run.range.clone()).unwrap_or("");
+    let face = instance.face();
+    if text.is_empty() {
+        return ShapedRun {
+            glyphs: Vec::new(),
+            units_per_em: face.units_per_em(),
+        };
+    }
+    let kept = face.shaping();
+    if kept.settled.load(Ordering::Relaxed) {
+        if let Some(glyphs) = kept.try_read_shape(instance, run, features) {
+            return ShapedRun {
+                glyphs,
+                units_per_em: face.units_per_em(),
+            };
+        }
+        kept.settled.store(false, Ordering::Relaxed);
+    }
+    let work = Work::of_run(text.chars().count());
+    ShapedRun {
+        glyphs: kept.shape(instance, run, features, &work),
+        units_per_em: face.units_per_em(),
+    }
 }
 
 /// As [`shape`], but keeping at most `most` bytes of what the run learns of the
@@ -62,6 +84,74 @@ pub fn shape_holding(
             glyphs
         })
     })
+}
+
+/// As [`shape`], bypassing the shaper's own piece cache so callers with a unit cache do not
+/// duplicate it or evict [`Held`]. Also returns whether the shaped run may be sliced safely at
+/// safe-to-break boundaries (false for `morx`, `rand` alternates, or spent work budgets).
+/// O(characters × lookups that can begin at them).
+pub(crate) fn shape_direct(
+    instance: &FaceInstance,
+    run: &Run,
+    features: &[Feature],
+) -> (ShapedRun, bool) {
+    let mut sliceable = true;
+    let shaped = shape_by(instance, run, |work| {
+        (instance.face().shaping()).with_job(instance, run, features, work, |job| {
+            let recipe = job.recipe;
+            let drawn = recipe
+                .choices
+                .iter()
+                .any(|choice| choice.alternate.is_none());
+            if job.held.is_none() && run.range.len() >= 64 {
+                job.held = Some(Held::new(recipe, BYTES / 2).into());
+            }
+            let glyphs = from_text_to_page(job);
+            sliceable = !job.work.spent() && !recipe.morx && !drawn;
+            glyphs
+        })
+    });
+    (shaped, sliceable)
+}
+
+/// As [`shape`], for a run that is put together out of units that end at the bytes `ends` of it.
+/// Gives what each of them has to do with those beside it too, unless rules of another kind than
+/// lookups go over all of the run, or the run spends its work.
+pub(crate) fn shape_units(
+    instance: &FaceInstance,
+    run: &Run,
+    features: &[Feature],
+    ends: &[u32],
+) -> (ShapedRun, Option<Vec<Edge>>) {
+    let mut edges = None;
+    let shaped = shape_by(instance, run, |work| {
+        (instance.face().shaping()).with_job(instance, run, features, work, |job| {
+            let recipe = job.recipe;
+            let across = || {
+                let kern = job.checked.kern(&job.instance.face().font());
+                recipe.kern && kern.is_some_and(|kern| kern.across)
+            };
+            let drawn = recipe
+                .choices
+                .iter()
+                .any(|choice| choice.alternate.is_none());
+            if job.held.is_none() && run.range.len() >= 256 {
+                job.held = Some(Held::new(recipe, BYTES / 2).into());
+            }
+            if !(recipe.morx || job.turned() || across() || drawn) {
+                job.row.unit_notes = Some(UnitNotes::new(ends).into());
+            }
+            let glyphs = from_text_to_page(job);
+            edges = job
+                .row
+                .unit_notes
+                .take()
+                .filter(|_| !job.work.spent())
+                .map(|notes| notes.edges);
+            glyphs
+        })
+    });
+    (shaped, edges)
 }
 
 /// Has `shape` give the glyphs of `run`, if it has characters, by the work that it
@@ -173,9 +263,19 @@ fn part_of(shaper: Shaper, script: Script) -> &'static Part {
 /// What a face keeps for shaping from its first run on.
 pub(crate) struct Kept {
     checked: Checked,
+    /// True once at least one cached box has settled (`pieces.is_some() && held.is_none()`),
+    /// avoiding a read-lock probe on cold/fresh faces.
+    settled: AtomicBool,
+    inner: RwLock<KeptInner>,
+}
+
+#[derive(Default)]
+struct KeptInner {
     /// The last requests, each once and the latest first. Those at the end leave
     /// when all recipes and what they hold come to more than [`BYTES`].
-    requests: Mutex<Vec<Request>>,
+    requests: Vec<Request>,
+    /// Shared answers referenced by [`Request::entry`].
+    entries: Vec<Entry>,
 }
 
 /// The requests that a face keeps at most, and the boxes at rest of each.
@@ -189,14 +289,15 @@ struct Request {
     language: String,
     records: [Option<u32>; 2],
     features: Vec<Feature>,
-    answer: Arc<Answer>,
+    entry: usize,
 }
 
 /// What requests that ask the same share.
-struct Answer {
+struct Entry {
     question: Question,
-    recipe: Recipe,
-    boxes: Mutex<Boxes>,
+    recipe: Arc<Recipe>,
+    pieceable: bool,
+    boxes: Boxes,
 }
 
 /// What the runs of a recipe hold. Each takes its own along, so that nobody waits
@@ -294,15 +395,19 @@ const LONG: usize = 64_000;
 pub(super) const BYTES: usize = 2 << 20;
 
 /// What a thread that panicked leaves is whole: it only pushes and takes.
-fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
-    shared.lock().unwrap_or_else(PoisonError::into_inner)
+fn read_lock<T>(shared: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    shared.read().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl Answer {
-    /// What a run with `coords` and this `size` has at hand, a `long` one always
-    /// something. O(boxes at rest).
-    fn take(&self, coords: &[i32], size: u16, long: bool) -> AtRest {
-        let mut boxes = lock(&self.boxes);
+fn write_lock<T>(shared: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    shared.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Entry {
+    /// What a run with `coords` and this `size` has at hand, a `long` one or a repeat always
+    /// holding pieces (when `with_pieces` is true) or lookup state (when false). O(boxes at rest).
+    fn take(&mut self, coords: &[i32], size: u16, long: bool, with_pieces: bool) -> AtRest {
+        let boxes = &mut self.boxes;
         let same =
             |its: &AtRest| *its.coords == *coords && its.learnt.size.is_none_or(|its| its == size);
         let place = boxes.at_rest.iter().rposition(same);
@@ -316,18 +421,22 @@ impl Answer {
         };
         boxes.out += its.bytes;
         if place.is_some() || long {
-            let new = || Pieces::new(BYTES / 2).into();
-            its.learnt.pieces.get_or_insert_with(new);
+            if with_pieces {
+                let new = || Pieces::new(BYTES / 2).into();
+                its.learnt.pieces.get_or_insert_with(new);
+            } else {
+                its.learnt.hold(&self.recipe);
+            }
         }
         its
     }
 
     /// Puts back what a run has taken. Whether there is more of it now.
-    fn put(&self, mut its: AtRest) -> bool {
+    fn put(&mut self, mut its: AtRest) -> bool {
         let before = its.bytes;
         its.bytes = size_of_val(&*its.coords) + its.learnt.bytes();
         let more = before == 0 || its.bytes > before;
-        let mut boxes = lock(&self.boxes);
+        let boxes = &mut self.boxes;
         boxes.out -= before;
         if boxes.at_rest.len() == REQUESTS {
             boxes.at_rest.remove(0);
@@ -340,8 +449,8 @@ impl Answer {
     /// Lets go of the boxes at rest that were longest unused until the recipe and
     /// the others have `most` bytes or fewer, if they can. What they then have.
     /// O(boxes at rest).
-    fn fit(&self, most: usize) -> usize {
-        let mut boxes = lock(&self.boxes);
+    fn fit(&mut self, most: usize) -> usize {
+        let boxes = &mut self.boxes;
         let at_rest: usize = boxes.at_rest.iter().map(|its| its.bytes).sum();
         let mut bytes = self.recipe.bytes() + boxes.out + at_rest;
         while bytes > most && !boxes.at_rest.is_empty() {
@@ -351,13 +460,153 @@ impl Answer {
     }
 }
 
+impl KeptInner {
+    /// The entry index for `run`, with its question. Different requests that come to
+    /// one question share it. O(requests + length of language and features).
+    fn answer(
+        &mut self,
+        checked: &Checked,
+        instance: &FaceInstance,
+        run: &Run,
+        features: &[Feature],
+    ) -> usize {
+        let (directions, records) = ([run.direction, shaped(run)], records(instance));
+        let known = self.requests.iter().position(|request| {
+            (request.script, request.directions) == (run.script, directions)
+                && request.records == records
+                && request.language == run.language
+                && request.features == features
+        });
+        if let Some(place) = known {
+            self.requests[..=place].rotate_right(1);
+            return self.requests[0].entry;
+        }
+        let question = Question::new(instance, checked, checked.morx.is_some(), run, features);
+        let entry = match self.entries.iter().position(|e| e.question == question) {
+            Some(idx) => idx,
+            None => {
+                let part = match checked.morx {
+                    Some(_) => &DEFAULT,
+                    None => part_of(question.shaper, question.script),
+                };
+                let recipe = Arc::new(Recipe::new(instance, checked, &question, part));
+                let pieceable = recipe_pieceable(checked, instance, &recipe);
+                self.entries.push(Entry {
+                    question,
+                    recipe,
+                    pieceable,
+                    boxes: Boxes::default(),
+                });
+                self.entries.len() - 1
+            }
+        };
+        let evicted = self.requests.len() >= REQUESTS;
+        self.requests.truncate(REQUESTS - 1);
+        let request = Request {
+            script: run.script,
+            directions,
+            language: run.language.into(),
+            records,
+            features: features.into(),
+            entry,
+        };
+        self.requests.insert(0, request);
+        if evicted {
+            self.compact();
+        }
+        self.requests[0].entry
+    }
+
+    /// Lets go of the boxes and requests that were longest unused until the others
+    /// fit. O(requests + boxes at rest).
+    fn let_go(&mut self) {
+        let mut left = BYTES;
+        let mut seen = [false; REQUESTS + 1];
+        let mut keep = 0;
+        for req in &self.requests {
+            if !seen[req.entry] {
+                seen[req.entry] = true;
+                let bytes = self.entries[req.entry].fit(left);
+                if bytes > left {
+                    break;
+                }
+                left -= bytes;
+            }
+            keep += 1;
+        }
+        if keep < self.requests.len() {
+            self.requests.truncate(keep);
+            self.compact();
+        }
+    }
+
+    /// Drops entries no longer referenced by any request and updates request indices. O(requests + entries).
+    fn compact(&mut self) {
+        let mut map = [usize::MAX; REQUESTS + 1];
+        let old = take(&mut self.entries);
+        for (old_idx, entry) in old.into_iter().enumerate() {
+            if self.requests.iter().any(|r| r.entry == old_idx) {
+                map[old_idx] = self.entries.len();
+                self.entries.push(entry);
+            }
+        }
+        for req in &mut self.requests {
+            req.entry = map[req.entry];
+        }
+    }
+}
+
 impl Kept {
     /// As [`Checked::new`].
     pub fn new(font: &Font) -> Kept {
         Kept {
             checked: Checked::new(font),
-            requests: Mutex::default(),
+            settled: AtomicBool::new(false),
+            inner: RwLock::default(),
         }
+    }
+
+    /// Read-lock fast path for warm settled runs. O(characters + glyphs) on hit, O(1) on miss.
+    fn try_read_shape(
+        &self,
+        instance: &FaceInstance,
+        run: &Run,
+        features: &[Feature],
+    ) -> Option<Vec<ShapedGlyph>> {
+        if !features.iter().all(|f| f.range.is_none()) {
+            return None;
+        }
+        let (directions, records) = ([run.direction, shaped(run)], records(instance));
+        let inner = read_lock(&self.inner);
+        let req = inner.requests.first()?;
+        if (req.script, req.directions) != (run.script, directions)
+            || req.records != records
+            || req.language != run.language
+            || req.features != features
+        {
+            return None;
+        }
+        let entry = &inner.entries[req.entry];
+        if !entry.pieceable || run.direction != entry.recipe.shaped {
+            return None;
+        }
+        let its = entry.boxes.at_rest.last()?;
+        if *its.coords != *instance.coords()
+            || !its.learnt.size.is_none_or(|s| s == run.size)
+            || its.learnt.held.is_some()
+        {
+            return None;
+        }
+        let pieces = its.learnt.pieces.as_deref()?;
+        let asked = Asked {
+            instance,
+            run,
+            checked: &self.checked,
+            recipe: &entry.recipe,
+        };
+        let work = Work::of_run(run.range.len());
+        let probe = work.share();
+        put_together_read(&asked, &probe, pieces)
     }
 
     /// The glyphs of `run`, whose text has characters: put together from what is
@@ -371,7 +620,7 @@ impl Kept {
     ) -> Vec<ShapedGlyph> {
         let learning = work.share();
         let share = learning.left();
-        self.with_learnt(instance, run, features, |asked, learnt| {
+        self.with_learnt(instance, run, features, true, |asked, learnt| {
             put_together(asked, features, &learning, learnt).unwrap_or_else(|| {
                 // What went into learning is part of the run's work.
                 work.pass(share - learning.left());
@@ -389,7 +638,7 @@ impl Kept {
         work: &Work,
         then: impl FnOnce(&mut Job) -> T,
     ) -> T {
-        self.with_learnt(instance, run, features, |asked, learnt| {
+        self.with_learnt(instance, run, features, false, |asked, learnt| {
             asked.with_job(features, work, learnt, then)
         })
     }
@@ -400,98 +649,50 @@ impl Kept {
         instance: &FaceInstance,
         run: &Run,
         features: &[Feature],
+        with_pieces: bool,
         then: impl FnOnce(&Asked, &mut Learnt) -> T,
     ) -> T {
-        let answer = self.answer(instance, run, features);
+        let (recipe, mut its) = {
+            let mut inner = write_lock(&self.inner);
+            let idx = inner.answer(&self.checked, instance, run, features);
+            let long = run.range.len() >= LONG;
+            let entry = &mut inner.entries[idx];
+            let its = entry.take(instance.coords(), run.size, long, with_pieces);
+            (Arc::clone(&entry.recipe), its)
+        };
         let asked = Asked {
             instance,
             run,
             checked: &self.checked,
-            recipe: &answer.recipe,
+            recipe: &recipe,
         };
-        let long = run.range.len() >= LONG;
-        let mut its = answer.take(instance.coords(), run.size, long);
         let result = then(&asked, &mut its.learnt);
-        if answer.put(its) {
-            self.let_go();
+        let settled_now = its.learnt.quiet >= 4
+            && its.learnt.held.is_none()
+            && its.learnt.pieces.as_deref().is_some_and(|p| !p.is_full());
+        {
+            let mut inner = write_lock(&self.inner);
+            if let Some(entry) = inner
+                .entries
+                .iter_mut()
+                .find(|e| Arc::ptr_eq(&e.recipe, &recipe))
+            {
+                if entry.put(its) {
+                    inner.let_go();
+                }
+            }
+        }
+        if settled_now {
+            self.settled.store(true, Ordering::Relaxed);
         }
         result
-    }
-
-    /// The recipe for `run`, with its question. Different requests that come to
-    /// one question share it. O(length of the language and features) for a
-    /// request that is kept.
-    fn answer(&self, instance: &FaceInstance, run: &Run, features: &[Feature]) -> Arc<Answer> {
-        let (directions, records) = ([run.direction, shaped(run)], records(instance));
-        let mut requests = lock(&self.requests);
-        let known = requests.iter().position(|request| {
-            (request.script, request.directions) == (run.script, directions)
-                && request.records == records
-                && request.language == run.language
-                && request.features == features
-        });
-        if let Some(place) = known {
-            requests[..=place].rotate_right(1);
-            return requests[0].answer.clone();
-        }
-        let checked = &self.checked;
-        let question = Question::new(instance, checked, checked.morx.is_some(), run, features);
-        let same = requests
-            .iter()
-            .find(|request| request.answer.question == question);
-        let answer = match same {
-            Some(request) => request.answer.clone(),
-            None => {
-                let part = match checked.morx {
-                    Some(_) => &DEFAULT,
-                    None => part_of(question.shaper, question.script),
-                };
-                let recipe = Recipe::new(instance, checked, &question, part);
-                Arc::new(Answer {
-                    question,
-                    recipe,
-                    boxes: Mutex::default(),
-                })
-            }
-        };
-        requests.truncate(REQUESTS - 1);
-        let request = Request {
-            script: run.script,
-            directions,
-            language: run.language.into(),
-            records,
-            features: features.into(),
-            answer: answer.clone(),
-        };
-        requests.insert(0, request);
-        answer
     }
 
     /// The bytes of all recipes and what they hold.
     #[cfg(test)]
     pub(super) fn bytes(&self) -> usize {
-        let requests = lock(&self.requests);
-        let bytes = |request: &Request| request.answer.fit(usize::MAX);
-        requests.iter().map(bytes).sum()
-    }
-
-    /// Lets go of the boxes and requests that were longest unused until the others
-    /// fit. A box past the bound leaves too, as a run would add nothing to it.
-    /// O(requests + boxes at rest).
-    fn let_go(&self) {
-        let mut left = BYTES;
-        let mut requests = lock(&self.requests);
-        for request in take(&mut *requests) {
-            let same = |its: &Request| Arc::ptr_eq(&its.answer, &request.answer);
-            if !requests.iter().any(same) {
-                let bytes = request.answer.fit(left);
-                if bytes > left {
-                    break;
-                }
-                left -= bytes;
-            }
-            requests.push(request);
-        }
+        let mut inner = write_lock(&self.inner);
+        inner.entries.iter_mut().map(|e| e.fit(usize::MAX)).sum()
     }
 }
 
@@ -529,14 +730,16 @@ mod tests {
                 language,
                 ..run("text")
             };
-            kept.answer(&font, &run, &[Feature::new(b"kern", value)])
+            let mut inner = kept.inner.write().unwrap();
+            let idx = inner.answer(&kept.checked, &font, &run, &[Feature::new(b"kern", value)]);
+            Arc::clone(&inner.entries[idx].recipe)
         };
         let first = answer("en", 0);
         assert!(Arc::ptr_eq(&first, &answer("en", 0)));
         assert!(!Arc::ptr_eq(&first, &answer("en", 1)));
         // Another request, but the font has nothing of its own for French.
         assert!(Arc::ptr_eq(&first, &answer("fr", 0)));
-        assert_eq!(kept.requests.lock().unwrap().len(), 3);
+        assert_eq!(kept.inner.read().unwrap().requests.len(), 3);
         for others in [REQUESTS - 1, REQUESTS] {
             let first = answer("de", 0);
             for value in 2..2 + others as u32 {
@@ -544,7 +747,7 @@ mod tests {
             }
             let again = Arc::ptr_eq(&first, &answer("de", 0));
             assert_eq!(again, others < REQUESTS);
-            assert_eq!(kept.requests.lock().unwrap().len(), REQUESTS);
+            assert_eq!(kept.inner.read().unwrap().requests.len(), REQUESTS);
         }
     }
 
@@ -552,14 +755,16 @@ mod tests {
     fn a_recipe_has_boxes_for_the_last_coordinates() {
         let font = FaceInstance::new(bundled()[2].clone(), &[]);
         let kept = Kept::new(&font.face().font());
-        let answer = kept.answer(&font, &run("a"), &[]);
+        let mut inner = kept.inner.write().unwrap();
+        let idx = inner.answer(&kept.checked, &font, &run("a"), &[]);
+        let entry = &mut inner.entries[idx];
         for coordinate in 0..=REQUESTS as i32 {
-            let first = answer.take(&[coordinate], 16, false);
+            let first = entry.take(&[coordinate], 16, false, true);
             assert!(first.learnt.pieces.is_none());
-            answer.put(first);
+            entry.put(first);
         }
-        assert!(answer.take(&[0], 16, false).learnt.pieces.is_none());
-        let latest = answer.take(&[REQUESTS as i32], 16, false);
+        assert!(entry.take(&[0], 16, false, true).learnt.pieces.is_none());
+        let latest = entry.take(&[REQUESTS as i32], 16, false, true);
         assert!(latest.learnt.pieces.is_some());
     }
 
