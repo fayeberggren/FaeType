@@ -122,16 +122,25 @@ impl<L: Lanes> Placed<L> {
 /// made what is left of them: lines along the other axis, upright for `flat` ones and
 /// level for the others. O(1).
 #[cold]
-fn across<L: Lanes>(l: L, short: L::I, flat: L::I, mut placed: Placed<L>) -> Placed<L> {
+#[inline(never)]
+fn across<L: Lanes>(l: L, short: L::I, flat: L::I, placed: &mut Placed<L>) {
     let (zero, one) = (l.wholes(0), l.wholes(1));
     let [along, _, a, b, _, c1, ..] = placed.p;
     let turned = (c1 & one) ^ (a.above(b) & one);
     let line = [a.min(b), a.max(b), along, along, along, turned, zero, zero];
     placed.some &= !(a.equal(b) & short).signs() as u8;
-    placed.p = lanes::make(|k| placed.p[k].or(line[k], short));
+    placed.p = [
+        placed.p[0].or(line[0], short),
+        placed.p[1].or(line[1], short),
+        placed.p[2].or(line[2], short),
+        placed.p[3].or(line[3], short),
+        placed.p[4].or(line[4], short),
+        placed.p[5].or(line[5], short),
+        placed.p[6].or(line[6], short),
+        placed.p[7].or(line[7], short),
+    ];
     let notes = Notes::<L>::line(l, flat ^ l.wholes(-1), turned);
     placed.notes = Notes(placed.notes.0.or(notes.0, short));
-    placed
 }
 
 impl<'a, L: Lanes> Place<'a, L> {
@@ -180,7 +189,7 @@ impl<'a, L: Lanes> Place<'a, L> {
         }
         let [c0, c1, c2, c3] = l.eval_numbers([from, long], [a, b], slopes, mask);
         let c1 = c1.without(one) | notes.turned(l);
-        let placed = Placed {
+        let mut placed = Placed {
             p: [from, to, a, b, c0, c1, c2, c3],
             part: l.load(&self.form.eights()[at].0[7]).bits(),
             notes,
@@ -192,11 +201,12 @@ impl<'a, L: Lanes> Place<'a, L> {
             },
         };
         let short = some.without(long.above(zero));
-        Some(if short.signs() != 0 {
-            across(l, short, flat, placed)
-        } else {
-            placed
-        })
+        if short.signs() != 0 {
+            let mut tmp = placed;
+            across(l, short, flat, &mut tmp);
+            placed = tmp;
+        }
+        Some(placed)
     }
 
     /// Where the form's `at`th eight pieces start and end, without slopes. O(1).

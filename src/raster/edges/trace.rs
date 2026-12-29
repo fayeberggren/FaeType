@@ -280,15 +280,10 @@ impl Trace {
     /// O(c + n²) for c curves and n contours, up to 64 of them (or O(c) past that).
     #[inline(always)]
     pub(super) fn number<L: Lanes>(&mut self, l: L, cubics: bool) {
-        if let Some(extent) = self.extent {
-            self.parts
-                .number(l, &self.eights, &self.contours, extent.all(), cubics);
-        } else {
-            let extent = self
-                .parts
-                .number_with_extent(l, &self.eights, &self.contours, cubics);
-            self.extent = Some(extent);
-        }
+        let extent = self
+            .parts
+            .number_or_extent(l, &self.eights, &self.contours, self.extent, cubics);
+        self.extent = Some(extent);
     }
 
     /// Empties it, for the contours that a pen draws. O(1).

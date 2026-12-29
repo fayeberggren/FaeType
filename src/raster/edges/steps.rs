@@ -798,6 +798,8 @@ fn place(p: &Piece, line: i32) -> i32 {
 
 /// What a flat piece changes left and right of a view, on its sides. O(1 + r)
 /// for r rows that it passes there.
+#[cold]
+#[inline(never)]
 fn aside(p: &Piece, page: &mut Page) {
     let [left, top, right, bottom] = page.view;
     let [_, least, _, most] = page.bounds.map(|v| v * ONE);

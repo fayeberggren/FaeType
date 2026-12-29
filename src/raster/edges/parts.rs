@@ -89,8 +89,14 @@ impl Boxes {
     /// `next` for the last. O(1).
     #[inline(always)]
     fn turning<L: Lanes>(&self, l: L, next: &Boxes) -> u32 {
-        let [left, top, right, bottom] = lanes::make(|i| l.load(&self.0[i]));
-        let [x0, y0, x1, y1] = lanes::make(|i| l.load(&self.0[i]).then(l.load(&next.0[i])));
+        let left = l.load(&self.0[0]);
+        let top = l.load(&self.0[1]);
+        let right = l.load(&self.0[2]);
+        let bottom = l.load(&self.0[3]);
+        let x0 = left.then(l.load(&next.0[0]));
+        let y0 = top.then(l.load(&next.0[1]));
+        let x1 = right.then(l.load(&next.0[2]));
+        let y1 = bottom.then(l.load(&next.0[3]));
         let apart = right.at_most(x0) | x1.at_most(left) | bottom.at_most(y0) | y1.at_most(top);
         !apart.signs() & 0xff
     }
@@ -118,7 +124,10 @@ impl<'a> Curves<'a> {
         for b in contour.start / 8..contour.end.div_ceil(8) {
             let some = 0xff << contour.start.saturating_sub(8 * b);
             let some = some & 0xff >> (8 * b + 8).saturating_sub(contour.end);
-            let [left, top, right, bottom] = lanes::make(|i| l.load(&self.boxes[b].0[i]));
+            let left = l.load(&self.boxes[b].0[0]);
+            let top = l.load(&self.boxes[b].0[1]);
+            let right = l.load(&self.boxes[b].0[2]);
+            let bottom = l.load(&self.boxes[b].0[3]);
             let from = y.less(l.load(&self.eights[b].0[1])).signs() as i32;
             let to = y.less(l.load(&self.eights[b].0[7])).signs() as i32;
             let beyond = x.less(left).signs() as i32 & some;
@@ -162,10 +171,22 @@ fn put<L: Lanes>(l: L, grid: &mut Vec<u8>, boxes: &[Boxes], n: usize, [x0, y0, x
     let max_f = l.all(254.0);
     let last = l.wholes(254);
     for (at, eight) in boxes.iter().enumerate() {
-        let [left, top, right, bottom] = lanes::make(|side| {
-            let line = (l.load(&eight.0[side]) - from[side % 2]) * by[side % 2];
-            line.max(zero).min(max_f).whole()
-        });
+        let left = ((l.load(&eight.0[0]) - from[0]) * by[0])
+            .max(zero)
+            .min(max_f)
+            .whole();
+        let top = ((l.load(&eight.0[1]) - from[1]) * by[1])
+            .max(zero)
+            .min(max_f)
+            .whole();
+        let right = ((l.load(&eight.0[2]) - from[0]) * by[0])
+            .max(zero)
+            .min(max_f)
+            .whole();
+        let bottom = ((l.load(&eight.0[3]) - from[1]) * by[1])
+            .max(zero)
+            .min(max_f)
+            .whole();
         let bytes = l.narrow([left, top, last - right, last - bottom]);
         for (row, bytes) in rows.iter_mut().zip(bytes) {
             row[8 * at..][..8].copy_from_slice(&bytes);
@@ -311,83 +332,64 @@ impl Parts {
         )
     }
 
-    /// Numbers curves, which lie `within` least x and y and greatest x and y.
-    /// When `cubics` is false (all curves are quadratics), skips the non-convex
-    /// cubic self-crossing check. O(n²) for n of them, or O(n) for more than
-    /// [`CURVES`].
+    /// Numbers curves, computing their [`Extent`](super::form::Extent) in the
+    /// same pass when `within` is `None`. When `cubics` is false (all curves
+    /// are quadratics), skips the non-convex cubic self-crossing check.
+    /// O(n²) for n curves, or O(n) for more than [`CURVES`].
     #[inline(always)]
-    pub fn number<L: Lanes>(
+    pub fn number_or_extent<L: Lanes>(
         &mut self,
         l: L,
         eights: &[Eight],
         contours: &[Range<usize>],
-        within: [f32; 4],
-        cubics: bool,
-    ) {
-        let n = contours.last().map_or(0, |contour| contour.end);
-        self.numbers.clear();
-        self.after.clear();
-        empty_for(&mut self.boxes, eights.len());
-        self.boxes
-            .extend(eights.iter().map(|eight| Boxes::of(l, eight)));
-        let boxes = std::mem::take(&mut self.boxes);
-        let curves = Curves {
-            eights,
-            boxes: &boxes,
-            contours,
-        };
-        self.sort(l, curves, n, within, cubics);
-        self.boxes = boxes;
-    }
-
-    /// Numbers curves while computing their [`Extent`](super::form::Extent) in
-    /// the same pass over `eights`. O(n²) for n of them, or O(n) for more than
-    /// [`CURVES`].
-    #[inline(always)]
-    pub fn number_with_extent<L: Lanes>(
-        &mut self,
-        l: L,
-        eights: &[Eight],
-        contours: &[Range<usize>],
+        within: Option<super::form::Extent>,
         cubics: bool,
     ) -> super::form::Extent {
         let n = contours.last().map_or(0, |contour| contour.end);
         self.numbers.clear();
         self.after.clear();
         empty_for(&mut self.boxes, eights.len());
-        let (least, most) = (l.all(f32::INFINITY), l.all(f32::NEG_INFINITY));
-        let [mut left, mut top, mut right, mut bottom] = [least, least, most, most];
-        let [mut left1, mut top1, mut right1, mut bottom1] = [least, least, most, most];
-        let mut sum = l.all(0.0);
-        for eight in eights {
-            let [[ax, ay], [bx, by], [cx, cy], [ex, ey]] = eight.load(l);
-            (left, top, right, bottom) = (left.min(ax), top.min(ay), right.max(ax), bottom.max(ay));
-            (left1, top1) = (left1.min(bx).min(cx), top1.min(by).min(cy));
-            (right1, bottom1) = (right1.max(bx).max(cx), bottom1.max(by).max(cy));
-            sum = sum + (ax + ay + bx + by) + (cx + cy + ex + ey);
-            self.boxes.push(Boxes([
-                ax.min(ex).min(bx.min(cx)).array(),
-                ay.min(ey).min(by.min(cy)).array(),
-                ax.max(ex).max(bx.max(cx)).array(),
-                ay.max(ey).max(by.max(cy)).array(),
-            ]));
-        }
-        let minus = |v: L::F| v ^ l.all(-0.0);
-        let [x0, y0, x1, y1, x2, y2, x3, y3] = l.least([
-            left,
-            top,
-            minus(right),
-            minus(bottom),
-            left1,
-            top1,
-            minus(right1),
-            minus(bottom1),
-        ]);
-        let extent = super::form::Extent::new(
-            [x0, y0, -x1, -y1],
-            [x2, y2, -x3, -y3],
-            (sum * l.all(0.0)).equal(l.all(0.0)).signs() == 255,
-        );
+        let extent = if let Some(extent) = within {
+            for eight in eights {
+                self.boxes.push(Boxes::of(l, eight));
+            }
+            extent
+        } else {
+            let (least, most) = (l.all(f32::INFINITY), l.all(f32::NEG_INFINITY));
+            let [mut left, mut top, mut right, mut bottom] = [least, least, most, most];
+            let [mut left1, mut top1, mut right1, mut bottom1] = [least, least, most, most];
+            let mut sum = l.all(0.0);
+            for eight in eights {
+                let [[ax, ay], [bx, by], [cx, cy], [ex, ey]] = eight.load(l);
+                (left, top, right, bottom) =
+                    (left.min(ax), top.min(ay), right.max(ax), bottom.max(ay));
+                (left1, top1) = (left1.min(bx).min(cx), top1.min(by).min(cy));
+                (right1, bottom1) = (right1.max(bx).max(cx), bottom1.max(by).max(cy));
+                sum = sum + (ax + ay + bx + by) + (cx + cy + ex + ey);
+                self.boxes.push(Boxes([
+                    ax.min(ex).min(bx.min(cx)).array(),
+                    ay.min(ey).min(by.min(cy)).array(),
+                    ax.max(ex).max(bx.max(cx)).array(),
+                    ay.max(ey).max(by.max(cy)).array(),
+                ]));
+            }
+            let sign = l.all(-0.0);
+            let [x0, y0, x1, y1, x2, y2, x3, y3] = l.least([
+                left,
+                top,
+                right ^ sign,
+                bottom ^ sign,
+                left1,
+                top1,
+                right1 ^ sign,
+                bottom1 ^ sign,
+            ]);
+            super::form::Extent::new(
+                [x0, y0, -x1, -y1],
+                [x2, y2, -x3, -y3],
+                (sum * l.all(0.0)).equal(l.all(0.0)).signs() == 255,
+            )
+        };
         let boxes = std::mem::take(&mut self.boxes);
         let curves = Curves {
             eights,
@@ -885,6 +887,51 @@ fn goes_on(a: &Cubic, b: &Cubic) -> bool {
     goes_on_overlapping(a, b)
 }
 
+/// Whether two joined cubics `a` and `b` (meeting at `at = b[0]`) lie on
+/// opposite sides of the line through `at` perpendicular to `up`. O(1).
+#[inline(always)]
+fn parts_along(a: &Cubic, b: &Cubic, at: Point, up: Point) -> bool {
+    let a0 = (a[0][0] - at[0]) * up[0] + (a[0][1] - at[1]) * up[1];
+    let a1 = (a[1][0] - at[0]) * up[0] + (a[1][1] - at[1]) * up[1];
+    let a2 = (a[2][0] - at[0]) * up[0] + (a[2][1] - at[1]) * up[1];
+    let b1 = (b[1][0] - at[0]) * up[0] + (b[1][1] - at[1]) * up[1];
+    let b2 = (b[2][0] - at[0]) * up[0] + (b[2][1] - at[1]) * up[1];
+    let b3 = (b[3][0] - at[0]) * up[0] + (b[3][1] - at[1]) * up[1];
+    if (a0 * 0.0 + a1 * 0.0) + (a2 * 0.0 + b1 * 0.0) + (b2 * 0.0 + b3 * 0.0) != 0.0 {
+        return false;
+    }
+    let amin = a0.min(a1).min(a2).min(0.0);
+    let amax = a0.max(a1).max(a2).max(0.0);
+    let bmin = b1.min(b2).min(b3).min(0.0);
+    let bmax = b1.max(b2).max(b3).max(0.0);
+    amax <= 0.0 && bmin >= 0.0 || bmax <= 0.0 && amin >= 0.0
+}
+
+#[cold]
+#[inline(never)]
+fn hypot_cold(x: f32, y: f32) -> f32 {
+    x.hypot(y)
+}
+
+/// Unit direction of the first non-zero vector among `steps`. O(1).
+#[inline(always)]
+fn unit_step(steps: [Point; 3]) -> Point {
+    let step = if steps[0] != [0.0; 2] {
+        steps[0]
+    } else if steps[1] != [0.0; 2] {
+        steps[1]
+    } else {
+        steps[2]
+    };
+    let sq = step[0] * step[0] + step[1] * step[1];
+    let long = if sq > 0.0 && sq.is_finite() {
+        sq.sqrt()
+    } else {
+        hypot_cold(step[0], step[1])
+    };
+    [step[0] / long, step[1] / long]
+}
+
 /// Whether b, which starts where a ends, and a (whose boxes are already known
 /// to share more than a side) have no other point in common, but maybe on a line.
 /// O(1).
@@ -892,44 +939,17 @@ fn goes_on(a: &Cubic, b: &Cubic) -> bool {
 fn goes_on_overlapping(a: &Cubic, b: &Cubic) -> bool {
     // The ways that a comes and b goes; a[3] == b[0] == at has height 0.
     let at = b[0];
-    let parts_along = |up: Point| {
-        let h = |p: Point| {
-            let [x, y] = minus(p, at);
-            x * up[0] + y * up[1]
-        };
-        let [a0, a1, a2] = [h(a[0]), h(a[1]), h(a[2])];
-        let [b1, b2, b3] = [h(b[1]), h(b[2]), h(b[3])];
-        if ![a0, a1, a2, b1, b2, b3].into_iter().all(f32::is_finite) {
-            return false;
-        }
-        let (amin, amax) = (a0.min(a1).min(a2).min(0.0), a0.max(a1).max(a2).max(0.0));
-        let (bmin, bmax) = (b1.min(b2).min(b3).min(0.0), b1.max(b2).max(b3).max(0.0));
-        amax <= 0.0 && bmin >= 0.0 || bmax <= 0.0 && amin >= 0.0
-    };
     // Any nonzero vector defines a scale-invariant separating line through `at`;
     // the incoming step settles smooth joins without a square root or division.
     let fast_a = minus(at, a[2]);
-    if fast_a != [0.0; 2] && parts_along(fast_a) {
+    if fast_a != [0.0; 2] && parts_along(a, b, at, fast_a) {
         return true;
     }
-    let way = |steps: [Point; 3]| {
-        let step = steps
-            .into_iter()
-            .find(|step| *step != [0.0; 2])
-            .unwrap_or_default();
-        let sq = step[0] * step[0] + step[1] * step[1];
-        let long = if sq > 0.0 && sq.is_finite() {
-            sq.sqrt()
-        } else {
-            step[0].hypot(step[1])
-        };
-        step.map(|v| v / long)
-    };
-    let from = way([2, 1, 0].map(|i| minus(at, a[i])));
-    let to = way([1, 2, 3].map(|i| minus(b[i], at)));
+    let from = unit_step([minus(at, a[2]), minus(at, a[1]), minus(at, a[0])]);
+    let to = unit_step([minus(b[1], at), minus(b[2], at), minus(b[3], at)]);
     // A line across both ways parts them, or one between them.
     let between = [to[1] - from[1], from[0] - to[0]];
-    parts_along([from[0] + to[0], from[1] + to[1]]) || parts_along(between)
+    parts_along(a, b, at, [from[0] + to[0], from[1] + to[1]]) || parts_along(a, b, at, between)
 }
 
 /// A cubic's halves.
