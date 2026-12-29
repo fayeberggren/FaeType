@@ -28,7 +28,7 @@ groups armv8-a
 
 shape-latin x86-64-v3 293
 shape-devanagari x86-64-v3 354
-shape-arabic x86-64-v3 351
+shape-arabic x86-64-v3 359
 first-runs-latin x86-64-v3 570728
 first-runs-devanagari x86-64-v3 1240525
 first-runs-arabic x86-64-v3 610398 over
@@ -38,8 +38,8 @@ outline-cff2 x86-64-v3 23350
 fit-light x86-64-v3 13621
 rebreak x86-64-v3 15
 keystroke x86-64-v3 333
-atlas-hit x86-64-v3 94
-atlas-kept x86-64-v3 38
+atlas-hit x86-64-v3 93
+atlas-kept x86-64-v3 36
 shared-cache-hit x86-64-v3 426
 raster-latin x86-64-v3 28503
 raster-flagged x86-64-v3 44719
@@ -68,8 +68,8 @@ outline-cff2 x86-64-v2 25237
 fit-light x86-64-v2 14541
 rebreak x86-64-v2 17
 keystroke x86-64-v2 390
-atlas-hit x86-64-v2 94
-atlas-kept x86-64-v2 36
+atlas-hit x86-64-v2 93
+atlas-kept x86-64-v2 34
 shared-cache-hit x86-64-v2 429
 raster-latin x86-64-v2 53346
 raster-flagged x86-64-v2 74339
