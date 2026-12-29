@@ -694,6 +694,8 @@ impl CoverageBuilder {
         }
     }
 
+    /// Sets bits `[low, high]` (inclusive, both in `0..256`) within `bits`.
+    /// O(1).
     #[inline]
     fn set_in_page(bits: &mut [u64; 4], low: u32, high: u32) {
         let w0 = (low >> 6) as usize;
@@ -717,6 +719,8 @@ impl CoverageBuilder {
         }
     }
 
+    /// Marks every code point in `[first, last]` (clamped to `0x10_ffff`).
+    /// O((last - first) / 256 + 1) amortised.
     #[inline]
     fn add(&mut self, first: u32, last: u32) {
         let last = last.min(0x10_ffff);
@@ -744,6 +748,8 @@ impl CoverageBuilder {
         Self::set_in_page(bits, 0, last & 0xff);
     }
 
+    /// Encodes the accumulated pages into `data` and clears the builder.
+    /// O(p log p) for p touched pages.
     fn finish(&mut self, data: &mut Vec<u8>) -> Span {
         let start = data.len();
         if !self.pages.is_empty() {
@@ -950,6 +956,24 @@ impl Source {
         Ok(Some(scratch.as_slice()))
     }
 
+    /// Checks that `[offset, offset + length)` lies within the file and fits
+    /// the remaining read budget (marking it spent if not) without taking from
+    /// the budget yet. O(1).
+    #[inline]
+    fn check_bounds(&mut self, offset: u64, length: u64) -> io::Result<bool> {
+        let Some(end) = offset.checked_add(length) else {
+            return Ok(false);
+        };
+        if end > self.length {
+            return Ok(false);
+        }
+        if self.budget.is_none_or(|left| left < length) {
+            self.budget = None;
+            return Err(io::Error::other("the file's read budget is spent"));
+        }
+        Ok(true)
+    }
+
     /// Reads `length` bytes at `offset` into an owned `Vec<u8>`. O(length).
     fn read_vec(
         &mut self,
@@ -957,6 +981,9 @@ impl Source {
         length: usize,
         window: &[u8],
     ) -> io::Result<Option<Vec<u8>>> {
+        if !self.check_bounds(offset, length as u64)? {
+            return Ok(None);
+        }
         let mut out = vec![0u8; length];
         match self.read_into(offset, &mut out, window)? {
             true => Ok(Some(out)),
@@ -966,7 +993,7 @@ impl Source {
 
     /// Prefetches up to 4 coalesced byte windows covering `spans` (ignoring
     /// spans already in `head` or past 64 KiB) into `window_buf` so table
-    /// reads hit memory with minimal syscalls. O(s log s + bytes read).
+    /// reads hit memory with minimal syscalls. O(s^2 + bytes read) (s <= 11).
     fn prefetch(&mut self, spans: &mut [(u64, u32)], count: usize, window_buf: &mut Vec<u8>) {
         self.window_count = 0;
         window_buf.clear();
@@ -1117,7 +1144,7 @@ impl KnownTables {
     }
 }
 
-type CmapKey = (u64, u32, u16, u16, bool);
+type CmapKey = (u64, u32, u16, u16);
 type ScriptsKey = (Option<(u64, u32)>, Option<(u64, u32)>);
 
 /// Cached shared-table results across faces of one TrueType/OpenType collection
@@ -1125,8 +1152,8 @@ type ScriptsKey = (Option<(u64, u32)>, Option<(u64, u32)>);
 /// tables while still accounting for the file's read budget.
 #[derive(Default)]
 struct TtcCache {
-    cmaps: Vec<(CmapKey, Option<Span>)>,
-    scripts: Vec<(ScriptsKey, Span)>,
+    cmaps: Vec<(CmapKey, Span, bool)>,
+    scripts: Vec<(ScriptsKey, Span, u64)>,
 }
 
 /// The records of the font file at `path`, of `size` bytes and modified at
@@ -1272,6 +1299,8 @@ impl Tables<'_> {
         }
     }
 
+    /// Whether table `(slot, tag)` is present. O(1) for sfnt, O(t) for decoded
+    /// tables.
     #[inline]
     fn has(&self, slot: usize, tag: &[u8; 4]) -> bool {
         match &self.list {
@@ -1280,6 +1309,8 @@ impl Tables<'_> {
         }
     }
 
+    /// Returns `(offset, length)` for sfnt table `slot`, or `None` when absent
+    /// or decoded. O(1).
     #[inline]
     fn slot_info(&self, slot: usize) -> Option<(u64, u32)> {
         match &self.list {
@@ -1288,6 +1319,8 @@ impl Tables<'_> {
         }
     }
 
+    /// Returns the length of table `(slot, tag)` if present. O(1) for sfnt,
+    /// O(t) for decoded tables.
     #[inline]
     fn length(&self, slot: usize, tag: &[u8; 4]) -> Option<u32> {
         match &self.list {
@@ -1356,6 +1389,9 @@ impl Tables<'_> {
                 let Some((offset, length)) = known.get(slot) else {
                     return Ok(false);
                 };
+                if !self.source.check_bounds(offset, u64::from(length))? {
+                    return Ok(false);
+                }
                 dst.resize(length as usize, 0);
                 self.source.read_into(offset, dst, window)
             }
@@ -1722,7 +1758,8 @@ fn lookup_instance_name(
 /// `records`, size, and time), its parts written to `records`; `None`
 /// when it lacks a required table, when its `head`, `hhea`, `hmtx`,
 /// `maxp`, or `loca` is malformed, or when it needs its bytecode.
-/// O(r + b + s + n).
+/// O(r × MAX_NAMES + b + s + n + g + t log t) for r name records, b bytes
+/// read, s cmap segments, n code points, g sampled glyphs, and t script tags.
 fn face(
     tables: &mut Tables,
     file: (Span, u64, i64),
@@ -1847,39 +1884,36 @@ fn face(
     let has_fpgm = tables.has(T_FPGM, b"fpgm");
     let cmap_key = tables
         .slot_info(T_CMAP)
-        .map(|(off, len)| (off, len, font_page, glyph_count, has_fpgm));
+        .map(|(off, len)| (off, len, font_page, glyph_count));
     let coverage = if let (Some(key), Some(cache)) = (cmap_key, ttc.as_deref())
-        && let Some(&(_, cached)) = cache.cmaps.iter().find(|(k, _)| *k == key)
+        && let Some(&(_, span, has_yi)) = cache.cmaps.iter().find(|(k, _, _)| *k == key)
     {
         tables.source.spend(u64::from(key.1))?;
-        match cached {
-            Some(span) => {
-                let start = records.data.len();
-                records.data.extend_from_within(span.range());
-                records.sync_data_len();
-                Span {
-                    start: start as u32,
-                    len: span.len,
-                }
-            }
-            None => return Ok(None),
+        if has_fpgm && has_yi && needs_bytecode(tables, &head, glyph_count, &builder.window)? {
+            return Ok(None);
+        }
+        let start = records.data.len();
+        records.data.extend_from_within(span.range());
+        records.sync_data_len();
+        Span {
+            start: start as u32,
+            len: span.len,
         }
     } else if let Some(cmap_bytes) =
         tables.table_slice(T_CMAP, b"cmap", &builder.window, &mut builder.cmap_buf)?
     {
         let choice = cmap::choose(cmap_bytes, font_page).unwrap_or_default();
-        let needs_yi = has_fpgm && cmap::glyph(cmap_bytes, &choice, '一'.into()).is_some();
-        if needs_yi && needs_bytecode(tables, &head, glyph_count, &builder.window)? {
-            if let (Some(key), Some(cache)) = (cmap_key, ttc.as_deref_mut()) {
-                cache.cmaps.push((key, None));
-            }
+        let has_yi = cmap::glyph(cmap_bytes, &choice, '一'.into()).is_some();
+        if has_fpgm && has_yi && needs_bytecode(tables, &head, glyph_count, &builder.window)? {
             return Ok(None);
         }
         let cmap_slice: &[u8] = match &tables.list {
-            List::Decoded(d) => d[tables.find_decoded(b"cmap").expect("cmap")]
-                .data
-                .as_deref()
-                .unwrap_or_default(),
+            List::Decoded(d) => {
+                let table = &d[tables.find_decoded(b"cmap").expect("cmap")];
+                let length = table.length as usize;
+                let data = table.data.as_deref().unwrap_or_default();
+                data.get(..length).unwrap_or_default()
+            }
             List::File(known) => {
                 let (off, len) = known.get(T_CMAP).expect("cmap");
                 let mut found = None;
@@ -1901,7 +1935,7 @@ fn face(
         let span = builder.cov.finish(&mut records.data);
         records.sync_data_len();
         if let (Some(key), Some(cache)) = (cmap_key, ttc.as_deref_mut()) {
-            cache.cmaps.push((key, Some(span)));
+            cache.cmaps.push((key, span, has_yi));
         }
         span
     } else {
@@ -1914,8 +1948,9 @@ fn face(
         List::Decoded(_) => None,
     };
     let scripts = if let (Some(key), Some(cache)) = (scripts_key, ttc.as_deref())
-        && let Some(&(_, span)) = cache.scripts.iter().find(|(k, _)| *k == key)
+        && let Some(&(_, span, spent)) = cache.scripts.iter().find(|(k, _, _)| *k == key)
     {
+        tables.source.spend(spent)?;
         let start = records.data.len();
         records.data.extend_from_within(span.range());
         records.sync_data_len();
@@ -1924,9 +1959,13 @@ fn face(
             len: span.len,
         }
     } else {
+        let budget_before = tables.source.budget;
         let mut tags = Vec::new();
         script_tags(tables, T_GSUB, b"GSUB", &builder.window, &mut tags)?;
         script_tags(tables, T_GPOS, b"GPOS", &builder.window, &mut tags)?;
+        let spent = budget_before
+            .zip(tables.source.budget)
+            .map_or(0, |(before, after)| before.saturating_sub(after));
         tags.sort_unstable();
         tags.dedup();
         tags.truncate(MAX_SCRIPTS);
@@ -1937,7 +1976,7 @@ fn face(
         }
         let span = records.push_bytes(&builder.list_buf);
         if let (Some(key), Some(cache)) = (scripts_key, ttc) {
-            cache.scripts.push((key, span));
+            cache.scripts.push((key, span, spent));
         }
         span
     };
@@ -1983,25 +2022,32 @@ fn face(
         }
         // Collect up to MAX_NAMES distinct family names across [16, 21, 1].
         for fs in 0..3 {
+            let saved_count = family_count;
             let mut per_id_count = 0usize;
             let mut per_id: [Str; MAX_NAMES] = [Str::NONE; MAX_NAMES];
+            let mut over_seen: Vec<String> = Vec::new();
             for &(platform, language, start, length) in &parsed.family[fs] {
                 if let Some(bytes) = table.get(start..start + length) {
                     decode_name_into(platform, language, bytes, &mut builder.name_str);
-                    // Replicate Names::all(id, MAX_NAMES, 2*MAX_NAME_BYTES) dedup + early stop.
-                    let seen_in_id = (0..per_id_count)
-                        .any(|i| records.str(per_id[i]) == Some(builder.name_str.as_str()));
+                    // Deduplicate up to MAX_NAMES distinct strings (up to
+                    // 2 * MAX_NAME_BYTES each) per ID, stopping early at MAX_NAMES.
+                    let over = builder.name_str.len() > MAX_NAME_BYTES;
+                    let seen_in_id = if over {
+                        over_seen.iter().any(|s| s == &builder.name_str)
+                    } else {
+                        (0..per_id_count)
+                            .any(|i| records.str(per_id[i]) == Some(builder.name_str.as_str()))
+                    };
                     if seen_in_id {
                         continue;
                     }
-                    let over = builder.name_str.len() > MAX_NAME_BYTES;
                     // Check if already stored in `names_at` or `family_spans`.
                     if !over && family_count < MAX_NAMES {
                         let dup = (0..family_count).any(|i| {
                             records.str(family_spans[i]) == Some(builder.name_str.as_str())
                         });
                         let at = if dup {
-                            // Still counts toward `per_id_count`!
+                            // Still counts toward `per_id_count`.
                             (0..family_count)
                                 .find(|&i| {
                                     records.str(family_spans[i]) == Some(builder.name_str.as_str())
@@ -2022,8 +2068,8 @@ fn face(
                         };
                         per_id[per_id_count] = at;
                     } else if over {
-                        // A string > MAX_NAME_BYTES still counts toward `Names::all`'s `max`.
-                        per_id[per_id_count] = Str::NONE;
+                        // Strings past MAX_NAME_BYTES still count toward the per-ID limit.
+                        over_seen.push(builder.name_str.clone());
                     }
                     per_id_count += 1;
                     if per_id_count >= MAX_NAMES {
@@ -2032,18 +2078,9 @@ fn face(
                 }
             }
             if parsed.truncated && per_id_count < MAX_NAMES {
-                // `Names::all` clears partial results when truncated before `max`.
-                // Roll back any family names added by this ID alone.
-                // (Only reached on malformed truncated `name` tables.)
-                let mut kept = 0usize;
-                for i in 0..family_count {
-                    let s = family_spans[i];
-                    if !(0..per_id_count).any(|j| per_id[j] == s) {
-                        family_spans[kept] = s;
-                        kept += 1;
-                    }
-                }
-                family_count = kept;
+                // Roll back entries added by this ID alone when the table is
+                // truncated before MAX_NAMES distinct entries are seen.
+                family_count = saved_count;
             }
         }
     }

@@ -1216,6 +1216,125 @@ fn leaves_out_a_face_that_needs_its_bytecode() {
     );
 }
 
+/// Two faces in one TTC that share the exact same `cmap` (same offset and
+/// length) and both have `fpgm` must evaluate `needs_bytecode` independently
+/// from each face's own `head`/`loca`/`glyf`.
+#[test]
+fn ttc_shared_cmap_checks_bytecode_per_face() {
+    fn share_cmap(ttc: &mut [u8], face0_len: usize) {
+        let header = 12 + 4 * 2;
+        let cmap_offset = |data: &[u8], base: usize| -> Option<usize> {
+            let count = u16::from_be_bytes([data[base + 4], data[base + 5]]) as usize;
+            (0..count).find_map(|i| {
+                let rec = base + 12 + 16 * i;
+                (&data[rec..rec + 4] == b"cmap").then_some(rec + 8)
+            })
+        };
+        let off0 = cmap_offset(ttc, header).expect("face 0 cmap");
+        let off1 = cmap_offset(ttc, header + face0_len).expect("face 1 cmap");
+        let bytes0: [u8; 8] = ttc[off0..off0 + 8].try_into().unwrap();
+        ttc[off1..off1 + 8].copy_from_slice(&bytes0);
+    }
+
+    let strewn = strokes("Strewn", 500);
+    let placed = strokes("Placed", 20);
+
+    let mut strewn_first = collection(&[strewn.clone(), placed.clone()]);
+    share_cmap(&mut strewn_first, strewn.len());
+    let root1 = TempDir::new("ttc-cmap-a");
+    root1.write("fonts/ab.ttc", &strewn_first);
+    let (index1, stats1) = indexed(&[root1.path().join("fonts")], &scan::Index::default(), None);
+    let families1: Vec<_> = index1.faces.iter().map(|face| face.family()).collect();
+    assert_eq!(families1, [Some("Placed")]);
+    assert_eq!(stats1.failed_faces, 1);
+
+    let mut placed_first = collection(&[placed.clone(), strewn.clone()]);
+    share_cmap(&mut placed_first, placed.len());
+    let root2 = TempDir::new("ttc-cmap-b");
+    root2.write("fonts/ba.ttc", &placed_first);
+    let (index2, stats2) = indexed(&[root2.path().join("fonts")], &scan::Index::default(), None);
+    let families2: Vec<_> = index2.faces.iter().map(|face| face.family()).collect();
+    assert_eq!(families2, [Some("Placed")]);
+    assert_eq!(stats2.failed_faces, 1);
+}
+
+/// When a truncated `name` table finishes ID 16 with `MAX_NAMES` entries and
+/// then truncates ID 21 while repeating a name ID 16 already added, rollback
+/// must only discard ID 21's new additions rather than deleting ID 16's name.
+/// Repeated oversized names must also deduplicate against the per-ID cap.
+#[test]
+fn truncated_name_rollback_preserves_prior_id_and_dedups_oversized() {
+    fn patch_name_table(font: &mut [u8], new_name: &[u8]) {
+        let count = u16::from_be_bytes([font[4], font[5]]) as usize;
+        let rec = (0..count)
+            .find_map(|i| {
+                let at = 12 + 16 * i;
+                (&font[at..at + 4] == b"name").then_some(at)
+            })
+            .expect("name table");
+        let new_offset = font.len() as u32;
+        font[rec + 8..rec + 12].copy_from_slice(&new_offset.to_be_bytes());
+        font[rec + 12..rec + 16].copy_from_slice(&(new_name.len() as u32).to_be_bytes());
+    }
+
+    // Build a truncated `name` table: ID 16 has MAX_NAMES distinct names (first
+    // is "Shared"), ID 21 repeats "Shared" and adds "Dropped21", and count
+    // declares one more record than is present so `truncated` is true.
+    let mut records: Vec<(u16, String)> = (0..record::MAX_NAMES)
+        .map(|i| {
+            let s = if i == 0 {
+                "Shared".to_owned()
+            } else {
+                format!("Fam{i}")
+            };
+            (16, s)
+        })
+        .collect();
+    records.push((21, "Shared".to_owned()));
+    records.push((21, "Dropped21".to_owned()));
+    let refs: Vec<(u16, &str)> = records.iter().map(|(id, s)| (*id, s.as_str())).collect();
+    let mut name = name_table(&refs);
+    let declared = ((name.len() - 6) / 12 + 1) as u16;
+    name[2..4].copy_from_slice(&declared.to_be_bytes());
+
+    let mut data = font(&spec("Fallback", "a"));
+    patch_name_table(&mut data, &name);
+    data.extend_from_slice(&name);
+    let root = TempDir::new("trunc-name-rollback");
+    root.write("fonts/a.ttf", &data);
+    let (index, _) = indexed(&[root.path().join("fonts")], &scan::Index::default(), None);
+    let face = &index.faces[0];
+    let names: Vec<_> = face.family_names().collect();
+    assert!(names.contains(&"Shared"), "lost Shared: {names:?}");
+    assert!(!names.contains(&"Dropped21"), "kept Dropped21: {names:?}");
+    assert_eq!(names.len(), record::MAX_NAMES);
+
+    // Oversized duplicate dedup: MAX_NAMES identical names whose decoded UTF-8
+    // length exceeds MAX_NAME_BYTES (while raw UTF-16BE length stays within
+    // 2 * MAX_NAME_BYTES) plus 1 valid short name in a truncated table must
+    // deduplicate to per_id_count = 2 < MAX_NAMES and roll back "ShortKept".
+    let over = "é".repeat(record::MAX_NAME_BYTES / 2 + 2);
+    let mut over_records: Vec<(u16, &str)> = (0..record::MAX_NAMES)
+        .map(|_| (16, over.as_str()))
+        .collect();
+    over_records.push((16, "ShortKept"));
+    let mut over_name = name_table(&over_records);
+    let over_declared = ((over_name.len() - 6) / 12 + 1) as u16;
+    over_name[2..4].copy_from_slice(&over_declared.to_be_bytes());
+
+    let mut over_data = font(&spec("Fallback", "a"));
+    patch_name_table(&mut over_data, &over_name);
+    over_data.extend_from_slice(&over_name);
+    let root2 = TempDir::new("trunc-name-over");
+    root2.write("fonts/b.ttf", &over_data);
+    let (index2, _) = indexed(&[root2.path().join("fonts")], &scan::Index::default(), None);
+    let names2: Vec<_> = index2.faces[0].family_names().collect();
+    assert!(
+        !names2.contains(&"ShortKept"),
+        "did not roll back: {names2:?}"
+    );
+}
+
 /// Entries a walk leaves out of its index (a rejected file, a link whose
 /// target went, and a directory it cannot read) and a file it may not read,
 /// which it indexes as unreadable, leave a walk against that index giving
