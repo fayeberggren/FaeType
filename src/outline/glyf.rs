@@ -33,6 +33,7 @@
 //! as they are, as mapping them would leave them.
 
 use std::convert::Infallible;
+use std::mem::MaybeUninit;
 
 use super::super::simd;
 use super::super::tables::glyf::{
@@ -372,8 +373,15 @@ pub fn outline(
     Ok(())
 }
 
+/// Stack limits for decoding simple `glyf` glyphs directly into `Trace`
+/// without touching `Scratch`'s heap vectors.
+const STACK_POINTS: usize = 128;
+const STACK_CONTOURS: usize = 16;
+
 /// Makes `trace` `glyph` at `coords` in font units, as [`outline`] draws it,
-/// clamping out-of-limit coordinates via `Mapping` when needed.
+/// clamping out-of-limit coordinates via `Mapping` when needed. Simple
+/// unvaried glyphs within [`STACK_POINTS`] and [`STACK_CONTOURS`] decode on
+/// the stack without touching `scratch`.
 /// O(min(w, limit)) for the w work units it would spend.
 pub(crate) fn outline_trace(
     source: &Source,
@@ -385,10 +393,30 @@ pub(crate) fn outline_trace(
     work: &mut Work,
     number: bool,
 ) -> Result<()> {
+    let mapping = super::Mapping::new(super::IDENTITY, units_per_em);
+    if source.gvar.is_none()
+        && let Ok(Some(data)) = glyf::glyph(source.glyf, &source.loca, glyph)
+        && data.contours >= 0
+        && data.body.len() <= MAX_SHIFTED
+    {
+        let mut budget = Budget::new(*work);
+        let done = try_outline_trace_stack(
+            source,
+            glyph,
+            &data,
+            &mapping,
+            trace,
+            &mut budget,
+            number,
+        );
+        if let Some(result) = done.transpose() {
+            *work = budget.work;
+            return result;
+        }
+    }
     let mut budget = Budget::new(*work);
     let loaded = load(source, glyph, coords, scratch, &mut budget);
     *work = budget.work;
-    let mapping = super::Mapping::new(super::IDENTITY, units_per_em);
     let kept = match loaded? {
         Some(largest) => mapping
             .kept_limit()
@@ -415,6 +443,97 @@ pub(crate) fn outline_trace(
     Ok(())
 }
 
+/// Decodes a simple unvaried `glyf` glyph onto stack buffers directly into
+/// `trace`. Returns `Ok(None)` without charging `budget` when the glyph
+/// exceeds [`STACK_CONTOURS`] or [`STACK_POINTS`] or is truncated before its
+/// instructions end. O(c + p) for c contours and p points.
+#[inline(always)]
+fn try_outline_trace_stack(
+    source: &Source,
+    glyph: u16,
+    data: &glyf::Glyph,
+    mapping: &Mapping,
+    trace: &mut Trace,
+    budget: &mut Budget,
+    number: bool,
+) -> Result<Option<()>> {
+    let contours = data.contours as usize;
+    if contours > STACK_CONTOURS {
+        return Ok(None);
+    }
+    let body = data.body;
+    if body.len() / 2 < contours {
+        return Ok(None);
+    }
+    let mut ends = [0usize; STACK_CONTOURS];
+    let mut count = 0usize;
+    for (dst, end) in ends[..contours].iter_mut().zip(body.chunks_exact(2)) {
+        let end = usize::from(u16::from_be_bytes([end[0], end[1]])) + 1;
+        if end <= count || end > STACK_POINTS {
+            return Ok(None);
+        }
+        *dst = end;
+        count = end;
+    }
+    let Some(length) = body.get(2 * contours..2 * contours + 2) else {
+        return Ok(None);
+    };
+    let instructions = usize::from(u16::from_be_bytes([length[0], length[1]]));
+    let at = 2 * contours + 2 + instructions;
+    if at > body.len() {
+        return Ok(None);
+    }
+    budget.visit()?;
+    budget.work.charge(contours as u64)?;
+    budget.work.charge(count as u64)?;
+    if contours == 0 {
+        trace.begin();
+        return Ok(Some(()));
+    }
+    let mut raw_flags = [MaybeUninit::<u8>::uninit(); STACK_POINTS + simd::GLYF_FLAGS];
+    let flags_len = count + simd::GLYF_FLAGS;
+    let flags = {
+        // SAFETY: `read_flags_slice` writes every byte of `0..count + GLYF_FLAGS`.
+        let out = &mut raw_flags[..flags_len];
+        let at = read_flags_slice(data.tail, at as u32, count, out);
+        // SAFETY: initialized above.
+        (unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), flags_len) }, at)
+    };
+    let (flags, at) = flags;
+    let room_flags = count.next_multiple_of(simd::GLYF_FLAGS);
+    let room_pts = count.next_multiple_of(simd::GLYF_POINTS);
+    let trace_room = count + 8;
+    let left = i32::from(data.bounds[0]) - i32::from(source.hmtx.bearing(glyph));
+    let mut raw_points = [MaybeUninit::<Point>::uninit(); STACK_POINTS + simd::GLYF_POINTS];
+    // SAFETY: `simd::glyf_points` writes every element of `0..room_pts`.
+    let (end, largest) = {
+        let pts = unsafe {
+            std::slice::from_raw_parts_mut(raw_points.as_mut_ptr().cast::<Point>(), room_pts)
+        };
+        simd::glyf_points(&flags[..room_flags], data.tail, at, -left, pts)
+    };
+    if end as usize > body.len() {
+        return Err(TRUNCATED);
+    }
+    // SAFETY: `room_pts..trace_room` lies inside `raw_points`, and `[0.0; 2]` is all-zero bytes.
+    unsafe {
+        std::ptr::write_bytes(raw_points.as_mut_ptr().add(room_pts), 0, trace_room - room_pts);
+    }
+    // SAFETY: `0..room_pts` written by `glyf_points` and `room_pts..trace_room` zeroed above.
+    let points = unsafe {
+        std::slice::from_raw_parts_mut(raw_points.as_mut_ptr().cast::<Point>(), trace_room)
+    };
+    let kept = mapping
+        .kept_limit()
+        .is_some_and(|limit| largest as f32 <= limit);
+    if !kept {
+        trace_clamped_slice(&points[..count], &flags[..count], &ends[..contours], mapping, trace, number);
+        return Ok(Some(()));
+    }
+    trace.quads_with(points, &mut flags[..trace_room], &ends[..contours], number);
+    Ok(Some(()))
+}
+
 /// Emits `scratch`'s contours into `trace` through `mapping`'s clamping rules,
 /// matching [`outline`] when coordinates exceed `±limit` or contain `-0.0`/`NaN`.
 /// O(p + n²) when numbering, else O(p), for p points and n contours, up to 64 of them.
@@ -426,6 +545,29 @@ fn trace_clamped(
     trace: &mut Trace,
     number: bool,
 ) -> Result<()> {
+    trace_clamped_slice(
+        &scratch.points[..scratch.count()],
+        &scratch.flags[..scratch.count()],
+        &scratch.ends,
+        mapping,
+        trace,
+        number,
+    );
+    Ok(())
+}
+
+/// Emits `(points, flags, ends)` into `trace` through `mapping`'s clamping rules.
+/// O(p + n²) when numbering, else O(p), for p points and n contours, up to 64 of them.
+#[cold]
+#[inline(never)]
+fn trace_clamped_slice(
+    points: &[Point],
+    flags: &[u8],
+    ends: &[usize],
+    mapping: &Mapping,
+    trace: &mut Trace,
+    number: bool,
+) {
     struct Clamped<'a, S: Sink> {
         sink: &'a mut S,
         mapping: &'a Mapping,
@@ -457,19 +599,20 @@ fn trace_clamped(
         }
     }
     let mut pen = trace.pen();
-    draw_contours(
-        scratch,
-        &mut Clamped {
-            sink: &mut pen,
-            mapping,
-        },
-    );
+    let mut clamped = Clamped {
+        sink: &mut pen,
+        mapping,
+    };
+    let mut start = 0;
+    for &end in ends {
+        draw_contour(&points[start..end], &flags[start..end], &mut clamped);
+        start = end;
+    }
     if number {
         pen.finish();
     } else {
         pen.finish_unnumbered();
     }
-    Ok(())
 }
 
 /// Loads `glyph` at `coords` into `scratch`'s points, flags, and
@@ -918,13 +1061,32 @@ fn read_flags(bytes: &[u8], mut at: u32, base: usize, count: usize, flags: &mut 
     if flags.len() < room {
         flags.resize(room, SAME);
     }
-    let flags = &mut flags[base..];
+    let out = &mut flags[base..room];
+    // SAFETY: `out` is already initialized.
+    let out = unsafe {
+        std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<MaybeUninit<u8>>(), out.len())
+    };
+    read_flags_slice(bytes, at, count, out)
+}
+
+/// Writes the `count` flags of the flag stream at `at` in `bytes` into
+/// `flags[..count]` and fills `flags[count..count + simd::GLYF_FLAGS]` with
+/// [`SAME`]. Returns where the flag stream ends; past the end of `bytes` it
+/// reads zeros. Requires `flags.len() >= count + simd::GLYF_FLAGS`.
+/// O(f) for f flags.
+#[inline(always)]
+fn read_flags_slice(
+    bytes: &[u8],
+    mut at: u32,
+    count: usize,
+    flags: &mut [MaybeUninit<u8>],
+) -> u32 {
     let (count, mut filled) = (count as u32, 0);
     while filled < count {
         // Eight flags at once, kept up to the first that repeats: the
         // bytes copied past it are written again after it.
         let word = read_word(bytes, at);
-        write_word(flags, filled, word);
+        write_word_uninit(flags, filled, word);
         let literal = (word & REPEATS).trailing_zeros() / 8;
         at += literal;
         filled += literal;
@@ -934,14 +1096,15 @@ fn read_flags(bytes: &[u8], mut at: u32, base: usize, count: usize, flags: &mut 
             at += 2;
             let end = filled + 1 + (run >> 8 & 0xff) as u32;
             while filled < end.min(count) {
-                write_word(flags, filled, (run & 0xff) * LANES);
+                write_word_uninit(flags, filled, (run & 0xff) * LANES);
                 filled += 8;
             }
             filled = end.min(count);
         }
     }
-    if let Some(rest) = flags.get_mut(count as usize..count as usize + simd::GLYF_FLAGS) {
-        rest.fill(SAME);
+    // SAFETY: `count..count + GLYF_FLAGS` lies inside `flags`.
+    unsafe {
+        std::ptr::write_bytes(flags.as_mut_ptr().add(count as usize), SAME, simd::GLYF_FLAGS);
     }
     // Literal flags past the last are not the glyph's.
     at - (filled - count)
@@ -959,9 +1122,16 @@ fn read_word(bytes: &[u8], at: u32) -> u64 {
 /// Writes the eight bytes of `word` into `flags` at `at`, if it holds
 /// them. O(1).
 #[inline(always)]
-fn write_word(flags: &mut [u8], at: u32, word: u64) {
-    if let Some(to) = flags.get_mut(at as usize..at as usize + 8) {
-        to.copy_from_slice(&word.to_le_bytes());
+fn write_word_uninit(flags: &mut [MaybeUninit<u8>], at: u32, word: u64) {
+    if at as usize + 8 <= flags.len() {
+        // SAFETY: bounds checked above; unaligned 8-byte write initializes `at..at+8`.
+        unsafe {
+            flags
+                .as_mut_ptr()
+                .add(at as usize)
+                .cast::<u64>()
+                .write_unaligned(word.to_le());
+        }
     }
 }
 
