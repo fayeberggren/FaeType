@@ -14,7 +14,7 @@ use crate::face::{Face, FaceInstance, Scratch};
 use crate::fit::{Mode, Reference};
 use crate::outline::{Command, IDENTITY};
 use crate::raster::edges::trace::Trace;
-use crate::shader::interpret::{Module, Random};
+use crate::shader::interpret::{DispatchStats, Module, Random};
 use crate::shader::tests::validates;
 use crate::test_common::number;
 use crate::test_data::not_run;
@@ -56,7 +56,7 @@ impl Case {
     fn is(&self, got: &[Vec<u8>], who: &str) {
         assert_eq!(got.len(), self.light.len());
         for (index, (got, light)) in got.iter().zip(&self.light).enumerate() {
-            let [_, width, height, x, y, ..] = self.batch.jobs[index];
+            let [_, _, width, height, x, y, ..] = self.batch.jobs[index];
             assert_eq!(got.len(), light.len(), "job {index}, {width} × {height}");
             if let Some(at) = got.iter().zip(light).position(|(a, b)| a != b) {
                 let (column, row) = (at % width as usize, at / width as usize);
@@ -82,11 +82,16 @@ impl Case {
 type Check<'a> = &'a mut dyn FnMut(&Case, &mut Random) -> u64;
 
 /// The kernels' modules.
-fn modules() -> &'static [Module; 3] {
-    static MODULES: OnceLock<[Module; 3]> = OnceLock::new();
+fn modules() -> &'static [Module; 4] {
+    static MODULES: OnceLock<[Module; 4]> = OnceLock::new();
     MODULES.get_or_init(|| {
-        [Kernel::Accumulate, Kernel::Resolve, Kernel::Settle]
-            .map(|kernel| Module::parse(&kernel.spirv()).expect("it decodes"))
+        [
+            Kernel::Accumulate,
+            Kernel::Resolve,
+            Kernel::Settle,
+            Kernel::Local,
+        ]
+        .map(|kernel| Module::parse(&kernel.spirv()).expect("it decodes"))
     })
 }
 
@@ -141,14 +146,27 @@ fn copy(batch: &RasterBatch, sequence: &Sequence, scratch: &[u32], light: &mut V
 /// The light of each job of a batch, by the interpreter, in an order of the
 /// invocations that `random` draws, and how many instructions it ran.
 fn interpreted(batch: &RasterBatch, random: &mut Random) -> (Vec<Vec<u8>>, u64) {
+    let (light, stats, _) = interpreted_stats(batch, random);
+    (light, stats.instructions)
+}
+
+/// As [`interpreted`], returning accumulated dynamic stats and total dispatch count.
+fn interpreted_stats(
+    batch: &RasterBatch,
+    random: &mut Random,
+) -> (Vec<Vec<u8>>, DispatchStats, u64) {
     // The tables need not start at the first word.
     let mut input = vec![7; 5];
     let tables = batch.words(&mut input);
     let mut scratch = noise(batch, random);
-    let (mut light, mut ran) = (Vec::new(), 0);
+    let mut light = Vec::new();
+    let mut total = DispatchStats::default();
+    let mut dispatches_ran = 0u64;
     for sequence in &batch.sequences {
         let plan = plan(sequence, tables);
-        scratch[..plan.clear as usize / 4].fill(0);
+        if plan.clear > 0 {
+            scratch[..plan.clear as usize / 4].fill(0);
+        }
         for (module, (kernel, dispatches)) in modules().iter().zip(plan.kernels) {
             for Dispatch { push, groups } in dispatches.short() {
                 let [input, scratch] = [
@@ -156,14 +174,20 @@ fn interpreted(batch: &RasterBatch, random: &mut Random) -> (Vec<Vec<u8>>, u64) 
                     (SCRATCH_BINDING, &mut scratch[..]),
                 ]
                 .map(|(Binding { set, binding }, words)| (set, binding, words));
-                ran += module
-                    .dispatch(groups, &push.bytes(), &mut [input, scratch], random)
+                let st = module
+                    .dispatch_stats(groups, &push.bytes(), &mut [input, scratch], random)
                     .unwrap_or_else(|error| panic!("{kernel:?} {push:?}: {error}"));
+                total.instructions += st.instructions;
+                total.global_atomics += st.global_atomics;
+                total.global_hot_atomics += st.global_hot_atomics;
+                total.workgroup_atomics += st.workgroup_atomics;
+                total.workgroup_barriers += st.workgroup_barriers;
+                dispatches_ran += 1;
             }
         }
         copy(batch, sequence, &scratch, &mut light);
     }
-    (light, ran)
+    (light, total, dispatches_ran)
 }
 
 /// The light of `shape` in `area` by the CPU.
@@ -242,24 +266,52 @@ pub fn cut(area: Raster, random: &mut Random) -> Raster {
 fn emits_kernels_that_spirv_val_accepts() {
     const OP_S_DIV: u16 = 135;
     const OP_S_REM: u16 = 138;
+    const OP_CONTROL_BARRIER: u16 = 224;
+    const OP_ATOMIC_EXCHANGE: u16 = 229;
+    const OP_ATOMIC_I_ADD: u16 = 234;
     for (kernel, name) in [
         (Kernel::Accumulate, "edges_accumulate"),
         (Kernel::Resolve, "edges_resolve"),
         (Kernel::Settle, "edges_settle"),
+        (Kernel::Local, "edges_local"),
     ] {
         let words = kernel.spirv();
         validates(name, &words);
+        let mut const_u32 = std::collections::HashMap::new();
+        let (mut insts, mut dev_atomics, mut wg_atomics, mut barriers) = (0usize, 0, 0, 0);
         let mut at = 5;
         while at < words.len() {
             let count = (words[at] >> 16) as usize;
             let opcode = words[at] as u16;
+            let ops = &words[at + 1..at + count];
+            insts += 1;
+            if opcode == 43 && ops.len() == 3 {
+                const_u32.insert(ops[1], ops[2]);
+            }
+            if opcode == OP_ATOMIC_EXCHANGE || opcode == OP_ATOMIC_I_ADD {
+                match const_u32.get(&ops[3]).copied() {
+                    Some(1) => dev_atomics += 1,
+                    Some(2) => wg_atomics += 1,
+                    other => panic!("{name}: unexpected atomic scope {other:?}"),
+                }
+            }
+            if opcode == OP_CONTROL_BARRIER {
+                barriers += 1;
+            }
             assert!(
                 opcode != OP_S_DIV && opcode != OP_S_REM,
                 "{name}: emitted forbidden signed division/remainder opcode {opcode}"
             );
             at += count;
         }
-        eprintln!("{name}: {} SPIR-V words", number(words.len()));
+        if kernel == Kernel::Local {
+            assert_eq!(dev_atomics, 0, "edges_local must emit zero device atomics");
+        }
+        eprintln!(
+            "{name}: {} SPIR-V words, {} insts, {dev_atomics} device atomics, {wg_atomics} wg atomics, {barriers} barriers",
+            number(words.len()),
+            number(insts)
+        );
         assert_eq!(words, kernel.spirv());
     }
 }
@@ -359,16 +411,16 @@ fn starts_a_sequence_where_the_scratch_is_full() {
     );
     let place = |sequence, index| batch.coverage(sequence, index).unwrap().offset;
     let light = 4 * u64::from(first.cells);
-    assert_eq!(place(first, 0), light + 4);
-    assert_eq!(place(first, 2), light + 4 + 2 * 256 * 256);
-    assert_eq!(place(second, 51), 4 * u64::from(second.cells) + 4);
+    assert_eq!(place(first, 0), light);
+    assert_eq!(place(first, 2), light + 2 * 256 * 256);
+    assert_eq!(place(second, 51), 4 * u64::from(second.cells));
     let mut words = vec![0; 9];
     let tables = batch.words(&mut words);
     assert_eq!(tables.jobs, 9);
-    let [uses, rows, pixels] = plan(second, tables)
+    let [uses, rows, pixels, locals] = plan(second, tables)
         .kernels
         .map(|(_, all)| all.collect::<Vec<_>>());
-    // Four lines in one block, 256 rows, and nothing to settle.
+    // Four lines in one block, 256 rows, nothing to settle, and no local jobs.
     let push = |first| Push {
         first,
         count: 0,
@@ -387,6 +439,7 @@ fn starts_a_sequence_where_the_scratch_is_full() {
     assert_eq!(uses, [of(tables.uses + 51 * ENTRY_WORDS, 8, 1)]);
     assert_eq!(rows, [of(tables.rows + 51 * 16 * ENTRY_WORDS, 256, 4)]);
     assert_eq!(pixels, []);
+    assert_eq!(locals, []);
 }
 
 #[test]
@@ -402,11 +455,13 @@ fn pads_rows_to_whole_words() {
         assert!(batch.push_view(&none, area).is_some());
     }
     let sequence = &batch.sequences[0];
-    assert_eq!(sequence.cells, 4 + 12 * 3 + 8 * 2);
+    // Small views go to `Kernel::Local` with zero global cells cleared.
+    assert_eq!(sequence.cells, 0);
+    assert_eq!(sequence.light_words, (12 * 3 + 8 * 2) / 4);
     assert_eq!(
         batch.coverage(sequence, 1),
         Some(Coverage {
-            offset: 4 * u64::from(sequence.cells) + 4 + 12 * 3,
+            offset: 12 * 3,
             row_length: 8,
             width: 5,
             height: 2,
@@ -1089,7 +1144,8 @@ fn draws_edge_and_stress_cases_as_the_cpu_does() {
     for even_odd in [false, true] {
         min_sum.hold([0, 0, 5, 2], [0; 4], even_odd);
         let left = 2 * (-(1 << 21));
-        let total = room(pixels_of(&area), 0).expect("fits");
+        let px = pixels_of(&area);
+        let total = room(px, px / 4, 0).expect("fits");
         min_sum.append_jobs(
             min_sum.uses.len(),
             [0; 4],
@@ -1108,6 +1164,179 @@ fn draws_edge_and_stress_cases_as_the_cpu_does() {
     );
 
     eprintln!("gpu edge and stress: {} instructions", number(ran));
+}
+
+#[test]
+fn lds_small_jobs_run_single_pass_with_zero_global_atomics() {
+    // Clean small shapes up to exact 64x64 (unpadded LDS limit) + overlapping
+    // NonZero and EvenOdd small shapes all route to Kernel::Local with 0 global atomics.
+    let mut case = Case::default();
+    for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+        let small_sq = shape(&square([0.3, 0.7], 15.0), rule);
+        case.view(&small_sq, small_sq.pixels());
+        let max_clean = shape(&square([0.0, 0.0], 64.0), rule);
+        case.view(
+            &max_clean,
+            Raster {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64,
+            },
+        );
+        let star = shape(&star_commands(16.0, 16.3, 14.0), rule);
+        case.view(&star, star.pixels());
+        let corners = [[2.3, 1.1], [12.9, 3.4], [10.2, 13.8], [1.7, 9.5]];
+        let moved = corners.map(|[x, y]| [x + 2.6, y + 1.3]);
+        let overlap = many(&[(&corners, 3), (&moved, -2)], rule);
+        case.view(&overlap, overlap.pixels());
+    }
+    assert_eq!(case.batch.sequences.len(), 1);
+    let seq = &case.batch.sequences[0];
+    assert_eq!(seq.cells, 0, "local-only sequence clears zero global cells");
+    assert_eq!(seq.touches, 0);
+    assert!(seq.uses.is_empty() && seq.rows.is_empty() && seq.pixels.is_empty());
+    assert_eq!(seq.locals.len(), case.light.len());
+
+    let mut words = Vec::new();
+    let tables = case.batch.words(&mut words);
+    let p = plan(seq, tables);
+    assert_eq!(p.clear, 0);
+    assert_eq!(p.kernels[0].1.clone().count(), 0);
+    assert_eq!(p.kernels[1].1.clone().count(), 0);
+    assert_eq!(p.kernels[2].1.clone().count(), 0);
+    assert_eq!(p.kernels[3].1.clone().count(), 1);
+
+    let (got, stats, dispatches) = interpreted_stats(&case.batch, &mut Random(101));
+    case.is(&got, "edges_local");
+    assert_eq!(dispatches, 1);
+    assert_eq!(stats.global_atomics, 0);
+    assert_eq!(stats.global_hot_atomics, 0);
+    assert!(stats.workgroup_atomics > 0);
+    assert!(stats.workgroup_barriers > 0);
+    eprintln!(
+        "gpu lds small batch: {} jobs, {} dispatch, 0 global atomics, {} lds atomics, {} instructions",
+        case.light.len(),
+        dispatches,
+        number(stats.workgroup_atomics),
+        number(stats.instructions)
+    );
+}
+
+#[test]
+fn lds_boundary_falls_back_to_global_with_batched_touch_counter() {
+    // 1. 64x65 clean exceeds 16 KiB LDS -> routes to global path.
+    let mut case = Case::default();
+    let tall = shape(&square([0.0, 0.0], 64.0), FillRule::NonZero);
+    case.view(
+        &tall,
+        Raster {
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 65,
+        },
+    );
+    // 2. Large overlapping glyph (80x80) routes to global path with workgroup-batched scratch[0].
+    let corners = FOURS[0].map(|[x, y]| [x * 4.5, y * 4.5]);
+    let shifted = corners.map(|[x, y]| [x + 8.3, y + 6.7]);
+    let big_overlap = many(&[(&corners, 6), (&shifted, -3)], FillRule::EvenOdd);
+    case.view(&big_overlap, big_overlap.pixels());
+    // 3. Small shape with excessive touches (> LDS_WORDS) also falls back cleanly to global path.
+    let tiny = FOURS[0].map(|[x, y]| [x * 0.5, y * 0.5]);
+    let dense = many(&[(&tiny, 200)], FillRule::NonZero);
+    case.view(&dense, dense.pixels());
+
+    let seq = &case.batch.sequences[0];
+    assert!(seq.locals.is_empty(), "all three exceed LDS_WORDS");
+    assert!(!seq.uses.is_empty() && !seq.rows.is_empty() && !seq.pixels.is_empty());
+
+    let mut words = Vec::new();
+    let tables = case.batch.words(&mut words);
+    let acc_groups: u64 = plan(seq, tables).kernels[0]
+        .1
+        .clone()
+        .map(|d| u64::from(d.groups))
+        .sum();
+
+    let (got, stats, _) = interpreted_stats(&case.batch, &mut Random(103));
+    case.is(&got, "batched global");
+    assert!(
+        stats.global_hot_atomics <= acc_groups,
+        "expected at most 1 global scratch[0] atomic per workgroup ({acc_groups}), got {}",
+        stats.global_hot_atomics
+    );
+    eprintln!(
+        "gpu batched global fallback: {} acc workgroups, {} hot scratch[0] atomics (vs {} total touches bound), {} instructions",
+        acc_groups,
+        stats.global_hot_atomics,
+        seq.touches,
+        number(stats.instructions)
+    );
+}
+
+#[test]
+fn lds_cjk_and_selawik_overlapping_glyphs_zero_global_atomics() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/data");
+    let corpora = [
+        (
+            "source-han-sans/Variable/OTF/Subset/SourceHanSansJP-VF.otf",
+            &[16.0f32, 32.0][..],
+            "日本語の文字描画と重複輪郭の検証漢字鬱響警",
+        ),
+        (
+            "harfbuzz/test/shape/data/text-rendering-tests/fonts/Selawik-variable.ttf",
+            &[16.0f32, 24.0][..],
+            "Sphinx of black quartz, judge my vow! 0123456789",
+        ),
+    ];
+    for (path, sizes, text) in corpora {
+        let Ok(bytes) = std::fs::read(data.join(path)) else {
+            not_run("gpu lds corpus", path);
+            continue;
+        };
+        let face = Arc::new(Face::parse(bytes.into(), 0).expect("font parses"));
+        let instance = FaceInstance::new(face, &[]);
+        let mut scratch = Scratch::default();
+        for &size in sizes {
+            let mut case = Case::default();
+            let mut seen = Vec::new();
+            for c in text.chars() {
+                let Some(gid) = instance.glyph(c).filter(|g| !seen.contains(g)) else {
+                    continue;
+                };
+                seen.push(gid);
+                let Some(raster) =
+                    instance.raster(gid, size, [0.25, 0.0], Mode::None, &mut scratch)
+                else {
+                    continue;
+                };
+                case.view(&scratch.figure().shape, raster);
+            }
+            if case.light.is_empty() {
+                continue;
+            }
+            let (got, stats, dispatches) = interpreted_stats(&case.batch, &mut Random(209));
+            case.is(&got, path);
+            let local_jobs: usize = case.batch.sequences.iter().map(|s| s.locals.len()).sum();
+            let global_jobs = case.light.len() - local_jobs;
+            eprintln!(
+                "gpu lds {path} @ {size}px: {} local / {} global jobs, {} dispatches, {} global atomics ({} hot), {} lds atomics, {} instructions",
+                local_jobs,
+                global_jobs,
+                dispatches,
+                number(stats.global_atomics),
+                number(stats.global_hot_atomics),
+                number(stats.workgroup_atomics),
+                number(stats.instructions)
+            );
+            if global_jobs == 0 {
+                assert_eq!(stats.global_atomics, 0);
+                assert_eq!(stats.global_hot_atomics, 0);
+                assert_eq!(dispatches, case.batch.sequences.len() as u64);
+            }
+        }
+    }
 }
 
 #[test]

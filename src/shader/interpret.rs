@@ -34,6 +34,7 @@ mod op {
     pub const TYPE_BOOL: u16 = 20;
     pub const TYPE_INT: u16 = 21;
     pub const TYPE_VECTOR: u16 = 23;
+    pub const TYPE_ARRAY: u16 = 28;
     pub const TYPE_RUNTIME_ARRAY: u16 = 29;
     pub const TYPE_STRUCT: u16 = 30;
     pub const TYPE_POINTER: u16 = 32;
@@ -76,6 +77,7 @@ mod op {
     pub const BITWISE_XOR: u16 = 198;
     pub const BITWISE_AND: u16 = 199;
     pub const BIT_COUNT: u16 = 205;
+    pub const CONTROL_BARRIER: u16 = 224;
     pub const ATOMIC_EXCHANGE: u16 = 229;
     pub const ATOMIC_I_ADD: u16 = 234;
     pub const LOOP_MERGE: u16 = 246;
@@ -118,6 +120,10 @@ enum Ptr {
     Var(u32),
     /// The `GlobalInvocationId` input.
     InvocationId,
+    /// The `LocalInvocationId` input.
+    LocalId,
+    /// The `WorkgroupId` input.
+    WorkgroupId,
     PushBlock,
     /// A push-constant word, by byte offset.
     PushWord(u32),
@@ -125,6 +131,10 @@ enum Ptr {
     Block(u32),
     /// An element of a storage buffer, by slot and index.
     Element(u32, u32),
+    /// A workgroup-shared array, by slot.
+    SharedArray(u32),
+    /// An element of a workgroup-shared array, by slot and index.
+    SharedElement(u32, u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,13 +223,15 @@ enum Inst {
         function: Ext,
         args: Vec<u32>,
     },
-    /// An add, or else an exchange.
+    /// An add, or else an exchange, at device or workgroup scope.
     Atomic {
         adds: bool,
+        workgroup_scope: bool,
         result: u32,
         pointer: u32,
         value: u32,
     },
+    WorkgroupBarrier,
     Branch(usize),
     BranchIf {
         condition: u32,
@@ -235,6 +247,7 @@ enum Type {
     Bool,
     Int,
     UVec3,
+    FixedArray(u32, u32),
     Array(u32),
     Struct(Vec<u32>),
     Pointer(u32, u32),
@@ -263,6 +276,19 @@ pub(crate) struct Module {
     /// The push-constant block's members' byte offsets.
     push_offsets: Vec<u32>,
     buffers: Vec<BufferDecl>,
+    /// Element count of each workgroup-shared array.
+    shared_lens: Vec<usize>,
+}
+
+/// Dynamic execution counts collected by [`Module::dispatch_stats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DispatchStats {
+    pub instructions: u64,
+    pub global_atomics: u64,
+    /// Device-scoped atomics to word 0 of a writable buffer (e.g. `scratch[0]`).
+    pub global_hot_atomics: u64,
+    pub workgroup_atomics: u64,
+    pub workgroup_barriers: u64,
 }
 
 /// A literal string's text and its words. O(l) for l bytes.
@@ -294,6 +320,7 @@ fn decoration(decorations: &Decorations, id: u32, kind: u32) -> Option<&[u32]> {
 }
 
 const STORAGE_INPUT: u32 = 1;
+const STORAGE_WORKGROUP: u32 = 4;
 const STORAGE_FUNCTION: u32 = 7;
 const STORAGE_PUSH_CONSTANT: u32 = 9;
 const STORAGE_STORAGE_BUFFER: u32 = 12;
@@ -304,6 +331,8 @@ const DECORATION_NON_WRITABLE: u32 = 24;
 const DECORATION_BINDING: u32 = 33;
 const DECORATION_DESCRIPTOR_SET: u32 = 34;
 const DECORATION_OFFSET: u32 = 35;
+const BUILT_IN_WORKGROUP_ID: u32 = 26;
+const BUILT_IN_LOCAL_INVOCATION_ID: u32 = 27;
 const BUILT_IN_GLOBAL_INVOCATION_ID: u32 = 28;
 
 impl Module {
@@ -329,6 +358,7 @@ impl Module {
         let mut vars = 0;
         let mut push_offsets = Vec::new();
         let mut buffers = Vec::new();
+        let mut shared_lens = Vec::new();
         // The function's blocks by label, with branches to labels until
         // its end maps them to indices.
         let mut in_function = false;
@@ -418,6 +448,7 @@ impl Module {
                 | op::TYPE_BOOL
                 | op::TYPE_INT
                 | op::TYPE_VECTOR
+                | op::TYPE_ARRAY
                 | op::TYPE_RUNTIME_ARRAY
                 | op::TYPE_STRUCT
                 | op::TYPE_POINTER
@@ -433,6 +464,14 @@ impl Module {
                             if known(component) == Some(Type::Int) =>
                         {
                             Type::UVec3
+                        }
+                        (op::TYPE_ARRAY, &[element, len_id])
+                            if known(element) == Some(Type::Int) =>
+                        {
+                            match initial.get(len_id as usize).copied() {
+                                Some(Val::Int(len)) if len > 0 => Type::FixedArray(element, len),
+                                _ => return Err("an array length not a positive constant".into()),
+                            }
                         }
                         (op::TYPE_RUNTIME_ARRAY, &[element])
                             if known(element) == Some(Type::Int) =>
@@ -488,12 +527,26 @@ impl Module {
                         }
                         STORAGE_INPUT if !in_function => {
                             let built_in = decoration(&decorations, id, DECORATION_BUILT_IN);
-                            if built_in != Some(&[BUILT_IN_GLOBAL_INVOCATION_ID][..])
-                                || pointee_type != Some(Type::UVec3)
-                            {
-                                return Err(format!("input {id} other than GlobalInvocationId"));
+                            if pointee_type != Some(Type::UVec3) {
+                                return Err(format!("input {id} not a uvec3 built-in"));
                             }
-                            Ptr::InvocationId
+                            match built_in {
+                                Some(&[BUILT_IN_GLOBAL_INVOCATION_ID]) => Ptr::InvocationId,
+                                Some(&[BUILT_IN_LOCAL_INVOCATION_ID]) => Ptr::LocalId,
+                                Some(&[BUILT_IN_WORKGROUP_ID]) => Ptr::WorkgroupId,
+                                _ => {
+                                    return Err(format!(
+                                        "input {id} other than invocation built-in"
+                                    ));
+                                }
+                            }
+                        }
+                        STORAGE_WORKGROUP if !in_function => {
+                            let Some(Type::FixedArray(_, len)) = pointee_type else {
+                                return Err(format!("workgroup variable {id} not a fixed array"));
+                            };
+                            shared_lens.push(len as usize);
+                            Ptr::SharedArray(shared_lens.len() as u32 - 1)
                         }
                         STORAGE_PUSH_CONSTANT if !in_function => {
                             let Some(Type::Struct(members)) = pointee_type else {
@@ -609,6 +662,22 @@ impl Module {
                     )?;
                 }
                 op::RETURN => code(&mut blocks, Inst::Return)?,
+                op::CONTROL_BARRIER => {
+                    if o.len() != 3 {
+                        return Err(format!("ControlBarrier with {} operands", o.len()));
+                    }
+                    let constant = |id: u32| initial.get(id as usize).copied();
+                    if constant(o[0]) != Some(Val::Int(2))
+                        || constant(o[1]) != Some(Val::Int(2))
+                        || constant(o[2]) != Some(Val::Int(0x108))
+                    {
+                        return Err(
+                            "a control barrier other than Workgroup AcquireRelease|WorkgroupMemory"
+                                .into(),
+                        );
+                    }
+                    code(&mut blocks, Inst::WorkgroupBarrier)?;
+                }
                 op::STORE => {
                     if o.len() != 2 {
                         return Err("a store with memory operands".into());
@@ -717,15 +786,21 @@ impl Module {
                         }
                         op::ATOMIC_I_ADD | op::ATOMIC_EXCHANGE => {
                             operands(4)?;
-                            // Device scope, relaxed semantics.
+                            // Device (1) or Workgroup (2) scope, relaxed semantics (0).
                             let constant = |id: u32| initial.get(id as usize).copied();
-                            if constant(rest[1]) != Some(Val::Int(1))
-                                || constant(rest[2]) != Some(Val::Int(0))
-                            {
-                                return Err("an atomic not at device scope and relaxed".into());
-                            }
+                            let workgroup_scope = match (constant(rest[1]), constant(rest[2])) {
+                                (Some(Val::Int(1)), Some(Val::Int(0))) => false,
+                                (Some(Val::Int(2)), Some(Val::Int(0))) => true,
+                                _ => {
+                                    return Err(
+                                        "an atomic not at device/workgroup scope and relaxed"
+                                            .into(),
+                                    );
+                                }
+                            };
                             Inst::Atomic {
                                 adds: opcode == op::ATOMIC_I_ADD,
+                                workgroup_scope,
                                 result,
                                 pointer: rest[0],
                                 value: rest[3],
@@ -769,6 +844,7 @@ impl Module {
             blocks,
             push_offsets,
             buffers,
+            shared_lens,
         })
     }
 
@@ -786,6 +862,20 @@ impl Module {
         buffers: &mut [(u32, u32, &mut [u32])],
         random: &mut Random,
     ) -> Result<u64, String> {
+        Ok(self
+            .dispatch_stats(groups, push, buffers, random)?
+            .instructions)
+    }
+
+    /// As [`Module::dispatch`], returning full dynamic execution statistics.
+    /// O(i + b + n × B).
+    pub fn dispatch_stats(
+        &self,
+        groups: u32,
+        push: &[u8],
+        buffers: &mut [(u32, u32, &mut [u32])],
+        random: &mut Random,
+    ) -> Result<DispatchStats, String> {
         // Each declared buffer's words, by slot.
         let mut bound: Vec<Option<&mut [u32]>> = self.buffers.iter().map(|_| None).collect();
         for (set, binding, words) in buffers.iter_mut() {
@@ -818,52 +908,153 @@ impl Module {
                 }
             })
             .collect();
+        let mut stats = DispatchStats::default();
         let mut machine = Machine {
             module: self,
             push,
             memory,
             uses: &mut uses,
+            stats: &mut stats,
         };
         let mut order: Vec<u32> = (0..groups).collect();
         for index in (1..order.len()).rev() {
             order.swap(index, random.below(index as u64 + 1) as usize);
         }
-        let mut pending = order.into_iter().flat_map(|group| {
-            (0..self.local_size).map(move |local| group * self.local_size + local)
-        });
-        let window = 2 * self.local_size as usize;
-        let mut live: Vec<Invocation> = Vec::new();
-        let mut ran = 0;
+        let mut pending = order.into_iter();
+        let spawn = |group_id: u32| -> ActiveGroup {
+            let local_size = self.local_size;
+            ActiveGroup {
+                shared: self
+                    .shared_lens
+                    .iter()
+                    .map(|&len| vec![Val::Undef; len])
+                    .collect(),
+                shared_uses: self
+                    .shared_lens
+                    .iter()
+                    .map(|&len| vec![Use::default(); len])
+                    .collect(),
+                invocations: (0..local_size)
+                    .map(|local_id| Invocation {
+                        id: group_id * local_size + local_id,
+                        local_id,
+                        group_id,
+                        block: 0,
+                        at: 0,
+                        values: self.initial.clone(),
+                        vars: vec![Val::Undef; self.vars],
+                        ran: 0,
+                    })
+                    .collect(),
+                done: 0,
+                waiting: 0,
+                barrier_pos: None,
+            }
+        };
+        const WINDOW_GROUPS: usize = 2;
+        let mut active: Vec<Option<ActiveGroup>> = Vec::with_capacity(WINDOW_GROUPS);
+        let mut runnable: Vec<(usize, usize)> = Vec::new();
+        for slot in 0..WINDOW_GROUPS {
+            let Some(group_id) = pending.next() else {
+                break;
+            };
+            active.push(Some(spawn(group_id)));
+            for local in 0..self.local_size as usize {
+                runnable.push((slot, local));
+            }
+        }
+        let local_size = self.local_size as usize;
         loop {
-            while live.len() < window {
-                let Some(id) = pending.next() else { break };
-                live.push(Invocation {
-                    id,
-                    block: 0,
-                    at: 0,
-                    values: self.initial.clone(),
-                    vars: vec![Val::Undef; self.vars],
-                    ran: 0,
-                });
+            if runnable.is_empty() {
+                if active.iter().any(Option::is_some) {
+                    return Err("workgroup barrier deadlock".into());
+                }
+                return Ok(stats);
             }
-            if live.is_empty() {
-                return Ok(ran);
-            }
-            let pick = random.below(live.len() as u64) as usize;
+            let pick = random.below(runnable.len() as u64) as usize;
+            let (slot, local) = runnable[pick];
             let burst = 1 + random.below(16);
             for _ in 0..burst {
-                let invocation = &mut live[pick];
-                let done = machine
-                    .step(invocation)
-                    .map_err(|error| format!("invocation {}: {error}", invocation.id))?;
-                ran += 1;
-                if done {
-                    live.swap_remove(pick);
-                    break;
+                let group = active[slot].as_mut().expect("runnable group is active");
+                let step = {
+                    let invocation = &mut group.invocations[local];
+                    machine
+                        .step(invocation, &mut group.shared, &mut group.shared_uses)
+                        .map_err(|error| format!("invocation {}: {error}", invocation.id))?
+                };
+                machine.stats.instructions += 1;
+                match step {
+                    Step::Continue => {}
+                    Step::Return => {
+                        group.done += 1;
+                        runnable.swap_remove(pick);
+                        if group.done + group.waiting == local_size {
+                            if group.waiting > 0 {
+                                return Err(
+                                    "workgroup barrier deadlock: invocation returned before barrier"
+                                        .into(),
+                                );
+                            }
+                            if let Some(next_id) = pending.next() {
+                                active[slot] = Some(spawn(next_id));
+                                for l in 0..local_size {
+                                    runnable.push((slot, l));
+                                }
+                            } else {
+                                active[slot] = None;
+                            }
+                        }
+                        break;
+                    }
+                    Step::Barrier(pos) => {
+                        if let Some(expected) = group.barrier_pos {
+                            if expected != pos {
+                                return Err("divergent workgroup barrier".into());
+                            }
+                        } else {
+                            group.barrier_pos = Some(pos);
+                        }
+                        group.waiting += 1;
+                        runnable.swap_remove(pick);
+                        if group.done + group.waiting == local_size {
+                            if group.done > 0 {
+                                return Err(
+                                    "workgroup barrier deadlock: invocation returned before barrier"
+                                        .into(),
+                                );
+                            }
+                            group.waiting = 0;
+                            group.barrier_pos = None;
+                            for uses in &mut group.shared_uses {
+                                uses.fill(Use::default());
+                            }
+                            machine.stats.workgroup_barriers += 1;
+                            for l in 0..local_size {
+                                runnable.push((slot, l));
+                            }
+                        }
+                        break;
+                    }
                 }
             }
         }
     }
+}
+
+/// A live workgroup's shared memory, per-word race table, and invocations.
+struct ActiveGroup {
+    shared: Vec<Vec<Val>>,
+    shared_uses: Vec<Vec<Use>>,
+    invocations: Vec<Invocation>,
+    done: usize,
+    waiting: usize,
+    barrier_pos: Option<(usize, usize)>,
+}
+
+enum Step {
+    Continue,
+    Return,
+    Barrier((usize, usize)),
 }
 
 /// How the invocations of the current dispatch used one buffer word:
@@ -906,6 +1097,8 @@ fn join(slot: &mut u32, me: u32) {
 /// An invocation's state.
 struct Invocation {
     id: u32,
+    local_id: u32,
+    group_id: u32,
     block: usize,
     at: usize,
     values: Vec<Val>,
@@ -922,6 +1115,7 @@ struct Machine<'a, 'b> {
     push: &'a [u8],
     memory: Vec<&'b mut [u32]>,
     uses: &'a mut Vec<Vec<Use>>,
+    stats: &'a mut DispatchStats,
 }
 
 fn int(value: Val) -> Result<u32, String> {
@@ -1006,8 +1200,26 @@ impl Machine<'_, '_> {
         }
     }
 
+    /// The element `index` of workgroup-shared array `slot`, checked against its length.
+    fn shared_word(shared: &[Vec<Val>], slot: u32, index: u32) -> Result<usize, String> {
+        let length = shared[slot as usize].len();
+        if (index as usize) < length {
+            Ok(index as usize)
+        } else {
+            Err(format!(
+                "word {index} of shared array {slot}, past its {length}"
+            ))
+        }
+    }
+
     /// Loads through `pointer` for invocation `me`.
-    fn load(&mut self, invocation: &Invocation, pointer: Ptr) -> Result<Val, String> {
+    fn load(
+        &mut self,
+        invocation: &Invocation,
+        pointer: Ptr,
+        shared: &[Vec<Val>],
+        shared_uses: &mut [Vec<Use>],
+    ) -> Result<Val, String> {
         let me = invocation.id;
         match pointer {
             Ptr::Var(slot) => match invocation.vars[slot as usize] {
@@ -1015,6 +1227,8 @@ impl Machine<'_, '_> {
                 value => Ok(value),
             },
             Ptr::InvocationId => Ok(Val::UVec3([me, 0, 0])),
+            Ptr::LocalId => Ok(Val::UVec3([invocation.local_id, 0, 0])),
+            Ptr::WorkgroupId => Ok(Val::UVec3([invocation.group_id, 0, 0])),
             Ptr::PushWord(offset) => {
                 let at = offset as usize;
                 let bytes = self
@@ -1034,7 +1248,23 @@ impl Machine<'_, '_> {
                 }
                 Ok(Val::Int(self.memory[slot as usize][at]))
             }
-            Ptr::PushBlock | Ptr::Block(_) => Err("a load of a whole block".into()),
+            Ptr::SharedElement(slot, index) => {
+                let at = Self::shared_word(shared, slot, index)?;
+                let used = &mut shared_uses[slot as usize][at];
+                if other(used.writer, me) || other(used.atomic, me) {
+                    return Err(format!("a race on word {at} of shared array {slot}"));
+                }
+                join(&mut used.reader, me);
+                match shared[slot as usize][at] {
+                    Val::Undef => Err(format!(
+                        "shared array {slot} word {at} read before it is written"
+                    )),
+                    value => Ok(value),
+                }
+            }
+            Ptr::PushBlock | Ptr::Block(_) | Ptr::SharedArray(_) => {
+                Err("a load of a whole block".into())
+            }
         }
     }
 
@@ -1044,6 +1274,8 @@ impl Machine<'_, '_> {
         invocation: &mut Invocation,
         pointer: Ptr,
         value: Val,
+        shared: &mut [Vec<Val>],
+        shared_uses: &mut [Vec<Use>],
     ) -> Result<(), String> {
         if value == Val::Undef {
             return Err("a store of an undefined value".into());
@@ -1067,17 +1299,34 @@ impl Machine<'_, '_> {
                 self.memory[slot as usize][at] = int(value)?;
                 Ok(())
             }
+            Ptr::SharedElement(slot, index) => {
+                let at = Self::shared_word(shared, slot, index)?;
+                let me = invocation.id;
+                let used = &mut shared_uses[slot as usize][at];
+                if other(used.writer, me) || other(used.reader, me) || other(used.atomic, me) {
+                    return Err(format!("a race on word {at} of shared array {slot}"));
+                }
+                join(&mut used.writer, me);
+                shared[slot as usize][at] = Val::Int(int(value)?);
+                Ok(())
+            }
             _ => Err(format!("a store through {pointer:?}")),
         }
     }
 
-    /// Runs `invocation`'s next instruction; whether it returned. O(1),
-    /// or O(k) for an access chain or call of k operands.
-    fn step(&mut self, invocation: &mut Invocation) -> Result<bool, String> {
+    /// Runs `invocation`'s next instruction. O(1), or O(k) for an access chain
+    /// or call of k operands.
+    fn step(
+        &mut self,
+        invocation: &mut Invocation,
+        shared: &mut [Vec<Val>],
+        shared_uses: &mut [Vec<Use>],
+    ) -> Result<Step, String> {
         invocation.ran += 1;
         if invocation.ran > MAX_STEPS {
             return Err("more instructions than the step limit".into());
         }
+        let pos = (invocation.block, invocation.at);
         let inst = self.module.blocks[invocation.block]
             .get(invocation.at)
             .ok_or("a block without a terminator")?;
@@ -1097,12 +1346,12 @@ impl Machine<'_, '_> {
         let (result, value) = match inst {
             Inst::Load { result, pointer: p } => {
                 let target = pointer(invocation, *p)?;
-                (*result, self.load(invocation, target)?)
+                (*result, self.load(invocation, target, shared, shared_uses)?)
             }
             Inst::Store { pointer: p, value } => {
                 let (target, value) = (pointer(invocation, *p)?, get(invocation, *value)?);
-                self.store(invocation, target, value)?;
-                return Ok(false);
+                self.store(invocation, target, value, shared, shared_uses)?;
+                return Ok(Step::Continue);
             }
             Inst::Chain {
                 result,
@@ -1122,6 +1371,7 @@ impl Machine<'_, '_> {
                             .ok_or("a push-constant member past the block")?,
                     ),
                     (Ptr::Block(slot), &[0, index]) => Ptr::Element(slot, index),
+                    (Ptr::SharedArray(slot), &[index]) => Ptr::SharedElement(slot, index),
                     (base, _) => return Err(format!("an access chain into {base:?}")),
                 };
                 (*result, Val::Ptr(target))
@@ -1182,36 +1432,78 @@ impl Machine<'_, '_> {
             }
             Inst::Atomic {
                 adds,
+                workgroup_scope,
                 result,
                 pointer: p,
                 value,
             } => {
-                let Ptr::Element(slot, index) = pointer(invocation, *p)? else {
-                    return Err("an atomic operation outside a buffer".into());
-                };
                 let given = int(get(invocation, *value)?)?;
-                let at = self.word(slot, index)?;
-                if !self.module.buffers[slot as usize].writable {
-                    return Err(format!("an atomic operation on read-only buffer {slot}"));
-                }
                 let me = invocation.id;
-                let used = &mut self.uses[slot as usize][at];
-                if other(used.writer, me) || other(used.reader, me) {
-                    return Err(format!("a race on word {at} of buffer {slot}"));
-                }
-                join(&mut used.atomic, me);
-                let word = &mut self.memory[slot as usize][at];
-                let old = *word;
-                *word = if *adds {
-                    old.wrapping_add(given)
-                } else {
-                    given
+                let old = match pointer(invocation, *p)? {
+                    Ptr::Element(slot, index) => {
+                        if *workgroup_scope {
+                            return Err("a workgroup-scoped atomic on a storage buffer".into());
+                        }
+                        let at = self.word(slot, index)?;
+                        if !self.module.buffers[slot as usize].writable {
+                            return Err(format!("an atomic operation on read-only buffer {slot}"));
+                        }
+                        let used = &mut self.uses[slot as usize][at];
+                        if other(used.writer, me) || other(used.reader, me) {
+                            return Err(format!("a race on word {at} of buffer {slot}"));
+                        }
+                        join(&mut used.atomic, me);
+                        self.stats.global_atomics += 1;
+                        if at == 0 {
+                            self.stats.global_hot_atomics += 1;
+                        }
+                        let word = &mut self.memory[slot as usize][at];
+                        let old = *word;
+                        *word = if *adds {
+                            old.wrapping_add(given)
+                        } else {
+                            given
+                        };
+                        old
+                    }
+                    Ptr::SharedElement(slot, index) => {
+                        if !*workgroup_scope {
+                            return Err("a device-scoped atomic on workgroup-shared memory".into());
+                        }
+                        let at = Self::shared_word(shared, slot, index)?;
+                        let used = &mut shared_uses[slot as usize][at];
+                        if other(used.writer, me) || other(used.reader, me) {
+                            return Err(format!("a race on word {at} of shared array {slot}"));
+                        }
+                        join(&mut used.atomic, me);
+                        self.stats.workgroup_atomics += 1;
+                        let cell = &mut shared[slot as usize][at];
+                        let old = match *cell {
+                            Val::Int(bits) => bits,
+                            Val::Undef => {
+                                return Err(format!(
+                                    "atomic on uninitialised shared array {slot} word {at}"
+                                ));
+                            }
+                            other => {
+                                return Err(format!("{other:?} where an integer belongs"));
+                            }
+                        };
+                        *cell = Val::Int(if *adds {
+                            old.wrapping_add(given)
+                        } else {
+                            given
+                        });
+                        old
+                    }
+                    _ => return Err("an atomic operation outside a buffer or shared array".into()),
                 };
                 (*result, Val::Int(old))
             }
+            Inst::WorkgroupBarrier => return Ok(Step::Barrier(pos)),
             Inst::Branch(target) => {
                 (invocation.block, invocation.at) = (*target, 0);
-                return Ok(false);
+                return Ok(Step::Continue);
             }
             Inst::BranchIf {
                 condition,
@@ -1221,11 +1513,11 @@ impl Machine<'_, '_> {
                 let taken = boolean(get(invocation, *condition)?)?;
                 invocation.block = if taken { *then } else { *otherwise };
                 invocation.at = 0;
-                return Ok(false);
+                return Ok(Step::Continue);
             }
-            Inst::Return => return Ok(true),
+            Inst::Return => return Ok(Step::Return),
         };
         invocation.values[result as usize] = value;
-        Ok(false)
+        Ok(Step::Continue)
     }
 }

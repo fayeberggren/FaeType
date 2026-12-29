@@ -294,8 +294,8 @@ fn the_echo_kernel_copies_words_and_push_constants() {
     assert_eq!(echo.interpreted(), echo.expected);
 }
 
-/// Step 2: one small batch, two rings that lie over one another and a square, so that
-/// each kernel has something to do.
+/// Step 2: one small batch with both small LDS-privatised jobs and a larger
+/// overlapping job so that all four kernels have something to do.
 fn draws_one_small_batch(kernels: &Kernels) {
     let mut case = Case::default();
     let corners = [[2.3, 1.1], [12.9, 3.4], [10.2, 13.8], [1.7, 9.5]];
@@ -304,7 +304,13 @@ fn draws_one_small_batch(kernels: &Kernels) {
     case.view(&two, two.pixels());
     let one = shape(&square([0.4, 0.0], 8.0), FillRule::NonZero);
     case.view(&one, one.pixels());
+    // Large overlapping pair (> 16 KiB LDS) exercises Accumulate, Resolve, and Settle.
+    let big = corners.map(|[x, y]| [x * 5.0, y * 5.0]);
+    let big_moved = moved.map(|[x, y]| [x * 5.0, y * 5.0]);
+    let global_two = many(&[(&big, 1), (&big_moved, 1)], FillRule::NonZero);
+    case.view(&global_two, global_two.pixels());
     let sequence = &case.batch.sequences[0];
+    assert!(!sequence.locals.is_empty());
     assert!(!sequence.pixels.is_empty());
     kernels.check(&case, &mut Random(2));
     eprintln!("device small batch: matched");
@@ -313,12 +319,18 @@ fn draws_one_small_batch(kernels: &Kernels) {
 /// The kernels' pipelines on a device.
 struct Kernels<'a> {
     gpu: &'a Gpu,
-    pipelines: [ComputePipeline<'a>; 3],
+    pipelines: [ComputePipeline<'a>; 4],
 }
 
 impl<'a> Kernels<'a> {
     fn new(gpu: &'a Gpu) -> Kernels<'a> {
-        let pipelines = [Kernel::Accumulate, Kernel::Resolve, Kernel::Settle].map(|kernel| {
+        let pipelines = [
+            Kernel::Accumulate,
+            Kernel::Resolve,
+            Kernel::Settle,
+            Kernel::Local,
+        ]
+        .map(|kernel| {
             let words = kernel.spirv();
             valid(&format!("{kernel:?}"), &words);
             gpu.pipeline(&words)
@@ -358,10 +370,17 @@ impl<'a> Kernels<'a> {
             let plan = plan(sequence, tables);
             let used = sequence.words();
             buffers.run(self.gpu, |commands, buffers| {
-                commands.fill(&buffers.scratch, plan.clear);
-                clear_to_kernels(commands);
-                for (i, (_, dispatches)) in plan.kernels.into_iter().enumerate() {
-                    if i > 0 {
+                if plan.clear > 0 {
+                    commands.fill(&buffers.scratch, plan.clear);
+                    clear_to_kernels(commands);
+                }
+                let mut ran_global = false;
+                for (i, (kernel, dispatches)) in plan.kernels.into_iter().enumerate() {
+                    let mut dispatches = dispatches.short().peekable();
+                    if dispatches.peek().is_none() {
+                        continue;
+                    }
+                    if ran_global && kernel != Kernel::Local {
                         commands.barrier(
                             PIPELINE_STAGE_2_COMPUTE_SHADER,
                             ACCESS_2_SHADER_STORAGE_WRITE,
@@ -369,8 +388,11 @@ impl<'a> Kernels<'a> {
                             STORAGE,
                         );
                     }
-                    for Dispatch { push, groups } in dispatches.short() {
+                    for Dispatch { push, groups } in dispatches {
                         commands.dispatch(&self.pipelines[i], &push.bytes(), groups);
+                    }
+                    if kernel != Kernel::Local {
+                        ran_global = true;
                     }
                 }
                 copy_out(commands, buffers, 4 * used);

@@ -1,8 +1,12 @@
-//! The GPU's part of drawing: figures, or strips of them, as jobs that three
-//! kernels fill bit for bit as the CPU does. The first adds what every piece
-//! changes, with atomic adds, and lists what touches each pixel where parts may
-//! lie over one another; the second sums the rows; the third settles the pixels
-//! that no sum tells. The arithmetic is that of `step()` and of `cells`, run on
+//! The GPU's part of drawing: figures, or strips of them, as jobs that four
+//! kernels fill bit for bit as the CPU does. Large jobs run through three
+//! global-scratch kernels: [`Kernel::Accumulate`] adds what every piece changes
+//! and lists what touches each pixel where parts may lie over one another (with
+//! workgroup-batched touch-counter reservation), [`Kernel::Resolve`] sums the
+//! rows, and [`Kernel::Settle`] settles the pixels that no sum tells. Small
+//! jobs whose working set fits in 16 KiB of workgroup-shared memory run in one
+//! single-pass [`Kernel::Local`] dispatch with zero global atomics and no
+//! global cell clear. The arithmetic is that of `step()` and of `cells`, run on
 //! a kernel's values: 32-bit whole numbers only, using unsigned division
 //! (`OpUDiv`) with non-zero divisors and never `OpSDiv` or `OpSRem`. Integers
 //! add up to the same in any order, and what settles a pixel asks for none
@@ -10,17 +14,18 @@
 //!
 //! | Part | Layout |
 //! |---|---|
-//! | Workgroup | [`WORKGROUP`] × 1 × 1 invocations, of which those from `count` on do nothing. From word `first` on lie entries of two words, each for a few invocations next to each other: in [`Kernel::Accumulate`] for 8 pieces, in the others for 16 rows or 64 pixels |
+//! | Workgroup | [`WORKGROUP`] × 1 × 1 invocations, of which those from `count` on do nothing. From word `first` on lie entries of two words for [`Kernel::Accumulate`] (8 pieces), [`Kernel::Resolve`] (16 rows), and [`Kernel::Settle`] (64 pixels), or three words for [`Kernel::Local`] (one workgroup per small job) |
 //! | [`INPUT_BINDING`] | Read-only storage buffer of `u32`: the words that [`RasterBatch::words`] lays out |
-//! | [`SCRATCH_BINDING`] | Read-write storage buffer of `i32`, [`SCRATCH`] bytes: `cells` words that are cleared to 0 before the first kernel, then the light, a quarter as many words of four pixels each, then the touches |
+//! | [`SCRATCH_BINDING`] | Read-write storage buffer of `i32`, [`SCRATCH`] bytes: `cells` words cleared to 0 before the global kernels (0 when a sequence has only local jobs), then global touches, then each job's packed light (four pixels per word) |
 //! | Push constants | [`Push`], [`PUSH_BYTES`] bytes at offset 0 |
 //!
 //! [`plan`] gives what a caller records for a sequence of a batch, and
 //! [`RasterBatch::coverage`] where each job's light lies then, for the copies into the
 //! pages. Nothing past Vulkan 1.2, which SPIR-V 1.5 takes, is asked of the device: 32-bit
-//! atomic additions and exchanges on storage buffers are core. They take `Device` scope,
-//! so a device that enables `vulkanMemoryModel` must enable
-//! `vulkanMemoryModelDeviceScope` too (VUID-RuntimeSpirv-vulkanMemoryModel-06265).
+//! atomic additions and exchanges on storage buffers and 16 KiB of workgroup-shared memory
+//! are core. Global atomics take `Device` scope, so a device that enables
+//! `vulkanMemoryModel` must enable `vulkanMemoryModelDeviceScope` too
+//! (VUID-RuntimeSpirv-vulkanMemoryModel-06265).
 
 use super::cells::{
     self, Bits, DEEP, FEW, Heights, PLANES, ROWS, Rows, SURE, half, height as cell_height, rounded,
@@ -36,7 +41,7 @@ use super::strips::{Strip, TILE, Tiling};
 use super::{Figure, ONE, Shape, at_level};
 use crate::atlas::MAX_ENTRY;
 use crate::raster::{FillRule, Raster, SCRATCH};
-use crate::shader::{self, Access, Bool, Buffer, Builder, I32, Shader, U32, Var, select};
+use crate::shader::{self, Access, Bool, Buffer, Builder, I32, Shader, Shared, U32, Var, select};
 use crate::simd;
 use std::ops::Range;
 
@@ -78,18 +83,26 @@ const MAX_JOBS: usize = 1 << 24;
 /// to settle; and how it fills, 1 for even-odd.
 const FIGURE_WORDS: u32 = 9;
 
-/// A job's words: its first cell; its width and height; its left and top; twice the
-/// winding left of it, and one more if that is without what its own pieces change
-/// there; and its figure.
-const JOB_WORDS: u32 = 7;
+/// A job's words: its first global cell; its light word offset in the scratch;
+/// its width and height; its left and top; twice the winding left of it, and
+/// one more if that is without what its own pieces change there; and its figure.
+const JOB_WORDS: u32 = 8;
 
 /// The words of an entry: a job, and the first of its rows or pixels; or a job × 2⁸
 /// and a bit for each piece that it has of a block, and the block.
 const ENTRY_WORDS: u32 = 2;
 type Entry = [u32; ENTRY_WORDS as usize];
+/// The words of a local-job entry: its job index, the start word of its block uses
+/// in the input buffer, and how many block-use entries it has.
+const LOCAL_ENTRY_WORDS: u32 = 3;
+type LocalEntry = [u32; LOCAL_ENTRY_WORDS as usize];
 /// The rows and the pixels of an entry, powers of two.
 const ROWS_EACH: u32 = 16;
 const PIXELS_EACH: u32 = 64;
+
+/// Workgroup-shared `i32` words in [`Kernel::Local`]: 16 KiB, the minimum
+/// `maxComputeSharedMemorySize` Vulkan guarantees on every device.
+const LDS_WORDS: u32 = 4_096;
 
 /// The words of a touch: the one before it on its pixel, counted from 1; the first
 /// word of the piece; and the row or column of the step.
@@ -111,7 +124,7 @@ pub struct Push {
     pub jobs: u32,
     pub figures: u32,
     pub blocks: u32,
-    /// The words that are cleared, after which the light begins.
+    /// The words that are cleared, after which global touches begin.
     pub cells: u32,
 }
 
@@ -146,6 +159,8 @@ pub enum Kernel {
     Resolve,
     /// Settles the pixels that no sum tells.
     Settle,
+    /// Fills small jobs in a single pass using workgroup-shared memory.
+    Local,
 }
 
 impl Kernel {
@@ -155,6 +170,7 @@ impl Kernel {
             Kernel::Accumulate => accumulate(),
             Kernel::Resolve => resolve(),
             Kernel::Settle => settle(),
+            Kernel::Local => local(),
         };
         shader.expect("the kernels build").spirv()
     }
@@ -196,11 +212,14 @@ impl Iterator for Dispatches {
 /// What a caller records for a sequence, in this order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
-    /// The bytes of the scratch, from its first, that are cleared to 0.
+    /// The bytes of the scratch, from its first, that are cleared to 0; 0 when
+    /// no job in the sequence uses global accumulation cells, in which case the
+    /// caller skips the clear.
     pub clear: u64,
-    /// Each kernel's dispatches, which wait for all before them. The last has none
-    /// where nothing is to be settled.
-    pub kernels: [(Kernel, Dispatches); 3],
+    /// Each kernel's dispatches. [`Kernel::Resolve`] and [`Kernel::Settle`]
+    /// wait for the global passes before them; [`Kernel::Local`] writes only to
+    /// its own disjoint output words and needs no barrier against the others.
+    pub kernels: [(Kernel, Dispatches); 4],
 }
 
 /// Where a job's light lies in the scratch: from byte `offset` on, a multiple of 4,
@@ -217,20 +236,28 @@ pub struct Coverage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sequence {
     pub jobs: Range<u32>,
-    /// Entries of blocks, of rows, and of pixels to settle.
+    /// Entries of global block uses, rows, pixels to settle, and local jobs.
     uses: Range<u32>,
     rows: Range<u32>,
     pixels: Range<u32>,
-    /// The words to clear, and the most touches.
+    locals: Range<u32>,
+    /// Global cleared words, global touch bound, and packed light words.
     cells: u32,
     touches: u32,
+    light_words: u32,
 }
 
 impl Sequence {
+    /// Word offset in the scratch where packed light begins. O(1).
+    fn light_base(&self) -> u32 {
+        self.cells + TOUCH_WORDS * self.touches
+    }
+
     /// The words of the scratch that it takes. O(1).
     fn words(&self) -> u64 {
-        let cells = u64::from(self.cells);
-        cells + cells / 4 + u64::from(TOUCH_WORDS) * u64::from(self.touches)
+        u64::from(self.cells)
+            + u64::from(TOUCH_WORDS) * u64::from(self.touches)
+            + u64::from(self.light_words)
     }
 }
 
@@ -242,6 +269,7 @@ pub struct Tables {
     uses: u32,
     rows: u32,
     pixels: u32,
+    locals: u32,
     blocks: u32,
 }
 
@@ -254,6 +282,8 @@ pub struct RasterBatch {
     uses: Vec<Entry>,
     rows: Vec<Entry>,
     pixels: Vec<Entry>,
+    locals: Vec<LocalEntry>,
+    local_uses: Vec<Entry>,
     blocks: Vec<Block>,
     pub sequences: Vec<Sequence>,
 }
@@ -283,13 +313,43 @@ fn touches(block: &Block, some: u32, of: [i32; 4], most: [u32; 2]) -> u32 {
     bits(some).map(one).sum()
 }
 
-/// The words of the scratch that jobs take of so many cells and touches, if it holds
-/// them. O(1).
-fn room(cells: u64, touches: u64) -> Option<u64> {
+/// The words of the scratch that jobs take of so many global cells, packed
+/// light words, and global touches, if it holds them. O(1).
+fn room(cells: u64, light_words: u64, touches: u64) -> Option<u64> {
     let touch_words = u64::from(TOUCH_WORDS).checked_mul(touches)?;
-    let words = cells.checked_add(cells / 4)?.checked_add(touch_words)?;
-    let overhead = u64::from(COUNTER_WORDS) + u64::from(COUNTER_WORDS) / 4;
+    let words = cells.checked_add(light_words)?.checked_add(touch_words)?;
+    let overhead = if cells > 0 {
+        u64::from(COUNTER_WORDS)
+    } else {
+        0
+    };
     (words <= SCRATCH / 4 - overhead).then_some(words)
+}
+
+/// Whether a non-empty view of `width` × `height` with at most `most` touches
+/// fits inside [`LDS_WORDS`] for single-pass [`Kernel::Local`]. Uses an odd LDS
+/// row stride (`stride + 1`) whenever it fits to eliminate 32-bank conflicts.
+/// O(1).
+fn lds_fits(width: u32, height: u32, settles: bool, most: u64) -> bool {
+    let stride = u64::from(width).next_multiple_of(4);
+    let h = u64::from(height);
+    let limit = u64::from(LDS_WORDS);
+    let lds_stride = if (stride + 1).checked_mul(h).is_some_and(|p| p <= limit) {
+        stride + 1
+    } else {
+        stride
+    };
+    let Some(lds_pixels) = lds_stride.checked_mul(h) else {
+        return false;
+    };
+    if !settles {
+        return lds_pixels <= limit;
+    }
+    lds_pixels
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(1))
+        .and_then(|v| v.checked_add(u64::from(TOUCH_WORDS).checked_mul(most)?))
+        .is_some_and(|needed| needed <= limit)
 }
 
 /// The width of the views that [`Figure::suits_gpu`] answers for, in pixels.
@@ -326,7 +386,8 @@ impl Figure {
             height: rows,
             ..self.raster
         };
-        let suits = |touches| room(2 * pixels_of(&area), touches).is_some();
+        let px = pixels_of(&area);
+        let suits = |touches| room(2 * px, px / 4, touches).is_some();
         // A piece passes no more than 66 rows or columns, unless it is straight.
         let [left, top, right, bottom] = crossing;
         let most = [
@@ -391,6 +452,8 @@ impl RasterBatch {
         self.uses.clear();
         self.rows.clear();
         self.pixels.clear();
+        self.locals.clear();
+        self.local_uses.clear();
         self.blocks.clear();
         self.sequences.clear();
     }
@@ -404,7 +467,7 @@ impl RasterBatch {
     /// 4 bytes each. O(1).
     pub fn fits(width: u32, height: u32) -> bool {
         let cells = u64::from(width).next_multiple_of(4) * u64::from(height);
-        room(cells, 0).is_some()
+        room(cells, cells / 4, 0).is_some()
     }
 
     /// Adds the job of filling `figure`, an image of its raster's size, and gives
@@ -417,26 +480,33 @@ impl RasterBatch {
     /// What `add` adds and gives, or nothing of it if it gives nothing. O(1) but for
     /// `add`.
     fn all_or_none(&mut self, add: impl FnOnce(&mut Self) -> Option<usize>) -> Option<usize> {
-        let entries = [&self.uses, &self.rows, &self.pixels].map(Vec::len);
+        let entries = [&self.uses, &self.rows, &self.pixels, &self.local_uses].map(Vec::len);
         let others = [
             self.jobs.len(),
             self.figures.len(),
+            self.locals.len(),
             self.blocks.len(),
             self.sequences.len(),
         ];
         let last = self.sequences.last().cloned();
         let first = add(self);
         if first.is_none() {
-            for (table, len) in [&mut self.uses, &mut self.rows, &mut self.pixels]
-                .into_iter()
-                .zip(entries)
+            for (table, len) in [
+                &mut self.uses,
+                &mut self.rows,
+                &mut self.pixels,
+                &mut self.local_uses,
+            ]
+            .into_iter()
+            .zip(entries)
             {
                 table.truncate(len);
             }
             self.jobs.truncate(others[0]);
             self.figures.truncate(others[1]);
-            self.blocks.truncate(others[2]);
-            self.sequences.truncate(others[3]);
+            self.locals.truncate(others[2]);
+            self.blocks.truncate(others[3]);
+            self.sequences.truncate(others[4]);
             if let (Some(held), Some(last)) = (self.sequences.last_mut(), last) {
                 *held = last;
             }
@@ -444,7 +514,10 @@ impl RasterBatch {
         first
     }
 
-    /// [`RasterBatch::push`] of a view of a shape. O(p + h) for p pieces and h rows.
+    /// [`RasterBatch::push`] of a view of a shape. Small jobs whose working set
+    /// fits in [`LDS_WORDS`] route to single-pass [`Kernel::Local`]; larger or
+    /// touch-heavy jobs route to the global three-kernel pipeline. O(p + h) for
+    /// p pieces and h rows.
     pub(super) fn push_view(&mut self, shape: &Shape, area: Raster) -> Option<usize> {
         if self.jobs.len() >= MAX_JOBS {
             return None;
@@ -457,21 +530,31 @@ impl RasterBatch {
         };
         let settles = holds(crossing);
         let words = pixels_of(&area);
+        let light_words = words / 4;
+        let may_local = !empty && lds_fits(area.width, area.height, settles, 0);
         let cells = if settles {
             words.checked_mul(2)?
         } else {
             words
         };
-        room(cells, 0)?;
+        if !may_local {
+            room(cells, light_words, 0)?;
+        }
 
-        let (first_use, first_block) = (self.uses.len(), self.blocks.len());
+        let (first_use, first_local_use, first_block) =
+            (self.uses.len(), self.local_uses.len(), self.blocks.len());
         let job = (self.jobs.len() as u32) << 8;
         let mut most = 0u64;
         if !empty {
+            let target = if may_local {
+                &mut self.local_uses
+            } else {
+                &mut self.uses
+            };
             at_level!(simd::Kernel::chosen(), l => {
                 let place = shape.place(l);
                 let count = place.len();
-                self.uses.reserve(count);
+                target.reserve(count);
                 self.blocks.reserve(count);
                 for at in 0..count {
                     let Some(placed) = place.eight(at, false) else {
@@ -490,13 +573,21 @@ impl RasterBatch {
                                 [u32::MAX; 2],
                             )));
                         }
-                        self.uses.push([job | u32::from(some), self.blocks.len() as u32]);
+                        target.push([job | u32::from(some), self.blocks.len() as u32]);
                         self.blocks.push(b);
                     }
                 }
             });
         }
-        let Some(total) = room(cells, most) else {
+        if may_local && lds_fits(area.width, area.height, settles, most) {
+            self.hold(shape.bounds, crossing, shape.rule == FillRule::EvenOdd);
+            return Some(self.append_local(first_local_use, area, 1));
+        }
+        if may_local {
+            // Too many overlapping touches for LDS: move entries to the global path.
+            self.uses.extend(self.local_uses.drain(first_local_use..));
+        }
+        let Some(total) = room(cells, light_words, most) else {
             self.uses.truncate(first_use);
             self.blocks.truncate(first_block);
             return None;
@@ -530,7 +621,7 @@ impl RasterBatch {
             } else {
                 row_cells
             };
-            room(cells, 0)?;
+            room(cells, row_cells / 4, 0)?;
         }
         let blocks = self.blocks.len() as u32;
         self.all_or_none(|all| {
@@ -575,7 +666,7 @@ impl RasterBatch {
                 } else {
                     (words, 0)
                 };
-                let total = room(cells, most)?;
+                let total = room(cells, words / 4, most)?;
                 // Left of all tiles nothing else tells what a piece changes.
                 let left = |strip: &Strip| {
                     strip
@@ -596,9 +687,57 @@ impl RasterBatch {
         self.figures.push([a, b, c, d, e, f, g, h, even_odd.into()]);
     }
 
-    /// Appends `jobs` of the last figure, already known to fit the scratch in `total`
-    /// words with `most` touches, to the last sequence or a new one. O(j + h) for j
-    /// jobs and h rows, and pixels to settle / 64.
+    /// Appends one single-pass LDS-privatised local job of the last figure. O(1).
+    #[inline(always)]
+    fn append_local(&mut self, first_local_use: usize, area: Raster, left: i32) -> usize {
+        let index = self.jobs.len() as u32;
+        let light_words = (pixels_of(&area) / 4) as u32;
+        let last = self.sequences.last();
+        if last.is_none_or(|last| 4 * (last.words() + u64::from(light_words)) > SCRATCH) {
+            let from = |at: usize| at as u32..at as u32;
+            self.sequences.push(Sequence {
+                jobs: index..index,
+                uses: from(self.uses.len()),
+                rows: from(self.rows.len()),
+                pixels: from(self.pixels.len()),
+                locals: from(self.locals.len()),
+                cells: 0,
+                touches: 0,
+                light_words: 0,
+            });
+        }
+        let sequence = self.sequences.last_mut().expect("a sequence");
+        let figure = self.figures.len() as u32 - 1;
+        let light_rel = sequence.light_words;
+        let Raster {
+            x,
+            y,
+            width,
+            height,
+        } = area;
+        self.jobs.push([
+            0,
+            light_rel,
+            width,
+            height,
+            x as u32,
+            y as u32,
+            left as u32,
+            figure,
+        ]);
+        let use_count = (self.local_uses.len() - first_local_use) as u32;
+        self.locals
+            .push([index, first_local_use as u32 * ENTRY_WORDS, use_count]);
+        sequence.light_words += light_words;
+        sequence.jobs.end = self.jobs.len() as u32;
+        sequence.locals.end = self.locals.len() as u32;
+        index as usize
+    }
+
+    /// Appends global `jobs` of the last figure, already known to fit the scratch in
+    /// `total` words (excluding the global counter header) with `most` touches, to
+    /// the last sequence or a new one. O(j + h) for j jobs and h rows, and pixels to
+    /// settle / 64.
     #[inline(always)]
     fn append_jobs(
         &mut self,
@@ -609,21 +748,35 @@ impl RasterBatch {
         jobs: impl Iterator<Item = (Raster, i32)>,
     ) -> usize {
         let index = self.jobs.len() as u32;
-        let last = self.sequences.last();
-        if last.is_none_or(|last| 4 * (last.words() + total) > SCRATCH) {
+        let needs_counter = total > 0;
+        let fits_last = self.sequences.last().is_some_and(|last| {
+            let header = if last.cells == 0 && needs_counter {
+                u64::from(COUNTER_WORDS)
+            } else {
+                0
+            };
+            4 * (last.words() + header + total) <= SCRATCH
+        });
+        if !fits_last {
             let from = |at: usize| at as u32..at as u32;
             self.sequences.push(Sequence {
                 jobs: index..index,
                 uses: from(first),
                 rows: from(self.rows.len()),
                 pixels: from(self.pixels.len()),
-                cells: COUNTER_WORDS,
+                locals: from(self.locals.len()),
+                cells: if needs_counter { COUNTER_WORDS } else { 0 },
                 touches: 0,
+                light_words: 0,
             });
         }
         let sequence = self.sequences.last_mut().expect("a sequence");
-        let (mut at, figure, settles) = (
+        if sequence.cells == 0 && needs_counter {
+            sequence.cells = COUNTER_WORDS;
+        }
+        let (mut at, mut light_rel, figure, settles) = (
             sequence.cells,
+            sequence.light_words,
             self.figures.len() as u32 - 1,
             holds(crossing),
         );
@@ -637,8 +790,16 @@ impl RasterBatch {
                     height,
                 },
             ) = (self.jobs.len() as u32, area);
-            self.jobs
-                .push([at, width, height, x as u32, y as u32, left as u32, figure]);
+            self.jobs.push([
+                at,
+                light_rel,
+                width,
+                height,
+                x as u32,
+                y as u32,
+                left as u32,
+                figure,
+            ]);
             if width == 0 || height == 0 {
                 continue;
             }
@@ -650,6 +811,7 @@ impl RasterBatch {
             }
             let pixels = pixels_of(&area) as u32;
             at += pixels;
+            light_rel += pixels / 4;
             if settles {
                 at += pixels;
                 let [left, top, right, bottom] = clipped(crossing, sides(&area));
@@ -664,6 +826,7 @@ impl RasterBatch {
         }
         sequence.cells = at;
         sequence.touches += most as u32;
+        sequence.light_words = light_rel;
         sequence.jobs.end = self.jobs.len() as u32;
         sequence.uses.end = self.uses.len() as u32;
         sequence.rows.end = self.rows.len() as u32;
@@ -675,29 +838,52 @@ impl RasterBatch {
     /// starts there. O(w) for w words.
     pub fn words(&self, out: &mut Vec<u32>) -> Tables {
         let blocks = self.blocks.as_flattened().as_flattened();
-        let [uses, rows, pixels] =
-            [&self.uses, &self.rows, &self.pixels].map(|table| table.as_flattened());
-        let tables = [
-            self.jobs.as_flattened(),
-            self.figures.as_flattened(),
-            uses,
-            rows,
-            pixels,
-            blocks,
-        ];
-        out.reserve(tables.iter().map(|table| table.len()).sum());
-        let [jobs, figures, uses, rows, pixels, blocks] = tables.map(|table| {
-            let at = out.len() as u32;
-            out.extend_from_slice(table);
-            at
-        });
+        let [uses, rows, pixels, local_uses] =
+            [&self.uses, &self.rows, &self.pixels, &self.local_uses]
+                .map(|table| table.as_flattened());
+        let total = self.jobs.len() * JOB_WORDS as usize
+            + self.figures.len() * FIGURE_WORDS as usize
+            + uses.len()
+            + rows.len()
+            + pixels.len()
+            + local_uses.len()
+            + self.locals.len() * LOCAL_ENTRY_WORDS as usize
+            + blocks.len();
+        out.reserve(total);
+        // Resolve each job's light word offset against its sequence's final light base.
+        let jobs = out.len() as u32;
+        for sequence in &self.sequences {
+            let light_base = sequence.light_base();
+            for index in sequence.jobs.clone() {
+                let mut job = self.jobs[index as usize];
+                job[1] += light_base;
+                out.extend_from_slice(&job);
+            }
+        }
+        let figures = out.len() as u32;
+        out.extend_from_slice(self.figures.as_flattened());
+        let uses_at = out.len() as u32;
+        out.extend_from_slice(uses);
+        let rows_at = out.len() as u32;
+        out.extend_from_slice(rows);
+        let pixels_at = out.len() as u32;
+        out.extend_from_slice(pixels);
+        let local_uses_at = out.len() as u32;
+        out.extend_from_slice(local_uses);
+        let locals_at = out.len() as u32;
+        for &[job, rel_start, count] in &self.locals {
+            out.extend_from_slice(&[job, local_uses_at + rel_start, count]);
+        }
+        let blocks_at = out.len() as u32;
+        out.extend_from_slice(blocks);
         Tables {
             jobs,
             figures,
-            uses,
-            rows,
-            pixels,
-            blocks,
+            uses: uses_at,
+            rows: rows_at,
+            pixels: pixels_at,
+            locals: locals_at,
+            blocks: blocks_at,
         }
     }
 
@@ -708,9 +894,9 @@ impl RasterBatch {
     ///
     /// When there is no such job.
     pub fn coverage(&self, sequence: &Sequence, index: usize) -> Option<Coverage> {
-        let [cells, width, height, ..] = self.jobs[index];
+        let [_, light_rel, width, height, ..] = self.jobs[index];
         (width > 0 && height > 0).then(|| Coverage {
-            offset: 4 * u64::from(sequence.cells) + u64::from(cells),
+            offset: 4 * (u64::from(sequence.light_base()) + u64::from(light_rel)),
             row_length: width.next_multiple_of(4),
             width,
             height,
@@ -721,31 +907,40 @@ impl RasterBatch {
 /// The plan of `sequence`, of a batch whose words the input buffer holds with its
 /// tables at `tables`. O(1).
 pub fn plan(sequence: &Sequence, tables: Tables) -> Plan {
-    let dispatches = |table: u32, of: &Range<u32>, each: u32| Dispatches {
+    let dispatches = |table: u32, of: &Range<u32>, each: u32, entry_words: u32| Dispatches {
         next: Push {
-            first: table + of.start * ENTRY_WORDS,
+            first: table + of.start * entry_words,
             count: (of.end - of.start) * each,
             jobs: tables.jobs,
             figures: tables.figures,
             blocks: tables.blocks,
             cells: sequence.cells,
         },
-        words: ENTRY_WORDS * (WORKGROUP / each),
+        words: entry_words * (WORKGROUP / each),
     };
     Plan {
         clear: 4 * u64::from(sequence.cells),
         kernels: [
             (
                 Kernel::Accumulate,
-                dispatches(tables.uses, &sequence.uses, 8),
+                dispatches(tables.uses, &sequence.uses, 8, ENTRY_WORDS),
             ),
             (
                 Kernel::Resolve,
-                dispatches(tables.rows, &sequence.rows, ROWS_EACH),
+                dispatches(tables.rows, &sequence.rows, ROWS_EACH, ENTRY_WORDS),
             ),
             (
                 Kernel::Settle,
-                dispatches(tables.pixels, &sequence.pixels, PIXELS_EACH),
+                dispatches(tables.pixels, &sequence.pixels, PIXELS_EACH, ENTRY_WORDS),
+            ),
+            (
+                Kernel::Local,
+                dispatches(
+                    tables.locals,
+                    &sequence.locals,
+                    WORKGROUP,
+                    LOCAL_ENTRY_WORDS,
+                ),
             ),
         ],
     }
@@ -849,189 +1044,321 @@ impl Interface {
             );
         });
     }
+}
 
-    /// The word of a touch, counted from 1.
-    fn touch(&self, number: I32) -> U32 {
-        self.cells + (self.cells >> 2u32) + (number - 1).to_u32_bits() * TOUCH_WORDS
+/// Memory backing accumulation cells and touch lists: global scratch or
+/// workgroup-shared memory.
+#[derive(Clone, Copy)]
+enum Mem<'a> {
+    Global(&'a Buffer<i32>),
+    Local(Shared<i32>),
+}
+
+impl Mem<'_> {
+    fn load(self, index: U32) -> I32 {
+        match self {
+            Mem::Global(buf) => buf.load(index),
+            Mem::Local(lds) => lds.load(index),
+        }
+    }
+
+    fn store(self, index: U32, value: I32) {
+        match self {
+            Mem::Global(buf) => buf.store(index, value),
+            Mem::Local(lds) => lds.store(index, value),
+        }
+    }
+
+    fn atomic_add(self, index: U32, value: I32) -> I32 {
+        match self {
+            Mem::Global(buf) => buf.atomic_add(index, value),
+            Mem::Local(lds) => lds.atomic_add(index, value),
+        }
+    }
+
+    fn atomic_exchange(self, index: U32, value: I32) -> I32 {
+        match self {
+            Mem::Global(buf) => buf.atomic_exchange(index, value),
+            Mem::Local(lds) => lds.atomic_exchange(index, value),
+        }
     }
 }
 
+/// Steps one piece along its main axis, accumulating coverage deltas into `mem`
+/// and recording pixel touches when `marks` holds. O(r) for r rows or columns
+/// passed by the piece.
+#[allow(clippy::too_many_arguments)]
+fn accumulate_piece(
+    b: &mut Builder,
+    mem: Mem<'_>,
+    cells: I32,
+    width: I32,
+    height: I32,
+    left: I32,
+    top: I32,
+    stride: I32,
+    known: Bool,
+    bounds: [I32; 2],
+    first: U32,
+    piece: &[I32; 8],
+    flat: Bool,
+    level: Bool,
+    marks: Bool,
+    crossing: [I32; 4],
+    heads_base: I32,
+    touch_base: U32,
+    alloc_touch: impl Fn(&mut Builder) -> I32,
+) {
+    let [c_left, c_top, c_right, c_bottom] = crossing;
+    // A steep piece's rows outside the job would change nothing.
+    let (start, end) = (piece[0] >> 10, (piece[1] + (ONE - 1)) >> 10);
+    let held = I32::max(start, select(flat, left, top));
+    let line = b.var(select(flat & !level & !known, start, held));
+    let limit = b.var(I32::min(end, select(flat, left + width, top + height)));
+    // A level line only records touches inside the crossing box.
+    b.if_then(level, |_| {
+        let level_row = piece[2] >> 10;
+        let hits = marks & level_row.ge(c_top) & level_row.lt(c_bottom);
+        line.set(I32::max(start, c_left));
+        limit.set(select(hits, I32::min(end, c_right), start));
+    });
+    let end = limit.get();
+    b.loop_(|b| {
+        let at = line.get();
+        b.break_if(at.ge(end));
+        let s = step(piece, at, bounds);
+        b.if_(
+            flat,
+            |b| {
+                b.if_then(!level, |b| {
+                    let col0 = I32::max(at - left, 0);
+                    let col1 = I32::max(at + 1 - left, 0);
+                    let in0 = col0.lt(width);
+                    let in1 = col1.lt(width);
+                    let add_row = |b: &mut Builder, row: I32, [begun, rest]: [I32; 2]| {
+                        let r = row - top;
+                        b.if_then(r.ge(0) & r.lt(height), |b| {
+                            let row_base = cells + r * stride;
+                            b.if_then(in0 & !begun.eq(0), |_| {
+                                let _ = mem.atomic_add((row_base + col0).to_u32_bits(), begun);
+                            });
+                            b.if_then(in1 & !rest.eq(0), |_| {
+                                let _ = mem.atomic_add((row_base + col1).to_u32_bits(), rest);
+                            });
+                        });
+                    };
+                    let all = s.flat();
+                    b.if_(
+                        s.over.gt(0),
+                        |b| {
+                            let second = s.flat_second();
+                            add_row(b, s.first, [all[0] - second[0], all[1] - second[1]]);
+                            b.if_(
+                                s.over.gt(ONE),
+                                |b| {
+                                    let third = s.flat_third();
+                                    add_row(
+                                        b,
+                                        s.first + 1,
+                                        [second[0] - third[0], second[1] - third[1]],
+                                    );
+                                    add_row(b, s.first + 2, third);
+                                },
+                                |b| {
+                                    add_row(b, s.first + 1, second);
+                                },
+                            );
+                        },
+                        |b| {
+                            add_row(b, s.first, all);
+                        },
+                    );
+                });
+            },
+            |b| {
+                // `at` is already clamped to `[top, top + height)`.
+                let row_base = cells + (at - top) * stride;
+                for (i, change) in s.steep().into_iter().enumerate() {
+                    let col = I32::max(s.first + i as i32 - left, 0);
+                    b.if_then(col.lt(width) & !change.eq(0), |_| {
+                        let _ = mem.atomic_add((row_base + col).to_u32_bits(), change);
+                    });
+                }
+            },
+        );
+        b.if_then(marks, |b| {
+            let (row0, col0) = (select(flat, s.first, at), select(flat, at, s.first));
+            let down = select(flat, I32::lit(1), I32::lit(0));
+            let aside = select(flat, I32::lit(0), I32::lit(1));
+            let record = |b: &mut Builder, row: I32, column: I32| {
+                let inside =
+                    row.ge(c_top) & row.lt(c_bottom) & column.ge(c_left) & column.lt(c_right);
+                b.if_then(inside, |b| {
+                    let cell = (row - top) * stride + column - left;
+                    let number = alloc_touch(b);
+                    let last = (heads_base + cell).to_u32_bits();
+                    let before = mem.atomic_exchange(last, number);
+                    let touch = touch_base + (number - 1).to_u32_bits() * TOUCH_WORDS;
+                    mem.store(touch, before);
+                    mem.store(touch + 1u32, first.to_i32_bits());
+                    mem.store(touch + 2u32, at);
+                });
+            };
+            record(b, row0, col0);
+            b.if_then(s.over.gt(0), |b| {
+                record(b, row0 + down, col0 + aside);
+                b.if_then(s.over.gt(ONE), |b| {
+                    record(b, row0 + (down << 1), col0 + (aside << 1));
+                });
+            });
+        });
+        line.set(at + 1);
+    });
+}
+
 /// Adds what each piece changes in its job's pixels, a line after another, and
-/// lists those it touches that may have to be settled. What lies left of the job
-/// counts in its first column, unless that is known, and what lies above, below, or
-/// right of it nowhere. An invocation takes O(r) for the r rows of its job that a
-/// steep piece passes, or the columns that a flat one does, at most 65, or that a
-/// level line does in its job.
+/// lists those it touches that may have to be settled, batching touch-slot
+/// reservations once per workgroup to eliminate per-pixel global `scratch[0]`
+/// contention. An invocation takes O(r) for the r rows or columns passed by its
+/// piece.
 fn accumulate() -> Result<Shader, shader::Error> {
     shader::build("edges_accumulate", WORKGROUP, |b| {
         let own = Interface::of(b);
-        own.entry(b, 8, |b, [some, block], lane| {
-            b.if_then(((some >> lane) & 1u32).eq(1), |b| {
+        // 2-word workgroup scratch: [0] total touches needed, [1] global base.
+        let wg = b.shared::<i32>(2);
+        let id = b.invocation_x();
+        let tid = b.local_x();
+        b.if_then(tid.eq(0u32), |_| wg.store(U32::lit(0), I32::lit(0)));
+
+        let need = b.var(I32::lit(0));
+        let some_var = b.var(U32::lit(0));
+        let block_var = b.var(U32::lit(0));
+        let notes_var = b.var(I32::lit(0));
+        let active = b.var(U32::lit(0).eq(1u32));
+        let lane = id & 7u32;
+        b.if_then(id.lt(own.count), |b| {
+            let at = own.first + (id >> 3u32) * ENTRY_WORDS;
+            let some = own.input.load(at);
+            let hit = ((some >> lane) & 1u32).eq(1);
+            b.if_then(hit, |b| {
+                let block = own.input.load(at + 1u32);
                 let first = own.blocks + block * BLOCK_WORDS + lane;
                 let notes = own.word(first + 64u32);
-                let flat = (notes & FLAT).eq(FLAT);
-                let level = (notes & LEVEL).eq(LEVEL);
-                let piece = own.piece_words(first);
-                // A level line on a border between rows touches neither.
-                let across = (piece[2] & (ONE - 1)).gt(0);
-                let wants_marks = notes.gt(7) & (!level | across);
-                b.if_then(!level | wants_marks, |b| {
-                    let job_at = own.job_at(some >> 8u32);
-                    let [cells, width, height, left, top, before, figure] =
-                        std::array::from_fn(|i| own.word(job_at + i as u32));
-                    let stride = (width + 3) & -4;
-                    let known = (before & 1).eq(0);
-                    let fig = own.figure_at(figure);
-                    let axis = select(flat, U32::lit(1), U32::lit(0));
-                    let bounds = [
-                        own.word(fig + axis) << 10,
-                        own.word(fig + axis + 2u32) << 10,
-                    ];
-
-                    // Load crossing bounds and job pixel count only when this piece may mark.
-                    let marks = b.var(wants_marks);
-                    let [c_left, c_top, c_right, c_bottom, pixels] = vars(b, [I32::lit(0); 5]);
-                    b.if_then(wants_marks, |_| {
+                some_var.set(some);
+                block_var.set(block);
+                notes_var.set(notes);
+                active.set(hit);
+                b.if_then(notes.gt(7), |b| {
+                    let flat = (notes & FLAT).eq(FLAT);
+                    let level = (notes & LEVEL).eq(LEVEL);
+                    let p0 = own.word(first);
+                    let p1 = own.word(first + 8u32);
+                    let p2 = own.word(first + 16u32);
+                    let across = (p2 & (ONE - 1)).gt(0);
+                    b.if_then(!level | across, |b| {
+                        let job_at = own.job_at(some >> 8u32);
+                        let width = own.word(job_at + 2u32);
+                        let height = own.word(job_at + 3u32);
+                        let left = own.word(job_at + 4u32);
+                        let top = own.word(job_at + 5u32);
+                        let fig = own.figure_at(own.word(job_at + 7u32));
                         let cl = I32::max(own.word(fig + 4u32), left);
                         let ct = I32::max(own.word(fig + 5u32), top);
                         let cr = I32::min(own.word(fig + 6u32), left + width);
                         let cb = I32::min(own.word(fig + 7u32), top + height);
-                        c_left.set(cl);
-                        c_top.set(ct);
-                        c_right.set(cr);
-                        c_bottom.set(cb);
-                        pixels.set(stride * height);
-                        marks.set(cl.lt(cr) & ct.lt(cb));
-                    });
-
-                    // A steep piece's rows outside the job would change nothing.
-                    let (start, end) = (piece[0] >> 10, (piece[1] + (ONE - 1)) >> 10);
-                    let held = I32::max(start, select(flat, left, top));
-                    let line = b.var(select(flat & !level & !known, start, held));
-                    let limit = b.var(I32::min(end, select(flat, left + width, top + height)));
-                    // A level line only records touches inside the crossing box.
-                    b.if_then(level, |_| {
-                        let level_row = piece[2] >> 10;
-                        let hits =
-                            marks.get() & level_row.ge(c_top.get()) & level_row.lt(c_bottom.get());
-                        line.set(I32::max(start, c_left.get()));
-                        limit.set(select(hits, I32::min(end, c_right.get()), start));
-                    });
-                    let end = limit.get();
-                    b.loop_(|b| {
-                        let at = line.get();
-                        b.break_if(at.ge(end));
-                        let s = step(&piece, at, bounds);
-                        b.if_(
-                            flat,
-                            |b| {
-                                b.if_then(!level, |b| {
-                                    let col0 = I32::max(at - left, 0);
-                                    let col1 = I32::max(at + 1 - left, 0);
-                                    let in0 = col0.lt(width);
-                                    let in1 = col1.lt(width);
-                                    let add_row =
-                                        |b: &mut Builder, row: I32, [begun, rest]: [I32; 2]| {
-                                            let r = row - top;
-                                            b.if_then(r.ge(0) & r.lt(height), |b| {
-                                                let row_base = cells + r * stride;
-                                                b.if_then(in0 & !begun.eq(0), |_| {
-                                                    let _ = own.scratch.atomic_add(
-                                                        (row_base + col0).to_u32_bits(),
-                                                        begun,
-                                                    );
-                                                });
-                                                b.if_then(in1 & !rest.eq(0), |_| {
-                                                    let _ = own.scratch.atomic_add(
-                                                        (row_base + col1).to_u32_bits(),
-                                                        rest,
-                                                    );
-                                                });
-                                            });
-                                        };
-                                    let all = s.flat();
-                                    b.if_(
-                                        s.over.gt(0),
-                                        |b| {
-                                            let second = s.flat_second();
-                                            add_row(
-                                                b,
-                                                s.first,
-                                                [all[0] - second[0], all[1] - second[1]],
-                                            );
-                                            b.if_(
-                                                s.over.gt(ONE),
-                                                |b| {
-                                                    let third = s.flat_third();
-                                                    add_row(
-                                                        b,
-                                                        s.first + 1,
-                                                        [
-                                                            second[0] - third[0],
-                                                            second[1] - third[1],
-                                                        ],
-                                                    );
-                                                    add_row(b, s.first + 2, third);
-                                                },
-                                                |b| {
-                                                    add_row(b, s.first + 1, second);
-                                                },
-                                            );
-                                        },
-                                        |b| {
-                                            add_row(b, s.first, all);
-                                        },
-                                    );
-                                });
-                            },
-                            |b| {
-                                // `at` is already clamped to `[top, top + height)`.
-                                let row_base = cells + (at - top) * stride;
-                                for (i, change) in s.steep().into_iter().enumerate() {
-                                    let col = I32::max(s.first + i as i32 - left, 0);
-                                    b.if_then(col.lt(width) & !change.eq(0), |_| {
-                                        let _ = own
-                                            .scratch
-                                            .atomic_add((row_base + col).to_u32_bits(), change);
-                                    });
-                                }
-                            },
-                        );
-                        b.if_then(marks.get(), |b| {
-                            let (row0, col0) =
-                                (select(flat, s.first, at), select(flat, at, s.first));
-                            let (cl, ct, cr, cb) =
-                                (c_left.get(), c_top.get(), c_right.get(), c_bottom.get());
-                            let job_pixels = pixels.get();
-                            let down = select(flat, I32::lit(1), I32::lit(0));
-                            let aside = select(flat, I32::lit(0), I32::lit(1));
-                            let record = |b: &mut Builder, row: I32, column: I32| {
-                                let inside =
-                                    row.ge(ct) & row.lt(cb) & column.ge(cl) & column.lt(cr);
-                                b.if_then(inside, |_| {
-                                    let cell = cells + (row - top) * stride + column - left;
-                                    let number =
-                                        own.scratch.atomic_add(U32::lit(0), I32::lit(1)) + 1;
-                                    let last = (cell + job_pixels).to_u32_bits();
-                                    let before = own.scratch.atomic_exchange(last, number);
-                                    let touch = own.touch(number);
-                                    own.scratch.store(touch, before);
-                                    own.scratch.store(touch + 1u32, first.to_i32_bits());
-                                    own.scratch.store(touch + 2u32, at);
-                                });
-                            };
-                            record(b, row0, col0);
-                            b.if_then(s.over.gt(0), |b| {
-                                record(b, row0 + down, col0 + aside);
-                                b.if_then(s.over.gt(ONE), |b| {
-                                    record(b, row0 + (down << 1), col0 + (aside << 1));
-                                });
-                            });
+                        b.if_then(cl.lt(cr) & ct.lt(cb), |_| {
+                            let start = p0 >> 10;
+                            let end = (p1 + (ONE - 1)) >> 10;
+                            let m_start = I32::max(start, select(flat, cl, ct));
+                            let m_end = I32::min(end, select(flat, cr, cb));
+                            let lines = I32::max(m_end - m_start, 0);
+                            let level_row = p2 >> 10;
+                            let level_hit = !level | (level_row.ge(ct) & level_row.lt(cb));
+                            let per_step =
+                                select((notes & STRAIGHT).eq(STRAIGHT), I32::lit(1), I32::lit(3));
+                            need.set(select(level_hit, lines * per_step, I32::lit(0)));
                         });
-                        line.set(at + 1);
                     });
                 });
-            })
+            });
+        });
+
+        // Uniform workgroup-batched reservation from global `scratch[0]`.
+        b.workgroup_barrier();
+        let local_off = b.var(I32::lit(0));
+        b.if_then(need.get().gt(0), |_| {
+            local_off.set(wg.atomic_add(U32::lit(0), need.get()));
+        });
+        b.workgroup_barrier();
+        b.if_then(tid.eq(0u32), |b| {
+            let total = wg.load(U32::lit(0));
+            b.if_then(total.gt(0), |_| {
+                let base = own.scratch.atomic_add(U32::lit(0), total);
+                wg.store(U32::lit(1), base);
+            });
+        });
+        b.workgroup_barrier();
+
+        let next_touch = b.var(I32::lit(0));
+        b.if_then(need.get().gt(0), |_| {
+            next_touch.set(wg.load(U32::lit(1)) + local_off.get() + 1);
+        });
+
+        b.if_then(active.get(), |b| {
+            let some = some_var.get();
+            let block = block_var.get();
+            let first = own.blocks + block * BLOCK_WORDS + lane;
+            let notes = notes_var.get();
+            let flat = (notes & FLAT).eq(FLAT);
+            let level = (notes & LEVEL).eq(LEVEL);
+            let piece = own.piece_words(first);
+            let marks = need.get().gt(0);
+            b.if_then(!level | marks, |b| {
+                let job_at = own.job_at(some >> 8u32);
+                let [cells, _light, width, height, left, top, before, figure] =
+                    std::array::from_fn(|i| own.word(job_at + i as u32));
+                let stride = (width + 3) & -4;
+                let known = (before & 1).eq(0);
+                let fig = own.figure_at(figure);
+                let axis = select(flat, U32::lit(1), U32::lit(0));
+                let bounds = [
+                    own.word(fig + axis) << 10,
+                    own.word(fig + axis + 2u32) << 10,
+                ];
+                let [c_left, c_top, c_right, c_bottom, heads_base] = vars(b, [I32::lit(0); 5]);
+                b.if_then(marks, |_| {
+                    c_left.set(I32::max(own.word(fig + 4u32), left));
+                    c_top.set(I32::max(own.word(fig + 5u32), top));
+                    c_right.set(I32::min(own.word(fig + 6u32), left + width));
+                    c_bottom.set(I32::min(own.word(fig + 7u32), top + height));
+                    heads_base.set(cells + stride * height);
+                });
+                accumulate_piece(
+                    b,
+                    Mem::Global(&own.scratch),
+                    cells,
+                    width,
+                    height,
+                    left,
+                    top,
+                    stride,
+                    known,
+                    bounds,
+                    first,
+                    &piece,
+                    flat,
+                    level,
+                    marks,
+                    [c_left.get(), c_top.get(), c_right.get(), c_bottom.get()],
+                    heads_base.get(),
+                    own.cells,
+                    |_| {
+                        let number = next_touch.get();
+                        next_touch.set(number + 1);
+                        number
+                    },
+                );
+            });
         });
     })
 }
@@ -1059,13 +1386,14 @@ fn resolve() -> Result<Shader, shader::Error> {
         own.entry(b, ROWS_EACH, |b, [job, first], lane| {
             let row = (first + lane).to_i32_bits();
             let job_at = own.job_at(job);
-            let height = own.word(job_at + 2u32);
+            let height = own.word(job_at + 3u32);
             b.if_then(row.lt(height), |b| {
                 let cells = own.word(job_at);
-                let width = own.word(job_at + 1u32);
-                let top = own.word(job_at + 4u32);
-                let winding = own.word(job_at + 5u32) >> 1;
-                let fig = own.figure_at(own.word(job_at + 6u32));
+                let light_word = own.input.load(job_at + 1u32);
+                let width = own.word(job_at + 2u32);
+                let top = own.word(job_at + 5u32);
+                let winding = own.word(job_at + 6u32) >> 1;
+                let fig = own.figure_at(own.word(job_at + 7u32));
                 let even_odd = own.word(fig + 8u32).eq(1);
                 let row_y = top + row;
                 let row_settles = row_y.ge(own.word(fig + 5u32))
@@ -1073,7 +1401,7 @@ fn resolve() -> Result<Shader, shader::Error> {
                     & own.word(fig + 4u32).lt(own.word(fig + 6u32));
                 let stride = (width + 3) & -4;
                 let from = cells + row * stride;
-                let out_base = own.cells + (from >> 2).to_u32_bits();
+                let out_base = light_word + ((row * stride) >> 2).to_u32_bits();
                 let full_words = width & -4;
                 let sum = b.var(winding << 10);
                 let x = b.var(I32::lit(0));
@@ -1134,6 +1462,56 @@ fn vars<const N: usize>(b: &mut Builder, values: [I32; N]) -> [Var<I32>; N] {
     values.map(|value| b.var(value))
 }
 
+/// Walks `touched` in `mem` (with touch nodes starting at `touch_base`) and, if
+/// non-adjacent parts touch the pixel, settles it and passes its light to `done`.
+/// O(t) for the pixel's t touches.
+#[allow(clippy::too_many_arguments)]
+fn settle_touched(
+    b: &mut Builder,
+    own: &Interface,
+    mem: Mem<'_>,
+    touch_base: U32,
+    bounds: [I32; 4],
+    even_odd: Bool,
+    at: [I32; 2],
+    sum: I32,
+    touched: I32,
+    done: impl FnOnce(&mut Builder, I32),
+) {
+    let [next, least, most, count] =
+        vars(b, [touched, I32::lit(i32::MAX), I32::lit(0), I32::lit(0)]);
+    b.loop_(|b| {
+        let cur = next.get();
+        b.break_if(cur.eq(0));
+        let touch = touch_base + (cur - 1).to_u32_bits() * TOUCH_WORDS;
+        let part = own.word(mem.load(touch + 1u32).to_u32_bits() + 64u32) >> 3;
+        least.set(least.get().min(part));
+        most.set(most.get().max(part));
+        count.set(count.get() + 1);
+        next.set(mem.load(touch));
+    });
+    let apart = (most.get() - least.get()).gt(1) | most.get().gt(MOST - 1);
+    b.if_then(apart, |b| {
+        let px = Pixel {
+            bounds,
+            even_odd,
+            at,
+            sum,
+            touched,
+            count: count.get(),
+            touch_base,
+        };
+        let sure = sum.abs().to_u32_bits().lt((SURE * ONE + 1) as u32) | even_odd;
+        let light = b.var(I32::lit(0));
+        b.if_(
+            count.get().gt(FEW) | !sure,
+            |b| light.set(deep(b, own, mem, &px)),
+            |b| light.set(mixed(b, own, mem, &px)),
+        );
+        done(b, light.get());
+    });
+}
+
 /// Settles each pixel that is touched by parts which may lie over one another:
 /// those whose numbers are more than one apart, or [`MOST`]. An invocation takes O(t)
 /// for the t touches of its pixel.
@@ -1143,8 +1521,8 @@ fn settle() -> Result<Shader, shader::Error> {
         own.entry(b, PIXELS_EACH, |b, [job, first], lane| {
             let pixel = (first + lane).to_i32_bits();
             let job_at = own.job_at(job);
-            let width = own.word(job_at + 1u32);
-            let height = own.word(job_at + 2u32);
+            let width = own.word(job_at + 2u32);
+            let height = own.word(job_at + 3u32);
             let stride = (width + 3) & -4;
             let pixels = stride * height;
             b.if_then(pixel.lt(pixels), |b| {
@@ -1152,62 +1530,311 @@ fn settle() -> Result<Shader, shader::Error> {
                 let cell = cells + pixel;
                 let touched = own.scratch.load((cell + pixels).to_u32_bits());
                 b.if_then(!touched.eq(0), |b| {
-                    let [next, least, most, count] =
-                        vars(b, [touched, I32::lit(i32::MAX), I32::lit(0), I32::lit(0)]);
-                    b.loop_(|b| {
-                        let cur = next.get();
-                        b.break_if(cur.eq(0));
-                        let touch = own.touch(cur);
-                        let part =
-                            own.word(own.scratch.load(touch + 1u32).to_u32_bits() + 64u32) >> 3;
-                        least.set(least.get().min(part));
-                        most.set(most.get().max(part));
-                        count.set(count.get() + 1);
-                        next.set(own.scratch.load(touch));
-                    });
-                    let apart = (most.get() - least.get()).gt(1) | most.get().gt(MOST - 1);
-                    b.if_then(apart, |b| {
-                        let left = own.word(job_at + 3u32);
-                        let top = own.word(job_at + 4u32);
-                        let fig = own.figure_at(own.word(job_at + 6u32));
-                        let bounds = std::array::from_fn(|i| own.word(fig + i as u32) << 10);
-                        let even_odd = own.word(fig + 8u32).eq(1);
-                        let sum = own.scratch.load(cell.to_u32_bits());
-                        let (u_pixel, u_stride) = (pixel.to_u32_bits(), stride.to_u32_bits());
-                        let row_off = u_pixel / u_stride;
-                        let col_off = u_pixel - row_off * u_stride;
-                        let row = top + row_off.to_i32_bits();
-                        let column = left + col_off.to_i32_bits();
-                        let px = Pixel {
-                            bounds,
-                            even_odd,
-                            at: [row, column],
-                            sum,
-                            touched,
-                            count: count.get(),
-                        };
-                        let sure = sum.abs().to_u32_bits().lt((SURE * ONE + 1) as u32) | even_odd;
-                        let light = b.var(I32::lit(0));
-                        b.if_(
-                            count.get().gt(FEW) | !sure,
-                            |b| light.set(deep(b, &own, &px)),
-                            |b| light.set(mixed(b, &own, &px)),
-                        );
-                        let more = shade(light.get()) - shade(filled(sum, even_odd));
-                        // The other three pixels of the word may be settled as well.
-                        b.if_then(!more.eq(0), |_| {
-                            let word = own.cells + (cell >> 2).to_u32_bits();
-                            let _ = own.scratch.atomic_add(word, more << ((cell & 3) << 3));
-                        });
-                    });
+                    let light_word = own.input.load(job_at + 1u32);
+                    let left = own.word(job_at + 4u32);
+                    let top = own.word(job_at + 5u32);
+                    let fig = own.figure_at(own.word(job_at + 7u32));
+                    let bounds = std::array::from_fn(|i| own.word(fig + i as u32) << 10);
+                    let even_odd = own.word(fig + 8u32).eq(1);
+                    let sum = own.scratch.load(cell.to_u32_bits());
+                    let (u_pixel, u_stride) = (pixel.to_u32_bits(), stride.to_u32_bits());
+                    let row_off = u_pixel / u_stride;
+                    let col_off = u_pixel - row_off * u_stride;
+                    let row = top + row_off.to_i32_bits();
+                    let column = left + col_off.to_i32_bits();
+                    settle_touched(
+                        b,
+                        &own,
+                        Mem::Global(&own.scratch),
+                        own.cells,
+                        bounds,
+                        even_odd,
+                        [row, column],
+                        sum,
+                        touched,
+                        |b, light| {
+                            let more = shade(light) - shade(filled(sum, even_odd));
+                            // The other three pixels of the word may be settled as well.
+                            b.if_then(!more.eq(0), |_| {
+                                let word = light_word + (pixel >> 2).to_u32_bits();
+                                let _ = own.scratch.atomic_add(word, more << ((pixel & 3) << 3));
+                            });
+                        },
+                    );
                 });
             });
         });
     })
 }
 
+/// Fills small jobs end-to-end in a single dispatch using 16 KiB of workgroup-shared
+/// memory (`LDS_WORDS`): zero global atomics, zero global scratch cells, and one
+/// coalesced store per four output pixels. One workgroup owns one job. O(p + w × h + t)
+/// for p piece steps, w × h pixels, and t settled touches across the workgroup.
+fn local() -> Result<Shader, shader::Error> {
+    shader::build("edges_local", WORKGROUP, |b| {
+        let own = Interface::of(b);
+        let lds = b.shared::<i32>(LDS_WORDS);
+        let group = b.workgroup_x();
+        let tid = b.local_x();
+        // Uniform guard: `count` is a multiple of `WORKGROUP`.
+        b.if_then((group * WORKGROUP).lt(own.count), |b| {
+            let entry = own.first + group * LOCAL_ENTRY_WORDS;
+            let job = own.input.load(entry);
+            let uses_base = own.input.load(entry + 1u32);
+            let uses_count = own.input.load(entry + 2u32);
+
+            let job_at = own.job_at(job);
+            let width = own.word(job_at + 2u32);
+            let height = own.word(job_at + 3u32);
+            let figure = own.word(job_at + 7u32);
+            let fig = own.figure_at(figure);
+
+            // Only load crossing bounds when the figure itself has a non-empty crossing box.
+            let fig_cl = own.word(fig + 4u32);
+            let fig_cr = own.word(fig + 6u32);
+            let [c_left_v, c_top_v, c_right_v, c_bottom_v] = vars(b, [I32::lit(0); 4]);
+            let settles_v = b.var(U32::lit(0).eq(1u32));
+            b.if_then(fig_cl.lt(fig_cr), |_| {
+                let left = own.word(job_at + 4u32);
+                let top = own.word(job_at + 5u32);
+                let cl = I32::max(fig_cl, left);
+                let ct = I32::max(own.word(fig + 5u32), top);
+                let cr = I32::min(fig_cr, left + width);
+                let cb = I32::min(own.word(fig + 7u32), top + height);
+                c_left_v.set(cl);
+                c_top_v.set(ct);
+                c_right_v.set(cr);
+                c_bottom_v.set(cb);
+                settles_v.set(cl.lt(cr) & ct.lt(cb));
+            });
+            let settles = settles_v.get();
+
+            let stride = (width + 3) & -4;
+            let lds_stride = select(
+                ((stride + 1) * height).gt(LDS_WORDS as i32),
+                stride,
+                stride + 1,
+            );
+            let lds_pixels = lds_stride * height;
+            let clear_words = select(settles, (lds_pixels << 1) + 1, lds_pixels);
+
+            // Phase 0: zero LDS deltas (and touch heads + local counter if settling).
+            let clear_i = b.var(tid);
+            b.loop_(|b| {
+                let idx = clear_i.get();
+                b.break_if(idx.to_i32_bits().ge(clear_words));
+                lds.store(idx, I32::lit(0));
+                clear_i.set(idx + WORKGROUP);
+            });
+            b.workgroup_barrier();
+
+            // Phase 1: piece-parallel accumulation into LDS (zero global atomics).
+            let counter_idx = (lds_pixels << 1).to_u32_bits();
+            let touch_base = counter_idx + 1u32;
+            let total_slots = uses_count << 3u32;
+            b.if_then(tid.lt(total_slots), |b| {
+                let left = own.word(job_at + 4u32);
+                let top = own.word(job_at + 5u32);
+                let known = (own.word(job_at + 6u32) & 1).eq(0);
+                let crossing = [
+                    c_left_v.get(),
+                    c_top_v.get(),
+                    c_right_v.get(),
+                    c_bottom_v.get(),
+                ];
+                let slot = b.var(tid);
+                b.loop_(|b| {
+                    let cur = slot.get();
+                    b.break_if(!cur.lt(total_slots));
+                    let use_at = uses_base + (cur >> 3u32) * ENTRY_WORDS;
+                    let some = own.input.load(use_at);
+                    let lane = cur & 7u32;
+                    b.if_then(((some >> lane) & 1u32).eq(1), |b| {
+                        let block = own.input.load(use_at + 1u32);
+                        let first = own.blocks + block * BLOCK_WORDS + lane;
+                        let notes = own.word(first + 64u32);
+                        let flat = (notes & FLAT).eq(FLAT);
+                        let level = (notes & LEVEL).eq(LEVEL);
+                        let piece = own.piece_words(first);
+                        let across = (piece[2] & (ONE - 1)).gt(0);
+                        let marks = settles & notes.gt(7) & (!level | across);
+                        b.if_then(!level | marks, |b| {
+                            let axis = select(flat, U32::lit(1), U32::lit(0));
+                            let axis_bounds = [
+                                own.word(fig + axis) << 10,
+                                own.word(fig + axis + 2u32) << 10,
+                            ];
+                            accumulate_piece(
+                                b,
+                                Mem::Local(lds),
+                                I32::lit(0),
+                                width,
+                                height,
+                                left,
+                                top,
+                                lds_stride,
+                                known,
+                                axis_bounds,
+                                first,
+                                &piece,
+                                flat,
+                                level,
+                                marks,
+                                crossing,
+                                lds_pixels,
+                                touch_base,
+                                |_| lds.atomic_add(counter_idx, I32::lit(1)) + 1,
+                            );
+                        });
+                    });
+                    slot.set(cur + WORKGROUP);
+                });
+            });
+            b.workgroup_barrier();
+
+            // Phase 2 & 3: resolve prefix sums from LDS and write final packed light.
+            let row_words = (stride >> 2).to_u32_bits();
+            b.if_(
+                settles,
+                |b| {
+                    // Row-parallel prefix sum stored back into LDS for pixel settling.
+                    b.if_then(tid.to_i32_bits().lt(height), |b| {
+                        let winding = own.word(job_at + 6u32) >> 1;
+                        let row = b.var(tid.to_i32_bits());
+                        b.loop_(|b| {
+                            let r = row.get();
+                            b.break_if(r.ge(height));
+                            let base = r * lds_stride;
+                            let sum = b.var(winding << 10);
+                            let x = b.var(I32::lit(0));
+                            b.loop_(|b| {
+                                let col = x.get();
+                                b.break_if(col.ge(width));
+                                let idx = (base + col).to_u32_bits();
+                                let s = sum.get() + lds.load(idx);
+                                sum.set(s);
+                                lds.store(idx, s);
+                                x.set(col + 1);
+                            });
+                            row.set(r + WORKGROUP as i32);
+                        });
+                    });
+                    // Uniform barrier: `settles` is uniform across the workgroup.
+                    b.workgroup_barrier();
+
+                    // Word-parallel settle + packed store (zero global atomics).
+                    let total_words = row_words * height.to_u32_bits();
+                    b.if_then(tid.lt(total_words), |b| {
+                        let light_word = own.input.load(job_at + 1u32);
+                        let even_odd = own.word(fig + 8u32).eq(1);
+                        let left = own.word(job_at + 4u32);
+                        let top = own.word(job_at + 5u32);
+                        let widx = b.var(tid);
+                        b.loop_(|b| {
+                            let cur = widx.get();
+                            b.break_if(!cur.lt(total_words));
+                            let row_off = cur / row_words;
+                            let word_col = cur - row_off * row_words;
+                            let r = row_off.to_i32_bits();
+                            let col4 = (word_col << 2u32).to_i32_bits();
+                            let row_base = r * lds_stride;
+                            let packed = b.var(I32::lit(0));
+                            let k = b.var(I32::lit(0));
+                            b.loop_(|b| {
+                                let lane = k.get();
+                                let col = col4 + lane;
+                                b.break_if(lane.ge(4) | col.ge(width));
+                                let cell = row_base + col;
+                                let sum = lds.load(cell.to_u32_bits());
+                                let touched = lds.load((lds_pixels + cell).to_u32_bits());
+                                let byte = b.var(shade(filled(sum, even_odd)));
+                                b.if_then(!touched.eq(0), |b| {
+                                    let bounds =
+                                        std::array::from_fn(|i| own.word(fig + i as u32) << 10);
+                                    settle_touched(
+                                        b,
+                                        &own,
+                                        Mem::Local(lds),
+                                        touch_base,
+                                        bounds,
+                                        even_odd,
+                                        [top + r, left + col],
+                                        sum,
+                                        touched,
+                                        |_, light| byte.set(shade(light)),
+                                    );
+                                });
+                                packed.set(packed.get() | (byte.get() << (lane << 3)));
+                                k.set(lane + 1);
+                            });
+                            own.scratch.store(light_word + cur, packed.get());
+                            widx.set(cur + WORKGROUP);
+                        });
+                    });
+                },
+                |b| {
+                    // Clean fast path: row-parallel prefix sum directly to packed output.
+                    b.if_then(tid.to_i32_bits().lt(height), |b| {
+                        let light_word = own.input.load(job_at + 1u32);
+                        let winding = own.word(job_at + 6u32) >> 1;
+                        let even_odd = own.word(fig + 8u32).eq(1);
+                        let full_words = width & -4;
+                        let tail = width & 3;
+                        let row = b.var(tid.to_i32_bits());
+                        b.loop_(|b| {
+                            let r = row.get();
+                            b.break_if(r.ge(height));
+                            let from = r * lds_stride;
+                            let out_base = light_word + r.to_u32_bits() * row_words;
+                            let sum = b.var(winding << 10);
+                            let x = b.var(I32::lit(0));
+                            b.loop_(|b| {
+                                let col = x.get();
+                                b.break_if(col.ge(full_words));
+                                let base = from + col;
+                                let s0 = sum.get() + lds.load(base.to_u32_bits());
+                                let s1 = s0 + lds.load((base + 1).to_u32_bits());
+                                let s2 = s1 + lds.load((base + 2).to_u32_bits());
+                                let s3 = s2 + lds.load((base + 3).to_u32_bits());
+                                sum.set(s3);
+                                let packed = shade(filled(s0, even_odd))
+                                    | (shade(filled(s1, even_odd)) << 8)
+                                    | (shade(filled(s2, even_odd)) << 16)
+                                    | (shade(filled(s3, even_odd)) << 24);
+                                own.scratch
+                                    .store(out_base + (col >> 2).to_u32_bits(), packed);
+                                x.set(col + 4);
+                            });
+                            b.if_then(tail.gt(0), |b| {
+                                let base = from + full_words;
+                                let word = b.var(I32::lit(0));
+                                let k = b.var(I32::lit(0));
+                                b.loop_(|b| {
+                                    let lane = k.get();
+                                    b.break_if(lane.ge(tail));
+                                    let own_sum = sum.get() + lds.load((base + lane).to_u32_bits());
+                                    sum.set(own_sum);
+                                    word.set(
+                                        word.get()
+                                            | (shade(filled(own_sum, even_odd)) << (lane << 3)),
+                                    );
+                                    k.set(lane + 1);
+                                });
+                                own.scratch
+                                    .store(out_base + (full_words >> 2).to_u32_bits(), word.get());
+                            });
+                            row.set(r + WORKGROUP as i32);
+                        });
+                    });
+                },
+            );
+        });
+    })
+}
+
 /// A pixel to settle: its figure's bounds and fill rule, its row and column, its
-/// sum, and the last of its touches and how many they are.
+/// sum, the last of its touches and how many they are, and the touch-list base word.
 struct Pixel {
     bounds: [I32; 4],
     even_odd: Bool,
@@ -1215,6 +1842,7 @@ struct Pixel {
     sum: I32,
     touched: I32,
     count: I32,
+    touch_base: U32,
 }
 
 /// A step that touches a pixel: from which point through which one to which it goes,
@@ -1232,6 +1860,7 @@ impl Pixel {
         &self,
         b: &mut Builder,
         own: &Interface,
+        mem: Mem<'_>,
         need_own: bool,
         act: impl Fn(&mut Builder, Touched),
     ) {
@@ -1240,14 +1869,14 @@ impl Pixel {
         b.loop_(|b| {
             let cur = next.get();
             b.break_if(cur.eq(0));
-            let touch = own.touch(cur);
-            next.set(own.scratch.load(touch));
-            let piece_at = own.scratch.load(touch + 1u32).to_u32_bits();
+            let touch = self.touch_base + (cur - 1).to_u32_bits() * TOUCH_WORDS;
+            next.set(mem.load(touch));
+            let piece_at = mem.load(touch + 1u32).to_u32_bits();
             let flat = (own.word(piece_at + 64u32) & FLAT).eq(FLAT);
             let piece = own.piece_words(piece_at);
             let s = step(
                 &piece,
-                own.scratch.load(touch + 2u32),
+                mem.load(touch + 2u32),
                 [select(flat, top, left), select(flat, bottom, right)],
             );
             let n = select(flat, self.at[0], self.at[1]) - s.first;
@@ -1453,13 +2082,13 @@ fn empty<const BITS: usize>(
 
 /// The light of a pixel of few touches and windings, as `Marks::light` has it on the
 /// CPU. O(t) for its t touches.
-fn mixed(b: &mut Builder, own: &Interface, pixel: &Pixel) -> I32 {
+fn mixed(b: &mut Builder, own: &Interface, mem: Mem<'_>, pixel: &Pixel) -> I32 {
     // One lane of each row.
     let heights: [Heights<I32>; ROWS] =
         std::array::from_fn(|row| Heights::from(row, |v| I32::lit(v[0])));
     let rows: [Kept<PLANES>; ROWS] = std::array::from_fn(|_| Kept::none(b));
     let ends = Ends::of(b, pixel);
-    pixel.each(b, own, true, |b, touched| {
+    pixel.each(b, own, mem, true, |b, touched| {
         ends.add(b, &touched);
         let sides = touched.sides();
         let side_idx = b.var(I32::lit(0));
@@ -1531,9 +2160,9 @@ fn mixed(b: &mut Builder, own: &Interface, pixel: &Pixel) -> I32 {
 
 /// The same of any number of touches and windings, one row after another. O(t) for
 /// its t touches.
-fn deep(b: &mut Builder, own: &Interface, pixel: &Pixel) -> I32 {
+fn deep(b: &mut Builder, own: &Interface, mem: Mem<'_>, pixel: &Pixel) -> I32 {
     let ends = Ends::of(b, pixel);
-    pixel.each(b, own, true, |b, touched| ends.add(b, &touched));
+    pixel.each(b, own, mem, true, |b, touched| ends.add(b, &touched));
     let zero = I32::lit(0);
     let least = ends.least();
     let sides: [I32; ROWS + 1] = std::array::from_fn(|i| ends.side(i));
@@ -1543,7 +2172,7 @@ fn deep(b: &mut Builder, own: &Interface, pixel: &Pixel) -> I32 {
         b.break_if(at.ge(ROWS as i32));
         let heights = Heights::of(at);
         let rows = Kept::<DEEP>::none(b);
-        pixel.each(b, own, false, |b, touched| {
+        pixel.each(b, own, mem, false, |b, touched| {
             let mut left = rows.left.get();
             for (y, less) in touched.sides() {
                 let mut now = Rows::<I32, DEEP> {

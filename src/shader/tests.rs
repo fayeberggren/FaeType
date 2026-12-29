@@ -460,3 +460,113 @@ fn adds_atomically_in_any_order_and_finds_races() {
         assert!(error.contains("race"), "{error}");
     }
 }
+
+#[test]
+fn emits_and_interprets_workgroup_shared_memory_and_barriers() {
+    let reducer = build("reduce", 8, |b| {
+        let [count] = b.push_constants();
+        let input = b.storage::<u32>(0, 0, Access::Read);
+        let output = b.storage::<i32>(0, 1, Access::ReadWrite);
+        let lds = b.shared::<i32>(8);
+        let local = b.local_x();
+        let group = b.workgroup_x();
+        let global = b.invocation_x();
+        lds.store(local, I32::lit(0));
+        b.workgroup_barrier();
+        b.if_then(global.lt(count), |_| {
+            let val = input.load(global).to_i32_bits();
+            let _ = lds.atomic_add(local & 3u32, val);
+        });
+        b.workgroup_barrier();
+        b.if_then(local.eq(0u32), |_| {
+            let sum = lds.load(U32::lit(0))
+                + lds.load(U32::lit(1))
+                + lds.load(U32::lit(2))
+                + lds.load(U32::lit(3));
+            let old = lds.atomic_exchange(U32::lit(4), sum);
+            output.store(group, sum + old);
+        });
+    })
+    .unwrap();
+    let words = reducer.spirv();
+    validates("reduce", &words);
+    assert_eq!(words, reducer.spirv());
+
+    let mut input: Vec<u32> = (1..=20).collect();
+    let mut output = [0u32; 3];
+    let module = interpret::Module::parse(&words).unwrap();
+    for seed in 1..6 {
+        output.fill(0);
+        let stats = module
+            .dispatch_stats(
+                3,
+                &20u32.to_ne_bytes(),
+                &mut [(0, 0, &mut input[..]), (0, 1, &mut output[..])],
+                &mut interpret::Random(seed),
+            )
+            .unwrap();
+        assert_eq!(stats.global_atomics, 0);
+        assert_eq!(stats.workgroup_atomics, 20 + 3);
+        assert_eq!(stats.workgroup_barriers, 6);
+        assert_eq!(
+            output.map(|w| w as i32),
+            [(1..=8).sum(), (9..=16).sum(), (17..=20).sum()]
+        );
+    }
+
+    // Zero-length shared array is rejected.
+    let empty = build("empty_shared", 4, |b| {
+        let _ = b.shared::<i32>(0);
+    });
+    assert_eq!(fails(empty), ErrorKind::EmptyShared);
+
+    // Uninitialised shared read fails.
+    let uninit = build("uninit_shared", 4, |b| {
+        let out = b.storage::<i32>(0, 1, Access::ReadWrite);
+        let lds = b.shared::<i32>(4);
+        let local = b.local_x();
+        out.store(local, lds.load(local));
+    })
+    .unwrap();
+    let mut out = [0; 4];
+    let err = interpret(&uninit, 4, &mut [], &mut out, 1).unwrap_err();
+    assert!(err.contains("before it is written"), "{err}");
+
+    // Missing barrier between shared write and peer read is caught as a race.
+    let racy = build("racy_shared", 4, |b| {
+        let out = b.storage::<i32>(0, 1, Access::ReadWrite);
+        let lds: Shared<i32> = b.shared(4);
+        let local = b.local_x();
+        lds.store(local, I32::lit(0));
+        b.workgroup_barrier();
+        lds.store(local, local.to_i32_bits());
+        out.store(local, lds.load((local + 1u32) & 3u32));
+    })
+    .unwrap();
+    let err = interpret(&racy, 4, &mut [], &mut out, 1).unwrap_err();
+    assert!(err.contains("race"), "{err}");
+
+    // Divergent barrier deadlocks and is caught.
+    let deadlock = build("deadlock_shared", 4, |b| {
+        let local = b.local_x();
+        b.if_then(local.lt(2u32), |b| {
+            b.workgroup_barrier();
+        });
+    })
+    .unwrap();
+    let err = interpret(&deadlock, 4, &mut [], &mut out, 1).unwrap_err();
+    assert!(err.contains("deadlock"), "{err}");
+
+    // Divergent barrier targets (two distinct barriers in opposite branches) are caught.
+    let divergent = build("divergent_shared", 4, |b| {
+        let local = b.local_x();
+        b.if_(
+            local.lt(2u32),
+            |b| b.workgroup_barrier(),
+            |b| b.workgroup_barrier(),
+        );
+    })
+    .unwrap();
+    let err = interpret(&divergent, 4, &mut [], &mut out, 1).unwrap_err();
+    assert!(err.contains("divergent"), "{err}");
+}

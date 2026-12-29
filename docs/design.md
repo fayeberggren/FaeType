@@ -2533,49 +2533,52 @@ to a limit than the test data's:
 
 ### GPU executor
 
-The GPU executor is two compute kernels, accumulate and resolve, as SPIR-V 1.5
-modules (Vulkan's shader format), with their buffer bindings, workgroup sizes,
-and dispatch counts. FæType's own kernel builder (`shader`) writes them from
-Rust, and `raster::gpu::Kernel::spirv` gives each. FæType does not depend on
-Vulkan. The caller creates the pipelines and buffers, records the clears,
-dispatches, and copies with the dependencies in [Atlas](#atlas), and samples
-the pages.
+The GPU executor comprises four compute kernels as SPIR-V 1.5 modules (Vulkan's
+shader format), with their buffer bindings, workgroup sizes, and dispatch
+counts. FæType's own kernel builder (`shader`) writes them from Rust, and
+`raster::gpu::Kernel::spirv` gives each. FæType does not depend on Vulkan. The
+caller creates the pipelines and buffers, records the clears, dispatches, and
+copies with the dependencies in [Atlas](#atlas), and samples the pages.
 
-`RasterBatch` holds a frame's jobs, their points and walks, and the sequences
-they are split into, each within the scratch. `RasterBatch::push` adds what
-fills a glyph or a path, `RasterBatch::push_strip` a strip, and
-`RasterBatch::fits` says whether a single job of a given size fits the scratch.
-`RasterBatch::words` lays them out as the kernels read them, with each coverage
-row's job and row:
+- **Small-job single-pass kernel (`Kernel::Local`):** one workgroup per job
+  whose working set fits in 16 KiB of workgroup-shared memory (`4.096` `i32`
+  words, using an odd LDS row stride whenever it fits to avoid 32-bank
+  conflicts). It zeroes LDS, steps pieces with workgroup-scoped LDS atomics,
+  resolves row prefix sums, settles overlapping pixels from LDS touch lists, and
+  stores packed four-pixel coverage words directly to scratch—zero global
+  atomics, zero global cell clears, and one dispatch per sequence.
+- **Large-job pipeline (`Kernel::Accumulate`, `Kernel::Resolve`,
+  `Kernel::Settle`):** handles strips and jobs exceeding 16 KiB LDS in
+  $O(\text{perimeter})$ global scratch. `Accumulate` batches per-pixel touch
+  reservations into at most one global `scratch[0]` atomic add per 64-piece
+  workgroup; `Resolve` computes row prefix sums and packs four pixels per word;
+  `Settle` settles pixels touched by non-adjacent parts.
 
-| Record | Holds | Words |
-|---|---|---|
-| Job | Where its cells and its coverage start, its width, and the winding its rows start from | 4 |
-| Row | A row of coverage: its job, and its place there | 2 |
-| Point | A point of a glyph's or path's polylines, its job, and whether it ends its polyline. Else a line leads to the next record's point, which the kernel walks from end to end | 3 |
-| Walk | A line of a strip, clipped to its rows, with its job and where its walk starts and ends | 9 |
+`RasterBatch` holds a frame's jobs, their piece blocks, and the sequences they
+are split into, each within the 16 MiB scratch (`raster::SCRATCH`).
+`RasterBatch::push` adds a glyph or path figure, `RasterBatch::push_strips` adds
+a sparse-strip tiling, and `RasterBatch::fits` reports whether a single
+non-overlapping job fits the scratch. `RasterBatch::words` lays out the input
+tables as the kernels read them:
 
 | Part | Layout |
 |---|---|
-| Workgroup | 64 × 1 × 1 invocations (`gpu::WORKGROUP`). Invocation x takes the record that starts at word `first` + x times the `record` words. Those from `count` on do nothing |
+| Workgroup | 64 × 1 × 1 invocations (`gpu::WORKGROUP`). Invocations past `count` do nothing. Entries from word `first` take 2 words for `Accumulate` (8 pieces), `Resolve` (16 rows), and `Settle` (64 pixels), or 3 words for `Local` (one workgroup per small job) |
 | Set 0, binding 0 | Read-only storage buffer of `u32`: the batch's words |
-| Set 0, binding 1 | Read-write storage buffer of `i32`: the scratch, a sequence's cells from word 0, then its coverage |
-| Push constants | 20 bytes (`gpu::Push`): the first record's word, the count, the job table's word, the coverage's first scratch word, and the words a record takes, by which the accumulation tells points from walks |
-| Per sequence, `gpu::plan` | The bytes of cells to clear, then each kernel's dispatches. The accumulation's go over the sequence's points and then its walks, split at 65.535 workgroups, the least `maxComputeWorkGroupCount[0]` that Vulkan guarantees. They need no dependency among themselves |
-| Per sequence, `gpu::coverage` | For the copy, each job's byte offset and padded row length in the scratch, none for a job of no pixels. A strip's tiles lie side by side, each copied into its own slot |
-
-A strip is a job like an atlas entry, except that its rows' sums start from its
-gap's winding. So the same two kernels fill both.
+| Set 0, binding 1 | Read-write storage buffer of `i32`: the scratch—cleared global cells (0 bytes when a sequence has only local jobs), then global touch nodes, then packed four-pixel coverage words |
+| Push constants | 24 bytes (`gpu::Push`): `first`, `count`, `jobs`, `figures`, `blocks`, and `cells` |
+| Per sequence, `gpu::plan` | Bytes of global cells to clear (skip the clear when 0), then each kernel's dispatches, split at 65.535 workgroups (`gpu::MAX_GROUPS`). `Resolve` and `Settle` wait for prior global passes; `Local` writes only its own disjoint output words |
+| Per sequence, `gpu::coverage` | Each job's byte offset and padded row length in the scratch, `None` for zero-area jobs. A strip's tiles lie side by side |
 
 | What the kernels need | Why |
 |---|---|
-| No optional device feature | They compute in 32-bit integers, with 32-bit atomic adds on a storage buffer |
+| No optional device feature | 32-bit integer arithmetic, core storage-buffer atomics, and 16 KiB workgroup-shared memory (`maxComputeSharedMemorySize` minimum) |
 | Vulkan 1.2 | SPIR-V 1.5 |
 | Vulkan 1.3 or `VK_KHR_synchronization2` | The dependencies |
-| `vulkanMemoryModelDeviceScope`, on a device that enables `vulkanMemoryModel` | The atomics take `Device` scope |
+| `vulkanMemoryModelDeviceScope`, on a device that enables `vulkanMemoryModel` | Global storage-buffer atomics take `Device` scope |
 
-They divide only non-negative values. SPIR-V states no rounding for `OpSDiv`,
-and Vulkan makes `OpSRem` of a negative operand poison without `maintenance8`.
+They divide only non-negative values via `OpUDiv`, never emitting `OpSDiv` or
+`OpSRem` (whose negative-operand rounding/poison rules vary across Vulkan).
 
 Tests compare their cells and coverage, bit for bit, with the CPU's [cells](#cells)
 and the exact curve-stepping arithmetic in `raster::edges::deep`.

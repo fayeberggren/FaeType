@@ -5,7 +5,8 @@
 use std::collections::HashMap;
 
 use super::ir::{
-    Access, Atomic, Binary, Compare, Expr, Function, Place, Scalar, Shader, Stmt, Value,
+    Access, Atomic, AtomicTarget, Binary, Compare, Expr, Function, Place, Scalar, Shader, Stmt,
+    Value,
 };
 
 const MAGIC: u32 = 0x0723_0203;
@@ -23,6 +24,7 @@ mod op {
     pub const TYPE_BOOL: u16 = 20;
     pub const TYPE_INT: u16 = 21;
     pub const TYPE_VECTOR: u16 = 23;
+    pub const TYPE_ARRAY: u16 = 28;
     pub const TYPE_RUNTIME_ARRAY: u16 = 29;
     pub const TYPE_STRUCT: u16 = 30;
     pub const TYPE_POINTER: u16 = 32;
@@ -65,6 +67,7 @@ mod op {
     pub const BITWISE_XOR: u16 = 198;
     pub const BITWISE_AND: u16 = 199;
     pub const BIT_COUNT: u16 = 205;
+    pub const CONTROL_BARRIER: u16 = 224;
     pub const ATOMIC_EXCHANGE: u16 = 229;
     pub const ATOMIC_I_ADD: u16 = 234;
     pub const LOOP_MERGE: u16 = 246;
@@ -82,6 +85,7 @@ const MODEL_GL_COMPUTE: u32 = 5;
 const MODE_LOCAL_SIZE: u32 = 17;
 
 const STORAGE_INPUT: u32 = 1;
+const STORAGE_WORKGROUP: u32 = 4;
 const STORAGE_FUNCTION: u32 = 7;
 const STORAGE_PUSH_CONSTANT: u32 = 9;
 const STORAGE_STORAGE_BUFFER: u32 = 12;
@@ -94,11 +98,16 @@ const DECORATION_BINDING: u32 = 33;
 const DECORATION_DESCRIPTOR_SET: u32 = 34;
 const DECORATION_OFFSET: u32 = 35;
 
+const BUILT_IN_WORKGROUP_ID: u32 = 26;
+const BUILT_IN_LOCAL_INVOCATION_ID: u32 = 27;
 const BUILT_IN_GLOBAL_INVOCATION_ID: u32 = 28;
 
-/// The `Device` scope, and relaxed memory semantics, of atomics.
+/// Memory and execution scopes, and memory semantics.
 const SCOPE_DEVICE: u32 = 1;
+const SCOPE_WORKGROUP: u32 = 2;
 const SEMANTICS_RELAXED: u32 = 0;
+/// `AcquireRelease` (0x8) | `WorkgroupMemory` (0x100).
+const SEMANTICS_WORKGROUP_ACQ_REL: u32 = 0x108;
 
 /// `GLSL.std.450`'s instruction numbers.
 mod glsl {
@@ -137,6 +146,8 @@ enum TypeKey {
     UVec3,
     /// The push constants: a `Block` struct of this many `u32` words.
     Push(usize),
+    /// A fixed-length array of the element type ID.
+    Array(u32, u32),
     /// A runtime array of the element type ID, with its stride.
     RuntimeArray(u32, u32),
     /// The `Block` struct around a storage buffer's array type ID.
@@ -162,7 +173,10 @@ struct Emitter<'a> {
     values: Vec<u32>,
     var_ids: Vec<u32>,
     buffer_ids: Vec<u32>,
+    shared_ids: Vec<u32>,
     invocation_id: u32,
+    local_id: u32,
+    workgroup_id: u32,
     push_id: u32,
     glsl: u32,
 }
@@ -190,7 +204,10 @@ impl<'a> Emitter<'a> {
             values: vec![0; shader.values.len()],
             var_ids: Vec::new(),
             buffer_ids: Vec::new(),
+            shared_ids: Vec::new(),
             invocation_id: 0,
+            local_id: 0,
+            workgroup_id: 0,
             push_id: 0,
             glsl: 0,
         }
@@ -258,6 +275,12 @@ impl<'a> Emitter<'a> {
                     self.member_offset(id, member, 4 * member);
                 }
                 self.decorate(id, DECORATION_BLOCK, &[]);
+                id
+            }
+            TypeKey::Array(element, len) => {
+                let count = self.constant(Scalar::U32, len);
+                let id = self.id();
+                instruction(&mut self.globals, op::TYPE_ARRAY, &[id, element, count]);
                 id
             }
             TypeKey::RuntimeArray(element, stride) => {
@@ -333,8 +356,9 @@ impl<'a> Emitter<'a> {
         id
     }
 
-    /// Declares the invocation index, the push constants, and the storage
-    /// buffers. O(w + b) for w push-constant words and b buffers.
+    /// Declares the invocation built-ins, push constants, storage buffers,
+    /// and workgroup-shared arrays. O(w + b + s) for w push-constant words,
+    /// b buffers, and s shared arrays.
     fn interface(&mut self) {
         let shader = self.shader;
         if shader.invocation_id {
@@ -344,6 +368,24 @@ impl<'a> Emitter<'a> {
                 self.invocation_id,
                 DECORATION_BUILT_IN,
                 &[BUILT_IN_GLOBAL_INVOCATION_ID],
+            );
+        }
+        if shader.local_id {
+            let vector = self.type_id(TypeKey::UVec3);
+            self.local_id = self.global_variable(STORAGE_INPUT, vector);
+            self.decorate(
+                self.local_id,
+                DECORATION_BUILT_IN,
+                &[BUILT_IN_LOCAL_INVOCATION_ID],
+            );
+        }
+        if shader.workgroup_id {
+            let vector = self.type_id(TypeKey::UVec3);
+            self.workgroup_id = self.global_variable(STORAGE_INPUT, vector);
+            self.decorate(
+                self.workgroup_id,
+                DECORATION_BUILT_IN,
+                &[BUILT_IN_WORKGROUP_ID],
             );
         }
         if let Some(words) = shader.push {
@@ -361,6 +403,12 @@ impl<'a> Emitter<'a> {
                 self.decorate(id, DECORATION_NON_WRITABLE, &[]);
             }
             self.buffer_ids.push(id);
+        }
+        for shared in &shader.shared {
+            let element = self.scalar_type(shared.element);
+            let array = self.type_id(TypeKey::Array(element, shared.len));
+            let id = self.global_variable(STORAGE_WORKGROUP, array);
+            self.shared_ids.push(id);
         }
     }
 
@@ -393,6 +441,18 @@ impl<'a> Emitter<'a> {
                 );
                 id
             }
+            Place::Shared { shared, index } => {
+                let element = self.shader.shared[shared].element;
+                let pointer = self.pointer_type(STORAGE_WORKGROUP, element);
+                let element = self.operand(index);
+                let id = self.id();
+                instruction(
+                    &mut self.code,
+                    op::ACCESS_CHAIN,
+                    &[pointer, id, self.shared_ids[shared], element],
+                );
+                id
+            }
         }
     }
 
@@ -404,14 +464,16 @@ impl<'a> Emitter<'a> {
         let signed = |operand: &Value| shader.values[operand.index()].scalar == Scalar::I32;
         let (opcode, operands): (u16, Vec<u32>) = match &info.expr {
             Expr::Const(_) => unreachable!("constants are not computed in code"),
-            Expr::InvocationX => {
+            Expr::InvocationX | Expr::LocalX | Expr::WorkgroupX => {
+                let source = match info.expr {
+                    Expr::InvocationX => self.invocation_id,
+                    Expr::LocalX => self.local_id,
+                    Expr::WorkgroupX => self.workgroup_id,
+                    _ => unreachable!(),
+                };
                 let vector = self.type_id(TypeKey::UVec3);
                 let loaded = self.id();
-                instruction(
-                    &mut self.code,
-                    op::LOAD,
-                    &[vector, loaded, self.invocation_id],
-                );
+                instruction(&mut self.code, op::LOAD, &[vector, loaded, source]);
                 (op::COMPOSITE_EXTRACT, vec![loaded, 0])
             }
             Expr::Not(operand) => (op::LOGICAL_NOT, vec![self.operand(*operand)]),
@@ -467,15 +529,28 @@ impl<'a> Emitter<'a> {
             Expr::Load(place) => (op::LOAD, vec![self.pointer(*place)]),
             Expr::Atomic {
                 operation,
-                buffer,
+                target,
                 index,
                 value: given,
             } => {
-                let pointer = self.pointer(Place::Buffer {
-                    buffer: *buffer,
-                    index: *index,
-                });
-                let scope = self.constant(Scalar::U32, SCOPE_DEVICE);
+                let (place, scope) = match *target {
+                    AtomicTarget::Buffer(buffer) => (
+                        Place::Buffer {
+                            buffer,
+                            index: *index,
+                        },
+                        SCOPE_DEVICE,
+                    ),
+                    AtomicTarget::Shared(shared) => (
+                        Place::Shared {
+                            shared,
+                            index: *index,
+                        },
+                        SCOPE_WORKGROUP,
+                    ),
+                };
+                let pointer = self.pointer(place);
+                let scope = self.constant(Scalar::U32, scope);
                 let semantics = self.constant(Scalar::U32, SEMANTICS_RELAXED);
                 let opcode = match operation {
                     Atomic::Add => op::ATOMIC_I_ADD,
@@ -508,6 +583,15 @@ impl<'a> Emitter<'a> {
                     let pointer = self.pointer(*place);
                     let value = self.operand(*value);
                     instruction(&mut self.code, op::STORE, &[pointer, value]);
+                }
+                Stmt::WorkgroupBarrier => {
+                    let scope = self.constant(Scalar::U32, SCOPE_WORKGROUP);
+                    let semantics = self.constant(Scalar::U32, SEMANTICS_WORKGROUP_ACQ_REL);
+                    instruction(
+                        &mut self.code,
+                        op::CONTROL_BARRIER,
+                        &[scope, scope, semantics],
+                    );
                 }
                 Stmt::If {
                     condition,
@@ -601,12 +685,18 @@ impl<'a> Emitter<'a> {
         entry_point.extend(string("main"));
         // SPIR-V 1.4 and later list every global variable the entry point
         // uses.
-        for id in [self.invocation_id, self.push_id] {
+        for id in [
+            self.invocation_id,
+            self.local_id,
+            self.workgroup_id,
+            self.push_id,
+        ] {
             if id != 0 {
                 entry_point.push(id);
             }
         }
         entry_point.extend(&self.buffer_ids);
+        entry_point.extend(&self.shared_ids);
         instruction(&mut words, op::ENTRY_POINT, &entry_point);
         instruction(
             &mut words,

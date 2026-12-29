@@ -37,6 +37,21 @@ pub enum Access {
     ReadWrite,
 }
 
+/// A workgroup-shared array: a fixed-size array of `element`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SharedDecl {
+    pub element: Scalar,
+    pub len: u32,
+}
+
+/// Which memory an atomic operation acts on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AtomicTarget {
+    /// A storage buffer, at device scope.
+    Buffer(usize),
+    /// A workgroup-shared array, at workgroup scope.
+    Shared(usize),
+}
 /// A storage buffer: a runtime array of `element` at a descriptor set and
 /// binding.
 #[derive(Clone, Copy, Debug)]
@@ -95,6 +110,8 @@ pub(crate) enum Place {
     Push(usize),
     /// An element of a storage buffer.
     Buffer { buffer: usize, index: Value },
+    /// An element of a workgroup-shared array.
+    Shared { shared: usize, index: Value },
     /// A function variable, by index.
     Var(usize),
 }
@@ -105,6 +122,10 @@ pub(crate) enum Expr {
     Const(u32),
     /// The invocation's index in the dispatch along x.
     InvocationX,
+    /// The invocation's index in its workgroup along x.
+    LocalX,
+    /// The workgroup's index in the dispatch along x.
+    WorkgroupX,
     /// Logical negation.
     Not(Value),
     Binary(Binary, Value, Value),
@@ -117,10 +138,10 @@ pub(crate) enum Expr {
     BitCount(Value),
     Load(Place),
     /// An atomic operation with `value` on an integer element of a storage
-    /// buffer, whose old value it is.
+    /// buffer or workgroup-shared array, whose old value it is.
     Atomic {
         operation: Atomic,
-        buffer: usize,
+        target: AtomicTarget,
         index: Value,
         value: Value,
     },
@@ -130,7 +151,7 @@ impl Expr {
     /// Calls `f` with each operand. O(o) for o operands.
     pub(crate) fn for_each_operand(&self, mut f: impl FnMut(Value)) {
         match self {
-            Expr::Const(_) | Expr::InvocationX => {}
+            Expr::Const(_) | Expr::InvocationX | Expr::LocalX | Expr::WorkgroupX => {}
             Expr::Call(_, values) => values.iter().copied().for_each(f),
             Expr::Not(value) | Expr::Bitcast(value) | Expr::BitCount(value) => f(*value),
             Expr::Binary(_, a, b) | Expr::Compare(_, a, b) => {
@@ -143,7 +164,7 @@ impl Expr {
                 f(*b);
             }
             Expr::Load(place) => {
-                if let Place::Buffer { index, .. } = place {
+                if let Place::Buffer { index, .. } | Place::Shared { index, .. } = place {
                     f(*index);
                 }
             }
@@ -160,6 +181,8 @@ pub(crate) enum Stmt {
     /// Computes the value, whose expression its info holds.
     Let(Value),
     Store(Place, Value),
+    /// Synchronises all invocations and workgroup-shared memory of the workgroup.
+    WorkgroupBarrier,
     If {
         condition: Value,
         then: Vec<Stmt>,
@@ -195,6 +218,8 @@ pub enum ErrorKind {
     ReadOnly,
     /// A binding, or push constants of another size, declared twice.
     Duplicate(&'static str),
+    /// A workgroup-shared array with zero elements.
+    EmptyShared,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,6 +235,7 @@ impl fmt::Display for Error {
             ErrorKind::OutsideLoop => "breaks outside a loop",
             ErrorKind::EndlessLoop => "has a loop without break_if",
             ErrorKind::ReadOnly => "writes a read-only buffer",
+            ErrorKind::EmptyShared => "declares a zero-length shared array",
             ErrorKind::Duplicate(what) => {
                 return write!(f, "shader {} declares {what} twice", self.shader);
             }
@@ -228,11 +254,16 @@ pub struct Shader {
     pub local_size: u32,
     pub(crate) values: Vec<ValueInfo>,
     pub(crate) vars: Vec<Scalar>,
-    /// Whether it reads the invocation's index.
+    /// Whether it reads the invocation's global index.
     pub(crate) invocation_id: bool,
+    /// Whether it reads the invocation's local index in its workgroup.
+    pub(crate) local_id: bool,
+    /// Whether it reads the workgroup's index.
+    pub(crate) workgroup_id: bool,
     /// Its push constants' `u32` words, if it has any.
     pub(crate) push: Option<usize>,
     pub(crate) buffers: Vec<BufferDecl>,
+    pub(crate) shared: Vec<SharedDecl>,
     pub(crate) body: Vec<Stmt>,
 }
 
@@ -257,8 +288,11 @@ pub(crate) struct State {
     values: Vec<ValueInfo>,
     vars: Vec<Scalar>,
     invocation_id: bool,
+    local_id: bool,
+    workgroup_id: bool,
     push: Option<usize>,
     buffers: Vec<BufferDecl>,
+    shared: Vec<SharedDecl>,
     open: Vec<Open>,
     next_scope: u32,
     error: Option<ErrorKind>,
@@ -326,8 +360,11 @@ impl State {
             values: Vec::new(),
             vars: Vec::new(),
             invocation_id: false,
+            local_id: false,
+            workgroup_id: false,
             push: None,
             buffers: Vec::new(),
+            shared: Vec::new(),
             open: vec![Open {
                 stmts: Vec::new(),
                 scope: 1,
@@ -365,8 +402,11 @@ impl State {
         for operand in operands {
             self.check_use(operand);
         }
-        if matches!(expr, Expr::InvocationX) {
-            self.invocation_id = true;
+        match expr {
+            Expr::InvocationX => self.invocation_id = true,
+            Expr::LocalX => self.local_id = true,
+            Expr::WorkgroupX => self.workgroup_id = true,
+            _ => {}
         }
         let value = Value(self.values.len() as u32);
         let scope = self.open.last().expect("the root block stays open").scope;
@@ -392,11 +432,17 @@ impl State {
 
     /// Writes `value` to `place`. O(d) for nesting depth d.
     pub(crate) fn store(&mut self, place: Place, value: Value) {
-        if let Place::Buffer { buffer, index } = place {
-            if self.buffers[buffer].access == Access::Read {
-                self.fail(ErrorKind::ReadOnly);
+        match place {
+            Place::Buffer { buffer, index } => {
+                if self.buffers[buffer].access == Access::Read {
+                    self.fail(ErrorKind::ReadOnly);
+                }
+                self.check_use(index);
             }
-            self.check_use(index);
+            Place::Shared { index, .. } => {
+                self.check_use(index);
+            }
+            Place::Push(_) | Place::Var(_) => {}
         }
         self.check_use(value);
         self.push_stmt(Stmt::Store(place, value));
@@ -473,8 +519,11 @@ impl State {
             values: self.values,
             vars: self.vars,
             invocation_id: self.invocation_id,
+            local_id: self.local_id,
+            workgroup_id: self.workgroup_id,
             push: self.push,
             buffers: self.buffers,
+            shared: self.shared,
             body,
         })
     }
@@ -587,7 +636,68 @@ impl Buffer<i32> {
                 Scalar::I32,
                 Expr::Atomic {
                     operation,
-                    buffer: self.index,
+                    target: AtomicTarget::Buffer(self.index),
+                    index: index.value(),
+                    value: value.value(),
+                },
+            )
+        }))
+    }
+}
+
+/// A workgroup-shared array of `T` with a fixed element count.
+#[derive(Clone, Copy)]
+pub struct Shared<T> {
+    index: usize,
+    _type: PhantomData<T>,
+}
+
+impl<T: Element> Shared<T> {
+    /// The element at `index`. O(d) for nesting depth d.
+    pub fn load(&self, index: U32) -> T::Handle {
+        T::Handle::wrap(with(|state| {
+            state.define(
+                T::Handle::SCALAR,
+                Expr::Load(Place::Shared {
+                    shared: self.index,
+                    index: index.value(),
+                }),
+            )
+        }))
+    }
+
+    /// Writes the element at `index`. O(d) for nesting depth d.
+    pub fn store(&self, index: U32, value: T::Handle) {
+        let place = Place::Shared {
+            shared: self.index,
+            index: index.value(),
+        };
+        with(|state| state.store(place, value.value()));
+    }
+}
+
+impl Shared<i32> {
+    /// Adds `value` to the element at `index` atomically, at workgroup scope
+    /// with relaxed memory semantics, and returns the element's old value.
+    /// O(d) for nesting depth d.
+    pub fn atomic_add(&self, index: U32, value: I32) -> I32 {
+        self.atomic(Atomic::Add, index, value)
+    }
+
+    /// Puts `value` into the element at `index` atomically at workgroup scope
+    /// with relaxed memory semantics, and returns the element's old value.
+    /// O(d) for nesting depth d.
+    pub fn atomic_exchange(&self, index: U32, value: I32) -> I32 {
+        self.atomic(Atomic::Exchange, index, value)
+    }
+
+    fn atomic(&self, operation: Atomic, index: U32, value: I32) -> I32 {
+        I32::wrap(with(|state| {
+            state.define(
+                Scalar::I32,
+                Expr::Atomic {
+                    operation,
+                    target: AtomicTarget::Shared(self.index),
                     index: index.value(),
                     value: value.value(),
                 },
@@ -601,6 +711,44 @@ impl Builder {
     /// `GlobalInvocationId.x`. O(d) for nesting depth d.
     pub fn invocation_x(&mut self) -> U32 {
         U32::wrap(with(|state| state.define(Scalar::U32, Expr::InvocationX)))
+    }
+
+    /// The invocation's index within its workgroup along x,
+    /// `LocalInvocationId.x`. O(d) for nesting depth d.
+    pub fn local_x(&mut self) -> U32 {
+        U32::wrap(with(|state| state.define(Scalar::U32, Expr::LocalX)))
+    }
+
+    /// The workgroup's index in the dispatch along x, `WorkgroupId.x`.
+    /// O(d) for nesting depth d.
+    pub fn workgroup_x(&mut self) -> U32 {
+        U32::wrap(with(|state| state.define(Scalar::U32, Expr::WorkgroupX)))
+    }
+
+    /// Declares a workgroup-shared array of `len` elements of `T` (uninitialised
+    /// at entry). O(1).
+    pub fn shared<T: Element>(&mut self, len: u32) -> Shared<T> {
+        let index = with(|state| {
+            if len == 0 {
+                state.fail(ErrorKind::EmptyShared);
+            }
+            state.shared.push(SharedDecl {
+                element: T::Handle::SCALAR,
+                len,
+            });
+            state.shared.len() - 1
+        });
+        Shared {
+            index,
+            _type: PhantomData,
+        }
+    }
+
+    /// Synchronises all invocations of the workgroup and makes their prior
+    /// workgroup-shared writes visible to all invocations in the workgroup.
+    /// Must be reached uniformly by every invocation of the workgroup. O(1).
+    pub fn workgroup_barrier(&mut self) {
+        with(|state| state.push_stmt(Stmt::WorkgroupBarrier));
     }
 
     /// The push constants, `N` `u32` words at byte offsets 0, 4, 8, …,

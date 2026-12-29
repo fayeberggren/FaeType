@@ -29,5 +29,5 @@ mod ir;
 mod spirv;
 mod value;
 
-pub use ir::{Access, Buffer, Builder, Error, Shader, Var, build};
+pub use ir::{Access, Buffer, Builder, Error, Shader, Shared, Var, build};
 pub use value::{Bool, I32, U32, select};
