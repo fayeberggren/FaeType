@@ -13,6 +13,9 @@ use std::ops::Range;
 /// Of more, each contour has numbers of its own, which rise all along it.
 const CURVES: usize = 512;
 const CONTOURS: usize = 64;
+/// Inline contour capacity for stack arrays in `Parts::sort` and `Parts::group`,
+/// avoiding 3 KiB stack zeroing and glibc `memset` on 1..8-contour glyphs.
+const SMALL_CONTOURS: usize = 8;
 
 /// The most runs of curves with one number whose boxes are compared.
 const RUNS: usize = 64;
@@ -412,38 +415,96 @@ impl Parts {
     #[inline(always)]
     fn sort<L: Lanes>(&mut self, l: L, curves: Curves, n: usize, within: [f32; 4], cubics: bool) {
         let contours = curves.contours;
-        let compared = n <= CURVES && contours.len() <= CONTOURS;
-        let mut meets = [0u64; CONTOURS];
-        let mut groups = [0u32; CONTOURS];
-        let mut crossing = u64::MAX;
-        if compared {
-            self.compare(l, curves, n, within, cubics, &mut meets[..contours.len()]);
-            crossing = meets[..contours.len()]
-                .iter()
-                .zip(0..)
-                .fold(0, |all, (m, i)| all | m & 1 << i);
-            if contours.len() > 1 {
-                Self::group(
-                    l,
-                    curves,
-                    &meets[..contours.len()],
-                    &mut groups[..contours.len()],
-                );
-            }
-            if crossing == 0 && groups[..contours.len()].iter().all(|&group| group == 0) {
+        let c = contours.len();
+        if n <= CURVES && c <= SMALL_CONTOURS {
+            if c == 0 {
                 return;
             }
+            let mut meets = [0u64; SMALL_CONTOURS];
+            self.compare(l, curves, n, within, cubics, &mut meets[..c]);
+            if c == 1 {
+                if meets[0] & 1 != 0 {
+                    self.assign_numbers(curves, n, 1, &[0], true);
+                }
+                return;
+            }
+            let mut groups = [0u32; SMALL_CONTOURS];
+            let mut crossing = 0u64;
+            for i in 0..c {
+                crossing |= meets[i] & (1u64 << i);
+            }
+            Self::group_in::<L, SMALL_CONTOURS>(l, curves, &meets[..c], &mut groups[..c]);
+            if crossing == 0 && groups[..c].iter().all(|&group| group == 0) {
+                return;
+            }
+            self.assign_numbers(curves, n, crossing, &groups[..c], true);
+            return;
         }
+        self.sort_many(l, curves, n, within, cubics);
+    }
+
+    /// Cold path of [`Parts::sort`] for outlines with more than
+    /// [`SMALL_CONTOURS`] contours or more than [`CURVES`] curves. O(n²) up to
+    /// [`CURVES`]/[`CONTOURS`], else O(n).
+    #[cold]
+    #[inline(never)]
+    fn sort_many<L: Lanes>(
+        &mut self,
+        l: L,
+        curves: Curves,
+        n: usize,
+        within: [f32; 4],
+        cubics: bool,
+    ) {
+        l.apart(
+            #[inline(always)]
+            || {
+                let contours = curves.contours;
+                let c = contours.len();
+                let compared = n <= CURVES && c <= CONTOURS;
+                let mut meets = [0u64; CONTOURS];
+                let mut groups = [0u32; CONTOURS];
+                let mut crossing = u64::MAX;
+                if compared {
+                    self.compare(l, curves, n, within, cubics, &mut meets[..c]);
+                    crossing = 0;
+                    for i in 0..c {
+                        crossing |= meets[i] & (1u64 << i);
+                    }
+                    if c > 1 {
+                        Self::group_in::<L, CONTOURS>(l, curves, &meets[..c], &mut groups[..c]);
+                    }
+                    if crossing == 0 && groups[..c].iter().all(|&group| group == 0) {
+                        return;
+                    }
+                }
+                self.assign_numbers(curves, n, crossing, &groups[..c.min(CONTOURS)], compared);
+            },
+        );
+    }
+
+    /// Populates `self.numbers` from contour group assignments and self-crossing
+    /// masks. O(n) for n curves.
+    #[cold]
+    #[inline(never)]
+    fn assign_numbers(
+        &mut self,
+        curves: Curves,
+        n: usize,
+        crossing: u64,
+        groups: &[u32],
+        compared: bool,
+    ) {
         empty_for(&mut self.numbers, n);
         self.numbers.resize(n, 0);
         let mut last = if compared {
-            groups[..contours.len()]
+            groups
                 .iter()
                 .fold(1, |last, group| last.max(2 * group + 1))
         } else {
             1
         };
-        for (i, contour) in contours.iter().enumerate() {
+        for (i, contour) in curves.contours.iter().enumerate() {
             if crossing >> (i % 64) & 1 == 0 {
                 self.numbers[contour.clone()].fill((2 * groups[i] + 1).min(MOST as u32) as u16);
             } else {
@@ -674,11 +735,16 @@ impl Parts {
     /// the others or in one that runs the other way, so that all windings by a
     /// group alone are 0 or one other. O(c² n) for c contours of n curves.
     #[inline(always)]
-    fn group<L: Lanes>(l: L, curves: Curves, meets: &[u64], groups: &mut [u32]) {
+    fn group_in<L: Lanes, const CAP: usize>(
+        l: L,
+        curves: Curves,
+        meets: &[u64],
+        groups: &mut [u32],
+    ) {
         let contours = curves.contours;
-        let mut sizes = [0.0f32; CONTOURS];
-        let mut cboxes = [NOWHERE; CONTOURS];
-        let mut order = [0; CONTOURS];
+        let mut sizes = [0.0f32; CAP];
+        let mut cboxes = [NOWHERE; CAP];
+        let mut order = [0; CAP];
         let mut own = [0.0; 8];
         for ((contour, size), cbox) in contours.iter().zip(&mut sizes).zip(&mut cboxes) {
             for i in contour.clone() {
@@ -695,9 +761,11 @@ impl Parts {
         }
         let some = |i: usize| meets[i] >> i & 1 == 0;
         let mut count = 0;
-        for i in (0..contours.len()).filter(|&i| some(i)) {
-            order[count] = i;
-            count += 1;
+        for i in 0..contours.len() {
+            if some(i) {
+                order[count] = i;
+                count += 1;
+            }
         }
         // The greater ones first: what a contour lies in comes before it.
         let order = &mut order[..count];
@@ -710,7 +778,7 @@ impl Parts {
                 sizes[b].abs().total_cmp(&sizes[a].abs()).then(a.cmp(&b))
             });
         }
-        let mut group_mask = [0u64; CONTOURS];
+        let mut group_mask = [0u64; CAP];
         if let Some(&first) = order.first() {
             group_mask[0] = 1u64 << first;
         }

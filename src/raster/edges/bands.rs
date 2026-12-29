@@ -72,6 +72,7 @@ impl Bands {
     }
 
     /// Lists an eight in the band of a row. O(1).
+    #[cold]
     fn put(&mut self, at: u32, row: i32) {
         let first = &mut self.lists[((row - self.rows[0]) / self.size) as usize];
         self.nexts[at as usize] = std::mem::replace(first, at);
@@ -88,6 +89,23 @@ impl Bands {
     /// O(1) for each time that one of its eight begins in the band or was left open.
     #[inline(always)]
     pub fn eight<L: Lanes>(&mut self, l: L, place: &Place<L>) -> Option<Placed<L>> {
+        if self.whole {
+            while (self.next as usize) < place.len() {
+                let at = self.next;
+                self.next = at + 1;
+                if let Some(placed) = place.eight(at as usize, false) {
+                    return Some(placed);
+                }
+            }
+            return None;
+        }
+        self.eight_banded(l, place)
+    }
+
+    /// Multi-band path of [`Bands::eight`] when a shape spans more than one band.
+    /// O(1) per eight visited.
+    #[inline(always)]
+    fn eight_banded<L: Lanes>(&mut self, l: L, place: &Place<L>) -> Option<Placed<L>> {
         let top = self.rows[0] + self.band * self.size;
         let bottom = top.saturating_add(self.size).min(self.rows[1]);
         if self.drawn < self.left {
@@ -106,12 +124,9 @@ impl Bands {
         while (self.next as usize) < place.len() {
             let at = self.next;
             self.next = self.nexts.get(at as usize).copied().unwrap_or(at + 1);
-            let Some(mut placed) = place.eight(at as usize, !self.whole) else {
+            let Some(mut placed) = place.eight(at as usize, true) else {
                 continue;
             };
-            if self.whole {
-                return Some(placed);
-            }
             // Those that began above were drawn before, unless nothing was.
             let [low, _] = placed.heights;
             let border = l.wholes(top * super::ONE);

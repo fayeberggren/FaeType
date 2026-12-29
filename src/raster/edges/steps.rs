@@ -281,69 +281,70 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
     ) {
         let l = self.l;
         let at = wait.count;
-        if at == 0 {
-            if count == 8 {
-                let perm = l.perm(lanes);
-                let p = [
-                    l.pick_i(placed.p[0], perm),
-                    l.pick_i(placed.p[1], perm),
-                    l.pick_i(placed.p[2], perm),
-                    l.pick_i(placed.p[3], perm),
-                    l.pick_i(placed.p[4], perm),
-                    l.pick_i(placed.p[5], perm),
-                    l.pick_i(placed.p[6], perm),
-                    l.pick_i(placed.p[7], perm),
-                ];
-                let parts = if MARK {
-                    l.pick_i(placed.part, perm).array()
-                } else {
-                    [0; 8]
-                };
-                self.batch::<FLAT>(&p, lines, page, marks, &parts, 255);
+        let (p, batch_lines, parts) = if at == 0 {
+            if count < 8 {
+                wait.lines = lines.array();
+                wait.lanes = lanes.array();
+                if MARK {
+                    wait.parts = l.pick_i(placed.part, l.perm(lanes)).array();
+                }
+                wait.count = count;
                 return;
             }
-            wait.lines = lines.array();
-            wait.lanes = lanes.array();
-            if MARK {
-                wait.parts = l.pick_i(placed.part, l.perm(lanes)).array();
-            }
-            wait.count = count;
-            return;
-        }
-        let rot = l.perm(l.load_wholes(&ROT_RIGHT[at]));
-        let mask = l.load_wholes(&FROM_LANE[at]);
-        let new_lines = l.pick_i(lines, rot);
-        let new_lanes = l.pick_i(lanes, rot);
-        let merged_lines = l.load_wholes(&wait.lines).or(new_lines, mask);
-        let merged_lanes = l.load_wholes(&wait.lanes).or(new_lanes, mask);
-        let (new_parts, merged_parts) = if MARK {
-            let np = l.pick_i(placed.part, l.perm(new_lanes));
-            let mp = l.load_wholes(&wait.parts).or(np, mask);
-            (np, mp)
+            let perm = l.perm(lanes);
+            let p = [
+                l.pick_i(placed.p[0], perm),
+                l.pick_i(placed.p[1], perm),
+                l.pick_i(placed.p[2], perm),
+                l.pick_i(placed.p[3], perm),
+                l.pick_i(placed.p[4], perm),
+                l.pick_i(placed.p[5], perm),
+                l.pick_i(placed.p[6], perm),
+                l.pick_i(placed.p[7], perm),
+            ];
+            let parts = if MARK {
+                l.pick_i(placed.part, perm).array()
+            } else {
+                [0; 8]
+            };
+            (p, lines, parts)
         } else {
-            let z = l.wholes(0);
-            (z, z)
-        };
-        let total = at + count;
-        if total >= 8 {
+            let rot = l.perm(l.load_wholes(&ROT_RIGHT[at]));
+            let mask = l.load_wholes(&FROM_LANE[at]);
+            let new_lines = l.pick_i(lines, rot);
+            let new_lanes = l.pick_i(lanes, rot);
+            let merged_lines = l.load_wholes(&wait.lines).or(new_lines, mask);
+            let merged_lanes = l.load_wholes(&wait.lanes).or(new_lanes, mask);
+            let (new_parts, merged_parts) = if MARK {
+                let np = l.pick_i(placed.part, l.perm(new_lanes));
+                let mp = l.load_wholes(&wait.parts).or(np, mask);
+                (np, mp)
+            } else {
+                let z = l.wholes(0);
+                (z, z)
+            };
+            let total = at + count;
+            if total < 8 {
+                wait.lines = merged_lines.array();
+                wait.lanes = merged_lanes.array();
+                if MARK {
+                    wait.parts = merged_parts.array();
+                }
+                wait.count = total;
+                return;
+            }
             let perm = l.perm(merged_lanes);
             let p = wait.first(l, &placed.p, perm);
             let parts = if MARK { merged_parts.array() } else { [0; 8] };
-            self.batch::<FLAT>(&p, merged_lines, page, marks, &parts, 255);
             wait.lines = new_lines.array();
             wait.lanes = new_lanes.array();
             if MARK {
                 wait.parts = new_parts.array();
             }
             (wait.count, wait.old) = (total - 8, 0);
-        } else {
-            wait.lines = merged_lines.array();
-            wait.lanes = merged_lanes.array();
-            if MARK {
-                wait.parts = merged_parts.array();
-            }
-            wait.count = total;
-        }
+            (p, merged_lines, parts)
+        };
+        self.batch::<FLAT>(&p, batch_lines, page, marks, &parts, 255);
     }
 
     /// Of eight times eight columns from `first` on, those in which a flat piece
