@@ -45,6 +45,15 @@ pub struct Bands {
 }
 
 impl Bands {
+    /// Configures a single whole-view band covering `rows` without allocating
+    /// band lists. O(1).
+    #[inline(always)]
+    pub fn single(&mut self, rows: [i32; 2]) {
+        self.nexts.clear();
+        self.lists.clear();
+        (self.rows, self.size, self.open, self.whole) = (rows, rows[1] - rows[0], 0, true);
+    }
+
     /// Lists the pieces of `place` in the bands of so many as `size` rows, from one
     /// up to another; `whole` if that is all that they pass. O(b + e) for b bands and
     /// e eights.

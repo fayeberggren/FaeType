@@ -9,6 +9,8 @@ use super::mixed::{Kept, Line, Marks};
 use super::pieces::{Piece, Place, Placed};
 use super::step::{Number, Packed, Step};
 
+use std::mem::MaybeUninit;
+
 /// What is drawn: the pixels of a view, and the changes in them.
 pub struct Page<'a> {
     /// The view: left, top, right, and bottom, within the figure's own box.
@@ -29,8 +31,9 @@ pub const PAST: usize = 4;
 /// permute (AVX2) and linear two-chunk staging on 4-wide/scalar levels.
 #[repr(align(32))]
 struct Waiting {
-    /// The numbers of the pieces of those before the first `old`.
-    p: [[i32; 8]; 8],
+    /// The numbers of the pieces of those before the first `old`. Initialized
+    /// in full whenever `old > 0` (at the end of [`Wide::add`]).
+    p: MaybeUninit<[[i32; 8]; 8]>,
     /// For each waiting step its row or column, its part number, and (from
     /// `old` on) its piece's lane in the eight currently being added.
     lines: [[i32; 8]; 2],
@@ -44,7 +47,7 @@ impl Waiting {
     #[inline(always)]
     fn none() -> Self {
         Waiting {
-            p: [[0; 8]; 8],
+            p: MaybeUninit::uninit(),
             lines: [[0; 8]; 2],
             parts: [[0; 8]; 2],
             lanes: [[0; 8]; 2],
@@ -69,16 +72,18 @@ impl Waiting {
                 l.pick_i(new[7], perm),
             ];
         }
+        // SAFETY: `self.old > 0` only after `Wide::add` initialized all 8 rows of `self.p`.
+        let p = unsafe { self.p.assume_init_ref() };
         let added = l.load_wholes(&FROM_LANE[self.old]);
         [
-            l.load_wholes(&self.p[0]).or(l.pick_i(new[0], perm), added),
-            l.load_wholes(&self.p[1]).or(l.pick_i(new[1], perm), added),
-            l.load_wholes(&self.p[2]).or(l.pick_i(new[2], perm), added),
-            l.load_wholes(&self.p[3]).or(l.pick_i(new[3], perm), added),
-            l.load_wholes(&self.p[4]).or(l.pick_i(new[4], perm), added),
-            l.load_wholes(&self.p[5]).or(l.pick_i(new[5], perm), added),
-            l.load_wholes(&self.p[6]).or(l.pick_i(new[6], perm), added),
-            l.load_wholes(&self.p[7]).or(l.pick_i(new[7], perm), added),
+            l.load_wholes(&p[0]).or(l.pick_i(new[0], perm), added),
+            l.load_wholes(&p[1]).or(l.pick_i(new[1], perm), added),
+            l.load_wholes(&p[2]).or(l.pick_i(new[2], perm), added),
+            l.load_wholes(&p[3]).or(l.pick_i(new[3], perm), added),
+            l.load_wholes(&p[4]).or(l.pick_i(new[4], perm), added),
+            l.load_wholes(&p[5]).or(l.pick_i(new[5], perm), added),
+            l.load_wholes(&p[6]).or(l.pick_i(new[6], perm), added),
+            l.load_wholes(&p[7]).or(l.pick_i(new[7], perm), added),
         ]
     }
 }
@@ -253,7 +258,7 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
             let lanes = l.load_wholes(&wait.lanes[0]);
             let perm = l.perm(lanes);
             let first = wait.first(l, p, perm);
-            wait.p = [
+            wait.p.write([
                 first[0].array(),
                 first[1].array(),
                 first[2].array(),
@@ -262,7 +267,7 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
                 first[5].array(),
                 first[6].array(),
                 first[7].array(),
-            ];
+            ]);
             wait.old = wait.count;
         }
     }
@@ -406,6 +411,9 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
     fn rest<const FLAT: bool>(&self, wait: &mut Waiting, page: &mut Page, marks: &mut Marks) {
         let l = self.l;
         if wait.count > 0 {
+            debug_assert!(wait.old == wait.count);
+            // SAFETY: `Wide::add` writes all 8 rows of `wait.p` whenever `wait.count > 0`.
+            let wp = unsafe { wait.p.assume_init_ref() };
             // A piece of zeros changes nothing in line 0.
             let some = l.wholes(wait.count as i32).above(l.load_wholes(&LANES));
             let lines = l.load_wholes(&wait.lines[0]) & some;
@@ -415,14 +423,14 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
                 [0; 8]
             };
             let p = [
-                l.load_wholes(&wait.p[0]) & some,
-                l.load_wholes(&wait.p[1]) & some,
-                l.load_wholes(&wait.p[2]) & some,
-                l.load_wholes(&wait.p[3]) & some,
-                l.load_wholes(&wait.p[4]) & some,
-                l.load_wholes(&wait.p[5]) & some,
-                l.load_wholes(&wait.p[6]) & some,
-                l.load_wholes(&wait.p[7]) & some,
+                l.load_wholes(&wp[0]) & some,
+                l.load_wholes(&wp[1]) & some,
+                l.load_wholes(&wp[2]) & some,
+                l.load_wholes(&wp[3]) & some,
+                l.load_wholes(&wp[4]) & some,
+                l.load_wholes(&wp[5]) & some,
+                l.load_wholes(&wp[6]) & some,
+                l.load_wholes(&wp[7]) & some,
             ];
             self.batch::<FLAT>(&p, lines, page, marks, &parts, 255 >> (8 - wait.count));
         }

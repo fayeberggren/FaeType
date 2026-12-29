@@ -80,7 +80,7 @@ pub(super) unsafe fn draw_avx2(
     // SAFETY: caller guarantees AVX2 support.
     let l = unsafe { lanes::Avx2::new() };
     let place = shape.place(l);
-    bands.list(&place, [top, bottom], height, true);
+    bands.single([top, bottom]);
     bands.begin(0);
     let mut no_left = Vec::new();
     let mut page = Page {
