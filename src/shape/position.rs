@@ -570,43 +570,80 @@ impl Job<'_> {
 /// What glyphs hang and sit on (P7). Offsets are those of the result.
 pub(super) struct Links<'a> {
     /// One for each glyph, from the first join or attachment on.
-    list: Vec<Link>,
+    on: Vec<On>,
+    /// Extra state for cursive joins, allocated only once [`Links::hang`] is called.
+    hangs: Vec<Hang>,
     /// The number of the last change to what a held glyph adds to sums.
     change: u32,
     /// Each link followed is charged.
     work: &'a Work,
 }
 
-#[derive(Clone, Copy, Default)]
-struct Link {
-    on: On,
-    /// Whether a glyph hangs on this one, or once did.
-    held: bool,
-    /// If it hangs: the offsets across the line of all that it hangs on, added
-    /// up after the change of number `as_of`.
-    sum: i32,
-    as_of: u32,
-    /// Where the last pass found it to begin along the line.
-    begin: i32,
-    /// How far before it another glyph of its group stands, or 0 for the first
-    /// one ([`Links::group`]).
-    back: usize,
+/// What a glyph hangs or sits on, packed into 4 bytes: 0 for nothing, top bit for
+/// hanging on `place`, next bit for sitting on `place`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct On(u32);
+
+impl On {
+    const NOTHING: On = On(0);
+    const SITS: u32 = 1 << 30;
+    const HANGS: u32 = 1 << 31;
+    const PLACE: u32 = (1 << 30) - 1;
+
+    fn sits(place: Place) -> On {
+        On(Self::SITS | (place as u32 & Self::PLACE))
+    }
+
+    fn hangs(place: Place) -> On {
+        On(Self::HANGS | (place as u32 & Self::PLACE))
+    }
+
+    fn seat(self) -> Option<Place> {
+        (self.0 & Self::SITS != 0).then_some((self.0 & Self::PLACE) as Place)
+    }
+
+    fn hung_on(self) -> Option<Place> {
+        (self.0 & Self::HANGS != 0).then_some((self.0 & Self::PLACE) as Place)
+    }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum On {
-    #[default]
-    Nothing,
-    /// It follows this glyph across the line.
-    Hangs(Place),
-    /// It follows this glyph, one before it, along the line.
-    Sits(Place),
+/// Cursive-join state for one glyph.
+#[derive(Clone, Copy, Default)]
+struct Hang {
+    /// The offsets across the line of all that it hangs on, added up after the change of
+    /// number `as_of`.
+    sum: i32,
+    as_of: u32,
+    /// Top bit: whether a glyph hangs on this one (or once did). Low 31 bits: how far
+    /// before it another glyph of its group stands, or 0 for the first one.
+    back: u32,
+}
+
+impl Hang {
+    const HELD: u32 = 1 << 31;
+
+    fn is_held(self) -> bool {
+        self.back & Self::HELD != 0
+    }
+
+    fn set_held(&mut self) {
+        self.back |= Self::HELD;
+    }
+
+    fn back(self) -> usize {
+        (self.back & !Self::HELD) as usize
+    }
+
+    fn set_back(&mut self, distance: usize) {
+        self.back = (self.back & Self::HELD) | (distance as u32 & !Self::HELD);
+    }
 }
 
 impl<'a> Links<'a> {
     pub fn new(work: &'a Work) -> Links<'a> {
         Links {
-            list: Vec::new(),
+            on: Vec::new(),
+            hangs: Vec::new(),
             change: 0,
             work,
         }
@@ -616,18 +653,19 @@ impl<'a> Links<'a> {
     /// on until now turns to hang on it, up to `on`. O(links turned + log glyphs),
     /// and O(links from `on`) more where the two are of one group already.
     fn hang(&mut self, placed: &mut [ShapedGlyph], hung: Place, on: Place, above: i32) {
-        self.list.resize(placed.len(), Link::default());
+        self.on.resize(placed.len(), On::NOTHING);
+        self.hangs.resize(placed.len(), Hang::default());
         let mut followed = 0;
         let mut last = hung;
         let mut distance = mem::replace(&mut placed[hung].y_offset, above);
-        let mut next = mem::replace(&mut self.list[hung].on, On::Hangs(on));
-        while let On::Hangs(turned) = next
+        let mut next = mem::replace(&mut self.on[hung], On::hangs(on));
+        while let Some(turned) = next.hung_on()
             && turned != on
         {
-            next = mem::replace(&mut self.list[turned].on, On::Hangs(last));
+            next = mem::replace(&mut self.on[turned], On::hangs(last));
             let below = distance.wrapping_neg();
             distance = mem::replace(&mut placed[turned].y_offset, below);
-            self.list[last].held = true;
+            self.hangs[last].set_held();
             last = turned;
             followed += 1;
         }
@@ -635,16 +673,16 @@ impl<'a> Links<'a> {
         // where `hung` itself led to `on` until now.
         let groups = [hung, on].map(|place| self.group(place));
         let ring = groups[0] == groups[1]
-            && next != On::Hangs(on)
+            && next != On::hangs(on)
             && (self.way(on).inspect(|_| followed += 1)).any(|place| place == hung);
-        if ring || self.list[on].on == On::Sits(hung) {
-            self.list[on].on = On::Nothing;
+        if ring || self.on[on] == On::sits(hung) {
+            self.on[on] = On::NOTHING;
             placed[on].y_offset = 0;
             self.moved(on);
         }
-        self.list[groups[0].max(groups[1])].back = groups[0].abs_diff(groups[1]);
-        self.list[on].held = true;
-        self.list[hung].as_of = self.change.wrapping_sub(1);
+        self.hangs[groups[0].max(groups[1])].set_back(groups[0].abs_diff(groups[1]));
+        self.hangs[on].set_held();
+        self.hangs[hung].as_of = self.change.wrapping_sub(1);
         self.moved(hung);
         self.work.pass(followed);
     }
@@ -653,11 +691,13 @@ impl<'a> Links<'a> {
     /// groups of its two glyphs, and no two of different groups ever hung together.
     /// O(log glyphs), shared out over the calls.
     fn group(&mut self, mut place: Place) -> Place {
-        while self.list[place].back > 0 {
+        while self.hangs[place].back() > 0 {
             // It skips the next one from now on.
-            let next = place - self.list[place].back;
-            self.list[place].back += self.list[next].back;
-            place -= self.list[place].back;
+            let back = self.hangs[place].back();
+            let next = place - back;
+            let total = back + self.hangs[next].back();
+            self.hangs[place].set_back(total);
+            place -= total;
         }
         place
     }
@@ -665,22 +705,26 @@ impl<'a> Links<'a> {
     /// Puts `mark` on `seat`, a glyph before it, `from` the seat's place as it is
     /// now (A1). O(links followed).
     fn sit(&mut self, placed: &mut [ShapedGlyph], mark: Place, seat: Place, from: [i32; 2]) {
-        self.list.resize(placed.len(), Link::default());
-        let there = placed[seat].y_offset.wrapping_add(self.sum(placed, seat));
+        self.on.resize(placed.len(), On::NOTHING);
+        let sum = match self.hangs.is_empty() {
+            true => 0,
+            false => self.sum(placed, seat),
+        };
+        let there = placed[seat].y_offset.wrapping_add(sum);
         placed[mark].x_offset = from[0];
         placed[mark].y_offset = from[1].wrapping_add(there);
-        self.list[mark].on = On::Sits(seat);
+        self.on[mark] = On::sits(seat);
         self.moved(mark);
     }
 
     /// Whether the glyph at `place` follows another one along the line.
     pub fn sits(&self, place: Place) -> bool {
-        (self.list.get(place)).is_some_and(|link| matches!(link.on, On::Sits(_)))
+        self.on.get(place).is_some_and(|on| on.seat().is_some())
     }
 
     /// Notes that the glyph at `place` has another offset across the line.
     fn moved(&mut self, place: Place) {
-        if self.list.get(place).is_some_and(|link| link.held) {
+        if self.hangs.get(place).is_some_and(|link| link.is_held()) {
             self.change = self.change.wrapping_add(1);
         }
     }
@@ -688,11 +732,8 @@ impl<'a> Links<'a> {
     /// The glyphs that the one at `place` hangs on, the nearest first. No ring
     /// arises ([`Links::hang`]), and one would end here all the same.
     fn way(&self, place: Place) -> impl Iterator<Item = Place> {
-        let next = |place: &Place| match self.list[*place].on {
-            On::Hangs(on) => Some(on),
-            _ => None,
-        };
-        iter::successors(next(&place), next).take(self.list.len())
+        let next = |place: &Place| self.on[*place].hung_on();
+        iter::successors(next(&place), next).take(self.on.len())
     }
 
     /// The offsets across the line of all that the glyph at `place` hangs on,
@@ -702,7 +743,7 @@ impl<'a> Links<'a> {
         let (mut sum, mut end) = (0i32, place);
         let mut followed = 0;
         for next in self.way(place) {
-            let link = &self.list[end];
+            let link = &self.hangs[end];
             if link.as_of == self.change {
                 sum = sum.wrapping_add(link.sum);
                 break;
@@ -714,9 +755,11 @@ impl<'a> Links<'a> {
         self.work.pass(followed);
         let (mut at, mut left) = (place, sum);
         while at != end {
-            let link = &mut self.list[at];
+            let link = &mut self.hangs[at];
             (link.sum, link.as_of) = (left, self.change);
-            let On::Hangs(next) = link.on else { break };
+            let Some(next) = self.on[at].hung_on() else {
+                break;
+            };
             left = left.wrapping_sub(placed[next].y_offset);
             at = next;
         }
@@ -725,30 +768,34 @@ impl<'a> Links<'a> {
 
     /// Makes each offset count from the pen (P8). O(glyphs).
     fn settle(&mut self, placed: &mut [ShapedGlyph], shaped: Direction) {
-        if self.list.is_empty() {
+        if self.on.is_empty() {
             return;
         }
-        // `kern` doesn't say what it moved.
-        self.change = self.change.wrapping_add(1);
-        for place in 0..placed.len() {
-            self.sum(placed, place);
+        let has_hangs = !self.hangs.is_empty();
+        if has_hangs {
+            // `kern` doesn't say what it moved.
+            self.change = self.change.wrapping_add(1);
+            for place in 0..placed.len() {
+                self.sum(placed, place);
+            }
         }
+        let mut begins = vec![0i32; placed.len()];
         let mut pen = 0i32;
         for (place, glyph) in placed.iter_mut().enumerate() {
-            let link = self.list[place];
+            let on = self.on[place];
             // From right to left the pen stands behind the glyph.
             if shaped == Direction::RightToLeft {
                 pen = pen.wrapping_sub(glyph.x_advance);
             }
-            let from = match link.on {
-                On::Sits(seat) => self.list[seat].begin,
-                _ => pen,
+            let from = match on.seat() {
+                Some(seat) => begins[seat],
+                None => pen,
             };
-            if let On::Hangs(_) = link.on {
-                glyph.y_offset = glyph.y_offset.wrapping_add(link.sum);
+            if has_hangs && on.hung_on().is_some() {
+                glyph.y_offset = glyph.y_offset.wrapping_add(self.hangs[place].sum);
             }
             let begin = glyph.x_offset.wrapping_add(from);
-            self.list[place].begin = begin;
+            begins[place] = begin;
             glyph.x_offset = begin.wrapping_sub(pen);
             if shaped != Direction::RightToLeft {
                 pen = pen.wrapping_add(glyph.x_advance);

@@ -236,7 +236,7 @@ impl Slow {
     fn new(placed: &[ShapedGlyph]) -> Slow {
         Slow {
             placed: placed.to_vec(),
-            on: vec![On::Nothing; placed.len()],
+            on: vec![On::NOTHING; placed.len()],
             let_go: 0,
         }
     }
@@ -245,7 +245,7 @@ impl Slow {
     fn chain(&self, place: Place) -> Vec<Place> {
         let mut chain = vec![];
         let mut at = place;
-        while let On::Hangs(next) = self.on[at] {
+        while let Some(next) = self.on[at].hung_on() {
             chain.push(next);
             assert!(chain.len() < self.on.len(), "a ring at {place}");
             at = next;
@@ -262,23 +262,23 @@ impl Slow {
         let old = self.clone();
         let mut last = hung;
         for turned in old.chain(hung).into_iter().take_while(|&place| place != on) {
-            self.on[turned] = On::Hangs(last);
+            self.on[turned] = On::hangs(last);
             self.placed[turned].y_offset = -old.placed[last].y_offset;
             last = turned;
         }
-        self.on[hung] = On::Nothing;
-        if self.chain(on).contains(&hung) || self.on[on] == On::Sits(hung) {
-            (self.on[on], self.placed[on].y_offset) = (On::Nothing, 0);
+        self.on[hung] = On::NOTHING;
+        if self.chain(on).contains(&hung) || self.on[on] == On::sits(hung) {
+            (self.on[on], self.placed[on].y_offset) = (On::NOTHING, 0);
             self.let_go += 1;
         }
-        (self.on[hung], self.placed[hung].y_offset) = (On::Hangs(on), above);
+        (self.on[hung], self.placed[hung].y_offset) = (On::hangs(on), above);
     }
 
     fn sit(&mut self, mark: Place, seat: Place, from: [i32; 2]) {
         let there = self.placed[seat].y_offset + self.above(seat);
         let glyph = &mut self.placed[mark];
         (glyph.x_offset, glyph.y_offset) = (from[0], from[1] + there);
-        self.on[mark] = On::Sits(seat);
+        self.on[mark] = On::sits(seat);
     }
 
     /// Where the pen stands for the glyph.
@@ -292,9 +292,9 @@ impl Slow {
 
     /// Where the glyph begins along the line.
     fn begin(&self, place: Place, shaped: Direction) -> i32 {
-        let from = match self.on[place] {
-            On::Sits(seat) => self.begin(seat, shaped),
-            _ => self.pen(place, shaped),
+        let from = match self.on[place].seat() {
+            Some(seat) => self.begin(seat, shaped),
+            None => self.pen(place, shaped),
         };
         self.placed[place].x_offset + from
     }
