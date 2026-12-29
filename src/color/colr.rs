@@ -28,9 +28,9 @@
 //! the chapter's "Color glyphs as a directed acyclic graph" requires. The
 //! graph nests at most [`MAX_DEPTH`] tables deep, visits at most
 //! [`MAX_NODES`] paint tables, revisits included, compiles to at most
-//! [`MAX_COMPILED`] bytes of ops, outlines, and flattened points, and
+//! [`MAX_COMPILED`] bytes of ops, outlines, and pieces of shapes, and
 //! spends at most [`MAX_DECODE_WORK`] on variation deltas and on loading,
-//! transforming, flattening, and uniting outlines, and no more than its
+//! and drawing outlines, and no more than its
 //! picture may take at its size ([`paint::max_work`]), whose
 //! drawing then takes the rest; passing a limit abandons the glyph with an
 //! [`Error`], and it draws its monochrome outline.
@@ -50,14 +50,12 @@ use std::ops::Range;
 
 use super::{ColorPicture, Error, Rendered, Style};
 use crate::face::{Face, FaceInstance, Scratch};
-use crate::flatten::{self, Polygons};
-use crate::outline::{self, Command, IDENTITY, Point};
-use crate::overlap::Union;
+use crate::outline::{self, Command, IDENTITY};
 use crate::paint::{
     self, Affine, Color, ColorLine, Extend, Group, Images, Interpolation, Linear, Mode, Op, Paint,
-    Radial, Shape, Space, Stop, Sweep, apply, multiply,
+    Radial, Shape, Space, Stop, Sweep, Traced, Tracer, Within, multiply,
 };
-use crate::raster::{FillRule, Raster, UNIT};
+use crate::raster::{FillRule, Raster};
 use crate::tables::Tag;
 use crate::tables::colr::{self, ColorIndex, Colr, FOREGROUND};
 use crate::tables::cpal::Cpal;
@@ -68,7 +66,7 @@ pub const MAX_DEPTH: usize = 64;
 /// The most paint tables one glyph visits.
 pub const MAX_NODES: u32 = 65_536;
 
-/// The most bytes of ops, outline commands, flattened points, and colour
+/// The most bytes of ops, outline commands, pieces of shapes, and colour
 /// stops one glyph compiles to: 64 MiB, as for an SVG document's picture.
 /// The heaviest real one found, glyph 402 of Bitcount Grid Double Ink with
 /// every axis at its maximum, takes 16 MiB at 900 px and 32 at 4.096.
@@ -77,9 +75,7 @@ pub const MAX_COMPILED: usize = 64 << 20;
 /// The most decoding work one glyph may spend: each distinct glyph's
 /// outline load, by its decoder work ([`Scratch::work`]) whether it
 /// succeeds or fails, stopping once that passes what is left; on every
-/// visit the commands transformed, the points the flattening samples, and
-/// the union of contours that may overlap, by twice its work
-/// ([`crate::overlap`]); and each varied field's delta, at the store's
+/// visit `CURVE` for each of its commands; and each varied field's delta, at the store's
 /// most regions per delta set, charged before its paint table decodes,
 /// with four for every clip-box lookup. 2²⁴: the most any glyph of Noto
 /// Color Emoji's COLRv1 build, of googlefonts/color-fonts' noto,
@@ -208,8 +204,10 @@ pub fn render(
     };
     let (ops, work) = (&compiled.ops, compiled.picture_work(style));
     let picture = paint::prepare(ops, area, Space::Linear, style.size, work)?;
+    let picture = picture.picture_with(Images::default(), scratch.drawer_mut());
+    scratch.trim_drawer();
     Ok(Rendered::Picture(ColorPicture {
-        picture: picture.picture(Images::default())?,
+        picture: picture?,
         x: area.x,
         y: area.y,
         reads_foreground: compiled.reads_foreground,
@@ -340,6 +338,7 @@ fn compile(
         f64::from(style.phase[1]),
     ];
     let scalars_empty = scalars.is_empty();
+    let (trace, commands) = scratch.take_picture_buffers();
     let mut compiler = Compiler {
         instance,
         colr,
@@ -352,16 +351,15 @@ fn compile(
         },
         foreground: style.foreground,
         reads_foreground: false,
-        size: style.size,
         scratch,
         ops: Vec::new(),
         nodes: 0,
         bytes: 0,
-        path: Vec::new(),
-        outlines: HashMap::new(),
-        commands: Vec::new(),
-        polygons: Polygons::default(),
-        union: Union::default(),
+        path: [0; MAX_DEPTH],
+        path_len: 0,
+        outlines: Outlines::Small(Vec::new()),
+        commands,
+        tracer: Tracer::with_trace(trace),
         work: 0,
         limit: MAX_DECODE_WORK.min(paint::max_work(style.size)),
         delta_cost: match colr.store() {
@@ -369,19 +367,72 @@ fn compile(
             _ => 0,
         },
     };
-    let extent = if let Some(root) = colr.base_paint(glyph) {
-        Some(compiler.colr_glyph(glyph, root, transform, 1)?)
+    let result = if let Some(root) = colr.base_paint(glyph) {
+        compiler.colr_glyph(glyph, root, transform, 1).map(Some)
     } else if let Some((first, count)) = colr.layers(glyph) {
-        compiler.layers_v0(first, count, transform)?
+        compiler.layers_v0(first, count, transform)
     } else {
-        None
+        Ok(None)
     };
+    let Compiler {
+        scratch,
+        ops,
+        reads_foreground,
+        work,
+        commands,
+        tracer,
+        ..
+    } = compiler;
+    scratch.put_picture_buffers(tracer.into_trace(), commands);
+    let extent = result?;
     Ok(extent.map(|extent| Compiled {
-        ops: compiler.ops,
+        ops,
         extent,
-        reads_foreground: compiler.reads_foreground,
-        work: compiler.work,
+        reads_foreground,
+        work,
     }))
+}
+
+/// What a command of an outline counts as decoding work.
+pub(super) const CURVE: u64 = 4;
+
+/// Loaded glyph outlines, kept inline in a small list up to 32 distinct glyphs
+/// and promoted to a hash map for larger paint graphs.
+enum Outlines {
+    Small(Vec<(u16, Option<Range<usize>>)>),
+    Map(HashMap<u16, Option<Range<usize>>>),
+}
+
+impl Outlines {
+    /// Looks up a loaded glyph's command range. O(1) (at most 32 inline entries,
+    /// hash map above).
+    fn get(&self, glyph: u16) -> Option<Option<Range<usize>>> {
+        match self {
+            Outlines::Small(entries) => entries
+                .iter()
+                .find(|&&(g, _)| g == glyph)
+                .map(|(_, r)| r.clone()),
+            Outlines::Map(map) => map.get(&glyph).cloned(),
+        }
+    }
+
+    /// Records a loaded glyph's command range. O(1) amortised.
+    fn insert(&mut self, glyph: u16, range: Option<Range<usize>>) {
+        match self {
+            Outlines::Small(entries) if entries.len() < 32 => entries.push((glyph, range)),
+            Outlines::Small(entries) => {
+                let mut map = HashMap::with_capacity(entries.len() * 2);
+                for (g, r) in entries.drain(..) {
+                    map.insert(g, r);
+                }
+                map.insert(glyph, range);
+                *self = Outlines::Map(map);
+            }
+            Outlines::Map(map) => {
+                map.insert(glyph, range);
+            }
+        }
+    }
 }
 
 /// A glyph's compilation in progress.
@@ -396,23 +447,19 @@ struct Compiler<'a, 's> {
     foreground: Color,
     /// Whether a colour reference compiled so far took `foreground`.
     reads_foreground: bool,
-    /// The pixels per em it draws at.
-    size: f32,
     scratch: &'s mut Scratch,
     ops: Vec<Op>,
     nodes: u32,
     bytes: usize,
     /// The paint tables from the root to the current one.
-    path: Vec<usize>,
+    path: [usize; MAX_DEPTH],
+    path_len: usize,
     /// Each glyph's outline loaded so far, `None` for one that fails, and
     /// the commands of them all.
-    outlines: HashMap<u16, Option<Outline>>,
+    outlines: Outlines,
     commands: Vec<Command>,
-    /// Room to flatten an outline in, and to unite it.
-    polygons: Polygons,
-    union: Union,
-    /// The decoding work spent: outline loads, transforms, flattening, and
-    /// unions, and variation deltas.
+    tracer: Tracer,
+    /// The decoding work spent: outline loads, transforms, and variation deltas.
     work: u64,
     /// The most decoding work the glyph may spend: [`MAX_DECODE_WORK`],
     /// or its picture's limit at its size when that is smaller.
@@ -420,28 +467,6 @@ struct Compiler<'a, 's> {
     /// The most one variation delta costs: the store's largest delta set's
     /// regions, 0 at the default.
     delta_cost: u64,
-}
-
-/// A glyph's outline as a compilation keeps it.
-struct Outline {
-    /// Its commands among the compilation's, in font units.
-    commands: Range<usize>,
-    /// The magnitudes its points' x and y reach.
-    reach: Point,
-}
-
-/// The magnitudes the points of `commands` reach in x and in y. O(c) for c
-/// commands.
-fn reach(commands: &[Command]) -> Point {
-    commands.iter().fold([0.0; 2], |reach, command| {
-        let with = |[x, y]: Point, p: Point| [x.max(p[0].abs()), y.max(p[1].abs())];
-        match *command {
-            Command::Move(p) | Command::Line(p) => with(reach, p),
-            Command::Quad(c, p) => with(with(reach, c), p),
-            Command::Cubic(c0, c1, p) => with(with(with(reach, c0), c1), p),
-            Command::Close => reach,
-        }
-    })
 }
 
 impl Compiler<'_, '_> {
@@ -465,10 +490,25 @@ impl Compiler<'_, '_> {
         }
     }
 
-    /// The most points a shape may take of what is left of
-    /// [`MAX_COMPILED`]. O(1).
-    fn room(&self) -> usize {
-        MAX_COMPILED.saturating_sub(self.bytes) / size_of::<[i32; 2]>()
+    /// What a shape may take: what is left of [`MAX_COMPILED`]. O(1).
+    fn within(&self) -> Within {
+        Within {
+            area: None,
+            bytes: MAX_COMPILED.saturating_sub(self.bytes),
+        }
+    }
+
+    /// Takes a shape, charged, and what it covers. O(1).
+    fn traced(&mut self, traced: Traced) -> Result<(Shape, Extent), Error> {
+        let Ok(shape) = traced else {
+            return Err(Error::Graph("compiled size"));
+        };
+        let Some(shape) = shape else {
+            return Ok((Shape::default(), Extent::Empty));
+        };
+        self.charge(shape.bytes())?;
+        let extent = Extent::Rect(shape.reach().map(f64::from));
+        Ok((shape, extent))
     }
 
     fn emit(&mut self, op: Op) -> Result<(), Error> {
@@ -586,13 +626,14 @@ impl Compiler<'_, '_> {
             return Err(Error::Graph("paint graph depth"));
         }
         // O(depth) per visit.
-        if self.path.contains(&offset) {
+        if self.path[..self.path_len].contains(&offset) {
             return Ok(Extent::Empty);
         }
         let mark = self.ops.len();
-        self.path.push(offset);
+        self.path[self.path_len] = offset;
+        self.path_len += 1;
         let result = self.visit(offset, transform, depth);
-        self.path.pop();
+        self.path_len -= 1;
         match result? {
             Some(extent) => Ok(extent),
             None => {
@@ -775,110 +816,51 @@ impl Compiler<'_, '_> {
         })
     }
 
-    /// The outline of `glyph` under `transform` as a shape, the union of its
-    /// contours where they may overlap, and what it covers; `None` when its
-    /// outline fails. Each glyph's outline loads once per compilation, in
-    /// font units, within what is left of the glyph's decoding limit; every
-    /// load's work, and every visit's commands transformed, points sampled,
-    /// and union ([`paint::unite`]) count against it, and the points may not
-    /// pass what is left of [`MAX_COMPILED`] either. O(c + (n + x) log n) for
-    /// c commands, n points sampled, and x crossings that the union finds
-    /// within its limit, plus the first load.
+    /// The outline of `glyph` under `transform` as a shape, and what it covers;
+    /// `None` when its outline fails. Each glyph's outline loads once per
+    /// compilation, in font units, within what is left of the glyph's decoding
+    /// limit; every load's work, and every visit's commands count against it, and
+    /// the shape may not pass what is left of [`MAX_COMPILED`]. O(c + p) for c
+    /// commands and the p pieces they make, plus the first load.
     fn shape(&mut self, glyph: u16, transform: &Affine) -> Result<Option<(Shape, Extent)>, Error> {
-        if !self.outlines.contains_key(&glyph) {
-            let start = self.commands.len();
-            // The load stops once its work passes what is left, which then
-            // abandons the glyph, or the most one load may spend.
-            let left = self.limit.saturating_sub(self.work).min(outline::MAX_WORK);
-            let loaded = self
-                .instance
-                .outline_within(glyph, IDENTITY, self.scratch, &mut self.commands, left)
-                .ok();
-            // The decoder's work, whether the load succeeded or failed.
-            self.spend(self.scratch.work())?;
-            let commands = start..self.commands.len();
-            self.charge(size_of::<Command>() * commands.len())?;
-            let outline = loaded.map(|_| Outline {
-                reach: reach(&self.commands[commands.clone()]),
-                commands,
-            });
-            self.outlines.insert(glyph, outline);
-        }
-        let Some(kept) = &self.outlines[&glyph] else {
+        let commands = match self.outlines.get(glyph) {
+            Some(commands) => commands,
+            None => {
+                let start = self.commands.len();
+                // The load stops once its work passes what is left, which then
+                // abandons the glyph, or the most one load may spend.
+                let left = self.limit.saturating_sub(self.work).min(outline::MAX_WORK);
+                let loaded = self
+                    .instance
+                    .outline_within(glyph, IDENTITY, self.scratch, &mut self.commands, left)
+                    .ok();
+                // The decoder's work, whether the load succeeded or failed.
+                self.spend(self.scratch.work())?;
+                let commands = start..self.commands.len();
+                self.charge(size_of::<Command>() * commands.len())?;
+                let stored = loaded.map(|_| commands);
+                self.outlines.insert(glyph, stored.clone());
+                stored
+            }
+        };
+        let Some(commands) = commands else {
             return Ok(None);
         };
-        let commands = kept.commands.clone();
-        let [x, y] = kept.reach;
-        // Each visit transforms the commands and samples their flattening
-        // anew.
-        self.spend(commands.len() as u64)?;
-        // As the pen transforms each point: the same arithmetic in f32, but
-        // for an outline whose sums' terms may pass 2²² px, which f32 rounds
-        // to half pixels and more, however near the sums come to 0.
-        let t = transform.map(|v| v as f32);
-        let near = [0, 1].iter().all(|&axis| {
-            t[axis].abs() * x + t[axis + 2].abs() * y + t[axis + 4].abs() <= (1 << 22) as f32
-        });
-        let at = |p: Point| {
-            if near {
-                outline::apply(&t, p).map(f64::from)
-            } else {
-                apply(transform, p.map(f64::from))
-            }
-        };
-        let room = self.room();
-        let left = self.limit.saturating_sub(self.work);
-        let limit = room.min(usize::try_from(left).unwrap_or(usize::MAX));
-        self.polygons.clear();
-        let outline = &self.commands[commands];
-        let Some(sampled) = flatten::flatten_mapped(outline, at, &mut self.polygons, limit) else {
-            return Err(Error::Graph(if limit == room {
-                "compiled size"
-            } else {
-                "decoding work"
-            }));
-        };
-        self.spend(sampled as u64)?;
-        let extent = match self.polygons.bounds() {
-            Some([x0, y0, x1, y1]) => {
-                let unit = f64::from(UNIT);
-                Extent::Rect([
-                    f64::from(x0) / unit,
-                    f64::from(y0) / unit,
-                    f64::from(x1) / unit,
-                    f64::from(y1) / unit,
-                ])
-            }
-            None => Extent::Empty,
-        };
-        let mut shape = Shape::new(&self.polygons, FillRule::NonZero, room);
-        let work = paint::unite(&mut shape, &mut self.union, self.size, room);
-        self.spend(work)?;
-        self.charge(shape.bytes())?;
-        Ok(Some((shape, extent)))
+        // Each visit makes pieces of them anew.
+        self.spend(commands.len() as u64 * CURVE)?;
+        let (outline, within) = (&self.commands[commands], self.within());
+        let traced = self
+            .tracer
+            .fill(outline, transform, FillRule::NonZero, within)
+            .1;
+        self.traced(traced).map(Some)
     }
 
     /// The clip box `[x_min, y_min, x_max, y_max]` in font units under
     /// `transform` as a shape, and what it covers. O(1).
     fn rectangle(&mut self, clip: [f32; 4], transform: &Affine) -> Result<(Shape, Extent), Error> {
-        let [x0, y0, x1, y1] = clip.map(f64::from);
-        let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|p| apply(transform, p));
-        let mut polygons = Polygons::default();
-        flatten::polygon(corners, &mut polygons);
-        let extent = match polygons.bounds() {
-            Some([x0, y0, x1, y1]) if x1 > x0 && y1 > y0 => {
-                let unit = f64::from(UNIT);
-                Extent::Rect([
-                    f64::from(x0) / unit,
-                    f64::from(y0) / unit,
-                    f64::from(x1) / unit,
-                    f64::from(y1) / unit,
-                ])
-            }
-            _ => Extent::Empty,
-        };
-        let shape = Shape::new(&polygons, FillRule::NonZero, self.room());
-        self.charge(shape.bytes())?;
-        Ok((shape, extent))
+        let within = self.within();
+        let traced = (self.tracer).rectangle(clip.map(f64::from), transform, within);
+        self.traced(traced)
     }
 }

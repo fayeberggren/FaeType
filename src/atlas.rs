@@ -1112,7 +1112,7 @@ mod tests {
         // Each is made anew, so that none is found by a shared address.
         let faces = crate::test_fonts::bundled();
         let instance = |face: usize| FaceInstance::new(faces[face].clone(), &[]);
-        let path = |x| Path::new(&[vec![[0.0, 0.0], [x, 0.0], [x, 4.0]]], false);
+        let path = |x| Path::new(&[vec![[0.0, 0.0], [x, 0.0], [x, 4.0]]]);
         let stroke = |x| {
             let line = vec![Command::Move([0.0, 0.0]), Command::Quad([x, 0.0], [x, 4.0])];
             Stroked::new(line, StrokeStyle::default())
@@ -1512,12 +1512,7 @@ mod tests {
 
     #[test]
     fn finds_a_path_by_its_points_rule_and_scale() {
-        let square = || {
-            Path::new(
-                &[vec![[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]]],
-                false,
-            )
-        };
+        let square = || Path::new(&[vec![[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]]]);
         let key = |path: Path, rule, scale: f32| Key::Path {
             path,
             rule,
@@ -1537,10 +1532,7 @@ mod tests {
         assert_eq!(cache.find(&key(square(), FillRule::NonZero, 1.5)), slot);
         assert!(cache.find(&key(square(), FillRule::EvenOdd, 1.5)).is_none());
         assert!(cache.find(&key(square(), FillRule::NonZero, 2.0)).is_none());
-        let other = Path::new(
-            &[vec![[0.0, 0.0], [4.0, 0.0], [4.0, 4.5], [0.0, 4.0]]],
-            false,
-        );
+        let other = Path::new(&[vec![[0.0, 0.0], [4.0, 0.0], [4.0, 4.5], [0.0, 4.0]]]);
         assert!(cache.find(&key(other, FillRule::NonZero, 1.5)).is_none());
     }
 

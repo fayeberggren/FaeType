@@ -1,14 +1,12 @@
-//! The cells at each of the CPU's levels against the path renderer's
-//! arithmetic in plain steps (`src/raster/reference.rs`) on real rasters, from
-//! the data `tools/fetch-data.sh` writes into `target/data/`.
+//! What each of the CPU's levels draws of real glyphs, from the data
+//! `tools/fetch-data.sh` writes into `target/data/`.
 //!
 //! Every glyph of every face of the HarfBuzz, KaTeX, color-fonts, and Noto
 //! Color Emoji font files and of `tests/fonts/`, at the default location,
-//! with its pen a fraction of a pixel off the grid, is flattened at each of
-//! [`SIZES`]; and what its contours fill under nonzero and under even-odd
-//! must be drawn at every level the CPU runs ([`Kernel::supported`]) as the
-//! reference draws it, byte for byte.
-//! A glyph whose flattening repeats an earlier glyph's of its face, as all
+//! with its pen a fraction of a pixel off the grid, at each of [`SIZES`],
+//! must be drawn at every level the CPU runs ([`Kernel::supported`]) as
+//! without any of them, byte for byte, under nonzero and under even-odd.
+//! A glyph whose outline repeats an earlier glyph's of its face, as all
 //! but 257 of the 65.535 of `FDArrayTest65535.otf` do, is counted and
 //! skipped.
 //!
@@ -26,15 +24,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use faetype::face::{Face, FaceInstance, Scratch};
-use faetype::flatten::Polygons;
-use faetype::raster::cells::Rasterizer;
-use faetype::raster::{FULL, FillRule, Raster, Shape, UNIT, Walk};
+use faetype::outline::IDENTITY;
+use faetype::raster::edges::{Shape, trace::Trace};
+use faetype::raster::{Drawer, FillRule};
 use faetype::simd::Kernel;
 
 use common::number;
-
-#[path = "../src/raster/reference.rs"]
-mod reference;
 
 /// The sets whose font files the suite reads, within `target/data/`.
 const SETS: [&str; 4] = [
@@ -54,57 +49,21 @@ const PHASE: [f32; 2] = [0.25, 0.5];
 struct Report {
     passed: usize,
     failed: Vec<String>,
-    /// Glyphs whose flattening repeats an earlier glyph's of their face.
+    /// Glyphs whose outline repeats an earlier glyph's of their face.
     repeats: usize,
 }
 
-/// Draws `polygons` in `area`, which holds them, at each of `kernels`' levels
-/// under both rules, against the reference. O(k (l + c + p)) for k kernels,
-/// l lines, c cells crossed, and p pixels.
-fn check(
-    kernels: &[Kernel],
-    rasterizer: &mut Rasterizer,
-    polygons: &Polygons,
-    area: &Raster,
-    report: &mut Report,
-    what: impl Fn() -> String,
-) {
-    let Raster { width, height, .. } = *area;
-    for rule in [FillRule::NonZero, FillRule::EvenOdd] {
-        let shape = Shape::new(polygons, rule, usize::MAX);
-        let pairs = shape
-            .polylines()
-            .contours()
-            .flat_map(|line| line.windows(2));
-        let moved = |[x, y]: [i32; 2]| [x - area.x * UNIT, y - area.y * UNIT];
-        let lines: Vec<reference::Line> = pairs.map(|pair| [pair[0], pair[1]].map(moved)).collect();
-        let expected = reference::rasterize(width, height, rule, &lines);
-        let differs = kernels.iter().find(|&&kernel| {
-            let mut out = vec![0; expected.len()];
-            rasterizer.fill(kernel, &shape, area, &mut out, width as usize);
-            out != expected
-        });
-        match differs {
-            None => report.passed += 1,
-            Some(kernel) => report.failed.push(format!(
-                "{}: the cells at {} differ from the reference under {rule:?}",
-                what(),
-                kernel.name()
-            )),
-        }
-    }
-}
-
 /// Every glyph of every face of the file at `path`, named `name`, at
-/// `size` px per em, through [`check`]; a glyph whose flattening repeats an
-/// earlier glyph's of its face counts as a repeat instead. O(g (n + k (l + c +
-/// p))) for g glyphs, n points sampled, and k, l, c, and p as there.
+/// `size` px per em, drawn at each of `kernels`' levels; a glyph whose outline
+/// repeats an earlier glyph's of its face counts as a repeat instead. O(g (n +
+/// k d)) for g glyphs of n commands, k kernels, and d as for [`Drawer::fill`].
 fn check_file(path: &Path, name: &str, size: f32, kernels: &[Kernel], report: &mut Report) {
     let data = fs::read(path).unwrap();
     let faces = faetype::container::faces(&data).unwrap_or(1);
     let bytes: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(data);
-    let (mut scratch, mut polygons) = (Scratch::default(), Polygons::default());
-    let mut rasterizer = Rasterizer::default();
+    let (mut scratch, mut commands) = (Scratch::default(), Vec::new());
+    let (mut trace, mut shape, mut drawer) =
+        (Trace::default(), Shape::default(), Drawer::default());
     for index in 0..faces {
         let Ok(face) = Face::parse_shared(bytes.clone(), index) else {
             continue;
@@ -115,34 +74,41 @@ fn check_file(path: &Path, name: &str, size: f32, kernels: &[Kernel], report: &m
         let transform = [scale, 0.0, 0.0, -scale, PHASE[0], PHASE[1]];
         let mut seen = HashSet::new();
         for glyph in 0..face.glyph_count {
-            polygons.clear();
-            if instance
-                .polygons(glyph, transform, &mut scratch, &mut polygons)
-                .is_err()
-            {
+            commands.clear();
+            let loaded = instance.outline(glyph, transform, &mut scratch, &mut commands);
+            if loaded.is_err() || commands.is_empty() {
                 continue;
             }
-            let Some([x0, y0, x1, y1]) = polygons.bounds() else {
-                continue;
-            };
             let mut hasher = DefaultHasher::new();
-            (&polygons.points, &polygons.ends).hash(&mut hasher);
+            format!("{commands:?}").hash(&mut hasher);
             if !seen.insert(hasher.finish()) {
                 report.repeats += 1;
                 continue;
             }
-            let (x, y) = (x0.div_euclid(UNIT), y0.div_euclid(UNIT));
-            let area = Raster {
-                x,
-                y,
-                width: (-(-x1).div_euclid(UNIT) - x) as u32,
-                height: (-(-y1).div_euclid(UNIT) - y) as u32,
-            };
-            if area.width == 0 || area.height == 0 {
-                continue;
+            for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+                trace.set(commands.iter().copied());
+                let whole = shape.set(&mut trace, &IDENTITY, rule, usize::MAX);
+                let (area, mut plain) = (shape.pixels(), None);
+                let mut draw = |kernel| {
+                    let mut out = vec![0; area.width as usize * area.height as usize];
+                    drawer.fill(kernel, &shape, &area, &mut out, area.width as usize);
+                    out
+                };
+                let differs = kernels.iter().find(|&&kernel| {
+                    let own = draw(kernel);
+                    *plain.get_or_insert_with(|| own.clone()) != own
+                });
+                let what = format!("{name} face {index} glyph {glyph} at {} px", number(size));
+                match differs {
+                    None if whole => report.passed += 1,
+                    None => report.failed.push(format!("{what}: reaches too far")),
+                    Some(kernel) => report.failed.push(format!(
+                        "{what}: {} draws otherwise than {} under {rule:?}",
+                        kernel.name(),
+                        kernels[0].name()
+                    )),
+                }
             }
-            let what = || format!("{name} face {index} glyph {glyph} at {} px", number(size));
-            check(kernels, &mut rasterizer, &polygons, &area, report, what);
         }
     }
 }

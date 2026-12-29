@@ -2,9 +2,8 @@
 //! graphs, COLRv0 layers, and SVG documents compile to one list of
 //! [`Op`]s, which [`execute`] runs on the CPU into an RGBA8 picture.
 //!
-//! An op fills a coverage [`Shape`], drawn by the path renderer
-//! ([`crate::raster::cells`]), with a [`Paint`], composited
-//! source-over; or pushes a [`Group`], whose content draws into its own
+//! An op fills a coverage [`Shape`] ([`crate::raster::edges`]) with a
+//! [`Paint`], composited source-over; or pushes a [`Group`], whose content draws into its own
 //! transparent layer until the matching pop composites it onto the layer
 //! below with its opacity, its [`Mode`], its clip, and an optional mask,
 //! whose content an [`Op::Mask`] starts. A group with a [`Filter`] draws
@@ -49,6 +48,7 @@ mod plan;
 mod tests;
 mod texture;
 mod tiles;
+mod tracer;
 
 use std::fmt;
 use std::sync::Arc;
@@ -62,17 +62,19 @@ pub use image::{Drawing, Image, Images, image_memory, max_image};
 
 pub use crate::geometry::{Affine, IDENTITY, apply, invert, multiply};
 pub(crate) use crate::image::color::fraction;
-pub use crate::raster::Shape;
+pub use crate::raster::edges::Shape;
 
 use crate::image::Size;
 use crate::image::pixels::Pixel;
-use crate::overlap::Union;
-use crate::raster::{Raster, UNION};
+use crate::raster::Raster;
+use crate::raster::edges::Drawer;
+use crate::stroke::StrokeStyle;
 use draw::draw;
 use image::Bytes;
 use pixels::Form;
 use plan::Plan;
 use tiles::Tiles;
+pub(crate) use tracer::{Traced, Tracer, Within};
 
 /// The deepest groups nest.
 pub const MAX_DEPTH: usize = 64;
@@ -80,10 +82,9 @@ pub const MAX_DEPTH: usize = 64;
 /// The widest and tallest picture: the decoders' 4.096 pixels.
 pub const MAX_SIDE: u32 = crate::image::MAX_DIMENSION;
 
-/// The widest pixels a shape rasterises in, for which a band of the
-/// rasteriser's cells takes 1 MiB when they are drawn four times as large.
-/// Two things pass a picture's own: what a filter reads around it, and an image
-/// drawn for it ([`Drawing`]), of which it shows up to √2 times its side
+/// The widest pixels a shape rasterises in. Two things pass a picture's own:
+/// what a filter reads around it, and an image drawn for it ([`Drawing`]), of
+/// which it shows up to √2 times its side
 /// under a rotation.
 pub const WIDEST: u32 = 2 * MAX_SIDE;
 
@@ -115,7 +116,7 @@ pub(crate) fn picture_area([x0, y0, x1, y1]: [f64; 4], middle: [f64; 2]) -> Opti
 /// The bytes the live layers, the rows that filters hold, and the decoded
 /// images of one picture may take while a part of it draws: 64 MiB, a template
 /// choice. It leaves out what the shapes take: the coverage of one, a byte a
-/// pixel of the rows drawn at once, and their points.
+/// pixel of the rows drawn at once, and their pieces.
 pub const MEMORY: u64 = 64 << 20;
 
 /// The most pixel operations one picture may take at any size, the cap of
@@ -132,8 +133,8 @@ pub const MAX_WORK: u64 = 1 << 31;
 ///   and of a composite, in whole blocks of eight: 1, but 2 of a composite
 ///   under a blend mode;
 /// - for each shape, 1 for each pixel of its bounds in such blocks, for both
-///   its coverage and its colour, what its lines take ([`Shape::walk`]), and 1
-///   for each of its points in each band after the first;
+///   its coverage and its colour, what its curves take ([`Shape::work`]), and 1
+///   for every eight of its pieces in each band after the first;
 /// - for each pixel painted, 2 more of a sweep gradient, 7 more of an image
 ///   that is turned or skewed, and more of a gradient that repeats or has many
 ///   stops;
@@ -141,24 +142,12 @@ pub const MAX_WORK: u64 = 1 << 31;
 ///
 /// 2²² + 2¹⁷ s + 2⁸ s² for s its [`crate::raster::work_size`], at most
 /// [`MAX_WORK`], which it reaches from 2.649 px. The floor covers a detailed
-/// picture's many lines at small sizes, 2¹⁷ s the walks along them, and
+/// picture's many curves at small sizes, 2¹⁷ s the steps along them, and
 /// 2⁸ s² the pixels of dozens of overlapping gradients. An SVG document adds
 /// to it for each element and path segment it has ([`crate::svg`]). O(1).
 pub fn max_work(size: f32) -> u64 {
     let s = crate::raster::work_size(size);
     MAX_WORK.min((1 << 22) + (1 << 17) * s + (1 << 8) * s * s)
-}
-
-/// Has `shape`, drawn at `size`, count the area once that its polygons cover
-/// together ([`Shape::unite`]), their union taking at most an eighth of 2²⁰ +
-/// 2¹⁷ s + 64 s² for s the [`crate::raster::work_size`]; and gives what that
-/// takes of the picture's [`Work`], two pixel operations a unit, each of 40 to
-/// 75 instructions, or up to 175 in an outline that crosses itself thousands of
-/// times. O(as there).
-pub(crate) fn unite(shape: &mut Shape, union: &mut Union, size: f32, most: usize) -> u64 {
-    let s = crate::raster::work_size(size);
-    let limit = (crate::raster::max_work(size) + 48 * s * s) / 8 / UNION;
-    2 * shape.unite(union, limit, most)
 }
 
 /// The pixel operations a picture has taken, and the most it may.
@@ -548,11 +537,21 @@ impl Prepared<'_> {
     /// [`crate::image::Encoded::decode`] for each encoded image, at most once
     /// for each fill that draws it in each part.
     pub fn picture(self, images: Images) -> Result<Picture, Error> {
+        self.picture_with(images, &mut Drawer::default())
+    }
+
+    /// Like [`Prepared::picture`], reusing `drawer`'s scratch buffers. O(as for
+    /// [`Prepared::picture`]).
+    pub(crate) fn picture_with(
+        self,
+        images: Images,
+        drawer: &mut Drawer,
+    ) -> Result<Picture, Error> {
         let form = match self.space {
             Space::Linear => Form::Linear,
             Space::Srgb => Form::Srgb,
         };
-        self.draw(form, images)
+        self.draw(form, images, drawer)
     }
 
     /// The pixels of a picture in [`Space::Srgb`], or, where all it paints has
@@ -565,16 +564,19 @@ impl Prepared<'_> {
             Some(_) => Form::Alpha,
             None => Form::Srgb,
         };
-        Ok((self.draw(form, images)?.pixels, color))
+        Ok((
+            self.draw(form, images, &mut Drawer::default())?.pixels,
+            color,
+        ))
     }
 
     /// The picture, its pixels in `form`. O(as for [`Self::picture`]).
-    fn draw(self, form: Form, mut images: Images) -> Result<Picture, Error> {
+    fn draw(self, form: Form, mut images: Images, drawer: &mut Drawer) -> Result<Picture, Error> {
         let Raster { width, height, .. } = self.area;
         let row = width as usize * form.bytes();
         let (mut pixels, bytes) = (Vec::new(), row * height as usize);
         self.planned
-            .draw(&mut images, form, &mut pixels, bytes, row)?;
+            .draw(&mut images, drawer, form, &mut pixels, bytes, row)?;
         Ok(Picture {
             width,
             height,
@@ -690,6 +692,7 @@ impl<'a> Planned<'a> {
     fn draw(
         self,
         images: &mut Images,
+        drawer: &mut Drawer,
         form: Form,
         pixels: &mut Vec<u8>,
         bytes: usize,
@@ -707,7 +710,7 @@ impl<'a> Planned<'a> {
             // Clear without a drawing to begin it.
             let mut pixels = vec![0; if drawings.is_empty() { bytes } else { 0 }];
             for planned in drawings {
-                planned.draw(images, form, &mut pixels, bytes, row)?;
+                planned.draw(images, drawer, form, &mut pixels, bytes, row)?;
             }
             images.drawn.insert(key, pixels);
             drawn.push(key);
@@ -724,7 +727,7 @@ impl<'a> Planned<'a> {
                 let len = row.len();
                 &mut row[start.min(len)..end.min(len)]
             });
-            surface.draw(self.ops, parts, images, form, rows)?;
+            surface.draw(self.ops, parts, images, drawer, form, rows)?;
         }
         for key in drawn {
             images.drawn.remove(&key);
@@ -842,6 +845,7 @@ impl Surface {
         ops: &[Op],
         parts: Parts,
         images: &mut Images,
+        drawer: &mut Drawer,
         form: Form,
         mut rows: impl Iterator<Item = &'p mut [u8]>,
     ) -> Result<(), Error> {
@@ -860,7 +864,7 @@ impl Surface {
             let turns = parts.held < self.encoded.all;
             let later = if turns { work * below / rows.max(1) } else { 0 };
             images.work.reserve(later);
-            let drawn = draw(&plan, images, &mut emit);
+            let drawn = draw(&plan, images, drawer, &mut emit);
             images.work.release(later);
             drawn?;
         }

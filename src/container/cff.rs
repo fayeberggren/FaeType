@@ -189,9 +189,9 @@ pub(crate) mod tests {
     use super::*;
     use crate::face::{Face, FaceInstance, Scratch};
     use crate::fit::{Mode, Reference};
-    use crate::flatten::Polygons;
     use crate::outline::cff::tests::{cff1_private, n};
     use crate::outline::{Command, IDENTITY};
+    use crate::raster::Raster;
     use crate::tables::MAX_TABLES;
     use crate::tables::cff::tests::{Parts, int};
     use crate::tables::tests::sfnt;
@@ -386,14 +386,19 @@ pub(crate) mod tests {
         assert_eq!(face.metrics().units_per_em, 2000);
         assert_eq!(advances_of(&face), [300.0, 300.0, 225.0]);
         assert_eq!(outline(&face, 1), mapped(|x, y| [x / 2.0, y]));
-        // Flattened and fitted glyphs are drawn through it too.
-        let mut polygons = Polygons::default();
+        // Glyphs are drawn and fitted through it too.
         let mut scratch = Scratch::default();
-        let transform = [0.01, 0.0, 0.0, -0.01, 0.0, 0.0];
-        face.polygons(1, transform, &mut scratch, &mut polygons)
-            .unwrap();
-        let [x0, y0, x1, y1] = polygons.bounds().unwrap();
-        assert_eq!([x0, y0, x1, y1], [128, -1792, 384, 0]);
+        let drawn = face.raster(1, 20.0, [0.0; 2], Mode::None, &mut scratch);
+        let Raster {
+            x,
+            y,
+            width,
+            height,
+        } = drawn.unwrap();
+        assert_eq!((x, y, width, height), (0, -7, 2, 7));
+        let mut pixels = [0; 2 * 7];
+        scratch.fill(&mut pixels, 2);
+        assert_eq!(pixels, [128; 2 * 7]);
         let mut fitted = Vec::new();
         face.fitted_outline(
             1,

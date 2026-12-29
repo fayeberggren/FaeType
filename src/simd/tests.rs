@@ -14,11 +14,6 @@ impl Random {
     fn below(&mut self, bound: u64) -> u64 {
         self.next() % bound
     }
-
-    /// A value on −`bound` to `bound`.
-    fn signed(&mut self, bound: i32) -> i32 {
-        (self.below(2 * bound as u64 + 1) as i64 - i64::from(bound)) as i32
-    }
 }
 
 #[test]
@@ -40,56 +35,6 @@ fn keeps_the_chosen_kernel_once_chosen() {
     for kernel in Kernel::supported() {
         assert!(!kernel.choose());
         assert_eq!(Kernel::chosen(), first);
-    }
-}
-
-#[test]
-fn round_pack_f64x2_matches_scalar_reference() {
-    let limit = f64::from(1i32 << 30);
-    let edges = [
-        -limit,
-        -limit + 0.5,
-        -limit + 1.5,
-        -3.5,
-        -2.5,
-        -1.5,
-        -0.5,
-        -0.500_000_000_000_000_1,
-        -0.499_999_999_999_999_94,
-        -0.0,
-        0.0,
-        0.499_999_999_999_999_94,
-        0.5,
-        0.500_000_000_000_000_1,
-        1.5,
-        2.5,
-        3.5,
-        limit - 1.5,
-        limit - 0.5,
-        limit,
-    ];
-    for &x in &edges {
-        for &y in &edges {
-            assert_eq!(
-                round_pack_f64x2([x, y]),
-                round_pack_f64x2_scalar([x, y]),
-                "round_pack_f64x2 mismatch on [{x}, {y}]"
-            );
-        }
-    }
-    let mut random = Random(0x243f_6a88_85a3_08d3);
-    for _ in 0..10_000 {
-        let mut coord = || {
-            let whole = f64::from(random.signed((1 << 30) - 1));
-            let frac = (random.below(16) as f64 - 8.0) / 8.0;
-            (whole + frac).clamp(-limit, limit)
-        };
-        let pair = [coord(), coord()];
-        assert_eq!(
-            round_pack_f64x2(pair),
-            round_pack_f64x2_scalar(pair),
-            "round_pack_f64x2 mismatch on {pair:?}"
-        );
     }
 }
 

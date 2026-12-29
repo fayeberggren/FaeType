@@ -26,11 +26,10 @@
 
 use std::fmt;
 
-use super::super::flatten::{Flattener, Polygons};
 use super::super::tables::cff::{Cff, Index};
 use super::super::tables::var::Store;
 use super::super::tables::{Error, Result, TRUNCATED};
-use super::{CffSink, FlattenMap, FlattenPen, Hints, MAX_STEMS, Pen, Point, Sink, Stem, Work};
+use super::{CffSink, Hints, MAX_STEMS, Pen, Point, Sink, Stem, Work};
 
 /// The operand stack's depth in CFF and in CFF2.
 pub const CFF_STACK: usize = 48;
@@ -133,38 +132,6 @@ pub(crate) fn outline_with<S: CffSink>(
     }
 }
 
-/// Decodes `glyph` directly into `polygons` within `flatten_limit` sampled
-/// points without buffering intermediate [`Command`](super::Command)s,
-/// collecting its stem hints into `hints`. Returns `(result, finished)` where
-/// `finished` is `None` if flattening exceeded `flatten_limit`.
-/// O(min(o + w, limit) + min(s, flatten_limit)) for s sampled points.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn outline_flatten(
-    source: &Source,
-    glyph: u16,
-    hints: &mut Hints,
-    scratch: &mut Scratch,
-    map: FlattenMap,
-    polygons: &mut Polygons,
-    flatten_limit: usize,
-    work: &mut Work,
-) -> (Result<()>, Option<usize>) {
-    let flattener = Flattener::new(polygons, flatten_limit);
-    if source.cff.cff2 {
-        let mut pen = FlattenPen::<false, true>::new(flattener, map);
-        let res = interpret_into::<true, _>(source, glyph, hints, scratch, &mut pen, work);
-        (res, pen.finish())
-    } else if map.premult_units.is_some() {
-        let mut pen = FlattenPen::<true, true>::new(flattener, map);
-        let res = interpret_into::<false, _>(source, glyph, hints, scratch, &mut pen, work);
-        (res, pen.finish())
-    } else {
-        let mut pen = FlattenPen::<false, true>::new(flattener, map);
-        let res = interpret_into::<false, _>(source, glyph, hints, scratch, &mut pen, work);
-        (res, pen.finish())
-    }
-}
-
 /// The smaller (`fmin`) or larger (`fmax`) of `a` and `b`, or `b` when `a` is
 /// NaN, so a bound `b` that is never NaN stays so. O(1).
 #[inline(always)]
@@ -259,9 +226,7 @@ fn width(source: &Source, glyph: u16, scratch: &mut Scratch, work: &mut Work) ->
 }
 
 /// Runs CFF (`CFF2 = false`) or CFF2 (`CFF2 = true`) decoding into `pen`,
-/// collecting stem hints into `hints`. O(min(o + w, limit)) for [`Pen`],
-/// O(min(o + w, limit) + min(s, flatten_limit)) for [`FlattenPen`] sampling
-/// s points.
+/// collecting stem hints into `hints`. O(min(o + w, limit)).
 fn interpret_into<const CFF2: bool, S: CffSink>(
     source: &Source,
     glyph: u16,
@@ -392,8 +357,7 @@ impl<S: Sink> Path<'_, S> {
     }
 
     /// Draws a curve through three points, each by its difference from the
-    /// one before. O(1) for [`Pen`], O(min(s, limit)) for [`FlattenPen`]
-    /// sampling s pieces.
+    /// one before. O(1).
     #[inline(always)]
     fn curve(&mut self, [dx0, dy0, dx1, dy1, dx2, dy2]: [f32; 6]) {
         self.open();
@@ -425,8 +389,7 @@ impl<S: Sink> Path<'_, S> {
     }
 
     /// The path operator `op`, other than a move, over `args`, of which it
-    /// draws the whole segments. O(a) for [`Pen`], O(a + min(s, limit)) for
-    /// [`FlattenPen`] sampling s curve pieces across its a operands.
+    /// draws the whole segments. O(a) for a operands.
     #[inline(always)]
     fn operator(&mut self, op: u8, args: &[f32]) {
         match op {
@@ -1049,8 +1012,7 @@ impl<'a, S: CffSink> Machine<'a, S> {
     }
 
     /// The escaped operator `12 op` over its operands `args`: a flex as its
-    /// two curves. O(1) for [`Pen`], O(min(p, limit)) for [`FlattenPen`]
-    /// sampling p curve pieces.
+    /// two curves. O(1).
     #[cold]
     #[inline(never)]
     fn escape(&mut self, op: u8, args: &[f32]) -> Result<()> {
@@ -1060,8 +1022,7 @@ impl<'a, S: CffSink> Machine<'a, S> {
     }
 
     /// Runs the charstring at `range` in the table and the subroutines it
-    /// calls. O(min(o + w, limit)) for [`Pen`], O(min(o + w, limit) +
-    /// min(s, flatten_limit)) for [`FlattenPen`] sampling s points.
+    /// calls. O(min(o + w, limit)).
     #[inline(never)]
     fn run<const CFF2: bool>(
         &mut self,

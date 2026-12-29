@@ -16,7 +16,6 @@ pub mod convert;
 pub mod discovery;
 pub mod face;
 pub mod fit;
-pub mod flatten;
 mod geometry;
 pub mod image;
 pub mod layout;
@@ -25,7 +24,6 @@ mod lookup;
 #[cfg(target_os = "linux")]
 mod map;
 pub mod outline;
-pub mod overlap;
 pub mod paint;
 pub mod raster;
 mod shader;
@@ -33,13 +31,9 @@ pub mod shape;
 #[cfg(target_os = "linux")]
 pub mod shared;
 pub mod simd;
-pub mod strips;
 pub mod stroke;
 pub mod svg;
 pub mod tables;
-#[cfg(test)]
-#[path = "../tests/common/area.rs"]
-mod test_area;
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]
 mod test_common;
@@ -51,6 +45,8 @@ mod test_fonts;
 mod test_memory;
 pub mod unicode;
 pub mod xml;
+
+pub use raster::edges::strips;
 
 /// Compiles the example of `README.md` as a doc test.
 #[cfg(all(doctest, target_os = "linux"))]

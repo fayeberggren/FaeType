@@ -1,6 +1,6 @@
-//! The stroker (`docs/design.md`, Stroker): a centre-line path to a fill
-//! outline for nonzero winding, the stroke shape of SVG 2
-//! (<https://www.w3.org/TR/SVG2/painting.html#StrokeShape>).
+//! The stroker (`docs/design.md`, Stroker): a centre-line path to the curves
+//! that bound the stroke shape of SVG 2
+//! (<https://www.w3.org/TR/SVG2/painting.html#StrokeShape>), as a [`Trace`].
 //!
 //! The path is stroked in user space and the outline transformed to device
 //! space after, so the width and the dashes scale and skew with the
@@ -10,22 +10,26 @@
 //! singular value, so the outline stays within it in device space along
 //! every axis.
 //!
-//! Each subpath, or each dash of it, is flattened into chords (`line`,
-//! `dash`), and the pen's two sides along them become one closed polygon,
-//! or two for a closed subpath (`sides`). They may overlap: nonzero winding
-//! fills their union, so the outline is always overlap-flagged.
+//! Each subpath becomes parts whose sides are cubics as well (`line`), short
+//! ones that hardly leave a straight way taken together (`chord`). Each dash
+//! of it (`dash`), or all of it, becomes the curves beside its parts, wedges at
+//! its corners, and caps (`outline`). They may lie over one another, and all
+//! wind one way: nonzero winding fills their union, and their numbers say
+//! where drawing has to look at both.
 
+mod chord;
 mod dash;
 mod line;
-mod sides;
+mod outline;
 
-use super::flatten::{self, Polygons};
 use super::geometry::largest_stretch;
-use super::outline::{Command, Transform};
-use super::raster::Path;
+use super::outline::Command;
+use super::raster::edges::cut::Around;
+use super::raster::edges::trace::{Eight, Trace};
+use chord::Chord;
 use dash::Dashes;
-use line::{Line, Segment};
-use sides::Sides;
+use line::{Line, Part};
+use outline::{Out, Outline};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -89,37 +93,51 @@ impl Default for StrokeStyle {
     }
 }
 
-/// The most points one stroke's outline may hold, 32 MiB of `f64` points,
-/// checked after every chord; a stroke past it gives an empty outline. A
-/// 24 px icon's circle takes 64 points, and an SVG stroke of 10⁵ random lines
-/// with round joins about 5,4 × 10⁵.
-pub const MAX_POINTS: usize = 1 << 21;
+/// How far an outline may lie from the stroke's, in pixels.
+const TOLERANCE: f64 = 1.0 / 64.0;
 
-/// The most vertices one stroke may flatten its path to, but for the ends
-/// that dashes add; a path past it gives an empty outline. A vertex adds 2
-/// points to the outline inside a curve, 4 where the pen runs back there, and
-/// more at a corner, so the outline of this many takes half of [`MAX_POINTS`]
-/// or more.
-pub const MAX_VERTICES: usize = MAX_POINTS / 4;
+/// What a stroke may take, and where its outline has to be right.
+#[derive(Clone, Copy, Debug)]
+pub struct Room {
+    /// The pixels that matter, `[x0, y0, x1, y1]`.
+    pub area: [f64; 4],
+    /// The bytes that its curves may take there, 32 each.
+    pub bytes: usize,
+    /// The work that it may count ([`stroke`]).
+    pub work: u64,
+}
 
-/// The most steps one stroke may take along its dashes: a piece of a segment
-/// measured for them, a length of the pattern passed, and each step of the
-/// search for where one ends. A stroke past it gives an empty outline, before
-/// any step along a segment whose dashes would not fit. A dash and its gap
-/// take 4 steps along a line, and the dash adds at least 4 points, but for a
-/// butt one of zero length, so dashes of lines that fit [`MAX_POINTS`] fit it.
-pub const MAX_DASH_STEPS: u64 = 1 << 21;
+impl Room {
+    /// All that a path asks for, which is as much as its dashes are fine.
+    pub const ALL: Room = Room {
+        area: [
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::INFINITY,
+        ],
+        bytes: usize::MAX,
+        work: u64::MAX,
+    };
+}
 
-/// The least tolerance relative to the path's extent, the longer side of
-/// its bounding box, plus half the width, in the space it is stroked in:
-/// it bounds the chords of every curve and round join, and does not
-/// change as the path moves.
-const PRECISION: f64 = 1.0 / (1u32 << 22) as f64;
+/// An outline would take more bytes than its [`Room`] has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooLarge;
 
+/// The least tolerance relative to how far the path reaches from its first
+/// point, plus half the width, in the space it is stroked in: what 64-bit floats
+/// tell apart there, with some room.
+const PRECISION: f64 = 1.0 / (1u64 << 48) as f64;
+
+/// A vector, or a point from the first one of the path, in the space that it is
+/// stroked in.
 type V = [f64; 2];
 
-/// A [`Transform`] in f64.
+/// A transform: (x, y) ↦ (a x + c y + e, b x + d y + f), as `[a, b, c, d, e, f]`.
 type Map = [f64; 6];
+
+const IDENTITY: Map = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 fn add(a: V, b: V) -> V {
     [a[0] + b[0], a[1] + b[1]]
@@ -141,67 +159,15 @@ fn cross(a: V, b: V) -> f64 {
     a[0] * b[1] - a[1] * b[0]
 }
 
-fn length(v: V) -> f64 {
-    dot(v, v).sqrt()
-}
-
-/// The unit vector along `v`, `None` for one without a length.
-fn direction(v: V) -> Option<V> {
-    let length = length(v);
-    (length > 0.0).then(|| scale(v, 1.0 / length))
-}
-
-/// The left normal of `d`: `d` turned a quarter turn counterclockwise.
-fn normal(d: V) -> V {
-    [-d[1], d[0]]
+/// `v` turned a quarter turn to the left.
+fn left(v: V) -> V {
+    [-v[1], v[0]]
 }
 
 /// The point `p` under the transform `t`.
-fn map(t: &Map, [x, y]: V) -> V {
+fn map(t: &Map, [x, y]: [f64; 2]) -> [f64; 2] {
     let [a, b, c, d, e, f] = *t;
     [a * x + c * y + e, b * x + d * y + f]
-}
-
-/// The outline of `path` stroked with `style`, transformed by `transform`,
-/// its curves and round joins and caps flattened within `tolerance` in the
-/// transform's output units: an overlap-flagged path for the rasteriser.
-/// It is empty for a width that is not positive and finite, a tolerance
-/// that is not positive and finite, non-finite coordinates, a transform
-/// that is not finite or not invertible, or a stroke past [`MAX_VERTICES`],
-/// [`MAX_DASH_STEPS`], or [`MAX_POINTS`]. With it comes the work the
-/// stroke took, which each call bounds but a caller stroking untrusted
-/// paths many times sums: a unit a command and a dash length; a vertex; a step
-/// along the dashes; and an outline point. Past the limit of vertices or of
-/// points it counts that limit. O(c + s + d + j) for c commands and dash
-/// lengths, s flattened segments, d steps along the dashes, and j join, cap,
-/// and fold segments.
-pub fn stroke(
-    path: &[Command],
-    style: &StrokeStyle,
-    transform: &Transform,
-    tolerance: f64,
-) -> (Path, u64) {
-    let mut strokes = Strokes::default();
-    let transform = transform.map(f64::from);
-    let (after, work) = strokes.outline(path, style, &transform, [1.0; 2], tolerance);
-    let Sides { points, ends, .. } = strokes.sides;
-    let at = |&p: &V| after.map_or([f32::NAN; 2], |t| map(&t, p).map(|v| v as f32));
-    let points: Vec<[f32; 2]> = points.iter().map(at).collect();
-    let finite = points.iter().flatten().all(|v| v.is_finite());
-    let (points, ends) = if finite {
-        (points, ends)
-    } else {
-        Default::default()
-    };
-    (Path::from_contours(points, ends, true), work)
-}
-
-/// Strokes paths one after another in the same memory.
-#[derive(Debug, Default)]
-pub(crate) struct Strokes {
-    line: Line,
-    dashes: Dashes,
-    sides: Sides,
 }
 
 /// What strokes a path: its style's width and shapes, in the space it is
@@ -213,179 +179,258 @@ struct Pen {
     join: Join,
     limit: f64,
     tolerance: f64,
-    /// The cosine and sine of the angle of the arc that a line along the pen
-    /// may span, and the distance from the centre of the ends of lines that
-    /// enclose what the arc does.
-    step: V,
-    reach: f64,
+    /// How near one another points are taken for one.
+    near: f64,
+    /// The sine of the angle up to which a corner is none.
+    even: f64,
 }
 
-impl Pen {
-    /// The pen of a finite and positive width, drawn within `tolerance`.
-    /// O(1).
-    fn new(style: &StrokeStyle, half: f64, tolerance: f64) -> Pen {
-        let limit = f64::from(style.miter_limit);
-        // How far off its circle a line may run, by its radius: at least four
-        // lines go around it.
-        let off = (tolerance / half).min(0.29);
-        let cosine = 2.0 * (1.0 - off) * (1.0 - off) - 1.0;
-        Pen {
-            half,
-            cap: style.cap,
-            join: style.join,
-            limit: if limit >= 0.0 { limit } else { 4.0 },
-            tolerance,
-            step: [cosine, (1.0 - cosine * cosine).sqrt()],
-            reach: half * (1.0 + off * (2.0 / 3.0)),
-        }
-    }
+/// Where the parts of a stroke go.
+struct Feed<'a> {
+    pen: Pen,
+    dashes: Dashes<'a>,
+    outline: Outline,
+    out: Out<'a>,
+    /// How many there were, and how many before this subpath.
+    count: usize,
+    before: usize,
+    /// The most work that all may take.
+    most: u64,
 }
 
-impl Strokes {
-    /// Appends the outline [`stroke`] makes, but under a transform in f64,
-    /// to `out` as polygons, its points in pixels cut to the flattener's
-    /// coordinate limit before they round, and returns the work it took. The
-    /// pixels are `scale` as many along each axis as those a non-scaling stroke
-    /// is as wide in as its style says. O(as for [`stroke`]).
-    pub(crate) fn polygons(
-        &mut self,
-        path: &[Command],
-        style: &StrokeStyle,
-        transform: &Map,
-        scale: V,
-        tolerance: f64,
-        out: &mut Polygons,
-    ) -> u64 {
-        let (after, work) = self.outline(path, style, transform, scale, tolerance);
-        if let Some(after) = after {
-            let mut from = 0;
-            for &end in &self.sides.ends {
-                flatten::polygon(
-                    self.sides.points[from..end].iter().map(|&p| map(&after, p)),
-                    out,
-                );
-                from = end;
-            }
+impl Feed<'_> {
+    /// Adds the next part of a subpath. O(d) for d dashes in it.
+    #[inline]
+    fn part(&mut self, part: Part) {
+        self.count += 1;
+        if self.is_full() {
+            return;
         }
-        work
-    }
-
-    /// Outlines `path` as [`stroke`] does into its `sides`, before what is
-    /// left of the transform, which it returns, `None` for an empty outline,
-    /// with the work it took. O(as for [`stroke`]).
-    fn outline(
-        &mut self,
-        path: &[Command],
-        style: &StrokeStyle,
-        transform: &Map,
-        [sx, sy]: V,
-        tolerance: f64,
-    ) -> (Option<Map>, u64) {
-        const IDENTITY: Map = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-        let mut work = (path.len() + style.dashes.len()) as u64;
-        let [a, b, c, d, e, f] = *transform;
-        let (before, after) = if style.non_scaling {
-            let before = [a / sx, b / sy, c / sx, d / sy, e / sx, f / sy];
-            (before, [sx, 0.0, 0.0, sy, 0.0, 0.0])
+        if self.dashes.any() {
+            let left = self.most - self.work();
+            self.dashes
+                .part(part, &self.pen, &mut self.outline, &mut self.out, left);
         } else {
-            (IDENTITY, *transform)
-        };
-        let half = f64::from(style.width) * 0.5;
-        let valid = |v: f64| v > 0.0 && v.is_finite();
-        let extent = extent(path, &before);
-        if !(valid(half) && valid(tolerance) && extent.is_finite())
-            || !transform.iter().all(|v| v.is_finite())
-            || a * d - b * c == 0.0
-        {
-            return (None, work);
+            self.outline.add(part, &self.pen, &mut self.out);
         }
-        let tolerance = (tolerance / largest_stretch(&after)).max((extent + half) * PRECISION);
-        let pen = Pen::new(style, half, tolerance);
-        self.dashes.begin(style, &pen, path.len());
-        self.line.nodes.clear();
-        self.line.vertices = 0;
-        self.sides.clear();
-
-        let whole = self.path(path, &before, &pen);
-        work += self.dashes.steps + self.line.vertices.min(MAX_VERTICES) as u64;
-        work += self.sides.points.len().min(MAX_POINTS) as u64;
-        (whole.then_some(after), work)
     }
 
-    /// Strokes the subpaths of `path`, its points under `t`, and returns
-    /// whether the stroke keeps within its limits. O(as for [`stroke`]).
-    fn path(&mut self, path: &[Command], t: &Map, pen: &Pen) -> bool {
-        let at = |p: [f32; 2]| map(t, p.map(f64::from));
-        // The start of the last subpath, and the current point, from the
-        // origin of the path's space; and whether a subpath is open, and
-        // draws, which a lone move does not.
-        let mut start = at([0.0; 2]);
-        let (mut last, mut open, mut draws) = (start, false, false);
+    /// Whether the stroke has no room left. O(1).
+    fn is_full(&self) -> bool {
+        self.work() > self.most || self.out.is_full
+    }
+
+    fn work(&self) -> u64 {
+        self.dashes.steps + (self.count + self.out.count) as u64
+    }
+}
+
+/// Makes `out` the outline of `path` stroked with `style` under `transform`, in its
+/// output's units, to be filled by nonzero winding. The pixels are `scale` as many
+/// along each axis as those a non-scaling stroke is as wide in as its style says.
+///
+/// It is empty for a width that is not positive and finite, non-finite coordinates,
+/// or a transform that is not finite or not invertible. Returns the work that the
+/// stroke took: a unit a command, a dash length, a part, a step along the dashes,
+/// and a curve. Where that would pass the `room`'s, it stops, `out` is empty, and it
+/// returns more than that. O(that). Its memory is O(the curves within the area).
+pub fn stroke(
+    path: &[Command],
+    style: &StrokeStyle,
+    transform: &Map,
+    [sx, sy]: [f64; 2],
+    room: &Room,
+    out: &mut Trace,
+) -> Result<u64, TooLarge> {
+    out.begin();
+    let work = (path.len() + style.dashes.len()) as u64;
+    let Some(most) = room.work.checked_sub(work) else {
+        return Ok(work);
+    };
+    let [a, b, c, d, e, f] = *transform;
+    let (before, after) = if style.non_scaling {
+        let before = [a / sx, b / sy, c / sx, d / sy, e / sx, f / sy];
+        (before, [sx, 0.0, 0.0, sy, 0.0, 0.0])
+    } else {
+        (IDENTITY, *transform)
+    };
+    let half = f64::from(style.width) * 0.5;
+    if !(half > 0.0 && half.is_finite())
+        || !transform.iter().all(|v| v.is_finite())
+        || a * d - b * c == 0.0
+    {
+        return Ok(work);
+    }
+    // From the first point on, so that where the path lies makes no difference.
+    let first = path.iter().map(points).find(|(_, count)| *count > 0);
+    let Some(([first, ..], _)) = first else {
+        return Ok(work);
+    };
+    let wide = |p: [f32; 2]| map(&before, p.map(f64::from));
+    let corner = wide(first);
+    let scaling = !style.non_scaling;
+    let at = |p: [f32; 2]| {
+        if scaling {
+            return [f64::from(p[0]) - corner[0], f64::from(p[1]) - corner[1]];
+        }
+        let [x, y] = wide(p);
+        [x - corner[0], y - corner[1]]
+    };
+    let origin = at([0.0; 2]);
+    let (mut lo, mut hi, mut sum) = if matches!(path.first(), Some(Command::Move(_))) {
+        ([0.0; 2], [0.0; 2], 0.0)
+    } else {
+        (origin, origin, (origin[0] + origin[1]) * 0.0)
+    };
+    for command in path {
+        let (points, count) = points(command);
+        for &p in &points[..count] {
+            let [x, y] = at(p);
+            // NaN if one is not finite, which `min`/`max` pass over.
+            sum += (x + y) * 0.0;
+            lo = [lo[0].min(x), lo[1].min(y)];
+            hi = [hi[0].max(x), hi[1].max(y)];
+        }
+    }
+    let far = lo[0]
+        .abs()
+        .max(hi[0].abs())
+        .max(lo[1].abs())
+        .max(hi[1].abs());
+    if sum != 0.0 || !far.is_finite() {
+        return Ok(work);
+    }
+    let blur = (far + half) * PRECISION;
+    let tolerance = (TOLERANCE / largest_stretch(&after)).max(blur);
+    let limit = f64::from(style.miter_limit);
+    let pen = Pen {
+        half,
+        cap: style.cap,
+        join: style.join,
+        limit: if limit >= 0.0 { limit } else { 4.0 },
+        tolerance,
+        near: (tolerance / 16.0).max(blur),
+        even: (0.5 * tolerance / half).min(1.0 / 256.0),
+    };
+    let mut m = after;
+    [m[4], m[5]] = map(&after, corner);
+    // How far the stroke can reach from the path's control points.
+    let reach = half
+        * match pen.join {
+            Join::Miter => pen.limit.clamp(2.0, 1500.0),
+            _ => 2.0,
+        };
+    let from = [lo[0] - reach, lo[1] - reach, hi[0] + reach, hi[1] + reach];
+    let spans = [0, 1].map(|axis| {
+        let ways = [m[axis], m[2 + axis]];
+        let moved = m[4 + axis];
+        (0..2).fold([moved, moved], |[low, high], i| {
+            let [a, b] = [from[i] * ways[i], from[2 + i] * ways[i]];
+            [low + a.min(b), high + a.max(b)]
+        })
+    });
+    let around = Around { area: room.area };
+    if around.sides(spans) != 0 {
+        return Ok(work);
+    }
+    let dashes = Dashes::new(style, &pen);
+    let line = Line::new(origin, Chord::new(&pen, dashes.any()));
+    let out = Out {
+        trace: out,
+        m,
+        count: 0,
+        around: (!around.holds(spans)).then_some(around),
+        max_curves: (room.bytes / size_of::<Eight>()).saturating_mul(8),
+        kept: 0,
+        corners: [[f32::INFINITY; 2], [f32::NEG_INFINITY; 2]],
+        is_full: false,
+    };
+    let mut feed = Feed {
+        pen,
+        dashes,
+        outline: Outline::default(),
+        out,
+        count: 0,
+        before: 0,
+        most,
+    };
+    feed.path(path, at, line);
+    if feed.is_full() {
+        feed.out.trace.begin();
+    } else if feed.out.around.is_some() && !feed.out.trace.eights().is_empty() {
+        // Its curves no longer close where any were dropped, and extent reads starts.
+        for corner in feed.out.corners {
+            feed.out.trace.cubic([corner; 4], 0);
+        }
+    }
+    if feed.out.is_full {
+        return Err(TooLarge);
+    }
+    Ok(work + feed.work())
+}
+
+impl Feed<'_> {
+    /// Adds the subpaths of `path`, whose points `at` places, by way of `line`,
+    /// while it has room. O(as for [`stroke`]).
+    fn path(&mut self, path: &[Command], at: impl Fn([f32; 2]) -> V, mut line: Line) {
+        // The start of the last subpath, at first the origin of the path's space;
+        // and whether a subpath is open, and draws, which a lone move does not.
+        let mut start = line.at;
+        let (mut open, mut draws) = (false, false);
         for command in path {
-            let segment = match *command {
+            match *command {
                 Command::Move(p) => {
-                    if draws && !self.subpath(start, false, pen) {
-                        return false;
+                    if draws {
+                        self.subpath(&mut line, start, false);
                     }
-                    (start, last) = (at(p), at(p));
+                    start = at(p);
+                    line.start(start);
                     (open, draws) = (true, false);
                     continue;
                 }
-                Command::Line(p) => Segment::line(last, at(p)),
-                Command::Quad(c, p) => Segment::quadratic(last, at(c), at(p)),
-                Command::Cubic(c, d, p) => Segment::cubic([last, at(c), at(d), at(p)]),
-                Command::Close if open => Segment::line(last, start),
-                Command::Close => continue,
-            };
-            (open, draws) = (true, true);
-            // One of zero length draws nothing itself.
-            if let Some(segment) = segment {
-                last = segment.end;
-                let whole = if self.dashes.any() {
-                    self.dash(&segment, pen)
-                } else {
-                    self.line.follow(&segment, [0.0, 1.0], pen)
-                };
-                if !whole {
-                    return false;
+                Command::Line(e) => line.line(at(e), self),
+                Command::Quad(b, e) => {
+                    let (a, b, e) = (line.at, at(b), at(e));
+                    let toward = |a: V| add(a, scale(sub(b, a), 2.0 / 3.0));
+                    line.curve([toward(a), toward(e), e], self);
+                }
+                Command::Cubic(b, c, e) => line.curve([at(b), at(c), at(e)], self),
+                Command::Close => {
+                    if open {
+                        line.line(start, self);
+                        self.subpath(&mut line, start, true);
+                        line.start(start);
+                    }
+                    (open, draws) = (false, false);
+                    continue;
                 }
             }
-            if *command == Command::Close {
-                if !self.subpath(start, true, pen) {
-                    return false;
-                }
-                (last, open, draws) = (start, false, false);
+            (open, draws) = (true, true);
+            if self.is_full() {
+                return;
             }
         }
-        !draws || self.subpath(start, false, pen)
+        if draws {
+            self.subpath(&mut line, start, false);
+        }
     }
 
-    /// Strokes what is left of the subpath that starts at `start` and forgets
-    /// it, and returns whether the stroke keeps within its limits. O(n + k)
-    /// for n nodes left and k outline points.
-    fn subpath(&mut self, start: V, closed: bool, pen: &Pen) -> bool {
-        let Strokes {
-            line: Line { nodes, .. },
-            dashes,
-            sides,
-        } = self;
-        if nodes.is_empty() && dashes.at == 0.0 {
+    /// Ends the subpath that `line` has gone and that starts at `start`. O(1), and
+    /// O(d) for the d dashes in its last part.
+    fn subpath(&mut self, line: &mut Line, start: V, closed: bool) {
+        line.done(self);
+        if self.count == self.before && self.dashes.is_dash() {
             // One of zero length lies along +x.
-            let whole = !dashes.on() || sides.dot(pen, start, [1.0, 0.0]);
-            dashes.restart();
-            return whole;
+            self.outline.add(
+                Part::dot(start, [1.0, 0.0], false),
+                &self.pen,
+                &mut self.out,
+            );
         }
-        if closed && let (Some(last), [first, rest @ ..]) = (nodes.last_mut(), &dashes.first[..]) {
-            // Its last dash goes on into its first.
-            last.normals[1] = first.normals[1];
-            nodes.extend_from_slice(rest);
-            dashes.first.clear();
-        }
-        let whole = (nodes.is_empty() || sides.run(pen, nodes, closed && dashes.leads))
-            && (dashes.first.is_empty() || sides.run(pen, &dashes.first, false));
-        nodes.clear();
-        dashes.restart();
-        whole
+        self.outline
+            .done(closed, self.dashes.leads(), &self.pen, &mut self.out);
+        self.dashes.begin();
+        self.before = self.count;
     }
 }
 
@@ -398,24 +443,6 @@ fn points(command: &Command) -> ([[f32; 2]; 3], usize) {
         Command::Cubic(c, d, p) => ([c, d, p], 3),
         Command::Close => ([NONE; 3], 0),
     }
-}
-
-/// The longer side of the bounding box of the path's points under `t`, 0
-/// without points, not finite when one is not. O(c) for c commands.
-fn extent(path: &[Command], t: &Map) -> f64 {
-    let (mut low, mut high) = ([f64::MAX; 2], [f64::MIN; 2]);
-    let mut sum = 0.0;
-    for command in path {
-        let (points, count) = points(command);
-        for p in &points[..count] {
-            let p = map(t, p.map(f64::from));
-            // NaN if one is not finite, which `min` and `max` pass over.
-            sum += (p[0] + p[1]) * 0.0;
-            low = [low[0].min(p[0]), low[1].min(p[1])];
-            high = [high[0].max(p[0]), high[1].max(p[1])];
-        }
-    }
-    (high[0] - low[0]).max(high[1] - low[1]).max(0.0) + sum
 }
 
 /// A centre-line path with the style it is stroked in, as an atlas key

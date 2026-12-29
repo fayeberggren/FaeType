@@ -11,7 +11,7 @@
 //! kernel divides only non-negative values, where truncating and flooring
 //! division agree.
 
-use std::ops::{Add, BitAnd, BitOr, Div, Mul, Not, Rem, Shl, Shr, Sub};
+use std::ops::{Add, BitAnd, BitOr, BitXor, Div, Mul, Not, Rem, Shl, Shr, Sub};
 
 use super::ir::{self, Binary, Compare, Expr, Function, Scalar, Value};
 
@@ -119,6 +119,7 @@ macro_rules! integer {
         operator!($name, $literal, Rem, rem, Binary::Rem);
         operator!($name, $literal, BitAnd, bitand, Binary::BitAnd);
         operator!($name, $literal, BitOr, bitor, Binary::BitOr);
+        operator!($name, $literal, BitXor, bitxor, Binary::BitXor);
         operator!($name, $literal, Shl, shl, Binary::Shl);
         operator!($name, $literal, Shr, shr, Binary::Shr);
     };
@@ -194,6 +195,11 @@ impl I32 {
 
     pub fn max(self, other: impl Into<I32>) -> I32 {
         define(Expr::Call(Function::Max, vec![self.0, other.into().0]))
+    }
+
+    /// How many of its bits are set.
+    pub fn count_ones(self) -> I32 {
+        define(Expr::BitCount(self.0))
     }
 
     /// The same bits as a `U32`.

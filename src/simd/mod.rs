@@ -1,7 +1,7 @@
 //! The CPU's levels of SIMD instructions (`docs/design.md`, SIMD kernels),
 //! and helpers with a form for each.
 //!
-//! The [cells](crate::raster::cells) and the paint pipeline's loops over
+//! The [edges](crate::raster::edges) and the paint pipeline's loops over
 //! pixels are compiled for each level and run at the [`Kernel`] chosen once
 //! per process from the CPU's features, unless [`Kernel::choose`] fixes
 //! another the CPU runs first. The helpers here are chosen at compile time.
@@ -141,59 +141,6 @@ impl Kernel {
             Level::Avx2 => unsafe { avx2(task) },
             _ => task.run(),
         }
-    }
-}
-
-/// Scalar reference for [`round_pack_f64x2`]: rounds two `f64` values within
-/// `±2³⁰` to nearest `i32` (ties to even) via the IEEE-754 `2⁵² + 2⁵¹` shift
-/// and packs them into one `u64`. O(1).
-#[cfg(any(
-    test,
-    not(any(
-        all(target_arch = "x86_64", target_feature = "sse2"),
-        all(
-            target_arch = "aarch64",
-            target_feature = "neon",
-            target_endian = "little"
-        )
-    ))
-))]
-#[inline(always)]
-fn round_pack_f64x2_scalar(p: [f64; 2]) -> u64 {
-    const SHIFT: f64 = 6_755_399_441_055_744.0;
-    let x = (p[0] + SHIFT).to_bits() as u32;
-    let y = (p[1] + SHIFT).to_bits() as u32;
-    u64::from(x) | (u64::from(y) << 32)
-}
-
-/// Rounds two `f64` coordinates (each within `±2³⁰`) to nearest `i32`, ties
-/// to even, and returns them packed into one `u64` (`x` in the low 32 bits,
-/// `y` in the high 32 bits). Chosen at compile time for the build target's
-/// instruction set. O(1).
-#[inline(always)]
-pub(crate) fn round_pack_f64x2(p: [f64; 2]) -> u64 {
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    {
-        x86::round_pack_f64x2_sse2(p)
-    }
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_feature = "neon",
-        target_endian = "little"
-    ))]
-    {
-        aarch64::round_pack_f64x2_neon(p)
-    }
-    #[cfg(not(any(
-        all(target_arch = "x86_64", target_feature = "sse2"),
-        all(
-            target_arch = "aarch64",
-            target_feature = "neon",
-            target_endian = "little"
-        )
-    )))]
-    {
-        round_pack_f64x2_scalar(p)
     }
 }
 

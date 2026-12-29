@@ -15,8 +15,7 @@ pub mod variation;
 use std::ops::Range;
 use std::sync::OnceLock;
 
-use super::flatten::{Flattener, Polygons};
-use super::raster::UNIT;
+use super::raster::edges::trace::Trace;
 use super::tables::cff::{Cff, Cids, HintValues};
 use super::tables::glyf::Loca;
 use super::tables::gvar::Gvar;
@@ -262,10 +261,9 @@ impl<'a> Pen<'a> {
     }
 }
 
-/// Destination for decoded outline commands (`glyf`, `CFF `, `CFF2`): either a
-/// [`Pen`] (or `glyf`'s pre-reserved command slots) recording [`Command`]s, or
-/// a [`FlattenPen`] streaming mapped points straight into
-/// [`Polygons`].
+/// Destination for decoded outline commands (`glyf`, `CFF `, `CFF2`): a [`Pen`]
+/// (or `glyf`'s pre-reserved command slots) recording [`Command`]s, or that of a
+/// [`Trace`](super::raster::edges::trace::Trace), which draws them.
 pub(crate) trait Sink {
     /// Midpoint of `(ax, ay)` and `(bx, by)` in font units; identity-kept
     /// command slots add `+ 0.0` to match [`Mapping::map`]'s canonical zero.
@@ -278,13 +276,10 @@ pub(crate) trait Sink {
     fn move_to(&mut self, x: f32, y: f32);
     /// Appends a line segment to `(x, y)`. O(1).
     fn line_to(&mut self, x: f32, y: f32);
-    /// Appends a quadratic curve through `(cx, cy)` to `(px, py)`. O(1) for
-    /// [`Pen`], O(min(s, limit)) for [`FlattenPen`] sampling s pieces within
-    /// its point limit.
+    /// Appends a quadratic curve through `(cx, cy)` to `(px, py)`. O(1).
     fn quad_to(&mut self, cx: f32, cy: f32, px: f32, py: f32);
     /// Appends a cubic curve through `(c0x, c0y)` and `(c1x, c1y)` to
-    /// `(px, py)`. O(1) for [`Pen`], O(min(s, limit)) for [`FlattenPen`]
-    /// sampling s pieces within its point limit.
+    /// `(px, py)`. O(1).
     fn cubic_to(&mut self, c0x: f32, c0y: f32, c1x: f32, c1y: f32, px: f32, py: f32);
     /// Closes the current contour if one is open. O(1).
     fn close(&mut self);
@@ -355,227 +350,6 @@ impl Sink for Pen<'_> {
     #[inline(always)]
     fn close(&mut self) {
         Pen::close(self);
-    }
-}
-
-/// Minimum non-zero magnitude (`2^-70`) for a diagonal transform entry so
-/// pre-multiplying by [`UNIT`] (`256.0`) preserves exact IEEE-754 rounding
-/// for coordinates quantised to multiples of `2^-16` (simple `glyf` and CFF1)
-/// without subnormals.
-const MIN_PREMULT: f32 = f32::from_bits((127 - 70) << 23);
-
-/// Clamps a finite coordinate to `[-limit, limit]`. O(1).
-#[inline(always)]
-fn clamp_finite(value: f32, limit: f32) -> f32 {
-    let neg = -limit;
-    let v = if value > neg { value } else { neg };
-    if v < limit { v } else { limit }
-}
-
-/// Precomputed transform for direct outline-to-polygons flattening: maps
-/// font-unit points straight into `f64` raster units (`1/256 px`), each
-/// within ±4.000.000 px and so within the flattener's coordinate limit.
-#[derive(Clone, Copy)]
-pub(crate) struct FlattenMap {
-    mapping: Mapping,
-    /// `transform[1]` and `transform[2]` are `+0.0`, so `apply` reduces to
-    /// `[t[0] * x + t[4], t[3] * y + t[5]]`.
-    diagonal: bool,
-    /// Pre-multiplied `[t[0]*256, t[3]*256, t[4]*256, t[5]*256]` for
-    /// `2^-16`-quantised finite coordinates (simple `glyf` and CFF1) when
-    /// `diagonal` and every non-zero entry has magnitude
-    /// `>= MIN_PREMULT`.
-    pub(crate) premult_units: Option<[f32; 4]>,
-}
-
-impl FlattenMap {
-    /// Builds a direct outline-to-raster-unit mapper for `transform` and
-    /// `units_per_em`, `None` when it may map a point past ±4.000.000 px.
-    /// O(1).
-    #[inline]
-    pub(crate) fn new(transform: Transform, units_per_em: u16) -> Option<Self> {
-        let mapping = Mapping::new(transform, units_per_em);
-        let limit = f64::from(mapping.limit);
-        let [a, b, c, d, e, f] = transform;
-        let bound = |x: f32, y: f32, offset: f32| {
-            let [x, y, offset] = [x, y, offset].map(|v| f64::from(v).abs());
-            x * limit + y * limit + offset
-        };
-        if !(bound(a, c, e) <= 4_000_000.0 && bound(b, d, f) <= 4_000_000.0) {
-            return None;
-        }
-        let diagonal = b.to_bits() == 0 && c.to_bits() == 0;
-        let units = [a, d, e, f];
-        let exact = |v: &f32| *v == 0.0 || v.abs() >= MIN_PREMULT;
-        Some(Self {
-            mapping,
-            diagonal,
-            premult_units: (diagonal && units.iter().all(exact))
-                .then(|| units.map(|v| v * UNIT as f32)),
-        })
-    }
-
-    /// Maps a guaranteed-finite `p` under pre-multiplied raster-unit diagonal
-    /// coefficients `[sx*256, sy*256, tx*256, ty*256]`. O(1).
-    #[inline(always)]
-    fn map_units_premult(&self, [x, y]: Point, units: [f32; 4]) -> [f64; 2] {
-        let limit = self.mapping.limit;
-        let x = clamp_finite(x, limit);
-        let y = clamp_finite(y, limit);
-        [
-            f64::from(units[0] * x + units[2]),
-            f64::from(units[1] * y + units[3]),
-        ]
-    }
-
-    /// Maps `p` straight into `f64` raster units for any transform or
-    /// offset. O(1).
-    #[inline(always)]
-    pub(crate) fn map_units(&self, p: Point) -> [f64; 2] {
-        if self.diagonal && self.mapping.offset == [0.0, 0.0] {
-            let x = self.mapping.clamp(p[0]);
-            let y = self.mapping.clamp(p[1]);
-            let t = &self.mapping.transform;
-            let unit = f64::from(UNIT);
-            [
-                f64::from(t[0] * x + t[4]) * unit,
-                f64::from(t[3] * y + t[5]) * unit,
-            ]
-        } else {
-            self.map_units_general(p)
-        }
-    }
-
-    /// General fallback of [`FlattenMap::map_units`] for off-diagonal
-    /// transforms (e.g. rotated COLRv1 layers) or non-zero offsets. O(1).
-    #[cold]
-    #[inline(never)]
-    fn map_units_general(&self, p: Point) -> [f64; 2] {
-        let mapped = self.mapping.map(p);
-        let unit = f64::from(UNIT);
-        [f64::from(mapped[0]) * unit, f64::from(mapped[1]) * unit]
-    }
-}
-
-/// [`Sink`] that maps outline commands (`glyf`, `CFF `, `CFF2`) straight into
-/// an owned [`Flattener`], skipping intermediate [`Command`] buffering.
-/// `PREMULT` is true when `map.premult_units` holds exact pre-multiplied
-/// diagonal raster-unit coefficients and coordinates are guaranteed finite
-/// multiples of `2^-16` (simple unvaried `glyf` and CFF1). `COUNT` is true
-/// for CFF/CFF2, whose pens are [`CffSink`]s that count commands and offset
-/// points, and false for `glyf`, which needs neither.
-pub(crate) struct FlattenPen<'a, const PREMULT: bool, const COUNT: bool> {
-    flattener: Flattener<'a>,
-    map: FlattenMap,
-    units: [f32; 4],
-    offset_zero: bool,
-    commands: usize,
-    open: bool,
-}
-
-impl<'a, const PREMULT: bool, const COUNT: bool> FlattenPen<'a, PREMULT, COUNT> {
-    /// Creates a direct-flattening pen owning `flattener` with `map`. When
-    /// `PREMULT` is true, `map.premult_units` must be `Some`. O(1).
-    #[inline(always)]
-    pub(crate) fn new(flattener: Flattener<'a>, map: FlattenMap) -> Self {
-        let units = if PREMULT {
-            map.premult_units.expect("PREMULT requires premult_units")
-        } else {
-            [0.0; 4]
-        };
-        Self {
-            flattener,
-            map,
-            units,
-            offset_zero: true,
-            commands: 0,
-            open: false,
-        }
-    }
-
-    /// Finishes the owned flattener and returns the sampled point count, or
-    /// `None` if the sample limit was exceeded. O(1).
-    #[inline(always)]
-    pub(crate) fn finish(self) -> Option<usize> {
-        self.flattener.finish()
-    }
-
-    /// Maps one font-unit point into `f64` raster units. O(1).
-    #[inline(always)]
-    fn map_point(&self, p: Point) -> [f64; 2] {
-        if PREMULT {
-            if !COUNT || self.offset_zero {
-                self.map.map_units_premult(p, self.units)
-            } else {
-                self.map.map_units_general(p)
-            }
-        } else {
-            self.map.map_units(p)
-        }
-    }
-}
-
-impl<const PREMULT: bool> CffSink for FlattenPen<'_, PREMULT, true> {
-    #[inline(always)]
-    fn set_offset(&mut self, offset: Point) {
-        self.map.mapping.offset = offset;
-        self.offset_zero = offset == [0.0, 0.0];
-    }
-
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.commands
-    }
-}
-
-impl<const PREMULT: bool, const COUNT: bool> Sink for FlattenPen<'_, PREMULT, COUNT> {
-    #[inline(always)]
-    fn move_to(&mut self, x: f32, y: f32) {
-        if COUNT {
-            self.commands += 1 + usize::from(self.open);
-            self.open = true;
-        }
-        let u = self.map_point([x, y]);
-        self.flattener.move_to_units(u);
-    }
-
-    #[inline(always)]
-    fn line_to(&mut self, x: f32, y: f32) {
-        if COUNT {
-            self.commands += 1;
-        }
-        let u = self.map_point([x, y]);
-        self.flattener.line_to_units(u);
-    }
-
-    #[inline(always)]
-    fn quad_to(&mut self, cx: f32, cy: f32, px: f32, py: f32) {
-        if COUNT {
-            self.commands += 1;
-        }
-        let c = self.map_point([cx, cy]);
-        let p = self.map_point([px, py]);
-        self.flattener.quad_to_units(c, p);
-    }
-
-    #[inline(never)]
-    fn cubic_to(&mut self, c0x: f32, c0y: f32, c1x: f32, c1y: f32, px: f32, py: f32) {
-        if COUNT {
-            self.commands += 1;
-        }
-        let c0 = self.map_point([c0x, c0y]);
-        let c1 = self.map_point([c1x, c1y]);
-        let p = self.map_point([px, py]);
-        self.flattener.cubic_to_units(c0, c1, p);
-    }
-
-    #[inline(always)]
-    fn close(&mut self) {
-        if COUNT && self.open {
-            self.commands += 1;
-            self.open = false;
-        }
-        self.flattener.close();
     }
 }
 
@@ -982,34 +756,32 @@ impl Outlines {
         }
     }
 
-    /// Streams `glyph`'s unfitted outline under `map` directly into `polygons`
-    /// within `work`'s limit and `limit` flattened points, collecting its CFF
-    /// stem hints into `scratch.hints`. O(p + min(s, limit)) for p outline
-    /// points and s points sampled.
+    /// Streams `glyph`'s unfitted outline directly into `trace` within `work`'s
+    /// limit, collecting its CFF stem hints into `scratch.hints`. O(min(w, limit))
+    /// for w work units.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn flatten<'a>(
+    pub(crate) fn trace<'a>(
         &'a self,
         data: &'a [u8],
         at: Option<&'a At>,
         vmtx: impl FnOnce(&'a [u8]) -> Option<Metrics<'a>>,
         gvar: impl FnOnce(&'a [u8]) -> Option<Gvar<'a>>,
         glyph: u16,
-        map: FlattenMap,
         scratch: &mut Scratch,
         work: &mut Work,
-        polygons: &mut Polygons,
-        limit: usize,
-    ) -> (Result<()>, Option<usize>) {
+        trace: &mut Trace,
+    ) -> Result<()> {
         if let Some(source) = self.glyf_source(data, at, vmtx, gvar) {
             let coords = at.map_or(&[][..], |at| &at.coords);
-            let glyf = &mut scratch.glyf;
-            glyf::outline_flatten(&source, glyph, coords, glyf, map, polygons, limit, work)
+            glyf::outline_trace(&source, glyph, coords, &mut scratch.glyf, trace, work)
         } else if let Some(source) = self.cff_source(data, at) {
             let (hints, cff) = (&mut scratch.hints, &mut scratch.cff);
-            cff::outline_flatten(&source, glyph, hints, cff, map, polygons, limit, work)
+            let mut pen = trace.pen();
+            cff::outline_with(&source, glyph, hints, cff, &mut pen, work).map(|()| pen.finish())
         } else {
-            (Ok(()), Some(0))
+            trace.begin();
+            Ok(())
         }
     }
 }

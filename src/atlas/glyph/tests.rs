@@ -966,40 +966,45 @@ fn ebdt_bitmaps_without_a_page_are_kept_as_images() {
     assert!(matches!(draw(&mut atlas, false), Drawn::Entry(found) if found == slot));
 }
 
-/// An outline whose union takes too long is drawn here for the caller to
+/// An outline whose touches pass the GPU's scratch is drawn here for the caller to
 /// upload, and larger than an entry kept as an image, found the next frame.
 #[test]
 fn an_outline_whose_union_takes_too_long_is_uploaded_or_kept_as_an_image() {
-    // 40 bars that lean right across 40 that lean left, 8,1 em wide.
-    let bars: Vec<Vec<(i16, i16, bool)>> = (0..80i16)
+    // 1.000 flat curved slivers (2.000 curves) across 1,2 em: at 200 px (style 800,
+    // 240 px wide <= MAX_ENTRY) and 300 px (style 1.200, 360 px > MAX_ENTRY) their
+    // touches pass the 16 MiB GPU scratch while staying within max_fill.
+    let slivers: Vec<Vec<(i16, i16, bool)>> = (0..1000i16)
         .map(|i| {
-            let low = 100 * (i / 2) + 4000 * (i % 2);
-            let high = low + 4000 - 8000 * (i % 2);
-            let places = [(low, 0), (high, 8000), (high + 50, 8000), (low + 50, 0)];
-            places.map(|(x, y)| (x, y, true)).to_vec()
+            let y = (i % 100) * 5;
+            vec![
+                (0, y, true),
+                (600, y + 60, false),
+                (1200, y + 10, true),
+                (600, y + 40, false),
+            ]
         })
         .collect();
-    let face = face_of(&[Vec::new(), simple_glyph(&bars, true)], &[]);
+    let face = face_of(&[Vec::new(), simple_glyph(&slivers, true)], &[]);
     let mut pages = Pages::new([1, 0]);
-    let [small, large] = [style(64, 0), style(160, 0)];
+    let [small, large] = [style(800, 0), style(1200, 0)];
     let direct = [&small, &large].map(|style| direct_outline(&face, 1, style).unwrap());
     for frame in 0..2 {
         pages.begin_frame();
         let entry = pages.draw(&face, 1, &small).unwrap();
         assert!(entry.slot.is_some());
         assert_eq!(entry.pixels(), direct[0]);
-        assert!(frame > 0 || pages.scratch.figure().shape().is_large());
+        assert!(frame > 0 || !pages.scratch.figure().suits_gpu());
         let image = pages.draw(&face, 1, &large).unwrap();
         assert!(image.width > MAX_ENTRY);
         assert_eq!(image, direct[1]);
-        assert!(frame > 0 || pages.scratch.figure().shape().is_large());
+        assert!(frame > 0 || !pages.scratch.figure().suits_gpu());
         assert_eq!(pages.atlas.images.len(), 1);
     }
     let refuse = &mut |_, _, _| false;
     let scratch = &mut Scratch::default();
     let drawn = pages.atlas.glyph(&face, 1, &large, scratch, refuse);
     assert!(matches!(drawn, Drawn::Image(_)));
-    assert!(scratch.figure().shape().polylines().points.is_empty());
+    assert_eq!(scratch.figure().raster(), Raster::default());
 }
 
 /// An image past the budget alone still draws, each frame anew, and is

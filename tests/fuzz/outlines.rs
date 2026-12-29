@@ -4,13 +4,13 @@
 //! takes as the design does, which tells whether an outline loads, and what
 //! stops one that doesn't.
 
-use faetype::face::{self, FaceInstance, MAX_FLATTENED, Scratch};
+use faetype::face::{FaceInstance, Scratch};
 use faetype::fit::Mode;
-use faetype::flatten::{Polygons, flatten_within};
 use faetype::outline::cff::{CFF_STACK, CFF2_STACK, MAX_OPS, MAX_SUBR_DEPTH};
 use faetype::outline::glyf::{MAX_DEPTH, MAX_POINTS, MAX_VISITS};
 use faetype::outline::{Command, IDENTITY, MAX_WORK};
-use faetype::raster::{self, Raster};
+use faetype::raster::edges::trace::Trace;
+use faetype::raster::{self, FillRule, Shape};
 use faetype::tables::Error;
 
 use crate::built::{self, Table};
@@ -108,9 +108,9 @@ fn points(command: &Command) -> Vec<[f32; 2]> {
     }
 }
 
-/// Whether `glyph`, which loads, flattens and rasterises at a random size where
-/// it keeps to the limits of both, and only there: its outline's commands,
-/// flattened and their fill counted apart, tell. O(limits).
+/// Whether `glyph`, which loads and rasterises at a random size where it keeps
+/// to its fill-work limit, and only there, matches its commands drawn apart.
+/// O(limits).
 fn draws(
     random: &mut Random,
     instance: &FaceInstance,
@@ -124,87 +124,21 @@ fn draws(
     instance
         .outline(glyph, transform, scratch, &mut commands)
         .expect("it loads");
-    let mut polygons = Polygons::default();
-    let sampled = flatten_within(&commands, &mut polygons, MAX_FLATTENED);
-    let mut streamed = Polygons::default();
-    let flattened = instance.polygons(glyph, transform, scratch, &mut streamed);
-    if sampled.is_none() {
-        polygons.clear();
-    }
-    let fits = sampled.map(|_| ()).ok_or(Error::Limit("flattened points"));
-    if flattened != fits || (&streamed.points, &streamed.ends) != (&polygons.points, &polygons.ends)
-    {
-        return Err(format!(
-            "{flattened:?}, not {fits:?}, or other points at {size} px"
-        ));
-    }
-
-    let unit = raster::UNIT;
-    let mut fits = Some(false);
-    if let (Some(sampled), Some([x0, y0, x1, y1])) = (sampled, polygons.bounds()) {
-        let [left, top] = [x0, y0].map(|least| least.div_euclid(unit));
-        let [right, bottom] = [x1, y1].map(|most| -(-most).div_euclid(unit));
-        let raster = Raster {
-            x: left,
-            y: top,
-            width: (right - left) as u32,
-            height: (bottom - top) as u32,
-        };
-        if sampled <= face::max_flattened(size) && raster.width.min(raster.height) > 0 {
-            fits = fills(&polygons, raster, size);
-        }
-    }
+    let (mut trace, mut shape) = (Trace::default(), Shape::default());
+    trace.set(commands);
+    let most = raster::max_fill(size);
+    let eights = (most / 16).min(1 << 18).div_ceil(8) as usize;
+    let whole = shape.set(&mut trace, &IDENTITY, FillRule::NonZero, eights);
+    let raster = shape.pixels();
+    let fits = whole && shape.takes_at_most(&raster, most) && raster.width > 0 && raster.height > 0;
     // `.notdef`, which is empty, stands for a glyph past a limit.
     let drawn = instance.raster(glyph, size, [0.0; 2], Mode::None, scratch);
-    if fits.is_some_and(|fits| fits != drawn.is_some()) {
+    if fits != drawn.is_some() {
         return Err(format!(
-            "{drawn:?} at {size} px, where its fill keeps its limits: {fits:?}"
+            "{drawn:?} at {size} px, where its fill keeps its limits: {fits}"
         ));
     }
     Ok(())
-}
-
-/// Whether filling `polygons` in `raster` keeps to the limits at `size` px,
-/// counted a line at a time as `docs/design.md` has it (Fill work). `None`
-/// where their union tells: when that is too dear they draw four times as
-/// large, for up to four times as much. O(p) for p points.
-fn fills(polygons: &Polygons, raster: Raster, size: f32) -> Option<bool> {
-    let (unit, corner) = (raster::UNIT, [raster.x, raster.y]);
-    let [x0, y0, x1, y1] = polygons.bounds()?;
-    // The longest a line stays whole.
-    let whole = 1024 * unit as u32;
-    let cut = x0.abs_diff(x1).max(y0.abs_diff(y1)) > whole;
-    let (mut walked, mut tiles) = (0, 0);
-    for contour in polygons.contours() {
-        // Its first point, and then the end of each line.
-        walked += 8;
-        tiles += 1;
-        let from = contour.iter().cycle().skip(contour.len() - 1);
-        for (from, to) in from.zip(contour) {
-            let mut long = 0;
-            for axis in 0..2 {
-                let ends = [from, to].map(|point| point[axis] - corner[axis] * unit);
-                let edges = |side| {
-                    let [a, b] = ends.map(|at| at.div_euclid(side));
-                    u64::from(a.abs_diff(b))
-                };
-                walked += 8 * edges(unit);
-                tiles += edges(16 * unit);
-                long = long.max(ends[0].abs_diff(ends[1]));
-            }
-            walked += 8 * if cut {
-                u64::from(long.div_ceil(whole))
-            } else {
-                1
-            };
-        }
-    }
-    let pixels = u64::from(raster.width) * u64::from(raster.height);
-    let keeps = |walks, fill| walks <= raster::max_work(size) && fill <= face::max_fill(size);
-    match keeps(walked, walked + pixels.min(264 * tiles)) {
-        true if !keeps(4 * walked, 4 * (walked + pixels)) => None,
-        keeps => Some(keeps),
-    }
 }
 
 /// The big-endian values of `bytes`, with a 0 behind them if they are odd.

@@ -73,7 +73,10 @@ mod op {
     pub const SHIFT_RIGHT_ARITHMETIC: u16 = 195;
     pub const SHIFT_LEFT_LOGICAL: u16 = 196;
     pub const BITWISE_OR: u16 = 197;
+    pub const BITWISE_XOR: u16 = 198;
     pub const BITWISE_AND: u16 = 199;
+    pub const BIT_COUNT: u16 = 205;
+    pub const ATOMIC_EXCHANGE: u16 = 229;
     pub const ATOMIC_I_ADD: u16 = 234;
     pub const LOOP_MERGE: u16 = 246;
     pub const SELECTION_MERGE: u16 = 247;
@@ -138,6 +141,7 @@ enum Bin {
     ShiftRightArithmetic,
     BitAnd,
     BitOr,
+    BitXor,
     LogicalAnd,
     LogicalOr,
     Equal,
@@ -188,6 +192,10 @@ enum Inst {
         result: u32,
         operand: u32,
     },
+    BitCount {
+        result: u32,
+        operand: u32,
+    },
     Binary {
         result: u32,
         op: Bin,
@@ -205,7 +213,9 @@ enum Inst {
         function: Ext,
         args: Vec<u32>,
     },
-    AtomicAdd {
+    /// An add, or else an exchange.
+    Atomic {
+        adds: bool,
         result: u32,
         pointer: u32,
         value: u32,
@@ -665,6 +675,13 @@ impl Module {
                                 operand: rest[0],
                             }
                         }
+                        op::BIT_COUNT => {
+                            operands(1)?;
+                            Inst::BitCount {
+                                result,
+                                operand: rest[0],
+                            }
+                        }
                         op::LOGICAL_NOT => {
                             operands(1)?;
                             Inst::Not {
@@ -698,7 +715,7 @@ impl Module {
                                 args: rest[2..].to_vec(),
                             }
                         }
-                        op::ATOMIC_I_ADD => {
+                        op::ATOMIC_I_ADD | op::ATOMIC_EXCHANGE => {
                             operands(4)?;
                             // Device scope, relaxed semantics.
                             let constant = |id: u32| initial.get(id as usize).copied();
@@ -707,7 +724,8 @@ impl Module {
                             {
                                 return Err("an atomic not at device scope and relaxed".into());
                             }
-                            Inst::AtomicAdd {
+                            Inst::Atomic {
+                                adds: opcode == op::ATOMIC_I_ADD,
                                 result,
                                 pointer: rest[0],
                                 value: rest[3],
@@ -725,6 +743,7 @@ impl Module {
                         op::SHIFT_RIGHT_ARITHMETIC => binary(Bin::ShiftRightArithmetic)?,
                         op::BITWISE_AND => binary(Bin::BitAnd)?,
                         op::BITWISE_OR => binary(Bin::BitOr)?,
+                        op::BITWISE_XOR => binary(Bin::BitXor)?,
                         op::LOGICAL_AND => binary(Bin::LogicalAnd)?,
                         op::LOGICAL_OR => binary(Bin::LogicalOr)?,
                         op::I_EQUAL => binary(Bin::Equal)?,
@@ -964,6 +983,7 @@ fn binary(op: Bin, a: Val, b: Val) -> Result<Val, String> {
         Bin::ShiftRightArithmetic => Val::Int((sx >> y) as u32),
         Bin::BitAnd => Val::Int(x & y),
         Bin::BitOr => Val::Int(x | y),
+        Bin::BitXor => Val::Int(x ^ y),
         Bin::Equal => Val::Bool(x == y),
         Bin::ULess => Val::Bool(x < y),
         Bin::SLess => Val::Bool(sx < sy),
@@ -1122,6 +1142,10 @@ impl Machine<'_, '_> {
             Inst::Not { result, operand } => {
                 (*result, Val::Bool(!boolean(get(invocation, *operand)?)?))
             }
+            Inst::BitCount { result, operand } => (
+                *result,
+                Val::Int(int(get(invocation, *operand)?)?.count_ones()),
+            ),
             Inst::Binary { result, op, a, b } => (
                 *result,
                 binary(*op, get(invocation, *a)?, get(invocation, *b)?)?,
@@ -1156,18 +1180,19 @@ impl Machine<'_, '_> {
                 };
                 (*result, Val::Int(value as u32))
             }
-            Inst::AtomicAdd {
+            Inst::Atomic {
+                adds,
                 result,
                 pointer: p,
                 value,
             } => {
                 let Ptr::Element(slot, index) = pointer(invocation, *p)? else {
-                    return Err("an atomic add outside a buffer".into());
+                    return Err("an atomic operation outside a buffer".into());
                 };
-                let added = int(get(invocation, *value)?)?;
+                let given = int(get(invocation, *value)?)?;
                 let at = self.word(slot, index)?;
                 if !self.module.buffers[slot as usize].writable {
-                    return Err(format!("an atomic add to read-only buffer {slot}"));
+                    return Err(format!("an atomic operation on read-only buffer {slot}"));
                 }
                 let me = invocation.id;
                 let used = &mut self.uses[slot as usize][at];
@@ -1177,7 +1202,11 @@ impl Machine<'_, '_> {
                 join(&mut used.atomic, me);
                 let word = &mut self.memory[slot as usize][at];
                 let old = *word;
-                *word = old.wrapping_add(added);
+                *word = if *adds {
+                    old.wrapping_add(given)
+                } else {
+                    given
+                };
                 (*result, Val::Int(old))
             }
             Inst::Branch(target) => {

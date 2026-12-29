@@ -22,9 +22,9 @@ use super::element::Sides;
 use super::render::Room;
 use super::units::{Axis, Cursor, Length};
 use super::{Error, MAX_COMPILED};
-use crate::flatten;
 use crate::geometry::{Affine, largest_stretch};
 use crate::outline::Command;
+use crate::raster;
 
 /// A shape's geometry as its attributes give it.
 #[derive(Clone, Debug, PartialEq)]
@@ -151,7 +151,7 @@ impl Shape {
 /// How much longer than a shape's arcs their cubics may run in all, in
 /// pixels, which moves a dash along them. None then lies farther than half of
 /// that from its arc.
-const ARC_TOLERANCE: f64 = flatten::TOLERANCE / 2.0;
+const ARC_TOLERANCE: f64 = raster::TOLERANCE;
 
 /// An outline whose elliptical arcs are cubics of at most a quarter of a turn
 /// each, which halve where a scale needs them closer to the arcs.

@@ -37,10 +37,9 @@ use std::sync::{Arc, Mutex};
 use faetype::container;
 use faetype::convert::{Converted, Loss, Outlines, convert};
 use faetype::face::{Face, FaceInstance, Scratch};
-use faetype::flatten::{Polygons, flatten};
-use faetype::overlap::Union;
-use faetype::raster::cells::Rasterizer;
-use faetype::raster::{FillRule, Raster, Shape, UNIT};
+use faetype::outline::IDENTITY;
+use faetype::raster::edges::trace::Trace;
+use faetype::raster::{Drawer, FillRule, Raster, Shape};
 use faetype::shape::{Direction, Run, shape};
 use faetype::simd::Kernel;
 use faetype::tables::{Error, Tag};
@@ -172,7 +171,7 @@ impl Report {
 /// The coverage of a glyph, in the pixels from `corner`.
 #[derive(Default)]
 struct Drawn {
-    polygons: Polygons,
+    shape: Shape,
     /// The first and the last pixel of its bounds, none for a blank glyph.
     bounds: Option<[i32; 4]>,
 }
@@ -184,18 +183,19 @@ fn draw(instance: &FaceInstance, glyph: u16, size: f32, scratch: &mut Scratch) -
     let mut commands = Vec::new();
     let transform = [scale, 0.0, 0.0, -scale, 0.0, 0.0];
     (instance.outline(glyph, transform, scratch, &mut commands)).ok()?;
-    let mut polygons = Polygons::default();
-    flatten(&commands, &mut polygons);
-    let pixel = UNIT * FINE;
-    let bounds = polygons.bounds().map(|[x0, y0, x1, y1]| {
+    let (mut trace, mut shape) = (Trace::default(), Shape::default());
+    trace.set(commands);
+    shape.set(&mut trace, &IDENTITY, FillRule::NonZero, usize::MAX);
+    let r = shape.pixels();
+    let bounds = (r.width > 0 && r.height > 0).then(|| {
         [
-            x0.div_euclid(pixel),
-            y0.div_euclid(pixel),
-            x1.div_euclid(pixel) + 1,
-            y1.div_euclid(pixel) + 1,
+            r.x.div_euclid(FINE),
+            r.y.div_euclid(FINE),
+            (r.x + r.width as i32 - 1).div_euclid(FINE) + 1,
+            (r.y + r.height as i32 - 1).div_euclid(FINE) + 1,
         ]
     });
-    Some(Drawn { polygons, bounds })
+    Some(Drawn { shape, bounds })
 }
 
 /// The greatest change of a pixel's coverage between `a` and `b`, `None`
@@ -229,11 +229,9 @@ fn coverage(drawn: &Drawn, [x0, y0, x1, y1]: [i32; 4]) -> Vec<u8> {
         width: width as u32,
         height: height as u32,
     };
-    let mut shape = Shape::new(&drawn.polygons, FillRule::NonZero, usize::MAX);
-    shape.unite(&mut Union::default(), u64::MAX, usize::MAX);
     let [stride, fine] = [width as usize, FINE as usize];
     let mut samples = vec![0; stride * height as usize];
-    Rasterizer::default().fill(Kernel::chosen(), &shape, &area, &mut samples, stride);
+    Drawer::default().fill(Kernel::chosen(), &drawn.shape, &area, &mut samples, stride);
     let mut out = Vec::with_capacity(samples.len() / (fine * fine));
     for rows in samples.chunks_exact(stride * fine) {
         out.extend((0..stride).step_by(fine).map(|x| {

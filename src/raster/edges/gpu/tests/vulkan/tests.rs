@@ -542,7 +542,7 @@ fn the_watchdog_aborts_a_call_past_its_deadline() {
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "raster::gpu::tests::vulkan::tests::watchdog_process",
+            "raster::edges::gpu::tests::vulkan::tests::watchdog_process",
         ])
         .args(["--test-threads=1", "--nocapture"])
         .env("FAETYPE_TEST_WATCHDOG", "1")

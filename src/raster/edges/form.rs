@@ -1,0 +1,702 @@
+//! Curves as pieces that are free of size and place: each says how far right an
+//! edge lies at every height, or how high at every column. This is what is worth
+//! keeping of an outline. Whatever is drawn is drawn from it, the first time as
+//! any later one, so the bits are the same.
+
+use super::at_level;
+use super::lanes::{self, Floats, Ints, Lanes};
+use super::mixed::MOST;
+use super::parts::ALL;
+use super::pieces::{FAR, LONG};
+use super::step::Number;
+use super::steps::{SHIFT_LEFT, SHIFT_RIGHT};
+use super::trace::{Eight, Trace, room_for};
+use crate::outline::Transform;
+use crate::simd::Kernel;
+
+/// How often a curve is halved. Each time takes the error to a sixteenth, so a
+/// few are all; what would need more becomes its chord, halved on until it is no
+/// longer than [`LONG`], which takes at most 14 times more within ±[`FAR`].
+const ROUNDS: f32 = 12.0;
+
+/// How many pixels an outline takes for which it isn't asked where its curves
+/// may lie over one another.
+const SMALL: f32 = 160.0;
+
+/// How far a piece may lie from its curve, in pixels.
+const TOLERANCE: f32 = 1.0 / 64.0;
+
+/// The pieces of an outline at a scale.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Form {
+    /// Eight pieces each: rows of `from`, `to`, `a`, `b`, `starts`, and `ends`, of
+    /// their [notes](Notes), and of the numbers of their parts. A piece is a cubic
+    /// from `from` up to `to` along its main axis, whose place across goes from `a`
+    /// to `b`, and which goes across at `starts` and at `ends` there times its
+    /// length.
+    eights: Vec<Eight>,
+    /// Whether the parts have numbers: two pieces may lie over one another only
+    /// where theirs are more than one apart, and nothing lies over one with 0.
+    pub numbered: bool,
+    /// Least x and y and greatest x and y of what the curves pass.
+    pub bounds: [f32; 4],
+    /// The same of where pieces whose numbers are more than one apart may touch the
+    /// same pixel, but for a pixel around it.
+    pub crossing: [f32; 4],
+}
+
+/// What a whole number says of each of eight pieces: with `TURNED` the winding
+/// right of it or above it is lower, with [`FLAT`] its main axis is x, and with
+/// [`STRAIGHT`] its place across stays the same. Without `SOME` there is none.
+#[derive(Clone, Copy)]
+pub struct Notes<L: Lanes>(pub L::I);
+const TURNED: i32 = 1;
+pub const FLAT: i32 = 2;
+pub const STRAIGHT: i32 = 4;
+const SOME: i32 = 8;
+
+/// A bit for each of eight pieces that is steep, and changes something; upright;
+/// flat; and for level lines, which change nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Kinds {
+    pub steep: u8,
+    pub upright: u8,
+    pub flat: u8,
+    pub level: u8,
+}
+
+/// The curves that wait to become pieces: for each its `Cubic`, how often it was
+/// halved, and the bits of its part's number. There are at most eight more than `FULL`, from
+/// which on they leave one by one. Each then goes before what it leaves waiting, one
+/// for each of the 26 times that a curve may be halved. Eight are written at a time.
+#[derive(Debug, Default)]
+pub struct Halves {
+    columns: [[[f32; 8]; FULL / 8 + 6]; 10],
+}
+const FULL: usize = 48;
+
+/// `[ax, ay, ex, ey, px, py, qx, qy]`: a cubic from a to e, whose control points
+/// are a + p and e − q.
+type Cubic<F> = [F; 8];
+
+/// How far `to` scales an outline at most along an axis, and what it does to it
+/// but for that scale and its place: no number of it is farther from 0 than 1.
+pub fn scale_of(to: &Transform) -> (f32, [f32; 4]) {
+    let ways = [to[0], to[1], to[2], to[3]];
+    let scale = ways
+        .into_iter()
+        .fold(0.0, |scale, way| way.abs().max(scale));
+    if scale > 0.0 && scale < f32::INFINITY {
+        (scale, ways.map(|way| way / scale))
+    } else {
+        (1.0, [0.0; 4])
+    }
+}
+
+impl<L: Lanes> Notes<L> {
+    #[inline(always)]
+    pub fn of(l: L, eight: &Eight) -> Self {
+        Notes(l.load(&eight.0[6]).bits())
+    }
+
+    /// Every bit of those that there are. O(1).
+    #[inline(always)]
+    pub fn some(self) -> L::I {
+        self.0.up::<28>().down::<31>()
+    }
+
+    /// Every bit of those whose main axis is x. O(1).
+    #[inline(always)]
+    pub fn flat(self) -> L::I {
+        self.0.up::<30>().down::<31>()
+    }
+
+    /// One for each that has the winding right of it or above it lower. O(1).
+    #[inline(always)]
+    pub fn turned(self, l: L) -> L::I {
+        self.0 & l.wholes(TURNED)
+    }
+
+    /// The kinds of those pieces that `some` has a bit for. O(1).
+    #[inline(always)]
+    pub fn kinds(self, some: u8) -> Kinds {
+        let [flat, straight] = [self.0.up::<30>(), self.0.up::<29>()].map(|v| v.signs() as u8);
+        Kinds {
+            steep: some & !flat & !straight,
+            upright: some & !flat & straight,
+            flat: some & flat & !straight,
+            level: some & flat & straight,
+        }
+    }
+
+    /// Those of lines along an axis, which is x where every bit of `flat` is set; and
+    /// `turned` has the lowest one where the winding right of them or above them is
+    /// lower. O(1).
+    #[inline(always)]
+    pub fn line(l: L, flat: L::I, turned: L::I) -> Self {
+        Notes(l.wholes(STRAIGHT) | (flat & l.wholes(FLAT)) | turned)
+    }
+}
+
+/// Fills eights with pieces, or curves, that come some at a time, held in
+/// aligned lanes until eight are ready.
+pub(super) struct Pack<L: Lanes> {
+    rows: [L::F; 8],
+    pub count: usize,
+}
+
+impl<L: Lanes> Pack<L> {
+    /// An empty pack. O(1).
+    #[inline(always)]
+    pub fn none(l: L) -> Self {
+        Pack {
+            rows: [l.all(0.0); 8],
+            count: 0,
+        }
+    }
+
+    /// Adds those pieces of eight that `some` has a bit for to what waits, and once
+    /// eight wait those to `eights`. O(1).
+    #[inline(always)]
+    pub fn add(&mut self, l: L, pieces: [L::F; 8], some: u32, eights: &mut Vec<Eight>) {
+        let to = l.first(some);
+        let n = some.count_ones() as usize;
+        let at = self.count;
+        let total = at + n;
+        if at == 0 {
+            if total >= 8 {
+                room_for(eights, 1);
+                eights.push(Eight(pieces.map(|v| v.pick(to).array())));
+                self.count = 0;
+            } else {
+                self.rows = pieces.map(|v| v.pick(to));
+                self.count = total;
+            }
+            return;
+        }
+        let right = to.pick(l.load_wholes(&SHIFT_RIGHT[at]));
+        let mask = l.same(l.lanes((0xffu16 << at) as u8));
+        if total < 8 {
+            for (row, v) in self.rows.iter_mut().zip(pieces) {
+                *row = row.or(v.pick(right), mask);
+            }
+            self.count = total;
+            return;
+        }
+        let rem = total - 8;
+        let mut full = [[0.0f32; 8]; 8];
+        if rem == 0 {
+            for ((out, row), v) in full.iter_mut().zip(&self.rows).zip(pieces) {
+                *out = row.or(v.pick(right), mask).array();
+            }
+        } else {
+            let left = to.pick(l.load_wholes(&SHIFT_LEFT[8 - at]));
+            for ((out, row), v) in full.iter_mut().zip(&mut self.rows).zip(pieces) {
+                *out = row.or(v.pick(right), mask).array();
+                *row = v.pick(left);
+            }
+        }
+        room_for(eights, 1);
+        eights.push(Eight(full));
+        self.count = rem;
+    }
+
+    /// Adds what still waits, and pieces of nothing. O(1).
+    #[inline(always)]
+    fn rest(self, l: L, eights: &mut Vec<Eight>) {
+        if self.count > 0 {
+            let some = l.same(l.lanes(255 >> (8 - self.count)));
+            room_for(eights, 1);
+            eights.push(Eight(self.rows.map(|row| (row & some).array())));
+        }
+    }
+
+    /// Adds what still waits, padding remaining lanes with zero-length curves at
+    /// the first curve's starting point. O(1).
+    #[inline(always)]
+    pub fn rest_at_start(self, l: L, eights: &mut Vec<Eight>) {
+        if self.count > 0 {
+            let some = l.same(l.lanes(255 >> (8 - self.count)));
+            let zero = l.wholes(0);
+            let starts = [self.rows[0].pick(zero), self.rows[1].pick(zero)];
+            room_for(eights, 1);
+            eights.push(Eight(std::array::from_fn(|k| {
+                starts[k % 2].or(self.rows[k], some).array()
+            })));
+        }
+    }
+}
+
+impl Form {
+    pub fn eights(&self) -> &[Eight] {
+        &self.eights
+    }
+
+    /// Gives its memory to `trace`, and has no pieces then. O(1).
+    pub fn give(&mut self, trace: &mut Trace) {
+        self.eights.clear();
+        std::mem::swap(&mut self.eights, &mut trace.eights);
+    }
+
+    /// Makes it that of `trace` as `to` transforms it, and tells whether it has all
+    /// pieces: after `most` eights it takes no more, and one that reaches farther than
+    /// `FAR` has none. The trace's curves are gone then, and it has the memory that
+    /// the form had. O(c + p) for c curves and p pieces.
+    pub fn make(&mut self, trace: &mut Trace, to: &Transform, most: usize) -> bool {
+        at_level!(Kernel::chosen(), l => self.set(l, trace, to, most))
+    }
+
+    #[inline(always)]
+    pub(super) fn set<L: Lanes>(
+        &mut self,
+        l: L,
+        trace: &mut Trace,
+        to: &Transform,
+        most: usize,
+    ) -> bool {
+        let (scale, ways) = scale_of(to);
+        self.numbered = trace.numbered();
+        // Its pieces go after the curves, and each eight of these leaves its place
+        // to the last ones of them.
+        self.eights.clear();
+        std::mem::swap(&mut self.eights, &mut trace.eights);
+        (self.bounds, self.crossing) = ([0.0; 4], ALL);
+        let eights = &mut self.eights;
+        if eights.is_empty() {
+            return true;
+        }
+        let extent = match trace.extent {
+            Some(extent) if ways[1] == 0.0 && ways[2] == 0.0 => extent.scaled(ways[0], ways[3]),
+            _ => extent(l, eights, ways),
+        };
+        let outermost = extent.outermost() * scale;
+        if !outermost.is_finite() || outermost > FAR {
+            eights.clear();
+            return false;
+        }
+        self.bounds = bounds(l, eights, ways, extent);
+        let sides = [
+            self.bounds[2] - self.bounds[0],
+            self.bounds[3] - self.bounds[1],
+        ];
+        if self.numbered && sides[0] * scale * sides[1] * scale > SMALL {
+            self.crossing = trace.parts.crossing(l, ways, 2.0 / scale);
+        }
+        let within = self.bounds.map(|v| l.all(v));
+        let (zero, pixel) = (l.wholes(0), l.all(1.0 / scale));
+        let Trace {
+            halves: Halves { columns },
+            parts,
+            ..
+        } = trace;
+        let mut pack = Pack::none(l);
+        let mut halves = columns.each_mut().map(|column| column.as_flattened_mut());
+        let mut curves = eights.len();
+        let mut count = 0;
+        loop {
+            // Eight that wait, or the outline's next eight, or what still waits.
+            let (curve, times, part, some);
+            if count < 8 && curves > 0 {
+                curves -= 1;
+                let [ax, ay, bx, by, cx, cy, ex, ey] = points(l, &eights[curves], ways);
+                eights.swap_remove(curves);
+                curve = [ax, ay, ex, ey, bx - ax, by - ay, ex - cx, ey - cy];
+                times = l.all(0.0);
+                part = if self.numbered {
+                    l.load_wholes(&parts.of(curves)).min(l.wholes(MOST))
+                } else {
+                    zero
+                };
+                some = 255;
+            } else {
+                let n = if count > FULL { 1 } else { count.min(8) };
+                if n == 0 {
+                    pack.rest(l, eights);
+                    return true;
+                }
+                count -= n;
+                let load = |i: usize| l.load(halves[i][count..].first_chunk().expect("8 numbers"));
+                curve = [
+                    load(0),
+                    load(1),
+                    load(2),
+                    load(3),
+                    load(4),
+                    load(5),
+                    load(6),
+                    load(7),
+                ];
+                (times, part) = (load(8), load(9).bits());
+                some = 255 >> (8 - n);
+            }
+            if eights.len() - curves >= most {
+                eights.drain(..curves);
+                return false;
+            }
+
+            let last = l.all(ROUNDS).at_most(times);
+            let ([from, to, a, b, starts, ends], notes, need) = piece(l, curve, last);
+            let split = pixel.less(need).signs() & some;
+            // Those of no length change nothing.
+            let kept = some & !split & !from.equal(to).signs();
+            if kept != 0 {
+                let pieces = [from, to, a, b, starts, ends, l.same(notes), l.same(part)];
+                if kept == 255 {
+                    // Their order doesn't matter.
+                    room_for(eights, 1);
+                    eights.push(Eight(pieces.map(|v| v.array())));
+                } else {
+                    pack.add(l, pieces, kept, eights);
+                }
+            }
+            if split == 0 {
+                continue;
+            }
+            // Those that aren't good enough wait as their halves.
+            let to = l.first(split);
+            let rest = [times + l.all(1.0), l.same(part)];
+            let rest = lanes::map(rest, |v| v.pick(to));
+            for half in halve(l, curve, last, &within) {
+                for (i, column) in halves.iter_mut().enumerate() {
+                    let v = if i < 8 { half[i].pick(to) } else { rest[i - 8] };
+                    column[count..][..8].copy_from_slice(&v.array());
+                }
+                count += split.count_ones() as usize;
+            }
+        }
+    }
+}
+
+/// The control points of eight curves, `[ax, ay, bx, by, cx, cy, ex, ey]`, turned
+/// by `ways`. O(1).
+#[inline(always)]
+fn points<L: Lanes>(l: L, eight: &Eight, ways: [f32; 4]) -> [L::F; 8] {
+    let [xx, xy, yx, yy] = [
+        l.all(ways[0]),
+        l.all(ways[1]),
+        l.all(ways[2]),
+        l.all(ways[3]),
+    ];
+    let points = eight.load(l);
+    let [[ax, ay], [bx, by], [cx, cy], [ex, ey]] = if ways[1] == 0.0 && ways[2] == 0.0 {
+        lanes::map(points, |[x, y]| [x * xx, y * yy])
+    } else {
+        lanes::map(points, |[x, y]| [x * xx + y * yx, y * yy + x * xy])
+    };
+    [ax, ay, bx, by, cx, cy, ex, ey]
+}
+
+/// How far curves reach.
+#[derive(Clone, Copy, Debug)]
+pub struct Extent {
+    /// Least x and y and greatest x and y of their ends, and of the other control
+    /// points.
+    ends: [f32; 4],
+    others: [f32; 4],
+    /// Whether all are finite.
+    pub whole: bool,
+}
+
+impl Extent {
+    /// Constructs an extent from endpoint bounds, interior control bounds, and
+    /// finiteness. O(1).
+    pub(super) fn new(ends: [f32; 4], others: [f32; 4], whole: bool) -> Self {
+        Extent {
+            ends,
+            others,
+            whole,
+        }
+    }
+
+    /// Least x and y and greatest x and y of all control points. O(1).
+    pub fn all(&self) -> [f32; 4] {
+        let ([x0, y0, x1, y1], [x2, y2, x3, y3]) = (self.ends, self.others);
+        [x0.min(x2), y0.min(y2), x1.max(x3), y1.max(y3)]
+    }
+
+    /// That of the curves with every x times `x` and every y times `y`. O(1).
+    fn scaled(self, x: f32, y: f32) -> Extent {
+        let along = |a: f32, b: f32| if a < b { [a, b] } else { [b, a] };
+        let scaled = |[x0, y0, x1, y1]: [f32; 4]| {
+            let ([x0, x1], [y0, y1]) = (along(x0 * x, x1 * x), along(y0 * y, y1 * y));
+            [x0, y0, x1, y1]
+        };
+        Extent {
+            ends: scaled(self.ends),
+            others: scaled(self.others),
+            whole: self.whole,
+        }
+    }
+
+    /// How far out a control point lies, or no number if one isn't finite. O(1).
+    fn outermost(&self) -> f32 {
+        match self.whole {
+            true => self
+                .all()
+                .into_iter()
+                .fold(0.0, |most, v| v.abs().max(most)),
+            false => f32::NAN,
+        }
+    }
+}
+
+/// How far curves reach, each of which starts where another ends. O(c) for c of them.
+#[inline(always)]
+pub fn extent<L: Lanes>(l: L, eights: &[Eight], ways: [f32; 4]) -> Extent {
+    let (least, most) = (l.all(f32::INFINITY), l.all(f32::NEG_INFINITY));
+    let [mut left, mut top, mut right, mut bottom] = [least, least, most, most];
+    let [mut left1, mut top1, mut right1, mut bottom1] = [least, least, most, most];
+    // What isn't finite stays so in a sum.
+    let mut sum = l.all(0.0);
+    for eight in eights {
+        let [ax, ay, bx, by, cx, cy, ex, ey] = points(l, eight, ways);
+        (left, top, right, bottom) = (left.min(ax), top.min(ay), right.max(ax), bottom.max(ay));
+        (left1, top1) = (left1.min(bx).min(cx), top1.min(by).min(cy));
+        (right1, bottom1) = (right1.max(bx).max(cx), bottom1.max(by).max(cy));
+        sum = sum + (ax + ay + bx + by) + (cx + cy + ex + ey);
+    }
+    let minus = |v: L::F| v ^ l.all(-0.0);
+    let [x0, y0, x1, y1, x2, y2, x3, y3] = l.least([
+        left,
+        top,
+        minus(right),
+        minus(bottom),
+        left1,
+        top1,
+        minus(right1),
+        minus(bottom1),
+    ]);
+    Extent {
+        ends: [x0, y0, -x1, -y1],
+        others: [x2, y2, -x3, -y3],
+        whole: (sum * l.all(0.0)).equal(l.all(0.0)).signs() == 255,
+    }
+}
+
+/// Least x and y and greatest x and y that curves pass, of an `extent`. O(c) for c of
+/// them, one at least.
+#[inline(always)]
+fn bounds<L: Lanes>(l: L, eights: &[Eight], ways: [f32; 4], extent: Extent) -> [f32; 4] {
+    if extent.all() == extent.ends {
+        return extent.ends;
+    }
+    // Some may turn between their ends.
+    let [mut left, mut top, mut right, mut bottom] = extent.ends.map(|v| l.all(v));
+    for eight in eights {
+        let [ax, ay, bx, by, cx, cy, ex, ey] = points(l, eight, ways);
+        if (bx.min(cx).less(left) | right.less(bx.max(cx))).signs() != 0 {
+            let [x0, x1] = turns(l, [ax, bx, cx, ex]);
+            (left, right) = (left.min(x0).min(x1), right.max(x0).max(x1));
+        }
+        if (by.min(cy).less(top) | bottom.less(by.max(cy))).signs() != 0 {
+            let [y0, y1] = turns(l, [ay, by, cy, ey]);
+            (top, bottom) = (top.min(y0).min(y1), bottom.max(y0).max(y1));
+        }
+    }
+    let minus = |v: L::F| v ^ l.all(-0.0);
+    let (right, bottom) = (minus(right), minus(bottom));
+    let [x0, y0, x1, y1, ..] = l.least([left, top, right, bottom, left, top, right, bottom]);
+    [x0, y0, -x1, -y1]
+}
+
+/// Where eight cubics turn along an axis, or else any places that they pass, from
+/// their control points' on it. O(1).
+#[inline(always)]
+fn turns<L: Lanes>(l: L, [a, b, c, e]: [L::F; 4]) -> [L::F; 2] {
+    let (zero, one, sign) = (l.all(0.0), l.all(1.0), l.all(-0.0));
+    let (p, r, q) = (b - a, c - b, e - c);
+    let half = p - r;
+    let root = (r * r - p * q).max(zero).sqrt();
+    let sum = half + (root | (half & sign));
+    let at = |t: L::F| {
+        let t = t.max(zero).min(one);
+        let (pr, rq) = (p + (r - p) * t, r + (q - r) * t);
+        a + (p + pr + (pr + (rq - pr) * t)) * t
+    };
+    [at(sum / (half - r + q)), at(p / sum)]
+}
+
+/// The pieces of eight curves, as the first six rows of a [`Form`]'s; the lowest bits
+/// of their [`Notes`]; and what each needs: it is good enough if that is a pixel at
+/// most. It isn't where a curve turns past a diagonal, unless it
+/// stays within a pixel across; where it lies farther than [`TOLERANCE`] from its
+/// piece; and where the piece is long. Those where `last` holds become their chords.
+/// O(1).
+#[inline(always)]
+fn piece<L: Lanes>(
+    l: L,
+    [ax, ay, ex, ey, px, py, qx, qy]: Cubic<L::F>,
+    last: L::F,
+) -> ([L::F; 6], L::I, L::F) {
+    let (zero, one, sign) = (l.all(0.0), l.all(1.0), l.all(-0.0));
+    let abs = |v: L::F| v.without(sign);
+    let (dx, dy) = (ex - ax, ey - ay);
+    let flat = abs(dy).less(abs(dx));
+    // Along the main axis, and across it.
+    let along = |x: L::F, y: L::F| y.or(x, flat);
+    let across = |x: L::F, y: L::F| x.or(y, flat);
+    let (m, o) = (along(dx, dy), across(dx, dy));
+    let (pm, po) = (along(px, py), across(px, py));
+    let (qm, qo) = (along(qx, qy), across(qx, qy));
+    // Turned so that the main coordinate grows.
+    let turned = m.less(zero);
+    let (am, ao) = (along(ax, ay), across(ax, ay));
+    let (em, eo) = (along(ex, ey), across(ex, ey));
+    let (from, to) = (am.or(em, turned), em.or(am, turned));
+    let (a, b) = (ao.or(eo, turned), eo.or(ao, turned));
+    // Its three steps from end to end, forward along the main axis.
+    let back = m & sign;
+    let (long, pm, qm) = (m ^ back, pm ^ back, qm ^ back);
+    let (rm, ro) = (long - pm - qm, o - po - qo);
+    let (pw, rw, qw) = (abs(po), abs(ro), abs(qo));
+    let wide = pw + rw + qw;
+    // What numbers so far out can't tell.
+    let blur = (abs(ax) + abs(ay) + (abs(ex) + abs(ey))) * l.all(1.0 / 1_048_576.0);
+    let steep = l.all(1.01);
+    let least = (pm * steep - pw).min(rm * steep - rw).min(qm * steep - qw);
+    let turns = (least + blur).less(zero);
+    let ahead = pm.min(rm).min(qm);
+    // Its slope at both ends times its length; the chord's where a step is 0.
+    let slope = |o1: L::F, m1: L::F| (o1 / m1 * long).or(o, m1.equal(zero) | last);
+    let (s0, s1) = (slope(po, pm), slope(qo, qm));
+    // The turned ones' change sides and sign.
+    let (starts, ends) = (s0.or(s1, turned) ^ back, s1.or(s0, turned) ^ back);
+    let c2 = o * l.all(3.0) - (s0 + s0) - s1;
+    let c3 = s0 + s1 - (o + o);
+    let inverse = (one / long).without(m.equal(zero));
+    // How far the curve lies from the piece a quarter in from either end. In
+    // its middle that would be 16/9 of it, but a sharp turn can hide there.
+    let part = |n: f32| l.all(n / 64.0);
+    let off = |along: L::F, across: L::F| abs(((c3 * along + c2) * along + s0) * along - across);
+    let far = off(
+        part(10.0) + (pm * part(27.0) - qm * part(9.0)) * inverse,
+        o * part(10.0) + (po * part(27.0) - qo * part(9.0)),
+    );
+    let far = far.max(off(
+        part(54.0) - (qm * part(27.0) - pm * part(9.0)) * inverse,
+        o * part(54.0) - (qo * part(27.0) - po * part(9.0)),
+    ));
+    let near = (far - blur) * l.all(16.0 / 9.0 / TOLERANCE);
+    // One that turns must never go back, and stay within a pixel across.
+    let short = wide.or(l.all(f32::INFINITY), ahead.less(zero)) & turns;
+    // What is smaller than a 64th of a pixel is taken as it is.
+    let tiny = (abs(pm) + abs(rm) + abs(qm) + wide - blur) * l.all(64.0);
+    let straight = wide.equal(zero);
+    let length = (long * l.all(1.0 / LONG)).without(straight);
+    let need = short.max(near).min(tiny).without(last).max(length);
+    let [turned, flat, straight] = [(turned, TURNED), (flat, FLAT), (straight, STRAIGHT)]
+        .map(|(some, note)| some.bits() & l.wholes(note));
+    (
+        [from, to, a, b, starts, ends],
+        l.wholes(SOME) | turned | flat | straight,
+        need,
+    )
+}
+
+/// Eight curves, each parted where its tangent is a diagonal, or else in the
+/// middle; and where `chords` holds, its chord in the middle. All parts lie
+/// `within` the least x and y and greatest x and y of the figure. O(1).
+#[inline(always)]
+fn halve<L: Lanes>(
+    l: L,
+    [ax, ay, ex, ey, mut px, mut py, mut qx, mut qy]: Cubic<L::F>,
+    chords: L::F,
+    [left, top, right, bottom]: &[L::F; 4],
+) -> [Cubic<L::F>; 2] {
+    let (zero, one, sign) = (l.all(0.0), l.all(1.0), l.all(-0.0));
+    let abs = |v: L::F| v.without(sign);
+    let mut t = l.all(0.5);
+    if chords.signs() != 0 {
+        let step = |p: L::F, a: L::F, e: L::F| p.or((e - a) * l.all(1.0 / 3.0), chords);
+        (px, py) = (step(px, ax, ex), step(py, ay, ey));
+        (qx, qy) = (step(qx, ax, ex), step(qy, ay, ey));
+    }
+    let (rx, ry) = (ex - ax - px - qx, ey - ay - py - qy);
+    // Where the steps' sum or difference passes 0.
+    for [e0, e1, e2] in [[px + py, rx + ry, qx + qy], [px - py, rx - ry, qx - qy]] {
+        let crosses = (e0 * e2).less(zero);
+        if crosses.signs() == 0 {
+            continue;
+        }
+        let root = (e1 * e1 - e0 * e2).max(zero).sqrt();
+        let at = e0 / (e0 - e1 + (root | (e0 & sign)));
+        // Not a hair from an end, or what is left would not get shorter.
+        let all = abs(e0) + abs(e1) + abs(e2);
+        let inner = (l.all(1e-3) * all).less(abs(e0).min(abs(e2)));
+        t = t.or(at, inner & crosses);
+    }
+    // de Casteljau on the three steps from end to end.
+    let (prx, pry) = (px + (rx - px) * t, py + (ry - py) * t);
+    let (rqx, rqy) = (rx + (qx - rx) * t, ry + (qy - ry) * t);
+    let (sx, sy) = (prx + (rqx - prx) * t, pry + (rqy - pry) * t);
+    let mx = (ax + (px + prx + sx) * t).max(*left).min(*right);
+    let my = (ay + (py + pry + sy) * t).max(*top).min(*bottom);
+    let rest = one - t;
+    [
+        [ax, ay, mx, my, px * t, py * t, sx * t, sy * t],
+        [mx, my, ex, ey, sx * rest, sy * rest, qx * rest, qy * rest],
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::lanes::Scalar;
+    use super::super::pieces::{Place, Spot};
+    use super::super::steps::bits;
+    use super::*;
+    use crate::outline::{Command, IDENTITY};
+
+    /// How much more of a figure's pieces goes down than up, in 1/1.024 pixel.
+    fn open(commands: &[Command]) -> i64 {
+        let (mut trace, mut form) = (Trace::default(), Form::default());
+        trace.set(commands.iter().copied());
+        form.set(Scalar, &mut trace, &IDENTITY, usize::MAX);
+        let place = Place::of(Scalar, &form, &Spot::of(&IDENTITY));
+        let mut sum = 0;
+        for placed in (0..place.len()).filter_map(|at| place.eight(at, false)) {
+            let kinds = placed.kinds();
+            for i in bits((kinds.steep | kinds.upright | kinds.flat).into()) {
+                let [from, to, a, b, _, c1, ..] = placed.piece(i);
+                let tall = if kinds.flat >> i & 1 != 0 {
+                    b - a
+                } else {
+                    to - from
+                };
+                sum += i64::from(tall) * i64::from(1 - 2 * (c1 & 1));
+            }
+        }
+        sum
+    }
+
+    #[test]
+    fn stops_at_the_most_pieces() {
+        let (mut trace, mut form) = (Trace::default(), Form::default());
+        let far = |i: i32| Command::Line([(i % 2) as f32 * 1e5, i as f32]);
+        for (most, whole) in [(50, false), (usize::MAX, true)] {
+            trace.set((0..100).map(far).chain([Command::Close]));
+            assert_eq!(form.make(&mut trace, &IDENTITY, most), whole);
+            assert_eq!(form.eights().len() == 50, !whole);
+        }
+    }
+
+    #[test]
+    fn keeps_a_curve_that_turns_a_hair_from_its_ends() {
+        let (from, to) = ([-12.300922, 47.198986], [20.612413, -81.03238]);
+        let turn = Command::Cubic([-12.301292, 47.198357], [20.611702, -81.03282], to);
+        assert_eq!(open(&[Command::Move(from), turn, Command::Close]), 0);
+    }
+
+    #[test]
+    fn keeps_lines_of_every_length() {
+        for reach in [100.0, 10_000.0, 80_000.0] {
+            for wide in [0.3 * reach, reach, 3.0 * reach] {
+                let lines = [
+                    Command::Line([wide, reach]),
+                    Command::Line([wide + 7.0, reach]),
+                ];
+                let figure = [Command::Move([0.0; 2]), lines[0], lines[1], Command::Close];
+                assert_eq!(open(&figure), 0, "{wide} by {reach} pixels");
+            }
+        }
+    }
+}

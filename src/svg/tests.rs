@@ -2040,7 +2040,7 @@ fn the_points_of_shapes_count_among_what_a_picture_compiles_to() {
         .map(|i| format!("L{} {}", 0.1 + 0.01 * f64::from(i % 2), 5e-5 * f64::from(i)))
         .collect();
     let nodes = "<feMergeNode/>".repeat(3000);
-    let filtered = r##"<rect width="1" height="1" filter="url(#f)"/>"##.repeat(1350);
+    let filtered = r##"<rect width="1" height="1" filter="url(#f)"/>"##.repeat(1300);
     let limits = Limits {
         instances: u64::MAX,
         segments: u64::MAX,
@@ -2064,8 +2064,8 @@ fn the_points_of_shapes_count_among_what_a_picture_compiles_to() {
         let picture = document.render(&[100.0, 0.0, 0.0, 100.0, 0.0, 0.0], area);
         picture.map(|_| ())
     };
-    assert_eq!(drawn(20), Ok(()));
-    assert_eq!(drawn(100), Err(Error::Limit("compiled size")));
+    assert_eq!(drawn(10), Ok(()));
+    assert_eq!(drawn(40), Err(Error::Limit("compiled size")));
 }
 
 #[test]
@@ -2848,18 +2848,13 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
     let work = |body: &str| compile(body, 1024.0).unwrap();
     // A stroke of zero-length butt dashes draws nothing, but each instance
     // charges its 2 dash lengths resolved, and its 2 commands, 2 dash
-    // lengths, and 299.999 steps along its dashes stroked, 16 units each: 1
-    // length measured, the ends of 10⁵ dots and of 99.999 gaps, and a step to
-    // find each of the gaps'.
-    let dotted = work(
-        r##"<defs><path id="p" d="M0 0H100000" fill="none" stroke="black"
-              stroke-dasharray="0 1"/></defs><use href="#p"/><use href="#p"/><use href="#p"/>"##,
-    );
-    assert_eq!(dotted, 3 * (2 + 300_003 * 16));
+    // lengths, 1 part, 200.000 dots, and 199.999 gaps stroked, 8 units each.
+    let body = r##"<defs><path id="p" d="M0 0H200000" fill="none" stroke="black"
+              stroke-dasharray="0 1"/></defs><use href="#p"/><use href="#p"/><use href="#p"/>"##;
+    let dotted = work(body);
+    assert_eq!(dotted, 3 * (2 + 400_004 * 8));
     // The same charge passes the limit of a picture drawn at 20 px,
     // 6.918.144.
-    let body = r##"<defs><path id="p" d="M0 0H100000" fill="none" stroke="black"
-              stroke-dasharray="0 1"/></defs><use href="#p"/><use href="#p"/><use href="#p"/>"##;
     assert!(dotted > crate::paint::max_work(20.0));
     let refused = Err(Error::Paint(crate::paint::Error::Work));
     assert_eq!(compile(body, 20.0), refused);
@@ -2896,10 +2891,10 @@ fn charges_the_geometry_it_builds_to_the_pictures_work() {
     // A fill charges the points it samples and twice its union's work.
     let filled = work(r#"<path d="M0 0H10V10H0Z M2 2H8V8H2Z"/>"#);
     assert!((10..1000).contains(&filled), "{filled}");
-    // What a shape fills outside the picture takes no work beyond that: here
-    // 2.000 waves that reach 10⁴ px to the right.
+    // What a shape fills outside the picture takes no work beyond its commands:
+    // here 2.000 waves (4.002 commands at 4 each) that reach 10⁴ px to the right.
     let waves = work(&format!(r#"<path d="M0 0{}H0"/>"#, "l5 9V0".repeat(2000)));
-    assert!((4000..4100).contains(&waves), "{waves}");
+    assert!((16_000..16_200).contains(&waves), "{waves}");
 }
 
 /// `open` `depth` times around a rect, then `close` as often, after
@@ -3165,7 +3160,7 @@ fn a_fill_past_the_limit_abandons_the_document() {
     let clipped = r##"<rect width="16" height="16" clip-path="url(#c)"/>"##;
     let stroked = r#"fill="none" stroke="black" stroke-width="0.01""#;
     for (attributes, users) in [("", used), ("", clipped), (stroked, used)] {
-        let svg = drawn(10, attributes, users, "");
+        let svg = drawn(40, attributes, users, "");
         assert_eq!(
             try_draw(&svg, 16, 16).map(|_| ()),
             Err(Error::Paint(crate::paint::Error::Work))
@@ -3194,6 +3189,39 @@ fn a_map_of_many_points_draws_at_any_size() {
     let p = draw(&map, 20, 20);
     assert_eq!(at(&p, 10, 10), [0, 0, 255, 255]);
     assert!(at(&p, 19, 10)[0] > 0);
+}
+
+#[test]
+fn strokes_a_path_of_any_length_or_says_that_it_does_not() {
+    // To and fro over 1.024 × 400 px, 1 px lower each time, going up and down with
+    // each pixel: 409.600 corners (> 2²⁰ stroke curves, past the old 2¹⁹ vertex
+    // silent-drop threshold) covers everything; 614.400 corners passes the 64 MiB
+    // compiled-size limit and fails explicitly instead of silently dropping.
+    let limits = Limits {
+        segments: 1 << 20,
+        ..Limits::DEFAULT
+    };
+    let row = |way: &str| format!("{way}1 .2 {way}1 -.2 ").repeat(512);
+    let draw = |pairs: usize| {
+        let height = 2 * pairs;
+        let rows = format!("{}0 1 {}0 1 ", row(""), row("-")).repeat(pairs);
+        let document = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="{height}"
+                viewBox="0 0 1024 {height}">
+              <path fill="none" stroke="black" stroke-width="3" d="M0 0l{rows}"/></svg>"#
+        );
+        draw_within(&limits, &document, 1024, height as u32)
+    };
+    let picture = draw(200).unwrap();
+    assert!(
+        picture
+            .pixels
+            .iter()
+            .skip(3)
+            .step_by(4)
+            .all(|&alpha| alpha == 255)
+    );
+    assert_eq!(draw(300).map(|_| ()), Err(Error::Limit("compiled size")));
 }
 
 /// The shapes of a document of `body` in a 20 × 20 viewport, at one pixel a
@@ -3424,7 +3452,7 @@ fn a_picture_of_one_colour_is_its_coverage_and_that_colour() {
         ),
         // Outside the area, and too small to draw at this size.
         (format!(r#"{RED}<path d="M0 0h2v9"/>"#), None),
-        (format!(r#"{RED}<path d="M9 9h.001v.001"/>"#), red),
+        (format!(r#"{RED}<path d="M9 9h.0001v.0001"/>"#), red),
         (format!(r##"{RED}{rect} fill="#ff0100"/>"##), None),
         (format!(r#"{rect} fill="url(#g)"/>"#), None),
         (

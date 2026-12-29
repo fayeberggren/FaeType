@@ -1,0 +1,590 @@
+//! Eight lanes in a vector of AVX2.
+
+use super::*;
+use std::arch::x86_64::*;
+
+/// The pixels of a vector of changes.
+const HALF: usize = RUN / 2;
+
+/// Every bit of as many as are asked for, and none of the others.
+static OWN: [i16; 2 * HALF] = {
+    let mut own = [0; 2 * HALF];
+    let mut i = 0;
+    while i < HALF {
+        own[i] = -1;
+        i += 1;
+    }
+    own
+};
+
+/// AVX2 with the levels it extends.
+#[derive(Clone, Copy)]
+pub struct Avx2(());
+
+/// Eight `f32`, made only with an [`Avx2`].
+#[derive(Clone, Copy)]
+pub struct F(__m256);
+
+/// Eight `i32`, made only with an [`Avx2`].
+#[derive(Clone, Copy)]
+pub struct I(__m256i);
+
+impl Avx2 {
+    /// # Safety
+    ///
+    /// The CPU has AVX2 and what it implies.
+    pub unsafe fn new() -> Avx2 {
+        Avx2(())
+    }
+}
+
+/// Methods of one vector.
+macro_rules! one {
+    ($type:ident -> $to:ty: $($name:ident $f:expr;)*) => { $(
+        #[inline(always)]
+        fn $name(self) -> $to {
+            // SAFETY: a value of the type proves that the CPU has AVX2,
+            // and a vector and an array are 32 bytes of any value.
+            #[allow(clippy::redundant_closure_call)]
+            unsafe { $f(self.0) }
+        }
+    )* };
+}
+/// Methods of two vectors.
+macro_rules! both {
+    ($type:ident: $($name:ident $f:expr;)*) => { $(
+        #[inline(always)]
+        fn $name(self, other: Self) -> Self {
+            // SAFETY: a value of the type proves that the CPU has AVX2.
+            #[allow(clippy::redundant_closure_call)]
+            unsafe { $type($f(self.0, other.0)) }
+        }
+    )* };
+}
+/// Operators of two vectors, each an instruction.
+macro_rules! operators {
+    ($type:ident: $($operator:ident $name:ident $f:ident;)*) => { $(
+        impl $operator for $type {
+            type Output = $type;
+            both! { $type: $name $f; }
+        }
+    )* };
+}
+operators! { F:
+    Add add _mm256_add_ps;
+    Sub sub _mm256_sub_ps;
+    Mul mul _mm256_mul_ps;
+    Div div _mm256_div_ps;
+    BitAnd bitand _mm256_and_ps;
+    BitOr bitor _mm256_or_ps;
+    BitXor bitxor _mm256_xor_ps;
+}
+operators! { I:
+    Add add _mm256_add_epi32;
+    Sub sub _mm256_sub_epi32;
+    Mul mul _mm256_mullo_epi32;
+    BitAnd bitand _mm256_and_si256;
+    BitOr bitor _mm256_or_si256;
+    BitXor bitxor _mm256_xor_si256;
+}
+
+impl Floats for F {
+    type I = I;
+
+    both! { F:
+        min _mm256_min_ps;
+        max _mm256_max_ps;
+        less _mm256_cmp_ps::<_CMP_LT_OQ>;
+        at_most _mm256_cmp_ps::<_CMP_LE_OQ>;
+        equal _mm256_cmp_ps::<_CMP_EQ_OQ>;
+        without |a, mask| _mm256_andnot_ps(mask, a);
+        then |a, next| {
+            let halves = _mm256_castps_si256(_mm256_permute2f128_ps::<0x21>(a, next));
+            _mm256_castsi256_ps(_mm256_alignr_epi8::<4>(halves, _mm256_castps_si256(a)))
+        };
+    }
+    #[inline(always)]
+    fn pick(self, lanes: I) -> F {
+        // SAFETY: as in `both`.
+        unsafe { F(_mm256_permutevar8x32_ps(self.0, lanes.0)) }
+    }
+    one! { F -> F:
+        floor |v| F(_mm256_floor_ps(v));
+        ceil |v| F(_mm256_ceil_ps(v));
+        near |v| F(_mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(v));
+        sqrt |v| F(_mm256_sqrt_ps(v));
+    }
+    one! { F -> I:
+        whole |v| I(_mm256_cvtps_epi32(v));
+        bits |v| I(_mm256_castps_si256(v));
+    }
+    one! { F -> u32: signs |v| _mm256_movemask_ps(v) as u32; }
+    one! { F -> [f32; 8]: array |v| std::mem::transmute::<__m256, [f32; 8]>(v); }
+    #[inline(always)]
+    fn or(self, other: F, mask: F) -> F {
+        // SAFETY: as in `both`.
+        unsafe { F(_mm256_blendv_ps(self.0, other.0, mask.0)) }
+    }
+}
+
+impl Number for I {
+    type Test = I;
+
+    both! { I:
+        min _mm256_min_epi32;
+        max _mm256_max_epi32;
+        above _mm256_cmpgt_epi32;
+        // The quotient lies at least 1 / b below the next whole number, and
+        // rounding to 24 bits moves it by less.
+        over |a, b| {
+            let a = _mm256_min_epi32(a, _mm256_set1_epi32(1 << 24));
+            let quotient = _mm256_div_ps(_mm256_cvtepi32_ps(a), _mm256_cvtepi32_ps(b));
+            _mm256_cvttps_epi32(quotient)
+        };
+    }
+    #[inline(always)]
+    fn all(self, value: i32) -> I {
+        // SAFETY: as in `both`, here and below.
+        unsafe { I(_mm256_set1_epi32(value)) }
+    }
+    #[inline(always)]
+    fn up<const N: i32>(self) -> I {
+        // SAFETY: as above.
+        unsafe { I(_mm256_slli_epi32::<N>(self.0)) }
+    }
+    #[inline(always)]
+    fn down<const N: i32>(self) -> I {
+        // SAFETY: as above.
+        unsafe { I(_mm256_srai_epi32::<N>(self.0)) }
+    }
+    #[inline(always)]
+    fn or(self, other: I, mask: I) -> I {
+        // SAFETY: as above.
+        unsafe { I(_mm256_blendv_epi8(self.0, other.0, mask.0)) }
+    }
+}
+
+impl Bits for I {
+    both! { I:
+        up_by _mm256_sllv_epi32;
+    }
+    #[inline(always)]
+    fn every(self, test: I) -> I {
+        test
+    }
+}
+
+impl Ints for I {
+    both! { I:
+        equal _mm256_cmpeq_epi32;
+        without |a, mask| _mm256_andnot_si256(mask, a);
+        pick _mm256_permutevar8x32_epi32;
+    }
+    one! { I -> u32: signs |v| _mm256_movemask_ps(_mm256_castsi256_ps(v)) as u32; }
+    one! { I -> [i32; 8]: array |v| std::mem::transmute::<__m256i, [i32; 8]>(v); }
+}
+
+/// Four rows of four as columns, in each half.
+///
+/// # Safety
+///
+/// The CPU has AVX2.
+#[inline(always)]
+unsafe fn four([a, b, c, d]: [__m256; 4]) -> [__m256; 4] {
+    // SAFETY: the caller's.
+    unsafe {
+        let low = [_mm256_unpacklo_ps(a, b), _mm256_unpacklo_ps(c, d)];
+        let high = [_mm256_unpackhi_ps(a, b), _mm256_unpackhi_ps(c, d)];
+        // The first two of each four of two vectors, and the last two.
+        [
+            _mm256_shuffle_ps::<0b01_00_01_00>(low[0], low[1]),
+            _mm256_shuffle_ps::<0b11_10_11_10>(low[0], low[1]),
+            _mm256_shuffle_ps::<0b01_00_01_00>(high[0], high[1]),
+            _mm256_shuffle_ps::<0b11_10_11_10>(high[0], high[1]),
+        ]
+    }
+}
+
+/// Eight rows of 32 bytes as columns.
+///
+/// # Safety
+///
+/// The CPU has AVX2, and the rows can be read.
+#[inline(always)]
+unsafe fn columns_of(rows: [*const f32; 8]) -> [__m256; 8] {
+    // SAFETY: the caller's; the halves of a row are four values each.
+    unsafe {
+        let half = |row: usize, from: usize| {
+            let load = |row: usize| _mm_loadu_ps(rows[row].add(from));
+            _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(load(row)), load(row + 4))
+        };
+        let [a, b, c, d] = four([half(0, 0), half(1, 0), half(2, 0), half(3, 0)]);
+        let [e, f, g, h] = four([half(0, 4), half(1, 4), half(2, 4), half(3, 4)]);
+        [a, b, c, d, e, f, g, h]
+    }
+}
+
+/// Eight columns as rows.
+///
+/// # Safety
+///
+/// The CPU has AVX2.
+#[inline(always)]
+unsafe fn rows_of([a, b, c, d, e, f, g, h]: [__m256; 8]) -> [__m256; 8] {
+    // SAFETY: the caller's.
+    unsafe {
+        let (left, right) = (four([a, b, c, d]), four([e, f, g, h]));
+        let low = |i: usize| _mm256_permute2f128_ps::<0x20>(left[i], right[i]);
+        let high = |i: usize| _mm256_permute2f128_ps::<0x31>(left[i], right[i]);
+        [
+            low(0),
+            low(1),
+            low(2),
+            low(3),
+            high(0),
+            high(1),
+            high(2),
+            high(3),
+        ]
+    }
+}
+
+/// The sums of changes from the first to each, over `before`, and the last
+/// one in every lane.
+///
+/// # Safety
+///
+/// The CPU has AVX2.
+#[inline(always)]
+unsafe fn sum_of(v: __m256i, before: __m256i) -> (__m256i, __m256i) {
+    // SAFETY: the caller's.
+    unsafe {
+        let last = _mm256_set1_epi16(0x0f0e);
+        let v = _mm256_add_epi16(v, _mm256_slli_si256::<2>(v));
+        let v = _mm256_add_epi16(v, _mm256_slli_si256::<4>(v));
+        let v = _mm256_add_epi16(v, _mm256_slli_si256::<8>(v));
+        // The lower half's last to all of the upper half.
+        let low = _mm256_permute2x128_si256::<0x08>(v, v);
+        let v = _mm256_add_epi16(v, _mm256_shuffle_epi8(low, last));
+        let v = _mm256_add_epi16(v, before);
+        let high = _mm256_permute4x64_epi64::<0xff>(v);
+        (v, _mm256_shuffle_epi8(high, last))
+    }
+}
+
+/// [`Lanes::light`] of 16 pixels, from the `last` sum before them, the light of that,
+/// and the greatest magnitudes so far on.
+///
+/// # Safety
+///
+/// The CPU has AVX2.
+#[inline(always)]
+unsafe fn half<const EVEN_ODD: bool, const KEEP: bool>(
+    [sum, light, most]: &mut [__m256i; 3],
+    image: &mut [i16; HALF],
+    out: &mut [u8; HALF],
+) {
+    let (image, out) = (image.as_mut_ptr().cast(), out.as_mut_ptr().cast());
+    // SAFETY: the caller's; that is a vector of changes and half a one of light.
+    unsafe {
+        let changes = _mm256_loadu_si256(image);
+        if _mm256_testz_si256(changes, changes) != 0 {
+            if KEEP {
+                _mm256_storeu_si256(image, *sum);
+            }
+            _mm_storeu_si128(out, _mm256_castsi256_si128(*light));
+            return;
+        }
+        let sums;
+        (sums, *sum) = sum_of(changes, *sum);
+        let left = if KEEP { sums } else { _mm256_setzero_si256() };
+        _mm256_storeu_si256(image, left);
+        // [`shade`], 255 for all that is more.
+        let sums = if EVEN_ODD {
+            let two = 2 * ONE as i16;
+            let part = _mm256_and_si256(sums, _mm256_set1_epi16(two - 1));
+            _mm256_min_epi16(part, _mm256_sub_epi16(_mm256_set1_epi16(two), part))
+        } else {
+            let sums = _mm256_abs_epi16(sums);
+            *most = _mm256_max_epu16(*most, sums);
+            sums
+        };
+        let some = _mm256_mulhrs_epi16(sums, _mm256_set1_epi16(255 * 32));
+        let some = _mm256_permute4x64_epi64::<0b10_10_10_00>(_mm256_packus_epi16(some, some));
+        _mm_storeu_si128(out, _mm256_castsi256_si128(some));
+        *light = _mm256_shuffle_epi8(some, _mm256_set1_epi8(15));
+    }
+}
+
+/// [`half`] of four times as many: most often nothing changes in them.
+///
+/// # Safety
+///
+/// The CPU has AVX2.
+#[inline(always)]
+unsafe fn four_halves<const EVEN_ODD: bool, const KEEP: bool>(
+    last: &mut [__m256i; 3],
+    images: &mut [[i16; HALF]; 4],
+    outs: &mut [[u8; HALF]; 4],
+) {
+    // SAFETY: the caller's; they are four vectors of changes and two of light.
+    unsafe {
+        let load = |i: usize| _mm256_loadu_si256(images[i].as_ptr().cast());
+        let [a, b, c, d] = [load(0), load(1), load(2), load(3)];
+        let all = _mm256_or_si256(_mm256_or_si256(a, b), _mm256_or_si256(c, d));
+        if !KEEP && _mm256_testz_si256(all, all) != 0 {
+            let out = outs.as_mut_ptr().cast::<__m256i>();
+            _mm256_storeu_si256(out, last[1]);
+            _mm256_storeu_si256(out.add(1), last[1]);
+            return;
+        }
+        for (image, out) in images.iter_mut().zip(outs) {
+            half::<EVEN_ODD, KEEP>(last, image, out);
+        }
+    }
+}
+
+impl Lanes for Avx2 {
+    type F = F;
+    type I = I;
+
+    #[inline(always)]
+    fn apart<R>(self, f: impl FnOnce() -> R) -> R {
+        #[target_feature(enable = "avx2")]
+        #[inline(never)]
+        fn call<R>(f: impl FnOnce() -> R) -> R {
+            f()
+        }
+        // SAFETY: `self` proves that the CPU has the level.
+        unsafe { call(f) }
+    }
+    #[inline(always)]
+    fn all(self, value: f32) -> F {
+        // SAFETY: as above, here and below.
+        unsafe { F(_mm256_set1_ps(value)) }
+    }
+    #[inline(always)]
+    fn wholes(self, value: i32) -> I {
+        // SAFETY: as above.
+        unsafe { I(_mm256_set1_epi32(value)) }
+    }
+    #[inline(always)]
+    fn load(self, values: &[f32; 8]) -> F {
+        // SAFETY: as above, of eight values.
+        unsafe { F(_mm256_loadu_ps(values.as_ptr())) }
+    }
+    #[inline(always)]
+    fn load_wholes(self, values: &[i32; 8]) -> I {
+        // SAFETY: as above.
+        unsafe { I(_mm256_loadu_si256(values.as_ptr().cast())) }
+    }
+    #[inline(always)]
+    fn columns(self, rows: [&[f32; 8]; 8]) -> [F; 8] {
+        // SAFETY: as above, of rows that are there.
+        unsafe { columns_of(rows.map(|row| row.as_ptr())).map(F) }
+    }
+    #[inline(always)]
+    fn whole_columns(self, rows: [&[i32; 8]; 8]) -> [I; 8] {
+        // SAFETY: as above; both are 32 bits of any value.
+        unsafe {
+            columns_of(rows.map(|row| row.as_ptr().cast())).map(|v| I(_mm256_castps_si256(v)))
+        }
+    }
+    #[inline(always)]
+    fn rows(self, columns: [F; 8]) -> [[f32; 8]; 8] {
+        // SAFETY: as above; a vector and a row are 32 bytes of any value.
+        unsafe { std::mem::transmute(rows_of(columns.map(|v| v.0))) }
+    }
+    #[inline(always)]
+    fn whole_rows(self, columns: [I; 8]) -> [[i32; 8]; 8] {
+        // SAFETY: as above.
+        unsafe { std::mem::transmute(rows_of(columns.map(|v| _mm256_castsi256_ps(v.0)))) }
+    }
+    #[inline(always)]
+    fn first(self, some: u32) -> I {
+        // SAFETY: as above; a row of the table is 8 bytes.
+        unsafe {
+            I(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                FIRST[some as usize % 256].as_ptr().cast(),
+            )))
+        }
+    }
+    #[inline(always)]
+    fn narrow(self, [a, b, c, d]: [I; 4]) -> [[u8; 8]; 4] {
+        // SAFETY: as above; a vector and four rows are 32 bytes of any value.
+        unsafe {
+            let halves = (_mm256_packs_epi32(a.0, b.0), _mm256_packs_epi32(c.0, d.0));
+            let bytes = _mm256_packus_epi16(halves.0, halves.1);
+            let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+            std::mem::transmute(_mm256_permutevar8x32_epi32(bytes, order))
+        }
+    }
+    #[inline(always)]
+    fn near(self, rows: &[u8], n: usize, mut found: impl FnMut(usize, usize, u32)) {
+        let long = rows.len() / 4;
+        assert!(long >= n + n / 2 + 32);
+        for from in (0..n).step_by(32) {
+            let some = u32::MAX >> 32_usize.saturating_sub(n - from);
+            // SAFETY: as above; `from` is below n and `far` at most n / 2, so 32
+            // bytes from both together on are in a row.
+            let near = |own: &[__m256i; 4], far: usize| unsafe {
+                let sum = |row: usize| {
+                    let row = rows.as_ptr().add(row * long + from + far);
+                    _mm256_loadu_si256(row.cast())
+                };
+                let sum = |row: usize| _mm256_adds_epu8(own[(row + 2) % 4], sum(row));
+                let all = _mm256_max_epu8(
+                    _mm256_max_epu8(sum(0), sum(1)),
+                    _mm256_max_epu8(sum(2), sum(3)),
+                );
+                let apart = _mm256_cmpeq_epi8(all, _mm256_set1_epi8(-1));
+                !(_mm256_movemask_epi8(apart) as u32) & some
+            };
+            // SAFETY: as above.
+            let own = [0, 1, 2, 3].map(|row| unsafe {
+                _mm256_loadu_si256(rows.as_ptr().add(row * long + from).cast())
+            });
+            for far in 2..=n / 2 {
+                let near = near(&own, far);
+                if near != 0 {
+                    found(from, far, near);
+                }
+            }
+        }
+    }
+    #[inline(always)]
+    fn floats(self, values: I) -> F {
+        // SAFETY: as above.
+        unsafe { F(_mm256_cvtepi32_ps(values.0)) }
+    }
+    #[inline(always)]
+    fn same(self, values: I) -> F {
+        // SAFETY: as above.
+        unsafe { F(_mm256_castsi256_ps(values.0)) }
+    }
+    #[inline(always)]
+    fn change(self, image: &mut [i16], places: I, [a, b, c]: [I; 3]) {
+        let last = (image.len() - PAST) as i32;
+        // SAFETY: as above; a place is at most `last`, from which `PAST`
+        // changes, 8 bytes of any value, are in the image, and as many are
+        // read from what holds 8 for each lane.
+        unsafe {
+            let places = I(_mm256_min_epu32(places.0, _mm256_set1_epi32(last))).array();
+            let two = _mm256_blend_epi16::<0b1010_1010>(a.0, _mm256_slli_epi32::<16>(b.0));
+            let third = _mm256_blend_epi16::<0b1010_1010>(c.0, _mm256_setzero_si256());
+            let (low, high) = (
+                _mm256_unpacklo_epi32(two, third),
+                _mm256_unpackhi_epi32(two, third),
+            );
+            let changes: [[i16; 4]; 8] = std::mem::transmute([low, high]);
+            let image = image.as_mut_ptr();
+            for (lane, i) in [0, 1, 4, 5, 2, 3, 6, 7].into_iter().enumerate() {
+                let pixels = image.add(places[i] as u32 as usize).cast();
+                let change = _mm_loadl_epi64(changes.as_ptr().add(lane).cast());
+                _mm_storel_epi64(pixels, _mm_add_epi16(change, _mm_loadl_epi64(pixels)));
+            }
+        }
+    }
+    #[inline(always)]
+    fn change_some(self, image: &mut [i16], places: I, [a, b]: [I; 2], some: u32) {
+        let last = (image.len() - PAST) as i32;
+        // SAFETY: as above, of two changes, 4 bytes.
+        unsafe {
+            let places = I(_mm256_min_epu32(places.0, _mm256_set1_epi32(last))).array();
+            let two = _mm256_blend_epi16::<0b1010_1010>(a.0, _mm256_slli_epi32::<16>(b.0));
+            let changes = I(two).array();
+            let image = image.as_mut_ptr();
+            for i in bits(some) {
+                let pixels = image.add(places[i] as u32 as usize).cast();
+                let change = _mm_cvtsi32_si128(changes[i]);
+                _mm_storeu_si32(pixels, _mm_add_epi16(change, _mm_loadu_si32(pixels)));
+            }
+        }
+    }
+    #[inline(always)]
+    fn change_row(self, image: &mut [i16], base: usize, [a, b]: [I; 2]) {
+        assert!(base + 9 <= image.len());
+        // SAFETY: AVX2 is available and `base + 9 <= image.len()`.
+        unsafe {
+            let pack = |v: __m256i| {
+                _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v))
+            };
+            let a16 = pack(a.0);
+            let b16 = pack(b.0);
+            let delta = _mm_add_epi16(a16, _mm_slli_si128::<2>(b16));
+            let ptr = image.as_mut_ptr().add(base).cast::<__m128i>();
+            _mm_storeu_si128(ptr, _mm_add_epi16(_mm_loadu_si128(ptr), delta));
+            let tail = _mm_extract_epi16::<7>(b16) as i16;
+            *image.get_unchecked_mut(base + 8) = image.get_unchecked(base + 8).wrapping_add(tail);
+        }
+    }
+    #[inline(always)]
+    fn light<const EVEN_ODD: bool, const KEEP: bool>(
+        self,
+        image: &mut [[i16; RUN]],
+        out: &mut [u8],
+    ) -> u16 {
+        // The last sum, its light, and the greatest magnitudes.
+        // SAFETY: as above, here and below.
+        let mut last = [unsafe { _mm256_setzero_si256() }; 3];
+        let (out, rest) = out.as_chunks_mut();
+        let (whole, more) = image
+            .as_flattened_mut()
+            .as_chunks_mut()
+            .0
+            .split_at_mut(out.len());
+        let (fours, some) = whole.as_chunks_mut();
+        let (out_fours, out) = out.as_chunks_mut();
+        for (image, out) in fours.iter_mut().zip(out_fours) {
+            // SAFETY: as above.
+            unsafe { four_halves::<EVEN_ODD, KEEP>(&mut last, image, out) };
+        }
+        for (image, out) in some.iter_mut().zip(out) {
+            // SAFETY: as above.
+            unsafe { half::<EVEN_ODD, KEEP>(&mut last, image, out) };
+        }
+        if let ([image, ..], false) = (more, rest.is_empty()) {
+            let mut out = [0; HALF];
+            // What is past the last pixel is no sum.
+            let pixels = &OWN[HALF - rest.len()..][..HALF];
+            // SAFETY: as above; all are 32 bytes of any value.
+            unsafe {
+                let [sums, own] =
+                    [image.as_ptr(), pixels.as_ptr()].map(|v| _mm256_loadu_si256(v.cast()));
+                _mm256_storeu_si256(image.as_mut_ptr().cast(), _mm256_and_si256(sums, own));
+                half::<EVEN_ODD, KEEP>(&mut last, image, &mut out);
+                // Inline 1..15-byte copy avoids a library memcpy call and AVX state transition.
+                let n = rest.len();
+                let (dst, src) = (rest.as_mut_ptr(), out.as_ptr());
+                let mut i = 0;
+                if n >= 8 {
+                    dst.cast::<u64>()
+                        .write_unaligned(src.cast::<u64>().read_unaligned());
+                    i = 8;
+                }
+                if n - i >= 4 {
+                    dst.add(i)
+                        .cast::<u32>()
+                        .write_unaligned(src.add(i).cast::<u32>().read_unaligned());
+                    i += 4;
+                }
+                while i < n {
+                    *dst.add(i) = *src.add(i);
+                    i += 1;
+                }
+            }
+        }
+        if EVEN_ODD {
+            return 0;
+        }
+        // SAFETY: as above; the least of eight is that of all but their bits.
+        unsafe {
+            let [low, high] = [
+                _mm256_castsi256_si128(last[2]),
+                _mm256_extracti128_si256::<1>(last[2]),
+            ];
+            let rest = _mm_xor_si128(_mm_max_epu16(low, high), _mm_set1_epi16(-1));
+            !_mm_cvtsi128_si32(_mm_minpos_epu16(rest)) as u16
+        }
+    }
+}

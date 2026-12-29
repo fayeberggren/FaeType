@@ -7,8 +7,7 @@
 //! gradients, and filters inherit from their own ancestors. A shape fills
 //! and then strokes its geometry; its stroke is expanded by the stroker in
 //! user space, or in device space for `vector-effect:
-//! non-scaling-stroke`. Either draws the union of its contours
-//! ([`paint::unite`]).
+//! non-scaling-stroke`.
 //!
 //! An element with opacity below 1, a blend mode, `isolation: isolate`, a
 //! clip path, a mask, or a filter draws into a group, in SVG's order:
@@ -41,24 +40,24 @@ use super::style::{Context, Property, Style};
 use super::tree::{Id, Tree};
 use super::units::{self, Axis, Length};
 use super::{Error, Limits, MAX_COMPILED, MAX_NESTING, MAX_REFERENCES, Shapes, SvgDocument};
-use crate::flatten::{self, Polygons};
 use crate::lookup::Seed;
 use crate::outline::Command;
-use crate::overlap::Union;
 use crate::paint::{
-    self, Affine, Drawing, Group, IDENTITY, Image, MaskKind, Mode, Op, Shape, Space, apply,
-    multiply,
+    self, Affine, Drawing, Group, IDENTITY, Image, MaskKind, Mode, Op, Shape, Space, Traced,
+    Tracer, Within, apply, multiply,
 };
-use crate::raster::{FillRule, Raster, UNIT};
-use crate::stroke::{StrokeStyle, Strokes};
+use crate::raster::{FillRule, Raster};
+use crate::stroke::StrokeStyle;
 
-/// What a unit of a stroke's work ([`Strokes::polygons`]) counts against the
-/// picture's [`paint::max_work`]. A unit, its outline's points written as
-/// polygons here, retires 18 instructions (a line of many dash lengths) to 448
-/// (curves much tighter than the pen, up to the limit of vertices, the heaviest
-/// over lines, curves, dashes, joins, caps, folds, and strokes past a limit),
-/// so 1 to 28 a pixel operation, no more than others take.
-const STROKE_UNIT: u64 = 16;
+/// What a command of a path counts against the picture's [`paint::max_work`].
+const CURVE: u64 = 4;
+
+/// What a shape itself counts against [`paint::max_work`] when filled.
+const SHAPE: u64 = 32;
+
+/// What a unit of a stroke's work ([`stroke`](crate::stroke::stroke)) counts
+/// against it.
+const STROKE_UNIT: u64 = 8;
 
 /// The pixels, for each of the device's along an axis, that an image drawn
 /// beforehand may hold: it takes the first at which it fits
@@ -201,9 +200,9 @@ pub(super) struct Compiler<'a> {
     /// Those that the largest shows, infinite where no image holds as many or
     /// they are not known, and 0 without one.
     largest: f64,
-    /// What it took so far of the picture's work: the points flattening
-    /// samples, the unions' work, and the strokes' at [`STROKE_UNIT`] a unit.
-    /// Compiling may pass the limit, once, and then fails.
+    /// What it took so far of the picture's work: paths at [`CURVE`] a command,
+    /// and the strokes' at [`STROKE_UNIT`] a unit. Compiling may pass the limit,
+    /// once, and then fails.
     pub work: paint::Work,
     /// The pixels the content compiled now draws into: the picture's, its
     /// pattern image's, or those a filter around it reads; `None` for a
@@ -225,9 +224,7 @@ pub(super) struct Compiler<'a> {
     /// The shapes found so far, when the document's are listed, not drawn
     /// ([`SvgDocument::shapes`]): then nothing compiles to ops.
     pub shapes: Option<Shapes>,
-    /// The fills' unions.
-    union: Union,
-    stroker: Strokes,
+    tracer: Tracer,
 }
 
 /// What `draw` makes of the picture of `document` from `root` under
@@ -392,13 +389,6 @@ pub(super) fn region(sides: [Length; 4], units: Option<Affine>, viewport: [f64; 
             ]
         }
     }
-}
-
-/// Raster-unit bounds in device pixels. O(1).
-fn device_extent(b: &[i32; 4]) -> Extent {
-    let unit = f64::from(UNIT);
-    let r = b.map(|v| f64::from(v) / unit);
-    (r[2] > r[0] && r[3] > r[1]).then_some(r)
 }
 
 /// The pixels of `within`, `[x0, y0, x1, y1]`, that sampling `rect` reads:
@@ -605,8 +595,7 @@ impl<'a> Compiler<'a> {
             styles: HashMap::with_hasher(seed),
             bboxes: HashMap::with_hasher(seed),
             shapes: None,
-            union: Union::default(),
-            stroker: Strokes::default(),
+            tracer: Tracer::default(),
         }
     }
 
@@ -932,84 +921,69 @@ impl<'a> Compiler<'a> {
         Ok(intersect(extent, bounds))
     }
 
-    /// The most points a shape may take of what is left of
-    /// [`MAX_COMPILED`]. O(1).
-    fn room(&self) -> usize {
-        MAX_COMPILED.saturating_sub(self.bytes) / size_of::<[i32; 2]>()
+    /// What a shape may take: it needs to be right only where the content draws,
+    /// and has what is left of [`MAX_COMPILED`]. O(1).
+    fn within(&self) -> Within {
+        Within {
+            area: self.area.filter(|_| !self.parted),
+            bytes: MAX_COMPILED.saturating_sub(self.bytes),
+        }
     }
 
-    /// A rectangle as a shape: its corners under `m`. O(1), and for each
-    /// piece of a long side.
-    pub fn rectangle(&mut self, rect: [f64; 4], m: &Affine) -> Result<(Shape, Extent), Error> {
-        let [x0, y0, x1, y1] = rect;
-        let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|p| apply(m, p));
-        let mut polygons = Polygons::default();
-        flatten::polygon(corners, &mut polygons);
-        let extent = polygons.bounds().and_then(|b| device_extent(&b));
-        let shape = Shape::new(&polygons, FillRule::NonZero, self.room());
+    /// Takes a shape, charged, with the pixels it reaches over; `None` when it
+    /// covers nothing. O(1).
+    fn traced(&mut self, traced: Traced) -> Result<Option<(Shape, [f64; 4])>, Error> {
+        let Ok(shape) = traced else {
+            return Err(Error::Limit("compiled size"));
+        };
+        let Some(shape) = shape else {
+            return Ok(None);
+        };
         self.charge(shape.bytes())?;
-        Ok((shape, extent))
+        let extent = shape.reach().map(f64::from);
+        Ok(Some((shape, extent)))
+    }
+
+    /// A rectangle as a shape: its corners under `m`. O(1).
+    pub fn rectangle(&mut self, rect: [f64; 4], m: &Affine) -> Result<(Shape, Extent), Error> {
+        let traced = self.tracer.rectangle(rect, m, self.within());
+        let (shape, extent) = self.traced(traced)?.unzip();
+        Ok((shape.unwrap_or_default(), extent))
     }
 
     /// The fill of `commands`, in user space, under `m`, with `rule`;
-    /// `None` when it covers nothing. Its sampled points and its union's
-    /// work are charged ([`Compiler::spend`], [`paint::unite`]). O(c + (p +
-    /// x) log p) for c commands, p points sampled, and x crossings that the
-    /// union finds within its limit.
+    /// `None` when it covers nothing. Each command is charged at [`CURVE`]
+    /// ([`Compiler::spend`]). O(c + p) for c commands and the p pieces they make.
     pub fn fill_shape(
         &mut self,
         commands: &[Command],
         m: &Affine,
         rule: FillRule,
     ) -> Result<Option<(Shape, [f64; 4])>, Error> {
-        let mut polygons = Polygons::default();
-        let room = self.room();
-        let at = |p: [f32; 2]| apply(m, p.map(f64::from));
-        let Some(sampled) = flatten::flatten_mapped(commands, at, &mut polygons, room) else {
-            return Err(Error::Limit("compiled size"));
-        };
-        self.spend(sampled as u64)?;
-        self.filled(polygons, rule)
+        self.spend(SHAPE + commands.len() as u64 * CURVE)?;
+        let (work, traced) = self.tracer.fill(commands, m, rule, self.within());
+        let shape = self.traced(traced)?;
+        let pieces = shape.as_ref().map_or(0, |(s, _)| s.size() as u64);
+        self.spend(work.saturating_add(pieces))?;
+        Ok(shape)
     }
 
     /// The stroke of `commands`, in user space, under `state`; `None` when it
-    /// covers nothing. Its work is charged at [`STROKE_UNIT`] a unit, and that
-    /// of its outline's union ([`Compiler::spend`], [`paint::unite`]). O(as
-    /// for [`Strokes::polygons`] and [`Shape::unite`]).
+    /// covers nothing. Its work is charged at [`STROKE_UNIT`] a unit
+    /// ([`Compiler::spend`]). O(as for [`stroke`](crate::stroke::stroke)).
     fn stroke_shape(
         &mut self,
         commands: &[Command],
         style: &StrokeStyle,
         state: &State,
     ) -> Result<Option<(Shape, [f64; 4])>, Error> {
-        let mut polygons = Polygons::default();
-        let (m, scale, out) = (&state.transform, state.scale, &mut polygons);
-        let stroker = &mut self.stroker;
-        let work = stroker.polygons(commands, style, m, scale, flatten::TOLERANCE, out);
-        self.spend(work.saturating_mul(STROKE_UNIT))?;
-        self.filled(polygons, FillRule::NonZero)
-    }
-
-    /// What `polygons` fill under `rule`, and the pixels they reach over;
-    /// `None` when they cover nothing. What finding their union takes is
-    /// charged. O(as for [`Shape::unite`]).
-    fn filled(
-        &mut self,
-        mut polygons: Polygons,
-        rule: FillRule,
-    ) -> Result<Option<(Shape, [f64; 4])>, Error> {
-        let Some(extent) = polygons.bounds().and_then(|b| device_extent(&b)) else {
-            return Ok(None);
-        };
-        if let Some(area) = self.area.filter(|_| !self.parted) {
-            polygons.clamp(area.map(|v| (v * f64::from(UNIT)) as i32));
+        let (m, scale, within) = (&state.transform, state.scale, self.within());
+        let most = self.work.left() / STROKE_UNIT;
+        let traced = self.tracer.stroke(commands, style, m, scale, within, most);
+        if let Ok((work, _)) = traced {
+            self.spend(work.saturating_mul(STROKE_UNIT))?;
         }
-        let room = self.room();
-        let mut shape = Shape::new(&polygons, rule, room);
-        let work = paint::unite(&mut shape, &mut self.union, self.size, room);
-        self.spend(work)?;
-        self.charge(shape.bytes())?;
-        Ok(Some((shape, extent)))
+        self.traced(traced.map(|(_, shape)| shape))
     }
 
     /// The stroke style of `style` in the viewport, `None` for no stroke;

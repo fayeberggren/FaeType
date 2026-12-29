@@ -41,8 +41,7 @@ test data from `target/data/`. What each suite must establish is in
    `spirv-val not run: not installed`.
 
 To regenerate the committed tables of Unicode, the shaper's syllables, and the
-language tags from the fetched data, run
-`cargo run --release -p ucd-gen`. With `--check`,
+language tags from the fetched data, run `cargo run -p ucd-gen`. With `--check`,
 it writes nothing and fails when a committed table differs from what the data
 gives.
 
@@ -68,27 +67,26 @@ own program (`harness = false`):
 ## Run the GPU kernels on a device
 
 Three ignored unit tests run the GPU executor's kernels on a real GPU (or on
-software Vulkan) and compare their cells and coverage with the reference's, the
-same arithmetic in plain code (`src/raster/reference.rs`), bit for bit.
-`cargo test` skips them. To run them on a hardware GPU, name the GPU's render
-node, its device file for work without a display:
+software Vulkan) and compare the light of each pixel with the CPU's, bit for
+bit. `cargo test` skips them. To run them on a hardware GPU, name the GPU's
+render node, its device file for work without a display:
 
 ```sh
-FAETYPE_TEST_GPU=/dev/dri/renderD128 cargo test --release --lib raster::gpu::tests::device -- --ignored --test-threads=1
+FAETYPE_TEST_GPU=/dev/dri/renderD128 cargo test --release --lib raster::edges::gpu::tests::device -- --ignored --test-threads=1
 ```
 
 `/sys/class/drm/renderD*/device` links each node to its PCI device. To run them
 on software Vulkan (`lavapipe`, without touching any hardware GPU):
 
 ```sh
-FAETYPE_TEST_GPU=cpu cargo test --release --lib raster::gpu::tests::device -- --ignored --test-threads=1
+FAETYPE_TEST_GPU=cpu cargo test --release --lib raster::edges::gpu::tests::device -- --ignored --test-threads=1
 ```
 
 Add `FAETYPE_TEST_GPU_VALIDATE=1` with `FAETYPE_TEST_GPU=cpu` to enable
 `VK_LAYER_KHRONOS_validation` and fail on any validation error:
 
 ```sh
-FAETYPE_TEST_GPU=cpu FAETYPE_TEST_GPU_VALIDATE=1 cargo test --release --lib raster::gpu::tests::device -- --ignored --test-threads=1
+FAETYPE_TEST_GPU=cpu FAETYPE_TEST_GPU_VALIDATE=1 cargo test --release --lib raster::edges::gpu::tests::device -- --ignored --test-threads=1
 ```
 
 Without `FAETYPE_TEST_GPU`, each test prints a line ending in
@@ -97,11 +95,11 @@ Without `FAETYPE_TEST_GPU`, each test prints a line ending in
 | Test | Runs |
 |---|---|
 | `device_1_runs_kernels_without_loops` | A kernel that does nothing, then one that copies input words and the push constants into the scratch, each with the kernels' bindings between an upload, a clear, and a copy back |
-| `device_2_matches_the_reference_on_one_small_batch` | Step 1, then one batch of a 16 px and an 8 px job |
-| `device_3_matches_the_reference_on_the_corpus` | Steps 1 and 2, then every batch of the interpreter tests |
+| `device_2_matches_the_cpu_on_one_small_batch` | Step 1, then one batch of two figures of up to 16 px, in which every kernel has something to do |
+| `device_3_matches_the_cpu_on_the_corpus` | Steps 1 and 2, then every batch of the interpreter tests, and more random ones |
 
 To watch a first run step by step, run one test at a time, in order, by
-appending `--exact raster::gpu::tests::device::<test>`.
+appending `--exact raster::edges::gpu::tests::device::<test>`.
 
 The tests need:
 
@@ -138,8 +136,8 @@ They bound what they can do to the GPU and the desktop on it:
   to the device only when every invocation ends within the interpreter's
   step limit without an out-of-bounds access, a race, or an operation Vulkan
   leaves undefined, and matches the CPU. A batch above 2²⁸ interpreted
-  instructions, or a dispatch above 128 workgroups, fails the test before
-  it reaches the device.
+  instructions fails the test before it reaches the device, and dispatches
+  are split so that none takes more than 128 workgroups.
 - On a DRM render node, work goes to one queue of the compute-only family,
   never to the graphics queue a compositor renders on. Its `LOW` priority only
   orders its jobs after others still waiting for the hardware.
@@ -198,7 +196,7 @@ full reset leaves freed video memory uncleared until a reboot.
 | `tests/simd.rs` | The cells at each level that the CPU runs against the reference ([below](#simd-kernels)) | `harfbuzz`, `katex`, `color-fonts`, `noto-emoji`, `tests/fonts/` |
 | `tests/dispatch.rs` | That the paint pipeline's loops over pixels run AVX2 where the CPU has it, in release builds for a lower CPU level, by the instructions they retire | None |
 | `tests/budgets/` | Each row of design.md's [Budgets](design.md#budgets): its P99 of retired user-space instructions against its ceiling and its measured value in `tests/data/budgets.txt`, in release builds | `harfbuzz`, `katex`, `stix-two`, `lm-math`, `noto-emoji`, `color-fonts`, `source-han-sans` |
-| `tools/ucd-gen/tests/regenerate.rs` | Regenerating the tables gives the committed files byte for byte | `ucd`, `words`, `alt`, `ms-font-tools`, `languages` |
+| `tools/ucd-gen/tests/regenerate.rs` | Regenerating the tables gives the committed files byte for byte | `ucd`, `icu`, `ms-font-tools`, `languages` |
 | `ucd-gen` unit tests | The generator's parsers, trie, boundary rules, and syllables | None |
 
 ### Unit tests
@@ -206,7 +204,7 @@ full reset leaves freed video memory uncleared until a reboot.
 Beyond their module's behaviour, the unit tests check:
 
 - the GPU kernels' SPIR-V through `spirv-val` and an interpreter, against the
-  reference, and, when asked for,
+  CPU's drawing, and, when asked for,
   [on a device](#run-the-gpu-kernels-on-a-device);
 - the device tests' own parts: their Vulkan structure layouts and enumerants,
   driver-manifest reading, and echo kernel, and their watchdog's abort, in a
@@ -241,8 +239,10 @@ decoder work at the axes' extremes and named instances as well:
 | `tests/outlines.rs` | Every real glyph under the decoder-work, flattening, and fill-work limits, filled and stroked | 8 to 4.096 |
 | `tests/outlines.rs` | Each raster's flattening under its cap | 8 to 4.096 |
 | `tests/color.rs` | Every colour glyph of the emoji fonts, and of the variable COLR fonts at each axis's extremes, each named instance, and 16 places inside each design space, under the decoding-work cap | 20, 256, 1.024, and 4.096 |
+| `tests/color.rs` | Each fill and clip of those glyphs under the paint fill-work limit | Ten sizes from 8 to 4.096 |
 | `tests/color.rs` | Every picture of those glyphs and of HarfBuzz's SVG-in-OpenType test fonts under the picture's work limit | 8 to 1.024, and within the limit itself at 2.048 |
-| `tests/svg.rs` | Every one of resvg's documents under the picture's work limit | 8 to 1.024 |
+| `tests/svg.rs` | Every stroke of resvg's documents under the paint fill-work limit | 8 to 4.096 |
+| `tests/svg.rs` | Every one of those documents under the picture's work limit | 8 to 1.024 |
 
 ### Rasters against the exact area
 
@@ -602,15 +602,9 @@ To add test data, add a pinned line to `tools/fetch-data.lock` and rerun
 |---|---|---|---|
 | `ucd` | The Unicode Character Database 18.0.0 and its conformance files, `unicode.org/Public/18.0.0/ucd/` | Unicode License v3 | `tools/ucd-gen/`, `tests/unicode.rs`, `tests/layout.rs`, the unit tests of `src/shape/read.rs` and `src/shape/letter.rs` |
 | `emoji` | UTS #51 18.0's `emoji-test.txt`, `unicode.org/Public/18.0.0/emoji/` | Unicode License v3 | `tests/layout.rs` |
-| `words/thai/` | Wisesight's messages with their words marked, PyThaiNLP/wisesight-sentiment. The Thai National Corpus's counts of words and of pairs of words, and the Thai Textbook Corpus's counts of words, PyThaiNLP/pythainlp and pythainlp-corpus. TALPCo's Thai sentences, matbahasa/TALPCo. Loans from English, wannaphong/thai-english-transliteration-dictionary. ICU 79.1's list of Thai words, unicode-org/icu | CC0 1.0 for the marked messages and the counts, CC BY 4.0 for TALPCo and the loans, Unicode License v3 for ICU's list | `tools/ucd-gen/` |
-| `words/lao/` | HVULao_NLP 2, sentences with their words marked, Mendeley Data `5zwym7kwn8` | CC BY 4.0 | `tools/ucd-gen/` |
-| `words/khmer/` | Multilingual Open Text 1.11: Khmer news of the Voice of America, whose authors typed zero width spaces between words, bltlab/mot | Public domain, the collection CC BY 4.0 | `tools/ucd-gen/` |
-| `words/myanmar/` | TALPCo's Burmese sentences, and myWord's counts of pairs of words, ye-kyaw-thu/myWord | CC BY 4.0, MIT | `tools/ucd-gen/` |
-| `words/chinese/` | ICU 79.1's Chinese and Japanese word list `cjdict.txt`, unicode-org/icu. Multilingual Open Text 1.11: Mandarin and Cantonese news of the Voice of America, bltlab/mot | Unicode License v3, Google 3-clause BSD, libtabe BSD, IPADIC; public domain, collection CC BY 4.0 | `tools/ucd-gen/` |
-| `words/japanese/` | TALPCo's Japanese sentences, matbahasa/TALPCo. KNB Corpus 1.0 (`KNBC_v1.0_090925_utf8.tar.bz2`), Kyoto University Kurohashi Lab | CC BY 4.0; 3-clause BSD | `tools/ucd-gen/` |
-| `alt` | The ALT Parallel Corpus of 06/12/2019, whose Lao sentences have typed zero width spaces and whose Chinese and Japanese sentences are labelled by `cjdict`, `www2.nict.go.jp/astrec-att/member/mutiyama/ALT/` | CC BY 4.0 | `tools/ucd-gen/` |
-| `harfbuzz` | harfbuzz/harfbuzz at `ed51d202cfd0`: `test/api/fonts/` and `test/shape/data/` | MIT (`COPYING`); each font under its own licence | `tests/outlines.rs`, `tests/baselines.rs`, `tests/color.rs`, `tests/font_fuzz.rs`, `tests/bitmaps.rs`, `tests/shaping/`, `tests/fuzz/`, `tests/layout.rs`, `tests/fitting.rs`, `tests/math.rs`, `tests/svg.rs`, `src/raster/gpu/tests.rs`, `src/face.rs`'s unit tests, `src/discovery/tests.rs`, `tests/simd.rs`, `tests/raster.rs`, `tests/golden/`, `tests/budgets/`, `tests/convert.rs` |
-| `katex` | KaTeX 0.16.22's fonts, each in TTF, WOFF, and WOFF2, KaTeX/KaTeX `fonts/` | OFL 1.1 | `tests/outlines.rs`, `tests/font_fuzz.rs`, `tests/fitting.rs`, `src/raster/gpu/tests.rs`, `tests/simd.rs`, `tests/raster.rs`, `tests/accuracy.rs`, `tests/golden/`, `tests/budgets/`, `src/discovery/tests.rs`, `tests/convert.rs` |
+| `icu` | ICU 79.1's dictionary sources for Thai, Lao, Khmer, and Burmese, unicode-org/icu `icu4c/source/data/brkitr/dictionaries/` | ICU's `LICENSE` | `tools/ucd-gen/` |
+| `harfbuzz` | harfbuzz/harfbuzz at `ed51d202cfd0`: `test/api/fonts/` and `test/shape/data/` | MIT (`COPYING`); each font under its own licence | `tests/outlines.rs`, `tests/baselines.rs`, `tests/color.rs`, `tests/font_fuzz.rs`, `tests/bitmaps.rs`, `tests/shaping/`, `tests/fuzz/`, `tests/layout.rs`, `tests/fitting.rs`, `tests/math.rs`, `tests/svg.rs`, `src/raster/edges/gpu/tests.rs`, `src/face.rs`'s unit tests, `src/discovery/tests.rs`, `tests/simd.rs`, `tests/raster.rs`, `tests/golden/`, `tests/budgets/`, `tests/convert.rs` |
+| `katex` | KaTeX 0.16.22's fonts, each in TTF, WOFF, and WOFF2, KaTeX/KaTeX `fonts/` | OFL 1.1 | `tests/outlines.rs`, `tests/font_fuzz.rs`, `tests/fitting.rs`, `src/raster/edges/gpu/tests.rs`, `tests/simd.rs`, `tests/raster.rs`, `tests/accuracy.rs`, `tests/golden/`, `tests/budgets/`, `src/discovery/tests.rs`, `tests/convert.rs` |
 | `color-fonts` | googlefonts/color-fonts at `e830e042b0e9`: `fonts/test_glyphs-glyf_colr_1*.ttf`, the noto, noto_flags, and twemoji COLRv1 builds in glyf, CFF, and CFF2, `glyph_descriptions.md`, `config/test_glyphs-glyf_colr_1.py` | Apache 2.0 (`LICENSE`) | `tests/color.rs`, `tests/font_fuzz.rs`, `tests/outlines.rs`, `tests/simd.rs`, `tests/raster.rs`, `tests/accuracy.rs`, `tests/golden/`, `tests/budgets/`, `tests/convert.rs` |
 | `noto-emoji` | googlefonts/noto-emoji at v2.051 (`8998f5dd6834`): `fonts/Noto-COLRv1.ttf`, `fonts/NotoColorEmoji.ttf`, `fonts/LICENSE` | OFL 1.1 | `tests/color.rs`, `tests/outlines.rs`, `tests/fuzz/`, `tests/layout.rs`, `tests/simd.rs`, `tests/raster.rs`, `tests/accuracy.rs`, `tests/golden/`, `tests/budgets/`, `tests/convert.rs` |
 | `resvg` | linebender/resvg 0.50.0: `crates/resvg/tests/tests/`, `resources/` | MIT or Apache-2.0 | `tests/svg.rs`, `tests/svg_fuzz.rs` |

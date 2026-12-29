@@ -63,14 +63,12 @@ use std::sync::{Arc, Mutex};
 use faetype::atlas::Image;
 use faetype::color::{Rendered, Style, render};
 use faetype::face::{Face, FaceInstance, Scratch};
-use faetype::flatten::{Polygons, TOLERANCE, flatten};
 use faetype::image::part::Part;
 use faetype::image::{Form, MAX_WORK, Work, color, png};
-use faetype::outline::Command;
-use faetype::overlap::Union;
 use faetype::paint::{self, Group, Mode, Op, Picture, Space};
-use faetype::raster::{self, FillRule, Raster};
-use faetype::stroke::stroke;
+use faetype::raster::edges::trace::Trace;
+use faetype::raster::{FillRule, Raster, edges};
+use faetype::stroke::{Room, stroke};
 use faetype::svg::{Error, Limits, Shape, SvgDocument};
 
 use common::number;
@@ -545,6 +543,19 @@ const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
         Some(255),
         &["structure/use/xlink-to-a-child-of-a-non-SVG-element"],
     ),
+    (
+        "resvg's 4 × 4 supersampled coverage of a circle of radius 180 px falls 63 steps \
+         below its exact area at pixel (101, 66) (96 against 158,9), so the renderer's 161 \
+         passes the 64-step edge tolerance by 1",
+        Some(65),
+        &[
+            "structure/svg/deeply-nested-svg",
+            "structure/svg/nested-svg-with-rect",
+            "structure/use/nested-xlink-to-svg-element-with-rect-and-size",
+            "structure/use/xlink-to-svg-element-with-rect-only-width",
+            "structure/use/xlink-to-svg-element-with-rect",
+        ],
+    ),
 ];
 
 /// Whether an `href` of `text` points outside the document or at an image
@@ -884,42 +895,31 @@ fn pictures(documents: &[(String, PathBuf)]) -> Margins {
 /// The sizes, in pixels on a document's longer side, its shapes are drawn at.
 const SHAPE_SIZES: [f32; 6] = [16.0, 24.0, 32.0, 48.0, 96.0, 256.0];
 
-/// The ops that draw `shape`, listed in pixels. O(as for flattening and
-/// stroking it).
+/// The ops that draw `shape`, listed in pixels. O(as for stroking it).
 fn drawn(shape: &Shape) -> Vec<Op> {
+    let Room { area, bytes, .. } = Room::ALL;
     let fill = shape.fill.iter().map(|(paint, rule)| {
-        let at = |p: [f32; 2]| paint::apply(&shape.transform, p.map(f64::from)).map(|v| v as f32);
-        let commands = shape.path.iter().map(|command| match *command {
-            Command::Move(p) => Command::Move(at(p)),
-            Command::Line(p) => Command::Line(at(p)),
-            Command::Quad(c, p) => Command::Quad(at(c), at(p)),
-            Command::Cubic(c0, c1, p) => Command::Cubic(at(c0), at(c1), at(p)),
-            Command::Close => Command::Close,
-        });
-        let mut polygons = Polygons::default();
-        flatten(&commands.collect::<Vec<_>>(), &mut polygons);
-        (paint, polygons, *rule)
+        let (mut trace, mut covered) = (Trace::default(), edges::Shape::default());
+        assert!(covered.fill_within(
+            &mut trace,
+            &shape.path,
+            &shape.transform,
+            *rule,
+            area,
+            bytes
+        ));
+        (paint, covered)
     });
     let strokes = shape.stroke.iter().map(|(paint, style)| {
-        let transform = shape.transform.map(|v| v as f32);
-        let (outline, _) = stroke(&shape.path, style, &transform, TOLERANCE);
-        let mut polygons = Polygons::default();
-        for contour in outline.contours() {
-            let lines = contour.iter().skip(1).map(|&p| Command::Line(p));
-            let mut commands = vec![Command::Move(contour[0])];
-            commands.extend(lines);
-            flatten(&commands, &mut polygons);
-        }
-        (paint, polygons, FillRule::NonZero)
+        let (mut trace, mut covered) = (Trace::default(), edges::Shape::default());
+        let (path, transform) = (&shape.path, &shape.transform);
+        stroke(path, style, transform, [1.0; 2], &Room::ALL, &mut trace).unwrap();
+        assert!(covered.set_pixels(&mut trace, FillRule::NonZero, bytes));
+        (paint, covered)
     });
-    let mut union = Union::default();
-    let fills = fill.chain(strokes).map(|(paint, polygons, rule)| {
-        let mut shape = raster::Shape::new(&polygons, rule, usize::MAX);
-        shape.unite(&mut union, u64::MAX, usize::MAX);
-        Op::Fill {
-            shape: Some(shape),
-            paint: paint.clone(),
-        }
+    let fills = fill.chain(strokes).map(|(paint, shape)| Op::Fill {
+        shape: Some(shape),
+        paint: paint.clone(),
     });
     if shape.opacity == 1.0 {
         return fills.collect();

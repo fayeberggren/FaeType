@@ -6,9 +6,9 @@
 
 use super::*;
 use crate::bitmap::tests::png;
-use crate::flatten::Polygons;
 use crate::image::part::Part;
 use crate::image::{self, Encoded};
+use crate::outline::Command;
 use crate::raster::FillRule;
 use crate::test_memory::peak_while;
 use pixels::{Block, LANES};
@@ -131,20 +131,24 @@ fn rectangle(x0: f64, y0: f64, x1: f64, y1: f64) -> Shape {
 
 /// The polygon through `points`, in pixels.
 fn polygon(points: &[[f64; 2]]) -> Shape {
-    let unit = |v: f64| (v * 256.0).round() as i32;
-    let points = points.iter().map(|point| point.map(unit)).collect();
-    shape(points, FillRule::NonZero, false)
+    shape(&[points], FillRule::NonZero)
 }
 
-/// What the polygon through `points`, in raster units, fills under `rule`,
-/// drawn four times as large if `large`.
-fn shape(points: Vec<[i32; 2]>, rule: FillRule, large: bool) -> Shape {
-    let ends = vec![points.len()];
-    let mut shape = Shape::new(&Polygons { points, ends }, rule, usize::MAX);
-    if large {
-        shape.enlarge(usize::MAX);
+/// What `polygons`, each through its points in pixels, fill under `rule`.
+fn shape(polygons: &[&[[f64; 2]]], rule: FillRule) -> Shape {
+    let mut commands = Vec::new();
+    for polygon in polygons {
+        let points = polygon.iter().map(|point| point.map(|v| v as f32));
+        commands.extend(points.map(Command::Line));
+        let first = commands.len() - polygon.len();
+        if let Command::Line(point) = commands[first] {
+            commands[first] = Command::Move(point);
+        }
     }
-    shape
+    let shape = Tracer::default()
+        .fill(&commands, &IDENTITY, rule, Within::ALL)
+        .1;
+    shape.unwrap().unwrap_or_default()
 }
 
 // The Porter–Duff operators and blend modes, as Compositing and Blending
@@ -551,14 +555,9 @@ fn a_fill_takes_its_coverage_and_shapes_past_the_picture_keep_their_winding() {
         let coverage = (2.5 - (x - 0.5)).clamp(0.0, 1.0);
         atlas([coverage, 0.0, 0.0, coverage])
     });
-    // An even-odd ring four times as large.
+    // An even-odd ring.
     let square = |from, to| [[from, from], [to, from], [to, to], [from, to]];
-    let ring = Polygons {
-        points: [square(0, 1024), square(256, 768)].concat(),
-        ends: vec![4, 8],
-    };
-    let mut ring = Shape::new(&ring, FillRule::EvenOdd, usize::MAX);
-    ring.enlarge(usize::MAX);
+    let ring = shape(&[&square(0.0, 4.0), &square(1.0, 3.0)], FillRule::EvenOdd);
     let picture = run(
         &[Op::Fill {
             shape: Some(ring),
@@ -1158,13 +1157,13 @@ fn limits_abandon_the_picture() {
 
 #[test]
 fn a_fill_whose_lines_pass_the_limit_abandons_the_picture() {
-    // A zigzag of n lines down a 1.024 px picture, drawn four times as
-    // large: each line crosses 4.096 rows, about 32.800 units.
+    // A zigzag of n lines down a 1.024 px picture, each of which steps through
+    // its rows.
     let zigzag = |n: i32| {
-        let point = |i| [i * 3, if i % 2 == 0 { 0 } else { 1024 * 256 }];
-        shape((0..n).map(point).collect(), FillRule::NonZero, true)
+        let point = |i| [f64::from(i) / 50.0, f64::from(i % 2) * 1024.0];
+        polygon(&(0..n).map(point).collect::<Vec<_>>())
     };
-    let walked = |n| zigzag(n).walk(&area(1024, 1024));
+    let walked = |n| zigzag(n).work(&area(1024, 1024));
     let draw = |shape: Shape, size: f32| {
         let op = Op::Fill {
             shape: Some(shape),
@@ -1172,18 +1171,17 @@ fn a_fill_whose_lines_pass_the_limit_abandons_the_picture() {
         };
         execute(&[op], area(1024, 1024), Space::Linear, size).map(|_| ())
     };
-    // 400 lines, 1,3 × 10⁷ units, fill a picture drawn at 1.024 px per
-    // em, but not one at 16 px, whose limit is 6,4 × 10⁶.
-    assert!(walked(400) < max_work(1024.0) && walked(400) > max_work(16.0));
-    assert_eq!(draw(zigzag(400), 1024.0), Ok(()));
-    assert_eq!(draw(zigzag(400), 16.0), Err(Error::Work));
-    // 70.000 lines, 2,3 × 10⁹, pass the limit at any size, as a clip too.
+    // 1.000 lines fill a picture drawn at 1.024 px per em, but not one at 16 px.
+    assert!(walked(1_000) < max_work(1024.0) && walked(1_000) > max_work(16.0));
+    assert_eq!(draw(zigzag(1_000), 1024.0), Ok(()));
+    assert_eq!(draw(zigzag(1_000), 16.0), Err(Error::Work));
+    // 400.000 lines pass the limit at any size, as a clip too.
     for size in [2048.0, 4096.0, 1e6] {
-        assert!(walked(70_000) > max_work(size));
-        assert_eq!(draw(zigzag(70_000), size), Err(Error::Work));
+        assert!(walked(400_000) > max_work(size));
+        assert_eq!(draw(zigzag(400_000), size), Err(Error::Work));
     }
     let mut clipped = Group::new(Mode::SourceOver);
-    clipped.clip = Some(zigzag(70_000));
+    clipped.clip = Some(zigzag(400_000));
     let whole = fill(Paint::Solid([1.0; 4]));
     let ops = [Op::Push(clipped), whole, Op::Pop];
     assert_eq!(
@@ -1193,36 +1191,34 @@ fn a_fill_whose_lines_pass_the_limit_abandons_the_picture() {
 }
 
 #[test]
-fn each_band_after_the_first_counts_a_shape_s_points_again() {
-    // A bar 15,5 px wide and of all the rows, with `more` points along its
-    // top, where they add nothing to the rows and columns its lines cross.
-    let taken = |more: i32, rows: u32| {
-        let bottom = rows as i32 * 256;
-        let top = (0..=more).map(|i| [i, 0]);
-        let points = top.chain([[3968, 0], [3968, bottom], [0, bottom]]);
+fn each_band_after_the_first_counts_a_shape_s_pieces_again() {
+    // A bar 7,5 px wide and of all the rows, with `more` points along its top,
+    // where they add nothing to the rows and columns its lines cross.
+    let taken = |more: usize, rows: u32| {
+        let top = (0..=more).map(|i| [7.5 * i as f64 / 2000.0, 0.0]);
+        let bottom = f64::from(rows);
+        let points = top.chain([[7.5, 0.0], [7.5, bottom], [0.0, bottom]]);
         let op = Op::Fill {
-            shape: Some(shape(points.collect(), FillRule::NonZero, false)),
+            shape: Some(polygon(&points.collect::<Vec<_>>())),
             paint: Paint::Solid([1.0; 4]),
         };
         work(&[op], area(16, rows), Space::Linear, SIZE, Work::new(SIZE)).unwrap()
     };
-    // Reading the shape counts each once, however many rows it covers.
-    let each = |rows| (taken(2000, rows) - taken(0, rows)) / 2000;
-    assert_eq!(each(BAND as u32 - 1), 1);
-    assert!((10..=11).contains(&each(10 * BAND as u32)));
+    // Reading the shape counts each once, however many rows it covers, and each
+    // band after the first counts every eight.
+    let more = |rows| taken(2000, rows) - taken(0, rows);
+    assert_eq!(more(BAND as u32 - 1), 2000);
+    assert_eq!(more(10 * BAND as u32), 2000 + 10 * 2000 / 8);
 }
 
 #[test]
 fn long_thin_shapes_stay_far_within_the_picture_limit() {
-    // A line 2 px high through `points`, drawn four times as large.
+    // A line 2 px high through `points`.
     let thin = |points: Vec<[f64; 2]>| {
         let edge = |down: f64| points.iter().map(move |&[x, y]| [x, y + down]);
         let around = edge(0.0).chain(edge(2.0).rev());
-        let points: Vec<_> = around
-            .map(|p| p.map(|v| (v * 256.0).round() as i32))
-            .collect();
         Op::Fill {
-            shape: Some(shape(points, FillRule::NonZero, true)),
+            shape: Some(polygon(&around.collect::<Vec<_>>())),
             paint: Paint::Solid([0.0, 0.0, 0.0, 1.0]),
         }
     };
@@ -1264,12 +1260,12 @@ fn a_shape_resolves_only_the_rows_its_layer_holds() {
         Op::Pop,
     ];
     let walk = |shape: &Shape| {
-        shape.walk(&Raster {
+        shape.work(&Raster {
             y: 10,
             ..area(64, 2)
         })
     };
-    // Reading the operations, the surface, both shapes' lines there, and the
+    // Reading the operations, the surface, both shapes' steps there, and the
     // 2 rows of both layers cleared and covered, then composited.
     let read = plan::reading(&ops);
     assert_eq!(
@@ -1332,10 +1328,10 @@ fn each_paint_and_mode_counts_what_it_costs() {
     ] {
         assert_eq!(of(&[fill(paint.clone())]), each * 32, "{paint:?}");
     }
-    // A shape counts its lines and, once for its coverage and its colour, all
+    // A shape counts its steps and, once for its coverage and its colour, all
     // eight pixels of each block that holds some of it.
     let bar = rectangle(0.0, 0.0, 1.5, 4.0);
-    let walk = bar.walk(&bar.pixels());
+    let walk = bar.work(&bar.pixels());
     for (paint, each) in [(solid.clone(), 1), (linear(2, Extend::Pad), 1), (turned, 8)] {
         let shaped = Op::Fill {
             shape: Some(bar.clone()),
@@ -1374,31 +1370,29 @@ fn a_picture_drawn_in_bands_is_the_one_drawn_whole() {
         seed ^= seed << 5;
         f64::from(seed % 1_000_000) / 1e6 * range - 20.0
     };
-    let mut star = |rule, large| {
-        let points: Vec<[i32; 2]> = (0..31)
-            .map(|_| [random(150.0), random(140.0)].map(|v| (v * 256.0).round() as i32))
-            .collect();
-        Some(shape(points, rule, large))
+    let mut star = |rule| {
+        let points = (0..31).map(|_| [random(150.0), random(140.0)]);
+        Some(shape(&[&points.collect::<Vec<_>>()], rule))
     };
     let paint = |color| Paint::Solid(color);
     let mut ops = vec![
         Op::Fill {
-            shape: star(FillRule::NonZero, false),
+            shape: star(FillRule::NonZero),
             paint: paint([0.9, 0.3, 0.1, 0.8]),
         },
         Op::Push(Group {
             opacity: 0.6,
             mode: Mode::Multiply,
-            clip: star(FillRule::EvenOdd, true),
+            clip: star(FillRule::EvenOdd),
             filter: None,
         }),
         Op::Fill {
-            shape: star(FillRule::EvenOdd, true),
+            shape: star(FillRule::EvenOdd),
             paint: paint([0.2, 0.7, 0.5, 0.9]),
         },
         Op::Mask(MaskKind::Luminance),
         Op::Fill {
-            shape: star(FillRule::NonZero, false),
+            shape: star(FillRule::NonZero),
             paint: paint([1.0, 1.0, 1.0, 0.7]),
         },
         Op::Pop,
@@ -1541,10 +1535,11 @@ fn tiles_of_one_colour_draw_as_their_pixels_do() {
     // Nothing, through half a pixel of each row of each tile. It changes no pixel, but
     // a tile then holds its own.
     let comb = {
-        let tooth = |x: i32| [[x, 0], [x, 27 * 256], [x + 128, 27 * 256], [x + 128, 0]];
-        let points = (0..8).flat_map(|x| tooth(x * 16 * 256)).collect();
+        let tooth = |x: f64| [[x, 0.0], [x, 27.0], [x + 0.5, 27.0], [x + 0.5, 0.0]];
+        let teeth: Vec<[[f64; 2]; 4]> = (0..8).map(|x| tooth(f64::from(x * 16))).collect();
+        let slices: Vec<&[[f64; 2]]> = teeth.iter().map(|t| t.as_slice()).collect();
         Op::Fill {
-            shape: Some(shape(points, FillRule::NonZero, false)),
+            shape: Some(shape(&slices, FillRule::NonZero)),
             paint: solid(0.0, 0.0),
         }
     };
@@ -1586,7 +1581,13 @@ fn tiles_of_one_colour_draw_as_their_pixels_do() {
     let mut emit = |band: &Tiles| {
         assert!(matches!(band.tile([7, 3]), Tile::One([0.2, 0.5, 0.8, 1.0])));
     };
-    draw(&plan, &mut Images::default(), &mut emit).unwrap();
+    draw(
+        &plan,
+        &mut Images::default(),
+        &mut Drawer::default(),
+        &mut emit,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -1734,11 +1735,8 @@ fn a_shape_covers_a_tile_as_it_does_the_whole() {
         polygon(&[[2.0, 3.0], [3000.0, 70.0], [2990.0, 85.5], [5.0, 30.25]]),
         turned([70_000.0, 30.0], 70_710.0, 4, 0.01),
     ];
-    for (mut shape, width) in shapes.into_iter().zip([120, 120, 120, 3000, 120]) {
-        for large in [false, true] {
-            if large {
-                shape.enlarge(usize::MAX);
-            }
+    for (shape, width) in shapes.into_iter().zip([120, 120, 120, 3000, 120]) {
+        {
             let ops = [Op::Fill {
                 shape: Some(shape.clone()),
                 paint: Paint::Solid([1.0; 4]),
@@ -1788,7 +1786,7 @@ fn images_past_the_memory_take_turns() {
         let parts = surface.plan(ops, &mut Work::new(SIZE))?;
         let mut pixels = vec![0; 200 * 200 * 4];
         let rows = pixels.chunks_exact_mut(200 * 4);
-        let done = surface.draw(ops, parts, images, Form::Srgb, rows);
+        let done = surface.draw(ops, parts, images, &mut Drawer::default(), Form::Srgb, rows);
         done.map(|()| (pixels, images.work.spent()))
     };
     let drawn = |ops: &[Op], left, work| draw(ops, left, &mut Images::new(image::Work::new(work)));
@@ -1850,7 +1848,14 @@ fn image(
     let row = area.width as usize * 4;
     let (mut pixels, bytes) = (Vec::new(), row * area.height as usize);
     let images = &mut Images::default();
-    planned.draw(images, Form::Straight, &mut pixels, bytes, row)?;
+    planned.draw(
+        images,
+        &mut Drawer::default(),
+        Form::Straight,
+        &mut pixels,
+        bytes,
+        row,
+    )?;
     Ok(pixels)
 }
 
@@ -2333,11 +2338,12 @@ fn random_ops(seed: u32) -> Vec<Op> {
     let mut open: Vec<bool> = Vec::new();
     for _ in 0..12 {
         let mut any = || {
-            let mut at = || [random(26 * 256), random(20 * 256)].map(|v| v as i32 - 512);
-            let points: Vec<[i32; 2]> = (0..3).map(|_| at()).collect();
-            let [[x0, y0], [x1, y1]] = [at(), at()].map(|p| p.map(|v| f64::from(v) / 256.0));
+            let mut at =
+                || [random(26 * 256), random(20 * 256)].map(|v| f64::from(v) / 256.0 - 2.0);
+            let points = [at(), at(), at()];
+            let [[x0, y0], [x1, y1]] = [at(), at()];
             match random(3) {
-                0 => shape(points, FillRule::NonZero, random(2) == 0),
+                0 => polygon(&points),
                 1 => rectangle(x0, y0, x1, y1),
                 _ => rectangle(x0.round(), y0.round(), x1.round(), y1.round()),
             }
@@ -2589,7 +2595,13 @@ fn drawn_in(rows: i32, ops: &[Op], area: Raster, space: Space) -> Vec<u32> {
                 bits.extend((part.x0..part.x1).flat_map(|x| pixel(band, [x, y]).map(f32::to_bits)));
             }
         };
-        draw(&plan, &mut Images::default(), &mut emit).unwrap();
+        draw(
+            &plan,
+            &mut Images::default(),
+            &mut Drawer::default(),
+            &mut emit,
+        )
+        .unwrap();
     }
     bits
 }
@@ -2758,7 +2770,7 @@ fn a_part_counts_all_that_it_reads() {
         shape: Some(rectangle(0.0, 0.0, 4.0, 4.0)),
         paint: Paint::Solid([1.0; 4]),
     };
-    assert_eq!(plan::reading(&[square]), 32 + 5);
+    assert_eq!(plan::reading(&[square]), 32 + 8);
 }
 
 #[test]

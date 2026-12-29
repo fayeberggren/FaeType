@@ -5,20 +5,6 @@ use std::arch::x86_64::*;
 #[cfg(any(test, target_feature = "sse4.2"))]
 use super::glyf;
 
-/// Rounds two `f64` coordinates (each within `±2³⁰`) to nearest `i32` (ties
-/// to even) and packs `[x, y]` into one `u64` (`x` in low 32 bits, `y` in high
-/// 32 bits) via SSE2 `cvtpd2dq` + `movq`. O(1).
-#[cfg(target_feature = "sse2")]
-#[inline(always)]
-pub(super) fn round_pack_f64x2_sse2(p: [f64; 2]) -> u64 {
-    // SAFETY: SSE2 is statically enabled by `cfg(target_feature = "sse2")`,
-    // and `p` holds two contiguous `f64` values.
-    unsafe {
-        let v = _mm_loadu_pd(p.as_ptr());
-        _mm_cvtsi128_si64(_mm_cvtpd_epi32(v)) as u64
-    }
-}
-
 /// The numbers of 8 one-byte CFF operands (`32..=246` -> `-107..=107`) as
 /// signed bytes, and the count (`0..=8`) before the first byte that is
 /// none. O(1).

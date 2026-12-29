@@ -5,7 +5,7 @@
 //! each of [`SIZES`] and [`SCALES`], with each of [`WIDTHS`], once scaling
 //! with the size and once at its absolute width. The area that the outline
 //! fills of a pixel may differ from the pen's by [`OUTLINE`], and the raster
-//! from the outline's as [`area::compare`] allows.
+//! from the outline's by [`RASTER`].
 //!
 //! **Pictures.** Each document, as Lucide ships it, is drawn by
 //! [`SvgDocument::render`] at each size, its elements one over another. A
@@ -15,6 +15,7 @@
 //! them too. It prints "not run" without `target/data/lucide/`.
 
 #[path = "common/area.rs"]
+#[allow(dead_code)]
 mod area;
 mod common;
 #[path = "common/corpus.rs"]
@@ -26,10 +27,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use faetype::flatten;
 use faetype::outline::Command;
-use faetype::raster::{self, Figure, FillRule, Raster, cells::Rasterizer};
-use faetype::stroke::{self, Cap, Join, StrokeStyle};
+use faetype::raster::edges::trace::Trace;
+use faetype::raster::edges::{Drawer, Shape};
+use faetype::raster::{self, FillRule, Raster};
+use faetype::simd::Kernel;
+use faetype::stroke::{self, Cap, Join, Room, StrokeStyle};
 use faetype::svg::{Limits, SvgDocument};
 
 use common::number;
@@ -45,9 +48,13 @@ const WIDTHS: [f64; 4] = [1.0, 2.0, 2.5, 3.0];
 const GRID: f64 = 24.0;
 
 /// The most of a pixel that the outline of a stroke may cover beside the
-/// pen's area: along a line of √2 px, the longest in a pixel, the 1/16 px of
-/// [`flatten::TOLERANCE`], and the 1/128 px that [`swept`] may be off by.
-const OUTLINE: f64 = std::f64::consts::SQRT_2 / 16.0 + 1.0 / 128.0;
+/// pen's area: along a line of √2 px, the longest in a pixel, the 1/64 px
+/// that an outline may lie off, and the 1/128 px that [`swept`] may be off by.
+const OUTLINE: f64 = std::f64::consts::SQRT_2 / 64.0 + 1.0 / 128.0;
+
+/// The most of a pixel that a stroke's raster may cover beside its outline.
+/// Where parts of an outline cross, a pixel is cut into 16 rows of 31 cells.
+const RASTER: f64 = 1.0 / 8.0;
 
 /// The most that a pixel of a document's picture may differ by, in which
 /// strokes also cross in subcells that count twice.
@@ -427,12 +434,41 @@ fn differ(area: &[f64], side: usize, raster: Raster, drawn: &[f64]) -> (f64, [i3
     worst
 }
 
+/// The lines of an outline's curves, nearer than a 1.024th of a pixel to them. O(c + l)
+/// for c curves and l lines.
+fn outline(trace: &Trace) -> Vec<[[f64; 2]; 2]> {
+    let mut lines = Vec::new();
+    for eight in trace.eights() {
+        for lane in 0..8 {
+            let points = eight.cubic(lane).map(|p| p.map(f64::from));
+            let bend = |[a, b, c]: [[f64; 2]; 3]| {
+                (a[0] - 2.0 * b[0] + c[0]).hypot(a[1] - 2.0 * b[1] + c[1])
+            };
+            let [a, b, c, e] = points;
+            let bend = bend([a, b, c]).max(bend([b, c, e]));
+            let count = (768.0 * bend).sqrt().ceil().max(1.0);
+            let at = |i: f64| {
+                let (t, s) = (i / count, 1.0 - i / count);
+                let shares = [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
+                [0, 1].map(|axis| (0..4).map(|k| shares[k] * points[k][axis]).sum())
+            };
+            let mut from = a;
+            for i in 1..=count as usize {
+                let to = if i as f64 == count { e } else { at(i as f64) };
+                lines.push([from, to]);
+                from = to;
+            }
+        }
+    }
+    lines
+}
+
 /// What the drawings of an icon came to.
 #[derive(Default)]
 struct Drawn {
     strokes: usize,
     pictures: usize,
-    worst: [f64; 2],
+    worst: [f64; 3],
     failed: Vec<String>,
 }
 
@@ -455,7 +491,8 @@ fn icon(path: &Path) -> Drawn {
             }
         }
     }
-    let (mut figure, mut cells) = (Figure::default(), Rasterizer::default());
+    let (mut trace, mut shape) = (Trace::default(), Shape::default());
+    let mut drawer = Drawer::default();
     for [device, width, absolute] in strokes {
         let [device, width] = [device, width].map(|v| f64::from(v) / 48.0);
         let (scale, absolute) = (device / GRID, absolute != 0);
@@ -466,39 +503,46 @@ fn icon(path: &Path) -> Drawn {
             non_scaling: absolute,
             ..StrokeStyle::default()
         };
-        let transform = [scale as f32, 0.0, 0.0, scale as f32, 0.0, 0.0];
-        let (outline, _) = stroke::stroke(&whole, &style, &transform, flatten::TOLERANCE);
-        let raster = outline.raster(1.0);
-        let (rule, size) = (FillRule::NonZero, [raster.width, raster.height]);
-        assert!(
-            outline
-                .figure(rule, 1.0, device as f32, &mut figure)
-                .is_some()
+
+        let (transform, room) = ([scale, 0.0, 0.0, scale, 0.0, 0.0], Room::ALL);
+        stroke::stroke(&whole, &style, &transform, [1.0; 2], &room, &mut trace).unwrap();
+        let covered = outline(&trace);
+        assert!(shape.set_pixels(&mut trace, FillRule::NonZero, room.bytes));
+        let raster = shape.pixels();
+        let Raster {
+            width: columns,
+            height: rows,
+            ..
+        } = raster;
+        let mut coverage = vec![0; columns as usize * rows as usize];
+        drawer.fill(
+            Kernel::chosen(),
+            &shape,
+            &raster,
+            &mut coverage,
+            columns as usize,
         );
-        let mut coverage = vec![0; size[0] as usize * size[1] as usize];
-        figure.draw(&mut cells, &mut coverage, size[0] as usize);
-        let shape = figure.shape();
-        let polylines = shape.polylines().contours();
-        let covered = polylines.flat_map(|line| line.windows(2));
-        let covered: Vec<_> = covered.map(|ends| [ends[0], ends[1]]).collect();
-        let drawn = if shape.is_large() {
-            area::Drawn::Large
-        } else {
-            area::Drawn::Whole
-        };
-        let filled = area::compare(&covered, size, rule, drawn, &coverage);
-        let differ = |filled: Vec<f64>| {
-            let side = device as usize + 2 * MARGIN as usize;
-            let area = swept(&lines(&whole, scale), width, side);
-            let (worst, at) = differ(&area, side, raster, &filled);
-            out.worst[0] = out.worst[0].max(worst);
-            if worst > OUTLINE {
-                return Err(format!("the outline is off by {worst:.3} of pixel {at:?}"));
-            }
-            Ok(())
-        };
+        let corner = [raster.x, raster.y].map(f64::from);
+        let moved = |end: [f64; 2]| [end[0] - corner[0], end[1] - corner[1]];
+        let covered = covered.into_iter().map(|line| line.map(moved));
+        let filled = area::filled(covered, columns, rows, FillRule::NonZero);
+        let off = filled.iter().zip(&coverage);
+        let off = off.map(|(area, &light)| (area - f64::from(light) / 255.0).abs());
+        let off = off.fold(0.0, f64::max);
+        let side = device as usize + 2 * MARGIN as usize;
+        let area = swept(&lines(&whole, scale), width, side);
+        let (worst, at) = differ(&area, side, raster, &filled);
+        out.worst[0] = out.worst[0].max(worst);
+        out.worst[2] = out.worst[2].max(off);
+        let mut failures = Vec::new();
+        if worst > OUTLINE {
+            failures.push(format!("the outline is off by {worst:.3} of pixel {at:?}"));
+        }
+        if off > RASTER {
+            failures.push(format!("a pixel is off by {off:.3} from its outline"));
+        }
         out.strokes += 1;
-        if let Err(failure) = filled.and_then(differ) {
+        for failure in failures {
             out.failed.push(format!(
                 "{name} at {device} px, its stroke {width:.2} px wide, absolute {absolute}: \
                  {failure}"
@@ -556,7 +600,7 @@ fn main() -> ExitCode {
     for own in corpus::share(&files, |path| icon(path)) {
         all.strokes += own.strokes;
         all.pictures += own.pictures;
-        all.worst = [0, 1].map(|index| all.worst[index].max(own.worst[index]));
+        all.worst = [0, 1, 2].map(|index| all.worst[index].max(own.worst[index]));
         all.failed.extend(own.failed);
     }
     for failure in all.failed.iter().take(40) {
@@ -564,12 +608,13 @@ fn main() -> ExitCode {
     }
     println!(
         "icons: {} strokes and {} pictures of {} icons compared, {} failed; the outlines are off \
-         by {} of a pixel at most, and the pictures by {}",
+         by {} of a pixel at most, their rasters by {} from them, and the pictures by {}",
         number(all.strokes),
         number(all.pictures),
         number(files.len()),
         number(all.failed.len()),
         number(format_args!("{:.3}", all.worst[0])),
+        number(format_args!("{:.3}", all.worst[2])),
         number(format_args!("{:.3}", all.worst[1]))
     );
     if all.failed.is_empty() {

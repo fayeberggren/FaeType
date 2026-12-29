@@ -1,18 +1,9 @@
 //! What a raster should cover: the exact area that its lines fill of each
-//! pixel, in `f64`, and how far from it integer accumulation may lie. It
-//! shares nothing with the rasteriser but the lines.
+//! pixel, in `f64`. It shares nothing with the rasteriser but the lines.
 //!
-//! The suites include this file beside their `use faetype::raster`, and the
-//! crate's unit tests include it as `crate::test_area`, so `super::raster`
-//! is the rasteriser in both.
+//! The suites include this file beside their `use faetype::raster`.
 
-use super::raster::{FillRule, UNIT};
-
-/// The ends of a line, in raster units.
-type Line = [[i32; 2]; 2];
-
-/// The raster pixels a side of a pixel drawn four times as large.
-const LARGE: u32 = 4;
+use super::raster::FillRule;
 
 /// A line that is not horizontal, in pixels, and what crossing it from the
 /// left adds to the winding.
@@ -40,15 +31,6 @@ fn left_of(x0: f64, x1: f64, height: f64, x: f64) -> f64 {
     } else {
         (x - low) * (x - low) * height / (2.0 * (high - low))
     }
-}
-
-/// The area that `lines`, closed contours in raster units, `factor` raster
-/// pixels a pixel, fill under `rule` of each pixel of a `width` × `height`
-/// image. O(as for [`filled`]).
-pub fn exact(lines: &[Line], width: u32, height: u32, rule: FillRule, factor: u32) -> Vec<f64> {
-    let scale = 1.0 / (f64::from(UNIT) * f64::from(factor));
-    let pixels = |line: &Line| line.map(|end| end.map(|value| f64::from(value) * scale));
-    filled(lines.iter().map(pixels), width, height, rule)
 }
 
 /// The area that `lines`, closed contours in pixels, fill under `rule` of
@@ -124,128 +106,4 @@ pub fn filled(
         }
     }
     area
-}
-
-/// The cells that `lines` touch, a pixel each at the lines' size, as (row,
-/// column, line) in order; a point on the edge between cells touches both.
-/// O(c log c) for c of them.
-fn touched(lines: &[Line]) -> Vec<(i32, i32, usize)> {
-    let unit = f64::from(UNIT);
-    let mut touched = Vec::new();
-    for (index, &[from, to]) in lines.iter().enumerate() {
-        let [a, b] = if from[1] <= to[1] {
-            [from, to]
-        } else {
-            [to, from]
-        };
-        for row in (a[1] - 1).div_euclid(UNIT)..=b[1].div_euclid(UNIT) {
-            let x = |y: i32| {
-                let along = f64::from(y - a[1]) / f64::from(b[1] - a[1]);
-                f64::from(a[0]) + f64::from(b[0] - a[0]) * along
-            };
-            let (x0, x1) = if a[1] == b[1] {
-                (f64::from(a[0]), f64::from(b[0]))
-            } else {
-                (x(a[1].max(row * UNIT)), x(b[1].min((row + 1) * UNIT)))
-            };
-            let left = ((x0.min(x1) - 1e-6) / unit).floor() as i32;
-            let right = ((x0.max(x1) + 1e-6) / unit).floor() as i32;
-            touched.extend((left..=right).map(|column| (row, column, index)));
-        }
-    }
-    touched.sort_unstable();
-    touched
-}
-
-/// How a raster drew its lines.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Drawn {
-    /// As they are: within 1 of 255 in each pixel.
-    Whole,
-    /// As their union, whose crossings lie on the grid of raster units. So
-    /// each line may lie most of a unit off, up to 1 of 255 more in a pixel.
-    // Not everything that includes this file has the lines before the union.
-    #[allow(dead_code)]
-    United,
-    /// Four times as large, as the lines are too: 1/16 of a pixel more for
-    /// each of its subcells that two lines touch of which neither follows the
-    /// other in its contour, which may count area twice.
-    Large,
-}
-
-impl Drawn {
-    /// What each pixel of the `width` × `height` raster of `lines`, closed
-    /// contours one after another, may be off by beside 1, of 255. O(c log c +
-    /// d²) for c cells that lines touch, d of them the same.
-    fn allowance(self, lines: &[Line], width: u32, height: u32) -> Vec<f64> {
-        let mut more = vec![0.0; width as usize * height as usize];
-        if self == Drawn::Whole {
-            return more;
-        }
-        // The line after each: the next one, or its contour's first.
-        let (mut follower, mut first) = (Vec::with_capacity(lines.len()), 0);
-        for (index, line) in lines.iter().enumerate() {
-            if line[1] == lines[first][0] {
-                follower.push(first);
-                first = index + 1;
-            } else {
-                follower.push(index + 1);
-            }
-        }
-        let factor = if self == Drawn::Large { LARGE } else { 1 };
-        for cell in touched(lines).chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
-            let [y, x] = [cell[0].0, cell[0].1].map(|at| at.div_euclid(factor as i32));
-            if !(0..width as i32).contains(&x) || !(0..height as i32).contains(&y) {
-                continue;
-            }
-            let twice = || {
-                cell.iter().enumerate().any(|(place, &(.., a))| {
-                    let mut rest = cell[place + 1..].iter();
-                    rest.any(|&(.., b)| follower[a] != b && follower[b] != a)
-                })
-            };
-            more[y as usize * width as usize + x as usize] += match self {
-                Drawn::Large if twice() => 255.0 / 16.0,
-                Drawn::Large => 0.0,
-                _ => cell.len() as f64,
-            };
-        }
-        more
-    }
-}
-
-/// The area that `lines`, closed contours one after another in raster units,
-/// fill under `rule` of each pixel, where `coverage`, their `width` ×
-/// `height` raster, matches it as far as how it was `drawn` allows
-/// ([`Drawn`]). O(as for [`exact`] and [`Drawn::allowance`]).
-pub fn compare(
-    lines: &[Line],
-    [width, height]: [u32; 2],
-    rule: FillRule,
-    drawn: Drawn,
-    coverage: &[u8],
-) -> Result<Vec<f64>, String> {
-    let factor = if drawn == Drawn::Large { LARGE } else { 1 };
-    let exact = exact(lines, width, height, rule, factor);
-    let mut allowance = Vec::new();
-    for (index, (&byte, &area)) in coverage.iter().zip(&exact).enumerate() {
-        let error = (f64::from(byte) - 255.0 * area).abs() - 1e-6;
-        if error <= 1.0 {
-            continue;
-        }
-        if allowance.is_empty() {
-            allowance = drawn.allowance(lines, width, height);
-        }
-        let more = allowance[index];
-        if error > 1.0 + more {
-            return Err(format!(
-                "pixel ({}, {}) of {width} × {height}, drawn {drawn:?}, holds {byte} against \
-                 {:.2}, {more:.1} more allowed",
-                index as u32 % width,
-                index as u32 / width,
-                255.0 * area
-            ));
-        }
-    }
-    Ok(exact)
 }

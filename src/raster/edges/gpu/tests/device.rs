@@ -1,28 +1,26 @@
-//! The coverage kernels on a Vulkan device, against the
-//! [reference](reference)'s cells and coverage bit for bit, as the
-//! interpreter tests compare them. The device tests never run in a plain
-//! `cargo test`: each is ignored, and runs, when asked for with
-//! `--ignored`, on the device whose DRM render node `FAETYPE_TEST_GPU`
-//! names, or on software Vulkan (`lavapipe` / `VK_PHYSICAL_DEVICE_TYPE_CPU`)
-//! when `FAETYPE_TEST_GPU=cpu`, printing `not run` without it. Setting
-//! `FAETYPE_TEST_GPU_VALIDATE=1` with `FAETYPE_TEST_GPU=cpu` loads
-//! `libvulkan.so.1` restricted to `lvp_icd*.json` with
-//! `VK_LAYER_KHRONOS_validation` enabled and fails on any validation error;
-//! it is refused on the hardware render-node path.
+//! The kernels on a real GPU (or software Vulkan), against the CPU's drawing
+//! bit for bit, as the interpreter tests compare them. The device tests never
+//! run in a plain `cargo test`: each is ignored, and runs, when asked for with
+//! `--ignored`, on the device whose DRM render node `FAETYPE_TEST_GPU` names
+//! (or on software Vulkan when `FAETYPE_TEST_GPU=cpu`), printing `not run`
+//! without it. Setting `FAETYPE_TEST_GPU_VALIDATE=1` with
+//! `FAETYPE_TEST_GPU=cpu` loads `libvulkan.so.1` restricted to `lvp_icd*.json`
+//! with `VK_LAYER_KHRONOS_validation` enabled and fails on any validation
+//! error; it is refused on the hardware render-node path.
 //!
 //! Each test runs the steps before its own first, on the same device, so
 //! a device never meets a batch before the kernels without loops have run
 //! and the one small batch has matched: (1) a no-op kernel, then a kernel
 //! that copies input words and the push constants into the scratch, which
 //! shows the words and push constants every later kernel reads arrive
-//! intact; (2) one small batch; (3) the interpreter tests' corpus. Every
+//! intact; (2) one small batch; (3) the interpreter tests' batches. Every
 //! module must pass `spirv-val`. Before a batch is submitted, the
 //! interpreter runs the same modules on the same words and push constants
 //! and checks that every invocation ends within its step limit, without an
 //! access out of bounds, a race, or an operation Vulkan leaves undefined,
-//! and that its result matches the reference's, so the kernels end on every
+//! and that its result matches the CPU's, so the kernels end on every
 //! batch the device takes, and that the batch stays within
-//! [`MAX_INSTRUCTIONS`] and every dispatch within [`MAX_DEVICE_GROUPS`]
+//! [`MAX_INSTRUCTIONS`]. No dispatch takes more than [`MAX_DEVICE_GROUPS`]
 //! workgroups. A submission that has not finished within the context's
 //! fence timeout aborts the process ([`super::vulkan`]).
 
@@ -37,13 +35,13 @@ use super::vulkan::{
     PIPELINE_STAGE_2_COMPUTE_SHADER, PIPELINE_STAGE_2_HOST,
 };
 use super::*;
+use crate::raster::edges::strips::tests::cases;
 use crate::shader::{
     self, Access,
     tests::{spirv_val, validates},
 };
-use crate::test_common::number;
 
-/// The kernels' storage-buffer accesses, reads and atomic adds.
+/// The kernels' storage-buffer accesses.
 const STORAGE: u64 = ACCESS_2_SHADER_STORAGE_READ | ACCESS_2_SHADER_STORAGE_WRITE;
 
 /// Parses `FAETYPE_TEST_GPU_VALIDATE`: unset or `0` disables validation,
@@ -92,35 +90,34 @@ fn device_1_runs_kernels_without_loops() {
 
 #[test]
 #[ignore = "runs on a real GPU: see docs/testing.md"]
-fn device_2_matches_the_reference_on_one_small_batch() {
+fn device_2_matches_the_cpu_on_one_small_batch() {
     let Some(gpu) = gpu("device small batch") else {
         return;
     };
     runs_kernels_without_loops(&gpu);
-    matches_the_reference_on_one_small_batch(&Kernels::new(&gpu));
+    draws_one_small_batch(&Kernels::new(&gpu));
 }
 
 #[test]
 #[ignore = "runs on a real GPU: see docs/testing.md"]
-fn device_3_matches_the_reference_on_the_corpus() {
-    let Some(gpu) = gpu("device corpus") else {
+fn device_3_matches_the_cpu_on_the_corpus() {
+    let Some(gpu) = gpu("device batches") else {
         return;
     };
     runs_kernels_without_loops(&gpu);
     let kernels = Kernels::new(&gpu);
-    matches_the_reference_on_one_small_batch(&kernels);
-    let mut check = |batch: &RasterBatch, seed| kernels.matches_the_reference(batch, seed);
-    let batch = shapes();
-    check(&batch, SHAPES_SEED);
-    eprintln!("device shapes: {} jobs", number(batch.jobs.len()));
-    eprintln!("device strips: {} jobs", number(strips(&mut check)));
-    eprintln!(
-        "device random contours: {} jobs",
-        number(random_contours(&mut check).0)
-    );
-    let batch = sequences();
-    check(&batch, SEQUENCES_SEED);
-    eprintln!("device sequences: {} jobs", number(batch.jobs.len()));
+    draws_one_small_batch(&kernels);
+    let mut check = |case: &Case, random: &mut Random| kernels.check(case, random);
+    random_figures(200, &mut check);
+    eprintln!("device figures: matched");
+    windings(&mut check);
+    eprintln!("device windings: matched");
+    cases(60, &mut |case, random| {
+        check(case, random);
+    });
+    eprintln!("device strips: matched");
+    sequences(&mut check);
+    eprintln!("device sequences: matched");
     bundled_glyphs("device", &mut check);
     test_data_glyphs("device", &mut check);
 }
@@ -136,11 +133,11 @@ fn valid(name: &str, words: &[u32]) {
     }
 }
 
-/// The module of a kernel of the coverage kernels' interface built by
+/// The module of a kernel of the same interface built by
 /// `body` from the push constants and both buffers.
 fn interface_kernel(
     name: &'static str,
-    body: impl FnOnce(&mut shader::Builder, [U32; 5], shader::Buffer<u32>, shader::Buffer<i32>),
+    body: impl FnOnce(&mut Builder, [U32; 6], Buffer<u32>, Buffer<i32>),
 ) -> Vec<u32> {
     shader::build(name, WORKGROUP, |b| {
         let push = b.push_constants();
@@ -156,12 +153,12 @@ fn interface_kernel(
     .spirv()
 }
 
-/// Step 1: kernels of the coverage kernels' interface without loops,
+/// Step 1: kernels of the same interface without loops,
 /// each between the uploads, a clear, and the copy-out a sequence
 /// records. First one workgroup of a kernel that does nothing: the
 /// scratch read back must hold the noise uploaded but for the cleared
 /// words. Then two workgroups of one that stores input word `first` + x
-/// plus `jobs` and `record` at scratch word `coverage` + x for each
+/// plus `jobs`, `figures`, and `blocks` at scratch word `cells` + x for each
 /// invocation x below `count`: the scratch read back must match the
 /// interpreter's and that rule, so the words and every push constant reach
 /// the kernels intact, and invocations from `count` on write nothing.
@@ -214,8 +211,8 @@ fn runs_kernels_without_loops(gpu: &Gpu) {
 const ECHO_GROUPS: u32 = 2;
 
 /// The echo kernel of step 1 and its case: invocation x below `count`
-/// stores input word `first` + x plus `jobs` and `record` at scratch word
-/// `coverage` + x, after a clear of the scratch's first 8 words.
+/// stores input word `first` + x plus `jobs`, `figures`, and `blocks` at scratch
+/// word `cells` + x, after a clear of the scratch's first 8 words.
 struct Echo {
     words: Vec<u32>,
     push: Push,
@@ -232,11 +229,11 @@ impl Echo {
     fn new(random: &mut Random) -> Echo {
         let words = interface_kernel(
             "echo",
-            |b, [first, count, jobs, coverage, record], input, scratch| {
+            |b, [first, count, jobs, figures, blocks, cells], input, scratch| {
                 let id = b.invocation_x();
                 b.if_then(id.lt(count), |_| {
-                    let word = input.load(first + id) + jobs + record;
-                    scratch.store(coverage + id, word.to_i32_bits());
+                    let word = input.load(first + id) + jobs + figures + blocks;
+                    scratch.store(cells + id, word.to_i32_bits());
                 });
             },
         );
@@ -244,17 +241,19 @@ impl Echo {
             first: 5,
             count: 100,
             jobs: 0x9e37_79b9,
-            coverage: 20,
-            record: 0x7f4a_7c15,
+            figures: 0x7f4a_7c15,
+            blocks: 0x0102_0304,
+            cells: 20,
         };
         let input: Vec<u32> = (0..128).map(|_| random.next() as u32).collect();
         let noise: Vec<u32> = (0..256).map(|_| random.next() as u32).collect();
         let mut expected = noise.clone();
         expected[..8].fill(0);
         for x in 0..push.count as usize {
-            expected[push.coverage as usize + x] = input[push.first as usize + x]
-                .wrapping_add(push.jobs)
-                .wrapping_add(push.record);
+            let more = [push.jobs, push.figures, push.blocks];
+            expected[push.cells as usize + x] = more
+                .into_iter()
+                .fold(input[push.first as usize + x], u32::wrapping_add);
         }
         Echo {
             words,
@@ -295,97 +294,91 @@ fn the_echo_kernel_copies_words_and_push_constants() {
     assert_eq!(echo.interpreted(), echo.expected);
 }
 
-/// Step 2: one small batch, a 16 px circle and the 8 px nested squares,
-/// one workgroup of each kernel.
-fn matches_the_reference_on_one_small_batch(kernels: &Kernels) {
-    let mut batch = RasterBatch::default();
-    let circle = circle(8.25, 7.7, 5.3, 24, true);
-    push(&mut batch, &circle, [16, 16], 0);
-    let outer = polygon(&[[0, 0], [2048, 0], [2048, 2048], [0, 2048]]);
-    let inner = polygon(&[[512, 512], [1536, 512], [1536, 1536], [512, 1536]]);
-    push(&mut batch, &together(&[outer, inner]), [8, 8], 0);
-    kernels.matches_the_reference(&batch, 2);
-    eprintln!("device small batch: {} jobs", number(batch.jobs.len()));
+/// Step 2: one small batch, two rings that lie over one another and a square, so that
+/// each kernel has something to do.
+fn draws_one_small_batch(kernels: &Kernels) {
+    let mut case = Case::default();
+    let corners = [[2.3, 1.1], [12.9, 3.4], [10.2, 13.8], [1.7, 9.5]];
+    let moved = corners.map(|[x, y]| [x + 2.6, y + 1.3]);
+    let two = many(&[(&corners, 1), (&moved, 1)], FillRule::NonZero);
+    case.view(&two, two.pixels());
+    let one = shape(&square([0.4, 0.0], 8.0), FillRule::NonZero);
+    case.view(&one, one.pixels());
+    let sequence = &case.batch.sequences[0];
+    assert!(!sequence.pixels.is_empty());
+    kernels.check(&case, &mut Random(2));
+    eprintln!("device small batch: matched");
 }
 
-/// The coverage kernels' pipelines on a device.
+/// The kernels' pipelines on a device.
 struct Kernels<'a> {
     gpu: &'a Gpu,
-    accumulate: ComputePipeline<'a>,
-    resolve: ComputePipeline<'a>,
+    pipelines: [ComputePipeline<'a>; 3],
 }
 
 impl<'a> Kernels<'a> {
     fn new(gpu: &'a Gpu) -> Kernels<'a> {
-        let pipeline = |kernel: Kernel| {
+        let pipelines = [Kernel::Accumulate, Kernel::Resolve, Kernel::Settle].map(|kernel| {
             let words = kernel.spirv();
             valid(&format!("{kernel:?}"), &words);
             gpu.pipeline(&words)
                 .unwrap_or_else(|error| panic!("{kernel:?}: {error}"))
-        };
-        Kernels {
-            gpu,
-            accumulate: pipeline(Kernel::Accumulate),
-            resolve: pipeline(Kernel::Resolve),
-        }
+        });
+        Kernels { gpu, pipelines }
     }
 
-    /// Checks `batch` on the interpreter, as [`super::matches_the_reference`]
-    /// does, and only then on the device, against the reference's cells and
-    /// coverage, bit for bit; returns the instructions the interpreter
-    /// ran. O(i + c + p) for i instructions interpreted, c cells crossed,
-    /// and p pixels, besides the device's work.
-    fn matches_the_reference(&self, batch: &RasterBatch, seed: u64) -> u64 {
-        let ran = super::matches_the_reference(batch, seed);
-        let got = self.on_the_device(batch, &mut Random(seed));
-        same_coverage(batch, &got, &expected_coverage(batch), "the device");
+    /// Checks a batch in the interpreter, as [`Case::check`] does, and only then on the
+    /// device, and gives the instructions that the interpreter ran. O(i + p) for i of
+    /// them and p pixels, besides the device's work.
+    fn check(&self, case: &Case, random: &mut Random) -> u64 {
+        let ran = case.check(random);
+        assert!(
+            ran <= MAX_INSTRUCTIONS,
+            "a batch of {ran} instructions passes {MAX_INSTRUCTIONS}"
+        );
+        case.is(&self.on_the_device(&case.batch, random), "the device");
         ran
     }
 
-    /// Each job's coverage from the device, recorded as
-    /// [`super::on_the_gpu`] runs the interpreter and a caller records
-    /// `batch`, with `docs/design.md`'s Atlas dependencies: the uploads of
-    /// the words and of noise into the scratch, then per sequence its
-    /// clear, each kernel's dispatches, and the copy-out of the words it
-    /// takes, one submission per sequence, whose cells are checked
-    /// against the reference's. O(w + p) for w words and p pixels, besides the
-    /// device's work.
+    /// The light of each job from the device, recorded as [`interpreted`] runs the
+    /// interpreter and a caller records a batch, with `docs/design.md`'s Atlas
+    /// dependencies: the uploads of the words and of noise into the scratch, then per
+    /// sequence its clear, each kernel's dispatches, and the copy-out of all that it
+    /// takes, one submission per sequence. O(w + p) for w words and p pixels, besides
+    /// the device's work.
     fn on_the_device(&self, batch: &RasterBatch, random: &mut Random) -> Vec<Vec<u8>> {
-        let mut out = vec![Vec::new(); batch.jobs.len()];
+        let mut light = Vec::new();
         if batch.sequences.is_empty() {
-            return out;
+            return light;
         }
         let mut input = Vec::new();
         let tables = batch.words(&mut input);
-        let noise = scratch_noise(batch, random);
-        let mut buffers = Buffers::new(self.gpu, &input, &noise);
+        let mut buffers = Buffers::new(self.gpu, &input, &noise(batch, random));
         for sequence in &batch.sequences {
             let plan = plan(sequence, tables);
-            let used = 4 * u64::from(sequence.cells + sequence.words);
+            let used = sequence.words();
             buffers.run(self.gpu, |commands, buffers| {
-                if plan.clear > 0 {
-                    commands.fill(&buffers.scratch, plan.clear);
-                    clear_to_kernels(commands);
+                commands.fill(&buffers.scratch, plan.clear);
+                clear_to_kernels(commands);
+                for (i, (_, dispatches)) in plan.kernels.into_iter().enumerate() {
+                    if i > 0 {
+                        commands.barrier(
+                            PIPELINE_STAGE_2_COMPUTE_SHADER,
+                            ACCESS_2_SHADER_STORAGE_WRITE,
+                            PIPELINE_STAGE_2_COMPUTE_SHADER,
+                            STORAGE,
+                        );
+                    }
+                    for Dispatch { push, groups } in dispatches.short() {
+                        commands.dispatch(&self.pipelines[i], &push.bytes(), groups);
+                    }
                 }
-                for dispatch in plan.accumulate {
-                    commands.dispatch(&self.accumulate, &dispatch.push.bytes(), dispatch.groups);
-                }
-                commands.barrier(
-                    PIPELINE_STAGE_2_COMPUTE_SHADER,
-                    ACCESS_2_SHADER_STORAGE_WRITE,
-                    PIPELINE_STAGE_2_COMPUTE_SHADER,
-                    STORAGE,
-                );
-                for dispatch in plan.resolve {
-                    commands.dispatch(&self.resolve, &dispatch.push.bytes(), dispatch.groups);
-                }
-                copy_out(commands, buffers, used);
+                copy_out(commands, buffers, 4 * used);
             });
-            let scratch = buffers.download.read((used / 4) as usize);
-            accumulates_the_reference_s_cells(batch, sequence, &scratch, "the device");
-            copy_coverage(batch, sequence, &scratch, &mut out);
+            let scratch = buffers.download.read(used as usize);
+            copy(batch, sequence, &scratch, &mut light);
         }
-        out
+        light
     }
 }
 

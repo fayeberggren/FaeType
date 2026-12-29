@@ -10,13 +10,13 @@ use super::pixels::{Block, CLEAR, LANES, lanes, weights};
 use super::plan::{Composite, Plan, Scene, Step};
 use super::tiles::{Brush, Coverage, Covers, Drawn, Pixels, Place, Tile, Tiles, places};
 use super::{Bounds, Error, Images, MaskKind, Pixel, Shape, fraction};
-use crate::raster::cells::Rasterizer;
+use crate::raster::edges::Drawer;
 use crate::simd::Kernel;
 
 /// What the steps of a plan draw with.
-struct Drawing<'a, 'i> {
-    rasterizer: Rasterizer,
-    /// The coverage of the shape rasterised last.
+struct Drawing<'a, 'i, 'd> {
+    drawer: &'d mut Drawer,
+    /// The coverage of the shape drawn last.
     cover: Coverage,
     images: &'i mut Images,
     /// The bytes that encoded images may take, decoded.
@@ -28,12 +28,15 @@ struct Drawing<'a, 'i> {
 /// A scene while its rows are drawn from top to bottom.
 struct Rows<'a> {
     scene: &'a Scene<'a>,
-    /// The steps in order of their first row.
+    /// The steps in order of their first row; empty when the whole scene is
+    /// drawn in one band and every step runs in its original order.
     order: Vec<usize>,
     /// The first of `order` that has not started yet.
     cursor: usize,
     /// The steps that reach the rows drawn last, in their order.
     reaching: Vec<usize>,
+    /// Whether the whole scene fits in a single band.
+    single: bool,
     /// The filters at work.
     filters: Vec<Option<Box<Filtering<'a>>>>,
 }
@@ -57,10 +60,15 @@ pub(super) type Emit<'a> = dyn FnMut(&Tiles) + 'a;
 /// of its bands, top to bottom. O(n log n) for its n steps, and for each band
 /// O(s log s + covered pixels × s) for the s steps that reach it, and what its
 /// filters ([`Running::run`]) and decoding the images ([`Images::pixels`]) take.
-pub(super) fn draw(plan: &Plan, images: &mut Images, emit: &mut Emit) -> Result<(), Error> {
+pub(super) fn draw(
+    plan: &Plan,
+    images: &mut Images,
+    drawer: &mut Drawer,
+    emit: &mut Emit,
+) -> Result<(), Error> {
     images.keep(plan.room);
     let mut drawing = Drawing {
-        rasterizer: Rasterizer::default(),
+        drawer,
         cover: Coverage::default(),
         images,
         room: plan.room,
@@ -77,16 +85,28 @@ pub(super) fn draw(plan: &Plan, images: &mut Images, emit: &mut Emit) -> Result<
 }
 
 impl<'a> Rows<'a> {
-    /// Those of `scene` before the first. O(n log n) for its n steps.
+    /// Those of `scene` before the first. O(n) when the scene draws in one
+    /// band, else O(n log n) for its n steps.
     fn new(scene: &'a Scene<'a>) -> Rows<'a> {
-        let mut order: Vec<usize> = (0..scene.steps.len()).collect();
-        order.sort_by_key(|&at| scene.steps[at].region().y0);
+        let single = scene.whole || scene.window.bands(false).nth(1).is_none();
+        let order = if single {
+            Vec::new()
+        } else {
+            let mut order: Vec<usize> = (0..scene.steps.len()).collect();
+            order.sort_by_key(|&at| scene.steps[at].region().y0);
+            order
+        };
         Rows {
             scene,
             order,
             cursor: 0,
             reaching: Vec::new(),
-            filters: (0..scene.filters).map(|_| None).collect(),
+            single,
+            filters: if scene.filters == 0 {
+                Vec::new()
+            } else {
+                (0..scene.filters).map(|_| None).collect()
+            },
         }
     }
 
@@ -94,6 +114,9 @@ impl<'a> Rows<'a> {
     /// those it was given before. O(s log s) for the s steps that reach these or the
     /// last ones.
     fn reach(&mut self, band: Bounds) {
+        if self.single {
+            return;
+        }
         let steps = &self.scene.steps;
         (self.reaching).retain(|&at| steps[at].region().y1 > band.y0);
         let had = self.reaching.len();
@@ -111,7 +134,7 @@ impl<'a> Rows<'a> {
     }
 }
 
-impl<'a> Drawing<'a, '_> {
+impl<'a> Drawing<'a, '_, '_> {
     /// Draws the rows of `band` on `surface`, the next ones of `rows`. O(as for
     /// [`draw`]).
     fn draw(
@@ -123,7 +146,13 @@ impl<'a> Drawing<'a, '_> {
         rows.reach(band);
         let scene = rows.scene;
         let mut layers: Vec<Layer> = Vec::new();
-        for &at in &rows.reaching {
+        let count = if rows.single {
+            scene.steps.len()
+        } else {
+            rows.reaching.len()
+        };
+        for idx in 0..count {
+            let at = if rows.single { idx } else { rows.reaching[idx] };
             match &scene.steps[at] {
                 Step::Fill {
                     region,
@@ -228,7 +257,7 @@ impl<'a> Drawing<'a, '_> {
 
     /// Makes `cover` hold what `shape` covers of the pixels `region`, or all
     /// of them without one. O(p) for the p pixels of `region`, and as for
-    /// [`Rasterizer::fill`].
+    /// [`Drawer::fill`].
     fn cover(&mut self, shape: Option<&Shape>, region: Bounds) {
         let Some(shape) = shape else {
             self.cover.whole(region);
@@ -238,7 +267,7 @@ impl<'a> Drawing<'a, '_> {
         if !region.is_empty() {
             let (out, stride) = self.cover.shape();
             let kernel = Kernel::chosen();
-            (self.rasterizer).fill(kernel, shape, &region.raster(), out, stride);
+            (self.drawer).fill(kernel, shape, &region.raster(), out, stride);
         }
     }
 }

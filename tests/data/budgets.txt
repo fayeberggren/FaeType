@@ -41,14 +41,13 @@ keystroke x86-64-v3 1313
 atlas-hit x86-64-v3 94
 atlas-kept x86-64-v3 38
 shared-cache-hit x86-64-v3 414
-raster-latin x86-64-v3 31922
-raster-flagged x86-64-v3 38849
-raster-cjk x86-64-v3 134471
-union x86-64-v3 56233
-stroke-icon x86-64-v3 82045
-strips x86-64-v3 152270
-gpu-cpu-side x86-64-v3 2863
-paint-emoji x86-64-v3 5090697
+raster-latin x86-64-v3 35750
+raster-flagged x86-64-v3 46842
+raster-cjk x86-64-v3 186354
+stroke-icon x86-64-v3 61238
+strips x86-64-v3 111390
+gpu-cpu-side x86-64-v3 12162 over
+paint-emoji x86-64-v3 7917577
 math-lookup x86-64-v3 162
 math-stretch x86-64-v3 1208
 discovery-cold x86-64-v3 45630
@@ -72,14 +71,13 @@ keystroke x86-64-v2 1324
 atlas-hit x86-64-v2 94
 atlas-kept x86-64-v2 36
 shared-cache-hit x86-64-v2 420
-raster-latin x86-64-v2 33800
-raster-flagged x86-64-v2 40254
-raster-cjk x86-64-v2 138080
-union x86-64-v2 55872
-stroke-icon x86-64-v2 87328
-strips x86-64-v2 159312
-gpu-cpu-side x86-64-v2 3167
-paint-emoji x86-64-v2 5460356
+raster-latin x86-64-v2 68463 over
+raster-flagged x86-64-v2 78281
+raster-cjk x86-64-v2 269156
+stroke-icon x86-64-v2 100688
+strips x86-64-v2 164574
+gpu-cpu-side x86-64-v2 19149 over
+paint-emoji x86-64-v2 12175756
 math-lookup x86-64-v2 181
 math-stretch x86-64-v2 1346
 discovery-cold x86-64-v2 47488

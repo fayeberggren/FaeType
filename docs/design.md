@@ -62,12 +62,12 @@ measures itself against.
 | [Shaping](#shaping) | OpenType Layout with its script shapers, and Apple's `morx` | O(characters × lookups that can begin at them) |
 | [Paragraph layout](#paragraph-layout) | Splitting text into runs, fallback, line breaking, reordering, alignment, hit-testing | Per step |
 | [Math table](#math-table) | OpenType `MATH` constants, glyph information, and stretchy constructions | Per accessor |
-| [Rasterisation](#rasterisation) | One path renderer for glyphs, SVG, and strokes, drawn by cells on the CPU or by compute kernels on the GPU | O(segment crossings + pixels) |
-| [Sparse strips](#sparse-strips) | Large paths, drawn only along their edges and as solid spans between | O(segments + tile rows they cross) |
-| [SIMD kernels](#simd-kernels) | Vector-instruction forms of the cells' and the paint pipeline's loops, and of small helpers | As the scalar loops |
+| [Rasterisation](#rasterisation) | One path renderer for glyphs, SVG, and strokes, drawn directly from curves on the CPU or by compute kernels on the GPU | O(pieces + steps + pixels) |
+| [Sparse strips](#sparse-strips) | Large paths, drawn only along their edges and as solid spans between | O(pieces + tile rows they cross) |
+| [SIMD kernels](#simd-kernels) | Vector-instruction forms of the rasteriser's and the paint pipeline's loops, and of small helpers | As the scalar loops |
 | [Atlas](#atlas) | Entry keys, packing, page eviction | O(pages), at most 8, per entry |
 | [Shared cache](#shared-cache) | Coverage shared between processes, optional | O(log entries) per lookup |
-| [Stroker](#stroker) | Centre-line paths turned into fill outlines | O(flattened segments + dash steps + join and cap segments) |
+| [Stroker](#stroker) | Centre-line paths turned into cubic outlines in `f64` | O(curves + dash steps + join and cap curves) |
 | [Colour glyphs](#colour-glyphs) | A font's colour drawings, in the formats COLRv1, COLRv0, SVG-in-OpenType, CBDT/CBLC, and sbix, and its black-and-white and greyscale bitmaps, in EBDT/EBLC. All are named after their tables | Per format |
 | [Paint pipeline](#paint-pipeline) | Colour pictures from COLR and SVG, drawn on the CPU | O(paint operations × covered pixels) |
 | [SVG](#svg) | Parser, style resolution, renderer on the path renderer | O(elements + rasterised area) |
@@ -85,7 +85,7 @@ Each part is built, in the module named here.
 |---|---|---|
 | Containers | `container` | Reading and writing sfnt, TTC/OTC, WOFF, and WOFF2; reading a bare `CFF ` table |
 | Tables | `tables` | The tables that [Tables](#tables) lists |
-| Faces | `face` | `Face` and `FaceInstance`: metrics, coverage, outlines, `BASE` and baselines, and glyph rasters, grid-fitted, of contours that may overlap by their union |
+| Faces | `face` | `Face` and `FaceInstance`: metrics, coverage, outlines, `BASE` and baselines, and glyph rasters, grid-fitted, settling pixels where contours overlap |
 | Outlines | `outline` | `glyf` with composites, CFF, CFF2, variation instances, stem-hint collection |
 | Conversion | `convert` | `glyf` to CFF and CFF2, and either to `glyf`, variations included, with the tables that go with them |
 | Grid fitting | `fit` | The modes, stem hints with alignment zones, and outline analysis with the zones and stems of each script in a face, snapping, and interpolation |
@@ -93,10 +93,10 @@ Each part is built, in the module named here.
 | Paragraph layout | `layout` | `ParagraphLayout`, `Style`, `StyleSpan`, and every step of [Paragraph layout](#paragraph-layout) |
 | Math table | `tables::math` | `MathTable` through `FaceInstance::math(size)`: constants, glyph information, kerning, constructions, `stretch` |
 | Discovery | `discovery` | `FontCollection`: directories, the Fontconfig subset, face records, the cache, rescan, matching, fallback, inotify watching |
-| Rasterisation, CPU | `flatten`, `raster`, `overlap` | Flattening, what fills a glyph or path (`raster::Figure`), from the union of overlapping contours (`overlap`), and the [cells](#cells) that draw it (`raster::cells`) |
-| Rasterisation, GPU | `raster::gpu`, `shader` | The batch format (`RasterBatch`), and the accumulation and resolve kernels as SPIR-V 1.5, the binary form of Vulkan shaders, with their bindings, push constants, and dispatches per sequence. They match the cells bit for bit in the SPIR-V interpreter of the tests and on an AMD Radeon RX 9070 XT (RADV GFX1201, Mesa 26.3.3) |
+| Rasterisation, CPU | `raster`, `raster::edges` | Curves as monotone pieces (`Form`), part numbering (`parts`), banded CPU drawing (`Drawer`), and per-pixel settling of overlapping parts (`mixed`, `cells`) |
+| Rasterisation, GPU | `raster::gpu`, `shader` | The batch format (`RasterBatch`), and the accumulation and resolve kernels as SPIR-V 1.5, the binary form of Vulkan shaders, with their bindings, push constants, and dispatches per sequence. They match the cells bit for bit in the SPIR-V interpreter of the tests. The present kernels have not run on a device |
 | Sparse strips | `strips` | Binning, strips, gap windings, and spans |
-| SIMD kernels | `simd` | The levels that the cells and the paint pipeline are compiled for, AVX2, SSE4.2, and NEON, and four small helpers chosen at compile time ([SIMD kernels](#simd-kernels)). Each matches its scalar form bit for bit, NEON on an Arm Cortex-A76 core of an RK3588S chip |
+| SIMD kernels | `simd` | The levels that the rasteriser and the paint pipeline are compiled for, AVX2, SSE4.2, and NEON, and three small helpers chosen at compile time ([SIMD kernels](#simd-kernels)). Each matches its scalar form bit for bit, NEON on an Arm Cortex-A76 core of an RK3588S chip |
 | Atlas | `atlas` | `GlyphCache`: keys, packing, eviction, glyphs drawn in their face's order of preference (`glyph`, `outline`), lines drawn again from the slots they have (`mark`, `lease`, `renew`), and images kept beside the pages within a budget (`find_image`, `insert_image`) |
 | Shared cache | `shared` | `SharedCache`: strike files, their validation and mapping, lookup and insertion by atlas glyph key, publishing, the strike and directory limits, eviction |
 | Bitmap glyphs | `bitmap` | CBDT/CBLC, sbix, and EBDT/EBLC glyphs: strike choice, decoding, scaling, placement. The atlas draws colour bitmaps into RGBA8 pages and EBDT bitmaps into R8 pages |
@@ -2211,39 +2211,41 @@ private.
 
 ## Rasterisation
 
-One path renderer turns outlines into coverage, how much of each pixel the
-shape covers. The CPU and the GPU draw it in different ways, but their output is
-identical, that of steps 3 and 4 below:
+One path renderer (`raster::edges`) turns outlines into coverage directly from
+their curves, without flattening into polylines. The CPU and the GPU share the
+same whole-number step and settling arithmetic (`raster::edges::step`,
+`raster::edges::cells`), so both produce identical bits:
 
 | Drawn on | By | Draws |
 |---|---|---|
-| The CPU | [Cells](#cells) (`raster::cells`) | Glyphs, paths, and the fills and clips of pictures |
+| The CPU | [Edges](#cells) (`raster::edges::Drawer`) | Glyphs, paths, strokes, and the fills and clips of pictures |
 | The GPU | The [GPU executor](#gpu-executor), compute kernels | Glyphs, paths, and [sparse strips](#sparse-strips) |
 
 | Term | Meaning |
 |---|---|
-| Cell | One accumulator of the raster: a pixel, or 1/16 of one when supersampled |
-| Cover | How much of a cell's height a line crosses, positive or negative by its direction |
+| Piece | A monotone cubic edge along its main axis (y for steep, x for flat), accurate to 1/64 px and at most 64 px long |
+| Step | What one piece changes in one pixel row or column, in 1/1.024 px (`ONE = 1.024`) |
 | Winding | How many times the outline goes around a point, counted with its direction. The nonzero fill rule fills where it is not 0, and the even-odd rule where it is odd |
-| Walk | Going along a line through the cells it crosses |
-| Supersampled | Drawn at 4 × 4 cells a pixel, then averaged, as some [overlapping contours](#overlapping-contours) are |
+| Settling | Resolving pixels touched by parts whose numbers are more than one apart on a 16 × 31 subpixel cell grid |
 | Job | One raster that the GPU fills: an entry of the atlas, or a strip |
-| Scratch | The buffer that holds the cells and the coverage while jobs run, 16 MiB (`raster::SCRATCH`) |
+| Scratch | The buffer that holds the cells and the coverage while GPU jobs run, 16 MiB (`raster::SCRATCH`) |
 
 A size decides the path a drawing takes:
 
 | Size | Path |
 |---|---|
 | ≤ 256 px | Rasterised once into an [atlas](#atlas) slot, sampled by instanced quads |
-| > 256 px, or geometry that changes every frame, such as a morphing shape | [Sparse strips](#sparse-strips), or on the CPU [cells](#cells), drawn each frame |
+| > 256 px, or geometry that changes every frame, such as a morphing shape | [Sparse strips](#sparse-strips), or on the CPU `raster::edges::Drawer`, drawn each frame |
 
-### Step 1: outline
+### Step 1: outline and trace
 
 The glyph's outline is taken at the instance's coordinates, grid-fitted by its
-mode, and moved to device space with its subpixel offset. There are 4
-horizontal phases of that offset. Text at a fractional vertical position, such
-as in a slide animation, has 4 vertical phases too. Laid-out text sits on whole
-device rows, and in vertical lines on whole columns, with the 4 vertical phases.
+mode, and streamed into a `Trace` (`raster::edges::trace::Trace`) as closed
+contours of cubic curves packed eight at a time (`Eight`). TrueType (`glyf` and
+`gvar`) quadratic contours stream directly through `Trace::quads`. Curves that
+reach far past a picture's area are halved in `f64` (`raster::edges::cut`),
+collapsing segments that stay outside an edge of the area into boundary lines
+while keeping winding exact inside the area.
 
 A glyph that a [vertical line](#vertical-text) turns a quarter clockwise is the
 same outline, fitted as when it stands upright, under a transform that swaps the
@@ -2254,78 +2256,60 @@ The raster is axis-aligned, and its key holds no transform. A caller that
 animates scale draws through an offscreen layer. A rotation or skew samples the
 entry bilinearly through the instance's transform.
 
-### Step 2: flatten
+### Step 2: pieces and part numbering
 
-Curves become line segments, in 24.8 fixed point: 24 whole bits and 8 bits of
-fraction, so a unit is 1/256 px. This takes O(segments).
+Each contour's curves are checked for possible overlap (`raster::edges::parts`):
+curve boxes are quantised onto a 255 × 255 grid, nearby pairs are tested with a
+separating-line check and bounded cubic halving, and non-meeting contours are
+grouped by nesting and orientation. When no two contours or curves can create
+multiple windings in one pixel, no part numbers are stored; otherwise curves
+receive part numbers so that only curves whose numbers are more than one apart
+can overlap in a pixel.
 
-- A curve of degree d is cut into n = ⌈√(d (d − 1) M / (8 tol))⌉ pieces of equal
-  parameter step (Wang's formula). M is the largest second difference of its
-  control points, |Pᵢ₊₂ − 2 Pᵢ₊₁ + Pᵢ|, and tol = 1/16 px.
-- Its points at parameters i / n are joined by chords. A quadratic whose points
-  are collinear takes its end alone.
-- n and the points are computed in `f64`, and each point is rounded to the
-  nearest 1/256 px.
-- An outline past ±2²¹ px is parted where it crosses those lines, and its parts
-  outside them move onto the square that they bound. This keeps every slope and
-  winding inside the square.
+`Form::make` (`raster::edges::form`) turns the trace's curves into monotone
+pieces at the outline's scale, eight at a time:
 
-The polyline and the curve lie within 1/16 px of each other. On a piece from a
-to b, the distance between the chord's point and the curve's at parameter t is
-at most (t − a)(b − t) / 2 × max |C''| ≤ d (d − 1) M / (8 n²) ≤ tol, since C''
-is d (d − 1) times a convex combination of the second differences. Computing in
-`f64` adds less than 2⁻²⁰ px to that bound, and the rounding at most √2/512 px.
+- Each curve chooses its main axis (y when steeper than 45°, x when flatter) and
+  is expressed as a cubic across that axis (`x(y)` or `y(x)`).
+- A curve is halved (at diagonal tangents, or in the middle, up to 12 rounds and
+  then along its chord up to 14 more) until it never turns back, lies within
+  1/64 px of its piece, and is at most 64 px long (unless upright).
+- `Spot` holds the scale and subpixel translation, and `Place` (`raster::edges::pieces`)
+  quantises each piece's endpoints and cubic coefficients to 32-bit integers in
+  1/1.024 px (`c0`, `c1`, `c2`, `c3`, with the lowest bit of `c1` carrying
+  direction).
 
-### Step 3: accumulate
+### Step 3: step and accumulate
 
-For each segment and each pixel row it crosses, the segment's signed area is
-added to the cell it covers, and the rest of its cover to the next cell, as
-font-rs does. The cells are 32-bit integers in 16.16 fixed point.
-This takes O(Σ cells crossed).
+In each pixel row (for a steep piece) or column (for a flat piece), `step`
+(`raster::edges::step`) evaluates the piece's cubic at the line's borders and
+its midpoint sag in 32-bit integer arithmetic. Every step changes at most three
+pixels along a row (or two columns across up to three rows for a flat piece),
+and its signed coverage differences add up to the full height it spans.
 
-- **32-bit arithmetic.** No driver needs `shaderInt64`. Multiplying two
-  coordinates would reach 2³² in a 256 px entry. So a segment's
-  crossings of row and column boundaries step by the whole quotient and the
-  remainder of its slope, a digital differential analyser (DDA).
-- **Exact crossings.** Each crossing is a grid position plus a remainder over
-  the segment's extent, and each area term adds the remainder's share, cover ×
-  remainder ÷ extent, rounded to nearest. So each term is off by at most
-  1/65.536 of a pixel. Dropping the remainder would put a crossing up to
-  1/256 px off and one edge's area up to 1/256 of a pixel, more than the
-  reference test's tolerance leaves after 8-bit rounding.
-- **Split lines.** Lines longer than 1.024 raster pixels are split, so every
-  such product stays below 2²⁹.
-- **Whole winding.** A cell's full cover is the difference of its crossings'
-  covers, each rounded once. So covers sum exactly along a row, and the winding
-  past a line is whole.
-- **Beyond the sides.** A cell left of the raster's first column adds to that
-  column. So a segment left of the raster carries its whole cover into it, as
-  the gaps of [sparse strips](#sparse-strips) count it. A cell right of the
-  last column adds nothing.
+- **32-bit arithmetic.** Every product stays within 32 bits, so CPU levels and
+  GPU kernels execute the exact same integer expressions without 64-bit shader
+  math.
+- **Banded drawing.** On the CPU, `Drawer` (`raster::edges::Drawer`) draws a
+  shape in horizontal bands of up to 8.192 pixels (4.096 when marking pixels for
+  settling, at least 4 rows per band) into a reusable `i16` difference buffer,
+  falling back to `i32` (`deep`) only if any sum could exceed 16-bit range.
+- **Beyond the sides.** Coverage starting left of a sub-view accumulates in a
+  per-row `left` carry added into the first column; flat pieces left or right of
+  a sub-view carry their side crossings there.
 
-The GPU executor runs one invocation per segment with atomic adds. Integer
-addition does not depend on order, so any order gives the same cells. Its
-kernel relies on every point lying within the raster: then an invocation ends
-after as many steps as its segment crosses cells, and adds to no cell but the
-raster's. `RasterBatch::push` and `Tiling::build` check it, and leave any other
-figure to the CPU.
+### Step 4: resolve and settle
 
-### Step 4: resolve
+Each row's differences are prefix-summed from the left to obtain pixel windings
+in 1/1.024 px, converted to 8-bit coverage under `NonZero` (`min(|w|, 1)`) or
+`EvenOdd` (folded into 0 to 1).
 
-Each row's cells are summed from the left, and the sum at a cell is its
-winding. Coverage is `min(|winding|, 1)` under the nonzero rule, and the
-winding folded into 0 to 1 under even-odd, scaled to 8 bits. This takes
-O(pixels).
-
-- The GPU resolves under the nonzero rule alone, since a path under even-odd is
-  drawn from its [union](#overlapping-contours).
-- The GPU resolve writes coverage into a storage buffer, four 8-bit texels per
-  `u32` with rows padded to 4 bytes, so it needs no 8-bit storage feature.
-- The caller copies it into a page of format R8 (one byte a pixel) with
-  `vkCmdCopyBufferToImage`, `bufferRowLength` set to the padded width, so it
-  needs no storage-image format feature either.
-- RGBA8 pages take the paint pipeline's CPU pictures, and R8 pages those of
-  [one colour](#svg), as coverage. The caller uploads them.
+When a shape has numbered parts whose crossing box meets the band, `Marks`
+(`raster::edges::mixed`) records the steps that touch each pixel in that box.
+Only pixels actually touched by parts more than one apart are settled: their
+packed steps are evaluated on a 16-row × 31-column bitmask cell grid
+(`raster::edges::cells`), counting empty cells under the fill rule to produce
+exact subpixel coverage for overlapping contours.
 
 ### Fill work
 
@@ -2819,9 +2803,9 @@ each of them gives bit for bit.
 
 | Work | Forms | Chosen |
 |---|---|---|
-| Drawing [cells](#cells) | The same Rust, compiled for each level, and two operations written by hand for each | Once per process, from the CPU's features |
-| The [paint pipeline](#paint-pipeline)'s loops over pixels (`Kernel::run`) | The same Rust, compiled for AVX2 and for the build's target features | With the cells' |
-| Flattening's coordinate rounding (`round_pack_f64x2`), decoding CFF and CFF2 one-byte operands (`cff_decode_1b_8`), the points of simple `glyf` glyphs (`glyf_points`), and finding the characters of a set in a text (`pairs::find`) | Small inline helpers, by the build's target features | At compile time |
+| Drawing [edges](#rasterisation) (`raster::edges::lanes`) | The same Rust over an 8-lane trait (`Lanes`), backed by AVX2 (`Avx2`), SSE4.2 or NEON (`Four`), or scalar (`Scalar`) | Once per process, from the CPU's features |
+| The [paint pipeline](#paint-pipeline)'s loops over pixels (`Kernel::run`) | The same Rust, compiled for AVX2 and for the build's target features | With the rasteriser's |
+| Decoding CFF and CFF2 one-byte operands (`cff_decode_1b_8`), the points of simple `glyf` glyphs (`glyf_points`), and finding the characters of a set in a text (`pairs::find`) | Small inline helpers, by the build's target features | At compile time |
 
 **Choosing the level.** `simd::Kernel::chosen` takes the first of these that
 fits, and fixes it for the process on first use:
@@ -2843,7 +2827,6 @@ call directly.
 
 | Helper | Does | Forms |
 |---|---|---|
-| `round_pack_f64x2` | Rounds two `f64` coordinates in raster units (±2³⁰) to the nearest `i32`, ties to even, and packs them into a `u64` | SSE2 (`cvtpd2dq`) on x86-64, NEON (`fcvtns` and `xtn`) on little-endian AArch64, and the IEEE-754 shift by 2⁵² + 2⁵¹ elsewhere |
 | `cff_decode_1b_8` | Decodes up to 8 consecutive one-byte CFF and CFF2 integers (`32..=246` → `−107..=107`) into `f32` | AVX2 (8 at once), SSE4.2 (4 at once), NEON (8 at once, little-endian AArch64), and a scalar loop elsewhere |
 | `glyf_points` | Decodes the points of a simple `glyf` glyph from its flags and its two coordinate streams, with the largest magnitude among them, which tells whether the pen clamps any | AVX2 (8 points at once, both axes together), SSE4.2 and NEON (8 at once, an axis at a time, NEON on little-endian AArch64), and a scalar loop elsewhere |
 | `pairs::find` | Finds which of 16 bytes may start a character of a set, by the bits of its first bytes in UTF-8 that a table look-up takes | SSE4.2 (`pshufb`), NEON (`tbl`, little-endian AArch64), and a scalar loop elsewhere |
@@ -3386,122 +3369,49 @@ HarfBuzz's subset of Bitcount Ink spends is 380.760 units at 20 px per em and
 
 ## Stroker
 
-`stroke(path, style, transform, tolerance) -> (Path, u64)` turns a centre-line
-path into an overlap-flagged fill outline for nonzero winding. It serves a
-caller's centre-line icon paths. SVG strokes take the same outline as polygons
-in raster units, from `f64` points, through `Strokes`, which keeps its memory
-from one stroke to the next. Either goes to the ordinary rasteriser, so stroked
-and filled paths share coverage, the atlas, and the executors.
+`stroke::stroke(commands, style, transform, scale, room, trace) -> Result<u64, TooLarge>`
+turns a centre-line path directly into numbered cubic curves in `trace`
+(`raster::edges::trace::Trace`) for nonzero winding, in `f64` throughout. It
+serves both a caller's icon paths and SVG strokes, sharing the rasteriser, the
+atlas, and the executors with filled paths.
 
 | Step | Module | Cost |
 |---|---|---|
-| Flatten | `stroke::line` | O(chords) |
-| Dash | `stroke::dash` | O(steps along the dashes), and the flattening of what they cover |
-| Sides, joins, and caps | `stroke::sides` | O(chords + arc segments) |
+| Curves and offset cubics | `stroke::line`, `stroke::chord` | O(curves) |
+| Dash | `stroke::dash` | O(steps along the dashes), and offsetting what they cover |
+| Sides, joins, caps, and area cutting | `stroke::outline` | O(curves + join and cap curves) |
 
 The `u64` is the work that the stroke took, for callers that stroke untrusted
-paths many times. A stroke past a limit gives that limit's own count. It counts
-a unit for each:
+paths. A stroke that passes `room.work` stops early and returns `Ok(work)` above
+`room.work`; one whose curves exceed `room.bytes` returns `Err(TooLarge)`.
 
-- command, dash length, and vertex flattened;
-- step along the dashes: a piece of a segment measured for them, a length of the
-  pattern passed, and a step of the search for where one ends;
-- outline point.
+**Spaces and bounds.** The path is offset, dashed, joined, and capped in user
+space in `f64` (with `2⁻⁴⁸` precision) and transformed to device pixels as
+curves leave `stroke::outline`. Non-uniform scales and skews shape the pen, and
+dash lengths stay in user units. Two modes transform first and stroke in device
+space: `vector-effect: non-scaling-stroke`, and the absolute-width mode. Before
+stroking, the path's control-point bounds padded by the stroke's reach are
+checked against `room.area`; a path wholly outside `room.area` emits nothing,
+and one reaching past `room.area` cuts curves through `raster::edges::cut::Around`
+while dropping segments wholly above or below the area.
 
-**Spaces.** The path is flattened, dashed, and outlined in user space, and the
-finished outline is then transformed to device space. So a non-uniform scale or
-skew shapes the pen, and dash lengths stay in user units. The tolerance is the
-rasteriser's divided by the transform's largest singular value, and at least
-2⁻²² of the path's extent plus half the width. Two modes transform first and
-stroke in device space: `vector-effect: non-scaling-stroke`, and the
-absolute-width mode, for icon strokes that keep their width at every size. In an
-image that an SVG draws [from fewer pixels](#limits-of-a-picture), the first
-strokes in the picture's pixels instead.
-
-**Flatten.** The pen is a line of the stroke's width across the path, and SVG
-2's stroke of a curve is what that line sweeps over. Its ends lie half the
-width h off the curve, so a curve's chords have to follow the pen as well as
-the curve:
-
-- A curve takes ⌈√((M + h θ²) / (8 tol))⌉ equal parameter steps, for M its
-  largest second derivative and θ its turn, taken from its directions at both
-  ends and in the middle.
-- A step is halved, at most 6 times, where the curve turns unevenly:
-  - while a side would leave the pen's end by more than the tolerance;
-  - on a curve tighter than the pen, where the pen's inner end runs back, while
-    that end lies more than the tolerance along the chord from where it is
-    drawn.
-- Each vertex keeps the curve's own normal there, the pen's place. The first
-  and last are the path's own, from its control points.
-- What a chord still turns by, at a cusp or the tip of a needle, the pen turns
-  by on the spot: around its circle on both sides.
-- Points inside a curve lie out across it by a twelfth of the second difference,
-  and those of a round join or cap by two thirds of what an arc's segment falls
-  short in its middle. So a polygon encloses the area that its curve does, and
-  strays from it to both sides by at most the tolerance.
+**Offset curves.** Rather than flattening centre-line curves into dense
+polylines, each offset curve is fitted with cubic Bézier segments (Tiller–Hanson
+/ Euler spiral chord approximation in `stroke::chord`, refined by halving in
+`stroke::line`) to within the tolerance in pixels, assigning part numbers so
+that self-overlapping inner loops and joins settle accurately in the rasteriser.
 
 **Dashes.** `stroke-dasharray` and `stroke-dashoffset` split each subpath by
-distance along the path itself, as SVG 2 measures it. A dash covers whole
-segments and parts of them, and each part is flattened from the curve itself.
-So a dash starts and ends at the curve's own point, across its own direction.
+arc length along the curve itself (3-point Gauss–Legendre quadrature with
+adaptive halving and Newton–bisection root finding). Odd-length arrays repeat;
+an array summing to 0 draws the undashed stroke; a zero-length dash emits both
+caps; and a closed subpath merges dashes that meet at its start.
 
-- An array of odd length repeats. One that sums to 0 draws the undashed stroke.
-- The pattern is walked once, as the segments come. Only the first dash of a
-  subpath waits for the subpath's end.
-- A zero-length dash takes both caps along the path's direction at its
-  position, at a vertex the later segment's (SVG 2). So it draws a whole dot or
-  square.
-- A closed subpath's first and last dashes that meet at its start are one dash,
-  joined there. SVG 2 does not say so.
-
-A curve is measured by the 3-point Gauss–Legendre rule on its speed, in pieces.
-It is halved, at most 128 times, while the rule on a piece and the sum on its
-halves differ by more than the piece's share of the error allowed, or while the
-curve turns back within it. The curves of a path share a quarter of the
-tolerance equally, so a path of any number of them measures within an estimated
-quarter of it. The rule then holds for any part of a piece, and Newton's method
-finds a dash's end in it from the end before, halving the range where a step
-would leave it.
-
-**Sides.** The pen's two sides become one closed polygon per open subpath or
-dash, or two per closed subpath. They wind the same way round all that the pen
-sweeps over, wherever that overlaps itself, so nonzero winding fills the union:
-
-- On a curve tighter than half the width, the pen's places at both ends of a
-  chord cross, and its side runs back. SVG 2's stroke holds the triangle beyond
-  the crossing. The chord's own outline winds it the wrong way round, so the
-  side goes twice round it the right way. For a run of such chords it goes
-  round all their triangles together, without the cuts that they share.
-- Where the pen turns on the spot within a curve, the inner side goes once
-  round the sector it sweeps. At a cusp that is half a turn, so that both sides
-  cover a disc, which SVG 2 does not say.
-
-**Joins.** The outer side of each vertex between two segments gets the join:
-
-| Join | Shape |
-|---|---|
-| `miter` | The sides run on until they meet, cut to `bevel` past `stroke-miterlimit` × width (default 4) |
-| `round` | An arc in segments of 2 acos(1 − tol / h), at least 4 a turn, the last one shorter |
-| `bevel` | A straight cut |
-
-- The inner side runs through the vertex, or straight to where both sides meet
-  if that lies beside each chord there and at most half of it away.
-- An open end is cut across the path's direction.
-
-**Caps.** `butt` ends at the point, `square` extends half the width, and `round`
-adds a half circle. A zero-length subpath draws a dot for `round` and `square`
-caps and nothing for `butt`, as SVG specifies.
-
-**Degenerate input.**
-
-- A subpath of zero length gets its cap, oriented along +x as SVG 2 specifies.
-  Other zero-length segments are dropped.
-- These give an empty outline: a width or tolerance that is not positive and
-  finite, non-finite coordinates, a transform that is not finite or not
-  invertible, and a stroke past 2¹⁹ flattened vertices, 2²¹ steps along its
-  dashes, or 2²¹ outline points (32 MiB).
-- A stroke holds one subpath or two dashes at a time beside its outline: their
-  vertices, and the points of its sides that run back (36 MiB at most).
+**Joins and caps.** Outer vertices receive `miter` (cut to `bevel` past
+`stroke-miterlimit` × width), `round` (cubic arcs), or `bevel` joins. Open ends
+and zero-length subpaths receive `butt`, `square`, or `round` caps. Non-positive
+or non-finite width, non-finite coordinates, or a non-finite or singular
+transform produce an empty trace.
 
 ## SVG
 
@@ -4258,7 +4168,7 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   cell of a random line is the reference's too. Drawn four times as large,
   random polygons average what the reference gives at that size. Every printable
   ASCII glyph of the bundled faces, at 300 to 600 px, comes out of its strips as
-  out of its cells, on x86-64 and on an Arm Cortex-A76 core of an RK3588S chip.
+  out of its cells. They have not run on AArch64.
 - **Validation:** fonts with out-of-range counts, coordinates, deltas, stem
   hints, and blue values load with the clamping rules applied.
 - **Rasterisation reference:** an `f64` computation of the exact filled area
@@ -4305,7 +4215,7 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   ([Testing](testing.md#run-the-gpu-kernels-on-a-device)) record the same plans
   on a real GPU's compute-only queue, each batch only after the interpreter has
   run it to its end without an out-of-bounds access, and compare the same cells
-  and coverage bit for bit, matching on an AMD Radeon RX 9070 XT (RADV GFX1201, Mesa 26.3.3).
+  and coverage bit for bit. The present kernels have not run on a device.
 
 ### Stroker
 

@@ -8,11 +8,9 @@ use std::ops::Range;
 use super::layers::{self, Contours, Layers, POINTS};
 use super::variations::{Regions, axis};
 use crate::container::Sfnt;
-use crate::flatten::{Polygons, flatten_within};
 use crate::outline::{Command, Point, Work, cff, glyf, limit};
-use crate::overlap::{Answer, Union};
 use crate::paint::{Affine, apply};
-use crate::raster::{self, FillRule};
+use crate::raster::{Drawer, Figure};
 use crate::tables::cff::Cff;
 use crate::tables::glyf::Loca;
 use crate::tables::gvar::Gvar;
@@ -45,12 +43,11 @@ const AXIS: u64 = 4;
 /// The most units per em a font may have.
 const MAX_UNITS: u16 = 1 << 14;
 
-/// The most points an outline is flattened to for finding its union.
-const MAX_FLAT: usize = 1 << 20;
-
-/// What a unit of a union's work counts, of at most about 350 instructions
-/// ([`Union::lines`]), beside the points alone, which count as one each.
-const UNITED: u64 = 8;
+/// The most work of drawing an outline to tell whether its contours overlap
+/// ([`Figure::overlaps`]), and what a unit of that counts, of about 100
+/// instructions.
+const DRAWN: u64 = 1 << 22;
+const LOOKED: u64 = 2;
 
 /// What a contour is made of: the point it starts at, then its lines and
 /// curves, each from the last point. It closes with a line.
@@ -386,8 +383,8 @@ pub struct Glyphs<'a> {
     layers: Layers,
     /// The orders of the last two outlines' regions that differ, the later first.
     orders: [Order; 2],
-    polygons: Polygons,
-    union: Union,
+    figure: Figure,
+    drawer: Drawer,
 }
 
 /// A table with deltas by region, and the font's number for each region of its
@@ -530,8 +527,8 @@ impl<'a> Glyphs<'a> {
             work,
             layers: Layers::default(),
             orders: Default::default(),
-            polygons: Polygons::default(),
-            union: Union::default(),
+            figure: Figure::default(),
+            drawer: Drawer::default(),
         })
     }
 
@@ -717,38 +714,20 @@ impl<'a> Glyphs<'a> {
     }
 
     /// Whether contours of the glyph read last overlap, at the default location
-    /// or where any one region applies whole, as FæType unites it at a font
-    /// unit a pixel, for which one of more than [`MAX_FLAT`] points does. Those
-    /// that share an edge may count as overlapping. O(as for [`Union::lines`])
-    /// for each layer.
+    /// or where any one region applies whole; those of one that takes more than
+    /// [`DRAWN`] to draw count as if they did. O(as for [`Figure::overlaps`]) for
+    /// each layer.
     pub fn overlaps(&mut self) -> Result<bool> {
-        let Some(shape) = self.shape.take() else {
-            return Ok(false);
-        };
-        let mut overlap = false;
-        for layer in 0..shape.layers.len() {
-            self.polygons.clear();
-            let flat = flatten_within(&shape.commands(layer), &mut self.polygons, MAX_FLAT);
-            self.charge(flat.unwrap_or(MAX_FLAT) as u64)?;
-            let whole = raster::Shape::new(&self.polygons, FillRule::NonZero, usize::MAX);
-            let (answer, work) = match flat {
-                Some(_) => {
-                    let polygons = whole.polylines();
-                    let points = polygons.points.len() as u64;
-                    let limit = points + *self.work / UNITED;
-                    let (answer, work) = self.union.lines(polygons, FillRule::NonZero, limit);
-                    (answer, work.saturating_sub(points))
-                }
-                None => (Answer::TooDear, 0),
-            };
-            self.charge(UNITED * work)?;
-            if answer != Answer::Clean {
-                overlap = true;
-                break;
+        for layer in 0..self.shape.as_ref().map_or(0, |shape| shape.layers.len()) {
+            let commands = self.shape.iter().flat_map(|shape| shape.commands(layer));
+            self.figure.trace().set(commands);
+            let (overlap, work) = self.figure.overlaps(&mut self.drawer, DRAWN);
+            self.charge(LOOKED * work)?;
+            if overlap {
+                return Ok(true);
             }
         }
-        self.shape = Some(shape);
-        Ok(overlap)
+        Ok(false)
     }
 }
 
@@ -995,25 +974,24 @@ pub mod tests {
     }
 
     #[test]
-    fn an_outline_too_long_to_unite_counts_as_overlapping() {
+    fn contours_overlap_where_they_wind_twice() {
         let (face, mut work) = (moved(&[], &[]), u64::MAX);
         let mut glyphs = Glyphs::new(&face, false, &mut work).unwrap();
-        // Of the same arch so many times, of about 360 points once flattened, and
-        // the work.
-        let mut overlaps = |arches: usize| {
+        // An arch so many times, each so far right of the one before it.
+        let mut overlaps = |arches: usize, by: f32| {
             let arch = [[-16_000.0, 0.0], [0.0, 32_000.0], [16_000.0, 0.0]];
+            let along = |i: usize| arch.map(|[x, y]| [x + i as f32 * by, y]);
             glyphs.shape = Some(Shape {
                 verbs: [Verb::Move, Verb::Quad].repeat(arches),
-                layers: vec![arch.repeat(arches)],
+                layers: vec![(0..arches).flat_map(along).collect()],
                 ..Shape::default()
             });
             let before = *glyphs.work;
             (glyphs.overlaps().unwrap(), before - *glyphs.work)
         };
-        let [one, two, many] = [1, 2, 4000].map(&mut overlaps);
-        assert_eq!([one.0, two.0, many.0], [false, true, true]);
-        assert!(one.1 < 600, "a clean one takes its points: {}", one.1);
-        assert!(many.1 > MAX_FLAT as u64, "4.000 pass the limit");
+        assert!(!overlaps(1, 0.0).0 && overlaps(2, 0.0).0 && overlaps(4000, 1.0).0);
+        // Side by side, and over one another by a 1.000th.
+        assert!(!overlaps(3, 32_000.0).0 && overlaps(2, 31_900.0).0);
     }
 
     #[test]

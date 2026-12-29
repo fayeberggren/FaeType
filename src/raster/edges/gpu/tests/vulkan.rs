@@ -1,7 +1,7 @@
 //! A Vulkan compute context for the device tests, through hand-written
 //! bindings for only the compute subset they call ([`types`],
 //! [`functions`]) and a driver loaded directly through its manifest
-//! ([`icd`]). It runs kernels of the coverage kernels' interface: one
+//! ([`icd`]). It runs kernels of the drawing kernels' interface: one
 //! descriptor set of the input and scratch storage buffers and
 //! [`PUSH_BYTES`] of push constants.
 //!
@@ -326,7 +326,7 @@ unsafe fn destroy_instance_and_validation(
     }
 }
 
-/// A device, its compute queue, and the coverage kernels' layout. Every
+/// A device, its compute queue, and the kernels' layout. Every
 /// handle that is not null is destroyed when it drops.
 pub struct Gpu {
     watchdog: Watchdog,

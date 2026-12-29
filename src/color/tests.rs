@@ -8,8 +8,6 @@ use super::*;
 use crate::face::{Face, FaceInstance, Scratch};
 use crate::outline::Command;
 use crate::outline::glyf::tests::{composite, simple_glyph, tables};
-use crate::overlap::Union;
-use crate::raster::{FillRule, Shape};
 use crate::tables::sbix::tests::sbix;
 use crate::tables::tests::{Bytes, sfnt};
 
@@ -688,10 +686,7 @@ fn outline_work_past_its_limit_abandons_the_glyph() {
     let (failing_ok, failing) = load(FAILING, &mut commands);
     assert!(!failing_ok && failing > 1 << 14, "{failing}");
     let (_, dense) = load(DENSE, &mut commands);
-    let mut points = crate::flatten::Polygons::default();
-    let sampled = crate::flatten::flatten_within(&commands, &mut points, usize::MAX).unwrap();
-    assert_eq!(points.points.len(), 1);
-    let visit = (commands.len() + sampled) as u64;
+    let visit = colr::CURVE * commands.len() as u64;
     // The most of each that fit the limit.
     let roots = (MAX_DECODE_WORK / root) as usize;
     let failures = (MAX_DECODE_WORK / failing) as usize;
@@ -770,7 +765,7 @@ fn combs() -> Vec<Vec<u8>> {
 }
 
 #[test]
-fn an_outline_loads_once_and_unites_on_every_visit() {
+fn an_outline_loads_once_and_counts_on_every_visit() {
     // Glyphs 1 and 2 draw the pair once and twice; glyph 3 255 times.
     let layers = [(glyph_fill(2, 0), 255)];
     let bases = [
@@ -786,26 +781,16 @@ fn an_outline_loads_once_and_unites_on_every_visit() {
             .unwrap()
             .unwrap()
     };
-    // The pair's load, its visit, and its union, as the compiler takes them
-    // at 10 px per em.
     let plain = face_of(&glyphs, &[]);
     let mut scratch = Scratch::default();
     let mut commands = Vec::new();
+    let identity = crate::outline::IDENTITY;
     plain
-        .outline(2, crate::outline::IDENTITY, &mut scratch, &mut commands)
+        .outline(2, identity, &mut scratch, &mut commands)
         .unwrap();
-    let load = scratch.work();
-    commands.clear();
-    let at = [0.01, 0.0, 0.0, -0.01, 0.0, 0.0];
-    plain.outline(2, at, &mut scratch, &mut commands).unwrap();
-    let mut polygons = crate::flatten::Polygons::default();
-    let sampled = crate::flatten::flatten_within(&commands, &mut polygons, usize::MAX).unwrap();
-    let visit = (commands.len() + sampled) as u64;
-    let mut shape = Shape::new(&polygons, FillRule::NonZero, usize::MAX);
-    let union = paint::unite(&mut shape, &mut Union::default(), STYLE.size, usize::MAX);
-    assert!(union > visit, "{union}");
+    let visit = colr::CURVE * commands.len() as u64;
     for (glyph, visits) in [(1, 1), (2, 2), (3, 255)] {
-        assert_eq!(work(glyph), load + visits * (visit + union));
+        assert_eq!(work(glyph), scratch.work() + visits * visit);
     }
 }
 

@@ -158,7 +158,7 @@ impl<'a> Plan<'a> {
     /// operations it takes from `work`, with room for `encoded` bytes of its encoded
     /// images: those that need more take turns. It draws in bands where those fit
     /// [`MEMORY`], or need no more than all rows at once. O(n + p + f log f) for n ops,
-    /// their shapes' p points, and their filters' f primitives and inputs.
+    /// their shapes' p pieces, and their filters' f primitives and inputs.
     pub fn new(
         ops: &'a [Op],
         surface: &Surface,
@@ -392,7 +392,7 @@ impl<'a> Planner<'a, '_> {
     }
 
     /// Plans the composite of `group`, or drops its steps where it changes
-    /// nothing used. O(p) for its clip's p points, and as for [`Draft::scene`].
+    /// nothing used. O(p) for its clip's p pieces, and as for [`Draft::scene`].
     fn close(&mut self, group: &'a Group, mut open: Open<'a>) -> Result<(), Error> {
         if open.joins {
             return Ok(());
@@ -431,7 +431,7 @@ impl<'a> Planner<'a, '_> {
 
     /// What of `shape` the pixels `region` draw through, what covering them
     /// with it takes charged, or [`Error::Work`] past the picture's limit: none
-    /// where it covers them all whole. O(p) for its p points.
+    /// where it covers them all whole. O(p) for its p pieces.
     fn cover(
         &mut self,
         shape: Option<&'a Shape>,
@@ -444,18 +444,18 @@ impl<'a> Planner<'a, '_> {
         if region.width() > WIDEST as usize || region.height() > TALLEST {
             return Err(Error::Size);
         }
-        // Each pixel of whole blocks, the lines' walks, and, as each band
-        // after the first goes through all of the points again, those.
-        let again = shape.polylines().points.len() * (region.height() / BAND);
-        let walk = shape.walk(&region.raster());
-        self.work.spend(worked(&region) + walk + again as u64)?;
+        // Each pixel of whole blocks, the shape's work, and, as each band
+        // after the first goes through all of its pieces again, by eights.
+        let again = shape.size() / 8 * (region.height() / BAND);
+        let work = shape.work(&region.raster());
+        self.work.spend(worked(&region) + work + again as u64)?;
         Ok(Some(shape))
     }
 }
 
 /// The pixel operations that reading `ops` once counts: [`READING`] for each
 /// and for each primitive of their filters, [`STOP`] for each stop of their
-/// gradients, and one for each point of their shapes and input of the
+/// gradients, and one for each piece of their shapes and input of the
 /// primitives. O(n + f) for n ops and their filters' f primitives' inputs.
 pub(super) fn reading(ops: &[Op]) -> u64 {
     let read = |op: &Op| {
@@ -464,9 +464,9 @@ pub(super) fn reading(ops: &[Op]) -> u64 {
             Op::Push(group) => (group.clip.as_ref(), 0, group.filter.as_ref()),
             Op::Mask(_) | Op::Pop => (None, 0, None),
         };
-        let points = shape.map_or(0, |shape| shape.polylines().points.len());
+        let pieces = shape.map_or(0, Shape::size);
         let (primitives, inputs) = filter.map_or((0, 0), |f| (f.primitives.len(), f.inputs()));
-        READING * (1 + primitives as u64) + STOP * stops as u64 + (points + inputs) as u64
+        READING * (1 + primitives as u64) + STOP * stops as u64 + (pieces + inputs) as u64
     };
     ops.iter().map(read).sum()
 }
@@ -583,7 +583,7 @@ fn reads_source(mode: Mode, backdrop: Bounds) -> Option<Bounds> {
 
 /// The pixels each of `ops` may cover: its shape's, a fill's or a group's
 /// clip's, or every one without a shape. O(n + p) for n ops and their
-/// shapes' p points.
+/// shapes' p pieces.
 pub(super) fn shapes(ops: &[Op]) -> Vec<Bounds> {
     let pixels = |op: &Op| match op {
         Op::Fill {

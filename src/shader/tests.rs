@@ -66,7 +66,10 @@ fn everything() -> Shader {
             b.loop_(|b| {
                 b.break_if(step.get().eq(4u32));
                 let k = step.get().to_i32_bits();
-                let mixed = (x + k) * 3 - (x / 7 + x % 5) + ((x & 12) | (x >> 2)) + (k << 1);
+                let mixed = (x + k) * 3 - (x / 7 + x % 5)
+                    + ((x & 12) | (x >> 2))
+                    + (k << 1)
+                    + (x ^ k).count_ones();
                 let bounded = mixed.abs().min(1 << 20).max(-3);
                 let signs = select(x.gt(0) & !x.ge(100) | k.eq(2), I32::lit(1), I32::lit(-1));
                 sum.set(sum.get() + bounded * signs);
@@ -77,7 +80,8 @@ fn everything() -> Shader {
                 (word & 1u32).eq(1u32),
                 |_| output.store(id, sum.get()),
                 |_| {
-                    let _ = output.atomic_add(unsigned % 4u32, sum.get());
+                    let old = output.atomic_add(unsigned % 4u32, sum.get());
+                    let _ = output.atomic_exchange(unsigned % 4u32, old);
                 },
             );
         });
@@ -151,8 +155,9 @@ fn emits_a_valid_spirv_1_5_compute_module() {
             .iter()
             .any(|&(opcode, operands)| opcode == 71 && operands[1..] == [11, 28])
     );
-    // Signed division and remainder, an arithmetic shift, an atomic add.
-    for opcode in [135, 138, 195, 234] {
+    // Signed division and remainder, an arithmetic shift, a count of bits, an
+    // atomic exchange and an add.
+    for opcode in [135, 138, 195, 205, 229, 234] {
         assert!(
             instructions.iter().any(|&(other, _)| other == opcode),
             "{opcode}"

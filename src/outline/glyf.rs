@@ -34,7 +34,6 @@
 
 use std::convert::Infallible;
 
-use super::super::flatten::{Flattener, Polygons};
 use super::super::simd;
 use super::super::tables::glyf::{
     self, Loca, ON_CURVE, REPEAT, X_SAME_OR_POSITIVE, Y_SAME_OR_POSITIVE,
@@ -43,7 +42,8 @@ use super::super::tables::gvar::Gvar;
 use super::super::tables::metrics::Metrics;
 use super::super::tables::{Error, Reader, Result, TRUNCATED, padded, u16_at};
 use super::variation::{self, Deltas};
-use super::{Command, FlattenMap, FlattenPen, Mapping, Pen, Point, Sink, Work};
+use super::{Command, Mapping, Pen, Point, Sink, Work};
+use crate::raster::edges::trace::Trace;
 
 /// The deepest composite nesting.
 pub const MAX_DEPTH: u32 = 16;
@@ -372,34 +372,35 @@ pub fn outline(
     Ok(())
 }
 
-/// Decodes `glyph` at normalized `coords` and streams its mapped contours
-/// straight into `polygons` within `flatten_limit` sampled points without
-/// buffering [`Command`]s. Returns `(result, finished)` where `finished` is
-/// `None` if flattening exceeded `flatten_limit`. O(min(w, limit) + min(s,
-/// flatten_limit)) for w outline work units and s sampled points.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn outline_flatten(
+/// Makes `trace` `glyph` at `coords` in font units, as [`outline`] draws it.
+/// O(min(w, limit)) for the w work units it would spend.
+pub(crate) fn outline_trace(
     source: &Source,
     glyph: u16,
     coords: &[i32],
     scratch: &mut Scratch,
-    map: FlattenMap,
-    polygons: &mut Polygons,
-    flatten_limit: usize,
+    trace: &mut Trace,
     work: &mut Work,
-) -> (Result<()>, Option<usize>) {
+) -> Result<()> {
     let mut budget = Budget::new(*work);
     let loaded = load(source, glyph, coords, scratch, &mut budget);
     *work = budget.work;
-    let flattener = Flattener::new(polygons, flatten_limit);
-    let finished = match loaded {
-        Ok(Some(_)) if map.premult_units.is_some() => {
-            draw_flat(FlattenPen::<true, false>::new(flattener, map), scratch)
-        }
-        Ok(_) => draw_flat(FlattenPen::<false, false>::new(flattener, map), scratch),
-        Err(_) => flattener.finish(),
-    };
-    (loaded.map(|_| ()), finished)
+    loaded?;
+    let room = scratch.count() + 8;
+    let Scratch {
+        points,
+        flags,
+        ends,
+        ..
+    } = scratch;
+    if points.len() < room {
+        points.resize(room, [0.0; 2]);
+    }
+    if flags.len() < room {
+        flags.resize(room, 0);
+    }
+    trace.quads(points, flags, ends);
+    Ok(())
 }
 
 /// Loads `glyph` at `coords` into `scratch`'s points, flags, and
@@ -1028,20 +1029,7 @@ fn draw_slots<M: SlotMap>(pen: &mut Pen, map: M, scratch: &mut Scratch) {
     pen.keep(start + written);
 }
 
-/// Draws `scratch`'s contours into `sink`, and returns the sampled point
-/// count, or `None` past the sample limit. O(p + min(s, limit)) for p
-/// points and s sampled points.
-#[inline(never)]
-fn draw_flat<const PREMULT: bool>(
-    mut sink: FlattenPen<'_, PREMULT, false>,
-    scratch: &mut Scratch,
-) -> Option<usize> {
-    draw_contours(scratch, &mut sink);
-    sink.finish()
-}
-
-/// Draws the contours of `scratch`'s points into `sink`. O(p) for command
-/// slots, O(p + min(s, limit)) for [`FlattenPen`] with s sampled points.
+/// Draws the contours of `scratch`'s points into `sink`. O(p) for p points.
 #[inline(always)]
 fn draw_contours<S: Sink>(scratch: &mut Scratch, sink: &mut S) {
     let mut begin = 0;
@@ -1071,8 +1059,7 @@ fn start_on_curve(points: &mut [Point], flags: &mut [u8]) {
 /// `sink`: quadratic curves through each off-curve point, with an on-curve
 /// point implied midway between two off-curve points. Its first point is on
 /// the curve, or none is, and it starts at the midpoint of its last and
-/// first points. O(p) for command slots, O(p + min(s, limit)) for
-/// [`FlattenPen`] with s sampled points.
+/// first points. O(p).
 #[inline(always)]
 fn draw_contour<S: Sink>(points: &[Point], flags: &[u8], sink: &mut S) {
     let (start, mut next) = if flags[0] & ON_CURVE != 0 {

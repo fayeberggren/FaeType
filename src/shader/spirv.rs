@@ -4,7 +4,9 @@
 
 use std::collections::HashMap;
 
-use super::ir::{Access, Binary, Compare, Expr, Function, Place, Scalar, Shader, Stmt, Value};
+use super::ir::{
+    Access, Atomic, Binary, Compare, Expr, Function, Place, Scalar, Shader, Stmt, Value,
+};
 
 const MAGIC: u32 = 0x0723_0203;
 const VERSION_1_5: u32 = 0x0001_0500;
@@ -60,7 +62,10 @@ mod op {
     pub const SHIFT_RIGHT_ARITHMETIC: u16 = 195;
     pub const SHIFT_LEFT_LOGICAL: u16 = 196;
     pub const BITWISE_OR: u16 = 197;
+    pub const BITWISE_XOR: u16 = 198;
     pub const BITWISE_AND: u16 = 199;
+    pub const BIT_COUNT: u16 = 205;
+    pub const ATOMIC_EXCHANGE: u16 = 229;
     pub const ATOMIC_I_ADD: u16 = 234;
     pub const LOOP_MERGE: u16 = 246;
     pub const SELECTION_MERGE: u16 = 247;
@@ -422,6 +427,7 @@ impl<'a> Emitter<'a> {
                     Binary::Rem => op::U_MOD,
                     Binary::BitAnd => op::BITWISE_AND,
                     Binary::BitOr => op::BITWISE_OR,
+                    Binary::BitXor => op::BITWISE_XOR,
                     Binary::Shl => op::SHIFT_LEFT_LOGICAL,
                     Binary::Shr if signed => op::SHIFT_RIGHT_ARITHMETIC,
                     Binary::Shr => op::SHIFT_RIGHT_LOGICAL,
@@ -457,11 +463,13 @@ impl<'a> Emitter<'a> {
                 (op::EXT_INST, words)
             }
             Expr::Bitcast(operand) => (op::BITCAST, vec![self.operand(*operand)]),
+            Expr::BitCount(operand) => (op::BIT_COUNT, vec![self.operand(*operand)]),
             Expr::Load(place) => (op::LOAD, vec![self.pointer(*place)]),
-            Expr::AtomicAdd {
+            Expr::Atomic {
+                operation,
                 buffer,
                 index,
-                value: added,
+                value: given,
             } => {
                 let pointer = self.pointer(Place::Buffer {
                     buffer: *buffer,
@@ -469,9 +477,13 @@ impl<'a> Emitter<'a> {
                 });
                 let scope = self.constant(Scalar::U32, SCOPE_DEVICE);
                 let semantics = self.constant(Scalar::U32, SEMANTICS_RELAXED);
+                let opcode = match operation {
+                    Atomic::Add => op::ATOMIC_I_ADD,
+                    Atomic::Exchange => op::ATOMIC_EXCHANGE,
+                };
                 (
-                    op::ATOMIC_I_ADD,
-                    vec![pointer, scope, semantics, self.operand(*added)],
+                    opcode,
+                    vec![pointer, scope, semantics, self.operand(*given)],
                 )
             }
         };

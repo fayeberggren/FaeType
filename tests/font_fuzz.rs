@@ -44,7 +44,7 @@ use faetype::convert::{Outlines, convert};
 use faetype::face::{Face, FaceInstance, Scratch};
 use faetype::fit::{Mode, Reference};
 use faetype::outline::{Command, IDENTITY};
-use faetype::raster::{Raster, UNIT};
+use faetype::raster::Raster;
 use faetype::tables::Tag;
 use faetype::tables::base::{self, BaseTable, Baseline};
 use faetype::tables::math::{Axis, Constant, Corner, MathTable, Stretched};
@@ -509,20 +509,6 @@ fn exercise(data: &[u8], random: &mut Random) -> Result<(), String> {
             };
             let drawn = raster(&instance, glyph, size, phase, mode, &mut scratch);
             if let Some(Raster { width, height, .. }) = drawn {
-                let shape = scratch.figure().shape();
-                let unit = if shape.is_large() { 4 * UNIT } else { UNIT };
-                let inside = |&[x, y]: &[i32; 2]| {
-                    (0..=width as i32 * unit).contains(&x)
-                        && (0..=height as i32 * unit).contains(&y)
-                };
-                let points = &shape.polylines().points;
-                if let Some(point) = points.iter().find(|&point| !inside(point)) {
-                    return Err(format!(
-                        "glyph {glyph}'s point {point:?} leaves its {} × {} raster",
-                        number(width),
-                        number(height)
-                    ));
-                }
                 if width <= MAX_DRAWN && height <= MAX_DRAWN {
                     pixels.clear();
                     pixels.resize((width * height) as usize, 0);

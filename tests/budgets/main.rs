@@ -123,7 +123,7 @@ const FULL_LOOK: Result<Measure, &str> = Err("discovery is built for Linux only"
 #[cfg(not(target_os = "linux"))]
 const LABEL: Result<Measure, &str> = Err("discovery is built for Linux only");
 
-const ROWS: [Row; 30] = [
+const ROWS: [Row; 29] = [
     Row {
         key: "shape-latin",
         operation: "Shape, Latin with kerning and ligatures",
@@ -269,14 +269,6 @@ const ROWS: [Row; 30] = [
         measure: Ok(raster::raster_cjk),
     },
     Row {
-        key: "union",
-        operation: "Union of contours, 16 px glyph, 120 segments, 3 contours",
-        unit: "",
-        ceiling: Some(84_000.0),
-        fallback: None,
-        measure: Ok(raster::union),
-    },
-    Row {
         key: "stroke-icon",
         operation: "Stroke and rasterise a 24 px centre-line icon",
         unit: "",
@@ -294,7 +286,7 @@ const ROWS: [Row; 30] = [
     },
     Row {
         key: "gpu-cpu-side",
-        operation: "GPU rasterisation, CPU-side work: flattening and batching",
+        operation: "GPU rasterisation, CPU-side work: figures and batching",
         unit: "per glyph",
         ceiling: Some(4_000.0),
         fallback: None,

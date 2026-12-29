@@ -4,20 +4,6 @@ use std::arch::aarch64::*;
 
 use super::glyf;
 
-/// Rounds two `f64` coordinates (each within `±2³⁰`) to nearest `i32` (ties
-/// to even) and packs `[x, y]` into one `u64` (`x` in low 32 bits, `y` in high
-/// 32 bits) via NEON `fcvtns` + `xtn`. O(1).
-#[inline(always)]
-pub(super) fn round_pack_f64x2_neon(p: [f64; 2]) -> u64 {
-    // SAFETY: NEON is statically enabled for this module (`cfg(target_feature = "neon")`),
-    // and `p` holds two contiguous `f64` values.
-    unsafe {
-        let v = vld1q_f64(p.as_ptr());
-        let i64s = vcvtnq_s64_f64(v);
-        vget_lane_u64::<0>(vreinterpret_u64_s32(vmovn_s64(i64s)))
-    }
-}
-
 /// Decodes up to 8 consecutive one-byte CFF/CFF2 integers (`32..=246` ->
 /// `-107..=107`) from `src` into `dst` in one NEON step, returning the count
 /// (`0..=8`) before the first non-1-byte byte. Writes all 8 lanes of `dst`.

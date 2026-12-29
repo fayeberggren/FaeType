@@ -14,8 +14,7 @@
 //! nothing, and an outline that is refused or covers nothing are
 //! remembered by their coverage key, so neither is attempted again while
 //! the cache remembers it. An outline that only the CPU draws
-//! ([`crate::raster::Shape::is_large`] or with points outside its raster)
-//! gives pixels, as a strike does.
+//! ([`crate::raster::Figure::suits_gpu`]) gives pixels, as a strike does.
 //! What fits no entry, or no page this frame, is drawn without one:
 //! coverage as sparse strips each frame, pixels as an image of their own,
 //! kept beside the pages within their budget ([`super::images`]) and found
@@ -449,8 +448,7 @@ impl GlyphCache {
     /// [`crate::atlas::MAX_ENTRY`] a side or with every coverage page full and
     /// used this frame, for the caller
     /// to draw as strips ([`Drawn::Strips`]). An outline that only the CPU
-    /// draws ([`crate::raster::Shape::is_large`] or with points outside its
-    /// raster) is drawn here, for the
+    /// draws ([`crate::raster::Figure::suits_gpu`]) is drawn here, for the
     /// caller to upload ([`Drawn::Upload`]), or as an image
     /// ([`Drawn::Image`]). One that covers no pixel draws nothing, and one
     /// that is refused `.notdef`'s coverage under `.notdef`'s key, as the

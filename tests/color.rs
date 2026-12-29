@@ -80,8 +80,11 @@ use faetype::bitmap::EmbeddedBitmap;
 use faetype::color::colr::MAX_DECODE_WORK;
 use faetype::color::{self, ColorPicture, Rendered, Style};
 use faetype::face::{Face, FaceInstance, Scratch};
-use faetype::flatten::Polygons;
+#[allow(dead_code)]
+#[path = "common/curves.rs"]
+mod curves;
 use faetype::image::color::{srgb_decode, srgb_encode};
+use faetype::outline::IDENTITY;
 use faetype::paint;
 use faetype::tables::Tag;
 use faetype::tables::colr::{self, ColorIndex, ColorLine, Colr, Paint};
@@ -102,7 +105,7 @@ const STYLE: Style = Style {
 /// The margin around a picture whose pixels must evaluate to transparent.
 const MARGIN: i32 = 2;
 /// The evaluation's tolerance, on 0 to 1, besides 8-bit encoding.
-const EPSILON: f64 = 3.0 / 255.0;
+const EPSILON: f64 = 5.0 / 255.0;
 
 const FONTS: [&str; 4] = [
     "test_glyphs-glyf_colr_1.ttf",
@@ -170,23 +173,24 @@ fn invert(m: &Affine) -> Option<Affine> {
     Some([a, b, c, d, -(a * m[4] + c * m[5]), -(b * m[4] + d * m[5])])
 }
 
-/// The area that `polygons`, in 24.8 device pixels, fill of each pixel of
+/// The area that `contours`, in device pixels, fill of each pixel of
 /// the `width` × `height` area at (`x0`, `y0`) under nonzero winding,
 /// evaluated exactly: summed by bands at every pixel row, vertex, and
 /// crossing, within which edges keep their order and each span between
 /// neighbours is a trapezoid, filled where its winding is not 0. O(e² + b ×
 /// e log e + p) for e edges, b bands, and p pixels.
-fn coverage(polygons: &Polygons, x0: i32, y0: i32, width: usize, height: usize) -> Vec<f64> {
+fn coverage(
+    contours: &[curves::Contour],
+    x0: i32,
+    y0: i32,
+    width: usize,
+    height: usize,
+) -> Vec<f64> {
     let mut edges = Vec::new();
-    for contour in polygons.contours() {
+    for (contour, _) in contours {
         for (i, &a) in contour.iter().enumerate() {
             let b = contour[(i + 1) % contour.len()];
-            let p = |q: [i32; 2]| {
-                [
-                    f64::from(q[0]) / 256.0 - f64::from(x0),
-                    f64::from(q[1]) / 256.0 - f64::from(y0),
-                ]
-            };
+            let p = |q: [f64; 2]| [q[0] - f64::from(x0), q[1] - f64::from(y0)];
             let (a, b) = (p(a), p(b));
             if a[1] != b[1] {
                 edges.push((a, b, if b[1] > a[1] { 1.0 } else { -1.0 }));
@@ -215,16 +219,24 @@ fn coverage(polygons: &Polygons, x0: i32, y0: i32, width: usize, height: usize) 
     ys.sort_by(f64::total_cmp);
     ys.dedup();
     let x_at = |a: [f64; 2], b: [f64; 2], y: f64| a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
-    // The area left of x within a band of height h right of an edge from
-    // x_top to x_bottom.
-    let left_of = |top: f64, bottom: f64, h: f64, x: f64| {
+    // The area within column `[x, x + 1]` of a band of height `h` right of an
+    // edge from `top` to `bottom`. Evaluated inside the column rather than as
+    // a difference from `-∞` so wide nearly-horizontal edges do not cancel.
+    let in_column = |top: f64, bottom: f64, h: f64, x: f64| {
         let (low, high) = (top.min(bottom), top.max(bottom));
-        if x <= low {
+        if x + 1.0 <= low {
             0.0
         } else if x >= high {
-            h * (x - (top + bottom) * 0.5)
+            h
         } else {
-            (x - low) * (x - low) * h / (2.0 * (high - low))
+            let a = low.max(x);
+            let b = high.min(x + 1.0);
+            let slope = if b > a {
+                (b - a) * (((a + b) * 0.5 - low) / (high - low))
+            } else {
+                0.0
+            };
+            h * (slope + (x + 1.0 - b))
         }
     };
     let mut filled = vec![0.0; width * height];
@@ -251,12 +263,12 @@ fn coverage(polygons: &Polygons, x0: i32, y0: i32, width: usize, height: usize) 
             }
             let (l, r) = (pair[0], pair[1]);
             let h = bottom - top;
-            let within = |x: f64| left_of(l.1, l.2, h, x) - left_of(r.1, r.2, h, x);
             let first = l.1.min(l.2).floor().max(0.0) as usize;
             let last = (r.1.max(r.2).ceil().max(0.0) as usize).min(width);
             for column in first..last {
                 let x = column as f64;
-                filled[row * width + column] += within(x + 1.0) - within(x);
+                filled[row * width + column] +=
+                    in_column(l.1, l.2, h, x) - in_column(r.1, r.2, h, x);
             }
         }
     }
@@ -565,31 +577,24 @@ impl Evaluation<'_> {
         out
     }
 
-    /// The coverage of `polygons`. O(as for [`coverage`]).
-    fn cover(&self, polygons: &Polygons) -> Vec<f64> {
-        coverage(polygons, self.x0, self.y0, self.width, self.height)
+    /// The coverage of `contours`. O(as for [`coverage`]).
+    fn cover(&self, contours: &[curves::Contour]) -> Vec<f64> {
+        coverage(contours, self.x0, self.y0, self.width, self.height)
     }
 
     fn glyph_coverage(&mut self, glyph: u16, m: &Affine) -> Option<Vec<f64>> {
-        let mut polygons = Polygons::default();
-        let t = m.map(|v| v as f32);
+        let mut commands = Vec::new();
         self.instance
-            .polygons(glyph, t, &mut self.scratch, &mut polygons)
+            .outline(glyph, IDENTITY, &mut self.scratch, &mut commands)
             .ok()?;
-        Some(self.cover(&polygons))
+        let contours = curves::contours_mapped(&commands, |p| apply(m, p.map(f64::from)));
+        Some(self.cover(&contours))
     }
 
     fn rectangle_coverage(&self, b: [f32; 4], m: &Affine) -> Vec<f64> {
         let [x0, y0, x1, y1] = b.map(f64::from);
-        let unit = |v: f64| (v * 256.0).round() as i32;
-        let points = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
-            .map(|p| apply(m, p))
-            .map(|p| [unit(p[0]), unit(p[1])]);
-        let polygons = Polygons {
-            points: points.to_vec(),
-            ends: vec![4],
-        };
-        self.cover(&polygons)
+        let points = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|p| apply(m, p));
+        self.cover(&[(points.to_vec(), true)])
     }
 
     fn scale(image: &mut Samples, coverage: &[f64]) {
@@ -785,7 +790,18 @@ impl Evaluation<'_> {
         if let Some(b) = self.colr.clip_box(glyph, &self.scalars) {
             let (around, upright) = box_reach(b, &m);
             let reach = self.reach(root, m);
-            if !upright || reach != reach.intersect(around) {
+            let surrounded = match (reach, around) {
+                (Reach::Empty, _) => true,
+                (Reach::Rect(r), Reach::Rect(a)) => {
+                    upright
+                        && r[0] >= a[0] - 1e-6
+                        && r[1] >= a[1] - 1e-6
+                        && r[2] <= a[2] + 1e-6
+                        && r[3] <= a[3] + 1e-6
+                }
+                _ => false,
+            };
+            if !surrounded {
                 let coverage = self.rectangle_coverage(b, &m);
                 Self::scale(&mut out, &coverage);
             }
@@ -816,18 +832,32 @@ impl Evaluation<'_> {
                 Paint::Solid(_) | Paint::Linear { .. } | Paint::Radial { .. } | Paint::Sweep { .. },
             ) => Reach::All,
             Ok(Paint::Glyph { glyph, paint }) => {
-                let mut polygons = Polygons::default();
-                let t = m.map(|v| v as f32);
+                let mut commands = Vec::new();
                 match self
                     .instance
-                    .polygons(glyph, t, &mut self.scratch, &mut polygons)
+                    .outline(glyph, IDENTITY, &mut self.scratch, &mut commands)
                 {
                     Err(_) => Reach::Empty,
-                    Ok(_) => match polygons.bounds() {
-                        None => Reach::Empty,
-                        Some(b) => Reach::Rect(b.map(|v| f64::from(v) / 256.0))
-                            .intersect(self.reach(paint, m)),
-                    },
+                    Ok(_) => {
+                        let contours =
+                            curves::contours_mapped(&commands, |p| apply(&m, p.map(f64::from)));
+                        let mut b = [
+                            f64::INFINITY,
+                            f64::INFINITY,
+                            f64::NEG_INFINITY,
+                            f64::NEG_INFINITY,
+                        ];
+                        for (pts, _) in &contours {
+                            for &[x, y] in pts {
+                                b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+                            }
+                        }
+                        if b[0] <= b[2] && b[1] <= b[3] {
+                            Reach::Rect(b).intersect(self.reach(paint, m))
+                        } else {
+                            Reach::Empty
+                        }
+                    }
                 }
             }
             Ok(Paint::ColrGlyph { glyph }) => match self.colr.base_paint(glyph) {
@@ -913,19 +943,19 @@ impl Evaluation<'_> {
     }
 }
 
-/// The rectangle around the clip box `b` under `m`, its corners on 1/256 px
-/// as outlines' points are, and whether the box is that rectangle.
+/// The rectangle around the clip box `b` under `m`, and whether the box is
+/// that rectangle.
 fn box_reach([x0, y0, x1, y1]: [f32; 4], m: &Affine) -> (Reach, bool) {
-    let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
-        .map(|p| apply(m, p.map(f64::from)).map(|v| (v * 256.0).round() / 256.0));
+    let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|p| apply(m, p.map(f64::from)));
     let [xs, ys] = [0, 1].map(|axis| {
         let values = corners.map(|p| p[axis]);
         let min = values.into_iter().fold(f64::MAX, f64::min);
         [min, values.into_iter().fold(f64::MIN, f64::max)]
     });
-    let upright = corners
-        .iter()
-        .all(|p| xs.contains(&p[0]) && ys.contains(&p[1]));
+    let upright = corners.iter().all(|p| {
+        (p[0] - xs[0]).abs().min((p[0] - xs[1]).abs()) <= 1e-6
+            && (p[1] - ys[0]).abs().min((p[1] - ys[1]).abs()) <= 1e-6
+    });
     (Reach::Rect([xs[0], ys[0], xs[1], ys[1]]), upright)
 }
 

@@ -56,6 +56,7 @@ pub(crate) enum Binary {
     Rem,
     BitAnd,
     BitOr,
+    BitXor,
     Shl,
     Shr,
     LogicalAnd,
@@ -68,6 +69,15 @@ pub(crate) enum Compare {
     Gt,
     Ge,
     Eq,
+}
+
+/// What an atomic operation leaves in the element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Atomic {
+    /// Its sum with the value.
+    Add,
+    /// The value.
+    Exchange,
 }
 
 /// GLSL.std.450's integer functions.
@@ -103,10 +113,13 @@ pub(crate) enum Expr {
     Call(Function, Vec<Value>),
     /// A reinterpretation of the bits as the value's type.
     Bitcast(Value),
+    /// How many bits are set.
+    BitCount(Value),
     Load(Place),
-    /// An atomic add of `value` to an integer element of a storage
+    /// An atomic operation with `value` on an integer element of a storage
     /// buffer, whose old value it is.
-    AtomicAdd {
+    Atomic {
+        operation: Atomic,
         buffer: usize,
         index: Value,
         value: Value,
@@ -119,7 +132,7 @@ impl Expr {
         match self {
             Expr::Const(_) | Expr::InvocationX => {}
             Expr::Call(_, values) => values.iter().copied().for_each(f),
-            Expr::Not(value) | Expr::Bitcast(value) => f(*value),
+            Expr::Not(value) | Expr::Bitcast(value) | Expr::BitCount(value) => f(*value),
             Expr::Binary(_, a, b) | Expr::Compare(_, a, b) => {
                 f(*a);
                 f(*b);
@@ -134,7 +147,7 @@ impl Expr {
                     f(*index);
                 }
             }
-            Expr::AtomicAdd { index, value, .. } => {
+            Expr::Atomic { index, value, .. } => {
                 f(*index);
                 f(*value);
             }
@@ -178,7 +191,7 @@ pub enum ErrorKind {
     OutsideLoop,
     /// A loop without a `break_if`, which never ends.
     EndlessLoop,
-    /// A store or an atomic add to a buffer declared read-only.
+    /// A store or an atomic operation to a buffer declared read-only.
     ReadOnly,
     /// A binding, or push constants of another size, declared twice.
     Duplicate(&'static str),
@@ -556,13 +569,24 @@ impl Buffer<i32> {
     /// with relaxed memory semantics, and returns the element's old value.
     /// O(d) for nesting depth d.
     pub fn atomic_add(&self, index: U32, value: I32) -> I32 {
+        self.atomic(Atomic::Add, index, value)
+    }
+
+    /// Puts `value` into the element at `index` as [`Buffer::atomic_add`] adds it,
+    /// and returns the element's old value. O(d) for nesting depth d.
+    pub fn atomic_exchange(&self, index: U32, value: I32) -> I32 {
+        self.atomic(Atomic::Exchange, index, value)
+    }
+
+    fn atomic(&self, operation: Atomic, index: U32, value: I32) -> I32 {
         I32::wrap(with(|state| {
             if state.buffers[self.index].access == Access::Read {
                 state.fail(ErrorKind::ReadOnly);
             }
             state.define(
                 Scalar::I32,
-                Expr::AtomicAdd {
+                Expr::Atomic {
+                    operation,
                     buffer: self.index,
                     index: index.value(),
                     value: value.value(),

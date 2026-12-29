@@ -6,16 +6,15 @@ use std::hint::black_box;
 use std::path::Path;
 
 use faetype::color::{self, Rendered, Style};
-use faetype::face::{FaceInstance, MAX_FLATTENED, Scratch};
+use faetype::face::{FaceInstance, Scratch};
 use faetype::fit::Mode;
-use faetype::flatten::{self, Polygons};
-use faetype::outline::{Command, Transform};
-use faetype::overlap::Union;
-use faetype::raster::{
-    self, Figure, FillRule, Raster, RasterBatch, UNIT, cells::Rasterizer, close, gpu,
-};
+use faetype::outline::Command;
+use faetype::raster::edges::trace::Trace;
+use faetype::raster::edges::{Drawer, Shape};
+use faetype::raster::{FillRule, Raster, RasterBatch, gpu};
+use faetype::simd::Kernel;
 use faetype::strips::Tiling;
-use faetype::stroke::{self, Cap, Join, StrokeStyle};
+use faetype::stroke::{self, Cap, Join, Room, StrokeStyle};
 use faetype::tables::Tag;
 
 use crate::common::number;
@@ -45,15 +44,6 @@ const OVERLAPPING_FACE: &str =
 /// strokes, and the weight it is measured at, between its masters.
 const CJK_FACE: &str = "source-han-sans/Variable/OTF/Subset/SourceHanSansJP-VF.otf";
 const CJK_WEIGHT: [(Tag, f32); 1] = [(Tag::new(b"wght"), 500.0)];
-
-/// The faces searched for glyphs of the union row's shape.
-const UNION_FACES: [&str; 5] = [
-    "harfbuzz/test/api/fonts/NotoSans-Bold.ttf",
-    "harfbuzz/test/api/fonts/OpenSans-Regular.ttf",
-    "harfbuzz/test/api/fonts/SourceSansPro-Regular.otf",
-    "harfbuzz/test/api/fonts/Mplus1p-Regular.ttf",
-    "harfbuzz/test/shape/data/text-rendering-tests/fonts/Selawik-variable.ttf",
-];
 
 const EMOJI_FACE: &str = "noto-emoji/fonts/Noto-COLRv1.ttf";
 
@@ -142,57 +132,6 @@ pub fn raster_cjk(data: &Path, counter: &Counter) -> Result<Measured, String> {
     rasters(data, counter, &[CJK_FACE], &CJK_WEIGHT, &JAPANESE)
 }
 
-/// The transform from `instance`'s font units to `size` device pixels per
-/// em, y downward, the pen `phase` px right of a whole pixel. O(1).
-fn device(instance: &FaceInstance, size: f32, phase: f32) -> Transform {
-    let scale = size / f32::from(instance.face().units_per_em());
-    [scale, 0.0, 0.0, -scale, phase, 0.0]
-}
-
-/// `Union::lines` of the 16 px flattening of every glyph of five real
-/// faces with 3 contours and 110 to 130 segments. O(f × g) flattenings for
-/// f faces of g glyphs each, and O(n × r) unions of the n glyphs chosen for
-/// r repetitions.
-pub fn union(data: &Path, counter: &Counter) -> Result<Measured, String> {
-    let mut recorder = Recorder::new(counter);
-    let (mut scratch, mut union) = (Scratch::default(), Union::default());
-    let (mut polygons, mut closed) = (Polygons::default(), Polygons::default());
-    let mut count = 0;
-    for path in UNION_FACES {
-        let instance = FaceInstance::new(face(data, path)?, &[]);
-        for glyph in 0..glyph_count(instance.face()) {
-            polygons.clear();
-            let transform = device(&instance, 16.0, 0.0);
-            if instance
-                .polygons(glyph, transform, &mut scratch, &mut polygons)
-                .is_err()
-                || polygons.ends.len() != 3
-                || !(110..=130).contains(&polygons.points.len())
-            {
-                continue;
-            }
-            closed.clear();
-            close(&polygons.points, &polygons.ends, |point| point, &mut closed);
-            for _ in 0..REPETITIONS {
-                recorder.part("union", || {
-                    union.lines(&closed, FillRule::NonZero, u64::MAX)
-                });
-                recorder.end(1.0);
-            }
-            count += 1;
-        }
-    }
-    if count == 0 {
-        return Err("no glyph of 3 contours and 110 to 130 segments at 16 px".into());
-    }
-    Ok(recorder.finish(format!(
-        "{} glyphs of {} with 3 contours and 110 to 130 segments at 16 px, \
-         {REPETITIONS} unions each",
-        number(count),
-        UNION_FACES.join(", ")
-    )))
-}
-
 /// A centre-line icon on a 24-unit grid, drawn as Lucide's are with a
 /// width of 2, round caps, and round joins: a rounded frame, a circle, and
 /// a check mark, its arcs as cubics with the usual 0,5523 handle ratio.
@@ -271,20 +210,23 @@ pub fn stroke_icon(_data: &Path, counter: &Counter) -> Result<Measured, String> 
         join: Join::Round,
         ..StrokeStyle::default()
     };
-    let (mut figure, mut cells, mut out) = (Figure::default(), Rasterizer::default(), Vec::new());
+    let (mut trace, mut shape) = (Trace::default(), Shape::default());
+    let (mut drawer, mut out, room) = (Drawer::default(), Vec::new(), Room::ALL);
     for phase in PHASES {
-        let transform = [1.0, 0.0, 0.0, 1.0, phase, 0.0];
+        let transform = [1.0, 0.0, 0.0, 1.0, f64::from(phase), 0.0];
         let mut sample = |recorder: &mut Recorder| {
-            let (path, _) = recorder.part("stroke", || {
-                stroke::stroke(&commands, &style, &transform, flatten::TOLERANCE)
+            shape.form.give(&mut trace);
+            let work = recorder.part("stroke", || {
+                stroke::stroke(&commands, &style, &transform, [1.0; 2], &room, &mut trace)
             });
-            let work = recorder.part("figure", || {
-                path.figure(FillRule::NonZero, 1.0, 24.0, &mut figure)
+            let whole = recorder.part("shape", || {
+                shape.set_pixels(&mut trace, FillRule::NonZero, room.bytes)
             });
-            assert!(work.is_some() && !figure.shape().is_large());
+            assert!(work.is_ok() && whole);
             recorder.part("fill", || {
-                let stride = clear(&mut out, figure.raster());
-                figure.draw(&mut cells, &mut out, stride)
+                let area = shape.pixels();
+                let stride = clear(&mut out, area);
+                drawer.fill(Kernel::chosen(), &shape, &area, &mut out, stride)
             });
         };
         sample(&mut Recorder::new(counter));
@@ -315,14 +257,12 @@ pub fn strips(data: &Path, counter: &Counter) -> Result<Measured, String> {
             let mut sample = |recorder: &mut Recorder| -> Option<usize> {
                 recorder.part("outline to strips", || {
                     let at = [0.0, 0.0];
-                    instance.raster(glyph, 512.0, at, Mode::None, &mut scratch)?;
-                    tiling.build(scratch.figure()).then_some(())
+                    let raster = instance.raster(glyph, 512.0, at, Mode::None, &mut scratch)?;
+                    Some(tiling.build(scratch.figure(), &raster))
                 })?;
                 recorder.part("batch", || {
                     batch.clear();
-                    for strip in &tiling.strips {
-                        batch.push_strip(&tiling, strip);
-                    }
+                    batch.push_strips(&tiling);
                     words.clear();
                     batch.words(&mut words);
                 });
@@ -347,66 +287,41 @@ pub fn strips(data: &Path, counter: &Counter) -> Result<Measured, String> {
 
 /// The GPU path's CPU-side work for a frame of each sentence of [`LATIN`],
 /// its distinct glyphs at 16 px at one phase in [`APART_FACES`], per glyph:
-/// each glyph's flattening from its loaded outline, its figure without
-/// looking for overlaps, and its job in the frame's batch, then the batch's
+/// each glyph's figure and its job in the frame's batch, then the batch's
 /// words, each sequence's dispatch plan with each dispatch's push constants,
-/// and each job's copy region, the outlines loaded before.
+/// and each job's copy region.
 /// O(f × s × p × (c × g + r × g)) for f faces, s sentences of c characters
 /// and g distinct glyphs each, p phases, and r repetitions.
 pub fn gpu_cpu_side(data: &Path, counter: &Counter) -> Result<Measured, String> {
     let mut recorder = Recorder::new(counter);
-    let (mut scratch, mut figure) = (Scratch::default(), Figure::default());
-    let (mut polygons, mut batch, mut words) =
-        (Polygons::default(), RasterBatch::default(), Vec::new());
+    let mut scratch = Scratch::default();
+    let (mut batch, mut words) = (RasterBatch::default(), Vec::new());
     let mut frames = 0;
     for path in APART_FACES {
         let instance = FaceInstance::new(face(data, path)?, &[]);
         for sentence in LATIN {
             for phase in PHASES {
-                // Each distinct glyph's outline in device pixels.
-                let mut glyphs: Vec<Vec<Command>> = Vec::new();
-                let mut seen = Vec::new();
+                let mut glyphs: Vec<u16> = Vec::new();
                 for c in sentence.chars() {
-                    let Some(glyph) = instance.glyph(c).filter(|glyph| !seen.contains(glyph))
-                    else {
+                    let Some(glyph) = instance.glyph(c).filter(|g| !glyphs.contains(g)) else {
                         continue;
                     };
-                    seen.push(glyph);
-                    let mut commands = Vec::new();
-                    let transform = device(&instance, 16.0, phase);
-                    instance
-                        .outline(glyph, transform, &mut scratch, &mut commands)
-                        .map_err(|error| format!("{path} glyph {glyph}: {error}"))?;
-                    if commands.is_empty() {
-                        continue;
+                    if instance
+                        .raster(glyph, 16.0, [phase, 0.0], Mode::None, &mut scratch)
+                        .is_some()
+                    {
+                        glyphs.push(glyph);
                     }
-                    glyphs.push(commands);
                 }
                 let mut frame = |recorder: &mut Recorder| {
                     batch.clear();
                     words.clear();
-                    for commands in &glyphs {
-                        polygons.clear();
-                        recorder.part("flatten", || {
-                            flatten::flatten_within(commands, &mut polygons, MAX_FLATTENED)
-                        });
+                    for &glyph in &glyphs {
                         let filled = recorder.part("figure", || {
-                            let [x0, y0, x1, y1] = polygons.bounds()?;
-                            let (left, top) = (x0.div_euclid(UNIT), y0.div_euclid(UNIT));
-                            let (right, bottom) =
-                                (-(-x1).div_euclid(UNIT), -(-y1).div_euclid(UNIT));
-                            let raster = Raster {
-                                x: left,
-                                y: top,
-                                width: (right - left) as u32,
-                                height: (bottom - top) as u32,
-                            };
-                            let (points, ends) = (&polygons.points, &polygons.ends);
-                            let limit = raster::max_work(16.0);
-                            figure.set(points, ends, |p| p, raster, None, [limit; 2]).0
+                            instance.raster(glyph, 16.0, [phase, 0.0], Mode::None, &mut scratch)
                         });
                         if filled.is_some() {
-                            recorder.part("batch", || batch.push(&figure));
+                            recorder.part("batch", || batch.push(scratch.figure()));
                         }
                     }
                     let tables = recorder.part("words", || batch.words(&mut words));
@@ -415,14 +330,18 @@ pub fn gpu_cpu_side(data: &Path, counter: &Counter) -> Result<Measured, String> 
                     recorder.part("dispatch plans", || {
                         for sequence in &batch.sequences {
                             let plan = black_box(gpu::plan(sequence, tables));
-                            for dispatch in plan.accumulate.chain(plan.resolve) {
-                                black_box((dispatch.push.bytes(), dispatch.groups));
+                            for (_, dispatches) in plan.kernels {
+                                for dispatch in dispatches {
+                                    black_box((dispatch.push.bytes(), dispatch.groups));
+                                }
                             }
                         }
                     });
                     recorder.part("copy regions", || {
-                        for job in 0..batch.jobs.len() {
-                            black_box(gpu::coverage(&batch, job));
+                        for sequence in &batch.sequences {
+                            for job in sequence.jobs.clone() {
+                                black_box(batch.coverage(sequence, job as usize));
+                            }
                         }
                     });
                 };
