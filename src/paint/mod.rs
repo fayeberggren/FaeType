@@ -514,7 +514,15 @@ pub fn prepare(
         return Err(Error::Size);
     }
     let parts = [(area, [0; 2])];
-    let planned = Planned::new(ops, &parts, space, size, None, &mut work)?;
+    let planned = Planned::new(
+        ops,
+        &parts,
+        space,
+        size,
+        None,
+        PlanLimits::DEFAULT,
+        &mut work,
+    )?;
     Ok(Prepared {
         area,
         space,
@@ -633,6 +641,20 @@ fn one_color(ops: &[Op]) -> Option<Color> {
     one
 }
 
+/// Depth and live-memory limits inherited from an enclosing streaming painter.
+#[derive(Clone, Copy, Debug)]
+struct PlanLimits {
+    max_depth: usize,
+    base_bytes: u64,
+}
+
+impl PlanLimits {
+    const DEFAULT: PlanLimits = PlanLimits {
+        max_depth: MAX_DEPTH,
+        base_bytes: 0,
+    };
+}
+
 /// Ops planned within the limits, and the images that draw before them.
 #[derive(Debug)]
 struct Planned<'a> {
@@ -657,6 +679,7 @@ impl<'a> Planned<'a> {
         space: Space,
         size: f32,
         drawn: Option<[u64; 2]>,
+        limits: PlanLimits,
         work: &mut Work,
     ) -> Result<Planned<'a>, Error> {
         let [mut alive, own] = drawn.unwrap_or_default();
@@ -676,7 +699,8 @@ impl<'a> Planned<'a> {
                     0 => [alive, bytes],
                     _ => [alive + bytes, 0],
                 };
-                let planned = Planned::new(ops, parts, Space::Srgb, size, Some(drawn), work);
+                let planned =
+                    Planned::new(ops, parts, Space::Srgb, size, Some(drawn), limits, work);
                 drawings.push(planned?);
             }
             images.push((image, drawings));
@@ -698,6 +722,8 @@ impl<'a> Planned<'a> {
             let surface = Surface {
                 drawn: alive,
                 uncounted,
+                max_depth: limits.max_depth,
+                base_bytes: limits.base_bytes,
                 ..Surface::new(ops, area, space, size)
             };
             Ok((surface, surface.plan(ops, work)?, place))
@@ -786,6 +812,10 @@ struct Surface {
     /// picture's, and of an image's, which exists before the picture's, the s²
     /// that these may be, for s the size's [`crate::raster::work_size`].
     uncounted: u64,
+    /// Maximum nested group depth allowed on this surface.
+    max_depth: usize,
+    /// Live layer bytes inherited from an enclosing streaming painter.
+    base_bytes: u64,
 }
 
 /// The parts that ops draw on a surface in.
@@ -810,6 +840,8 @@ impl Surface {
             drawn: 0,
             encoded: Bytes::encoded(ops),
             uncounted: u64::MAX,
+            max_depth: MAX_DEPTH,
+            base_bytes: 0,
         }
     }
 

@@ -199,7 +199,7 @@ impl SmallCanvas {
             self.encode(window.width(), window.height(), form, fresh_zero, rows);
             return;
         }
-        Kernel::chosen().run(EncodeSub {
+        Kernel::chosen().run(EncodeSmall {
             canvas: self,
             x_skip: (sub.x0 - window.x0) as usize,
             y_skip: (sub.y0 - window.y0) as usize,
@@ -533,7 +533,8 @@ fn shade_block_scalar(paint: &FastPaint<'_>, left_x: i32, y: f64) -> (Block, boo
             straight,
             opaque,
         } => {
-            let base = a * left_x as f32 + b * y as f32 + c;
+            let y_term = b * y as f32 + c;
+            let base = a * left_x as f32 + y_term;
             let f = lanes(|i| (base + a * CENTERS[i]).clamp(0.0, 1.0));
             let mut blk = Block::of(|ch| lanes(|i| c0[ch] + dc[ch] * f[i]));
             if straight {
@@ -557,7 +558,8 @@ fn shade_block_scalar(paint: &FastPaint<'_>, left_x: i32, y: f64) -> (Block, boo
             straight,
             opaque,
         } => {
-            let base = a * left_x as f32 + b * y as f32 + c;
+            let y_term = b * y as f32 + c;
+            let base = a * left_x as f32 + y_term;
             let t = lanes(|i| base + a * CENTERS[i]);
             (
                 eval_stops_n_scalar(t, count, &from, &scale, &c0, &dc, first, straight),
@@ -606,7 +608,7 @@ fn shade_block_scalar(paint: &FastPaint<'_>, left_x: i32, y: f64) -> (Block, boo
 }
 
 /// Shades and blends one row of `blocks` into `canvas` using portable scalar
-/// code. O(b) for b blocks.
+/// code. O(b × s) for b blocks and s fast stops, or O(b log s) for general ramps.
 fn small_shade_row_scalar(
     canvas: &mut SmallCanvas,
     cr: usize,
@@ -672,6 +674,35 @@ unsafe fn prefix16_avx2(d: __m256i, carry: &mut __m256i, splat_last: __m256i) ->
     s
 }
 
+/// Converts 16 `i16` prefix sums into 16 `u16` coverage values in AVX2. O(1).
+///
+/// # Safety
+///
+/// Caller guarantees AVX2 support.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn shade16_avx2(
+    s: __m256i,
+    v_max: &mut __m256i,
+    v_one: __m256i,
+    v_two: __m256i,
+    v_eo_mask: __m256i,
+    v_scale: __m256i,
+    even_odd: bool,
+) -> __m256i {
+    let mag = if even_odd {
+        let p = _mm256_and_si256(s, v_eo_mask);
+        _mm256_min_epi16(p, _mm256_sub_epi16(v_two, p))
+    } else {
+        let a = _mm256_abs_epi16(s);
+        *v_max = _mm256_max_epu16(*v_max, a);
+        _mm256_min_epu16(a, v_one)
+    };
+    _mm256_mulhrs_epi16(mag, v_scale)
+}
+
 /// Converts 32 `i16` prefix sums into 32 `u8` coverage values in AVX2. O(1).
 ///
 /// # Safety
@@ -691,21 +722,10 @@ unsafe fn shade32_avx2(
     v_scale: __m256i,
     even_odd: bool,
 ) -> __m256i {
-    let (m0, m1) = if even_odd {
-        let p0 = _mm256_and_si256(s0, v_eo_mask);
-        let p1 = _mm256_and_si256(s1, v_eo_mask);
-        (
-            _mm256_min_epi16(p0, _mm256_sub_epi16(v_two, p0)),
-            _mm256_min_epi16(p1, _mm256_sub_epi16(v_two, p1)),
-        )
-    } else {
-        let a0 = _mm256_abs_epi16(s0);
-        let a1 = _mm256_abs_epi16(s1);
-        *v_max = _mm256_max_epu16(*v_max, _mm256_max_epu16(a0, a1));
-        (_mm256_min_epu16(a0, v_one), _mm256_min_epu16(a1, v_one))
-    };
-    let c0 = _mm256_mulhrs_epi16(m0, v_scale);
-    let c1 = _mm256_mulhrs_epi16(m1, v_scale);
+    // SAFETY: caller guarantees AVX2 support.
+    let c0 = unsafe { shade16_avx2(s0, v_max, v_one, v_two, v_eo_mask, v_scale, even_odd) };
+    // SAFETY: caller guarantees AVX2 support.
+    let c1 = unsafe { shade16_avx2(s1, v_max, v_one, v_two, v_eo_mask, v_scale, even_odd) };
     let packed = _mm256_packus_epi16(c0, c1);
     _mm256_permute4x64_epi64::<0b11_01_10_00>(packed)
 }
@@ -795,15 +815,8 @@ unsafe fn resolve_clear_row_avx2(
             } else {
                 _mm256_storeu_si256(p0, zero);
                 let s0 = prefix16_avx2(d0, &mut v_carry, splat_last);
-                let mag = if even_odd {
-                    let part = _mm256_and_si256(s0, v_eo_mask);
-                    _mm256_min_epi16(part, _mm256_sub_epi16(v_two, part))
-                } else {
-                    let abs = _mm256_abs_epi16(s0);
-                    v_max = _mm256_max_epu16(v_max, abs);
-                    _mm256_min_epu16(abs, v_one)
-                };
-                let u16_cov = _mm256_mulhrs_epi16(mag, v_scale);
+                let u16_cov =
+                    shade16_avx2(s0, &mut v_max, v_one, v_two, v_eo_mask, v_scale, even_odd);
                 let packed = _mm256_packus_epi16(u16_cov, u16_cov);
                 let fixed = _mm256_permute4x64_epi64::<0b11_01_10_00>(packed);
                 let px = _mm256_castsi256_si128(fixed);
@@ -855,8 +868,48 @@ unsafe fn resolve_clear_row_avx2(
     (any, overflow)
 }
 
-/// Blends one 8-pixel source `[sr, sg, sb, sa]` into an aligned `Block` pointer
-/// with `bits` (8 coverage bytes packed in a `u64`). O(1).
+/// Loads a 32-byte aligned `Block` into four AVX2 registers. O(1).
+///
+/// # Safety
+///
+/// Caller guarantees AVX2 support and `ptr` points to a readable 32-byte
+/// aligned `Block`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn load_block_avx2(ptr: *const f32) -> [__m256; 4] {
+    // SAFETY: caller guarantees `ptr` points to a readable 32-byte aligned `Block`.
+    unsafe {
+        [
+            _mm256_load_ps(ptr),
+            _mm256_load_ps(ptr.add(8)),
+            _mm256_load_ps(ptr.add(16)),
+            _mm256_load_ps(ptr.add(24)),
+        ]
+    }
+}
+
+/// Stores four AVX2 registers into a 32-byte aligned `Block`. O(1).
+///
+/// # Safety
+///
+/// Caller guarantees AVX2 support and `ptr` points to a writable 32-byte
+/// aligned `Block`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn store_block_avx2(ptr: *mut f32, v: [__m256; 4]) {
+    // SAFETY: caller guarantees `ptr` points to a writable 32-byte aligned `Block`.
+    unsafe {
+        _mm256_store_ps(ptr, v[0]);
+        _mm256_store_ps(ptr.add(8), v[1]);
+        _mm256_store_ps(ptr.add(16), v[2]);
+        _mm256_store_ps(ptr.add(24), v[3]);
+    }
+}
+
+/// Blends one 8-pixel source `src` into an aligned `Block` pointer with `bits`
+/// (8 coverage bytes packed in a `u64`). O(1).
 ///
 /// # Safety
 ///
@@ -867,83 +920,50 @@ unsafe fn resolve_clear_row_avx2(
 #[inline]
 unsafe fn blend_block_avx2(
     dst_ptr: *mut f32,
-    [sr, sg, sb, sa]: [__m256; 4],
+    src: [__m256; 4],
     bits: u64,
     is_clear: bool,
     opaque: bool,
     v_one: __m256,
     v_255: __m256,
 ) {
-    if is_clear {
-        if bits == u64::MAX {
-            // SAFETY: caller guarantees `dst_ptr` is a 32-byte aligned `Block`.
-            unsafe {
-                _mm256_store_ps(dst_ptr, sr);
-                _mm256_store_ps(dst_ptr.add(8), sg);
-                _mm256_store_ps(dst_ptr.add(16), sb);
-                _mm256_store_ps(dst_ptr.add(24), sa);
-            }
+    // SAFETY: caller guarantees AVX2 and 32-byte aligned `dst_ptr`.
+    unsafe {
+        if bits == u64::MAX && (is_clear || opaque) {
+            store_block_avx2(dst_ptr, src);
+        } else if is_clear {
+            let w = _mm256_div_ps(
+                _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(bits as i64))),
+                v_255,
+            );
+            store_block_avx2(dst_ptr, src.map(|c| _mm256_mul_ps(c, w)));
+        } else if bits == u64::MAX {
+            let left = _mm256_sub_ps(v_one, src[3]);
+            let dst = load_block_avx2(dst_ptr);
+            store_block_avx2(
+                dst_ptr,
+                [
+                    _mm256_add_ps(src[0], _mm256_mul_ps(dst[0], left)),
+                    _mm256_add_ps(src[1], _mm256_mul_ps(dst[1], left)),
+                    _mm256_add_ps(src[2], _mm256_mul_ps(dst[2], left)),
+                    _mm256_add_ps(src[3], _mm256_mul_ps(dst[3], left)),
+                ],
+            );
         } else {
             let w = _mm256_div_ps(
                 _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(bits as i64))),
                 v_255,
             );
-            // SAFETY: caller guarantees `dst_ptr` is a 32-byte aligned `Block`.
-            unsafe {
-                _mm256_store_ps(dst_ptr, _mm256_mul_ps(sr, w));
-                _mm256_store_ps(dst_ptr.add(8), _mm256_mul_ps(sg, w));
-                _mm256_store_ps(dst_ptr.add(16), _mm256_mul_ps(sb, w));
-                _mm256_store_ps(dst_ptr.add(24), _mm256_mul_ps(sa, w));
-            }
-        }
-    } else if bits == u64::MAX && opaque {
-        // SAFETY: caller guarantees `dst_ptr` is a 32-byte aligned `Block`.
-        unsafe {
-            _mm256_store_ps(dst_ptr, sr);
-            _mm256_store_ps(dst_ptr.add(8), sg);
-            _mm256_store_ps(dst_ptr.add(16), sb);
-            _mm256_store_ps(dst_ptr.add(24), sa);
-        }
-    } else if bits == u64::MAX {
-        let left = _mm256_sub_ps(v_one, sa);
-        // SAFETY: `!is_clear` guarantees `Block` is initialised.
-        unsafe {
-            let dr = _mm256_load_ps(dst_ptr);
-            let dg = _mm256_load_ps(dst_ptr.add(8));
-            let db = _mm256_load_ps(dst_ptr.add(16));
-            let da = _mm256_load_ps(dst_ptr.add(24));
-            _mm256_store_ps(dst_ptr, _mm256_add_ps(sr, _mm256_mul_ps(dr, left)));
-            _mm256_store_ps(dst_ptr.add(8), _mm256_add_ps(sg, _mm256_mul_ps(dg, left)));
-            _mm256_store_ps(dst_ptr.add(16), _mm256_add_ps(sb, _mm256_mul_ps(db, left)));
-            _mm256_store_ps(dst_ptr.add(24), _mm256_add_ps(sa, _mm256_mul_ps(da, left)));
-        }
-    } else {
-        let w = _mm256_div_ps(
-            _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(bits as i64))),
-            v_255,
-        );
-        let left = _mm256_sub_ps(v_one, _mm256_mul_ps(sa, w));
-        // SAFETY: `!is_clear` guarantees `Block` is initialised.
-        unsafe {
-            let dr = _mm256_load_ps(dst_ptr);
-            let dg = _mm256_load_ps(dst_ptr.add(8));
-            let db = _mm256_load_ps(dst_ptr.add(16));
-            let da = _mm256_load_ps(dst_ptr.add(24));
-            _mm256_store_ps(
+            let left = _mm256_sub_ps(v_one, _mm256_mul_ps(src[3], w));
+            let dst = load_block_avx2(dst_ptr);
+            store_block_avx2(
                 dst_ptr,
-                _mm256_add_ps(_mm256_mul_ps(sr, w), _mm256_mul_ps(dr, left)),
-            );
-            _mm256_store_ps(
-                dst_ptr.add(8),
-                _mm256_add_ps(_mm256_mul_ps(sg, w), _mm256_mul_ps(dg, left)),
-            );
-            _mm256_store_ps(
-                dst_ptr.add(16),
-                _mm256_add_ps(_mm256_mul_ps(sb, w), _mm256_mul_ps(db, left)),
-            );
-            _mm256_store_ps(
-                dst_ptr.add(24),
-                _mm256_add_ps(_mm256_mul_ps(sa, w), _mm256_mul_ps(da, left)),
+                [
+                    _mm256_add_ps(_mm256_mul_ps(src[0], w), _mm256_mul_ps(dst[0], left)),
+                    _mm256_add_ps(_mm256_mul_ps(src[1], w), _mm256_mul_ps(dst[1], left)),
+                    _mm256_add_ps(_mm256_mul_ps(src[2], w), _mm256_mul_ps(dst[2], left)),
+                    _mm256_add_ps(_mm256_mul_ps(src[3], w), _mm256_mul_ps(dst[3], left)),
+                ],
             );
         }
     }
@@ -1001,7 +1021,83 @@ unsafe fn eval_stops_n_avx2(
     [cr, cg, cb, ca]
 }
 
-/// AVX2 hoisted-paint row shading into `SmallCanvas`. O(b) for b blocks.
+/// Row-hoisted nested radial gradient parameters for AVX2 evaluation.
+#[cfg(target_arch = "x86_64")]
+struct RadialRowAvx2 {
+    cx: f32,
+    v_mid: __m256,
+    v_least: __m256,
+    v_sq: __m256,
+    v_sl: __m256,
+    v_fa: __m256,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl RadialRowAvx2 {
+    /// Precomputes row-constant nested radial parameters at row `y`. O(1).
+    ///
+    /// # Safety
+    ///
+    /// Caller guarantees AVX2 support.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn new(radial: &FastNested, y: f64) -> Self {
+        let yf = y as f32;
+        let dy = yf - radial.least[2];
+        RadialRowAvx2 {
+            cx: radial.center[0] + radial.center[1] * yf,
+            v_mid: _mm256_set1_ps(radial.middle[0] + radial.middle[1] * yf),
+            v_least: _mm256_set1_ps(radial.least[0] + radial.least[1] * (dy * dy)),
+            v_sq: _mm256_set1_ps(radial.square),
+            v_sl: _mm256_set1_ps(radial.slope),
+            v_fa: _mm256_set1_ps(radial.factor),
+        }
+    }
+
+    /// Evaluates radial parameter `t` for 8 pixels starting at `left_x`. O(1).
+    ///
+    /// # Safety
+    ///
+    /// Caller guarantees AVX2 support.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn t(&self, left_x: f32, v_centers: __m256) -> __m256 {
+        let vu = _mm256_add_ps(_mm256_set1_ps(left_x - self.cx), v_centers);
+        let vroot = _mm256_sqrt_ps(_mm256_add_ps(
+            _mm256_mul_ps(self.v_sq, _mm256_mul_ps(vu, vu)),
+            self.v_least,
+        ));
+        _mm256_add_ps(
+            _mm256_add_ps(self.v_mid, _mm256_mul_ps(self.v_sl, vu)),
+            _mm256_mul_ps(self.v_fa, vroot),
+        )
+    }
+}
+
+/// Evaluates a two-stop linear blend `vc0 + vdc * f` with optional straight
+/// premultiplication in AVX2. O(1).
+///
+/// # Safety
+///
+/// Caller guarantees AVX2 support.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn lerp2_avx2(f: __m256, vc0: [__m256; 4], vdc: [__m256; 4], straight: bool) -> [__m256; 4] {
+    let mut sr = _mm256_add_ps(vc0[0], _mm256_mul_ps(vdc[0], f));
+    let mut sg = _mm256_add_ps(vc0[1], _mm256_mul_ps(vdc[1], f));
+    let mut sb = _mm256_add_ps(vc0[2], _mm256_mul_ps(vdc[2], f));
+    let sa = _mm256_add_ps(vc0[3], _mm256_mul_ps(vdc[3], f));
+    if straight {
+        sr = _mm256_mul_ps(sr, sa);
+        sg = _mm256_mul_ps(sg, sa);
+        sb = _mm256_mul_ps(sb, sa);
+    }
+    [sr, sg, sb, sa]
+}
+
+/// AVX2 hoisted-paint row shading into `SmallCanvas`. O(b × s) for b blocks
+/// and s fast stops, or O(b log s) for general ramps.
 ///
 /// # Safety
 ///
@@ -1025,33 +1121,35 @@ unsafe fn small_shade_row_avx2(
     let row_base = cr * canvas.row_blocks;
     let mut dirty = canvas.dirty[cr];
 
-    match *paint {
-        FastPaint::Solid { color, opaque } => {
-            let src = [
-                _mm256_set1_ps(color[0]),
-                _mm256_set1_ps(color[1]),
-                _mm256_set1_ps(color[2]),
-                _mm256_set1_ps(color[3]),
-            ];
-            for b in blocks {
-                // SAFETY: `b < SMALL_BLOCKS`.
+    macro_rules! shade_blocks {
+        ($opaque:expr, |$b:ident| $shade:expr) => {
+            for $b in blocks {
+                // SAFETY: `$b < SMALL_BLOCKS`.
                 let bits = unsafe {
                     row_cov
                         .as_ptr()
-                        .add(b * LANES)
+                        .add($b * LANES)
                         .cast::<u64>()
                         .read_unaligned()
                 };
                 if bits == 0 {
                     continue;
                 }
-                let bit = 1u8 << b;
+                let src = $shade;
+                let bit = 1u8 << $b;
                 let is_clear = (dirty & bit) == 0;
-                let p = canvas.blocks[row_base + b].as_mut_ptr().cast::<f32>();
+                let p = canvas.blocks[row_base + $b].as_mut_ptr().cast::<f32>();
                 // SAFETY: AVX2 active; `p` points to aligned `Block`; `dirty` tracks init.
-                unsafe { blend_block_avx2(p, src, bits, is_clear, opaque, v_one, v_255) };
+                unsafe { blend_block_avx2(p, src, bits, is_clear, $opaque, v_one, v_255) };
                 dirty |= bit;
             }
+        };
+    }
+
+    match *paint {
+        FastPaint::Solid { color, opaque } => {
+            let src = color.map(|v| _mm256_set1_ps(v));
+            shade_blocks!(opaque, |_b| src);
         }
         FastPaint::Linear2 {
             a,
@@ -1063,52 +1161,16 @@ unsafe fn small_shade_row_avx2(
             opaque,
         } => {
             let va_off = _mm256_mul_ps(_mm256_set1_ps(a), v_centers);
-            let vc0 = [
-                _mm256_set1_ps(c0[0]),
-                _mm256_set1_ps(c0[1]),
-                _mm256_set1_ps(c0[2]),
-                _mm256_set1_ps(c0[3]),
-            ];
-            let vdc = [
-                _mm256_set1_ps(dc[0]),
-                _mm256_set1_ps(dc[1]),
-                _mm256_set1_ps(dc[2]),
-                _mm256_set1_ps(dc[3]),
-            ];
+            let vc0 = c0.map(|v| _mm256_set1_ps(v));
+            let vdc = dc.map(|v| _mm256_set1_ps(v));
             let y_term = gb * y as f32 + c;
-            for b in blocks {
-                // SAFETY: `b < SMALL_BLOCKS`.
-                let bits = unsafe {
-                    row_cov
-                        .as_ptr()
-                        .add(b * LANES)
-                        .cast::<u64>()
-                        .read_unaligned()
-                };
-                if bits == 0 {
-                    continue;
-                }
+            shade_blocks!(opaque, |b| {
                 let lx = (win_x0 + (b * LANES) as i32) as f32;
                 let vt = _mm256_add_ps(_mm256_set1_ps(a * lx + y_term), va_off);
                 let f = _mm256_min_ps(_mm256_max_ps(vt, v_zero), v_one);
-                let mut sr = _mm256_add_ps(vc0[0], _mm256_mul_ps(vdc[0], f));
-                let mut sg = _mm256_add_ps(vc0[1], _mm256_mul_ps(vdc[1], f));
-                let mut sb = _mm256_add_ps(vc0[2], _mm256_mul_ps(vdc[2], f));
-                let sa = _mm256_add_ps(vc0[3], _mm256_mul_ps(vdc[3], f));
-                if straight {
-                    sr = _mm256_mul_ps(sr, sa);
-                    sg = _mm256_mul_ps(sg, sa);
-                    sb = _mm256_mul_ps(sb, sa);
-                }
-                let bit = 1u8 << b;
-                let is_clear = (dirty & bit) == 0;
-                let p = canvas.blocks[row_base + b].as_mut_ptr().cast::<f32>();
-                // SAFETY: AVX2 active; `p` points to aligned `Block`.
-                unsafe {
-                    blend_block_avx2(p, [sr, sg, sb, sa], bits, is_clear, opaque, v_one, v_255);
-                }
-                dirty |= bit;
-            }
+                // SAFETY: AVX2 active.
+                unsafe { lerp2_avx2(f, vc0, vdc, straight) }
+            });
         }
         FastPaint::LinearN {
             a,
@@ -1125,31 +1187,12 @@ unsafe fn small_shade_row_avx2(
         } => {
             let va_off = _mm256_mul_ps(_mm256_set1_ps(a), v_centers);
             let y_term = gb * y as f32 + c;
-            for b in blocks {
-                // SAFETY: `b < SMALL_BLOCKS`.
-                let bits = unsafe {
-                    row_cov
-                        .as_ptr()
-                        .add(b * LANES)
-                        .cast::<u64>()
-                        .read_unaligned()
-                };
-                if bits == 0 {
-                    continue;
-                }
+            shade_blocks!(opaque, |b| {
                 let lx = (win_x0 + (b * LANES) as i32) as f32;
                 let vt = _mm256_add_ps(_mm256_set1_ps(a * lx + y_term), va_off);
                 // SAFETY: AVX2 active.
-                let src = unsafe {
-                    eval_stops_n_avx2(vt, count, &from, &scale, &c0, &dc, first, straight)
-                };
-                let bit = 1u8 << b;
-                let is_clear = (dirty & bit) == 0;
-                let p = canvas.blocks[row_base + b].as_mut_ptr().cast::<f32>();
-                // SAFETY: AVX2 active; `p` points to aligned `Block`.
-                unsafe { blend_block_avx2(p, src, bits, is_clear, opaque, v_one, v_255) };
-                dirty |= bit;
-            }
+                unsafe { eval_stops_n_avx2(vt, count, &from, &scale, &c0, &dc, first, straight) }
+            });
         }
         FastPaint::Radial2 {
             radial,
@@ -1160,72 +1203,23 @@ unsafe fn small_shade_row_avx2(
             straight,
             opaque,
         } => {
-            let yf = y as f32;
-            let cx = radial.center[0] + radial.center[1] * yf;
-            let v_mid = _mm256_set1_ps(radial.middle[0] + radial.middle[1] * yf);
-            let dy = yf - radial.least[2];
-            let v_least = _mm256_set1_ps(radial.least[0] + radial.least[1] * (dy * dy));
-            let v_sq = _mm256_set1_ps(radial.square);
-            let v_sl = _mm256_set1_ps(radial.slope);
-            let v_fa = _mm256_set1_ps(radial.factor);
+            // SAFETY: AVX2 active.
+            let row = unsafe { RadialRowAvx2::new(&radial, y) };
             let v_from = _mm256_set1_ps(from);
             let v_sc = _mm256_set1_ps(scale);
-            let vc0 = [
-                _mm256_set1_ps(c0[0]),
-                _mm256_set1_ps(c0[1]),
-                _mm256_set1_ps(c0[2]),
-                _mm256_set1_ps(c0[3]),
-            ];
-            let vdc = [
-                _mm256_set1_ps(dc[0]),
-                _mm256_set1_ps(dc[1]),
-                _mm256_set1_ps(dc[2]),
-                _mm256_set1_ps(dc[3]),
-            ];
-            for b in blocks {
-                // SAFETY: `b < SMALL_BLOCKS`.
-                let bits = unsafe {
-                    row_cov
-                        .as_ptr()
-                        .add(b * LANES)
-                        .cast::<u64>()
-                        .read_unaligned()
-                };
-                if bits == 0 {
-                    continue;
-                }
-                let left_u = (win_x0 + (b * LANES) as i32) as f32 - cx;
-                let vu = _mm256_add_ps(_mm256_set1_ps(left_u), v_centers);
-                let vroot = _mm256_sqrt_ps(_mm256_add_ps(
-                    _mm256_mul_ps(v_sq, _mm256_mul_ps(vu, vu)),
-                    v_least,
-                ));
-                let vt = _mm256_add_ps(
-                    _mm256_add_ps(v_mid, _mm256_mul_ps(v_sl, vu)),
-                    _mm256_mul_ps(v_fa, vroot),
-                );
+            let vc0 = c0.map(|v| _mm256_set1_ps(v));
+            let vdc = dc.map(|v| _mm256_set1_ps(v));
+            shade_blocks!(opaque, |b| {
+                let lx = (win_x0 + (b * LANES) as i32) as f32;
+                // SAFETY: AVX2 active.
+                let vt = unsafe { row.t(lx, v_centers) };
                 let f = _mm256_min_ps(
                     _mm256_max_ps(_mm256_mul_ps(_mm256_sub_ps(vt, v_from), v_sc), v_zero),
                     v_one,
                 );
-                let mut sr = _mm256_add_ps(vc0[0], _mm256_mul_ps(vdc[0], f));
-                let mut sg = _mm256_add_ps(vc0[1], _mm256_mul_ps(vdc[1], f));
-                let mut sb = _mm256_add_ps(vc0[2], _mm256_mul_ps(vdc[2], f));
-                let sa = _mm256_add_ps(vc0[3], _mm256_mul_ps(vdc[3], f));
-                if straight {
-                    sr = _mm256_mul_ps(sr, sa);
-                    sg = _mm256_mul_ps(sg, sa);
-                    sb = _mm256_mul_ps(sb, sa);
-                }
-                let bit = 1u8 << b;
-                let is_clear = (dirty & bit) == 0;
-                let p = canvas.blocks[row_base + b].as_mut_ptr().cast::<f32>();
-                // SAFETY: AVX2 active; `p` points to aligned `Block`.
-                unsafe {
-                    blend_block_avx2(p, [sr, sg, sb, sa], bits, is_clear, opaque, v_one, v_255);
-                }
-                dirty |= bit;
-            }
+                // SAFETY: AVX2 active.
+                unsafe { lerp2_avx2(f, vc0, vdc, straight) }
+            });
         }
         FastPaint::RadialN {
             radial,
@@ -1238,79 +1232,23 @@ unsafe fn small_shade_row_avx2(
             straight,
             opaque,
         } => {
-            let yf = y as f32;
-            let cx = radial.center[0] + radial.center[1] * yf;
-            let v_mid = _mm256_set1_ps(radial.middle[0] + radial.middle[1] * yf);
-            let dy = yf - radial.least[2];
-            let v_least = _mm256_set1_ps(radial.least[0] + radial.least[1] * (dy * dy));
-            let v_sq = _mm256_set1_ps(radial.square);
-            let v_sl = _mm256_set1_ps(radial.slope);
-            let v_fa = _mm256_set1_ps(radial.factor);
-            for b in blocks {
-                // SAFETY: `b < SMALL_BLOCKS`.
-                let bits = unsafe {
-                    row_cov
-                        .as_ptr()
-                        .add(b * LANES)
-                        .cast::<u64>()
-                        .read_unaligned()
-                };
-                if bits == 0 {
-                    continue;
-                }
-                let left_u = (win_x0 + (b * LANES) as i32) as f32 - cx;
-                let vu = _mm256_add_ps(_mm256_set1_ps(left_u), v_centers);
-                let vroot = _mm256_sqrt_ps(_mm256_add_ps(
-                    _mm256_mul_ps(v_sq, _mm256_mul_ps(vu, vu)),
-                    v_least,
-                ));
-                let vt = _mm256_add_ps(
-                    _mm256_add_ps(v_mid, _mm256_mul_ps(v_sl, vu)),
-                    _mm256_mul_ps(v_fa, vroot),
-                );
+            // SAFETY: AVX2 active.
+            let row = unsafe { RadialRowAvx2::new(&radial, y) };
+            shade_blocks!(opaque, |b| {
+                let lx = (win_x0 + (b * LANES) as i32) as f32;
                 // SAFETY: AVX2 active.
-                let src = unsafe {
-                    eval_stops_n_avx2(vt, count, &from, &scale, &c0, &dc, first, straight)
-                };
-                let bit = 1u8 << b;
-                let is_clear = (dirty & bit) == 0;
-                let p = canvas.blocks[row_base + b].as_mut_ptr().cast::<f32>();
-                // SAFETY: AVX2 active; `p` points to aligned `Block`.
-                unsafe { blend_block_avx2(p, src, bits, is_clear, opaque, v_one, v_255) };
-                dirty |= bit;
-            }
+                let vt = unsafe { row.t(lx, v_centers) };
+                // SAFETY: AVX2 active.
+                unsafe { eval_stops_n_avx2(vt, count, &from, &scale, &c0, &dc, first, straight) }
+            });
         }
         FastPaint::General(g) => {
             let opaque = g.is_opaque();
-            for b in blocks {
-                // SAFETY: `b < SMALL_BLOCKS`.
-                let bits = unsafe {
-                    row_cov
-                        .as_ptr()
-                        .add(b * LANES)
-                        .cast::<u64>()
-                        .read_unaligned()
-                };
-                if bits == 0 {
-                    continue;
-                }
+            shade_blocks!(opaque, |b| {
                 let blk = g.shade_block_at(f64::from(win_x0 + (b * LANES) as i32), y);
-                // SAFETY: `blk.0` is 32-byte aligned.
-                let src = unsafe {
-                    [
-                        _mm256_load_ps(blk.0[0].as_ptr()),
-                        _mm256_load_ps(blk.0[1].as_ptr()),
-                        _mm256_load_ps(blk.0[2].as_ptr()),
-                        _mm256_load_ps(blk.0[3].as_ptr()),
-                    ]
-                };
-                let bit = 1u8 << b;
-                let is_clear = (dirty & bit) == 0;
-                let p = canvas.blocks[row_base + b].as_mut_ptr().cast::<f32>();
-                // SAFETY: AVX2 active; `p` points to aligned `Block`.
-                unsafe { blend_block_avx2(p, src, bits, is_clear, opaque, v_one, v_255) };
-                dirty |= bit;
-            }
+                // SAFETY: `blk.0` is contiguous and 32-byte aligned.
+                unsafe { load_block_avx2(blk.0[0].as_ptr()) }
+            });
         }
     }
     canvas.dirty[cr] = dirty;
@@ -1428,25 +1366,32 @@ fn encode_small<'r>(
     kernel: Kernel,
     canvas: &SmallCanvas,
     width: usize,
-    bh: usize,
+    height: usize,
     form: Form,
     fresh_zero: bool,
     rows: &mut impl Iterator<Item = &'r mut [u8]>,
 ) {
     kernel.run(EncodeSmall {
         canvas,
+        x_skip: 0,
+        y_skip: 0,
         width,
-        bh,
+        height,
         form,
         fresh_zero,
         rows,
     });
 }
 
+/// Encodes `canvas` (or sub-rectangle `(x_skip, y_skip, width, height)`) using
+/// 8-pixel SIMD `encode_block` and horizontal/vertical block deduplication.
+/// O(width × height).
 struct EncodeSmall<'a, 'r, I> {
     canvas: &'a SmallCanvas,
+    x_skip: usize,
+    y_skip: usize,
     width: usize,
-    bh: usize,
+    height: usize,
     form: Form,
     fresh_zero: bool,
     rows: &'r mut I,
@@ -1464,139 +1409,58 @@ impl<'o, I: Iterator<Item = &'o mut [u8]>> Task for EncodeSmall<'_, '_, I> {
     }
 }
 
+/// Encodes block `(cr, b)` reusing the immediately preceding block or row
+/// cache when identical. O(1).
+///
+/// # Safety
+///
+/// Caller guarantees `(cr, b)` is initialised, and if `has_above` then
+/// `(cr - 1, b)` is initialised and `prev_cell` holds its encoded bytes.
+#[inline(always)]
+unsafe fn encode_cached_block<'a, const N: usize>(
+    canvas: &'a SmallCanvas,
+    cr: usize,
+    b: usize,
+    has_above: bool,
+    prev: &mut (Option<&'a Block>, [u8; N]),
+    prev_cell: &mut [u8; N],
+    form: Form,
+) -> [u8; N] {
+    // SAFETY: caller guarantees `(cr, b)` is initialised.
+    let blk = unsafe { canvas.get_unchecked(cr, b) };
+    let enc = if let Some(pb) = prev.0
+        && blk.same(pb)
+    {
+        prev.1
+    } else if has_above {
+        // SAFETY: caller guarantees `(cr - 1, b)` is initialised.
+        let above = unsafe { canvas.get_unchecked(cr - 1, b) };
+        if blk.same(above) {
+            *prev_cell
+        } else {
+            encode_block::<N>(blk, form)
+        }
+    } else {
+        encode_block::<N>(blk, form)
+    };
+    *prev_cell = enc;
+    *prev = (Some(blk), enc);
+    enc
+}
+
 impl<'o, I: Iterator<Item = &'o mut [u8]>> EncodeSmall<'_, '_, I> {
-    /// Encodes `self.bh` rows, skipping untouched clear rows/blocks when
-    /// `fresh_zero` and reusing encoded bytes for adjacent identical blocks.
-    /// O(w × bh).
+    /// Encodes `self.height` rows, taking a whole-block fast path when
+    /// `x_skip == 0 && y_skip == 0` and masking `prev_row_dirty` strictly to
+    /// blocks actually written into `prev_row_bytes`. O(width × height).
     #[inline(always)]
     fn run_form<const N: usize>(self, form: Form) {
         let px_bytes = N / LANES;
         let max_bytes = self.width * px_bytes;
-        let mut prev_row_bytes = [[0u8; N]; SMALL_BLOCKS];
-        let mut prev_row_dirty = 0u8;
-
-        for r in 0..self.bh {
-            let Some(out) = self.rows.next() else {
-                break;
-            };
-            let out_len = out.len().min(max_bytes);
-            let out = &mut out[..out_len];
-            let dirty = self.canvas.dirty[r];
-            if dirty == 0 {
-                if !self.fresh_zero {
-                    out.fill(0);
-                }
-                prev_row_dirty = 0;
-                continue;
-            }
-            let whole_blocks = out_len / N;
-            let tail_bytes = out_len - whole_blocks * N;
-            let (whole, tail) = out.split_at_mut(whole_blocks * N);
-            let mut prev_blk: Option<&Block> = None;
-            let mut prev_enc = [0u8; N];
-
-            for (b, dst) in whole.chunks_exact_mut(N).enumerate() {
-                let bit = 1u8 << b;
-                if (dirty & bit) == 0 {
-                    if !self.fresh_zero {
-                        dst.fill(0);
-                    }
-                    prev_blk = None;
-                    continue;
-                }
-                // SAFETY: `dirty & bit != 0` guarantees `(r, b)` is initialised.
-                let blk = unsafe { self.canvas.get_unchecked(r, b) };
-                let encoded = if let Some(pb) = prev_blk
-                    && blk.same(pb)
-                {
-                    prev_enc
-                } else if r > 0 && (prev_row_dirty & bit) != 0 {
-                    // SAFETY: `prev_row_dirty & bit != 0` guarantees `(r - 1, b)` is initialised.
-                    let above = unsafe { self.canvas.get_unchecked(r - 1, b) };
-                    if blk.same(above) {
-                        prev_row_bytes[b]
-                    } else {
-                        encode_block::<N>(blk, form)
-                    }
-                } else {
-                    encode_block::<N>(blk, form)
-                };
-                dst.copy_from_slice(&encoded);
-                prev_row_bytes[b] = encoded;
-                prev_blk = Some(blk);
-                prev_enc = encoded;
-            }
-
-            if tail_bytes > 0 {
-                let b = whole_blocks;
-                let bit = 1u8 << b;
-                if (dirty & bit) == 0 {
-                    if !self.fresh_zero {
-                        tail[..tail_bytes].fill(0);
-                    }
-                } else {
-                    // SAFETY: `dirty & bit != 0` guarantees `(r, b)` is initialised.
-                    let blk = unsafe { self.canvas.get_unchecked(r, b) };
-                    let encoded = if let Some(pb) = prev_blk
-                        && blk.same(pb)
-                    {
-                        prev_enc
-                    } else if r > 0 && (prev_row_dirty & bit) != 0 {
-                        // SAFETY: `prev_row_dirty & bit != 0` guarantees `(r - 1, b)` is initialised.
-                        let above = unsafe { self.canvas.get_unchecked(r - 1, b) };
-                        if blk.same(above) {
-                            prev_row_bytes[b]
-                        } else {
-                            encode_block::<N>(blk, form)
-                        }
-                    } else {
-                        encode_block::<N>(blk, form)
-                    };
-                    tail[..tail_bytes].copy_from_slice(&encoded[..tail_bytes]);
-                    prev_row_bytes[b] = encoded;
-                }
-            }
-            prev_row_dirty = dirty;
-        }
-    }
-}
-
-/// Encodes a sub-rectangle `(x_skip, y_skip, width, height)` of `SmallCanvas`
-/// using 8-pixel SIMD `encode_block`. O(width × height).
-struct EncodeSub<'a, 'r, I> {
-    canvas: &'a SmallCanvas,
-    x_skip: usize,
-    y_skip: usize,
-    width: usize,
-    height: usize,
-    form: Form,
-    fresh_zero: bool,
-    rows: &'r mut I,
-}
-
-impl<'o, I: Iterator<Item = &'o mut [u8]>> Task for EncodeSub<'_, '_, I> {
-    #[inline(always)]
-    fn run(self) {
-        match self.form {
-            Form::Linear => self.run_form::<{ 4 * LANES }>(Form::Linear),
-            Form::Srgb => self.run_form::<{ 4 * LANES }>(Form::Srgb),
-            Form::Straight => self.run_form::<{ 4 * LANES }>(Form::Straight),
-            Form::Alpha => self.run_form::<LANES>(Form::Alpha),
-        }
-    }
-}
-
-impl<'o, I: Iterator<Item = &'o mut [u8]>> EncodeSub<'_, '_, I> {
-    /// Encodes a sub-rectangle row by row using block-level SIMD `encode_block`
-    /// and horizontal/vertical block deduplication. O(width × height).
-    #[inline(always)]
-    fn run_form<const N: usize>(self, form: Form) {
-        let px_bytes = N / LANES;
         let x0 = self.x_skip;
         let x1 = x0 + self.width;
         let b0 = x0 / LANES;
         let b1 = x1.div_ceil(LANES);
-        let max_bytes = self.width * px_bytes;
+        let full_origin = self.x_skip == 0 && self.y_skip == 0;
         let mut prev_row_bytes = [[0u8; N]; SMALL_BLOCKS];
         let mut prev_row_dirty = 0u8;
 
@@ -1615,50 +1479,181 @@ impl<'o, I: Iterator<Item = &'o mut [u8]>> EncodeSub<'_, '_, I> {
                 prev_row_dirty = 0;
                 continue;
             }
-            let mut prev_blk: Option<&Block> = None;
-            let mut prev_enc = [0u8; N];
-            for (b, prev_cell) in prev_row_bytes.iter_mut().enumerate().take(b1).skip(b0) {
-                let bx = b * LANES;
-                let lo = x0.max(bx) - bx;
-                let hi = x1.min(bx + LANES) - bx;
-                let dst_start = (bx + lo - x0) * px_bytes;
-                let dst_end = ((bx + hi - x0) * px_bytes).min(out_len);
-                if dst_start >= dst_end {
-                    continue;
-                }
-                let bit = 1u8 << b;
-                if (dirty & bit) == 0 {
-                    if !self.fresh_zero {
-                        out[dst_start..dst_end].fill(0);
+            let mut prev: (Option<&Block>, [u8; N]) = (None, [0u8; N]);
+            let mut row_written = 0u8;
+            if full_origin {
+                let whole_blocks = out_len / N;
+                let tail_bytes = out_len - whole_blocks * N;
+                let (whole, tail) = out.split_at_mut(whole_blocks * N);
+                for (b, dst) in whole.chunks_exact_mut(N).enumerate() {
+                    let bit = 1u8 << b;
+                    if (dirty & bit) == 0 {
+                        if !self.fresh_zero {
+                            dst.fill(0);
+                        }
+                        prev.0 = None;
+                        continue;
                     }
-                    prev_blk = None;
-                    continue;
+                    let has_above = r > 0 && (prev_row_dirty & bit) != 0;
+                    // SAFETY: `dirty & bit != 0` and `has_above` guard init state.
+                    let enc = unsafe {
+                        encode_cached_block(
+                            self.canvas,
+                            cr,
+                            b,
+                            has_above,
+                            &mut prev,
+                            &mut prev_row_bytes[b],
+                            form,
+                        )
+                    };
+                    dst.copy_from_slice(&enc);
+                    row_written |= bit;
                 }
-                // SAFETY: `dirty & bit != 0` guarantees `(cr, b)` is initialised.
-                let blk = unsafe { self.canvas.get_unchecked(cr, b) };
-                let enc = if let Some(pb) = prev_blk
-                    && blk.same(pb)
-                {
-                    prev_enc
-                } else if r > 0 && (prev_row_dirty & bit) != 0 {
-                    // SAFETY: `prev_row_dirty & bit != 0` guarantees `(cr - 1, b)` is initialised.
-                    let above = unsafe { self.canvas.get_unchecked(cr - 1, b) };
-                    if blk.same(above) {
-                        *prev_cell
+                if tail_bytes > 0 {
+                    let b = whole_blocks;
+                    let bit = 1u8 << b;
+                    if (dirty & bit) == 0 {
+                        if !self.fresh_zero {
+                            tail[..tail_bytes].fill(0);
+                        }
                     } else {
-                        encode_block::<N>(blk, form)
+                        let has_above = r > 0 && (prev_row_dirty & bit) != 0;
+                        // SAFETY: `dirty & bit != 0` and `has_above` guard init state.
+                        let enc = unsafe {
+                            encode_cached_block(
+                                self.canvas,
+                                cr,
+                                b,
+                                has_above,
+                                &mut prev,
+                                &mut prev_row_bytes[b],
+                                form,
+                            )
+                        };
+                        tail[..tail_bytes].copy_from_slice(&enc[..tail_bytes]);
+                        row_written |= bit;
                     }
-                } else {
-                    encode_block::<N>(blk, form)
-                };
-                let src_start = lo * px_bytes;
-                let len = dst_end - dst_start;
-                out[dst_start..dst_end].copy_from_slice(&enc[src_start..src_start + len]);
-                *prev_cell = enc;
-                prev_blk = Some(blk);
-                prev_enc = enc;
+                }
+            } else {
+                for (b, prev_cell) in prev_row_bytes.iter_mut().enumerate().take(b1).skip(b0) {
+                    let bx = b * LANES;
+                    let lo = x0.max(bx) - bx;
+                    let hi = x1.min(bx + LANES) - bx;
+                    let dst_start = (bx + lo - x0) * px_bytes;
+                    let dst_end = ((bx + hi - x0) * px_bytes).min(out_len);
+                    if dst_start >= dst_end {
+                        continue;
+                    }
+                    let bit = 1u8 << b;
+                    if (dirty & bit) == 0 {
+                        if !self.fresh_zero {
+                            out[dst_start..dst_end].fill(0);
+                        }
+                        prev.0 = None;
+                        continue;
+                    }
+                    let has_above = r > 0 && (prev_row_dirty & bit) != 0;
+                    // SAFETY: `dirty & bit != 0` and `has_above` guard init state.
+                    let enc = unsafe {
+                        encode_cached_block(
+                            self.canvas,
+                            cr,
+                            b,
+                            has_above,
+                            &mut prev,
+                            prev_cell,
+                            form,
+                        )
+                    };
+                    let src_start = lo * px_bytes;
+                    let len = dst_end - dst_start;
+                    out[dst_start..dst_end].copy_from_slice(&enc[src_start..src_start + len]);
+                    row_written |= bit;
+                }
             }
-            prev_row_dirty = dirty;
+            prev_row_dirty = row_written;
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+    use crate::paint::gradient::MAX_FAST_STOPS;
+
+    #[test]
+    fn linear_scalar_matches_avx2_bit_exact() {
+        let kernel = Kernel::chosen();
+        if kernel.level() != Level::Avx2 {
+            return;
+        }
+        let mut row_cov = [0u8; SMALL_MAX + 16];
+        row_cov[..SMALL_MAX].fill(255);
+        let mut from = [0.0f32; MAX_FAST_STOPS];
+        let mut scale = [0.0f32; MAX_FAST_STOPS];
+        let mut c0 = [[0.0f32; 4]; MAX_FAST_STOPS];
+        let mut dc = [[0.0f32; 4]; MAX_FAST_STOPS];
+        from[0] = 0.0;
+        from[1] = 0.5;
+        scale[0] = 2.0;
+        scale[1] = 2.0;
+        c0[0] = [0.1, 0.2, 0.3, 1.0];
+        c0[1] = [0.6, 0.4, 0.2, 1.0];
+        dc[0] = [0.5, 0.2, -0.1, 0.0];
+        dc[1] = [-0.2, 0.3, 0.5, 0.0];
+        let paints = [
+            FastPaint::Linear2 {
+                a: 0.031_253_7,
+                b: -0.017_891_3,
+                c: 0.123_456_7,
+                c0: [0.2, 0.4, 0.6, 0.8],
+                dc: [0.5, -0.1, 0.2, 0.2],
+                straight: true,
+                opaque: false,
+            },
+            FastPaint::LinearN {
+                a: 0.031_253_7,
+                b: -0.017_891_3,
+                c: 0.123_456_7,
+                count: 2,
+                from,
+                scale,
+                c0,
+                dc,
+                first: c0[0],
+                straight: false,
+                opaque: true,
+            },
+        ];
+        for paint in &paints {
+            let mut scalar = SmallCanvas::new(SMALL_BLOCKS);
+            let mut avx2 = SmallCanvas::new(SMALL_BLOCKS);
+            for r in 0..8 {
+                let y = f64::from(137 + r as i32) + 0.5;
+                small_shade_row_scalar(&mut scalar, r, 73, y, 0..SMALL_BLOCKS, &row_cov, paint);
+                // SAFETY: checked `kernel.level() == Level::Avx2` above.
+                unsafe {
+                    small_shade_row_avx2(&mut avx2, r, 73, y, 0..SMALL_BLOCKS, &row_cov, paint);
+                }
+            }
+            let mut out_s = vec![0u8; 8 * SMALL_MAX * 4];
+            let mut out_a = vec![0u8; 8 * SMALL_MAX * 4];
+            scalar.encode(
+                SMALL_MAX,
+                8,
+                Form::Srgb,
+                true,
+                &mut out_s.chunks_exact_mut(SMALL_MAX * 4),
+            );
+            avx2.encode(
+                SMALL_MAX,
+                8,
+                Form::Srgb,
+                true,
+                &mut out_a.chunks_exact_mut(SMALL_MAX * 4),
+            );
+            assert_eq!(out_s, out_a);
         }
     }
 }

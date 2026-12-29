@@ -328,126 +328,14 @@ impl Ramp {
         &self.parts[after.saturating_sub(1)]
     }
 
-    /// Computes the colours at `offsets` of the blocks of a tile that `covers` has some
-    /// of, in its first `rows` and `columns`. O(p + k log s) for their p pixels, s
-    /// stops, and k times that the offsets come to another part between two.
+    /// Evaluates `t` for one 8-pixel block in `form`, converting to `self.space`
+    /// if needed. O(k log s) for k stop transitions (at most 8) and s stops.
     #[inline(always)]
-    fn fill(
-        &self,
-        offsets: &impl Offsets,
-        [x, y]: Place,
-        covers: &Covers,
-        [rows, columns]: [usize; 2],
-        out: &mut Pixels,
-    ) {
-        let form = match self.interpolation {
-            Interpolation::LinearPremultiplied => Space::Linear,
-            _ => Space::Srgb,
-        };
-        const EIGHT: f64 = LANES as f64;
-        let left = f64::from(x) * EIGHT * COLUMNS as f64;
-        let top = f64::from(y) * ROWS as f64 + 0.5;
-        let mut part = &self.parts[0];
-        for r in 0..rows {
-            let y = top + r as f64;
-            for c in 0..columns {
-                let at = r * COLUMNS + c;
-                if covers[at] == [0; LANES] {
-                    continue;
-                }
-                let t = self.within(offsets.at(left + c as f64 * LANES as f64, y));
-                if !part.holds(&t) {
-                    part = self.at(t[0]);
-                }
-                let mut block = if part.holds(&t) {
-                    let share = lanes(|i| part.share(t[i]));
-                    Block::of(|c| lanes(|i| part.color[c] + part.change[c] * share[i]))
-                } else {
-                    self.parts(&t)
-                };
-                // From the interpolation's form.
-                if self.interpolation == Interpolation::SrgbStraight {
-                    let straight = block.0;
-                    let alpha = lanes(|i| fraction(straight[3][i]));
-                    block = Block::of(|c| {
-                        let color = lanes(|i| fraction(straight[c][i]) * alpha[i]);
-                        if c < 3 { color } else { alpha }
-                    });
-                }
-                if form != self.space {
-                    block = convert(block, form, self.space);
-                }
-                out[at] = block;
-            }
-        }
-    }
-
-    /// Computes and blends the colours of a non-repeating tile directly into
-    /// `onto` without an intermediate scratch tile. O(log s) per covered block.
-    #[inline(always)]
-    fn blend<O: Offsets>(
-        &self,
-        offsets: &O,
-        place: Place,
-        covers: &Covers,
-        opaque: bool,
-        onto: &mut Pixels,
-    ) {
-        let form = match self.interpolation {
-            Interpolation::LinearPremultiplied => Space::Linear,
-            _ => Space::Srgb,
-        };
-        let left = f64::from(place[0]) * f64::from(COLUMNS as i32 * LANES as i32);
-        let top = f64::from(place[1]) * ROWS as f64 + 0.5;
-        let mut part = &self.parts[0];
-        for r in 0..ROWS {
-            let y = top + r as f64;
-            for c in 0..COLUMNS {
-                let at = r * COLUMNS + c;
-                let bits = u64::from_ne_bytes(covers[at]);
-                if bits == 0 {
-                    continue;
-                }
-                let t = self.within(offsets.at(left + c as f64 * LANES as f64, y));
-                if !part.holds(&t) {
-                    part = self.at(t[0]);
-                }
-                let mut block = if part.holds(&t) {
-                    let share = lanes(|i| part.share(t[i]));
-                    Block::of(|ch| lanes(|i| part.color[ch] + part.change[ch] * share[i]))
-                } else {
-                    self.parts(&t)
-                };
-                if self.interpolation == Interpolation::SrgbStraight {
-                    let straight = block.0;
-                    let alpha = lanes(|i| fraction(straight[3][i]));
-                    block = Block::of(|ch| {
-                        let color = lanes(|i| fraction(straight[ch][i]) * alpha[i]);
-                        if ch < 3 { color } else { alpha }
-                    });
-                }
-                if form != self.space {
-                    block = convert(block, form, self.space);
-                }
-                if bits == u64::MAX && opaque {
-                    onto[at] = block;
-                } else {
-                    onto[at].cover(&block, &covers[at]);
-                }
-            }
-        }
-    }
-
-    /// Evaluates one 8-pixel block at offsets `t` into premultiplied colours in
-    /// `self.space`. O(k log s) for k stop transitions (at most 8) and s stops.
-    #[inline(always)]
-    fn block_at(&self, t: [f64; LANES]) -> Block {
-        let form = match self.interpolation {
-            Interpolation::LinearPremultiplied => Space::Linear,
-            _ => Space::Srgb,
-        };
+    fn eval_block<'a>(&'a self, t: [f64; LANES], form: Space, part: &mut &'a Part) -> Block {
         let t = self.within(t);
-        let part = self.at(t[0]);
+        if !part.holds(&t) {
+            *part = self.at(t[0]);
+        }
         let mut block = if part.holds(&t) {
             let share = lanes(|i| part.share(t[i]));
             Block::of(|c| lanes(|i| part.color[c] + part.change[c] * share[i]))
@@ -466,6 +354,87 @@ impl Ramp {
             block = convert(block, form, self.space);
         }
         block
+    }
+
+    /// Evaluates the covered blocks in the first `rows × columns` of a tile at
+    /// `place`, passing each `(index, block)` to `emit`. O(p + k log s) for
+    /// their p pixels, s stops, and k stop-part transitions.
+    #[inline(always)]
+    fn eval_tile(
+        &self,
+        offsets: &impl Offsets,
+        [x, y]: Place,
+        covers: &Covers,
+        [rows, columns]: [usize; 2],
+        mut emit: impl FnMut(usize, Block),
+    ) {
+        let form = match self.interpolation {
+            Interpolation::LinearPremultiplied => Space::Linear,
+            _ => Space::Srgb,
+        };
+        let left = f64::from(x) * (COLUMNS * LANES) as f64;
+        let top = f64::from(y) * ROWS as f64 + 0.5;
+        let mut part = &self.parts[0];
+        for r in 0..rows {
+            let y = top + r as f64;
+            for c in 0..columns {
+                let at = r * COLUMNS + c;
+                if u64::from_ne_bytes(covers[at]) == 0 {
+                    continue;
+                }
+                let t = offsets.at(left + c as f64 * LANES as f64, y);
+                emit(at, self.eval_block(t, form, &mut part));
+            }
+        }
+    }
+
+    /// Computes the colours at `offsets` of the blocks of a tile that `covers` has some
+    /// of, in its first `rows` and `columns`. O(p + k log s) for their p pixels, s
+    /// stops, and k times that the offsets come to another part between two.
+    #[inline(always)]
+    fn fill(
+        &self,
+        offsets: &impl Offsets,
+        place: Place,
+        covers: &Covers,
+        dims: [usize; 2],
+        out: &mut Pixels,
+    ) {
+        self.eval_tile(offsets, place, covers, dims, |at, block| out[at] = block);
+    }
+
+    /// Computes and blends the colours of a non-repeating tile directly into
+    /// `onto` without an intermediate scratch tile. O(p + k log s) for their p
+    /// pixels, s stops, and k stop-part transitions.
+    #[inline(always)]
+    fn blend<O: Offsets>(
+        &self,
+        offsets: &O,
+        place: Place,
+        covers: &Covers,
+        opaque: bool,
+        onto: &mut Pixels,
+    ) {
+        self.eval_tile(offsets, place, covers, [ROWS, COLUMNS], |at, block| {
+            let bits = u64::from_ne_bytes(covers[at]);
+            if bits == u64::MAX && opaque {
+                onto[at] = block;
+            } else {
+                onto[at].cover(&block, &covers[at]);
+            }
+        });
+    }
+
+    /// Evaluates one 8-pixel block at offsets `t` into premultiplied colours in
+    /// `self.space`. O(k log s) for k stop transitions (at most 8) and s stops.
+    #[inline(always)]
+    fn block_at(&self, t: [f64; LANES]) -> Block {
+        let form = match self.interpolation {
+            Interpolation::LinearPremultiplied => Space::Linear,
+            _ => Space::Srgb,
+        };
+        let mut part = self.at(t[0]);
+        self.eval_block(t, form, &mut part)
     }
 
     /// The colours in the interpolation's form at the offsets `t` that don't all lie
@@ -643,26 +612,12 @@ impl Brush<'static> for StreamShade<'_, '_> {
 
     #[inline(always)]
     fn pixels(&mut self, place: Place, covers: &Covers, onto: &mut Pixels) {
-        if self.gradient.blend_inline(place, covers, onto) {
-            return;
-        }
-        self.gradient.paint_inline(place, covers, self.colors);
-        tiles::cover(onto, self.colors, covers);
+        self.gradient.shade_pixels(place, covers, onto, self.colors);
     }
 
     #[inline(always)]
     fn pixels_over_clear(&mut self, place: Place, covers: &Covers, onto: &mut Pixels) {
-        self.gradient.paint_inline(place, covers, onto);
-        for (dst, cover) in onto.iter_mut().zip(covers) {
-            let bits = u64::from_ne_bytes(*cover);
-            if bits == 0 {
-                *dst = super::pixels::CLEAR;
-            } else if bits != u64::MAX {
-                let w = weights(cover);
-                let from = &dst.0;
-                *dst = Block::of(|c| lanes(|i| from[c][i] * w[i]));
-            }
-        }
+        self.gradient.shade_pixels_over_clear(place, covers, onto);
     }
 }
 
@@ -692,26 +647,12 @@ impl<'a> Brush<'a> for Shade<'a, '_> {
 
     #[inline(always)]
     fn pixels(&mut self, place: Place, covers: &Covers, onto: &mut Pixels) {
-        if self.gradient.blend_inline(place, covers, onto) {
-            return;
-        }
-        self.gradient.paint_inline(place, covers, self.colors);
-        tiles::cover(onto, self.colors, covers);
+        self.gradient.shade_pixels(place, covers, onto, self.colors);
     }
 
     #[inline(always)]
     fn pixels_over_clear(&mut self, place: Place, covers: &Covers, onto: &mut Pixels) {
-        self.gradient.paint_inline(place, covers, onto);
-        for (dst, cover) in onto.iter_mut().zip(covers) {
-            let bits = u64::from_ne_bytes(*cover);
-            if bits == 0 {
-                *dst = super::pixels::CLEAR;
-            } else if bits != u64::MAX {
-                let w = weights(cover);
-                let from = &dst.0;
-                *dst = Block::of(|c| lanes(|i| from[c][i] * w[i]));
-            }
-        }
+        self.gradient.shade_pixels_over_clear(place, covers, onto);
     }
 }
 
@@ -794,40 +735,42 @@ impl Gradient {
         self.ramp.work() + if sweeps { 3 } else { 1 }
     }
 
+    /// Shades and blends a covered tile into `onto`, reusing `colors` only
+    /// when a repeating gradient cannot blend inline. O(p + k log s).
+    #[inline(always)]
+    fn shade_pixels(&self, place: Place, covers: &Covers, onto: &mut Pixels, colors: &mut Pixels) {
+        if self.blend_inline(place, covers, onto) {
+            return;
+        }
+        self.paint_inline(place, covers, colors);
+        tiles::cover(onto, colors, covers);
+    }
+
+    /// Shades a covered tile over a previously clear destination. O(p + k log s).
+    #[inline(always)]
+    fn shade_pixels_over_clear(&self, place: Place, covers: &Covers, onto: &mut Pixels) {
+        self.paint_inline(place, covers, onto);
+        for (dst, cover) in onto.iter_mut().zip(covers) {
+            let bits = u64::from_ne_bytes(*cover);
+            if bits == 0 {
+                *dst = super::pixels::CLEAR;
+            } else if bits != u64::MAX {
+                let w = weights(cover);
+                let from = &dst.0;
+                *dst = Block::of(|c| lanes(|i| from[c][i] * w[i]));
+            }
+        }
+    }
+
     /// O(s) for the s stops.
     fn build(offset: Offset, ramp: Ramp) -> Gradient {
         let clear = |part: &Part| part.color[3] < 1.0 || part.change[3] != 0.0;
         let some = matches!(offset, Offset::Radial(_));
         let opaque = !some && !ramp.parts.iter().any(clear);
-        let mut fast_ramp = false;
-        let mut fast_max_scale = 0.0_f64;
-        let mut fast_max_off = 0.0_f64;
-        if ramp.extend == Extend::Pad
-            && matches!(
-                (ramp.interpolation, ramp.space),
-                (Interpolation::SrgbPremultiplied, Space::Srgb)
-                    | (Interpolation::SrgbStraight, Space::Srgb)
-            )
-            && ramp.parts.len() >= 3
-            && ramp.parts.len() - 2 <= MAX_FAST_STOPS
-        {
-            let mid = &ramp.parts[1..ramp.parts.len() - 1];
-            let mut ok = true;
-            for p in mid {
-                let span = p.to - p.from;
-                if !(span >= 1e-3
-                    && p.from.abs() <= 1e3
-                    && p.to.abs() <= 1e3
-                    && p.scale.is_finite())
-                {
-                    ok = false;
-                    break;
-                }
-                fast_max_scale = fast_max_scale.max(p.scale.abs());
-                fast_max_off = fast_max_off.max(p.from.abs()).max(p.to.abs());
-            }
-            fast_ramp = ok && fast_max_scale > 0.0;
-        }
+        let (fast_ramp, fast_max_scale, fast_max_off) = match fast_ramp_info(&ramp, false) {
+            Some((_, max_scale, max_off)) => (max_scale > 0.0, max_scale, max_off),
+            None => (false, 0.0, 0.0),
+        };
         Gradient {
             offset,
             ramp,
@@ -849,32 +792,75 @@ impl Gradient {
         let max_y = f64::from(y0.unsigned_abs().max(y1.unsigned_abs())) + 1.0;
         match &self.offset {
             Offset::Linear(line) => {
-                let mag = line.a.abs() * max_x
-                    + line.b.abs() * max_y
-                    + line.c.abs()
-                    + self.fast_max_off
-                    + 1.0;
-                mag.is_finite() && mag * self.fast_max_scale <= 250.0
+                linear_well_conditioned(line, max_x, max_y, self.fast_max_off, self.fast_max_scale)
             }
             Offset::Nested(n) => {
-                if !(n.square >= 0.0 && n.least[0] >= 0.0 && n.least[1] >= 0.0) {
-                    return false;
+                nested_well_conditioned(n, max_x, max_y, self.fast_max_off, self.fast_max_scale)
+            }
+            _ => false,
+        }
+    }
+
+    /// Evaluates a fast `f32` linear or nested-radial tile over `rows × cols`,
+    /// invoking `emit(at, block)` for each block where `covered(at)` holds.
+    /// O(r × c) fast path, O(log s) at stop crossings.
+    #[inline(always)]
+    fn eval_fast_tile_f32(
+        &self,
+        x0: i32,
+        y0: i32,
+        rows: usize,
+        cols: usize,
+        mut covered: impl FnMut(usize) -> bool,
+        mut emit: impl FnMut(usize, Block),
+    ) -> bool {
+        const CENTERS_F32: [f32; LANES] = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5];
+        let mut part = &self.ramp.parts[0];
+        match &self.offset {
+            Offset::Linear(line) => {
+                let (a, b, c) = (line.a as f32, line.b as f32, line.c as f32);
+                let x_term = a * x0 as f32 + c;
+                for r in 0..rows {
+                    let yf = (y0 + r as i32) as f32 + 0.5;
+                    let row_base = x_term + b * yf;
+                    for col in 0..cols {
+                        let at = r * COLUMNS + col;
+                        if !covered(at) {
+                            continue;
+                        }
+                        let base = row_base + a * (col * LANES) as f32;
+                        let t = lanes(|i| base + a * CENTERS_F32[i]);
+                        emit(at, self.eval_cached_f32(t, &mut part));
+                    }
                 }
-                let c_max = n.center[0].abs() + n.center[1].abs() * max_y;
-                let u_max = max_x + c_max + 1.0;
-                let dy_max = max_y + n.least[2].abs() + 1.0;
-                let d_max = n.square * u_max * u_max + n.least[0] + n.least[1] * dy_max * dy_max;
-                let m_max = n.middle[0].abs() + n.middle[1].abs() * max_y;
-                let mag = m_max
-                    + n.slope.abs() * u_max
-                    + n.factor.abs() * d_max.sqrt()
-                    + self.fast_max_off
-                    + 1.0;
-                u_max <= 1e4
-                    && c_max <= 1e4
-                    && d_max <= 1e10
-                    && mag.is_finite()
-                    && mag * self.fast_max_scale <= 250.0
+                true
+            }
+            Offset::Nested(n) => {
+                let (c0, c1) = (n.center[0] as f32, n.center[1] as f32);
+                let (m0, m1) = (n.middle[0] as f32, n.middle[1] as f32);
+                let (slope, factor, square) = (n.slope as f32, n.factor as f32, n.square as f32);
+                let (l0, l1, l2) = (n.least[0] as f32, n.least[1] as f32, n.least[2] as f32);
+                for r in 0..rows {
+                    let yf = (y0 + r as i32) as f32 + 0.5;
+                    let cx = c0 + c1 * yf;
+                    let middle = m0 + m1 * yf;
+                    let dy = yf - l2;
+                    let least = l0 + l1 * (dy * dy);
+                    for col in 0..cols {
+                        let at = r * COLUMNS + col;
+                        if !covered(at) {
+                            continue;
+                        }
+                        let left_u = (x0 + (col * LANES) as i32) as f32 - cx;
+                        let t = lanes(|i| {
+                            let u = left_u + CENTERS_F32[i];
+                            let root = (square * (u * u) + least).sqrt();
+                            middle + slope * u + factor * root
+                        });
+                        emit(at, self.eval_cached_f32(t, &mut part));
+                    }
+                }
+                true
             }
             _ => false,
         }
@@ -952,69 +938,21 @@ impl Gradient {
             }
             return true;
         }
-        const CENTERS_F32: [f32; LANES] = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5];
-        let mut part = &self.ramp.parts[0];
         let opaque = self.opaque;
-        match &self.offset {
-            Offset::Linear(line) => {
-                let (a, b, c) = (line.a as f32, line.b as f32, line.c as f32);
-                let x_term = a * x0 as f32 + c;
-                for r in 0..ROWS {
-                    let yf = (y0 + r as i32) as f32 + 0.5;
-                    let row_base = x_term + b * yf;
-                    for col in 0..COLUMNS {
-                        let at = r * COLUMNS + col;
-                        let bits = u64::from_ne_bytes(covers[at]);
-                        if bits == 0 {
-                            continue;
-                        }
-                        let base = row_base + a * (col * LANES) as f32;
-                        let t = lanes(|i| base + a * CENTERS_F32[i]);
-                        let color = self.eval_cached_f32(t, &mut part);
-                        if bits == u64::MAX && opaque {
-                            onto[at] = color;
-                        } else {
-                            onto[at].cover(&color, &covers[at]);
-                        }
-                    }
+        self.eval_fast_tile_f32(
+            x0,
+            y0,
+            ROWS,
+            COLUMNS,
+            |at| u64::from_ne_bytes(covers[at]) != 0,
+            |at, color| {
+                if u64::from_ne_bytes(covers[at]) == u64::MAX && opaque {
+                    onto[at] = color;
+                } else {
+                    onto[at].cover(&color, &covers[at]);
                 }
-                true
-            }
-            Offset::Nested(n) => {
-                let (c0, c1) = (n.center[0] as f32, n.center[1] as f32);
-                let (m0, m1) = (n.middle[0] as f32, n.middle[1] as f32);
-                let (slope, factor, square) = (n.slope as f32, n.factor as f32, n.square as f32);
-                let (l0, l1, l2) = (n.least[0] as f32, n.least[1] as f32, n.least[2] as f32);
-                for r in 0..ROWS {
-                    let yf = (y0 + r as i32) as f32 + 0.5;
-                    let cx = c0 + c1 * yf;
-                    let middle = m0 + m1 * yf;
-                    let dy = yf - l2;
-                    let least = l0 + l1 * (dy * dy);
-                    for col in 0..COLUMNS {
-                        let at = r * COLUMNS + col;
-                        let bits = u64::from_ne_bytes(covers[at]);
-                        if bits == 0 {
-                            continue;
-                        }
-                        let left_u = (x0 + (col * LANES) as i32) as f32 - cx;
-                        let t = lanes(|i| {
-                            let u = left_u + CENTERS_F32[i];
-                            let root = (square * (u * u) + least).sqrt();
-                            middle + slope * u + factor * root
-                        });
-                        let color = self.eval_cached_f32(t, &mut part);
-                        if bits == u64::MAX && opaque {
-                            onto[at] = color;
-                        } else {
-                            onto[at].cover(&color, &covers[at]);
-                        }
-                    }
-                }
-                true
-            }
-            _ => false,
-        }
+            },
+        )
     }
 
     /// Whether every pixel is opaque. O(1).
@@ -1056,55 +994,15 @@ impl Gradient {
         let x1 = x0.saturating_add((COLUMNS * LANES) as i32);
         let y1 = y0.saturating_add(ROWS as i32);
         if self.can_fast_f32(x0, y0, x1, y1) {
-            const CENTERS_F32: [f32; LANES] = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5];
-            let mut part = &ramp.parts[0];
-            match offset {
-                Offset::Linear(line) => {
-                    let (a, b, c) = (line.a as f32, line.b as f32, line.c as f32);
-                    let x_term = a * x0 as f32 + c;
-                    for r in 0..own[0] {
-                        let yf = (y0 + r as i32) as f32 + 0.5;
-                        let row_base = x_term + b * yf;
-                        for col in 0..own[1] {
-                            let at = r * COLUMNS + col;
-                            if local[at] == [0; LANES] {
-                                continue;
-                            }
-                            let base = row_base + a * (col * LANES) as f32;
-                            let t = lanes(|i| base + a * CENTERS_F32[i]);
-                            out[at] = self.eval_cached_f32(t, &mut part);
-                        }
-                    }
-                }
-                Offset::Nested(n) => {
-                    let (c0, c1) = (n.center[0] as f32, n.center[1] as f32);
-                    let (m0, m1) = (n.middle[0] as f32, n.middle[1] as f32);
-                    let (slope, factor, square) =
-                        (n.slope as f32, n.factor as f32, n.square as f32);
-                    let (l0, l1, l2) = (n.least[0] as f32, n.least[1] as f32, n.least[2] as f32);
-                    for r in 0..own[0] {
-                        let yf = (y0 + r as i32) as f32 + 0.5;
-                        let cx = c0 + c1 * yf;
-                        let middle = m0 + m1 * yf;
-                        let dy = yf - l2;
-                        let least = l0 + l1 * (dy * dy);
-                        for col in 0..own[1] {
-                            let at = r * COLUMNS + col;
-                            if local[at] == [0; LANES] {
-                                continue;
-                            }
-                            let left_u = (x0 + (col * LANES) as i32) as f32 - cx;
-                            let t = lanes(|i| {
-                                let u = left_u + CENTERS_F32[i];
-                                let root = (square * (u * u) + least).sqrt();
-                                middle + slope * u + factor * root
-                            });
-                            out[at] = self.eval_cached_f32(t, &mut part);
-                        }
-                    }
-                }
-                _ => unreachable!("can_fast_f32 only accepts Linear and Nested"),
-            }
+            let ok = self.eval_fast_tile_f32(
+                x0,
+                y0,
+                own[0],
+                own[1],
+                |at| local[at] != [0; LANES],
+                |at, color| out[at] = color,
+            );
+            debug_assert!(ok, "can_fast_f32 only accepts Linear and Nested");
         } else {
             match offset {
                 Offset::Linear(line) => ramp.fill(line, place, &local, own, out),
@@ -1142,75 +1040,23 @@ impl Gradient {
     /// same colour space, bounded linear or nested-radial coefficients);
     /// otherwise returns [`FastPaint::General`]. O(s) for s stops.
     pub(super) fn fast_paint(&self, bounds: super::Bounds) -> FastPaint<'_> {
-        let ramp = &self.ramp;
-        if ramp.extend != Extend::Pad {
+        // Non-nested radial gradients leave pixels outside the cone transparent.
+        if matches!(self.offset, Offset::Radial(_)) {
             return FastPaint::General(self);
         }
-        let straight = match (ramp.interpolation, ramp.space) {
-            (Interpolation::LinearPremultiplied, Space::Linear)
-            | (Interpolation::SrgbPremultiplied, Space::Srgb) => false,
-            (Interpolation::SrgbStraight, Space::Srgb) => true,
-            _ => return FastPaint::General(self),
+        let ramp = &self.ramp;
+        let Some((straight, max_scale, max_abs_off)) = fast_ramp_info(ramp, true) else {
+            return FastPaint::General(self);
         };
-        // `parts` has `[before, seg_0, ..., seg_{n-1}, after]`.
-        if ramp.parts.len() < 3 {
-            let mut color = ramp.parts[0].color;
-            if straight {
-                let a = fraction(color[3]);
-                color = [
-                    fraction(color[0]) * a,
-                    fraction(color[1]) * a,
-                    fraction(color[2]) * a,
-                    a,
-                ];
-            }
-            return FastPaint::Solid {
-                color,
-                opaque: color[3] >= 1.0,
-            };
+        if ramp.parts.len() < 3 || max_scale == 0.0 {
+            return solid_premul(ramp.parts[0].color, straight);
         }
         let mid = &ramp.parts[1..ramp.parts.len() - 1];
-        if mid.len() > MAX_FAST_STOPS {
-            return FastPaint::General(self);
-        }
-        let mut max_scale = 0.0_f64;
-        let mut max_abs_off = 0.0_f64;
-        for part in mid {
-            let span = part.to - part.from;
-            if !(span >= 1e-3 && part.from.abs() <= 1e3 && part.to.abs() <= 1e3) {
-                return FastPaint::General(self);
-            }
-            let s = part.scale.abs();
-            if !s.is_finite() {
-                return FastPaint::General(self);
-            }
-            max_scale = max_scale.max(s);
-            max_abs_off = max_abs_off.max(part.from.abs()).max(part.to.abs());
-        }
-        if max_scale == 0.0 {
-            let mut color = ramp.parts[0].color;
-            if straight {
-                let a = fraction(color[3]);
-                color = [
-                    fraction(color[0]) * a,
-                    fraction(color[1]) * a,
-                    fraction(color[2]) * a,
-                    a,
-                ];
-            }
-            return FastPaint::Solid {
-                color,
-                opaque: color[3] >= 1.0,
-            };
-        }
-
         let max_x = f64::from(bounds.x0.unsigned_abs().max(bounds.x1.unsigned_abs())) + 1.0;
         let max_y = f64::from(bounds.y0.unsigned_abs().max(bounds.y1.unsigned_abs())) + 1.0;
         match &self.offset {
             Offset::Linear(line) => {
-                let mag =
-                    line.a.abs() * max_x + line.b.abs() * max_y + line.c.abs() + max_abs_off + 1.0;
-                if !(mag.is_finite() && mag * max_scale <= 250.0) {
+                if !linear_well_conditioned(line, max_x, max_y, max_abs_off, max_scale) {
                     return FastPaint::General(self);
                 }
                 if mid.len() == 1 {
@@ -1225,21 +1071,12 @@ impl Gradient {
                         opaque: self.opaque,
                     };
                 }
-                let mut from = [0.0f32; MAX_FAST_STOPS];
-                let mut scale = [0.0f32; MAX_FAST_STOPS];
-                let mut c0 = [[0.0f32; 4]; MAX_FAST_STOPS];
-                let mut dc = [[0.0f32; 4]; MAX_FAST_STOPS];
-                for (i, p) in mid.iter().enumerate() {
-                    from[i] = p.from as f32;
-                    scale[i] = p.scale as f32;
-                    c0[i] = p.color;
-                    dc[i] = p.change;
-                }
+                let (count, from, scale, c0, dc) = pack_fast_stops(mid);
                 FastPaint::LinearN {
                     a: line.a as f32,
                     b: line.b as f32,
                     c: line.c as f32,
-                    count: mid.len(),
+                    count,
                     from,
                     scale,
                     c0,
@@ -1250,36 +1087,7 @@ impl Gradient {
                 }
             }
             Offset::Nested(n) => {
-                if !(n.square >= 0.0
-                    && n.least[0] >= 0.0
-                    && n.least[1] >= 0.0
-                    && n.center[0].is_finite()
-                    && n.center[1].is_finite()
-                    && n.middle[0].is_finite()
-                    && n.middle[1].is_finite()
-                    && n.slope.is_finite()
-                    && n.factor.is_finite()
-                    && n.square.is_finite()
-                    && n.least.iter().all(|v| v.is_finite()))
-                {
-                    return FastPaint::General(self);
-                }
-                let c_max = n.center[0].abs() + n.center[1].abs() * max_y;
-                let u_max = max_x + c_max + 1.0;
-                let dy_max = max_y + n.least[2].abs() + 1.0;
-                let d_max = n.square * u_max * u_max + n.least[0] + n.least[1] * dy_max * dy_max;
-                let m_max = n.middle[0].abs() + n.middle[1].abs() * max_y;
-                let mag = m_max
-                    + n.slope.abs() * u_max
-                    + n.factor.abs() * d_max.sqrt()
-                    + max_abs_off
-                    + 1.0;
-                if !(u_max <= 1e4
-                    && c_max <= 1e4
-                    && d_max <= 1e10
-                    && mag.is_finite()
-                    && mag * max_scale <= 250.0)
-                {
+                if !nested_well_conditioned(n, max_x, max_y, max_abs_off, max_scale) {
                     return FastPaint::General(self);
                 }
                 let radial = FastNested {
@@ -1302,19 +1110,10 @@ impl Gradient {
                         opaque: self.opaque,
                     };
                 }
-                let mut from = [0.0f32; MAX_FAST_STOPS];
-                let mut scale = [0.0f32; MAX_FAST_STOPS];
-                let mut c0 = [[0.0f32; 4]; MAX_FAST_STOPS];
-                let mut dc = [[0.0f32; 4]; MAX_FAST_STOPS];
-                for (i, p) in mid.iter().enumerate() {
-                    from[i] = p.from as f32;
-                    scale[i] = p.scale as f32;
-                    c0[i] = p.color;
-                    dc[i] = p.change;
-                }
+                let (count, from, scale, c0, dc) = pack_fast_stops(mid);
                 FastPaint::RadialN {
                     radial,
-                    count: mid.len(),
+                    count,
                     from,
                     scale,
                     c0,
@@ -1341,6 +1140,132 @@ impl Gradient {
             out,
         });
     }
+}
+
+/// Checks whether `ramp` uses `Extend::Pad` and bounded stop spans suitable
+/// for direct `f32` evaluation, returning `(straight, max_scale, max_abs_off)`.
+/// O(s) for s stops.
+fn fast_ramp_info(ramp: &Ramp, allow_linear: bool) -> Option<(bool, f64, f64)> {
+    if ramp.extend != Extend::Pad {
+        return None;
+    }
+    let straight = match (ramp.interpolation, ramp.space) {
+        (Interpolation::LinearPremultiplied, Space::Linear) if allow_linear => false,
+        (Interpolation::SrgbPremultiplied, Space::Srgb) => false,
+        (Interpolation::SrgbStraight, Space::Srgb) => true,
+        _ => return None,
+    };
+    if ramp.parts.len() < 3 {
+        return Some((straight, 0.0, 0.0));
+    }
+    let mid = &ramp.parts[1..ramp.parts.len() - 1];
+    if mid.len() > MAX_FAST_STOPS {
+        return None;
+    }
+    let mut max_scale = 0.0_f64;
+    let mut max_abs_off = 0.0_f64;
+    for part in mid {
+        let span = part.to - part.from;
+        if !(span >= 1e-3
+            && part.from.abs() <= 1e3
+            && part.to.abs() <= 1e3
+            && part.scale.is_finite())
+        {
+            return None;
+        }
+        max_scale = max_scale.max(part.scale.abs());
+        max_abs_off = max_abs_off.max(part.from.abs()).max(part.to.abs());
+    }
+    Some((straight, max_scale, max_abs_off))
+}
+
+/// Premultiplies a uniform stop colour into [`FastPaint::Solid`]. O(1).
+fn solid_premul(mut color: [f32; 4], straight: bool) -> FastPaint<'static> {
+    if straight {
+        let a = fraction(color[3]);
+        color = [
+            fraction(color[0]) * a,
+            fraction(color[1]) * a,
+            fraction(color[2]) * a,
+            a,
+        ];
+    }
+    FastPaint::Solid {
+        color,
+        opaque: color[3] >= 1.0,
+    }
+}
+
+/// Whether a linear gradient stays well-conditioned in `f32` over `(max_x, max_y)`.
+/// O(1).
+#[inline(always)]
+fn linear_well_conditioned(
+    line: &Line,
+    max_x: f64,
+    max_y: f64,
+    max_off: f64,
+    max_scale: f64,
+) -> bool {
+    let mag = line.a.abs() * max_x + line.b.abs() * max_y + line.c.abs() + max_off + 1.0;
+    mag.is_finite() && mag * max_scale <= 250.0
+}
+
+/// Whether a nested radial gradient stays finite and well-conditioned in `f32`
+/// over `(max_x, max_y)`. O(1).
+#[inline(always)]
+fn nested_well_conditioned(
+    n: &Nested,
+    max_x: f64,
+    max_y: f64,
+    max_off: f64,
+    max_scale: f64,
+) -> bool {
+    if !(n.square >= 0.0
+        && n.least[0] >= 0.0
+        && n.least[1] >= 0.0
+        && n.center[0].is_finite()
+        && n.center[1].is_finite()
+        && n.middle[0].is_finite()
+        && n.middle[1].is_finite()
+        && n.slope.is_finite()
+        && n.factor.is_finite()
+        && n.square.is_finite()
+        && n.least.iter().all(|v| v.is_finite()))
+    {
+        return false;
+    }
+    let c_max = n.center[0].abs() + n.center[1].abs() * max_y;
+    let u_max = max_x + c_max + 1.0;
+    let dy_max = max_y + n.least[2].abs() + 1.0;
+    let d_max = n.square * u_max * u_max + n.least[0] + n.least[1] * dy_max * dy_max;
+    let m_max = n.middle[0].abs() + n.middle[1].abs() * max_y;
+    let mag = m_max + n.slope.abs() * u_max + n.factor.abs() * d_max.sqrt() + max_off + 1.0;
+    u_max <= 1e4 && c_max <= 1e4 && d_max <= 1e10 && mag.is_finite() && mag * max_scale <= 250.0
+}
+
+/// Packs up to [`MAX_FAST_STOPS`] middle ramp segments into fixed `f32` arrays.
+/// O(s) for s segments.
+#[allow(clippy::type_complexity)]
+fn pack_fast_stops(
+    mid: &[Part],
+) -> (
+    usize,
+    [f32; MAX_FAST_STOPS],
+    [f32; MAX_FAST_STOPS],
+    [[f32; 4]; MAX_FAST_STOPS],
+    [[f32; 4]; MAX_FAST_STOPS],
+) {
+    let mut from = [0.0f32; MAX_FAST_STOPS];
+    let mut scale = [0.0f32; MAX_FAST_STOPS];
+    let mut c0 = [[0.0f32; 4]; MAX_FAST_STOPS];
+    let mut dc = [[0.0f32; 4]; MAX_FAST_STOPS];
+    for (i, p) in mid.iter().enumerate() {
+        from[i] = p.from as f32;
+        scale[i] = p.scale as f32;
+        c0[i] = p.color;
+        dc[i] = p.change;
+    }
+    (mid.len(), from, scale, c0, dc)
 }
 
 /// What [`Gradient::paint`] does.

@@ -1853,7 +1853,15 @@ fn image(
     work: &mut Work,
 ) -> Result<Vec<u8>, Error> {
     let parts = [(area, [0; 2])];
-    let planned = Planned::new(ops, &parts, Space::Srgb, size, Some([drawn, 0]), work)?;
+    let planned = Planned::new(
+        ops,
+        &parts,
+        Space::Srgb,
+        size,
+        Some([drawn, 0]),
+        PlanLimits::DEFAULT,
+        work,
+    )?;
     let row = area.width as usize * 4;
     let (mut pixels, bytes) = (Vec::new(), row * area.height as usize);
     let images = &mut Images::default();
@@ -1884,7 +1892,15 @@ fn ops_draw_into_straight_images_within_the_pictures_budget() {
     // alive past what that size allows them.
     let mut work_10 = Work::new(10.0);
     let parts = [(area(2, 1), [0; 2])];
-    let planned = Planned::new(&ops, &parts, Space::Srgb, 10.0, Some([0; 2]), &mut work_10);
+    let planned = Planned::new(
+        &ops,
+        &parts,
+        Space::Srgb,
+        10.0,
+        Some([0; 2]),
+        PlanLimits::DEFAULT,
+        &mut work_10,
+    );
     assert_eq!(planned.unwrap().surfaces[0].0.uncounted, 100);
     let most = MEMORY + image_memory(10.0);
     let surface_fits = |width, drawn| {
@@ -2692,7 +2708,16 @@ fn a_picture_whose_filters_pass_the_memory_draws_in_parts() {
     let planned = |layers, drawn| {
         let (ops, parts) = (beside(8, layers), [(tall, [0; 2])]);
         let work = &mut Work::new(size);
-        Planned::new(&ops, &parts, Space::Srgb, size, drawn, work).map(|_| ())
+        Planned::new(
+            &ops,
+            &parts,
+            Space::Srgb,
+            size,
+            drawn,
+            PlanLimits::DEFAULT,
+            work,
+        )
+        .map(|_| ())
     };
     assert_eq!(planned(2, Some([0; 2])), Ok(()));
     assert_eq!(planned(60, None), Ok(()));
@@ -3227,4 +3252,234 @@ fn hostile_tile_windows_and_filter_streams_do_not_overflow_or_corrupt() {
         drawn_in(96, &dag_ops, area(96, 96), Space::Srgb),
         drawn_in(16, &dag_ops, area(96, 96), Space::Srgb),
     );
+}
+
+#[test]
+fn non_nested_radial_uniform_stops_keep_outside_transparent() {
+    let target = area(32, 32);
+    for stops in [
+        vec![Stop {
+            offset: 0.0,
+            color: [1.0, 0.2, 0.1, 1.0],
+        }],
+        vec![
+            Stop {
+                offset: 0.0,
+                color: [1.0, 0.2, 0.1, 1.0],
+            },
+            Stop {
+                offset: 1.0,
+                color: [1.0, 0.2, 0.1, 1.0],
+            },
+        ],
+    ] {
+        let radial = Paint::Radial(Radial {
+            c0: [4.0, 16.0],
+            r0: 4.0,
+            c1: [24.0, 16.0],
+            r1: 4.0,
+            line: ColorLine {
+                stops,
+                extend: Extend::Pad,
+                interpolation: Interpolation::SrgbPremultiplied,
+            },
+            transform: IDENTITY,
+        });
+        let ops = [Op::Fill {
+            shape: Some(rectangle(0.0, 0.0, 32.0, 32.0)),
+            paint: radial.clone(),
+        }];
+        let expected = execute(&ops, target, Space::Srgb, 32.0).unwrap();
+        // Corner pixel (0, 0) lies outside the parallel-radius cone.
+        assert_eq!(&expected.pixels[0..4], &[0, 0, 0, 0]);
+        // Streamed small canvas must match Plan/Tiles bit-for-bit.
+        let mut stream = Stream::new(target, Space::Srgb, 32.0, Images::default());
+        stream
+            .fill(
+                Some(&rectangle(0.0, 0.0, 32.0, 32.0)),
+                &radial,
+                &mut Work::new(32.0),
+            )
+            .unwrap();
+        let streamed = stream.finish(Form::Srgb);
+        assert_eq!(streamed, expected);
+    }
+}
+
+#[test]
+fn stream_enforces_max_depth_across_streamed_and_buffered_ops() {
+    let target = area(16, 16);
+    let buffered_push = [Op::Push(Group::new(Mode::SourceOver)), Op::Pop];
+    let nested_two = [
+        Op::Push(Group::new(Mode::SourceOver)),
+        Op::Push(Group::new(Mode::SourceOver)),
+        Op::Pop,
+        Op::Pop,
+    ];
+
+    // 64 streamed groups open: buffered Op::Push must fail with Error::Depth.
+    let mut stream = Stream::new(target, Space::Srgb, 16.0, Images::default());
+    let mut work = Work::new(16.0);
+    for _ in 0..MAX_DEPTH {
+        stream
+            .push_group(1.0, Mode::SourceOver, None, None, &mut work)
+            .unwrap();
+    }
+    assert_eq!(
+        stream.push_group(1.0, Mode::SourceOver, None, None, &mut work),
+        Err(Error::Depth)
+    );
+    assert_eq!(
+        stream.flush_ops(&buffered_push, &mut work),
+        Err(Error::Depth)
+    );
+
+    // 63 streamed groups open: 1 buffered push succeeds, 2 nested fail.
+    stream.pop_group(None, &mut work).unwrap();
+    assert_eq!(stream.flush_ops(&buffered_push, &mut work), Ok(()));
+    assert_eq!(stream.flush_ops(&nested_two, &mut work), Err(Error::Depth));
+
+    // Masked group at depth 64: push inside mask fails with Error::Depth.
+    let mask = Some((MaskKind::Alpha, buffered_push.to_vec()));
+    stream
+        .push_group(1.0, Mode::SourceOver, None, mask, &mut work)
+        .unwrap();
+    stream
+        .fill(None, &Paint::Solid([1.0; 4]), &mut work)
+        .unwrap();
+    assert_eq!(
+        stream.pop_group(Some([0.0, 0.0, 16.0, 16.0]), &mut work),
+        Err(Error::Depth)
+    );
+}
+
+#[test]
+fn stream_finish_sub_handles_empty_rect_with_positive_origin() {
+    let win = Raster {
+        x: 10,
+        y: 20,
+        width: 16,
+        height: 16,
+    };
+    let stream = Stream::new(win, Space::Linear, 16.0, Images::default());
+    let empty = Raster {
+        x: 0,
+        y: 0,
+        width: 4,
+        height: 4,
+    };
+    let pic = stream.finish_sub(empty, Form::Linear, None);
+    assert_eq!(pic.width, 0);
+    assert_eq!(pic.height, 0);
+    assert!(pic.pixels.is_empty());
+}
+
+#[test]
+fn stream_reuses_drawn_pattern_image_across_fills() {
+    let tile_area = area(128, 128);
+    let tile_ops = vec![
+        Op::Fill {
+            shape: None,
+            paint: Paint::Solid([0.8, 0.2, 0.1, 1.0]),
+        },
+        Op::Fill {
+            shape: Some(rectangle(2.0, 2.0, 126.0, 126.0)),
+            paint: Paint::Solid([0.1, 0.6, 0.9, 1.0]),
+        },
+        Op::Fill {
+            shape: Some(rectangle(6.0, 6.0, 120.0, 120.0)),
+            paint: Paint::Solid([0.2, 0.9, 0.3, 1.0]),
+        },
+    ];
+    let pattern = Arc::new(Image::drawn(
+        128,
+        128,
+        vec![Drawing {
+            ops: tile_ops,
+            parts: vec![(tile_area, [0, 0])],
+        }],
+    ));
+    let paint = Paint::Image(ImagePaint {
+        image: pattern,
+        transform: IDENTITY,
+        extend: Extend::Repeat,
+    });
+    let target = area(32, 32);
+    let first_shape = rectangle(0.0, 0.0, 4.0, 4.0);
+    let one_ops = [Op::Fill {
+        shape: Some(first_shape.clone()),
+        paint: paint.clone(),
+    }];
+    let one_prepared = prepare(&one_ops, target, Space::Srgb, 32.0, Work::new(32.0)).unwrap();
+    let one_work = one_prepared.work.spent;
+    // Repeating the same pattern across 8 fills must render the drawn image once.
+    let mut stream = Stream::new(target, Space::Srgb, 32.0, Images::default());
+    let mut work = Work {
+        spent: 0,
+        limit: one_work * 2,
+    };
+    let mut ops = Vec::new();
+    for i in 0..8 {
+        let x = (i * 4) as f64;
+        let shape = rectangle(x, 0.0, x + 4.0, 4.0);
+        stream.fill(Some(&shape), &paint, &mut work).unwrap();
+        ops.push(Op::Fill {
+            shape: Some(shape),
+            paint: paint.clone(),
+        });
+    }
+    assert!(
+        work.spent < 2 * one_work,
+        "spent {} vs 2 * {}",
+        work.spent,
+        one_work
+    );
+    let streamed = stream.finish(Form::Srgb);
+    let expected = execute(&ops, target, Space::Srgb, 32.0).unwrap();
+    assert_eq!(streamed, expected);
+}
+
+#[test]
+fn stream_fill_matches_plan_work_for_shaped_fills() {
+    let target = area(32, 32);
+    let shape = rectangle(4.0, 4.0, 28.0, 28.0);
+    let paints = [
+        Paint::Solid([0.3, 0.5, 0.7, 0.8]),
+        Paint::Linear(Linear::two_point(
+            [0.0, 0.0],
+            [32.0, 32.0],
+            ColorLine {
+                stops: vec![
+                    Stop {
+                        offset: 0.0,
+                        color: [1.0, 0.0, 0.0, 1.0],
+                    },
+                    Stop {
+                        offset: 1.0,
+                        color: [0.0, 0.0, 1.0, 1.0],
+                    },
+                ],
+                extend: Extend::Pad,
+                interpolation: Interpolation::SrgbPremultiplied,
+            },
+            IDENTITY,
+        )),
+    ];
+    for paint in paints {
+        let ops = [Op::Fill {
+            shape: Some(shape.clone()),
+            paint: paint.clone(),
+        }];
+        let mut plan_work = Work::new(32.0);
+        let surface = Surface::new(&ops, target, Space::Srgb, 32.0);
+        Plan::new(&ops, &surface, Bounds::of(target), 0, &mut plan_work).unwrap();
+        // `Stream::fill` includes `plan::reading(&ops)` and excludes the surface's own pixels.
+        let expected_fill_work =
+            plan::reading(&ops) + plan_work.spent - pixels::worked(&Bounds::of(target));
+
+        let mut stream = Stream::new(target, Space::Srgb, 32.0, Images::default());
+        let mut stream_work = Work::new(32.0);
+        stream.fill(Some(&shape), &paint, &mut stream_work).unwrap();
+        assert_eq!(stream_work.spent, expected_fill_work);
+    }
 }

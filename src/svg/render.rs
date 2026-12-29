@@ -333,6 +333,11 @@ pub(super) fn draw<T>(
     )
 }
 
+/// Runs [`draw`] starting from an initial image-pixel cap `most`, attempt
+/// count `attempts`, and prior failed compilation work `failed`, shrinking
+/// oversized drawn images up to `SCALES.len()` times while total work fits.
+/// O(as for [`compile`] and [`paint::prepare`], at most `SCALES.len()` times,
+/// plus `draw`).
 #[allow(clippy::too_many_arguments)]
 fn draw_from<T>(
     document: &SvgDocument,
@@ -1277,26 +1282,7 @@ impl<'a> Compiler<'a> {
                 );
                 let some = res.map_err(|_| Error::Limit("compiled size"))?;
                 if some {
-                    let shape = self.tracer.shape_ref();
-                    let bytes = shape.bytes();
-                    let pieces = shape.size() as u64;
-                    let bounds = shape.reach().map(f64::from);
-                    let charge_res = self
-                        .charge(bytes)
-                        .and_then(|()| self.spend(work.saturating_add(pieces)))
-                        .and_then(|()| self.charge(size_of::<Op>()));
-                    let draw_res = match charge_res {
-                        Ok(()) => self
-                            .stream
-                            .as_deref_mut()
-                            .expect("streaming")
-                            .fill(Some(self.tracer.shape_ref()), &paint, &mut self.work)
-                            .map_err(Error::from),
-                        Err(err) => Err(err),
-                    };
-                    self.tracer.recycle();
-                    draw_res?;
-                    extent = Some(bounds);
+                    extent = Some(self.stream_traced(&paint, work, false)?);
                 } else {
                     self.spend(work)?;
                 }
@@ -1309,25 +1295,7 @@ impl<'a> Compiler<'a> {
                     .stroke_in_place(&commands, &stroke_style, m, scale, within, most)
                     .map_err(|_| Error::Limit("compiled size"))?;
                 if some {
-                    let shape = self.tracer.shape_ref();
-                    let bytes = shape.bytes();
-                    let bounds = shape.reach().map(f64::from);
-                    let charge_res = self
-                        .spend(work.saturating_mul(STROKE_UNIT))
-                        .and_then(|()| self.charge(bytes))
-                        .and_then(|()| self.charge(size_of::<Op>()));
-                    let draw_res = match charge_res {
-                        Ok(()) => self
-                            .stream
-                            .as_deref_mut()
-                            .expect("streaming")
-                            .fill(Some(self.tracer.shape_ref()), &paint, &mut self.work)
-                            .map_err(Error::from),
-                        Err(err) => Err(err),
-                    };
-                    self.tracer.recycle();
-                    draw_res?;
-                    extent = union(extent, Some(bounds));
+                    extent = union(extent, Some(self.stream_traced(&paint, work, true)?));
                 } else {
                     self.spend(work.saturating_mul(STROKE_UNIT))?;
                 }
@@ -1355,6 +1323,42 @@ impl<'a> Compiler<'a> {
             extent = union(extent, Some(bounds));
         }
         Ok(extent)
+    }
+
+    /// Streams the shape currently held in `self.tracer` with `paint`,
+    /// charging bytes/work in the exact fill or stroke order and recycling the
+    /// tracer unconditionally before propagating errors. O(p + shape) for p
+    /// covered pixels.
+    fn stream_traced(
+        &mut self,
+        paint: &paint::Paint,
+        work: u64,
+        is_stroke: bool,
+    ) -> Result<[f64; 4], Error> {
+        let shape = self.tracer.shape_ref();
+        let bytes = shape.bytes();
+        let pieces = shape.size() as u64;
+        let bounds = shape.reach().map(f64::from);
+        let charge_res = if is_stroke {
+            self.spend(work.saturating_mul(STROKE_UNIT))
+                .and_then(|()| self.charge(bytes))
+        } else {
+            self.charge(bytes)
+                .and_then(|()| self.spend(work.saturating_add(pieces)))
+        }
+        .and_then(|()| self.charge(size_of::<Op>()));
+        let draw_res = match charge_res {
+            Ok(()) => self
+                .stream
+                .as_deref_mut()
+                .expect("streaming")
+                .fill(Some(self.tracer.shape_ref()), paint, &mut self.work)
+                .map_err(Error::from),
+            Err(err) => Err(err),
+        };
+        self.tracer.recycle();
+        draw_res?;
+        Ok(bounds)
     }
 
     /// The object bounding box of `node` in its user space, drawn by a `use`

@@ -411,6 +411,11 @@ impl<'a> Tiles<'a> {
         worked(window).saturating_mul(size_of::<Pixel>() as u64)
     }
 
+    /// Bytes held by this layer's currently allocated pixel tiles. O(1).
+    pub(crate) fn bytes_used(&self) -> u64 {
+        (self.used as u64).saturating_mul(size_of::<Pixels>() as u64)
+    }
+
     /// Where `tiles` holds the one at a place, one that it holds. O(1).
     #[inline(always)]
     fn index(&self, [x, y]: Place) -> usize {

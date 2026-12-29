@@ -14,8 +14,8 @@ use super::gradient::{FastPaint, Gradient, Shader, Solid, StreamShade, premultip
 use super::pixels::{CLEAR, Form, LANES, worked};
 use super::tiles::{COLUMNS, Coverage, ROWS, Tiles};
 use super::{
-    BAND, Bounds, Error, Images, MAX_DEPTH, Mode, Op, Paint, Picture, Planned, Shape, Space,
-    WIDEST, Work, fraction,
+    BAND, Bounds, Error, Images, MAX_DEPTH, Mode, Op, Paint, Picture, PlanLimits, Planned, Shape,
+    Space, WIDEST, Work, fraction, max_image,
 };
 use crate::raster::Raster;
 use crate::raster::edges::Drawer;
@@ -86,6 +86,11 @@ pub(crate) struct Stream<'s> {
     space: Space,
     size: f32,
     images: Images,
+    /// Strong references keeping `self.images.drawn` raw-pointer keys valid for
+    /// the lifetime of this stream (cleared on drop).
+    drawn_arcs: Vec<Arc<super::Image>>,
+    /// Cumulative bytes of drawn images retained in `self.images.drawn`.
+    drawn_bytes: u64,
     storage: Storage<'s>,
     canvas: Canvas,
     layers: Vec<Layer>,
@@ -120,6 +125,8 @@ impl<'s> Stream<'s> {
             space,
             size,
             images,
+            drawn_arcs: Vec::new(),
+            drawn_bytes: 0,
             storage: Storage::Owned {
                 drawer: Drawer::default(),
                 scratch: PaintScratch::default(),
@@ -154,6 +161,8 @@ impl<'s> Stream<'s> {
             space,
             size,
             images: Images::default(),
+            drawn_arcs: Vec::new(),
+            drawn_bytes: 0,
             storage: Storage::Borrowed { drawer, scratch },
             canvas,
             layers: Vec::new(),
@@ -165,6 +174,14 @@ impl<'s> Stream<'s> {
     #[inline(always)]
     fn top_window(&self) -> Bounds {
         self.layers.last().map_or(self.window, |l| l.window)
+    }
+
+    /// Bytes attributed to live open streamed layers (excluding the root canvas,
+    /// matching `Plan::new`'s documented invariant). O(d) for d open layers.
+    fn live_bytes(&self) -> u64 {
+        self.layers
+            .iter()
+            .fold(0u64, |acc, l| acc.saturating_add(Tiles::bytes(&l.window)))
     }
 
     /// Records `region` as painted on the active target layer. O(1).
@@ -209,6 +226,7 @@ impl<'s> Stream<'s> {
         // execute through `flush_ops` so nested drawn images are prepared cleanly.
         if let Paint::Image(ip) = paint
             && !ip.image.drawings().is_empty()
+            && !self.images.drawn.contains_key(&Arc::as_ptr(&ip.image))
         {
             let op = Op::Fill {
                 shape: shape.cloned(),
@@ -217,10 +235,11 @@ impl<'s> Stream<'s> {
             return self.flush_ops(&[op], work);
         }
         let shape = charge_cover(shape, region, work)?;
+        let covered = u64::from(shape.is_some());
         match paint {
             Paint::Solid(raw) => {
                 let color = premultiply(*raw, self.space);
-                work.spend(worked(&region))?;
+                work.spend(worked(&region).saturating_mul(1 - covered))?;
                 if color[3] == 0.0 {
                     return Ok(());
                 }
@@ -246,7 +265,9 @@ impl<'s> Stream<'s> {
                 let Some(gradient) = Gradient::from_paint(paint, self.space) else {
                     return Ok(());
                 };
-                work.spend(worked(&region).saturating_mul(gradient.work()))?;
+                work.spend(
+                    worked(&region).saturating_mul(gradient.work().saturating_sub(covered)),
+                )?;
                 self.mark_painted(region);
                 if self.layers.is_empty()
                     && let Canvas::Small(small) = &mut self.canvas
@@ -272,14 +293,16 @@ impl<'s> Stream<'s> {
                 let Some(Shader::Image(texture)) = Shader::new(paint, self.space) else {
                     return Ok(());
                 };
-                work.spend(worked(&region).saturating_mul(if texture.is_upright() {
-                    1
-                } else {
-                    8
-                }))?;
+                let image_work: u64 = if texture.is_upright() { 1 } else { 8 };
+                work.spend(worked(&region).saturating_mul(image_work.saturating_sub(covered)))?;
                 self.ensure_tiled();
                 self.mark_painted(region);
-                let room = super::MEMORY;
+                let kept = self.layers.iter().fold(self.drawn_bytes, |acc, l| {
+                    acc.saturating_add(l.tiles.bytes_used())
+                });
+                let room = super::MEMORY
+                    .saturating_add(super::image_memory(self.size))
+                    .saturating_sub(kept);
                 self.images.keep(room);
                 let pixels = self.images.pixels(&texture.image, room);
                 if let Some(pixels) = pixels {
@@ -374,7 +397,16 @@ impl<'s> Stream<'s> {
                 let mut mask_rendered = if let Some((kind, mask_ops)) = layer.mask.take() {
                     let mut mask_tiles = Tiles::default();
                     mask_tiles.reset(region);
-                    self.run_ops_onto(&mask_ops, region, &mut mask_tiles, work)?;
+                    let mask_extra_bytes =
+                        Tiles::bytes(&layer.window).saturating_add(Tiles::bytes(&region));
+                    self.run_ops_onto(
+                        &mask_ops,
+                        region,
+                        &mut mask_tiles,
+                        1,
+                        mask_extra_bytes,
+                        work,
+                    )?;
                     drop(mask_ops);
                     Some((kind, mask_tiles))
                 } else {
@@ -402,28 +434,37 @@ impl<'s> Stream<'s> {
         Ok(())
     }
 
-    /// Executes `ops` over `window` directly onto `target`. O(as for
-    /// [`super::prepare`] and [`draw_onto`]).
+    /// Executes `ops` over `window` directly onto `target`, enforcing the
+    /// remaining depth and memory budgets across streamed and buffered ops and
+    /// retaining rendered drawn images for the lifetime of this stream. O(as
+    /// for [`super::prepare`] and [`draw_onto`]).
     fn run_ops_onto(
         &mut self,
         ops: &[Op],
         window: Bounds,
         target_slot: &mut Tiles<'static>,
+        extra_depth: usize,
+        extra_bytes: u64,
         work: &mut Work,
     ) -> Result<(), Error> {
         if ops.is_empty() || window.is_empty() {
             return Ok(());
         }
         self.spare.clear();
+        let limits = PlanLimits {
+            max_depth: MAX_DEPTH.saturating_sub(self.layers.len().saturating_add(extra_depth)),
+            base_bytes: self.live_bytes().saturating_add(extra_bytes),
+        };
         let planned = Planned::new(
             ops,
             &[(window.raster(), [0, 0])],
             self.space,
             self.size,
             None,
+            limits,
             work,
         )?;
-        let mut drawn_keys: Vec<*const super::Image> = Vec::new();
+        let image_cap = max_image(self.size);
         for (image, drawings) in planned.images {
             let key = Arc::as_ptr(image);
             if self.images.drawn.contains_key(&key) {
@@ -431,7 +472,11 @@ impl<'s> Stream<'s> {
             }
             let form = Form::Straight;
             let row = image.size().width as usize * form.bytes();
-            let bytes = image.bytes() as usize;
+            let bytes_u64 = image.bytes();
+            if self.drawn_bytes.saturating_add(bytes_u64) > image_cap {
+                return Err(Error::Memory);
+            }
+            let bytes = bytes_u64 as usize;
             let mut pixels = vec![0; if drawings.is_empty() { bytes } else { 0 }];
             let (drawer, scratch) = self.storage.parts();
             for sub in drawings {
@@ -445,7 +490,8 @@ impl<'s> Stream<'s> {
                 )?;
             }
             self.images.drawn.insert(key, pixels);
-            drawn_keys.push(key);
+            self.drawn_arcs.push(Arc::clone(image));
+            self.drawn_bytes = self.drawn_bytes.saturating_add(bytes_u64);
         }
         let mut target_static = std::mem::take(target_slot);
         let mut res = Ok(());
@@ -493,9 +539,6 @@ impl<'s> Stream<'s> {
         if let Storage::Owned { scratch, .. } = &mut self.storage {
             scratch.spare_held.clear();
         }
-        for key in drawn_keys {
-            self.images.drawn.remove(&key);
-        }
         res
     }
 
@@ -512,7 +555,7 @@ impl<'s> Stream<'s> {
             return Ok(());
         }
         let mut target_static = take_top_tiles(&mut self.layers, &mut self.canvas);
-        let res = self.run_ops_onto(ops, window, &mut target_static, work);
+        let res = self.run_ops_onto(ops, window, &mut target_static, 0, 0, work);
         put_top_tiles(&mut self.layers, &mut self.canvas, target_static);
         res?;
         self.mark_painted(window);
@@ -557,6 +600,14 @@ impl<'s> Stream<'s> {
     pub(crate) fn finish_sub(mut self, sub: Raster, form: Form, clip: Option<&Shape>) -> Picture {
         debug_assert!(self.layers.is_empty());
         let sub_bounds = Bounds::of(sub).intersect(&self.window);
+        if sub_bounds.is_empty() {
+            self.return_scratch();
+            return Picture {
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+            };
+        }
         if let Some(clip) = clip {
             // Composite the root canvas through `clip` onto a fresh transparent
             // surface (`SourceOver` over clear == multiply by clip coverage).
@@ -614,9 +665,14 @@ impl<'s> Stream<'s> {
         }
     }
 
-    /// Returns tile buffers to borrowed [`PaintScratch`] when streaming ends.
-    /// O(s) for s spare layers.
+    /// Releases retained drawn images and returns tile buffers to borrowed
+    /// [`PaintScratch`] when streaming ends. O(i + s) for i drawn images and
+    /// s spare layers.
     fn return_scratch(&mut self) {
+        for arc in self.drawn_arcs.drain(..) {
+            self.images.drawn.remove(&Arc::as_ptr(&arc));
+        }
+        self.drawn_bytes = 0;
         if let Storage::Borrowed { scratch, .. } = &mut self.storage {
             if let Canvas::Tiled(tiles) =
                 std::mem::replace(&mut self.canvas, Canvas::Tiled(Tiles::default()))

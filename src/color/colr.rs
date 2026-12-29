@@ -241,66 +241,69 @@ fn render_streamed(
     scratch: &mut Scratch,
 ) -> Result<Option<Rendered>, Error> {
     let face = instance.face();
-    let font = face.font();
-    let (Some(colr), Some(cpal)) = (font.table(COLR), font.table(CPAL)) else {
-        return Ok(None);
-    };
-    let (Ok(colr), Ok(cpal)) = (Colr::new(colr), Cpal::new(cpal)) else {
+    let Some((colr, cpal)) = tables(face) else {
         return Ok(None);
     };
     let Some(root) = colr.base_paint(glyph) else {
         return Ok(None);
     };
-    let scalars = match colr.store() {
-        Some(store) if instance.coords().iter().any(|&c| c != 0) => {
-            store.scalars(instance.coords())
-        }
-        _ => Vec::new(),
-    };
+    let scalars = colr_scalars(&colr, instance);
     let Some(clip) = colr.clip_box(glyph, &scalars) else {
         return Ok(None);
     };
-    let scale = f64::from(style.size) / f64::from(face.units_per_em());
-    let transform = [
-        scale,
-        0.0,
-        0.0,
-        -scale,
-        f64::from(style.phase[0]),
-        f64::from(style.phase[1]),
-    ];
-    let corners = [
-        [f64::from(clip[0]), f64::from(clip[1])],
-        [f64::from(clip[2]), f64::from(clip[1])],
-        [f64::from(clip[2]), f64::from(clip[3])],
-        [f64::from(clip[0]), f64::from(clip[3])],
-    ]
-    .map(|p| paint::apply(&transform, p));
-    if !corners.iter().flatten().all(|v| v.is_finite()) {
+    if !clip.iter().all(|v| v.is_finite()) {
         return Ok(None);
     }
-    let clip_rect = corners
-        .iter()
-        .fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| {
-            [
-                b[0].min(p[0]),
-                b[1].min(p[1]),
-                b[2].max(p[0]),
-                b[3].max(p[1]),
-            ]
-        });
-    let Some(clip_area) = picture_area(Extent::Rect(clip_rect), style) else {
-        return Ok(None);
+    let transform = glyph_transform(face, style);
+    let paint_limit = paint::max_work(style.size);
+    let decode_limit = MAX_DECODE_WORK.min(paint_limit);
+    let clip_work = 4 * delta_cost(&colr, &scalars);
+    if clip_work > decode_limit {
+        return Err(Error::Graph("decoding work"));
+    }
+    let (trace, commands, arena) = scratch.take_picture_buffers();
+    let mut tracer = Tracer::with_trace(trace);
+    let clip_traced = tracer.rectangle(
+        clip.map(f64::from),
+        &transform,
+        Within {
+            area: None,
+            bytes: MAX_COMPILED,
+        },
+    );
+    let (clip_shape, clip_bounds) = match clip_traced {
+        Ok(Some(shape)) => {
+            let extent = Extent::Rect(shape.reach().map(f64::from));
+            if shape.bytes() > MAX_COMPILED {
+                scratch.put_picture_buffers(tracer.into_trace(), commands, arena);
+                return Err(Error::Graph("compiled size"));
+            }
+            (shape, extent)
+        }
+        Ok(None) => {
+            scratch.put_picture_buffers(tracer.into_trace(), commands, arena);
+            return Ok(Some(Rendered::Nothing));
+        }
+        Err(_) => {
+            scratch.put_picture_buffers(tracer.into_trace(), commands, arena);
+            return Err(Error::Graph("compiled size"));
+        }
+    };
+    // Derive `clip_area` from the `f32`-rounded `clip_bounds` so `stream.window`
+    // is guaranteed to contain every `extent.intersect(clip_bounds)`.
+    let Some(clip_area) = picture_area(clip_bounds, style) else {
+        scratch.put_picture_buffers(tracer.into_trace(), commands, arena);
+        return Ok(Some(Rendered::Nothing));
     };
     if clip_area.width == 0
         || clip_area.height == 0
         || clip_area.width > 32
         || clip_area.height > 32
     {
+        scratch.put_picture_buffers(tracer.into_trace(), commands, arena);
         return Ok(None);
     }
-    let scalars_empty = scalars.is_empty();
-    let (trace, commands, arena) = scratch.take_picture_buffers();
+    let clip_bytes = clip_shape.bytes();
     let (mut drawer, mut paint_scratch) = scratch.take_paint_buffers();
     let mut stream = paint::Stream::with_scratch(
         clip_area,
@@ -309,44 +312,19 @@ fn render_streamed(
         &mut drawer,
         &mut paint_scratch,
     );
-    let paint_limit = paint::max_work(style.size);
-    let mut compiler = Compiler {
+    let mut compiler = Compiler::new(
         instance,
         colr,
         cpal,
         scalars,
-        palette: if style.palette < cpal.palettes() {
-            style.palette
-        } else {
-            0
-        },
-        foreground: style.foreground,
-        reads_foreground: false,
+        style,
         scratch,
-        ops: Vec::new(),
-        nodes: 0,
-        bytes: 0,
-        path: [0; MAX_DEPTH],
-        path_len: 0,
-        outlines: Outlines::Small(Vec::new()),
-        arena,
-        commands,
-        coord_limit: (u32::from(face.units_per_em()) * 16).max(65_535) as f32,
-        tracer: Tracer::with_trace(trace),
-        work: 0,
-        limit: MAX_DECODE_WORK.min(paint_limit),
-        delta_cost: match colr.store() {
-            Some(store) if !scalars_empty => store.max_regions() as u64,
-            _ => 0,
-        },
-        stream: Some((&mut stream, 0, paint_limit)),
-    };
-    let result = (|| -> Result<(Extent, Shape, Extent), Error> {
-        compiler.spend(4 * compiler.delta_cost)?;
-        let (clip_shape, clip_bounds) = compiler.rectangle(clip, &transform)?;
-        let extent = compiler.node(root, transform, 1)?;
-        Ok((extent, clip_shape, clip_bounds))
-    })();
+        (tracer, commands, arena),
+        Some((&mut stream, 0, paint_limit)),
+    );
+    compiler.work = clip_work;
+    compiler.bytes = clip_bytes;
+    let result = compiler.node(root, transform, 1);
     let Compiler {
         scratch,
         reads_foreground,
@@ -357,7 +335,7 @@ fn render_streamed(
     } = compiler;
     scratch.put_picture_buffers(tracer.into_trace(), commands, arena);
     let rendered = match result {
-        Ok((extent, clip_shape, clip_bounds)) => {
+        Ok(extent) => {
             let final_extent = extent.intersect(clip_bounds);
             match picture_area(final_extent, style) {
                 Some(area) => {
@@ -479,6 +457,38 @@ impl Compiled {
     }
 }
 
+/// Region scalars for `instance` against `colr`'s variation store, empty at
+/// the default location. O(r × a) for r regions and a axes.
+fn colr_scalars(colr: &Colr<'_>, instance: &FaceInstance) -> Vec<f32> {
+    match colr.store() {
+        Some(store) if instance.coords().iter().any(|&c| c != 0) => {
+            store.scalars(instance.coords())
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Per-field variation delta cost (`0` at the default location). O(1).
+fn delta_cost(colr: &Colr<'_>, scalars: &[f32]) -> u64 {
+    match colr.store() {
+        Some(store) if !scalars.is_empty() => store.max_regions() as u64,
+        _ => 0,
+    }
+}
+
+/// Base font-unit-to-device-pixel transform for `style`. O(1).
+fn glyph_transform(face: &Face, style: &Style) -> Affine {
+    let scale = f64::from(style.size) / f64::from(face.units_per_em());
+    [
+        scale,
+        0.0,
+        0.0,
+        -scale,
+        f64::from(style.phase[0]),
+        f64::from(style.phase[1]),
+    ]
+}
+
 /// The paint graph of `glyph` compiled in `style`, `None` when the face
 /// has no `COLR` presentation of it. O(as for [`render`], without the o × p
 /// of drawing).
@@ -488,62 +498,22 @@ fn compile(
     style: &Style,
     scratch: &mut Scratch,
 ) -> Result<Option<Compiled>, Error> {
-    let face = instance.face();
-    let font = face.font();
-    let (Some(colr), Some(cpal)) = (font.table(COLR), font.table(CPAL)) else {
+    let Some((colr, cpal)) = tables(instance.face()) else {
         return Ok(None);
     };
-    let (Ok(colr), Ok(cpal)) = (Colr::new(colr), Cpal::new(cpal)) else {
-        return Ok(None);
-    };
-    let scalars = match colr.store() {
-        Some(store) if instance.coords().iter().any(|&c| c != 0) => {
-            store.scalars(instance.coords())
-        }
-        _ => Vec::new(),
-    };
-    let scale = f64::from(style.size) / f64::from(face.units_per_em());
-    let transform = [
-        scale,
-        0.0,
-        0.0,
-        -scale,
-        f64::from(style.phase[0]),
-        f64::from(style.phase[1]),
-    ];
-    let scalars_empty = scalars.is_empty();
+    let scalars = colr_scalars(&colr, instance);
+    let transform = glyph_transform(instance.face(), style);
     let (trace, commands, arena) = scratch.take_picture_buffers();
-    let mut compiler = Compiler {
+    let mut compiler = Compiler::new(
         instance,
         colr,
         cpal,
         scalars,
-        palette: if style.palette < cpal.palettes() {
-            style.palette
-        } else {
-            0
-        },
-        foreground: style.foreground,
-        reads_foreground: false,
+        style,
         scratch,
-        ops: Vec::new(),
-        nodes: 0,
-        bytes: 0,
-        path: [0; MAX_DEPTH],
-        path_len: 0,
-        outlines: Outlines::Small(Vec::new()),
-        arena,
-        commands,
-        coord_limit: (u32::from(face.units_per_em()) * 16).max(65_535) as f32,
-        tracer: Tracer::with_trace(trace),
-        work: 0,
-        limit: MAX_DECODE_WORK.min(paint::max_work(style.size)),
-        delta_cost: match colr.store() {
-            Some(store) if !scalars_empty => store.max_regions() as u64,
-            _ => 0,
-        },
-        stream: None,
-    };
+        (Tracer::with_trace(trace), commands, arena),
+        None,
+    );
     let result = if let Some(root) = colr.base_paint(glyph) {
         compiler.colr_glyph(glyph, root, transform, 1).map(Some)
     } else if let Some((first, count)) = colr.layers(glyph) {
@@ -665,7 +635,51 @@ struct Compiler<'a, 's, 'st, 'sc> {
     stream: Option<(&'st mut paint::Stream<'sc>, u64, u64)>,
 }
 
-impl Compiler<'_, '_, '_, '_> {
+impl<'a, 's, 'st, 'sc> Compiler<'a, 's, 'st, 'sc> {
+    /// Creates a compiler with reusable trace/command buffers and optional
+    /// direct streaming target. O(1).
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        instance: &'a FaceInstance,
+        colr: Colr<'a>,
+        cpal: Cpal<'a>,
+        scalars: Vec<f32>,
+        style: &Style,
+        scratch: &'s mut Scratch,
+        (tracer, commands, arena): (Tracer, Vec<Command>, TraceArena),
+        stream: Option<(&'st mut paint::Stream<'sc>, u64, u64)>,
+    ) -> Self {
+        let delta_cost = delta_cost(&colr, &scalars);
+        Compiler {
+            instance,
+            colr,
+            cpal,
+            scalars,
+            palette: if style.palette < cpal.palettes() {
+                style.palette
+            } else {
+                0
+            },
+            foreground: style.foreground,
+            reads_foreground: false,
+            scratch,
+            ops: Vec::new(),
+            nodes: 0,
+            bytes: 0,
+            path: [0; MAX_DEPTH],
+            path_len: 0,
+            outlines: Outlines::Small(Vec::new()),
+            arena,
+            commands,
+            coord_limit: (u32::from(instance.face().units_per_em()) * 16).max(65_535) as f32,
+            tracer,
+            work: 0,
+            limit: MAX_DECODE_WORK.min(paint::max_work(style.size)),
+            delta_cost,
+            stream,
+        }
+    }
+
     /// Runs `f` with the active streaming painter and synchronized work
     /// counter (`decode_work + paint_work <= total_limit`). O(1) besides `f`.
     fn with_stream<R>(
@@ -1387,74 +1401,7 @@ impl Compiler<'_, '_, '_, '_> {
         let mut live_in_tracer = false;
         let cached = match self.outlines.get(glyph) {
             Some(cached) => cached,
-            None => {
-                // The load stops once its work passes what is left, which then
-                // abandons the glyph, or the most one load may spend.
-                let left = self.limit.saturating_sub(self.work).min(outline::MAX_WORK);
-                if !self.instance.has_matrices() {
-                    let loaded = self
-                        .instance
-                        .trace_within(glyph, self.scratch, self.tracer.trace_mut(), left)
-                        .ok();
-                    self.spend(self.scratch.work())?;
-                    if loaded.is_some() {
-                        let within_limit = {
-                            let trace = self.tracer.trace_mut();
-                            trace.eights().is_empty()
-                                || trace.bounds_within(self.coord_limit).is_some()
-                        };
-                        if within_limit {
-                            let saved = self.arena.save(self.tracer.trace_mut());
-                            self.charge(size_of::<Command>() * saved.commands)?;
-                            let entry = Some(CachedOutline::Traced(saved));
-                            self.outlines.insert(glyph, entry.clone());
-                            live_in_tracer = true;
-                            entry
-                        } else {
-                            // Out-of-limit coordinates need Pen clamping via outline_within.
-                            let left = self.limit.saturating_sub(self.work).min(outline::MAX_WORK);
-                            let start = self.commands.len();
-                            let fallback = self
-                                .instance
-                                .outline_within(
-                                    glyph,
-                                    IDENTITY,
-                                    self.scratch,
-                                    &mut self.commands,
-                                    left,
-                                )
-                                .ok();
-                            self.spend(self.scratch.work())?;
-                            if fallback.is_none() {
-                                self.commands.truncate(start);
-                                self.outlines.insert(glyph, None);
-                                None
-                            } else {
-                                let commands = start..self.commands.len();
-                                self.charge(size_of::<Command>() * commands.len())?;
-                                let entry = Some(CachedOutline::Commands(commands));
-                                self.outlines.insert(glyph, entry.clone());
-                                entry
-                            }
-                        }
-                    } else {
-                        self.outlines.insert(glyph, None);
-                        None
-                    }
-                } else {
-                    let start = self.commands.len();
-                    let loaded = self
-                        .instance
-                        .outline_within(glyph, IDENTITY, self.scratch, &mut self.commands, left)
-                        .ok();
-                    self.spend(self.scratch.work())?;
-                    let commands = start..self.commands.len();
-                    self.charge(size_of::<Command>() * commands.len())?;
-                    let entry = loaded.map(|_| CachedOutline::Commands(commands));
-                    self.outlines.insert(glyph, entry.clone());
-                    entry
-                }
-            }
+            None => self.load_outline(glyph, &mut live_in_tracer)?,
         };
         let Some(cached) = cached else {
             return Ok(None);
@@ -1479,22 +1426,9 @@ impl Compiler<'_, '_, '_, '_> {
                 }
                 // Extreme or non-finite transform: fall back to 64-bit far-curve cutting
                 // and cache the decoded commands so repeated DAG visits reuse them.
-                let left = self.limit.saturating_sub(self.work).min(outline::MAX_WORK);
-                let start = self.commands.len();
-                let loaded = self
-                    .instance
-                    .outline_within(glyph, IDENTITY, self.scratch, &mut self.commands, left)
-                    .ok();
-                self.spend(self.scratch.work())?;
-                if loaded.is_none() {
-                    self.commands.truncate(start);
-                    self.outlines.insert(glyph, None);
+                let Some(range) = self.fallback_commands(glyph)? else {
                     return Ok(None);
-                }
-                let range = start..self.commands.len();
-                self.charge(size_of::<Command>() * range.len())?;
-                self.outlines
-                    .insert(glyph, Some(CachedOutline::Commands(range.clone())));
+                };
                 let traced = self
                     .tracer
                     .fill(&self.commands[range], transform, FillRule::NonZero, within)
@@ -1550,32 +1484,17 @@ mod tests {
             .expect("DAG glyph compiles");
         assert!(compiled.work <= MAX_DECODE_WORK);
 
-        let colr_table = Colr::new(instance.face().font().table(COLR).unwrap()).unwrap();
-        let cpal_table = Cpal::new(instance.face().font().table(CPAL).unwrap()).unwrap();
-        let mut compiler = Compiler {
-            instance: &instance,
-            colr: colr_table,
-            cpal: cpal_table,
-            scalars: Vec::new(),
-            palette: 0,
-            foreground: style.foreground,
-            reads_foreground: false,
-            scratch: &mut scratch,
-            ops: Vec::new(),
-            nodes: 0,
-            bytes: 0,
-            path: [0; MAX_DEPTH],
-            path_len: 0,
-            outlines: Outlines::Small(Vec::new()),
-            arena: TraceArena::default(),
-            commands: Vec::new(),
-            coord_limit: (u32::from(instance.face().units_per_em()) * 16).max(65_535) as f32,
-            tracer: Tracer::default(),
-            work: 0,
-            limit: MAX_DECODE_WORK,
-            delta_cost: 0,
-            stream: None,
-        };
+        let (colr_table, cpal_table) = tables(instance.face()).unwrap();
+        let mut compiler = Compiler::new(
+            &instance,
+            colr_table,
+            cpal_table,
+            Vec::new(),
+            &style,
+            &mut scratch,
+            (Tracer::default(), Vec::new(), TraceArena::default()),
+            None,
+        );
         let extreme = [1.0, 0.0, 0.0, 1.0, 5000.0, 0.0];
         compiler.shape(1, &extreme).unwrap();
         assert!(
@@ -1598,5 +1517,48 @@ mod tests {
             commands_len as u64 * CURVE,
             "second visit charges only per-visit command work, not decoder work"
         );
+    }
+
+    #[test]
+    fn streamed_colr_matches_buffered_with_offset_clip_box() {
+        let table = colr(
+            &[(1, P::Solid(0, 1 << 14))],
+            &[],
+            &[(1, 1, [250, 125, 750, 625])],
+            &[],
+            &[],
+        );
+        let instance = face(&[(b"COLR", table), (b"CPAL", cpal())]);
+        let style = Style {
+            size: 20.0,
+            phase: [0.37, 0.73],
+            palette: 0,
+            foreground: [0.0, 0.0, 0.0, 1.0],
+        };
+        let mut scratch = Scratch::default();
+        let streamed = render_streamed(&instance, 1, &style, &mut scratch)
+            .unwrap()
+            .expect("fits in 32x32 streamed path");
+        let compiled = compile(&instance, 1, &style, &mut scratch)
+            .unwrap()
+            .expect("buffered compile succeeds");
+        let area = picture_area(compiled.extent, &style).unwrap();
+        let picture = paint::prepare(
+            &compiled.ops,
+            area,
+            Space::Linear,
+            style.size,
+            compiled.picture_work(&style),
+        )
+        .unwrap()
+        .picture(Images::default())
+        .unwrap();
+        let buffered = Rendered::Picture(ColorPicture {
+            picture,
+            x: area.x,
+            y: area.y,
+            reads_foreground: compiled.reads_foreground,
+        });
+        assert_eq!(streamed, buffered);
     }
 }

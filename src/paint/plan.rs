@@ -15,8 +15,8 @@ use super::gradient::Shader;
 use super::pixels::worked;
 use super::tiles::Tiles;
 use super::{
-    BAND, Bounds, Error, Group, MAX_DEPTH, MEMORY, MaskKind, Mode, Op, Pixel, Shape, Space,
-    Surface, WIDEST, Work, image_memory,
+    BAND, Bounds, Error, Group, MEMORY, MaskKind, Mode, Op, Pixel, Shape, Space, Surface, WIDEST,
+    Work, image_memory,
 };
 
 /// The pixel operations that reading an op or a filter primitive once counts,
@@ -112,6 +112,8 @@ struct Planner<'a, 'b> {
     work: &'b mut Work,
     /// Whether encoded images take turns, so that all rows draw at once.
     turns: bool,
+    /// Maximum open group depth allowed in this plan.
+    max_depth: usize,
     /// The picture's own, and those of the groups around the next op that have filters.
     scenes: Vec<Draft<'a>>,
 }
@@ -173,6 +175,7 @@ impl<'a> Plan<'a> {
             space: surface.space,
             work,
             turns: encoded < surface.encoded.all,
+            max_depth: surface.max_depth,
             scenes: vec![Draft::new(part, ops.len())],
         };
         planner.read(ops, surface)?;
@@ -183,7 +186,7 @@ impl<'a> Plan<'a> {
         let room = encoded.max(beside.saturating_sub(drawn));
         let own = [false, true].map(|whole| {
             let counted = rows(part, whole).area().saturating_sub(surface.uncounted);
-            counted * size_of::<Pixel>() as u64 + drawn + room - beside
+            counted * size_of::<Pixel>() as u64 + surface.base_bytes + drawn + room - beside
         });
         let (scene, bytes) = draft.scene(own, |[bands, whole]| turns || bands > MEMORY.max(whole));
         Ok(Plan {
@@ -345,7 +348,7 @@ impl<'a> Planner<'a, '_> {
                     });
                 }
                 Op::Push(group) => {
-                    if depth > MAX_DEPTH {
+                    if depth > self.max_depth {
                         return Err(Error::Depth);
                     }
                     let extent = groups.next().ok_or(Error::Unbalanced)?;
