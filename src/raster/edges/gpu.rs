@@ -611,21 +611,6 @@ impl RasterBatch {
         if first.checked_add(tiling.strips.len())? > MAX_JOBS {
             return None;
         }
-        // Validate strip widths and per-row cell counts before mutating any table.
-        for row in tiling.strips.chunk_by(|a, b| a.row == b.row) {
-            let row_cells = row.iter().try_fold(0u64, |acc, strip| {
-                let width = strip.tiles.checked_mul(TILE)?;
-                acc.checked_add(u64::from(width) * u64::from(TILE))
-            })?;
-            let [_, top, _, bottom] = sides(&tiling.area(&row[0]));
-            let crossing = clipped(tiling.crossing, [i32::MIN, top, i32::MAX, bottom]);
-            let cells = if holds(crossing) {
-                row_cells.checked_mul(2)?
-            } else {
-                row_cells
-            };
-            room(cells, row_cells / 4, 0)?;
-        }
         let blocks = self.blocks.len() as u32;
         self.all_or_none(|all| {
             all.hold(tiling.bounds, tiling.crossing, tiling.even_odd);
@@ -648,7 +633,8 @@ impl RasterBatch {
                 let [_, top, _, bottom] = sides(&tiling.area(&row[0]));
                 let crossing = clipped(tiling.crossing, [i32::MIN, top, i32::MAX, bottom]);
                 let words = row.iter().try_fold(0u64, |acc, strip| {
-                    acc.checked_add(pixels_of(&tiling.area(strip)))
+                    let width = strip.tiles.checked_mul(TILE)?;
+                    acc.checked_add(u64::from(width) * u64::from(TILE))
                 })?;
                 let (cells, most) = if holds(crossing) {
                     // Clip each use entry horizontally to its own strip so a piece
@@ -806,11 +792,15 @@ impl RasterBatch {
             if width == 0 || height == 0 {
                 continue;
             }
-            self.rows.reserve(height.div_ceil(ROWS_EACH) as usize);
-            let mut row = 0;
-            while row < height {
-                self.rows.push([index, row]);
-                row += ROWS_EACH;
+            if height == ROWS_EACH {
+                self.rows.push([index, 0]);
+            } else {
+                self.rows.reserve(height.div_ceil(ROWS_EACH) as usize);
+                let mut row = 0;
+                while row < height {
+                    self.rows.push([index, row]);
+                    row += ROWS_EACH;
+                }
             }
             let pixels = pixels_of(&area) as u32;
             at += pixels;
@@ -853,14 +843,19 @@ impl RasterBatch {
             + self.locals.len() * LOCAL_ENTRY_WORDS as usize
             + blocks.len();
         out.reserve(total);
-        // Resolve each job's light word offset against its sequence's final light base.
+        // Copy jobs once, then patch each job's light offset against its sequence's final base.
         let jobs = out.len() as u32;
+        out.extend_from_slice(self.jobs.as_flattened());
+        let written = &mut out[jobs as usize..];
         for sequence in &self.sequences {
             let light_base = sequence.light_base();
-            for index in sequence.jobs.clone() {
-                let mut job = self.jobs[index as usize];
+            if light_base == 0 {
+                continue;
+            }
+            let start = sequence.jobs.start as usize * JOB_WORDS as usize;
+            let end = sequence.jobs.end as usize * JOB_WORDS as usize;
+            for job in written[start..end].chunks_exact_mut(JOB_WORDS as usize) {
                 job[1] += light_base;
-                out.extend_from_slice(&job);
             }
         }
         let figures = out.len() as u32;
