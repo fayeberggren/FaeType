@@ -140,7 +140,7 @@ pub(super) fn places(bounds: &Bounds) -> [Range<i32>; 2] {
 
 /// Whether all pixels of a tile lie in `bounds`. O(1).
 #[inline(always)]
-fn holds(bounds: &Bounds, [x, y]: Place) -> bool {
+pub(super) fn holds(bounds: &Bounds, [x, y]: Place) -> bool {
     let (left, top) = (i64::from(x) * i64::from(ACROSS), i64::from(y) * ROWS as i64);
     let across = i64::from(bounds.x0) <= left && i64::from(bounds.x1) - left >= i64::from(ACROSS);
     across && i64::from(bounds.y0) <= top && i64::from(bounds.y1) - top >= ROWS as i64

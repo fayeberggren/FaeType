@@ -3046,9 +3046,11 @@ fn hostile_tile_windows_and_filter_streams_do_not_overflow_or_corrupt() {
     assert_eq!(err, Err(Error::Size));
 
     // 3. Tiles::put / holds must not overflow i32 when a window spans negative
-    // coordinates to i32::MAX.
+    // coordinates to i32::MAX (tested horizontally directly via holds without
+    // allocating an i32::MAX-wide tile buffer, and vertically via Tiles::put).
+    assert!(tiles::holds(&Bounds::new([-16, -8, i32::MAX, 8]), [-1, -1]));
     let mut tiles = Tiles::default();
-    tiles.begin(Bounds::new([-16, -8, i32::MAX, 8]));
+    tiles.begin(Bounds::new([-16, -8, 16, i32::MAX]));
     let new = tiles.flow(-1, 8);
     assert_eq!(new, -1..1);
     let mut one = [Block::splat([1.0, 0.0, 0.0, 1.0]); COLUMNS * ROWS];
