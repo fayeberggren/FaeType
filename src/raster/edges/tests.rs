@@ -18,6 +18,19 @@ fn made(kernel: Kernel, trace: &mut Trace, to: &Transform) -> (Vec<u16>, Vec<[u3
     (numbers, pieces.map(|v| v.map(f32::to_bits)).collect())
 }
 
+/// The pieces of an unnumbered figure, as a level makes them.
+fn made_unnumbered(kernel: Kernel, trace: &mut Trace, to: &Transform) -> Vec<[u32; 8]> {
+    let mut form = Form::default();
+    at_level!(kernel, l => {
+        form.set(l, trace, to, usize::MAX);
+    });
+    form.eights()
+        .iter()
+        .flat_map(|v| v.0)
+        .map(|v| v.map(f32::to_bits))
+        .collect()
+}
+
 #[test]
 fn every_level_draws_the_same_bits() {
     let mut random = Random(17);
@@ -32,6 +45,24 @@ fn every_level_draws_the_same_bits() {
             all.push(made(kernel, &mut trace, &to));
         }
         assert!(all.iter().all(|other| other == &all[0]), "{commands:?}");
+
+        // Exercise unnumbered (`NUMBERED = false`) and numbered->unnumbered->numbered
+        // `Trace::halves` reuse across all SIMD levels.
+        let mut unnumbered = Vec::new();
+        for kernel in Kernel::supported() {
+            trace.set(commands.iter().copied());
+            let _ = made(kernel, &mut trace, &to);
+            trace.contours(commands.iter().copied());
+            let plain = made_unnumbered(kernel, &mut trace, &to);
+            trace.set(commands.iter().copied());
+            let again = made(kernel, &mut trace, &to);
+            assert_eq!(again, all[0], "reused {} {commands:?}", kernel.name());
+            unnumbered.push(plain);
+        }
+        assert!(
+            unnumbered.iter().all(|other| other == &unnumbered[0]),
+            "unnumbered {commands:?}"
+        );
 
         trace.set(commands.iter().copied());
         let rule = [FillRule::NonZero, FillRule::EvenOdd][random.below(2) as usize];

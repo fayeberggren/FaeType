@@ -13,7 +13,7 @@ use super::trace::{Eight, Trace, room_for};
 use crate::outline::Transform;
 use crate::simd::Kernel;
 
-/// How far a raw outline coordinate may lie from the origin before `Form::set`
+/// How far a raw outline coordinate may lie from the origin before `Form::make`
 /// defers to 64-bit far-curve cutting, keeping `f32` differences and chord
 /// lengths finite without overflow.
 pub(super) const MAX_RAW: f32 = 1e35;
@@ -706,23 +706,14 @@ impl Form {
                 if mid_n >= 8 {
                     let t1 = mid_n - 8;
                     if t1 == 0 {
-                        if n_split == 8 {
-                            for k in 0..cols {
-                                let s0 = l.pick_f(v0[k], rot0);
-                                columns[k][chunks] = l.load(&tail[k]).or(s0, mask0).array();
-                                columns[k][chunks + 1] = v1[k].array();
-                            }
-                            chunks += 2;
-                            tail_n = 0;
-                        } else {
-                            for k in 0..cols {
-                                let s0 = l.pick_f(v0[k], rot0);
-                                columns[k][chunks] = l.load(&tail[k]).or(s0, mask0).array();
-                                tail[k] = v1[k].array();
-                            }
-                            chunks += 1;
-                            tail_n = n_split;
+                        // `tail_n >= 1` and `mid_n == 8` imply `n_split <= 7`.
+                        for k in 0..cols {
+                            let s0 = l.pick_f(v0[k], rot0);
+                            columns[k][chunks] = l.load(&tail[k]).or(s0, mask0).array();
+                            tail[k] = v1[k].array();
                         }
+                        chunks += 1;
+                        tail_n = n_split;
                     } else {
                         let rot1 = l.perm(l.load_wholes(&ROT_RIGHT[t1]));
                         let mask1 = l.same(l.load_wholes(&FROM_LANE[t1]));
