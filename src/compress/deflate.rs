@@ -261,6 +261,10 @@ impl Deflate {
     /// number of Huffman-coded DEFLATE blocks emitted (for [`super::Limits::work`]).
     /// O(n) for n bytes.
     pub(crate) fn compress_zlib_into(&mut self, data: &[u8], out: &mut Vec<u8>) -> u64 {
+        assert!(
+            data.len() <= u32::MAX as usize - 4,
+            "DEFLATE input exceeds 4 GiB"
+        );
         let mut bw = BitWriter::new(out);
         // DEFLATE with 32 KiB window, no preset dictionary, default level.
         bw.bits(0x9c78, 16);
@@ -320,6 +324,7 @@ impl Deflate {
         let mut piece_tok_start = 0usize;
         let mut piece_byte_start = 0usize;
         let mut blocks_emitted = 0u64;
+        let mut wrote_final = false;
 
         let mut at = 0usize;
         let limit4 = len.saturating_sub(3);
@@ -479,6 +484,7 @@ impl Deflate {
                         &block_dists,
                         last,
                     );
+                    wrote_final = last;
                     self.tokens.clear();
                     block_lits.fill(0);
                     block_dists.fill(0);
@@ -496,7 +502,7 @@ impl Deflate {
             piece_dists[dist_sym(pdist)] += 1;
         }
 
-        if !self.tokens.is_empty() || block_start < len || blocks_emitted == 0 {
+        if !wrote_final {
             add(&mut block_lits, &piece_lits);
             add(&mut block_dists, &piece_dists);
             blocks_emitted += emit_block(
@@ -1058,5 +1064,18 @@ mod tests {
         let mut buf = [(0u8, 0u8, 0u8); 64];
         let n = encode_length_symbols(&lengths, &mut buf);
         assert_eq!(&buf[..n], &expected);
+    }
+
+    #[test]
+    fn round_trips_incompressible_block_boundary_sizes() {
+        for &n in &[BLOCK_TOKENS, BLOCK_TOKENS * 2, BLOCK_TOKENS * 3] {
+            let data = random(n as u32 + 7, 256, n);
+            let zlib = to_zlib(&data);
+            let mut read = vec![0; n + 1];
+            let mut inflate = Inflate::zlib(&zlib, Limits::font(zlib.len()).work);
+            let end = inflate.decompress(&mut read, 0).unwrap();
+            assert!(inflate.done(), "incomplete at {n}");
+            assert_eq!(read[..end], data, "failed at incompressible length {n}");
+        }
     }
 }

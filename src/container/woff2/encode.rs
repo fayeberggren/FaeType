@@ -102,13 +102,28 @@ pub fn to_woff2(data: &[u8]) -> Result<Vec<u8>> {
     let glyf_limits = transform(&mut tables, &listed);
     let mut stream = Vec::new();
     let mut rebuilt_hmtx = 0u64;
+    let mut reconstructed_size = size;
+    let mut glyf_iter = glyf_limits.iter();
     for table in &tables {
         stream.extend(&*table.stored);
         if table.tag == HMTX && table.transformed {
             rebuilt_hmtx += u64::from(table.length);
         }
-        size -= (table.original.len() as u64).next_multiple_of(4);
+        let orig_padded = (table.original.len() as u64).next_multiple_of(4);
+        size -= orig_padded;
         size += u64::from(table.length).next_multiple_of(4);
+        reconstructed_size -= orig_padded;
+        let recon_len = if table.tag == GLYF && table.transformed {
+            glyf_iter
+                .next()
+                .map_or(u64::from(table.length), |&(_, r2)| r2)
+        } else {
+            u64::from(table.length)
+        };
+        reconstructed_size += recon_len.next_multiple_of(4);
+    }
+    if size > Limits::MAX_FONT || reconstructed_size > Limits::MAX_FONT {
+        return Err(Error::Limit("font file size"));
     }
     let stream_uncompressed = stream.len() as u64;
     let (stream, brotli_work) = to_brotli_with_work(&stream);

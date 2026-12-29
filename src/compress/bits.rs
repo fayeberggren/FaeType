@@ -50,7 +50,8 @@ impl<'a> BitWriter<'a> {
         (8 - (self.count & 7)) & 7
     }
 
-    /// Appends whole bytes directly after [`align`](Self::align). O(n).
+    /// Appends whole bytes directly after [`align`](Self::align). O(n) for n
+    /// bytes in `data`.
     #[inline]
     pub(super) fn write_bytes(&mut self, data: &[u8]) {
         debug_assert_eq!(self.count, 0);

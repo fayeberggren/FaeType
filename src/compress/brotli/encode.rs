@@ -145,6 +145,10 @@ pub fn to_brotli(data: &[u8]) -> Vec<u8> {
 /// `work` is the exact [`Limits::work`](super::super::Limits::work) unit count
 /// that [`from_brotli`] will charge to decode `stream`. O(n) for n bytes.
 pub(crate) fn to_brotli_with_work(data: &[u8]) -> (Vec<u8>, u64) {
+    assert!(
+        data.len() <= u32::MAX as usize - 4,
+        "Brotli input exceeds 4 GiB"
+    );
     let mut out = Vec::with_capacity((data.len() / 2).max(64));
     let mut bw = BitWriter::new(&mut out);
     let mut work = 0u64;
@@ -321,7 +325,7 @@ fn hash4(v: u32, shift: u32) -> usize {
 }
 
 /// Estimates the average literal bit cost of `block` in 1/16th-bits (clamped
-/// to `48..=128`, i.e. 3,0 to 8,0 bits/byte) so the matcher avoids taking far
+/// to `16..=128`, i.e. 1,0 to 8,0 bits/byte) so the matcher avoids taking far
 /// matches that cost more than literals on low-entropy data. O(n) for n bytes.
 fn avg_literal_cost(block: &[u8]) -> i32 {
     if block.len() < 64 {
@@ -1146,7 +1150,7 @@ impl<'a> Plan<'a> {
             }
         }
 
-        // Choose postfix in 0..=3 using stack histograms (no 4× Vec<Distance>).
+        // Choose postfix in 0..=3 using stack histograms.
         let mut best_postfix = 0u32;
         if !explicit.is_empty() {
             let mut best_cost = u64::MAX;
@@ -1267,28 +1271,43 @@ impl<'a> Plan<'a> {
         };
 
         let mut at = self.range.start;
+        let mut cmds_done = 0usize;
+        let mut lits_done = 0usize;
+        let mut peak_free_work = 0u64;
+        let mut check_peak = |bw: &BitWriter<'_>, cmds: usize, lits: usize| {
+            let bits = (bw.bytes.len() * 8 + bw.count as usize) - payload_start_bits;
+            let free = (cmds + lits).saturating_sub(bits);
+            let free_cmds = free.min(cmds);
+            let fw = (FREE_COMMAND_WORK * free_cmds + (free - free_cmds) / FREE_LITERALS) as u64;
+            if fw > peak_free_work {
+                peak_free_work = fw;
+            }
+        };
         for (command, distance) in self.commands.iter().zip(&self.distances) {
             let sym = put(bw, COMMAND, 0);
+            cmds_done += 1;
             let [insert, copy] = command.codes();
             bw.bits(command.insert - INSERT_BASE[insert], INSERT_EXTRA[insert]);
             bw.bits(command.copy.max(2) - COPY_BASE[copy], COPY_EXTRA[copy]);
             for p in at..at + command.insert as usize {
                 put(bw, LITERAL, context(self.data, p));
+                lits_done += 1;
+                if lits_done & 4095 == 0 {
+                    check_peak(bw, cmds_done, lits_done);
+                }
             }
             at += (command.insert + command.copy) as usize;
             if sym >= EXPLICIT && command.copy > 0 {
                 put(bw, DISTANCE, distance_context(command.copy));
                 bw.bits(distance.extra, distance.bits);
             }
+            if cmds_done & 4095 == 0 {
+                check_peak(bw, cmds_done, lits_done);
+            }
         }
 
-        let payload_bits = (bw.bytes.len() * 8 + bw.count as usize) - payload_start_bits;
-        let n_cmds = self.commands.len();
-        let n_lits = self.coded[LITERAL].symbols.len();
-        let free = (n_cmds + n_lits).saturating_sub(payload_bits);
-        let free_cmds = free.min(n_cmds);
-        work += (FREE_COMMAND_WORK * free_cmds + (free - free_cmds) / FREE_LITERALS) as u64;
-        work
+        check_peak(bw, cmds_done, lits_done);
+        work + peak_free_work
     }
 }
 

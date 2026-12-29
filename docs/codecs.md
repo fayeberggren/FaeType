@@ -64,35 +64,27 @@ bit.
 
 ### Encoders
 
-`to_zlib` and `to_brotli` each turn their input into literals, bytes written as
-they are, and copies of earlier bytes, in three steps:
+`to_zlib` and `to_brotli` each turn their input into literals (bytes written as
+they are) and backward copies in a single pass with 1-step lazy lookahead:
 
-1. **Matches.** The positions that start with the same two bytes form a binary
-   tree. A search at most 32 deep finds, for each length, the nearest earlier
-   place with the same bytes. A match of 256 bytes or more is taken whole.
-2. **Choice.** The literals and copies are the shortest path through 128 KiB for
-   DEFLATE and 1 MiB for Brotli, where each step costs the bits that its symbols
-   take. A first path goes by guessed costs, and a second one by those of the
-   codes that the first one leads to. In Brotli a copy from one of the last four
-   distances takes fewer bits, so the search keeps the cheapest ways to each
-   position, each with another last distance: two for the first path and eight for
-   the second.
+1. **Matches.** `to_zlib` uses a reusable epoch-stamped 3-byte direct probe plus
+   a 4-byte hash chain (so WOFF compresses successive tables without clearing
+   hash tables between them). `to_brotli` checks recent-distance short codes and
+   distance-1 runs first, then searches a 4-byte hash chain over 1 MiB
+   meta-blocks.
+2. **Choice.** Both encoders use 1-step lazy matching: DEFLATE compares match
+   length and distance tiers and splits blocks where separate Huffman trees save
+   bits; Brotli scores matches against the meta-block's estimated literal
+   entropy and preserves `recent[0] = 1` on low-entropy byte runs.
 3. **Codes.** Stretches with alike statistics share a prefix code, and in Brotli
-   so do contexts. Code lengths are the best that their limit allows
-   (package-merge), for counts that are first levelled wherever equal lengths,
-   which take fewer bits to write, save more than they cost.
+   literal and distance contexts are clustered into shared trees. Length-limited
+   Huffman code lengths are computed on the stack with exact Kraft-sum
+   clamping, and canonical bit-reversed codes are written through a 64-bit bit
+   buffer.
 
-Both take O(n) for n bytes. Of a font's bytes, each takes `to_brotli` about
-5.500 instructions and `to_zlib` 1.600. The slowest data found, random bytes of
-two values, takes 30.000 with Brotli. A collection of 20 MB takes `to_woff2`
-240 MiB of memory. Costs are integers, so the same input gives the same bytes on
-every machine.
-
-| Written | Compared with | Size |
-|---|---|---|
-| WOFF2 files of every font under `/usr/share/fonts` | `woff2_compress` 1.0.3 | 0,7 % smaller in all, and the collections 3,3 %. One font is 9 % larger, the others from 1 % larger to 5 % smaller |
-| WOFF2 files of the 958 fonts under `target/data/` that both take, most under 20 KB | `woff2_compress` 1.0.3 | 0,5 % smaller in all. Small fonts with much licence text are up to 9 % larger, and one of 65.535 alike font dictionaries is 61 % smaller |
-| zlib streams of the 182 tables of the fonts in `tests/fonts/` and of Noto Sans, Noto Sans Devanagari, Noto Nastaliq Urdu, DejaVu Sans, Liberation Sans, Cantarell, and Nimbus Roman | `gzip -9` 1.15 | 4,7 % smaller in all, without the wrappers |
+Both take O(n) time for n bytes. All decisions are deterministic integer
+operations, so the same input produces the same compressed bytes on every
+machine.
 
 Brotli has more ways to code data than `to_brotli` uses. These are the ones it
 leaves out, with what they would save:
