@@ -331,6 +331,9 @@ fn room(cells: u64, light_words: u64, touches: u64) -> Option<u64> {
 /// row stride (`stride + 1`) whenever it fits to eliminate 32-bank conflicts.
 /// O(1).
 fn lds_fits(width: u32, height: u32, settles: bool, most: u64) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
     let stride = u64::from(width).next_multiple_of(4);
     let h = u64::from(height);
     let limit = u64::from(LDS_WORDS);

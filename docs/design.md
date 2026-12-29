@@ -2546,10 +2546,12 @@ copies with the dependencies in [Atlas](#atlas), and samples the pages.
   conflicts). It zeroes LDS, steps pieces with workgroup-scoped LDS atomics,
   resolves row prefix sums, settles overlapping pixels from LDS touch lists, and
   stores packed four-pixel coverage words directly to scratch—zero global
-  atomics, zero global cell clears, and one dispatch per sequence.
+  atomics, zero global cell clears, and one dispatch per sequence (split across
+  `gpu::MAX_GROUPS` dispatches when a sequence exceeds 65.535 local jobs).
 - **Large-job pipeline (`Kernel::Accumulate`, `Kernel::Resolve`,
-  `Kernel::Settle`):** handles strips and jobs exceeding 16 KiB LDS in
-  $O(\text{perimeter})$ global scratch. `Accumulate` batches per-pixel touch
+  `Kernel::Settle`):** handles strips ($O(\text{perimeter})$ global cells per
+  row) and whole un-striped jobs exceeding 16 KiB LDS ($O(\text{area})$ global
+  cells). `Accumulate` batches per-pixel touch
   reservations into at most one global `scratch[0]` atomic add per 64-piece
   workgroup; `Resolve` computes row prefix sums and packs four pixels per word;
   `Settle` settles pixels touched by non-adjacent parts.
