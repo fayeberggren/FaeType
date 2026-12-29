@@ -334,26 +334,39 @@ impl Sizes {
     }
 }
 
-/// An image decoded at its own size.
-struct Decoded {
-    width: usize,
-    height: usize,
-    pixels: Vec<u8>,
-}
-
-/// Decodes `data` as PNG or JPEG into the texture form, `None` when it
-/// fails, its size differs from `expected`, or reading and decoding it
-/// would pass `work`, which it charges for both, also when it fails.
-/// O(b + p + k) for b bytes, p pixels, a JPEG's padded to whole MCUs, and
-/// the k blocks a JPEG's scans code.
-fn decode(data: &[u8], jpeg: bool, expected: Option<(u8, u8)>, work: &mut Work) -> Option<Decoded> {
+/// Decodes and scales `data` (PNG or JPEG) by `scale` on each axis into
+/// texture form without a redundant `to_texture` → `decode_table` round-trip.
+/// Returns `None` when decoding fails, the size differs from `expected`, either
+/// dimension exceeds [`image::MAX_DIMENSION`], or `work` is exceeded.
+/// O(b + p + k + target pixels).
+fn decode_and_scale(
+    data: &[u8],
+    jpeg: bool,
+    expected: Option<(u8, u8)>,
+    scale: [f32; 2],
+    work: &mut Work,
+) -> Option<(u32, u32, Vec<u8>)> {
     work.charge(image::read_work(data.len(), jpeg)).ok()?;
-    let size = if jpeg {
-        jpeg::size(data)
-    } else {
-        png::size(data)
+    let target = |dim: usize, s: f32| ((dim as f32 * s).round() as usize).max(1);
+    let limit = image::MAX_DIMENSION as usize;
+    if !jpeg {
+        let (width, height, decoded) = png::decode_for_scale(data, expected, scale, work).ok()?;
+        let pixels = match decoded {
+            png::ForScale::Texture { pixels } => pixels,
+            png::ForScale::Linear {
+                width: lw,
+                height: lh,
+                texels,
+            } => scale::sample_linear(&texels, lw, lh, width as usize, height as usize),
+            png::ForScale::Straight {
+                width: sw,
+                height: sh,
+                pixels,
+            } => scale::resize_straight(&pixels, sw, sh, width as usize, height as usize),
+        };
+        return Some((width, height, pixels));
     }
-    .ok()?;
+    let size = jpeg::size(data).ok()?;
     if size.width.max(size.height) > image::MAX_DIMENSION {
         return None;
     }
@@ -362,42 +375,25 @@ fn decode(data: &[u8], jpeg: bool, expected: Option<(u8, u8)>, work: &mut Work) 
     {
         return None;
     }
-    let part = Part::whole(size);
-    let mut out = vec![0; size.bytes()];
-    let decoded: std::result::Result<image::Size, image::Error> = if jpeg {
-        jpeg::decode(data, &part, Form::Texture, work, &mut out)
-    } else {
-        png::decode(data, &part, Form::Texture, work, &mut out)
-    };
-    decoded.ok()?;
-    Some(Decoded {
-        width: size.width as usize,
-        height: size.height as usize,
-        pixels: out,
-    })
-}
-
-/// `decoded` scaled by `scale` on each axis, its placement left to the
-/// caller. `None` when the result would pass the 4.096 × 4.096 image limit.
-/// O(source pixels + target pixels).
-fn scaled(decoded: &Decoded, scale: [f32; 2]) -> Option<(u32, u32, Vec<u8>)> {
-    let target = |size: usize, scale: f32| ((size as f32 * scale).round() as usize).max(1);
-    let (width, height) = (
-        target(decoded.width, scale[0]),
-        target(decoded.height, scale[1]),
-    );
-    let limit = image::MAX_DIMENSION as usize;
-    if width > limit || height > limit {
+    let dst_w = target(size.width as usize, scale[0]);
+    let dst_h = target(size.height as usize, scale[1]);
+    if dst_w > limit || dst_h > limit {
         return None;
     }
-    let pixels = scale::resize(
-        &decoded.pixels,
-        decoded.width,
-        decoded.height,
-        width,
-        height,
+    let part = Part::whole(size);
+    let mut out = vec![0; size.bytes()];
+    jpeg::decode(data, &part, Form::Straight, work, &mut out).ok()?;
+    if dst_w == size.width as usize && dst_h == size.height as usize {
+        return Some((dst_w as u32, dst_h as u32, out));
+    }
+    let pixels = scale::resize_straight(
+        &out,
+        size.width as usize,
+        size.height as usize,
+        dst_w,
+        dst_h,
     );
-    Some((width as u32, height as u32, pixels))
+    Some((dst_w as u32, dst_h as u32, pixels))
 }
 
 /// `glyph` from `CBDT`. O(s × (log r + log n) + b + p) for s strikes, r index
@@ -449,12 +445,11 @@ fn cbdt_record(
     };
     let bearing = record.metrics.horizontal?;
     let expected = (record.metrics.width, record.metrics.height);
-    let decoded = decode(data, false, Some(expected), work)?;
     let scale = [
         ppem / f32::from(strike.ppem_x),
         ppem / f32::from(strike.ppem_y),
     ];
-    let (width, height, pixels) = scaled(&decoded, scale)?;
+    let (width, height, pixels) = decode_and_scale(data, false, Some(expected), scale, work)?;
     Some(ColorGlyph {
         width,
         height,
@@ -493,11 +488,10 @@ fn sbix_glyph(face: &Face, glyph: u16, ppem: f32, work: &mut Work) -> Found {
             tag::JPG => true,
             _ => continue,
         };
-        let Some(decoded) = decode(record.data, jpeg, None, work) else {
-            continue;
-        };
         let scale = ppem / f32::from(strike_ppem);
-        let Some((width, height, pixels)) = scaled(&decoded, [scale; 2]) else {
+        let Some((width, height, pixels)) =
+            decode_and_scale(record.data, jpeg, None, [scale; 2], work)
+        else {
             continue;
         };
         // The graphic's lower-left corner sits at its origin offsets, in

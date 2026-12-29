@@ -545,28 +545,28 @@ fn caps_the_work_of_the_images_a_glyph_tries() {
     // none for its stored block.
     let decoding = 2 * 18 + 2 * 4;
     let mut work = Work::new(2 * read + decoding);
-    assert!(decode(&data, false, None, &mut work).is_some());
+    assert!(decode_and_scale(&data, false, None, [1.0; 2], &mut work).is_some());
     assert_eq!(work.spent(), read + decoding);
     // One refused for its decoding still takes the work of reading it, and
     // one refused for its reading none.
-    assert!(decode(&data, false, None, &mut work).is_none());
+    assert!(decode_and_scale(&data, false, None, [1.0; 2], &mut work).is_none());
     assert_eq!(work.left(), 0);
-    assert!(decode(&data, false, None, &mut work).is_none());
+    assert!(decode_and_scale(&data, false, None, [1.0; 2], &mut work).is_none());
     assert_eq!(work.left(), 0);
     // Four units for each byte of a JPEG, two for each of its 64 pixels, and
     // 24 for its one block.
     let jpeg = jpeg_gray();
     let mut work = Work::new(MAX_WORK);
-    assert!(decode(&jpeg, true, None, &mut work).is_some());
+    assert!(decode_and_scale(&jpeg, true, None, [1.0; 2], &mut work).is_some());
     assert_eq!(work.spent(), 256 + 4 * jpeg.len() as u64 + 2 * 64 + 24);
     // A failing decode takes its work too, and an image of another size
     // than its record states its reading.
     let broken = broken_png(2, 2);
     let mut work = Work::new(MAX_WORK);
-    assert!(decode(&broken, false, None, &mut work).is_none());
+    assert!(decode_and_scale(&broken, false, None, [1.0; 2], &mut work).is_none());
     let failed = read_work(broken.len(), false) + decoding;
     assert_eq!(work.spent(), failed);
-    assert!(decode(&data, false, Some((2, 3)), &mut work).is_none());
+    assert!(decode_and_scale(&data, false, Some((2, 3)), [1.0; 2], &mut work).is_none());
     assert_eq!(work.spent(), failed + read);
 }
 

@@ -9,9 +9,9 @@
 //! convert. A chunk whose CRC fails is ignored when ancillary and fails
 //! the image when critical, as libpng treats them.
 
-use super::color::{Conversion, chromaticity_matrix, to_texture};
+use super::color::{Conversion, DECODE_U16, chromaticity_matrix, to_texture};
 use super::part::{Part, Rows};
-use super::{Error, Form, Size, Work, check_size};
+use super::{Error, Form, MAX_DIMENSION, Size, Work, check_size};
 use crate::compress::{self, Inflate, crc32};
 use filter::{Layout, PAST, Pixel, undo};
 
@@ -236,38 +236,16 @@ const FILTERED_WORK: u64 = 2;
 const PIXEL_WORK: u64 = 2;
 const CONVERSION_WORK: u64 = 1 << 10;
 
-/// Decodes `part` of the image into `output`, at least its [`Size::bytes`]
-/// long, as `form` says, and returns the image's size, charging `work` for
-/// what it takes beyond [`read_work`](super::read_work): its filtered bytes
-/// and pixels before it inflates them, the deflate blocks it then reads, no
-/// more than `work` has left for, and its color conversion's tables. It
-/// holds up to 64 KiB of filtered rows, or 32 KiB and two where these take
-/// more, and up to six rows of pixels, and five more for averages: as much for
-/// each pass of an interlaced image that is averaged.
-/// O(compressed bytes + pixels).
-pub fn decode(
-    data: &[u8],
-    part: &Part,
-    form: Form,
-    work: &mut Work,
-    output: &mut [u8],
-) -> Result<Size, Error> {
-    let header = header(data)?;
-    let size = Size {
-        width: header.width as u32,
-        height: header.height as u32,
-    };
-
+/// Parses the chunks between `IHDR` and the end of `IDAT`, returning the
+/// metadata and the slice starting at the first `IDAT` chunk. O(bytes).
+fn parse_metadata<'a>(data: &'a [u8], header: &Header) -> Result<(Metadata<'a>, &'a [u8]), Error> {
     let mut metadata = Metadata::default();
-    // The chunks from the first of the image data on.
-    let mut data_chunks: Option<&[u8]> = None;
-    // Past the signature and IHDR.
+    let mut data_chunks: Option<&'a [u8]> = None;
     let mut at = 8 + 12 + 13;
     loop {
         let chunk = match chunk(data, at) {
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
-            // A chunk cut off after the image data cannot change it.
             Err(_) if data_chunks.is_some() => break,
             Err(error) => return Err(error),
         };
@@ -285,7 +263,6 @@ pub fn decode(
             continue;
         }
         if data_chunks.is_some() {
-            // The image data has ended; later chunks cannot change it.
             break;
         }
         match &kind {
@@ -330,6 +307,511 @@ pub fn decode(
     if header.color_type == 3 && metadata.palette.is_none() {
         return Err(Error::Corrupt("no palette"));
     }
+    Ok((metadata, data_chunks))
+}
+
+/// Output of [`decode_for_scale`], avoiding both `to_texture` and the
+/// straight-RGBA8 round-trip when scaling colour bitmap glyphs.
+pub(crate) enum ForScale {
+    /// Already in [`Form::Texture`] at the target size (no scaling needed).
+    Texture { pixels: Vec<u8> },
+    /// Straight RGBA8 at the image's own size (caller downsamples and encodes).
+    Straight {
+        width: usize,
+        height: usize,
+        pixels: Vec<u8>,
+    },
+    /// Linear premultiplied 16-bit texels, already box-downsampled by `2^kx × 2^ky`.
+    Linear {
+        width: usize,
+        height: usize,
+        texels: Vec<[u16; 4]>,
+    },
+}
+
+/// Upper bound on raw filtered PNG size for the single-buffer fused palette-8
+/// linear-downsampling fast path (keeps peak heap small on huge images).
+const MAX_FUSED_PALETTE_BYTES: usize = 64 * 1024;
+
+/// Decodes a PNG specifically for [`bitmap`](crate::bitmap) scaling: returns
+/// texture-form pixels when `dst == src`, streams 8-bit non-interlaced palette
+/// PNGs directly through a 256-entry linear-premul palette into single-pass
+/// `2^kx × 2^ky` box accumulation, and otherwise decodes `Form::Straight` once.
+/// O(compressed bytes + pixels).
+pub(crate) fn decode_for_scale(
+    data: &[u8],
+    expected: Option<(u8, u8)>,
+    scale: [f32; 2],
+    work: &mut Work,
+) -> Result<(u32, u32, ForScale), Error> {
+    let header = header(data)?;
+    let size = Size {
+        width: header.width as u32,
+        height: header.height as u32,
+    };
+    if size.width.max(size.height) > MAX_DIMENSION {
+        return Err(Error::LimitExceeded);
+    }
+    if let Some((w, h)) = expected
+        && (u32::from(w), u32::from(h)) != (size.width, size.height)
+    {
+        return Err(Error::Corrupt("unexpected bitmap size"));
+    }
+    let target = |dim: usize, s: f32| ((dim as f32 * s).round() as usize).max(1);
+    let dst_w = target(header.width, scale[0]);
+    let dst_h = target(header.height, scale[1]);
+    if dst_w.max(dst_h) > MAX_DIMENSION as usize {
+        return Err(Error::LimitExceeded);
+    }
+    if dst_w == header.width && dst_h == header.height {
+        let mut out = vec![0; size.bytes()];
+        decode(data, &Part::whole(size), Form::Texture, work, &mut out)?;
+        return Ok((
+            dst_w as u32,
+            dst_h as u32,
+            ForScale::Texture { pixels: out },
+        ));
+    }
+
+    let (metadata, data_chunks) = parse_metadata(data, &header)?;
+    let row_bytes = 1 + header.width;
+    let bytes = header.height * row_bytes;
+    let can_fuse = !header.interlaced
+        && header.color_type == 3
+        && header.depth == 8
+        && metadata.palette.is_some()
+        && bytes <= MAX_FUSED_PALETTE_BYTES;
+    if can_fuse {
+        let mut kx = 0usize;
+        let mut w = header.width;
+        while w >= 2 * dst_w {
+            w /= 2;
+            kx += 1;
+        }
+        let mut ky = 0usize;
+        let mut h = header.height;
+        while h >= 2 * dst_h {
+            h /= 2;
+            ky += 1;
+        }
+        let bx = 1usize << kx;
+        let by = 1usize << ky;
+        // Exact power-of-two halving requires divisible axes; odd axes fall
+        // through to `ForScale::Straight` so `scale` handles 3-wide tail spans.
+        if header.width % bx == 0 && header.height % by == 0 {
+            let pixels = header.width * header.height;
+            work.charge(FILTERED_WORK * bytes as u64 + PIXEL_WORK * pixels as u64)?;
+            let colors = Colors::new(&header, &metadata, Form::Straight, false, work)?;
+            let mut inflate = Inflate::zlib(&[], 0).in_pieces(data_chunks, image_data);
+            let mut raw = vec![0u8; bytes + SPARE + PAST];
+            inflate.allow_work(work.left());
+            let room = bytes + SPARE;
+            let end = inflate.decompress(&mut raw[..room], 0);
+            work.charge(work.left() - inflate.work_left())?;
+            let end = end.map_err(|error| match error {
+                compress::Error::Corrupt(_) => Error::Corrupt("corrupt image data"),
+                compress::Error::LimitExceeded => Error::LimitExceeded,
+            })?;
+            if end < bytes {
+                return Err(Error::Corrupt("image data ends early"));
+            }
+            unfilter_palette_in_place(&mut raw[..bytes], header.width, header.height)?;
+            let (pal, trans_idx) = build_linear_palette(&colors.table);
+            let texels =
+                palette_downsample(&raw[..bytes], row_bytes, w, h, kx, ky, &pal, trans_idx);
+            return Ok((
+                dst_w as u32,
+                dst_h as u32,
+                ForScale::Linear {
+                    width: w,
+                    height: h,
+                    texels,
+                },
+            ));
+        }
+    }
+
+    let mut out = vec![0; size.bytes()];
+    decode(data, &Part::whole(size), Form::Straight, work, &mut out)?;
+    Ok((
+        dst_w as u32,
+        dst_h as u32,
+        ForScale::Straight {
+            width: header.width,
+            height: header.height,
+            pixels: out,
+        },
+    ))
+}
+
+/// Checks filter bytes of a 1-byte-per-pixel palette image and unfilters any
+/// non-None rows in place. O(width × height).
+fn unfilter_palette_in_place(raw: &mut [u8], width: usize, height: usize) -> Result<(), Error> {
+    let stride = 1 + width;
+    let mut any_filtered = false;
+    for y in 0..height {
+        let f = raw[y * stride];
+        if f > 4 {
+            return Err(Error::Corrupt("invalid filter type"));
+        }
+        any_filtered |= f != 0;
+    }
+    if !any_filtered {
+        return Ok(());
+    }
+    for y in 0..height {
+        let start = y * stride;
+        let f = raw[start];
+        if f == 0 {
+            continue;
+        }
+        raw[start] = 0;
+        let (prev_all, cur_all) = raw.split_at_mut(start);
+        let cur = &mut cur_all[1..1 + width];
+        let prev = if y > 0 {
+            &prev_all[start - stride + 1..start - stride + 1 + width]
+        } else {
+            &[]
+        };
+        match f {
+            1 => {
+                for x in 1..width {
+                    cur[x] = cur[x].wrapping_add(cur[x - 1]);
+                }
+            }
+            2 => {
+                for (c, &u) in cur.iter_mut().zip(prev) {
+                    *c = c.wrapping_add(u);
+                }
+            }
+            3 => {
+                for x in 0..width {
+                    let a = if x > 0 { u16::from(cur[x - 1]) } else { 0 };
+                    let b = prev.get(x).copied().map_or(0, u16::from);
+                    cur[x] = cur[x].wrapping_add(((a + b) / 2) as u8);
+                }
+            }
+            _ => {
+                for x in 0..width {
+                    let a = if x > 0 { i32::from(cur[x - 1]) } else { 0 };
+                    let b = prev.get(x).copied().map_or(0, i32::from);
+                    let c = if x > 0 {
+                        prev.get(x - 1).copied().map_or(0, i32::from)
+                    } else {
+                        0
+                    };
+                    let p = a + b - c;
+                    let (pa, pb, pc) = ((p - a).abs(), (p - b).abs(), (p - c).abs());
+                    let pred = if pa <= pb && pa <= pc {
+                        a
+                    } else if pb <= pc {
+                        b
+                    } else {
+                        c
+                    };
+                    cur[x] = cur[x].wrapping_add(pred as u8);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Converts a 256-entry straight RGBA8 palette to linear-premultiplied `[u32; 4]`
+/// scaled to `0..=65535`, plus the first fully transparent index if any. O(256).
+fn build_linear_palette(table: &[Pixel; 256]) -> ([[u32; 4]; 256], Option<u8>) {
+    let mut pal = [[0u32; 4]; 256];
+    let mut trans_idx = None;
+    for (i, &[r, g, b, a]) in table.iter().enumerate() {
+        if a == 0 {
+            if trans_idx.is_none() {
+                trans_idx = Some(i as u8);
+            }
+            continue;
+        }
+        if a == 255 {
+            pal[i] = [
+                u32::from(DECODE_U16[usize::from(r)]),
+                u32::from(DECODE_U16[usize::from(g)]),
+                u32::from(DECODE_U16[usize::from(b)]),
+                65535,
+            ];
+        } else {
+            let a32 = u32::from(a);
+            let pm = |c: u8| {
+                let t = u32::from(DECODE_U16[usize::from(c)]) * a32 + 128;
+                (t + (t >> 8)) >> 8
+            };
+            pal[i] = [pm(r), pm(g), pm(b), a32 * 257];
+        }
+    }
+    (pal, trans_idx)
+}
+
+/// Accumulates an 8-bit Filter-None palette image through `pal` with `2^kx × 2^ky`
+/// box averaging in a single pass. O(width × height).
+fn palette_downsample(
+    raw: &[u8],
+    row_stride: usize,
+    dst_w: usize,
+    dst_h: usize,
+    kx: usize,
+    ky: usize,
+    pal: &[[u32; 4]; 256],
+    trans_idx: Option<u8>,
+) -> Vec<[u16; 4]> {
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::Kernel::chosen().level() == crate::simd::Level::Avx2 {
+        // SAFETY: `Kernel::chosen()` only reports `Level::Avx2` on AVX2 CPUs.
+        return unsafe {
+            palette_downsample_avx2(raw, row_stride, dst_w, dst_h, kx, ky, pal, trans_idx)
+        };
+    }
+    palette_downsample_scalar(raw, row_stride, dst_w, dst_h, kx, ky, pal, trans_idx)
+}
+
+/// Portable scalar path for [`palette_downsample`]. O(width × height).
+#[allow(clippy::too_many_arguments)]
+fn palette_downsample_scalar(
+    raw: &[u8],
+    row_stride: usize,
+    dst_w: usize,
+    dst_h: usize,
+    kx: usize,
+    ky: usize,
+    pal: &[[u32; 4]; 256],
+    trans_idx: Option<u8>,
+) -> Vec<[u16; 4]> {
+    let bx = 1usize << kx;
+    let by = 1usize << ky;
+    let src_w = dst_w * bx;
+    let mut out = vec![[0u16; 4]; dst_w * dst_h];
+    if kx == 0 && ky == 0 {
+        for y in 0..dst_h {
+            let srow = &raw[y * row_stride + 1..y * row_stride + 1 + src_w];
+            let orow = &mut out[y * dst_w..(y + 1) * dst_w];
+            for (o, &idx) in orow.iter_mut().zip(srow) {
+                let p = pal[usize::from(idx)];
+                *o = [p[0] as u16, p[1] as u16, p[2] as u16, p[3] as u16];
+            }
+        }
+        return out;
+    }
+    let shift = kx + ky;
+    let half = 1u32 << (shift - 1);
+    let mut acc = vec![[0u32; 4]; dst_w];
+    let tu64 = trans_idx.map(|t| u64::from_ne_bytes([t; 8]));
+    for oy in 0..dst_h {
+        acc.fill([0; 4]);
+        for dy in 0..by {
+            let sy = oy * by + dy;
+            let srow = &raw[sy * row_stride + 1..sy * row_stride + 1 + src_w];
+            for (ox, a) in acc.iter_mut().enumerate() {
+                let chunk = &srow[ox * bx..(ox + 1) * bx];
+                if let (8, Some(tu)) = (bx, tu64)
+                    && u64::from_ne_bytes(chunk.try_into().unwrap()) == tu
+                {
+                    continue;
+                }
+                for &idx in chunk {
+                    let p = pal[usize::from(idx)];
+                    a[0] += p[0];
+                    a[1] += p[1];
+                    a[2] += p[2];
+                    a[3] += p[3];
+                }
+            }
+        }
+        let orow = &mut out[oy * dst_w..(oy + 1) * dst_w];
+        for (o, a) in orow.iter_mut().zip(&acc) {
+            *o = [
+                ((a[0] + half) >> shift) as u16,
+                ((a[1] + half) >> shift) as u16,
+                ((a[2] + half) >> shift) as u16,
+                ((a[3] + half) >> shift) as u16,
+            ];
+        }
+    }
+    out
+}
+
+/// AVX2/SSE2 SIMD path for [`palette_downsample`] with 8-byte transparent-run
+/// skipping for `bx ∈ {1, 2, 4, 8}`. O(width × height).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+fn palette_downsample_avx2(
+    raw: &[u8],
+    row_stride: usize,
+    dst_w: usize,
+    dst_h: usize,
+    kx: usize,
+    ky: usize,
+    pal: &[[u32; 4]; 256],
+    trans_idx: Option<u8>,
+) -> Vec<[u16; 4]> {
+    use std::arch::x86_64::*;
+
+    let bx = 1usize << kx;
+    let by = 1usize << ky;
+    let src_w = dst_w * bx;
+    let trans_u64 = trans_idx.map(|t| u64::from_ne_bytes([t; 8]));
+    let mut out = vec![[0u16; 4]; dst_w * dst_h];
+
+    if kx == 0 && ky == 0 {
+        for y in 0..dst_h {
+            let srow = &raw[y * row_stride + 1..y * row_stride + 1 + src_w];
+            let orow = &mut out[y * dst_w..(y + 1) * dst_w];
+            let (in_chunks, in_rest) = srow.as_chunks::<8>();
+            let (out_chunks, out_rest) = orow.as_chunks_mut::<8>();
+            for (oc, ic) in out_chunks.iter_mut().zip(in_chunks) {
+                if let Some(tu) = trans_u64
+                    && u64::from_ne_bytes(*ic) == tu
+                {
+                    continue;
+                }
+                for i in 0..8 {
+                    let p = pal[usize::from(ic[i])];
+                    oc[i] = [p[0] as u16, p[1] as u16, p[2] as u16, p[3] as u16];
+                }
+            }
+            for (o, &idx) in out_rest.iter_mut().zip(in_rest) {
+                let p = pal[usize::from(idx)];
+                *o = [p[0] as u16, p[1] as u16, p[2] as u16, p[3] as u16];
+            }
+        }
+        return out;
+    }
+
+    let shift = (kx + ky) as i32;
+    let half = _mm_set1_epi32(1 << (shift - 1));
+    let sh = _mm_cvtsi32_si128(shift);
+    let mut acc = vec![_mm_setzero_si128(); dst_w];
+
+    macro_rules! load_pal {
+        ($idx:expr) => {
+            // SAFETY: `pal` has 256 entries and `$idx` is a `u8`.
+            unsafe { _mm_loadu_si128(pal.as_ptr().add(usize::from($idx)).cast()) }
+        };
+    }
+
+    for oy in 0..dst_h {
+        acc.fill(_mm_setzero_si128());
+        for dy in 0..by {
+            let sy = oy * by + dy;
+            let srow = &raw[sy * row_stride + 1..sy * row_stride + 1 + src_w];
+            if bx == 8 {
+                for (a, chunk) in acc.iter_mut().zip(srow.as_chunks::<8>().0) {
+                    if let Some(tu) = trans_u64
+                        && u64::from_ne_bytes(*chunk) == tu
+                    {
+                        continue;
+                    }
+                    let mut sum = *a;
+                    sum = _mm_add_epi32(sum, load_pal!(chunk[0]));
+                    sum = _mm_add_epi32(sum, load_pal!(chunk[1]));
+                    sum = _mm_add_epi32(sum, load_pal!(chunk[2]));
+                    sum = _mm_add_epi32(sum, load_pal!(chunk[3]));
+                    sum = _mm_add_epi32(sum, load_pal!(chunk[4]));
+                    sum = _mm_add_epi32(sum, load_pal!(chunk[5]));
+                    sum = _mm_add_epi32(sum, load_pal!(chunk[6]));
+                    sum = _mm_add_epi32(sum, load_pal!(chunk[7]));
+                    *a = sum;
+                }
+            } else if bx == 4 {
+                let (acc_pairs, acc_tail) = acc.as_chunks_mut::<2>();
+                let (in_8, in_tail) = srow.as_chunks::<8>();
+                for (ac, chunk) in acc_pairs.iter_mut().zip(in_8) {
+                    if let Some(tu) = trans_u64
+                        && u64::from_ne_bytes(*chunk) == tu
+                    {
+                        continue;
+                    }
+                    let p01 = _mm_add_epi32(load_pal!(chunk[0]), load_pal!(chunk[1]));
+                    let p23 = _mm_add_epi32(load_pal!(chunk[2]), load_pal!(chunk[3]));
+                    ac[0] = _mm_add_epi32(ac[0], _mm_add_epi32(p01, p23));
+                    let q01 = _mm_add_epi32(load_pal!(chunk[4]), load_pal!(chunk[5]));
+                    let q23 = _mm_add_epi32(load_pal!(chunk[6]), load_pal!(chunk[7]));
+                    ac[1] = _mm_add_epi32(ac[1], _mm_add_epi32(q01, q23));
+                }
+                for (a, chunk) in acc_tail.iter_mut().zip(in_tail.chunks_exact(4)) {
+                    let p01 = _mm_add_epi32(load_pal!(chunk[0]), load_pal!(chunk[1]));
+                    let p23 = _mm_add_epi32(load_pal!(chunk[2]), load_pal!(chunk[3]));
+                    *a = _mm_add_epi32(*a, _mm_add_epi32(p01, p23));
+                }
+            } else if bx == 2 {
+                let (acc_quads, acc_tail) = acc.as_chunks_mut::<4>();
+                let (in_8, in_tail) = srow.as_chunks::<8>();
+                for (ac, chunk) in acc_quads.iter_mut().zip(in_8) {
+                    if let Some(tu) = trans_u64
+                        && u64::from_ne_bytes(*chunk) == tu
+                    {
+                        continue;
+                    }
+                    ac[0] = _mm_add_epi32(
+                        ac[0],
+                        _mm_add_epi32(load_pal!(chunk[0]), load_pal!(chunk[1])),
+                    );
+                    ac[1] = _mm_add_epi32(
+                        ac[1],
+                        _mm_add_epi32(load_pal!(chunk[2]), load_pal!(chunk[3])),
+                    );
+                    ac[2] = _mm_add_epi32(
+                        ac[2],
+                        _mm_add_epi32(load_pal!(chunk[4]), load_pal!(chunk[5])),
+                    );
+                    ac[3] = _mm_add_epi32(
+                        ac[3],
+                        _mm_add_epi32(load_pal!(chunk[6]), load_pal!(chunk[7])),
+                    );
+                }
+                for (a, chunk) in acc_tail.iter_mut().zip(in_tail.chunks_exact(2)) {
+                    *a = _mm_add_epi32(*a, _mm_add_epi32(load_pal!(chunk[0]), load_pal!(chunk[1])));
+                }
+            } else {
+                for (a, chunk) in acc.iter_mut().zip(srow.chunks_exact(bx)) {
+                    let mut sum = *a;
+                    for &idx in chunk {
+                        sum = _mm_add_epi32(sum, load_pal!(idx));
+                    }
+                    *a = sum;
+                }
+            }
+        }
+        let orow = &mut out[oy * dst_w..(oy + 1) * dst_w];
+        for (o, &a) in orow.iter_mut().zip(&acc) {
+            let avg = _mm_srl_epi32(_mm_add_epi32(a, half), sh);
+            let packed = _mm_packus_epi32(avg, avg);
+            // SAFETY: `o` is 8 writable bytes (`[u16; 4]`).
+            unsafe { _mm_storel_epi64(o.as_mut_ptr().cast(), packed) };
+        }
+    }
+    out
+}
+
+/// Decodes `part` of the image into `output`, at least its [`Size::bytes`]
+/// long, as `form` says, and returns the image's size, charging `work` for
+/// what it takes beyond [`read_work`](super::read_work): its filtered bytes
+/// and pixels before it inflates them, the deflate blocks it then reads, no
+/// more than `work` has left for, and its color conversion's tables. It
+/// holds up to 64 KiB of filtered rows, or 32 KiB and two where these take
+/// more, and up to six rows of pixels, and five more for averages: as much for
+/// each pass of an interlaced image that is averaged.
+/// O(compressed bytes + pixels).
+pub fn decode(
+    data: &[u8],
+    part: &Part,
+    form: Form,
+    work: &mut Work,
+    output: &mut [u8],
+) -> Result<Size, Error> {
+    let header = header(data)?;
+    let size = Size {
+        width: header.width as u32,
+        height: header.height as u32,
+    };
+
+    let (metadata, data_chunks) = parse_metadata(data, &header)?;
 
     let passes = header.passes();
     let filtered = |pass: &Pass| pass.height * header.layout(pass.width).row;
