@@ -116,10 +116,6 @@ const EXCLUDED: &[(&str, &str)] = &[
         "BackgroundImage, from the deprecated enable-background",
     ),
     (
-        "filters/filter-functions",
-        "CSS filter functions are not in the design's filter list",
-    ),
-    (
         "filters/feComponentTransfer",
         "a primitive outside the design's list",
     ),
@@ -198,10 +194,6 @@ const FEATURES: &[(&str, &str)] = &[
         "conditional processing beyond switch's rule",
     ),
     (
-        "requiredExtensions",
-        "conditional processing beyond switch's rule",
-    ),
-    (
         "font-size",
         "font sizes, which em and ex units would follow",
     ),
@@ -234,7 +226,7 @@ const FEATURES: &[(&str, &str)] = &[
     ),
     ("var(", "CSS custom properties outside SVG-in-OpenType"),
     (
-        "plus-lighter",
+        "mix-blend-mode:plus-lighter",
         "plus-lighter, a blend mode of Compositing Level 2",
     ),
 ];
@@ -312,6 +304,7 @@ const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
             "filters/filter/with-subregion-2",
             "filters/filter/with-subregion-3",
             "filters/filter/without-region-and-filterUnits=userSpaceOnUse",
+            "filters/filter-functions/two-exact-urls",
         ],
     ),
     (
@@ -481,6 +474,7 @@ const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
             "filters/filter/region-with-stroke",
             "filters/filter/transform-on-shape-with-filter-region",
             "filters/filter/with-region",
+            "filters/filter-functions/two-urls",
         ],
     ),
     (
@@ -554,11 +548,23 @@ const KNOWN: &[(&str, Option<u8>, &[&str])] = &[
 ];
 
 /// Whether an `href` of `text` points outside the document or at an image
-/// format the design does not draw. O(n).
+/// format the design does not draw. Link targets on `<a>` elements are ignored
+/// by design, and bare names without `:`, `/`, or `.` are malformed same-document
+/// ids rather than external references. O(n).
 fn external(text: &str) -> bool {
-    let mut rest = text;
-    while let Some(at) = rest.find("href=") {
-        rest = &rest[at + 5..];
+    let mut offset = 0;
+    while let Some(at) = text[offset..].find("href=") {
+        let start = offset + at;
+        offset = start + 5;
+        let on_link = text[..start].rfind('<').is_some_and(|tag| {
+            text[tag + 1..]
+                .strip_prefix('a')
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        });
+        if on_link {
+            continue;
+        }
+        let rest = &text[offset..];
         let quote = rest.chars().next();
         let value = match quote {
             Some(q @ ('"' | '\'')) => rest[1..].split(q).next().unwrap_or(""),
@@ -567,7 +573,8 @@ fn external(text: &str) -> bool {
         let value = value.trim();
         let allowed = value.starts_with('#')
             || value.starts_with("data:image/png;base64,")
-            || value.starts_with("data:image/jpeg;base64,");
+            || value.starts_with("data:image/jpeg;base64,")
+            || (!value.is_empty() && !value.contains([':', '/', '.']));
         if !allowed {
             return true;
         }
@@ -1285,7 +1292,10 @@ fn main() -> ExitCode {
             .or_else(|| {
                 external(&text).then_some("references outside the document or other image formats")
             })
-            .or_else(|| filter_function(&text).then_some("CSS filter functions"));
+            .or_else(|| {
+                filter_function(&text)
+                    .then_some("CSS filter functions are not in the design's filter list")
+            });
         if let Some(reason) = feature {
             entry[5] += 1;
             *reasons.entry(reason).or_default() += 1;
