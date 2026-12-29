@@ -174,7 +174,8 @@ fn copy_inline(dst: &mut [u8], src: &[u8]) {
     // slices do not overlap.
     unsafe {
         while rem >= 16 {
-            d.cast::<u64>().write_unaligned(s.cast::<u64>().read_unaligned());
+            d.cast::<u64>()
+                .write_unaligned(s.cast::<u64>().read_unaligned());
             d.add(8)
                 .cast::<u64>()
                 .write_unaligned(s.add(8).cast::<u64>().read_unaligned());
@@ -183,19 +184,22 @@ fn copy_inline(dst: &mut [u8], src: &[u8]) {
             rem -= 16;
         }
         if rem >= 8 {
-            d.cast::<u64>().write_unaligned(s.cast::<u64>().read_unaligned());
+            d.cast::<u64>()
+                .write_unaligned(s.cast::<u64>().read_unaligned());
             d = d.add(8);
             s = s.add(8);
             rem -= 8;
         }
         if rem >= 4 {
-            d.cast::<u32>().write_unaligned(s.cast::<u32>().read_unaligned());
+            d.cast::<u32>()
+                .write_unaligned(s.cast::<u32>().read_unaligned());
             d = d.add(4);
             s = s.add(4);
             rem -= 4;
         }
         if rem >= 2 {
-            d.cast::<u16>().write_unaligned(s.cast::<u16>().read_unaligned());
+            d.cast::<u16>()
+                .write_unaligned(s.cast::<u16>().read_unaligned());
             d = d.add(2);
             s = s.add(2);
             rem -= 2;
@@ -547,7 +551,10 @@ impl Drawer {
             target,
         );
         if width != stride {
-            for (dst, row) in out.chunks_mut(stride).zip(self.rows[..pixels].chunks_exact(width)) {
+            for (dst, row) in out
+                .chunks_mut(stride)
+                .zip(self.rows[..pixels].chunks_exact(width))
+            {
                 copy_inline(dst, row);
             }
         }

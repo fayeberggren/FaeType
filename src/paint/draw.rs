@@ -101,11 +101,7 @@ pub(super) fn draw(
     emit: &mut Emit,
 ) -> Result<(), Error> {
     images.keep(plan.room);
-    let spare = scratch
-        .spare_held
-        .drain(..)
-        .map(Tiles::from_held)
-        .collect();
+    let spare = scratch.spare_held.drain(..).map(Tiles::from_held).collect();
     let mut surface = Tiles::from_held(std::mem::take(&mut scratch.surface_held));
     let mut drawing = Drawing {
         drawer,
@@ -221,7 +217,8 @@ impl<'a> Drawing<'a, '_, '_, '_> {
                         Shader::Solid(color) => onto.draw(Solid::new(*color), self.cover),
                         Shader::Gradient(gradient) => {
                             if self.tile_scratch.is_empty() {
-                                self.tile_scratch.push([CLEAR; super::tiles::COLUMNS * super::tiles::ROWS]);
+                                self.tile_scratch
+                                    .push([CLEAR; super::tiles::COLUMNS * super::tiles::ROWS]);
                             }
                             onto.draw(Shade::new(gradient, &mut self.tile_scratch[0]), self.cover);
                         }

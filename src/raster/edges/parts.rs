@@ -498,9 +498,7 @@ impl Parts {
         empty_for(&mut self.numbers, n);
         self.numbers.resize(n, 0);
         let mut last = if compared {
-            groups
-                .iter()
-                .fold(1, |last, group| last.max(2 * group + 1))
+            groups.iter().fold(1, |last, group| last.max(2 * group + 1))
         } else {
             1
         };

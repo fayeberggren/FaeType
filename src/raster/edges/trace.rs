@@ -300,9 +300,9 @@ impl Trace {
     /// O(c + n²) for c curves and n contours, up to 64 of them (or O(c) past that).
     #[inline(always)]
     pub(super) fn number<L: Lanes>(&mut self, l: L, cubics: bool) {
-        let extent = self
-            .parts
-            .number_or_extent(l, &self.eights, &self.contours, self.extent, cubics);
+        let extent =
+            self.parts
+                .number_or_extent(l, &self.eights, &self.contours, self.extent, cubics);
         self.extent = Some(extent);
     }
 

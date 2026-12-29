@@ -678,7 +678,14 @@ impl<'o, I: Iterator<Item = &'o mut [u8]>> EncodeBand<'_, '_, I> {
             for (out, _) in out.iter_mut().zip(own.clone()) {
                 *out = self.rows.next().unwrap_or_default();
             }
-            encode_strip::<N>(self.tiles, y, form, above, &mut out[..own.len()], self.painted);
+            encode_strip::<N>(
+                self.tiles,
+                y,
+                form,
+                above,
+                &mut out[..own.len()],
+                self.painted,
+            );
             let last: &mut [u8] = std::mem::take(&mut out[own.len() - 1]);
             above = last;
         }

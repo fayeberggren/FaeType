@@ -719,7 +719,8 @@ struct Colors<'a> {
 impl Task for Colors<'_> {
     #[inline(always)]
     fn run(self) {
-        self.gradient.paint_inline(self.place, self.covers, self.out);
+        self.gradient
+            .paint_inline(self.place, self.covers, self.out);
     }
 }
 

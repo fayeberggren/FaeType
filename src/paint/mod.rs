@@ -69,8 +69,8 @@ use crate::image::pixels::Pixel;
 use crate::raster::Raster;
 use crate::raster::edges::Drawer;
 use crate::stroke::StrokeStyle;
-use draw::draw;
 pub(crate) use draw::PaintScratch;
+use draw::draw;
 use image::Bytes;
 use pixels::Form;
 use plan::Plan;
@@ -589,8 +589,14 @@ impl Prepared<'_> {
         let Raster { width, height, .. } = self.area;
         let row = width as usize * form.bytes();
         let (mut pixels, bytes) = (Vec::new(), row * height as usize);
-        self.planned
-            .draw(&mut images, (drawer, scratch), form, &mut pixels, bytes, row)?;
+        self.planned.draw(
+            &mut images,
+            (drawer, scratch),
+            form,
+            &mut pixels,
+            bytes,
+            row,
+        )?;
         Ok(Picture {
             width,
             height,
