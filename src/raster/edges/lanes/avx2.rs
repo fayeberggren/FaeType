@@ -262,7 +262,7 @@ unsafe fn rows_of([a, b, c, d, e, f, g, h]: [__m256; 8]) -> [__m256; 8] {
 
 /// Local 16-lane prefix sums of `v` starting from 0 and the broadcast sum of
 /// all 16 lanes, independent of the incoming carry so consecutive chunks chain
-/// in one cycle.
+/// in one cycle. O(1).
 ///
 /// # Safety
 ///
@@ -286,7 +286,7 @@ unsafe fn prefix_of(v: __m256i) -> (__m256i, __m256i) {
 /// Branchless [`Lanes::light`] of 16 already-loaded changes, updating the
 /// running sum, greatest magnitude, and (when `UPDATE_LIGHT`) cached solid
 /// light vector. Eliminates per-chunk `testz` branch mispredictions on dense
-/// edge crossings.
+/// edge crossings. O(1).
 ///
 /// # Safety
 ///
@@ -328,6 +328,7 @@ unsafe fn half_loaded<const EVEN_ODD: bool, const KEEP: bool, const UPDATE_LIGHT
 
 /// Branchless [`Lanes::light`] of 32 already-loaded changes (two 16-pixel
 /// halves), packing all 32 output bytes in one `vpackuswb` + 32-byte store.
+/// O(1).
 ///
 /// # Safety
 ///
@@ -387,7 +388,7 @@ unsafe fn pair_loaded<const EVEN_ODD: bool, const KEEP: bool, const UPDATE_LIGHT
 
 /// [`pair_loaded`] of 32 pixels: skips 32 unchanged pixels at once, and
 /// resolves active blocks branchlessly 32 pixels at a time from the already-loaded
-/// vectors.
+/// vectors. O(1).
 ///
 /// # Safety
 ///
@@ -436,6 +437,7 @@ impl Vertical for Avx2 {
 
 impl Lanes for Avx2 {
     type Perm = I;
+    const FAST_PERMUTE: bool = true;
 
     #[inline(always)]
     fn apart<R>(self, f: impl FnOnce() -> R) -> R {

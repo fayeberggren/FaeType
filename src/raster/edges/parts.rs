@@ -430,8 +430,8 @@ impl Parts {
             }
             let mut groups = [0u32; SMALL_CONTOURS];
             let mut crossing = 0u64;
-            for i in 0..c {
-                crossing |= meets[i] & (1u64 << i);
+            for (i, &mask) in meets[..c].iter().enumerate() {
+                crossing |= mask & (1u64 << i);
             }
             Self::group_in::<L, SMALL_CONTOURS>(l, curves, &meets[..c], &mut groups[..c]);
             if crossing == 0 && groups[..c].iter().all(|&group| group == 0) {
@@ -468,8 +468,8 @@ impl Parts {
                 if compared {
                     self.compare(l, curves, n, within, cubics, &mut meets[..c]);
                     crossing = 0;
-                    for i in 0..c {
-                        crossing |= meets[i] & (1u64 << i);
+                    for (i, &mask) in meets[..c].iter().enumerate() {
+                        crossing |= mask & (1u64 << i);
                     }
                     if c > 1 {
                         Self::group_in::<L, CONTOURS>(l, curves, &meets[..c], &mut groups[..c]);

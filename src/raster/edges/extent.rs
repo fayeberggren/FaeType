@@ -176,6 +176,8 @@ impl Shape {
         at_level!(Kernel::chosen(), l => self.covers(l, [x0, y0, x1, y1]))
     }
 
+    /// Tests whether the outline covers `[x0, y0, x1, y1]` in 1/1.024 px. O(p)
+    /// for p pieces.
     #[inline(always)]
     fn covers<L: Lanes>(&self, l: L, [x0, y0, x1, y1]: [i64; 4]) -> bool {
         // At the area's top, and over its height.

@@ -58,6 +58,9 @@ pub trait Vertical: Copy {
 pub trait Lanes: Vertical<F: Floats<I = Self::I>, I: Ints> {
     /// A prepared lane permutation for [`Lanes::pick_f`] and [`Lanes::pick_i`].
     type Perm: Copy;
+    /// Whether an arbitrary 8-lane permute is a single hardware instruction
+    /// (true on AVX2, false on 4-wide SSE4.2/NEON and scalar).
+    const FAST_PERMUTE: bool = false;
 
     /// Calls `f` as a function of its own, compiled for the level.
     fn apart<R>(self, f: impl FnOnce() -> R) -> R;

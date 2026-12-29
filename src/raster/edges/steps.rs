@@ -24,18 +24,18 @@ pub struct Page<'a> {
 /// The changes past the last pixel that a step may name.
 pub const PAST: usize = 4;
 
-/// Steps that wait for a batch of eight, staged in 32-byte aligned 8-lane
-/// arrays so merging uses register rotations/blends with zero overlapping
-/// stack store-to-load stalls.
+/// Steps that wait for a batch of eight, staged in 32-byte aligned buffers.
+/// Uses cyclic lane rotation on levels with a single-instruction 8-lane
+/// permute (AVX2) and linear two-chunk staging on 4-wide/scalar levels.
 #[repr(align(32))]
 struct Waiting {
     /// The numbers of the pieces of those before the first `old`.
     p: [[i32; 8]; 8],
     /// For each waiting step its row or column, its part number, and (from
     /// `old` on) its piece's lane in the eight currently being added.
-    lines: [i32; 8],
-    parts: [i32; 8],
-    lanes: [i32; 8],
+    lines: [[i32; 8]; 2],
+    parts: [[i32; 8]; 2],
+    lanes: [[i32; 8]; 2],
     old: usize,
     count: usize,
 }
@@ -45,9 +45,9 @@ impl Waiting {
     fn none() -> Self {
         Waiting {
             p: [[0; 8]; 8],
-            lines: [0; 8],
-            parts: [0; 8],
-            lanes: [0; 8],
+            lines: [[0; 8]; 2],
+            parts: [[0; 8]; 2],
+            lanes: [[0; 8]; 2],
             old: 0,
             count: 0,
         }
@@ -250,7 +250,7 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
             }
         }
         if wait.count > wait.old {
-            let lanes = l.load_wholes(&wait.lanes);
+            let lanes = l.load_wholes(&wait.lanes[0]);
             let perm = l.perm(lanes);
             let first = wait.first(l, p, perm);
             wait.p = [
@@ -281,12 +281,37 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
     ) {
         let l = self.l;
         let at = wait.count;
-        let (p, batch_lines, parts) = if at == 0 {
+        let (p, batch_lines, parts) = if !L::FAST_PERMUTE {
+            wait.lines.as_flattened_mut()[at..][..8].copy_from_slice(&lines.array());
+            wait.lanes.as_flattened_mut()[at..][..8].copy_from_slice(&lanes.array());
+            if MARK {
+                let perm = l.perm(lanes);
+                wait.parts.as_flattened_mut()[at..][..8]
+                    .copy_from_slice(&l.pick_i(placed.part, perm).array());
+            }
+            let total = at + count;
+            if total < 8 {
+                wait.count = total;
+                return;
+            }
+            let merged_lanes = l.load_wholes(&wait.lanes[0]);
+            let perm = l.perm(merged_lanes);
+            let p = wait.first(l, &placed.p, perm);
+            let batch_lines = l.load_wholes(&wait.lines[0]);
+            let parts = if MARK { wait.parts[0] } else { [0; 8] };
+            wait.lines[0] = wait.lines[1];
+            wait.lanes[0] = wait.lanes[1];
+            if MARK {
+                wait.parts[0] = wait.parts[1];
+            }
+            (wait.count, wait.old) = (total - 8, 0);
+            (p, batch_lines, parts)
+        } else if at == 0 {
             if count < 8 {
-                wait.lines = lines.array();
-                wait.lanes = lanes.array();
+                wait.lines[0] = lines.array();
+                wait.lanes[0] = lanes.array();
                 if MARK {
-                    wait.parts = l.pick_i(placed.part, l.perm(lanes)).array();
+                    wait.parts[0] = l.pick_i(placed.part, l.perm(lanes)).array();
                 }
                 wait.count = count;
                 return;
@@ -313,11 +338,11 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
             let mask = l.load_wholes(&FROM_LANE[at]);
             let new_lines = l.pick_i(lines, rot);
             let new_lanes = l.pick_i(lanes, rot);
-            let merged_lines = l.load_wholes(&wait.lines).or(new_lines, mask);
-            let merged_lanes = l.load_wholes(&wait.lanes).or(new_lanes, mask);
+            let merged_lines = l.load_wholes(&wait.lines[0]).or(new_lines, mask);
+            let merged_lanes = l.load_wholes(&wait.lanes[0]).or(new_lanes, mask);
             let (new_parts, merged_parts) = if MARK {
                 let np = l.pick_i(placed.part, l.perm(new_lanes));
-                let mp = l.load_wholes(&wait.parts).or(np, mask);
+                let mp = l.load_wholes(&wait.parts[0]).or(np, mask);
                 (np, mp)
             } else {
                 let z = l.wholes(0);
@@ -325,10 +350,10 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
             };
             let total = at + count;
             if total < 8 {
-                wait.lines = merged_lines.array();
-                wait.lanes = merged_lanes.array();
+                wait.lines[0] = merged_lines.array();
+                wait.lanes[0] = merged_lanes.array();
                 if MARK {
-                    wait.parts = merged_parts.array();
+                    wait.parts[0] = merged_parts.array();
                 }
                 wait.count = total;
                 return;
@@ -336,10 +361,10 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
             let perm = l.perm(merged_lanes);
             let p = wait.first(l, &placed.p, perm);
             let parts = if MARK { merged_parts.array() } else { [0; 8] };
-            wait.lines = new_lines.array();
-            wait.lanes = new_lanes.array();
+            wait.lines[0] = new_lines.array();
+            wait.lanes[0] = new_lanes.array();
             if MARK {
-                wait.parts = new_parts.array();
+                wait.parts[0] = new_parts.array();
             }
             (wait.count, wait.old) = (total - 8, 0);
             (p, merged_lines, parts)
@@ -383,9 +408,9 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
         if wait.count > 0 {
             // A piece of zeros changes nothing in line 0.
             let some = l.wholes(wait.count as i32).above(l.load_wholes(&LANES));
-            let lines = l.load_wholes(&wait.lines) & some;
+            let lines = l.load_wholes(&wait.lines[0]) & some;
             let parts = if MARK {
-                (l.load_wholes(&wait.parts) & some).array()
+                (l.load_wholes(&wait.parts[0]) & some).array()
             } else {
                 [0; 8]
             };

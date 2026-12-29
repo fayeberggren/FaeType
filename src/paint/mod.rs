@@ -590,7 +590,7 @@ impl Prepared<'_> {
         let row = width as usize * form.bytes();
         let (mut pixels, bytes) = (Vec::new(), row * height as usize);
         self.planned
-            .draw(&mut images, drawer, scratch, form, &mut pixels, bytes, row)?;
+            .draw(&mut images, (drawer, scratch), form, &mut pixels, bytes, row)?;
         Ok(Picture {
             width,
             height,
@@ -706,8 +706,7 @@ impl<'a> Planned<'a> {
     fn draw(
         self,
         images: &mut Images,
-        drawer: &mut Drawer,
-        scratch: &mut PaintScratch,
+        (drawer, scratch): (&mut Drawer, &mut PaintScratch),
         form: Form,
         pixels: &mut Vec<u8>,
         bytes: usize,
@@ -725,7 +724,7 @@ impl<'a> Planned<'a> {
             // Clear without a drawing to begin it.
             let mut pixels = vec![0; if drawings.is_empty() { bytes } else { 0 }];
             for planned in drawings {
-                planned.draw(images, drawer, scratch, form, &mut pixels, bytes, row)?;
+                planned.draw(images, (drawer, scratch), form, &mut pixels, bytes, row)?;
             }
             images.drawn.insert(key, pixels);
             drawn.push(key);
@@ -744,7 +743,7 @@ impl<'a> Planned<'a> {
                 let len = row.len();
                 &mut row[start.min(len)..end.min(len)]
             });
-            surface.draw(self.ops, parts, images, drawer, scratch, form, rows)?;
+            surface.draw(self.ops, parts, images, (drawer, scratch), form, rows)?;
         }
         for key in drawn {
             images.drawn.remove(&key);
@@ -862,8 +861,7 @@ impl Surface {
         ops: &[Op],
         parts: Parts,
         images: &mut Images,
-        drawer: &mut Drawer,
-        scratch: &mut PaintScratch,
+        (drawer, scratch): (&mut Drawer, &mut PaintScratch),
         form: Form,
         mut rows: impl Iterator<Item = &'p mut [u8]>,
     ) -> Result<(), Error> {

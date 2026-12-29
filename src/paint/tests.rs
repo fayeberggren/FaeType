@@ -1791,8 +1791,7 @@ fn images_past_the_memory_take_turns() {
             ops,
             parts,
             images,
-            &mut Drawer::default(),
-            &mut PaintScratch::default(),
+            (&mut Drawer::default(), &mut PaintScratch::default()),
             Form::Srgb,
             rows,
         );
@@ -1859,8 +1858,7 @@ fn image(
     let images = &mut Images::default();
     planned.draw(
         images,
-        &mut Drawer::default(),
-        &mut PaintScratch::default(),
+        (&mut Drawer::default(), &mut PaintScratch::default()),
         Form::Straight,
         &mut pixels,
         bytes,
