@@ -184,20 +184,26 @@ pub(super) fn look(
         watches.begin();
     }
     let told = watches.as_ref().is_some_and(|watches| !watches.everything);
-    let (config, config_stamps, config_sum) = match (&before.rests, &options.config) {
-        (Rests::Config(config), _) if told => (Arc::clone(config), Vec::new(), 0),
-        (_, None) => (Arc::default(), Vec::new(), 0),
-        (_, Some(root)) => {
-            let (config, stamps, sum) = Config::load_cached(
-                root,
-                &options.environment,
-                store,
-                trusted,
-                watches.as_deref_mut(),
-            );
-            (config, stamps, sum.unwrap_or(0))
-        }
-    };
+    let (config, config_stamps, config_sum, config_stamps_complete) =
+        match (&before.rests, &options.config) {
+            (Rests::Config(config), _) if told => (Arc::clone(config), Vec::new(), 0, false),
+            (_, None) => (Arc::default(), Vec::new(), 0, true),
+            (_, Some(root)) => {
+                let loaded = Config::load_cached(
+                    root,
+                    &options.environment,
+                    store,
+                    trusted,
+                    watches.as_deref_mut(),
+                );
+                (
+                    loaded.config,
+                    loaded.stamps,
+                    loaded.sum.unwrap_or(0),
+                    loaded.stamps_complete,
+                )
+            }
+        };
     let roots = roots(options, &config);
     let accept = |path: &Path| config.select.accepts_path(path);
     let filters = config.select.filters_paths();
@@ -207,7 +213,8 @@ pub(super) fn look(
     if let Some(watches) = watches {
         watches.end(walk.unreadable == 0 && configured);
     }
-    let whole = !told && walk.retried == 0 && configured && !config.relative;
+    let whole =
+        !told && walk.retried == 0 && configured && !config.relative && config_stamps_complete;
 
     let mut sum = before.sum.filter(|_| index.is_none());
     let changed = index.is_some();

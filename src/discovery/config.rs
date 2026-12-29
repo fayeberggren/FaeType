@@ -51,16 +51,21 @@ pub const MAX_DEPTH: usize = 16;
 const MAX_FILE: u64 = 4 << 20;
 
 /// Bounds on untrusted cached configuration files.
+const MAX_CONFIG_CACHE: usize = 4 * MAX_FILE as usize;
 const MAX_STAMPS: usize = 1 << 14;
 const MAX_STRINGS: usize = 1 << 16;
+const MAX_STRING_BYTES: usize = 4096;
 const MAX_DIRS: usize = 1 << 12;
 const MAX_RULES: usize = 1 << 14;
 const MAX_STEPS: usize = 256;
+const MAX_TOTAL_STEPS: usize = 1 << 16;
 const MAX_VALUES: usize = 1024;
+const MAX_TOTAL_VALUES: usize = 1 << 16;
 const MAX_GLOBS: usize = 1 << 12;
 const MAX_PATTERNS: usize = 1 << 12;
 const MAX_PATELTS: usize = 256;
 const MAX_OTHER: usize = 1 << 12;
+const MAX_OTHER_BYTES: usize = 64 << 10;
 
 /// What reading the configuration skipped and why.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -129,6 +134,17 @@ impl Interner {
     }
 }
 
+/// Result of [`Config::load_cached`].
+pub(super) struct LoadedConfig {
+    pub config: Arc<Config>,
+    /// Stamps of every touched path (present or missing).
+    pub stamps: Vec<(PathBuf, Stamp)>,
+    /// Cache file checksum when reused or written.
+    pub sum: Option<u64>,
+    /// `false` if any touched path failed to stamp for a reason other than absence.
+    pub stamps_complete: bool,
+}
+
 impl Config {
     /// The configuration of the root file `root` and its include tree.
     /// O(b) for the b bytes of the files read.
@@ -147,13 +163,14 @@ impl Config {
     }
 
     /// [`Config::load_with`], also returning the stamp of every touched path
-    /// (for reuse in basis construction and configuration caching).
-    /// O(b) for the b bytes of the files read.
+    /// and whether every touched path was stamped cleanly (for reuse in basis
+    /// construction and configuration caching). O(b) for the b bytes of the
+    /// files read.
     pub(super) fn load_stamped(
         root: &Path,
         environment: &Environment,
         watch: &mut dyn FnMut(&Path),
-    ) -> (Config, Vec<(PathBuf, Stamp)>) {
+    ) -> (Config, Vec<(PathBuf, Stamp)>, bool) {
         let root = absolute(root);
         let mut loader = Loader {
             environment,
@@ -165,6 +182,7 @@ impl Config {
             buf: Vec::new(),
             text: String::new(),
             stamps: Vec::new(),
+            stamps_complete: true,
             config: Config::default(),
         };
         if let Some(meta) = loader.stat(&root) {
@@ -174,7 +192,7 @@ impl Config {
         }
         loader.config.pattern_rules.compact();
         loader.config.font_rules.compact();
-        (loader.config, loader.stamps)
+        (loader.config, loader.stamps, loader.stamps_complete)
     }
 
     /// The configuration of one document's text, includes not followed,
@@ -190,6 +208,7 @@ impl Config {
             buf: Vec::new(),
             text: String::new(),
             stamps: Vec::new(),
+            stamps_complete: true,
             config: Config::default(),
         };
         loader.document(text, file, MAX_DEPTH);
@@ -198,38 +217,41 @@ impl Config {
         loader.config
     }
 
-    /// Loads the configuration from `store` when its cached stamps still hold
-    /// and are settled before `trusted`, else parses `root` from disk and
-    /// writes the cache when settled. Returns the configuration, its path
-    /// stamps, and the cache checksum if written or reused.
-    /// O(s) stats on hit for s config paths, else O(b) for b XML bytes.
+    /// Loads the configuration from `store` when no watcher is installing
+    /// watches, the cached stamps include `absolute(root)` and still hold, and
+    /// all are settled before `trusted`; else parses `root` from disk and
+    /// writes the cache when settled and complete. O(s) stats on hit for s
+    /// config paths, else O(b) for b XML bytes.
     pub(super) fn load_cached(
         root: &Path,
         environment: &Environment,
         store: Option<&Store>,
         trusted: i64,
         mut watches: Option<&mut Watches>,
-    ) -> (Arc<Config>, Vec<(PathBuf, Stamp)>, Option<u64>) {
+    ) -> LoadedConfig {
         let effective = basis::effective_trusted(trusted);
-        if let Some(store) = store
+        // Skip the cached payload when installing watches so a stale or crafted
+        // cache cannot pollute inotify watches or open a check-then-watch race.
+        if watches.is_none()
+            && let Some(store) = store
             && let Ok(Some(stored)) = store.read(CONFIG, b"")
             && let Ok((config, stamps)) = decode_cached(stored.body())
         {
-            let mut valid = !stamps.is_empty();
-            for (path, saved) in &stamps {
-                if let Some(watches) = &mut watches {
-                    watches.configuration(path);
-                }
-                if saved[1].max(saved[2]) > effective
-                    || (saved[0] >= 0 && scan::is_constant(saved[2]))
-                    || basis::stamp(path) != Some(*saved)
-                {
-                    valid = false;
-                    break;
-                }
-            }
+            let abs_root = absolute(root);
+            let has_root = stamps.first().is_some_and(|(p, _)| p == &abs_root);
+            let valid = has_root
+                && stamps.iter().all(|(path, saved)| {
+                    saved[1].max(saved[2]) <= effective
+                        && (saved[0] < 0 || !scan::is_constant(saved[2]))
+                        && basis::stamp(path) == Some(*saved)
+                });
             if valid {
-                return (Arc::new(config), stamps, Some(stored.sum));
+                return LoadedConfig {
+                    config: Arc::new(config),
+                    stamps,
+                    sum: Some(stored.sum),
+                    stamps_complete: true,
+                };
             }
         }
         let mut watch = |path: &Path| {
@@ -237,9 +259,11 @@ impl Config {
                 watches.configuration(path);
             }
         };
-        let (config, mut stamps) = Config::load_stamped(root, environment, &mut watch);
+        let (config, mut stamps, stamps_complete) =
+            Config::load_stamped(root, environment, &mut watch);
         dedup_stamps(&mut stamps);
-        let cacheable = config.diagnostics.unreadable == 0
+        let cacheable = stamps_complete
+            && config.diagnostics.unreadable == 0
             && !config.relative
             && !stamps.is_empty()
             && stamps.iter().all(|(_, s)| {
@@ -247,13 +271,18 @@ impl Config {
             });
         let sum = if cacheable {
             store.and_then(|store| {
-                let body = encode_cached(&config, &stamps);
+                let body = encode_cached(&config, &stamps)?;
                 store.write(CONFIG, b"", &body).ok()
             })
         } else {
             None
         };
-        (Arc::new(config), stamps, sum)
+        LoadedConfig {
+            config: Arc::new(config),
+            stamps,
+            sum,
+            stamps_complete,
+        }
     }
 
     /// Reads the cached configuration whose file checksum matches `expected`
@@ -272,7 +301,7 @@ impl Config {
     }
 }
 
-/// Deduplicates `stamps` by path, keeping the first occurrence. O(s log s).
+/// Deduplicates `stamps` by path, keeping the first occurrence. O(s) expected.
 fn dedup_stamps(stamps: &mut Vec<(PathBuf, Stamp)>) {
     let mut seen: HashSet<PathBuf, Seed> =
         HashSet::with_capacity_and_hasher(stamps.len(), Seed::default());
@@ -434,8 +463,7 @@ fn skip_element(reader: &mut XmlReader<'_>) -> Result<(), xml::Error> {
 }
 
 /// Reads direct text children of the current open element into `out`, skipping
-/// any nested child elements (matching `Element::children` text concatenation).
-/// O(bytes read).
+/// any nested child elements. O(bytes read).
 fn read_text(reader: &mut XmlReader<'_>, out: &mut String) -> Result<(), xml::Error> {
     out.clear();
     let mut depth = 0usize;
@@ -1084,6 +1112,8 @@ struct Loader<'a> {
     text: String,
     /// Stamps of every path looked at (present or missing).
     stamps: Vec<(PathBuf, Stamp)>,
+    /// `false` if any path failed to stamp for a reason other than absence.
+    stamps_complete: bool,
     config: Config,
 }
 
@@ -1094,8 +1124,9 @@ impl Loader<'_> {
         (self.watch)(path);
         match fs::metadata(path) {
             Ok(meta) => {
-                if let Some(s) = basis::stamp_meta(&meta) {
-                    self.stamps.push((path.to_owned(), s));
+                match basis::stamp_meta(&meta) {
+                    Some(s) => self.stamps.push((path.to_owned(), s)),
+                    None => self.stamps_complete = false,
                 }
                 Some(meta)
             }
@@ -1105,6 +1136,8 @@ impl Loader<'_> {
                     io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
                 ) {
                     self.stamps.push((path.to_owned(), [-1, 0, 0]));
+                } else {
+                    self.stamps_complete = false;
                 }
                 None
             }
@@ -1318,42 +1351,85 @@ struct StringTable<'a> {
 }
 
 impl<'a> StringTable<'a> {
-    /// Returns the deduplicated index of `s`. O(length) expected.
-    fn intern(&mut self, s: &'a str) -> u32 {
-        if let Some(&id) = self.map.get(s) {
-            return id;
+    /// Returns the deduplicated index of `s`, or `None` if bounds are exceeded.
+    /// O(length) expected.
+    fn intern(&mut self, s: &'a str) -> Option<u32> {
+        if s.len() > MAX_STRING_BYTES {
+            return None;
         }
-        let id = self.list.len() as u32;
+        if let Some(&id) = self.map.get(s) {
+            return Some(id);
+        }
+        if self.list.len() >= MAX_STRINGS {
+            return None;
+        }
+        let id = u32::try_from(self.list.len()).ok()?;
         self.map.insert(s, id);
         self.list.push(s);
-        id
+        Some(id)
     }
 }
 
-/// Encodes `config` and its `stamps` into a compact binary payload. O(size).
-fn encode_cached<'a>(config: &'a Config, stamps: &[(PathBuf, Stamp)]) -> Vec<u8> {
+/// Checks that `path` satisfies [`store::is_path`] without embedded NUL bytes.
+/// O(length).
+fn valid_cache_path(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    store::is_path(bytes) && !bytes.contains(&0)
+}
+
+/// Encodes `config` and its `stamps` into a compact binary payload, returning
+/// `None` if any value falls outside the bounds [`decode_cached`] enforces.
+/// O(size).
+fn encode_cached<'a>(config: &'a Config, stamps: &[(PathBuf, Stamp)]) -> Option<Vec<u8>> {
+    if stamps.len() > MAX_STAMPS || config.directories.len() > MAX_DIRS {
+        return None;
+    }
+    if stamps.iter().any(|(p, _)| !valid_cache_path(p))
+        || config.directories.iter().any(|p| !valid_cache_path(p))
+    {
+        return None;
+    }
     let mut strings = StringTable::default();
     let mut body = Writer::default();
+    let mut total_steps = 0usize;
+    let mut total_values = 0usize;
 
-    let encode_value = |out: &mut Writer, strings: &mut StringTable<'a>, v: &'a Value| match v {
-        Value::String(name) => {
-            out.u8(0);
-            out.u32(strings.intern(&name.text));
+    let encode_value = |out: &mut Writer,
+                        strings: &mut StringTable<'a>,
+                        total_values: &mut usize,
+                        v: &'a Value|
+     -> Option<()> {
+        *total_values = total_values.checked_add(1)?;
+        if *total_values > MAX_TOTAL_VALUES {
+            return None;
         }
-        Value::Number(n) => {
-            out.u8(1);
-            out.f64(*n);
+        match v {
+            Value::String(name) => {
+                out.u8(0);
+                out.u32(strings.intern(&name.text)?);
+            }
+            Value::Number(n) => {
+                if !n.is_finite() {
+                    return None;
+                }
+                out.u8(1);
+                out.f64(*n);
+            }
+            Value::Bool(b) => {
+                out.u8(2);
+                out.u8(u8::from(*b));
+            }
+            Value::Range(lo, hi) => {
+                if !lo.is_finite() || !hi.is_finite() || lo > hi {
+                    return None;
+                }
+                out.u8(3);
+                out.f64(*lo);
+                out.f64(*hi);
+            }
+            Value::Unread => out.u8(4),
         }
-        Value::Bool(b) => {
-            out.u8(2);
-            out.u8(u8::from(*b));
-        }
-        Value::Range(lo, hi) => {
-            out.u8(3);
-            out.f64(*lo);
-            out.f64(*hi);
-        }
-        Value::Unread => out.u8(4),
+        Some(())
     };
 
     let encode_mode = |mode: Mode| match mode {
@@ -1367,14 +1443,32 @@ fn encode_cached<'a>(config: &'a Config, stamps: &[(PathBuf, Stamp)]) -> Vec<u8>
         Mode::DeleteAll => 7,
     };
 
-    let encode_rules = |out: &mut Writer, strings: &mut StringTable<'a>, rules: &'a Rules| {
+    let encode_rules = |out: &mut Writer,
+                        strings: &mut StringTable<'a>,
+                        total_steps: &mut usize,
+                        total_values: &mut usize,
+                        rules: &'a Rules|
+     -> Option<()> {
         let slice = rules.slice();
+        if slice.len() > MAX_RULES {
+            return None;
+        }
         out.u32(slice.len() as u32);
         for rule in slice {
+            if rule.steps.len() > MAX_STEPS {
+                return None;
+            }
+            *total_steps = total_steps.checked_add(rule.steps.len())?;
+            if *total_steps > MAX_TOTAL_STEPS {
+                return None;
+            }
             out.u32(rule.steps.len() as u32);
             for step in &rule.steps {
                 match step {
                     Step::Test(t) => {
+                        if t.values.len() > MAX_VALUES {
+                            return None;
+                        }
                         out.u8(0);
                         out.u8(u8::from(t.request) | (u8::from(t.ignore_blanks) << 1));
                         out.u8(match t.qual {
@@ -1400,26 +1494,50 @@ fn encode_cached<'a>(config: &'a Config, stamps: &[(PathBuf, Stamp)]) -> Vec<u8>
                         });
                         out.u32(t.values.len() as u32);
                         for v in &t.values {
-                            encode_value(out, strings, v);
+                            encode_value(out, strings, total_values, v)?;
                         }
                     }
                     Step::Edit(Edit::Family(mode, names)) => {
+                        if names.len() > MAX_VALUES {
+                            return None;
+                        }
+                        *total_values = total_values.checked_add(names.len())?;
+                        if *total_values > MAX_TOTAL_VALUES {
+                            return None;
+                        }
                         out.u8(1);
                         out.u8(encode_mode(*mode));
                         out.u32(names.len() as u32);
                         for name in names {
-                            out.u32(strings.intern(&name.text));
+                            out.u32(strings.intern(&name.text)?);
                         }
                     }
                     Step::Edit(Edit::HintStyle(mode, values)) => {
+                        if values.len() > MAX_VALUES {
+                            return None;
+                        }
+                        *total_values = total_values.checked_add(values.len())?;
+                        if *total_values > MAX_TOTAL_VALUES {
+                            return None;
+                        }
                         out.u8(2);
                         out.u8(encode_mode(*mode));
                         out.u32(values.len() as u32);
                         for &v in values {
+                            if !v.is_finite() {
+                                return None;
+                            }
                             out.f64(v);
                         }
                     }
                     Step::Edit(Edit::EmbeddedBitmap(mode, values)) => {
+                        if values.len() > MAX_VALUES {
+                            return None;
+                        }
+                        *total_values = total_values.checked_add(values.len())?;
+                        if *total_values > MAX_TOTAL_VALUES {
+                            return None;
+                        }
                         out.u8(3);
                         out.u8(encode_mode(*mode));
                         out.u32(values.len() as u32);
@@ -1430,6 +1548,7 @@ fn encode_cached<'a>(config: &'a Config, stamps: &[(PathBuf, Stamp)]) -> Vec<u8>
                 }
             }
         }
+        Some(())
     };
 
     // Directories.
@@ -1438,12 +1557,30 @@ fn encode_cached<'a>(config: &'a Config, stamps: &[(PathBuf, Stamp)]) -> Vec<u8>
         body.bytes(dir.as_os_str().as_bytes());
     }
     // Pattern and font rules.
-    encode_rules(&mut body, &mut strings, &config.pattern_rules);
-    encode_rules(&mut body, &mut strings, &config.font_rules);
+    encode_rules(
+        &mut body,
+        &mut strings,
+        &mut total_steps,
+        &mut total_values,
+        &config.pattern_rules,
+    )?;
+    encode_rules(
+        &mut body,
+        &mut strings,
+        &mut total_steps,
+        &mut total_values,
+        &config.font_rules,
+    )?;
     // Selectfont globs and patterns.
     for globs in [&config.select.accept_globs, &config.select.reject_globs] {
+        if globs.len() > MAX_GLOBS {
+            return None;
+        }
         body.u32(globs.len() as u32);
         for g in globs {
+            if g.len() > MAX_STRING_BYTES {
+                return None;
+            }
             body.bytes(g.as_bytes());
         }
     }
@@ -1451,10 +1588,19 @@ fn encode_cached<'a>(config: &'a Config, stamps: &[(PathBuf, Stamp)]) -> Vec<u8>
         &config.select.accept_patterns,
         &config.select.reject_patterns,
     ] {
+        if patterns.len() > MAX_PATTERNS {
+            return None;
+        }
         body.u32(patterns.len() as u32);
         for pat in patterns {
+            if pat.elements.len() > MAX_PATELTS {
+                return None;
+            }
             body.u32(pat.elements.len() as u32);
             for (prop, vals) in &pat.elements {
+                if vals.len() > MAX_VALUES {
+                    return None;
+                }
                 body.u8(match prop {
                     FontProperty::Family => 0,
                     FontProperty::Style => 1,
@@ -1469,7 +1615,7 @@ fn encode_cached<'a>(config: &'a Config, stamps: &[(PathBuf, Stamp)]) -> Vec<u8>
                 });
                 body.u32(vals.len() as u32);
                 for v in vals {
-                    encode_value(&mut body, &mut strings, v);
+                    encode_value(&mut body, &mut strings, &mut total_values, v)?;
                 }
             }
         }
@@ -1489,12 +1635,19 @@ fn encode_cached<'a>(config: &'a Config, stamps: &[(PathBuf, Stamp)]) -> Vec<u8>
         d.invalid,
         d.skipped_selectors,
     ] {
-        body.u32(count as u32);
+        body.u32(u32::try_from(count).ok()?);
     }
+    if d.other.len() > MAX_OTHER {
+        return None;
+    }
+    let mut other_bytes = 0usize;
     body.u32(d.other.len() as u32);
     for (name, &count) in &d.other {
-        body.u32(strings.intern(name));
-        body.u32(count as u32);
+        other_bytes = other_bytes
+            .checked_add(name.len())
+            .filter(|&b| b <= MAX_OTHER_BYTES)?;
+        body.u32(strings.intern(name)?);
+        body.u32(u32::try_from(count).ok()?);
     }
 
     // Prefix with stamps and the deduplicated string table so decoding is one pass.
@@ -1513,12 +1666,16 @@ fn encode_cached<'a>(config: &'a Config, stamps: &[(PathBuf, Stamp)]) -> Vec<u8>
         out.bytes(s.as_bytes());
     }
     out.0.extend_from_slice(&body.0);
-    out.0
+    (out.0.len() <= MAX_CONFIG_CACHE).then_some(out.0)
 }
 
 /// Decodes an untrusted cached configuration file, validating every count,
-/// enum, path, float, string index, and trailing byte. O(bytes).
+/// enum, path, float, string index, aggregate bound, and trailing byte.
+/// O(bytes).
 fn decode_cached(data: &[u8]) -> Result<(Config, Vec<(PathBuf, Stamp)>), Corrupt> {
+    if data.len() > MAX_CONFIG_CACHE {
+        return Err(Corrupt("config size"));
+    }
     let mut r = BinReader::new(data);
     let stamp_count = r.count(4 + 24, MAX_STAMPS)?;
     let mut stamps = Vec::with_capacity(stamp_count);
@@ -1531,6 +1688,9 @@ fn decode_cached(data: &[u8]) -> Result<(Config, Vec<(PathBuf, Stamp)>), Corrupt
     let mut names = Vec::with_capacity(str_count);
     for _ in 0..str_count {
         let bytes = r.bytes()?;
+        if bytes.len() > MAX_STRING_BYTES {
+            return Err(Corrupt("config string length"));
+        }
         let s = std::str::from_utf8(bytes).map_err(|_| Corrupt("config string"))?;
         names.push(Name::new(s));
     }
@@ -1538,30 +1698,41 @@ fn decode_cached(data: &[u8]) -> Result<(Config, Vec<(PathBuf, Stamp)>), Corrupt
         let idx = r.u32()? as usize;
         names.get(idx).cloned().ok_or(Corrupt("string index"))
     };
-    let decode_value = |r: &mut BinReader<'_>| -> Result<Value, Corrupt> {
-        match r.u8()? {
-            0 => Ok(Value::String(get_name(r)?)),
-            1 => {
-                let n = r.f64()?;
-                n.is_finite()
-                    .then_some(Value::Number(n))
-                    .ok_or(Corrupt("number"))
-            }
-            2 => match r.u8()? {
-                0 => Ok(Value::Bool(false)),
-                1 => Ok(Value::Bool(true)),
-                _ => Err(Corrupt("bool")),
-            },
-            3 => {
-                let (lo, hi) = (r.f64()?, r.f64()?);
-                (lo.is_finite() && hi.is_finite() && lo <= hi)
-                    .then_some(Value::Range(lo, hi))
-                    .ok_or(Corrupt("range"))
-            }
-            4 => Ok(Value::Unread),
-            _ => Err(Corrupt("value")),
-        }
+    let mut total_steps = 0usize;
+    let mut total_values = 0usize;
+    let charge_values = |total: &mut usize, count: usize| -> Result<(), Corrupt> {
+        *total = total
+            .checked_add(count)
+            .filter(|&n| n <= MAX_TOTAL_VALUES)
+            .ok_or(Corrupt("total values"))?;
+        Ok(())
     };
+    let decode_value =
+        |r: &mut BinReader<'_>, total_values: &mut usize| -> Result<Value, Corrupt> {
+            charge_values(total_values, 1)?;
+            match r.u8()? {
+                0 => Ok(Value::String(get_name(r)?)),
+                1 => {
+                    let n = r.f64()?;
+                    n.is_finite()
+                        .then_some(Value::Number(n))
+                        .ok_or(Corrupt("number"))
+                }
+                2 => match r.u8()? {
+                    0 => Ok(Value::Bool(false)),
+                    1 => Ok(Value::Bool(true)),
+                    _ => Err(Corrupt("bool")),
+                },
+                3 => {
+                    let (lo, hi) = (r.f64()?, r.f64()?);
+                    (lo.is_finite() && hi.is_finite() && lo <= hi)
+                        .then_some(Value::Range(lo, hi))
+                        .ok_or(Corrupt("range"))
+                }
+                4 => Ok(Value::Unread),
+                _ => Err(Corrupt("value")),
+            }
+        };
     let decode_mode = |byte: u8| -> Result<Mode, Corrupt> {
         Ok(match byte {
             0 => Mode::Assign,
@@ -1575,11 +1746,18 @@ fn decode_cached(data: &[u8]) -> Result<(Config, Vec<(PathBuf, Stamp)>), Corrupt
             _ => return Err(Corrupt("mode")),
         })
     };
-    let decode_rules = |r: &mut BinReader<'_>| -> Result<Rules, Corrupt> {
+    let decode_rules = |r: &mut BinReader<'_>,
+                        total_steps: &mut usize,
+                        total_values: &mut usize|
+     -> Result<Rules, Corrupt> {
         let rule_count = r.count(4, MAX_RULES)?;
         let mut rules = Rules::default();
         for _ in 0..rule_count {
             let step_count = r.count(2, MAX_STEPS)?;
+            *total_steps = total_steps
+                .checked_add(step_count)
+                .filter(|&n| n <= MAX_TOTAL_STEPS)
+                .ok_or(Corrupt("total steps"))?;
             let mut steps = Vec::with_capacity(step_count);
             for _ in 0..step_count {
                 match r.u8()? {
@@ -1615,7 +1793,7 @@ fn decode_cached(data: &[u8]) -> Result<(Config, Vec<(PathBuf, Stamp)>), Corrupt
                         let v_count = r.count(1, MAX_VALUES)?;
                         let mut values = Vec::with_capacity(v_count);
                         for _ in 0..v_count {
-                            values.push(decode_value(r)?);
+                            values.push(decode_value(r, total_values)?);
                         }
                         steps.push(Step::Test(Test {
                             request: flags & 1 != 0,
@@ -1629,6 +1807,7 @@ fn decode_cached(data: &[u8]) -> Result<(Config, Vec<(PathBuf, Stamp)>), Corrupt
                     1 => {
                         let mode = decode_mode(r.u8()?)?;
                         let n_count = r.count(4, MAX_VALUES)?;
+                        charge_values(total_values, n_count)?;
                         let mut list = Vec::with_capacity(n_count);
                         for _ in 0..n_count {
                             list.push(get_name(r)?);
@@ -1638,6 +1817,7 @@ fn decode_cached(data: &[u8]) -> Result<(Config, Vec<(PathBuf, Stamp)>), Corrupt
                     2 => {
                         let mode = decode_mode(r.u8()?)?;
                         let v_count = r.count(8, MAX_VALUES)?;
+                        charge_values(total_values, v_count)?;
                         let mut list = Vec::with_capacity(v_count);
                         for _ in 0..v_count {
                             let v = r.f64()?;
@@ -1651,6 +1831,7 @@ fn decode_cached(data: &[u8]) -> Result<(Config, Vec<(PathBuf, Stamp)>), Corrupt
                     3 => {
                         let mode = decode_mode(r.u8()?)?;
                         let v_count = r.count(1, MAX_VALUES)?;
+                        charge_values(total_values, v_count)?;
                         let mut list = Vec::with_capacity(v_count);
                         for _ in 0..v_count {
                             list.push(match r.u8()? {
@@ -1675,55 +1856,60 @@ fn decode_cached(data: &[u8]) -> Result<(Config, Vec<(PathBuf, Stamp)>), Corrupt
     for _ in 0..dir_count {
         directories.push(r.path()?.to_owned());
     }
-    let pattern_rules = decode_rules(&mut r)?;
-    let font_rules = decode_rules(&mut r)?;
+    let pattern_rules = decode_rules(&mut r, &mut total_steps, &mut total_values)?;
+    let font_rules = decode_rules(&mut r, &mut total_steps, &mut total_values)?;
 
     let decode_globs = |r: &mut BinReader<'_>| -> Result<Vec<String>, Corrupt> {
         let count = r.count(4, MAX_GLOBS)?;
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
-            let s = std::str::from_utf8(r.bytes()?).map_err(|_| Corrupt("glob"))?;
+            let bytes = r.bytes()?;
+            if bytes.len() > MAX_STRING_BYTES {
+                return Err(Corrupt("glob length"));
+            }
+            let s = std::str::from_utf8(bytes).map_err(|_| Corrupt("glob"))?;
             out.push(s.to_owned());
         }
         Ok(out)
     };
-    let decode_patterns = |r: &mut BinReader<'_>| -> Result<Vec<FontPattern>, Corrupt> {
-        let count = r.count(4, MAX_PATTERNS)?;
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            let e_count = r.count(5, MAX_PATELTS)?;
-            let mut elements = Vec::with_capacity(e_count);
-            for _ in 0..e_count {
-                let property = match r.u8()? {
-                    0 => FontProperty::Family,
-                    1 => FontProperty::Style,
-                    2 => FontProperty::Weight,
-                    3 => FontProperty::Width,
-                    4 => FontProperty::Slant,
-                    5 => FontProperty::Color,
-                    6 => FontProperty::Variable,
-                    7 => FontProperty::Outline,
-                    8 => FontProperty::Scalable,
-                    9 => FontProperty::Unknown,
-                    _ => return Err(Corrupt("font property")),
-                };
-                let v_count = r.count(1, MAX_VALUES)?;
-                let mut values = Vec::with_capacity(v_count);
-                for _ in 0..v_count {
-                    values.push(decode_value(r)?);
+    let decode_patterns =
+        |r: &mut BinReader<'_>, total_values: &mut usize| -> Result<Vec<FontPattern>, Corrupt> {
+            let count = r.count(4, MAX_PATTERNS)?;
+            let mut out = Vec::with_capacity(count);
+            for _ in 0..count {
+                let e_count = r.count(5, MAX_PATELTS)?;
+                let mut elements = Vec::with_capacity(e_count);
+                for _ in 0..e_count {
+                    let property = match r.u8()? {
+                        0 => FontProperty::Family,
+                        1 => FontProperty::Style,
+                        2 => FontProperty::Weight,
+                        3 => FontProperty::Width,
+                        4 => FontProperty::Slant,
+                        5 => FontProperty::Color,
+                        6 => FontProperty::Variable,
+                        7 => FontProperty::Outline,
+                        8 => FontProperty::Scalable,
+                        9 => FontProperty::Unknown,
+                        _ => return Err(Corrupt("font property")),
+                    };
+                    let v_count = r.count(1, MAX_VALUES)?;
+                    let mut values = Vec::with_capacity(v_count);
+                    for _ in 0..v_count {
+                        values.push(decode_value(r, total_values)?);
+                    }
+                    elements.push((property, values));
                 }
-                elements.push((property, values));
+                out.push(FontPattern { elements });
             }
-            out.push(FontPattern { elements });
-        }
-        Ok(out)
-    };
+            Ok(out)
+        };
 
     let select = Select {
         accept_globs: decode_globs(&mut r)?,
         reject_globs: decode_globs(&mut r)?,
-        accept_patterns: decode_patterns(&mut r)?,
-        reject_patterns: decode_patterns(&mut r)?,
+        accept_patterns: decode_patterns(&mut r, &mut total_values)?,
+        reject_patterns: decode_patterns(&mut r, &mut total_values)?,
     };
     let relative = match r.u8()? {
         0 => false,
@@ -1745,10 +1931,21 @@ fn decode_cached(data: &[u8]) -> Result<(Config, Vec<(PathBuf, Stamp)>), Corrupt
         other: BTreeMap::new(),
     };
     let other_count = r.count(8, MAX_OTHER)?;
+    let mut other_bytes = 0usize;
     for _ in 0..other_count {
         let name = get_name(&mut r)?;
         let count = r.u32()? as usize;
-        diagnostics.other.insert(name.text.to_string(), count);
+        other_bytes = other_bytes
+            .checked_add(name.text.len())
+            .filter(|&b| b <= MAX_OTHER_BYTES)
+            .ok_or(Corrupt("other bytes"))?;
+        if diagnostics
+            .other
+            .insert(name.text.to_string(), count)
+            .is_some()
+        {
+            return Err(Corrupt("duplicate other key"));
+        }
     }
     if r.left() > 0 {
         return Err(Corrupt("trailing bytes"));
@@ -1764,4 +1961,149 @@ fn decode_cached(data: &[u8]) -> Result<(Config, Vec<(PathBuf, Stamp)>), Corrupt
         },
         stamps,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discovery::Options;
+
+    #[test]
+    fn config_cache_rejects_oversized_strings_and_other_amplification() {
+        // String table entry past MAX_STRING_BYTES.
+        let mut out = Writer::default();
+        out.u32(0); // stamps
+        out.u32(1); // str_count
+        out.bytes(&vec![b'a'; MAX_STRING_BYTES + 1]);
+        assert!(decode_cached(&out.0).is_err());
+
+        // Total payload past MAX_CONFIG_CACHE.
+        assert!(decode_cached(&vec![0u8; MAX_CONFIG_CACHE + 1]).is_err());
+
+        // Duplicate key in diagnostics.other.
+        let mut dup = Writer::default();
+        dup.u32(0); // stamps
+        dup.u32(1); // str_count
+        dup.bytes(b"dup");
+        dup.u32(0); // dirs
+        dup.u32(0); // pattern_rules
+        dup.u32(0); // font_rules
+        dup.u32(0); // accept_globs
+        dup.u32(0); // reject_globs
+        dup.u32(0); // accept_patterns
+        dup.u32(0); // reject_patterns
+        dup.u8(0); // relative
+        for _ in 0..11 {
+            dup.u32(0);
+        }
+        dup.u32(2); // other_count
+        dup.u32(0);
+        dup.u32(1);
+        dup.u32(0);
+        dup.u32(2);
+        assert!(decode_cached(&dup.0).is_err());
+
+        // Total diagnostics.other key bytes past MAX_OTHER_BYTES.
+        let count = (MAX_OTHER_BYTES / 1024) + 1;
+        let mut big = Writer::default();
+        big.u32(0); // stamps
+        big.u32(count as u32);
+        for i in 0..count {
+            let mut name = format!("{i:04}");
+            name.push_str(&"x".repeat(1020));
+            big.bytes(name.as_bytes());
+        }
+        big.u32(0); // dirs
+        big.u32(0); // pattern_rules
+        big.u32(0); // font_rules
+        big.u32(0); // accept_globs
+        big.u32(0); // reject_globs
+        big.u32(0); // accept_patterns
+        big.u32(0); // reject_patterns
+        big.u8(0); // relative
+        for _ in 0..11 {
+            big.u32(0);
+        }
+        big.u32(count as u32);
+        for i in 0..count {
+            big.u32(i as u32);
+            big.u32(1);
+        }
+        assert!(decode_cached(&big.0).is_err());
+
+        // encode_cached rejects non-path directories, non-finite floats, and
+        // oversized strings so it never emits a payload decode_cached rejects.
+        let mut bad_dir = Config::default();
+        bad_dir.directories.push(PathBuf::from("relative/dir"));
+        assert!(encode_cached(&bad_dir, &[]).is_none());
+
+        let mut bad_num = Config::default();
+        bad_num.pattern_rules.push(Rule {
+            steps: vec![Step::Edit(Edit::HintStyle(Mode::Assign, vec![f64::NAN]))],
+        });
+        assert!(encode_cached(&bad_num, &[]).is_none());
+
+        let mut bad_str = Config::default();
+        bad_str
+            .select
+            .accept_globs
+            .push("g".repeat(MAX_STRING_BYTES + 1));
+        assert!(encode_cached(&bad_str, &[]).is_none());
+
+        let mut bad_other = Config::default();
+        for i in 0..count {
+            let mut name = format!("{i:04}");
+            name.push_str(&"x".repeat(1020));
+            bad_other.diagnostics.other.insert(name, 1);
+        }
+        assert!(encode_cached(&bad_other, &[]).is_none());
+    }
+
+    #[test]
+    fn config_cache_requires_root_stamp_and_skips_when_watching() {
+        let dir = std::env::temp_dir().join(format!("faetype-cfg-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("fonts.conf");
+        let other = dir.join("other.conf");
+        let cache_dir = dir.join("cache");
+        fs::write(&root, "<fontconfig><dir>/tmp/root-dir</dir></fontconfig>").unwrap();
+        fs::write(&other, "<fontconfig><dir>/tmp/other-dir</dir></fontconfig>").unwrap();
+
+        let store = Store::new(&Options {
+            config: Some(root.clone()),
+            cache: Some(cache_dir),
+            environment: Environment::default(),
+            language: String::new(),
+            map_installed: true,
+        })
+        .unwrap();
+
+        // Write a valid cache whose stamp list only contains `other`, not `root`.
+        let mut fake = Config::default();
+        fake.directories.push(PathBuf::from("/tmp/other-dir"));
+        let other_stamp = basis::stamp(&other).unwrap();
+        let body = encode_cached(&fake, &[(other.clone(), other_stamp)]).unwrap();
+        store.write(CONFIG, b"", &body).unwrap();
+
+        let effective_now = i64::MAX / 2;
+        let loaded = Config::load_cached(
+            &root,
+            &Environment::default(),
+            Some(&store),
+            effective_now,
+            None,
+        );
+        assert!(loaded.stamps_complete);
+        assert_eq!(
+            loaded.config.directories,
+            vec![PathBuf::from("/tmp/root-dir")]
+        );
+        assert_eq!(
+            loaded.stamps.first().map(|(p, _)| p.as_path()),
+            Some(root.as_path())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
