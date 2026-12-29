@@ -18,7 +18,7 @@ use std::hash::{Hash, Hasher};
 use std::mem::take;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use super::container::{self, Format};
 use super::fit::{self, Globals, Mode, Reference, blues::Blues};
@@ -89,6 +89,8 @@ pub struct Face {
     logged: AtomicBool,
     /// What the shaper keeps for the face, from its first run on.
     shaping: OnceLock<Kept>,
+    /// What paragraph layout keeps for the face, from its first layout on.
+    layout: OnceLock<Arc<Mutex<crate::layout::Machine>>>,
     /// Where a valid `MATH` table lies, found on the first math read.
     math: OnceLock<Option<Range<usize>>>,
     /// Where a valid `BASE` table lies, found on its first read.
@@ -276,6 +278,7 @@ impl Face {
             variations: OnceLock::new(),
             logged: AtomicBool::new(false),
             shaping: OnceLock::new(),
+            layout: OnceLock::new(),
             math: OnceLock::new(),
             base: OnceLock::new(),
             svg: Default::default(),
@@ -299,6 +302,12 @@ impl Face {
     /// that serves it. O(1), and once O(bytes of `morx`).
     pub(crate) fn shaping(&self) -> &Kept {
         self.shaping.get_or_init(|| Kept::new(&self.font()))
+    }
+
+    /// What paragraph layout keeps for the face, created on the first layout that uses it. O(1).
+    pub(crate) fn layout_machine(&self) -> &Arc<Mutex<crate::layout::Machine>> {
+        self.layout
+            .get_or_init(|| Arc::new(Mutex::new(crate::layout::Machine::new())))
     }
 
     /// The face's SVG-in-OpenType documents, each parsed on the first

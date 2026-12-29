@@ -1,307 +1,2030 @@
-//! A bidi paragraph of a layout (UAX #9, P1): its text and styles, what
-//! preparing it once gives, its items, shaped, with their clusters, and the
-//! lines it breaks into. Nothing in it says where it lies: every offset
-//! counts from its start and every height from its top, so it stays as it is
-//! while the text around it changes.
+//! A text laid out, as its caller has it: lines from the top, the runs of glyphs on them,
+//! clicks and carets. It keeps the text, its marks and where its lines begin, and has a line's
+//! glyphs put together when they are asked for.
 
-use crate::shape::ShapeCache;
-use crate::unicode::props::{BidiClass, Place};
-use crate::unicode::{bidi, has_language};
+use std::fmt;
+use std::num::NonZeroUsize;
+use std::ops::Range;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use super::breaking::{self, Breaker, GRAPHEME, Reach};
-use super::faces::Span;
-use super::itemize::Itemizer;
-use super::line::{self, Row, Segment};
+use super::draw::{Drawn, Part};
+use super::faces::{Faces, Styled};
+use super::itemize::Presentation;
+use super::marks::{Flow, Kind, Prose, held, units};
+use super::row::{HitRow, Row};
+use super::rules::Node;
 use super::shaped::{
-    BOX, Frame, Item, Orientation, ScriptMetrics, Setting, Shapes, Source, dominant, is_break,
-    length, on_grid, turned,
+    Frame, Kind as Class, Orientation, ScriptMetrics, about, is_break, is_space, length, on_grid,
+    pixels,
 };
-use super::tabs::TabStops;
-use super::tree::Extent;
-use super::{Align, ParagraphStyle};
+use super::walk::{ATOM_UNSAFE, Atom, Break, Machine, Road, Then, UNIT, Unmarked};
+use super::{
+    Affinity, Align, Caret, CaretRect, Cursor, InlineBox, ParagraphStyle, Style, StyleSpan,
+    WritingMode,
+};
+use crate::face::FaceInstance;
+use crate::shape::{Direction, ShapeCache, is_default_ignorable};
+use crate::tables::base::Baselines;
+use crate::unicode::props::{Place, Script};
+use crate::unicode::segment::{self, GRAPHEMES};
 
-#[derive(Clone, Debug)]
-pub(super) struct Paragraph {
-    pub source: Source,
-    /// Its clusters' levels as one line, after L1, which a line's end changes
-    /// only by resetting the clusters it ends with that L1 resets there: the
-    /// runs of one level, each up to the byte offset it names.
-    pub levels: Vec<(usize, u8)>,
-    /// Its items and their clusters, and what breaking reads of them.
-    pub shapes: Shapes,
-    pub reach: Reach,
-    /// What its [`dominant`] run gives its lines.
-    pub frame: Frame,
-    /// The pieces its lines shape again, their tabs, and an ellipsis.
-    pub cut: Shapes,
-    /// Its lines, and their segments, each line's a range of them.
-    pub rows: Vec<Row>,
-    pub segments: Vec<Segment>,
+/// A glyph placed in the layout.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Glyph {
+    pub id: u16,
+    /// Its origin in pixels from the layout's top left, y downward.
+    pub x: f32,
+    pub y: f32,
+    /// Its advance in pixels, without letter spacing and justification.
+    pub advance: f32,
+    /// The byte offset in the text of the first character it draws.
+    pub cluster: usize,
 }
 
-/// How a layout breaks its paragraphs.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Measure {
-    /// The width of a line, not negative, or infinite.
-    pub width: f32,
-    /// Whether the lines that a soft break ends fill it.
-    pub justify: bool,
-    pub tabs: TabStops,
-    /// How far in pixels a paragraph's first line starts from the start edge,
-    /// on the grid ([`super::shaped::length`]).
-    pub indent: f32,
-    /// The height that is set for the lines, if any, not negative and on the
-    /// grid.
-    pub line_height: Option<f32>,
+/// Compact per-paragraph breakable atom table built lazily on [`ParagraphLayout::rebreak`].
+struct ParaAtoms {
+    start: u32,
+    end: u32,
+    /// `None` when this paragraph cannot use the fast atom table (mixed lays, spacing, unsafe cuts).
+    atoms: Option<Range<usize>>,
+    start_state: Node,
+    scale: i64,
+    indent: i64,
+    line_height: f64,
+    then: Then,
+    plain_hang: bool,
 }
 
-impl Measure {
-    /// Lines as `style` has them, with the default tab stops.
-    pub fn new(style: &ParagraphStyle) -> Measure {
-        Measure {
-            width: 0.0,
-            justify: false,
-            tabs: TabStops::default(),
-            indent: length(style.indent),
-            line_height: style.line_height.map(|height| length(height).max(0.0)),
+struct RebreakCache {
+    atoms: Vec<Atom>,
+    paras: Vec<ParaAtoms>,
+}
+
+struct HitEntry {
+    nr: usize,
+    row: HitRow,
+    edge: f64,
+    baseline: f32,
+    ascent: f32,
+    descent: f32,
+}
+
+/// Direct-mapped per-layout hit/caret cache (up to 128 lines), allocated lazily on first query.
+struct HitCache {
+    slots: Box<[Option<HitEntry>]>,
+}
+
+impl HitCache {
+    fn new(line_count: usize) -> HitCache {
+        let cap = line_count.max(1).next_power_of_two().min(128);
+        HitCache {
+            slots: (0..cap).map(|_| None).collect(),
         }
-        .within(style.max_width, style.align)
     }
 
-    /// The same for lines at most `max_width` pixels wide, a negative width
-    /// counting as 0 and NaN as infinite, aligned by `align`.
-    pub fn within(self, max_width: f32, align: Align) -> Measure {
-        let width = if max_width.is_nan() {
+    #[inline(always)]
+    fn slot(&self, nr: usize) -> usize {
+        nr & (self.slots.len() - 1)
+    }
+}
+
+/// A laid out text of one or more paragraphs: its lines from the top, in
+/// pixels from its top left, y downward. [`ParagraphLayout::edit`] changes
+/// its text, and [`ParagraphLayout::rebreak`] its lines. Two layouts are
+/// equal when they place the same lines, clusters, and glyphs.
+pub struct ParagraphLayout {
+    prose: Prose,
+    lines: Vec<Break>,
+    pub(super) mode: WritingMode,
+    align: Align,
+    /// Not negative, or infinite.
+    max_width: f32,
+    /// Shared per-face unit cache used to break and draw lines on demand.
+    machine: Arc<Mutex<Machine>>,
+    /// Lazily built compact atom table for fast repeated [`ParagraphLayout::rebreak`].
+    rebreak_cache: Option<Arc<RebreakCache>>,
+    /// Lazily built direct-mapped line geometry cache for [`Self::hit_test`] and [`Self::caret`].
+    hit_cache: OnceLock<Mutex<HitCache>>,
+    /// Lazily cached baselines for single-span unmarked layouts.
+    first_baselines: OnceLock<(Script, Baselines)>,
+}
+
+impl Clone for ParagraphLayout {
+    fn clone(&self) -> ParagraphLayout {
+        ParagraphLayout {
+            prose: self.prose.clone(),
+            lines: self.lines.clone(),
+            mode: self.mode,
+            align: self.align,
+            max_width: self.max_width,
+            machine: Arc::clone(&self.machine),
+            rebreak_cache: self.rebreak_cache.clone(),
+            hit_cache: OnceLock::new(),
+            first_baselines: OnceLock::new(),
+        }
+    }
+}
+
+/// Placed glyphs and parts of a plain line in a single shared allocation.
+struct FastLine {
+    glyphs: Vec<Drawn>,
+    parts: Vec<Part>,
+    until: u32,
+    hang: i64,
+}
+
+/// Placed glyphs of a line: either direct visual parts without cluster construction
+/// (non-justified, non-spaced, non-cut text lines without paint-only span splits), or a full [`Row`].
+#[derive(Clone)]
+enum LineBody {
+    Fast(Arc<FastLine>),
+    Full(Arc<Row>),
+}
+
+/// A line with its glyphs, in pixels from the layout's top left.
+pub struct Line<'a> {
+    pub range: Range<usize>,
+    pub level: u8,
+    pub top: f32,
+    pub baseline: f32,
+    pub ascent: f32,
+    pub descent: f32,
+    pub line_gap: f32,
+    pub baselines: Baselines,
+    pub x: f32,
+    pub width: f32,
+    pub hard_break: bool,
+    bottom: f32,
+    content: f32,
+    /// The edge that its places count from.
+    edge: f64,
+    prose: &'a Prose,
+    break_line: Break,
+    machine: &'a Arc<Mutex<Machine>>,
+    fill: Option<i64>,
+    body: OnceLock<LineBody>,
+}
+
+impl Clone for Line<'_> {
+    fn clone(&self) -> Self {
+        let body = OnceLock::new();
+        if let Some(b) = self.body.get() {
+            let _ = body.set(b.clone());
+        }
+        Line {
+            range: self.range.clone(),
+            level: self.level,
+            top: self.top,
+            baseline: self.baseline,
+            ascent: self.ascent,
+            descent: self.descent,
+            line_gap: self.line_gap,
+            baselines: self.baselines,
+            x: self.x,
+            width: self.width,
+            hard_break: self.hard_break,
+            bottom: self.bottom,
+            content: self.content,
+            edge: self.edge,
+            prose: self.prose,
+            break_line: self.break_line,
+            machine: self.machine,
+            fill: self.fill,
+            body,
+        }
+    }
+}
+
+/// A cluster of a line: its bytes in the text, and its edges in pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Visual {
+    pub range: Range<usize>,
+    pub kind: Class,
+    pub left: f32,
+    pub right: f32,
+    pub rtl: bool,
+}
+
+#[derive(Clone)]
+enum RunSource {
+    Fast(Part),
+    Full(Range<usize>),
+}
+
+/// Glyphs of one face, size, presentation, style, script and level from left to right, or a tab.
+#[derive(Clone)]
+pub struct GlyphRun<'a> {
+    pub face: &'a FaceInstance,
+    pub size: f32,
+    pub presentation: Presentation,
+    pub script: Script,
+    pub style: &'a Style,
+    pub level: u8,
+    pub turned: bool,
+    source: RunSource,
+    edge: f64,
+    baseline: f32,
+    start: usize,
+    body: LineBody,
+}
+
+/// A box on a line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacedBox<'a> {
+    pub x: f32,
+    pub y: f32,
+    pub size: InlineBox,
+    pub cluster: usize,
+    pub style: &'a Style,
+}
+
+/// Returns the shared layout machine of the first face in `spans` (reusing any resolved first
+/// `Styled` for `Faces::Families`), or a fresh machine if faceless.
+fn machine_for(spans: &[StyleSpan]) -> (Option<Arc<Styled>>, Arc<Mutex<Machine>>) {
+    for (idx, span) in spans.iter().enumerate() {
+        match &span.style.faces {
+            Faces::Chain(chain) => {
+                if let Some(face) = chain.first() {
+                    return (None, face.face().layout_machine().clone());
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Faces::Families(_) => {
+                let styled = Styled::new(&span.style, None);
+                if let Some(ref face) = styled.faces.first {
+                    let machine = face.face().layout_machine().clone();
+                    return ((idx == 0).then_some(styled), machine);
+                }
+            }
+        }
+    }
+    (None, Arc::new(Mutex::new(Machine::new())))
+}
+
+impl ParagraphLayout {
+    /// Lays out `text` in `spans` according to `style`. O(bytes), and shaping cost for new units.
+    pub fn new(
+        cache: &mut ShapeCache,
+        text: &str,
+        spans: &[StyleSpan],
+        style: &ParagraphStyle,
+    ) -> ParagraphLayout {
+        let (first_styled, machine) = machine_for(spans);
+        let flow = Flow {
+            level: style
+                .direction
+                .map(|its| u8::from(its == Direction::RightToLeft)),
+            vertical: style.writing_mode != WritingMode::Horizontal,
+            line_height: style.line_height.map(|height| length(height).max(0.0)),
+            indent: length(style.indent),
+            most: style.max_lines.map(|most| most.get()),
+        };
+        let mut layout = ParagraphLayout {
+            prose: Prose::new(flow),
+            lines: Vec::new(),
+            mode: style.writing_mode,
+            align: style.align,
+            max_width: 0.0,
+            machine,
+            rebreak_cache: None,
+            hit_cache: OnceLock::new(),
+            first_baselines: OnceLock::new(),
+        };
+        layout.fit(style.max_width);
+        {
+            let machine = Arc::clone(&layout.machine);
+            let mut m = machine.lock().unwrap_or_else(|e| e.into_inner());
+            m.units.renew();
+            layout.prose.init(&mut m, cache, text, spans, first_styled);
+            layout.again(&mut m, cache);
+        }
+        layout
+    }
+
+    fn fit(&mut self, max_width: f32) {
+        self.max_width = if max_width.is_nan() {
             f32::INFINITY
         } else {
             max_width.max(0.0)
         };
-        Measure {
-            width,
-            justify: align == Align::Justify && width.is_finite(),
-            ..self
-        }
-    }
-}
-
-/// The runs of one level of the grapheme clusters of `text`, the bidi
-/// paragraph `bidi` with the break `flags`, each by its end: a cluster has its
-/// first character's level, after L1 for the whole paragraph as one line.
-/// O(n) for its n bytes.
-fn level_runs(text: &str, bidi: &bidi::Paragraph, flags: &[u8]) -> Vec<(usize, u8)> {
-    if bidi.runs.is_empty() {
-        return vec![(text.len(), bidi.level)];
-    }
-    let mut runs: Vec<(usize, u8)> = Vec::new();
-    for (mut end, level) in bidi.line_runs(text, 0..text.len()) {
-        if runs.last().is_some_and(|run| end <= run.0) {
-            // It lies in the last cluster, whose end is known.
-            continue;
-        }
-        while flags[end] & GRAPHEME == 0 {
-            end += 1;
-        }
-        match runs.last_mut() {
-            Some(run) if run.1 == level => run.0 = end,
-            _ => runs.push((end, level)),
-        }
-    }
-    runs
-}
-
-/// The ascent, descent, and line gap of a line of `height` pixels, on the grid
-/// ([`on_grid`]), about text of `metrics`: what it leaves beside their ascent and
-/// descent, or lacks, goes half above and half below, as the half-leading of CSS
-/// Inline 3 (5.3), and nothing into the gap. O(1).
-fn about([ascent, descent, _]: [f32; 3], height: f32) -> [f32; 3] {
-    let above = on_grid(ascent + (height - ascent - descent) / 2.0);
-    [above, height - above, 0.0]
-}
-
-impl Paragraph {
-    /// The paragraph `text` in `spans`, which partition it, at embedding
-    /// level `base`, or the level of its first strong character (P2, P3)
-    /// when `None`, whose lines are `line_height` pixels high where that is
-    /// set: itemised by `itemizer` and shaped through `cache`, not broken yet.
-    /// O(n + s) for n characters and s spans, plus [`breaking::flags`],
-    /// [`Itemizer::items`], and the shaping of the items
-    /// ([`ShapeCache::shape`]).
-    pub fn new<'a>(
-        cache: &mut ShapeCache,
-        text: &'a str,
-        spans: Vec<Span>,
-        base: Option<u8>,
-        line_height: Option<f32>,
-        itemizer: &mut Itemizer<'a>,
-    ) -> Paragraph {
-        let bidi = bidi::Paragraph::new(text, base);
-        // An empty span after its characters has no say in them.
-        let last = spans.partition_point(|span| span.end < text.len());
-        let mut styles = spans.iter().take(last + 1).map(|span| &span.styled.style);
-        let spaced = styles.clone().any(|style| style.letter_spacing != 0.0);
-        let boxed = styles.clone().any(|style| style.inline_box.is_some());
-        let chinese_or_japanese = styles.all(|style| has_language(&style.language, &["zh", "ja"]));
-        let mut flags = breaking::flags(text, chinese_or_japanese);
-        if boxed {
-            // No character before a box joins it, as a prepended mark does the
-            // character after it (UAX #29, GB9b).
-            for (at, _) in text.match_indices(BOX) {
-                flags[at] |= GRAPHEME;
-            }
-        }
-        let items = itemizer.items(cache, text, &spans, &bidi, &flags);
-        let source = Source {
-            text: text.into(),
-            spans,
-            level: bidi.level,
-            flags,
-            spaced,
-            vertical: itemizer.vertical,
-        };
-        let mut metrics = |item: &Item| itemizer.metrics(item, &source.spans[item.span].styled);
-        let dominant = dominant(&items);
-        let given = dominant.map_or_else(ScriptMetrics::default, &mut metrics);
-        let word = match source.vertical {
-            true => turned(&items, text, &source.spans),
-            false => None,
-        };
-        let mut frame = Frame::new(&given, word.map(&mut metrics).as_ref());
-        // Of the style alone, not of the face that a fallback chose, so that
-        // paragraphs of one style have one strut in every script, about the centre
-        // of a vertical line.
-        frame.strut = line_height.map(|height| {
-            let text = dominant.map_or_else(Setting::default, |item| {
-                let first = ScriptMetrics::first(&source.spans[item.span].styled);
-                let orientation = match source.vertical {
-                    true => Orientation::Upright,
-                    false => Orientation::Level,
-                };
-                first.on(&frame, orientation)
-            });
-            about(text.metrics, height)
-        });
-        let flags = source.flags.iter();
-        let graphemes = flags.filter(|&&flag| flag & GRAPHEME != 0).count();
-        let mut shapes = Shapes::with_capacity(graphemes - 1);
-        for mut item in items {
-            item.setting = metrics(&item).on(&frame, item.orientation);
-            if let Some(held) = source.inline_box(&item) {
-                // The line gap, half above the line's ascent and half below its
-                // descent, belongs to the text: a box reaches into it.
-                let [ascent, descent, line_gap] = &mut item.setting.metrics;
-                let (under, half) = (frame.under_box(item.orientation), *line_gap / 2.0);
-                *ascent = ascent.max(held.ascent + under - half);
-                *descent = descent.max(held.descent - under - half);
-            }
-            shapes.shape(cache, &source, item);
-        }
-        Paragraph {
-            levels: level_runs(text, &bidi, &source.flags),
-            reach: Reach::new(&shapes, &source.flags),
-            source,
-            shapes,
-            frame,
-            cut: Shapes::with_capacity(0),
-            rows: Vec::new(),
-            segments: Vec::new(),
-        }
     }
 
-    /// Breaks it into lines by `measure`, at most `limit` of them, `after`
-    /// bytes of text following it: where the text goes on past the last line
-    /// allowed, that one ends with an ellipsis for the rest
-    /// ([`Breaker::truncate`]); and the text's last paragraph ends with an
-    /// empty line where it is empty or ends in a separator. Returns whether
-    /// the limit hides text. O(l × log c + p + h + s × (log spans + log c))
-    /// for l lines, c clusters, p pieces, h clusters hanging at the lines'
-    /// ends, and s segments, as [`line::place`] places each line; plus the
-    /// bytes of the clusters that end a line where levels differ, and the
-    /// shaping and measuring of [`Breaker::line`] and [`Breaker::truncate`],
-    /// over all lines O(c) clusters measured for any font.
-    pub fn break_lines(
+    /// Replaces the bytes `range` of the text, and gives the heights to draw again. O(bytes of the
+    /// paragraphs that it is in), and what stands behind them moves on.
+    pub fn edit(
         &mut self,
         cache: &mut ShapeCache,
-        measure: &Measure,
-        limit: usize,
-        after: usize,
-    ) -> bool {
-        // The last breaking's lines go, and their room is reused.
-        let mut cut = std::mem::replace(&mut self.cut, Shapes::with_capacity(0));
-        let mut segments = std::mem::take(&mut self.segments);
-        let mut rows = std::mem::take(&mut self.rows);
-        cut.truncate(0, 0);
-        segments.clear();
-        rows.clear();
-        let (len, count) = (self.source.text.len(), self.shapes.count());
-        let mut breaker = Breaker::new(cache, self, &mut cut, measure);
-        let mut pieces = Vec::new();
-        let (mut top, mut first, mut truncated) = (0.0, 0, false);
-        while first < count && rows.len() < limit {
-            let (next, mut broken) = breaker.line(first, &mut pieces);
-            if rows.len() + 1 == limit && broken.range.end < len + after {
-                (broken, truncated) =
-                    breaker.truncate(first, &self.frame, len + after, &mut pieces);
-            }
-            let context = line::Context {
-                paragraph: self,
-                cut: breaker.cut,
-                justify: (measure.justify && !broken.hard).then_some(measure.width),
-            };
-            let row = line::place(&context, broken, &pieces, top, &mut segments);
-            top = row.bottom();
-            rows.push(row);
-            first = next;
-        }
-        let last = self.source.text.chars().next_back();
-        let ended = last.is_none_or(|c| is_break(Place::of(c)));
-        if after == 0 && ended && !truncated && rows.len() < limit {
-            // A line separator ends no paragraph, so starts none.
-            let starts = last.is_none_or(|c| Place::of(c).class().bidi() == BidiClass::B);
-            let indent = if starts { measure.indent } else { 0.0 };
-            let after = self.after();
-            let frame = Frame::new(&after, None);
-            let metrics = after.on(&frame, self.source.lying()).metrics;
-            let height = measure.line_height;
-            let metrics = height.map_or(metrics, |height| about(metrics, height));
-            rows.push(Row::empty((len, segments.len()), metrics, top, indent));
-        }
-        (self.cut, self.segments, self.rows) = (cut, segments, rows);
-        truncated
+        range: Range<usize>,
+        text: &str,
+        spans: &[StyleSpan],
+    ) -> Range<f32> {
+        let machine = Arc::clone(&self.machine);
+        let mut m = machine.lock().unwrap_or_else(|e| e.into_inner());
+        self.edit_with(&mut m, cache, range, text, spans)
     }
 
-    /// What the first face of its last span gives an empty line after its text,
-    /// which has no items, in Common script. O(as for [`ScriptMetrics::new`]).
-    pub fn after(&self) -> ScriptMetrics {
-        let last = self.source.spans.last();
-        last.map_or_else(ScriptMetrics::default, |last| {
-            ScriptMetrics::first(&last.styled)
+    fn edit_with(
+        &mut self,
+        machine: &mut Machine,
+        cache: &mut ShapeCache,
+        range: Range<usize>,
+        text: &str,
+        spans: &[StyleSpan],
+    ) -> Range<f32> {
+        self.rebreak_cache = None;
+        self.hit_cache = OnceLock::new();
+        self.first_baselines = OnceLock::new();
+        let (len, width, tabs, mixed) = (
+            self.prose.text.len(),
+            self.width(),
+            self.prose.tabs,
+            self.prose.mixed,
+        );
+        assert!(
+            range.start <= range.end && range.end <= len,
+            "an edit's range must lie in the text"
+        );
+        // The lines of the paragraphs from the one of the character before it to that of the one behind it.
+        let before = self.prose.text[..range.start]
+            .char_indices()
+            .next_back()
+            .map_or(0, |its| its.0);
+        let of = |at: usize| {
+            self.lines
+                .partition_point(|line| line.start as usize <= at)
+                .max(1)
+                - 1
+        };
+        let ends = |line: &Break| line.then == Then::Paragraph;
+        let first = if self.lines.is_empty() {
+            0
+        } else {
+            let p_start = self.lines[of(before).min(self.lines.len() - 1)].para_start;
+            self.lines.partition_point(|line| line.start < p_start)
+        };
+        let more = self
+            .lines
+            .iter()
+            .skip(of(range.end))
+            .position(|line| ends(line) && (line.end as usize) < len);
+        let last = more.map_or(self.lines.len(), |more| of(range.end) + more + 1);
+        let start = self.lines.get(first).map_or(0, |line| line.start as usize);
+        let end = if last < self.lines.len() {
+            self.lines[last].start as usize
+        } else {
+            len
+        };
+        let delta = text.len() as i64 - range.len() as i64;
+        self.prose
+            .edit(machine, cache, start..end, range, text, spans);
+        let elsewhere = || {
+            self.prose.has_tabs
+                && (self.prose.text[..start].contains('\t')
+                    || self.prose.text[(end as i64 + delta) as usize..].contains('\t'))
+        };
+        if self.prose.flow.most.is_some()
+            || self.prose.mixed != mixed
+            || self.prose.tabs != tabs && elsewhere()
+        {
+            self.again(machine, cache);
+            return 0.0..self.height();
+        }
+        let top = first
+            .checked_sub(1)
+            .map_or(0.0, |idx| self.lines[idx].bottom);
+        let old = last
+            .checked_sub(1)
+            .map_or(0.0, |idx| self.lines[idx].bottom);
+        let end = (end as i64 + delta) as usize;
+        let mut fresh = Vec::with_capacity((last - first).max(1));
+        let mut cur_bottom = top;
+        let mut next = Some(start);
+        while let Some(at) = next.filter(|&at| at < end || end == self.prose.text.len()) {
+            next = self.paragraph_into(machine, cache, at, &mut cur_bottom, &mut fresh);
+        }
+        let bottom = cur_bottom;
+        let dy = bottom - old;
+        for line in &mut self.lines[last..] {
+            line.start = (i64::from(line.start) + delta) as u32;
+            line.end = (i64::from(line.end) + delta) as u32;
+            line.para_start = (i64::from(line.para_start) + delta) as u32;
+            line.bottom += dy;
+        }
+        if fresh.len() == last - first {
+            self.lines[first..last].copy_from_slice(&fresh);
+        } else {
+            self.lines.splice(first..last, fresh);
+        }
+        if self.width() != width {
+            return 0.0..self.height();
+        }
+        match self.mode {
+            WritingMode::VerticalLr => {
+                (self.bottom() - bottom) as f32..(self.bottom() - top) as f32
+            }
+            _ => top as f32..bottom as f32,
+        }
+    }
+
+    /// Re-breaks lines to fit `max_width` and `max_lines` with alignment `align`. O(1) if only
+    /// `align` changes, O(atoms) with a warm rebreak table, else O(bytes).
+    pub fn rebreak(
+        &mut self,
+        cache: &mut ShapeCache,
+        max_width: f32,
+        max_lines: Option<NonZeroUsize>,
+        align: Align,
+    ) {
+        let old_width = self.max_width;
+        let old_most = self.prose.flow.most;
+        let old_align = self.align;
+        self.fit(max_width);
+        let new_most = max_lines.map(NonZeroUsize::get);
+        self.align = align;
+        self.prose.flow.most = new_most;
+        if self.align != old_align || self.max_width != old_width || new_most != old_most {
+            self.hit_cache = OnceLock::new();
+        }
+        if self.max_width == old_width && new_most == old_most {
+            return;
+        }
+        if new_most.is_none() && !self.prose.flow.vertical {
+            if self.rebreak_cache.is_none() {
+                let machine = Arc::clone(&self.machine);
+                let mut m = machine.lock().unwrap_or_else(|e| e.into_inner());
+                self.rebreak_cache = self.build_rebreak_cache(&mut m, cache);
+            }
+            if let Some(rc) = self.rebreak_cache.clone() {
+                self.rebreak_from_cache(&rc, cache);
+                return;
+            }
+        }
+        let machine = Arc::clone(&self.machine);
+        let mut m = machine.lock().unwrap_or_else(|e| e.into_inner());
+        self.again(&mut m, cache);
+    }
+
+    /// Builds a compact break-atom table from the current paragraph boundaries. O(bytes).
+    fn build_rebreak_cache(
+        &mut self,
+        machine: &mut Machine,
+        cache: &mut ShapeCache,
+    ) -> Option<Arc<RebreakCache>> {
+        if self.prose.text.is_empty() || self.lines.last().is_none_or(|l| l.then != Then::Nothing) {
+            return None;
+        }
+        // Extract paragraph byte ranges from existing lines.
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut p_start = 0usize;
+        for line in &self.lines {
+            if line.then == Then::Paragraph || line.then == Then::Nothing {
+                ranges.push((p_start, line.end as usize));
+                p_start = line.end as usize;
+            }
+        }
+        if ranges.is_empty() {
+            return None;
+        }
+        let mut atoms = Vec::new();
+        let mut paras = Vec::with_capacity(ranges.len());
+        let mut any_fast = false;
+        for (start, end) in ranges {
+            let line_height = if start < end {
+                let dummy = Break {
+                    width: 0,
+                    hang: i64::MIN,
+                    start: start as u32,
+                    end: end as u32,
+                    para_start: start as u32,
+                    state: Node::first(&self.prose.text[start..]),
+                    then: Then::Nothing,
+                    bottom: 0.0,
+                };
+                f64::from(height(self.prose.metrics(&dummy)))
+            } else {
+                0.0
+            };
+            let built = loop {
+                let before = atoms.len();
+                let road = self.prose.road();
+                match machine.atoms_of(&road, start, end, &mut atoms) {
+                    Ok(Some((scale, then, plain_hang))) => {
+                        let range = before..atoms.len();
+                        any_fast = true;
+                        break Some((range, scale, then, road.indent(start), plain_hang));
+                    }
+                    Ok(None) => {
+                        atoms.truncate(before);
+                        break None;
+                    }
+                    Err(Unmarked) => {
+                        atoms.truncate(before);
+                        self.prose.mark(machine, cache, start);
+                    }
+                }
+            };
+            match built {
+                Some((range, scale, then, indent, plain_hang)) => paras.push(ParaAtoms {
+                    start: start as u32,
+                    end: end as u32,
+                    atoms: Some(range),
+                    start_state: Node::first(&self.prose.text[start..]),
+                    scale,
+                    indent,
+                    line_height,
+                    then,
+                    plain_hang,
+                }),
+                None => paras.push(ParaAtoms {
+                    start: start as u32,
+                    end: end as u32,
+                    atoms: None,
+                    start_state: Node::first(&self.prose.text[start..]),
+                    scale: 0,
+                    indent: 0,
+                    line_height,
+                    then: Then::Nothing,
+                    plain_hang: false,
+                }),
+            }
+        }
+        any_fast.then(|| Arc::new(RebreakCache { atoms, paras }))
+    }
+
+    /// Re-breaks all paragraphs using the precomputed atom table, falling back to `paragraph()`
+    /// for any ineligible or single-atom-overflowing paragraph. O(atoms).
+    fn rebreak_from_cache(&mut self, rc: &RebreakCache, cache: &mut ShapeCache) {
+        self.lines.clear();
+        let limit = if self.max_width.is_finite() {
+            units(self.max_width.into())
+        } else {
+            i64::MAX
+        };
+        let machine_arc = Arc::clone(&self.machine);
+        let mut machine_guard: Option<std::sync::MutexGuard<'_, Machine>> = None;
+        for para in &rc.paras {
+            let saved = self.lines.len();
+            if let Some(range) = &para.atoms
+                && self.rebreak_para(para, &rc.atoms[range.clone()], limit)
+            {
+                continue;
+            }
+            self.lines.truncate(saved);
+            let m = machine_guard
+                .get_or_insert_with(|| machine_arc.lock().unwrap_or_else(|e| e.into_inner()));
+            self.paragraph(m, cache, para.start as usize);
+        }
+    }
+
+    /// Re-breaks one eligible paragraph from its [`Atom`] slice. Returns `false` if a single atom
+    /// overflows an empty line (requiring grapheme-level fallback). O(atoms in paragraph).
+    fn rebreak_para(&mut self, para: &ParaAtoms, atoms: &[Atom], limit: i64) -> bool {
+        let scale = para.scale;
+        let mut bottom = self.bottom();
+        let mut line_start = para.start;
+        let mut line_state = para.start_state;
+        let mut line_indent = para.indent;
+        let cont_limit_fu = if limit == i64::MAX {
+            i64::MAX
+        } else {
+            limit.div_euclid(scale)
+        };
+        let mut limit_fu = if limit == i64::MAX {
+            i64::MAX
+        } else if line_indent == 0 {
+            cont_limit_fu
+        } else {
+            (limit.max(line_indent) - line_indent).div_euclid(scale)
+        };
+        let mut x_fu: i64 = 0;
+        let mut content_fu: i64 = 0;
+        let mut has_any = false;
+        let mut prev_end = para.start;
+        let mut prev_unsafe = false;
+        let mut prev_state = para.start_state;
+        let mut i = 0;
+        while i < atoms.len() {
+            let atom = atoms[i];
+            let kern = if has_any { 0 } else { i64::from(atom.kern) };
+            let adv = i64::from(atom.adv) - kern;
+            let all_hang = atom.hang == u16::MAX;
+            let content_add = if all_hang {
+                0
+            } else {
+                adv - i64::from(atom.hang)
+            };
+            if has_any && !all_hang && x_fu + content_add > limit_fu {
+                if prev_unsafe {
+                    return false;
+                }
+                bottom += para.line_height;
+                let width = (line_indent + content_fu * scale).max(0);
+                let full = line_indent + x_fu * scale;
+                let hang = if para.plain_hang && full >= width {
+                    full - width
+                } else {
+                    i64::MIN
+                };
+                self.lines.push(Break {
+                    width,
+                    hang,
+                    start: line_start,
+                    end: prev_end,
+                    para_start: para.start,
+                    state: line_state,
+                    then: Then::Soft,
+                    bottom,
+                });
+                line_start = prev_end;
+                line_state = prev_state;
+                line_indent = 0;
+                limit_fu = cont_limit_fu;
+                x_fu = 0;
+                content_fu = 0;
+                has_any = false;
+                continue;
+            }
+            if !has_any && !all_hang && content_add > limit_fu {
+                return false;
+            }
+            if !all_hang {
+                content_fu = x_fu + content_add;
+            }
+            x_fu += adv;
+            prev_end = atom.end & !ATOM_UNSAFE;
+            prev_unsafe = atom.end & ATOM_UNSAFE != 0;
+            prev_state = atom.node;
+            has_any = true;
+            i += 1;
+        }
+        bottom += para.line_height;
+        let width = (line_indent + content_fu * scale).max(0);
+        let full = line_indent + x_fu * scale;
+        let hang = if para.plain_hang && full >= width {
+            full - width
+        } else {
+            i64::MIN
+        };
+        self.lines.push(Break {
+            width,
+            hang,
+            start: line_start,
+            end: para.end,
+            para_start: para.start,
+            state: line_state,
+            then: para.then,
+            bottom,
+        });
+        true
+    }
+
+    /// Breaks the whole text into lines. O(bytes).
+    fn again(&mut self, machine: &mut Machine, cache: &mut ShapeCache) {
+        self.lines.clear();
+        let mut start = Some(0);
+        while let Some(at) = start {
+            start = self.paragraph(machine, cache, at);
+        }
+    }
+
+    /// Lays out the paragraph at `start` into `self.lines`, and gives where the next one begins. O(its bytes).
+    fn paragraph(
+        &mut self,
+        machine: &mut Machine,
+        cache: &mut ShapeCache,
+        start: usize,
+    ) -> Option<usize> {
+        let mut bottom = self.bottom();
+        let mut lines = std::mem::take(&mut self.lines);
+        let next = self.paragraph_into(machine, cache, start, &mut bottom, &mut lines);
+        self.lines = lines;
+        next
+    }
+
+    /// Lays out the paragraph at `start` into `out`, advancing `bottom`. O(its bytes).
+    fn paragraph_into(
+        &mut self,
+        machine: &mut Machine,
+        cache: &mut ShapeCache,
+        start: usize,
+        bottom: &mut f64,
+        out: &mut Vec<Break>,
+    ) -> Option<usize> {
+        let count = out.len();
+        let saved_bottom = *bottom;
+        let limit = if self.max_width.is_finite() {
+            units(self.max_width.into())
+        } else {
+            i64::MAX
+        };
+        let mut state = Node::first(&self.prose.text[start..]);
+        let mut at = start;
+        let para_start = start as u32;
+        loop {
+            let is_last = self
+                .prose
+                .flow
+                .most
+                .is_some_and(|most| out.len() + 1 >= most);
+            let mut found = machine.line(&self.prose.road(), para_start, at, state, limit);
+            if is_last && found.is_ok_and(|found| (found.0.end as usize) < self.prose.text.len()) {
+                self.prose.cut(machine, start, at);
+                found = match self.prose.turns_later(start) {
+                    true => Err(Unmarked),
+                    false => machine
+                        .last_line(&self.prose.road(), para_start, at, state, limit)
+                        .map(|line| (line, state)),
+                };
+            }
+            let Ok((mut line, next)) = found else {
+                // With its marks it begins anew.
+                self.prose.mark(machine, cache, start);
+                out.truncate(count);
+                *bottom = saved_bottom;
+                (state, at) = (Node::first(&self.prose.text[start..]), start);
+                continue;
+            };
+            if !self.max_width.is_finite() && self.prose.road().is_spaced(start) {
+                // Beside each other on the line stand others than in the text.
+                let row = machine.row(&self.prose.road(), &line, None).expect(MARKED);
+                line.width = line.width.max(row.width - row.hang);
+            }
+            *bottom += f64::from(height(self.prose.metrics(&line)));
+            line.bottom = *bottom;
+            out.push(line);
+            (at, state) = (line.end as usize, next);
+            match line.then {
+                Then::Nothing | Then::Cut => return None,
+                _ if is_last => return None,
+                Then::Paragraph => return Some(at),
+                Then::Soft | Then::Hard => {}
+            }
+        }
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.lines.last().is_some_and(|line| line.then == Then::Cut)
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    fn bottom(&self) -> f64 {
+        self.lines.last().map_or(0.0, |line| line.bottom)
+    }
+
+    pub fn height(&self) -> f32 {
+        self.bottom() as f32
+    }
+
+    /// The width that lines are aligned in. O(1), or O(lines) where it is the widest one's.
+    pub fn width(&self) -> f32 {
+        match self.max_width.is_finite() {
+            true => self.max_width,
+            false => self
+                .lines
+                .iter()
+                .map(|line| needed(line.width))
+                .fold(0.0, f32::max),
+        }
+    }
+
+    /// All lines of the layout, in visual top-to-bottom order. O(1) to start; O(bytes) per line.
+    pub fn lines(&self) -> impl Iterator<Item = Line<'_>> {
+        (0..self.lines.len()).map(|nr| self.line_at_index(nr))
+    }
+
+    /// The lines from the one at the height `y` on. O(log lines), and O(bytes) for each.
+    pub fn lines_from(&self, y: f32) -> impl Iterator<Item = Line<'_>> {
+        (self.line_at(y)..self.lines.len()).map(|nr| self.line_at_index(nr))
+    }
+
+    /// The line at the height `y`, or the nearest one, which for no number is the last. O(log lines).
+    fn line_at(&self, y: f32) -> usize {
+        use std::cmp::Ordering;
+        let above = |line: &Break| match self.mode {
+            WritingMode::VerticalLr => !matches!(
+                ((self.bottom() - line.bottom) as f32).partial_cmp(&y),
+                Some(Ordering::Less | Ordering::Equal)
+            ),
+            _ => !matches!(
+                (line.bottom as f32).partial_cmp(&y),
+                Some(Ordering::Greater)
+            ),
+        };
+        self.lines.partition_point(above).min(self.lines.len() - 1)
+    }
+
+    /// Whether the line `nr` is to be as wide as the layout.
+    fn fill(&self, nr: usize) -> Option<i64> {
+        let fills = self.align == Align::Justify
+            && self.max_width.is_finite()
+            && self.lines[nr].then == Then::Soft;
+        fills.then(|| units(self.max_width.into()))
+    }
+
+    /// The line `nr`. Plain lines with known hang defer glyph construction until [`Line::runs`]
+    /// or another glyph-reading method is called. O(1) when deferred, else O(bytes).
+    fn line_at_index(&self, nr: usize) -> Line<'_> {
+        let (line, prose) = (&self.lines[nr], &self.prose);
+        let fill = self.fill(nr);
+        let road = prose.road();
+        let base = road.base(line.start as usize);
+        let back = base % 2 == 1;
+        let spaced = road.is_spaced(line.start as usize);
+        let plain_spans = prose.spans.len() == 1 && prose.spans[0].1.style.inline_box.is_none()
+            || prose.no_paint_splits && prose.frames.is_empty();
+        let can_fast = fill.is_none()
+            && line.then != Then::Cut
+            && plain_spans
+            && (!spaced || prose.spans.len() == 1 && !back);
+        let (indent_u, width_u, hang_u, body) = if can_fast && !spaced && line.hang != i64::MIN {
+            let indent_u = road.indent(line.start as usize);
+            let hang_u = line.hang;
+            let width_u = line.width + hang_u;
+            (indent_u, width_u, hang_u, OnceLock::new())
+        } else {
+            let mut machine = self.machine.lock().unwrap_or_else(|e| e.into_inner());
+            let (indent_u, width_u, hang_u, built) = build_line_body(
+                &mut machine,
+                prose,
+                &road,
+                line,
+                fill,
+                base,
+                can_fast,
+                spaced,
+            );
+            let cell = OnceLock::new();
+            let _ = cell.set(built);
+            (indent_u, width_u, hang_u, cell)
+        };
+        let [ascent, descent, line_gap] = prose.metrics(line);
+        let above = nr
+            .checked_sub(1)
+            .map_or(0.0, |last| self.lines[last].bottom);
+        let top = if self.mode == WritingMode::VerticalLr {
+            self.bottom() - line.bottom
+        } else {
+            above
+        };
+        let range = line.start as usize..if line.then == Then::Cut {
+            prose.text.len()
+        } else {
+            line.end as usize
+        };
+        let px = |its: i64| (its as f64 / UNIT) as f32;
+        let (indent, width, hang) = (px(indent_u), px(width_u - indent_u), px(hang_u));
+        let x = aligned(self.align, back, self.width() - indent, width - hang, hang)
+            + if back { 0.0 } else { indent };
+        let edge = if back {
+            f64::from(x) + (width_u as f64) / UNIT
+        } else {
+            f64::from(x) - indent_u as f64 / UNIT
+        };
+        Line {
+            level: base,
+            top: top as f32,
+            baseline: (top + f64::from(line_gap) / 2.0 + f64::from(ascent)) as f32,
+            ascent,
+            descent,
+            line_gap,
+            baselines: if range.is_empty() {
+                prose.after().baselines
+            } else {
+                self.baselines(line.para_start as usize)
+            },
+            x,
+            width,
+            hard_break: line.then != Then::Soft,
+            bottom: (top + f64::from(height([ascent, descent, line_gap]))) as f32,
+            content: fill.map_or(needed(line.width), |_| {
+                needed(line.width.max(width_u - hang_u))
+            }),
+            range,
+            edge,
+            prose,
+            break_line: *line,
+            machine: &self.machine,
+            fill,
+            body,
+        }
+    }
+
+    /// Cached baselines for paragraph starting at `start`. O(1) on single-span unmarked layouts.
+    fn baselines(&self, start: usize) -> Baselines {
+        let prose = &self.prose;
+        if let Ok(nr) = prose.frames.binary_search_by_key(&start, |its| its.0) {
+            return prose.frames[nr].1.baselines;
+        }
+        let script = Node::first(&prose.text[start..]).script;
+        if prose.spans.len() == 1 {
+            let &(cached_script, baselines) = self.first_baselines.get_or_init(|| {
+                let styled = &prose.spans[0].1;
+                (
+                    script,
+                    ScriptMetrics::new(styled.faces.first.as_ref(), script, styled).baselines,
+                )
+            });
+            if cached_script == script {
+                return baselines;
+            }
+        }
+        let styled = &prose.spans[prose.span_at(start)].1;
+        ScriptMetrics::new(styled.faces.first.as_ref(), script, styled).baselines
+    }
+
+    /// Builds a [`HitEntry`] for line `nr`, using the direct ASCII fast path when eligible. O(bytes).
+    fn build_hit_entry(&self, nr: usize) -> HitEntry {
+        let mut machine = self.machine.lock().unwrap_or_else(|e| e.into_inner());
+        let (line, prose) = (&self.lines[nr], &self.prose);
+        let fill = self.fill(nr);
+        let road = prose.road();
+        let base = road.base(line.start as usize);
+        let [ascent, descent, line_gap] = prose.metrics(line);
+        let above = nr
+            .checked_sub(1)
+            .map_or(0.0, |last| self.lines[last].bottom);
+        let top = if self.mode == WritingMode::VerticalLr {
+            self.bottom() - line.bottom
+        } else {
+            above
+        };
+        let baseline = (top + f64::from(line_gap) / 2.0 + f64::from(ascent)) as f32;
+        let px = |its: i64| (its as f64 / UNIT) as f32;
+        if fill.is_none()
+            && !road.is_spaced(line.start as usize)
+            && line.then != Then::Cut
+            && base == 0
+            && prose.spans.len() == 1
+            && prose.spans[0].1.style.inline_box.is_none()
+        {
+            let mut glyphs = Vec::new();
+            let set = machine
+                .steady(|m| {
+                    glyphs.clear();
+                    m.put(&road, line, false, &mut glyphs)
+                })
+                .expect(MARKED);
+            if set.ascii_only {
+                let bytes = (line.end - line.start).max(set.until);
+                if let Some(hit_row) = HitRow::from_ascii_fast(
+                    &glyphs, &set.parts, &road, bytes, set.until, set.indent, set.width,
+                ) {
+                    let text =
+                        &prose.text[line.start as usize..line.start as usize + set.until as usize];
+                    let tail = text.trim_end_matches(' ').len() as u32;
+                    let mut hang_u = 0i64;
+                    if tail < set.until {
+                        let scale = road.lays[usize::from(set.parts[0].lay)].scale;
+                        for g in glyphs.iter().rev() {
+                            if g.cluster >= tail {
+                                hang_u += i64::from(g.advance) * scale;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    hang_u = hang_u.min(set.width);
+                    let (indent, width, hang) =
+                        (px(set.indent), px(set.width - set.indent), px(hang_u));
+                    let x = aligned(self.align, false, self.width() - indent, width - hang, hang)
+                        + indent;
+                    let edge = f64::from(x) - set.indent as f64 / UNIT;
+                    return HitEntry {
+                        nr,
+                        row: hit_row,
+                        edge,
+                        baseline,
+                        ascent,
+                        descent,
+                    };
+                }
+            }
+        }
+        let row = machine.row(&road, line, fill).expect(MARKED);
+        let (indent, width, hang) = (px(row.indent), px(row.width - row.indent), px(row.hang));
+        let x = aligned(
+            self.align,
+            row.back,
+            self.width() - indent,
+            width - hang,
+            hang,
+        ) + if row.back { 0.0 } else { indent };
+        let edge = if row.back {
+            f64::from(x) + (row.width as f64) / UNIT
+        } else {
+            f64::from(x) - row.indent as f64 / UNIT
+        };
+        HitEntry {
+            nr,
+            row: HitRow::from_row(&row),
+            edge,
+            baseline,
+            ascent,
+            descent,
+        }
+    }
+
+    /// Runs `f` on the cached [`HitEntry`] for line `nr`, populating the lazy cache on miss.
+    fn with_hit_entry<R>(&self, nr: usize, f: impl FnOnce(&HitEntry) -> R) -> R {
+        let cache_mutex = self
+            .hit_cache
+            .get_or_init(|| Mutex::new(HitCache::new(self.lines.len())));
+        {
+            let cache = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let slot = cache.slot(nr);
+            if let Some(entry) = &cache.slots[slot]
+                && entry.nr == nr
+            {
+                return f(entry);
+            }
+        }
+        let built = self.build_hit_entry(nr);
+        let out = f(&built);
+        let mut cache = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = cache.slot(nr);
+        cache.slots[slot] = Some(built);
+        out
+    }
+
+    /// The place between clusters that is nearest to a point. O(log lines + log clusters) cached.
+    pub fn hit_test(&self, x: f32, y: f32) -> Cursor {
+        let nr = self.line_at(y);
+        let line = &self.lines[nr];
+        let hard_break = line.then != Then::Soft;
+        let end = if line.then == Then::Cut {
+            self.prose.text.len()
+        } else {
+            line.end as usize
+        };
+        let offset = self.with_hit_entry(nr, |entry| {
+            line.start as usize + entry.row.hit(units(f64::from(x) - entry.edge)) as usize
+        });
+        let up = offset == end && !hard_break;
+        Cursor {
+            offset,
+            affinity: if up {
+                Affinity::Upstream
+            } else {
+                Affinity::Downstream
+            },
+        }
+    }
+
+    /// The caret(s) for `cursor`. O(log lines + log clusters) cached, O(log lines) at LTR line starts.
+    pub fn caret(&self, cursor: Cursor) -> Caret {
+        let at = cursor.offset.min(self.prose.text.len());
+        let mut nr = self.lines.partition_point(|line| line.start as usize <= at) - 1;
+        let before = nr.checked_sub(1).map(|last| self.lines[last].then);
+        if cursor.affinity == Affinity::Upstream
+            && self.lines[nr].start as usize == at
+            && before == Some(Then::Soft)
+        {
+            nr -= 1;
+        }
+        let line = &self.lines[nr];
+        // Zero-allocation fast path for line-start queries on plain start-aligned LTR lines (e.g. viewport anchors).
+        if at == line.start as usize
+            && line.hang != i64::MIN
+            && self.fill(nr).is_none()
+            && !self.prose.flow.vertical
+            && self.prose.flow.indent == 0.0
+            && matches!(self.align, Align::Start | Align::Justify | Align::Left)
+        {
+            let road = self.prose.road();
+            if !road.is_spaced(at) && road.base(at) == 0 {
+                let leg = road.leg(at);
+                if leg.until >= line.end as usize
+                    && road.level_of(&leg) == 0
+                    && !road.lay(&leg).back
+                {
+                    let [ascent, descent, line_gap] = self.prose.metrics(line);
+                    let above = nr
+                        .checked_sub(1)
+                        .map_or(0.0, |last| self.lines[last].bottom);
+                    let baseline = (above + f64::from(line_gap) / 2.0 + f64::from(ascent)) as f32;
+                    return Caret {
+                        primary: CaretRect {
+                            x: 0.0,
+                            top: baseline - ascent,
+                            height: ascent + descent,
+                            rtl: false,
+                        },
+                        secondary: None,
+                    };
+                }
+            }
+        }
+        let rel = (at - line.start as usize) as u32;
+        self.with_hit_entry(nr, |entry| {
+            let rect = |(x, rtl): (i64, bool)| CaretRect {
+                x: (entry.edge + x as f64 / UNIT) as f32,
+                top: entry.baseline - entry.ascent,
+                height: entry.ascent + entry.descent,
+                rtl,
+            };
+            let (first, other) = entry.row.caret(rel);
+            let p = rect(first);
+            Caret {
+                primary: p,
+                secondary: other.map(rect).filter(|o| (o.x - p.x).abs() > 1e-3),
+            }
         })
     }
 
-    /// What it adds to the layout. O(lines).
-    pub fn extent(&self) -> Extent {
-        Extent {
-            bytes: self.source.text.len(),
-            rows: self.rows.len(),
-            height: self.rows.last().map_or(0.0, Row::bottom),
-            content: self.rows.iter().map(|row| row.content).fold(0.0, f32::max),
-            tabs: self.reach.has_tabs(),
+    pub fn to_page(&self, [x, y]: [f32; 2]) -> [f32; 2] {
+        if self.mode == WritingMode::Horizontal {
+            [x, y]
+        } else {
+            [self.height() - y, x]
+        }
+    }
+
+    pub fn from_page(&self, [x, y]: [f32; 2]) -> [f32; 2] {
+        if self.mode == WritingMode::Horizontal {
+            [x, y]
+        } else {
+            [y, self.height() - x]
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+impl fmt::Debug for ParagraphLayout {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("ParagraphLayout")
+            .field("lines", &self.lines.len())
+            .field("width", &self.width())
+            .field("height", &self.height())
+            .field("truncated", &self.truncated())
+            .finish()
+    }
+}
 
-    #[test]
-    fn a_cluster_of_many_levels_is_looked_over_once() {
-        // An Arabic and a Kaithi number sign, which join what follows: one cluster.
-        // Looking for its end from each of its runs would take 10^10 steps.
-        let text = "\u{600}\u{110BD}".repeat(100_000) + "a";
-        let bidi = bidi::Paragraph::new(&text, Some(0));
-        assert!(bidi.runs.len() >= 200_000);
-        let runs = level_runs(&text, &bidi, &breaking::flags(&text, false));
-        assert_eq!(runs, [(text.len(), 2)]);
+impl PartialEq for ParagraphLayout {
+    fn eq(&self, other: &ParagraphLayout) -> bool {
+        self.mode == other.mode
+            && self.lines().eq(other.lines())
+            && self.width() == other.width()
+            && self.height() == other.height()
+            && self.truncated() == other.truncated()
+    }
+}
+
+const MARKED: &str = "a paragraph that was laid out has the marks that it needs";
+
+fn height([ascent, descent, line_gap]: [f32; 3]) -> f32 {
+    on_grid(ascent + descent + line_gap)
+}
+
+/// What a line needs that is as wide: no less.
+fn needed(width: i64) -> f32 {
+    let (exact, near) = (width as f64 / UNIT, (width as f64 / UNIT) as f32);
+    if f64::from(near) < exact {
+        near.next_up()
+    } else {
+        near
+    }
+}
+
+/// Where a line begins from the left that has `content` in it, and `hang` at the end of its direction.
+fn aligned(align: Align, back: bool, width: f32, content: f32, hang: f32) -> f32 {
+    let left = if back { hang } else { 0.0 };
+    let (to_left, to_right) = (-left, width - content - left);
+    let [start, end] = if back {
+        [to_right, to_left]
+    } else {
+        [to_left, to_right]
+    };
+    match align {
+        _ if content > width => start,
+        Align::Start | Align::Justify => start,
+        Align::End => end,
+        Align::Left => to_left,
+        Align::Right => to_right,
+        Align::Center => (width - content) / 2.0 - left,
+    }
+}
+
+/// Builds the [`LineBody`] of `line`, returning `(indent, width, hang, body)`. O(bytes of line).
+#[allow(clippy::too_many_arguments)]
+fn build_line_body(
+    machine: &mut Machine,
+    prose: &Prose,
+    road: &Road,
+    line: &Break,
+    fill: Option<i64>,
+    base: u8,
+    can_fast: bool,
+    spaced: bool,
+) -> (i64, i64, i64, LineBody) {
+    if can_fast {
+        let mut glyphs = Vec::new();
+        let mut set = machine
+            .steady(|m| {
+                glyphs.clear();
+                m.put(road, line, false, &mut glyphs)
+            })
+            .expect(MARKED);
+        if spaced {
+            let text = &prose.text[line.start as usize..line.start as usize + set.until as usize];
+            if set.ascii_only
+                && set.parts.len() == 1
+                && set.parts[0].kind == Kind::Text
+                && !set.parts[0].back
+                && set.parts[0].level == 0
+                && glyphs.len() == text.len()
+                && glyphs
+                    .iter()
+                    .enumerate()
+                    .all(|(i, g)| g.cluster == i as u32)
+            {
+                let lay = &road.lays[usize::from(set.parts[0].lay)];
+                let (scale, half) = (lay.scale, lay.half);
+                let tail_at = text.trim_end_matches(' ').len();
+                let n = glyphs.len();
+                let mut pen = set.indent;
+                let mut hang = 0i64;
+                for (i, g) in glyphs.iter_mut().enumerate() {
+                    let left = if i > 0 { half } else { 0 };
+                    let right = if i + 1 < n && i + 1 != tail_at {
+                        half
+                    } else {
+                        0
+                    };
+                    let adv = i64::from(g.advance) * scale;
+                    let off = i64::from(g.off) * scale;
+                    g.x = pen + left + off;
+                    let cell_w = adv + left + right;
+                    pen += cell_w;
+                    if i >= tail_at {
+                        hang += cell_w;
+                    }
+                }
+                let width = pen;
+                let hang = hang.min(width);
+                set.parts[0].x = set.indent;
+                set.parts[0].width = width - set.indent;
+                return (
+                    set.indent,
+                    width,
+                    hang,
+                    LineBody::Fast(Arc::new(FastLine {
+                        glyphs,
+                        parts: set.parts,
+                        until: set.until,
+                        hang,
+                    })),
+                );
+            }
+            let row = machine.row(road, line, fill).expect(MARKED);
+            return (row.indent, row.width, row.hang, LineBody::Full(row.into()));
+        }
+        let fast_hang = if set.parts.iter().all(|p| p.kind == Kind::Text) {
+            let text = &prose.text[line.start as usize..line.start as usize + set.until as usize];
+            let all_base = set.parts.iter().all(|p| p.level == base);
+            let tail_at = if set.single_graphemes && all_base {
+                Some(
+                    text.trim_end_matches(|c: char| {
+                        c == ' ' || (!c.is_ascii() && is_space(c, Place::of(c).properties()))
+                    })
+                    .len(),
+                )
+            } else if all_base {
+                // Snap every glyph's cluster to its grapheme cluster start within its part
+                // and find where trailing hanging clusters begin, in one allocation-free pass.
+                let mut last_content_end = 0usize;
+                let mut ok = true;
+                for part in &set.parts {
+                    let p_start = part.at as usize;
+                    let p_end = (part.until as usize).min(text.len());
+                    let mut state = GRAPHEMES.start;
+                    let mut g_start = part.at;
+                    let mut gi = part.first;
+                    let mut prev_cluster = part.at;
+                    let mut cluster_hangs = true;
+                    let mut seen_at_g_start = false;
+                    for (rel, c) in text[p_start..p_end].char_indices() {
+                        let at = p_start + rel;
+                        let place = Place::of(c);
+                        state = GRAPHEMES.step(state, Some(place.class()));
+                        if rel > 0 && state.answers() & segment::BREAK != 0 {
+                            if !cluster_hangs {
+                                last_content_end = at;
+                            }
+                            g_start = at as u32;
+                            cluster_hangs = true;
+                            seen_at_g_start = false;
+                        }
+                        let props = place.properties();
+                        if props.default_ignorable && is_default_ignorable(u32::from(c)) {
+                            ok = false;
+                            break;
+                        }
+                        cluster_hangs &= is_space(c, props) || is_break(place);
+                        let next_at = (at + c.len_utf8()) as u32;
+                        while gi < part.end {
+                            let c_at = glyphs[gi].cluster;
+                            if c_at < prev_cluster {
+                                ok = false;
+                                break;
+                            }
+                            if c_at >= next_at {
+                                break;
+                            }
+                            if c_at == g_start {
+                                seen_at_g_start = true;
+                            } else if !seen_at_g_start {
+                                ok = false;
+                                break;
+                            }
+                            prev_cluster = c_at;
+                            glyphs[gi].cluster = g_start;
+                            gi += 1;
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                    if !cluster_hangs {
+                        last_content_end = p_end;
+                    }
+                    if !ok || gi != part.end {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok.then_some(last_content_end)
+            } else {
+                None
+            };
+            match tail_at {
+                None => None,
+                Some(t) if t == text.len() => Some(0i64.min(set.width)),
+                Some(t) => {
+                    let tail = t as u32;
+                    let tail_has_visible = text[t..].chars().any(|c| {
+                        let props = Place::of(c).properties();
+                        !(props.default_ignorable && is_default_ignorable(u32::from(c)))
+                    });
+                    if tail_has_visible && glyphs.last().is_some_and(|g| g.cluster < tail) {
+                        None
+                    } else {
+                        let mut h = 0i64;
+                        for g in glyphs.iter().rev() {
+                            if g.cluster >= tail {
+                                h += i64::from(g.advance) * road.lays[usize::from(g.lay)].scale;
+                            } else {
+                                break;
+                            }
+                        }
+                        Some(h.min(set.width))
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(hang) = fast_hang {
+            set.arrange(road, base, &mut glyphs);
+            return (
+                set.indent,
+                set.width,
+                hang,
+                LineBody::Fast(Arc::new(FastLine {
+                    glyphs,
+                    parts: set.parts,
+                    until: set.until,
+                    hang,
+                })),
+            );
+        }
+    }
+    let row = machine.row(road, line, fill).expect(MARKED);
+    (row.indent, row.width, row.hang, LineBody::Full(row.into()))
+}
+
+impl<'a> Line<'a> {
+    pub fn bottom(&self) -> f32 {
+        self.bottom
+    }
+
+    pub fn height(&self) -> f32 {
+        height([self.ascent, self.descent, self.line_gap])
+    }
+
+    pub fn content_width(&self) -> f32 {
+        self.content
+    }
+
+    /// Materializes the placed glyphs of this line on first access. O(bytes) on first call, O(1) after.
+    fn body(&self) -> &LineBody {
+        self.body.get_or_init(|| {
+            let mut machine = self.machine.lock().unwrap_or_else(|e| e.into_inner());
+            let road = self.prose.road();
+            let (_indent_u, width_u, hang_u, built) = build_line_body(
+                &mut machine,
+                self.prose,
+                &road,
+                &self.break_line,
+                self.fill,
+                self.level,
+                true,
+                false,
+            );
+            debug_assert_eq!(
+                hang_u,
+                self.break_line.hang,
+                "lazy hang mismatch on {:?} text={:?} then={:?}",
+                self.range,
+                &self.prose.text[self.range.clone()],
+                self.break_line.then,
+            );
+            debug_assert_eq!(
+                width_u,
+                self.break_line.width + self.break_line.hang,
+                "lazy width mismatch on {:?}",
+                self.range
+            );
+            built
+        })
+    }
+
+    /// Where the separators begin that end it.
+    pub fn content_end(&self) -> usize {
+        let until = match self.body() {
+            LineBody::Fast(fast) => fast.until,
+            LineBody::Full(row) => row.until,
+        };
+        self.range.start + until as usize
+    }
+
+    /// Builds the full cluster row on demand when this line used the fast glyph path.
+    fn row(&self) -> Arc<Row> {
+        match self.body() {
+            LineBody::Full(row) => row.clone(),
+            LineBody::Fast(_) => {
+                let mut machine = self.machine.lock().unwrap_or_else(|e| e.into_inner());
+                machine
+                    .row(&self.prose.road(), &self.break_line, self.fill)
+                    .expect(MARKED)
+                    .into()
+            }
+        }
+    }
+
+    /// Its clusters from left to right.
+    pub(super) fn clusters(&self) -> impl Iterator<Item = Visual> + use<> {
+        let (row, edge, start) = (self.row(), self.edge, self.range.start);
+        let place = move |x: i64| (edge + x as f64 / UNIT) as f32;
+        (0..row.cells.len()).map(move |nr| {
+            let cell = &row.cells[nr];
+            Visual {
+                range: start + cell.at as usize..start + cell.end as usize,
+                kind: cell.class,
+                left: place(cell.x),
+                right: place(cell.x + cell.width),
+                rtl: cell.back,
+            }
+        })
+    }
+
+    /// The style of the cluster `nr`: that of its first character, or of the ligature's that it is a part of.
+    fn style_of(&self, row: &Row, nr: usize) -> usize {
+        let cells = &row.cells;
+        let mut own = nr;
+        while cells[own].inner {
+            own = if cells[nr].back { own + 1 } else { own - 1 };
+        }
+        // An ellipsis has that of its line's start.
+        let at = if cells[own].class == Class::Ellipsis {
+            0
+        } else {
+            cells[own].at as usize
+        };
+        self.prose.span_at(self.range.start + at)
+    }
+
+    /// Its runs from left to right. O(parts) on plain lines, O(clusters × log spans) otherwise.
+    pub fn runs(&self) -> impl Iterator<Item = GlyphRun<'a>> + use<'a> {
+        match self.body() {
+            LineBody::Fast(fast) => Runs::Fast {
+                prose: self.prose,
+                edge: self.edge,
+                baseline: self.baseline,
+                start: self.range.start,
+                fast: fast.clone(),
+                at: 0,
+            },
+            LineBody::Full(row) => {
+                let mut runs: Vec<(Range<usize>, (u16, usize))> = Vec::new();
+                for nr in 0..row.cells.len() {
+                    let key = (row.cells[nr].part, self.style_of(row, nr));
+                    match runs.last_mut() {
+                        Some(last) if last.1 == key => last.0.end = nr + 1,
+                        _ => runs.push((nr..nr + 1, key)),
+                    }
+                }
+                Runs::Full {
+                    prose: self.prose,
+                    edge: self.edge,
+                    baseline: self.baseline,
+                    start: self.range.start,
+                    row: row.clone(),
+                    runs: runs.into_iter(),
+                }
+            }
+        }
+    }
+
+    /// Its boxes from left to right. O(1) on boxless lines, O(clusters) otherwise.
+    pub fn boxes(&self) -> impl Iterator<Item = PlacedBox<'a>> + use<'a> {
+        let row = match self.body() {
+            LineBody::Fast(_) => None,
+            LineBody::Full(row) => Some(row.clone()),
+        };
+        let count = row.as_ref().map_or(0, |r| r.cells.len());
+        let line = self.clone();
+        (0..count).filter_map(move |nr| {
+            let row = row.as_ref()?;
+            let cell = &row.cells[nr];
+            let part = &row.parts[usize::from(cell.part)];
+            let style = &line.prose.spans[line.style_of(row, nr)].1.style;
+            let boxed = part.kind == Kind::Box && cell.class != Class::Ellipsis;
+            Some(PlacedBox {
+                x: (line.edge + (cell.x + cell.lead) as f64 / UNIT) as f32,
+                y: line.baseline - line.prose.lays[usize::from(part.lay)].shift,
+                size: held(style).filter(|_| boxed)?,
+                cluster: line.range.start + cell.at as usize,
+                style,
+            })
+        })
+    }
+
+    /// The place between its clusters that is nearest to `x`. O(log clusters).
+    pub fn hit(&self, x: f32) -> Cursor {
+        let row = self.row();
+        let offset = self.range.start + row.hit(units(f64::from(x) - self.edge)) as usize;
+        let up = offset == self.range.end && !self.hard_break;
+        Cursor {
+            offset,
+            affinity: if up {
+                Affinity::Upstream
+            } else {
+                Affinity::Downstream
+            },
+        }
+    }
+
+    /// The carets at the byte `at` of the text. O(clusters).
+    pub fn caret(&self, at: usize) -> Caret {
+        let row = self.row();
+        let rect = |(x, rtl): (i64, bool)| CaretRect {
+            x: (self.edge + x as f64 / UNIT) as f32,
+            top: self.baseline - self.ascent,
+            height: self.ascent + self.descent,
+            rtl,
+        };
+        let (first, other) = row.caret((at - self.range.start) as u32);
+        Caret {
+            primary: rect(first),
+            secondary: other
+                .map(rect)
+                .filter(|other| (other.x - rect(first).x).abs() > 1e-3),
+        }
+    }
+}
+
+enum Runs<'a> {
+    Fast {
+        prose: &'a Prose,
+        edge: f64,
+        baseline: f32,
+        start: usize,
+        fast: Arc<FastLine>,
+        at: usize,
+    },
+    Full {
+        prose: &'a Prose,
+        edge: f64,
+        baseline: f32,
+        start: usize,
+        row: Arc<Row>,
+        runs: std::vec::IntoIter<(Range<usize>, (u16, usize))>,
+    },
+}
+
+impl<'a> Iterator for Runs<'a> {
+    type Item = GlyphRun<'a>;
+
+    fn next(&mut self) -> Option<GlyphRun<'a>> {
+        match self {
+            Runs::Fast {
+                prose,
+                edge,
+                baseline,
+                start,
+                fast,
+                at,
+            } => {
+                let single_span = prose.spans.len() == 1;
+                while *at < fast.parts.len() {
+                    let part = fast.parts[*at];
+                    *at += 1;
+                    if part.first >= part.end {
+                        continue;
+                    }
+                    let lay = &prose.lays[usize::from(part.lay)];
+                    let Some(face) = lay.instance.as_ref() else {
+                        continue;
+                    };
+                    let span = if single_span {
+                        0
+                    } else {
+                        prose.span_at(*start + part.at as usize)
+                    };
+                    let style = &prose.spans[span].1.style;
+                    return Some(GlyphRun {
+                        face,
+                        size: pixels(style),
+                        presentation: lay.presentation,
+                        script: part.script,
+                        style,
+                        level: part.level,
+                        turned: prose.flow.vertical && !lay.up,
+                        source: RunSource::Fast(part),
+                        edge: *edge,
+                        baseline: *baseline - lay.shift,
+                        start: *start,
+                        body: LineBody::Fast(fast.clone()),
+                    });
+                }
+                None
+            }
+            Runs::Full {
+                prose,
+                edge,
+                baseline,
+                start,
+                row,
+                runs,
+            } => {
+                for (cells, (part, span)) in runs.by_ref() {
+                    let part = &row.parts[usize::from(part)];
+                    let lay = &prose.lays[usize::from(part.lay)];
+                    let draws = part.kind == Kind::Tab
+                        || row.cells[cells.clone()]
+                            .iter()
+                            .any(|cell| cell.glyphs[0] < cell.glyphs[1]);
+                    let style = &prose.spans[span].1.style;
+                    let Some(face) = lay.instance.as_ref().filter(|_| draws) else {
+                        continue;
+                    };
+                    return Some(GlyphRun {
+                        face,
+                        size: pixels(style),
+                        presentation: lay.presentation,
+                        script: part.script,
+                        style,
+                        level: part.level,
+                        turned: prose.flow.vertical && !lay.up,
+                        source: RunSource::Full(cells),
+                        edge: *edge,
+                        baseline: *baseline - lay.shift,
+                        start: *start,
+                        body: LineBody::Full(row.clone()),
+                    });
+                }
+                None
+            }
+        }
+    }
+}
+
+enum Glyphs {
+    Fast {
+        fast: Arc<FastLine>,
+        at: usize,
+        end: usize,
+        back: bool,
+        edge: f64,
+        baseline: f32,
+        scale: f32,
+        start: usize,
+    },
+    Full {
+        row: Arc<Row>,
+        cells: Range<usize>,
+        glyph_at: u32,
+        glyph_end: u32,
+        back: bool,
+        cell_at: usize,
+        edge: f64,
+        baseline: f32,
+        scale: f32,
+        start: usize,
+    },
+}
+
+impl Iterator for Glyphs {
+    type Item = Glyph;
+
+    #[inline]
+    fn next(&mut self) -> Option<Glyph> {
+        match self {
+            Glyphs::Fast {
+                fast,
+                at,
+                end,
+                back,
+                edge,
+                baseline,
+                scale,
+                start,
+            } => {
+                if *at >= *end {
+                    return None;
+                }
+                let idx = if *back {
+                    *end -= 1;
+                    *end
+                } else {
+                    let i = *at;
+                    *at += 1;
+                    i
+                };
+                let glyph = &fast.glyphs[idx];
+                Some(Glyph {
+                    id: glyph.glyph,
+                    x: (*edge + glyph.x as f64 / UNIT) as f32,
+                    y: *baseline - glyph.y as f32 * *scale,
+                    advance: glyph.advance as f32 * *scale,
+                    cluster: *start + glyph.cluster as usize,
+                })
+            }
+            Glyphs::Full {
+                row,
+                cells,
+                glyph_at,
+                glyph_end,
+                back,
+                cell_at,
+                edge,
+                baseline,
+                scale,
+                start,
+            } => {
+                while *glyph_at >= *glyph_end {
+                    let nr = cells.next()?;
+                    let cell = &row.cells[nr];
+                    [*glyph_at, *glyph_end] = cell.glyphs;
+                    *back = cell.back;
+                    *cell_at = *start + cell.at as usize;
+                }
+                let idx = if *back {
+                    *glyph_end -= 1;
+                    *glyph_end as usize
+                } else {
+                    let i = *glyph_at as usize;
+                    *glyph_at += 1;
+                    i
+                };
+                let glyph = &row.glyphs[idx];
+                Some(Glyph {
+                    id: glyph.glyph,
+                    x: (*edge + glyph.x as f64 / UNIT) as f32,
+                    y: *baseline - glyph.y as f32 * *scale,
+                    advance: glyph.advance as f32 * *scale,
+                    cluster: *cell_at,
+                })
+            }
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Glyphs::Fast { at, end, .. } => {
+                let n = end.saturating_sub(*at);
+                (n, Some(n))
+            }
+            Glyphs::Full {
+                glyph_at,
+                glyph_end,
+                ..
+            } => ((*glyph_end - *glyph_at) as usize, None),
+        }
+    }
+}
+
+impl<'a> GlyphRun<'a> {
+    pub fn x(&self) -> f32 {
+        let x = match (&self.source, &self.body) {
+            (RunSource::Fast(part), _) => part.x,
+            (RunSource::Full(cells), LineBody::Full(row)) => row.cells[cells.start].x,
+            _ => unreachable!(),
+        };
+        (self.edge + x as f64 / UNIT) as f32
+    }
+
+    pub fn width(&self) -> f32 {
+        let width: i64 = match (&self.source, &self.body) {
+            (RunSource::Fast(part), _) => part.width,
+            (RunSource::Full(cells), LineBody::Full(row)) => {
+                row.cells[cells.clone()].iter().map(|cell| cell.width).sum()
+            }
+            _ => unreachable!(),
+        };
+        (width as f64 / UNIT) as f32
+    }
+
+    /// Its glyphs from left to right. O(glyphs).
+    pub fn glyphs(&self) -> impl Iterator<Item = Glyph> + use<'a> {
+        let baseline = self.baseline;
+        let scale = self.size / f32::from(self.face.face().units_per_em().max(1));
+        match (&self.source, &self.body) {
+            (RunSource::Fast(part), LineBody::Fast(fast)) => Glyphs::Fast {
+                fast: fast.clone(),
+                at: part.first,
+                end: part.end,
+                back: part.back,
+                edge: self.edge,
+                baseline,
+                scale,
+                start: self.start,
+            },
+            (RunSource::Full(cells), LineBody::Full(row)) => Glyphs::Full {
+                row: row.clone(),
+                cells: cells.clone(),
+                glyph_at: 0,
+                glyph_end: 0,
+                back: false,
+                cell_at: 0,
+                edge: self.edge,
+                baseline,
+                scale,
+                start: self.start,
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match (&self.source, &self.body) {
+            (RunSource::Fast(part), _) => part.end - part.first,
+            (RunSource::Full(cells), LineBody::Full(row)) => row.cells[cells.clone()]
+                .iter()
+                .map(|cell| (cell.glyphs[1] - cell.glyphs[0]) as usize)
+                .sum(),
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl fmt::Debug for GlyphRun<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let mut its = f.debug_struct("GlyphRun");
+        its.field("face", self.face)
+            .field("size", &self.size)
+            .field("script", &self.script)
+            .field("level", &self.level);
+        its.field("x", &self.x())
+            .field("width", &self.width())
+            .field("glyphs", &self.glyphs().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Line<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let mut its = f.debug_struct("Line");
+        its.field("range", &self.range)
+            .field("level", &self.level)
+            .field("top", &self.top)
+            .field("baseline", &self.baseline);
+        its.field("x", &self.x)
+            .field("width", &self.width)
+            .field("runs", &self.runs().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for GlyphRun<'_> {
+    fn eq(&self, other: &GlyphRun) -> bool {
+        let what = |its: &GlyphRun| {
+            (
+                its.size,
+                its.presentation,
+                its.script,
+                its.level,
+                its.turned,
+                its.x(),
+                its.width(),
+            )
+        };
+        what(self) == what(other)
+            && self.face == other.face
+            && self.style == other.style
+            && self.glyphs().eq(other.glyphs())
+    }
+}
+
+impl PartialEq for Line<'_> {
+    fn eq(&self, other: &Line) -> bool {
+        let meta = |its: &Line| match its.body() {
+            LineBody::Fast(fast) => (fast.until, fast.hang),
+            LineBody::Full(row) => (row.until, row.hang),
+        };
+        let edges = |its: &Line| {
+            (
+                [
+                    its.top,
+                    its.baseline,
+                    its.ascent,
+                    its.descent,
+                    its.line_gap,
+                    its.x,
+                    its.width,
+                    its.content,
+                ],
+                meta(its).1,
+            )
+        };
+        let what = |its: &Line| (its.range.clone(), its.level, its.hard_break, meta(its).0);
+        what(self) == what(other)
+            && edges(self) == edges(other)
+            && self.baselines == other.baselines
+            && self.clusters().eq(other.clusters())
+            && self.runs().eq(other.runs())
+            && self.boxes().eq(other.boxes())
+    }
+}
+
+impl Prose {
+    /// The text as a walk reads it.
+    pub(super) fn road(&self) -> Road<'_> {
+        Road {
+            text: &self.text,
+            marks: &self.marks,
+            lays: &self.lays,
+            tabs: &self.tabs,
+            indent: units(self.flow.indent.into()),
+            rest: self.rest.as_ref(),
+        }
+    }
+
+    /// How far a line reaches above its baseline and below it, and its gap: the most of all that
+    /// is in it. O(marks in it).
+    pub(super) fn metrics(&self, line: &Break) -> [f32; 3] {
+        let lay = |lay: u16| self.lays[usize::from(lay)].metrics;
+        let rest = self
+            .rest
+            .as_ref()
+            .filter(|_| line.then == Then::Cut)
+            .map(|rest| lay(rest.lay));
+        if line.start == line.end {
+            return rest.unwrap_or_else(|| self.empty());
+        }
+        let road = self.road();
+        let mut leg = road.leg(line.start as usize);
+        let most = |one: [f32; 3], other: [f32; 3]| [0, 1, 2].map(|at| one[at].max(other[at]));
+        let mut own = lay(leg.lay);
+        while leg.until < line.end as usize {
+            road.pass(&mut leg);
+            own = most(own, lay(leg.lay));
+        }
+        rest.map_or(own, |rest| most(own, rest))
+    }
+
+    /// The style of the byte `at`, by its number. O(log spans).
+    pub fn span_at(&self, at: usize) -> usize {
+        self.spans
+            .partition_point(|its| its.0 <= at)
+            .min(self.spans.len() - 1)
+    }
+
+    /// What the first face of the last style gives.
+    fn after(&self) -> ScriptMetrics {
+        self.spans
+            .last()
+            .map_or_else(ScriptMetrics::default, |its| ScriptMetrics::first(&its.1))
+    }
+
+    /// The metrics of the empty line that ends the text.
+    fn empty(&self) -> [f32; 3] {
+        let own = self.after();
+        let orientation = if self.flow.vertical {
+            Orientation::Turned
+        } else {
+            Orientation::Level
+        };
+        let metrics = own.on(&Frame::new(&own, None), orientation).metrics;
+        self.flow
+            .line_height
+            .map_or(metrics, |height| about(metrics, height))
     }
 }

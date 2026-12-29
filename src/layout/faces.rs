@@ -89,14 +89,12 @@ impl ColourGlyphs {
     }
 }
 
-/// A style's faces that breaking reads: its first face, whose metrics an
-/// empty line takes and which draws what no face covers, and the face
-/// that draws its ellipsis; neither for a family list whose collection
-/// has no face that loads.
+/// A style's first face, whose metrics an empty line takes and which draws
+/// what no face covers; `None` for a family list whose collection has no face
+/// that loads.
 #[derive(Clone, Debug)]
 pub(super) struct StyleFaces {
     pub first: Option<FaceInstance>,
-    pub ellipsis: Option<FaceInstance>,
 }
 
 /// A style of a layout's text, with its faces, which it shares with the
@@ -110,7 +108,7 @@ pub(super) struct Styled {
 impl Styled {
     /// `style`, with the faces of `previous` where its own are the same,
     /// else resolved. O(faces + families + language) to compare them, plus
-    /// [`Resolver::style_faces`].
+    /// [`first_face`].
     pub fn new(style: &Style, previous: Option<&Styled>) -> Arc<Styled> {
         let alike = |previous: &&Styled| {
             previous.style.faces == style.faces && previous.style.language == style.language
@@ -119,9 +117,44 @@ impl Styled {
             .filter(alike)
             .map(|previous| previous.faces.clone());
         Arc::new(Styled {
-            faces: faces.unwrap_or_else(|| Arc::new(Resolver::default().style_faces(style))),
+            faces: faces.unwrap_or_else(|| {
+                Arc::new(StyleFaces {
+                    first: first_face(style),
+                })
+            }),
             style: style.clone(),
         })
+    }
+
+    /// The face that draws `style`'s ellipsis: the first of its text chain with
+    /// U+2026, else for a family list the face discovery's last fallback step
+    /// gives it, else its first face. O(chain).
+    pub fn ellipsis(&self) -> Option<FaceInstance> {
+        match &self.style.faces {
+            Faces::Chain(chain) => chain
+                .iter()
+                .find(|face| face.glyph('\u{2026}').is_some())
+                .or_else(|| chain.first())
+                .cloned(),
+            #[cfg(target_os = "linux")]
+            Faces::Families(_) => Resolver::default().ellipsis_face(&self.style),
+        }
+    }
+}
+
+/// The first face of `style`. O(1) for a chain; [`Resolver::chain`] for a family list.
+fn first_face(style: &Style) -> Option<FaceInstance> {
+    match &style.faces {
+        Faces::Chain(chain) => chain.first().cloned(),
+        #[cfg(target_os = "linux")]
+        Faces::Families(_) => {
+            let mut resolver = Resolver::default();
+            resolver
+                .chain(style, Script::Common, Presentation::Text)
+                .0
+                .first()
+                .cloned()
+        }
     }
 }
 
@@ -208,18 +241,15 @@ impl Resolver {
         }
     }
 
-    /// The faces breaking reads for `style`: its first face, and the face of
-    /// its ellipsis, the first of its text chain with U+2026, else for a
-    /// family list the face discovery's last fallback step gives it, else the
-    /// first face. O(chain) and [`Resolver::chain`].
-    fn style_faces(&mut self, style: &Style) -> StyleFaces {
+    /// The face of `style`'s ellipsis for a family list. O(chain) and [`Resolver::chain`].
+    #[cfg(target_os = "linux")]
+    fn ellipsis_face(&mut self, style: &Style) -> Option<FaceInstance> {
         let (chain, _) = self.chain(style, Script::Common, Presentation::Text);
         let first = chain.first().cloned();
         let mut faces = chain.faces.iter().filter_map(Late::get);
         let found = faces.find(|face| face.glyph('\u{2026}').is_some()).cloned();
-        let ellipsis = found
+        found
             .or_else(|| Resolver::beyond(style, "\u{2026}", Script::Common, Presentation::Text))
-            .or_else(|| first.clone());
-        StyleFaces { first, ellipsis }
+            .or(first)
     }
 }

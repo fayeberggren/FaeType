@@ -41,9 +41,9 @@ use crate::unicode::props::{
     self, GeneralCategory, GraphemeBreak, Place, Script, VerticalOrientation,
 };
 
-use super::breaking::{GRAPHEME, MANDATORY};
 use super::faces::{Resolver, Span, StyleFaces, Styled};
-use super::shaped::{BOX, Item, Orientation, ScriptMetrics, Setting, Shaped, is_break, is_hidden};
+use super::shaped::{BOX, Item, Orientation, ScriptMetrics, is_break, is_hidden};
+use crate::unicode::segment::{GRAPHEME, MANDATORY};
 
 /// U+FE0E VARIATION SELECTOR-15, the text presentation selector.
 const VS15: char = '\u{FE0E}';
@@ -422,8 +422,6 @@ impl<'a> Itemizer<'a> {
                         true => Orientation::Upright,
                         false => Orientation::Level,
                     },
-                    setting: Setting::default(),
-                    shaped: Shaped::default(),
                 });
                 blank = false;
                 continue;
@@ -449,8 +447,6 @@ impl<'a> Itemizer<'a> {
                 span: first,
                 level,
                 orientation: *orientation,
-                setting: Setting::default(),
-                shaped: Shaped::default(),
             };
             match items.last_mut().filter(|_| joins) {
                 Some(last)
@@ -476,11 +472,11 @@ mod tests {
     use std::ops::Range;
 
     use super::*;
-    use crate::layout::breaking::flags;
     use crate::layout::tests::mapping;
     use crate::layout::{Faces, Style};
     use crate::test_fonts as text;
     use crate::unicode::bidi::Paragraph;
+    use crate::unicode::segment::flags;
 
     /// A span up to `end` in `faces`.
     fn span(end: usize, faces: &[&FaceInstance]) -> Span {

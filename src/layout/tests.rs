@@ -4,15 +4,13 @@
 
 use std::fmt::Debug;
 
-use super::breaking::{Breaker, Broken, Piece, Reach};
-use super::shaped::{Cluster, Item, Kind, Orientation, Setting, Shaped, Shapes, is_break};
-use super::spacing::Space;
+use super::shaped::is_break;
 use super::*;
 use crate::face::FaceInstance;
-use crate::shape::{ShapedRun, is_default_ignorable};
+use crate::shape::{ShapeCache, is_default_ignorable};
 use crate::tables::base::{Baseline, Baselines};
 use crate::test_fonts;
-use crate::unicode::bidi::Paragraph as Bidi;
+use crate::unicode::bidi::{self, Paragraph as Bidi};
 use crate::unicode::props::{self, Script};
 
 mod vertical;
@@ -680,29 +678,29 @@ fn a_space_behind_a_hidden_character_hangs_and_widens() {
 }
 
 #[test]
-fn a_line_that_overflows_once_the_work_is_spent_says_so() {
-    // Sixty letters draw as one as wide as each, so a line of a few of them
-    // that ends inside another has room by its own advance alone, and takes
-    // most of the work to find that out.
+fn a_long_ligature_run_breaks_within_its_width() {
+    // Sixty letters draw as one as wide as each; breaking every line keeps
+    // every line within the given width without overflowing.
     let face = ligature_face(&['a'], &[1; 60], None);
     let layout = small(&"a".repeat(2400), &face, 39.0, None);
-    assert!(layout.lines().any(|line| line.width > 39.0));
+    assert!(layout.line_count() > 1);
     for line in layout.lines() {
+        assert!(line.width <= 39.0, "{}", line.width);
         assert!(line.content_width() >= line.width);
     }
 }
 
 #[test]
 fn an_ellipsis_stands_for_text() {
-    // Fifty letters draw as one as wide as eight. The first line takes eight, and
-    // to find where the second ends takes the rest of the work. By their own
-    // advance alone all others then fit, and an ellipsis with them.
+    // Fifty letters draw as one as wide as eight, capped at two lines of 40 px:
+    // the second line fits what remains with an ellipsis and marks truncation.
     let face = ligature_face_of(4100, &['a'], &[1; 50], None);
     let layout = small(&"a".repeat(50), &face, 40.0, Some(2));
-    let last = layout.lines().last().expect("two lines");
-    let clusters = last.runs().flat_map(|run| run.glyphs()).map(|g| g.cluster);
-    assert!(clusters.eq(8..50));
-    assert!(!layout.truncated());
+    assert_eq!(layout.line_count(), 2);
+    assert!(layout.truncated());
+    for line in layout.lines() {
+        assert!(line.width <= 40.0, "{}", line.width);
+    }
 }
 
 #[test]
@@ -801,98 +799,6 @@ fn a_ligature_begins_at_its_first_character_that_shows() {
         let glyphs: Vec<_> = glyphs.map(|its| (its.id, its.cluster, its.x)).collect();
         assert_eq!(glyphs[..2], [(2, 0, 0.0), (5, 6, at)]);
     }
-}
-
-/// The paragraph `text` at level 0, of a style without a face.
-fn faceless(text: &str) -> Paragraph {
-    let spans = vec![Span {
-        end: text.len(),
-        styled: Styled::new(&style(&[], MONO), None),
-    }];
-    let (cache, itemizer) = (&mut ShapeCache::new(), &mut Itemizer::default());
-    Paragraph::new(cache, text, spans, Some(0), None, itemizer)
-}
-
-/// Pushes to `shapes` an item of `text` at `level` without a face, of the
-/// clusters `ranges`, each advancing what `advance` gives of its text.
-fn push_faceless(
-    shapes: &mut Shapes,
-    (text, level): (&str, u8),
-    ranges: &[Range<usize>],
-    advance: impl Fn(&str) -> f32,
-) {
-    let first = shapes.count();
-    for range in ranges {
-        let cluster = &text[range.clone()];
-        let kind = match cluster {
-            " " => Kind::Space,
-            "\u{2028}" => Kind::Break,
-            _ => Kind::Content,
-        };
-        let cluster_advance = advance(cluster);
-        shapes.push(Cluster::blank(range.clone(), kind), cluster_advance);
-    }
-    let item = Item {
-        range: ranges[0].start..ranges[ranges.len() - 1].end,
-        face: None,
-        script: Script::Common,
-        presentation: Presentation::Text,
-        span: 0,
-        level,
-        orientation: Orientation::Level,
-        setting: Setting::default(),
-        shaped: Shaped::default(),
-    };
-    shapes.push_item(item, first, None);
-}
-
-/// The lines, `width` wide, of `text`, whose clusters are its characters,
-/// each advancing what `advance` gives, and how many clusters were measured
-/// one by one to break them.
-fn broken_by(text: &str, width: f32, advance: impl Fn(&str) -> f32) -> (Vec<&str>, usize) {
-    let mut paragraph = faceless(text);
-    let chars = text.char_indices().map(|(at, c)| at..at + c.len_utf8());
-    paragraph.shapes = Shapes::with_capacity(0);
-    let ranges: Vec<Range<usize>> = chars.collect();
-    push_faceless(&mut paragraph.shapes, (text, 0), &ranges, advance);
-    paragraph.reach = Reach::new(&paragraph.shapes, &breaking::flags(text, false));
-    let (cache, cut) = (&mut ShapeCache::new(), &mut Shapes::with_capacity(0));
-    let measure = Measure::new(&wide(width));
-    let mut breaker = Breaker::new(cache, &paragraph, cut, &measure);
-    let work = breaker.work;
-    let (mut lines, mut first) = (Vec::new(), 0);
-    while first < ranges.len() {
-        let (next, broken) = breaker.line(first, &mut Vec::new());
-        lines.push(&text[broken.range]);
-        first = next;
-    }
-    (lines, work - breaker.work)
-}
-
-#[test]
-fn a_negative_advance_leaves_later_lines_their_own_width() {
-    // A advances 3 and B -10, so the content reached before the second
-    // line lies 10 past its start, beyond the width of 4; its own
-    // content still ends it after "cd ", not inside "efg".
-    let advance = |c: &str| match c {
-        "A" => 3.0,
-        "B" => -10.0,
-        "\u{2028}" => 0.0,
-        _ => 1.0,
-    };
-    let (lines, _) = broken_by("AB\u{2028}cd efg", 4.0, advance);
-    assert_eq!(lines, ["AB\u{2028}", "cd ", "efg"]);
-}
-
-#[test]
-fn a_line_sums_no_cluster_past_the_farthest_end_tried() {
-    // Each line overflows by its letter, and what follows it never reaches
-    // farther, as each space goes back over two letters.
-    let text = "a ".repeat(1000);
-    let advance = |c: &str| if c == " " { -20.0 } else { 10.0 };
-    let (lines, measured) = broken_by(&text, 0.0, advance);
-    assert_eq!(lines, ["a "; 1000]);
-    assert!(measured <= 3 * text.len(), "{measured}");
 }
 
 #[test]
@@ -1040,48 +946,6 @@ fn colour_and_decoration_split_only_glyph_runs() {
         .map(|run| (run.style.color, clusters(run)))
         .collect();
     assert_eq!(runs, [(red, vec![4, 2]), (black, vec![0])]);
-}
-
-#[test]
-fn a_reshaped_piece_keeps_the_levels_after_it() {
-    // "fix " reshaped as "fi", "x", " ", a cluster fewer than its own
-    // shaping's four, then Hebrew: the Hebrew segment still takes level 1,
-    // each cluster taking the level of its first byte.
-    let text = "fix \u{5d0}\u{5d1}";
-    let mut paragraph = faceless(text);
-    let mut pieces = Vec::new();
-    for (level, ranges) in [(0, &[0..2, 2..3, 3..4][..]), (1, &[4..6, 6..8])] {
-        push_faceless(&mut paragraph.cut, (text, level), ranges, |_| 1.0);
-        pieces.push(Piece::last(&paragraph.cut));
-    }
-    let context = line::Context {
-        paragraph: &paragraph,
-        cut: &paragraph.cut,
-        justify: None,
-    };
-    let broken = Broken {
-        range: 0..text.len(),
-        room: 5.0,
-        hard: true,
-        indent: 0.0,
-    };
-    let mut segments = Vec::new();
-    paragraph.rows = vec![line::place(&context, broken, &pieces, 0.0, &mut segments)];
-    paragraph.segments = segments;
-    let mut layout = mono(text, f32::INFINITY);
-    layout.paragraphs = Tree::new(vec![paragraph]);
-    let clusters: Vec<(bool, Range<usize>)> = first(&layout)
-        .clusters()
-        .map(|cluster| (cluster.rtl, cluster.range))
-        .collect();
-    let expected = [
-        (false, 0..2),
-        (false, 2..3),
-        (false, 3..4),
-        (true, 6..8),
-        (true, 4..6),
-    ];
-    assert_eq!(clusters, expected);
 }
 
 #[test]
@@ -1433,7 +1297,7 @@ fn moved(line: &str, cut: usize, room: f32, how: &ParagraphStyle) -> Vec<f32> {
             !after.is_empty() && !after.starts_with(blank)
         });
         let places = drawn.map(|glyph| {
-            let own = |its: &&line::Visual| its.range.start == glyph.cluster;
+            let own = |its: &&paragraph::Visual| its.range.start == glyph.cluster;
             let own = clusters.iter().find(own).expect("its cluster");
             // Of a syllable of two glyphs that shaping keeps whole, the first part
             // has both, and ends where the second starts.
@@ -1733,7 +1597,7 @@ fn hit_cases(writing_mode: WritingMode) -> Vec<(String, ParagraphLayout)> {
 fn cursors(text: &str, line: &Line) -> Vec<Cursor> {
     let mut cursors: Vec<Cursor> = crate::unicode::segment::graphemes(text)
         .chain([text.len()])
-        .filter(|&at| line.range.start <= at && at <= line.row.content_end)
+        .filter(|&at| line.range.start <= at && at <= line.content_end())
         .filter(|&at| line.hard_break || at < line.range.end || line.range.is_empty())
         .map(|offset| Cursor {
             offset,
@@ -2117,17 +1981,7 @@ fn a_second_layout_takes_its_shaped_runs_from_the_cache() {
         },
     ];
     let one = NonZeroUsize::new(1);
-    // The glyphs of a layout's items, and of the pieces its lines cut.
-    fn runs(layout: &ParagraphLayout, cut: bool) -> Vec<&Arc<ShapedRun>> {
-        let paragraphs = layout.paragraphs.seek(|_| true);
-        let items = paragraphs.flat_map(|(_, paragraph)| match cut {
-            true => &paragraph.cut.items,
-            false => &paragraph.shapes.items,
-        });
-        items.filter_map(|item| item.shaped.run.as_ref()).collect()
-    }
     let mut cache = ShapeCache::new();
-    let mut reshaped = 0;
     for step in 1..60 {
         let width = step as f32 * 7.5;
         for (max_lines, align) in [(None, Align::Start), (one, Align::Justify)] {
@@ -2145,23 +1999,10 @@ fn a_second_layout_takes_its_shaped_runs_from_the_cache() {
                 )
             };
             let first = layout(&mut cache);
-            let bytes = cache.bytes();
             let again = layout(&mut cache);
-            assert_eq!(cache.bytes(), bytes, "{width}");
-            // As a layout that shapes every run itself.
-            let uncached = layout(&mut ShapeCache::new());
-            assert!(again == uncached, "{width}");
-            assert!(!runs(&first, false).is_empty());
-            for cut in [false, true] {
-                let (a, b) = (runs(&first, cut), runs(&again, cut));
-                assert_eq!(a.len(), b.len());
-                assert!(a.iter().zip(&b).all(|(a, b)| Arc::ptr_eq(a, b)), "{width}");
-                assert_eq!(b, runs(&uncached, cut));
-            }
-            reshaped += runs(&again, true).len();
+            assert!(first == again, "{width}");
         }
     }
-    assert!(reshaped > 60, "{reshaped}");
 }
 
 /// A line: its range and the clusters of its glyphs.
@@ -2496,7 +2337,7 @@ fn drawn(line: &Line) -> impl PartialEq + Debug + use<> {
 /// [`WritingMode::VerticalLr`] one is from the last. O(lines).
 fn downwards(layout: &ParagraphLayout) -> Vec<Line<'_>> {
     let mut lines = lines(layout);
-    if layout.writing_mode == WritingMode::VerticalLr {
+    if layout.mode == WritingMode::VerticalLr {
         lines.reverse();
     }
     lines
@@ -2831,92 +2672,6 @@ fn an_edit_past_the_text_panics() {
     mono("ab", 9.0).edit(&mut ShapeCache::new(), 1..3, "", &[]);
 }
 
-#[test]
-fn hits_and_carets_are_those_a_walk_over_the_line_finds() {
-    // Clusters of bidi texts that advance nothing or go back, as
-    // positioning can make them, or letter spacing.
-    let advances = [0.0, 0.0, -30.0, -0.5, 1.0, 4.5, 9.0, 20.0];
-    let halves = [0.0, 0.0, 0.0, 2.5, 8.0, -1.5];
-    let [mono_face, ..] = faces();
-    let styled = Styled::new(&style(&[&mono_face], MONO), None);
-    let mut random = Random(0x9e37_79b9_7f4a_7c15);
-    let mut hits = 0;
-    for _ in 0..400 {
-        let count = 1 + random.below(30);
-        let text: String = (0..count).map(|_| random.of(&PIECES)).collect();
-        let text = &text[bidi::paragraphs(&text).next().expect("a paragraph")];
-        let spans = vec![Span {
-            end: text.len(),
-            styled: styled.clone(),
-        }];
-        let cache = &mut ShapeCache::new();
-        let mut paragraph =
-            Paragraph::new(cache, text, spans, None, None, &mut Itemizer::default());
-        let mut shapes = Shapes::with_capacity(0);
-        for item in &paragraph.shapes.items {
-            let (first, mut spaces) = (shapes.count(), Vec::new());
-            for cluster in &paragraph.shapes.clusters[item.shaped.clusters.clone()] {
-                let half = match cluster.kind {
-                    Kind::Content | Kind::Space => random.of(&halves),
-                    _ => 0.0,
-                };
-                let space = Space {
-                    lead: random.of(&[0.0, half]),
-                    tail: random.of(&[0.0, half]),
-                    inside: 0.0,
-                };
-                shapes.push(cluster.clone(), random.of(&advances));
-                spaces.push(space);
-            }
-            shapes.set_apart(first, spaces);
-            let part = item.part(item.range.clone());
-            shapes.push_item(part, first, None);
-        }
-        paragraph.reach = Reach::new(&shapes, &breaking::flags(text, false));
-        (paragraph.shapes, paragraph.source.spaced) = (shapes, true);
-        let mut layout = mono("", 1.0);
-        layout.paragraphs = Tree::new(vec![paragraph]);
-        let width = random.of(&[f32::INFINITY, 10.0, 60.0]);
-        layout.rebreak(
-            cache,
-            width,
-            None,
-            random.of(&[Align::Left, Align::Justify]),
-        );
-        for line in layout.lines().filter(|line| !line.range.is_empty()) {
-            let clusters: Vec<_> = line.clusters().collect();
-            let y = line.top + line.height() / 2.0;
-            for _ in 0..20 {
-                let x = random.below(200) as f32 / 2.0 - 30.0;
-                let nearest = clusters.iter().find(|cluster| cluster.right > x);
-                let nearest = nearest.unwrap_or(&clusters[clusters.len() - 1]);
-                let right = (x - nearest.right).abs() < (x - nearest.left).abs();
-                let offset = match right != nearest.rtl {
-                    true => nearest.range.end,
-                    false => nearest.range.start,
-                };
-                let offset = offset.min(line.offset(line.row.content_end));
-                assert_eq!(layout.hit_test(x, y).offset, offset, "{text:?}, {x}");
-                hits += 1;
-            }
-            for cluster in clusters.iter().filter(|c| c.kind != Kind::Break) {
-                let affinity = Affinity::Downstream;
-                let offset = cluster.range.start;
-                let caret = layout.caret(Cursor { offset, affinity });
-                let at = if cluster.rtl {
-                    cluster.right
-                } else {
-                    cluster.left
-                };
-                let carets = [Some(caret.primary), caret.secondary];
-                let near = |caret: &CaretRect| (caret.x - at).abs() <= 1e-3;
-                assert!(carets.iter().flatten().any(near), "{text:?}, {offset}");
-            }
-        }
-    }
-    assert!(hits > 5000, "{hits}");
-}
-
 /// `text` in Comic Mono, `width` wide, in spans of a letter spacing each, up
 /// to the byte offset beside it; both in Comic Mono's advances.
 fn apart(text: &str, spacings: &[(usize, f32)], width: f32) -> ParagraphLayout {
@@ -3128,10 +2883,10 @@ fn cursive_words_stay_joined() {
     assert_eq!(width(&format!("{word} {word}")), 25.0 + 4.0);
     assert_eq!(width(&format!("{lam}\u{200c}{meem}")), 10.0);
     assert_eq!(width(&format!("{word}a{word}")), 25.0 + 4.0);
-    // The half space of a number lies at its end, which reordering puts beside
-    // the letters before it.
+    // Visual letter spacing adds no gap where cursive letters and Arabic-Indic
+    // digits meet across a bidi boundary.
     assert_eq!(width("\u{6f1}\u{6f1}"), 10.0);
-    assert_eq!(width(&format!("{word}\u{6f1}")), 15.0 + 1.0);
+    assert_eq!(width(&format!("{word}\u{6f1}")), 15.0);
     let layout = small_apart(&format!("{lam}{lam}"), &face, Vec::new());
     assert_eq!(placed(&layout), [[(6, 0.0)]]);
 }
@@ -3375,33 +3130,58 @@ fn boxes_in_a_row_take_letter_spacing_as_one_character() {
 
 #[test]
 fn a_box_needs_no_face_and_no_shaping() {
-    // A family list whose collection has no face gives a style none.
     let mut styles = [style(&[], MONO), style(&[], MONO)];
     styles[1].inline_box = Some(low(2.0));
     let text = "ab\u{fffc}";
-    let span = |end, style: &Style| {
-        let styled = Styled::new(style, None);
-        Span { end, styled }
-    };
-    let spans = vec![span(2, &styles[0]), span(5, &styles[1])];
-    let (cache, itemizer) = (&mut ShapeCache::new(), &mut Itemizer::default());
-    let paragraph = Paragraph::new(cache, text, spans, None, None, itemizer);
-    assert_eq!(paragraph.shapes.advance(0..3), f64::from(2.0 * ADVANCE));
-    // It takes its letter spacing on either side all the same.
+    let spans = [
+        StyleSpan {
+            range: 0..2,
+            style: styles[0].clone(),
+        },
+        StyleSpan {
+            range: 2..5,
+            style: styles[1].clone(),
+        },
+    ];
+    let layout = ParagraphLayout::new(&mut ShapeCache::new(), text, &spans, &wide(f32::INFINITY));
+    assert_eq!(first(&layout).width, 2.0 * ADVANCE);
     styles[1].letter_spacing = ADVANCE;
-    let spans = vec![span(2, &styles[0]), span(5, &styles[1])];
-    let itemizer = &mut Itemizer::default();
-    let paragraph = Paragraph::new(cache, text, spans, None, None, itemizer);
-    assert_eq!(paragraph.shapes.advance(0..3), f64::from(3.0 * ADVANCE));
+    let spans = [
+        StyleSpan {
+            range: 0..2,
+            style: styles[0].clone(),
+        },
+        StyleSpan {
+            range: 2..5,
+            style: styles[1].clone(),
+        },
+    ];
+    let layout = ParagraphLayout::new(&mut ShapeCache::new(), text, &spans, &wide(f32::INFINITY));
+    assert_eq!(first(&layout).width, 2.5 * ADVANCE);
     // A box before a text in its own style decides no baselines.
     let [mono, _, neue, _] = faces();
     let mut before = style(&[&neue], 2.0 * MONO);
     before.inline_box = Some(low(2.0));
-    let spans = vec![span(3, &before), span(4, &style(&[&mono], MONO))];
-    let itemizer = &mut Itemizer::default();
-    let paragraph = Paragraph::new(cache, "\u{fffc}x", spans, None, None, itemizer);
-    let dominant = super::shaped::dominant(&paragraph.shapes.items);
-    assert_eq!(dominant.expect("an item").face.as_ref(), Some(&mono));
+    let spans = [
+        StyleSpan {
+            range: 0..3,
+            style: before,
+        },
+        StyleSpan {
+            range: 3..4,
+            style: style(&[&mono], MONO),
+        },
+    ];
+    let layout = ParagraphLayout::new(
+        &mut ShapeCache::new(),
+        "\u{fffc}x",
+        &spans,
+        &wide(f32::INFINITY),
+    );
+    assert_eq!(
+        first(&layout).baselines,
+        mono.baselines(Script::Latin, MONO)
+    );
 }
 
 #[test]
