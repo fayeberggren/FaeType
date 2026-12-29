@@ -3,13 +3,12 @@
 //! stack `i16` delta buffer and resolves 16 pixels per iteration with an
 //! in-register Hillis-Steele AVX2 prefix sum.
 
-#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 use std::mem::MaybeUninit;
 
 use super::bands::Bands;
 use super::cells::SURE;
-use super::lanes::{self, Lanes};
+use super::lanes;
 use super::mixed::Marks;
 use super::steps::{self, PAST, Page};
 use super::{ONE, Shape};
@@ -24,10 +23,8 @@ const STACK_CELLS: usize = (MAX_PIXELS + PAST + 15) & !15;
 /// Multiplier turning a clamped `0..=1024` coverage sum into
 /// `((sum * 255 + 512) >> 10)` via `_mm256_mulhrs_epi16`:
 /// `(sum * (255 * 32) + 16384) >> 15 == (sum * 255 + 512) >> 10`.
-#[cfg(target_arch = "x86_64")]
 const SCALE_255: i16 = 255 * 32;
 
-#[cfg(target_arch = "x86_64")]
 static TAIL_MASK: [i16; 32] = {
     let mut m = [0i16; 32];
     let mut i = 0;
@@ -56,7 +53,6 @@ pub(super) fn fits([left, top, right, bottom]: [i32; 4]) -> bool {
 ///
 /// The CPU must support AVX2, `view` must equal `shape.bounds`, satisfy
 /// [`fits`], and `out.len() >= width * height`.
-#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 pub(super) unsafe fn draw_avx2(
     shape: &Shape,
@@ -99,7 +95,6 @@ pub(super) unsafe fn draw_avx2(
 /// One 16-lane Hillis-Steele wrapping `i16` prefix sum, returning 16 packed
 /// `NonZero` coverage bytes and the broadcast carry for the next vector.
 /// O(1).
-#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn hillis_steele_16(
@@ -123,13 +118,15 @@ unsafe fn hillis_steele_16(
     let packed = _mm256_packus_epi16(u16_8, u16_8);
     let fixed = _mm256_permute4x64_epi64::<0b11_01_10_00>(packed);
     let total = _mm256_shuffle_epi8(_mm256_permute2x128_si256::<0x11>(local, local), splat_last);
-    (_mm256_castsi256_si128(fixed), _mm256_add_epi16(carry, total))
+    (
+        _mm256_castsi256_si128(fixed),
+        _mm256_add_epi16(carry, total),
+    )
 }
 
 /// Resolves `pixels` row-major `i16` deltas into `NonZero` coverage bytes and
 /// returns the greatest unsigned magnitude of any prefix sum.
 /// O(p) for p pixels.
-#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn resolve_16(src: *const i16, pixels: usize, dst: *mut u8) -> u16 {
     let splat_last = _mm256_set1_epi16(0x0f0e);

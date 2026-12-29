@@ -400,15 +400,8 @@ pub(crate) fn outline_trace(
         && data.body.len() <= MAX_SHIFTED
     {
         let mut budget = Budget::new(*work);
-        let done = try_outline_trace_stack(
-            source,
-            glyph,
-            &data,
-            &mapping,
-            trace,
-            &mut budget,
-            number,
-        );
+        let done =
+            try_outline_trace_stack(source, glyph, &data, &mapping, trace, &mut budget, number);
         if let Some(result) = done.transpose() {
             *work = budget.work;
             return result;
@@ -497,7 +490,10 @@ fn try_outline_trace_stack(
         let out = &mut raw_flags[..flags_len];
         let at = read_flags_slice(data.tail, at as u32, count, out);
         // SAFETY: initialized above.
-        (unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), flags_len) }, at)
+        (
+            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), flags_len) },
+            at,
+        )
     };
     let (flags, at) = flags;
     let room_flags = count.next_multiple_of(simd::GLYF_FLAGS);
@@ -517,7 +513,11 @@ fn try_outline_trace_stack(
     }
     // SAFETY: `room_pts..trace_room` lies inside `raw_points`, and `[0.0; 2]` is all-zero bytes.
     unsafe {
-        std::ptr::write_bytes(raw_points.as_mut_ptr().add(room_pts), 0, trace_room - room_pts);
+        std::ptr::write_bytes(
+            raw_points.as_mut_ptr().add(room_pts),
+            0,
+            trace_room - room_pts,
+        );
     }
     // SAFETY: `0..room_pts` written by `glyf_points` and `room_pts..trace_room` zeroed above.
     let points = unsafe {
@@ -527,7 +527,14 @@ fn try_outline_trace_stack(
         .kept_limit()
         .is_some_and(|limit| largest as f32 <= limit);
     if !kept {
-        trace_clamped_slice(&points[..count], &flags[..count], &ends[..contours], mapping, trace, number);
+        trace_clamped_slice(
+            &points[..count],
+            &flags[..count],
+            &ends[..contours],
+            mapping,
+            trace,
+            number,
+        );
         return Ok(Some(()));
     }
     trace.quads_with(points, &mut flags[..trace_room], &ends[..contours], number);
@@ -1054,7 +1061,7 @@ fn read_simple(
 /// them. Returns where the stream ends; past the end of `bytes` it reads
 /// zeros. O(f) for f flags.
 #[inline(always)]
-fn read_flags(bytes: &[u8], mut at: u32, base: usize, count: usize, flags: &mut Vec<u8>) -> u32 {
+fn read_flags(bytes: &[u8], at: u32, base: usize, count: usize, flags: &mut Vec<u8>) -> u32 {
     // The room past the flags also takes the eight-byte stores that pass
     // them; bytes an earlier load left are written over.
     let room = base + count + simd::GLYF_FLAGS;
@@ -1075,12 +1082,7 @@ fn read_flags(bytes: &[u8], mut at: u32, base: usize, count: usize, flags: &mut 
 /// reads zeros. Requires `flags.len() >= count + simd::GLYF_FLAGS`.
 /// O(f) for f flags.
 #[inline(always)]
-fn read_flags_slice(
-    bytes: &[u8],
-    mut at: u32,
-    count: usize,
-    flags: &mut [MaybeUninit<u8>],
-) -> u32 {
+fn read_flags_slice(bytes: &[u8], mut at: u32, count: usize, flags: &mut [MaybeUninit<u8>]) -> u32 {
     let (count, mut filled) = (count as u32, 0);
     while filled < count {
         // Eight flags at once, kept up to the first that repeats: the
@@ -1104,7 +1106,11 @@ fn read_flags_slice(
     }
     // SAFETY: `count..count + GLYF_FLAGS` lies inside `flags`.
     unsafe {
-        std::ptr::write_bytes(flags.as_mut_ptr().add(count as usize), SAME, simd::GLYF_FLAGS);
+        std::ptr::write_bytes(
+            flags.as_mut_ptr().add(count as usize),
+            SAME,
+            simd::GLYF_FLAGS,
+        );
     }
     // Literal flags past the last are not the glyph's.
     at - (filled - count)
