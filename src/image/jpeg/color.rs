@@ -33,113 +33,179 @@ struct Convert<'a> {
     pixels: &'a mut [u8],
 }
 
+const SPACE_GRAY: u8 = 0;
+const SPACE_RGB: u8 = 1;
+const SPACE_YCBCR: u8 = 2;
+const SPACE_YCCK: u8 = 3;
+const SPACE_CMYK_INVERTED: u8 = 4;
+const SPACE_CMYK_PLAIN: u8 = 5;
+
 impl Job for Convert<'_> {
     #[inline(always)]
     fn run<W: Wide>(self, wide: W) {
-        let not = |samples: W| wide.of([Lanes::of([!0; 4]); 2]).less_words(samples);
         match self.space {
-            ColorSpace::Gray => self.each(wide, |[y, ..]| [y; 3]),
-            ColorSpace::Rgb => self.each(wide, |[r, g, b, _]| [r, g, b]),
-            ColorSpace::YCbCr => self.each(wide, |[y, cb, cr, _]| from_ycc(wide, [y, cb, cr])),
-            // YCC holds the inks inverted, and K is stored so.
-            ColorSpace::Ycck => self.each(wide, |[y, cb, cr, k]| {
-                from_ycc(wide, [y, cb, cr]).map(|light| scaled(wide, not(light), k))
-            }),
-            ColorSpace::Cmyk { inverted: true } => self.each(wide, |[c, m, y, k]| {
-                [c, m, y].map(|light| scaled(wide, light, k))
-            }),
-            ColorSpace::Cmyk { inverted: false } => self.each(wide, |[c, m, y, k]| {
-                [c, m, y].map(|ink| scaled(wide, not(ink), not(k)))
-            }),
+            ColorSpace::Gray => self.each::<W, SPACE_GRAY>(wide),
+            ColorSpace::Rgb => self.each::<W, SPACE_RGB>(wide),
+            ColorSpace::YCbCr => self.each::<W, SPACE_YCBCR>(wide),
+            ColorSpace::Ycck => self.each::<W, SPACE_YCCK>(wide),
+            ColorSpace::Cmyk { inverted: true } => self.each::<W, SPACE_CMYK_INVERTED>(wide),
+            ColorSpace::Cmyk { inverted: false } => self.each::<W, SPACE_CMYK_PLAIN>(wide),
         }
     }
 }
 
 impl Convert<'_> {
-    /// Writes the pixels whose red, green, and blue `rgb` gives for the samples of
-    /// 32. O(pixels).
+    /// Writes the pixels of `SPACE` in 32-pixel steps with no closures or
+    /// `array::map`, so every intrinsic stays inlined inside the AVX2 frame on
+    /// `x86-64-v2`. O(pixels).
     #[inline(always)]
-    fn each<W: Wide>(self, wide: W, rgb: impl Fn([W; 4]) -> [W; 3]) {
+    fn each<W: Wide, const SPACE: u8>(self, wide: W) {
         let count = self.pixels.len().div_ceil(4 * 32);
-        let samples = self.samples.map(|row| &row.as_chunks::<32>().0[..count]);
-        let made = |i: usize| {
-            let samples = samples.map(|row| {
-                let (parts, _) = row[i].as_chunks();
-                wide.of([Lanes::of_bytes(parts[0]), Lanes::of_bytes(parts[1])])
-            });
-            interleaved(wide, rgb(samples))
-        };
+        let s0 = &self.samples[0].as_chunks::<32>().0[..count];
+        let s1 = &self.samples[1].as_chunks::<32>().0[..count];
+        let s2 = &self.samples[2].as_chunks::<32>().0[..count];
+        let s3 = &self.samples[3].as_chunks::<32>().0[..count];
         let (whole, rest) = self.pixels.as_chunks_mut::<{ 4 * 32 }>();
-        for (i, pixels) in whole.iter_mut().enumerate() {
-            for (pixels, made) in pixels.as_chunks_mut().0.iter_mut().zip(made(i)) {
-                *pixels = made;
-            }
+        let mut i = 0;
+        while i < whole.len() {
+            let [r, g, b] = convert_32::<W, SPACE>(wide, &s0[i], &s1[i], &s2[i], &s3[i]);
+            store_interleaved(wide, r, g, b, &mut whole[i]);
+            i += 1;
         }
         if !rest.is_empty() {
-            rest.copy_from_slice(&made(whole.len()).as_flattened()[..rest.len()]);
+            let mut tail = [0u8; 4 * 32];
+            let [r, g, b] = convert_32::<W, SPACE>(wide, &s0[i], &s1[i], &s2[i], &s3[i]);
+            store_interleaved(wide, r, g, b, &mut tail);
+            rest.copy_from_slice(&tail[..rest.len()]);
         }
     }
 }
 
-/// 32 opaque pixels of their red, green, and blue. O(1).
+/// Converts 32 samples of `SPACE` to `[r, g, b]`. O(1).
 #[inline(always)]
-fn interleaved<W: Wide>(wide: W, [r, g, b]: [W; 3]) -> [[u8; 16]; 8] {
-    let opaque = wide.of([Lanes::of([!0; 4]); 2]);
-    let (rg, ba) = (r.zip_bytes(g), b.zip_bytes(opaque));
-    let [first, last] = [0, 1].map(|i| rg[i].zip_halves(ba[i]).map(W::parts));
-    let fours = [first[0], first[1], last[0], last[1]];
-    std::array::from_fn(|i| fours[i % 4][i / 4].bytes())
+fn convert_32<W: Wide, const SPACE: u8>(
+    wide: W,
+    s0: &[u8; 32],
+    s1: &[u8; 32],
+    s2: &[u8; 32],
+    s3: &[u8; 32],
+) -> [W; 3] {
+    let not = |samples: W| wide.of([Lanes::of([!0; 4]); 2]).less_words(samples);
+    let c0 = wide.load_bytes(s0);
+    match SPACE {
+        SPACE_GRAY => [c0, c0, c0],
+        SPACE_RGB => [c0, wide.load_bytes(s1), wide.load_bytes(s2)],
+        SPACE_YCBCR => from_ycc(wide, c0, wide.load_bytes(s1), wide.load_bytes(s2)),
+        // YCC holds the inks inverted, and K is stored so.
+        SPACE_YCCK => {
+            let [r, g, b] = from_ycc(wide, c0, wide.load_bytes(s1), wide.load_bytes(s2));
+            let k = wide.load_bytes(s3);
+            [
+                scaled(wide, not(r), k),
+                scaled(wide, not(g), k),
+                scaled(wide, not(b), k),
+            ]
+        }
+        SPACE_CMYK_INVERTED => {
+            let c1 = wide.load_bytes(s1);
+            let c2 = wide.load_bytes(s2);
+            let k = wide.load_bytes(s3);
+            [
+                scaled(wide, c0, k),
+                scaled(wide, c1, k),
+                scaled(wide, c2, k),
+            ]
+        }
+        _ => {
+            let c1 = wide.load_bytes(s1);
+            let c2 = wide.load_bytes(s2);
+            let nk = not(wide.load_bytes(s3));
+            [
+                scaled(wide, not(c0), nk),
+                scaled(wide, not(c1), nk),
+                scaled(wide, not(c2), nk),
+            ]
+        }
+    }
 }
 
-/// The products of bytes over 255, rounded. O(1).
+/// Stores 32 opaque RGBA pixels from their red, green, and blue lanes using
+/// full-width lane joins and 32-byte stores. O(1).
+#[inline(always)]
+fn store_interleaved<W: Wide>(wide: W, r: W, g: W, b: W, out: &mut [u8; 4 * 32]) {
+    let opaque = wide.of([Lanes::of([!0; 4]); 2]);
+    let [rg0, rg1] = r.zip_bytes(g);
+    let [ba0, ba1] = b.zip_bytes(opaque);
+    let [p0, p1] = rg0.zip_halves(ba0);
+    let [p2, p3] = rg1.zip_halves(ba1);
+    let (chunks, _) = out.as_chunks_mut::<32>();
+    p0.join_low(p1).store_bytes(&mut chunks[0]);
+    p2.join_low(p3).store_bytes(&mut chunks[1]);
+    p0.join_high(p1).store_bytes(&mut chunks[2]);
+    p2.join_high(p3).store_bytes(&mut chunks[3]);
+}
+
+/// The products of bytes over 255, rounded: `((a * b + 128) + ((a * b + 128) >> 8)) >> 8`.
+/// O(1).
 #[inline(always)]
 fn scaled<W: Wide>(wide: W, one: W, other: W) -> W {
-    let [one, other] = [one.parts(), other.parts()];
-    let mut out = [Lanes::of([0; 4]); 2];
-    for part in 0..2 {
-        let (a, b) = (one[part].bytes(), other[part].bytes());
-        let mut bytes = [0; 16];
-        for i in 0..16 {
-            let product = u16::from(a[i]) * u16::from(b[i]) + 128;
-            // Over 256, and that over 256 more: the same as over 255 for each.
-            bytes[i] = ((product + (product >> 8)) >> 8) as u8;
-        }
-        out[part] = Lanes::of_bytes(bytes);
-    }
-    wide.of(out)
+    let zero = wide.of([Lanes::of([0; 4]); 2]);
+    let bias = wide.of([Lanes::of_halves([128; 8]); 2]);
+    let [a0, a1] = one.zip_bytes(zero);
+    let [b0, b1] = other.zip_bytes(zero);
+    let p0 = a0.times(b0).add_halves(bias);
+    let v0 = p0.add_halves(p0.shr_halves::<8>()).shr_halves::<8>();
+    let p1 = a1.times(b1).add_halves(bias);
+    let v1 = p1.add_halves(p1.shr_halves::<8>()).shr_halves::<8>();
+    v0.to_bytes(v1)
 }
 
 /// Red, green, and blue of Y, Cb, and Cr. O(1).
 #[inline(always)]
-fn from_ycc<W: Wide>(wide: W, samples: [W; 3]) -> [W; 3] {
-    let pairs = |one: i16, other: i16| {
-        wide.of([Lanes::of_halves([one, other, one, other, one, other, one, other]); 2])
-    };
-    let all = |half: i16| pairs(half, half);
-    let [y, cb, cr] = samples.map(|samples| samples.zip_bytes(all(0)));
+fn from_ycc<W: Wide>(wide: W, y: W, cb: W, cr: W) -> [W; 3] {
+    let zero = wide.of([Lanes::of([0; 4]); 2]);
+    let c_neg128 = wide.of([Lanes::of_halves([-128; 8]); 2]);
+    let c_5 = wide.of([Lanes::of_halves([5; 8]); 2]);
+    let c_6587 = wide.of([Lanes::of_halves([6_587; 8]); 2]);
+    let c_green = wide.of([Lanes::of_halves([
+        -11_277, -23_401, -11_277, -23_401, -11_277, -23_401, -11_277, -23_401,
+    ]); 2]);
+    let c_round14 =
+        wide.of([Lanes::of_halves([1 << 14, 0, 1 << 14, 0, 1 << 14, 0, 1 << 14, 0]); 2]);
+    let c_neg29884 = wide.of([Lanes::of_halves([-29_884; 8]); 2]);
+    let c_2 = wide.of([Lanes::of_halves([2; 8]); 2]);
+    let c_16384 = wide.of([Lanes::of_halves([1 << 14; 8]); 2]);
+
+    let [y0, y1] = y.zip_bytes(zero);
+    let [cb0, cb1] = cb.zip_bytes(zero);
+    let [cr0, cr1] = cr.zip_bytes(zero);
+
     // What JFIF 1.02 adds to Y: 1,402 Cr for red, −0,344 Cb − 0,714 Cr for green,
     // and 1,772 Cb for blue, 128 taken off each, with the factors rounded to 16
-    // fractional bits and each sum half up. In 16 bits the red and the blue one
-    // are these for every sample.
-    let [first, last] = [0, 1].map(|i| {
-        let [cb, cr] = [cb[i], cr[i]].map(|samples| samples.add_halves(all(-128)));
-        let twice = cr.add_halves(cr);
-        let part = twice.add_halves(twice).add_halves(all(5)).high(all(6_587));
-        let red = cr.add_halves(part);
-        let [one, other] = cb.zip_halves(cr).map(|samples| {
-            let sums = samples.dot(pairs(-11_277, -23_401));
-            sums.add_words(pairs(1 << 14, 0)).down::<15>()
-        });
-        let green = one.to_halves(other);
-        let twice = cb.add_halves(cb);
-        let part = twice
-            .high(all(-29_884))
-            .add_halves(all(2))
-            .high(all(1 << 14));
-        let blue = twice.add_halves(part);
-        [red, green, blue].map(|offset| offset.add_halves(y[i]))
-    });
-    [0, 1, 2].map(|c| first[c].to_bytes(last[c]))
+    // fractional bits and each sum half up.
+    let cb0 = cb0.add_halves(c_neg128);
+    let cr0 = cr0.add_halves(c_neg128);
+    let tw_r0 = cr0.add_halves(cr0);
+    let r0 = y0.add_halves(cr0.add_halves(tw_r0.add_halves(tw_r0).add_halves(c_5).high(c_6587)));
+    let [g0a, g0b] = cb0.zip_halves(cr0);
+    let g0a = g0a.dot(c_green).add_words(c_round14).down::<15>();
+    let g0b = g0b.dot(c_green).add_words(c_round14).down::<15>();
+    let g0 = y0.add_halves(g0a.to_halves(g0b));
+    let tw_b0 = cb0.add_halves(cb0);
+    let b0 = y0.add_halves(tw_b0.add_halves(tw_b0.high(c_neg29884).add_halves(c_2).high(c_16384)));
+
+    let cb1 = cb1.add_halves(c_neg128);
+    let cr1 = cr1.add_halves(c_neg128);
+    let tw_r1 = cr1.add_halves(cr1);
+    let r1 = y1.add_halves(cr1.add_halves(tw_r1.add_halves(tw_r1).add_halves(c_5).high(c_6587)));
+    let [g1a, g1b] = cb1.zip_halves(cr1);
+    let g1a = g1a.dot(c_green).add_words(c_round14).down::<15>();
+    let g1b = g1b.dot(c_green).add_words(c_round14).down::<15>();
+    let g1 = y1.add_halves(g1a.to_halves(g1b));
+    let tw_b1 = cb1.add_halves(cb1);
+    let b1 = y1.add_halves(tw_b1.add_halves(tw_b1.high(c_neg29884).add_halves(c_2).high(c_16384)));
+
+    [r0.to_bytes(r1), g0.to_bytes(g1), b0.to_bytes(b1)]
 }
 
 #[cfg(test)]

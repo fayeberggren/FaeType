@@ -173,6 +173,13 @@ mod vector {
             // SAFETY: as in `pushed`.
             Lanes(unsafe { _mm_srai_epi32::<BITS>(self.0) })
         }
+
+        /// The unsigned halves shifted right by `BITS`.
+        #[inline(always)]
+        pub fn shr_halves<const BITS: i32>(self) -> Lanes {
+            // SAFETY: as in `pushed`.
+            Lanes(unsafe { _mm_srli_epi16::<BITS>(self.0) })
+        }
     }
 }
 
@@ -378,6 +385,15 @@ mod vector {
                 vreinterpretq_u8_s32(vshrq_n_s32::<BITS>(vreinterpretq_s32_u8(self.0)))
             })
         }
+
+        /// The unsigned halves shifted right by `BITS`.
+        #[inline(always)]
+        pub fn shr_halves<const BITS: i32>(self) -> Lanes {
+            // SAFETY: as in `pushed`.
+            Lanes(unsafe {
+                vreinterpretq_u8_u16(vshrq_n_u16::<BITS>(vreinterpretq_u16_u8(self.0)))
+            })
+        }
     }
 }
 
@@ -567,6 +583,18 @@ mod array {
         pub fn down<const BITS: i32>(self) -> Lanes {
             Lanes::of(self.words().map(|word| (word as i32 >> BITS) as u32))
         }
+
+        /// The unsigned halves shifted right by `BITS`.
+        pub fn shr_halves<const BITS: i32>(self) -> Lanes {
+            let mut bytes = [0u8; 16];
+            for i in 0..8 {
+                let v = u16::from_le_bytes([self.0[2 * i], self.0[2 * i + 1]]) >> BITS;
+                let le = v.to_le_bytes();
+                bytes[2 * i] = le[0];
+                bytes[2 * i + 1] = le[1];
+            }
+            Lanes(bytes)
+        }
     }
 }
 
@@ -578,9 +606,14 @@ macro_rules! wide {
             /// makes others.
             fn of(self, parts: [Lanes; 2]) -> Self;
             fn parts(self) -> [Lanes; 2];
+            fn load_bytes(self, bytes: &[u8; 32]) -> Self;
+            fn store_bytes(self, bytes: &mut [u8; 32]);
             fn zip_halves(self, other: Self) -> [Self; 2];
             fn zip_bytes(self, other: Self) -> [Self; 2];
+            fn join_low(self, other: Self) -> Self;
+            fn join_high(self, other: Self) -> Self;
             fn down<const BITS: i32>(self) -> Self;
+            fn shr_halves<const BITS: i32>(self) -> Self;
             $(fn $name(self, other: Self) -> Self;)*
         }
 
@@ -596,6 +629,19 @@ macro_rules! wide {
             }
 
             #[inline(always)]
+            fn load_bytes(self, bytes: &[u8; 32]) -> Self {
+                let (parts, _) = bytes.as_chunks::<16>();
+                [Lanes::of_bytes(parts[0]), Lanes::of_bytes(parts[1])]
+            }
+
+            #[inline(always)]
+            fn store_bytes(self, bytes: &mut [u8; 32]) {
+                let (parts, _) = bytes.as_chunks_mut::<16>();
+                parts[0] = self[0].bytes();
+                parts[1] = self[1].bytes();
+            }
+
+            #[inline(always)]
             fn zip_halves(self, other: Self) -> [Self; 2] {
                 let [first, last] = [0, 1].map(|i| self[i].zip_halves(other[i]));
                 [[first[0], last[0]], [first[1], last[1]]]
@@ -608,8 +654,23 @@ macro_rules! wide {
             }
 
             #[inline(always)]
+            fn join_low(self, other: Self) -> Self {
+                [self[0], other[0]]
+            }
+
+            #[inline(always)]
+            fn join_high(self, other: Self) -> Self {
+                [self[1], other[1]]
+            }
+
+            #[inline(always)]
             fn down<const BITS: i32>(self) -> Self {
                 self.map(Lanes::down::<BITS>)
+            }
+
+            #[inline(always)]
+            fn shr_halves<const BITS: i32>(self) -> Self {
+                [self[0].shr_halves::<BITS>(), self[1].shr_halves::<BITS>()]
             }
 
             $(
@@ -640,6 +701,18 @@ macro_rules! wide {
             }
 
             #[inline(always)]
+            fn load_bytes(self, bytes: &[u8; 32]) -> Self {
+                // SAFETY: `bytes` is 32 readable bytes and `self` proves AVX2.
+                Avx2(unsafe { _mm256_loadu_si256(bytes.as_ptr().cast()) })
+            }
+
+            #[inline(always)]
+            fn store_bytes(self, bytes: &mut [u8; 32]) {
+                // SAFETY: `bytes` is 32 writable bytes and `self` proves AVX2.
+                unsafe { _mm256_storeu_si256(bytes.as_mut_ptr().cast(), self.0) };
+            }
+
+            #[inline(always)]
             fn zip_halves(self, other: Self) -> [Self; 2] {
                 // SAFETY: as `self` shows, the CPU has AVX2.
                 unsafe {
@@ -662,9 +735,27 @@ macro_rules! wide {
             }
 
             #[inline(always)]
+            fn join_low(self, other: Self) -> Self {
+                // SAFETY: as in `zip_halves`.
+                Avx2(unsafe { _mm256_permute2x128_si256::<0x20>(self.0, other.0) })
+            }
+
+            #[inline(always)]
+            fn join_high(self, other: Self) -> Self {
+                // SAFETY: as in `zip_halves`.
+                Avx2(unsafe { _mm256_permute2x128_si256::<0x31>(self.0, other.0) })
+            }
+
+            #[inline(always)]
             fn down<const BITS: i32>(self) -> Self {
                 // SAFETY: as in `zip_halves`.
                 Avx2(unsafe { _mm256_srai_epi32::<BITS>(self.0) })
+            }
+
+            #[inline(always)]
+            fn shr_halves<const BITS: i32>(self) -> Self {
+                // SAFETY: as in `zip_halves`.
+                Avx2(unsafe { _mm256_srli_epi16::<BITS>(self.0) })
             }
 
             $(
@@ -679,6 +770,7 @@ macro_rules! wide {
 }
 
 wide! {
+    times = _mm256_mullo_epi16,
     high = _mm256_mulhi_epi16,
     dot = _mm256_madd_epi16,
     add_halves = _mm256_add_epi16,
@@ -753,6 +845,7 @@ mod tests {
                         a.to_halves(b).words(),
                         a.down::<12>().to_halves(b.down::<17>()).words(),
                         a.down::<9>().words(),
+                        a.shr_halves::<8>().words(),
                         a.to_bytes(b).words(),
                         a.down::<20>().to_bytes(b.down::<22>()).words(),
                         a.zip_halves(b)[0].words(),
@@ -785,7 +878,11 @@ mod tests {
                     a.zip_halves(b)[1],
                     a.zip_bytes(b)[0],
                     a.zip_bytes(b)[1],
+                    a.join_low(b),
+                    a.join_high(b),
                     a.down::<9>(),
+                    a.shr_halves::<8>(),
+                    a.times(b),
                     a.high(b),
                     a.dot(b),
                     a.add_halves(b),
