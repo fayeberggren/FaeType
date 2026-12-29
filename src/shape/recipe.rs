@@ -246,6 +246,7 @@ fn listed_in(
         let vert = direction.is_vertical().then(vert).flatten();
         let features = language.features().map(|feature| (feature, false));
         let others = [(language.required, true)].into_iter();
+        listed.reserve(language.features().size_hint().0 + 2);
         for (feature, required) in features.chain(others.chain(vert.map(|its| (its, false)))) {
             if feature < table.feature_count()
                 && let Ok(tag) = table.feature_tag(feature)
@@ -516,9 +517,8 @@ fn lookups_of(
     wants: &[Want],
     mut room: usize,
 ) -> Vec<Named> {
-    let mut named = Vec::new();
     let Some(table) = table else {
-        return named;
+        return Vec::new();
     };
     // Of a feature that is replaced twice the first counts.
     let mut replaced: Vec<(u16, Option<layout::Feature>)> = Vec::new();
@@ -526,11 +526,8 @@ fn lookups_of(
         replaced.extend(variations.substitutions(record));
         replaced.sort_by_key(|its| its.0);
     }
-    for (place, want) in (0..).zip(wants) {
-        let Some(feature) = want.features[number] else {
-            continue;
-        };
-        let feature = if replaced.is_empty() {
+    let feature_of = |feature: u16| {
+        if replaced.is_empty() {
             table.feature(feature).ok()
         } else {
             let other = replaced.partition_point(|its| its.0 < feature);
@@ -538,9 +535,20 @@ fn lookups_of(
                 Some(&(number, other)) if number == feature => other,
                 _ => table.feature(feature).ok(),
             }
+        }
+    };
+    let count: usize = wants
+        .iter()
+        .filter_map(|want| feature_of(want.features[number]?))
+        .map(|its| its.lookups().size_hint().0)
+        .sum();
+    let mut named = Vec::with_capacity(count.min(room));
+    for (place, want) in (0..).zip(wants) {
+        let Some(feature) = want.features[number] else {
+            continue;
         };
         let stage = if number == 0 { want.stage } else { 0 };
-        if let Some(feature) = feature {
+        if let Some(feature) = feature_of(feature) {
             let before = named.len();
             named.extend(
                 feature
