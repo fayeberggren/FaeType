@@ -91,6 +91,9 @@ pub(super) struct Scene<'a> {
     pub steps: Vec<Step<'a>>,
     /// How many of its groups have a filter's result.
     pub filters: usize,
+    /// Whether every step is a direct solid or gradient fill with no groups,
+    /// filters, or image paints.
+    pub direct: bool,
 }
 
 /// Rows of a picture ready to draw.
@@ -245,11 +248,22 @@ impl<'a> Draft<'a> {
             own[1].saturating_add(all),
         ];
         let whole = whole(bytes);
+        let direct = self.filters.is_empty()
+            && self.steps.iter().all(|step| {
+                matches!(
+                    step,
+                    Step::Fill {
+                        shader: Shader::Solid(_) | Shader::Gradient(_),
+                        ..
+                    }
+                )
+            });
         let scene = Scene {
             window: self.window,
             whole,
             steps: self.steps,
             filters: self.filters.len(),
+            direct,
         };
         (scene, bytes[usize::from(whole)])
     }

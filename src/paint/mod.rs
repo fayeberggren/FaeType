@@ -40,10 +40,12 @@ pub mod blend;
 mod blur;
 mod draw;
 pub mod filter;
+mod fused;
 pub mod gradient;
 pub mod image;
 mod pixels;
 mod plan;
+mod stream;
 #[cfg(test)]
 mod tests;
 mod texture;
@@ -65,6 +67,7 @@ pub(crate) use crate::image::color::fraction;
 pub use crate::raster::edges::Shape;
 
 use crate::image::Size;
+pub(crate) use crate::image::pixels::Form;
 use crate::image::pixels::Pixel;
 use crate::raster::Raster;
 use crate::raster::edges::Drawer;
@@ -72,8 +75,8 @@ use crate::stroke::StrokeStyle;
 pub(crate) use draw::PaintScratch;
 use draw::draw;
 use image::Bytes;
-use pixels::Form;
 use plan::Plan;
+pub(crate) use stream::Stream;
 use tiles::Tiles;
 pub(crate) use tracer::{Traced, Tracer, Within};
 
@@ -735,9 +738,11 @@ impl<'a> Planned<'a> {
             images.drawn.insert(key, pixels);
             drawn.push(key);
         }
-        if pixels.is_empty() {
+        let fresh_zero = pixels.is_empty();
+        if fresh_zero {
             *pixels = vec![0; bytes];
         }
+        let fresh_zero = fresh_zero && self.surfaces.len() == 1;
         for (surface, parts, place) in self.surfaces {
             let [left, top] = place.map(|v| v as usize);
             let start = left.saturating_mul(form.bytes());
@@ -749,7 +754,15 @@ impl<'a> Planned<'a> {
                 let len = row.len();
                 &mut row[start.min(len)..end.min(len)]
             });
-            surface.draw(self.ops, parts, images, (drawer, scratch), form, rows)?;
+            surface.draw(
+                self.ops,
+                parts,
+                images,
+                (drawer, scratch),
+                form,
+                fresh_zero,
+                rows,
+            )?;
         }
         for key in drawn {
             images.drawn.remove(&key);
@@ -862,6 +875,7 @@ impl Surface {
 
     /// Draws `ops` in `parts` into `rows`, the pixels in `form` of each of its
     /// rows, top to bottom. O(as for [`Prepared::picture`]).
+    #[allow(clippy::too_many_arguments)]
     fn draw<'p>(
         &self,
         ops: &[Op],
@@ -869,24 +883,35 @@ impl Surface {
         images: &mut Images,
         (drawer, scratch): (&mut Drawer, &mut PaintScratch),
         form: Form,
+        fresh_zero: bool,
         mut rows: impl Iterator<Item = &'p mut [u8]>,
     ) -> Result<(), Error> {
-        let mut emit =
-            |band: &Tiles, painted: &mut Vec<tiles::Pixels>| band.encode(form, &mut rows, painted);
         let mut first = Some(parts.first);
         for part in parts.rows {
             let plan = match first.take() {
                 Some(plan) => plan,
                 None => Plan::new(ops, self, part, parts.held, &mut Work::unlimited())?,
             };
+            if fused::can_draw(&plan.scene) {
+                images.keep(plan.room);
+                fused::draw_scene(&plan.scene, drawer, form, fresh_zero, &mut rows);
+                continue;
+            }
             // Parts that decode the same images again share the work left by
             // their rows, so that each draws the same ones.
             let work = images.work.left();
             let below = (self.area.y1 - part.y1) as u64;
-            let rows = below + part.height() as u64;
+            let total_rows = below + part.height() as u64;
             let turns = parts.held < self.encoded.all;
-            let later = if turns { work * below / rows.max(1) } else { 0 };
+            let later = if turns {
+                work * below / total_rows.max(1)
+            } else {
+                0
+            };
             images.work.reserve(later);
+            let mut emit = |band: &Tiles, painted: &mut Vec<tiles::Pixels>| {
+                band.encode(form, fresh_zero, &mut rows, painted)
+            };
             let drawn = draw(&plan, images, drawer, scratch, &mut emit);
             images.work.release(later);
             drawn?;

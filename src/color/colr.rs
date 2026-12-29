@@ -183,6 +183,17 @@ impl Extent {
     }
 }
 
+/// Converts a COLR [`Extent`] into the painted extent passed to
+/// [`paint::Stream::pop_group`]. O(1).
+#[inline(always)]
+fn extent_for_pop(extent: Extent) -> Option<[f64; 4]> {
+    match extent {
+        Extent::Empty => None,
+        Extent::Rect(r) => Some(r),
+        Extent::Unbounded => Some([f64::MIN, f64::MIN, f64::MAX, f64::MAX]),
+    }
+}
+
 /// Draws the `COLR` presentation of `glyph` of `instance` in `style`,
 /// preferring version 1 to version 0. O(r × a + i + v × (d + s × (k +
 /// 1)) + c + n + o × p) for the store's r regions over a axes and i
@@ -198,6 +209,9 @@ pub fn render(
     style: &Style,
     scratch: &mut Scratch,
 ) -> Result<Rendered, Error> {
+    if let Some(rendered) = render_streamed(instance, glyph, style, scratch)? {
+        return Ok(rendered);
+    }
     let Some(compiled) = compile(instance, glyph, style, scratch)? else {
         return Ok(Rendered::Absent);
     };
@@ -215,6 +229,163 @@ pub fn render(
         y: area.y,
         reads_foreground: compiled.reads_foreground,
     }))
+}
+
+/// Attempts direct streaming rendering of a bounded COLRv1 glyph (one with a
+/// streamable clip box), returning `Ok(None)` when the glyph should take the
+/// buffered `compile` + `paint::prepare` path. O(as for [`render`]).
+fn render_streamed(
+    instance: &FaceInstance,
+    glyph: u16,
+    style: &Style,
+    scratch: &mut Scratch,
+) -> Result<Option<Rendered>, Error> {
+    let face = instance.face();
+    let font = face.font();
+    let (Some(colr), Some(cpal)) = (font.table(COLR), font.table(CPAL)) else {
+        return Ok(None);
+    };
+    let (Ok(colr), Ok(cpal)) = (Colr::new(colr), Cpal::new(cpal)) else {
+        return Ok(None);
+    };
+    let Some(root) = colr.base_paint(glyph) else {
+        return Ok(None);
+    };
+    let scalars = match colr.store() {
+        Some(store) if instance.coords().iter().any(|&c| c != 0) => {
+            store.scalars(instance.coords())
+        }
+        _ => Vec::new(),
+    };
+    let Some(clip) = colr.clip_box(glyph, &scalars) else {
+        return Ok(None);
+    };
+    let scale = f64::from(style.size) / f64::from(face.units_per_em());
+    let transform = [
+        scale,
+        0.0,
+        0.0,
+        -scale,
+        f64::from(style.phase[0]),
+        f64::from(style.phase[1]),
+    ];
+    let corners = [
+        [f64::from(clip[0]), f64::from(clip[1])],
+        [f64::from(clip[2]), f64::from(clip[1])],
+        [f64::from(clip[2]), f64::from(clip[3])],
+        [f64::from(clip[0]), f64::from(clip[3])],
+    ]
+    .map(|p| paint::apply(&transform, p));
+    if !corners.iter().flatten().all(|v| v.is_finite()) {
+        return Ok(None);
+    }
+    let clip_rect = corners
+        .iter()
+        .fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| {
+            [
+                b[0].min(p[0]),
+                b[1].min(p[1]),
+                b[2].max(p[0]),
+                b[3].max(p[1]),
+            ]
+        });
+    let Some(clip_area) = picture_area(Extent::Rect(clip_rect), style) else {
+        return Ok(None);
+    };
+    if clip_area.width == 0
+        || clip_area.height == 0
+        || clip_area.width > 32
+        || clip_area.height > 32
+    {
+        return Ok(None);
+    }
+    let scalars_empty = scalars.is_empty();
+    let (trace, commands, arena) = scratch.take_picture_buffers();
+    let (mut drawer, mut paint_scratch) = scratch.take_paint_buffers();
+    let mut stream = paint::Stream::with_scratch(
+        clip_area,
+        Space::Linear,
+        style.size,
+        &mut drawer,
+        &mut paint_scratch,
+    );
+    let paint_limit = paint::max_work(style.size);
+    let mut compiler = Compiler {
+        instance,
+        colr,
+        cpal,
+        scalars,
+        palette: if style.palette < cpal.palettes() {
+            style.palette
+        } else {
+            0
+        },
+        foreground: style.foreground,
+        reads_foreground: false,
+        scratch,
+        ops: Vec::new(),
+        nodes: 0,
+        bytes: 0,
+        path: [0; MAX_DEPTH],
+        path_len: 0,
+        outlines: Outlines::Small(Vec::new()),
+        arena,
+        commands,
+        coord_limit: (u32::from(face.units_per_em()) * 16).max(65_535) as f32,
+        tracer: Tracer::with_trace(trace),
+        work: 0,
+        limit: MAX_DECODE_WORK.min(paint_limit),
+        delta_cost: match colr.store() {
+            Some(store) if !scalars_empty => store.max_regions() as u64,
+            _ => 0,
+        },
+        stream: Some((&mut stream, 0, paint_limit)),
+    };
+    let result = (|| -> Result<(Extent, Shape, Extent), Error> {
+        compiler.spend(4 * compiler.delta_cost)?;
+        let (clip_shape, clip_bounds) = compiler.rectangle(clip, &transform)?;
+        let extent = compiler.node(root, transform, 1)?;
+        Ok((extent, clip_shape, clip_bounds))
+    })();
+    let Compiler {
+        scratch,
+        reads_foreground,
+        commands,
+        tracer,
+        arena,
+        ..
+    } = compiler;
+    scratch.put_picture_buffers(tracer.into_trace(), commands, arena);
+    let rendered = match result {
+        Ok((extent, clip_shape, clip_bounds)) => {
+            let final_extent = extent.intersect(clip_bounds);
+            match picture_area(final_extent, style) {
+                Some(area) => {
+                    let root_clip = match extent {
+                        Extent::Rect(painted) if clip_shape.surrounds(painted) => None,
+                        _ => Some(&clip_shape),
+                    };
+                    let picture = stream.finish_sub(area, paint::Form::Linear, root_clip);
+                    Ok(Some(Rendered::Picture(ColorPicture {
+                        picture,
+                        x: area.x,
+                        y: area.y,
+                        reads_foreground,
+                    })))
+                }
+                None => {
+                    drop(stream);
+                    Ok(Some(Rendered::Nothing))
+                }
+            }
+        }
+        Err(err) => {
+            drop(stream);
+            Err(err)
+        }
+    };
+    scratch.put_paint_buffers(drawer, paint_scratch);
+    rendered
 }
 
 /// The device pixels of the picture of a glyph in `style` that covers
@@ -371,6 +542,7 @@ fn compile(
             Some(store) if !scalars_empty => store.max_regions() as u64,
             _ => 0,
         },
+        stream: None,
     };
     let result = if let Some(root) = colr.base_paint(glyph) {
         compiler.colr_glyph(glyph, root, transform, 1).map(Some)
@@ -457,7 +629,7 @@ impl Outlines {
 }
 
 /// A glyph's compilation in progress.
-struct Compiler<'a, 's> {
+struct Compiler<'a, 's, 'st, 'sc> {
     instance: &'a FaceInstance,
     colr: Colr<'a>,
     cpal: Cpal<'a>,
@@ -489,14 +661,37 @@ struct Compiler<'a, 's> {
     /// The most one variation delta costs: the store's largest delta set's
     /// regions, 0 at the default.
     delta_cost: u64,
+    /// Optional streaming painter (`(stream, paint_work_spent, total_work_limit)`).
+    stream: Option<(&'st mut paint::Stream<'sc>, u64, u64)>,
 }
 
-impl Compiler<'_, '_> {
+impl Compiler<'_, '_, '_, '_> {
+    /// Runs `f` with the active streaming painter and synchronized work
+    /// counter (`decode_work + paint_work <= total_limit`). O(1) besides `f`.
+    fn with_stream<R>(
+        &mut self,
+        f: impl FnOnce(&mut paint::Stream<'_>, &mut paint::Work) -> Result<R, paint::Error>,
+    ) -> Result<R, Error> {
+        let decode_work = self.work;
+        let (stream, paint_spent, total_limit) = self.stream.as_mut().expect("streaming");
+        let mut work = paint::Work {
+            spent: decode_work.saturating_add(*paint_spent),
+            limit: *total_limit,
+        };
+        let res = f(stream, &mut work);
+        *paint_spent = work.spent.saturating_sub(decode_work);
+        Ok(res?)
+    }
+
     /// Charges `units` of decoding work against the glyph's limit.
     fn spend(&mut self, units: u64) -> Result<(), Error> {
         self.work += units;
         if self.work > self.limit {
             Err(Error::Graph("decoding work"))
+        } else if let Some((_, paint_spent, total_limit)) = &self.stream
+            && self.work.saturating_add(*paint_spent) > *total_limit
+        {
+            Err(Error::Paint(paint::Error::Work))
         } else {
             Ok(())
         }
@@ -550,6 +745,7 @@ impl Compiler<'_, '_> {
         transform: Affine,
     ) -> Result<Option<Extent>, Error> {
         let mut extent = Extent::Empty;
+        self.ops.reserve(usize::from(count).min(64));
         for index in 0..usize::from(count) {
             let Ok((glyph, palette_index)) = self.colr.layer_record(usize::from(first) + index)
             else {
@@ -585,6 +781,21 @@ impl Compiler<'_, '_> {
         match self.colr.clip_box(glyph, &self.scalars) {
             Some(clip) => {
                 let (shape, bounds) = self.rectangle(clip, &transform)?;
+                if self.stream.is_some() {
+                    self.charge(size_of::<Op>())?;
+                    self.with_stream(|s, w| {
+                        s.push_group(1.0, Mode::SourceOver, Some(shape), None, w)
+                    })?;
+                    let extent = self.node(root, transform, depth)?;
+                    if let Extent::Rect(painted) = extent
+                        && let Some((s, _, _)) = self.stream.as_mut()
+                    {
+                        s.drop_top_clip_if_surrounds(painted);
+                    }
+                    self.charge(size_of::<Op>())?;
+                    self.with_stream(|s, w| s.pop_group(extent_for_pop(extent), w))?;
+                    return Ok(extent.intersect(bounds));
+                }
                 let mark = self.ops.len();
                 let extent = self.clipped(shape, |c| c.node(root, transform, depth))?;
                 if let (Some(Op::Push(group)), Extent::Rect(painted)) =
@@ -692,6 +903,9 @@ impl Compiler<'_, '_> {
                     return Ok(None);
                 }
                 let mut extent = Extent::Empty;
+                if self.stream.is_none() {
+                    self.ops.reserve(usize::from(count).min(64));
+                }
                 for index in 0..u32::from(count) {
                     let Ok(layer) = self.colr.layer(first + index) else {
                         return Ok(None);
@@ -747,6 +961,9 @@ impl Compiler<'_, '_> {
                 self.fill(paint)?
             }
             colr::Paint::Glyph { glyph, paint } => {
+                if self.stream.is_some() {
+                    return self.visit_glyph_streamed(glyph, paint, transform, child);
+                }
                 let Some((shape, bounds)) = self.shape(glyph, &transform)? else {
                     return Ok(None);
                 };
@@ -774,6 +991,27 @@ impl Compiler<'_, '_> {
                 if mode == Mode::SourceOver {
                     let b = self.node(backdrop, transform, child)?;
                     b.union(self.node(source, transform, child)?)
+                } else if self.stream.is_some() {
+                    self.charge(size_of::<Op>() * 4)?;
+                    self.with_stream(|s, w| s.push_group(1.0, Mode::SourceOver, None, None, w))?;
+                    let b = self.node(backdrop, transform, child)?;
+                    self.with_stream(|s, w| s.push_group(1.0, mode, None, None, w))?;
+                    let s = self.node(source, transform, child)?;
+                    let src_ext = if mode.keeps_backdrop() {
+                        extent_for_pop(s)
+                    } else {
+                        Some([f64::MIN, f64::MIN, f64::MAX, f64::MAX])
+                    };
+                    self.with_stream(|st, w| st.pop_group(src_ext, w))?;
+                    let combined = match mode {
+                        Mode::Clear => Extent::Empty,
+                        Mode::Source | Mode::SourceOut => s,
+                        Mode::Destination | Mode::DestinationOut => b,
+                        Mode::SourceIn | Mode::DestinationIn => b.intersect(s),
+                        _ => b.union(s),
+                    };
+                    self.with_stream(|st, w| st.pop_group(extent_for_pop(combined), w))?;
+                    combined
                 } else {
                     self.emit(Op::Push(Group::new(Mode::SourceOver)))?;
                     let b = self.node(backdrop, transform, child)?;
@@ -793,8 +1031,165 @@ impl Compiler<'_, '_> {
         }))
     }
 
+    /// Streams a `PaintGlyph`, avoiding `Shape::clone()` and group allocation
+    /// when `paint` (after zero or more `PaintTransform`s) is a basic fill.
+    /// O(as for [`Self::shape`] and [`Self::node`]).
+    fn visit_glyph_streamed(
+        &mut self,
+        glyph: u16,
+        paint: usize,
+        transform: Affine,
+        child: usize,
+    ) -> Result<Option<Extent>, Error> {
+        let Some(bounds) = self.shape_in_place(glyph, &transform)? else {
+            return Ok(None);
+        };
+        if bounds == Extent::Empty {
+            return Ok(Some(Extent::Empty));
+        }
+        if let Some(basic) = self.try_basic_fill(paint, transform, child)? {
+            let res = self.charge(size_of::<Op>()).and_then(|()| {
+                let decode_work = self.work;
+                let (stream, paint_spent, total_limit) = self.stream.as_mut().expect("streaming");
+                let mut work = paint::Work {
+                    spent: decode_work.saturating_add(*paint_spent),
+                    limit: *total_limit,
+                };
+                let r = stream.fill(Some(self.tracer.shape_ref()), &basic, &mut work);
+                *paint_spent = work.spent.saturating_sub(decode_work);
+                Ok(r?)
+            });
+            self.tracer.recycle();
+            res?;
+            return Ok(Some(bounds));
+        }
+        let shape = self.tracer.shape_ref().clone();
+        self.tracer.recycle();
+        self.charge(size_of::<Op>() * 2)?;
+        self.with_stream(|s, w| s.push_group(1.0, Mode::SourceOver, Some(shape), None, w))?;
+        let extent = self.node(paint, transform, child)?;
+        self.with_stream(|s, w| s.pop_group(extent_for_pop(extent), w))?;
+        Ok(Some(extent.intersect(bounds)))
+    }
+
+    /// Peeks through zero or more `PaintTransform`s at `offset` to see if the
+    /// subtree is a single basic fill (`Solid`/`Linear`/`Radial`/`Sweep`).
+    /// Mutates no state when returning `Ok(None)`. O(depth).
+    fn try_basic_fill(
+        &mut self,
+        mut offset: usize,
+        mut transform: Affine,
+        mut depth: usize,
+    ) -> Result<Option<Paint>, Error> {
+        let mut extra_nodes = 0u32;
+        let mut extra_deltas = 0u64;
+        let mut seen = [0usize; MAX_DEPTH];
+        let mut seen_len = 0usize;
+        loop {
+            if self.nodes.saturating_add(extra_nodes + 1) > MAX_NODES {
+                return Ok(None);
+            }
+            if depth > MAX_DEPTH {
+                return Ok(None);
+            }
+            if self.path[..self.path_len].contains(&offset) || seen[..seen_len].contains(&offset) {
+                return Ok(None);
+            }
+            if self.delta_cost > 0 {
+                let Ok(fields) = self.colr.variable_fields(offset) else {
+                    return Ok(None);
+                };
+                let step = fields as u64 * self.delta_cost;
+                if self.work.saturating_add(extra_deltas + step) > self.limit {
+                    return Ok(None);
+                }
+                extra_deltas += step;
+            }
+            let Ok(p) = self.colr.paint(offset, &self.scalars) else {
+                return Ok(None);
+            };
+            extra_nodes += 1;
+            match p {
+                colr::Paint::Transform { paint, matrix } => {
+                    seen[seen_len] = offset;
+                    seen_len += 1;
+                    transform = multiply(&transform, &matrix);
+                    offset = paint;
+                    depth += 1;
+                }
+                colr::Paint::Solid(color) => {
+                    self.nodes += extra_nodes;
+                    if extra_deltas > 0 {
+                        self.spend(extra_deltas)?;
+                    }
+                    return Ok(Some(Paint::Solid(self.color(color))));
+                }
+                colr::Paint::Linear { line, p0, p1, p2 } => {
+                    self.nodes += extra_nodes;
+                    if extra_deltas > 0 {
+                        self.spend(extra_deltas)?;
+                    }
+                    let line = self.line(&line)?;
+                    return Ok(Some(Paint::Linear(Linear {
+                        p0: p0.map(f64::from),
+                        p1: p1.map(f64::from),
+                        p2: p2.map(f64::from),
+                        line,
+                        transform,
+                    })));
+                }
+                colr::Paint::Radial {
+                    line,
+                    c0,
+                    r0,
+                    c1,
+                    r1,
+                } => {
+                    self.nodes += extra_nodes;
+                    if extra_deltas > 0 {
+                        self.spend(extra_deltas)?;
+                    }
+                    let line = self.line(&line)?;
+                    return Ok(Some(Paint::Radial(Radial {
+                        c0: c0.map(f64::from),
+                        r0: f64::from(r0),
+                        c1: c1.map(f64::from),
+                        r1: f64::from(r1),
+                        line,
+                        transform,
+                    })));
+                }
+                colr::Paint::Sweep {
+                    line,
+                    center,
+                    start,
+                    end,
+                } => {
+                    self.nodes += extra_nodes;
+                    if extra_deltas > 0 {
+                        self.spend(extra_deltas)?;
+                    }
+                    let line = self.line(&line)?;
+                    return Ok(Some(Paint::Sweep(Sweep {
+                        center: center.map(f64::from),
+                        start: f64::from(start),
+                        end: f64::from(end),
+                        line,
+                        transform,
+                    })));
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+
     /// Fills the whole layer with `paint`: unbounded.
     fn fill(&mut self, paint: Paint) -> Result<Extent, Error> {
+        if self.stream.is_some() {
+            self.charge(size_of::<Op>())?;
+            self.with_stream(|s, w| s.fill(None, &paint, w))?;
+            return Ok(Extent::Unbounded);
+        }
         self.emit(Op::Fill { shape: None, paint })?;
         Ok(Extent::Unbounded)
     }
@@ -836,6 +1231,150 @@ impl Compiler<'_, '_> {
             extend: extend(line.extend),
             interpolation: Interpolation::LinearPremultiplied,
         })
+    }
+
+    /// Traces `glyph` under `transform` in-place in `self.tracer.shape_ref()`
+    /// without cloning; returns `Ok(Some(Extent::Empty))` when empty (nothing
+    /// to recycle), `Ok(Some(Extent::Rect(..)))` when caller must recycle, or
+    /// `Ok(None)` when the outline fails. O(as for [`Self::shape`]).
+    fn shape_in_place(&mut self, glyph: u16, transform: &Affine) -> Result<Option<Extent>, Error> {
+        let mut live_in_tracer = false;
+        let cached = match self.outlines.get(glyph) {
+            Some(cached) => cached,
+            None => self.load_outline(glyph, &mut live_in_tracer)?,
+        };
+        let Some(cached) = cached else {
+            return Ok(None);
+        };
+        let within = self.within();
+        let non_empty = match cached {
+            CachedOutline::Traced(saved) => {
+                self.spend(saved.commands as u64 * CURVE)?;
+                if saved.eights.is_empty() {
+                    return Ok(Some(Extent::Empty));
+                }
+                if let Some(bounds) = saved.bounds_within(self.coord_limit)
+                    && fits_direct(bounds, transform, Tracer::area(within))
+                {
+                    if !live_in_tracer {
+                        self.arena.load(&saved, self.tracer.trace_mut());
+                    }
+                    self.tracer
+                        .fill_traced_in_place(transform, FillRule::NonZero, within)
+                        .map_err(|_| Error::Graph("compiled size"))?
+                } else {
+                    let Some(range) = self.fallback_commands(glyph)? else {
+                        return Ok(None);
+                    };
+                    self.tracer
+                        .fill_in_place(&self.commands[range], transform, FillRule::NonZero, within)
+                        .1
+                        .map_err(|_| Error::Graph("compiled size"))?
+                }
+            }
+            CachedOutline::Commands(range) => {
+                self.spend(range.len() as u64 * CURVE)?;
+                self.tracer
+                    .fill_in_place(&self.commands[range], transform, FillRule::NonZero, within)
+                    .1
+                    .map_err(|_| Error::Graph("compiled size"))?
+            }
+        };
+        if !non_empty {
+            return Ok(Some(Extent::Empty));
+        }
+        let shape = self.tracer.shape_ref();
+        let bytes = shape.bytes();
+        let extent = Extent::Rect(shape.reach().map(f64::from));
+        if let Err(err) = self.charge(bytes) {
+            self.tracer.recycle();
+            return Err(err);
+        }
+        Ok(Some(extent))
+    }
+
+    /// Loads and caches `glyph`'s outline for the first time in this
+    /// compilation. O(c) for c commands.
+    fn load_outline(
+        &mut self,
+        glyph: u16,
+        live_in_tracer: &mut bool,
+    ) -> Result<Option<CachedOutline>, Error> {
+        let left = self.limit.saturating_sub(self.work).min(outline::MAX_WORK);
+        if !self.instance.has_matrices() {
+            let loaded = self
+                .instance
+                .trace_within(glyph, self.scratch, self.tracer.trace_mut(), left)
+                .ok();
+            self.spend(self.scratch.work())?;
+            if loaded.is_some() {
+                let within_limit = {
+                    let trace = self.tracer.trace_mut();
+                    trace.eights().is_empty() || trace.bounds_within(self.coord_limit).is_some()
+                };
+                if within_limit {
+                    let saved = self.arena.save(self.tracer.trace_mut());
+                    self.charge(size_of::<Command>() * saved.commands)?;
+                    let entry = Some(CachedOutline::Traced(saved));
+                    self.outlines.insert(glyph, entry.clone());
+                    *live_in_tracer = true;
+                    return Ok(entry);
+                }
+                let left = self.limit.saturating_sub(self.work).min(outline::MAX_WORK);
+                let start = self.commands.len();
+                let fallback = self
+                    .instance
+                    .outline_within(glyph, IDENTITY, self.scratch, &mut self.commands, left)
+                    .ok();
+                self.spend(self.scratch.work())?;
+                if fallback.is_none() {
+                    self.commands.truncate(start);
+                    self.outlines.insert(glyph, None);
+                    return Ok(None);
+                }
+                let commands = start..self.commands.len();
+                self.charge(size_of::<Command>() * commands.len())?;
+                let entry = Some(CachedOutline::Commands(commands));
+                self.outlines.insert(glyph, entry.clone());
+                return Ok(entry);
+            }
+            self.outlines.insert(glyph, None);
+            Ok(None)
+        } else {
+            let start = self.commands.len();
+            let loaded = self
+                .instance
+                .outline_within(glyph, IDENTITY, self.scratch, &mut self.commands, left)
+                .ok();
+            self.spend(self.scratch.work())?;
+            let commands = start..self.commands.len();
+            self.charge(size_of::<Command>() * commands.len())?;
+            let entry = loaded.map(|_| CachedOutline::Commands(commands));
+            self.outlines.insert(glyph, entry.clone());
+            Ok(entry)
+        }
+    }
+
+    /// Decodes `glyph`'s outline into `self.commands` for 64-bit far-curve
+    /// cutting and replaces its cache entry. O(c) for c commands.
+    fn fallback_commands(&mut self, glyph: u16) -> Result<Option<Range<usize>>, Error> {
+        let left = self.limit.saturating_sub(self.work).min(outline::MAX_WORK);
+        let start = self.commands.len();
+        let loaded = self
+            .instance
+            .outline_within(glyph, IDENTITY, self.scratch, &mut self.commands, left)
+            .ok();
+        self.spend(self.scratch.work())?;
+        if loaded.is_none() {
+            self.commands.truncate(start);
+            self.outlines.insert(glyph, None);
+            return Ok(None);
+        }
+        let range = start..self.commands.len();
+        self.charge(size_of::<Command>() * range.len())?;
+        self.outlines
+            .insert(glyph, Some(CachedOutline::Commands(range.clone())));
+        Ok(Some(range))
     }
 
     /// The outline of `glyph` under `transform` as a shape, and what it covers;
@@ -1035,6 +1574,7 @@ mod tests {
             work: 0,
             limit: MAX_DECODE_WORK,
             delta_cost: 0,
+            stream: None,
         };
         let extreme = [1.0, 0.0, 0.0, 1.0, 5000.0, 0.0];
         compiler.shape(1, &extreme).unwrap();

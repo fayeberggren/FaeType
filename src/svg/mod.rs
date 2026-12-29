@@ -273,7 +273,12 @@ impl SvgDocument {
     /// O(e + s + o × p + d) for e elements and s path segments drawn, o ops
     /// each covering p pixels, and the images' decoding work d.
     pub fn render(&self, transform: &Affine, area: Raster) -> Result<Picture, Error> {
-        self.draw(transform, area, |picture| picture.picture(self.images()))
+        let context = Context::document();
+        let [width, height] = self.size();
+        let [x0, y0, x1, y1] = render::map_rect([0.0, 0.0, width, height], transform);
+        let whole = (x1 - x0).max(y1 - y0);
+        let size = whole.max(f64::from(area.width.max(area.height))) as f32;
+        render::render_document(self, &context, transform, area, size)
     }
 
     /// The pixels of [`SvgDocument::render`]'s picture, or, where all that it

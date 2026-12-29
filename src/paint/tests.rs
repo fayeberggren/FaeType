@@ -1793,6 +1793,7 @@ fn images_past_the_memory_take_turns() {
             images,
             (&mut Drawer::default(), &mut PaintScratch::default()),
             Form::Srgb,
+            true,
             rows,
         );
         done.map(|()| (pixels, images.work.spent()))

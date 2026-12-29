@@ -18,10 +18,10 @@ use crate::simd::Kernel;
 /// coverage reallocations.
 #[derive(Debug, Default)]
 pub(crate) struct PaintScratch {
-    cover: Coverage,
-    surface_held: Vec<Pixels>,
-    spare_held: Vec<Vec<Pixels>>,
-    tile_scratch: Vec<Pixels>,
+    pub(super) cover: Coverage,
+    pub(super) surface_held: Vec<Pixels>,
+    pub(super) spare_held: Vec<Vec<Pixels>>,
+    pub(super) tile_scratch: Vec<Pixels>,
 }
 
 impl PaintScratch {
@@ -126,6 +126,40 @@ pub(super) fn draw(
     scratch
         .spare_held
         .extend(spare.into_iter().map(Tiles::into_held));
+    res
+}
+
+/// Draws `plan` directly onto an already-initialised `surface` whose window
+/// contains `plan.scene.window`, preserving existing backdrop pixels. O(as for
+/// [`draw`]).
+pub(super) fn draw_onto<'a>(
+    plan: &'a Plan<'a>,
+    images: &mut Images,
+    drawer: &mut Drawer,
+    cover: &mut Coverage,
+    tile_scratch: &mut Vec<Pixels>,
+    spare_held: &mut Vec<Vec<Pixels>>,
+    surface: &mut Tiles<'a>,
+) -> Result<(), Error> {
+    images.keep(plan.room);
+    let spare = spare_held.drain(..).map(Tiles::from_held).collect();
+    let mut drawing = Drawing {
+        drawer,
+        cover,
+        tile_scratch,
+        images,
+        room: plan.room,
+        spare,
+    };
+    let mut rows = Rows::new(&plan.scene);
+    let mut res = Ok(());
+    for band in plan.scene.window.bands(plan.scene.whole) {
+        if let Err(err) = drawing.draw(&mut rows, band, surface) {
+            res = Err(err);
+            break;
+        }
+    }
+    spare_held.extend(drawing.spare.into_iter().map(Tiles::into_held));
     res
 }
 
@@ -336,11 +370,11 @@ fn top<'r, 'a>(layers: &'r mut [Layer<'a>], surface: &'r mut Tiles<'a>) -> &'r m
 }
 
 /// What composites a group's content under its mode, opacity, and mask.
-struct Blend<'a, 'b> {
-    mode: Mode,
-    opacity: f32,
-    content: &'a mut Tiles<'b>,
-    mask: Option<(MaskKind, &'a mut Tiles<'b>)>,
+pub(super) struct Blend<'a, 'b> {
+    pub(super) mode: Mode,
+    pub(super) opacity: f32,
+    pub(super) content: &'a mut Tiles<'b>,
+    pub(super) mask: Option<(MaskKind, &'a mut Tiles<'b>)>,
 }
 
 impl<'b> Brush<'b> for Blend<'_, 'b> {

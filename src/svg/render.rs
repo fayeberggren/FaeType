@@ -225,6 +225,80 @@ pub(super) struct Compiler<'a> {
     /// ([`SvgDocument::shapes`]): then nothing compiles to ops.
     pub shapes: Option<Shapes>,
     tracer: Tracer,
+    /// Optional streaming painter for bounded renders (`<= 160 × 160`).
+    stream: Option<&'a mut paint::Stream<'static>>,
+    /// Nesting depth of buffered captures (`separately` or non-streamed groups).
+    capture_depth: usize,
+}
+
+/// Renders `document` into `area` under `transform` at `size`, streaming
+/// directly onto a bounded surface when [`paint::Stream::can_stream`] holds
+/// and falling back to multi-scale buffered compilation if an oversized
+/// pre-drawn image requires downscaling. O(as for [`draw`]).
+pub(super) fn render_document(
+    document: &SvgDocument,
+    context: &Context,
+    transform: &Affine,
+    area: Raster,
+    size: f32,
+) -> Result<paint::Picture, Error> {
+    if paint::Stream::can_stream(area) {
+        let rect = {
+            let (x, y) = (f64::from(area.x), f64::from(area.y));
+            let (w, h) = (f64::from(area.width), f64::from(area.height));
+            [x, y, x + w, y + h]
+        };
+        let mut stream = paint::Stream::new(area, Space::Srgb, size, document.images());
+        let (res, largest, spent, limit) = {
+            let mut compiler = Compiler::new(document, context, Some(rect), size);
+            compiler.stream = Some(&mut stream);
+            let mut res = compiler.root(0, transform, document.size());
+            if res.is_ok() && !compiler.ops.is_empty() {
+                let ops = std::mem::take(&mut compiler.ops);
+                if let Some(s) = compiler.stream.as_deref_mut()
+                    && let Err(err) = s.flush_ops(&ops, &mut compiler.work)
+                {
+                    res = Err(err.into());
+                }
+            }
+            (
+                res,
+                compiler.largest,
+                compiler.work.spent,
+                compiler.work.limit,
+            )
+        };
+        match res {
+            Ok(_) => return Ok(stream.finish(paint::Form::Srgb)),
+            Err(Error::Paint(paint::Error::Memory | paint::Error::Size | paint::Error::Work))
+                if largest > 0.0 && spent <= limit =>
+            {
+                let most = (largest / 3.0).min(image_pixels(size));
+                let drawn = draw_from(
+                    document,
+                    context,
+                    Root::Document(area),
+                    transform,
+                    size,
+                    most,
+                    1,
+                    spent,
+                    |picture, _| picture.picture(document.images()),
+                )?;
+                return Ok(drawn.expect("a picture of the area"));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let drawn = draw(
+        document,
+        context,
+        Root::Document(area),
+        transform,
+        size,
+        |picture, _| picture.picture(document.images()),
+    )?;
+    Ok(drawn.expect("a picture of the area"))
 }
 
 /// What `draw` makes of the picture of `document` from `root` under
@@ -246,13 +320,37 @@ pub(super) fn draw<T>(
     size: f32,
     draw: impl FnOnce(paint::Prepared, Raster) -> Result<T, paint::Error>,
 ) -> Result<Option<T>, Error> {
+    draw_from(
+        document,
+        context,
+        root,
+        transform,
+        size,
+        f64::INFINITY,
+        0,
+        0,
+        draw,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_from<T>(
+    document: &SvgDocument,
+    context: &Context,
+    root: Root,
+    transform: &Affine,
+    size: f32,
+    mut most: f64,
+    mut attempts: usize,
+    mut failed: u64,
+    draw: impl FnOnce(paint::Prepared, Raster) -> Result<T, paint::Error>,
+) -> Result<Option<T>, Error> {
     let mut area = match root {
         Root::Document(area) => Some(area),
         Root::Element(..) => None,
     };
     // How much of what its filter's region shows an image paints, and so holds,
     // is not known before it compiles, so the first time each may show any.
-    let (mut most, mut attempts, mut failed) = (f64::INFINITY, 0, 0);
     loop {
         let compiled = compile(document, context, root, transform, size, area, most)?;
         if let Root::Element(_, em) = root
@@ -507,6 +605,10 @@ struct Applied {
     /// The op that becomes the push of the group the clip's mask applies
     /// to, under the mask, when the element has both.
     nested: Option<usize>,
+    /// Whether this group was opened directly on `Compiler::stream`.
+    streamed: bool,
+    /// Clip extent for a streamed group with a single-shape clip.
+    stream_clip_bounds: Option<Extent>,
 }
 
 /// The filters opened around an element's content.
@@ -552,6 +654,8 @@ struct ViewportClip {
     bounds: [f64; 4],
     /// The op that becomes its group's push.
     mark: usize,
+    /// Whether this clip group was opened directly on `Compiler::stream`.
+    streamed: bool,
 }
 
 /// What an element's filter references resolve to.
@@ -596,7 +700,28 @@ impl<'a> Compiler<'a> {
             bboxes: HashMap::with_hasher(seed),
             shapes: None,
             tracer: Tracer::default(),
+            stream: None,
+            capture_depth: 0,
         }
+    }
+
+    /// Whether ops are currently streaming directly to [`Self::stream`]. O(1).
+    #[inline(always)]
+    fn streaming(&self) -> bool {
+        self.stream.is_some() && self.capture_depth == 0
+    }
+
+    /// Flushes any buffered ops onto [`Self::stream`] when leaving the
+    /// outermost buffered capture. O(as for [`paint::Stream::flush_ops`]).
+    fn flush_stream(&mut self) -> Result<(), Error> {
+        if self.capture_depth == 0 && !self.ops.is_empty() && self.stream.is_some() {
+            let ops = std::mem::take(&mut self.ops);
+            self.stream
+                .as_deref_mut()
+                .expect("stream present")
+                .flush_ops(&ops, &mut self.work)?;
+        }
+        Ok(())
     }
 
     /// Charges `bytes` against [`MAX_COMPILED`].
@@ -640,6 +765,13 @@ impl<'a> Compiler<'a> {
 
     pub fn emit(&mut self, op: Op) -> Result<(), Error> {
         self.charge(size_of::<Op>())?;
+        if self.capture_depth == 0
+            && let Op::Fill { shape, paint } = &op
+            && let Some(stream) = self.stream.as_deref_mut()
+        {
+            stream.fill(shape.as_ref(), paint, &mut self.work)?;
+            return Ok(());
+        }
         self.ops.push(op);
         Ok(())
     }
@@ -771,9 +903,38 @@ impl<'a> Compiler<'a> {
         if self.depth >= MAX_NESTING {
             return Err(Error::Limit("element nesting"));
         }
-        let style = parent.child(&n.style, self.context);
+        let mut style = parent.child(&n.style, self.context);
         if !style.display {
             return Ok(None);
+        }
+        // Fold single-shape opacity into fill/stroke opacity when streaming so
+        // semi-transparent paths avoid allocating an extra group layer.
+        if self.streaming()
+            && matches!(n.kind, Kind::Shape(_))
+            && style.mix_blend_mode == Mode::SourceOver
+            && style.clip_path.is_none()
+            && style.mask.is_none()
+            && style.filter.is_none()
+        {
+            let op = crate::paint::fraction(style.opacity);
+            if op > 0.0 && op < 1.0 {
+                let is_pattern = |p: &super::style::Paint| match p {
+                    super::style::Paint::Server(id, _) => self
+                        .tree
+                        .target(*id)
+                        .is_some_and(|t| matches!(self.tree.nodes[t].kind, Kind::Pattern(_))),
+                    _ => false,
+                };
+                let no_stroke = matches!(style.stroke, super::style::Paint::None);
+                let no_fill = matches!(style.fill, super::style::Paint::None);
+                if no_stroke && !is_pattern(&style.fill) {
+                    style.fill_opacity = crate::paint::fraction(style.fill_opacity) * op;
+                    style.opacity = 1.0;
+                } else if no_fill && !is_pattern(&style.stroke) {
+                    style.stroke_opacity = crate::paint::fraction(style.stroke_opacity) * op;
+                    style.opacity = 1.0;
+                }
+            }
         }
         let inner = State {
             transform: multiply(&state.transform, &self.local(node, state.viewport)),
@@ -890,12 +1051,30 @@ impl<'a> Compiler<'a> {
         let Some(bounds) = bounds else {
             return Ok(None);
         };
+        if self.streaming() {
+            self.charge(size_of::<Op>())?;
+            self.stream.as_deref_mut().expect("streaming").push_group(
+                1.0,
+                Mode::SourceOver,
+                Some(shape),
+                None,
+                &mut self.work,
+            )?;
+            return Ok(Some(Box::new(ViewportClip {
+                shape: Shape::default(),
+                bounds,
+                mark: 0,
+                streamed: true,
+            })));
+        }
+        self.capture_depth += 1;
         let mark = self.ops.len();
         self.emit(Op::Pop)?;
         Ok(Some(Box::new(ViewportClip {
             shape,
             bounds,
             mark,
+            streamed: false,
         })))
     }
 
@@ -906,19 +1085,34 @@ impl<'a> Compiler<'a> {
             shape,
             bounds,
             mark,
+            streamed,
         } = clip;
-        if self.ops.len() == mark + 1 {
-            self.ops.truncate(mark);
-            return Ok(None);
+        if streamed {
+            if extent.is_some() {
+                self.charge(size_of::<Op>())?;
+            }
+            self.stream
+                .as_deref_mut()
+                .expect("streaming")
+                .pop_group(extent, &mut self.work)?;
+            return Ok(intersect(extent, bounds));
         }
-        self.ops[mark] = Op::Push(Group {
-            opacity: 1.0,
-            mode: Mode::SourceOver,
-            clip: Some(shape),
-            filter: None,
-        });
-        self.emit(Op::Pop)?;
-        Ok(intersect(extent, bounds))
+        let result = if self.ops.len() == mark + 1 {
+            self.ops.truncate(mark);
+            None
+        } else {
+            self.ops[mark] = Op::Push(Group {
+                opacity: 1.0,
+                mode: Mode::SourceOver,
+                clip: Some(shape),
+                filter: None,
+            });
+            self.emit(Op::Pop)?;
+            intersect(extent, bounds)
+        };
+        self.capture_depth -= 1;
+        self.flush_stream()?;
+        Ok(result)
     }
 
     /// What a shape may take: it needs to be right only where the content draws,
@@ -1072,6 +1266,74 @@ impl<'a> Compiler<'a> {
         let shows =
             |paint: &paint::Paint| glyph || !matches!(paint, paint::Paint::Solid([.., 0.0]));
         let mut extent = None;
+        if self.streaming() {
+            if let Some(paint) = fill.filter(shows) {
+                self.spend(SHAPE + commands.len() as u64 * CURVE)?;
+                let (work, res) = self.tracer.fill_in_place(
+                    &commands,
+                    &state.transform,
+                    style.fill_rule,
+                    self.within(),
+                );
+                let some = res.map_err(|_| Error::Limit("compiled size"))?;
+                if some {
+                    let shape = self.tracer.shape_ref();
+                    let bytes = shape.bytes();
+                    let pieces = shape.size() as u64;
+                    let bounds = shape.reach().map(f64::from);
+                    let charge_res = self
+                        .charge(bytes)
+                        .and_then(|()| self.spend(work.saturating_add(pieces)))
+                        .and_then(|()| self.charge(size_of::<Op>()));
+                    let draw_res = match charge_res {
+                        Ok(()) => self
+                            .stream
+                            .as_deref_mut()
+                            .expect("streaming")
+                            .fill(Some(self.tracer.shape_ref()), &paint, &mut self.work)
+                            .map_err(Error::from),
+                        Err(err) => Err(err),
+                    };
+                    self.tracer.recycle();
+                    draw_res?;
+                    extent = Some(bounds);
+                } else {
+                    self.spend(work)?;
+                }
+            }
+            if let Some((paint, stroke_style)) = stroke.filter(|(paint, _)| shows(paint)) {
+                let (m, scale, within) = (&state.transform, state.scale, self.within());
+                let most = self.work.left() / STROKE_UNIT;
+                let (work, some) = self
+                    .tracer
+                    .stroke_in_place(&commands, &stroke_style, m, scale, within, most)
+                    .map_err(|_| Error::Limit("compiled size"))?;
+                if some {
+                    let shape = self.tracer.shape_ref();
+                    let bytes = shape.bytes();
+                    let bounds = shape.reach().map(f64::from);
+                    let charge_res = self
+                        .spend(work.saturating_mul(STROKE_UNIT))
+                        .and_then(|()| self.charge(bytes))
+                        .and_then(|()| self.charge(size_of::<Op>()));
+                    let draw_res = match charge_res {
+                        Ok(()) => self
+                            .stream
+                            .as_deref_mut()
+                            .expect("streaming")
+                            .fill(Some(self.tracer.shape_ref()), &paint, &mut self.work)
+                            .map_err(Error::from),
+                        Err(err) => Err(err),
+                    };
+                    self.tracer.recycle();
+                    draw_res?;
+                    extent = union(extent, Some(bounds));
+                } else {
+                    self.spend(work.saturating_mul(STROKE_UNIT))?;
+                }
+            }
+            return Ok(extent);
+        }
         if let Some(paint) = fill.filter(shows)
             && let Some((shape, bounds)) =
                 self.fill_shape(&commands, &state.transform, style.fill_rule)?
@@ -1312,6 +1574,53 @@ impl<'a> Compiler<'a> {
         if matches!(filters, Filters::Hidden) {
             return Ok(Effects::Hidden);
         }
+        if self.streaming()
+            && matches!(filters, Filters::None)
+            && !(matches!(clip, Clip::Ops(_)) && mask.is_some())
+        {
+            let (clip_shape, stream_clip_bounds, stream_mask) = match (clip, mask) {
+                (Clip::Shape(s, b), Some((kind, ops, mb))) => {
+                    self.charge(size_of::<Op>() * (ops.len() + 1))?;
+                    let b = match (b, mb) {
+                        (Some(a), Some(mb)) => intersect(Some(a), mb),
+                        _ => None,
+                    };
+                    (Some(s), Some(b), Some((kind, ops)))
+                }
+                (Clip::Shape(s, b), None) => (Some(s), Some(b), None),
+                (Clip::Ops(ops), None) => {
+                    self.charge(size_of::<Op>() * (ops.len() + 1))?;
+                    (None, None, Some((MaskKind::Alpha, ops)))
+                }
+                (Clip::None | Clip::Empty, Some((kind, ops, mb))) => {
+                    self.charge(size_of::<Op>() * (ops.len() + 1))?;
+                    (None, Some(mb), Some((kind, ops)))
+                }
+                (Clip::None | Clip::Empty, None) => (None, None, None),
+                (Clip::Ops(_), Some(_)) => unreachable!("guarded above"),
+            };
+            self.charge(size_of::<Op>())?;
+            self.stream.as_deref_mut().expect("streaming").push_group(
+                opacity,
+                style.mix_blend_mode,
+                clip_shape,
+                stream_mask,
+                &mut self.work,
+            )?;
+            return Ok(Effects::Apply(Box::new(Applied {
+                opacity,
+                mode: style.mix_blend_mode,
+                clip: Clip::None,
+                mask: None,
+                filtering: None,
+                state: inner,
+                mark: 0,
+                nested: None,
+                streamed: true,
+                stream_clip_bounds,
+            })));
+        }
+        self.capture_depth += 1;
         let mark = self.ops.len();
         self.emit(Op::Pop)?;
         let nested = if matches!(clip, Clip::Ops(_)) && mask.is_some() {
@@ -1333,6 +1642,8 @@ impl<'a> Compiler<'a> {
             state: inner,
             mark,
             nested,
+            streamed: false,
+            stream_clip_bounds: None,
         })))
     }
 
@@ -1528,8 +1839,47 @@ impl<'a> Compiler<'a> {
             filtering,
             mark,
             nested,
+            streamed,
+            stream_clip_bounds,
             ..
         } = effects;
+        if streamed {
+            if extent.is_some() {
+                self.charge(size_of::<Op>())?;
+            }
+            self.stream
+                .as_deref_mut()
+                .expect("streaming")
+                .pop_group(extent, &mut self.work)?;
+            let extent = match stream_clip_bounds {
+                Some(Some(b)) => intersect(extent, b),
+                Some(None) => None,
+                None => extent,
+            };
+            return Ok(extent);
+        }
+        let result =
+            self.apply_buffered_effects(opacity, mode, clip, mask, filtering, mark, nested, extent);
+        self.capture_depth -= 1;
+        let extent = result?;
+        self.flush_stream()?;
+        Ok(extent)
+    }
+
+    /// Closes a buffered group's filters, clip, mask, opacity, and blend mode.
+    /// O(as for [`Self::apply_effects`]).
+    #[allow(clippy::too_many_arguments)]
+    fn apply_buffered_effects(
+        &mut self,
+        opacity: f32,
+        mode: Mode,
+        clip: Clip,
+        mask: Option<(MaskKind, Vec<Op>, Extent)>,
+        filtering: Option<Filtering>,
+        mark: usize,
+        nested: Option<usize>,
+        extent: Extent,
+    ) -> Result<Extent, Error> {
         let mut extent = match filtering {
             Some(filtering) => self.close_filters(filtering, extent)?,
             None => extent,
@@ -1611,9 +1961,11 @@ impl<'a> Compiler<'a> {
         &mut self,
         body: impl FnOnce(&mut Self) -> Result<T, Error>,
     ) -> Result<(Vec<Op>, T), Error> {
+        self.capture_depth += 1;
         let saved = std::mem::take(&mut self.ops);
         let result = body(self);
         let ops = std::mem::replace(&mut self.ops, saved);
+        self.capture_depth -= 1;
         result.map(|value| (ops, value))
     }
 

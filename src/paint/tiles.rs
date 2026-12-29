@@ -285,6 +285,65 @@ impl<'a> Tiles<'a> {
         self.held
     }
 
+    /// Settles any gradient tiles and converts into `Tiles<'static>` reusing
+    /// all buffers. O(t) for t tiles.
+    pub fn into_static(mut self) -> Tiles<'static> {
+        let down = self.down.clone();
+        self.settle(down);
+        let tiles = self
+            .tiles
+            .into_iter()
+            .map(|t| match t {
+                Tile::One(p) => Tile::One(p),
+                Tile::Held(slot) => Tile::Held(slot),
+                Tile::Shade(_) => unreachable!("settled"),
+            })
+            .collect();
+        Tiles {
+            window: self.window,
+            down: self.down,
+            tiles,
+            held: self.held,
+            used: self.used,
+            free: self.free,
+        }
+    }
+
+    /// Converts a `Tiles<'static>` into `Tiles<'a>` reusing all buffers. O(t).
+    pub fn from_static(self_static: Tiles<'static>) -> Tiles<'a> {
+        let tiles = self_static
+            .tiles
+            .into_iter()
+            .map(|t| match t {
+                Tile::One(p) => Tile::One(p),
+                Tile::Held(slot) => Tile::Held(slot),
+                Tile::Shade(g) => Tile::Shade(g),
+            })
+            .collect();
+        Tiles {
+            window: self_static.window,
+            down: self_static.down,
+            tiles,
+            held: self_static.held,
+            used: self_static.used,
+            free: self_static.free,
+        }
+    }
+
+    /// Writes `pixel` directly into `(x, y)` inside `self.window`. O(1).
+    pub fn set_pixel(&mut self, x: i32, y: i32, pixel: Pixel) {
+        let tx = x.div_euclid(ACROSS);
+        let ty = y.div_euclid(ROWS as i32);
+        let lx = x.rem_euclid(ACROSS) as usize;
+        let ly = y.rem_euclid(ROWS as i32) as usize;
+        let tile = self.hold([tx, ty]);
+        let blk = &mut tile[ly * COLUMNS + lx / LANES];
+        let lane = lx % LANES;
+        for c in 0..4 {
+            blk.0[c][lane] = pixel[c];
+        }
+    }
+
     /// Transparent pixels over `window`. O(t) for its t tiles.
     #[cfg(test)]
     pub fn new(window: Bounds) -> Tiles<'a> {
@@ -622,16 +681,20 @@ impl<'a> Tiles<'a> {
     }
 
     /// Writes its rows, top to bottom, to `rows` in `form`, using `painted` as
-    /// scratch storage when encoding gradient tiles. O(p) for its p pixels.
+    /// scratch storage when encoding gradient tiles. When `fresh_zero` is true,
+    /// `rows` are known to be pre-zeroed so transparent uniform tiles are
+    /// skipped. O(p) for its p pixels.
     pub fn encode<'r>(
         &self,
         form: Form,
+        fresh_zero: bool,
         rows: &mut impl Iterator<Item = &'r mut [u8]>,
         painted: &mut Vec<Pixels>,
     ) {
         Kernel::chosen().run(EncodeBand {
             tiles: self,
             form,
+            fresh_zero,
             rows,
             painted,
         });
@@ -650,6 +713,7 @@ impl<'a> Tiles<'a> {
 struct EncodeBand<'r, 'a, I> {
     tiles: &'r Tiles<'a>,
     form: Form,
+    fresh_zero: bool,
     rows: &'r mut I,
     painted: &'r mut Vec<Pixels>,
 }
@@ -682,6 +746,7 @@ impl<'o, I: Iterator<Item = &'o mut [u8]>> EncodeBand<'_, '_, I> {
                 self.tiles,
                 y,
                 form,
+                self.fresh_zero,
                 above,
                 &mut out[..own.len()],
                 self.painted,
@@ -699,6 +764,7 @@ fn encode_strip<const N: usize>(
     tiles: &Tiles<'_>,
     y: i32,
     form: Form,
+    fresh_zero: bool,
     above: &[u8],
     out: &mut [&mut [u8]],
     painted_buf: &mut Vec<Pixels>,
@@ -735,6 +801,9 @@ fn encode_strip<const N: usize>(
         let mut last: Option<&[Block]> = None;
         let (pixels, repeats) = match tile {
             Tile::One(pixel) => {
+                if fresh_zero && pixel == [0.0; 4] {
+                    continue;
+                }
                 let pixel = encoded(pixel, form);
                 for out in out.iter_mut() {
                     level(slice(out, part.clone()), pixel, form);

@@ -937,6 +937,21 @@ impl Scratch {
         (&mut self.drawer, &mut self.paint)
     }
 
+    /// Takes the reusable [`Drawer`] and [`crate::paint::PaintScratch`] out of
+    /// `self` so outline loading and streaming painting can borrow disjointly.
+    /// O(1).
+    pub(crate) fn take_paint_buffers(&mut self) -> (Drawer, crate::paint::PaintScratch) {
+        (take(&mut self.drawer), take(&mut self.paint))
+    }
+
+    /// Restores buffers taken with [`Self::take_paint_buffers`] and trims
+    /// oversized allocations. O(1).
+    pub(crate) fn put_paint_buffers(&mut self, drawer: Drawer, paint: crate::paint::PaintScratch) {
+        self.drawer = drawer;
+        self.paint = paint;
+        self.trim_drawer();
+    }
+
     /// Releases oversized buffers held by [`Scratch::drawer`] and
     /// [`Scratch::paint`] after a large picture draw. O(1).
     pub(crate) fn trim_drawer(&mut self) {

@@ -309,6 +309,25 @@ impl Shape {
     pub fn pixels(&self) -> Raster {
         raster_of(self.bounds)
     }
+
+    /// Its pixel bounds `[left, top, right, bottom]`. O(1).
+    #[inline(always)]
+    pub(crate) fn bounds(&self) -> [i32; 4] {
+        self.bounds
+    }
+
+    /// Its fill rule. O(1).
+    #[inline(always)]
+    pub(crate) fn rule(&self) -> FillRule {
+        self.rule
+    }
+
+    /// Whether no potentially overlapping pieces touch `view`. O(1).
+    #[inline(always)]
+    pub(crate) fn is_unmarked(&self, view: [i32; 4]) -> bool {
+        let crossing = self.crossing(view);
+        crossing[0] >= crossing[2] || crossing[1] >= crossing[3]
+    }
 }
 
 /// The pixels between a left, a top, a right, and a bottom. O(1).
@@ -328,6 +347,54 @@ pub fn pixels(of: [f32; 4], to: &Transform) -> Raster {
 }
 
 impl Drawer {
+    /// Accumulates edge deltas for an unmarked `shape` inside `view`
+    /// (`[left, top, right, bottom]`, non-empty and within `shape.bounds`, with
+    /// [`Shape::is_unmarked`] true) directly into `self.image` (already zeroed
+    /// between calls) and hands `&mut self.image[..runs]` and `sure` to
+    /// `consume`. `consume` must leave all chunks of `image` zeroed before
+    /// returning; this method clears the final trailing `PAST` chunk.
+    /// O(p + r) plus `consume`.
+    pub(crate) fn with_clean_deltas<R>(
+        &mut self,
+        kernel: Kernel,
+        shape: &Shape,
+        view @ [left, top, right, bottom]: [i32; 4],
+        consume: impl FnOnce(&mut [[i16; RUN]], bool) -> R,
+    ) -> R {
+        let width = (right - left) as usize;
+        let height = (bottom - top) as usize;
+        let pixels = width * height;
+        let runs = (pixels + PAST).div_ceil(RUN);
+        if runs > self.image.len() {
+            self.image.reserve_exact(runs - self.image.len());
+            self.image.resize(runs, [0; RUN]);
+        }
+        self.left.clear();
+        if left != shape.bounds[0] {
+            self.left.resize(height, 0);
+        }
+        let sure = at_level!(kernel, l => {
+            let place = shape.place(l);
+            self.bands
+                .list(&place, [top, bottom], height, view == shape.bounds);
+            self.bands.begin(0);
+            let mut page = Page {
+                view,
+                bounds: shape.bounds,
+                image: self.image[..runs].as_flattened_mut(),
+                left: &mut self.left,
+            };
+            steps::draw::<_, false>(l, &place, &mut self.bands, &mut page, &mut self.marks);
+            page.enter(SURE * ONE)
+        });
+        let result = consume(&mut self.image[..runs], sure);
+        // Clear the final two chunks to guarantee any trailing `PAST` slots
+        // straddling a `RUN` boundary are zeroed before the next shape.
+        let tail_start = runs.saturating_sub(2);
+        self.image[tail_start..runs].fill([0; RUN]);
+        result
+    }
+
     /// Drops scratch buffers that grew beyond `most` bytes so one huge draw
     /// does not retain peak memory across subsequent small draws. O(1).
     pub(crate) fn trim(&mut self, most: usize) {
