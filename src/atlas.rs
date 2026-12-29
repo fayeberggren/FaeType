@@ -76,12 +76,18 @@ pub const MAX_ENTRY: u32 = 256;
 pub const COVERAGE_PAGES: usize = 8;
 pub const COLOR_PAGES: usize = 4;
 
-/// Power-of-two capacity of the flat page-metadata arrays (`page_fills`,
-/// `page_used`), allowing bounds-check-free indexing via `& 0xF`.
+/// Power-of-two capacity of the flat page-metadata arrays (`page_used` and the
+/// live half of `page_fills`), allowing bounds-check-free indexing.
 const MAX_PAGES: usize = 16;
 
-/// High bit of [`Entry::page`] indicating `origin` indexes `origins`.
-const SPILL_PAGE: u8 = 0x80;
+/// Size of `page_fills`: slots `0..16` hold real page fill generations (or
+/// `u16::MAX` when unused); slots `16..32` stay `u16::MAX` permanently so a
+/// single `page_fills[entry.page] != entry.fill` check catches both stale
+/// entries and spilled origins (`SPILL_PAGE`).
+const FILL_SLOTS: usize = MAX_PAGES * 2;
+
+/// Bit 4 of [`Entry::page`] indicating `origin` indexes `origins`.
+const SPILL_PAGE: u8 = MAX_PAGES as u8;
 const PAGE_MASK: u8 = (MAX_PAGES - 1) as u8;
 
 /// Shelf heights are multiples of this, in pixels.
@@ -100,9 +106,9 @@ const NONE: u32 = u32::MAX;
 /// making `(key_lo, addr)` a complete 128-bit identity checked in two compares.
 const TAG_SHIFT: u32 = 61;
 const TAG_MASK: u64 = 7 << TAG_SHIFT;
-const TAG_PATH: u64 = 0 << TAG_SHIFT;
+const TAG_GLYPH: u64 = 0 << TAG_SHIFT;
 const TAG_STROKE: u64 = 1 << TAG_SHIFT;
-const TAG_GLYPH: u64 = 2 << TAG_SHIFT;
+const TAG_PATH: u64 = 2 << TAG_SHIFT;
 const TAG_COLOR: u64 = 3 << TAG_SHIFT;
 const TAG_PICTURE: u64 = 4 << TAG_SHIFT;
 const TAG_SVG: u64 = 5 << TAG_SHIFT;
@@ -117,18 +123,18 @@ const _: () = assert!(MAX_ENTRY <= u16::MAX as u32);
 const _: () = assert!(PROBES == 16);
 const _: () = assert!(size_of::<Entry>() == 32);
 
-/// Bit layout of each 4-byte hash bucket (`0` means empty):
-/// - bits  0..28 (28): `entry_idx + 1` (up to 268.435.455 entries)
-/// - bits 28..32 (4):  probe sequence length (distance from home, `0..15`)
-const IDX_MASK: u32 = (1 << 28) - 1;
-const PSL_SHIFT: u32 = 28;
-const PSL_STEP: u32 = 1 << PSL_SHIFT;
-const PSL_MASK: u32 = 0xF << PSL_SHIFT;
+/// Bit layout of each 4-byte hash bucket (`0` means empty, indexing the
+/// `TAG_DEAD` sentinel at `entries[0]`):
+/// - bits  0..5  (5):  probe sequence length (distance from home, `0..15`)
+/// - bits  5..32 (27): `entry_idx` (`1..134.217.727`), so `b & !PSL_MASK`
+///   yields the 32-byte [`Entry`] offset directly in one instruction.
+const PSL_MASK: u32 = 0x1F;
+const IDX_SHIFT: u32 = 5;
 
 // Even 0×0 entries with 1 px gutter take 2×4 px² = 8 px² each.
 const _: () = assert!(
     (COVERAGE_PAGES + COLOR_PAGES) * (PAGE_WIDTH as usize / 2) * (PAGE_HEIGHT as usize / 4)
-        <= IDX_MASK as usize
+        < (1 << 27)
 );
 
 /// Maximum `size` field packed inline in a `TAG_COLOR` entry (24 bits).
@@ -286,7 +292,7 @@ fn pack_color(glyph: u16, size: u32, phase: u8, palette: u16) -> u64 {
 /// Builds a non-empty bucket word from `idx` and `psl`. O(1).
 #[inline(always)]
 fn make_bucket(idx: u32, psl: u32) -> u32 {
-    (idx + 1) | (psl << PSL_SHIFT)
+    (idx << IDX_SHIFT) | psl
 }
 
 impl Key {
@@ -294,45 +300,7 @@ impl Key {
     /// that hash any [`Key`] directly. O(1).
     #[inline(always)]
     fn lookup_hash(&self, seed: &Seed) -> u64 {
-        let (own, fields) = match self {
-            Key::Path { path, rule, scale } => (
-                path.hash(),
-                TAG_PATH | u64::from(*scale) | (*rule as u64) << 32,
-            ),
-            Key::Stroke { stroke, scale } => (stroke.hash(), TAG_STROKE | u64::from(*scale)),
-            Key::Glyph {
-                instance,
-                glyph,
-                size,
-                phase,
-                fit,
-                embedded,
-            } if *phase < 32 => (
-                instance.hash(),
-                pack_glyph(*glyph, *size, *phase, *fit, *embedded),
-            ),
-            Key::Color {
-                instance,
-                glyph,
-                size,
-                phase,
-                palette,
-                foreground: None,
-            } if *phase < 32 && *size < COLOR_INLINE_SIZE_LIMIT => {
-                (instance.hash(), pack_color(*glyph, *size, *phase, *palette))
-            }
-            Key::Picture(id) => (*id, TAG_PICTURE),
-            Key::Svg {
-                document,
-                size,
-                scale,
-            } if size[0] < SVG_INLINE_SIDE_LIMIT && size[1] < SVG_INLINE_SIDE_LIMIT => (
-                document.address() as u64,
-                TAG_SVG | u64::from(*scale) | u64::from(size[0]) << 32 | u64::from(size[1]) << 46,
-            ),
-            _ => return self.extra_hash(seed),
-        };
-        hash_pair(seed, own, fields)
+        classify(self, seed).hash
     }
 
     /// The hash under `seed` of a key stored out of line (`TAG_EXTRA`). O(1).
@@ -416,6 +384,8 @@ enum Owner {
 }
 
 impl Owner {
+    /// Value equality against `key`. O(k) for comparing path points, stroke
+    /// commands, or face coordinates; O(1) for SVG documents.
     fn value_eq(&self, key: &Key) -> bool {
         match (self, key) {
             (Owner::Path(held), Key::Path { path, .. }) => held == path,
@@ -443,19 +413,33 @@ struct OwnerSlot {
 struct Owners {
     slots: Vec<OwnerSlot>,
     index: Option<HashMap<u64, usize, Seed>>,
+    last: usize,
 }
 
 impl Owners {
+    /// Index of the owner slot for `addr`. O(1) for a single owner or once the
+    /// map is built; O(min(m, OWNER_SCAN_LIMIT)) otherwise for m owners.
     fn pos(&self, addr: u64) -> Option<usize> {
+        if self.slots.len() == 1 {
+            return (self.slots[0].addr == addr).then_some(0);
+        }
         match &self.index {
             Some(map) => map.get(&addr).copied(),
             None => self.slots.iter().position(|s| s.addr == addr),
         }
     }
 
+    /// Increments the reference count for `addr`, storing `owner` if absent.
+    /// O(1) on MRU hit or with the map (amortised when building it);
+    /// O(min(m, OWNER_SCAN_LIMIT)) otherwise for m owners.
     fn acquire(&mut self, owner: Owner, addr: u64, hash: u64, seed: &Seed) {
+        if self.last < self.slots.len() && self.slots[self.last].addr == addr {
+            self.slots[self.last].refs += 1;
+            return;
+        }
         if let Some(pos) = self.pos(addr) {
             self.slots[pos].refs += 1;
+            self.last = pos;
             return;
         }
         let pos = self.slots.len();
@@ -465,6 +449,7 @@ impl Owners {
             addr,
             refs: 1,
         });
+        self.last = pos;
         if let Some(map) = &mut self.index {
             map.insert(addr, pos);
         } else if self.slots.len() > OWNER_SCAN_LIMIT {
@@ -476,6 +461,8 @@ impl Owners {
         }
     }
 
+    /// Decrements the reference count for `addr`, removing it at zero.
+    /// O(1) with the map; O(min(m, OWNER_SCAN_LIMIT)) otherwise for m owners.
     fn release(&mut self, addr: u64) {
         let Some(pos) = self.pos(addr) else {
             debug_assert!(false, "releasing unknown owner");
@@ -494,14 +481,21 @@ impl Owners {
                     map.insert(moved_addr, pos);
                 }
             }
+            if self.last == last || self.last == pos {
+                self.last = 0;
+            }
         }
     }
 
+    /// Stored hash of the live owner at `addr`. O(1) with the map;
+    /// O(min(m, OWNER_SCAN_LIMIT)) otherwise for m owners.
     fn own_hash(&self, addr: u64) -> u64 {
         let pos = self.pos(addr).expect("live owner");
         self.slots[pos].hash
     }
 
+    /// Value equality between the live owner at `addr` and `key`. O(k) for
+    /// comparing owner contents plus `pos(addr)`.
     fn value_eq(&self, addr: u64, key: &Key) -> bool {
         self.pos(addr)
             .is_some_and(|pos| self.slots[pos].owner.value_eq(key))
@@ -524,18 +518,47 @@ struct Entry {
     origin: [i16; 2],
     /// Page fill generation when this entry was placed.
     fill: u16,
-    /// Page index in bits `0..4`, [`SPILL_PAGE`] in bit `7`.
+    /// Page index in bits `0..4`, [`SPILL_PAGE`] in bit `4`.
     page: u8,
     _pad: u8,
 }
 
 impl Entry {
-    fn new(key_lo: u64, addr: u64, slot: Slot, fill: u16, origins: &mut Vec<[i32; 2]>) -> Entry {
+    /// Dead sentinel stored at `entries[0]`, pointed to by empty buckets.
+    const DEAD: Entry = Entry {
+        key_lo: TAG_DEAD,
+        addr: 0,
+        xywh: [0; 4],
+        origin: [0; 2],
+        fill: 0,
+        page: 0,
+        _pad: 0,
+    };
+
+    /// Creates a new entry, spilling origins outside `i16` into `origins`
+    /// (reusing `free_origins`). O(1) amortised.
+    fn new(
+        key_lo: u64,
+        addr: u64,
+        slot: Slot,
+        fill: u16,
+        origins: &mut Vec<[i32; 2]>,
+        free_origins: &mut Vec<u32>,
+    ) -> Entry {
         let (origin, spill) = match (i16::try_from(slot.origin[0]), i16::try_from(slot.origin[1])) {
             (Ok(x), Ok(y)) => ([x, y], 0),
             _ => {
-                let at = origins.len() as u32;
-                origins.push(slot.origin);
+                let at = match free_origins.pop() {
+                    Some(idx) => {
+                        origins[idx as usize] = slot.origin;
+                        idx
+                    }
+                    None => {
+                        let idx = origins.len() as u32;
+                        origins.push(slot.origin);
+                        idx
+                    }
+                };
                 ([at as u16 as i16, (at >> 16) as u16 as i16], SPILL_PAGE)
             }
         };
@@ -561,18 +584,8 @@ impl Entry {
     }
 
     #[inline(always)]
-    fn fill(&self) -> u16 {
-        self.fill
-    }
-
-    #[inline(always)]
-    fn set_dead(&mut self) {
-        self.key_lo = TAG_DEAD;
-    }
-
-    #[inline(always)]
-    fn set_fill(&mut self, fill: u16) {
-        self.fill = fill;
+    fn is_spilled(&self) -> bool {
+        self.page & SPILL_PAGE != 0
     }
 
     #[inline(always)]
@@ -580,71 +593,27 @@ impl Entry {
         (u32::from(self.origin[0] as u16) | u32::from(self.origin[1] as u16) << 16) as usize
     }
 
-    /// Marks this entry's page used `now` and returns its [`Slot`], or `None`
-    /// if the page was cleared. O(1).
-    #[inline(always)]
-    fn hit_inline(
+    /// Recomputes this entry's hash under `seed`, reusing `last_owner` across
+    /// consecutive entries from the same allocation. O(1) on MRU hit; else
+    /// `Owners::own_hash`.
+    fn hash(
         &self,
-        page_fills: &[u16; MAX_PAGES],
-        page_used: &mut [u64; MAX_PAGES],
-        now: u64,
-    ) -> Option<Slot> {
-        let page = self.page();
-        if page_fills[page] != self.fill {
-            return None;
-        }
-        page_used[page] = now;
-        Some(Slot {
-            page: page as u16,
-            x: self.xywh[0],
-            y: self.xywh[1],
-            width: self.xywh[2],
-            height: self.xywh[3],
-            origin: [i32::from(self.origin[0]), i32::from(self.origin[1])],
-        })
-    }
-
-    /// Resolves a hit whose origin spilled out of `[i16; 2]`. O(1).
-    #[inline(never)]
-    #[cold]
-    fn hit_spilled(&self, origins: &[[i32; 2]]) -> Slot {
-        Slot {
-            page: self.page() as u16,
-            x: self.xywh[0],
-            y: self.xywh[1],
-            width: self.xywh[2],
-            height: self.xywh[3],
-            origin: origins[self.spill_index()],
-        }
-    }
-
-    /// Marks this entry's page used `now` and returns its [`Slot`], or `None`
-    /// if the page was cleared. Defers spilled-origin loading out of line so
-    /// `origins` is never loaded on the common path. O(1).
-    #[inline(always)]
-    fn hit(
-        &self,
-        page_fills: &[u16; MAX_PAGES],
-        page_used: &mut [u64; MAX_PAGES],
-        origins: &[[i32; 2]],
-        now: u64,
-    ) -> Option<Slot> {
-        if self.page & SPILL_PAGE == 0 {
-            return self.hit_inline(page_fills, page_used, now);
-        }
-        let page = self.page();
-        if page_fills[page] != self.fill {
-            return None;
-        }
-        page_used[page] = now;
-        Some(self.hit_spilled(origins))
-    }
-
-    /// Recomputes this entry's hash under `seed`. O(1).
-    fn hash(&self, owners: &Owners, extras: &[Option<Key>], seed: &Seed) -> u64 {
+        owners: &Owners,
+        extras: &[Option<Key>],
+        seed: &Seed,
+        last_owner: &mut Option<(u64, u64)>,
+    ) -> u64 {
         match self.tag() {
             TAG_PATH | TAG_STROKE | TAG_GLYPH | TAG_COLOR | TAG_SVG => {
-                hash_pair(seed, owners.own_hash(self.addr), self.key_lo)
+                let own_hash = match *last_owner {
+                    Some((addr, hash)) if addr == self.addr => hash,
+                    _ => {
+                        let hash = owners.own_hash(self.addr);
+                        *last_owner = Some((self.addr, hash));
+                        hash
+                    }
+                };
+                hash_pair(seed, own_hash, self.key_lo)
             }
             TAG_PICTURE => hash_pair(seed, self.addr, TAG_PICTURE),
             TAG_EXTRA => extras[self.addr as usize]
@@ -836,7 +805,7 @@ struct Page {
     /// When it was added or last cleared, by [`GlyphCache`]'s count, which
     /// differs each time, as a page used in a frame is not cleared in it.
     cleared: u64,
-    /// Head and tail of this page's intrusive entry list (`Entry::next`).
+    /// Head and tail of this page's intrusive entry list (`GlyphCache::links`).
     head: u32,
     tail: u32,
 }
@@ -905,15 +874,17 @@ pub type Hold<'a> = dyn FnMut(usize, Kind, u32) -> bool + 'a;
 pub struct GlyphCache {
     id: Id,
     pages: Vec<Page>,
-    /// Flat per-page fill generations (`u16::MAX` for unused page indices).
-    page_fills: [u16; MAX_PAGES],
+    /// Flat per-page fill generations (`0..16`, `u16::MAX` when unused);
+    /// slots `16..32` stay `u16::MAX` so spilled origins take the cold path.
+    page_fills: [u16; FILL_SLOTS],
     /// Flat per-page last-used timestamps.
     page_used: [u64; MAX_PAGES],
-    /// Compact 4-byte Robin Hood hash buckets (`0` empty, else `idx+1 | fp | psl`).
+    /// Compact 4-byte Robin Hood hash buckets (`0` empty, else `(idx << 5) | psl`).
     buckets: Vec<u32>,
     /// Number of occupied buckets in `buckets` (live + unswept stale).
     bucket_len: usize,
-    /// Dense pool of 32-byte entries with shift-free slot coordinates.
+    /// Dense pool of 32-byte entries with shift-free slot coordinates;
+    /// `entries[0]` holds `Entry::DEAD` whenever `buckets` is non-empty.
     entries: Vec<Entry>,
     /// Cold intrusive next-index links parallel to `entries`.
     links: Vec<u32>,
@@ -928,6 +899,7 @@ pub struct GlyphCache {
     free_extras: Vec<u32>,
     /// Out-of-range `[i32; 2]` origins that did not fit in `[i16; 2]`.
     origins: Vec<[i32; 2]>,
+    free_origins: Vec<u32>,
     /// What colour glyphs drew instead of their pictures, by their
     /// coverage keys' hashes under `seed`.
     fallbacks: Table<glyph::Fallback>,
@@ -956,7 +928,7 @@ impl Default for GlyphCache {
         GlyphCache {
             id: Id::default(),
             pages: Vec::new(),
-            page_fills: [u16::MAX; MAX_PAGES],
+            page_fills: [u16::MAX; FILL_SLOTS],
             page_used: [0; MAX_PAGES],
             buckets: Vec::new(),
             bucket_len: 0,
@@ -968,6 +940,7 @@ impl Default for GlyphCache {
             extras: Vec::new(),
             free_extras: Vec::new(),
             origins: Vec::new(),
+            free_origins: Vec::new(),
             fallbacks: Table::default(),
             images: images::Images::default(),
             seed: Seed::default(),
@@ -1000,7 +973,7 @@ impl GlyphCache {
         self.now += 1;
         self.frame = self.now;
         let pages = &self.pages;
-        self.cleared.retain(|&page| pages[page].head == NONE);
+        self.cleared.retain(|&page| pages[page].top == 0);
         // After the first frame without room, the third, the seventh, …
         let clears = |frames: u64| (frames + 1).is_power_of_two();
         for kind in [Kind::Coverage, Kind::Color] {
@@ -1171,41 +1144,110 @@ impl GlyphCache {
             _ => return self.find_other(key),
         };
         let mask = len - 1;
-        let at = (hash as usize) & mask;
-        let b = self.buckets[at];
-        if b == 0 {
+        let mut at = (hash as usize) & mask;
+        let mut saw_key_lo = false;
+        for _ in 0..PROBES {
+            debug_assert!(at < self.buckets.len());
+            // SAFETY: `self.buckets.len()` is a power of two and `mask = len - 1`.
+            let b = *unsafe { self.buckets.get_unchecked(at) };
+            let idx = (b >> IDX_SHIFT) as usize;
+            debug_assert!(idx < self.entries.len());
+            // SAFETY: While `self.buckets` is non-empty, `self.entries[0]` is
+            // `Entry::DEAD`, every non-empty bucket holds a valid entry index,
+            // and `self.entries` only shrinks inside `compact_or_grow()`
+            // alongside a full bucket rebuild.
+            let entry = unsafe { self.entries.get_unchecked(idx) };
+            if entry.key_lo == key_lo {
+                if entry.addr == addr {
+                    let page = usize::from(entry.page);
+                    debug_assert!(page < FILL_SLOTS);
+                    // SAFETY: `Entry::new` sets `page` to `(slot.page as u8) |
+                    // spill` where `slot.page < MAX_PAGES` and `spill ∈ {0,
+                    // MAX_PAGES}`, so `page < FILL_SLOTS`. Slots `MAX_PAGES..`
+                    // stay `u16::MAX` while live `entry.fill <= u16::MAX - 1`,
+                    // so equality guarantees `page < MAX_PAGES`.
+                    if unsafe { *self.page_fills.get_unchecked(page) } == entry.fill {
+                        // SAFETY: Equality above guarantees `page < MAX_PAGES`
+                        // because `page_fills[MAX_PAGES..]` stays `u16::MAX`
+                        // while live `entry.fill <= u16::MAX - 1`.
+                        unsafe { *self.page_used.get_unchecked_mut(page) = self.now };
+                        return Some(Slot {
+                            page: page as u16,
+                            x: entry.xywh[0],
+                            y: entry.xywh[1],
+                            width: entry.xywh[2],
+                            height: entry.xywh[3],
+                            origin: [i32::from(entry.origin[0]), i32::from(entry.origin[1])],
+                        });
+                    }
+                    return self.hit_slow(idx);
+                }
+                saw_key_lo = true;
+            } else if b == 0 {
+                return if saw_key_lo {
+                    self.find_equal(hash, key_lo, key)
+                } else {
+                    None
+                };
+            }
+            at = (at + 1) & mask;
+        }
+        if saw_key_lo {
+            self.find_equal(hash, key_lo, key)
+        } else {
+            None
+        }
+    }
+
+    /// Marks `self.entries[idx]`'s page used and returns its [`Slot`],
+    /// deferring stale entries and spilled origins to [`GlyphCache::hit_slow`].
+    /// O(1).
+    #[inline(always)]
+    fn hit(&mut self, idx: usize) -> Option<Slot> {
+        let entry = &self.entries[idx];
+        let page = usize::from(entry.page);
+        debug_assert!(page < FILL_SLOTS);
+        // SAFETY: Same `page < FILL_SLOTS` and `page < MAX_PAGES` invariant as
+        // in [`GlyphCache::find`].
+        if unsafe { *self.page_fills.get_unchecked(page) } == entry.fill {
+            // SAFETY: Equality above guarantees `page < MAX_PAGES`.
+            unsafe { *self.page_used.get_unchecked_mut(page) = self.now };
+            return Some(Slot {
+                page: page as u16,
+                x: entry.xywh[0],
+                y: entry.xywh[1],
+                width: entry.xywh[2],
+                height: entry.xywh[3],
+                origin: [i32::from(entry.origin[0]), i32::from(entry.origin[1])],
+            });
+        }
+        self.hit_slow(idx)
+    }
+
+    /// Handles a hit whose page may be cleared or whose origin spilled out of
+    /// `[i16; 2]`. O(1).
+    #[cold]
+    #[inline(never)]
+    fn hit_slow(&mut self, idx: usize) -> Option<Slot> {
+        let entry = self.entries[idx];
+        let page = entry.page();
+        if self.page_fills[page] != entry.fill {
             return None;
         }
-        let entry = &self.entries[(b & IDX_MASK) as usize - 1];
-        if entry.key_lo == key_lo {
-            if entry.addr == addr {
-                return entry.hit(
-                    &self.page_fills,
-                    &mut self.page_used,
-                    &self.origins,
-                    self.now,
-                );
-            }
-            return self.find_equal(hash, key_lo, key);
-        }
-        let at1 = (at + 1) & mask;
-        let b1 = self.buckets[at1];
-        if b1 == 0 {
-            return None;
-        }
-        let entry1 = &self.entries[(b1 & IDX_MASK) as usize - 1];
-        if entry1.key_lo == key_lo {
-            if entry1.addr == addr {
-                return entry1.hit(
-                    &self.page_fills,
-                    &mut self.page_used,
-                    &self.origins,
-                    self.now,
-                );
-            }
-            return self.find_equal(hash, key_lo, key);
-        }
-        self.find_tail(hash, key_lo, addr, key)
+        self.page_used[page] = self.now;
+        let origin = if entry.is_spilled() {
+            self.origins[entry.spill_index()]
+        } else {
+            [i32::from(entry.origin[0]), i32::from(entry.origin[1])]
+        };
+        Some(Slot {
+            page: page as u16,
+            x: entry.xywh[0],
+            y: entry.xywh[1],
+            width: entry.xywh[2],
+            height: entry.xywh[3],
+            origin,
+        })
     }
 
     /// Lookup for non-glyph/non-inline-colour keys (`Path`, `Stroke`, `Svg`,
@@ -1216,58 +1258,33 @@ impl GlyphCache {
         if c.key_lo == TAG_EXTRA {
             return self.find_equal(c.hash, c.key_lo, key);
         }
+        let tag = c.key_lo & TAG_MASK;
+        let ptr_identity = tag == TAG_PICTURE || tag == TAG_SVG;
         let mask = self.buckets.len() - 1;
         let mut at = (c.hash as usize) & mask;
+        let mut saw_key_lo = false;
         for _ in 0..PROBES {
             let b = self.buckets[at];
             if b == 0 {
-                return None;
+                break;
             }
-            let entry = &self.entries[(b & IDX_MASK) as usize - 1];
+            let idx = (b >> IDX_SHIFT) as usize;
+            let entry = &self.entries[idx];
             if entry.key_lo == c.key_lo {
                 if entry.addr == c.addr {
-                    return entry.hit(
-                        &self.page_fills,
-                        &mut self.page_used,
-                        &self.origins,
-                        self.now,
-                    );
+                    return self.hit(idx);
                 }
-                if c.key_lo != TAG_PICTURE {
-                    return self.find_equal(c.hash, c.key_lo, key);
+                if !ptr_identity {
+                    saw_key_lo = true;
                 }
             }
             at = (at + 1) & mask;
         }
-        None
-    }
-
-    /// Continues probing past bucket 1 without bloating [`GlyphCache::find`]'s
-    /// `psl <= 1` fast path. O(k).
-    #[inline(never)]
-    fn find_tail(&mut self, hash: u64, key_lo: u64, addr: u64, key: &Key) -> Option<Slot> {
-        let mask = self.buckets.len() - 1;
-        let mut at = ((hash as usize) + 1) & mask;
-        for _ in 2..PROBES {
-            at = (at + 1) & mask;
-            let b = self.buckets[at];
-            if b == 0 {
-                return None;
-            }
-            let entry = &self.entries[(b & IDX_MASK) as usize - 1];
-            if entry.key_lo == key_lo {
-                if entry.addr == addr {
-                    return entry.hit(
-                        &self.page_fills,
-                        &mut self.page_used,
-                        &self.origins,
-                        self.now,
-                    );
-                }
-                return self.find_equal(hash, key_lo, key);
-            }
+        if saw_key_lo {
+            self.find_equal(c.hash, c.key_lo, key)
+        } else {
+            None
         }
-        None
     }
 
     /// Slow lookup for a key whose owner is not shared by address or that is
@@ -1283,15 +1300,10 @@ impl GlyphCache {
             if b == 0 {
                 return None;
             }
-            let idx = (b & IDX_MASK) as usize - 1;
+            let idx = (b >> IDX_SHIFT) as usize;
             let entry = &self.entries[idx];
             if entry.value_eq(key_lo, key, &self.owners, &self.extras) {
-                return entry.hit(
-                    &self.page_fills,
-                    &mut self.page_used,
-                    &self.origins,
-                    self.now,
-                );
+                return self.hit_slow(idx);
             }
             at = (at + 1) & mask;
         }
@@ -1393,7 +1405,9 @@ impl GlyphCache {
             height: height as u16,
             origin,
         };
-        self.sweep();
+        if self.stale_head != NONE {
+            self.sweep();
+        }
         self.page_used[page] = now;
         let fill = self.page_fills[page];
         if self.buckets.is_empty() || (self.bucket_len + 1) * 2 > self.buckets.len() {
@@ -1420,15 +1434,16 @@ impl GlyphCache {
                 self.bucket_len += 1;
                 return;
             }
-            let idx = (b & IDX_MASK) as usize - 1;
+            let idx = (b >> IDX_SHIFT) as usize;
             let entry = &self.entries[idx];
-            let eq = (c.key_lo != TAG_EXTRA && entry.key_lo == c.key_lo && entry.addr == c.addr)
-                || entry.value_eq(c.key_lo, &key, &self.owners, &self.extras);
-            if eq {
+            if entry.key_lo == c.key_lo
+                && ((c.key_lo != TAG_EXTRA && entry.addr == c.addr)
+                    || entry.value_eq(c.key_lo, &key, &self.owners, &self.extras))
+            {
                 self.replace_entry(at, idx, c, key, slot, fill);
                 return;
             }
-            if (b >> PSL_SHIFT) < distance {
+            if (b & PSL_MASK) < distance {
                 break;
             }
             at = (at + 1) & mask;
@@ -1436,41 +1451,29 @@ impl GlyphCache {
         }
         let addr = self.acquire_addr(c, key);
         let idx = self.alloc_entry(c.key_lo, addr, slot, fill);
-        let mut carried = make_bucket(idx, distance);
-        if distance == PROBES as u32 {
-            let last = at.wrapping_sub(1) & mask;
-            let dropped = std::mem::replace(
-                &mut self.buckets[last],
-                (carried & !PSL_MASK) | ((PROBES as u32 - 1) << PSL_SHIFT),
-            );
-            self.kill_entry((dropped & IDX_MASK) - 1);
-            return;
-        }
-        loop {
+        let mut carried = idx << IDX_SHIFT;
+        while distance < PROBES as u32 {
             let occupant = self.buckets[at];
             if occupant == 0 {
-                self.buckets[at] = (carried & !PSL_MASK) | (distance << PSL_SHIFT);
+                self.buckets[at] = (carried & !PSL_MASK) | distance;
                 self.bucket_len += 1;
                 return;
             }
-            let theirs = occupant >> PSL_SHIFT;
+            let theirs = occupant & PSL_MASK;
             if theirs < distance {
-                self.buckets[at] = (carried & !PSL_MASK) | (distance << PSL_SHIFT);
+                self.buckets[at] = (carried & !PSL_MASK) | distance;
                 carried = occupant;
                 distance = theirs;
             }
             at = (at + 1) & mask;
             distance += 1;
-            if distance == PROBES as u32 {
-                let last = at.wrapping_sub(1) & mask;
-                let dropped = std::mem::replace(
-                    &mut self.buckets[last],
-                    (carried & !PSL_MASK) | ((PROBES as u32 - 1) << PSL_SHIFT),
-                );
-                self.kill_entry((dropped & IDX_MASK) - 1);
-                return;
-            }
         }
+        let last = at.wrapping_sub(1) & mask;
+        let dropped = std::mem::replace(
+            &mut self.buckets[last],
+            (carried & !PSL_MASK) | (PROBES as u32 - 1),
+        );
+        self.kill_entry(dropped >> IDX_SHIFT);
     }
 
     fn replace_entry(
@@ -1484,17 +1487,24 @@ impl GlyphCache {
     ) {
         let old = self.entries[old_idx];
         let old_page = old.page();
-        let old_fill = old.fill();
+        let old_fill = old.fill;
         let new_addr = self.acquire_addr(c, key);
         self.release_entry_resources(old);
         if old_page == usize::from(slot.page) && old_fill == fill {
-            self.entries[old_idx] = Entry::new(c.key_lo, new_addr, slot, fill, &mut self.origins);
+            self.entries[old_idx] = Entry::new(
+                c.key_lo,
+                new_addr,
+                slot,
+                fill,
+                &mut self.origins,
+                &mut self.free_origins,
+            );
             return;
         }
-        self.entries[old_idx].set_dead();
+        self.entries[old_idx].key_lo = TAG_DEAD;
         let new_idx = self.alloc_entry(c.key_lo, new_addr, slot, fill);
         let psl = self.buckets[bucket_at] & PSL_MASK;
-        self.buckets[bucket_at] = (new_idx + 1) | psl;
+        self.buckets[bucket_at] = make_bucket(new_idx, psl);
     }
 
     fn acquire_addr(&mut self, c: Classified, key: Key) -> u64 {
@@ -1520,6 +1530,9 @@ impl GlyphCache {
     }
 
     fn release_entry_resources(&mut self, entry: Entry) {
+        if entry.is_spilled() {
+            self.free_origins.push(entry.spill_index() as u32);
+        }
         match entry.tag() {
             TAG_PATH | TAG_STROKE | TAG_GLYPH | TAG_COLOR | TAG_SVG => {
                 self.owners.release(entry.addr);
@@ -1537,15 +1550,23 @@ impl GlyphCache {
         let entry = self.entries[idx as usize];
         if entry.tag() != TAG_DEAD {
             self.release_entry_resources(entry);
-            self.entries[idx as usize].set_dead();
+            self.entries[idx as usize].key_lo = TAG_DEAD;
         }
     }
 
-    /// Allocates an entry slot (reusing `free_head` or growing the pool by 1,5×)
-    /// and prepends it to its page's intrusive list. O(1) amortised.
+    /// Allocates an entry slot (reusing `free_head` or growing the pool by 2×
+    /// up to 256, then 1,5×) and prepends it to its page's intrusive list.
+    /// O(1) amortised.
     fn alloc_entry(&mut self, key_lo: u64, addr: u64, slot: Slot, fill: u16) -> u32 {
         let page = &mut self.pages[usize::from(slot.page)];
-        let entry = Entry::new(key_lo, addr, slot, fill, &mut self.origins);
+        let entry = Entry::new(
+            key_lo,
+            addr,
+            slot,
+            fill,
+            &mut self.origins,
+            &mut self.free_origins,
+        );
         let idx = if self.free_head != NONE {
             let idx = self.free_head;
             self.free_head = self.links[idx as usize];
@@ -1554,7 +1575,11 @@ impl GlyphCache {
         } else {
             if self.entries.len() == self.entries.capacity() {
                 let cap = self.entries.capacity();
-                let new_cap = (cap + cap / 2).max(16);
+                let new_cap = if cap < 256 {
+                    (cap * 2).max(16)
+                } else {
+                    cap + cap / 2
+                };
                 let more = new_cap - cap;
                 self.entries.reserve_exact(more);
                 self.links.reserve_exact(more);
@@ -1578,6 +1603,8 @@ impl GlyphCache {
     fn compact_or_grow(&mut self) {
         if self.buckets.is_empty() {
             self.buckets = vec![0; PROBES];
+            self.entries.push(Entry::DEAD);
+            self.links.push(NONE);
             return;
         }
         let mut live = 0usize;
@@ -1586,9 +1613,8 @@ impl GlyphCache {
             if b == 0 {
                 continue;
             }
-            let idx = (b & IDX_MASK) as usize - 1;
-            let entry = &self.entries[idx];
-            if entry.tag() != TAG_DEAD && entry.fill() == fills[entry.page()] {
+            let entry = &self.entries[(b >> IDX_SHIFT) as usize];
+            if entry.tag() != TAG_DEAD && entry.fill == fills[entry.page()] {
                 live += 1;
             }
         }
@@ -1596,22 +1622,33 @@ impl GlyphCache {
         if (live + 1) * 2 > size {
             size = (size * 2).max(PROBES);
         }
-        if live == self.entries.len() {
+        if live + 1 == self.entries.len() {
+            if size == self.buckets.len() {
+                return;
+            }
             let old_buckets = std::mem::replace(&mut self.buckets, vec![0; size]);
             self.bucket_len = 0;
+            let mut last_owner = None;
             for b in old_buckets {
                 if b == 0 {
                     continue;
                 }
-                let idx = (b & IDX_MASK) - 1;
-                let hash = self.entries[idx as usize].hash(&self.owners, &self.extras, &self.seed);
+                let idx = b >> IDX_SHIFT;
+                let hash = self.entries[idx as usize].hash(
+                    &self.owners,
+                    &self.extras,
+                    &self.seed,
+                    &mut last_owner,
+                );
                 self.place_rehash(hash, idx);
             }
             return;
         }
         let mut new_origins = Vec::new();
-        let mut new_entries = Vec::with_capacity((live + 1).max(16));
-        let mut new_links = Vec::with_capacity((live + 1).max(16));
+        let mut new_entries = Vec::with_capacity((live + 2).max(16));
+        let mut new_links = Vec::with_capacity((live + 2).max(16));
+        new_entries.push(Entry::DEAD);
+        new_links.push(NONE);
         for page in &mut self.pages {
             page.head = NONE;
             page.tail = NONE;
@@ -1626,16 +1663,18 @@ impl GlyphCache {
         self.bucket_len = 0;
         let mut old_entries = std::mem::take(&mut self.entries);
         let old_origins = std::mem::take(&mut self.origins);
-        for entry in &old_entries {
-            if entry.tag() != TAG_DEAD && entry.fill() != self.page_fills[entry.page()] {
+        for entry in &old_entries[1..] {
+            if entry.tag() != TAG_DEAD && entry.fill != self.page_fills[entry.page()] {
                 self.release_entry_resources(*entry);
             }
         }
-        for mut kept in old_entries.drain(..) {
-            if kept.tag() == TAG_DEAD || kept.fill() != self.page_fills[kept.page()] {
+        self.free_origins.clear();
+        let mut last_owner = None;
+        for mut kept in old_entries.drain(1..) {
+            if kept.tag() == TAG_DEAD || kept.fill != self.page_fills[kept.page()] {
                 continue;
             }
-            if kept.page & SPILL_PAGE != 0 {
+            if kept.is_spilled() {
                 let new_at = new_origins.len() as u32;
                 new_origins.push(old_origins[kept.spill_index()]);
                 kept.origin = [new_at as u16 as i16, (new_at >> 16) as u16 as i16];
@@ -1647,7 +1686,7 @@ impl GlyphCache {
             if page.tail == NONE {
                 page.tail = new_idx;
             }
-            let hash = kept.hash(&self.owners, &self.extras, &self.seed);
+            let hash = kept.hash(&self.owners, &self.extras, &self.seed, &mut last_owner);
             new_entries.push(kept);
             self.place_rehash(hash, new_idx);
         }
@@ -1665,8 +1704,10 @@ impl GlyphCache {
         for index in 0..self.pages.len() {
             self.page_fills[index] = 0;
         }
-        for entry in &mut self.entries {
-            entry.set_fill(0);
+        if self.entries.len() > 1 {
+            for entry in &mut self.entries[1..] {
+                entry.fill = 0;
+            }
         }
     }
 
@@ -1680,13 +1721,13 @@ impl GlyphCache {
         loop {
             let occupant = self.buckets[at];
             if occupant == 0 {
-                self.buckets[at] = (carried & !PSL_MASK) | (distance << PSL_SHIFT);
+                self.buckets[at] = (carried & !PSL_MASK) | distance;
                 self.bucket_len += 1;
                 return;
             }
-            let theirs = occupant >> PSL_SHIFT;
+            let theirs = occupant & PSL_MASK;
             if theirs < distance {
-                self.buckets[at] = (carried & !PSL_MASK) | (distance << PSL_SHIFT);
+                self.buckets[at] = (carried & !PSL_MASK) | distance;
                 carried = occupant;
                 distance = theirs;
             }
@@ -1707,18 +1748,18 @@ impl GlyphCache {
         }
         let mask = self.buckets.len() - 1;
         let mut at = (hash as usize) & mask;
-        let target = idx + 1;
+        let target = idx << IDX_SHIFT;
         for _ in 0..PROBES {
             let b = self.buckets[at];
             if b == 0 {
                 return false;
             }
-            if (b & IDX_MASK) == target {
+            if (b & !PSL_MASK) == target {
                 loop {
                     let next = (at + 1) & mask;
                     let nb = self.buckets[next];
-                    if nb != 0 && (nb >> PSL_SHIFT) > 0 {
-                        self.buckets[at] = nb - PSL_STEP;
+                    if nb != 0 && (nb & PSL_MASK) > 0 {
+                        self.buckets[at] = nb - 1;
                         at = next;
                     } else {
                         self.buckets[at] = 0;
@@ -1733,10 +1774,10 @@ impl GlyphCache {
     }
 
     /// The page of `kind` whose `last` is the earliest among those that have
-    /// entries, none used by the frame. O(p) for the p pages.
+    /// allocated rows, none used by the frame. O(p) for the p pages.
     fn oldest(&self, kind: Kind, last: impl Fn(usize, &Page) -> u64) -> Option<usize> {
         let pages = self.pages.iter().enumerate().filter(|(index, page)| {
-            page.kind == kind && self.page_used[*index] < self.frame && page.head != NONE
+            page.kind == kind && self.page_used[*index] < self.frame && page.top > 0
         });
         let (index, _) = pages.min_by_key(|(index, page)| last(*index, page))?;
         Some(index)
@@ -1771,8 +1812,10 @@ impl GlyphCache {
     /// `free_head`. Each insertion runs it and adds one entry, so neither
     /// stale entries nor table occupancy ever pass the most entries placed
     /// in the pages at once, and all of a cleared page's entries are gone
-    /// after at most as many insertions as it held. O(1).
+    /// after at most as many insertions as it held. O(PROBES + c) for cluster
+    /// length c.
     fn sweep(&mut self) {
+        let mut last_owner = None;
         for _ in 0..2 {
             let idx = self.stale_head;
             if idx == NONE {
@@ -1781,10 +1824,10 @@ impl GlyphCache {
             let entry = self.entries[idx as usize];
             self.stale_head = self.links[idx as usize];
             if entry.tag() != TAG_DEAD {
-                let hash = entry.hash(&self.owners, &self.extras, &self.seed);
+                let hash = entry.hash(&self.owners, &self.extras, &self.seed, &mut last_owner);
                 self.remove_bucket(hash, idx);
                 self.release_entry_resources(entry);
-                self.entries[idx as usize].set_dead();
+                self.entries[idx as usize].key_lo = TAG_DEAD;
             }
             self.links[idx as usize] = self.free_head;
             self.free_head = idx;
@@ -2503,6 +2546,140 @@ mod tests {
         assert_eq!(cache.find(&picture(1)), Some(s1));
         assert_eq!(cache.find(&high_phase), Some(s2));
         assert_eq!(cache.find(&huge_color), Some(s3));
+    }
+
+    /// A page whose entries were all replaced onto another page and cleared
+    /// from its intrusive list by `compact_or_grow()` remains evictable and
+    /// reusable because `oldest()` and `begin_frame()` check `page.top`.
+    #[test]
+    fn evicts_page_emptied_by_compaction() {
+        let mut cache = GlyphCache::new();
+        let allow_page = |allowed: usize| move |page: usize, _: Kind, _: u32| page == allowed;
+        cache.begin_frame();
+        let mut ids = Vec::new();
+        for id in 0..LARGE {
+            let slot = cache
+                .insert(
+                    picture(id),
+                    Kind::Color,
+                    256,
+                    256,
+                    [0, 0],
+                    &mut allow_page(0),
+                )
+                .unwrap();
+            assert_eq!(slot.page, 0);
+            ids.push(id);
+        }
+        assert!(cache.pages[0].top > 0);
+        // Replace every entry from page 0 onto page 1 (same key, new page)
+        // without triggering Frame 2's automatic clear on a lacked insert.
+        cache.begin_frame();
+        for &id in &ids {
+            let slot = cache
+                .insert(
+                    picture(id),
+                    Kind::Color,
+                    256,
+                    256,
+                    [0, 0],
+                    &mut allow_page(1),
+                )
+                .unwrap();
+            assert_eq!(slot.page, 1);
+        }
+        // Trigger compact_or_grow(), which empties page 0's intrusive list
+        // while keeping page 0's `top > 0`.
+        cache.compact_or_grow();
+        assert_eq!(cache.pages[0].head, NONE);
+        assert!(cache.pages[0].top > 0);
+        // With only pages 0 and 1 allowed, page 0 must be evicted and reused.
+        cache.begin_frame();
+        let slot = cache
+            .insert(
+                picture(2000),
+                Kind::Color,
+                256,
+                256,
+                [0, 0],
+                &mut |page, _, _| page < 2,
+            )
+            .unwrap();
+        assert_eq!(slot.page, 0);
+        assert_eq!(cache.cleared(), &[0]);
+    }
+
+    /// Replacing or evicting entries with spilled origins reuses `origins`
+    /// slots via `free_origins`, keeping `origins.len()` bounded.
+    #[test]
+    fn reuses_freed_spilled_origins() {
+        let mut cache = GlyphCache::new();
+        let big = [40_000, 0];
+        cache.begin_frame();
+        for i in 0..200 {
+            let slot = cache
+                .insert(
+                    picture(1),
+                    Kind::Color,
+                    8,
+                    8,
+                    [big[0] + i, 0],
+                    &mut |_, _, _| true,
+                )
+                .unwrap();
+            assert_eq!(slot.origin, [big[0] + i, 0]);
+        }
+        assert!(
+            cache.origins.len() <= 2,
+            "origins leaked: {}",
+            cache.origins.len()
+        );
+        // Also verify cross-page replacement and eviction release old slots.
+        for i in 0..50 {
+            cache.begin_frame();
+            let target = (i % 2) as usize;
+            cache
+                .insert(
+                    picture(2),
+                    Kind::Color,
+                    8,
+                    8,
+                    [40_000 + i, 0],
+                    &mut |page, _, _| page == target,
+                )
+                .unwrap();
+            assert!(
+                cache.origins.len() <= 3,
+                "origins leaked: {}",
+                cache.origins.len()
+            );
+        }
+        // Evict page 0 repeatedly with a fresh spilled key each frame.
+        for i in 0..200 {
+            cache.begin_frame();
+            cache
+                .insert(
+                    picture(100 + i),
+                    Kind::Color,
+                    256,
+                    256,
+                    [40_000 + i as i32, 0],
+                    &mut |page, _, _| page == 0,
+                )
+                .unwrap();
+        }
+        while cache.stale_head != NONE {
+            cache.sweep();
+        }
+        assert!(
+            cache.origins.len() <= LARGE as usize * 2 + 4,
+            "origins leaked across eviction: {}",
+            cache.origins.len()
+        );
+        assert!(
+            !cache.free_origins.is_empty(),
+            "expected freed origin slots after sweep"
+        );
     }
 
     /// A cache beside a plain model of its caller's textures.
